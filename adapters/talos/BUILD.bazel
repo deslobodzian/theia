@@ -1,0 +1,67 @@
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
+load("@talos//talOS/build:contract.bzl", "talos_cc_node", "talos_messages")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "camera_node.cc",
+    "vision.fbs",
+    "vision_node.bzl",
+])
+
+talos_messages(
+    name = "messages",
+    srcs = ["vision.fbs"],
+    include_prefix = "talos_vision",
+    topics = {
+        "state": "/camera/state",
+        "status": "/camera/status",
+    },
+    deps = ["@talos//talOS/msgs:geometry"],
+)
+
+cc_library(
+    name = "camera_node",
+    hdrs = ["camera_node.hpp"],
+    include_prefix = "talos_vision",
+    strip_include_prefix = ".",
+    deps = [
+        ":messages",
+        "@talos//talOS/hardware:sim_messages",
+        "@talos//talOS/msgs:geometry",
+        "@talos//talOS/node",
+        "@talos//talOS/process",
+        "@vision//core:field_layout",
+        "@vision//core:frame",
+        "@vision//core:pipeline",
+        "@vision//core/capture",
+    ],
+)
+
+talos_cc_node(
+    name = "node",
+    srcs = ["camera_node.cc"],
+    node_name = "front_left_camera",
+    deps = [":camera_node"],
+)
+
+cc_test(
+    name = "node_test",
+    size = "small",
+    srcs = ["node_test.cc"],
+    data = [
+        "testdata/front_left_camera.toml",
+        "testdata/robot.toml",
+    ],
+    env = {
+        "TALOS_TEST_CONFIG": "$(rlocationpath testdata/robot.toml)",
+    },
+    deps = [
+        ":camera_node",
+        "@googletest//:gtest_main",
+        "@rules_cc//cc/runfiles",
+        "@talos//talOS/hardware:sim_messages",
+        "@talos//talOS/node:testing",
+    ],
+)

@@ -1,0 +1,37 @@
+module(
+    name = "vision",
+    version = "0.1.0",
+)
+
+# Pinned before rules_cc for macOS Apple CC / ObjC++ toolchain under Bazel 8.6.
+bazel_dep(name = "apple_support", version = "2.0.0", repo_name = "build_bazel_apple_support")
+bazel_dep(name = "rules_cc", version = "0.2.22")
+bazel_dep(name = "platforms", version = "1.1.0")
+bazel_dep(name = "nlohmann_json", version = "3.12.0.bcr.1")
+bazel_dep(name = "googletest", version = "1.17.0.bcr.2", dev_dependency = True)
+
+# Private GPU AprilTag & pure C++20 FP64 pose engine submodule.
+# Consuming root modules (e.g. 2026-robot) add a local_path_override pointing at
+# vision/third_party/gpu-apriltags.
+bazel_dep(name = "gpu_apriltags", version = "0.1.0")
+local_path_override(
+    module_name = "gpu_apriltags",
+    path = "third_party/gpu-apriltags",
+)
+
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+
+# Upstream AprilTag 3.4.5 for cross-platform CPU fallback & baseline JPEG decode.
+http_archive(
+    name = "apriltag",
+    build_file = "//third_party:apriltag.BUILD.bazel",
+    patch_args = ["-p1"],
+    patches = [
+        "//third_party:apriltag_pose_ambiguity.patch",
+        "//third_party:apriltag_unionfind_atomic.patch",
+        "//third_party:apriltag_pjpeg_bounds.patch",
+    ],
+    sha256 = "3749f48220db78c29c375a373861f4e1f4138e5dbae3c298584e96cfcc556515",
+    strip_prefix = "apriltag-3.4.5",
+    urls = ["https://github.com/AprilRobotics/apriltag/archive/v3.4.5.tar.gz"],
+)

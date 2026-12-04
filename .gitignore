@@ -1,0 +1,11 @@
+bazel-*
+adapters/talos/MODULE.bazel.lock
+build/
+web/node_modules/
+web/dist/
+.DS_Store
+*.swp
+*~
+compile_commands.json
+__pycache__/
+*.py[cod]

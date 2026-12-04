@@ -1,0 +1,85 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <variant>
+#include <vector>
+
+#include "core/field_layout.hpp"
+
+namespace vision::nt4 {
+
+// WPILib NetworkTables 4.1 binary data type IDs.
+enum class Nt4TypeId : int32_t {
+  kBoolean = 0,
+  kDouble = 1,
+  kInt = 2,
+  kFloat = 3,
+  kString = 4,
+  kRaw = 5,  // Also used for struct:Pose2d, struct:Pose3d, protobuf, etc.
+  kBooleanArray = 16,
+  kDoubleArray = 17,
+  kIntArray = 18,
+  kFloatArray = 19,
+  kStringArray = 20,
+};
+
+using Nt4Value =
+    std::variant<bool, double, int64_t, float, std::string,
+                 std::vector<uint8_t>, std::vector<double>,
+                 std::vector<int64_t>>;
+
+struct Nt4BinaryFrame {
+  int64_t topic_id{0};  // -1 for RTT timestamp sync
+  int64_t timestamp_us{0};
+  int32_t type_id{0};
+  Nt4Value value{false};
+};
+
+// RFC 6455 WebSocket handshake helpers (pure C++20 SHA-1 + Base64).
+std::string ComputeWebSocketAcceptKey(std::string_view client_key);
+std::string Base64Encode(const uint8_t* data, size_t len);
+
+// Converts FRC team number (e.g. 5687) to standard RoboRIO IP ("10.56.87.2").
+std::string TeamNumberToRoboRioIp(int team_number);
+
+// Exact WPILib struct binary encoders (little-endian IEEE 754 doubles):
+//   struct:Pose2d -> 24 bytes: [x_m, y_m, yaw_rad]
+//   struct:Pose3d -> 56 bytes: [x_m, y_m, z_m, qw, qx, qy, qz]
+std::vector<uint8_t> EncodeWpilibPose2dStruct(const Pose2d& p);
+std::vector<uint8_t> EncodeWpilibPose3dStruct(const Pose3d& p);
+std::optional<Pose2d> DecodeWpilibPose2dStruct(const uint8_t* data, size_t len);
+std::optional<Pose3d> DecodeWpilibPose3dStruct(const uint8_t* data, size_t len);
+
+// Minimal MessagePack codec for NT4 4-element binary data frames:
+//   [topic_id, timestamp_us, type_id, value]
+std::vector<uint8_t> EncodeNt4DataFrame(const Nt4BinaryFrame& frame);
+bool DecodeNt4DataFrames(const uint8_t* data, size_t len,
+                         std::vector<Nt4BinaryFrame>& out);
+
+// RFC 6455 WebSocket framing (text opcode=0x1, binary opcode=0x2, ping/pong/close).
+enum class WsOpcode : uint8_t {
+  kContinuation = 0x0,
+  kText = 0x1,
+  kBinary = 0x2,
+  kClose = 0x8,
+  kPing = 0x9,
+  kPong = 0xA,
+};
+
+struct WsFrame {
+  bool fin{true};
+  WsOpcode opcode{WsOpcode::kText};
+  std::vector<uint8_t> payload;
+};
+
+std::vector<uint8_t> EncodeWsFrame(WsOpcode opcode, const uint8_t* payload,
+                                   size_t len, bool masked);
+// Attempts to parse one complete WebSocket frame from `buffer`.
+// On success, erases consumed bytes from `buffer` and returns true.
+bool TryDecodeWsFrame(std::vector<uint8_t>& buffer, WsFrame& out);
+
+}  // namespace vision::nt4

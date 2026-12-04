@@ -1,0 +1,126 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "gpu_apriltags/camera_model.hpp"
+#include "gpu_apriltags/pose.hpp"
+#include "gpu_apriltags/tag_families.hpp"
+
+namespace vision {
+
+// Camera mounting transform relative to the robot NWU frame (+X forward, +Y left, +Z up).
+// Optical frame is +X right, +Y down, +Z forward.
+// Angles follow intrinsic Z-Y'-X'' (Rz(yaw) * Ry(pitch) * Rx(roll)); positive pitch tilts down.
+struct CameraExtrinsics {
+  double x_m{0.0};
+  double y_m{0.0};
+  double z_m{0.0};
+  double roll_rad{0.0};
+  double pitch_rad{0.0};
+  double yaw_rad{0.0};
+
+  // Returns T_robot_cam mapping points from camera optical frame into robot NWU frame.
+  gpu_apriltags::SE3 ToRobotFromCamera() const noexcept;
+
+  static CameraExtrinsics FromXyzYprDeg(double x, double y, double z,
+                                        double yaw_deg, double pitch_deg,
+                                        double roll_deg) noexcept;
+};
+
+// Planar robot pose (WPILib NWU: x forward m, y left m, yaw CCW+ rad).
+struct Pose2d {
+  double x_m{0.0};
+  double y_m{0.0};
+  double yaw_rad{0.0};
+};
+
+// Full 3D pose in WPILib NWU coordinates (translation m + unit quaternion W,X,Y,Z).
+struct Pose3d {
+  double x_m{0.0};
+  double y_m{0.0};
+  double z_m{0.0};
+  double qw{1.0};
+  double qx{0.0};
+  double qy{0.0};
+  double qz{0.0};
+
+  static Pose3d FromSE3(const gpu_apriltags::SE3& T) noexcept;
+  gpu_apriltags::SE3 ToSE3() const noexcept;
+  Pose2d ToPose2d() const noexcept;
+};
+
+// Converts a flat-floor (x, y, yaw) robot pose to SE3 T_field_robot.
+gpu_apriltags::SE3 MakeFieldRobotPose(double x_m, double y_m,
+                                      double yaw_rad,
+                                      double z_m = 0.0) noexcept;
+
+// Rotation converting gpu_apriltags tag frame (+X right, +Y down, +Z into tag)
+// to WPILib tag frame (+X out of tag face, +Y left looking out, +Z up).
+gpu_apriltags::Mat3 WpilibTagFromAprilTagFrame() noexcept;
+
+struct FieldTag {
+  int32_t id{-1};
+  double tag_size_m{0.1651};
+  // WPILib field-frame pose (tag +X out of face, +Z up).
+  Pose3d wpi_pose{};
+  // Pose in gpu_apriltags tag convention (+X right, +Y down, +Z into tag).
+  gpu_apriltags::SE3 T_field_tag_at{};
+};
+
+struct FieldLayout {
+  std::string name;
+  double length_m{16.541};
+  double width_m{8.069};
+  double default_tag_size_m{0.1651};
+  std::vector<FieldTag> tags;
+  gpu_apriltags::TagFieldLayout solver_layout;
+
+  const FieldTag* FindTag(int32_t id) const noexcept;
+};
+
+// Loads a WPILib AprilTag layout JSON (both "field-tags" 2026+ and "tags" schemas).
+bool LoadFieldLayoutFromJson(std::string_view json_text,
+                             double default_tag_size_m, FieldLayout* out,
+                             std::string* error = nullptr);
+
+bool LoadFieldLayoutFromFile(const std::string& path,
+                             double default_tag_size_m, FieldLayout* out,
+                             std::string* error = nullptr);
+
+// Built-in minimal 4-tag test/demo field wall if no JSON file is supplied.
+FieldLayout MakeDefaultDemoFieldLayout(double tag_size_m = 0.1651);
+
+// Renders realistic 3D-projected AprilTags from `layout` as seen by `camera` at
+// `T_field_robot` * `extrinsics` into a tightly-packed Gray8 image buffer.
+// Supports Pinhole, Brown-Conrady, and Kannala-Brandt fisheye distortion models!
+struct RenderedTagGroundTruth {
+  int32_t tag_id{-1};
+  std::array<std::array<double, 2>, 4> corners_px{};
+  double range_m{0.0};
+};
+
+struct SyntheticRenderOptions {
+  uint8_t background_gray{155};
+  uint8_t black_level{22};
+  uint8_t white_level{238};
+  double noise_sigma{0.0};
+  uint64_t rng_seed{42};
+  double min_range_m{0.35};
+  double max_range_m{10.0};
+  double min_facing_cos{0.20};
+  double min_tag_edge_px{14.0};
+  gpu_apriltags::TagFamilyId family{gpu_apriltags::TagFamilyId::Tag36h11};
+};
+
+std::vector<RenderedTagGroundTruth> RenderFieldTagsGray8(
+    const FieldLayout& layout, const gpu_apriltags::CameraModel& camera,
+    const CameraExtrinsics& extrinsics,
+    const gpu_apriltags::SE3& T_field_robot, std::vector<uint8_t>& gray_out,
+    const SyntheticRenderOptions& opts = {});
+
+}  // namespace vision

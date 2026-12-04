@@ -1,0 +1,17 @@
+package(default_visibility = ["//visibility:public"])
+
+# Convenience aliases at repo root.
+alias(
+    name = "core",
+    actual = "//core:pipeline",
+)
+
+alias(
+    name = "networktables",
+    actual = "//adapters/networktables:nt4_adapter",
+)
+
+alias(
+    name = "server",
+    actual = "//server:vision_server",
+)

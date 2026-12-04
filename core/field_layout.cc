@@ -1,0 +1,513 @@
+#include "core/field_layout.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <fstream>
+#include <random>
+#include <sstream>
+
+#include <nlohmann/json.hpp>
+
+namespace vision {
+namespace {
+
+constexpr double kPi = 3.1415926535897932384626433832795;
+
+gpu_apriltags::Mat3 RotationFromQuaternion(double w, double x, double y,
+                                           double z) noexcept {
+  const double n = std::sqrt(w * w + x * x + y * y + z * z);
+  if (!(n > 1e-12)) return gpu_apriltags::mat3_identity();
+  w /= n;
+  x /= n;
+  y /= n;
+  z /= n;
+  return {
+      1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y),
+      2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x),
+      2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y),
+  };
+}
+
+void QuaternionFromRotation(const gpu_apriltags::Mat3& R, double& w, double& x,
+                            double& y, double& z) noexcept {
+  const double trace = R[0] + R[4] + R[8];
+  if (trace > 0.0) {
+    const double s = 0.5 / std::sqrt(trace + 1.0);
+    w = 0.25 / s;
+    x = (R[7] - R[5]) * s;
+    y = (R[2] - R[6]) * s;
+    z = (R[3] - R[1]) * s;
+  } else if (R[0] > R[4] && R[0] > R[8]) {
+    const double s = 2.0 * std::sqrt(1.0 + R[0] - R[4] - R[8]);
+    w = (R[7] - R[5]) / s;
+    x = 0.25 * s;
+    y = (R[1] + R[3]) / s;
+    z = (R[2] + R[6]) / s;
+  } else if (R[4] > R[8]) {
+    const double s = 2.0 * std::sqrt(1.0 + R[4] - R[0] - R[8]);
+    w = (R[2] - R[6]) / s;
+    x = (R[1] + R[3]) / s;
+    y = 0.25 * s;
+    z = (R[5] + R[7]) / s;
+  } else {
+    const double s = 2.0 * std::sqrt(1.0 + R[8] - R[0] - R[4]);
+    w = (R[3] - R[1]) / s;
+    x = (R[2] + R[6]) / s;
+    y = (R[5] + R[7]) / s;
+    z = 0.25 * s;
+  }
+  if (w < 0.0) {
+    w = -w;
+    x = -x;
+    y = -y;
+    z = -z;
+  }
+}
+
+gpu_apriltags::Mat3 Rx(double a) noexcept {
+  const double c = std::cos(a), s = std::sin(a);
+  return {1, 0, 0, 0, c, -s, 0, s, c};
+}
+gpu_apriltags::Mat3 Ry(double a) noexcept {
+  const double c = std::cos(a), s = std::sin(a);
+  return {c, 0, s, 0, 1, 0, -s, 0, c};
+}
+gpu_apriltags::Mat3 Rz(double a) noexcept {
+  const double c = std::cos(a), s = std::sin(a);
+  return {c, -s, 0, s, c, 0, 0, 0, 1};
+}
+
+// Builds the (total_width x total_width) binary pattern grid for a tag id
+// (0 = black, 1 = white) in standard AprilTag coordinates (u=col right, v=row down).
+std::vector<uint8_t> BuildTagGrid(const gpu_apriltags::TagFamilySpec& spec,
+                                  int32_t tag_id) {
+  const int tw = static_cast<int>(spec.total_width);
+  const int wb = static_cast<int>(spec.width_at_border);
+  const int border_start = (tw - wb) / 2;
+  std::vector<uint8_t> grid(static_cast<size_t>(tw * tw), 1u);
+
+  const uint8_t outer_val = spec.reversed_border ? 0u : 1u;
+  const uint8_t border_val = spec.reversed_border ? 1u : 0u;
+  std::fill(grid.begin(), grid.end(), outer_val);
+
+  for (int y = 0; y < wb; ++y) {
+    for (int x = 0; x < wb; ++x) {
+      if (x == 0 || y == 0 || x == wb - 1 || y == wb - 1) {
+        grid[static_cast<size_t>((border_start + y) * tw + (border_start + x))] =
+            border_val;
+      }
+    }
+  }
+
+  if (tag_id >= 0 && static_cast<size_t>(tag_id) < spec.codes.size()) {
+    const uint64_t code = spec.codes[static_cast<size_t>(tag_id)];
+    const uint32_t nbits = spec.nbits;
+    for (uint32_t i = 0; i < nbits; ++i) {
+      const uint8_t bit = static_cast<uint8_t>((code >> (nbits - 1u - i)) & 1ULL);
+      const int bx = border_start + static_cast<int>(spec.bit_x[i]);
+      const int by = border_start + static_cast<int>(spec.bit_y[i]);
+      if (bx >= 0 && bx < tw && by >= 0 && by < tw) {
+        grid[static_cast<size_t>(by * tw + bx)] = bit;
+      }
+    }
+  }
+  return grid;
+}
+
+}  // namespace
+
+gpu_apriltags::SE3 CameraExtrinsics::ToRobotFromCamera() const noexcept {
+  // Optical (+X right, +Y down, +Z forward) -> NWU (+X forward, +Y left, +Z up)
+  constexpr gpu_apriltags::Mat3 kR_nwu_opt = {
+      0.0,  0.0, 1.0,
+     -1.0,  0.0, 0.0,
+      0.0, -1.0, 0.0,
+  };
+  const gpu_apriltags::Mat3 R_mount =
+      gpu_apriltags::mat3_mul(Rz(yaw_rad),
+                              gpu_apriltags::mat3_mul(Ry(pitch_rad), Rx(roll_rad)));
+  gpu_apriltags::SE3 T;
+  T.R = gpu_apriltags::mat3_mul(R_mount, kR_nwu_opt);
+  T.t = {x_m, y_m, z_m};
+  return T;
+}
+
+CameraExtrinsics CameraExtrinsics::FromXyzYprDeg(double x, double y, double z,
+                                                 double yaw_deg,
+                                                 double pitch_deg,
+                                                 double roll_deg) noexcept {
+  constexpr double kDegToRad = kPi / 180.0;
+  return CameraExtrinsics{x, y, z, roll_deg * kDegToRad, pitch_deg * kDegToRad,
+                          yaw_deg * kDegToRad};
+}
+
+Pose3d Pose3d::FromSE3(const gpu_apriltags::SE3& T) noexcept {
+  Pose3d p;
+  p.x_m = T.t[0];
+  p.y_m = T.t[1];
+  p.z_m = T.t[2];
+  QuaternionFromRotation(T.R, p.qw, p.qx, p.qy, p.qz);
+  return p;
+}
+
+gpu_apriltags::SE3 Pose3d::ToSE3() const noexcept {
+  gpu_apriltags::SE3 T;
+  T.R = RotationFromQuaternion(qw, qx, qy, qz);
+  T.t = {x_m, y_m, z_m};
+  return T;
+}
+
+Pose2d Pose3d::ToPose2d() const noexcept {
+  const auto T = ToSE3();
+  return Pose2d{x_m, y_m, std::atan2(T.R[3], T.R[0])};
+}
+
+gpu_apriltags::SE3 MakeFieldRobotPose(double x_m, double y_m, double yaw_rad,
+                                      double z_m) noexcept {
+  gpu_apriltags::SE3 T;
+  T.R = Rz(yaw_rad);
+  T.t = {x_m, y_m, z_m};
+  return T;
+}
+
+gpu_apriltags::Mat3 WpilibTagFromAprilTagFrame() noexcept {
+  // Columns are images of AprilTag (+X right, +Y down, +Z into tag)
+  // in WPILib tag frame (+X out of face, +Y left looking out = right from front, +Z up).
+  return {
+      0.0,  0.0, -1.0,
+      1.0,  0.0,  0.0,
+      0.0, -1.0,  0.0,
+  };
+}
+
+const FieldTag* FieldLayout::FindTag(int32_t id) const noexcept {
+  for (const auto& t : tags) {
+    if (t.id == id) return &t;
+  }
+  return nullptr;
+}
+
+bool LoadFieldLayoutFromJson(std::string_view json_text,
+                             double default_tag_size_m, FieldLayout* out,
+                             std::string* error) {
+  if (!out) return false;
+  *out = FieldLayout{};
+  if (!std::isfinite(default_tag_size_m) || default_tag_size_m <= 0.0) {
+    if (error) *error = "field layout: default_tag_size_m must be positive";
+    return false;
+  }
+
+  nlohmann::json root;
+  try {
+    root = nlohmann::json::parse(json_text.begin(), json_text.end());
+  } catch (const std::exception& e) {
+    if (error) *error = std::string("field layout JSON parse error: ") + e.what();
+    return false;
+  }
+  if (!root.is_object()) {
+    if (error) *error = "field layout: root must be a JSON object";
+    return false;
+  }
+
+  out->name = root.value("name", std::string("Unnamed Field"));
+  out->default_tag_size_m = default_tag_size_m;
+
+  if (root.contains("field-dimensions") && root["field-dimensions"].is_object()) {
+    out->length_m = root["field-dimensions"].value("length", out->length_m);
+    out->width_m = root["field-dimensions"].value("width", out->width_m);
+  } else if (root.contains("field") && root["field"].is_object()) {
+    out->length_m = root["field"].value("length", out->length_m);
+    out->width_m = root["field"].value("width", out->width_m);
+  }
+
+  const nlohmann::json* arr = nullptr;
+  if (root.contains("field-tags") && root["field-tags"].is_array()) {
+    arr = &root["field-tags"];
+  } else if (root.contains("tags") && root["tags"].is_array()) {
+    arr = &root["tags"];
+  }
+  if (!arr || arr->empty()) {
+    if (error) *error = "field layout: missing non-empty 'field-tags' or 'tags' array";
+    return false;
+  }
+
+  const auto R_wpi_at = WpilibTagFromAprilTagFrame();
+  for (const auto& item : *arr) {
+    if (!item.is_object() || !item.contains("ID") || !item.contains("pose")) {
+      if (error) *error = "field layout: malformed tag entry";
+      return false;
+    }
+    const int32_t id = item.at("ID").get<int32_t>();
+    const auto& pose = item.at("pose");
+    const auto& tr = pose.at("translation");
+    const auto& q = pose.at("rotation").at("quaternion");
+
+    Pose3d wpi_pose;
+    wpi_pose.x_m = tr.at("x").get<double>();
+    wpi_pose.y_m = tr.at("y").get<double>();
+    wpi_pose.z_m = tr.at("z").get<double>();
+    wpi_pose.qw = q.at("W").get<double>();
+    wpi_pose.qx = q.at("X").get<double>();
+    wpi_pose.qy = q.at("Y").get<double>();
+    wpi_pose.qz = q.at("Z").get<double>();
+
+    const double qn = std::sqrt(wpi_pose.qw * wpi_pose.qw +
+                                wpi_pose.qx * wpi_pose.qx +
+                                wpi_pose.qy * wpi_pose.qy +
+                                wpi_pose.qz * wpi_pose.qz);
+    if (!std::isfinite(qn) || qn < 1e-9) {
+      if (error) *error = "field layout: zero-norm quaternion on tag " + std::to_string(id);
+      return false;
+    }
+
+    const double size_m = item.value("size", default_tag_size_m);
+    const gpu_apriltags::SE3 T_field_wpi = wpi_pose.ToSE3();
+    gpu_apriltags::SE3 T_field_at;
+    T_field_at.R = gpu_apriltags::mat3_mul(T_field_wpi.R, R_wpi_at);
+    T_field_at.t = T_field_wpi.t;
+
+    FieldTag ft;
+    ft.id = id;
+    ft.tag_size_m = size_m;
+    ft.wpi_pose = wpi_pose;
+    ft.T_field_tag_at = T_field_at;
+    out->tags.push_back(ft);
+    out->solver_layout.add_tag(id, T_field_at, size_m);
+  }
+  return true;
+}
+
+bool LoadFieldLayoutFromFile(const std::string& path,
+                             double default_tag_size_m, FieldLayout* out,
+                             std::string* error) {
+  std::ifstream in(path);
+  if (!in.is_open()) {
+    if (error) *error = "field layout: failed to open " + path;
+    return false;
+  }
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  return LoadFieldLayoutFromJson(ss.str(), default_tag_size_m, out, error);
+}
+
+FieldLayout MakeDefaultDemoFieldLayout(double tag_size_m) {
+  FieldLayout layout;
+  layout.name = "Demo Arena (6 Tags)";
+  layout.length_m = 16.541;
+  layout.width_m = 8.069;
+  layout.default_tag_size_m = tag_size_m;
+
+  struct Spec {
+    int32_t id;
+    double x, y, z, yaw_deg;
+  };
+  const std::array<Spec, 6> specs = {{
+      {1, 6.0, 2.5, 0.90, 180.0},
+      {2, 6.0, 4.0, 1.05, 180.0},
+      {3, 6.0, 5.5, 0.90, 180.0},
+      {4, 1.2, 5.8, 0.95, -45.0},
+      {5, 1.2, 2.2, 0.95, 45.0},
+      {6, 4.5, 6.8, 1.00, -110.0},
+  }};
+  const auto R_wpi_at = WpilibTagFromAprilTagFrame();
+  for (const auto& s : specs) {
+    const double rad = s.yaw_deg * kPi / 180.0;
+    gpu_apriltags::SE3 T_field_wpi = MakeFieldRobotPose(s.x, s.y, rad, s.z);
+    FieldTag ft;
+    ft.id = s.id;
+    ft.tag_size_m = tag_size_m;
+    ft.wpi_pose = Pose3d::FromSE3(T_field_wpi);
+    ft.T_field_tag_at.R = gpu_apriltags::mat3_mul(T_field_wpi.R, R_wpi_at);
+    ft.T_field_tag_at.t = T_field_wpi.t;
+    layout.tags.push_back(ft);
+    layout.solver_layout.add_tag(s.id, ft.T_field_tag_at, tag_size_m);
+  }
+  return layout;
+}
+
+std::vector<RenderedTagGroundTruth> RenderFieldTagsGray8(
+    const FieldLayout& layout, const gpu_apriltags::CameraModel& camera,
+    const CameraExtrinsics& extrinsics,
+    const gpu_apriltags::SE3& T_field_robot, std::vector<uint8_t>& gray_out,
+    const SyntheticRenderOptions& opts) {
+  std::vector<RenderedTagGroundTruth> visible;
+  if (camera.width <= 0 || camera.height <= 0) return visible;
+
+  const int W = camera.width;
+  const int H = camera.height;
+  gray_out.assign(static_cast<size_t>(W) * static_cast<size_t>(H),
+                  opts.background_gray);
+
+  // Subtle background checkerboard/gradient so the live preview looks alive and
+  // tests realistic background contrast.
+  for (int y = 0; y < H; ++y) {
+    uint8_t* row = gray_out.data() + static_cast<size_t>(y) * W;
+    const int base = static_cast<int>(opts.background_gray) - 18 + (36 * y) / std::max(1, H);
+    for (int x = 0; x < W; ++x) {
+      const int v = std::clamp(base + (((x >> 6) ^ (y >> 6)) & 1 ? 6 : -6), 40, 215);
+      row[x] = static_cast<uint8_t>(v);
+    }
+  }
+
+  const auto T_field_cam = T_field_robot.compose(extrinsics.ToRobotFromCamera());
+  const auto T_cam_field = T_field_cam.inverse();
+  const auto& family_spec = gpu_apriltags::get_builtin_family(opts.family);
+  const int tw = static_cast<int>(family_spec.total_width);
+  const int wb = static_cast<int>(family_spec.width_at_border);
+  const double outer_scale = static_cast<double>(tw) / static_cast<double>(wb);
+
+  // Depth-sort visible tags far-to-near so nearer tags occlude farther ones.
+  struct Candidate {
+    const FieldTag* tag;
+    gpu_apriltags::SE3 T_cam_at;
+    double range_m;
+    std::array<std::array<double, 2>, 4> corners_px;
+  };
+  std::vector<Candidate> candidates;
+
+  for (const auto& tag : layout.tags) {
+    const auto T_cam_at = T_cam_field.compose(tag.T_field_tag_at);
+    const double z = T_cam_at.t[2];
+    const double range = gpu_apriltags::vec3_norm(T_cam_at.t);
+    if (z <= opts.min_range_m || range < opts.min_range_m || range > opts.max_range_m) {
+      continue;
+    }
+    // Tag +Z points INTO the tag (away from camera). Camera views the front when
+    // the tag's +Z axis aligns with the camera ray to the tag center.
+    const gpu_apriltags::Vec3 tag_z_in_cam = {T_cam_at.R[2], T_cam_at.R[5], T_cam_at.R[8]};
+    const gpu_apriltags::Vec3 ray_dir = gpu_apriltags::vec3_scale(T_cam_at.t, 1.0 / range);
+    const double facing = gpu_apriltags::vec3_dot(tag_z_in_cam, ray_dir);
+    if (facing < opts.min_facing_cos) continue;
+
+    const auto obj_corners = gpu_apriltags::tag_object_corners(tag.tag_size_m);
+    std::array<std::array<double, 2>, 4> img_corners{};
+    bool all_in = true;
+    for (int i = 0; i < 4; ++i) {
+      const auto p_cam = T_cam_at.transform_point(obj_corners[i]);
+      if (p_cam[2] <= 0.1) {
+        all_in = false;
+        break;
+      }
+      const auto proj = camera.project(p_cam);
+      if (!proj.valid || proj.u < 4.0 || proj.u >= static_cast<double>(W) - 4.0 ||
+          proj.v < 4.0 || proj.v >= static_cast<double>(H) - 4.0) {
+        all_in = false;
+        break;
+      }
+      img_corners[i] = {proj.u, proj.v};
+    }
+    if (!all_in) continue;
+
+    double min_edge = 1e9;
+    for (int i = 0; i < 4; ++i) {
+      const int j = (i + 1) % 4;
+      const double dx = img_corners[j][0] - img_corners[i][0];
+      const double dy = img_corners[j][1] - img_corners[i][1];
+      min_edge = std::min(min_edge, std::hypot(dx, dy));
+    }
+    if (min_edge < opts.min_tag_edge_px) continue;
+
+    candidates.push_back(Candidate{&tag, T_cam_at, range, img_corners});
+  }
+
+  std::sort(candidates.begin(), candidates.end(),
+            [](const Candidate& a, const Candidate& b) {
+              return a.range_m > b.range_m;
+            });
+
+  // Render each tag by back-projecting pixels in its screen-space bounding box
+  // onto the tag plane (exact under Brown-Conrady & Kannala-Brandt distortion!).
+  for (const auto& c : candidates) {
+    const double half_border = 0.5 * c.tag->tag_size_m;
+    const double half_outer = half_border * outer_scale * 1.15;  // quiet zone
+    const std::array<gpu_apriltags::Vec3, 4> outer_pts = {{
+        {-half_outer,  half_outer, 0.0},
+        { half_outer,  half_outer, 0.0},
+        { half_outer, -half_outer, 0.0},
+        {-half_outer, -half_outer, 0.0},
+    }};
+    double umin = static_cast<double>(W), umax = 0.0;
+    double vmin = static_cast<double>(H), vmax = 0.0;
+    for (const auto& op : outer_pts) {
+      const auto pc = c.T_cam_at.transform_point(op);
+      if (pc[2] > 0.05) {
+        const auto pr = camera.project(pc);
+        if (pr.valid) {
+          umin = std::min(umin, pr.u);
+          umax = std::max(umax, pr.u);
+          vmin = std::min(vmin, pr.v);
+          vmax = std::max(vmax, pr.v);
+        }
+      }
+    }
+    const int x0 = std::max(0, static_cast<int>(std::floor(umin)) - 2);
+    const int x1 = std::min(W - 1, static_cast<int>(std::ceil(umax)) + 2);
+    const int y0 = std::max(0, static_cast<int>(std::floor(vmin)) - 2);
+    const int y1 = std::min(H - 1, static_cast<int>(std::ceil(vmax)) + 2);
+
+    const auto T_at_cam = c.T_cam_at.inverse();
+    const auto grid = BuildTagGrid(family_spec, c.tag->id);
+    const double cell_m = c.tag->tag_size_m / static_cast<double>(wb);
+    const double half_total_m = 0.5 * static_cast<double>(tw) * cell_m;
+
+    // 2x2 supersampling for crisp anti-aliased subpixel edges!
+    constexpr std::array<double, 2> kSub = {-0.25, 0.25};
+    for (int py = y0; py <= y1; ++py) {
+      uint8_t* row = gray_out.data() + static_cast<size_t>(py) * W;
+      for (int px = x0; px <= x1; ++px) {
+        double accum = 0.0;
+        int hits = 0;
+        for (double dy : kSub) {
+          for (double dx : kSub) {
+            const auto ray = camera.unproject(px + 0.5 + dx, py + 0.5 + dy);
+            // Ray in tag frame: O + s * D, intersect with z_tag = 0.
+            const gpu_apriltags::Vec3 D_tag =
+                gpu_apriltags::mat3_vec(T_at_cam.R, ray);
+            if (std::abs(D_tag[2]) < 1e-9) continue;
+            const double s = -T_at_cam.t[2] / D_tag[2];
+            if (s <= 0.0) continue;
+            const double tx = T_at_cam.t[0] + s * D_tag[0];
+            const double ty = T_at_cam.t[1] + s * D_tag[1];
+            if (std::abs(tx) <= half_outer && std::abs(ty) <= half_outer) {
+              ++hits;
+              if (std::abs(tx) < half_total_m && std::abs(ty) < half_total_m) {
+                const int gx = std::clamp(
+                    static_cast<int>(std::floor((tx + half_total_m) / cell_m)),
+                    0, tw - 1);
+                const int gy = std::clamp(
+                    static_cast<int>(std::floor((ty + half_total_m) / cell_m)),
+                    0, tw - 1);
+                const uint8_t bit = grid[static_cast<size_t>(gy * tw + gx)];
+                accum += bit ? static_cast<double>(opts.white_level)
+                             : static_cast<double>(opts.black_level);
+              } else {
+                // White quiet-zone border around tag
+                accum += static_cast<double>(opts.white_level);
+              }
+            }
+          }
+        }
+        if (hits > 0) {
+          const double bg = static_cast<double>(row[px]);
+          const double val = (accum + static_cast<double>(4 - hits) * bg) * 0.25;
+          row[px] = static_cast<uint8_t>(std::clamp(std::lround(val), 0L, 255L));
+        }
+      }
+    }
+
+    visible.push_back(RenderedTagGroundTruth{
+        c.tag->id, c.corners_px, c.range_m});
+  }
+
+  if (opts.noise_sigma > 0.0) {
+    std::mt19937_64 rng(opts.rng_seed);
+    std::normal_distribution<double> dist(0.0, opts.noise_sigma);
+    for (uint8_t& px : gray_out) {
+      px = static_cast<uint8_t>(
+          std::clamp(std::lround(static_cast<double>(px) + dist(rng)), 0L, 255L));
+    }
+  }
+  return visible;
+}
+
+}  // namespace vision

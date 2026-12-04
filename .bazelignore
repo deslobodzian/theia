@@ -1,0 +1,4 @@
+third_party/gpu-apriltags
+adapters/talos
+web/node_modules
+web/dist

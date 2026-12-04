@@ -1,0 +1,12 @@
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+cc_library(
+    name = "transport",
+    hdrs = ["transport.hpp"],
+    deps = [
+        "//core:detector_hdr",
+        "@gpu_apriltags//:pose",
+    ],
+)

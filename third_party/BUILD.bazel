@@ -1,0 +1,8 @@
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "apriltag.BUILD.bazel",
+    "apriltag_pjpeg_bounds.patch",
+    "apriltag_pose_ambiguity.patch",
+    "apriltag_unionfind_atomic.patch",
+])

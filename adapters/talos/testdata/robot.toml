@@ -1,0 +1,10 @@
+[robot]
+name = "vision_adapter_test"
+period_us = 10000
+command_timeout_us = 100000
+status_hz = 200.0
+commissioned = false
+
+[[subsystems]]
+name = "front_left_camera"
+path = "front_left_camera.toml"

@@ -1,0 +1,116 @@
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "data/2026-rebuilt-welded.json",
+])
+
+cc_library(
+    name = "time",
+    hdrs = ["time.hpp"],
+)
+
+cc_library(
+    name = "frame",
+    hdrs = ["frame.hpp"],
+    deps = [":time"],
+)
+
+cc_library(
+    name = "camera_source",
+    hdrs = ["camera_source.hpp"],
+    deps = [
+        ":frame",
+        ":time",
+    ],
+)
+
+cc_library(
+    name = "field_layout",
+    srcs = ["field_layout.cc"],
+    hdrs = ["field_layout.hpp"],
+    deps = [
+        "@gpu_apriltags//:pose",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_library(
+    name = "detector_hdr",
+    hdrs = ["detector.hpp"],
+    deps = [
+        ":field_layout",
+        ":frame",
+        ":time",
+        "@gpu_apriltags//:pose",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_library(
+    name = "cpu_apriltag_backend",
+    srcs = ["backends/cpu_apriltag_backend.cc"],
+    hdrs = ["backends/cpu_apriltag_backend.hpp"],
+    deps = [
+        ":detector_hdr",
+        "@apriltag",
+    ],
+)
+
+cc_library(
+    name = "gpu_apriltag_backend",
+    srcs = ["backends/gpu_apriltag_backend.cc"],
+    hdrs = ["backends/gpu_apriltag_backend.hpp"],
+    implementation_deps = select({
+        "@platforms//os:macos": ["@gpu_apriltags//:gpu_apriltags"],
+        "//conditions:default": [],
+    }),
+    deps = [
+        ":detector_hdr",
+    ],
+)
+
+cc_library(
+    name = "pipeline",
+    srcs = ["pipeline.cc"],
+    hdrs = ["detector.hpp"],
+    deps = [
+        ":cpu_apriltag_backend",
+        ":detector_hdr",
+        ":field_layout",
+        ":frame",
+        ":gpu_apriltag_backend",
+        ":time",
+        "@gpu_apriltags//:pose",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_library(
+    name = "recording",
+    srcs = ["recording.cc"],
+    hdrs = ["recording.hpp"],
+    deps = [
+        ":field_layout",
+        ":frame",
+        ":pipeline",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_test(
+    name = "vision_core_test",
+    size = "small",
+    srcs = ["tests/vision_core_test.cc"],
+    data = ["data/2026-rebuilt-welded.json"],
+    deps = [
+        ":field_layout",
+        ":frame",
+        ":pipeline",
+        ":recording",
+        "//core/capture",
+        "@googletest//:gtest_main",
+    ],
+)

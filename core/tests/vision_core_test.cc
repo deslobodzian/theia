@@ -1,0 +1,214 @@
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <gtest/gtest.h>
+#include <vector>
+
+#include "core/capture/camera_factory.hpp"
+#include "core/detector.hpp"
+#include "core/field_layout.hpp"
+#include "core/frame.hpp"
+#include "core/recording.hpp"
+
+namespace vision {
+namespace {
+
+TEST(FrameTest, CaptureMidpointAndOverflow) {
+  auto mid = CaptureMidpoint(1000000ULL, TimestampKind::kStartOfExposure,
+                             400000ULL, 0ULL, 50000ULL);
+  ASSERT_TRUE(mid.has_value());
+  EXPECT_EQ(*mid, 1150000ULL);
+
+  auto eof = CaptureMidpoint(1000000ULL, TimestampKind::kEndOfFrame, 400000ULL,
+                             100000ULL, 50000ULL);
+  ASSERT_TRUE(eof.has_value());
+  EXPECT_EQ(*eof, 650000ULL);
+
+  auto underflow = CaptureMidpoint(100ULL, TimestampKind::kDelivery, 0ULL, 0ULL,
+                                   200ULL);
+  EXPECT_FALSE(underflow.has_value());
+}
+
+TEST(FrameTest, FormatConversionAndMailbox) {
+  // 2x2 YUYV frame
+  std::vector<uint8_t> yuyv = {10, 128, 20, 128, 30, 128, 40, 128};
+  FrameMetadata meta;
+  meta.width = 2;
+  meta.height = 2;
+  meta.stride = 4;
+  meta.format = PixelFormat::kYuyv;
+  auto frame = Frame::Owned(meta, yuyv);
+
+  std::vector<uint8_t> gray;
+  const uint8_t* ptr = frame.AsGray8(gray);
+  ASSERT_NE(ptr, nullptr);
+  ASSERT_EQ(gray.size(), 4u);
+  EXPECT_EQ(ptr[0], 10);
+  EXPECT_EQ(ptr[1], 20);
+  EXPECT_EQ(ptr[2], 30);
+  EXPECT_EQ(ptr[3], 40);
+
+  FrameMailbox mailbox;
+  EXPECT_TRUE(mailbox.Publish(frame));
+  EXPECT_TRUE(mailbox.Publish(frame));  // drops previous unconsumed ready frame
+  EXPECT_EQ(mailbox.dropped(), 1u);
+  const Frame* latest = mailbox.TakeNewest();
+  ASSERT_NE(latest, nullptr);
+  EXPECT_EQ(latest->width(), 2u);
+}
+
+TEST(FieldLayoutTest, Loads2026WeldedJson) {
+  FieldLayout layout;
+  std::string err;
+  ASSERT_TRUE(LoadFieldLayoutFromFile("core/data/2026-rebuilt-welded.json",
+                                      0.1651, &layout, &err))
+      << err;
+  EXPECT_GT(layout.tags.size(), 10u);
+  EXPECT_NEAR(layout.length_m, 16.541, 0.05);
+  EXPECT_NE(layout.FindTag(1), nullptr);
+}
+
+TEST(PipelineTest, RenderDetectAndLocalizeEndToEndGpuAndCpu) {
+  const auto layout = MakeDefaultDemoFieldLayout(0.1651);
+  const auto cam_model = gpu_apriltags::CameraModel::make_brown_conrady(
+      820.0, 820.0, 640.0, 360.0, 1280, 720, -0.08, 0.02, 0.0005, -0.0003);
+  const auto extrinsics =
+      CameraExtrinsics::FromXyzYprDeg(0.25, -0.05, 0.50, 0.0, -4.0, 0.0);
+
+  const double true_x = 2.6;
+  const double true_y = 3.9;
+  const double true_yaw = 0.12;
+  const auto T_true = MakeFieldRobotPose(true_x, true_y, true_yaw, 0.0);
+
+  std::vector<uint8_t> gray;
+  const auto gt_tags =
+      RenderFieldTagsGray8(layout, cam_model, extrinsics, T_true, gray);
+  ASSERT_GE(gt_tags.size(), 2u);
+
+  FrameMetadata meta;
+  meta.camera_id = 0;
+  meta.sequence_number = 1;
+  meta.capture_time_ns = 123456789LL;
+  meta.width = 1280;
+  meta.height = 720;
+  meta.stride = 1280;
+  meta.format = PixelFormat::kGray8;
+  Frame frame = Frame::Owned(meta, gray);
+
+  // Test both CPU and auto (Apple Metal GPU on macOS) backends!
+  for (const std::string& backend_mode : {"cpu", "auto"}) {
+    PipelineConfig cfg;
+    cfg.camera_name = "front_left";
+    cfg.detector.backend = backend_mode;
+    cfg.detector.gpu_pipeline_mode =
+        gpu_apriltags::PipelineMode::SparseMegakernel;
+    cfg.detector.gpu_roi_mode = gpu_apriltags::RoiMode::AutoTileFilter;
+    cfg.detector.min_decision_margin = 15.0;
+    cfg.camera_model = cam_model;
+    cfg.extrinsics = extrinsics;
+    cfg.layout = layout;
+
+    VisionPipeline pipeline(cfg);
+    // Register a custom object detector hook to verify extensible detections!
+    pipeline.AddCustomDetector("demo_gamepiece", [](const Frame&, const uint8_t*) {
+      GenericDetection d;
+      d.kind = DetectionKind::kObject2D;
+      d.id = 7;
+      d.label = "coral";
+      d.confidence = 0.94;
+      d.bbox_px = {100.0, 200.0, 64.0, 64.0};
+      return std::vector<GenericDetection>{d};
+    });
+
+    const auto res = pipeline.ProcessFrame(frame);
+    ASSERT_TRUE(res.success) << backend_mode << ": " << res.error_message;
+    EXPECT_GE(res.tags.size(), 2u) << "backend=" << res.backend_name;
+    EXPECT_EQ(res.objects.size(), 1u);
+    EXPECT_EQ(res.objects[0].label, "coral");
+
+    ASSERT_TRUE(res.pose.valid) << "backend=" << res.backend_name;
+    EXPECT_NEAR(res.pose.pose_2d.x_m, true_x, 0.02) << res.backend_name;
+    EXPECT_NEAR(res.pose.pose_2d.y_m, true_y, 0.02) << res.backend_name;
+    EXPECT_NEAR(res.pose.pose_2d.yaw_rad, true_yaw, 0.02) << res.backend_name;
+    EXPECT_GE(res.pose.tag_count, 2u)
+        << "backend=" << res.backend_name << " tags=" << res.tags.size()
+        << " rejected=" << res.pose.rejected_tag_count
+        << " json=" << res.ToJson().dump();
+  }
+}
+
+TEST(PipelineTest, FisheyeKannalaBrandtPoseRecoveryAndRecording) {
+  const auto layout = MakeDefaultDemoFieldLayout(0.1651);
+  const auto fisheye = gpu_apriltags::CameraModel::make_kannala_brandt(
+      520.0, 520.0, 640.0, 360.0, 1280, 720, -0.04, 0.008, -0.001, 0.0002);
+  const auto extrinsics =
+      CameraExtrinsics::FromXyzYprDeg(0.20, 0.0, 0.55, 0.0, 0.0, 0.0);
+
+  const double true_x = 3.1;
+  const double true_y = 4.1;
+  const double true_yaw = -0.08;
+  std::vector<uint8_t> gray;
+  const auto gt_tags = RenderFieldTagsGray8(
+      layout, fisheye, extrinsics, MakeFieldRobotPose(true_x, true_y, true_yaw),
+      gray);
+  ASSERT_GE(gt_tags.size(), 2u);
+
+  FrameMetadata meta;
+  meta.capture_time_ns = 999000111LL;
+  meta.width = 1280;
+  meta.height = 720;
+  meta.stride = 1280;
+  meta.format = PixelFormat::kGray8;
+  Frame frame = Frame::Owned(meta, gray);
+
+  PipelineConfig cfg;
+  cfg.camera_name = "fisheye_cam";
+  cfg.detector.backend = "auto";
+  cfg.detector.refine_photometric_interior = true;
+  cfg.detector.min_decision_margin = 10.0;
+  cfg.camera_model = fisheye;
+  cfg.extrinsics = extrinsics;
+  cfg.layout = layout;
+
+  VisionPipeline pipeline(cfg);
+  const auto res = pipeline.ProcessFrame(frame);
+  ASSERT_TRUE(res.success);
+  ASSERT_TRUE(res.pose.valid);
+  EXPECT_NEAR(res.pose.pose_2d.x_m, true_x, 0.03);
+  EXPECT_NEAR(res.pose.pose_2d.y_m, true_y, 0.03);
+  EXPECT_NEAR(res.pose.pose_2d.yaw_rad, true_yaw, 0.03);
+
+  // Verify v2 detector-agnostic / fisheye-aware recording round trip
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / "vision_core_rec_test";
+  std::filesystem::remove_all(tmp_dir);
+  FrameRecorder recorder({.output_dir = tmp_dir});
+  ASSERT_TRUE(
+      recorder.WriteNow(frame, res, cfg, "sampled", Pose2d{true_x, true_y, true_yaw}));
+  auto entries = LoadRecordedFrames(tmp_dir);
+  ASSERT_EQ(entries.size(), 1u);
+  EXPECT_EQ(entries[0].metadata["format_version"], kRecordingFormatVersion);
+  EXPECT_EQ(entries[0].metadata["intrinsics"]["model"], "kannala_brandt");
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(PipelineTest, RejectsUncalibratedResolutionMismatch) {
+  PipelineConfig cfg;
+  cfg.camera_model =
+      gpu_apriltags::CameraModel::make_pinhole(800.0, 800.0, 640.0, 360.0, 1280, 720);
+  cfg.detector.backend = "cpu";
+  cfg.enforce_calibrated_size = true;
+
+  VisionPipeline pipeline(cfg);
+  FrameMetadata meta;
+  meta.width = 640;
+  meta.height = 480;
+  meta.stride = 640;
+  Frame wrong_size = Frame::Owned(meta, std::vector<uint8_t>(640 * 480, 128));
+  const auto res = pipeline.ProcessFrame(wrong_size);
+  EXPECT_FALSE(res.success);
+  EXPECT_EQ(pipeline.frame_size_rejected_count(), 1u);
+}
+
+}  // namespace
+}  // namespace vision

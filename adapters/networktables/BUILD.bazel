@@ -1,0 +1,38 @@
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+cc_library(
+    name = "nt4_wire",
+    srcs = ["nt4_wire.cc"],
+    hdrs = ["nt4_wire.hpp"],
+    deps = [
+        "//core:field_layout",
+    ],
+)
+
+cc_library(
+    name = "nt4_adapter",
+    srcs = ["nt4_adapter.cc"],
+    hdrs = ["nt4_adapter.hpp"],
+    deps = [
+        ":nt4_wire",
+        "//adapters:transport",
+        "//core:pipeline",
+        "//core:time",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_test(
+    name = "nt4_adapter_test",
+    size = "small",
+    srcs = ["nt4_adapter_test.cc"],
+    deps = [
+        ":nt4_adapter",
+        ":nt4_wire",
+        "@googletest//:gtest_main",
+        "@nlohmann_json//:json",
+    ],
+)

@@ -1,0 +1,221 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include "core/field_layout.hpp"
+#include "core/frame.hpp"
+#include "core/time.hpp"
+#include "gpu_apriltags/camera_model.hpp"
+#include "gpu_apriltags/pose.hpp"
+#include "gpu_apriltags/types.hpp"
+
+namespace vision {
+
+enum class DetectionKind : uint32_t {
+  kAprilTag = 0,
+  kObject2D = 1,
+  kKeypoints = 2,
+  kCustom = 3,
+};
+
+struct TagDetection {
+  int32_t tag_id{-1};
+  std::string family{"tag36h11"};
+  int32_t hamming{0};
+  double decision_margin{0.0};
+  // CCW corners: [0] BL, [1] BR, [2] TR, [3] TL in distorted pixel coordinates.
+  std::array<std::array<double, 2>, 4> corners_px{};
+  std::array<double, 2> center_px{};
+  // Optional anisotropic 2x2 per-corner covariance [sxx, sxy, syy].
+  std::array<std::array<double, 3>, 4> corner_cov{};
+  bool has_corner_cov{false};
+
+  bool valid{true};
+  std::string reject_reason;
+  double reprojection_error_px{0.0};
+  double ambiguity{0.0};
+  double range_m{0.0};
+  std::optional<gpu_apriltags::SE3> T_cam_tag;
+};
+
+// Extensible non-tag detection (e.g. game piece, neural bbox, color blob, keypoints).
+struct GenericDetection {
+  DetectionKind kind{DetectionKind::kObject2D};
+  int32_t id{-1};
+  std::string label;
+  double confidence{1.0};
+  // Axis-aligned bounding box [x, y, width, height] in pixels.
+  std::array<double, 4> bbox_px{};
+  // Optional polygon / keypoint coordinates.
+  std::vector<std::array<double, 2>> points_px;
+  std::map<std::string, double> metrics;
+};
+
+struct PoseEstimateResult {
+  bool valid{false};
+  int64_t timestamp_ns{0};
+  Pose3d pose_3d{};
+  Pose2d pose_2d{};
+  gpu_apriltags::Mat6 cov_6x6 = gpu_apriltags::mat6_zero();
+  double x_std_m{0.0};
+  double y_std_m{0.0};
+  double yaw_std_rad{0.0};
+  double reproj_rms_px{0.0};
+  double ambiguity_ratio{0.0};
+  double log_likelihood_gap{0.0};
+  uint32_t tag_count{0};
+  uint32_t rejected_tag_count{0};
+  bool used_imu_prior{false};
+};
+
+struct FrameResult {
+  uint32_t camera_id{0};
+  std::string camera_name{"camera"};
+  uint64_t sequence_number{0};
+  int64_t capture_time_ns{0};
+  double process_time_us{0.0};
+  double gpu_time_us{0.0};
+  uint32_t width{0};
+  uint32_t height{0};
+  std::string backend_name;
+  bool tracked_with_esm{false};
+  bool success{false};
+  std::string error_message;
+
+  std::vector<TagDetection> tags;
+  std::vector<GenericDetection> objects;
+  PoseEstimateResult pose;
+
+  nlohmann::json ToJson() const;
+};
+
+struct BackendDetectionOutput {
+  std::vector<TagDetection> tags;
+  double gpu_time_us{0.0};
+  bool tracked_with_esm{false};
+};
+
+// Runtime-tunable detector parameters shared across GPU and CPU backends.
+struct DetectorSettings {
+  // "auto" (Metal on macOS, CPU on Linux), "metal", "sparse", "esm", "cpu"
+  std::string backend{"auto"};
+  std::string family{"tag36h11"};
+  float quad_decimate{1.0f};
+  float quad_sigma{0.0f};
+  int cpu_threads{2};
+  bool refine_edges{true};
+  bool refine_photometric_interior{false};
+  bool allow_contiguous_3bit{true};
+  int max_hamming{1};
+  double min_decision_margin{25.0};
+  uint32_t min_tag_px{14};
+  // GPU pipeline execution modes (ignored on CPU backend).
+  gpu_apriltags::PipelineMode gpu_pipeline_mode{
+      gpu_apriltags::PipelineMode::SparseMegakernel};
+  gpu_apriltags::RoiMode gpu_roi_mode{
+      gpu_apriltags::RoiMode::DirectEsmTracking};
+
+  nlohmann::json ToJson() const;
+  void ApplyJsonPatch(const nlohmann::json& j);
+};
+
+// Abstract tag detector backend (Metal GPU via gpu-apriltags, or CPU AprilTag).
+class DetectorBackend {
+ public:
+  virtual ~DetectorBackend() = default;
+  virtual std::string name() const = 0;
+  virtual bool is_gpu() const = 0;
+  virtual BackendDetectionOutput Detect(
+      const uint8_t* gray, uint32_t width, uint32_t height, uint32_t stride,
+      const gpu_apriltags::CameraModel& camera) = 0;
+  virtual void UpdateSettings(const DetectorSettings& settings) = 0;
+};
+
+// Custom object / ML detector hook users can register on VisionPipeline.
+using CustomDetectorHook = std::function<std::vector<GenericDetection>(
+    const Frame& frame, const uint8_t* gray)>;
+
+struct PipelineConfig {
+  uint32_t camera_id{0};
+  std::string camera_name{"camera"};
+  DetectorSettings detector{};
+  gpu_apriltags::CameraModel camera_model{};
+  CameraExtrinsics extrinsics{};
+  FieldLayout layout{};
+
+  // Validation & covariance floors
+  double max_tag_range_m{8.0};
+  double max_single_tag_ambiguity{0.25};
+  double max_reproj_error_px{3.5};
+  double default_corner_sigma_px{0.5};
+  double mount_angle_std_rad{0.0175};
+  double mount_translation_std_m{0.01};
+  double min_xy_std_m{0.02};
+  double min_yaw_std_rad{0.02};
+  bool enforce_calibrated_size{true};
+
+  // Optional planar floor prior when no external IMU prior is provided.
+  bool use_floor_constraint_without_imu{true};
+  double floor_z_m{0.0};
+  double floor_z_std_m{0.05};
+  double floor_tilt_std_rad{0.05};
+
+  ThreadInitHook on_thread_start{};
+};
+
+// Unified, thread-safe, modern vision pipeline:
+//   Frame -> Backend (gpu-apriltags Metal or CPU AprilTag) -> Filter ->
+//   FP64 Pose Solver (IPPE / SQPnP / IMU MAP / Rolling Shutter) -> FrameResult
+class VisionPipeline {
+ public:
+  explicit VisionPipeline(PipelineConfig config,
+                          std::shared_ptr<DetectorBackend> custom_backend = nullptr);
+  ~VisionPipeline();
+
+  VisionPipeline(const VisionPipeline&) = delete;
+  VisionPipeline& operator=(const VisionPipeline&) = delete;
+
+  FrameResult ProcessFrame(
+      const Frame& frame,
+      const gpu_apriltags::ImuPrior* imu_prior = nullptr,
+      const gpu_apriltags::RollingShutterMotion* rolling_shutter = nullptr);
+
+  // Register an additional detector (e.g. game-piece / color / ONNX detector)
+  // whose GenericDetections are fused into FrameResult::objects.
+  void AddCustomDetector(std::string name, CustomDetectorHook hook);
+
+  // Runtime reconfiguration (safe to call from HTTP/WebSocket control thread).
+  void UpdateDetectorSettings(const DetectorSettings& settings);
+  void UpdateCameraModel(const gpu_apriltags::CameraModel& camera_model);
+  void UpdateExtrinsics(const CameraExtrinsics& extrinsics);
+  void UpdateFieldLayout(const FieldLayout& layout);
+
+  PipelineConfig GetConfigSnapshot() const;
+  std::string ActiveBackendName() const;
+  uint64_t frame_size_rejected_count() const noexcept;
+
+  static bool IsGpuBackendAvailable() noexcept;
+
+ private:
+  void RebuildBackendLocked();
+
+  mutable std::mutex mutex_;
+  PipelineConfig config_;
+  std::shared_ptr<DetectorBackend> backend_;
+  bool custom_backend_injected_{false};
+  std::vector<std::pair<std::string, CustomDetectorHook>> custom_detectors_;
+  std::vector<uint8_t> gray_scratch_;
+  std::atomic<uint64_t> frame_size_rejected_count_{0};
+};
+
+}  // namespace vision

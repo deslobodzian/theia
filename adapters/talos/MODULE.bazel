@@ -1,0 +1,31 @@
+module(
+    name = "talos_vision",
+    version = "0.1.0",
+)
+
+# Pinned before rules_cc for the macOS Apple CC / ObjC++ toolchain under Bazel 8.6.
+bazel_dep(name = "apple_support", version = "2.0.0", repo_name = "build_bazel_apple_support")
+bazel_dep(name = "rules_cc", version = "0.2.22")
+bazel_dep(name = "platforms", version = "1.1.0")
+bazel_dep(name = "googletest", version = "1.17.0.bcr.2", dev_dependency = True)
+
+bazel_dep(name = "vision", version = "0.1.0")
+local_path_override(
+    module_name = "vision",
+    path = "../..",
+)
+
+bazel_dep(name = "gpu_apriltags", version = "0.1.0")
+local_path_override(
+    module_name = "gpu_apriltags",
+    path = "../../third_party/gpu-apriltags",
+)
+
+# Local sibling checkout of talOS for standalone adapter tests.
+# Ignored by Bzlmod when a robot repo (e.g. 2026-robot) is the root module;
+# that root repo's talos override wins globally.
+bazel_dep(name = "talos", version = "0.1.0")
+local_path_override(
+    module_name = "talos",
+    path = "../../../talOS",
+)

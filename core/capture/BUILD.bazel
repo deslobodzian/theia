@@ -1,0 +1,55 @@
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:objc_library.bzl", "objc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+objc_library(
+    name = "avfoundation",
+    srcs = ["avfoundation_source.mm"],
+    hdrs = ["camera_factory.hpp"],
+    copts = [
+        "-std=c++20",
+        "-fobjc-arc",
+    ],
+    sdk_frameworks = [
+        "AVFoundation",
+        "CoreMedia",
+        "CoreVideo",
+        "Foundation",
+    ],
+    target_compatible_with = ["@platforms//os:macos"],
+    visibility = ["//visibility:private"],
+    deps = [
+        "//core:camera_source",
+        "//core:field_layout",
+        "//core:frame",
+    ],
+)
+
+cc_library(
+    name = "capture",
+    srcs = ["synthetic_source.cc"] + select({
+        "@platforms//os:macos": [],
+        "@platforms//os:linux": ["v4l2_source.cc"],
+        "//conditions:default": ["v4l2_source.cc"],
+    }),
+    hdrs = ["camera_factory.hpp"],
+    additional_linker_inputs = select({
+        "@platforms//os:macos": ["Info.plist"],
+        "//conditions:default": [],
+    }),
+    implementation_deps = select({
+        "@platforms//os:macos": [":avfoundation"],
+        "@platforms//os:linux": ["@apriltag"],
+        "//conditions:default": [],
+    }),
+    linkopts = select({
+        "@platforms//os:macos": ["-Wl,-sectcreate,__TEXT,__info_plist,$(location Info.plist)"],
+        "//conditions:default": [],
+    }),
+    deps = [
+        "//core:camera_source",
+        "//core:field_layout",
+        "//core:frame",
+    ],
+)

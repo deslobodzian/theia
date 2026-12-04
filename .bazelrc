@@ -1,0 +1,8 @@
+common --enable_bzlmod
+build --enable_platform_specific_config
+build --experimental_cc_implementation_deps
+build --cxxopt=-std=c++20
+build --copt=-O3
+build:macos --macos_minimum_os=13.4 --host_macos_minimum_os=13.4
+build:asan --copt=-fsanitize=address,undefined --linkopt=-fsanitize=address,undefined
+build:asan --copt=-fno-omit-frame-pointer --copt=-O1 --cxxopt=-O1

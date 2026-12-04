@@ -1,0 +1,97 @@
+# vision
+
+Standalone, reusable C++20 robotics vision stack powered by [`gpu-apriltags`](https://github.com/deslobodzian/gpu-apriltags) (Apple Silicon Metal + FP64 pose engine), with native camera capture (AVFoundation on macOS, V4L2 on Linux), an extensible detection API, **NetworkTables 4.1** and **`talOS`** communication adapters, and a modern live Web UI.
+
+## Architecture
+
+```text
+gpu-apriltags (submodule: Metal GPU detector + zero-dep C++20 FP64 pose engine)
+      ▲
+      │
+   vision/ (zero talOS deps at root! builds in seconds with zero OpenCV)
+   ├── core/              Frame, FrameMailbox, V4L2/AVF/Synthetic capture,
+   │                      VisionPipeline (GPU Metal + CPU AprilTag3 fallback +
+   │                      extensible custom object detector hooks), WPILib field
+   │                      layouts, 3D tag rasterizer, v2 frame recorder
+   ├── adapters/
+   │   ├── networktables/ Pure C++20 WPILib NT4.1 client (struct:Pose3d/Pose2d,
+   │   │                  RTT clock sync, inbound gyro yaw -> MegaTag2 IMU MAP)
+   │   └── talos/         Nested Bzlmod sub-module (@talos_vision): reusable
+   │                      talos::Node camera node + Starlark macro (invisible
+   │                      to non-talOS consumers via .bazelignore)
+   ├── server/            Embedded HTTP/1.1 + WebSocket server (synchronized
+   │                      VIS1 binary frame + detection streaming + REST API)
+   └── web/               Modern React + TypeScript + Vite live detection console
+```
+
+## Quick Start
+
+### 1. Clone (with `gpu-apriltags` submodule)
+
+```sh
+git clone --recurse-submodules https://github.com/deslobodzian/vision.git
+```
+
+### 2. Build & Test Core, NetworkTables 4.1, and Server
+
+```sh
+bazel test //...
+```
+
+### 3. Build the Web UI & Launch Live Detection Console (Demo Mode)
+
+```sh
+(cd web && pnpm install && pnpm build)
+bazel run //server:vision_server -- --demo --port 5805 --web-dir "$PWD/web/dist"
+# Open http://localhost:5805
+```
+
+To open a physical camera and stream poses to an FRC RoboRIO via NetworkTables 4.1:
+
+```sh
+bazel run //server:vision_server -- \
+  --camera /dev/video0 \
+  --layout "$PWD/core/data/2026-rebuilt-welded.json" \
+  --nt-team 5687 \
+  --port 5805 \
+  --web-dir "$PWD/web/dist"
+```
+
+### 4. Using in a `talOS` Robot Repo (e.g., `2026-robot`)
+
+Add `vision` as a submodule, then wire the root overrides in `MODULE.bazel`:
+
+```starlark
+bazel_dep(name = "talos", version = "0.1.0")
+local_path_override(module_name = "talos", path = "talos")
+
+bazel_dep(name = "vision", version = "0.1.0")
+local_path_override(module_name = "vision", path = "vision")
+
+bazel_dep(name = "talos_vision", version = "0.1.0")
+local_path_override(module_name = "talos_vision", path = "vision/adapters/talos")
+
+bazel_dep(name = "gpu_apriltags", version = "0.1.0")
+local_path_override(module_name = "gpu_apriltags", path = "vision/third_party/gpu-apriltags")
+```
+
+Declare camera nodes in `main_processor/vision/BUILD`:
+
+```starlark
+load("@talos_vision//:vision_node.bzl", "talos_vision_cameras")
+
+talos_vision_cameras(
+    name = "messages",
+    cameras = ["front_left_camera", "front_right_camera"],
+)
+```
+
+Test the `talOS` adapter standalone (expects a sibling `../talOS` checkout):
+
+```sh
+(cd adapters/talos && bazel test //:node_test)
+```
+
+## Private Submodule CI Setup
+
+In GitHub repo/org secrets, add a fine-grained PAT (or GitHub App token) named `SUBMODULE_READ_TOKEN` with **`Contents: Read`** on `gpu-apriltags` (and `vision`/`talOS` if private). `.github/workflows/ci.yaml` passes it to `actions/checkout` with `submodules: recursive`.
