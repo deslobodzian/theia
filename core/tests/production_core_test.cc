@@ -447,6 +447,10 @@ TEST(CalibrationSessionTest, FisheyeAndRenderedAprilTagEndToEnd) {
   EXPECT_EQ(f_res.record.quality_label, "Good");
   EXPECT_NEAR(f_res.record.camera_model.fx, fisheye.fx, 8.0);
   EXPECT_NEAR(f_res.record.camera_model.fisheye_k[0], fisheye.fisheye_k[0], 0.02);
+  // High-order Kannala-Brandt terms (theta^7, theta^9) must remain damped
+  // rather than oscillating wildly when calibration views span <= ~45 deg.
+  EXPECT_LT(std::abs(f_res.record.camera_model.fisheye_k[2]), 0.08);
+  EXPECT_LT(std::abs(f_res.record.camera_model.fisheye_k[3]), 0.05);
 
   // 2. Heavy noise triggers Poor quality classification (>= 0.80 px)
   CalibrationSession noisy_sess;
