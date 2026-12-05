@@ -103,8 +103,17 @@ class CpuAprilTagBackendImpl final : public DetectorBackend {
       td.hamming = det->hamming;
       td.decision_margin = static_cast<double>(det->decision_margin);
       td.center_px = {det->c[0], det->c[1]};
+      double max_edge = 0.0;
       for (int c = 0; c < 4; ++c) {
         td.corners_px[static_cast<size_t>(c)] = {det->p[c][0], det->p[c][1]};
+        const int next = (c + 1) % 4;
+        const double edge = std::hypot(det->p[next][0] - det->p[c][0],
+                                       det->p[next][1] - det->p[c][1]);
+        max_edge = std::max(max_edge, edge);
+      }
+      if (settings_.min_tag_px > 0 &&
+          max_edge < static_cast<double>(settings_.min_tag_px)) {
+        continue;
       }
       out.tags.push_back(std::move(td));
     }

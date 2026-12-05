@@ -326,7 +326,28 @@ struct MpReader {
     return false;
   }
 
-  bool ReadValue(Nt4Value& out) {
+  bool ReadString(std::string& out) {
+    if (!Has(1)) return false;
+    const uint8_t b = U8();
+    size_t n = 0;
+    if ((b & 0xE0u) == 0xA0u) {
+      n = b & 0x1Fu;
+    } else if (b == 0xD9u && Has(1)) {
+      n = U8();
+    } else if (b == 0xDAu && Has(2)) {
+      n = U16();
+    } else if (b == 0xDBu && Has(4)) {
+      n = U32();
+    } else {
+      return false;
+    }
+    if (!Has(n)) return false;
+    out.assign(reinterpret_cast<const char*>(data + pos), n);
+    pos += n;
+    return true;
+  }
+
+  bool ReadValue(Nt4Value& out, int32_t hint_type_id = -1) {
     if (!Has(1)) return false;
     const uint8_t b = data[pos];
     if (b == 0xC2u) {
@@ -355,22 +376,8 @@ struct MpReader {
       return true;
     }
     if ((b & 0xE0u) == 0xA0u || b == 0xD9u || b == 0xDAu || b == 0xDBu) {
-      pos++;
-      size_t n = 0;
-      if ((b & 0xE0u) == 0xA0u) {
-        n = b & 0x1Fu;
-      } else if (b == 0xD9u && Has(1)) {
-        n = U8();
-      } else if (b == 0xDAu && Has(2)) {
-        n = U16();
-      } else if (b == 0xDBu && Has(4)) {
-        n = U32();
-      } else {
-        return false;
-      }
-      if (!Has(n)) return false;
-      std::string s(reinterpret_cast<const char*>(data + pos), n);
-      pos += n;
+      std::string s;
+      if (!ReadString(s)) return false;
       out = std::move(s);
       return true;
     }
@@ -396,11 +403,26 @@ struct MpReader {
       size_t n = 0;
       if (!ReadArrayLen(n)) return false;
       if (n == 0) {
-        out = std::vector<double>{};
+        if (hint_type_id == static_cast<int32_t>(Nt4TypeId::kStringArray)) {
+          out = std::vector<std::string>{};
+        } else if (hint_type_id == static_cast<int32_t>(Nt4TypeId::kIntArray)) {
+          out = std::vector<int64_t>{};
+        } else {
+          out = std::vector<double>{};
+        }
         return true;
       }
       if (!Has(1)) return false;
       const uint8_t elem0 = data[pos];
+      if ((elem0 & 0xE0u) == 0xA0u || elem0 == 0xD9u || elem0 == 0xDAu ||
+          elem0 == 0xDBu) {
+        std::vector<std::string> sarr(n);
+        for (size_t i = 0; i < n; ++i) {
+          if (!ReadString(sarr[i])) return false;
+        }
+        out = std::move(sarr);
+        return true;
+      }
       if (elem0 == 0xCBu || elem0 == 0xCAu) {
         std::vector<double> arr(n);
         for (size_t i = 0; i < n; ++i) {
@@ -462,6 +484,37 @@ std::string TeamNumberToRoboRioIp(int team_number) {
   const int hi = team_number / 100;
   const int lo = team_number % 100;
   return "10." + std::to_string(hi) + "." + std::to_string(lo) + ".2";
+}
+
+std::string SanitizeNt4TopicSegment(std::string_view raw) {
+  std::string out;
+  out.reserve(raw.size());
+  bool prev_us = false;
+  for (unsigned char c : raw) {
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || c == '-' || c == '_') {
+      out.push_back(static_cast<char>(c));
+      prev_us = (c == '_');
+    } else if (!prev_us && !out.empty()) {
+      out.push_back('_');
+      prev_us = true;
+    }
+  }
+  while (!out.empty() && out.back() == '_') out.pop_back();
+  return out.empty() ? std::string("camera") : out;
+}
+
+std::vector<uint8_t> EncodeWpilibRotation2dStruct(double yaw_rad) {
+  std::vector<uint8_t> out;
+  out.reserve(8);
+  AppendLeDouble(out, yaw_rad);
+  return out;
+}
+
+std::optional<double> DecodeWpilibRotation2dStruct(const uint8_t* data,
+                                                   size_t len) {
+  if (!data || len < 8) return std::nullopt;
+  return ReadLeDouble(data);
 }
 
 std::vector<uint8_t> EncodeWpilibPose2dStruct(const Pose2d& p) {
@@ -528,6 +581,9 @@ std::vector<uint8_t> EncodeNt4DataFrame(const Nt4BinaryFrame& frame) {
         } else if constexpr (std::is_same_v<T, std::vector<int64_t>>) {
           MpWriteArrayHeader(out, val.size());
           for (int64_t i : val) MpWriteInt(out, i);
+        } else if constexpr (std::is_same_v<T, std::vector<std::string>>) {
+          MpWriteArrayHeader(out, val.size());
+          for (const auto& s : val) MpWriteString(out, s);
         }
       },
       frame.value);
@@ -543,7 +599,8 @@ bool DecodeNt4DataFrames(const uint8_t* data, size_t len,
     Nt4BinaryFrame f;
     int64_t type_id = 0;
     if (!r.ReadInt(f.topic_id) || !r.ReadInt(f.timestamp_us) ||
-        !r.ReadInt(type_id) || !r.ReadValue(f.value)) {
+        !r.ReadInt(type_id) ||
+        !r.ReadValue(f.value, static_cast<int32_t>(type_id))) {
       return false;
     }
     f.type_id = static_cast<int32_t>(type_id);

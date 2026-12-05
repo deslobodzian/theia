@@ -1,0 +1,555 @@
+import {
+  decodeVisPacket,
+  type AppSnapshot,
+  type CalibrationStartRequest,
+  type CameraConfigPatch,
+  type ConnectionState,
+  type CopyFromCameraRequest,
+  type FaultScenarioId,
+  type FieldLayoutRequest,
+  type FusionConfigPatch,
+  type Nt4ConfigPatch,
+  type RecordedEntry,
+  type SnapshotCaptureResponse,
+  type StreamViewMode,
+  type Vis2Packet,
+} from '../types';
+
+export class TransportError extends Error {
+  readonly status: number;
+  readonly locked: boolean;
+
+  constructor(status: number, message: string, locked = status === 423) {
+    super(message);
+    this.name = 'TransportError';
+    this.status = status;
+    this.locked = locked;
+  }
+}
+
+export interface VisionTransportCallbacks {
+  onSnapshot: (snapshot: AppSnapshot) => void;
+  onPacket: (packet: Vis2Packet) => void;
+  onConnectionChange: (state: ConnectionState) => void;
+  onError?: (error: Error) => void;
+}
+
+export interface VisionTransport {
+  readonly mode: 'live' | 'replay';
+  start(callbacks: VisionTransportCallbacks): void;
+  stop(): void;
+  setStreamSelection(stableKey: string | null, view: StreamViewMode): void;
+
+  refreshState(): Promise<AppSnapshot>;
+  rescanCameras(): Promise<AppSnapshot>;
+  deleteCamera(stableKey: string): Promise<AppSnapshot>;
+  updateCameraConfig(
+    stableKey: string,
+    patch: CameraConfigPatch,
+  ): Promise<AppSnapshot>;
+  identifyCamera(stableKey: string): Promise<AppSnapshot>;
+  copyCameraSettings(
+    targetKey: string,
+    request: CopyFromCameraRequest,
+  ): Promise<AppSnapshot>;
+  captureSnapshot(stableKey: string): Promise<SnapshotCaptureResponse>;
+
+  calibrateStart(
+    stableKey: string,
+    opts?: CalibrationStartRequest,
+  ): Promise<AppSnapshot>;
+  calibrateCapture(stableKey: string): Promise<AppSnapshot>;
+  calibrateSolve(stableKey: string): Promise<AppSnapshot>;
+  calibrateCancel(stableKey: string): Promise<AppSnapshot>;
+
+  saveConfig(): Promise<AppSnapshot>;
+  exportConfig(): Promise<Record<string, unknown>>;
+  importConfig(config: Record<string, unknown>): Promise<AppSnapshot>;
+  setMatchLock(locked: boolean): Promise<AppSnapshot>;
+
+  updateNt4(patch: Nt4ConfigPatch): Promise<AppSnapshot>;
+  updateFusion(patch: FusionConfigPatch): Promise<AppSnapshot>;
+  setFieldLayout(request: FieldLayoutRequest): Promise<AppSnapshot>;
+  triggerFaultScenario(
+    scenario: FaultScenarioId,
+    cameraKey?: string,
+  ): Promise<AppSnapshot>;
+  listRecordings(): Promise<RecordedEntry[]>;
+  deleteRecording(filename: string): Promise<void>;
+  recordingDownloadUrl(filename: string): string;
+}
+
+export interface LiveTransportOptions {
+  /** Base HTTP origin (defaults to current window origin). */
+  httpBaseUrl?: string;
+  /** WebSocket URL (defaults to ws(s)://<host>/ws). */
+  wsUrl?: string;
+  /** Minimum reconnect backoff in ms (default 250). */
+  minBackoffMs?: number;
+  /** Maximum reconnect backoff in ms (default 5000). */
+  maxBackoffMs?: number;
+  /** Background state refresh poll interval in ms (default 2500). */
+  statePollMs?: number;
+}
+
+/**
+ * Production HTTP REST + auto-reconnecting WebSocket transport for the
+ * Mac mini vision_server. Recovers seamlessly after reboot or cable pull
+ * without requiring a browser page reload.
+ */
+export class LiveVisionTransport implements VisionTransport {
+  readonly mode = 'live' as const;
+
+  private readonly httpBaseUrl: string;
+  private readonly wsUrlOverride?: string;
+  private readonly minBackoffMs: number;
+  private readonly maxBackoffMs: number;
+  private readonly statePollMs: number;
+
+  private callbacks: VisionTransportCallbacks | null = null;
+  private ws: WebSocket | null = null;
+  private stopped = true;
+  private backoffMs: number;
+  private reconnectTimer: number | null = null;
+  private pollTimer: number | null = null;
+  private pollInFlight = false;
+  private hasConnectedOnce = false;
+
+  private selectedCameraKey: string | null = null;
+  private viewMode: StreamViewMode = 'overview';
+
+  constructor(options: LiveTransportOptions = {}) {
+    this.httpBaseUrl = (options.httpBaseUrl ?? '').replace(/\/+$/, '');
+    this.wsUrlOverride = options.wsUrl;
+    this.minBackoffMs = options.minBackoffMs ?? 250;
+    this.maxBackoffMs = options.maxBackoffMs ?? 5000;
+    this.statePollMs = options.statePollMs ?? 2500;
+    this.backoffMs = this.minBackoffMs;
+  }
+
+  start(callbacks: VisionTransportCallbacks): void {
+    this.stop();
+    this.callbacks = callbacks;
+    this.stopped = false;
+    this.backoffMs = this.minBackoffMs;
+    this.hasConnectedOnce = false;
+
+    this.callbacks.onConnectionChange('connecting');
+    void this.pollStateQuietly();
+    this.connectWebSocket();
+
+    if (typeof window !== 'undefined' && this.statePollMs > 0) {
+      this.pollTimer = window.setInterval(() => {
+        void this.pollStateQuietly();
+      }, this.statePollMs);
+    }
+  }
+
+  stop(): void {
+    this.stopped = true;
+    if (this.reconnectTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.pollTimer !== null && typeof window !== 'undefined') {
+      window.clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+    if (this.ws) {
+      const sock = this.ws;
+      this.ws = null;
+      sock.onopen = null;
+      sock.onmessage = null;
+      sock.onerror = null;
+      sock.onclose = null;
+      try {
+        sock.close();
+      } catch {
+        // Ignore close errors during teardown
+      }
+    }
+    this.callbacks?.onConnectionChange('disconnected');
+    this.callbacks = null;
+  }
+
+  setStreamSelection(stableKey: string | null, view: StreamViewMode): void {
+    const changed =
+      this.selectedCameraKey !== stableKey || this.viewMode !== view;
+    this.selectedCameraKey = stableKey;
+    this.viewMode = view;
+    if (changed) {
+      this.sendStreamSelection();
+    }
+  }
+
+  private resolveWsUrl(): string {
+    if (this.wsUrlOverride) return this.wsUrlOverride;
+    if (this.httpBaseUrl) {
+      const wsBase = this.httpBaseUrl.replace(/^http/i, 'ws');
+      return `${wsBase}/ws`;
+    }
+    if (typeof window !== 'undefined') {
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      return `${proto}//${window.location.host}/ws`;
+    }
+    return 'ws://127.0.0.1:5805/ws';
+  }
+
+  private sendStreamSelection(): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    try {
+      this.ws.send(
+        JSON.stringify({
+          select_camera: this.selectedCameraKey ?? '',
+          view: this.viewMode,
+        }),
+      );
+    } catch {
+      // Socket may be closing; next open will resend selection.
+    }
+  }
+
+  private connectWebSocket(): void {
+    if (this.stopped || typeof WebSocket === 'undefined') return;
+    const url = this.resolveWsUrl();
+    let sock: WebSocket;
+    try {
+      sock = new WebSocket(url);
+    } catch {
+      this.scheduleReconnect();
+      return;
+    }
+    sock.binaryType = 'arraybuffer';
+    this.ws = sock;
+
+    sock.onopen = () => {
+      if (this.stopped || this.ws !== sock) return;
+      this.backoffMs = this.minBackoffMs;
+      this.hasConnectedOnce = true;
+      this.callbacks?.onConnectionChange('connected');
+      this.sendStreamSelection();
+      void this.pollStateQuietly();
+    };
+
+    sock.onmessage = (ev: MessageEvent) => {
+      if (this.stopped || this.ws !== sock) return;
+      if (ev.data instanceof ArrayBuffer) {
+        const pkt = decodeVisPacket(ev.data);
+        if (pkt) {
+          this.callbacks?.onPacket(pkt);
+        }
+        return;
+      }
+      if (typeof ev.data === 'string') {
+        try {
+          const msg = JSON.parse(ev.data) as {
+            type?: string;
+            snapshot?: AppSnapshot;
+          };
+          if (msg.type === 'state' && msg.snapshot) {
+            this.callbacks?.onSnapshot(msg.snapshot);
+          }
+        } catch {
+          // Ignore malformed control frame
+        }
+      }
+    };
+
+    sock.onerror = () => {
+      // onclose handles reconnect scheduling
+    };
+
+    sock.onclose = () => {
+      if (this.ws === sock) {
+        this.ws = null;
+      }
+      if (this.stopped) return;
+      this.callbacks?.onConnectionChange(
+        this.hasConnectedOnce ? 'reconnecting' : 'connecting',
+      );
+      this.scheduleReconnect();
+    };
+  }
+
+  private scheduleReconnect(): void {
+    if (this.stopped || this.reconnectTimer !== null) return;
+    if (typeof window === 'undefined') return;
+    const delay = this.backoffMs;
+    this.backoffMs = Math.min(this.maxBackoffMs, this.backoffMs * 2);
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = null;
+      this.connectWebSocket();
+    }, delay);
+  }
+
+  private async pollStateQuietly(): Promise<void> {
+    if (this.stopped || this.pollInFlight) return;
+    this.pollInFlight = true;
+    try {
+      const snap = await this.requestJson<AppSnapshot>('GET', '/api/state');
+      if (!this.stopped) {
+        this.callbacks?.onSnapshot(snap);
+      }
+    } catch {
+      // Server may be rebooting or offline; reconnect loop handles recovery.
+    } finally {
+      this.pollInFlight = false;
+    }
+  }
+
+  private async requestJson<T>(
+    method: 'GET' | 'POST' | 'DELETE',
+    path: string,
+    body?: unknown,
+  ): Promise<T> {
+    const url = `${this.httpBaseUrl}${path}`;
+    const init: RequestInit = {
+      method,
+      cache: 'no-store',
+    };
+    if (body !== undefined) {
+      init.headers = {'Content-Type': 'application/json'};
+      init.body = JSON.stringify(body);
+    }
+
+    let res: Response;
+    try {
+      res = await fetch(url, init);
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? `Vision server unreachable: ${err.message}`
+          : 'Vision server unreachable';
+      throw new TransportError(0, msg, false);
+    }
+
+    if (!res.ok) {
+      let detail = `${res.status} ${res.statusText}`;
+      let locked = res.status === 423;
+      try {
+        const errJson = (await res.json()) as {
+          error?: string;
+          match_lock?: boolean;
+        };
+        if (errJson.error) detail = errJson.error;
+        if (errJson.match_lock) locked = true;
+      } catch {
+        // Non-JSON error body
+      }
+      if (locked && !detail.toLowerCase().includes('lock')) {
+        detail = `Match Lock is active — unlock before changing settings (${detail}).`;
+      }
+      throw new TransportError(res.status, detail, locked);
+    }
+
+    if (res.status === 204) {
+      return undefined as T;
+    }
+    const text = await res.text();
+    if (!text.trim()) {
+      return undefined as T;
+    }
+    return JSON.parse(text) as T;
+  }
+
+  private camPath(stableKey: string, suffix: string): string {
+    return `/api/cameras/${encodeURIComponent(stableKey)}${suffix}`;
+  }
+
+  async refreshState(): Promise<AppSnapshot> {
+    const snap = await this.requestJson<AppSnapshot>('GET', '/api/state');
+    this.callbacks?.onSnapshot(snap);
+    return snap;
+  }
+
+  async rescanCameras(): Promise<AppSnapshot> {
+    const snap = await this.requestJson<AppSnapshot>('POST', '/api/cameras/rescan', {});
+    this.callbacks?.onSnapshot(snap);
+    return snap;
+  }
+
+  async deleteCamera(stableKey: string): Promise<AppSnapshot> {
+    const snap = await this.requestJson<AppSnapshot>(
+      'DELETE',
+      this.camPath(stableKey, ''),
+    );
+    this.callbacks?.onSnapshot(snap);
+    return snap;
+  }
+
+  async updateCameraConfig(
+    stableKey: string,
+    patch: CameraConfigPatch,
+  ): Promise<AppSnapshot> {
+    // Normalize extrinsics so both radians and degrees are always consistent.
+    const payload: CameraConfigPatch = {...patch};
+    if (patch.extrinsics) {
+      const e = {...patch.extrinsics};
+      const D2R = Math.PI / 180;
+      const R2D = 180 / Math.PI;
+      if (e.roll_deg !== undefined && e.roll_rad === undefined) e.roll_rad = e.roll_deg * D2R;
+      if (e.pitch_deg !== undefined && e.pitch_rad === undefined) e.pitch_rad = e.pitch_deg * D2R;
+      if (e.yaw_deg !== undefined && e.yaw_rad === undefined) e.yaw_rad = e.yaw_deg * D2R;
+      if (e.roll_rad !== undefined && e.roll_deg === undefined) e.roll_deg = e.roll_rad * R2D;
+      if (e.pitch_rad !== undefined && e.pitch_deg === undefined) e.pitch_deg = e.pitch_rad * R2D;
+      if (e.yaw_rad !== undefined && e.yaw_deg === undefined) e.yaw_deg = e.yaw_rad * R2D;
+      payload.extrinsics = e;
+    }
+    const snap = await this.requestJson<AppSnapshot>(
+      'POST',
+      this.camPath(stableKey, '/config'),
+      payload,
+    );
+    this.callbacks?.onSnapshot(snap);
+    return snap;
+  }
+
+  async identifyCamera(stableKey: string): Promise<AppSnapshot> {
+    const snap = await this.requestJson<AppSnapshot>(
+      'POST',
+      this.camPath(stableKey, '/identify'),
+      {},
+    );
+    this.callbacks?.onSnapshot(snap);
+    return snap;
+  }
+
+  async copyCameraSettings(
+    targetKey: string,
+    request: CopyFromCameraRequest,
+  ): Promise<AppSnapshot> {
+    const snap = await this.requestJson<AppSnapshot>(
+      'POST',
+      this.camPath(targetKey, '/copy-from'),
+      request,
+    );
+    this.callbacks?.onSnapshot(snap);
+    return snap;
+  }
+
+  async captureSnapshot(stableKey: string): Promise<SnapshotCaptureResponse> {
+    return this.requestJson<SnapshotCaptureResponse>(
+      'POST',
+      this.camPath(stableKey, '/snapshot'),
+      {},
+    );
+  }
+
+  async calibrateStart(
+    stableKey: string,
+    opts?: CalibrationStartRequest,
+  ): Promise<AppSnapshot> {
+    const snap = await this.requestJson<AppSnapshot>(
+      'POST',
+      this.camPath(stableKey, '/calibrate/start'),
+      opts ?? {},
+    );
+    this.callbacks?.onSnapshot(snap);
+    return snap;
+  }
+
+  async calibrateCapture(stableKey: string): Promise<AppSnapshot> {
+    const snap = await this.requestJson<AppSnapshot>(
+      'POST',
+      this.camPath(stableKey, '/calibrate/capture'),
+      {},
+    );
+    this.callbacks?.onSnapshot(snap);
+    return snap;
+  }
+
+  async calibrateSolve(stableKey: string): Promise<AppSnapshot> {
+    const snap = await this.requestJson<AppSnapshot>(
+      'POST',
+      this.camPath(stableKey, '/calibrate/solve'),
+      {},
+    );
+    this.callbacks?.onSnapshot(snap);
+    return snap;
+  }
+
+  async calibrateCancel(stableKey: string): Promise<AppSnapshot> {
+    const snap = await this.requestJson<AppSnapshot>(
+      'POST',
+      this.camPath(stableKey, '/calibrate/cancel'),
+      {},
+    );
+    this.callbacks?.onSnapshot(snap);
+    return snap;
+  }
+
+  async saveConfig(): Promise<AppSnapshot> {
+    const snap = await this.requestJson<AppSnapshot>('POST', '/api/config/save', {});
+    this.callbacks?.onSnapshot(snap);
+    return snap;
+  }
+
+  async exportConfig(): Promise<Record<string, unknown>> {
+    return this.requestJson<Record<string, unknown>>('GET', '/api/config/export');
+  }
+
+  async importConfig(config: Record<string, unknown>): Promise<AppSnapshot> {
+    const snap = await this.requestJson<AppSnapshot>(
+      'POST',
+      '/api/config/import',
+      config,
+    );
+    this.callbacks?.onSnapshot(snap);
+    return snap;
+  }
+
+  async setMatchLock(locked: boolean): Promise<AppSnapshot> {
+    const snap = await this.requestJson<AppSnapshot>(
+      'POST',
+      '/api/config/match-lock',
+      {locked},
+    );
+    this.callbacks?.onSnapshot(snap);
+    return snap;
+  }
+
+  async updateNt4(patch: Nt4ConfigPatch): Promise<AppSnapshot> {
+    const snap = await this.requestJson<AppSnapshot>('POST', '/api/nt4', patch);
+    this.callbacks?.onSnapshot(snap);
+    return snap;
+  }
+
+  async updateFusion(patch: FusionConfigPatch): Promise<AppSnapshot> {
+    const snap = await this.requestJson<AppSnapshot>('POST', '/api/fusion', patch);
+    this.callbacks?.onSnapshot(snap);
+    return snap;
+  }
+
+  async setFieldLayout(request: FieldLayoutRequest): Promise<AppSnapshot> {
+    const snap = await this.requestJson<AppSnapshot>('POST', '/api/layout', request);
+    this.callbacks?.onSnapshot(snap);
+    return snap;
+  }
+
+  async triggerFaultScenario(
+    scenario: FaultScenarioId,
+    cameraKey?: string,
+  ): Promise<AppSnapshot> {
+    const snap = await this.requestJson<AppSnapshot>('POST', '/api/sim/fault', {
+      scenario,
+      ...(cameraKey ? {camera_key: cameraKey} : {}),
+    });
+    this.callbacks?.onSnapshot(snap);
+    return snap;
+  }
+
+  async listRecordings(): Promise<RecordedEntry[]> {
+    return this.requestJson<RecordedEntry[]>('GET', '/api/recordings');
+  }
+
+  async deleteRecording(filename: string): Promise<void> {
+    await this.requestJson<unknown>(
+      'DELETE',
+      `/api/recordings/${encodeURIComponent(filename)}`,
+    );
+  }
+
+  recordingDownloadUrl(filename: string): string {
+    return `${this.httpBaseUrl}/api/recordings/${encodeURIComponent(filename)}`;
+  }
+}

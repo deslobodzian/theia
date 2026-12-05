@@ -1,0 +1,1475 @@
+#include "core/calibration_session.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <limits>
+#include <unordered_set>
+
+#include "gpu_apriltags/pose.hpp"
+
+namespace vision {
+namespace {
+
+std::string DistortionModelName(gpu_apriltags::DistortionModel m) {
+  switch (m) {
+    case gpu_apriltags::DistortionModel::None:
+      return "pinhole";
+    case gpu_apriltags::DistortionModel::BrownConrady:
+      return "brown_conrady";
+    case gpu_apriltags::DistortionModel::KannalaBrandt:
+      return "kannala_brandt";
+  }
+  return "brown_conrady";
+}
+
+// Symmetric cyclic Jacobi eigensolver for 5x5 matrix (used for zero-skew Zhang B).
+bool JacobiEigen5x5(const std::array<double, 25>& A_in,
+                    std::array<double, 5>& evals,
+                    std::array<double, 25>& evecs) noexcept {
+  std::array<double, 25> A = A_in;
+  evecs.fill(0.0);
+  for (int i = 0; i < 5; ++i) evecs[i * 5 + i] = 1.0;
+
+  for (int sweep = 0; sweep < 60; ++sweep) {
+    double max_off = 0.0;
+    for (int p = 0; p < 5; ++p) {
+      for (int q = p + 1; q < 5; ++q) {
+        max_off = std::max(max_off, std::abs(A[p * 5 + q]));
+      }
+    }
+    if (max_off < 1e-15) break;
+
+    for (int p = 0; p < 5; ++p) {
+      for (int q = p + 1; q < 5; ++q) {
+        const double apq = A[p * 5 + q];
+        if (std::abs(apq) < 1e-15) continue;
+        const double app = A[p * 5 + p];
+        const double aqq = A[q * 5 + q];
+        const double tau = (aqq - app) / (2.0 * apq);
+        const double t =
+            (tau >= 0.0) ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
+                         : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
+        const double c = 1.0 / std::sqrt(1.0 + t * t);
+        const double s = t * c;
+
+        A[p * 5 + p] = app - t * apq;
+        A[q * 5 + q] = aqq + t * apq;
+        A[p * 5 + q] = 0.0;
+        A[q * 5 + p] = 0.0;
+
+        for (int r = 0; r < 5; ++r) {
+          if (r == p || r == q) continue;
+          const double arp = A[r * 5 + p];
+          const double arq = A[r * 5 + q];
+          A[r * 5 + p] = A[p * 5 + r] = c * arp - s * arq;
+          A[r * 5 + q] = A[q * 5 + r] = s * arp + c * arq;
+        }
+        for (int r = 0; r < 5; ++r) {
+          const double vrp = evecs[r * 5 + p];
+          const double vrq = evecs[r * 5 + q];
+          evecs[r * 5 + p] = c * vrp - s * vrq;
+          evecs[r * 5 + q] = s * vrp + c * vrq;
+        }
+      }
+    }
+  }
+
+  for (int i = 0; i < 5; ++i) evals[i] = A[i * 5 + i];
+  for (int i = 0; i < 5; ++i) {
+    int best = i;
+    for (int j = i + 1; j < 5; ++j) {
+      if (evals[j] < evals[best]) best = j;
+    }
+    if (best != i) {
+      std::swap(evals[i], evals[best]);
+      for (int r = 0; r < 5; ++r) {
+        std::swap(evecs[r * 5 + i], evecs[r * 5 + best]);
+      }
+    }
+  }
+  return true;
+}
+
+// Solves small N x N linear system A * x = b via Gaussian elimination with
+// partial pivoting (N <= 9).
+bool SolveLinearSmall(int n, std::vector<double> A, std::vector<double> b,
+                      std::vector<double>& x) {
+  x.assign(static_cast<size_t>(n), 0.0);
+  for (int k = 0; k < n; ++k) {
+    int piv = k;
+    double best = std::abs(A[static_cast<size_t>(k * n + k)]);
+    for (int r = k + 1; r < n; ++r) {
+      const double v = std::abs(A[static_cast<size_t>(r * n + k)]);
+      if (v > best) {
+        best = v;
+        piv = r;
+      }
+    }
+    if (!(best > 1e-14) || !std::isfinite(best)) return false;
+    if (piv != k) {
+      for (int c = k; c < n; ++c) {
+        std::swap(A[static_cast<size_t>(k * n + c)],
+                  A[static_cast<size_t>(piv * n + c)]);
+      }
+      std::swap(b[static_cast<size_t>(k)], b[static_cast<size_t>(piv)]);
+    }
+    const double diag = A[static_cast<size_t>(k * n + k)];
+    for (int r = k + 1; r < n; ++r) {
+      const double f = A[static_cast<size_t>(r * n + k)] / diag;
+      for (int c = k; c < n; ++c) {
+        A[static_cast<size_t>(r * n + c)] -=
+            f * A[static_cast<size_t>(k * n + c)];
+      }
+      b[static_cast<size_t>(r)] -= f * b[static_cast<size_t>(k)];
+    }
+  }
+  for (int k = n - 1; k >= 0; --k) {
+    double sum = b[static_cast<size_t>(k)];
+    for (int c = k + 1; c < n; ++c) {
+      sum -= A[static_cast<size_t>(k * n + c)] * x[static_cast<size_t>(c)];
+    }
+    const double diag = A[static_cast<size_t>(k * n + k)];
+    if (!(std::abs(diag) > 1e-14)) return false;
+    x[static_cast<size_t>(k)] = sum / diag;
+    if (!std::isfinite(x[static_cast<size_t>(k)])) return false;
+  }
+  return true;
+}
+
+bool InvertSpd6x6(const gpu_apriltags::Mat6& A,
+                  gpu_apriltags::Mat6& A_inv) noexcept {
+  for (int col = 0; col < 6; ++col) {
+    gpu_apriltags::Vec6 e{};
+    e.fill(0.0);
+    e[static_cast<size_t>(col)] = 1.0;
+    gpu_apriltags::Vec6 sol{};
+    if (!gpu_apriltags::cholesky_solve_6x6(A, e, sol)) return false;
+    for (int row = 0; row < 6; ++row) {
+      A_inv[static_cast<size_t>(row * 6 + col)] = sol[static_cast<size_t>(row)];
+    }
+  }
+  return true;
+}
+
+bool EstimateHomographyDLT(const std::vector<CalibrationPoint>& pts,
+                           gpu_apriltags::Mat3& H_out) {
+  if (pts.size() < 4) return false;
+  const double inv_n = 1.0 / static_cast<double>(pts.size());
+
+  double mx = 0.0, my = 0.0, mu = 0.0, mv = 0.0;
+  for (const auto& p : pts) {
+    mx += p.obj_x_m;
+    my += p.obj_y_m;
+    mu += p.img_u_px;
+    mv += p.img_v_px;
+  }
+  mx *= inv_n;
+  my *= inv_n;
+  mu *= inv_n;
+  mv *= inv_n;
+
+  double do_sum = 0.0, di_sum = 0.0;
+  for (const auto& p : pts) {
+    do_sum += std::hypot(p.obj_x_m - mx, p.obj_y_m - my);
+    di_sum += std::hypot(p.img_u_px - mu, p.img_v_px - mv);
+  }
+  const double do_mean = do_sum * inv_n;
+  const double di_mean = di_sum * inv_n;
+  if (!(do_mean > 1e-9) || !(di_mean > 1e-6)) return false;
+
+  const double so = std::sqrt(2.0) / do_mean;
+  const double si = std::sqrt(2.0) / di_mean;
+
+  const gpu_apriltags::Mat3 T_obj = {so, 0.0, -so * mx, 0.0, so, -so * my,
+                                     0.0, 0.0, 1.0};
+  const gpu_apriltags::Mat3 T_img_inv = {1.0 / si, 0.0, mu,  0.0, 1.0 / si,
+                                         mv,       0.0, 0.0, 1.0};
+
+  std::array<double, 81> M{};
+  M.fill(0.0);
+  for (const auto& p : pts) {
+    const double x = so * (p.obj_x_m - mx);
+    const double y = so * (p.obj_y_m - my);
+    const double u = si * (p.img_u_px - mu);
+    const double v = si * (p.img_v_px - mv);
+
+    const std::array<double, 9> r1 = {-x, -y, -1.0, 0.0, 0.0, 0.0,
+                                      u * x, u * y, u};
+    const std::array<double, 9> r2 = {0.0, 0.0, 0.0, -x, -y, -1.0,
+                                      v * x, v * y, v};
+    for (int i = 0; i < 9; ++i) {
+      for (int j = i; j < 9; ++j) {
+        M[static_cast<size_t>(i * 9 + j)] += r1[i] * r1[j] + r2[i] * r2[j];
+      }
+    }
+  }
+  for (int i = 0; i < 9; ++i) {
+    for (int j = 0; j < i; ++j) {
+      M[static_cast<size_t>(i * 9 + j)] = M[static_cast<size_t>(j * 9 + i)];
+    }
+  }
+
+  std::array<double, 9> evals{};
+  std::array<double, 81> evecs{};
+  if (!gpu_apriltags::jacobi_eigen_symmetric_9x9(M, evals, evecs)) {
+    return false;
+  }
+
+  gpu_apriltags::Mat3 H_norm{};
+  for (int i = 0; i < 9; ++i) {
+    H_norm[static_cast<size_t>(i)] = evecs[static_cast<size_t>(i * 9 + 0)];
+  }
+  gpu_apriltags::Mat3 H =
+      gpu_apriltags::mat3_mul(T_img_inv, gpu_apriltags::mat3_mul(H_norm, T_obj));
+
+  if (std::abs(H[8]) > 1e-12) {
+    const double inv = 1.0 / H[8];
+    for (double& v : H) v *= inv;
+  }
+  const double det = gpu_apriltags::mat3_det(H);
+  if (!std::isfinite(det) || std::abs(det) < 1e-12) return false;
+  H_out = H;
+  return true;
+}
+
+std::array<double, 5> ZhangVij(const gpu_apriltags::Mat3& H, int i, int j) {
+  const double hi0 = H[0 * 3 + i], hi1 = H[1 * 3 + i], hi2 = H[2 * 3 + i];
+  const double hj0 = H[0 * 3 + j], hj1 = H[1 * 3 + j], hj2 = H[2 * 3 + j];
+  return {
+      hi0 * hj0,
+      hi1 * hj1,
+      hi0 * hj2 + hi2 * hj0,
+      hi1 * hj2 + hi2 * hj1,
+      hi2 * hj2,
+  };
+}
+
+void InitializeIntrinsicsZhang(const std::vector<gpu_apriltags::Mat3>& Hs,
+                               int width, int height,
+                               gpu_apriltags::CameraModel& cam) {
+  const double cx0 = 0.5 * static_cast<double>(width);
+  const double cy0 = 0.5 * static_cast<double>(height);
+  const double scale = 0.5 * static_cast<double>(std::max(width, height));
+
+  cam.fx = 0.85 * static_cast<double>(width);
+  cam.fy = 0.85 * static_cast<double>(width);
+  cam.cx = cx0;
+  cam.cy = cy0;
+
+  if (Hs.size() < 3) return;
+
+  const gpu_apriltags::Mat3 S = {1.0 / scale, 0.0,         -cx0 / scale,
+                                 0.0,         1.0 / scale, -cy0 / scale,
+                                 0.0,         0.0,         1.0};
+
+  std::array<double, 25> VtV{};
+  VtV.fill(0.0);
+
+  for (const auto& H : Hs) {
+    const gpu_apriltags::Mat3 Hn = gpu_apriltags::mat3_mul(S, H);
+    const auto v12 = ZhangVij(Hn, 0, 1);
+    const auto v11 = ZhangVij(Hn, 0, 0);
+    const auto v22 = ZhangVij(Hn, 1, 1);
+    std::array<double, 5> diff{};
+    for (int k = 0; k < 5; ++k) diff[k] = v11[k] - v22[k];
+
+    for (int r = 0; r < 5; ++r) {
+      for (int c = r; c < 5; ++c) {
+        VtV[static_cast<size_t>(r * 5 + c)] += v12[r] * v12[c] + diff[r] * diff[c];
+      }
+    }
+  }
+  for (int r = 0; r < 5; ++r) {
+    for (int c = 0; c < r; ++c) {
+      VtV[static_cast<size_t>(r * 5 + c)] = VtV[static_cast<size_t>(c * 5 + r)];
+    }
+  }
+
+  std::array<double, 5> evals{};
+  std::array<double, 25> evecs{};
+  if (!JacobiEigen5x5(VtV, evals, evecs)) return;
+
+  std::array<double, 5> b{};
+  for (int i = 0; i < 5; ++i) b[i] = evecs[static_cast<size_t>(i * 5 + 0)];
+  if (b[0] < 0.0) {
+    for (double& v : b) v = -v;
+  }
+
+  if (!(b[0] > 1e-12) || !(b[1] > 1e-12)) return;
+  const double cx_n = -b[2] / b[0];
+  const double cy_n = -b[3] / b[1];
+  const double lambda = b[4] - (b[2] * b[2]) / b[0] - (b[3] * b[3]) / b[1];
+  if (!(lambda > 1e-12)) return;
+
+  const double fx = scale * std::sqrt(lambda / b[0]);
+  const double fy = scale * std::sqrt(lambda / b[1]);
+  const double cx = scale * cx_n + cx0;
+  const double cy = scale * cy_n + cy0;
+
+  if (std::isfinite(fx) && std::isfinite(fy) && std::isfinite(cx) &&
+      std::isfinite(cy) && fx > 0.2 * width && fx < 5.0 * width &&
+      fy > 0.2 * height && fy < 5.0 * height && cx > 0.1 * width &&
+      cx < 0.9 * width && cy > 0.1 * height && cy < 0.9 * height) {
+    cam.fx = fx;
+    cam.fy = fy;
+    cam.cx = cx;
+    cam.cy = cy;
+  }
+}
+
+gpu_apriltags::SE3 PoseFromHomography(const gpu_apriltags::Mat3& H,
+                                      const gpu_apriltags::CameraModel& cam) {
+  const gpu_apriltags::Mat3 K_inv = {1.0 / cam.fx, 0.0,          -cam.cx / cam.fx,
+                                     0.0,          1.0 / cam.fy, -cam.cy / cam.fy,
+                                     0.0,          0.0,          1.0};
+  const gpu_apriltags::Vec3 h1 = {H[0], H[3], H[6]};
+  const gpu_apriltags::Vec3 h2 = {H[1], H[4], H[7]};
+  const gpu_apriltags::Vec3 h3 = {H[2], H[5], H[8]};
+
+  const gpu_apriltags::Vec3 a1 = gpu_apriltags::mat3_vec(K_inv, h1);
+  const gpu_apriltags::Vec3 a2 = gpu_apriltags::mat3_vec(K_inv, h2);
+  const gpu_apriltags::Vec3 a3 = gpu_apriltags::mat3_vec(K_inv, h3);
+
+  const double n1 = gpu_apriltags::vec3_norm(a1);
+  const double n2 = gpu_apriltags::vec3_norm(a2);
+  double s = (n1 + n2 > 1e-12) ? (2.0 / (n1 + n2)) : 1.0;
+  if (s * a3[2] < 0.0) s = -s;
+
+  const gpu_apriltags::Vec3 r1 = gpu_apriltags::vec3_scale(a1, s);
+  const gpu_apriltags::Vec3 r2 = gpu_apriltags::vec3_scale(a2, s);
+  const gpu_apriltags::Vec3 r3 = gpu_apriltags::vec3_cross(r1, r2);
+  const gpu_apriltags::Vec3 t = gpu_apriltags::vec3_scale(a3, s);
+
+  gpu_apriltags::SE3 T;
+  T.R = gpu_apriltags::project_to_so3(
+      {r1[0], r2[0], r3[0], r1[1], r2[1], r3[1], r1[2], r2[2], r3[2]});
+  T.t = t;
+  if (!(T.t[2] > 0.05)) T.t[2] = 1.0;
+  return T;
+}
+
+double HuberLoss(double e, double delta) noexcept {
+  if (!(delta > 0.0) || e <= delta) return 0.5 * e * e;
+  return delta * (e - 0.5 * delta);
+}
+
+double HuberWeight(double e, double delta) noexcept {
+  if (!(delta > 0.0) || e <= delta) return 1.0;
+  return delta / e;
+}
+
+double ComputeReprojCost(const std::vector<CalibrationFrameSample>& samples,
+                         const gpu_apriltags::CameraModel& cam,
+                         const std::vector<gpu_apriltags::SE3>& poses,
+                         double dist_reg_weight, double huber_delta_px,
+                         size_t* out_point_count = nullptr,
+                         double* out_raw_sq_sum = nullptr,
+                         std::vector<double>* out_frame_rms = nullptr) {
+  double loss_sum = 0.0;
+  double raw_sq_sum = 0.0;
+  size_t count = 0;
+  if (out_frame_rms) out_frame_rms->assign(samples.size(), 0.0);
+
+  for (size_t k = 0; k < samples.size(); ++k) {
+    const auto& T = poses[k];
+    double f_sq = 0.0;
+    size_t f_cnt = 0;
+    for (const auto& pt : samples[k].points) {
+      const gpu_apriltags::Vec3 pc =
+          T.transform_point({pt.obj_x_m, pt.obj_y_m, 0.0});
+      const auto pr = cam.project(pc);
+      if (!pr.valid) {
+        loss_sum += 1e8;
+        raw_sq_sum += 1e8;
+        f_sq += 1e8;
+      } else {
+        const double ru = pr.u - pt.img_u_px;
+        const double rv = pr.v - pt.img_v_px;
+        const double sq = ru * ru + rv * rv;
+        loss_sum += HuberLoss(std::sqrt(sq), huber_delta_px);
+        raw_sq_sum += sq;
+        f_sq += sq;
+      }
+      ++count;
+      ++f_cnt;
+    }
+    if (out_frame_rms && f_cnt > 0) {
+      (*out_frame_rms)[k] = std::sqrt(f_sq / static_cast<double>(f_cnt));
+    }
+  }
+  if (out_point_count) *out_point_count = count;
+  if (out_raw_sq_sum) *out_raw_sq_sum = raw_sq_sum;
+
+  double reg = 0.0;
+  if (dist_reg_weight > 0.0) {
+    if (cam.distortion_model == gpu_apriltags::DistortionModel::BrownConrady) {
+      reg = 0.5 * dist_reg_weight *
+            (cam.k1 * cam.k1 + cam.k2 * cam.k2 + cam.p1 * cam.p1 +
+             cam.p2 * cam.p2 + 2.0 * cam.k3 * cam.k3);
+    } else if (cam.distortion_model ==
+               gpu_apriltags::DistortionModel::KannalaBrandt) {
+      reg = 0.5 * dist_reg_weight *
+            (cam.fisheye_k[0] * cam.fisheye_k[0] +
+             cam.fisheye_k[1] * cam.fisheye_k[1] +
+             10.0 * cam.fisheye_k[2] * cam.fisheye_k[2] +
+             10.0 * cam.fisheye_k[3] * cam.fisheye_k[3]);
+    }
+  }
+  return loss_sum + reg;
+}
+
+// Schur-complement Huber-IRLS Levenberg-Marquardt joint intrinsic+extrinsic BA.
+// Supports Pinhole (P=4), Brown-Conrady k1,k2,p1,p2,k3 (P=9), and
+// Kannala-Brandt fk1..fk4 (P=8).
+void RunBundleAdjustmentLM(const std::vector<CalibrationFrameSample>& samples,
+                           gpu_apriltags::CameraModel& cam,
+                           std::vector<gpu_apriltags::SE3>& poses,
+                           bool optimize_distortion, int max_iters,
+                           double dist_reg_weight, double huber_delta_px) {
+  const bool has_dist =
+      optimize_distortion &&
+      cam.distortion_model != gpu_apriltags::DistortionModel::None;
+  const int P = !has_dist
+                    ? 4
+                    : (cam.distortion_model ==
+                               gpu_apriltags::DistortionModel::BrownConrady
+                           ? 9
+                           : 8);
+  const size_t M = samples.size();
+
+  double lambda = 1e-3;
+  double current_cost = ComputeReprojCost(
+      samples, cam, poses, has_dist ? dist_reg_weight : 0.0, huber_delta_px);
+
+  for (int iter = 0; iter < max_iters; ++iter) {
+    std::vector<double> U(static_cast<size_t>(P * P), 0.0);
+    std::vector<double> gc(static_cast<size_t>(P), 0.0);
+    std::vector<gpu_apriltags::Mat6> Vs(M, gpu_apriltags::mat6_zero());
+    std::vector<gpu_apriltags::Vec6> gks(M, gpu_apriltags::Vec6{});
+    std::vector<std::vector<double>> Ws(
+        M, std::vector<double>(static_cast<size_t>(P * 6), 0.0));
+
+    for (size_t k = 0; k < M; ++k) {
+      const auto& T = poses[k];
+      auto& Vk = Vs[k];
+      auto& gk = gks[k];
+      auto& Wk = Ws[k];
+
+      for (const auto& pt : samples[k].points) {
+        const gpu_apriltags::Vec3 pc =
+            T.transform_point({pt.obj_x_m, pt.obj_y_m, 0.0});
+        const auto pj = cam.project_with_jacobian(pc);
+        if (!pj.valid) continue;
+
+        const double ru = pj.u - pt.img_u_px;
+        const double rv = pj.v - pt.img_v_px;
+        const double w = HuberWeight(std::hypot(ru, rv), huber_delta_px);
+
+        const double X = pc[0], Y = pc[1], Z = pc[2];
+        const double inv_z = 1.0 / Z;
+        const double x = X * inv_z;
+        const double y = Y * inv_z;
+        double xd = 0.0, yd = 0.0;
+        cam.distort_normalized(x, y, xd, yd, nullptr);
+
+        // Intrinsic Jacobian (2 x P, max P = 9)
+        std::array<double, 9> Jc_u{};
+        std::array<double, 9> Jc_v{};
+        Jc_u[0] = xd;
+        Jc_v[0] = 0.0;
+        Jc_u[1] = 0.0;
+        Jc_v[1] = yd;
+        Jc_u[2] = 1.0;
+        Jc_v[2] = 0.0;
+        Jc_u[3] = 0.0;
+        Jc_v[3] = 1.0;
+
+        if (has_dist) {
+          if (cam.distortion_model ==
+              gpu_apriltags::DistortionModel::BrownConrady) {
+            const double x2 = x * x;
+            const double y2 = y * y;
+            const double xy = x * y;
+            const double r2 = x2 + y2;
+            const double r4 = r2 * r2;
+            const double r6 = r4 * r2;
+            Jc_u[4] = cam.fx * x * r2;
+            Jc_v[4] = cam.fy * y * r2;
+            Jc_u[5] = cam.fx * x * r4;
+            Jc_v[5] = cam.fy * y * r4;
+            Jc_u[6] = cam.fx * 2.0 * xy;
+            Jc_v[6] = cam.fy * (r2 + 2.0 * y2);
+            Jc_u[7] = cam.fx * (r2 + 2.0 * x2);
+            Jc_v[7] = cam.fy * 2.0 * xy;
+            Jc_u[8] = cam.fx * x * r6;
+            Jc_v[8] = cam.fy * y * r6;
+          } else if (cam.distortion_model ==
+                     gpu_apriltags::DistortionModel::KannalaBrandt) {
+            const double r2 = x * x + y * y;
+            if (r2 > 1e-16) {
+              const double r = std::sqrt(r2);
+              const double th = std::atan(r);
+              const double t2 = th * th;
+              double tp = th * t2 / r;  // theta^3 / r
+              for (int d = 0; d < 4; ++d) {
+                Jc_u[4 + d] = cam.fx * x * tp;
+                Jc_v[4 + d] = cam.fy * y * tp;
+                tp *= t2;
+              }
+            } else {
+              Jc_u[4] = cam.fx * x * r2;
+              Jc_v[4] = cam.fy * y * r2;
+            }
+          }
+        }
+
+        // Extrinsic Jacobian (2 x 6) for left SE(3) perturbation
+        const auto& Jp = pj.jacobian;
+        const std::array<double, 6> Je_u = {
+            Jp[0],
+            Jp[1],
+            Jp[2],
+            -Jp[1] * Z + Jp[2] * Y,
+            Jp[0] * Z - Jp[2] * X,
+            -Jp[0] * Y + Jp[1] * X,
+        };
+        const std::array<double, 6> Je_v = {
+            Jp[3],
+            Jp[4],
+            Jp[5],
+            -Jp[4] * Z + Jp[5] * Y,
+            Jp[3] * Z - Jp[5] * X,
+            -Jp[3] * Y + Jp[4] * X,
+        };
+
+        for (int i = 0; i < P; ++i) {
+          gc[static_cast<size_t>(i)] += w * (Jc_u[i] * ru + Jc_v[i] * rv);
+          for (int j = 0; j < P; ++j) {
+            U[static_cast<size_t>(i * P + j)] +=
+                w * (Jc_u[i] * Jc_u[j] + Jc_v[i] * Jc_v[j]);
+          }
+          for (int j = 0; j < 6; ++j) {
+            Wk[static_cast<size_t>(i * 6 + j)] +=
+                w * (Jc_u[i] * Je_u[j] + Jc_v[i] * Je_v[j]);
+          }
+        }
+        for (int i = 0; i < 6; ++i) {
+          gk[static_cast<size_t>(i)] += w * (Je_u[i] * ru + Je_v[i] * rv);
+          for (int j = 0; j < 6; ++j) {
+            Vk[static_cast<size_t>(i * 6 + j)] +=
+                w * (Je_u[i] * Je_u[j] + Je_v[i] * Je_v[j]);
+          }
+        }
+      }
+    }
+
+    if (has_dist && dist_reg_weight > 0.0) {
+      if (cam.distortion_model ==
+          gpu_apriltags::DistortionModel::BrownConrady) {
+        const std::array<double, 5> dvals = {cam.k1, cam.k2, cam.p1, cam.p2,
+                                             cam.k3};
+        const std::array<double, 5> dweights = {
+            dist_reg_weight, dist_reg_weight, dist_reg_weight, dist_reg_weight,
+            2.0 * dist_reg_weight};
+        for (int d = 0; d < 5; ++d) {
+          U[static_cast<size_t>((4 + d) * P + (4 + d))] += dweights[d];
+          gc[static_cast<size_t>(4 + d)] += dweights[d] * dvals[d];
+        }
+      } else {
+        const std::array<double, 4> dweights = {
+            dist_reg_weight, dist_reg_weight, 10.0 * dist_reg_weight,
+            10.0 * dist_reg_weight};
+        for (int d = 0; d < 4; ++d) {
+          U[static_cast<size_t>((4 + d) * P + (4 + d))] += dweights[d];
+          gc[static_cast<size_t>(4 + d)] += dweights[d] * cam.fisheye_k[d];
+        }
+      }
+    }
+
+    bool accepted = false;
+    for (int trial = 0; trial < 8; ++trial) {
+      std::vector<double> S = U;
+      for (int i = 0; i < P; ++i) {
+        const double d = std::max(S[static_cast<size_t>(i * P + i)], 1e-6);
+        S[static_cast<size_t>(i * P + i)] += lambda * d;
+      }
+      std::vector<double> rhs(static_cast<size_t>(P), 0.0);
+      for (int i = 0; i < P; ++i) {
+        rhs[static_cast<size_t>(i)] = -gc[static_cast<size_t>(i)];
+      }
+
+      std::vector<gpu_apriltags::Mat6> Vinv(M);
+      bool all_spd = true;
+      for (size_t k = 0; k < M; ++k) {
+        gpu_apriltags::Mat6 Vd = Vs[k];
+        for (int i = 0; i < 6; ++i) {
+          const double d = std::max(Vd[static_cast<size_t>(i * 6 + i)], 1e-6);
+          Vd[static_cast<size_t>(i * 6 + i)] += lambda * d;
+        }
+        if (!InvertSpd6x6(Vd, Vinv[k])) {
+          all_spd = false;
+          break;
+        }
+
+        std::vector<double> Yk(static_cast<size_t>(P * 6), 0.0);
+        const auto& Wk = Ws[k];
+        for (int i = 0; i < P; ++i) {
+          for (int j = 0; j < 6; ++j) {
+            double s = 0.0;
+            for (int l = 0; l < 6; ++l) {
+              s += Wk[static_cast<size_t>(i * 6 + l)] *
+                   Vinv[k][static_cast<size_t>(l * 6 + j)];
+            }
+            Yk[static_cast<size_t>(i * 6 + j)] = s;
+          }
+        }
+        for (int i = 0; i < P; ++i) {
+          for (int j = 0; j < P; ++j) {
+            double s = 0.0;
+            for (int l = 0; l < 6; ++l) {
+              s += Yk[static_cast<size_t>(i * 6 + l)] *
+                   Wk[static_cast<size_t>(j * 6 + l)];
+            }
+            S[static_cast<size_t>(i * P + j)] -= s;
+          }
+          double g_contrib = 0.0;
+          for (int l = 0; l < 6; ++l) {
+            g_contrib += Yk[static_cast<size_t>(i * 6 + l)] *
+                         gks[k][static_cast<size_t>(l)];
+          }
+          rhs[static_cast<size_t>(i)] += g_contrib;
+        }
+      }
+
+      std::vector<double> dc;
+      if (!all_spd || !SolveLinearSmall(P, S, rhs, dc)) {
+        lambda = std::min(lambda * 10.0, 1e9);
+        continue;
+      }
+
+      gpu_apriltags::CameraModel cand_cam = cam;
+      cand_cam.fx += dc[0];
+      cand_cam.fy += dc[1];
+      cand_cam.cx += dc[2];
+      cand_cam.cy += dc[3];
+      if (has_dist) {
+        if (cand_cam.distortion_model ==
+            gpu_apriltags::DistortionModel::BrownConrady) {
+          cand_cam.k1 += dc[4];
+          cand_cam.k2 += dc[5];
+          cand_cam.p1 += dc[6];
+          cand_cam.p2 += dc[7];
+          cand_cam.k3 += dc[8];
+        } else if (cand_cam.distortion_model ==
+                   gpu_apriltags::DistortionModel::KannalaBrandt) {
+          cand_cam.fisheye_k[0] += dc[4];
+          cand_cam.fisheye_k[1] += dc[5];
+          cand_cam.fisheye_k[2] += dc[6];
+          cand_cam.fisheye_k[3] += dc[7];
+        }
+      }
+
+      const bool cam_sane =
+          std::isfinite(cand_cam.fx) && std::isfinite(cand_cam.fy) &&
+          std::isfinite(cand_cam.cx) && std::isfinite(cand_cam.cy) &&
+          cand_cam.fx > 50.0 && cand_cam.fy > 50.0 &&
+          cand_cam.fx < 20.0 * cam.width && cand_cam.fy < 20.0 * cam.height &&
+          cand_cam.cx > -0.5 * cam.width && cand_cam.cx < 1.5 * cam.width &&
+          cand_cam.cy > -0.5 * cam.height && cand_cam.cy < 1.5 * cam.height;
+      if (!cam_sane) {
+        lambda = std::min(lambda * 10.0, 1e9);
+        continue;
+      }
+
+      std::vector<gpu_apriltags::SE3> cand_poses = poses;
+      bool poses_sane = true;
+      for (size_t k = 0; k < M; ++k) {
+        gpu_apriltags::Vec6 b_k{};
+        for (int i = 0; i < 6; ++i) {
+          double w_dc = 0.0;
+          for (int p = 0; p < P; ++p) {
+            w_dc += Ws[k][static_cast<size_t>(p * 6 + i)] *
+                    dc[static_cast<size_t>(p)];
+          }
+          b_k[static_cast<size_t>(i)] = -(gks[k][static_cast<size_t>(i)] + w_dc);
+        }
+        const gpu_apriltags::Vec6 xi = gpu_apriltags::mat6_vec(Vinv[k], b_k);
+        cand_poses[k] = gpu_apriltags::exp_se3(xi).compose(poses[k]);
+        if (!(cand_poses[k].t[2] > 0.02)) {
+          poses_sane = false;
+          break;
+        }
+      }
+      if (!poses_sane) {
+        lambda = std::min(lambda * 10.0, 1e9);
+        continue;
+      }
+
+      const double cand_cost = ComputeReprojCost(
+          samples, cand_cam, cand_poses, has_dist ? dist_reg_weight : 0.0,
+          huber_delta_px);
+      if (cand_cost < current_cost) {
+        const double rel_imp =
+            (current_cost - cand_cost) / std::max(1.0, current_cost);
+        cam = cand_cam;
+        poses = std::move(cand_poses);
+        current_cost = cand_cost;
+        lambda = std::max(lambda * 0.3, 1e-9);
+        accepted = true;
+        if (rel_imp < 1e-10) return;
+        break;
+      }
+      lambda = std::min(lambda * 10.0, 1e9);
+    }
+
+    if (!accepted) break;
+  }
+}
+
+const char* CellName(int row, int col) noexcept {
+  static constexpr const char* kNames[3][3] = {
+      {"top-left corner", "top-center", "top-right corner"},
+      {"middle-left edge", "center", "middle-right edge"},
+      {"bottom-left corner", "bottom-center", "bottom-right corner"},
+  };
+  return kNames[std::clamp(row, 0, 2)][std::clamp(col, 0, 2)];
+}
+
+double ComputeSkewScore(const std::vector<CalibrationPoint>& pts,
+                        const gpu_apriltags::Mat3& H) {
+  double xmin = std::numeric_limits<double>::infinity();
+  double xmax = -std::numeric_limits<double>::infinity();
+  double ymin = std::numeric_limits<double>::infinity();
+  double ymax = -std::numeric_limits<double>::infinity();
+  for (const auto& p : pts) {
+    xmin = std::min(xmin, p.obj_x_m);
+    xmax = std::max(xmax, p.obj_x_m);
+    ymin = std::min(ymin, p.obj_y_m);
+    ymax = std::max(ymax, p.obj_y_m);
+  }
+  const double obj_w = xmax - xmin;
+  const double obj_h = ymax - ymin;
+  if (!(obj_w > 1e-6) || !(obj_h > 1e-6)) return 0.0;
+
+  const std::array<std::array<double, 2>, 4> obj_quad = {{
+      {xmin, ymax},
+      {xmax, ymax},
+      {xmax, ymin},
+      {xmin, ymin},
+  }};
+  std::array<std::array<double, 2>, 4> q{};
+  for (int i = 0; i < 4; ++i) {
+    const double x = obj_quad[i][0];
+    const double y = obj_quad[i][1];
+    const double w = H[6] * x + H[7] * y + H[8];
+    if (std::abs(w) < 1e-12) return 0.0;
+    q[i] = {(H[0] * x + H[1] * y + H[2]) / w,
+            (H[3] * x + H[4] * y + H[5]) / w};
+  }
+
+  auto dist = [](const std::array<double, 2>& a,
+                 const std::array<double, 2>& b) {
+    return std::hypot(b[0] - a[0], b[1] - a[1]);
+  };
+  const double l_bot = dist(q[0], q[1]);
+  const double l_right = dist(q[1], q[2]);
+  const double l_top = dist(q[2], q[3]);
+  const double l_left = dist(q[3], q[0]);
+  if (!(l_bot > 1.0 && l_right > 1.0 && l_top > 1.0 && l_left > 1.0)) {
+    return 0.0;
+  }
+
+  const double horiz_f =
+      std::abs(l_left - l_right) / std::max(l_left, l_right);
+  const double vert_f = std::abs(l_top - l_bot) / std::max(l_top, l_bot);
+
+  double max_abs_cos = 0.0;
+  for (int i = 0; i < 4; ++i) {
+    const auto& prev = q[(i + 3) % 4];
+    const auto& cur = q[i];
+    const auto& next = q[(i + 1) % 4];
+    const double e1x = prev[0] - cur[0], e1y = prev[1] - cur[1];
+    const double e2x = next[0] - cur[0], e2y = next[1] - cur[1];
+    const double denom = std::hypot(e1x, e1y) * std::hypot(e2x, e2y);
+    if (denom > 1e-6) {
+      max_abs_cos =
+          std::max(max_abs_cos, std::abs((e1x * e2x + e1y * e2y) / denom));
+    }
+  }
+
+  const double obj_aspect = obj_w / obj_h;
+  const double img_aspect = (0.5 * (l_top + l_bot)) / (0.5 * (l_left + l_right));
+  const double aspect_dev =
+      (img_aspect > 1e-6 && obj_aspect > 1e-6)
+          ? std::abs(std::log(img_aspect / obj_aspect))
+          : 0.0;
+
+  return std::max({horiz_f, vert_f, max_abs_cos, aspect_dev});
+}
+
+uint32_t ExtractBoardPoints(const std::vector<TagDetection>& tags,
+                            const CalibrationBoardSpec& board,
+                            std::vector<CalibrationPoint>* out_pts) {
+  uint32_t matched_tags = 0;
+  if (!board.tags.empty()) {
+    std::unordered_set<int32_t> seen_ids;
+    for (const auto& det : tags) {
+      if (det.hamming > 1) continue;
+      if (!seen_ids.insert(det.tag_id).second) continue;
+      for (const auto& bt : board.tags) {
+        if (bt.tag_id != det.tag_id) continue;
+        ++matched_tags;
+        if (out_pts) {
+          const double h = 0.5 * bt.tag_size_m;
+          const std::array<std::array<double, 2>, 4> local = {{
+              {bt.center_x_m - h, bt.center_y_m + h},
+              {bt.center_x_m + h, bt.center_y_m + h},
+              {bt.center_x_m + h, bt.center_y_m - h},
+              {bt.center_x_m - h, bt.center_y_m - h},
+          }};
+          for (size_t i = 0; i < 4; ++i) {
+            out_pts->push_back(CalibrationPoint{
+                local[i][0], local[i][1], det.corners_px[i][0],
+                det.corners_px[i][1]});
+          }
+        }
+        break;
+      }
+    }
+  } else {
+    const TagDetection* best = nullptr;
+    double best_area = 0.0;
+    for (const auto& det : tags) {
+      if (det.hamming > 1) continue;
+      double area2 = 0.0;
+      for (int i = 0; i < 4; ++i) {
+        const int j = (i + 1) % 4;
+        area2 += det.corners_px[static_cast<size_t>(i)][0] *
+                     det.corners_px[static_cast<size_t>(j)][1] -
+                 det.corners_px[static_cast<size_t>(j)][0] *
+                     det.corners_px[static_cast<size_t>(i)][1];
+      }
+      const double area = 0.5 * std::abs(area2);
+      if (area > best_area) {
+        best_area = area;
+        best = &det;
+      }
+    }
+    if (best) {
+      matched_tags = 1;
+      if (out_pts) {
+        const double sz =
+            board.tag_size_m > 0.0 ? board.tag_size_m : board.default_tag_size_m;
+        const double h = 0.5 * sz;
+        const std::array<std::array<double, 2>, 4> local = {{
+            {-h, h},
+            {h, h},
+            {h, -h},
+            {-h, -h},
+        }};
+        for (size_t i = 0; i < 4; ++i) {
+          out_pts->push_back(CalibrationPoint{
+              local[i][0], local[i][1], best->corners_px[i][0],
+              best->corners_px[i][1]});
+        }
+      }
+    }
+  }
+  return matched_tags;
+}
+
+}  // namespace
+
+CalibrationBoardSpec CalibrationBoardSpec::MakeSingleTag(double tag_size_m) {
+  CalibrationBoardSpec spec;
+  spec.name = "single_tag";
+  spec.board_type = "single_tag";
+  spec.cols = 1;
+  spec.rows = 1;
+  spec.tag_size_m = tag_size_m > 0.0 ? tag_size_m : 0.1651;
+  spec.tag_spacing_ratio = 0.0;
+  spec.first_tag_id = 0;
+  spec.default_tag_size_m = spec.tag_size_m;
+  return spec;
+}
+
+CalibrationBoardSpec CalibrationBoardSpec::MakeAprilGrid(int cols, int rows,
+                                                         double tag_size_m,
+                                                         double tag_spacing_m,
+                                                         int32_t first_id) {
+  const int c_clamped = std::clamp(cols, 1, 20);
+  const int r_clamped = std::clamp(rows, 1, 20);
+  const double sz = tag_size_m > 0.0 ? tag_size_m : 0.10;
+  const double sp = std::max(0.0, tag_spacing_m);
+
+  CalibrationBoardSpec spec;
+  spec.name =
+      "aprilgrid_" + std::to_string(c_clamped) + "x" + std::to_string(r_clamped);
+  spec.board_type = "aprilgrid";
+  spec.cols = c_clamped;
+  spec.rows = r_clamped;
+  spec.tag_size_m = sz;
+  spec.tag_spacing_ratio = sp / sz;
+  spec.first_tag_id = first_id;
+  spec.default_tag_size_m = sz;
+
+  const double pitch = sz + sp;
+  const double x0 = -0.5 * static_cast<double>(c_clamped - 1) * pitch;
+  const double y0 = -0.5 * static_cast<double>(r_clamped - 1) * pitch;
+  int32_t id = first_id;
+  for (int r = 0; r < r_clamped; ++r) {
+    for (int c = 0; c < c_clamped; ++c) {
+      CalibrationBoardTag t;
+      t.tag_id = id++;
+      t.center_x_m = x0 + static_cast<double>(c) * pitch;
+      t.center_y_m = y0 + static_cast<double>(r) * pitch;
+      t.tag_size_m = sz;
+      spec.tags.push_back(t);
+    }
+  }
+  return spec;
+}
+
+CalibrationBoardSpec CalibrationBoardSpec::MakeAprilGridByRatio(
+    int cols, int rows, double tag_size_m, double tag_spacing_ratio,
+    int32_t first_id) {
+  const double sz = tag_size_m > 0.0 ? tag_size_m : 0.10;
+  const double ratio = std::clamp(tag_spacing_ratio, 0.05, 2.0);
+  return MakeAprilGrid(cols, rows, sz, sz * ratio, first_id);
+}
+
+nlohmann::json CalibrationBoardSpec::ToJson() const {
+  return {
+      {"board_type", board_type},
+      {"cols", cols},
+      {"rows", rows},
+      {"tag_size_m", tag_size_m},
+      {"tag_spacing_ratio", tag_spacing_ratio},
+      {"first_tag_id", first_tag_id},
+  };
+}
+
+CalibrationBoardSpec CalibrationSessionOptions::BuildBoardSpec() const {
+  if (board_type == "single_tag") {
+    return CalibrationBoardSpec::MakeSingleTag(
+        tag_size_m > 0.0 ? tag_size_m : 0.1651);
+  }
+  return CalibrationBoardSpec::MakeAprilGridByRatio(
+      cols, rows, tag_size_m > 0.0 ? tag_size_m : 0.10, tag_spacing_ratio,
+      first_tag_id);
+}
+
+void CalibrationSession::Start(const CalibrationSessionOptions& options) {
+  options_ = options;
+  if (options_.board_type != "single_tag") {
+    options_.board_type = "aprilgrid";
+  }
+  options_.cols = std::clamp(options_.cols, 1, 20);
+  options_.rows = std::clamp(options_.rows, 1, 20);
+  if (!(options_.tag_size_m > 0.0)) {
+    options_.tag_size_m = (options_.board_type == "single_tag") ? 0.1651 : 0.10;
+  }
+  options_.tag_spacing_ratio = std::clamp(options_.tag_spacing_ratio, 0.05, 2.0);
+  if (options_.min_solve_samples < 4) options_.min_solve_samples = 4;
+  if (options_.min_samples < options_.min_solve_samples) {
+    options_.min_samples = options_.min_solve_samples;
+  }
+  board_spec_ = options_.BuildBoardSpec();
+  state_ = CalibrationSessionState::kCapturing;
+  samples_.clear();
+  for (auto& row : coverage_grid_) row.fill(0);
+  scale_near_ = 0;
+  scale_mid_ = 0;
+  scale_far_ = 0;
+  skewed_count_ = 0;
+  flat_count_ = 0;
+  live_board_detected_ = false;
+  live_matched_tags_ = 0;
+  live_matched_corners_ = 0;
+  last_result_.reset();
+}
+
+void CalibrationSession::Start(std::string camera_key, uint32_t width,
+                               uint32_t height,
+                               gpu_apriltags::DistortionModel model) {
+  CalibrationSessionOptions opts;
+  opts.camera_key = std::move(camera_key);
+  opts.width = width;
+  opts.height = height;
+  opts.distortion_model = model;
+  Start(opts);
+}
+
+void CalibrationSession::Cancel() {
+  state_ = CalibrationSessionState::kIdle;
+  samples_.clear();
+  for (auto& row : coverage_grid_) row.fill(0);
+  scale_near_ = 0;
+  scale_mid_ = 0;
+  scale_far_ = 0;
+  skewed_count_ = 0;
+  flat_count_ = 0;
+  live_board_detected_ = false;
+  live_matched_tags_ = 0;
+  live_matched_corners_ = 0;
+}
+
+void CalibrationSession::UpdateLivePreview(
+    const std::vector<TagDetection>& tags) {
+  if (state_ != CalibrationSessionState::kCapturing) {
+    live_board_detected_ = false;
+    live_matched_tags_ = 0;
+    live_matched_corners_ = 0;
+    return;
+  }
+  const uint32_t matched = ExtractBoardPoints(tags, board_spec_, nullptr);
+  live_matched_tags_ = matched;
+  live_matched_corners_ = matched * 4u;
+  const uint32_t min_req =
+      (board_spec_.board_type == "aprilgrid" && board_spec_.tags.size() >= 2)
+          ? 2u
+          : 1u;
+  live_board_detected_ = (matched >= min_req);
+}
+
+uint32_t CalibrationSession::cells_covered() const noexcept {
+  uint32_t covered = 0;
+  for (const auto& row : coverage_grid_) {
+    for (uint32_t c : row) {
+      if (c > 0) ++covered;
+    }
+  }
+  return covered;
+}
+
+bool CalibrationSession::ready_to_solve() const noexcept {
+  if (state_ != CalibrationSessionState::kCapturing) return false;
+  if (samples_.size() < options_.min_samples) return false;
+  if (cells_covered() < options_.min_cells_covered) return false;
+  const uint32_t scale_buckets_hit = (scale_near_ > 0 ? 1u : 0u) +
+                                     (scale_mid_ > 0 ? 1u : 0u) +
+                                     (scale_far_ > 0 ? 1u : 0u);
+  if (scale_buckets_hit < 2u) return false;
+  if (skewed_count_ < options_.min_skewed_samples) return false;
+  return true;
+}
+
+std::string CalibrationSession::guidance() const {
+  if (state_ == CalibrationSessionState::kIdle) {
+    return "Start calibration to begin capturing samples.";
+  }
+  if (state_ == CalibrationSessionState::kSolved && last_result_.has_value()) {
+    return "Calibration complete (" + last_result_->record.quality_label +
+           " quality).";
+  }
+  if (state_ == CalibrationSessionState::kFailed && last_result_.has_value()) {
+    return "Calibration failed: " + last_result_->error;
+  }
+  if (samples_.empty()) {
+    return "Hold the calibration board in the center of the view and capture a sample.";
+  }
+
+  constexpr std::array<std::pair<int, int>, 4> kCorners = {
+      {{0, 0}, {0, 2}, {2, 0}, {2, 2}}};
+  for (const auto& [r, c] : kCorners) {
+    if (coverage_grid_[static_cast<size_t>(r)][static_cast<size_t>(c)] == 0) {
+      return std::string("Move board to ") + CellName(r, c);
+    }
+  }
+
+  if (scale_near_ == 0) {
+    return "Move board closer to the camera (fill ~50% of frame)";
+  }
+  if (scale_far_ == 0) {
+    return "Move board farther from the camera for a far sample";
+  }
+  if (scale_mid_ == 0) {
+    return "Hold board at mid-range distance from the camera";
+  }
+
+  if (skewed_count_ < options_.min_skewed_samples) {
+    return "Tilt the board 25-35 degrees (left/right or up/down) for perspective skew";
+  }
+
+  if (cells_covered() < options_.min_cells_covered) {
+    for (int r = 0; r < 3; ++r) {
+      for (int c = 0; c < 3; ++c) {
+        if (coverage_grid_[static_cast<size_t>(r)][static_cast<size_t>(c)] ==
+            0) {
+          return std::string("Move board to ") + CellName(r, c);
+        }
+      }
+    }
+  }
+
+  if (samples_.size() < options_.min_samples) {
+    const uint32_t rem =
+        options_.min_samples - static_cast<uint32_t>(samples_.size());
+    return "Capture " + std::to_string(rem) +
+           " more varied sample(s) across angles and distances";
+  }
+
+  return "Great coverage! Ready to solve calibration (or capture more samples).";
+}
+
+CalibrationSampleResult CalibrationSession::AddFrameSample(
+    const CalibrationFrameSample& sample) {
+  CalibrationSampleResult out;
+  if (state_ != CalibrationSessionState::kCapturing) {
+    out.accepted = false;
+    out.reason = "calibration session is not active";
+    out.guidance = guidance();
+    return out;
+  }
+  if (sample.points.size() < 4) {
+    out.accepted = false;
+    out.reason = "need at least 4 planar board/tag corners per frame";
+    out.guidance = guidance();
+    return out;
+  }
+
+  const double W = static_cast<double>(options_.width);
+  const double H_img = static_cast<double>(options_.height);
+  if (!(W > 0.0 && H_img > 0.0)) {
+    out.accepted = false;
+    out.reason = "invalid session image dimensions";
+    out.guidance = guidance();
+    return out;
+  }
+
+  double sum_u = 0.0, sum_v = 0.0;
+  double u_min = std::numeric_limits<double>::infinity();
+  double u_max = -std::numeric_limits<double>::infinity();
+  double v_min = std::numeric_limits<double>::infinity();
+  double v_max = -std::numeric_limits<double>::infinity();
+
+  for (const auto& pt : sample.points) {
+    if (!std::isfinite(pt.obj_x_m) || !std::isfinite(pt.obj_y_m) ||
+        !std::isfinite(pt.img_u_px) || !std::isfinite(pt.img_v_px)) {
+      out.accepted = false;
+      out.reason = "sample contains non-finite coordinates";
+      out.guidance = guidance();
+      return out;
+    }
+    sum_u += pt.img_u_px;
+    sum_v += pt.img_v_px;
+    u_min = std::min(u_min, pt.img_u_px);
+    u_max = std::max(u_max, pt.img_u_px);
+    v_min = std::min(v_min, pt.img_v_px);
+    v_max = std::max(v_max, pt.img_v_px);
+  }
+
+  const double mean_u = sum_u / static_cast<double>(sample.points.size());
+  const double mean_v = sum_v / static_cast<double>(sample.points.size());
+  if (mean_u < 0.0 || mean_u >= W || mean_v < 0.0 || mean_v >= H_img) {
+    out.accepted = false;
+    out.reason = "sample centroid lies outside image bounds";
+    out.guidance = guidance();
+    return out;
+  }
+  if ((u_max - u_min) < 12.0 || (v_max - v_min) < 12.0) {
+    out.accepted = false;
+    out.reason = "board/tag appears too small in frame (< 12 px)";
+    out.guidance = guidance();
+    return out;
+  }
+
+  gpu_apriltags::Mat3 H_est{};
+  if (!EstimateHomographyDLT(sample.points, H_est)) {
+    out.accepted = false;
+    out.reason = "degenerate or collinear corners";
+    out.guidance = guidance();
+    return out;
+  }
+
+  const int col = std::clamp(static_cast<int>(mean_u * 3.0 / W), 0, 2);
+  const int row = std::clamp(static_cast<int>(mean_v * 3.0 / H_img), 0, 2);
+  coverage_grid_[static_cast<size_t>(row)][static_cast<size_t>(col)] += 1;
+
+  const double span = std::max((u_max - u_min) / W, (v_max - v_min) / H_img);
+  if (span < 0.22) {
+    ++scale_far_;
+    out.scale_bucket = "far";
+  } else if (span < 0.42) {
+    ++scale_mid_;
+    out.scale_bucket = "mid";
+  } else {
+    ++scale_near_;
+    out.scale_bucket = "near";
+  }
+
+  const double skew = ComputeSkewScore(sample.points, H_est);
+  const bool is_skewed = (skew >= 0.12);
+  if (is_skewed) {
+    ++skewed_count_;
+  } else {
+    ++flat_count_;
+  }
+
+  samples_.push_back(sample);
+
+  out.accepted = true;
+  out.reason = "accepted";
+  out.cell_row = row;
+  out.cell_col = col;
+  out.skewed = is_skewed;
+  out.skew_score = skew;
+  out.guidance = guidance();
+  return out;
+}
+
+CalibrationSampleResult CalibrationSession::AddTagDetectionsSample(
+    const std::vector<TagDetection>& tags, int64_t timestamp_ns) {
+  UpdateLivePreview(tags);
+  return AddTagDetectionsSample(tags, board_spec_, timestamp_ns);
+}
+
+CalibrationSampleResult CalibrationSession::AddTagDetectionsSample(
+    const std::vector<TagDetection>& tags, const CalibrationBoardSpec& board,
+    int64_t timestamp_ns) {
+  CalibrationFrameSample sample;
+  sample.timestamp_ns = timestamp_ns;
+  const uint32_t matched = ExtractBoardPoints(tags, board, &sample.points);
+  if (board.board_type == "aprilgrid" && board.tags.size() >= 2 &&
+      matched < 2u) {
+    CalibrationSampleResult out;
+    out.accepted = false;
+    out.reason = "need at least 2 matching AprilGrid tags visible (saw " +
+                 std::to_string(matched) + ")";
+    out.guidance = guidance();
+    return out;
+  }
+  return AddFrameSample(sample);
+}
+
+CalibrationSolveResult CalibrationSession::Solve(
+    CameraConfigEntry* save_target) {
+  CalibrationSolveResult res;
+  if (state_ != CalibrationSessionState::kCapturing &&
+      state_ != CalibrationSessionState::kSolved) {
+    res.success = false;
+    res.error = "calibration session is not active";
+    last_result_ = res;
+    return res;
+  }
+  if (samples_.size() < options_.min_solve_samples) {
+    res.success = false;
+    res.error = "need at least " + std::to_string(options_.min_solve_samples) +
+                " samples to solve (currently have " +
+                std::to_string(samples_.size()) + ")";
+    last_result_ = res;
+    return res;
+  }
+
+  std::vector<gpu_apriltags::Mat3> Hs;
+  std::vector<CalibrationFrameSample> valid_samples;
+  Hs.reserve(samples_.size());
+  valid_samples.reserve(samples_.size());
+  for (const auto& s : samples_) {
+    gpu_apriltags::Mat3 H{};
+    if (EstimateHomographyDLT(s.points, H)) {
+      Hs.push_back(H);
+      valid_samples.push_back(s);
+    }
+  }
+  if (valid_samples.size() < options_.min_solve_samples) {
+    res.success = false;
+    res.error = "too few non-degenerate planar samples to solve";
+    state_ = CalibrationSessionState::kFailed;
+    last_result_ = res;
+    return res;
+  }
+
+  gpu_apriltags::CameraModel cam;
+  cam.width = static_cast<int>(options_.width);
+  cam.height = static_cast<int>(options_.height);
+  cam.distortion_model = options_.distortion_model;
+
+  InitializeIntrinsicsZhang(Hs, cam.width, cam.height, cam);
+
+  std::vector<gpu_apriltags::SE3> poses;
+  poses.reserve(valid_samples.size());
+  for (const auto& H : Hs) {
+    poses.push_back(PoseFromHomography(H, cam));
+  }
+
+  constexpr double kHuberDeltaPx = 1.5;
+
+  // Stage 1: optimize pinhole intrinsics + per-view poses (Huber IRLS).
+  const auto target_model = cam.distortion_model;
+  cam.distortion_model = gpu_apriltags::DistortionModel::None;
+  RunBundleAdjustmentLM(valid_samples, cam, poses, false, 20, 0.0,
+                        kHuberDeltaPx);
+
+  // Stage 2: jointly optimize intrinsics + distortion (including k3) + poses
+  // with Huber IRLS so single corrupted frames cannot hijack the solve.
+  cam.distortion_model = target_model;
+  if (target_model != gpu_apriltags::DistortionModel::None) {
+    RunBundleAdjustmentLM(valid_samples, cam, poses, true, 50, 1e-6,
+                          kHuberDeltaPx);
+  } else {
+    RunBundleAdjustmentLM(valid_samples, cam, poses, false, 20, 0.0,
+                          kHuberDeltaPx);
+  }
+
+  // Per-frame outlier rejection: drop frames whose RMS dramatically exceeds
+  // the cohort median while retaining at least `min_solve_samples`.
+  std::vector<double> frame_rms;
+  size_t total_pts = 0;
+  double raw_sq_sum = 0.0;
+  ComputeReprojCost(valid_samples, cam, poses, 0.0, 0.0, &total_pts,
+                    &raw_sq_sum, &frame_rms);
+
+  uint32_t outliers_rejected = 0;
+  if (valid_samples.size() > options_.min_solve_samples &&
+      frame_rms.size() == valid_samples.size()) {
+    std::vector<double> sorted_rms = frame_rms;
+    std::sort(sorted_rms.begin(), sorted_rms.end());
+    const double median_rms = sorted_rms[sorted_rms.size() / 2];
+    const double outlier_thresh = std::max(2.5, 3.5 * median_rms);
+
+    std::vector<size_t> inlier_idxs;
+    inlier_idxs.reserve(valid_samples.size());
+    for (size_t k = 0; k < valid_samples.size(); ++k) {
+      if (frame_rms[k] <= outlier_thresh) {
+        inlier_idxs.push_back(k);
+      }
+    }
+    if (inlier_idxs.size() >= options_.min_solve_samples &&
+        inlier_idxs.size() < valid_samples.size()) {
+      outliers_rejected =
+          static_cast<uint32_t>(valid_samples.size() - inlier_idxs.size());
+      std::vector<CalibrationFrameSample> inlier_samples;
+      std::vector<gpu_apriltags::SE3> inlier_poses;
+      inlier_samples.reserve(inlier_idxs.size());
+      inlier_poses.reserve(inlier_idxs.size());
+      for (size_t idx : inlier_idxs) {
+        inlier_samples.push_back(std::move(valid_samples[idx]));
+        inlier_poses.push_back(poses[idx]);
+      }
+      valid_samples = std::move(inlier_samples);
+      poses = std::move(inlier_poses);
+
+      // Final L2 polish on clean inliers.
+      RunBundleAdjustmentLM(
+          valid_samples, cam, poses,
+          target_model != gpu_apriltags::DistortionModel::None, 30, 1e-6, 0.0);
+      ComputeReprojCost(valid_samples, cam, poses, 0.0, 0.0, &total_pts,
+                        &raw_sq_sum, nullptr);
+    }
+  }
+
+  if (total_pts == 0 || !std::isfinite(raw_sq_sum) || !std::isfinite(cam.fx) ||
+      !std::isfinite(cam.fy) || !(cam.fx > 10.0) || !(cam.fy > 10.0)) {
+    res.success = false;
+    res.error = "calibration optimization did not converge to valid intrinsics";
+    state_ = CalibrationSessionState::kFailed;
+    last_result_ = res;
+    return res;
+  }
+
+  const double reproj_rms_px =
+      std::sqrt(raw_sq_sum / static_cast<double>(total_pts));
+
+  CalibrationRecord rec;
+  rec.camera_model = cam;
+  rec.reproj_error_px = reproj_rms_px;
+  rec.quality_label = QualityLabelFromReprojError(reproj_rms_px);
+  rec.timestamp_iso = CurrentUtcIso8601();
+  rec.sample_count = static_cast<uint32_t>(valid_samples.size());
+
+  if (save_target != nullptr) {
+    const std::string res_key =
+        CameraConfigEntry::ResolutionKey(options_.width, options_.height);
+    save_target->calibrations[res_key] = rec;
+  }
+
+  res.success = true;
+  res.record = std::move(rec);
+  res.samples_used = static_cast<uint32_t>(valid_samples.size());
+  res.outliers_rejected = outliers_rejected;
+  res.total_corners = static_cast<uint32_t>(total_pts);
+  state_ = CalibrationSessionState::kSolved;
+  last_result_ = res;
+  return res;
+}
+
+nlohmann::json CalibrationSession::StatusJson() const {
+  nlohmann::json grid_flat = nlohmann::json::array();
+  nlohmann::json grid_2d = nlohmann::json::array();
+  for (int r = 0; r < 3; ++r) {
+    nlohmann::json row_arr = nlohmann::json::array();
+    for (int c = 0; c < 3; ++c) {
+      const uint32_t cnt =
+          coverage_grid_[static_cast<size_t>(r)][static_cast<size_t>(c)];
+      grid_flat.push_back(cnt);
+      row_arr.push_back(cnt);
+    }
+    grid_2d.push_back(std::move(row_arr));
+  }
+
+  nlohmann::json last_j = nullptr;
+  nlohmann::json last_reproj = nullptr;
+  nlohmann::json last_quality = nullptr;
+  nlohmann::json last_err = nullptr;
+  if (last_result_.has_value()) {
+    if (last_result_->success) {
+      last_reproj = last_result_->record.reproj_error_px;
+      last_quality = last_result_->record.quality_label;
+      last_j = {
+          {"success", true},
+          {"reproj_error_px", last_result_->record.reproj_error_px},
+          {"quality_label", last_result_->record.quality_label},
+          {"timestamp_iso", last_result_->record.timestamp_iso},
+          {"samples_used", last_result_->samples_used},
+          {"outliers_rejected", last_result_->outliers_rejected},
+          {"total_corners", last_result_->total_corners},
+          {"camera_model", CameraModelToJson(last_result_->record.camera_model)},
+      };
+    } else {
+      last_err = last_result_->error;
+      last_j = {
+          {"success", false},
+          {"error", last_result_->error},
+      };
+    }
+  }
+
+  const std::string res_key =
+      (options_.width > 0 && options_.height > 0)
+          ? CameraConfigEntry::ResolutionKey(options_.width, options_.height)
+          : "";
+
+  return {
+      {"active", IsActive()},
+      {"state", std::string(CalibrationSessionStateToString(state_))},
+      {"camera_key", options_.camera_key},
+      {"width", options_.width},
+      {"height", options_.height},
+      {"resolution_key", res_key},
+      {"distortion_model", DistortionModelName(options_.distortion_model)},
+      {"board_spec", board_spec_.ToJson()},
+      {"live_board_detected", live_board_detected_},
+      {"live_matched_tags", live_matched_tags_},
+      {"live_matched_corners", live_matched_corners_},
+      {"samples_captured", sample_count()},
+      {"sample_count", sample_count()},
+      {"min_samples", options_.min_samples},
+      {"coverage_grid", std::move(grid_flat)},
+      {"coverage_grid_2d", std::move(grid_2d)},
+      {"cells_covered", cells_covered()},
+      {"scale_buckets",
+       {{"near", scale_near_}, {"mid", scale_mid_}, {"far", scale_far_}}},
+      {"skew_counts", {{"flat", flat_count_}, {"skewed", skewed_count_}}},
+      {"skew_diversity_ok", skewed_count_ >= options_.min_skewed_samples},
+      {"ready_to_solve", ready_to_solve()},
+      {"guidance", guidance()},
+      {"last_reproj_error_px", std::move(last_reproj)},
+      {"last_quality_label", std::move(last_quality)},
+      {"error", std::move(last_err)},
+      {"last_result", std::move(last_j)},
+  };
+}
+
+}  // namespace vision

@@ -1,0 +1,97 @@
+#pragma once
+
+#include <cstdint>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+
+#include <nlohmann/json.hpp>
+
+#include "core/time.hpp"
+
+namespace vision {
+
+inline constexpr double kRecentOsRebootThresholdS = 180.0;
+inline constexpr double kRecentProcessRestartThresholdS = 30.0;
+
+enum class ThermalState : uint32_t {
+  kNominal = 0,
+  kFair = 1,
+  kSerious = 2,
+  kCritical = 3,
+};
+
+constexpr std::string_view ThermalStateToString(ThermalState state) noexcept {
+  switch (state) {
+    case ThermalState::kNominal:
+      return "Nominal";
+    case ThermalState::kFair:
+      return "Fair";
+    case ThermalState::kSerious:
+      return "Serious";
+    case ThermalState::kCritical:
+      return "Critical";
+  }
+  return "Nominal";
+}
+
+struct SystemHealth {
+  double os_uptime_s{0.0};
+  double process_uptime_s{0.0};
+  bool rebooted_recently{false};
+  ThermalState thermal_state{ThermalState::kNominal};
+  double cpu_pct{0.0};
+  double process_cpu_pct{0.0};
+  double load_avg_1m{0.0};
+  double memory_mb{0.0};
+  int64_t sampled_at_ns{0};
+
+  nlohmann::json ToJson() const;
+};
+
+// Queries a point-in-time snapshot of OS uptime, process uptime, thermal state,
+// CPU load, and memory RSS. If process_start_ns <= 0, uses a process-wide
+// steady timestamp recorded on first call.
+SystemHealth QuerySystemHealth(int64_t process_start_ns = 0);
+
+// Stateful, thread-safe system health monitor that computes accurate CPU tick
+// deltas across samples and supports deterministic fault simulation (e.g.
+// mid-match Mac mini reboot).
+class SystemHealthMonitor {
+ public:
+  explicit SystemHealthMonitor(int64_t process_start_ns = steady_now_ns());
+
+  SystemHealth Sample();
+
+  int64_t process_start_ns() const noexcept { return process_start_ns_; }
+
+  // Simulation hooks for testing / live demo fault injection.
+  void SetSimulatedReboot(bool active, double simulated_os_uptime_s = 18.0,
+                          double simulated_process_uptime_s = 4.0);
+  void SetSimulatedThermalState(std::optional<ThermalState> state);
+  void ClearSimulatedOverrides();
+
+ private:
+  int64_t process_start_ns_{0};
+
+  mutable std::mutex mutex_;
+  bool has_prev_host_ticks_{false};
+  uint64_t prev_host_busy_ticks_{0};
+  uint64_t prev_host_total_ticks_{0};
+
+  bool has_prev_proc_cpu_{false};
+  int64_t prev_proc_wall_ns_{0};
+  double prev_proc_cpu_s_{0.0};
+
+  bool simulated_reboot_active_{false};
+  int64_t simulated_reboot_started_ns_{0};
+  double simulated_os_uptime_base_s_{18.0};
+  double simulated_process_uptime_base_s_{4.0};
+  std::optional<ThermalState> simulated_thermal_state_;
+};
+
+// Internal platform hook implemented in system_health_macos.mm on macOS.
+ThermalState QueryPlatformThermalState() noexcept;
+
+}  // namespace vision

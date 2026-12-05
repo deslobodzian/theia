@@ -1,6 +1,7 @@
 #include "adapters/networktables/nt4_adapter.hpp"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -8,21 +9,67 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <nlohmann/json.hpp>
+#include <random>
+#include <vector>
 
 #include "core/time.hpp"
 
 namespace vision::nt4 {
 namespace {
 
-constexpr int kMaxPendingFrames = 256;
+constexpr int kMaxPendingFrames = 512;
+constexpr size_t kRttMedianWindow = 5;
+constexpr int64_t kDeadPeerRttTimeoutNs = 4'000'000'000LL;
+constexpr int64_t kJsonDebugMinIntervalNs = 1'000'000'000LL;  // <= 1 Hz
+
+struct SchemaSpec {
+  const char* topic;
+  const char* schema;
+};
+
+// Exact WPILib struct schema strings (edu.wpi.first.math.geometry.*).
+constexpr SchemaSpec kWpilibStructSchemas[] = {
+    {"/.schema/struct:Translation2d", "double x;double y"},
+    {"/.schema/struct:Rotation2d", "double value"},
+    {"/.schema/struct:Pose2d",
+     "Translation2d translation;Rotation2d rotation"},
+    {"/.schema/struct:Translation3d", "double x;double y;double z"},
+    {"/.schema/struct:Quaternion", "double w;double x;double y;double z"},
+    {"/.schema/struct:Rotation3d", "Quaternion q"},
+    {"/.schema/struct:Pose3d",
+     "Translation3d translation;Rotation3d rotation"},
+};
 
 std::string ResolveHost(const NetworkTablesConfig& cfg) {
   if (!cfg.server_host.empty()) return cfg.server_host;
   if (cfg.team_number > 0) return TeamNumberToRoboRioIp(cfg.team_number);
   return "127.0.0.1";
+}
+
+std::string ResolveGyroRot2dTopic(const NetworkTablesConfig& cfg) {
+  if (!cfg.gyro_rotation2d_topic.empty()) return cfg.gyro_rotation2d_topic;
+  return cfg.table_prefix + "/gyro_rotation2d";
+}
+
+std::string MakeUniqueClientId(const std::string& base_name) {
+  static std::atomic<uint32_t> counter{0};
+  const uint32_t pid = static_cast<uint32_t>(::getpid());
+  std::random_device rd;
+  const uint32_t rnd = (rd() ^ (counter.fetch_add(1) * 2654435761u)) & 0xFFFFu;
+  char suffix[32];
+  std::snprintf(suffix, sizeof(suffix), "-%u-%04x", pid, rnd);
+  return SanitizeNt4TopicSegment(base_name) + suffix;
+}
+
+double WrapAngleRad(double a) noexcept {
+  return std::atan2(std::sin(a), std::cos(a));
 }
 
 }  // namespace
@@ -41,6 +88,7 @@ void NetworkTablesAdapter::Stop() {
   if (!running_.exchange(false)) return;
   if (io_thread_.joinable()) io_thread_.join();
   connected_.store(false, std::memory_order_release);
+  has_rtt_sync_.store(false, std::memory_order_release);
 }
 
 void NetworkTablesAdapter::Reconfigure(NetworkTablesConfig config) {
@@ -49,9 +97,14 @@ void NetworkTablesAdapter::Reconfigure(NetworkTablesConfig config) {
     config_ = std::move(config);
     pub_by_name_.clear();
     sub_topic_id_to_name_.clear();
+    last_json_pub_ns_.clear();
     pending_tx_.clear();
     pending_text_tx_.clear();
+    rtt_offsets_.clear();
+    last_fused_ts_ns_ = 0;
+    has_published_fused_since_connect_ = false;
   }
+  has_rtt_sync_.store(false, std::memory_order_release);
   reconnect_requested_.store(true, std::memory_order_release);
 }
 
@@ -60,23 +113,61 @@ NetworkTablesConfig NetworkTablesAdapter::GetConfig() const {
   return config_;
 }
 
+std::string NetworkTablesAdapter::resolved_address() const {
+  std::lock_guard lock(mutex_);
+  return ResolveHost(config_) + ":" + std::to_string(config_.server_port);
+}
+
+bool NetworkTablesAdapter::publishing_active() const noexcept {
+  if (!connected_.load(std::memory_order_acquire)) return false;
+  const int64_t last_ns = last_publish_ns_.load(std::memory_order_acquire);
+  if (last_ns <= 0) return false;
+  return (steady_now_ns() - last_ns) <= 2'000'000'000LL;
+}
+
+int64_t NetworkTablesAdapter::last_publish_age_ms() const noexcept {
+  if (!connected_.load(std::memory_order_acquire)) return -1;
+  const int64_t last_ns = last_publish_ns_.load(std::memory_order_acquire);
+  if (last_ns <= 0) return -1;
+  const int64_t delta_ns = steady_now_ns() - last_ns;
+  return delta_ns > 0 ? (delta_ns / 1'000'000LL) : 0;
+}
+
 int64_t NetworkTablesAdapter::HostNsToServerUs(int64_t host_ns) const noexcept {
   return (host_ns / 1000LL) + server_offset_us_.load(std::memory_order_relaxed);
 }
 
+int64_t NetworkTablesAdapter::ServerUsToHostNs(
+    int64_t server_us, int64_t fallback_rx_ns) const noexcept {
+  if (!has_rtt_sync_.load(std::memory_order_acquire) || server_us <= 0) {
+    return fallback_rx_ns;
+  }
+  const int64_t est_ns =
+      (server_us - server_offset_us_.load(std::memory_order_relaxed)) * 1000LL;
+  // Sanity-clamp within +/- 1 second of actual receive timestamp so a bogus
+  // remote clock value can never poison GyroHistory interpolation.
+  if (std::abs(est_ns - fallback_rx_ns) > 1'000'000'000LL) {
+    return fallback_rx_ns;
+  }
+  return est_ns;
+}
+
 int32_t NetworkTablesAdapter::EnsureTopicLocked(const std::string& name,
-                                                const std::string& type) {
+                                                const std::string& type,
+                                                bool retained) {
   auto it = pub_by_name_.find(name);
   if (it != pub_by_name_.end()) {
     return it->second.pubuid;
   }
   const int32_t uid = next_pubuid_++;
-  pub_by_name_[name] = PublishedTopic{uid, name, type, false};
+  pub_by_name_[name] = PublishedTopic{uid, name, type, retained, false};
   if (connected_.load(std::memory_order_acquire)) {
+    nlohmann::json props = nlohmann::json::object();
+    if (retained) props["retained"] = true;
     nlohmann::json msg = nlohmann::json::array({{
         {"method", "publish"},
         {"params",
-         {{"name", name}, {"pubuid", uid}, {"type", type}, {"properties", nlohmann::json::object()}}},
+         {{"name", name}, {"pubuid", uid}, {"type", type}, {"properties", props}}},
     }});
     pending_text_tx_.push_back(msg.dump());
     pub_by_name_[name].announced = true;
@@ -99,14 +190,37 @@ void NetworkTablesAdapter::QueueBinaryLocked(int32_t pubuid, int64_t ts_us,
   pending_tx_.push_back(EncodeNt4DataFrame(f));
 }
 
+void NetworkTablesAdapter::UnpublishCamera(std::string_view camera_name_or_slug) {
+  std::lock_guard lock(mutex_);
+  const std::string slug = SanitizeNt4TopicSegment(camera_name_or_slug);
+  const std::string prefix = config_.table_prefix + "/" + slug + "/";
+  nlohmann::json unpubs = nlohmann::json::array();
+  for (auto it = pub_by_name_.begin(); it != pub_by_name_.end();) {
+    if (it->first.rfind(prefix, 0) == 0) {
+      if (it->second.announced && connected_.load(std::memory_order_acquire)) {
+        unpubs.push_back({
+            {"method", "unpublish"},
+            {"params", {{"pubuid", it->second.pubuid}}},
+        });
+      }
+      it = pub_by_name_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  last_json_pub_ns_.erase(slug);
+  if (!unpubs.empty()) {
+    pending_text_tx_.push_back(unpubs.dump());
+  }
+}
+
 void NetworkTablesAdapter::PublishFrame(const FrameResult& result,
                                         const CameraTelemetry& status) {
   std::lock_guard lock(mutex_);
   if (!config_.enabled) return;
 
-  const std::string base = config_.table_prefix + "/" + result.camera_name;
-  const int64_t ts_us = HostNsToServerUs(
-      result.capture_time_ns > 0 ? result.capture_time_ns : steady_now_ns());
+  const std::string slug = SanitizeNt4TopicSegment(result.camera_name);
+  const std::string base = config_.table_prefix + "/" + slug;
 
   const int32_t uid_pose3d = EnsureTopicLocked(base + "/pose3d", "struct:Pose3d");
   const int32_t uid_pose2d = EnsureTopicLocked(base + "/pose2d", "struct:Pose2d");
@@ -119,7 +233,17 @@ void NetworkTablesAdapter::PublishFrame(const FrameResult& result,
   const int32_t uid_rms = EnsureTopicLocked(base + "/reproj_rms_px", "double");
   const int32_t uid_amb = EnsureTopicLocked(base + "/ambiguity", "double");
   const int32_t uid_ts = EnsureTopicLocked(base + "/timestamp_us", "int");
-  const int32_t uid_json = EnsureTopicLocked(base + "/detections_json", "string");
+
+  // Gate timestamped vision frames until RTT clock synchronization completes
+  // so raw Mac mini uptime microseconds never poison SwerveDrivePoseEstimator.
+  if (!connected_.load(std::memory_order_acquire) ||
+      !has_rtt_sync_.load(std::memory_order_acquire)) {
+    return;
+  }
+
+  const int64_t now_ns = steady_now_ns();
+  const int64_t ts_us = HostNsToServerUs(
+      result.capture_time_ns > 0 ? result.capture_time_ns : now_ns);
 
   std::vector<int64_t> valid_ids;
   for (const auto& t : result.tags) {
@@ -148,48 +272,163 @@ void NetworkTablesAdapter::PublishFrame(const FrameResult& result,
                       result.pose.ambiguity_ratio);
   }
 
-  QueueBinaryLocked(uid_json, ts_us, Nt4TypeId::kString,
-                    result.ToJson().dump());
-
-  if (connected_.load(std::memory_order_acquire)) {
-    frames_published_.fetch_add(1, std::memory_order_relaxed);
+  // Raw JSON debug topic is OFF by default and strictly throttled <= 1 Hz.
+  if (config_.publish_detections_json) {
+    const int64_t last_j = last_json_pub_ns_[slug];
+    if (last_j == 0 || (now_ns - last_j) >= kJsonDebugMinIntervalNs) {
+      const int32_t uid_json =
+          EnsureTopicLocked(base + "/detections_json", "string");
+      QueueBinaryLocked(uid_json, ts_us, Nt4TypeId::kString,
+                        result.ToJson().dump());
+      last_json_pub_ns_[slug] = now_ns;
+    }
   }
+
+  frames_published_.fetch_add(1, std::memory_order_relaxed);
+  last_publish_ns_.store(now_ns, std::memory_order_release);
+}
+
+void NetworkTablesAdapter::PublishFusedPose(const FusedPoseUpdate& fused) {
+  std::lock_guard lock(mutex_);
+  if (!config_.enabled) return;
+
+  const std::string base = config_.table_prefix + "/fused";
+
+  const int32_t uid_has_target = EnsureTopicLocked(base + "/has_target", "boolean");
+  const int32_t uid_pose3d = EnsureTopicLocked(base + "/pose3d", "struct:Pose3d");
+  const int32_t uid_pose2d = EnsureTopicLocked(base + "/pose2d", "struct:Pose2d");
+  const int32_t uid_stddevs = EnsureTopicLocked(base + "/stddevs", "double[]");
+  const int32_t uid_contrib =
+      EnsureTopicLocked(base + "/contributing_cameras", "string[]");
+  const int32_t uid_disagree_m =
+      EnsureTopicLocked(base + "/disagreement_m", "double");
+  const int32_t uid_disagree_deg =
+      EnsureTopicLocked(base + "/disagreement_deg", "double");
+  const int32_t uid_disagree_alert =
+      EnsureTopicLocked(base + "/disagreement_alert", "boolean");
+  const int32_t uid_ts = EnsureTopicLocked(base + "/timestamp_us", "int");
+
+  if (!connected_.load(std::memory_order_acquire) ||
+      !has_rtt_sync_.load(std::memory_order_acquire)) {
+    return;
+  }
+
+  // Skip duplicate fused pose publishes when timestamp has not advanced.
+  if (has_published_fused_since_connect_ &&
+      fused.valid == last_fused_valid_ &&
+      fused.timestamp_ns > 0 &&
+      fused.timestamp_ns == last_fused_ts_ns_) {
+    return;
+  }
+
+  const int64_t now_ns = steady_now_ns();
+  const int64_t ts_us = HostNsToServerUs(
+      fused.timestamp_ns > 0 ? fused.timestamp_ns : now_ns);
+
+  QueueBinaryLocked(uid_has_target, ts_us, Nt4TypeId::kBoolean, fused.valid);
+  QueueBinaryLocked(uid_contrib, ts_us, Nt4TypeId::kStringArray,
+                    fused.contributing_cameras);
+  QueueBinaryLocked(uid_disagree_m, ts_us, Nt4TypeId::kDouble,
+                    fused.max_disagreement_m);
+  QueueBinaryLocked(uid_disagree_deg, ts_us, Nt4TypeId::kDouble,
+                    fused.max_disagreement_deg);
+  QueueBinaryLocked(uid_disagree_alert, ts_us, Nt4TypeId::kBoolean,
+                    fused.disagreement_alert);
+  QueueBinaryLocked(uid_ts, ts_us, Nt4TypeId::kInt, ts_us);
+
+  if (fused.valid) {
+    QueueBinaryLocked(uid_pose3d, ts_us, Nt4TypeId::kRaw,
+                      EncodeWpilibPose3dStruct(fused.pose_3d));
+    QueueBinaryLocked(uid_pose2d, ts_us, Nt4TypeId::kRaw,
+                      EncodeWpilibPose2dStruct(fused.pose_2d));
+    QueueBinaryLocked(uid_stddevs, ts_us, Nt4TypeId::kDoubleArray,
+                      std::vector<double>{fused.x_std_m, fused.y_std_m,
+                                          fused.yaw_std_rad});
+  }
+
+  last_fused_ts_ns_ = fused.timestamp_ns;
+  last_fused_valid_ = fused.valid;
+  has_published_fused_since_connect_ = true;
+  last_publish_ns_.store(now_ns, std::memory_order_release);
 }
 
 std::optional<gpu_apriltags::ImuPrior> NetworkTablesAdapter::LatestImuPrior()
     const {
-  std::lock_guard lock(mutex_);
-  if (!has_gyro_yaw_) return std::nullopt;
-  // Expire stale gyro headings older than 250 ms
-  if (steady_now_ns() - latest_gyro_rx_ns_ > 250'000'000LL) {
-    return std::nullopt;
-  }
-  return gpu_apriltags::ImuPrior::make_planar_floor_heading(
-      latest_gyro_yaw_rad_, 0.02, 0.01, 0.0, 0.01);
+  return ImuPriorAt(steady_now_ns(), 250'000'000LL);
+}
+
+std::optional<gpu_apriltags::ImuPrior> NetworkTablesAdapter::ImuPriorAt(
+    int64_t capture_time_ns, int64_t max_age_ns) const {
+  return gyro_history_.Interpolate(capture_time_ns, max_age_ns, 0.02, 0.01,
+                                   0.0, 0.01);
 }
 
 bool NetworkTablesAdapter::SendAll(int sock, const uint8_t* data, size_t len) {
   size_t sent = 0;
   while (sent < len) {
-    const ssize_t n = ::send(sock, data + sent, len - sent, 0);
+    const ssize_t n = ::send(sock, data + sent, len - sent,
+#ifdef MSG_NOSIGNAL
+                             MSG_NOSIGNAL
+#else
+                             0
+#endif
+    );
     if (n <= 0) return false;
     sent += static_cast<size_t>(n);
   }
   return true;
 }
 
-void NetworkTablesAdapter::SendText(int sock, const std::string& json_text) {
+bool NetworkTablesAdapter::SendText(int sock, const std::string& json_text) {
   auto frame = EncodeWsFrame(
       WsOpcode::kText, reinterpret_cast<const uint8_t*>(json_text.data()),
       json_text.size(), /*masked=*/true);
-  SendAll(sock, frame.data(), frame.size());
+  return SendAll(sock, frame.data(), frame.size());
 }
 
-void NetworkTablesAdapter::SendBinary(int sock,
+bool NetworkTablesAdapter::SendBinary(int sock,
                                       const std::vector<uint8_t>& mp_bytes) {
   auto frame = EncodeWsFrame(WsOpcode::kBinary, mp_bytes.data(),
                              mp_bytes.size(), /*masked=*/true);
-  SendAll(sock, frame.data(), frame.size());
+  return SendAll(sock, frame.data(), frame.size());
+}
+
+bool NetworkTablesAdapter::PublishWpilibSchemas(int sock) {
+  nlohmann::json ctrl = nlohmann::json::array();
+  std::vector<uint8_t> bin_payload;
+  {
+    std::lock_guard lock(mutex_);
+    for (const auto& s : kWpilibStructSchemas) {
+      auto it = pub_by_name_.find(s.topic);
+      int32_t uid = 0;
+      if (it == pub_by_name_.end()) {
+        uid = next_pubuid_++;
+        pub_by_name_[s.topic] =
+            PublishedTopic{uid, s.topic, "structschema", true, true};
+      } else {
+        uid = it->second.pubuid;
+        it->second.retained = true;
+        it->second.announced = true;
+      }
+      ctrl.push_back({
+          {"method", "publish"},
+          {"params",
+           {{"name", s.topic},
+            {"pubuid", uid},
+            {"type", "structschema"},
+            {"properties", {{"retained", true}}}}},
+      });
+      const std::string_view sv(s.schema);
+      std::vector<uint8_t> raw(sv.begin(), sv.end());
+      Nt4BinaryFrame df{uid, 0, static_cast<int32_t>(Nt4TypeId::kRaw),
+                        std::move(raw)};
+      auto enc = EncodeNt4DataFrame(df);
+      bin_payload.insert(bin_payload.end(), enc.begin(), enc.end());
+    }
+  }
+  if (!SendText(sock, ctrl.dump())) return false;
+  if (!bin_payload.empty() && !SendBinary(sock, bin_payload)) return false;
+  return true;
 }
 
 bool NetworkTablesAdapter::ConnectOnce(int& sock_out) {
@@ -216,29 +455,64 @@ bool NetworkTablesAdapter::ConnectOnce(int& sock_out) {
   for (addrinfo* p = res; p != nullptr; p = p->ai_next) {
     sock = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
     if (sock < 0) continue;
-    timeval tv{.tv_sec = 1, .tv_usec = 0};
-    ::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    ::setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     int one = 1;
     ::setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    if (::connect(sock, p->ai_addr, p->ai_addrlen) == 0) break;
+#ifdef SO_NOSIGPIPE
+    ::setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+    const int flags = ::fcntl(sock, F_GETFL, 0);
+    if (flags >= 0) ::fcntl(sock, F_SETFL, flags | O_NONBLOCK);
+    int rc = ::connect(sock, p->ai_addr, p->ai_addrlen);
+    bool connected_ok = (rc == 0);
+    if (rc < 0 && errno == EINPROGRESS) {
+      int waited_ms = 0;
+      constexpr int kMaxConnectMs = 400;
+      while (waited_ms < kMaxConnectMs &&
+             running_.load(std::memory_order_acquire) &&
+             !reconnect_requested_.load(std::memory_order_acquire)) {
+        pollfd pfd{.fd = sock, .events = POLLOUT, .revents = 0};
+        const int pr = ::poll(&pfd, 1, 50);
+        if (pr > 0) {
+          int so_err = 0;
+          socklen_t len = sizeof(so_err);
+          if (::getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_err, &len) == 0 &&
+              so_err == 0) {
+            connected_ok = true;
+          }
+          break;
+        } else if (pr < 0) {
+          break;
+        }
+        waited_ms += 50;
+      }
+    }
+    if (connected_ok) {
+      if (flags >= 0) ::fcntl(sock, F_SETFL, flags);
+      timeval tv{.tv_sec = 1, .tv_usec = 0};
+      ::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+      ::setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+      break;
+    }
     ::close(sock);
     sock = -1;
   }
   ::freeaddrinfo(res);
   if (sock < 0) return false;
 
-  // Send RFC 6455 HTTP Upgrade request for WPILib NT4.1
+  // RFC 6455 HTTP Upgrade for WPILib NT4.1 with unique client suffix so
+  // rapid reconnects never collide with stale half-open server sessions.
+  const std::string unique_client = MakeUniqueClientId(cfg.client_name);
   const std::string ws_key = "dmlzaW9uLW50NC1jbGllbnQ=";
   const std::string expected_accept = ComputeWebSocketAcceptKey(ws_key);
   const std::string req =
-      "GET /nt/" + cfg.client_name + " HTTP/1.1\r\n" +
+      "GET /nt/" + unique_client + " HTTP/1.1\r\n" +
       "Host: " + host + ":" + port_str + "\r\n" +
       "Upgrade: websocket\r\n" +
       "Connection: Upgrade\r\n" +
       "Sec-WebSocket-Key: " + ws_key + "\r\n" +
       "Sec-WebSocket-Version: 13\r\n" +
-      "Sec-WebSocket-Protocol: v4.1.networktables.first.wpi.edu, networktables.first.wpi.edu\r\n\r\n";
+      "Sec-WebSocket-Protocol: v4.1.networktables.first.wpi.edu, "
+      "networktables.first.wpi.edu\r\n\r\n";
 
   if (!SendAll(sock, reinterpret_cast<const uint8_t*>(req.data()), req.size())) {
     ::close(sock);
@@ -265,12 +539,39 @@ bool NetworkTablesAdapter::ConnectOnce(int& sock_out) {
   return true;
 }
 
-void NetworkTablesAdapter::DisconnectSocket(int& sock) {
+void NetworkTablesAdapter::DisconnectSocket(int& sock,
+                                            bool send_graceful_unpublish) {
   if (sock >= 0) {
+    if (send_graceful_unpublish) {
+      nlohmann::json unpubs = nlohmann::json::array();
+      {
+        std::lock_guard lock(mutex_);
+        for (auto& [k, topic] : pub_by_name_) {
+          if (topic.announced && !topic.retained) {
+            unpubs.push_back({
+                {"method", "unpublish"},
+                {"params", {{"pubuid", topic.pubuid}}},
+            });
+            topic.announced = false;
+          }
+        }
+      }
+      if (!unpubs.empty()) {
+        SendText(sock, unpubs.dump());
+      }
+      auto close_f = EncodeWsFrame(WsOpcode::kClose, nullptr, 0, /*masked=*/true);
+      SendAll(sock, close_f.data(), close_f.size());
+    }
     ::close(sock);
     sock = -1;
   }
   connected_.store(false, std::memory_order_release);
+  has_rtt_sync_.store(false, std::memory_order_release);
+  std::lock_guard lock(mutex_);
+  rtt_offsets_.clear();
+  sub_topic_id_to_name_.clear();
+  has_published_fused_since_connect_ = false;
+  last_fused_ts_ns_ = 0;
 }
 
 void NetworkTablesAdapter::HandleIncomingText(const std::string& text) {
@@ -305,6 +606,9 @@ void NetworkTablesAdapter::HandleIncomingBinary(
   const int64_t rx_us = rx_ns / 1000LL;
 
   std::lock_guard lock(mutex_);
+  const std::string gyro_double_topic = config_.table_prefix + "/gyro_yaw_rad";
+  const std::string gyro_rot2d_topic = ResolveGyroRot2dTopic(config_);
+
   for (const auto& f : frames) {
     if (f.topic_id == -1) {
       // RTT sync response: timestamp_us = server_time_us, value = client_tx_us
@@ -313,38 +617,66 @@ void NetworkTablesAdapter::HandleIncomingBinary(
         client_tx_us = std::get<int64_t>(f.value);
       }
       const int64_t rtt_us = std::max<int64_t>(0, rx_us - client_tx_us);
-      const int64_t offset = f.timestamp_us - (client_tx_us + rtt_us / 2);
-      server_offset_us_.store(offset, std::memory_order_relaxed);
+      const int64_t sample_offset =
+          f.timestamp_us - (client_tx_us + rtt_us / 2);
+
+      rtt_offsets_.push_back(sample_offset);
+      while (rtt_offsets_.size() > kRttMedianWindow) {
+        rtt_offsets_.pop_front();
+      }
+      std::vector<int64_t> sorted(rtt_offsets_.begin(), rtt_offsets_.end());
+      std::sort(sorted.begin(), sorted.end());
+      const int64_t median_offset = sorted[sorted.size() / 2];
+
+      server_offset_us_.store(median_offset, std::memory_order_relaxed);
+      has_rtt_sync_.store(true, std::memory_order_release);
+      last_rtt_rx_ns_ = rx_ns;
       continue;
     }
 
     auto it = sub_topic_id_to_name_.find(f.topic_id);
     if (it == sub_topic_id_to_name_.end()) continue;
-    const std::string gyro_topic = config_.table_prefix + "/gyro_yaw_rad";
-    if (it->second == gyro_topic) {
-      double yaw = 0.0;
+
+    std::optional<double> yaw_opt;
+    if (it->second == gyro_double_topic) {
       if (std::holds_alternative<double>(f.value)) {
-        yaw = std::get<double>(f.value);
+        yaw_opt = std::get<double>(f.value);
       } else if (std::holds_alternative<float>(f.value)) {
-        yaw = static_cast<double>(std::get<float>(f.value));
-      } else {
-        continue;
+        yaw_opt = static_cast<double>(std::get<float>(f.value));
       }
-      latest_gyro_yaw_rad_ = yaw;
-      latest_gyro_rx_ns_ = rx_ns;
-      has_gyro_yaw_ = true;
+    } else if (it->second == gyro_rot2d_topic) {
+      if (std::holds_alternative<std::vector<uint8_t>>(f.value)) {
+        const auto& raw = std::get<std::vector<uint8_t>>(f.value);
+        yaw_opt = DecodeWpilibRotation2dStruct(raw.data(), raw.size());
+      }
     }
+    if (!yaw_opt.has_value() || !std::isfinite(*yaw_opt)) continue;
+
+    const int64_t sample_ns = ServerUsToHostNs(f.timestamp_us, rx_ns);
+    double yaw_rate = 0.0;
+    if (has_prev_gyro_ && sample_ns > prev_gyro_ts_ns_) {
+      const double dt_s =
+          static_cast<double>(sample_ns - prev_gyro_ts_ns_) * 1e-9;
+      if (dt_s >= 1e-4 && dt_s <= 0.25) {
+        yaw_rate = std::clamp(
+            WrapAngleRad(*yaw_opt - prev_gyro_yaw_rad_) / dt_s, -20.0, 20.0);
+      }
+    }
+    prev_gyro_yaw_rad_ = *yaw_opt;
+    prev_gyro_ts_ns_ = sample_ns;
+    has_prev_gyro_ = true;
+    gyro_history_.AddSample(sample_ns, *yaw_opt, yaw_rate);
   }
 }
 
 void NetworkTablesAdapter::IoLoop() {
   int sock = -1;
   std::vector<uint8_t> rx_buf;
-  int64_t last_rtt_sync_ns = 0;
+  int64_t last_rtt_ping_ns = 0;
 
   while (running_.load(std::memory_order_acquire)) {
     if (reconnect_requested_.exchange(false, std::memory_order_acq_rel)) {
-      DisconnectSocket(sock);
+      DisconnectSocket(sock, /*send_graceful_unpublish=*/true);
       rx_buf.clear();
     }
 
@@ -364,42 +696,68 @@ void NetworkTablesAdapter::IoLoop() {
       }
 
       connected_.store(true, std::memory_order_release);
+      has_rtt_sync_.store(false, std::memory_order_release);
       rx_buf.clear();
+      const int64_t connect_ns = steady_now_ns();
+      {
+        std::lock_guard lock(mutex_);
+        rtt_offsets_.clear();
+        last_rtt_rx_ns_ = connect_ns;
+        has_published_fused_since_connect_ = false;
+        last_fused_ts_ns_ = 0;
+      }
 
-      // Announce all existing topics + subscribe to robot gyro yaw
+      // 1. Publish retained WPILib struct schemas for AdvantageScope / DataLog
+      if (!PublishWpilibSchemas(sock)) {
+        DisconnectSocket(sock);
+        continue;
+      }
+
+      // 2. Subscribe to inbound robot gyro topics + announce existing topics
       nlohmann::json ctrl = nlohmann::json::array();
       {
         std::lock_guard lock(mutex_);
         ctrl.push_back({
             {"method", "subscribe"},
             {"params",
-             {{"topics", {config_.table_prefix + "/gyro_yaw_rad"}},
+             {{"topics",
+               {config_.table_prefix + "/gyro_yaw_rad",
+                ResolveGyroRot2dTopic(config_)}},
               {"subuid", 1},
-              {"options", {{"periodic", 0.01}}}}},
+              {"options", {{"periodic", 0.01}, {"all", true}}}}},
         });
         for (auto& [k, topic] : pub_by_name_) {
+          if (topic.retained && topic.type == "structschema") continue;
+          nlohmann::json props = nlohmann::json::object();
+          if (topic.retained) props["retained"] = true;
           ctrl.push_back({
               {"method", "publish"},
               {"params",
                {{"name", topic.name},
                 {"pubuid", topic.pubuid},
                 {"type", topic.type},
-                {"properties", nlohmann::json::object()}}},
+                {"properties", props}}},
           });
           topic.announced = true;
         }
       }
-      SendText(sock, ctrl.dump());
+      if (!SendText(sock, ctrl.dump())) {
+        DisconnectSocket(sock);
+        continue;
+      }
 
-      // Immediate initial RTT sync ping
-      const int64_t now_us = steady_now_ns() / 1000LL;
+      // 3. Immediate initial RTT sync ping
+      const int64_t now_us = connect_ns / 1000LL;
       Nt4BinaryFrame sync_ping{-1, 0, static_cast<int32_t>(Nt4TypeId::kInt),
                                now_us};
-      SendBinary(sock, EncodeNt4DataFrame(sync_ping));
-      last_rtt_sync_ns = steady_now_ns();
+      if (!SendBinary(sock, EncodeNt4DataFrame(sync_ping))) {
+        DisconnectSocket(sock);
+        continue;
+      }
+      last_rtt_ping_ns = connect_ns;
     }
 
-    // Drain outgoing control + binary frames
+    // Drain outgoing control + binary frames (fail-fast disconnect on TX error)
     std::vector<std::string> text_batch;
     std::vector<std::vector<uint8_t>> bin_batch;
     {
@@ -407,31 +765,49 @@ void NetworkTablesAdapter::IoLoop() {
       text_batch.swap(pending_text_tx_);
       bin_batch.swap(pending_tx_);
     }
+    bool tx_ok = true;
     for (const auto& t : text_batch) {
-      SendText(sock, t);
+      if (!SendText(sock, t)) {
+        tx_ok = false;
+        break;
+      }
     }
-    if (!bin_batch.empty()) {
-      // Coalesce pending MessagePack frames into one WebSocket binary message!
+    if (tx_ok && !bin_batch.empty()) {
       std::vector<uint8_t> combined;
       for (const auto& b : bin_batch) {
         combined.insert(combined.end(), b.begin(), b.end());
       }
-      SendBinary(sock, combined);
+      if (!SendBinary(sock, combined)) {
+        tx_ok = false;
+      }
+    }
+    if (!tx_ok) {
+      DisconnectSocket(sock);
+      continue;
     }
 
-    // Periodic RTT timestamp sync
+    // Periodic RTT timestamp sync + 4s dead-peer watchdog
     const int64_t now_ns = steady_now_ns();
-    int rtt_interval_ms = 2000;
+    int rtt_interval_ms = 1500;
+    int64_t last_rtt_rx = 0;
     {
       std::lock_guard lock(mutex_);
-      rtt_interval_ms = std::max(200, config_.rtt_sync_interval_ms);
+      rtt_interval_ms = std::clamp(config_.rtt_sync_interval_ms, 200, 1500);
+      last_rtt_rx = last_rtt_rx_ns_;
     }
-    if (now_ns - last_rtt_sync_ns >=
+    if (now_ns - last_rtt_rx > kDeadPeerRttTimeoutNs) {
+      DisconnectSocket(sock);
+      continue;
+    }
+    if (now_ns - last_rtt_ping_ns >=
         static_cast<int64_t>(rtt_interval_ms) * 1'000'000LL) {
       Nt4BinaryFrame ping{-1, 0, static_cast<int32_t>(Nt4TypeId::kInt),
                           now_ns / 1000LL};
-      SendBinary(sock, EncodeNt4DataFrame(ping));
-      last_rtt_sync_ns = now_ns;
+      if (!SendBinary(sock, EncodeNt4DataFrame(ping))) {
+        DisconnectSocket(sock);
+        continue;
+      }
+      last_rtt_ping_ns = now_ns;
     }
 
     // Poll for incoming WebSocket messages
@@ -459,7 +835,10 @@ void NetworkTablesAdapter::IoLoop() {
         } else if (frame.opcode == WsOpcode::kPing) {
           auto pong = EncodeWsFrame(WsOpcode::kPong, frame.payload.data(),
                                     frame.payload.size(), /*masked=*/true);
-          SendAll(sock, pong.data(), pong.size());
+          if (!SendAll(sock, pong.data(), pong.size())) {
+            DisconnectSocket(sock);
+            break;
+          }
         } else if (frame.opcode == WsOpcode::kClose) {
           DisconnectSocket(sock);
           break;
@@ -467,7 +846,7 @@ void NetworkTablesAdapter::IoLoop() {
       }
     }
   }
-  DisconnectSocket(sock);
+  DisconnectSocket(sock, /*send_graceful_unpublish=*/true);
 }
 
 }  // namespace vision::nt4

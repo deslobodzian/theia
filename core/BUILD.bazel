@@ -1,5 +1,6 @@
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
+load("@rules_cc//cc:objc_library.bzl", "objc_library")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -10,6 +11,14 @@ exports_files([
 cc_library(
     name = "time",
     hdrs = ["time.hpp"],
+)
+
+cc_library(
+    name = "gyro_history",
+    hdrs = ["gyro_history.hpp"],
+    deps = [
+        "@gpu_apriltags//:pose",
+    ],
 )
 
 cc_library(
@@ -24,6 +33,39 @@ cc_library(
     deps = [
         ":frame",
         ":time",
+    ],
+)
+
+objc_library(
+    name = "system_health_macos",
+    srcs = ["system_health_macos.mm"],
+    hdrs = ["system_health.hpp"],
+    copts = [
+        "-std=c++20",
+        "-fobjc-arc",
+    ],
+    sdk_frameworks = [
+        "Foundation",
+    ],
+    target_compatible_with = ["@platforms//os:macos"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":time",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_library(
+    name = "system_health",
+    srcs = ["system_health.cc"],
+    hdrs = ["system_health.hpp"],
+    implementation_deps = select({
+        "@platforms//os:macos": [":system_health_macos"],
+        "//conditions:default": [],
+    }),
+    deps = [
+        ":time",
+        "@nlohmann_json//:json",
     ],
 )
 
@@ -89,6 +131,32 @@ cc_library(
 )
 
 cc_library(
+    name = "persistence",
+    srcs = ["persistence.cc"],
+    hdrs = ["persistence.hpp"],
+    deps = [
+        ":camera_source",
+        ":detector_hdr",
+        ":field_layout",
+        ":pipeline",
+        "@gpu_apriltags//:pose",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_library(
+    name = "calibration_session",
+    srcs = ["calibration_session.cc"],
+    hdrs = ["calibration_session.hpp"],
+    deps = [
+        ":detector_hdr",
+        ":persistence",
+        "@gpu_apriltags//:pose",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_library(
     name = "recording",
     srcs = ["recording.cc"],
     hdrs = ["recording.hpp"],
@@ -106,11 +174,36 @@ cc_test(
     srcs = ["tests/vision_core_test.cc"],
     data = ["data/2026-rebuilt-welded.json"],
     deps = [
+        ":calibration_session",
         ":field_layout",
         ":frame",
+        ":persistence",
         ":pipeline",
         ":recording",
+        ":system_health",
         "//core/capture",
         "@googletest//:gtest_main",
     ],
+)
+
+cc_test(
+    name = "production_core_test",
+    size = "small",
+    srcs = ["tests/production_core_test.cc"],
+    data = ["data/2026-rebuilt-welded.json"],
+    deps = [
+        ":calibration_session",
+        ":field_layout",
+        ":frame",
+        ":gyro_history",
+        ":persistence",
+        ":pipeline",
+        ":recording",
+        ":system_health",
+        "//core/capture",
+        "@googletest//:gtest_main",
+    ] + select({
+        "@platforms//os:macos": ["//core/capture:uvc_macos"],
+        "//conditions:default": [],
+    }),
 )

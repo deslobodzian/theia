@@ -19,6 +19,7 @@ cc_library(
     deps = [
         ":nt4_wire",
         "//adapters:transport",
+        "//core:gyro_history",
         "//core:pipeline",
         "//core:time",
         "@nlohmann_json//:json",

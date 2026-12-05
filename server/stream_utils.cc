@@ -1,0 +1,160 @@
+#include "server/stream_utils.hpp"
+
+#include <algorithm>
+#include <cstring>
+
+namespace vision::server {
+namespace {
+
+int HexVal(char c) noexcept {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+  if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+  return -1;
+}
+
+void PutLe32(uint8_t* dst, uint32_t v) noexcept {
+  dst[0] = static_cast<uint8_t>(v & 0xFFu);
+  dst[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+  dst[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+  dst[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+}
+
+}  // namespace
+
+void DownsampleGray8(const uint8_t* src, uint32_t src_w, uint32_t src_h,
+                     uint32_t dst_w, uint32_t dst_h,
+                     std::vector<uint8_t>& out) {
+  if (!src || src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0) {
+    out.clear();
+    return;
+  }
+  const size_t dst_size = static_cast<size_t>(dst_w) * dst_h;
+  out.resize(dst_size);
+  if (src_w == dst_w && src_h == dst_h) {
+    std::memcpy(out.data(), src, dst_size);
+    return;
+  }
+
+  const double sx_step = static_cast<double>(src_w) / static_cast<double>(dst_w);
+  const double sy_step = static_cast<double>(src_h) / static_cast<double>(dst_h);
+  const bool use_box = (sx_step >= 1.5 && sy_step >= 1.5);
+
+  for (uint32_t dy = 0; dy < dst_h; ++dy) {
+    uint8_t* dst_row = out.data() + static_cast<size_t>(dy) * dst_w;
+    if (use_box) {
+      const uint32_t sy0 =
+          std::min(src_h - 1, static_cast<uint32_t>(dy * sy_step));
+      const uint32_t sy1 = std::min(
+          src_h, std::max(sy0 + 1, static_cast<uint32_t>((dy + 1) * sy_step)));
+      for (uint32_t dx = 0; dx < dst_w; ++dx) {
+        const uint32_t sx0 =
+            std::min(src_w - 1, static_cast<uint32_t>(dx * sx_step));
+        const uint32_t sx1 = std::min(
+            src_w,
+            std::max(sx0 + 1, static_cast<uint32_t>((dx + 1) * sx_step)));
+        const uint32_t sy_b = sy1 - 1;
+        const uint32_t sx_b = sx1 - 1;
+        const uint32_t sum =
+            static_cast<uint32_t>(src[static_cast<size_t>(sy0) * src_w + sx0]) +
+            static_cast<uint32_t>(
+                src[static_cast<size_t>(sy0) * src_w + sx_b]) +
+            static_cast<uint32_t>(
+                src[static_cast<size_t>(sy_b) * src_w + sx0]) +
+            static_cast<uint32_t>(
+                src[static_cast<size_t>(sy_b) * src_w + sx_b]);
+        dst_row[dx] = static_cast<uint8_t>((sum + 2u) >> 2);
+      }
+    } else {
+      const uint32_t sy =
+          std::min(src_h - 1, static_cast<uint32_t>((dy + 0.5) * sy_step));
+      const uint8_t* src_row = src + static_cast<size_t>(sy) * src_w;
+      for (uint32_t dx = 0; dx < dst_w; ++dx) {
+        const uint32_t sx =
+            std::min(src_w - 1, static_cast<uint32_t>((dx + 0.5) * sx_step));
+        dst_row[dx] = src_row[sx];
+      }
+    }
+  }
+}
+
+std::vector<uint8_t> EncodeVis2Packet(uint32_t flags, uint32_t width,
+                                      uint32_t height,
+                                      const std::string& json_meta,
+                                      const uint8_t* payload,
+                                      size_t payload_len) {
+  const uint32_t jlen = static_cast<uint32_t>(json_meta.size());
+  const uint32_t plen = (payload && payload_len > 0)
+                            ? static_cast<uint32_t>(payload_len)
+                            : 0u;
+  std::vector<uint8_t> pkt(kVis2HeaderBytes + jlen + plen);
+  PutLe32(pkt.data() + 0, kVis2Magic);
+  PutLe32(pkt.data() + 4, flags);
+  PutLe32(pkt.data() + 8, width);
+  PutLe32(pkt.data() + 12, height);
+  PutLe32(pkt.data() + 16, jlen);
+  PutLe32(pkt.data() + 20, plen);
+  if (jlen > 0) {
+    std::memcpy(pkt.data() + kVis2HeaderBytes, json_meta.data(), jlen);
+  }
+  if (plen > 0) {
+    std::memcpy(pkt.data() + kVis2HeaderBytes + jlen, payload, plen);
+  }
+  return pkt;
+}
+
+std::string UrlDecode(std::string_view encoded) {
+  std::string out;
+  out.reserve(encoded.size());
+  for (size_t i = 0; i < encoded.size(); ++i) {
+    if (encoded[i] == '%' && i + 2 < encoded.size()) {
+      const int hi = HexVal(encoded[i + 1]);
+      const int lo = HexVal(encoded[i + 2]);
+      if (hi >= 0 && lo >= 0) {
+        out.push_back(static_cast<char>((hi << 4) | lo));
+        i += 2;
+        continue;
+      }
+    } else if (encoded[i] == '+') {
+      out.push_back(' ');
+      continue;
+    }
+    out.push_back(encoded[i]);
+  }
+  return out;
+}
+
+void RollingBitrateTracker::RecordBytes(int64_t now_ns, size_t wire_bytes) {
+  Prune(now_ns);
+  samples_.emplace_back(now_ns, wire_bytes);
+}
+
+double RollingBitrateTracker::EstimateKbps(int64_t now_ns) const {
+  if (samples_.empty()) return 0.0;
+  size_t total_bytes = 0;
+  int64_t oldest_ns = now_ns;
+  const int64_t cutoff = now_ns - window_ns_;
+  for (const auto& [ts, bytes] : samples_) {
+    if (ts >= cutoff) {
+      total_bytes += bytes;
+      if (ts < oldest_ns) oldest_ns = ts;
+    }
+  }
+  if (total_bytes == 0) return 0.0;
+  const double span_s =
+      std::max(0.25, static_cast<double>(now_ns - oldest_ns) * 1e-9);
+  const double window_s = static_cast<double>(window_ns_) * 1e-9;
+  const double denom_s = std::min(window_s, std::max(span_s, 0.5));
+  return (static_cast<double>(total_bytes) * 8.0) / (denom_s * 1000.0);
+}
+
+void RollingBitrateTracker::Clear() { samples_.clear(); }
+
+void RollingBitrateTracker::Prune(int64_t now_ns) {
+  const int64_t cutoff = now_ns - window_ns_;
+  while (!samples_.empty() && samples_.front().first < cutoff) {
+    samples_.pop_front();
+  }
+}
+
+}  // namespace vision::server

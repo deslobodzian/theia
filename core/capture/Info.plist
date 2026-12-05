@@ -2,6 +2,12 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <key>CFBundleIdentifier</key>
+  <string>com.frc.vision.server</string>
+  <key>CFBundleName</key>
+  <string>FRCVisionServer</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
   <key>NSCameraUsageDescription</key>
   <string>Vision captures camera frames for AprilTag detection and pose estimation.</string>
 </dict>

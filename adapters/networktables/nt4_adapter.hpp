@@ -2,14 +2,18 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 #include "adapters/networktables/nt4_wire.hpp"
 #include "adapters/transport.hpp"
+#include "core/gyro_history.hpp"
 
 namespace vision::nt4 {
 
@@ -21,13 +25,34 @@ struct NetworkTablesConfig {
   std::string table_prefix{"/vision"};
   bool enabled{true};
   int reconnect_interval_ms{1000};
-  int rtt_sync_interval_ms{2000};
+  int rtt_sync_interval_ms{1500};
+  // Disabled by default on competition robots to avoid flooding FMS radio;
+  // when enabled, throttled to <= 1 Hz per camera.
+  bool publish_detections_json{false};
+  // Optional explicit struct:Rotation2d gyro topic (empty -> <prefix>/gyro_rotation2d).
+  std::string gyro_rotation2d_topic;
+};
+
+struct FusedPoseUpdate {
+  bool valid{false};
+  int64_t timestamp_ns{0};
+  Pose3d pose_3d{};
+  Pose2d pose_2d{};
+  double x_std_m{0.0};
+  double y_std_m{0.0};
+  double yaw_std_rad{0.0};
+  double max_disagreement_m{0.0};
+  double max_disagreement_deg{0.0};
+  bool disagreement_alert{false};
+  std::vector<std::string> contributing_cameras;
 };
 
 // Pure C++20 WPILib NetworkTables 4.1 communication adapter.
-// Publishes WPILib struct:Pose3d / struct:Pose2d, standard deviations, tag IDs,
-// full detections JSON, and camera health; subscribes to robot gyro yaw for
-// MegaTag2-style IMU-constrained pose solving with automatic RTT clock sync.
+// Publishes retained WPILib struct schemas, WPILib struct:Pose3d / struct:Pose2d,
+// standard deviations, tag IDs, camera health, and multi-camera fused poses
+// gated by 5-sample median RTT clock synchronization; subscribes to robot gyro
+// yaw (double and struct:Rotation2d) into GyroHistory for timestamp-interpolated
+// MegaTag2-style IMU priors.
 class NetworkTablesAdapter final : public VisionTransportAdapter {
  public:
   explicit NetworkTablesAdapter(NetworkTablesConfig config);
@@ -47,6 +72,13 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
   bool is_connected() const override {
     return connected_.load(std::memory_order_acquire);
   }
+  bool clock_synced() const noexcept {
+    return connected_.load(std::memory_order_acquire) &&
+           has_rtt_sync_.load(std::memory_order_acquire);
+  }
+  std::string resolved_address() const;
+  bool publishing_active() const noexcept;
+  int64_t last_publish_age_ms() const noexcept;
   int64_t server_time_offset_us() const noexcept {
     return server_offset_us_.load(std::memory_order_relaxed);
   }
@@ -56,47 +88,71 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
 
   void PublishFrame(const FrameResult& result,
                     const CameraTelemetry& status) override;
+  void PublishFusedPose(const FusedPoseUpdate& fused);
+  // Sends NT4 unpublish for all topics belonging to a renamed/disabled camera.
+  void UnpublishCamera(std::string_view camera_name_or_slug);
+
   std::optional<gpu_apriltags::ImuPrior> LatestImuPrior() const override;
+  std::optional<gpu_apriltags::ImuPrior> ImuPriorAt(
+      int64_t capture_time_ns, int64_t max_age_ns = 200'000'000LL) const;
+  const GyroHistory& gyro_history() const noexcept { return gyro_history_; }
 
  private:
   struct PublishedTopic {
     int32_t pubuid{0};
     std::string name;
     std::string type;
+    bool retained{false};
     bool announced{false};
   };
 
   void IoLoop();
   bool ConnectOnce(int& sock_out);
-  void DisconnectSocket(int& sock);
+  void DisconnectSocket(int& sock, bool send_graceful_unpublish = false);
   bool SendAll(int sock, const uint8_t* data, size_t len);
-  void SendText(int sock, const std::string& json_text);
-  void SendBinary(int sock, const std::vector<uint8_t>& mp_bytes);
+  bool SendText(int sock, const std::string& json_text);
+  bool SendBinary(int sock, const std::vector<uint8_t>& mp_bytes);
   void HandleIncomingText(const std::string& text);
   void HandleIncomingBinary(const std::vector<uint8_t>& payload);
-  int32_t EnsureTopicLocked(const std::string& name, const std::string& type);
+  int32_t EnsureTopicLocked(const std::string& name, const std::string& type,
+                            bool retained = false);
   void QueueBinaryLocked(int32_t pubuid, int64_t ts_us, Nt4TypeId type_id,
                          Nt4Value value);
+  bool PublishWpilibSchemas(int sock);
   int64_t HostNsToServerUs(int64_t host_ns) const noexcept;
+  int64_t ServerUsToHostNs(int64_t server_us, int64_t fallback_rx_ns) const noexcept;
 
   mutable std::mutex mutex_;
   NetworkTablesConfig config_;
   std::unordered_map<std::string, PublishedTopic> pub_by_name_;
   std::unordered_map<int64_t, std::string> sub_topic_id_to_name_;
+  std::unordered_map<std::string, int64_t> last_json_pub_ns_;
   int32_t next_pubuid_{1};
   std::vector<std::vector<uint8_t>> pending_tx_;
   std::vector<std::string> pending_text_tx_;
 
-  // Latest inbound robot gyro yaw for MegaTag2-style IMU prior
-  bool has_gyro_yaw_{false};
-  double latest_gyro_yaw_rad_{0.0};
-  int64_t latest_gyro_rx_ns_{0};
+  // 5-sample median RTT offset filter & dead-peer watchdog
+  std::deque<int64_t> rtt_offsets_;
+  int64_t last_rtt_rx_ns_{0};
+
+  // Deduplication for PublishFusedPose
+  int64_t last_fused_ts_ns_{0};
+  bool last_fused_valid_{false};
+  bool has_published_fused_since_connect_{false};
+
+  // Inbound robot gyro history for timestamp-interpolated IMU priors
+  GyroHistory gyro_history_{512};
+  bool has_prev_gyro_{false};
+  double prev_gyro_yaw_rad_{0.0};
+  int64_t prev_gyro_ts_ns_{0};
 
   std::atomic<bool> running_{false};
   std::atomic<bool> connected_{false};
+  std::atomic<bool> has_rtt_sync_{false};
   std::atomic<bool> reconnect_requested_{false};
   std::atomic<int64_t> server_offset_us_{0};
   std::atomic<uint64_t> frames_published_{0};
+  std::atomic<int64_t> last_publish_ns_{0};
   std::thread io_thread_;
 };
 

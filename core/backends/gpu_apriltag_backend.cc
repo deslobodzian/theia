@@ -133,10 +133,12 @@ class GpuAprilTagBackendImpl final : public DetectorBackend {
 
     std::lock_guard lock(mutex_);
     if (camera.distortion_model != camera_.distortion_model ||
+        camera.width != camera_.width || camera.height != camera_.height ||
         camera.fx != camera_.fx || camera.fy != camera_.fy ||
         camera.cx != camera_.cx || camera.cy != camera_.cy ||
         camera.k1 != camera_.k1 || camera.k2 != camera_.k2 ||
-        camera.fisheye_k != camera_.fisheye_k) {
+        camera.p1 != camera_.p1 || camera.p2 != camera_.p2 ||
+        camera.k3 != camera_.k3 || camera.fisheye_k != camera_.fisheye_k) {
       camera_ = camera;
       RebuildLocked();
     }

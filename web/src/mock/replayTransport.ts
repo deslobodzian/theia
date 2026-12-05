@@ -1,0 +1,2036 @@
+import {
+  TransportError,
+  type VisionTransport,
+  type VisionTransportCallbacks,
+} from '../protocol/visionClient';
+import {
+  VIS2_FLAG_THUMB,
+  type AppSnapshot,
+  type CalibrationBoardSpec,
+  type CalibrationQuality,
+  type CalibrationSessionState,
+  type CalibrationStartRequest,
+  type CameraCalibrationEntry,
+  type CameraConfigPatch,
+  type CameraExtrinsics,
+  type CameraMode,
+  type CameraState,
+  type CopyFromCameraRequest,
+  type DetectorSettings,
+  type DistortionModel,
+  type FaultScenarioId,
+  type FieldLayoutRequest,
+  type FieldSpec,
+  type FieldTagSpec,
+  type FrameResult,
+  type FusionConfigPatch,
+  type FusionState,
+  type Nt4ConfigPatch,
+  type PerCameraPose,
+  type Pose2d,
+  type Pose3d,
+  type PoseTrust,
+  type RecordedEntry,
+  type SnapshotCaptureResponse,
+  type StreamViewMode,
+  type TagDetection,
+  type Vis2Packet,
+} from '../types';
+
+const DEG2RAD = Math.PI / 180;
+const RAD2DEG = 180 / Math.PI;
+
+function quatYaw(w: number, z: number): number {
+  return Math.atan2(2 * w * z, 1 - 2 * z * z);
+}
+
+/** Exact 2026 FRC Rebuilt Welded field tags (matches core/data/2026-rebuilt-welded.json). */
+export const FIELD_2026_REBUILT: FieldSpec = {
+  name: '2026 FRC Rebuilt Welded',
+  length_m: 16.541,
+  width_m: 8.069,
+  tags: [
+    {id: 1, x_m: 11.878, y_m: 7.425, z_m: 0.889, yaw_rad: Math.PI, size_m: 0.1651},
+    {id: 2, x_m: 11.915, y_m: 4.638, z_m: 1.124, yaw_rad: Math.PI / 2, size_m: 0.1651},
+    {id: 3, x_m: 11.312, y_m: 4.39, z_m: 1.124, yaw_rad: Math.PI, size_m: 0.1651},
+    {id: 4, x_m: 11.312, y_m: 4.035, z_m: 1.124, yaw_rad: Math.PI, size_m: 0.1651},
+    {id: 5, x_m: 11.915, y_m: 3.431, z_m: 1.124, yaw_rad: -Math.PI / 2, size_m: 0.1651},
+    {id: 6, x_m: 11.878, y_m: 0.644, z_m: 0.889, yaw_rad: Math.PI, size_m: 0.1651},
+    {id: 7, x_m: 11.953, y_m: 0.644, z_m: 0.889, yaw_rad: 0, size_m: 0.1651},
+    {id: 8, x_m: 12.271, y_m: 3.431, z_m: 1.124, yaw_rad: -Math.PI / 2, size_m: 0.1651},
+    {id: 9, x_m: 12.519, y_m: 3.679, z_m: 1.124, yaw_rad: 0, size_m: 0.1651},
+    {id: 10, x_m: 12.519, y_m: 4.035, z_m: 1.124, yaw_rad: 0, size_m: 0.1651},
+    {id: 11, x_m: 12.271, y_m: 4.638, z_m: 1.124, yaw_rad: Math.PI / 2, size_m: 0.1651},
+    {id: 12, x_m: 11.953, y_m: 7.425, z_m: 0.889, yaw_rad: 0, size_m: 0.1651},
+    {id: 13, x_m: 16.533, y_m: 7.403, z_m: 0.552, yaw_rad: Math.PI, size_m: 0.1651},
+    {id: 14, x_m: 16.533, y_m: 6.972, z_m: 0.552, yaw_rad: Math.PI, size_m: 0.1651},
+    {id: 15, x_m: 16.533, y_m: 4.324, z_m: 0.552, yaw_rad: Math.PI, size_m: 0.1651},
+    {id: 16, x_m: 16.533, y_m: 3.892, z_m: 0.552, yaw_rad: Math.PI, size_m: 0.1651},
+    {id: 17, x_m: 4.663, y_m: 0.644, z_m: 0.889, yaw_rad: 0, size_m: 0.1651},
+    {id: 18, x_m: 4.626, y_m: 3.431, z_m: 1.124, yaw_rad: -Math.PI / 2, size_m: 0.1651},
+    {id: 19, x_m: 5.229, y_m: 3.679, z_m: 1.124, yaw_rad: 0, size_m: 0.1651},
+    {id: 20, x_m: 5.229, y_m: 4.035, z_m: 1.124, yaw_rad: 0, size_m: 0.1651},
+    {id: 21, x_m: 4.626, y_m: 4.638, z_m: 1.124, yaw_rad: Math.PI / 2, size_m: 0.1651},
+    {id: 22, x_m: 4.663, y_m: 7.425, z_m: 0.889, yaw_rad: 0, size_m: 0.1651},
+    {id: 23, x_m: 4.588, y_m: 7.425, z_m: 0.889, yaw_rad: Math.PI, size_m: 0.1651},
+    {id: 24, x_m: 4.27, y_m: 4.638, z_m: 1.124, yaw_rad: Math.PI / 2, size_m: 0.1651},
+    {id: 25, x_m: 4.022, y_m: 4.39, z_m: 1.124, yaw_rad: Math.PI, size_m: 0.1651},
+    {id: 26, x_m: 4.022, y_m: 4.035, z_m: 1.124, yaw_rad: Math.PI, size_m: 0.1651},
+    {id: 27, x_m: 4.27, y_m: 3.431, z_m: 1.124, yaw_rad: -Math.PI / 2, size_m: 0.1651},
+    {id: 28, x_m: 4.588, y_m: 0.644, z_m: 0.889, yaw_rad: Math.PI, size_m: 0.1651},
+    {id: 29, x_m: 0.008, y_m: 0.666, z_m: 0.552, yaw_rad: 0, size_m: 0.1651},
+    {id: 30, x_m: 0.008, y_m: 1.098, z_m: 0.552, yaw_rad: 0, size_m: 0.1651},
+    {id: 31, x_m: 0.008, y_m: 3.746, z_m: 0.552, yaw_rad: 0, size_m: 0.1651},
+    {id: 32, x_m: 0.008, y_m: 4.178, z_m: 0.552, yaw_rad: 0, size_m: 0.1651},
+  ],
+};
+
+export const FIELD_DEMO_ARENA: FieldSpec = {
+  name: 'Demo Arena (4-Tag Practice Wall)',
+  length_m: 10.0,
+  width_m: 6.0,
+  tags: [
+    {id: 1, x_m: 4.2, y_m: 2.1, z_m: 0.9, yaw_rad: Math.PI, size_m: 0.1651},
+    {id: 2, x_m: 4.2, y_m: 2.7, z_m: 0.9, yaw_rad: Math.PI, size_m: 0.1651},
+    {id: 3, x_m: 4.2, y_m: 3.3, z_m: 0.9, yaw_rad: Math.PI, size_m: 0.1651},
+    {id: 4, x_m: 4.2, y_m: 3.9, z_m: 0.9, yaw_rad: Math.PI, size_m: 0.1651},
+  ],
+};
+
+function makeExtrinsics(
+  x: number,
+  y: number,
+  z: number,
+  rollDeg: number,
+  pitchDeg: number,
+  yawDeg: number,
+): CameraExtrinsics {
+  return {
+    x_m: x,
+    y_m: y,
+    z_m: z,
+    roll_deg: rollDeg,
+    pitch_deg: pitchDeg,
+    yaw_deg: yawDeg,
+    roll_rad: rollDeg * DEG2RAD,
+    pitch_rad: pitchDeg * DEG2RAD,
+    yaw_rad: yawDeg * DEG2RAD,
+  };
+}
+
+function defaultDetector(): DetectorSettings {
+  return {
+    backend: 'metal',
+    family: 'tag36h11',
+    quad_decimate: 1.0,
+    quad_sigma: 0.0,
+    cpu_threads: 4,
+    refine_edges: true,
+    refine_photometric_interior: false,
+    allow_contiguous_3bit: true,
+    max_hamming: 1,
+    min_decision_margin: 22.0,
+    min_tag_px: 14,
+    gpu_pipeline_mode: 'sparse',
+    gpu_roi_mode: 'direct_esm',
+  };
+}
+
+const OV9281_SUPPORTED_MODES: readonly CameraMode[] = [
+  {width: 1280, height: 800, fps: 120, format: 'Gray8'},
+  {width: 1280, height: 800, fps: 60, format: 'Gray8'},
+  {width: 1280, height: 720, fps: 60, format: 'Gray8'},
+  {width: 640, height: 400, fps: 120, format: 'Gray8'},
+  {width: 1280, height: 720, fps: 30, format: 'Yuyv'},
+];
+
+const DEFAULT_APRILGRID_SPEC: CalibrationBoardSpec = {
+  board_type: 'aprilgrid',
+  cols: 6,
+  rows: 4,
+  tag_size_m: 0.04,
+  tag_spacing_ratio: 0.3,
+  first_tag_id: 0,
+};
+
+function idleCalibrationSession(): CalibrationSessionState {
+  return {
+    active: false,
+    resolution_key: '',
+    samples_captured: 0,
+    min_samples: 12,
+    coverage_grid: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    scale_buckets: {near: 0, mid: 0, far: 0},
+    skew_diversity_ok: false,
+    ready_to_solve: false,
+    guidance: 'Start calibration to capture AprilGrid (tag36h11) views across all 9 zones.',
+    last_reproj_error_px: null,
+    last_quality_label: null,
+    error: null,
+    board_spec: {...DEFAULT_APRILGRID_SPEC},
+    distortion_model: 'brown_conrady',
+    live_board_detected: false,
+    live_matched_tags: 0,
+    live_matched_corners: 0,
+  };
+}
+
+function makePose3d(x: number, y: number, z: number, yawRad: number): Pose3d {
+  return {
+    x_m: x,
+    y_m: y,
+    z_m: z,
+    qw: Math.cos(yawRad * 0.5),
+    qx: 0,
+    qy: 0,
+    qz: Math.sin(yawRad * 0.5),
+  };
+}
+
+function wrapAngleRad(a: number): number {
+  let r = (a + Math.PI) % (2 * Math.PI);
+  if (r < 0) r += 2 * Math.PI;
+  return r - Math.PI;
+}
+
+function resolveNt4Address(team: number, host: string, port: number): string {
+  if (host.trim().length > 0) {
+    return `${host.trim()}:${port}`;
+  }
+  const hi = Math.floor(team / 100);
+  const lo = team % 100;
+  return `10.${hi}.${lo}.2:${port}`;
+}
+
+interface InternalCam {
+  state: CameraState;
+  defaultUsbPort: string;
+  /** Reusable grayscale buffer so Replay produces flat memory over hours. */
+  pixelScratch: Uint8Array;
+  pixelScratchCapacity: number;
+  lastSentMs: number;
+  sequence: number;
+  biasX: number;
+  biasY: number;
+  biasYaw: number;
+}
+
+const GRID_ZONE_NAMES = [
+  'top-left',
+  'top-center',
+  'top-right',
+  'middle-left',
+  'center',
+  'middle-right',
+  'bottom-left',
+  'bottom-center',
+  'bottom-right',
+];
+
+function computeCalibrationGuidance(session: CalibrationSessionState): string {
+  const g = session.coverage_grid;
+  let minIdx = 0;
+  let minVal = g[0] ?? 0;
+  for (let i = 1; i < 9; i++) {
+    if ((g[i] ?? 0) < minVal) {
+      minVal = g[i] ?? 0;
+      minIdx = i;
+    }
+  }
+  if (minVal === 0) {
+    return `Move calibration board to ${GRID_ZONE_NAMES[minIdx]} zone and press Capture.`;
+  }
+  if (session.scale_buckets.near < 2) {
+    return `Move board closer (near distance) toward ${GRID_ZONE_NAMES[minIdx]} and Capture.`;
+  }
+  if (session.scale_buckets.far < 2) {
+    return `Step back (far distance) in ${GRID_ZONE_NAMES[minIdx]} and Capture.`;
+  }
+  if (!session.skew_diversity_ok) {
+    return `Tilt board 30° left/right in ${GRID_ZONE_NAMES[minIdx]} for focal length accuracy.`;
+  }
+  if (session.samples_captured < session.min_samples) {
+    return `Capture ${session.min_samples - session.samples_captured} more frame(s) in ${GRID_ZONE_NAMES[minIdx]}.`;
+  }
+  return 'Coverage complete! Press Solve Calibration to compute intrinsics.';
+}
+
+function parseUploadedLayout(raw: unknown, fallbackName?: string): FieldSpec {
+  if (!raw || typeof raw !== 'object') {
+    throw new Error('Field layout JSON must be an object.');
+  }
+  const obj = raw as Record<string, unknown>;
+  const dims = (obj['field-dimensions'] ?? obj.field ?? {}) as Record<string, unknown>;
+  const length_m = Number(dims.length ?? obj.length_m ?? 16.541);
+  const width_m = Number(dims.width ?? obj.width_m ?? 8.069);
+  const name = String(obj.name ?? fallbackName ?? 'Custom Uploaded Field Layout');
+  const rawTags = (obj['field-tags'] ?? obj.tags) as unknown;
+  if (!Array.isArray(rawTags)) {
+    throw new Error('Field layout JSON is missing "field-tags" or "tags" array.');
+  }
+  const tags: FieldTagSpec[] = [];
+  for (const item of rawTags) {
+    if (!item || typeof item !== 'object') continue;
+    const t = item as Record<string, unknown>;
+    const id = Number(t.ID ?? t.id);
+    if (!Number.isFinite(id)) continue;
+    if (t.pose && typeof t.pose === 'object') {
+      const pose = t.pose as Record<string, unknown>;
+      const tr = (pose.translation ?? {}) as Record<string, unknown>;
+      const rot = (pose.rotation ?? {}) as Record<string, unknown>;
+      const q = (rot.quaternion ?? {}) as Record<string, unknown>;
+      tags.push({
+        id,
+        x_m: Number(tr.x ?? 0),
+        y_m: Number(tr.y ?? 0),
+        z_m: Number(tr.z ?? 1.0),
+        yaw_rad: quatYaw(Number(q.W ?? q.w ?? 1), Number(q.Z ?? q.z ?? 0)),
+        size_m: Number(t.size_m ?? 0.1651),
+      });
+    } else {
+      tags.push({
+        id,
+        x_m: Number(t.x_m ?? 0),
+        y_m: Number(t.y_m ?? 0),
+        z_m: Number(t.z_m ?? 1.0),
+        yaw_rad: Number(t.yaw_rad ?? 0),
+        size_m: Number(t.size_m ?? 0.1651),
+      });
+    }
+  }
+  if (tags.length === 0) {
+    throw new Error('Field layout JSON contains no valid AprilTag poses.');
+  }
+  return {name, length_m, width_m, tags};
+}
+
+/**
+ * Offline synthetic multi-camera + 12-fault-scenario transport.
+ * Allows running the entire FRC dashboard without a physical robot or C++ server.
+ */
+export class ReplayVisionTransport implements VisionTransport {
+  readonly mode = 'replay' as const;
+
+  private callbacks: VisionTransportCallbacks | null = null;
+  private tickTimer: number | null = null;
+  private stopped = true;
+  private startWallMs = 0;
+  private simTimeS = 0;
+  private lastTickMs = 0;
+
+  private selectedCameraKey: string | null = 'usb-macmini-port1';
+  private viewMode: StreamViewMode = 'overview';
+
+  private matchLock = false;
+  private unsavedChanges = false;
+  private activeFault: FaultScenarioId = 'none';
+  private activeFaultCamera: string | null = null;
+  private field: FieldSpec = FIELD_2026_REBUILT;
+
+  private osUptimeOffsetS = 14820; // ~4h 07m steady uptime
+  private procUptimeOffsetS = 3420; // ~57m steady uptime
+  private thermalState: AppSnapshot['system_health']['thermal_state'] = 'Nominal';
+
+  private nt4 = {
+    enabled: true,
+    connected: true,
+    clock_synced: true,
+    publish_detections_json: false,
+    resolved_address: '10.56.87.2:5810',
+    server_host: '',
+    server_port: 5810,
+    team_number: 5687,
+    table_prefix: '/Vision',
+    publishing_active: true,
+    last_publish_age_ms: 18,
+    server_offset_us: 340,
+    frames_published: 12480,
+    warning: null as string | null,
+  };
+
+  private disagreementThresholdM = 0.25;
+  private disagreementThresholdDeg = 8.0;
+  private readonly recordingMaxBytes = 512 * 1024 * 1024;
+  private recordingBytes = 1_420_800;
+  private recordings: RecordedEntry[] = [
+    {
+      id: 'replay-sample-001.png',
+      image_url: '',
+      metadata: {
+        camera: 'front-left',
+        tags: [25, 26],
+        pose_trust: 'multi_tag',
+        note: 'Offline replay sample snapshot',
+      },
+    },
+  ];
+
+  private cams: InternalCam[] = [];
+  private latestFusion: FusionState;
+  private lastSnapshotPushMs = 0;
+
+  constructor() {
+    this.cams = this.createInitialCameras();
+    this.latestFusion = this.createEmptyFusion();
+  }
+
+  private createInitialCameras(): InternalCam[] {
+    const mkCam = (
+      id: number,
+      stableKey: string,
+      name: string,
+      usbPort: string,
+      extrinsics: CameraExtrinsics,
+      reprojErr: number,
+      extra640: boolean,
+    ): InternalCam => {
+      const calibrations: Record<string, CameraCalibrationEntry> = {
+        '1280x720': {
+          width: 1280,
+          height: 720,
+          distortion_model: 'brown_conrady',
+          fx: 824.5,
+          fy: 823.8,
+          cx: 640.0,
+          cy: 360.0,
+          reproj_error_px: reprojErr,
+          quality_label: 'Good',
+          timestamp_iso: '2026-03-14T14:22:00Z',
+        },
+      };
+      if (extra640) {
+        calibrations['640x480'] = {
+          width: 640,
+          height: 480,
+          distortion_model: 'brown_conrady',
+          fx: 492.0,
+          fy: 491.5,
+          cx: 320.0,
+          cy: 240.0,
+          reproj_error_px: 0.44,
+          quality_label: 'Fair',
+          timestamp_iso: '2026-03-10T18:05:00Z',
+        };
+      }
+      const state: CameraState = {
+        stable_key: stableKey,
+        camera_id: id,
+        name,
+        usb_port: usbPort,
+        device_id: `avf://${stableKey}`,
+        enabled: true,
+        persisted_offline: false,
+        status: 'ok',
+        os_fault: 'none',
+        fault_message: '',
+        port_swapped: false,
+        identify_active: false,
+        identify_remaining_ms: 0,
+        active_backend: 'Apple Metal GPU (Sparse+ESM)',
+        requested_mode: {width: 1280, height: 720, fps: 60, format: 'Gray8'},
+        negotiated_mode: {width: 1280, height: 720, fps: 60, format: 'Gray8'},
+        supported_modes: OV9281_SUPPORTED_MODES.map((m) => ({...m})),
+        mode_mismatch: false,
+        fps_degraded: false,
+        actual_fps: 59.6,
+        latency_ms: 4.2 + id * 0.4,
+        frame_age_ms: 16,
+        estimated_bitrate_kbps: 240,
+        frames_captured: 4200 + id * 130,
+        frames_processed: 4200 + id * 130,
+        frames_dropped: 0,
+        visible_tag_count: 2,
+        requested_controls: {
+          auto_exposure: false,
+          exposure_ms: 4.0,
+          auto_gain: false,
+          gain: 12,
+        },
+        actual_controls: {
+          auto_exposure: false,
+          exposure_ms: 4.0,
+          auto_gain: false,
+          gain: 12,
+        },
+        capabilities: {
+          manual_exposure_supported: true,
+          manual_gain_supported: true,
+          notice: '',
+        },
+        exposure_ignored: false,
+        gain_ignored: false,
+        calibrated_for_resolution: true,
+        active_calibration_key: '1280x720',
+        calibrations,
+        calibration_session: idleCalibrationSession(),
+        extrinsics,
+        detector: defaultDetector(),
+        stream: {enabled: true, max_fps: 20, scale: 0.5, quality: 75},
+        latest_result: null,
+      };
+      return {
+        state,
+        defaultUsbPort: usbPort,
+        pixelScratch: new Uint8Array(640 * 360),
+        pixelScratchCapacity: 640 * 360,
+        lastSentMs: 0,
+        sequence: 0,
+        biasX: 0,
+        biasY: 0,
+        biasYaw: 0,
+      };
+    };
+
+    return [
+      mkCam(
+        0,
+        'usb-macmini-port1',
+        'front-left',
+        'USB-C Port 1 (Bus 0x01)',
+        makeExtrinsics(0.28, 0.24, 0.52, 0, -6, 16),
+        0.22,
+        true,
+      ),
+      mkCam(
+        1,
+        'usb-macmini-port2',
+        'front-right',
+        'USB-C Port 2 (Bus 0x01)',
+        makeExtrinsics(0.28, -0.24, 0.52, 0, -6, -16),
+        0.26,
+        false,
+      ),
+      mkCam(
+        2,
+        'usb-macmini-port3',
+        'rear-left',
+        'USB-C Port 3 (Bus 0x02)',
+        makeExtrinsics(-0.28, 0.18, 0.56, 0, -5, 172),
+        0.29,
+        false,
+      ),
+    ];
+  }
+
+  private createEmptyFusion(): FusionState {
+    return {
+      valid: false,
+      pose_2d: {x_m: 0, y_m: 0, yaw_rad: 0},
+      pose_3d: makePose3d(0, 0, 0, 0),
+      x_std_m: 0,
+      y_std_m: 0,
+      yaw_std_rad: 0,
+      contributing_cameras: [],
+      contributing_camera_keys: [],
+      per_camera_poses: [],
+      max_disagreement_m: 0,
+      max_disagreement_deg: 0,
+      disagreement_threshold_m: this.disagreementThresholdM,
+      disagreement_threshold_deg: this.disagreementThresholdDeg,
+      disagreement_alert: false,
+    };
+  }
+
+  start(callbacks: VisionTransportCallbacks): void {
+    this.stop();
+    this.callbacks = callbacks;
+    this.stopped = false;
+    this.startWallMs = performance.now();
+    this.lastTickMs = this.startWallMs;
+    this.lastSnapshotPushMs = 0;
+
+    callbacks.onConnectionChange('replay');
+    // Produce an immediate first frame + snapshot so UI paints instantaneously.
+    this.stepSimulation(this.startWallMs, true);
+    callbacks.onSnapshot(this.buildSnapshot(this.startWallMs));
+
+    if (typeof window !== 'undefined') {
+      this.tickTimer = window.setInterval(() => {
+        if (!this.stopped) {
+          this.stepSimulation(performance.now(), false);
+        }
+      }, 50); // 20 Hz simulation loop
+    }
+  }
+
+  stop(): void {
+    this.stopped = true;
+    if (this.tickTimer !== null && typeof window !== 'undefined') {
+      window.clearInterval(this.tickTimer);
+      this.tickTimer = null;
+    }
+    this.callbacks = null;
+  }
+
+  setStreamSelection(stableKey: string | null, view: StreamViewMode): void {
+    this.selectedCameraKey = stableKey;
+    this.viewMode = view;
+  }
+
+  private assertUnlocked(): void {
+    if (this.matchLock) {
+      throw new TransportError(
+        423,
+        'Match Lock is active — unlock before modifying vision settings or calibrations.',
+        true,
+      );
+    }
+  }
+
+  private findCam(stableKey: string): InternalCam {
+    const c = this.cams.find((x) => x.state.stable_key === stableKey);
+    if (!c) {
+      throw new TransportError(404, `Unknown camera stable_key: ${stableKey}`, false);
+    }
+    return c;
+  }
+
+  private robotTruthAt(t: number): Pose2d {
+    if (this.field.name.includes('Demo Arena')) {
+      return {
+        x_m: 1.9 + 0.32 * Math.sin(t * 0.45),
+        y_m: 3.0 + 0.45 * Math.cos(t * 0.35),
+        yaw_rad: 0.14 * Math.sin(t * 0.5),
+      };
+    }
+    // Glide smoothly between Blue alliance wall (x~0) and Blue hub (x~4.0..5.2)
+    return {
+      x_m: 2.05 + 0.42 * Math.sin(t * 0.38),
+      y_m: 3.95 + 0.62 * Math.cos(t * 0.29),
+      yaw_rad: 0.18 * Math.sin(t * 0.44),
+    };
+  }
+
+  private ensureScratch(cam: InternalCam, len: number): Uint8Array {
+    if (cam.pixelScratchCapacity < len) {
+      cam.pixelScratch = new Uint8Array(len);
+      cam.pixelScratchCapacity = len;
+    }
+    return cam.pixelScratch.subarray(0, len);
+  }
+
+  /** Projects field tags into camera pixels and renders a realistic synthetic Gray8 frame. */
+  private synthesizeCameraFrame(
+    cam: InternalCam,
+    truth: Pose2d,
+    nowMs: number,
+    outW: number,
+    outH: number,
+    isThumb: boolean,
+  ): {result: FrameResult; pixels: Uint8Array} {
+    const s = cam.state;
+    const srcW = s.negotiated_mode.width;
+    const srcH = s.negotiated_mode.height;
+    const resKey = `${srcW}x${srcH}`;
+    const cal = s.calibrations[resKey];
+    const isCalibrated = Boolean(cal);
+    s.calibrated_for_resolution = isCalibrated;
+    s.active_calibration_key = isCalibrated ? resKey : '';
+
+    const fx = cal ? cal.fx : srcW * 0.64;
+    const fy = cal ? cal.fy : srcW * 0.64;
+    const cx = cal ? cal.cx : srcW * 0.5;
+    const cy = cal ? cal.cy : srcH * 0.5;
+
+    // Camera pose in field frame (2D heading + height + pitch)
+    const cosR = Math.cos(truth.yaw_rad);
+    const sinR = Math.sin(truth.yaw_rad);
+    const camFieldX = truth.x_m + cosR * s.extrinsics.x_m - sinR * s.extrinsics.y_m;
+    const camFieldY = truth.y_m + sinR * s.extrinsics.x_m + cosR * s.extrinsics.y_m;
+    const camFieldZ = s.extrinsics.z_m;
+    const camYaw = truth.yaw_rad + s.extrinsics.yaw_rad;
+    const camPitch = s.extrinsics.pitch_rad;
+
+    const cY = Math.cos(camYaw);
+    const sY = Math.sin(camYaw);
+    const cP = Math.cos(camPitch);
+    const sP = Math.sin(camPitch);
+
+    const projectWorldPoint = (wx: number, wy: number, wz: number): [number, number, number] | null => {
+      const dx = wx - camFieldX;
+      const dy = wy - camFieldY;
+      const dz = wz - camFieldZ;
+      // Rotate into camera NWU (forward Xn, left Yn, up Zn)
+      const xn0 = cY * dx + sY * dy;
+      const yn0 = -sY * dx + cY * dy;
+      const zn0 = dz;
+      // Apply pitch (positive pitch tilts down in WPILib)
+      const xn = cP * xn0 - sP * zn0;
+      const zn = sP * xn0 + cP * zn0;
+      const yn = yn0;
+      // Optical frame: +Z forward, +X right (-yn), +Y down (-zn)
+      const oz = xn;
+      if (oz < 0.35 || oz > 9.5) return null;
+      const ox = -yn;
+      const oy = -zn;
+      const u = fx * (ox / oz) + cx;
+      const v = fy * (oy / oz) + cy;
+      return [u, v, oz];
+    };
+
+    const tags: TagDetection[] = [];
+    const unknownTagIds: number[] = [];
+    const isFaultTarget =
+      this.activeFaultCamera === null || this.activeFaultCamera === s.stable_key;
+
+    if (this.activeFault === 'wrong_layout') {
+      // Emit tags whose IDs are NOT in the currently loaded layout!
+      const fakeIds = [42, 43];
+      for (let i = 0; i < fakeIds.length; i++) {
+        const id = fakeIds[i];
+        const px = srcW * (0.34 + i * 0.32) + Math.sin(this.simTimeS + i) * 18;
+        const py = srcH * 0.48 + Math.cos(this.simTimeS * 0.7 + i) * 12;
+        const half = srcW * 0.062;
+        const corners = [
+          px - half, py + half,
+          px + half, py + half,
+          px + half, py - half,
+          px - half, py - half,
+        ];
+        unknownTagIds.push(id);
+        tags.push({
+          tag_id: id,
+          family: s.detector.family,
+          hamming: 0,
+          decision_margin: 68.4,
+          corners_px: corners,
+          center_px: [px, py],
+          valid: false,
+          reject_reason: 'not_in_layout',
+          reprojection_error_px: 0,
+          ambiguity: 0.05,
+          range_m: 2.35 + i * 0.4,
+          in_layout: false,
+        });
+      }
+    } else if (this.activeFault === 'steep_angle' && isFaultTarget) {
+      // Single tag observed at steep angle -> high IPPE ambiguity!
+      const ft = this.field.tags[0];
+      const px = srcW * 0.68 + Math.sin(this.simTimeS * 0.8) * 16;
+      const py = srcH * 0.46;
+      const halfH = srcH * 0.085;
+      const halfW = srcW * 0.022; // foreshortened horizontally (steep grazing angle)
+      const skew = 14;
+      tags.push({
+        tag_id: ft ? ft.id : 25,
+        family: s.detector.family,
+        hamming: 0,
+        decision_margin: 34.2,
+        corners_px: [
+          px - halfW, py + halfH + skew,
+          px + halfW, py + halfH - skew,
+          px + halfW, py - halfH + skew,
+          px - halfW, py - halfH - skew,
+        ],
+        center_px: [px, py],
+        valid: true,
+        reject_reason: null,
+        reprojection_error_px: 1.42,
+        ambiguity: 0.44,
+        range_m: 4.18,
+        in_layout: true,
+      });
+    } else {
+      // Project genuine visible field tags
+      for (const ft of this.field.tags) {
+        // Check tag faces camera
+        const toCamX = camFieldX - ft.x_m;
+        const toCamY = camFieldY - ft.y_m;
+        const dist = Math.hypot(toCamX, toCamY);
+        if (dist < 0.45 || dist > 6.8) continue;
+        const facingCos =
+          (Math.cos(ft.yaw_rad) * toCamX + Math.sin(ft.yaw_rad) * toCamY) / dist;
+        if (facingCos < 0.22) continue;
+
+        const half = ft.size_m * 0.5;
+        // Tag local right vector in field XY (tag +Y is left when facing out, so right is -Y_tag)
+        const rx = Math.sin(ft.yaw_rad);
+        const ry = -Math.cos(ft.yaw_rad);
+        // Corners: BL, BR, TR, TL
+        const c0 = projectWorldPoint(ft.x_m - rx * half, ft.y_m - ry * half, ft.z_m - half);
+        const c1 = projectWorldPoint(ft.x_m + rx * half, ft.y_m + ry * half, ft.z_m - half);
+        const c2 = projectWorldPoint(ft.x_m + rx * half, ft.y_m + ry * half, ft.z_m + half);
+        const c3 = projectWorldPoint(ft.x_m - rx * half, ft.y_m - ry * half, ft.z_m + half);
+        if (!c0 || !c1 || !c2 || !c3) continue;
+
+        const xs = [c0[0], c1[0], c2[0], c3[0]];
+        const ys = [c0[1], c1[1], c2[1], c3[1]];
+        const minX = Math.min(...xs);
+        const maxX = Math.max(...xs);
+        const minY = Math.min(...ys);
+        const maxY = Math.max(...ys);
+        if (minX < 10 || maxX > srcW - 10 || minY < 10 || maxY > srcH - 10) continue;
+        const edgePx = Math.min(maxX - minX, maxY - minY);
+        if (edgePx < s.detector.min_tag_px) continue;
+
+        const centerU = (xs[0] + xs[1] + xs[2] + xs[3]) * 0.25;
+        const centerV = (ys[0] + ys[1] + ys[2] + ys[3]) * 0.25;
+        const range = Math.hypot(
+          ft.x_m - camFieldX,
+          ft.y_m - camFieldY,
+          ft.z_m - camFieldZ,
+        );
+        const amb = Math.max(0.015, Math.min(0.18, (1 - facingCos) * 0.16 + range * 0.008));
+
+        tags.push({
+          tag_id: ft.id,
+          family: s.detector.family,
+          hamming: 0,
+          decision_margin: Math.max(28, 92 - range * 8),
+          corners_px: [c0[0], c0[1], c1[0], c1[1], c2[0], c2[1], c3[0], c3[1]],
+          center_px: [centerU, centerV],
+          valid: true,
+          reject_reason: null,
+          reprojection_error_px: 0.24 + (s.camera_id * 0.05) + range * 0.03,
+          ambiguity: amb,
+          range_m: range,
+          in_layout: true,
+        });
+      }
+    }
+
+    const validTags = tags.filter((t) => t.valid);
+    const isSingleTag = validTags.length === 1;
+    const maxAmb = validTags.reduce((m, t) => Math.max(m, t.ambiguity), 0);
+
+    let poseTrust: PoseTrust = 'invalid';
+    let poseValid = false;
+    if (!isCalibrated) {
+      poseTrust = 'uncalibrated';
+      poseValid = false;
+    } else if (validTags.length === 0) {
+      poseTrust = 'invalid';
+      poseValid = false;
+    } else if (maxAmb > 0.2) {
+      poseTrust = 'high_ambiguity';
+      poseValid = true;
+    } else if (isSingleTag) {
+      poseTrust = 'single_tag_low_trust';
+      poseValid = true;
+    } else {
+      poseTrust = 'multi_tag';
+      poseValid = true;
+    }
+
+    // Add tiny realistic measurement noise + any pose_disagree fault bias
+    const jitterScale = poseTrust === 'multi_tag' ? 0.012 : 0.045;
+    const noiseX = Math.sin(this.simTimeS * 2.7 + s.camera_id * 1.9) * jitterScale;
+    const noiseY = Math.cos(this.simTimeS * 2.1 + s.camera_id * 2.3) * jitterScale;
+    const noiseYaw = Math.sin(this.simTimeS * 1.6 + s.camera_id) * 0.008;
+
+    const estX = truth.x_m + noiseX + cam.biasX;
+    const estY = truth.y_m + noiseY + cam.biasY;
+    const estYaw = wrapAngleRad(truth.yaw_rad + noiseYaw + cam.biasYaw);
+
+    const stdXy =
+      poseTrust === 'multi_tag'
+        ? 0.025
+        : poseTrust === 'single_tag_low_trust'
+          ? 0.085
+          : 0.22;
+    const stdYaw = poseTrust === 'multi_tag' ? 0.018 : 0.095;
+    const reprojRms =
+      validTags.length > 0
+        ? validTags.reduce((acc, t) => acc + t.reprojection_error_px, 0) / validTags.length
+        : 0;
+
+    // Render synthetic grayscale image into reusable pre-allocated buffer
+    const pixels = this.ensureScratch(cam, outW * outH);
+    this.renderSyntheticGray8(pixels, outW, outH, srcW, srcH, tags, s, isThumb);
+
+    cam.sequence += 1;
+    s.frames_captured += 1;
+    s.frames_processed += 1;
+    s.visible_tag_count = validTags.length;
+
+    const result: FrameResult = {
+      camera_id: s.camera_id,
+      camera_name: s.name,
+      sequence: cam.sequence,
+      capture_ns: Math.round(nowMs * 1_000_000),
+      frame_age_ms: 14 + s.camera_id * 2,
+      process_us: Math.round(s.latency_ms * 1000),
+      gpu_us: s.detector.backend === 'cpu' ? 0 : Math.round(s.latency_ms * 620),
+      width: srcW,
+      height: srcH,
+      backend: s.active_backend,
+      tracked_with_esm: s.detector.gpu_roi_mode === 'direct_esm',
+      success: true,
+      error: '',
+      calibrated_for_resolution: isCalibrated,
+      unknown_tag_ids: unknownTagIds,
+      is_single_tag: isSingleTag,
+      pose_trust: poseTrust,
+      tags,
+      objects: [],
+      pose: {
+        valid: poseValid,
+        timestamp_ns: Math.round(nowMs * 1_000_000),
+        x_m: estX,
+        y_m: estY,
+        z_m: 0,
+        yaw_rad: estYaw,
+        qw: Math.cos(estYaw * 0.5),
+        qx: 0,
+        qy: 0,
+        qz: Math.sin(estYaw * 0.5),
+        x_std_m: stdXy,
+        y_std_m: stdXy,
+        yaw_std_rad: stdYaw,
+        reproj_rms_px: reprojRms,
+        ambiguity_ratio: maxAmb,
+        tag_count: validTags.length,
+        rejected_tag_count: tags.length - validTags.length,
+        used_imu_prior: false,
+      },
+    };
+    return {result, pixels};
+  }
+
+  private renderSyntheticGray8(
+    buf: Uint8Array,
+    w: number,
+    h: number,
+    srcW: number,
+    srcH: number,
+    tags: TagDetection[],
+    camState: CameraState,
+    _isThumb: boolean,
+  ): void {
+    // Exposure affects brightness slightly so exposure_ignored vs manual is visibly intuitive.
+    const expFactor = camState.actual_controls.auto_exposure
+      ? 1.05
+      : Math.max(0.45, Math.min(1.4, camState.actual_controls.exposure_ms / 4.2));
+    const horizon = Math.floor(h * 0.54);
+
+    // Subtle arena wall + carpet floor grayscale background
+    for (let y = 0; y < h; y++) {
+      const rowOff = y * w;
+      const isFloor = y >= horizon;
+      const base = isFloor
+        ? Math.min(240, Math.round((54 + ((y - horizon) / Math.max(1, h - horizon)) * 28) * expFactor))
+        : Math.min(240, Math.round((88 + (y / Math.max(1, horizon)) * 34) * expFactor));
+      buf.fill(base, rowOff, rowOff + w);
+    }
+
+    // Arena wall structural seam lines (subtle vertical/horizontal cues)
+    const wallLineY = Math.floor(h * 0.26);
+    if (wallLineY > 0 && wallLineY < h) {
+      buf.fill(64, wallLineY * w, wallLineY * w + w);
+    }
+    buf.fill(44, horizon * w, horizon * w + w);
+
+    const sx = w / Math.max(1, srcW);
+    const sy = h / Math.max(1, srcH);
+
+    // Draw each AprilTag quad with authentic black outer border + white quiet zone + bit pattern
+    for (const tag of tags) {
+      const c = tag.corners_px;
+      if (c.length < 8) continue;
+      const minX = Math.max(2, Math.floor(Math.min(c[0], c[2], c[4], c[6]) * sx) - 3);
+      const maxX = Math.min(w - 3, Math.ceil(Math.max(c[0], c[2], c[4], c[6]) * sx) + 3);
+      const minY = Math.max(2, Math.floor(Math.min(c[1], c[3], c[5], c[7]) * sy) - 3);
+      const maxY = Math.min(h - 3, Math.ceil(Math.max(c[1], c[3], c[5], c[7]) * sy) + 3);
+      const tw = maxX - minX;
+      const th = maxY - minY;
+      if (tw < 4 || th < 4) continue;
+
+      // White quiet border around tag
+      const white = Math.min(248, Math.round(230 * expFactor));
+      const black = Math.max(12, Math.round(20 * expFactor));
+      for (let y = minY; y <= maxY; y++) {
+        buf.fill(white, y * w + minX, y * w + maxX + 1);
+      }
+
+      // Inner 8x8 AprilTag bit grid (1-cell black ring + deterministic 6x6 code from tag_id)
+      const padX = Math.max(1, Math.floor(tw * 0.08));
+      const padY = Math.max(1, Math.floor(th * 0.08));
+      const ix0 = minX + padX;
+      const iy0 = minY + padY;
+      const iw = Math.max(2, tw - padX * 2);
+      const ih = Math.max(2, th - padY * 2);
+
+      for (let gy = 0; gy < 8; gy++) {
+        const py0 = iy0 + Math.floor((gy * ih) / 8);
+        const py1 = iy0 + Math.floor(((gy + 1) * ih) / 8);
+        for (let gx = 0; gx < 8; gx++) {
+          const isBorder = gx === 0 || gx === 7 || gy === 0 || gy === 7;
+          const bitHash = ((tag.tag_id * 2654435761) ^ (gx * 73856093) ^ (gy * 19349663)) >>> 0;
+          const isDark = isBorder || (bitHash & 3) !== 0;
+          const val = isDark ? black : white;
+          const px0 = ix0 + Math.floor((gx * iw) / 8);
+          const px1 = ix0 + Math.floor(((gx + 1) * iw) / 8);
+          for (let py = py0; py < py1; py++) {
+            buf.fill(val, py * w + px0, py * w + px1);
+          }
+        }
+      }
+    }
+  }
+
+  private computeFusion(truth: Pose2d): FusionState {
+    const perCam: PerCameraPose[] = [];
+    const included: PerCameraPose[] = [];
+
+    for (const cam of this.cams) {
+      const s = cam.state;
+      const res = s.latest_result;
+      let valid = false;
+      let include = false;
+      let excludeReason: string | null = null;
+
+      if (!s.enabled) {
+        excludeReason = 'Camera disabled';
+      } else if (s.os_fault !== 'none') {
+        excludeReason = s.fault_message || `OS fault (${s.os_fault})`;
+      } else if (s.status === 'disconnected' || s.status === 'stale' || s.frame_age_ms > 500) {
+        excludeReason = `Stale / disconnected (${Math.round(s.frame_age_ms)} ms)`;
+      } else if (!s.calibrated_for_resolution) {
+        excludeReason = `Uncalibrated for ${s.negotiated_mode.width}x${s.negotiated_mode.height}`;
+      } else if (!res || !res.pose.valid) {
+        excludeReason =
+          res && res.unknown_tag_ids.length > 0
+            ? 'Detected tags not in field layout'
+            : 'No valid AprilTags visible';
+      } else if (res.pose_trust === 'high_ambiguity') {
+        valid = true;
+        excludeReason = `High pose ambiguity (${res.pose.ambiguity_ratio.toFixed(2)})`;
+      } else {
+        valid = true;
+        include = true;
+      }
+
+      const p2: Pose2d = res
+        ? {x_m: res.pose.x_m, y_m: res.pose.y_m, yaw_rad: res.pose.yaw_rad}
+        : {x_m: 0, y_m: 0, yaw_rad: 0};
+
+      const entry: PerCameraPose = {
+        stable_key: s.stable_key,
+        name: s.name,
+        valid,
+        included_in_fusion: include,
+        exclude_reason: excludeReason,
+        pose_2d: p2,
+        pose_3d: makePose3d(p2.x_m, p2.y_m, 0, p2.yaw_rad),
+        tag_count: res ? res.pose.tag_count : 0,
+        pose_trust: res ? res.pose_trust : 'invalid',
+        ambiguity_ratio: res ? res.pose.ambiguity_ratio : 0,
+        reproj_rms_px: res ? res.pose.reproj_rms_px : 0,
+        frame_age_ms: s.frame_age_ms,
+      };
+      perCam.push(entry);
+      if (include) included.push(entry);
+    }
+
+    // Compute pairwise max disagreement across included cameras
+    let maxDist = 0;
+    let maxYawDeg = 0;
+    for (let i = 0; i < included.length; i++) {
+      for (let j = i + 1; j < included.length; j++) {
+        const a = included[i].pose_2d;
+        const b = included[j].pose_2d;
+        const d = Math.hypot(a.x_m - b.x_m, a.y_m - b.y_m);
+        const dy = Math.abs(wrapAngleRad(a.yaw_rad - b.yaw_rad)) * RAD2DEG;
+        if (d > maxDist) maxDist = d;
+        if (dy > maxYawDeg) maxYawDeg = dy;
+      }
+    }
+
+    const disagreementAlert =
+      included.length >= 2 &&
+      (maxDist > this.disagreementThresholdM || maxYawDeg > this.disagreementThresholdDeg);
+
+    if (included.length === 0) {
+      return {
+        valid: false,
+        pose_2d: {x_m: 0, y_m: 0, yaw_rad: 0},
+        pose_3d: makePose3d(0, 0, 0, 0),
+        x_std_m: 0,
+        y_std_m: 0,
+        yaw_std_rad: 0,
+        contributing_cameras: [],
+        contributing_camera_keys: [],
+        per_camera_poses: perCam,
+        max_disagreement_m: 0,
+        max_disagreement_deg: 0,
+        disagreement_threshold_m: this.disagreementThresholdM,
+        disagreement_threshold_deg: this.disagreementThresholdDeg,
+        disagreement_alert: false,
+        truth,
+      };
+    }
+
+    // Inverse-variance weighted fusion
+    let wSum = 0;
+    let fx = 0;
+    let fy = 0;
+    let sinSum = 0;
+    let cosSum = 0;
+    for (const p of included) {
+      const w = p.pose_trust === 'multi_tag' ? 4.0 : 1.0;
+      wSum += w;
+      fx += p.pose_2d.x_m * w;
+      fy += p.pose_2d.y_m * w;
+      sinSum += Math.sin(p.pose_2d.yaw_rad) * w;
+      cosSum += Math.cos(p.pose_2d.yaw_rad) * w;
+    }
+    const fusedX = fx / wSum;
+    const fusedY = fy / wSum;
+    const fusedYaw = Math.atan2(sinSum, cosSum);
+
+    return {
+      valid: true,
+      pose_2d: {x_m: fusedX, y_m: fusedY, yaw_rad: fusedYaw},
+      pose_3d: makePose3d(fusedX, fusedY, 0, fusedYaw),
+      x_std_m: disagreementAlert ? Math.max(0.18, maxDist * 0.5) : 0.021 / Math.sqrt(included.length),
+      y_std_m: disagreementAlert ? Math.max(0.18, maxDist * 0.5) : 0.021 / Math.sqrt(included.length),
+      yaw_std_rad: disagreementAlert ? 0.12 : 0.015 / Math.sqrt(included.length),
+      contributing_cameras: included.map((p) => p.name),
+      contributing_camera_keys: included.map((p) => p.stable_key),
+      per_camera_poses: perCam,
+      max_disagreement_m: maxDist,
+      max_disagreement_deg: maxYawDeg,
+      disagreement_threshold_m: this.disagreementThresholdM,
+      disagreement_threshold_deg: this.disagreementThresholdDeg,
+      disagreement_alert: disagreementAlert,
+      truth,
+    };
+  }
+
+  private stepSimulation(nowMs: number, forceAll: boolean): void {
+    const dtMs = Math.max(1, nowMs - this.lastTickMs);
+    this.lastTickMs = nowMs;
+    this.simTimeS += dtMs * 0.001;
+
+    const truth = this.robotTruthAt(this.simTimeS);
+    const packetsToSend: Vis2Packet[] = [];
+
+    // Update identify countdowns & frame generation per camera
+    for (const cam of this.cams) {
+      const s = cam.state;
+      if (s.identify_active) {
+        s.identify_remaining_ms = Math.max(0, s.identify_remaining_ms - dtMs);
+        if (s.identify_remaining_ms <= 0) {
+          s.identify_active = false;
+        }
+      }
+
+      const canProduceFrames =
+        s.enabled &&
+        s.os_fault === 'none' &&
+        s.status !== 'disconnected' &&
+        s.status !== 'fault';
+
+      if (!canProduceFrames) {
+        s.estimated_bitrate_kbps = 0;
+        if (s.enabled) {
+          s.frame_age_ms += dtMs;
+        }
+        continue;
+      }
+
+      const isPrimary =
+        this.viewMode === 'detail' && this.selectedCameraKey === s.stable_key;
+      const targetStreamFps = isPrimary
+        ? Math.min(20, Math.max(2, s.stream.max_fps))
+        : 3; // Low-rate thumbnails in overview or non-selected cameras
+      const intervalMs = 1000 / targetStreamFps;
+
+      if (!forceAll && nowMs - cam.lastSentMs < intervalMs - 4) {
+        continue;
+      }
+      cam.lastSentMs = nowMs;
+
+      const outW = isPrimary
+        ? Math.max(160, Math.round((s.negotiated_mode.width * s.stream.scale) / 8) * 8)
+        : 320;
+      const outH = isPrimary
+        ? Math.max(90, Math.round((s.negotiated_mode.height * s.stream.scale) / 8) * 8)
+        : 180;
+
+      const {result, pixels} = this.synthesizeCameraFrame(
+        cam,
+        truth,
+        nowMs,
+        outW,
+        outH,
+        !isPrimary,
+      );
+      s.latest_result = result;
+      s.frame_age_ms = result.frame_age_ms;
+
+      // Update live calibration board detection preview while a calibration session is active
+      if (s.calibration_session.active) {
+        const spec = s.calibration_session.board_spec ?? DEFAULT_APRILGRID_SPEC;
+        const maxTags =
+          spec.board_type === 'single_tag' ? 1 : Math.max(1, spec.cols * spec.rows);
+        const matchedTags =
+          spec.board_type === 'single_tag'
+            ? 1
+            : Math.max(4, Math.min(maxTags, Math.round(maxTags * (0.75 + 0.15 * Math.sin(this.simTimeS)))));
+        s.calibration_session.live_board_detected = true;
+        s.calibration_session.live_matched_tags = matchedTags;
+        s.calibration_session.live_matched_corners = matchedTags * 4;
+      }
+
+      const streamEnabled = s.stream.enabled !== false;
+      if (!streamEnabled) {
+        s.estimated_bitrate_kbps = 0;
+        continue;
+      }
+
+      // Realistic JPEG-equivalent bitrate estimate based on resolution, FPS, and quality factor
+      const qualityFactor = 0.03 + (s.stream.quality / 100) * 0.055;
+      s.estimated_bitrate_kbps = Math.round(
+        (outW * outH * targetStreamFps * 8 * qualityFactor) / 1000,
+      );
+
+      packetsToSend.push({
+        version: 2,
+        flags: isPrimary ? 0 : VIS2_FLAG_THUMB,
+        isThumb: !isPrimary,
+        isJpeg: false,
+        width: outW,
+        height: outH,
+        sourceWidth: result.width,
+        sourceHeight: result.height,
+        pixels,
+        meta: {
+          stable_key: s.stable_key,
+          camera_name: s.name,
+          is_thumb: !isPrimary,
+          is_jpeg: false,
+          source_width: result.width,
+          source_height: result.height,
+          stream_width: outW,
+          stream_height: outH,
+          frame_age_ms: s.frame_age_ms,
+          actual_fps: s.actual_fps,
+          latency_ms: s.latency_ms,
+          estimated_bitrate_kbps: s.estimated_bitrate_kbps,
+          status: s.status,
+          os_fault: s.os_fault,
+          identify_active: s.identify_active,
+          calibrated_for_resolution: s.calibrated_for_resolution,
+          result,
+          truth,
+        },
+      });
+    }
+
+    this.latestFusion = this.computeFusion(truth);
+
+    if (this.nt4.enabled && this.nt4.connected) {
+      if (this.latestFusion.valid) {
+        this.nt4.frames_published += 1;
+        this.nt4.publishing_active = true;
+        this.nt4.last_publish_age_ms = 18;
+      } else {
+        this.nt4.last_publish_age_ms += dtMs;
+        if (this.nt4.last_publish_age_ms > 2000) {
+          this.nt4.publishing_active = false;
+        }
+      }
+    } else {
+      this.nt4.publishing_active = false;
+      this.nt4.last_publish_age_ms += dtMs;
+    }
+
+    const totalBw = this.cams.reduce((acc, c) => acc + c.state.estimated_bitrate_kbps, 0);
+    for (const pkt of packetsToSend) {
+      pkt.meta.fusion = this.latestFusion;
+      pkt.meta.total_bandwidth_kbps = totalBw;
+      this.callbacks?.onPacket(pkt);
+    }
+
+    if (nowMs - this.lastSnapshotPushMs >= 500) {
+      this.lastSnapshotPushMs = nowMs;
+      this.callbacks?.onSnapshot(this.buildSnapshot(nowMs));
+    }
+  }
+
+  private buildSnapshot(nowMs = performance.now()): AppSnapshot {
+    const elapsedS = Math.max(0, (nowMs - this.startWallMs) * 0.001);
+    const osUptimeS = this.osUptimeOffsetS + elapsedS;
+    const procUptimeS = this.procUptimeOffsetS + elapsedS;
+    const totalBw = this.cams.reduce((acc, c) => acc + c.state.estimated_bitrate_kbps, 0);
+
+    return {
+      version: '0.2.0-replay',
+      gpu_available: true,
+      demo_mode: true,
+      match_lock: this.matchLock,
+      unsaved_changes: this.unsavedChanges,
+      config_path: '/Users/frc/vision/config.json (Replay)',
+      bandwidth_kbps: totalBw,
+      bandwidth_cap_kbps: 4000,
+      active_fault_scenario: this.activeFault,
+      active_fault_camera: this.activeFaultCamera,
+      system_health: {
+        os_uptime_s: osUptimeS,
+        process_uptime_s: procUptimeS,
+        rebooted_recently: osUptimeS < 180 || procUptimeS < 30,
+        thermal_state: this.thermalState,
+        cpu_pct: 21.4 + Math.sin(this.simTimeS * 0.5) * 2.1,
+        memory_mb: 164.2,
+      },
+      field: this.field,
+      nt4: {...this.nt4},
+      clock_sync: {
+        shared_clock: true,
+        clock_domain: 'macOS mach_continuous_time (shared monotonic)',
+        spread_ms: 1.4 + Math.abs(Math.sin(this.simTimeS * 0.7)) * 0.6,
+        warning: null,
+      },
+      fusion: this.latestFusion,
+      devices: this.cams.map((c) => ({
+        id: c.state.stable_key,
+        name: `${c.state.name} (${c.state.usb_port})`,
+      })),
+      recording: {
+        output_dir: '~/.config/frc-vision/recordings',
+        dir: '~/.config/frc-vision/recordings',
+        frames_written: this.recordings.length,
+        bytes_written: this.recordingBytes,
+        max_bytes: this.recordingMaxBytes,
+      },
+      cameras: this.cams.map((c) => ({
+        ...c.state,
+        requested_mode: {...c.state.requested_mode},
+        negotiated_mode: {...c.state.negotiated_mode},
+        supported_modes: c.state.supported_modes?.map((m) => ({...m})),
+        requested_controls: {...c.state.requested_controls},
+        actual_controls: {...c.state.actual_controls},
+        capabilities: {...c.state.capabilities},
+        extrinsics: {...c.state.extrinsics},
+        detector: {...c.state.detector},
+        stream: {...c.state.stream},
+        calibrations: {...c.state.calibrations},
+        calibration_session: {
+          ...c.state.calibration_session,
+          coverage_grid: [...c.state.calibration_session.coverage_grid],
+          scale_buckets: {...c.state.calibration_session.scale_buckets},
+          board_spec: c.state.calibration_session.board_spec
+            ? {...c.state.calibration_session.board_spec}
+            : undefined,
+        },
+      })),
+    };
+  }
+
+  private emitSnapshot(): AppSnapshot {
+    const snap = this.buildSnapshot(performance.now());
+    this.callbacks?.onSnapshot(snap);
+    return snap;
+  }
+
+  async refreshState(): Promise<AppSnapshot> {
+    return this.emitSnapshot();
+  }
+
+  async rescanCameras(): Promise<AppSnapshot> {
+    this.stepSimulation(performance.now(), true);
+    return this.emitSnapshot();
+  }
+
+  async deleteCamera(stableKey: string): Promise<AppSnapshot> {
+    this.assertUnlocked();
+    const idx = this.cams.findIndex((c) => c.state.stable_key === stableKey);
+    if (idx < 0) {
+      throw new TransportError(404, `Unknown camera stable_key: ${stableKey}`, false);
+    }
+    if (!this.cams[idx].state.persisted_offline) {
+      throw new TransportError(
+        409,
+        `Cannot remove live camera "${this.cams[idx].state.name}" — only offline persisted cameras can be deleted.`,
+        false,
+      );
+    }
+    this.cams.splice(idx, 1);
+    this.unsavedChanges = true;
+    return this.emitSnapshot();
+  }
+
+  async updateCameraConfig(
+    stableKey: string,
+    patch: CameraConfigPatch,
+  ): Promise<AppSnapshot> {
+    this.assertUnlocked();
+    const cam = this.findCam(stableKey);
+    const s = cam.state;
+
+    if (patch.name !== undefined && patch.name.trim().length > 0) {
+      s.name = patch.name.trim();
+    }
+    if (patch.enabled !== undefined) {
+      s.enabled = patch.enabled;
+      if (!s.enabled) {
+        s.status = 'disabled';
+        s.estimated_bitrate_kbps = 0;
+      } else if (s.os_fault === 'none') {
+        s.status = 'ok';
+        s.frame_age_ms = 16;
+      }
+    }
+    if (patch.requested_mode) {
+      s.requested_mode = {...s.requested_mode, ...patch.requested_mode};
+      s.negotiated_mode = {...s.requested_mode};
+      const key = `${s.negotiated_mode.width}x${s.negotiated_mode.height}`;
+      s.calibrated_for_resolution = Boolean(s.calibrations[key]);
+      s.active_calibration_key = s.calibrated_for_resolution ? key : '';
+      s.mode_mismatch = false;
+      s.fps_degraded = false;
+      s.actual_fps = s.negotiated_mode.fps - 0.4;
+      if (!s.calibrated_for_resolution && s.enabled && s.os_fault === 'none') {
+        s.status = 'degraded';
+        s.fault_message = `No lens calibration saved for ${key} — pose output disabled.`;
+      } else if (s.enabled && s.os_fault === 'none') {
+        s.status = 'ok';
+        s.fault_message = '';
+      }
+    }
+    if (patch.controls) {
+      s.requested_controls = {...s.requested_controls, ...patch.controls};
+      if (s.capabilities.manual_exposure_supported) {
+        s.actual_controls = {...s.requested_controls};
+        s.exposure_ignored = false;
+      } else {
+        s.actual_controls = {
+          ...s.actual_controls,
+          auto_exposure: true,
+          exposure_ms: 16.7,
+          auto_gain: s.requested_controls.auto_gain,
+          gain: s.requested_controls.gain,
+        };
+        s.exposure_ignored = !s.requested_controls.auto_exposure;
+      }
+    }
+    if (patch.detector) {
+      s.detector = {...s.detector, ...patch.detector};
+      s.active_backend =
+        s.detector.backend === 'cpu'
+          ? 'CPU AprilTag 3'
+          : 'Apple Metal GPU (Sparse+ESM)';
+    }
+    if (patch.stream) {
+      s.stream = {...s.stream, ...patch.stream};
+    }
+    if (patch.extrinsics) {
+      const e = {...s.extrinsics, ...patch.extrinsics};
+      if (patch.extrinsics.roll_deg !== undefined) e.roll_rad = patch.extrinsics.roll_deg * DEG2RAD;
+      else if (patch.extrinsics.roll_rad !== undefined) e.roll_deg = patch.extrinsics.roll_rad * RAD2DEG;
+      if (patch.extrinsics.pitch_deg !== undefined) e.pitch_rad = patch.extrinsics.pitch_deg * DEG2RAD;
+      else if (patch.extrinsics.pitch_rad !== undefined) e.pitch_deg = patch.extrinsics.pitch_rad * RAD2DEG;
+      if (patch.extrinsics.yaw_deg !== undefined) e.yaw_rad = patch.extrinsics.yaw_deg * DEG2RAD;
+      else if (patch.extrinsics.yaw_rad !== undefined) e.yaw_deg = patch.extrinsics.yaw_rad * RAD2DEG;
+      s.extrinsics = e;
+    }
+
+    this.unsavedChanges = true;
+    this.stepSimulation(performance.now(), true);
+    return this.emitSnapshot();
+  }
+
+  async identifyCamera(stableKey: string): Promise<AppSnapshot> {
+    const cam = this.findCam(stableKey);
+    cam.state.identify_active = true;
+    cam.state.identify_remaining_ms = 5000;
+    return this.emitSnapshot();
+  }
+
+  async copyCameraSettings(
+    targetKey: string,
+    request: CopyFromCameraRequest,
+  ): Promise<AppSnapshot> {
+    this.assertUnlocked();
+    const src = this.findCam(request.source_key);
+    const dst = this.findCam(targetKey);
+    if (request.copy_calibration && !request.confirm_calibration_warning) {
+      throw new TransportError(
+        400,
+        'Copying lens calibration between different physical cameras requires explicit confirmation (lenses vary unit-to-unit).',
+        false,
+      );
+    }
+    if (request.copy_detector) {
+      dst.state.detector = {...src.state.detector};
+    }
+    if (request.copy_stream) {
+      dst.state.stream = {...src.state.stream};
+    }
+    if (request.copy_controls) {
+      dst.state.requested_controls = {...src.state.requested_controls};
+      if (dst.state.capabilities.manual_exposure_supported) {
+        dst.state.actual_controls = {...src.state.requested_controls};
+      }
+    }
+    if (request.copy_calibration) {
+      dst.state.calibrations = {};
+      for (const [k, v] of Object.entries(src.state.calibrations)) {
+        dst.state.calibrations[k] = {...v};
+      }
+      const key = `${dst.state.negotiated_mode.width}x${dst.state.negotiated_mode.height}`;
+      dst.state.calibrated_for_resolution = Boolean(dst.state.calibrations[key]);
+      dst.state.active_calibration_key = dst.state.calibrated_for_resolution ? key : '';
+    }
+    this.unsavedChanges = true;
+    return this.emitSnapshot();
+  }
+
+  async captureSnapshot(stableKey: string): Promise<SnapshotCaptureResponse> {
+    const cam = this.cams.find((c) => c.state.stable_key === stableKey) ?? this.cams[0];
+    const id = `replay-${cam?.state.name ?? 'cam'}-${Date.now()}.png`;
+    this.recordings.unshift({
+      id,
+      image_url: '',
+      metadata: {
+        camera: cam?.state.name ?? stableKey,
+        tags: cam?.state.latest_result?.tags.map((t) => t.tag_id) ?? [],
+        pose_trust: cam?.state.latest_result?.pose_trust ?? 'invalid',
+        captured_at: new Date().toISOString(),
+      },
+    });
+    this.recordingBytes += 460_800;
+    this.emitSnapshot();
+    return {saved: true, frames_written: this.recordings.length};
+  }
+
+  async calibrateStart(
+    stableKey: string,
+    opts?: CalibrationStartRequest,
+  ): Promise<AppSnapshot> {
+    this.assertUnlocked();
+    const cam = this.findCam(stableKey);
+    const resKey = `${cam.state.negotiated_mode.width}x${cam.state.negotiated_mode.height}`;
+    const sess = idleCalibrationSession();
+    const boardSpec: CalibrationBoardSpec = {
+      board_type: opts?.board_type ?? DEFAULT_APRILGRID_SPEC.board_type,
+      cols: Math.max(1, opts?.cols ?? DEFAULT_APRILGRID_SPEC.cols),
+      rows: Math.max(1, opts?.rows ?? DEFAULT_APRILGRID_SPEC.rows),
+      tag_size_m: Math.max(0.01, opts?.tag_size_m ?? DEFAULT_APRILGRID_SPEC.tag_size_m),
+      tag_spacing_ratio: Math.max(
+        0.05,
+        opts?.tag_spacing_ratio ?? DEFAULT_APRILGRID_SPEC.tag_spacing_ratio,
+      ),
+      first_tag_id: Math.max(0, opts?.first_tag_id ?? DEFAULT_APRILGRID_SPEC.first_tag_id),
+    };
+    const distModel: DistortionModel = opts?.distortion_model ?? 'brown_conrady';
+    sess.active = true;
+    sess.resolution_key = resKey;
+    sess.board_spec = boardSpec;
+    sess.distortion_model = distModel;
+    const matchedTags =
+      boardSpec.board_type === 'single_tag' ? 1 : Math.max(4, Math.round(boardSpec.cols * boardSpec.rows * 0.8));
+    sess.live_board_detected = true;
+    sess.live_matched_tags = matchedTags;
+    sess.live_matched_corners = matchedTags * 4;
+    sess.guidance = computeCalibrationGuidance(sess);
+    cam.state.calibration_session = sess;
+    return this.emitSnapshot();
+  }
+
+  async calibrateCapture(stableKey: string): Promise<AppSnapshot> {
+    this.assertUnlocked();
+    const cam = this.findCam(stableKey);
+    const sess = cam.state.calibration_session;
+    if (!sess.active) {
+      throw new TransportError(400, 'Calibration session is not active.', false);
+    }
+    // Fill lowest-count 3x3 cell deterministically so user sees live coverage progress.
+    let targetCell = 0;
+    let minCount = sess.coverage_grid[0];
+    for (let i = 1; i < 9; i++) {
+      if (sess.coverage_grid[i] < minCount) {
+        minCount = sess.coverage_grid[i];
+        targetCell = i;
+      }
+    }
+    sess.coverage_grid[targetCell] += 1;
+    sess.samples_captured += 1;
+    if (sess.samples_captured % 3 === 1) sess.scale_buckets.near += 1;
+    else if (sess.samples_captured % 3 === 2) sess.scale_buckets.mid += 1;
+    else sess.scale_buckets.far += 1;
+    sess.skew_diversity_ok = sess.samples_captured >= 9;
+    const allCellsCovered = sess.coverage_grid.every((c) => c >= 1);
+    sess.ready_to_solve =
+      allCellsCovered &&
+      sess.samples_captured >= sess.min_samples &&
+      sess.scale_buckets.near >= 2 &&
+      sess.scale_buckets.far >= 2 &&
+      sess.skew_diversity_ok;
+    sess.guidance = computeCalibrationGuidance(sess);
+    sess.error = null;
+    return this.emitSnapshot();
+  }
+
+  async calibrateSolve(stableKey: string): Promise<AppSnapshot> {
+    this.assertUnlocked();
+    const cam = this.findCam(stableKey);
+    const sess = cam.state.calibration_session;
+    if (!sess.active || sess.samples_captured < 4) {
+      throw new TransportError(
+        400,
+        'Capture at least 4 calibration frames across the image before solving.',
+        false,
+      );
+    }
+    const w = cam.state.negotiated_mode.width;
+    const h = cam.state.negotiated_mode.height;
+    const resKey = `${w}x${h}`;
+    const reproj = sess.ready_to_solve ? 0.24 : 0.62;
+    const quality: CalibrationQuality =
+      reproj < 0.35 ? 'Good' : reproj < 0.8 ? 'Fair' : 'Poor';
+    cam.state.calibrations[resKey] = {
+      width: w,
+      height: h,
+      distortion_model: sess.distortion_model ?? 'brown_conrady',
+      fx: w * 0.644,
+      fy: w * 0.643,
+      cx: w * 0.5,
+      cy: h * 0.5,
+      reproj_error_px: reproj,
+      quality_label: quality,
+      timestamp_iso: new Date().toISOString(),
+    };
+    cam.state.calibrated_for_resolution = true;
+    cam.state.active_calibration_key = resKey;
+    if (cam.state.os_fault === 'none' && cam.state.enabled) {
+      cam.state.status = 'ok';
+      cam.state.fault_message = '';
+    }
+    sess.active = false;
+    sess.last_reproj_error_px = reproj;
+    sess.last_quality_label = quality;
+    sess.guidance = `Calibration saved for ${resKey}: ${reproj.toFixed(2)} px RMS (${quality}).`;
+    this.unsavedChanges = true;
+    this.stepSimulation(performance.now(), true);
+    return this.emitSnapshot();
+  }
+
+  async calibrateCancel(stableKey: string): Promise<AppSnapshot> {
+    const cam = this.findCam(stableKey);
+    cam.state.calibration_session = idleCalibrationSession();
+    return this.emitSnapshot();
+  }
+
+  async saveConfig(): Promise<AppSnapshot> {
+    this.unsavedChanges = false;
+    return this.emitSnapshot();
+  }
+
+  async exportConfig(): Promise<Record<string, unknown>> {
+    return {
+      schema_version: 1,
+      match_lock: this.matchLock,
+      disagreement_threshold_m: this.disagreementThresholdM,
+      disagreement_threshold_deg: this.disagreementThresholdDeg,
+      field_layout_path: '',
+      nt4: {
+        enabled: this.nt4.enabled,
+        server_host: this.nt4.server_host,
+        server_port: this.nt4.server_port,
+        team_number: this.nt4.team_number,
+        table_prefix: this.nt4.table_prefix,
+      },
+      cameras: Object.fromEntries(
+        this.cams.map((c) => [
+          c.state.stable_key,
+          {
+            stable_key: c.state.stable_key,
+            name: c.state.name,
+            usb_port: c.state.usb_port,
+            enabled: c.state.enabled,
+            requested_mode: c.state.requested_mode,
+            controls: c.state.requested_controls,
+            detector: c.state.detector,
+            stream: c.state.stream,
+            extrinsics: c.state.extrinsics,
+            calibrations: c.state.calibrations,
+          },
+        ]),
+      ),
+    };
+  }
+
+  async importConfig(config: Record<string, unknown>): Promise<AppSnapshot> {
+    this.assertUnlocked();
+    if (!config || typeof config !== 'object') {
+      throw new TransportError(400, 'Invalid configuration JSON object.', false);
+    }
+    if (typeof config.disagreement_threshold_m === 'number') {
+      this.disagreementThresholdM = config.disagreement_threshold_m;
+    }
+    if (typeof config.disagreement_threshold_deg === 'number') {
+      this.disagreementThresholdDeg = config.disagreement_threshold_deg;
+    }
+    if (config.nt4 && typeof config.nt4 === 'object') {
+      const n = config.nt4 as Partial<Nt4ConfigPatch>;
+      if (n.enabled !== undefined) this.nt4.enabled = Boolean(n.enabled);
+      if (n.team_number !== undefined) this.nt4.team_number = Number(n.team_number);
+      if (n.server_host !== undefined) this.nt4.server_host = String(n.server_host);
+      if (n.server_port !== undefined) this.nt4.server_port = Number(n.server_port);
+      if (n.table_prefix !== undefined) this.nt4.table_prefix = String(n.table_prefix);
+      this.nt4.resolved_address = resolveNt4Address(
+        this.nt4.team_number,
+        this.nt4.server_host,
+        this.nt4.server_port,
+      );
+    }
+    if (config.cameras && typeof config.cameras === 'object') {
+      const camMap = config.cameras as Record<string, Record<string, unknown>>;
+      for (const cam of this.cams) {
+        const imported = camMap[cam.state.stable_key];
+        if (!imported) continue;
+        if (typeof imported.name === 'string') cam.state.name = imported.name;
+        if (typeof imported.enabled === 'boolean') cam.state.enabled = imported.enabled;
+        if (imported.detector && typeof imported.detector === 'object') {
+          cam.state.detector = {
+            ...cam.state.detector,
+            ...(imported.detector as Partial<DetectorSettings>),
+          };
+        }
+        if (imported.stream && typeof imported.stream === 'object') {
+          cam.state.stream = {
+            ...cam.state.stream,
+            ...(imported.stream as Partial<CameraState['stream']>),
+          };
+        }
+        if (imported.extrinsics && typeof imported.extrinsics === 'object') {
+          cam.state.extrinsics = {
+            ...cam.state.extrinsics,
+            ...(imported.extrinsics as Partial<CameraExtrinsics>),
+          };
+        }
+        if (imported.calibrations && typeof imported.calibrations === 'object') {
+          cam.state.calibrations = {
+            ...(imported.calibrations as Record<string, CameraCalibrationEntry>),
+          };
+        }
+      }
+    }
+    this.unsavedChanges = true;
+    this.stepSimulation(performance.now(), true);
+    return this.emitSnapshot();
+  }
+
+  async setMatchLock(locked: boolean): Promise<AppSnapshot> {
+    this.matchLock = locked;
+    return this.emitSnapshot();
+  }
+
+  async updateNt4(patch: Nt4ConfigPatch): Promise<AppSnapshot> {
+    this.assertUnlocked();
+    if (patch.enabled !== undefined) this.nt4.enabled = patch.enabled;
+    if (patch.server_host !== undefined) this.nt4.server_host = patch.server_host;
+    if (patch.server_port !== undefined) this.nt4.server_port = patch.server_port;
+    if (patch.team_number !== undefined) this.nt4.team_number = patch.team_number;
+    if (patch.table_prefix !== undefined) this.nt4.table_prefix = patch.table_prefix;
+    if (patch.publish_detections_json !== undefined) {
+      this.nt4.publish_detections_json = patch.publish_detections_json;
+    }
+    this.nt4.resolved_address = resolveNt4Address(
+      this.nt4.team_number,
+      this.nt4.server_host,
+      this.nt4.server_port,
+    );
+    if (!this.nt4.enabled) {
+      this.nt4.connected = false;
+      this.nt4.clock_synced = false;
+      this.nt4.publishing_active = false;
+      this.nt4.warning = 'NetworkTables 4 publishing is disabled.';
+    } else if (this.nt4.team_number === 9999 && !this.nt4.server_host) {
+      this.nt4.connected = false;
+      this.nt4.clock_synced = false;
+      this.nt4.publishing_active = false;
+      this.nt4.warning = `No NT4 server answered at ${this.nt4.resolved_address} (Team ${this.nt4.team_number}).`;
+    } else {
+      this.nt4.connected = true;
+      this.nt4.clock_synced = true;
+      this.nt4.publishing_active = this.latestFusion.valid;
+      this.nt4.warning = null;
+    }
+    this.unsavedChanges = true;
+    return this.emitSnapshot();
+  }
+
+  async updateFusion(patch: FusionConfigPatch): Promise<AppSnapshot> {
+    this.assertUnlocked();
+    if (patch.disagreement_threshold_m !== undefined) {
+      this.disagreementThresholdM = Math.max(0.05, patch.disagreement_threshold_m);
+    }
+    if (patch.disagreement_threshold_deg !== undefined) {
+      this.disagreementThresholdDeg = Math.max(1.0, patch.disagreement_threshold_deg);
+    }
+    this.unsavedChanges = true;
+    this.stepSimulation(performance.now(), true);
+    return this.emitSnapshot();
+  }
+
+  async setFieldLayout(request: FieldLayoutRequest): Promise<AppSnapshot> {
+    this.assertUnlocked();
+    if ('preset' in request) {
+      this.field =
+        request.preset === 'demo-arena' ? FIELD_DEMO_ARENA : FIELD_2026_REBUILT;
+    } else {
+      try {
+        this.field = parseUploadedLayout(request.json, request.name);
+      } catch (err) {
+        throw new TransportError(
+          400,
+          err instanceof Error ? err.message : 'Invalid field layout JSON',
+          false,
+        );
+      }
+    }
+    if (this.activeFault === 'wrong_layout') {
+      this.activeFault = 'none';
+    }
+    this.unsavedChanges = true;
+    this.stepSimulation(performance.now(), true);
+    return this.emitSnapshot();
+  }
+
+  private resetAllFaults(): void {
+    this.activeFault = 'none';
+    this.activeFaultCamera = null;
+    this.osUptimeOffsetS = 14820;
+    this.procUptimeOffsetS = 3420;
+    this.thermalState = 'Nominal';
+    this.nt4.enabled = true;
+    this.nt4.team_number = 5687;
+    this.nt4.server_host = '';
+    this.nt4.server_port = 5810;
+    this.nt4.resolved_address = '10.56.87.2:5810';
+    this.nt4.connected = true;
+    this.nt4.clock_synced = true;
+    this.nt4.publishing_active = true;
+    this.nt4.last_publish_age_ms = 18;
+    this.nt4.warning = null;
+
+    for (const cam of this.cams) {
+      const s = cam.state;
+      cam.biasX = 0;
+      cam.biasY = 0;
+      cam.biasYaw = 0;
+      s.usb_port = cam.defaultUsbPort;
+      s.persisted_offline = false;
+      s.port_swapped = false;
+      s.os_fault = 'none';
+      s.fault_message = '';
+      s.status = s.enabled ? 'ok' : 'disabled';
+      s.requested_mode = {width: 1280, height: 720, fps: 60, format: 'Gray8'};
+      s.negotiated_mode = {width: 1280, height: 720, fps: 60, format: 'Gray8'};
+      s.mode_mismatch = false;
+      s.fps_degraded = false;
+      s.actual_fps = 59.6;
+      s.frame_age_ms = 16;
+      s.capabilities = {
+        manual_exposure_supported: true,
+        manual_gain_supported: true,
+        notice: '',
+      };
+      s.requested_controls = {
+        auto_exposure: false,
+        exposure_ms: 4.0,
+        auto_gain: false,
+        gain: 12,
+      };
+      s.actual_controls = {...s.requested_controls};
+      s.exposure_ignored = false;
+      s.gain_ignored = false;
+      s.calibrated_for_resolution = Boolean(s.calibrations['1280x720']);
+      s.active_calibration_key = s.calibrated_for_resolution ? '1280x720' : '';
+    }
+  }
+
+  async triggerFaultScenario(
+    scenario: FaultScenarioId,
+    cameraKey?: string,
+  ): Promise<AppSnapshot> {
+    this.assertUnlocked();
+    this.resetAllFaults();
+    this.activeFault = scenario;
+    const targetKey =
+      cameraKey || this.selectedCameraKey || this.cams[0].state.stable_key;
+    const target = this.cams.find((c) => c.state.stable_key === targetKey) ?? this.cams[0];
+    this.activeFaultCamera = target.state.stable_key;
+
+    switch (scenario) {
+      case 'none':
+        this.activeFaultCamera = null;
+        break;
+
+      case 'unplug':
+        target.state.status = 'disconnected';
+        target.state.os_fault = 'bus_dropped';
+        target.state.actual_fps = 0;
+        target.state.estimated_bitrate_kbps = 0;
+        target.state.frame_age_ms = 850;
+        target.state.fault_message = `Camera "${target.state.name}" unplugged / USB bus drop on ${target.state.usb_port}.`;
+        break;
+
+      case 'swap_ports': {
+        this.activeFaultCamera = null;
+        if (this.cams.length >= 2) {
+          const a = this.cams[0];
+          const b = this.cams[1];
+          a.state.usb_port = b.defaultUsbPort;
+          b.state.usb_port = a.defaultUsbPort;
+          a.state.port_swapped = true;
+          b.state.port_swapped = true;
+          a.state.status = 'degraded';
+          b.state.status = 'degraded';
+          a.state.fault_message = `USB port changed (${a.defaultUsbPort} → ${a.state.usb_port}). Identity & calibration stayed bound to stable key ${a.state.stable_key}.`;
+          b.state.fault_message = `USB port changed (${b.defaultUsbPort} → ${b.state.usb_port}). Identity & calibration stayed bound to stable key ${b.state.stable_key}.`;
+        }
+        break;
+      }
+
+      case 'half_fps':
+        target.state.requested_mode = {width: 1280, height: 720, fps: 60, format: 'Gray8'};
+        target.state.negotiated_mode = {width: 1280, height: 720, fps: 30, format: 'Yuyv'};
+        target.state.actual_fps = 28.4;
+        target.state.mode_mismatch = true;
+        target.state.fps_degraded = true;
+        target.state.status = 'degraded';
+        target.state.fault_message =
+          'Camera delivering 28.4 FPS (half of requested 60 FPS) — negotiated YUYV @ 30 FPS due to USB bandwidth or auto-exposure.';
+        break;
+
+      case 'ignore_exposure':
+        target.state.capabilities = {
+          manual_exposure_supported: false,
+          manual_gain_supported: true,
+          notice:
+            'macOS AVFoundation UVC driver does not expose manual exposure duration for this webcam.',
+        };
+        target.state.requested_controls = {
+          auto_exposure: false,
+          exposure_ms: 2.5,
+          auto_gain: false,
+          gain: 12,
+        };
+        target.state.actual_controls = {
+          auto_exposure: true,
+          exposure_ms: 16.7,
+          auto_gain: false,
+          gain: 12,
+        };
+        target.state.exposure_ignored = true;
+        target.state.status = 'degraded';
+        target.state.fault_message =
+          'Manual exposure (2.5 ms) is ignored by AVFoundation — camera is running auto-exposure (16.7 ms).';
+        break;
+
+      case 'permission_denied':
+        target.state.status = 'fault';
+        target.state.os_fault = 'permission_denied';
+        target.state.actual_fps = 0;
+        target.state.estimated_bitrate_kbps = 0;
+        target.state.frame_age_ms = 1200;
+        target.state.fault_message =
+          'macOS Camera Permission Denied — open System Settings > Privacy & Security > Camera and enable vision_server.';
+        break;
+
+      case 'device_in_use':
+        target.state.status = 'fault';
+        target.state.os_fault = 'device_in_use';
+        target.state.actual_fps = 0;
+        target.state.estimated_bitrate_kbps = 0;
+        target.state.frame_age_ms = 1200;
+        target.state.fault_message =
+          'Camera is already open in another macOS application — close conflicting apps to resume capture.';
+        break;
+
+      case 'robot_offline':
+        this.activeFaultCamera = null;
+        this.nt4.connected = false;
+        this.nt4.clock_synced = false;
+        this.nt4.publishing_active = false;
+        this.nt4.last_publish_age_ms = 14800;
+        this.nt4.warning = `Robot NT4 server unreachable at ${this.nt4.resolved_address} — robot code is not running or RoboRIO is offline.`;
+        break;
+
+      case 'wrong_team':
+        this.activeFaultCamera = null;
+        this.nt4.team_number = 9999;
+        this.nt4.server_host = '';
+        this.nt4.resolved_address = '10.99.99.2:5810';
+        this.nt4.connected = false;
+        this.nt4.clock_synced = false;
+        this.nt4.publishing_active = false;
+        this.nt4.last_publish_age_ms = 22400;
+        this.nt4.warning =
+          'Wrong FRC team number? Targeting 10.99.99.2:5810 (Team 9999) — no NetworkTables 4 server responded.';
+        break;
+
+      case 'no_calibration':
+        target.state.requested_mode = {width: 1920, height: 1080, fps: 30, format: 'Gray8'};
+        target.state.negotiated_mode = {width: 1920, height: 1080, fps: 30, format: 'Gray8'};
+        target.state.actual_fps = 29.8;
+        target.state.calibrated_for_resolution = false;
+        target.state.active_calibration_key = '';
+        target.state.status = 'degraded';
+        target.state.fault_message =
+          'No calibration stored for 1920x1080 — pose estimation is disabled until calibrated for this resolution.';
+        break;
+
+      case 'wrong_layout':
+        this.activeFaultCamera = null;
+        for (const c of this.cams) {
+          c.state.status = 'degraded';
+          c.state.fault_message =
+            'Detected AprilTag IDs [42, 43] are not in the loaded field layout ("2026 FRC Rebuilt Welded").';
+        }
+        break;
+
+      case 'steep_angle':
+        target.state.status = 'degraded';
+        target.state.fault_message =
+          'Single AprilTag observed at steep grazing angle (ambiguity 0.44 > 0.20) — low pose trust.';
+        break;
+
+      case 'pose_disagree':
+        this.activeFaultCamera = null;
+        if (this.cams.length >= 2) {
+          this.cams[1].biasX = 0.62;
+          this.cams[1].biasY = 0.24;
+          this.cams[1].biasYaw = 14.5 * DEG2RAD;
+          this.cams[1].state.status = 'degraded';
+          this.cams[1].state.fault_message =
+            'Extrinsics or mount shift suspected: pose disagrees with other cameras by > 0.65 m / 14.5°.';
+        }
+        break;
+
+      case 'reboot_mid_match':
+        this.activeFaultCamera = null;
+        this.startWallMs = performance.now();
+        this.osUptimeOffsetS = 14;
+        this.procUptimeOffsetS = 6;
+        this.thermalState = 'Fair';
+        break;
+    }
+
+    this.stepSimulation(performance.now(), true);
+    return this.emitSnapshot();
+  }
+
+  async listRecordings(): Promise<RecordedEntry[]> {
+    return this.recordings.map((r) => ({...r, metadata: {...r.metadata}}));
+  }
+
+  async deleteRecording(filename: string): Promise<void> {
+    this.assertUnlocked();
+    const idx = this.recordings.findIndex((r) => r.id === filename);
+    if (idx < 0) {
+      throw new TransportError(404, `Recording not found: ${filename}`, false);
+    }
+    this.recordings.splice(idx, 1);
+    this.recordingBytes = Math.max(0, this.recordingBytes - 460_800);
+    this.emitSnapshot();
+  }
+
+  recordingDownloadUrl(filename: string): string {
+    return `/api/recordings/${encodeURIComponent(filename)}`;
+  }
+}

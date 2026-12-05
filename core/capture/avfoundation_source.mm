@@ -3,13 +3,22 @@
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <limits>
 #include <mutex>
+#include <set>
+#include <sstream>
 #include <string>
+#include <thread>
+#include <tuple>
 #include <vector>
 
 #include "core/capture/camera_factory.hpp"
+#include "core/capture/uvc_macos.hpp"
 
 @interface VisionAVFDelegate
     : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
@@ -19,60 +28,290 @@
 namespace vision {
 namespace {
 
+constexpr char kCaptureQueueSpecificKey = 0;
+
+NSArray<AVCaptureDeviceType>* VideoDeviceTypes() {
+  NSMutableArray<AVCaptureDeviceType>* types = [NSMutableArray
+      arrayWithObjects:AVCaptureDeviceTypeBuiltInWideAngleCamera, nil];
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && \
+    __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
+  if (@available(macOS 14.0, *)) {
+    [types addObject:AVCaptureDeviceTypeExternal];
+  } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    [types addObject:AVCaptureDeviceTypeExternalUnknown];
+#pragma clang diagnostic pop
+  }
+#else
+  [types addObject:AVCaptureDeviceTypeExternalUnknown];
+#endif
+  return types;
+}
+
+std::string DeriveUsbPortLabel(AVCaptureDevice* dev) {
+  if (!dev || !dev.uniqueID) return "";
+  const std::string uid = dev.uniqueID.UTF8String;
+  const auto match = ParseAVFoundationUniqueId(uid);
+  if (match.has_location) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "macOS-USB-0x%08x", match.location_id);
+    return buf;
+  }
+  return uid;
+}
+
+std::vector<CameraMode> EnumerateDeviceModes(AVCaptureDevice* dev) {
+  std::vector<CameraMode> modes;
+  if (!dev) return modes;
+  // Deduplicate by (width, height, fps_tenths).
+  std::set<std::tuple<uint32_t, uint32_t, int>> seen;
+  for (AVCaptureDeviceFormat* fmt in dev.formats) {
+    CMVideoDimensions dims =
+        CMVideoFormatDescriptionGetDimensions(fmt.formatDescription);
+    if (dims.width <= 0 || dims.height <= 0) continue;
+    const uint32_t w = static_cast<uint32_t>(dims.width);
+    const uint32_t h = static_cast<uint32_t>(dims.height);
+    for (AVFrameRateRange* range in fmt.videoSupportedFrameRateRanges) {
+      const double min_r = range.minFrameRate;
+      const double max_r = range.maxFrameRate;
+      std::vector<double> candidates = {15.0, 30.0, 60.0, 90.0, 100.0, 120.0};
+      candidates.push_back(std::round(max_r));
+      for (double fps : candidates) {
+        if (!(fps > 0.0)) continue;
+        if (fps < min_r - 0.5 || fps > max_r + 0.5) continue;
+        const double clamped = std::clamp(fps, min_r, max_r);
+        const int key_fps = static_cast<int>(std::lround(clamped * 10.0));
+        if (seen.insert({w, h, key_fps}).second) {
+          modes.push_back(CameraMode{w, h, std::round(clamped * 10.0) / 10.0,
+                                     PixelFormat::kGray8});
+        }
+      }
+    }
+  }
+  std::sort(modes.begin(), modes.end(),
+            [](const CameraMode& a, const CameraMode& b) {
+              if (a.width != b.width) return a.width > b.width;
+              if (a.height != b.height) return a.height > b.height;
+              return a.fps > b.fps;
+            });
+  return modes;
+}
+
+CMTime SafeFrameDurationForRange(double req_fps, AVFrameRateRange* range) {
+  if (!range) return kCMTimeInvalid;
+  const CMTime min_dur = range.minFrameDuration;
+  const CMTime max_dur = range.maxFrameDuration;
+  if (!CMTIME_IS_NUMERIC(min_dur) || !CMTIME_IS_NUMERIC(max_dur)) {
+    return kCMTimeInvalid;
+  }
+  if (!std::isfinite(req_fps) || req_fps >= range.maxFrameRate - 1e-3) {
+    return min_dur;
+  }
+  if (req_fps <= range.minFrameRate + 1e-3) {
+    return max_dur;
+  }
+  const CMTimeScale scale =
+      (min_dur.timescale > 0) ? min_dur.timescale : 1000000;
+  // Round UP so duration is never shorter than minFrameDuration (which would
+  // exceed maxFrameRate and throw NSInvalidArgumentException in AVFoundation).
+  const CMTimeValue val = std::max<CMTimeValue>(
+      1, static_cast<CMTimeValue>(
+             std::ceil(static_cast<double>(scale) / req_fps)));
+  CMTime dur = CMTimeMake(val, scale);
+  dur = CMTimeMaximum(dur, min_dur);
+  dur = CMTimeMinimum(dur, max_dur);
+  return dur;
+}
+
+CameraFault ClassifyAVFError(NSError* err) {
+  if (!err) return CameraFault::kOpenFailed;
+  if ([err.domain isEqualToString:AVFoundationErrorDomain]) {
+    switch (err.code) {
+      case AVErrorApplicationIsNotAuthorizedToUseDevice:
+        return CameraFault::kPermissionDenied;
+      case AVErrorDeviceAlreadyUsedByAnotherSession:
+      case AVErrorDeviceInUseByAnotherApplication:
+        return CameraFault::kDeviceInUse;
+      case AVErrorDeviceNotConnected:
+        return CameraFault::kBusDropped;
+      default:
+        break;
+    }
+  }
+  return CameraFault::kOpenFailed;
+}
+
+OSType SelectBestPixelFormat(AVCaptureVideoDataOutput* output,
+                             PixelFormat* effective_fmt_out) {
+  NSArray<NSNumber*>* avail = output.availableVideoCVPixelFormatTypes;
+  auto supports = [&](OSType t) -> bool {
+    return avail && [avail containsObject:@(t)];
+  };
+  // Prefer native 8-bit monochrome (OV9281 L008), then 420 planar luma,
+  // then packed YUV (YUYV/UYVY), then BGRA.
+  if (supports(kCVPixelFormatType_OneComponent8)) {
+    *effective_fmt_out = PixelFormat::kGray8;
+    return kCVPixelFormatType_OneComponent8;
+  }
+  if (supports(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)) {
+    *effective_fmt_out = PixelFormat::kGray8;
+    return kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+  }
+  if (supports(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)) {
+    *effective_fmt_out = PixelFormat::kGray8;
+    return kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+  }
+  if (supports(kCVPixelFormatType_422YpCbCr8_yuvs)) {
+    *effective_fmt_out = PixelFormat::kYuyv;
+    return kCVPixelFormatType_422YpCbCr8_yuvs;
+  }
+  if (supports(kCVPixelFormatType_422YpCbCr8)) {
+    // Extracted to Gray8 inside OnSampleBuffer.
+    *effective_fmt_out = PixelFormat::kGray8;
+    return kCVPixelFormatType_422YpCbCr8;
+  }
+  *effective_fmt_out = PixelFormat::kBgra8;
+  return kCVPixelFormatType_32BGRA;
+}
+
 class AVFoundationCameraSource final : public CameraSource {
  public:
   explicit AVFoundationCameraSource(CameraSourceConfig config)
       : config_(std::move(config)),
-        mode_{config_.width, config_.height, config_.fps, PixelFormat::kGray8},
-        controls_(config_.controls) {}
+        requested_mode_{config_.width, config_.height, config_.fps,
+                        PixelFormat::kGray8},
+        negotiated_mode_{requested_mode_},
+        requested_controls_(config_.controls),
+        actual_controls_(config_.controls) {
+    capabilities_.manual_exposure_supported = false;
+    capabilities_.manual_gain_supported = false;
+    capabilities_.notes =
+        "Waiting for camera open to probe macOS IOKit UVC controls.";
+    actual_controls_.auto_exposure = true;
+    actual_controls_.auto_gain = true;
+  }
 
   ~AVFoundationCameraSource() override { Stop(); }
 
   uint32_t camera_id() const override { return config_.camera_id; }
   std::string device_id() const override { return config_.device_path; }
   std::string name() const override { return config_.name; }
-
-  std::vector<CameraMode> SupportedModes() const override {
-    std::vector<CameraMode> modes;
-    @autoreleasepool {
-      AVCaptureDevice* dev = FindDevice(config_.device_path);
-      if (!dev) return modes;
-      for (AVCaptureDeviceFormat* fmt in dev.formats) {
-        CMVideoDimensions dims =
-            CMVideoFormatDescriptionGetDimensions(fmt.formatDescription);
-        for (AVFrameRateRange* range in fmt.videoSupportedFrameRateRanges) {
-          modes.push_back(CameraMode{
-              static_cast<uint32_t>(dims.width),
-              static_cast<uint32_t>(dims.height),
-              range.maxFrameRate,
-              PixelFormat::kGray8,
-          });
-        }
-      }
-    }
-    return modes;
+  std::string stable_key() const override {
+    std::lock_guard lock(mutex_);
+    if (!resolved_stable_key_.empty()) return resolved_stable_key_;
+    if (!config_.stable_key.empty()) return config_.stable_key;
+    return config_.device_path;
+  }
+  std::string usb_port() const override {
+    std::lock_guard lock(mutex_);
+    if (!resolved_usb_port_.empty()) return resolved_usb_port_;
+    return config_.usb_port;
   }
 
-  CameraMode CurrentMode() const override {
+  std::vector<CameraMode> SupportedModes() const override {
+    @autoreleasepool {
+      AVCaptureDevice* dev = FindDevice(config_.device_path);
+      return EnumerateDeviceModes(dev);
+    }
+  }
+
+  CameraMode CurrentMode() const override { return NegotiatedMode(); }
+
+  CameraMode RequestedMode() const override {
     std::lock_guard lock(mutex_);
-    return mode_;
+    return requested_mode_;
+  }
+
+  CameraMode NegotiatedMode() const override {
+    std::lock_guard lock(mutex_);
+    return negotiated_mode_;
   }
 
   bool SetMode(const CameraMode& mode) override {
-    std::lock_guard lock(mutex_);
-    mode_ = mode;
+    AVCaptureDevice* dev_to_cfg = nil;
+    AVCaptureSession* sess_to_cfg = nil;
+    {
+      std::lock_guard lock(mutex_);
+      requested_mode_ = mode;
+      dev_to_cfg = device_;
+      sess_to_cfg = session_;
+    }
+    if (dev_to_cfg) {
+      @autoreleasepool {
+        if (sess_to_cfg) [sess_to_cfg beginConfiguration];
+        ConfigureDeviceMode(dev_to_cfg, mode);
+        if (sess_to_cfg) [sess_to_cfg commitConfiguration];
+      }
+    }
     return true;
   }
 
   CameraControls GetControls() const override {
     std::lock_guard lock(mutex_);
-    return controls_;
+    return requested_controls_;
   }
 
   bool SetControls(const CameraControls& controls) override {
-    std::lock_guard lock(mutex_);
-    controls_ = controls;
+    AVCaptureDevice* dev = nil;
+    {
+      std::lock_guard lock(mutex_);
+      requested_controls_ = controls;
+      dev = device_;
+    }
+    @autoreleasepool {
+      ApplyControls(dev, controls);
+    }
     return true;
+  }
+
+  ControlCapabilities GetControlCapabilities() const override {
+    std::lock_guard lock(mutex_);
+    return capabilities_;
+  }
+
+  ControlReadback GetActualControls() const override {
+    std::lock_guard lock(mutex_);
+    ControlReadback rb;
+    rb.requested = requested_controls_;
+    rb.actual = actual_controls_;
+
+    if (!requested_controls_.auto_exposure) {
+      if (!capabilities_.manual_exposure_supported) {
+        rb.exposure_mismatch = true;
+      } else {
+        const double tol =
+            std::max(0.5, 0.15 * requested_controls_.exposure_ms);
+        rb.exposure_mismatch =
+            actual_controls_.auto_exposure ||
+            (std::abs(actual_controls_.exposure_ms -
+                      requested_controls_.exposure_ms) > tol);
+      }
+    }
+    if (!requested_controls_.auto_gain) {
+      if (!capabilities_.manual_gain_supported) {
+        rb.gain_mismatch = true;
+      } else {
+        rb.gain_mismatch =
+            actual_controls_.auto_gain ||
+            (std::abs(actual_controls_.gain - requested_controls_.gain) > 2.0);
+      }
+    }
+
+    if (rb.exposure_mismatch && !capabilities_.manual_exposure_supported) {
+      rb.warning =
+          "Manual exposure is unsupported on this camera (non-UVC / AVFoundation "
+          "limitation); camera remains in auto-exposure.";
+    } else if (rb.exposure_mismatch) {
+      rb.warning =
+          "Actual UVC exposure differs from requested setting (clamped or "
+          "rejected by camera firmware).";
+    } else if (rb.gain_mismatch) {
+      rb.warning =
+          "Actual gain differs from requested setting or manual gain is "
+          "unsupported.";
+    }
+    return rb;
   }
 
   void SetFrameCallback(FrameCallback callback) override {
@@ -85,81 +324,51 @@ class AVFoundationCameraSource final : public CameraSource {
     conn_cb_ = std::move(callback);
   }
 
+  CameraFault fault() const override {
+    std::lock_guard lock(mutex_);
+    return fault_;
+  }
+
+  std::string fault_message() const override {
+    std::lock_guard lock(mutex_);
+    return fault_message_;
+  }
+
+  ClockDomain clock_domain() const override {
+    return ClockDomain::kHostMonotonic;
+  }
+
   bool Start() override {
     if (running_.exchange(true)) return true;
-    @autoreleasepool {
-      AVCaptureDevice* dev = FindDevice(config_.device_path);
-      if (!dev) {
-        running_.store(false);
-        NotifyConn(ConnectionState::kError,
-                   "AVFoundation device not found: " + config_.device_path);
-        return false;
+    want_running_.store(true, std::memory_order_release);
+    RegisterHotplugObserver();
+    const bool ok = StartSessionOnce();
+    if (!ok) {
+      const CameraFault f = fault();
+      if (f == CameraFault::kBusDropped) {
+        // Keep auto-reconnect thread alive so plugging the camera in recovers.
+        StartReconnectThread();
+      } else {
+        want_running_.store(false, std::memory_order_release);
+        running_.store(false, std::memory_order_release);
+        UnregisterHotplugObserver();
       }
-
-      NSError* err = nil;
-      AVCaptureDeviceInput* input =
-          [AVCaptureDeviceInput deviceInputWithDevice:dev error:&err];
-      if (!input || err) {
-        running_.store(false);
-        NotifyConn(ConnectionState::kError,
-                   err ? std::string(err.localizedDescription.UTF8String)
-                       : "failed to open AVFoundation input");
-        return false;
-      }
-
-      session_ = [[AVCaptureSession alloc] init];
-      [session_ beginConfiguration];
-      if (![session_ canAddInput:input]) {
-        [session_ commitConfiguration];
-        session_ = nil;
-        running_.store(false);
-        NotifyConn(ConnectionState::kError, "cannot add AVFoundation input");
-        return false;
-      }
-      [session_ addInput:input];
-
-      AVCaptureVideoDataOutput* output =
-          [[AVCaptureVideoDataOutput alloc] init];
-      output.alwaysDiscardsLateVideoFrames = YES;
-      output.videoSettings = @{
-        (id)kCVPixelBufferPixelFormatTypeKey :
-            @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
-      };
-
-      queue_ = dispatch_queue_create("vision.avfoundation.capture",
-                                     DISPATCH_QUEUE_SERIAL);
-      delegate_ = [[VisionAVFDelegate alloc] init];
-      delegate_.owner = this;
-      [output setSampleBufferDelegate:delegate_ queue:queue_];
-
-      if (![session_ canAddOutput:output]) {
-        [session_ commitConfiguration];
-        session_ = nil;
-        running_.store(false);
-        NotifyConn(ConnectionState::kError, "cannot add AVFoundation output");
-        return false;
-      }
-      [session_ addOutput:output];
-      [session_ commitConfiguration];
-      [session_ startRunning];
-
-      connected_.store(true);
-      NotifyConn(ConnectionState::kConnected, "AVFoundation camera streaming");
-      return true;
     }
+    return ok;
   }
 
   void Stop() override {
-    if (!running_.exchange(false)) return;
-    @autoreleasepool {
-      if (session_) {
-        [session_ stopRunning];
-        session_ = nil;
-      }
-      delegate_ = nil;
-      queue_ = nil;
+    want_running_.store(false, std::memory_order_release);
+    {
+      std::lock_guard lk(reconnect_mu_);
+      reconnect_cv_.notify_all();
     }
-    connected_.store(false);
+    if (reconnect_thread_.joinable()) {
+      reconnect_thread_.join();
+    }
+    UnregisterHotplugObserver();
+    if (!running_.exchange(false)) return;
+    TeardownSession();
     NotifyConn(ConnectionState::kDisconnected, "AVFoundation camera stopped");
   }
 
@@ -176,50 +385,604 @@ class AVFoundationCameraSource final : public CameraSource {
   }
 
   void OnSampleBuffer(CMSampleBufferRef sample_buffer) {
-    if (!running_.load(std::memory_order_acquire)) return;
+    if (!running_.load(std::memory_order_acquire) ||
+        !connected_.load(std::memory_order_acquire)) {
+      return;
+    }
     CVImageBufferRef img_buf = CMSampleBufferGetImageBuffer(sample_buffer);
     if (!img_buf) {
       dropped_.fetch_add(1, std::memory_order_relaxed);
       return;
     }
 
-    const int64_t capture_ns = steady_now_ns();
-    CVPixelBufferLockBaseAddress(img_buf, kCVPixelBufferLock_ReadOnly);
-    const size_t w = CVPixelBufferGetWidthOfPlane(img_buf, 0);
-    const size_t h = CVPixelBufferGetHeightOfPlane(img_buf, 0);
-    const size_t stride = CVPixelBufferGetBytesPerRowOfPlane(img_buf, 0);
-    const uint8_t* luma = static_cast<const uint8_t*>(
-        CVPixelBufferGetBaseAddressOfPlane(img_buf, 0));
+    const int64_t delivery_ns = steady_now_ns();
+    int64_t capture_ns = delivery_ns;
+    int64_t raw_pts_ns = delivery_ns;
+    TimestampMappingQuality map_qual = TimestampMappingQuality::kEstimated;
+    TimestampKind ts_kind = TimestampKind::kPresentation;
 
-    if (luma && w > 0 && h > 0) {
+    // Convert hardware CMSampleBuffer PTS to host monotonic clock.
+    const CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample_buffer);
+    AVCaptureSession* sess = session_;
+    if (sess && sess.synchronizationClock && CMTIME_IS_NUMERIC(pts)) {
+      const double pts_s = CMTimeGetSeconds(pts);
+      if (std::isfinite(pts_s)) {
+        raw_pts_ns = static_cast<int64_t>(pts_s * 1e9);
+      }
+      const CMTime host_pts = CMSyncConvertTime(
+          pts, sess.synchronizationClock, CMClockGetHostTimeClock());
+      const CMTime host_now = CMClockGetTime(CMClockGetHostTimeClock());
+      const double age_s = CMTimeGetSeconds(CMTimeSubtract(host_now, host_pts));
+      if (std::isfinite(age_s) && age_s >= 0.0 && age_s <= 0.5) {
+        capture_ns = delivery_ns - static_cast<int64_t>(age_s * 1e9);
+        map_qual = TimestampMappingQuality::kExact;
+      }
+    }
+
+    // Compensate for half exposure duration when manual exposure is active.
+    {
+      std::lock_guard lock(mutex_);
+      if (!actual_controls_.auto_exposure && actual_controls_.exposure_ms > 0.0) {
+        const uint64_t exp_ns =
+            static_cast<uint64_t>(actual_controls_.exposure_ms * 1e6);
+        if (capture_ns > static_cast<int64_t>(exp_ns / 2)) {
+          capture_ns -= static_cast<int64_t>(exp_ns / 2);
+          ts_kind = TimestampKind::kExposure;
+        }
+      }
+    }
+
+    if (CVPixelBufferLockBaseAddress(img_buf, kCVPixelBufferLock_ReadOnly) !=
+        kCVReturnSuccess) {
+      dropped_.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+
+    size_t w = 0;
+    size_t h = 0;
+    size_t stride = 0;
+    const uint8_t* ptr = nullptr;
+    size_t byte_len = 0;
+    PixelFormat out_fmt = PixelFormat::kGray8;
+
+    const OSType pix_type = CVPixelBufferGetPixelFormatType(img_buf);
+    if (CVPixelBufferIsPlanar(img_buf)) {
+      // Planar 420f / 420v: plane 0 is full-resolution 8-bit luma.
+      w = CVPixelBufferGetWidthOfPlane(img_buf, 0);
+      h = CVPixelBufferGetHeightOfPlane(img_buf, 0);
+      stride = CVPixelBufferGetBytesPerRowOfPlane(img_buf, 0);
+      ptr = static_cast<const uint8_t*>(
+          CVPixelBufferGetBaseAddressOfPlane(img_buf, 0));
+      byte_len = stride * h;
+      out_fmt = PixelFormat::kGray8;
+    } else {
+      w = CVPixelBufferGetWidth(img_buf);
+      h = CVPixelBufferGetHeight(img_buf);
+      stride = CVPixelBufferGetBytesPerRow(img_buf);
+      const uint8_t* base =
+          static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(img_buf));
+      if (base && w > 0 && h > 0) {
+        if (pix_type == kCVPixelFormatType_OneComponent8) {
+          ptr = base;
+          byte_len = stride * h;
+          out_fmt = PixelFormat::kGray8;
+        } else if (pix_type == kCVPixelFormatType_422YpCbCr8_yuvs) {
+          // Packed YUYV (Y0 U Y1 V): extract tightly-packed Gray8 luma.
+          luma_scratch_.resize(w * h);
+          for (size_t y = 0; y < h; ++y) {
+            const uint8_t* src = base + y * stride;
+            uint8_t* dst = luma_scratch_.data() + y * w;
+            for (size_t x = 0; x < w; ++x) dst[x] = src[x * 2];
+          }
+          ptr = luma_scratch_.data();
+          stride = w;
+          byte_len = w * h;
+          out_fmt = PixelFormat::kGray8;
+        } else if (pix_type == kCVPixelFormatType_422YpCbCr8) {
+          // Packed UYVY / 2vuy (U Y0 V Y1): extract odd bytes as Gray8 luma.
+          luma_scratch_.resize(w * h);
+          for (size_t y = 0; y < h; ++y) {
+            const uint8_t* src = base + y * stride;
+            uint8_t* dst = luma_scratch_.data() + y * w;
+            for (size_t x = 0; x < w; ++x) dst[x] = src[x * 2 + 1];
+          }
+          ptr = luma_scratch_.data();
+          stride = w;
+          byte_len = w * h;
+          out_fmt = PixelFormat::kGray8;
+        } else if (pix_type == kCVPixelFormatType_32BGRA) {
+          ptr = base;
+          byte_len = stride * h;
+          out_fmt = PixelFormat::kBgra8;
+        }
+      }
+    }
+
+    if (ptr && w > 0 && h > 0 && byte_len > 0) {
       FrameCallback cb;
       {
         std::lock_guard lock(mutex_);
+        negotiated_mode_.width = static_cast<uint32_t>(w);
+        negotiated_mode_.height = static_cast<uint32_t>(h);
+        negotiated_mode_.format = out_fmt;
         cb = frame_cb_;
       }
       if (cb) {
         FrameMetadata meta;
         meta.camera_id = config_.camera_id;
-        meta.session_id = 1;
+        meta.session_id = session_id_;
         meta.sequence_number = ++seq_;
         meta.capture_time_ns = capture_ns;
-        meta.raw_timestamp_ns = capture_ns;
+        meta.raw_timestamp_ns = raw_pts_ns;
         meta.clock_domain = ClockDomain::kHostMonotonic;
-        meta.timestamp_kind = TimestampKind::kPresentation;
-        meta.mapping_quality = TimestampMappingQuality::kEstimated;
+        meta.timestamp_kind = ts_kind;
+        meta.mapping_quality = map_qual;
         meta.width = static_cast<uint32_t>(w);
         meta.height = static_cast<uint32_t>(h);
         meta.stride = static_cast<uint32_t>(stride);
-        meta.format = PixelFormat::kGray8;
-        cb(Frame::Borrowed(meta, luma, stride * h));
+        meta.format = out_fmt;
+        cb(Frame::Borrowed(meta, ptr, byte_len));
       }
+    } else {
+      dropped_.fetch_add(1, std::memory_order_relaxed);
     }
     CVPixelBufferUnlockBaseAddress(img_buf, kCVPixelBufferLock_ReadOnly);
   }
 
   void OnDropped() { dropped_.fetch_add(1, std::memory_order_relaxed); }
 
+  void OnDeviceDisconnected() {
+    connected_.store(false, std::memory_order_release);
+    SetFault(CameraFault::kBusDropped,
+             std::string(CameraFaultDescription(CameraFault::kBusDropped)));
+    NotifyConn(ConnectionState::kDisconnected, fault_message());
+    if (want_running_.load(std::memory_order_acquire)) {
+      StartReconnectThread();
+      std::lock_guard lk(reconnect_mu_);
+      reconnect_cv_.notify_all();
+    }
+  }
+
+  void OnDeviceConnectedNotification() {
+    if (want_running_.load(std::memory_order_acquire) &&
+        !connected_.load(std::memory_order_acquire)) {
+      std::lock_guard lk(reconnect_mu_);
+      reconnect_cv_.notify_all();
+    }
+  }
+
+  void OnSessionRuntimeError(NSError* err) {
+    connected_.store(false, std::memory_order_release);
+    const CameraFault f = ClassifyAVFError(err);
+    const std::string msg =
+        err ? std::string(err.localizedDescription.UTF8String)
+            : std::string(CameraFaultDescription(f));
+    SetFault(f, msg);
+    NotifyConn(ConnectionState::kError, msg);
+    if (f == CameraFault::kBusDropped &&
+        want_running_.load(std::memory_order_acquire)) {
+      StartReconnectThread();
+      std::lock_guard lk(reconnect_mu_);
+      reconnect_cv_.notify_all();
+    }
+  }
+
  private:
+  bool StartSessionOnce() {
+    @autoreleasepool {
+      // 1. Check macOS TCC camera authorization explicitly.
+      const AVAuthorizationStatus auth =
+          [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+      if (auth == AVAuthorizationStatusDenied ||
+          auth == AVAuthorizationStatusRestricted) {
+        SetFault(CameraFault::kPermissionDenied,
+                 std::string(CameraFaultDescription(
+                     CameraFault::kPermissionDenied)));
+        NotifyConn(ConnectionState::kError, fault_message());
+        return false;
+      }
+      if (auth == AVAuthorizationStatusNotDetermined) {
+        __block BOOL granted = NO;
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo
+                                 completionHandler:^(BOOL ok) {
+                                   granted = ok;
+                                   dispatch_semaphore_signal(sem);
+                                 }];
+        dispatch_semaphore_wait(
+            sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+        if (!granted) {
+          SetFault(CameraFault::kPermissionDenied,
+                   "macOS Camera permission not granted. Approve Camera access "
+                   "in System Settings > Privacy & Security > Camera.");
+          NotifyConn(ConnectionState::kError, fault_message());
+          return false;
+        }
+      }
+
+      // 2. Locate device by stable uniqueID or fallback.
+      AVCaptureDevice* dev = FindDevice(config_.device_path);
+      if (!dev || !dev.connected) {
+        SetFault(CameraFault::kBusDropped,
+                 "Camera not found (unplugged or bus dropped): " +
+                     config_.device_path);
+        NotifyConn(ConnectionState::kDisconnected, fault_message());
+        return false;
+      }
+
+      // 3. Check if another application already holds exclusive lock.
+      if (dev.inUseByAnotherApplication) {
+        SetFault(CameraFault::kDeviceInUse,
+                 std::string(CameraFaultDescription(CameraFault::kDeviceInUse)));
+        NotifyConn(ConnectionState::kError, fault_message());
+        return false;
+      }
+
+      const std::string uid = dev.uniqueID ? dev.uniqueID.UTF8String : "";
+      {
+        std::lock_guard lock(mutex_);
+        device_ = dev;
+        if (!uid.empty()) resolved_stable_key_ = uid;
+        resolved_usb_port_ = DeriveUsbPortLabel(dev);
+      }
+
+      // Probe direct IOKit UVC CT/PU controls for OV9281 / USB cameras.
+      {
+        std::lock_guard uvc_lock(uvc_mu_);
+        uvc_.OpenForUniqueId(uid);
+        const auto caps = uvc_.QueryCapabilities();
+        std::lock_guard lock(mutex_);
+        capabilities_ = caps;
+      }
+
+      NSError* err = nil;
+      AVCaptureDeviceInput* input =
+          [AVCaptureDeviceInput deviceInputWithDevice:dev error:&err];
+      if (!input || err) {
+        const CameraFault classified = ClassifyAVFError(err);
+        const std::string detail =
+            err ? std::string(err.localizedDescription.UTF8String)
+                : std::string(CameraFaultDescription(classified));
+        SetFault(classified, detail);
+        NotifyConn(ConnectionState::kError, detail);
+        return false;
+      }
+
+      session_ = [[AVCaptureSession alloc] init];
+      [session_ beginConfiguration];
+      if (![session_ canAddInput:input]) {
+        [session_ commitConfiguration];
+        session_ = nil;
+        SetFault(CameraFault::kOpenFailed, "Cannot add AVFoundation input");
+        NotifyConn(ConnectionState::kError, fault_message());
+        return false;
+      }
+      [session_ addInput:input];
+
+      CameraMode req_mode;
+      CameraControls req_ctrls;
+      {
+        std::lock_guard lock(mutex_);
+        req_mode = requested_mode_;
+        req_ctrls = requested_controls_;
+      }
+      ConfigureDeviceMode(dev, req_mode);
+
+      output_ = [[AVCaptureVideoDataOutput alloc] init];
+      output_.alwaysDiscardsLateVideoFrames = YES;
+      PixelFormat eff_fmt = PixelFormat::kGray8;
+      const OSType cv_fmt = SelectBestPixelFormat(output_, &eff_fmt);
+      output_.videoSettings = @{
+        (id)kCVPixelBufferPixelFormatTypeKey : @(cv_fmt)
+      };
+
+      dispatch_queue_attr_t qattr = dispatch_queue_attr_make_with_qos_class(
+          DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+      queue_ = dispatch_queue_create("vision.avfoundation.capture", qattr);
+      dispatch_queue_set_specific(queue_, &kCaptureQueueSpecificKey,
+                                  (__bridge void*)queue_, nullptr);
+
+      delegate_ = [[VisionAVFDelegate alloc] init];
+      delegate_.owner = this;
+      [output_ setSampleBufferDelegate:delegate_ queue:queue_];
+
+      if (![session_ canAddOutput:output_]) {
+        [session_ commitConfiguration];
+        [output_ setSampleBufferDelegate:nil queue:nil];
+        delegate_.owner = nullptr;
+        delegate_ = nil;
+        output_ = nil;
+        queue_ = nil;
+        session_ = nil;
+        SetFault(CameraFault::kOpenFailed, "Cannot add AVFoundation output");
+        NotifyConn(ConnectionState::kError, fault_message());
+        return false;
+      }
+      [session_ addOutput:output_];
+      [session_ commitConfiguration];
+
+      RegisterSessionObservers(dev, session_);
+
+      session_id_ = static_cast<uint64_t>(steady_now_ns());
+      seq_ = 0;
+      [session_ startRunning];
+
+      // Apply UVC/AVF controls after stream start (some UVC cameras reset
+      // exposure registers on STREAMON).
+      ApplyControls(dev, req_ctrls);
+
+      SetFault(CameraFault::kNone, "");
+      connected_.store(true, std::memory_order_release);
+      NotifyConn(ConnectionState::kConnected, "AVFoundation camera streaming");
+      return true;
+    }
+  }
+
+  void TeardownSession() {
+    connected_.store(false, std::memory_order_release);
+    @autoreleasepool {
+      UnregisterSessionObservers();
+      AVCaptureSession* sess = session_;
+      AVCaptureVideoDataOutput* out = output_;
+      VisionAVFDelegate* del = delegate_;
+      dispatch_queue_t q = queue_;
+
+      if (sess) {
+        [sess stopRunning];
+      }
+      if (out) {
+        [out setSampleBufferDelegate:nil queue:nil];
+      }
+      // Drain any in-flight OnSampleBuffer callback on the serial queue before
+      // clearing delegate_.owner (prevents UAF on stop/reconnect/destruction).
+      if (q) {
+        const bool on_self_queue =
+            dispatch_get_specific(&kCaptureQueueSpecificKey) ==
+            (__bridge void*)q;
+        if (!on_self_queue) {
+          dispatch_sync(q, ^{});
+        }
+      }
+      if (del) {
+        del.owner = nullptr;
+      }
+
+      session_ = nil;
+      output_ = nil;
+      delegate_ = nil;
+      queue_ = nil;
+      {
+        std::lock_guard lock(mutex_);
+        device_ = nil;
+      }
+      {
+        std::lock_guard uvc_lock(uvc_mu_);
+        uvc_.Close();
+      }
+    }
+  }
+
+  void StartReconnectThread() {
+    std::lock_guard lk(reconnect_mu_);
+    if (reconnect_thread_.joinable()) return;
+    reconnect_thread_ = std::thread([this]() {
+      int backoff_ms = 250;
+      while (want_running_.load(std::memory_order_acquire)) {
+        {
+          std::unique_lock ul(reconnect_mu_);
+          reconnect_cv_.wait_for(
+              ul, std::chrono::milliseconds(backoff_ms), [this]() {
+                return !want_running_.load(std::memory_order_acquire);
+              });
+        }
+        if (!want_running_.load(std::memory_order_acquire)) break;
+        if (connected_.load(std::memory_order_acquire)) {
+          backoff_ms = 250;
+          continue;
+        }
+        TeardownSession();
+        if (!want_running_.load(std::memory_order_acquire)) break;
+        if (StartSessionOnce()) {
+          backoff_ms = 250;
+        } else {
+          backoff_ms = std::min(backoff_ms * 2, 2000);
+        }
+      }
+    });
+  }
+
+  void ConfigureDeviceMode(AVCaptureDevice* dev, const CameraMode& req) {
+    if (!dev) return;
+    AVCaptureDeviceFormat* best_fmt = nil;
+    AVFrameRateRange* best_range = nil;
+    double best_score = std::numeric_limits<double>::infinity();
+
+    for (AVCaptureDeviceFormat* fmt in dev.formats) {
+      CMVideoDimensions dims =
+          CMVideoFormatDescriptionGetDimensions(fmt.formatDescription);
+      const double dim_err =
+          std::abs(static_cast<double>(dims.width) - req.width) +
+          std::abs(static_cast<double>(dims.height) - req.height);
+      for (AVFrameRateRange* r in fmt.videoSupportedFrameRateRanges) {
+        double fps_err = 0.0;
+        if (req.fps < r.minFrameRate) {
+          fps_err = r.minFrameRate - req.fps;
+        } else if (req.fps > r.maxFrameRate) {
+          fps_err = req.fps - r.maxFrameRate;
+        }
+        const double score = dim_err * 10.0 + fps_err;
+        if (score < best_score) {
+          best_score = score;
+          best_fmt = fmt;
+          best_range = r;
+        }
+      }
+    }
+
+    NSError* cfg_err = nil;
+    if (best_fmt && [dev lockForConfiguration:&cfg_err]) {
+      @try {
+        dev.activeFormat = best_fmt;
+        if (best_range) {
+          const CMTime dur = SafeFrameDurationForRange(req.fps, best_range);
+          if (CMTIME_IS_NUMERIC(dur) && dur.value > 0) {
+            @try {
+              dev.activeVideoMinFrameDuration = dur;
+              dev.activeVideoMaxFrameDuration = dur;
+            } @catch (NSException*) {
+              // Some virtual/Continuity cameras disallow overriding frame
+              // duration even after activeFormat selection; keep activeFormat.
+            }
+          }
+        }
+      } @catch (NSException*) {
+        // Never allow an Objective-C driver exception to abort the daemon.
+      } @finally {
+        [dev unlockForConfiguration];
+      }
+    }
+
+    // Read back actual negotiated mode from device.
+    CameraMode neg = req;
+    if (dev.activeFormat) {
+      CMVideoDimensions dims =
+          CMVideoFormatDescriptionGetDimensions(dev.activeFormat.formatDescription);
+      if (dims.width > 0 && dims.height > 0) {
+        neg.width = static_cast<uint32_t>(dims.width);
+        neg.height = static_cast<uint32_t>(dims.height);
+      }
+    }
+    const CMTime min_dur = dev.activeVideoMinFrameDuration;
+    if (CMTIME_IS_NUMERIC(min_dur) && min_dur.value > 0 && min_dur.timescale > 0) {
+      const double actual_fps =
+          static_cast<double>(min_dur.timescale) / static_cast<double>(min_dur.value);
+      if (std::isfinite(actual_fps) && actual_fps > 0.0) {
+        neg.fps = actual_fps;
+      }
+    }
+    neg.format = PixelFormat::kGray8;
+    std::lock_guard lock(mutex_);
+    negotiated_mode_ = neg;
+  }
+
+  void ApplyControls(AVCaptureDevice* dev, const CameraControls& controls) {
+    bool uvc_used = false;
+    CameraControls readback = controls;
+
+    {
+      std::lock_guard uvc_lock(uvc_mu_);
+      if (uvc_.is_open()) {
+        uvc_used = true;
+        if (controls.auto_exposure) {
+          uvc_.SetAutoExposure(true);
+        } else {
+          uvc_.SetExposureMs(controls.exposure_ms);
+        }
+        uvc_.SetGain(controls.gain, controls.auto_gain);
+        uvc_.ReadActualControls(&readback);
+      }
+    }
+
+    if (!uvc_used && dev) {
+      NSError* cfg_err = nil;
+      if ([dev lockForConfiguration:&cfg_err]) {
+        @try {
+          if (controls.auto_exposure &&
+              [dev isExposureModeSupported:
+                       AVCaptureExposureModeContinuousAutoExposure]) {
+            dev.exposureMode = AVCaptureExposureModeContinuousAutoExposure;
+          }
+        } @catch (NSException*) {
+        } @finally {
+          [dev unlockForConfiguration];
+        }
+      }
+    }
+
+    std::lock_guard lock(mutex_);
+    if (uvc_used) {
+      actual_controls_ = readback;
+    } else {
+      actual_controls_ = requested_controls_;
+      if (!capabilities_.manual_exposure_supported) {
+        actual_controls_.auto_exposure = true;
+        if (!requested_controls_.auto_exposure) {
+          actual_controls_.exposure_ms =
+              negotiated_mode_.fps > 0.0 ? (1000.0 / negotiated_mode_.fps)
+                                         : 16.6;
+        }
+      }
+      if (!capabilities_.manual_gain_supported) {
+        actual_controls_.auto_gain = true;
+        if (!requested_controls_.auto_gain) {
+          actual_controls_.gain = 0.0;
+        }
+      }
+      if (dev) {
+        const AVCaptureExposureMode em = dev.exposureMode;
+        actual_controls_.auto_exposure =
+            (em == AVCaptureExposureModeAutoExpose ||
+             em == AVCaptureExposureModeContinuousAutoExposure);
+      }
+    }
+  }
+
+  void RegisterHotplugObserver() {
+    if (connect_obs_) return;
+    NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
+    AVFoundationCameraSource* self_ptr = this;
+    connect_obs_ = [nc addObserverForName:AVCaptureDeviceWasConnectedNotification
+                                   object:nil
+                                    queue:nil
+                               usingBlock:^(NSNotification*) {
+                                 self_ptr->OnDeviceConnectedNotification();
+                               }];
+  }
+
+  void UnregisterHotplugObserver() {
+    if (connect_obs_) {
+      [[NSNotificationCenter defaultCenter] removeObserver:connect_obs_];
+      connect_obs_ = nil;
+    }
+  }
+
+  void RegisterSessionObservers(AVCaptureDevice* dev, AVCaptureSession* sess) {
+    UnregisterSessionObservers();
+    NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
+    AVFoundationCameraSource* self_ptr = this;
+    disconnect_obs_ = [nc addObserverForName:AVCaptureDeviceWasDisconnectedNotification
+                                      object:dev
+                                       queue:nil
+                                  usingBlock:^(NSNotification*) {
+                                    self_ptr->OnDeviceDisconnected();
+                                  }];
+    runtime_err_obs_ = [nc addObserverForName:AVCaptureSessionRuntimeErrorNotification
+                                       object:sess
+                                        queue:nil
+                                   usingBlock:^(NSNotification* note) {
+                                     NSError* e = note.userInfo[AVCaptureSessionErrorKey];
+                                     self_ptr->OnSessionRuntimeError(e);
+                                   }];
+  }
+
+  void UnregisterSessionObservers() {
+    NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
+    if (disconnect_obs_) {
+      [nc removeObserver:disconnect_obs_];
+      disconnect_obs_ = nil;
+    }
+    if (runtime_err_obs_) {
+      [nc removeObserver:runtime_err_obs_];
+      runtime_err_obs_ = nil;
+    }
+  }
+
+  void SetFault(CameraFault f, std::string msg) {
+    std::lock_guard lock(mutex_);
+    fault_ = f;
+    fault_message_ = std::move(msg);
+  }
+
   static AVCaptureDevice* FindDevice(const std::string& id) {
     if (!id.empty()) {
       NSString* uid = [NSString stringWithUTF8String:id.c_str()];
@@ -227,20 +990,14 @@ class AVFoundationCameraSource final : public CameraSource {
         return exact;
       }
     }
-    NSMutableArray<AVCaptureDeviceType>* types = [NSMutableArray arrayWithObjects:
-        AVCaptureDeviceTypeBuiltInWideAngleCamera, nil];
-#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
-    if (@available(macOS 14.0, *)) {
-      [types addObject:AVCaptureDeviceTypeExternal];
-    }
-#endif
     AVCaptureDeviceDiscoverySession* disc = [AVCaptureDeviceDiscoverySession
-        discoverySessionWithDeviceTypes:types
+        discoverySessionWithDeviceTypes:VideoDeviceTypes()
                               mediaType:AVMediaTypeVideo
                                position:AVCaptureDevicePositionUnspecified];
     if (id.empty()) return disc.devices.firstObject;
     for (AVCaptureDevice* d in disc.devices) {
-      if (id == d.uniqueID.UTF8String || id == d.localizedName.UTF8String) {
+      if ((d.uniqueID && id == d.uniqueID.UTF8String) ||
+          (d.localizedName && id == d.localizedName.UTF8String)) {
         return d;
       }
     }
@@ -258,17 +1015,41 @@ class AVFoundationCameraSource final : public CameraSource {
 
   CameraSourceConfig config_;
   mutable std::mutex mutex_;
-  CameraMode mode_;
-  CameraControls controls_;
+  CameraMode requested_mode_;
+  CameraMode negotiated_mode_;
+  CameraControls requested_controls_;
+  CameraControls actual_controls_;
+  ControlCapabilities capabilities_;
+  CameraFault fault_{CameraFault::kNone};
+  std::string fault_message_;
+  std::string resolved_stable_key_;
+  std::string resolved_usb_port_;
   FrameCallback frame_cb_;
   ConnectionCallback conn_cb_;
+
+  mutable std::mutex uvc_mu_;
+  MacUvcController uvc_;
+
+  AVCaptureDevice* device_{nil};
   AVCaptureSession* session_{nil};
+  AVCaptureVideoDataOutput* output_{nil};
   VisionAVFDelegate* delegate_{nil};
   dispatch_queue_t queue_{nil};
+  id disconnect_obs_{nil};
+  id runtime_err_obs_{nil};
+  id connect_obs_{nil};
+
+  std::vector<uint8_t> luma_scratch_;
+  std::atomic<bool> want_running_{false};
   std::atomic<bool> running_{false};
   std::atomic<bool> connected_{false};
   std::atomic<uint64_t> dropped_{0};
+  uint64_t session_id_{1};
   uint64_t seq_{0};
+
+  std::mutex reconnect_mu_;
+  std::condition_variable reconnect_cv_;
+  std::thread reconnect_thread_;
 };
 
 }  // namespace
@@ -276,33 +1057,23 @@ class AVFoundationCameraSource final : public CameraSource {
 std::vector<CaptureDevice> EnumerateCaptureDevices() {
   std::vector<CaptureDevice> devices;
   @autoreleasepool {
-    NSMutableArray<AVCaptureDeviceType>* types = [NSMutableArray arrayWithObjects:
-        AVCaptureDeviceTypeBuiltInWideAngleCamera, nil];
-#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
-    if (@available(macOS 14.0, *)) {
-      [types addObject:AVCaptureDeviceTypeExternal];
-    }
-#endif
     AVCaptureDeviceDiscoverySession* disc = [AVCaptureDeviceDiscoverySession
-        discoverySessionWithDeviceTypes:types
+        discoverySessionWithDeviceTypes:VideoDeviceTypes()
                               mediaType:AVMediaTypeVideo
                                position:AVCaptureDevicePositionUnspecified];
     for (AVCaptureDevice* d in disc.devices) {
       CaptureDevice cd;
       cd.id = d.uniqueID ? d.uniqueID.UTF8String : "";
       cd.name = d.localizedName ? d.localizedName.UTF8String : cd.id;
-      for (AVCaptureDeviceFormat* fmt in d.formats) {
-        CMVideoDimensions dims =
-            CMVideoFormatDescriptionGetDimensions(fmt.formatDescription);
-        for (AVFrameRateRange* range in fmt.videoSupportedFrameRateRanges) {
-          cd.modes.push_back(CameraMode{
-              static_cast<uint32_t>(dims.width),
-              static_cast<uint32_t>(dims.height),
-              range.maxFrameRate,
-              PixelFormat::kGray8,
-          });
-        }
-      }
+      cd.stable_key = cd.id;
+      cd.usb_port = DeriveUsbPortLabel(d);
+
+      MacUvcController probe;
+      probe.OpenForUniqueId(cd.id);
+      cd.capabilities = probe.QueryCapabilities();
+      probe.Close();
+
+      cd.modes = EnumerateDeviceModes(d);
       devices.push_back(std::move(cd));
     }
   }

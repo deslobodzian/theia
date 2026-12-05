@@ -1,21 +1,77 @@
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
+load("@rules_cc//cc:objc_library.bzl", "objc_library")
 
 package(default_visibility = ["//visibility:public"])
+
+objc_library(
+    name = "jpeg_encoder_macos",
+    srcs = ["jpeg_encoder_macos.mm"],
+    hdrs = ["jpeg_encoder.hpp"],
+    copts = [
+        "-std=c++20",
+        "-fobjc-arc",
+    ],
+    sdk_frameworks = [
+        "CoreGraphics",
+        "Foundation",
+        "ImageIO",
+    ],
+    target_compatible_with = ["@platforms//os:macos"],
+    visibility = ["//visibility:private"],
+)
+
+cc_library(
+    name = "jpeg_encoder",
+    srcs = select({
+        "@platforms//os:macos": [],
+        "//conditions:default": ["jpeg_encoder_portable.cc"],
+    }),
+    hdrs = ["jpeg_encoder.hpp"],
+    implementation_deps = select({
+        "@platforms//os:macos": [":jpeg_encoder_macos"],
+        "//conditions:default": [],
+    }),
+)
+
+cc_library(
+    name = "fusion_engine",
+    srcs = ["fusion_engine.cc"],
+    hdrs = ["fusion_engine.hpp"],
+    deps = [
+        "//core:detector_hdr",
+        "//core:field_layout",
+        "@gpu_apriltags//:pose",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_library(
+    name = "stream_utils",
+    srcs = ["stream_utils.cc"],
+    hdrs = ["stream_utils.hpp"],
+)
 
 cc_library(
     name = "vision_server_lib",
     srcs = ["vision_server.cc"],
     hdrs = ["vision_server.hpp"],
     deps = [
+        ":fusion_engine",
+        ":jpeg_encoder",
+        ":stream_utils",
         "//adapters:transport",
         "//adapters/networktables:nt4_adapter",
         "//adapters/networktables:nt4_wire",
+        "//core:calibration_session",
         "//core:field_layout",
         "//core:frame",
+        "//core:gyro_history",
+        "//core:persistence",
         "//core:pipeline",
         "//core:recording",
+        "//core:system_health",
         "//core:time",
         "//core/capture",
         "@nlohmann_json//:json",
@@ -25,6 +81,7 @@ cc_library(
 cc_binary(
     name = "vision_server",
     srcs = ["vision_daemon_main.cc"],
+    data = ["//core:data/2026-rebuilt-welded.json"],
     deps = [":vision_server_lib"],
 )
 
@@ -32,7 +89,11 @@ cc_test(
     name = "server_test",
     size = "small",
     srcs = ["server_test.cc"],
+    data = ["//core:data/2026-rebuilt-welded.json"],
     deps = [
+        ":fusion_engine",
+        ":jpeg_encoder",
+        ":stream_utils",
         ":vision_server_lib",
         "//adapters/networktables:nt4_wire",
         "@googletest//:gtest_main",

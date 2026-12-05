@@ -1,43 +1,79 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
+
+#include <nlohmann/json.hpp>
 
 #include "adapters/networktables/nt4_adapter.hpp"
 #include "adapters/transport.hpp"
+#include "core/calibration_session.hpp"
 #include "core/capture/camera_factory.hpp"
 #include "core/detector.hpp"
 #include "core/field_layout.hpp"
 #include "core/frame.hpp"
+#include "core/persistence.hpp"
 #include "core/recording.hpp"
+#include "core/system_health.hpp"
+#include "server/fusion_engine.hpp"
+#include "server/jpeg_encoder.hpp"
+#include "server/stream_utils.hpp"
 
 namespace vision::server {
+
+// Resolves a relative input path (e.g. --web-dir, --layout) by checking CWD,
+// then BUILD_WORKING_DIRECTORY, then BUILD_WORKSPACE_DIRECTORY (for `bazel run`).
+std::filesystem::path ResolveInputPath(
+    const std::filesystem::path& path,
+    const std::filesystem::path& expected_child = {});
+
+// Resolves a relative writable output path (e.g. --config, --record-dir)
+// against BUILD_WORKING_DIRECTORY when set so `bazel run` never writes into
+// ephemeral Bazel runfiles.
+std::filesystem::path ResolveOutputPath(const std::filesystem::path& path);
+
+// Default persistent recordings directory (~/.config/frc-vision/recordings).
+std::filesystem::path DefaultRecordDir();
 
 struct ServerConfig {
   std::string bind_address{"0.0.0.0"};
   uint16_t port{5805};
   std::filesystem::path web_dir{"web/dist"};
-  std::filesystem::path record_dir{"/tmp/vision_recordings"};
+  std::filesystem::path record_dir;  // Empty -> DefaultRecordDir()
+  std::filesystem::path config_path;  // Empty -> DefaultConfigPath()
+  bool load_persisted_config{true};
   bool demo_mode{true};
+  int demo_camera_count{3};
   bool demo_objects_enabled{true};
-  std::string camera_device;  // Empty in demo mode
-  std::string camera_name{"front_left"};
+  std::string camera_device;  // Empty in demo mode (or enumerate all live cams)
+  std::string camera_name{"front-left"};
   uint32_t width{1280};
   uint32_t height{720};
   double fps{30.0};
   std::string field_layout_path;
+  double bandwidth_cap_kbps{4000.0};
   nt4::NetworkTablesConfig nt4_config{};
 };
 
-// Embedded HTTP/1.1 + RFC 6455 WebSocket server hosting the modern Web UI,
-// REST control endpoints, live synchronized binary frame+detection streaming,
-// FrameRecorder snapshots, and NetworkTables 4.1 transport.
+// Production embedded HTTP/1.1 + RFC 6455 WebSocket multi-camera vision server.
+// Features:
+//  - 1..N simultaneous cameras keyed by stable hardware key (never index)
+//  - Live USB hotplug rescan + reconnect + persisted offline camera preservation
+//  - Real JPEG-compressed VIS2 binary WS protocol (primary detail vs thumbs)
+//  - Multi-camera pose fusion + pairwise disagreement + clock sync + GyroHistory
+//  - Atomic disk persistence, export/import, Match Lock (HTTP 423), AprilGrid
+//    guided calibration with live preview, threaded HTTP handling
+//  - NetworkTables 4.1 per-camera + fused pose publishing with retained schemas
 class VisionServer {
  public:
   explicit VisionServer(ServerConfig config);
@@ -54,55 +90,157 @@ class VisionServer {
   uint16_t bound_port() const noexcept {
     return bound_port_.load(std::memory_order_acquire);
   }
+  std::filesystem::path config_path() const { return config_path_; }
+  std::filesystem::path web_dir() const { return config_.web_dir; }
+  std::filesystem::path record_dir() const { return config_.record_dir; }
 
  private:
-  struct WsClient {
-    int fd{-1};
+  struct CameraSlot {
+    std::string stable_key;
     uint32_t camera_id{0};
-    uint64_t last_seq_sent{0};
+    std::atomic<bool> stop_requested{false};
+    std::mutex source_mu;  // Serializes Start/Stop/SetMode/hotplug rebind
+    std::unique_ptr<CameraSource> source;
+    SyntheticCameraSource* synthetic_source{nullptr};
+    FrameMailbox mailbox;
+    std::unique_ptr<VisionPipeline> pipeline;
+    std::thread worker_thread;
+
+    mutable std::mutex mu;
+    bool persisted_offline{false};
+    CameraConfigEntry config;
+    CalibrationSession calibration_session;
+    uint32_t demo_cal_step{0};
+    FrameResult latest_result;
+    CameraTelemetry latest_telemetry;
+    std::vector<uint8_t> latest_gray;
+    uint32_t latest_w{0};
+    uint32_t latest_h{0};
+    uint32_t last_cal_check_w{0};
+    uint32_t last_cal_check_h{0};
+    std::optional<Pose2d> latest_truth;
+    uint64_t frames_captured{0};
+    uint64_t frames_processed{0};
+    int64_t started_ns{0};
+    int64_t last_frame_rx_ns{0};
+    int64_t last_fps_window_ns{0};
+    uint64_t last_fps_frames{0};
+    double actual_fps{0.0};
+    bool fps_window_valid{false};
+    int64_t identify_until_ns{0};
+    bool port_swapped{false};
+    bool calibrated_for_resolution{true};
+    RollingBitrateTracker bitrate_tracker;
   };
 
-  void PipelineLoop();
+  struct WsClient {
+    int fd{-1};
+    std::string selected_camera_key;
+    std::string view{"overview"};  // "overview" | "detail"
+    std::vector<uint8_t> rx_buf;
+    std::unordered_map<std::string, int64_t> last_sent_ns;
+    std::unordered_map<std::string, uint64_t> last_sent_seq;
+    int64_t last_state_push_ns{0};
+    uint64_t last_state_version_sent{0};
+  };
+
+  struct FaultBackup {
+    bool active{false};
+    nt4::NetworkTablesConfig nt4_config;
+    bool nt4_modified{false};
+    std::string cal_camera_key;
+    std::string cal_res_key;
+    std::optional<CalibrationRecord> saved_calibration;
+    std::map<std::string, CameraControls> saved_controls;
+  };
+
+  void CameraWorkerLoop(std::shared_ptr<CameraSlot> cam);
+  void FusionAndNtLoop();
+  void HotplugLoop();
   void AcceptLoop();
   void BroadcastLoop();
   void HandleHttpClient(int cfd);
-  std::string BuildStatusJson() const;
-  std::string BuildCamerasJson() const;
-  std::vector<uint8_t> BuildWsBinaryPacket(uint32_t cam_id, uint64_t& seq_out);
+
+  // Thread-safe camera lookup & snapshot helpers
+  std::vector<std::shared_ptr<CameraSlot>> SnapshotCameras() const;
+  std::shared_ptr<CameraSlot> FindCamera(const std::string& key_or_index) const;
+  void RescanLiveCameras();
+  bool DeleteCameraSlot(const std::string& stable_key, int* http_status,
+                        std::string* error);
+  void AttachLiveSource(const std::shared_ptr<CameraSlot>& slot,
+                        const CaptureDevice& dev);
+
+  // Snapshot / serialization helpers (strict lock order: ws_mu_ -> config_mu_ -> cam->mu)
+  VisionConfig BuildVisionConfigLocked() const;
+  nlohmann::json BuildCameraStateJsonLocked(CameraSlot* cam,
+                                            int64_t now_ns) const;
+  nlohmann::json BuildAppSnapshotJson() const;
+  std::string BuildLegacyStatusJson() const;
+  std::string BuildLegacyCamerasJson() const;
+  std::vector<uint8_t> BuildVis2PacketForCamera(CameraSlot* cam,
+                                                bool is_thumb,
+                                                int64_t now_ns,
+                                                uint64_t& seq_out,
+                                                bool& has_fresh_frame_out);
+
+  // Configuration / layout / fault operations
+  bool LoadPresetFieldLayout(const std::string& preset, FieldLayout* out,
+                             std::string* resolved_path,
+                             std::string* error) const;
+  void ApplyFieldLayoutLocked(const FieldLayout& layout,
+                              const std::string& path,
+                              bool update_synthetic_sources);
+  void ApplyImportedConfigLocked(const VisionConfig& imported);
+  void SyncCameraCalibrationState(CameraSlot* cam);
+  void ClearFaultScenarioLocked();
+  bool ApplyFaultScenario(const std::string& scenario,
+                          const std::string& camera_key,
+                          int* http_status,
+                          std::string* error);
+  void BumpStateVersion() noexcept {
+    state_version_.fetch_add(1, std::memory_order_release);
+  }
 
   ServerConfig config_;
+  std::filesystem::path config_path_;
   std::atomic<bool> running_{false};
   std::atomic<uint16_t> bound_port_{0};
+  std::atomic<uint64_t> state_version_{1};
+  std::atomic<uint32_t> next_camera_id_{0};
   int listen_fd_{-1};
   int64_t start_time_ns_{0};
 
-  // Camera + Pipeline + Recorder + NT4 adapter
-  FieldLayout layout_;
-  std::unique_ptr<CameraSource> source_;
-  SyntheticCameraSource* synthetic_source_{nullptr};
-  FrameMailbox mailbox_;
-  std::unique_ptr<VisionPipeline> pipeline_;
+  mutable SystemHealthMonitor health_monitor_;
   std::unique_ptr<FrameRecorder> recorder_;
   std::unique_ptr<nt4::NetworkTablesAdapter> nt4_adapter_;
   std::atomic<bool> demo_objects_enabled_{true};
   std::atomic<bool> auto_record_{false};
 
-  mutable std::mutex state_mu_;
-  FrameResult latest_result_;
-  CameraTelemetry latest_telemetry_;
-  std::vector<uint8_t> latest_gray_;
-  uint32_t latest_w_{0};
-  uint32_t latest_h_{0};
-  std::optional<Pose2d> latest_truth_;
-  uint64_t frames_captured_{0};
-  uint64_t frames_processed_{0};
-  int64_t last_fps_ns_{0};
-  uint64_t last_fps_frames_{0};
+  mutable std::mutex config_mu_;
+  std::vector<std::shared_ptr<CameraSlot>> cameras_;
+  std::unordered_map<std::string, std::shared_ptr<CameraSlot>> camera_by_key_;
+  FieldLayout layout_;
+  std::string layout_path_;
+  bool match_lock_{false};
+  double disagreement_threshold_m_{0.25};
+  double disagreement_threshold_deg_{8.0};
+  uint64_t saved_config_hash_{0};
+  std::string active_fault_scenario_{"none"};
+  std::string active_fault_camera_;
+  FaultBackup fault_backup_;
+  FusionSnapshot latest_fusion_;
+  ClockSyncSnapshot latest_clock_sync_;
 
   std::mutex ws_mu_;
   std::vector<WsClient> ws_clients_;
 
-  std::thread pipeline_thread_;
+  // Bounded HTTP worker thread tracking for clean shutdown
+  std::mutex http_workers_mu_;
+  std::condition_variable http_workers_cv_;
+  int active_http_workers_{0};
+
+  std::thread fusion_thread_;
+  std::thread hotplug_thread_;
   std::thread accept_thread_;
   std::thread broadcast_thread_;
 };

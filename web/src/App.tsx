@@ -1,24 +1,54 @@
 import {useCallback, useEffect, useState} from 'react';
-import {CameraViewport} from './components/CameraViewport';
-import {ControlsSidebar} from './components/ControlsSidebar';
-import {DetectionsTable} from './components/DetectionsTable';
-import {FieldMap} from './components/FieldMap';
+import {CameraTuningView} from './components/CameraTuningView';
+import {FieldFusionView} from './components/FieldFusionView';
+import {
+  CopySettingsDialog,
+  DeleteCameraDialog,
+  ImportConfigDialog,
+} from './components/Modals';
+import {OverviewGrid} from './components/OverviewGrid';
 import {RecordingsView} from './components/RecordingsView';
 import {
-  decodeVis1Packet,
-  type OverlayOptions,
-  type StatusPayload,
-  type StreamPacket,
+  TrustSafetyHeader,
+  type ActivePage,
+} from './components/TrustSafetyHeader';
+import {useVisionSnapshot, useVisionStore} from './store/visionStore';
+import type {
+  CalibrationStartRequest,
+  CameraConfigPatch,
+  CameraState,
+  CopyFromCameraRequest,
+  FaultScenarioId,
+  FieldLayoutRequest,
+  FusionConfigPatch,
+  Nt4ConfigPatch,
+  OverlayOptions,
+  TransportMode,
 } from './types';
 
-type ActiveTab = 'live' | 'recordings';
+function initialPageFromUrl(): ActivePage {
+  if (typeof window === 'undefined') return 'overview';
+  try {
+    const v = new URLSearchParams(window.location.search).get('view');
+    if (v === 'overview' || v === 'camera' || v === 'field' || v === 'recordings') {
+      return v;
+    }
+  } catch {
+    // ignore
+  }
+  return 'overview';
+}
 
 export function App() {
-  const [tab, setTab] = useState<ActiveTab>('live');
-  const [status, setStatus] = useState<StatusPayload | null>(null);
-  const [packet, setPacket] = useState<StreamPacket | null>(null);
-  const [wsConnected, setWsConnected] = useState(false);
+  const store = useVisionStore();
+  const ui = useVisionSnapshot();
+
+  const [activePage, setActivePage] = useState<ActivePage>(() => initialPageFromUrl());
   const [selectedTagId, setSelectedTagId] = useState<number | null>(null);
+  const [copyDialogOpen, setCopyDialogOpen] = useState(false);
+  const [importDialogOpen, setImportDialogOpen] = useState(false);
+  const [deleteTargetCamera, setDeleteTargetCamera] = useState<CameraState | null>(null);
+  const [saving, setSaving] = useState(false);
   const [recVersion, setRecVersion] = useState(0);
   const [announcement, setAnnouncement] = useState('');
   const [overlays, setOverlays] = useState<OverlayOptions>({
@@ -30,224 +60,392 @@ export function App() {
     showCrosshair: true,
   });
 
-  const refreshStatus = useCallback(async () => {
-    try {
-      const res = await fetch('/api/status');
-      if (res.ok) {
-        setStatus((await res.json()) as StatusPayload);
-      }
-    } catch {
-      // Server may be starting
-    }
-  }, []);
-
+  // Start transport once on mount
   useEffect(() => {
-    void refreshStatus();
-    const timer = window.setInterval(() => void refreshStatus(), 4000);
-    return () => window.clearInterval(timer);
-  }, [refreshStatus]);
+    store.start();
+    return () => store.stop();
+  }, [store]);
 
+  const snapshot = ui.snapshot;
+  const selectedCamera =
+    snapshot?.cameras.find((c) => c.stable_key === ui.selectedCameraKey) ??
+    snapshot?.cameras[0] ??
+    null;
+
+  // Keep bandwidth-aware WebSocket stream selection in sync with active page & camera
   useEffect(() => {
-    let ws: WebSocket | null = null;
-    let closed = false;
-    let retryTimer = 0;
+    const viewMode = activePage === 'camera' ? 'detail' : 'overview';
+    store.setStreamSelection(selectedCamera?.stable_key ?? null, viewMode);
+  }, [store, activePage, selectedCamera?.stable_key]);
 
-    function connect() {
-      if (closed) return;
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      ws = new WebSocket(`${proto}//${window.location.host}/ws`);
-      ws.binaryType = 'arraybuffer';
-      ws.onopen = () => setWsConnected(true);
-      ws.onclose = () => {
-        setWsConnected(false);
-        if (!closed) retryTimer = window.setTimeout(connect, 1000);
-      };
-      ws.onmessage = (ev) => {
-        if (ev.data instanceof ArrayBuffer) {
-          const decoded = decodeVis1Packet(ev.data);
-          if (decoded) setPacket(decoded);
-        }
-      };
-    }
-
-    connect();
-    return () => {
-      closed = true;
-      window.clearTimeout(retryTimer);
-      ws?.close();
+  // Update SPA document title on view switch (WCAG 2.4.2)
+  useEffect(() => {
+    const labels: Record<ActivePage, string> = {
+      overview: 'Overview',
+      camera: selectedCamera ? `Camera ${selectedCamera.name}` : 'Camera Tuning',
+      field: 'Field & Fusion',
+      recordings: 'Recordings',
     };
-  }, []);
+    document.title = `${labels[activePage]} | FRC Vision Console`;
+  }, [activePage, selectedCamera?.name]);
 
-  const handleUpdateConfig = useCallback(
-    async (patch: Record<string, unknown>) => {
-      const res = await fetch('/api/cameras/0/config', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify(patch),
-      });
-      if (res.ok) {
-        setStatus((await res.json()) as StatusPayload);
-        setAnnouncement('Updated vision pipeline settings.');
-      }
-    },
-    [],
-  );
-
-  const handleUpdateNt4 = useCallback(
-    async (patch: Record<string, unknown>) => {
-      const res = await fetch('/api/nt4', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify(patch),
-      });
-      if (res.ok) {
-        setStatus((await res.json()) as StatusPayload);
-        setAnnouncement('Updated NetworkTables 4.1 configuration.');
-      }
-    },
-    [],
-  );
-
-  const handleCaptureSnapshot = useCallback(async () => {
-    const res = await fetch('/api/cameras/0/snapshot', {method: 'POST'});
-    if (res.ok) {
+  const handleSelectPage = useCallback((page: ActivePage) => {
+    setActivePage(page);
+    if (page === 'recordings') {
       setRecVersion((v) => v + 1);
-      setAnnouncement('Saved frame snapshot and v2 JSON sidecar.');
     }
   }, []);
 
-  const toggleOverlay = useCallback((key: keyof OverlayOptions) => {
+  const handleOpenCamera = useCallback(
+    (stableKey: string) => {
+      setSelectedTagId(null);
+      store.setStreamSelection(stableKey, 'detail');
+      setActivePage('camera');
+    },
+    [store],
+  );
+
+  const handleSwitchCamera = useCallback(
+    (stableKey: string) => {
+      setSelectedTagId(null);
+      store.setStreamSelection(
+        stableKey,
+        activePage === 'camera' ? 'detail' : 'overview',
+      );
+    },
+    [store, activePage],
+  );
+
+  const handleSwitchTransport = useCallback(
+    (mode: TransportMode) => {
+      store.setTransportMode(mode);
+      setAnnouncement(
+        mode === 'replay'
+          ? 'Switched to Recorded Replay offline simulation mode.'
+          : 'Switched to Live Mac mini server mode.',
+      );
+    },
+    [store],
+  );
+
+  const handleToggleOverlay = useCallback((key: keyof OverlayOptions) => {
     setOverlays((prev) => ({...prev, [key]: !prev[key]}));
   }, []);
 
-  const tel = packet?.telemetry;
-  const res = packet?.result;
-  const ntConnected = packet?.nt4_connected ?? status?.nt4.connected ?? false;
-  const ntFrames = packet?.nt4_frames ?? status?.nt4.frames_published ?? 0;
+  const handleToggleMatchLock = useCallback(
+    async (locked: boolean) => {
+      const next = await store.setMatchLock(locked);
+      if (next) {
+        setAnnouncement(
+          locked
+            ? 'Match Lock enabled. All configuration edits are locked.'
+            : 'Match Lock unlocked. Editing is enabled.',
+        );
+      }
+    },
+    [store],
+  );
+
+  const handleSaveConfig = useCallback(async () => {
+    setSaving(true);
+    try {
+      const next = await store.saveConfig();
+      if (next) {
+        setAnnouncement('Saved vision configuration to Mac mini.');
+      }
+    } finally {
+      setSaving(false);
+    }
+  }, [store]);
+
+  const handleExportConfig = useCallback(async () => {
+    const cfg = await store.exportConfig();
+    if (!cfg) return;
+    const blob = new Blob([JSON.stringify(cfg, null, 2)], {
+      type: 'application/json',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `frc-vision-config-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setAnnouncement('Exported configuration JSON file.');
+  }, [store]);
+
+  const handleImportConfig = useCallback(
+    async (cfgObj: unknown) => {
+      const res = await store.importConfig(cfgObj as Record<string, unknown>);
+      if (!res) {
+        throw new Error(store.getUiState().lastError || 'Import failed');
+      }
+      setAnnouncement('Imported vision configuration JSON.');
+    },
+    [store],
+  );
+
+  const handleTriggerFault = useCallback(
+    async (scenario: FaultScenarioId) => {
+      const targetKey = selectedCamera?.stable_key;
+      const res = await store.triggerFaultScenario(scenario, targetKey);
+      if (res) {
+        setAnnouncement(
+          scenario === 'none'
+            ? 'Cleared fault scenario; returned to normal operation.'
+            : `Activated fault scenario: ${scenario}.`,
+        );
+      }
+    },
+    [store, selectedCamera?.stable_key],
+  );
+
+  const handleUpdateCameraConfig = useCallback(
+    async (stableKey: string, patch: CameraConfigPatch) => {
+      const res = await store.updateCameraConfig(stableKey, patch);
+      if (res) {
+        setAnnouncement('Updated camera configuration.');
+      }
+    },
+    [store],
+  );
+
+  const handleIdentifyCamera = useCallback(
+    async (stableKey: string) => {
+      const res = await store.identifyCamera(stableKey);
+      if (res) {
+        setAnnouncement('Triggered 5-second camera identify pulse.');
+      }
+    },
+    [store],
+  );
+
+  const handleRescanCameras = useCallback(async () => {
+    const res = await store.rescanCameras();
+    if (res) {
+      setAnnouncement(`Rescanned USB cameras (${res.cameras.length} total).`);
+    }
+  }, [store]);
+
+  const handleDeleteCamera = useCallback(
+    async (stableKey: string) => {
+      const res = await store.deleteCamera(stableKey);
+      if (res) {
+        setAnnouncement('Removed offline saved camera.');
+      }
+    },
+    [store],
+  );
+
+  const handleCopyCameraSettings = useCallback(
+    async (req: CopyFromCameraRequest) => {
+      if (!selectedCamera) return;
+      const res = await store.copyCameraSettings(selectedCamera.stable_key, req);
+      if (res) {
+        setAnnouncement(`Copied settings into ${selectedCamera.name}.`);
+      }
+    },
+    [store, selectedCamera],
+  );
+
+  const handleCaptureSnapshot = useCallback(
+    async (stableKey: string) => {
+      const res = await store.captureSnapshot(stableKey);
+      if (res) {
+        setRecVersion((v) => v + 1);
+        setAnnouncement('Captured frame snapshot.');
+      }
+    },
+    [store],
+  );
+
+  const handleDeleteRecording = useCallback(
+    async (filename: string) => {
+      const ok = await store.deleteRecording(filename);
+      if (ok) {
+        setRecVersion((v) => v + 1);
+        setAnnouncement(`Deleted recording ${filename}.`);
+      }
+      return ok;
+    },
+    [store],
+  );
+
+  const handleUpdateNt4 = useCallback(
+    async (patch: Nt4ConfigPatch) => {
+      const res = await store.updateNt4(patch);
+      if (res) {
+        setAnnouncement('Updated NetworkTables 4.1 settings.');
+      }
+    },
+    [store],
+  );
+
+  const handleUpdateFusion = useCallback(
+    async (patch: FusionConfigPatch) => {
+      const res = await store.updateFusion(patch);
+      if (res) {
+        setAnnouncement('Updated multi-camera disagreement thresholds.');
+      }
+    },
+    [store],
+  );
+
+  const handleSetFieldLayout = useCallback(
+    async (req: FieldLayoutRequest) => {
+      const res = await store.setFieldLayout(req);
+      if (res) {
+        setAnnouncement(`Loaded field layout: ${res.field.name}.`);
+      }
+    },
+    [store],
+  );
+
+  const listRecordings = useCallback(async () => {
+    const list = await store.listRecordings();
+    return list ?? [];
+  }, [store]);
+
+  const isLocked = ui.isMatchLocked;
 
   return (
     <div className="app-shell">
-      <a className="skip-link" href="#main-content">
+      <a className="skip-link visually-hidden" href="#main-content">
         Skip to main content
       </a>
 
-      <header className="topbar">
-        <div className="brand">
-          <span className="brand-dot" aria-hidden="true" />
-          <h1>Vision Console</h1>
-          <span className="meta-pill">
-            {status?.gpu_available ? 'Apple Metal GPU' : 'CPU Backend'}
-          </span>
-        </div>
+      <TrustSafetyHeader
+        snapshot={snapshot}
+        connectionState={ui.connectionState}
+        transportMode={ui.transportMode}
+        activePage={activePage}
+        selectedCameraName={selectedCamera?.name ?? null}
+        lastError={ui.lastError}
+        saving={saving}
+        onSelectPage={handleSelectPage}
+        onSwitchTransport={handleSwitchTransport}
+        onToggleMatchLock={handleToggleMatchLock}
+        onSaveConfig={handleSaveConfig}
+        onExportConfig={handleExportConfig}
+        onOpenImport={() => setImportDialogOpen(true)}
+        onTriggerFault={handleTriggerFault}
+        onDismissError={() => store.clearError()}
+      />
 
-        <nav className="view-nav" aria-label="Primary">
-          <button
-            type="button"
-            className={tab === 'live' ? 'nav-btn nav-btn-active' : 'nav-btn'}
-            aria-current={tab === 'live' ? 'page' : undefined}
-            onClick={() => setTab('live')}
-          >
-            Live Detections
-          </button>
-          <button
-            type="button"
-            className={tab === 'recordings' ? 'nav-btn nav-btn-active' : 'nav-btn'}
-            aria-current={tab === 'recordings' ? 'page' : undefined}
-            onClick={() => {
-              setTab('recordings');
-              setRecVersion((v) => v + 1);
+      <main id="main-content" tabIndex={-1} className="app-main">
+        {!snapshot ? (
+          <section className="empty-state" aria-live="polite">
+            <h2 className="panel-heading">Connecting to Vision Engine…</h2>
+            <p>
+              Waiting for telemetry from the Mac mini vision server. You can also test the full multi-camera dashboard standalone without a robot.
+            </p>
+            <div className="row-wrap">
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => handleSwitchTransport('replay')}
+              >
+                Launch Recorded Replay Mode
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => void store.refreshState()}
+              >
+                Retry Live Server
+              </button>
+            </div>
+          </section>
+        ) : activePage === 'overview' ? (
+          <OverviewGrid
+            snapshot={snapshot}
+            store={store}
+            disabled={isLocked}
+            onSelectCamera={handleOpenCamera}
+            onUpdateCameraConfig={handleUpdateCameraConfig}
+            onIdentifyCamera={handleIdentifyCamera}
+            onRescanCameras={handleRescanCameras}
+            onRequestDeleteCamera={(cam) => setDeleteTargetCamera(cam)}
+          />
+        ) : activePage === 'camera' ? (
+          <CameraTuningView
+            snapshot={snapshot}
+            camera={selectedCamera}
+            store={store}
+            disabled={isLocked}
+            saving={saving}
+            overlays={overlays}
+            selectedTagId={selectedTagId}
+            onSelectCamera={handleSwitchCamera}
+            onSelectTag={setSelectedTagId}
+            onToggleOverlay={handleToggleOverlay}
+            onUpdateConfig={handleUpdateCameraConfig}
+            onSaveConfig={handleSaveConfig}
+            onIdentify={handleIdentifyCamera}
+            onCaptureSnapshot={handleCaptureSnapshot}
+            onOpenCopyDialog={() => setCopyDialogOpen(true)}
+            onCalibrateStart={async (k: string, opts?: CalibrationStartRequest) => {
+              await store.calibrateStart(k, opts);
             }}
-          >
-            Recordings ({packet?.recording_count ?? status?.recording.frames_written ?? 0})
-          </button>
-        </nav>
+            onCalibrateCapture={async (k) => {
+              await store.calibrateCapture(k);
+            }}
+            onCalibrateSolve={async (k) => {
+              await store.calibrateSolve(k);
+            }}
+            onCalibrateCancel={async (k) => {
+              await store.calibrateCancel(k);
+            }}
+          />
+        ) : activePage === 'field' ? (
+          <FieldFusionView
+            snapshot={snapshot}
+            store={store}
+            disabled={isLocked}
+            saving={saving}
+            selectedCameraKey={selectedCamera?.stable_key ?? null}
+            selectedTagId={selectedTagId}
+            onSelectCamera={handleOpenCamera}
+            onSaveConfig={handleSaveConfig}
+            onUpdateNt4={handleUpdateNt4}
+            onUpdateFusion={handleUpdateFusion}
+            onSetFieldLayout={handleSetFieldLayout}
+          />
+        ) : (
+          <RecordingsView
+            refreshTrigger={recVersion}
+            recordingSummary={snapshot.recording}
+            disabled={isLocked}
+            listRecordings={listRecordings}
+            onDeleteRecording={handleDeleteRecording}
+            getDownloadUrl={(f) => store.recordingDownloadUrl(f)}
+          />
+        )}
+      </main>
 
-        <div className="hud-badges" aria-label="Runtime status">
-          <span className={wsConnected ? 'status-chip status-ok' : 'status-chip status-bad'}>
-            {wsConnected ? 'Stream Live' : 'Disconnected'}
-          </span>
-          <span className={ntConnected ? 'status-chip status-ok' : 'status-chip status-muted'}>
-            NT4 {ntConnected ? 'Linked' : 'Idle'}
-          </span>
-        </div>
-      </header>
-
-      <div className="kpi-strip" aria-label="Live performance metrics">
-        <div className="kpi-card">
-          <span className="kpi-label">Throughput</span>
-          <strong className="kpi-value">
-            {tel ? `${tel.fps.toFixed(1)} FPS` : '—'}
-          </strong>
-        </div>
-        <div className="kpi-card">
-          <span className="kpi-label">GPU Detect</span>
-          <strong className="kpi-value">
-            {res && res.gpu_us > 0 ? `${(res.gpu_us / 1000).toFixed(2)} ms` : 'CPU'}
-          </strong>
-        </div>
-        <div className="kpi-card">
-          <span className="kpi-label">Pipeline Total</span>
-          <strong className="kpi-value">
-            {res ? `${(res.process_us / 1000).toFixed(2)} ms` : '—'}
-          </strong>
-        </div>
-        <div className="kpi-card">
-          <span className="kpi-label">Valid Tags</span>
-          <strong className="kpi-value">
-            {tel ? `${tel.visible_tag_count}` : '—'}
-          </strong>
-        </div>
-        <div className="kpi-card">
-          <span className="kpi-label">Objects</span>
-          <strong className="kpi-value">{res ? res.objects.length : '—'}</strong>
-        </div>
-        <div className="kpi-card">
-          <span className="kpi-label">Dropped</span>
-          <strong className="kpi-value">{tel ? tel.frames_dropped : '—'}</strong>
-        </div>
-      </div>
-
-      <div className="workspace-grid">
-        <main id="main-content" tabIndex={-1} className="main-area">
-          {tab === 'live' ? (
-            <>
-              <div className="visual-split">
-                <CameraViewport
-                  packet={packet}
-                  overlays={overlays}
-                  selectedTagId={selectedTagId}
-                  onSelectTag={setSelectedTagId}
-                  onToggleOverlay={toggleOverlay}
-                  onCaptureSnapshot={() => void handleCaptureSnapshot()}
-                />
-                <FieldMap
-                  field={status?.field ?? null}
-                  pose={res?.pose ?? null}
-                  truth={packet?.truth}
-                  tags={res?.tags ?? []}
-                  selectedTagId={selectedTagId}
-                />
-              </div>
-              <DetectionsTable
-                tags={res?.tags ?? []}
-                objects={res?.objects ?? []}
-                selectedTagId={selectedTagId}
-                onSelectTag={setSelectedTagId}
-              />
-            </>
-          ) : (
-            <RecordingsView refreshTrigger={recVersion} />
-          )}
-        </main>
-
-        <ControlsSidebar
-          status={status}
-          nt4Connected={ntConnected}
-          nt4Frames={ntFrames}
-          onUpdateConfig={handleUpdateConfig}
-          onUpdateNt4={handleUpdateNt4}
+      {selectedCamera && snapshot && (
+        <CopySettingsDialog
+          open={copyDialogOpen}
+          targetCamera={selectedCamera}
+          allCameras={snapshot.cameras}
+          disabled={isLocked}
+          onClose={() => setCopyDialogOpen(false)}
+          onConfirm={handleCopyCameraSettings}
         />
-      </div>
+      )}
+
+      <ImportConfigDialog
+        open={importDialogOpen}
+        disabled={isLocked}
+        onClose={() => setImportDialogOpen(false)}
+        onImport={handleImportConfig}
+      />
+
+      <DeleteCameraDialog
+        camera={deleteTargetCamera}
+        disabled={isLocked}
+        onClose={() => setDeleteTargetCamera(null)}
+        onConfirm={handleDeleteCamera}
+      />
 
       <div role="status" aria-live="polite" className="visually-hidden">
         {announcement}

@@ -1,21 +1,104 @@
 #include "core/capture/camera_factory.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <thread>
 
 namespace vision {
 namespace {
-constexpr double kTwoPi = 6.28318530717958647692;
+
+constexpr double kPi = 3.1415926535897932384626433832795;
+constexpr double kTwoPi = 2.0 * kPi;
+
+CameraExtrinsics CombineExtrinsics(const CameraExtrinsics& base,
+                                   const CameraExtrinsics& delta) {
+  return CameraExtrinsics{
+      base.x_m + delta.x_m,
+      base.y_m + delta.y_m,
+      base.z_m + delta.z_m,
+      base.roll_rad + delta.roll_rad,
+      base.pitch_rad + delta.pitch_rad,
+      base.yaw_rad + delta.yaw_rad,
+  };
 }
+
+// Builds a single-tag FieldLayout positioned at a steep oblique angle and
+// medium-far range in front of the camera so IPPE exhibits genuine high
+// pose ambiguity while remaining reliably decodable.
+FieldLayout MakeSteepAngleTagLayout(const FieldLayout& base_layout,
+                                    const gpu_apriltags::SE3& T_field_robot,
+                                    const CameraExtrinsics& extrinsics) {
+  FieldLayout steep;
+  steep.name = "Steep Ambiguity Scene";
+  steep.length_m = base_layout.length_m;
+  steep.width_m = base_layout.width_m;
+  steep.default_tag_size_m = base_layout.default_tag_size_m;
+
+  const int32_t tag_id =
+      base_layout.tags.empty() ? 1 : base_layout.tags.front().id;
+  const double tag_size = base_layout.tags.empty()
+                              ? base_layout.default_tag_size_m
+                              : base_layout.tags.front().tag_size_m;
+
+  // Place tag 4.6 m along camera optical +Z, tilted 58 deg around tag Y so it
+  // appears at a steep oblique angle with high IPPE dual-mode ambiguity.
+  const auto T_field_cam = T_field_robot.compose(extrinsics.ToRobotFromCamera());
+  const double tilt_rad = 58.0 * kPi / 180.0;
+  const double c = std::cos(tilt_rad);
+  const double s = std::sin(tilt_rad);
+  gpu_apriltags::SE3 T_cam_at;
+  T_cam_at.R = {
+      c,   0.0, s,
+      0.0, 1.0, 0.0,
+      -s,  0.0, c,
+  };
+  T_cam_at.t = {0.0, 0.0, 4.6};
+
+  const gpu_apriltags::SE3 T_field_at = T_field_cam.compose(T_cam_at);
+  const auto R_at_wpi =
+      gpu_apriltags::mat3_transpose(WpilibTagFromAprilTagFrame());
+  gpu_apriltags::SE3 T_field_wpi;
+  T_field_wpi.R = gpu_apriltags::mat3_mul(T_field_at.R, R_at_wpi);
+  T_field_wpi.t = T_field_at.t;
+
+  FieldTag ft;
+  ft.id = tag_id;
+  ft.tag_size_m = tag_size;
+  ft.wpi_pose = Pose3d::FromSE3(T_field_wpi);
+  ft.T_field_tag_at = T_field_at;
+  steep.tags.push_back(ft);
+  steep.solver_layout.add_tag(tag_id, T_field_at, tag_size);
+  return steep;
+}
+
+FieldLayout ShiftTagIds(const FieldLayout& base, int32_t offset) {
+  FieldLayout shifted;
+  shifted.name = base.name + " (shifted IDs)";
+  shifted.length_m = base.length_m;
+  shifted.width_m = base.width_m;
+  shifted.default_tag_size_m = base.default_tag_size_m;
+  for (const auto& t : base.tags) {
+    FieldTag ft = t;
+    // Keep ID within valid tag36h11 range [0, 586].
+    ft.id = (t.id + offset) % 580;
+    if (ft.id < 0) ft.id += 580;
+    shifted.tags.push_back(ft);
+    shifted.solver_layout.add_tag(ft.id, ft.T_field_tag_at, ft.tag_size_m);
+  }
+  return shifted;
+}
+
+}  // namespace
 
 SyntheticCameraSource::SyntheticCameraSource(Options options)
     : options_(std::move(options)),
-      mode_{options_.source.width, options_.source.height, options_.source.fps,
-            PixelFormat::kGray8},
+      requested_mode_{options_.source.width, options_.source.height,
+                      options_.source.fps, PixelFormat::kGray8},
+      negotiated_mode_{requested_mode_},
       controls_(options_.source.controls) {
-  options_.camera_model.width = static_cast<int>(mode_.width);
-  options_.camera_model.height = static_cast<int>(mode_.height);
+  options_.camera_model.width = static_cast<int>(requested_mode_.width);
+  options_.camera_model.height = static_cast<int>(requested_mode_.height);
 }
 
 SyntheticCameraSource::~SyntheticCameraSource() { Stop(); }
@@ -24,21 +107,52 @@ std::vector<CameraMode> SyntheticCameraSource::SupportedModes() const {
   return {
       {640, 480, 60.0, PixelFormat::kGray8},
       {1280, 720, 60.0, PixelFormat::kGray8},
+      {1280, 720, 30.0, PixelFormat::kGray8},
       {1280, 800, 60.0, PixelFormat::kGray8},
       {1920, 1080, 30.0, PixelFormat::kGray8},
   };
 }
 
 CameraMode SyntheticCameraSource::CurrentMode() const {
+  return NegotiatedMode();
+}
+
+CameraMode SyntheticCameraSource::RequestedMode() const {
   std::lock_guard lock(mutex_);
-  return mode_;
+  return requested_mode_;
+}
+
+CameraMode SyntheticCameraSource::NegotiatedMode() const {
+  std::lock_guard lock(mutex_);
+  if (fault_.forced_negotiated_mode.has_value()) {
+    return *fault_.forced_negotiated_mode;
+  }
+  CameraMode neg = negotiated_mode_;
+  if (fault_.fps_multiplier > 0.0 &&
+      std::abs(fault_.fps_multiplier - 1.0) > 1e-3) {
+    neg.fps = std::max(1.0, requested_mode_.fps * fault_.fps_multiplier);
+  }
+  return neg;
 }
 
 bool SyntheticCameraSource::SetMode(const CameraMode& mode) {
   std::lock_guard lock(mutex_);
-  mode_ = mode;
+  const double sx = (requested_mode_.width > 0)
+                        ? (static_cast<double>(mode.width) /
+                           static_cast<double>(requested_mode_.width))
+                        : 1.0;
+  const double sy = (requested_mode_.height > 0)
+                        ? (static_cast<double>(mode.height) /
+                           static_cast<double>(requested_mode_.height))
+                        : 1.0;
+  requested_mode_ = mode;
+  negotiated_mode_ = mode;
   options_.camera_model.width = static_cast<int>(mode.width);
   options_.camera_model.height = static_cast<int>(mode.height);
+  options_.camera_model.fx *= sx;
+  options_.camera_model.fy *= sy;
+  options_.camera_model.cx *= sx;
+  options_.camera_model.cy *= sy;
   return true;
 }
 
@@ -53,6 +167,51 @@ bool SyntheticCameraSource::SetControls(const CameraControls& controls) {
   return true;
 }
 
+ControlCapabilities SyntheticCameraSource::GetControlCapabilities() const {
+  std::lock_guard lock(mutex_);
+  ControlCapabilities caps;
+  caps.manual_exposure_supported = fault_.manual_exposure_supported;
+  caps.manual_gain_supported = fault_.manual_gain_supported;
+  if (!caps.manual_exposure_supported) {
+    caps.notes =
+        "Manual exposure is not supported by this capture backend (simulated "
+        "macOS AVFoundation UVC limitation).";
+  }
+  return caps;
+}
+
+ControlReadback SyntheticCameraSource::GetActualControls() const {
+  std::lock_guard lock(mutex_);
+  ControlReadback rb;
+  rb.requested = controls_;
+  rb.actual = controls_;
+  const bool exp_ignored =
+      !controls_.auto_exposure &&
+      (fault_.ignore_manual_exposure || !fault_.manual_exposure_supported);
+  const bool gain_ignored =
+      !controls_.auto_gain && !fault_.manual_gain_supported;
+
+  if (exp_ignored) {
+    rb.actual.auto_exposure = true;
+    rb.actual.exposure_ms = fault_.forced_actual_exposure_ms;
+    rb.exposure_mismatch = true;
+    rb.warning = fault_.manual_exposure_supported
+                     ? "Camera silently ignored requested manual exposure; "
+                       "actual exposure differs from requested."
+                     : "Manual exposure unsupported by OS camera driver; "
+                       "camera remains in auto-exposure.";
+  }
+  if (gain_ignored) {
+    rb.actual.auto_gain = true;
+    rb.actual.gain = 0.0;
+    rb.gain_mismatch = true;
+    if (rb.warning.empty()) {
+      rb.warning = "Manual gain unsupported by OS camera driver.";
+    }
+  }
+  return rb;
+}
+
 void SyntheticCameraSource::SetFrameCallback(FrameCallback callback) {
   std::lock_guard lock(mutex_);
   frame_cb_ = std::move(callback);
@@ -65,12 +224,25 @@ void SyntheticCameraSource::SetConnectionCallback(ConnectionCallback callback) {
 
 bool SyntheticCameraSource::Start() {
   if (running_.exchange(true)) return true;
-  ConnectionCallback cb;
+  CameraFault current_fault = CameraFault::kNone;
+  std::string msg;
   {
     std::lock_guard lock(mutex_);
-    cb = conn_cb_;
+    current_fault = fault_.os_fault;
+    msg = fault_.fault_message.empty()
+              ? std::string(CameraFaultDescription(current_fault))
+              : fault_.fault_message;
   }
-  if (cb) cb(ConnectionState::kConnected, "synthetic source started");
+  if (current_fault == CameraFault::kNone) {
+    connected_.store(true, std::memory_order_release);
+    NotifyConn(ConnectionState::kConnected, "synthetic source started");
+  } else {
+    connected_.store(false, std::memory_order_release);
+    NotifyConn(current_fault == CameraFault::kBusDropped
+                   ? ConnectionState::kDisconnected
+                   : ConnectionState::kError,
+               msg);
+  }
   thread_ = std::thread([this]() { RunLoop(); });
   return true;
 }
@@ -78,19 +250,41 @@ bool SyntheticCameraSource::Start() {
 void SyntheticCameraSource::Stop() {
   if (!running_.exchange(false)) return;
   if (thread_.joinable()) thread_.join();
-  ConnectionCallback cb;
-  {
-    std::lock_guard lock(mutex_);
-    cb = conn_cb_;
-  }
-  if (cb) cb(ConnectionState::kDisconnected, "synthetic source stopped");
+  connected_.store(false, std::memory_order_release);
+  NotifyConn(ConnectionState::kDisconnected, "synthetic source stopped");
 }
 
 bool SyntheticCameraSource::IsRunning() const {
   return running_.load(std::memory_order_acquire);
 }
 
-bool SyntheticCameraSource::IsConnected() const { return IsRunning(); }
+bool SyntheticCameraSource::IsConnected() const {
+  return running_.load(std::memory_order_acquire) &&
+         connected_.load(std::memory_order_acquire);
+}
+
+CameraFault SyntheticCameraSource::fault() const {
+  std::lock_guard lock(mutex_);
+  return fault_.os_fault;
+}
+
+std::string SyntheticCameraSource::fault_message() const {
+  std::lock_guard lock(mutex_);
+  if (fault_.os_fault == CameraFault::kNone) return "";
+  if (!fault_.fault_message.empty()) return fault_.fault_message;
+  return std::string(CameraFaultDescription(fault_.os_fault));
+}
+
+ClockDomain SyntheticCameraSource::clock_domain() const {
+  std::lock_guard lock(mutex_);
+  return fault_.clock_domain;
+}
+
+bool SyntheticCameraSource::shared_clock() const {
+  std::lock_guard lock(mutex_);
+  return fault_.clock_domain == ClockDomain::kHostMonotonic &&
+         fault_.timestamp_offset_ns == 0;
+}
 
 Pose2d SyntheticCameraSource::LatestGroundTruthPose() const {
   std::lock_guard lock(mutex_);
@@ -108,12 +302,78 @@ void SyntheticCameraSource::UpdateFieldLayout(const FieldLayout& layout) {
   options_.layout = layout;
 }
 
+void SyntheticCameraSource::UpdateExtrinsics(
+    const CameraExtrinsics& extrinsics) {
+  std::lock_guard lock(mutex_);
+  options_.extrinsics = extrinsics;
+}
+
+CameraExtrinsics SyntheticCameraSource::GetExtrinsics() const {
+  std::lock_guard lock(mutex_);
+  return options_.extrinsics;
+}
+
+void SyntheticCameraSource::SetTrajectoryEpochNs(int64_t epoch_ns) {
+  std::lock_guard lock(mutex_);
+  options_.trajectory_epoch_ns = epoch_ns;
+}
+
+void SyntheticCameraSource::SetFaultInjection(
+    const SyntheticFaultInjection& fault) {
+  bool notify = false;
+  ConnectionState next_state = ConnectionState::kConnected;
+  std::string next_msg;
+  {
+    std::lock_guard lock(mutex_);
+    const bool was_faulted = (fault_.os_fault != CameraFault::kNone);
+    fault_ = fault;
+    const bool now_faulted = (fault_.os_fault != CameraFault::kNone);
+    if (running_.load(std::memory_order_acquire)) {
+      if (now_faulted) {
+        connected_.store(false, std::memory_order_release);
+        notify = true;
+        next_state = (fault_.os_fault == CameraFault::kBusDropped)
+                         ? ConnectionState::kDisconnected
+                         : ConnectionState::kError;
+        next_msg = fault_.fault_message.empty()
+                       ? std::string(CameraFaultDescription(fault_.os_fault))
+                       : fault_.fault_message;
+      } else if (was_faulted) {
+        connected_.store(true, std::memory_order_release);
+        notify = true;
+        next_state = ConnectionState::kConnected;
+        next_msg = "synthetic fault cleared";
+      }
+    }
+  }
+  if (notify) NotifyConn(next_state, next_msg);
+}
+
+SyntheticFaultInjection SyntheticCameraSource::GetFaultInjection() const {
+  std::lock_guard lock(mutex_);
+  return fault_;
+}
+
+void SyntheticCameraSource::ClearFaultInjection() {
+  SetFaultInjection(SyntheticFaultInjection{});
+}
+
+void SyntheticCameraSource::NotifyConn(ConnectionState st,
+                                       const std::string& msg) {
+  ConnectionCallback cb;
+  {
+    std::lock_guard lock(mutex_);
+    cb = conn_cb_;
+  }
+  if (cb) cb(st, msg);
+}
+
 void SyntheticCameraSource::RunLoop() {
   if (options_.source.on_thread_start) {
     options_.source.on_thread_start("vision_synthetic_capture");
   }
   uint64_t seq = 0;
-  const int64_t t0_ns = steady_now_ns();
+  const int64_t fallback_t0_ns = steady_now_ns();
   std::vector<uint8_t> pixels;
 
   while (running_.load(std::memory_order_acquire)) {
@@ -124,21 +384,63 @@ void SyntheticCameraSource::RunLoop() {
     FieldLayout layout;
     FrameCallback cb;
     SyntheticRenderOptions render_opts;
+    SyntheticFaultInjection fault;
+    int64_t epoch_ns = fallback_t0_ns;
     {
       std::lock_guard lock(mutex_);
-      fps = std::clamp(mode_.fps, 1.0, 120.0);
+      fault = fault_;
+      const double base_fps =
+          fault.forced_negotiated_mode.has_value()
+              ? fault.forced_negotiated_mode->fps
+              : requested_mode_.fps;
+      const double mult = (fault.fps_multiplier > 0.0) ? fault.fps_multiplier : 1.0;
+      fps = std::clamp(base_fps * mult, 1.0, 120.0);
       cam = options_.camera_model;
-      ext = options_.extrinsics;
+      if (fault.forced_negotiated_mode.has_value() &&
+          (static_cast<int>(fault.forced_negotiated_mode->width) != cam.width ||
+           static_cast<int>(fault.forced_negotiated_mode->height) != cam.height)) {
+        const double sx =
+            static_cast<double>(fault.forced_negotiated_mode->width) /
+            std::max(1, cam.width);
+        const double sy =
+            static_cast<double>(fault.forced_negotiated_mode->height) /
+            std::max(1, cam.height);
+        cam.width = static_cast<int>(fault.forced_negotiated_mode->width);
+        cam.height = static_cast<int>(fault.forced_negotiated_mode->height);
+        cam.fx *= sx;
+        cam.fy *= sy;
+        cam.cx *= sx;
+        cam.cy *= sy;
+      }
+      ext = fault.render_extrinsics_override.has_value()
+                ? *fault.render_extrinsics_override
+                : options_.extrinsics;
+      if (fault.inject_extrinsics_offset) {
+        ext = CombineExtrinsics(ext, fault.extrinsics_offset);
+      }
       layout = options_.layout;
       cb = frame_cb_;
       render_opts = options_.render;
       render_opts.rng_seed = options_.render.rng_seed + seq;
+      if (options_.trajectory_epoch_ns > 0) {
+        epoch_ns = options_.trajectory_epoch_ns;
+      }
     }
 
-    const double elapsed_s = static_cast<double>(frame_start - t0_ns) * 1e-9;
-    const double phase = kTwoPi * elapsed_s / std::max(1.0, options_.cycle_period_s);
-    const double rx = options_.center_x_m + options_.orbit_radius_x_m * std::sin(phase);
-    const double ry = options_.center_y_m + options_.orbit_radius_y_m * std::sin(2.0 * phase) * 0.5;
+    const bool suppress_output =
+        fault.freeze_frames || fault.os_fault != CameraFault::kNone;
+    if (suppress_output) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      continue;
+    }
+
+    const double elapsed_s = static_cast<double>(frame_start - epoch_ns) * 1e-9;
+    const double phase =
+        kTwoPi * elapsed_s / std::max(1.0, options_.cycle_period_s);
+    const double rx =
+        options_.center_x_m + options_.orbit_radius_x_m * std::sin(phase);
+    const double ry = options_.center_y_m +
+                      options_.orbit_radius_y_m * std::sin(2.0 * phase) * 0.5;
     const double ryaw = options_.yaw_sweep_rad * std::cos(phase);
 
     {
@@ -147,18 +449,34 @@ void SyntheticCameraSource::RunLoop() {
     }
 
     const auto T_field_robot = MakeFieldRobotPose(rx, ry, ryaw, 0.0);
-    RenderFieldTagsGray8(layout, cam, ext, T_field_robot, pixels, render_opts);
+
+    FieldLayout render_layout = layout;
+    if (fault.inject_steep_angle_tag) {
+      render_layout = MakeSteepAngleTagLayout(layout, T_field_robot, ext);
+      render_opts.min_facing_cos = 0.05;
+      render_opts.min_tag_edge_px = 10.0;
+      render_opts.noise_sigma = std::max(render_opts.noise_sigma, 2.0);
+    } else if (fault.inject_unknown_tags) {
+      render_layout = ShiftTagIds(layout, fault.unknown_tag_id_offset);
+    }
+
+    RenderFieldTagsGray8(render_layout, cam, ext, T_field_robot, pixels,
+                         render_opts);
 
     if (cb) {
       FrameMetadata meta;
       meta.camera_id = options_.source.camera_id;
       meta.session_id = 1;
       meta.sequence_number = ++seq;
-      meta.capture_time_ns = frame_start;
-      meta.raw_timestamp_ns = frame_start;
-      meta.clock_domain = ClockDomain::kHostMonotonic;
+      const int64_t ts = frame_start + fault.timestamp_offset_ns;
+      meta.capture_time_ns = ts;
+      meta.raw_timestamp_ns = ts;
+      meta.clock_domain = fault.clock_domain;
       meta.timestamp_kind = TimestampKind::kExposure;
-      meta.mapping_quality = TimestampMappingQuality::kExact;
+      meta.mapping_quality = (fault.clock_domain == ClockDomain::kHostMonotonic &&
+                              fault.timestamp_offset_ns == 0)
+                                 ? TimestampMappingQuality::kExact
+                                 : TimestampMappingQuality::kUnsynchronized;
       meta.width = static_cast<uint32_t>(cam.width);
       meta.height = static_cast<uint32_t>(cam.height);
       meta.stride = static_cast<uint32_t>(cam.width);
@@ -169,9 +487,100 @@ void SyntheticCameraSource::RunLoop() {
     const int64_t period_ns = static_cast<int64_t>(1e9 / fps);
     const int64_t elapsed_ns = steady_now_ns() - frame_start;
     if (elapsed_ns < period_ns) {
-      std::this_thread::sleep_for(std::chrono::nanoseconds(period_ns - elapsed_ns));
+      std::this_thread::sleep_for(
+          std::chrono::nanoseconds(period_ns - elapsed_ns));
     }
   }
+}
+
+std::vector<SyntheticCameraSource::Options> MakeDemoRigOptions(
+    const FieldLayout& layout, uint32_t width, uint32_t height, double fps,
+    int camera_count, int64_t trajectory_epoch_ns) {
+  const int count = std::clamp(camera_count, 1, 4);
+  const int64_t epoch =
+      (trajectory_epoch_ns > 0) ? trajectory_epoch_ns : steady_now_ns();
+
+  // Detect 2026 FRC Rebuilt layout vs built-in Demo Arena so all front & rear
+  // cameras have bright multi-tag sightlines on either field!
+  const bool is_2026_field =
+      (layout.FindTag(25) != nullptr && layout.FindTag(31) != nullptr);
+
+  const double cx_field = is_2026_field ? 2.05 : 2.8;
+  const double cy_field = is_2026_field ? 4.10 : 4.0;
+  const double rx_orbit = is_2026_field ? 0.35 : 0.55;
+  const double ry_orbit = is_2026_field ? 0.30 : 0.45;
+  const double yaw_sweep = is_2026_field ? 0.12 : 0.16;
+
+  // Wide-FOV (~86 deg H-FOV) calibrated Brown-Conrady model typical of FRC OV9281.
+  const double fx = 680.0 * (static_cast<double>(width) / 1280.0);
+  const double fy = 680.0 * (static_cast<double>(height) / 720.0);
+  const double cx = 0.5 * static_cast<double>(width);
+  const double cy = 0.5 * static_cast<double>(height);
+
+  struct CamSpec {
+    uint32_t id;
+    const char* name;
+    const char* stable_key;
+    const char* usb_port;
+    CameraExtrinsics extrinsics;
+    double k1;
+    double k2;
+  };
+
+  const double rear_yaw_left = is_2026_field ? 172.0 : 152.0;
+  const double rear_yaw_right = is_2026_field ? -172.0 : -152.0;
+  const double front_pitch = is_2026_field ? -12.0 : -8.0;
+  const double rear_pitch = is_2026_field ? -2.0 : -8.0;
+
+  const std::array<CamSpec, 4> specs = {{
+      {0, "front-left", "usb-macmini-port1", "USB-C Port 1",
+       CameraExtrinsics::FromXyzYprDeg(0.26, 0.22, 0.48, 8.0, front_pitch, 0.0),
+       -0.06, 0.015},
+      {1, "front-right", "usb-macmini-port2", "USB-C Port 2",
+       CameraExtrinsics::FromXyzYprDeg(0.26, -0.22, 0.48, -8.0, front_pitch,
+                                       0.0),
+       -0.055, 0.012},
+      {2, "rear-left", "usb-macmini-port3", "USB-C Port 3",
+       CameraExtrinsics::FromXyzYprDeg(-0.26, 0.20, 0.50, rear_yaw_left,
+                                       rear_pitch, 0.0),
+       -0.065, 0.018},
+      {3, "rear-right", "usb-macmini-port4", "USB-C Port 4",
+       CameraExtrinsics::FromXyzYprDeg(-0.26, -0.20, 0.50, rear_yaw_right,
+                                       rear_pitch, 0.0),
+       -0.058, 0.014},
+  }};
+
+  std::vector<SyntheticCameraSource::Options> rig;
+  rig.reserve(static_cast<size_t>(count));
+  for (int i = 0; i < count; ++i) {
+    const auto& sp = specs[static_cast<size_t>(i)];
+    SyntheticCameraSource::Options opts;
+    opts.source.camera_id = sp.id;
+    opts.source.name = sp.name;
+    opts.source.device_path = std::string("synthetic://") + sp.stable_key;
+    opts.source.stable_key = sp.stable_key;
+    opts.source.usb_port = sp.usb_port;
+    opts.source.width = width;
+    opts.source.height = height;
+    opts.source.fps = fps;
+    opts.source.format = PixelFormat::kGray8;
+    opts.source.controls = CameraControls{4.0, 12.0, false, false};
+
+    opts.camera_model = gpu_apriltags::CameraModel::make_brown_conrady(
+        fx, fy, cx, cy, static_cast<int>(width), static_cast<int>(height),
+        sp.k1, sp.k2, 0.0002, -0.0001);
+    opts.extrinsics = sp.extrinsics;
+    opts.layout = layout;
+    opts.center_x_m = cx_field;
+    opts.center_y_m = cy_field;
+    opts.orbit_radius_x_m = rx_orbit;
+    opts.orbit_radius_y_m = ry_orbit;
+    opts.yaw_sweep_rad = yaw_sweep;
+    opts.cycle_period_s = 12.0;
+    opts.trajectory_epoch_ns = epoch;
+    rig.push_back(std::move(opts));
+  }
+  return rig;
 }
 
 }  // namespace vision

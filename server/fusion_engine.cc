@@ -1,0 +1,331 @@
+#include "server/fusion_engine.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+namespace vision::server {
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+
+double WrapAngleRad(double a) noexcept {
+  while (a > kPi) a -= 2.0 * kPi;
+  while (a < -kPi) a += 2.0 * kPi;
+  return a;
+}
+
+nlohmann::json Pose2dToJson(const Pose2d& p) {
+  return {{"x_m", p.x_m}, {"y_m", p.y_m}, {"yaw_rad", p.yaw_rad}};
+}
+
+nlohmann::json Pose3dToJson(const Pose3d& p) {
+  return {
+      {"x_m", p.x_m}, {"y_m", p.y_m}, {"z_m", p.z_m},
+      {"qw", p.qw},   {"qx", p.qx},   {"qy", p.qy},   {"qz", p.qz},
+  };
+}
+
+}  // namespace
+
+FusionSnapshot ComputeMultiCameraFusion(
+    const std::vector<PerCameraFusionInput>& inputs,
+    const FieldLayout& layout,
+    double threshold_m,
+    double threshold_deg,
+    const gpu_apriltags::ImuPrior* imu_prior,
+    double max_fresh_age_ms) {
+  FusionSnapshot out;
+  out.disagreement_threshold_m = threshold_m;
+  out.disagreement_threshold_deg = threshold_deg;
+
+  struct EligibleCamera {
+    const PerCameraFusionInput* input;
+    size_t per_cam_idx;
+  };
+  std::vector<EligibleCamera> eligible;
+  eligible.reserve(inputs.size());
+
+  for (const auto& in : inputs) {
+    PerCameraPoseSnapshot snap;
+    snap.stable_key = in.stable_key;
+    snap.name = in.name;
+    snap.valid = in.result.pose.valid;
+    snap.pose_2d = in.result.pose.pose_2d;
+    snap.pose_3d = in.result.pose.pose_3d;
+    snap.tag_count = in.result.pose.tag_count;
+    snap.pose_trust = in.pose_trust;
+    snap.ambiguity_ratio = in.result.pose.ambiguity_ratio;
+    snap.reproj_rms_px = in.result.pose.reproj_rms_px;
+    snap.frame_age_ms = in.frame_age_ms;
+
+    if (!in.enabled) {
+      snap.included_in_fusion = false;
+      snap.exclude_reason = "disabled";
+    } else if (in.fault_active) {
+      snap.included_in_fusion = false;
+      snap.exclude_reason = "camera_fault";
+    } else if (in.frame_age_ms > max_fresh_age_ms || in.capture_time_ns <= 0) {
+      snap.included_in_fusion = false;
+      snap.exclude_reason = "stale_frame";
+    } else if (!in.calibrated_for_resolution ||
+               in.pose_trust == "uncalibrated") {
+      snap.included_in_fusion = false;
+      snap.exclude_reason = "uncalibrated_resolution";
+    } else if (!in.result.pose.valid || in.result.pose.tag_count == 0) {
+      snap.included_in_fusion = false;
+      snap.exclude_reason = "no_valid_pose";
+    } else if (in.pose_trust == "high_ambiguity" &&
+               in.result.pose.ambiguity_ratio > 0.25) {
+      snap.included_in_fusion = false;
+      snap.exclude_reason = "high_ambiguity";
+    } else {
+      snap.included_in_fusion = true;
+      snap.exclude_reason.clear();
+      eligible.push_back(EligibleCamera{&in, out.per_camera_poses.size()});
+    }
+
+    out.per_camera_poses.push_back(std::move(snap));
+  }
+
+  if (eligible.empty()) {
+    return out;
+  }
+
+  // Compute pairwise disagreement across all eligible cameras.
+  for (size_t i = 0; i < eligible.size(); ++i) {
+    const auto& pi = eligible[i].input->result.pose.pose_2d;
+    for (size_t j = i + 1; j < eligible.size(); ++j) {
+      const auto& pj = eligible[j].input->result.pose.pose_2d;
+      const double dist_m = std::hypot(pi.x_m - pj.x_m, pi.y_m - pj.y_m);
+      const double ang_deg =
+          std::abs(WrapAngleRad(pi.yaw_rad - pj.yaw_rad)) * (180.0 / kPi);
+      if (dist_m > out.max_disagreement_m) out.max_disagreement_m = dist_m;
+      if (ang_deg > out.max_disagreement_deg) out.max_disagreement_deg = ang_deg;
+    }
+  }
+  out.disagreement_alert =
+      eligible.size() >= 2 &&
+      (out.max_disagreement_m > threshold_m ||
+       out.max_disagreement_deg > threshold_deg);
+
+  int64_t newest_ts_ns = 0;
+  for (const auto& e : eligible) {
+    out.contributing_cameras.push_back(e.input->name);
+    out.contributing_camera_keys.push_back(e.input->stable_key);
+    newest_ts_ns = std::max(newest_ts_ns, e.input->capture_time_ns);
+  }
+  out.timestamp_ns = newest_ts_ns;
+
+  // Single contributing camera: directly adopt its pose.
+  if (eligible.size() == 1) {
+    const auto& p = eligible[0].input->result.pose;
+    out.valid = true;
+    out.pose_2d = p.pose_2d;
+    out.pose_3d = p.pose_3d;
+    out.x_std_m = p.x_std_m;
+    out.y_std_m = p.y_std_m;
+    out.yaw_std_rad = p.yaw_std_rad;
+    return out;
+  }
+
+  // Multi-camera joint solve using gpu_apriltags::solve_multi_camera when
+  // cameras agree (avoids Huber dropping an entire disagreeing camera while
+  // still producing an optimal joint SE(3) estimate in normal operation).
+  if (!out.disagreement_alert && !layout.solver_layout.empty()) {
+    gpu_apriltags::CameraRig rig;
+    std::vector<gpu_apriltags::TagObservation> all_obs;
+    for (const auto& e : eligible) {
+      const auto& in = *e.input;
+      if (in.camera_model.width <= 0 || in.camera_model.height <= 0) continue;
+      rig.add_camera(static_cast<int32_t>(in.camera_id), in.camera_model,
+                     in.extrinsics.ToRobotFromCamera());
+      for (const auto& t : in.result.tags) {
+        if (!t.valid) continue;
+        const FieldTag* ftag = layout.FindTag(t.tag_id);
+        if (!ftag) continue;
+        gpu_apriltags::TagObservation obs;
+        obs.tag_id = t.tag_id;
+        obs.family_id = 0;
+        obs.tag_size_m = ftag->tag_size_m;
+        obs.corners = t.corners_px;
+        obs.corner_cov = t.corner_cov;
+        obs.has_corner_cov = t.has_corner_cov;
+        obs.default_corner_sigma_px = 0.5;
+        obs.decision_margin = t.decision_margin;
+        obs.hamming = t.hamming;
+        obs.timestamp_s = static_cast<double>(in.capture_time_ns) * 1e-9;
+        obs.camera_id = static_cast<int32_t>(in.camera_id);
+        all_obs.push_back(obs);
+      }
+    }
+
+    if (rig.size() >= 2 && all_obs.size() >= 2) {
+      gpu_apriltags::MultiCameraOptions mopts;
+      mopts.max_lm_iters = 20;
+      mopts.robust_loss = gpu_apriltags::RobustLoss::Huber;
+      mopts.enable_outlier_rejection = true;
+      if (imu_prior != nullptr) {
+        mopts.imu_prior = *imu_prior;
+      } else {
+        // Soft planar floor prior for FRC robots when no IMU heading is present.
+        mopts.imu_prior = gpu_apriltags::ImuPrior::make_planar_floor_heading(
+            0.0, /*sigma_yaw_rad=*/10.0, /*sigma_roll_pitch_rad=*/0.05,
+            /*floor_z_m=*/0.0, /*sigma_z_m=*/0.05);
+      }
+      const auto solved = gpu_apriltags::solve_multi_camera(
+          all_obs, layout.solver_layout, rig, mopts);
+      if (solved.valid) {
+        const auto p3 = Pose3d::FromSE3(solved.pose);
+        const auto p2 = p3.ToPose2d();
+        if (std::isfinite(p2.x_m) && std::isfinite(p2.y_m) &&
+            std::isfinite(p2.yaw_rad)) {
+          out.valid = true;
+          out.pose_3d = p3;
+          out.pose_2d = p2;
+          out.x_std_m = std::max(0.015, std::sqrt(std::max(0.0, solved.cov[0])));
+          out.y_std_m = std::max(0.015, std::sqrt(std::max(0.0, solved.cov[7])));
+          out.yaw_std_rad =
+              std::max(0.01, std::sqrt(std::max(0.0, solved.cov[35])));
+          return out;
+        }
+      }
+    }
+  }
+
+  // Inverse-variance SE(2)/SE(3) weighted fusion fallback (also used when
+  // disagreement_alert is active so the fused pose remains bounded and smooth).
+  double sum_wx = 0.0, sum_wy = 0.0, sum_wz = 0.0, sum_wyaw = 0.0;
+  double acc_x = 0.0, acc_y = 0.0, acc_z = 0.0;
+  double acc_sin = 0.0, acc_cos = 0.0;
+
+  for (const auto& e : eligible) {
+    const auto& p = e.input->result.pose;
+    const double sx = std::max(p.x_std_m, 0.02);
+    const double sy = std::max(p.y_std_m, 0.02);
+    const double syaw = std::max(p.yaw_std_rad, 0.02);
+    // Slightly downweight single-tag relative to multi-tag
+    const double trust_scale = (p.tag_count >= 2) ? 1.0 : 0.35;
+    const double wx = trust_scale / (sx * sx);
+    const double wy = trust_scale / (sy * sy);
+    const double wz = wx;
+    const double wyaw = trust_scale / (syaw * syaw);
+
+    acc_x += wx * p.pose_2d.x_m;
+    acc_y += wy * p.pose_2d.y_m;
+    acc_z += wz * p.pose_3d.z_m;
+    acc_sin += wyaw * std::sin(p.pose_2d.yaw_rad);
+    acc_cos += wyaw * std::cos(p.pose_2d.yaw_rad);
+
+    sum_wx += wx;
+    sum_wy += wy;
+    sum_wz += wz;
+    sum_wyaw += wyaw;
+  }
+
+  if (sum_wx > 0.0 && sum_wy > 0.0 && sum_wyaw > 0.0) {
+    const double x = acc_x / sum_wx;
+    const double y = acc_y / sum_wy;
+    const double z = acc_z / sum_wz;
+    const double yaw = std::atan2(acc_sin, acc_cos);
+    out.valid = true;
+    out.pose_2d = Pose2d{x, y, yaw};
+    out.pose_3d = Pose3d::FromSE3(MakeFieldRobotPose(x, y, yaw, z));
+    out.x_std_m = std::max(0.015, std::sqrt(1.0 / sum_wx));
+    out.y_std_m = std::max(0.015, std::sqrt(1.0 / sum_wy));
+    out.yaw_std_rad = std::max(0.01, std::sqrt(1.0 / sum_wyaw));
+  }
+  return out;
+}
+
+ClockSyncSnapshot ComputeClockSync(
+    const std::vector<PerCameraFusionInput>& inputs,
+    bool shared_clock,
+    const std::string& clock_domain,
+    double max_fresh_age_ms) {
+  ClockSyncSnapshot snap;
+  snap.shared_clock = shared_clock;
+  snap.clock_domain = clock_domain;
+
+  int64_t min_ns = std::numeric_limits<int64_t>::max();
+  int64_t max_ns = std::numeric_limits<int64_t>::min();
+  size_t active_count = 0;
+
+  for (const auto& in : inputs) {
+    if (!in.enabled || in.fault_active) continue;
+    if (in.capture_time_ns <= 0 || in.frame_age_ms > max_fresh_age_ms) continue;
+    min_ns = std::min(min_ns, in.capture_time_ns);
+    max_ns = std::max(max_ns, in.capture_time_ns);
+    ++active_count;
+  }
+
+  if (active_count >= 2 && max_ns >= min_ns) {
+    snap.spread_ms = static_cast<double>(max_ns - min_ns) * 1e-6;
+  } else {
+    snap.spread_ms = 0.0;
+  }
+
+  if (!shared_clock) {
+    snap.warning = "Cameras do not share a monotonic clock domain";
+  } else if (snap.spread_ms > 50.0) {
+    snap.warning = "High inter-camera timestamp spread (" +
+                   std::to_string(static_cast<int>(std::round(snap.spread_ms))) +
+                   " ms)";
+  }
+  return snap;
+}
+
+nlohmann::json ToJson(const FusionSnapshot& f) {
+  nlohmann::json per_cam = nlohmann::json::array();
+  for (const auto& p : f.per_camera_poses) {
+    per_cam.push_back({
+        {"stable_key", p.stable_key},
+        {"name", p.name},
+        {"valid", p.valid},
+        {"included_in_fusion", p.included_in_fusion},
+        {"exclude_reason", p.exclude_reason.empty()
+                               ? nlohmann::json(nullptr)
+                               : nlohmann::json(p.exclude_reason)},
+        {"pose_2d", Pose2dToJson(p.pose_2d)},
+        {"pose_3d", Pose3dToJson(p.pose_3d)},
+        {"tag_count", p.tag_count},
+        {"pose_trust", p.pose_trust},
+        {"ambiguity_ratio", p.ambiguity_ratio},
+        {"reproj_rms_px", p.reproj_rms_px},
+        {"frame_age_ms", p.frame_age_ms},
+    });
+  }
+
+  nlohmann::json j = {
+      {"valid", f.valid},
+      {"pose_2d", Pose2dToJson(f.pose_2d)},
+      {"pose_3d", Pose3dToJson(f.pose_3d)},
+      {"x_std_m", f.x_std_m},
+      {"y_std_m", f.y_std_m},
+      {"yaw_std_rad", f.yaw_std_rad},
+      {"contributing_cameras", f.contributing_cameras},
+      {"contributing_camera_keys", f.contributing_camera_keys},
+      {"per_camera_poses", std::move(per_cam)},
+      {"max_disagreement_m", f.max_disagreement_m},
+      {"max_disagreement_deg", f.max_disagreement_deg},
+      {"disagreement_threshold_m", f.disagreement_threshold_m},
+      {"disagreement_threshold_deg", f.disagreement_threshold_deg},
+      {"disagreement_alert", f.disagreement_alert},
+  };
+  if (f.truth.has_value()) {
+    j["truth"] = Pose2dToJson(*f.truth);
+  }
+  return j;
+}
+
+nlohmann::json ToJson(const ClockSyncSnapshot& c) {
+  return {
+      {"shared_clock", c.shared_clock},
+      {"clock_domain", c.clock_domain},
+      {"spread_ms", c.spread_ms},
+      {"warning", c.warning.empty() ? nlohmann::json(nullptr)
+                                    : nlohmann::json(c.warning)},
+  };
+}
+
+}  // namespace vision::server

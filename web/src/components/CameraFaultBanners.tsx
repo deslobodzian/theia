@@ -1,0 +1,347 @@
+import type {
+  CameraState,
+  FaultScenarioId,
+  PoseTrust,
+  ThermalState,
+} from '../types';
+import {
+  IconAlertTriangle,
+  IconCheckCircle,
+  IconSave,
+  IconXOctagon,
+} from './Icons';
+
+export interface FaultAlertItem {
+  id: string;
+  severity: 'fault' | 'warn';
+  title: string;
+  detail: string;
+}
+
+export function formatDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return '—';
+  const total = Math.floor(seconds);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m`;
+  if (m > 0) return `${m}m ${String(s).padStart(2, '0')}s`;
+  return `${s}s`;
+}
+
+export function formatThermalSeverity(state: ThermalState): 'ok' | 'warn' | 'fault' {
+  const norm = state.toLowerCase();
+  if (norm === 'nominal') return 'ok';
+  if (norm === 'fair') return 'warn';
+  return 'fault';
+}
+
+export function getPoseTrustDisplay(trust: PoseTrust): {
+  label: string;
+  severity: 'ok' | 'warn' | 'fault' | 'neutral';
+} {
+  switch (trust) {
+    case 'multi_tag':
+      return {label: 'MULTI-TAG', severity: 'ok'};
+    case 'single_tag_low_trust':
+      return {label: 'SINGLE-TAG LOW TRUST', severity: 'warn'};
+    case 'high_ambiguity':
+      return {label: 'HIGH AMBIGUITY', severity: 'warn'};
+    case 'uncalibrated':
+      return {label: 'UNCALIBRATED', severity: 'fault'};
+    case 'invalid':
+    default:
+      return {label: 'NO POSE', severity: 'neutral'};
+  }
+}
+
+export function getCameraStatusDisplay(
+  cam: CameraState,
+  liveAgeMs: number,
+): {
+  label: string;
+  severity: 'ok' | 'warn' | 'fault' | 'neutral';
+} {
+  if (!cam.enabled || cam.status === 'disabled') {
+    return {label: 'DISABLED', severity: 'neutral'};
+  }
+  if (cam.persisted_offline) {
+    return {label: 'OFFLINE (SAVED)', severity: 'fault'};
+  }
+  if (cam.os_fault === 'permission_denied') {
+    return {label: 'PERMISSION DENIED', severity: 'fault'};
+  }
+  if (cam.os_fault === 'device_in_use') {
+    return {label: 'DEVICE IN USE', severity: 'fault'};
+  }
+  if (cam.os_fault === 'bus_dropped' || cam.status === 'disconnected') {
+    return {label: 'UNPLUGGED', severity: 'fault'};
+  }
+  if (cam.os_fault === 'open_failed' || cam.status === 'fault') {
+    return {label: 'FAULT', severity: 'fault'};
+  }
+  if (cam.stream.enabled !== false && (liveAgeMs > 500 || cam.status === 'stale')) {
+    return {label: 'STALE / FROZEN', severity: 'fault'};
+  }
+  if (!cam.calibrated_for_resolution) {
+    return {label: 'UNCALIBRATED', severity: 'warn'};
+  }
+  if (
+    cam.port_swapped ||
+    cam.mode_mismatch ||
+    cam.fps_degraded ||
+    cam.exposure_ignored ||
+    cam.gain_ignored ||
+    (cam.latest_result?.unknown_tag_ids.length ?? 0) > 0 ||
+    cam.status === 'degraded'
+  ) {
+    return {label: 'DEGRADED', severity: 'warn'};
+  }
+  return {label: 'LIVE', severity: 'ok'};
+}
+
+/** Collect all plain-language actionable fault alerts for a single camera. */
+export function collectCameraAlerts(
+  cam: CameraState,
+  liveAgeMs: number,
+  fieldName: string,
+): FaultAlertItem[] {
+  const alerts: FaultAlertItem[] = [];
+
+  if (!cam.enabled || cam.status === 'disabled') {
+    alerts.push({
+      id: 'disabled',
+      severity: 'warn',
+      title: 'Camera disabled in software',
+      detail: 'Capture and pose contribution are paused without unplugging the USB cable. Re-enable below to resume.',
+    });
+    return alerts;
+  }
+
+  if (cam.os_fault === 'permission_denied') {
+    alerts.push({
+      id: 'permission_denied',
+      severity: 'fault',
+      title: 'macOS Camera Permission Denied',
+      detail:
+        cam.fault_message ||
+        'AVFoundation blocked video access. Open macOS System Settings -> Privacy & Security -> Camera and allow vision_server, then restart the vision service.',
+    });
+  }
+
+  if (cam.os_fault === 'device_in_use') {
+    alerts.push({
+      id: 'device_in_use',
+      severity: 'fault',
+      title: 'Camera Device In Use by Another Process',
+      detail:
+        cam.fault_message ||
+        'Another application holds exclusive capture access to this camera. Close competing capture apps or restart the Mac mini.',
+    });
+  }
+
+  if (cam.persisted_offline) {
+    alerts.push({
+      id: 'persisted_offline',
+      severity: 'fault',
+      title: 'Saved Camera Offline — Config Preserved',
+      detail: `Saved config & calibration for "${cam.name}" (${cam.stable_key}) are preserved on disk. Plug the camera back in (or click Rescan USB Cameras) to resume, or remove it if permanently retired.`,
+    });
+  } else if (cam.os_fault === 'bus_dropped' || cam.status === 'disconnected') {
+    alerts.push({
+      id: 'bus_dropped',
+      severity: 'fault',
+      title: 'Camera Unplugged / USB Bus Drop',
+      detail:
+        cam.fault_message ||
+        `No signal on ${cam.usb_port || cam.stable_key}. Check USB-C cable strain relief, hub power, and reconnect — the stream recovers automatically.`,
+    });
+  } else if (cam.os_fault === 'open_failed' || cam.status === 'fault') {
+    alerts.push({
+      id: 'open_failed',
+      severity: 'fault',
+      title: 'Camera Failed to Open',
+      detail: cam.fault_message || 'Driver failed to open capture stream for this device.',
+    });
+  } else if (cam.stream.enabled !== false && (liveAgeMs > 500 || cam.status === 'stale')) {
+    alerts.push({
+      id: 'stale',
+      severity: 'fault',
+      title: `Stream Stale / Frozen (${Math.round(liveAgeMs)} ms since last frame)`,
+      detail: 'Frames stopped arriving. This camera is excluded from pose fusion until fresh frames resume.',
+    });
+  }
+
+  if (cam.port_swapped) {
+    alerts.push({
+      id: 'port_swapped',
+      severity: 'warn',
+      title: 'USB Port Swap Detected',
+      detail: `Camera "${cam.name}" moved to USB port "${cam.usb_port}". Config stayed bound to stable key "${cam.stable_key}", but click Identify to confirm the physical camera matches this mount transform!`,
+    });
+  }
+
+  if (!cam.calibrated_for_resolution) {
+    const resKey = `${cam.negotiated_mode.width || cam.requested_mode.width}x${cam.negotiated_mode.height || cam.requested_mode.height}`;
+    alerts.push({
+      id: 'uncalibrated',
+      severity: 'fault',
+      title: `No Calibration for Active Resolution (${resKey})`,
+      detail: `3D pose estimation is suppressed for "${cam.name}" at ${resKey}. Switch back to a calibrated resolution or run Guided Calibration in the Calibration tab.`,
+    });
+  }
+
+  if (cam.mode_mismatch || cam.fps_degraded) {
+    alerts.push({
+      id: 'mode_mismatch',
+      severity: 'warn',
+      title: 'Half FPS / Capture Mode Mismatch',
+      detail: `Requested ${cam.requested_mode.width}x${cam.requested_mode.height} @ ${cam.requested_mode.fps} fps (${cam.requested_mode.format}), but camera is delivering ${cam.negotiated_mode.width}x${cam.negotiated_mode.height} @ ${cam.actual_fps.toFixed(1)} fps (negotiated ${cam.negotiated_mode.fps} fps ${cam.negotiated_mode.format}). Check USB bandwidth or auto-exposure low-light throttling.`,
+    });
+  }
+
+  if (cam.exposure_ignored || (!cam.capabilities.manual_exposure_supported && !cam.requested_controls.auto_exposure)) {
+    alerts.push({
+      id: 'exposure_ignored',
+      severity: 'warn',
+      title: !cam.capabilities.manual_exposure_supported
+        ? 'Manual Exposure Unsupported by macOS AVFoundation'
+        : 'Exposure Setting Silently Ignored by Camera',
+      detail:
+        cam.capabilities.notice ||
+        `Requested ${cam.requested_controls.exposure_ms.toFixed(1)} ms manual exposure, but camera reports ${cam.actual_controls.auto_exposure ? 'Auto Exposure' : `${cam.actual_controls.exposure_ms.toFixed(1)} ms`}. Motion blur may occur in bright/fast motion.`,
+    });
+  }
+
+  const unknownIds = cam.latest_result?.unknown_tag_ids ?? [];
+  if (unknownIds.length > 0) {
+    alerts.push({
+      id: 'unknown_tags',
+      severity: 'fault',
+      title: `Unknown AprilTags Detected (${unknownIds.map((id) => `#${id}`).join(', ')}) — Wrong Field Layout?`,
+      detail: `Tags detected are NOT in the loaded field layout "${fieldName}". Verify the correct FRC field layout is selected in the Field & Fusion view.`,
+    });
+  }
+
+  if (cam.latest_result?.pose_trust === 'high_ambiguity') {
+    alerts.push({
+      id: 'high_ambiguity',
+      severity: 'warn',
+      title: `High Pose Ambiguity (ratio ${cam.latest_result.pose.ambiguity_ratio.toFixed(2)})`,
+      detail: 'Single tag observed at a steep oblique angle; pose can flip between two mirrored solutions. Robot pose estimator should down-weight or wait for a second tag.',
+    });
+  } else if (cam.latest_result?.pose_trust === 'single_tag_low_trust') {
+    alerts.push({
+      id: 'single_tag',
+      severity: 'warn',
+      title: 'Single-Tag Pose (Low Trust)',
+      detail: 'Only one tag is visible. Multi-tag PnP is significantly more accurate and immune to pose ambiguity.',
+    });
+  }
+
+  return alerts;
+}
+
+export function StatusBadge({
+  severity,
+  label,
+}: {
+  severity: 'ok' | 'warn' | 'fault' | 'primary' | 'neutral';
+  label: string;
+}) {
+  return (
+    <span className={`badge badge-${severity}`}>
+      {severity === 'ok' && <IconCheckCircle size={13} />}
+      {severity === 'warn' && <IconAlertTriangle size={13} />}
+      {severity === 'fault' && <IconXOctagon size={13} />}
+      <span>{label}</span>
+    </span>
+  );
+}
+
+export function CameraFaultBanners({
+  alerts,
+}: {
+  alerts: FaultAlertItem[];
+}) {
+  if (alerts.length === 0) return null;
+  return (
+    <div className="alert-stack" role="alert" aria-live="polite">
+      {alerts.map((a) => (
+        <div
+          key={a.id}
+          className={`alert-banner ${
+            a.severity === 'fault' ? 'alert-banner-fault' : 'alert-banner-warn'
+          }`}
+        >
+          <span className="alert-icon">
+            {a.severity === 'fault' ? (
+              <IconXOctagon size={18} />
+            ) : (
+              <IconAlertTriangle size={18} />
+            )}
+          </span>
+          <div className="alert-body">
+            <span className="alert-title">{a.title}</span>
+            <p className="alert-detail">{a.detail}</p>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+export function UnsavedChangesBanner({
+  unsaved,
+  disabled,
+  saving,
+  onSave,
+  context,
+}: {
+  unsaved: boolean;
+  disabled: boolean;
+  saving: boolean;
+  onSave: () => Promise<void>;
+  context?: string;
+}) {
+  if (!unsaved) return null;
+  return (
+    <div className="alert-banner alert-banner-warn" role="status">
+      <span className="alert-icon">
+        <IconAlertTriangle size={18} />
+      </span>
+      <div className="alert-body stack-sm">
+        <span className="alert-title">
+          Unsaved changes in RAM — Save to Mac mini
+        </span>
+        <p className="alert-detail">
+          {context ||
+            'Changes take effect immediately in memory, but will be lost on power cycle until saved to config.json.'}
+        </p>
+      </div>
+      <button
+        type="button"
+        className="btn btn-primary btn-compact"
+        disabled={disabled || saving}
+        onClick={() => void onSave()}
+      >
+        <IconSave size={14} />
+        <span>{saving ? 'Saving…' : 'Save to Mac mini'}</span>
+      </button>
+    </div>
+  );
+}
+
+export function describeScenarioTarget(scenario: FaultScenarioId): string {
+  switch (scenario) {
+    case 'robot_offline':
+    case 'wrong_team':
+    case 'pose_disagree':
+    case 'wrong_layout':
+      return 'Best inspected in Field & Header';
+    case 'reboot_mid_match':
+      return 'Inspect Trust & Safety Header';
+    default:
+      return 'Inspect Overview & Camera View';
+  }
+}

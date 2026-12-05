@@ -1,24 +1,53 @@
-import {useEffect, useState} from 'react';
-import type {RecordedEntry} from '../types';
+import {useEffect, useId, useState} from 'react';
+import type {RecordedEntry, RecordingSummary} from '../types';
+import {StatusBadge} from './CameraFaultBanners';
+import {IconArchive, IconDownload, IconRefresh, IconTrash} from './Icons';
 
-interface Props {
+interface RecordingsViewProps {
   refreshTrigger: number;
+  recordingSummary: RecordingSummary;
+  disabled: boolean;
+  listRecordings: () => Promise<RecordedEntry[]>;
+  onDeleteRecording: (filename: string) => Promise<boolean>;
+  getDownloadUrl: (filename: string) => string;
 }
 
-export function RecordingsView({refreshTrigger}: Props) {
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 KB';
+  if (bytes >= 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+export function RecordingsView({
+  refreshTrigger,
+  recordingSummary,
+  disabled,
+  listRecordings,
+  onDeleteRecording,
+  getDownloadUrl,
+}: RecordingsViewProps) {
+  const headingId = useId();
   const [entries, setEntries] = useState<RecordedEntry[]>([]);
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [loading, setLoading] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   async function loadList() {
     setLoading(true);
+    setError(null);
     try {
-      const res = await fetch('/api/recordings');
-      if (res.ok) {
-        const data = (await res.json()) as RecordedEntry[];
-        setEntries(data.reverse());
-        setSelectedIdx(0);
-      }
+      const data = await listRecordings();
+      const rev = [...data].reverse();
+      setEntries(rev);
+      setSelectedIdx((prev) => Math.min(prev, Math.max(0, rev.length - 1)));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load recordings');
     } finally {
       setLoading(false);
     }
@@ -30,48 +59,136 @@ export function RecordingsView({refreshTrigger}: Props) {
 
   const current = entries[selectedIdx] ?? null;
   const meta = current?.metadata ?? {};
-  const detections = Array.isArray(meta.detections)
-    ? (meta.detections as Record<string, unknown>[])
-    : [];
-  const width = Number(meta.width ?? 1280);
-  const height = Number(meta.height ?? 720);
+
+  const bytesUsed = recordingSummary.bytes_written ?? 0;
+  const maxBytes = Math.max(1024 * 1024, recordingSummary.max_bytes ?? 512 * 1024 * 1024);
+  const diskPct = Math.min(100, (bytesUsed / maxBytes) * 100);
+  const diskSev = diskPct >= 90 ? 'fault' : diskPct >= 75 ? 'warn' : 'ok';
+  const dirPath = recordingSummary.dir || recordingSummary.output_dir || '~/.config/frc-vision/recordings';
+
+  function handleDownloadMetadata(entry: RecordedEntry) {
+    const blob = new Blob([JSON.stringify(entry.metadata ?? {}, null, 2)], {
+      type: 'application/json',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${entry.id.replace(/\.[^.]+$/, '')}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  async function handleDeleteCurrent() {
+    if (!current || disabled || deleting) return;
+    setDeleting(true);
+    setError(null);
+    try {
+      const ok = await onDeleteRecording(current.id);
+      if (ok) {
+        await loadList();
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete recording');
+    } finally {
+      setDeleting(false);
+    }
+  }
 
   return (
-    <section className="panel recordings-panel" aria-labelledby="rec-heading">
+    <section className="panel" aria-labelledby={headingId}>
       <div className="panel-header">
-        <div className="panel-title-group">
-          <h2 id="rec-heading">Recorded Frame Archive (v2 Schema)</h2>
-          <span className="meta-pill">{entries.length} snapshots</span>
+        <div className="stack-sm">
+          <div className="row-wrap">
+            <IconArchive size={18} />
+            <h2 id={headingId} className="panel-heading">
+              Recorded Frame Snapshots
+            </h2>
+            <span className="badge badge-neutral">{entries.length} snapshots</span>
+          </div>
+          <span className="field-hint mono">Directory: {dirPath}</span>
         </div>
-        <button
-          type="button"
-          className="btn btn-secondary"
-          onClick={() => void loadList()}
-        >
-          {loading ? 'Refreshing…' : 'Refresh'}
-        </button>
+
+        <div className="row-wrap" style={{gap: '12px'}}>
+          {/* Disk Budget Meter */}
+          <div className="stack-sm" style={{minInlineSize: 'min(220px, 100%)'}}>
+            <div className="row-between">
+              <span className="kpi-focal-label">Disk Budget</span>
+              <StatusBadge
+                severity={diskSev}
+                label={`${formatBytes(bytesUsed)} / ${formatBytes(maxBytes)}`}
+              />
+            </div>
+            <div
+              className="meter-track"
+              role="meter"
+              aria-label="Recordings disk budget usage"
+              aria-valuemin={0}
+              aria-valuemax={maxBytes}
+              aria-valuenow={bytesUsed}
+            >
+              <div
+                className={`meter-fill ${
+                  diskSev === 'fault'
+                    ? 'meter-fill-fault'
+                    : diskSev === 'warn'
+                      ? 'meter-fill-warn'
+                      : ''
+                }`}
+                style={{inlineSize: `${diskPct.toFixed(1)}%`}}
+              />
+            </div>
+          </div>
+
+          <button
+            type="button"
+            className="btn"
+            disabled={loading}
+            onClick={() => void loadList()}
+          >
+            <IconRefresh size={15} />
+            <span>{loading ? 'Refreshing…' : 'Refresh Archive'}</span>
+          </button>
+        </div>
       </div>
 
-      {entries.length === 0 ? (
-        <p className="helper-copy">
-          No recorded frames yet. Click <strong>Capture Snapshot</strong> in the Live view
-          or enable Auto-Record to inspect detector-agnostic v2 sidecars here.
-        </p>
+      {error && (
+        <div className="alert-banner alert-banner-fault" role="alert">
+          <div className="alert-body">
+            <span className="alert-title">Recordings error</span>
+            <p className="alert-detail">{error}</p>
+          </div>
+        </div>
+      )}
+
+      {!loading && entries.length === 0 ? (
+        <div className="empty-state">
+          <IconArchive size={28} />
+          <p>
+            <strong>No saved snapshots yet.</strong>
+          </p>
+          <p>
+            Open any camera in the Camera view and click <strong>Capture Snapshot</strong> to inspect frames and JSON sidecar metadata here.
+          </p>
+        </div>
       ) : (
         <div className="recordings-grid">
-          <ul className="rec-list" aria-label="Recorded frames">
-            {entries.map((e, idx) => (
-              <li key={e.id}>
+          <ul className="rec-list" aria-label="Recorded snapshots">
+            {entries.map((entry, idx) => (
+              <li key={entry.id}>
                 <button
                   type="button"
-                  className={idx === selectedIdx ? 'rec-item rec-item-active' : 'rec-item'}
+                  className={`rec-item ${idx === selectedIdx ? 'rec-item-active' : ''}`}
                   aria-current={idx === selectedIdx ? 'true' : undefined}
                   onClick={() => setSelectedIdx(idx)}
                 >
-                  <span className="rec-id">{e.id}</span>
-                  <span className="rec-sub">
-                    {String(e.metadata.backend ?? 'vision')} &middot;{' '}
-                    {Array.isArray(e.metadata.detections) ? e.metadata.detections.length : 0} tags
+                  <span className="mono" style={{fontWeight: 700}}>
+                    {entry.id}
+                  </span>
+                  <span className="field-hint mono">
+                    {String(entry.metadata.camera_name ?? entry.metadata.backend ?? 'vision')} ·{' '}
+                    {Array.isArray(entry.metadata.detections)
+                      ? `${entry.metadata.detections.length} tags`
+                      : 'snapshot'}
                   </span>
                 </button>
               </li>
@@ -79,45 +196,70 @@ export function RecordingsView({refreshTrigger}: Props) {
           </ul>
 
           {current && (
-            <div className="rec-inspector">
-              <div className="viewport-stage">
-                <img
-                  src={current.image_url}
-                  alt={`Recorded frame ${current.id}`}
-                  className="viewport-canvas"
-                />
-                <svg
-                  className="viewport-overlay"
-                  viewBox={`0 0 ${width} ${height}`}
-                  role="img"
-                  aria-label={`Saved detections overlay for frame ${current.id}`}
-                >
-                  {detections.map((d, i) => {
-                    const c = d.corners_px as number[] | undefined;
-                    if (!c || c.length < 8) return null;
-                    const pts = `${c[0]},${c[1]} ${c[2]},${c[3]} ${c[4]},${c[5]} ${c[6]},${c[7]}`;
-                    return (
-                      <g
-                        key={i}
-                        className={d.valid ? 'det-tag det-tag-valid' : 'det-tag det-tag-rejected'}
-                      >
-                        <polygon points={pts} />
-                      </g>
-                    );
-                  })}
-                </svg>
+            <div className="stack-md">
+              <div className="row-between">
+                <span className="mono" style={{fontWeight: 700}}>
+                  {current.id}
+                </span>
+                <div className="row-wrap">
+                  {current.image_url ? (
+                    <a
+                      className="btn btn-compact"
+                      href={getDownloadUrl(current.id) || current.image_url}
+                      download={current.id}
+                    >
+                      <IconDownload size={15} />
+                      <span>Download Frame</span>
+                    </a>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-compact"
+                      onClick={() => handleDownloadMetadata(current)}
+                    >
+                      <IconDownload size={15} />
+                      <span>Download JSON</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-compact"
+                    disabled={disabled || deleting}
+                    onClick={() => void handleDeleteCurrent()}
+                  >
+                    <IconTrash size={15} />
+                    <span>{deleting ? 'Deleting…' : 'Delete Snapshot'}</span>
+                  </button>
+                </div>
               </div>
-              <div className="rec-meta-cards">
-                <div>
-                  <h3>Detector (Open v2 Bag)</h3>
+
+              {current.image_url ? (
+                <div className="viewport-frame">
+                  <img
+                    src={current.image_url}
+                    alt={`Recorded frame ${current.id}`}
+                    className="viewport-canvas"
+                    style={{objectFit: 'contain'}}
+                  />
+                </div>
+              ) : (
+                <div className="empty-state">
+                  <p>Snapshot captured in Replay mode (metadata preview below).</p>
+                </div>
+              )}
+
+              <div className="grid-2">
+                <div className="stack-sm">
+                  <h3 className="section-subheading">Detector Metadata</h3>
                   <pre className="code-snippet">
-                    {JSON.stringify(meta.detector ?? {}, null, 2)}
+                    {JSON.stringify(meta.detector ?? meta, null, 2)}
                   </pre>
                 </div>
-                <div>
-                  <h3>Intrinsics (Model-Agnostic)</h3>
+                <div className="stack-sm">
+                  <h3 className="section-subheading">Camera &amp; Pose Metadata</h3>
                   <pre className="code-snippet">
-                    {JSON.stringify(meta.intrinsics ?? {}, null, 2)}
+                    {JSON.stringify(meta.intrinsics ?? meta.pose ?? {}, null, 2)}
                   </pre>
                 </div>
               </div>

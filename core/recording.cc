@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <fstream>
 #include <iomanip>
+#include <map>
 #include <sstream>
 
 namespace vision {
@@ -54,6 +55,20 @@ nlohmann::json SerializeIntrinsics(const gpu_apriltags::CameraModel& cam) {
   return j;
 }
 
+bool SanitizeStem(std::string_view input, std::string* stem_out) {
+  if (input.empty() || !stem_out) return false;
+  if (input.find('/') != std::string_view::npos ||
+      input.find('\\') != std::string_view::npos ||
+      input.find("..") != std::string_view::npos) {
+    return false;
+  }
+  std::filesystem::path p(input);
+  std::string stem = p.stem().string();
+  if (stem.empty() || stem == "." || stem == "..") return false;
+  *stem_out = std::move(stem);
+  return true;
+}
+
 }  // namespace
 
 nlohmann::json BuildFrameSidecarJson(const FrameResult& result,
@@ -89,15 +104,78 @@ nlohmann::json BuildFrameSidecarJson(const FrameResult& result,
 }
 
 FrameRecorder::FrameRecorder(Options options) : options_(std::move(options)) {
+  std::lock_guard lock(mutex_);
   if (!options_.output_dir.empty()) {
     std::error_code ec;
     std::filesystem::create_directories(options_.output_dir, ec);
+    ScanExistingLocked();
   }
+}
+
+void FrameRecorder::ScanExistingLocked() {
+  uint64_t total_bytes = 0;
+  uint64_t pair_count = 0;
+  std::error_code ec;
+  if (!std::filesystem::is_directory(options_.output_dir, ec)) {
+    bytes_written_.store(0, std::memory_order_relaxed);
+    frames_written_.store(0, std::memory_order_relaxed);
+    return;
+  }
+  for (const auto& entry :
+       std::filesystem::directory_iterator(options_.output_dir, ec)) {
+    if (!entry.is_regular_file()) continue;
+    const auto ext = entry.path().extension();
+    if (ext == ".bmp" || ext == ".png" || ext == ".json") {
+      std::error_code sz_ec;
+      const auto sz = entry.file_size(sz_ec);
+      if (!sz_ec) total_bytes += sz;
+      if (ext == ".json") ++pair_count;
+    }
+  }
+  bytes_written_.store(total_bytes, std::memory_order_relaxed);
+  frames_written_.store(pair_count, std::memory_order_relaxed);
+}
+
+void FrameRecorder::PruneOldestLocked(uint64_t incoming_bytes) {
+  if (options_.max_bytes == 0 || options_.output_dir.empty()) return;
+  uint64_t cur = bytes_written_.load(std::memory_order_relaxed);
+  if (cur + incoming_bytes <= options_.max_bytes) return;
+
+  // Group existing files by stem (filenames start with zero-padded timestamp
+  // so lexicographic order is oldest-first).
+  struct StemGroup {
+    std::vector<std::filesystem::path> files;
+    uint64_t bytes{0};
+  };
+  std::map<std::string, StemGroup> groups;
+  std::error_code ec;
+  for (const auto& entry :
+       std::filesystem::directory_iterator(options_.output_dir, ec)) {
+    if (!entry.is_regular_file()) continue;
+    const auto ext = entry.path().extension();
+    if (ext != ".bmp" && ext != ".png" && ext != ".json") continue;
+    std::error_code sz_ec;
+    const uint64_t sz = entry.file_size(sz_ec);
+    auto& g = groups[entry.path().stem().string()];
+    g.files.push_back(entry.path());
+    if (!sz_ec) g.bytes += sz;
+  }
+
+  for (const auto& [stem, g] : groups) {
+    if (cur + incoming_bytes <= options_.max_bytes) break;
+    for (const auto& f : g.files) {
+      std::error_code rm_ec;
+      std::filesystem::remove(f, rm_ec);
+    }
+    cur = (cur > g.bytes) ? (cur - g.bytes) : 0;
+  }
+  bytes_written_.store(cur, std::memory_order_relaxed);
 }
 
 bool FrameRecorder::MaybeRecord(const Frame& frame, const FrameResult& result,
                                 const PipelineConfig& config,
                                 std::optional<Pose2d> truth) {
+  std::lock_guard lock(mutex_);
   if (options_.output_dir.empty()) return false;
   const bool has_rejected = (result.pose.rejected_tag_count > 0);
   const int64_t now = frame.capture_time_ns();
@@ -106,14 +184,14 @@ bool FrameRecorder::MaybeRecord(const Frame& frame, const FrameResult& result,
         static_cast<int64_t>(1e9 / options_.rejected_hz);
     if (last_rejected_ns_ == 0 || now - last_rejected_ns_ >= period_ns) {
       last_rejected_ns_ = now;
-      return WriteNow(frame, result, config, "rejected", truth);
+      return WriteNowLocked(frame, result, config, "rejected", truth);
     }
   }
   if (options_.sample_hz > 0.0) {
     const int64_t period_ns = static_cast<int64_t>(1e9 / options_.sample_hz);
     if (last_sampled_ns_ == 0 || now - last_sampled_ns_ >= period_ns) {
       last_sampled_ns_ = now;
-      return WriteNow(frame, result, config, "sampled", truth);
+      return WriteNowLocked(frame, result, config, "sampled", truth);
     }
   }
   return false;
@@ -123,6 +201,15 @@ bool FrameRecorder::WriteNow(const Frame& frame, const FrameResult& result,
                              const PipelineConfig& config,
                              std::string_view reason,
                              std::optional<Pose2d> truth) {
+  std::lock_guard lock(mutex_);
+  return WriteNowLocked(frame, result, config, reason, truth);
+}
+
+bool FrameRecorder::WriteNowLocked(const Frame& frame,
+                                   const FrameResult& result,
+                                   const PipelineConfig& config,
+                                   std::string_view reason,
+                                   std::optional<Pose2d> truth) {
   if (options_.output_dir.empty() || !frame.holds_image()) return false;
   const uint8_t* gray = frame.AsGray8(gray_scratch_);
   if (!gray) return false;
@@ -134,11 +221,10 @@ bool FrameRecorder::WriteNow(const Frame& frame, const FrameResult& result,
   auto json_str = BuildFrameSidecarJson(result, config, reason, truth).dump(2);
 
   const uint64_t total_new = bmp.size() + json_str.size();
-  if (options_.max_bytes > 0 &&
-      bytes_written_.load(std::memory_order_relaxed) + total_new >
-          options_.max_bytes) {
+  if (options_.max_bytes > 0 && total_new > options_.max_bytes) {
     return false;
   }
+  PruneOldestLocked(total_new);
 
   std::error_code ec;
   std::filesystem::create_directories(options_.output_dir, ec);
@@ -167,6 +253,45 @@ bool FrameRecorder::WriteNow(const Frame& frame, const FrameResult& result,
   frames_written_.fetch_add(1, std::memory_order_relaxed);
   bytes_written_.fetch_add(total_new, std::memory_order_relaxed);
   return true;
+}
+
+bool FrameRecorder::DeleteRecording(std::string_view id_or_filename) {
+  std::lock_guard lock(mutex_);
+  if (options_.output_dir.empty()) return false;
+  uint64_t freed = 0;
+  if (!DeleteRecordedFrame(options_.output_dir, id_or_filename, &freed)) {
+    return false;
+  }
+  const uint64_t cur = bytes_written_.load(std::memory_order_relaxed);
+  bytes_written_.store(cur > freed ? (cur - freed) : 0,
+                       std::memory_order_relaxed);
+  return true;
+}
+
+bool DeleteRecordedFrame(const std::filesystem::path& dir,
+                         std::string_view id_or_filename,
+                         uint64_t* bytes_freed) {
+  if (bytes_freed) *bytes_freed = 0;
+  if (dir.empty()) return false;
+  std::string stem;
+  if (!SanitizeStem(id_or_filename, &stem)) return false;
+
+  bool removed_any = false;
+  uint64_t freed = 0;
+  for (const char* ext : {".bmp", ".png", ".json"}) {
+    const auto p = dir / (stem + ext);
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(p, ec)) {
+      std::error_code sz_ec;
+      const uint64_t sz = std::filesystem::file_size(p, sz_ec);
+      if (std::filesystem::remove(p, ec)) {
+        removed_any = true;
+        if (!sz_ec) freed += sz;
+      }
+    }
+  }
+  if (bytes_freed) *bytes_freed = freed;
+  return removed_any;
 }
 
 std::vector<RecordedFrameEntry> LoadRecordedFrames(

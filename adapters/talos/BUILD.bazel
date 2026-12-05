@@ -35,6 +35,7 @@ cc_library(
         "@vision//core:field_layout",
         "@vision//core:frame",
         "@vision//core:pipeline",
+        "@vision//core:recording",
         "@vision//core/capture",
     ],
 )

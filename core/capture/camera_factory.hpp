@@ -3,6 +3,8 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -17,6 +19,33 @@ std::vector<CaptureDevice> EnumerateCaptureDevices();
 // Creates a native OS camera source for the given configuration.
 std::unique_ptr<CameraSource> CreatePlatformCameraSource(
     const CameraSourceConfig& config);
+
+// Clean, deterministic fault-injection configuration for SyntheticCameraSource
+// supporting all production FRC vision failure scenarios in tests & live demo.
+struct SyntheticFaultInjection {
+  CameraFault os_fault{CameraFault::kNone};
+  std::string fault_message;
+  bool freeze_frames{false};  // Simulates unplug / bus drop / stalled pipeline
+  double fps_multiplier{1.0};  // e.g. 0.5 for half requested FPS
+  std::optional<CameraMode> forced_negotiated_mode;
+  bool ignore_manual_exposure{false};
+  bool manual_exposure_supported{true};
+  bool manual_gain_supported{true};
+  double forced_actual_exposure_ms{16.6};
+  // Simulates bumped mount / multi-camera pose disagreement.
+  bool inject_extrinsics_offset{false};
+  CameraExtrinsics extrinsics_offset{};
+  // Simulates two identical cameras swapped onto different physical USB ports.
+  std::optional<CameraExtrinsics> render_extrinsics_override;
+  // Simulates single tag observed at steep oblique angle (high IPPE ambiguity).
+  bool inject_steep_angle_tag{false};
+  // Simulates wrong field layout by shifting rendered tag IDs outside layout.
+  bool inject_unknown_tags{false};
+  int32_t unknown_tag_id_offset{50};
+  // Clock domain / cross-camera timestamp skew simulation.
+  ClockDomain clock_domain{ClockDomain::kHostMonotonic};
+  int64_t timestamp_offset_ns{0};
+};
 
 // Synthetic animated 3D AprilTag camera source for testing and live demo mode.
 class SyntheticCameraSource final : public CameraSource {
@@ -37,21 +66,36 @@ class SyntheticCameraSource final : public CameraSource {
     double orbit_radius_y_m{0.75};
     double yaw_sweep_rad{0.28};
     double cycle_period_s{12.0};
+    // Optional shared monotonic epoch (ns) so multi-camera synthetic rigs move
+    // in lockstep on the exact same robot trajectory.
+    int64_t trajectory_epoch_ns{0};
   };
 
   explicit SyntheticCameraSource(Options options);
   ~SyntheticCameraSource() override;
 
   uint32_t camera_id() const override { return options_.source.camera_id; }
-  std::string device_id() const override { return "synthetic"; }
+  std::string device_id() const override {
+    return options_.source.device_path.empty() ? "synthetic"
+                                               : options_.source.device_path;
+  }
   std::string name() const override { return options_.source.name; }
+  std::string stable_key() const override {
+    if (!options_.source.stable_key.empty()) return options_.source.stable_key;
+    return device_id();
+  }
+  std::string usb_port() const override { return options_.source.usb_port; }
 
   std::vector<CameraMode> SupportedModes() const override;
   CameraMode CurrentMode() const override;
+  CameraMode RequestedMode() const override;
+  CameraMode NegotiatedMode() const override;
   bool SetMode(const CameraMode& mode) override;
 
   CameraControls GetControls() const override;
   bool SetControls(const CameraControls& controls) override;
+  ControlCapabilities GetControlCapabilities() const override;
+  ControlReadback GetActualControls() const override;
 
   void SetFrameCallback(FrameCallback callback) override;
   void SetConnectionCallback(ConnectionCallback callback) override;
@@ -61,23 +105,48 @@ class SyntheticCameraSource final : public CameraSource {
   bool IsRunning() const override;
   bool IsConnected() const override;
 
+  CameraFault fault() const override;
+  std::string fault_message() const override;
+  ClockDomain clock_domain() const override;
+  bool shared_clock() const override;
+
   // Returns the synthetic ground-truth robot pose at the latest emitted frame.
   Pose2d LatestGroundTruthPose() const;
   void UpdateCameraModel(const gpu_apriltags::CameraModel& model);
   void UpdateFieldLayout(const FieldLayout& layout);
+  void UpdateExtrinsics(const CameraExtrinsics& extrinsics);
+  CameraExtrinsics GetExtrinsics() const;
+  void SetTrajectoryEpochNs(int64_t epoch_ns);
+
+  // Clean fault injection controls for tests and live demo scenarios.
+  void SetFaultInjection(const SyntheticFaultInjection& fault);
+  SyntheticFaultInjection GetFaultInjection() const;
+  void ClearFaultInjection();
 
  private:
   void RunLoop();
+  void NotifyConn(ConnectionState st, const std::string& msg);
 
   Options options_;
   mutable std::mutex mutex_;
-  CameraMode mode_;
+  CameraMode requested_mode_;
+  CameraMode negotiated_mode_;
   CameraControls controls_;
+  SyntheticFaultInjection fault_{};
   FrameCallback frame_cb_;
   ConnectionCallback conn_cb_;
   Pose2d latest_truth_{};
   std::atomic<bool> running_{false};
+  std::atomic<bool> connected_{false};
   std::thread thread_;
 };
+
+// Builds a synchronized 2–4 camera synthetic FRC rig ("front-left",
+// "front-right", "rear-left", "rear-right") with stable keys
+// "usb-macmini-port1".."usb-macmini-port4" and distinct mounts.
+std::vector<SyntheticCameraSource::Options> MakeDemoRigOptions(
+    const FieldLayout& layout = MakeDefaultDemoFieldLayout(),
+    uint32_t width = 1280, uint32_t height = 720, double fps = 30.0,
+    int camera_count = 4, int64_t trajectory_epoch_ns = 0);
 
 }  // namespace vision

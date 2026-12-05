@@ -92,6 +92,14 @@ struct FrameResult {
   bool success{false};
   std::string error_message;
 
+  double frame_age_ms{0.0};
+  std::vector<int32_t> unknown_tag_ids;
+  bool is_single_tag{false};
+  // One of: "multi_tag", "single_tag_low_trust", "high_ambiguity",
+  // "uncalibrated", "invalid".
+  std::string pose_trust{"invalid"};
+  bool calibrated_for_resolution{true};
+
   std::vector<TagDetection> tags;
   std::vector<GenericDetection> objects;
   PoseEstimateResult pose;
@@ -156,6 +164,7 @@ struct PipelineConfig {
   // Validation & covariance floors
   double max_tag_range_m{8.0};
   double max_single_tag_ambiguity{0.25};
+  double high_ambiguity_warning_threshold{0.15};
   double max_reproj_error_px{3.5};
   double default_corner_sigma_px{0.5};
   double mount_angle_std_rad{0.0175};
@@ -163,12 +172,22 @@ struct PipelineConfig {
   double min_xy_std_m{0.02};
   double min_yaw_std_rad{0.02};
   bool enforce_calibrated_size{true};
+  // Set false when no calibration exists for the active camera resolution.
+  // 2D tag detection still runs (enabling guided calibration capture), while
+  // 3D pose output is suppressed with pose_trust = "uncalibrated".
+  bool calibrated{true};
 
   // Optional planar floor prior when no external IMU prior is provided.
   bool use_floor_constraint_without_imu{true};
   double floor_z_m{0.0};
   double floor_z_std_m{0.05};
   double floor_tilt_std_rad{0.05};
+
+  // Field-bounds, airborne Z, and robot tilt sanity rejection gates.
+  bool enable_pose_sanity_gates{true};
+  double field_margin_m{0.5};
+  double max_robot_z_m{0.35};
+  double max_robot_tilt_rad{0.35};
 
   ThreadInitHook on_thread_start{};
 };
@@ -197,6 +216,9 @@ class VisionPipeline {
   // Runtime reconfiguration (safe to call from HTTP/WebSocket control thread).
   void UpdateDetectorSettings(const DetectorSettings& settings);
   void UpdateCameraModel(const gpu_apriltags::CameraModel& camera_model);
+  void UpdateCalibration(const gpu_apriltags::CameraModel& camera_model,
+                         bool calibrated);
+  void SetCalibrated(bool calibrated);
   void UpdateExtrinsics(const CameraExtrinsics& extrinsics);
   void UpdateFieldLayout(const FieldLayout& layout);
 

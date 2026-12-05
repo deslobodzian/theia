@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  macOS LaunchAgent for FRC Vision Server (install in ~/Library/LaunchAgents/).
+
+  IMPORTANT: Must run as a LaunchAgent inside an auto-logged-in Aqua GUI user
+  session (NOT a root LaunchDaemon in /Library/LaunchDaemons/), because macOS
+  TCC camera permissions (AVFoundation) are only granted to Aqua user sessions.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.frc.vision</string>
+
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+
+  <key>ProcessType</key>
+  <string>Interactive</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/frc-vision/vision_server</string>
+    <string>--live</string>
+    <string>--port</string>
+    <string>5805</string>
+    <string>--web-dir</string>
+    <string>/opt/frc-vision/web/dist</string>
+    <string>--layout</string>
+    <string>/opt/frc-vision/2026-rebuilt-welded.json</string>
+    <string>--config</string>
+    <string>/opt/frc-vision/config/vision_config.json</string>
+    <string>--record-dir</string>
+    <string>/opt/frc-vision/recordings</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/opt/frc-vision</string>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <true/>
+
+  <key>ThrottleInterval</key>
+  <integer>2</integer>
+
+  <key>StandardOutPath</key>
+  <string>/opt/frc-vision/logs/vision_server.out.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>/opt/frc-vision/logs/vision_server.err.log</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+</dict>
+</plist>

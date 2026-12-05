@@ -64,6 +64,20 @@ enum class ClockDomain : uint32_t {
   kUnknown = 3,
 };
 
+constexpr std::string_view ClockDomainToString(ClockDomain domain) noexcept {
+  switch (domain) {
+    case ClockDomain::kHostMonotonic:
+      return "host_monotonic";
+    case ClockDomain::kDeviceMonotonic:
+      return "device_monotonic";
+    case ClockDomain::kSystemRealtime:
+      return "system_realtime";
+    case ClockDomain::kUnknown:
+      return "unknown";
+  }
+  return "unknown";
+}
+
 enum class TimestampKind : uint32_t {
   kExposure = 0,
   kDelivery = 1,

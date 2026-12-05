@@ -1,0 +1,146 @@
+import {useId} from 'react';
+import type {CameraState} from '../types';
+import {StatusBadge} from './CameraFaultBanners';
+
+interface TagsTableProps {
+  camera: CameraState;
+  selectedTagId: number | null;
+  onSelectTag: (tagId: number | null) => void;
+}
+
+export function TagsTable({
+  camera,
+  selectedTagId,
+  onSelectTag,
+}: TagsTableProps) {
+  const captionId = useId();
+  const result = camera.latest_result;
+  const tags = result?.tags ?? [];
+  const unknownSet = new Set(result?.unknown_tag_ids ?? []);
+
+  return (
+    <section className="panel panel-tight" aria-labelledby={captionId}>
+      <div className="row-between">
+        <h3 id={captionId} className="panel-heading">
+          Live Detected AprilTags ({tags.length})
+        </h3>
+        <span className="field-hint">
+          Click a row to highlight that tag on the camera canvas.
+        </span>
+      </div>
+
+      <div
+        tabIndex={0}
+        role="region"
+        aria-labelledby={captionId}
+        className="table-wrapper"
+      >
+        <table className="data-table data-table-responsive">
+          <caption className="visually-hidden">
+            Live AprilTag detections for camera {camera.name}
+          </caption>
+          <thead>
+            <tr>
+              <th scope="col">Tag ID</th>
+              <th scope="col">Distance (m)</th>
+              <th scope="col">Ambiguity</th>
+              <th scope="col">Reproj Error (px)</th>
+              <th scope="col">Decision Margin</th>
+              <th scope="col">Trust / Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            {tags.length === 0 ? (
+              <tr>
+                <td colSpan={6} className="text-muted">
+                  No AprilTags currently detected in {camera.name}.
+                </td>
+              </tr>
+            ) : (
+              tags.map((tag, idx) => {
+                const isUnknown = tag.in_layout === false || unknownSet.has(tag.tag_id);
+                const highAmb =
+                  !isUnknown &&
+                  (tag.reject_reason === 'ambiguity' || tag.ambiguity > 0.2);
+                const isSelected = selectedTagId === tag.tag_id;
+                const rowClass = isSelected
+                  ? 'row-active'
+                  : isUnknown || (!tag.valid && !highAmb)
+                    ? 'row-fault'
+                    : highAmb
+                      ? 'row-warn'
+                      : undefined;
+
+                let trustSev: 'ok' | 'warn' | 'fault' = 'ok';
+                let trustText = result?.is_single_tag ? 'Single-Tag' : 'Multi-Tag';
+                if (!camera.calibrated_for_resolution) {
+                  trustSev = 'fault';
+                  trustText = 'Uncalibrated';
+                } else if (isUnknown) {
+                  trustSev = 'fault';
+                  trustText = 'NOT IN LAYOUT';
+                } else if (highAmb) {
+                  trustSev = 'warn';
+                  trustText = 'High Ambiguity';
+                } else if (!tag.valid) {
+                  trustSev = 'fault';
+                  trustText = `Rejected (${tag.reject_reason || 'invalid'})`;
+                } else if (result?.is_single_tag) {
+                  trustSev = 'warn';
+                  trustText = 'Single-Tag Low Trust';
+                }
+
+                return (
+                  <tr
+                    key={`${tag.tag_id}-${idx}`}
+                    className={rowClass}
+                    onClick={() =>
+                      onSelectTag(isSelected ? null : tag.tag_id)
+                    }
+                  >
+                    <th scope="row">
+                      <button
+                        type="button"
+                        className="btn btn-compact"
+                        aria-pressed={isSelected}
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          onSelectTag(isSelected ? null : tag.tag_id);
+                        }}
+                      >
+                        #{tag.tag_id}
+                      </button>
+                    </th>
+                    <td data-label="Distance" className="mono">
+                      {Number.isFinite(tag.range_m) && tag.range_m > 0
+                        ? `${tag.range_m.toFixed(2)} m`
+                        : '—'}
+                    </td>
+                    <td data-label="Ambiguity" className="mono">
+                      {Number.isFinite(tag.ambiguity)
+                        ? tag.ambiguity.toFixed(3)
+                        : '—'}
+                    </td>
+                    <td data-label="Reproj Error" className="mono">
+                      {Number.isFinite(tag.reprojection_error_px)
+                        ? `${tag.reprojection_error_px.toFixed(2)} px`
+                        : '—'}
+                    </td>
+                    <td data-label="Decision Margin" className="mono">
+                      {Number.isFinite(tag.decision_margin)
+                        ? tag.decision_margin.toFixed(1)
+                        : '—'}
+                    </td>
+                    <td data-label="Trust">
+                      <StatusBadge severity={trustSev} label={trustText} />
+                    </td>
+                  </tr>
+                );
+              })
+            )}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
+}

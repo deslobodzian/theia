@@ -1,14 +1,17 @@
 import react from '@vitejs/plugin-react';
 import {defineConfig} from 'vite';
 
+const backendTarget = process.env.VITE_VISION_SERVER ?? 'http://127.0.0.1:5811';
+const wsTarget = backendTarget.replace(/^http/, 'ws');
+
 export default defineConfig({
   plugins: [react()],
   server: {
     port: 5173,
     proxy: {
-      '/api': 'http://localhost:5805',
+      '/api': backendTarget,
       '/ws': {
-        target: 'ws://localhost:5805',
+        target: wsTarget,
         ws: true,
       },
     },

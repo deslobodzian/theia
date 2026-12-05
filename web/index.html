@@ -1,10 +1,19 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="light">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="light dark" />
-    <title>Vision — Live Detection &amp; Localization Console</title>
+    <meta name="color-scheme" content="light" />
+    <script>
+      try {
+        var savedScheme = localStorage.getItem('vision-color-scheme');
+        var scheme = savedScheme === 'dark' ? 'dark' : 'light';
+        var meta = document.querySelector('meta[name="color-scheme"]');
+        if (meta) meta.setAttribute('content', scheme);
+        document.documentElement.dataset.theme = scheme;
+      } catch (e) {}
+    </script>
+    <title>FRC Vision Console — Multi-Camera AprilTag Telemetry</title>
   </head>
   <body>
     <div id="root"></div>

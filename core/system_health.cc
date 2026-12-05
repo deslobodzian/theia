@@ -1,0 +1,305 @@
+#include "core/system_health.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+#include <string>
+
+#include <sys/resource.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_host.h>
+#include <mach/processor_info.h>
+#include <sys/sysctl.h>
+#endif
+
+namespace vision {
+namespace {
+
+int64_t DefaultProcessStartNs() noexcept {
+  static const int64_t kStartNs = steady_now_ns();
+  return kStartNs;
+}
+
+double QueryOsUptimeSeconds() noexcept {
+#if defined(__APPLE__)
+  struct timeval boottime {};
+  size_t len = sizeof(boottime);
+  int mib[2] = {CTL_KERN, KERN_BOOTTIME};
+  if (::sysctl(mib, 2, &boottime, &len, nullptr, 0) == 0 &&
+      boottime.tv_sec > 0) {
+    struct timeval now {};
+    if (::gettimeofday(&now, nullptr) == 0) {
+      const double sec = static_cast<double>(now.tv_sec - boottime.tv_sec) +
+                         static_cast<double>(now.tv_usec - boottime.tv_usec) *
+                             1e-6;
+      return std::max(0.0, sec);
+    }
+  }
+  return 0.0;
+#elif defined(__linux__)
+  std::ifstream in("/proc/uptime");
+  double uptime = 0.0;
+  if (in >> uptime && std::isfinite(uptime)) {
+    return std::max(0.0, uptime);
+  }
+  return 0.0;
+#else
+  return 0.0;
+#endif
+}
+
+double QueryMemoryRssMb() noexcept {
+#if defined(__APPLE__)
+  mach_task_basic_info_data_t info{};
+  mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+  if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS) {
+    return static_cast<double>(info.resident_size) / (1024.0 * 1024.0);
+  }
+  struct rusage ru {};
+  if (::getrusage(RUSAGE_SELF, &ru) == 0) {
+    // On macOS ru_maxrss is in bytes.
+    return static_cast<double>(ru.ru_maxrss) / (1024.0 * 1024.0);
+  }
+  return 0.0;
+#elif defined(__linux__)
+  std::ifstream statm("/proc/self/statm");
+  uint64_t size_pages = 0;
+  uint64_t rss_pages = 0;
+  if (statm >> size_pages >> rss_pages) {
+    const long page_size = ::sysconf(_SC_PAGESIZE);
+    if (page_size > 0) {
+      return static_cast<double>(rss_pages) * static_cast<double>(page_size) /
+             (1024.0 * 1024.0);
+    }
+  }
+  struct rusage ru {};
+  if (::getrusage(RUSAGE_SELF, &ru) == 0) {
+    // On Linux ru_maxrss is in KiB.
+    return static_cast<double>(ru.ru_maxrss) / 1024.0;
+  }
+  return 0.0;
+#else
+  return 0.0;
+#endif
+}
+
+double QueryLoadAvg1m() noexcept {
+  double loads[3] = {0.0, 0.0, 0.0};
+  if (::getloadavg(loads, 1) == 1 && std::isfinite(loads[0])) {
+    return std::max(0.0, loads[0]);
+  }
+  return 0.0;
+}
+
+double QueryProcessCpuSeconds() noexcept {
+  struct rusage ru {};
+  if (::getrusage(RUSAGE_SELF, &ru) == 0) {
+    const double user_s = static_cast<double>(ru.ru_utime.tv_sec) +
+                          static_cast<double>(ru.ru_utime.tv_usec) * 1e-6;
+    const double sys_s = static_cast<double>(ru.ru_stime.tv_sec) +
+                         static_cast<double>(ru.ru_stime.tv_usec) * 1e-6;
+    return std::max(0.0, user_s + sys_s);
+  }
+  return 0.0;
+}
+
+bool QueryHostCpuTicks(uint64_t* busy_ticks, uint64_t* total_ticks) noexcept {
+  if (!busy_ticks || !total_ticks) return false;
+#if defined(__APPLE__)
+  host_cpu_load_info_data_t cpu_info{};
+  mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
+  if (host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO,
+                      reinterpret_cast<host_info_t>(&cpu_info),
+                      &count) != KERN_SUCCESS) {
+    return false;
+  }
+  const uint64_t user = cpu_info.cpu_ticks[CPU_STATE_USER];
+  const uint64_t sys = cpu_info.cpu_ticks[CPU_STATE_SYSTEM];
+  const uint64_t nice = cpu_info.cpu_ticks[CPU_STATE_NICE];
+  const uint64_t idle = cpu_info.cpu_ticks[CPU_STATE_IDLE];
+  *busy_ticks = user + sys + nice;
+  *total_ticks = user + sys + nice + idle;
+  return true;
+#elif defined(__linux__)
+  std::ifstream in("/proc/stat");
+  std::string cpu_label;
+  uint64_t user = 0, nice = 0, sys = 0, idle = 0, iowait = 0, irq = 0,
+           softirq = 0, steal = 0;
+  if (!(in >> cpu_label >> user >> nice >> sys >> idle >> iowait >> irq >>
+        softirq >> steal) ||
+      cpu_label != "cpu") {
+    return false;
+  }
+  const uint64_t idle_all = idle + iowait;
+  const uint64_t non_idle = user + nice + sys + irq + softirq + steal;
+  *busy_ticks = non_idle;
+  *total_ticks = idle_all + non_idle;
+  return true;
+#else
+  return false;
+#endif
+}
+
+double FallbackCpuPctFromLoad(double load_1m) noexcept {
+  const long ncpu = ::sysconf(_SC_NPROCESSORS_ONLN);
+  const double cores = (ncpu > 0) ? static_cast<double>(ncpu) : 1.0;
+  return std::clamp((load_1m / cores) * 100.0, 0.0, 100.0);
+}
+
+}  // namespace
+
+#if !defined(__APPLE__)
+ThermalState QueryPlatformThermalState() noexcept {
+#if defined(__linux__)
+  std::ifstream in("/sys/class/thermal/thermal_zone0/temp");
+  double milli_c = 0.0;
+  if (in >> milli_c && std::isfinite(milli_c) && milli_c > 0.0) {
+    const double c = (milli_c > 1000.0) ? (milli_c / 1000.0) : milli_c;
+    if (c >= 90.0) return ThermalState::kCritical;
+    if (c >= 80.0) return ThermalState::kSerious;
+    if (c >= 70.0) return ThermalState::kFair;
+  }
+#endif
+  return ThermalState::kNominal;
+}
+#endif
+
+nlohmann::json SystemHealth::ToJson() const {
+  return {
+      {"os_uptime_s", os_uptime_s},
+      {"process_uptime_s", process_uptime_s},
+      {"rebooted_recently", rebooted_recently},
+      {"thermal_state", std::string(ThermalStateToString(thermal_state))},
+      {"cpu_pct", cpu_pct},
+      {"process_cpu_pct", process_cpu_pct},
+      {"load_avg_1m", load_avg_1m},
+      {"memory_mb", memory_mb},
+  };
+}
+
+SystemHealth QuerySystemHealth(int64_t process_start_ns) {
+  const int64_t now_ns = steady_now_ns();
+  const int64_t start_ns =
+      (process_start_ns > 0) ? process_start_ns : DefaultProcessStartNs();
+  SystemHealth h;
+  h.sampled_at_ns = now_ns;
+  h.os_uptime_s = QueryOsUptimeSeconds();
+  h.process_uptime_s =
+      std::max(0.0, static_cast<double>(now_ns - start_ns) * 1e-9);
+  h.rebooted_recently = (h.os_uptime_s < kRecentOsRebootThresholdS) ||
+                        (h.process_uptime_s < kRecentProcessRestartThresholdS);
+  h.thermal_state = QueryPlatformThermalState();
+  h.load_avg_1m = QueryLoadAvg1m();
+  h.cpu_pct = FallbackCpuPctFromLoad(h.load_avg_1m);
+  h.memory_mb = QueryMemoryRssMb();
+  return h;
+}
+
+SystemHealthMonitor::SystemHealthMonitor(int64_t process_start_ns)
+    : process_start_ns_(process_start_ns > 0 ? process_start_ns
+                                             : steady_now_ns()) {
+  uint64_t busy = 0;
+  uint64_t total = 0;
+  if (QueryHostCpuTicks(&busy, &total)) {
+    has_prev_host_ticks_ = true;
+    prev_host_busy_ticks_ = busy;
+    prev_host_total_ticks_ = total;
+  }
+  prev_proc_wall_ns_ = steady_now_ns();
+  prev_proc_cpu_s_ = QueryProcessCpuSeconds();
+  has_prev_proc_cpu_ = true;
+}
+
+void SystemHealthMonitor::SetSimulatedReboot(
+    bool active, double simulated_os_uptime_s,
+    double simulated_process_uptime_s) {
+  std::lock_guard lock(mutex_);
+  simulated_reboot_active_ = active;
+  simulated_reboot_started_ns_ = steady_now_ns();
+  simulated_os_uptime_base_s_ = std::max(0.0, simulated_os_uptime_s);
+  simulated_process_uptime_base_s_ = std::max(0.0, simulated_process_uptime_s);
+}
+
+void SystemHealthMonitor::SetSimulatedThermalState(
+    std::optional<ThermalState> state) {
+  std::lock_guard lock(mutex_);
+  simulated_thermal_state_ = state;
+}
+
+void SystemHealthMonitor::ClearSimulatedOverrides() {
+  std::lock_guard lock(mutex_);
+  simulated_reboot_active_ = false;
+  simulated_thermal_state_.reset();
+}
+
+SystemHealth SystemHealthMonitor::Sample() {
+  std::lock_guard lock(mutex_);
+  const int64_t now_ns = steady_now_ns();
+
+  SystemHealth h;
+  h.sampled_at_ns = now_ns;
+  h.os_uptime_s = QueryOsUptimeSeconds();
+  h.process_uptime_s =
+      std::max(0.0, static_cast<double>(now_ns - process_start_ns_) * 1e-9);
+  h.thermal_state = QueryPlatformThermalState();
+  h.load_avg_1m = QueryLoadAvg1m();
+  h.memory_mb = QueryMemoryRssMb();
+
+  // Compute host CPU % from tick delta if available, else load average fallback.
+  uint64_t busy = 0;
+  uint64_t total = 0;
+  if (QueryHostCpuTicks(&busy, &total)) {
+    if (has_prev_host_ticks_ && total > prev_host_total_ticks_ &&
+        busy >= prev_host_busy_ticks_) {
+      const uint64_t d_busy = busy - prev_host_busy_ticks_;
+      const uint64_t d_total = total - prev_host_total_ticks_;
+      h.cpu_pct = std::clamp(
+          100.0 * static_cast<double>(d_busy) / static_cast<double>(d_total),
+          0.0, 100.0);
+    } else {
+      h.cpu_pct = FallbackCpuPctFromLoad(h.load_avg_1m);
+    }
+    prev_host_busy_ticks_ = busy;
+    prev_host_total_ticks_ = total;
+    has_prev_host_ticks_ = true;
+  } else {
+    h.cpu_pct = FallbackCpuPctFromLoad(h.load_avg_1m);
+  }
+
+  // Compute vision process CPU % (can exceed 100% on multi-core, clamp to cores*100).
+  const double proc_cpu_s = QueryProcessCpuSeconds();
+  if (has_prev_proc_cpu_ && now_ns > prev_proc_wall_ns_) {
+    const double dt_s = static_cast<double>(now_ns - prev_proc_wall_ns_) * 1e-9;
+    const double d_cpu = std::max(0.0, proc_cpu_s - prev_proc_cpu_s_);
+    if (dt_s > 1e-3) {
+      h.process_cpu_pct = std::max(0.0, (d_cpu / dt_s) * 100.0);
+    }
+  }
+  prev_proc_wall_ns_ = now_ns;
+  prev_proc_cpu_s_ = proc_cpu_s;
+  has_prev_proc_cpu_ = true;
+
+  if (simulated_reboot_active_) {
+    const double sim_elapsed_s =
+        std::max(0.0, static_cast<double>(now_ns - simulated_reboot_started_ns_) *
+                          1e-9);
+    h.os_uptime_s = simulated_os_uptime_base_s_ + sim_elapsed_s;
+    h.process_uptime_s = simulated_process_uptime_base_s_ + sim_elapsed_s;
+  }
+  if (simulated_thermal_state_.has_value()) {
+    h.thermal_state = *simulated_thermal_state_;
+  }
+
+  h.rebooted_recently = (h.os_uptime_s < kRecentOsRebootThresholdS) ||
+                        (h.process_uptime_s < kRecentProcessRestartThresholdS);
+  return h;
+}
+
+}  // namespace vision

@@ -30,7 +30,7 @@ enum class Nt4TypeId : int32_t {
 using Nt4Value =
     std::variant<bool, double, int64_t, float, std::string,
                  std::vector<uint8_t>, std::vector<double>,
-                 std::vector<int64_t>>;
+                 std::vector<int64_t>, std::vector<std::string>>;
 
 struct Nt4BinaryFrame {
   int64_t topic_id{0};  // -1 for RTT timestamp sync
@@ -46,9 +46,17 @@ std::string Base64Encode(const uint8_t* data, size_t len);
 // Converts FRC team number (e.g. 5687) to standard RoboRIO IP ("10.56.87.2").
 std::string TeamNumberToRoboRioIp(int team_number);
 
+// Sanitizes a camera name or identifier into a safe NT4 topic path segment
+// containing only [a-zA-Z0-9_-] (no spaces or slashes).
+std::string SanitizeNt4TopicSegment(std::string_view raw);
+
 // Exact WPILib struct binary encoders (little-endian IEEE 754 doubles):
-//   struct:Pose2d -> 24 bytes: [x_m, y_m, yaw_rad]
-//   struct:Pose3d -> 56 bytes: [x_m, y_m, z_m, qw, qx, qy, qz]
+//   struct:Rotation2d ->  8 bytes: [yaw_rad]
+//   struct:Pose2d     -> 24 bytes: [x_m, y_m, yaw_rad]
+//   struct:Pose3d     -> 56 bytes: [x_m, y_m, z_m, qw, qx, qy, qz]
+std::vector<uint8_t> EncodeWpilibRotation2dStruct(double yaw_rad);
+std::optional<double> DecodeWpilibRotation2dStruct(const uint8_t* data,
+                                                   size_t len);
 std::vector<uint8_t> EncodeWpilibPose2dStruct(const Pose2d& p);
 std::vector<uint8_t> EncodeWpilibPose3dStruct(const Pose3d& p);
 std::optional<Pose2d> DecodeWpilibPose2dStruct(const uint8_t* data, size_t len);
