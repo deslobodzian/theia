@@ -584,6 +584,7 @@ class V4L2CameraSource final : public CameraSource {
       Xioctl(fd, VIDIOC_QBUF, &buf);
     }
 
+    running_.store(false, std::memory_order_release);
     active_fd_.store(-1, std::memory_order_release);
     Xioctl(fd, VIDIOC_STREAMOFF, &type);
     for (auto& b : bufs) {
