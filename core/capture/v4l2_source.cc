@@ -196,13 +196,17 @@ class V4L2CameraSource final : public CameraSource {
   }
 
   bool Start() override {
-    if (running_.exchange(true)) return true;
+    std::lock_guard lock(lifecycle_mu_);
+    if (running_.load(std::memory_order_acquire)) return true;
+    if (thread_.joinable()) thread_.join();
+    running_.store(true, std::memory_order_release);
     thread_ = std::thread([this]() { RunLoop(); });
     return true;
   }
 
   void Stop() override {
-    if (!running_.exchange(false)) return;
+    std::lock_guard lock(lifecycle_mu_);
+    running_.store(false, std::memory_order_release);
     if (thread_.joinable()) thread_.join();
   }
 
@@ -591,6 +595,7 @@ class V4L2CameraSource final : public CameraSource {
   }
 
   CameraSourceConfig config_;
+  std::mutex lifecycle_mu_;
   mutable std::mutex mutex_;
   CameraMode requested_mode_;
   CameraMode negotiated_mode_;

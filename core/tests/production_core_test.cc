@@ -1121,6 +1121,38 @@ TEST(RecordingTest, ThreadSafePruneStartupScanAndDelete) {
   std::filesystem::remove_all(tmp_dir);
 }
 
+#if defined(__linux__)
+TEST(V4L2SourceTest, FailedOpenJoinsThreadCleanlyOnStopAndRestart) {
+  CameraSourceConfig cfg;
+  cfg.device_path = "/dev/nonexistent_v4l2_device_for_test";
+  cfg.name = "missing-cam";
+  cfg.width = 640;
+  cfg.height = 480;
+  cfg.fps = 30.0;
+
+  auto src = CreatePlatformCameraSource(cfg);
+  ASSERT_NE(src, nullptr);
+  ASSERT_TRUE(src->Start());
+  for (int i = 0; i < 100 && src->fault() == CameraFault::kNone; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_EQ(src->fault(), CameraFault::kBusDropped);
+  EXPECT_FALSE(src->IsRunning());
+
+  // Calling Start() again after RunLoop() exited early must join the old
+  // thread cleanly rather than invoking std::terminate().
+  ASSERT_TRUE(src->Start());
+  for (int i = 0; i < 100 && src->IsRunning(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_EQ(src->fault(), CameraFault::kBusDropped);
+
+  // Stop() and destruction must join the exited worker thread cleanly.
+  src->Stop();
+  src.reset();
+}
+#endif
+
 #if defined(__APPLE__)
 TEST(UvcMacosTest, ParsesAVFoundationUniqueIdAndFailsGracefullyForNonUvc) {
   const auto full = ParseAVFoundationUniqueId("0x142000000c456366");
