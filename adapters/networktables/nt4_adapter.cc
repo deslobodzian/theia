@@ -373,8 +373,12 @@ bool NetworkTablesAdapter::SendAll(int sock, const uint8_t* data, size_t len) {
                              0
 #endif
     );
-    if (n <= 0) return false;
-    sent += static_cast<size_t>(n);
+    if (n > 0) {
+      sent += static_cast<size_t>(n);
+      continue;
+    }
+    if (n < 0 && errno == EINTR) continue;
+    return false;
   }
   return true;
 }
@@ -431,7 +435,9 @@ bool NetworkTablesAdapter::PublishWpilibSchemas(int sock) {
   return true;
 }
 
-bool NetworkTablesAdapter::ConnectOnce(int& sock_out) {
+bool NetworkTablesAdapter::ConnectOnce(int& sock_out,
+                                       std::vector<uint8_t>& initial_rx_out) {
+  initial_rx_out.clear();
   NetworkTablesConfig cfg;
   {
     std::lock_guard lock(mutex_);
@@ -521,21 +527,62 @@ bool NetworkTablesAdapter::ConnectOnce(int& sock_out) {
 
   std::string resp;
   char buf[1024];
-  while (resp.find("\r\n\r\n") == std::string::npos && resp.size() < 8192) {
+  size_t hdr_end = std::string::npos;
+  while (hdr_end == std::string::npos && resp.size() < 8192) {
     const ssize_t n = ::recv(sock, buf, sizeof(buf), 0);
+    if (n < 0 && errno == EINTR) continue;
     if (n <= 0) {
       ::close(sock);
       return false;
     }
     resp.append(buf, static_cast<size_t>(n));
+    hdr_end = resp.find("\r\n\r\n");
   }
-  if (resp.find("101") == std::string::npos ||
-      resp.find(expected_accept) == std::string::npos) {
+  if (hdr_end == std::string::npos) {
+    ::close(sock);
+    return false;
+  }
+  const std::string_view hdr_view(resp.data(), hdr_end);
+  if (hdr_view.find("101") == std::string_view::npos ||
+      hdr_view.find(expected_accept) == std::string_view::npos) {
     ::close(sock);
     return false;
   }
 
+  // Preserve any WebSocket frame bytes that arrived coalesced with the HTTP 101
+  // upgrade response so initial announce/value frames are never dropped.
+  const size_t trailing_off = hdr_end + 4;
+  if (trailing_off < resp.size()) {
+    initial_rx_out.assign(
+        reinterpret_cast<const uint8_t*>(resp.data() + trailing_off),
+        reinterpret_cast<const uint8_t*>(resp.data() + resp.size()));
+  }
+
   sock_out = sock;
+  return true;
+}
+
+bool NetworkTablesAdapter::ProcessRxFrames(int& sock,
+                                           std::vector<uint8_t>& rx_buf) {
+  WsFrame frame;
+  while (TryDecodeWsFrame(rx_buf, frame)) {
+    if (frame.opcode == WsOpcode::kText) {
+      HandleIncomingText(
+          std::string(frame.payload.begin(), frame.payload.end()));
+    } else if (frame.opcode == WsOpcode::kBinary) {
+      HandleIncomingBinary(frame.payload);
+    } else if (frame.opcode == WsOpcode::kPing) {
+      auto pong = EncodeWsFrame(WsOpcode::kPong, frame.payload.data(),
+                                frame.payload.size(), /*masked=*/true);
+      if (!SendAll(sock, pong.data(), pong.size())) {
+        DisconnectSocket(sock);
+        return false;
+      }
+    } else if (frame.opcode == WsOpcode::kClose) {
+      DisconnectSocket(sock);
+      return false;
+    }
+  }
   return true;
 }
 
@@ -681,7 +728,8 @@ void NetworkTablesAdapter::IoLoop() {
     }
 
     if (sock < 0) {
-      if (!ConnectOnce(sock)) {
+      std::vector<uint8_t> initial_rx;
+      if (!ConnectOnce(sock, initial_rx)) {
         int sleep_ms = 500;
         {
           std::lock_guard lock(mutex_);
@@ -697,7 +745,7 @@ void NetworkTablesAdapter::IoLoop() {
 
       connected_.store(true, std::memory_order_release);
       has_rtt_sync_.store(false, std::memory_order_release);
-      rx_buf.clear();
+      rx_buf = std::move(initial_rx);
       const int64_t connect_ns = steady_now_ns();
       {
         std::lock_guard lock(mutex_);
@@ -755,6 +803,12 @@ void NetworkTablesAdapter::IoLoop() {
         continue;
       }
       last_rtt_ping_ns = connect_ns;
+
+      // Process any WebSocket frames that arrived coalesced with HTTP 101
+      // without waiting for another POLLIN wakeup.
+      if (!rx_buf.empty() && !ProcessRxFrames(sock, rx_buf)) {
+        continue;
+      }
     }
 
     // Drain outgoing control + binary frames (fail-fast disconnect on TX error)
@@ -814,35 +868,23 @@ void NetworkTablesAdapter::IoLoop() {
     pollfd pfd{.fd = sock, .events = POLLIN, .revents = 0};
     const int pr = ::poll(&pfd, 1, 15);
     if (pr < 0) {
+      if (errno == EINTR) continue;
       DisconnectSocket(sock);
       continue;
     }
     if (pr > 0 && (pfd.revents & (POLLIN | POLLERR | POLLHUP))) {
       uint8_t tmp[4096];
       const ssize_t n = ::recv(sock, tmp, sizeof(tmp), 0);
+      if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+        continue;
+      }
       if (n <= 0) {
         DisconnectSocket(sock);
         continue;
       }
       rx_buf.insert(rx_buf.end(), tmp, tmp + n);
-      WsFrame frame;
-      while (TryDecodeWsFrame(rx_buf, frame)) {
-        if (frame.opcode == WsOpcode::kText) {
-          HandleIncomingText(
-              std::string(frame.payload.begin(), frame.payload.end()));
-        } else if (frame.opcode == WsOpcode::kBinary) {
-          HandleIncomingBinary(frame.payload);
-        } else if (frame.opcode == WsOpcode::kPing) {
-          auto pong = EncodeWsFrame(WsOpcode::kPong, frame.payload.data(),
-                                    frame.payload.size(), /*masked=*/true);
-          if (!SendAll(sock, pong.data(), pong.size())) {
-            DisconnectSocket(sock);
-            break;
-          }
-        } else if (frame.opcode == WsOpcode::kClose) {
-          DisconnectSocket(sock);
-          break;
-        }
+      if (!ProcessRxFrames(sock, rx_buf)) {
+        continue;
       }
     }
   }

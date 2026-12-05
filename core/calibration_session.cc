@@ -359,6 +359,20 @@ double HuberWeight(double e, double delta) noexcept {
   return delta / e;
 }
 
+// Tikhonov prior weights (in pixel^2 cost units) for Kannala-Brandt fisheye
+// distortion coefficients [k1, k2, k3, k4]. Because the odd-power basis
+// {theta^3, theta^5, theta^7, theta^9} is strongly collinear at moderate
+// calibration angles (theta <= ~45 deg), an unscaled 1e-5 weight on k3/k4
+// allows alternating-sign Runge oscillations that blow up corner distortion by
+// tens to hundreds of pixels while barely changing interior RMS. In pixel^2
+// units (sigma_px ~ 0.15-0.25 px), w_k3 = 10.0 and w_k4 = 50.0 correspond to
+// physical priors sigma(k3) ~ 0.05-0.08 and sigma(k4) ~ 0.02-0.035, damping
+// unexcited high-order modes while leaving wide-FOV (>60 deg) fits unbiased.
+std::array<double, 4> KannalaBrandtRegWeights(double dist_reg_weight) noexcept {
+  if (!(dist_reg_weight > 0.0)) return {0.0, 0.0, 0.0, 0.0};
+  return {dist_reg_weight, dist_reg_weight, 10.0, 50.0};
+}
+
 double ComputeReprojCost(const std::vector<CalibrationFrameSample>& samples,
                          const gpu_apriltags::CameraModel& cam,
                          const std::vector<gpu_apriltags::SE3>& poses,
@@ -409,11 +423,10 @@ double ComputeReprojCost(const std::vector<CalibrationFrameSample>& samples,
              cam.p2 * cam.p2 + 2.0 * cam.k3 * cam.k3);
     } else if (cam.distortion_model ==
                gpu_apriltags::DistortionModel::KannalaBrandt) {
-      reg = 0.5 * dist_reg_weight *
-            (cam.fisheye_k[0] * cam.fisheye_k[0] +
-             cam.fisheye_k[1] * cam.fisheye_k[1] +
-             10.0 * cam.fisheye_k[2] * cam.fisheye_k[2] +
-             10.0 * cam.fisheye_k[3] * cam.fisheye_k[3]);
+      const auto dweights = KannalaBrandtRegWeights(dist_reg_weight);
+      for (int d = 0; d < 4; ++d) {
+        reg += 0.5 * dweights[d] * cam.fisheye_k[d] * cam.fisheye_k[d];
+      }
     }
   }
   return loss_sum + reg;
@@ -577,9 +590,7 @@ void RunBundleAdjustmentLM(const std::vector<CalibrationFrameSample>& samples,
           gc[static_cast<size_t>(4 + d)] += dweights[d] * dvals[d];
         }
       } else {
-        const std::array<double, 4> dweights = {
-            dist_reg_weight, dist_reg_weight, 10.0 * dist_reg_weight,
-            10.0 * dist_reg_weight};
+        const auto dweights = KannalaBrandtRegWeights(dist_reg_weight);
         for (int d = 0; d < 4; ++d) {
           U[static_cast<size_t>((4 + d) * P + (4 + d))] += dweights[d];
           gc[static_cast<size_t>(4 + d)] += dweights[d] * cam.fisheye_k[d];

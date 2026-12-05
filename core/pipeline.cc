@@ -31,6 +31,25 @@ std::string RoiModeToString(gpu_apriltags::RoiMode m) {
   return "auto_tile";
 }
 
+std::string PredictBackendName(const DetectorSettings& settings) {
+  const std::string& requested = settings.backend;
+  const bool wants_gpu = (requested == "auto" || requested == "metal" ||
+                          requested == "sparse" || requested == "esm");
+  if (wants_gpu && IsMetalGpuDetectorAvailable()) {
+    if (requested == "esm" ||
+        settings.gpu_roi_mode == gpu_apriltags::RoiMode::DirectEsmTracking) {
+      return "gpu-metal-esm";
+    }
+    if (requested == "sparse" ||
+        settings.gpu_pipeline_mode ==
+            gpu_apriltags::PipelineMode::SparseMegakernel) {
+      return "gpu-metal-sparse";
+    }
+    return "gpu-metal-dense";
+  }
+  return "cpu-apriltag3";
+}
+
 gpu_apriltags::CameraModel SafeDetectionCameraModel(
     const gpu_apriltags::CameraModel& cam, uint32_t width, uint32_t height) {
   if (cam.width == static_cast<int>(width) &&
@@ -206,7 +225,8 @@ VisionPipeline::VisionPipeline(PipelineConfig config,
                                std::shared_ptr<DetectorBackend> custom_backend)
     : config_(std::move(config)),
       backend_(std::move(custom_backend)),
-      custom_backend_injected_(backend_ != nullptr) {
+      custom_backend_injected_(backend_ != nullptr),
+      applied_backend_mode_(config_.detector.backend) {
   if (config_.calibrated && config_.enforce_calibrated_size &&
       (config_.camera_model.width <= 0 || config_.camera_model.height <= 0)) {
     throw std::invalid_argument(
@@ -214,8 +234,9 @@ VisionPipeline::VisionPipeline(PipelineConfig config,
         "positive when enforce_calibrated_size is true");
   }
   if (!backend_) {
-    RebuildBackendLocked();
+    RebuildBackendLocked(config_);
   }
+  active_backend_name_ = backend_ ? backend_->name() : "none";
 }
 
 VisionPipeline::~VisionPipeline() = default;
@@ -224,85 +245,83 @@ bool VisionPipeline::IsGpuBackendAvailable() noexcept {
   return IsMetalGpuDetectorAvailable();
 }
 
-void VisionPipeline::RebuildBackendLocked() {
+void VisionPipeline::RebuildBackendLocked(const PipelineConfig& cfg) {
   if (custom_backend_injected_) return;
-  const std::string& requested = config_.detector.backend;
+  const std::string& requested = cfg.detector.backend;
   const bool wants_gpu = (requested == "auto" || requested == "metal" ||
                           requested == "sparse" || requested == "esm");
   if (wants_gpu && IsMetalGpuDetectorAvailable()) {
     const auto safe_cam =
-        (config_.camera_model.width > 0 && config_.camera_model.height > 0 &&
-         config_.camera_model.fx > 0.0 && config_.camera_model.fy > 0.0)
-            ? config_.camera_model
+        (cfg.camera_model.width > 0 && cfg.camera_model.height > 0 &&
+         cfg.camera_model.fx > 0.0 && cfg.camera_model.fy > 0.0)
+            ? cfg.camera_model
             : gpu_apriltags::CameraModel::make_pinhole(800.0, 800.0, 640.0,
                                                        360.0, 1280, 720);
-    backend_ = CreateGpuAprilTagBackend(config_.detector, safe_cam);
+    backend_ = CreateGpuAprilTagBackend(cfg.detector, safe_cam);
     if (backend_) return;
   }
   if (requested == "metal" || requested == "sparse" || requested == "esm") {
     if (!IsMetalGpuDetectorAvailable()) {
       // Graceful fallback to CPU on Linux / non-Metal hosts.
-      backend_ = CreateCpuAprilTagBackend(config_.detector,
-                                          config_.on_thread_start);
+      backend_ = CreateCpuAprilTagBackend(cfg.detector, cfg.on_thread_start);
       return;
     }
   }
-  backend_ = CreateCpuAprilTagBackend(config_.detector, config_.on_thread_start);
+  backend_ = CreateCpuAprilTagBackend(cfg.detector, cfg.on_thread_start);
 }
 
 void VisionPipeline::AddCustomDetector(std::string name,
                                        CustomDetectorHook hook) {
-  std::lock_guard lock(mutex_);
+  std::lock_guard lock(config_mu_);
   custom_detectors_.emplace_back(std::move(name), std::move(hook));
 }
 
 void VisionPipeline::UpdateDetectorSettings(const DetectorSettings& settings) {
-  std::lock_guard lock(mutex_);
-  const bool backend_switched = (settings.backend != config_.detector.backend);
+  std::lock_guard lock(config_mu_);
+  if (settings == config_.detector) return;
   config_.detector = settings;
-  if (backend_switched && !custom_backend_injected_) {
-    RebuildBackendLocked();
-  } else if (backend_) {
-    backend_->UpdateSettings(settings);
+  ++detector_settings_version_;
+  if (!custom_backend_injected_) {
+    active_backend_name_ = PredictBackendName(settings);
   }
 }
 
 void VisionPipeline::UpdateCameraModel(
     const gpu_apriltags::CameraModel& camera_model) {
-  std::lock_guard lock(mutex_);
+  std::lock_guard lock(config_mu_);
   config_.camera_model = camera_model;
 }
 
 void VisionPipeline::UpdateCalibration(
     const gpu_apriltags::CameraModel& camera_model, bool calibrated) {
-  std::lock_guard lock(mutex_);
+  std::lock_guard lock(config_mu_);
   config_.camera_model = camera_model;
   config_.calibrated = calibrated;
 }
 
 void VisionPipeline::SetCalibrated(bool calibrated) {
-  std::lock_guard lock(mutex_);
+  std::lock_guard lock(config_mu_);
   config_.calibrated = calibrated;
 }
 
 void VisionPipeline::UpdateExtrinsics(const CameraExtrinsics& extrinsics) {
-  std::lock_guard lock(mutex_);
+  std::lock_guard lock(config_mu_);
   config_.extrinsics = extrinsics;
 }
 
 void VisionPipeline::UpdateFieldLayout(const FieldLayout& layout) {
-  std::lock_guard lock(mutex_);
+  std::lock_guard lock(config_mu_);
   config_.layout = layout;
 }
 
 PipelineConfig VisionPipeline::GetConfigSnapshot() const {
-  std::lock_guard lock(mutex_);
+  std::lock_guard lock(config_mu_);
   return config_;
 }
 
 std::string VisionPipeline::ActiveBackendName() const {
-  std::lock_guard lock(mutex_);
-  return backend_ ? backend_->name() : "none";
+  std::lock_guard lock(config_mu_);
+  return active_backend_name_;
 }
 
 uint64_t VisionPipeline::frame_size_rejected_count() const noexcept {
@@ -314,10 +333,37 @@ FrameResult VisionPipeline::ProcessFrame(
     const gpu_apriltags::RollingShutterMotion* rolling_shutter) {
   const int64_t t_start = steady_now_ns();
 
-  std::lock_guard lock(mutex_);
+  std::lock_guard proc_lock(process_mu_);
+  PipelineConfig cfg;
+  std::vector<std::pair<std::string, CustomDetectorHook>> custom_hooks;
+  uint64_t det_ver = 0;
+  {
+    std::lock_guard cfg_lock(config_mu_);
+    cfg = config_;
+    custom_hooks = custom_detectors_;
+    det_ver = detector_settings_version_;
+  }
+
+  if (det_ver != applied_detector_version_) {
+    const bool backend_switched =
+        (cfg.detector.backend != applied_backend_mode_);
+    if (backend_switched && !custom_backend_injected_) {
+      RebuildBackendLocked(cfg);
+    } else if (backend_) {
+      backend_->UpdateSettings(cfg.detector);
+    }
+    applied_detector_version_ = det_ver;
+    applied_backend_mode_ = cfg.detector.backend;
+    const std::string bname = backend_ ? backend_->name() : "none";
+    std::lock_guard cfg_lock(config_mu_);
+    if (detector_settings_version_ == det_ver) {
+      active_backend_name_ = bname;
+    }
+  }
+
   FrameResult result;
-  result.camera_id = config_.camera_id;
-  result.camera_name = config_.camera_name;
+  result.camera_id = cfg.camera_id;
+  result.camera_name = cfg.camera_name;
   result.sequence_number = frame.sequence_number();
   result.capture_time_ns = frame.capture_time_ns();
   result.width = frame.width();
@@ -346,21 +392,21 @@ FrameResult VisionPipeline::ProcessFrame(
   }
 
   const bool size_matches =
-      (static_cast<int>(frame.width()) == config_.camera_model.width &&
-       static_cast<int>(frame.height()) == config_.camera_model.height &&
-       config_.camera_model.fx > 0.0 && config_.camera_model.fy > 0.0);
-  const bool is_calibrated_for_res = config_.calibrated && size_matches;
+      (static_cast<int>(frame.width()) == cfg.camera_model.width &&
+       static_cast<int>(frame.height()) == cfg.camera_model.height &&
+       cfg.camera_model.fx > 0.0 && cfg.camera_model.fy > 0.0);
+  const bool is_calibrated_for_res = cfg.calibrated && size_matches;
   result.calibrated_for_resolution = is_calibrated_for_res;
 
-  if (config_.calibrated && config_.enforce_calibrated_size && !size_matches) {
+  if (cfg.calibrated && cfg.enforce_calibrated_size && !size_matches) {
     frame_size_rejected_count_.fetch_add(1, std::memory_order_relaxed);
     result.success = false;
     result.pose_trust = "uncalibrated";
     result.error_message =
         "frame size " + std::to_string(frame.width()) + "x" +
         std::to_string(frame.height()) + " does not match calibrated size " +
-        std::to_string(config_.camera_model.width) + "x" +
-        std::to_string(config_.camera_model.height);
+        std::to_string(cfg.camera_model.width) + "x" +
+        std::to_string(cfg.camera_model.height);
     finalize_timing();
     return result;
   }
@@ -379,7 +425,7 @@ FrameResult VisionPipeline::ProcessFrame(
           : frame.width();
 
   const auto detect_cam =
-      SafeDetectionCameraModel(config_.camera_model, frame.width(), frame.height());
+      SafeDetectionCameraModel(cfg.camera_model, frame.width(), frame.height());
 
   // 1. Run AprilTag detector backend (Metal GPU or CPU fallback)
   if (backend_) {
@@ -391,7 +437,7 @@ FrameResult VisionPipeline::ProcessFrame(
   }
 
   // 2. Run any registered custom / neural / color object detectors
-  for (const auto& [name, hook] : custom_detectors_) {
+  for (const auto& [name, hook] : custom_hooks) {
     if (!hook) continue;
     auto extra = hook(frame, gray);
     result.objects.insert(result.objects.end(),
@@ -413,15 +459,15 @@ FrameResult VisionPipeline::ProcessFrame(
     // 3D pose solving until this resolution has a valid calibration.
     uint32_t rejected = 0;
     for (auto& td : result.tags) {
-      if (td.hamming > config_.detector.max_hamming) {
+      if (td.hamming > cfg.detector.max_hamming) {
         td.valid = false;
         td.reject_reason = "hamming";
         ++rejected;
-      } else if (td.decision_margin < config_.detector.min_decision_margin) {
+      } else if (td.decision_margin < cfg.detector.min_decision_margin) {
         td.valid = false;
         td.reject_reason = "decision_margin";
         ++rejected;
-      } else if (!config_.layout.FindTag(td.tag_id)) {
+      } else if (!cfg.layout.FindTag(td.tag_id)) {
         td.valid = false;
         td.reject_reason = "not_in_layout";
         record_unknown_tag(td.tag_id);
@@ -449,7 +495,7 @@ FrameResult VisionPipeline::ProcessFrame(
   bool rejected_for_ambiguity = false;
   double rejected_ambiguity_ratio = 0.0;
 
-  const auto T_robot_cam = config_.extrinsics.ToRobotFromCamera();
+  const auto T_robot_cam = cfg.extrinsics.ToRobotFromCamera();
   const auto T_cam_robot = T_robot_cam.inverse();
 
   gpu_apriltags::SingleTagPoseOptions single_opts;
@@ -457,19 +503,19 @@ FrameResult VisionPipeline::ProcessFrame(
 
   for (size_t i = 0; i < result.tags.size(); ++i) {
     auto& td = result.tags[i];
-    if (td.hamming > config_.detector.max_hamming) {
+    if (td.hamming > cfg.detector.max_hamming) {
       td.valid = false;
       td.reject_reason = "hamming";
       ++rejected;
       continue;
     }
-    if (td.decision_margin < config_.detector.min_decision_margin) {
+    if (td.decision_margin < cfg.detector.min_decision_margin) {
       td.valid = false;
       td.reject_reason = "decision_margin";
       ++rejected;
       continue;
     }
-    if (config_.detector.min_tag_px > 0) {
+    if (cfg.detector.min_tag_px > 0) {
       double max_edge = 0.0;
       for (int c = 0; c < 4; ++c) {
         const int nxt = (c + 1) % 4;
@@ -479,14 +525,14 @@ FrameResult VisionPipeline::ProcessFrame(
                           td.corners_px[static_cast<size_t>(c)][1];
         max_edge = std::max(max_edge, std::hypot(dx, dy));
       }
-      if (max_edge < static_cast<double>(config_.detector.min_tag_px)) {
+      if (max_edge < static_cast<double>(cfg.detector.min_tag_px)) {
         td.valid = false;
         td.reject_reason = "min_tag_px";
         ++rejected;
         continue;
       }
     }
-    const FieldTag* layout_tag = config_.layout.FindTag(td.tag_id);
+    const FieldTag* layout_tag = cfg.layout.FindTag(td.tag_id);
     if (!layout_tag) {
       td.valid = false;
       td.reject_reason = "not_in_layout";
@@ -502,7 +548,7 @@ FrameResult VisionPipeline::ProcessFrame(
     obs.decision_margin = td.decision_margin;
     obs.hamming = td.hamming;
     obs.timestamp_s = static_cast<double>(frame.capture_time_ns()) * 1e-9;
-    obs.camera_id = static_cast<int32_t>(config_.camera_id);
+    obs.camera_id = static_cast<int32_t>(cfg.camera_id);
     if (td.has_corner_cov) {
       // Add a small systematic floor (lens calibration / print / discretization)
       // while preserving gpu-apriltags's anisotropic covariance structure.
@@ -514,11 +560,11 @@ FrameResult VisionPipeline::ProcessFrame(
       }
       obs.set_corner_covariances(cov);
     } else {
-      obs.set_isotropic_sigma(config_.default_corner_sigma_px);
+      obs.set_isotropic_sigma(cfg.default_corner_sigma_px);
     }
 
     const auto single_pose =
-        gpu_apriltags::solve_single_tag(obs, config_.camera_model, single_opts);
+        gpu_apriltags::solve_single_tag(obs, cfg.camera_model, single_opts);
     if (!single_pose.valid) {
       td.valid = false;
       td.reject_reason = "pnp_failed";
@@ -531,13 +577,13 @@ FrameResult VisionPipeline::ProcessFrame(
     td.reprojection_error_px = single_pose.reproj_rms_px;
     td.ambiguity = single_pose.ambiguity_ratio;
 
-    if (td.range_m > config_.max_tag_range_m) {
+    if (td.range_m > cfg.max_tag_range_m) {
       td.valid = false;
       td.reject_reason = "range";
       ++rejected;
       continue;
     }
-    if (td.reprojection_error_px > config_.max_reproj_error_px) {
+    if (td.reprojection_error_px > cfg.max_reproj_error_px) {
       td.valid = false;
       td.reject_reason = "reprojection";
       ++rejected;
@@ -561,12 +607,12 @@ FrameResult VisionPipeline::ProcessFrame(
 
     if (imu_prior && imu_prior->mode != gpu_apriltags::ImuPriorMode::None) {
       solved = gpu_apriltags::solve_with_imu_prior(
-          valid_obs, config_.layout.solver_layout, config_.camera_model,
+          valid_obs, cfg.layout.solver_layout, cfg.camera_model,
           T_robot_cam, *imu_prior, multi_opts);
       used_imu = true;
     } else if (valid_obs.size() >= 2) {
       const auto T_cam_field_cov = gpu_apriltags::solve_multi_tag(
-          valid_obs, config_.layout.solver_layout, config_.camera_model,
+          valid_obs, cfg.layout.solver_layout, cfg.camera_model,
           multi_opts);
       if (T_cam_field_cov.valid) {
         // T_field_robot = T_field_cam * T_cam_robot = (T_cam_field)^-1 * T_cam_robot
@@ -575,23 +621,23 @@ FrameResult VisionPipeline::ProcessFrame(
     } else {
       // Single-tag solve without external IMU prior:
       const auto& td = result.tags[valid_indices[0]];
-      const auto* layout_tag = config_.layout.FindTag(td.tag_id);
-      if (td.ambiguity > config_.max_single_tag_ambiguity) {
+      const auto* layout_tag = cfg.layout.FindTag(td.tag_id);
+      if (td.ambiguity > cfg.max_single_tag_ambiguity) {
         result.tags[valid_indices[0]].valid = false;
         result.tags[valid_indices[0]].reject_reason = "ambiguity";
         result.pose.rejected_tag_count += 1;
         rejected_for_ambiguity = true;
         rejected_ambiguity_ratio = td.ambiguity;
       } else if (layout_tag) {
-        if (config_.use_floor_constraint_without_imu) {
+        if (cfg.use_floor_constraint_without_imu) {
           // Ground single-tag solve with planar floor Z & roll/pitch prior
           // while leaving yaw unconstrained (sigma_yaw = 1e3 rad).
           const auto floor_prior =
               gpu_apriltags::ImuPrior::make_planar_floor_heading(
-                  0.0, 1e3, std::max(1e-3, config_.floor_tilt_std_rad),
-                  config_.floor_z_m, std::max(1e-3, config_.floor_z_std_m));
+                  0.0, 1e3, std::max(1e-3, cfg.floor_tilt_std_rad),
+                  cfg.floor_z_m, std::max(1e-3, cfg.floor_z_std_m));
           solved = gpu_apriltags::solve_with_imu_prior(
-              valid_obs, config_.layout.solver_layout, config_.camera_model,
+              valid_obs, cfg.layout.solver_layout, cfg.camera_model,
               T_robot_cam, floor_prior, multi_opts);
           if (solved.valid) {
             solved.ambiguity_ratio = td.ambiguity;
@@ -599,7 +645,7 @@ FrameResult VisionPipeline::ProcessFrame(
         }
         if (!solved.valid) {
           const auto single_cov = gpu_apriltags::solve_single_tag(
-              valid_obs[0], config_.camera_model, single_opts);
+              valid_obs[0], cfg.camera_model, single_opts);
           if (single_cov.valid) {
             // T_field_robot = T_field_tag * (T_cam_tag)^-1 * T_cam_robot
             solved = single_cov.inverse()
@@ -611,7 +657,7 @@ FrameResult VisionPipeline::ProcessFrame(
     }
 
     // Apply physical pose sanity rejection gates (field bounds, airborne Z, tilt).
-    if (solved.valid && config_.enable_pose_sanity_gates) {
+    if (solved.valid && cfg.enable_pose_sanity_gates) {
       const double px = solved.pose.t[0];
       const double py = solved.pose.t[1];
       const double pz = solved.pose.t[2];
@@ -625,19 +671,19 @@ FrameResult VisionPipeline::ProcessFrame(
       std::string gate_reason;
       if (!sane) {
         gate_reason = "pose rejected: non-finite pose";
-      } else if (config_.layout.length_m > 0.0 && config_.layout.width_m > 0.0 &&
-                 (px < -config_.field_margin_m ||
-                  px > config_.layout.length_m + config_.field_margin_m ||
-                  py < -config_.field_margin_m ||
-                  py > config_.layout.width_m + config_.field_margin_m)) {
+      } else if (cfg.layout.length_m > 0.0 && cfg.layout.width_m > 0.0 &&
+                 (px < -cfg.field_margin_m ||
+                  px > cfg.layout.length_m + cfg.field_margin_m ||
+                  py < -cfg.field_margin_m ||
+                  py > cfg.layout.width_m + cfg.field_margin_m)) {
         sane = false;
         gate_reason = "pose rejected: outside field bounds";
-      } else if (config_.max_robot_z_m > 0.0 &&
-                 std::abs(pz - config_.floor_z_m) > config_.max_robot_z_m) {
+      } else if (cfg.max_robot_z_m > 0.0 &&
+                 std::abs(pz - cfg.floor_z_m) > cfg.max_robot_z_m) {
         sane = false;
         gate_reason = "pose rejected: airborne Z";
-      } else if (config_.max_robot_tilt_rad > 0.0 &&
-                 tilt_rad > config_.max_robot_tilt_rad) {
+      } else if (cfg.max_robot_tilt_rad > 0.0 &&
+                 tilt_rad > cfg.max_robot_tilt_rad) {
         sane = false;
         gate_reason = "pose rejected: excessive robot tilt";
       }
@@ -656,11 +702,11 @@ FrameResult VisionPipeline::ProcessFrame(
       mean_range /= static_cast<double>(valid_indices.size());
 
       const double mount_xy_var =
-          config_.mount_translation_std_m * config_.mount_translation_std_m +
-          (mean_range * config_.mount_angle_std_rad) *
-              (mean_range * config_.mount_angle_std_rad);
+          cfg.mount_translation_std_m * cfg.mount_translation_std_m +
+          (mean_range * cfg.mount_angle_std_rad) *
+              (mean_range * cfg.mount_angle_std_rad);
       const double mount_yaw_var =
-          config_.mount_angle_std_rad * config_.mount_angle_std_rad;
+          cfg.mount_angle_std_rad * cfg.mount_angle_std_rad;
 
       // Left-tangent covariance diagonal: [var_x, var_y, var_z, var_rx, var_ry, var_rz]
       const double var_x = std::max(0.0, solved.cov[0 * 6 + 0]) + mount_xy_var;
@@ -671,10 +717,10 @@ FrameResult VisionPipeline::ProcessFrame(
       result.pose.pose_3d = Pose3d::FromSE3(solved.pose);
       result.pose.pose_2d = result.pose.pose_3d.ToPose2d();
       result.pose.cov_6x6 = solved.cov;
-      result.pose.x_std_m = std::max(config_.min_xy_std_m, std::sqrt(var_x));
-      result.pose.y_std_m = std::max(config_.min_xy_std_m, std::sqrt(var_y));
+      result.pose.x_std_m = std::max(cfg.min_xy_std_m, std::sqrt(var_x));
+      result.pose.y_std_m = std::max(cfg.min_xy_std_m, std::sqrt(var_y));
       result.pose.yaw_std_rad =
-          std::max(config_.min_yaw_std_rad, std::sqrt(var_yaw));
+          std::max(cfg.min_yaw_std_rad, std::sqrt(var_yaw));
       result.pose.reproj_rms_px = solved.reproj_rms_px;
       result.pose.ambiguity_ratio = solved.ambiguity_ratio;
       result.pose.log_likelihood_gap = solved.log_likelihood_gap;
@@ -693,12 +739,12 @@ FrameResult VisionPipeline::ProcessFrame(
     result.is_single_tag = (result.pose.tag_count == 1);
     if (result.pose.tag_count >= 2) {
       result.pose_trust =
-          (result.pose.ambiguity_ratio > config_.max_single_tag_ambiguity)
+          (result.pose.ambiguity_ratio > cfg.max_single_tag_ambiguity)
               ? "high_ambiguity"
               : "multi_tag";
     } else {
       result.pose_trust =
-          (result.pose.ambiguity_ratio > config_.high_ambiguity_warning_threshold)
+          (result.pose.ambiguity_ratio > cfg.high_ambiguity_warning_threshold)
               ? "high_ambiguity"
               : "single_tag_low_trust";
     }

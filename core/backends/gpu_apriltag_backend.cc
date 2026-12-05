@@ -121,6 +121,7 @@ class GpuAprilTagBackendImpl final : public DetectorBackend {
 
   void UpdateSettings(const DetectorSettings& settings) override {
     std::lock_guard lock(mutex_);
+    if (settings == settings_) return;
     settings_ = settings;
     RebuildLocked();
   }
@@ -188,7 +189,9 @@ class GpuAprilTagBackendImpl final : public DetectorBackend {
 }  // namespace
 
 bool IsMetalGpuDetectorAvailable() noexcept {
-  return gpu_apriltags::GpuAprilTagDetector::is_metal_available();
+  static const bool kAvailable =
+      gpu_apriltags::GpuAprilTagDetector::is_metal_available();
+  return kAvailable;
 }
 
 std::shared_ptr<DetectorBackend> CreateGpuAprilTagBackend(

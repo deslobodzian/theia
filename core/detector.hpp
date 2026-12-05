@@ -135,6 +135,7 @@ struct DetectorSettings {
 
   nlohmann::json ToJson() const;
   void ApplyJsonPatch(const nlohmann::json& j);
+  bool operator==(const DetectorSettings&) const = default;
 };
 
 // Abstract tag detector backend (Metal GPU via gpu-apriltags, or CPU AprilTag).
@@ -229,13 +230,24 @@ class VisionPipeline {
   static bool IsGpuBackendAvailable() noexcept;
 
  private:
-  void RebuildBackendLocked();
+  void RebuildBackendLocked(const PipelineConfig& cfg);
 
-  mutable std::mutex mutex_;
+  // config_mu_ protects configuration, custom detector hooks, and cached
+  // backend metadata and is NEVER held across Detect() or pose solving so
+  // HTTP/status queries and control updates never stall on ProcessFrame().
+  mutable std::mutex config_mu_;
   PipelineConfig config_;
+  std::vector<std::pair<std::string, CustomDetectorHook>> custom_detectors_;
+  std::string active_backend_name_{"none"};
+  uint64_t detector_settings_version_{0};
+
+  // process_mu_ serializes ProcessFrame() execution, scratch buffer access,
+  // and lazy detector backend updates/rebuilds.
+  mutable std::mutex process_mu_;
   std::shared_ptr<DetectorBackend> backend_;
   bool custom_backend_injected_{false};
-  std::vector<std::pair<std::string, CustomDetectorHook>> custom_detectors_;
+  uint64_t applied_detector_version_{0};
+  std::string applied_backend_mode_;
   std::vector<uint8_t> gray_scratch_;
   std::atomic<uint64_t> frame_size_rejected_count_{0};
 };

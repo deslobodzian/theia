@@ -4,6 +4,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -49,19 +50,35 @@ HttpResponse DoHttp(uint16_t port, const std::string& method,
     return res;
   }
 
-  std::string req = method + " " + path + " HTTP/1.1\r\nHost: localhost\r\n";
+  std::string req =
+      method + " " + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n";
   if (method == "POST") {
     req += "Content-Type: application/json\r\nContent-Length: " +
            std::to_string(body.size()) + "\r\n";
   }
   req += "\r\n" + body;
-  ::send(fd, req.data(), req.size(), 0);
+  size_t sent = 0;
+  while (sent < req.size()) {
+    const ssize_t n = ::send(fd, req.data() + sent, req.size() - sent, 0);
+    if (n > 0) {
+      sent += static_cast<size_t>(n);
+      continue;
+    }
+    if (n < 0 && errno == EINTR) continue;
+    ::close(fd);
+    return res;
+  }
 
   std::string raw;
   char buf[8192];
-  ssize_t n = 0;
-  while ((n = ::recv(fd, buf, sizeof(buf), 0)) > 0) {
-    raw.append(buf, static_cast<size_t>(n));
+  for (;;) {
+    const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+    if (n > 0) {
+      raw.append(buf, static_cast<size_t>(n));
+      continue;
+    }
+    if (n < 0 && errno == EINTR) continue;
+    break;
   }
   ::close(fd);
 
@@ -269,7 +286,9 @@ TEST(VisionServerTest, MultiCamJpegVis2PersistenceHotplugAndFaults) {
     ASSERT_EQ(r.status, 200);
     state = nlohmann::json::parse(r.body);
     if (state["fusion"]["valid"].get<bool>() &&
-        state["fusion"]["contributing_cameras"].size() >= 2u) {
+        state["fusion"]["contributing_cameras"].size() >= 2u &&
+        !state["cameras"].empty() &&
+        state["cameras"][0]["frames_processed"].get<uint64_t>() >= 1u) {
       break;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(50));

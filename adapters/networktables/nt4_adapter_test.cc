@@ -20,6 +20,24 @@
 namespace vision::nt4 {
 namespace {
 
+struct MockServerGuard {
+  std::atomic<bool>& stop;
+  int& listen_fd;
+  std::thread& thread;
+  NetworkTablesAdapter* adapter{nullptr};
+
+  ~MockServerGuard() {
+    if (adapter) adapter->Stop();
+    stop.store(true, std::memory_order_release);
+    if (listen_fd >= 0) {
+      ::shutdown(listen_fd, SHUT_RDWR);
+      ::close(listen_fd);
+      listen_fd = -1;
+    }
+    if (thread.joinable()) thread.join();
+  }
+};
+
 TEST(Nt4WireTest, Rfc6455AcceptKeyTeamIpAndSanitizer) {
   EXPECT_EQ(ComputeWebSocketAcceptKey("dGhlIHNhbXBsZSBub25jZQ=="),
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
@@ -121,7 +139,7 @@ TEST(Nt4AdapterTest, ResolvedAddressAndPublishingActive) {
 }
 
 TEST(Nt4AdapterTest, RealLoopbackSchemasRttGateRotation2dDedupAndUnpublish) {
-  const int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
   ASSERT_GE(listen_fd, 0);
   int one = 1;
   ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
@@ -137,6 +155,7 @@ TEST(Nt4AdapterTest, RealLoopbackSchemasRttGateRotation2dDedupAndUnpublish) {
 
   std::atomic<bool> stop_server{false};
   std::atomic<bool> allow_rtt_reply{false};
+  std::atomic<bool> send_gyro_update{false};
   std::atomic<bool> got_rtt_ping{false};
   std::atomic<bool> got_pose3d{false};
   std::atomic<bool> got_fused_pose3d{false};
@@ -174,7 +193,10 @@ TEST(Nt4AdapterTest, RealLoopbackSchemasRttGateRotation2dDedupAndUnpublish) {
       received_req_line = req.substr(0, req.find("\r\n"));
     }
     const auto kpos = req.find("Sec-WebSocket-Key: ");
-    ASSERT_NE(kpos, std::string::npos);
+    if (kpos == std::string::npos) {
+      ::close(cfd);
+      return;
+    }
     const auto kend = req.find("\r\n", kpos);
     const std::string key = req.substr(kpos + 19, kend - (kpos + 19));
     const std::string resp =
@@ -233,9 +255,20 @@ TEST(Nt4AdapterTest, RealLoopbackSchemasRttGateRotation2dDedupAndUnpublish) {
 
     while (!stop_server.load()) {
       flush_rtt();
+      if (send_gyro_update.exchange(false)) {
+        const int64_t srv_ts = steady_now_ns() / 1000LL + 5000LL;
+        Nt4BinaryFrame fresh_gyro{43, srv_ts,
+                                  static_cast<int32_t>(Nt4TypeId::kRaw),
+                                  EncodeWpilibRotation2dStruct(1.25)};
+        auto fg_mp = EncodeNt4DataFrame(fresh_gyro);
+        auto fg_ws =
+            EncodeWsFrame(WsOpcode::kBinary, fg_mp.data(), fg_mp.size(), false);
+        ::send(cfd, fg_ws.data(), fg_ws.size(), 0);
+      }
       uint8_t buf[4096];
       ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
-      if (n <= 0) continue;
+      if (n == 0) break;
+      if (n < 0) continue;
       rx.insert(rx.end(), buf, buf + n);
       WsFrame f;
       while (TryDecodeWsFrame(rx, f)) {
@@ -325,6 +358,7 @@ TEST(Nt4AdapterTest, RealLoopbackSchemasRttGateRotation2dDedupAndUnpublish) {
   cfg.reconnect_interval_ms = 50;
   cfg.publish_detections_json = false;  // Verify default OFF
   NetworkTablesAdapter adapter(cfg);
+  MockServerGuard guard{stop_server, listen_fd, server_thread, &adapter};
   adapter.Start();
 
   // Wait for connection + initial RTT ping (server hasn't replied yet!)
@@ -387,6 +421,9 @@ TEST(Nt4AdapterTest, RealLoopbackSchemasRttGateRotation2dDedupAndUnpublish) {
               5000.0);
 
   // 4. Verify inbound struct:Rotation2d populated GyroHistory + ImuPriorAt!
+  // Trigger a fresh Rotation2d frame after RTT sync so the sample is within
+  // GyroHistory's 200 ms staleness window even on slow CI runners.
+  send_gyro_update.store(true);
   std::optional<gpu_apriltags::ImuPrior> prior;
   for (int i = 0; i < 40 && !prior.has_value(); ++i) {
     prior = adapter.ImuPriorAt(steady_now_ns());
@@ -446,9 +483,109 @@ TEST(Nt4AdapterTest, RealLoopbackSchemasRttGateRotation2dDedupAndUnpublish) {
   adapter.Stop();
   EXPECT_FALSE(adapter.publishing_active());
   EXPECT_FALSE(adapter.clock_synced());
-  stop_server.store(true);
-  if (server_thread.joinable()) server_thread.join();
-  ::close(listen_fd);
+}
+
+TEST(Nt4AdapterTest, ConnectOncePreservesCoalescedWebSocketFrames) {
+  int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(listen_fd, 0);
+  int one = 1;
+  ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  ASSERT_EQ(::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)),
+            0);
+  socklen_t alen = sizeof(addr);
+  ASSERT_EQ(::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &alen),
+            0);
+  const uint16_t port = ntohs(addr.sin_port);
+  ASSERT_EQ(::listen(listen_fd, 1), 0);
+
+  std::atomic<bool> stop_server{false};
+  std::thread server_thread([&]() {
+    const int cfd = ::accept(listen_fd, nullptr, nullptr);
+    if (cfd < 0) return;
+
+    std::string req;
+    char tmp[1024];
+    while (req.find("\r\n\r\n") == std::string::npos) {
+      const ssize_t n = ::recv(cfd, tmp, sizeof(tmp), 0);
+      if (n <= 0) {
+        ::close(cfd);
+        return;
+      }
+      req.append(tmp, static_cast<size_t>(n));
+    }
+    const auto kpos = req.find("Sec-WebSocket-Key: ");
+    if (kpos == std::string::npos) {
+      ::close(cfd);
+      return;
+    }
+    const auto kend = req.find("\r\n", kpos);
+    const std::string key = req.substr(kpos + 19, kend - (kpos + 19));
+    const std::string resp =
+        "HTTP/1.1 101 Switching Protocols\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Accept: " +
+        ComputeWebSocketAcceptKey(key) +
+        "\r\n"
+        "Sec-WebSocket-Protocol: v4.1.networktables.first.wpi.edu\r\n\r\n";
+
+    nlohmann::json ann = nlohmann::json::array({{
+        {"method", "announce"},
+        {"params",
+         {{"name", "/vision/gyro_rotation2d"},
+          {"id", 43},
+          {"type", "struct:Rotation2d"}}},
+    }});
+    const std::string ann_str = ann.dump();
+    auto ann_ws = EncodeWsFrame(
+        WsOpcode::kText, reinterpret_cast<const uint8_t*>(ann_str.data()),
+        ann_str.size(), false);
+
+    Nt4BinaryFrame gyro_msg{43, 0, static_cast<int32_t>(Nt4TypeId::kRaw),
+                            EncodeWpilibRotation2dStruct(1.25)};
+    auto g_mp = EncodeNt4DataFrame(gyro_msg);
+    auto g_ws =
+        EncodeWsFrame(WsOpcode::kBinary, g_mp.data(), g_mp.size(), false);
+
+    // Coalesce HTTP 101 upgrade headers + announce + Rotation2d frame into a
+    // single TCP send() so ConnectOnce()'s recv() reads all of them together.
+    std::vector<uint8_t> combined;
+    combined.insert(combined.end(), resp.begin(), resp.end());
+    combined.insert(combined.end(), ann_ws.begin(), ann_ws.end());
+    combined.insert(combined.end(), g_ws.begin(), g_ws.end());
+    ::send(cfd, combined.data(), combined.size(), 0);
+
+    // Hold connection open without sending any more bytes so IoLoop must decode
+    // the buffered initial_rx frames without waiting for another POLLIN wakeup.
+    timeval tv{.tv_sec = 0, .tv_usec = 25000};
+    ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    uint8_t buf[1024];
+    while (!stop_server.load()) {
+      const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+      if (n == 0) break;
+    }
+    ::close(cfd);
+  });
+
+  NetworkTablesConfig cfg;
+  cfg.server_host = "127.0.0.1";
+  cfg.server_port = port;
+  cfg.reconnect_interval_ms = 50;
+  NetworkTablesAdapter adapter(cfg);
+  MockServerGuard guard{stop_server, listen_fd, server_thread, &adapter};
+  adapter.Start();
+
+  std::optional<gpu_apriltags::ImuPrior> prior;
+  for (int i = 0; i < 40 && !prior.has_value(); ++i) {
+    prior = adapter.ImuPriorAt(steady_now_ns());
+    if (!prior) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_TRUE(prior.has_value());
+  EXPECT_NEAR(prior->yaw_rad, 1.25, 1e-6);
 }
 
 }  // namespace

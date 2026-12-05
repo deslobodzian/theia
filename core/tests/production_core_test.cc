@@ -126,6 +126,40 @@ TEST(SystemHealthTest, MonitorSimulatedRebootAndThermalState) {
   EXPECT_GE(s3.process_uptime_s, 599.0);
 }
 
+TEST(SystemHealthTest, NegativeProcessStartNsComputesAccurateUptime) {
+  // Simulates `steady_now_ns() - 600s` on a freshly booted VM whose monotonic
+  // clock uptime is < 600s, producing a negative int64_t steady timestamp.
+  const int64_t now = steady_now_ns();
+  const int64_t negative_start = -600LL * 1000LL * 1000LL * 1000LL;
+  const double expected_uptime_s =
+      static_cast<double>(static_cast<uint64_t>(now) -
+                          static_cast<uint64_t>(negative_start)) *
+      1e-9;
+
+  const auto queried = QuerySystemHealth(negative_start);
+  EXPECT_GE(queried.process_uptime_s, expected_uptime_s - 1.0);
+  EXPECT_LE(queried.process_uptime_s, expected_uptime_s + 5.0);
+  if (queried.os_uptime_s >= kRecentOsRebootThresholdS) {
+    EXPECT_FALSE(queried.rebooted_recently);
+  }
+
+  SystemHealthMonitor monitor(negative_start);
+  EXPECT_EQ(monitor.process_start_ns(), negative_start);
+  const auto sampled = monitor.Sample();
+  EXPECT_GE(sampled.process_uptime_s, expected_uptime_s - 1.0);
+  EXPECT_LE(sampled.process_uptime_s, expected_uptime_s + 5.0);
+
+  // Default (unset) process start uses current process/monitor start time.
+  const auto default_queried = QuerySystemHealth();
+  EXPECT_GE(default_queried.process_uptime_s, 0.0);
+  EXPECT_LT(default_queried.process_uptime_s, 60.0);
+  SystemHealthMonitor default_monitor;
+  const auto default_sampled = default_monitor.Sample();
+  EXPECT_GE(default_sampled.process_uptime_s, 0.0);
+  EXPECT_LT(default_sampled.process_uptime_s, 30.0);
+  EXPECT_TRUE(default_sampled.rebooted_recently);
+}
+
 // ============================================================================
 // 2. Persistence & Validation Tests
 // ============================================================================
@@ -413,6 +447,10 @@ TEST(CalibrationSessionTest, FisheyeAndRenderedAprilTagEndToEnd) {
   EXPECT_EQ(f_res.record.quality_label, "Good");
   EXPECT_NEAR(f_res.record.camera_model.fx, fisheye.fx, 8.0);
   EXPECT_NEAR(f_res.record.camera_model.fisheye_k[0], fisheye.fisheye_k[0], 0.02);
+  // High-order Kannala-Brandt terms (theta^7, theta^9) must remain damped
+  // rather than oscillating wildly when calibration views span <= ~45 deg.
+  EXPECT_LT(std::abs(f_res.record.camera_model.fisheye_k[2]), 0.08);
+  EXPECT_LT(std::abs(f_res.record.camera_model.fisheye_k[3]), 0.05);
 
   // 2. Heavy noise triggers Poor quality classification (>= 0.80 px)
   CalibrationSession noisy_sess;
@@ -1086,6 +1124,38 @@ TEST(RecordingTest, ThreadSafePruneStartupScanAndDelete) {
 
   std::filesystem::remove_all(tmp_dir);
 }
+
+#if defined(__linux__)
+TEST(V4L2SourceTest, FailedOpenJoinsThreadCleanlyOnStopAndRestart) {
+  CameraSourceConfig cfg;
+  cfg.device_path = "/dev/nonexistent_v4l2_device_for_test";
+  cfg.name = "missing-cam";
+  cfg.width = 640;
+  cfg.height = 480;
+  cfg.fps = 30.0;
+
+  auto src = CreatePlatformCameraSource(cfg);
+  ASSERT_NE(src, nullptr);
+  ASSERT_TRUE(src->Start());
+  for (int i = 0; i < 100 && src->fault() == CameraFault::kNone; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_EQ(src->fault(), CameraFault::kBusDropped);
+  EXPECT_FALSE(src->IsRunning());
+
+  // Calling Start() again after RunLoop() exited early must join the old
+  // thread cleanly rather than invoking std::terminate().
+  ASSERT_TRUE(src->Start());
+  for (int i = 0; i < 100 && src->IsRunning(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_EQ(src->fault(), CameraFault::kBusDropped);
+
+  // Stop() and destruction must join the exited worker thread cleanly.
+  src->Stop();
+  src.reset();
+}
+#endif
 
 #if defined(__APPLE__)
 TEST(UvcMacosTest, ParsesAVFoundationUniqueIdAndFailsGracefullyForNonUvc) {
