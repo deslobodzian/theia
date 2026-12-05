@@ -26,6 +26,13 @@ int64_t DefaultProcessStartNs() noexcept {
   return kStartNs;
 }
 
+double ElapsedSeconds(int64_t now_ns, int64_t start_ns) noexcept {
+  if (now_ns <= start_ns) return 0.0;
+  const uint64_t diff_ns =
+      static_cast<uint64_t>(now_ns) - static_cast<uint64_t>(start_ns);
+  return static_cast<double>(diff_ns) * 1e-9;
+}
+
 double QueryOsUptimeSeconds() noexcept {
 #if defined(__APPLE__)
   struct timeval boottime {};
@@ -184,15 +191,14 @@ nlohmann::json SystemHealth::ToJson() const {
   };
 }
 
-SystemHealth QuerySystemHealth(int64_t process_start_ns) {
+SystemHealth QuerySystemHealth(std::optional<int64_t> process_start_ns) {
   const int64_t now_ns = steady_now_ns();
   const int64_t start_ns =
-      (process_start_ns > 0) ? process_start_ns : DefaultProcessStartNs();
+      process_start_ns.value_or(DefaultProcessStartNs());
   SystemHealth h;
   h.sampled_at_ns = now_ns;
   h.os_uptime_s = QueryOsUptimeSeconds();
-  h.process_uptime_s =
-      std::max(0.0, static_cast<double>(now_ns - start_ns) * 1e-9);
+  h.process_uptime_s = ElapsedSeconds(now_ns, start_ns);
   h.rebooted_recently = (h.os_uptime_s < kRecentOsRebootThresholdS) ||
                         (h.process_uptime_s < kRecentProcessRestartThresholdS);
   h.thermal_state = QueryPlatformThermalState();
@@ -202,9 +208,9 @@ SystemHealth QuerySystemHealth(int64_t process_start_ns) {
   return h;
 }
 
-SystemHealthMonitor::SystemHealthMonitor(int64_t process_start_ns)
-    : process_start_ns_(process_start_ns > 0 ? process_start_ns
-                                             : steady_now_ns()) {
+SystemHealthMonitor::SystemHealthMonitor(
+    std::optional<int64_t> process_start_ns)
+    : process_start_ns_(process_start_ns.value_or(steady_now_ns())) {
   uint64_t busy = 0;
   uint64_t total = 0;
   if (QueryHostCpuTicks(&busy, &total)) {
@@ -246,8 +252,7 @@ SystemHealth SystemHealthMonitor::Sample() {
   SystemHealth h;
   h.sampled_at_ns = now_ns;
   h.os_uptime_s = QueryOsUptimeSeconds();
-  h.process_uptime_s =
-      std::max(0.0, static_cast<double>(now_ns - process_start_ns_) * 1e-9);
+  h.process_uptime_s = ElapsedSeconds(now_ns, process_start_ns_);
   h.thermal_state = QueryPlatformThermalState();
   h.load_avg_1m = QueryLoadAvg1m();
   h.memory_mb = QueryMemoryRssMb();
@@ -288,8 +293,7 @@ SystemHealth SystemHealthMonitor::Sample() {
 
   if (simulated_reboot_active_) {
     const double sim_elapsed_s =
-        std::max(0.0, static_cast<double>(now_ns - simulated_reboot_started_ns_) *
-                          1e-9);
+        ElapsedSeconds(now_ns, simulated_reboot_started_ns_);
     h.os_uptime_s = simulated_os_uptime_base_s_ + sim_elapsed_s;
     h.process_uptime_s = simulated_process_uptime_base_s_ + sim_elapsed_s;
   }

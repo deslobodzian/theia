@@ -51,16 +51,20 @@ struct SystemHealth {
 };
 
 // Queries a point-in-time snapshot of OS uptime, process uptime, thermal state,
-// CPU load, and memory RSS. If process_start_ns <= 0, uses a process-wide
-// steady timestamp recorded on first call.
-SystemHealth QuerySystemHealth(int64_t process_start_ns = 0);
+// CPU load, and memory RSS. If process_start_ns is std::nullopt, uses a
+// process-wide steady timestamp recorded on first call. Any explicit int64_t
+// timestamp (including zero or negative values on freshly booted hosts) is
+// accepted verbatim.
+SystemHealth QuerySystemHealth(
+    std::optional<int64_t> process_start_ns = std::nullopt);
 
 // Stateful, thread-safe system health monitor that computes accurate CPU tick
 // deltas across samples and supports deterministic fault simulation (e.g.
 // mid-match Mac mini reboot).
 class SystemHealthMonitor {
  public:
-  explicit SystemHealthMonitor(int64_t process_start_ns = steady_now_ns());
+  explicit SystemHealthMonitor(
+      std::optional<int64_t> process_start_ns = std::nullopt);
 
   SystemHealth Sample();
 
