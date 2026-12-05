@@ -1,7 +1,10 @@
+#include <atomic>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <gtest/gtest.h>
+#include <thread>
 #include <vector>
 
 #include "core/capture/camera_factory.hpp"
@@ -208,6 +211,77 @@ TEST(PipelineTest, RejectsUncalibratedResolutionMismatch) {
   const auto res = pipeline.ProcessFrame(wrong_size);
   EXPECT_FALSE(res.success);
   EXPECT_EQ(pipeline.frame_size_rejected_count(), 1u);
+}
+
+TEST(PipelineTest, ControlAndStatusCallsNeverBlockOnProcessFrame) {
+  struct BlockingBackend final : public DetectorBackend {
+    std::promise<void> entered_detect;
+    std::promise<void> release_detect;
+    std::shared_future<void> release_future{release_detect.get_future().share()};
+    std::atomic<int> detect_calls{0};
+    std::atomic<int> update_calls{0};
+    std::atomic<double> last_min_margin{0.0};
+
+    std::string name() const override { return "blocking-mock"; }
+    bool is_gpu() const override { return false; }
+    BackendDetectionOutput Detect(const uint8_t*, uint32_t, uint32_t, uint32_t,
+                                  const gpu_apriltags::CameraModel&) override {
+      if (detect_calls.fetch_add(1) == 0) {
+        entered_detect.set_value();
+        release_future.wait();
+      }
+      return {};
+    }
+    void UpdateSettings(const DetectorSettings& s) override {
+      last_min_margin.store(s.min_decision_margin);
+      update_calls.fetch_add(1);
+    }
+  };
+
+  auto backend = std::make_shared<BlockingBackend>();
+  PipelineConfig cfg;
+  cfg.camera_model = gpu_apriltags::CameraModel::make_pinhole(
+      800.0, 800.0, 640.0, 360.0, 640, 480);
+  cfg.calibrated = true;
+  VisionPipeline pipeline(cfg, backend);
+
+  FrameMetadata meta;
+  meta.width = 640;
+  meta.height = 480;
+  meta.stride = 640;
+  meta.format = PixelFormat::kGray8;
+  Frame frame = Frame::Owned(meta, std::vector<uint8_t>(640 * 480, 128));
+
+  auto entered_future = backend->entered_detect.get_future();
+  std::thread worker([&]() { (void)pipeline.ProcessFrame(frame); });
+  entered_future.wait();
+
+  // While ProcessFrame() is blocked inside Detect(), every status read and
+  // control mutation must complete immediately without blocking or deadlocking.
+  EXPECT_EQ(pipeline.ActiveBackendName(), "blocking-mock");
+  EXPECT_EQ(pipeline.GetConfigSnapshot().camera_model.width, 640);
+
+  DetectorSettings updated_det = cfg.detector;
+  updated_det.min_decision_margin = 42.0;
+  pipeline.UpdateDetectorSettings(updated_det);
+  pipeline.UpdateCalibration(cfg.camera_model, false);
+  pipeline.UpdateExtrinsics(
+      CameraExtrinsics::FromXyzYprDeg(0.1, 0.2, 0.3, 0.0, 0.0, 0.0));
+  pipeline.UpdateFieldLayout(MakeDefaultDemoFieldLayout(0.1651));
+
+  EXPECT_DOUBLE_EQ(pipeline.GetConfigSnapshot().detector.min_decision_margin,
+                   42.0);
+  EXPECT_FALSE(pipeline.GetConfigSnapshot().calibrated);
+
+  // Release first ProcessFrame and confirm deferred detector settings apply on
+  // the next frame.
+  backend->release_detect.set_value();
+  worker.join();
+  EXPECT_EQ(backend->update_calls.load(), 0);
+
+  (void)pipeline.ProcessFrame(frame);
+  EXPECT_EQ(backend->update_calls.load(), 1);
+  EXPECT_DOUBLE_EQ(backend->last_min_margin.load(), 42.0);
 }
 
 }  // namespace

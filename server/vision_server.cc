@@ -76,11 +76,15 @@ bool SendAllFd(int fd, const uint8_t* data, size_t len, int timeout_ms = 1000) {
       waited_ms = 0;
       continue;
     }
+    if (n < 0 && errno == EINTR) continue;
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
       if (waited_ms >= timeout_ms) return false;
       pollfd pfd{.fd = fd, .events = POLLOUT, .revents = 0};
       const int pr = ::poll(&pfd, 1, 50);
-      if (pr < 0) return false;
+      if (pr < 0) {
+        if (errno == EINTR) continue;
+        return false;
+      }
       waited_ms += 50;
       continue;
     }
@@ -2658,6 +2662,7 @@ void VisionServer::HandleHttpClient(int cfd) {
   size_t header_end = std::string::npos;
   while (req.size() < 65536) {
     const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+    if (n < 0 && errno == EINTR) continue;
     if (n <= 0) break;
     req.append(buf, static_cast<size_t>(n));
     header_end = req.find("\r\n\r\n");
@@ -2679,6 +2684,7 @@ void VisionServer::HandleHttpClient(int cfd) {
   }
   while (req.size() < header_end + 4 + content_len) {
     const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+    if (n < 0 && errno == EINTR) continue;
     if (n <= 0) break;
     req.append(buf, static_cast<size_t>(n));
   }
@@ -3071,10 +3077,13 @@ void VisionServer::HandleHttpClient(int cfd) {
 
     if (method == "POST" && cam_suffix == "/snapshot") {
       bool ok = false;
+      FrameMetadata meta;
+      std::vector<uint8_t> gray_copy;
+      FrameResult res_copy;
+      std::optional<Pose2d> truth_copy;
       {
         std::lock_guard lk(cam->mu);
         if (!cam->latest_gray.empty() && recorder_) {
-          FrameMetadata meta;
           meta.camera_id = cam->camera_id;
           meta.sequence_number = cam->latest_result.sequence_number;
           meta.capture_time_ns = cam->latest_result.capture_time_ns;
@@ -3082,12 +3091,16 @@ void VisionServer::HandleHttpClient(int cfd) {
           meta.height = cam->latest_h;
           meta.stride = cam->latest_w;
           meta.format = PixelFormat::kGray8;
-          auto f = Frame::Borrowed(meta, cam->latest_gray.data(),
-                                   cam->latest_gray.size());
-          ok = recorder_->WriteNow(f, cam->latest_result,
-                                   cam->pipeline->GetConfigSnapshot(), "sampled",
-                                   cam->latest_truth);
+          gray_copy = cam->latest_gray;
+          res_copy = cam->latest_result;
+          truth_copy = cam->latest_truth;
         }
+      }
+      if (!gray_copy.empty() && recorder_) {
+        auto f = Frame::Borrowed(meta, gray_copy.data(), gray_copy.size());
+        ok = recorder_->WriteNow(f, res_copy,
+                                 cam->pipeline->GetConfigSnapshot(), "sampled",
+                                 truth_copy);
       }
       SendJson(cfd, ok ? 200 : 500,
                {{"saved", ok},
