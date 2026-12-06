@@ -2,8 +2,16 @@
 
 load("@talos//talOS/build:contract.bzl", "talos_cc_node", "talos_messages")
 
-def talos_vision_cameras(name, cameras, data = [], visibility = ["//visibility:public"]):
-    """Generates talos_messages + one talos_cc_node per camera name.
+def talos_vision_cameras(
+        name,
+        cameras,
+        data = [],
+        include_prefix = None,
+        visibility = ["//visibility:public"]):
+    """Generates topics-only talos_messages + one talos_cc_node per camera name.
+
+    Reuses @talos_vision//:messages (compiled once under include_prefix = "vision")
+    so downstream repos never recompile vision.fbs or duplicate C++/Python types.
 
     Example in a robot repo's main_processor/vision/BUILD:
         load("@talos_vision//:vision_node.bzl", "talos_vision_cameras")
@@ -15,13 +23,17 @@ def talos_vision_cameras(name, cameras, data = [], visibility = ["//visibility:p
     """
     talos_messages(
         name = name,
-        srcs = [Label("//:vision.fbs")],
+        srcs = [],
+        include_prefix = include_prefix,
         topics = {
             cam + "_" + role: "/" + cam + "/" + role
             for cam in cameras
             for role in ["state", "status"]
         },
-        deps = [Label("@talos//talOS/msgs:geometry")],
+        deps = [
+            str(Label("//:messages")),
+            str(Label("@talos//talOS/msgs:geometry")),
+        ],
         visibility = visibility,
     )
 

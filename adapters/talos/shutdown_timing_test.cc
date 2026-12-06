@@ -25,6 +25,7 @@
 #include "sim/topics.h"
 #include "talOS/node/testing.h"
 #include "talos_vision/camera_node.hpp"
+#include "vision/vision_generated.h"
 
 namespace talos_vision {
 namespace {
@@ -79,8 +80,8 @@ struct CameraObserver {
         state(n.subscribe<geometry::PoseObservation>(
             "/front_left_camera/state",
             [this](const geometry::PoseObservation& observation) {
-              frames.push_back(
-                  {observation, static_cast<std::uint64_t>(node.now().nanos())});
+              frames.push_back({observation, static_cast<std::uint64_t>(
+                                                 node.now().nanos())});
             })) {}
 
   talos::Node& node;
@@ -162,10 +163,6 @@ struct GatedSimNode : CameraNode {
       : CameraNode(node, std::nullopt, {}, backend) {}
 };
 
-// A raster sim frame's render, detection, and solve run off the loop thread:
-// a detector slower than the 10 ms period never holds update(), status keeps
-// publishing, captures due meanwhile replace each other and are counted, and
-// only the newest reaches the detector once it frees up.
 TEST(CameraShutdownTimingTest, SlowSimDetectorNeverHoldsTheLoop) {
   auto backend = std::make_shared<GatedBackend>();
   GatedSimNode::backend = backend;
@@ -203,7 +200,6 @@ TEST(CameraShutdownTimingTest, SlowSimDetectorNeverHoldsTheLoop) {
   const auto status =
       sim.latest<vision::VisionStatus>("/front_left_camera/status");
   ASSERT_TRUE(status.has_value());
-  // Truth at 0..190 ms on the 60 fps grid: 12 captures, the last at 190 ms.
   const auto captured = status->frames_captured_count();
   EXPECT_EQ(captured, 12u);
   EXPECT_GE(status->frames_dropped_count(), captured - 2);
@@ -280,19 +276,35 @@ TEST(CameraShutdownTimingTest, SimResultOlderThanFrameTimeoutIsDropped) {
   EXPECT_TRUE(observer.frames.back().observation.valid());
 }
 
-TEST(CameraShutdownTimingTest, DestructorCompletesPromptlyForRasterAndRecording) {
-  // 1. Active raster SimWork destructor shutdown.
+TEST(CameraShutdownTimingTest,
+     DestructorCompletesPromptlyForRasterAndRecording) {
+  // 1. Active raster SimWork destructor shutdown: synchronize with SimWork
+  // inside Detect() and queue a second frame before tearing down, proving
+  // shutdown under active load is exercised deterministically.
   {
+    auto backend = std::make_shared<GatedBackend>();
+    GatedSimNode::backend = backend;
     std::optional<talos::testing::Sim> sim{MakeSim(/*rasterize=*/true)};
-    sim->add<CameraNode>("front_left_camera");
+    sim->add<GatedSimNode>("front_left_camera");
+    struct Release {
+      GatedBackend& b;
+      ~Release() { b.Hold(false); }
+    } release{*backend};
+
+    backend->Hold(true);
     sim->step(1ms);
     sim->publish(sim::topics::kState, Truth(*sim));
-    sim->step(50ms);
-    sim->publish(sim::topics::kState, Truth(*sim));
-    sim->step(50ms);
+    sim->step(20ms);
+    ASSERT_TRUE(backend->WaitForFrames(1));
+    // Queue another frame while SimWork is actively busy on frame 1.
+    sim->publish(sim::topics::kState, Truth(*sim, {2.8, 4.0, 0.08}));
+    sim->step(20ms);
+
+    backend->Hold(false);
     const auto start = std::chrono::steady_clock::now();
     sim.reset();
     const auto elapsed = std::chrono::steady_clock::now() - start;
+    EXPECT_GE(backend->frames().size(), 1u);
     EXPECT_LT(elapsed, 5s) << "raster shutdown took "
                            << std::chrono::duration<double>(elapsed).count()
                            << " s";
@@ -300,11 +312,16 @@ TEST(CameraShutdownTimingTest, DestructorCompletesPromptlyForRasterAndRecording)
 
   // 2. Active live RecordedCameraSource destructor shutdown.
   {
-    const auto dir = std::filesystem::path(::testing::TempDir()) /
-                     ("talos_vision_shutdown_rec_" + std::to_string(::getpid()));
+    const auto dir =
+        std::filesystem::path(::testing::TempDir()) /
+        ("talos_vision_shutdown_rec_" + std::to_string(::getpid()));
     std::filesystem::remove_all(dir);
     std::filesystem::create_directories(dir);
-    const auto layout = vision::MakeDefaultDemoFieldLayout(0.1651);
+    vision::FieldLayout layout;
+    std::string err;
+    ASSERT_TRUE(vision::LoadFieldLayoutFromFile(Runfile("TALOS_TEST_LAYOUT"),
+                                                0.1651, &layout, &err))
+        << err;
     const auto model = gpu_apriltags::CameraModel::make_pinhole(
         820.0, 820.0, 640.0, 360.0, 1280, 720);
     const vision::CameraExtrinsics extr{0.25, 0.0, 0.50, 0.0, -0.05, 0.0};
@@ -326,15 +343,21 @@ TEST(CameraShutdownTimingTest, DestructorCompletesPromptlyForRasterAndRecording)
           : CameraNode(node, std::nullopt, CreateRobotCameraSource) {}
     };
     std::optional<talos::testing::Sim> sim{
-        MakeSim(/*rasterize=*/false,
-                "device = \"recording:" + dir.string() +
-                    "\"\nframe_timeout_us = 10000000\n")};
+        MakeSim(/*rasterize=*/false, "device = \"recording:" + dir.string() +
+                                         "\"\nframe_timeout_us = 10000000\n")};
     auto& cam = sim->add<RealtimeRecordedNode>("front_left_camera");
-    sim->step(10ms);
-    ASSERT_TRUE(cam.WaitForLiveWorker(10s));
+    // Wait until frame 0 has been delivered and processed so PlayRealtime() is
+    // actively waiting on frame 1 (+5 s) when destructor runs.
+    bool processed_first = false;
+    for (int i = 0; i < 500 && !processed_first; ++i) {
+      sim->step(10ms);
+      ASSERT_TRUE(cam.WaitForLiveWorker(10s));
+      const auto st =
+          sim->latest<vision::VisionStatus>("/front_left_camera/status");
+      if (st && st->frames_processed_count() >= 1) processed_first = true;
+    }
+    ASSERT_TRUE(processed_first);
 
-    // Even while frame 1 is scheduled 5 s in the future, destructor must wake
-    // RecordedCameraSource::WaitUntil immediately and join promptly.
     const auto start = std::chrono::steady_clock::now();
     sim.reset();
     const auto elapsed = std::chrono::steady_clock::now() - start;

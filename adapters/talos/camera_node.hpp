@@ -12,12 +12,15 @@
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <nlohmann/json.hpp>
 #include <optional>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -38,7 +41,7 @@
 #include "talOS/node/node.h"
 #include "talOS/process/process.h"
 #include "talos_vision/recorded_source.hpp"
-#include "talos_vision/vision_generated.h"
+#include "vision/vision_generated.h"
 
 namespace talos_vision {
 
@@ -48,21 +51,22 @@ namespace talos_vision {
 // on /<name>/status. Compatible with both standalone talos_vision TOML and
 // 2026-robot subsystem TOML schemas.
 //
-// Construction validates configuration and registers endpoints only: `--describe`
-// never opens hardware, spawns workers, or compiles GPU shaders. Real-time
-// update() does bounded, non-blocking work: rasterized simulation and live
-// camera capture/detection run strictly on a dedicated background worker thread.
+// Construction validates configuration and registers endpoints only:
+// `--describe` never opens hardware, spawns workers, or compiles GPU shaders.
+// Real-time update() does bounded, non-blocking work: rasterized simulation and
+// live camera capture/detection run strictly on a dedicated background worker
+// thread.
 class CameraNode {
  public:
   using SourceFactory = std::function<std::unique_ptr<vision::CameraSource>(
       const vision::CameraSourceConfig&)>;
 
   static constexpr double kDefaultMinXyStdM = 0.02;
-  static constexpr double kDefaultMinYawStdRad = 0.02;
+  static constexpr double kDefaultMinYawStdRad = 0.035;
   static constexpr double kDefaultMaxReprojErrorPx = 3.5;
   static constexpr std::size_t kMaxQueuedFrames = 256;
 
-  // `layout_override`, when set, bypasses field_layout_path/demo layout.
+  // `layout_override`, when set, bypasses field_layout_path (tests/custom C++).
   // `source_factory`, when set, replaces platform/recorded capture (tests).
   // `backend`, when set, replaces the configured detector backend (tests).
   explicit CameraNode(talos::Node& node,
@@ -73,7 +77,7 @@ class CameraNode {
         has_custom_source_factory_(static_cast<bool>(source_factory)),
         rasterize_(node.param<bool>("rasterize", false)),
         tag_size_(node.param<double>("tag_size_m", 0.1651)),
-        camera_id_(node.param<int>("camera.id", 0)),
+        camera_id_(node.param<int>("camera.id")),
         device_(node.param<std::string>("camera.device", "")),
         state_(node.publish<geometry::PoseObservation>("state")),
         status_(node.publish<vision::VisionStatus>("status")),
@@ -118,16 +122,27 @@ class CameraNode {
         node.param<std::string>("field_layout_path", "");
     if (layout_override.has_value()) {
       layout_ = *layout_override;
-    } else if (!layout_path.empty()) {
-      const std::string resolved =
-          ResolveFieldLayoutPath(layout_path, node.config_path());
-      std::string err;
-      if (!vision::LoadFieldLayoutFromFile(resolved, tag_size_, &layout_,
-                                           &err)) {
-        throw std::runtime_error(std::string(node.name()) + ": " + err);
+      if (!std::isfinite(layout_.length_m) || layout_.length_m <= 0.0 ||
+          !std::isfinite(layout_.width_m) || layout_.width_m <= 0.0) {
+        throw std::invalid_argument(
+            std::string(node.name()) +
+            ": field layout must specify finite positive field-dimensions "
+            "(length and width)");
+      }
+      if (layout_.tags.empty()) {
+        throw std::invalid_argument(
+            std::string(node.name()) +
+            ": field layout must contain at least one tag");
       }
     } else {
-      layout_ = vision::MakeDefaultDemoFieldLayout(tag_size_);
+      if (layout_path.empty()) {
+        throw std::invalid_argument(
+            std::string(node.name()) +
+            ": field_layout_path must be set to a field layout JSON file");
+      }
+      const std::string resolved =
+          ResolveFieldLayoutPath(layout_path, node.config_path());
+      LoadValidatedFieldLayout(resolved, tag_size_, &layout_);
     }
 
     LoadCamera();
@@ -137,9 +152,10 @@ class CameraNode {
       const auto frames =
           std::ceil(static_cast<long double>(sim_timestamp_lag_ns_) *
                     capture_config_.fps / 1.0e9L);
-      RequireQueueSize(frames + kMargin, "camera.sim_timestamp_lag_us",
-                       static_cast<long double>(sim_timestamp_lag_ns_) / 1000.0L,
-                       "delayed observations");
+      RequireQueueSize(
+          frames + kMargin, "camera.sim_timestamp_lag_us",
+          static_cast<long double>(sim_timestamp_lag_ns_) / 1000.0L,
+          "delayed observations");
       sim_pending_.resize(static_cast<std::size_t>(frames) + kMargin);
     }
 
@@ -174,31 +190,39 @@ class CameraNode {
 
     rng_.seed(rng_seed_);
 
-    // Support both top-level `backend` (2026-robot vision.toml) and
-    // `detector.backend` (standalone schema).
-    const std::string det_backend =
-        node.param<std::string>("detector.backend", "auto");
+    // Support both `detector.backend` (takes precedence) and top-level
+    // `backend` (2026-robot vision.toml). Validate both if present.
+    const auto det_backend = FindStringParam("detector.backend");
+    const auto top_backend = FindStringParam("backend");
+    auto is_valid_backend = [](std::string_view name) {
+      return name == "auto" || name == "cpu" || name == "metal" ||
+             name == "sparse" || name == "esm";
+    };
+    if (det_backend.has_value()) {
+      require_solver(is_valid_backend(*det_backend), "detector.backend",
+                     "must be one of auto, cpu, metal, sparse, esm");
+    }
+    if (top_backend.has_value()) {
+      require_solver(is_valid_backend(*top_backend), "backend",
+                     "must be one of auto, cpu, metal, sparse, esm");
+    }
     const std::string backend_name =
-        node.param<std::string>("backend", det_backend);
+        det_backend.value_or(top_backend.value_or("auto"));
     const std::string family =
         node.param<std::string>("detector.family", "tag36h11");
     const float decimate =
         static_cast<float>(node.param<double>("detector.decimate", 1.0));
     const float sigma =
         static_cast<float>(node.param<double>("detector.sigma", 0.0));
-    const int threads = node.param<int>("detector.threads", 2);
+    const int threads = node.param<int>("detector.threads", 1);
     const bool refine_edges = node.param<bool>("detector.refine_edges", true);
     const bool refine_photometric_interior =
         node.param<bool>("detector.refine_photometric_interior", false);
     const int hamming_threshold =
         node.param<int>("detector.hamming_threshold", 1);
     const double min_decision_margin =
-        node.param<double>("detector.min_decision_margin", 25.0);
+        node.param<double>("detector.min_decision_margin", 30.0);
 
-    require_solver(backend_name == "auto" || backend_name == "cpu" ||
-                       backend_name == "metal" || backend_name == "sparse" ||
-                       backend_name == "esm",
-                   "backend", "must be one of auto, cpu, metal, sparse, esm");
     require_solver(!family.empty(), "detector.family", "must be non-empty");
     require_solver(
         std::isfinite(decimate) && decimate >= 1.0f && decimate <= 8.0f,
@@ -213,21 +237,26 @@ class CameraNode {
         std::isfinite(min_decision_margin) && min_decision_margin >= 0.0,
         "detector.min_decision_margin", "must be finite and nonnegative");
 
-    // Read & validate optional recording.* TOML keys for 2026-robot schema
-    // compatibility; FrameRecorder instantiation is intentionally deferred.
-    (void)node.param<bool>("recording.enabled", false);
+    // Read & validate optional recording.* TOML keys; fail closed on
+    // recording.enabled = true until FrameRecorder support lands.
+    const bool recording_enabled = node.param<bool>("recording.enabled", false);
     const double recording_sample_hz =
         node.param<double>("recording.sample_hz", 1.0);
     const double recording_rejected_hz =
         node.param<double>("recording.rejected_hz", 1.0);
     const std::int64_t recording_max_bytes =
         node.param<std::int64_t>("recording.max_bytes", 268435456LL);
-    require_solver(std::isfinite(recording_sample_hz) &&
-                       recording_sample_hz >= 0.0,
-                   "recording.sample_hz", "must be finite and nonnegative");
-    require_solver(std::isfinite(recording_rejected_hz) &&
-                       recording_rejected_hz >= 0.0,
-                   "recording.rejected_hz", "must be finite and nonnegative");
+    if (recording_enabled) {
+      throw std::invalid_argument(
+          std::string(node.name()) +
+          ": recording.enabled = true is not yet supported in @talos_vision");
+    }
+    require_solver(
+        std::isfinite(recording_sample_hz) && recording_sample_hz >= 0.0,
+        "recording.sample_hz", "must be finite and nonnegative");
+    require_solver(
+        std::isfinite(recording_rejected_hz) && recording_rejected_hz >= 0.0,
+        "recording.rejected_hz", "must be finite and nonnegative");
     require_solver(recording_max_bytes >= 0, "recording.max_bytes",
                    "must be nonnegative");
 
@@ -369,6 +398,8 @@ class CameraNode {
              (!live_busy_ &&
               live_serviced_ns_ ==
                   worker_now_ns_.load(std::memory_order_acquire) &&
+              live_serviced_conn_seq_ ==
+                  connection_event_seq_.load(std::memory_order_acquire) &&
               !mailbox_.HasReady());
     });
   }
@@ -498,6 +529,78 @@ class CameraNode {
     return !simulated_ && (!device_.empty() || has_custom_source_factory_);
   }
 
+  std::optional<double> FindDoubleParam(std::string_view key) const {
+    const double a = node_.param<double>(key, 0.0);
+    if (a != 0.0) return a;
+    const double b = node_.param<double>(key, 1.0);
+    if (b != 1.0) return a;
+    return std::nullopt;
+  }
+
+  std::optional<std::string> FindStringParam(std::string_view key) const {
+    const std::string a = node_.param<std::string>(key, "a");
+    if (a != "a") return a;
+    const std::string b = node_.param<std::string>(key, "b");
+    if (b != "b") return a;
+    return std::nullopt;
+  }
+
+  void LoadValidatedFieldLayout(const std::string& path, double tag_size_m,
+                                vision::FieldLayout* out) const {
+    std::ifstream in(path);
+    if (!in.is_open()) {
+      throw std::invalid_argument(std::string(node_.name()) +
+                                  ": field_layout_path: failed to open " +
+                                  path);
+    }
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const std::string json_text = ss.str();
+
+    nlohmann::json root;
+    try {
+      root = nlohmann::json::parse(json_text);
+    } catch (const std::exception& e) {
+      throw std::invalid_argument(
+          std::string(node_.name()) +
+          ": field_layout_path JSON parse error: " + e.what());
+    }
+    if (!root.is_object()) {
+      throw std::invalid_argument(
+          std::string(node_.name()) +
+          ": field_layout_path root must be a JSON object");
+    }
+
+    const nlohmann::json* dims = nullptr;
+    if (root.contains("field-dimensions") &&
+        root["field-dimensions"].is_object()) {
+      dims = &root["field-dimensions"];
+    } else if (root.contains("field") && root["field"].is_object()) {
+      dims = &root["field"];
+    }
+    if (dims == nullptr || !dims->contains("length") ||
+        !dims->contains("width") || !(*dims)["length"].is_number() ||
+        !(*dims)["width"].is_number()) {
+      throw std::invalid_argument(
+          std::string(node_.name()) + ": field_layout_path '" + path +
+          "' must specify numeric field-dimensions (length and width)");
+    }
+    const double length_m = (*dims)["length"].get<double>();
+    const double width_m = (*dims)["width"].get<double>();
+    if (!std::isfinite(length_m) || length_m <= 0.0 ||
+        !std::isfinite(width_m) || width_m <= 0.0) {
+      throw std::invalid_argument(
+          std::string(node_.name()) + ": field_layout_path '" + path +
+          "' field-dimensions length and width must be finite and positive");
+    }
+
+    std::string err;
+    if (!vision::LoadFieldLayoutFromJson(json_text, tag_size_m, out, &err)) {
+      throw std::invalid_argument(std::string(node_.name()) +
+                                  ": field_layout_path: " + err);
+    }
+  }
+
   static std::string ResolvePathFromConfigOrRunfiles(
       const std::string& raw, const std::string& config_path,
       bool want_directory) {
@@ -505,13 +608,18 @@ class CameraNode {
     std::error_code ec;
     const fs::path p(raw);
     auto exists = [&](const fs::path& candidate) {
+      ec.clear();
       return want_directory ? fs::is_directory(candidate, ec)
                             : fs::is_regular_file(candidate, ec);
     };
     if (p.is_absolute()) return raw;
 
     if (!config_path.empty()) {
-      const fs::path cfg_dir = fs::path(config_path).parent_path();
+      ec.clear();
+      const fs::path abs_cfg = fs::absolute(fs::path(config_path), ec);
+      const fs::path cfg_dir = (!ec ? abs_cfg : fs::path(config_path))
+                                   .lexically_normal()
+                                   .parent_path();
       if (!cfg_dir.empty()) {
         const fs::path beside_cfg = cfg_dir / p;
         if (exists(beside_cfg)) return beside_cfg.string();
@@ -617,29 +725,36 @@ class CameraNode {
       }
     };
 
-    // Support 2026-robot `[camera]` extrinsics (`camera.x_m..yaw_rad`) with
-    // seamless fallback to `[mount]` (`mount.x_m..yaw_rad`).
+    // Require explicit camera mount extrinsics: `camera.*` takes precedence
+    // over `mount.*`; both are declared and validated if present.
+    auto required_mount = [&](const char* leaf) -> double {
+      const std::string cam_key = std::string("camera.") + leaf;
+      const std::string mount_key = std::string("mount.") + leaf;
+      const auto cam_val = FindDoubleParam(cam_key);
+      const auto mount_val = FindDoubleParam(mount_key);
+      if (cam_val.has_value()) {
+        require(std::isfinite(*cam_val), cam_key.c_str());
+      }
+      if (mount_val.has_value()) {
+        require(std::isfinite(*mount_val), mount_key.c_str());
+      }
+      if (cam_val.has_value()) return *cam_val;
+      if (mount_val.has_value()) return *mount_val;
+      throw std::invalid_argument(std::string(node_.name()) + ": missing " +
+                                  cam_key + " (or " + mount_key + ")");
+    };
     extrinsics_ = {
-        node_.param<double>("camera.x_m",
-                            node_.param<double>("mount.x_m", 0.25)),
-        node_.param<double>("camera.y_m",
-                            node_.param<double>("mount.y_m", 0.0)),
-        node_.param<double>("camera.z_m",
-                            node_.param<double>("mount.z_m", 0.50)),
-        node_.param<double>("camera.roll_rad",
-                            node_.param<double>("mount.roll_rad", 0.0)),
-        node_.param<double>("camera.pitch_rad",
-                            node_.param<double>("mount.pitch_rad", 0.0)),
-        node_.param<double>("camera.yaw_rad",
-                            node_.param<double>("mount.yaw_rad", 0.0)),
+        required_mount("x_m"),       required_mount("y_m"),
+        required_mount("z_m"),       required_mount("roll_rad"),
+        required_mount("pitch_rad"), required_mount("yaw_rad"),
     };
 
     const int width = node_.param<int>("camera.width", 1280);
     const int height = node_.param<int>("camera.height", 720);
-    const double fx = number("fx", 820.0);
-    const double fy = number("fy", 820.0);
-    const double cx = number("cx", width * 0.5);
-    const double cy = number("cy", height * 0.5);
+    const double fx = node_.param<double>("camera.fx");
+    const double fy = node_.param<double>("camera.fy");
+    const double cx = node_.param<double>("camera.cx");
+    const double cy = node_.param<double>("camera.cy");
     const std::string dist_model =
         node_.param<std::string>("camera.distortion_model", "brown_conrady");
     const double k1 = number("k1", 0.0);
@@ -655,11 +770,11 @@ class CameraNode {
     pixel_noise_std_ = number("pixel_noise_std", 0.0);
     sensor_noise_std_gray_ = number("sensor_noise_std_gray", 0.0);
     exposure_gain_std_ = number("exposure_gain_std", 0.0);
-    exposure_ms_ = number("exposure_ms", 5.0);
+    exposure_ms_ = number("exposure_ms", 0.0);
     mount_angle_std_rad_ = number("mount_angle_std_rad", mount_angle_std_rad_);
     mount_translation_std_m_ =
         number("mount_translation_std_m", mount_translation_std_m_);
-    const auto seed = node_.param<std::int64_t>("camera.rng_seed", 42);
+    const auto seed = node_.param<std::int64_t>("camera.rng_seed", 0);
 
     auto duration_ns = [&](const char* key) {
       const auto value = number(key, 0.0);
@@ -713,9 +828,9 @@ class CameraNode {
             "camera.max_range_m");
     require(std::isfinite(min_tag_px_) && min_tag_px_ >= 0.0,
             "camera.min_tag_px");
-    require(std::isfinite(facing_min_) && facing_min_ >= 0.0 &&
-                facing_min_ <= 1.0,
-            "camera.facing_min");
+    require(
+        std::isfinite(facing_min_) && facing_min_ >= 0.0 && facing_min_ <= 1.0,
+        "camera.facing_min");
     require(std::isfinite(pixel_noise_std_) && pixel_noise_std_ >= 0.0,
             "camera.pixel_noise_std");
     require(
@@ -1374,12 +1489,10 @@ class CameraNode {
                   readout_ns_, latency_offset_ns_);
     const bool timestamp_valid = stamp && *stamp <= now_ns;
     const std::uint64_t age_ns = timestamp_valid ? now_ns - *stamp : 0;
-    const bool stale =
-        !simulated_ && age_ns > static_cast<std::uint64_t>(frame_timeout_ns_);
-    if (timestamp_valid) {
-      if (stale) ++stale_timestamp_count_;
-      stale_stamps_ = stale;
-    }
+    const bool stale = !simulated_ && timestamp_valid &&
+                       age_ns > static_cast<std::uint64_t>(frame_timeout_ns_);
+    if (stale) ++stale_timestamp_count_;
+    stale_stamps_ = stale;
     const auto& observation = completed.observation;
     last_latency_us_ = age_ns / 1000;
     visible_ = completed.visible;
@@ -1423,9 +1536,31 @@ class CameraNode {
     return delta;
   }
 
+  void OnSourceConnected(std::int64_t serviced_ns, bool& opened_once) {
+    source_connected_seen_ = true;
+    connected_.store(true, std::memory_order_release);
+    const bool applied = source_->controls_applied();
+    controls_applied_.store(applied, std::memory_order_relaxed);
+    if (!applied) {
+      control_failures_.fetch_add(1, std::memory_order_relaxed);
+    }
+    ReportConnection(vision::ConnectionState::kConnected, "");
+    if (opened_once) {
+      reconnects_.fetch_add(1, std::memory_order_relaxed);
+    }
+    opened_once = true;
+    {
+      std::lock_guard lock(mutex_);
+      if (awaiting_first_frame_.load(std::memory_order_acquire)) {
+        last_received_ns_.store(serviced_ns, std::memory_order_release);
+      }
+    }
+  }
+
   bool OpenCamera(std::int64_t serviced_ns) {
     if (!CanLiveCapture()) return false;
     manual_recorded_source_ = nullptr;
+    source_connected_seen_ = false;
     source_ = source_factory_(capture_config_);
     source_drops_seen_ = 0;
     if (!source_) {
@@ -1441,6 +1576,9 @@ class CameraNode {
         [this](vision::ConnectionState state, std::string_view reason) {
           source_reports_.fetch_add(1, std::memory_order_relaxed);
           ReportConnection(state, reason);
+          connection_event_seq_.fetch_add(1, std::memory_order_seq_cst);
+          live_wake_seq_.fetch_add(1, std::memory_order_seq_cst);
+          live_wake_seq_.notify_one();
         });
     source_->SetFrameCallback([this](const vision::Frame& frame) {
       if (stopping_.load(std::memory_order_acquire)) return;
@@ -1455,25 +1593,25 @@ class CameraNode {
       live_wake_seq_.fetch_add(1, std::memory_order_seq_cst);
       live_wake_seq_.notify_one();
     });
-    const auto reports = source_reports_.load(std::memory_order_relaxed);
-    const bool opened =
-        source_->Start() && source_->IsRunning() && source_->IsConnected();
-    controls_applied_.store(opened && source_->controls_applied(),
-                            std::memory_order_relaxed);
-    if (opened && !source_->controls_applied()) {
-      control_failures_.fetch_add(1, std::memory_order_relaxed);
+    open_reports_ = source_reports_.load(std::memory_order_relaxed);
+    // Start() may connect asynchronously (e.g. V4L2CameraSource::Start()
+    // spawns RunLoop() and leaves IsConnected() false until VIDIOC_STREAMON).
+    const bool started = source_->Start() && source_->IsRunning();
+    if (!started) {
+      controls_applied_.store(false, std::memory_order_relaxed);
+      if (source_reports_.load(std::memory_order_relaxed) == open_reports_) {
+        ReportConnection(vision::ConnectionState::kError,
+                         "capture did not start");
+      }
+      return false;
     }
-    if (opened) {
-      ReportConnection(vision::ConnectionState::kConnected, "");
-    } else if (source_reports_.load(std::memory_order_relaxed) == reports) {
-      ReportConnection(vision::ConnectionState::kError,
-                       "capture did not start");
-    }
-    return opened;
+    connect_started_ns_ = serviced_ns;
+    return true;
   }
 
   void Work() {
     std::int64_t serviced_ns = -1;
+    std::uint32_t serviced_conn_seq = 0;
     std::int64_t retry_at_ns = 0;
     std::int64_t retry_delay_ns = kFirstRetryNs;
     bool opened_once = false;
@@ -1483,17 +1621,23 @@ class CameraNode {
       const bool has_ready = mailbox_.HasReady();
       const std::int64_t now_cur =
           worker_now_ns_.load(std::memory_order_seq_cst);
+      const std::uint32_t conn_seq =
+          connection_event_seq_.load(std::memory_order_seq_cst);
       if (stopping_.load(std::memory_order_seq_cst)) break;
-      if (!has_ready && now_cur == serviced_ns) {
+      if (!has_ready && now_cur == serviced_ns &&
+          conn_seq == serviced_conn_seq) {
         {
           std::lock_guard lock(mutex_);
           live_busy_ = false;
           live_serviced_ns_ = serviced_ns;
+          live_serviced_conn_seq_ = serviced_conn_seq;
         }
         live_idle_.notify_all();
         if (stopping_.load(std::memory_order_seq_cst)) break;
         if (!mailbox_.HasReady() &&
-            worker_now_ns_.load(std::memory_order_seq_cst) == serviced_ns) {
+            worker_now_ns_.load(std::memory_order_seq_cst) == serviced_ns &&
+            connection_event_seq_.load(std::memory_order_seq_cst) ==
+                serviced_conn_seq) {
           live_wake_seq_.wait(seen_wake, std::memory_order_seq_cst);
         }
         continue;
@@ -1503,12 +1647,39 @@ class CameraNode {
         live_busy_ = true;
       }
       serviced_ns = now_cur;
+      serviced_conn_seq = conn_seq;
       if (serviced_ns < 0) continue;
 
       if (manual_recorded_source_ != nullptr &&
           manual_recorded_source_->IsRunning()) {
         manual_recorded_source_->DeliverUntil(serviced_ns);
       }
+
+      // Async-connecting sources (such as V4L2CameraSource) run while
+      // IsConnected() transitions to true on their own capture thread. Give
+      // them a bounded connect window instead of tearing them down on Start().
+      bool connect_timed_out = false;
+      if (source_ && !source_connected_seen_) {
+        if (source_->IsRunning()) {
+          if (source_->IsConnected()) {
+            OnSourceConnected(serviced_ns, opened_once);
+          } else {
+            const std::int64_t connect_limit_ns =
+                std::max(frame_timeout_ns_, kFirstFrameTimeoutNs);
+            if (serviced_ns >= connect_started_ns_ &&
+                serviced_ns - connect_started_ns_ >= connect_limit_ns) {
+              connect_timed_out = true;
+              stalls_.fetch_add(1, std::memory_order_relaxed);
+              ReportConnection(vision::ConnectionState::kError,
+                               "camera did not connect within timeout");
+              source_->Stop();
+            } else {
+              continue;
+            }
+          }
+        }
+      }
+
       const vision::Frame* frame = mailbox_.TakeNewest();
       CollectSourceDrops();
       std::int64_t last_received = 0;
@@ -1536,47 +1707,54 @@ class CameraNode {
       if (!source_ || !source_->IsRunning() || !source_->IsConnected()) {
         const bool was_connected =
             connected_.exchange(false, std::memory_order_acq_rel);
+        const bool had_source = static_cast<bool>(source_);
         if (source_) {
-          ReportConnection(vision::ConnectionState::kDisconnected,
-                           "capture stopped");
+          if (was_connected) {
+            ReportConnection(vision::ConnectionState::kDisconnected,
+                             "capture stopped");
+          } else if (!connect_timed_out &&
+                     source_reports_.load(std::memory_order_relaxed) ==
+                         open_reports_) {
+            ReportConnection(vision::ConnectionState::kError,
+                             "capture stopped before connecting");
+          }
           source_->Stop();
           CollectSourceDrops();
           manual_recorded_source_ = nullptr;
           source_.reset();
+          source_connected_seen_ = false;
         }
         mailbox_.DiscardReady();
         if (frame != nullptr) {
           mailbox_.CountDropped(1);
           frame = nullptr;
         }
-        if (was_connected) {
+        if (was_connected || had_source) {
           std::lock_guard lock(mutex_);
           PushFinished(Finished{
               Completed{static_cast<std::uint64_t>(serviced_ns)}, 0, false});
         }
         if (serviced_ns < retry_at_ns) continue;
-        bool opened = false;
+        bool started = false;
         try {
-          opened = OpenCamera(serviced_ns);
+          started = OpenCamera(serviced_ns);
         } catch (const std::exception& error) {
           ReportConnection(vision::ConnectionState::kError, error.what());
-          opened = false;
-        }
-        connected_.store(opened, std::memory_order_release);
-        if (opened) {
-          if (opened_once) {
-            reconnects_.fetch_add(1, std::memory_order_relaxed);
-          }
-          opened_once = true;
+          started = false;
         }
         retry_at_ns = serviced_ns + retry_delay_ns;
         retry_delay_ns = std::min(retry_delay_ns * 2, kMaxRetryNs);
-        if (!opened) {
+        if (started) {
+          if (source_->IsConnected()) {
+            OnSourceConnected(serviced_ns, opened_once);
+          }
+        } else {
           if (source_) {
             source_->Stop();
             manual_recorded_source_ = nullptr;
             source_.reset();
           }
+          source_connected_seen_ = false;
           std::lock_guard lock(mutex_);
           PushFinished(Finished{
               Completed{static_cast<std::uint64_t>(serviced_ns)}, 0, false});
@@ -1607,6 +1785,7 @@ class CameraNode {
       manual_recorded_source_ = nullptr;
       source_.reset();
     }
+    source_connected_seen_ = false;
     {
       std::lock_guard lock(mutex_);
       live_busy_ = false;
@@ -1651,10 +1830,10 @@ class CameraNode {
   double pixel_noise_std_{0.0};
   double sensor_noise_std_gray_{0.0};
   double exposure_gain_std_{0.0};
-  double exposure_ms_{5.0};
-  std::uint64_t rng_seed_{42};
+  double exposure_ms_{0.0};
+  std::uint64_t rng_seed_{0};
 
-  double pixel_std_px_{0.5};
+  double pixel_std_px_{0.33};
   double floor_z_std_m_{0.05};
   double floor_tilt_std_rad_{0.05};
   double huber_delta_px_{2.0};
@@ -1670,6 +1849,9 @@ class CameraNode {
   std::unique_ptr<vision::CameraSource> source_;
   RecordedCameraSource* manual_recorded_source_{nullptr};
   SourceFactory source_factory_;
+  bool source_connected_seen_{false};
+  std::int64_t connect_started_ns_{0};
+  std::uint64_t open_reports_{0};
   std::uint64_t readout_ns_{0};
   std::int64_t frame_timeout_ns_{500'000'000LL};
   std::atomic<std::int64_t> last_received_ns_{0};
@@ -1684,6 +1866,7 @@ class CameraNode {
   std::uint64_t source_drops_seen_{0};
   std::uint64_t pipeline_size_drops_seen_{0};
   std::atomic<std::uint64_t> source_reports_{0};
+  std::atomic<std::uint32_t> connection_event_seq_{0};
   std::mutex connection_mutex_;
   std::optional<vision::ConnectionState> logged_connection_;
   std::vector<Finished> finished_;
@@ -1697,6 +1880,7 @@ class CameraNode {
   std::atomic<std::int64_t> worker_now_ns_{-1};
   std::atomic<std::uint32_t> live_wake_seq_{0};
   std::int64_t live_serviced_ns_{-1};
+  std::uint32_t live_serviced_conn_seq_{0};
   bool live_busy_{false};
   std::condition_variable live_idle_;
 

@@ -1,0 +1,103 @@
+# `@talos_vision` (`adapters/talos`)
+
+Reusable talOS AprilTag camera node (`talos_vision::CameraNode`) built on `@vision//core`.
+
+Publishes `geometry::PoseObservation` on `/<camera>/state` and `vision::VisionStatus` (112 bytes) on `/<camera>/status`. Live capture, recorded playback (`recording:<dir>`), and rasterized simulation run on a dedicated background worker so `update()` stays bounded and allocation-free.
+
+## Bazel usage
+
+```starlark
+load("@talos_vision//:vision_node.bzl", "talos_vision_cameras")
+
+talos_vision_cameras(
+    name = "messages",
+    cameras = ["front_left_camera", "front_right_camera"],
+    data = ["//main_processor/vision/data:all"],
+)
+```
+
+`vision.fbs` (`namespace vision;`) is compiled once in `@talos_vision//:messages` with `include_prefix = "vision"`. `talos_vision_cameras` emits a topics-only `talos_messages` target depending on `@talos_vision//:messages` and `@talos//talOS/msgs:geometry`, plus one `talos_cc_node` per camera:
+
+- C++: `#include "vision/vision_generated.h"` and `#include "<pkg>/topics.h"`.
+- Python: `from vision import VisionStatus` and `from <pkg> import topics`. Pass `include_prefix` to `talos_vision_cameras` if calling from a repository root or if a Python consumer in a `vision` package needs a distinct topics module prefix.
+
+## Configuration keys
+
+Construction fails closed (`std::invalid_argument` naming the offending key) on missing required keys, invalid values, or unsupported features (including under `--describe`).
+
+### Required keys
+
+| Key | Type | Contract |
+|---|---|---|
+| `field_layout_path` | `string` | Path to a WPILib AprilTag layout JSON file (unless a `vision::FieldLayout` is injected via the C++ constructor). File must declare finite positive `field-dimensions` (or legacy `field`) `length` and `width` and at least one tag. |
+| `camera.id` | `int` | Camera ID in `[0, 31]`. |
+| `camera.fx`, `camera.fy` | `double` | Finite focal lengths, `> 0`. |
+| `camera.cx`, `camera.cy` | `double` | Finite principal point strictly inside `(0, width)` and `(0, height)`. |
+| `camera.x_m`, `y_m`, `z_m`, `roll_rad`, `pitch_rad`, `yaw_rad` **or** `mount.*` | `double` | Finite camera mount extrinsics in robot NWU frame (+X forward, +Y left, +Z up; intrinsic Z-Y'-X''). |
+
+### Optional keys & defaults
+
+| Key | Default | Bounds / notes |
+|---|---|---|
+| `rasterize` | `false` | `false`: zero-allocation direct projection in `update()`. `true`: synthetic Gray8 render + AprilTag detection on background `SimWork`. |
+| `tag_size_m` | `0.1651` | Finite, `> 0`. Default AprilTag size when omitted per tag in layout JSON. |
+| `camera.device` | `""` | Stable OS device ID (`/dev/v4l/by-id/...` on Linux, AVFoundation `uniqueID` on macOS), or `recording:<dir>` for zero-OpenCV BMP/`timestamps.csv`/`FrameRecorder` playback. |
+| `camera.width`, `camera.height` | `1280`, `720` | `[160, 4096]` × `[120, 2160]`. Live frames at any other size are dropped and counted. |
+| `camera.fps` | `60.0` | Finite, `> 0`. Bounded by max 256 queued frames with `period_us` and `sim_timestamp_lag_us`. |
+| `camera.distortion_model` | `"brown_conrady"` | One of `brown_conrady`, `pinhole`, `none`, `kannala_brandt`, `fisheye`. |
+| `camera.k1`, `k2`, `k3`, `k4`, `p1`, `p2` | `0.0` | Finite distortion coefficients (`k4` used by `kannala_brandt`/`fisheye`). |
+| `camera.max_range_m` | `8.0` | Finite, `> 0`. Detections beyond this range increment `range_rejected_count`. |
+| `camera.min_tag_px` | `12.0` | Finite, `>= 0`. |
+| `camera.facing_min` | `0.2` | Finite in `[0, 1]`. |
+| `camera.exposure_ms` | `0.0` | Finite in `[0, 214748364)`. |
+| `camera.gain` | `0.0` | Finite in `[0, 2147483647)`. |
+| `camera.auto_exposure` | `exposure_ms == 0.0` | `true` by default when `exposure_ms` is `0.0`. |
+| `camera.auto_gain` | `gain == 0.0` | `true` by default when `gain` is `0.0`. |
+| `camera.latency_offset_us` | `0.0` | Finite in `[0, 1e6)`. Subtracted from capture timestamp (live and sim). |
+| `camera.readout_us` | `0.0` | Finite in `[0, 1e6)`. Used for `CaptureMidpoint` on live frames. |
+| `camera.frame_timeout_us` | `500000.0` | Finite in `(0, 1e7]`. Live stall threshold (after first frame) and stale-timestamp gate. Initial connect and first-frame window use `max(frame_timeout_us, 3 s)`. |
+| `camera.mount_angle_std_rad` | `0.0175` | Finite, `>= 0`. Added to published observation covariance. |
+| `camera.mount_translation_std_m` | `0.01` | Finite, `>= 0`. Added to published observation covariance. |
+| `camera.rng_seed` | `0` | `>= 0`. |
+| `camera.pixel_noise_std` | `0.0` | Finite, `>= 0` (sim corner noise). |
+| `camera.sensor_noise_std_gray` | `0.0` | Finite, `>= 0` (raster sim Gaussian image noise). |
+| `camera.exposure_gain_std` | `0.0` | Finite, `>= 0` (raster sim frame gain jitter). |
+| `camera.sim_timestamp_lag_us` | `0.0` | Finite in `[0, 1e6)` (sim FIFO delay queue). |
+| `camera.sim_mount_error_{x,y,z}_m`, `sim_mount_error_{roll,pitch,yaw}_rad` | `0.0` | Declared always; validated finite and applied only in simulation (`--sim`). |
+| `pixel_std_px` | `0.33` | Finite, `> 0`. |
+| `floor_z_std_m`, `floor_tilt_std_rad` | `0.05`, `0.05` | Finite, `> 0`. |
+| `huber_delta_px` | `2.0` | Finite, `> 0`. |
+| `min_xy_std_m`, `min_yaw_std_rad` | `0.02`, `0.035` | Finite, `>= 0`. |
+| `detector.backend`, `backend` | `"auto"` | One of `auto`, `cpu`, `metal`, `sparse`, `esm`. |
+| `detector.family` | `"tag36h11"` | Non-empty AprilTag family name. |
+| `detector.decimate` | `1.0` | Finite in `[1, 8]`. |
+| `detector.sigma` | `0.0` | Finite in `[0, 5)`. |
+| `detector.threads` | `1` | Integer in `[1, 16]`. |
+| `detector.refine_edges` | `true` | Boolean. |
+| `detector.refine_photometric_interior` | `false` | Boolean. |
+| `detector.hamming_threshold` | `1` | Integer in `[0, 2]`. |
+| `detector.min_decision_margin` | `30.0` | Finite, `>= 0`. |
+| `recording.enabled` | `false` | Setting `true` throws `std::invalid_argument` until `FrameRecorder` lands. |
+| `recording.sample_hz`, `recording.rejected_hz` | `1.0`, `1.0` | Finite, `>= 0`. |
+| `recording.max_bytes` | `268435456` | `>= 0`. |
+
+## Schema precedence
+
+- **Extrinsics:** `camera.{x_m,y_m,z_m,roll_rad,pitch_rad,yaw_rad}` takes precedence over `mount.{x_m,y_m,z_m,roll_rad,pitch_rad,yaw_rad}`. Both tables are declared to `--describe` and validated finite if present; omitting a key from both tables throws `std::invalid_argument`.
+- **Detector backend:** `detector.backend` takes precedence over top-level `backend`. Both are declared and validated if present.
+
+## `field_layout_path` resolution
+
+Relative paths (for both `field_layout_path` and `recording:<dir>`) are resolved in order:
+1. Absolute path as given.
+2. Relative to `fs::absolute(config_path).lexically_normal().parent_path()`, then its `subsystems/` child, then up to 4 ancestor directories (supporting repo-root-relative paths such as `main_processor/vision/data/field.json` even when invoked with `--config robot.toml` or `--config ./robot.toml`).
+3. Current working directory.
+4. `RUNFILES_DIR` and `TEST_SRCDIR` (direct and under `_main/`).
+
+## Intentional differences from `2026-robot/main_processor/vision/vision.h`
+
+1. **`rasterize` defaults to `false`** (fast, allocation-free direct projection) rather than `true`; robot configs wanting rasterized simulation set `rasterize = true` explicitly.
+2. **Fail-closed calibration and layout loading:** `camera.id`, `camera.{fx,fy,cx,cy}`, all 6 mount extrinsics (`camera.*` or `mount.*`), and `field_layout_path` (with explicit positive `field-dimensions` / `field` `length` and `width`) are required with no silent uncalibrated defaults or embedded demo layout fallback.
+3. **`recording.enabled` defaults to `false` and fails closed when `true`:** `FrameRecorder` wiring is deferred; setting `recording.enabled = true` throws `std::invalid_argument` instead of silently recording nothing.
+4. **Extended camera/detector schema:** accepts `[mount]` extrinsics as fallback to `[camera]`, `detector.backend`, `detector.family`, `detector.refine_photometric_interior`, and `camera.distortion_model` (`kannala_brandt`/`fisheye` with `k4`).
+5. **Async V4L2 connect lifecycle:** `OpenCamera()` succeeds on `Start() && IsRunning()` and tracks `IsConnected()` and `controls_applied()` asynchronously with a bounded connect timeout (`max(frame_timeout_us, 3 s)`), supporting Linux `V4L2CameraSource::Start()`.

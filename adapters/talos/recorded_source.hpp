@@ -356,15 +356,13 @@ class RecordedCameraSource final : public vision::CameraSource {
             !rec.metadata["capture_ns"].is_number_integer()) {
           continue;
         }
-        out->push_back(
-            Entry{rec.image_path, rec.metadata["capture_ns"].get<std::int64_t>(),
-                  0});
+        out->push_back(Entry{
+            rec.image_path, rec.metadata["capture_ns"].get<std::int64_t>(), 0});
       }
       if (!out->empty()) {
-        std::stable_sort(out->begin(), out->end(),
-                         [](const Entry& a, const Entry& b) {
-                           return a.pts_ns < b.pts_ns;
-                         });
+        std::stable_sort(
+            out->begin(), out->end(),
+            [](const Entry& a, const Entry& b) { return a.pts_ns < b.pts_ns; });
       } else {
         std::vector<std::filesystem::path> files;
         for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {

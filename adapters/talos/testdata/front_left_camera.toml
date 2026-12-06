@@ -3,6 +3,7 @@ name = "front_left_camera"
 node = "//:node"
 period_us = 10000
 critical = false
+field_layout_path = "testdata/test_field_layout.json"
 
 [camera]
 id = 0
@@ -25,9 +26,8 @@ pitch_rad = -0.05
 yaw_rad = 0.0
 
 [detector]
-backend = "auto"
 decimate = 1.0
-threads = 2
+threads = 1
 refine_edges = true
 hamming_threshold = 1
 min_decision_margin = 15.0

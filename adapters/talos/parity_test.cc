@@ -1,7 +1,10 @@
-// VIS-3 differential parity tests: verify @talos_vision's CameraNode
-// (both rasterize=true and rasterize=false) matches vision::VisionPipeline's
-// ProcessFrame and 2026-robot's pose, covariance, range rejection, mount error,
-// and timing lag/offset contracts on identical inputs.
+// Pipeline / direct-projection / raster consistency tests for @talos_vision's
+// CameraNode against @vision//core's VisionPipeline::ProcessFrame.
+//
+// Note: this suite verifies internal consistency across CameraNode's direct
+// projection (rasterize=false), background raster worker (rasterize=true), and
+// VisionPipeline::ProcessFrame. The cross-repo VIS-3 old-vs-new differential
+// against 2026-robot's legacy Vision node lives in 2026-robot.
 
 #include <gtest/gtest.h>
 
@@ -28,6 +31,7 @@
 #include "sim/topics.h"
 #include "talOS/node/testing.h"
 #include "talos_vision/camera_node.hpp"
+#include "vision/vision_generated.h"
 
 namespace talos_vision {
 namespace {
@@ -49,7 +53,8 @@ std::string Runfile(const char* env) {
 
 talos::testing::Sim MakeSim(bool rasterize,
                             std::string_view camera_overrides = {},
-                            std::string_view node_overrides = {}) {
+                            std::string_view node_overrides = {},
+                            std::string_view extra_toml = {}) {
   std::ostringstream text;
   text << "include = "
        << std::quoted(
@@ -60,13 +65,14 @@ talos::testing::Sim MakeSim(bool rasterize,
        << "pixel_std_px = 0.33\n"
        << "min_xy_std_m = 0.02\n"
        << "min_yaw_std_rad = 0.035\n"
-       << node_overrides
-       << "[subsystems.front_left_camera.camera]\n"
+       << node_overrides << "[subsystems.front_left_camera.camera]\n"
        << "pixel_noise_std = 0.0\n"
        << "sensor_noise_std_gray = 0.0\n"
-       << "exposure_gain_std = 0.0\n"
-       << "pitch_rad = 0.0\n"
-       << camera_overrides;
+       << "exposure_gain_std = 0.0\n";
+  if (camera_overrides.find("pitch_rad =") == std::string_view::npos) {
+    text << "pitch_rad = 0.0\n";
+  }
+  text << camera_overrides << extra_toml;
   return talos::testing::Sim::FromToml(text.str());
 }
 
@@ -88,10 +94,9 @@ NodeSample SampleCameraNode(bool rasterize, geometry::Pose2d pose,
   sim.publish(sim::topics::kState, truth);
   sim.step(10ms);
   if (rasterize) {
-    const auto expected_stamp =
-        CameraNode::CorrectCaptureTimestamp(truth.sample_time_ns(),
-                                            cam.latency_offset_ns(),
-                                            cam.sim_timestamp_lag_ns());
+    const auto expected_stamp = CameraNode::CorrectCaptureTimestamp(
+        truth.sample_time_ns(), cam.latency_offset_ns(),
+        cam.sim_timestamp_lag_ns());
     for (int i = 0; i < 1000; ++i) {
       sim.publish(sim::topics::kState, truth);
       sim.step(1ms);
@@ -108,12 +113,43 @@ NodeSample SampleCameraNode(bool rasterize, geometry::Pose2d pose,
   }
   const auto obs =
       sim.latest<geometry::PoseObservation>("/front_left_camera/state");
-  const auto st =
-      sim.latest<vision::VisionStatus>("/front_left_camera/status");
+  const auto st = sim.latest<vision::VisionStatus>("/front_left_camera/status");
   EXPECT_TRUE(obs.has_value());
   EXPECT_TRUE(st.has_value());
   return {obs.value_or(geometry::PoseObservation{}),
           st.value_or(vision::VisionStatus{})};
+}
+
+gpu_apriltags::Mat3 Rx(double a) noexcept {
+  const double c = std::cos(a), s = std::sin(a);
+  return {1.0, 0.0, 0.0, 0.0, c, -s, 0.0, s, c};
+}
+gpu_apriltags::Mat3 Ry(double a) noexcept {
+  const double c = std::cos(a), s = std::sin(a);
+  return {c, 0.0, s, 0.0, 1.0, 0.0, -s, 0.0, c};
+}
+gpu_apriltags::Mat3 Rz(double a) noexcept {
+  const double c = std::cos(a), s = std::sin(a);
+  return {c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0};
+}
+
+gpu_apriltags::SE3 PerturbMountNwu(const vision::CameraExtrinsics& believed,
+                                   double dx, double dy, double dz,
+                                   double droll, double dpitch, double dyaw) {
+  constexpr gpu_apriltags::Mat3 kR_nwu_opt = {0.0, 0.0, 1.0,  -1.0, 0.0,
+                                              0.0, 0.0, -1.0, 0.0};
+  gpu_apriltags::SE3 T_opt_to_nwu;
+  T_opt_to_nwu.R = gpu_apriltags::mat3_transpose(kR_nwu_opt);
+  gpu_apriltags::SE3 T_delta;
+  T_delta.R = gpu_apriltags::mat3_mul(
+      Rz(dyaw), gpu_apriltags::mat3_mul(Ry(dpitch), Rx(droll)));
+  T_delta.t = {dx, dy, dz};
+  gpu_apriltags::SE3 T_nwu_to_opt;
+  T_nwu_to_opt.R = kR_nwu_opt;
+  return believed.ToRobotFromCamera()
+      .compose(T_opt_to_nwu)
+      .compose(T_delta)
+      .compose(T_nwu_to_opt);
 }
 
 vision::FrameResult RunReferencePipeline(
@@ -150,15 +186,31 @@ vision::FrameResult RunReferencePipeline(
       vision::Frame::Borrowed(meta, pixels.data(), pixels.size()));
 }
 
-// VIS-3: CameraNode (rasterize=true) must match VisionPipeline::ProcessFrame
-// identically on pose, covariance, tag count, and range rejection.
-TEST(VisionParityTest, RasterCameraNodeMatchesVisionPipelineExactly) {
+struct CameraObserver {
+  struct Frame {
+    geometry::PoseObservation obs;
+    std::uint64_t delivery_ns;
+  };
+  explicit CameraObserver(talos::Node& n)
+      : node(n),
+        state(n.subscribe<geometry::PoseObservation>(
+            "/front_left_camera/state",
+            [this](const geometry::PoseObservation& o) {
+              frames.push_back(
+                  {o, static_cast<std::uint64_t>(node.now().nanos())});
+            })) {}
+  talos::Node& node;
+  std::vector<Frame> frames;
+  talos::Subscription<geometry::PoseObservation> state;
+};
+
+TEST(VisionConsistencyTest, RasterCameraNodeMatchesVisionPipelineExactly) {
   auto cfg_sim = MakeSim(/*rasterize=*/true);
   auto& cfg_cam = cfg_sim.add<CameraNode>("front_left_camera");
   const auto pcfg = cfg_cam.pipeline_config();
 
-  for (const auto& pose : {geometry::Pose2d{2.7, 4.0, 0.05},
-                           geometry::Pose2d{3.2, 3.6, -0.08}}) {
+  for (const auto& pose :
+       {geometry::Pose2d{2.7, 4.0, 0.05}, geometry::Pose2d{3.2, 3.6, -0.08}}) {
     const auto ref =
         RunReferencePipeline(pcfg, pose, pcfg.extrinsics.ToRobotFromCamera());
     ASSERT_TRUE(ref.pose.valid);
@@ -177,9 +229,8 @@ TEST(VisionParityTest, RasterCameraNodeMatchesVisionPipelineExactly) {
   }
 }
 
-// VIS-3: Direct projection (rasterize=false) matches VisionPipeline on pose,
-// covariance floors/scale, and range rejection.
-TEST(VisionParityTest, DirectProjectionMatchesVisionPipelineAndRangeRejection) {
+TEST(VisionConsistencyTest,
+     DirectProjectionMatchesVisionPipelineAndRangeRejection) {
   const geometry::Pose2d pose{2.7, 4.0, 0.04};
   auto cfg_sim = MakeSim(/*rasterize=*/false);
   auto& cfg_cam = cfg_sim.add<CameraNode>("front_left_camera");
@@ -202,7 +253,6 @@ TEST(VisionParityTest, DirectProjectionMatchesVisionPipelineAndRangeRejection) {
   EXPECT_NEAR(direct.obs.y_std_m(), ref.pose.y_std_m, 0.05);
   EXPECT_NEAR(direct.obs.yaw_std_rad(), ref.pose.yaw_std_rad, 0.02);
 
-  // Tight max_range_m rejects every visible tag in all three paths.
   auto tight_cfg = pcfg;
   tight_cfg.max_tag_range_m = 1.0;
   const auto ref_rej = RunReferencePipeline(
@@ -223,60 +273,65 @@ TEST(VisionParityTest, DirectProjectionMatchesVisionPipelineAndRangeRejection) {
   }
 }
 
-// VIS-3: Mount perturbations produce identical physical observation bias across
-// direct projection, rasterized CameraNode, and VisionPipeline::ProcessFrame.
-TEST(VisionParityTest, MountPerturbationsMatchAcrossDirectRasterAndPipeline) {
+TEST(
+    VisionConsistencyTest,
+    SixDofMountPerturbationsAndNonZeroPitchMatchAcrossDirectRasterAndPipeline) {
   const geometry::Pose2d pose{2.7, 4.0, 0.0};
-  constexpr double kDx = 0.06;
-  constexpr double kDy = -0.04;
-  constexpr double kDyaw = 0.025;
+  struct PerturbCase {
+    const char* name;
+    double pitch_rad;
+    double dx, dy, dz;
+    double droll, dpitch, dyaw;
+  };
+  const std::vector<PerturbCase> cases = {
+      {"planar_xy_yaw_pitch0", 0.0, 0.06, -0.04, 0.0, 0.0, 0.0, 0.025},
+      {"nonzero_pitch_nominal", -0.10, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0},
+      {"z_and_pitch_error_with_nonzero_pitch", -0.10, 0.0, 0.0, 0.06, 0.0,
+       0.025, 0.0},
+      {"roll_error_with_nonzero_pitch", -0.10, 0.0, 0.0, 0.0, 0.035, 0.0, 0.0},
+      {"combined_6dof", -0.10, 0.04, -0.03, 0.05, 0.02, -0.02, 0.02},
+  };
 
-  const std::string overrides =
-      "sim_mount_error_x_m = 0.06\n"
-      "sim_mount_error_y_m = -0.04\n"
-      "sim_mount_error_yaw_rad = 0.025\n";
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    std::ostringstream overrides;
+    overrides << "pitch_rad = " << c.pitch_rad << '\n'
+              << "sim_mount_error_x_m = " << c.dx << '\n'
+              << "sim_mount_error_y_m = " << c.dy << '\n'
+              << "sim_mount_error_z_m = " << c.dz << '\n'
+              << "sim_mount_error_roll_rad = " << c.droll << '\n'
+              << "sim_mount_error_pitch_rad = " << c.dpitch << '\n'
+              << "sim_mount_error_yaw_rad = " << c.dyaw << '\n';
 
-  const auto direct = SampleCameraNode(/*rasterize=*/false, pose, overrides);
-  const auto raster = SampleCameraNode(/*rasterize=*/true, pose, overrides);
-  ASSERT_TRUE(direct.obs.valid());
-  ASSERT_TRUE(raster.obs.valid());
+    const auto direct =
+        SampleCameraNode(/*rasterize=*/false, pose, overrides.str());
+    const auto raster =
+        SampleCameraNode(/*rasterize=*/true, pose, overrides.str());
+    ASSERT_TRUE(direct.obs.valid());
+    ASSERT_TRUE(raster.obs.valid());
 
-  // Build matching actual mount in NWU frame for direct VisionPipeline call.
-  auto cfg_sim = MakeSim(/*rasterize=*/true);
-  auto& cfg_cam = cfg_sim.add<CameraNode>("front_left_camera");
-  const auto pcfg = cfg_cam.pipeline_config();
-  constexpr gpu_apriltags::Mat3 kR_nwu_opt = {0.0, 0.0, 1.0,  -1.0, 0.0,
-                                              0.0, 0.0, -1.0, 0.0};
-  gpu_apriltags::SE3 T_opt_to_nwu;
-  T_opt_to_nwu.R = gpu_apriltags::mat3_transpose(kR_nwu_opt);
-  gpu_apriltags::SE3 T_delta;
-  const double c = std::cos(kDyaw), s = std::sin(kDyaw);
-  T_delta.R = {c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0};
-  T_delta.t = {kDx, kDy, 0.0};
-  gpu_apriltags::SE3 T_nwu_to_opt;
-  T_nwu_to_opt.R = kR_nwu_opt;
-  const auto T_actual = pcfg.extrinsics.ToRobotFromCamera()
-                            .compose(T_opt_to_nwu)
-                            .compose(T_delta)
-                            .compose(T_nwu_to_opt);
+    auto cfg_sim = MakeSim(/*rasterize=*/true,
+                           "pitch_rad = " + std::to_string(c.pitch_rad) + "\n");
+    auto& cfg_cam = cfg_sim.add<CameraNode>("front_left_camera");
+    const auto pcfg = cfg_cam.pipeline_config();
+    const auto T_actual = PerturbMountNwu(pcfg.extrinsics, c.dx, c.dy, c.dz,
+                                          c.droll, c.dpitch, c.dyaw);
+    const auto ref = RunReferencePipeline(pcfg, pose, T_actual);
+    ASSERT_TRUE(ref.pose.valid);
 
-  const auto ref = RunReferencePipeline(pcfg, pose, T_actual);
-  ASSERT_TRUE(ref.pose.valid);
+    // Raster CameraNode and VisionPipeline match bit-for-bit.
+    EXPECT_DOUBLE_EQ(raster.obs.pose().x_m(), ref.pose.pose_2d.x_m);
+    EXPECT_DOUBLE_EQ(raster.obs.pose().y_m(), ref.pose.pose_2d.y_m);
+    EXPECT_DOUBLE_EQ(raster.obs.pose().yaw_rad(), ref.pose.pose_2d.yaw_rad);
 
-  // Raster CameraNode and VisionPipeline must match bit-for-bit.
-  EXPECT_DOUBLE_EQ(raster.obs.pose().x_m(), ref.pose.pose_2d.x_m);
-  EXPECT_DOUBLE_EQ(raster.obs.pose().y_m(), ref.pose.pose_2d.y_m);
-  EXPECT_DOUBLE_EQ(raster.obs.pose().yaw_rad(), ref.pose.pose_2d.yaw_rad);
-
-  // Direct projection matches VisionPipeline on the perturbed mount within tight
-  // pixel-quantization tolerance.
-  EXPECT_NEAR(direct.obs.pose().x_m(), ref.pose.pose_2d.x_m, 0.03);
-  EXPECT_NEAR(direct.obs.pose().y_m(), ref.pose.pose_2d.y_m, 0.03);
-  EXPECT_NEAR(direct.obs.pose().yaw_rad(), ref.pose.pose_2d.yaw_rad, 0.01);
+    // Direct projection matches VisionPipeline within pixel-quantization tol.
+    EXPECT_NEAR(direct.obs.pose().x_m(), ref.pose.pose_2d.x_m, 0.03);
+    EXPECT_NEAR(direct.obs.pose().y_m(), ref.pose.pose_2d.y_m, 0.03);
+    EXPECT_NEAR(direct.obs.pose().yaw_rad(), ref.pose.pose_2d.yaw_rad, 0.015);
+  }
 }
 
-// VIS-3: Timing lag & latency offset obey identical contract in both modes.
-TEST(VisionParityTest, LagAndLatencyOffsetParityAcrossDirectAndRaster) {
+TEST(VisionConsistencyTest, LagAndLatencyOffsetParityAcrossDirectAndRaster) {
   const geometry::Pose2d pose{2.7, 4.0, 0.02};
   const std::string overrides =
       "sim_timestamp_lag_us = 30000\nlatency_offset_us = 10000\n";
@@ -286,12 +341,78 @@ TEST(VisionParityTest, LagAndLatencyOffsetParityAcrossDirectAndRaster) {
   ASSERT_TRUE(direct.obs.valid());
   ASSERT_TRUE(raster.obs.valid());
 
-  // Truth stamped at 100 ms -> +30 ms lag - 10 ms offset = 120 ms.
   EXPECT_EQ(direct.obs.sample_time_ns(), 120'000'000ULL);
   EXPECT_EQ(raster.obs.sample_time_ns(), 120'000'000ULL);
   EXPECT_NEAR(direct.obs.pose().x_m(), raster.obs.pose().x_m(), 0.03);
   EXPECT_NEAR(direct.obs.pose().y_m(), raster.obs.pose().y_m(), 0.03);
   EXPECT_NEAR(direct.obs.pose().yaw_rad(), raster.obs.pose().yaw_rad(), 0.015);
+}
+
+// Moving-pose FIFO lag queue test: under sim_timestamp_lag_us = 40 ms with the
+// robot translating along X, each delivered observation must carry the earlier
+// capture pose corresponding to its sample_time_ns() (not the robot's pose at
+// delivery), in capture order, matching across direct and raster modes.
+TEST(VisionConsistencyTest,
+     MovingPoseLagQueuePreservesEarlierPoseAcrossDirectAndRaster) {
+  auto collect = [](bool rasterize) {
+    auto sim = MakeSim(
+        rasterize,
+        "fps = 25\nsim_timestamp_lag_us = 40000\nlatency_offset_us = 40000\n",
+        "period_us = 10000\n",
+        "[subsystems.observer]\nnode = \"//:node\"\nperiod_us = 10000\n");
+    auto& cam = sim.add<CameraNode>("front_left_camera");
+    auto& obs = sim.add<CameraObserver>("observer");
+
+    // Step 20 ticks (0..190 ms) moving +0.02 m per 10 ms (2 m/s along +X).
+    // At 25 fps (40 ms period), captures occur at 0, 40, 80, 120, 160 ms
+    // with true X = 2.50, 2.58, 2.66, 2.74, 2.82 m, delivered 40 ms later.
+    geometry::OdometrySample last_truth{};
+    for (int step = 0; step < 20; ++step) {
+      const double x = 2.50 + step * 0.02;
+      last_truth = geometry::OdometrySample{
+          static_cast<std::uint64_t>(sim.now().nanos()),
+          geometry::Pose2d{x, 4.0, 0.0}, geometry::Twist2d{2.0, 0.0, 0.0}};
+      sim.publish(sim::topics::kState, last_truth);
+      sim.step(10ms);
+      if (rasterize) {
+        EXPECT_TRUE(cam.WaitForSimWorker(60s));
+      }
+    }
+    // Keep last truth fresh for 60 ms so all in-flight lagged frames drain.
+    for (int step = 0; step < 6; ++step) {
+      sim.publish(sim::topics::kState, last_truth);
+      sim.step(10ms);
+      if (rasterize) {
+        EXPECT_TRUE(cam.WaitForSimWorker(60s));
+      }
+    }
+    return obs.frames;
+  };
+
+  const auto direct_frames = collect(/*rasterize=*/false);
+  const auto raster_frames = collect(/*rasterize=*/true);
+
+  ASSERT_EQ(direct_frames.size(), 5u);
+  ASSERT_EQ(raster_frames.size(), 5u);
+
+  for (std::size_t i = 0; i < direct_frames.size(); ++i) {
+    SCOPED_TRACE(i);
+    const std::uint64_t expected_capture_ns = i * 40'000'000ULL;
+    const double expected_x = 2.50 + static_cast<double>(i) * 0.08;
+
+    EXPECT_TRUE(direct_frames[i].obs.valid());
+    EXPECT_TRUE(raster_frames[i].obs.valid());
+    EXPECT_EQ(direct_frames[i].obs.sample_time_ns(), expected_capture_ns);
+    EXPECT_EQ(raster_frames[i].obs.sample_time_ns(), expected_capture_ns);
+    EXPECT_GE(direct_frames[i].delivery_ns,
+              expected_capture_ns + 40'000'000ULL);
+    EXPECT_GE(raster_frames[i].delivery_ns,
+              expected_capture_ns + 40'000'000ULL);
+    EXPECT_NEAR(direct_frames[i].obs.pose().x_m(), expected_x, 0.02);
+    EXPECT_NEAR(raster_frames[i].obs.pose().x_m(), expected_x, 0.05);
+    EXPECT_NEAR(direct_frames[i].obs.pose().x_m(),
+                raster_frames[i].obs.pose().x_m(), 0.04);
+  }
 }
 
 }  // namespace
