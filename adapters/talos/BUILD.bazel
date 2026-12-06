@@ -14,28 +14,30 @@ talos_messages(
     name = "messages",
     srcs = ["vision.fbs"],
     include_prefix = "talos_vision",
-    topics = {
-        "state": "/camera/state",
-        "status": "/camera/status",
-    },
     deps = ["@talos//talOS/msgs:geometry"],
 )
 
 cc_library(
     name = "camera_node",
-    hdrs = ["camera_node.hpp"],
+    hdrs = [
+        "camera_node.hpp",
+        "recorded_source.hpp",
+    ],
     include_prefix = "talos_vision",
     strip_include_prefix = ".",
     deps = [
         ":messages",
+        "@gpu_apriltags//:pose",
         "@talos//talOS/hardware:sim_messages",
         "@talos//talOS/msgs:geometry",
         "@talos//talOS/node",
         "@talos//talOS/process",
+        "@vision//core:camera_source",
         "@vision//core:field_layout",
         "@vision//core:frame",
         "@vision//core:pipeline",
         "@vision//core:recording",
+        "@vision//core:time",
         "@vision//core/capture",
     ],
 )
@@ -54,6 +56,31 @@ cc_test(
     data = [
         "testdata/front_left_camera.toml",
         "testdata/robot.toml",
+        ":node",
+    ],
+    env = {
+        "TALOS_TEST_CONFIG": "$(rlocationpath testdata/robot.toml)",
+        "TALOS_TEST_NODE": "$(rlocationpath :node)",
+    },
+    deps = [
+        ":camera_node",
+        "@googletest//:gtest_main",
+        "@rules_cc//cc/runfiles",
+        "@talos//talOS/hardware:sim_messages",
+        "@talos//talOS/node:allocation_probe",
+        "@talos//talOS/node:testing",
+        "@vision//core:cpu_apriltag_backend",
+        "@vision//core:recording",
+    ],
+)
+
+cc_test(
+    name = "shutdown_timing_test",
+    size = "small",
+    srcs = ["shutdown_timing_test.cc"],
+    data = [
+        "testdata/front_left_camera.toml",
+        "testdata/robot.toml",
     ],
     env = {
         "TALOS_TEST_CONFIG": "$(rlocationpath testdata/robot.toml)",
@@ -64,5 +91,30 @@ cc_test(
         "@rules_cc//cc/runfiles",
         "@talos//talOS/hardware:sim_messages",
         "@talos//talOS/node:testing",
+        "@vision//core:cpu_apriltag_backend",
+    ],
+)
+
+cc_test(
+    name = "parity_test",
+    size = "small",
+    srcs = ["parity_test.cc"],
+    data = [
+        "testdata/front_left_camera.toml",
+        "testdata/robot.toml",
+    ],
+    env = {
+        "TALOS_TEST_CONFIG": "$(rlocationpath testdata/robot.toml)",
+    },
+    deps = [
+        ":camera_node",
+        "@googletest//:gtest_main",
+        "@gpu_apriltags//:pose",
+        "@rules_cc//cc/runfiles",
+        "@talos//talOS/hardware:sim_messages",
+        "@talos//talOS/node:testing",
+        "@vision//core:field_layout",
+        "@vision//core:frame",
+        "@vision//core:pipeline",
     ],
 )

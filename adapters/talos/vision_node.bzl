@@ -2,7 +2,7 @@
 
 load("@talos//talOS/build:contract.bzl", "talos_cc_node", "talos_messages")
 
-def talos_vision_cameras(name, cameras, visibility = ["//visibility:public"]):
+def talos_vision_cameras(name, cameras, data = [], visibility = ["//visibility:public"]):
     """Generates talos_messages + one talos_cc_node per camera name.
 
     Example in a robot repo's main_processor/vision/BUILD:
@@ -10,6 +10,7 @@ def talos_vision_cameras(name, cameras, visibility = ["//visibility:public"]):
         talos_vision_cameras(
             name = "messages",
             cameras = ["front_left_camera", "front_right_camera"],
+            data = ["//main_processor/vision/data:all"],
         )
     """
     talos_messages(
@@ -29,6 +30,7 @@ def talos_vision_cameras(name, cameras, visibility = ["//visibility:public"]):
             name = cam,
             srcs = [Label("//:camera_node.cc")],
             node_name = cam,
+            data = data,
             deps = [Label("//:camera_node")],
             visibility = visibility,
         )
