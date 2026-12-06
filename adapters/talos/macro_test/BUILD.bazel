@@ -1,11 +1,14 @@
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
+load("@rules_python//python:defs.bzl", "py_test")
 load("//:vision_node.bzl", "talos_vision_cameras")
 
 package(default_visibility = ["//visibility:private"])
 
-# Non-"vision" package invoking talos_vision_cameras: verifies both C++
-# (no duplicate vision::VisionStatus or talos::Descriptor definitions when
-# depending on both :messages and //:camera_node) and Python (:messages_py).
+# Downstream package invoking talos_vision_cameras: verifies both C++ (single
+# vision::VisionStatus and talos::Descriptor definition alongside
+# vision_topics/topics.h and //:camera_node) and Python (vision.VisionStatus
+# and vision_topics.topics import cleanly in the same process without a split
+# `vision` package).
 talos_vision_cameras(
     name = "messages",
     cameras = [
@@ -24,4 +27,15 @@ cc_test(
         "//:camera_node",
         "@googletest//:gtest_main",
     ],
+)
+
+py_test(
+    name = "macro_py_test",
+    size = "small",
+    srcs = ["macro_py_test.py"],
+    tags = [
+        "no_asan",
+        "no_tsan",
+    ],
+    deps = [":messages_py"],
 )

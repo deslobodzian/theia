@@ -165,6 +165,31 @@ struct FakeCameraDevice {
   std::atomic<bool> emit_in_start{false};
   std::shared_ptr<const std::vector<std::uint8_t>> pixels;
 
+  // While held, the worker blocks in its next IsRunning() call, as it would
+  // behind a detection slower than the frame period.
+  void Hold(bool hold) {
+    {
+      std::lock_guard lock(gate_mutex);
+      held = hold;
+    }
+    gate_changed.notify_all();
+  }
+  void WaitGate() {
+    std::unique_lock lock(gate_mutex);
+    blocked = held;
+    gate_changed.notify_all();
+    gate_changed.wait(lock, [this] { return !held; });
+    blocked = false;
+  }
+  bool WaitBlocked() {
+    std::unique_lock lock(gate_mutex);
+    return gate_changed.wait_for(lock, 5s, [this] { return blocked; });
+  }
+  std::mutex gate_mutex;
+  std::condition_variable gate_changed;
+  bool held{false};
+  bool blocked{false};
+
   void Emit(
       std::int64_t stamp, vision::TimestampKind kind, std::uint32_t width,
       std::uint32_t height,
@@ -235,7 +260,10 @@ class FakeCameraSource final : public vision::CameraSource {
     std::lock_guard lock(device_->mutex);
     device_->callback = {};
   }
-  bool IsRunning() const override { return running_; }
+  bool IsRunning() const override {
+    device_->WaitGate();
+    return running_;
+  }
   bool IsConnected() const override { return running_; }
   bool controls_applied() const override {
     return device_->apply_controls.load();
@@ -489,7 +517,7 @@ class GatedBackend final : public vision::DetectorBackend {
       std::uint32_t stride, const gpu_apriltags::CameraModel& camera) override {
     {
       std::unique_lock lock(mutex_);
-      ++entered_;
+      frames_.push_back(CameraNode::CurrentDetectFrameCaptureNs());
       changed_.notify_all();
       if (!changed_.wait_for(lock, 5s, [this] { return !held_; })) {
         held_ = false;
@@ -507,17 +535,22 @@ class GatedBackend final : public vision::DetectorBackend {
     }
     changed_.notify_all();
   }
-  bool WaitForEntered(std::size_t count) {
-    std::unique_lock lock(mutex_);
-    return changed_.wait_for(lock, 5s, [&] { return entered_ >= count; });
+  std::vector<std::uint64_t> frames() {
+    std::lock_guard lock(mutex_);
+    return frames_;
   }
+  bool WaitForFrames(std::size_t count) {
+    std::unique_lock lock(mutex_);
+    return changed_.wait_for(lock, 5s, [&] { return frames_.size() >= count; });
+  }
+  bool WaitForEntered(std::size_t count) { return WaitForFrames(count); }
 
  private:
   std::shared_ptr<vision::DetectorBackend> cpu_;
   std::mutex mutex_;
   std::condition_variable changed_;
   bool held_{false};
-  std::size_t entered_{0};
+  std::vector<std::uint64_t> frames_;
 };
 
 struct GatedSimNode : CameraNode {
@@ -624,8 +657,9 @@ TEST(TalosCameraNodeTest, RasterizeTrueRunsOnBackgroundSimWorkAndLocalizes) {
   EXPECT_GE(st->visible_tag_count(), 2u);
 }
 
-// Node test matrix (REQ-CONTRACT-25): stale truth clears validity and health;
-// fresh truth recovers cleanly.
+// Node test matrix: stale truth clears validity and health; fresh truth
+// recovers cleanly.
+// REQ-CONTRACT-25
 TEST(TalosCameraNodeTest, StaleInputClearsValidity) {
   auto sim = MakeSim(/*rasterize=*/false);
   sim.add<CameraNode>("front_left_camera");
@@ -796,6 +830,52 @@ TEST(TalosCameraNodeTest,
   ASSERT_TRUE(status.has_value());
   EXPECT_EQ(status->frames_captured_count(), 4u);
   EXPECT_EQ(status->frames_dropped_count(), 0u);
+}
+
+TEST(TalosCameraNodeTest, FullDelayedQueueDropsAndCountsOnlyItsOldestCapture) {
+  auto sim = MakeSim(
+      /*rasterize=*/false,
+      "fps = 60\nsim_timestamp_lag_us = 40000\nlatency_offset_us = 40000\n",
+      "period_us = 1000\n",
+      "[subsystems.observer]\nnode = \"//:node\"\nperiod_us = 1000\n");
+  sim.add<CameraNode>("front_left_camera");
+  auto& observer = sim.add<CameraObserver>("observer");
+  // ceil(40 ms * 60 fps) + 2 = 5 slots. Deliberately future-dated truth
+  // fills them before any delivery, forcing one genuine oldest-frame loss.
+  for (int ms = 0; ms < 240; ++ms) {
+    const int capture_index = std::min(ms, 5);
+    sim.publish(sim::topics::kState,
+                geometry::OdometrySample{
+                    (100u + static_cast<std::uint64_t>(capture_index) * 17u) *
+                        1'000'000u,
+                    geometry::Pose2d{2.7 + capture_index * 0.01, 4.0, 0.08},
+                    geometry::Twist2d{}});
+    sim.step(1ms);
+    if (ms == 5) {
+      EXPECT_TRUE(observer.frames.empty());
+      const auto status =
+          sim.latest<vision::VisionStatus>("/front_left_camera/status");
+      ASSERT_TRUE(status.has_value()) << "missing camera status";
+      EXPECT_EQ(status->frames_captured_count(), 6u);
+      EXPECT_EQ(status->frames_dropped_count(), 1u);
+    }
+  }
+  const auto status =
+      sim.latest<vision::VisionStatus>("/front_left_camera/status");
+  ASSERT_TRUE(status.has_value()) << "missing camera status";
+  // The evicted capture counts once, as dropped: processed + dropped ==
+  // captured.
+  EXPECT_EQ(status->frames_captured_count(), 6u);
+  EXPECT_EQ(status->frames_processed_count(), 5u);
+  EXPECT_EQ(status->frames_dropped_count(), 1u);
+  EXPECT_EQ(status->frame_period_us(), 17000u);
+  EXPECT_EQ(status->last_latency_us(), 40000u);
+  ASSERT_EQ(observer.frames.size(), 5u);
+  for (std::size_t i = 0; i < observer.frames.size(); ++i) {
+    EXPECT_TRUE(observer.frames[i].observation.valid());
+    EXPECT_EQ(observer.frames[i].observation.sample_time_ns(),
+              (117u + i * 17u) * 1'000'000u);
+  }
 }
 
 TEST(TalosCameraNodeTest, UsesSharedRangeAndFieldBoundsGate) {
@@ -998,6 +1078,63 @@ TEST(TalosCameraNodeTest, TruthOutageCountsOncePerTransitionAndDropsOldEpoch) {
     EXPECT_TRUE(recovered->valid());
     EXPECT_NEAR(recovered->pose().x_m(), 3.0, 0.05);
   }
+}
+
+// Two raster results the worker finishes between two collections must both
+// publish, in capture order, each with its own capture stamp, and processed +
+// dropped == captured once none is in flight.
+TEST(TalosCameraNodeTest,
+     SimResultsFinishedBetweenTicksAllPublishInCaptureOrder) {
+  auto backend = std::make_shared<GatedBackend>();
+  GatedSimNode::backend = backend;
+  auto sim = MakeSim(
+      /*rasterize=*/true, {}, "period_us = 10000\n",
+      "[subsystems.observer]\nnode = \"//:node\"\nperiod_us = 10000\n");
+  auto& camera = sim.add<GatedSimNode>("front_left_camera");
+  auto& observer = sim.add<CameraObserver>("observer");
+  struct Release {
+    GatedBackend& backend;
+    ~Release() { backend.Hold(false); }
+  } release{*backend};
+  backend->Hold(true);
+  auto captured = [&] {
+    const auto status =
+        sim.latest<vision::VisionStatus>("/front_left_camera/status");
+    return status ? status->frames_captured_count() : 0u;
+  };
+  // The first capture is held in the detector, so no tick can collect it;
+  // the second is posted behind it.
+  std::vector<geometry::OdometrySample> truths;
+  for (int i = 0; i < 10 && captured() < 2; ++i) {
+    const auto truth = Truth(sim);
+    sim.publish(sim::topics::kState, truth);
+    sim.step(10ms);
+    if (captured() > truths.size()) truths.push_back(truth);
+    if (truths.size() == 1) {
+      ASSERT_TRUE(backend->WaitForFrames(1));
+    }
+  }
+  ASSERT_EQ(truths.size(), 2u);
+  ASSERT_TRUE(observer.frames.empty());
+  // Both finish before the next tick.
+  backend->Hold(false);
+  ASSERT_TRUE(camera.WaitForSimWorker(60s));
+  ASSERT_EQ(backend->frames().size(), 2u);
+  // The same truth stays fresh without making a capture due.
+  sim.publish(sim::topics::kState, truths.back());
+  sim.step(10ms);
+  ASSERT_EQ(observer.frames.size(), 2u);
+  for (std::size_t i = 0; i < truths.size(); ++i) {
+    EXPECT_EQ(observer.frames[i].observation.sample_time_ns(),
+              truths[i].sample_time_ns());
+  }
+  EXPECT_EQ(observer.frames[0].delivery_ns, observer.frames[1].delivery_ns);
+  const auto status =
+      sim.latest<vision::VisionStatus>("/front_left_camera/status");
+  ASSERT_TRUE(status.has_value());
+  EXPECT_EQ(status->frames_captured_count(), 2u);
+  EXPECT_EQ(status->frames_processed_count(), 2u);
+  EXPECT_EQ(status->frames_dropped_count(), 0u);
 }
 
 TEST(TalosCameraNodeTest, LiveStampOlderThanFrameTimeoutPublishesInvalid) {
@@ -1540,6 +1677,117 @@ TEST(TalosCameraNodeTest, LiveControlFailureStallBackoffAndSizeMismatch) {
       1000));
 }
 
+// Detection slower than the camera: frames delivered while the worker is busy
+// replace each other, the worker then processes the newest, and every frame it
+// never published is counted in frames_dropped_count.
+TEST(TalosCameraNodeTest, SlowWorkerProcessesNewestLiveFrameAndCountsDrops) {
+  auto device = std::make_shared<FakeCameraDevice>();
+  LiveTestNode::device = device;
+  auto sim = MakeSim(/*rasterize=*/false,
+                     "device = \"fake\"\nwidth = 160\nheight = 120\n"
+                     "cx = 80.0\ncy = 60.0\n"
+                     "frame_timeout_us = 10000000\n",
+                     "period_us = 1000\n");
+  auto& camera = sim.add<LiveTestNode>("front_left_camera");
+  // Declared after sim, so a failed assertion releases the worker before the
+  // node joins it.
+  struct Release {
+    FakeCameraDevice& device;
+    ~Release() { device.Hold(false); }
+  } release{*device};
+  ASSERT_TRUE(
+      AdvanceLiveUntil(sim, camera, [&] { return device->starts == 1; }));
+  AdvanceLive(sim, camera, 30);
+  constexpr std::uint64_t kFrames = 8;
+  const std::int64_t first = sim.now().nanos() - 20'000'000LL;
+  device->Hold(true);
+  for (std::uint64_t i = 0; i < kFrames; ++i) {
+    device->Emit(first + static_cast<std::int64_t>(i) * 1'000'000LL,
+                 vision::TimestampKind::kExposure);
+    // The first frame wakes the worker, which then stays busy.
+    if (i == 0) {
+      ASSERT_TRUE(device->WaitBlocked());
+    }
+  }
+  device->Hold(false);
+  const auto newest =
+      static_cast<std::uint64_t>(first) + (kFrames - 1) * 1'000'000ULL;
+  ASSERT_TRUE(AdvanceLiveUntil(sim, camera, [&] {
+    const auto observation =
+        sim.latest<geometry::PoseObservation>("/front_left_camera/state");
+    const auto status =
+        sim.latest<vision::VisionStatus>("/front_left_camera/status");
+    return observation && observation->sample_time_ns() == newest && status &&
+           status->frames_captured_count() == kFrames;
+  }));
+  const auto status =
+      sim.latest<vision::VisionStatus>("/front_left_camera/status");
+  ASSERT_TRUE(status.has_value());
+  // At most the frame already in hand when the worker stalled, and the newest,
+  // reach a result; the frames in between are counted, not silently lost.
+  EXPECT_GE(status->frames_dropped_count(), kFrames - 2);
+  EXPECT_LE(status->frames_processed_count(), 2u);
+}
+
+// A live camera's computed observation is published even when the next frame
+// finishes before update() collects it: both go out in capture order with their
+// own stamps. At a 1 ms period and 60 fps the queue holds three results; when
+// more finish between two ticks, the oldest is dropped and counted and the
+// newest kept.
+// REQ-CONTRACT-27
+TEST(TalosCameraNodeTest,
+     LiveResultsFinishedBetweenTicksPublishInOrderOrDropOldest) {
+  auto device = std::make_shared<FakeCameraDevice>();
+  LiveTestNode::device = device;
+  auto sim =
+      MakeSim(/*rasterize=*/false,
+              "device = \"fake\"\nwidth = 160\nheight = 120\n"
+              "cx = 80.0\ncy = 60.0\n"
+              "frame_timeout_us = 10000000\n",
+              "period_us = 1000\n",
+              "[subsystems.observer]\nnode = \"//:node\"\nperiod_us = 1000\n");
+  auto& camera = sim.add<LiveTestNode>("front_left_camera");
+  auto& observer = sim.add<CameraObserver>("observer");
+  ASSERT_TRUE(
+      AdvanceLiveUntil(sim, camera, [&] { return device->starts == 1; }));
+  AdvanceLive(sim, camera, 30);
+  // ceil(2 * 1 ms * 60 fps) + 2 slots.
+  constexpr std::size_t kCapacity = 3;
+  for (const std::size_t frames : {std::size_t{2}, kCapacity + 2}) {
+    SCOPED_TRACE(frames);
+    const auto before =
+        sim.latest<vision::VisionStatus>("/front_left_camera/status");
+    ASSERT_TRUE(before.has_value());
+    observer.frames.clear();
+    std::vector<std::uint64_t> stamps;
+    for (std::size_t i = 0; i < frames; ++i) {
+      stamps.push_back(static_cast<std::uint64_t>(sim.now().nanos()) -
+                       10'000'000u + i * 1'000u);
+      device->Emit(static_cast<std::int64_t>(stamps.back()),
+                   vision::TimestampKind::kExposure);
+      // Finished, and not collected: no tick runs between these frames.
+      ASSERT_TRUE(camera.WaitForLiveWorker(60s));
+    }
+    AdvanceLive(sim, camera, 1);
+    const auto kept = std::min(frames, kCapacity);
+    ASSERT_EQ(observer.frames.size(), kept);
+    for (std::size_t i = 0; i < kept; ++i) {
+      EXPECT_EQ(observer.frames[i].observation.sample_time_ns(),
+                stamps[frames - kept + i]);
+    }
+    const auto after =
+        sim.latest<vision::VisionStatus>("/front_left_camera/status");
+    ASSERT_TRUE(after.has_value());
+    EXPECT_EQ(after->frames_captured_count() - before->frames_captured_count(),
+              frames);
+    EXPECT_EQ(
+        after->frames_processed_count() - before->frames_processed_count(),
+        kept);
+    EXPECT_EQ(after->frames_dropped_count() - before->frames_dropped_count(),
+              frames - kept);
+  }
+}
+
 TEST(TalosCameraNodeTest, HardwareSafeDefaultsAndSchemaPrecedence) {
   const auto layout_path =
       std::filesystem::absolute(Runfile("TALOS_TEST_LAYOUT")).string();
@@ -1590,9 +1838,10 @@ TEST(TalosCameraNodeTest, HardwareSafeDefaultsAndSchemaPrecedence) {
   EXPECT_DOUBLE_EQ(prec_cam.pipeline_config().extrinsics.z_m, 0.50);
 }
 
-// Node test matrix (REQ-RT-06): neither direct-projection update() nor live
-// worker drain in update() may allocate once warmed, and both must process real
-// frames during the probed window.
+// Node test matrix: neither direct-projection update() nor live worker drain in
+// update() may allocate once warmed, and both must process real frames during
+// the probed window.
+// REQ-RT-06
 TEST(TalosCameraNodeTest, UpdateDoesNotAllocate) {
   if (const auto why = talos::testing::AllocationProbe::Unsupported();
       !why.empty()) {
@@ -1667,9 +1916,10 @@ TEST(TalosCameraNodeTest, UpdateDoesNotAllocate) {
   }
 }
 
-// Node test matrix (REQ-CONTRACT-18): missing required calibration/mount/layout
-// fields, missing field-dimensions, unsupported recording.enabled = true, and
-// out-of-range parameters all refuse construction naming the key.
+// Node test matrix: missing required calibration/mount/layout fields, missing
+// field-dimensions, unsupported recording.enabled = true, and out-of-range
+// parameters all refuse construction naming the key.
+// REQ-CONTRACT-18
 TEST(TalosCameraNodeTest, BadParameterFailsConstruction) {
   // 1. Out-of-range / invalid overrides on valid base config.
   struct Row {

@@ -16,10 +16,10 @@ talos_vision_cameras(
 )
 ```
 
-`vision.fbs` (`namespace vision;`) is compiled once in `@talos_vision//:messages` with `include_prefix = "vision"`. `talos_vision_cameras` emits a topics-only `talos_messages` target depending on `@talos_vision//:messages` and `@talos//talOS/msgs:geometry`, plus one `talos_cc_node` per camera:
+`vision.fbs` (`namespace vision;`) is compiled once in `@talos_vision//:messages` with `include_prefix = "vision"`. `talos_vision_cameras` emits a topics-only `talos_messages` target (defaulting `include_prefix = "vision_topics"`, and rejecting `"vision"` so downstream `topics.py` never splits the Python `vision` package) depending on `@talos_vision//:messages` and `@talos//talOS/msgs:geometry`, plus one `talos_cc_node` per camera:
 
-- C++: `#include "vision/vision_generated.h"` and `#include "<pkg>/topics.h"`.
-- Python: `from vision import VisionStatus` and `from <pkg> import topics`. Pass `include_prefix` to `talos_vision_cameras` if calling from a repository root or if a Python consumer in a `vision` package needs a distinct topics module prefix.
+- C++: `#include "vision/vision_generated.h"` and `#include "vision_topics/topics.h"` (`vision_topics::topics::k...`).
+- Python: `from vision import VisionStatus` and `from vision_topics import topics`. Pass a custom `include_prefix` (other than `"vision"`) to `talos_vision_cameras` if a different topics prefix is needed.
 
 ## Configuration keys
 
@@ -101,3 +101,17 @@ Relative paths (for both `field_layout_path` and `recording:<dir>`) are resolved
 3. **`recording.enabled` defaults to `false` and fails closed when `true`:** `FrameRecorder` wiring is deferred; setting `recording.enabled = true` throws `std::invalid_argument` instead of silently recording nothing.
 4. **Extended camera/detector schema:** accepts `[mount]` extrinsics as fallback to `[camera]`, `detector.backend`, `detector.family`, `detector.refine_photometric_interior`, and `camera.distortion_model` (`kannala_brandt`/`fisheye` with `k4`).
 5. **Async V4L2 connect lifecycle:** `OpenCamera()` succeeds on `Start() && IsRunning()` and tracks `IsConnected()` and `controls_applied()` asynchronously with a bounded connect timeout (`max(frame_timeout_us, 3 s)`), supporting Linux `V4L2CameraSource::Start()`.
+6. **Frame sequence numbers start at `1`:** raster simulation (`captured_ + 1`) and `RecordedCameraSource` (`idx + 1`) emit 1-based `sequence_number` values rather than 0-based.
+7. **Recorded playback under `--sim`:** when `camera.device` starts with `recording:<dir>`, `--sim` replays recorded footage (manually paced to the simulated clock) instead of simulating from `/sim/state`.
+8. **Non-latching `alert_warning_stale_timestamps`:** invalid, future, or underflowing capture timestamps (`!timestamp_valid`) clear `alert_warning_stale_timestamps` rather than leaving a previous stale alert latched.
+
+## Standalone testing
+
+`MODULE.bazel` defaults its `@talos` `local_path_override` to `../../../talOS` (a sibling checkout beside the `vision` repo), and `.bazelrc` `try-import`s `talos.bazelrc` from `../../../talOS` or `../../../talos`. When testing `adapters/talos` standalone against a `talos` checkout at another path, pass `--override_module=talos=/path/to/talos` (plus `--bazelrc=/path/to/talos/talos.bazelrc` if `talos` is not at a sibling path, and `--override_module=gpu_apriltags=...` if running from a worktree without the nested submodule):
+
+```sh
+cd adapters/talos
+bazel --bazelrc=/path/to/talos/talos.bazelrc test \
+  --override_module=talos=/path/to/talos \
+  --nocache_test_results --test_output=errors //...
+```
