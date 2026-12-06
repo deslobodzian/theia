@@ -20,11 +20,13 @@
 #include <vector>
 
 #include "core/backends/cpu_apriltag_backend.hpp"
+#include "core/recording.hpp"
 #include "geometry/geometry_generated.h"
 #include "rules_cc/cc/runfiles/runfiles.h"
 #include "sim/topics.h"
 #include "talOS/node/testing.h"
 #include "talos_vision/camera_node.hpp"
+#include "talos_vision/recorded_source.hpp"
 #include "vision/vision_generated.h"
 
 namespace talos_vision {

@@ -19,27 +19,33 @@ talos_messages(
 
 cc_library(
     name = "camera_node",
+    srcs = [
+        "camera_node_impl.cc",
+        "recorded_source.cc",
+    ],
     hdrs = [
         "camera_node.hpp",
         "recorded_source.hpp",
     ],
-    include_prefix = "talos_vision",
-    strip_include_prefix = ".",
-    deps = [
-        ":messages",
+    implementation_deps = [
         "@gpu_apriltags//:pose",
         "@nlohmann_json//:json",
         "@talos//talOS/hardware:sim_messages",
-        "@talos//talOS/msgs:geometry",
-        "@talos//talOS/node",
         "@talos//talOS/process",
-        "@vision//core:camera_source",
-        "@vision//core:field_layout",
         "@vision//core:frame",
         "@vision//core:pipeline",
         "@vision//core:recording",
         "@vision//core:time",
         "@vision//core/capture",
+    ],
+    include_prefix = "talos_vision",
+    strip_include_prefix = ".",
+    deps = [
+        ":messages",
+        "@talos//talOS/msgs:geometry",
+        "@talos//talOS/node",
+        "@vision//core:camera_source",
+        "@vision//core:field_layout",
     ],
 )
 
@@ -118,6 +124,7 @@ cc_test(
         "@talos//talOS/hardware:sim_messages",
         "@talos//talOS/node:testing",
         "@vision//core:cpu_apriltag_backend",
+        "@vision//core:recording",
     ],
 )
 
