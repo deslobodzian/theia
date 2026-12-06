@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 namespace vision {
@@ -29,6 +30,7 @@ constexpr uint8_t kUvcSetCur = 0x01;
 constexpr uint8_t kUvcGetCur = 0x81;
 constexpr uint8_t kUvcGetMin = 0x82;
 constexpr uint8_t kUvcGetMax = 0x83;
+constexpr uint8_t kUvcGetRes = 0x84;
 constexpr uint8_t kUvcGetInfo = 0x86;
 
 // Camera Terminal (CT) control selectors.
@@ -44,6 +46,14 @@ constexpr uint8_t kAeModeShutterPriority = 0x04;
 constexpr uint8_t kAeModeAperturePriority = 0x08;
 
 constexpr uint32_t kUsbTimeoutMs = 250;
+
+bool BmControlBitSet(const uint8_t* bm_controls, uint8_t control_size,
+                     uint8_t bit_index) noexcept {
+  const uint8_t byte_idx = bit_index / 8u;
+  const uint8_t bit_mask = static_cast<uint8_t>(1u << (bit_index % 8u));
+  if (!bm_controls || byte_idx >= control_size) return false;
+  return (bm_controls[byte_idx] & bit_mask) != 0;
+}
 
 bool ParseHexSlice(std::string_view hex, uint64_t* out) noexcept {
   if (hex.empty() || hex.size() > 16) return false;
@@ -123,14 +133,109 @@ UvcDeviceMatch ParseAVFoundationUniqueId(std::string_view unique_id) noexcept {
   return m;
 }
 
+UvcDescriptorInfo ParseUvcConfigDescriptor(const uint8_t* ptr,
+                                           size_t total) noexcept {
+  UvcDescriptorInfo info{};
+  if (!ptr || total < 2) return info;
+
+  size_t offset = 0;
+  bool in_vc = false;
+
+  while (offset + 2 <= total) {
+    const uint8_t len = ptr[offset];
+    const uint8_t type = ptr[offset + 1];
+    if (len < 2 || offset + len > total) break;
+
+    if (type == kDescTypeInterface && len >= 9) {
+      const uint8_t if_num = ptr[offset + 2];
+      const uint8_t if_class = ptr[offset + 5];
+      const uint8_t if_sub = ptr[offset + 6];
+      if (if_class == kUvcClassVideo && if_sub == kUvcSubClassVideoControl) {
+        info.vc_interface = if_num;
+        info.has_vc_interface = true;
+        in_vc = true;
+      } else {
+        in_vc = false;
+      }
+    } else if (in_vc && type == kDescTypeCsInterface && len >= 4) {
+      const uint8_t subtype = ptr[offset + 2];
+      if (subtype == kVcSubtypeInputTerminal && len >= 6) {
+        const uint8_t term_id = ptr[offset + 3];
+        const uint16_t term_type =
+            static_cast<uint16_t>(ptr[offset + 4]) |
+            (static_cast<uint16_t>(ptr[offset + 5]) << 8);
+        if (term_type == kIttCamera) {
+          info.ct_unit_id = term_id;
+          info.has_ct = true;
+          // UVC 1.1/1.5 Table 3-6 (Camera Terminal Descriptor):
+          //   offset 14 = bControlSize, offset 15..15+bControlSize-1 = bmControls
+          //   D1 (bit 1) = Auto-Exposure Mode, D3 (bit 3) = Exposure Time (Absolute).
+          if (len >= 15) {
+            const uint8_t ctrl_sz = ptr[offset + 14];
+            if (static_cast<size_t>(15) + ctrl_sz <= len) {
+              const uint8_t* bm = ptr + offset + 15;
+              info.ct_ae_mode_advertised = BmControlBitSet(bm, ctrl_sz, 1);
+              info.ct_exposure_abs_advertised = BmControlBitSet(bm, ctrl_sz, 3);
+            }
+          }
+        }
+      } else if (subtype == kVcSubtypeProcessingUnit && len >= 4) {
+        info.pu_unit_id = ptr[offset + 3];
+        info.has_pu = true;
+        // UVC 1.1/1.5 Table 3-8 (Processing Unit Descriptor):
+        //   offset 7 = bControlSize, offset 8..8+bControlSize-1 = bmControls
+        //   D9 (bit 9 = byte[1] & 0x02) = Gain.
+        if (len >= 8) {
+          const uint8_t ctrl_sz = ptr[offset + 7];
+          if (static_cast<size_t>(8) + ctrl_sz <= len) {
+            const uint8_t* bm = ptr + offset + 8;
+            info.pu_gain_advertised = BmControlBitSet(bm, ctrl_sz, 9);
+          }
+        }
+      }
+    }
+    offset += len;
+  }
+  return info;
+}
+
+std::string FormatUvcCapabilitiesNotes(const ControlCapabilities& caps) {
+  char buf[256];
+  if (caps.manual_exposure_supported && caps.manual_gain_supported) {
+    std::snprintf(
+        buf, sizeof(buf),
+        "Direct macOS IOKit UVC CT/PU controls active (manual exposure "
+        "%.1f-%.1f ms & gain %.0f-%.0f supported).",
+        caps.min_exposure_ms, caps.max_exposure_ms, caps.min_gain,
+        caps.max_gain);
+    return buf;
+  }
+  if (caps.manual_exposure_supported) {
+    std::snprintf(
+        buf, sizeof(buf),
+        "Direct macOS IOKit UVC CT controls active (manual exposure "
+        "%.1f-%.1f ms supported; gain not advertised by camera PU).",
+        caps.min_exposure_ms, caps.max_exposure_ms);
+    return buf;
+  }
+  if (caps.manual_gain_supported) {
+    std::snprintf(
+        buf, sizeof(buf),
+        "Direct macOS IOKit UVC PU controls active (manual gain %.0f-%.0f "
+        "supported; exposure remains automatic).",
+        caps.min_gain, caps.max_gain);
+    return buf;
+  }
+  return "UVC device does not advertise writable exposure or gain controls; "
+         "controls remain automatic.";
+}
+
 struct MacUvcController::Impl {
   IOUSBDeviceInterface320** dev{nullptr};
-  uint8_t vc_interface{0};
-  uint8_t ct_unit_id{1};
-  uint8_t pu_unit_id{2};
-  bool has_vc_interface{false};
+  UvcDescriptorInfo desc{};
 
   bool ae_mode_supported{false};
+  uint8_t ae_mode_res_mask{0x0F};
   bool exposure_supported{false};
   uint32_t exp_min_100us{1};
   uint32_t exp_max_100us{10000};
@@ -143,13 +248,13 @@ struct MacUvcController::Impl {
 
   bool UvcRequest(bool is_get, uint8_t b_request, uint8_t unit_id,
                   uint8_t control_selector, void* data, uint16_t length) const {
-    if (!dev || !has_vc_interface || !data || length == 0) return false;
+    if (!dev || !desc.has_vc_interface || !data || length == 0) return false;
     IOUSBDevRequestTO req{};
     req.bmRequestType =
         is_get ? kReqTypeClassInterfaceIn : kReqTypeClassInterfaceOut;
     req.bRequest = b_request;
     req.wValue = static_cast<uint16_t>(control_selector) << 8;
-    req.wIndex = (static_cast<uint16_t>(unit_id) << 8) | vc_interface;
+    req.wIndex = (static_cast<uint16_t>(unit_id) << 8) | desc.vc_interface;
     req.wLength = length;
     req.pData = data;
     req.noDataTimeout = kUsbTimeoutMs;
@@ -166,87 +271,75 @@ struct MacUvcController::Impl {
       return;
     }
     const uint8_t* ptr = reinterpret_cast<const uint8_t*>(cfg);
-    const size_t total = static_cast<size_t>(NSSwapLittleShortToHost(cfg->wTotalLength));
-    size_t offset = 0;
-    bool in_vc = false;
-
-    while (offset + 2 <= total) {
-      const uint8_t len = ptr[offset];
-      const uint8_t type = ptr[offset + 1];
-      if (len < 2 || offset + len > total) break;
-
-      if (type == kDescTypeInterface && len >= 9) {
-        const uint8_t if_num = ptr[offset + 2];
-        const uint8_t if_class = ptr[offset + 5];
-        const uint8_t if_sub = ptr[offset + 6];
-        if (if_class == kUvcClassVideo && if_sub == kUvcSubClassVideoControl) {
-          vc_interface = if_num;
-          has_vc_interface = true;
-          in_vc = true;
-        } else {
-          in_vc = false;
-        }
-      } else if (in_vc && type == kDescTypeCsInterface && len >= 4) {
-        const uint8_t subtype = ptr[offset + 2];
-        if (subtype == kVcSubtypeInputTerminal && len >= 6) {
-          const uint8_t term_id = ptr[offset + 3];
-          const uint16_t term_type = static_cast<uint16_t>(ptr[offset + 4]) |
-                                     (static_cast<uint16_t>(ptr[offset + 5]) << 8);
-          if (term_type == kIttCamera) {
-            ct_unit_id = term_id;
-          }
-        } else if (subtype == kVcSubtypeProcessingUnit && len >= 4) {
-          pu_unit_id = ptr[offset + 3];
-        }
-      }
-      offset += len;
-    }
+    const size_t total =
+        static_cast<size_t>(NSSwapLittleShortToHost(cfg->wTotalLength));
+    desc = ParseUvcConfigDescriptor(ptr, total);
   }
 
   void ProbeControls() {
-    if (!has_vc_interface) return;
+    if (!desc.has_vc_interface) return;
 
-    // 1. Camera Terminal AE mode control
-    uint8_t ae_info = 0;
-    if (UvcRequest(true, kUvcGetInfo, ct_unit_id, kCtAeModeControl, &ae_info, 1) &&
-        (ae_info & 0x02) != 0) {
-      ae_mode_supported = true;
-    }
-
-    // 2. Camera Terminal absolute exposure time (4-byte LE in 100 us units)
-    uint8_t exp_info = 0;
-    if (UvcRequest(true, kUvcGetInfo, ct_unit_id, kCtExposureTimeAbsoluteControl,
-                   &exp_info, 1) &&
-        (exp_info & 0x02) != 0) {
-      uint32_t min_le = 0, max_le = 0;
-      if (UvcRequest(true, kUvcGetMin, ct_unit_id,
-                     kCtExposureTimeAbsoluteControl, &min_le, 4) &&
-          UvcRequest(true, kUvcGetMax, ct_unit_id,
-                     kCtExposureTimeAbsoluteControl, &max_le, 4)) {
-        const uint32_t mn = NSSwapLittleIntToHost(min_le);
-        const uint32_t mx = NSSwapLittleIntToHost(max_le);
-        if (mx > mn && mx > 0) {
-          exp_min_100us = std::max<uint32_t>(1u, mn);
-          exp_max_100us = mx;
-          exposure_supported = true;
+    // 1. Camera Terminal AE mode control (ONLY if advertised in bmControls).
+    if (desc.has_ct && desc.ct_ae_mode_advertised) {
+      uint8_t ae_info = 0;
+      if (UvcRequest(true, kUvcGetInfo, desc.ct_unit_id, kCtAeModeControl,
+                     &ae_info, 1) &&
+          (ae_info & 0x02) != 0) {
+        ae_mode_supported = true;
+        // Read supported AE mode bitmask (GET_RES) so SetAutoExposure picks a
+        // firmware-supported mode without causing EP0 pipe stalls.
+        uint8_t res_mask = 0;
+        if (UvcRequest(true, kUvcGetRes, desc.ct_unit_id, kCtAeModeControl,
+                       &res_mask, 1) &&
+            res_mask != 0) {
+          ae_mode_res_mask = res_mask;
         }
       }
     }
 
-    // 3. Processing Unit gain control (2-byte LE)
-    uint8_t gain_info = 0;
-    if (UvcRequest(true, kUvcGetInfo, pu_unit_id, kPuGainControl, &gain_info,
-                   1) &&
-        (gain_info & 0x02) != 0) {
-      uint16_t min_le = 0, max_le = 0;
-      if (UvcRequest(true, kUvcGetMin, pu_unit_id, kPuGainControl, &min_le, 2) &&
-          UvcRequest(true, kUvcGetMax, pu_unit_id, kPuGainControl, &max_le, 2)) {
-        const uint16_t mn = NSSwapLittleShortToHost(min_le);
-        const uint16_t mx = NSSwapLittleShortToHost(max_le);
-        if (mx > mn) {
-          gain_min = mn;
-          gain_max = mx;
-          gain_supported = true;
+    // 2. Camera Terminal absolute exposure time (4-byte LE in 100 us units,
+    // ONLY if advertised in bmControls).
+    if (desc.has_ct && desc.ct_exposure_abs_advertised) {
+      uint8_t exp_info = 0;
+      if (UvcRequest(true, kUvcGetInfo, desc.ct_unit_id,
+                     kCtExposureTimeAbsoluteControl, &exp_info, 1) &&
+          (exp_info & 0x02) != 0) {
+        uint32_t min_le = 0, max_le = 0;
+        if (UvcRequest(true, kUvcGetMin, desc.ct_unit_id,
+                       kCtExposureTimeAbsoluteControl, &min_le, 4) &&
+            UvcRequest(true, kUvcGetMax, desc.ct_unit_id,
+                       kCtExposureTimeAbsoluteControl, &max_le, 4)) {
+          const uint32_t mn = NSSwapLittleIntToHost(min_le);
+          const uint32_t mx = NSSwapLittleIntToHost(max_le);
+          if (mx > mn && mx > 0) {
+            exp_min_100us = std::max<uint32_t>(1u, mn);
+            exp_max_100us = mx;
+            exposure_supported = true;
+          }
+        }
+      }
+    }
+
+    // 3. Processing Unit gain control (2-byte LE, ONLY if bit 9 of PU
+    // bmControls is set; sending GET_INFO on an unsupported PU control stalls
+    // USB EP0 with 0xe0005000 and can crash live UVC streams!).
+    if (desc.has_pu && desc.pu_gain_advertised) {
+      uint8_t gain_info = 0;
+      if (UvcRequest(true, kUvcGetInfo, desc.pu_unit_id, kPuGainControl,
+                     &gain_info, 1) &&
+          (gain_info & 0x02) != 0) {
+        uint16_t min_le = 0, max_le = 0;
+        if (UvcRequest(true, kUvcGetMin, desc.pu_unit_id, kPuGainControl,
+                       &min_le, 2) &&
+            UvcRequest(true, kUvcGetMax, desc.pu_unit_id, kPuGainControl,
+                       &max_le, 2)) {
+          const uint16_t mn = NSSwapLittleShortToHost(min_le);
+          const uint16_t mx = NSSwapLittleShortToHost(max_le);
+          if (mx > mn) {
+            gain_min = mn;
+            gain_max = mx;
+            gain_supported = true;
+          }
         }
       }
     }
@@ -338,7 +431,7 @@ bool MacUvcController::OpenForUniqueId(std::string_view avf_unique_id) {
   impl_->ParseConfigDescriptors();
   impl_->ProbeControls();
 
-  if (!impl_->has_vc_interface ||
+  if (!impl_->desc.has_vc_interface ||
       (!impl_->exposure_supported && !impl_->gain_supported)) {
     Close();
     return false;
@@ -382,38 +475,41 @@ ControlCapabilities MacUvcController::QueryCapabilities() const {
     caps.min_gain = static_cast<double>(impl_->gain_min);
     caps.max_gain = static_cast<double>(impl_->gain_max);
   }
-  if (caps.manual_exposure_supported) {
-    caps.notes =
-        "Direct macOS IOKit UVC CT/PU controls active (manual shutter & gain "
-        "supported).";
-  } else {
-    caps.notes =
-        "UVC device does not advertise writable exposure controls; exposure "
-        "remains automatic.";
-  }
+  caps.notes = FormatUvcCapabilitiesNotes(caps);
   return caps;
 }
 
 bool MacUvcController::SetAutoExposure(bool enable) {
   if (!open_ || !impl_ || !impl_->ae_mode_supported) return false;
+  const uint8_t mask = impl_->ae_mode_res_mask;
   if (enable) {
-    uint8_t mode = kAeModeAperturePriority;
-    if (impl_->UvcRequest(false, kUvcSetCur, impl_->ct_unit_id,
+    if ((mask & kAeModeAperturePriority) != 0) {
+      uint8_t mode = kAeModeAperturePriority;
+      if (impl_->UvcRequest(false, kUvcSetCur, impl_->desc.ct_unit_id,
+                            kCtAeModeControl, &mode, 1)) {
+        return true;
+      }
+    }
+    if ((mask & kAeModeAuto) != 0) {
+      uint8_t mode = kAeModeAuto;
+      return impl_->UvcRequest(false, kUvcSetCur, impl_->desc.ct_unit_id,
+                               kCtAeModeControl, &mode, 1);
+    }
+    return false;
+  }
+  if ((mask & kAeModeManual) != 0) {
+    uint8_t mode = kAeModeManual;
+    if (impl_->UvcRequest(false, kUvcSetCur, impl_->desc.ct_unit_id,
                           kCtAeModeControl, &mode, 1)) {
       return true;
     }
-    mode = kAeModeAuto;
-    return impl_->UvcRequest(false, kUvcSetCur, impl_->ct_unit_id,
+  }
+  if ((mask & kAeModeShutterPriority) != 0) {
+    uint8_t mode = kAeModeShutterPriority;
+    return impl_->UvcRequest(false, kUvcSetCur, impl_->desc.ct_unit_id,
                              kCtAeModeControl, &mode, 1);
   }
-  uint8_t mode = kAeModeManual;
-  if (impl_->UvcRequest(false, kUvcSetCur, impl_->ct_unit_id, kCtAeModeControl,
-                        &mode, 1)) {
-    return true;
-  }
-  mode = kAeModeShutterPriority;
-  return impl_->UvcRequest(false, kUvcSetCur, impl_->ct_unit_id,
-                           kCtAeModeControl, &mode, 1);
+  return false;
 }
 
 bool MacUvcController::SetExposureMs(double exposure_ms) {
@@ -425,7 +521,7 @@ bool MacUvcController::SetExposureMs(double exposure_ms) {
       rounded, static_cast<long>(impl_->exp_min_100us),
       static_cast<long>(impl_->exp_max_100us)));
   uint32_t val_le = NSSwapHostIntToLittle(clamped);
-  return impl_->UvcRequest(false, kUvcSetCur, impl_->ct_unit_id,
+  return impl_->UvcRequest(false, kUvcSetCur, impl_->desc.ct_unit_id,
                            kCtExposureTimeAbsoluteControl, &val_le, 4);
 }
 
@@ -441,8 +537,8 @@ bool MacUvcController::SetGain(double gain, bool auto_gain) {
       rounded, static_cast<long>(impl_->gain_min),
       static_cast<long>(impl_->gain_max)));
   uint16_t val_le = NSSwapHostShortToLittle(clamped);
-  return impl_->UvcRequest(false, kUvcSetCur, impl_->pu_unit_id, kPuGainControl,
-                           &val_le, 2);
+  return impl_->UvcRequest(false, kUvcSetCur, impl_->desc.pu_unit_id,
+                           kPuGainControl, &val_le, 2);
 }
 
 bool MacUvcController::ReadActualControls(CameraControls* actual_out) const {
@@ -451,31 +547,40 @@ bool MacUvcController::ReadActualControls(CameraControls* actual_out) const {
 
   if (impl_->ae_mode_supported) {
     uint8_t mode = 0;
-    if (impl_->UvcRequest(true, kUvcGetCur, impl_->ct_unit_id, kCtAeModeControl,
-                          &mode, 1)) {
+    if (impl_->UvcRequest(true, kUvcGetCur, impl_->desc.ct_unit_id,
+                          kCtAeModeControl, &mode, 1)) {
       actual_out->auto_exposure =
           (mode == kAeModeAuto || mode == kAeModeAperturePriority);
       any_ok = true;
     }
+  } else {
+    actual_out->auto_exposure = !impl_->exposure_supported;
   }
+
   if (impl_->exposure_supported) {
     uint32_t val_le = 0;
-    if (impl_->UvcRequest(true, kUvcGetCur, impl_->ct_unit_id,
+    if (impl_->UvcRequest(true, kUvcGetCur, impl_->desc.ct_unit_id,
                           kCtExposureTimeAbsoluteControl, &val_le, 4)) {
       actual_out->exposure_ms =
           static_cast<double>(NSSwapLittleIntToHost(val_le)) / 10.0;
       any_ok = true;
     }
+  } else {
+    actual_out->auto_exposure = true;
   }
+
   if (impl_->gain_supported) {
     uint16_t val_le = 0;
-    if (impl_->UvcRequest(true, kUvcGetCur, impl_->pu_unit_id, kPuGainControl,
-                          &val_le, 2)) {
+    if (impl_->UvcRequest(true, kUvcGetCur, impl_->desc.pu_unit_id,
+                          kPuGainControl, &val_le, 2)) {
       actual_out->gain = static_cast<double>(NSSwapLittleShortToHost(val_le));
       actual_out->auto_gain =
           actual_out->auto_exposure && !impl_->last_manual_gain_set;
       any_ok = true;
     }
+  } else {
+    actual_out->auto_gain = true;
+    actual_out->gain = 0.0;
   }
   return any_ok;
 }

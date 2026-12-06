@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <limits>
 #include <mutex>
 #include <set>
@@ -124,6 +125,44 @@ CMTime SafeFrameDurationForRange(double req_fps, AVFrameRateRange* range) {
   return dur;
 }
 
+// Safely assigns both activeVideoMinFrameDuration and
+// activeVideoMaxFrameDuration on a locked AVCaptureDevice regardless of whether
+// the new duration is shorter (faster FPS) or longer (slower FPS) than the
+// current bounds. AVFoundation enforces min <= max on every setter call, so
+// slowing down (e.g. 120 -> 30 fps) must raise max BEFORE raising min.
+void ApplyDeviceFrameDurationLocked(AVCaptureDevice* dev, CMTime dur) {
+  if (!dev || !CMTIME_IS_NUMERIC(dur) || dur.value <= 0) return;
+  const CMTime cur_max = dev.activeVideoMaxFrameDuration;
+  const bool slowing_down =
+      CMTIME_IS_NUMERIC(cur_max) && CMTimeCompare(dur, cur_max) > 0;
+  auto set_max_then_min = [&]() {
+    dev.activeVideoMaxFrameDuration = dur;
+    dev.activeVideoMinFrameDuration = dur;
+  };
+  auto set_min_then_max = [&]() {
+    dev.activeVideoMinFrameDuration = dur;
+    dev.activeVideoMaxFrameDuration = dur;
+  };
+  @try {
+    if (slowing_down) {
+      set_max_then_min();
+    } else {
+      set_min_then_max();
+    }
+  } @catch (NSException*) {
+    @try {
+      if (slowing_down) {
+        set_min_then_max();
+      } else {
+        set_max_then_min();
+      }
+    } @catch (NSException*) {
+      // Some virtual/Continuity cameras disallow overriding frame duration
+      // even after activeFormat selection; keep activeFormat.
+    }
+  }
+}
+
 CameraFault ClassifyAVFError(NSError* err) {
   if (!err) return CameraFault::kOpenFailed;
   if ([err.domain isEqualToString:AVFoundationErrorDomain]) {
@@ -229,19 +268,24 @@ class AVFoundationCameraSource final : public CameraSource {
   }
 
   bool SetMode(const CameraMode& mode) override {
+    std::lock_guard life_lock(lifecycle_mu_);
     AVCaptureDevice* dev_to_cfg = nil;
-    AVCaptureSession* sess_to_cfg = nil;
+    CameraControls req_ctrls;
     {
       std::lock_guard lock(mutex_);
       requested_mode_ = mode;
       dev_to_cfg = device_;
-      sess_to_cfg = session_;
+      req_ctrls = requested_controls_;
     }
     if (dev_to_cfg) {
       @autoreleasepool {
-        if (sess_to_cfg) [sess_to_cfg beginConfiguration];
+        // Configure device directly while running (avoiding
+        // AVCaptureSession beginConfiguration/commitConfiguration which can
+        // re-apply sessionPreset = High on macOS and clobber format/FPS).
         ConfigureDeviceMode(dev_to_cfg, mode);
-        if (sess_to_cfg) [sess_to_cfg commitConfiguration];
+        // Re-apply UVC controls because changing format/FPS issues VS_COMMIT
+        // which resets exposure registers on many UVC cameras.
+        ApplyControls(dev_to_cfg, req_ctrls);
       }
     }
     return true;
@@ -253,6 +297,7 @@ class AVFoundationCameraSource final : public CameraSource {
   }
 
   bool SetControls(const CameraControls& controls) override {
+    std::lock_guard life_lock(lifecycle_mu_);
     AVCaptureDevice* dev = nil;
     {
       std::lock_guard lock(mutex_);
@@ -342,17 +387,19 @@ class AVFoundationCameraSource final : public CameraSource {
     if (running_.exchange(true)) return true;
     want_running_.store(true, std::memory_order_release);
     RegisterHotplugObserver();
-    const bool ok = StartSessionOnce();
-    if (!ok) {
-      const CameraFault f = fault();
-      if (f == CameraFault::kBusDropped) {
-        // Keep auto-reconnect thread alive so plugging the camera in recovers.
-        StartReconnectThread();
-      } else {
-        want_running_.store(false, std::memory_order_release);
-        running_.store(false, std::memory_order_release);
-        UnregisterHotplugObserver();
-      }
+    bool ok = false;
+    {
+      std::lock_guard life_lock(lifecycle_mu_);
+      ok = StartSessionOnceLocked();
+    }
+    if (ok || fault() == CameraFault::kBusDropped) {
+      // Keep supervisor thread running for both stall watchdog (silent USB
+      // freeze/bounce recovery) and bus-drop auto-reconnect.
+      StartMonitorThread();
+    } else {
+      want_running_.store(false, std::memory_order_release);
+      running_.store(false, std::memory_order_release);
+      UnregisterHotplugObserver();
     }
     return ok;
   }
@@ -360,15 +407,18 @@ class AVFoundationCameraSource final : public CameraSource {
   void Stop() override {
     want_running_.store(false, std::memory_order_release);
     {
-      std::lock_guard lk(reconnect_mu_);
-      reconnect_cv_.notify_all();
+      std::lock_guard lk(monitor_mu_);
+      monitor_cv_.notify_all();
     }
-    if (reconnect_thread_.joinable()) {
-      reconnect_thread_.join();
+    if (monitor_thread_.joinable()) {
+      monitor_thread_.join();
     }
     UnregisterHotplugObserver();
     if (!running_.exchange(false)) return;
-    TeardownSession();
+    {
+      std::lock_guard life_lock(lifecycle_mu_);
+      TeardownSessionLocked();
+    }
     NotifyConn(ConnectionState::kDisconnected, "AVFoundation camera stopped");
   }
 
@@ -396,6 +446,7 @@ class AVFoundationCameraSource final : public CameraSource {
     }
 
     const int64_t delivery_ns = steady_now_ns();
+    last_frame_ns_.store(delivery_ns, std::memory_order_release);
     int64_t capture_ns = delivery_ns;
     int64_t raw_pts_ns = delivery_ns;
     TimestampMappingQuality map_qual = TimestampMappingQuality::kEstimated;
@@ -537,17 +588,16 @@ class AVFoundationCameraSource final : public CameraSource {
              std::string(CameraFaultDescription(CameraFault::kBusDropped)));
     NotifyConn(ConnectionState::kDisconnected, fault_message());
     if (want_running_.load(std::memory_order_acquire)) {
-      StartReconnectThread();
-      std::lock_guard lk(reconnect_mu_);
-      reconnect_cv_.notify_all();
+      std::lock_guard lk(monitor_mu_);
+      monitor_cv_.notify_all();
     }
   }
 
   void OnDeviceConnectedNotification() {
     if (want_running_.load(std::memory_order_acquire) &&
         !connected_.load(std::memory_order_acquire)) {
-      std::lock_guard lk(reconnect_mu_);
-      reconnect_cv_.notify_all();
+      std::lock_guard lk(monitor_mu_);
+      monitor_cv_.notify_all();
     }
   }
 
@@ -559,16 +609,14 @@ class AVFoundationCameraSource final : public CameraSource {
             : std::string(CameraFaultDescription(f));
     SetFault(f, msg);
     NotifyConn(ConnectionState::kError, msg);
-    if (f == CameraFault::kBusDropped &&
-        want_running_.load(std::memory_order_acquire)) {
-      StartReconnectThread();
-      std::lock_guard lk(reconnect_mu_);
-      reconnect_cv_.notify_all();
+    if (want_running_.load(std::memory_order_acquire)) {
+      std::lock_guard lk(monitor_mu_);
+      monitor_cv_.notify_all();
     }
   }
 
  private:
-  bool StartSessionOnce() {
+  bool StartSessionOnceLocked() {
     @autoreleasepool {
       // 1. Check macOS TCC camera authorization explicitly.
       const AVAuthorizationStatus auth =
@@ -626,7 +674,9 @@ class AVFoundationCameraSource final : public CameraSource {
         resolved_usb_port_ = DeriveUsbPortLabel(dev);
       }
 
-      // Probe direct IOKit UVC CT/PU controls for OV9281 / USB cameras.
+      // Probe direct IOKit UVC CT/PU controls ONCE when opening the camera
+      // (strictly guarded by UVC descriptor bmControls so zero unsupported EP0
+      // transfers are ever sent).
       {
         std::lock_guard uvc_lock(uvc_mu_);
         uvc_.OpenForUniqueId(uid);
@@ -666,7 +716,6 @@ class AVFoundationCameraSource final : public CameraSource {
         req_mode = requested_mode_;
         req_ctrls = requested_controls_;
       }
-      ConfigureDeviceMode(dev, req_mode);
 
       output_ = [[AVCaptureVideoDataOutput alloc] init];
       output_.alwaysDiscardsLateVideoFrames = YES;
@@ -699,26 +748,52 @@ class AVFoundationCameraSource final : public CameraSource {
         return false;
       }
       [session_ addOutput:output_];
+
+      // Configure activeFormat and frame duration AFTER adding both input and
+      // output so addOutput does not reset them via sessionPreset.
+      ConfigureDeviceMode(dev, req_mode);
       [session_ commitConfiguration];
 
       RegisterSessionObservers(dev, session_);
 
-      session_id_ = static_cast<uint64_t>(steady_now_ns());
+      const int64_t now_ns = steady_now_ns();
+      session_id_ = static_cast<uint64_t>(now_ns);
+      session_start_ns_.store(now_ns, std::memory_order_release);
+      last_frame_ns_.store(0, std::memory_order_release);
       seq_ = 0;
+
+      // Mark connected before startRunning so the earliest callbacks are kept.
+      connected_.store(true, std::memory_order_release);
       [session_ startRunning];
 
-      // Apply UVC/AVF controls after stream start (some UVC cameras reset
-      // exposure registers on STREAMON).
+      // On macOS, commitConfiguration / startRunning under default
+      // sessionPreset=High (and UVCAssistant STREAMON) can snap activeFormat
+      // or activeVideoMinFrameDuration back to the format default (e.g.
+      // 1920x1080 or 120 FPS). Verify after startRunning and re-lock if needed,
+      // then read back the true hardware-negotiated mode.
+      const CameraMode post_start = ReadNegotiatedModeFromDevice(dev, req_mode);
+      if (post_start.width != req_mode.width ||
+          post_start.height != req_mode.height ||
+          std::abs(post_start.fps - req_mode.fps) > 1.0) {
+        ConfigureDeviceMode(dev, req_mode);
+      }
+      const CameraMode final_neg = ReadNegotiatedModeFromDevice(dev, req_mode);
+      {
+        std::lock_guard lock(mutex_);
+        negotiated_mode_ = final_neg;
+      }
+
+      // Apply UVC/AVF controls AFTER final mode lock & stream start (some UVC
+      // cameras reset exposure registers on STREAMON / VS_COMMIT).
       ApplyControls(dev, req_ctrls);
 
       SetFault(CameraFault::kNone, "");
-      connected_.store(true, std::memory_order_release);
       NotifyConn(ConnectionState::kConnected, "AVFoundation camera streaming");
       return true;
     }
   }
 
-  void TeardownSession() {
+  void TeardownSessionLocked() {
     connected_.store(false, std::memory_order_release);
     @autoreleasepool {
       UnregisterSessionObservers();
@@ -762,27 +837,58 @@ class AVFoundationCameraSource final : public CameraSource {
     }
   }
 
-  void StartReconnectThread() {
-    std::lock_guard lk(reconnect_mu_);
-    if (reconnect_thread_.joinable()) return;
-    reconnect_thread_ = std::thread([this]() {
+  void StartMonitorThread() {
+    std::lock_guard lk(monitor_mu_);
+    if (monitor_thread_.joinable()) return;
+    monitor_thread_ = std::thread([this]() {
       int backoff_ms = 250;
       while (want_running_.load(std::memory_order_acquire)) {
+        if (connected_.load(std::memory_order_acquire)) {
+          // Watchdog tick every 500 ms (interruptible immediately by Stop() or
+          // disconnect notifications).
+          {
+            std::unique_lock ul(monitor_mu_);
+            monitor_cv_.wait_for(
+                ul, std::chrono::milliseconds(500), [this]() {
+                  return !want_running_.load(std::memory_order_acquire) ||
+                         !connected_.load(std::memory_order_acquire);
+                });
+          }
+          if (!want_running_.load(std::memory_order_acquire)) break;
+          if (connected_.load(std::memory_order_acquire)) {
+            if (CheckStreamStalled()) {
+              backoff_ms = 250;
+              // Fall straight through to reconnect below.
+            } else {
+              backoff_ms = 250;
+              continue;
+            }
+          }
+        }
+
+        if (!want_running_.load(std::memory_order_acquire)) break;
+
+        // Disconnected or stalled: tear down stale AVCaptureSession, wait
+        // bounded backoff, and reopen cleanly.
         {
-          std::unique_lock ul(reconnect_mu_);
-          reconnect_cv_.wait_for(
+          std::lock_guard life_lock(lifecycle_mu_);
+          TeardownSessionLocked();
+        }
+        {
+          std::unique_lock ul(monitor_mu_);
+          monitor_cv_.wait_for(
               ul, std::chrono::milliseconds(backoff_ms), [this]() {
                 return !want_running_.load(std::memory_order_acquire);
               });
         }
         if (!want_running_.load(std::memory_order_acquire)) break;
-        if (connected_.load(std::memory_order_acquire)) {
-          backoff_ms = 250;
-          continue;
+
+        bool reopened = false;
+        {
+          std::lock_guard life_lock(lifecycle_mu_);
+          reopened = StartSessionOnceLocked();
         }
-        TeardownSession();
-        if (!want_running_.load(std::memory_order_acquire)) break;
-        if (StartSessionOnce()) {
+        if (reopened) {
           backoff_ms = 250;
         } else {
           backoff_ms = std::min(backoff_ms * 2, 2000);
@@ -791,26 +897,124 @@ class AVFoundationCameraSource final : public CameraSource {
     });
   }
 
+  // Detects silent USB freezes or quick USB bounces where AVFoundation does not
+  // fire AVCaptureDeviceWasDisconnectedNotification.
+  bool CheckStreamStalled() {
+    const int64_t now_ns = steady_now_ns();
+    const int64_t last_f = last_frame_ns_.load(std::memory_order_acquire);
+    const int64_t start_t = session_start_ns_.load(std::memory_order_acquire);
+    const int64_t ref_ns = (last_f > 0) ? last_f : start_t;
+    if (ref_ns <= 0 || now_ns <= ref_ns) return false;
+
+    double exp_ms = 0.0;
+    double fps = 30.0;
+    bool dev_disconnected = false;
+    {
+      std::lock_guard lock(mutex_);
+      exp_ms = std::max(actual_controls_.exposure_ms,
+                        requested_controls_.exposure_ms);
+      if (negotiated_mode_.fps > 0.0) fps = negotiated_mode_.fps;
+      if (device_ && !device_.connected) {
+        dev_disconnected = true;
+      }
+    }
+
+    const double exp_bound_ms =
+        (std::isfinite(exp_ms) && exp_ms > 0.0) ? (4.0 * exp_ms) : 0.0;
+    const double fps_bound_ms =
+        (std::isfinite(fps) && fps > 0.0) ? (5000.0 / fps) : 0.0;
+    const double base_ms = (last_f == 0) ? 4000.0 : 3000.0;
+    const double limit_ms = std::max({base_ms, exp_bound_ms, fps_bound_ms});
+    const double elapsed_ms = static_cast<double>(now_ns - ref_ns) * 1e-6;
+
+    if (!dev_disconnected && elapsed_ms < limit_ms) {
+      return false;
+    }
+
+    connected_.store(false, std::memory_order_release);
+    std::string reason =
+        dev_disconnected
+            ? "Camera disconnected from USB bus; attempting reconnect."
+            : ("Camera stream stalled (no frames for " +
+               std::to_string(static_cast<int>(elapsed_ms)) +
+               " ms); attempting reconnect.");
+    SetFault(CameraFault::kBusDropped, reason);
+    NotifyConn(ConnectionState::kDisconnected, reason);
+    return true;
+  }
+
+  static CameraMode ReadNegotiatedModeFromDevice(AVCaptureDevice* dev,
+                                                 const CameraMode& fallback) {
+    CameraMode neg = fallback;
+    if (!dev) return neg;
+    if (dev.activeFormat) {
+      CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(
+          dev.activeFormat.formatDescription);
+      if (dims.width > 0 && dims.height > 0) {
+        neg.width = static_cast<uint32_t>(dims.width);
+        neg.height = static_cast<uint32_t>(dims.height);
+      }
+    }
+    const CMTime min_dur = dev.activeVideoMinFrameDuration;
+    if (CMTIME_IS_NUMERIC(min_dur) && min_dur.value > 0 &&
+        min_dur.timescale > 0) {
+      const double actual_fps = static_cast<double>(min_dur.timescale) /
+                                static_cast<double>(min_dur.value);
+      if (std::isfinite(actual_fps) && actual_fps > 0.0) {
+        neg.fps = actual_fps;
+      }
+    } else if (dev.activeFormat &&
+               dev.activeFormat.videoSupportedFrameRateRanges.count > 0) {
+      neg.fps =
+          dev.activeFormat.videoSupportedFrameRateRanges.firstObject.maxFrameRate;
+    }
+    neg.format = PixelFormat::kGray8;
+    return neg;
+  }
+
   void ConfigureDeviceMode(AVCaptureDevice* dev, const CameraMode& req) {
     if (!dev) return;
     AVCaptureDeviceFormat* best_fmt = nil;
     AVFrameRateRange* best_range = nil;
     double best_score = std::numeric_limits<double>::infinity();
 
+    const bool high_bandwidth_req =
+        (static_cast<double>(req.width) * static_cast<double>(req.height) *
+             std::max(1.0, req.fps) >=
+         1280.0 * 720.0 * 15.0);
+
     for (AVCaptureDeviceFormat* fmt in dev.formats) {
       CMVideoDimensions dims =
           CMVideoFormatDescriptionGetDimensions(fmt.formatDescription);
+      if (dims.width <= 0 || dims.height <= 0) continue;
       const double dim_err =
           std::abs(static_cast<double>(dims.width) - req.width) +
           std::abs(static_cast<double>(dims.height) - req.height);
+      const FourCharCode subtype =
+          CMFormatDescriptionGetMediaSubType(fmt.formatDescription);
+      // Tie-break equal (dim, fps) matches: at high res/fps, prefer MJPG or
+      // 1-byte/px monochrome over 2-byte/px YUYV/UYVY so dual USB 2.0 cameras
+      // on a shared 480 Mbps hub don't saturate USB bandwidth.
+      double fmt_penalty = 0.0;
+      if (high_bandwidth_req) {
+        const bool is_mjpg = (subtype == kCMVideoCodecType_JPEG_OpenDML ||
+                              subtype == kCMVideoCodecType_JPEG);
+        const bool is_mono = (subtype == kCVPixelFormatType_OneComponent8);
+        if (!is_mjpg && !is_mono) {
+          fmt_penalty = 0.25;
+        }
+      }
       for (AVFrameRateRange* r in fmt.videoSupportedFrameRateRanges) {
         double fps_err = 0.0;
-        if (req.fps < r.minFrameRate) {
+        if (req.fps < r.minFrameRate - 1e-3) {
           fps_err = r.minFrameRate - req.fps;
-        } else if (req.fps > r.maxFrameRate) {
+        } else if (req.fps > r.maxFrameRate + 1e-3) {
           fps_err = req.fps - r.maxFrameRate;
         }
-        const double score = dim_err * 10.0 + fps_err;
+        const double range_span_tie =
+            std::max(0.0, r.maxFrameRate - r.minFrameRate) * 1e-4;
+        const double score =
+            dim_err * 100.0 + fps_err * 10.0 + fmt_penalty + range_span_tie;
         if (score < best_score) {
           best_score = score;
           best_fmt = fmt;
@@ -825,15 +1029,7 @@ class AVFoundationCameraSource final : public CameraSource {
         dev.activeFormat = best_fmt;
         if (best_range) {
           const CMTime dur = SafeFrameDurationForRange(req.fps, best_range);
-          if (CMTIME_IS_NUMERIC(dur) && dur.value > 0) {
-            @try {
-              dev.activeVideoMinFrameDuration = dur;
-              dev.activeVideoMaxFrameDuration = dur;
-            } @catch (NSException*) {
-              // Some virtual/Continuity cameras disallow overriding frame
-              // duration even after activeFormat selection; keep activeFormat.
-            }
-          }
+          ApplyDeviceFrameDurationLocked(dev, dur);
         }
       } @catch (NSException*) {
         // Never allow an Objective-C driver exception to abort the daemon.
@@ -842,25 +1038,7 @@ class AVFoundationCameraSource final : public CameraSource {
       }
     }
 
-    // Read back actual negotiated mode from device.
-    CameraMode neg = req;
-    if (dev.activeFormat) {
-      CMVideoDimensions dims =
-          CMVideoFormatDescriptionGetDimensions(dev.activeFormat.formatDescription);
-      if (dims.width > 0 && dims.height > 0) {
-        neg.width = static_cast<uint32_t>(dims.width);
-        neg.height = static_cast<uint32_t>(dims.height);
-      }
-    }
-    const CMTime min_dur = dev.activeVideoMinFrameDuration;
-    if (CMTIME_IS_NUMERIC(min_dur) && min_dur.value > 0 && min_dur.timescale > 0) {
-      const double actual_fps =
-          static_cast<double>(min_dur.timescale) / static_cast<double>(min_dur.value);
-      if (std::isfinite(actual_fps) && actual_fps > 0.0) {
-        neg.fps = actual_fps;
-      }
-    }
-    neg.format = PixelFormat::kGray8;
+    const CameraMode neg = ReadNegotiatedModeFromDevice(dev, req);
     std::lock_guard lock(mutex_);
     negotiated_mode_ = neg;
   }
@@ -902,6 +1080,13 @@ class AVFoundationCameraSource final : public CameraSource {
     std::lock_guard lock(mutex_);
     if (uvc_used) {
       actual_controls_ = readback;
+      if (!capabilities_.manual_gain_supported) {
+        actual_controls_.auto_gain = true;
+        actual_controls_.gain = 0.0;
+      }
+      if (!capabilities_.manual_exposure_supported) {
+        actual_controls_.auto_exposure = true;
+      }
     } else {
       actual_controls_ = requested_controls_;
       if (!capabilities_.manual_exposure_supported) {
@@ -1015,6 +1200,7 @@ class AVFoundationCameraSource final : public CameraSource {
 
   CameraSourceConfig config_;
   mutable std::mutex mutex_;
+  std::mutex lifecycle_mu_;
   CameraMode requested_mode_;
   CameraMode negotiated_mode_;
   CameraControls requested_controls_;
@@ -1044,12 +1230,14 @@ class AVFoundationCameraSource final : public CameraSource {
   std::atomic<bool> running_{false};
   std::atomic<bool> connected_{false};
   std::atomic<uint64_t> dropped_{0};
+  std::atomic<int64_t> session_start_ns_{0};
+  std::atomic<int64_t> last_frame_ns_{0};
   uint64_t session_id_{1};
   uint64_t seq_{0};
 
-  std::mutex reconnect_mu_;
-  std::condition_variable reconnect_cv_;
-  std::thread reconnect_thread_;
+  std::mutex monitor_mu_;
+  std::condition_variable monitor_cv_;
+  std::thread monitor_thread_;
 };
 
 }  // namespace
@@ -1057,6 +1245,11 @@ class AVFoundationCameraSource final : public CameraSource {
 std::vector<CaptureDevice> EnumerateCaptureDevices() {
   std::vector<CaptureDevice> devices;
   @autoreleasepool {
+    // Pure AVFoundation discovery — NEVER open IOUSBDeviceInterface or send
+    // USB EP0 control transfers during periodic enumeration, because sending
+    // control requests on already-streaming UVC cameras can stall EP0 and
+    // destabilize active isochronous capture! UVC controls are probed once in
+    // AVFoundationCameraSource::StartSessionOnceLocked() when opening a camera.
     AVCaptureDeviceDiscoverySession* disc = [AVCaptureDeviceDiscoverySession
         discoverySessionWithDeviceTypes:VideoDeviceTypes()
                               mediaType:AVMediaTypeVideo
@@ -1067,12 +1260,10 @@ std::vector<CaptureDevice> EnumerateCaptureDevices() {
       cd.name = d.localizedName ? d.localizedName.UTF8String : cd.id;
       cd.stable_key = cd.id;
       cd.usb_port = DeriveUsbPortLabel(d);
-
-      MacUvcController probe;
-      probe.OpenForUniqueId(cd.id);
-      cd.capabilities = probe.QueryCapabilities();
-      probe.Close();
-
+      cd.capabilities.manual_exposure_supported = false;
+      cd.capabilities.manual_gain_supported = false;
+      cd.capabilities.notes =
+          "UVC controls are probed when the camera stream opens.";
       cd.modes = EnumerateDeviceModes(d);
       devices.push_back(std::move(cd));
     }

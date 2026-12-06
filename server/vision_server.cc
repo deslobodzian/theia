@@ -594,6 +594,7 @@ void VisionServer::AttachLiveSource(const std::shared_ptr<CameraSlot>& slot,
     std::lock_guard lk(slot->mu);
     slot->persisted_offline = false;
     slot->started_ns = steady_now_ns();
+    slot->last_reopen_ns = slot->started_ns;
     slot->last_fps_window_ns = slot->started_ns;
     slot->last_fps_frames = slot->frames_processed;
     slot->fps_window_valid = false;
@@ -1028,9 +1029,13 @@ std::shared_ptr<VisionServer::CameraSlot> VisionServer::FindCamera(
   return nullptr;
 }
 
-void VisionServer::RescanLiveCameras() {
+void VisionServer::RescanLiveCameras(bool force_reopen) {
   if (config_.demo_mode || config_.camera_device == "synthetic") return;
   const auto devs = EnumerateCaptureDevices();
+  const int64_t now_ns = steady_now_ns();
+  // Give the camera backend's own capture-stall watchdog & backoff reconnect
+  // thread room to recover before background hotplug forces a Stop/Start.
+  constexpr int64_t kReopenCooldownNs = 6'000'000'000LL;
   bool changed = false;
 
   for (const auto& dev : devs) {
@@ -1052,10 +1057,31 @@ void VisionServer::RescanLiveCameras() {
         std::lock_guard lk(existing->mu);
         if (existing->persisted_offline || !existing->source) {
           need_attach = true;
-        } else if (existing->config.enabled &&
-                   (existing->source->fault() == CameraFault::kBusDropped ||
-                    !existing->source->IsConnected())) {
-          need_reopen = true;
+        } else if (existing->config.enabled) {
+          const CameraFault fault = existing->source->fault();
+          const bool connected = existing->source->IsConnected();
+          const int64_t ref_ns = (existing->last_frame_rx_ns > 0)
+                                     ? existing->last_frame_rx_ns
+                                     : existing->started_ns;
+          const double age_ms =
+              (ref_ns > 0 && now_ns > ref_ns)
+                  ? static_cast<double>(now_ns - ref_ns) * 1e-6
+                  : 0.0;
+          const double stale_threshold_ms =
+              std::max(4500.0, 5.0 * existing->config.controls.exposure_ms);
+          const bool stream_stalled =
+              fault != CameraFault::kPermissionDenied &&
+              fault != CameraFault::kDeviceInUse &&
+              age_ms > stale_threshold_ms;
+          const int64_t cooldown_ref_ns =
+              std::max(existing->started_ns, existing->last_reopen_ns);
+          const bool cooldown_elapsed =
+              (now_ns - cooldown_ref_ns) >= kReopenCooldownNs;
+          if ((fault == CameraFault::kBusDropped || !connected ||
+               stream_stalled) &&
+              (force_reopen || cooldown_elapsed)) {
+            need_reopen = true;
+          }
         }
       }
       if (need_attach) {
@@ -1068,6 +1094,15 @@ void VisionServer::RescanLiveCameras() {
             existing->source->Stop();
             existing->source->Start();
           }
+        }
+        {
+          std::lock_guard lk(existing->mu);
+          const int64_t reopen_ns = steady_now_ns();
+          existing->last_reopen_ns = reopen_ns;
+          existing->started_ns = reopen_ns;
+          existing->last_fps_window_ns = reopen_ns;
+          existing->last_fps_frames = existing->frames_processed;
+          existing->fps_window_valid = false;
         }
         SyncCameraCalibrationState(existing.get());
         changed = true;
@@ -1098,7 +1133,7 @@ void VisionServer::RescanLiveCameras() {
                                      config_.fps, PixelFormat::kGray8};
     ccfg.detector.backend = "auto";
     ccfg.stream = StreamSettings{
-          .max_fps = 20.0, .scale = 0.5, .quality = 80, .enabled = true};
+          .max_fps = 15.0, .scale = 0.5, .quality = 72, .enabled = true};
     ccfg.extrinsics =
         CameraExtrinsics::FromXyzYprDeg(0.25, 0.0, 0.48, 0.0, -5.0, 0.0);
     slot->config = ccfg;
@@ -1769,6 +1804,10 @@ nlohmann::json VisionServer::BuildCameraStateJsonLocked(
       {"capabilities",
        {{"manual_exposure_supported", caps.manual_exposure_supported},
         {"manual_gain_supported", caps.manual_gain_supported},
+        {"min_exposure_ms", caps.min_exposure_ms},
+        {"max_exposure_ms", caps.max_exposure_ms},
+        {"min_gain", caps.min_gain},
+        {"max_gain", caps.max_gain},
         {"notice", cap_notice}}},
       {"exposure_ignored", exposure_ignored},
       {"gain_ignored", gain_ignored},
@@ -2765,7 +2804,7 @@ void VisionServer::HandleHttpClient(int cfd) {
   }
 
   if (method == "POST" && path == "/api/cameras/rescan") {
-    RescanLiveCameras();
+    RescanLiveCameras(/*force_reopen=*/true);
     SendJson(cfd, 200, BuildAppSnapshotJson());
     ::close(cfd);
     return;

@@ -315,6 +315,15 @@ TEST(VisionServerTest, MultiCamJpegVis2PersistenceHotplugAndFaults) {
   EXPECT_FALSE(state["cameras"][0]["supported_modes"].empty());
   EXPECT_FALSE(state["cameras"][0]["persisted_offline"].get<bool>());
   EXPECT_TRUE(state["cameras"][0]["stream"]["enabled"].get<bool>());
+  ASSERT_TRUE(state["cameras"][0]["capabilities"].contains("min_exposure_ms"));
+  ASSERT_TRUE(state["cameras"][0]["capabilities"].contains("max_exposure_ms"));
+  ASSERT_TRUE(state["cameras"][0]["capabilities"].contains("min_gain"));
+  ASSERT_TRUE(state["cameras"][0]["capabilities"].contains("max_gain"));
+  EXPECT_GT(state["cameras"][0]["capabilities"]["min_exposure_ms"].get<double>(), 0.0);
+  EXPECT_GT(state["cameras"][0]["capabilities"]["max_exposure_ms"].get<double>(),
+            state["cameras"][0]["capabilities"]["min_exposure_ms"].get<double>());
+  EXPECT_GE(state["cameras"][0]["capabilities"]["max_gain"].get<double>(),
+            state["cameras"][0]["capabilities"]["min_gain"].get<double>());
 
   // 1. Frame BMP + Snapshot + Recordings list + DELETE recording (423 when locked, 200 unlocked)
   auto bmp_resp = DoHttp(port, "GET", "/api/cameras/" + key0 + "/frame.bmp");

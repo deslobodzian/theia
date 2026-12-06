@@ -122,6 +122,7 @@ class VisionServer {
     uint64_t frames_captured{0};
     uint64_t frames_processed{0};
     int64_t started_ns{0};
+    int64_t last_reopen_ns{0};
     int64_t last_frame_rx_ns{0};
     int64_t last_fps_window_ns{0};
     uint64_t last_fps_frames{0};
@@ -164,7 +165,7 @@ class VisionServer {
   // Thread-safe camera lookup & snapshot helpers
   std::vector<std::shared_ptr<CameraSlot>> SnapshotCameras() const;
   std::shared_ptr<CameraSlot> FindCamera(const std::string& key_or_index) const;
-  void RescanLiveCameras();
+  void RescanLiveCameras(bool force_reopen = false);
   bool DeleteCameraSlot(const std::string& stable_key, int* http_status,
                         std::string* error);
   void AttachLiveSource(const std::shared_ptr<CameraSlot>& slot,

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -19,11 +20,39 @@ struct UvcDeviceMatch {
   bool has_vid_pid{false};
 };
 
+// Parsed UVC 1.1 / 1.5 VideoControl descriptor unit IDs and `bmControls`
+// capability bits. Probing only advertised controls avoids USB EP0 pipe stalls
+// (`0xe0005000`) on cameras whose firmware omits optional CT/PU controls.
+struct UvcDescriptorInfo {
+  uint8_t vc_interface{0};
+  uint8_t ct_unit_id{1};
+  uint8_t pu_unit_id{2};
+  bool has_vc_interface{false};
+  bool has_ct{false};
+  bool has_pu{false};
+  // Camera Terminal (ITT_CAMERA 0x0201) bmControls bits:
+  //   bit 1 = D1 Auto-Exposure Mode, bit 3 = D3 Exposure Time (Absolute).
+  bool ct_ae_mode_advertised{false};
+  bool ct_exposure_abs_advertised{false};
+  // Processing Unit (0x05) bmControls bits:
+  //   bit 9 (byte[1] & 0x02) = D9 Gain.
+  bool pu_gain_advertised{false};
+};
+
 // Pure C++ parser for AVFoundation UVC uniqueIDs.
 UvcDeviceMatch ParseAVFoundationUniqueId(std::string_view unique_id) noexcept;
 
+// Pure C++ parser for a raw USB Configuration Descriptor containing UVC
+// VideoControl Interface, Camera Terminal, and Processing Unit descriptors.
+UvcDescriptorInfo ParseUvcConfigDescriptor(const uint8_t* data,
+                                           size_t total_length) noexcept;
+
+// Formats an accurate human-readable capability notice reflecting which UVC
+// controls (exposure, gain, ranges) the device actually supports.
+std::string FormatUvcCapabilitiesNotes(const ControlCapabilities& caps);
+
 // Pure-IOKit UVC 1.1/1.5 Camera Terminal (CT) & Processing Unit (PU) control
-// interface for macOS USB cameras (e.g. Arducam OV9281 global shutter).
+// interface for macOS USB cameras (e.g. Arducam OV9281 / HRY global shutter).
 // Uses non-exclusive USB control-pipe transfers (DeviceRequestTO) so it works
 // concurrently alongside an active AVCaptureSession without seizing the device.
 class MacUvcController {

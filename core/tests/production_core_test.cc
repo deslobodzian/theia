@@ -1184,6 +1184,71 @@ TEST(UvcMacosTest, ParsesAVFoundationUniqueIdAndFailsGracefullyForNonUvc) {
   EXPECT_FALSE(caps.manual_exposure_supported);
   EXPECT_FALSE(caps.manual_gain_supported);
 }
+
+TEST(UvcMacosTest, ParsesBmControlsAndFormatsAccurateCapabilityNotes) {
+  // Build a synthetic USB configuration descriptor matching real HRY camera:
+  // VC interface 0, Camera Terminal unit 1 (bmControls: AE Mode + Exposure Abs),
+  // Processing Unit unit 2 (bmControls: 0x7f, 0x15 -> bit 9 Gain = 0!).
+  std::vector<uint8_t> hry_desc = {
+      // Standard Interface Descriptor (9 bytes): if=0, class=0x0E (Video), sub=0x01 (VC)
+      9, 0x04, 0, 0, 0, 0x0E, 0x01, 0x00, 0,
+      // CS_INTERFACE VC_INPUT_TERMINAL (18 bytes): id=1, ITT_CAMERA=0x0201,
+      // bControlSize=3, bmControls={0x0A, 0x00, 0x00} (bit 1 AE Mode + bit 3 Exp Abs)
+      18, 0x24, 0x02, 1, 0x01, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0x0A, 0x00, 0x00,
+      // CS_INTERFACE VC_PROCESSING_UNIT (11 bytes): id=2, src=1, maxMult=0,
+      // bControlSize=2, bmControls={0x7F, 0x15} (bit 9 Gain = 0!)
+      11, 0x24, 0x05, 2, 1, 0, 0, 2, 0x7F, 0x15, 0x00,
+  };
+  const auto hry = ParseUvcConfigDescriptor(hry_desc.data(), hry_desc.size());
+  EXPECT_TRUE(hry.has_vc_interface);
+  EXPECT_EQ(hry.vc_interface, 0u);
+  EXPECT_TRUE(hry.has_ct);
+  EXPECT_EQ(hry.ct_unit_id, 1u);
+  EXPECT_TRUE(hry.ct_ae_mode_advertised);
+  EXPECT_TRUE(hry.ct_exposure_abs_advertised);
+  EXPECT_TRUE(hry.has_pu);
+  EXPECT_EQ(hry.pu_unit_id, 2u);
+  EXPECT_FALSE(hry.pu_gain_advertised);
+
+  // Now flip PU bit 9 (0x15 | 0x02 = 0x17) -> Gain advertised (e.g. OV9281).
+  hry_desc[hry_desc.size() - 2] = 0x17;
+  const auto ov = ParseUvcConfigDescriptor(hry_desc.data(), hry_desc.size());
+  EXPECT_TRUE(ov.pu_gain_advertised);
+
+  // Truncated / empty descriptors must parse safely with all flags false.
+  const auto empty = ParseUvcConfigDescriptor(nullptr, 0);
+  EXPECT_FALSE(empty.has_vc_interface);
+  EXPECT_FALSE(empty.pu_gain_advertised);
+  std::vector<uint8_t> truncated = {9, 0x04, 0, 0, 0, 0x0E, 0x01, 0, 0,
+                                    9, 0x24, 0x05, 2, 1, 0, 0, 4, 0xFF};
+  const auto bad = ParseUvcConfigDescriptor(truncated.data(), truncated.size());
+  EXPECT_TRUE(bad.has_pu);
+  EXPECT_FALSE(bad.pu_gain_advertised);
+
+  // Accurate capability notice text (must never claim gain when unsupported!).
+  ControlCapabilities exp_only;
+  exp_only.manual_exposure_supported = true;
+  exp_only.manual_gain_supported = false;
+  exp_only.min_exposure_ms = 5.0;
+  exp_only.max_exposure_ms = 1000.0;
+  const std::string exp_note = FormatUvcCapabilitiesNotes(exp_only);
+  EXPECT_NE(exp_note.find("5.0-1000.0 ms"), std::string::npos) << exp_note;
+  EXPECT_NE(exp_note.find("gain not advertised"), std::string::npos) << exp_note;
+
+  ControlCapabilities both = exp_only;
+  both.manual_gain_supported = true;
+  both.min_gain = 0.0;
+  both.max_gain = 100.0;
+  const std::string both_note = FormatUvcCapabilitiesNotes(both);
+  EXPECT_NE(both_note.find("5.0-1000.0 ms"), std::string::npos) << both_note;
+  EXPECT_NE(both_note.find("gain 0-100"), std::string::npos) << both_note;
+
+  ControlCapabilities neither;
+  neither.manual_exposure_supported = false;
+  neither.manual_gain_supported = false;
+  const std::string none_note = FormatUvcCapabilitiesNotes(neither);
+  EXPECT_NE(none_note.find("remain automatic"), std::string::npos) << none_note;
+}
 #endif
 
 }  // namespace
