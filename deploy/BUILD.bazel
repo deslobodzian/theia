@@ -1,0 +1,20 @@
+# Standalone Python 3.9+ tests for deploy/vision_agent.py and deploy/vision_cli.py.
+# Uses sh_test with system python3 so the root vision module stays free of
+# rules_python dependencies.
+
+sh_test(
+    name = "vision_agent_test",
+    size = "small",
+    srcs = ["vision_agent_test.py"],
+    data = ["vision_agent.py"],
+)
+
+sh_test(
+    name = "vision_cli_test",
+    size = "small",
+    srcs = ["vision_cli_test.py"],
+    data = [
+        "vision_agent.py",
+        "vision_cli.py",
+    ],
+)

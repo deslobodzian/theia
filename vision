@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Universal standalone FRC Vision provisioning, deployment, and operations CLI.
+# Reads static host facts from ./deploy.toml; run `./vision --help` for verbs.
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+if command -v python3 >/dev/null 2>&1 \
+   && python3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)" 2>/dev/null; then
+  exec python3 "$REPO_DIR/deploy/vision_cli.py" --repo "$REPO_DIR" "$@"
+fi
+echo "vision: error: python3 >= 3.9 is required to run ./vision" >&2
+exit 1

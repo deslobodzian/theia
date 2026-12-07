@@ -57,7 +57,19 @@ bazel run //server:vision_server -- \
   --web-dir "$PWD/web/dist"
 ```
 
-### 4. Using in a `talOS` Robot Repo (e.g., `2026-robot`)
+### 4. Standalone Mac mini / Coprocessor Deployment (`./vision`)
+
+To run `vision_server` standalone on a Mac mini (publishing over NetworkTables 4.1 to WPILib SystemCore or RoboRIO):
+
+```sh
+./vision provision <user>@<mini-ip>            # Harden Mac mini, SSH key, Bazelisk, offline build proof
+./vision deploy <user>@<mini-ip> --enable-boot # Build web UI + arm64 vision_server, install atomically, verify
+./vision status <user>@<mini-ip>               # Live GPU, cameras, NT4 sync, Match Lock, host checks
+```
+
+Configure static team/IP/signing facts once in `deploy.toml`. Full runbook: [deploy/README_ROBOT_DEPLOY.md](deploy/README_ROBOT_DEPLOY.md).
+
+### 5. Using in a `talOS` Robot Repo (e.g., `2026-robot`)
 
 Add `vision` as a submodule, then wire the root overrides in `MODULE.bazel`:
 

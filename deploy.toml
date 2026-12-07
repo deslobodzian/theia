@@ -1,0 +1,27 @@
+# Static standalone FRC Vision deployment facts.
+# Kept separate from runtime /opt/frc-vision/config/vision_config.json (which
+# holds live camera calibrations, mounts, and exposure settings on the host and
+# is NEVER overwritten by deploys, rollbacks, or clean).
+#
+# No team number or IP address is silently invented: pass `<user>@<ip>` or an
+# SSH alias on the command line (e.g. `./vision provision outliers`) or uncomment
+# your static FRC network values below.
+
+# [robot]
+# team = 5687                          # sets initial NT4 target 10.TE.AM.2 (SystemCore / RoboRIO)
+
+[vision_host]
+# address = "10.56.87.11"              # static FRC IPv4 (used by --network) or SSH host
+# mask = "255.255.255.0"               # netmask for `./vision provision --network`
+# router = "10.56.87.1"                # gateway for `./vision provision --network`
+# ssh_user = "robot"                   # single non-root admin account on the Mac mini
+# hostname = "vision-mini"             # optional RFC-1123 host name
+prefix = "/opt/frc-vision"             # isolated from future /opt/talos robot deploys
+interface = "Ethernet"                 # macOS network service name (default Ethernet)
+port = 5805                            # Vision web dashboard & REST/WS port (FMS allowed 5800-5810)
+# nt_host = "10.56.87.2"               # optional explicit NT4 IPv4 override (else --nt-team)
+nt_port = 5810                         # NetworkTables 4.1 TCP port (FMS allowed)
+layout = "2026-rebuilt-welded.json"    # bundled layout file under core/data/
+# sign_identity = "Developer ID Application: ..."  # optional stable macOS codesign cert for TCC
+build_host = true                      # install Homebrew + Bazelisk for remote-build from Linux/WSL2
+disk_cache_max_gb = 20                 # Bazel disk cache GC cap on 256 GB Mac mini
