@@ -115,6 +115,10 @@ struct SyntheticRenderOptions {
   double min_facing_cos{0.20};
   double min_tag_edge_px{14.0};
   gpu_apriltags::TagFamilyId family{gpu_apriltags::TagFamilyId::Tag36h11};
+  // Optional 64-bit visibility mask for AprilTag IDs 1..64: bit (tag_id - 1)
+  // is 1 iff tag_id is unobstructed. When set, tags outside 1..64 or with a
+  // cleared bit are skipped; std::nullopt renders all tags unconditionally.
+  std::optional<uint64_t> visible_tag_mask{std::nullopt};
 };
 
 std::vector<RenderedTagGroundTruth> RenderFieldTagsGray8(

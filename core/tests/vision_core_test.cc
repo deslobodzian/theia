@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <filesystem>
@@ -282,6 +283,98 @@ TEST(PipelineTest, ControlAndStatusCallsNeverBlockOnProcessFrame) {
   (void)pipeline.ProcessFrame(frame);
   EXPECT_EQ(backend->update_calls.load(), 1);
   EXPECT_DOUBLE_EQ(backend->last_min_margin.load(), 42.0);
+}
+
+TEST(FieldLayoutTest, RenderFieldTagsRespectsVisibleTagMask) {
+  auto layout = MakeDefaultDemoFieldLayout(0.1651);
+  // Add edge-case tags: ID 0 (below 1..64), ID 64 (highest valid mask bit 63),
+  // and ID 65 (above 1..64), all placed on the front wall facing the camera.
+  const auto R_wpi_at = WpilibTagFromAprilTagFrame();
+  auto add_front_tag = [&](int32_t id, double y_m, double z_m) {
+    const gpu_apriltags::SE3 T_field_wpi =
+        MakeFieldRobotPose(6.0, y_m, 3.14159265358979323846, z_m);
+    FieldTag ft;
+    ft.id = id;
+    ft.tag_size_m = 0.1651;
+    ft.wpi_pose = Pose3d::FromSE3(T_field_wpi);
+    ft.T_field_tag_at.R = gpu_apriltags::mat3_mul(T_field_wpi.R, R_wpi_at);
+    ft.T_field_tag_at.t = T_field_wpi.t;
+    layout.tags.push_back(ft);
+    layout.solver_layout.add_tag(id, ft.T_field_tag_at, ft.tag_size_m);
+  };
+  add_front_tag(0, 3.25, 0.55);
+  add_front_tag(64, 4.00, 0.55);
+  add_front_tag(65, 4.75, 0.55);
+
+  const auto cam_model = gpu_apriltags::CameraModel::make_pinhole(
+      820.0, 820.0, 640.0, 360.0, 1280, 720);
+  const auto extrinsics =
+      CameraExtrinsics::FromXyzYprDeg(0.25, 0.0, 0.50, 0.0, -4.0, 0.0);
+  const auto T_true = MakeFieldRobotPose(2.6, 4.0, 0.0, 0.0);
+
+  auto rendered_ids = [](const std::vector<RenderedTagGroundTruth>& tags) {
+    std::vector<int32_t> ids;
+    ids.reserve(tags.size());
+    for (const auto& t : tags) ids.push_back(t.tag_id);
+    std::sort(ids.begin(), ids.end());
+    return ids;
+  };
+
+  PipelineConfig pcfg;
+  pcfg.camera_name = "mask_test";
+  pcfg.detector.backend = "cpu";
+  pcfg.detector.min_decision_margin = 15.0;
+  pcfg.camera_model = cam_model;
+  pcfg.extrinsics = extrinsics;
+  pcfg.layout = layout;
+  VisionPipeline pipeline(pcfg);
+
+  auto detect_ids = [&](const std::vector<uint8_t>& gray) {
+    FrameMetadata meta;
+    meta.width = 1280;
+    meta.height = 720;
+    meta.stride = 1280;
+    meta.format = PixelFormat::kGray8;
+    const auto res = pipeline.ProcessFrame(
+        Frame::Borrowed(meta, gray.data(), gray.size()));
+    EXPECT_TRUE(res.success);
+    std::vector<int32_t> ids;
+    for (const auto& td : res.tags) {
+      if (td.valid) ids.push_back(td.tag_id);
+    }
+    std::sort(ids.begin(), ids.end());
+    return ids;
+  };
+
+  // 1. std::nullopt renders every geometrically visible tag (including 0 & 65).
+  std::vector<uint8_t> gray_all;
+  SyntheticRenderOptions opts_all;
+  ASSERT_FALSE(opts_all.visible_tag_mask.has_value());
+  const auto gt_all = RenderFieldTagsGray8(layout, cam_model, extrinsics,
+                                           T_true, gray_all, opts_all);
+  const std::vector<int32_t> expected_all = {0, 1, 2, 3, 64, 65};
+  EXPECT_EQ(rendered_ids(gt_all), expected_all);
+  EXPECT_EQ(detect_ids(gray_all), expected_all);
+
+  // 2. Mask allowing only tags 1, 3, and 64 hides tag 2 plus out-of-range
+  //    IDs 0 and 65 both in returned ground truth and in rendered pixels.
+  std::vector<uint8_t> gray_masked;
+  SyntheticRenderOptions opts_masked;
+  opts_masked.visible_tag_mask = (1ULL << 0) | (1ULL << 2) | (1ULL << 63);
+  const auto gt_masked = RenderFieldTagsGray8(layout, cam_model, extrinsics,
+                                              T_true, gray_masked, opts_masked);
+  const std::vector<int32_t> expected_masked = {1, 3, 64};
+  EXPECT_EQ(rendered_ids(gt_masked), expected_masked);
+  EXPECT_EQ(detect_ids(gray_masked), expected_masked);
+
+  // 3. All-zero mask hides every tag cleanly.
+  std::vector<uint8_t> gray_none;
+  SyntheticRenderOptions opts_none;
+  opts_none.visible_tag_mask = 0ULL;
+  const auto gt_none = RenderFieldTagsGray8(layout, cam_model, extrinsics,
+                                            T_true, gray_none, opts_none);
+  EXPECT_TRUE(gt_none.empty());
+  EXPECT_TRUE(detect_ids(gray_none).empty());
 }
 
 }  // namespace

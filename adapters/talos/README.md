@@ -4,6 +4,12 @@ Reusable talOS AprilTag camera node (`talos_vision::CameraNode`) built on `@visi
 
 Publishes `geometry::PoseObservation` on `/<camera>/state` and `vision::VisionStatus` (112 bytes) on `/<camera>/status`. Live capture, recorded playback (`recording:<dir>`), and rasterized simulation run on a dedicated background worker so `update()` stays bounded and allocation-free.
 
+In simulation (`--sim`, when not playing back `recording:<dir>`), `CameraNode` subscribes optionally (`optional = true`) to:
+
+- `/sim/state` (`geometry::OdometrySample`): 2D planar robot pose fallback `Trans(x, y, 0) * Rz(yaw)`.
+- `/sim/state/chassis` (`sim::ChassisPose`): full 6-DoF chassis pose `Trans(x, y, z) * Rz(yaw) * Ry(pitch) * Rx(roll)` from physics-backed gateways (e.g. MuJoCo). When absent or stale, `CameraNode` falls back cleanly to `/sim/state`.
+- `/sim/state/vision` (`sim::VisionVisibility`): per-camera 64-bit AprilTag occlusion bitmasks (`bit (tag_id - 1)` for tag IDs `1..64`), matched by the deterministic 32-bit FNV-1a hash of the node's talOS name (e.g. `"front_left_camera"`). Cleared bits (and tag IDs outside `1..64`) are dropped in both `rasterize = false` (direct projection) and `rasterize = true` (`SyntheticRenderOptions::visible_tag_mask`). When absent, stale, or unlisted for this camera, all tags render unobstructed.
+
 ## Bazel usage
 
 ```starlark

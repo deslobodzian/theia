@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <numbers>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -28,6 +29,7 @@
 #include "core/recording.hpp"
 #include "geometry/geometry_generated.h"
 #include "rules_cc/cc/runfiles/runfiles.h"
+#include "sim/sim_generated.h"
 #include "sim/topics.h"
 #include "talOS/node/allocation_probe.h"
 #include "talOS/node/testing.h"
@@ -96,6 +98,45 @@ geometry::OdometrySample Truth(const talos::testing::Sim& sim,
                                geometry::Pose2d pose = {2.7, 4.0, 0.08}) {
   return {static_cast<std::uint64_t>(sim.now().nanos()), pose,
           geometry::Twist2d{0.0, 0.0, 0.0}};
+}
+
+constexpr std::uint32_t TestFnv1a32(std::string_view text) noexcept {
+  std::uint32_t h = 2166136261u;
+  for (const char c : text) {
+    h ^= static_cast<unsigned char>(c);
+    h *= 16777619u;
+  }
+  return h;
+}
+static_assert(TestFnv1a32("") == 0x811c9dc5u);
+static_assert(TestFnv1a32("foobar") == 0xbf9cf968u);
+
+sim::ChassisPose MakeChassisPose(std::uint64_t stamp_ns, double x_m, double y_m,
+                                 double z_m, double roll_rad, double pitch_rad,
+                                 double yaw_rad) {
+  return sim::ChassisPose{stamp_ns, x_m, y_m, z_m, roll_rad, pitch_rad, yaw_rad,
+                          0.0,      0.0, 0.0, 0.0, 0.0,      0.0};
+}
+
+sim::VisionVisibility MakeVisionVisibility(
+    std::uint64_t stamp_ns,
+    const std::vector<std::pair<std::string_view, std::uint64_t>>& entries,
+    std::uint32_t camera_count_override = 0, std::uint32_t tag_count = 10) {
+  sim::VisionVisibility vis{};
+  vis.mutate_sample_time_ns(stamp_ns);
+  vis.mutate_camera_count(camera_count_override > 0
+                              ? camera_count_override
+                              : static_cast<std::uint32_t>(entries.size()));
+  vis.mutate_tag_count(tag_count);
+  auto* ids = vis.mutable_camera_id();
+  auto* masks = vis.mutable_visible_tag_mask();
+  const std::size_t n = std::min<std::size_t>(entries.size(), ids->size());
+  for (std::size_t i = 0; i < n; ++i) {
+    ids->Mutate(static_cast<flatbuffers::uoffset_t>(i),
+                TestFnv1a32(entries[i].first));
+    masks->Mutate(static_cast<flatbuffers::uoffset_t>(i), entries[i].second);
+  }
+  return vis;
 }
 
 bool Observed(const talos::testing::Sim& sim, std::uint64_t sample_ns) {
@@ -1848,13 +1889,21 @@ TEST(TalosCameraNodeTest, UpdateDoesNotAllocate) {
     GTEST_SKIP() << why;
   }
 
-  // 1. Direct projection sim update() allocates nothing and processes frames.
+  // 1. Direct projection sim update() allocates nothing and processes frames
+  //    both on 2D /sim/state and with 6-DoF /sim/state/chassis +
+  //    /sim/state/vision occlusion active.
   {
     auto sim =
         MakeSim(/*rasterize=*/false, "fps = 60\n", "period_us = 10000\n");
     sim.add<CameraNode>("front_left_camera");
     for (int i = 0; i < 10; ++i) {
+      const auto now_ns = static_cast<std::uint64_t>(sim.now().nanos());
       sim.publish(sim::topics::kState, Truth(sim));
+      sim.publish(sim::topics::kChassis,
+                  MakeChassisPose(now_ns, 2.7, 4.0, 0.05, 0.03, 0.04, 0.08));
+      sim.publish(sim::topics::kVision,
+                  MakeVisionVisibility(now_ns, {{"front_left_camera",
+                                                 (1ULL << 0) | (1ULL << 2)}}));
       sim.step(10ms);
     }
     const auto before =
@@ -1864,9 +1913,16 @@ TEST(TalosCameraNodeTest, UpdateDoesNotAllocate) {
     talos::testing::AllocationProbe probe;
     std::uint64_t allocations = 0;
     for (int i = 0; i < 6; ++i) {
+      const auto now_ns = static_cast<std::uint64_t>(sim.now().nanos());
       const auto truth = Truth(sim);
+      const auto chassis =
+          MakeChassisPose(now_ns, 2.7, 4.0, 0.05, 0.03, 0.04, 0.08);
+      const auto vis = MakeVisionVisibility(
+          now_ns, {{"front_left_camera", (1ULL << 0) | (1ULL << 2)}});
       probe.start();
       sim.publish(sim::topics::kState, truth);
+      sim.publish(sim::topics::kChassis, chassis);
+      sim.publish(sim::topics::kVision, vis);
       sim.step(10ms);
       allocations += probe.stop();
     }
@@ -1880,6 +1936,7 @@ TEST(TalosCameraNodeTest, UpdateDoesNotAllocate) {
     EXPECT_GT(after->frames_processed_count(),
               before->frames_processed_count());
     EXPECT_TRUE(obs->valid());
+    EXPECT_EQ(obs->tag_count(), 2u);
   }
 
   // 2. Live worker update() allocates nothing while draining a real frame.
@@ -2056,6 +2113,310 @@ TEST(TalosCameraNodeTest, BadParameterFailsConstruction) {
     }
   }
   std::filesystem::remove_all(tmp);
+}
+
+// REQ-DEV-54: /sim/state/vision occlusion bitmask drops cleared tag bits and
+// restores set bits across both SimulateDirect and SimulateRaster, falling back
+// to unobstructed visibility when /sim/state/vision is absent or stale.
+TEST(TalosCameraNodeTest,
+     VisionVisibilityMaskOccludesAndRestoresInDirectAndRaster) {
+  for (bool rasterize : {false, true}) {
+    SCOPED_TRACE(rasterize ? "rasterize=true" : "rasterize=false");
+    auto sim = MakeSim(rasterize, "pitch_rad = 0.0\n", "period_us = 10000\n");
+    auto& cam = sim.add<CameraNode>("front_left_camera");
+
+    auto capture_once = [&](std::optional<sim::VisionVisibility> vis_msg)
+        -> std::pair<geometry::PoseObservation, vision::VisionStatus> {
+      // Advance past one 60 fps frame interval (20 ms > 16.67 ms) so the next
+      // truth timestamp triggers a fresh capture.
+      sim.step(20ms);
+      const auto stamp_ns = static_cast<std::uint64_t>(sim.now().nanos());
+      const geometry::OdometrySample truth{stamp_ns,
+                                           geometry::Pose2d{2.7, 4.0, 0.0},
+                                           geometry::Twist2d{0.0, 0.0, 0.0}};
+      if (vis_msg.has_value()) {
+        vis_msg->mutate_sample_time_ns(stamp_ns);
+        sim.publish(sim::topics::kVision, *vis_msg);
+      }
+      sim.publish(sim::topics::kState, truth);
+      sim.step(10ms);
+      if (rasterize) {
+        EXPECT_TRUE(AdvanceSimUntil(sim, cam, truth,
+                                    [&] { return Observed(sim, stamp_ns); }));
+      }
+      const auto obs =
+          sim.latest<geometry::PoseObservation>("/front_left_camera/state");
+      const auto st =
+          sim.latest<vision::VisionStatus>("/front_left_camera/status");
+      EXPECT_TRUE(obs.has_value());
+      EXPECT_TRUE(st.has_value());
+      return {obs.value_or(geometry::PoseObservation{}),
+              st.value_or(vision::VisionStatus{})};
+    };
+
+    // 1. Absent /sim/state/vision: analytic fallback sees all 3 front tags.
+    const auto [obs_all, st_all] = capture_once(std::nullopt);
+    ASSERT_TRUE(obs_all.valid());
+    EXPECT_EQ(obs_all.tag_count(), 3u);
+    EXPECT_EQ(st_all.visible_tag_count(), 3u);
+
+    // 2. Clear tag 2 bit (keep tags 1 and 3): drops tag 2.
+    const auto [obs_two, st_two] = capture_once(MakeVisionVisibility(
+        0, {{"front_left_camera", (1ULL << 0) | (1ULL << 2)}}));
+    ASSERT_TRUE(obs_two.valid());
+    EXPECT_EQ(obs_two.tag_count(), 2u);
+    EXPECT_EQ(st_two.visible_tag_count(), 2u);
+    EXPECT_NEAR(obs_two.pose().x_m(), 2.7, 0.05);
+    EXPECT_NEAR(obs_two.pose().y_m(), 4.0, 0.05);
+
+    // 3. Zero mask: all tags occluded, healthy but invalid observation.
+    const auto [obs_zero, st_zero] =
+        capture_once(MakeVisionVisibility(0, {{"front_left_camera", 0ULL}}));
+    EXPECT_FALSE(obs_zero.valid());
+    EXPECT_EQ(obs_zero.tag_count(), 0u);
+    EXPECT_EQ(st_zero.visible_tag_count(), 0u);
+    EXPECT_EQ(st_zero.range_rejected_count(), 0u);
+    EXPECT_TRUE(st_zero.healthy());
+
+    // 4. Restore all 3 bits: recovers all 3 tags.
+    const auto [obs_restored, st_restored] = capture_once(MakeVisionVisibility(
+        0, {{"front_left_camera", (1ULL << 0) | (1ULL << 1) | (1ULL << 2)}}));
+    ASSERT_TRUE(obs_restored.valid());
+    EXPECT_EQ(obs_restored.tag_count(), 3u);
+    EXPECT_EQ(st_restored.visible_tag_count(), 3u);
+
+    // 5. Occlude all tags, then let /sim/state/vision go stale past
+    //    command_timeout_us (100 ms) while /sim/state stays fresh: falls back
+    //    cleanly to unobstructed visibility.
+    const auto [obs_occ, st_occ] =
+        capture_once(MakeVisionVisibility(0, {{"front_left_camera", 0ULL}}));
+    EXPECT_FALSE(obs_occ.valid());
+    EXPECT_EQ(st_occ.visible_tag_count(), 0u);
+
+    for (int i = 0; i < 6; ++i) {
+      sim.step(20ms);
+      sim.publish(sim::topics::kState, Truth(sim, {2.7, 4.0, 0.0}));
+    }
+    const auto [obs_fallback, st_fallback] = capture_once(std::nullopt);
+    ASSERT_TRUE(obs_fallback.valid());
+    EXPECT_EQ(obs_fallback.tag_count(), 3u);
+    EXPECT_EQ(st_fallback.visible_tag_count(), 3u);
+  }
+}
+
+// REQ-DEV-54: /sim/state/vision entries are matched strictly by FNV-1a(node
+// name); another camera's occlusion mask never affects this camera, and an
+// out-of-bounds camera_count clamps safely without affecting unlisted cameras.
+TEST(TalosCameraNodeTest, VisionVisibilityIsolatesCamerasByFnv1aNodeName) {
+  for (bool rasterize : {false, true}) {
+    SCOPED_TRACE(rasterize ? "rasterize=true" : "rasterize=false");
+    auto sim = MakeSim(rasterize, "pitch_rad = 0.0\n", "period_us = 10000\n");
+    auto& cam = sim.add<CameraNode>("front_left_camera");
+
+    auto run_mask = [&](sim::VisionVisibility vis_msg) {
+      sim.step(20ms);
+      const auto stamp_ns = static_cast<std::uint64_t>(sim.now().nanos());
+      const geometry::OdometrySample truth{stamp_ns,
+                                           geometry::Pose2d{2.7, 4.0, 0.0},
+                                           geometry::Twist2d{0.0, 0.0, 0.0}};
+      vis_msg.mutate_sample_time_ns(stamp_ns);
+      sim.publish(sim::topics::kVision, vis_msg);
+      sim.publish(sim::topics::kState, truth);
+      sim.step(10ms);
+      if (rasterize) {
+        EXPECT_TRUE(AdvanceSimUntil(sim, cam, truth,
+                                    [&] { return Observed(sim, stamp_ns); }));
+      }
+      const auto obs =
+          sim.latest<geometry::PoseObservation>("/front_left_camera/state");
+      EXPECT_TRUE(obs.has_value());
+      return obs.value_or(geometry::PoseObservation{});
+    };
+
+    // 1. Only front_right_camera is occluded (mask = 0); front_left_camera is
+    //    unlisted and must continue seeing all 3 tags.
+    const auto other_only =
+        run_mask(MakeVisionVisibility(0, {{"front_right_camera", 0ULL}}));
+    ASSERT_TRUE(other_only.valid());
+    EXPECT_EQ(other_only.tag_count(), 3u);
+
+    // 2. Both cameras listed (other at index 0 with mask=0, self at index 1
+    //    with tags 1 & 2): front_left_camera uses index 1 (2 tags).
+    const auto both_listed = run_mask(MakeVisionVisibility(
+        0, {{"front_right_camera", 0ULL},
+            {"front_left_camera", (1ULL << 0) | (1ULL << 1)}}));
+    ASSERT_TRUE(both_listed.valid());
+    EXPECT_EQ(both_listed.tag_count(), 2u);
+
+    // 3. Corrupt camera_count > 8 with self absent clamps to array capacity
+    //    and falls back safely to unobstructed (3 tags).
+    const auto clamped =
+        run_mask(MakeVisionVisibility(0, {{"front_right_camera", 0ULL}}, 99u));
+    ASSERT_TRUE(clamped.valid());
+    EXPECT_EQ(clamped.tag_count(), 3u);
+  }
+}
+
+class RecordingDetectorBackend final : public vision::DetectorBackend {
+ public:
+  RecordingDetectorBackend() {
+    vision::DetectorSettings settings;
+    settings.backend = "cpu";
+    settings.cpu_threads = 1;
+    settings.quad_decimate = 1.0f;
+    cpu_ = vision::CreateCpuAprilTagBackend(settings);
+  }
+  std::string name() const override { return "recording-cpu"; }
+  bool is_gpu() const override { return false; }
+  vision::BackendDetectionOutput Detect(
+      const std::uint8_t* gray, std::uint32_t width, std::uint32_t height,
+      std::uint32_t stride, const gpu_apriltags::CameraModel& camera) override {
+    auto out = cpu_->Detect(gray, width, height, stride, camera);
+    std::lock_guard lock(mutex_);
+    last_tags_ = out.tags;
+    return out;
+  }
+  void UpdateSettings(const vision::DetectorSettings& settings) override {
+    if (cpu_) cpu_->UpdateSettings(settings);
+  }
+  std::vector<vision::TagDetection> last_tags() const {
+    std::lock_guard lock(mutex_);
+    return last_tags_;
+  }
+
+ private:
+  std::shared_ptr<vision::DetectorBackend> cpu_;
+  mutable std::mutex mutex_;
+  std::vector<vision::TagDetection> last_tags_;
+};
+
+struct RecordingSimNode : CameraNode {
+  inline static std::shared_ptr<RecordingDetectorBackend> backend;
+  explicit RecordingSimNode(talos::Node& node)
+      : CameraNode(node, std::nullopt, {}, backend) {}
+};
+
+// REQ-DEV-54: 6-DoF /sim/state/chassis shifts tag projections under pitch,
+// roll, and z while recovering true robot pose, drops tags when tilted out of
+// FOV, and falls back cleanly to 2D /sim/state once /sim/state/chassis goes
+// stale.
+TEST(TalosCameraNodeTest, SixDofChassisPoseTiltsViewAndFallsBackWhenStale) {
+  auto find_center =
+      [](const std::vector<vision::TagDetection>& tags,
+         std::int32_t id) -> std::optional<std::array<double, 2>> {
+    for (const auto& t : tags) {
+      if (t.tag_id == id) return t.center_px;
+    }
+    return std::nullopt;
+  };
+
+  for (bool rasterize : {false, true}) {
+    SCOPED_TRACE(rasterize ? "rasterize=true" : "rasterize=false");
+    auto recorder = std::make_shared<RecordingDetectorBackend>();
+    RecordingSimNode::backend = recorder;
+    auto sim = MakeSim(rasterize, "pitch_rad = 0.0\n", "period_us = 10000\n");
+    CameraNode& cam = rasterize
+                          ? static_cast<CameraNode&>(
+                                sim.add<RecordingSimNode>("front_left_camera"))
+                          : sim.add<CameraNode>("front_left_camera");
+
+    auto step_pose = [&](std::optional<sim::ChassisPose> chassis,
+                         geometry::Pose2d odom_pose = {2.7, 4.0, 0.0})
+        -> std::pair<geometry::PoseObservation, vision::VisionStatus> {
+      sim.step(20ms);
+      const auto stamp_ns = static_cast<std::uint64_t>(sim.now().nanos());
+      const geometry::OdometrySample truth{stamp_ns, odom_pose,
+                                           geometry::Twist2d{0.0, 0.0, 0.0}};
+      if (chassis.has_value()) {
+        chassis->mutate_sample_time_ns(stamp_ns);
+        sim.publish(sim::topics::kChassis, *chassis);
+      }
+      sim.publish(sim::topics::kState, truth);
+      sim.step(10ms);
+      if (rasterize) {
+        for (int i = 0; i < 1000 && !Observed(sim, stamp_ns); ++i) {
+          if (chassis.has_value()) {
+            sim.publish(sim::topics::kChassis, *chassis);
+          }
+          sim.publish(sim::topics::kState, truth);
+          sim.step(1ms);
+          EXPECT_TRUE(cam.WaitForSimWorker(60s));
+        }
+        EXPECT_TRUE(Observed(sim, stamp_ns));
+      }
+      const auto obs =
+          sim.latest<geometry::PoseObservation>("/front_left_camera/state");
+      const auto st =
+          sim.latest<vision::VisionStatus>("/front_left_camera/status");
+      EXPECT_TRUE(obs.has_value());
+      EXPECT_TRUE(st.has_value());
+      return {obs.value_or(geometry::PoseObservation{}),
+              st.value_or(vision::VisionStatus{})};
+    };
+
+    // 1. Flat baseline via 2D /sim/state only.
+    const auto [obs_flat, st_flat] = step_pose(std::nullopt);
+    ASSERT_TRUE(obs_flat.valid());
+    EXPECT_EQ(obs_flat.tag_count(), 3u);
+    EXPECT_NEAR(obs_flat.pose().x_m(), 2.7, 0.04);
+    EXPECT_NEAR(obs_flat.pose().y_m(), 4.0, 0.04);
+    EXPECT_NEAR(obs_flat.pose().yaw_rad(), 0.0, 0.02);
+    const auto flat_tags = recorder->last_tags();
+
+    // 2. Non-zero 6-DoF chassis pose (z = +0.12 m, roll = +0.08 rad,
+    //    pitch = +0.12 rad): tag projections shift substantially, yet the
+    //    true robot pose is still recovered accurately.
+    const auto [obs_tilted, st_tilted] =
+        step_pose(MakeChassisPose(0, 2.7, 4.0, 0.12, 0.08, 0.12, 0.0));
+    ASSERT_TRUE(obs_tilted.valid());
+    EXPECT_EQ(obs_tilted.tag_count(), 3u);
+    EXPECT_NEAR(obs_tilted.pose().x_m(), 2.7, 0.05);
+    EXPECT_NEAR(obs_tilted.pose().y_m(), 4.0, 0.05);
+    EXPECT_NEAR(obs_tilted.pose().yaw_rad(), 0.0, 0.03);
+    if (rasterize) {
+      const auto tilted_tags = recorder->last_tags();
+      const auto flat_t1 = find_center(flat_tags, 1);
+      const auto flat_t2 = find_center(flat_tags, 2);
+      const auto flat_t3 = find_center(flat_tags, 3);
+      const auto tilt_t1 = find_center(tilted_tags, 1);
+      const auto tilt_t2 = find_center(tilted_tags, 2);
+      const auto tilt_t3 = find_center(tilted_tags, 3);
+      ASSERT_TRUE(flat_t1 && flat_t2 && flat_t3 && tilt_t1 && tilt_t2 &&
+                  tilt_t3);
+      // Pitching nose down (+0.12 rad) moves tag 2 higher in the image (smaller
+      // v) by ~98 px, offset partially by z=+0.12 m (~32 px) -> net shift < -40
+      // px.
+      EXPECT_LT((*tilt_t2)[1] - (*flat_t2)[1], -40.0);
+      // Positive roll (+0.08 rad about +X) tilts the camera horizon, producing
+      // opposite vertical shifts on left tag 3 (y=5.5) vs right tag 1 (y=2.5).
+      EXPECT_NEAR((*flat_t3)[1] - (*flat_t1)[1], 0.0, 2.0);
+      EXPECT_GT(std::abs((*tilt_t3)[1] - (*tilt_t1)[1]), 40.0);
+    }
+
+    // 3. Steep nose-down pitch (+0.55 rad) on /sim/state/chassis while flat
+    //    /sim/state stays at (2.7, 4.0, 0.0): camera aims below the wall tags,
+    //    so both Direct and Raster see 0 tags and publish invalid.
+    const auto [obs_floor, st_floor] =
+        step_pose(MakeChassisPose(0, 2.7, 4.0, 0.0, 0.0, 0.55, 0.0));
+    EXPECT_FALSE(obs_floor.valid());
+    EXPECT_EQ(obs_floor.tag_count(), 0u);
+    EXPECT_EQ(st_floor.visible_tag_count(), 0u);
+    EXPECT_TRUE(st_floor.healthy());
+
+    // 4. Stop publishing /sim/state/chassis and advance past command_timeout_us
+    //    (100 ms) while /sim/state stays fresh: falls back cleanly to 2D
+    //    /sim/state and recovers all 3 tags.
+    for (int i = 0; i < 6; ++i) {
+      sim.step(20ms);
+      sim.publish(sim::topics::kState, Truth(sim, {2.7, 4.0, 0.0}));
+    }
+    const auto [obs_fallback, st_fallback] = step_pose(std::nullopt);
+    ASSERT_TRUE(obs_fallback.valid());
+    EXPECT_EQ(obs_fallback.tag_count(), 3u);
+    EXPECT_EQ(st_fallback.visible_tag_count(), 3u);
+    EXPECT_NEAR(obs_fallback.pose().x_m(), 2.7, 0.04);
+    EXPECT_NEAR(obs_fallback.pose().y_m(), 4.0, 0.04);
+  }
 }
 
 }  // namespace

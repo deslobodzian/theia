@@ -366,6 +366,13 @@ std::vector<RenderedTagGroundTruth> RenderFieldTagsGray8(
   std::vector<Candidate> candidates;
 
   for (const auto& tag : layout.tags) {
+    if (opts.visible_tag_mask.has_value()) {
+      if (tag.id < 1 || tag.id > 64 ||
+          ((*opts.visible_tag_mask >> static_cast<unsigned>(tag.id - 1)) &
+           1ULL) == 0ULL) {
+        continue;
+      }
+    }
     const auto T_cam_at = T_cam_field.compose(tag.T_field_tag_at);
     const double z = T_cam_at.t[2];
     const double range = gpu_apriltags::vec3_norm(T_cam_at.t);

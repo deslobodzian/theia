@@ -8,6 +8,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -15,6 +16,7 @@
 #include <filesystem>
 #include <iomanip>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -28,6 +30,7 @@
 #include "gpu_apriltags/camera_model.hpp"
 #include "gpu_apriltags/pose.hpp"
 #include "rules_cc/cc/runfiles/runfiles.h"
+#include "sim/sim_generated.h"
 #include "sim/topics.h"
 #include "talOS/node/testing.h"
 #include "talos_vision/camera_node.hpp"
@@ -153,10 +156,10 @@ gpu_apriltags::SE3 PerturbMountNwu(const vision::CameraExtrinsics& believed,
 }
 
 vision::FrameResult RunReferencePipeline(
-    const vision::PipelineConfig& cfg, geometry::Pose2d pose,
-    const gpu_apriltags::SE3& T_robot_cam_actual) {
-  const auto T_field_robot_true =
-      vision::MakeFieldRobotPose(pose.x_m(), pose.y_m(), pose.yaw_rad());
+    const vision::PipelineConfig& cfg,
+    const gpu_apriltags::SE3& T_field_robot_true,
+    const gpu_apriltags::SE3& T_robot_cam_actual,
+    std::optional<std::uint64_t> visible_tag_mask = std::nullopt) {
   const auto T_robot_cam_believed = cfg.extrinsics.ToRobotFromCamera();
   const auto T_sim_robot = T_field_robot_true.compose(T_robot_cam_actual)
                                .compose(T_robot_cam_believed.inverse());
@@ -168,6 +171,7 @@ vision::FrameResult RunReferencePipeline(
   opts.max_range_m = std::max(15.0, cfg.max_tag_range_m);
   opts.min_facing_cos = 0.2;
   opts.min_tag_edge_px = 4.0;
+  opts.visible_tag_mask = visible_tag_mask;
   vision::RenderFieldTagsGray8(cfg.layout, cfg.camera_model, cfg.extrinsics,
                                T_sim_robot, pixels, opts);
 
@@ -184,6 +188,14 @@ vision::FrameResult RunReferencePipeline(
   vision::VisionPipeline pipeline(cfg);
   return pipeline.ProcessFrame(
       vision::Frame::Borrowed(meta, pixels.data(), pixels.size()));
+}
+
+vision::FrameResult RunReferencePipeline(
+    const vision::PipelineConfig& cfg, geometry::Pose2d pose,
+    const gpu_apriltags::SE3& T_robot_cam_actual) {
+  return RunReferencePipeline(
+      cfg, vision::MakeFieldRobotPose(pose.x_m(), pose.y_m(), pose.yaw_rad()),
+      T_robot_cam_actual);
 }
 
 struct CameraObserver {
@@ -412,6 +424,147 @@ TEST(VisionConsistencyTest,
     EXPECT_NEAR(raster_frames[i].obs.pose().x_m(), expected_x, 0.05);
     EXPECT_NEAR(direct_frames[i].obs.pose().x_m(),
                 raster_frames[i].obs.pose().x_m(), 0.04);
+  }
+}
+
+// REQ-DEV-54: 6-DoF chassis pose (/sim/state/chassis) and per-camera tag
+// occlusion (/sim/state/vision) agree across SimulateDirect, SimulateRaster,
+// and VisionPipeline::ProcessFrame, including 3D pose recovery and FOV
+// clipping from pitch/roll/z.
+TEST(VisionConsistencyTest,
+     SixDofChassisAndOcclusionMatchAcrossDirectRasterAndPipeline) {
+  auto fnv1a = [](std::string_view text) {
+    std::uint32_t h = 2166136261u;
+    for (const char c : text) {
+      h ^= static_cast<unsigned char>(c);
+      h *= 16777619u;
+    }
+    return h;
+  };
+  auto make_se3 = [](double x, double y, double z, double roll, double pitch,
+                     double yaw) {
+    gpu_apriltags::SE3 T;
+    T.R = gpu_apriltags::mat3_mul(Rz(yaw),
+                                  gpu_apriltags::mat3_mul(Ry(pitch), Rx(roll)));
+    T.t = {x, y, z};
+    return T;
+  };
+  auto sample_6dof = [&](bool rasterize, double x, double y, double z,
+                         double roll, double pitch, double yaw,
+                         std::optional<std::uint64_t> mask) -> NodeSample {
+    auto sim = MakeSim(rasterize);
+    auto& cam = sim.add<CameraNode>("front_left_camera");
+    sim.step(100ms);
+    const auto stamp_ns = static_cast<std::uint64_t>(sim.now().nanos());
+    const geometry::OdometrySample odom{stamp_ns, geometry::Pose2d{x, y, yaw},
+                                        geometry::Twist2d{0.0, 0.0, 0.0}};
+    const sim::ChassisPose chassis{stamp_ns, x,   y,   z,   roll, pitch, yaw,
+                                   0.0,      0.0, 0.0, 0.0, 0.0,  0.0};
+    sim::VisionVisibility vis{};
+    if (mask.has_value()) {
+      vis.mutate_sample_time_ns(stamp_ns);
+      vis.mutate_camera_count(1);
+      vis.mutate_tag_count(10);
+      vis.mutable_camera_id()->Mutate(0, fnv1a("front_left_camera"));
+      vis.mutable_visible_tag_mask()->Mutate(0, *mask);
+      sim.publish(sim::topics::kVision, vis);
+    }
+    sim.publish(sim::topics::kChassis, chassis);
+    sim.publish(sim::topics::kState, odom);
+    sim.step(10ms);
+    if (rasterize) {
+      for (int i = 0; i < 1000; ++i) {
+        if (mask.has_value()) sim.publish(sim::topics::kVision, vis);
+        sim.publish(sim::topics::kChassis, chassis);
+        sim.publish(sim::topics::kState, odom);
+        sim.step(1ms);
+        EXPECT_TRUE(cam.WaitForSimWorker(60s));
+        const auto obs =
+            sim.latest<geometry::PoseObservation>("/front_left_camera/state");
+        if (obs.has_value() && obs->sample_time_ns() == stamp_ns) break;
+      }
+    }
+    const auto obs =
+        sim.latest<geometry::PoseObservation>("/front_left_camera/state");
+    const auto st =
+        sim.latest<vision::VisionStatus>("/front_left_camera/status");
+    EXPECT_TRUE(obs.has_value());
+    EXPECT_TRUE(st.has_value());
+    return {obs.value_or(geometry::PoseObservation{}),
+            st.value_or(vision::VisionStatus{})};
+  };
+
+  auto cfg_sim = MakeSim(/*rasterize=*/true);
+  auto& cfg_cam = cfg_sim.add<CameraNode>("front_left_camera");
+  const auto pcfg = cfg_cam.pipeline_config();
+
+  struct Case {
+    const char* name;
+    double x, y, z, roll, pitch, yaw;
+    std::optional<std::uint64_t> mask;
+    std::uint32_t expected_tags;
+    bool check_3d;
+  };
+  const std::vector<Case> cases = {
+      {"pitch_only_3tags", 2.7, 4.0, 0.0, 0.0, 0.14, 0.0, std::nullopt, 3u,
+       true},
+      {"roll_only_3tags", 2.7, 4.0, 0.0, 0.12, 0.0, 0.0, std::nullopt, 3u,
+       true},
+      {"z_elevated_3tags", 2.7, 4.0, 0.18, 0.0, 0.0, 0.0, std::nullopt, 3u,
+       true},
+      {"combined_6dof_all_tags", 2.7, 4.0, 0.10, -0.07, 0.10, 0.04,
+       std::nullopt, 3u, true},
+      {"combined_6dof_occluded_tag2", 2.7, 4.0, 0.10, 0.06, 0.09, -0.03,
+       (1ULL << 0) | (1ULL << 2), 2u, true},
+      {"pitch_clips_top_tag2_leaves_1_and_3", 2.7, 4.0, 0.0, 0.0, 0.20, 0.0,
+       std::nullopt, 2u, true},
+      {"z_elevation_restores_tag2_under_pitch", 2.7, 4.0, 0.20, 0.0, 0.20, 0.0,
+       std::nullopt, 3u, true},
+      {"roll_clips_side_tag_under_pitch", 2.7, 4.0, 0.0, 0.28, 0.15, 0.0,
+       std::nullopt, 2u, true},
+  };
+
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    const auto T_true = make_se3(c.x, c.y, c.z, c.roll, c.pitch, c.yaw);
+    const auto ref = RunReferencePipeline(
+        pcfg, T_true, pcfg.extrinsics.ToRobotFromCamera(), c.mask);
+    ASSERT_TRUE(ref.pose.valid) << ref.error_message;
+    EXPECT_EQ(ref.pose.tag_count, c.expected_tags);
+    if (c.check_3d) {
+      // Multi-tag VisionPipeline recovers the true 3D position and attitude.
+      EXPECT_NEAR(ref.pose.pose_3d.x_m, c.x, 0.03);
+      EXPECT_NEAR(ref.pose.pose_3d.y_m, c.y, 0.03);
+      EXPECT_NEAR(ref.pose.pose_3d.z_m, c.z, 0.03);
+      const auto R_solved = ref.pose.pose_3d.ToSE3().R;
+      const double solved_pitch =
+          std::asin(std::clamp(-R_solved[6], -1.0, 1.0));
+      const double solved_roll = std::atan2(R_solved[7], R_solved[8]);
+      EXPECT_NEAR(solved_roll, c.roll, 0.02);
+      EXPECT_NEAR(solved_pitch, c.pitch, 0.02);
+    }
+
+    const auto direct = sample_6dof(/*rasterize=*/false, c.x, c.y, c.z, c.roll,
+                                    c.pitch, c.yaw, c.mask);
+    const auto raster = sample_6dof(/*rasterize=*/true, c.x, c.y, c.z, c.roll,
+                                    c.pitch, c.yaw, c.mask);
+    ASSERT_TRUE(direct.obs.valid());
+    ASSERT_TRUE(raster.obs.valid());
+    EXPECT_EQ(direct.obs.tag_count(), c.expected_tags);
+    EXPECT_EQ(raster.obs.tag_count(), c.expected_tags);
+
+    // Raster CameraNode matches VisionPipeline bit-for-bit.
+    EXPECT_DOUBLE_EQ(raster.obs.pose().x_m(), ref.pose.pose_2d.x_m);
+    EXPECT_DOUBLE_EQ(raster.obs.pose().y_m(), ref.pose.pose_2d.y_m);
+    EXPECT_DOUBLE_EQ(raster.obs.pose().yaw_rad(), ref.pose.pose_2d.yaw_rad);
+    EXPECT_DOUBLE_EQ(raster.obs.x_std_m(), ref.pose.x_std_m);
+    EXPECT_DOUBLE_EQ(raster.obs.y_std_m(), ref.pose.y_std_m);
+    EXPECT_DOUBLE_EQ(raster.obs.yaw_std_rad(), ref.pose.yaw_std_rad);
+
+    // Direct projection matches VisionPipeline within pixel-quantization tol.
+    EXPECT_NEAR(direct.obs.pose().x_m(), ref.pose.pose_2d.x_m, 0.03);
+    EXPECT_NEAR(direct.obs.pose().y_m(), ref.pose.pose_2d.y_m, 0.03);
+    EXPECT_NEAR(direct.obs.pose().yaw_rad(), ref.pose.pose_2d.yaw_rad, 0.02);
   }
 }
 

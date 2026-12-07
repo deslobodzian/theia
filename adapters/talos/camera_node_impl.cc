@@ -35,6 +35,7 @@
 #include "geometry/geometry_generated.h"
 #include "gpu_apriltags/camera_model.hpp"
 #include "gpu_apriltags/pose.hpp"
+#include "sim/sim_generated.h"
 #include "sim/topics.h"
 #include "talOS/node/node.h"
 #include "talOS/process/process.h"
@@ -63,8 +64,20 @@ struct CameraNode::Impl {
   };
   static_assert(std::is_trivially_copyable_v<Completed>);
 
+  struct SimPose6d {
+    std::uint64_t sample_time_ns{0};
+    double x_m{0.0};
+    double y_m{0.0};
+    double z_m{0.0};
+    double roll_rad{0.0};
+    double pitch_rad{0.0};
+    double yaw_rad{0.0};
+  };
+  static_assert(std::is_trivially_copyable_v<SimPose6d>);
+
   struct SimRequest {
-    geometry::OdometrySample truth{};
+    SimPose6d truth{};
+    std::optional<std::uint64_t> visible_tag_mask{};
     std::uint64_t epoch{0};
     std::uint64_t sequence{0};
     std::uint64_t post_seq{0};
@@ -92,6 +105,7 @@ struct CameraNode::Impl {
        SourceFactory source_factory,
        std::shared_ptr<vision::DetectorBackend> backend)
       : node_(node),
+        sim_camera_id_(Fnv1a32(node.name())),
         has_custom_source_factory_(static_cast<bool>(source_factory)),
         rasterize_(node.param<bool>("rasterize", false)),
         tag_size_(node.param<double>("tag_size_m", 0.1651)),
@@ -107,6 +121,10 @@ struct CameraNode::Impl {
     if (simulated_) {
       truth_.emplace(node.subscribe<geometry::OdometrySample>(
           sim::topics::kState, {.optional = true}));
+      chassis_truth_.emplace(node.subscribe<sim::ChassisPose>(
+          sim::topics::kChassis, {.optional = true}));
+      vision_visibility_.emplace(node.subscribe<sim::VisionVisibility>(
+          sim::topics::kVision, {.optional = true}));
     }
 
     if (has_custom_source_factory_) {
@@ -384,16 +402,23 @@ struct CameraNode::Impl {
     const auto now_ns = static_cast<std::uint64_t>(now.nanos());
     std::optional<Completed> completed;
     if (truth_.has_value()) {
-      if (truth_->fresh()) {
+      const bool chassis_fresh = chassis_truth_.has_value() &&
+                                 chassis_truth_->fresh() &&
+                                 IsFiniteChassis(chassis_truth_->value());
+      const bool odom_fresh = truth_->fresh();
+      if (chassis_fresh || odom_fresh) {
         truth_outage_ = false;
         DrainSimPending(now_ns);
         if (rasterize_) CollectSimResults(now_ns);
-        const auto& truth = truth_->value();
-        if (SimCaptureDue(truth.sample_time_ns())) {
+        const SimPose6d pose = chassis_fresh
+                                   ? MakeSimPose6d(chassis_truth_->value())
+                                   : MakeSimPose2d(truth_->value());
+        if (SimCaptureDue(pose.sample_time_ns)) {
+          const auto visible_tag_mask = ResolveVisibleTagMask();
           if (rasterize_) {
-            PostSimRequest(truth);
+            PostSimRequest(pose, visible_tag_mask);
           } else {
-            AdmitSimCapture(SimulateDirect(truth), now_ns);
+            AdmitSimCapture(SimulateDirect(pose, visible_tag_mask), now_ns);
           }
           ++captured_;
         }
@@ -402,8 +427,14 @@ struct CameraNode::Impl {
         processed_ -= sim_pending_count_;
         dropped_ += sim_pending_count_;
         sim_pending_count_ = 0;
-        completed = Completed{
-            truth_->has_value() ? truth_->value().sample_time_ns() : 0};
+        const std::uint64_t last_stamp =
+            chassis_truth_.has_value() && chassis_truth_->has_value() &&
+                    (!truth_->has_value() ||
+                     chassis_truth_->value().sample_time_ns() >=
+                         truth_->value().sample_time_ns())
+                ? chassis_truth_->value().sample_time_ns()
+                : (truth_->has_value() ? truth_->value().sample_time_ns() : 0);
+        completed = Completed{last_stamp};
         if (!truth_outage_) {
           ++sim_epoch_;
           ++sim_truth_outage_count_;
@@ -627,6 +658,75 @@ struct CameraNode::Impl {
     next_sim_capture_frame_ = frame + 1;
     last_sim_capture_ns_ = stamp;
     return true;
+  }
+
+  static constexpr std::uint32_t Fnv1a32(std::string_view text) noexcept {
+    std::uint32_t h = 2166136261u;
+    for (const char c : text) {
+      h ^= static_cast<unsigned char>(c);
+      h *= 16777619u;
+    }
+    return h;
+  }
+
+  static bool IsFiniteChassis(const sim::ChassisPose& pose) noexcept {
+    return std::isfinite(pose.x_m()) && std::isfinite(pose.y_m()) &&
+           std::isfinite(pose.z_m()) && std::isfinite(pose.roll_rad()) &&
+           std::isfinite(pose.pitch_rad()) && std::isfinite(pose.yaw_rad());
+  }
+
+  static SimPose6d MakeSimPose6d(const sim::ChassisPose& pose) noexcept {
+    return SimPose6d{
+        pose.sample_time_ns(), pose.x_m(),       pose.y_m(),     pose.z_m(),
+        pose.roll_rad(),       pose.pitch_rad(), pose.yaw_rad(),
+    };
+  }
+
+  static SimPose6d MakeSimPose2d(
+      const geometry::OdometrySample& truth) noexcept {
+    const auto& pose = truth.pose();
+    return SimPose6d{
+        truth.sample_time_ns(), pose.x_m(), pose.y_m(), 0.0, 0.0, 0.0,
+        pose.yaw_rad(),
+    };
+  }
+
+  static gpu_apriltags::SE3 MakeFieldRobotPose6d(
+      const SimPose6d& pose) noexcept {
+    gpu_apriltags::SE3 T;
+    T.R = gpu_apriltags::mat3_mul(
+        RotationZ(pose.yaw_rad),
+        gpu_apriltags::mat3_mul(RotationY(pose.pitch_rad),
+                                RotationX(pose.roll_rad)));
+    T.t = {pose.x_m, pose.y_m, pose.z_m};
+    return T;
+  }
+
+  static bool TagVisibleInMask(
+      std::int32_t tag_id,
+      std::optional<std::uint64_t> visible_tag_mask) noexcept {
+    if (!visible_tag_mask.has_value()) return true;
+    if (tag_id < 1 || tag_id > 64) return false;
+    return ((*visible_tag_mask >> static_cast<unsigned>(tag_id - 1)) & 1ULL) !=
+           0ULL;
+  }
+
+  std::optional<std::uint64_t> ResolveVisibleTagMask() const noexcept {
+    if (!vision_visibility_.has_value() || !vision_visibility_->fresh()) {
+      return std::nullopt;
+    }
+    const auto& vis = vision_visibility_->value();
+    const auto* ids = vis.camera_id();
+    const auto* masks = vis.visible_tag_mask();
+    if (ids == nullptr || masks == nullptr) return std::nullopt;
+    const std::uint32_t count = std::min<std::uint32_t>(
+        vis.camera_count(), static_cast<std::uint32_t>(ids->size()));
+    for (std::uint32_t i = 0; i < count; ++i) {
+      if (ids->Get(i) == sim_camera_id_) {
+        return masks->Get(i);
+      }
+    }
+    return std::nullopt;
   }
 
   static gpu_apriltags::Mat3 RotationX(double a) noexcept {
@@ -861,14 +961,13 @@ struct CameraNode::Impl {
   // Zero-allocation direct-projection simulator + FP64 Huber SE(3) LM solver.
   // Runs inline inside update() when rasterize = false; deterministic and
   // allocation-free once direct_obs_ is reserved at construction.
-  Completed SimulateDirect(const geometry::OdometrySample& truth) {
-    Completed out{truth.sample_time_ns()};
+  Completed SimulateDirect(const SimPose6d& truth,
+                           std::optional<std::uint64_t> visible_tag_mask) {
+    Completed out{truth.sample_time_ns};
     out.success = true;
     out.timestamp_kind = vision::TimestampKind::kExposure;
 
-    const auto& pose = truth.pose();
-    const auto T_field_robot_true =
-        vision::MakeFieldRobotPose(pose.x_m(), pose.y_m(), pose.yaw_rad());
+    const auto T_field_robot_true = MakeFieldRobotPose6d(truth);
     const auto T_field_cam_true = T_field_robot_true.compose(T_robot_cam_sim_);
     const auto T_cam_field_true = T_field_cam_true.inverse();
 
@@ -881,6 +980,7 @@ struct CameraNode::Impl {
     std::uint32_t range_rejected = 0;
 
     for (const auto& tag : layout_.tags) {
+      if (!TagVisibleInMask(tag.id, visible_tag_mask)) continue;
       const auto T_cam_at = T_cam_field_true.compose(tag.T_field_tag_at);
       const double z = T_cam_at.t[2];
       const double range = gpu_apriltags::vec3_norm(T_cam_at.t);
@@ -1148,7 +1248,7 @@ struct CameraNode::Impl {
     }
 
     out.observation = geometry::PoseObservation{
-        truth.sample_time_ns(),
+        truth.sample_time_ns,
         geometry::Pose2d{x, y, yaw},
         x_std,
         y_std,
@@ -1226,11 +1326,10 @@ struct CameraNode::Impl {
   }
 
   // Worker-only raster simulation.
-  Completed SimulateRaster(const geometry::OdometrySample& truth,
+  Completed SimulateRaster(const SimPose6d& truth,
+                           std::optional<std::uint64_t> visible_tag_mask,
                            std::uint64_t sequence) {
-    const auto& pose = truth.pose();
-    const auto T_field_robot_true =
-        vision::MakeFieldRobotPose(pose.x_m(), pose.y_m(), pose.yaw_rad());
+    const auto T_field_robot_true = MakeFieldRobotPose6d(truth);
     // Shift T_field_robot so T_sim_robot * extrinsics_.ToRobotFromCamera()
     // equals T_field_robot_true * T_robot_cam_sim_.
     const auto T_sim_robot = T_field_robot_true.compose(T_robot_cam_sim_)
@@ -1244,6 +1343,7 @@ struct CameraNode::Impl {
     opts.min_facing_cos = facing_min_;
     // Allow grazing tags to render and let the detector/pipeline filter them.
     opts.min_tag_edge_px = 4.0;
+    opts.visible_tag_mask = visible_tag_mask;
 
     vision::RenderFieldTagsGray8(layout_, camera_model_, extrinsics_,
                                  T_sim_robot, pixels_, opts);
@@ -1260,7 +1360,7 @@ struct CameraNode::Impl {
     meta.camera_id = static_cast<std::uint32_t>(camera_id_);
     meta.session_id = 1;
     meta.sequence_number = sequence;
-    meta.capture_time_ns = static_cast<std::int64_t>(truth.sample_time_ns());
+    meta.capture_time_ns = static_cast<std::int64_t>(truth.sample_time_ns);
     meta.raw_timestamp_ns = meta.capture_time_ns;
     meta.width = static_cast<std::uint32_t>(camera_model_.width);
     meta.height = static_cast<std::uint32_t>(camera_model_.height);
@@ -1291,10 +1391,11 @@ struct CameraNode::Impl {
     ++sim_pending_count_;
   }
 
-  void PostSimRequest(const geometry::OdometrySample& truth) {
+  void PostSimRequest(const SimPose6d& truth,
+                      std::optional<std::uint64_t> visible_tag_mask) {
     const auto post_seq = sim_next_post_seq_++;
-    sim_request_slots_[sim_write_slot_] =
-        SimRequest{truth, sim_epoch_, captured_ + 1, post_seq};
+    sim_request_slots_[sim_write_slot_] = SimRequest{
+        truth, visible_tag_mask, sim_epoch_, captured_ + 1, post_seq};
     const auto next = static_cast<std::uint8_t>(
         (sim_write_slot_ << kSimSlotShift) | kSimReadyBit);
     const auto prev = sim_ready_.exchange(next, std::memory_order_seq_cst);
@@ -1369,9 +1470,10 @@ struct CameraNode::Impl {
       const SimRequest request = sim_request_slots_[sim_read_slot_];
       Completed result;
       try {
-        result = SimulateRaster(request.truth, request.sequence);
+        result = SimulateRaster(request.truth, request.visible_tag_mask,
+                                request.sequence);
       } catch (const std::exception&) {
-        result = Completed{request.truth.sample_time_ns()};
+        result = Completed{request.truth.sample_time_ns};
       }
       {
         std::lock_guard lock(mutex_);
@@ -1725,6 +1827,7 @@ struct CameraNode::Impl {
   }
 
   talos::Node& node_;
+  std::uint32_t sim_camera_id_{0};
   bool has_custom_source_factory_{false};
   bool simulated_{false};
   bool rasterize_{false};
@@ -1732,6 +1835,8 @@ struct CameraNode::Impl {
   int camera_id_{0};
   std::string device_;
   std::optional<talos::Subscription<geometry::OdometrySample>> truth_;
+  std::optional<talos::Subscription<sim::ChassisPose>> chassis_truth_;
+  std::optional<talos::Subscription<sim::VisionVisibility>> vision_visibility_;
   bool truth_outage_{false};
   std::optional<std::uint64_t> first_sim_capture_ns_;
   std::uint64_t last_sim_capture_ns_{0};
