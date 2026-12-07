@@ -1049,6 +1049,7 @@ struct CameraNode::Impl {
     const double inv_tilt_var =
         1.0 / (floor_tilt_std_rad_ * floor_tilt_std_rad_);
 
+    const bool apply_floor_prior = (direct_obs_.size() == 1);
     auto evaluate_cost = [&](const gpu_apriltags::SE3& cand,
                              double* reproj_rms_out) -> double {
       const auto T_cam_field = T_cam_robot.compose(cand.inverse());
@@ -1075,11 +1076,13 @@ struct CameraNode::Impl {
           }
         }
       }
-      const double rz = cand.t[2];
-      const double rtx = cand.R[2];
-      const double rty = cand.R[5];
-      cost +=
-          0.5 * (rz * rz * inv_z_var + (rtx * rtx + rty * rty) * inv_tilt_var);
+      if (apply_floor_prior) {
+        const double rz = cand.t[2];
+        const double rtx = cand.R[2];
+        const double rty = cand.R[5];
+        cost += 0.5 *
+                (rz * rz * inv_z_var + (rtx * rtx + rty * rty) * inv_tilt_var);
+      }
       if (reproj_rms_out) {
         *reproj_rms_out =
             corner_count > 0 ? std::sqrt(sum_sq_px / corner_count) : 1e9;
@@ -1153,21 +1156,24 @@ struct CameraNode::Impl {
       }
       if (!proj_ok) return out;
 
-      // Floor prior: z ~ 0, R[:,2] ~ [0, 0, 1]
-      H[2 * 6 + 2] += inv_z_var;
-      g[2] += inv_z_var * T.t[2];
+      // Floor prior (single-tag only, matching VisionPipeline::ProcessFrame):
+      // z ~ 0, R[:,2] ~ [0, 0, 1].
+      if (apply_floor_prior) {
+        H[2 * 6 + 2] += inv_z_var;
+        g[2] += inv_z_var * T.t[2];
 
-      const double uz0 = T.R[2];
-      const double uz1 = T.R[5];
-      const double uz2 = T.R[8];
-      const std::array<double, 6> jtx = {0.0, 0.0, 0.0, 0.0, uz2, -uz1};
-      const std::array<double, 6> jty = {0.0, 0.0, 0.0, -uz2, 0.0, uz0};
-      for (int a = 3; a < 6; ++a) {
-        g[a] += inv_tilt_var * (jtx[a] * uz0 + jty[a] * uz1);
-        for (int b = a; b < 6; ++b) {
-          const double v = inv_tilt_var * (jtx[a] * jtx[b] + jty[a] * jty[b]);
-          H[a * 6 + b] += v;
-          if (a != b) H[b * 6 + a] += v;
+        const double uz0 = T.R[2];
+        const double uz1 = T.R[5];
+        const double uz2 = T.R[8];
+        const std::array<double, 6> jtx = {0.0, 0.0, 0.0, 0.0, uz2, -uz1};
+        const std::array<double, 6> jty = {0.0, 0.0, 0.0, -uz2, 0.0, uz0};
+        for (int a = 3; a < 6; ++a) {
+          g[a] += inv_tilt_var * (jtx[a] * uz0 + jty[a] * uz1);
+          for (int b = a; b < 6; ++b) {
+            const double v = inv_tilt_var * (jtx[a] * jtx[b] + jty[a] * jty[b]);
+            H[a * 6 + b] += v;
+            if (a != b) H[b * 6 + a] += v;
+          }
         }
       }
       H_final = H;
@@ -1215,12 +1221,23 @@ struct CameraNode::Impl {
 
     const double x = T.t[0];
     const double y = T.t[1];
+    const double z = T.t[2];
     const double yaw = std::atan2(T.R[3], T.R[0]);
+    const double cos_tilt = std::clamp(T.R[8], -1.0, 1.0);
+    const double tilt_rad = std::acos(cos_tilt);
     const bool out_of_bounds =
         layout_.length_m > 0.0 && layout_.width_m > 0.0 &&
         (x < 0.0 || y < 0.0 || x > layout_.length_m || y > layout_.width_m);
-    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(yaw) ||
-        out_of_bounds) {
+    const bool failed_sanity_gates =
+        pipeline_cfg_.enable_pose_sanity_gates &&
+        ((pipeline_cfg_.max_robot_z_m > 0.0 &&
+          std::abs(z - pipeline_cfg_.floor_z_m) >
+              pipeline_cfg_.max_robot_z_m) ||
+         (pipeline_cfg_.max_robot_tilt_rad > 0.0 &&
+          tilt_rad > pipeline_cfg_.max_robot_tilt_rad));
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+        !std::isfinite(yaw) || !std::isfinite(tilt_rad) || out_of_bounds ||
+        failed_sanity_gates) {
       return out;
     }
 

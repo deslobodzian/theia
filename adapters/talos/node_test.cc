@@ -2416,7 +2416,120 @@ TEST(TalosCameraNodeTest, SixDofChassisPoseTiltsViewAndFallsBackWhenStale) {
     EXPECT_EQ(st_fallback.visible_tag_count(), 3u);
     EXPECT_NEAR(obs_fallback.pose().x_m(), 2.7, 0.04);
     EXPECT_NEAR(obs_fallback.pose().y_m(), 4.0, 0.04);
+
+    // 5. Non-finite /sim/state/chassis (NaN pitch) while /sim/state is fresh:
+    //    IsFiniteChassis rejects the poisoned 6-DoF sample and falls back to 2D
+    //    /sim/state without invalidating localization.
+    const auto [obs_nan, st_nan] = step_pose(MakeChassisPose(
+        0, 2.7, 4.0, 0.0, 0.0, std::numeric_limits<double>::quiet_NaN(), 0.0));
+    ASSERT_TRUE(obs_nan.valid());
+    EXPECT_EQ(obs_nan.tag_count(), 3u);
+    EXPECT_NEAR(obs_nan.pose().x_m(), 2.7, 0.04);
+    EXPECT_NEAR(obs_nan.pose().y_m(), 4.0, 0.04);
   }
+}
+
+TEST(TalosCameraNodeTest,
+     VisionVisibilityMaskHandlesBoundaryTagIds0And64And65) {
+  // REQ-DEV-54: Tag ID 64 maps to bit 63 (1ULL << 63); IDs 0 and 65 are
+  // excluded whenever a visibility mask is active (both Direct and Raster).
+  const auto dir = MakeTempDir("boundary_tags");
+  const auto layout_path = dir / "boundary_tags.json";
+  {
+    std::ofstream out(layout_path);
+    ASSERT_TRUE(out.is_open());
+    out << R"({
+      "field": {"length": 16.541, "width": 8.069},
+      "tags": [
+        {"ID": 0, "pose": {"translation": {"x": 6.0, "y": 3.2, "z": 1.0}, "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}},
+        {"ID": 64, "pose": {"translation": {"x": 6.0, "y": 4.0, "z": 1.0}, "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}},
+        {"ID": 65, "pose": {"translation": {"x": 6.0, "y": 4.8, "z": 1.0}, "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}}
+      ]
+    })";
+  }
+
+  for (bool rasterize : {false, true}) {
+    SCOPED_TRACE(rasterize ? "rasterize=true" : "rasterize=false");
+    std::ostringstream node_ov;
+    node_ov << "field_layout_path = " << std::quoted(layout_path.string())
+            << '\n';
+    auto sim = MakeSim(rasterize, "pitch_rad = 0.0\n",
+                       "period_us = 10000\n" + node_ov.str());
+    auto& cam = sim.add<CameraNode>("front_left_camera");
+
+    auto run_mask = [&](std::uint64_t mask) {
+      sim.step(20ms);
+      const auto stamp_ns = static_cast<std::uint64_t>(sim.now().nanos());
+      const geometry::OdometrySample truth{
+          stamp_ns, {2.7, 4.0, 0.0}, geometry::Twist2d{0.0, 0.0, 0.0}};
+      const auto vis =
+          MakeVisionVisibility(stamp_ns, {{"front_left_camera", mask}}, 3u);
+      sim.publish(sim::topics::kVision, vis);
+      sim.publish(sim::topics::kState, truth);
+      sim.step(10ms);
+      if (rasterize) {
+        for (int i = 0; i < 100 && !Observed(sim, stamp_ns); ++i) {
+          sim.publish(sim::topics::kVision, vis);
+          sim.publish(sim::topics::kState, truth);
+          sim.step(1ms);
+          EXPECT_TRUE(cam.WaitForSimWorker(60s));
+        }
+        EXPECT_TRUE(Observed(sim, stamp_ns));
+      }
+      return sim.latest<geometry::PoseObservation>("/front_left_camera/state")
+          .value_or(geometry::PoseObservation{});
+    };
+
+    // Only bit 63 set -> tag 64 visible, IDs 0 and 65 excluded.
+    const auto obs_64 = run_mask(1ULL << 63);
+    EXPECT_TRUE(obs_64.valid());
+    EXPECT_EQ(obs_64.tag_count(), 1u);
+
+    // All bits except bit 63 set -> none of {0, 64, 65} are visible.
+    const auto obs_none = run_mask(~(1ULL << 63));
+    EXPECT_FALSE(obs_none.valid());
+    EXPECT_EQ(obs_none.tag_count(), 0u);
+  }
+}
+
+TEST(TalosCameraNodeTest, RasterSimUpdateDoesNotAllocate) {
+  // REQ-RT-06, REQ-DEV-54: rasterize=true update() stays allocation-free on
+  // the real-time tick thread when /sim/state/chassis and /sim/state/vision
+  // are active.
+  if (const auto why = talos::testing::AllocationProbe::Unsupported();
+      !why.empty()) {
+    GTEST_SKIP() << why;
+  }
+  auto sim = MakeSim(/*rasterize=*/true, "fps = 60\n", "period_us = 10000\n");
+  auto& cam = sim.add<CameraNode>("front_left_camera");
+  for (int i = 0; i < 5; ++i) {
+    const auto now_ns = static_cast<std::uint64_t>(sim.now().nanos());
+    sim.publish(sim::topics::kChassis,
+                MakeChassisPose(now_ns, 2.7, 4.0, 0.05, 0.02, 0.03, 0.0));
+    sim.publish(sim::topics::kVision,
+                MakeVisionVisibility(now_ns, {{"front_left_camera", 0x7ULL}}));
+    sim.publish(sim::topics::kState, Truth(sim, {2.7, 4.0, 0.0}));
+    sim.step(10ms);
+    EXPECT_TRUE(cam.WaitForSimWorker(60s));
+  }
+  talos::testing::AllocationProbe probe;
+  std::uint64_t allocations = 0;
+  for (int i = 0; i < 4; ++i) {
+    const auto now_ns = static_cast<std::uint64_t>(sim.now().nanos());
+    const auto chassis =
+        MakeChassisPose(now_ns, 2.7, 4.0, 0.05, 0.02, 0.03, 0.0);
+    const auto vis =
+        MakeVisionVisibility(now_ns, {{"front_left_camera", 0x7ULL}});
+    const auto truth = Truth(sim, {2.7, 4.0, 0.0});
+    probe.start();
+    sim.publish(sim::topics::kChassis, chassis);
+    sim.publish(sim::topics::kVision, vis);
+    sim.publish(sim::topics::kState, truth);
+    sim.step(10ms);
+    allocations += probe.stop();
+    EXPECT_TRUE(cam.WaitForSimWorker(60s));
+  }
+  EXPECT_EQ(allocations, 0u) << probe.sites();
 }
 
 }  // namespace

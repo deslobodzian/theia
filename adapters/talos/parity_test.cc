@@ -522,6 +522,8 @@ TEST(VisionConsistencyTest,
        std::nullopt, 3u, true},
       {"roll_clips_side_tag_under_pitch", 2.7, 4.0, 0.0, 0.28, 0.15, 0.0,
        std::nullopt, 2u, true},
+      {"single_tag_occluded_to_tag2", 2.7, 4.0, 0.05, 0.02, 0.03, 0.0,
+       (1ULL << 1), 1u, false},
   };
 
   for (const auto& c : cases) {
@@ -565,6 +567,23 @@ TEST(VisionConsistencyTest,
     EXPECT_NEAR(direct.obs.pose().x_m(), ref.pose.pose_2d.x_m, 0.03);
     EXPECT_NEAR(direct.obs.pose().y_m(), ref.pose.pose_2d.y_m, 0.03);
     EXPECT_NEAR(direct.obs.pose().yaw_rad(), ref.pose.pose_2d.yaw_rad, 0.02);
+  }
+
+  // Parity on enable_pose_sanity_gates: airborne z (> 0.35 m) and excessive
+  // roll (> 0.35 rad) are rejected identically by Direct and Raster.
+  for (const auto& bad : std::vector<Case>{
+           {"airborne_z_rejected", 2.7, 4.0, 0.40, 0.0, 0.0, 0.0, std::nullopt,
+            0u, false},
+           {"excessive_roll_rejected", 2.7, 4.0, 0.0, 0.40, 0.0, 0.0,
+            std::nullopt, 0u, false},
+       }) {
+    SCOPED_TRACE(bad.name);
+    const auto direct = sample_6dof(/*rasterize=*/false, bad.x, bad.y, bad.z,
+                                    bad.roll, bad.pitch, bad.yaw, bad.mask);
+    const auto raster = sample_6dof(/*rasterize=*/true, bad.x, bad.y, bad.z,
+                                    bad.roll, bad.pitch, bad.yaw, bad.mask);
+    EXPECT_FALSE(direct.obs.valid());
+    EXPECT_FALSE(raster.obs.valid());
   }
 }
 
