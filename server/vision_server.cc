@@ -3878,7 +3878,7 @@ bool VisionServer::ApplyImportedConfigLocked(const VisionConfig& imported,
       const auto& spec = src.pipeline_stages[i];
       if (!spec.enabled) continue;
       std::string stage_err;
-      if (!CreatePipelineStage(spec, &stage_err)) {
+      if (!ValidatePipelineStageSpec(spec, &stage_err)) {
         if (error) {
           *error = "camera '" + cam->stable_key + "' pipeline_stages[" +
                    std::to_string(i) + "]: " +
@@ -3963,15 +3963,23 @@ bool VisionServer::ApplyImportedConfigLocked(const VisionConfig& imported,
     }
 
     bool was_enabled = false;
+    bool stages_changed = false;
+    {
+      std::lock_guard lk(cam->mu);
+      stages_changed = !cam->pipeline_stages_valid ||
+                       (src.pipeline_stages != cam->config.pipeline_stages);
+    }
     if (cam->runner) {
       if (auto pipe = cam->runner->pipeline()) {
-        std::string stage_err;
-        if (!pipe->ConfigureStagesFromSpecs(src.pipeline_stages, &stage_err)) {
-          if (error) {
-            *error = "camera '" + cam->stable_key + "': " +
-                     (stage_err.empty() ? "invalid pipeline_stages" : stage_err);
+        if (stages_changed) {
+          std::string stage_err;
+          if (!pipe->ConfigureStagesFromSpecs(src.pipeline_stages, &stage_err)) {
+            if (error) {
+              *error = "camera '" + cam->stable_key + "': " +
+                       (stage_err.empty() ? "invalid pipeline_stages" : stage_err);
+            }
+            return false;
           }
-          return false;
         }
         pipe->UpdateDetectorSettings(src.detector);
         pipe->UpdateExtrinsics(next_ext);

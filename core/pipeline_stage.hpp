@@ -45,7 +45,10 @@ class PipelineStage {
 
 void RegisterStageFactory(std::string kind, StageFactory factory);
 bool IsRegisteredPipelineStageKind(std::string_view kind);
+bool ValidatePipelineStageSpec(const PipelineStageSpec& spec,
+                               std::string* error = nullptr);
 std::shared_ptr<PipelineStage> CreatePipelineStage(
     const PipelineStageSpec& spec, std::string* error = nullptr);
+uint64_t AprilTagBackendBuildCountForTesting() noexcept;
 
 }  // namespace vision

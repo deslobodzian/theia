@@ -94,6 +94,27 @@ bool IsRegisteredPipelineStageKind(std::string_view kind) {
   return reg.factories.find(kind) != reg.factories.end();
 }
 
+bool ValidatePipelineStageSpec(const PipelineStageSpec& spec,
+                               std::string* error) {
+  if (spec.kind.empty()) {
+    if (error) *error = "pipeline stage kind must not be empty";
+    return false;
+  }
+  if (spec.kind == "apriltag") {
+    if (!IsRegisteredPipelineStageKind(spec.kind)) {
+      if (error) *error = "unknown pipeline stage kind: " + spec.kind;
+      return false;
+    }
+    return AprilTagStage::ValidateConfig(
+        spec.config.is_null() ? nlohmann::json::object() : spec.config, error);
+  }
+  return CreatePipelineStage(spec, error) != nullptr;
+}
+
+uint64_t AprilTagBackendBuildCountForTesting() noexcept {
+  return AprilTagStage::BackendBuildCountForTesting();
+}
+
 std::shared_ptr<PipelineStage> CreatePipelineStage(const PipelineStageSpec& spec,
                                                    std::string* error) {
   if (spec.kind.empty()) {
@@ -448,23 +469,25 @@ bool VisionPipeline::ConfigureStagesFromSpecs(
     custom_backend = injected_backend_;
   }
 
-  std::vector<std::shared_ptr<PipelineStage>> next_stages;
-  next_stages.reserve(specs.size());
-  std::string next_backend_name = "none";
-  bool passed_custom = false;
+  // Pass 1: validate every spec and build lightweight/custom stages before
+  // constructing any heavy AprilTag detector backend so refused configurations
+  // never construct and discard a detector.
+  std::vector<std::shared_ptr<PipelineStage>> built(specs.size());
+  std::vector<size_t> apriltag_indices;
+  apriltag_indices.reserve(specs.size());
 
-  for (const auto& spec : specs) {
+  for (size_t i = 0; i < specs.size(); ++i) {
+    const auto& spec = specs[i];
     if (spec.kind.empty()) {
       if (error) *error = "pipeline stage kind must not be empty";
       return false;
     }
     if (!spec.enabled) continue;
 
-    std::shared_ptr<PipelineStage> stage;
     auto fit = local_factories.find(spec.kind);
     if (fit != local_factories.end() && fit->second) {
       try {
-        stage = fit->second(spec);
+        built[i] = fit->second(spec);
       } catch (const std::exception& e) {
         if (error) *error = e.what();
         return false;
@@ -472,29 +495,48 @@ bool VisionPipeline::ConfigureStagesFromSpecs(
         if (error) *error = "unknown error creating stage: " + spec.kind;
         return false;
       }
-      if (!stage) {
+      if (!built[i]) {
         if (error) *error = "stage factory returned null for kind: " + spec.kind;
         return false;
       }
     } else if (spec.kind == "apriltag") {
-      try {
-        stage = std::make_shared<AprilTagStage>(
-            spec.id.empty() ? "apriltag" : spec.id,
-            passed_custom ? nullptr : custom_backend, det, cam_model,
-            thread_hook);
-        passed_custom = true;
-        if (spec.config.is_object() && !spec.config.empty()) {
-          stage->Configure(spec.config);
-        }
-      } catch (const std::exception& e) {
-        if (error) *error = e.what();
+      if (!AprilTagStage::ValidateConfig(
+              spec.config.is_null() ? nlohmann::json::object() : spec.config,
+              error)) {
         return false;
       }
+      apriltag_indices.push_back(i);
     } else {
-      stage = CreatePipelineStage(spec, error);
-      if (!stage) return false;
+      built[i] = CreatePipelineStage(spec, error);
+      if (!built[i]) return false;
     }
+  }
 
+  // Pass 2: construct AprilTag stages now that all specs are validated.
+  bool passed_custom = false;
+  for (size_t idx : apriltag_indices) {
+    const auto& spec = specs[idx];
+    try {
+      auto stage = std::make_shared<AprilTagStage>(
+          spec.id.empty() ? "apriltag" : spec.id,
+          passed_custom ? nullptr : custom_backend, det, cam_model,
+          thread_hook);
+      passed_custom = true;
+      if (spec.config.is_object() && !spec.config.empty()) {
+        stage->Configure(spec.config);
+      }
+      built[idx] = std::move(stage);
+    } catch (const std::exception& e) {
+      if (error) *error = e.what();
+      return false;
+    }
+  }
+
+  std::vector<std::shared_ptr<PipelineStage>> next_stages;
+  next_stages.reserve(specs.size());
+  std::string next_backend_name = "none";
+  for (auto& stage : built) {
+    if (!stage) continue;
     if (next_backend_name == "none") {
       if (auto at = std::dynamic_pointer_cast<AprilTagStage>(stage)) {
         next_backend_name = at->ActiveBackendName();

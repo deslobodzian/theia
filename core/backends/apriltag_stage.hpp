@@ -37,6 +37,9 @@ class AprilTagStage final : public PipelineStage {
   bool custom_backend_injected() const;
 
   static std::string PredictBackendName(const DetectorSettings& settings);
+  static bool ValidateConfig(const nlohmann::json& config,
+                             std::string* error = nullptr);
+  static uint64_t BackendBuildCountForTesting() noexcept;
 
  private:
   void RebuildBackendLocked(const DetectorSettings& settings,

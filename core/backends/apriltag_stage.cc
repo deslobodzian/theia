@@ -13,6 +13,8 @@
 namespace vision {
 namespace {
 
+std::atomic<uint64_t> g_apriltag_backend_builds{0};
+
 bool WantsGpuBackend(const std::string& requested) {
   return requested == "auto" || requested == "metal" || requested == "dense" ||
          requested == "sparse" || requested == "esm";
@@ -70,17 +72,42 @@ AprilTagStage::AprilTagStage(
                            : (backend_ ? backend_->name() : "none");
 }
 
-void AprilTagStage::Configure(const nlohmann::json& config) {
+bool AprilTagStage::ValidateConfig(const nlohmann::json& config,
+                                   std::string* error) {
   if (!config.is_object()) {
-    throw std::invalid_argument("AprilTagStage config must be a JSON object");
+    if (error) *error = "AprilTagStage config must be a JSON object";
+    return false;
   }
-  nlohmann::json patch = config;
-  if (config.contains("detector") && config["detector"].is_object()) {
-    patch = config["detector"];
+  const nlohmann::json& patch =
+      (config.contains("detector") && config["detector"].is_object())
+          ? config["detector"]
+          : config;
+  try {
+    DetectorSettings test_settings;
+    test_settings.ApplyJsonPatch(patch);
+    return true;
+  } catch (const std::exception& e) {
+    if (error) *error = e.what();
+    return false;
+  } catch (...) {
+    if (error) *error = "invalid AprilTagStage config";
+    return false;
   }
-  // Validate patch immediately so invalid values fail closed on Configure().
-  DetectorSettings test_settings;
-  test_settings.ApplyJsonPatch(patch);
+}
+
+uint64_t AprilTagStage::BackendBuildCountForTesting() noexcept {
+  return g_apriltag_backend_builds.load(std::memory_order_relaxed);
+}
+
+void AprilTagStage::Configure(const nlohmann::json& config) {
+  std::string err;
+  if (!ValidateConfig(config, &err)) {
+    throw std::invalid_argument(err);
+  }
+  nlohmann::json patch =
+      (config.contains("detector") && config["detector"].is_object())
+          ? config["detector"]
+          : config;
   std::lock_guard lock(config_mu_);
   stage_patch_ = std::move(patch);
   last_error_.clear();
@@ -105,6 +132,7 @@ void AprilTagStage::RebuildBackendLocked(
     const gpu_apriltags::CameraModel& camera_model,
     const ThreadInitHook& on_thread_start) {
   if (custom_backend_injected_.load(std::memory_order_acquire)) return;
+  g_apriltag_backend_builds.fetch_add(1, std::memory_order_relaxed);
   gpu_fallback_active_ = false;
   const std::string& requested = settings.backend;
   const bool wants_gpu = WantsGpuBackend(requested);

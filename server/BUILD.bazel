@@ -100,6 +100,7 @@ cc_test(
         ":stream_utils",
         ":vision_server_lib",
         "//adapters/networktables:nt4_wire",
+        "//core:pipeline_stage",
         "@googletest//:gtest_main",
         "@nlohmann_json//:json",
     ],

@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "adapters/networktables/nt4_wire.hpp"
+#include "core/pipeline_stage.hpp"
 #include "server/fusion_engine.hpp"
 #include "server/jpeg_encoder.hpp"
 #include "server/stream_utils.hpp"
@@ -5542,6 +5543,143 @@ TEST(VisionServerTest,
   }
 
   std::filesystem::remove_all(tmp_root);
+}
+
+TEST(VisionServerTest,
+     ConfigImportAndPatchValidateStagesWithoutExtraDetectorBuilds) {
+  const auto tmp_dir = std::filesystem::temp_directory_path() /
+                       "vision_server_stage_build_count_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = true;
+  cfg.demo_camera_count = 2;
+  cfg.width = 640;
+  cfg.height = 360;
+  cfg.fps = 15.0;
+  cfg.nt4_config.enabled = false;
+  cfg.config_path = tmp_dir / "vision_config.json";
+  cfg.record_dir = tmp_dir / "rec";
+  cfg.load_persisted_config = false;
+
+  VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+
+  auto exp_r = DoHttp(port, "GET", "/api/config/export");
+  ASSERT_EQ(exp_r.status, 200);
+  const auto base_export = nlohmann::json::parse(exp_r.body);
+  ASSERT_TRUE(base_export["cameras"].contains("usb-macmini-port1"));
+  ASSERT_TRUE(base_export["cameras"].contains("usb-macmini-port2"));
+
+  // 1. Refused import (unknown stage kind on cam 0 after valid apriltag) must
+  //    construct 0 AprilTag detector backends.
+  {
+    nlohmann::json bad_imp = base_export;
+    bad_imp["cameras"]["usb-macmini-port1"]["pipeline_stages"] =
+        nlohmann::json::array({
+            {{"id", "apriltag"}, {"kind", "apriltag"}, {"enabled", true}},
+            {{"id", "bad"}, {"kind", "colour"}, {"enabled", true}},
+        });
+    const uint64_t before = AprilTagBackendBuildCountForTesting();
+    auto r = DoHttp(port, "POST", "/api/config/import", bad_imp.dump());
+    EXPECT_EQ(r.status, 400);
+    EXPECT_EQ(AprilTagBackendBuildCountForTesting() - before, 0u);
+  }
+
+  // 2. Refused import (valid cam 0 + invalid apriltag config on cam 1) must
+  //    construct 0 AprilTag detector backends.
+  {
+    nlohmann::json bad_imp = base_export;
+    bad_imp["cameras"]["usb-macmini-port2"]["pipeline_stages"] =
+        nlohmann::json::array({
+            {{"id", "apriltag"},
+             {"kind", "apriltag"},
+             {"enabled", true},
+             {"config", {{"quad_decimate", "not_a_number"}}}},
+        });
+    const uint64_t before = AprilTagBackendBuildCountForTesting();
+    auto r = DoHttp(port, "POST", "/api/config/import", bad_imp.dump());
+    EXPECT_EQ(r.status, 400);
+    EXPECT_EQ(AprilTagBackendBuildCountForTesting() - before, 0u);
+  }
+
+  // 3. Refused per-camera /config (valid apriltag followed by invalid color
+  //    stage config) must construct 0 AprilTag detector backends.
+  {
+    const nlohmann::json bad_patch = {
+        {"pipeline_stages",
+         nlohmann::json::array({
+             {{"id", "apriltag"}, {"kind", "apriltag"}, {"enabled", true}},
+             {{"id", "bad_color"},
+              {"kind", "color"},
+              {"enabled", true},
+              {"config", {{"luma_min", "not_an_int"}}}},
+         })},
+    };
+    const uint64_t before = AprilTagBackendBuildCountForTesting();
+    auto r = DoHttp(port, "POST", "/api/cameras/usb-macmini-port1/config",
+                    bad_patch.dump());
+    EXPECT_EQ(r.status, 400);
+    EXPECT_EQ(AprilTagBackendBuildCountForTesting() - before, 0u);
+  }
+
+  // 4. Accepted import where neither camera's pipeline_stages changed must
+  //    construct 0 AprilTag detector backends.
+  {
+    nlohmann::json same_stages = base_export;
+    same_stages["cameras"]["usb-macmini-port1"]["name"] = "front-left-v2";
+    const uint64_t before = AprilTagBackendBuildCountForTesting();
+    auto r = DoHttp(port, "POST", "/api/config/import", same_stages.dump());
+    ASSERT_EQ(r.status, 200) << r.body;
+    EXPECT_EQ(AprilTagBackendBuildCountForTesting() - before, 0u);
+  }
+
+  // 5. Accepted import changing pipeline_stages on cam 0 only (leaving cam 1
+  //    unchanged) must construct exactly 1 AprilTag detector backend.
+  {
+    nlohmann::json one_changed = base_export;
+    one_changed["cameras"]["usb-macmini-port1"]["pipeline_stages"] =
+        nlohmann::json::array({
+            {{"id", "apriltag"}, {"kind", "apriltag"}, {"enabled", true}},
+            {{"id", "blob"},
+             {"kind", "color"},
+             {"enabled", true},
+             {"config", {{"luma_min", 200}, {"luma_max", 255}}}},
+        });
+    const uint64_t before = AprilTagBackendBuildCountForTesting();
+    auto r = DoHttp(port, "POST", "/api/config/import", one_changed.dump());
+    ASSERT_EQ(r.status, 200) << r.body;
+    EXPECT_EQ(AprilTagBackendBuildCountForTesting() - before, 1u);
+  }
+
+  // 6. Accepted import changing pipeline_stages on both cameras must construct
+  //    exactly 2 AprilTag detector backends (one per changed camera).
+  {
+    nlohmann::json both_changed = base_export;
+    both_changed["cameras"]["usb-macmini-port1"]["pipeline_stages"] =
+        nlohmann::json::array({
+            {{"id", "apriltag"}, {"kind", "apriltag"}, {"enabled", true}},
+        });
+    both_changed["cameras"]["usb-macmini-port2"]["pipeline_stages"] =
+        nlohmann::json::array({
+            {{"id", "apriltag"}, {"kind", "apriltag"}, {"enabled", true}},
+            {{"id", "blob2"},
+             {"kind", "color"},
+             {"enabled", true},
+             {"config", {{"luma_min", 210}, {"luma_max", 255}}}},
+        });
+    const uint64_t before = AprilTagBackendBuildCountForTesting();
+    auto r = DoHttp(port, "POST", "/api/config/import", both_changed.dump());
+    ASSERT_EQ(r.status, 200) << r.body;
+    EXPECT_EQ(AprilTagBackendBuildCountForTesting() - before, 2u);
+  }
+
+  srv.Stop();
+  std::filesystem::remove_all(tmp_dir);
 }
 
 }  // namespace
