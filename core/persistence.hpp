@@ -61,6 +61,8 @@ struct CameraConfigEntry {
   std::optional<nlohmann::json> raw_invalid_extrinsics;
   double latency_offset_ms{0.0};
   std::vector<PipelineStageSpec> pipeline_stages = DefaultPipelineStageSpecs();
+  bool pipeline_stages_valid{true};
+  std::string pipeline_stages_error;
   // Per-resolution calibrations keyed by "<width>x<height>" (e.g. "1280x720").
   std::map<std::string, CalibrationRecord> calibrations;
 

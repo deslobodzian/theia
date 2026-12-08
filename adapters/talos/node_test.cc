@@ -3523,10 +3523,11 @@ TEST(TalosCameraNodeTest,
   EXPECT_TRUE(obs->valid());
   EXPECT_NEAR(obs->pose().x_m(), 2.7, 0.05);
 
-  // 2. Invalid or empty pipeline_stages_json fails closed naming the key.
+  // 2. Invalid, empty, or unknown pipeline_stages_json fails closed naming the key.
   for (const std::string& bad :
        {std::string("not json"), std::string("[]"),
-        std::string(R"([{"id":"bad","kind":""}])")}) {
+        std::string(R"([{"id":"bad","kind":""}])"),
+        std::string(R"([{"id":"bad","kind":"aprltag"}])")}) {
     SCOPED_TRACE(bad);
     std::ostringstream node_ov;
     node_ov << "pipeline_stages_json = " << std::quoted(bad) << '\n';

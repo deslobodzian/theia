@@ -95,6 +95,13 @@ void RegisterStageFactory(std::string kind, StageFactory factory) {
   reg.factories[std::move(kind)] = std::move(factory);
 }
 
+bool IsRegisteredPipelineStageKind(std::string_view kind) {
+  if (kind.empty()) return false;
+  auto& reg = GetStageRegistry();
+  std::lock_guard lock(reg.mu);
+  return reg.factories.find(kind) != reg.factories.end();
+}
+
 std::shared_ptr<PipelineStage> CreatePipelineStage(const PipelineStageSpec& spec,
                                                    std::string* error) {
   if (spec.kind.empty()) {
@@ -428,6 +435,13 @@ void VisionPipeline::SetStages(
 
 bool VisionPipeline::ConfigureStagesFromSpecs(
     const std::vector<PipelineStageSpec>& specs, std::string* error) {
+  if (specs.size() > kMaxPipelineStages) {
+    if (error) {
+      *error = "pipeline_stages exceeds maximum of " +
+               std::to_string(kMaxPipelineStages) + " stages";
+    }
+    return false;
+  }
   std::map<std::string, StageFactory, std::less<>> local_factories;
   DetectorSettings det;
   gpu_apriltags::CameraModel cam_model;

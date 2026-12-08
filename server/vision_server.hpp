@@ -166,6 +166,8 @@ class VisionServer {
     bool port_swapped{false};
     bool calibrated_for_resolution{true};
     bool extrinsics_valid{true};
+    bool pipeline_stages_valid{true};
+    std::string pipeline_stages_error;
     RollingBitrateTracker bitrate_tracker;
   };
 
@@ -263,7 +265,8 @@ class VisionServer {
   void ApplyFieldLayoutLocked(const FieldLayout& layout,
                               const std::string& path,
                               bool update_synthetic_sources);
-  void ApplyImportedConfigLocked(const VisionConfig& imported);
+  bool ApplyImportedConfigLocked(const VisionConfig& imported,
+                                 std::string* error = nullptr);
   static void SyncCameraCalibrationState(CameraSlot* cam,
                                          uint32_t hint_w = 0,
                                          uint32_t hint_h = 0);

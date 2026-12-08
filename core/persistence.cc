@@ -1,4 +1,5 @@
 #include "core/persistence.hpp"
+#include "core/pipeline_stage.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -719,6 +720,10 @@ bool PipelineStageSpecFromJson(const nlohmann::json& j, PipelineStageSpec* out,
     return false;
   }
   spec.kind = j["kind"].get<std::string>();
+  if (!IsRegisteredPipelineStageKind(spec.kind)) {
+    if (error) *error = "unknown pipeline stage kind: " + spec.kind;
+    return false;
+  }
   if (j.contains("id")) {
     if (!j["id"].is_string() || j["id"].get<std::string>().empty()) {
       if (error) *error = "pipeline stage id must be a non-empty string";
@@ -1149,6 +1154,13 @@ bool CameraConfigEntryFromJson(const nlohmann::json& j, CameraConfigEntry* out,
   if (j.contains("pipeline_stages")) {
     if (!j["pipeline_stages"].is_array()) {
       if (error) *error = "camera.pipeline_stages must be a JSON array";
+      return false;
+    }
+    if (j["pipeline_stages"].size() > kMaxPipelineStages) {
+      if (error) {
+        *error = "camera.pipeline_stages exceeds maximum of " +
+                 std::to_string(kMaxPipelineStages) + " stages";
+      }
       return false;
     }
     e.pipeline_stages.clear();
@@ -1822,26 +1834,43 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
         if (jc.contains("pipeline_stages")) {
           const auto& jps = jc["pipeline_stages"];
           if (!jps.is_array()) {
-            warn("cameras[" + key +
-                 "].pipeline_stages must be array; reset to [apriltag]");
+            entry.pipeline_stages.clear();
+            entry.pipeline_stages_valid = false;
+            entry.pipeline_stages_error =
+                "pipeline_stages must be a JSON array";
+            warn("cameras[" + key + "].pipeline_stages invalid (" +
+                 entry.pipeline_stages_error + "); camera faulted");
+          } else if (jps.size() > kMaxPipelineStages) {
+            entry.pipeline_stages.clear();
+            entry.pipeline_stages_valid = false;
+            entry.pipeline_stages_error =
+                "pipeline_stages exceeds maximum of " +
+                std::to_string(kMaxPipelineStages) + " stages";
+            warn("cameras[" + key + "].pipeline_stages invalid (" +
+                 entry.pipeline_stages_error + "); camera faulted");
           } else {
             std::vector<PipelineStageSpec> parsed_stages;
+            std::string first_err;
             for (size_t i = 0; i < jps.size(); ++i) {
               PipelineStageSpec spec;
               std::string stage_err;
               if (!PipelineStageSpecFromJson(jps[i], &spec, &stage_err)) {
-                warn("cameras[" + key + "].pipeline_stages[" +
-                     std::to_string(i) + "] invalid (" + stage_err +
-                     "); skipped");
+                const std::string detail = "pipeline_stages[" +
+                                           std::to_string(i) + "]: " + stage_err;
+                warn("cameras[" + key + "]." + detail + "; camera faulted");
+                if (first_err.empty()) first_err = detail;
                 continue;
               }
               parsed_stages.push_back(std::move(spec));
             }
-            if (!jps.empty() && parsed_stages.empty()) {
-              warn("cameras[" + key +
-                   "].pipeline_stages had no valid stages; reset to [apriltag]");
+            if (!first_err.empty()) {
+              entry.pipeline_stages.clear();
+              entry.pipeline_stages_valid = false;
+              entry.pipeline_stages_error = first_err;
             } else {
               entry.pipeline_stages = std::move(parsed_stages);
+              entry.pipeline_stages_valid = true;
+              entry.pipeline_stages_error.clear();
             }
           }
         }

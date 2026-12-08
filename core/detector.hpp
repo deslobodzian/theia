@@ -157,6 +157,8 @@ class DetectorBackend {
 
 class PipelineStage;
 
+inline constexpr size_t kMaxPipelineStages = 16;
+
 struct PipelineStageSpec {
   std::string id;
   std::string kind;  // "apriltag" | "ml_object" | "color" | "custom"

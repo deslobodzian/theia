@@ -2826,12 +2826,27 @@ TEST(PersistenceTest, PipelineStagesRoundTripAndBackwardCompatibility) {
   EXPECT_EQ(rt_stages[2].id, "ml_obj");
   EXPECT_FALSE(rt_stages[2].enabled);
 
-  // 3. Strict ImportJson rejects malformed pipeline_stages; lenient load warns
-  //    and skips bad stage entries while preserving valid sibling stages.
+  // 3. Strict ImportJson rejects malformed/unknown/over-cap pipeline_stages;
+  //    lenient load faults that camera with pipeline_stages_valid=false and a
+  //    diagnostic instead of crashing boot or silently dropping the bad entry.
   VisionConfig bad_cfg;
   EXPECT_FALSE(ImportJsonString(
       R"({"cameras":{"k":{"name":"c","pipeline_stages":[{"id":"bad","kind":""}]}}})",
       &bad_cfg, &err));
+  EXPECT_FALSE(ImportJsonString(
+      R"({"cameras":{"k":{"name":"c","pipeline_stages":[{"id":"bad","kind":"colour"}]}}})",
+      &bad_cfg, &err));
+  {
+    nlohmann::json too_many = nlohmann::json::array();
+    for (size_t i = 0; i <= kMaxPipelineStages; ++i) {
+      too_many.push_back({{"id", "s" + std::to_string(i)},
+                          {"kind", "apriltag"},
+                          {"enabled", true}});
+    }
+    nlohmann::json big_cfg = {
+        {"cameras", {{"k", {{"name", "c"}, {"pipeline_stages", too_many}}}}}};
+    EXPECT_FALSE(ImportJson(big_cfg, &bad_cfg, &err));
+  }
   {
     std::ofstream out(cfg_path);
     out << R"({
@@ -2841,8 +2856,7 @@ TEST(PersistenceTest, PipelineStagesRoundTripAndBackwardCompatibility) {
           "stable_key": "usb-port-1",
           "name": "front-left",
           "pipeline_stages": [
-            {"id": "bad", "kind": ""},
-            {"id": "good_color", "kind": "color", "enabled": true}
+            {"id": "bad", "kind": "colour", "enabled": true}
           ]
         }
       }
@@ -2852,10 +2866,11 @@ TEST(PersistenceTest, PipelineStagesRoundTripAndBackwardCompatibility) {
   warnings.clear();
   ASSERT_TRUE(LoadFromFileWithWarnings(cfg_path, &partial_loaded, &warnings, &err))
       << err;
-  EXPECT_EQ(warnings.size(), 1u);
-  ASSERT_EQ(partial_loaded.cameras.at("usb-port-1").pipeline_stages.size(), 1u);
-  EXPECT_EQ(partial_loaded.cameras.at("usb-port-1").pipeline_stages[0].id,
-            "good_color");
+  EXPECT_FALSE(warnings.empty());
+  const auto& bad_cam = partial_loaded.cameras.at("usb-port-1");
+  EXPECT_FALSE(bad_cam.pipeline_stages_valid);
+  EXPECT_NE(bad_cam.pipeline_stages_error.find("colour"), std::string::npos);
+  EXPECT_TRUE(bad_cam.pipeline_stages.empty());
 
   std::filesystem::remove_all(tmp_dir);
 }

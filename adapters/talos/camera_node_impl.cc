@@ -848,6 +848,11 @@ struct CameraNode::Impl {
             node_name_ +
             ": pipeline_stages_json must be a non-empty JSON array");
       }
+      if (parsed.size() > vision::kMaxPipelineStages) {
+        throw std::invalid_argument(
+            node_name_ + ": pipeline_stages_json exceeds maximum of " +
+            std::to_string(vision::kMaxPipelineStages) + " stages");
+      }
       std::vector<vision::PipelineStageSpec> specs;
       specs.reserve(parsed.size());
       for (const auto& elem : parsed) {

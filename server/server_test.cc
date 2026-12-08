@@ -3441,5 +3441,83 @@ TEST(VisionServerTest, SwapPipelineStagesViaHttpConfigEmitsColorAndMlObjectsAndP
   std::filesystem::remove_all(tmp_root);
 }
 
+TEST(VisionServerTest,
+     UnknownStageKindFaultsCameraWithoutCrashingBootAndStageCapEnforced) {
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / "vision_bad_stage_boot_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+  const auto cfg_path = tmp_dir / "vision_config.json";
+
+  // Config file contains an unknown stage kind ("colour") on demo camera 0.
+  // VisionServer must still start cleanly, mark that camera status="fault"
+  // with a clear reason, and keep sibling cameras healthy.
+  {
+    std::ofstream out(cfg_path);
+    out << R"({
+      "schema_version": 1,
+      "cameras": {
+        "usb-macmini-port1": {
+          "stable_key": "usb-macmini-port1",
+          "name": "front-left",
+          "pipeline_stages": [
+            {"id": "bad", "kind": "colour", "enabled": true}
+          ]
+        }
+      }
+    })";
+  }
+
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = true;
+  cfg.demo_camera_count = 2;
+  cfg.nt4_config.enabled = false;
+  cfg.config_path = cfg_path;
+  cfg.record_dir = tmp_dir / "rec";
+  cfg.load_persisted_config = true;
+
+  VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+
+  auto st = nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+  ASSERT_EQ(st["cameras"].size(), 2u);
+  EXPECT_EQ(st["cameras"][0]["status"], "fault");
+  EXPECT_NE(st["cameras"][0]["fault_message"].get<std::string>().find("colour"),
+            std::string::npos);
+  EXPECT_NE(st["cameras"][1]["status"], "fault");
+
+  // Stage count cap (> kMaxPipelineStages) must be rejected with HTTP 400.
+  nlohmann::json too_many = nlohmann::json::array();
+  for (size_t i = 0; i <= kMaxPipelineStages; ++i) {
+    too_many.push_back({{"id", "s" + std::to_string(i)},
+                        {"kind", "apriltag"},
+                        {"enabled", true}});
+  }
+  auto cap_resp = DoHttp(
+      port, "POST", "/api/cameras/usb-macmini-port1/config",
+      nlohmann::json{{"pipeline_stages", too_many}}.dump());
+  EXPECT_EQ(cap_resp.status, 400);
+
+  // Config import with unknown stage kind must fail with HTTP 400.
+  auto bad_imp = DoHttp(
+      port, "POST", "/api/config/import",
+      R"({"schema_version":1,"cameras":{"usb-macmini-port1":{"name":"front-left","pipeline_stages":[{"id":"bad","kind":"colour","enabled":true}]}}})");
+  EXPECT_EQ(bad_imp.status, 400);
+
+  // Repairing the faulted camera via valid HTTP /config restores normal status.
+  auto fix_resp = DoHttp(
+      port, "POST", "/api/cameras/usb-macmini-port1/config",
+      R"({"pipeline_stages":[{"id":"apriltag","kind":"apriltag","enabled":true}]})");
+  ASSERT_EQ(fix_resp.status, 200) << fix_resp.body;
+  auto fixed_st = nlohmann::json::parse(fix_resp.body);
+  EXPECT_NE(fixed_st["cameras"][0]["status"], "fault");
+
+  srv.Stop();
+  std::filesystem::remove_all(tmp_dir);
+}
+
 }  // namespace
 }  // namespace vision::server

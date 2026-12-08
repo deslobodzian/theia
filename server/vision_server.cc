@@ -28,6 +28,7 @@
 #include <sstream>
 
 #include "adapters/networktables/nt4_wire.hpp"
+#include "core/pipeline_stage.hpp"
 #include "core/sha256.hpp"
 #include "core/time.hpp"
 
@@ -1123,6 +1124,14 @@ std::shared_ptr<vision::CameraRunner> VisionServer::CreateCameraRunnerForSlot(
     PipelineConfig pcfg,
     std::unique_ptr<CameraSource> initial_source,
     bool enabled) {
+  {
+    std::lock_guard lk(slot->mu);
+    slot->pipeline_stages_valid = slot->config.pipeline_stages_valid;
+    slot->pipeline_stages_error = slot->config.pipeline_stages_error;
+    if (!slot->pipeline_stages_valid) {
+      pcfg.pipeline_stages.clear();
+    }
+  }
   const bool replay_mode = !config_.replay_dir.empty();
   CameraRunner::Config rcfg;
   rcfg.pipeline_config = std::move(pcfg);
@@ -2358,8 +2367,8 @@ void VisionServer::FusionAndNtLoop() {
         std::lock_guard lk(cam->mu);
         in.name = cam->config.name;
         in.enabled = cam->config.enabled;
-        in.fault_active =
-            cam->persisted_offline || (fault != CameraFault::kNone) || !src_connected;
+        in.fault_active = cam->persisted_offline || !cam->pipeline_stages_valid ||
+                          (fault != CameraFault::kNone) || !src_connected;
         in.calibrated_for_resolution = cam->calibrated_for_resolution;
         in.extrinsics_valid = cam->extrinsics_valid && cam->config.extrinsics_valid;
         const double eff_fps =
@@ -2883,6 +2892,11 @@ nlohmann::json VisionServer::BuildCameraStateJsonLocked(
         "preserved. Plug camera back in to resume.";
   } else if (!cam->config.enabled) {
     status = "disabled";
+  } else if (!cam->pipeline_stages_valid) {
+    status = "fault";
+    fault_msg = cam->pipeline_stages_error.empty()
+                    ? "Invalid pipeline_stages configuration."
+                    : ("Invalid pipeline_stages: " + cam->pipeline_stages_error);
   } else if (fault == CameraFault::kPermissionDenied ||
              fault == CameraFault::kDeviceInUse ||
              fault == CameraFault::kOpenFailed) {
@@ -3727,7 +3741,37 @@ void VisionServer::ApplyFieldLayoutLocked(const FieldLayout& layout,
   BumpStateVersion();
 }
 
-void VisionServer::ApplyImportedConfigLocked(const VisionConfig& imported) {
+bool VisionServer::ApplyImportedConfigLocked(const VisionConfig& imported,
+                                             std::string* error) {
+  // Pre-validate every camera's pipeline stages before mutating any live state
+  // so a rejected stage configuration cannot corrupt the running server.
+  for (const auto& cam : cameras_) {
+    auto it = imported.cameras.find(cam->stable_key);
+    if (it == imported.cameras.end()) continue;
+    const auto& src = it->second;
+    if (src.pipeline_stages.size() > kMaxPipelineStages) {
+      if (error) {
+        *error = "camera '" + cam->stable_key +
+                 "' pipeline_stages exceeds maximum of " +
+                 std::to_string(kMaxPipelineStages) + " stages";
+      }
+      return false;
+    }
+    for (size_t i = 0; i < src.pipeline_stages.size(); ++i) {
+      const auto& spec = src.pipeline_stages[i];
+      if (!spec.enabled) continue;
+      std::string stage_err;
+      if (!CreatePipelineStage(spec, &stage_err)) {
+        if (error) {
+          *error = "camera '" + cam->stable_key + "' pipeline_stages[" +
+                   std::to_string(i) + "]: " +
+                   (stage_err.empty() ? "invalid stage" : stage_err);
+        }
+        return false;
+      }
+    }
+  }
+
   match_lock_ = imported.match_lock;
   disagreement_threshold_m_ = imported.disagreement_threshold_m;
   disagreement_threshold_deg_ = imported.disagreement_threshold_deg;
@@ -3760,21 +3804,33 @@ void VisionServer::ApplyImportedConfigLocked(const VisionConfig& imported) {
     if (it == imported.cameras.end()) continue;
     const auto& src = it->second;
     bool was_enabled = false;
+    if (cam->runner) {
+      if (auto pipe = cam->runner->pipeline()) {
+        std::string stage_err;
+        if (!pipe->ConfigureStagesFromSpecs(src.pipeline_stages, &stage_err)) {
+          if (error) {
+            *error = "camera '" + cam->stable_key + "': " +
+                     (stage_err.empty() ? "invalid pipeline_stages" : stage_err);
+          }
+          return false;
+        }
+        pipe->UpdateDetectorSettings(src.detector);
+        pipe->UpdateExtrinsics(src.extrinsics);
+        pipe->UpdateLatencyOffsetMs(src.latency_offset_ms);
+      }
+    }
     {
       std::lock_guard lk(cam->mu);
       was_enabled = cam->config.enabled;
       cam->config = src;
       cam->config.stable_key = cam->stable_key;
+      cam->config.pipeline_stages_valid = true;
+      cam->config.pipeline_stages_error.clear();
       cam->extrinsics_valid = src.extrinsics_valid;
+      cam->pipeline_stages_valid = true;
+      cam->pipeline_stages_error.clear();
     }
     if (cam->runner) {
-      if (auto pipe = cam->runner->pipeline()) {
-        pipe->UpdateDetectorSettings(src.detector);
-        std::string stage_err;
-        (void)pipe->ConfigureStagesFromSpecs(src.pipeline_stages, &stage_err);
-        pipe->UpdateExtrinsics(src.extrinsics);
-        pipe->UpdateLatencyOffsetMs(src.latency_offset_ms);
-      }
       cam->runner->SetEnabled(src.enabled);
       cam->runner->WithSource([&](CameraSource* csrc) {
         if (csrc) {
@@ -3814,6 +3870,7 @@ void VisionServer::ApplyImportedConfigLocked(const VisionConfig& imported) {
   }
   SyncNt4HealthLocked();
   BumpStateVersion();
+  return true;
 }
 
 void VisionServer::ClearFaultScenarioLocked() {
@@ -4409,7 +4466,10 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
       }
       {
         std::lock_guard lock(config_mu_);
-        ApplyImportedConfigLocked(imported);
+        if (!ApplyImportedConfigLocked(imported, &err)) {
+          SendJson(cfd, 400, {{"error", err}});
+          return;
+        }
       }
       SendJson(cfd, 200, BuildAppSnapshotJson());
     } catch (const std::exception& e) {
@@ -4889,6 +4949,13 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
                      {{"error", "camera.pipeline_stages must be a JSON array"}});
             return;
           }
+          if (j["pipeline_stages"].size() > kMaxPipelineStages) {
+            SendJson(cfd, 400,
+                     {{"error", "camera.pipeline_stages exceeds maximum of " +
+                                    std::to_string(kMaxPipelineStages) +
+                                    " stages"}});
+            return;
+          }
           std::vector<PipelineStageSpec> next_stages;
           next_stages.reserve(j["pipeline_stages"].size());
           for (size_t i = 0; i < j["pipeline_stages"].size(); ++i) {
@@ -4948,8 +5015,14 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
         // Atomic commit after full validation
         {
           std::lock_guard lk(cam->mu);
+          if (stages_changed) {
+            candidate.pipeline_stages_valid = true;
+            candidate.pipeline_stages_error.clear();
+          }
           cam->config = candidate;
           cam->extrinsics_valid = candidate.extrinsics_valid;
+          cam->pipeline_stages_valid = candidate.pipeline_stages_valid;
+          cam->pipeline_stages_error = candidate.pipeline_stages_error;
           if (!candidate.stream.enabled) {
             cam->bitrate_tracker.Clear();
           }
