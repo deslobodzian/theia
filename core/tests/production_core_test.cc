@@ -2298,6 +2298,35 @@ TEST(PersistenceTest, InvalidExtrinsicsPersistsAcrossSaveAndReload) {
       flagged_reloaded.cameras.at("cam-flagged").HasValidExtrinsics());
   EXPECT_FALSE(
       flagged_reloaded.cameras.at("cam-flagged").extrinsics.has_value());
+  EXPECT_FALSE(
+      flagged_reloaded.cameras.at("cam-flagged").extrinsics_error.empty());
+
+  // Omitting "extrinsics" completely on disk also reloads as std::nullopt
+  // with non-empty extrinsics_error and emits a warning.
+  const auto omitted_path = tmp_dir / "omitted.json";
+  {
+    std::ofstream out(omitted_path);
+    out << R"({
+      "schema_version": 1,
+      "cameras": {
+        "cam-omitted": {
+          "stable_key": "cam-omitted",
+          "name": "omitted"
+        }
+      }
+    })";
+  }
+  VisionConfig omitted_reloaded;
+  std::vector<std::string> omitted_warnings;
+  ASSERT_TRUE(LoadFromFileWithWarnings(omitted_path, &omitted_reloaded,
+                                       &omitted_warnings, &err))
+      << err;
+  EXPECT_FALSE(omitted_warnings.empty());
+  ASSERT_EQ(omitted_reloaded.cameras.count("cam-omitted"), 1u);
+  const auto& omitted_cam = omitted_reloaded.cameras.at("cam-omitted");
+  EXPECT_FALSE(omitted_cam.HasValidExtrinsics());
+  EXPECT_FALSE(omitted_cam.extrinsics.has_value());
+  EXPECT_FALSE(omitted_cam.extrinsics_error.empty());
 
   // Strict ImportJson/CameraConfigEntryFromJson preserves explicit
   // extrinsics_valid = false, while still rejecting invalid extrinsics when
@@ -3801,6 +3830,123 @@ TEST(RecordingSourceTest, MultiBootRecordingsSortChronologicallyByWallClock) {
   for (size_t i = 1; i < observed_ts.size(); ++i) {
     EXPECT_GT(observed_ts[i], observed_ts[i - 1]);
   }
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(PersistenceTest,
+     DefaultCameraAndPipelineConfigHaveAbsentExtrinsicsAndRefusePose) {
+  CameraConfigEntry default_cam;
+  EXPECT_FALSE(default_cam.extrinsics.has_value());
+  EXPECT_FALSE(default_cam.HasValidExtrinsics());
+  const auto cam_json = default_cam.ToJson();
+  EXPECT_TRUE(cam_json.at("extrinsics").is_null());
+  EXPECT_FALSE(cam_json.at("extrinsics_valid").get<bool>());
+
+  PipelineConfig default_pcfg;
+  EXPECT_FALSE(default_pcfg.extrinsics.has_value());
+  EXPECT_FALSE(default_pcfg.HasValidExtrinsics());
+
+  const auto layout = MakeDefaultDemoFieldLayout(0.1651);
+  const auto cam_model = gpu_apriltags::CameraModel::make_pinhole(
+      820.0, 820.0, 640.0, 360.0, 1280, 720);
+  // Render using zero-initialized identity CameraExtrinsics{} (the old default)
+  // so reverting PipelineConfig::extrinsics to CameraExtrinsics{} causes
+  // VisionPipeline::ProcessFrame to compute a valid pose and fail this test.
+  const CameraExtrinsics zero_ext{};
+  const auto T_true = MakeFieldRobotPose(2.6, 4.0, 0.0, 0.0);
+  std::vector<uint8_t> tag_gray;
+  ASSERT_GE(
+      RenderFieldTagsGray8(layout, cam_model, zero_ext, T_true, tag_gray).size(),
+      2u);
+
+  FrameMetadata meta;
+  meta.width = 1280;
+  meta.height = 720;
+  meta.stride = 1280;
+  meta.format = PixelFormat::kGray8;
+  meta.capture_time_ns = steady_now_ns();
+  const Frame frame = Frame::Borrowed(meta, tag_gray.data(), tag_gray.size());
+
+  PipelineConfig pcfg;
+  pcfg.detector.backend = "cpu";
+  pcfg.detector.min_decision_margin = 15.0;
+  pcfg.camera_model = cam_model;
+  pcfg.layout = layout;
+  VisionPipeline pipe(pcfg);
+  const auto res = pipe.ProcessFrame(frame);
+  EXPECT_TRUE(res.success);
+  EXPECT_FALSE(res.pose.valid);
+  EXPECT_EQ(res.pose_trust, "invalid");
+  EXPECT_EQ(res.error_message, "invalid_extrinsics");
+
+  const auto sidecar = BuildFrameSidecarJson(res, pcfg, "sampled");
+  EXPECT_TRUE(sidecar.at("mounting").is_null());
+}
+
+TEST(RecordedCameraSourceTest,
+     DiscoverRecordedCamerasRejectsPartialAndNullMounting) {
+  const auto tmp_dir = UniqueTestTempDir("vision_rec_partial_mount_test");
+  std::filesystem::remove_all(tmp_dir);
+
+  auto write_case = [&](const std::string& sub,
+                        const nlohmann::json& mounting_val) {
+    const auto dir = tmp_dir / sub;
+    std::filesystem::create_directories(dir);
+    std::vector<uint8_t> gray(64 * 48, 128u);
+    const auto bmp = EncodeGray8Bmp(gray.data(), 64, 48, 64);
+    {
+      std::ofstream out(dir / "0001.bmp", std::ios::binary);
+      out.write(reinterpret_cast<const char*>(bmp.data()),
+                static_cast<std::streamsize>(bmp.size()));
+    }
+    nlohmann::json meta = {
+        {"camera_id", 0},
+        {"camera_name", "front-left"},
+        {"capture_ns", 1'000'000'000LL},
+        {"width", 64},
+        {"height", 48},
+        {"mounting", mounting_val},
+    };
+    std::ofstream jout(dir / "0001.json");
+    jout << meta.dump(2);
+    return dir;
+  };
+
+  std::string err;
+  {
+    const auto dir = write_case("null_mount", nullptr);
+    const auto cams = DiscoverRecordedCameras(dir, &err);
+    ASSERT_EQ(cams.size(), 1u) << err;
+    EXPECT_FALSE(cams[0].extrinsics.has_value());
+  }
+  {
+    const auto dir = write_case("partial_yaw", {{"yaw_deg", 5.0}});
+    const auto cams = DiscoverRecordedCameras(dir, &err);
+    ASSERT_EQ(cams.size(), 1u) << err;
+    EXPECT_FALSE(cams[0].extrinsics.has_value());
+  }
+  {
+    const auto dir =
+        write_case("partial_xyz", {{"x_m", 0.25}, {"y_m", 0.0}, {"z_m", 0.5}});
+    const auto cams = DiscoverRecordedCameras(dir, &err);
+    ASSERT_EQ(cams.size(), 1u) << err;
+    EXPECT_FALSE(cams[0].extrinsics.has_value());
+  }
+  {
+    const auto dir = write_case(
+        "full_mount", {{"x_m", 0.25},
+                       {"y_m", -0.10},
+                       {"z_m", 0.48},
+                       {"roll_deg", 0.0},
+                       {"pitch_deg", -5.0},
+                       {"yaw_deg", 10.0}});
+    const auto cams = DiscoverRecordedCameras(dir, &err);
+    ASSERT_EQ(cams.size(), 1u) << err;
+    ASSERT_TRUE(cams[0].extrinsics.has_value());
+    EXPECT_NEAR(cams[0].extrinsics->x_m, 0.25, 1e-9);
+    EXPECT_NEAR(cams[0].extrinsics->yaw_rad, 10.0 * kPi / 180.0, 1e-9);
+  }
+
   std::filesystem::remove_all(tmp_dir);
 }
 

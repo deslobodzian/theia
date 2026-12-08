@@ -347,9 +347,9 @@ std::vector<RecordedCameraInfo> DiscoverRecordedCameras(
         }
         if (rec.metadata.contains("mounting") &&
             rec.metadata["mounting"].is_object()) {
-          CameraExtrinsics ext;
-          if (CameraExtrinsicsFromJson(rec.metadata["mounting"], &ext)) {
-            g.info.extrinsics = ext;
+          if (auto ext = ParseOrMergeCameraExtrinsicsJson(
+                  rec.metadata["mounting"], /*base=*/std::nullopt)) {
+            g.info.extrinsics = *ext;
           }
         }
       }

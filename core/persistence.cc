@@ -1481,9 +1481,8 @@ bool CameraConfigEntryFromJson(const nlohmann::json& j, CameraConfigEntry* out,
     }
     e.extrinsics = std::nullopt;
     e.raw_invalid_extrinsics.reset();
-    if (!legacy_ext_valid) {
-      e.extrinsics_error = "extrinsics_valid is false";
-    }
+    e.extrinsics_error =
+        legacy_ext_valid ? "extrinsics missing" : "extrinsics_valid is false";
   }
   if (j.contains("latency_offset_ms")) {
     double lat = 0.0;

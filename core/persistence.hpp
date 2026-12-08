@@ -58,7 +58,7 @@ struct CameraConfigEntry {
   CameraControls controls{};
   DetectorSettings detector{};
   StreamSettings stream{};
-  std::optional<CameraExtrinsics> extrinsics{CameraExtrinsics{}};
+  std::optional<CameraExtrinsics> extrinsics{std::nullopt};
   std::optional<nlohmann::json> raw_invalid_extrinsics;
   std::string extrinsics_error;
   double latency_offset_ms{0.0};

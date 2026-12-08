@@ -60,6 +60,7 @@ cc_test(
         "//core:detector_hdr",
         "//core:field_layout",
         "//core:pipeline",
+        "//core:recording",
         "//core:time",
         "//server:vision_server_lib",
         "@googletest//:gtest_main",

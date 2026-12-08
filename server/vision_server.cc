@@ -1555,11 +1555,11 @@ bool VisionServer::Start() {
       ccfg.detector.backend = "auto";
       ccfg.stream = StreamSettings{
           .max_fps = 15.0, .scale = 0.5, .quality = 72, .enabled = true};
-      if (info.extrinsics.has_value()) {
+      if (HasValidExtrinsics(info.extrinsics)) {
         ccfg.extrinsics = *info.extrinsics;
       } else {
-        ccfg.extrinsics =
-            CameraExtrinsics::FromXyzYprDeg(0.25, 0.0, 0.48, 0.0, -5.0, 0.0);
+        ccfg.extrinsics = std::nullopt;
+        ccfg.extrinsics_error = "camera mount extrinsics not configured";
       }
       if (info.camera_model.has_value()) {
         CalibrationRecord cal_rec;
@@ -1809,8 +1809,8 @@ bool VisionServer::Start() {
       ccfg.detector.backend = "auto";
       ccfg.stream = StreamSettings{
           .max_fps = 15.0, .scale = 0.5, .quality = 72, .enabled = true};
-      ccfg.extrinsics =
-          CameraExtrinsics::FromXyzYprDeg(0.25, 0.0, 0.48, 0.0, -5.0, 0.0);
+      ccfg.extrinsics = std::nullopt;
+      ccfg.extrinsics_error = "camera mount extrinsics not configured";
 
       if (persisted) {
         auto pit = persisted->cameras.find(slot->stable_key);
@@ -2165,8 +2165,8 @@ void VisionServer::RescanLiveCameras(bool force_reopen) {
     ccfg.detector.backend = "auto";
     ccfg.stream = StreamSettings{
           .max_fps = 15.0, .scale = 0.5, .quality = 72, .enabled = true};
-    ccfg.extrinsics =
-        CameraExtrinsics::FromXyzYprDeg(0.25, 0.0, 0.48, 0.0, -5.0, 0.0);
+    ccfg.extrinsics = std::nullopt;
+    ccfg.extrinsics_error = "camera mount extrinsics not configured";
     slot->config = ccfg;
     slot->calibrated_for_resolution = false;
 
@@ -2190,6 +2190,7 @@ void VisionServer::RescanLiveCameras(bool force_reopen) {
       if (!stopping_.load(std::memory_order_acquire)) {
         camera_by_key_[slot->stable_key] = slot;
         cameras_.push_back(slot);
+        SyncNt4HealthLocked();
         inserted = true;
       }
     }

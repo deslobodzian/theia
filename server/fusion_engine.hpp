@@ -26,7 +26,7 @@ struct PerCameraFusionInput {
   int64_t capture_time_ns{0};
   std::string pose_trust{"invalid"};
   gpu_apriltags::CameraModel camera_model{};
-  std::optional<CameraExtrinsics> extrinsics{CameraExtrinsics{}};
+  std::optional<CameraExtrinsics> extrinsics{std::nullopt};
   FrameResult result{};
 };
 

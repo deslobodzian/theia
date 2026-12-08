@@ -191,7 +191,7 @@ struct PipelineConfig {
   DetectorSettings detector{};
   std::vector<PipelineStageSpec> pipeline_stages = DefaultPipelineStageSpecs();
   gpu_apriltags::CameraModel camera_model{};
-  std::optional<CameraExtrinsics> extrinsics{CameraExtrinsics{}};
+  std::optional<CameraExtrinsics> extrinsics{std::nullopt};
   FieldLayout layout{};
 
   [[nodiscard]] bool HasValidExtrinsics() const noexcept {

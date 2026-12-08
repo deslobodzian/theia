@@ -28,6 +28,7 @@
 #include "adapters/networktables/nt4_wire.hpp"
 #include "core/detector.hpp"
 #include "core/field_layout.hpp"
+#include "core/recording.hpp"
 #include "core/time.hpp"
 #include "server/vision_server.hpp"
 
@@ -133,11 +134,13 @@ class MockRobotNt4Server {
     std::optional<Pose3d> fused_pose3d;
     int64_t fused_pose3d_ts_us{0};
     std::optional<Pose2d> fused_pose2d;
+    std::optional<VisionObservationWire> fused_observation;
     std::vector<double> fused_stddevs;
     std::vector<std::string> fused_contributing_cameras;
     std::map<std::string, Pose3d> cam_pose3d;
     std::map<std::string, int64_t> cam_pose3d_ts_us;
     std::map<std::string, Pose2d> cam_pose2d;
+    std::map<std::string, VisionObservationWire> cam_observation;
     std::map<std::string, std::vector<double>> cam_stddevs;
     std::map<std::string, std::vector<int64_t>> cam_tag_ids;
     std::map<std::string, bool> cam_has_target;
@@ -356,6 +359,14 @@ class MockRobotNt4Server {
               } else if (tname == "/vision/fused/has_target" &&
                          std::holds_alternative<bool>(df.value)) {
                 snap_.fused_has_target = std::get<bool>(df.value);
+              } else if (tname == "/vision/fused/observation" &&
+                         std::holds_alternative<std::vector<uint8_t>>(
+                             df.value)) {
+                const auto& raw = std::get<std::vector<uint8_t>>(df.value);
+                if (auto obs = DecodeWpilibVisionObservationStruct(raw.data(),
+                                                                  raw.size())) {
+                  snap_.fused_observation = *obs;
+                }
               } else if (tname == "/vision/fused/pose3d" &&
                          std::holds_alternative<std::vector<uint8_t>>(
                              df.value)) {
@@ -424,6 +435,14 @@ class MockRobotNt4Server {
                              std::holds_alternative<std::string>(df.value)) {
                     snap_.cam_pose_trust[cam] =
                         std::get<std::string>(df.value);
+                  } else if (leaf == "observation" &&
+                             std::holds_alternative<std::vector<uint8_t>>(
+                                 df.value)) {
+                    const auto& raw = std::get<std::vector<uint8_t>>(df.value);
+                    if (auto obs = DecodeWpilibVisionObservationStruct(
+                            raw.data(), raw.size())) {
+                      snap_.cam_observation[cam] = *obs;
+                    }
                   }
                 }
               }
@@ -1312,6 +1331,120 @@ TEST(Nt4E2eTest,
   EXPECT_TRUE(snap.fused_has_target);
   ASSERT_TRUE(snap.fused_pose3d.has_value());
   EXPECT_GT(snap.latest_heartbeat, stable_hb);
+
+  srv.Stop();
+  mock_robot.Stop();
+  std::filesystem::remove_all(tmp_root);
+}
+
+TEST(Nt4E2eTest,
+     ReplayWithNullMountingPublishesInvalidExtrinsicsAndUnhealthyToNt4) {
+  MockRobotNt4Server mock_robot(0LL, 0.0);
+  ASSERT_TRUE(mock_robot.Start());
+
+  const auto tmp_root =
+      std::filesystem::temp_directory_path() / "vision_nt4_null_mount_replay";
+  std::filesystem::remove_all(tmp_root);
+  const auto replay_dir = tmp_root / "rec";
+  std::filesystem::create_directories(replay_dir);
+
+  // Record a session from an absent-mount camera so sidecars write
+  // "mounting": null alongside valid intrinsics and visible AprilTags.
+  const FieldLayout layout = MakeDefaultDemoFieldLayout(0.1651);
+  const auto cam_model = gpu_apriltags::CameraModel::make_pinhole(
+      520.0, 520.0, 320.0, 240.0, 640, 480);
+  const auto true_ext =
+      CameraExtrinsics::FromXyzYprDeg(0.25, 0.0, 0.48, 0.0, -5.0, 0.0);
+  std::vector<uint8_t> gray;
+  ASSERT_GE(RenderFieldTagsGray8(layout, cam_model, true_ext,
+                                 MakeFieldRobotPose(2.2, 4.0, 0.04, 0.0), gray)
+                .size(),
+            2u);
+  {
+    FrameRecorder rec({.output_dir = replay_dir});
+    PipelineConfig pcfg;
+    pcfg.camera_id = 0;
+    pcfg.camera_name = "front-left";
+    pcfg.camera_model = cam_model;
+    pcfg.layout = layout;
+    ASSERT_FALSE(pcfg.extrinsics.has_value());
+    for (int i = 0; i < 3; ++i) {
+      const int64_t ts_ns = 10'000'000'000LL + i * 40'000'000LL;
+      FrameMetadata meta;
+      meta.camera_id = 0;
+      meta.sequence_number = static_cast<uint64_t>(i + 1);
+      meta.capture_time_ns = ts_ns;
+      meta.width = 640;
+      meta.height = 480;
+      meta.stride = 640;
+      meta.format = PixelFormat::kGray8;
+      FrameResult res;
+      res.camera_id = 0;
+      res.camera_name = "front-left";
+      res.sequence_number = meta.sequence_number;
+      res.capture_time_ns = ts_ns;
+      res.width = 640;
+      res.height = 480;
+      res.success = true;
+      ASSERT_TRUE(rec.WriteNow(Frame::Borrowed(meta, gray.data(), gray.size()),
+                               res, pcfg, "sampled"));
+    }
+    rec.Flush();
+  }
+  const auto recorded = LoadRecordedFrames(replay_dir);
+  ASSERT_EQ(recorded.size(), 3u);
+  ASSERT_TRUE(recorded[0].metadata.at("mounting").is_null());
+
+  server::ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.replay_dir = replay_dir;
+  cfg.replay_fps = 25.0;
+  cfg.replay_loop = true;
+  cfg.replay_publish_nt = true;
+  cfg.field_layout_path = "demo-arena";
+  cfg.config_path = tmp_root / "cfg.json";
+  cfg.record_dir = tmp_root / "out_rec";
+  cfg.load_persisted_config = false;
+  cfg.nt4_config.enabled = true;
+  cfg.nt4_config.server_host = "127.0.0.1";
+  cfg.nt4_config.server_port = mock_robot.port();
+  cfg.nt4_config.reconnect_interval_ms = 50;
+  cfg.nt4_enabled_override = true;
+  cfg.nt4_host_override = true;
+  cfg.nt4_port_override = true;
+
+  server::VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+
+  MockRobotNt4Server::Snapshot snap;
+  bool observed = false;
+  for (int i = 0; i < 160; ++i) {
+    snap = mock_robot.GetSnapshot();
+    if (snap.healthy.has_value() && snap.layout_error.has_value() &&
+        snap.cam_healthy.count("front-left") == 1 &&
+        snap.cam_has_target.count("front-left") == 1 &&
+        snap.cam_pose_trust.count("front-left") == 1 &&
+        snap.cam_observation.count("front-left") == 1) {
+      observed = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  }
+  ASSERT_TRUE(observed);
+  ASSERT_TRUE(snap.healthy.has_value());
+  EXPECT_FALSE(*snap.healthy);
+  ASSERT_TRUE(snap.layout_error.has_value());
+  EXPECT_NE(snap.layout_error->find("extrinsics"), std::string::npos);
+  EXPECT_FALSE(snap.cam_healthy["front-left"]);
+  EXPECT_FALSE(snap.cam_has_target["front-left"]);
+  EXPECT_EQ(snap.cam_pose_trust["front-left"], "invalid_extrinsics");
+  EXPECT_FALSE(snap.cam_observation["front-left"].valid);
+  EXPECT_FALSE(snap.fused_has_target);
+  if (snap.fused_observation.has_value()) {
+    EXPECT_FALSE(snap.fused_observation->valid);
+  }
+  EXPECT_TRUE(snap.cam_pose3d.count("front-left") == 0);
 
   srv.Stop();
   mock_robot.Stop();

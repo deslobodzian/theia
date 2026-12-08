@@ -214,6 +214,10 @@ TEST(PathResolutionTest, ResolvesRelativePathsForBazelRun) {
 TEST(FusionEngineTest, MultiCamFusionDisagreementAndExclusions) {
   FieldLayout empty_layout;
 
+  PerCameraFusionInput default_in;
+  EXPECT_FALSE(default_in.extrinsics.has_value());
+  EXPECT_FALSE(HasValidExtrinsics(default_in.extrinsics));
+
   auto make_cam = [](const std::string& key, const std::string& name, double x,
                      double y, double yaw, bool cal = true, double age = 10.0) {
     PerCameraFusionInput in;
@@ -221,6 +225,7 @@ TEST(FusionEngineTest, MultiCamFusionDisagreementAndExclusions) {
     in.name = name;
     in.enabled = true;
     in.calibrated_for_resolution = cal;
+    in.extrinsics = CameraExtrinsics{};
     in.frame_age_ms = age;
     in.capture_time_ns = 1'000'000'000LL;
     in.pose_trust = cal ? "multi_tag" : "uncalibrated";
@@ -791,6 +796,8 @@ TEST(VisionServerTest, MultiCamJpegVis2PersistenceHotplugAndFaults) {
     offline_cam.usb_port = "USB-C Port 9";
     offline_cam.enabled = true;
     offline_cam.requested_mode = CameraMode{1280, 720, 60.0, PixelFormat::kGray8};
+    offline_cam.extrinsics =
+        CameraExtrinsics::FromXyzYprDeg(0.25, 0.0, 0.45, 0.0, -5.0, 0.0);
     CalibrationRecord rec;
     rec.camera_model = gpu_apriltags::CameraModel::make_pinhole(
         700.0, 700.0, 640.0, 360.0, 1280, 720);
@@ -1760,6 +1767,7 @@ TEST(FusionEngineTest, ClockInjectionWindowAndPositionYawCovarianceInvariance) {
   PerCameraFusionInput c0, c1, c2;
   c0.stable_key = "k0";
   c0.name = "c0";
+  c0.extrinsics = CameraExtrinsics{};
   c0.capture_time_ns = 2'000'000'000LL;
   c0.pose_trust = "multi_tag";
   c0.result.pose.valid = true;
@@ -4703,6 +4711,731 @@ TEST(VisionServerTest,
   }
 
   srv.Stop();
+  std::filesystem::remove_all(tmp_root);
+}
+
+class TagEmittingLiveSource final : public CameraSource {
+ public:
+  TagEmittingLiveSource(CameraSourceConfig cfg, std::vector<uint8_t> frame_gray,
+                        std::shared_ptr<std::atomic<bool>> emit_enabled = nullptr)
+      : cfg_(std::move(cfg)),
+        frame_gray_(std::move(frame_gray)),
+        emit_enabled_(std::move(emit_enabled)) {
+    mode_.width = cfg_.width > 0 ? cfg_.width : 1280;
+    mode_.height = cfg_.height > 0 ? cfg_.height : 720;
+    mode_.fps = cfg_.fps > 0.0 ? cfg_.fps : 30.0;
+    mode_.format = PixelFormat::kGray8;
+  }
+  ~TagEmittingLiveSource() override { Stop(); }
+
+  uint32_t camera_id() const override { return cfg_.camera_id; }
+  std::string device_id() const override { return cfg_.device_path; }
+  std::string name() const override { return cfg_.name; }
+  std::string stable_key() const override { return cfg_.stable_key; }
+  std::vector<CameraMode> SupportedModes() const override { return {mode_}; }
+  CameraMode CurrentMode() const override { return mode_; }
+  bool SetMode(const CameraMode& m) override {
+    mode_ = m;
+    return true;
+  }
+  CameraControls GetControls() const override { return cfg_.controls; }
+  bool SetControls(const CameraControls& c) override {
+    cfg_.controls = c;
+    return true;
+  }
+  void SetFrameCallback(FrameCallback cb) override {
+    std::lock_guard lk(cb_mu_);
+    cb_ = std::move(cb);
+  }
+  void SetConnectionCallback(ConnectionCallback) override {}
+  bool Start() override {
+    if (running_.exchange(true, std::memory_order_acq_rel)) return true;
+    worker_ = std::thread([this]() {
+      uint64_t seq = 0;
+      while (running_.load(std::memory_order_acquire)) {
+        if (!emit_enabled_ || emit_enabled_->load(std::memory_order_acquire)) {
+          FrameCallback cb;
+          {
+            std::lock_guard lk(cb_mu_);
+            cb = cb_;
+          }
+          if (cb) {
+            FrameMetadata meta;
+            meta.camera_id = cfg_.camera_id;
+            meta.sequence_number = ++seq;
+            meta.capture_time_ns = steady_now_ns();
+            meta.raw_timestamp_ns = meta.capture_time_ns;
+            meta.timestamp_kind = TimestampKind::kExposure;
+            meta.width = mode_.width;
+            meta.height = mode_.height;
+            meta.stride = mode_.width;
+            meta.format = PixelFormat::kGray8;
+            cb(Frame::Borrowed(meta, frame_gray_.data(), frame_gray_.size()));
+          }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+      }
+    });
+    return true;
+  }
+  void Stop() override {
+    if (!running_.exchange(false, std::memory_order_acq_rel)) return;
+    if (worker_.joinable()) worker_.join();
+  }
+  bool IsRunning() const override {
+    return running_.load(std::memory_order_acquire);
+  }
+  bool IsConnected() const override {
+    return running_.load(std::memory_order_acquire);
+  }
+
+ private:
+  CameraSourceConfig cfg_;
+  std::vector<uint8_t> frame_gray_;
+  std::shared_ptr<std::atomic<bool>> emit_enabled_;
+  CameraMode mode_;
+  std::mutex cb_mu_;
+  FrameCallback cb_;
+  std::atomic<bool> running_{false};
+  std::thread worker_;
+};
+
+nlohmann::json BuildOpenCvImportPayload(const gpu_apriltags::CameraModel& cm) {
+  return {
+      {"format", "opencv"},
+      {"data",
+       {{"image_width", cm.width},
+        {"image_height", cm.height},
+        {"distortion_model", "brown_conrady"},
+        {"camera_matrix",
+         {{"rows", 3},
+          {"cols", 3},
+          {"data",
+           {cm.fx, 0.0, cm.cx, 0.0, cm.fy, cm.cy, 0.0, 0.0, 1.0}}}},
+        {"dist_coeffs",
+         {{"rows", 1}, {"cols", 5}, {"data", {0.0, 0.0, 0.0, 0.0, 0.0}}}},
+        {"reproj_error_px", 0.12}}},
+  };
+}
+
+TEST(VisionServerTest,
+     LiveNewCameraWithoutSavedEntryStartsAbsentMountAndPersistsNullAcrossRestart) {
+  const auto tmp_root = std::filesystem::temp_directory_path() /
+                        "vision_server_live_absent_mount_test";
+  std::filesystem::remove_all(tmp_root);
+  std::filesystem::create_directories(tmp_root);
+
+  const FieldLayout layout = MakeDefaultDemoFieldLayout(0.1651);
+  const auto cam_model = gpu_apriltags::CameraModel::make_pinhole(
+      760.0, 760.0, 640.0, 360.0, 1280, 720);
+  const auto true_ext =
+      CameraExtrinsics::FromXyzYprDeg(0.25, 0.0, 0.48, 0.0, -5.0, 0.0);
+  std::vector<uint8_t> tag_gray;
+  ASSERT_GE(RenderFieldTagsGray8(layout, cam_model, true_ext,
+                                 MakeFieldRobotPose(2.5, 4.0, 0.04, 0.0),
+                                 tag_gray)
+                .size(),
+            2u);
+
+  const auto cfg_path = tmp_root / "vision_config.json";
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = false;
+  cfg.width = 1280;
+  cfg.height = 720;
+  cfg.fps = 30.0;
+  cfg.field_layout_path = "demo-arena";
+  cfg.config_path = cfg_path;
+  cfg.record_dir = tmp_root / "rec1";
+  cfg.load_persisted_config = false;
+  cfg.nt4_config.enabled = false;
+  cfg.enumerate_devices_fn = []() -> std::vector<CaptureDevice> {
+    CaptureDevice d;
+    d.id = "live-dev-1";
+    d.stable_key = "usb-live-unmounted";
+    d.name = "front-left";
+    d.usb_port = "USB-C Port 1";
+    return {d};
+  };
+  cfg.camera_source_factory = [tag_gray](const CameraSourceConfig& scfg) {
+    return std::make_unique<TagEmittingLiveSource>(scfg, tag_gray);
+  };
+
+  auto wait_state_frames = [](uint16_t port, uint64_t min_frames,
+                              bool require_calibrated) {
+    nlohmann::json st;
+    for (int i = 0; i < 120; ++i) {
+      auto r = DoHttp(port, "GET", "/api/state");
+      if (r.status == 200) {
+        st = nlohmann::json::parse(r.body);
+        if (st["cameras"].size() == 1u &&
+            st["cameras"][0]["frames_processed"].get<uint64_t>() >=
+                min_frames &&
+            (!require_calibrated ||
+             st["cameras"][0]["calibrated_for_resolution"].get<bool>()) &&
+            !st["fusion"]["per_camera_poses"].empty()) {
+          return st;
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return st;
+  };
+
+  auto assert_absent_mount_state = [](const nlohmann::json& st,
+                                      const std::string& phase) {
+    ASSERT_EQ(st["cameras"].size(), 1u) << phase;
+    const auto& cam = st["cameras"][0];
+    EXPECT_TRUE(cam["extrinsics"].is_null()) << phase;
+    EXPECT_FALSE(cam["extrinsics_valid"].get<bool>()) << phase;
+    EXPECT_FALSE(cam["extrinsics_error"].get<std::string>().empty()) << phase;
+    ASSERT_FALSE(cam["latest_result"].is_null()) << phase;
+    EXPECT_FALSE(cam["latest_result"]["pose"]["valid"].get<bool>()) << phase;
+    EXPECT_EQ(cam["latest_result"].value("error", ""), "invalid_extrinsics")
+        << phase;
+    EXPECT_FALSE(st["fusion"]["valid"].get<bool>()) << phase;
+    ASSERT_FALSE(st["fusion"]["per_camera_poses"].empty()) << phase;
+    EXPECT_EQ(st["fusion"]["per_camera_poses"][0]["exclude_reason"],
+              "invalid_extrinsics")
+        << phase;
+  };
+
+  {
+    VisionServer srv(cfg);
+    ASSERT_TRUE(srv.Start());
+    const uint16_t port = srv.bound_port();
+
+    const auto boot_st = wait_state_frames(port, 1u, false);
+    assert_absent_mount_state(boot_st, "live boot without saved entry");
+
+    // Save before calibration too: disk JSON must never invent a mount.
+    ASSERT_EQ(DoHttp(port, "POST", "/api/config/save", "{}").status, 200);
+    {
+      nlohmann::json disk_before_cal;
+      std::ifstream(cfg_path) >> disk_before_cal;
+      const auto& dcam =
+          disk_before_cal.at("cameras").at("usb-live-unmounted");
+      EXPECT_TRUE(dcam.at("extrinsics").is_null());
+      EXPECT_FALSE(dcam.at("extrinsics_valid").get<bool>());
+    }
+
+    // Import valid intrinsics so calibration is active and the ONLY thing
+    // blocking pose solving/fusion is the absent camera mount.
+    auto imp = DoHttp(port, "POST",
+                      "/api/cameras/usb-live-unmounted/calibrate/import",
+                      BuildOpenCvImportPayload(cam_model).dump());
+    ASSERT_EQ(imp.status, 200) << imp.body;
+
+    const uint64_t prev_frames =
+        boot_st["cameras"][0]["frames_processed"].get<uint64_t>();
+    const auto cal_st = wait_state_frames(port, prev_frames + 2u, true);
+    EXPECT_TRUE(cal_st["cameras"][0]["calibrated_for_resolution"].get<bool>());
+    assert_absent_mount_state(cal_st, "live after calibration import");
+
+    auto save_r = DoHttp(port, "POST", "/api/config/save", "{}");
+    ASSERT_EQ(save_r.status, 200);
+    const auto save_st = nlohmann::json::parse(save_r.body);
+    ASSERT_TRUE(save_st["config_warnings"].is_array());
+    EXPECT_FALSE(save_st["config_warnings"].empty());
+
+    nlohmann::json disk_json;
+    { std::ifstream(cfg_path) >> disk_json; }
+    const auto& dcam = disk_json.at("cameras").at("usb-live-unmounted");
+    EXPECT_TRUE(dcam.at("extrinsics").is_null());
+    EXPECT_FALSE(dcam.at("extrinsics_valid").get<bool>());
+
+    srv.Stop();
+  }
+
+  // Restart on the saved file: STILL extrinsics == null, extrinsics_valid == false,
+  // and no valid pose published.
+  {
+    cfg.load_persisted_config = true;
+    cfg.record_dir = tmp_root / "rec2";
+    VisionServer srv2(cfg);
+    ASSERT_TRUE(srv2.Start());
+    const uint16_t port2 = srv2.bound_port();
+
+    const auto st2 = wait_state_frames(port2, 1u, true);
+    EXPECT_TRUE(st2["cameras"][0]["calibrated_for_resolution"].get<bool>());
+    ASSERT_TRUE(st2["config_warnings"].is_array());
+    EXPECT_FALSE(st2["config_warnings"].empty());
+    assert_absent_mount_state(st2, "live restart on saved config");
+
+    srv2.Stop();
+  }
+
+  std::filesystem::remove_all(tmp_root);
+}
+
+TEST(VisionServerTest,
+     HotpluggedLiveCameraStartsAbsentMountSyncsNt4HealthAndPersistsNull) {
+  const auto tmp_root = std::filesystem::temp_directory_path() /
+                        "vision_server_hotplug_absent_mount_test";
+  std::filesystem::remove_all(tmp_root);
+  std::filesystem::create_directories(tmp_root);
+
+  // Minimal local NT4 mock server recording /vision/healthy, /vision/layout_error,
+  // and /vision/hotplug-cam/healthy to confirm SyncNt4HealthLocked() fires on
+  // hot-plug insertion before frames arrive.
+  int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(lfd, 0);
+  int one = 1;
+  ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  ASSERT_EQ(::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+  socklen_t alen = sizeof(addr);
+  ASSERT_EQ(::getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &alen), 0);
+  const uint16_t nt_port = ntohs(addr.sin_port);
+  ASSERT_EQ(::listen(lfd, 2), 0);
+  {
+    const int fl = ::fcntl(lfd, F_GETFL, 0);
+    if (fl >= 0) ::fcntl(lfd, F_SETFL, fl | O_NONBLOCK);
+  }
+
+  std::atomic<bool> nt_stop{false};
+  std::mutex nt_mu;
+  std::optional<bool> healthy_val;
+  std::optional<std::string> layout_err_val;
+  std::optional<bool> cam_healthy_val;
+  std::thread nt_thread;
+  struct NtGuard {
+    std::atomic<bool>& stop;
+    int& fd;
+    std::thread& th;
+    ~NtGuard() {
+      stop.store(true, std::memory_order_release);
+      if (fd >= 0) {
+        ::shutdown(fd, SHUT_RDWR);
+        ::close(fd);
+        fd = -1;
+      }
+      if (th.joinable()) th.join();
+    }
+  } nt_guard{nt_stop, lfd, nt_thread};
+
+  nt_thread = std::thread([&]() {
+    int cfd = -1;
+    while (!nt_stop.load(std::memory_order_acquire)) {
+      pollfd pfd{.fd = lfd, .events = POLLIN, .revents = 0};
+      if (::poll(&pfd, 1, 20) > 0) {
+        cfd = ::accept(lfd, nullptr, nullptr);
+        if (cfd >= 0) break;
+      }
+    }
+    if (cfd < 0) return;
+    const int fl = ::fcntl(cfd, F_GETFL, 0);
+    if (fl >= 0) ::fcntl(cfd, F_SETFL, fl & ~O_NONBLOCK);
+    timeval tv{.tv_sec = 0, .tv_usec = 15000};
+    ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    std::string req;
+    char hbuf[1024];
+    while (!nt_stop.load(std::memory_order_acquire) &&
+           req.find("\r\n\r\n") == std::string::npos) {
+      const ssize_t n = ::recv(cfd, hbuf, sizeof(hbuf), 0);
+      if (n > 0) req.append(hbuf, static_cast<size_t>(n));
+      else if (n == 0) { ::close(cfd); return; }
+    }
+    const auto kpos = req.find("Sec-WebSocket-Key: ");
+    if (kpos == std::string::npos) { ::close(cfd); return; }
+    const auto kend = req.find("\r\n", kpos);
+    const std::string key = req.substr(kpos + 19, kend - (kpos + 19));
+    const std::string resp =
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+        "Connection: Upgrade\r\nSec-WebSocket-Accept: " +
+        nt4::ComputeWebSocketAcceptKey(key) +
+        "\r\nSec-WebSocket-Protocol: v4.1.networktables.first.wpi.edu\r\n\r\n";
+    ::send(cfd, resp.data(), resp.size(), 0);
+
+    std::unordered_map<int32_t, std::string> pubuid_to_name;
+    std::vector<uint8_t> rx;
+    while (!nt_stop.load(std::memory_order_acquire)) {
+      uint8_t buf[4096];
+      const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+      if (n == 0) break;
+      if (n < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+        break;
+      }
+      rx.insert(rx.end(), buf, buf + n);
+      nt4::WsFrame wf;
+      while (nt4::TryDecodeWsFrame(rx, wf)) {
+        if (wf.opcode == nt4::WsOpcode::kText) {
+          try {
+            const auto arr =
+                nlohmann::json::parse(wf.payload.begin(), wf.payload.end());
+            if (arr.is_array()) {
+              for (const auto& msg : arr) {
+                if (msg.value("method", "") == "publish" &&
+                    msg.contains("params")) {
+                  const auto& p = msg["params"];
+                  pubuid_to_name[p.value("pubuid", 0)] = p.value("name", "");
+                }
+              }
+            }
+          } catch (...) {
+          }
+        } else if (wf.opcode == nt4::WsOpcode::kBinary) {
+          std::vector<nt4::Nt4BinaryFrame> dfs;
+          if (nt4::DecodeNt4DataFrames(wf.payload.data(), wf.payload.size(),
+                                       dfs)) {
+            for (const auto& df : dfs) {
+              if (df.topic_id == -1 &&
+                  std::holds_alternative<int64_t>(df.value)) {
+                const int64_t tx_us = std::get<int64_t>(df.value);
+                const int64_t srv_us = steady_now_ns() / 1000LL;
+                auto rmp = nt4::EncodeNt4DataFrame(nt4::Nt4BinaryFrame{
+                    -1, srv_us, static_cast<int32_t>(nt4::Nt4TypeId::kInt),
+                    tx_us});
+                auto rws = nt4::EncodeWsFrame(nt4::WsOpcode::kBinary, rmp.data(),
+                                              rmp.size(), false);
+                ::send(cfd, rws.data(), rws.size(), 0);
+                continue;
+              }
+              auto it = pubuid_to_name.find(static_cast<int32_t>(df.topic_id));
+              if (it == pubuid_to_name.end()) continue;
+              if (it->second == "/vision/healthy" &&
+                  std::holds_alternative<bool>(df.value)) {
+                std::lock_guard lk(nt_mu);
+                healthy_val = std::get<bool>(df.value);
+              } else if (it->second == "/vision/layout_error" &&
+                         std::holds_alternative<std::string>(df.value)) {
+                std::lock_guard lk(nt_mu);
+                layout_err_val = std::get<std::string>(df.value);
+              } else if (it->second == "/vision/hotplug-cam/healthy" &&
+                         std::holds_alternative<bool>(df.value)) {
+                std::lock_guard lk(nt_mu);
+                cam_healthy_val = std::get<bool>(df.value);
+              }
+            }
+          }
+        }
+      }
+    }
+    ::close(cfd);
+  });
+
+  const FieldLayout layout = MakeDefaultDemoFieldLayout(0.1651);
+  const auto cam_model = gpu_apriltags::CameraModel::make_pinhole(
+      760.0, 760.0, 640.0, 360.0, 1280, 720);
+  const auto true_ext =
+      CameraExtrinsics::FromXyzYprDeg(0.25, 0.0, 0.48, 0.0, -5.0, 0.0);
+  std::vector<uint8_t> tag_gray;
+  ASSERT_GE(RenderFieldTagsGray8(layout, cam_model, true_ext,
+                                 MakeFieldRobotPose(2.5, 4.0, 0.04, 0.0),
+                                 tag_gray)
+                .size(),
+            2u);
+
+  std::atomic<bool> hotplug_plugged{false};
+  auto emit_frames = std::make_shared<std::atomic<bool>>(false);
+  const auto cfg_path = tmp_root / "vision_config.json";
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = false;
+  cfg.width = 1280;
+  cfg.height = 720;
+  cfg.fps = 30.0;
+  cfg.field_layout_path = "demo-arena";
+  cfg.config_path = cfg_path;
+  cfg.record_dir = tmp_root / "rec1";
+  cfg.load_persisted_config = false;
+  cfg.nt4_config.enabled = true;
+  cfg.nt4_config.server_host = "127.0.0.1";
+  cfg.nt4_config.server_port = nt_port;
+  cfg.nt4_config.reconnect_interval_ms = 50;
+  cfg.nt4_enabled_override = true;
+  cfg.nt4_host_override = true;
+  cfg.nt4_port_override = true;
+  cfg.enumerate_devices_fn = [&]() -> std::vector<CaptureDevice> {
+    if (!hotplug_plugged.load(std::memory_order_acquire)) return {};
+    CaptureDevice d;
+    d.id = "hotplug-dev-1";
+    d.stable_key = "usb-hotplug-cam1";
+    d.name = "hotplug-cam";
+    d.usb_port = "USB-C Port 2";
+    return {d};
+  };
+  cfg.camera_source_factory =
+      [tag_gray, emit_frames](const CameraSourceConfig& scfg) {
+        return std::make_unique<TagEmittingLiveSource>(scfg, tag_gray,
+                                                       emit_frames);
+      };
+
+  {
+    VisionServer srv(cfg);
+    ASSERT_TRUE(srv.Start());
+    const uint16_t port = srv.bound_port();
+
+    bool nt_synced = false;
+    for (int i = 0; i < 120; ++i) {
+      auto r = DoHttp(port, "GET", "/api/state");
+      if (r.status == 200) {
+        const auto j = nlohmann::json::parse(r.body);
+        if (j["nt4"]["clock_synced"].get<bool>() && j["cameras"].empty()) {
+          nt_synced = true;
+          break;
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    ASSERT_TRUE(nt_synced);
+
+    // Hot-plug camera with frame emission still disabled so we specifically
+    // observe SyncNt4HealthLocked() firing at hot-plug insertion time.
+    hotplug_plugged.store(true, std::memory_order_release);
+    auto rescan_r = DoHttp(port, "POST", "/api/cameras/rescan", "{}");
+    ASSERT_EQ(rescan_r.status, 200);
+    const auto rescan_st = nlohmann::json::parse(rescan_r.body);
+    ASSERT_EQ(rescan_st["cameras"].size(), 1u);
+    EXPECT_TRUE(rescan_st["cameras"][0]["extrinsics"].is_null());
+    EXPECT_FALSE(rescan_st["cameras"][0]["extrinsics_valid"].get<bool>());
+    EXPECT_FALSE(
+        rescan_st["cameras"][0]["extrinsics_error"].get<std::string>().empty());
+    EXPECT_EQ(rescan_st["cameras"][0]["frames_processed"].get<uint64_t>(), 0u);
+
+    bool saw_nt_health = false;
+    for (int i = 0; i < 100; ++i) {
+      {
+        std::lock_guard lk(nt_mu);
+        if (healthy_val.has_value() && !*healthy_val &&
+            layout_err_val.has_value() &&
+            layout_err_val->find("hotplug-cam") != std::string::npos) {
+          saw_nt_health = true;
+          break;
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    EXPECT_TRUE(saw_nt_health);
+
+    // Enable AprilTag frames and import valid calibration: mount must stay
+    // absent and produce NO valid pose or fusion, and per-camera NT4 health
+    // reports false.
+    emit_frames->store(true, std::memory_order_release);
+    ASSERT_EQ(DoHttp(port, "POST",
+                     "/api/cameras/usb-hotplug-cam1/calibrate/import",
+                     BuildOpenCvImportPayload(cam_model).dump())
+                  .status,
+              200);
+
+    nlohmann::json st;
+    for (int i = 0; i < 120; ++i) {
+      st = nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+      if (st["cameras"].size() == 1u &&
+          st["cameras"][0]["frames_processed"].get<uint64_t>() >= 2u &&
+          st["cameras"][0]["calibrated_for_resolution"].get<bool>() &&
+          !st["fusion"]["per_camera_poses"].empty()) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    bool saw_cam_unhealthy = false;
+    for (int i = 0; i < 100; ++i) {
+      {
+        std::lock_guard lk(nt_mu);
+        if (cam_healthy_val.has_value() && !*cam_healthy_val) {
+          saw_cam_unhealthy = true;
+          break;
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    EXPECT_TRUE(saw_cam_unhealthy);
+    ASSERT_EQ(st["cameras"].size(), 1u);
+    EXPECT_TRUE(st["cameras"][0]["calibrated_for_resolution"].get<bool>());
+    EXPECT_TRUE(st["cameras"][0]["extrinsics"].is_null());
+    EXPECT_FALSE(st["cameras"][0]["extrinsics_valid"].get<bool>());
+    ASSERT_FALSE(st["cameras"][0]["latest_result"].is_null());
+    EXPECT_FALSE(st["cameras"][0]["latest_result"]["pose"]["valid"].get<bool>());
+    EXPECT_FALSE(st["fusion"]["valid"].get<bool>());
+    EXPECT_EQ(st["fusion"]["per_camera_poses"][0]["exclude_reason"],
+              "invalid_extrinsics");
+
+    ASSERT_EQ(DoHttp(port, "POST", "/api/config/save", "{}").status, 200);
+    nlohmann::json disk_json;
+    { std::ifstream(cfg_path) >> disk_json; }
+    EXPECT_TRUE(
+        disk_json.at("cameras").at("usb-hotplug-cam1").at("extrinsics").is_null());
+    EXPECT_FALSE(disk_json.at("cameras")
+                     .at("usb-hotplug-cam1")
+                     .at("extrinsics_valid")
+                     .get<bool>());
+    srv.Stop();
+  }
+
+  // Restart on saved file: STILL extrinsics == null and publishes nothing.
+  {
+    cfg.load_persisted_config = true;
+    cfg.nt4_config.enabled = false;
+    cfg.record_dir = tmp_root / "rec2";
+    VisionServer srv2(cfg);
+    ASSERT_TRUE(srv2.Start());
+    nlohmann::json st2;
+    for (int i = 0; i < 120; ++i) {
+      st2 = nlohmann::json::parse(
+          DoHttp(srv2.bound_port(), "GET", "/api/state").body);
+      if (st2["cameras"].size() == 1u &&
+          st2["cameras"][0]["frames_processed"].get<uint64_t>() >= 1u &&
+          st2["cameras"][0]["calibrated_for_resolution"].get<bool>() &&
+          !st2["fusion"]["per_camera_poses"].empty()) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    ASSERT_EQ(st2["cameras"].size(), 1u);
+    EXPECT_TRUE(st2["cameras"][0]["extrinsics"].is_null());
+    EXPECT_FALSE(st2["cameras"][0]["extrinsics_valid"].get<bool>());
+    EXPECT_FALSE(st2["cameras"][0]["latest_result"]["pose"]["valid"].get<bool>());
+    EXPECT_FALSE(st2["fusion"]["valid"].get<bool>());
+    srv2.Stop();
+  }
+
+  std::filesystem::remove_all(tmp_root);
+}
+
+TEST(VisionServerTest,
+     ReplayWithNullMountingStartsAbsentMountAndPersistsNullAcrossRestart) {
+  const auto tmp_root = std::filesystem::temp_directory_path() /
+                        "vision_server_replay_null_mount_test";
+  std::filesystem::remove_all(tmp_root);
+  const auto replay_dir = tmp_root / "rec";
+  std::filesystem::create_directories(replay_dir);
+
+  const FieldLayout layout = MakeDefaultDemoFieldLayout(0.1651);
+  const auto cam_model = gpu_apriltags::CameraModel::make_pinhole(
+      520.0, 520.0, 320.0, 240.0, 640, 480);
+  const auto true_ext =
+      CameraExtrinsics::FromXyzYprDeg(0.25, 0.0, 0.48, 0.0, -5.0, 0.0);
+  std::vector<uint8_t> gray;
+  ASSERT_GE(RenderFieldTagsGray8(layout, cam_model, true_ext,
+                                 MakeFieldRobotPose(2.2, 4.0, 0.04, 0.0), gray)
+                .size(),
+            2u);
+  {
+    FrameRecorder rec({.output_dir = replay_dir});
+    PipelineConfig pcfg;
+    pcfg.camera_id = 0;
+    pcfg.camera_name = "front-left";
+    pcfg.camera_model = cam_model;
+    pcfg.layout = layout;
+    ASSERT_FALSE(pcfg.extrinsics.has_value());
+    for (int i = 0; i < 3; ++i) {
+      const int64_t ts_ns = 10'000'000'000LL + i * 40'000'000LL;
+      FrameMetadata meta;
+      meta.camera_id = 0;
+      meta.sequence_number = static_cast<uint64_t>(i + 1);
+      meta.capture_time_ns = ts_ns;
+      meta.width = 640;
+      meta.height = 480;
+      meta.stride = 640;
+      meta.format = PixelFormat::kGray8;
+      FrameResult res;
+      res.camera_id = 0;
+      res.camera_name = "front-left";
+      res.sequence_number = meta.sequence_number;
+      res.capture_time_ns = ts_ns;
+      res.width = 640;
+      res.height = 480;
+      res.success = true;
+      ASSERT_TRUE(rec.WriteNow(Frame::Borrowed(meta, gray.data(), gray.size()),
+                               res, pcfg, "sampled"));
+    }
+    rec.Flush();
+  }
+  const auto recorded = LoadRecordedFrames(replay_dir);
+  ASSERT_EQ(recorded.size(), 3u);
+  ASSERT_TRUE(recorded[0].metadata.at("mounting").is_null());
+
+  const auto cfg_path = tmp_root / "replay_cfg.json";
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.replay_dir = replay_dir;
+  cfg.replay_fps = 25.0;
+  cfg.replay_loop = true;
+  cfg.replay_publish_nt = false;
+  cfg.field_layout_path = "demo-arena";
+  cfg.config_path = cfg_path;
+  cfg.record_dir = tmp_root / "out_rec1";
+  cfg.load_persisted_config = false;
+  cfg.nt4_config.enabled = false;
+
+  auto wait_replay_frames = [](uint16_t port) {
+    nlohmann::json st;
+    for (int i = 0; i < 120; ++i) {
+      auto r = DoHttp(port, "GET", "/api/state");
+      if (r.status == 200) {
+        st = nlohmann::json::parse(r.body);
+        if (st["cameras"].size() == 1u &&
+            st["cameras"][0]["frames_processed"].get<uint64_t>() >= 1u &&
+            !st["fusion"]["per_camera_poses"].empty()) {
+          return st;
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return st;
+  };
+
+  auto assert_replay_absent = [](const nlohmann::json& st,
+                                 const std::string& phase) {
+    ASSERT_EQ(st["cameras"].size(), 1u) << phase;
+    const auto& cam = st["cameras"][0];
+    EXPECT_TRUE(cam["calibrated_for_resolution"].get<bool>()) << phase;
+    EXPECT_TRUE(cam["extrinsics"].is_null()) << phase;
+    EXPECT_FALSE(cam["extrinsics_valid"].get<bool>()) << phase;
+    EXPECT_FALSE(cam["extrinsics_error"].get<std::string>().empty()) << phase;
+    ASSERT_FALSE(cam["latest_result"].is_null()) << phase;
+    EXPECT_FALSE(cam["latest_result"]["pose"]["valid"].get<bool>()) << phase;
+    EXPECT_EQ(cam["latest_result"].value("error", ""), "invalid_extrinsics")
+        << phase;
+    EXPECT_FALSE(st["fusion"]["valid"].get<bool>()) << phase;
+    ASSERT_FALSE(st["fusion"]["per_camera_poses"].empty()) << phase;
+    EXPECT_EQ(st["fusion"]["per_camera_poses"][0]["exclude_reason"],
+              "invalid_extrinsics")
+        << phase;
+  };
+
+  {
+    VisionServer srv(cfg);
+    ASSERT_TRUE(srv.Start());
+    const uint16_t port = srv.bound_port();
+    const auto st = wait_replay_frames(port);
+    assert_replay_absent(st, "initial replay mounting:null");
+
+    auto save_r = DoHttp(port, "POST", "/api/config/save", "{}");
+    ASSERT_EQ(save_r.status, 200);
+    const auto save_st = nlohmann::json::parse(save_r.body);
+    ASSERT_TRUE(save_st["config_warnings"].is_array());
+    EXPECT_FALSE(save_st["config_warnings"].empty());
+
+    nlohmann::json disk_json;
+    { std::ifstream(cfg_path) >> disk_json; }
+    const auto& dcam = disk_json.at("cameras").at("replay-front-left");
+    EXPECT_TRUE(dcam.at("extrinsics").is_null());
+    EXPECT_FALSE(dcam.at("extrinsics_valid").get<bool>());
+    srv.Stop();
+  }
+
+  {
+    cfg.load_persisted_config = true;
+    cfg.record_dir = tmp_root / "out_rec2";
+    VisionServer srv2(cfg);
+    ASSERT_TRUE(srv2.Start());
+    const auto st2 = wait_replay_frames(srv2.bound_port());
+    ASSERT_TRUE(st2["config_warnings"].is_array());
+    EXPECT_FALSE(st2["config_warnings"].empty());
+    assert_replay_absent(st2, "replay restart on saved config");
+    srv2.Stop();
+  }
+
   std::filesystem::remove_all(tmp_root);
 }
 
