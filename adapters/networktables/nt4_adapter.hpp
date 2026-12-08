@@ -36,6 +36,10 @@ struct NetworkTablesConfig {
   std::string gyro_rotation2d_topic;
   // Publishes <table_prefix>/demo retained boolean on NT4.
   bool demo_mode{false};
+  // Field layout health published as <table_prefix>/healthy (boolean) and
+  // <table_prefix>/layout_error (string).
+  bool layout_valid{true};
+  std::string layout_load_error;
   // Optional monotonic clock source (defaults to steady_now_ns).
   ClockFn clock_fn;
 };
@@ -97,6 +101,7 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
                     const CameraTelemetry& status) override;
   void PublishFusedPose(const FusedPoseUpdate& fused);
   void PublishDemoMode(bool demo_mode);
+  void SetLayoutStatus(bool layout_valid, std::string layout_load_error = {});
   // Sends NT4 unpublish for all topics belonging to a renamed/disabled camera.
   void UnpublishCamera(std::string_view camera_name_or_slug);
 

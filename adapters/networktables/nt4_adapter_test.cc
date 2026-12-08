@@ -754,8 +754,28 @@ TEST(Nt4WireTest, RejectsOverflowWsFramesAndTruncatedMessagePackArrays) {
   EXPECT_FALSE(TryDecodeWsFrame(masked_wrap_ws, ws_out));
   EXPECT_TRUE(masked_wrap_ws.empty());
 
-  // 4. MpReader::Has(n) boundary: fixarray(n = 3) precedes only 2 items
-  //    (Has(1) passes, Has(3) fails cleanly).
+  // 4. MpReader::Has(n) boundary: direct 2-byte buffer check AND
+  //    DecodeNt4DataFrames check where Has(3) on 2 remaining bytes MUST fail
+  //    (mutating Has(size_t n) to Has(1) fails both!).
+  const uint8_t two_bytes[2] = {0x93u, 0x01u};
+  MpReader mp_reader{two_bytes, sizeof(two_bytes), 0};
+  EXPECT_TRUE(mp_reader.Has(1));
+  EXPECT_TRUE(mp_reader.Has(2));
+  EXPECT_FALSE(mp_reader.Has(3));
+
+  const std::vector<uint8_t> fixstr3_two_bytes = {
+      0x94u, 0x01u, 0x00u, 0x04u, 0xA3u, 'a', 'b'};
+  dfs.clear();
+  EXPECT_FALSE(DecodeNt4DataFrames(fixstr3_two_bytes.data(),
+                                   fixstr3_two_bytes.size(), dfs));
+
+  const std::vector<uint8_t> bin3_two_bytes = {
+      0x94u, 0x01u, 0x00u, 0x05u, 0xC4u, 0x03u, 0x01u, 0x02u};
+  dfs.clear();
+  EXPECT_FALSE(DecodeNt4DataFrames(bin3_two_bytes.data(),
+                                   bin3_two_bytes.size(), dfs));
+
+  //    fixarray(n = 3) precedes only 2 items
   //    [topic_id=1, ts=0, type_id=18 (int[]), fixarray(3)=0x93, 0x01, 0x02]
   const std::vector<uint8_t> fixarray3_two_items = {
       0x94u, 0x01u, 0x00u, 0x12u, 0x93u, 0x01u, 0x02u};
@@ -812,7 +832,8 @@ TEST(Nt4WireTest, PropertyAndFuzzTestsWsAndMessagePack) {
     }
   }
 
-  // 2. Property test: valid Nt4BinaryFrame round-trips across all value types.
+  // 2. Property test: valid Nt4BinaryFrame round-trips across all value types
+  //    with full structural equality (topic_id, timestamp_us, type_id, value).
   const std::vector<Nt4BinaryFrame> seed_frames = {
       {1, 1000LL, static_cast<int32_t>(Nt4TypeId::kBoolean), true},
       {2, -42LL, static_cast<int32_t>(Nt4TypeId::kDouble), 3.1415926535},
@@ -828,19 +849,93 @@ TEST(Nt4WireTest, PropertyAndFuzzTestsWsAndMessagePack) {
       {9, 1213LL, static_cast<int32_t>(Nt4TypeId::kStringArray),
        std::vector<std::string>{"camA", "camB"}},
   };
+  auto assert_frames_equal = [](const Nt4BinaryFrame& a,
+                                const Nt4BinaryFrame& b) {
+    EXPECT_EQ(a.topic_id, b.topic_id);
+    EXPECT_EQ(a.timestamp_us, b.timestamp_us);
+    EXPECT_EQ(a.type_id, b.type_id);
+    ASSERT_EQ(a.value.index(), b.value.index());
+    if (std::holds_alternative<bool>(a.value)) {
+      EXPECT_EQ(std::get<bool>(a.value), std::get<bool>(b.value));
+    } else if (std::holds_alternative<double>(a.value)) {
+      EXPECT_DOUBLE_EQ(std::get<double>(a.value), std::get<double>(b.value));
+    } else if (std::holds_alternative<int64_t>(a.value)) {
+      EXPECT_EQ(std::get<int64_t>(a.value), std::get<int64_t>(b.value));
+    } else if (std::holds_alternative<float>(a.value)) {
+      EXPECT_FLOAT_EQ(std::get<float>(a.value), std::get<float>(b.value));
+    } else if (std::holds_alternative<std::string>(a.value)) {
+      EXPECT_EQ(std::get<std::string>(a.value), std::get<std::string>(b.value));
+    } else if (std::holds_alternative<std::vector<uint8_t>>(a.value)) {
+      EXPECT_EQ(std::get<std::vector<uint8_t>>(a.value),
+                std::get<std::vector<uint8_t>>(b.value));
+    } else if (std::holds_alternative<std::vector<double>>(a.value)) {
+      EXPECT_EQ(std::get<std::vector<double>>(a.value),
+                std::get<std::vector<double>>(b.value));
+    } else if (std::holds_alternative<std::vector<int64_t>>(a.value)) {
+      EXPECT_EQ(std::get<std::vector<int64_t>>(a.value),
+                std::get<std::vector<int64_t>>(b.value));
+    } else if (std::holds_alternative<std::vector<std::string>>(a.value)) {
+      EXPECT_EQ(std::get<std::vector<std::string>>(a.value),
+                std::get<std::vector<std::string>>(b.value));
+    }
+  };
   std::vector<uint8_t> valid_mp;
+  std::vector<size_t> mp_frame_ends;
   for (const auto& f : seed_frames) {
     const auto enc = EncodeNt4DataFrame(f);
     valid_mp.insert(valid_mp.end(), enc.begin(), enc.end());
+    mp_frame_ends.push_back(valid_mp.size());
   }
   {
     std::vector<Nt4BinaryFrame> out;
     ASSERT_TRUE(DecodeNt4DataFrames(valid_mp.data(), valid_mp.size(), out));
     ASSERT_EQ(out.size(), seed_frames.size());
+    for (size_t i = 0; i < seed_frames.size(); ++i) {
+      assert_frames_equal(out[i], seed_frames[i]);
+    }
+  }
+
+  // 2b. Explicit WS length code 127 (0x7f unmasked & 0xff masked) overflow
+  //     boundaries: plen >= UINT64_MAX - 14 and kMaxWsPayloadBytes + 1 must
+  //     fail closed and clear the buffer, while kMaxWsPayloadBytes waits cleanly.
+  const std::vector<uint64_t> overflow_lens = {
+      std::numeric_limits<uint64_t>::max(),
+      std::numeric_limits<uint64_t>::max() - 1ULL,
+      std::numeric_limits<uint64_t>::max() - 10ULL,
+      std::numeric_limits<uint64_t>::max() - 14ULL,
+      kMaxWsPayloadBytes + 1ULL,
+  };
+  for (uint64_t plen : overflow_lens) {
+    for (bool masked : {false, true}) {
+      std::vector<uint8_t> buf = {0x82u, static_cast<uint8_t>((masked ? 0x80u : 0x00u) | 127u)};
+      for (int i = 7; i >= 0; --i) {
+        buf.push_back(static_cast<uint8_t>((plen >> (i * 8)) & 0xFFu));
+      }
+      if (masked) {
+        buf.insert(buf.end(), {0x11u, 0x22u, 0x33u, 0x44u});
+      }
+      buf.insert(buf.end(), {0xAAu, 0xBBu, 0xCCu, 0xDDu});
+      WsFrame ws_out;
+      EXPECT_FALSE(TryDecodeWsFrame(buf, ws_out));
+      EXPECT_TRUE(buf.empty());
+    }
+  }
+  {
+    std::vector<uint8_t> at_cap = {0x82u, 0x7Fu};
+    for (int i = 7; i >= 0; --i) {
+      at_cap.push_back(
+          static_cast<uint8_t>((kMaxWsPayloadBytes >> (i * 8)) & 0xFFu));
+    }
+    at_cap.push_back(0x01u);
+    const size_t orig_sz = at_cap.size();
+    WsFrame ws_out;
+    EXPECT_FALSE(TryDecodeWsFrame(at_cap, ws_out));
+    EXPECT_EQ(at_cap.size(), orig_sz);
   }
 
   // 3. Deterministic randomized fuzzing: 600 mutated/truncated/malformed inputs
-  //    for TryDecodeWsFrame and DecodeNt4DataFrames under ASan/TSan.
+  //    for TryDecodeWsFrame and DecodeNt4DataFrames asserting structural
+  //    invariants (not merely "didn't crash").
   const auto valid_ws =
       EncodeWsFrame(WsOpcode::kBinary, valid_mp.data(), valid_mp.size(), true);
   for (int iter = 0; iter < 600; ++iter) {
@@ -855,14 +950,55 @@ TEST(Nt4WireTest, PropertyAndFuzzTestsWsAndMessagePack) {
         fuzz_ws[i] = static_cast<uint8_t>(rng() & 0xFFu);
         fuzz_mp[i] = static_cast<uint8_t>(rng() & 0xFFu);
       }
+      const size_t orig_ws_sz = fuzz_ws.size();
+      WsFrame ws_out;
+      if (TryDecodeWsFrame(fuzz_ws, ws_out)) {
+        EXPECT_LE(ws_out.payload.size(), kMaxWsPayloadBytes);
+        EXPECT_LE(fuzz_ws.size(), orig_ws_sz - 2 - ws_out.payload.size());
+      } else {
+        EXPECT_TRUE(fuzz_ws.empty() || fuzz_ws.size() == orig_ws_sz);
+      }
+      std::vector<Nt4BinaryFrame> mp_out;
+      if (DecodeNt4DataFrames(fuzz_mp.data(), fuzz_mp.size(), mp_out)) {
+        if (fuzz_mp.empty()) {
+          EXPECT_TRUE(mp_out.empty());
+        } else {
+          EXPECT_FALSE(mp_out.empty());
+        }
+      }
     } else if (iter % 3 == 1) {
-      // Truncated prefix of valid frame
+      // Truncated prefix of valid frame: WS must leave buffer untouched and
+      // succeed once the remaining suffix is appended; MP must fail unless on
+      // an exact frame boundary.
       const size_t ws_cut =
           valid_ws.empty() ? 0 : static_cast<size_t>(rng() % valid_ws.size());
       const size_t mp_cut =
           valid_mp.empty() ? 0 : static_cast<size_t>(rng() % valid_mp.size());
       fuzz_ws.assign(valid_ws.begin(), valid_ws.begin() + ws_cut);
       fuzz_mp.assign(valid_mp.begin(), valid_mp.begin() + mp_cut);
+
+      WsFrame ws_out;
+      EXPECT_FALSE(TryDecodeWsFrame(fuzz_ws, ws_out));
+      EXPECT_EQ(fuzz_ws.size(), ws_cut);
+      fuzz_ws.insert(fuzz_ws.end(), valid_ws.begin() + ws_cut, valid_ws.end());
+      ASSERT_TRUE(TryDecodeWsFrame(fuzz_ws, ws_out));
+      EXPECT_TRUE(fuzz_ws.empty());
+      EXPECT_EQ(ws_out.payload, valid_mp);
+
+      std::vector<Nt4BinaryFrame> mp_out;
+      const bool on_boundary =
+          (mp_cut == 0) ||
+          (std::find(mp_frame_ends.begin(), mp_frame_ends.end(), mp_cut) !=
+           mp_frame_ends.end());
+      const bool mp_ok =
+          DecodeNt4DataFrames(fuzz_mp.data(), fuzz_mp.size(), mp_out);
+      EXPECT_EQ(mp_ok, on_boundary);
+      if (mp_ok) {
+        ASSERT_LE(mp_out.size(), seed_frames.size());
+        for (size_t k = 0; k < mp_out.size(); ++k) {
+          assert_frames_equal(mp_out[k], seed_frames[k]);
+        }
+      }
     } else {
       // Bit-flipped valid frame
       fuzz_ws = valid_ws;
@@ -878,13 +1014,17 @@ TEST(Nt4WireTest, PropertyAndFuzzTestsWsAndMessagePack) {
               static_cast<uint8_t>(1u << (rng() % 8));
         }
       }
+      const size_t orig_ws_sz = fuzz_ws.size();
+      WsFrame ws_out;
+      if (TryDecodeWsFrame(fuzz_ws, ws_out)) {
+        EXPECT_LE(ws_out.payload.size(), kMaxWsPayloadBytes);
+        EXPECT_LE(fuzz_ws.size(), orig_ws_sz - 2 - ws_out.payload.size());
+      } else {
+        EXPECT_TRUE(fuzz_ws.empty() || fuzz_ws.size() == orig_ws_sz);
+      }
+      std::vector<Nt4BinaryFrame> mp_out;
+      (void)DecodeNt4DataFrames(fuzz_mp.data(), fuzz_mp.size(), mp_out);
     }
-
-    WsFrame ws_out;
-    (void)TryDecodeWsFrame(fuzz_ws, ws_out);
-
-    std::vector<Nt4BinaryFrame> mp_out;
-    (void)DecodeNt4DataFrames(fuzz_mp.data(), fuzz_mp.size(), mp_out);
   }
 }
 

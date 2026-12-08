@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -64,6 +65,37 @@ std::optional<Pose3d> DecodeWpilibPose3dStruct(const uint8_t* data, size_t len);
 
 // Minimal MessagePack codec for NT4 4-element binary data frames:
 //   [topic_id, timestamp_us, type_id, value]
+struct MpReader {
+  const uint8_t* data{nullptr};
+  size_t len{0};
+  size_t pos{0};
+
+  bool Has(size_t n) const noexcept { return n <= len && pos <= len - n; }
+  uint8_t U8() noexcept { return data[pos++]; }
+  uint16_t U16() noexcept {
+    const uint16_t v =
+        (static_cast<uint16_t>(data[pos]) << 8) | data[pos + 1];
+    pos += 2;
+    return v;
+  }
+  uint32_t U32() noexcept {
+    uint32_t v = 0;
+    for (int i = 0; i < 4; ++i) v = (v << 8) | data[pos++];
+    return v;
+  }
+  uint64_t U64() noexcept {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v = (v << 8) | data[pos++];
+    return v;
+  }
+
+  bool ReadArrayLen(size_t& n);
+  bool ReadInt(int64_t& out);
+  bool ReadDouble(double& out);
+  bool ReadString(std::string& out);
+  bool ReadValue(Nt4Value& out, int32_t hint_type_id = -1);
+};
+
 std::vector<uint8_t> EncodeNt4DataFrame(const Nt4BinaryFrame& frame);
 bool DecodeNt4DataFrames(const uint8_t* data, size_t len,
                          std::vector<Nt4BinaryFrame>& out);

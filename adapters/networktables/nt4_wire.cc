@@ -208,255 +208,230 @@ void MpWriteArrayHeader(std::vector<uint8_t>& out, size_t n) {
   }
 }
 
-struct MpReader {
-  const uint8_t* data;
-  size_t len;
-  size_t pos{0};
+}  // namespace
 
-  bool Has(size_t n) const noexcept { return n <= len && pos <= len - n; }
-  uint8_t U8() noexcept { return data[pos++]; }
-  uint16_t U16() noexcept {
-    const uint16_t v =
-        (static_cast<uint16_t>(data[pos]) << 8) | data[pos + 1];
-    pos += 2;
-    return v;
+bool MpReader::ReadArrayLen(size_t& n) {
+  if (!Has(1)) return false;
+  const uint8_t b = U8();
+  if ((b & 0xF0u) == 0x90u) {
+    n = b & 0x0Fu;
+    return true;
   }
-  uint32_t U32() noexcept {
-    uint32_t v = 0;
-    for (int i = 0; i < 4; ++i) v = (v << 8) | data[pos++];
-    return v;
+  if (b == 0xDCu && Has(2)) {
+    n = U16();
+    return true;
   }
-  uint64_t U64() noexcept {
-    uint64_t v = 0;
-    for (int i = 0; i < 8; ++i) v = (v << 8) | data[pos++];
-    return v;
+  if (b == 0xDDu && Has(4)) {
+    n = U32();
+    return true;
   }
+  return false;
+}
 
-  bool ReadArrayLen(size_t& n) {
-    if (!Has(1)) return false;
-    const uint8_t b = U8();
-    if ((b & 0xF0u) == 0x90u) {
-      n = b & 0x0Fu;
-      return true;
-    }
-    if (b == 0xDCu && Has(2)) {
-      n = U16();
-      return true;
-    }
-    if (b == 0xDDu && Has(4)) {
-      n = U32();
-      return true;
-    }
-    return false;
+bool MpReader::ReadInt(int64_t& out) {
+  if (!Has(1)) return false;
+  const uint8_t b = U8();
+  if (b <= 0x7Fu) {
+    out = b;
+    return true;
   }
-
-  bool ReadInt(int64_t& out) {
-    if (!Has(1)) return false;
-    const uint8_t b = U8();
-    if (b <= 0x7Fu) {
-      out = b;
-      return true;
-    }
-    if (b >= 0xE0u) {
-      out = static_cast<int8_t>(b);
-      return true;
-    }
-    switch (b) {
-      case 0xCCu:
-        if (!Has(1)) return false;
-        out = U8();
-        return true;
-      case 0xCDu:
-        if (!Has(2)) return false;
-        out = U16();
-        return true;
-      case 0xCEu:
-        if (!Has(4)) return false;
-        out = U32();
-        return true;
-      case 0xCFu:
-        if (!Has(8)) return false;
-        out = static_cast<int64_t>(U64());
-        return true;
-      case 0xD0u:
-        if (!Has(1)) return false;
-        out = static_cast<int8_t>(U8());
-        return true;
-      case 0xD1u:
-        if (!Has(2)) return false;
-        out = static_cast<int16_t>(U16());
-        return true;
-      case 0xD2u:
-        if (!Has(4)) return false;
-        out = static_cast<int32_t>(U32());
-        return true;
-      case 0xD3u:
-        if (!Has(8)) return false;
-        out = static_cast<int64_t>(U64());
-        return true;
-      default:
-        return false;
-    }
+  if (b >= 0xE0u) {
+    out = static_cast<int8_t>(b);
+    return true;
   }
-
-  bool ReadDouble(double& out) {
-    if (!Has(1)) return false;
-    const uint8_t b = data[pos];
-    if (b == 0xCBu) {
-      pos++;
-      if (!Has(8)) return false;
-      const uint64_t bits = U64();
-      std::memcpy(&out, &bits, sizeof(out));
+  switch (b) {
+    case 0xCCu:
+      if (!Has(1)) return false;
+      out = U8();
       return true;
-    }
-    if (b == 0xCAu) {
-      pos++;
+    case 0xCDu:
+      if (!Has(2)) return false;
+      out = U16();
+      return true;
+    case 0xCEu:
       if (!Has(4)) return false;
-      const uint32_t bits = U32();
-      float f = 0.0f;
-      std::memcpy(&f, &bits, sizeof(f));
-      out = static_cast<double>(f);
+      out = U32();
       return true;
-    }
-    int64_t iv = 0;
-    if (ReadInt(iv)) {
-      out = static_cast<double>(iv);
+    case 0xCFu:
+      if (!Has(8)) return false;
+      out = static_cast<int64_t>(U64());
       return true;
-    }
+    case 0xD0u:
+      if (!Has(1)) return false;
+      out = static_cast<int8_t>(U8());
+      return true;
+    case 0xD1u:
+      if (!Has(2)) return false;
+      out = static_cast<int16_t>(U16());
+      return true;
+    case 0xD2u:
+      if (!Has(4)) return false;
+      out = static_cast<int32_t>(U32());
+      return true;
+    case 0xD3u:
+      if (!Has(8)) return false;
+      out = static_cast<int64_t>(U64());
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool MpReader::ReadDouble(double& out) {
+  if (!Has(1)) return false;
+  const uint8_t b = data[pos];
+  if (b == 0xCBu) {
+    pos++;
+    if (!Has(8)) return false;
+    const uint64_t bits = U64();
+    std::memcpy(&out, &bits, sizeof(out));
+    return true;
+  }
+  if (b == 0xCAu) {
+    pos++;
+    if (!Has(4)) return false;
+    const uint32_t bits = U32();
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    out = static_cast<double>(f);
+    return true;
+  }
+  int64_t iv = 0;
+  if (ReadInt(iv)) {
+    out = static_cast<double>(iv);
+    return true;
+  }
+  return false;
+}
+
+bool MpReader::ReadString(std::string& out) {
+  if (!Has(1)) return false;
+  const uint8_t b = U8();
+  size_t n = 0;
+  if ((b & 0xE0u) == 0xA0u) {
+    n = b & 0x1Fu;
+  } else if (b == 0xD9u && Has(1)) {
+    n = U8();
+  } else if (b == 0xDAu && Has(2)) {
+    n = U16();
+  } else if (b == 0xDBu && Has(4)) {
+    n = U32();
+  } else {
     return false;
   }
+  if (!Has(n)) return false;
+  out.assign(reinterpret_cast<const char*>(data + pos), n);
+  pos += n;
+  return true;
+}
 
-  bool ReadString(std::string& out) {
-    if (!Has(1)) return false;
-    const uint8_t b = U8();
+bool MpReader::ReadValue(Nt4Value& out, int32_t hint_type_id) {
+  if (!Has(1)) return false;
+  const uint8_t b = data[pos];
+  if (b == 0xC2u) {
+    pos++;
+    out = false;
+    return true;
+  }
+  if (b == 0xC3u) {
+    pos++;
+    out = true;
+    return true;
+  }
+  if (b == 0xCBu) {
+    double d = 0.0;
+    if (!ReadDouble(d)) return false;
+    out = d;
+    return true;
+  }
+  if (b == 0xCAu) {
+    pos++;
+    if (!Has(4)) return false;
+    const uint32_t bits = U32();
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    out = f;
+    return true;
+  }
+  if ((b & 0xE0u) == 0xA0u || b == 0xD9u || b == 0xDAu || b == 0xDBu) {
+    std::string s;
+    if (!ReadString(s)) return false;
+    out = std::move(s);
+    return true;
+  }
+  if (b == 0xC4u || b == 0xC5u || b == 0xC6u) {
+    pos++;
     size_t n = 0;
-    if ((b & 0xE0u) == 0xA0u) {
-      n = b & 0x1Fu;
-    } else if (b == 0xD9u && Has(1)) {
+    if (b == 0xC4u && Has(1)) {
       n = U8();
-    } else if (b == 0xDAu && Has(2)) {
+    } else if (b == 0xC5u && Has(2)) {
       n = U16();
-    } else if (b == 0xDBu && Has(4)) {
+    } else if (b == 0xC6u && Has(4)) {
       n = U32();
     } else {
       return false;
     }
     if (!Has(n)) return false;
-    out.assign(reinterpret_cast<const char*>(data + pos), n);
+    std::vector<uint8_t> bin(data + pos, data + pos + n);
     pos += n;
+    out = std::move(bin);
     return true;
   }
-
-  bool ReadValue(Nt4Value& out, int32_t hint_type_id = -1) {
-    if (!Has(1)) return false;
-    const uint8_t b = data[pos];
-    if (b == 0xC2u) {
-      pos++;
-      out = false;
-      return true;
-    }
-    if (b == 0xC3u) {
-      pos++;
-      out = true;
-      return true;
-    }
-    if (b == 0xCBu) {
-      double d = 0.0;
-      if (!ReadDouble(d)) return false;
-      out = d;
-      return true;
-    }
-    if (b == 0xCAu) {
-      pos++;
-      if (!Has(4)) return false;
-      const uint32_t bits = U32();
-      float f = 0.0f;
-      std::memcpy(&f, &bits, sizeof(f));
-      out = f;
-      return true;
-    }
-    if ((b & 0xE0u) == 0xA0u || b == 0xD9u || b == 0xDAu || b == 0xDBu) {
-      std::string s;
-      if (!ReadString(s)) return false;
-      out = std::move(s);
-      return true;
-    }
-    if (b == 0xC4u || b == 0xC5u || b == 0xC6u) {
-      pos++;
-      size_t n = 0;
-      if (b == 0xC4u && Has(1)) {
-        n = U8();
-      } else if (b == 0xC5u && Has(2)) {
-        n = U16();
-      } else if (b == 0xC6u && Has(4)) {
-        n = U32();
+  if ((b & 0xF0u) == 0x90u || b == 0xDCu || b == 0xDDu) {
+    size_t n = 0;
+    if (!ReadArrayLen(n)) return false;
+    if (n == 0) {
+      if (hint_type_id == static_cast<int32_t>(Nt4TypeId::kStringArray)) {
+        out = std::vector<std::string>{};
+      } else if (hint_type_id == static_cast<int32_t>(Nt4TypeId::kIntArray)) {
+        out = std::vector<int64_t>{};
       } else {
-        return false;
+        out = std::vector<double>{};
       }
-      if (!Has(n)) return false;
-      std::vector<uint8_t> bin(data + pos, data + pos + n);
-      pos += n;
-      out = std::move(bin);
       return true;
     }
-    if ((b & 0xF0u) == 0x90u || b == 0xDCu || b == 0xDDu) {
-      size_t n = 0;
-      if (!ReadArrayLen(n)) return false;
-      if (n == 0) {
-        if (hint_type_id == static_cast<int32_t>(Nt4TypeId::kStringArray)) {
-          out = std::vector<std::string>{};
-        } else if (hint_type_id == static_cast<int32_t>(Nt4TypeId::kIntArray)) {
-          out = std::vector<int64_t>{};
-        } else {
-          out = std::vector<double>{};
-        }
-        return true;
-      }
-      if (!Has(n)) return false;
-      const uint8_t elem0 = data[pos];
-      if ((elem0 & 0xE0u) == 0xA0u || elem0 == 0xD9u || elem0 == 0xDAu ||
-          elem0 == 0xDBu) {
-        std::vector<std::string> sarr;
-        sarr.reserve(n);
-        for (size_t i = 0; i < n; ++i) {
-          std::string elem;
-          if (!ReadString(elem)) return false;
-          sarr.push_back(std::move(elem));
-        }
-        out = std::move(sarr);
-        return true;
-      }
-      if (elem0 == 0xCBu || elem0 == 0xCAu) {
-        std::vector<double> arr;
-        arr.reserve(n);
-        for (size_t i = 0; i < n; ++i) {
-          double elem = 0.0;
-          if (!ReadDouble(elem)) return false;
-          arr.push_back(elem);
-        }
-        out = std::move(arr);
-        return true;
-      }
-      std::vector<int64_t> iarr;
-      iarr.reserve(n);
+    if (!Has(n)) return false;
+    const uint8_t elem0 = data[pos];
+    if ((elem0 & 0xE0u) == 0xA0u || elem0 == 0xD9u || elem0 == 0xDAu ||
+        elem0 == 0xDBu) {
+      std::vector<std::string> sarr;
+      sarr.reserve(n);
       for (size_t i = 0; i < n; ++i) {
-        int64_t elem = 0;
-        if (!ReadInt(elem)) return false;
-        iarr.push_back(elem);
+        std::string elem;
+        if (!ReadString(elem)) return false;
+        sarr.push_back(std::move(elem));
       }
-      out = std::move(iarr);
+      out = std::move(sarr);
       return true;
     }
-    int64_t iv = 0;
-    if (ReadInt(iv)) {
-      out = iv;
+    if (elem0 == 0xCBu || elem0 == 0xCAu) {
+      std::vector<double> arr;
+      arr.reserve(n);
+      for (size_t i = 0; i < n; ++i) {
+        double elem = 0.0;
+        if (!ReadDouble(elem)) return false;
+        arr.push_back(elem);
+      }
+      out = std::move(arr);
       return true;
     }
-    return false;
+    std::vector<int64_t> iarr;
+    iarr.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+      int64_t elem = 0;
+      if (!ReadInt(elem)) return false;
+      iarr.push_back(elem);
+    }
+    out = std::move(iarr);
+    return true;
   }
-};
-
-}  // namespace
+  int64_t iv = 0;
+  if (ReadInt(iv)) {
+    out = iv;
+    return true;
+  }
+  return false;
+}
 
 std::string Base64Encode(const uint8_t* data, size_t len) {
   static constexpr char kTab[] =

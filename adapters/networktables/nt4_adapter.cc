@@ -269,6 +269,24 @@ void NetworkTablesAdapter::PublishDemoMode(bool demo_mode) {
   }
 }
 
+void NetworkTablesAdapter::SetLayoutStatus(bool layout_valid,
+                                           std::string layout_load_error) {
+  std::lock_guard lock(mutex_);
+  config_.layout_valid = layout_valid;
+  config_.layout_load_error = std::move(layout_load_error);
+  if (!config_.enabled) return;
+  const int32_t uid_healthy =
+      EnsureTopicLocked(config_.table_prefix + "/healthy", "boolean", true);
+  const int32_t uid_layout_err =
+      EnsureTopicLocked(config_.table_prefix + "/layout_error", "string", true);
+  if (connected_.load(std::memory_order_acquire)) {
+    QueueBinaryLocked(uid_healthy, 0, Nt4TypeId::kBoolean,
+                      config_.layout_valid);
+    QueueBinaryLocked(uid_layout_err, 0, Nt4TypeId::kString,
+                      config_.layout_load_error);
+  }
+}
+
 void NetworkTablesAdapter::PublishFrame(const FrameResult& result,
                                         const CameraTelemetry& status) {
   std::lock_guard lock(mutex_);
@@ -308,10 +326,11 @@ void NetworkTablesAdapter::PublishFrame(const FrameResult& result,
     if (t.valid) valid_ids.push_back(t.tag_id);
   }
 
-  const bool pose_usable =
-      result.pose.valid && result.pose_trust != "high_ambiguity";
+  const bool pose_usable = config_.layout_valid && result.pose.valid &&
+                           result.pose_trust != "high_ambiguity";
   QueueBinaryLocked(uid_has_target, ts_us, Nt4TypeId::kBoolean, pose_usable);
-  QueueBinaryLocked(uid_healthy, ts_us, Nt4TypeId::kBoolean, status.healthy);
+  QueueBinaryLocked(uid_healthy, ts_us, Nt4TypeId::kBoolean,
+                    status.healthy && config_.layout_valid);
   QueueBinaryLocked(uid_fps, ts_us, Nt4TypeId::kDouble, status.fps);
   QueueBinaryLocked(uid_lat, ts_us, Nt4TypeId::kDouble, status.latency_ms);
   QueueBinaryLocked(uid_tags, ts_us, Nt4TypeId::kIntArray, std::move(valid_ids));
@@ -378,8 +397,9 @@ void NetworkTablesAdapter::PublishFusedPose(const FusedPoseUpdate& fused) {
   }
 
   // Skip duplicate fused pose publishes when timestamp has not advanced.
+  const bool fused_valid = config_.layout_valid && fused.valid;
   if (has_published_fused_since_connect_ &&
-      fused.valid == last_fused_valid_ &&
+      fused_valid == last_fused_valid_ &&
       fused.timestamp_ns > 0 &&
       fused.timestamp_ns == last_fused_ts_ns_) {
     return;
@@ -389,7 +409,7 @@ void NetworkTablesAdapter::PublishFusedPose(const FusedPoseUpdate& fused) {
   const int64_t ts_us = HostNsToServerUs(
       fused.timestamp_ns > 0 ? fused.timestamp_ns : now_ns);
 
-  QueueBinaryLocked(uid_has_target, ts_us, Nt4TypeId::kBoolean, fused.valid);
+  QueueBinaryLocked(uid_has_target, ts_us, Nt4TypeId::kBoolean, fused_valid);
   QueueBinaryLocked(uid_contrib, ts_us, Nt4TypeId::kStringArray,
                     fused.contributing_cameras);
   QueueBinaryLocked(uid_disagree_m, ts_us, Nt4TypeId::kDouble,
@@ -400,7 +420,7 @@ void NetworkTablesAdapter::PublishFusedPose(const FusedPoseUpdate& fused) {
                     fused.disagreement_alert);
   QueueBinaryLocked(uid_ts, ts_us, Nt4TypeId::kInt, ts_us);
 
-  if (fused.valid) {
+  if (fused_valid) {
     QueueBinaryLocked(uid_pose3d, ts_us, Nt4TypeId::kRaw,
                       EncodeWpilibPose3dStruct(fused.pose_3d));
     QueueBinaryLocked(uid_pose2d, ts_us, Nt4TypeId::kRaw,
@@ -411,7 +431,7 @@ void NetworkTablesAdapter::PublishFusedPose(const FusedPoseUpdate& fused) {
   }
 
   last_fused_ts_ns_ = fused.timestamp_ns;
-  last_fused_valid_ = fused.valid;
+  last_fused_valid_ = fused_valid;
   has_published_fused_since_connect_ = true;
   last_publish_ns_.store(now_ns, std::memory_order_release);
 }
@@ -853,23 +873,37 @@ void NetworkTablesAdapter::IoLoop() {
       }
 
       // 2. Subscribe to inbound robot gyro topics + announce existing topics
-      //    (including retained <prefix>/demo boolean).
+      //    (including retained <prefix>/demo, <prefix>/healthy, and
+      //    <prefix>/layout_error).
       nlohmann::json ctrl = nlohmann::json::array();
       bool demo_val = false;
+      bool healthy_val = true;
+      std::string layout_err_val;
       int32_t demo_uid = 0;
+      int32_t healthy_uid = 0;
+      int32_t layout_err_uid = 0;
       {
         std::lock_guard lock(mutex_);
         demo_val = config_.demo_mode;
-        const std::string demo_topic = config_.table_prefix + "/demo";
-        auto dit = pub_by_name_.find(demo_topic);
-        if (dit == pub_by_name_.end()) {
-          demo_uid = next_pubuid_++;
-          pub_by_name_[demo_topic] =
-              PublishedTopic{demo_uid, demo_topic, "boolean", true, false};
-        } else {
-          demo_uid = dit->second.pubuid;
-          dit->second.retained = true;
-        }
+        healthy_val = config_.layout_valid;
+        layout_err_val = config_.layout_load_error;
+        auto ensure_retained_uid = [&](const std::string& tname,
+                                       const std::string& ttype) -> int32_t {
+          auto it = pub_by_name_.find(tname);
+          if (it == pub_by_name_.end()) {
+            const int32_t uid = next_pubuid_++;
+            pub_by_name_[tname] =
+                PublishedTopic{uid, tname, ttype, true, false};
+            return uid;
+          }
+          it->second.retained = true;
+          return it->second.pubuid;
+        };
+        demo_uid = ensure_retained_uid(config_.table_prefix + "/demo", "boolean");
+        healthy_uid =
+            ensure_retained_uid(config_.table_prefix + "/healthy", "boolean");
+        layout_err_uid = ensure_retained_uid(
+            config_.table_prefix + "/layout_error", "string");
         ctrl.push_back({
             {"method", "subscribe"},
             {"params",
@@ -899,10 +933,20 @@ void NetworkTablesAdapter::IoLoop() {
         continue;
       }
       {
-        Nt4BinaryFrame demo_df{demo_uid, 0,
-                               static_cast<int32_t>(Nt4TypeId::kBoolean),
-                               demo_val};
-        if (!SendBinary(sock, EncodeNt4DataFrame(demo_df))) {
+        std::vector<uint8_t> init_bin;
+        auto append_frame = [&](const Nt4BinaryFrame& df) {
+          auto enc = EncodeNt4DataFrame(df);
+          init_bin.insert(init_bin.end(), enc.begin(), enc.end());
+        };
+        append_frame(Nt4BinaryFrame{
+            demo_uid, 0, static_cast<int32_t>(Nt4TypeId::kBoolean), demo_val});
+        append_frame(Nt4BinaryFrame{healthy_uid, 0,
+                                    static_cast<int32_t>(Nt4TypeId::kBoolean),
+                                    healthy_val});
+        append_frame(Nt4BinaryFrame{layout_err_uid, 0,
+                                    static_cast<int32_t>(Nt4TypeId::kString),
+                                    layout_err_val});
+        if (!SendBinary(sock, init_bin)) {
           DisconnectSocket(sock);
           continue;
         }
