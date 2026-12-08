@@ -39,3 +39,19 @@ sh_test(
         "vision_cli.py",
     ],
 )
+
+sh_test(
+    name = "downstream_module_guard_test",
+    size = "small",
+    srcs = ["downstream_module_guard_test.py"],
+    data = [
+        "BUILD.bazel",
+        "//:BUILD.bazel",
+        "//:MODULE.bazel",
+        "//adapters:BUILD.bazel",
+        "//adapters/networktables:BUILD.bazel",
+        "//core:BUILD.bazel",
+        "//core/capture:BUILD.bazel",
+        "//server:BUILD.bazel",
+    ],
+)

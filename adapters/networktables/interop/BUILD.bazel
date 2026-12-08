@@ -1,0 +1,24 @@
+load("@rules_python//python:defs.bzl", "py_test")
+load("@vision_pip//:requirements.bzl", "requirement")
+
+package(default_visibility = ["//visibility:private"])
+
+exports_files(["requirements_lock.txt"])
+
+py_test(
+    name = "nt4_pyntcore_interop_test",
+    size = "small",
+    srcs = ["nt4_pyntcore_interop_test.py"],
+    data = ["//server:vision_server"],
+    env = {
+        "VISION_SERVER_BIN": "$(rlocationpath //server:vision_server)",
+    },
+    tags = [
+        "no_asan",
+        "no_tsan",
+    ],
+    deps = [
+        requirement("pyntcore"),
+        "@rules_python//python/runfiles",
+    ],
+)
