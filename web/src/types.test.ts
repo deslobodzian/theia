@@ -1,9 +1,11 @@
 import {describe, expect, it} from 'vitest';
 import {
+  clampMaxHamming,
   clampToBounds,
   decodeVis2Packet,
   getCameraDisplayRotationDeg,
   isCameraUpsideDown,
+  MAX_HAMMING_BITS,
   normalizeCameraState,
   resolveCapabilityBounds,
   VIS2_FLAG_JPEG,
@@ -165,6 +167,27 @@ describe('resolveCapabilityBounds & clampToBounds', () => {
     expect(b.clampGain(50)).toBe(13);
     expect(clampToBounds(Number.POSITIVE_INFINITY, 1, 10)).toBe(10);
     expect(clampToBounds(Number.NEGATIVE_INFINITY, 1, 10)).toBe(1);
+  });
+});
+
+describe('clampMaxHamming', () => {
+  it('preserves valid hamming values 0 through 3 without clamping 3 down to 2', () => {
+    expect(MAX_HAMMING_BITS).toBe(3);
+    expect(clampMaxHamming(0)).toBe(0);
+    expect(clampMaxHamming(1)).toBe(1);
+    expect(clampMaxHamming(2)).toBe(2);
+    expect(clampMaxHamming(3)).toBe(3);
+  });
+
+  it('clamps values above 3 to 3 and invalid/negative values to 0', () => {
+    expect(clampMaxHamming(4)).toBe(3);
+    expect(clampMaxHamming(99)).toBe(3);
+    expect(clampMaxHamming(Number.POSITIVE_INFINITY)).toBe(3);
+    expect(clampMaxHamming(-1)).toBe(0);
+    expect(clampMaxHamming(Number.NEGATIVE_INFINITY)).toBe(0);
+    expect(clampMaxHamming(Number.NaN)).toBe(0);
+    expect(clampMaxHamming(2.6)).toBe(3);
+    expect(clampMaxHamming(1.4)).toBe(1);
   });
 });
 

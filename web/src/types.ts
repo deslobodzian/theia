@@ -784,6 +784,13 @@ export interface ResolvedCapabilityBounds {
   clampGain: (value: number) => number;
 }
 
+export const MAX_HAMMING_BITS = 3;
+
+export function clampMaxHamming(value: number): number {
+  if (Number.isNaN(value)) return 0;
+  return Math.min(MAX_HAMMING_BITS, Math.max(0, Math.round(value)));
+}
+
 export function clampToBounds(value: number, min: number, max: number): number {
   if (Number.isNaN(value)) return min;
   if (value === Infinity) return max;

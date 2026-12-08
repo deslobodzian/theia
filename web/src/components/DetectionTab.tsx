@@ -1,5 +1,5 @@
 import {useEffect, useId, useRef, useState} from 'react';
-import type {CameraConfigPatch, CameraState} from '../types';
+import {clampMaxHamming, MAX_HAMMING_BITS, type CameraConfigPatch, type CameraState} from '../types';
 import {IconAlertTriangle} from './Icons';
 
 interface DetectionTabProps {
@@ -60,7 +60,7 @@ export function DetectionTab({
   const det = camera.detector;
   const [decimateDraft, setDecimateDraft] = useState(det.quad_decimate);
   const [marginDraft, setMarginDraft] = useState(det.min_decision_margin);
-  const [hammingDraft, setHammingDraft] = useState(Math.min(2, Math.max(0, det.max_hamming)));
+  const [hammingDraft, setHammingDraft] = useState(clampMaxHamming(det.max_hamming));
   const draggingRef = useRef<'decimate' | 'margin' | 'hamming' | null>(null);
 
   useEffect(() => {
@@ -73,7 +73,7 @@ export function DetectionTab({
 
   useEffect(() => {
     if (draggingRef.current !== 'hamming') {
-      setHammingDraft(Math.min(2, Math.max(0, det.max_hamming)));
+      setHammingDraft(clampMaxHamming(det.max_hamming));
     }
   }, [camera.stable_key, det.max_hamming]);
 
@@ -258,14 +258,14 @@ export function DetectionTab({
             </output>
           </div>
           <span className="field-hint">
-            Keep at 0 or 1 to prevent misreading blurry banners as fake AprilTag IDs (0–2 bits).
+            Keep at 0 or 1 to prevent misreading blurry banners as fake AprilTag IDs (0–3 bits).
           </span>
           <input
             id={hammingId}
             type="range"
             className="field-range"
             min={0}
-            max={2}
+            max={MAX_HAMMING_BITS}
             step={1}
             value={hammingDraft}
             disabled={disabled}
