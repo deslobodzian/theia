@@ -1498,9 +1498,19 @@ TEST(VisionServerTest, PartialConfigWarningsFailedExplicitLayoutAndCliNt4Overrid
        {{"usb-macmini-port1",
          {{"stable_key", "usb-macmini-port1"},
           {"name", "preserved-cam"},
+          {"requested_mode", {{"width", 640}, {"height", 360}, {"fps", 15.0}}},
           {"extrinsics", {{"x_m", 999.0}, {"y_m", 0.25}, {"z_m", 0.5}}},
           {"calibrations",
-           {{"1280x720",
+           {{"640x360",
+             {{"distortion_model", "pinhole"},
+              {"width", 640},
+              {"height", 360},
+              {"fx", 350.0},
+              {"fy", 350.0},
+              {"cx", 320.0},
+              {"cy", 180.0},
+              {"reproj_error_px", 0.19}}},
+            {"1280x720",
              {{"distortion_model", "pinhole"},
               {"width", 1280},
               {"height", 720},
@@ -1519,6 +1529,9 @@ TEST(VisionServerTest, PartialConfigWarningsFailedExplicitLayoutAndCliNt4Overrid
     cfg.port = 0;
     cfg.demo_mode = true;
     cfg.demo_camera_count = 1;
+    cfg.width = 640;
+    cfg.height = 360;
+    cfg.fps = 15.0;
     cfg.config_path = cfg_path;
     cfg.record_dir = tmp_root / "rec1";
     cfg.load_persisted_config = true;
@@ -1600,6 +1613,7 @@ TEST(VisionServerTest, PartialConfigWarningsFailedExplicitLayoutAndCliNt4Overrid
         std::chrono::steady_clock::now() + std::chrono::seconds(15);
     bool recovered = false;
     uint64_t last_frames = frames_at_repair;
+    std::string last_diag;
     while (std::chrono::steady_clock::now() < recovery_deadline) {
       auto r_st = nlohmann::json::parse(
           DoHttp(srv.bound_port(), "GET", "/api/state").body);
@@ -1608,6 +1622,11 @@ TEST(VisionServerTest, PartialConfigWarningsFailedExplicitLayoutAndCliNt4Overrid
         recovered = true;
         break;
       }
+      if (!r_st["fusion"]["per_camera_poses"].empty()) {
+        const auto& pc = r_st["fusion"]["per_camera_poses"][0];
+        last_diag = "exclude=" + pc.value("exclude_reason", "") +
+                    " age_ms=" + std::to_string(pc.value("frame_age_ms", -1.0));
+      }
       if (last_frames >= frames_at_repair + 10u) {
         break;
       }
@@ -1615,7 +1634,8 @@ TEST(VisionServerTest, PartialConfigWarningsFailedExplicitLayoutAndCliNt4Overrid
     }
     EXPECT_TRUE(recovered)
         << "did not recover valid fusion within 10 processed frames (at_repair="
-        << frames_at_repair << ", last=" << last_frames << ")";
+        << frames_at_repair << ", last=" << last_frames << ", " << last_diag
+        << ")";
 
     // CLI NT4 overrides beat persisted NT4 settings
     EXPECT_FALSE(st["nt4"]["enabled"].get<bool>());
@@ -3854,16 +3874,17 @@ TEST(VisionServerTest, AbsentMountSurvivesAllRoutesUntilSixValidFieldsSupplied) 
        {{"usb-macmini-port1",
          {{"stable_key", "usb-macmini-port1"},
           {"name", "front-left"},
+          {"requested_mode", {{"width", 640}, {"height", 360}, {"fps", 15.0}}},
           {"extrinsics", {{"x_m", 99.0}, {"y_m", 0.2}, {"z_m", 0.5}}},
           {"calibrations",
-           {{"1280x720",
+           {{"640x360",
              {{"distortion_model", "brown_conrady"},
-              {"width", 1280},
-              {"height", 720},
-              {"fx", 680.0},
-              {"fy", 680.0},
-              {"cx", 640.0},
-              {"cy", 360.0},
+              {"width", 640},
+              {"height", 360},
+              {"fx", 340.0},
+              {"fy", 340.0},
+              {"cx", 320.0},
+              {"cy", 180.0},
               {"k1", -0.06},
               {"k2", 0.015},
               {"reproj_error_px", 0.15}}}}}}}}},
@@ -4092,6 +4113,7 @@ TEST(VisionServerTest, AbsentMountSurvivesAllRoutesUntilSixValidFieldsSupplied) 
       std::chrono::steady_clock::now() + std::chrono::seconds(15);
   bool recovered = false;
   uint64_t last_frames = frames_at_repair;
+  std::string last_diag;
   while (std::chrono::steady_clock::now() < recovery_deadline) {
     const auto st =
         nlohmann::json::parse(DoHttp(port2, "GET", "/api/state").body);
@@ -4102,6 +4124,11 @@ TEST(VisionServerTest, AbsentMountSurvivesAllRoutesUntilSixValidFieldsSupplied) 
       recovered = true;
       break;
     }
+    if (!st["fusion"]["per_camera_poses"].empty()) {
+      const auto& pc = st["fusion"]["per_camera_poses"][0];
+      last_diag = "exclude=" + pc.value("exclude_reason", "") +
+                  " age_ms=" + std::to_string(pc.value("frame_age_ms", -1.0));
+    }
     if (last_frames >= frames_at_repair + 10u) {
       break;
     }
@@ -4109,7 +4136,8 @@ TEST(VisionServerTest, AbsentMountSurvivesAllRoutesUntilSixValidFieldsSupplied) 
   }
   EXPECT_TRUE(recovered)
       << "did not recover valid pose within 10 processed frames (at_repair="
-      << frames_at_repair << ", last=" << last_frames << ")";
+      << frames_at_repair << ", last=" << last_frames << ", " << last_diag
+      << ")";
 
   srv2.Stop();
   std::filesystem::remove_all(tmp_root);
