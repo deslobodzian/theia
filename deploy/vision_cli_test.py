@@ -2,6 +2,7 @@
 """Unit tests for deploy/vision_cli.py."""
 
 import ast
+import json
 import os
 import subprocess
 import sys
@@ -14,7 +15,7 @@ import vision_cli as cli  # noqa: E402
 
 
 STDLIB_MODULES = {
-    "argparse", "hashlib", "ipaddress", "json", "os", "platform", "re",
+    "argparse", "getpass", "ipaddress", "json", "os", "platform", "re",
     "secrets", "shlex", "shutil", "socket", "struct", "subprocess", "sys",
     "tempfile", "time", "typing",
 }
@@ -620,18 +621,20 @@ class CliFlowTest(unittest.TestCase):
             self.assertIn("installed_unverified", out1.getvalue())
             self.assertNotIn("deployed and verified", out1.getvalue())
 
-            # 2. --skip-verify skips verify-service and prints installed_unverified.
+            # 2. --skip-verify skips verify-service and prints installed_unverified + loud WARNING.
             calls.clear()
-            out2 = io.StringIO()
+            out2, err2 = io.StringIO(), io.StringIO()
             with mock.patch.object(cli, "SshSession", FakeSession), \
                  mock.patch.object(cli, "check_git_clean", return_value=("abcdef123456", False, "")), \
                  mock.patch.object(cli.platform, "system", return_value="Linux"), \
                  mock.patch.object(cli.platform, "machine", return_value="x86_64"), \
-                 contextlib.redirect_stdout(out2):
+                 contextlib.redirect_stdout(out2), contextlib.redirect_stderr(err2):
                 rc2 = cli.main(["--repo", td, "deploy", "outlies@10.0.0.253", "--skip-web", "--skip-verify"])
             self.assertEqual(rc2, 0)
             self.assertEqual([c[0] for c in calls], ["probe", "remote-build", "gate-and-restart"])
             self.assertIn("installed_unverified", out2.getvalue())
+            self.assertIn("WARNING: --skip-verify used", err2.getvalue())
+            self.assertIn("NOT verified", err2.getvalue())
 
             # 3. --no-rollback passes auto_rollback=False and prints nt_unreachable hint without calling rollback.
             calls.clear()
@@ -654,6 +657,143 @@ class CliFlowTest(unittest.TestCase):
             self.assertFalse(calls[3][1]["auto_rollback"])
             self.assertIn("--allow-no-nt", out3.getvalue())
             self.assertIn("installed_unverified", err3.getvalue())
+
+    def test_rollback_skip_verify_prints_loud_warning(self):
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "deploy.toml"), "w", encoding="utf-8") as f:
+                f.write('[vision_host]\naddress = "10.0.0.253"\nssh_user = "outlies"\n')
+
+            class FakeSession:
+                def __init__(self, target, **_kw):
+                    self.target = target
+                def __enter__(self): return self
+                def __exit__(self, *a): return None
+                def stage0_probe(self):
+                    return {"os": "Darwin", "arch": "arm64", "user": "outlies", "clt_ok": True}
+                def call_agent(self, verb, _payload, **_kw):
+                    if verb == "rollback":
+                        return {"ok": True, "current": "bundles/b1", "manifest": {"bundle_id": "b1"}}
+                    if verb == "gate-and-restart":
+                        return {"ok": True, "pre_pid": 10}
+                    raise AssertionError(f"unexpected verb {verb}")
+
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(cli, "SshSession", FakeSession), \
+                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = cli.main(["--repo", td, "rollback", "outlies@10.0.0.253", "--skip-verify"])
+            self.assertEqual(rc, 0)
+            self.assertIn("rollback installed_unverified", out.getvalue())
+            self.assertIn("WARNING: --skip-verify used", err.getvalue())
+            self.assertIn("NOT verified", err.getvalue())
+
+    def test_call_agent_uses_stdin_framing_without_remote_cache_files_and_executes_cleanly(self):
+        import shlex
+        with tempfile.TemporaryDirectory() as td:
+            prefix = os.path.join(td, "opt", "frc-vision")
+            logs_dir = os.path.join(prefix, "logs")
+            os.makedirs(logs_dir)
+            with open(os.path.join(logs_dir, "vision_server.out.log"), "w", encoding="utf-8") as f:
+                f.write("hello from stdin agent\n")
+
+            seen_ssh_cmds = []
+            real_subprocess_run = subprocess.run
+
+            def _local_ssh_sim(cmd, **kw):
+                seen_ssh_cmds.append(list(cmd))
+                # Never stage or execute anything under ~/.cache/frc-vision.
+                remote_cmd = cmd[-1]
+                self.assertNotIn(".cache/frc-vision", remote_cmd)
+                self.assertIn("/usr/bin/python3 -c", remote_cmd)
+                # Strip ssh wrapper and execute locally with the current python3 interpreter.
+                argv = shlex.split(remote_cmd)
+                if argv[0] == "sudo":
+                    # For sudo test, inspect argv and simulate without elevating.
+                    idx = argv.index("/usr/bin/python3")
+                    argv = [sys.executable] + argv[idx + 1:]
+                elif argv[0] == "/usr/bin/python3":
+                    argv = [sys.executable] + argv[1:]
+                return real_subprocess_run(
+                    argv,
+                    input=kw.get("input"),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=kw.get("timeout"),
+                    check=False,
+                )
+
+            sess = cli.SshSession("outlies@10.0.0.253")
+            try:
+                self.assertFalse(hasattr(sess, "ensure_staged"))
+                with mock.patch.object(cli.subprocess, "run", side_effect=_local_ssh_sim), \
+                     mock.patch.object(sess, "rsync_cmd", side_effect=AssertionError("rsync must not be called")), \
+                     mock.patch.object(cli.sys.stdin, "isatty", return_value=False):
+                    res = sess.call_agent("logs", {"prefix": prefix, "lines": 10}, use_sudo=False)
+                self.assertTrue(res["ok"], res)
+                self.assertIn("hello from stdin agent", res["files"]["vision_server.out.log"])
+
+                # Verify use_sudo=True passes sudo -n /usr/bin/python3 -c ... (not ~/.cache/frc-vision).
+                seen_ssh_cmds.clear()
+                with mock.patch.object(cli.subprocess, "run", side_effect=_local_ssh_sim), \
+                     mock.patch.object(cli.sys.stdin, "isatty", return_value=False):
+                    res_sudo = sess.call_agent("logs", {"prefix": prefix, "lines": 5}, use_sudo=True)
+                self.assertTrue(res_sudo["ok"], res_sudo)
+                remote_tokens = shlex.split(seen_ssh_cmds[0][-1])
+                self.assertEqual(remote_tokens[:4], ["sudo", "-n", "/usr/bin/python3", "-c"])
+            finally:
+                sess.close()
+
+    def test_in_memory_agent_handles_dropped_user_op_and_stream_output(self):
+        agent_src_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vision_agent.py")
+        with open(agent_src_path, "rb") as f:
+            agent_bytes = f.read()
+
+        with tempfile.TemporaryDirectory() as td:
+            home = os.path.join(td, "home")
+            os.makedirs(home)
+            # 1. Verify _user-op runs via stdin framing when agent was loaded in-memory (no __file__ needed).
+            payload = {
+                "user": "vision",
+                "tok_path": os.path.join(home, ".config", "frc-vision", "unlock.token"),
+            }
+            # Run a real python3 -c invocation simulating run_stdin_framed + _IN_MEMORY_AGENT_SOURCE calling _user-op.
+            framed = cli._build_framed_agent_stdin(agent_bytes, {"prefix": td, "lines": 5})
+            proc = subprocess.run(
+                [sys.executable, "-c", cli._REMOTE_STDIN_LOADER, "logs"],
+                input=framed,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+            parsed = json.loads(proc.stdout.decode("utf-8"))
+            self.assertTrue(parsed["ok"])
+
+            # 2. Verify _USER_OP_STDIN_LOADER inside vision_agent executes _handle_user_op_json cleanly.
+            sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+            import vision_agent as agent  # noqa: E402
+            u_req = json.dumps(payload).encode("utf-8")
+            u_framed = (
+                f"FRC_USEROP_STDIN_V1 {len(agent_bytes)} {len(u_req)}\n".encode("ascii")
+                + agent_bytes
+                + u_req
+            )
+            env = dict(os.environ)
+            env["VISION_HOME_OVERRIDE"] = home
+            u_proc = subprocess.run(
+                [sys.executable, "-c", agent._USER_OP_STDIN_LOADER, "ensure-unlock-token"],
+                input=u_framed,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(u_proc.returncode, 0, u_proc.stderr.decode("utf-8", errors="replace"))
+            u_parsed = json.loads(u_proc.stdout.decode("utf-8"))
+            self.assertTrue(u_parsed["ok"], u_parsed)
+            self.assertTrue(os.path.isfile(payload["tok_path"]))
 
 
 if __name__ == "__main__":

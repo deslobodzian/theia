@@ -21,7 +21,7 @@ Verbs:
 """
 
 import argparse
-import hashlib
+import getpass
 import ipaddress
 import json
 import os
@@ -479,8 +479,32 @@ def _agent_source_path() -> str:
     return p
 
 
+_REMOTE_STDIN_LOADER = (
+    "import json,sys\n"
+    "def _rx(n):\n"
+    " b=bytearray()\n"
+    " while len(b)<n:\n"
+    "  c=sys.stdin.buffer.read(n-len(b))\n"
+    "  if not c:raise EOFError('truncated agent stdin')\n"
+    "  b.extend(c)\n"
+    " return bytes(b)\n"
+    "h=sys.stdin.buffer.readline().decode('ascii').split()\n"
+    "assert len(h)==3 and h[0]=='FRC_AGENT_STDIN_V1','bad agent framing'\n"
+    "ab=_rx(int(h[1]));rb=_rx(int(h[2]))\n"
+    "ns={'__name__':'__frc_vision_agent__'}\n"
+    "exec(compile(ab,'vision_agent.py','exec'),ns)\n"
+    "sys.exit(ns['run_stdin_framed'](sys.argv[1],json.loads(rb.decode('utf-8')),ab.decode('utf-8')))\n"
+)
+
+
+def _build_framed_agent_stdin(agent_bytes: bytes, payload: Dict[str, Any]) -> bytes:
+    req_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    hdr = f"FRC_AGENT_STDIN_V1 {len(agent_bytes)} {len(req_bytes)}\n".encode("ascii")
+    return hdr + agent_bytes + req_bytes
+
+
 class SshSession:
-    """Manages one SSH ControlMaster socket and fixed-argv vision_agent calls."""
+    """Manages one SSH ControlMaster socket and stdin-framed vision_agent calls."""
 
     def __init__(self, target: str, dry_run: bool = False, host_key_alias: str = ""):
         validate_host(target)
@@ -490,7 +514,6 @@ class SshSession:
         self._ctl_dir = tempfile.mkdtemp(prefix="vision-ssh-")
         os.chmod(self._ctl_dir, 0o700)
         self._ctl_path = os.path.join(self._ctl_dir, "ctl")
-        self._staged_agent: Optional[str] = None
         self._opened = False
 
     def __enter__(self) -> "SshSession":
@@ -574,21 +597,6 @@ class SshSession:
             info["filevault"] = (fv.stdout or fv.stderr).strip()
         return info
 
-    def ensure_staged(self) -> str:
-        if self._staged_agent:
-            return self._staged_agent
-        agent_src = _agent_source_path()
-        with open(agent_src, "rb") as f:
-            digest = hashlib.sha256(f.read()).hexdigest()[:16]
-        remote_dir = ".cache/frc-vision"
-        agent_rel = f"{remote_dir}/agent-{digest}.py"
-        self.run_const(["mkdir", "-p", remote_dir], check=True)
-        self.rsync_cmd(["-a", "--", agent_src, f"{self.target}:{agent_rel}"])
-        self.run_const(["chmod", "700", agent_rel], check=True)
-        home = self.run_const(["pwd"], check=True).stdout.strip()
-        self._staged_agent = f"{home}/{agent_rel}" if home else agent_rel
-        return self._staged_agent
-
     def call_agent(
         self,
         verb: str,
@@ -598,53 +606,59 @@ class SshSession:
         tty_if_interactive: bool = False,
         stream_output: bool = False,
     ) -> Dict[str, Any]:
-        agent_path = self.ensure_staged()
-        req_id = secrets.token_hex(8)
-        local_req = os.path.join(self._ctl_dir, f"req-{req_id}.json")
-        local_res = os.path.join(self._ctl_dir, f"res-{req_id}.json")
-        remote_req = f".cache/frc-vision/req-{req_id}.json"
-        remote_res = f".cache/frc-vision/res-{req_id}.json"
-        with open(local_req, "w", encoding="utf-8") as f:
-            json.dump(payload, f)
-        self.rsync_cmd(["-a", "--", local_req, f"{self.target}:{remote_req}"])
-        self.run_const(["chmod", "600", remote_req], check=True)
+        del tty_if_interactive
+        agent_src = _agent_source_path()
+        with open(agent_src, "rb") as f:
+            agent_bytes = f.read()
+        stdin_bytes = _build_framed_agent_stdin(agent_bytes, payload)
 
-        home = self.run_const(["pwd"], check=True).stdout.strip()
-        r_req_abs = f"{home}/{remote_req}" if home else remote_req
-        r_res_abs = f"{home}/{remote_res}" if home else remote_res
-
-        py_cmd = ["/usr/bin/python3", agent_path, verb, "--request", r_req_abs, "--result", r_res_abs]
+        py_cmd = ["/usr/bin/python3", "-c", _REMOTE_STDIN_LOADER, verb]
+        sudo_pw = ""
         if use_sudo:
-            sudo_prefix = ["sudo"] if sys.stdin.isatty() else ["sudo", "-n"]
-            remote_argv = sudo_prefix + py_cmd
-            need_tty = sys.stdin.isatty()
+            if sys.stdin.isatty() and self.run_const(["sudo", "-n", "true"], timeout=10.0).returncode != 0:
+                sudo_pw = getpass.getpass(f"[sudo] password for {self.target}: ")
+                remote_argv = ["sudo", "-S", "-p", ""] + py_cmd
+                stdin_bytes = sudo_pw.encode("utf-8") + b"\n" + stdin_bytes
+            else:
+                remote_argv = ["sudo", "-n"] + py_cmd
         else:
             remote_argv = py_cmd
-            need_tty = tty_if_interactive and sys.stdin.isatty()
 
-        cmd = ["ssh"] + (["-tt"] if need_tty else []) + self.ssh_opts() + ["--", self.target, _quote_remote_argv(remote_argv)]
+        cmd = ["ssh"] + self.ssh_opts() + ["--", self.target, _quote_remote_argv(remote_argv)]
         self._opened = True
-        try:
-            if need_tty or stream_output:
-                proc = subprocess.run(cmd, timeout=timeout)
-                stderr_text = ""
-            else:
-                proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout)
-                stderr_text = (proc.stderr or proc.stdout or "").strip()
+        if stream_output:
+            proc = subprocess.run(cmd, input=stdin_bytes, stdout=subprocess.PIPE, stderr=None, timeout=timeout)
+            stderr_text = ""
+        else:
+            proc = subprocess.run(
+                cmd,
+                input=stdin_bytes,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=timeout,
+            )
+            stderr_text = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
 
-            try:
-                self.rsync_cmd(["-a", "--", f"{self.target}:{remote_res}", local_res], timeout=30.0)
-            except RuntimeError:
-                return {
-                    "ok": False,
-                    "error": f"remote agent ({verb}) exited {proc.returncode} without writing result"
-                    + (f": {stderr_text}" if stderr_text else ""),
-                }
-            with open(local_res, encoding="utf-8") as f:
-                data = json.load(f)
-            return data if isinstance(data, dict) else {"ok": False, "error": "non-object agent result"}
-        finally:
-            self.run_const(["rm", "-f", remote_req, remote_res], check=False)
+        stdout_text = (proc.stdout or b"").decode("utf-8", errors="replace")
+        if sudo_pw:
+            stdout_text = stdout_text.replace(sudo_pw, "<redacted>")
+            stderr_text = stderr_text.replace(sudo_pw, "<redacted>")
+
+        if not stdout_text.strip():
+            return {
+                "ok": False,
+                "error": f"remote agent ({verb}) exited {proc.returncode} without writing result"
+                + (f": {stderr_text}" if stderr_text else ""),
+            }
+        try:
+            data = json.loads(stdout_text)
+        except ValueError as exc:
+            err_detail = stderr_text or stdout_text.strip()
+            return {
+                "ok": False,
+                "error": f"remote agent ({verb}) returned invalid JSON ({exc}): {err_detail}",
+            }
+        return data if isinstance(data, dict) else {"ok": False, "error": "non-object agent result"}
 
 
 # --- Local repository & build helpers ----------------------------------------
@@ -1293,6 +1307,10 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
                 f"installed_unverified: http://{disp_host}:{cfg['port']}/ "
                 "(post-restart verification skipped via --skip-verify; run ./vision status to verify)"
             ))
+            warn(
+                "WARNING: --skip-verify used — deployment was NOT verified "
+                "(cameras, NT4, and running SHA-256 unchecked)!"
+            )
             return 0
 
         say("verifying live vision_server /api/state after restart...")
@@ -1510,6 +1528,10 @@ def cmd_rollback(args: argparse.Namespace, repo_dir: str) -> int:
             return 1
         if args.skip_verify:
             say(_yellow("rollback installed_unverified (post-restart verification skipped via --skip-verify)"))
+            warn(
+                "WARNING: --skip-verify used — rollback was NOT verified "
+                "(cameras, NT4, and running SHA-256 unchecked)!"
+            )
             return 0
         vres = ssh.call_agent(
             "verify-service",

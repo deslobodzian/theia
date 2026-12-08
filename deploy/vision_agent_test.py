@@ -1623,5 +1623,211 @@ class PrivilegeDropAndSymlinkSafetyTests(unittest.TestCase):
                 srv.server_close()
 
 
+class Issue483HardeningTests(unittest.TestCase):
+    def test_apply_storage_refuses_symlinks_without_chmod_or_chown(self):
+        with tempfile.TemporaryDirectory() as td:
+            prefix = os.path.join(td, "opt", "frc-vision")
+            os.makedirs(prefix, mode=0o755)
+            os.makedirs(os.path.join(prefix, "bundles"), mode=0o755)
+            os.makedirs(os.path.join(prefix, "config"), mode=0o755)
+            os.makedirs(os.path.join(prefix, "recordings"), mode=0o755)
+            # Regression: logs -> /etc must be refused by _probe_storage and _apply_storage
+            # without ever calling chmod/chown/fchmod/fchown on the symlink or /etc.
+            logs_link = os.path.join(prefix, "logs")
+            os.symlink("/etc", logs_link)
+
+            probe_res = agent._probe_storage({}, {"prefix": prefix, "user": "vision"})
+            self.assertEqual(probe_res["status"], "fail")
+            self.assertIn("symlink", probe_res["actual"])
+
+            with mock.patch.dict(os.environ, {
+                "VISION_CURRENT_USER_OVERRIDE": "root",
+                "VISION_UID_OVERRIDE": "501",
+                "VISION_GID_OVERRIDE": "20",
+            }), mock.patch.object(agent.os, "chown", side_effect=AssertionError("os.chown must not be called")), \
+                mock.patch.object(agent.os, "chmod", side_effect=AssertionError("os.chmod must not be called")), \
+                mock.patch.object(agent, "run_cmd", side_effect=AssertionError("chown subprocess must not be called")):
+                err = agent._apply_storage({}, {"prefix": prefix, "user": "vision"})
+            self.assertIsNotNone(err)
+            self.assertIn("refusing symlink", err)
+            self.assertIn(logs_link, err)
+
+            # Also verify symlink at prefix itself is refused.
+            outside = os.path.join(td, "outside_target")
+            os.makedirs(outside, mode=0o700)
+            prefix_link = os.path.join(td, "opt", "linked-prefix")
+            os.symlink(outside, prefix_link)
+            with mock.patch.dict(os.environ, {
+                "VISION_CURRENT_USER_OVERRIDE": "root",
+                "VISION_UID_OVERRIDE": "501",
+                "VISION_GID_OVERRIDE": "20",
+            }), mock.patch.object(agent.os, "fchown", side_effect=AssertionError("os.fchown must not be called")):
+                err2 = agent._apply_storage({}, {"prefix": prefix_link, "user": "vision"})
+            self.assertIsNotNone(err2)
+            self.assertIn("refusing symlink", err2)
+            self.assertEqual(stat.S_IMODE(os.lstat(outside).st_mode), 0o700)
+
+    def test_apply_storage_creates_dirs_with_fchmod_and_fchown_only_when_root_created(self):
+        with tempfile.TemporaryDirectory() as td:
+            prefix = os.path.join(td, "opt", "frc-vision")
+            fchown_calls = []
+            target_uid = os.getuid() + 1
+            target_gid = os.getgid() + 1
+
+            def _rec_fchown(fd, uid, gid):
+                fchown_calls.append((fd, uid, gid))
+
+            with mock.patch.dict(os.environ, {
+                "VISION_CURRENT_USER_OVERRIDE": "root",
+                "VISION_UID_OVERRIDE": str(target_uid),
+                "VISION_GID_OVERRIDE": str(target_gid),
+            }), mock.patch.object(agent.os, "fchown", side_effect=_rec_fchown), \
+                mock.patch.object(agent, "run_cmd", side_effect=AssertionError("subprocess chown forbidden")):
+                err = agent._apply_storage({}, {"prefix": prefix, "user": "vision"})
+            self.assertIsNone(err)
+            # prefix + bundles + config + logs + recordings = 5 newly created directories.
+            self.assertEqual(len(fchown_calls), 5)
+            for _fd, uid, gid in fchown_calls:
+                self.assertEqual((uid, gid), (target_uid, target_gid))
+            for d in (
+                prefix,
+                os.path.join(prefix, "bundles"),
+                os.path.join(prefix, "config"),
+                os.path.join(prefix, "logs"),
+                os.path.join(prefix, "recordings"),
+            ):
+                self.assertTrue(os.path.isdir(d))
+                self.assertFalse(os.path.islink(d))
+                self.assertEqual(stat.S_IMODE(os.lstat(d).st_mode), 0o755)
+
+            # Second run when existing dirs are not root-owned (uid != 0) does NOT chown them.
+            fchown_calls.clear()
+            with mock.patch.dict(os.environ, {
+                "VISION_CURRENT_USER_OVERRIDE": "root",
+                "VISION_UID_OVERRIDE": str(target_uid),
+                "VISION_GID_OVERRIDE": str(target_gid),
+            }), mock.patch.object(agent.os, "fchown", side_effect=_rec_fchown):
+                if os.geteuid() != 0:
+                    err2 = agent._apply_storage({}, {"prefix": prefix, "user": "vision"})
+                    self.assertIsNone(err2)
+                    self.assertEqual(fchown_calls, [])
+
+    def test_verify_rejects_invalid_extrinsics_even_when_degraded(self):
+        base_state = {
+            "bundle_id": "b1",
+            "binary_sha256": "sha_b1",
+            "match_lock": False,
+            "system_health": {"process_uptime_s": 1.0},
+            "cameras": [{
+                "name": "cam0",
+                "enabled": True,
+                "status": "degraded",
+                "os_fault": "none",
+                "extrinsics_valid": False,
+                "frames_captured": 10,
+                "frames_processed": 10,
+            }],
+            "nt4": {"enabled": True, "connected": True, "resolved_address": "10.56.87.2:5810"},
+        }
+        err = agent._check_functional_api_state(
+            base_state, "b1", "sha_b1", allow_no_camera=False, expected_nt_address="10.56.87.2:5810"
+        )
+        self.assertIsNotNone(err)
+        self.assertIn("invalid_extrinsics", err)
+
+        # Disabled camera with extrinsics_valid=False is ignored when enabled camera is valid.
+        disabled_bad = dict(base_state, cameras=[
+            {"name": "cam_dis", "enabled": False, "status": "disabled", "extrinsics_valid": False},
+            {
+                "name": "cam0",
+                "enabled": True,
+                "status": "ok",
+                "os_fault": "none",
+                "extrinsics_valid": True,
+                "frames_captured": 10,
+                "frames_processed": 10,
+            },
+        ])
+        self.assertIsNone(agent._check_functional_api_state(
+            disabled_bad, "b1", "sha_b1", allow_no_camera=False, expected_nt_address="10.56.87.2:5810"
+        ))
+
+        with tempfile.TemporaryDirectory() as td:
+            prefix = os.path.join(td, "opt", "frc-vision")
+            bdir = os.path.join(prefix, "bundles", "b1")
+            os.makedirs(bdir)
+            with open(os.path.join(bdir, "bundle_manifest.json"), "w", encoding="utf-8") as f:
+                json.dump({"bundle_id": "b1", "binary_sha256": "sha_b1"}, f)
+            os.symlink(os.path.join("bundles", "b1"), os.path.join(prefix, "current"))
+            srv = http.server.HTTPServer(("127.0.0.1", 0), _StateHandler)
+            port = srv.server_address[1]
+            thr = threading.Thread(target=srv.serve_forever, daemon=True)
+            thr.start()
+            try:
+                _StateHandler.payload = base_state
+                fresh_rt = {"manager": "launchd-agent", "aqua_session": True, "loaded": True, "running": True, "pid": 888}
+                with mock.patch.object(agent, "service_runtime_state", return_value=fresh_rt):
+                    res = agent.verb_verify_service({
+                        "prefix": prefix,
+                        "user": "vision",
+                        "port": port,
+                        "expected_bundle_id": "b1",
+                        "expected_binary_sha256": "sha_b1",
+                        "expected_nt_address": "10.56.87.2:5810",
+                        "pre_pid": 111,
+                        "timeout_s": 0.2,
+                    })
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["failure_kind"], "invalid_extrinsics")
+                self.assertIn("invalid_extrinsics", res["error"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_security_interactive_redacts_passphrases_in_output_and_exceptions(self):
+        pw = "deadbeef12345678"
+        with mock.patch.object(
+            agent,
+            "run_cmd",
+            return_value=mock.MagicMock(
+                returncode=50,
+                stdout=f"echoed {pw} in stdout",
+                stderr=f"unlock-keychain -p {pw} failed",
+            ),
+        ):
+            p = agent._run_security_interactive(f"unlock-keychain -p {pw} /tmp/test.keychain-db")
+        self.assertEqual(p.returncode, 50)
+        self.assertNotIn(pw, p.stdout)
+        self.assertNotIn(pw, p.stderr)
+        self.assertIn("<redacted>", p.stdout)
+        self.assertIn("<redacted>", p.stderr)
+
+        p12_pw = "cafe001122334455"
+        with mock.patch.object(
+            agent,
+            "run_cmd",
+            return_value=mock.MagicMock(
+                returncode=0,
+                stdout="",
+                stderr=f"security: import -P {p12_pw} returned -25294",
+            ),
+        ):
+            p2 = agent._run_security_interactive(f'import "/tmp/s.p12" -k "/tmp/k" -P {p12_pw}')
+        self.assertEqual(p2.returncode, 1)
+        self.assertNotIn(p12_pw, p2.stderr)
+        self.assertIn("<redacted>", p2.stderr)
+
+        part_pw = "aabbccddeeff9988"
+        with mock.patch.object(
+            agent,
+            "run_cmd",
+            side_effect=OSError(f"failed running with {part_pw}"),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                agent._run_security_interactive(f'set-key-partition-list -S apple: -s -k {part_pw} "/tmp/k"')
+        self.assertNotIn(part_pw, str(ctx.exception))
+        self.assertIn("<redacted>", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

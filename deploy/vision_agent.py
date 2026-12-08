@@ -2,11 +2,11 @@
 """Stdlib-only Python 3.9+ remote host agent for standalone FRC Vision.
 
 Runs on the target vision coprocessor (Apple Silicon macOS Mac mini or Linux),
-staged by deploy/vision_cli.py to ~/.cache/frc-vision/agent-<sha>.py.
+streamed over stdin by deploy/vision_cli.py (no remote agent or request/result
+files written to user-owned ~/.cache).
 
-Every privileged and unprivileged action uses fixed-argv subprocess calls and
-exchanges JSON parameters through --request / --result files (no shell
-interpolation).
+Every privileged and unprivileged action uses fixed-argv subprocess calls (no
+shell interpolation).
 
 Keep this file strictly Python 3.9 standard-library only (verified by
 deploy/vision_agent_test.py's AST gate) so it runs immediately on a fresh Mac
@@ -147,6 +147,8 @@ def run_cmd(
             stdout=subprocess.PIPE if capture else None,
             stderr=subprocess.PIPE if capture else None,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             env=merged_env,
             cwd=cwd,
             start_new_session=use_new_session,
@@ -314,6 +316,26 @@ def user_gid(user: str) -> int:
         raise
 
 
+_IN_MEMORY_AGENT_SOURCE: Optional[str] = None
+
+_USER_OP_STDIN_LOADER = (
+    "import json,sys\n"
+    "def _rx(n):\n"
+    " b=bytearray()\n"
+    " while len(b)<n:\n"
+    "  c=sys.stdin.buffer.read(n-len(b))\n"
+    "  if not c:raise EOFError('truncated user-op stdin')\n"
+    "  b.extend(c)\n"
+    " return bytes(b)\n"
+    "h=sys.stdin.buffer.readline().decode('ascii').split()\n"
+    "assert len(h)==3 and h[0]=='FRC_USEROP_STDIN_V1','bad user-op framing'\n"
+    "ab=_rx(int(h[1]));rb=_rx(int(h[2]))\n"
+    "ns={'__name__':'__frc_vision_agent__'}\n"
+    "exec(compile(ab,'vision_agent.py','exec'),ns)\n"
+    "sys.exit(ns['_handle_user_op_json'](sys.argv[1],json.loads(rb.decode('utf-8'))))\n"
+)
+
+
 def _need_privilege_drop(user: str) -> bool:
     return bool(user and user != "root" and current_user_name() == "root")
 
@@ -333,11 +355,20 @@ def _run_as_dropped_user_op(user: str, op: str, payload: Dict[str, Any]) -> Dict
     child_env["VISION_CURRENT_USER_OVERRIDE"] = user
     child_env["VISION_UID_OVERRIDE"] = str(uid)
     child_env["VISION_GID_OVERRIDE"] = str(gid)
+    if _IN_MEMORY_AGENT_SOURCE is not None:
+        agent_bytes = _IN_MEMORY_AGENT_SOURCE.encode("utf-8")
+        req_json = json.dumps(payload, ensure_ascii=True)
+        req_bytes = req_json.encode("utf-8")
+        cmd_argv = [sys.executable, "-c", _USER_OP_STDIN_LOADER, op]
+        stdin_str = f"FRC_USEROP_STDIN_V1 {len(agent_bytes)} {len(req_bytes)}\n{_IN_MEMORY_AGENT_SOURCE}{req_json}"
+    else:
+        cmd_argv = [sys.executable, os.path.realpath(__file__), "_user-op", op]
+        stdin_str = json.dumps(payload)
     p = run_cmd(
-        [sys.executable, os.path.realpath(__file__), "_user-op", op],
+        cmd_argv,
         timeout=120.0,
         env=child_env,
-        stdin_text=json.dumps(payload),
+        stdin_text=stdin_str,
         user=uid,
         group=gid,
         extra_groups=[],
@@ -1473,18 +1504,47 @@ def _security_quote(arg: str) -> str:
     return f'"{arg}"'
 
 
-def _run_security_interactive(cmd_line: str, timeout: float = 30.0) -> subprocess.CompletedProcess:
-    p = run_cmd(["security", "-i"], timeout=timeout, stdin_text=cmd_line + "\n")
+def _extract_security_secrets(cmd_line: str) -> List[str]:
+    found: List[str] = []
+    is_part = cmd_line.lstrip().startswith("set-key-partition-list")
+    flags = ("-p", "-P", "-k") if is_part else ("-p", "-P")
+    pattern = r"(?:^|\s)(" + "|".join(re.escape(f) for f in flags) + r')\s+(?:"([^"]*)"|(\S+))'
+    for m in re.finditer(pattern, cmd_line):
+        val = m.group(2) if m.group(2) is not None else m.group(3)
+        if val:
+            found.append(val)
+    return found
+
+
+def _redact_secrets(text: str, secrets_list: List[str]) -> str:
+    out = text
+    for s in sorted({x for x in secrets_list if x}, key=len, reverse=True):
+        out = out.replace(s, "<redacted>")
+    return out
+
+
+def _run_security_interactive(
+    cmd_line: str,
+    timeout: float = 30.0,
+    secrets_to_redact: Optional[List[str]] = None,
+) -> subprocess.CompletedProcess:
+    redact = list(secrets_to_redact or []) + _extract_security_secrets(cmd_line)
+    try:
+        p = run_cmd(["security", "-i"], timeout=timeout, stdin_text=cmd_line + "\n")
+    except Exception as exc:
+        raise RuntimeError(_redact_secrets(str(exc), redact)) from None
+    out = _redact_secrets(p.stdout or "", redact)
+    err = _redact_secrets(p.stderr or "", redact)
     if p.returncode == 0:
-        combined = f"{p.stderr or ''}\n{p.stdout or ''}"
+        combined = f"{err}\n{out}"
         if re.search(r"(?:^|\n)\s*(?:security:\s|[^:\n]+:\s+returned\s+-?[1-9]\d*\b)", combined):
             return subprocess.CompletedProcess(
                 p.args,
                 1,
-                p.stdout,
-                p.stderr or "security -i reported subcommand error",
+                out,
+                err or "security -i reported subcommand error",
             )
-    return p
+    return subprocess.CompletedProcess(p.args, p.returncode, out, err)
 
 
 def _signing_keychain_paths(user: str) -> Tuple[str, str]:
@@ -1575,6 +1635,7 @@ def _unlock_signing_keychain_local(user: str) -> Tuple[Optional[str], str]:
     p = _run_security_interactive(
         f"unlock-keychain -p {pw} {_security_quote(kc_path)}",
         timeout=15.0,
+        secrets_to_redact=[pw],
     )
     if p.returncode != 0:
         return f"security unlock-keychain {kc_path} failed: {(p.stderr or p.stdout).strip()}", ""
@@ -1640,6 +1701,7 @@ def _ensure_local_signing_identity_local(
         p_ck = _run_security_interactive(
             f"create-keychain -p {pw} {_security_quote(kc_path)}",
             timeout=15.0,
+            secrets_to_redact=[pw],
         )
         if p_ck.returncode != 0:
             return f"security create-keychain failed: {(p_ck.stderr or p_ck.stdout).strip()}", identity_name, ""
@@ -1649,6 +1711,7 @@ def _ensure_local_signing_identity_local(
     p_ul = _run_security_interactive(
         f"unlock-keychain -p {pw} {_security_quote(kc_path)}",
         timeout=15.0,
+        secrets_to_redact=[pw],
     )
     if p_ul.returncode != 0:
         return f"security unlock-keychain failed: {(p_ul.stderr or p_ul.stdout).strip()}", identity_name, ""
@@ -1706,6 +1769,7 @@ def _ensure_local_signing_identity_local(
             f"import {_security_quote(p12_path)} -k {_security_quote(kc_path)} "
             f"-P {p12_pw} -T /usr/bin/codesign -T /usr/bin/security",
             timeout=30.0,
+            secrets_to_redact=[p12_pw],
         )
         if p_imp.returncode != 0:
             return f"security import failed: {(p_imp.stderr or p_imp.stdout).strip()}", identity_name, ""
@@ -1713,6 +1777,7 @@ def _ensure_local_signing_identity_local(
         p_part = _run_security_interactive(
             f"set-key-partition-list -S apple-tool:,apple:,codesign: -s -k {pw} {_security_quote(kc_path)}",
             timeout=30.0,
+            secrets_to_redact=[pw],
         )
         if p_part.returncode != 0:
             return f"security set-key-partition-list failed: {(p_part.stderr or p_part.stdout).strip()}", identity_name, ""
@@ -1907,7 +1972,18 @@ def _probe_storage(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
         os.path.join(prefix, "logs"),
         os.path.join(prefix, "recordings"),
     ]
-    missing = [d for d in req_dirs if not os.path.isdir(d)]
+    bad_links: List[str] = []
+    missing: List[str] = []
+    for d in req_dirs:
+        if not os.path.lexists(d):
+            missing.append(d)
+        else:
+            st = os.lstat(d)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                bad_links.append(d)
+    if bad_links:
+        return _item_res("storage.prefix", "fail", f"symlink or non-directory: {', '.join(bad_links)}", prefix,
+                         fix="remove symlink/non-directory and re-run: ./vision provision")
     if missing:
         return _item_res("storage.prefix", "fail", f"missing: {', '.join(missing)}", prefix,
                          fix="run: ./vision provision")
@@ -1917,21 +1993,78 @@ def _probe_storage(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
 def _apply_storage(req: Dict[str, Any], ctx: Dict[str, Any]) -> Optional[str]:
     prefix = ctx["prefix"]
     user = ctx["user"]
-    grp_name = user_primary_group(user)
-    dirs = [
-        prefix,
-        os.path.join(prefix, "bundles"),
-        os.path.join(prefix, "config"),
-        os.path.join(prefix, "logs"),
-        os.path.join(prefix, "recordings"),
-    ]
-    for d in dirs:
-        os.makedirs(d, mode=0o755, exist_ok=True)
-        os.chmod(d, 0o755)
-        if current_user_name() == "root":
-            p = run_cmd(["chown", f"{user}:{grp_name}", d])
-            if p.returncode != 0:
-                return f"chown {user}:{grp_name} {d} failed: {p.stderr.strip()}"
+    is_root = (current_user_name() == "root")
+    parent = os.path.dirname(prefix)
+    if parent and not os.path.lexists(parent):
+        os.makedirs(parent, mode=0o755, exist_ok=True)
+
+    if os.path.lexists(prefix):
+        st_p = os.lstat(prefix)
+        if stat.S_ISLNK(st_p.st_mode) or not stat.S_ISDIR(st_p.st_mode):
+            return f"refusing symlink or non-directory storage path {prefix}"
+        prefix_created = False
+    else:
+        try:
+            os.mkdir(prefix, 0o755)
+            prefix_created = True
+        except FileExistsError:
+            st_p = os.lstat(prefix)
+            if stat.S_ISLNK(st_p.st_mode) or not stat.S_ISDIR(st_p.st_mode):
+                return f"refusing symlink or non-directory storage path {prefix}"
+            prefix_created = False
+
+    try:
+        prefix_fd = _open_dir_nofollow(prefix)
+    except OSError as exc:
+        return f"refusing symlink or non-directory storage path {prefix}: {exc}"
+
+    try:
+        pfst = os.fstat(prefix_fd)
+        if not stat.S_ISDIR(pfst.st_mode):
+            return f"refusing non-directory storage path {prefix}"
+        os.fchmod(prefix_fd, 0o755)
+        if is_root and (prefix_created or pfst.st_uid == 0):
+            uid = user_uid(user)
+            gid = user_gid(user)
+            if pfst.st_uid != uid or pfst.st_gid != gid:
+                os.fchown(prefix_fd, uid, gid)
+
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        for sub in ("bundles", "config", "logs", "recordings"):
+            d = os.path.join(prefix, sub)
+            st = _stat_in_dir_nofollow(prefix_fd, sub)
+            if st is not None:
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                    return f"refusing symlink or non-directory storage path {d}"
+                sub_created = False
+            else:
+                try:
+                    os.mkdir(sub, 0o755, dir_fd=prefix_fd)
+                    sub_created = True
+                except FileExistsError:
+                    st = _stat_in_dir_nofollow(prefix_fd, sub)
+                    if st is None or stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                        return f"refusing symlink or non-directory storage path {d}"
+                    sub_created = False
+
+            try:
+                sub_fd = os.open(sub, dir_flags, dir_fd=prefix_fd)
+            except OSError as exc:
+                return f"refusing symlink or non-directory storage path {d}: {exc}"
+            try:
+                sfst = os.fstat(sub_fd)
+                if not stat.S_ISDIR(sfst.st_mode):
+                    return f"refusing non-directory storage path {d}"
+                os.fchmod(sub_fd, 0o755)
+                if is_root and (sub_created or sfst.st_uid == 0):
+                    uid = user_uid(user)
+                    gid = user_gid(user)
+                    if sfst.st_uid != uid or sfst.st_gid != gid:
+                        os.fchown(sub_fd, uid, gid)
+            finally:
+                os.close(sub_fd)
+    finally:
+        os.close(prefix_fd)
     return None
 
 
@@ -2229,12 +2362,19 @@ def _ensure_network_recovery_daemon() -> None:
     try:
         agent_dir = os.path.dirname(NET_RECOVER_AGENT)
         os.makedirs(agent_dir, mode=0o755, exist_ok=True)
-        src_self = os.path.realpath(__file__)
-        if src_self != os.path.realpath(NET_RECOVER_AGENT) and os.path.isfile(src_self):
+        if _IN_MEMORY_AGENT_SOURCE is not None:
             tmp_ag = f"{NET_RECOVER_AGENT}.tmp.{secrets.token_hex(4)}"
-            _copy_file(src_self, tmp_ag)
+            with open(tmp_ag, "w", encoding="utf-8") as af:
+                af.write(_IN_MEMORY_AGENT_SOURCE)
             os.chmod(tmp_ag, 0o755)
             os.replace(tmp_ag, NET_RECOVER_AGENT)
+        else:
+            src_self = os.path.realpath(__file__)
+            if src_self != os.path.realpath(NET_RECOVER_AGENT) and os.path.isfile(src_self):
+                tmp_ag = f"{NET_RECOVER_AGENT}.tmp.{secrets.token_hex(4)}"
+                _copy_file(src_self, tmp_ag)
+                os.chmod(tmp_ag, 0o755)
+                os.replace(tmp_ag, NET_RECOVER_AGENT)
 
         plist_dir = os.path.dirname(NET_RECOVER_PLIST)
         os.makedirs(plist_dir, mode=0o755, exist_ok=True)
@@ -2573,12 +2713,18 @@ def verb_apply_network(req: Dict[str, Any]) -> Dict[str, Any]:
     if not req.get("no_rollback_timer"):
         _ensure_network_recovery_daemon()
 
+    script_path = (
+        NET_RECOVER_AGENT
+        if (_IN_MEMORY_AGENT_SOURCE is not None and os.path.isfile(NET_RECOVER_AGENT))
+        else (os.path.realpath(__file__) if "__file__" in globals() else "")
+    )
+
     if apply_delay_s > 0:
         if not req.get("no_rollback_timer"):
             subprocess.Popen(
                 [
                     sys.executable,
-                    os.path.realpath(__file__),
+                    script_path,
                     "_commit-network",
                     token_path,
                     str(apply_delay_s),
@@ -2603,7 +2749,7 @@ def verb_apply_network(req: Dict[str, Any]) -> Dict[str, Any]:
     timer_proc = None
     if not req.get("no_rollback_timer"):
         timer_proc = subprocess.Popen(
-            [sys.executable, os.path.realpath(__file__), "_rollback-network", token_path, str(timeout_s)],
+            [sys.executable, script_path, "_rollback-network", token_path, str(timeout_s)],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -2977,7 +3123,12 @@ def _install_bundle_from_parts(
         os.path.join(prefix, "logs"),
         os.path.join(prefix, "recordings"),
     ):
-        os.makedirs(d, mode=0o755, exist_ok=True)
+        if os.path.lexists(d):
+            st_d = os.lstat(d)
+            if stat.S_ISLNK(st_d.st_mode) or not stat.S_ISDIR(st_d.st_mode):
+                return {"ok": False, "error": f"refusing symlink or non-directory storage path {d}"}
+        else:
+            os.makedirs(d, mode=0o755, exist_ok=True)
 
     rev_short = re.sub(r"[^a-zA-Z0-9]", "", git_revision)[:12] or "nogit"
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
@@ -3529,6 +3680,8 @@ def _check_functional_api_state(
                 return f"camera {cam_name!r} fault (status={cam_status}, os_fault={os_fault}" + (f": {msg}" if msg else "") + ")"
             if cam_status not in ("ok", "degraded"):
                 return f"camera {cam_name!r} unhealthy (status={cam_status!r})"
+            if cam.get("extrinsics_valid") is False:
+                return f"camera {cam_name!r} invalid_extrinsics (extrinsics_valid=False, status={cam_status!r})"
             captured = int(cam.get("frames_captured") or 0)
             processed = int(cam.get("frames_processed") or 0)
             if captured <= 0 or processed <= 0:
@@ -3564,6 +3717,8 @@ def _classify_verify_failure(err_msg: str) -> str:
         return "nt_unreachable"
     if "os_fault=permission_denied" in low:
         return "camera_tcc_permission_denied"
+    if "invalid_extrinsics" in low:
+        return "invalid_extrinsics"
     if "camera " in low or "cameras" in low:
         return "camera_fault"
     if "old process pid=" in low:
@@ -3748,7 +3903,7 @@ def verb_clean(req: Dict[str, Any]) -> Dict[str, Any]:
         _resolve_home_rel(".cache/frc-vision-bazel-disk", "bazel_disk"),
     ]
     agent_dir = _resolve_home_rel(".cache/frc-vision", "agent_dir")
-    self_real = os.path.realpath(__file__)
+    self_real = os.path.realpath(__file__) if "__file__" in globals() else ""
     if os.path.isdir(agent_dir):
         for entry in os.scandir(agent_dir):
             if entry.name.startswith("agent-") and entry.name.endswith(".py"):
@@ -3832,10 +3987,8 @@ VERBS: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
 }
 
 
-def _handle_user_op_cli(op: str) -> int:
+def _handle_user_op_json(op: str, payload: Any) -> int:
     try:
-        raw = sys.stdin.read()
-        payload = json.loads(raw) if raw.strip() else {}
         if not isinstance(payload, dict):
             raise ValueError("user-op payload must be a JSON object")
         out: Dict[str, Any] = {"ok": True}
@@ -3907,6 +4060,46 @@ def _handle_user_op_cli(op: str) -> int:
         sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}))
         sys.stdout.flush()
         return 1
+
+
+def _handle_user_op_cli(op: str) -> int:
+    try:
+        raw = sys.stdin.read()
+        payload = json.loads(raw) if raw.strip() else {}
+    except Exception as exc:
+        sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}))
+        sys.stdout.flush()
+        return 1
+    return _handle_user_op_json(op, payload)
+
+
+def run_stdin_framed(verb: str, req: Any, agent_source: str = "") -> int:
+    """Execute one agent verb from an in-memory stdin-framed invocation (zero temp files)."""
+    global _IN_MEMORY_AGENT_SOURCE
+    prev_source = _IN_MEMORY_AGENT_SOURCE
+    if agent_source:
+        _IN_MEMORY_AGENT_SOURCE = agent_source
+    saved_fd = os.dup(1)
+    try:
+        sys.stdout.flush()
+        os.dup2(2, 1)
+        try:
+            if verb not in VERBS:
+                raise ValueError(f"unknown verb {verb!r}")
+            if not isinstance(req, dict):
+                raise ValueError("request payload must be a JSON object")
+            res = VERBS[verb](req)
+        except Exception as exc:
+            res = {"ok": False, "error": str(exc)}
+        sys.stdout.flush()
+        sys.stderr.flush()
+    finally:
+        os.dup2(saved_fd, 1)
+        os.close(saved_fd)
+        _IN_MEMORY_AGENT_SOURCE = prev_source
+    sys.stdout.write(json.dumps(res, sort_keys=True) + "\n")
+    sys.stdout.flush()
+    return 0 if res.get("ok") else 1
 
 
 def main(argv: Optional[List[str]] = None) -> int:
