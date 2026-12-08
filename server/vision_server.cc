@@ -4012,6 +4012,24 @@ bool VisionServer::ApplyImportedConfigLocked(const VisionConfig& imported,
     }
     SyncCameraCalibrationState(cam.get());
     ClearPipelineStagesWarningsLocked(cam->stable_key);
+    {
+      const std::string cal_prefix =
+          "cameras[" + cam->stable_key + "].calibrations[";
+      config_warnings_.erase(
+          std::remove_if(config_warnings_.begin(), config_warnings_.end(),
+                         [&](const std::string& w) {
+                           return w.rfind(cal_prefix, 0) == 0;
+                         }),
+          config_warnings_.end());
+      for (const auto& [res_key, cal] : src.calibrations) {
+        if (cal.quality_label == "Unknown" || cal.reproj_error_px < 0.0) {
+          config_warnings_.push_back(
+              cal_prefix + res_key +
+              "] has unknown RMS reprojection error; verify accuracy before "
+              "competition");
+        }
+      }
+    }
     if (HasValidExtrinsics(next_ext)) {
       ClearExtrinsicsWarningsLocked(cam->stable_key);
     } else {

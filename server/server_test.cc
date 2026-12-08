@@ -2955,6 +2955,46 @@ TEST(VisionServerTest,
       DoHttp(port, "POST", "/api/config/import", poor_cfg_imp.dump()).status,
       400);
 
+  // Config import with reproj_error_px=-1.0 spoofed as Good must be refused (400).
+  nlohmann::json neg_one_cfg_imp = exported_cfg;
+  neg_one_cfg_imp["cameras"][cam_key]["calibrations"]["1280x720"]["imported"] =
+      true;
+  neg_one_cfg_imp["cameras"][cam_key]["calibrations"]["1280x720"]
+                 ["reproj_error_px"] = -1.0;
+  neg_one_cfg_imp["cameras"][cam_key]["calibrations"]["1280x720"]
+                 ["quality_label"] = "Good";
+  EXPECT_EQ(
+      DoHttp(port, "POST", "/api/config/import", neg_one_cfg_imp.dump()).status,
+      400);
+
+  // Config import with missing reproj_error_px (even claiming Good) is loaded
+  // as Unknown (-1.0 px) with a config_warnings entry, never Good at 0.0 px.
+  {
+    nlohmann::json missing_rms_cfg = exported_cfg;
+    auto& cal720 = missing_rms_cfg["cameras"][cam_key]["calibrations"]["1280x720"];
+    cal720.erase("reproj_error_px");
+    cal720["quality_label"] = "Good";
+    auto imp_resp =
+        DoHttp(port, "POST", "/api/config/import", missing_rms_cfg.dump());
+    ASSERT_EQ(imp_resp.status, 200) << imp_resp.body;
+    const auto st_missing = nlohmann::json::parse(imp_resp.body);
+    const auto& cal_after =
+        st_missing["cameras"][0]["calibrations"]["1280x720"];
+    EXPECT_DOUBLE_EQ(cal_after["reproj_error_px"].get<double>(), -1.0);
+    EXPECT_EQ(cal_after["quality_label"], "Unknown");
+    bool has_unknown_warn = false;
+    for (const auto& w : st_missing["config_warnings"]) {
+      if (w.get<std::string>().find("unknown RMS") != std::string::npos) {
+        has_unknown_warn = true;
+      }
+    }
+    EXPECT_TRUE(has_unknown_warn) << st_missing["config_warnings"].dump();
+    // Restore original known-RMS config for subsequent assertions.
+    ASSERT_EQ(
+        DoHttp(port, "POST", "/api/config/import", exported_cfg.dump()).status,
+        200);
+  }
+
   // Unknown RMS import (missing calRMSE) is allowed with explicit quality_warning.
   nlohmann::json unknown_pv = custom_pv;
   unknown_pv.erase("calRMSE");
@@ -3051,6 +3091,43 @@ TEST(VisionServerTest,
     EXPECT_FALSE(st2["cameras"][0]["calibrated_for_resolution"].get<bool>());
     EXPECT_FALSE(st2["fusion"]["valid"].get<bool>());
     srv2.Stop();
+  }
+
+  // 7. Hand-edited disk config with missing reproj_error_px boots as Unknown
+  //    (-1.0 px) with a config_warnings entry, never Good at 0.0 px.
+  {
+    nlohmann::json disk_missing;
+    {
+      std::ifstream in(cfg.config_path);
+      in >> disk_missing;
+    }
+    auto& cal720 = disk_missing["cameras"][cam_key]["calibrations"]["1280x720"];
+    cal720.erase("reproj_error_px");
+    cal720.erase("quality_label");
+    {
+      std::ofstream out(cfg.config_path);
+      out << disk_missing.dump(2);
+    }
+
+    ServerConfig cfg3 = cfg;
+    cfg3.record_dir = tmp_root / "rec_unknown_disk";
+    cfg3.load_persisted_config = true;
+    VisionServer srv3(cfg3);
+    ASSERT_TRUE(srv3.Start());
+    const uint16_t port3 = srv3.bound_port();
+    const auto st3 = nlohmann::json::parse(DoHttp(port3, "GET", "/api/state").body);
+    ASSERT_FALSE(st3["cameras"].empty());
+    const auto& cal_loaded = st3["cameras"][0]["calibrations"]["1280x720"];
+    EXPECT_DOUBLE_EQ(cal_loaded["reproj_error_px"].get<double>(), -1.0);
+    EXPECT_EQ(cal_loaded["quality_label"], "Unknown");
+    bool has_unknown_warn = false;
+    for (const auto& w : st3["config_warnings"]) {
+      if (w.get<std::string>().find("unknown RMS") != std::string::npos) {
+        has_unknown_warn = true;
+      }
+    }
+    EXPECT_TRUE(has_unknown_warn) << st3["config_warnings"].dump();
+    srv3.Stop();
   }
 
   std::filesystem::remove_all(tmp_root);

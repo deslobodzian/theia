@@ -3014,6 +3014,56 @@ TEST(PersistenceTest, OpenCvAndPhotonVisionImportExportRoundTripAndValidation) {
   EXPECT_EQ(cal_entry.FindUsableCalibration(1280, 720), nullptr);
   cal_entry.calibrations["1280x720"] = pv_unknown;
   EXPECT_NE(cal_entry.FindUsableCalibration(1280, 720), nullptr);
+
+  // Missing reproj_error_px defaults to -1.0 ("Unknown"), never 0.0 ("Good"),
+  // even if quality_label claims Good; explicit -1.0 with a spoofed Good label
+  // is rejected.
+  {
+    const CalibrationRecord default_rec;
+    EXPECT_DOUBLE_EQ(default_rec.reproj_error_px, -1.0);
+
+    nlohmann::json missing_rms = {
+        {"camera_model",
+         {{"distortion_model", "pinhole"},
+          {"width", 1280},
+          {"height", 720},
+          {"fx", 780.0},
+          {"fy", 780.0},
+          {"cx", 640.0},
+          {"cy", 360.0}}},
+    };
+    CalibrationRecord parsed;
+    ASSERT_TRUE(CalibrationRecordFromJson(missing_rms, &parsed, &err)) << err;
+    EXPECT_DOUBLE_EQ(parsed.reproj_error_px, -1.0);
+    EXPECT_EQ(parsed.quality_label, "Unknown");
+
+    nlohmann::json missing_rms_spoofed_good = missing_rms;
+    missing_rms_spoofed_good["quality_label"] = "Good";
+    CalibrationRecord parsed_spoofed;
+    ASSERT_TRUE(
+        CalibrationRecordFromJson(missing_rms_spoofed_good, &parsed_spoofed, &err))
+        << err;
+    EXPECT_DOUBLE_EQ(parsed_spoofed.reproj_error_px, -1.0);
+    EXPECT_EQ(parsed_spoofed.quality_label, "Unknown");
+
+    nlohmann::json neg_one_spoofed_good = missing_rms;
+    neg_one_spoofed_good["imported"] = true;
+    neg_one_spoofed_good["reproj_error_px"] = -1.0;
+    neg_one_spoofed_good["quality_label"] = "Good";
+    EXPECT_FALSE(
+        CalibrationRecordFromJson(neg_one_spoofed_good, &bad_out, &err));
+
+    nlohmann::json neg_one_unknown = missing_rms;
+    neg_one_unknown["imported"] = true;
+    neg_one_unknown["reproj_error_px"] = -1.0;
+    neg_one_unknown["quality_label"] = "Unknown";
+    CalibrationRecord parsed_unknown;
+    ASSERT_TRUE(
+        CalibrationRecordFromJson(neg_one_unknown, &parsed_unknown, &err))
+        << err;
+    EXPECT_DOUBLE_EQ(parsed_unknown.reproj_error_px, -1.0);
+    EXPECT_EQ(parsed_unknown.quality_label, "Unknown");
+  }
 }
 
 TEST(PersistenceTest, PipelineStagesRoundTripAndBackwardCompatibility) {

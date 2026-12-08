@@ -977,14 +977,16 @@ bool CalibrationRecordFromJson(const nlohmann::json& j, CalibrationRecord* out,
       if (error) *error = "calibration.reproj_error_px must be a finite number";
       return false;
     }
+    const bool label_missing_or_unknown =
+        !j.contains("quality_label") || explicit_unknown_label;
     const bool allow_unknown_sentinel =
-        (rec.reproj_error_px == -1.0) &&
-        (rec.imported || explicit_unknown_label);
+        (rec.reproj_error_px == -1.0) && label_missing_or_unknown;
     if (rec.reproj_error_px < 0.0 && !allow_unknown_sentinel) {
       if (error) *error = "calibration.reproj_error_px must be non-negative";
       return false;
     }
   }
+  // When reproj_error_px is omitted, CalibrationRecord defaults to -1.0 (Unknown).
   if (j.contains("held_out_reproj_error_px")) {
     if (!IsFiniteNumber(j["held_out_reproj_error_px"],
                         &rec.held_out_reproj_error_px)) {
@@ -1022,6 +1024,11 @@ bool CalibrationRecordFromJson(const nlohmann::json& j, CalibrationRecord* out,
             "calibration.quality_label must be Good, Fair, Poor, Unknown, or Uncalibrated";
       }
       return false;
+    }
+    // Missing or unknown-sentinel RMS cannot claim Good or Fair quality.
+    if (rec.reproj_error_px < 0.0 && rec.quality_label != "Poor" &&
+        rec.quality_label != "Uncalibrated") {
+      rec.quality_label = "Unknown";
     }
   } else {
     rec.quality_label = QualityLabelFromReprojError(rec.reproj_error_px);
@@ -2306,6 +2313,11 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
                      "] resolution mismatch (expected " + expected_key +
                      "); skipped");
                 continue;
+              }
+              if (rec.quality_label == "Unknown" || rec.reproj_error_px < 0.0) {
+                warn("cameras[" + key + "].calibrations[" + cal_it.key() +
+                     "] has unknown RMS reprojection error; verify accuracy "
+                     "before competition");
               }
               entry.calibrations[cal_it.key()] = std::move(rec);
             }

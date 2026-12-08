@@ -31,7 +31,7 @@ struct StreamSettings {
 
 struct CalibrationRecord {
   gpu_apriltags::CameraModel camera_model{};
-  double reproj_error_px{0.0};
+  double reproj_error_px{-1.0};
   double held_out_reproj_error_px{-1.0};
   double max_corner_uncertainty_px{0.0};
   double fx_uncertainty_px{0.0};
