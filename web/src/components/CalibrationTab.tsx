@@ -1,12 +1,17 @@
-import {useEffect, useId, useState} from 'react';
-import type {
-  CalibrationBoardType,
-  CalibrationQuality,
-  CalibrationStartRequest,
-  CameraState,
-  DistortionModel,
+import {useEffect, useId, useRef, useState} from 'react';
+import {
+  getCameraDisplayRotationDeg,
+  type CalibrationBoardType,
+  type CalibrationQuality,
+  type CalibrationStartRequest,
+  type CameraState,
+  type DistortionModel,
 } from '../types';
-import {downloadAprilGridSvg, printAprilGridSvg} from './aprilGridSvg';
+import {
+  downloadAprilGridSvg,
+  MAX_PRINTABLE_TAG_ID,
+  printAprilGridSvg,
+} from './aprilGridSvg';
 import {StatusBadge, UnsavedChangesBanner} from './CameraFaultBanners';
 import {
   IconAlertTriangle,
@@ -79,6 +84,9 @@ export function CalibrationTab({
   const distModelId = useId();
 
   const [busy, setBusy] = useState(false);
+  const [confirmOverwriteOpen, setConfirmOverwriteOpen] = useState(false);
+  const overwriteDialogRef = useRef<HTMLDialogElement | null>(null);
+  const overwriteTitleId = useId();
 
   const specInit = camera.calibration_session.board_spec;
   const [boardType, setBoardType] = useState<CalibrationBoardType>(
@@ -120,11 +128,12 @@ export function CalibrationTab({
   const calEntries = Object.entries(camera.calibrations ?? {});
   const session = camera.calibration_session;
   const grid = flattenCoverageGrid(session.coverage_grid);
+  const rotDeg = getCameraDisplayRotationDeg(camera.extrinsics);
 
-  const parsedCols = Math.max(1, Math.min(10, Math.round(Number(cols) || 6)));
-  const parsedRows = Math.max(1, Math.min(10, Math.round(Number(rows) || 4)));
-  const parsedTagM = Math.max(0.015, Math.min(0.4, Number(tagSizeM) || 0.04));
-  const parsedSpacing = Math.max(0.15, Math.min(1.0, Number(spacingRatio) || 0.3));
+  const parsedCols = Math.max(2, Math.min(12, Math.round(Number(cols) || 6)));
+  const parsedRows = Math.max(2, Math.min(12, Math.round(Number(rows) || 4)));
+  const parsedTagM = Math.max(0.01, Math.min(1.0, Number(tagSizeM) || 0.04));
+  const parsedSpacing = Math.max(0.05, Math.min(2.0, Number(spacingRatio) || 0.3));
   const parsedFirstId = Math.max(0, Math.min(500, Math.round(Number(firstTagId) || 0)));
 
   const currentBoardSpec = {
@@ -135,6 +144,34 @@ export function CalibrationTab({
     tag_spacing_ratio: boardType === 'single_tag' ? 0 : parsedSpacing,
     first_tag_id: parsedFirstId,
   };
+  const lastBoardTagId =
+    currentBoardSpec.first_tag_id +
+    currentBoardSpec.cols * currentBoardSpec.rows -
+    1;
+  const svgOutOfRange =
+    currentBoardSpec.first_tag_id < 0 || lastBoardTagId > MAX_PRINTABLE_TAG_ID;
+  const existingCalibration = camera.calibrations?.[activeResKey];
+
+  useEffect(() => {
+    const dlg = overwriteDialogRef.current;
+    if (!dlg) return;
+    if (confirmOverwriteOpen && !dlg.open) {
+      dlg.showModal();
+    } else if (!confirmOverwriteOpen && dlg.open) {
+      dlg.close();
+    }
+  }, [confirmOverwriteOpen]);
+
+  useEffect(() => {
+    const dlg = overwriteDialogRef.current;
+    if (!dlg) return;
+    const handleClose = () => {
+      dlg.returnValue = '';
+      setConfirmOverwriteOpen(false);
+    };
+    dlg.addEventListener('close', handleClose);
+    return () => dlg.removeEventListener('close', handleClose);
+  }, []);
 
   async function runAction(fn: () => Promise<void>) {
     setBusy(true);
@@ -206,7 +243,7 @@ export function CalibrationTab({
                   id={colsId}
                   type="number"
                   min={2}
-                  max={10}
+                  max={12}
                   step={1}
                   className="field-input field-input-mono"
                   value={cols}
@@ -223,7 +260,7 @@ export function CalibrationTab({
                   id={rowsId}
                   type="number"
                   min={2}
-                  max={10}
+                  max={12}
                   step={1}
                   className="field-input field-input-mono"
                   value={rows}
@@ -261,8 +298,8 @@ export function CalibrationTab({
             <input
               id={tagSizeId}
               type="number"
-              min={0.015}
-              max={0.4}
+              min={0.01}
+              max={1.0}
               step={0.001}
               className="field-input field-input-mono"
               value={tagSizeM}
@@ -282,8 +319,8 @@ export function CalibrationTab({
               <input
                 id={spacingId}
                 type="number"
-                min={0.15}
-                max={1.0}
+                min={0.05}
+                max={2.0}
                 step={0.05}
                 className="field-input field-input-mono"
                 value={spacingRatio}
@@ -294,10 +331,27 @@ export function CalibrationTab({
           )}
         </div>
 
+        {svgOutOfRange && (
+          <div className="alert-banner alert-banner-warn" role="status">
+            <span className="alert-icon">
+              <IconAlertTriangle size={18} />
+            </span>
+            <div className="alert-body">
+              <span className="alert-title">
+                Printable SVG Limited to tag36h11 IDs 0–{MAX_PRINTABLE_TAG_ID}
+              </span>
+              <p className="alert-detail">
+                This board uses IDs {currentBoardSpec.first_tag_id}–{lastBoardTagId}. Solver sessions still support IDs 0–500, but SVG download/print is disabled above ID {MAX_PRINTABLE_TAG_ID} to prevent emitting wrong tag patterns.
+              </p>
+            </div>
+          </div>
+        )}
+
         <div className="row-wrap">
           <button
             type="button"
             className="btn btn-compact"
+            disabled={svgOutOfRange}
             onClick={() => downloadAprilGridSvg(currentBoardSpec)}
           >
             <IconDownload size={15} />
@@ -306,6 +360,7 @@ export function CalibrationTab({
           <button
             type="button"
             className="btn btn-compact"
+            disabled={svgOutOfRange}
             onClick={() => printAprilGridSvg(currentBoardSpec)}
           >
             <IconPrinter size={15} />
@@ -398,7 +453,22 @@ export function CalibrationTab({
                 role="group"
                 aria-label="3 by 3 calibration board coverage grid"
               >
-                {grid.map((count, idx) => {
+                {grid.map((_, idx) => {
+                  const dr = Math.floor(idx / 3);
+                  const dc = idx % 3;
+                  let sr = dr;
+                  let sc = dc;
+                  if (rotDeg === 90) {
+                    sr = 2 - dc;
+                    sc = dr;
+                  } else if (rotDeg === 180) {
+                    sr = 2 - dr;
+                    sc = 2 - dc;
+                  } else if (rotDeg === 270) {
+                    sr = dc;
+                    sc = 2 - dr;
+                  }
+                  const count = grid[sr * 3 + sc] ?? 0;
                   const cls =
                     count >= 2
                       ? 'cal-cell cal-cell-covered'
@@ -452,7 +522,13 @@ export function CalibrationTab({
                 type="button"
                 className="btn btn-primary"
                 disabled={disabled || busy || !session.ready_to_solve}
-                onClick={() => void runAction(onSolve)}
+                onClick={() => {
+                  if (existingCalibration) {
+                    setConfirmOverwriteOpen(true);
+                  } else {
+                    void runAction(onSolve);
+                  }
+                }}
               >
                 Solve Calibration
               </button>
@@ -490,38 +566,91 @@ export function CalibrationTab({
         )}
 
         {/* Post-solve Verdict Card */}
-        {session.last_reproj_error_px !== null && session.last_quality_label && (
-          <div
-            className={`alert-banner ${
-              session.last_quality_label === 'Good'
-                ? 'alert-banner-ok'
-                : session.last_quality_label === 'Fair'
-                  ? 'alert-banner-warn'
-                  : 'alert-banner-fault'
-            }`}
-          >
-            <span className="alert-icon">
-              {session.last_quality_label === 'Good' ? (
-                <IconCheckCircle size={18} />
-              ) : (
-                <IconAlertTriangle size={18} />
-              )}
-            </span>
-            <div className="alert-body">
-              <span className="alert-title">
-                Last Solve Result: {session.last_reproj_error_px.toFixed(3)} px —{' '}
-                {session.last_quality_label.toUpperCase()}
+        {session.last_reproj_error_px !== null && session.last_quality_label && (() => {
+          const applyRejected = session.applied_to_config === false;
+          const isFault =
+            applyRejected || session.last_quality_label === 'Poor';
+          const bannerClass = isFault
+            ? 'alert-banner-fault'
+            : session.last_quality_label === 'Fair'
+              ? 'alert-banner-warn'
+              : 'alert-banner-ok';
+          return (
+            <div className={`alert-banner ${bannerClass}`} role={isFault ? 'alert' : 'status'}>
+              <span className="alert-icon">
+                {!applyRejected && session.last_quality_label === 'Good' ? (
+                  <IconCheckCircle size={18} />
+                ) : (
+                  <IconAlertTriangle size={18} />
+                )}
               </span>
-              <p className="alert-detail">
-                {session.last_quality_label === 'Good'
-                  ? 'Reprojection error < 0.35 px. Click Save to Mac mini above so this calibration persists across power cycles.'
-                  : session.last_quality_label === 'Fair'
-                    ? 'Reprojection error 0.35–0.80 px. Usable, or re-run with steadier AprilGrid captures near image corners.'
-                    : 'Reprojection error >= 0.80 px. Check printed board scale (100% size), lighting, and cover all 9 zones before a match.'}
-              </p>
+              <div className="alert-body">
+                <span className="alert-title">
+                  Last Solve Result: {session.last_reproj_error_px.toFixed(3)} px —{' '}
+                  {session.last_quality_label.toUpperCase()}
+                  {applyRejected ? ' (NOT APPLIED TO ACTIVE CONFIG)' : ''}
+                </span>
+                {applyRejected && (
+                  <p className="alert-detail">
+                    <strong>Calibration NOT applied:</strong>{' '}
+                    {session.apply_rejected_reason ||
+                      'Solve quality or board diversity failed the safety gate; previous active calibration remains unchanged.'}
+                  </p>
+                )}
+                <p className="alert-detail">
+                  {applyRejected
+                    ? 'Re-run calibration with a multi-tag AprilGrid covering all 9 zones and varied tilt before using this camera for pose.'
+                    : session.last_quality_label === 'Good'
+                      ? 'Reprojection error < 0.35 px. Click Save to Mac mini above so this calibration persists across power cycles.'
+                      : session.last_quality_label === 'Fair'
+                        ? 'Reprojection error 0.35–0.80 px. Usable, or re-run with steadier AprilGrid captures near image corners.'
+                        : 'Reprojection error >= 0.80 px. Check printed board scale (100% size), lighting, and cover all 9 zones before a match.'}
+                </p>
+                {session.per_view_errors_px && session.per_view_errors_px.length > 0 && (
+                  <div className="stack-sm" style={{marginBlockStart: '6px'}}>
+                    <span className="section-subheading">
+                      Per-View RMS Residuals ({session.per_view_errors_px.length} views)
+                    </span>
+                    <div className="row-wrap" style={{gap: '4px'}}>
+                      {session.per_view_errors_px.map((errPx, idx) => (
+                        <span
+                          key={idx}
+                          className={`badge ${
+                            errPx < 0.5
+                              ? 'badge-ok'
+                              : errPx < 1.0
+                                ? 'badge-warn'
+                                : 'badge-fault'
+                          } mono`}
+                        >
+                          #{idx + 1}: {errPx.toFixed(2)} px
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
+
+        {session.applied_to_config === false &&
+          (session.last_reproj_error_px === null || !session.last_quality_label) && (
+            <div className="alert-banner alert-banner-fault" role="alert">
+              <span className="alert-icon">
+                <IconAlertTriangle size={18} />
+              </span>
+              <div className="alert-body">
+                <span className="alert-title">
+                  Calibration NOT Applied to Active Config
+                </span>
+                <p className="alert-detail">
+                  {session.apply_rejected_reason ||
+                    'Solve quality or single-tag constraints prevented applying this calibration. Active camera configuration was left unchanged.'}
+                </p>
+              </div>
+            </div>
+          )}
       </fieldset>
   );
 
@@ -566,7 +695,7 @@ export function CalibrationTab({
         </>
       )}
 
-      {/* Per-Camera, Per-Resolution Calibration Table */}
+      {/* Saved Calibrations Table */}
       <div className="stack-sm">
         <h3 id={calTableId} className="section-subheading">
           Saved Calibrations for {camera.name}
@@ -625,6 +754,51 @@ export function CalibrationTab({
           </table>
         </div>
       </div>
+
+      <dialog
+        ref={overwriteDialogRef}
+        className="modal-dialog"
+        aria-labelledby={overwriteTitleId}
+      >
+        <div className="modal-header">
+          <h1 id={overwriteTitleId} className="row-wrap">
+            <IconAlertTriangle size={18} />
+            <span>Overwrite Existing Calibration?</span>
+          </h1>
+        </div>
+        <div className="modal-body">
+          <p className="alert-detail">
+            Camera <strong>{camera.name}</strong> already has a saved{' '}
+            <strong>{existingCalibration?.quality_label ?? ''}</strong> calibration for{' '}
+            <code>{activeResKey}</code> (
+            {existingCalibration
+              ? `${existingCalibration.reproj_error_px.toFixed(3)} px RMS`
+              : ''}
+            ). Solving will replace it in RAM.
+          </p>
+        </div>
+        <div className="modal-footer">
+          <button
+            type="button"
+            className="btn"
+            autoFocus
+            onClick={() => setConfirmOverwriteOpen(false)}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="btn btn-danger"
+            disabled={disabled || busy}
+            onClick={() => {
+              setConfirmOverwriteOpen(false);
+              void runAction(onSolve);
+            }}
+          >
+            Overwrite &amp; Solve
+          </button>
+        </div>
+      </dialog>
     </div>
   );
 }

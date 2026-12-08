@@ -156,7 +156,7 @@ export function TransformTab({
         <fieldset className="fieldset-box">
           <legend>Camera Orientation (degrees)</legend>
           <span className="field-hint">
-            Right-hand WPILib NWU rotations. Remember: <strong>positive Pitch tilts the lens DOWN</strong> (use negative Pitch if angled upward at high tags).
+            Right-hand WPILib NWU rotations. Remember: <strong>positive Pitch tilts the lens DOWN</strong> (use negative Pitch if angled upward at high tags). Portrait (±90°) and inverted (180°) mounts automatically display the camera view upright (0° / 90° / 180° / 270°) without altering raw sensor pixels.
           </span>
 
           <div className="grid-3">

@@ -45,13 +45,19 @@ const BIT_Y: readonly number[] = [
   6, 6, 6, 6, 6, 5, 5, 5, 4, 6, 5, 4, 3, 2, 5, 4, 3, 4,
 ];
 
+export const MAX_PRINTABLE_TAG_ID = TAG36H11_CODES.length - 1;
+
 function fmt(n: number): string {
   return Number(n.toFixed(3)).toString();
 }
 
 function renderTagGroup(tagId: number, xMm: number, yMm: number, sizeMm: number): string {
-  const safeIdx = ((tagId % TAG36H11_CODES.length) + TAG36H11_CODES.length) % TAG36H11_CODES.length;
-  const code = TAG36H11_CODES[safeIdx];
+  if (!Number.isInteger(tagId) || tagId < 0 || tagId >= TAG36H11_CODES.length) {
+    throw new Error(
+      `Tag ID ${tagId} exceeds printable tag36h11 table (0–${MAX_PRINTABLE_TAG_ID}).`,
+    );
+  }
+  const code = TAG36H11_CODES[tagId];
   const cell = sizeMm / 8;
   // Tiny overlap (+0.04 mm) prevents anti-aliased hairline seams between adjacent white cells when printed
   const whiteW = cell + 0.04;
@@ -79,14 +85,24 @@ function renderTagGroup(tagId: number, xMm: number, yMm: number, sizeMm: number)
  * or a single tag36h11 target matching CalibrationBoardSpec::MakeAprilGrid().
  */
 export function generateAprilGridSvg(spec: AprilGridSvgSpec): string {
+  if (!Number.isFinite(spec.first_tag_id)) {
+    throw new Error('Invalid first_tag_id for AprilGrid SVG.');
+  }
   const isSingle = spec.board_type === 'single_tag';
-  const cols = isSingle ? 1 : Math.max(1, Math.min(10, Math.round(spec.cols)));
-  const rows = isSingle ? 1 : Math.max(1, Math.min(10, Math.round(spec.rows)));
-  const tagSizeMm = Math.max(15, Math.min(400, spec.tag_size_m * 1000));
-  const spacingRatio = isSingle ? 0 : Math.max(0.15, Math.min(1.0, spec.tag_spacing_ratio));
+  const cols = isSingle ? 1 : Math.max(2, Math.min(12, Math.round(spec.cols)));
+  const rows = isSingle ? 1 : Math.max(2, Math.min(12, Math.round(spec.rows)));
+  const tagSizeMm = Math.max(10, Math.min(1000, spec.tag_size_m * 1000));
+  const spacingRatio = isSingle ? 0 : Math.max(0.05, Math.min(2.0, spec.tag_spacing_ratio));
   const spacingMm = tagSizeMm * spacingRatio;
   const pitchMm = tagSizeMm + spacingMm;
-  const firstId = Math.max(0, Math.round(spec.first_tag_id));
+  const firstId = Math.round(spec.first_tag_id);
+  const lastId = firstId + cols * rows - 1;
+
+  if (firstId < 0 || lastId > MAX_PRINTABLE_TAG_ID) {
+    throw new Error(
+      `Printable AprilGrid SVG only embeds tag36h11 IDs 0–${MAX_PRINTABLE_TAG_ID}; requested board requires IDs ${firstId}–${lastId}.`,
+    );
+  }
 
   const gridW = cols * tagSizeMm + Math.max(0, cols - 1) * spacingMm;
   const gridH = rows * tagSizeMm + Math.max(0, rows - 1) * spacingMm;
@@ -111,7 +127,6 @@ export function generateAprilGridSvg(spec: AprilGridSvgSpec): string {
     }
   }
 
-  const lastId = firstId + cols * rows - 1;
   const barY = startY + gridH + quietMm + 4;
   const barLenMm = totalW - 24 >= 100 ? 100 : 50;
   const barX = 12;

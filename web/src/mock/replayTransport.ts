@@ -455,6 +455,10 @@ export class ReplayVisionTransport implements VisionTransport {
         capabilities: {
           manual_exposure_supported: true,
           manual_gain_supported: true,
+          min_exposure_ms: 0.1,
+          max_exposure_ms: 100,
+          min_gain: 0,
+          max_gain: 100,
           notice: '',
         },
         exposure_ignored: false,
@@ -1713,7 +1717,10 @@ export class ReplayVisionTransport implements VisionTransport {
     return this.emitSnapshot();
   }
 
-  async setMatchLock(locked: boolean): Promise<AppSnapshot> {
+  async setMatchLock(
+    locked: boolean,
+    _opts?: {unlockToken?: string; confirm?: boolean},
+  ): Promise<AppSnapshot> {
     this.matchLock = locked;
     return this.emitSnapshot();
   }
@@ -1827,6 +1834,10 @@ export class ReplayVisionTransport implements VisionTransport {
       s.capabilities = {
         manual_exposure_supported: true,
         manual_gain_supported: true,
+        min_exposure_ms: 0.1,
+        max_exposure_ms: 100,
+        min_gain: 0,
+        max_gain: 100,
         notice: '',
       };
       s.requested_controls = {
@@ -1901,6 +1912,10 @@ export class ReplayVisionTransport implements VisionTransport {
         target.state.capabilities = {
           manual_exposure_supported: false,
           manual_gain_supported: true,
+          min_exposure_ms: 0.1,
+          max_exposure_ms: 100,
+          min_gain: 0,
+          max_gain: 100,
           notice:
             'macOS AVFoundation UVC driver does not expose manual exposure duration for this webcam.',
         };

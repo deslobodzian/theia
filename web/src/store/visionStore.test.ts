@@ -1,0 +1,450 @@
+import {describe, expect, it, vi} from 'vitest';
+import type {VisionTransport, VisionTransportCallbacks} from '../protocol/visionClient';
+import {createVisionStore} from './visionStore';
+import type {AppSnapshot, CameraState, Vis2Packet} from '../types';
+
+function makeCamera(key: string, overrides: Partial<CameraState> = {}): CameraState {
+  return {
+    stable_key: key,
+    camera_id: 0,
+    name: key,
+    usb_port: 'usb-1',
+    device_id: 'dev-1',
+    enabled: true,
+    status: 'ok',
+    os_fault: 'none',
+    fault_message: '',
+    port_swapped: false,
+    identify_active: false,
+    identify_remaining_ms: 0,
+    active_backend: 'gpu-metal-dense',
+    requested_mode: {width: 1280, height: 720, fps: 60, format: 'Gray8'},
+    negotiated_mode: {width: 1280, height: 720, fps: 60, format: 'Gray8'},
+    mode_mismatch: false,
+    fps_degraded: false,
+    actual_fps: 60,
+    latency_ms: 1.5,
+    frame_age_ms: 15,
+    estimated_bitrate_kbps: 200,
+    frames_captured: 10,
+    frames_processed: 10,
+    frames_dropped: 0,
+    visible_tag_count: 1,
+    requested_controls: {auto_exposure: false, exposure_ms: 5, auto_gain: false, gain: 10},
+    actual_controls: {auto_exposure: false, exposure_ms: 5, auto_gain: false, gain: 10},
+    capabilities: {
+      manual_exposure_supported: true,
+      manual_gain_supported: true,
+      min_exposure_ms: 0.1,
+      max_exposure_ms: 100,
+      min_gain: 0,
+      max_gain: 100,
+      notice: '',
+    },
+    exposure_ignored: false,
+    gain_ignored: false,
+    calibrated_for_resolution: true,
+    active_calibration_key: '1280x720',
+    calibrations: {},
+    calibration_session: {
+      active: false,
+      resolution_key: '1280x720',
+      samples_captured: 0,
+      min_samples: 10,
+      coverage_grid: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      scale_buckets: {near: 0, mid: 0, far: 0},
+      skew_diversity_ok: false,
+      ready_to_solve: false,
+      guidance: '',
+      last_reproj_error_px: null,
+      last_quality_label: null,
+      error: null,
+    },
+    extrinsics: {
+      x_m: 0,
+      y_m: 0,
+      z_m: 0.5,
+      roll_rad: 0,
+      pitch_rad: 0,
+      yaw_rad: 0,
+      roll_deg: 0,
+      pitch_deg: 0,
+      yaw_deg: 0,
+    },
+    detector: {
+      backend: 'auto',
+      family: 'tag36h11',
+      quad_decimate: 1,
+      quad_sigma: 0,
+      cpu_threads: 2,
+      refine_edges: true,
+      refine_photometric_interior: false,
+      allow_contiguous_3bit: false,
+      max_hamming: 1,
+      min_decision_margin: 20,
+      min_tag_px: 10,
+      gpu_pipeline_mode: 'dense',
+      gpu_roi_mode: 'auto_tile',
+    },
+    stream: {enabled: true, max_fps: 15, scale: 0.5, quality: 72},
+    latest_result: null,
+    ...overrides,
+  };
+}
+
+function makeSnapshot(cameras: CameraState[]): AppSnapshot {
+  return {
+    version: '1.1.0',
+    gpu_available: true,
+    demo_mode: false,
+    match_lock: false,
+    unsaved_changes: false,
+    config_path: '/tmp/config.json',
+    bandwidth_kbps: 400,
+    bandwidth_cap_kbps: 4000,
+    active_fault_scenario: 'none',
+    active_fault_camera: null,
+    system_health: {
+      os_uptime_s: 120,
+      process_uptime_s: 60,
+      rebooted_recently: false,
+      thermal_state: 'Nominal',
+      cpu_pct: 12,
+      memory_mb: 128,
+    },
+    field: {name: '2026 FRC Rebuilt Welded', length_m: 16.541, width_m: 8.069, tags: []},
+    nt4: {
+      enabled: true,
+      connected: true,
+      clock_synced: true,
+      resolved_address: '10.0.0.2:5810',
+      server_host: '',
+      server_port: 5810,
+      team_number: 1,
+      table_prefix: '/vision',
+      publishing_active: true,
+      last_publish_age_ms: 10,
+      server_offset_us: 0,
+      frames_published: 50,
+      warning: null,
+    },
+    clock_sync: {shared_clock: true, clock_domain: 'monotonic', spread_ms: 1.0, warning: null},
+    fusion: {
+      valid: true,
+      pose_2d: {x_m: 2, y_m: 2, yaw_rad: 0},
+      pose_3d: {x_m: 2, y_m: 2, z_m: 0, qw: 1, qx: 0, qy: 0, qz: 0},
+      x_std_m: 0.05,
+      y_std_m: 0.05,
+      yaw_std_rad: 0.02,
+      contributing_cameras: cameras.map((c) => c.name),
+      contributing_camera_keys: cameras.map((c) => c.stable_key),
+      per_camera_poses: [],
+      max_disagreement_m: 0,
+      max_disagreement_deg: 0,
+      disagreement_threshold_m: 0.35,
+      disagreement_threshold_deg: 8,
+      disagreement_alert: false,
+    },
+    devices: [],
+    recording: {output_dir: '/tmp/rec', frames_written: 0, bytes_written: 0},
+    cameras,
+  };
+}
+
+function makePacket(key: string, seq: number, ageMs: number): Vis2Packet {
+  return {
+    version: 2,
+    flags: 0,
+    isThumb: true,
+    isJpeg: false,
+    width: 320,
+    height: 180,
+    sourceWidth: 1280,
+    sourceHeight: 720,
+    pixels: new Uint8Array(0),
+    meta: {
+      stable_key: key,
+      camera_name: key,
+      is_thumb: true,
+      is_jpeg: false,
+      source_width: 1280,
+      source_height: 720,
+      stream_width: 320,
+      stream_height: 180,
+      frame_age_ms: ageMs,
+      actual_fps: 60,
+      latency_ms: 1.4,
+      estimated_bitrate_kbps: 150,
+      status: 'ok',
+      os_fault: 'none',
+      identify_active: false,
+      calibrated_for_resolution: true,
+      result: {
+        camera_id: 0,
+        camera_name: key,
+        sequence: seq,
+        capture_ns: seq * 16_000_000,
+        frame_age_ms: ageMs,
+        process_us: 1400,
+        gpu_us: 600,
+        width: 1280,
+        height: 720,
+        backend: 'gpu-metal-dense',
+        tracked_with_esm: false,
+        success: true,
+        error: '',
+        calibrated_for_resolution: true,
+        unknown_tag_ids: [],
+        is_single_tag: false,
+        pose_trust: 'multi_tag',
+        tags: [],
+        objects: [],
+        pose: {
+          valid: true,
+          timestamp_ns: seq * 16_000_000,
+          x_m: 2,
+          y_m: 2,
+          z_m: 0,
+          yaw_rad: 0,
+          qw: 1,
+          qx: 0,
+          qy: 0,
+          qz: 0,
+          x_std_m: 0.05,
+          y_std_m: 0.05,
+          yaw_std_rad: 0.02,
+          reproj_rms_px: 0.2,
+          ambiguity_ratio: 0.05,
+          tag_count: 2,
+          rejected_tag_count: 0,
+          used_imu_prior: false,
+        },
+      },
+    },
+  };
+}
+
+function makeDummyTransport(): {
+  transport: VisionTransport;
+  callbacks: () => VisionTransportCallbacks | null;
+} {
+  let cb: VisionTransportCallbacks | null = null;
+  const transport = {
+    mode: 'live',
+    start(c: VisionTransportCallbacks) {
+      cb = c;
+      c.onConnectionChange('connected');
+    },
+    stop() {
+      cb = null;
+    },
+    setStreamSelection() {},
+  } as unknown as VisionTransport;
+  return {transport, callbacks: () => cb};
+}
+
+describe('VisionStore non-ratcheting frame age & replay isolation', () => {
+  it('never ratchets snapshot.cameras[].frame_age_ms or status upward and recovers immediately after a packet gap', () => {
+    const dummy = makeDummyTransport();
+    const store = createVisionStore({
+      initialMode: 'live',
+      uiThrottleMs: 0,
+      createLiveTransport: () => dummy.transport,
+    });
+    store.start();
+
+    const snap = makeSnapshot([makeCamera('cam-a', {frame_age_ms: 15, status: 'ok'})]);
+    store.applySnapshot(snap, 1000);
+
+    // Normal 400 ms thumbnails: fresh packet at t=1400 with server age 12 ms
+    store.ingestPacket(makePacket('cam-a', 1, 12), 1400);
+    expect(store.computedFrameAgeMs('cam-a', 1410)).toBe(22);
+
+    // 600 ms gap -> STALE at t=2000 (12 + 600 = 612 ms)
+    expect(store.computedFrameAgeMs('cam-a', 2000)).toBe(612);
+
+    // Snapshot itself was NEVER mutated upward by mergeHighRateTelemetryIntoSnapshot
+    const snapCamAfterGap = store.getUiState().snapshot!.cameras[0];
+    expect(snapCamAfterGap.frame_age_ms).toBe(15);
+    expect(snapCamAfterGap.status).toBe('ok');
+
+    // Fresh packet arrives at t=2020 -> immediately recovers to fresh age (10 + 10 = 20 ms)
+    store.ingestPacket(makePacket('cam-a', 2, 10), 2020);
+    expect(store.computedFrameAgeMs('cam-a', 2030)).toBe(20);
+    expect(store.getUiState().snapshot!.cameras[0].status).toBe('ok');
+
+    store.stop();
+  });
+
+  it('uses server snapshot frame_age_ms when stream is paused and live-connected', () => {
+    const dummy = makeDummyTransport();
+    const store = createVisionStore({
+      initialMode: 'live',
+      uiThrottleMs: 0,
+      createLiveTransport: () => dummy.transport,
+    });
+    store.start();
+
+    const pausedCam = makeCamera('cam-paused', {
+      status: 'ok',
+      frame_age_ms: 25,
+      stream: {enabled: false, max_fps: 15, scale: 0.5, quality: 72},
+    });
+    store.applySnapshot(makeSnapshot([pausedCam]), 1000);
+    expect(store.computedFrameAgeMs('cam-paused', 1200)).toBe(25);
+
+    // Server reports paused camera froze -> immediately reflects server age
+    const stalePausedCam = makeCamera('cam-paused', {
+      status: 'stale',
+      frame_age_ms: 4000,
+      stream: {enabled: false, max_fps: 15, scale: 0.5, quality: 72},
+    });
+    store.applySnapshot(makeSnapshot([stalePausedCam]), 2000);
+    expect(store.computedFrameAgeMs('cam-paused', 2050)).toBe(4000);
+
+    store.stop();
+  });
+
+  it('tracks fused pose age across contributing cameras', () => {
+    const dummy = makeDummyTransport();
+    const store = createVisionStore({
+      initialMode: 'live',
+      uiThrottleMs: 0,
+      createLiveTransport: () => dummy.transport,
+    });
+    store.start();
+
+    store.applySnapshot(makeSnapshot([makeCamera('cam-a')]), 1000);
+    store.ingestPacket(makePacket('cam-a', 1, 10), 1000);
+    expect(store.computedFusionAgeMs(1020)).toBe(30);
+    expect(store.computedFusionAgeMs(1600)).toBe(610);
+    store.stop();
+  });
+
+  it('loads replay transport lazily only when switching to replay mode', async () => {
+    const dummy = makeDummyTransport();
+    const replayDummy = makeDummyTransport();
+    let replayCalls = 0;
+    const store = createVisionStore({
+      initialMode: 'live',
+      uiThrottleMs: 0,
+      createLiveTransport: () => dummy.transport,
+      createReplayTransport: async () => {
+        replayCalls += 1;
+        return replayDummy.transport;
+      },
+    });
+    store.start();
+    expect(replayCalls).toBe(0);
+
+    store.setTransportMode('replay');
+    await Promise.resolve();
+    expect(replayCalls).toBe(1);
+    expect(store.getUiState().transportMode).toBe('replay');
+
+    store.stop();
+  });
+
+  it('normalizes camera states in applySnapshot with fail-closed rules', () => {
+    const dummy = makeDummyTransport();
+    const store = createVisionStore({
+      initialMode: 'live',
+      uiThrottleMs: 0,
+      createLiveTransport: () => dummy.transport,
+    });
+    store.start();
+
+    const snap = makeSnapshot([
+      makeCamera('cam-missing-status', {
+        status: undefined as unknown as CameraState['status'],
+      }),
+      makeCamera('cam-disabled', {enabled: false, status: 'ok'}),
+      makeCamera('cam-fault', {os_fault: 'device_in_use', status: 'ok'}),
+      makeCamera('cam-stale', {frame_age_ms: 850, status: 'ok'}),
+    ]);
+
+    store.applySnapshot(snap, 1000);
+    const cams = store.getUiState().snapshot!.cameras;
+    expect(cams[0].status).toBe('unknown');
+    expect(cams[1].status).toBe('disabled');
+    expect(cams[2].status).toBe('fault');
+    expect(cams[3].status).toBe('stale');
+
+    store.stop();
+  });
+
+  it('drives staleWatchTimer via setInterval to tick UI updates when packets halt', () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(10_000);
+      vi.advanceTimersByTime(100);
+      const dummy = makeDummyTransport();
+      const store = createVisionStore({
+        initialMode: 'live',
+        uiThrottleMs: 0,
+        createLiveTransport: () => dummy.transport,
+      });
+      let notifyCount = 0;
+      const unsub = store.subscribe(() => {
+        notifyCount += 1;
+      });
+      store.start();
+
+      store.applySnapshot(makeSnapshot([makeCamera('cam-a', {frame_age_ms: 10, status: 'ok'})]));
+      store.ingestPacket(makePacket('cam-a', 1, 10));
+      const revAfterPacket = store.getUiState().revision;
+      const countAfterPacket = notifyCount;
+
+      // At +400 ms (age 410 <= 500, link silence 400 < 1000): timer hasn't fired yet
+      vi.advanceTimersByTime(400);
+      expect(store.getUiState().revision).toBe(revAfterPacket);
+
+      // At +500 ms (first setInterval tick: age = 510 > 500): staleWatchTimer fires and notifies UI
+      vi.advanceTimersByTime(100);
+      expect(notifyCount).toBeGreaterThan(countAfterPacket);
+      expect(store.getUiState().revision).toBeGreaterThan(revAfterPacket);
+      expect(store.getUiState().snapshot!.cameras[0].estimated_bitrate_kbps).toBe(0);
+
+      unsub();
+      store.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('forwards match-lock unlock options (confirm / unlockToken) to transport', async () => {
+    const calls: Array<{locked: boolean; opts?: {unlockToken?: string; confirm?: boolean}}> = [];
+    const snap = makeSnapshot([makeCamera('cam-a')]);
+    const transport = {
+      mode: 'live',
+      start(c: VisionTransportCallbacks) {
+        c.onConnectionChange('connected');
+      },
+      stop() {},
+      setStreamSelection() {},
+      async setMatchLock(
+        locked: boolean,
+        opts?: {unlockToken?: string; confirm?: boolean},
+      ) {
+        calls.push({locked, opts});
+        return {...snap, match_lock: locked};
+      },
+    } as unknown as VisionTransport;
+
+    const store = createVisionStore({
+      initialMode: 'live',
+      uiThrottleMs: 0,
+      createLiveTransport: () => transport,
+    });
+    store.start();
+
+    await store.setMatchLock(false, {confirm: true});
+    await store.setMatchLock(false, {unlockToken: 'pit-secret', confirm: true});
+    expect(calls).toEqual([
+      {locked: false, opts: {confirm: true}},
+      {locked: false, opts: {unlockToken: 'pit-secret', confirm: true}},
+    ]);
+
+    store.stop();
+  });
+});

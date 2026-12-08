@@ -80,8 +80,11 @@ export function getCameraStatusDisplay(
   if (cam.os_fault === 'open_failed' || cam.status === 'fault') {
     return {label: 'FAULT', severity: 'fault'};
   }
-  if (cam.stream.enabled !== false && (liveAgeMs > 500 || cam.status === 'stale')) {
+  if (liveAgeMs > 500 || cam.status === 'stale') {
     return {label: 'STALE / FROZEN', severity: 'fault'};
+  }
+  if (cam.os_fault === 'unknown' || cam.status === 'unknown') {
+    return {label: 'UNKNOWN', severity: 'warn'};
   }
   if (!cam.calibrated_for_resolution) {
     return {label: 'UNCALIBRATED', severity: 'warn'};
@@ -163,12 +166,19 @@ export function collectCameraAlerts(
       title: 'Camera Failed to Open',
       detail: cam.fault_message || 'Driver failed to open capture stream for this device.',
     });
-  } else if (cam.stream.enabled !== false && (liveAgeMs > 500 || cam.status === 'stale')) {
+  } else if (liveAgeMs > 500 || cam.status === 'stale') {
     alerts.push({
       id: 'stale',
       severity: 'fault',
       title: `Stream Stale / Frozen (${Math.round(liveAgeMs)} ms since last frame)`,
       detail: 'Frames stopped arriving. This camera is excluded from pose fusion until fresh frames resume.',
+    });
+  } else if (cam.os_fault === 'unknown' || cam.status === 'unknown') {
+    alerts.push({
+      id: 'unknown_status',
+      severity: 'warn',
+      title: 'Camera Telemetry Status Unknown',
+      detail: 'Camera status or OS fault field is missing from server telemetry. Do not assume the stream is healthy.',
     });
   }
 
@@ -230,13 +240,23 @@ export function collectCameraAlerts(
       title: `High Pose Ambiguity (ratio ${cam.latest_result.pose.ambiguity_ratio.toFixed(2)})`,
       detail: 'Single tag observed at a steep oblique angle; pose can flip between two mirrored solutions. Robot pose estimator should down-weight or wait for a second tag.',
     });
-  } else if (cam.latest_result?.pose_trust === 'single_tag_low_trust') {
-    alerts.push({
-      id: 'single_tag',
-      severity: 'warn',
-      title: 'Single-Tag Pose (Low Trust)',
-      detail: 'Only one tag is visible. Multi-tag PnP is significantly more accurate and immune to pose ambiguity.',
-    });
+  } else {
+    if (cam.latest_result?.high_ambiguity_warning) {
+      alerts.push({
+        id: 'high_ambiguity_warning',
+        severity: 'warn',
+        title: `High Ambiguity Warning (ratio ${cam.latest_result.pose.ambiguity_ratio.toFixed(2)})`,
+        detail: 'Tag observation has elevated IPPE ambiguity near the rejection threshold. Verify camera angle or add a second visible tag for stronger pose stability.',
+      });
+    }
+    if (cam.latest_result?.pose_trust === 'single_tag_low_trust') {
+      alerts.push({
+        id: 'single_tag',
+        severity: 'warn',
+        title: 'Single-Tag Pose (Low Trust)',
+        detail: 'Only one tag is visible. Multi-tag PnP is significantly more accurate and immune to pose ambiguity.',
+      });
+    }
   }
 
   return alerts;

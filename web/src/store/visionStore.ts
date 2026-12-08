@@ -1,32 +1,33 @@
 import {useSyncExternalStore} from 'react';
-import {ReplayVisionTransport} from '../mock/replayTransport';
 import {
   LiveVisionTransport,
   TransportError,
   type LiveTransportOptions,
   type VisionTransport,
 } from '../protocol/visionClient';
-import type {
-  AppSnapshot,
-  CalibrationStartRequest,
-  CameraConfigPatch,
-  CameraOsFault,
-  CameraState,
-  CameraStatus,
-  ConnectionState,
-  CopyFromCameraRequest,
-  FaultScenarioId,
-  FieldLayoutRequest,
-  FrameResult,
-  FusionConfigPatch,
-  FusionState,
-  Nt4ConfigPatch,
-  Pose2d,
-  RecordedEntry,
-  SnapshotCaptureResponse,
-  StreamViewMode,
-  TransportMode,
-  Vis2Packet,
+import {
+  normalizeCameraState,
+  normalizeCameraStatus,
+  type AppSnapshot,
+  type CalibrationStartRequest,
+  type CameraConfigPatch,
+  type CameraOsFault,
+  type CameraState,
+  type CameraStatus,
+  type ConnectionState,
+  type CopyFromCameraRequest,
+  type FaultScenarioId,
+  type FieldLayoutRequest,
+  type FrameResult,
+  type FusionConfigPatch,
+  type FusionState,
+  type Nt4ConfigPatch,
+  type Pose2d,
+  type RecordedEntry,
+  type SnapshotCaptureResponse,
+  type StreamViewMode,
+  type TransportMode,
+  type Vis2Packet,
 } from '../types';
 
 /**
@@ -95,6 +96,7 @@ export interface VisionUiState {
   transportMode: TransportMode;
   lastError: string | null;
   lastErrorLocked: boolean;
+  lastUpdateLocalMs: number | null;
   selectedCameraKey: string | null;
   activeView: StreamViewMode;
   isMatchLocked: boolean;
@@ -108,7 +110,7 @@ export interface VisionStoreOptions {
   /** Throttle interval in ms for low-rate React telemetry updates (default 165ms ≈ 6 Hz). */
   uiThrottleMs?: number;
   createLiveTransport?: () => VisionTransport;
-  createReplayTransport?: () => VisionTransport;
+  createReplayTransport?: () => VisionTransport | Promise<VisionTransport>;
 }
 
 function detectInitialModeFromUrl(): TransportMode {
@@ -125,14 +127,16 @@ function detectInitialModeFromUrl(): TransportMode {
 export class VisionStore {
   private readonly uiThrottleMs: number;
   private readonly createLive: () => VisionTransport;
-  private readonly createReplay: () => VisionTransport;
+  private readonly createReplay: () => VisionTransport | Promise<VisionTransport>;
 
   private transport: VisionTransport | null = null;
+  private transportAttachSeq = 0;
   private started = false;
   private transportMode: TransportMode;
   private connectionState: ConnectionState = 'disconnected';
   private snapshot: AppSnapshot | null = null;
   private lastSnapshotLocalMs = 0;
+  private lastUpdateLocalMs: number | null = null;
   private lastError: string | null = null;
   private lastErrorLocked = false;
   private selectedCameraKey: string | null = null;
@@ -143,6 +147,7 @@ export class VisionStore {
   private readonly buffers = new Map<string, CameraFrameBuffer>();
   /** High-rate latest fusion & truth — read directly by fieldCanvas in rAF! */
   private latestFusion: FusionState | null = null;
+  private lastFusionLocalMs = 0;
   private latestTruth: Pose2d | undefined = undefined;
   private latestTotalBandwidthKbps: number | null = null;
 
@@ -161,7 +166,11 @@ export class VisionStore {
       options.createLiveTransport ??
       (() => new LiveVisionTransport(options.liveOptions));
     this.createReplay =
-      options.createReplayTransport ?? (() => new ReplayVisionTransport());
+      options.createReplayTransport ??
+      (() =>
+        import('../mock/replayTransport').then(
+          (m) => new m.ReplayVisionTransport(),
+        ));
 
     this.cachedUiState = this.buildUiState();
   }
@@ -173,6 +182,7 @@ export class VisionStore {
       transportMode: this.transportMode,
       lastError: this.lastError,
       lastErrorLocked: this.lastErrorLocked,
+      lastUpdateLocalMs: this.lastUpdateLocalMs,
       selectedCameraKey: this.selectedCameraKey,
       activeView: this.activeView,
       isMatchLocked: Boolean(this.snapshot?.match_lock),
@@ -181,8 +191,8 @@ export class VisionStore {
   }
 
   private notifyListenersImmediate(): void {
-    if (this.throttleTimer !== null && typeof window !== 'undefined') {
-      window.clearTimeout(this.throttleTimer);
+    if (this.throttleTimer !== null) {
+      globalThis.clearTimeout(this.throttleTimer);
       this.throttleTimer = null;
     }
     this.pendingPacketUiSync = false;
@@ -209,51 +219,32 @@ export class VisionStore {
       this.notifyListenersImmediate();
     };
 
-    if (delay === 0 || typeof window === 'undefined') {
+    if (delay === 0) {
       flush();
     } else {
-      this.throttleTimer = window.setTimeout(flush, delay);
+      this.throttleTimer = globalThis.setTimeout(flush, delay);
     }
   }
 
   /**
    * Projects lightweight telemetry (FPS, latency, detections, fusion) from mutable buffers
-   * into the throttled UI snapshot at ~6 Hz. Pixel arrays are NEVER placed in React state.
+   * into the throttled UI snapshot at ~6 Hz. Pixel arrays are NEVER placed in React state,
+   * and server-reported frame_age_ms / status are NEVER mutated or ratcheted upward.
    */
   private mergeHighRateTelemetryIntoSnapshot(nowMs = performance.now()): void {
     if (!this.snapshot) return;
     let changed = false;
     const updatedCameras: CameraState[] = this.snapshot.cameras.map((cam) => {
       const buf = this.buffers.get(cam.stable_key);
-      const liveAge = this.computedFrameAgeMs(cam.stable_key, nowMs);
       if (!buf || !buf.result) {
-        if (Math.abs(liveAge - cam.frame_age_ms) >= 150) {
-          changed = true;
-          return {
-            ...cam,
-            frame_age_ms: liveAge,
-            status:
-              cam.enabled && cam.os_fault === 'none' && cam.status !== 'disconnected' && liveAge > 500
-                ? 'stale'
-                : cam.status,
-          };
-        }
         return cam;
       }
       changed = true;
-      const effectiveStatus =
-        cam.enabled &&
-        cam.os_fault === 'none' &&
-        cam.status !== 'disconnected' &&
-        liveAge > 500
-          ? 'stale'
-          : cam.status;
+      const liveAge = this.computedFrameAgeMs(cam.stable_key, nowMs);
       return {
         ...cam,
-        status: effectiveStatus,
         actual_fps: buf.actualFps > 0 ? buf.actualFps : cam.actual_fps,
         latency_ms: buf.latencyMs > 0 ? buf.latencyMs : cam.latency_ms,
-        frame_age_ms: liveAge,
         estimated_bitrate_kbps: liveAge > 500 ? 0 : buf.estimatedBitrateKbps,
         visible_tag_count: buf.result.tags.filter((t) => t.valid).length,
         calibrated_for_resolution: buf.calibratedForResolution,
@@ -288,17 +279,20 @@ export class VisionStore {
     if (this.started) return;
     this.started = true;
     this.attachTransport(this.transportMode);
-    if (typeof window !== 'undefined' && this.staleWatchTimer === null) {
-      // Lightweight 500ms watchdog ensures HUD frame ages still tick up if ALL packets halt.
-      this.staleWatchTimer = window.setInterval(() => {
-        if (!this.snapshot) return;
+    if (this.staleWatchTimer === null) {
+      // Lightweight 500ms watchdog ensures HUD ages & STALE badges tick up if ALL packets halt.
+      this.staleWatchTimer = globalThis.setInterval(() => {
         const now = performance.now();
-        const needsTick = this.snapshot.cameras.some((cam) => {
-          if (!cam.enabled) return false;
-          const age = this.computedFrameAgeMs(cam.stable_key, now);
-          return age > 500 && Math.abs(age - cam.frame_age_ms) >= 200;
-        });
-        if (needsTick) {
+        const needsCameraTick =
+          this.snapshot?.cameras.some((cam) => {
+            if (!cam.enabled) return false;
+            return this.computedFrameAgeMs(cam.stable_key, now) > 500;
+          }) ?? false;
+        const needsLinkTick =
+          this.transportMode === 'live' &&
+          this.lastUpdateLocalMs !== null &&
+          now - this.lastUpdateLocalMs >= 1000;
+        if (needsCameraTick || needsLinkTick) {
           this.mergeHighRateTelemetryIntoSnapshot(now);
           this.notifyListenersImmediate();
         }
@@ -392,12 +386,12 @@ export class VisionStore {
 
   stop(): void {
     this.started = false;
-    if (this.throttleTimer !== null && typeof window !== 'undefined') {
-      window.clearTimeout(this.throttleTimer);
+    if (this.throttleTimer !== null) {
+      globalThis.clearTimeout(this.throttleTimer);
       this.throttleTimer = null;
     }
-    if (this.staleWatchTimer !== null && typeof window !== 'undefined') {
-      window.clearInterval(this.staleWatchTimer);
+    if (this.staleWatchTimer !== null) {
+      globalThis.clearInterval(this.staleWatchTimer);
       this.staleWatchTimer = null;
     }
     this.transport?.stop();
@@ -410,6 +404,9 @@ export class VisionStore {
     this.transportMode = mode;
     this.lastError = null;
     this.lastErrorLocked = false;
+    this.lastUpdateLocalMs = null;
+    this.lastSnapshotLocalMs = 0;
+    this.lastFusionLocalMs = 0;
     this.disposeAllBuffers();
     this.latestFusion = null;
     this.latestTruth = undefined;
@@ -422,14 +419,15 @@ export class VisionStore {
     }
   }
 
-  private attachTransport(mode: TransportMode): void {
-    this.transport?.stop();
-    const t = mode === 'replay' ? this.createReplay() : this.createLive();
+  private startTransport(t: VisionTransport): void {
     this.transport = t;
     t.setStreamSelection(this.selectedCameraKey, this.activeView);
     t.start({
       onSnapshot: (snap) => this.applySnapshot(snap),
       onPacket: (pkt) => this.ingestPacket(pkt),
+      onLinkActivity: (localMs) => {
+        this.lastUpdateLocalMs = localMs;
+      },
       onConnectionChange: (state) => {
         if (this.connectionState !== state) {
           this.connectionState = state;
@@ -439,6 +437,42 @@ export class VisionStore {
       onError: (err) => this.recordError(err),
     });
     this.notifyListenersImmediate();
+  }
+
+  private attachTransport(mode: TransportMode): void {
+    this.transport?.stop();
+    this.transport = null;
+    const seq = ++this.transportAttachSeq;
+
+    if (mode === 'live') {
+      this.startTransport(this.createLive());
+      return;
+    }
+
+    const res = this.createReplay();
+    if (res instanceof Promise) {
+      this.connectionState = 'connecting';
+      this.notifyListenersImmediate();
+      void res.then(
+        (t) => {
+          if (
+            !this.started ||
+            this.transportMode !== 'replay' ||
+            this.transportAttachSeq !== seq
+          ) {
+            return;
+          }
+          this.startTransport(t);
+        },
+        (err) => {
+          if (!this.started || this.transportAttachSeq !== seq) return;
+          this.connectionState = 'disconnected';
+          this.recordError(err);
+        },
+      );
+    } else {
+      this.startTransport(res);
+    }
   }
 
   setStreamSelection(stableKey: string | null, view: StreamViewMode): void {
@@ -476,29 +510,38 @@ export class VisionStore {
 
   /** Applies an authoritative AppSnapshot immediately (config, match lock, faults, health). */
   applySnapshot(snap: AppSnapshot, nowMs = performance.now()): void {
-    this.snapshot = snap;
+    const normalizedCameras = Array.isArray(snap.cameras)
+      ? snap.cameras.map(normalizeCameraState)
+      : [];
+    const normalizedSnap: AppSnapshot = {
+      ...snap,
+      cameras: normalizedCameras,
+    };
+    this.snapshot = normalizedSnap;
     this.lastSnapshotLocalMs = nowMs;
-    if (snap.fusion) {
-      this.latestFusion = snap.fusion;
-      if (snap.fusion.truth) {
-        this.latestTruth = snap.fusion.truth;
+    this.lastUpdateLocalMs = nowMs;
+    if (normalizedSnap.fusion) {
+      this.latestFusion = normalizedSnap.fusion;
+      this.lastFusionLocalMs = nowMs;
+      if (normalizedSnap.fusion.truth) {
+        this.latestTruth = normalizedSnap.fusion.truth;
       }
     }
-    this.latestTotalBandwidthKbps = snap.bandwidth_kbps;
+    this.latestTotalBandwidthKbps = normalizedSnap.bandwidth_kbps;
 
     // Ensure selectedCameraKey always points to a valid stable_key when cameras exist.
-    if (snap.cameras.length > 0) {
+    if (normalizedCameras.length > 0) {
       const stillExists =
         this.selectedCameraKey !== null &&
-        snap.cameras.some((c) => c.stable_key === this.selectedCameraKey);
+        normalizedCameras.some((c) => c.stable_key === this.selectedCameraKey);
       if (!stillExists) {
-        this.selectedCameraKey = snap.cameras[0].stable_key;
+        this.selectedCameraKey = normalizedCameras[0].stable_key;
         this.transport?.setStreamSelection(this.selectedCameraKey, this.activeView);
       }
     }
 
     // Dispose buffers for any cameras removed from the snapshot (e.g. deleted offline camera).
-    const activeKeys = new Set(snap.cameras.map((c) => c.stable_key));
+    const activeKeys = new Set(normalizedCameras.map((c) => c.stable_key));
     for (const [key, buf] of this.buffers.entries()) {
       if (!activeKeys.has(key)) {
         this.disposeCameraBuffer(buf);
@@ -507,7 +550,7 @@ export class VisionStore {
     }
 
     // Sync server-known fault/status metadata into existing buffers so frozen cameras show immediately.
-    for (const cam of snap.cameras) {
+    for (const cam of normalizedCameras) {
       const buf = this.buffers.get(cam.stable_key);
       if (buf) {
         buf.cameraName = cam.name;
@@ -647,7 +690,13 @@ export class VisionStore {
     buf.estimatedBitrateKbps = pkt.meta.estimated_bitrate_kbps;
     buf.actualFps = pkt.meta.actual_fps;
     buf.latencyMs = pkt.meta.latency_ms;
-    buf.status = pkt.meta.status;
+    const normalizedStatus = normalizeCameraStatus(
+      pkt.meta.status,
+      true,
+      pkt.meta.os_fault,
+      pkt.meta.frame_age_ms,
+    );
+    buf.status = normalizedStatus;
     buf.osFault = pkt.meta.os_fault;
     buf.identifyActive = pkt.meta.identify_active;
     buf.calibratedForResolution = pkt.meta.calibrated_for_resolution;
@@ -659,17 +708,21 @@ export class VisionStore {
     const isFreshSequence =
       (incomingSeq !== buf.sequence || buf.lastPacketLocalMs === 0) &&
       pkt.meta.os_fault === 'none' &&
-      pkt.meta.status !== 'disconnected' &&
+      normalizedStatus !== 'disconnected' &&
+      normalizedStatus !== 'fault' &&
+      normalizedStatus !== 'stale' &&
       pkt.meta.frame_age_ms < 500;
     if (isFreshSequence) {
       buf.lastPacketLocalMs = nowMs;
       buf.sequence = incomingSeq;
     }
 
+    this.lastUpdateLocalMs = nowMs;
     buf.result = pkt.meta.result;
 
     if (pkt.meta.fusion) {
       this.latestFusion = pkt.meta.fusion;
+      this.lastFusionLocalMs = nowMs;
     }
     if (pkt.meta.truth) {
       this.latestTruth = pkt.meta.truth;
@@ -696,16 +749,54 @@ export class VisionStore {
     return this.latestTruth ?? this.latestFusion?.truth ?? this.snapshot?.fusion?.truth;
   }
 
+  /** Computes monotonic milliseconds since last server state/packet/heartbeat update. */
+  computedLastUpdateAgeMs(nowMs = performance.now()): number | null {
+    if (this.lastUpdateLocalMs === null) return null;
+    return Math.max(0, nowMs - this.lastUpdateLocalMs);
+  }
+
+  /** Computes monotonic fused pose age in milliseconds for FieldCanvas staleness veil. */
+  computedFusionAgeMs(nowMs = performance.now()): number {
+    const fusion = this.getLatestFusion();
+    if (!fusion || !fusion.valid) return 0;
+
+    const keys = fusion.contributing_camera_keys;
+    if (keys && keys.length > 0 && this.snapshot) {
+      let minAge = Infinity;
+      for (const k of keys) {
+        const age = this.computedFrameAgeMs(k, nowMs);
+        if (age < minAge) minAge = age;
+      }
+      if (Number.isFinite(minAge)) {
+        if (this.connectionState === 'reconnecting' || this.connectionState === 'disconnected') {
+          const sinceUpdate = this.lastFusionLocalMs > 0 ? Math.max(0, nowMs - this.lastFusionLocalMs) : 0;
+          return Math.max(minAge, sinceUpdate);
+        }
+        return minAge;
+      }
+    }
+
+    if (this.lastFusionLocalMs > 0) {
+      return Math.max(0, nowMs - this.lastFusionLocalMs);
+    }
+    return 0;
+  }
+
   /**
    * Computes live monotonic frame age in milliseconds.
    * Ticks up immediately in requestAnimationFrame if frames freeze or WS drops,
-   * so a frozen camera can NEVER appear live.
+   * so a frozen camera can NEVER appear live. Never ratchets snapshot age upward.
    */
   computedFrameAgeMs(stableKey: string, nowMs = performance.now()): number {
     const camState = this.snapshot?.cameras.find((c) => c.stable_key === stableKey);
     if (camState && !camState.enabled) {
       return 0;
     }
+
+    const sinceSnap =
+      this.lastSnapshotLocalMs > 0
+        ? Math.max(0, nowMs - this.lastSnapshotLocalMs)
+        : 0;
 
     // When video streaming is intentionally paused (stream.enabled === false), VIS2 frames
     // stop on purpose; rely on server-reported detection frame_age_ms while connected.
@@ -715,21 +806,29 @@ export class VisionStore {
       this.connectionState !== 'reconnecting' &&
       this.connectionState !== 'disconnected'
     ) {
+      if (this.lastSnapshotLocalMs > 0 && sinceSnap > 3500) {
+        return camState.frame_age_ms + sinceSnap;
+      }
       return camState.frame_age_ms;
     }
 
     const buf = this.buffers.get(stableKey);
     if (buf && buf.lastPacketLocalMs > 0) {
       const localElapsed = Math.max(0, nowMs - buf.lastPacketLocalMs);
-      const serverAge = Math.max(buf.serverFrameAgeMs, camState?.frame_age_ms ?? 0);
-      return Math.max(localElapsed, serverAge);
+      const packetAge = buf.serverFrameAgeMs + localElapsed;
+      if (
+        camState &&
+        this.lastSnapshotLocalMs > buf.lastPacketLocalMs &&
+        (camState.os_fault !== 'none' ||
+          camState.status === 'disconnected' ||
+          camState.status === 'stale')
+      ) {
+        return Math.max(packetAge, camState.frame_age_ms + sinceSnap);
+      }
+      return packetAge;
     }
 
     if (camState) {
-      const sinceSnap =
-        this.lastSnapshotLocalMs > 0
-          ? Math.max(0, nowMs - this.lastSnapshotLocalMs)
-          : 0;
       if (
         camState.os_fault !== 'none' ||
         camState.status === 'disconnected' ||
@@ -833,8 +932,11 @@ export class VisionStore {
     return this.runAction((t) => t.importConfig(config));
   }
 
-  setMatchLock(locked: boolean): Promise<AppSnapshot | null> {
-    return this.runAction((t) => t.setMatchLock(locked));
+  setMatchLock(
+    locked: boolean,
+    opts?: {unlockToken?: string; confirm?: boolean},
+  ): Promise<AppSnapshot | null> {
+    return this.runAction((t) => t.setMatchLock(locked, opts));
   }
 
   updateNt4(patch: Nt4ConfigPatch): Promise<AppSnapshot | null> {

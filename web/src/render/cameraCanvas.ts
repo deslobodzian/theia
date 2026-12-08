@@ -1,5 +1,15 @@
 import type {CameraFrameBuffer} from '../store/visionStore';
-import type {CameraState, FrameResult, OverlayOptions, TagDetection} from '../types';
+import {
+  getCameraDisplayRotationDeg,
+  isCameraUpsideDown,
+  type CameraDisplayRotation,
+  type CameraState,
+  type FrameResult,
+  type OverlayOptions,
+  type TagDetection,
+} from '../types';
+
+export {getCameraDisplayRotationDeg, isCameraUpsideDown};
 
 export interface CameraRenderOptions extends OverlayOptions {
   selectedTagId?: number | null;
@@ -23,17 +33,20 @@ interface Rect {
 const MONO_FONT = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
 const SANS_FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
 
-function computeFitRect(
+export function computeFitRect(
   canvasW: number,
   canvasH: number,
   srcW: number,
   srcH: number,
+  rotDeg: CameraDisplayRotation = 0,
 ): Rect {
-  if (srcW <= 0 || srcH <= 0) {
+  const effW = rotDeg === 90 || rotDeg === 270 ? srcH : srcW;
+  const effH = rotDeg === 90 || rotDeg === 270 ? srcW : srcH;
+  if (effW <= 0 || effH <= 0) {
     return {x: 0, y: 0, w: canvasW, h: canvasH};
   }
   const canvasAspect = canvasW / Math.max(1, canvasH);
-  const srcAspect = srcW / srcH;
+  const srcAspect = effW / effH;
   if (Math.abs(canvasAspect - srcAspect) < 0.015) {
     return {x: 0, y: 0, w: canvasW, h: canvasH};
   }
@@ -45,6 +58,65 @@ function computeFitRect(
   const w = canvasW;
   const h = w / srcAspect;
   return {x: 0, y: (canvasH - h) * 0.5, w, h};
+}
+
+export function sourcePointToCanvasPoint(
+  px: number,
+  py: number,
+  srcW: number,
+  srcH: number,
+  videoRect: Rect,
+  rotDeg: CameraDisplayRotation,
+): {x: number; y: number} {
+  const u = px / Math.max(1, srcW);
+  const v = py / Math.max(1, srcH);
+  if (rotDeg === 90) {
+    return {
+      x: videoRect.x + (1 - v) * videoRect.w,
+      y: videoRect.y + u * videoRect.h,
+    };
+  }
+  if (rotDeg === 180) {
+    return {
+      x: videoRect.x + (1 - u) * videoRect.w,
+      y: videoRect.y + (1 - v) * videoRect.h,
+    };
+  }
+  if (rotDeg === 270) {
+    return {
+      x: videoRect.x + v * videoRect.w,
+      y: videoRect.y + (1 - u) * videoRect.h,
+    };
+  }
+  return {
+    x: videoRect.x + u * videoRect.w,
+    y: videoRect.y + v * videoRect.h,
+  };
+}
+
+export function canvasPointToSourcePoint(
+  cx: number,
+  cy: number,
+  srcW: number,
+  srcH: number,
+  videoRect: Rect,
+  rotDeg: CameraDisplayRotation,
+): {x: number; y: number} {
+  const uPrime = (cx - videoRect.x) / Math.max(1, videoRect.w);
+  const vPrime = (cy - videoRect.y) / Math.max(1, videoRect.h);
+  let u = uPrime;
+  let v = vPrime;
+  if (rotDeg === 90) {
+    u = vPrime;
+    v = 1 - uPrime;
+  } else if (rotDeg === 180) {
+    u = 1 - uPrime;
+    v = 1 - vPrime;
+  } else if (rotDeg === 270) {
+    u = 1 - vPrime;
+    v = uPrime;
+  }
+  return {x: u * srcW, y: v * srcH};
 }
 
 function formatAgeMs(ageMs: number): string {
@@ -236,6 +308,7 @@ function drawCalibrationOverlay(
   videoRect: Rect,
   cameraState: CameraState,
   compact: boolean,
+  rotDeg: CameraDisplayRotation,
 ): void {
   const sess = cameraState.calibration_session;
   if (!sess?.active) return;
@@ -249,8 +322,20 @@ function drawCalibrationOverlay(
     for (let c = 0; c < 3; c++) {
       const idx = r * 3 + c;
       const count = grid[idx] ?? 0;
-      const x = videoRect.x + c * cellW;
-      const y = videoRect.y + r * cellH;
+      let displayC = c;
+      let displayR = r;
+      if (rotDeg === 90) {
+        displayC = 2 - r;
+        displayR = c;
+      } else if (rotDeg === 180) {
+        displayC = 2 - c;
+        displayR = 2 - r;
+      } else if (rotDeg === 270) {
+        displayC = r;
+        displayR = 2 - c;
+      }
+      const x = videoRect.x + displayC * cellW;
+      const y = videoRect.y + displayR * cellH;
 
       if (count >= 2) {
         ctx.fillStyle = 'rgba(45, 212, 168, 0.16)';
@@ -379,8 +464,9 @@ function drawTagOverlay(
   result: FrameResult,
   unknownSet: Set<number>,
   videoRect: Rect,
-  scaleX: number,
-  scaleY: number,
+  srcW: number,
+  srcH: number,
+  rotDeg: CameraDisplayRotation,
   options: CameraRenderOptions,
   placedLabelRects: Rect[],
 ): void {
@@ -407,14 +493,18 @@ function drawTagOverlay(
   const isSelected = options.selectedTagId === tag.tag_id;
   const compact = Boolean(options.compact);
 
-  const p0x = videoRect.x + c[0] * scaleX;
-  const p0y = videoRect.y + c[1] * scaleY;
-  const p1x = videoRect.x + c[2] * scaleX;
-  const p1y = videoRect.y + c[3] * scaleY;
-  const p2x = videoRect.x + c[4] * scaleX;
-  const p2y = videoRect.y + c[5] * scaleY;
-  const p3x = videoRect.x + c[6] * scaleX;
-  const p3y = videoRect.y + c[7] * scaleY;
+  const p0 = sourcePointToCanvasPoint(c[0], c[1], srcW, srcH, videoRect, rotDeg);
+  const p1 = sourcePointToCanvasPoint(c[2], c[3], srcW, srcH, videoRect, rotDeg);
+  const p2 = sourcePointToCanvasPoint(c[4], c[5], srcW, srcH, videoRect, rotDeg);
+  const p3 = sourcePointToCanvasPoint(c[6], c[7], srcW, srcH, videoRect, rotDeg);
+  const p0x = p0.x;
+  const p0y = p0.y;
+  const p1x = p1.x;
+  const p1y = p1.y;
+  const p2x = p2.x;
+  const p2y = p2.y;
+  const p3x = p3.x;
+  const p3y = p3.y;
 
   const traceQuad = () => {
     ctx.beginPath();
@@ -496,8 +586,16 @@ function drawTagOverlay(
 
   // Tag ID + distance (m) + pose ambiguity + trust warning badges
   if (options.showTagIds) {
-    const cx = videoRect.x + tag.center_px[0] * scaleX;
-    const cy = videoRect.y + tag.center_px[1] * scaleY;
+    const center = sourcePointToCanvasPoint(
+      tag.center_px[0],
+      tag.center_px[1],
+      srcW,
+      srcH,
+      videoRect,
+      rotDeg,
+    );
+    const cx = center.x;
+    const cy = center.y;
 
     const mainBg = isUnknown
       ? 'rgba(200, 30, 58, 0.94)'
@@ -516,9 +614,11 @@ function drawTagOverlay(
           ? '#9CA3AF'
           : '#2DD4A8';
 
+    const rangeStr = Number.isFinite(tag.range_m) ? tag.range_m.toFixed(2) : '—';
+    const ambStr = Number.isFinite(tag.ambiguity) ? tag.ambiguity.toFixed(2) : '—';
     const mainLabel = compact
       ? `#${tag.tag_id}`
-      : `#${tag.tag_id}  ${tag.range_m.toFixed(2)} m  amb ${tag.ambiguity.toFixed(2)}`;
+      : `#${tag.tag_id}  ${rangeStr} m  amb ${ambStr}`;
 
     const mainRect = drawPill(
       ctx,
@@ -609,16 +709,34 @@ export function renderCameraCanvas(
   ctx.fillStyle = '#11161D';
   ctx.fillRect(0, 0, cw, ch);
 
-  const videoRect = computeFitRect(cw, ch, srcW, srcH);
+  const rotDeg = getCameraDisplayRotationDeg(cameraState?.extrinsics);
+  const videoRect = computeFitRect(cw, ch, srcW, srcH, rotDeg);
 
   const isStreamPaused = cameraState?.stream?.enabled === false;
+  const vcx = videoRect.x + videoRect.w * 0.5;
+  const vcy = videoRect.y + videoRect.h * 0.5;
+  const drawW = rotDeg === 90 || rotDeg === 270 ? videoRect.h : videoRect.w;
+  const drawH = rotDeg === 90 || rotDeg === 270 ? videoRect.w : videoRect.h;
 
   // 1. Blit camera frame: decoded JPEG ImageBitmap when present, else Gray8 scratch canvas
   let hasImage = false;
   if (!isStreamPaused && cameraBuffer) {
     if (cameraBuffer.isJpegFrame && cameraBuffer.bitmap) {
+      ctx.save();
+      if (rotDeg !== 0) {
+        ctx.translate(vcx, vcy);
+        ctx.rotate((rotDeg * Math.PI) / 180);
+        ctx.translate(-vcx, -vcy);
+      }
       ctx.imageSmoothingEnabled = true;
-      ctx.drawImage(cameraBuffer.bitmap, videoRect.x, videoRect.y, videoRect.w, videoRect.h);
+      ctx.drawImage(
+        cameraBuffer.bitmap,
+        vcx - drawW * 0.5,
+        vcy - drawH * 0.5,
+        drawW,
+        drawH,
+      );
+      ctx.restore();
       hasImage = true;
     } else if (
       !cameraBuffer.isJpegFrame &&
@@ -628,8 +746,21 @@ export function renderCameraCanvas(
     ) {
       const scratch = syncBufferScratchCanvas(cameraBuffer);
       if (scratch) {
+        ctx.save();
+        if (rotDeg !== 0) {
+          ctx.translate(vcx, vcy);
+          ctx.rotate((rotDeg * Math.PI) / 180);
+          ctx.translate(-vcx, -vcy);
+        }
         ctx.imageSmoothingEnabled = true;
-        ctx.drawImage(scratch, videoRect.x, videoRect.y, videoRect.w, videoRect.h);
+        ctx.drawImage(
+          scratch,
+          vcx - drawW * 0.5,
+          vcy - drawH * 0.5,
+          drawW,
+          drawH,
+        );
+        ctx.restore();
         hasImage = true;
       } else if (cameraBuffer.imageData) {
         ctx.putImageData(cameraBuffer.imageData, 0, 0);
@@ -655,14 +786,16 @@ export function renderCameraCanvas(
     ctx.stroke();
   }
 
-  const scaleX = videoRect.w / Math.max(1, srcW);
-  const scaleY = videoRect.h / Math.max(1, srcH);
-
   // 2. Optical center crosshair reticle (detail view)
   if (options.showCrosshair && !compact) {
     const cx = videoRect.x + videoRect.w * 0.5;
     const cy = videoRect.y + videoRect.h * 0.5;
     ctx.save();
+    if (rotDeg !== 0) {
+      ctx.translate(cx, cy);
+      ctx.rotate((rotDeg * Math.PI) / 180);
+      ctx.translate(-cx, -cy);
+    }
     ctx.strokeStyle = 'rgba(233, 238, 244, 0.55)';
     ctx.lineWidth = 1.25;
     ctx.beginPath();
@@ -682,10 +815,19 @@ export function renderCameraCanvas(
     ctx.save();
     for (const obj of result.objects) {
       const [bx, by, bw, bh] = obj.bbox_px;
-      const x = videoRect.x + bx * scaleX;
-      const y = videoRect.y + by * scaleY;
-      const w = bw * scaleX;
-      const h = bh * scaleY;
+      const p1 = sourcePointToCanvasPoint(bx, by, srcW, srcH, videoRect, rotDeg);
+      const p2 = sourcePointToCanvasPoint(
+        bx + bw,
+        by + bh,
+        srcW,
+        srcH,
+        videoRect,
+        rotDeg,
+      );
+      const x = Math.min(p1.x, p2.x);
+      const y = Math.min(p1.y, p2.y);
+      const w = Math.abs(p2.x - p1.x);
+      const h = Math.abs(p2.y - p1.y);
       drawRoundedRect(ctx, x, y, w, h, 4);
       ctx.strokeStyle = '#60A5FA';
       ctx.lineWidth = 2;
@@ -724,8 +866,9 @@ export function renderCameraCanvas(
         result,
         unknownSet,
         videoRect,
-        scaleX,
-        scaleY,
+        srcW,
+        srcH,
+        rotDeg,
         options,
         placedLabelRects,
       );
@@ -734,7 +877,7 @@ export function renderCameraCanvas(
 
   // 5. Guided 3x3 calibration coverage grid overlay
   if (cameraState?.calibration_session?.active) {
-    drawCalibrationOverlay(ctx, videoRect, cameraState, compact);
+    drawCalibrationOverlay(ctx, videoRect, cameraState, compact, rotDeg);
   }
 
   // 6. Compute live frame age & detect blocking faults
@@ -758,9 +901,7 @@ export function renderCameraCanvas(
     !isDeviceInUse &&
     !isDisconnected &&
     !isOpenFailed &&
-    (cameraState?.status === 'stale' ||
-      (hasImage && ageMs > staleThreshold) ||
-      (!hasImage && ageMs > staleThreshold));
+    (cameraState?.status === 'stale' || ageMs > staleThreshold);
 
   if (isDisabled) {
     drawCriticalBanner(
@@ -859,7 +1000,7 @@ export function renderCameraCanvas(
     cameraState?.calibrated_for_resolution ??
     cameraBuffer?.calibratedForResolution ??
     result?.calibrated_for_resolution ??
-    true;
+    false;
   let topRibbonY = videoRect.y + (compact ? 14 : 20);
 
   if (!isDisabled && !isDisconnected && !isPermissionDenied && !isDeviceInUse && !calibrated) {
@@ -951,9 +1092,10 @@ export function hitTestCameraTag(
     result.height ||
     cameraState?.negotiated_mode.height ||
     720;
-  const videoRect = computeFitRect(canvasWidth, canvasHeight, srcW, srcH);
-  const scaleX = videoRect.w / Math.max(1, srcW);
-  const scaleY = videoRect.h / Math.max(1, srcH);
+  const rotDeg = getCameraDisplayRotationDeg(cameraState?.extrinsics);
+  const videoRect = computeFitRect(canvasWidth, canvasHeight, srcW, srcH, rotDeg);
+  const mapPt = (px: number, py: number) =>
+    sourcePointToCanvasPoint(px, py, srcW, srcH, videoRect, rotDeg);
 
   // Check bounding box + generous 14px touch radius around each tag
   let bestId: number | null = null;
@@ -961,14 +1103,19 @@ export function hitTestCameraTag(
   for (const tag of result.tags) {
     const c = tag.corners_px;
     if (!c || c.length < 8) continue;
-    const minX = videoRect.x + Math.min(c[0], c[2], c[4], c[6]) * scaleX - 14;
-    const maxX = videoRect.x + Math.max(c[0], c[2], c[4], c[6]) * scaleX + 14;
-    const minY = videoRect.y + Math.min(c[1], c[3], c[5], c[7]) * scaleY - 14;
-    const maxY = videoRect.y + Math.max(c[1], c[3], c[5], c[7]) * scaleY + 14;
+    const p0 = mapPt(c[0], c[1]);
+    const p1 = mapPt(c[2], c[3]);
+    const p2 = mapPt(c[4], c[5]);
+    const p3 = mapPt(c[6], c[7]);
+    const xs = [p0.x, p1.x, p2.x, p3.x];
+    const ys = [p0.y, p1.y, p2.y, p3.y];
+    const minX = Math.min(...xs) - 14;
+    const maxX = Math.max(...xs) + 14;
+    const minY = Math.min(...ys) - 14;
+    const maxY = Math.max(...ys) + 14;
     if (clickX >= minX && clickX <= maxX && clickY >= minY && clickY <= maxY) {
-      const cx = videoRect.x + tag.center_px[0] * scaleX;
-      const cy = videoRect.y + tag.center_px[1] * scaleY;
-      const d = Math.hypot(clickX - cx, clickY - cy);
+      const center = mapPt(tag.center_px[0], tag.center_px[1]);
+      const d = Math.hypot(clickX - center.x, clickY - center.y);
       if (d < bestDist) {
         bestDist = d;
         bestId = tag.tag_id;

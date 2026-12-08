@@ -412,6 +412,7 @@ export function CameraTuningView({
                     id={`tab-${tab.id}`}
                     className="tab-btn"
                     aria-selected={selected}
+                    aria-controls={`tabpanel-${tab.id}`}
                     tabIndex={selected ? 0 : -1}
                     onClick={() => setActiveTab(tab.id)}
                   >
@@ -422,6 +423,7 @@ export function CameraTuningView({
             </div>
 
             <div
+              id="tabpanel-capture"
               role="tabpanel"
               aria-labelledby="tab-capture"
               hidden={activeTab !== 'capture'}
@@ -440,6 +442,7 @@ export function CameraTuningView({
             </div>
 
             <div
+              id="tabpanel-detection"
               role="tabpanel"
               aria-labelledby="tab-detection"
               hidden={activeTab !== 'detection'}
@@ -454,6 +457,7 @@ export function CameraTuningView({
             </div>
 
             <div
+              id="tabpanel-transform"
               role="tabpanel"
               aria-labelledby="tab-transform"
               hidden={activeTab !== 'transform'}
@@ -471,6 +475,7 @@ export function CameraTuningView({
             </div>
 
             <div
+              id="tabpanel-calibration"
               role="tabpanel"
               aria-labelledby="tab-calibration"
               hidden={activeTab !== 'calibration'}

@@ -133,15 +133,20 @@ export function App() {
   }, []);
 
   const handleToggleMatchLock = useCallback(
-    async (locked: boolean) => {
-      const next = await store.setMatchLock(locked);
+    async (
+      locked: boolean,
+      opts?: {unlockToken?: string; confirm?: boolean},
+    ) => {
+      const next = await store.setMatchLock(locked, opts);
       if (next) {
         setAnnouncement(
           locked
             ? 'Match Lock enabled. All configuration edits are locked.'
             : 'Match Lock unlocked. Editing is enabled.',
         );
+        return true;
       }
+      return false;
     },
     [store],
   );
@@ -317,6 +322,7 @@ export function App() {
         snapshot={snapshot}
         connectionState={ui.connectionState}
         transportMode={ui.transportMode}
+        lastUpdateLocalMs={ui.lastUpdateLocalMs}
         activePage={activePage}
         selectedCameraName={selectedCamera?.name ?? null}
         lastError={ui.lastError}

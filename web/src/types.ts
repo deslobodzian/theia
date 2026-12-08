@@ -1,7 +1,6 @@
 // Shared types, VIS2 binary packet decoder (Gray8 + JPEG), and visual style constants
 // for the FRC Mac mini Multi-Camera AprilTag Vision Dashboard.
 
-export const VIS1_MAGIC = 0x31534956; // "VIS1" little-endian
 export const VIS2_MAGIC = 0x32534956; // "VIS2" little-endian
 export const VIS2_HEADER_BYTES = 24;
 export const VIS2_FLAG_THUMB = 1 << 0; // 0x01
@@ -32,14 +31,16 @@ export type CameraStatus =
   | 'stale'
   | 'disconnected'
   | 'fault'
-  | 'disabled';
+  | 'disabled'
+  | 'unknown';
 
 export type CameraOsFault =
   | 'none'
   | 'permission_denied'
   | 'device_in_use'
   | 'bus_dropped'
-  | 'open_failed';
+  | 'open_failed'
+  | 'unknown';
 
 export type PoseTrust =
   | 'multi_tag'
@@ -222,6 +223,10 @@ export interface CameraControls {
 export interface ControlCapabilities {
   manual_exposure_supported: boolean;
   manual_gain_supported: boolean;
+  min_exposure_ms?: number;
+  max_exposure_ms?: number;
+  min_gain?: number;
+  max_gain?: number;
   notice: string;
 }
 
@@ -277,11 +282,14 @@ export interface CalibrationSessionState {
   last_reproj_error_px: number | null;
   last_quality_label: CalibrationQuality | null;
   error: string | null;
+  per_view_errors_px?: number[];
   board_spec?: CalibrationBoardSpec;
   distortion_model?: DistortionModel;
   live_board_detected?: boolean;
   live_matched_tags?: number;
   live_matched_corners?: number;
+  applied_to_config?: boolean;
+  apply_rejected_reason?: string;
 }
 
 export interface TagDetection {
@@ -366,6 +374,7 @@ export interface FrameResult {
   unknown_tag_ids: number[];
   is_single_tag: boolean;
   pose_trust: PoseTrust;
+  high_ambiguity_warning?: boolean;
   tags: TagDetection[];
   objects: GenericDetection[];
   pose: PoseEstimate;
@@ -447,11 +456,13 @@ export interface PerCameraPose {
 
 export interface FusionState {
   valid: boolean;
+  timestamp_ns?: number;
   pose_2d: Pose2d;
   pose_3d: Pose3d;
   x_std_m: number;
   y_std_m: number;
   yaw_std_rad: number;
+  cov_xy_m2?: number;
   contributing_cameras: string[];
   contributing_camera_keys: string[];
   per_camera_poses: PerCameraPose[];
@@ -520,9 +531,15 @@ export interface DeviceDescriptor {
 
 export interface AppSnapshot {
   version: string;
+  bundle_id?: string;
+  binary_sha256?: string;
+  config_load_error?: string;
+  config_warnings?: string[];
+  layout_load_error?: string;
   gpu_available: boolean;
-  demo_mode: boolean;
+  demo_mode?: boolean;
   match_lock: boolean;
+  match_lock_unlock_requires_token?: boolean;
   unsaved_changes: boolean;
   config_path: string;
   bandwidth_kbps: number;
@@ -633,27 +650,145 @@ export interface Vis2Packet {
   meta: Vis2PacketMeta;
 }
 
-// Legacy VIS1 support types
-export interface CameraTelemetry {
-  healthy: boolean;
-  fps: number;
-  latency_ms: number;
-  frames_captured: number;
-  frames_processed: number;
-  frames_dropped: number;
-  visible_tag_count: number;
+export type CameraDisplayRotation = 0 | 90 | 180 | 270;
+
+function resolveExtrinsicAngleRad(
+  deg: number | undefined,
+  rad: number | undefined,
+): number | null {
+  if (deg !== undefined) {
+    return typeof deg === 'number' && Number.isFinite(deg)
+      ? (deg * Math.PI) / 180
+      : null;
+  }
+  if (rad !== undefined) {
+    return typeof rad === 'number' && Number.isFinite(rad) ? rad : null;
+  }
+  return 0;
 }
 
-export interface StreamPacket {
-  width: number;
-  height: number;
-  pixels: Uint8Array;
-  result: FrameResult;
-  telemetry: CameraTelemetry;
-  truth?: Pose2d;
-  nt4_connected: boolean;
-  nt4_frames: number;
-  recording_count: number;
+function mat3Mul(a: readonly number[], b: readonly number[]): number[] {
+  return [
+    a[0] * b[0] + a[1] * b[3] + a[2] * b[6],
+    a[0] * b[1] + a[1] * b[4] + a[2] * b[7],
+    a[0] * b[2] + a[1] * b[5] + a[2] * b[8],
+    a[3] * b[0] + a[4] * b[3] + a[5] * b[6],
+    a[3] * b[1] + a[4] * b[4] + a[5] * b[7],
+    a[3] * b[2] + a[4] * b[5] + a[5] * b[8],
+    a[6] * b[0] + a[7] * b[3] + a[8] * b[6],
+    a[6] * b[1] + a[7] * b[4] + a[8] * b[7],
+    a[6] * b[2] + a[7] * b[5] + a[8] * b[8],
+  ];
+}
+
+// Optical (+X right, +Y down, +Z forward) -> NWU (+X forward, +Y left, +Z up)
+const K_R_NWU_OPT: readonly number[] = [0, 0, 1, -1, 0, 0, 0, -1, 0];
+
+/**
+ * Computes the clockwise display rotation (0 | 90 | 180 | 270 deg) needed to show
+ * the camera stream upright, matching CameraExtrinsics::ToRobotFromCamera()
+ * in core/field_layout.cc.
+ */
+export function getCameraDisplayRotationDeg(
+  extrinsics?: Partial<CameraExtrinsics> | null,
+): CameraDisplayRotation {
+  if (!extrinsics) return 0;
+  const roll = resolveExtrinsicAngleRad(extrinsics.roll_deg, extrinsics.roll_rad);
+  const pitch = resolveExtrinsicAngleRad(extrinsics.pitch_deg, extrinsics.pitch_rad);
+  const yaw = resolveExtrinsicAngleRad(extrinsics.yaw_deg, extrinsics.yaw_rad);
+  if (roll === null || pitch === null || yaw === null) {
+    return 0;
+  }
+
+  const cr = Math.cos(roll);
+  const sr = Math.sin(roll);
+  const cp = Math.cos(pitch);
+  const sp = Math.sin(pitch);
+  const cy = Math.cos(yaw);
+  const sy = Math.sin(yaw);
+
+  const rx = [1, 0, 0, 0, cr, -sr, 0, sr, cr];
+  const ry = [cp, 0, sp, 0, 1, 0, -sp, 0, cp];
+  const rz = [cy, -sy, 0, sy, cy, 0, 0, 0, 1];
+
+  const rMount = mat3Mul(rz, mat3Mul(ry, rx));
+  const r = mat3Mul(rMount, K_R_NWU_OPT);
+
+  // World +Z projected onto camera image right (+X_cam = R[6]) and image up (-Y_cam = -R[7])
+  const uUp = r[6];
+  const vUp = -r[7];
+  if (Math.hypot(uUp, vUp) < 0.25) {
+    return 0;
+  }
+
+  const deg = (-Math.atan2(uUp, vUp) * 180) / Math.PI;
+  const wrapped = ((deg % 360) + 360) % 360;
+  const quadrant = Math.round(wrapped / 90) % 4;
+  return ([0, 90, 180, 270] as const)[quadrant];
+}
+
+export function isCameraUpsideDown(
+  extrinsics?: Partial<CameraExtrinsics> | null,
+): boolean {
+  return getCameraDisplayRotationDeg(extrinsics) === 180;
+}
+
+export interface ResolvedCapabilityBounds {
+  minExposureMs: number;
+  maxExposureMs: number;
+  exposureStepMs: number;
+  minGain: number;
+  maxGain: number;
+  gainStep: number;
+  clampExposureMs: (value: number) => number;
+  clampGain: (value: number) => number;
+}
+
+export function clampToBounds(value: number, min: number, max: number): number {
+  if (Number.isNaN(value)) return min;
+  if (value === Infinity) return max;
+  if (value === -Infinity) return min;
+  return Math.max(min, Math.min(max, value));
+}
+
+export function resolveCapabilityBounds(
+  capabilities?: Partial<ControlCapabilities> | null,
+): ResolvedCapabilityBounds {
+  const minExposureMs =
+    typeof capabilities?.min_exposure_ms === 'number' &&
+    Number.isFinite(capabilities.min_exposure_ms)
+      ? Math.max(0.05, capabilities.min_exposure_ms)
+      : 0.1;
+  const maxExposureMs =
+    typeof capabilities?.max_exposure_ms === 'number' &&
+    Number.isFinite(capabilities.max_exposure_ms)
+      ? Math.max(minExposureMs + 0.1, capabilities.max_exposure_ms)
+      : 100;
+  const exposureStepMs = maxExposureMs - minExposureMs >= 100 ? 0.5 : 0.1;
+
+  const minGain =
+    typeof capabilities?.min_gain === 'number' &&
+    Number.isFinite(capabilities.min_gain)
+      ? capabilities.min_gain
+      : 0;
+  const maxGain =
+    typeof capabilities?.max_gain === 'number' &&
+    Number.isFinite(capabilities.max_gain)
+      ? Math.max(minGain + 1, capabilities.max_gain)
+      : 100;
+  const gainStep = maxGain - minGain <= 20 ? 0.5 : 1;
+
+  return {
+    minExposureMs,
+    maxExposureMs,
+    exposureStepMs,
+    minGain,
+    maxGain,
+    gainStep,
+    clampExposureMs: (value: number) =>
+      clampToBounds(value, minExposureMs, maxExposureMs),
+    clampGain: (value: number) => clampToBounds(value, minGain, maxGain),
+  };
 }
 
 export type CameraMarkerShape = 'circle' | 'triangle' | 'square' | 'diamond';
@@ -702,34 +837,132 @@ export function getCameraVisualIdentity(index: number): CameraVisualIdentity {
 // Reusable decoder to prevent per-frame heap allocation.
 const utf8Decoder = new TextDecoder();
 
-function normalizeFrameResult(raw: unknown): FrameResult {
-  const r = (raw ?? {}) as Partial<FrameResult>;
-  const tags = Array.isArray(r.tags) ? r.tags : [];
-  const unknownIds = Array.isArray(r.unknown_tag_ids) ? r.unknown_tag_ids : [];
-  const validTagCount = tags.filter((t) => t && t.valid).length;
-  const pose = r.pose ?? {
-    valid: false,
-    timestamp_ns: 0,
-    x_m: 0,
-    y_m: 0,
-    z_m: 0,
-    yaw_rad: 0,
-    qw: 1,
-    qx: 0,
-    qy: 0,
-    qz: 0,
-    x_std_m: 0,
-    y_std_m: 0,
-    yaw_std_rad: 0,
-    reproj_rms_px: 0,
-    ambiguity_ratio: 0,
-    tag_count: 0,
-    rejected_tag_count: 0,
-    used_imu_prior: false,
+const VALID_CAMERA_STATUSES = new Set<CameraStatus>([
+  'ok',
+  'degraded',
+  'stale',
+  'disconnected',
+  'fault',
+  'disabled',
+  'unknown',
+]);
+
+const VALID_CAMERA_OS_FAULTS = new Set<CameraOsFault>([
+  'none',
+  'permission_denied',
+  'device_in_use',
+  'bus_dropped',
+  'open_failed',
+  'unknown',
+]);
+
+const VALID_POSE_TRUST = new Set<PoseTrust>([
+  'multi_tag',
+  'single_tag_low_trust',
+  'high_ambiguity',
+  'uncalibrated',
+  'invalid',
+]);
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+function normalizeFrameResult(raw: unknown): {result: FrameResult; hasAge: boolean} {
+  const r = (isPlainObject(raw) ? raw : {}) as Partial<FrameResult>;
+  const tags: TagDetection[] = Array.isArray(r.tags)
+    ? r.tags.filter(isPlainObject).map((t) => {
+        const corners = Array.isArray(t.corners_px)
+          ? t.corners_px.map((n) => Number(n ?? 0))
+          : [];
+        const center: [number, number] =
+          Array.isArray(t.center_px) && t.center_px.length >= 2
+            ? [Number(t.center_px[0] ?? 0), Number(t.center_px[1] ?? 0)]
+            : [0, 0];
+        return {
+          ...(t as unknown as Partial<TagDetection>),
+          tag_id: Number(t.tag_id ?? -1),
+          family: String(t.family ?? 'tag36h11'),
+          hamming: Number(t.hamming ?? 0),
+          decision_margin: Number(t.decision_margin ?? 0),
+          corners_px: corners,
+          center_px: center,
+          valid: Boolean(t.valid),
+          reject_reason:
+            typeof t.reject_reason === 'string' ? t.reject_reason : null,
+          reprojection_error_px:
+            typeof t.reprojection_error_px === 'number'
+              ? t.reprojection_error_px
+              : Number.NaN,
+          ambiguity:
+            typeof t.ambiguity === 'number' ? t.ambiguity : Number.NaN,
+          range_m: typeof t.range_m === 'number' ? t.range_m : Number.NaN,
+        };
+      })
+    : [];
+  const objects: GenericDetection[] = Array.isArray(r.objects)
+    ? r.objects
+        .filter(isPlainObject)
+        .filter((o) => Array.isArray(o.bbox_px) && o.bbox_px.length >= 4)
+        .map((o) => {
+          const bbox = o.bbox_px as unknown[];
+          return {
+            kind: Number(o.kind ?? 1),
+            id: Number(o.id ?? -1),
+            label: String(o.label ?? 'object'),
+            confidence: Number(o.confidence ?? 0),
+            bbox_px: [
+              Number(bbox[0] ?? 0),
+              Number(bbox[1] ?? 0),
+              Number(bbox[2] ?? 0),
+              Number(bbox[3] ?? 0),
+            ],
+            points_px: Array.isArray(o.points_px)
+              ? (o.points_px as [number, number][])
+              : [],
+            metrics: isPlainObject(o.metrics)
+              ? (o.metrics as Record<string, number>)
+              : {},
+          };
+        })
+    : [];
+  const unknownIds = Array.isArray(r.unknown_tag_ids)
+    ? r.unknown_tag_ids.filter(
+        (id): id is number => typeof id === 'number' && Number.isFinite(id),
+      )
+    : [];
+  const validTagCount = tags.filter((t) => t.valid).length;
+  const poseRaw = isPlainObject(r.pose) ? (r.pose as Partial<PoseEstimate>) : null;
+  const pose: PoseEstimate = {
+    valid: Boolean(poseRaw?.valid),
+    timestamp_ns: Number(poseRaw?.timestamp_ns ?? 0),
+    x_m: Number(poseRaw?.x_m ?? 0),
+    y_m: Number(poseRaw?.y_m ?? 0),
+    z_m: Number(poseRaw?.z_m ?? 0),
+    yaw_rad: Number(poseRaw?.yaw_rad ?? 0),
+    qw: Number(poseRaw?.qw ?? 1),
+    qx: Number(poseRaw?.qx ?? 0),
+    qy: Number(poseRaw?.qy ?? 0),
+    qz: Number(poseRaw?.qz ?? 0),
+    x_std_m: Number(poseRaw?.x_std_m ?? 0),
+    y_std_m: Number(poseRaw?.y_std_m ?? 0),
+    yaw_std_rad: Number(poseRaw?.yaw_std_rad ?? 0),
+    reproj_rms_px: Number(poseRaw?.reproj_rms_px ?? 0),
+    ambiguity_ratio: Number(poseRaw?.ambiguity_ratio ?? 0),
+    tag_count: Number(poseRaw?.tag_count ?? 0),
+    rejected_tag_count: Number(poseRaw?.rejected_tag_count ?? 0),
+    used_imu_prior: Boolean(poseRaw?.used_imu_prior),
   };
-  const calibrated = r.calibrated_for_resolution ?? true;
-  const isSingle = r.is_single_tag ?? validTagCount === 1;
-  let trust: PoseTrust = r.pose_trust ?? 'invalid';
+  const calibrated =
+    typeof r.calibrated_for_resolution === 'boolean'
+      ? r.calibrated_for_resolution
+      : false;
+  const isSingle =
+    typeof r.is_single_tag === 'boolean' ? r.is_single_tag : validTagCount === 1;
+  let trust: PoseTrust =
+    typeof r.pose_trust === 'string' && VALID_POSE_TRUST.has(r.pose_trust as PoseTrust)
+      ? (r.pose_trust as PoseTrust)
+      : 'invalid';
   if (!r.pose_trust) {
     if (!calibrated) {
       trust = 'uncalibrated';
@@ -743,12 +976,14 @@ function normalizeFrameResult(raw: unknown): FrameResult {
       trust = 'multi_tag';
     }
   }
-  return {
+  const hasAge =
+    typeof r.frame_age_ms === 'number' && Number.isFinite(r.frame_age_ms);
+  const result: FrameResult = {
     camera_id: Number(r.camera_id ?? 0),
     camera_name: String(r.camera_name ?? 'camera'),
     sequence: Number(r.sequence ?? 0),
     capture_ns: Number(r.capture_ns ?? 0),
-    frame_age_ms: Number(r.frame_age_ms ?? 0),
+    frame_age_ms: hasAge ? Number(r.frame_age_ms) : 1000,
     process_us: Number(r.process_us ?? 0),
     gpu_us: Number(r.gpu_us ?? 0),
     width: Number(r.width ?? 0),
@@ -761,9 +996,87 @@ function normalizeFrameResult(raw: unknown): FrameResult {
     unknown_tag_ids: unknownIds,
     is_single_tag: isSingle,
     pose_trust: trust,
+    ...(typeof r.high_ambiguity_warning === 'boolean'
+      ? {high_ambiguity_warning: r.high_ambiguity_warning}
+      : {}),
     tags,
-    objects: Array.isArray(r.objects) ? r.objects : [],
+    objects,
     pose,
+  };
+  return {
+    hasAge,
+    result,
+  };
+}
+
+export function normalizeCameraStatus(
+  rawStatus: unknown,
+  enabled: boolean,
+  osFault: CameraOsFault,
+  frameAgeMs: number,
+): CameraStatus {
+  const validStatus: CameraStatus =
+    typeof rawStatus === 'string' &&
+    VALID_CAMERA_STATUSES.has(rawStatus as CameraStatus)
+      ? (rawStatus as CameraStatus)
+      : 'unknown';
+  if (!enabled) {
+    return 'disabled';
+  }
+  if (osFault !== 'none') {
+    if (osFault === 'unknown') {
+      return validStatus === 'disconnected' ||
+        validStatus === 'fault' ||
+        validStatus === 'stale'
+        ? validStatus
+        : 'unknown';
+    }
+    return osFault === 'bus_dropped' && validStatus === 'disconnected'
+      ? 'disconnected'
+      : 'fault';
+  }
+  if (frameAgeMs > 500) {
+    return validStatus === 'disconnected' ? 'disconnected' : 'stale';
+  }
+  return validStatus;
+}
+
+export function normalizeCameraOsFault(rawOsFault: unknown): CameraOsFault {
+  return typeof rawOsFault === 'string' &&
+    VALID_CAMERA_OS_FAULTS.has(rawOsFault as CameraOsFault)
+    ? (rawOsFault as CameraOsFault)
+    : 'unknown';
+}
+
+/**
+ * Normalizes a CameraState from /api/state or WS state snapshots using the
+ * exact same fail-closed trust rules as decodeVis2Packet / ingestPacket.
+ */
+export function normalizeCameraState(cam: CameraState): CameraState {
+  const enabled = Boolean(cam.enabled);
+  const osFault = normalizeCameraOsFault(cam.os_fault);
+  const frameAgeMs =
+    typeof cam.frame_age_ms === 'number' && Number.isFinite(cam.frame_age_ms)
+      ? cam.frame_age_ms
+      : 1000;
+  const status = normalizeCameraStatus(cam.status, enabled, osFault, frameAgeMs);
+  const calibrated =
+    typeof cam.calibrated_for_resolution === 'boolean'
+      ? cam.calibrated_for_resolution
+      : false;
+  const latestResult =
+    cam.latest_result !== null && cam.latest_result !== undefined
+      ? normalizeFrameResult(cam.latest_result).result
+      : null;
+
+  return {
+    ...cam,
+    enabled,
+    os_fault: osFault,
+    frame_age_ms: frameAgeMs,
+    status,
+    calibrated_for_resolution: calibrated,
+    latest_result: latestResult,
   };
 }
 
@@ -793,23 +1106,44 @@ export function decodeVis2Packet(buf: ArrayBuffer): Vis2Packet | null {
     return null;
   }
 
-  let parsed: Partial<Vis2PacketMeta>;
+  let rawMeta: unknown;
   try {
     const jsonBytes = new Uint8Array(buf, VIS2_HEADER_BYTES, jsonLen);
-    parsed = JSON.parse(utf8Decoder.decode(jsonBytes)) as Partial<Vis2PacketMeta>;
+    rawMeta = JSON.parse(utf8Decoder.decode(jsonBytes));
   } catch {
     return null;
   }
 
+  if (!isPlainObject(rawMeta)) {
+    return null;
+  }
+  const parsed = rawMeta as Partial<Vis2PacketMeta>;
+
   const isThumb = ((flags & VIS2_FLAG_THUMB) !== 0) || Boolean(parsed.is_thumb);
   const isJpeg = ((flags & VIS2_FLAG_JPEG) !== 0) || Boolean(parsed.is_jpeg);
-  const result = normalizeFrameResult(parsed.result);
+  const {result, hasAge: hasResultAge} = normalizeFrameResult(parsed.result);
   const sourceWidth = Number(parsed.source_width || result.width || width);
   const sourceHeight = Number(parsed.source_height || result.height || height);
   const pixels =
     pixelLen > 0
       ? new Uint8Array(buf, VIS2_HEADER_BYTES + jsonLen, pixelLen)
       : new Uint8Array(0);
+
+  const hasMetaAge =
+    typeof parsed.frame_age_ms === 'number' && Number.isFinite(parsed.frame_age_ms);
+  const frameAgeMs = hasMetaAge
+    ? Number(parsed.frame_age_ms)
+    : hasResultAge
+      ? result.frame_age_ms
+      : 1000;
+
+  const osFault = normalizeCameraOsFault(parsed.os_fault);
+  const status = normalizeCameraStatus(parsed.status, true, osFault, frameAgeMs);
+
+  const calibratedForRes =
+    typeof parsed.calibrated_for_resolution === 'boolean'
+      ? parsed.calibrated_for_resolution
+      : result.calibrated_for_resolution;
 
   const meta: Vis2PacketMeta = {
     stable_key: String(parsed.stable_key ?? result.camera_name ?? 'camera-0'),
@@ -820,7 +1154,7 @@ export function decodeVis2Packet(buf: ArrayBuffer): Vis2Packet | null {
     source_height: sourceHeight,
     stream_width: Number(parsed.stream_width ?? width),
     stream_height: Number(parsed.stream_height ?? height),
-    frame_age_ms: Number(parsed.frame_age_ms ?? result.frame_age_ms ?? 0),
+    frame_age_ms: frameAgeMs,
     actual_fps: Number(parsed.actual_fps ?? 0),
     latency_ms: Number(parsed.latency_ms ?? result.process_us / 1000),
     estimated_bitrate_kbps: Number(parsed.estimated_bitrate_kbps ?? 0),
@@ -828,14 +1162,19 @@ export function decodeVis2Packet(buf: ArrayBuffer): Vis2Packet | null {
       parsed.total_bandwidth_kbps !== undefined
         ? Number(parsed.total_bandwidth_kbps)
         : undefined,
-    status: parsed.status ?? 'ok',
-    os_fault: parsed.os_fault ?? 'none',
+    status,
+    os_fault: osFault,
     identify_active: Boolean(parsed.identify_active),
-    calibrated_for_resolution:
-      parsed.calibrated_for_resolution ?? result.calibrated_for_resolution,
+    calibrated_for_resolution: calibratedForRes,
     result,
-    fusion: parsed.fusion,
-    truth: parsed.truth,
+    fusion:
+      isPlainObject(parsed.fusion) && isPlainObject(parsed.fusion.pose_2d)
+        ? (parsed.fusion as FusionState)
+        : undefined,
+    truth:
+      isPlainObject(parsed.truth) && typeof parsed.truth.x_m === 'number'
+        ? (parsed.truth as Pose2d)
+        : undefined,
   };
 
   return {
@@ -849,75 +1188,5 @@ export function decodeVis2Packet(buf: ArrayBuffer): Vis2Packet | null {
     sourceHeight,
     pixels,
     meta,
-  };
-}
-
-/** Legacy VIS1 binary WebSocket decoder (kept for backward compatibility). */
-export function decodeVis1Packet(buf: ArrayBuffer): StreamPacket | null {
-  if (buf.byteLength < 20) return null;
-  const view = new DataView(buf);
-  const magic = view.getUint32(0, true);
-  if (magic !== VIS1_MAGIC) return null;
-  const width = view.getUint32(8, true);
-  const height = view.getUint32(12, true);
-  const jsonLen = view.getUint32(16, true);
-  if (buf.byteLength < 20 + jsonLen + width * height) return null;
-
-  try {
-    const jsonBytes = new Uint8Array(buf, 20, jsonLen);
-    const meta = JSON.parse(utf8Decoder.decode(jsonBytes));
-    const pixels = new Uint8Array(buf, 20 + jsonLen, width * height);
-    return {
-      width,
-      height,
-      pixels,
-      result: normalizeFrameResult(meta.result),
-      telemetry: meta.telemetry as CameraTelemetry,
-      truth: meta.truth as Pose2d | undefined,
-      nt4_connected: Boolean(meta.nt4_connected),
-      nt4_frames: Number(meta.nt4_frames ?? 0),
-      recording_count: Number(meta.recording_count ?? 0),
-    };
-  } catch {
-    return null;
-  }
-}
-
-/** Converts a legacy VIS1 packet into a VIS2 packet structure so the store only has one path. */
-export function decodeVisPacket(buf: ArrayBuffer): Vis2Packet | null {
-  const v2 = decodeVis2Packet(buf);
-  if (v2) return v2;
-  const v1 = decodeVis1Packet(buf);
-  if (!v1) return null;
-  return {
-    version: 2,
-    flags: 0,
-    isThumb: false,
-    isJpeg: false,
-    width: v1.width,
-    height: v1.height,
-    sourceWidth: v1.result.width || v1.width,
-    sourceHeight: v1.result.height || v1.height,
-    pixels: v1.pixels,
-    meta: {
-      stable_key: v1.result.camera_name || `camera-${v1.result.camera_id}`,
-      camera_name: v1.result.camera_name || 'camera',
-      is_thumb: false,
-      is_jpeg: false,
-      source_width: v1.result.width || v1.width,
-      source_height: v1.result.height || v1.height,
-      stream_width: v1.width,
-      stream_height: v1.height,
-      frame_age_ms: 0,
-      actual_fps: v1.telemetry?.fps ?? 0,
-      latency_ms: v1.telemetry?.latency_ms ?? 0,
-      estimated_bitrate_kbps: 0,
-      status: v1.telemetry?.healthy ? 'ok' : 'degraded',
-      os_fault: 'none',
-      identify_active: false,
-      calibrated_for_resolution: v1.result.calibrated_for_resolution,
-      result: v1.result,
-      truth: v1.truth,
-    },
   };
 }
