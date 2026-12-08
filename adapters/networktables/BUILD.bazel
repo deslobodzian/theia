@@ -1,6 +1,8 @@
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
+load("@rules_python//python:defs.bzl", "py_test")
+load("@vision_pip//:requirements.bzl", "requirement")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -64,5 +66,23 @@ cc_test(
         "//server:vision_server_lib",
         "@googletest//:gtest_main",
         "@nlohmann_json//:json",
+    ],
+)
+
+py_test(
+    name = "nt4_pyntcore_interop_test",
+    size = "small",
+    srcs = ["nt4_pyntcore_interop_test.py"],
+    data = ["//server:vision_server"],
+    env = {
+        "VISION_SERVER_BIN": "$(rlocationpath //server:vision_server)",
+    },
+    tags = [
+        "no_asan",
+        "no_tsan",
+    ],
+    deps = [
+        requirement("pyntcore"),
+        "@rules_python//python/runfiles",
     ],
 )

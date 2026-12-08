@@ -9,6 +9,22 @@ bazel_dep(name = "rules_cc", version = "0.2.22")
 bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "nlohmann_json", version = "3.12.0.bcr.1")
 bazel_dep(name = "googletest", version = "1.17.0.bcr.2", dev_dependency = True)
+bazel_dep(name = "rules_python", version = "2.0.1", dev_dependency = True)
+
+python = use_extension("@rules_python//python/extensions:python.bzl", "python", dev_dependency = True)
+python.toolchain(
+    is_default = True,
+    python_version = "3.11",
+)
+use_repo(python, "python_3_11")
+
+pip = use_extension("@rules_python//python/extensions:pip.bzl", "pip", dev_dependency = True)
+pip.parse(
+    hub_name = "vision_pip",
+    python_version = "3.11",
+    requirements_lock = "//adapters/networktables:requirements_lock.txt",
+)
+use_repo(pip, "vision_pip")
 
 # Private GPU AprilTag & pure C++20 FP64 pose engine submodule.
 # Consuming root modules (e.g. 2026-robot) add a local_path_override pointing at

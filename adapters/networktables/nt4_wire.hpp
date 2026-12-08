@@ -52,9 +52,62 @@ std::string TeamNumberToRoboRioIp(int team_number);
 std::string SanitizeNt4TopicSegment(std::string_view raw);
 
 // Exact WPILib struct binary encoders (little-endian IEEE 754 doubles):
-//   struct:Rotation2d ->  8 bytes: [yaw_rad]
-//   struct:Pose2d     -> 24 bytes: [x_m, y_m, yaw_rad]
-//   struct:Pose3d     -> 56 bytes: [x_m, y_m, z_m, qw, qx, qy, qz]
+//   struct:Rotation2d         ->   8 bytes: [yaw_rad]
+//   struct:Pose2d             ->  24 bytes: [x_m, y_m, yaw_rad]
+//   struct:Pose3d             ->  56 bytes: [x_m, y_m, z_m, qw, qx, qy, qz]
+//   struct:VisionObservation  -> 133 bytes: packed little-endian struct
+struct VisionObservationWire {
+  int64_t capture_time_us{0};
+  double pose_x_m{0.0};
+  double pose_y_m{0.0};
+  double pose_z_m{0.0};
+  double pose_qw{1.0};
+  double pose_qx{0.0};
+  double pose_qy{0.0};
+  double pose_qz{0.0};
+  double std_x_m{0.0};
+  double std_y_m{0.0};
+  double std_yaw_rad{0.0};
+  double ambiguity{0.0};
+  int32_t tag_count{0};
+  std::array<int32_t, 8> tag_ids{};
+  bool valid{false};
+};
+
+inline constexpr size_t kVisionObservationMaxTags = 8;
+inline constexpr size_t kVisionObservationCaptureTimeOffset = 0;
+inline constexpr size_t kVisionObservationPoseOffset =
+    kVisionObservationCaptureTimeOffset + sizeof(int64_t);
+inline constexpr size_t kVisionObservationStdDevsOffset =
+    kVisionObservationPoseOffset + 7 * sizeof(double);
+inline constexpr size_t kVisionObservationAmbiguityOffset =
+    kVisionObservationStdDevsOffset + 3 * sizeof(double);
+inline constexpr size_t kVisionObservationTagCountOffset =
+    kVisionObservationAmbiguityOffset + sizeof(double);
+inline constexpr size_t kVisionObservationTagIdsOffset =
+    kVisionObservationTagCountOffset + sizeof(int32_t);
+inline constexpr size_t kVisionObservationValidOffset =
+    kVisionObservationTagIdsOffset +
+    kVisionObservationMaxTags * sizeof(int32_t);
+inline constexpr size_t kVisionObservationWireBytes =
+    kVisionObservationValidOffset + sizeof(uint8_t);
+
+static_assert(8 + 56 + 24 + 8 + 4 + 32 + 1 == 133);
+static_assert(kVisionObservationCaptureTimeOffset == 0);
+static_assert(kVisionObservationPoseOffset == 8);
+static_assert(kVisionObservationStdDevsOffset == 64);
+static_assert(kVisionObservationAmbiguityOffset == 88);
+static_assert(kVisionObservationTagCountOffset == 96);
+static_assert(kVisionObservationTagIdsOffset == 100);
+static_assert(kVisionObservationValidOffset == 132);
+static_assert(kVisionObservationWireBytes == 133);
+
+inline constexpr std::string_view kVisionObservationStructSchema =
+    "int64 capture_time_us;double pose_x_m;double pose_y_m;double pose_z_m;"
+    "double pose_qw;double pose_qx;double pose_qy;double pose_qz;"
+    "double std_x_m;double std_y_m;double std_yaw_rad;double ambiguity;"
+    "int32 tag_count;int32 tag_ids[8];bool valid";
+
 std::vector<uint8_t> EncodeWpilibRotation2dStruct(double yaw_rad);
 std::optional<double> DecodeWpilibRotation2dStruct(const uint8_t* data,
                                                    size_t len);
@@ -62,6 +115,10 @@ std::vector<uint8_t> EncodeWpilibPose2dStruct(const Pose2d& p);
 std::vector<uint8_t> EncodeWpilibPose3dStruct(const Pose3d& p);
 std::optional<Pose2d> DecodeWpilibPose2dStruct(const uint8_t* data, size_t len);
 std::optional<Pose3d> DecodeWpilibPose3dStruct(const uint8_t* data, size_t len);
+std::vector<uint8_t> EncodeWpilibVisionObservationStruct(
+    const VisionObservationWire& obs);
+std::optional<VisionObservationWire> DecodeWpilibVisionObservationStruct(
+    const uint8_t* data, size_t len);
 
 // Minimal MessagePack codec for NT4 4-element binary data frames:
 //   [topic_id, timestamp_us, type_id, value]

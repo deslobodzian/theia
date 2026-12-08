@@ -31,10 +31,11 @@ constexpr int64_t kJsonDebugMinIntervalNs = 1'000'000'000LL;  // <= 1 Hz
 
 struct SchemaSpec {
   const char* topic;
-  const char* schema;
+  std::string_view schema;
 };
 
-// Exact WPILib struct schema strings (edu.wpi.first.math.geometry.*).
+// Exact WPILib struct schema strings (edu.wpi.first.math.geometry.* +
+// vision::VisionObservation).
 constexpr SchemaSpec kWpilibStructSchemas[] = {
     {"/.schema/struct:Translation2d", "double x;double y"},
     {"/.schema/struct:Rotation2d", "double value"},
@@ -45,7 +46,13 @@ constexpr SchemaSpec kWpilibStructSchemas[] = {
     {"/.schema/struct:Rotation3d", "Quaternion q"},
     {"/.schema/struct:Pose3d",
      "Translation3d translation;Rotation3d rotation"},
+    {"/.schema/struct:VisionObservation", kVisionObservationStructSchema},
 };
+
+std::string LayoutHashShort(std::string_view sha256) {
+  if (sha256.size() <= 16) return std::string(sha256);
+  return std::string(sha256.substr(0, 16));
+}
 
 std::string ResolveHost(const NetworkTablesConfig& cfg) {
   if (!cfg.server_host.empty()) return cfg.server_host;
@@ -234,6 +241,22 @@ void NetworkTablesAdapter::QueueBinaryLocked(int32_t pubuid, int64_t ts_us,
   WakeIoLoop();
 }
 
+void NetworkTablesAdapter::QueueBinaryBatchLocked(
+    const std::vector<Nt4BinaryFrame>& frames) {
+  if (!connected_.load(std::memory_order_acquire) || frames.empty()) return;
+  std::vector<uint8_t> combined;
+  combined.reserve(frames.size() * 48);
+  for (const auto& f : frames) {
+    auto enc = EncodeNt4DataFrame(f);
+    combined.insert(combined.end(), enc.begin(), enc.end());
+  }
+  if (pending_tx_.size() >= kMaxPendingFrames) {
+    pending_tx_.erase(pending_tx_.begin());
+  }
+  pending_tx_.push_back(std::move(combined));
+  WakeIoLoop();
+}
+
 void NetworkTablesAdapter::UnpublishCamera(std::string_view camera_name_or_slug) {
   std::lock_guard lock(mutex_);
   const std::string slug = SanitizeNt4TopicSegment(camera_name_or_slug);
@@ -288,19 +311,46 @@ void NetworkTablesAdapter::PublishHealthLocked(bool force_publish) {
   bool healthy_val = true;
   std::string err_val;
   ComputeEffectiveHealthLocked(healthy_val, err_val);
-  if (!force_publish && healthy_val == last_overall_healthy_ &&
-      err_val == last_overall_error_) {
+  const std::string layout_hash = LayoutHashShort(config_.layout_sha256);
+  const bool changed =
+      force_publish || (healthy_val != last_overall_healthy_) ||
+      (err_val != last_overall_error_) ||
+      (config_.layout_name != last_layout_name_) ||
+      (config_.layout_version != last_layout_version_) ||
+      (layout_hash != last_layout_hash_);
+  if (!changed) {
     return;
   }
   last_overall_healthy_ = healthy_val;
   last_overall_error_ = err_val;
+  last_layout_name_ = config_.layout_name;
+  last_layout_version_ = config_.layout_version;
+  last_layout_hash_ = layout_hash;
   const int32_t uid_healthy =
       EnsureTopicLocked(config_.table_prefix + "/healthy", "boolean", true);
   const int32_t uid_layout_err =
       EnsureTopicLocked(config_.table_prefix + "/layout_error", "string", true);
+  const int32_t uid_layout_name = EnsureTopicLocked(
+      config_.table_prefix + "/field_layout_name", "string", true);
+  const int32_t uid_layout_ver = EnsureTopicLocked(
+      config_.table_prefix + "/field_layout_version", "string", true);
+  const int32_t uid_layout_hash = EnsureTopicLocked(
+      config_.table_prefix + "/field_layout_hash", "string", true);
   if (connected_.load(std::memory_order_acquire)) {
-    QueueBinaryLocked(uid_healthy, 0, Nt4TypeId::kBoolean, healthy_val);
-    QueueBinaryLocked(uid_layout_err, 0, Nt4TypeId::kString, err_val);
+    QueueBinaryBatchLocked({
+        Nt4BinaryFrame{uid_healthy, 0, static_cast<int32_t>(Nt4TypeId::kBoolean),
+                       healthy_val},
+        Nt4BinaryFrame{uid_layout_err, 0,
+                       static_cast<int32_t>(Nt4TypeId::kString), err_val},
+        Nt4BinaryFrame{uid_layout_name, 0,
+                       static_cast<int32_t>(Nt4TypeId::kString),
+                       config_.layout_name},
+        Nt4BinaryFrame{uid_layout_ver, 0,
+                       static_cast<int32_t>(Nt4TypeId::kString),
+                       config_.layout_version},
+        Nt4BinaryFrame{uid_layout_hash, 0,
+                       static_cast<int32_t>(Nt4TypeId::kString), layout_hash},
+    });
   }
 }
 
@@ -316,10 +366,16 @@ void NetworkTablesAdapter::PublishDemoMode(bool demo_mode) {
 }
 
 void NetworkTablesAdapter::SetLayoutStatus(bool layout_valid,
-                                           std::string layout_load_error) {
+                                           std::string layout_load_error,
+                                           std::string layout_name,
+                                           std::string layout_version,
+                                           std::string layout_sha256) {
   std::lock_guard lock(mutex_);
   config_.layout_valid = layout_valid;
   config_.layout_load_error = std::move(layout_load_error);
+  config_.layout_name = std::move(layout_name);
+  config_.layout_version = std::move(layout_version);
+  config_.layout_sha256 = std::move(layout_sha256);
   PublishHealthLocked(/*force_publish=*/true);
 }
 
@@ -341,6 +397,10 @@ void NetworkTablesAdapter::PublishFrame(const FrameResult& result,
   const std::string slug = SanitizeNt4TopicSegment(result.camera_name);
   const std::string base = config_.table_prefix + "/" + slug;
 
+  const int32_t uid_observation =
+      EnsureTopicLocked(base + "/observation", "struct:VisionObservation");
+  const int32_t uid_cam_heartbeat =
+      EnsureTopicLocked(base + "/heartbeat", "int");
   const int32_t uid_pose3d = EnsureTopicLocked(base + "/pose3d", "struct:Pose3d");
   const int32_t uid_pose2d = EnsureTopicLocked(base + "/pose2d", "struct:Pose2d");
   const int32_t uid_stddevs = EnsureTopicLocked(base + "/stddevs", "double[]");
@@ -390,29 +450,77 @@ void NetworkTablesAdapter::PublishFrame(const FrameResult& result,
   const std::string nt_pose_trust = extrinsics_invalid
                                         ? std::string("invalid_extrinsics")
                                         : result.pose_trust;
-  QueueBinaryLocked(uid_has_target, ts_us, Nt4TypeId::kBoolean, pose_usable);
-  QueueBinaryLocked(uid_healthy, ts_us, Nt4TypeId::kBoolean, cam_healthy);
-  QueueBinaryLocked(uid_fps, ts_us, Nt4TypeId::kDouble, status.fps);
-  QueueBinaryLocked(uid_lat, ts_us, Nt4TypeId::kDouble, status.latency_ms);
-  QueueBinaryLocked(uid_tags, ts_us, Nt4TypeId::kIntArray, std::move(valid_ids));
-  QueueBinaryLocked(uid_tag_count, ts_us, Nt4TypeId::kInt,
-                    static_cast<int64_t>(result.pose.tag_count));
-  QueueBinaryLocked(uid_pose_trust, ts_us, Nt4TypeId::kString, nt_pose_trust);
-  QueueBinaryLocked(uid_ts, ts_us, Nt4TypeId::kInt, ts_us);
+  const int64_t cam_hb = ++camera_heartbeats_[slug];
+
+  VisionObservationWire obs;
+  obs.capture_time_us = ts_us;
+  obs.valid = pose_usable;
+  if (pose_usable) {
+    obs.pose_x_m = result.pose.pose_3d.x_m;
+    obs.pose_y_m = result.pose.pose_3d.y_m;
+    obs.pose_z_m = result.pose.pose_3d.z_m;
+    obs.pose_qw = result.pose.pose_3d.qw;
+    obs.pose_qx = result.pose.pose_3d.qx;
+    obs.pose_qy = result.pose.pose_3d.qy;
+    obs.pose_qz = result.pose.pose_3d.qz;
+    obs.std_x_m = result.pose.x_std_m;
+    obs.std_y_m = result.pose.y_std_m;
+    obs.std_yaw_rad = result.pose.yaw_std_rad;
+    obs.ambiguity = result.pose.ambiguity_ratio;
+    obs.tag_count = static_cast<int32_t>(result.pose.tag_count);
+    const size_t copy_n = std::min(valid_ids.size(), kVisionObservationMaxTags);
+    for (size_t i = 0; i < copy_n; ++i) {
+      obs.tag_ids[i] = static_cast<int32_t>(valid_ids[i]);
+    }
+  }
+
+  std::vector<Nt4BinaryFrame> batch;
+  batch.reserve(16);
+  batch.push_back(Nt4BinaryFrame{
+      uid_observation, ts_us, static_cast<int32_t>(Nt4TypeId::kRaw),
+      EncodeWpilibVisionObservationStruct(obs)});
+  batch.push_back(Nt4BinaryFrame{
+      uid_cam_heartbeat, ts_us, static_cast<int32_t>(Nt4TypeId::kInt), cam_hb});
+  batch.push_back(Nt4BinaryFrame{
+      uid_has_target, ts_us, static_cast<int32_t>(Nt4TypeId::kBoolean),
+      pose_usable});
+  batch.push_back(Nt4BinaryFrame{
+      uid_healthy, ts_us, static_cast<int32_t>(Nt4TypeId::kBoolean),
+      cam_healthy});
+  batch.push_back(Nt4BinaryFrame{
+      uid_fps, ts_us, static_cast<int32_t>(Nt4TypeId::kDouble), status.fps});
+  batch.push_back(Nt4BinaryFrame{
+      uid_lat, ts_us, static_cast<int32_t>(Nt4TypeId::kDouble),
+      status.latency_ms});
+  batch.push_back(Nt4BinaryFrame{
+      uid_tags, ts_us, static_cast<int32_t>(Nt4TypeId::kIntArray),
+      std::move(valid_ids)});
+  batch.push_back(Nt4BinaryFrame{
+      uid_tag_count, ts_us, static_cast<int32_t>(Nt4TypeId::kInt),
+      static_cast<int64_t>(result.pose.tag_count)});
+  batch.push_back(Nt4BinaryFrame{
+      uid_pose_trust, ts_us, static_cast<int32_t>(Nt4TypeId::kString),
+      nt_pose_trust});
+  batch.push_back(Nt4BinaryFrame{
+      uid_ts, ts_us, static_cast<int32_t>(Nt4TypeId::kInt), ts_us});
 
   if (pose_usable) {
-    QueueBinaryLocked(uid_pose3d, ts_us, Nt4TypeId::kRaw,
-                      EncodeWpilibPose3dStruct(result.pose.pose_3d));
-    QueueBinaryLocked(uid_pose2d, ts_us, Nt4TypeId::kRaw,
-                      EncodeWpilibPose2dStruct(result.pose.pose_2d));
-    QueueBinaryLocked(uid_stddevs, ts_us, Nt4TypeId::kDoubleArray,
-                      std::vector<double>{result.pose.x_std_m,
-                                          result.pose.y_std_m,
-                                          result.pose.yaw_std_rad});
-    QueueBinaryLocked(uid_rms, ts_us, Nt4TypeId::kDouble,
-                      result.pose.reproj_rms_px);
-    QueueBinaryLocked(uid_amb, ts_us, Nt4TypeId::kDouble,
-                      result.pose.ambiguity_ratio);
+    batch.push_back(Nt4BinaryFrame{
+        uid_pose3d, ts_us, static_cast<int32_t>(Nt4TypeId::kRaw),
+        EncodeWpilibPose3dStruct(result.pose.pose_3d)});
+    batch.push_back(Nt4BinaryFrame{
+        uid_pose2d, ts_us, static_cast<int32_t>(Nt4TypeId::kRaw),
+        EncodeWpilibPose2dStruct(result.pose.pose_2d)});
+    batch.push_back(Nt4BinaryFrame{
+        uid_stddevs, ts_us, static_cast<int32_t>(Nt4TypeId::kDoubleArray),
+        std::vector<double>{result.pose.x_std_m, result.pose.y_std_m,
+                            result.pose.yaw_std_rad}});
+    batch.push_back(Nt4BinaryFrame{
+        uid_rms, ts_us, static_cast<int32_t>(Nt4TypeId::kDouble),
+        result.pose.reproj_rms_px});
+    batch.push_back(Nt4BinaryFrame{
+        uid_amb, ts_us, static_cast<int32_t>(Nt4TypeId::kDouble),
+        result.pose.ambiguity_ratio});
   }
 
   // Raw JSON debug topic is OFF by default and strictly throttled <= 1 Hz.
@@ -421,11 +529,14 @@ void NetworkTablesAdapter::PublishFrame(const FrameResult& result,
     if (last_j == 0 || (now_ns - last_j) >= kJsonDebugMinIntervalNs) {
       const int32_t uid_json =
           EnsureTopicLocked(base + "/detections_json", "string");
-      QueueBinaryLocked(uid_json, ts_us, Nt4TypeId::kString,
-                        result.ToJson().dump());
+      batch.push_back(Nt4BinaryFrame{
+          uid_json, ts_us, static_cast<int32_t>(Nt4TypeId::kString),
+          result.ToJson().dump()});
       last_json_pub_ns_[slug] = now_ns;
     }
   }
+
+  QueueBinaryBatchLocked(batch);
 
   frames_published_.fetch_add(1, std::memory_order_relaxed);
   last_publish_ns_.store(now_ns, std::memory_order_release);
@@ -437,6 +548,10 @@ void NetworkTablesAdapter::PublishFusedPose(const FusedPoseUpdate& fused) {
 
   const std::string base = config_.table_prefix + "/fused";
 
+  const int32_t uid_heartbeat =
+      EnsureTopicLocked(config_.table_prefix + "/heartbeat", "int");
+  const int32_t uid_observation =
+      EnsureTopicLocked(base + "/observation", "struct:VisionObservation");
   const int32_t uid_has_target = EnsureTopicLocked(base + "/has_target", "boolean");
   const int32_t uid_pose3d = EnsureTopicLocked(base + "/pose3d", "struct:Pose3d");
   const int32_t uid_pose2d = EnsureTopicLocked(base + "/pose2d", "struct:Pose2d");
@@ -456,39 +571,84 @@ void NetworkTablesAdapter::PublishFusedPose(const FusedPoseUpdate& fused) {
     return;
   }
 
-  // Skip duplicate fused pose publishes when timestamp has not advanced.
+  const int64_t now_ns = NowNs();
+  const int64_t ts_us = HostNsToServerUs(
+      fused.timestamp_ns > 0 ? fused.timestamp_ns : now_ns);
+  const int64_t hb = ++fused_heartbeat_;
+
+  // Skip duplicate fused pose publishes when timestamp has not advanced,
+  // while still advancing <prefix>/heartbeat on every fusion tick.
   const bool fused_valid = config_.layout_valid && fused.valid;
   if (has_published_fused_since_connect_ &&
       fused_valid == last_fused_valid_ &&
       fused.timestamp_ns > 0 &&
       fused.timestamp_ns == last_fused_ts_ns_) {
+    QueueBinaryLocked(uid_heartbeat, ts_us, Nt4TypeId::kInt, hb);
+    last_publish_ns_.store(now_ns, std::memory_order_release);
     return;
   }
 
-  const int64_t now_ns = NowNs();
-  const int64_t ts_us = HostNsToServerUs(
-      fused.timestamp_ns > 0 ? fused.timestamp_ns : now_ns);
+  VisionObservationWire obs;
+  obs.capture_time_us = ts_us;
+  obs.valid = fused_valid;
+  if (fused_valid) {
+    obs.pose_x_m = fused.pose_3d.x_m;
+    obs.pose_y_m = fused.pose_3d.y_m;
+    obs.pose_z_m = fused.pose_3d.z_m;
+    obs.pose_qw = fused.pose_3d.qw;
+    obs.pose_qx = fused.pose_3d.qx;
+    obs.pose_qy = fused.pose_3d.qy;
+    obs.pose_qz = fused.pose_3d.qz;
+    obs.std_x_m = fused.x_std_m;
+    obs.std_y_m = fused.y_std_m;
+    obs.std_yaw_rad = fused.yaw_std_rad;
+    obs.ambiguity = fused.ambiguity;
+    obs.tag_count = fused.tag_count;
+    const size_t copy_n = std::min(fused.tag_ids.size(), kVisionObservationMaxTags);
+    for (size_t i = 0; i < copy_n; ++i) {
+      obs.tag_ids[i] = fused.tag_ids[i];
+    }
+  }
 
-  QueueBinaryLocked(uid_has_target, ts_us, Nt4TypeId::kBoolean, fused_valid);
-  QueueBinaryLocked(uid_contrib, ts_us, Nt4TypeId::kStringArray,
-                    fused.contributing_cameras);
-  QueueBinaryLocked(uid_disagree_m, ts_us, Nt4TypeId::kDouble,
-                    fused.max_disagreement_m);
-  QueueBinaryLocked(uid_disagree_deg, ts_us, Nt4TypeId::kDouble,
-                    fused.max_disagreement_deg);
-  QueueBinaryLocked(uid_disagree_alert, ts_us, Nt4TypeId::kBoolean,
-                    fused.disagreement_alert);
-  QueueBinaryLocked(uid_ts, ts_us, Nt4TypeId::kInt, ts_us);
+  std::vector<Nt4BinaryFrame> batch;
+  batch.reserve(12);
+  batch.push_back(Nt4BinaryFrame{
+      uid_heartbeat, ts_us, static_cast<int32_t>(Nt4TypeId::kInt), hb});
+  batch.push_back(Nt4BinaryFrame{
+      uid_observation, ts_us, static_cast<int32_t>(Nt4TypeId::kRaw),
+      EncodeWpilibVisionObservationStruct(obs)});
+  batch.push_back(Nt4BinaryFrame{
+      uid_has_target, ts_us, static_cast<int32_t>(Nt4TypeId::kBoolean),
+      fused_valid});
+  batch.push_back(Nt4BinaryFrame{
+      uid_contrib, ts_us, static_cast<int32_t>(Nt4TypeId::kStringArray),
+      fused.contributing_cameras});
+  batch.push_back(Nt4BinaryFrame{
+      uid_disagree_m, ts_us, static_cast<int32_t>(Nt4TypeId::kDouble),
+      fused.max_disagreement_m});
+  batch.push_back(Nt4BinaryFrame{
+      uid_disagree_deg, ts_us, static_cast<int32_t>(Nt4TypeId::kDouble),
+      fused.max_disagreement_deg});
+  batch.push_back(Nt4BinaryFrame{
+      uid_disagree_alert, ts_us, static_cast<int32_t>(Nt4TypeId::kBoolean),
+      fused.disagreement_alert});
+  batch.push_back(Nt4BinaryFrame{
+      uid_ts, ts_us, static_cast<int32_t>(Nt4TypeId::kInt), ts_us});
 
   if (fused_valid) {
-    QueueBinaryLocked(uid_pose3d, ts_us, Nt4TypeId::kRaw,
-                      EncodeWpilibPose3dStruct(fused.pose_3d));
-    QueueBinaryLocked(uid_pose2d, ts_us, Nt4TypeId::kRaw,
-                      EncodeWpilibPose2dStruct(fused.pose_2d));
-    QueueBinaryLocked(uid_stddevs, ts_us, Nt4TypeId::kDoubleArray,
-                      std::vector<double>{fused.x_std_m, fused.y_std_m,
-                                          fused.yaw_std_rad});
+    batch.push_back(Nt4BinaryFrame{
+        uid_pose3d, ts_us, static_cast<int32_t>(Nt4TypeId::kRaw),
+        EncodeWpilibPose3dStruct(fused.pose_3d)});
+    batch.push_back(Nt4BinaryFrame{
+        uid_pose2d, ts_us, static_cast<int32_t>(Nt4TypeId::kRaw),
+        EncodeWpilibPose2dStruct(fused.pose_2d)});
+    batch.push_back(Nt4BinaryFrame{
+        uid_stddevs, ts_us, static_cast<int32_t>(Nt4TypeId::kDoubleArray),
+        std::vector<double>{fused.x_std_m, fused.y_std_m,
+                            fused.yaw_std_rad}});
   }
+
+  QueueBinaryBatchLocked(batch);
 
   last_fused_ts_ns_ = fused.timestamp_ns;
   last_fused_valid_ = fused_valid;
@@ -566,7 +726,7 @@ bool NetworkTablesAdapter::PublishWpilibSchemas(int sock) {
             {"type", "structschema"},
             {"properties", {{"retained", true}}}}},
       });
-      const std::string_view sv(s.schema);
+      const std::string_view sv = s.schema;
       std::vector<uint8_t> raw(sv.begin(), sv.end());
       Nt4BinaryFrame df{uid, 0, static_cast<int32_t>(Nt4TypeId::kRaw),
                         std::move(raw)};
@@ -933,21 +1093,34 @@ void NetworkTablesAdapter::IoLoop() {
       }
 
       // 2. Subscribe to inbound robot gyro topics + announce existing topics
-      //    (including retained <prefix>/demo, <prefix>/healthy, and
-      //    <prefix>/layout_error).
+      //    (including retained <prefix>/demo, <prefix>/healthy,
+      //    <prefix>/layout_error, <prefix>/field_layout_name,
+      //    <prefix>/field_layout_version, and <prefix>/field_layout_hash).
       nlohmann::json ctrl = nlohmann::json::array();
       bool demo_val = false;
       bool healthy_val = true;
       std::string layout_err_val;
+      std::string layout_name_val;
+      std::string layout_ver_val;
+      std::string layout_hash_val;
       int32_t demo_uid = 0;
       int32_t healthy_uid = 0;
       int32_t layout_err_uid = 0;
+      int32_t layout_name_uid = 0;
+      int32_t layout_ver_uid = 0;
+      int32_t layout_hash_uid = 0;
       {
         std::lock_guard lock(mutex_);
         demo_val = config_.demo_mode;
         ComputeEffectiveHealthLocked(healthy_val, layout_err_val);
+        layout_name_val = config_.layout_name;
+        layout_ver_val = config_.layout_version;
+        layout_hash_val = LayoutHashShort(config_.layout_sha256);
         last_overall_healthy_ = healthy_val;
         last_overall_error_ = layout_err_val;
+        last_layout_name_ = layout_name_val;
+        last_layout_version_ = layout_ver_val;
+        last_layout_hash_ = layout_hash_val;
         auto ensure_retained_uid = [&](const std::string& tname,
                                        const std::string& ttype) -> int32_t {
           auto it = pub_by_name_.find(tname);
@@ -965,6 +1138,12 @@ void NetworkTablesAdapter::IoLoop() {
             ensure_retained_uid(config_.table_prefix + "/healthy", "boolean");
         layout_err_uid = ensure_retained_uid(
             config_.table_prefix + "/layout_error", "string");
+        layout_name_uid = ensure_retained_uid(
+            config_.table_prefix + "/field_layout_name", "string");
+        layout_ver_uid = ensure_retained_uid(
+            config_.table_prefix + "/field_layout_version", "string");
+        layout_hash_uid = ensure_retained_uid(
+            config_.table_prefix + "/field_layout_hash", "string");
         ctrl.push_back({
             {"method", "subscribe"},
             {"params",
@@ -1007,6 +1186,15 @@ void NetworkTablesAdapter::IoLoop() {
         append_frame(Nt4BinaryFrame{layout_err_uid, 0,
                                     static_cast<int32_t>(Nt4TypeId::kString),
                                     layout_err_val});
+        append_frame(Nt4BinaryFrame{layout_name_uid, 0,
+                                    static_cast<int32_t>(Nt4TypeId::kString),
+                                    layout_name_val});
+        append_frame(Nt4BinaryFrame{layout_ver_uid, 0,
+                                    static_cast<int32_t>(Nt4TypeId::kString),
+                                    layout_ver_val});
+        append_frame(Nt4BinaryFrame{layout_hash_uid, 0,
+                                    static_cast<int32_t>(Nt4TypeId::kString),
+                                    layout_hash_val});
         if (!SendBinary(sock, init_bin)) {
           DisconnectSocket(sock);
           continue;

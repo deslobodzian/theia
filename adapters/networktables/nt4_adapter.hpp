@@ -37,10 +37,15 @@ struct NetworkTablesConfig {
   std::string gyro_rotation2d_topic;
   // Publishes <table_prefix>/demo retained boolean on NT4.
   bool demo_mode{false};
-  // Field layout health published as <table_prefix>/healthy (boolean) and
-  // <table_prefix>/layout_error (string).
+  // Field layout health & identity published as retained topics under
+  // <table_prefix>/healthy, <table_prefix>/layout_error,
+  // <table_prefix>/field_layout_name, <table_prefix>/field_layout_version,
+  // and <table_prefix>/field_layout_hash (16-char short SHA-256 prefix).
   bool layout_valid{true};
   std::string layout_load_error;
+  std::string layout_name;
+  std::string layout_version;
+  std::string layout_sha256;
   // Optional monotonic clock source (defaults to steady_now_ns).
   ClockFn clock_fn;
 };
@@ -53,6 +58,9 @@ struct FusedPoseUpdate {
   double x_std_m{0.0};
   double y_std_m{0.0};
   double yaw_std_rad{0.0};
+  double ambiguity{0.0};
+  int32_t tag_count{0};
+  std::vector<int32_t> tag_ids;
   double max_disagreement_m{0.0};
   double max_disagreement_deg{0.0};
   bool disagreement_alert{false};
@@ -102,7 +110,10 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
                     const CameraTelemetry& status) override;
   void PublishFusedPose(const FusedPoseUpdate& fused);
   void PublishDemoMode(bool demo_mode);
-  void SetLayoutStatus(bool layout_valid, std::string layout_load_error = {});
+  void SetLayoutStatus(bool layout_valid, std::string layout_load_error = {},
+                       std::string layout_name = {},
+                       std::string layout_version = {},
+                       std::string layout_sha256 = {});
   void SetInvalidExtrinsicsCameras(
       std::vector<std::string> camera_names_or_slugs);
   // Sends NT4 unpublish for all topics belonging to a renamed/disabled camera.
@@ -135,6 +146,7 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
                             bool retained = false);
   void QueueBinaryLocked(int32_t pubuid, int64_t ts_us, Nt4TypeId type_id,
                          Nt4Value value);
+  void QueueBinaryBatchLocked(const std::vector<Nt4BinaryFrame>& frames);
   void ComputeEffectiveHealthLocked(bool& healthy_out,
                                     std::string& error_out) const;
   void PublishHealthLocked(bool force_publish);
@@ -167,10 +179,15 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
   bool has_published_fused_since_connect_{false};
 
   // Per-camera invalid-extrinsics tracking for <prefix>/healthy and
-  // <prefix>/layout_error.
+  // <prefix>/layout_error, plus layout metadata & monotonic heartbeats.
   std::set<std::string> invalid_extrinsics_cameras_;
   bool last_overall_healthy_{true};
   std::string last_overall_error_;
+  std::string last_layout_name_;
+  std::string last_layout_version_;
+  std::string last_layout_hash_;
+  int64_t fused_heartbeat_{0};
+  std::unordered_map<std::string, int64_t> camera_heartbeats_;
 
   // Inbound robot gyro history for timestamp-interpolated IMU priors
   GyroHistory gyro_history_{512};

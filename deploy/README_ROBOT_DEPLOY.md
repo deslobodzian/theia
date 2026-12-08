@@ -111,9 +111,9 @@ When deploying `FRCVisionServer.app` for the first time (or after switching to a
 4. Confirm the active field layout and fused multi-camera disagreement `< 0.05 m`.
 5. Click **Save to Mac mini** (verify `Saved`), pause video streams if desired for minimum radio usage, and flip **MATCH LOCK ON**.
 
-## 5. WPILib Java `SwerveDrivePoseEstimator` Consumer (NT4.1)
+## 5. WPILib 2027 (SystemCore) C++23 `SwerveDrivePoseEstimator` Consumer (NT4.1)
 
-`vision_server` publishes WPILib binary `struct:Pose3d` / `struct:Pose2d` topics along with retained `/.schema/struct:*` schemas (compatible with AdvantageScope and `.wpilog`) and gates pose publication until NT4 RTT clock synchronization completes.
+`vision_server` publishes atomic WPILib binary `struct:VisionObservation` (133-byte packed wire struct) topics alongside retained `/.schema/struct:*` schemas (compatible with AdvantageScope and `.wpilog`), monotonic liveness heartbeats, field layout identity/hash topics, and gates pose publication until NT4 RTT clock synchronization completes. Legacy split topics (`pose3d`, `pose2d`, `stddevs`, `has_target`, `tag_ids`) are retained for 1 season alongside `struct:VisionObservation`.
 
 ### Published NT4 Topics (default prefix `/vision`)
 
@@ -121,96 +121,61 @@ When deploying `FRCVisionServer.app` for the first time (or after switching to a
 |---|---|---|
 | `/vision/healthy` | `boolean` | Overall vision server readiness (`true` only when the field layout loaded cleanly and every enabled camera has valid extrinsics; `false` on a failed field layout or invalid enabled-camera extrinsics) |
 | `/vision/layout_error` | `string` | Empty `""` when healthy; diagnostic error string describing a failed field layout load and/or any enabled camera with invalid extrinsics |
-| `/vision/fused/has_target` | `boolean` | True when ≥ 1 calibrated fresh camera contributes |
-| `/vision/fused/pose3d` | `struct:Pose3d` | Fused robot pose (WPILib NWU Blue origin) |
-| `/vision/fused/pose2d` | `struct:Pose2d` | Planar fused robot pose |
-| `/vision/fused/stddevs` | `double[]` | `[x_std_m, y_std_m, yaw_std_rad]` |
+| `/vision/heartbeat` | `int` | Monotonic fusion/publish tick counter; robot code gates vision updates off if it fails to advance within **250 ms** |
+| `/vision/field_layout_name` | `string` | Retained active field layout name |
+| `/vision/field_layout_version` | `string` | Retained active field layout version |
+| `/vision/field_layout_hash` | `string` | Retained 16-char lowercase hex SHA-256 prefix of the canonical field layout (`FieldLayout::layout_hash_short()`) |
+| `/vision/fused/observation` | `struct:VisionObservation` | Atomic 133-byte fused robot observation (`capture_time_us`, `pose_*`, `std_*`, `ambiguity`, `tag_count`, `tag_ids[8]`, `valid`) |
+| `/vision/fused/has_target` | `boolean` | Legacy (1 season): true when ≥ 1 calibrated fresh camera contributes |
+| `/vision/fused/pose3d` | `struct:Pose3d` | Legacy (1 season): fused robot pose (WPILib NWU Blue origin) |
+| `/vision/fused/pose2d` | `struct:Pose2d` | Legacy (1 season): planar fused robot pose |
+| `/vision/fused/stddevs` | `double[]` | Legacy (1 season): `[x_std_m, y_std_m, yaw_std_rad]` |
 | `/vision/fused/contributing_cameras` | `string[]` | Active camera names contributing to this pose |
 | `/vision/fused/disagreement_m` | `double` | Max pairwise camera disagreement (meters) |
 | `/vision/fused/disagreement_alert` | `boolean` | True when disagreement exceeds configured threshold |
+| `/vision/<cam_slug>/observation` | `struct:VisionObservation` | Atomic 133-byte per-camera observation |
+| `/vision/<cam_slug>/heartbeat` | `int` | Per-camera monotonic frame publish counter |
 | `/vision/<cam_slug>/healthy` | `boolean` | Per-camera health (`false` on driver fault/disconnect, failed field layout, or invalid camera extrinsics) |
-| `/vision/<cam_slug>/has_target` | `boolean` | True when this camera has a usable pose (gated `false` on invalid layout, invalid extrinsics, or high ambiguity) |
+| `/vision/<cam_slug>/has_target` | `boolean` | Legacy (1 season): true when this camera has a usable pose (gated `false` on invalid layout, invalid extrinsics, or high ambiguity) |
 | `/vision/<cam_slug>/pose_trust` | `string` | `"multi_tag"`, `"single_tag_low_trust"`, `"high_ambiguity"`, `"uncalibrated"`, `"invalid_extrinsics"`, or `"invalid"` |
-| `/vision/<cam_slug>/pose3d` | `struct:Pose3d` | Per-camera robot pose estimate |
-| `/vision/<cam_slug>/stddevs` | `double[]` | Per-camera `[x_std_m, y_std_m, yaw_std_rad]` |
-| `/vision/<cam_slug>/tag_ids` | `int[]` | Visible valid AprilTag IDs |
+| `/vision/<cam_slug>/pose3d` | `struct:Pose3d` | Legacy (1 season): per-camera robot pose estimate |
+| `/vision/<cam_slug>/stddevs` | `double[]` | Legacy (1 season): per-camera `[x_std_m, y_std_m, yaw_std_rad]` |
+| `/vision/<cam_slug>/tag_ids` | `int[]` | Legacy (1 season): visible valid AprilTag IDs |
+
+### Timestamp & Liveness Contract (`µs -> ns` & `250 ms` Heartbeat Rule)
+
+- `struct:VisionObservation` carries `capture_time_us` synchronized to the NT4 server FPGA clock in **microseconds** (`int64`).
+- In WPILib 2027 (SystemCore) C++23, convert wire timestamps to nanosecond units via `obs.CaptureTimeNs()` (`capture_time_us * 1'000LL` as `wpi::units::nanosecond_t`) or `obs.CaptureTimeSec()` (`wpi::units::second_t`) before passing measurements into `wpi::math::SwerveDrivePoseEstimator`.
+- Reject observations when `/vision/heartbeat` has not advanced within **250 ms**, when `capture_time_us` is older than **500 ms**, when `/vision/healthy` is `false`, or when `/vision/fused/disagreement_alert` is `true`.
 
 ### Inbound Gyro Heading Topics (for IMU-Constrained MegaTag2 Solves)
 
-Publish either topic from robot code at 50–100 Hz:
+Publish either topic from robot code at 50–100 Hz (with `keepDuplicates = true` and `Flush()`):
 - `/vision/gyro_rotation2d` (`struct:Rotation2d`, recommended) **or**
 - `/vision/gyro_yaw_rad` (`double`, CCW+ radians in WPILib Blue field frame).
 
-### Copy-Paste Java Snippet
+### Single-File WPILib 2027 C++23 Helper (`deploy/wpilib_2027/VisionNt4Consumer.hpp`)
 
-```java
-package frc.robot.subsystems.vision;
+Copy [deploy/wpilib_2027/VisionNt4Consumer.hpp](wpilib_2027/VisionNt4Consumer.hpp) directly into your WPILib 2027 C++23 robot project:
 
-import edu.wpi.first.math.VecBuilder;
-import edu.wpi.first.math.estimator.SwerveDrivePoseEstimator;
-import edu.wpi.first.math.geometry.Pose3d;
-import edu.wpi.first.math.geometry.Rotation2d;
-import edu.wpi.first.networktables.*;
+```cpp
+#include "VisionNt4Consumer.hpp"
 
-public class MacMiniVisionConsumer {
-  private final StructSubscriber<Pose3d> fusedPoseSub;
-  private final DoubleArraySubscriber fusedStdDevsSub;
-  private final BooleanSubscriber hasTargetSub;
-  private final BooleanSubscriber disagreementAlertSub;
-  private final StructPublisher<Rotation2d> gyroPub;
-  private long lastTimestampUs = 0;
+class VisionSubsystem {
+ public:
+  VisionSubsystem()
+      : consumer_(wpi::nt::NetworkTableInstance::GetDefault(),
+                  vision::wpilib2027::VisionNt4ConsumerConfig{
+                      .table_prefix = "/vision",
+                      .expected_layout_hash = "",  // Optional 16-char SHA-256 prefix
+                  }) {}
 
-  public MacMiniVisionConsumer() {
-    NetworkTable table = NetworkTableInstance.getDefault().getTable("vision");
-    NetworkTable fused = table.getSubTable("fused");
-
-    fusedPoseSub = fused.getStructTopic("pose3d", Pose3d.struct)
-        .subscribe(new Pose3d(), PubSubOption.pollStorage(8));
-    fusedStdDevsSub = fused.getDoubleArrayTopic("stddevs")
-        .subscribe(new double[] {0.08, 0.08, 0.05}, PubSubOption.pollStorage(8));
-    hasTargetSub = fused.getBooleanTopic("has_target").subscribe(false);
-    disagreementAlertSub = fused.getBooleanTopic("disagreement_alert").subscribe(false);
-
-    // Stream field-relative robot heading back to vision_server for GyroHistory IMU priors
-    // keepDuplicates(true) ensures steady stationary heading samples still refresh GyroHistoryBuffer
-    gyroPub = table.getStructTopic("gyro_rotation2d", Rotation2d.struct)
-        .publish(PubSubOption.keepDuplicates(true));
+  void Periodic(wpi::math::SwerveDrivePoseEstimator<4>& pose_estimator,
+                const wpi::math::Rotation2d& field_heading) {
+    consumer_.Periodic(pose_estimator, field_heading);
   }
 
-  public void periodic(SwerveDrivePoseEstimator estimator, Rotation2d fieldHeading) {
-    gyroPub.set(fieldHeading);
-    NetworkTableInstance.getDefault().flush();
-
-    // Always drain queues so stale poses never linger across has_target / disagreement toggles
-    TimestampedObject<Pose3d>[] poseSamples = fusedPoseSub.readQueue();
-    TimestampedDoubleArray[] stdDevSamples = fusedStdDevsSub.readQueue();
-
-    if (!hasTargetSub.get() || disagreementAlertSub.get()) return;
-
-    double[] fallbackStdDevs = fusedStdDevsSub.get();
-    for (TimestampedObject<Pose3d> sample : poseSamples) {
-      if (sample.timestamp <= lastTimestampUs) continue;
-      lastTimestampUs = sample.timestamp;
-
-      // Match stddevs to the closest timestamped sample (falling back to latest)
-      double[] stddevs = fallbackStdDevs;
-      long bestDt = Long.MAX_VALUE;
-      for (TimestampedDoubleArray sd : stdDevSamples) {
-        long dt = Math.abs(sd.timestamp - sample.timestamp);
-        if (dt < bestDt) {
-          bestDt = dt;
-          stddevs = sd.value;
-        }
-      }
-      if (stddevs.length < 3) continue;
-
-      // NT4 server timestamp is already synchronized to SystemCore / RoboRIO FPGA microseconds
-      double fpgaTimeSeconds = sample.timestamp * 1e-6;
-      estimator.addVisionMeasurement(
-          sample.value.toPose2d(),
-          fpgaTimeSeconds,
-          VecBuilder.fill(stddevs[0], stddevs[1], stddevs[2]));
-    }
-  }
-}
+ private:
+  vision::wpilib2027::VisionNt4Consumer consumer_;
+};
 ```

@@ -71,6 +71,7 @@ cc_library(
         "//core:persistence",
         "//core:pipeline",
         "//core:recording",
+        "//core:sha256",
         "//core:system_health",
         "//core:time",
         "//core/capture",

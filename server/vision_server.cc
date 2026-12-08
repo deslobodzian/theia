@@ -28,6 +28,7 @@
 #include <sstream>
 
 #include "adapters/networktables/nt4_wire.hpp"
+#include "core/sha256.hpp"
 #include "core/time.hpp"
 
 namespace vision::server {
@@ -75,129 +76,6 @@ bool ConstantTimeEquals(std::string_view a, std::string_view b) noexcept {
   }
   return diff == 0;
 }
-
-class Sha256State {
- public:
-  void Update(const uint8_t* data, size_t len) noexcept {
-    if (!data || len == 0) return;
-    total_bytes_ += len;
-    size_t i = 0;
-    if (buf_len_ > 0) {
-      const size_t take = std::min(len, 64u - buf_len_);
-      std::memcpy(buf_ + buf_len_, data, take);
-      buf_len_ += take;
-      i += take;
-      if (buf_len_ == 64u) {
-        Compress(buf_);
-        buf_len_ = 0;
-      }
-    }
-    while (i + 64u <= len) {
-      Compress(data + i);
-      i += 64u;
-    }
-    if (i < len) {
-      buf_len_ = len - i;
-      std::memcpy(buf_, data + i, buf_len_);
-    }
-  }
-
-  std::array<uint8_t, 32> Finalize() noexcept {
-    const uint64_t bit_len = total_bytes_ * 8ULL;
-    buf_[buf_len_++] = 0x80u;
-    if (buf_len_ > 56u) {
-      while (buf_len_ < 64u) buf_[buf_len_++] = 0x00u;
-      Compress(buf_);
-      buf_len_ = 0;
-    }
-    while (buf_len_ < 56u) buf_[buf_len_++] = 0x00u;
-    for (int i = 7; i >= 0; --i) {
-      buf_[buf_len_++] = static_cast<uint8_t>((bit_len >> (i * 8)) & 0xFFu);
-    }
-    Compress(buf_);
-    std::array<uint8_t, 32> out{};
-    for (int i = 0; i < 8; ++i) {
-      out[static_cast<size_t>(i * 4 + 0)] =
-          static_cast<uint8_t>((h_[i] >> 24) & 0xFFu);
-      out[static_cast<size_t>(i * 4 + 1)] =
-          static_cast<uint8_t>((h_[i] >> 16) & 0xFFu);
-      out[static_cast<size_t>(i * 4 + 2)] =
-          static_cast<uint8_t>((h_[i] >> 8) & 0xFFu);
-      out[static_cast<size_t>(i * 4 + 3)] =
-          static_cast<uint8_t>(h_[i] & 0xFFu);
-    }
-    return out;
-  }
-
- private:
-  static inline uint32_t Ror(uint32_t v, unsigned n) noexcept {
-    return (v >> n) | (v << (32u - n));
-  }
-
-  void Compress(const uint8_t* block) noexcept {
-    static constexpr uint32_t kK[64] = {
-        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu,
-        0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u, 0xd807aa98u, 0x12835b01u,
-        0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u,
-        0xc19bf174u, 0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
-        0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau, 0x983e5152u,
-        0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u,
-        0x06ca6351u, 0x14292967u, 0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu,
-        0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
-        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u,
-        0xd6990624u, 0xf40e3585u, 0x106aa070u, 0x19a4c116u, 0x1e376c08u,
-        0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu,
-        0x682e6ff3u, 0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
-        0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
-    };
-    uint32_t w[64]{};
-    for (int i = 0; i < 16; ++i) {
-      w[i] = (static_cast<uint32_t>(block[i * 4 + 0]) << 24) |
-             (static_cast<uint32_t>(block[i * 4 + 1]) << 16) |
-             (static_cast<uint32_t>(block[i * 4 + 2]) << 8) |
-             static_cast<uint32_t>(block[i * 4 + 3]);
-    }
-    for (int i = 16; i < 64; ++i) {
-      const uint32_t s0 = Ror(w[i - 15], 7) ^ Ror(w[i - 15], 18) ^ (w[i - 15] >> 3);
-      const uint32_t s1 = Ror(w[i - 2], 17) ^ Ror(w[i - 2], 19) ^ (w[i - 2] >> 10);
-      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-    }
-    uint32_t a = h_[0], b = h_[1], c = h_[2], d = h_[3];
-    uint32_t e = h_[4], f = h_[5], g = h_[6], h = h_[7];
-    for (int i = 0; i < 64; ++i) {
-      const uint32_t S1 = Ror(e, 6) ^ Ror(e, 11) ^ Ror(e, 25);
-      const uint32_t ch = (e & f) ^ ((~e) & g);
-      const uint32_t temp1 = h + S1 + ch + kK[i] + w[i];
-      const uint32_t S0 = Ror(a, 2) ^ Ror(a, 13) ^ Ror(a, 22);
-      const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-      const uint32_t temp2 = S0 + maj;
-      h = g;
-      g = f;
-      f = e;
-      e = d + temp1;
-      d = c;
-      c = b;
-      b = a;
-      a = temp1 + temp2;
-    }
-    h_[0] += a;
-    h_[1] += b;
-    h_[2] += c;
-    h_[3] += d;
-    h_[4] += e;
-    h_[5] += f;
-    h_[6] += g;
-    h_[7] += h;
-  }
-
-  uint32_t h_[8] = {
-      0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
-      0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
-  };
-  uint64_t total_bytes_{0};
-  uint8_t buf_[64]{};
-  size_t buf_len_{0};
-};
 
 std::string BytesToLowerHex(const uint8_t* data, size_t len) {
   static constexpr char kHex[] = "0123456789abcdef";
@@ -594,6 +472,7 @@ nlohmann::json CalibrationSessionForFrontend(const CalibrationSession& sess) {
            {"first_tag_id", bspec.first_tag_id},
        }},
       {"distortion_model", DistortionModelToString(opts.distortion_model)},
+      {"samples", sess.StatusJson().value("samples", nlohmann::json::array())},
       {"live_board_detected", sess.live_board_detected()},
       {"live_matched_tags", sess.live_matched_tags()},
       {"live_matched_corners", sess.live_matched_corners()},
@@ -768,13 +647,61 @@ bool ParseCameraRoute(const std::string& path, std::string& decoded_key_out,
   return !decoded_key_out.empty();
 }
 
+std::unordered_map<std::string, std::string> ParseQueryParams(
+    std::string_view query) {
+  std::unordered_map<std::string, std::string> params;
+  size_t pos = 0;
+  while (pos < query.size()) {
+    const size_t amp = query.find('&', pos);
+    const std::string_view pair =
+        (amp == std::string_view::npos) ? query.substr(pos)
+                                        : query.substr(pos, amp - pos);
+    if (!pair.empty()) {
+      const size_t eq = pair.find('=');
+      if (eq == std::string_view::npos) {
+        params[UrlDecode(pair)] = "";
+      } else {
+        params[UrlDecode(pair.substr(0, eq))] = UrlDecode(pair.substr(eq + 1));
+      }
+    }
+    if (amp == std::string_view::npos) break;
+    pos = amp + 1;
+  }
+  return params;
+}
+
+bool ParsePositiveUint32Strict(std::string_view s, uint32_t* out) {
+  if (s.empty() || !out) return false;
+  uint64_t val = 0;
+  for (char c : s) {
+    if (c < '0' || c > '9') return false;
+    val = val * 10ULL + static_cast<uint64_t>(c - '0');
+    if (val > 16384ULL) return false;
+  }
+  if (val == 0) return false;
+  *out = static_cast<uint32_t>(val);
+  return true;
+}
+
+bool ParseUint64Strict(std::string_view s, uint64_t* out) {
+  if (s.empty() || !out) return false;
+  uint64_t val = 0;
+  for (char c : s) {
+    if (c < '0' || c > '9') return false;
+    const uint64_t digit = static_cast<uint64_t>(c - '0');
+    if (val > (std::numeric_limits<uint64_t>::max() - digit) / 10ULL) {
+      return false;
+    }
+    val = val * 10ULL + digit;
+  }
+  *out = val;
+  return true;
+}
+
 }  // namespace
 
 std::string Sha256Hex(const uint8_t* data, size_t len) {
-  Sha256State st;
-  st.Update(data, len);
-  const auto d = st.Finalize();
-  return BytesToLowerHex(d.data(), d.size());
+  return vision::Sha256Hex(data, len);
 }
 
 std::string ComputeRunningExecutableSha256() {
@@ -782,7 +709,7 @@ std::string ComputeRunningExecutableSha256() {
   if (exe_path.empty()) return "";
   std::ifstream in(exe_path, std::ios::binary);
   if (!in.is_open()) return "";
-  Sha256State st;
+  vision::Sha256State st;
   std::array<uint8_t, 65536> buf{};
   while (in) {
     in.read(reinterpret_cast<char*>(buf.data()),
@@ -1431,8 +1358,7 @@ bool VisionServer::Start() {
   nt_cfg.clock_fn = config_.clock_fn;
   {
     std::lock_guard lock(config_mu_);
-    nt_cfg.layout_valid = layout_load_error_.empty();
-    nt_cfg.layout_load_error = layout_load_error_;
+    PopulateNt4LayoutFieldsLocked(nt_cfg);
   }
   nt4_adapter_ = std::make_shared<nt4::NetworkTablesAdapter>(nt_cfg);
   {
@@ -2595,6 +2521,25 @@ void VisionServer::FusionAndNtLoop() {
       up.x_std_m = fused.x_std_m;
       up.y_std_m = fused.y_std_m;
       up.yaw_std_rad = fused.yaw_std_rad;
+      if (fused.valid) {
+        std::set<int32_t> unique_tags;
+        double min_amb = std::numeric_limits<double>::infinity();
+        for (size_t ci = 0;
+             ci < inputs.size() && ci < fused.per_camera_poses.size(); ++ci) {
+          if (!fused.per_camera_poses[ci].included_in_fusion) continue;
+          for (const auto& t : inputs[ci].result.tags) {
+            if (t.valid && t.tag_id >= 0) {
+              unique_tags.insert(t.tag_id);
+            }
+          }
+          if (std::isfinite(inputs[ci].result.pose.ambiguity_ratio)) {
+            min_amb = std::min(min_amb, inputs[ci].result.pose.ambiguity_ratio);
+          }
+        }
+        up.tag_count = static_cast<int32_t>(unique_tags.size());
+        up.tag_ids.assign(unique_tags.begin(), unique_tags.end());
+        up.ambiguity = std::isfinite(min_amb) ? min_amb : 0.0;
+      }
       up.max_disagreement_m = fused.max_disagreement_m;
       up.max_disagreement_deg = fused.max_disagreement_deg;
       up.disagreement_alert = fused.disagreement_alert;
@@ -3182,6 +3127,9 @@ nlohmann::json VisionServer::BuildAppSnapshotJson() const {
            {"name", layout_.name},
            {"length_m", layout_.length_m},
            {"width_m", layout_.width_m},
+           {"layout_version", layout_.layout_version},
+           {"layout_sha256", layout_.layout_sha256()},
+           {"layout_hash", layout_.layout_hash_short()},
            {"tags", std::move(tags_arr)},
        }},
       {"nt4",
@@ -3662,6 +3610,48 @@ void VisionServer::BroadcastLoop() {
   }
 }
 
+bool VisionServer::SaveConfigLocked(std::string* error_out) {
+  const auto cfg = BuildVisionConfigLocked();
+  if (!SaveToFile(config_path_, cfg, error_out)) {
+    return false;
+  }
+  saved_config_hash_ = ConfigContentHash(cfg);
+  config_corrupt_dirty_ = false;
+  config_load_error_.clear();
+  std::vector<std::string> retained_warnings;
+  for (const auto& cam : cameras_) {
+    bool ext_valid = true;
+    {
+      std::lock_guard lk(cam->mu);
+      ext_valid = cam->extrinsics_valid && cam->config.extrinsics_valid;
+    }
+    if (!ext_valid) {
+      const std::string prefix = "cameras[" + cam->stable_key + "].extrinsics";
+      bool found = false;
+      for (const auto& w : config_warnings_) {
+        if (w.rfind(prefix, 0) == 0) {
+          retained_warnings.push_back(w);
+          found = true;
+        }
+      }
+      if (!found) {
+        retained_warnings.push_back(prefix + "_valid is false; marked invalid");
+      }
+    }
+  }
+  config_warnings_ = std::move(retained_warnings);
+  return true;
+}
+
+void VisionServer::PopulateNt4LayoutFieldsLocked(
+    nt4::NetworkTablesConfig& nt_cfg) const {
+  nt_cfg.layout_valid = layout_load_error_.empty();
+  nt_cfg.layout_load_error = layout_load_error_;
+  nt_cfg.layout_name = layout_.name;
+  nt_cfg.layout_version = layout_.layout_version;
+  nt_cfg.layout_sha256 = layout_.layout_sha256();
+}
+
 void VisionServer::SyncNt4HealthLocked() const {
   if (!nt4_adapter_) return;
   std::vector<std::string> invalid_ext_cams;
@@ -3701,7 +3691,9 @@ void VisionServer::ApplyFieldLayoutLocked(const FieldLayout& layout,
   }
   if (nt4_adapter_) {
     nt4_adapter_->SetLayoutStatus(layout_load_error_.empty(),
-                                  layout_load_error_);
+                                  layout_load_error_, layout_.name,
+                                  layout_.layout_version,
+                                  layout_.layout_sha256());
   }
   BumpStateVersion();
 }
@@ -3725,8 +3717,7 @@ void VisionServer::ApplyImportedConfigLocked(const VisionConfig& imported) {
     auto nt_cfg = Nt4ConfigFromSettings(imported.nt4);
     nt_cfg.demo_mode = config_.demo_mode;
     nt_cfg.clock_fn = config_.clock_fn;
-    nt_cfg.layout_valid = layout_load_error_.empty();
-    nt_cfg.layout_load_error = layout_load_error_;
+    PopulateNt4LayoutFieldsLocked(nt_cfg);
     nt4_adapter_->Reconfigure(nt_cfg);
     if (nt_cfg.enabled) {
       nt4_adapter_->Start();
@@ -3811,8 +3802,7 @@ void VisionServer::ClearFaultScenarioLocked() {
 
   if (fault_backup_.active) {
     if (fault_backup_.nt4_modified && nt4_adapter_) {
-      fault_backup_.nt4_config.layout_valid = layout_load_error_.empty();
-      fault_backup_.nt4_config.layout_load_error = layout_load_error_;
+      PopulateNt4LayoutFieldsLocked(fault_backup_.nt4_config);
       nt4_adapter_->Reconfigure(fault_backup_.nt4_config);
       if (fault_backup_.nt4_config.enabled) {
         nt4_adapter_->Start();
@@ -4202,6 +4192,8 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
   const auto qpos = raw_target.find('?');
   const std::string path =
       (qpos == std::string::npos) ? raw_target : raw_target.substr(0, qpos);
+  const std::string query =
+      (qpos == std::string::npos) ? std::string() : raw_target.substr(qpos + 1);
 
   if (!IsValidUtf8String(raw_target) || !IsValidUtf8String(path) ||
       !IsValidUtf8String(UrlDecode(path))) {
@@ -4356,37 +4348,7 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
         SendMatchLocked(cfd);
         return;
       }
-      const auto cfg = BuildVisionConfigLocked();
-      ok = SaveToFile(config_path_, cfg, &err);
-      if (ok) {
-        saved_config_hash_ = ConfigContentHash(cfg);
-        config_corrupt_dirty_ = false;
-        config_load_error_.clear();
-        std::vector<std::string> retained_warnings;
-        for (const auto& cam : cameras_) {
-          bool ext_valid = true;
-          {
-            std::lock_guard lk(cam->mu);
-            ext_valid = cam->extrinsics_valid && cam->config.extrinsics_valid;
-          }
-          if (!ext_valid) {
-            const std::string prefix =
-                "cameras[" + cam->stable_key + "].extrinsics";
-            bool found = false;
-            for (const auto& w : config_warnings_) {
-              if (w.rfind(prefix, 0) == 0) {
-                retained_warnings.push_back(w);
-                found = true;
-              }
-            }
-            if (!found) {
-              retained_warnings.push_back(
-                  prefix + "_valid is false; marked invalid");
-            }
-          }
-        }
-        config_warnings_ = std::move(retained_warnings);
-      }
+      ok = SaveConfigLocked(&err);
     }
     if (!ok) {
       SendJson(cfd, 500,
@@ -4501,8 +4463,7 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
       cfg.clock_fn = config_.clock_fn;
       {
         std::lock_guard lock(config_mu_);
-        cfg.layout_valid = layout_load_error_.empty();
-        cfg.layout_load_error = layout_load_error_;
+        PopulateNt4LayoutFieldsLocked(cfg);
       }
       nt4_adapter_->Reconfigure(cfg);
       {
@@ -4661,6 +4622,66 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
     auto cam = FindCamera(cam_key);
     if (!cam) {
       SendJson(cfd, 404, {{"error", "Camera not found: " + cam_key}});
+      return;
+    }
+
+    if (method == "GET" && cam_suffix == "/calibrate/export") {
+      const auto params = ParseQueryParams(query);
+      std::string fmt = "opencv";
+      if (auto it = params.find("format"); it != params.end()) {
+        fmt = it->second;
+      }
+      if (fmt != "opencv" && fmt != "photonvision") {
+        SendJson(cfd, 400,
+                 {{"error",
+                   "Unsupported export format; expected 'opencv' or "
+                   "'photonvision'"}});
+        return;
+      }
+      uint32_t w = 0;
+      uint32_t h = 0;
+      const auto wit = params.find("width");
+      const auto hit = params.find("height");
+      if ((wit != params.end()) != (hit != params.end())) {
+        SendJson(cfd, 400,
+                 {{"error", "Both width and height query params are required"}});
+        return;
+      }
+      if (wit != params.end()) {
+        if (!ParsePositiveUint32Strict(wit->second, &w) ||
+            !ParsePositiveUint32Strict(hit->second, &h)) {
+          SendJson(cfd, 400,
+                   {{"error", "Invalid width or height query parameter"}});
+          return;
+        }
+      } else {
+        CameraMode mode;
+        {
+          std::lock_guard slk(cam->source_mu);
+          if (cam->source) mode = cam->source->NegotiatedMode();
+        }
+        std::lock_guard lk(cam->mu);
+        w = mode.width > 0 ? mode.width : cam->config.requested_mode.width;
+        h = mode.height > 0 ? mode.height : cam->config.requested_mode.height;
+      }
+      std::optional<CalibrationRecord> rec_copy;
+      {
+        std::lock_guard lk(cam->mu);
+        if (const auto* cal = cam->config.FindCalibration(w, h)) {
+          rec_copy = *cal;
+        }
+      }
+      if (!rec_copy.has_value()) {
+        SendJson(cfd, 404,
+                 {{"error", "No calibration found for resolution " +
+                                CameraConfigEntry::ResolutionKey(w, h)}});
+        return;
+      }
+      const nlohmann::json out_json =
+          (fmt == "photonvision")
+              ? ExportPhotonVisionCalibrationJson(*rec_copy)
+              : ExportOpenCvCalibrationJson(*rec_copy);
+      SendJson(cfd, 200, out_json);
       return;
     }
 
@@ -5223,6 +5244,124 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
       }
       BumpStateVersion();
       SendJson(cfd, 200, BuildAppSnapshotJson());
+      return;
+    }
+
+    if (method == "DELETE" &&
+        cam_suffix.rfind("/calibrate/samples/", 0) == 0) {
+      const std::string id_str =
+          cam_suffix.substr(std::strlen("/calibrate/samples/"));
+      uint64_t sample_id = 0;
+      if (!ParseUint64Strict(id_str, &sample_id) || sample_id == 0) {
+        SendJson(cfd, 404,
+                 {{"error", "Calibration sample not found: " + id_str}});
+        return;
+      }
+      nlohmann::json cal_status;
+      {
+        std::lock_guard lk(cam->mu);
+        if (!cam->calibration_session.RemoveSample(sample_id)) {
+          SendJson(cfd, 404,
+                   {{"error", "Calibration sample not found: " + id_str}});
+          return;
+        }
+        cal_status = cam->calibration_session.StatusJson();
+      }
+      BumpStateVersion();
+      SendJson(cfd, 200, {{"ok", true}, {"calibration", std::move(cal_status)}});
+      return;
+    }
+
+    if (method == "POST" && cam_suffix == "/calibrate/import") {
+      try {
+        const auto j = nlohmann::json::parse(body);
+        if (!j.is_object()) {
+          SendJson(cfd, 400,
+                   {{"error", "Calibration import body must be a JSON object"}});
+          return;
+        }
+        std::string fmt = "auto";
+        if (j.contains("format")) {
+          if (!j["format"].is_string()) {
+            SendJson(cfd, 400, {{"error", "format must be a string"}});
+            return;
+          }
+          fmt = j["format"].get<std::string>();
+        }
+        if (fmt != "auto" && fmt != "opencv" && fmt != "photonvision") {
+          SendJson(cfd, 400,
+                   {{"error",
+                     "Unsupported calibration import format; expected "
+                     "'opencv', 'photonvision', or 'auto'"}});
+          return;
+        }
+        const nlohmann::json* payload = &j;
+        if (j.contains("data")) {
+          if (!j["data"].is_object()) {
+            SendJson(cfd, 400, {{"error", "data must be a JSON object"}});
+            return;
+          }
+          payload = &j["data"];
+        }
+        CalibrationRecord rec;
+        std::string err;
+        bool ok = false;
+        if (fmt == "opencv") {
+          ok = ImportOpenCvCalibrationJson(*payload, &rec, &err);
+        } else if (fmt == "photonvision") {
+          ok = ImportPhotonVisionCalibrationJson(*payload, &rec, &err);
+        } else {
+          if (payload->contains("cameraIntrinsics") ||
+              payload->contains("distCoeffs") ||
+              payload->contains("resolution") ||
+              payload->contains("lensModel")) {
+            ok = ImportPhotonVisionCalibrationJson(*payload, &rec, &err);
+          } else if (payload->contains("camera_matrix") ||
+                     payload->contains("dist_coeffs") ||
+                     payload->contains("image_width")) {
+            ok = ImportOpenCvCalibrationJson(*payload, &rec, &err);
+          } else {
+            ok = ImportOpenCvCalibrationJson(*payload, &rec, &err);
+            if (!ok) {
+              std::string pv_err;
+              if (ImportPhotonVisionCalibrationJson(*payload, &rec, &pv_err)) {
+                ok = true;
+              } else if (!pv_err.empty()) {
+                err = err + "; " + pv_err;
+              }
+            }
+          }
+        }
+        if (!ok) {
+          SendJson(cfd, 400, {{"error", err.empty() ? "Invalid calibration JSON" : err}});
+          return;
+        }
+        const std::string res_key = CameraConfigEntry::ResolutionKey(
+            static_cast<uint32_t>(rec.camera_model.width),
+            static_cast<uint32_t>(rec.camera_model.height));
+        {
+          std::lock_guard lk(cam->mu);
+          cam->config.calibrations[res_key] = rec;
+        }
+        SyncCameraCalibrationState(cam.get());
+        std::string save_err;
+        {
+          std::lock_guard lock(config_mu_);
+          if (!SaveConfigLocked(&save_err)) {
+            SendJson(cfd, 500,
+                     {{"error",
+                       save_err.empty() ? "Failed to save config" : save_err}});
+            return;
+          }
+        }
+        BumpStateVersion();
+        SendJson(cfd, 200,
+                 {{"ok", true},
+                  {"resolution", res_key},
+                  {"calibration_record", rec.ToJson()}});
+      } catch (const std::exception& e) {
+        SendJson(cfd, 400, {{"error", e.what()}});
+      }
       return;
     }
   }

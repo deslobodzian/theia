@@ -1,6 +1,27 @@
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
+
 # Standalone Python 3.9+ tests for deploy/vision_agent.py and deploy/vision_cli.py.
 # Uses sh_test with system python3 so the root vision module stays free of
-# rules_python dependencies.
+# non-dev rules_python dependencies.
+
+cc_library(
+    name = "wpilib_2027_consumer_hdr",
+    hdrs = ["wpilib_2027/VisionNt4Consumer.hpp"],
+    visibility = ["//visibility:public"],
+)
+
+cc_test(
+    name = "vision_nt4_consumer_test",
+    size = "small",
+    srcs = ["wpilib_2027/vision_nt4_consumer_test.cc"],
+    copts = ["-std=c++23"],
+    deps = [
+        ":wpilib_2027_consumer_hdr",
+        "//adapters/networktables:nt4_wire",
+        "@googletest//:gtest_main",
+    ],
+)
 
 sh_test(
     name = "vision_agent_test",

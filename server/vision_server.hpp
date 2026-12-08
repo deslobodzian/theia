@@ -276,6 +276,8 @@ class VisionServer {
                               bool update_synthetic_sources);
   void ApplyImportedConfigLocked(const VisionConfig& imported);
   static void SyncCameraCalibrationState(CameraSlot* cam);
+  bool SaveConfigLocked(std::string* error_out = nullptr);
+  void PopulateNt4LayoutFieldsLocked(nt4::NetworkTablesConfig& nt_cfg) const;
   void SyncNt4HealthLocked() const;
   void ClearExtrinsicsWarningsLocked(std::string_view stable_key);
   void ClearFaultScenarioLocked();

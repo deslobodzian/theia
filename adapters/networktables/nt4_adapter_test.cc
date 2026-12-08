@@ -139,6 +139,62 @@ TEST(Nt4WireTest, WpilibStructAndMessagePackRoundTrip) {
   EXPECT_DOUBLE_EQ(d3->qw, p3.qw);
   EXPECT_DOUBLE_EQ(d3->qz, p3.qz);
 
+  VisionObservationWire obs;
+  obs.capture_time_us = 9876543210123LL;
+  obs.pose_x_m = 4.5;
+  obs.pose_y_m = 3.25;
+  obs.pose_z_m = 0.12;
+  obs.pose_qw = 0.9238795325112867;
+  obs.pose_qx = 0.01;
+  obs.pose_qy = -0.02;
+  obs.pose_qz = 0.3826834323650898;
+  obs.std_x_m = 0.03;
+  obs.std_y_m = 0.04;
+  obs.std_yaw_rad = 0.02;
+  obs.ambiguity = 0.07;
+  obs.tag_count = 3;
+  obs.tag_ids = {1, 4, 7, 0, 0, 0, 0, 0};
+  obs.valid = true;
+
+  const auto obs_bytes = EncodeWpilibVisionObservationStruct(obs);
+  ASSERT_EQ(obs_bytes.size(), 133u);
+  EXPECT_EQ(obs_bytes.size(), kVisionObservationWireBytes);
+  EXPECT_EQ(obs_bytes[132], 1u);
+  EXPECT_FALSE(
+      DecodeWpilibVisionObservationStruct(obs_bytes.data(), 132u).has_value());
+  EXPECT_FALSE(DecodeWpilibVisionObservationStruct(nullptr, 133u).has_value());
+
+  const auto obs_dec =
+      DecodeWpilibVisionObservationStruct(obs_bytes.data(), obs_bytes.size());
+  ASSERT_TRUE(obs_dec.has_value());
+  EXPECT_EQ(obs_dec->capture_time_us, obs.capture_time_us);
+  EXPECT_DOUBLE_EQ(obs_dec->pose_x_m, obs.pose_x_m);
+  EXPECT_DOUBLE_EQ(obs_dec->pose_y_m, obs.pose_y_m);
+  EXPECT_DOUBLE_EQ(obs_dec->pose_z_m, obs.pose_z_m);
+  EXPECT_DOUBLE_EQ(obs_dec->pose_qw, obs.pose_qw);
+  EXPECT_DOUBLE_EQ(obs_dec->pose_qx, obs.pose_qx);
+  EXPECT_DOUBLE_EQ(obs_dec->pose_qy, obs.pose_qy);
+  EXPECT_DOUBLE_EQ(obs_dec->pose_qz, obs.pose_qz);
+  EXPECT_DOUBLE_EQ(obs_dec->std_x_m, obs.std_x_m);
+  EXPECT_DOUBLE_EQ(obs_dec->std_y_m, obs.std_y_m);
+  EXPECT_DOUBLE_EQ(obs_dec->std_yaw_rad, obs.std_yaw_rad);
+  EXPECT_DOUBLE_EQ(obs_dec->ambiguity, obs.ambiguity);
+  EXPECT_EQ(obs_dec->tag_count, 3);
+  EXPECT_EQ(obs_dec->tag_ids, obs.tag_ids);
+  EXPECT_TRUE(obs_dec->valid);
+
+  // Also test negative capture_time_us and valid=false wire encoding
+  obs.capture_time_us = -42;
+  obs.valid = false;
+  const auto obs_false_bytes = EncodeWpilibVisionObservationStruct(obs);
+  ASSERT_EQ(obs_false_bytes.size(), 133u);
+  EXPECT_EQ(obs_false_bytes[132], 0u);
+  const auto obs_false_dec = DecodeWpilibVisionObservationStruct(
+      obs_false_bytes.data(), obs_false_bytes.size());
+  ASSERT_TRUE(obs_false_dec.has_value());
+  EXPECT_EQ(obs_false_dec->capture_time_us, -42);
+  EXPECT_FALSE(obs_false_dec->valid);
+
   Nt4BinaryFrame f1{7, 12345678LL, static_cast<int32_t>(Nt4TypeId::kRaw), b3};
   Nt4BinaryFrame f2{8, 12345678LL, static_cast<int32_t>(Nt4TypeId::kDoubleArray),
                     std::vector<double>{0.03, 0.04, 0.02}};
@@ -241,6 +297,15 @@ TEST(Nt4AdapterTest, RealLoopbackSchemasRttGateRotation2dDedupAndUnpublish) {
   Pose3d received_fused_pose3d{};
   Pose2d received_fused_pose2d{};
   std::vector<std::string> received_fused_cams;
+  std::optional<VisionObservationWire> received_cam_obs;
+  std::optional<VisionObservationWire> received_fused_obs;
+  int64_t last_cam_heartbeat{0};
+  int cam_heartbeat_count{0};
+  int64_t last_fused_heartbeat{0};
+  int fused_heartbeat_count{0};
+  std::string received_layout_name;
+  std::string received_layout_version;
+  std::string received_layout_hash;
   std::mutex srv_mu;
 
   constexpr int64_t kServerClockOffsetUs = 50'000LL;
@@ -420,6 +485,49 @@ TEST(Nt4AdapterTest, RealLoopbackSchemasRttGateRotation2dDedupAndUnpublish) {
                       std::get<std::vector<std::string>>(df.value);
                   got_fused_cams.store(true);
                 }
+              } else if (tname == "/vision/front_left/observation") {
+                const auto& raw = std::get<std::vector<uint8_t>>(df.value);
+                auto obs =
+                    DecodeWpilibVisionObservationStruct(raw.data(), raw.size());
+                if (obs.has_value()) {
+                  std::lock_guard lk(srv_mu);
+                  received_cam_obs = *obs;
+                }
+              } else if (tname == "/vision/front_left/heartbeat") {
+                if (std::holds_alternative<int64_t>(df.value)) {
+                  std::lock_guard lk(srv_mu);
+                  last_cam_heartbeat = std::get<int64_t>(df.value);
+                  ++cam_heartbeat_count;
+                }
+              } else if (tname == "/vision/fused/observation") {
+                const auto& raw = std::get<std::vector<uint8_t>>(df.value);
+                auto obs =
+                    DecodeWpilibVisionObservationStruct(raw.data(), raw.size());
+                if (obs.has_value()) {
+                  std::lock_guard lk(srv_mu);
+                  received_fused_obs = *obs;
+                }
+              } else if (tname == "/vision/heartbeat") {
+                if (std::holds_alternative<int64_t>(df.value)) {
+                  std::lock_guard lk(srv_mu);
+                  last_fused_heartbeat = std::get<int64_t>(df.value);
+                  ++fused_heartbeat_count;
+                }
+              } else if (tname == "/vision/field_layout_name") {
+                if (std::holds_alternative<std::string>(df.value)) {
+                  std::lock_guard lk(srv_mu);
+                  received_layout_name = std::get<std::string>(df.value);
+                }
+              } else if (tname == "/vision/field_layout_version") {
+                if (std::holds_alternative<std::string>(df.value)) {
+                  std::lock_guard lk(srv_mu);
+                  received_layout_version = std::get<std::string>(df.value);
+                }
+              } else if (tname == "/vision/field_layout_hash") {
+                if (std::holds_alternative<std::string>(df.value)) {
+                  std::lock_guard lk(srv_mu);
+                  received_layout_hash = std::get<std::string>(df.value);
+                }
               }
             }
           }
@@ -434,6 +542,10 @@ TEST(Nt4AdapterTest, RealLoopbackSchemasRttGateRotation2dDedupAndUnpublish) {
   cfg.server_port = port;
   cfg.reconnect_interval_ms = 50;
   cfg.publish_detections_json = false;  // Verify default OFF
+  cfg.layout_name = "2026-rebuilt-welded";
+  cfg.layout_version = "2026.1";
+  cfg.layout_sha256 =
+      "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
   NetworkTablesAdapter adapter(cfg);
   MockServerGuard guard{stop_server, listen_fd, server_thread, &adapter};
   adapter.Start();
@@ -450,7 +562,7 @@ TEST(Nt4AdapterTest, RealLoopbackSchemasRttGateRotation2dDedupAndUnpublish) {
   for (int i = 0; i < 30; ++i) {
     {
       std::lock_guard lk(srv_mu);
-      if (received_schemas.size() >= 7u) break;
+      if (received_schemas.size() >= 8u && !received_layout_hash.empty()) break;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
@@ -463,7 +575,16 @@ TEST(Nt4AdapterTest, RealLoopbackSchemasRttGateRotation2dDedupAndUnpublish) {
               "Translation2d translation;Rotation2d rotation");
     EXPECT_EQ(received_schemas["/.schema/struct:Quaternion"],
               "double w;double x;double y;double z");
+    EXPECT_EQ(received_schemas["/.schema/struct:VisionObservation"],
+              kVisionObservationStructSchema);
     EXPECT_TRUE(retained_topics.count("/.schema/struct:Pose3d") == 1);
+    EXPECT_TRUE(retained_topics.count("/.schema/struct:VisionObservation") == 1);
+    EXPECT_TRUE(retained_topics.count("/vision/field_layout_name") == 1);
+    EXPECT_TRUE(retained_topics.count("/vision/field_layout_version") == 1);
+    EXPECT_TRUE(retained_topics.count("/vision/field_layout_hash") == 1);
+    EXPECT_EQ(received_layout_name, "2026-rebuilt-welded");
+    EXPECT_EQ(received_layout_version, "2026.1");
+    EXPECT_EQ(received_layout_hash, "0123456789abcdef");
   }
 
   // 2. Verify RTT gate blocks unsynced pose publishing before clock sync!
@@ -526,9 +647,12 @@ TEST(Nt4AdapterTest, RealLoopbackSchemasRttGateRotation2dDedupAndUnpublish) {
   fused.x_std_m = 0.02;
   fused.y_std_m = 0.02;
   fused.yaw_std_rad = 0.01;
+  fused.ambiguity = 0.05;
+  fused.tag_count = 2;
+  fused.tag_ids = {4, 7};
   fused.contributing_cameras = {"front-left", "front-right"};
   adapter.PublishFusedPose(fused);
-  adapter.PublishFusedPose(fused);  // Duplicate timestamp -> must be skipped!
+  adapter.PublishFusedPose(fused);  // Duplicate pose skipped, heartbeat still advances!
 
   for (int i = 0;
        i < 60 && !(got_pose3d.load() && got_fused_pose3d.load() &&
@@ -558,9 +682,26 @@ TEST(Nt4AdapterTest, RealLoopbackSchemasRttGateRotation2dDedupAndUnpublish) {
     EXPECT_DOUBLE_EQ(received_fused_pose3d.x_m, 3.30);
     EXPECT_DOUBLE_EQ(received_fused_pose2d.yaw_rad, 0.12);
     ASSERT_EQ(received_fused_cams.size(), 2u);
+
+    ASSERT_TRUE(received_cam_obs.has_value());
+    EXPECT_TRUE(received_cam_obs->valid);
+    EXPECT_DOUBLE_EQ(received_cam_obs->pose_x_m, 3.25);
+    EXPECT_EQ(received_cam_obs->tag_count, 2);
+    EXPECT_GE(cam_heartbeat_count, 1);
+    EXPECT_GE(last_cam_heartbeat, 1);
+
+    ASSERT_TRUE(received_fused_obs.has_value());
+    EXPECT_TRUE(received_fused_obs->valid);
+    EXPECT_DOUBLE_EQ(received_fused_obs->pose_x_m, 3.30);
+    EXPECT_DOUBLE_EQ(received_fused_obs->ambiguity, 0.05);
+    EXPECT_EQ(received_fused_obs->tag_count, 2);
+    EXPECT_EQ(received_fused_obs->tag_ids[0], 4);
+    EXPECT_EQ(received_fused_obs->tag_ids[1], 7);
+    EXPECT_EQ(fused_heartbeat_count, 2);
+    EXPECT_EQ(last_fused_heartbeat, 2);
   }
 
-  // 5b. High-ambiguity frame must publish has_target=false and suppress pose3d!
+  // 5b. High-ambiguity frame must publish has_target=false, valid=false observation, and suppress pose3d!
   const int count_before_amb = front_left_pose3d_count.load();
   FrameResult fr_amb = fr;
   fr_amb.capture_time_ns = steady_now_ns();
@@ -572,7 +713,9 @@ TEST(Nt4AdapterTest, RealLoopbackSchemasRttGateRotation2dDedupAndUnpublish) {
     {
       std::lock_guard lk(srv_mu);
       if (!last_front_left_has_target &&
-          received_pose_trust == "high_ambiguity") {
+          received_pose_trust == "high_ambiguity" &&
+          received_cam_obs.has_value() && !received_cam_obs->valid &&
+          last_cam_heartbeat >= 2) {
         break;
       }
     }
@@ -582,6 +725,9 @@ TEST(Nt4AdapterTest, RealLoopbackSchemasRttGateRotation2dDedupAndUnpublish) {
     std::lock_guard lk(srv_mu);
     EXPECT_FALSE(last_front_left_has_target);
     EXPECT_EQ(received_pose_trust, "high_ambiguity");
+    ASSERT_TRUE(received_cam_obs.has_value());
+    EXPECT_FALSE(received_cam_obs->valid);
+    EXPECT_GE(last_cam_heartbeat, 2);
   }
   EXPECT_EQ(front_left_pose3d_count.load(), count_before_amb);
 

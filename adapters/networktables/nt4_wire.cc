@@ -98,6 +98,42 @@ double ReadLeDouble(const uint8_t* p) {
   return v;
 }
 
+void AppendLeI64(std::vector<uint8_t>& out, int64_t v) {
+  uint64_t bits = 0;
+  std::memcpy(&bits, &v, sizeof(bits));
+  for (int i = 0; i < 8; ++i) {
+    out.push_back(static_cast<uint8_t>((bits >> (i * 8)) & 0xFFu));
+  }
+}
+
+int64_t ReadLeI64(const uint8_t* p) {
+  uint64_t bits = 0;
+  for (int i = 0; i < 8; ++i) {
+    bits |= static_cast<uint64_t>(p[i]) << (i * 8);
+  }
+  int64_t v = 0;
+  std::memcpy(&v, &bits, sizeof(v));
+  return v;
+}
+
+void AppendLeI32(std::vector<uint8_t>& out, int32_t v) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &v, sizeof(bits));
+  for (int i = 0; i < 4; ++i) {
+    out.push_back(static_cast<uint8_t>((bits >> (i * 8)) & 0xFFu));
+  }
+}
+
+int32_t ReadLeI32(const uint8_t* p) {
+  uint32_t bits = 0;
+  for (int i = 0; i < 4; ++i) {
+    bits |= static_cast<uint32_t>(p[i]) << (i * 8);
+  }
+  int32_t v = 0;
+  std::memcpy(&v, &bits, sizeof(v));
+  return v;
+}
+
 // MessagePack big-endian helpers
 void MpWriteU16(std::vector<uint8_t>& out, uint16_t v) {
   out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
@@ -535,6 +571,55 @@ std::optional<Pose3d> DecodeWpilibPose3dStruct(const uint8_t* data, size_t len) 
                 ReadLeDouble(data + 16), ReadLeDouble(data + 24),
                 ReadLeDouble(data + 32), ReadLeDouble(data + 40),
                 ReadLeDouble(data + 48)};
+}
+
+std::vector<uint8_t> EncodeWpilibVisionObservationStruct(
+    const VisionObservationWire& obs) {
+  std::vector<uint8_t> out;
+  out.reserve(kVisionObservationWireBytes);
+  AppendLeI64(out, obs.capture_time_us);
+  AppendLeDouble(out, obs.pose_x_m);
+  AppendLeDouble(out, obs.pose_y_m);
+  AppendLeDouble(out, obs.pose_z_m);
+  AppendLeDouble(out, obs.pose_qw);
+  AppendLeDouble(out, obs.pose_qx);
+  AppendLeDouble(out, obs.pose_qy);
+  AppendLeDouble(out, obs.pose_qz);
+  AppendLeDouble(out, obs.std_x_m);
+  AppendLeDouble(out, obs.std_y_m);
+  AppendLeDouble(out, obs.std_yaw_rad);
+  AppendLeDouble(out, obs.ambiguity);
+  AppendLeI32(out, obs.tag_count);
+  for (size_t i = 0; i < kVisionObservationMaxTags; ++i) {
+    AppendLeI32(out, obs.tag_ids[i]);
+  }
+  out.push_back(obs.valid ? 1u : 0u);
+  return out;
+}
+
+std::optional<VisionObservationWire> DecodeWpilibVisionObservationStruct(
+    const uint8_t* data, size_t len) {
+  if (!data || len < kVisionObservationWireBytes) return std::nullopt;
+  VisionObservationWire obs;
+  obs.capture_time_us = ReadLeI64(data + kVisionObservationCaptureTimeOffset);
+  obs.pose_x_m = ReadLeDouble(data + kVisionObservationPoseOffset + 0);
+  obs.pose_y_m = ReadLeDouble(data + kVisionObservationPoseOffset + 8);
+  obs.pose_z_m = ReadLeDouble(data + kVisionObservationPoseOffset + 16);
+  obs.pose_qw = ReadLeDouble(data + kVisionObservationPoseOffset + 24);
+  obs.pose_qx = ReadLeDouble(data + kVisionObservationPoseOffset + 32);
+  obs.pose_qy = ReadLeDouble(data + kVisionObservationPoseOffset + 40);
+  obs.pose_qz = ReadLeDouble(data + kVisionObservationPoseOffset + 48);
+  obs.std_x_m = ReadLeDouble(data + kVisionObservationStdDevsOffset + 0);
+  obs.std_y_m = ReadLeDouble(data + kVisionObservationStdDevsOffset + 8);
+  obs.std_yaw_rad = ReadLeDouble(data + kVisionObservationStdDevsOffset + 16);
+  obs.ambiguity = ReadLeDouble(data + kVisionObservationAmbiguityOffset);
+  obs.tag_count = ReadLeI32(data + kVisionObservationTagCountOffset);
+  for (size_t i = 0; i < kVisionObservationMaxTags; ++i) {
+    obs.tag_ids[i] = ReadLeI32(
+        data + kVisionObservationTagIdsOffset + i * sizeof(int32_t));
+  }
+  obs.valid = (data[kVisionObservationValidOffset] != 0);
+  return obs;
 }
 
 std::vector<uint8_t> EncodeNt4DataFrame(const Nt4BinaryFrame& frame) {

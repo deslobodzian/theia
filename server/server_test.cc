@@ -2742,5 +2742,201 @@ TEST(VisionServerTest, StopTimeoutDetachesHungCameraDriverWithoutDeadlockOrUaf) 
   std::filesystem::remove_all(tmp_root);
 }
 
+TEST(VisionServerTest,
+     CalibrationSnapshotDeleteOpenCvPhotonVisionRoutesAndFieldHash) {
+  const auto tmp_root = std::filesystem::temp_directory_path() /
+                        "vision_server_cal_routes_test";
+  std::filesystem::remove_all(tmp_root);
+  std::filesystem::create_directories(tmp_root);
+
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = true;
+  cfg.demo_camera_count = 1;
+  cfg.width = 1280;
+  cfg.height = 720;
+  cfg.fps = 15.0;
+  cfg.record_dir = tmp_root / "rec";
+  cfg.config_path = tmp_root / "cfg.json";
+  cfg.load_persisted_config = false;
+  cfg.nt4_config.enabled = false;
+
+  VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+  ASSERT_NE(port, 0);
+
+  // 1. /api/state exposes field.layout_sha256, field.layout_hash (16-char),
+  //    and field.layout_version
+  auto st_resp = DoHttp(port, "GET", "/api/state");
+  ASSERT_EQ(st_resp.status, 200);
+  auto st = nlohmann::json::parse(st_resp.body);
+  ASSERT_TRUE(st.contains("field"));
+  const std::string sha = st["field"].value("layout_sha256", "");
+  const std::string short_hash = st["field"].value("layout_hash", "");
+  const std::string layout_ver = st["field"].value("layout_version", "");
+  EXPECT_EQ(sha.size(), 64u);
+  EXPECT_EQ(short_hash.size(), 16u);
+  EXPECT_EQ(short_hash, sha.substr(0, 16));
+  EXPECT_FALSE(layout_ver.empty());
+
+  ASSERT_TRUE(st.contains("cameras") && !st["cameras"].empty());
+  const std::string cam_key = st["cameras"][0]["stable_key"].get<std::string>();
+
+  // 2. Guided calibration capture + DELETE /calibrate/samples/<id>
+  ASSERT_EQ(
+      DoHttp(port, "POST", "/api/cameras/" + cam_key + "/calibrate/start", "{}")
+          .status,
+      200);
+  auto cap1 = DoHttp(port, "POST",
+                     "/api/cameras/" + cam_key + "/calibrate/capture", "{}");
+  ASSERT_EQ(cap1.status, 200);
+  auto cap2 = DoHttp(port, "POST",
+                     "/api/cameras/" + cam_key + "/calibrate/capture", "{}");
+  ASSERT_EQ(cap2.status, 200);
+  auto cap2_j = nlohmann::json::parse(cap2.body);
+  const auto* cam2 = FindCameraJson(cap2_j, cam_key);
+  ASSERT_NE(cam2, nullptr);
+  const auto& samples = (*cam2)["calibration_session"]["samples"];
+  ASSERT_EQ(samples.size(), 2u);
+  const uint64_t id_to_delete = samples[0]["id"].get<uint64_t>();
+  const uint64_t id_remaining = samples[1]["id"].get<uint64_t>();
+
+  // Unknown sample ID returns 404
+  EXPECT_EQ(
+      DoHttp(port, "DELETE",
+             "/api/cameras/" + cam_key + "/calibrate/samples/999999")
+          .status,
+      404);
+  // Unknown camera returns 404
+  EXPECT_EQ(
+      DoHttp(port, "DELETE", "/api/cameras/no-such-cam/calibrate/samples/1")
+          .status,
+      404);
+
+  auto del_resp = DoHttp(port, "DELETE",
+                         "/api/cameras/" + cam_key + "/calibrate/samples/" +
+                             std::to_string(id_to_delete));
+  ASSERT_EQ(del_resp.status, 200);
+  auto del_j = nlohmann::json::parse(del_resp.body);
+  EXPECT_TRUE(del_j.value("ok", false));
+  ASSERT_EQ(del_j["calibration"]["samples"].size(), 1u);
+  EXPECT_EQ(del_j["calibration"]["samples"][0]["id"].get<uint64_t>(),
+            id_remaining);
+  EXPECT_EQ(del_j["calibration"]["sample_count"].get<uint32_t>(), 1u);
+
+  ASSERT_EQ(
+      DoHttp(port, "POST", "/api/cameras/" + cam_key + "/calibrate/cancel",
+             "{}")
+          .status,
+      200);
+
+  // 3. Export OpenCV & PhotonVision for calibrated resolution + 404 for uncalibrated
+  EXPECT_EQ(DoHttp(port, "GET",
+                   "/api/cameras/" + cam_key +
+                       "/calibrate/export?format=opencv&width=320&height=240")
+                .status,
+            404);
+
+  auto exp_cv = DoHttp(port, "GET",
+                       "/api/cameras/" + cam_key +
+                           "/calibrate/export?format=opencv");
+  ASSERT_EQ(exp_cv.status, 200);
+  auto cv_json = nlohmann::json::parse(exp_cv.body);
+  EXPECT_EQ(cv_json["image_width"].get<int>(), 1280);
+  EXPECT_EQ(cv_json["image_height"].get<int>(), 720);
+  ASSERT_TRUE(cv_json.contains("camera_matrix"));
+
+  auto exp_pv = DoHttp(port, "GET",
+                       "/api/cameras/" + cam_key +
+                           "/calibrate/export?format=photonvision");
+  ASSERT_EQ(exp_pv.status, 200);
+  auto pv_json = nlohmann::json::parse(exp_pv.body);
+  EXPECT_EQ(pv_json["resolution"]["width"].get<int>(), 1280);
+  EXPECT_EQ(pv_json["resolution"]["height"].get<int>(), 720);
+  ASSERT_TRUE(pv_json.contains("cameraIntrinsics"));
+
+  // 4. Import OpenCV (wrapped) for 640x480 & PhotonVision (raw) for 1280x720,
+  //    confirming active pipeline & disk persistence!
+  nlohmann::json custom_cv = cv_json;
+  custom_cv["image_width"] = 640;
+  custom_cv["image_height"] = 480;
+  custom_cv["camera_matrix"]["data"] = {
+      512.0, 0.0, 320.0, 0.0, 515.0, 240.0, 0.0, 0.0, 1.0};
+  const nlohmann::json wrapped_import = {
+      {"format", "opencv"},
+      {"data", custom_cv},
+  };
+  auto imp_cv = DoHttp(port, "POST",
+                       "/api/cameras/" + cam_key + "/calibrate/import",
+                       wrapped_import.dump());
+  ASSERT_EQ(imp_cv.status, 200);
+  auto imp_cv_j = nlohmann::json::parse(imp_cv.body);
+  EXPECT_TRUE(imp_cv_j.value("ok", false));
+  EXPECT_EQ(imp_cv_j.value("resolution", ""), "640x480");
+  EXPECT_DOUBLE_EQ(imp_cv_j["calibration_record"]["fx"].get<double>(), 512.0);
+  EXPECT_TRUE(std::filesystem::is_regular_file(cfg.config_path));
+
+  nlohmann::json custom_pv = pv_json;
+  custom_pv["cameraIntrinsics"]["data"] = {
+      812.5, 0.0, 641.0, 0.0, 813.5, 361.0, 0.0, 0.0, 1.0};
+  custom_pv["calRMSE"] = 0.14;
+  auto imp_pv = DoHttp(port, "POST",
+                       "/api/cameras/" + cam_key + "/calibrate/import",
+                       custom_pv.dump());
+  ASSERT_EQ(imp_pv.status, 200);
+  auto imp_pv_j = nlohmann::json::parse(imp_pv.body);
+  EXPECT_TRUE(imp_pv_j.value("ok", false));
+  EXPECT_EQ(imp_pv_j.value("resolution", ""), "1280x720");
+  EXPECT_DOUBLE_EQ(imp_pv_j["calibration_record"]["fx"].get<double>(), 812.5);
+
+  VisionConfig persisted_cfg;
+  std::string perr;
+  ASSERT_TRUE(LoadFromFile(cfg.config_path, &persisted_cfg, &perr)) << perr;
+  ASSERT_TRUE(persisted_cfg.cameras.count(cam_key) == 1);
+  ASSERT_TRUE(persisted_cfg.cameras[cam_key].calibrations.count("640x480") == 1);
+  ASSERT_TRUE(persisted_cfg.cameras[cam_key].calibrations.count("1280x720") == 1);
+  EXPECT_DOUBLE_EQ(
+      persisted_cfg.cameras[cam_key].calibrations["1280x720"].camera_model.fx,
+      812.5);
+
+  // 5. Host header & Match Lock enforcement on delete/import
+  EXPECT_EQ(DoHttp(port, "DELETE",
+                   "/api/cameras/" + cam_key + "/calibrate/samples/1", "",
+                   "Origin: http://evil.example\r\n")
+                .status,
+            403);
+  EXPECT_EQ(DoHttp(port, "POST",
+                   "/api/cameras/" + cam_key + "/calibrate/import",
+                   custom_pv.dump(), "Origin: http://evil.example\r\n")
+                .status,
+            403);
+
+  ASSERT_EQ(
+      DoHttp(port, "POST", "/api/config/match-lock", R"({"locked":true})")
+          .status,
+      200);
+  EXPECT_EQ(
+      DoHttp(port, "DELETE",
+             "/api/cameras/" + cam_key + "/calibrate/samples/1")
+          .status,
+      423);
+  EXPECT_EQ(DoHttp(port, "POST",
+                   "/api/cameras/" + cam_key + "/calibrate/import",
+                   custom_pv.dump())
+                .status,
+            423);
+  // Read-only export still succeeds under Match Lock
+  EXPECT_EQ(DoHttp(port, "GET",
+                   "/api/cameras/" + cam_key +
+                       "/calibrate/export?format=opencv")
+                .status,
+            200);
+
+  srv.Stop();
+  std::filesystem::remove_all(tmp_root);
+}
+
 }  // namespace
 }  // namespace vision::server
