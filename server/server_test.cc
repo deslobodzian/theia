@@ -2938,5 +2938,491 @@ TEST(VisionServerTest,
   std::filesystem::remove_all(tmp_root);
 }
 
+TEST(VisionServerTest, ReplayDirectoryRunsPipelineFusionNt4AndWsStreaming) {
+  const auto tmp_root =
+      std::filesystem::temp_directory_path() / "vision_server_replay_test";
+  std::filesystem::remove_all(tmp_root);
+  std::filesystem::create_directories(tmp_root);
+
+  // 1. Missing or empty replay_dir fails Start() cleanly without leaking threads.
+  {
+    ServerConfig bad_cfg;
+    bad_cfg.bind_address = "127.0.0.1";
+    bad_cfg.port = 0;
+    bad_cfg.replay_dir = tmp_root / "nonexistent_replay_dir";
+    bad_cfg.config_path = tmp_root / "bad_cfg.json";
+    bad_cfg.record_dir = tmp_root / "bad_rec";
+    bad_cfg.load_persisted_config = false;
+    bad_cfg.nt4_config.enabled = false;
+    VisionServer bad_srv(bad_cfg);
+    EXPECT_FALSE(bad_srv.Start());
+    EXPECT_FALSE(bad_srv.IsRunning());
+  }
+
+  // 2. Record a 2-camera, multi-frame FrameRecorder dataset with known tags,
+  //    intrinsics, and extrinsics on the demo-arena layout.
+  const auto replay_dir = tmp_root / "match_recording";
+  std::filesystem::create_directories(replay_dir);
+  const FieldLayout layout = MakeDefaultDemoFieldLayout(0.1651);
+  const auto cam_model = gpu_apriltags::CameraModel::make_pinhole(
+      520.0, 520.0, 320.0, 240.0, 640, 480);
+  const auto ext_fl =
+      CameraExtrinsics::FromXyzYprDeg(0.25, 0.18, 0.48, 0.0, -5.0, 3.0);
+  const auto ext_fr =
+      CameraExtrinsics::FromXyzYprDeg(0.25, -0.18, 0.48, 0.0, -5.0, -3.0);
+  const auto T_robot = MakeFieldRobotPose(2.2, 4.0, 0.04, 0.0);
+
+  {
+    FrameRecorder rec({.output_dir = replay_dir});
+    auto write_cam_frames = [&](const std::string& name, uint32_t cid,
+                                const CameraExtrinsics& ext) {
+      std::vector<uint8_t> gray;
+      const auto gt = RenderFieldTagsGray8(layout, cam_model, ext, T_robot, gray);
+      ASSERT_GE(gt.size(), 2u);
+      PipelineConfig pcfg;
+      pcfg.camera_id = cid;
+      pcfg.camera_name = name;
+      pcfg.camera_model = cam_model;
+      pcfg.extrinsics = ext;
+      pcfg.layout = layout;
+      for (int f_idx = 0; f_idx < 3; ++f_idx) {
+        const int64_t ts_ns = 10'000'000'000LL + f_idx * 40'000'000LL;
+        FrameMetadata meta;
+        meta.camera_id = cid;
+        meta.sequence_number = static_cast<uint64_t>(f_idx + 1);
+        meta.capture_time_ns = ts_ns;
+        meta.width = 640;
+        meta.height = 480;
+        meta.stride = 640;
+        meta.format = PixelFormat::kGray8;
+        FrameResult res;
+        res.camera_id = cid;
+        res.camera_name = name;
+        res.sequence_number = meta.sequence_number;
+        res.capture_time_ns = ts_ns;
+        res.width = 640;
+        res.height = 480;
+        res.success = true;
+        ASSERT_TRUE(rec.WriteNow(Frame::Borrowed(meta, gray.data(), gray.size()),
+                                 res, pcfg, "sampled"));
+      }
+    };
+    ASSERT_NO_FATAL_FAILURE(write_cam_frames("front-left", 0, ext_fl));
+    ASSERT_NO_FATAL_FAILURE(write_cam_frames("front-right", 1, ext_fr));
+    rec.Flush();
+  }
+
+  // 3. Mock NT4 server verifying clock-synced fused & per-camera publishing.
+  int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(lfd, 0);
+  int one = 1;
+  ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  ASSERT_EQ(::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+  socklen_t alen = sizeof(addr);
+  ASSERT_EQ(::getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &alen), 0);
+  const uint16_t nt_port = ntohs(addr.sin_port);
+  ASSERT_EQ(::listen(lfd, 2), 0);
+  {
+    const int fl = ::fcntl(lfd, F_GETFL, 0);
+    if (fl >= 0) ::fcntl(lfd, F_SETFL, fl | O_NONBLOCK);
+  }
+
+  std::atomic<bool> nt_stop{false};
+  std::atomic<int> fused_updates{0};
+  std::thread nt_thread;
+  struct NtGuard {
+    std::atomic<bool>& stop;
+    int& fd;
+    std::thread& th;
+    ~NtGuard() {
+      stop.store(true, std::memory_order_release);
+      if (fd >= 0) {
+        ::shutdown(fd, SHUT_RDWR);
+        ::close(fd);
+        fd = -1;
+      }
+      if (th.joinable()) th.join();
+    }
+  } nt_guard{nt_stop, lfd, nt_thread};
+
+  nt_thread = std::thread([&]() {
+    int cfd = -1;
+    while (!nt_stop.load(std::memory_order_acquire)) {
+      pollfd pfd{.fd = lfd, .events = POLLIN, .revents = 0};
+      if (::poll(&pfd, 1, 20) > 0) {
+        cfd = ::accept(lfd, nullptr, nullptr);
+        if (cfd >= 0) break;
+      }
+    }
+    if (cfd < 0) return;
+    const int fl = ::fcntl(cfd, F_GETFL, 0);
+    if (fl >= 0) ::fcntl(cfd, F_SETFL, fl & ~O_NONBLOCK);
+    timeval tv{.tv_sec = 0, .tv_usec = 15000};
+    ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    std::string req;
+    char hbuf[1024];
+    while (!nt_stop.load(std::memory_order_acquire) &&
+           req.find("\r\n\r\n") == std::string::npos) {
+      const ssize_t n = ::recv(cfd, hbuf, sizeof(hbuf), 0);
+      if (n > 0) req.append(hbuf, static_cast<size_t>(n));
+      else if (n == 0) { ::close(cfd); return; }
+    }
+    const auto kpos = req.find("Sec-WebSocket-Key: ");
+    const auto kend = req.find("\r\n", kpos);
+    const std::string key = req.substr(kpos + 19, kend - (kpos + 19));
+    const std::string resp =
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+        "Connection: Upgrade\r\nSec-WebSocket-Accept: " +
+        nt4::ComputeWebSocketAcceptKey(key) +
+        "\r\nSec-WebSocket-Protocol: v4.1.networktables.first.wpi.edu\r\n\r\n";
+    ::send(cfd, resp.data(), resp.size(), 0);
+
+    std::unordered_map<int32_t, std::string> pubuid_to_name;
+    std::vector<uint8_t> rx;
+    while (!nt_stop.load(std::memory_order_acquire)) {
+      uint8_t buf[4096];
+      const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+      if (n == 0) break;
+      if (n < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+        break;
+      }
+      rx.insert(rx.end(), buf, buf + n);
+      nt4::WsFrame wf;
+      while (nt4::TryDecodeWsFrame(rx, wf)) {
+        if (wf.opcode == nt4::WsOpcode::kText) {
+          auto j = nlohmann::json::parse(wf.payload.begin(), wf.payload.end());
+          for (const auto& m : j) {
+            if (m.value("method", "") == "publish") {
+              const auto& p = m["params"];
+              pubuid_to_name[p["pubuid"].get<int32_t>()] =
+                  p["name"].get<std::string>();
+            }
+          }
+        } else if (wf.opcode == nt4::WsOpcode::kBinary) {
+          std::vector<nt4::Nt4BinaryFrame> dfs;
+          if (!nt4::DecodeNt4DataFrames(wf.payload.data(), wf.payload.size(),
+                                        dfs)) {
+            continue;
+          }
+          for (const auto& df : dfs) {
+            if (df.topic_id == -1 && std::holds_alternative<int64_t>(df.value)) {
+              const int64_t tx_us = std::get<int64_t>(df.value);
+              const int64_t srv_us = steady_now_ns() / 1000LL;
+              auto rmp = nt4::EncodeNt4DataFrame(nt4::Nt4BinaryFrame{
+                  -1, srv_us, static_cast<int32_t>(nt4::Nt4TypeId::kInt),
+                  tx_us});
+              auto rws = nt4::EncodeWsFrame(nt4::WsOpcode::kBinary, rmp.data(),
+                                            rmp.size(), false);
+              ::send(cfd, rws.data(), rws.size(), 0);
+              continue;
+            }
+            auto it = pubuid_to_name.find(static_cast<int32_t>(df.topic_id));
+            if (it != pubuid_to_name.end() &&
+                it->second == "/vision/fused/has_target" &&
+                std::holds_alternative<bool>(df.value) &&
+                std::get<bool>(df.value)) {
+              fused_updates.fetch_add(1, std::memory_order_relaxed);
+            }
+          }
+        }
+      }
+    }
+    ::close(cfd);
+  });
+
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.replay_dir = replay_dir;
+  cfg.replay_fps = 25.0;
+  cfg.replay_loop = true;
+  cfg.field_layout_path = "demo-arena";
+  cfg.config_path = tmp_root / "replay_cfg.json";
+  cfg.record_dir = tmp_root / "out_rec";
+  cfg.load_persisted_config = false;
+  cfg.nt4_config.enabled = true;
+  cfg.nt4_config.server_host = "127.0.0.1";
+  cfg.nt4_config.server_port = nt_port;
+  cfg.nt4_config.reconnect_interval_ms = 50;
+  cfg.enumerate_devices_fn = []() -> std::vector<CaptureDevice> {
+    CaptureDevice d;
+    d.id = "unexpected-usb";
+    d.stable_key = "unexpected-usb";
+    d.name = "unexpected-usb";
+    return {d};
+  };
+
+  VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+  ASSERT_GT(port, 0u);
+
+  nlohmann::json st;
+  bool ready = false;
+  for (int i = 0; i < 160; ++i) {
+    auto r = DoHttp(port, "GET", "/api/state");
+    ASSERT_EQ(r.status, 200);
+    st = nlohmann::json::parse(r.body);
+    if (st["cameras"].size() == 2u &&
+        st["cameras"][0]["frames_processed"].get<uint64_t>() >= 1u &&
+        st["cameras"][1]["frames_processed"].get<uint64_t>() >= 1u &&
+        st["fusion"]["valid"].get<bool>() &&
+        st["fusion"]["contributing_cameras"].size() == 2u &&
+        fused_updates.load(std::memory_order_relaxed) >= 1) {
+      ready = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  }
+  ASSERT_TRUE(ready) << "state=" << st.dump(2);
+
+  EXPECT_TRUE(st["replay_mode"].get<bool>());
+  EXPECT_FALSE(st["demo_mode"].get<bool>());
+  EXPECT_EQ(st["cameras"].size(), 2u);
+  EXPECT_TRUE(st["cameras"][0]["calibrated_for_resolution"].get<bool>());
+  EXPECT_TRUE(st["cameras"][1]["calibrated_for_resolution"].get<bool>());
+  EXPECT_NEAR(st["fusion"]["pose_2d"]["x_m"].get<double>(), 2.2, 0.20);
+  EXPECT_NEAR(st["fusion"]["pose_2d"]["y_m"].get<double>(), 4.0, 0.20);
+  // FrameRecorder auto-recording stays disabled during replay.
+  EXPECT_EQ(st["recording"]["frames_written"].get<uint64_t>(), 0u);
+
+  // Hotplug rescan and fault simulation must not add live devices or enable sim faults.
+  auto rescan_r = DoHttp(port, "POST", "/api/cameras/rescan", "{}");
+  ASSERT_EQ(rescan_r.status, 200);
+  EXPECT_EQ(nlohmann::json::parse(rescan_r.body)["cameras"].size(), 2u);
+  EXPECT_EQ(DoHttp(port, "POST", "/api/sim/fault", R"({"scenario":"unplug"})").status,
+            403);
+
+  // WebSocket VIS2 binary streaming delivers real JPEG frames from replay.
+  {
+    const int ws_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(ws_fd, 0);
+    sockaddr_in waddr{};
+    waddr.sin_family = AF_INET;
+    waddr.sin_port = htons(port);
+    waddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ASSERT_EQ(::connect(ws_fd, reinterpret_cast<sockaddr*>(&waddr), sizeof(waddr)),
+              0);
+    const std::string ws_req =
+        "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
+        "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+    ::send(ws_fd, ws_req.data(), ws_req.size(), 0);
+    timeval tv{.tv_sec = 2, .tv_usec = 0};
+    ::setsockopt(ws_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    std::vector<uint8_t> raw;
+    uint8_t tmp[65536];
+    size_t hdr_end = std::string::npos;
+    while (hdr_end == std::string::npos) {
+      const ssize_t n = ::recv(ws_fd, tmp, sizeof(tmp), 0);
+      ASSERT_GT(n, 0);
+      raw.insert(raw.end(), tmp, tmp + n);
+      hdr_end = std::string(raw.begin(), raw.end()).find("\r\n\r\n");
+    }
+    raw.erase(raw.begin(), raw.begin() + static_cast<std::ptrdiff_t>(hdr_end + 4));
+
+    bool got_vis2_jpeg = false;
+    for (int tries = 0; tries < 60 && !got_vis2_jpeg; ++tries) {
+      nt4::WsFrame wf;
+      while (nt4::TryDecodeWsFrame(raw, wf)) {
+        if (wf.opcode == nt4::WsOpcode::kBinary &&
+            wf.payload.size() >= kVis2HeaderBytes) {
+          uint32_t magic = 0, flags = 0, jlen = 0, plen = 0;
+          std::memcpy(&magic, wf.payload.data() + 0, 4);
+          std::memcpy(&flags, wf.payload.data() + 4, 4);
+          std::memcpy(&jlen, wf.payload.data() + 16, 4);
+          std::memcpy(&plen, wf.payload.data() + 20, 4);
+          if (magic == kVis2Magic && (flags & kVis2FlagJpeg) != 0 && plen > 100) {
+            EXPECT_EQ(wf.payload[kVis2HeaderBytes + jlen], 0xFFu);
+            EXPECT_EQ(wf.payload[kVis2HeaderBytes + jlen + 1], 0xD8u);
+            got_vis2_jpeg = true;
+            break;
+          }
+        }
+      }
+      if (got_vis2_jpeg) break;
+      const ssize_t n = ::recv(ws_fd, tmp, sizeof(tmp), 0);
+      if (n <= 0) break;
+      raw.insert(raw.end(), tmp, tmp + n);
+    }
+    EXPECT_TRUE(got_vis2_jpeg);
+    ::close(ws_fd);
+  }
+
+  srv.Stop();
+  std::filesystem::remove_all(tmp_root);
+}
+
+TEST(VisionServerTest, SwapPipelineStagesViaHttpConfigEmitsColorAndMlObjectsAndPersists) {
+  const auto tmp_root =
+      std::filesystem::temp_directory_path() / "vision_server_stages_swap_test";
+  std::filesystem::remove_all(tmp_root);
+  std::filesystem::create_directories(tmp_root);
+
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = true;
+  cfg.demo_camera_count = 1;
+  cfg.demo_objects_enabled = false;
+  cfg.fps = 30.0;
+  cfg.config_path = tmp_root / "cfg.json";
+  cfg.record_dir = tmp_root / "rec";
+  cfg.load_persisted_config = false;
+  cfg.nt4_config.enabled = false;
+
+  {
+    VisionServer srv(cfg);
+    ASSERT_TRUE(srv.Start());
+    const uint16_t port = srv.bound_port();
+    ASSERT_GT(port, 0u);
+
+    nlohmann::json st;
+    for (int i = 0; i < 80; ++i) {
+      auto r = DoHttp(port, "GET", "/api/state");
+      ASSERT_EQ(r.status, 200);
+      st = nlohmann::json::parse(r.body);
+      if (!st["cameras"].empty() &&
+          st["cameras"][0]["frames_processed"].get<uint64_t>() >= 1u) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    ASSERT_EQ(st["cameras"].size(), 1u);
+    EXPECT_FALSE(st["replay_mode"].get<bool>());
+    const std::string key0 = st["cameras"][0]["stable_key"].get<std::string>();
+    ASSERT_EQ(st["cameras"][0]["pipeline_stages"].size(), 1u);
+    EXPECT_EQ(st["cameras"][0]["pipeline_stages"][0]["kind"], "apriltag");
+    EXPECT_TRUE(st["cameras"][0]["latest_result"]["objects"].empty());
+
+    // Invalid pipeline_stages payloads must fail closed with HTTP 400.
+    EXPECT_EQ(DoHttp(port, "POST", "/api/cameras/" + key0 + "/config",
+                     R"({"pipeline_stages":"not-an-array"})")
+                  .status,
+              400);
+    EXPECT_EQ(DoHttp(port, "POST", "/api/cameras/" + key0 + "/config",
+                     R"({"pipeline_stages":[{"id":"bad","kind":"unknown_kind"}]})")
+                  .status,
+              400);
+    EXPECT_EQ(
+        DoHttp(port, "POST", "/api/cameras/" + key0 + "/config",
+               R"({"pipeline_stages":[{"id":"ml","kind":"ml_object","config":{"runtime":"missing_rt"}}]})")
+            .status,
+        400);
+
+    const uint64_t seq_before =
+        st["cameras"][0]["latest_result"]["sequence"].get<uint64_t>();
+
+    // Swap in color (luma) + ml_object (stub) + apriltag stages on running server.
+    const nlohmann::json swap_patch = {
+        {"pipeline_stages",
+         {
+             {{"id", "apriltag"}, {"kind", "apriltag"}, {"enabled", true}},
+             {{"id", "bright_blobs"},
+              {"kind", "color"},
+              {"enabled", true},
+              {"config",
+               {{"label", "bright_blob"},
+                {"color_space", "luma"},
+                {"luma_min", 200},
+                {"luma_max", 255},
+                {"min_area_px", 16},
+                {"decimate", 2},
+                {"max_detections", 4}}}},
+             {{"id", "ml_stub"},
+              {"kind", "ml_object"},
+              {"enabled", true},
+              {"config",
+               {{"runtime", "stub"},
+                {"confidence_threshold", 0.5},
+                {"options",
+                 {{"detections",
+                   nlohmann::json::array({{
+                       {"class_id", 7},
+                       {"label", "coral_stub"},
+                       {"confidence", 0.93},
+                       {"bbox_norm", {0.25, 0.4, 0.15, 0.2}},
+                   }})}}}}}},
+         }},
+    };
+    auto swap_resp = DoHttp(port, "POST", "/api/cameras/" + key0 + "/config",
+                            swap_patch.dump());
+    ASSERT_EQ(swap_resp.status, 200) << swap_resp.body;
+    auto swap_st = nlohmann::json::parse(swap_resp.body);
+    ASSERT_EQ(swap_st["cameras"][0]["pipeline_stages"].size(), 3u);
+    EXPECT_EQ(swap_st["cameras"][0]["pipeline_stages"][1]["kind"], "color");
+    EXPECT_EQ(swap_st["cameras"][0]["pipeline_stages"][2]["kind"], "ml_object");
+
+    nlohmann::json after;
+    bool saw_objects = false;
+    for (int i = 0; i < 80; ++i) {
+      auto r = DoHttp(port, "GET", "/api/state");
+      ASSERT_EQ(r.status, 200);
+      after = nlohmann::json::parse(r.body);
+      const auto& res = after["cameras"][0]["latest_result"];
+      if (!res.is_null() && res["sequence"].get<uint64_t>() > seq_before &&
+          res["objects"].size() >= 2u) {
+        bool has_blob = false;
+        bool has_ml = false;
+        for (const auto& obj : res["objects"]) {
+          if (obj["label"] == "bright_blob" &&
+              obj["kind"].get<uint32_t>() ==
+                  static_cast<uint32_t>(DetectionKind::kColorBlob)) {
+            has_blob = true;
+          }
+          if (obj["label"] == "coral_stub" &&
+              obj["kind"].get<uint32_t>() ==
+                  static_cast<uint32_t>(DetectionKind::kObject2D)) {
+            has_ml = true;
+          }
+        }
+        if (has_blob && has_ml) {
+          saw_objects = true;
+          break;
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    ASSERT_TRUE(saw_objects) << after["cameras"][0]["latest_result"].dump(2);
+    EXPECT_TRUE(after["cameras"][0]["latest_result"]["pose"]["valid"].get<bool>());
+
+    // Save config and verify pipeline_stages persist across restart.
+    ASSERT_EQ(DoHttp(port, "POST", "/api/config/save", "{}").status, 200);
+    srv.Stop();
+  }
+
+  {
+    ServerConfig cfg2 = cfg;
+    cfg2.load_persisted_config = true;
+    VisionServer srv2(cfg2);
+    ASSERT_TRUE(srv2.Start());
+    const uint16_t port2 = srv2.bound_port();
+    nlohmann::json st2;
+    bool saw_after_restart = false;
+    for (int i = 0; i < 80; ++i) {
+      auto r = DoHttp(port2, "GET", "/api/state");
+      ASSERT_EQ(r.status, 200);
+      st2 = nlohmann::json::parse(r.body);
+      const auto& res = st2["cameras"][0]["latest_result"];
+      if (!res.is_null() && res["objects"].size() >= 2u) {
+        saw_after_restart = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    ASSERT_TRUE(saw_after_restart);
+    EXPECT_EQ(st2["cameras"][0]["pipeline_stages"].size(), 3u);
+    srv2.Stop();
+  }
+
+  std::filesystem::remove_all(tmp_root);
+}
+
 }  // namespace
 }  // namespace vision::server

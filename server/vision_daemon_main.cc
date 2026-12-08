@@ -20,6 +20,9 @@ void PrintUsage() {
       "  --demo-cameras <N>  Number of synthetic demo cameras 1..4 (default 3)\n"
       "  --live              Enumerate and open all native OS cameras\n"
       "  --camera <device>   Open single native OS camera (AVFoundation ID or /dev/videoX)\n"
+      "  --replay <dir>      Replay recorded FrameRecorder / BMP directory\n"
+      "  --replay-fps <N>    Override replay FPS (default: recorded timestamps)\n"
+      "  --replay-loop       Loop match-recording playback continuously\n"
       "  --config <file>     Persistent JSON config path\n"
       "  --no-load-config    Do not load persisted config on startup\n"
       "  --layout <file>     WPILib AprilTag field JSON or preset\n"
@@ -128,6 +131,24 @@ int main(int argc, char** argv) {
       cfg.demo_mode = false;
     } else if (arg == "--demo") {
       cfg.demo_mode = true;
+    } else if (arg == "--replay") {
+      std::string v;
+      if (!next("--replay", v)) {
+        PrintUsage();
+        return 1;
+      }
+      cfg.replay_dir = v;
+      cfg.demo_mode = false;
+    } else if (arg == "--replay-fps") {
+      std::string v;
+      if (!next("--replay-fps", v) ||
+          !ParseDoubleStrict(v, 0.0, 1000.0, cfg.replay_fps,
+                             "--replay-fps")) {
+        PrintUsage();
+        return 1;
+      }
+    } else if (arg == "--replay-loop") {
+      cfg.replay_loop = true;
     } else if (arg == "--demo-cameras") {
       std::string v;
       if (!next("--demo-cameras", v) ||
@@ -234,6 +255,9 @@ int main(int argc, char** argv) {
     cfg.field_layout_path =
         vision::server::ResolveInputPath(cfg.field_layout_path).string();
   }
+  if (!cfg.replay_dir.empty()) {
+    cfg.replay_dir = vision::server::ResolveInputPath(cfg.replay_dir);
+  }
   if (!cfg.config_path.empty()) {
     cfg.config_path = vision::server::ResolveOutputPath(cfg.config_path);
   }
@@ -252,9 +276,12 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "Failed to start vision server on port %u\n", cfg.port);
     return 1;
   }
+  const char* mode_str = !cfg.replay_dir.empty()
+                             ? "replay"
+                             : (cfg.demo_mode ? "synthetic-demo" : "live-camera");
   std::printf(
       "Vision server listening at http://localhost:%u (mode=%s, gpu=%s, web_dir=%s, config=%s)\n",
-      srv.bound_port(), cfg.demo_mode ? "synthetic-demo" : "live-camera",
+      srv.bound_port(), mode_str,
       vision::VisionPipeline::IsGpuBackendAvailable() ? "metal" : "cpu",
       srv.web_dir().string().c_str(), srv.config_path().string().c_str());
   std::fflush(stdout);

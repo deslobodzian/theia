@@ -1058,6 +1058,9 @@ VisionServer::VisionServer(ServerConfig config)
                                            std::memory_order_relaxed);
   worker_deps_->clock_fn = config_.clock_fn;
   config_.web_dir = ResolveInputPath(config_.web_dir, "index.html");
+  if (!config_.replay_dir.empty()) {
+    config_.replay_dir = ResolveInputPath(config_.replay_dir);
+  }
   config_.record_dir = config_.record_dir.empty()
                            ? DefaultRecordDir()
                            : ResolveOutputPath(config_.record_dir);
@@ -1115,9 +1118,125 @@ bool VisionServer::LoadPresetFieldLayout(const std::string& preset,
   return false;
 }
 
+std::shared_ptr<vision::CameraRunner> VisionServer::CreateCameraRunnerForSlot(
+    const std::shared_ptr<CameraSlot>& slot,
+    PipelineConfig pcfg,
+    std::unique_ptr<CameraSource> initial_source,
+    bool enabled) {
+  const bool replay_mode = !config_.replay_dir.empty();
+  CameraRunner::Config rcfg;
+  rcfg.pipeline_config = std::move(pcfg);
+  rcfg.initial_source = std::move(initial_source);
+  rcfg.clock_fn = config_.clock_fn;
+  rcfg.recorder = replay_mode ? nullptr : recorder_;
+  rcfg.auto_record =
+      !replay_mode && worker_deps_ &&
+      worker_deps_->auto_record.load(std::memory_order_relaxed);
+  rcfg.enabled = enabled;
+  rcfg.manage_source_reconnect = false;
+  rcfg.stop_timeout_ms =
+      std::clamp(config_.camera_stop_timeout_ms, 20, 60000);
+  rcfg.imu_lookup = [deps = worker_deps_](int64_t effective_capture_ns)
+      -> std::optional<gpu_apriltags::ImuPrior> {
+    std::shared_ptr<nt4::NetworkTablesAdapter> nt4;
+    {
+      std::lock_guard dlk(deps->mu);
+      if (deps->alive) nt4 = deps->nt4;
+    }
+    return nt4 ? nt4->ImuPriorAt(effective_capture_ns) : std::nullopt;
+  };
+
+  auto runner = std::make_shared<vision::CameraRunner>(std::move(rcfg));
+  std::weak_ptr<CameraSlot> weak_slot = slot;
+  runner->SetOnDimensionChange([weak_slot](uint32_t w, uint32_t h) {
+    if (auto cam = weak_slot.lock()) {
+      SyncCameraCalibrationState(cam.get(), w, h);
+    }
+  });
+  runner->SetOnFrameUpdate(
+      [weak_slot, deps = worker_deps_](const CameraRunnerUpdate& update) {
+        auto cam = weak_slot.lock();
+        if (!cam) return;
+
+        std::optional<Pose2d> truth;
+        if (cam->runner) {
+          cam->runner->WithSource([&](CameraSource* src) {
+            if (auto* syn = dynamic_cast<SyntheticCameraSource*>(src)) {
+              truth = syn->LatestGroundTruthPose();
+            }
+          });
+        }
+
+        FrameResult res = update.result;
+        CameraTelemetry tel;
+        bool ext_ok = true;
+        {
+          std::lock_guard lk(cam->mu);
+          res.camera_name = cam->config.name;
+          res.calibrated_for_resolution = cam->calibrated_for_resolution;
+          if (!cam->calibrated_for_resolution) {
+            res.pose.valid = false;
+            res.pose_trust = "uncalibrated";
+          }
+          ext_ok = cam->extrinsics_valid && cam->config.extrinsics_valid;
+          if (!ext_ok) {
+            res.pose.valid = false;
+            res.pose_trust = "invalid";
+            res.error_message = "invalid_extrinsics";
+          }
+
+          if (cam->calibration_session.IsActive()) {
+            cam->calibration_session.UpdateLivePreview(res.tags);
+          }
+
+          uint32_t valid_tags = 0;
+          for (const auto& t : res.tags) {
+            if (t.valid) ++valid_tags;
+          }
+
+          const bool src_healthy =
+              (update.fault == CameraFault::kNone) && update.source_connected;
+          tel.camera_id = cam->camera_id;
+          tel.camera_name = cam->config.name;
+          tel.healthy = res.success && src_healthy && ext_ok;
+          tel.frames_captured = update.frames_captured;
+          tel.frames_processed = update.frames_processed;
+          tel.frames_dropped = update.dropped_frames;
+          tel.fps = update.actual_fps > 0.0 ? update.actual_fps
+                                            : update.negotiated_fps;
+          tel.latency_ms = res.process_time_us / 1000.0;
+          tel.visible_tag_count = valid_tags;
+          tel.controls_applied = update.controls_applied;
+
+          cam->latest_result = res;
+          if (cam->recent_results.size() >= 16) {
+            cam->recent_results.pop_front();
+          }
+          cam->recent_results.push_back(res);
+          cam->latest_telemetry = tel;
+          cam->latest_truth = truth;
+          if (update.frame && update.frame->holds_image()) {
+            cam->latest_frame = update.frame;
+          }
+        }
+
+        std::shared_ptr<nt4::NetworkTablesAdapter> pub_nt4;
+        if (deps) {
+          std::lock_guard dlk(deps->mu);
+          if (deps->alive) pub_nt4 = deps->nt4;
+        }
+        if (pub_nt4) {
+          pub_nt4->PublishFrame(res, tel);
+        }
+      });
+  return runner;
+}
+
 void VisionServer::AttachLiveSource(const std::shared_ptr<CameraSlot>& slot,
                                     const CaptureDevice& dev) {
-  if (stopping_.load(std::memory_order_acquire)) return;
+  if (stopping_.load(std::memory_order_acquire) || !slot || !slot->runner) {
+    return;
+  }
   CameraSourceConfig scfg;
   bool should_start = true;
   {
@@ -1143,45 +1262,18 @@ void VisionServer::AttachLiveSource(const std::shared_ptr<CameraSlot>& slot,
     if (new_src) new_src->Stop();
     return;
   }
-  {
-    std::lock_guard slk(slot->source_mu);
-    if (stopping_.load(std::memory_order_acquire)) {
-      if (new_src) new_src->Stop();
-      return;
-    }
-    if (slot->source) {
-      slot->source->Stop();
-    }
-    slot->source = std::move(new_src);
-    slot->synthetic_source = nullptr;
-    if (slot->source) {
-      slot->mailbox.Reserve(static_cast<size_t>(scfg.width) * scfg.height);
-      std::weak_ptr<CameraSlot> weak_slot = slot;
-      slot->source->SetFrameCallback(
-          [weak_slot, clock_fn = config_.clock_fn](const Frame& f) {
-            if (auto s = weak_slot.lock()) {
-              {
-                std::lock_guard lk(s->mu);
-                ++s->frames_captured;
-                s->last_frame_rx_ns = clock_fn ? clock_fn() : steady_now_ns();
-              }
-              s->mailbox.Publish(f);
-            }
-          });
-      if (should_start && !stopping_.load(std::memory_order_acquire)) {
-        slot->source->Start();
-      }
-    }
+
+  slot->runner->SetEnabled(should_start);
+  slot->runner->AttachSource(std::move(new_src),
+                             /*start_if_enabled=*/should_start);
+  if (!slot->runner->IsRunning() && !stopping_.load(std::memory_order_acquire)) {
+    slot->runner->Start();
   }
 
   {
     std::lock_guard lk(slot->mu);
     slot->persisted_offline = false;
-    slot->started_ns = NowNs();
-    slot->last_reopen_ns = slot->started_ns;
-    slot->last_fps_window_ns = slot->started_ns;
-    slot->last_fps_frames = slot->frames_processed;
-    slot->fps_window_valid = false;
+    slot->last_reopen_ns = NowNs();
   }
   SyncCameraCalibrationState(slot.get());
 }
@@ -1259,6 +1351,9 @@ bool VisionServer::Start() {
     }
   }
 
+  const bool replay_mode = !config_.replay_dir.empty();
+  const bool effective_demo_mode = config_.demo_mode && !replay_mode;
+
   // 2. Load field layout (never fall back when an explicit layout fails to load)
   std::string err;
   std::string layout_source = config_.field_layout_path;
@@ -1295,12 +1390,12 @@ bool VisionServer::Start() {
       if (LoadPresetFieldLayout("2026-rebuilt-welded", &layout_, &layout_path_,
                                 &default_err)) {
         layout_loaded = true;
-      } else if (config_.demo_mode) {
+      } else if (effective_demo_mode) {
         layout_ = MakeDefaultDemoFieldLayout(0.1651);
         layout_path_ = "demo-arena";
         layout_loaded = true;
       } else {
-        // In --live mode, never fall back to MakeDefaultDemoFieldLayout:
+        // In --live / --replay mode, never fall back to MakeDefaultDemoFieldLayout:
         // leave layout empty so pose solving suppresses with has_target=false.
         layout_ = FieldLayout{};
         layout_path_.clear();
@@ -1308,14 +1403,14 @@ bool VisionServer::Start() {
         if (layout_load_error_.empty()) {
           layout_load_error_ =
               default_err.empty()
-                  ? "No valid field layout loaded in live mode; pose solving disabled"
+                  ? "No valid field layout loaded; pose solving disabled"
                   : default_err;
         }
       }
     }
   } catch (const std::exception& e) {
     std::fprintf(stderr, "ERROR: Exception loading field layout: %s\n", e.what());
-    if (layout_source.empty() && config_.demo_mode) {
+    if (layout_source.empty() && effective_demo_mode) {
       layout_ = MakeDefaultDemoFieldLayout(0.1651);
       layout_path_ = "demo-arena";
     } else {
@@ -1354,7 +1449,7 @@ bool VisionServer::Start() {
       nt_cfg.server_port = config_.nt4_config.server_port;
     }
   }
-  nt_cfg.demo_mode = config_.demo_mode;
+  nt_cfg.demo_mode = effective_demo_mode;
   nt_cfg.clock_fn = config_.clock_fn;
   {
     std::lock_guard lock(config_mu_);
@@ -1365,7 +1460,8 @@ bool VisionServer::Start() {
     std::lock_guard dlk(worker_deps_->mu);
     worker_deps_->alive = true;
     worker_deps_->nt4 = nt4_adapter_;
-    worker_deps_->recorder = recorder_;
+    worker_deps_->recorder = replay_mode ? nullptr : recorder_;
+    worker_deps_->auto_record.store(false, std::memory_order_relaxed);
     worker_deps_->clock_fn = config_.clock_fn;
   }
   if (nt_cfg.enabled) {
@@ -1387,7 +1483,166 @@ bool VisionServer::Start() {
     cameras_.push_back(std::move(slot));
   };
 
-  if (config_.demo_mode || config_.camera_device == "synthetic") {
+  if (replay_mode) {
+    std::string discover_err;
+    const auto discovered =
+        vision::DiscoverRecordedCameras(config_.replay_dir, &discover_err);
+    if (discovered.empty()) {
+      std::fprintf(stderr,
+                   "ERROR: Failed to discover recorded cameras in '%s': %s\n",
+                   config_.replay_dir.string().c_str(),
+                   discover_err.empty() ? "no playable frames"
+                                        : discover_err.c_str());
+      Stop();
+      return false;
+    }
+
+    for (size_t i = 0; i < discovered.size(); ++i) {
+      const auto& info = discovered[i];
+      auto slot = std::make_shared<CameraSlot>();
+      slot->camera_id = next_camera_id_.fetch_add(1, std::memory_order_relaxed);
+
+      std::string raw_name = !info.camera_name.empty()
+                                 ? info.camera_name
+                                 : ("camera-" + std::to_string(slot->camera_id + 1));
+      std::string clean_key = raw_name;
+      std::replace(clean_key.begin(), clean_key.end(), '/', '_');
+      std::replace(clean_key.begin(), clean_key.end(), '\\', '_');
+      std::string candidate_key = "replay-" + clean_key;
+      {
+        std::lock_guard lock(config_mu_);
+        if (camera_by_key_.find(candidate_key) != camera_by_key_.end()) {
+          candidate_key += "-" + std::to_string(
+              info.camera_id.value_or(static_cast<int64_t>(slot->camera_id)));
+        }
+      }
+      slot->stable_key = std::move(candidate_key);
+      slot->last_reopen_ns = start_time_ns_;
+
+      const uint32_t w = info.width > 0 ? info.width : config_.width;
+      const uint32_t h = info.height > 0 ? info.height : config_.height;
+      const double fps =
+          config_.replay_fps > 0.0
+              ? config_.replay_fps
+              : (info.estimated_fps > 0.0 ? info.estimated_fps : config_.fps);
+
+      CameraConfigEntry ccfg;
+      ccfg.stable_key = slot->stable_key;
+      ccfg.name = raw_name;
+      ccfg.usb_port = "replay";
+      ccfg.enabled = true;
+      ccfg.requested_mode = CameraMode{w, h, fps, PixelFormat::kGray8};
+      ccfg.detector.backend = "auto";
+      ccfg.stream = StreamSettings{
+          .max_fps = 15.0, .scale = 0.5, .quality = 72, .enabled = true};
+      if (info.extrinsics.has_value()) {
+        ccfg.extrinsics = *info.extrinsics;
+        ccfg.extrinsics_valid = true;
+      } else {
+        ccfg.extrinsics =
+            CameraExtrinsics::FromXyzYprDeg(0.25, 0.0, 0.48, 0.0, -5.0, 0.0);
+      }
+      if (info.camera_model.has_value()) {
+        CalibrationRecord cal_rec;
+        cal_rec.camera_model = *info.camera_model;
+        if (cal_rec.camera_model.width <= 0) {
+          cal_rec.camera_model.width = static_cast<int>(w);
+        }
+        if (cal_rec.camera_model.height <= 0) {
+          cal_rec.camera_model.height = static_cast<int>(h);
+        }
+        cal_rec.reproj_error_px = 0.0;
+        cal_rec.quality_label = "Good";
+        cal_rec.timestamp_iso = CurrentUtcIso8601();
+        const auto res_key = CameraConfigEntry::ResolutionKey(
+            static_cast<uint32_t>(cal_rec.camera_model.width),
+            static_cast<uint32_t>(cal_rec.camera_model.height));
+        ccfg.calibrations[res_key] = std::move(cal_rec);
+      }
+
+      if (persisted) {
+        const CameraConfigEntry* saved = nullptr;
+        if (auto pit = persisted->cameras.find(slot->stable_key);
+            pit != persisted->cameras.end()) {
+          saved = &pit->second;
+        } else if (!info.camera_name.empty()) {
+          const CameraConfigEntry* matched = nullptr;
+          size_t match_count = 0;
+          for (const auto& [k, pe] : persisted->cameras) {
+            if (pe.name == info.camera_name) {
+              matched = &pe;
+              ++match_count;
+            }
+          }
+          if (match_count == 1) saved = matched;
+        }
+        if (saved) {
+          const auto recorded_cals = ccfg.calibrations;
+          ccfg = *saved;
+          ccfg.stable_key = slot->stable_key;
+          ccfg.usb_port = "replay";
+          ccfg.requested_mode.width = w;
+          ccfg.requested_mode.height = h;
+          if (config_.replay_fps > 0.0) {
+            ccfg.requested_mode.fps = config_.replay_fps;
+          }
+          const auto res_key = CameraConfigEntry::ResolutionKey(w, h);
+          if (ccfg.calibrations.find(res_key) == ccfg.calibrations.end()) {
+            if (auto rit = recorded_cals.find(res_key);
+                rit != recorded_cals.end()) {
+              ccfg.calibrations[res_key] = rit->second;
+            }
+          }
+        }
+      }
+
+      slot->config = ccfg;
+      slot->extrinsics_valid = ccfg.extrinsics_valid;
+      const auto* active_cal = ccfg.FindCalibration(w, h);
+      slot->calibrated_for_resolution = (active_cal != nullptr);
+
+      PipelineConfig pcfg;
+      pcfg.camera_id = slot->camera_id;
+      pcfg.camera_name = ccfg.name;
+      pcfg.detector = ccfg.detector;
+      pcfg.pipeline_stages = ccfg.pipeline_stages;
+      pcfg.camera_model =
+          active_cal ? active_cal->camera_model : DefaultCameraModelForSize(w, h);
+      pcfg.extrinsics = ccfg.extrinsics;
+      pcfg.extrinsics_valid = ccfg.extrinsics_valid;
+      pcfg.layout = layout_;
+      pcfg.calibrated = slot->calibrated_for_resolution;
+      pcfg.latency_offset_ms = ccfg.latency_offset_ms;
+
+      CameraSourceConfig scfg;
+      scfg.camera_id = slot->camera_id;
+      scfg.name = ccfg.name;
+      scfg.device_path = config_.replay_dir.string();
+      scfg.stable_key = slot->stable_key;
+      scfg.usb_port = ccfg.usb_port;
+      scfg.width = info.width;
+      scfg.height = info.height;
+      scfg.fps = ccfg.requested_mode.fps;
+      scfg.format = PixelFormat::kGray8;
+      scfg.controls = ccfg.controls;
+
+      RecordedCameraSource::Options ropts;
+      ropts.pacing = RecordedCameraSource::Pacing::kRealtime;
+      if (config_.clock_fn) {
+        ropts.host_clock = config_.clock_fn;
+      }
+      ropts.recording_camera_name = info.camera_name;
+      ropts.loop = config_.replay_loop;
+      ropts.replay_fps = config_.replay_fps;
+      auto rec_src =
+          std::make_unique<RecordedCameraSource>(scfg, std::move(ropts));
+
+      slot->runner = CreateCameraRunnerForSlot(
+          slot, std::move(pcfg), std::move(rec_src), ccfg.enabled);
+      SyncCameraCalibrationState(slot.get());
+      add_camera_slot(std::move(slot));
+    }
+  } else if (effective_demo_mode || config_.camera_device == "synthetic") {
     const int cam_count = std::clamp(config_.demo_camera_count, 1, 4);
     auto rig_opts = MakeDemoRigOptions(layout_, config_.width, config_.height,
                                        config_.fps, cam_count, demo_epoch_ns);
@@ -1399,7 +1654,7 @@ bool VisionServer::Start() {
       slot->stable_key = sopts.source.stable_key.empty()
                              ? ("usb-macmini-port" + std::to_string(i + 1))
                              : sopts.source.stable_key;
-      slot->started_ns = start_time_ns_;
+      slot->last_reopen_ns = start_time_ns_;
 
       CameraConfigEntry ccfg;
       ccfg.stable_key = slot->stable_key;
@@ -1461,6 +1716,7 @@ bool VisionServer::Start() {
       pcfg.camera_id = slot->camera_id;
       pcfg.camera_name = ccfg.name;
       pcfg.detector = ccfg.detector;
+      pcfg.pipeline_stages = ccfg.pipeline_stages;
       pcfg.camera_model =
           active_cal ? active_cal->camera_model
                      : DefaultCameraModelForSize(ccfg.requested_mode.width,
@@ -1470,10 +1726,13 @@ bool VisionServer::Start() {
       pcfg.layout = layout_;
       pcfg.calibrated = slot->calibrated_for_resolution;
       pcfg.latency_offset_ms = ccfg.latency_offset_ms;
-      slot->pipeline = std::make_unique<VisionPipeline>(pcfg);
 
-      if (i == 0) {
-        slot->pipeline->AddCustomDetector(
+      auto syn = std::make_unique<SyntheticCameraSource>(sopts);
+      slot->runner = CreateCameraRunnerForSlot(
+          slot, std::move(pcfg), std::move(syn), slot->config.enabled);
+
+      if (i == 0 && slot->runner && slot->runner->pipeline()) {
+        slot->runner->pipeline()->AddCustomDetector(
             "demo_game_piece",
             [deps = worker_deps_](const Frame& f, const uint8_t*) {
               std::vector<GenericDetection> out;
@@ -1498,27 +1757,6 @@ bool VisionServer::Start() {
             });
       }
 
-      slot->mailbox.Reserve(static_cast<size_t>(ccfg.requested_mode.width) *
-                            ccfg.requested_mode.height);
-      auto syn = std::make_unique<SyntheticCameraSource>(sopts);
-      slot->synthetic_source = syn.get();
-      slot->source = std::move(syn);
-
-      std::weak_ptr<CameraSlot> weak_slot = slot;
-      slot->source->SetFrameCallback(
-          [weak_slot, clock_fn = config_.clock_fn](const Frame& f) {
-            if (auto s = weak_slot.lock()) {
-              {
-                std::lock_guard lk(s->mu);
-                ++s->frames_captured;
-                s->last_frame_rx_ns = clock_fn ? clock_fn() : steady_now_ns();
-              }
-              s->mailbox.Publish(f);
-            }
-          });
-      if (slot->config.enabled) {
-        slot->source->Start();
-      }
       SyncCameraCalibrationState(slot.get());
       add_camera_slot(std::move(slot));
     }
@@ -1540,7 +1778,7 @@ bool VisionServer::Start() {
       auto slot = std::make_shared<CameraSlot>();
       slot->camera_id = next_camera_id_.fetch_add(1, std::memory_order_relaxed);
       slot->stable_key = dev.stable_key.empty() ? dev.id : dev.stable_key;
-      slot->started_ns = start_time_ns_;
+      slot->last_reopen_ns = start_time_ns_;
 
       CameraConfigEntry ccfg;
       ccfg.stable_key = slot->stable_key;
@@ -1575,6 +1813,7 @@ bool VisionServer::Start() {
       pcfg.camera_id = slot->camera_id;
       pcfg.camera_name = ccfg.name;
       pcfg.detector = ccfg.detector;
+      pcfg.pipeline_stages = ccfg.pipeline_stages;
       pcfg.camera_model =
           active_cal ? active_cal->camera_model
                      : DefaultCameraModelForSize(ccfg.requested_mode.width,
@@ -1584,7 +1823,8 @@ bool VisionServer::Start() {
       pcfg.layout = layout_;
       pcfg.calibrated = slot->calibrated_for_resolution;
       pcfg.latency_offset_ms = ccfg.latency_offset_ms;
-      slot->pipeline = std::make_unique<VisionPipeline>(pcfg);
+      slot->runner = CreateCameraRunnerForSlot(
+          slot, std::move(pcfg), nullptr, ccfg.enabled);
 
       AttachLiveSource(slot, dev);
       add_camera_slot(std::move(slot));
@@ -1593,7 +1833,7 @@ bool VisionServer::Start() {
 
   // Preserve ALL persisted cameras that are currently absent at boot so their
   // saved calibrations/extrinsics are surfaced in UI and never lost on Save!
-  if (persisted) {
+  if (persisted && !replay_mode) {
     for (const auto& [pkey, pentry] : persisted->cameras) {
       bool exists = false;
       {
@@ -1605,7 +1845,7 @@ bool VisionServer::Start() {
       auto slot = std::make_shared<CameraSlot>();
       slot->camera_id = next_camera_id_.fetch_add(1, std::memory_order_relaxed);
       slot->stable_key = pkey;
-      slot->started_ns = start_time_ns_;
+      slot->last_reopen_ns = start_time_ns_;
       slot->persisted_offline = true;
       slot->config = pentry;
       slot->config.stable_key = pkey;
@@ -1618,6 +1858,7 @@ bool VisionServer::Start() {
       pcfg.camera_id = slot->camera_id;
       pcfg.camera_name = pentry.name;
       pcfg.detector = pentry.detector;
+      pcfg.pipeline_stages = pentry.pipeline_stages;
       pcfg.camera_model =
           active_cal ? active_cal->camera_model
                      : DefaultCameraModelForSize(pentry.requested_mode.width,
@@ -1627,7 +1868,8 @@ bool VisionServer::Start() {
       pcfg.layout = layout_;
       pcfg.calibrated = slot->calibrated_for_resolution;
       pcfg.latency_offset_ms = pentry.latency_offset_ms;
-      slot->pipeline = std::make_unique<VisionPipeline>(pcfg);
+      slot->runner = CreateCameraRunnerForSlot(
+          slot, std::move(pcfg), nullptr, false);
 
       add_camera_slot(std::move(slot));
     }
@@ -1685,15 +1927,15 @@ bool VisionServer::Start() {
     bound_port_.store(ntohs(addr.sin_port), std::memory_order_release);
   }
 
-  // 6. Start camera worker threads + fusion + hotplug + accept + WS broadcast
+  // 6. Start camera runners + fusion + hotplug + accept + WS broadcast
   for (auto& cam : SnapshotCameras()) {
-    cam->worker_done = false;
-    cam->worker_thread = std::thread([cam, deps = worker_deps_]() {
-      CameraWorkerLoop(cam, deps);
-    });
+    if (cam->runner && !cam->persisted_offline && !cam->runner->IsRunning()) {
+      cam->runner->Start();
+    }
   }
   fusion_thread_ = std::thread([this]() { FusionAndNtLoop(); });
-  if (!config_.demo_mode && config_.camera_device != "synthetic") {
+  if (!replay_mode && !effective_demo_mode &&
+      config_.camera_device != "synthetic") {
     hotplug_thread_ = std::thread([this]() { HotplugLoop(); });
   }
   accept_thread_ = std::thread([this]() { AcceptLoop(); });
@@ -1729,8 +1971,8 @@ void VisionServer::Stop() {
   }
 
   // Unblock every active HTTP client FD with shutdown(SHUT_RDWR) and join all
-  // HTTP worker threads FIRST before snapshotting/joining CameraSlots so no
-  // /api/cameras/rescan worker can add a new unjoined slot after snapshot.
+  // HTTP worker threads FIRST before snapshotting/stopping CameraRunners so no
+  // /api/cameras/rescan worker can add a new unstopped slot after snapshot.
   std::vector<std::shared_ptr<HttpWorker>> workers_to_join;
   {
     std::lock_guard lk(http_workers_mu_);
@@ -1748,63 +1990,12 @@ void VisionServer::Stop() {
   if (broadcast_thread_.joinable()) broadcast_thread_.join();
 
   auto cams = SnapshotCameras();
+  const int stop_timeout_ms =
+      std::clamp(config_.camera_stop_timeout_ms, 20, 60000);
   for (auto& cam : cams) {
-    cam->stop_requested.store(true, std::memory_order_release);
-  }
-
-  // Bounded per-camera source stop + worker join so an indefinitely hung
-  // physical camera driver inside Open/Start/Stop cannot wedge server shutdown.
-  // Timed-out source-stop / worker holders are detached holding shared_ptr
-  // ownership only and never touch VisionServer members after Stop() returns.
-  struct SourceStopState {
-    std::mutex mu;
-    std::condition_variable cv;
-    bool done{false};
-  };
-  const int stop_timeout_ms = std::clamp(config_.camera_stop_timeout_ms, 20, 60000);
-  std::vector<bool> cam_cleanly_stopped(cams.size(), false);
-  for (size_t idx = 0; idx < cams.size(); ++idx) {
-    auto& cam = cams[idx];
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(stop_timeout_ms);
-
-    auto stop_state = std::make_shared<SourceStopState>();
-    std::thread source_stop_thread([cam, stop_state]() {
-      {
-        std::lock_guard slk(cam->source_mu);
-        if (cam->source) cam->source->Stop();
-      }
-      {
-        std::lock_guard lk(stop_state->mu);
-        stop_state->done = true;
-      }
-      stop_state->cv.notify_all();
-    });
-
-    bool source_stopped = false;
-    {
-      std::unique_lock lk(stop_state->mu);
-      source_stopped =
-          stop_state->cv.wait_until(lk, deadline, [&]() { return stop_state->done; });
+    if (cam && cam->runner) {
+      cam->runner->Stop(stop_timeout_ms);
     }
-    if (source_stopped) {
-      if (source_stop_thread.joinable()) source_stop_thread.join();
-    } else {
-      source_stop_thread.detach();
-    }
-
-    bool worker_exited = false;
-    {
-      std::unique_lock wlk(cam->worker_done_mu);
-      worker_exited = cam->worker_done_cv.wait_until(
-          wlk, deadline, [&]() { return cam->worker_done; });
-    }
-    if (worker_exited) {
-      if (cam->worker_thread.joinable()) cam->worker_thread.join();
-    } else {
-      if (cam->worker_thread.joinable()) cam->worker_thread.detach();
-    }
-    cam_cleanly_stopped[idx] = source_stopped && worker_exited;
   }
 
   if (worker_deps_) {
@@ -1828,13 +2019,6 @@ void VisionServer::Stop() {
       }
     }
     ws_clients_.clear();
-  }
-
-  for (size_t idx = 0; idx < cams.size(); ++idx) {
-    if (!cam_cleanly_stopped[idx]) continue;
-    std::lock_guard slk(cams[idx]->source_mu);
-    cams[idx]->source.reset();
-    cams[idx]->synthetic_source = nullptr;
   }
 }
 
@@ -1867,7 +2051,10 @@ std::shared_ptr<VisionServer::CameraSlot> VisionServer::FindCamera(
 
 void VisionServer::RescanLiveCameras(bool force_reopen) {
   if (stopping_.load(std::memory_order_acquire)) return;
-  if (config_.demo_mode || config_.camera_device == "synthetic") return;
+  if (!config_.replay_dir.empty() || config_.demo_mode ||
+      config_.camera_device == "synthetic") {
+    return;
+  }
   const auto devs = config_.enumerate_devices_fn
                         ? config_.enumerate_devices_fn()
                         : EnumerateCaptureDevices();
@@ -1894,17 +2081,19 @@ void VisionServer::RescanLiveCameras(bool force_reopen) {
     if (existing) {
       bool need_attach = false;
       bool need_reopen = false;
+      const bool has_source = existing->runner && existing->runner->HasSource();
+      const auto rstats =
+          existing->runner ? existing->runner->GetStats() : CameraRunnerStats{};
       {
-        std::lock_guard slk(existing->source_mu);
         std::lock_guard lk(existing->mu);
-        if (existing->persisted_offline || !existing->source) {
+        if (existing->persisted_offline || !has_source) {
           need_attach = true;
         } else if (existing->config.enabled) {
-          const CameraFault fault = existing->source->fault();
-          const bool connected = existing->source->IsConnected();
-          const int64_t ref_ns = (existing->last_frame_rx_ns > 0)
-                                     ? existing->last_frame_rx_ns
-                                     : existing->started_ns;
+          const CameraFault fault = rstats.fault;
+          const bool connected = rstats.connected;
+          const int64_t ref_ns = (rstats.last_frame_rx_ns > 0)
+                                     ? rstats.last_frame_rx_ns
+                                     : rstats.started_ns;
           const double age_ms =
               (ref_ns > 0 && now_ns > ref_ns)
                   ? static_cast<double>(now_ns - ref_ns) * 1e-6
@@ -1916,7 +2105,7 @@ void VisionServer::RescanLiveCameras(bool force_reopen) {
               fault != CameraFault::kDeviceInUse &&
               age_ms > stale_threshold_ms;
           const int64_t cooldown_ref_ns =
-              std::max(existing->started_ns, existing->last_reopen_ns);
+              std::max(rstats.started_ns, existing->last_reopen_ns);
           const bool cooldown_elapsed =
               (now_ns - cooldown_ref_ns) >= kReopenCooldownNs;
           if ((fault == CameraFault::kBusDropped || !connected ||
@@ -1945,7 +2134,7 @@ void VisionServer::RescanLiveCameras(bool force_reopen) {
     auto slot = std::make_shared<CameraSlot>();
     slot->camera_id = next_camera_id_.fetch_add(1, std::memory_order_relaxed);
     slot->stable_key = key;
-    slot->started_ns = NowNs();
+    slot->last_reopen_ns = NowNs();
 
     CameraConfigEntry ccfg;
     ccfg.stable_key = key;
@@ -1969,34 +2158,30 @@ void VisionServer::RescanLiveCameras(bool force_reopen) {
     pcfg.camera_id = slot->camera_id;
     pcfg.camera_name = ccfg.name;
     pcfg.detector = ccfg.detector;
+    pcfg.pipeline_stages = ccfg.pipeline_stages;
     pcfg.camera_model = DefaultCameraModelForSize(ccfg.requested_mode.width,
                                                   ccfg.requested_mode.height);
     pcfg.extrinsics = ccfg.extrinsics;
     pcfg.extrinsics_valid = ccfg.extrinsics_valid;
     pcfg.layout = layout_copy;
     pcfg.calibrated = false;
-    slot->pipeline = std::make_unique<VisionPipeline>(pcfg);
+    slot->runner = CreateCameraRunnerForSlot(
+        slot, std::move(pcfg), nullptr, ccfg.enabled);
 
     AttachLiveSource(slot, dev);
     bool inserted = false;
     {
       std::lock_guard lock(config_mu_);
       if (!stopping_.load(std::memory_order_acquire)) {
-        slot->worker_done = false;
-        slot->worker_thread = std::thread([slot, deps = worker_deps_]() {
-          CameraWorkerLoop(slot, deps);
-        });
         camera_by_key_[slot->stable_key] = slot;
         cameras_.push_back(slot);
         inserted = true;
       }
     }
     if (!inserted) {
-      slot->stop_requested.store(true, std::memory_order_release);
-      std::lock_guard slk(slot->source_mu);
-      if (slot->source) {
-        slot->source->Stop();
-        slot->source.reset();
+      if (slot->runner) {
+        slot->runner->Stop(
+            std::clamp(config_.camera_stop_timeout_ms, 20, 60000));
       }
       return;
     }
@@ -2034,13 +2219,13 @@ bool VisionServer::DeleteCameraSlot(const std::string& stable_key,
       return false;
     }
     auto cam = it->second;
+    const bool src_connected =
+        cam->runner && cam->runner->GetStats().connected;
     bool is_live_connected = false;
     {
-      std::lock_guard slk(cam->source_mu);
       std::lock_guard lk(cam->mu);
       removed_name = cam->config.name;
-      is_live_connected =
-          !cam->persisted_offline && cam->source && cam->source->IsConnected();
+      is_live_connected = !cam->persisted_offline && src_connected;
     }
     if (is_live_connected) {
       if (http_status) *http_status = 409;
@@ -2065,17 +2250,9 @@ bool VisionServer::DeleteCameraSlot(const std::string& stable_key,
   }
 
   if (removed) {
-    removed->stop_requested.store(true, std::memory_order_release);
-    {
-      std::lock_guard slk(removed->source_mu);
-      if (removed->source) {
-        removed->source->Stop();
-        removed->source.reset();
-        removed->synthetic_source = nullptr;
-      }
-    }
-    if (removed->worker_thread.joinable()) {
-      removed->worker_thread.join();
+    if (removed->runner) {
+      removed->runner->Stop(
+          std::clamp(config_.camera_stop_timeout_ms, 20, 60000));
     }
     if (nt4_adapter_ && !removed_name.empty()) {
       nt4_adapter_->UnpublishCamera(removed_name);
@@ -2086,214 +2263,38 @@ bool VisionServer::DeleteCameraSlot(const std::string& stable_key,
   return true;
 }
 
-void VisionServer::SyncCameraCalibrationState(CameraSlot* cam) {
+void VisionServer::SyncCameraCalibrationState(CameraSlot* cam,
+                                              uint32_t hint_w,
+                                              uint32_t hint_h) {
+  if (!cam) return;
+  CameraMode mode;
+  if ((hint_w == 0 || hint_h == 0) && cam->runner) {
+    cam->runner->WithSource([&](CameraSource* src) {
+      if (src) mode = src->NegotiatedMode();
+    });
+  }
   gpu_apriltags::CameraModel active_model;
   bool is_cal = false;
-  uint32_t w = 0, h = 0;
+  uint32_t w = hint_w, h = hint_h;
   {
-    std::lock_guard slk(cam->source_mu);
-    CameraMode mode;
-    if (cam->source) {
-      mode = cam->source->NegotiatedMode();
-    }
     std::lock_guard lk(cam->mu);
-    w = mode.width > 0 ? mode.width : cam->config.requested_mode.width;
-    h = mode.height > 0 ? mode.height : cam->config.requested_mode.height;
+    if (w == 0) w = mode.width > 0 ? mode.width : cam->config.requested_mode.width;
+    if (h == 0) h = mode.height > 0 ? mode.height : cam->config.requested_mode.height;
     const auto* cal = cam->config.FindCalibration(w, h);
     is_cal = (cal != nullptr);
     cam->calibrated_for_resolution = is_cal;
     cam->last_cal_check_w = w;
     cam->last_cal_check_h = h;
     active_model = is_cal ? cal->camera_model : DefaultCameraModelForSize(w, h);
-    if (cam->synthetic_source) {
-      cam->synthetic_source->UpdateCameraModel(active_model);
-    }
   }
-  if (cam->pipeline) {
-    cam->pipeline->UpdateCalibration(active_model, is_cal);
-  }
-}
-
-void VisionServer::CameraWorkerLoop(std::shared_ptr<CameraSlot> cam,
-                                    std::shared_ptr<WorkerDeps> deps) {
-  struct WorkerDoneGuard {
-    std::shared_ptr<CameraSlot> slot;
-    ~WorkerDoneGuard() {
-      if (!slot) return;
-      {
-        std::lock_guard lk(slot->worker_done_mu);
-        slot->worker_done = true;
+  if (cam->runner) {
+    cam->runner->WithSource([&](CameraSource* src) {
+      if (auto* syn = dynamic_cast<SyntheticCameraSource*>(src)) {
+        syn->UpdateCameraModel(active_model);
       }
-      slot->worker_done_cv.notify_all();
-    }
-  } done_guard{cam};
-
-  auto now_ns_fn = [&deps]() -> int64_t {
-    return (deps && deps->clock_fn) ? deps->clock_fn() : steady_now_ns();
-  };
-
-  std::vector<uint8_t> gray_buf;
-  {
-    std::lock_guard lk(cam->mu);
-    cam->last_fps_window_ns = now_ns_fn();
-  }
-
-  while (!cam->stop_requested.load(std::memory_order_acquire)) {
-    bool active = true;
-    {
-      std::lock_guard lk(cam->mu);
-      active = cam->config.enabled && !cam->persisted_offline;
-    }
-    if (!active) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(20));
-      continue;
-    }
-
-    const Frame* f = cam->mailbox.TakeNewest();
-    if (!f) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(3));
-      continue;
-    }
-
-    // Re-sync calibration if negotiated frame dimensions changed dynamically!
-    bool size_changed = false;
-    {
-      std::lock_guard lk(cam->mu);
-      size_changed = (f->width() != cam->last_cal_check_w ||
-                      f->height() != cam->last_cal_check_h);
-    }
-    if (size_changed) {
-      SyncCameraCalibrationState(cam.get());
-    }
-
-    // Timestamp-interpolated IMU gyro prior at exposure-midpoint capture time!
-    const auto pcfg = cam->pipeline->GetConfigSnapshot();
-    const int64_t effective_capture_ns = vision::ComputeEffectiveCaptureNs(
-        *f, pcfg.camera_model.readout_time_s, pcfg.latency_offset_ms,
-        pcfg.correct_capture_midpoint);
-    std::shared_ptr<nt4::NetworkTablesAdapter> nt4;
-    if (deps) {
-      std::lock_guard dlk(deps->mu);
-      if (deps->alive) nt4 = deps->nt4;
-    }
-    auto imu_prior =
-        nt4 ? nt4->ImuPriorAt(effective_capture_ns) : std::nullopt;
-    auto res =
-        cam->pipeline->ProcessFrame(*f, imu_prior ? &(*imu_prior) : nullptr);
-    if (cam->stop_requested.load(std::memory_order_acquire)) {
-      break;
-    }
-
-    const uint8_t* gray = f->AsGray8(gray_buf);
-    const size_t nbytes = static_cast<size_t>(f->width()) * f->height();
-    const int64_t now_ns = now_ns_fn();
-
-    std::optional<Pose2d> truth;
-    bool src_healthy = true;
-    uint64_t src_dropped = 0;
-    double neg_fps = 30.0;
-    bool ctrl_applied = true;
-    {
-      std::lock_guard slk(cam->source_mu);
-      if (cam->synthetic_source) {
-        truth = cam->synthetic_source->LatestGroundTruthPose();
-      }
-      if (cam->source) {
-        src_healthy = (cam->source->fault() == CameraFault::kNone) &&
-                      cam->source->IsConnected();
-        src_dropped = cam->source->dropped_frames();
-        neg_fps = cam->source->NegotiatedMode().fps;
-        ctrl_applied = cam->source->controls_applied();
-      }
-    }
-
-    CameraTelemetry tel;
-    {
-      std::lock_guard lk(cam->mu);
-      res.camera_name = cam->config.name;
-      res.calibrated_for_resolution = cam->calibrated_for_resolution;
-      if (!cam->calibrated_for_resolution) {
-        res.pose.valid = false;
-        res.pose_trust = "uncalibrated";
-      }
-      const bool ext_ok = cam->extrinsics_valid && cam->config.extrinsics_valid;
-      if (!ext_ok) {
-        res.pose.valid = false;
-        res.pose_trust = "invalid";
-        res.error_message = "invalid_extrinsics";
-      }
-
-      // Live calibration board detection feedback when session is active
-      if (cam->calibration_session.IsActive()) {
-        cam->calibration_session.UpdateLivePreview(res.tags);
-      }
-
-      ++cam->frames_processed;
-      if (cam->frames_processed == 1 || cam->last_fps_window_ns == 0) {
-        cam->last_fps_window_ns = now_ns;
-        cam->last_fps_frames = cam->frames_processed;
-        cam->fps_window_valid = false;
-      } else {
-        const int64_t dt_ns = now_ns - cam->last_fps_window_ns;
-        if (dt_ns >= 400'000'000LL) {
-          cam->actual_fps =
-              static_cast<double>(cam->frames_processed - cam->last_fps_frames) /
-              (static_cast<double>(dt_ns) * 1e-9);
-          cam->last_fps_window_ns = now_ns;
-          cam->last_fps_frames = cam->frames_processed;
-          cam->fps_window_valid = true;
-        }
-      }
-
-      uint32_t valid_tags = 0;
-      for (const auto& t : res.tags) {
-        if (t.valid) ++valid_tags;
-      }
-
-      tel.camera_id = cam->camera_id;
-      tel.camera_name = cam->config.name;
-      tel.healthy = res.success && src_healthy && ext_ok;
-      tel.frames_captured = cam->frames_captured;
-      tel.frames_processed = cam->frames_processed;
-      tel.frames_dropped = cam->mailbox.dropped() + src_dropped;
-      tel.fps = cam->actual_fps > 0.0 ? cam->actual_fps : neg_fps;
-      tel.latency_ms = res.process_time_us / 1000.0;
-      tel.visible_tag_count = valid_tags;
-      tel.controls_applied = ctrl_applied;
-
-      cam->latest_result = res;
-      if (cam->recent_results.size() >= 16) {
-        cam->recent_results.pop_front();
-      }
-      cam->recent_results.push_back(res);
-      cam->latest_telemetry = tel;
-      cam->latest_truth = truth;
-      if (gray && nbytes > 0) {
-        cam->latest_gray.assign(gray, gray + nbytes);
-        cam->latest_w = f->width();
-        cam->latest_h = f->height();
-      }
-    }
-
-    if (cam->stop_requested.load(std::memory_order_acquire)) {
-      break;
-    }
-    std::shared_ptr<nt4::NetworkTablesAdapter> pub_nt4;
-    std::shared_ptr<FrameRecorder> pub_rec;
-    bool do_record = false;
-    if (deps) {
-      do_record = deps->auto_record.load(std::memory_order_relaxed);
-      std::lock_guard dlk(deps->mu);
-      if (deps->alive) {
-        pub_nt4 = deps->nt4;
-        if (do_record) pub_rec = deps->recorder;
-      }
-    }
-    if (pub_nt4) {
-      pub_nt4->PublishFrame(res, tel);
-    }
-    if (do_record && pub_rec) {
-      pub_rec->MaybeRecord(*f, res, cam->pipeline->GetConfigSnapshot(), truth);
+    });
+    if (auto pipe = cam->runner->pipeline()) {
+      pipe->UpdateCalibration(active_model, is_cal);
     }
   }
 }
@@ -2333,18 +2334,23 @@ void VisionServer::FusionAndNtLoop() {
       bool src_connected = false;
       CameraFault fault = CameraFault::kNone;
       CameraMode neg_mode;
-      {
-        std::lock_guard slk(cam->source_mu);
-        if (cam->source) {
-          src_connected = cam->source->IsConnected();
-          fault = cam->source->fault();
-          neg_mode = cam->source->NegotiatedMode();
-          if (!cam->source->shared_clock()) all_shared_clock = false;
-          clock_domain_str =
-              std::string(ClockDomainToString(cam->source->clock_domain()));
-        } else {
-          fault = CameraFault::kBusDropped;
-        }
+      const auto rstats =
+          cam->runner ? cam->runner->GetStats() : CameraRunnerStats{};
+      if (cam->runner) {
+        cam->runner->WithSource([&](CameraSource* src) {
+          if (src) {
+            src_connected = src->IsConnected();
+            fault = src->fault();
+            neg_mode = src->NegotiatedMode();
+            if (!src->shared_clock()) all_shared_clock = false;
+            clock_domain_str =
+                std::string(ClockDomainToString(src->clock_domain()));
+          } else {
+            fault = CameraFault::kBusDropped;
+          }
+        });
+      } else {
+        fault = CameraFault::kBusDropped;
       }
 
       std::vector<FrameResult> recent_copy;
@@ -2359,12 +2365,12 @@ void VisionServer::FusionAndNtLoop() {
         const double eff_fps =
             neg_mode.fps > 0.0 ? neg_mode.fps : cam->config.requested_mode.fps;
         in.frame_period_ms = 1000.0 / std::max(1.0, eff_fps);
-        if (cam->last_frame_rx_ns > 0) {
+        if (rstats.last_frame_rx_ns > 0) {
           in.frame_age_ms = std::max(
-              0.0, static_cast<double>(now_ns - cam->last_frame_rx_ns) * 1e-6);
+              0.0, static_cast<double>(now_ns - rstats.last_frame_rx_ns) * 1e-6);
         } else {
           in.frame_age_ms =
-              static_cast<double>(now_ns - cam->started_ns) * 1e-6;
+              static_cast<double>(now_ns - rstats.started_ns) * 1e-6;
         }
         in.capture_time_ns = cam->latest_result.capture_time_ns;
         newest_cap_ns = std::max(newest_cap_ns, in.capture_time_ns);
@@ -2787,24 +2793,29 @@ nlohmann::json VisionServer::BuildCameraStateJsonLocked(
   std::vector<CameraMode> supported_modes;
   bool has_source = false;
 
-  {
-    std::lock_guard slk(cam->source_mu);
-    if (cam->source) {
-      has_source = true;
-      req_mode = cam->source->RequestedMode();
-      neg_mode = cam->source->NegotiatedMode();
-      src_mode_mismatch = cam->source->mode_mismatch();
-      caps = cam->source->GetControlCapabilities();
-      ctrl_rb = cam->source->GetActualControls();
-      fault = cam->source->fault();
-      src_fault_msg = cam->source->fault_message();
-      src_connected = cam->source->IsConnected();
-      device_id = cam->source->device_id();
-      supported_modes = cam->source->SupportedModes();
+  const auto rstats =
+      cam->runner ? cam->runner->GetStats() : CameraRunnerStats{};
+  std::string backend_name;
+  if (cam->runner) {
+    if (auto pipe = cam->runner->pipeline()) {
+      backend_name = pipe->ActiveBackendName();
     }
+    cam->runner->WithSource([&](CameraSource* src) {
+      if (src) {
+        has_source = true;
+        req_mode = src->RequestedMode();
+        neg_mode = src->NegotiatedMode();
+        src_mode_mismatch = src->mode_mismatch();
+        caps = src->GetControlCapabilities();
+        ctrl_rb = src->GetActualControls();
+        fault = src->fault();
+        src_fault_msg = src->fault_message();
+        src_connected = src->IsConnected();
+        device_id = src->device_id();
+        supported_modes = src->SupportedModes();
+      }
+    });
   }
-  const std::string backend_name =
-      cam->pipeline ? cam->pipeline->ActiveBackendName() : "";
 
   std::lock_guard lk(cam->mu);
 
@@ -2820,19 +2831,20 @@ nlohmann::json VisionServer::BuildCameraStateJsonLocked(
   const double frame_age_ms =
       !cam->config.enabled
           ? 0.0
-          : (cam->last_frame_rx_ns > 0
+          : (rstats.last_frame_rx_ns > 0
                  ? std::max(0.0,
-                            static_cast<double>(now_ns - cam->last_frame_rx_ns) *
+                            static_cast<double>(now_ns - rstats.last_frame_rx_ns) *
                                 1e-6)
                  : std::max(0.0,
-                            static_cast<double>(now_ns - cam->started_ns) *
+                            static_cast<double>(now_ns - rstats.started_ns) *
                                 1e-6));
 
-  double live_fps = cam->actual_fps;
+  const bool fps_window_valid = (rstats.actual_fps > 0.0);
+  double live_fps = rstats.actual_fps;
   if (!cam->config.enabled || cam->persisted_offline ||
       fault != CameraFault::kNone || !src_connected || frame_age_ms > 1000.0) {
     live_fps = 0.0;
-  } else if (!cam->fps_window_valid && cam->frames_processed > 0) {
+  } else if (!fps_window_valid && rstats.frames_processed > 0) {
     live_fps = neg_mode.fps;
   }
 
@@ -2840,7 +2852,7 @@ nlohmann::json VisionServer::BuildCameraStateJsonLocked(
       cam->config.enabled && !cam->persisted_offline &&
       fault == CameraFault::kNone && src_connected &&
       ((neg_mode.fps < req_mode.fps * 0.85) ||
-       (cam->fps_window_valid && frame_age_ms <= kStaleFrameThresholdMs &&
+       (fps_window_valid && frame_age_ms <= kStaleFrameThresholdMs &&
         live_fps > 0.1 && live_fps < req_mode.fps * 0.72));
   const bool mode_mismatch = src_mode_mismatch || fps_degraded;
 
@@ -2881,8 +2893,8 @@ nlohmann::json VisionServer::BuildCameraStateJsonLocked(
       fault_msg = "Camera disconnected or dropped off the USB bus.";
     }
   } else if (frame_age_ms > kStaleFrameThresholdMs &&
-             (cam->last_frame_rx_ns > 0 ||
-              (now_ns - cam->started_ns) > 1'500'000'000LL)) {
+             (rstats.last_frame_rx_ns > 0 ||
+              (now_ns - rstats.started_ns) > 1'500'000'000LL)) {
     status = "stale";
     if (fault_msg.empty()) {
       fault_msg = "Camera stream frozen (no new frames received).";
@@ -2922,6 +2934,11 @@ nlohmann::json VisionServer::BuildCameraStateJsonLocked(
     cals_json[k] = CalibrationEntryForFrontend(rec);
   }
 
+  nlohmann::json stages_arr = nlohmann::json::array();
+  for (const auto& s : cam->config.pipeline_stages) {
+    stages_arr.push_back(s.ToJson());
+  }
+
   nlohmann::json modes_arr = nlohmann::json::array();
   for (const auto& m : supported_modes) {
     modes_arr.push_back({
@@ -2933,7 +2950,7 @@ nlohmann::json VisionServer::BuildCameraStateJsonLocked(
   }
 
   nlohmann::json latest_res_json = nullptr;
-  if (cam->frames_processed > 0 || cam->latest_result.sequence_number > 0) {
+  if (rstats.frames_processed > 0 || cam->latest_result.sequence_number > 0) {
     latest_res_json = cam->latest_result.ToJson();
     latest_res_json["frame_age_ms"] = frame_age_ms;
     latest_res_json["calibrated_for_resolution"] = cam->calibrated_for_resolution;
@@ -3005,9 +3022,9 @@ nlohmann::json VisionServer::BuildCameraStateJsonLocked(
       {"latency_ms", cam->latest_telemetry.latency_ms},
       {"frame_age_ms", frame_age_ms},
       {"estimated_bitrate_kbps", est_kbps},
-      {"frames_captured", cam->frames_captured},
-      {"frames_processed", cam->frames_processed},
-      {"frames_dropped", cam->latest_telemetry.frames_dropped},
+      {"frames_captured", rstats.frames_captured},
+      {"frames_processed", rstats.frames_processed},
+      {"frames_dropped", rstats.dropped_frames},
       {"visible_tag_count", cam->latest_telemetry.visible_tag_count},
       {"requested_controls", CameraControlsToJson(ctrl_rb.requested)},
       {"actual_controls", CameraControlsToJson(ctrl_rb.actual)},
@@ -3031,6 +3048,7 @@ nlohmann::json VisionServer::BuildCameraStateJsonLocked(
       {"extrinsics_valid", cam->extrinsics_valid},
       {"latency_offset_ms", cam->config.latency_offset_ms},
       {"detector", cam->config.detector.ToJson()},
+      {"pipeline_stages", std::move(stages_arr)},
       {"stream", cam->config.stream.ToJson()},
       {"latest_result", std::move(latest_res_json)},
   };
@@ -3100,7 +3118,8 @@ nlohmann::json VisionServer::BuildAppSnapshotJson() const {
       {"bundle_id", config_.bundle_id},
       {"binary_sha256", config_.binary_sha256},
       {"gpu_available", VisionPipeline::IsGpuBackendAvailable()},
-      {"demo_mode", config_.demo_mode},
+      {"demo_mode", config_.demo_mode && config_.replay_dir.empty()},
+      {"replay_mode", !config_.replay_dir.empty()},
       {"match_lock", match_lock_},
       {"match_lock_unlock_requires_token", !unlock_token_.empty()},
       {"unsaved_changes", unsaved},
@@ -3180,8 +3199,8 @@ std::string VisionServer::BuildLegacyStatusJson() const {
   snap["auto_record"] =
       worker_deps_ ? worker_deps_->auto_record.load() : false;
   auto cams = SnapshotCameras();
-  if (!cams.empty() && cams[0]->pipeline) {
-    snap["active_backend"] = cams[0]->pipeline->ActiveBackendName();
+  if (!cams.empty() && cams[0]->runner && cams[0]->runner->pipeline()) {
+    snap["active_backend"] = cams[0]->runner->pipeline()->ActiveBackendName();
     snap["detector"] = snap["cameras"][0]["detector"];
   }
   return snap.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
@@ -3196,7 +3215,7 @@ std::string VisionServer::BuildLegacyCamerasJson() const {
 std::vector<uint8_t> VisionServer::BuildVis2PacketForCamera(
     CameraSlot* cam, bool is_thumb, int64_t now_ns, uint64_t& seq_out,
     bool& has_fresh_frame_out) {
-  std::vector<uint8_t> src_gray;
+  std::shared_ptr<const Frame> frame_copy;
   uint32_t src_w = 0, src_h = 0;
   double stream_scale = 0.5;
   int stream_quality = 80;
@@ -3225,14 +3244,14 @@ std::vector<uint8_t> VisionServer::BuildVis2PacketForCamera(
     const std::string st = cam_state.value("status", "ok");
     const bool live_ok =
         cam->config.enabled && !cam->persisted_offline && st != "disconnected" &&
-        st != "fault" && st != "stale" && !cam->latest_gray.empty() &&
-        cam->latest_w > 0 && cam->latest_h > 0;
+        st != "fault" && st != "stale" && cam->latest_frame &&
+        cam->latest_frame->holds_image();
     has_fresh_frame_out = live_ok;
     send_pixels = live_ok && stream_enabled;
     if (send_pixels) {
-      src_w = cam->latest_w;
-      src_h = cam->latest_h;
-      src_gray = cam->latest_gray;
+      frame_copy = cam->latest_frame;
+      src_w = frame_copy->width();
+      src_h = frame_copy->height();
     } else {
       src_w = cam->config.requested_mode.width;
       src_h = cam->config.requested_mode.height;
@@ -3268,6 +3287,7 @@ std::vector<uint8_t> VisionServer::BuildVis2PacketForCamera(
     }
   }
 
+  std::vector<uint8_t> gray_scratch;
   std::vector<uint8_t> dst_gray;
   std::vector<uint8_t> jpeg_bytes;
   uint32_t dst_w = 0, dst_h = 0;
@@ -3275,31 +3295,36 @@ std::vector<uint8_t> VisionServer::BuildVis2PacketForCamera(
   const uint8_t* payload_ptr = nullptr;
   size_t payload_len = 0;
 
-  if (send_pixels && src_w > 0 && src_h > 0) {
-    if (is_thumb) {
-      dst_w = std::min(src_w, kThumbnailMaxWidth);
-      dst_h = std::max<uint32_t>(
-          90u, static_cast<uint32_t>(std::round(
-                   static_cast<double>(dst_w) * src_h / src_w)) &
-                   ~1u);
-    } else {
-      dst_w = std::max<uint32_t>(
-          160u, static_cast<uint32_t>(std::round(src_w * stream_scale)) & ~1u);
-      dst_h = std::max<uint32_t>(
-          90u, static_cast<uint32_t>(std::round(src_h * stream_scale)) & ~1u);
-    }
-    DownsampleGray8(src_gray.data(), src_w, src_h, dst_w, dst_h, dst_gray);
+  if (send_pixels && frame_copy && src_w > 0 && src_h > 0) {
+    const uint8_t* src_gray = frame_copy->AsGray8(gray_scratch);
+    if (src_gray) {
+      if (is_thumb) {
+        dst_w = std::min(src_w, kThumbnailMaxWidth);
+        dst_h = std::max<uint32_t>(
+            90u, static_cast<uint32_t>(std::round(
+                     static_cast<double>(dst_w) * src_h / src_w)) &
+                     ~1u);
+      } else {
+        dst_w = std::max<uint32_t>(
+            160u, static_cast<uint32_t>(std::round(src_w * stream_scale)) & ~1u);
+        dst_h = std::max<uint32_t>(
+            90u, static_cast<uint32_t>(std::round(src_h * stream_scale)) & ~1u);
+      }
+      DownsampleGray8(src_gray, src_w, src_h, dst_w, dst_h, dst_gray);
 
-    const int q = is_thumb ? std::min(stream_quality, 52) : stream_quality;
-    if (EncodeGray8Jpeg(dst_gray.data(), dst_w, dst_h, q, jpeg_bytes) &&
-        !jpeg_bytes.empty()) {
-      flags |= kVis2FlagJpeg;
-      payload_ptr = jpeg_bytes.data();
-      payload_len = jpeg_bytes.size();
-      meta["is_jpeg"] = true;
+      const int q = is_thumb ? std::min(stream_quality, 52) : stream_quality;
+      if (EncodeGray8Jpeg(dst_gray.data(), dst_w, dst_h, q, jpeg_bytes) &&
+          !jpeg_bytes.empty()) {
+        flags |= kVis2FlagJpeg;
+        payload_ptr = jpeg_bytes.data();
+        payload_len = jpeg_bytes.size();
+        meta["is_jpeg"] = true;
+      } else {
+        payload_ptr = dst_gray.data();
+        payload_len = dst_gray.size();
+        meta["is_jpeg"] = false;
+      }
     } else {
-      payload_ptr = dst_gray.data();
-      payload_len = dst_gray.size();
       meta["is_jpeg"] = false;
     }
   } else {
@@ -3681,12 +3706,16 @@ void VisionServer::ApplyFieldLayoutLocked(const FieldLayout& layout,
   layout_ = layout;
   layout_path_ = path;
   for (const auto& cam : cameras_) {
-    if (cam->pipeline) cam->pipeline->UpdateFieldLayout(layout_);
+    if (!cam->runner) continue;
+    if (auto pipe = cam->runner->pipeline()) {
+      pipe->UpdateFieldLayout(layout_);
+    }
     if (update_synthetic_sources) {
-      std::lock_guard slk(cam->source_mu);
-      if (cam->synthetic_source) {
-        cam->synthetic_source->UpdateFieldLayout(layout_);
-      }
+      cam->runner->WithSource([&](CameraSource* src) {
+        if (auto* syn = dynamic_cast<SyntheticCameraSource*>(src)) {
+          syn->UpdateFieldLayout(layout_);
+        }
+      });
     }
   }
   if (nt4_adapter_) {
@@ -3715,7 +3744,7 @@ void VisionServer::ApplyImportedConfigLocked(const VisionConfig& imported) {
 
   if (nt4_adapter_) {
     auto nt_cfg = Nt4ConfigFromSettings(imported.nt4);
-    nt_cfg.demo_mode = config_.demo_mode;
+    nt_cfg.demo_mode = config_.demo_mode && config_.replay_dir.empty();
     nt_cfg.clock_fn = config_.clock_fn;
     PopulateNt4LayoutFieldsLocked(nt_cfg);
     nt4_adapter_->Reconfigure(nt_cfg);
@@ -3738,29 +3767,33 @@ void VisionServer::ApplyImportedConfigLocked(const VisionConfig& imported) {
       cam->config.stable_key = cam->stable_key;
       cam->extrinsics_valid = src.extrinsics_valid;
     }
-    if (cam->pipeline) {
-      cam->pipeline->UpdateDetectorSettings(src.detector);
-      cam->pipeline->UpdateExtrinsics(src.extrinsics);
-      cam->pipeline->UpdateLatencyOffsetMs(src.latency_offset_ms);
-    }
-    {
-      std::lock_guard slk(cam->source_mu);
-      if (cam->source) {
-        cam->source->SetMode(src.requested_mode);
-        cam->source->SetControls(src.controls);
-        if (src.enabled && !was_enabled) {
-          cam->source->Start();
-        } else if (!src.enabled && was_enabled) {
-          cam->source->Stop();
-        }
+    if (cam->runner) {
+      if (auto pipe = cam->runner->pipeline()) {
+        pipe->UpdateDetectorSettings(src.detector);
+        std::string stage_err;
+        (void)pipe->ConfigureStagesFromSpecs(src.pipeline_stages, &stage_err);
+        pipe->UpdateExtrinsics(src.extrinsics);
+        pipe->UpdateLatencyOffsetMs(src.latency_offset_ms);
       }
-      if (cam->synthetic_source) {
-        cam->synthetic_source->UpdateExtrinsics(src.extrinsics);
-        if (const auto* cal = src.FindCalibration(src.requested_mode.width,
-                                                  src.requested_mode.height)) {
-          cam->synthetic_source->UpdateCameraModel(cal->camera_model);
+      cam->runner->SetEnabled(src.enabled);
+      cam->runner->WithSource([&](CameraSource* csrc) {
+        if (csrc) {
+          csrc->SetMode(src.requested_mode);
+          csrc->SetControls(src.controls);
+          if (src.enabled && !was_enabled) {
+            csrc->Start();
+          } else if (!src.enabled && was_enabled) {
+            csrc->Stop();
+          }
         }
-      }
+        if (auto* syn = dynamic_cast<SyntheticCameraSource*>(csrc)) {
+          syn->UpdateExtrinsics(src.extrinsics);
+          if (const auto* cal = src.FindCalibration(src.requested_mode.width,
+                                                    src.requested_mode.height)) {
+            syn->UpdateCameraModel(cal->camera_model);
+          }
+        }
+      });
     }
     SyncCameraCalibrationState(cam.get());
     if (src.extrinsics_valid) {
@@ -3785,19 +3818,16 @@ void VisionServer::ApplyImportedConfigLocked(const VisionConfig& imported) {
 
 void VisionServer::ClearFaultScenarioLocked() {
   health_monitor_.ClearSimulatedOverrides();
-  const int64_t now_ns = NowNs();
   for (const auto& cam : cameras_) {
-    {
-      std::lock_guard slk(cam->source_mu);
-      if (cam->synthetic_source) {
-        cam->synthetic_source->ClearFaultInjection();
-      }
+    if (cam->runner) {
+      cam->runner->WithSource([](CameraSource* src) {
+        if (auto* syn = dynamic_cast<SyntheticCameraSource*>(src)) {
+          syn->ClearFaultInjection();
+        }
+      });
     }
     std::lock_guard lk(cam->mu);
     cam->port_swapped = false;
-    cam->last_fps_window_ns = now_ns;
-    cam->last_fps_frames = cam->frames_processed;
-    cam->fps_window_valid = false;
   }
 
   if (fault_backup_.active) {
@@ -3830,8 +3860,11 @@ void VisionServer::ClearFaultScenarioLocked() {
           std::lock_guard lk(it->second->mu);
           it->second->config.controls = ctrl;
         }
-        std::lock_guard slk(it->second->source_mu);
-        if (it->second->source) it->second->source->SetControls(ctrl);
+        if (it->second->runner) {
+          it->second->runner->WithSource([&](CameraSource* src) {
+            if (src) src->SetControls(ctrl);
+          });
+        }
       }
     }
     fault_backup_ = FaultBackup{};
@@ -3845,10 +3878,10 @@ bool VisionServer::ApplyFaultScenario(const std::string& scenario,
                                       const std::string& camera_key,
                                       int* http_status,
                                       std::string* error) {
-  if (!config_.demo_mode) {
+  if (!config_.demo_mode || !config_.replay_dir.empty()) {
     if (http_status) *http_status = 403;
     if (error) {
-      *error = "Fault simulation is disabled in live robot mode.";
+      *error = "Fault simulation is disabled in live/replay mode.";
     }
     return false;
   }
@@ -3899,16 +3932,24 @@ bool VisionServer::ApplyFaultScenario(const std::string& scenario,
     return true;
   };
 
+  auto with_syn = [](const std::shared_ptr<CameraSlot>& cam, auto&& fn) {
+    if (!cam || !cam->runner) return;
+    cam->runner->WithSource([&](CameraSource* src) {
+      if (auto* syn = dynamic_cast<SyntheticCameraSource*>(src)) {
+        fn(*syn);
+      }
+    });
+  };
+
   if (scenario == "unplug") {
     if (!require_target()) return false;
-    std::lock_guard slk(target->source_mu);
-    if (target->synthetic_source) {
+    with_syn(target, [](SyntheticCameraSource& syn) {
       SyntheticFaultInjection fi;
       fi.os_fault = CameraFault::kBusDropped;
       fi.freeze_frames = true;
       fi.fault_message = "USB camera unplugged / dropped off the bus.";
-      target->synthetic_source->SetFaultInjection(fi);
-    }
+      syn.SetFaultInjection(fi);
+    });
     active_fault_camera_ = target->stable_key;
   } else if (scenario == "swap_ports") {
     if (cameras_.size() < 2) {
@@ -3929,31 +3970,24 @@ bool VisionServer::ApplyFaultScenario(const std::string& scenario,
       e1 = c1->config.extrinsics;
       c1->port_swapped = true;
     }
-    {
-      std::lock_guard slk(c0->source_mu);
-      if (c0->synthetic_source) {
-        SyntheticFaultInjection fi0;
-        fi0.render_extrinsics_override = e1;
-        c0->synthetic_source->SetFaultInjection(fi0);
-      }
-    }
-    {
-      std::lock_guard slk(c1->source_mu);
-      if (c1->synthetic_source) {
-        SyntheticFaultInjection fi1;
-        fi1.render_extrinsics_override = e0;
-        c1->synthetic_source->SetFaultInjection(fi1);
-      }
-    }
+    with_syn(c0, [&](SyntheticCameraSource& syn) {
+      SyntheticFaultInjection fi0;
+      fi0.render_extrinsics_override = e1;
+      syn.SetFaultInjection(fi0);
+    });
+    with_syn(c1, [&](SyntheticCameraSource& syn) {
+      SyntheticFaultInjection fi1;
+      fi1.render_extrinsics_override = e0;
+      syn.SetFaultInjection(fi1);
+    });
     active_fault_camera_ = c0->stable_key;
   } else if (scenario == "half_fps") {
     if (!require_target()) return false;
-    std::lock_guard slk(target->source_mu);
-    if (target->synthetic_source) {
+    with_syn(target, [](SyntheticCameraSource& syn) {
       SyntheticFaultInjection fi;
       fi.fps_multiplier = 0.5;
-      target->synthetic_source->SetFaultInjection(fi);
-    }
+      syn.SetFaultInjection(fi);
+    });
     active_fault_camera_ = target->stable_key;
   } else if (scenario == "ignore_exposure") {
     if (!require_target()) return false;
@@ -3966,41 +4000,40 @@ bool VisionServer::ApplyFaultScenario(const std::string& scenario,
       target->config.controls.exposure_ms = 4.0;
       forced_ctrl = target->config.controls;
     }
-    {
-      std::lock_guard slk(target->source_mu);
-      if (target->source) target->source->SetControls(forced_ctrl);
-      if (target->synthetic_source) {
-        SyntheticFaultInjection fi;
-        fi.ignore_manual_exposure = true;
-        fi.manual_exposure_supported = false;
-        fi.forced_actual_exposure_ms = 16.6;
-        target->synthetic_source->SetFaultInjection(fi);
-      }
+    if (target->runner) {
+      target->runner->WithSource([&](CameraSource* src) {
+        if (src) src->SetControls(forced_ctrl);
+        if (auto* syn = dynamic_cast<SyntheticCameraSource*>(src)) {
+          SyntheticFaultInjection fi;
+          fi.ignore_manual_exposure = true;
+          fi.manual_exposure_supported = false;
+          fi.forced_actual_exposure_ms = 16.6;
+          syn->SetFaultInjection(fi);
+        }
+      });
     }
     active_fault_camera_ = target->stable_key;
   } else if (scenario == "permission_denied") {
     if (!require_target()) return false;
-    std::lock_guard slk(target->source_mu);
-    if (target->synthetic_source) {
+    with_syn(target, [](SyntheticCameraSource& syn) {
       SyntheticFaultInjection fi;
       fi.os_fault = CameraFault::kPermissionDenied;
       fi.freeze_frames = true;
       fi.fault_message = std::string(
           CameraFaultDescription(CameraFault::kPermissionDenied));
-      target->synthetic_source->SetFaultInjection(fi);
-    }
+      syn.SetFaultInjection(fi);
+    });
     active_fault_camera_ = target->stable_key;
   } else if (scenario == "device_in_use") {
     if (!require_target()) return false;
-    std::lock_guard slk(target->source_mu);
-    if (target->synthetic_source) {
+    with_syn(target, [](SyntheticCameraSource& syn) {
       SyntheticFaultInjection fi;
       fi.os_fault = CameraFault::kDeviceInUse;
       fi.freeze_frames = true;
       fi.fault_message =
           std::string(CameraFaultDescription(CameraFault::kDeviceInUse));
-      target->synthetic_source->SetFaultInjection(fi);
-    }
+      syn.SetFaultInjection(fi);
+    });
     active_fault_camera_ = target->stable_key;
   } else if (scenario == "robot_offline") {
     fault_backup_.active = true;
@@ -4027,9 +4060,10 @@ bool VisionServer::ApplyFaultScenario(const std::string& scenario,
   } else if (scenario == "no_calibration") {
     if (!require_target()) return false;
     CameraMode neg;
-    {
-      std::lock_guard slk(target->source_mu);
-      if (target->source) neg = target->source->NegotiatedMode();
+    if (target->runner) {
+      target->runner->WithSource([&](CameraSource* src) {
+        if (src) neg = src->NegotiatedMode();
+      });
     }
     std::string rkey;
     {
@@ -4052,22 +4086,20 @@ bool VisionServer::ApplyFaultScenario(const std::string& scenario,
     active_fault_camera_ = target->stable_key;
   } else if (scenario == "wrong_layout") {
     for (const auto& cam : cameras_) {
-      std::lock_guard slk(cam->source_mu);
-      if (cam->synthetic_source) {
+      with_syn(cam, [](SyntheticCameraSource& syn) {
         SyntheticFaultInjection fi;
         fi.inject_unknown_tags = true;
         fi.unknown_tag_id_offset = 50;
-        cam->synthetic_source->SetFaultInjection(fi);
-      }
+        syn.SetFaultInjection(fi);
+      });
     }
   } else if (scenario == "steep_angle") {
     if (!require_target()) return false;
-    std::lock_guard slk(target->source_mu);
-    if (target->synthetic_source) {
+    with_syn(target, [](SyntheticCameraSource& syn) {
       SyntheticFaultInjection fi;
       fi.inject_steep_angle_tag = true;
-      target->synthetic_source->SetFaultInjection(fi);
-    }
+      syn.SetFaultInjection(fi);
+    });
     active_fault_camera_ = target->stable_key;
   } else if (scenario == "pose_disagree") {
     auto perturb =
@@ -4079,14 +4111,13 @@ bool VisionServer::ApplyFaultScenario(const std::string& scenario,
       if (error) *error = "No camera available for pose_disagree";
       return false;
     }
-    std::lock_guard slk(perturb->source_mu);
-    if (perturb->synthetic_source) {
+    with_syn(perturb, [](SyntheticCameraSource& syn) {
       SyntheticFaultInjection fi;
       fi.inject_extrinsics_offset = true;
       fi.extrinsics_offset =
           CameraExtrinsics::FromXyzYprDeg(0.65, 0.28, 0.0, 18.0, 0.0, 0.0);
-      perturb->synthetic_source->SetFaultInjection(fi);
-    }
+      syn.SetFaultInjection(fi);
+    });
     active_fault_camera_ = perturb->stable_key;
   } else if (scenario == "reboot_mid_match") {
     health_monitor_.SetSimulatedReboot(true, 18.0, 4.0);
@@ -4656,9 +4687,10 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
         }
       } else {
         CameraMode mode;
-        {
-          std::lock_guard slk(cam->source_mu);
-          if (cam->source) mode = cam->source->NegotiatedMode();
+        if (cam->runner) {
+          cam->runner->WithSource([&](CameraSource* src) {
+            if (src) mode = src->NegotiatedMode();
+          });
         }
         std::lock_guard lk(cam->mu);
         w = mode.width > 0 ? mode.width : cam->config.requested_mode.width;
@@ -4686,13 +4718,16 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
     }
 
     if (method == "GET" && cam_suffix == "/frame.bmp") {
-      std::vector<uint8_t> bmp;
+      std::shared_ptr<const Frame> frame_copy;
       {
         std::lock_guard lk(cam->mu);
-        if (!cam->latest_gray.empty() && cam->latest_w > 0 &&
-            cam->latest_h > 0) {
-          bmp = EncodeGray8Bmp(cam->latest_gray.data(), cam->latest_w,
-                               cam->latest_h);
+        frame_copy = cam->latest_frame;
+      }
+      std::vector<uint8_t> bmp;
+      if (frame_copy && frame_copy->holds_image()) {
+        std::vector<uint8_t> gray_scratch;
+        if (const uint8_t* gray = frame_copy->AsGray8(gray_scratch)) {
+          bmp = EncodeGray8Bmp(gray, frame_copy->width(), frame_copy->height());
         }
       }
       if (bmp.empty()) {
@@ -4722,30 +4757,21 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
         }
       }
       bool ok = false;
-      FrameMetadata meta;
-      std::vector<uint8_t> gray_copy;
+      std::shared_ptr<const Frame> frame_copy;
       FrameResult res_copy;
       std::optional<Pose2d> truth_copy;
       {
         std::lock_guard lk(cam->mu);
-        if (!cam->latest_gray.empty() && recorder_) {
-          meta.camera_id = cam->camera_id;
-          meta.sequence_number = cam->latest_result.sequence_number;
-          meta.capture_time_ns = cam->latest_result.capture_time_ns;
-          meta.width = cam->latest_w;
-          meta.height = cam->latest_h;
-          meta.stride = cam->latest_w;
-          meta.format = PixelFormat::kGray8;
-          gray_copy = cam->latest_gray;
+        if (cam->latest_frame && cam->latest_frame->holds_image() && recorder_) {
+          frame_copy = cam->latest_frame;
           res_copy = cam->latest_result;
           truth_copy = cam->latest_truth;
         }
       }
-      if (!gray_copy.empty() && recorder_) {
-        auto f = Frame::Borrowed(meta, gray_copy.data(), gray_copy.size());
-        ok = recorder_->WriteNow(f, res_copy,
-                                 cam->pipeline->GetConfigSnapshot(), "sampled",
-                                 truth_copy);
+      if (frame_copy && recorder_ && cam->runner && cam->runner->pipeline()) {
+        ok = recorder_->WriteNow(*frame_copy, res_copy,
+                                 cam->runner->pipeline()->GetConfigSnapshot(),
+                                 "sampled", truth_copy);
       }
       SendJson(cfd, ok ? 200 : 500,
                {{"saved", ok},
@@ -4794,6 +4820,7 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
         bool mode_changed = false;
         bool controls_changed = false;
         bool detector_changed = false;
+        bool stages_changed = false;
         bool extrinsics_changed = false;
         bool latency_changed = false;
         std::string val_err;
@@ -4854,6 +4881,29 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
           candidate.detector.ApplyJsonPatch(j);
           detector_changed = true;
         }
+        if (j.contains("pipeline_stages")) {
+          if (!j["pipeline_stages"].is_array()) {
+            SendJson(cfd, 400,
+                     {{"error", "camera.pipeline_stages must be a JSON array"}});
+            return;
+          }
+          std::vector<PipelineStageSpec> next_stages;
+          next_stages.reserve(j["pipeline_stages"].size());
+          for (size_t i = 0; i < j["pipeline_stages"].size(); ++i) {
+            PipelineStageSpec spec;
+            std::string stage_err;
+            if (!PipelineStageSpecFromJson(j["pipeline_stages"][i], &spec,
+                                           &stage_err)) {
+              SendJson(cfd, 400,
+                       {{"error", "camera.pipeline_stages[" +
+                                      std::to_string(i) + "]: " + stage_err}});
+              return;
+            }
+            next_stages.push_back(std::move(spec));
+          }
+          candidate.pipeline_stages = std::move(next_stages);
+          stages_changed = true;
+        }
         if (j.contains("stream")) {
           if (!StreamSettingsFromJson(j["stream"], &candidate.stream, &val_err)) {
             SendJson(cfd, 400, {{"error", val_err}});
@@ -4882,6 +4932,19 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
           latency_changed = true;
         }
 
+        auto pipe = cam->runner ? cam->runner->pipeline() : nullptr;
+        if (stages_changed && pipe) {
+          std::string stage_err;
+          if (!pipe->ConfigureStagesFromSpecs(candidate.pipeline_stages,
+                                              &stage_err)) {
+            SendJson(cfd, 400,
+                     {{"error", stage_err.empty()
+                                    ? "invalid pipeline_stages configuration"
+                                    : stage_err}});
+            return;
+          }
+        }
+
         // Atomic commit after full validation
         {
           std::lock_guard lk(cam->mu);
@@ -4899,52 +4962,59 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
         }
         if (j.contains("auto_record") && j["auto_record"].is_boolean() &&
             worker_deps_) {
-          worker_deps_->auto_record.store(j["auto_record"].get<bool>());
+          const bool ar = j["auto_record"].get<bool>();
+          worker_deps_->auto_record.store(ar);
+          for (const auto& c : SnapshotCameras()) {
+            if (c && c->runner) {
+              c->runner->SetRecorder(recorder_, ar);
+            }
+          }
         }
 
         if (name_changed && nt4_adapter_ && !old_name.empty()) {
           nt4_adapter_->UnpublishCamera(old_name);
         }
-        if (detector_changed && cam->pipeline) {
-          cam->pipeline->UpdateDetectorSettings(candidate.detector);
+        if (detector_changed && pipe) {
+          pipe->UpdateDetectorSettings(candidate.detector);
         }
         if (extrinsics_changed) {
-          if (cam->pipeline) cam->pipeline->UpdateExtrinsics(candidate.extrinsics);
-          std::lock_guard slk(cam->source_mu);
-          if (cam->synthetic_source) {
-            cam->synthetic_source->UpdateExtrinsics(candidate.extrinsics);
+          if (pipe) pipe->UpdateExtrinsics(candidate.extrinsics);
+          if (cam->runner) {
+            cam->runner->WithSource([&](CameraSource* src) {
+              if (auto* syn = dynamic_cast<SyntheticCameraSource*>(src)) {
+                syn->UpdateExtrinsics(candidate.extrinsics);
+              }
+            });
           }
         }
-        if (latency_changed && cam->pipeline) {
-          cam->pipeline->UpdateLatencyOffsetMs(candidate.latency_offset_ms);
+        if (latency_changed && pipe) {
+          pipe->UpdateLatencyOffsetMs(candidate.latency_offset_ms);
         }
         if (mode_changed) {
-          {
-            // Safe SetMode without calling mailbox.Reserve while running!
-            std::lock_guard slk(cam->source_mu);
-            if (cam->source) cam->source->SetMode(candidate.requested_mode);
+          if (cam->runner) {
+            cam->runner->WithSource([&](CameraSource* src) {
+              if (src) src->SetMode(candidate.requested_mode);
+            });
           }
           SyncCameraCalibrationState(cam.get());
         }
-        if (controls_changed) {
-          std::lock_guard slk(cam->source_mu);
-          if (cam->source) cam->source->SetControls(candidate.controls);
+        if (controls_changed && cam->runner) {
+          cam->runner->WithSource([&](CameraSource* src) {
+            if (src) src->SetControls(candidate.controls);
+          });
         }
-        if (enabled_changed) {
-          std::lock_guard slk(cam->source_mu);
-          if (cam->source) {
+        if (enabled_changed && cam->runner) {
+          cam->runner->SetEnabled(candidate.enabled);
+          cam->runner->WithSource([&](CameraSource* src) {
+            if (!src) return;
             if (candidate.enabled) {
-              {
-                std::lock_guard lk(cam->mu);
-                cam->started_ns = NowNs();
-              }
-              cam->source->Start();
+              src->Start();
             } else {
-              cam->source->Stop();
-              if (nt4_adapter_) {
-                nt4_adapter_->UnpublishCamera(candidate.name);
-              }
+              src->Stop();
             }
+          });
+          if (!candidate.enabled && nt4_adapter_) {
+            nt4_adapter_->UnpublishCamera(candidate.name);
           }
         }
 
@@ -4994,12 +5064,15 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
           ClearExtrinsicsWarningsLocked(cam->stable_key);
           SyncNt4HealthLocked();
         }
-        if (cam->pipeline) cam->pipeline->UpdateExtrinsics(next_ext);
-        {
-          std::lock_guard slk(cam->source_mu);
-          if (cam->synthetic_source) {
-            cam->synthetic_source->UpdateExtrinsics(next_ext);
+        if (cam->runner) {
+          if (auto pipe = cam->runner->pipeline()) {
+            pipe->UpdateExtrinsics(next_ext);
           }
+          cam->runner->WithSource([&](CameraSource* src) {
+            if (auto* syn = dynamic_cast<SyntheticCameraSource*>(src)) {
+              syn->UpdateExtrinsics(next_ext);
+            }
+          });
         }
         BumpStateVersion();
         SendJson(cfd, 200, BuildAppSnapshotJson());
@@ -5047,12 +5120,13 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
           if (copy_ctrl) cam->config.controls = src_cfg.controls;
           if (copy_cal) cam->config.calibrations = src_cfg.calibrations;
         }
-        if (copy_det && cam->pipeline) {
-          cam->pipeline->UpdateDetectorSettings(src_cfg.detector);
+        if (copy_det && cam->runner && cam->runner->pipeline()) {
+          cam->runner->pipeline()->UpdateDetectorSettings(src_cfg.detector);
         }
-        if (copy_ctrl) {
-          std::lock_guard slk(cam->source_mu);
-          if (cam->source) cam->source->SetControls(src_cfg.controls);
+        if (copy_ctrl && cam->runner) {
+          cam->runner->WithSource([&](CameraSource* s) {
+            if (s) s->SetControls(src_cfg.controls);
+          });
         }
         if (copy_cal) {
           SyncCameraCalibrationState(cam.get());
@@ -5070,9 +5144,10 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
         const auto j = body.empty() ? nlohmann::json::object()
                                     : nlohmann::json::parse(body);
         CameraMode mode;
-        {
-          std::lock_guard slk(cam->source_mu);
-          if (cam->source) mode = cam->source->NegotiatedMode();
+        if (cam->runner) {
+          cam->runner->WithSource([&](CameraSource* src) {
+            if (src) mode = src->NegotiatedMode();
+          });
         }
         CalibrationSessionOptions opts;
         opts.camera_key = cam->stable_key;
@@ -5134,10 +5209,14 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
         const int64_t now_ns = NowNs();
         CalibrationSampleResult sres;
         bool is_synthetic = false;
-        {
-          std::lock_guard slk(cam->source_mu);
-          is_synthetic = (cam->synthetic_source != nullptr);
+        if (cam->runner) {
+          cam->runner->WithSource([&](CameraSource* src) {
+            is_synthetic =
+                (dynamic_cast<SyntheticCameraSource*>(src) != nullptr);
+          });
         }
+        const auto rstats =
+            cam->runner ? cam->runner->GetStats() : CameraRunnerStats{};
         {
           std::lock_guard lk(cam->mu);
           if (!cam->calibration_session.IsActive()) {
@@ -5166,13 +5245,13 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
           } else {
             // Live camera: require fresh frame (<= 1.5s), deduplicate sequence
             // number, and verify resolution matches active session.
-            if (cam->frames_processed == 0 &&
+            if (rstats.frames_processed == 0 &&
                 cam->latest_result.sequence_number == 0) {
               SendJson(cfd, 400, {{"error", "No camera frame processed yet"}});
               return;
             }
-            if (cam->last_frame_rx_ns <= 0 ||
-                (now_ns - cam->last_frame_rx_ns) > kCalibrationMaxFrameAgeNs) {
+            if (rstats.last_frame_rx_ns <= 0 ||
+                (now_ns - rstats.last_frame_rx_ns) > kCalibrationMaxFrameAgeNs) {
               SendJson(cfd, 400,
                        {{"error",
                          "Camera frame is stale (> 1.5 s old); ensure camera "

@@ -22,12 +22,14 @@
 #include "adapters/networktables/nt4_adapter.hpp"
 #include "adapters/transport.hpp"
 #include "core/calibration_session.hpp"
+#include "core/camera_runner.hpp"
 #include "core/capture/camera_factory.hpp"
 #include "core/detector.hpp"
 #include "core/field_layout.hpp"
 #include "core/frame.hpp"
 #include "core/persistence.hpp"
 #include "core/recording.hpp"
+#include "core/recording_source.hpp"
 #include "core/system_health.hpp"
 #include "server/fusion_engine.hpp"
 #include "server/jpeg_encoder.hpp"
@@ -87,6 +89,9 @@ struct ServerConfig {
   bool demo_objects_enabled{true};
   std::string camera_device;  // Empty in demo mode (or enumerate all live cams)
   std::string camera_name{"front-left"};
+  std::filesystem::path replay_dir;  // Non-empty enables match-recording replay mode
+  double replay_fps{0.0};            // <= 0 preserves recorded inter-frame deltas
+  bool replay_loop{false};
   uint32_t width{1280};
   uint32_t height{720};
   double fps{30.0};
@@ -141,16 +146,7 @@ class VisionServer {
   struct CameraSlot {
     std::string stable_key;
     uint32_t camera_id{0};
-    std::atomic<bool> stop_requested{false};
-    std::mutex source_mu;  // Serializes Start/Stop/SetMode/hotplug rebind
-    std::unique_ptr<CameraSource> source;
-    SyntheticCameraSource* synthetic_source{nullptr};
-    FrameMailbox mailbox;
-    std::unique_ptr<VisionPipeline> pipeline;
-    std::thread worker_thread;
-    std::mutex worker_done_mu;
-    std::condition_variable worker_done_cv;
-    bool worker_done{false};
+    std::shared_ptr<vision::CameraRunner> runner;
 
     mutable std::mutex mu;
     bool persisted_offline{false};
@@ -161,21 +157,11 @@ class VisionServer {
     FrameResult latest_result;
     std::deque<FrameResult> recent_results;
     CameraTelemetry latest_telemetry;
-    std::vector<uint8_t> latest_gray;
-    uint32_t latest_w{0};
-    uint32_t latest_h{0};
+    std::shared_ptr<const Frame> latest_frame;
     uint32_t last_cal_check_w{0};
     uint32_t last_cal_check_h{0};
     std::optional<Pose2d> latest_truth;
-    uint64_t frames_captured{0};
-    uint64_t frames_processed{0};
-    int64_t started_ns{0};
     int64_t last_reopen_ns{0};
-    int64_t last_frame_rx_ns{0};
-    int64_t last_fps_window_ns{0};
-    uint64_t last_fps_frames{0};
-    double actual_fps{0.0};
-    bool fps_window_valid{false};
     int64_t identify_until_ns{0};
     bool port_swapped{false};
     bool calibrated_for_resolution{true};
@@ -231,8 +217,11 @@ class VisionServer {
     ClockFn clock_fn;
   };
 
-  static void CameraWorkerLoop(std::shared_ptr<CameraSlot> cam,
-                               std::shared_ptr<WorkerDeps> deps);
+  std::shared_ptr<vision::CameraRunner> CreateCameraRunnerForSlot(
+      const std::shared_ptr<CameraSlot>& slot,
+      PipelineConfig pcfg,
+      std::unique_ptr<CameraSource> initial_source,
+      bool enabled);
   void FusionAndNtLoop();
   void HotplugLoop();
   void AcceptLoop();
@@ -275,7 +264,9 @@ class VisionServer {
                               const std::string& path,
                               bool update_synthetic_sources);
   void ApplyImportedConfigLocked(const VisionConfig& imported);
-  static void SyncCameraCalibrationState(CameraSlot* cam);
+  static void SyncCameraCalibrationState(CameraSlot* cam,
+                                         uint32_t hint_w = 0,
+                                         uint32_t hint_h = 0);
   bool SaveConfigLocked(std::string* error_out = nullptr);
   void PopulateNt4LayoutFieldsLocked(nt4::NetworkTablesConfig& nt_cfg) const;
   void SyncNt4HealthLocked() const;
