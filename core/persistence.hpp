@@ -38,10 +38,12 @@ struct CalibrationRecord {
   double fy_uncertainty_px{0.0};
   double cx_uncertainty_px{0.0};
   double cy_uncertainty_px{0.0};
-  // "Good" (< 0.35 px), "Fair" (< 0.80 px), "Poor" (>= 0.80 px), or "Uncalibrated"
+  // "Good" (< 0.35 px), "Fair" (< 0.80 px), "Poor" (>= 0.80 px),
+  // "Unknown" (imported without RMSE), or "Uncalibrated"
   std::string quality_label{"Uncalibrated"};
   std::string timestamp_iso;
   uint32_t sample_count{0};
+  bool imported{false};
 
   nlohmann::json ToJson() const;
 };
@@ -139,6 +141,15 @@ bool PipelineStageSpecFromJson(const nlohmann::json& j, PipelineStageSpec* out,
                                std::string* error = nullptr);
 bool HasEnabledAprilTagStage(
     const std::vector<PipelineStageSpec>& specs) noexcept;
+
+// Validates that a CameraModel has physically plausible focal lengths and
+// principal point, does not fold inside the image/FOV, and passes unproject +
+// reproject round-trip checks. Used by both CalibrationSession and calibration
+// JSON importers.
+bool ValidateNonFoldingCameraModel(
+    const gpu_apriltags::CameraModel& cam,
+    const std::vector<std::array<double, 2>>& extra_check_points,
+    std::string* error = nullptr);
 
 bool CalibrationRecordFromJson(const nlohmann::json& j, CalibrationRecord* out,
                                std::string* error = nullptr);

@@ -2465,9 +2465,23 @@ struct CameraNode::Impl {
 
       const std::uint64_t update_seq_before =
           last_frame_update_seq_.load(std::memory_order_relaxed);
+      bool runner_threw = false;
       try {
         runner->RunStepOnce(serviced_ns);
-      } catch (const std::exception&) {
+      } catch (const std::exception& e) {
+        runner_threw = true;
+        std::fprintf(stderr, "%s: worker step threw: %s\n", node_name_.c_str(),
+                     e.what());
+      } catch (...) {
+        runner_threw = true;
+        std::fprintf(stderr, "%s: worker step threw unknown exception\n",
+                     node_name_.c_str());
+      }
+      if (runner_threw) {
+        stalls_.fetch_add(1, std::memory_order_relaxed);
+        std::lock_guard lock(mutex_);
+        PushFinished(Finished{
+            Completed{static_cast<std::uint64_t>(serviced_ns)}, 0, false});
       }
 
       if (stopping_.load(std::memory_order_seq_cst)) break;

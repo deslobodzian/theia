@@ -27,6 +27,7 @@ extern "C" {
 #include "core/frame.hpp"
 #include "core/gyro_history.hpp"
 #include "core/persistence.hpp"
+#include "core/pipeline_stage.hpp"
 #include "core/recording.hpp"
 #include "core/recording_source.hpp"
 #include "core/sha256.hpp"
@@ -2337,10 +2338,42 @@ TEST(Sha256Test, MatchesRfc6234Vectors) {
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
   EXPECT_EQ(Sha256Hex("abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-  // Two-block RFC 6234 test vector (56 bytes)
+  // Block/padding boundaries: 55, 56, 63, 64, 65 bytes + 112-byte RFC 6234 vector
+  EXPECT_EQ(Sha256Hex(std::string(55, 'a')),
+            "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318");
+  EXPECT_EQ(Sha256Hex(std::string(56, 'a')),
+            "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a");
   EXPECT_EQ(
       Sha256Hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
       "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+  EXPECT_EQ(Sha256Hex(std::string(63, 'a')),
+            "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34");
+  EXPECT_EQ(Sha256Hex(std::string(64, 'a')),
+            "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb");
+  EXPECT_EQ(Sha256Hex(std::string(65, 'a')),
+            "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0");
+  const std::string rfc112 =
+      "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmno"
+      "ijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+  EXPECT_EQ(Sha256Hex(rfc112),
+            "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1");
+
+  // Streaming Sha256State fed in odd chunk sizes matches single-shot digest.
+  Sha256State st;
+  for (size_t off = 0; off < rfc112.size(); off += 7) {
+    const size_t n = std::min<size_t>(7, rfc112.size() - off);
+    st.Update(reinterpret_cast<const uint8_t*>(rfc112.data() + off), n);
+  }
+  const auto digest = st.Finalize();
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string streamed_hex;
+  streamed_hex.reserve(64);
+  for (uint8_t b : digest) {
+    streamed_hex.push_back(kHex[b >> 4]);
+    streamed_hex.push_back(kHex[b & 0x0Fu]);
+  }
+  EXPECT_EQ(streamed_hex,
+            "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1");
 }
 
 TEST(FieldLayoutHashTest, DeterministicHashVersionAndSensitivity) {
@@ -2761,6 +2794,42 @@ TEST(PersistenceTest, OpenCvAndPhotonVisionImportExportRoundTripAndValidation) {
   nlohmann::json bad_pv_rmse = pv_bc;
   bad_pv_rmse["calRMSE"] = -0.5;
   EXPECT_FALSE(ImportPhotonVisionCalibrationJson(bad_pv_rmse, &bad_out, &err));
+
+  // 4. Reject physically implausible or folding imported camera models, and
+  //    mark missing reproj_error / calRMSE as "Unknown" + imported=true (never
+  //    0.0 -> "Good").
+  nlohmann::json folding_bc = cv_bc;
+  folding_bc["dist_coeffs"]["data"] = {-5.0, 0.0, 0.0, 0.0, 0.0};
+  EXPECT_FALSE(ImportOpenCvCalibrationJson(folding_bc, &bad_out, &err));
+
+  nlohmann::json tiny_fx = cv_bc;
+  tiny_fx["camera_matrix"]["data"][0] = 5.0;  // < 0.15 * 1280
+  EXPECT_FALSE(ImportOpenCvCalibrationJson(tiny_fx, &bad_out, &err));
+
+  nlohmann::json bad_cx = pv_bc;
+  bad_cx["cameraIntrinsics"]["data"][2] = 5000.0;  // far outside image
+  EXPECT_FALSE(ImportPhotonVisionCalibrationJson(bad_cx, &bad_out, &err));
+
+  EXPECT_TRUE(cv_bc_rt.imported);
+  EXPECT_EQ(cv_bc_rt.quality_label, "Unknown");
+  EXPECT_DOUBLE_EQ(cv_bc_rt.reproj_error_px, -1.0);
+  // Persisting and reloading an imported record with Unknown quality succeeds.
+  CalibrationRecord reloaded_unknown;
+  ASSERT_TRUE(
+      CalibrationRecordFromJson(cv_bc_rt.ToJson(), &reloaded_unknown, &err))
+      << err;
+  EXPECT_TRUE(reloaded_unknown.imported);
+  EXPECT_EQ(reloaded_unknown.quality_label, "Unknown");
+  EXPECT_DOUBLE_EQ(reloaded_unknown.reproj_error_px, -1.0);
+
+  nlohmann::json pv_no_rmse = pv_bc;
+  pv_no_rmse.erase("calRMSE");
+  CalibrationRecord pv_unknown;
+  ASSERT_TRUE(ImportPhotonVisionCalibrationJson(pv_no_rmse, &pv_unknown, &err))
+      << err;
+  EXPECT_TRUE(pv_unknown.imported);
+  EXPECT_EQ(pv_unknown.quality_label, "Unknown");
+  EXPECT_DOUBLE_EQ(pv_unknown.reproj_error_px, -1.0);
 }
 
 TEST(PersistenceTest, PipelineStagesRoundTripAndBackwardCompatibility) {
@@ -3380,6 +3449,132 @@ TEST(CameraRunnerTest, BoundedStopDetachesWedgedSourceAndClearsCallbacks) {
   // Release the wedged source cleanly before test exit.
   release_promise.set_value();
   std::this_thread::sleep_for(std::chrono::milliseconds(30));
+}
+
+TEST(PipelineStageTest, ThrowingStageAndHookFailFrameWithoutCrashing) {
+  class ThrowingStage final : public PipelineStage {
+   public:
+    std::string id() const override { return "boom"; }
+    std::string kind() const override { return "custom"; }
+    void Configure(const nlohmann::json&) override {}
+    void Process(const StageContext&, FrameResult&) override {
+      throw std::runtime_error("synthetic stage explosion");
+    }
+  };
+
+  PipelineConfig cfg;
+  cfg.camera_id = 0;
+  cfg.camera_name = "front-left";
+  cfg.detector.backend = "cpu";
+  cfg.camera_model =
+      gpu_apriltags::CameraModel::make_pinhole(100.0, 100.0, 32.0, 24.0, 64, 48);
+
+  VisionPipeline pipe(cfg);
+  pipe.SetStages({std::make_shared<ThrowingStage>()});
+
+  std::vector<uint8_t> gray(64 * 48, 128u);
+  FrameMetadata meta;
+  meta.width = 64;
+  meta.height = 48;
+  meta.stride = 64;
+  meta.format = PixelFormat::kGray8;
+  meta.capture_time_ns = 1'000'000'000LL;
+  const FrameResult res =
+      pipe.ProcessFrame(Frame::Borrowed(meta, gray.data(), gray.size()));
+  EXPECT_FALSE(res.success);
+  EXPECT_FALSE(res.pose.valid);
+  EXPECT_EQ(res.pose_trust, "invalid");
+  EXPECT_NE(res.error_message.find("synthetic stage explosion"),
+            std::string::npos);
+
+  // Also test throwing custom hook after a clean stage.
+  VisionPipeline hook_pipe(cfg);
+  hook_pipe.AddCustomDetector(
+      "bad_hook",
+      [](const Frame&, const uint8_t*) -> std::vector<GenericDetection> {
+        throw std::runtime_error("hook exploded");
+      });
+  const FrameResult hres =
+      hook_pipe.ProcessFrame(Frame::Borrowed(meta, gray.data(), gray.size()));
+  EXPECT_FALSE(hres.success);
+  EXPECT_FALSE(hres.pose.valid);
+  EXPECT_NE(hres.error_message.find("hook exploded"), std::string::npos);
+}
+
+TEST(RecordingSourceTest, MultiBootRecordingsSortChronologicallyByWallClock) {
+  const auto tmp_dir = UniqueTestTempDir("vision_multiboot_replay_test");
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  auto write_frame = [&](const std::string& stem, int64_t capture_ns,
+                         uint8_t fill_val) {
+    std::vector<uint8_t> gray(64 * 48, fill_val);
+    const auto bmp = EncodeGray8Bmp(gray.data(), 64, 48, 64);
+    {
+      std::ofstream out(tmp_dir / (stem + ".bmp"), std::ios::binary);
+      out.write(reinterpret_cast<const char*>(bmp.data()),
+                static_cast<std::streamsize>(bmp.size()));
+    }
+    nlohmann::json meta = {
+        {"camera_id", 0},
+        {"camera_name", "front-left"},
+        {"capture_ns", capture_ns},
+        {"width", 64},
+        {"height", 48},
+    };
+    std::ofstream jout(tmp_dir / (stem + ".json"));
+    jout << meta.dump(2);
+  };
+
+  // Boot 1 at 10:00:00Z has monotonic uptime 500 s; Boot 2 at 11:00:00Z
+  // rebooted so its monotonic uptime reset to 10 s (smaller raw PTS!).
+  write_frame("20261208T100000Z_00000000500000000000_front_left_sampled",
+              500'000'000'000LL, 40u);
+  write_frame("20261208T100000Z_00000000500040000000_front_left_sampled",
+              500'040'000'000LL, 80u);
+  write_frame("20261208T110000Z_00000000010000000000_front_left_sampled",
+              10'000'000'000LL, 160u);
+  write_frame("20261208T110000Z_00000000010040000000_front_left_sampled",
+              10'040'000'000LL, 220u);
+
+  CameraSourceConfig scfg;
+  scfg.camera_id = 0;
+  scfg.name = "front-left";
+  scfg.device_path = tmp_dir.string();
+  scfg.width = 64;
+  scfg.height = 48;
+  scfg.fps = 25.0;
+
+  RecordedCameraSource::Options opts;
+  opts.pacing = RecordedCameraSource::Pacing::kManual;
+  opts.loop = false;
+  opts.replay_fps = 0.0;
+  opts.recording_camera_name = "front-left";
+
+  RecordedCameraSource src(scfg, opts);
+  std::vector<uint8_t> observed_fills;
+  std::vector<int64_t> observed_ts;
+  src.SetFrameCallback([&](const Frame& f) {
+    observed_fills.push_back(f.data()[0]);
+    observed_ts.push_back(f.capture_time_ns());
+  });
+  ASSERT_TRUE(src.Start());
+  for (int step = 0; step < 20 && observed_fills.size() < 4u; ++step) {
+    src.DeliverUntil(1'000'000'000LL + step * 40'000'000LL, 4);
+  }
+  src.Stop();
+
+  ASSERT_EQ(observed_fills.size(), 4u);
+  EXPECT_EQ(observed_fills[0], 40u);
+  EXPECT_EQ(observed_fills[1], 80u);
+  EXPECT_EQ(observed_fills[2], 160u);
+  EXPECT_EQ(observed_fills[3], 220u);
+  // Emitted capture timestamps stay strictly monotonic even across reboot reset!
+  ASSERT_EQ(observed_ts.size(), 4u);
+  for (size_t i = 1; i < observed_ts.size(); ++i) {
+    EXPECT_GT(observed_ts[i], observed_ts[i - 1]);
+  }
+  std::filesystem::remove_all(tmp_dir);
 }
 
 }  // namespace

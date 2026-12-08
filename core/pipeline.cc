@@ -711,7 +711,25 @@ FrameResult VisionPipeline::ProcessFrame(
   for (const auto& stage : stages_copy) {
     if (!stage) continue;
     result.success = true;
-    stage->Process(ctx, result);
+    try {
+      stage->Process(ctx, result);
+    } catch (const std::exception& e) {
+      result.success = false;
+      result.pose.valid = false;
+      result.pose_trust = "invalid";
+      result.error_message =
+          "pipeline stage '" + stage->id() + "' threw: " + e.what();
+      finalize_timing();
+      return result;
+    } catch (...) {
+      result.success = false;
+      result.pose.valid = false;
+      result.pose_trust = "invalid";
+      result.error_message =
+          "pipeline stage '" + stage->id() + "' threw unknown exception";
+      finalize_timing();
+      return result;
+    }
     if (auto at = std::dynamic_pointer_cast<AprilTagStage>(stage)) {
       ran_apriltag = true;
       const std::string bname = at->ActiveBackendName();
@@ -728,10 +746,28 @@ FrameResult VisionPipeline::ProcessFrame(
 
   for (const auto& [name, hook] : custom_hooks) {
     if (!hook) continue;
-    auto extra = hook(frame, gray);
-    result.objects.insert(result.objects.end(),
-                          std::make_move_iterator(extra.begin()),
-                          std::make_move_iterator(extra.end()));
+    try {
+      auto extra = hook(frame, gray);
+      result.objects.insert(result.objects.end(),
+                            std::make_move_iterator(extra.begin()),
+                            std::make_move_iterator(extra.end()));
+    } catch (const std::exception& e) {
+      result.success = false;
+      result.pose.valid = false;
+      result.pose_trust = "invalid";
+      result.error_message =
+          "pipeline hook '" + name + "' threw: " + e.what();
+      finalize_timing();
+      return result;
+    } catch (...) {
+      result.success = false;
+      result.pose.valid = false;
+      result.pose_trust = "invalid";
+      result.error_message =
+          "pipeline hook '" + name + "' threw unknown exception";
+      finalize_timing();
+      return result;
+    }
   }
 
   if (!ran_apriltag) {

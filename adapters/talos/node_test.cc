@@ -3545,5 +3545,60 @@ TEST(TalosCameraNodeTest,
   }
 }
 
+class ThrowingTestBackend final : public vision::DetectorBackend {
+ public:
+  std::string name() const override { return "throwing-test"; }
+  bool is_gpu() const override { return false; }
+  void UpdateSettings(const vision::DetectorSettings&) override {}
+  vision::BackendDetectionOutput Detect(
+      const uint8_t*, uint32_t, uint32_t, uint32_t,
+      const gpu_apriltags::CameraModel&) override {
+    throw std::runtime_error("backend boom");
+  }
+};
+
+struct ThrowingLiveNode : CameraNode {
+  inline static std::shared_ptr<FakeCameraDevice> device;
+  explicit ThrowingLiveNode(talos::Node& node)
+      : CameraNode(
+            node, std::nullopt,
+            [d = device](const vision::CameraSourceConfig& cfg) {
+              return std::make_unique<FakeCameraSource>(d, cfg);
+            },
+            std::make_shared<ThrowingTestBackend>()) {}
+};
+
+TEST(TalosCameraNodeTest, ThrowingDetectorBackendFailsClosedWithoutCrash) {
+  auto device = std::make_shared<FakeCameraDevice>();
+  ThrowingLiveNode::device = device;
+  auto sim = MakeSim(/*rasterize=*/false,
+                     "device = \"fake\"\nframe_timeout_us = 10000000\n",
+                     "period_us = 1000\n");
+  auto& cam = sim.add<ThrowingLiveNode>("front_left_camera");
+  device->pixels = std::make_shared<std::vector<std::uint8_t>>(1280 * 800, 128u);
+
+  sim.pause("front_left_camera", 100ms);
+  sim.step(100ms);
+  ASSERT_TRUE(AdvanceLiveUntil(sim, cam, [&] { return device->starts == 1; }));
+  AdvanceLive(sim, cam, 10);
+
+  device->Emit(sim.now().nanos() - 5'000'000LL,
+               vision::TimestampKind::kExposure);
+  ASSERT_TRUE(AdvanceLiveUntil(sim, cam, [&] {
+    const auto st =
+        sim.latest<vision::VisionStatus>("/front_left_camera/status");
+    return st && st->frames_processed_count() == 1;
+  }));
+
+  const auto st =
+      sim.latest<vision::VisionStatus>("/front_left_camera/status");
+  ASSERT_TRUE(st.has_value());
+  EXPECT_FALSE(st->healthy());
+  const auto obs =
+      sim.latest<geometry::PoseObservation>("/front_left_camera/state");
+  ASSERT_TRUE(obs.has_value());
+  EXPECT_FALSE(obs->valid());
+}
+
 }  // namespace
 }  // namespace talos_vision

@@ -260,11 +260,155 @@ bool WriteAllFd(int fd, const char* data, size_t len) {
 
 std::string QualityLabelFromReprojError(double reproj_error_px) {
   if (!std::isfinite(reproj_error_px) || reproj_error_px < 0.0) {
-    return "Poor";
+    return "Unknown";
   }
   if (reproj_error_px < 0.35) return "Good";
   if (reproj_error_px < 0.80) return "Fair";
   return "Poor";
+}
+
+bool ValidateNonFoldingCameraModel(
+    const gpu_apriltags::CameraModel& cam,
+    const std::vector<std::array<double, 2>>& extra_check_points,
+    std::string* err) {
+  const double W = static_cast<double>(cam.width);
+  const double H = static_cast<double>(cam.height);
+  if (!(W > 0.0 && H > 0.0) || !std::isfinite(cam.fx) ||
+      !std::isfinite(cam.fy) || !std::isfinite(cam.cx) ||
+      !std::isfinite(cam.cy)) {
+    if (err) *err = "non-finite camera intrinsics";
+    return false;
+  }
+  if (cam.fx < 0.15 * W || cam.fx > 10.0 * W || cam.fy < 0.15 * H ||
+      cam.fy > 10.0 * H) {
+    if (err) *err = "focal length out of physically plausible bounds";
+    return false;
+  }
+  if (cam.cx < -0.25 * W || cam.cx > 1.25 * W || cam.cy < -0.25 * H ||
+      cam.cy > 1.25 * H) {
+    if (err) *err = "principal point outside plausible bounds";
+    return false;
+  }
+
+  std::vector<std::array<double, 2>> check_pts;
+  if (cam.distortion_model != gpu_apriltags::DistortionModel::KannalaBrandt) {
+    check_pts = {
+        {0.5 * W, 0.0},
+        {W - 1.0, 0.5 * H},
+        {0.5 * W, H - 1.0},
+        {0.0, 0.5 * H},
+        {0.0, 0.0},
+        {W - 1.0, 0.0},
+        {W - 1.0, H - 1.0},
+        {0.0, H - 1.0},
+    };
+  } else if (!extra_check_points.empty()) {
+    double max_obs_rd = 0.0;
+    check_pts.reserve(extra_check_points.size() + 8);
+    for (const auto& pt : extra_check_points) {
+      check_pts.push_back(pt);
+      const double rd =
+          std::hypot((pt[0] - cam.cx) / cam.fx, (pt[1] - cam.cy) / cam.fy);
+      max_obs_rd = std::max(max_obs_rd, rd);
+    }
+    const double margin_rd = max_obs_rd * 1.05;
+    if (margin_rd > 1e-4) {
+      for (int k = 0; k < 8; ++k) {
+        const double ang =
+            static_cast<double>(k) * (3.14159265358979323846 / 4.0);
+        const double u = std::clamp(cam.cx + cam.fx * margin_rd * std::cos(ang),
+                                    0.0, W - 1.0);
+        const double v = std::clamp(cam.cy + cam.fy * margin_rd * std::sin(ang),
+                                    0.0, H - 1.0);
+        check_pts.push_back({u, v});
+      }
+    }
+  } else {
+    // Imported fisheye model with no sample points: probe center + 8-point
+    // interior circle covering 70% of the inscribed image radius.
+    const double radius = 0.35 * std::min(W, H);
+    check_pts.push_back({std::clamp(cam.cx, 0.0, W - 1.0),
+                         std::clamp(cam.cy, 0.0, H - 1.0)});
+    for (int k = 0; k < 8; ++k) {
+      const double ang =
+          static_cast<double>(k) * (3.14159265358979323846 / 4.0);
+      const double u = std::clamp(cam.cx + radius * std::cos(ang), 0.0, W - 1.0);
+      const double v = std::clamp(cam.cy + radius * std::sin(ang), 0.0, H - 1.0);
+      check_pts.push_back({u, v});
+    }
+  }
+
+  double max_ray_r = 0.0;
+  for (const auto& uv : check_pts) {
+    const auto ray = cam.unproject(uv[0], uv[1]);
+    if (!std::isfinite(ray[0]) || !std::isfinite(ray[1]) ||
+        !std::isfinite(ray[2]) || !(ray[2] > 0.0)) {
+      if (err) *err = "camera model failed unproject validity check";
+      return false;
+    }
+    const auto pr = cam.project(ray);
+    if (!pr.valid || std::hypot(pr.u - uv[0], pr.v - uv[1]) > 2.0) {
+      if (err) *err = "camera model folds or fails corner unproject round-trip";
+      return false;
+    }
+    max_ray_r = std::max(max_ray_r, std::hypot(ray[0], ray[1]));
+  }
+  if (!std::isfinite(max_ray_r) || max_ray_r > 25.0) {
+    if (err) *err = "camera model corner unprojection diverges";
+    return false;
+  }
+
+  if (cam.distortion_model == gpu_apriltags::DistortionModel::BrownConrady) {
+    const std::array<std::array<double, 2>, 4> corners = {{
+        {0.0, 0.0},
+        {W - 1.0, 0.0},
+        {W - 1.0, H - 1.0},
+        {0.0, H - 1.0},
+    }};
+    for (int c = 0; c < 4; ++c) {
+      const auto ray = cam.unproject(corners[static_cast<size_t>(c)][0],
+                                     corners[static_cast<size_t>(c)][1]);
+      double prev_r_px = -1.0;
+      for (int s = 1; s <= 4; ++s) {
+        const double frac = 0.25 * static_cast<double>(s);
+        const double nx = frac * ray[0];
+        const double ny = frac * ray[1];
+        double xd = 0.0, yd = 0.0;
+        std::array<double, 4> Jd{};
+        cam.distort_normalized(nx, ny, xd, yd, &Jd);
+        const double det_j = Jd[0] * Jd[3] - Jd[1] * Jd[2];
+        if (!std::isfinite(det_j) || det_j <= 0.05) {
+          if (err) *err = "Brown-Conrady model folds inside image frame";
+          return false;
+        }
+        const double r_px = std::hypot(cam.fx * xd, cam.fy * yd);
+        if (!std::isfinite(r_px) || r_px <= prev_r_px) {
+          if (err) *err = "Brown-Conrady distortion is non-monotone";
+          return false;
+        }
+        prev_r_px = r_px;
+      }
+    }
+  } else if (cam.distortion_model ==
+             gpu_apriltags::DistortionModel::KannalaBrandt) {
+    const double max_theta = std::atan(max_ray_r);
+    for (int s = 1; s <= 8; ++s) {
+      const double theta = max_theta * (static_cast<double>(s) / 8.0);
+      const double t2 = theta * theta;
+      const double t4 = t2 * t2;
+      const double t6 = t4 * t2;
+      const double t8 = t4 * t4;
+      const double dtheta_d = 1.0 + 3.0 * cam.fisheye_k[0] * t2 +
+                              5.0 * cam.fisheye_k[1] * t4 +
+                              7.0 * cam.fisheye_k[2] * t6 +
+                              9.0 * cam.fisheye_k[3] * t8;
+      if (!std::isfinite(dtheta_d) || dtheta_d <= 0.05) {
+        if (err) *err = "Kannala-Brandt fisheye model folds inside FOV";
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 std::string CurrentUtcIso8601() {
@@ -772,6 +916,7 @@ nlohmann::json CalibrationRecord::ToJson() const {
   j["quality_label"] = quality_label;
   j["timestamp_iso"] = timestamp_iso;
   j["sample_count"] = sample_count;
+  j["imported"] = imported;
   return j;
 }
 
@@ -790,9 +935,25 @@ bool CalibrationRecordFromJson(const nlohmann::json& j, CalibrationRecord* out,
   if (!CameraModelFromJson(model_json, &rec.camera_model, error)) {
     return false;
   }
+  if (j.contains("imported")) {
+    if (!j["imported"].is_boolean()) {
+      if (error) *error = "calibration.imported must be a boolean";
+      return false;
+    }
+    rec.imported = j["imported"].get<bool>();
+  }
+  const bool explicit_unknown_label =
+      j.contains("quality_label") && j["quality_label"].is_string() &&
+      j["quality_label"].get<std::string>() == "Unknown";
   if (j.contains("reproj_error_px")) {
-    if (!IsFiniteNumber(j["reproj_error_px"], &rec.reproj_error_px) ||
-        rec.reproj_error_px < 0.0) {
+    if (!IsFiniteNumber(j["reproj_error_px"], &rec.reproj_error_px)) {
+      if (error) *error = "calibration.reproj_error_px must be a finite number";
+      return false;
+    }
+    const bool allow_unknown_sentinel =
+        (rec.reproj_error_px == -1.0) &&
+        (rec.imported || explicit_unknown_label);
+    if (rec.reproj_error_px < 0.0 && !allow_unknown_sentinel) {
       if (error) *error = "calibration.reproj_error_px must be non-negative";
       return false;
     }
@@ -827,9 +988,11 @@ bool CalibrationRecordFromJson(const nlohmann::json& j, CalibrationRecord* out,
   if (j.contains("quality_label") && j["quality_label"].is_string()) {
     rec.quality_label = j["quality_label"].get<std::string>();
     if (rec.quality_label != "Good" && rec.quality_label != "Fair" &&
-        rec.quality_label != "Poor" && rec.quality_label != "Uncalibrated") {
+        rec.quality_label != "Poor" && rec.quality_label != "Unknown" &&
+        rec.quality_label != "Uncalibrated") {
       if (error) {
-        *error = "calibration.quality_label must be Good, Fair, Poor, or Uncalibrated";
+        *error =
+            "calibration.quality_label must be Good, Fair, Poor, Unknown, or Uncalibrated";
       }
       return false;
     }
@@ -932,17 +1095,24 @@ bool ImportOpenCvCalibrationJson(const nlohmann::json& j,
   if (!ApplyDistCoeffsToModel(model, coeffs, cam, error)) {
     return false;
   }
+  if (!ValidateNonFoldingCameraModel(cam, {}, error)) {
+    return false;
+  }
 
   CalibrationRecord rec;
   rec.camera_model = cam;
+  rec.imported = true;
   if (j.contains("reproj_error_px")) {
     if (!IsFiniteNumber(j["reproj_error_px"], &rec.reproj_error_px) ||
         rec.reproj_error_px < 0.0) {
       if (error) *error = "OpenCV calibration reproj_error_px must be non-negative";
       return false;
     }
+    rec.quality_label = QualityLabelFromReprojError(rec.reproj_error_px);
+  } else {
+    rec.reproj_error_px = -1.0;
+    rec.quality_label = "Unknown";
   }
-  rec.quality_label = QualityLabelFromReprojError(rec.reproj_error_px);
   rec.timestamp_iso = CurrentUtcIso8601();
   *out = std::move(rec);
   return true;
@@ -1046,17 +1216,24 @@ bool ImportPhotonVisionCalibrationJson(const nlohmann::json& j,
   if (!ApplyDistCoeffsToModel(model, coeffs, cam, error)) {
     return false;
   }
+  if (!ValidateNonFoldingCameraModel(cam, {}, error)) {
+    return false;
+  }
 
   CalibrationRecord rec;
   rec.camera_model = cam;
+  rec.imported = true;
   if (j.contains("calRMSE")) {
     if (!IsFiniteNumber(j["calRMSE"], &rec.reproj_error_px) ||
         rec.reproj_error_px < 0.0) {
       if (error) *error = "PhotonVision calRMSE must be non-negative";
       return false;
     }
+    rec.quality_label = QualityLabelFromReprojError(rec.reproj_error_px);
+  } else {
+    rec.reproj_error_px = -1.0;
+    rec.quality_label = "Unknown";
   }
-  rec.quality_label = QualityLabelFromReprojError(rec.reproj_error_px);
   rec.timestamp_iso = CurrentUtcIso8601();
   *out = std::move(rec);
   return true;

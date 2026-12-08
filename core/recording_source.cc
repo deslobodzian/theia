@@ -222,6 +222,36 @@ bool ParseCsvTimestamps(const std::filesystem::path& dir,
   return true;
 }
 
+bool HasWallClockFilenamePrefix(std::string_view fname) noexcept {
+  // Matches FrameRecorder's UTC prefix: YYYYMMDDTHHMMSSZ_
+  if (fname.size() < 17) return false;
+  for (size_t i = 0; i < 8; ++i) {
+    if (!std::isdigit(static_cast<unsigned char>(fname[i]))) return false;
+  }
+  if (fname[8] != 'T') return false;
+  for (size_t i = 9; i < 15; ++i) {
+    if (!std::isdigit(static_cast<unsigned char>(fname[i]))) return false;
+  }
+  return fname[15] == 'Z' && fname[16] == '_';
+}
+
+bool CompareRecordedFrameChronological(const std::filesystem::path& path_a,
+                                       int64_t pts_a,
+                                       const std::filesystem::path& path_b,
+                                       int64_t pts_b) {
+  const std::string fa = path_a.filename().string();
+  const std::string fb = path_b.filename().string();
+  if (HasWallClockFilenamePrefix(fa) && HasWallClockFilenamePrefix(fb)) {
+    const std::string_view pa(fa.data(), 16);
+    const std::string_view pb(fb.data(), 16);
+    if (pa != pb) return pa < pb;
+    if (pts_a != pts_b) return pts_a < pts_b;
+    return fa < fb;
+  }
+  if (pts_a != pts_b) return pts_a < pts_b;
+  return fa < fb;
+}
+
 }  // namespace
 
 std::vector<RecordedCameraInfo> DiscoverRecordedCameras(
@@ -461,17 +491,28 @@ struct RecordedCameraSource::Impl {
         entries[i].rel_ns = static_cast<int64_t>(i) * step_ns;
       }
     } else {
+      constexpr int64_t kMaxContinuousStepNs = 60'000'000'000LL;  // 60 s
       if (entries.size() >= 2) {
-        const int64_t span = entries.back().pts_ns - entries.front().pts_ns;
-        if (span > 0) {
-          mean_period_ns =
-              span / static_cast<int64_t>(entries.size() - 1);
+        int64_t pos_sum = 0;
+        size_t pos_count = 0;
+        for (size_t i = 1; i < entries.size(); ++i) {
+          const int64_t dt = entries[i].pts_ns - entries[i - 1].pts_ns;
+          if (dt > 0 && dt <= kMaxContinuousStepNs) {
+            pos_sum += dt;
+            ++pos_count;
+          }
+        }
+        if (pos_count > 0) {
+          mean_period_ns = pos_sum / static_cast<int64_t>(pos_count);
         }
       }
       mean_period_ns = std::max<int64_t>(1'000'000LL, mean_period_ns);
-      const int64_t base_pts = entries.front().pts_ns;
-      for (auto& e : entries) {
-        e.rel_ns = std::max<int64_t>(0, e.pts_ns - base_pts);
+      entries[0].rel_ns = 0;
+      for (size_t i = 1; i < entries.size(); ++i) {
+        const int64_t dt = entries[i].pts_ns - entries[i - 1].pts_ns;
+        const int64_t step =
+            (dt >= 0 && dt <= kMaxContinuousStepNs) ? dt : mean_period_ns;
+        entries[i].rel_ns = entries[i - 1].rel_ns + step;
       }
     }
 
@@ -746,9 +787,14 @@ struct RecordedCameraSource::Impl {
           }
         }
         if (!out->empty()) {
-          std::stable_sort(
-              out->begin(), out->end(),
-              [](const Entry& a, const Entry& b) { return a.pts_ns < b.pts_ns; });
+          // Sort multi-boot FrameRecorder recordings chronologically by UTC
+          // wall-clock filename prefix first (not raw monotonic PTS, which
+          // resets across reboots), breaking ties within a second by PTS.
+          std::stable_sort(out->begin(), out->end(),
+                           [](const Entry& a, const Entry& b) {
+                             return CompareRecordedFrameChronological(
+                                 a.path, a.pts_ns, b.path, b.pts_ns);
+                           });
         }
       } else {
         std::vector<std::filesystem::path> files;
@@ -822,11 +868,7 @@ struct RecordedCameraSource::Impl {
       }
       const __int128 loop_offset =
           static_cast<__int128>(loop_idx) * static_cast<__int128>(end_rel_ns);
-      const __int128 delta =
-          (options_.replay_fps > 0.0)
-              ? static_cast<__int128>(rel_ns)
-              : (static_cast<__int128>(pts_ns) -
-                 static_cast<__int128>(*first_pts_ns_));
+      const __int128 delta = static_cast<__int128>(rel_ns);
       const __int128 sum =
           static_cast<__int128>(*first_emit_node_ns_) + loop_offset + delta;
       mapped_ns = static_cast<int64_t>(std::clamp<__int128>(
