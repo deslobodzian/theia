@@ -1616,7 +1616,7 @@ bool VisionServer::Start() {
       }
 
       slot->config = ccfg;
-      const auto* active_cal = ccfg.FindCalibration(w, h);
+      const auto* active_cal = ccfg.FindUsableCalibration(w, h);
       slot->calibrated_for_resolution = (active_cal != nullptr);
 
       PipelineConfig pcfg;
@@ -1718,7 +1718,7 @@ bool VisionServer::Start() {
           if (ccfg.HasValidExtrinsics()) {
             sopts.extrinsics = *ccfg.extrinsics;
           }
-          if (const auto* cal = ccfg.FindCalibration(
+          if (const auto* cal = ccfg.FindUsableCalibration(
                   ccfg.requested_mode.width, ccfg.requested_mode.height)) {
             sopts.camera_model = cal->camera_model;
           }
@@ -1726,7 +1726,7 @@ bool VisionServer::Start() {
       }
 
       slot->config = ccfg;
-      const auto* active_cal = ccfg.FindCalibration(
+      const auto* active_cal = ccfg.FindUsableCalibration(
           ccfg.requested_mode.width, ccfg.requested_mode.height);
       slot->calibrated_for_resolution = (active_cal != nullptr);
 
@@ -1821,7 +1821,7 @@ bool VisionServer::Start() {
         }
       }
       slot->config = ccfg;
-      const auto* active_cal = ccfg.FindCalibration(
+      const auto* active_cal = ccfg.FindUsableCalibration(
           ccfg.requested_mode.width, ccfg.requested_mode.height);
       slot->calibrated_for_resolution = (active_cal != nullptr);
 
@@ -1864,7 +1864,7 @@ bool VisionServer::Start() {
       slot->persisted_offline = true;
       slot->config = pentry;
       slot->config.stable_key = pkey;
-      const auto* active_cal = pentry.FindCalibration(
+      const auto* active_cal = pentry.FindUsableCalibration(
           pentry.requested_mode.width, pentry.requested_mode.height);
       slot->calibrated_for_resolution = (active_cal != nullptr);
 
@@ -2299,7 +2299,7 @@ void VisionServer::SyncCameraCalibrationState(CameraSlot* cam,
     std::lock_guard lk(cam->mu);
     if (w == 0) w = mode.width > 0 ? mode.width : cam->config.requested_mode.width;
     if (h == 0) h = mode.height > 0 ? mode.height : cam->config.requested_mode.height;
-    const auto* cal = cam->config.FindCalibration(w, h);
+    const auto* cal = cam->config.FindUsableCalibration(w, h);
     is_cal = (cal != nullptr);
     cam->calibrated_for_resolution = is_cal;
     cam->last_cal_check_w = w;
@@ -2418,7 +2418,7 @@ void VisionServer::FusionAndNtLoop() {
                                                : cam->config.requested_mode.width;
         const uint32_t mh = neg_mode.height > 0 ? neg_mode.height
                                                 : cam->config.requested_mode.height;
-        if (const auto* cal = cam->config.FindCalibration(mw, mh)) {
+        if (const auto* cal = cam->config.FindUsableCalibration(mw, mh)) {
           in.camera_model = cal->camera_model;
         } else {
           in.camera_model = DefaultCameraModelForSize(mw, mh);
@@ -3849,6 +3849,17 @@ bool VisionServer::ApplyImportedConfigLocked(const VisionConfig& imported,
     auto it = imported.cameras.find(cam->stable_key);
     if (it == imported.cameras.end()) continue;
     const auto& src = it->second;
+    for (const auto& [res_key, cal] : src.calibrations) {
+      if (IsPoorCalibrationQuality(cal)) {
+        if (error) {
+          *error = "camera '" + cam->stable_key + "' calibration '" + res_key +
+                   "' has Poor quality (label='" + cal.quality_label +
+                   "', reproj_error_px=" + std::to_string(cal.reproj_error_px) +
+                   "); refusing to import poor calibration";
+        }
+        return false;
+      }
+    }
     if (src.pipeline_stages.size() > kMaxPipelineStages) {
       if (error) {
         *error = "camera '" + cam->stable_key +
@@ -3991,8 +4002,8 @@ bool VisionServer::ApplyImportedConfigLocked(const VisionConfig& imported,
           if (HasValidExtrinsics(next_ext)) {
             syn->UpdateExtrinsics(*next_ext);
           }
-          if (const auto* cal = src.FindCalibration(src.requested_mode.width,
-                                                    src.requested_mode.height)) {
+          if (const auto* cal = src.FindUsableCalibration(
+                  src.requested_mode.width, src.requested_mode.height)) {
             syn->UpdateCameraModel(cal->camera_model);
           }
         }
@@ -5701,6 +5712,13 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
           SendJson(cfd, 400, {{"error", err.empty() ? "Invalid calibration JSON" : err}});
           return;
         }
+        if (IsPoorCalibrationQuality(rec)) {
+          SendJson(cfd, 400,
+                   {{"error",
+                     "Imported calibration quality is Poor; refusing to apply "
+                     "poor calibration"}});
+          return;
+        }
         const std::string res_key = CameraConfigEntry::ResolutionKey(
             static_cast<uint32_t>(rec.camera_model.width),
             static_cast<uint32_t>(rec.camera_model.height));
@@ -5720,10 +5738,17 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
           }
         }
         BumpStateVersion();
-        SendJson(cfd, 200,
-                 {{"ok", true},
-                  {"resolution", res_key},
-                  {"calibration_record", rec.ToJson()}});
+        nlohmann::json resp = {
+            {"ok", true},
+            {"resolution", res_key},
+            {"calibration_record", rec.ToJson()},
+        };
+        if (rec.quality_label == "Unknown") {
+          resp["quality_warning"] =
+              "Imported calibration has unknown RMS reprojection error; verify "
+              "accuracy before competition";
+        }
+        SendJson(cfd, 200, std::move(resp));
       } catch (const std::exception& e) {
         SendJson(cfd, 400, {{"error", e.what()}});
       }

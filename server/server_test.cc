@@ -2913,6 +2913,53 @@ TEST(VisionServerTest,
   EXPECT_TRUE(imp_pv_j.value("ok", false));
   EXPECT_EQ(imp_pv_j.value("resolution", ""), "1280x720");
   EXPECT_DOUBLE_EQ(imp_pv_j["calibration_record"]["fx"].get<double>(), 812.5);
+  EXPECT_FALSE(imp_pv_j.contains("quality_warning"));
+
+  // Poor calibration imports (>= 0.80 px RMS) MUST be refused on both
+  // /calibrate/import (OpenCV + PhotonVision) and /api/config/import without
+  // overwriting the active calibration.
+  nlohmann::json poor_pv = custom_pv;
+  poor_pv["cameraIntrinsics"]["data"] = {
+      777.0, 0.0, 640.0, 0.0, 777.0, 360.0, 0.0, 0.0, 1.0};
+  poor_pv["calRMSE"] = 5.0;
+  EXPECT_EQ(DoHttp(port, "POST",
+                   "/api/cameras/" + cam_key + "/calibrate/import",
+                   poor_pv.dump())
+                .status,
+            400);
+
+  nlohmann::json poor_cv = custom_cv;
+  poor_cv["reproj_error_px"] = 0.80;
+  EXPECT_EQ(DoHttp(port, "POST",
+                   "/api/cameras/" + cam_key + "/calibrate/import",
+                   nlohmann::json{{"format", "opencv"}, {"data", poor_cv}}.dump())
+                .status,
+            400);
+
+  nlohmann::json exported_cfg =
+      nlohmann::json::parse(DoHttp(port, "GET", "/api/config/export").body);
+  nlohmann::json poor_cfg_imp = exported_cfg;
+  poor_cfg_imp["cameras"][cam_key]["calibrations"]["1280x720"]["reproj_error_px"] =
+      5.0;
+  poor_cfg_imp["cameras"][cam_key]["calibrations"]["1280x720"]["quality_label"] =
+      "Good";  // even a spoofed Good label with 5.0 px RMS must be refused!
+  EXPECT_EQ(
+      DoHttp(port, "POST", "/api/config/import", poor_cfg_imp.dump()).status,
+      400);
+
+  // Unknown RMS import (missing calRMSE) is allowed with explicit quality_warning.
+  nlohmann::json unknown_pv = custom_pv;
+  unknown_pv.erase("calRMSE");
+  unknown_pv["resolution"] = {{"width", 800}, {"height", 600}};
+  unknown_pv["cameraIntrinsics"]["data"] = {
+      600.0, 0.0, 400.0, 0.0, 600.0, 300.0, 0.0, 0.0, 1.0};
+  auto imp_unknown = DoHttp(port, "POST",
+                            "/api/cameras/" + cam_key + "/calibrate/import",
+                            unknown_pv.dump());
+  ASSERT_EQ(imp_unknown.status, 200) << imp_unknown.body;
+  auto imp_unknown_j = nlohmann::json::parse(imp_unknown.body);
+  EXPECT_EQ(imp_unknown_j["calibration_record"]["quality_label"], "Unknown");
+  EXPECT_TRUE(imp_unknown_j.contains("quality_warning"));
 
   VisionConfig persisted_cfg;
   std::string perr;
@@ -2920,6 +2967,7 @@ TEST(VisionServerTest,
   ASSERT_TRUE(persisted_cfg.cameras.count(cam_key) == 1);
   ASSERT_TRUE(persisted_cfg.cameras[cam_key].calibrations.count("640x480") == 1);
   ASSERT_TRUE(persisted_cfg.cameras[cam_key].calibrations.count("1280x720") == 1);
+  ASSERT_TRUE(persisted_cfg.cameras[cam_key].calibrations.count("800x600") == 1);
   EXPECT_DOUBLE_EQ(
       persisted_cfg.cameras[cam_key].calibrations["1280x720"].camera_model.fx,
       812.5);
@@ -2958,6 +3006,45 @@ TEST(VisionServerTest,
             200);
 
   srv.Stop();
+
+  // 6. Hand-edited disk config with a Poor calibration (5.0 px RMS) MUST boot
+  //    with calibrated_for_resolution=false and publish NO valid poses.
+  {
+    nlohmann::json disk_poor;
+    {
+      std::ifstream in(cfg.config_path);
+      in >> disk_poor;
+    }
+    disk_poor["cameras"][cam_key]["calibrations"]["1280x720"]["reproj_error_px"] =
+        5.0;
+    disk_poor["cameras"][cam_key]["calibrations"]["1280x720"]["quality_label"] =
+        "Poor";
+    {
+      std::ofstream out(cfg.config_path);
+      out << disk_poor.dump(2);
+    }
+
+    ServerConfig cfg2 = cfg;
+    cfg2.record_dir = tmp_root / "rec_poor_disk";
+    cfg2.load_persisted_config = true;
+    VisionServer srv2(cfg2);
+    ASSERT_TRUE(srv2.Start());
+    const uint16_t port2 = srv2.bound_port();
+    nlohmann::json st2;
+    for (int i = 0; i < 60; ++i) {
+      st2 = nlohmann::json::parse(DoHttp(port2, "GET", "/api/state").body);
+      if (!st2["cameras"].empty() &&
+          st2["cameras"][0]["frames_processed"].get<uint64_t>() >= 1u) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    ASSERT_FALSE(st2["cameras"].empty());
+    EXPECT_FALSE(st2["cameras"][0]["calibrated_for_resolution"].get<bool>());
+    EXPECT_FALSE(st2["fusion"]["valid"].get<bool>());
+    srv2.Stop();
+  }
+
   std::filesystem::remove_all(tmp_root);
 }
 

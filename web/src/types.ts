@@ -296,6 +296,7 @@ export interface ImportCalibrationResponse {
   ok: boolean;
   resolution: string;
   calibration_record: CameraCalibrationEntry;
+  quality_warning?: string;
 }
 
 export interface CalibrationSessionState {

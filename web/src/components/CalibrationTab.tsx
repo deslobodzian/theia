@@ -295,8 +295,13 @@ export function CalibrationTab({
           res.calibration_record.reproj_error_px >= 0
             ? `${res.calibration_record.reproj_error_px.toFixed(3)} px RMS`
             : 'unknown RMS';
+        const warningSuffix =
+          res.quality_warning ||
+          (res.calibration_record.quality_label === 'Unknown'
+            ? 'Warning: RMS error is unknown — verify pose accuracy before competition.'
+            : '');
         setIoNotice(
-          `Imported ${res.resolution} calibration (${res.calibration_record.distortion_model}, ${rmsLabel}).`,
+          `Imported ${res.resolution} calibration (${res.calibration_record.distortion_model}, ${rmsLabel}).${warningSuffix ? ` ${warningSuffix}` : ''}`,
         );
       }
     } catch (err) {
@@ -1117,7 +1122,11 @@ export function CalibrationTab({
             <strong>{existingCalibration?.quality_label ?? ''}</strong> calibration for{' '}
             <code>{activeResKey}</code> (
             {existingCalibration
-              ? `${existingCalibration.reproj_error_px.toFixed(3)} px RMS`
+              ? typeof existingCalibration.reproj_error_px === 'number' &&
+                Number.isFinite(existingCalibration.reproj_error_px) &&
+                existingCalibration.reproj_error_px >= 0
+                ? `${existingCalibration.reproj_error_px.toFixed(3)} px RMS`
+                : 'unknown RMS'
               : ''}
             ). Solving will replace it in RAM.
           </p>

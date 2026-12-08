@@ -202,6 +202,22 @@ export function collectCameraAlerts(
       title: `No Calibration for Active Resolution (${resKey})`,
       detail: `3D pose estimation is suppressed for "${cam.name}" at ${resKey}. Switch back to a calibrated resolution or run Guided Calibration in the Calibration tab.`,
     });
+  } else {
+    const resKey = `${cam.negotiated_mode.width || cam.requested_mode.width}x${cam.negotiated_mode.height || cam.requested_mode.height}`;
+    const activeCal = cam.calibrations?.[resKey];
+    if (
+      activeCal &&
+      (activeCal.quality_label === 'Unknown' ||
+        !Number.isFinite(activeCal.reproj_error_px) ||
+        activeCal.reproj_error_px < 0)
+    ) {
+      alerts.push({
+        id: 'calibration_unknown_rms',
+        severity: 'warn',
+        title: `Imported Calibration RMS Unknown (${resKey})`,
+        detail: `The active calibration for "${cam.name}" at ${resKey} was imported without a reprojection RMS error. Verify pose accuracy on a known target before competition.`,
+      });
+    }
   }
 
   if (cam.extrinsics_valid === false || cam.extrinsics === null) {

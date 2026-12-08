@@ -2955,6 +2955,36 @@ TEST(PersistenceTest, OpenCvAndPhotonVisionImportExportRoundTripAndValidation) {
   EXPECT_TRUE(pv_unknown.imported);
   EXPECT_EQ(pv_unknown.quality_label, "Unknown");
   EXPECT_DOUBLE_EQ(pv_unknown.reproj_error_px, -1.0);
+
+  // 5. Refuse imported "Poor" calibrations (RMS >= 0.80 px) across OpenCV and
+  //    PhotonVision, while accepting "Fair" (< 0.80 px) and "Unknown" (no RMS).
+  nlohmann::json cv_poor = cv_bc;
+  cv_poor["reproj_error_px"] = 5.0;
+  EXPECT_FALSE(ImportOpenCvCalibrationJson(cv_poor, &bad_out, &err));
+  cv_poor["reproj_error_px"] = 0.80;
+  EXPECT_FALSE(ImportOpenCvCalibrationJson(cv_poor, &bad_out, &err));
+  nlohmann::json cv_fair = cv_bc;
+  cv_fair["reproj_error_px"] = 0.79;
+  CalibrationRecord cv_fair_rec;
+  ASSERT_TRUE(ImportOpenCvCalibrationJson(cv_fair, &cv_fair_rec, &err)) << err;
+  EXPECT_EQ(cv_fair_rec.quality_label, "Fair");
+
+  nlohmann::json pv_poor = pv_bc;
+  pv_poor["calRMSE"] = 5.0;
+  EXPECT_FALSE(ImportPhotonVisionCalibrationJson(pv_poor, &bad_out, &err));
+  pv_poor["calRMSE"] = 0.80;
+  EXPECT_FALSE(ImportPhotonVisionCalibrationJson(pv_poor, &bad_out, &err));
+
+  // FindUsableCalibration refuses Poor records even if hand-edited with a
+  // mismatched Good label, while allowing Good, Fair, and Unknown.
+  CameraConfigEntry cal_entry;
+  CalibrationRecord poor_spoofed = bc;
+  poor_spoofed.reproj_error_px = 5.0;
+  poor_spoofed.quality_label = "Good";
+  cal_entry.calibrations["1280x720"] = poor_spoofed;
+  EXPECT_EQ(cal_entry.FindUsableCalibration(1280, 720), nullptr);
+  cal_entry.calibrations["1280x720"] = pv_unknown;
+  EXPECT_NE(cal_entry.FindUsableCalibration(1280, 720), nullptr);
 }
 
 TEST(PersistenceTest, PipelineStagesRoundTripAndBackwardCompatibility) {

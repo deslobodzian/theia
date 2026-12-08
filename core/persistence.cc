@@ -263,8 +263,23 @@ std::string QualityLabelFromReprojError(double reproj_error_px) {
     return "Unknown";
   }
   if (reproj_error_px < 0.35) return "Good";
-  if (reproj_error_px < 0.80) return "Fair";
+  if (reproj_error_px < kPoorCalibrationRmsThresholdPx) return "Fair";
   return "Poor";
+}
+
+bool IsPoorCalibrationQuality(const CalibrationRecord& rec) noexcept {
+  if (rec.quality_label == "Poor" || rec.quality_label == "Uncalibrated") {
+    return true;
+  }
+  if (std::isfinite(rec.reproj_error_px) &&
+      rec.reproj_error_px >= kPoorCalibrationRmsThresholdPx) {
+    return true;
+  }
+  if (std::isfinite(rec.held_out_reproj_error_px) &&
+      rec.held_out_reproj_error_px >= kPoorCalibrationRmsThresholdPx) {
+    return true;
+  }
+  return false;
 }
 
 bool ValidateNonFoldingCameraModel(
@@ -1121,6 +1136,15 @@ bool ImportOpenCvCalibrationJson(const nlohmann::json& j,
       return false;
     }
     rec.quality_label = QualityLabelFromReprojError(rec.reproj_error_px);
+    if (IsPoorCalibrationQuality(rec)) {
+      if (error) {
+        *error = "OpenCV calibration quality is Poor (reproj_error_px=" +
+                 std::to_string(rec.reproj_error_px) + " >= " +
+                 std::to_string(kPoorCalibrationRmsThresholdPx) +
+                 " px); refusing to import poor calibration";
+      }
+      return false;
+    }
   } else {
     rec.reproj_error_px = -1.0;
     rec.quality_label = "Unknown";
@@ -1242,6 +1266,15 @@ bool ImportPhotonVisionCalibrationJson(const nlohmann::json& j,
       return false;
     }
     rec.quality_label = QualityLabelFromReprojError(rec.reproj_error_px);
+    if (IsPoorCalibrationQuality(rec)) {
+      if (error) {
+        *error = "PhotonVision calibration quality is Poor (calRMSE=" +
+                 std::to_string(rec.reproj_error_px) + " >= " +
+                 std::to_string(kPoorCalibrationRmsThresholdPx) +
+                 " px); refusing to import poor calibration";
+      }
+      return false;
+    }
   } else {
     rec.reproj_error_px = -1.0;
     rec.quality_label = "Unknown";
@@ -1260,6 +1293,13 @@ const CalibrationRecord* CameraConfigEntry::FindCalibration(
   const auto it = calibrations.find(ResolutionKey(width, height));
   if (it == calibrations.end()) return nullptr;
   return &it->second;
+}
+
+const CalibrationRecord* CameraConfigEntry::FindUsableCalibration(
+    uint32_t width, uint32_t height) const noexcept {
+  const CalibrationRecord* cal = FindCalibration(width, height);
+  if (!cal || IsPoorCalibrationQuality(*cal)) return nullptr;
+  return cal;
 }
 
 nlohmann::json CameraConfigEntry::ToJson() const {

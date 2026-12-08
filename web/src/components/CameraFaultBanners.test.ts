@@ -231,4 +231,55 @@ describe('CameraFaultBanners paused-stream & unknown-status trust signals', () =
     );
     expect(nullAlert?.detail).toContain('extrinsics.x_m out of range');
   });
+
+  it('surfaces a warning alert when the active calibration has Unknown RMS and stays quiet for Good/Fair', () => {
+    const unknownCalCam = makeCamera({
+      status: 'ok',
+      calibrated_for_resolution: true,
+      calibrations: {
+        '1280x720': {
+          width: 1280,
+          height: 720,
+          distortion_model: 'brown_conrady',
+          fx: 800,
+          fy: 800,
+          cx: 640,
+          cy: 360,
+          reproj_error_px: -1,
+          quality_label: 'Unknown',
+          timestamp_iso: '2026-12-08T00:00:00Z',
+          imported: true,
+        },
+      },
+    });
+    const alerts = collectCameraAlerts(unknownCalCam, 15, 'Field');
+    const warn = alerts.find((a) => a.id === 'calibration_unknown_rms');
+    expect(warn).toBeDefined();
+    expect(warn?.severity).toBe('warn');
+    expect(warn?.title).toContain('Unknown');
+
+    const goodCalCam = makeCamera({
+      status: 'ok',
+      calibrated_for_resolution: true,
+      calibrations: {
+        '1280x720': {
+          width: 1280,
+          height: 720,
+          distortion_model: 'brown_conrady',
+          fx: 800,
+          fy: 800,
+          cx: 640,
+          cy: 360,
+          reproj_error_px: 0.22,
+          quality_label: 'Good',
+          timestamp_iso: '2026-12-08T00:00:00Z',
+        },
+      },
+    });
+    expect(
+      collectCameraAlerts(goodCalCam, 15, 'Field').some(
+        (a) => a.id === 'calibration_unknown_rms',
+      ),
+    ).toBe(false);
+  });
 });

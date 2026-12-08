@@ -76,6 +76,11 @@ struct CameraConfigEntry {
   static std::string ResolutionKey(uint32_t width, uint32_t height);
   const CalibrationRecord* FindCalibration(uint32_t width,
                                            uint32_t height) const noexcept;
+  // Returns the calibration for (width, height) only when present and not
+  // classified as Poor/Uncalibrated (reproj/held-out RMS >= 0.80 px or Poor
+  // label). "Unknown" imported records (reproj_error_px < 0) are usable.
+  const CalibrationRecord* FindUsableCalibration(
+      uint32_t width, uint32_t height) const noexcept;
   nlohmann::json ToJson() const;
 };
 
@@ -161,6 +166,18 @@ bool ValidateNonFoldingCameraModel(
     const gpu_apriltags::CameraModel& cam,
     const std::vector<std::array<double, 2>>& extra_check_points,
     std::string* error = nullptr);
+
+// Reprojection RMS threshold (px) at or above which a calibration is
+// classified as "Poor" and refused for active pose estimation (matching
+// QualityLabelFromReprojError and CalibrationSession::Solve).
+inline constexpr double kPoorCalibrationRmsThresholdPx = 0.80;
+
+// Returns true iff `rec` is "Poor"/"Uncalibrated" or reports a train or
+// held-out reprojection RMS >= kPoorCalibrationRmsThresholdPx. "Unknown"
+// imported records (reproj_error_px < 0) return false and are allowed with a
+// UI warning badge.
+[[nodiscard]] bool IsPoorCalibrationQuality(
+    const CalibrationRecord& rec) noexcept;
 
 bool CalibrationRecordFromJson(const nlohmann::json& j, CalibrationRecord* out,
                                std::string* error = nullptr);
