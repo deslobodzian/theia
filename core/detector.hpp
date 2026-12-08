@@ -98,6 +98,7 @@ struct FrameResult {
   // One of: "multi_tag", "single_tag_low_trust", "high_ambiguity",
   // "uncalibrated", "invalid".
   std::string pose_trust{"invalid"};
+  bool high_ambiguity_warning{false};
   bool calibrated_for_resolution{true};
 
   std::vector<TagDetection> tags;
@@ -115,7 +116,8 @@ struct BackendDetectionOutput {
 
 // Runtime-tunable detector parameters shared across GPU and CPU backends.
 struct DetectorSettings {
-  // "auto" (Metal on macOS, CPU on Linux), "metal", "sparse", "esm", "cpu"
+  // "auto" (Metal Dense on macOS, CPU on Linux), "metal", "dense", "sparse",
+  // "esm", "cpu"
   std::string backend{"auto"};
   std::string family{"tag36h11"};
   float quad_decimate{1.0f};
@@ -129,9 +131,9 @@ struct DetectorSettings {
   uint32_t min_tag_px{14};
   // GPU pipeline execution modes (ignored on CPU backend).
   gpu_apriltags::PipelineMode gpu_pipeline_mode{
-      gpu_apriltags::PipelineMode::SparseMegakernel};
+      gpu_apriltags::PipelineMode::DenseAprilTag3};
   gpu_apriltags::RoiMode gpu_roi_mode{
-      gpu_apriltags::RoiMode::DirectEsmTracking};
+      gpu_apriltags::RoiMode::AutoTileFilter};
 
   nlohmann::json ToJson() const;
   void ApplyJsonPatch(const nlohmann::json& j);
@@ -190,6 +192,12 @@ struct PipelineConfig {
   double max_robot_z_m{0.35};
   double max_robot_tilt_rad{0.35};
 
+  // Exposure-midpoint & latency bias correction applied in ProcessFrame().
+  // Consumers that perform their own CaptureMidpoint() (e.g. talOS CameraNode)
+  // set correct_capture_midpoint = false to avoid double-subtraction.
+  bool correct_capture_midpoint{true};
+  double latency_offset_ms{0.0};
+
   ThreadInitHook on_thread_start{};
 };
 
@@ -205,6 +213,13 @@ class VisionPipeline {
   VisionPipeline(const VisionPipeline&) = delete;
   VisionPipeline& operator=(const VisionPipeline&) = delete;
 
+  // Processes one frame through detection, tag validation, and pose solving.
+  // When `config.correct_capture_midpoint` is true, computes
+  // `effective_capture_ns = CaptureMidpoint(...)` once and stores it in both
+  // `FrameResult::capture_time_ns` and `FrameResult::pose.timestamp_ns`.
+  // Any `imu_prior` (e.g. from `GyroHistoryBuffer::Interpolate`) passed to
+  // ProcessFrame must be queried at this exact exposure-midpoint timestamp in
+  // the host monotonic `steady_now_ns()` domain.
   FrameResult ProcessFrame(
       const Frame& frame,
       const gpu_apriltags::ImuPrior* imu_prior = nullptr,
@@ -222,6 +237,7 @@ class VisionPipeline {
   void SetCalibrated(bool calibrated);
   void UpdateExtrinsics(const CameraExtrinsics& extrinsics);
   void UpdateFieldLayout(const FieldLayout& layout);
+  void UpdateLatencyOffsetMs(double latency_offset_ms);
 
   PipelineConfig GetConfigSnapshot() const;
   std::string ActiveBackendName() const;
@@ -250,6 +266,7 @@ class VisionPipeline {
   std::string applied_backend_mode_;
   std::vector<uint8_t> gray_scratch_;
   std::atomic<uint64_t> frame_size_rejected_count_{0};
+  bool gpu_fallback_active_{false};
 };
 
 }  // namespace vision

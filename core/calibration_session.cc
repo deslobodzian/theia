@@ -819,6 +819,140 @@ double ComputeSkewScore(const std::vector<CalibrationPoint>& pts,
   return std::max({horiz_f, vert_f, max_abs_cos, aspect_dev});
 }
 
+bool ValidateNonFoldingCameraModel(
+    const gpu_apriltags::CameraModel& cam,
+    const std::vector<CalibrationFrameSample>& samples, std::string* err) {
+  const double W = static_cast<double>(cam.width);
+  const double H = static_cast<double>(cam.height);
+  if (!(W > 0.0 && H > 0.0) || !std::isfinite(cam.fx) ||
+      !std::isfinite(cam.fy) || !std::isfinite(cam.cx) ||
+      !std::isfinite(cam.cy)) {
+    if (err) *err = "non-finite camera intrinsics";
+    return false;
+  }
+  if (cam.fx < 0.15 * W || cam.fx > 10.0 * W || cam.fy < 0.15 * H ||
+      cam.fy > 10.0 * H) {
+    if (err) *err = "solved focal length out of physically plausible bounds";
+    return false;
+  }
+  if (cam.cx < -0.25 * W || cam.cx > 1.25 * W || cam.cy < -0.25 * H ||
+      cam.cy > 1.25 * H) {
+    if (err) *err = "solved principal point outside plausible bounds";
+    return false;
+  }
+
+  std::vector<std::array<double, 2>> check_pts;
+  if (cam.distortion_model != gpu_apriltags::DistortionModel::KannalaBrandt) {
+    check_pts = {
+        {0.5 * W, 0.0},
+        {W - 1.0, 0.5 * H},
+        {0.5 * W, H - 1.0},
+        {0.0, 0.5 * H},
+        {0.0, 0.0},
+        {W - 1.0, 0.0},
+        {W - 1.0, H - 1.0},
+        {0.0, H - 1.0},
+    };
+  } else {
+    // For fisheye lenses, extreme corners or unvisited outer radii can exceed
+    // 90 deg half-FOV when samples only span the interior. Validate unproject
+    // round-trip across all observed sample points plus a 5% radial margin
+    // around the observed image circle.
+    double max_obs_rd = 0.0;
+    for (const auto& s : samples) {
+      for (const auto& pt : s.points) {
+        check_pts.push_back({pt.img_u_px, pt.img_v_px});
+        const double rd = std::hypot((pt.img_u_px - cam.cx) / cam.fx,
+                                     (pt.img_v_px - cam.cy) / cam.fy);
+        max_obs_rd = std::max(max_obs_rd, rd);
+      }
+    }
+    const double margin_rd = max_obs_rd * 1.05;
+    if (margin_rd > 1e-4) {
+      for (int k = 0; k < 8; ++k) {
+        const double ang = static_cast<double>(k) * (3.14159265358979323846 / 4.0);
+        const double u = std::clamp(cam.cx + cam.fx * margin_rd * std::cos(ang),
+                                    0.0, W - 1.0);
+        const double v = std::clamp(cam.cy + cam.fy * margin_rd * std::sin(ang),
+                                    0.0, H - 1.0);
+        check_pts.push_back({u, v});
+      }
+    }
+  }
+
+  double max_ray_r = 0.0;
+  for (const auto& uv : check_pts) {
+    const auto ray = cam.unproject(uv[0], uv[1]);
+    if (!std::isfinite(ray[0]) || !std::isfinite(ray[1]) ||
+        !std::isfinite(ray[2]) || !(ray[2] > 0.0)) {
+      if (err) *err = "fitted camera model failed unproject validity check";
+      return false;
+    }
+    const auto pr = cam.project(ray);
+    if (!pr.valid || std::hypot(pr.u - uv[0], pr.v - uv[1]) > 2.0) {
+      if (err) *err = "fitted camera model folds or fails corner unproject round-trip";
+      return false;
+    }
+    max_ray_r = std::max(max_ray_r, std::hypot(ray[0], ray[1]));
+  }
+  if (!std::isfinite(max_ray_r) || max_ray_r > 25.0) {
+    if (err) *err = "fitted camera model corner unprojection diverges";
+    return false;
+  }
+
+  if (cam.distortion_model == gpu_apriltags::DistortionModel::BrownConrady) {
+    const std::array<std::array<double, 2>, 4> corners = {{
+        {0.0, 0.0},
+        {W - 1.0, 0.0},
+        {W - 1.0, H - 1.0},
+        {0.0, H - 1.0},
+    }};
+    for (int c = 0; c < 4; ++c) {
+      const auto ray = cam.unproject(corners[static_cast<size_t>(c)][0],
+                                     corners[static_cast<size_t>(c)][1]);
+      double prev_r_px = -1.0;
+      for (int s = 1; s <= 4; ++s) {
+        const double frac = 0.25 * static_cast<double>(s);
+        const double nx = frac * ray[0];
+        const double ny = frac * ray[1];
+        double xd = 0.0, yd = 0.0;
+        std::array<double, 4> Jd{};
+        cam.distort_normalized(nx, ny, xd, yd, &Jd);
+        const double det_j = Jd[0] * Jd[3] - Jd[1] * Jd[2];
+        if (!std::isfinite(det_j) || det_j <= 0.05) {
+          if (err) *err = "fitted Brown-Conrady model folds inside image frame";
+          return false;
+        }
+        const double r_px = std::hypot(cam.fx * xd, cam.fy * yd);
+        if (!std::isfinite(r_px) || r_px <= prev_r_px) {
+          if (err) *err = "fitted Brown-Conrady distortion is non-monotone";
+          return false;
+        }
+        prev_r_px = r_px;
+      }
+    }
+  } else if (cam.distortion_model ==
+             gpu_apriltags::DistortionModel::KannalaBrandt) {
+    const double max_theta = std::atan(max_ray_r);
+    for (int s = 1; s <= 8; ++s) {
+      const double theta = max_theta * (static_cast<double>(s) / 8.0);
+      const double t2 = theta * theta;
+      const double t4 = t2 * t2;
+      const double t6 = t4 * t2;
+      const double t8 = t4 * t4;
+      const double dtheta_d = 1.0 + 3.0 * cam.fisheye_k[0] * t2 +
+                              5.0 * cam.fisheye_k[1] * t4 +
+                              7.0 * cam.fisheye_k[2] * t6 +
+                              9.0 * cam.fisheye_k[3] * t8;
+      if (!std::isfinite(dtheta_d) || dtheta_d <= 0.05) {
+        if (err) *err = "fitted Kannala-Brandt fisheye model folds inside FOV";
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 uint32_t ExtractBoardPoints(const std::vector<TagDetection>& tags,
                             const CalibrationBoardSpec& board,
                             std::vector<CalibrationPoint>* out_pts) {
@@ -1264,11 +1398,31 @@ CalibrationSolveResult CalibrationSession::Solve(
     last_result_ = res;
     return res;
   }
-  if (samples_.size() < options_.min_solve_samples) {
+  const uint32_t scale_buckets_hit = (scale_near_ > 0 ? 1u : 0u) +
+                                     (scale_mid_ > 0 ? 1u : 0u) +
+                                     (scale_far_ > 0 ? 1u : 0u);
+  if (samples_.size() < options_.min_samples ||
+      cells_covered() < options_.min_cells_covered ||
+      scale_buckets_hit < 2u ||
+      skewed_count_ < options_.min_skewed_samples) {
     res.success = false;
-    res.error = "need at least " + std::to_string(options_.min_solve_samples) +
-                " samples to solve (currently have " +
-                std::to_string(samples_.size()) + ")";
+    if (samples_.size() < options_.min_samples) {
+      res.error = "need at least " + std::to_string(options_.min_samples) +
+                  " samples to solve (currently have " +
+                  std::to_string(samples_.size()) + ")";
+    } else if (cells_covered() < options_.min_cells_covered) {
+      res.error = "need at least " +
+                  std::to_string(options_.min_cells_covered) +
+                  " grid cells covered (currently " +
+                  std::to_string(cells_covered()) + ")";
+    } else if (scale_buckets_hit < 2u) {
+      res.error = "need samples across at least 2 distance buckets (near/mid/far)";
+    } else {
+      res.error = "need at least " +
+                  std::to_string(options_.min_skewed_samples) +
+                  " tilted/skewed samples (currently " +
+                  std::to_string(skewed_count_) + ")";
+    }
     last_result_ = res;
     return res;
   }
@@ -1367,7 +1521,7 @@ CalibrationSolveResult CalibrationSession::Solve(
           valid_samples, cam, poses,
           target_model != gpu_apriltags::DistortionModel::None, 30, 1e-6, 0.0);
       ComputeReprojCost(valid_samples, cam, poses, 0.0, 0.0, &total_pts,
-                        &raw_sq_sum, nullptr);
+                        &raw_sq_sum, &frame_rms);
     }
   }
 
@@ -1380,20 +1534,72 @@ CalibrationSolveResult CalibrationSession::Solve(
     return res;
   }
 
+  std::string model_err;
+  if (!ValidateNonFoldingCameraModel(cam, valid_samples, &model_err)) {
+    res.success = false;
+    res.error = model_err;
+    state_ = CalibrationSessionState::kFailed;
+    last_result_ = res;
+    return res;
+  }
+
+  double worst_view_rms = 0.0;
+  for (double vr : frame_rms) {
+    if (!std::isfinite(vr)) {
+      res.success = false;
+      res.error = "calibration produced non-finite per-view residual";
+      state_ = CalibrationSessionState::kFailed;
+      last_result_ = res;
+      return res;
+    }
+    worst_view_rms = std::max(worst_view_rms, vr);
+  }
+  if (worst_view_rms > 25.0) {
+    res.success = false;
+    res.error = "calibration worst-view reprojection error too high (" +
+                std::to_string(worst_view_rms) + " px)";
+    state_ = CalibrationSessionState::kFailed;
+    last_result_ = res;
+    return res;
+  }
+
   const double reproj_rms_px =
       std::sqrt(raw_sq_sum / static_cast<double>(total_pts));
 
   CalibrationRecord rec;
   rec.camera_model = cam;
   rec.reproj_error_px = reproj_rms_px;
-  rec.quality_label = QualityLabelFromReprojError(reproj_rms_px);
+  const bool is_single_tag_board =
+      (options_.board_type == "single_tag") ||
+      (board_spec_.board_type == "single_tag") ||
+      board_spec_.tags.empty() ||
+      (board_spec_.tags.size() <= 1) ||
+      (board_spec_.cols * board_spec_.rows <= 1);
+  if (is_single_tag_board) {
+    // Single-tag (or 1x1 AprilGrid) planar calibration under-constrains
+    // full-frame distortion; never mark as Good/Fair primary calibration.
+    rec.quality_label = "Poor";
+  } else {
+    rec.quality_label = QualityLabelFromReprojError(reproj_rms_px);
+  }
   rec.timestamp_iso = CurrentUtcIso8601();
   rec.sample_count = static_cast<uint32_t>(valid_samples.size());
 
-  if (save_target != nullptr) {
+  bool applied_to_config = false;
+  std::string apply_rejected_reason;
+  if (is_single_tag_board) {
+    apply_rejected_reason =
+        "single_tag calibrations cannot be applied to active camera config; "
+        "use a multi-tag AprilGrid";
+  } else if (rec.quality_label == "Poor") {
+    apply_rejected_reason =
+        "calibration quality is Poor (reprojection error >= 0.80 px); "
+        "existing camera config preserved";
+  } else if (save_target != nullptr) {
     const std::string res_key =
         CameraConfigEntry::ResolutionKey(options_.width, options_.height);
     save_target->calibrations[res_key] = rec;
+    applied_to_config = true;
   }
 
   res.success = true;
@@ -1401,6 +1607,9 @@ CalibrationSolveResult CalibrationSession::Solve(
   res.samples_used = static_cast<uint32_t>(valid_samples.size());
   res.outliers_rejected = outliers_rejected;
   res.total_corners = static_cast<uint32_t>(total_pts);
+  res.per_view_reproj_error_px = std::move(frame_rms);
+  res.applied_to_config = applied_to_config;
+  res.apply_rejected_reason = std::move(apply_rejected_reason);
   state_ = CalibrationSessionState::kSolved;
   last_result_ = res;
   return res;
@@ -1424,7 +1633,11 @@ nlohmann::json CalibrationSession::StatusJson() const {
   nlohmann::json last_reproj = nullptr;
   nlohmann::json last_quality = nullptr;
   nlohmann::json last_err = nullptr;
+  bool applied_to_config = false;
+  std::string apply_rejected_reason;
   if (last_result_.has_value()) {
+    applied_to_config = last_result_->applied_to_config;
+    apply_rejected_reason = last_result_->apply_rejected_reason;
     if (last_result_->success) {
       last_reproj = last_result_->record.reproj_error_px;
       last_quality = last_result_->record.quality_label;
@@ -1436,13 +1649,18 @@ nlohmann::json CalibrationSession::StatusJson() const {
           {"samples_used", last_result_->samples_used},
           {"outliers_rejected", last_result_->outliers_rejected},
           {"total_corners", last_result_->total_corners},
+          {"per_view_errors_px", last_result_->per_view_reproj_error_px},
           {"camera_model", CameraModelToJson(last_result_->record.camera_model)},
+          {"applied_to_config", last_result_->applied_to_config},
+          {"apply_rejected_reason", last_result_->apply_rejected_reason},
       };
     } else {
       last_err = last_result_->error;
       last_j = {
           {"success", false},
           {"error", last_result_->error},
+          {"applied_to_config", false},
+          {"apply_rejected_reason", last_result_->apply_rejected_reason},
       };
     }
   }
@@ -1478,6 +1696,8 @@ nlohmann::json CalibrationSession::StatusJson() const {
       {"guidance", guidance()},
       {"last_reproj_error_px", std::move(last_reproj)},
       {"last_quality_label", std::move(last_quality)},
+      {"applied_to_config", applied_to_config},
+      {"apply_rejected_reason", std::move(apply_rejected_reason)},
       {"error", std::move(last_err)},
       {"last_result", std::move(last_j)},
   };

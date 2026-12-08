@@ -5,6 +5,7 @@
 #include <map>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -49,6 +50,7 @@ struct CameraConfigEntry {
   DetectorSettings detector{};
   StreamSettings stream{};
   CameraExtrinsics extrinsics{};
+  double latency_offset_ms{0.0};
   // Per-resolution calibrations keyed by "<width>x<height>" (e.g. "1280x720").
   std::map<std::string, CalibrationRecord> calibrations;
 
@@ -137,6 +139,15 @@ bool SaveToFile(const std::filesystem::path& path, const VisionConfig& config,
                 std::string* error = nullptr);
 bool LoadFromFile(const std::filesystem::path& path, VisionConfig* out,
                   std::string* error = nullptr);
+// Lenient disk load: rejects only unreadable files, invalid JSON syntax, or a
+// non-object root. Out-of-range or malformed optional fields (such as a single
+// camera's extrinsics, controls, stream, or an individual invalid calibration
+// entry) are clamped or reset to defaults with a diagnostic appended to
+// `*warnings`, preserving valid calibrations, NT4 settings, and sibling cameras.
+bool LoadFromFileWithWarnings(const std::filesystem::path& path,
+                              VisionConfig* out,
+                              std::vector<std::string>* warnings,
+                              std::string* error = nullptr);
 
 // Deterministic content hash (FNV-1a 64-bit over canonical JSON) for tracking
 // unsaved/dirty state against the last saved snapshot.

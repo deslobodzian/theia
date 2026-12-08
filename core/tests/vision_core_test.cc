@@ -26,7 +26,7 @@ TEST(FrameTest, CaptureMidpointAndOverflow) {
   auto eof = CaptureMidpoint(1000000ULL, TimestampKind::kEndOfFrame, 400000ULL,
                              100000ULL, 50000ULL);
   ASSERT_TRUE(eof.has_value());
-  EXPECT_EQ(*eof, 650000ULL);
+  EXPECT_EQ(*eof, 700000ULL);
 
   auto underflow = CaptureMidpoint(100ULL, TimestampKind::kDelivery, 0ULL, 0ULL,
                                    200ULL);
@@ -100,7 +100,7 @@ TEST(PipelineTest, RenderDetectAndLocalizeEndToEndGpuAndCpu) {
   Frame frame = Frame::Owned(meta, gray);
 
   // Test both CPU and auto (Apple Metal GPU on macOS) backends!
-  for (const std::string& backend_mode : {"cpu", "auto"}) {
+  for (const std::string backend_mode : {"cpu", "auto"}) {
     PipelineConfig cfg;
     cfg.camera_name = "front_left";
     cfg.detector.backend = backend_mode;
@@ -375,6 +375,205 @@ TEST(FieldLayoutTest, RenderFieldTagsRespectsVisibleTagMask) {
                                             T_true, gray_none, opts_none);
   EXPECT_TRUE(gt_none.empty());
   EXPECT_TRUE(detect_ids(gray_none).empty());
+}
+
+TEST(PipelineTest, DefaultsUseDenseAutoTileAndValidModes) {
+  DetectorSettings defaults;
+  EXPECT_EQ(defaults.backend, "auto");
+  EXPECT_EQ(defaults.gpu_pipeline_mode,
+            gpu_apriltags::PipelineMode::DenseAprilTag3);
+  EXPECT_EQ(defaults.gpu_roi_mode, gpu_apriltags::RoiMode::AutoTileFilter);
+
+  PipelineConfig cfg;
+  cfg.camera_model = gpu_apriltags::CameraModel::make_pinhole(
+      800.0, 800.0, 640.0, 360.0, 1280, 720);
+  VisionPipeline pipe(cfg);
+  for (const char* mode : {"auto", "metal", "dense", "sparse", "esm", "cpu"}) {
+    DetectorSettings s = defaults;
+    s.backend = mode;
+    pipe.UpdateDetectorSettings(s);
+    EXPECT_FALSE(pipe.ActiveBackendName().empty());
+  }
+}
+
+TEST(PipelineTest, GpuBackendExceptionFallsBackCleanlyToCpu) {
+  struct ThrowingGpuBackend final : public DetectorBackend {
+    bool throw_on_update{false};
+    std::string name() const override { return "gpu-metal-dense"; }
+    bool is_gpu() const override { return true; }
+    BackendDetectionOutput Detect(const uint8_t*, uint32_t, uint32_t, uint32_t,
+                                  const gpu_apriltags::CameraModel&) override {
+      throw std::runtime_error("simulated Metal command buffer failure");
+    }
+    void UpdateSettings(const DetectorSettings&) override {
+      if (throw_on_update) {
+        throw std::runtime_error("simulated Metal shader compile failure");
+      }
+    }
+  };
+
+  const auto layout = MakeDefaultDemoFieldLayout(0.1651);
+  const auto cam = gpu_apriltags::CameraModel::make_pinhole(
+      820.0, 820.0, 640.0, 360.0, 1280, 720);
+  const auto ext =
+      CameraExtrinsics::FromXyzYprDeg(0.25, 0.0, 0.50, 0.0, -4.0, 0.0);
+  const auto T_true = MakeFieldRobotPose(2.6, 4.0, 0.1, 0.0);
+  std::vector<uint8_t> gray;
+  ASSERT_GE(RenderFieldTagsGray8(layout, cam, ext, T_true, gray).size(), 2u);
+
+  FrameMetadata meta;
+  meta.width = 1280;
+  meta.height = 720;
+  meta.stride = 1280;
+  meta.capture_time_ns = 1'000'000'000LL;
+  Frame frame = Frame::Owned(meta, gray);
+
+  // 1. Exception during Detect() falls back to CPU and completes the frame.
+  {
+    PipelineConfig cfg;
+    cfg.camera_model = cam;
+    cfg.extrinsics = ext;
+    cfg.layout = layout;
+    cfg.detector.min_decision_margin = 15.0;
+    VisionPipeline pipe(cfg, std::make_shared<ThrowingGpuBackend>());
+    const auto res = pipe.ProcessFrame(frame);
+    ASSERT_TRUE(res.success) << res.error_message;
+    EXPECT_EQ(res.backend_name, "cpu-apriltag-fallback");
+    EXPECT_EQ(pipe.ActiveBackendName(), "cpu-apriltag-fallback");
+    EXPECT_TRUE(res.pose.valid);
+    EXPECT_NEAR(res.pose.pose_2d.x_m, 2.6, 0.03);
+  }
+
+  // 2. Exception during UpdateSettings() falls back to CPU cleanly.
+  {
+    auto gpu_mock = std::make_shared<ThrowingGpuBackend>();
+    gpu_mock->throw_on_update = true;
+    PipelineConfig cfg;
+    cfg.camera_model = cam;
+    cfg.extrinsics = ext;
+    cfg.layout = layout;
+    cfg.detector.min_decision_margin = 15.0;
+    VisionPipeline pipe(cfg, gpu_mock);
+    DetectorSettings s = cfg.detector;
+    s.min_decision_margin = 20.0;
+    pipe.UpdateDetectorSettings(s);
+    const auto res = pipe.ProcessFrame(frame);
+    ASSERT_TRUE(res.success) << res.error_message;
+    EXPECT_EQ(res.backend_name, "cpu-apriltag-fallback");
+    EXPECT_TRUE(res.pose.valid);
+  }
+}
+
+TEST(PipelineTest, UpsideDownRoll180EndToEndPoseAndPositionInvariance) {
+  const auto cam = gpu_apriltags::CameraModel::make_brown_conrady(
+      820.0, 820.0, 640.0, 360.0, 1280, 720, -0.08, 0.02, 0.0004, -0.0003);
+  const auto ext_inverted =
+      CameraExtrinsics::FromXyzYprDeg(0.25, -0.05, 0.50, 0.0, -4.0, 180.0);
+
+  auto run_at_shift = [&](double sx, double sy) {
+    FieldLayout layout = MakeDefaultDemoFieldLayout(0.1651);
+    const auto R_wpi_at = WpilibTagFromAprilTagFrame();
+    for (auto& ft : layout.tags) {
+      ft.wpi_pose.x_m += sx;
+      ft.wpi_pose.y_m += sy;
+      ft.T_field_tag_at.t[0] += sx;
+      ft.T_field_tag_at.t[1] += sy;
+      (void)R_wpi_at;
+    }
+    layout.solver_layout.clear();
+    for (const auto& ft : layout.tags) {
+      layout.solver_layout.add_tag(ft.id, ft.T_field_tag_at, ft.tag_size_m);
+    }
+    layout.length_m = 200.0;
+    layout.width_m = 200.0;
+
+    const double true_x = 2.6 + sx;
+    const double true_y = 3.9 + sy;
+    const double true_yaw = 0.14;
+    const auto T_true = MakeFieldRobotPose(true_x, true_y, true_yaw, 0.0);
+
+    std::vector<uint8_t> gray;
+    const auto gt = RenderFieldTagsGray8(layout, cam, ext_inverted, T_true, gray);
+    EXPECT_GE(gt.size(), 2u);
+
+    PipelineConfig cfg;
+    cfg.detector.backend = "cpu";
+    cfg.detector.min_decision_margin = 15.0;
+    cfg.camera_model = cam;
+    cfg.extrinsics = ext_inverted;
+    cfg.layout = layout;
+    VisionPipeline pipe(cfg);
+
+    FrameMetadata meta;
+    meta.width = 1280;
+    meta.height = 720;
+    meta.stride = 1280;
+    meta.capture_time_ns = 2'000'000'000LL;
+    const auto res = pipe.ProcessFrame(Frame::Owned(meta, gray));
+    EXPECT_TRUE(res.success);
+    EXPECT_TRUE(res.pose.valid);
+    EXPECT_NEAR(res.pose.pose_2d.x_m, true_x, 0.03);
+    EXPECT_NEAR(res.pose.pose_2d.y_m, true_y, 0.03);
+    EXPECT_NEAR(res.pose.pose_2d.yaw_rad, true_yaw, 0.03);
+    return res;
+  };
+
+  const auto r_near = run_at_shift(0.0, 0.0);
+  const auto r_far = run_at_shift(80.0, 40.0);
+  EXPECT_NEAR(r_near.pose.x_std_m, r_far.pose.x_std_m, 1e-4);
+  EXPECT_NEAR(r_near.pose.y_std_m, r_far.pose.y_std_m, 1e-4);
+  EXPECT_NEAR(r_near.pose.yaw_std_rad, r_far.pose.yaw_std_rad, 1e-4);
+}
+
+TEST(PipelineTest, CaptureMidpointAndLatencyOffsetInProcessFrame) {
+  PipelineConfig cfg;
+  cfg.detector.backend = "cpu";
+  cfg.camera_model = gpu_apriltags::CameraModel::make_pinhole(
+      800.0, 800.0, 640.0, 360.0, 640, 480);
+  cfg.correct_capture_midpoint = true;
+  cfg.latency_offset_ms = 2.0;
+
+  FrameMetadata meta;
+  meta.width = 640;
+  meta.height = 480;
+  meta.stride = 640;
+  meta.capture_time_ns = 100'000'000LL;
+  meta.timestamp_kind = TimestampKind::kStartOfExposure;
+  meta.exposure_ns = 6'000'000ULL;
+  Frame frame = Frame::Owned(meta, std::vector<uint8_t>(640 * 480, 128));
+
+  {
+    VisionPipeline pipe(cfg);
+    const auto res = pipe.ProcessFrame(frame);
+    ASSERT_TRUE(res.success);
+    // +6ms/2 (+3ms) - 2ms latency_offset = +1ms -> 101'000'000 ns
+    EXPECT_EQ(res.capture_time_ns, 101'000'000LL);
+    EXPECT_EQ(res.pose.timestamp_ns, 101'000'000LL);
+  }
+
+  {
+    cfg.correct_capture_midpoint = true;
+    FrameMetadata eof_meta = meta;
+    eof_meta.timestamp_kind = TimestampKind::kEndOfFrame;
+    eof_meta.readout_ns = 4'000'000ULL;
+    Frame eof_frame =
+        Frame::Owned(eof_meta, std::vector<uint8_t>(640 * 480, 128));
+    VisionPipeline pipe(cfg);
+    const auto res = pipe.ProcessFrame(eof_frame);
+    ASSERT_TRUE(res.success);
+    // -4ms/2 (-2ms readout center) - 6ms/2 (-3ms) - 2ms latency_offset = -7ms
+    EXPECT_EQ(res.capture_time_ns, 93'000'000LL);
+    EXPECT_EQ(res.pose.timestamp_ns, 93'000'000LL);
+  }
+
+  {
+    cfg.correct_capture_midpoint = false;
+    VisionPipeline pipe(cfg);
+    const auto res = pipe.ProcessFrame(frame);
+    ASSERT_TRUE(res.success);
+    EXPECT_EQ(res.capture_time_ns, 100'000'000LL);
+    EXPECT_EQ(res.pose.timestamp_ns, 100'000'000LL);
+  }
 }
 
 }  // namespace

@@ -89,6 +89,145 @@ std::vector<CameraMode> QueryV4L2Modes(int fd) {
   return modes;
 }
 
+uint32_t EffectiveV4L2Caps(const v4l2_capability& cap) noexcept {
+  return (cap.capabilities & V4L2_CAP_DEVICE_CAPS) ? cap.device_caps
+                                                    : cap.capabilities;
+}
+
+std::string ResolveV4L2DevicePath(const CameraSourceConfig& cfg) {
+  const std::string primary =
+      cfg.device_path.empty() ? "/dev/video0" : cfg.device_path;
+  auto matches_capture = [&](const std::string& p,
+                             std::string* bus_out = nullptr) -> bool {
+    const int fd = ::open(p.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return false;
+    v4l2_capability cap{};
+    const bool ok = (Xioctl(fd, VIDIOC_QUERYCAP, &cap) == 0) &&
+                    ((EffectiveV4L2Caps(cap) & V4L2_CAP_VIDEO_CAPTURE) != 0);
+    if (ok && bus_out) {
+      *bus_out = reinterpret_cast<const char*>(cap.bus_info);
+    }
+    ::close(fd);
+    return ok;
+  };
+
+  std::string primary_bus;
+  if (matches_capture(primary, &primary_bus)) {
+    if (cfg.usb_port.empty() || primary_bus == cfg.usb_port) {
+      return primary;
+    }
+  }
+
+  // Reopen fallback: resolve stable bus_info / stable_key across /dev/video*.
+  const std::string wanted_bus =
+      !cfg.usb_port.empty() ? cfg.usb_port : cfg.stable_key;
+  if (!wanted_bus.empty()) {
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator("/dev", ec)) {
+      const auto name = entry.path().filename().string();
+      if (name.rfind("video", 0) != 0) continue;
+      std::string bus;
+      if (matches_capture(entry.path().string(), &bus) &&
+          bus == wanted_bus) {
+        return entry.path().string();
+      }
+    }
+  }
+  return primary;
+}
+
+std::vector<uint32_t> RankV4L2Fourccs(int fd, const CameraMode& req_mode) {
+  struct Cand {
+    uint32_t fourcc;
+    double score;
+  };
+  const std::array<uint32_t, 3> candidates = {
+      V4L2_PIX_FMT_GREY, V4L2_PIX_FMT_MJPEG, V4L2_PIX_FMT_YUYV};
+  std::vector<Cand> ranked;
+
+  for (uint32_t fourcc : candidates) {
+    double fmt_penalty = 0.0;
+    if (req_mode.format == PixelFormat::kYuyv) {
+      fmt_penalty = (fourcc == V4L2_PIX_FMT_YUYV)
+                        ? 0.0
+                        : (fourcc == V4L2_PIX_FMT_GREY ? 0.1 : 0.2);
+    } else {
+      fmt_penalty = (fourcc == V4L2_PIX_FMT_GREY)
+                        ? 0.0
+                        : (fourcc == V4L2_PIX_FMT_MJPEG ? 0.1 : 0.2);
+    }
+
+    double best_score = 1e18;
+    bool found_enum = false;
+    v4l2_frmsizeenum sz{};
+    sz.pixel_format = fourcc;
+    for (; Xioctl(fd, VIDIOC_ENUM_FRAMESIZES, &sz) == 0; ++sz.index) {
+      if (sz.type != V4L2_FRMSIZE_TYPE_DISCRETE) break;
+      found_enum = true;
+      const double w = static_cast<double>(sz.discrete.width);
+      const double h = static_cast<double>(sz.discrete.height);
+      const double res_err =
+          std::abs(w - req_mode.width) + std::abs(h - req_mode.height);
+
+      double max_fps = 0.0;
+      double best_fps_err = 0.0;
+      bool has_iv = false;
+      v4l2_frmivalenum iv{};
+      iv.pixel_format = fourcc;
+      iv.width = sz.discrete.width;
+      iv.height = sz.discrete.height;
+      for (; Xioctl(fd, VIDIOC_ENUM_FRAMEINTERVALS, &iv) == 0; ++iv.index) {
+        if (iv.type != V4L2_FRMIVAL_TYPE_DISCRETE ||
+            iv.discrete.numerator == 0) {
+          break;
+        }
+        has_iv = true;
+        const double fps = static_cast<double>(iv.discrete.denominator) /
+                           static_cast<double>(iv.discrete.numerator);
+        max_fps = std::max(max_fps, fps);
+      }
+      if (has_iv) {
+        best_fps_err = std::max(0.0, req_mode.fps - max_fps);
+      }
+      const double score = res_err * 100.0 + best_fps_err * 10.0 + fmt_penalty;
+      best_score = std::min(best_score, score);
+    }
+
+    if (found_enum) {
+      ranked.push_back(Cand{fourcc, best_score});
+    } else {
+      // Fallback for drivers without discrete frame enumeration: probe TRY_FMT.
+      v4l2_format try_fmt{};
+      try_fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+      try_fmt.fmt.pix.width = req_mode.width;
+      try_fmt.fmt.pix.height = req_mode.height;
+      try_fmt.fmt.pix.pixelformat = fourcc;
+      try_fmt.fmt.pix.field = V4L2_FIELD_NONE;
+      if (Xioctl(fd, VIDIOC_TRY_FMT, &try_fmt) == 0 &&
+          try_fmt.fmt.pix.pixelformat == fourcc) {
+        const double res_err =
+            std::abs(static_cast<double>(try_fmt.fmt.pix.width) - req_mode.width) +
+            std::abs(static_cast<double>(try_fmt.fmt.pix.height) - req_mode.height);
+        ranked.push_back(Cand{fourcc, res_err * 100.0 + fmt_penalty});
+      }
+    }
+  }
+
+  std::sort(ranked.begin(), ranked.end(),
+            [](const Cand& a, const Cand& b) { return a.score < b.score; });
+
+  std::vector<uint32_t> order;
+  order.reserve(ranked.size() + 3);
+  for (const auto& c : ranked) order.push_back(c.fourcc);
+  for (uint32_t fallback :
+       {V4L2_PIX_FMT_GREY, V4L2_PIX_FMT_MJPEG, V4L2_PIX_FMT_YUYV}) {
+    if (std::find(order.begin(), order.end(), fallback) == order.end()) {
+      order.push_back(fallback);
+    }
+  }
+  return order;
+}
+
 class V4L2CameraSource final : public CameraSource {
  public:
   explicit V4L2CameraSource(CameraSourceConfig config)
@@ -110,8 +249,7 @@ class V4L2CameraSource final : public CameraSource {
   std::string usb_port() const override { return config_.usb_port; }
 
   std::vector<CameraMode> SupportedModes() const override {
-    const std::string path =
-        config_.device_path.empty() ? "/dev/video0" : config_.device_path;
+    const std::string path = ResolveV4L2DevicePath(config_);
     const int fd = ::open(path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return {NegotiatedMode()};
     auto modes = QueryV4L2Modes(fd);
@@ -129,9 +267,20 @@ class V4L2CameraSource final : public CameraSource {
     return negotiated_mode_;
   }
   bool SetMode(const CameraMode& mode) override {
-    std::lock_guard lock(mutex_);
-    requested_mode_ = mode;
-    negotiated_mode_ = mode;
+    std::lock_guard life_lock(lifecycle_mu_);
+    bool was_running = false;
+    {
+      std::lock_guard lock(mutex_);
+      requested_mode_ = mode;
+      negotiated_mode_ = mode;
+      was_running = running_.load(std::memory_order_acquire);
+    }
+    if (was_running) {
+      running_.store(false, std::memory_order_release);
+      if (thread_.joinable()) thread_.join();
+      running_.store(true, std::memory_order_release);
+      thread_ = std::thread([this]() { RunLoop(); });
+    }
     return true;
   }
   CameraControls GetControls() const override {
@@ -146,7 +295,7 @@ class V4L2CameraSource final : public CameraSource {
       open_fd = active_fd_.load(std::memory_order_acquire);
     }
     if (open_fd >= 0) {
-      ApplyAndReadControls(open_fd, controls);
+      return ApplyAndReadControls(open_fd, controls);
     }
     return true;
   }
@@ -276,45 +425,71 @@ class V4L2CameraSource final : public CameraSource {
     capabilities_ = caps;
   }
 
-  void ApplyAndReadControls(int fd, const CameraControls& req) {
+  bool ApplyAndReadControls(int fd, const CameraControls& req) {
+    ControlCapabilities caps;
+    {
+      std::lock_guard lock(mutex_);
+      caps = capabilities_;
+    }
+
+    bool exp_ok = true;
+    bool gain_ok = true;
+
     // 1. Exposure mode + absolute exposure (100 us units)
     v4l2_control ae{};
     ae.id = V4L2_CID_EXPOSURE_AUTO;
     ae.value = req.auto_exposure ? V4L2_EXPOSURE_APERTURE_PRIORITY
                                  : V4L2_EXPOSURE_MANUAL;
-    if (Xioctl(fd, VIDIOC_S_CTRL, &ae) != 0 && req.auto_exposure) {
+    bool ae_set = (Xioctl(fd, VIDIOC_S_CTRL, &ae) == 0);
+    if (!ae_set && req.auto_exposure) {
       ae.value = V4L2_EXPOSURE_AUTO;
-      Xioctl(fd, VIDIOC_S_CTRL, &ae);
+      ae_set = (Xioctl(fd, VIDIOC_S_CTRL, &ae) == 0);
     }
     if (!req.auto_exposure) {
-      v4l2_queryctrl q{};
-      q.id = V4L2_CID_EXPOSURE_ABSOLUTE;
-      if (Xioctl(fd, VIDIOC_QUERYCTRL, &q) == 0 &&
-          !(q.flags & V4L2_CTRL_FLAG_DISABLED)) {
-        v4l2_control exp{};
-        exp.id = V4L2_CID_EXPOSURE_ABSOLUTE;
-        exp.value = static_cast<int32_t>(std::clamp<long>(
-            std::lround(req.exposure_ms * 10.0), q.minimum, q.maximum));
-        Xioctl(fd, VIDIOC_S_CTRL, &exp);
+      if (!caps.manual_exposure_supported) {
+        exp_ok = false;
+      } else {
+        v4l2_queryctrl q{};
+        q.id = V4L2_CID_EXPOSURE_ABSOLUTE;
+        if (Xioctl(fd, VIDIOC_QUERYCTRL, &q) == 0 &&
+            !(q.flags & V4L2_CTRL_FLAG_DISABLED)) {
+          v4l2_control exp{};
+          exp.id = V4L2_CID_EXPOSURE_ABSOLUTE;
+          exp.value = static_cast<int32_t>(std::clamp<long>(
+              std::lround(req.exposure_ms * 10.0), q.minimum, q.maximum));
+          exp_ok = (Xioctl(fd, VIDIOC_S_CTRL, &exp) == 0);
+        } else {
+          exp_ok = false;
+        }
       }
+    } else if (caps.manual_exposure_supported && !ae_set) {
+      exp_ok = false;
     }
 
     // 2. Auto gain + manual gain
     v4l2_control ag{};
     ag.id = V4L2_CID_AUTOGAIN;
     ag.value = req.auto_gain ? 1 : 0;
-    Xioctl(fd, VIDIOC_S_CTRL, &ag);
+    const bool ag_set = (Xioctl(fd, VIDIOC_S_CTRL, &ag) == 0);
     if (!req.auto_gain) {
-      v4l2_queryctrl q{};
-      q.id = V4L2_CID_GAIN;
-      if (Xioctl(fd, VIDIOC_QUERYCTRL, &q) == 0 &&
-          !(q.flags & V4L2_CTRL_FLAG_DISABLED)) {
-        v4l2_control g{};
-        g.id = V4L2_CID_GAIN;
-        g.value = static_cast<int32_t>(std::clamp<long>(
-            std::lround(req.gain), q.minimum, q.maximum));
-        Xioctl(fd, VIDIOC_S_CTRL, &g);
+      if (!caps.manual_gain_supported) {
+        gain_ok = false;
+      } else {
+        v4l2_queryctrl q{};
+        q.id = V4L2_CID_GAIN;
+        if (Xioctl(fd, VIDIOC_QUERYCTRL, &q) == 0 &&
+            !(q.flags & V4L2_CTRL_FLAG_DISABLED)) {
+          v4l2_control g{};
+          g.id = V4L2_CID_GAIN;
+          g.value = static_cast<int32_t>(std::clamp<long>(
+              std::lround(req.gain), q.minimum, q.maximum));
+          gain_ok = (Xioctl(fd, VIDIOC_S_CTRL, &g) == 0);
+        } else {
+          gain_ok = false;
+        }
       }
+    } else if (caps.manual_gain_supported && !ag_set) {
+      gain_ok = false;
     }
 
     // Readback actual driver values.
@@ -343,14 +518,14 @@ class V4L2CameraSource final : public CameraSource {
 
     std::lock_guard lock(mutex_);
     actual_controls_ = actual;
+    return exp_ok && gain_ok;
   }
 
   void RunLoop() {
     if (config_.on_thread_start) {
       config_.on_thread_start("vision_v4l2_capture");
     }
-    const std::string path =
-        config_.device_path.empty() ? "/dev/video0" : config_.device_path;
+    const std::string path = ResolveV4L2DevicePath(config_);
     const int fd = ::open(path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
       const int err = errno;
@@ -369,6 +544,17 @@ class V4L2CameraSource final : public CameraSource {
       return;
     }
 
+    v4l2_capability cap{};
+    if (Xioctl(fd, VIDIOC_QUERYCAP, &cap) != 0 ||
+        (EffectiveV4L2Caps(cap) & V4L2_CAP_VIDEO_CAPTURE) == 0) {
+      ::close(fd);
+      running_.store(false);
+      SetFault(CameraFault::kOpenFailed,
+               "V4L2 device is not a video capture node: " + path);
+      NotifyConn(ConnectionState::kError, fault_message());
+      return;
+    }
+
     CameraMode req_mode;
     CameraControls req_ctrls;
     {
@@ -379,8 +565,8 @@ class V4L2CameraSource final : public CameraSource {
 
     uint32_t chosen_fourcc = 0;
     v4l2_format fmt{};
-    for (uint32_t fourcc :
-         {V4L2_PIX_FMT_GREY, V4L2_PIX_FMT_YUYV, V4L2_PIX_FMT_MJPEG}) {
+    const auto ranked_fourccs = RankV4L2Fourccs(fd, req_mode);
+    for (uint32_t fourcc : ranked_fourccs) {
       fmt = {};
       fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
       fmt.fmt.pix.width = req_mode.width;
@@ -427,15 +613,12 @@ class V4L2CameraSource final : public CameraSource {
     }
 
     ProbeCapabilities(fd);
-    ApplyAndReadControls(fd, req_ctrls);
-    active_fd_.store(fd, std::memory_order_release);
 
     v4l2_requestbuffers req{};
     req.count = 4;
     req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     req.memory = V4L2_MEMORY_MMAP;
     if (Xioctl(fd, VIDIOC_REQBUFS, &req) < 0 || req.count == 0) {
-      active_fd_.store(-1, std::memory_order_release);
       ::close(fd);
       running_.store(false);
       SetFault(CameraFault::kOpenFailed, "V4L2 REQBUFS failed");
@@ -444,30 +627,63 @@ class V4L2CameraSource final : public CameraSource {
     }
 
     std::vector<MmapBuffer> bufs(req.count);
+    auto unmap_all = [&]() {
+      for (auto& b : bufs) {
+        if (b.start && b.start != MAP_FAILED) {
+          munmap(b.start, b.length);
+          b.start = nullptr;
+        }
+      }
+    };
     for (uint32_t i = 0; i < req.count; ++i) {
       v4l2_buffer buf{};
       buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
       buf.memory = V4L2_MEMORY_MMAP;
       buf.index = i;
-      if (Xioctl(fd, VIDIOC_QUERYBUF, &buf) < 0) continue;
+      if (Xioctl(fd, VIDIOC_QUERYBUF, &buf) < 0) {
+        unmap_all();
+        ::close(fd);
+        running_.store(false);
+        SetFault(CameraFault::kOpenFailed, "V4L2 QUERYBUF failed");
+        NotifyConn(ConnectionState::kError, fault_message());
+        return;
+      }
+      void* mapped = mmap(nullptr, buf.length, PROT_READ | PROT_WRITE,
+                          MAP_SHARED, fd, buf.m.offset);
+      if (mapped == MAP_FAILED) {
+        unmap_all();
+        ::close(fd);
+        running_.store(false);
+        SetFault(CameraFault::kOpenFailed, "V4L2 mmap failed");
+        NotifyConn(ConnectionState::kError, fault_message());
+        return;
+      }
       bufs[i].length = buf.length;
-      bufs[i].start = mmap(nullptr, buf.length, PROT_READ | PROT_WRITE,
-                           MAP_SHARED, fd, buf.m.offset);
-      Xioctl(fd, VIDIOC_QBUF, &buf);
+      bufs[i].start = mapped;
+      if (Xioctl(fd, VIDIOC_QBUF, &buf) < 0) {
+        unmap_all();
+        ::close(fd);
+        running_.store(false);
+        SetFault(CameraFault::kOpenFailed, "V4L2 QBUF failed");
+        NotifyConn(ConnectionState::kError, fault_message());
+        return;
+      }
     }
 
     v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     if (Xioctl(fd, VIDIOC_STREAMON, &type) < 0) {
-      for (auto& b : bufs) {
-        if (b.start && b.start != MAP_FAILED) munmap(b.start, b.length);
-      }
-      active_fd_.store(-1, std::memory_order_release);
+      unmap_all();
       ::close(fd);
       running_.store(false);
       SetFault(CameraFault::kOpenFailed, "V4L2 STREAMON failed");
       NotifyConn(ConnectionState::kError, fault_message());
       return;
     }
+
+    // Apply UVC/V4L2 controls AFTER STREAMON so driver/VS_COMMIT does not
+    // reset manual exposure or gain registers.
+    ApplyAndReadControls(fd, req_ctrls);
+    active_fd_.store(fd, std::memory_order_release);
 
     SetFault(CameraFault::kNone, "");
     connected_.store(true);
@@ -523,18 +739,28 @@ class V4L2CameraSource final : public CameraSource {
         const int64_t age_ns = mono_now_ns - buf_mono_ns;
         if (age_ns >= 0 && age_ns <= 500'000'000LL) {
           ts_ns = delivery_steady_ns - age_ns;
-          ts_kind = TimestampKind::kStartOfExposure;
+          const uint32_t tstamp_src = buf.flags & V4L2_BUF_FLAG_TSTAMP_SRC_MASK;
+          ts_kind = (tstamp_src == V4L2_BUF_FLAG_TSTAMP_SRC_SOE)
+                        ? TimestampKind::kStartOfExposure
+                        : TimestampKind::kDelivery;
           map_qual = TimestampMappingQuality::kExact;
         }
       }
 
       FrameCallback cb;
+      uint64_t frame_exposure_ns = 0;
       {
         std::lock_guard lock(mutex_);
         cb = frame_cb_;
+        if (!actual_controls_.auto_exposure &&
+            actual_controls_.exposure_ms > 0.0) {
+          frame_exposure_ns = static_cast<uint64_t>(
+              std::llround(actual_controls_.exposure_ms * 1e6));
+        }
       }
 
-      if (cb && buf.index < bufs.size() && bufs[buf.index].start) {
+      if (cb && buf.index < bufs.size() && bufs[buf.index].start &&
+          bufs[buf.index].start != MAP_FAILED) {
         const auto* raw = static_cast<const uint8_t*>(bufs[buf.index].start);
         FrameMetadata meta;
         meta.camera_id = config_.camera_id;
@@ -545,6 +771,7 @@ class V4L2CameraSource final : public CameraSource {
         meta.clock_domain = ClockDomain::kHostMonotonic;
         meta.timestamp_kind = ts_kind;
         meta.mapping_quality = map_qual;
+        meta.exposure_ns = frame_exposure_ns;
         meta.width = fmt.fmt.pix.width;
         meta.height = fmt.fmt.pix.height;
 
@@ -554,7 +781,8 @@ class V4L2CameraSource final : public CameraSource {
           while (jpeg_len > 0 && raw[jpeg_len - 1] == 0) --jpeg_len;
           int err = 0;
           pjpeg_t* pj = pjpeg_create_from_buffer(
-              const_cast<uint8_t*>(raw), static_cast<int>(jpeg_len), 0, &err);
+              const_cast<uint8_t*>(raw), static_cast<int>(jpeg_len),
+              PJPEG_MJPEG, &err);
           if (pj && err == 0) {
             image_u8_t* img = pjpeg_to_u8_baseline(pj);
             if (img && img->width == static_cast<int>(meta.width) &&
@@ -570,6 +798,7 @@ class V4L2CameraSource final : public CameraSource {
             if (img) image_u8_destroy(img);
             pjpeg_destroy(pj);
           } else {
+            if (pj) pjpeg_destroy(pj);
             dropped_.fetch_add(1, std::memory_order_relaxed);
           }
         } else {
@@ -626,7 +855,7 @@ std::vector<CaptureDevice> EnumerateCaptureDevices() {
     if (fd < 0) continue;
     v4l2_capability cap{};
     if (Xioctl(fd, VIDIOC_QUERYCAP, &cap) == 0 &&
-        (cap.capabilities & V4L2_CAP_VIDEO_CAPTURE)) {
+        (EffectiveV4L2Caps(cap) & V4L2_CAP_VIDEO_CAPTURE) != 0) {
       CaptureDevice cd;
       cd.id = entry.path().string();
       cd.name = reinterpret_cast<const char*>(cap.card);

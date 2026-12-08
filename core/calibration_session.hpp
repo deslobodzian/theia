@@ -123,6 +123,9 @@ struct CalibrationSolveResult {
   uint32_t samples_used{0};
   uint32_t outliers_rejected{0};
   uint32_t total_corners{0};
+  std::vector<double> per_view_reproj_error_px;
+  bool applied_to_config{false};
+  std::string apply_rejected_reason;
 };
 
 // Step-by-step guided intrinsic calibration state machine per camera &
@@ -153,8 +156,11 @@ class CalibrationSession {
       int64_t timestamp_ns = 0);
 
   // Computes calibrated CameraModel, reproj_error_px, and Good/Fair/Poor
-  // quality label. If `save_target` is non-null and Solve succeeds, persists
-  // the record into `save_target->calibrations["<width>x<height>"]`.
+  // quality label. If `save_target` is non-null, Solve succeeds, and the result
+  // is neither "Poor" quality nor from a single-tag board, persists the record
+  // into `save_target->calibrations["<width>x<height>"]` and sets
+  // `applied_to_config = true`; otherwise leaves `save_target->calibrations`
+  // untouched and sets `apply_rejected_reason`.
   CalibrationSolveResult Solve(CameraConfigEntry* save_target = nullptr);
 
   void Cancel();

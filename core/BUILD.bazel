@@ -201,6 +201,7 @@ cc_test(
         ":recording",
         ":system_health",
         "//core/capture",
+        "@apriltag",
         "@googletest//:gtest_main",
     ] + select({
         "@platforms//os:macos": ["//core/capture:uvc_macos"],

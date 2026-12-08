@@ -1,12 +1,16 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -35,8 +39,10 @@ nlohmann::json BuildFrameSidecarJson(const FrameResult& result,
                                      std::optional<Pose2d> truth = std::nullopt);
 
 // Thread-safe, bounded disk frame recorder writing
-// `<dir>/<capture_ns>_<reason>.{bmp,json}`. Scans existing disk usage on
-// startup and prunes oldest pairs FIFO when exceeding `max_bytes`.
+// `<dir>/<YYYYMMDDTHHMMSSZ>_<monotonic_ns>_<camera>_<reason>.{bmp,json}`.
+// Scans existing disk usage on startup, offloads MaybeRecord() disk I/O to a
+// bounded async writer thread, and prunes oldest pairs FIFO when exceeding
+// `max_bytes`.
 class FrameRecorder {
  public:
   struct Options {
@@ -44,25 +50,34 @@ class FrameRecorder {
     uint64_t max_bytes{256ULL * 1024ULL * 1024ULL};
     double sample_hz{2.0};
     double rejected_hz{2.0};
+    size_t max_queue_size{8};
   };
 
   explicit FrameRecorder(Options options);
+  ~FrameRecorder();
 
-  // Records a frame + sidecar JSON if rate-limited budget and max_bytes allow.
-  // Thread-safe across multiple camera worker threads.
+  FrameRecorder(const FrameRecorder&) = delete;
+  FrameRecorder& operator=(const FrameRecorder&) = delete;
+
+  // Enqueues a frame + sidecar JSON for async disk write if per-camera
+  // rate-limited budget and bounded queue allow. Non-blocking on disk I/O.
   bool MaybeRecord(const Frame& frame, const FrameResult& result,
                    const PipelineConfig& config,
                    std::optional<Pose2d> truth = std::nullopt);
 
-  // Forces immediate recording (used by UI snapshot / manual capture button).
+  // Flushes any pending async writes, then forces immediate synchronous
+  // recording (used by UI snapshot / manual capture button).
   // Prunes oldest recorded pairs if needed to stay within `max_bytes`.
   bool WriteNow(const Frame& frame, const FrameResult& result,
                 const PipelineConfig& config, std::string_view reason,
                 std::optional<Pose2d> truth = std::nullopt);
 
-  // Deletes a recorded pair by stem ID or filename (e.g. "1234_snapshot" or
-  // "1234_snapshot.bmp"), safely rejecting path traversal.
+  // Flushes any pending async writes, then deletes a recorded pair by stem ID
+  // or filename, safely rejecting path traversal.
   bool DeleteRecording(std::string_view id_or_filename);
+
+  // Blocks until all queued MaybeRecord writes have finished hitting disk.
+  void Flush();
 
   const std::filesystem::path& output_dir() const noexcept {
     return options_.output_dir;
@@ -76,16 +91,41 @@ class FrameRecorder {
   }
 
  private:
+  struct PendingWrite {
+    Frame frame;
+    FrameResult result;
+    PipelineConfig config;
+    std::string reason;
+    std::optional<Pose2d> truth;
+  };
+
+  struct CameraRateState {
+    int64_t last_sampled_ns{0};
+    int64_t last_rejected_ns{0};
+  };
+
+  void WriterLoop();
+  void FlushLocked(std::unique_lock<std::mutex>& lock);
   void ScanExistingLocked();
   void PruneOldestLocked(uint64_t incoming_bytes);
+  bool WriteEncodedLocked(const Frame& frame, const std::vector<uint8_t>& bmp,
+                          const std::string& json_str,
+                          const PipelineConfig& config,
+                          std::string_view reason);
   bool WriteNowLocked(const Frame& frame, const FrameResult& result,
                       const PipelineConfig& config, std::string_view reason,
                       std::optional<Pose2d> truth);
 
   Options options_;
   mutable std::mutex mutex_;
-  int64_t last_sampled_ns_{0};
-  int64_t last_rejected_ns_{0};
+  std::condition_variable queue_cv_;
+  std::condition_variable flush_cv_;
+  std::deque<PendingWrite> write_queue_;
+  bool stopping_{false};
+  bool write_in_progress_{false};
+  std::thread writer_thread_;
+  std::map<std::string, CameraRateState> rate_by_camera_;
+  uint64_t write_seq_{0};
   std::atomic<uint64_t> frames_written_{0};
   std::atomic<uint64_t> bytes_written_{0};
   std::vector<uint8_t> gray_scratch_;

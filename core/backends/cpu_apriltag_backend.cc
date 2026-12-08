@@ -58,8 +58,11 @@ class CpuAprilTagBackendImpl final : public DetectorBackend {
     std::lock_guard lock(mutex_);
     const bool family_changed = (settings.family != settings_.family);
     const bool threads_changed = (settings.cpu_threads != settings_.cpu_threads);
+    const bool hamming_changed =
+        (std::clamp(settings.max_hamming, 0, 3) !=
+         std::clamp(settings_.max_hamming, 0, 3));
     settings_ = settings;
-    if (family_changed || threads_changed || !td_) {
+    if (family_changed || threads_changed || hamming_changed || !td_) {
       RebuildLocked();
     } else {
       ApplyDetectorParamsLocked();
@@ -148,7 +151,7 @@ class CpuAprilTagBackendImpl final : public DetectorBackend {
     td_ = apriltag_detector_create();
     fam_name_ = settings_.family;
     fam_ = MakeFamily(fam_name_);
-    const int bits_corrected = std::clamp(settings_.max_hamming, 0, 2);
+    const int bits_corrected = std::clamp(settings_.max_hamming, 0, 3);
     apriltag_detector_add_family_bits(td_, fam_, bits_corrected);
     ApplyDetectorParamsLocked();
   }

@@ -383,20 +383,54 @@ bool CameraExtrinsicsFromJson(const nlohmann::json& j, CameraExtrinsics* out,
     if (error) *error = "extrinsics must be a JSON object";
     return false;
   }
+  constexpr double kPi = 3.14159265358979323846;
+  constexpr double kDegToRad = kPi / 180.0;
   CameraExtrinsics e = *out;
-  auto read_d = [&](const char* k, double& v) -> bool {
+  auto read_bounded = [&](const char* k, double& v, double min_v,
+                          double max_v) -> bool {
     if (!j.contains(k)) return true;
-    if (!IsFiniteNumber(j[k], &v)) {
+    double parsed = 0.0;
+    if (!IsFiniteNumber(j[k], &parsed)) {
       if (error) {
         *error = std::string("extrinsics.") + k + " must be a finite number";
       }
       return false;
     }
+    if (parsed < min_v || parsed > max_v) {
+      if (error) {
+        *error = std::string("extrinsics.") + k + " out of range";
+      }
+      return false;
+    }
+    v = parsed;
     return true;
   };
-  if (!read_d("x_m", e.x_m) || !read_d("y_m", e.y_m) || !read_d("z_m", e.z_m) ||
-      !read_d("roll_rad", e.roll_rad) || !read_d("pitch_rad", e.pitch_rad) ||
-      !read_d("yaw_rad", e.yaw_rad)) {
+  auto read_angle = [&](const char* rad_k, const char* deg_k,
+                        double& v) -> bool {
+    double rad_val = v;
+    double deg_val = 0.0;
+    const bool has_rad = j.contains(rad_k);
+    const bool has_deg = j.contains(deg_k);
+    if (has_rad &&
+        !read_bounded(rad_k, rad_val, -2.0 * kPi - 1e-6, 2.0 * kPi + 1e-6)) {
+      return false;
+    }
+    if (has_deg && !read_bounded(deg_k, deg_val, -360.0 - 1e-6, 360.0 + 1e-6)) {
+      return false;
+    }
+    if (has_rad) {
+      v = rad_val;
+    } else if (has_deg) {
+      v = deg_val * kDegToRad;
+    }
+    return true;
+  };
+  if (!read_bounded("x_m", e.x_m, -20.0, 20.0) ||
+      !read_bounded("y_m", e.y_m, -20.0, 20.0) ||
+      !read_bounded("z_m", e.z_m, -20.0, 20.0) ||
+      !read_angle("roll_rad", "roll_deg", e.roll_rad) ||
+      !read_angle("pitch_rad", "pitch_deg", e.pitch_rad) ||
+      !read_angle("yaw_rad", "yaw_deg", e.yaw_rad)) {
     return false;
   }
   *out = e;
@@ -551,6 +585,7 @@ nlohmann::json CameraConfigEntry::ToJson() const {
       {"detector", detector.ToJson()},
       {"stream", stream.ToJson()},
       {"extrinsics", CameraExtrinsicsToJson(extrinsics)},
+      {"latency_offset_ms", latency_offset_ms},
       {"calibrations", std::move(cals)},
   };
 }
@@ -622,6 +657,14 @@ bool CameraConfigEntryFromJson(const nlohmann::json& j, CameraConfigEntry* out,
     if (!CameraExtrinsicsFromJson(j["extrinsics"], &e.extrinsics, error)) {
       return false;
     }
+  }
+  if (j.contains("latency_offset_ms")) {
+    double lat = 0.0;
+    if (!IsFiniteNumber(j["latency_offset_ms"], &lat)) {
+      if (error) *error = "camera.latency_offset_ms must be a finite number";
+      return false;
+    }
+    e.latency_offset_ms = std::clamp(lat, -500.0, 500.0);
   }
   if (j.contains("calibrations")) {
     if (!j["calibrations"].is_object()) {
@@ -917,7 +960,16 @@ bool SaveToFile(const std::filesystem::path& path, const VisionConfig& config,
   }
 
   const bool wrote = WriteAllFd(fd, payload.data(), payload.size());
-  const bool synced = wrote && (::fsync(fd) == 0);
+  bool synced = wrote;
+  if (synced) {
+#if defined(__APPLE__)
+    if (::fcntl(fd, F_FULLFSYNC) != 0) {
+      synced = (::fsync(fd) == 0);
+    }
+#else
+    synced = (::fsync(fd) == 0);
+#endif
+  }
   const int saved_errno = errno;
   ::close(fd);
 
@@ -938,6 +990,440 @@ bool SaveToFile(const std::filesystem::path& path, const VisionConfig& config,
     }
     return false;
   }
+  const std::filesystem::path dir_path =
+      path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
+  const int dir_fd = ::open(dir_path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (dir_fd >= 0) {
+    ::fsync(dir_fd);
+    ::close(dir_fd);
+  }
+  return true;
+}
+
+bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
+                            std::vector<std::string>* warnings,
+                            std::string* error) {
+  if (!out) return false;
+  if (!j.is_object()) {
+    if (error) *error = "config root must be a JSON object";
+    return false;
+  }
+
+  auto warn = [&](std::string msg) {
+    if (warnings) warnings->push_back(std::move(msg));
+  };
+
+  VisionConfig cfg;
+  if (j.contains("schema_version")) {
+    if (!j["schema_version"].is_number_integer() ||
+        j["schema_version"].get<int64_t>() < 1 ||
+        j["schema_version"].get<int64_t>() >
+            static_cast<int64_t>(kConfigSchemaVersion)) {
+      warn("unsupported config schema_version; using default " +
+           std::to_string(kConfigSchemaVersion));
+    } else {
+      cfg.schema_version = j["schema_version"].get<uint32_t>();
+    }
+  }
+  if (j.contains("match_lock")) {
+    if (!j["match_lock"].is_boolean()) {
+      warn("match_lock must be boolean; reset to default false");
+    } else {
+      cfg.match_lock = j["match_lock"].get<bool>();
+    }
+  }
+  if (j.contains("disagreement_threshold_m")) {
+    double v = 0.0;
+    if (!IsFiniteNumber(j["disagreement_threshold_m"], &v) || v <= 0.0 ||
+        v > 20.0) {
+      warn("disagreement_threshold_m out of range (0, 20]; reset to default");
+    } else {
+      cfg.disagreement_threshold_m = v;
+    }
+  }
+  if (j.contains("disagreement_threshold_deg")) {
+    double v = 0.0;
+    if (!IsFiniteNumber(j["disagreement_threshold_deg"], &v) || v <= 0.0 ||
+        v > 180.0) {
+      warn("disagreement_threshold_deg out of range (0, 180]; reset to default");
+    } else {
+      cfg.disagreement_threshold_deg = v;
+    }
+  }
+  if (j.contains("field_layout_path")) {
+    if (!j["field_layout_path"].is_string()) {
+      warn("field_layout_path must be a string; reset to empty");
+    } else {
+      cfg.field_layout_path = j["field_layout_path"].get<std::string>();
+    }
+  }
+
+  if (j.contains("nt4")) {
+    const auto& jn = j["nt4"];
+    if (!jn.is_object()) {
+      warn("nt4 must be a JSON object; reset to defaults");
+    } else {
+      Nt4Settings& n = cfg.nt4;
+      if (jn.contains("enabled")) {
+        if (jn["enabled"].is_boolean()) {
+          n.enabled = jn["enabled"].get<bool>();
+        } else {
+          warn("nt4.enabled must be boolean; reset to default");
+        }
+      }
+      if (jn.contains("server_host")) {
+        if (jn["server_host"].is_string()) {
+          n.server_host = jn["server_host"].get<std::string>();
+        } else {
+          warn("nt4.server_host must be a string; reset to default");
+        }
+      }
+      if (jn.contains("server_port")) {
+        if (jn["server_port"].is_number_integer() &&
+            jn["server_port"].get<int64_t>() >= 1 &&
+            jn["server_port"].get<int64_t>() <= 65535) {
+          n.server_port =
+              static_cast<uint16_t>(jn["server_port"].get<int64_t>());
+        } else {
+          warn("nt4.server_port out of range [1, 65535]; reset to default");
+        }
+      }
+      if (jn.contains("team_number")) {
+        if (jn["team_number"].is_number_integer() &&
+            jn["team_number"].get<int64_t>() >= 0 &&
+            jn["team_number"].get<int64_t>() <= 99999) {
+          n.team_number = static_cast<int>(jn["team_number"].get<int64_t>());
+        } else {
+          warn("nt4.team_number out of range [0, 99999]; reset to default");
+        }
+      }
+      if (jn.contains("client_name")) {
+        if (jn["client_name"].is_string()) {
+          n.client_name = jn["client_name"].get<std::string>();
+        } else {
+          warn("nt4.client_name must be a string; reset to default");
+        }
+      }
+      if (jn.contains("table_prefix")) {
+        if (jn["table_prefix"].is_string()) {
+          n.table_prefix = jn["table_prefix"].get<std::string>();
+        } else {
+          warn("nt4.table_prefix must be a string; reset to default");
+        }
+      }
+      if (jn.contains("reconnect_interval_ms")) {
+        if (jn["reconnect_interval_ms"].is_number_integer() &&
+            jn["reconnect_interval_ms"].get<int64_t>() >= 50) {
+          n.reconnect_interval_ms =
+              static_cast<int>(jn["reconnect_interval_ms"].get<int64_t>());
+        } else {
+          warn("nt4.reconnect_interval_ms must be >= 50; reset to default");
+        }
+      }
+      if (jn.contains("rtt_sync_interval_ms")) {
+        if (jn["rtt_sync_interval_ms"].is_number_integer() &&
+            jn["rtt_sync_interval_ms"].get<int64_t>() >= 100) {
+          n.rtt_sync_interval_ms =
+              static_cast<int>(jn["rtt_sync_interval_ms"].get<int64_t>());
+        } else {
+          warn("nt4.rtt_sync_interval_ms must be >= 100; reset to default");
+        }
+      }
+      if (jn.contains("publish_detections_json")) {
+        if (jn["publish_detections_json"].is_boolean()) {
+          n.publish_detections_json = jn["publish_detections_json"].get<bool>();
+        } else {
+          warn("nt4.publish_detections_json must be boolean; reset to default");
+        }
+      }
+    }
+  }
+
+  if (j.contains("cameras")) {
+    if (!j["cameras"].is_object()) {
+      warn("cameras must be a JSON object keyed by stable_key; skipped");
+    } else {
+      constexpr double kPi = 3.14159265358979323846;
+      constexpr double kDegToRad = kPi / 180.0;
+      for (auto it = j["cameras"].begin(); it != j["cameras"].end(); ++it) {
+        const std::string& key = it.key();
+        const auto& jc = it.value();
+        if (key.empty()) {
+          warn("cameras contains an empty stable_key; skipped");
+          continue;
+        }
+        if (!jc.is_object()) {
+          warn("cameras[" + key + "] must be a JSON object; skipped");
+          continue;
+        }
+
+        CameraConfigEntry entry;
+        entry.stable_key = key;
+        if (jc.contains("stable_key")) {
+          if (!jc["stable_key"].is_string() ||
+              (!jc["stable_key"].get<std::string>().empty() &&
+               jc["stable_key"].get<std::string>() != key)) {
+            warn("cameras[" + key +
+                 "].stable_key mismatch or invalid; using map key");
+          }
+        }
+        if (jc.contains("name")) {
+          if (jc["name"].is_string() && !jc["name"].get<std::string>().empty()) {
+            entry.name = jc["name"].get<std::string>();
+          } else {
+            warn("cameras[" + key + "].name invalid; reset to default");
+          }
+        }
+        if (jc.contains("usb_port")) {
+          if (jc["usb_port"].is_string()) {
+            entry.usb_port = jc["usb_port"].get<std::string>();
+          } else {
+            warn("cameras[" + key + "].usb_port must be a string; reset");
+          }
+        }
+        if (jc.contains("enabled")) {
+          if (jc["enabled"].is_boolean()) {
+            entry.enabled = jc["enabled"].get<bool>();
+          } else {
+            warn("cameras[" + key + "].enabled must be boolean; reset");
+          }
+        }
+        if (jc.contains("requested_mode")) {
+          const auto& jm = jc["requested_mode"];
+          if (!jm.is_object()) {
+            warn("cameras[" + key +
+                 "].requested_mode must be object; reset to default");
+          } else {
+            if (jm.contains("width")) {
+              if (jm["width"].is_number_integer() &&
+                  jm["width"].get<int64_t>() > 0 &&
+                  jm["width"].get<int64_t>() <= 16384) {
+                entry.requested_mode.width = jm["width"].get<uint32_t>();
+              } else {
+                warn("cameras[" + key +
+                     "].requested_mode.width out of range; reset to default");
+              }
+            }
+            if (jm.contains("height")) {
+              if (jm["height"].is_number_integer() &&
+                  jm["height"].get<int64_t>() > 0 &&
+                  jm["height"].get<int64_t>() <= 16384) {
+                entry.requested_mode.height = jm["height"].get<uint32_t>();
+              } else {
+                warn("cameras[" + key +
+                     "].requested_mode.height out of range; reset to default");
+              }
+            }
+            if (jm.contains("fps")) {
+              double fps = 0.0;
+              if (IsFiniteNumber(jm["fps"], &fps) && fps > 0.0 &&
+                  fps <= 1000.0) {
+                entry.requested_mode.fps = fps;
+              } else {
+                warn("cameras[" + key +
+                     "].requested_mode.fps out of range; reset to default");
+              }
+            }
+            if (jm.contains("format")) {
+              PixelFormat fmt = entry.requested_mode.format;
+              if (jm["format"].is_string() &&
+                  PixelFormatFromString(jm["format"].get<std::string>(), &fmt)) {
+                entry.requested_mode.format = fmt;
+              } else {
+                warn("cameras[" + key +
+                     "].requested_mode.format invalid; reset to default");
+              }
+            }
+          }
+        }
+        if (jc.contains("controls")) {
+          const auto& jctl = jc["controls"];
+          if (!jctl.is_object()) {
+            warn("cameras[" + key + "].controls must be object; reset");
+          } else {
+            if (jctl.contains("exposure_ms")) {
+              double v = 0.0;
+              if (IsFiniteNumber(jctl["exposure_ms"], &v) && v >= 0.0 &&
+                  v <= 2000.0) {
+                entry.controls.exposure_ms = v;
+              } else {
+                warn("cameras[" + key +
+                     "].controls.exposure_ms out of range; reset to default");
+              }
+            }
+            if (jctl.contains("gain")) {
+              double v = 0.0;
+              if (IsFiniteNumber(jctl["gain"], &v) && v >= 0.0 && v <= 1000.0) {
+                entry.controls.gain = v;
+              } else {
+                warn("cameras[" + key +
+                     "].controls.gain out of range; reset to default");
+              }
+            }
+            if (jctl.contains("auto_exposure")) {
+              if (jctl["auto_exposure"].is_boolean()) {
+                entry.controls.auto_exposure = jctl["auto_exposure"].get<bool>();
+              } else {
+                warn("cameras[" + key +
+                     "].controls.auto_exposure must be boolean; reset");
+              }
+            }
+            if (jctl.contains("auto_gain")) {
+              if (jctl["auto_gain"].is_boolean()) {
+                entry.controls.auto_gain = jctl["auto_gain"].get<bool>();
+              } else {
+                warn("cameras[" + key +
+                     "].controls.auto_gain must be boolean; reset");
+              }
+            }
+          }
+        }
+        if (jc.contains("detector")) {
+          if (!jc["detector"].is_object()) {
+            warn("cameras[" + key + "].detector must be object; reset");
+          } else {
+            try {
+              entry.detector.ApplyJsonPatch(jc["detector"]);
+            } catch (const std::exception& ex) {
+              entry.detector = DetectorSettings{};
+              warn("cameras[" + key + "].detector invalid (" + ex.what() +
+                   "); reset to defaults");
+            }
+          }
+        }
+        if (jc.contains("stream")) {
+          const auto& js = jc["stream"];
+          if (!js.is_object()) {
+            warn("cameras[" + key + "].stream must be object; reset");
+          } else {
+            if (js.contains("enabled")) {
+              if (js["enabled"].is_boolean()) {
+                entry.stream.enabled = js["enabled"].get<bool>();
+              } else {
+                warn("cameras[" + key + "].stream.enabled invalid; reset");
+              }
+            }
+            if (js.contains("max_fps")) {
+              double v = 0.0;
+              if (IsFiniteNumber(js["max_fps"], &v) && v > 0.0 && v <= 240.0) {
+                entry.stream.max_fps = v;
+              } else {
+                warn("cameras[" + key + "].stream.max_fps out of range; reset");
+              }
+            }
+            if (js.contains("scale")) {
+              double v = 0.0;
+              if (IsFiniteNumber(js["scale"], &v) && v > 0.05 && v <= 1.0) {
+                entry.stream.scale = v;
+              } else {
+                warn("cameras[" + key + "].stream.scale out of range; reset");
+              }
+            }
+            if (js.contains("quality")) {
+              if (js["quality"].is_number_integer() &&
+                  js["quality"].get<int>() >= 1 &&
+                  js["quality"].get<int>() <= 100) {
+                entry.stream.quality = js["quality"].get<int>();
+              } else {
+                warn("cameras[" + key + "].stream.quality out of range; reset");
+              }
+            }
+          }
+        }
+        if (jc.contains("extrinsics")) {
+          const auto& je = jc["extrinsics"];
+          if (!je.is_object()) {
+            warn("cameras[" + key +
+                 "].extrinsics must be object; reset to defaults");
+          } else {
+            auto read_ext = [&](const char* field, double& dst, double min_v,
+                                double max_v) {
+              if (!je.contains(field)) return;
+              double v = 0.0;
+              if (!IsFiniteNumber(je[field], &v) || v < min_v || v > max_v) {
+                warn("cameras[" + key + "].extrinsics." + field +
+                     " out of range; reset to default");
+              } else {
+                dst = v;
+              }
+            };
+            auto read_ext_angle = [&](const char* rad_k, const char* deg_k,
+                                      double& dst) {
+              if (je.contains(rad_k)) {
+                double v = 0.0;
+                if (!IsFiniteNumber(je[rad_k], &v) ||
+                    v < -2.0 * kPi - 1e-6 || v > 2.0 * kPi + 1e-6) {
+                  warn("cameras[" + key + "].extrinsics." + rad_k +
+                       " out of range; reset to default");
+                } else {
+                  dst = v;
+                }
+              } else if (je.contains(deg_k)) {
+                double v = 0.0;
+                if (!IsFiniteNumber(je[deg_k], &v) || v < -360.0 - 1e-6 ||
+                    v > 360.0 + 1e-6) {
+                  warn("cameras[" + key + "].extrinsics." + deg_k +
+                       " out of range; reset to default");
+                } else {
+                  dst = v * kDegToRad;
+                }
+              }
+            };
+            read_ext("x_m", entry.extrinsics.x_m, -20.0, 20.0);
+            read_ext("y_m", entry.extrinsics.y_m, -20.0, 20.0);
+            read_ext("z_m", entry.extrinsics.z_m, -20.0, 20.0);
+            read_ext_angle("roll_rad", "roll_deg", entry.extrinsics.roll_rad);
+            read_ext_angle("pitch_rad", "pitch_deg",
+                           entry.extrinsics.pitch_rad);
+            read_ext_angle("yaw_rad", "yaw_deg", entry.extrinsics.yaw_rad);
+          }
+        }
+        if (jc.contains("latency_offset_ms")) {
+          double lat = 0.0;
+          if (!IsFiniteNumber(jc["latency_offset_ms"], &lat)) {
+            warn("cameras[" + key +
+                 "].latency_offset_ms non-finite; reset to 0.0");
+          } else {
+            if (lat < -500.0 || lat > 500.0) {
+              warn("cameras[" + key +
+                   "].latency_offset_ms out of range; clamped to [-500, 500]");
+            }
+            entry.latency_offset_ms = std::clamp(lat, -500.0, 500.0);
+          }
+        }
+        if (jc.contains("calibrations")) {
+          if (!jc["calibrations"].is_object()) {
+            warn("cameras[" + key + "].calibrations must be object; skipped");
+          } else {
+            for (auto cal_it = jc["calibrations"].begin();
+                 cal_it != jc["calibrations"].end(); ++cal_it) {
+              CalibrationRecord rec;
+              std::string cal_err;
+              if (!CalibrationRecordFromJson(cal_it.value(), &rec, &cal_err)) {
+                warn("cameras[" + key + "].calibrations[" + cal_it.key() +
+                     "] invalid (" + cal_err + "); skipped");
+                continue;
+              }
+              const std::string expected_key = CameraConfigEntry::ResolutionKey(
+                  static_cast<uint32_t>(rec.camera_model.width),
+                  static_cast<uint32_t>(rec.camera_model.height));
+              if (cal_it.key() != expected_key) {
+                warn("cameras[" + key + "].calibrations[" + cal_it.key() +
+                     "] resolution mismatch (expected " + expected_key +
+                     "); skipped");
+                continue;
+              }
+              entry.calibrations[cal_it.key()] = std::move(rec);
+            }
+          }
+        }
+
+        cfg.cameras[key] = std::move(entry);
+      }
+    }
+  }
+
+  *out = std::move(cfg);
   return true;
 }
 
@@ -952,6 +1438,30 @@ bool LoadFromFile(const std::filesystem::path& path, VisionConfig* out,
   std::ostringstream ss;
   ss << in.rdbuf();
   return ImportJsonString(ss.str(), out, error);
+}
+
+bool LoadFromFileWithWarnings(const std::filesystem::path& path,
+                              VisionConfig* out,
+                              std::vector<std::string>* warnings,
+                              std::string* error) {
+  if (warnings) warnings->clear();
+  if (!out) return false;
+  std::ifstream in(path);
+  if (!in.is_open()) {
+    if (error) *error = "failed to open config file: " + path.string();
+    return false;
+  }
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  const std::string text = ss.str();
+  nlohmann::json parsed;
+  try {
+    parsed = nlohmann::json::parse(text.begin(), text.end());
+  } catch (const std::exception& e) {
+    if (error) *error = std::string("JSON parse error: ") + e.what();
+    return false;
+  }
+  return ImportJsonWithWarnings(parsed, out, warnings, error);
 }
 
 uint64_t ConfigContentHash(const VisionConfig& config) {

@@ -3,11 +3,18 @@
 #include <cmath>
 #include <condition_variable>
 #include <filesystem>
+#include <fstream>
 #include <gtest/gtest.h>
+#include <limits>
 #include <mutex>
 #include <random>
 #include <thread>
 #include <vector>
+
+extern "C" {
+#include "common/image_u8.h"
+#include "common/pjpeg.h"
+}
 
 #include "core/calibration_session.hpp"
 #include "core/capture/camera_factory.hpp"
@@ -315,6 +322,38 @@ TEST(PersistenceTest, ValidationRejectsBadSchemasAndIndexCameras) {
   EXPECT_EQ(QualityLabelFromReprojError(2.50), "Poor");
 }
 
+TEST(PersistenceTest, ExtrinsicsDegKeysAndLatencyOffsetClamping) {
+  CameraExtrinsics ext;
+  std::string err;
+  ASSERT_TRUE(CameraExtrinsicsFromJson(
+      nlohmann::json::parse(
+          R"({"x_m":0.25,"y_m":-0.10,"z_m":0.55,"roll_deg":180.0,"pitch_deg":-10.0,"yaw_deg":90.0})"),
+      &ext, &err))
+      << err;
+  EXPECT_NEAR(ext.roll_rad, kPi, 1e-9);
+  EXPECT_NEAR(ext.pitch_rad, -10.0 * kPi / 180.0, 1e-9);
+  EXPECT_NEAR(ext.yaw_rad, 0.5 * kPi, 1e-9);
+
+  // Reject out-of-range extrinsics
+  EXPECT_FALSE(CameraExtrinsicsFromJson(
+      nlohmann::json::parse(R"({"x_m": 25.0})"), &ext, &err));
+  EXPECT_FALSE(CameraExtrinsicsFromJson(
+      nlohmann::json::parse(R"({"roll_deg": 400.0})"), &ext, &err));
+
+  // Clamp latency_offset_ms to [-500.0, 500.0]
+  CameraConfigEntry entry;
+  ASSERT_TRUE(CameraConfigEntryFromJson(
+      nlohmann::json::parse(R"({"name":"cam","latency_offset_ms":900.0})"),
+      &entry, &err))
+      << err;
+  EXPECT_DOUBLE_EQ(entry.latency_offset_ms, 500.0);
+  ASSERT_TRUE(CameraConfigEntryFromJson(
+      nlohmann::json::parse(R"({"name":"cam","latency_offset_ms":-800.0})"),
+      &entry, &err))
+      << err;
+  EXPECT_DOUBLE_EQ(entry.latency_offset_ms, -500.0);
+}
+
 // ============================================================================
 // 3. Guided Calibration Session Tests
 // ============================================================================
@@ -396,9 +435,15 @@ TEST(CalibrationSessionTest, GuidedCoverageAndBrownConradySolve) {
 
   const auto solved = session.Solve(&cam_entry);
   ASSERT_TRUE(solved.success) << solved.error;
+  EXPECT_TRUE(solved.applied_to_config);
+  EXPECT_TRUE(solved.apply_rejected_reason.empty());
   EXPECT_LT(solved.record.reproj_error_px, 0.35);
   EXPECT_EQ(solved.record.quality_label, "Good");
   EXPECT_FALSE(solved.record.timestamp_iso.empty());
+
+  const auto solved_status = session.StatusJson();
+  EXPECT_EQ(solved_status["applied_to_config"], true);
+  EXPECT_EQ(solved_status["apply_rejected_reason"], "");
 
   const auto& est = solved.record.camera_model;
   EXPECT_NEAR(est.fx, true_cam.fx, 6.0);
@@ -461,14 +506,35 @@ TEST(CalibrationSessionTest, FisheyeAndRenderedAprilTagEndToEnd) {
   for (int i = 0; i < 12; ++i) {
     gpu_apriltags::SE3 T;
     T.R = EulerXYZ(((i % 3) - 1) * 0.35, (((i / 3) % 3) - 1) * 0.35, 0.1 * i);
-    T.t = {((i % 3) - 1) * 0.3, (((i / 3) % 3) - 1) * 0.18, 1.1 + 0.15 * (i % 3)};
+    const double tz = (i % 3 == 0) ? 0.72 : (i % 3 == 1 ? 1.15 : 1.95);
+    T.t = {((i % 3) - 1) * 0.28 * tz, (((i / 3) % 3) - 1) * 0.16 * tz, tz};
     const auto s = ProjectBoardSample(board, pinhole, T, 2.2, rng);
     ASSERT_TRUE(noisy_sess.AddFrameSample(s).accepted);
   }
-  const auto noisy_res = noisy_sess.Solve();
+  ASSERT_TRUE(noisy_sess.ready_to_solve());
+  CameraConfigEntry noisy_target;
+  noisy_target.stable_key = "usb-noisy";
+  CalibrationRecord existing_good;
+  existing_good.camera_model = pinhole;
+  existing_good.camera_model.fx = 777.0;
+  existing_good.reproj_error_px = 0.21;
+  existing_good.quality_label = "Good";
+  noisy_target.calibrations["1280x720"] = existing_good;
+
+  const auto noisy_res = noisy_sess.Solve(&noisy_target);
   ASSERT_TRUE(noisy_res.success);
   EXPECT_GE(noisy_res.record.reproj_error_px, 0.80);
   EXPECT_EQ(noisy_res.record.quality_label, "Poor");
+  EXPECT_FALSE(noisy_res.applied_to_config);
+  EXPECT_FALSE(noisy_res.apply_rejected_reason.empty());
+  const auto* preserved = noisy_target.FindCalibration(1280, 720);
+  ASSERT_NE(preserved, nullptr);
+  EXPECT_DOUBLE_EQ(preserved->camera_model.fx, 777.0);
+  EXPECT_EQ(preserved->quality_label, "Good");
+  const auto noisy_status = noisy_sess.StatusJson();
+  EXPECT_EQ(noisy_status["applied_to_config"], false);
+  EXPECT_FALSE(noisy_status["apply_rejected_reason"].get<std::string>().empty());
+  EXPECT_EQ(noisy_status["last_result"]["applied_to_config"], false);
 
   // 3. End-to-end rendered AprilTag image -> uncalibrated VisionPipeline ->
   //    AddTagDetectionsSample -> Solve!
@@ -516,18 +582,18 @@ TEST(CalibrationSessionTest, FisheyeAndRenderedAprilTagEndToEnd) {
   const auto T_cam_robot = zero_ext.ToRobotFromCamera().inverse();
 
   const std::vector<std::array<double, 6>> cam_views = {
-      { 0.00,  0.00, 1.35,   0.0,   0.0,  0.0},
-      {-0.35, -0.18, 1.35,  18.0,  22.0,  4.0},
-      { 0.35, -0.18, 1.35,  18.0, -22.0, -4.0},
-      {-0.35,  0.18, 1.35, -18.0,  22.0, -4.0},
-      { 0.35,  0.18, 1.35, -18.0, -22.0,  4.0},
-      { 0.00, -0.22, 1.50,  24.0,   0.0,  5.0},
-      { 0.00,  0.22, 1.50, -24.0,   0.0, -5.0},
-      {-0.42,  0.00, 1.55,   0.0,  26.0,  3.0},
-      { 0.42,  0.00, 1.55,   0.0, -26.0, -3.0},
-      { 0.00,  0.00, 1.95,  16.0, -18.0,  8.0},
-      {-0.22, -0.12, 1.10, -16.0,  20.0, -6.0},
-      { 0.22,  0.12, 1.10,  16.0, -20.0,  6.0},
+      { 0.00,  0.00, 0.80,   0.0,   0.0,  0.0},  // center, near, flat
+      {-0.62, -0.36, 1.45,  18.0,  22.0,  4.0},  // top-left, mid, skewed
+      { 0.62, -0.36, 1.45,  18.0, -22.0, -4.0},  // top-right, mid, skewed
+      {-0.62,  0.36, 1.45, -18.0,  22.0, -4.0},  // bottom-left, mid, skewed
+      { 0.62,  0.36, 1.45, -18.0, -22.0,  4.0},  // bottom-right, mid, skewed
+      { 0.00, -0.36, 1.45,  24.0,   0.0,  5.0},  // top-center, mid, skewed
+      { 0.00,  0.36, 1.45, -24.0,   0.0, -5.0},  // bottom-center, mid, skewed
+      {-0.65,  0.00, 1.45,   0.0,  26.0,  3.0},  // mid-left, mid, skewed
+      { 0.65,  0.00, 1.45,   0.0, -26.0, -3.0},  // mid-right, mid, skewed
+      { 0.00,  0.00, 2.40,  16.0, -18.0,  8.0},  // center, far, skewed
+      {-0.20,  0.00, 0.80, -16.0,  20.0, -6.0},  // near, skewed
+      { 0.20,  0.00, 0.80,  16.0, -20.0,  6.0},  // near, skewed
   };
 
   std::vector<uint8_t> gray;
@@ -752,7 +818,7 @@ TEST(FaultInjectionTest, CoversOsFaultsExposureHalfFpsUnknownAndSteepAngle) {
     src.SetFaultInjection(f);
     (void)wait_next_frame();
     const Frame fr = wait_next_frame();
-    for (const std::string& backend : {"cpu", "auto"}) {
+    for (const std::string backend : {"cpu", "auto"}) {
       PipelineConfig s_cfg = pcfg;
       s_cfg.detector.backend = backend;
       VisionPipeline s_pipe(s_cfg);
@@ -764,6 +830,8 @@ TEST(FaultInjectionTest, CoversOsFaultsExposureHalfFpsUnknownAndSteepAngle) {
           << " ambiguity=" << res.tags[0].ambiguity
           << " pose_amb=" << res.pose.ambiguity_ratio
           << " reject=" << res.tags[0].reject_reason;
+      EXPECT_FALSE(res.pose.valid) << backend;
+      EXPECT_TRUE(res.is_single_tag) << backend;
     }
   }
 
@@ -907,6 +975,37 @@ TEST(GyroHistoryTest, AngleWrapInterpolationExtrapolationAndStaleRejection) {
   ASSERT_TRUE(prior.has_value());
   EXPECT_EQ(prior->mode, gpu_apriltags::ImuPriorMode::PlanarFloorHeadingPrior);
   EXPECT_GT(std::abs(prior->yaw_rad), 3.12);
+
+  // Sigma scaling behavior: stationary robot at 80 ms gyro delay stays tight
+  // near ~0.02 rad, whereas fast rotation scales heading uncertainty
+  // proportionally with angular velocity and extrapolation delay.
+  GyroHistory stationary_hist(32);
+  stationary_hist.AddSample(1'000'000'000LL, 0.5, 0.0);
+  const auto stationary_80ms =
+      stationary_hist.Interpolate(1'080'000'000LL, 200'000'000LL, 0.02);
+  ASSERT_TRUE(stationary_80ms.has_value());
+  EXPECT_GE(stationary_80ms->sigma_yaw_rad, 0.02);
+  EXPECT_LT(stationary_80ms->sigma_yaw_rad, 0.025);
+
+  GyroHistory fast_hist(32);
+  fast_hist.AddSample(1'000'000'000LL, 0.5, 4.0);
+  const auto fresh_prior = fast_hist.Interpolate(1'010'000'000LL, 200'000'000LL, 0.02);
+  const auto fast_80ms = fast_hist.Interpolate(1'080'000'000LL, 200'000'000LL, 0.02);
+  const auto aged_prior = fast_hist.Interpolate(1'120'000'000LL, 200'000'000LL, 0.02);
+  ASSERT_TRUE(fresh_prior.has_value());
+  ASSERT_TRUE(fast_80ms.has_value());
+  ASSERT_TRUE(aged_prior.has_value());
+  EXPECT_GT(fast_80ms->sigma_yaw_rad, 0.25);
+  EXPECT_GT(fast_80ms->sigma_yaw_rad, fresh_prior->sigma_yaw_rad);
+  EXPECT_GT(aged_prior->sigma_yaw_rad, fast_80ms->sigma_yaw_rad);
+
+  GyroHistory faster_hist(32);
+  faster_hist.AddSample(1'000'000'000LL, 0.5, 8.0);
+  const auto faster_80ms =
+      faster_hist.Interpolate(1'080'000'000LL, 200'000'000LL, 0.02);
+  ASSERT_TRUE(faster_80ms.has_value());
+  EXPECT_GT(faster_80ms->sigma_yaw_rad, 1.8 * fast_80ms->sigma_yaw_rad);
+  EXPECT_FALSE(fast_hist.Interpolate(1'250'000'000LL, 200'000'000LL, 0.02).has_value());
 }
 
 TEST(PoseGatesTest, RejectsAirborneTiltedAndOutOfFieldPoses) {
@@ -1067,6 +1166,187 @@ TEST(CalibrationSessionTest, AprilGridK3LivePreviewAndOutlierRejection) {
   EXPECT_NEAR(solved.record.camera_model.fx, true_cam.fx, 8.0);
   EXPECT_NEAR(solved.record.camera_model.k1, true_cam.k1, 0.02);
   EXPECT_NEAR(solved.record.camera_model.k3, true_cam.k3, 0.04);
+  EXPECT_EQ(solved.per_view_reproj_error_px.size(), solved.samples_used);
+  const auto solved_status = sess.StatusJson();
+  ASSERT_TRUE(solved_status["last_result"].contains("per_view_errors_px"));
+  EXPECT_EQ(solved_status["last_result"]["per_view_errors_px"].size(),
+            solved.samples_used);
+}
+
+TEST(CalibrationSessionTest, RefusesIncompleteCoverageAndCapsSingleTagQuality) {
+  const auto cam = gpu_apriltags::CameraModel::make_pinhole(
+      800.0, 800.0, 640.0, 360.0, 1280, 720);
+  const auto board = CalibrationBoardSpec::MakeSingleTag(0.1651);
+  // MakeAprilGrid(1,1) produces a 1-tag board spec for ProjectBoardSample.
+  const auto single_grid = CalibrationBoardSpec::MakeAprilGrid(1, 1, 0.1651, 0.05, 0);
+
+  CalibrationSessionOptions opts;
+  opts.camera_key = "usb-single";
+  opts.width = 1280;
+  opts.height = 720;
+  opts.board_type = "single_tag";
+  opts.tag_size_m = 0.1651;
+  CalibrationSession sess;
+  sess.Start(opts);
+
+  std::mt19937_64 rng(555);
+  // Capture only 6 samples (below min_samples = 12) -> Solve() must refuse!
+  for (int i = 0; i < 6; ++i) {
+    gpu_apriltags::SE3 T;
+    T.R = EulerXYZ(0.3, -0.25, 0.1 * i);
+    T.t = {0.0, 0.0, 1.0};
+    ASSERT_TRUE(sess.AddFrameSample(
+                    ProjectBoardSample(single_grid, cam, T, 0.05, rng))
+                    .accepted);
+  }
+  EXPECT_FALSE(sess.ready_to_solve());
+  const auto refused = sess.Solve();
+  EXPECT_FALSE(refused.success);
+  EXPECT_TRUE(sess.IsActive());  // Stays in capturing state so user can add more
+
+  // Complete full 3x3 + scale + skew coverage with single_tag board ->
+  // Solve succeeds, but single_tag quality must NEVER be "Good" or "Fair".
+  const CalibrationBoardSpec& active_spec = board;
+  (void)active_spec;
+  struct ViewPose { double tx, ty, tz, rx, ry, rz; };
+  const std::vector<ViewPose> more_views = {
+      {-0.55, -0.30, 1.15,  22.0,  26.0,  4.0},
+      { 0.00, -0.30, 1.15,  25.0,   4.0, -4.0},
+      { 0.55, -0.30, 1.15,  20.0, -26.0,  5.0},
+      {-0.58,  0.00, 1.15,  -6.0,  28.0, -4.0},
+      { 0.58,  0.00, 1.15,   8.0, -28.0,  4.0},
+      {-0.55,  0.30, 1.15, -24.0,  24.0, -5.0},
+      { 0.00,  0.30, 1.15, -26.0,  -4.0,  4.0},
+      { 0.55,  0.30, 1.15, -22.0, -24.0,  6.0},
+      { 0.00,  0.00, 0.35,  20.0, -18.0,  8.0},
+      { 0.00,  0.00, 2.20, -18.0,  22.0, -6.0},
+  };
+  for (const auto& v : more_views) {
+    gpu_apriltags::SE3 T;
+    T.R = EulerXYZ(v.rx * kPi / 180.0, v.ry * kPi / 180.0, v.rz * kPi / 180.0);
+    T.t = {v.tx, v.ty, v.tz};
+    ASSERT_TRUE(sess.AddFrameSample(
+                    ProjectBoardSample(single_grid, cam, T, 0.05, rng))
+                    .accepted);
+  }
+  ASSERT_TRUE(sess.ready_to_solve());
+  CameraConfigEntry single_target;
+  single_target.stable_key = "usb-single";
+  CalibrationRecord prior_good;
+  prior_good.camera_model = cam;
+  prior_good.camera_model.fx = 795.0;
+  prior_good.reproj_error_px = 0.19;
+  prior_good.quality_label = "Good";
+  single_target.calibrations["1280x720"] = prior_good;
+
+  const auto single_solved = sess.Solve(&single_target);
+  ASSERT_TRUE(single_solved.success) << single_solved.error;
+  EXPECT_EQ(single_solved.record.quality_label, "Poor");
+  EXPECT_FALSE(single_solved.applied_to_config);
+  EXPECT_FALSE(single_solved.apply_rejected_reason.empty());
+  const auto* still_good = single_target.FindCalibration(1280, 720);
+  ASSERT_NE(still_good, nullptr);
+  EXPECT_DOUBLE_EQ(still_good->camera_model.fx, 795.0);
+  EXPECT_EQ(still_good->quality_label, "Good");
+  const auto single_status = sess.StatusJson();
+  EXPECT_EQ(single_status["applied_to_config"], false);
+  EXPECT_FALSE(single_status["apply_rejected_reason"].get<std::string>().empty());
+}
+
+TEST(CalibrationSessionTest, Caps1x1AprilGridAndRejectsFoldingDistortion) {
+  // 1. A 1x1 AprilGrid (board_type == "aprilgrid", cols=1, rows=1) is
+  //    equivalent to a single tag and must also be capped at "Poor".
+  {
+    const auto cam = gpu_apriltags::CameraModel::make_pinhole(
+        800.0, 800.0, 640.0, 360.0, 1280, 720);
+    CalibrationSessionOptions opts;
+    opts.camera_key = "usb-aprilgrid-1x1";
+    opts.width = 1280;
+    opts.height = 720;
+    opts.board_type = "aprilgrid";
+    opts.cols = 1;
+    opts.rows = 1;
+    opts.tag_size_m = 0.1651;
+    opts.tag_spacing_ratio = 0.3;
+    opts.first_tag_id = 0;
+
+    CalibrationSession sess;
+    sess.Start(opts);
+    const auto board = sess.board_spec();
+    ASSERT_EQ(board.tags.size(), 1u);
+
+    std::mt19937_64 rng(777);
+    struct ViewPose { double tx, ty, tz, rx, ry, rz; };
+    const std::vector<ViewPose> views = {
+        {-0.55, -0.30, 1.15,  22.0,  26.0,  4.0},
+        { 0.00, -0.30, 1.15,  25.0,   4.0, -4.0},
+        { 0.55, -0.30, 1.15,  20.0, -26.0,  5.0},
+        {-0.58,  0.00, 1.15,  -6.0,  28.0, -4.0},
+        { 0.00,  0.00, 1.15,   4.0,  -4.0,  2.0},
+        { 0.58,  0.00, 1.15,   8.0, -28.0,  4.0},
+        {-0.55,  0.30, 1.15, -24.0,  24.0, -5.0},
+        { 0.00,  0.30, 1.15, -26.0,  -4.0,  4.0},
+        { 0.55,  0.30, 1.15, -22.0, -24.0,  6.0},
+        { 0.00,  0.00, 0.35,  20.0, -18.0,  8.0},
+        { 0.00,  0.00, 1.65, -15.0,  18.0, -5.0},
+        { 0.00,  0.00, 2.20, -18.0,  22.0, -6.0},
+    };
+    for (const auto& v : views) {
+      gpu_apriltags::SE3 T;
+      T.R = EulerXYZ(v.rx * kPi / 180.0, v.ry * kPi / 180.0, v.rz * kPi / 180.0);
+      T.t = {v.tx, v.ty, v.tz};
+      ASSERT_TRUE(
+          sess.AddFrameSample(ProjectBoardSample(board, cam, T, 0.03, rng))
+              .accepted);
+    }
+    ASSERT_TRUE(sess.ready_to_solve());
+    const auto solved = sess.Solve();
+    ASSERT_TRUE(solved.success) << solved.error;
+    EXPECT_LT(solved.record.reproj_error_px, 0.5);
+    EXPECT_EQ(solved.record.quality_label, "Poor");
+  }
+
+  // 2. Folding Brown-Conrady distortion fit must be rejected by
+  //    ValidateNonFoldingCameraModel rather than returning success.
+  {
+    const auto folding_cam = gpu_apriltags::CameraModel::make_brown_conrady(
+        600.0, 600.0, 640.0, 360.0, 1280, 720, -0.35, -0.10, 0.0, 0.0);
+    CalibrationSessionOptions opts;
+    opts.camera_key = "usb-folding-distortion";
+    opts.width = 1280;
+    opts.height = 720;
+    opts.distortion_model = gpu_apriltags::DistortionModel::BrownConrady;
+    opts.board_type = "aprilgrid";
+    opts.cols = 4;
+    opts.rows = 3;
+    opts.tag_size_m = 0.08;
+    opts.tag_spacing_ratio = 0.25;
+    opts.first_tag_id = 0;
+
+    CalibrationSession sess;
+    sess.Start(opts);
+    const auto board = sess.board_spec();
+    std::mt19937_64 rng(888);
+    for (int i = 0; i < 15; ++i) {
+      const int r = (i % 3) - 1;
+      const int c = ((i / 3) % 3) - 1;
+      const double tz = (i % 3 == 0) ? 0.85 : (i % 3 == 1 ? 1.15 : 1.50);
+      gpu_apriltags::SE3 T;
+      T.R = EulerXYZ((r * 16.0 + (i % 2 ? 10.0 : -8.0)) * kPi / 180.0,
+                     (-c * 20.0 + (i % 2 ? -8.0 : 10.0)) * kPi / 180.0,
+                     ((i % 5) - 2) * 0.08);
+      T.t = {c * 0.42 * tz, r * 0.24 * tz, tz};
+      ASSERT_TRUE(
+          sess.AddFrameSample(
+                  ProjectBoardSample(board, folding_cam, T, 0.02, rng))
+              .accepted)
+          << "frame " << i;
+    }
+    ASSERT_TRUE(sess.ready_to_solve());
+    const auto solved = sess.Solve();
+    EXPECT_FALSE(solved.success);
+    EXPECT_FALSE(solved.error.empty());
+  }
 }
 
 TEST(RecordingTest, ThreadSafePruneStartupScanAndDelete) {
@@ -1123,6 +1403,138 @@ TEST(RecordingTest, ThreadSafePruneStartupScanAndDelete) {
   EXPECT_EQ(LoadRecordedFrames(tmp_dir).size(), entries.size() - 1);
 
   std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(RecordingTest, AsyncMaybeRecordSeparatesCamerasAndDrainsOnDestroy) {
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / "vision_rec_async_test";
+  std::filesystem::remove_all(tmp_dir);
+
+  FrameMetadata meta;
+  meta.width = 64;
+  meta.height = 64;
+  meta.stride = 64;
+  meta.format = PixelFormat::kGray8;
+  meta.capture_time_ns = 123'456'789LL;
+  std::vector<uint8_t> pixels(64 * 64, 100);
+  Frame f = Frame::Owned(meta, pixels);
+
+  FrameResult res;
+  res.width = 64;
+  res.height = 64;
+  res.success = true;
+
+  PipelineConfig cfg_left;
+  cfg_left.camera_id = 0;
+  cfg_left.camera_name = "front-left";
+  PipelineConfig cfg_right;
+  cfg_right.camera_id = 1;
+  cfg_right.camera_name = "front-right";
+
+  {
+    FrameRecorder rec({.output_dir = tmp_dir, .sample_hz = 10.0});
+    EXPECT_TRUE(rec.MaybeRecord(f, res, cfg_left));
+    EXPECT_TRUE(rec.MaybeRecord(f, res, cfg_right));
+    // Destructor must drain & join the async writer thread cleanly.
+  }
+
+  const auto entries = LoadRecordedFrames(tmp_dir);
+  ASSERT_EQ(entries.size(), 2u);
+  EXPECT_NE(entries[0].id.find("front_"), std::string::npos);
+  EXPECT_NE(entries[0].id, entries[1].id);
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(RecordingTest, RestartDoesNotOverwriteExistingStemOrDriftCounts) {
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / "vision_rec_restart_collision_test";
+  std::filesystem::remove_all(tmp_dir);
+
+  FrameMetadata meta;
+  meta.width = 64;
+  meta.height = 64;
+  meta.stride = 64;
+  meta.format = PixelFormat::kGray8;
+  meta.capture_time_ns = 987'654'321LL;
+  std::vector<uint8_t> pixels(64 * 64, 110);
+  Frame f = Frame::Owned(meta, pixels);
+
+  FrameResult res;
+  res.width = 64;
+  res.height = 64;
+  res.success = true;
+
+  PipelineConfig cfg;
+  cfg.camera_id = 0;
+  cfg.camera_name = "front-left";
+
+  uint64_t bytes_after_first = 0;
+  {
+    FrameRecorder rec1({.output_dir = tmp_dir, .max_bytes = 1024 * 1024});
+    ASSERT_TRUE(rec1.WriteNow(f, res, cfg, "sampled"));
+    ASSERT_TRUE(rec1.WriteNow(f, res, cfg, "sampled"));
+    EXPECT_EQ(rec1.frames_written(), 2u);
+    bytes_after_first = rec1.bytes_written();
+  }
+
+  ASSERT_EQ(LoadRecordedFrames(tmp_dir).size(), 2u);
+
+  {
+    FrameRecorder rec2({.output_dir = tmp_dir, .max_bytes = 1024 * 1024});
+    EXPECT_EQ(rec2.frames_written(), 2u);
+    EXPECT_EQ(rec2.bytes_written(), bytes_after_first);
+    ASSERT_TRUE(rec2.WriteNow(f, res, cfg, "sampled"));
+    ASSERT_TRUE(rec2.WriteNow(f, res, cfg, "sampled"));
+    EXPECT_EQ(rec2.frames_written(), 4u);
+    EXPECT_GT(rec2.bytes_written(), bytes_after_first);
+  }
+
+  const auto entries = LoadRecordedFrames(tmp_dir);
+  EXPECT_EQ(entries.size(), 4u);
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(V4L2SourceTest, DhtLessMjpegDecodesWithPjpegMjpegFlag) {
+  // Minimal baseline 8x8 grayscale JPEG (SOI, DQT, SOF0, SOS, 1 MCU, EOI)
+  // WITHOUT any DHT (0xFFC4) segment — typical UVC MJPEG webcam payload.
+  static constexpr uint8_t kDhtLessMjpeg[] = {
+      // SOI
+      0xFF, 0xD8,
+      // DQT (67 bytes: len=67, pq=0, tq=0, 64x table=1)
+      0xFF, 0xDB, 0x00, 0x43, 0x00,
+      1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+      1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+      1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+      1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+      // SOF0 (11 bytes: 8-bit, 8x8, 1 component id=1 hv=0x11 tq=0)
+      0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01,
+      0x01, 0x11, 0x00,
+      // SOS (8 bytes: 1 component id=1 td=0 ta=0, Ss=0, Se=63, AhAl=0)
+      0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00,
+      // Entropy coded DC=0 (00) + EOB (1010) padded with 1s -> 0x2B
+      0x2B,
+      // EOI
+      0xFF, 0xD9,
+  };
+  std::vector<uint8_t> buf(std::begin(kDhtLessMjpeg), std::end(kDhtLessMjpeg));
+
+  int err_no_flag = 0;
+  pjpeg_t* pj_fail = pjpeg_create_from_buffer(
+      buf.data(), static_cast<int>(buf.size()), 0, &err_no_flag);
+  if (pj_fail) pjpeg_destroy(pj_fail);
+  EXPECT_NE(err_no_flag, 0);
+
+  int err_mjpeg = 0;
+  pjpeg_t* pj_ok = pjpeg_create_from_buffer(
+      buf.data(), static_cast<int>(buf.size()), PJPEG_MJPEG, &err_mjpeg);
+  ASSERT_EQ(err_mjpeg, 0);
+  ASSERT_NE(pj_ok, nullptr);
+  image_u8_t* img = pjpeg_to_u8_baseline(pj_ok);
+  ASSERT_NE(img, nullptr);
+  EXPECT_EQ(img->width, 8);
+  EXPECT_EQ(img->height, 8);
+  image_u8_destroy(img);
+  pjpeg_destroy(pj_ok);
 }
 
 #if defined(__linux__)
@@ -1250,6 +1662,290 @@ TEST(UvcMacosTest, ParsesBmControlsAndFormatsAccurateCapabilityNotes) {
   EXPECT_NE(none_note.find("remain automatic"), std::string::npos) << none_note;
 }
 #endif
+
+// ============================================================================
+// 7. P1-M3 Core Fixes: max_hamming=3, Single-Tag Ambiguity Warning vs Reject,
+//    Partial Config Preservation
+// ============================================================================
+
+TEST(DetectorSettingsTest, MaxHammingAllowsThreeInPatchAndPipeline) {
+  DetectorSettings ds;
+  ds.ApplyJsonPatch(nlohmann::json{{"max_hamming", 3}});
+  EXPECT_EQ(ds.max_hamming, 3);
+  ds.ApplyJsonPatch(nlohmann::json{{"max_hamming", 99}});
+  EXPECT_EQ(ds.max_hamming, 3);
+  ds.ApplyJsonPatch(nlohmann::json{{"max_hamming", -2}});
+  EXPECT_EQ(ds.max_hamming, 0);
+
+  struct MockHammingBackend final : public DetectorBackend {
+    int injected_hamming{3};
+    std::string name() const override { return "mock-hamming"; }
+    bool is_gpu() const override { return false; }
+    BackendDetectionOutput Detect(
+        const uint8_t*, uint32_t, uint32_t, uint32_t,
+        const gpu_apriltags::CameraModel&) override {
+      BackendDetectionOutput out;
+      TagDetection td;
+      td.tag_id = 1;
+      td.hamming = injected_hamming;
+      td.decision_margin = 50.0;
+      td.corners_px = {{{590.0, 410.0},
+                        {690.0, 410.0},
+                        {690.0, 310.0},
+                        {590.0, 310.0}}};
+      td.center_px = {640.0, 360.0};
+      out.tags.push_back(std::move(td));
+      return out;
+    }
+    void UpdateSettings(const DetectorSettings&) override {}
+  };
+
+  auto layout = MakeDefaultDemoFieldLayout(0.1651);
+  PipelineConfig cfg;
+  cfg.camera_model = gpu_apriltags::CameraModel::make_pinhole(
+      800.0, 800.0, 640.0, 360.0, 1280, 720);
+  cfg.extrinsics =
+      CameraExtrinsics::FromXyzYprDeg(0.25, 0.0, 0.50, 0.0, 0.0, 0.0);
+  cfg.layout = layout;
+  cfg.calibrated = false;  // Check hamming gate directly without pose solving.
+  cfg.detector.max_hamming = 3;
+
+  VisionPipeline pipe(cfg, std::make_shared<MockHammingBackend>());
+  FrameMetadata meta;
+  meta.width = 1280;
+  meta.height = 720;
+  meta.stride = 1280;
+  Frame frame = Frame::Owned(meta, std::vector<uint8_t>(1280 * 720, 128));
+
+  const auto res_ok = pipe.ProcessFrame(frame);
+  ASSERT_TRUE(res_ok.success);
+  ASSERT_EQ(res_ok.tags.size(), 1u);
+  EXPECT_NE(res_ok.tags[0].reject_reason, "hamming");
+
+  DetectorSettings clamp2 = cfg.detector;
+  clamp2.max_hamming = 2;
+  pipe.UpdateDetectorSettings(clamp2);
+  const auto res_rej = pipe.ProcessFrame(frame);
+  ASSERT_TRUE(res_rej.success);
+  ASSERT_EQ(res_rej.tags.size(), 1u);
+  EXPECT_EQ(res_rej.tags[0].reject_reason, "hamming");
+}
+
+TEST(PipelineMetadataTest, SingleTagAmbiguityWarningVsHardRejectThreshold) {
+  FieldLayout single_layout;
+  single_layout.name = "Single Tag";
+  const auto demo = MakeDefaultDemoFieldLayout(0.1651);
+  const FieldTag* tag2 = demo.FindTag(2);
+  ASSERT_NE(tag2, nullptr);
+  single_layout.tags.push_back(*tag2);
+  single_layout.solver_layout.add_tag(2, tag2->T_field_tag_at, 0.1651);
+
+  const auto cam = gpu_apriltags::CameraModel::make_pinhole(
+      820.0, 820.0, 640.0, 360.0, 1280, 720);
+  const auto ext =
+      CameraExtrinsics::FromXyzYprDeg(0.25, 0.0, 0.50, 0.0, -5.0, 0.0);
+  const auto T_true = MakeFieldRobotPose(4.5, 4.1, 0.05, 0.0);
+  const auto T_cam_tag =
+      (T_true.compose(ext.ToRobotFromCamera())).inverse().compose(
+          tag2->T_field_tag_at);
+
+  const double h = 0.5 * tag2->tag_size_m;
+  const std::array<gpu_apriltags::Vec3, 4> obj_corners = {{
+      {-h, h, 0.0},
+      {h, h, 0.0},
+      {h, -h, 0.0},
+      {-h, -h, 0.0},
+  }};
+  std::array<std::array<double, 2>, 4> base_px{};
+  for (size_t i = 0; i < 4; ++i) {
+    const auto pr = cam.project(T_cam_tag.transform_point(obj_corners[i]));
+    ASSERT_TRUE(pr.valid);
+    base_px[i] = {pr.u, pr.v};
+  }
+
+  auto ambiguity_for_delta = [&](double delta_px,
+                                 std::array<std::array<double, 2>, 4>& out_c) {
+    out_c = base_px;
+    out_c[0][0] += delta_px;
+    out_c[2][1] -= delta_px;
+    gpu_apriltags::TagObservation obs;
+    obs.tag_id = 2;
+    obs.tag_size_m = tag2->tag_size_m;
+    obs.corners = out_c;
+    obs.set_isotropic_sigma(0.5);
+    const auto res = gpu_apriltags::solve_single_tag(obs, cam);
+    return res.valid ? res.ambiguity_ratio : -1.0;
+  };
+
+  auto find_delta_for_range = [&](double lo_amb, double hi_amb) {
+    std::array<std::array<double, 2>, 4> corners{};
+    for (double d = 0.0; d <= 12.0; d += 0.05) {
+      const double amb = ambiguity_for_delta(d, corners);
+      if (amb >= lo_amb && amb <= hi_amb) {
+        return std::make_pair(amb, corners);
+      }
+    }
+    return std::make_pair(-1.0, corners);
+  };
+
+  const auto [amb_warn, warn_corners] = find_delta_for_range(0.17, 0.23);
+  ASSERT_GT(amb_warn, 0.15) << "failed to bracket warning ambiguity";
+  ASSERT_LE(amb_warn, 0.25);
+
+  const auto [amb_rej, rej_corners] = find_delta_for_range(0.26, 0.45);
+  ASSERT_GT(amb_rej, 0.25) << "failed to bracket rejection ambiguity";
+
+  struct FixedCornerBackend final : public DetectorBackend {
+    std::array<std::array<double, 2>, 4> corners{};
+    std::string name() const override { return "fixed-corner-mock"; }
+    bool is_gpu() const override { return false; }
+    BackendDetectionOutput Detect(
+        const uint8_t*, uint32_t, uint32_t, uint32_t,
+        const gpu_apriltags::CameraModel&) override {
+      BackendDetectionOutput out;
+      TagDetection td;
+      td.tag_id = 2;
+      td.decision_margin = 50.0;
+      td.corners_px = corners;
+      td.center_px = {0.25 * (corners[0][0] + corners[1][0] + corners[2][0] +
+                              corners[3][0]),
+                      0.25 * (corners[0][1] + corners[1][1] + corners[2][1] +
+                              corners[3][1])};
+      out.tags.push_back(std::move(td));
+      return out;
+    }
+    void UpdateSettings(const DetectorSettings&) override {}
+  };
+
+  auto backend = std::make_shared<FixedCornerBackend>();
+  PipelineConfig cfg;
+  cfg.camera_model = cam;
+  cfg.extrinsics = ext;
+  cfg.layout = single_layout;
+  cfg.max_reproj_error_px = 10.0;
+  VisionPipeline pipe(cfg, backend);
+
+  FrameMetadata meta;
+  meta.width = 1280;
+  meta.height = 720;
+  meta.stride = 1280;
+  Frame frame = Frame::Owned(meta, std::vector<uint8_t>(1280 * 720, 128));
+
+  // 1. Clean low ambiguity (<= 0.15): valid, no warning.
+  backend->corners = base_px;
+  const auto res_clean = pipe.ProcessFrame(frame);
+  ASSERT_TRUE(res_clean.success);
+  EXPECT_TRUE(res_clean.pose.valid);
+  EXPECT_EQ(res_clean.pose_trust, "single_tag_low_trust");
+  EXPECT_FALSE(res_clean.high_ambiguity_warning);
+  EXPECT_EQ(res_clean.ToJson()["high_ambiguity_warning"], false);
+
+  // 2. Warning band (0.15 < ambiguity <= 0.25, ~0.20): stays valid with warning.
+  backend->corners = warn_corners;
+  const auto res_warn = pipe.ProcessFrame(frame);
+  ASSERT_TRUE(res_warn.success);
+  EXPECT_TRUE(res_warn.pose.valid);
+  EXPECT_TRUE(res_warn.is_single_tag);
+  EXPECT_EQ(res_warn.pose_trust, "single_tag_low_trust");
+  EXPECT_TRUE(res_warn.high_ambiguity_warning);
+  EXPECT_GT(res_warn.pose.ambiguity_ratio, 0.15);
+  EXPECT_LE(res_warn.pose.ambiguity_ratio, 0.25);
+  EXPECT_EQ(res_warn.ToJson()["high_ambiguity_warning"], true);
+
+  // 3. Above 0.25 (> 0.25, ~0.26+): rejected with high_ambiguity.
+  backend->corners = rej_corners;
+  const auto res_rej = pipe.ProcessFrame(frame);
+  ASSERT_TRUE(res_rej.success);
+  EXPECT_FALSE(res_rej.pose.valid);
+  EXPECT_TRUE(res_rej.is_single_tag);
+  EXPECT_EQ(res_rej.pose_trust, "high_ambiguity");
+  EXPECT_GT(res_rej.pose.ambiguity_ratio, 0.25);
+}
+
+TEST(PersistenceTest, LoadFromFileWithWarningsPreservesValidConfigOnBadExtrinsics) {
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / "vision_partial_load_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+  const auto cfg_path = tmp_dir / "config.json";
+
+  // 1. Out-of-range extrinsics and stream.scale must warn & fallback/clamp
+  //    while preserving valid calibrations, NT4 settings, and other fields.
+  {
+    std::ofstream out(cfg_path);
+    out << R"({
+      "schema_version": 1,
+      "nt4": {
+        "enabled": true,
+        "team_number": 5687,
+        "server_host": "10.56.87.2",
+        "server_port": 5810
+      },
+      "cameras": {
+        "usb-macmini-port1": {
+          "stable_key": "usb-macmini-port1",
+          "name": "front-left",
+          "stream": { "enabled": true, "scale": 2.5, "quality": 85 },
+          "extrinsics": {
+            "x_m": 25.0,
+            "y_m": 0.22,
+            "z_m": 0.48,
+            "roll_deg": 400.0,
+            "pitch_deg": -10.0,
+            "yaw_deg": 0.0
+          },
+          "calibrations": {
+            "1280x720": {
+              "width": 1280, "height": 720,
+              "fx": 780.5, "fy": 781.2, "cx": 642.1, "cy": 358.4,
+              "reproj_error_px": 0.24,
+              "quality_label": "Good"
+            }
+          }
+        }
+      }
+    })";
+  }
+
+  VisionConfig loaded;
+  std::vector<std::string> warnings;
+  std::string err;
+  ASSERT_TRUE(LoadFromFileWithWarnings(cfg_path, &loaded, &warnings, &err))
+      << err;
+  EXPECT_GE(warnings.size(), 3u);
+  EXPECT_EQ(loaded.nt4.team_number, 5687);
+  EXPECT_EQ(loaded.nt4.server_host, "10.56.87.2");
+  ASSERT_EQ(loaded.cameras.count("usb-macmini-port1"), 1u);
+  const auto& cam = loaded.cameras.at("usb-macmini-port1");
+  EXPECT_DOUBLE_EQ(cam.extrinsics.x_m, 0.0);
+  EXPECT_NEAR(cam.extrinsics.y_m, 0.22, 1e-9);
+  EXPECT_NEAR(cam.extrinsics.z_m, 0.48, 1e-9);
+  EXPECT_DOUBLE_EQ(cam.extrinsics.roll_rad, 0.0);
+  EXPECT_NEAR(cam.extrinsics.pitch_rad, -10.0 * kPi / 180.0, 1e-9);
+  EXPECT_EQ(cam.stream.quality, 85);
+  EXPECT_DOUBLE_EQ(cam.stream.scale, 1.0);
+  const auto* cal = cam.FindCalibration(1280, 720);
+  ASSERT_NE(cal, nullptr);
+  EXPECT_EQ(cal->quality_label, "Good");
+  EXPECT_NEAR(cal->camera_model.fx, 780.5, 1e-6);
+
+  // 2. Invalid JSON syntax and non-object root must still fail hard.
+  {
+    std::ofstream out(cfg_path);
+    out << "{ bad json";
+  }
+  EXPECT_FALSE(LoadFromFileWithWarnings(cfg_path, &loaded, &warnings, &err));
+  EXPECT_FALSE(err.empty());
+
+  {
+    std::ofstream out(cfg_path);
+    out << "[1, 2, 3]";
+  }
+  EXPECT_FALSE(LoadFromFileWithWarnings(cfg_path, &loaded, &warnings, &err));
+  EXPECT_FALSE(err.empty());
+
+  std::filesystem::remove_all(tmp_dir);
+}
 
 }  // namespace
 }  // namespace vision

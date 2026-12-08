@@ -93,8 +93,18 @@ enum class TimestampMappingQuality : uint32_t {
   kUnsynchronized = 3,
 };
 
-// Maps a captured timestamp into estimated exposure midpoint, subtracting any
-// calibrated latency bias. Returns std::nullopt on overflow or underflow.
+// Maps a captured timestamp into estimated frame-center exposure midpoint,
+// subtracting any calibrated latency bias. Returns std::nullopt on overflow or
+// underflow.
+//
+// TimestampKind conventions (all in host monotonic steady_now_ns() domain):
+//   - kStartOfExposure: stamp_ns is exposure start -> +exposure_ns / 2
+//   - kEndOfFrame:      stamp_ns is end of last row (t_0 + readout + exposure)
+//                       -> frame-center midpoint is stamp_ns - readout_ns / 2
+//                       - exposure_ns / 2
+//   - kExposure:        stamp_ns is already exposure midpoint -> +0
+//   - kDelivery / kPresentation: post-exposure host timestamp -> +0 (minus
+//                       latency_offset_ns only)
 inline std::optional<uint64_t> CaptureMidpoint(
     uint64_t stamp_ns, TimestampKind kind, uint64_t exposure_ns,
     uint64_t readout_ns, uint64_t latency_offset_ns) noexcept {
@@ -103,8 +113,10 @@ inline std::optional<uint64_t> CaptureMidpoint(
   if (kind == TimestampKind::kStartOfExposure) {
     later = exposure_ns / 2;
   } else if (kind == TimestampKind::kEndOfFrame) {
-    if (readout_ns > UINT64_MAX - exposure_ns / 2) return std::nullopt;
-    const uint64_t geometry = readout_ns + exposure_ns / 2;
+    const uint64_t half_readout = readout_ns / 2;
+    const uint64_t half_exp = exposure_ns / 2;
+    if (half_readout > UINT64_MAX - half_exp) return std::nullopt;
+    const uint64_t geometry = half_readout + half_exp;
     if (geometry > UINT64_MAX - earlier) return std::nullopt;
     earlier += geometry;
   }
@@ -127,6 +139,8 @@ struct FrameMetadata {
   ClockDomain clock_domain{ClockDomain::kHostMonotonic};
   TimestampKind timestamp_kind{TimestampKind::kExposure};
   TimestampMappingQuality mapping_quality{TimestampMappingQuality::kExact};
+  uint64_t exposure_ns{0};
+  uint64_t readout_ns{0};
   uint32_t width{0};
   uint32_t height{0};
   uint32_t stride{0};
@@ -201,6 +215,9 @@ class Frame {
   uint64_t session_id() const noexcept { return meta_.session_id; }
   uint64_t sequence_number() const noexcept { return meta_.sequence_number; }
   int64_t capture_time_ns() const noexcept { return meta_.capture_time_ns; }
+  TimestampKind timestamp_kind() const noexcept { return meta_.timestamp_kind; }
+  uint64_t exposure_ns() const noexcept { return meta_.exposure_ns; }
+  uint64_t readout_ns() const noexcept { return meta_.readout_ns; }
   uint32_t width() const noexcept { return meta_.width; }
   uint32_t height() const noexcept { return meta_.height; }
   uint32_t stride() const noexcept { return meta_.stride; }
