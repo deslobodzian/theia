@@ -62,12 +62,12 @@ bool IsSameOrigin(std::string_view origin, std::string_view host_header);
 bool ParseCameraRoutePath(const std::string& path, std::string& decoded_key_out,
                           std::string& suffix_out);
 bool IsSocketPeerLoopback(int fd);
-bool EvaluateMatchLockUnlock(bool is_loopback,
-                             std::string_view configured_token,
-                             std::string_view header_token,
-                             const nlohmann::json& body_json,
-                             int* http_status_out,
-                             std::string* error_out);
+bool EvaluateMatchLockAuth(bool is_loopback,
+                           std::string_view configured_token,
+                           std::string_view header_token,
+                           const nlohmann::json& body_json,
+                           int* http_status_out,
+                           std::string* error_out);
 
 using ClockFn = std::function<int64_t()>;
 using PeerIsLoopbackFn = std::function<bool(int fd)>;
@@ -105,6 +105,7 @@ struct ServerConfig {
   EnumerateDevicesFn enumerate_devices_fn;
   CameraSourceFactoryFn camera_source_factory;
   int http_send_buf_bytes{0};
+  int camera_stop_timeout_ms{4000};
 };
 
 // Production embedded HTTP/1.1 + RFC 6455 WebSocket multi-camera vision server.
@@ -147,6 +148,9 @@ class VisionServer {
     FrameMailbox mailbox;
     std::unique_ptr<VisionPipeline> pipeline;
     std::thread worker_thread;
+    std::mutex worker_done_mu;
+    std::condition_variable worker_done_cv;
+    bool worker_done{false};
 
     mutable std::mutex mu;
     bool persisted_offline{false};
@@ -217,7 +221,18 @@ class VisionServer {
     std::atomic<bool> done{false};
   };
 
-  void CameraWorkerLoop(std::shared_ptr<CameraSlot> cam);
+  struct WorkerDeps {
+    std::mutex mu;
+    bool alive{true};
+    std::shared_ptr<nt4::NetworkTablesAdapter> nt4;
+    std::shared_ptr<FrameRecorder> recorder;
+    std::atomic<bool> demo_objects_enabled{true};
+    std::atomic<bool> auto_record{false};
+    ClockFn clock_fn;
+  };
+
+  static void CameraWorkerLoop(std::shared_ptr<CameraSlot> cam,
+                               std::shared_ptr<WorkerDeps> deps);
   void FusionAndNtLoop();
   void HotplugLoop();
   void AcceptLoop();
@@ -260,7 +275,9 @@ class VisionServer {
                               const std::string& path,
                               bool update_synthetic_sources);
   void ApplyImportedConfigLocked(const VisionConfig& imported);
-  void SyncCameraCalibrationState(CameraSlot* cam);
+  static void SyncCameraCalibrationState(CameraSlot* cam);
+  void SyncNt4HealthLocked() const;
+  void ClearExtrinsicsWarningsLocked(std::string_view stable_key);
   void ClearFaultScenarioLocked();
   bool ApplyFaultScenario(const std::string& scenario,
                           const std::string& camera_key,
@@ -281,10 +298,9 @@ class VisionServer {
   int64_t start_time_ns_{0};
 
   mutable SystemHealthMonitor health_monitor_;
-  std::unique_ptr<FrameRecorder> recorder_;
-  std::unique_ptr<nt4::NetworkTablesAdapter> nt4_adapter_;
-  std::atomic<bool> demo_objects_enabled_{true};
-  std::atomic<bool> auto_record_{false};
+  std::shared_ptr<FrameRecorder> recorder_;
+  std::shared_ptr<nt4::NetworkTablesAdapter> nt4_adapter_;
+  std::shared_ptr<WorkerDeps> worker_deps_;
 
   mutable std::mutex config_mu_;
   std::vector<std::shared_ptr<CameraSlot>> cameras_;

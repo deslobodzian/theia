@@ -73,6 +73,10 @@ struct ClockSyncSnapshot {
   std::string warning;
 };
 
+// Effective inter-camera timestamp sync window (ms), scaled modestly for
+// slower cameras up to a bounded cap unless explicitly widened.
+double EffectiveSyncSpreadMs(double max_sync_spread_ms, double max_period_ms);
+
 // Computes per-camera pose summaries, pairwise disagreement metrics, and a
 // fused multi-camera robot pose (via gpu_apriltags::solve_multi_camera with
 // inverse-variance SE(2)/SE(3) fallback).
@@ -91,7 +95,8 @@ ClockSyncSnapshot ComputeClockSync(
     bool shared_clock = true,
     const std::string& clock_domain = "monotonic_steady",
     double max_fresh_age_ms = 500.0,
-    int64_t reference_now_ns = 0);
+    int64_t reference_now_ns = 0,
+    double max_sync_spread_ms = 50.0);
 
 nlohmann::json ToJson(const FusionSnapshot& f);
 nlohmann::json ToJson(const ClockSyncSnapshot& c);

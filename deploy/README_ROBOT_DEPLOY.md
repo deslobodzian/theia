@@ -119,6 +119,8 @@ When deploying `FRCVisionServer.app` for the first time (or after switching to a
 
 | Topic | NT4 Type | Notes |
 |---|---|---|
+| `/vision/healthy` | `boolean` | Overall vision server readiness (`true` only when the field layout loaded cleanly and every enabled camera has valid extrinsics; `false` on a failed field layout or invalid enabled-camera extrinsics) |
+| `/vision/layout_error` | `string` | Empty `""` when healthy; diagnostic error string describing a failed field layout load and/or any enabled camera with invalid extrinsics |
 | `/vision/fused/has_target` | `boolean` | True when ≥ 1 calibrated fresh camera contributes |
 | `/vision/fused/pose3d` | `struct:Pose3d` | Fused robot pose (WPILib NWU Blue origin) |
 | `/vision/fused/pose2d` | `struct:Pose2d` | Planar fused robot pose |
@@ -126,6 +128,9 @@ When deploying `FRCVisionServer.app` for the first time (or after switching to a
 | `/vision/fused/contributing_cameras` | `string[]` | Active camera names contributing to this pose |
 | `/vision/fused/disagreement_m` | `double` | Max pairwise camera disagreement (meters) |
 | `/vision/fused/disagreement_alert` | `boolean` | True when disagreement exceeds configured threshold |
+| `/vision/<cam_slug>/healthy` | `boolean` | Per-camera health (`false` on driver fault/disconnect, failed field layout, or invalid camera extrinsics) |
+| `/vision/<cam_slug>/has_target` | `boolean` | True when this camera has a usable pose (gated `false` on invalid layout, invalid extrinsics, or high ambiguity) |
+| `/vision/<cam_slug>/pose_trust` | `string` | `"multi_tag"`, `"single_tag_low_trust"`, `"high_ambiguity"`, `"uncalibrated"`, `"invalid_extrinsics"`, or `"invalid"` |
 | `/vision/<cam_slug>/pose3d` | `struct:Pose3d` | Per-camera robot pose estimate |
 | `/vision/<cam_slug>/stddevs` | `double[]` | Per-camera `[x_std_m, y_std_m, yaw_std_rad]` |
 | `/vision/<cam_slug>/tag_ids` | `int[]` | Visible valid AprilTag IDs |

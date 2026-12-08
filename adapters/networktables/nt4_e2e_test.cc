@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <nlohmann/json.hpp>
@@ -138,6 +139,8 @@ class MockRobotNt4Server {
     std::map<std::string, std::vector<double>> cam_stddevs;
     std::map<std::string, std::vector<int64_t>> cam_tag_ids;
     std::map<std::string, bool> cam_has_target;
+    std::map<std::string, bool> cam_healthy;
+    std::map<std::string, std::string> cam_pose_trust;
     int rtt_pings_answered{0};
   };
 
@@ -408,6 +411,13 @@ class MockRobotNt4Server {
                   } else if (leaf == "has_target" &&
                              std::holds_alternative<bool>(df.value)) {
                     snap_.cam_has_target[cam] = std::get<bool>(df.value);
+                  } else if (leaf == "healthy" &&
+                             std::holds_alternative<bool>(df.value)) {
+                    snap_.cam_healthy[cam] = std::get<bool>(df.value);
+                  } else if (leaf == "pose_trust" &&
+                             std::holds_alternative<std::string>(df.value)) {
+                    snap_.cam_pose_trust[cam] =
+                        std::get<std::string>(df.value);
                   }
                 }
               }
@@ -759,6 +769,130 @@ TEST(Nt4E2eTest, FailedExplicitLayoutPublishesUnhealthyAndLayoutError) {
   EXPECT_NE(snap.layout_error->find("missing_layout.json"), std::string::npos);
   EXPECT_FALSE(snap.fused_has_target);
   EXPECT_TRUE(snap.fused_pose3d == std::nullopt);
+
+  srv.Stop();
+  mock_robot.Stop();
+  std::filesystem::remove_all(tmp_root);
+}
+
+TEST(Nt4E2eTest, InvalidCameraExtrinsicsPublishesUnhealthyAndRecovers) {
+  MockRobotNt4Server mock_robot(0LL, 0.0);
+  ASSERT_TRUE(mock_robot.Start());
+
+  const auto tmp_root =
+      std::filesystem::temp_directory_path() / "vision_nt4_bad_extrinsics_test";
+  std::filesystem::remove_all(tmp_root);
+  std::filesystem::create_directories(tmp_root);
+
+  const auto cfg_path = tmp_root / "vision_config.json";
+  const nlohmann::json raw_cfg = {
+      {"schema_version", 1},
+      {"match_lock", false},
+      {"cameras",
+       {{"usb-macmini-port1",
+         {{"stable_key", "usb-macmini-port1"},
+          {"name", "front-left"},
+          {"enabled", true},
+          {"extrinsics", {{"x_m", 99.0}, {"y_m", 0.1}, {"z_m", 0.5}}},
+          {"calibrations",
+           {{"1280x720",
+             {{"distortion_model", "pinhole"},
+              {"width", 1280},
+              {"height", 720},
+              {"fx", 700.0},
+              {"fy", 700.0},
+              {"cx", 640.0},
+              {"cy", 360.0},
+              {"reproj_error_px", 0.19}}}}}}}}},
+  };
+  { std::ofstream(cfg_path) << raw_cfg.dump(2); }
+
+  server::ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = true;
+  cfg.demo_camera_count = 1;
+  cfg.width = 1280;
+  cfg.height = 720;
+  cfg.fps = 15.0;
+  cfg.record_dir = tmp_root / "rec";
+  cfg.config_path = cfg_path;
+  cfg.load_persisted_config = true;
+  cfg.nt4_config.enabled = true;
+  cfg.nt4_config.server_host = "127.0.0.1";
+  cfg.nt4_config.server_port = mock_robot.port();
+  cfg.nt4_config.reconnect_interval_ms = 50;
+  cfg.nt4_enabled_override = true;
+  cfg.nt4_host_override = true;
+  cfg.nt4_port_override = true;
+
+  server::VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+
+  MockRobotNt4Server::Snapshot snap;
+  for (int i = 0; i < 150; ++i) {
+    snap = mock_robot.GetSnapshot();
+    if (snap.healthy.has_value() && snap.layout_error.has_value() &&
+        snap.cam_healthy.count("front-left") == 1 &&
+        snap.cam_has_target.count("front-left") == 1 &&
+        snap.cam_pose_trust.count("front-left") == 1) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  ASSERT_TRUE(snap.healthy.has_value());
+  EXPECT_FALSE(*snap.healthy);
+  ASSERT_TRUE(snap.layout_error.has_value());
+  EXPECT_NE(snap.layout_error->find("extrinsics"), std::string::npos);
+  ASSERT_EQ(snap.cam_healthy.count("front-left"), 1u);
+  EXPECT_FALSE(snap.cam_healthy["front-left"]);
+  ASSERT_EQ(snap.cam_has_target.count("front-left"), 1u);
+  EXPECT_FALSE(snap.cam_has_target["front-left"]);
+  EXPECT_EQ(snap.cam_pose_trust["front-left"], "invalid_extrinsics");
+  EXPECT_FALSE(snap.fused_has_target);
+  EXPECT_TRUE(snap.cam_pose3d.count("front-left") == 0);
+
+  // Repair extrinsics via HTTP POST /api/cameras/<key>/extrinsics and verify
+  // NT4 per-camera healthy, global healthy, layout_error, and target recover!
+  const int hfd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(hfd, 0);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(srv.bound_port());
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  ASSERT_EQ(::connect(hfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+  const std::string ext_body =
+      R"({"x_m":0.25,"y_m":0.18,"z_m":0.45,"roll_deg":0.0,"pitch_deg":-5.0,"yaw_deg":0.0})";
+  const std::string req =
+      "POST /api/cameras/usb-macmini-port1/extrinsics HTTP/1.1\r\n"
+      "Host: localhost\r\nContent-Type: application/json\r\n"
+      "Content-Length: " +
+      std::to_string(ext_body.size()) + "\r\nConnection: close\r\n\r\n" +
+      ext_body;
+  SendAllFd(hfd, reinterpret_cast<const uint8_t*>(req.data()), req.size());
+  std::string resp;
+  char rbuf[4096];
+  for (;;) {
+    const ssize_t n = ::recv(hfd, rbuf, sizeof(rbuf), 0);
+    if (n <= 0) break;
+    resp.append(rbuf, static_cast<size_t>(n));
+  }
+  ::close(hfd);
+  ASSERT_NE(resp.find("200 OK"), std::string::npos) << resp;
+
+  for (int i = 0; i < 150; ++i) {
+    snap = mock_robot.GetSnapshot();
+    if (snap.healthy.has_value() && *snap.healthy &&
+        snap.layout_error.has_value() && snap.layout_error->empty() &&
+        snap.cam_healthy["front-left"] && snap.cam_has_target["front-left"]) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  EXPECT_TRUE(snap.healthy.value_or(false));
+  EXPECT_TRUE(snap.layout_error.has_value() && snap.layout_error->empty());
+  EXPECT_TRUE(snap.cam_healthy["front-left"]);
+  EXPECT_TRUE(snap.cam_has_target["front-left"]);
 
   srv.Stop();
   mock_robot.Stop();
