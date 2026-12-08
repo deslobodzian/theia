@@ -873,14 +873,28 @@ TEST(FaultInjectionTest, CoversOsFaultsExposureHalfFpsUnknownAndSteepAngle) {
 
   {
     const Frame f = wait_next_frame();
+    const int64_t t_before_ns = steady_now_ns();
     const auto res = pipe.ProcessFrame(f);
+    const int64_t t_after_ns = steady_now_ns();
     ASSERT_TRUE(res.success);
     ASSERT_TRUE(res.pose.valid);
     EXPECT_EQ(res.pose_trust, "multi_tag");
     EXPECT_FALSE(res.is_single_tag);
     EXPECT_TRUE(res.unknown_tag_ids.empty());
+    EXPECT_EQ(res.capture_time_ns, f.capture_time_ns());
     EXPECT_GE(res.frame_age_ms, 0.0);
-    EXPECT_LT(res.frame_age_ms, 500.0);
+    // frame_age_ms = (t_end - effective_capture_ns) * 1e-6, where
+    // t_before_ns <= t_start <= t_end <= t_after_ns. Including
+    // res.process_time_us * 1e-3 in the lower bound guarantees age includes
+    // processing time (catches taking age at t_start), while the bracket
+    // verifies clock domain and units independently of host speed.
+    const double min_age_ms =
+        static_cast<double>(t_before_ns - f.capture_time_ns()) * 1e-6 +
+        res.process_time_us * 1e-3 - 1e-6;
+    const double max_age_ms =
+        static_cast<double>(t_after_ns - f.capture_time_ns()) * 1e-6 + 1e-6;
+    EXPECT_GE(res.frame_age_ms, min_age_ms);
+    EXPECT_LE(res.frame_age_ms, max_age_ms);
   }
 
   // 4. Unknown tags (wrong field layout)
