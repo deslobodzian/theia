@@ -2836,6 +2836,12 @@ TEST(PersistenceTest, PipelineStagesRoundTripAndBackwardCompatibility) {
   EXPECT_FALSE(ImportJsonString(
       R"({"cameras":{"k":{"name":"c","pipeline_stages":[{"id":"bad","kind":"colour"}]}}})",
       &bad_cfg, &err));
+  EXPECT_FALSE(ImportJsonString(
+      R"({"cameras":{"k":{"name":"c","pipeline_stages":[]}}})",
+      &bad_cfg, &err));
+  EXPECT_FALSE(ImportJsonString(
+      R"({"cameras":{"k":{"name":"c","pipeline_stages":[{"id":"c","kind":"color","enabled":true}]}}})",
+      &bad_cfg, &err));
   {
     nlohmann::json too_many = nlohmann::json::array();
     for (size_t i = 0; i <= kMaxPipelineStages; ++i) {

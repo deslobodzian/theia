@@ -864,6 +864,12 @@ struct CameraNode::Impl {
         }
         specs.push_back(std::move(spec));
       }
+      if (!vision::HasEnabledAprilTagStage(specs)) {
+        throw std::invalid_argument(
+            node_name_ +
+            ": pipeline_stages_json must include at least one enabled "
+            "'apriltag' stage");
+      }
       pipeline_cfg_.pipeline_stages = std::move(specs);
     }
 

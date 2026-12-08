@@ -698,6 +698,15 @@ FrameResult VisionPipeline::ProcessFrame(
       .pipeline_config = &cfg,
   };
 
+  if (stages_copy.empty()) {
+    result.success = false;
+    result.pose.valid = false;
+    result.pose_trust = "invalid";
+    result.error_message = "no enabled pipeline stages configured";
+    finalize_timing();
+    return result;
+  }
+
   bool ran_apriltag = false;
   for (const auto& stage : stages_copy) {
     if (!stage) continue;

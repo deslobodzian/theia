@@ -4970,6 +4970,14 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
             }
             next_stages.push_back(std::move(spec));
           }
+          if (!HasEnabledAprilTagStage(next_stages)) {
+            SendJson(
+                cfd, 400,
+                {{"error",
+                  "camera.pipeline_stages must include at least one enabled "
+                  "'apriltag' stage"}});
+            return;
+          }
           candidate.pipeline_stages = std::move(next_stages);
           stages_changed = true;
         }

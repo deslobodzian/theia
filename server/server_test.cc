@@ -3515,6 +3515,18 @@ TEST(VisionServerTest,
   auto fixed_st = nlohmann::json::parse(fix_resp.body);
   EXPECT_NE(fixed_st["cameras"][0]["status"], "fault");
 
+  // Empty stage list, disabled apriltag, or color-only stage list must be
+  // rejected with HTTP 400 (cannot leave a pose camera reporting ok with 0 tags).
+  for (const std::string& bad_stages : {
+           std::string(R"({"pipeline_stages":[]})"),
+           std::string(R"({"pipeline_stages":[{"id":"at","kind":"apriltag","enabled":false}]})"),
+           std::string(R"({"pipeline_stages":[{"id":"c","kind":"color","enabled":true}]})"),
+       }) {
+    auto resp = DoHttp(port, "POST", "/api/cameras/usb-macmini-port1/config",
+                       bad_stages);
+    EXPECT_EQ(resp.status, 400) << bad_stages;
+  }
+
   srv.Stop();
   std::filesystem::remove_all(tmp_dir);
 }

@@ -137,6 +137,8 @@ bool StreamSettingsFromJson(const nlohmann::json& j, StreamSettings* out,
 
 bool PipelineStageSpecFromJson(const nlohmann::json& j, PipelineStageSpec* out,
                                std::string* error = nullptr);
+bool HasEnabledAprilTagStage(
+    const std::vector<PipelineStageSpec>& specs) noexcept;
 
 bool CalibrationRecordFromJson(const nlohmann::json& j, CalibrationRecord* out,
                                std::string* error = nullptr);

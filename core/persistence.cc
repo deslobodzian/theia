@@ -706,6 +706,14 @@ bool StreamSettingsFromJson(const nlohmann::json& j, StreamSettings* out,
   return true;
 }
 
+bool HasEnabledAprilTagStage(
+    const std::vector<PipelineStageSpec>& specs) noexcept {
+  for (const auto& s : specs) {
+    if (s.enabled && s.kind == "apriltag") return true;
+  }
+  return false;
+}
+
 bool PipelineStageSpecFromJson(const nlohmann::json& j, PipelineStageSpec* out,
                                std::string* error) {
   if (!out) return false;
@@ -1176,6 +1184,14 @@ bool CameraConfigEntryFromJson(const nlohmann::json& j, CameraConfigEntry* out,
         return false;
       }
       e.pipeline_stages.push_back(std::move(spec));
+    }
+    if (!HasEnabledAprilTagStage(e.pipeline_stages)) {
+      if (error) {
+        *error =
+            "camera.pipeline_stages must include at least one enabled "
+            "'apriltag' stage";
+      }
+      return false;
     }
   }
   if (j.contains("stream")) {
@@ -1867,6 +1883,14 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
               entry.pipeline_stages.clear();
               entry.pipeline_stages_valid = false;
               entry.pipeline_stages_error = first_err;
+            } else if (!HasEnabledAprilTagStage(parsed_stages)) {
+              entry.pipeline_stages.clear();
+              entry.pipeline_stages_valid = false;
+              entry.pipeline_stages_error =
+                  "pipeline_stages must include at least one enabled "
+                  "'apriltag' stage";
+              warn("cameras[" + key + "].pipeline_stages invalid (" +
+                   entry.pipeline_stages_error + "); camera faulted");
             } else {
               entry.pipeline_stages = std::move(parsed_stages);
               entry.pipeline_stages_valid = true;
