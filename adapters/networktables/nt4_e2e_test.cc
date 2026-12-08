@@ -924,37 +924,17 @@ TEST(Nt4E2eTest,
          {{"stable_key", "usb-macmini-port1"},
           {"name", "front-left"},
           {"enabled", true},
+          {"requested_mode", {{"width", 640}, {"height", 360}, {"fps", 15.0}}},
           {"extrinsics", {{"x_m", 99.0}, {"y_m", 0.1}, {"z_m", 0.5}}},
           {"calibrations",
-           {{"1280x720",
+           {{"640x360",
              {{"distortion_model", "pinhole"},
-              {"width", 1280},
-              {"height", 720},
-              {"fx", 700.0},
-              {"fy", 700.0},
-              {"cx", 640.0},
-              {"cy", 360.0},
-              {"reproj_error_px", 0.19}}}}}}},
-        {"usb-macmini-port2",
-         {{"stable_key", "usb-macmini-port2"},
-          {"name", "front-right"},
-          {"enabled", true},
-          {"extrinsics",
-           {{"x_m", 0.25},
-            {"y_m", -0.18},
-            {"z_m", 0.45},
-            {"roll_deg", 0.0},
-            {"pitch_deg", -5.0},
-            {"yaw_deg", 0.0}}},
-          {"calibrations",
-           {{"1280x720",
-             {{"distortion_model", "pinhole"},
-              {"width", 1280},
-              {"height", 720},
-              {"fx", 700.0},
-              {"fy", 700.0},
-              {"cx", 640.0},
-              {"cy", 360.0},
+              {"width", 640},
+              {"height", 360},
+              {"fx", 350.0},
+              {"fy", 350.0},
+              {"cx", 320.0},
+              {"cy", 180.0},
               {"reproj_error_px", 0.19}}}}}}}}},
   };
   { std::ofstream(cfg_path) << raw_cfg.dump(2); }
@@ -964,9 +944,10 @@ TEST(Nt4E2eTest,
   cfg.port = 0;
   cfg.demo_mode = true;
   cfg.demo_camera_count = 2;
-  cfg.width = 1280;
-  cfg.height = 720;
+  cfg.width = 640;
+  cfg.height = 360;
   cfg.fps = 15.0;
+  cfg.field_layout_path = "demo-arena";
   cfg.record_dir = tmp_root / "rec";
   cfg.config_path = cfg_path;
   cfg.load_persisted_config = true;
