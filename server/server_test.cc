@@ -3063,12 +3063,12 @@ TEST(VisionServerTest, ReplayDirectoryRunsPipelineFusionNt4AndWsStreaming) {
     std::thread& th;
     ~NtGuard() {
       stop.store(true, std::memory_order_release);
+      if (th.joinable()) th.join();
       if (fd >= 0) {
         ::shutdown(fd, SHUT_RDWR);
         ::close(fd);
         fd = -1;
       }
-      if (th.joinable()) th.join();
     }
   } nt_guard{nt_stop, lfd, nt_thread};
 
