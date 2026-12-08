@@ -133,7 +133,7 @@ Additional runtime guarantees:
 
 ## Mock robot / consumer example (`mock_robot_consumer`)
 
-`//:mock_robot_consumer` (`mock_robot_consumer.cc`) is a standalone `talos_cc_node` demonstrating end-to-end simulation truth publishing (`/sim/state`, `/sim/state/chassis`, `/sim/state/vision` when `publish_sim_truth = true`; set `publish_sim_truth = false` when running beside `sim_gateway` to avoid two-writer topic conflicts) and vision consumption (`/<camera>/state`, `/<camera>/status` -> `/mock_robot_consumer/state` `geometry::PoseEstimate`) with allocation-free `update()`. `//:mock_robot_e2e_test` exercises real two-process POSIX shared-memory IPC (`//:node` + `//:mock_robot_consumer`), upside-down `roll_rad = pi` (`180°`) camera mounting, `VisionVisibility` occlusion masking, and `AllocationProbe` zero-allocation invariants.
+`//:mock_robot_consumer` (`mock_robot_consumer.cc`) is a standalone `talos_cc_node` demonstrating end-to-end simulation truth publishing (`/sim/state`, `/sim/state/chassis`, `/sim/state/vision` when `publish_sim_truth = true` under `--sim`; defaults to `false` so running beside `sim_gateway` never causes a two-writer topic conflict) and vision consumption (`/<camera>/state`, `/<camera>/status` -> `/mock_robot_consumer/state` `geometry::PoseEstimate`) with allocation-free `update()`. `//:mock_robot_e2e_test` exercises real two-process POSIX shared-memory IPC (`//:node` + `//:mock_robot_consumer`), upside-down `roll_rad = pi` (`180°`) camera mounting, `VisionVisibility` occlusion masking, and `AllocationProbe` zero-allocation invariants.
 
 ## Standalone testing
 

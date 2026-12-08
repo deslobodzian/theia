@@ -49,8 +49,7 @@ std::string Runfile(const char* env) {
 
 std::filesystem::path MakeTempDir(const std::string& tag) {
   const auto dir =
-      std::filesystem::path(::testing::TempDir()) /
-      ("talos_vision_e2e_" + tag + "_" + std::to_string(::getpid()));
+      std::filesystem::path(::testing::TempDir()) / ("talos_vision_e2e_" + tag);
   std::filesystem::remove_all(dir);
   std::filesystem::create_directories(dir);
   return dir;
@@ -64,24 +63,6 @@ constexpr std::uint32_t TestFnv1a32(std::string_view text) noexcept {
   }
   return h;
 }
-
-struct ScopedEnvVar {
-  std::string key;
-  std::optional<std::string> prev;
-  ScopedEnvVar(std::string k, const std::string& val) : key(std::move(k)) {
-    if (const char* old = std::getenv(key.c_str())) {
-      prev = old;
-    }
-    ::setenv(key.c_str(), val.c_str(), 1);
-  }
-  ~ScopedEnvVar() {
-    if (prev.has_value()) {
-      ::setenv(key.c_str(), prev->c_str(), 1);
-    } else {
-      ::unsetenv(key.c_str());
-    }
-  }
-};
 
 struct ProcessResult {
   int exit_code{-1};
@@ -199,17 +180,16 @@ TEST(MockRobotE2ETest, MultiProcessPosixShmIpcAndDescribe) {
         << "visible_tag_mask = 7\n";
   }
 
-  ScopedEnvVar shm_ns("TALOS_SHM_NAMESPACE",
-                      "talos_vision_e2e_" + std::to_string(::getpid()));
-
-  // 1. Verify --describe succeeds cleanly on mock_robot_consumer both with
-  // publish_sim_truth = true and with publish_sim_truth = false (no /sim/state*
-  // two-writer collision with sim_gateway).
+  // 1. Verify --describe succeeds cleanly on mock_robot_consumer:
+  //    - with --sim and publish_sim_truth = true, /sim/state* is declared;
+  //    - without --sim (even with publish_sim_truth = true), /sim/state* is
+  //      omitted;
+  //    - with --sim and publish_sim_truth = false (or omitted, default false),
+  //      /sim/state* is omitted (no two-writer collision with sim_gateway).
   {
     const auto desc_out = (tmp / "describe.log").string();
-    const pid_t pid =
-        SpawnBinary(consumer_bin, {"--describe", "--config", cfg_path},
-                    desc_out);
+    const pid_t pid = SpawnBinary(
+        consumer_bin, {"--describe", "--sim", "--config", cfg_path}, desc_out);
     ASSERT_GT(pid, 0);
     const auto res = WaitProcess(pid, desc_out);
     EXPECT_EQ(res.exit_code, 0) << res.output;
@@ -217,6 +197,16 @@ TEST(MockRobotE2ETest, MultiProcessPosixShmIpcAndDescribe) {
         << res.output;
     EXPECT_NE(res.output.find("/front_left_camera/state"), std::string::npos)
         << res.output;
+  }
+  {
+    const auto desc_out = (tmp / "describe_nonsim.log").string();
+    const pid_t pid =
+        SpawnBinary(consumer_bin, {"--describe", "--config", cfg_path},
+                    desc_out);
+    ASSERT_GT(pid, 0);
+    const auto res = WaitProcess(pid, desc_out);
+    EXPECT_EQ(res.exit_code, 0) << res.output;
+    EXPECT_EQ(res.output.find("/sim/state"), std::string::npos) << res.output;
   }
   {
     const auto no_truth_cfg = (tmp / "robot_with_gateway.toml").string();
@@ -234,7 +224,8 @@ TEST(MockRobotE2ETest, MultiProcessPosixShmIpcAndDescribe) {
     }
     const auto desc_out = (tmp / "describe_no_truth.log").string();
     const pid_t pid = SpawnBinary(
-        consumer_bin, {"--describe", "--config", no_truth_cfg}, desc_out);
+        consumer_bin, {"--describe", "--sim", "--config", no_truth_cfg},
+        desc_out);
     ASSERT_GT(pid, 0);
     const auto res = WaitProcess(pid, desc_out);
     EXPECT_EQ(res.exit_code, 0) << res.output;
@@ -243,6 +234,28 @@ TEST(MockRobotE2ETest, MultiProcessPosixShmIpcAndDescribe) {
         << res.output;
     EXPECT_NE(res.output.find("/mock_robot_consumer/state"), std::string::npos)
         << res.output;
+  }
+  {
+    const auto default_cfg = (tmp / "robot_default_truth.toml").string();
+    {
+      std::ifstream src(cfg_path);
+      std::ostringstream content;
+      content << src.rdbuf();
+      std::string text = content.str();
+      const auto pos = text.find("publish_sim_truth = true\n");
+      ASSERT_NE(pos, std::string::npos);
+      text.erase(pos, std::string_view("publish_sim_truth = true\n").size());
+      std::ofstream dst(default_cfg);
+      dst << text;
+    }
+    const auto desc_out = (tmp / "describe_default.log").string();
+    const pid_t pid = SpawnBinary(
+        consumer_bin, {"--describe", "--sim", "--config", default_cfg},
+        desc_out);
+    ASSERT_GT(pid, 0);
+    const auto res = WaitProcess(pid, desc_out);
+    EXPECT_EQ(res.exit_code, 0) << res.output;
+    EXPECT_EQ(res.output.find("/sim/state"), std::string::npos) << res.output;
   }
 
   // 2. Run front_left_camera + mock_robot_consumer concurrently over real SHM.

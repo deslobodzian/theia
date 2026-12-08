@@ -278,6 +278,73 @@ TEST(CameraShutdownTimingTest, SimResultOlderThanFrameTimeoutIsDropped) {
   EXPECT_TRUE(observer.frames.back().observation.valid());
 }
 
+struct RealtimeState {
+  std::mutex mu;
+  std::condition_variable cv;
+  std::size_t frames_emitted{0};
+};
+
+class RealtimeSourceWrapper final : public vision::CameraSource {
+ public:
+  RealtimeSourceWrapper(std::unique_ptr<vision::CameraSource> inner,
+                        std::shared_ptr<RealtimeState> st)
+      : inner_(std::move(inner)), st_(std::move(st)) {}
+  std::uint32_t camera_id() const override { return inner_->camera_id(); }
+  std::string device_id() const override { return inner_->device_id(); }
+  std::string name() const override { return inner_->name(); }
+  std::vector<vision::CameraMode> SupportedModes() const override {
+    return inner_->SupportedModes();
+  }
+  vision::CameraMode CurrentMode() const override {
+    return inner_->CurrentMode();
+  }
+  bool SetMode(const vision::CameraMode& mode) override {
+    return inner_->SetMode(mode);
+  }
+  vision::CameraControls GetControls() const override {
+    return inner_->GetControls();
+  }
+  bool SetControls(const vision::CameraControls& controls) override {
+    return inner_->SetControls(controls);
+  }
+  bool controls_applied() const override { return inner_->controls_applied(); }
+  void SetFrameCallback(vision::FrameCallback callback) override {
+    inner_->SetFrameCallback(
+        [cb = std::move(callback), st = st_](const vision::Frame& frame) {
+          if (cb) cb(frame);
+          {
+            std::lock_guard lock(st->mu);
+            ++st->frames_emitted;
+          }
+          st->cv.notify_all();
+        });
+  }
+  void SetConnectionCallback(vision::ConnectionCallback callback) override {
+    inner_->SetConnectionCallback(std::move(callback));
+  }
+  bool Start() override { return inner_->Start(); }
+  void Stop() override { inner_->Stop(); }
+  bool IsRunning() const override { return inner_->IsRunning(); }
+  bool IsConnected() const override { return inner_->IsConnected(); }
+  vision::ClockDomain clock_domain() const override {
+    return inner_->clock_domain();
+  }
+
+ private:
+  std::unique_ptr<vision::CameraSource> inner_;
+  std::shared_ptr<RealtimeState> st_;
+};
+
+struct RealtimeRecordedNode : CameraNode {
+  inline static std::shared_ptr<RealtimeState> rt_state;
+  explicit RealtimeRecordedNode(talos::Node& node)
+      : CameraNode(node, std::nullopt,
+                   [st = rt_state](const vision::CameraSourceConfig& cfg) {
+                     return std::make_unique<RealtimeSourceWrapper>(
+                         CreateRobotCameraSource(cfg), st);
+                   }) {}
+};
+
 TEST(CameraShutdownTimingTest,
      DestructorCompletesPromptlyForRasterAndRecording) {
   // 1. Active raster SimWork destructor shutdown: synchronize with SimWork
@@ -343,25 +410,28 @@ TEST(CameraShutdownTimingTest,
     std::ofstream(dir / "timestamps.csv")
         << "file,pts_ns\n0.bmp,0\n1.bmp,5000000000\n";
 
-    struct RealtimeRecordedNode : CameraNode {
-      explicit RealtimeRecordedNode(talos::Node& node)
-          : CameraNode(node, std::nullopt, CreateRobotCameraSource) {}
-    };
+    auto rt_state = std::make_shared<RealtimeState>();
+    RealtimeRecordedNode::rt_state = rt_state;
     std::optional<talos::testing::Sim> sim{
         MakeSim(/*rasterize=*/false, "device = \"recording:" + dir.string() +
                                          "\"\nframe_timeout_us = 10000000\n")};
     auto& cam = sim->add<RealtimeRecordedNode>("front_left_camera");
-    // Wait until frame 0 has been delivered and processed so PlayRealtime() is
+    // Deterministically synchronize with PlayRealtime() emitting frame 0 and
+    // Work() completing its processing before destructing, so PlayRealtime() is
     // actively waiting on frame 1 (+5 s) when destructor runs.
-    bool processed_first = false;
-    for (int i = 0; i < 500 && !processed_first; ++i) {
-      sim->step(10ms);
-      ASSERT_TRUE(cam.WaitForLiveWorker(10s));
-      const auto st =
-          sim->latest<vision::VisionStatus>("/front_left_camera/status");
-      if (st && st->frames_processed_count() >= 1) processed_first = true;
+    sim->step(10ms);
+    ASSERT_TRUE(cam.WaitForLiveWorker(10s));
+    {
+      std::unique_lock lock(rt_state->mu);
+      ASSERT_TRUE(rt_state->cv.wait_for(
+          lock, 10s, [&] { return rt_state->frames_emitted >= 1; }));
     }
-    ASSERT_TRUE(processed_first);
+    ASSERT_TRUE(cam.WaitForLiveWorker(10s));
+    sim->step(10ms);
+    const auto st =
+        sim->latest<vision::VisionStatus>("/front_left_camera/status");
+    ASSERT_TRUE(st.has_value());
+    ASSERT_GE(st->frames_processed_count(), 1u);
 
     const auto start = std::chrono::steady_clock::now();
     sim.reset();
@@ -378,6 +448,7 @@ struct WedgedState {
   std::condition_variable cv;
   bool release{false};
   bool in_stop{false};
+  bool core_destroyed{false};
 };
 
 class WedgedSource final : public vision::CameraSource {
@@ -415,17 +486,27 @@ class WedgedSource final : public vision::CameraSource {
 
 struct WedgedNode : CameraNode {
   inline static std::shared_ptr<WedgedState> state;
+  static SourceFactory MakeFactory(std::shared_ptr<WedgedState> s) {
+    std::shared_ptr<void> core_guard(nullptr, [s](void*) {
+      {
+        std::lock_guard lock(s->mu);
+        s->core_destroyed = true;
+      }
+      s->cv.notify_all();
+    });
+    return [s, guard = std::move(core_guard)](
+               const vision::CameraSourceConfig&) {
+      return std::make_unique<WedgedSource>(s);
+    };
+  }
   explicit WedgedNode(talos::Node& node)
-      : CameraNode(node, std::nullopt,
-                   [s = state](const vision::CameraSourceConfig&) {
-                     return std::make_unique<WedgedSource>(s);
-                   }) {}
+      : CameraNode(node, std::nullopt, MakeFactory(state)) {}
 };
 
 TEST(CameraShutdownTimingTest, WedgedCameraSourceShutdownIsBounded) {
   auto state = std::make_shared<WedgedState>();
-  // Declared before `sim` so cleanup releases the wedged worker after
-  // `sim.reset()` returns cleanly.
+  // Declared before `sim` so cleanup releases the wedged worker even if an
+  // assertion fails, and deterministically waits for Core destruction.
   struct Release {
     std::shared_ptr<WedgedState> s;
     ~Release() {
@@ -434,6 +515,8 @@ TEST(CameraShutdownTimingTest, WedgedCameraSourceShutdownIsBounded) {
         s->release = true;
       }
       s->cv.notify_all();
+      std::unique_lock lock(s->mu);
+      s->cv.wait_for(lock, 5s, [this] { return s->core_destroyed; });
     }
   } release{state};
 
@@ -450,6 +533,17 @@ TEST(CameraShutdownTimingTest, WedgedCameraSourceShutdownIsBounded) {
   EXPECT_LT(elapsed, 3s) << "wedged shutdown took "
                          << std::chrono::duration<double>(elapsed).count()
                          << " s";
+  {
+    std::lock_guard lock(state->mu);
+    EXPECT_TRUE(state->in_stop);
+    state->release = true;
+  }
+  state->cv.notify_all();
+  {
+    std::unique_lock lock(state->mu);
+    ASSERT_TRUE(
+        state->cv.wait_for(lock, 5s, [&] { return state->core_destroyed; }));
+  }
 }
 
 }  // namespace

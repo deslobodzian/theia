@@ -269,7 +269,7 @@ struct RecordedCameraSource::Impl {
 
   std::size_t DeliverUntil(std::int64_t now_ns, std::size_t max_frames) {
     if (pacing_ != Pacing::kManual || !IsRunning()) return 0;
-    std::vector<std::pair<std::size_t, std::int64_t>> due;
+    std::vector<std::size_t> due;
     bool finished = false;
     std::uint32_t w = 0;
     std::uint32_t h = 0;
@@ -283,7 +283,7 @@ struct RecordedCameraSource::Impl {
       session = session_;
       while (next_ < entries_.size() && due.size() < max_frames &&
              start_ns + entries_[next_].rel_ns <= now_ns) {
-        due.emplace_back(next_, start_ns + entries_[next_].rel_ns);
+        due.push_back(next_);
         ++next_;
       }
       if (due.empty() && next_ >= entries_.size() &&
@@ -293,8 +293,8 @@ struct RecordedCameraSource::Impl {
     }
 
     std::size_t delivered = 0;
-    for (const auto& [idx, stamp_ns] : due) {
-      if (EmitFrame(idx, stamp_ns, session, w, h)) {
+    for (const std::size_t idx : due) {
+      if (EmitFrame(idx, session, w, h)) {
         ++delivered;
       }
     }
@@ -502,13 +502,15 @@ struct RecordedCameraSource::Impl {
     return true;
   }
 
-  bool EmitFrame(std::size_t idx, std::int64_t stamp_ns, std::uint64_t session,
-                 std::uint32_t expected_w, std::uint32_t expected_h) {
+  bool EmitFrame(std::size_t idx, std::uint64_t session, std::uint32_t expected_w,
+                 std::uint32_t expected_h) {
     std::filesystem::path path;
+    std::int64_t pts_ns = 0;
     {
       std::lock_guard lock(state_mutex_);
       if (idx >= entries_.size()) return false;
       path = entries_[idx].path;
+      pts_ns = entries_[idx].pts_ns;
     }
     std::uint32_t w = 0;
     std::uint32_t h = 0;
@@ -528,9 +530,9 @@ struct RecordedCameraSource::Impl {
     meta.camera_id = config_.camera_id;
     meta.session_id = session;
     meta.sequence_number = idx + 1;
-    meta.capture_time_ns = stamp_ns;
-    meta.raw_timestamp_ns = stamp_ns;
-    meta.clock_domain = vision::ClockDomain::kHostMonotonic;
+    meta.capture_time_ns = pts_ns;
+    meta.raw_timestamp_ns = pts_ns;
+    meta.clock_domain = vision::ClockDomain::kUnknown;
     meta.timestamp_kind = vision::TimestampKind::kPresentation;
     meta.width = w;
     meta.height = h;
@@ -561,7 +563,7 @@ struct RecordedCameraSource::Impl {
     for (std::size_t i = 0; i < entries.size(); ++i) {
       const std::int64_t due_ns = start_ns + entries[i].rel_ns;
       if (!WaitUntil(due_ns)) return;
-      EmitFrame(i, due_ns, session, w, h);
+      EmitFrame(i, session, w, h);
     }
     if (!WaitUntil(start_ns + end_rel_ns)) return;
     connected_.store(false, std::memory_order_release);
@@ -679,6 +681,10 @@ bool RecordedCameraSource::IsConnected() const { return impl_->IsConnected(); }
 
 std::uint64_t RecordedCameraSource::dropped_frames() const {
   return impl_->dropped_frames();
+}
+
+vision::ClockDomain RecordedCameraSource::clock_domain() const {
+  return vision::ClockDomain::kUnknown;
 }
 
 std::size_t RecordedCameraSource::DeliverUntil(std::int64_t now_ns,

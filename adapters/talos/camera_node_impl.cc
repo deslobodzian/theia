@@ -409,11 +409,13 @@ struct CameraNode::Impl {
             capture_ns(stamp) {}
       geometry::PoseObservation observation;
       std::uint64_t capture_ns{0};
+      std::uint64_t received_ns{0};
       std::uint64_t exposure_ns{0};
       std::uint64_t readout_ns{0};
       std::uint32_t visible{0};
       std::uint32_t rejected_range{0};
       bool success{false};
+      bool shared_clock{true};
       vision::TimestampKind timestamp_kind{vision::TimestampKind::kExposure};
     };
     static_assert(std::is_trivially_copyable_v<Completed>);
@@ -1794,10 +1796,15 @@ struct CameraNode::Impl {
           frame, imu_prior.has_value() ? &*imu_prior : nullptr);
     }
 
+    const bool shared_clock =
+        (frame.metadata().clock_domain ==
+         vision::ClockDomain::kHostMonotonic) &&
+        (!source_ || source_->shared_clock());
     const auto capture_ns = static_cast<std::uint64_t>(
         std::max<std::int64_t>(0, frame.capture_time_ns()));
     if (pipeline_->frame_size_rejected_count() > size_rejected_before) {
       Completed dropped{capture_ns};
+      dropped.shared_clock = shared_clock;
       dropped.timestamp_kind = frame.metadata().timestamp_kind;
       dropped.exposure_ns = frame.exposure_ns();
       dropped.readout_ns = frame.readout_ns();
@@ -1806,6 +1813,7 @@ struct CameraNode::Impl {
 
     Completed out{capture_ns};
     out.success = res.success;
+    out.shared_clock = shared_clock;
     out.timestamp_kind = frame.metadata().timestamp_kind;
     out.exposure_ns = frame.exposure_ns();
     out.readout_ns = frame.readout_ns();
@@ -2058,8 +2066,16 @@ struct CameraNode::Impl {
             : vision::CaptureMidpoint(
                   completed.capture_ns, completed.timestamp_kind,
                   eff_exposure_ns, eff_readout_ns, latency_offset_ns_);
-    const bool timestamp_valid = stamp && *stamp <= now_ns;
-    const std::uint64_t age_ns = timestamp_valid ? now_ns - *stamp : 0;
+    const bool timestamp_valid =
+        stamp && (!completed.shared_clock || *stamp <= now_ns);
+    const std::uint64_t age_ns =
+        timestamp_valid
+            ? (completed.shared_clock
+                   ? now_ns - *stamp
+                   : (now_ns >= completed.received_ns
+                          ? now_ns - completed.received_ns
+                          : 0))
+            : 0;
     const bool stale = !simulated_ && timestamp_valid &&
                        age_ns > static_cast<std::uint64_t>(frame_timeout_ns_);
     if (stale) ++stale_timestamp_count_;
@@ -2437,7 +2453,12 @@ struct CameraNode::Impl {
       } catch (const std::exception&) {
         result = Completed{static_cast<std::uint64_t>(
             std::max<std::int64_t>(0, frame->capture_time_ns()))};
+        result.shared_clock =
+            (frame->metadata().clock_domain ==
+             vision::ClockDomain::kHostMonotonic) &&
+            (!source_ || source_->shared_clock());
       }
+      result.received_ns = static_cast<std::uint64_t>(serviced_ns);
       const bool size_rejected = CollectPipelineDrops() > 0;
       if (!size_rejected) {
         retry_delay_ns = kFirstRetryNs;
@@ -2465,6 +2486,7 @@ struct CameraNode::Impl {
     live_idle_.notify_all();
   }
 
+  SourceFactory source_factory_;
   std::mutex publisher_mu_;
   talos::Node* node_{nullptr};
   std::string node_name_;
@@ -2532,7 +2554,6 @@ struct CameraNode::Impl {
 
   std::unique_ptr<vision::CameraSource> source_;
   RecordedCameraSource* manual_recorded_source_{nullptr};
-  SourceFactory source_factory_;
   bool source_connected_seen_{false};
   std::int64_t connect_started_ns_{0};
   std::uint64_t open_reports_{0};

@@ -56,6 +56,7 @@ class RecordedCameraSource final : public vision::CameraSource {
   bool IsRunning() const override;
   bool IsConnected() const override;
   std::uint64_t dropped_frames() const override;
+  vision::ClockDomain clock_domain() const override;
 
   std::size_t DeliverUntil(
       std::int64_t now_ns,

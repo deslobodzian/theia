@@ -30,11 +30,10 @@ constexpr std::uint32_t Fnv1a32(std::string_view text) noexcept {
 // Consumes /<camera>/state (geometry::PoseObservation) and /<camera>/status
 // (vision::VisionStatus) to emit geometry::PoseEstimate on /<name>/state.
 //
-// When `publish_sim_truth = true` (default for standalone tests without
-// `sim_gateway`) and running under `--sim`, also publishes robot ground-truth
-// on /sim/state (geometry::OdometrySample), /sim/state/chassis
-// (sim::ChassisPose), and optionally /sim/state/vision
-// (sim::VisionVisibility). Set `publish_sim_truth = false` whenever running
+// When `publish_sim_truth = true` (default false) and running under `--sim`,
+// also publishes robot ground-truth on /sim/state (geometry::OdometrySample),
+// /sim/state/chassis (sim::ChassisPose), and optionally /sim/state/vision
+// (sim::VisionVisibility). Leave `publish_sim_truth = false` whenever running
 // alongside `sim_gateway` so the two nodes never create a two-writer conflict
 // on /sim/state* topics.
 //
@@ -43,7 +42,7 @@ class MockRobotConsumer {
  public:
   explicit MockRobotConsumer(talos::Node& node)
       : node_(node),
-        publish_sim_truth_(node.param<bool>("publish_sim_truth", true)),
+        publish_sim_truth_(node.param<bool>("publish_sim_truth", false)),
         camera_name_(node.param<std::string>("camera_name", "front_left_camera")),
         camera_id_hash_(Fnv1a32(camera_name_)),
         x_m_(node.param<double>("x_m", 2.7)),
@@ -61,7 +60,7 @@ class MockRobotConsumer {
         cam_status_(node.subscribe<vision::VisionStatus>(
             "/" + camera_name_ + "/status")),
         estimate_pub_(node.publish<geometry::PoseEstimate>("state")) {
-    if (publish_sim_truth_) {
+    if (publish_sim_truth_ && node.simulation()) {
       sim_state_pub_.emplace(
           node.publish<geometry::OdometrySample>(sim::topics::kState));
       chassis_pub_.emplace(node.publish<sim::ChassisPose>(sim::topics::kChassis));
@@ -134,7 +133,7 @@ class MockRobotConsumer {
 
  private:
   talos::Node& node_;
-  bool publish_sim_truth_{true};
+  bool publish_sim_truth_{false};
   std::string camera_name_;
   std::uint32_t camera_id_hash_{0};
   double x_m_{2.7};

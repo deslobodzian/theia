@@ -1586,7 +1586,7 @@ TEST(TalosCameraNodeTest, RecordingDevicePlaysCsvAndFrameRecorderDirectories) {
     ASSERT_EQ(observations.size(), poses.size());
     for (std::size_t i = 0; i < poses.size(); ++i) {
       EXPECT_EQ(observations[i].sample_time_ns(),
-                static_cast<std::uint64_t>(start_ns + 40'000'000LL * i));
+                static_cast<std::uint64_t>(pts[i]));
       ASSERT_TRUE(observations[i].valid());
       EXPECT_GE(observations[i].tag_count(), 2u);
       EXPECT_NEAR(observations[i].pose().x_m(), poses[i][0], 0.08);
@@ -1644,6 +1644,7 @@ TEST(TalosCameraNodeTest, RecordingDevicePlaysCsvAndFrameRecorderDirectories) {
         sim.latest<geometry::PoseObservation>("/front_left_camera/state");
     ASSERT_TRUE(obs.has_value());
     EXPECT_TRUE(obs->valid());
+    EXPECT_EQ(obs->sample_time_ns(), 500'000'000ULL);
     EXPECT_NEAR(obs->pose().x_m(), 2.7, 0.08);
     EXPECT_NEAR(obs->pose().y_m(), 4.0, 0.08);
     EXPECT_NEAR(obs->pose().yaw_rad(), 0.05, 0.04);
@@ -2756,15 +2757,26 @@ TEST(TalosCameraNodeTest,
     cfg.height = 720;
     cfg.device_path = dir.string();
     RecordedCameraSource src(cfg, RecordedCameraSource::Pacing::kManual);
+    EXPECT_EQ(src.clock_domain(), vision::ClockDomain::kUnknown);
+    EXPECT_FALSE(src.shared_clock());
     std::vector<std::uint64_t> seqs;
+    std::vector<std::int64_t> capture_stamps;
+    std::vector<std::int64_t> raw_stamps;
     src.SetFrameCallback([&](const vision::Frame& f) {
       seqs.push_back(f.sequence_number());
+      capture_stamps.push_back(f.capture_time_ns());
+      raw_stamps.push_back(f.metadata().raw_timestamp_ns);
+      EXPECT_EQ(f.metadata().clock_domain, vision::ClockDomain::kUnknown);
     });
     ASSERT_TRUE(src.Start());
     EXPECT_EQ(src.frame_count(), 2u);
     EXPECT_EQ(src.DeliverUntil(10'000'000LL), 1u);
     EXPECT_EQ(src.DeliverUntil(50'000'000LL), 1u);
     ASSERT_EQ(seqs.size(), 2u);
+    EXPECT_EQ(capture_stamps,
+              (std::vector<std::int64_t>{2000000000LL, 2000040000LL}));
+    EXPECT_EQ(raw_stamps,
+              (std::vector<std::int64_t>{2000000000LL, 2000040000LL}));
     src.Stop();
   }
 
@@ -2920,13 +2932,15 @@ TEST(TalosCameraNodeTest,
         sim.latest<geometry::PoseObservation>("/front_left_camera/state");
     ASSERT_TRUE(obs.has_value());
     EXPECT_TRUE(obs->valid());
+    EXPECT_EQ(obs->sample_time_ns(), 900'000'000ULL);
     EXPECT_NEAR(obs->pose().x_m(), 2.7, 0.08);
     EXPECT_NEAR(obs->pose().y_m(), 4.0, 0.08);
   }
 
   // 5. Coarse deterministic replay period (40 ms > 15 ms frame interval) with
-  // historical timestamps must rebase onto start_ns and pace due frames
-  // one-by-one without dropping any in FrameMailbox or tripping stale_stamps_.
+  // historical timestamps must preserve the original recording timeline and
+  // pace due frames one-by-one without dropping any in FrameMailbox or
+  // tripping stale_stamps_.
   {
     const auto dir = tmp / "burst_pacing_csv";
     std::filesystem::create_directories(dir);
@@ -2964,11 +2978,10 @@ TEST(TalosCameraNodeTest,
     EXPECT_EQ(st->frames_processed_count(), kFrames);
     EXPECT_EQ(st->frames_dropped_count(), 0u);
     EXPECT_FALSE(st->alert_warning_stale_timestamps());
-    const std::uint64_t t0 = observer.frames[0].observation.sample_time_ns();
     for (std::size_t i = 0; i < kFrames; ++i) {
       EXPECT_TRUE(observer.frames[i].observation.valid());
       EXPECT_EQ(observer.frames[i].observation.sample_time_ns(),
-                t0 + i * 15'000'000ULL);
+                9'000'000'000'000ULL + i * 15'000'000ULL);
     }
   }
 
@@ -3220,6 +3233,112 @@ TEST(TalosCameraNodeTest, ImuYawTopicConstrainsSingleTagPoseWithoutAllocating) {
   // unconstrained visual single-tag yaw std dev.
   EXPECT_LT(imu_obs.yaw_std_rad(), 0.01);
   EXPECT_LT(imu_obs.yaw_std_rad(), no_imu_obs.yaw_std_rad());
+
+  std::filesystem::remove_all(dir);
+}
+
+TEST(TalosCameraNodeTest, ImuYawTopicSilentOrStaleFallsBackToPlanarFloorPrior) {
+  const auto dir = MakeTempDir("imu_yaw_fallback");
+  const auto layout_path = dir / "single_tag.json";
+  {
+    std::ofstream out(layout_path);
+    ASSERT_TRUE(out.is_open());
+    out << R"({
+      "field": {"length": 16.541, "width": 8.069},
+      "tags": [
+        {"ID": 1, "pose": {"translation": {"x": 6.0, "y": 4.0, "z": 0.90}, "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}}
+      ]
+    })";
+  }
+
+  auto make_single_tag_view = [&](const vision::PipelineConfig& cfg) {
+    auto pixels = std::make_shared<std::vector<std::uint8_t>>();
+    vision::SyntheticRenderOptions opts;
+    opts.noise_sigma = 0.0;
+    opts.min_tag_edge_px = 4.0;
+    const auto visible = vision::RenderFieldTagsGray8(
+        cfg.layout, cfg.camera_model, cfg.extrinsics,
+        vision::MakeFieldRobotPose(2.7, 4.0, 0.05), *pixels, opts);
+    EXPECT_EQ(visible.size(), 1u);
+    return pixels;
+  };
+
+  auto run_case = [&](bool with_topic, bool publish_stale) {
+    auto device = std::make_shared<FakeCameraDevice>();
+    LiveTestNode::device = device;
+    std::ostringstream node_ov;
+    node_ov << "period_us = 10000\n"
+            << "field_layout_path = " << std::quoted(layout_path.string())
+            << "\n"
+            << "min_yaw_std_rad = 0.001\n";
+    if (with_topic) {
+      node_ov << "imu_yaw_topic = \"/odom\"\n"
+              << "imu_yaw_std_rad = 0.004\n"
+              << "imu_max_age_ms = 200.0\n";
+    }
+    auto sim = MakeSim(
+        /*rasterize=*/false,
+        "device = \"fake\"\npitch_rad = 0.0\n"
+        "mount_angle_std_rad = 0.001\nframe_timeout_us = 10000000\n",
+        node_ov.str());
+    auto& cam = sim.add<LiveTestNode>("front_left_camera");
+    device->pixels = make_single_tag_view(cam.pipeline_config());
+
+    sim.pause("front_left_camera", 100ms);
+    sim.step(100ms);
+    EXPECT_TRUE(AdvanceLiveUntil(sim, cam, [&] { return device->starts == 1; }));
+    AdvanceLive(sim, cam, 10);
+
+    // Advance virtual time so stale IMU timestamps remain >= 0 and > max_age.
+    sim.step(500ms);
+    const std::int64_t t_frame = sim.now().nanos() - 5'000'000LL;
+    if (publish_stale) {
+      const std::uint64_t stale_ts =
+          static_cast<std::uint64_t>(t_frame - 350'000'000LL);
+      sim.publish("/odom",
+                  geometry::OdometrySample{stale_ts,
+                                           geometry::Pose2d{2.7, 4.0, 1.2},
+                                           geometry::Twist2d{0.0, 0.0, 0.0}});
+      sim.step(10ms);
+    }
+
+    device->Emit(t_frame, vision::TimestampKind::kExposure);
+    EXPECT_TRUE(AdvanceLiveUntil(sim, cam, [&] {
+      const auto st =
+          sim.latest<vision::VisionStatus>("/front_left_camera/status");
+      return st && st->frames_processed_count() == 1;
+    }));
+
+    const auto obs =
+        sim.latest<geometry::PoseObservation>("/front_left_camera/state");
+    const auto st =
+        sim.latest<vision::VisionStatus>("/front_left_camera/status");
+    EXPECT_TRUE(obs.has_value());
+    EXPECT_TRUE(st.has_value());
+    EXPECT_TRUE(st.value_or(vision::VisionStatus{}).healthy());
+    return obs.value_or(geometry::PoseObservation{});
+  };
+
+  const auto baseline_obs =
+      run_case(/*with_topic=*/false, /*publish_stale=*/false);
+  const auto silent_obs =
+      run_case(/*with_topic=*/true, /*publish_stale=*/false);
+  const auto stale_obs = run_case(/*with_topic=*/true, /*publish_stale=*/true);
+
+  ASSERT_TRUE(baseline_obs.valid());
+  EXPECT_GT(baseline_obs.yaw_std_rad(), 0.01);
+
+  for (const auto& obs : {silent_obs, stale_obs}) {
+    ASSERT_TRUE(obs.valid());
+    // Both silent and stale IMU topics must fall back to the planar floor
+    // prior, matching the no-IMU baseline pose and unconstrained yaw std dev.
+    EXPECT_NEAR(obs.pose().x_m(), baseline_obs.pose().x_m(), 1e-6);
+    EXPECT_NEAR(obs.pose().y_m(), baseline_obs.pose().y_m(), 1e-6);
+    EXPECT_NEAR(obs.pose().yaw_rad(), baseline_obs.pose().yaw_rad(), 1e-6);
+    EXPECT_NEAR(obs.yaw_std_rad(), baseline_obs.yaw_std_rad(), 1e-6);
+    EXPECT_GT(obs.yaw_std_rad(), 0.01);
+    EXPECT_GT(std::abs(obs.pose().yaw_rad() - 1.2), 0.5);
+  }
 
   std::filesystem::remove_all(dir);
 }
