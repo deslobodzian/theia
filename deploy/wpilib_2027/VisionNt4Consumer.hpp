@@ -1,7 +1,7 @@
 #pragma once
 
 // Single-file WPILib 2027 (SystemCore) C++23 NT4.1 consumer for frc-vision.
-// Subscribes to atomic `struct:VisionObservation` (133-byte packed wire struct),
+// Subscribes to atomic `struct:VisionObservation` (134-byte packed wire struct),
 // `<prefix>/heartbeat` (250 ms liveness watchdog), `<prefix>/healthy`,
 // `<prefix>/fused/disagreement_alert`, and field layout identity topics, and
 // streams robot heading on `<prefix>/gyro_rotation2d` with keepDuplicates=true.
@@ -39,6 +39,12 @@
 
 namespace vision::wpilib2027 {
 
+enum class ObservationSource : uint8_t {
+  kLive = 0,
+  kDemo = 1,
+  kReplay = 2,
+};
+
 struct VisionObservation {
   int64_t capture_time_us{0};
   double pose_x_m{0.0};
@@ -55,14 +61,15 @@ struct VisionObservation {
   int32_t tag_count{0};
   std::array<int32_t, 8> tag_ids{};
   bool valid{false};
+  ObservationSource source{ObservationSource::kLive};
 
   static constexpr size_t kMaxTags = 8;
-  static constexpr size_t kWireBytes = 133;
+  static constexpr size_t kWireBytes = 134;
   static constexpr std::string_view kStructSchema =
       "int64 capture_time_us;double pose_x_m;double pose_y_m;double pose_z_m;"
       "double pose_qw;double pose_qx;double pose_qy;double pose_qz;"
       "double std_x_m;double std_y_m;double std_yaw_rad;double ambiguity;"
-      "int32 tag_count;int32 tag_ids[8];bool valid";
+      "int32 tag_count;int32 tag_ids[8];bool valid;uint8 source";
 
   // Converts NT4 wire microsecond timestamp to WPILib 2027 nanoseconds.
   constexpr int64_t CaptureTimeNsInt64() const noexcept {
@@ -98,8 +105,8 @@ struct VisionObservation {
   }
 };
 
-static_assert(8 + 56 + 24 + 8 + 4 + 32 + 1 == 133);
-static_assert(VisionObservation::kWireBytes == 133);
+static_assert(8 + 56 + 24 + 8 + 4 + 32 + 1 + 1 == 134);
+static_assert(VisionObservation::kWireBytes == 134);
 
 namespace detail {
 
@@ -222,6 +229,7 @@ struct wpi::util::Struct<vision::wpilib2027::VisionObservation> {
           vision::wpilib2027::detail::ReadLeI32(p + 100 + i * sizeof(int32_t));
     }
     obs.valid = (p[132] != 0);
+    obs.source = static_cast<vision::wpilib2027::ObservationSource>(p[133]);
     return obs;
   }
 
@@ -250,6 +258,7 @@ struct wpi::util::Struct<vision::wpilib2027::VisionObservation> {
                                              value.tag_ids[i]);
     }
     p[132] = value.valid ? 1u : 0u;
+    p[133] = static_cast<uint8_t>(value.source);
   }
 };
 

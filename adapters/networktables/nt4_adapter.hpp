@@ -35,8 +35,11 @@ struct NetworkTablesConfig {
   bool publish_detections_json{false};
   // Optional explicit struct:Rotation2d gyro topic (empty -> <prefix>/gyro_rotation2d).
   std::string gyro_rotation2d_topic;
-  // Publishes <table_prefix>/demo retained boolean on NT4.
+  // Publishes <table_prefix>/demo, <table_prefix>/replay, and
+  // <table_prefix>/source ("live" | "demo" | "replay") retained topics on NT4,
+  // and tags every VisionObservation struct with ObservationSource.
   bool demo_mode{false};
+  bool replay_mode{false};
   // Field layout health & identity published as retained topics under
   // <table_prefix>/healthy, <table_prefix>/layout_error,
   // <table_prefix>/field_layout_name, <table_prefix>/field_layout_version,

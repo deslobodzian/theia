@@ -3049,7 +3049,13 @@ TEST(VisionServerTest, ReplayDirectoryRunsPipelineFusionNt4AndWsStreaming) {
   }
 
   std::atomic<bool> nt_stop{false};
+  std::atomic<int> nt_connections{0};
   std::atomic<int> fused_updates{0};
+  std::mutex nt_mu;
+  std::optional<bool> received_demo;
+  std::optional<bool> received_replay;
+  std::optional<std::string> received_source;
+  std::optional<nt4::VisionObservationWire> received_fused_obs;
   std::thread nt_thread;
   struct NtGuard {
     std::atomic<bool>& stop;
@@ -3067,98 +3073,178 @@ TEST(VisionServerTest, ReplayDirectoryRunsPipelineFusionNt4AndWsStreaming) {
   } nt_guard{nt_stop, lfd, nt_thread};
 
   nt_thread = std::thread([&]() {
-    int cfd = -1;
     while (!nt_stop.load(std::memory_order_acquire)) {
-      pollfd pfd{.fd = lfd, .events = POLLIN, .revents = 0};
-      if (::poll(&pfd, 1, 20) > 0) {
-        cfd = ::accept(lfd, nullptr, nullptr);
-        if (cfd >= 0) break;
+      int cfd = -1;
+      while (!nt_stop.load(std::memory_order_acquire)) {
+        pollfd pfd{.fd = lfd, .events = POLLIN, .revents = 0};
+        if (::poll(&pfd, 1, 20) > 0) {
+          cfd = ::accept(lfd, nullptr, nullptr);
+          if (cfd >= 0) break;
+        }
       }
-    }
-    if (cfd < 0) return;
-    const int fl = ::fcntl(cfd, F_GETFL, 0);
-    if (fl >= 0) ::fcntl(cfd, F_SETFL, fl & ~O_NONBLOCK);
-    timeval tv{.tv_sec = 0, .tv_usec = 15000};
-    ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+      if (cfd < 0) return;
+      nt_connections.fetch_add(1, std::memory_order_relaxed);
+      const int fl = ::fcntl(cfd, F_GETFL, 0);
+      if (fl >= 0) ::fcntl(cfd, F_SETFL, fl & ~O_NONBLOCK);
+      timeval tv{.tv_sec = 0, .tv_usec = 15000};
+      ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
-    std::string req;
-    char hbuf[1024];
-    while (!nt_stop.load(std::memory_order_acquire) &&
-           req.find("\r\n\r\n") == std::string::npos) {
-      const ssize_t n = ::recv(cfd, hbuf, sizeof(hbuf), 0);
-      if (n > 0) req.append(hbuf, static_cast<size_t>(n));
-      else if (n == 0) { ::close(cfd); return; }
-    }
-    const auto kpos = req.find("Sec-WebSocket-Key: ");
-    const auto kend = req.find("\r\n", kpos);
-    const std::string key = req.substr(kpos + 19, kend - (kpos + 19));
-    const std::string resp =
-        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
-        "Connection: Upgrade\r\nSec-WebSocket-Accept: " +
-        nt4::ComputeWebSocketAcceptKey(key) +
-        "\r\nSec-WebSocket-Protocol: v4.1.networktables.first.wpi.edu\r\n\r\n";
-    ::send(cfd, resp.data(), resp.size(), 0);
-
-    std::unordered_map<int32_t, std::string> pubuid_to_name;
-    std::vector<uint8_t> rx;
-    while (!nt_stop.load(std::memory_order_acquire)) {
-      uint8_t buf[4096];
-      const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
-      if (n == 0) break;
-      if (n < 0) {
-        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-        break;
+      std::string req;
+      char hbuf[1024];
+      while (!nt_stop.load(std::memory_order_acquire) &&
+             req.find("\r\n\r\n") == std::string::npos) {
+        const ssize_t n = ::recv(cfd, hbuf, sizeof(hbuf), 0);
+        if (n > 0) req.append(hbuf, static_cast<size_t>(n));
+        else if (n == 0) { ::close(cfd); cfd = -1; break; }
       }
-      rx.insert(rx.end(), buf, buf + n);
-      nt4::WsFrame wf;
-      while (nt4::TryDecodeWsFrame(rx, wf)) {
-        if (wf.opcode == nt4::WsOpcode::kText) {
-          auto j = nlohmann::json::parse(wf.payload.begin(), wf.payload.end());
-          for (const auto& m : j) {
-            if (m.value("method", "") == "publish") {
-              const auto& p = m["params"];
-              pubuid_to_name[p["pubuid"].get<int32_t>()] =
-                  p["name"].get<std::string>();
+      if (cfd < 0) continue;
+      const auto kpos = req.find("Sec-WebSocket-Key: ");
+      if (kpos == std::string::npos) { ::close(cfd); continue; }
+      const auto kend = req.find("\r\n", kpos);
+      const std::string key = req.substr(kpos + 19, kend - (kpos + 19));
+      const std::string resp =
+          "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+          "Connection: Upgrade\r\nSec-WebSocket-Accept: " +
+          nt4::ComputeWebSocketAcceptKey(key) +
+          "\r\nSec-WebSocket-Protocol: v4.1.networktables.first.wpi.edu\r\n\r\n";
+      ::send(cfd, resp.data(), resp.size(), 0);
+
+      std::unordered_map<int32_t, std::string> pubuid_to_name;
+      std::vector<uint8_t> rx;
+      while (!nt_stop.load(std::memory_order_acquire)) {
+        uint8_t buf[4096];
+        const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+        if (n == 0) break;
+        if (n < 0) {
+          if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+          break;
+        }
+        rx.insert(rx.end(), buf, buf + n);
+        nt4::WsFrame wf;
+        while (nt4::TryDecodeWsFrame(rx, wf)) {
+          if (wf.opcode == nt4::WsOpcode::kText) {
+            auto j = nlohmann::json::parse(wf.payload.begin(), wf.payload.end());
+            for (const auto& m : j) {
+              if (m.value("method", "") == "publish") {
+                const auto& p = m["params"];
+                pubuid_to_name[p["pubuid"].get<int32_t>()] =
+                    p["name"].get<std::string>();
+              }
             }
-          }
-        } else if (wf.opcode == nt4::WsOpcode::kBinary) {
-          std::vector<nt4::Nt4BinaryFrame> dfs;
-          if (!nt4::DecodeNt4DataFrames(wf.payload.data(), wf.payload.size(),
-                                        dfs)) {
-            continue;
-          }
-          for (const auto& df : dfs) {
-            if (df.topic_id == -1 && std::holds_alternative<int64_t>(df.value)) {
-              const int64_t tx_us = std::get<int64_t>(df.value);
-              const int64_t srv_us = steady_now_ns() / 1000LL;
-              auto rmp = nt4::EncodeNt4DataFrame(nt4::Nt4BinaryFrame{
-                  -1, srv_us, static_cast<int32_t>(nt4::Nt4TypeId::kInt),
-                  tx_us});
-              auto rws = nt4::EncodeWsFrame(nt4::WsOpcode::kBinary, rmp.data(),
-                                            rmp.size(), false);
-              ::send(cfd, rws.data(), rws.size(), 0);
+          } else if (wf.opcode == nt4::WsOpcode::kBinary) {
+            std::vector<nt4::Nt4BinaryFrame> dfs;
+            if (!nt4::DecodeNt4DataFrames(wf.payload.data(), wf.payload.size(),
+                                          dfs)) {
               continue;
             }
-            auto it = pubuid_to_name.find(static_cast<int32_t>(df.topic_id));
-            if (it != pubuid_to_name.end() &&
-                it->second == "/vision/fused/has_target" &&
-                std::holds_alternative<bool>(df.value) &&
-                std::get<bool>(df.value)) {
-              fused_updates.fetch_add(1, std::memory_order_relaxed);
+            for (const auto& df : dfs) {
+              if (df.topic_id == -1 && std::holds_alternative<int64_t>(df.value)) {
+                const int64_t tx_us = std::get<int64_t>(df.value);
+                const int64_t srv_us = steady_now_ns() / 1000LL;
+                auto rmp = nt4::EncodeNt4DataFrame(nt4::Nt4BinaryFrame{
+                    -1, srv_us, static_cast<int32_t>(nt4::Nt4TypeId::kInt),
+                    tx_us});
+                auto rws = nt4::EncodeWsFrame(nt4::WsOpcode::kBinary, rmp.data(),
+                                              rmp.size(), false);
+                ::send(cfd, rws.data(), rws.size(), 0);
+                continue;
+              }
+              auto it = pubuid_to_name.find(static_cast<int32_t>(df.topic_id));
+              if (it == pubuid_to_name.end()) continue;
+              if (it->second == "/vision/demo" &&
+                  std::holds_alternative<bool>(df.value)) {
+                std::lock_guard lk(nt_mu);
+                received_demo = std::get<bool>(df.value);
+              } else if (it->second == "/vision/replay" &&
+                         std::holds_alternative<bool>(df.value)) {
+                std::lock_guard lk(nt_mu);
+                received_replay = std::get<bool>(df.value);
+              } else if (it->second == "/vision/source" &&
+                         std::holds_alternative<std::string>(df.value)) {
+                std::lock_guard lk(nt_mu);
+                received_source = std::get<std::string>(df.value);
+              } else if (it->second == "/vision/fused/observation" &&
+                         std::holds_alternative<std::vector<uint8_t>>(df.value)) {
+                const auto& raw = std::get<std::vector<uint8_t>>(df.value);
+                if (auto dec = nt4::DecodeWpilibVisionObservationStruct(
+                        raw.data(), raw.size())) {
+                  if (dec->valid) {
+                    std::lock_guard lk(nt_mu);
+                    received_fused_obs = *dec;
+                  }
+                }
+              } else if (it->second == "/vision/fused/has_target" &&
+                         std::holds_alternative<bool>(df.value) &&
+                         std::get<bool>(df.value)) {
+                fused_updates.fetch_add(1, std::memory_order_relaxed);
+              }
             }
           }
         }
       }
+      ::close(cfd);
     }
-    ::close(cfd);
   });
 
+  // 4a. Default --replay MUST keep NT4 disabled (even if persisted/default
+  //     nt4_config.enabled=true) and reject POST /api/nt4 {"enabled":true}.
+  {
+    ServerConfig def_cfg;
+    def_cfg.bind_address = "127.0.0.1";
+    def_cfg.port = 0;
+    def_cfg.replay_dir = replay_dir;
+    def_cfg.replay_fps = 25.0;
+    def_cfg.replay_loop = true;
+    def_cfg.replay_publish_nt = false;
+    def_cfg.field_layout_path = "demo-arena";
+    def_cfg.config_path = tmp_root / "replay_default_cfg.json";
+    def_cfg.record_dir = tmp_root / "out_rec_default";
+    def_cfg.load_persisted_config = false;
+    def_cfg.nt4_config.enabled = true;
+    def_cfg.nt4_config.server_host = "127.0.0.1";
+    def_cfg.nt4_config.server_port = nt_port;
+    def_cfg.nt4_config.reconnect_interval_ms = 50;
+
+    VisionServer def_srv(def_cfg);
+    ASSERT_TRUE(def_srv.Start());
+    const uint16_t def_port = def_srv.bound_port();
+    bool def_ready = false;
+    nlohmann::json def_st;
+    for (int i = 0; i < 120; ++i) {
+      auto r = DoHttp(def_port, "GET", "/api/state");
+      ASSERT_EQ(r.status, 200);
+      def_st = nlohmann::json::parse(r.body);
+      if (def_st["cameras"].size() == 2u &&
+          def_st["fusion"]["valid"].get<bool>()) {
+        def_ready = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    ASSERT_TRUE(def_ready) << def_st.dump(2);
+    EXPECT_TRUE(def_st["replay_mode"].get<bool>());
+    EXPECT_FALSE(def_st["nt4"]["enabled"].get<bool>());
+    EXPECT_FALSE(def_st["nt4"]["connected"].get<bool>());
+    EXPECT_EQ(nt_connections.load(std::memory_order_relaxed), 0);
+    EXPECT_EQ(fused_updates.load(std::memory_order_relaxed), 0);
+
+    auto enable_nt =
+        DoHttp(def_port, "POST", "/api/nt4", R"({"enabled":true})");
+    EXPECT_EQ(enable_nt.status, 400);
+    EXPECT_NE(enable_nt.body.find("--replay-publish-nt"), std::string::npos);
+    EXPECT_EQ(nt_connections.load(std::memory_order_relaxed), 0);
+    def_srv.Stop();
+  }
+
+  // 4b. Explicit replay_publish_nt=true (--replay-publish-nt) publishes to NT4
+  //     tagged as source="replay" / ObservationSource::kReplay.
   ServerConfig cfg;
   cfg.bind_address = "127.0.0.1";
   cfg.port = 0;
   cfg.replay_dir = replay_dir;
   cfg.replay_fps = 25.0;
   cfg.replay_loop = true;
+  cfg.replay_publish_nt = true;
   cfg.field_layout_path = "demo-arena";
   cfg.config_path = tmp_root / "replay_cfg.json";
   cfg.record_dir = tmp_root / "out_rec";
@@ -3186,18 +3272,37 @@ TEST(VisionServerTest, ReplayDirectoryRunsPipelineFusionNt4AndWsStreaming) {
     auto r = DoHttp(port, "GET", "/api/state");
     ASSERT_EQ(r.status, 200);
     st = nlohmann::json::parse(r.body);
+    bool have_obs = false;
+    {
+      std::lock_guard lk(nt_mu);
+      have_obs = received_fused_obs.has_value() && received_replay.has_value() &&
+                 received_source.has_value();
+    }
     if (st["cameras"].size() == 2u &&
         st["cameras"][0]["frames_processed"].get<uint64_t>() >= 1u &&
         st["cameras"][1]["frames_processed"].get<uint64_t>() >= 1u &&
         st["fusion"]["valid"].get<bool>() &&
         st["fusion"]["contributing_cameras"].size() == 2u &&
-        fused_updates.load(std::memory_order_relaxed) >= 1) {
+        fused_updates.load(std::memory_order_relaxed) >= 1 && have_obs) {
       ready = true;
       break;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
   }
   ASSERT_TRUE(ready) << "state=" << st.dump(2);
+
+  {
+    std::lock_guard lk(nt_mu);
+    ASSERT_TRUE(received_demo.has_value());
+    EXPECT_FALSE(*received_demo);
+    ASSERT_TRUE(received_replay.has_value());
+    EXPECT_TRUE(*received_replay);
+    ASSERT_TRUE(received_source.has_value());
+    EXPECT_EQ(*received_source, "replay");
+    ASSERT_TRUE(received_fused_obs.has_value());
+    EXPECT_TRUE(received_fused_obs->valid);
+    EXPECT_EQ(received_fused_obs->source, nt4::ObservationSource::kReplay);
+  }
 
   EXPECT_TRUE(st["replay_mode"].get<bool>());
   EXPECT_FALSE(st["demo_mode"].get<bool>());

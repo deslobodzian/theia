@@ -1459,6 +1459,12 @@ bool VisionServer::Start() {
     }
   }
   nt_cfg.demo_mode = effective_demo_mode;
+  nt_cfg.replay_mode = replay_mode;
+  if (replay_mode && !config_.replay_publish_nt) {
+    // Replay must never publish recorded poses to a live robot NT4 server
+    // unless explicitly opted in with --replay-publish-nt.
+    nt_cfg.enabled = false;
+  }
   nt_cfg.clock_fn = config_.clock_fn;
   {
     std::lock_guard lock(config_mu_);
@@ -3788,7 +3794,12 @@ bool VisionServer::ApplyImportedConfigLocked(const VisionConfig& imported,
 
   if (nt4_adapter_) {
     auto nt_cfg = Nt4ConfigFromSettings(imported.nt4);
-    nt_cfg.demo_mode = config_.demo_mode && config_.replay_dir.empty();
+    const bool replay_mode = !config_.replay_dir.empty();
+    nt_cfg.demo_mode = config_.demo_mode && !replay_mode;
+    nt_cfg.replay_mode = replay_mode;
+    if (replay_mode && !config_.replay_publish_nt) {
+      nt_cfg.enabled = false;
+    }
     nt_cfg.clock_fn = config_.clock_fn;
     PopulateNt4LayoutFieldsLocked(nt_cfg);
     nt4_adapter_->Reconfigure(nt_cfg);
@@ -4529,8 +4540,21 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
     }
     try {
       const auto j = nlohmann::json::parse(body);
+      const bool replay_mode = !config_.replay_dir.empty();
+      if (replay_mode && !config_.replay_publish_nt &&
+          j.contains("enabled") && j["enabled"].is_boolean() &&
+          j["enabled"].get<bool>()) {
+        SendJson(cfd, 400,
+                 {{"error",
+                   "NT4 publishing is disabled during replay; restart with "
+                   "--replay-publish-nt to opt in"}});
+        return;
+      }
       auto cfg = nt4_adapter_->GetConfig();
       if (j.contains("enabled")) cfg.enabled = j["enabled"].get<bool>();
+      if (replay_mode && !config_.replay_publish_nt) {
+        cfg.enabled = false;
+      }
       if (j.contains("server_host")) {
         cfg.server_host = j["server_host"].get<std::string>();
       }
@@ -4550,7 +4574,8 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
         cfg.gyro_rotation2d_topic =
             j["gyro_rotation2d_topic"].get<std::string>();
       }
-      cfg.demo_mode = config_.demo_mode && config_.replay_dir.empty();
+      cfg.demo_mode = config_.demo_mode && !replay_mode;
+      cfg.replay_mode = replay_mode;
       cfg.clock_fn = config_.clock_fn;
       {
         std::lock_guard lock(config_mu_);

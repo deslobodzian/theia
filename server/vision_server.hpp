@@ -92,6 +92,7 @@ struct ServerConfig {
   std::filesystem::path replay_dir;  // Non-empty enables match-recording replay mode
   double replay_fps{0.0};            // <= 0 preserves recorded inter-frame deltas
   bool replay_loop{false};
+  bool replay_publish_nt{false};     // Opt-in to publish NT4 during --replay
   uint32_t width{1280};
   uint32_t height{720};
   double fps{30.0};

@@ -23,6 +23,7 @@ void PrintUsage() {
       "  --replay <dir>      Replay recorded FrameRecorder / BMP directory\n"
       "  --replay-fps <N>    Override replay FPS (default: recorded timestamps)\n"
       "  --replay-loop       Loop match-recording playback continuously\n"
+      "  --replay-publish-nt Allow NT4 publishing during --replay (off by default)\n"
       "  --config <file>     Persistent JSON config path\n"
       "  --no-load-config    Do not load persisted config on startup\n"
       "  --layout <file>     WPILib AprilTag field JSON or preset\n"
@@ -149,6 +150,8 @@ int main(int argc, char** argv) {
       }
     } else if (arg == "--replay-loop") {
       cfg.replay_loop = true;
+    } else if (arg == "--replay-publish-nt") {
+      cfg.replay_publish_nt = true;
     } else if (arg == "--demo-cameras") {
       std::string v;
       if (!next("--demo-cameras", v) ||

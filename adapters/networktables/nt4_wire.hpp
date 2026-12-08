@@ -55,7 +55,13 @@ std::string SanitizeNt4TopicSegment(std::string_view raw);
 //   struct:Rotation2d         ->   8 bytes: [yaw_rad]
 //   struct:Pose2d             ->  24 bytes: [x_m, y_m, yaw_rad]
 //   struct:Pose3d             ->  56 bytes: [x_m, y_m, z_m, qw, qx, qy, qz]
-//   struct:VisionObservation  -> 133 bytes: packed little-endian struct
+//   struct:VisionObservation  -> 134 bytes: packed little-endian struct
+enum class ObservationSource : uint8_t {
+  kLive = 0,
+  kDemo = 1,
+  kReplay = 2,
+};
+
 struct VisionObservationWire {
   int64_t capture_time_us{0};
   double pose_x_m{0.0};
@@ -72,6 +78,7 @@ struct VisionObservationWire {
   int32_t tag_count{0};
   std::array<int32_t, 8> tag_ids{};
   bool valid{false};
+  ObservationSource source{ObservationSource::kLive};
 };
 
 inline constexpr size_t kVisionObservationMaxTags = 8;
@@ -89,10 +96,12 @@ inline constexpr size_t kVisionObservationTagIdsOffset =
 inline constexpr size_t kVisionObservationValidOffset =
     kVisionObservationTagIdsOffset +
     kVisionObservationMaxTags * sizeof(int32_t);
-inline constexpr size_t kVisionObservationWireBytes =
+inline constexpr size_t kVisionObservationSourceOffset =
     kVisionObservationValidOffset + sizeof(uint8_t);
+inline constexpr size_t kVisionObservationWireBytes =
+    kVisionObservationSourceOffset + sizeof(uint8_t);
 
-static_assert(8 + 56 + 24 + 8 + 4 + 32 + 1 == 133);
+static_assert(8 + 56 + 24 + 8 + 4 + 32 + 1 + 1 == 134);
 static_assert(kVisionObservationCaptureTimeOffset == 0);
 static_assert(kVisionObservationPoseOffset == 8);
 static_assert(kVisionObservationStdDevsOffset == 64);
@@ -100,13 +109,14 @@ static_assert(kVisionObservationAmbiguityOffset == 88);
 static_assert(kVisionObservationTagCountOffset == 96);
 static_assert(kVisionObservationTagIdsOffset == 100);
 static_assert(kVisionObservationValidOffset == 132);
-static_assert(kVisionObservationWireBytes == 133);
+static_assert(kVisionObservationSourceOffset == 133);
+static_assert(kVisionObservationWireBytes == 134);
 
 inline constexpr std::string_view kVisionObservationStructSchema =
     "int64 capture_time_us;double pose_x_m;double pose_y_m;double pose_z_m;"
     "double pose_qw;double pose_qx;double pose_qy;double pose_qz;"
     "double std_x_m;double std_y_m;double std_yaw_rad;double ambiguity;"
-    "int32 tag_count;int32 tag_ids[8];bool valid";
+    "int32 tag_count;int32 tag_ids[8];bool valid;uint8 source";
 
 std::vector<uint8_t> EncodeWpilibRotation2dStruct(double yaw_rad);
 std::optional<double> DecodeWpilibRotation2dStruct(const uint8_t* data,

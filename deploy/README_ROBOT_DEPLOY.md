@@ -113,7 +113,7 @@ When deploying `FRCVisionServer.app` for the first time (or after switching to a
 
 ## 5. WPILib 2027 (SystemCore) C++23 `SwerveDrivePoseEstimator` Consumer (NT4.1)
 
-`vision_server` publishes atomic WPILib binary `struct:VisionObservation` (133-byte packed wire struct) topics alongside retained `/.schema/struct:*` schemas (compatible with AdvantageScope and `.wpilog`), monotonic liveness heartbeats, field layout identity/hash topics, and gates pose publication until NT4 RTT clock synchronization completes. Legacy split topics (`pose3d`, `pose2d`, `stddevs`, `has_target`, `tag_ids`) are retained for 1 season alongside `struct:VisionObservation`.
+`vision_server` publishes atomic WPILib binary `struct:VisionObservation` (134-byte packed wire struct) topics alongside retained `/.schema/struct:*` schemas (compatible with AdvantageScope and `.wpilog`), monotonic liveness heartbeats, retained source-mode markers (`/vision/demo`, `/vision/replay`, `/vision/source`), field layout identity/hash topics, and gates pose publication until NT4 RTT clock synchronization completes. Legacy split topics (`pose3d`, `pose2d`, `stddevs`, `has_target`, `tag_ids`) are retained for 1 season alongside `struct:VisionObservation`. `--replay` keeps NT4 publishing disabled by default unless `--replay-publish-nt` is explicitly passed.
 
 ### Published NT4 Topics (default prefix `/vision`)
 
@@ -122,10 +122,13 @@ When deploying `FRCVisionServer.app` for the first time (or after switching to a
 | `/vision/healthy` | `boolean` | Overall vision server readiness (`true` only when the field layout loaded cleanly and every enabled camera has valid extrinsics; `false` on a failed field layout or invalid enabled-camera extrinsics) |
 | `/vision/layout_error` | `string` | Empty `""` when healthy; diagnostic error string describing a failed field layout load and/or any enabled camera with invalid extrinsics |
 | `/vision/heartbeat` | `int` | Monotonic fusion/publish tick counter; robot code gates vision updates off if it fails to advance within **250 ms** |
+| `/vision/demo` | `boolean` | Retained `true` when `vision_server` is running in `--demo` synthetic mode (`false` in live/replay) |
+| `/vision/replay` | `boolean` | Retained `true` when `vision_server` is running in `--replay --replay-publish-nt` mode |
+| `/vision/source` | `string` | Retained observation source tag: `"live"`, `"demo"`, or `"replay"` |
 | `/vision/field_layout_name` | `string` | Retained active field layout name |
 | `/vision/field_layout_version` | `string` | Retained active field layout version |
 | `/vision/field_layout_hash` | `string` | Retained 16-char lowercase hex SHA-256 prefix of the canonical field layout (`FieldLayout::layout_hash_short()`) |
-| `/vision/fused/observation` | `struct:VisionObservation` | Atomic 133-byte fused robot observation (`capture_time_us`, `pose_*`, `std_*`, `ambiguity`, `tag_count`, `tag_ids[8]`, `valid`) |
+| `/vision/fused/observation` | `struct:VisionObservation` | Atomic 134-byte fused robot observation (`capture_time_us`, `pose_*`, `std_*`, `ambiguity`, `tag_count`, `tag_ids[8]`, `valid`, `source`) |
 | `/vision/fused/has_target` | `boolean` | Legacy (1 season): true when ≥ 1 calibrated fresh camera contributes |
 | `/vision/fused/pose3d` | `struct:Pose3d` | Legacy (1 season): fused robot pose (WPILib NWU Blue origin) |
 | `/vision/fused/pose2d` | `struct:Pose2d` | Legacy (1 season): planar fused robot pose |
@@ -133,7 +136,7 @@ When deploying `FRCVisionServer.app` for the first time (or after switching to a
 | `/vision/fused/contributing_cameras` | `string[]` | Active camera names contributing to this pose |
 | `/vision/fused/disagreement_m` | `double` | Max pairwise camera disagreement (meters) |
 | `/vision/fused/disagreement_alert` | `boolean` | True when disagreement exceeds configured threshold |
-| `/vision/<cam_slug>/observation` | `struct:VisionObservation` | Atomic 133-byte per-camera observation |
+| `/vision/<cam_slug>/observation` | `struct:VisionObservation` | Atomic 134-byte per-camera observation |
 | `/vision/<cam_slug>/heartbeat` | `int` | Per-camera monotonic frame publish counter |
 | `/vision/<cam_slug>/healthy` | `boolean` | Per-camera health (`false` on driver fault/disconnect, failed field layout, or invalid camera extrinsics) |
 | `/vision/<cam_slug>/has_target` | `boolean` | Legacy (1 season): true when this camera has a usable pose (gated `false` on invalid layout, invalid extrinsics, or high ambiguity) |

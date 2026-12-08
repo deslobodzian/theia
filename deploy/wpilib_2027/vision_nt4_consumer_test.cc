@@ -371,13 +371,15 @@ std::vector<uint8_t> PackWireViaServerCodec(const VisionObservation& obs) {
   wire.tag_count = obs.tag_count;
   wire.tag_ids = obs.tag_ids;
   wire.valid = obs.valid;
+  wire.source =
+      static_cast<vision::nt4::ObservationSource>(static_cast<uint8_t>(obs.source));
   return vision::nt4::EncodeWpilibVisionObservationStruct(wire);
 }
 
-TEST(VisionNt4ConsumerTest, StructPackUnpackMatches133ByteWireLayoutAndUnits) {
+TEST(VisionNt4ConsumerTest, StructPackUnpackMatches134ByteWireLayoutAndUnits) {
   using S = wpi::util::Struct<VisionObservation>;
   EXPECT_EQ(S::GetTypeName(), "VisionObservation");
-  EXPECT_EQ(S::GetSize(), 133u);
+  EXPECT_EQ(S::GetSize(), 134u);
   EXPECT_EQ(S::GetSchema(), vision::nt4::kVisionObservationStructSchema);
 
   VisionObservation obs;
@@ -396,11 +398,12 @@ TEST(VisionNt4ConsumerTest, StructPackUnpackMatches133ByteWireLayoutAndUnits) {
   obs.tag_count = 2;
   obs.tag_ids = {5, 11, 0, 0, 0, 0, 0, 0};
   obs.valid = true;
+  obs.source = vision::wpilib2027::ObservationSource::kReplay;
 
-  std::array<uint8_t, 133> packed{};
+  std::array<uint8_t, 134> packed{};
   S::Pack(packed, obs);
   const auto server_wire = PackWireViaServerCodec(obs);
-  ASSERT_EQ(server_wire.size(), 133u);
+  ASSERT_EQ(server_wire.size(), 134u);
   EXPECT_TRUE(std::equal(packed.begin(), packed.end(), server_wire.begin()));
 
   const auto unpacked = S::Unpack(server_wire);
@@ -421,6 +424,7 @@ TEST(VisionNt4ConsumerTest, StructPackUnpackMatches133ByteWireLayoutAndUnits) {
   EXPECT_EQ(unpacked.tag_ids[0], 5);
   EXPECT_EQ(unpacked.tag_ids[1], 11);
   EXPECT_TRUE(unpacked.valid);
+  EXPECT_EQ(unpacked.source, vision::wpilib2027::ObservationSource::kReplay);
   EXPECT_NEAR(unpacked.ToPose2d().Rotation().Radians(), 0.5, 1e-9);
 }
 

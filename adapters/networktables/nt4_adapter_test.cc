@@ -155,14 +155,16 @@ TEST(Nt4WireTest, WpilibStructAndMessagePackRoundTrip) {
   obs.tag_count = 3;
   obs.tag_ids = {1, 4, 7, 0, 0, 0, 0, 0};
   obs.valid = true;
+  obs.source = ObservationSource::kReplay;
 
   const auto obs_bytes = EncodeWpilibVisionObservationStruct(obs);
-  ASSERT_EQ(obs_bytes.size(), 133u);
+  ASSERT_EQ(obs_bytes.size(), 134u);
   EXPECT_EQ(obs_bytes.size(), kVisionObservationWireBytes);
   EXPECT_EQ(obs_bytes[132], 1u);
+  EXPECT_EQ(obs_bytes[133], 2u);
   EXPECT_FALSE(
-      DecodeWpilibVisionObservationStruct(obs_bytes.data(), 132u).has_value());
-  EXPECT_FALSE(DecodeWpilibVisionObservationStruct(nullptr, 133u).has_value());
+      DecodeWpilibVisionObservationStruct(obs_bytes.data(), 133u).has_value());
+  EXPECT_FALSE(DecodeWpilibVisionObservationStruct(nullptr, 134u).has_value());
 
   const auto obs_dec =
       DecodeWpilibVisionObservationStruct(obs_bytes.data(), obs_bytes.size());
@@ -182,18 +184,22 @@ TEST(Nt4WireTest, WpilibStructAndMessagePackRoundTrip) {
   EXPECT_EQ(obs_dec->tag_count, 3);
   EXPECT_EQ(obs_dec->tag_ids, obs.tag_ids);
   EXPECT_TRUE(obs_dec->valid);
+  EXPECT_EQ(obs_dec->source, ObservationSource::kReplay);
 
-  // Also test negative capture_time_us and valid=false wire encoding
+  // Also test negative capture_time_us, valid=false, and kDemo wire encoding
   obs.capture_time_us = -42;
   obs.valid = false;
+  obs.source = ObservationSource::kDemo;
   const auto obs_false_bytes = EncodeWpilibVisionObservationStruct(obs);
-  ASSERT_EQ(obs_false_bytes.size(), 133u);
+  ASSERT_EQ(obs_false_bytes.size(), 134u);
   EXPECT_EQ(obs_false_bytes[132], 0u);
+  EXPECT_EQ(obs_false_bytes[133], 1u);
   const auto obs_false_dec = DecodeWpilibVisionObservationStruct(
       obs_false_bytes.data(), obs_false_bytes.size());
   ASSERT_TRUE(obs_false_dec.has_value());
   EXPECT_EQ(obs_false_dec->capture_time_us, -42);
   EXPECT_FALSE(obs_false_dec->valid);
+  EXPECT_EQ(obs_false_dec->source, ObservationSource::kDemo);
 
   Nt4BinaryFrame f1{7, 12345678LL, static_cast<int32_t>(Nt4TypeId::kRaw), b3};
   Nt4BinaryFrame f2{8, 12345678LL, static_cast<int32_t>(Nt4TypeId::kDoubleArray),
@@ -579,6 +585,9 @@ TEST(Nt4AdapterTest, RealLoopbackSchemasRttGateRotation2dDedupAndUnpublish) {
               kVisionObservationStructSchema);
     EXPECT_TRUE(retained_topics.count("/.schema/struct:Pose3d") == 1);
     EXPECT_TRUE(retained_topics.count("/.schema/struct:VisionObservation") == 1);
+    EXPECT_TRUE(retained_topics.count("/vision/demo") == 1);
+    EXPECT_TRUE(retained_topics.count("/vision/replay") == 1);
+    EXPECT_TRUE(retained_topics.count("/vision/source") == 1);
     EXPECT_TRUE(retained_topics.count("/vision/field_layout_name") == 1);
     EXPECT_TRUE(retained_topics.count("/vision/field_layout_version") == 1);
     EXPECT_TRUE(retained_topics.count("/vision/field_layout_hash") == 1);
@@ -685,6 +694,7 @@ TEST(Nt4AdapterTest, RealLoopbackSchemasRttGateRotation2dDedupAndUnpublish) {
 
     ASSERT_TRUE(received_cam_obs.has_value());
     EXPECT_TRUE(received_cam_obs->valid);
+    EXPECT_EQ(received_cam_obs->source, ObservationSource::kLive);
     EXPECT_DOUBLE_EQ(received_cam_obs->pose_x_m, 3.25);
     EXPECT_EQ(received_cam_obs->tag_count, 2);
     EXPECT_GE(cam_heartbeat_count, 1);
@@ -692,6 +702,7 @@ TEST(Nt4AdapterTest, RealLoopbackSchemasRttGateRotation2dDedupAndUnpublish) {
 
     ASSERT_TRUE(received_fused_obs.has_value());
     EXPECT_TRUE(received_fused_obs->valid);
+    EXPECT_EQ(received_fused_obs->source, ObservationSource::kLive);
     EXPECT_DOUBLE_EQ(received_fused_obs->pose_x_m, 3.30);
     EXPECT_DOUBLE_EQ(received_fused_obs->ambiguity, 0.05);
     EXPECT_EQ(received_fused_obs->tag_count, 2);

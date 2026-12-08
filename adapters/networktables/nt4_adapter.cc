@@ -54,6 +54,25 @@ std::string LayoutHashShort(std::string_view sha256) {
   return std::string(sha256.substr(0, 16));
 }
 
+ObservationSource EffectiveObservationSource(
+    const NetworkTablesConfig& cfg) noexcept {
+  if (cfg.replay_mode) return ObservationSource::kReplay;
+  if (cfg.demo_mode) return ObservationSource::kDemo;
+  return ObservationSource::kLive;
+}
+
+std::string ObservationSourceName(ObservationSource src) {
+  switch (src) {
+    case ObservationSource::kReplay:
+      return "replay";
+    case ObservationSource::kDemo:
+      return "demo";
+    case ObservationSource::kLive:
+    default:
+      return "live";
+  }
+}
+
 std::string ResolveHost(const NetworkTablesConfig& cfg) {
   if (!cfg.server_host.empty()) return cfg.server_host;
   if (cfg.team_number > 0) return TeamNumberToRoboRioIp(cfg.team_number);
@@ -360,8 +379,16 @@ void NetworkTablesAdapter::PublishDemoMode(bool demo_mode) {
   if (!config_.enabled) return;
   const int32_t uid_demo =
       EnsureTopicLocked(config_.table_prefix + "/demo", "boolean", true);
+  const int32_t uid_source =
+      EnsureTopicLocked(config_.table_prefix + "/source", "string", true);
   if (connected_.load(std::memory_order_acquire)) {
-    QueueBinaryLocked(uid_demo, 0, Nt4TypeId::kBoolean, demo_mode);
+    const ObservationSource src = EffectiveObservationSource(config_);
+    QueueBinaryBatchLocked({
+        Nt4BinaryFrame{uid_demo, 0, static_cast<int32_t>(Nt4TypeId::kBoolean),
+                       src == ObservationSource::kDemo},
+        Nt4BinaryFrame{uid_source, 0, static_cast<int32_t>(Nt4TypeId::kString),
+                       ObservationSourceName(src)},
+    });
   }
 }
 
@@ -455,6 +482,7 @@ void NetworkTablesAdapter::PublishFrame(const FrameResult& result,
   VisionObservationWire obs;
   obs.capture_time_us = ts_us;
   obs.valid = pose_usable;
+  obs.source = EffectiveObservationSource(config_);
   if (pose_usable) {
     obs.pose_x_m = result.pose.pose_3d.x_m;
     obs.pose_y_m = result.pose.pose_3d.y_m;
@@ -591,6 +619,7 @@ void NetworkTablesAdapter::PublishFusedPose(const FusedPoseUpdate& fused) {
   VisionObservationWire obs;
   obs.capture_time_us = ts_us;
   obs.valid = fused_valid;
+  obs.source = EffectiveObservationSource(config_);
   if (fused_valid) {
     obs.pose_x_m = fused.pose_3d.x_m;
     obs.pose_y_m = fused.pose_3d.y_m;
@@ -1093,17 +1122,21 @@ void NetworkTablesAdapter::IoLoop() {
       }
 
       // 2. Subscribe to inbound robot gyro topics + announce existing topics
-      //    (including retained <prefix>/demo, <prefix>/healthy,
-      //    <prefix>/layout_error, <prefix>/field_layout_name,
+      //    (including retained <prefix>/demo, <prefix>/replay, <prefix>/source,
+      //    <prefix>/healthy, <prefix>/layout_error, <prefix>/field_layout_name,
       //    <prefix>/field_layout_version, and <prefix>/field_layout_hash).
       nlohmann::json ctrl = nlohmann::json::array();
       bool demo_val = false;
+      bool replay_val = false;
+      std::string source_val;
       bool healthy_val = true;
       std::string layout_err_val;
       std::string layout_name_val;
       std::string layout_ver_val;
       std::string layout_hash_val;
       int32_t demo_uid = 0;
+      int32_t replay_uid = 0;
+      int32_t source_uid = 0;
       int32_t healthy_uid = 0;
       int32_t layout_err_uid = 0;
       int32_t layout_name_uid = 0;
@@ -1111,7 +1144,10 @@ void NetworkTablesAdapter::IoLoop() {
       int32_t layout_hash_uid = 0;
       {
         std::lock_guard lock(mutex_);
-        demo_val = config_.demo_mode;
+        const ObservationSource obs_src = EffectiveObservationSource(config_);
+        demo_val = (obs_src == ObservationSource::kDemo);
+        replay_val = (obs_src == ObservationSource::kReplay);
+        source_val = ObservationSourceName(obs_src);
         ComputeEffectiveHealthLocked(healthy_val, layout_err_val);
         layout_name_val = config_.layout_name;
         layout_ver_val = config_.layout_version;
@@ -1134,6 +1170,10 @@ void NetworkTablesAdapter::IoLoop() {
           return it->second.pubuid;
         };
         demo_uid = ensure_retained_uid(config_.table_prefix + "/demo", "boolean");
+        replay_uid =
+            ensure_retained_uid(config_.table_prefix + "/replay", "boolean");
+        source_uid =
+            ensure_retained_uid(config_.table_prefix + "/source", "string");
         healthy_uid =
             ensure_retained_uid(config_.table_prefix + "/healthy", "boolean");
         layout_err_uid = ensure_retained_uid(
@@ -1180,6 +1220,12 @@ void NetworkTablesAdapter::IoLoop() {
         };
         append_frame(Nt4BinaryFrame{
             demo_uid, 0, static_cast<int32_t>(Nt4TypeId::kBoolean), demo_val});
+        append_frame(Nt4BinaryFrame{replay_uid, 0,
+                                    static_cast<int32_t>(Nt4TypeId::kBoolean),
+                                    replay_val});
+        append_frame(Nt4BinaryFrame{source_uid, 0,
+                                    static_cast<int32_t>(Nt4TypeId::kString),
+                                    source_val});
         append_frame(Nt4BinaryFrame{healthy_uid, 0,
                                     static_cast<int32_t>(Nt4TypeId::kBoolean),
                                     healthy_val});

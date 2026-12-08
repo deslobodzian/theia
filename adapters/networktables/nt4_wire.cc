@@ -594,6 +594,7 @@ std::vector<uint8_t> EncodeWpilibVisionObservationStruct(
     AppendLeI32(out, obs.tag_ids[i]);
   }
   out.push_back(obs.valid ? 1u : 0u);
+  out.push_back(static_cast<uint8_t>(obs.source));
   return out;
 }
 
@@ -619,6 +620,8 @@ std::optional<VisionObservationWire> DecodeWpilibVisionObservationStruct(
         data + kVisionObservationTagIdsOffset + i * sizeof(int32_t));
   }
   obs.valid = (data[kVisionObservationValidOffset] != 0);
+  obs.source = static_cast<ObservationSource>(
+      data[kVisionObservationSourceOffset]);
   return obs;
 }
 
