@@ -492,9 +492,9 @@ void SyntheticCameraSource::RunLoop() {
       meta.camera_id = options_.source.camera_id;
       meta.session_id = 1;
       meta.sequence_number = ++seq;
-      // Stamp capture_time_ns when synthetic rasterization finishes so
-      // CPU render cost does not appear as artificial capture-to-pipeline age.
-      const int64_t ts = steady_now_ns() + fault.timestamp_offset_ns;
+      // Stamp capture_time_ns with frame_start so the timestamp matches the
+      // exact trajectory instant rendered into the frame across multi-cam rigs.
+      const int64_t ts = frame_start + fault.timestamp_offset_ns;
       meta.capture_time_ns = ts;
       meta.raw_timestamp_ns = ts;
       meta.clock_domain = fault.clock_domain;
