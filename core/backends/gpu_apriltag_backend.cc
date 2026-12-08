@@ -82,7 +82,7 @@ gpu_apriltags::DetectorConfig BuildGpuConfig(
 
   cfg.pipeline_mode = settings.gpu_pipeline_mode;
   cfg.roi.mode = settings.gpu_roi_mode;
-  if (settings.backend == "metal") {
+  if (settings.backend == "metal" || settings.backend == "dense") {
     cfg.pipeline_mode = gpu_apriltags::PipelineMode::DenseAprilTag3;
     cfg.roi.mode = gpu_apriltags::RoiMode::AutoTileFilter;
   } else if (settings.backend == "sparse") {
@@ -95,6 +95,31 @@ gpu_apriltags::DetectorConfig BuildGpuConfig(
   return cfg;
 }
 
+bool CameraIntrinsicsEqual(const gpu_apriltags::CameraIntrinsics& a,
+                           const gpu_apriltags::CameraIntrinsics& b) noexcept {
+  return a.model == b.model && a.fx == b.fx && a.fy == b.fy && a.cx == b.cx &&
+         a.cy == b.cy && a.k1 == b.k1 && a.k2 == b.k2 && a.p1 == b.p1 &&
+         a.p2 == b.p2 && a.k3 == b.k3 && a.k4 == b.k4 && a.k5 == b.k5 &&
+         a.k6 == b.k6;
+}
+
+bool GpuConfigEqualsIgnoringRoi(const gpu_apriltags::DetectorConfig& a,
+                                 const gpu_apriltags::DetectorConfig& b) noexcept {
+  return a.families == b.families && a.quad_decimate == b.quad_decimate &&
+         a.quad_sigma == b.quad_sigma && a.refine_edges == b.refine_edges &&
+         a.refine_photometric_interior == b.refine_photometric_interior &&
+         a.max_hamming == b.max_hamming &&
+         a.allow_contiguous_3bit == b.allow_contiguous_3bit &&
+         a.min_decision_margin == b.min_decision_margin &&
+         a.min_tag_px == b.min_tag_px && a.pipeline_mode == b.pipeline_mode &&
+         CameraIntrinsicsEqual(a.camera, b.camera);
+}
+
+bool GpuConfigEquals(const gpu_apriltags::DetectorConfig& a,
+                     const gpu_apriltags::DetectorConfig& b) noexcept {
+  return GpuConfigEqualsIgnoringRoi(a, b) && a.roi.mode == b.roi.mode;
+}
+
 class GpuAprilTagBackendImpl final : public DetectorBackend {
  public:
   GpuAprilTagBackendImpl(const DetectorSettings& settings,
@@ -105,13 +130,16 @@ class GpuAprilTagBackendImpl final : public DetectorBackend {
 
   std::string name() const override {
     std::lock_guard lock(mutex_);
-    if (settings_.backend == "esm" ||
-        settings_.gpu_roi_mode == gpu_apriltags::RoiMode::DirectEsmTracking) {
+    if (settings_.backend == "esm") return "gpu-metal-esm";
+    if (settings_.backend == "sparse") return "gpu-metal-sparse";
+    if (settings_.backend == "metal" || settings_.backend == "dense") {
+      return "gpu-metal-dense";
+    }
+    if (settings_.gpu_roi_mode == gpu_apriltags::RoiMode::DirectEsmTracking) {
       return "gpu-metal-esm";
     }
-    if (settings_.backend == "sparse" ||
-        settings_.gpu_pipeline_mode ==
-            gpu_apriltags::PipelineMode::SparseMegakernel) {
+    if (settings_.gpu_pipeline_mode ==
+        gpu_apriltags::PipelineMode::SparseMegakernel) {
       return "gpu-metal-sparse";
     }
     return "gpu-metal-dense";
@@ -122,7 +150,22 @@ class GpuAprilTagBackendImpl final : public DetectorBackend {
   void UpdateSettings(const DetectorSettings& settings) override {
     std::lock_guard lock(mutex_);
     if (settings == settings_) return;
+    const auto prev_cfg = BuildGpuConfig(settings_, camera_);
+    const auto next_cfg = BuildGpuConfig(settings, camera_);
     settings_ = settings;
+    if (!detector_) {
+      RebuildLocked();
+      return;
+    }
+    if (GpuConfigEquals(prev_cfg, next_cfg)) {
+      // Non-GPU fields (e.g. min_decision_margin, cpu_threads) changed: avoid
+      // recompiling Metal shaders.
+      return;
+    }
+    if (GpuConfigEqualsIgnoringRoi(prev_cfg, next_cfg)) {
+      detector_->set_roi_config(next_cfg.roi);
+      return;
+    }
     RebuildLocked();
   }
 
@@ -139,7 +182,9 @@ class GpuAprilTagBackendImpl final : public DetectorBackend {
         camera.cx != camera_.cx || camera.cy != camera_.cy ||
         camera.k1 != camera_.k1 || camera.k2 != camera_.k2 ||
         camera.p1 != camera_.p1 || camera.p2 != camera_.p2 ||
-        camera.k3 != camera_.k3 || camera.fisheye_k != camera_.fisheye_k) {
+        camera.k3 != camera_.k3 || camera.k4 != camera_.k4 ||
+        camera.k5 != camera_.k5 || camera.k6 != camera_.k6 ||
+        camera.fisheye_k != camera_.fisheye_k) {
       camera_ = camera;
       RebuildLocked();
     }
@@ -149,9 +194,12 @@ class GpuAprilTagBackendImpl final : public DetectorBackend {
                                   stride == 0 ? width : stride};
     const auto res = detector_->detect(view);
     out.gpu_time_us = res.stats.timings.total_gpu_ms * 1000.0;
+    const bool esm_active =
+        (settings_.backend == "esm" ||
+         (settings_.backend == "auto" &&
+          settings_.gpu_roi_mode == gpu_apriltags::RoiMode::DirectEsmTracking));
     out.tracked_with_esm =
-        (settings_.gpu_roi_mode == gpu_apriltags::RoiMode::DirectEsmTracking &&
-         res.stats.active_tiles == 0 && !res.detections.empty());
+        (esm_active && res.stats.active_tiles == 0 && !res.detections.empty());
     out.tags.reserve(res.detections.size());
     for (const auto& d : res.detections) {
       TagDetection td;

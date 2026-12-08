@@ -41,7 +41,7 @@ objc_library(
     srcs = ["system_health_macos.mm"],
     hdrs = ["system_health.hpp"],
     copts = [
-        "-std=c++20",
+        "-std=c++23",
         "-fobjc-arc",
     ],
     sdk_frameworks = [
@@ -70,10 +70,17 @@ cc_library(
 )
 
 cc_library(
+    name = "sha256",
+    srcs = ["sha256.cc"],
+    hdrs = ["sha256.hpp"],
+)
+
+cc_library(
     name = "field_layout",
     srcs = ["field_layout.cc"],
     hdrs = ["field_layout.hpp"],
     deps = [
+        ":sha256",
         "@gpu_apriltags//:pose",
         "@nlohmann_json//:json",
     ],
@@ -115,15 +122,88 @@ cc_library(
 )
 
 cc_library(
-    name = "pipeline",
-    srcs = ["pipeline.cc"],
-    hdrs = ["detector.hpp"],
+    name = "pipeline_stage",
+    hdrs = ["pipeline_stage.hpp"],
+    deps = [
+        ":detector_hdr",
+        ":field_layout",
+        ":frame",
+        "@gpu_apriltags//:pose",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_library(
+    name = "ml_backend",
+    srcs = ["backends/ml_stub_backend.cc"],
+    hdrs = [
+        "backends/ml_stub_backend.hpp",
+        "ml_backend.hpp",
+    ],
+    deps = [
+        ":frame",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_library(
+    name = "apriltag_stage",
+    srcs = ["backends/apriltag_stage.cc"],
+    hdrs = ["backends/apriltag_stage.hpp"],
     deps = [
         ":cpu_apriltag_backend",
         ":detector_hdr",
         ":field_layout",
         ":frame",
         ":gpu_apriltag_backend",
+        ":pipeline_stage",
+        "@gpu_apriltags//:pose",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_library(
+    name = "color_blob_stage",
+    srcs = ["backends/color_blob_stage.cc"],
+    hdrs = ["backends/color_blob_stage.hpp"],
+    deps = [
+        ":detector_hdr",
+        ":frame",
+        ":pipeline_stage",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_library(
+    name = "ml_object_stage",
+    srcs = ["backends/ml_object_stage.cc"],
+    hdrs = ["backends/ml_object_stage.hpp"],
+    deps = [
+        ":detector_hdr",
+        ":frame",
+        ":ml_backend",
+        ":pipeline_stage",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_library(
+    name = "pipeline",
+    srcs = ["pipeline.cc"],
+    hdrs = [
+        "detector.hpp",
+        "pipeline_stage.hpp",
+    ],
+    deps = [
+        ":apriltag_stage",
+        ":color_blob_stage",
+        ":detector_hdr",
+        ":field_layout",
+        ":frame",
+        ":gpu_apriltag_backend",
+        ":ml_backend",
+        ":ml_object_stage",
+        ":pipeline_stage",
         ":time",
         "@gpu_apriltags//:pose",
         "@nlohmann_json//:json",
@@ -168,21 +248,61 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "recording_source",
+    srcs = ["recording_source.cc"],
+    hdrs = ["recording_source.hpp"],
+    deps = [
+        ":camera_source",
+        ":field_layout",
+        ":frame",
+        ":persistence",
+        ":recording",
+        ":time",
+        "@gpu_apriltags//:pose",
+    ],
+)
+
+cc_library(
+    name = "camera_runner",
+    srcs = ["camera_runner.cc"],
+    hdrs = ["camera_runner.hpp"],
+    deps = [
+        ":camera_source",
+        ":detector_hdr",
+        ":field_layout",
+        ":frame",
+        ":pipeline",
+        ":recording",
+        ":recording_source",
+        ":time",
+        "@gpu_apriltags//:pose",
+    ],
+)
+
 cc_test(
     name = "vision_core_test",
     size = "small",
     srcs = ["tests/vision_core_test.cc"],
     data = ["data/2026-rebuilt-welded.json"],
     deps = [
+        ":apriltag_stage",
         ":calibration_session",
+        ":camera_runner",
+        ":color_blob_stage",
         ":field_layout",
         ":frame",
+        ":ml_backend",
+        ":ml_object_stage",
         ":persistence",
         ":pipeline",
+        ":pipeline_stage",
         ":recording",
+        ":recording_source",
         ":system_health",
         "//core/capture",
         "@googletest//:gtest_main",
+        "@nlohmann_json//:json",
     ],
 )
 
@@ -192,18 +312,47 @@ cc_test(
     srcs = ["tests/production_core_test.cc"],
     data = ["data/2026-rebuilt-welded.json"],
     deps = [
+        ":apriltag_stage",
         ":calibration_session",
+        ":camera_runner",
+        ":color_blob_stage",
         ":field_layout",
         ":frame",
         ":gyro_history",
+        ":ml_backend",
+        ":ml_object_stage",
         ":persistence",
         ":pipeline",
+        ":pipeline_stage",
         ":recording",
+        ":recording_source",
+        ":sha256",
         ":system_health",
         "//core/capture",
+        "@apriltag",
         "@googletest//:gtest_main",
+        "@nlohmann_json//:json",
     ] + select({
         "@platforms//os:macos": ["//core/capture:uvc_macos"],
         "//conditions:default": [],
     }),
+)
+
+cc_test(
+    name = "metal_backend_required_test",
+    size = "small",
+    srcs = ["tests/metal_backend_required_test.cc"],
+    tags = [
+        "manual",
+        "metal",
+    ],
+    deps = [
+        ":detector_hdr",
+        ":field_layout",
+        ":frame",
+        ":gpu_apriltag_backend",
+        ":pipeline",
+        "@googletest//:gtest_main",
+        "@gpu_apriltags//:pose",
+    ],
 )

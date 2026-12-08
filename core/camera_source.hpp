@@ -180,6 +180,8 @@ class CameraSource {
   virtual void Stop() = 0;
   virtual bool IsRunning() const = 0;
   virtual bool IsConnected() const = 0;
+  virtual bool IsRecovering() const { return false; }
+  virtual bool IsStarting() const { return false; }
   virtual uint64_t dropped_frames() const { return 0; }
   virtual bool controls_applied() const {
     const auto rb = GetActualControls();

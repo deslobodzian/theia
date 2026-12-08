@@ -1,40 +1,108 @@
+# Manual workflow_dispatch only (automatic push/pull_request triggers are
+# paused while CI/CD runs exclusively on our hosted Google Cloud setup so this
+# private repository burns zero GitHub Actions minutes).
 name: CI
 
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_dispatch: {}
 
 jobs:
   linux:
     runs-on: ubuntu-latest
     steps:
+      - name: Verify SUBMODULE_READ_TOKEN secret is configured for private gpu-apriltags
+        env:
+          SUBMODULE_READ_TOKEN: ${{ secrets.SUBMODULE_READ_TOKEN }}
+        run: |
+          if [ -z "$SUBMODULE_READ_TOKEN" ]; then
+            echo "::error::SUBMODULE_READ_TOKEN secret is missing. deslobodzian/gpu-apriltags is private, so recursive submodule checkout requires a PAT/App token with Contents: Read (see README.md)."
+            exit 1
+          fi
+
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-          token: ${{ secrets.SUBMODULE_READ_TOKEN || github.token }}
+          token: ${{ secrets.SUBMODULE_READ_TOKEN }}
 
       - uses: bazel-contrib/setup-bazel@0.19.0
         with:
           bazelisk-cache: true
 
-      - name: Build and test vision core, NT4 adapter, and server
+      - name: Build and test vision core, NT4 adapter, deploy, and server
         run: bazel test --test_output=errors //...
+
+      - name: Run gpu-apriltags CPU pose and reference tests
+        run: >-
+          bazel test --test_output=errors
+          @gpu_apriltags//tests:test_pose_estimator
+          @gpu_apriltags//tests:test_cpu_reference
+
+      - name: Run ASan/UBSan test suite
+        run: bazel test --config=asan --test_output=errors //...
+
+      - name: Run TSan core, server, and NT4 adapter tests
+        run: >-
+          bazel test --config=tsan --test_output=errors
+          //core/... //server:server_test //adapters/networktables:nt4_adapter_test
+
+      - name: Stress NT4 E2E under TSan (20 runs)
+        run: >-
+          bazel test --config=tsan --runs_per_test=20 --test_output=errors
+          //adapters/networktables:nt4_e2e_test
 
   macos:
     runs-on: macos-latest
+    if: github.event_name == 'workflow_dispatch'
     steps:
+      - name: Verify SUBMODULE_READ_TOKEN secret is configured for private gpu-apriltags
+        env:
+          SUBMODULE_READ_TOKEN: ${{ secrets.SUBMODULE_READ_TOKEN }}
+        run: |
+          if [ -z "$SUBMODULE_READ_TOKEN" ]; then
+            echo "::error::SUBMODULE_READ_TOKEN secret is missing. deslobodzian/gpu-apriltags is private, so recursive submodule checkout requires a PAT/App token with Contents: Read (see README.md)."
+            exit 1
+          fi
+
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-          token: ${{ secrets.SUBMODULE_READ_TOKEN || github.token }}
+          token: ${{ secrets.SUBMODULE_READ_TOKEN }}
 
       - uses: bazel-contrib/setup-bazel@0.19.0
         with:
           bazelisk-cache: true
 
-      - name: Build and test with Apple Metal gpu-apriltags + AVFoundation
+      - name: Build and test on hosted macOS
         run: bazel test --test_output=errors //...
+
+  macos-metal:
+    runs-on: [self-hosted, macOS, ARM64, metal]
+    if: github.event_name == 'workflow_dispatch'
+    steps:
+      - name: Verify SUBMODULE_READ_TOKEN secret is configured for private gpu-apriltags
+        env:
+          SUBMODULE_READ_TOKEN: ${{ secrets.SUBMODULE_READ_TOKEN }}
+        run: |
+          if [ -z "$SUBMODULE_READ_TOKEN" ]; then
+            echo "::error::SUBMODULE_READ_TOKEN secret is missing. deslobodzian/gpu-apriltags is private, so recursive submodule checkout requires a PAT/App token with Contents: Read (see README.md)."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          token: ${{ secrets.SUBMODULE_READ_TOKEN }}
+
+      - uses: bazel-contrib/setup-bazel@0.19.0
+        with:
+          bazelisk-cache: true
+
+      # Requires a real Apple Silicon GPU (hosted macOS VMs have no Metal GPU).
+      - name: Build and test Apple Silicon Metal + gpu-apriltags + enforcement
+        run: >-
+          bazel test --test_output=errors //...
+          @gpu_apriltags//tests:all
+          //core:metal_backend_required_test
 
   web:
     runs-on: ubuntu-latest
@@ -48,8 +116,66 @@ jobs:
           node-version: 22
           cache: pnpm
           cache-dependency-path: web/pnpm-lock.yaml
-      - name: Type-check and build modern detection UI
+      - name: Test, type-check, and build modern detection UI
         working-directory: web
         run: |
           pnpm install --frozen-lockfile
+          pnpm test
           pnpm build
+
+  talos-adapter:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify SUBMODULE_READ_TOKEN secret is configured for private gpu-apriltags and talOS
+        env:
+          SUBMODULE_READ_TOKEN: ${{ secrets.SUBMODULE_READ_TOKEN }}
+        run: |
+          if [ -z "$SUBMODULE_READ_TOKEN" ]; then
+            echo "::error::SUBMODULE_READ_TOKEN secret is missing. Private submodule/sibling checkout requires a PAT/App token with Contents: Read on gpu-apriltags and talOS (see README.md)."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          path: vision
+          submodules: recursive
+          token: ${{ secrets.SUBMODULE_READ_TOKEN }}
+
+      # Pinned sibling talOS commit containing sim::ChassisPose (override via
+      # repository variables TALOS_REPO / TALOS_REF when updating the pin).
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.TALOS_REPO || 'deslobodzian/talOS' }}
+          ref: ${{ vars.TALOS_REF || 'e2462d736c3231c269402ea08c10e91d45055166' }}
+          path: talos
+          token: ${{ secrets.SUBMODULE_READ_TOKEN }}
+
+      - uses: bazel-contrib/setup-bazel@0.19.0
+        with:
+          bazelisk-cache: true
+
+      - name: Test talos adapter suite and macro consumer
+        working-directory: vision/adapters/talos
+        run: >-
+          bazel --bazelrc="$GITHUB_WORKSPACE/talos/talos.bazelrc" test
+          --override_module=talos="$GITHUB_WORKSPACE/talos"
+          --experimental_cc_implementation_deps
+          --test_output=errors //... //macro_test/...
+
+      - name: Run talos adapter ASan/UBSan tests
+        working-directory: vision/adapters/talos
+        run: >-
+          bazel --bazelrc="$GITHUB_WORKSPACE/talos/talos.bazelrc" test
+          --override_module=talos="$GITHUB_WORKSPACE/talos"
+          --experimental_cc_implementation_deps
+          --config=asan --test_output=errors
+          //:shutdown_timing_test //:node_test
+
+      - name: Run talos adapter TSan tests
+        working-directory: vision/adapters/talos
+        run: >-
+          bazel --bazelrc="$GITHUB_WORKSPACE/talos/talos.bazelrc" test
+          --override_module=talos="$GITHUB_WORKSPACE/talos"
+          --experimental_cc_implementation_deps
+          --config=tsan --test_output=errors
+          //:shutdown_timing_test //:node_test

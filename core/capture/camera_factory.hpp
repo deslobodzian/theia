@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -129,6 +130,8 @@ class SyntheticCameraSource final : public CameraSource {
 
   Options options_;
   mutable std::mutex mutex_;
+  std::condition_variable stop_cv_;
+  uint64_t fault_epoch_{0};
   CameraMode requested_mode_;
   CameraMode negotiated_mode_;
   CameraControls controls_;

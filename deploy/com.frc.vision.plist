@@ -2,11 +2,20 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
   "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  macOS LaunchAgent for FRC Vision Server (install in ~/Library/LaunchAgents/).
+  Reference macOS LaunchAgent for Standalone FRC Vision Server
+  (managed automatically by `./vision deploy --enable-boot` at
+  ~/Library/LaunchAgents/com.frc.vision.plist).
 
   IMPORTANT: Must run as a LaunchAgent inside an auto-logged-in Aqua GUI user
   session (NOT a root LaunchDaemon in /Library/LaunchDaemons/), because macOS
   TCC camera permissions (AVFoundation) are only granted to Aqua user sessions.
+
+  /opt/frc-vision/current/run.sh exports VISION_BUNDLE_ID, passes
+  --unlock-token-file ~/.config/frc-vision/unlock.token, and execs
+  /opt/frc-vision/current/FRCVisionServer.app/Contents/MacOS/vision_server
+  (also symlinked at /opt/frc-vision/FRCVisionServer.app) so macOS TCC ties the
+  camera grant to bundle identifier com.frc.vision.server and the local signing
+  identity across deploys.
 -->
 <plist version="1.0">
 <dict>
@@ -21,18 +30,7 @@
 
   <key>ProgramArguments</key>
   <array>
-    <string>/opt/frc-vision/vision_server</string>
-    <string>--live</string>
-    <string>--port</string>
-    <string>5805</string>
-    <string>--web-dir</string>
-    <string>/opt/frc-vision/web/dist</string>
-    <string>--layout</string>
-    <string>/opt/frc-vision/2026-rebuilt-welded.json</string>
-    <string>--config</string>
-    <string>/opt/frc-vision/config/vision_config.json</string>
-    <string>--record-dir</string>
-    <string>/opt/frc-vision/recordings</string>
+    <string>/opt/frc-vision/current/run.sh</string>
   </array>
 
   <key>WorkingDirectory</key>
@@ -56,7 +54,7 @@
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
-    <string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
   </dict>
 </dict>
 </plist>

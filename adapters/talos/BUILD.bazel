@@ -13,30 +13,43 @@ exports_files([
 talos_messages(
     name = "messages",
     srcs = ["vision.fbs"],
-    include_prefix = "talos_vision",
-    topics = {
-        "state": "/camera/state",
-        "status": "/camera/status",
-    },
+    include_prefix = "vision",
     deps = ["@talos//talOS/msgs:geometry"],
 )
 
 cc_library(
     name = "camera_node",
-    hdrs = ["camera_node.hpp"],
+    srcs = [
+        "camera_node_impl.cc",
+        "recorded_source.cc",
+    ],
+    hdrs = [
+        "camera_node.hpp",
+        "recorded_source.hpp",
+    ],
+    implementation_deps = [
+        "@gpu_apriltags//:pose",
+        "@nlohmann_json//:json",
+        "@talos//talOS/hardware:sim_messages",
+        "@talos//talOS/process",
+        "@vision//core:camera_runner",
+        "@vision//core:frame",
+        "@vision//core:gyro_history",
+        "@vision//core:persistence",
+        "@vision//core:pipeline",
+        "@vision//core:recording",
+        "@vision//core:time",
+        "@vision//core/capture",
+    ],
     include_prefix = "talos_vision",
     strip_include_prefix = ".",
     deps = [
         ":messages",
-        "@talos//talOS/hardware:sim_messages",
         "@talos//talOS/msgs:geometry",
         "@talos//talOS/node",
-        "@talos//talOS/process",
+        "@vision//core:camera_source",
         "@vision//core:field_layout",
-        "@vision//core:frame",
-        "@vision//core:pipeline",
-        "@vision//core:recording",
-        "@vision//core/capture",
+        "@vision//core:recording_source",
     ],
 )
 
@@ -54,6 +67,81 @@ cc_test(
     data = [
         "testdata/front_left_camera.toml",
         "testdata/robot.toml",
+        "testdata/test_field_layout.json",
+    ],
+    env = {
+        "TALOS_TEST_CONFIG": "$(rlocationpath testdata/robot.toml)",
+        "TALOS_TEST_LAYOUT": "$(rlocationpath testdata/test_field_layout.json)",
+    },
+    deps = [
+        ":camera_node",
+        "@googletest//:gtest_main",
+        "@rules_cc//cc/runfiles",
+        "@talos//talOS/hardware:sim_messages",
+        "@talos//talOS/node:allocation_probe",
+        "@talos//talOS/node:testing",
+        "@vision//core:cpu_apriltag_backend",
+        "@vision//core:recording",
+    ],
+)
+
+cc_test(
+    name = "cli_test",
+    size = "small",
+    srcs = ["cli_test.cc"],
+    data = [
+        "testdata/front_left_camera.toml",
+        "testdata/robot.toml",
+        "testdata/test_field_layout.json",
+        ":node",
+    ],
+    env = {
+        "TALOS_TEST_CONFIG": "$(rlocationpath testdata/robot.toml)",
+        "TALOS_TEST_NODE": "$(rlocationpath :node)",
+    },
+    tags = ["integration"],
+    deps = [
+        ":camera_node",
+        ":messages",
+        "@googletest//:gtest_main",
+        "@rules_cc//cc/runfiles",
+        "@talos//talOS/events:events_log",
+    ],
+)
+
+cc_test(
+    name = "shutdown_timing_test",
+    size = "small",
+    srcs = ["shutdown_timing_test.cc"],
+    data = [
+        "testdata/front_left_camera.toml",
+        "testdata/robot.toml",
+        "testdata/test_field_layout.json",
+    ],
+    env = {
+        "TALOS_TEST_CONFIG": "$(rlocationpath testdata/robot.toml)",
+        "TALOS_TEST_LAYOUT": "$(rlocationpath testdata/test_field_layout.json)",
+    },
+    tags = ["integration"],
+    deps = [
+        ":camera_node",
+        "@googletest//:gtest_main",
+        "@rules_cc//cc/runfiles",
+        "@talos//talOS/hardware:sim_messages",
+        "@talos//talOS/node:testing",
+        "@vision//core:cpu_apriltag_backend",
+        "@vision//core:recording",
+    ],
+)
+
+cc_test(
+    name = "parity_test",
+    size = "small",
+    srcs = ["parity_test.cc"],
+    data = [
+        "testdata/front_left_camera.toml",
+        "testdata/robot.toml",
+        "testdata/test_field_layout.json",
     ],
     env = {
         "TALOS_TEST_CONFIG": "$(rlocationpath testdata/robot.toml)",
@@ -61,8 +149,55 @@ cc_test(
     deps = [
         ":camera_node",
         "@googletest//:gtest_main",
+        "@gpu_apriltags//:pose",
         "@rules_cc//cc/runfiles",
         "@talos//talOS/hardware:sim_messages",
+        "@talos//talOS/node:testing",
+        "@vision//core:field_layout",
+        "@vision//core:frame",
+        "@vision//core:gyro_history",
+        "@vision//core:pipeline",
+    ],
+)
+
+talos_cc_node(
+    name = "mock_robot_consumer",
+    srcs = ["mock_robot_consumer.cc"],
+    node_name = "mock_robot_consumer",
+    deps = [
+        ":messages",
+        "@talos//talOS/hardware:sim_messages",
+        "@talos//talOS/msgs:geometry",
+    ],
+)
+
+cc_test(
+    name = "mock_robot_e2e_test",
+    size = "small",
+    srcs = ["mock_robot_e2e_test.cc"],
+    data = [
+        "testdata/front_left_camera.toml",
+        "testdata/robot.toml",
+        "testdata/test_field_layout.json",
+        ":mock_robot_consumer",
+        ":node",
+    ],
+    env = {
+        "TALOS_TEST_CONFIG": "$(rlocationpath testdata/robot.toml)",
+        "TALOS_TEST_LAYOUT": "$(rlocationpath testdata/test_field_layout.json)",
+        "TALOS_TEST_NODE": "$(rlocationpath :node)",
+        "TALOS_MOCK_CONSUMER": "$(rlocationpath :mock_robot_consumer)",
+    },
+    tags = ["integration"],
+    deps = [
+        ":camera_node",
+        ":messages",
+        "@googletest//:gtest_main",
+        "@rules_cc//cc/runfiles",
+        "@talos//talOS/events:events_log",
+        "@talos//talOS/hardware:sim_messages",
+        "@talos//talOS/msgs:geometry",
+        "@talos//talOS/node:allocation_probe",
         "@talos//talOS/node:testing",
     ],
 )

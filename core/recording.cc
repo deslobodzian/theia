@@ -1,7 +1,9 @@
 #include "core/recording.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
+#include <ctime>
 #include <fstream>
 #include <iomanip>
 #include <map>
@@ -69,6 +71,51 @@ bool SanitizeStem(std::string_view input, std::string* stem_out) {
   return true;
 }
 
+std::string SanitizeToken(std::string_view raw, std::string_view fallback) {
+  std::string out;
+  out.reserve(std::min<size_t>(raw.size(), 24));
+  for (char c : raw) {
+    if (out.size() >= 24) break;
+    const unsigned char uc = static_cast<unsigned char>(c);
+    if (std::isalnum(uc)) {
+      out.push_back(static_cast<char>(std::tolower(uc)));
+    } else if (c == '_' || c == '-') {
+      if (out.empty() || out.back() != '_') out.push_back('_');
+    }
+  }
+  while (!out.empty() && out.back() == '_') out.pop_back();
+  if (out.empty()) return std::string(fallback);
+  return out;
+}
+
+std::string WallClockPrefixUtc() {
+  const std::time_t now = std::time(nullptr);
+  std::tm utc{};
+  gmtime_r(&now, &utc);
+  char buf[32];
+  std::strftime(buf, sizeof(buf), "%Y%m%dT%H%M%SZ", &utc);
+  return std::string(buf);
+}
+
+bool EncodeBmpAndJson(const Frame& frame, const FrameResult& result,
+                      const PipelineConfig& config, std::string_view reason,
+                      std::optional<Pose2d> truth,
+                      std::vector<uint8_t>& gray_scratch,
+                      std::vector<uint8_t>& bmp_out,
+                      std::string& json_out) {
+  if (!frame.holds_image()) return false;
+  const uint8_t* gray = frame.AsGray8(gray_scratch);
+  if (!gray) return false;
+  const uint32_t stride =
+      (frame.format() == PixelFormat::kGray8 && frame.stride() == frame.width())
+          ? frame.stride()
+          : frame.width();
+  bmp_out = EncodeGray8Bmp(gray, frame.width(), frame.height(), stride);
+  if (bmp_out.empty()) return false;
+  json_out = BuildFrameSidecarJson(result, config, reason, truth).dump(2);
+  return true;
+}
+
 }  // namespace
 
 nlohmann::json BuildFrameSidecarJson(const FrameResult& result,
@@ -80,14 +127,19 @@ nlohmann::json BuildFrameSidecarJson(const FrameResult& result,
   j["camera"] = config.camera_name;
   j["reason"] = std::string(reason);
   j["intrinsics"] = SerializeIntrinsics(config.camera_model);
-  j["mounting"] = {
-      {"x_m", config.extrinsics.x_m},
-      {"y_m", config.extrinsics.y_m},
-      {"z_m", config.extrinsics.z_m},
-      {"roll_rad", config.extrinsics.roll_rad},
-      {"pitch_rad", config.extrinsics.pitch_rad},
-      {"yaw_rad", config.extrinsics.yaw_rad},
-  };
+  if (HasValidExtrinsics(config.extrinsics)) {
+    const auto& ext = *config.extrinsics;
+    j["mounting"] = {
+        {"x_m", ext.x_m},
+        {"y_m", ext.y_m},
+        {"z_m", ext.z_m},
+        {"roll_rad", ext.roll_rad},
+        {"pitch_rad", ext.pitch_rad},
+        {"yaw_rad", ext.yaw_rad},
+    };
+  } else {
+    j["mounting"] = nullptr;
+  }
   j["detector"] = config.detector.ToJson();
   j["detections"] = j["tags"];
   j["observation"] = j["pose"];
@@ -104,11 +156,73 @@ nlohmann::json BuildFrameSidecarJson(const FrameResult& result,
 }
 
 FrameRecorder::FrameRecorder(Options options) : options_(std::move(options)) {
-  std::lock_guard lock(mutex_);
+  {
+    std::lock_guard lock(mutex_);
+    if (!options_.output_dir.empty()) {
+      std::error_code ec;
+      std::filesystem::create_directories(options_.output_dir, ec);
+      ScanExistingLocked();
+    }
+  }
   if (!options_.output_dir.empty()) {
-    std::error_code ec;
-    std::filesystem::create_directories(options_.output_dir, ec);
-    ScanExistingLocked();
+    writer_thread_ = std::thread([this]() { WriterLoop(); });
+  }
+}
+
+FrameRecorder::~FrameRecorder() {
+  {
+    std::lock_guard lock(mutex_);
+    stopping_ = true;
+  }
+  queue_cv_.notify_all();
+  if (writer_thread_.joinable()) {
+    writer_thread_.join();
+  }
+}
+
+void FrameRecorder::FlushLocked(std::unique_lock<std::mutex>& lock) {
+  flush_cv_.wait(lock, [this]() {
+    return write_queue_.empty() && !write_in_progress_;
+  });
+}
+
+void FrameRecorder::Flush() {
+  std::unique_lock lock(mutex_);
+  FlushLocked(lock);
+}
+
+void FrameRecorder::WriterLoop() {
+  std::vector<uint8_t> worker_scratch;
+  while (true) {
+    PendingWrite item;
+    {
+      std::unique_lock lock(mutex_);
+      queue_cv_.wait(lock, [this]() {
+        return stopping_ || !write_queue_.empty();
+      });
+      if (write_queue_.empty()) {
+        if (stopping_) break;
+        continue;
+      }
+      item = std::move(write_queue_.front());
+      write_queue_.pop_front();
+      write_in_progress_ = true;
+    }
+
+    std::vector<uint8_t> bmp;
+    std::string json_str;
+    if (EncodeBmpAndJson(item.frame, item.result, item.config, item.reason,
+                         item.truth, worker_scratch, bmp, json_str)) {
+      std::lock_guard lock(mutex_);
+      (void)WriteEncodedLocked(item.frame, bmp, json_str, item.config,
+                               item.reason);
+    }
+
+    {
+      std::lock_guard lock(mutex_);
+      write_in_progress_ = false;
+    }
+    flush_cv_.notify_all();
   }
 }
 
@@ -163,11 +277,19 @@ void FrameRecorder::PruneOldestLocked(uint64_t incoming_bytes) {
 
   for (const auto& [stem, g] : groups) {
     if (cur + incoming_bytes <= options_.max_bytes) break;
+    bool had_json = false;
     for (const auto& f : g.files) {
+      if (f.extension() == ".json") had_json = true;
       std::error_code rm_ec;
       std::filesystem::remove(f, rm_ec);
     }
     cur = (cur > g.bytes) ? (cur - g.bytes) : 0;
+    if (had_json) {
+      const uint64_t fw = frames_written_.load(std::memory_order_relaxed);
+      if (fw > 0) {
+        frames_written_.store(fw - 1, std::memory_order_relaxed);
+      }
+    }
   }
   bytes_written_.store(cur, std::memory_order_relaxed);
 }
@@ -175,51 +297,65 @@ void FrameRecorder::PruneOldestLocked(uint64_t incoming_bytes) {
 bool FrameRecorder::MaybeRecord(const Frame& frame, const FrameResult& result,
                                 const PipelineConfig& config,
                                 std::optional<Pose2d> truth) {
-  std::lock_guard lock(mutex_);
-  if (options_.output_dir.empty()) return false;
-  const bool has_rejected = (result.pose.rejected_tag_count > 0);
-  const int64_t now = frame.capture_time_ns();
-  if (has_rejected && options_.rejected_hz > 0.0) {
-    const int64_t period_ns =
-        static_cast<int64_t>(1e9 / options_.rejected_hz);
-    if (last_rejected_ns_ == 0 || now - last_rejected_ns_ >= period_ns) {
-      last_rejected_ns_ = now;
-      return WriteNowLocked(frame, result, config, "rejected", truth);
+  std::string chosen_reason;
+  {
+    std::lock_guard lock(mutex_);
+    if (options_.output_dir.empty() || stopping_ || !frame.holds_image()) {
+      return false;
     }
-  }
-  if (options_.sample_hz > 0.0) {
-    const int64_t period_ns = static_cast<int64_t>(1e9 / options_.sample_hz);
-    if (last_sampled_ns_ == 0 || now - last_sampled_ns_ >= period_ns) {
-      last_sampled_ns_ = now;
-      return WriteNowLocked(frame, result, config, "sampled", truth);
+    const std::string cam_key =
+        config.camera_name.empty() ? std::to_string(config.camera_id)
+                                   : config.camera_name;
+    auto& rate = rate_by_camera_[cam_key];
+    const bool has_rejected = (result.pose.rejected_tag_count > 0);
+    const int64_t now = frame.capture_time_ns();
+    if (has_rejected && options_.rejected_hz > 0.0) {
+      const int64_t period_ns =
+          static_cast<int64_t>(1e9 / options_.rejected_hz);
+      if (rate.last_rejected_ns == 0 ||
+          now < rate.last_rejected_ns ||
+          now - rate.last_rejected_ns >= period_ns) {
+        rate.last_rejected_ns = now;
+        chosen_reason = "rejected";
+      }
     }
+    if (chosen_reason.empty() && options_.sample_hz > 0.0) {
+      const int64_t period_ns = static_cast<int64_t>(1e9 / options_.sample_hz);
+      if (rate.last_sampled_ns == 0 ||
+          now < rate.last_sampled_ns ||
+          now - rate.last_sampled_ns >= period_ns) {
+        rate.last_sampled_ns = now;
+        chosen_reason = "sampled";
+      }
+    }
+    if (chosen_reason.empty()) return false;
+
+    const size_t max_q = std::max<size_t>(1, options_.max_queue_size);
+    if (write_queue_.size() >= max_q) {
+      return false;
+    }
+    write_queue_.push_back(PendingWrite{
+        frame.Clone(), result, config, std::move(chosen_reason), truth});
   }
-  return false;
+  queue_cv_.notify_one();
+  return true;
 }
 
 bool FrameRecorder::WriteNow(const Frame& frame, const FrameResult& result,
                              const PipelineConfig& config,
                              std::string_view reason,
                              std::optional<Pose2d> truth) {
-  std::lock_guard lock(mutex_);
+  std::unique_lock lock(mutex_);
+  FlushLocked(lock);
   return WriteNowLocked(frame, result, config, reason, truth);
 }
 
-bool FrameRecorder::WriteNowLocked(const Frame& frame,
-                                   const FrameResult& result,
-                                   const PipelineConfig& config,
-                                   std::string_view reason,
-                                   std::optional<Pose2d> truth) {
-  if (options_.output_dir.empty() || !frame.holds_image()) return false;
-  const uint8_t* gray = frame.AsGray8(gray_scratch_);
-  if (!gray) return false;
-  const uint32_t stride =
-      (frame.format() == PixelFormat::kGray8 && frame.stride() == frame.width())
-          ? frame.stride()
-          : frame.width();
-  auto bmp = EncodeGray8Bmp(gray, frame.width(), frame.height(), stride);
-  auto json_str = BuildFrameSidecarJson(result, config, reason, truth).dump(2);
-
+bool FrameRecorder::WriteEncodedLocked(const Frame& frame,
+                                       const std::vector<uint8_t>& bmp,
+                                       const std::string& json_str,
+                                       const PipelineConfig& config,
+                                       std::string_view reason) {
+  if (options_.output_dir.empty() || bmp.empty()) return false;
   const uint64_t total_new = bmp.size() + json_str.size();
   if (options_.max_bytes > 0 && total_new > options_.max_bytes) {
     return false;
@@ -229,12 +365,27 @@ bool FrameRecorder::WriteNowLocked(const Frame& frame,
   std::error_code ec;
   std::filesystem::create_directories(options_.output_dir, ec);
 
-  std::ostringstream stem;
-  stem << std::setw(20) << std::setfill('0')
-       << static_cast<uint64_t>(std::max<int64_t>(0, frame.capture_time_ns()))
-       << "_" << reason;
-  const auto img_path = options_.output_dir / (stem.str() + ".bmp");
-  const auto json_path = options_.output_dir / (stem.str() + ".json");
+  const std::string cam_tok = SanitizeToken(
+      config.camera_name.empty() ? std::to_string(config.camera_id)
+                                 : config.camera_name,
+      "cam");
+  const std::string reason_tok = SanitizeToken(reason, "frame");
+  std::ostringstream base_stem;
+  base_stem << WallClockPrefixUtc() << "_" << std::setw(20)
+            << std::setfill('0')
+            << static_cast<uint64_t>(
+                   std::max<int64_t>(0, frame.capture_time_ns()))
+            << "_" << cam_tok << "_" << reason_tok;
+
+  std::string stem = base_stem.str();
+  auto img_path = options_.output_dir / (stem + ".bmp");
+  auto json_path = options_.output_dir / (stem + ".json");
+  while (std::filesystem::exists(img_path, ec) ||
+         std::filesystem::exists(json_path, ec)) {
+    stem = base_stem.str() + "_" + std::to_string(++write_seq_);
+    img_path = options_.output_dir / (stem + ".bmp");
+    json_path = options_.output_dir / (stem + ".json");
+  }
 
   {
     std::ofstream img_out(img_path, std::ios::binary);
@@ -255,8 +406,24 @@ bool FrameRecorder::WriteNowLocked(const Frame& frame,
   return true;
 }
 
+bool FrameRecorder::WriteNowLocked(const Frame& frame,
+                                   const FrameResult& result,
+                                   const PipelineConfig& config,
+                                   std::string_view reason,
+                                   std::optional<Pose2d> truth) {
+  if (options_.output_dir.empty() || !frame.holds_image()) return false;
+  std::vector<uint8_t> bmp;
+  std::string json_str;
+  if (!EncodeBmpAndJson(frame, result, config, reason, truth, gray_scratch_,
+                        bmp, json_str)) {
+    return false;
+  }
+  return WriteEncodedLocked(frame, bmp, json_str, config, reason);
+}
+
 bool FrameRecorder::DeleteRecording(std::string_view id_or_filename) {
-  std::lock_guard lock(mutex_);
+  std::unique_lock lock(mutex_);
+  FlushLocked(lock);
   if (options_.output_dir.empty()) return false;
   uint64_t freed = 0;
   if (!DeleteRecordedFrame(options_.output_dir, id_or_filename, &freed)) {
@@ -265,6 +432,10 @@ bool FrameRecorder::DeleteRecording(std::string_view id_or_filename) {
   const uint64_t cur = bytes_written_.load(std::memory_order_relaxed);
   bytes_written_.store(cur > freed ? (cur - freed) : 0,
                        std::memory_order_relaxed);
+  const uint64_t fw = frames_written_.load(std::memory_order_relaxed);
+  if (fw > 0) {
+    frames_written_.store(fw - 1, std::memory_order_relaxed);
+  }
   return true;
 }
 

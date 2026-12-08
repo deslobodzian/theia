@@ -3,8 +3,10 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -16,6 +18,8 @@
 #include "core/gyro_history.hpp"
 
 namespace vision::nt4 {
+
+using ClockFn = std::function<int64_t()>;
 
 struct NetworkTablesConfig {
   std::string server_host{"127.0.0.1"};
@@ -31,6 +35,24 @@ struct NetworkTablesConfig {
   bool publish_detections_json{false};
   // Optional explicit struct:Rotation2d gyro topic (empty -> <prefix>/gyro_rotation2d).
   std::string gyro_rotation2d_topic;
+  // Publishes <table_prefix>/demo, <table_prefix>/replay, and
+  // <table_prefix>/source ("live" | "demo" | "replay") as non-retained NT4
+  // topics (republished on fused updates and periodically so a departed
+  // demo/replay server never blocks a live server), and tags every
+  // VisionObservation struct with ObservationSource.
+  bool demo_mode{false};
+  bool replay_mode{false};
+  // Field layout health & identity published as retained topics under
+  // <table_prefix>/healthy, <table_prefix>/layout_error,
+  // <table_prefix>/field_layout_name, <table_prefix>/field_layout_version,
+  // and <table_prefix>/field_layout_hash (16-char short SHA-256 prefix).
+  bool layout_valid{true};
+  std::string layout_load_error;
+  std::string layout_name;
+  std::string layout_version;
+  std::string layout_sha256;
+  // Optional monotonic clock source (defaults to steady_now_ns).
+  ClockFn clock_fn;
 };
 
 struct FusedPoseUpdate {
@@ -41,10 +63,16 @@ struct FusedPoseUpdate {
   double x_std_m{0.0};
   double y_std_m{0.0};
   double yaw_std_rad{0.0};
+  double ambiguity{0.0};
+  int32_t tag_count{0};
+  std::vector<int32_t> tag_ids;
   double max_disagreement_m{0.0};
   double max_disagreement_deg{0.0};
   bool disagreement_alert{false};
   std::vector<std::string> contributing_cameras;
+  // Set false when no camera has produced a new frame since the previous tick
+  // so <prefix>/heartbeat stops advancing if all camera capture threads wedge.
+  bool advance_heartbeat{true};
 };
 
 // Pure C++20 WPILib NetworkTables 4.1 communication adapter.
@@ -89,6 +117,18 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
   void PublishFrame(const FrameResult& result,
                     const CameraTelemetry& status) override;
   void PublishFusedPose(const FusedPoseUpdate& fused);
+  void PublishDemoMode(bool demo_mode);
+  void SetLayoutStatus(bool layout_valid, std::string layout_load_error = {},
+                       std::string layout_name = {},
+                       std::string layout_version = {},
+                       std::string layout_sha256 = {});
+  void SetInvalidExtrinsicsCameras(
+      std::vector<std::string> camera_names_or_slugs,
+      std::vector<std::string> valid_camera_names_or_slugs = {});
+  void SetCameraHealthSets(
+      std::vector<std::string> invalid_extrinsics_cameras,
+      std::vector<std::string> stage_faulted_cameras,
+      std::vector<std::string> healthy_cameras);
   // Sends NT4 unpublish for all topics belonging to a renamed/disabled camera.
   void UnpublishCamera(std::string_view camera_name_or_slug);
 
@@ -119,10 +159,18 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
                             bool retained = false);
   void QueueBinaryLocked(int32_t pubuid, int64_t ts_us, Nt4TypeId type_id,
                          Nt4Value value);
+  void QueueBinaryBatchLocked(const std::vector<Nt4BinaryFrame>& frames);
+  void AppendSourceStatusFramesLocked(std::vector<Nt4BinaryFrame>& batch,
+                                      int64_t ts_us);
+  void ComputeEffectiveHealthLocked(bool& healthy_out,
+                                    std::string& error_out) const;
+  void PublishHealthLocked(bool force_publish);
   bool PublishWpilibSchemas(int sock);
   int64_t HostNsToServerUs(int64_t host_ns) const noexcept;
   int64_t ServerUsToHostNs(int64_t server_us, int64_t fallback_rx_ns) const noexcept;
+  int64_t NowNs() const noexcept;
 
+  const ClockFn clock_fn_;
   mutable std::mutex mutex_;
   NetworkTablesConfig config_;
   std::unordered_map<std::string, PublishedTopic> pub_by_name_;
@@ -133,13 +181,37 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
   std::vector<std::string> pending_text_tx_;
 
   // 5-sample median RTT offset filter & dead-peer watchdog
-  std::deque<int64_t> rtt_offsets_;
+  struct RttSample {
+    int64_t offset_us{0};
+    int64_t rtt_us{0};
+  };
+  std::deque<RttSample> rtt_offsets_;
   int64_t last_rtt_rx_ns_{0};
 
-  // Deduplication for PublishFusedPose
+  // Deduplication and monotonic wire-timestamp tracking for PublishFusedPose
   int64_t last_fused_ts_ns_{0};
+  int64_t last_fused_wire_ts_us_{0};
+  int64_t last_hb_wire_ts_us_{0};
+  int64_t last_source_wire_ts_us_{0};
+  int64_t last_source_pub_ns_{0};
+  bool has_published_source_since_sync_{false};
   bool last_fused_valid_{false};
   bool has_published_fused_since_connect_{false};
+
+  // Per-camera extrinsics and pipeline-stage health tracking for
+  // <prefix>/healthy and <prefix>/layout_error, plus layout metadata &
+  // monotonic heartbeats.
+  std::set<std::string> invalid_extrinsics_cameras_;
+  std::set<std::string> stage_faulted_cameras_;
+  std::set<std::string> valid_extrinsics_cameras_;
+  bool camera_health_sets_known_{false};
+  bool last_overall_healthy_{true};
+  std::string last_overall_error_;
+  std::string last_layout_name_;
+  std::string last_layout_version_;
+  std::string last_layout_hash_;
+  int64_t fused_heartbeat_{0};
+  std::unordered_map<std::string, int64_t> camera_heartbeats_;
 
   // Inbound robot gyro history for timestamp-interpolated IMU priors
   GyroHistory gyro_history_{512};
@@ -147,6 +219,10 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
   double prev_gyro_yaw_rad_{0.0};
   int64_t prev_gyro_ts_ns_{0};
 
+  void WakeIoLoop() noexcept;
+  void DrainWakeupPipe() noexcept;
+
+  int wakeup_fds_[2]{-1, -1};
   std::atomic<bool> running_{false};
   std::atomic<bool> connected_{false};
   std::atomic<bool> has_rtt_sync_{false};

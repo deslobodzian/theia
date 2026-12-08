@@ -21,6 +21,11 @@ struct GyroYawSample {
 // Thread-safe timestamped robot gyro yaw history buffer supporting shortest-arc
 // angle-wrap interpolation for MegaTag2-style IMU-constrained AprilTag pose
 // estimation (eliminating heading-latency bias during fast robot rotation).
+//
+// Clock domain: all `timestamp_ns` inputs (AddSample, Interpolate,
+// InterpolateYaw) MUST be in the host monotonic steady_now_ns() domain. Callers
+// should query using the frame's exposure-midpoint timestamp
+// (`effective_capture_ns` from `CaptureMidpoint` / `FrameResult::capture_time_ns`).
 class GyroHistoryBuffer {
  public:
   explicit GyroHistoryBuffer(size_t capacity = 512)
@@ -66,56 +71,28 @@ class GyroHistoryBuffer {
   // `max_age_ns` outside the buffered range.
   std::optional<double> InterpolateYaw(
       int64_t timestamp_ns, int64_t max_age_ns = 200'000'000LL) const {
-    std::lock_guard lock(mutex_);
-    if (samples_.empty()) return std::nullopt;
-
-    const auto& oldest = samples_.front();
-    const auto& newest = samples_.back();
-
-    if (timestamp_ns <= oldest.timestamp_ns) {
-      const int64_t diff = oldest.timestamp_ns - timestamp_ns;
-      if (diff > max_age_ns) return std::nullopt;
-      return WrapAngle(oldest.yaw_rad);
-    }
-
-    if (timestamp_ns >= newest.timestamp_ns) {
-      const int64_t dt_ns = timestamp_ns - newest.timestamp_ns;
-      if (dt_ns > max_age_ns) return std::nullopt;
-      // Bounded forward extrapolation (at most 50 ms) when yaw_rate is supplied.
-      const double extrap_s =
-          std::min(static_cast<double>(dt_ns) * 1e-9, 0.05);
-      return WrapAngle(newest.yaw_rad + newest.yaw_rate_rad_s * extrap_s);
-    }
-
-    auto upper = std::lower_bound(
-        samples_.begin(), samples_.end(), timestamp_ns,
-        [](const GyroYawSample& s, int64_t ts) { return s.timestamp_ns < ts; });
-    if (upper == samples_.end()) return WrapAngle(newest.yaw_rad);
-    if (upper->timestamp_ns == timestamp_ns || upper == samples_.begin()) {
-      return WrapAngle(upper->yaw_rad);
-    }
-    const auto lower = upper - 1;
-    const int64_t span_ns = upper->timestamp_ns - lower->timestamp_ns;
-    if (span_ns <= 0) return WrapAngle(lower->yaw_rad);
-    // Reject interpolation across huge gaps (> 2 * max_age_ns) where gyro stalled.
-    if (span_ns > max_age_ns * 2) return std::nullopt;
-
-    const double alpha = static_cast<double>(timestamp_ns - lower->timestamp_ns) /
-                         static_cast<double>(span_ns);
-    const double delta = WrapAngle(upper->yaw_rad - lower->yaw_rad);
-    return WrapAngle(lower->yaw_rad + alpha * delta);
+    const auto res = InterpolateWithMeta(timestamp_ns, max_age_ns);
+    if (!res.has_value()) return std::nullopt;
+    return res->yaw_rad;
   }
 
   // Returns an ImuPrior constrained to planar floor + interpolated gyro heading
-  // at `timestamp_ns`, or std::nullopt when stale/unavailable.
+  // at explicit `timestamp_ns` (host monotonic steady_now_ns() domain), scaling
+  // sigma_yaw_rad proportionally with sample age/extrapolation and yaw rate, or
+  // std::nullopt when stale/unavailable beyond `max_age_ns`.
   std::optional<gpu_apriltags::ImuPrior> Interpolate(
       int64_t timestamp_ns, int64_t max_age_ns = 200'000'000LL,
       double sigma_yaw_rad = 0.02, double sigma_roll_pitch_rad = 0.02,
-      double floor_z_m = 0.0, double sigma_z_m = 0.03) const {
-    const auto yaw = InterpolateYaw(timestamp_ns, max_age_ns);
-    if (!yaw.has_value()) return std::nullopt;
+      double floor_z_m = 0.0, double sigma_z_m = 0.03,
+      double baseline_drift_rad_s = 0.05) const {
+    const auto res = InterpolateWithMeta(timestamp_ns, max_age_ns);
+    if (!res.has_value()) return std::nullopt;
+    const double age_penalty =
+        res->age_s * (std::abs(res->yaw_rate_rad_s) + baseline_drift_rad_s);
+    const double scaled_sigma = std::hypot(sigma_yaw_rad, age_penalty);
     return gpu_apriltags::ImuPrior::make_planar_floor_heading(
-        *yaw, sigma_yaw_rad, sigma_roll_pitch_rad, floor_z_m, sigma_z_m);
+        res->yaw_rad, scaled_sigma, sigma_roll_pitch_rad, floor_z_m,
+        sigma_z_m);
   }
 
   void Clear() {
@@ -133,6 +110,12 @@ class GyroHistoryBuffer {
     return samples_.empty();
   }
 
+  std::optional<int64_t> OldestTimestampNs() const {
+    std::lock_guard lock(mutex_);
+    if (samples_.empty()) return std::nullopt;
+    return samples_.front().timestamp_ns;
+  }
+
   std::optional<int64_t> LatestTimestampNs() const {
     std::lock_guard lock(mutex_);
     if (samples_.empty()) return std::nullopt;
@@ -140,6 +123,81 @@ class GyroHistoryBuffer {
   }
 
  private:
+  struct InterpolatedResult {
+    double yaw_rad{0.0};
+    double age_s{0.0};
+    double yaw_rate_rad_s{0.0};
+  };
+
+  std::optional<InterpolatedResult> InterpolateWithMeta(
+      int64_t timestamp_ns, int64_t max_age_ns) const {
+    if (max_age_ns < 0) return std::nullopt;
+    std::lock_guard lock(mutex_);
+    if (samples_.empty()) return std::nullopt;
+
+    const auto& oldest = samples_.front();
+    const auto& newest = samples_.back();
+
+    if (timestamp_ns <= oldest.timestamp_ns) {
+      const int64_t diff = oldest.timestamp_ns - timestamp_ns;
+      if (diff > max_age_ns) return std::nullopt;
+      return InterpolatedResult{
+          WrapAngle(oldest.yaw_rad),
+          static_cast<double>(diff) * 1e-9,
+          oldest.yaw_rate_rad_s,
+      };
+    }
+
+    if (timestamp_ns >= newest.timestamp_ns) {
+      const int64_t dt_ns = timestamp_ns - newest.timestamp_ns;
+      if (dt_ns > max_age_ns) return std::nullopt;
+      const double age_s = static_cast<double>(dt_ns) * 1e-9;
+      // Bounded forward extrapolation (at most 50 ms) when yaw_rate is supplied.
+      const double extrap_s = std::min(age_s, 0.05);
+      return InterpolatedResult{
+          WrapAngle(newest.yaw_rad + newest.yaw_rate_rad_s * extrap_s),
+          age_s,
+          newest.yaw_rate_rad_s,
+      };
+    }
+
+    auto upper = std::lower_bound(
+        samples_.begin(), samples_.end(), timestamp_ns,
+        [](const GyroYawSample& s, int64_t ts) { return s.timestamp_ns < ts; });
+    if (upper == samples_.end()) {
+      return InterpolatedResult{WrapAngle(newest.yaw_rad), 0.0,
+                                newest.yaw_rate_rad_s};
+    }
+    if (upper->timestamp_ns == timestamp_ns || upper == samples_.begin()) {
+      return InterpolatedResult{WrapAngle(upper->yaw_rad), 0.0,
+                                upper->yaw_rate_rad_s};
+    }
+    const auto lower = upper - 1;
+    const int64_t span_ns = upper->timestamp_ns - lower->timestamp_ns;
+    if (span_ns <= 0) {
+      return InterpolatedResult{WrapAngle(lower->yaw_rad), 0.0,
+                                lower->yaw_rate_rad_s};
+    }
+    // Reject interpolation across huge gaps (> 2 * max_age_ns) where gyro stalled.
+    if (span_ns > max_age_ns * 2) return std::nullopt;
+
+    const double alpha = static_cast<double>(timestamp_ns - lower->timestamp_ns) /
+                         static_cast<double>(span_ns);
+    const double delta = WrapAngle(upper->yaw_rad - lower->yaw_rad);
+    const int64_t nearest_ns = std::min(timestamp_ns - lower->timestamp_ns,
+                                        upper->timestamp_ns - timestamp_ns);
+    const double interp_rate =
+        (1.0 - alpha) * lower->yaw_rate_rad_s + alpha * upper->yaw_rate_rad_s;
+    const double span_rate = std::abs(delta) / (static_cast<double>(span_ns) * 1e-9);
+    const double eff_rate =
+        std::max(std::abs(interp_rate), span_rate);
+    return InterpolatedResult{
+        WrapAngle(lower->yaw_rad + alpha * delta),
+        static_cast<double>(nearest_ns) * 1e-9,
+        eff_rate,
+    };
+  }
+
   static double WrapAngle(double rad) noexcept {
     return std::atan2(std::sin(rad), std::cos(rad));
   }

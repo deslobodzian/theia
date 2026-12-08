@@ -248,7 +248,11 @@ bool SyntheticCameraSource::Start() {
 }
 
 void SyntheticCameraSource::Stop() {
-  if (!running_.exchange(false)) return;
+  {
+    std::lock_guard lock(mutex_);
+    if (!running_.exchange(false)) return;
+  }
+  stop_cv_.notify_all();
   if (thread_.joinable()) thread_.join();
   connected_.store(false, std::memory_order_release);
   NotifyConn(ConnectionState::kDisconnected, "synthetic source stopped");
@@ -327,6 +331,7 @@ void SyntheticCameraSource::SetFaultInjection(
     std::lock_guard lock(mutex_);
     const bool was_faulted = (fault_.os_fault != CameraFault::kNone);
     fault_ = fault;
+    ++fault_epoch_;
     const bool now_faulted = (fault_.os_fault != CameraFault::kNone);
     if (running_.load(std::memory_order_acquire)) {
       if (now_faulted) {
@@ -346,6 +351,7 @@ void SyntheticCameraSource::SetFaultInjection(
       }
     }
   }
+  stop_cv_.notify_all();
   if (notify) NotifyConn(next_state, next_msg);
 }
 
@@ -385,10 +391,12 @@ void SyntheticCameraSource::RunLoop() {
     FrameCallback cb;
     SyntheticRenderOptions render_opts;
     SyntheticFaultInjection fault;
+    uint64_t expected_epoch = 0;
     int64_t epoch_ns = fallback_t0_ns;
     {
       std::lock_guard lock(mutex_);
       fault = fault_;
+      expected_epoch = fault_epoch_;
       const double base_fps =
           fault.forced_negotiated_mode.has_value()
               ? fault.forced_negotiated_mode->fps
@@ -430,7 +438,13 @@ void SyntheticCameraSource::RunLoop() {
     const bool suppress_output =
         fault.freeze_frames || fault.os_fault != CameraFault::kNone;
     if (suppress_output) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      std::unique_lock lock(mutex_);
+      stop_cv_.wait_for(lock, std::chrono::milliseconds(20), [&]() {
+        return !running_.load(std::memory_order_acquire) ||
+               fault_epoch_ != expected_epoch ||
+               (!fault_.freeze_frames &&
+                fault_.os_fault == CameraFault::kNone);
+      });
       continue;
     }
 
@@ -463,11 +477,23 @@ void SyntheticCameraSource::RunLoop() {
     RenderFieldTagsGray8(render_layout, cam, ext, T_field_robot, pixels,
                          render_opts);
 
-    if (cb) {
+    bool drop_stale = false;
+    {
+      std::lock_guard lock(mutex_);
+      drop_stale = !running_.load(std::memory_order_acquire) ||
+                   fault_.freeze_frames ||
+                   fault_.os_fault != CameraFault::kNone ||
+                   fault_epoch_ != expected_epoch;
+      cb = frame_cb_;
+    }
+
+    if (!drop_stale && cb) {
       FrameMetadata meta;
       meta.camera_id = options_.source.camera_id;
       meta.session_id = 1;
       meta.sequence_number = ++seq;
+      // Stamp capture_time_ns with frame_start so the timestamp matches the
+      // exact trajectory instant rendered into the frame across multi-cam rigs.
       const int64_t ts = frame_start + fault.timestamp_offset_ns;
       meta.capture_time_ns = ts;
       meta.raw_timestamp_ns = ts;
@@ -487,8 +513,12 @@ void SyntheticCameraSource::RunLoop() {
     const int64_t period_ns = static_cast<int64_t>(1e9 / fps);
     const int64_t elapsed_ns = steady_now_ns() - frame_start;
     if (elapsed_ns < period_ns) {
-      std::this_thread::sleep_for(
-          std::chrono::nanoseconds(period_ns - elapsed_ns));
+      std::unique_lock lock(mutex_);
+      stop_cv_.wait_for(
+          lock, std::chrono::nanoseconds(period_ns - elapsed_ns), [&]() {
+            return !running_.load(std::memory_order_acquire) ||
+                   fault_epoch_ != expected_epoch;
+          });
     }
   }
 }

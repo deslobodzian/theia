@@ -169,12 +169,14 @@ export function FieldFusionView({
       const snap = snapRef.current;
       const fusion = store.getLatestFusion() ?? snap.fusion;
       const truth = store.getLatestTruth() ?? null;
+      const fusedAgeMs = store.computedFusionAgeMs(nowMs);
       const dark = detectDocumentDarkTheme();
 
       renderFieldCanvas(ctx, snap.field, fusion, snap.cameras, nowMs, {
         ...optsRef.current,
         theme: dark ? 'dark' : 'light',
         truth,
+        fusedAgeMs,
       });
     };
     rafId = window.requestAnimationFrame(tick);
@@ -233,6 +235,12 @@ export function FieldFusionView({
   const fusion = snapshot.fusion;
   const clock = snapshot.clock_sync;
   const nt4 = snapshot.nt4;
+  const fieldVersion = snapshot.field.layout_version;
+  const fieldShortHash =
+    snapshot.field.layout_hash ||
+    (snapshot.field.layout_sha256 ? snapshot.field.layout_sha256.slice(0, 16) : '');
+  const fieldFullSha =
+    snapshot.field.layout_sha256 || snapshot.field.layout_hash || '';
   const isDark = detectDocumentDarkTheme();
 
   const allUnknownTags = Array.from(
@@ -241,12 +249,15 @@ export function FieldFusionView({
     ),
   );
 
-  const currentLayoutPreset = snapshot.field.name.toLowerCase().includes('demo')
-    ? 'demo-arena'
-    : snapshot.field.name.toLowerCase().includes('2026') ||
-        snapshot.field.name.toLowerCase().includes('rebuilt')
-      ? '2026-rebuilt-welded'
-      : 'custom';
+  const normFieldName = snapshot.field.name.trim().toLowerCase();
+  const currentLayoutPreset =
+    normFieldName === 'demo arena (4-tag practice wall)'
+      ? 'demo-arena'
+      : normFieldName === '2026 frc rebuilt welded'
+        ? '2026-rebuilt-welded'
+        : 'custom';
+  const fusedAgeMs = store.computedFusionAgeMs();
+  const fusedStale = fusion.valid && fusedAgeMs > 500;
 
   const camIndexByKey = new Map<string, number>();
   snapshot.cameras.forEach((c, i) => camIndexByKey.set(c.stable_key, i));
@@ -300,6 +311,22 @@ export function FieldFusionView({
                   <strong>WPILib Blue Origin:</strong> +X downfield, +Y left, +Z up · Active Field:{' '}
                   <strong>{snapshot.field.name}</strong> ({snapshot.field.length_m.toFixed(2)} m x{' '}
                   {snapshot.field.width_m.toFixed(2)} m, {snapshot.field.tags.length} tags)
+                  {(fieldVersion || fieldShortHash) && (
+                    <>
+                      {' · '}
+                      <span
+                        className="badge badge-neutral mono"
+                        title={
+                          fieldFullSha
+                            ? `Field Layout SHA-256: ${fieldFullSha}`
+                            : undefined
+                        }
+                      >
+                        {fieldVersion ? `v${fieldVersion}` : 'layout'}
+                        {fieldShortHash ? ` · ${fieldShortHash}` : ''}
+                      </span>
+                    </>
+                  )}
                 </p>
               </div>
 
@@ -405,10 +432,22 @@ export function FieldFusionView({
                   <StatusBadge severity="fault" label="None contributing" />
                 )}
               </div>
-              <StatusBadge
-                severity={clock.shared_clock && !clock.warning ? 'ok' : 'warn'}
-                label={`Clock Sync: ${clock.clock_domain} · Spread ${clock.spread_ms.toFixed(1)} ms`}
-              />
+              <div className="row-wrap">
+                {fusion.valid && (
+                  <StatusBadge
+                    severity={fusedStale ? 'fault' : 'ok'}
+                    label={
+                      fusedStale
+                        ? `Pose Stale (${Math.round(fusedAgeMs)} ms)`
+                        : `Pose Age ${Math.round(fusedAgeMs)} ms`
+                    }
+                  />
+                )}
+                <StatusBadge
+                  severity={clock.shared_clock && !clock.warning ? 'ok' : 'warn'}
+                  label={`Clock Sync: ${clock.clock_domain} · Spread ${clock.spread_ms.toFixed(1)} ms`}
+                />
+              </div>
             </div>
           </div>
 
@@ -465,13 +504,20 @@ export function FieldFusionView({
                           onClick={() => onSelectCamera(pcp.stable_key)}
                         >
                           <th scope="row">
-                            <span className="row-wrap" style={{gap: '6px'}}>
+                            <button
+                              type="button"
+                              className="btn btn-compact"
+                              onClick={(ev) => {
+                                ev.stopPropagation();
+                                onSelectCamera(pcp.stable_key);
+                              }}
+                            >
                               <CameraMarkerSwatch index={camIdx} color={color} />
                               <span>{pcp.name}</span>
                               <span className="text-muted" style={{fontSize: '0.72rem'}}>
                                 ({idStyle.shapeLabel})
                               </span>
-                            </span>
+                            </button>
                           </th>
                           <td data-label="X (m)" className="mono">
                             {pcp.valid ? `${pcp.pose_2d.x_m.toFixed(2)} m` : '—'}
@@ -525,7 +571,36 @@ export function FieldFusionView({
 
           {/* Field Layout Selector */}
           <section className="panel panel-tight">
-            <h3 className="panel-heading">Field Layout</h3>
+            <div className="panel-header">
+              <h3 className="panel-heading">Field Layout</h3>
+              {(fieldVersion || fieldShortHash) && (
+                <span
+                  className="badge badge-neutral mono"
+                  title={
+                    fieldFullSha
+                      ? `Full SHA-256: ${fieldFullSha}`
+                      : undefined
+                  }
+                >
+                  {fieldVersion ? `v${fieldVersion}` : 'layout'}
+                  {fieldShortHash ? ` · ${fieldShortHash}` : ''}
+                </span>
+              )}
+            </div>
+            {(fieldVersion || fieldFullSha) && (
+              <div className="row-between field-hint mono">
+                <span>Version: {fieldVersion ? `v${fieldVersion}` : '—'}</span>
+                <span
+                  title={
+                    fieldFullSha
+                      ? `Full SHA-256: ${fieldFullSha}`
+                      : undefined
+                  }
+                >
+                  Hash: {fieldShortHash || '—'}
+                </span>
+              </div>
+            )}
             <div className="field-group">
               <label htmlFor={layoutSelectId} className="field-label">
                 Active AprilTag Field Map
@@ -593,9 +668,9 @@ export function FieldFusionView({
                   <input
                     id={threshMId}
                     type="number"
-                    step="0.05"
-                    min="0.05"
-                    max="2.0"
+                    step="0.02"
+                    min="0.02"
+                    max="5.0"
                     className="field-input field-input-mono"
                     value={threshM}
                     disabled={disabled || fusionBusy}
@@ -609,9 +684,9 @@ export function FieldFusionView({
                   <input
                     id={threshDegId}
                     type="number"
-                    step="1"
-                    min="1"
-                    max="45"
+                    step="0.5"
+                    min="0.5"
+                    max="90"
                     className="field-input field-input-mono"
                     value={threshDeg}
                     disabled={disabled || fusionBusy}

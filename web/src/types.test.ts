@@ -1,0 +1,548 @@
+import {describe, expect, it} from 'vitest';
+import {
+  clampMaxHamming,
+  clampToBounds,
+  decodeVis2Packet,
+  getCameraDisplayRotationDeg,
+  isCameraUpsideDown,
+  MAX_HAMMING_BITS,
+  normalizeCameraState,
+  resolveCapabilityBounds,
+  VIS2_FLAG_JPEG,
+  VIS2_FLAG_THUMB,
+  VIS2_HEADER_BYTES,
+  VIS2_MAGIC,
+  type AppSnapshot,
+  type CalibrationSampleEntry,
+  type CameraCalibrationEntry,
+  type CameraState,
+  type FieldSpec,
+} from './types';
+
+function encodeVis2Packet(
+  meta: unknown,
+  pixels: Uint8Array,
+  opts: {width?: number; height?: number; flags?: number; magic?: number} = {},
+): ArrayBuffer {
+  const jsonStr = typeof meta === 'string' ? meta : JSON.stringify(meta);
+  const jsonBytes = new TextEncoder().encode(jsonStr);
+  const total = VIS2_HEADER_BYTES + jsonBytes.byteLength + pixels.byteLength;
+  const buf = new ArrayBuffer(total);
+  const view = new DataView(buf);
+  view.setUint32(0, opts.magic ?? VIS2_MAGIC, true);
+  view.setUint32(4, opts.flags ?? 0, true);
+  view.setUint32(8, opts.width ?? 640, true);
+  view.setUint32(12, opts.height ?? 360, true);
+  view.setUint32(16, jsonBytes.byteLength, true);
+  view.setUint32(20, pixels.byteLength, true);
+  const bytes = new Uint8Array(buf);
+  bytes.set(jsonBytes, VIS2_HEADER_BYTES);
+  bytes.set(pixels, VIS2_HEADER_BYTES + jsonBytes.byteLength);
+  return buf;
+}
+
+describe('getCameraDisplayRotationDeg & isCameraUpsideDown', () => {
+  it('returns 0 (and false) for null, undefined, or non-finite extrinsics', () => {
+    expect(getCameraDisplayRotationDeg(null)).toBe(0);
+    expect(getCameraDisplayRotationDeg(undefined)).toBe(0);
+    expect(getCameraDisplayRotationDeg({})).toBe(0);
+    expect(getCameraDisplayRotationDeg({roll_deg: Number.NaN})).toBe(0);
+    expect(getCameraDisplayRotationDeg({roll_rad: Number.POSITIVE_INFINITY})).toBe(0);
+    expect(getCameraDisplayRotationDeg({pitch_deg: Number.NaN, roll_deg: 180})).toBe(0);
+    expect(isCameraUpsideDown(null)).toBe(false);
+    expect(isCameraUpsideDown({roll_deg: Number.NaN})).toBe(false);
+  });
+
+  it('snaps 0°, +90° (portrait CW), 180°, and -90° (270° portrait) mounts accurately', () => {
+    expect(getCameraDisplayRotationDeg({roll_deg: 0, pitch_deg: 0, yaw_deg: 0})).toBe(0);
+    expect(getCameraDisplayRotationDeg({roll_deg: 360})).toBe(0);
+    expect(getCameraDisplayRotationDeg({roll_deg: 90})).toBe(90);
+    expect(getCameraDisplayRotationDeg({roll_deg: -90})).toBe(270);
+    expect(getCameraDisplayRotationDeg({roll_deg: 270})).toBe(270);
+    expect(getCameraDisplayRotationDeg({roll_deg: 180})).toBe(180);
+    expect(getCameraDisplayRotationDeg({roll_deg: -180})).toBe(180);
+    expect(getCameraDisplayRotationDeg({roll_deg: 540})).toBe(180);
+
+    expect(isCameraUpsideDown({roll_deg: 0})).toBe(false);
+    expect(isCameraUpsideDown({roll_deg: 90})).toBe(false);
+    expect(isCameraUpsideDown({roll_deg: -90})).toBe(false);
+    expect(isCameraUpsideDown({roll_deg: 180})).toBe(true);
+    expect(isCameraUpsideDown({roll_deg: -180})).toBe(true);
+    expect(isCameraUpsideDown({roll_deg: 540})).toBe(true);
+  });
+
+  it('produces identical display rotation for equivalent Euler angles (roll+180, 180-pitch, yaw+180)', () => {
+    const cases: Array<[number, number, number, 0 | 90 | 180 | 270]> = [
+      [0, 0, 0, 0],
+      [0, 15, 30, 0],
+      [90, 10, -25, 90],
+      [180, -12, 45, 180],
+      [-90, 8, 120, 270],
+    ];
+    for (const [roll, pitch, yaw, expected] of cases) {
+      const a = getCameraDisplayRotationDeg({
+        roll_deg: roll,
+        pitch_deg: pitch,
+        yaw_deg: yaw,
+      });
+      const b = getCameraDisplayRotationDeg({
+        roll_deg: roll + 180,
+        pitch_deg: 180 - pitch,
+        yaw_deg: yaw + 180,
+      });
+      expect(a).toBe(expected);
+      expect(b).toBe(expected);
+    }
+    // Specifically: (180, 180, 180) is an upright camera, not upside-down!
+    expect(isCameraUpsideDown({roll_deg: 180, pitch_deg: 180, yaw_deg: 180})).toBe(false);
+  });
+
+  it('returns 0 when camera looks nearly straight up/down (pitch ≈ ±90°) regardless of roll', () => {
+    for (const pitch of [90, -90, 85, -85, 80, -80]) {
+      for (const roll of [0, 90, 180, -90]) {
+        expect(
+          getCameraDisplayRotationDeg({
+            roll_deg: roll,
+            pitch_deg: pitch,
+            yaw_deg: 42,
+          }),
+        ).toBe(0);
+      }
+    }
+  });
+
+  it('falls back to radians when *_deg fields are absent', () => {
+    expect(getCameraDisplayRotationDeg({roll_rad: 0})).toBe(0);
+    expect(getCameraDisplayRotationDeg({roll_rad: Math.PI / 2})).toBe(90);
+    expect(getCameraDisplayRotationDeg({roll_rad: -Math.PI / 2})).toBe(270);
+    expect(getCameraDisplayRotationDeg({roll_rad: Math.PI})).toBe(180);
+    expect(isCameraUpsideDown({roll_rad: Math.PI})).toBe(true);
+    expect(isCameraUpsideDown({roll_rad: Math.PI / 2})).toBe(false);
+  });
+});
+
+describe('resolveCapabilityBounds & clampToBounds', () => {
+  it('uses safe defaults when capability bounds are absent or non-finite', () => {
+    const b = resolveCapabilityBounds(undefined);
+    expect(b.minExposureMs).toBe(0.1);
+    expect(b.maxExposureMs).toBe(100);
+    expect(b.exposureStepMs).toBe(0.1);
+    expect(b.minGain).toBe(0);
+    expect(b.maxGain).toBe(100);
+    expect(b.gainStep).toBe(1);
+
+    const bBad = resolveCapabilityBounds({
+      min_exposure_ms: Number.NaN,
+      max_exposure_ms: Number.POSITIVE_INFINITY,
+      min_gain: Number.NaN,
+      max_gain: Number.NEGATIVE_INFINITY,
+    });
+    expect(bBad.minExposureMs).toBe(0.1);
+    expect(bBad.maxExposureMs).toBe(100);
+    expect(bBad.minGain).toBe(0);
+    expect(bBad.maxGain).toBe(100);
+  });
+
+  it('enforces minimum floor and non-degenerate max > min, and clamps out-of-range/non-finite values', () => {
+    const b = resolveCapabilityBounds({
+      manual_exposure_supported: true,
+      manual_gain_supported: true,
+      min_exposure_ms: 0.001, // clamped up to 0.05 floor
+      max_exposure_ms: 0.02, // bumped above minExposureMs
+      min_gain: 12,
+      max_gain: 10, // inverted -> bumped to minGain + 1 = 13
+      notice: '',
+    });
+    expect(b.minExposureMs).toBe(0.05);
+    expect(b.maxExposureMs).toBeCloseTo(0.15, 6);
+    expect(b.minGain).toBe(12);
+    expect(b.maxGain).toBe(13);
+    expect(b.gainStep).toBe(0.5);
+
+    expect(b.clampExposureMs(0.01)).toBe(0.05);
+    expect(b.clampExposureMs(999)).toBeCloseTo(0.15, 6);
+    expect(b.clampExposureMs(Number.NaN)).toBe(0.05);
+    expect(b.clampGain(12.5)).toBe(12.5);
+    expect(b.clampGain(-5)).toBe(12);
+    expect(b.clampGain(50)).toBe(13);
+    expect(clampToBounds(Number.POSITIVE_INFINITY, 1, 10)).toBe(10);
+    expect(clampToBounds(Number.NEGATIVE_INFINITY, 1, 10)).toBe(1);
+  });
+});
+
+describe('clampMaxHamming', () => {
+  it('preserves valid hamming values 0 through 3 without clamping 3 down to 2', () => {
+    expect(MAX_HAMMING_BITS).toBe(3);
+    expect(clampMaxHamming(0)).toBe(0);
+    expect(clampMaxHamming(1)).toBe(1);
+    expect(clampMaxHamming(2)).toBe(2);
+    expect(clampMaxHamming(3)).toBe(3);
+  });
+
+  it('clamps values above 3 to 3 and invalid/negative values to 0', () => {
+    expect(clampMaxHamming(4)).toBe(3);
+    expect(clampMaxHamming(99)).toBe(3);
+    expect(clampMaxHamming(Number.POSITIVE_INFINITY)).toBe(3);
+    expect(clampMaxHamming(-1)).toBe(0);
+    expect(clampMaxHamming(Number.NEGATIVE_INFINITY)).toBe(0);
+    expect(clampMaxHamming(Number.NaN)).toBe(0);
+    expect(clampMaxHamming(2.6)).toBe(3);
+    expect(clampMaxHamming(1.4)).toBe(1);
+  });
+});
+
+describe('normalizeCameraState', () => {
+  const baseCam = {
+    stable_key: 'cam-0',
+    camera_id: 0,
+    name: 'front',
+    usb_port: 'usb-1',
+    device_id: 'dev-1',
+    enabled: true,
+    status: 'ok',
+    os_fault: 'none',
+    fault_message: '',
+    port_swapped: false,
+    identify_active: false,
+    identify_remaining_ms: 0,
+    active_backend: 'cpu',
+    requested_mode: {width: 1280, height: 720, fps: 60, format: 'Gray8'},
+    negotiated_mode: {width: 1280, height: 720, fps: 60, format: 'Gray8'},
+    mode_mismatch: false,
+    fps_degraded: false,
+    actual_fps: 60,
+    latency_ms: 2,
+    frame_age_ms: 10,
+    estimated_bitrate_kbps: 200,
+    frames_captured: 10,
+    frames_processed: 10,
+    frames_dropped: 0,
+    visible_tag_count: 1,
+    requested_controls: {auto_exposure: false, exposure_ms: 5, auto_gain: false, gain: 10},
+    actual_controls: {auto_exposure: false, exposure_ms: 5, auto_gain: false, gain: 10},
+    capabilities: {
+      manual_exposure_supported: true,
+      manual_gain_supported: true,
+      notice: '',
+    },
+    exposure_ignored: false,
+    gain_ignored: false,
+    calibrated_for_resolution: true,
+    active_calibration_key: '1280x720',
+    calibrations: {},
+    calibration_session: {
+      active: false,
+      resolution_key: '1280x720',
+      samples_captured: 0,
+      min_samples: 10,
+      coverage_grid: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      scale_buckets: {near: 0, mid: 0, far: 0},
+      skew_diversity_ok: false,
+      ready_to_solve: false,
+      guidance: '',
+      last_reproj_error_px: null,
+      last_quality_label: null,
+      error: null,
+    },
+    extrinsics: {
+      x_m: 0,
+      y_m: 0,
+      z_m: 0.5,
+      roll_rad: 0,
+      pitch_rad: 0,
+      yaw_rad: 0,
+      roll_deg: 0,
+      pitch_deg: 0,
+      yaw_deg: 0,
+    },
+    detector: {
+      backend: 'auto',
+      family: 'tag36h11',
+      quad_decimate: 1,
+      quad_sigma: 0,
+      cpu_threads: 2,
+      refine_edges: true,
+      refine_photometric_interior: false,
+      allow_contiguous_3bit: false,
+      max_hamming: 1,
+      min_decision_margin: 20,
+      min_tag_px: 10,
+      gpu_pipeline_mode: 'dense',
+      gpu_roi_mode: 'auto_tile',
+    },
+    stream: {enabled: true, max_fps: 15, scale: 0.5, quality: 72},
+    latest_result: null,
+  } as CameraState;
+
+  it('defaults missing status to unknown and enforces disabled/fault/stale precedence', () => {
+    expect(
+      normalizeCameraState({
+        ...baseCam,
+        status: undefined as unknown as CameraState['status'],
+      }).status,
+    ).toBe('unknown');
+
+    expect(
+      normalizeCameraState({...baseCam, enabled: false, status: 'ok'}).status,
+    ).toBe('disabled');
+
+    expect(
+      normalizeCameraState({
+        ...baseCam,
+        status: 'ok',
+        os_fault: 'permission_denied',
+      }).status,
+    ).toBe('fault');
+
+    expect(
+      normalizeCameraState({
+        ...baseCam,
+        status: 'ok',
+        frame_age_ms: 501,
+      }).status,
+    ).toBe('stale');
+  });
+
+  it('preserves high_ambiguity_warning on normalized latest_result', () => {
+    const normalized = normalizeCameraState({
+      ...baseCam,
+      latest_result: {
+        high_ambiguity_warning: true,
+        pose_trust: 'single_tag_low_trust',
+        calibrated_for_resolution: true,
+        frame_age_ms: 12,
+      } as unknown as CameraState['latest_result'],
+    });
+    expect(normalized.latest_result?.high_ambiguity_warning).toBe(true);
+    expect(normalized.latest_result?.pose_trust).toBe('single_tag_low_trust');
+  });
+
+  it('preserves calibration held-out CV, Schur uncertainty, and per-snapshot sample metrics', () => {
+    const sample: CalibrationSampleEntry = {
+      id: 3,
+      cell_row: 1,
+      cell_col: 2,
+      scale_bucket: 'mid',
+      skewed: true,
+      reproj_error_px: 0.28,
+    };
+    const record: CameraCalibrationEntry = {
+      width: 1280,
+      height: 720,
+      distortion_model: 'brown_conrady',
+      fx: 825.0,
+      fy: 824.5,
+      cx: 640.0,
+      cy: 360.0,
+      reproj_error_px: 0.22,
+      held_out_reproj_error_px: 0.27,
+      max_corner_uncertainty_px: 0.45,
+      fx_uncertainty_px: 1.75,
+      fy_uncertainty_px: 1.72,
+      cx_uncertainty_px: 0.89,
+      cy_uncertainty_px: 0.84,
+      quality_label: 'Good',
+      timestamp_iso: '2026-04-01T00:00:00Z',
+    };
+    const normalized = normalizeCameraState({
+      ...baseCam,
+      calibrations: {'1280x720': record},
+      calibration_session: {
+        ...baseCam.calibration_session,
+        held_out_reproj_error_px: -1,
+        max_corner_uncertainty_px: 0.45,
+        fx_uncertainty_px: 1.75,
+        fy_uncertainty_px: 1.72,
+        cx_uncertainty_px: 0.89,
+        cy_uncertainty_px: 0.84,
+        samples: [sample],
+      },
+    });
+
+    expect(normalized.calibrations['1280x720'].held_out_reproj_error_px).toBe(0.27);
+    expect(normalized.calibrations['1280x720'].max_corner_uncertainty_px).toBe(0.45);
+    expect(normalized.calibrations['1280x720'].fx_uncertainty_px).toBe(1.75);
+    expect(normalized.calibrations['1280x720'].cy_uncertainty_px).toBe(0.84);
+    expect(normalized.calibration_session.held_out_reproj_error_px).toBe(-1);
+    expect(normalized.calibration_session.samples).toEqual([sample]);
+  });
+
+  it('preserves extrinsics: null, raw_invalid_extrinsics, and extrinsics_error without substituting zeros', () => {
+    const normalized = normalizeCameraState({
+      ...baseCam,
+      extrinsics: null,
+      extrinsics_valid: false,
+      raw_invalid_extrinsics: {x_m: 99, y_m: 0.2},
+      extrinsics_error: 'extrinsics.x_m out of range',
+    });
+    expect(normalized.extrinsics).toBeNull();
+    expect(normalized.extrinsics_valid).toBe(false);
+    expect(normalized.raw_invalid_extrinsics).toEqual({x_m: 99, y_m: 0.2});
+    expect(normalized.extrinsics_error).toBe('extrinsics.x_m out of range');
+  });
+
+  it('supports layout_sha256, layout_hash, and layout_version on FieldSpec / AppSnapshot.field', () => {
+    const field: FieldSpec = {
+      name: '2026 FRC Rebuilt Welded',
+      length_m: 16.541,
+      width_m: 8.069,
+      layout_sha256: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+      layout_hash: '0123456789abcdef',
+      layout_version: '2026.1',
+      tags: [],
+    };
+    const partialSnap: Pick<AppSnapshot, 'field'> = {field};
+    expect(partialSnap.field.layout_hash).toHaveLength(16);
+    expect(partialSnap.field.layout_sha256).toHaveLength(64);
+    expect(partialSnap.field.layout_version).toBe('2026.1');
+  });
+});
+
+describe('decodeVis2Packet', () => {
+  it('round-trips valid Gray8 and JPEG packets over varied lengths', () => {
+    for (let i = 0; i < 20; i++) {
+      const width = 160 + i * 32;
+      const height = 120 + i * 16;
+      const isThumb = i % 2 === 0;
+      const isJpeg = i % 3 === 0;
+      const flags = (isThumb ? VIS2_FLAG_THUMB : 0) | (isJpeg ? VIS2_FLAG_JPEG : 0);
+      const pixels = new Uint8Array(64 + i * 13);
+      for (let k = 0; k < pixels.length; k++) pixels[k] = (i * 17 + k) & 0xff;
+
+      const meta = {
+        stable_key: `cam-${i}`,
+        camera_name: `Camera ${i}`,
+        is_thumb: isThumb,
+        is_jpeg: isJpeg,
+        source_width: 1280,
+        source_height: 720,
+        frame_age_ms: 14,
+        actual_fps: 59.8,
+        latency_ms: 1.9,
+        estimated_bitrate_kbps: 420,
+        status: 'ok',
+        os_fault: 'none',
+        identify_active: false,
+        calibrated_for_resolution: true,
+        result: {
+          sequence: 100 + i,
+          calibrated_for_resolution: true,
+          pose_trust: 'multi_tag',
+          frame_age_ms: 14,
+          tags: [],
+          objects: [],
+        },
+      };
+
+      const pkt = decodeVis2Packet(encodeVis2Packet(meta, pixels, {width, height, flags}));
+      expect(pkt).not.toBeNull();
+      expect(pkt!.width).toBe(width);
+      expect(pkt!.height).toBe(height);
+      expect(pkt!.isThumb).toBe(isThumb);
+      expect(pkt!.isJpeg).toBe(isJpeg);
+      expect(pkt!.pixels).toEqual(pixels);
+      expect(pkt!.meta.stable_key).toBe(`cam-${i}`);
+      expect(pkt!.meta.status).toBe('ok');
+      expect(pkt!.meta.os_fault).toBe('none');
+      expect(pkt!.meta.calibrated_for_resolution).toBe(true);
+    }
+  });
+
+  it('rejects truncated, invalid-magic, overflow, and non-object JSON metadata cleanly without throwing', () => {
+    expect(decodeVis2Packet(new ArrayBuffer(0))).toBeNull();
+    expect(decodeVis2Packet(new ArrayBuffer(VIS2_HEADER_BYTES - 1))).toBeNull();
+
+    // Bad magic
+    expect(
+      decodeVis2Packet(encodeVis2Packet({}, new Uint8Array(0), {magic: 0x31534956})),
+    ).toBeNull();
+
+    // Truncated payload / overflow lengths
+    const valid = encodeVis2Packet({stable_key: 'a'}, new Uint8Array(10));
+    expect(decodeVis2Packet(valid.slice(0, valid.byteLength - 1))).toBeNull();
+
+    const overflowBuf = new ArrayBuffer(VIS2_HEADER_BYTES + 4);
+    const dv = new DataView(overflowBuf);
+    dv.setUint32(0, VIS2_MAGIC, true);
+    dv.setUint32(16, 0xffffffff, true);
+    dv.setUint32(20, 10, true);
+    expect(decodeVis2Packet(overflowBuf)).toBeNull();
+
+    // Malformed JSON and non-object JSON (null, array, number, string, boolean)
+    for (const badMeta of ['{not json', 'null', '[]', '123', '"hello"', 'true']) {
+      expect(decodeVis2Packet(encodeVis2Packet(badMeta, new Uint8Array(0)))).toBeNull();
+    }
+  });
+
+  it('never defaults missing critical fields (calibrated_for_resolution, status, os_fault, frame_age_ms) to healthy', () => {
+    const pkt = decodeVis2Packet(
+      encodeVis2Packet({stable_key: 'cam-drift', result: null}, new Uint8Array(0)),
+    );
+    expect(pkt).not.toBeNull();
+    expect(pkt!.meta.calibrated_for_resolution).toBe(false);
+    expect(pkt!.meta.result.calibrated_for_resolution).toBe(false);
+    expect(pkt!.meta.status).toBe('unknown');
+    expect(pkt!.meta.os_fault).toBe('unknown');
+    expect(pkt!.meta.frame_age_ms).toBeGreaterThan(500);
+    expect(pkt!.meta.result.pose.valid).toBe(false);
+  });
+
+  it('filters out null and non-object elements from result.tags and result.objects', () => {
+    const pkt = decodeVis2Packet(
+      encodeVis2Packet(
+        {
+          stable_key: 'cam-0',
+          status: 'ok',
+          os_fault: 'none',
+          calibrated_for_resolution: true,
+          frame_age_ms: 10,
+          result: {
+            calibrated_for_resolution: true,
+            frame_age_ms: 10,
+            unknown_tag_ids: [null, 'bad', 4],
+            tags: [
+              null,
+              'bad',
+              123,
+              [],
+              {
+                tag_id: 4,
+                valid: true,
+                corners_px: [10, 10, 20, 10, 20, 20, 10, 20],
+                center_px: [15, 15],
+                range_m: 1.5,
+                ambiguity: 0.05,
+              },
+            ],
+            objects: [
+              null,
+              'bad',
+              {label: 'missing-bbox'},
+              {label: 'Fuel', confidence: 0.9, bbox_px: [1, 2, 3, 4]},
+            ],
+          },
+        },
+        new Uint8Array(0),
+      ),
+    );
+    expect(pkt).not.toBeNull();
+    expect(pkt!.meta.result.tags).toHaveLength(1);
+    expect(pkt!.meta.result.tags[0].tag_id).toBe(4);
+    expect(pkt!.meta.result.objects).toHaveLength(1);
+    expect(pkt!.meta.result.objects[0].label).toBe('Fuel');
+    expect(pkt!.meta.result.unknown_tag_ids).toEqual([4]);
+
+    const onlyNulls = decodeVis2Packet(
+      encodeVis2Packet(
+        {
+          stable_key: 'cam-0',
+          result: {tags: [null], objects: [null]},
+        },
+        new Uint8Array(0),
+      ),
+    );
+    expect(onlyNulls).not.toBeNull();
+    expect(onlyNulls!.meta.result.tags).toEqual([]);
+    expect(onlyNulls!.meta.result.objects).toEqual([]);
+  });
+});

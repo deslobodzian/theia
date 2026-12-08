@@ -1,5 +1,6 @@
 # Standalone build/test config for the talos_vision adapter sub-module.
 # When consumed by a robot repo (e.g. 2026-robot), that root repo's .bazelrc
 # imports talos/talos.bazelrc directly.
-import %workspace%/../../../talOS/talos.bazelrc
+try-import %workspace%/../../../talOS/talos.bazelrc
+try-import %workspace%/../../../talos/talos.bazelrc
 build --experimental_cc_implementation_deps

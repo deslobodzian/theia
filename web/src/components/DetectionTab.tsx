@@ -1,5 +1,6 @@
-import {useId, useState} from 'react';
-import type {CameraConfigPatch, CameraState} from '../types';
+import {useEffect, useId, useRef, useState} from 'react';
+import {clampMaxHamming, MAX_HAMMING_BITS, type CameraConfigPatch, type CameraState} from '../types';
+import {IconAlertTriangle} from './Icons';
 
 interface DetectionTabProps {
   camera: CameraState;
@@ -57,6 +58,24 @@ export function DetectionTab({
 
   const [busy, setBusy] = useState(false);
   const det = camera.detector;
+  const [decimateDraft, setDecimateDraft] = useState(det.quad_decimate);
+  const [marginDraft, setMarginDraft] = useState(det.min_decision_margin);
+  const [hammingDraft, setHammingDraft] = useState(clampMaxHamming(det.max_hamming));
+  const draggingRef = useRef<'decimate' | 'margin' | 'hamming' | null>(null);
+
+  useEffect(() => {
+    if (draggingRef.current !== 'decimate') setDecimateDraft(det.quad_decimate);
+  }, [camera.stable_key, det.quad_decimate]);
+
+  useEffect(() => {
+    if (draggingRef.current !== 'margin') setMarginDraft(det.min_decision_margin);
+  }, [camera.stable_key, det.min_decision_margin]);
+
+  useEffect(() => {
+    if (draggingRef.current !== 'hamming') {
+      setHammingDraft(clampMaxHamming(det.max_hamming));
+    }
+  }, [camera.stable_key, det.max_hamming]);
 
   async function patchDet(partial: Partial<CameraState['detector']>) {
     setBusy(true);
@@ -67,8 +86,29 @@ export function DetectionTab({
     }
   }
 
+  const latestRes = camera.latest_result;
+  const hasHighAmbWarn = Boolean(
+    latestRes?.high_ambiguity_warning || latestRes?.pose_trust === 'high_ambiguity',
+  );
+
   return (
     <div className="tabpanel-inner">
+      {hasHighAmbWarn && latestRes && (
+        <div className="alert-banner alert-banner-warn" role="status">
+          <span className="alert-icon">
+            <IconAlertTriangle size={18} />
+          </span>
+          <div className="alert-body">
+            <span className="alert-title">
+              High Ambiguity Warning (ratio {latestRes.pose.ambiguity_ratio.toFixed(2)})
+            </span>
+            <p className="alert-detail">
+              Current detections show elevated IPPE ambiguity. Lowering quad decimation or enabling Subpixel Edge / Photometric Interior refinement can improve corner stability.
+            </p>
+          </div>
+        </div>
+      )}
+
       <fieldset className="fieldset-box">
         <legend>AprilTag Detector Engine</legend>
 
@@ -124,22 +164,44 @@ export function DetectionTab({
           <div className="field-label">
             <label htmlFor={decimateId}>Quad Decimation</label>
             <output htmlFor={decimateId} className="mono">
-              {det.quad_decimate.toFixed(1)}x
+              {decimateDraft.toFixed(1)}x
             </output>
           </div>
           <span className="field-hint">
-            1.0x detects farthest tags; 2.0x runs faster by shrinking the initial quad search image.
+            1.0x detects farthest tags; higher values run faster by shrinking the initial quad search image (1.0–8.0x).
           </span>
           <input
             id={decimateId}
             type="range"
             className="field-range"
             min={1}
-            max={4}
+            max={8}
             step={0.5}
-            value={det.quad_decimate}
-            disabled={disabled || busy}
-            onChange={(e) => void patchDet({quad_decimate: Number(e.target.value)})}
+            value={decimateDraft}
+            disabled={disabled}
+            onPointerDown={() => {
+              draggingRef.current = 'decimate';
+            }}
+            onChange={(e) => setDecimateDraft(Number(e.target.value))}
+            onPointerUp={() => {
+              draggingRef.current = null;
+              if (decimateDraft !== det.quad_decimate) {
+                void patchDet({quad_decimate: decimateDraft});
+              }
+            }}
+            onKeyUp={() => {
+              if (decimateDraft !== det.quad_decimate) {
+                void patchDet({quad_decimate: decimateDraft});
+              }
+            }}
+            onBlur={() => {
+              if (draggingRef.current === 'decimate') {
+                draggingRef.current = null;
+                if (decimateDraft !== det.quad_decimate) {
+                  void patchDet({quad_decimate: decimateDraft});
+                }
+              }
+            }}
           />
         </div>
 
@@ -147,24 +209,44 @@ export function DetectionTab({
           <div className="field-label">
             <label htmlFor={marginId}>Min Decision Margin</label>
             <output htmlFor={marginId} className="mono">
-              {det.min_decision_margin.toFixed(0)}
+              {marginDraft.toFixed(0)}
             </output>
           </div>
           <span className="field-hint">
-            Rejects low-contrast false positives (typical FRC sweet spot: 20–35).
+            Rejects low-contrast false positives (0–200; typical FRC sweet spot: 20–35).
           </span>
           <input
             id={marginId}
             type="range"
             className="field-range"
             min={0}
-            max={100}
+            max={200}
             step={1}
-            value={det.min_decision_margin}
-            disabled={disabled || busy}
-            onChange={(e) =>
-              void patchDet({min_decision_margin: Number(e.target.value)})
-            }
+            value={marginDraft}
+            disabled={disabled}
+            onPointerDown={() => {
+              draggingRef.current = 'margin';
+            }}
+            onChange={(e) => setMarginDraft(Number(e.target.value))}
+            onPointerUp={() => {
+              draggingRef.current = null;
+              if (marginDraft !== det.min_decision_margin) {
+                void patchDet({min_decision_margin: marginDraft});
+              }
+            }}
+            onKeyUp={() => {
+              if (marginDraft !== det.min_decision_margin) {
+                void patchDet({min_decision_margin: marginDraft});
+              }
+            }}
+            onBlur={() => {
+              if (draggingRef.current === 'margin') {
+                draggingRef.current = null;
+                if (marginDraft !== det.min_decision_margin) {
+                  void patchDet({min_decision_margin: marginDraft});
+                }
+              }
+            }}
           />
         </div>
 
@@ -172,22 +254,44 @@ export function DetectionTab({
           <div className="field-label">
             <label htmlFor={hammingId}>Max Hamming Error Bits</label>
             <output htmlFor={hammingId} className="mono">
-              {det.max_hamming} bits
+              {hammingDraft} bits
             </output>
           </div>
           <span className="field-hint">
-            Keep at 0 or 1 to prevent misreading blurry banners as fake AprilTag IDs.
+            Keep at 0 or 1 to prevent misreading blurry banners as fake AprilTag IDs (0–3 bits).
           </span>
           <input
             id={hammingId}
             type="range"
             className="field-range"
             min={0}
-            max={3}
+            max={MAX_HAMMING_BITS}
             step={1}
-            value={det.max_hamming}
-            disabled={disabled || busy}
-            onChange={(e) => void patchDet({max_hamming: Number(e.target.value)})}
+            value={hammingDraft}
+            disabled={disabled}
+            onPointerDown={() => {
+              draggingRef.current = 'hamming';
+            }}
+            onChange={(e) => setHammingDraft(Number(e.target.value))}
+            onPointerUp={() => {
+              draggingRef.current = null;
+              if (hammingDraft !== det.max_hamming) {
+                void patchDet({max_hamming: hammingDraft});
+              }
+            }}
+            onKeyUp={() => {
+              if (hammingDraft !== det.max_hamming) {
+                void patchDet({max_hamming: hammingDraft});
+              }
+            }}
+            onBlur={() => {
+              if (draggingRef.current === 'hamming') {
+                draggingRef.current = null;
+                if (hammingDraft !== det.max_hamming) {
+                  void patchDet({max_hamming: hammingDraft});
+                }
+              }
+            }}
           />
         </div>
       </fieldset>

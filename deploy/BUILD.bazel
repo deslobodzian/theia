@@ -1,0 +1,79 @@
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
+
+# Standalone Python 3.9+ tests for deploy/vision_agent.py and deploy/vision_cli.py.
+# Uses sh_test with system python3 so the root vision module stays free of
+# non-dev rules_python dependencies.
+
+cc_library(
+    name = "wpilib_2027_consumer_hdr",
+    hdrs = ["wpilib_2027/VisionNt4Consumer.hpp"],
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "wpilib_2027_shim_hdr",
+    testonly = True,
+    hdrs = ["wpilib_2027/wpilib_2027_shim.hpp"],
+)
+
+cc_binary(
+    name = "vision_nt4_consumer_eval",
+    testonly = True,
+    srcs = ["wpilib_2027/vision_nt4_consumer_eval_main.cc"],
+    copts = ["-std=c++23"],
+    visibility = ["//adapters/networktables/interop:__pkg__"],
+    deps = [
+        ":wpilib_2027_consumer_hdr",
+        ":wpilib_2027_shim_hdr",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_test(
+    name = "vision_nt4_consumer_test",
+    size = "small",
+    srcs = ["wpilib_2027/vision_nt4_consumer_test.cc"],
+    copts = ["-std=c++23"],
+    deps = [
+        ":wpilib_2027_consumer_hdr",
+        ":wpilib_2027_shim_hdr",
+        "//adapters/networktables:nt4_wire",
+        "@googletest//:gtest_main",
+    ],
+)
+
+sh_test(
+    name = "vision_agent_test",
+    size = "small",
+    srcs = ["vision_agent_test.py"],
+    data = ["vision_agent.py"],
+)
+
+sh_test(
+    name = "vision_cli_test",
+    size = "small",
+    srcs = ["vision_cli_test.py"],
+    data = [
+        "vision_agent.py",
+        "vision_cli.py",
+    ],
+)
+
+sh_test(
+    name = "downstream_module_guard_test",
+    size = "small",
+    srcs = ["downstream_module_guard_test.py"],
+    data = [
+        "BUILD.bazel",
+        "//:BUILD.bazel",
+        "//:MODULE.bazel",
+        "//adapters:BUILD.bazel",
+        "//adapters/networktables:BUILD.bazel",
+        "//core:BUILD.bazel",
+        "//core/capture:BUILD.bazel",
+        "//server:BUILD.bazel",
+        "//third_party:BUILD.bazel",
+    ],
+)

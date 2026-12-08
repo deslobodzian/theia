@@ -2,21 +2,35 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <future>
 #include <gtest/gtest.h>
+#include <limits>
 #include <mutex>
 #include <random>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
+extern "C" {
+#include "common/image_u8.h"
+#include "common/pjpeg.h"
+}
+
 #include "core/calibration_session.hpp"
+#include "core/camera_runner.hpp"
 #include "core/capture/camera_factory.hpp"
 #include "core/detector.hpp"
 #include "core/field_layout.hpp"
 #include "core/frame.hpp"
 #include "core/gyro_history.hpp"
 #include "core/persistence.hpp"
+#include "core/pipeline_stage.hpp"
 #include "core/recording.hpp"
+#include "core/recording_source.hpp"
+#include "core/sha256.hpp"
 #include "core/system_health.hpp"
 #if defined(__APPLE__)
 #include "core/capture/uvc_macos.hpp"
@@ -26,6 +40,15 @@ namespace vision {
 namespace {
 
 constexpr double kPi = 3.14159265358979323846;
+
+std::filesystem::path UniqueTestTempDir(const std::string& name) {
+  if (const char* bazel_tmp = std::getenv("TEST_TMPDIR");
+      bazel_tmp && bazel_tmp[0] != '\0') {
+    return std::filesystem::path(bazel_tmp) / name;
+  }
+  return std::filesystem::temp_directory_path() /
+         (name + "_" + std::to_string(static_cast<long>(::getpid())));
+}
 
 gpu_apriltags::Mat3 EulerXYZ(double rx, double ry, double rz) {
   const double cx = std::cos(rx), sx = std::sin(rx);
@@ -209,8 +232,7 @@ TEST(PersistenceTest, AtomicSaveLoadRoundTripAndDirtyHash) {
 
   cfg.cameras[fl.stable_key] = fl;
 
-  const auto tmp_dir =
-      std::filesystem::temp_directory_path() / "vision_persistence_test";
+  const auto tmp_dir = UniqueTestTempDir("vision_persistence_test");
   std::filesystem::remove_all(tmp_dir);
   const auto cfg_path = tmp_dir / "config.json";
 
@@ -241,7 +263,9 @@ TEST(PersistenceTest, AtomicSaveLoadRoundTripAndDirtyHash) {
   EXPECT_DOUBLE_EQ(lcam.controls.exposure_ms, 3.5);
   EXPECT_DOUBLE_EQ(lcam.stream.scale, 0.5);
   EXPECT_FALSE(lcam.stream.enabled);
-  EXPECT_NEAR(lcam.extrinsics.x_m, 0.26, 1e-9);
+  ASSERT_TRUE(lcam.HasValidExtrinsics());
+  ASSERT_TRUE(lcam.extrinsics.has_value());
+  EXPECT_NEAR(lcam.extrinsics->x_m, 0.26, 1e-9);
 
   const auto* c720 = lcam.FindCalibration(1280, 720);
   ASSERT_NE(c720, nullptr);
@@ -313,6 +337,104 @@ TEST(PersistenceTest, ValidationRejectsBadSchemasAndIndexCameras) {
   EXPECT_EQ(QualityLabelFromReprojError(0.799), "Fair");
   EXPECT_EQ(QualityLabelFromReprojError(0.80), "Poor");
   EXPECT_EQ(QualityLabelFromReprojError(2.50), "Poor");
+}
+
+TEST(PersistenceTest, ExtrinsicsDegKeysAndLatencyOffsetClamping) {
+  CameraExtrinsics ext;
+  std::string err;
+  ASSERT_TRUE(CameraExtrinsicsFromJson(
+      nlohmann::json::parse(
+          R"({"x_m":0.25,"y_m":-0.10,"z_m":0.55,"roll_deg":180.0,"pitch_deg":-10.0,"yaw_deg":90.0})"),
+      &ext, &err))
+      << err;
+  EXPECT_NEAR(ext.roll_rad, kPi, 1e-9);
+  EXPECT_NEAR(ext.pitch_rad, -10.0 * kPi / 180.0, 1e-9);
+  EXPECT_NEAR(ext.yaw_rad, 0.5 * kPi, 1e-9);
+
+  // Angles outside [-pi, pi] normalize cleanly into [-pi, pi] and stay valid.
+  {
+    CameraExtrinsics norm_rad;
+    ASSERT_TRUE(CameraExtrinsicsFromJson(
+        nlohmann::json::parse(
+            R"({"x_m":0.1,"y_m":0.2,"z_m":0.3,"roll_rad":0.0,"pitch_rad":-3.5,"yaw_rad":3.5})"),
+        &norm_rad, &err))
+        << err;
+    EXPECT_GE(norm_rad.pitch_rad, -kPi);
+    EXPECT_LE(norm_rad.pitch_rad, kPi);
+    EXPECT_NEAR(norm_rad.pitch_rad, -3.5 + 2.0 * kPi, 1e-9);
+    EXPECT_GE(norm_rad.yaw_rad, -kPi);
+    EXPECT_LE(norm_rad.yaw_rad, kPi);
+    EXPECT_NEAR(norm_rad.yaw_rad, 3.5 - 2.0 * kPi, 1e-9);
+
+    CameraExtrinsics norm_deg;
+    ASSERT_TRUE(CameraExtrinsicsFromJson(
+        nlohmann::json::parse(
+            R"({"roll_deg":400.0,"pitch_deg":-400.0,"yaw_deg":400.0})"),
+        &norm_deg, &err))
+        << err;
+    EXPECT_NEAR(norm_deg.roll_rad, 40.0 * kPi / 180.0, 1e-9);
+    EXPECT_NEAR(norm_deg.pitch_rad, -40.0 * kPi / 180.0, 1e-9);
+    EXPECT_NEAR(norm_deg.yaw_rad, 40.0 * kPi / 180.0, 1e-9);
+  }
+
+  // Reject only out-of-range translations (|x/y/z| > 20 m) and non-finite values.
+  EXPECT_FALSE(CameraExtrinsicsFromJson(
+      nlohmann::json::parse(R"({"x_m": 25.0})"), &ext, &err));
+  EXPECT_FALSE(CameraExtrinsicsFromJson(
+      nlohmann::json::parse(R"({"z_m": 99.0})"), &ext, &err));
+  nlohmann::json nan_ext = {
+      {"x_m", std::numeric_limits<double>::quiet_NaN()},
+      {"y_m", 0.0},
+      {"z_m", 0.5},
+  };
+  EXPECT_FALSE(CameraExtrinsicsFromJson(nan_ext, &ext, &err));
+  nlohmann::json inf_yaw = {
+      {"yaw_rad", std::numeric_limits<double>::infinity()},
+  };
+  EXPECT_FALSE(CameraExtrinsicsFromJson(inf_yaw, &ext, &err));
+
+  // ParseOrMergeCameraExtrinsicsJson with absent base requires all 6 fields,
+  // rejecting 5-of-6 subsets and out-of-range/non-finite inputs without
+  // substituting zeros.
+  for (const char* missing_key :
+       {"x_m", "y_m", "z_m", "roll_deg", "pitch_deg", "yaw_deg"}) {
+    nlohmann::json partial = {
+        {"x_m", 0.25},     {"y_m", 0.1},      {"z_m", 0.45},
+        {"roll_deg", 0.0}, {"pitch_deg", -5.0}, {"yaw_deg", 10.0},
+    };
+    partial.erase(missing_key);
+    err.clear();
+    EXPECT_FALSE(
+        ParseOrMergeCameraExtrinsicsJson(partial, std::nullopt, &err)
+            .has_value())
+        << missing_key;
+    EXPECT_FALSE(err.empty()) << missing_key;
+  }
+  {
+    const auto full = ParseOrMergeCameraExtrinsicsJson(
+        nlohmann::json::parse(
+            R"({"x_m":0.25,"y_m":0.1,"z_m":0.45,"roll_rad":0.0,"pitch_deg":-5.0,"yaw_rad":0.5})"),
+        std::nullopt, &err);
+    ASSERT_TRUE(full.has_value()) << err;
+    const auto merged = ParseOrMergeCameraExtrinsicsJson(
+        nlohmann::json::parse(R"({"yaw_deg":15.0})"), full, &err);
+    ASSERT_TRUE(merged.has_value()) << err;
+    EXPECT_DOUBLE_EQ(merged->x_m, 0.25);
+    EXPECT_NEAR(merged->yaw_rad, 15.0 * kPi / 180.0, 1e-9);
+  }
+
+  // Clamp latency_offset_ms to [-500.0, 500.0]
+  CameraConfigEntry entry;
+  ASSERT_TRUE(CameraConfigEntryFromJson(
+      nlohmann::json::parse(R"({"name":"cam","latency_offset_ms":900.0})"),
+      &entry, &err))
+      << err;
+  EXPECT_DOUBLE_EQ(entry.latency_offset_ms, 500.0);
+  ASSERT_TRUE(CameraConfigEntryFromJson(
+      nlohmann::json::parse(R"({"name":"cam","latency_offset_ms":-800.0})"),
+      &entry, &err))
+      << err;
+  EXPECT_DOUBLE_EQ(entry.latency_offset_ms, -500.0);
 }
 
 // ============================================================================
@@ -396,9 +518,20 @@ TEST(CalibrationSessionTest, GuidedCoverageAndBrownConradySolve) {
 
   const auto solved = session.Solve(&cam_entry);
   ASSERT_TRUE(solved.success) << solved.error;
+  EXPECT_TRUE(solved.applied_to_config);
+  EXPECT_TRUE(solved.apply_rejected_reason.empty());
   EXPECT_LT(solved.record.reproj_error_px, 0.35);
-  EXPECT_EQ(solved.record.quality_label, "Good");
+  EXPECT_EQ(solved.record.quality_label, "Good")
+      << "reproj=" << solved.record.reproj_error_px
+      << " held_out=" << solved.record.held_out_reproj_error_px
+      << " fx_unc=" << solved.record.fx_uncertainty_px
+      << " fy_unc=" << solved.record.fy_uncertainty_px
+      << " max_corner_unc=" << solved.record.max_corner_uncertainty_px;
   EXPECT_FALSE(solved.record.timestamp_iso.empty());
+
+  const auto solved_status = session.StatusJson();
+  EXPECT_EQ(solved_status["applied_to_config"], true);
+  EXPECT_EQ(solved_status["apply_rejected_reason"], "");
 
   const auto& est = solved.record.camera_model;
   EXPECT_NEAR(est.fx, true_cam.fx, 6.0);
@@ -461,14 +594,35 @@ TEST(CalibrationSessionTest, FisheyeAndRenderedAprilTagEndToEnd) {
   for (int i = 0; i < 12; ++i) {
     gpu_apriltags::SE3 T;
     T.R = EulerXYZ(((i % 3) - 1) * 0.35, (((i / 3) % 3) - 1) * 0.35, 0.1 * i);
-    T.t = {((i % 3) - 1) * 0.3, (((i / 3) % 3) - 1) * 0.18, 1.1 + 0.15 * (i % 3)};
+    const double tz = (i % 3 == 0) ? 0.72 : (i % 3 == 1 ? 1.15 : 1.95);
+    T.t = {((i % 3) - 1) * 0.28 * tz, (((i / 3) % 3) - 1) * 0.16 * tz, tz};
     const auto s = ProjectBoardSample(board, pinhole, T, 2.2, rng);
     ASSERT_TRUE(noisy_sess.AddFrameSample(s).accepted);
   }
-  const auto noisy_res = noisy_sess.Solve();
+  ASSERT_TRUE(noisy_sess.ready_to_solve());
+  CameraConfigEntry noisy_target;
+  noisy_target.stable_key = "usb-noisy";
+  CalibrationRecord existing_good;
+  existing_good.camera_model = pinhole;
+  existing_good.camera_model.fx = 777.0;
+  existing_good.reproj_error_px = 0.21;
+  existing_good.quality_label = "Good";
+  noisy_target.calibrations["1280x720"] = existing_good;
+
+  const auto noisy_res = noisy_sess.Solve(&noisy_target);
   ASSERT_TRUE(noisy_res.success);
   EXPECT_GE(noisy_res.record.reproj_error_px, 0.80);
   EXPECT_EQ(noisy_res.record.quality_label, "Poor");
+  EXPECT_FALSE(noisy_res.applied_to_config);
+  EXPECT_FALSE(noisy_res.apply_rejected_reason.empty());
+  const auto* preserved = noisy_target.FindCalibration(1280, 720);
+  ASSERT_NE(preserved, nullptr);
+  EXPECT_DOUBLE_EQ(preserved->camera_model.fx, 777.0);
+  EXPECT_EQ(preserved->quality_label, "Good");
+  const auto noisy_status = noisy_sess.StatusJson();
+  EXPECT_EQ(noisy_status["applied_to_config"], false);
+  EXPECT_FALSE(noisy_status["apply_rejected_reason"].get<std::string>().empty());
+  EXPECT_EQ(noisy_status["last_result"]["applied_to_config"], false);
 
   // 3. End-to-end rendered AprilTag image -> uncalibrated VisionPipeline ->
   //    AddTagDetectionsSample -> Solve!
@@ -516,18 +670,18 @@ TEST(CalibrationSessionTest, FisheyeAndRenderedAprilTagEndToEnd) {
   const auto T_cam_robot = zero_ext.ToRobotFromCamera().inverse();
 
   const std::vector<std::array<double, 6>> cam_views = {
-      { 0.00,  0.00, 1.35,   0.0,   0.0,  0.0},
-      {-0.35, -0.18, 1.35,  18.0,  22.0,  4.0},
-      { 0.35, -0.18, 1.35,  18.0, -22.0, -4.0},
-      {-0.35,  0.18, 1.35, -18.0,  22.0, -4.0},
-      { 0.35,  0.18, 1.35, -18.0, -22.0,  4.0},
-      { 0.00, -0.22, 1.50,  24.0,   0.0,  5.0},
-      { 0.00,  0.22, 1.50, -24.0,   0.0, -5.0},
-      {-0.42,  0.00, 1.55,   0.0,  26.0,  3.0},
-      { 0.42,  0.00, 1.55,   0.0, -26.0, -3.0},
-      { 0.00,  0.00, 1.95,  16.0, -18.0,  8.0},
-      {-0.22, -0.12, 1.10, -16.0,  20.0, -6.0},
-      { 0.22,  0.12, 1.10,  16.0, -20.0,  6.0},
+      { 0.00,  0.00, 0.80,   0.0,   0.0,  0.0},  // center, near, flat
+      {-0.62, -0.36, 1.45,  18.0,  22.0,  4.0},  // top-left, mid, skewed
+      { 0.62, -0.36, 1.45,  18.0, -22.0, -4.0},  // top-right, mid, skewed
+      {-0.62,  0.36, 1.45, -18.0,  22.0, -4.0},  // bottom-left, mid, skewed
+      { 0.62,  0.36, 1.45, -18.0, -22.0,  4.0},  // bottom-right, mid, skewed
+      { 0.00, -0.36, 1.45,  24.0,   0.0,  5.0},  // top-center, mid, skewed
+      { 0.00,  0.36, 1.45, -24.0,   0.0, -5.0},  // bottom-center, mid, skewed
+      {-0.65,  0.00, 1.45,   0.0,  26.0,  3.0},  // mid-left, mid, skewed
+      { 0.65,  0.00, 1.45,   0.0, -26.0, -3.0},  // mid-right, mid, skewed
+      { 0.00,  0.00, 2.40,  16.0, -18.0,  8.0},  // center, far, skewed
+      {-0.20,  0.00, 0.80, -16.0,  20.0, -6.0},  // near, skewed
+      { 0.20,  0.00, 0.80,  16.0, -20.0,  6.0},  // near, skewed
   };
 
   std::vector<uint8_t> gray;
@@ -719,14 +873,28 @@ TEST(FaultInjectionTest, CoversOsFaultsExposureHalfFpsUnknownAndSteepAngle) {
 
   {
     const Frame f = wait_next_frame();
+    const int64_t t_before_ns = steady_now_ns();
     const auto res = pipe.ProcessFrame(f);
+    const int64_t t_after_ns = steady_now_ns();
     ASSERT_TRUE(res.success);
     ASSERT_TRUE(res.pose.valid);
     EXPECT_EQ(res.pose_trust, "multi_tag");
     EXPECT_FALSE(res.is_single_tag);
     EXPECT_TRUE(res.unknown_tag_ids.empty());
+    EXPECT_EQ(res.capture_time_ns, f.capture_time_ns());
     EXPECT_GE(res.frame_age_ms, 0.0);
-    EXPECT_LT(res.frame_age_ms, 500.0);
+    // frame_age_ms = (t_end - effective_capture_ns) * 1e-6, where
+    // t_before_ns <= t_start <= t_end <= t_after_ns. Including
+    // res.process_time_us * 1e-3 in the lower bound guarantees age includes
+    // processing time (catches taking age at t_start), while the bracket
+    // verifies clock domain and units independently of host speed.
+    const double min_age_ms =
+        static_cast<double>(t_before_ns - f.capture_time_ns()) * 1e-6 +
+        res.process_time_us * 1e-3 - 1e-6;
+    const double max_age_ms =
+        static_cast<double>(t_after_ns - f.capture_time_ns()) * 1e-6 + 1e-6;
+    EXPECT_GE(res.frame_age_ms, min_age_ms);
+    EXPECT_LE(res.frame_age_ms, max_age_ms);
   }
 
   // 4. Unknown tags (wrong field layout)
@@ -752,7 +920,7 @@ TEST(FaultInjectionTest, CoversOsFaultsExposureHalfFpsUnknownAndSteepAngle) {
     src.SetFaultInjection(f);
     (void)wait_next_frame();
     const Frame fr = wait_next_frame();
-    for (const std::string& backend : {"cpu", "auto"}) {
+    for (const std::string backend : {"cpu", "auto"}) {
       PipelineConfig s_cfg = pcfg;
       s_cfg.detector.backend = backend;
       VisionPipeline s_pipe(s_cfg);
@@ -764,6 +932,8 @@ TEST(FaultInjectionTest, CoversOsFaultsExposureHalfFpsUnknownAndSteepAngle) {
           << " ambiguity=" << res.tags[0].ambiguity
           << " pose_amb=" << res.pose.ambiguity_ratio
           << " reject=" << res.tags[0].reject_reason;
+      EXPECT_FALSE(res.pose.valid) << backend;
+      EXPECT_TRUE(res.is_single_tag) << backend;
     }
   }
 
@@ -907,6 +1077,37 @@ TEST(GyroHistoryTest, AngleWrapInterpolationExtrapolationAndStaleRejection) {
   ASSERT_TRUE(prior.has_value());
   EXPECT_EQ(prior->mode, gpu_apriltags::ImuPriorMode::PlanarFloorHeadingPrior);
   EXPECT_GT(std::abs(prior->yaw_rad), 3.12);
+
+  // Sigma scaling behavior: stationary robot at 80 ms gyro delay stays tight
+  // near ~0.02 rad, whereas fast rotation scales heading uncertainty
+  // proportionally with angular velocity and extrapolation delay.
+  GyroHistory stationary_hist(32);
+  stationary_hist.AddSample(1'000'000'000LL, 0.5, 0.0);
+  const auto stationary_80ms =
+      stationary_hist.Interpolate(1'080'000'000LL, 200'000'000LL, 0.02);
+  ASSERT_TRUE(stationary_80ms.has_value());
+  EXPECT_GE(stationary_80ms->sigma_yaw_rad, 0.02);
+  EXPECT_LT(stationary_80ms->sigma_yaw_rad, 0.025);
+
+  GyroHistory fast_hist(32);
+  fast_hist.AddSample(1'000'000'000LL, 0.5, 4.0);
+  const auto fresh_prior = fast_hist.Interpolate(1'010'000'000LL, 200'000'000LL, 0.02);
+  const auto fast_80ms = fast_hist.Interpolate(1'080'000'000LL, 200'000'000LL, 0.02);
+  const auto aged_prior = fast_hist.Interpolate(1'120'000'000LL, 200'000'000LL, 0.02);
+  ASSERT_TRUE(fresh_prior.has_value());
+  ASSERT_TRUE(fast_80ms.has_value());
+  ASSERT_TRUE(aged_prior.has_value());
+  EXPECT_GT(fast_80ms->sigma_yaw_rad, 0.25);
+  EXPECT_GT(fast_80ms->sigma_yaw_rad, fresh_prior->sigma_yaw_rad);
+  EXPECT_GT(aged_prior->sigma_yaw_rad, fast_80ms->sigma_yaw_rad);
+
+  GyroHistory faster_hist(32);
+  faster_hist.AddSample(1'000'000'000LL, 0.5, 8.0);
+  const auto faster_80ms =
+      faster_hist.Interpolate(1'080'000'000LL, 200'000'000LL, 0.02);
+  ASSERT_TRUE(faster_80ms.has_value());
+  EXPECT_GT(faster_80ms->sigma_yaw_rad, 1.8 * fast_80ms->sigma_yaw_rad);
+  EXPECT_FALSE(fast_hist.Interpolate(1'250'000'000LL, 200'000'000LL, 0.02).has_value());
 }
 
 TEST(PoseGatesTest, RejectsAirborneTiltedAndOutOfFieldPoses) {
@@ -1067,11 +1268,191 @@ TEST(CalibrationSessionTest, AprilGridK3LivePreviewAndOutlierRejection) {
   EXPECT_NEAR(solved.record.camera_model.fx, true_cam.fx, 8.0);
   EXPECT_NEAR(solved.record.camera_model.k1, true_cam.k1, 0.02);
   EXPECT_NEAR(solved.record.camera_model.k3, true_cam.k3, 0.04);
+  EXPECT_EQ(solved.per_view_reproj_error_px.size(), solved.samples_used);
+  const auto solved_status = sess.StatusJson();
+  ASSERT_TRUE(solved_status["last_result"].contains("per_view_errors_px"));
+  EXPECT_EQ(solved_status["last_result"]["per_view_errors_px"].size(),
+            solved.samples_used);
+}
+
+TEST(CalibrationSessionTest, RefusesIncompleteCoverageAndCapsSingleTagQuality) {
+  const auto cam = gpu_apriltags::CameraModel::make_pinhole(
+      800.0, 800.0, 640.0, 360.0, 1280, 720);
+  const auto board = CalibrationBoardSpec::MakeSingleTag(0.1651);
+  // MakeAprilGrid(1,1) produces a 1-tag board spec for ProjectBoardSample.
+  const auto single_grid = CalibrationBoardSpec::MakeAprilGrid(1, 1, 0.1651, 0.05, 0);
+
+  CalibrationSessionOptions opts;
+  opts.camera_key = "usb-single";
+  opts.width = 1280;
+  opts.height = 720;
+  opts.board_type = "single_tag";
+  opts.tag_size_m = 0.1651;
+  CalibrationSession sess;
+  sess.Start(opts);
+
+  std::mt19937_64 rng(555);
+  // Capture only 6 samples (below min_samples = 12) -> Solve() must refuse!
+  for (int i = 0; i < 6; ++i) {
+    gpu_apriltags::SE3 T;
+    T.R = EulerXYZ(0.3, -0.25, 0.1 * i);
+    T.t = {0.0, 0.0, 1.0};
+    ASSERT_TRUE(sess.AddFrameSample(
+                    ProjectBoardSample(single_grid, cam, T, 0.05, rng))
+                    .accepted);
+  }
+  EXPECT_FALSE(sess.ready_to_solve());
+  const auto refused = sess.Solve();
+  EXPECT_FALSE(refused.success);
+  EXPECT_TRUE(sess.IsActive());  // Stays in capturing state so user can add more
+
+  // Complete full 3x3 + scale + skew coverage with single_tag board ->
+  // Solve succeeds, but single_tag quality must NEVER be "Good" or "Fair".
+  const CalibrationBoardSpec& active_spec = board;
+  (void)active_spec;
+  struct ViewPose { double tx, ty, tz, rx, ry, rz; };
+  const std::vector<ViewPose> more_views = {
+      {-0.55, -0.30, 1.15,  22.0,  26.0,  4.0},
+      { 0.00, -0.30, 1.15,  25.0,   4.0, -4.0},
+      { 0.55, -0.30, 1.15,  20.0, -26.0,  5.0},
+      {-0.58,  0.00, 1.15,  -6.0,  28.0, -4.0},
+      { 0.58,  0.00, 1.15,   8.0, -28.0,  4.0},
+      {-0.55,  0.30, 1.15, -24.0,  24.0, -5.0},
+      { 0.00,  0.30, 1.15, -26.0,  -4.0,  4.0},
+      { 0.55,  0.30, 1.15, -22.0, -24.0,  6.0},
+      { 0.00,  0.00, 0.35,  20.0, -18.0,  8.0},
+      { 0.00,  0.00, 2.20, -18.0,  22.0, -6.0},
+  };
+  for (const auto& v : more_views) {
+    gpu_apriltags::SE3 T;
+    T.R = EulerXYZ(v.rx * kPi / 180.0, v.ry * kPi / 180.0, v.rz * kPi / 180.0);
+    T.t = {v.tx, v.ty, v.tz};
+    ASSERT_TRUE(sess.AddFrameSample(
+                    ProjectBoardSample(single_grid, cam, T, 0.05, rng))
+                    .accepted);
+  }
+  ASSERT_TRUE(sess.ready_to_solve());
+  CameraConfigEntry single_target;
+  single_target.stable_key = "usb-single";
+  CalibrationRecord prior_good;
+  prior_good.camera_model = cam;
+  prior_good.camera_model.fx = 795.0;
+  prior_good.reproj_error_px = 0.19;
+  prior_good.quality_label = "Good";
+  single_target.calibrations["1280x720"] = prior_good;
+
+  const auto single_solved = sess.Solve(&single_target);
+  ASSERT_TRUE(single_solved.success) << single_solved.error;
+  EXPECT_EQ(single_solved.record.quality_label, "Poor");
+  EXPECT_FALSE(single_solved.applied_to_config);
+  EXPECT_FALSE(single_solved.apply_rejected_reason.empty());
+  const auto* still_good = single_target.FindCalibration(1280, 720);
+  ASSERT_NE(still_good, nullptr);
+  EXPECT_DOUBLE_EQ(still_good->camera_model.fx, 795.0);
+  EXPECT_EQ(still_good->quality_label, "Good");
+  const auto single_status = sess.StatusJson();
+  EXPECT_EQ(single_status["applied_to_config"], false);
+  EXPECT_FALSE(single_status["apply_rejected_reason"].get<std::string>().empty());
+}
+
+TEST(CalibrationSessionTest, Caps1x1AprilGridAndRejectsFoldingDistortion) {
+  // 1. A 1x1 AprilGrid (board_type == "aprilgrid", cols=1, rows=1) is
+  //    equivalent to a single tag and must also be capped at "Poor".
+  {
+    const auto cam = gpu_apriltags::CameraModel::make_pinhole(
+        800.0, 800.0, 640.0, 360.0, 1280, 720);
+    CalibrationSessionOptions opts;
+    opts.camera_key = "usb-aprilgrid-1x1";
+    opts.width = 1280;
+    opts.height = 720;
+    opts.board_type = "aprilgrid";
+    opts.cols = 1;
+    opts.rows = 1;
+    opts.tag_size_m = 0.1651;
+    opts.tag_spacing_ratio = 0.3;
+    opts.first_tag_id = 0;
+
+    CalibrationSession sess;
+    sess.Start(opts);
+    const auto board = sess.board_spec();
+    ASSERT_EQ(board.tags.size(), 1u);
+
+    std::mt19937_64 rng(777);
+    struct ViewPose { double tx, ty, tz, rx, ry, rz; };
+    const std::vector<ViewPose> views = {
+        {-0.55, -0.30, 1.15,  22.0,  26.0,  4.0},
+        { 0.00, -0.30, 1.15,  25.0,   4.0, -4.0},
+        { 0.55, -0.30, 1.15,  20.0, -26.0,  5.0},
+        {-0.58,  0.00, 1.15,  -6.0,  28.0, -4.0},
+        { 0.00,  0.00, 1.15,   4.0,  -4.0,  2.0},
+        { 0.58,  0.00, 1.15,   8.0, -28.0,  4.0},
+        {-0.55,  0.30, 1.15, -24.0,  24.0, -5.0},
+        { 0.00,  0.30, 1.15, -26.0,  -4.0,  4.0},
+        { 0.55,  0.30, 1.15, -22.0, -24.0,  6.0},
+        { 0.00,  0.00, 0.35,  20.0, -18.0,  8.0},
+        { 0.00,  0.00, 1.65, -15.0,  18.0, -5.0},
+        { 0.00,  0.00, 2.20, -18.0,  22.0, -6.0},
+    };
+    for (const auto& v : views) {
+      gpu_apriltags::SE3 T;
+      T.R = EulerXYZ(v.rx * kPi / 180.0, v.ry * kPi / 180.0, v.rz * kPi / 180.0);
+      T.t = {v.tx, v.ty, v.tz};
+      ASSERT_TRUE(
+          sess.AddFrameSample(ProjectBoardSample(board, cam, T, 0.03, rng))
+              .accepted);
+    }
+    ASSERT_TRUE(sess.ready_to_solve());
+    const auto solved = sess.Solve();
+    ASSERT_TRUE(solved.success) << solved.error;
+    EXPECT_LT(solved.record.reproj_error_px, 0.5);
+    EXPECT_EQ(solved.record.quality_label, "Poor");
+  }
+
+  // 2. Folding Brown-Conrady distortion fit must be rejected by
+  //    ValidateNonFoldingCameraModel rather than returning success.
+  {
+    const auto folding_cam = gpu_apriltags::CameraModel::make_brown_conrady(
+        600.0, 600.0, 640.0, 360.0, 1280, 720, -0.35, -0.10, 0.0, 0.0);
+    CalibrationSessionOptions opts;
+    opts.camera_key = "usb-folding-distortion";
+    opts.width = 1280;
+    opts.height = 720;
+    opts.distortion_model = gpu_apriltags::DistortionModel::BrownConrady;
+    opts.board_type = "aprilgrid";
+    opts.cols = 4;
+    opts.rows = 3;
+    opts.tag_size_m = 0.08;
+    opts.tag_spacing_ratio = 0.25;
+    opts.first_tag_id = 0;
+
+    CalibrationSession sess;
+    sess.Start(opts);
+    const auto board = sess.board_spec();
+    std::mt19937_64 rng(888);
+    for (int i = 0; i < 15; ++i) {
+      const int r = (i % 3) - 1;
+      const int c = ((i / 3) % 3) - 1;
+      const double tz = (i % 3 == 0) ? 0.85 : (i % 3 == 1 ? 1.15 : 1.50);
+      gpu_apriltags::SE3 T;
+      T.R = EulerXYZ((r * 16.0 + (i % 2 ? 10.0 : -8.0)) * kPi / 180.0,
+                     (-c * 20.0 + (i % 2 ? -8.0 : 10.0)) * kPi / 180.0,
+                     ((i % 5) - 2) * 0.08);
+      T.t = {c * 0.42 * tz, r * 0.24 * tz, tz};
+      ASSERT_TRUE(
+          sess.AddFrameSample(
+                  ProjectBoardSample(board, folding_cam, T, 0.02, rng))
+              .accepted)
+          << "frame " << i;
+    }
+    ASSERT_TRUE(sess.ready_to_solve());
+    const auto solved = sess.Solve();
+    EXPECT_FALSE(solved.success);
+    EXPECT_FALSE(solved.error.empty());
+  }
 }
 
 TEST(RecordingTest, ThreadSafePruneStartupScanAndDelete) {
-  const auto tmp_dir =
-      std::filesystem::temp_directory_path() / "vision_rec_prune_test";
+  const auto tmp_dir = UniqueTestTempDir("vision_rec_prune_test");
   std::filesystem::remove_all(tmp_dir);
 
   FrameMetadata meta;
@@ -1123,6 +1504,137 @@ TEST(RecordingTest, ThreadSafePruneStartupScanAndDelete) {
   EXPECT_EQ(LoadRecordedFrames(tmp_dir).size(), entries.size() - 1);
 
   std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(RecordingTest, AsyncMaybeRecordSeparatesCamerasAndDrainsOnDestroy) {
+  const auto tmp_dir = UniqueTestTempDir("vision_rec_async_test");
+  std::filesystem::remove_all(tmp_dir);
+
+  FrameMetadata meta;
+  meta.width = 64;
+  meta.height = 64;
+  meta.stride = 64;
+  meta.format = PixelFormat::kGray8;
+  meta.capture_time_ns = 123'456'789LL;
+  std::vector<uint8_t> pixels(64 * 64, 100);
+  Frame f = Frame::Owned(meta, pixels);
+
+  FrameResult res;
+  res.width = 64;
+  res.height = 64;
+  res.success = true;
+
+  PipelineConfig cfg_left;
+  cfg_left.camera_id = 0;
+  cfg_left.camera_name = "front-left";
+  PipelineConfig cfg_right;
+  cfg_right.camera_id = 1;
+  cfg_right.camera_name = "front-right";
+
+  {
+    FrameRecorder rec({.output_dir = tmp_dir, .sample_hz = 10.0});
+    EXPECT_TRUE(rec.MaybeRecord(f, res, cfg_left));
+    EXPECT_TRUE(rec.MaybeRecord(f, res, cfg_right));
+    // Destructor must drain & join the async writer thread cleanly.
+  }
+
+  const auto entries = LoadRecordedFrames(tmp_dir);
+  ASSERT_EQ(entries.size(), 2u);
+  EXPECT_NE(entries[0].id.find("front_"), std::string::npos);
+  EXPECT_NE(entries[0].id, entries[1].id);
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(RecordingTest, RestartDoesNotOverwriteExistingStemOrDriftCounts) {
+  const auto tmp_dir =
+      UniqueTestTempDir("vision_rec_restart_collision_test");
+  std::filesystem::remove_all(tmp_dir);
+
+  FrameMetadata meta;
+  meta.width = 64;
+  meta.height = 64;
+  meta.stride = 64;
+  meta.format = PixelFormat::kGray8;
+  meta.capture_time_ns = 987'654'321LL;
+  std::vector<uint8_t> pixels(64 * 64, 110);
+  Frame f = Frame::Owned(meta, pixels);
+
+  FrameResult res;
+  res.width = 64;
+  res.height = 64;
+  res.success = true;
+
+  PipelineConfig cfg;
+  cfg.camera_id = 0;
+  cfg.camera_name = "front-left";
+
+  uint64_t bytes_after_first = 0;
+  {
+    FrameRecorder rec1({.output_dir = tmp_dir, .max_bytes = 1024 * 1024});
+    ASSERT_TRUE(rec1.WriteNow(f, res, cfg, "sampled"));
+    ASSERT_TRUE(rec1.WriteNow(f, res, cfg, "sampled"));
+    EXPECT_EQ(rec1.frames_written(), 2u);
+    bytes_after_first = rec1.bytes_written();
+  }
+
+  ASSERT_EQ(LoadRecordedFrames(tmp_dir).size(), 2u);
+
+  {
+    FrameRecorder rec2({.output_dir = tmp_dir, .max_bytes = 1024 * 1024});
+    EXPECT_EQ(rec2.frames_written(), 2u);
+    EXPECT_EQ(rec2.bytes_written(), bytes_after_first);
+    ASSERT_TRUE(rec2.WriteNow(f, res, cfg, "sampled"));
+    ASSERT_TRUE(rec2.WriteNow(f, res, cfg, "sampled"));
+    EXPECT_EQ(rec2.frames_written(), 4u);
+    EXPECT_GT(rec2.bytes_written(), bytes_after_first);
+  }
+
+  const auto entries = LoadRecordedFrames(tmp_dir);
+  EXPECT_EQ(entries.size(), 4u);
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(V4L2SourceTest, DhtLessMjpegDecodesWithPjpegMjpegFlag) {
+  // Minimal baseline 8x8 grayscale JPEG (SOI, DQT, SOF0, SOS, 1 MCU, EOI)
+  // WITHOUT any DHT (0xFFC4) segment — typical UVC MJPEG webcam payload.
+  static constexpr uint8_t kDhtLessMjpeg[] = {
+      // SOI
+      0xFF, 0xD8,
+      // DQT (67 bytes: len=67, pq=0, tq=0, 64x table=1)
+      0xFF, 0xDB, 0x00, 0x43, 0x00,
+      1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+      1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+      1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+      1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+      // SOF0 (11 bytes: 8-bit, 8x8, 1 component id=1 hv=0x11 tq=0)
+      0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01,
+      0x01, 0x11, 0x00,
+      // SOS (8 bytes: 1 component id=1 td=0 ta=0, Ss=0, Se=63, AhAl=0)
+      0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00,
+      // Entropy coded DC=0 (00) + EOB (1010) padded with 1s -> 0x2B
+      0x2B,
+      // EOI
+      0xFF, 0xD9,
+  };
+  std::vector<uint8_t> buf(std::begin(kDhtLessMjpeg), std::end(kDhtLessMjpeg));
+
+  int err_no_flag = 0;
+  pjpeg_t* pj_fail = pjpeg_create_from_buffer(
+      buf.data(), static_cast<int>(buf.size()), 0, &err_no_flag);
+  if (pj_fail) pjpeg_destroy(pj_fail);
+  EXPECT_NE(err_no_flag, 0);
+
+  int err_mjpeg = 0;
+  pjpeg_t* pj_ok = pjpeg_create_from_buffer(
+      buf.data(), static_cast<int>(buf.size()), PJPEG_MJPEG, &err_mjpeg);
+  ASSERT_EQ(err_mjpeg, 0);
+  ASSERT_NE(pj_ok, nullptr);
+  image_u8_t* img = pjpeg_to_u8_baseline(pj_ok);
+  ASSERT_NE(img, nullptr);
+  EXPECT_EQ(img->width, 8);
+  EXPECT_EQ(img->height, 8);
+  image_u8_destroy(img);
+  pjpeg_destroy(pj_ok);
 }
 
 #if defined(__linux__)
@@ -1250,6 +1762,2257 @@ TEST(UvcMacosTest, ParsesBmControlsAndFormatsAccurateCapabilityNotes) {
   EXPECT_NE(none_note.find("remain automatic"), std::string::npos) << none_note;
 }
 #endif
+
+// ============================================================================
+// 7. P1-M3 Core Fixes: max_hamming=3, Single-Tag Ambiguity Warning vs Reject,
+//    Partial Config Preservation
+// ============================================================================
+
+TEST(DetectorSettingsTest, MaxHammingAllowsThreeInPatchAndPipeline) {
+  DetectorSettings ds;
+  ds.ApplyJsonPatch(nlohmann::json{{"max_hamming", 3}});
+  EXPECT_EQ(ds.max_hamming, 3);
+  ds.ApplyJsonPatch(nlohmann::json{{"max_hamming", 99}});
+  EXPECT_EQ(ds.max_hamming, 3);
+  ds.ApplyJsonPatch(nlohmann::json{{"max_hamming", -2}});
+  EXPECT_EQ(ds.max_hamming, 0);
+
+  struct MockHammingBackend final : public DetectorBackend {
+    int injected_hamming{3};
+    std::string name() const override { return "mock-hamming"; }
+    bool is_gpu() const override { return false; }
+    BackendDetectionOutput Detect(
+        const uint8_t*, uint32_t, uint32_t, uint32_t,
+        const gpu_apriltags::CameraModel&) override {
+      BackendDetectionOutput out;
+      TagDetection td;
+      td.tag_id = 1;
+      td.hamming = injected_hamming;
+      td.decision_margin = 50.0;
+      td.corners_px = {{{590.0, 410.0},
+                        {690.0, 410.0},
+                        {690.0, 310.0},
+                        {590.0, 310.0}}};
+      td.center_px = {640.0, 360.0};
+      out.tags.push_back(std::move(td));
+      return out;
+    }
+    void UpdateSettings(const DetectorSettings&) override {}
+  };
+
+  auto layout = MakeDefaultDemoFieldLayout(0.1651);
+  PipelineConfig cfg;
+  cfg.camera_model = gpu_apriltags::CameraModel::make_pinhole(
+      800.0, 800.0, 640.0, 360.0, 1280, 720);
+  cfg.extrinsics =
+      CameraExtrinsics::FromXyzYprDeg(0.25, 0.0, 0.50, 0.0, 0.0, 0.0);
+  cfg.layout = layout;
+  cfg.calibrated = false;  // Check hamming gate directly without pose solving.
+  cfg.detector.max_hamming = 3;
+
+  VisionPipeline pipe(cfg, std::make_shared<MockHammingBackend>());
+  FrameMetadata meta;
+  meta.width = 1280;
+  meta.height = 720;
+  meta.stride = 1280;
+  Frame frame = Frame::Owned(meta, std::vector<uint8_t>(1280 * 720, 128));
+
+  const auto res_ok = pipe.ProcessFrame(frame);
+  ASSERT_TRUE(res_ok.success);
+  ASSERT_EQ(res_ok.tags.size(), 1u);
+  EXPECT_NE(res_ok.tags[0].reject_reason, "hamming");
+
+  DetectorSettings clamp2 = cfg.detector;
+  clamp2.max_hamming = 2;
+  pipe.UpdateDetectorSettings(clamp2);
+  const auto res_rej = pipe.ProcessFrame(frame);
+  ASSERT_TRUE(res_rej.success);
+  ASSERT_EQ(res_rej.tags.size(), 1u);
+  EXPECT_EQ(res_rej.tags[0].reject_reason, "hamming");
+}
+
+TEST(PipelineMetadataTest, SingleTagAmbiguityWarningVsHardRejectThreshold) {
+  FieldLayout single_layout;
+  single_layout.name = "Single Tag";
+  const auto demo = MakeDefaultDemoFieldLayout(0.1651);
+  const FieldTag* tag2 = demo.FindTag(2);
+  ASSERT_NE(tag2, nullptr);
+  single_layout.tags.push_back(*tag2);
+  single_layout.solver_layout.add_tag(2, tag2->T_field_tag_at, 0.1651);
+
+  const auto cam = gpu_apriltags::CameraModel::make_pinhole(
+      820.0, 820.0, 640.0, 360.0, 1280, 720);
+  const auto ext =
+      CameraExtrinsics::FromXyzYprDeg(0.25, 0.0, 0.50, 0.0, -5.0, 0.0);
+  const auto T_true = MakeFieldRobotPose(4.5, 4.1, 0.05, 0.0);
+  const auto T_cam_tag =
+      (T_true.compose(ext.ToRobotFromCamera())).inverse().compose(
+          tag2->T_field_tag_at);
+
+  const double h = 0.5 * tag2->tag_size_m;
+  const std::array<gpu_apriltags::Vec3, 4> obj_corners = {{
+      {-h, h, 0.0},
+      {h, h, 0.0},
+      {h, -h, 0.0},
+      {-h, -h, 0.0},
+  }};
+  std::array<std::array<double, 2>, 4> base_px{};
+  for (size_t i = 0; i < 4; ++i) {
+    const auto pr = cam.project(T_cam_tag.transform_point(obj_corners[i]));
+    ASSERT_TRUE(pr.valid);
+    base_px[i] = {pr.u, pr.v};
+  }
+
+  auto ambiguity_for_delta = [&](double delta_px,
+                                 std::array<std::array<double, 2>, 4>& out_c) {
+    out_c = base_px;
+    out_c[0][0] += delta_px;
+    out_c[2][1] -= delta_px;
+    gpu_apriltags::TagObservation obs;
+    obs.tag_id = 2;
+    obs.tag_size_m = tag2->tag_size_m;
+    obs.corners = out_c;
+    obs.set_isotropic_sigma(0.5);
+    const auto res = gpu_apriltags::solve_single_tag(obs, cam);
+    return res.valid ? res.ambiguity_ratio : -1.0;
+  };
+
+  auto find_delta_for_range = [&](double lo_amb, double hi_amb) {
+    std::array<std::array<double, 2>, 4> corners{};
+    for (double d = 0.0; d <= 12.0; d += 0.05) {
+      const double amb = ambiguity_for_delta(d, corners);
+      if (amb >= lo_amb && amb <= hi_amb) {
+        return std::make_pair(amb, corners);
+      }
+    }
+    return std::make_pair(-1.0, corners);
+  };
+
+  const auto [amb_warn, warn_corners] = find_delta_for_range(0.17, 0.23);
+  ASSERT_GT(amb_warn, 0.15) << "failed to bracket warning ambiguity";
+  ASSERT_LE(amb_warn, 0.25);
+
+  const auto [amb_rej, rej_corners] = find_delta_for_range(0.26, 0.45);
+  ASSERT_GT(amb_rej, 0.25) << "failed to bracket rejection ambiguity";
+
+  struct FixedCornerBackend final : public DetectorBackend {
+    std::array<std::array<double, 2>, 4> corners{};
+    std::string name() const override { return "fixed-corner-mock"; }
+    bool is_gpu() const override { return false; }
+    BackendDetectionOutput Detect(
+        const uint8_t*, uint32_t, uint32_t, uint32_t,
+        const gpu_apriltags::CameraModel&) override {
+      BackendDetectionOutput out;
+      TagDetection td;
+      td.tag_id = 2;
+      td.decision_margin = 50.0;
+      td.corners_px = corners;
+      td.center_px = {0.25 * (corners[0][0] + corners[1][0] + corners[2][0] +
+                              corners[3][0]),
+                      0.25 * (corners[0][1] + corners[1][1] + corners[2][1] +
+                              corners[3][1])};
+      out.tags.push_back(std::move(td));
+      return out;
+    }
+    void UpdateSettings(const DetectorSettings&) override {}
+  };
+
+  auto backend = std::make_shared<FixedCornerBackend>();
+  PipelineConfig cfg;
+  cfg.camera_model = cam;
+  cfg.extrinsics = ext;
+  cfg.layout = single_layout;
+  cfg.max_reproj_error_px = 10.0;
+  VisionPipeline pipe(cfg, backend);
+
+  FrameMetadata meta;
+  meta.width = 1280;
+  meta.height = 720;
+  meta.stride = 1280;
+  Frame frame = Frame::Owned(meta, std::vector<uint8_t>(1280 * 720, 128));
+
+  // 1. Clean low ambiguity (<= 0.15): valid, no warning.
+  backend->corners = base_px;
+  const auto res_clean = pipe.ProcessFrame(frame);
+  ASSERT_TRUE(res_clean.success);
+  EXPECT_TRUE(res_clean.pose.valid);
+  EXPECT_EQ(res_clean.pose_trust, "single_tag_low_trust");
+  EXPECT_FALSE(res_clean.high_ambiguity_warning);
+  EXPECT_EQ(res_clean.ToJson()["high_ambiguity_warning"], false);
+
+  // 2. Warning band (0.15 < ambiguity <= 0.25, ~0.20): stays valid with warning.
+  backend->corners = warn_corners;
+  const auto res_warn = pipe.ProcessFrame(frame);
+  ASSERT_TRUE(res_warn.success);
+  EXPECT_TRUE(res_warn.pose.valid);
+  EXPECT_TRUE(res_warn.is_single_tag);
+  EXPECT_EQ(res_warn.pose_trust, "single_tag_low_trust");
+  EXPECT_TRUE(res_warn.high_ambiguity_warning);
+  EXPECT_GT(res_warn.pose.ambiguity_ratio, 0.15);
+  EXPECT_LE(res_warn.pose.ambiguity_ratio, 0.25);
+  EXPECT_EQ(res_warn.ToJson()["high_ambiguity_warning"], true);
+
+  // 3. Above 0.25 (> 0.25, ~0.26+): rejected with high_ambiguity.
+  backend->corners = rej_corners;
+  const auto res_rej = pipe.ProcessFrame(frame);
+  ASSERT_TRUE(res_rej.success);
+  EXPECT_FALSE(res_rej.pose.valid);
+  EXPECT_TRUE(res_rej.is_single_tag);
+  EXPECT_EQ(res_rej.pose_trust, "high_ambiguity");
+  EXPECT_GT(res_rej.pose.ambiguity_ratio, 0.25);
+
+  // 4. Single tag WITH IMU prior at high ambiguity (> 0.25): solve_with_imu_prior
+  //    produces a valid two-mode mixture, so the final pipeline gate
+  //    (pose_trust == "high_ambiguity" -> pose.valid = false) must close it.
+  const auto loose_imu = gpu_apriltags::ImuPrior::make_planar_floor_heading(
+      0.0, 1e3, 0.5, 0.0, 0.5);
+  const auto res_imu_rej = pipe.ProcessFrame(frame, &loose_imu);
+  ASSERT_TRUE(res_imu_rej.success);
+  EXPECT_EQ(res_imu_rej.pose_trust, "high_ambiguity");
+  EXPECT_TRUE(res_imu_rej.high_ambiguity_warning);
+  EXPECT_GT(res_imu_rej.pose.ambiguity_ratio, 0.25);
+  EXPECT_FALSE(res_imu_rej.pose.valid);
+}
+
+TEST(PersistenceTest, LoadFromFileWithWarningsPreservesValidConfigOnBadExtrinsics) {
+  const auto tmp_dir = UniqueTestTempDir("vision_partial_load_test");
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+  const auto cfg_path = tmp_dir / "config.json";
+
+  // 1. Out-of-range extrinsics and stream.scale must warn & fallback/clamp
+  //    while preserving valid calibrations, NT4 settings, and other fields.
+  {
+    std::ofstream out(cfg_path);
+    out << R"({
+      "schema_version": 1,
+      "nt4": {
+        "enabled": true,
+        "team_number": 5687,
+        "server_host": "10.56.87.2",
+        "server_port": 5810
+      },
+      "cameras": {
+        "usb-macmini-port1": {
+          "stable_key": "usb-macmini-port1",
+          "name": "front-left",
+          "stream": { "enabled": true, "scale": 2.5, "quality": 85 },
+          "extrinsics": {
+            "x_m": 25.0,
+            "y_m": 0.22,
+            "z_m": 0.48,
+            "roll_deg": 400.0,
+            "pitch_deg": -10.0,
+            "yaw_deg": 0.0
+          },
+          "calibrations": {
+            "1280x720": {
+              "width": 1280, "height": 720,
+              "fx": 780.5, "fy": 781.2, "cx": 642.1, "cy": 358.4,
+              "reproj_error_px": 0.24,
+              "quality_label": "Good"
+            }
+          }
+        }
+      }
+    })";
+  }
+
+  VisionConfig loaded;
+  std::vector<std::string> warnings;
+  std::string err;
+  ASSERT_TRUE(LoadFromFileWithWarnings(cfg_path, &loaded, &warnings, &err))
+      << err;
+  EXPECT_GE(warnings.size(), 2u);
+  EXPECT_EQ(loaded.nt4.team_number, 5687);
+  EXPECT_EQ(loaded.nt4.server_host, "10.56.87.2");
+  ASSERT_EQ(loaded.cameras.count("usb-macmini-port1"), 1u);
+  const auto& cam = loaded.cameras.at("usb-macmini-port1");
+  EXPECT_FALSE(cam.HasValidExtrinsics());
+  EXPECT_FALSE(cam.extrinsics.has_value());
+  ASSERT_TRUE(cam.raw_invalid_extrinsics.has_value());
+  EXPECT_DOUBLE_EQ((*cam.raw_invalid_extrinsics).at("x_m").get<double>(), 25.0);
+  EXPECT_FALSE(cam.extrinsics_error.empty());
+  EXPECT_EQ(cam.stream.quality, 85);
+  EXPECT_DOUBLE_EQ(cam.stream.scale, 1.0);
+  const auto* cal = cam.FindCalibration(1280, 720);
+  ASSERT_NE(cal, nullptr);
+  EXPECT_EQ(cal->quality_label, "Good");
+  EXPECT_NEAR(cal->camera_model.fx, 780.5, 1e-6);
+
+  // 2. Valid wrapped angles (yaw_rad = 3.5, yaw_deg = 400) with all 6 fields
+  //    stay HasValidExtrinsics() == true and normalize cleanly into [-pi, pi]
+  //    with no warnings.
+  {
+    std::ofstream out(cfg_path);
+    out << R"({
+      "schema_version": 1,
+      "cameras": {
+        "cam-rad": {
+          "stable_key": "cam-rad",
+          "name": "rad-cam",
+          "extrinsics": { "x_m": 0.2, "y_m": 0.1, "z_m": 0.4, "roll_rad": 0.0, "pitch_rad": 0.0, "yaw_rad": 3.5 }
+        },
+        "cam-deg": {
+          "stable_key": "cam-deg",
+          "name": "deg-cam",
+          "extrinsics": { "x_m": 0.2, "y_m": -0.1, "z_m": 0.4, "roll_deg": 0.0, "pitch_deg": 0.0, "yaw_deg": 400.0 }
+        }
+      }
+    })";
+  }
+  VisionConfig norm_loaded;
+  std::vector<std::string> norm_warnings;
+  ASSERT_TRUE(LoadFromFileWithWarnings(cfg_path, &norm_loaded, &norm_warnings, &err))
+      << err;
+  EXPECT_TRUE(norm_warnings.empty());
+  ASSERT_EQ(norm_loaded.cameras.count("cam-rad"), 1u);
+  ASSERT_EQ(norm_loaded.cameras.count("cam-deg"), 1u);
+  ASSERT_TRUE(norm_loaded.cameras.at("cam-rad").HasValidExtrinsics());
+  ASSERT_TRUE(norm_loaded.cameras.at("cam-deg").HasValidExtrinsics());
+  EXPECT_NEAR(norm_loaded.cameras.at("cam-rad").extrinsics->yaw_rad,
+              3.5 - 2.0 * kPi, 1e-9);
+  EXPECT_NEAR(norm_loaded.cameras.at("cam-deg").extrinsics->yaw_rad,
+              40.0 * kPi / 180.0, 1e-9);
+
+  // 3. Translation = 99.0 m, non-finite ("NaN"), or partial disk extrinsics
+  //    (4 of 6 fields) preserves rest of config, sets extrinsics = std::nullopt,
+  //    preserves raw_invalid_extrinsics, appends warning, and VisionPipeline
+  //    refuses to publish any valid pose.
+  {
+    std::ofstream out(cfg_path);
+    out << R"({
+      "schema_version": 1,
+      "nt4": { "team_number": 5687, "server_host": "10.56.87.2" },
+      "cameras": {
+        "cam-bad-trans": {
+          "stable_key": "cam-bad-trans",
+          "name": "bad-trans",
+          "extrinsics": { "x_m": 99.0, "y_m": 0.0, "z_m": 0.5, "roll_deg": 0.0, "pitch_deg": 0.0, "yaw_deg": 0.0 },
+          "calibrations": {
+            "1280x720": {
+              "width": 1280, "height": 720,
+              "fx": 820.0, "fy": 820.0, "cx": 640.0, "cy": 360.0
+            }
+          }
+        },
+        "cam-bad-nan": {
+          "stable_key": "cam-bad-nan",
+          "name": "bad-nan",
+          "extrinsics": { "x_m": 0.25, "y_m": 0.0, "z_m": 0.5, "roll_rad": 0.0, "pitch_rad": 0.0, "yaw_rad": "NaN" },
+          "calibrations": {
+            "1280x720": {
+              "width": 1280, "height": 720,
+              "fx": 820.0, "fy": 820.0, "cx": 640.0, "cy": 360.0
+            }
+          }
+        },
+        "cam-partial": {
+          "stable_key": "cam-partial",
+          "name": "partial",
+          "extrinsics": { "x_m": 0.25, "y_m": 0.1, "z_m": 0.5, "yaw_deg": 12.0 }
+        },
+        "cam-good": {
+          "stable_key": "cam-good",
+          "name": "good",
+          "extrinsics": { "x_m": 0.25, "y_m": 0.0, "z_m": 0.5, "roll_deg": 0.0, "pitch_deg": 0.0, "yaw_deg": 0.0 }
+        }
+      }
+    })";
+  }
+  VisionConfig bad_loaded;
+  std::vector<std::string> bad_warnings;
+  ASSERT_TRUE(LoadFromFileWithWarnings(cfg_path, &bad_loaded, &bad_warnings, &err))
+      << err;
+  EXPECT_GE(bad_warnings.size(), 3u);
+  EXPECT_EQ(bad_loaded.nt4.team_number, 5687);
+  ASSERT_EQ(bad_loaded.cameras.size(), 4u);
+  EXPECT_FALSE(bad_loaded.cameras.at("cam-bad-trans").HasValidExtrinsics());
+  EXPECT_FALSE(bad_loaded.cameras.at("cam-bad-trans").extrinsics.has_value());
+  EXPECT_FALSE(bad_loaded.cameras.at("cam-bad-nan").HasValidExtrinsics());
+  EXPECT_FALSE(bad_loaded.cameras.at("cam-bad-nan").extrinsics.has_value());
+  EXPECT_FALSE(bad_loaded.cameras.at("cam-partial").HasValidExtrinsics());
+  EXPECT_FALSE(bad_loaded.cameras.at("cam-partial").extrinsics.has_value());
+  ASSERT_TRUE(
+      bad_loaded.cameras.at("cam-partial").raw_invalid_extrinsics.has_value());
+  EXPECT_DOUBLE_EQ((*bad_loaded.cameras.at("cam-partial").raw_invalid_extrinsics)
+                       .at("yaw_deg")
+                       .get<double>(),
+                   12.0);
+  EXPECT_TRUE(bad_loaded.cameras.at("cam-good").HasValidExtrinsics());
+
+  const auto layout = MakeDefaultDemoFieldLayout(0.1651);
+  const auto cam_model = gpu_apriltags::CameraModel::make_pinhole(
+      820.0, 820.0, 640.0, 360.0, 1280, 720);
+  const auto valid_ext =
+      CameraExtrinsics::FromXyzYprDeg(0.25, 0.0, 0.50, 0.0, -5.0, 0.0);
+  const auto T_true = MakeFieldRobotPose(4.5, 4.0, 0.0, 0.0);
+  std::vector<uint8_t> tag_gray;
+  ASSERT_GE(RenderFieldTagsGray8(layout, cam_model, valid_ext, T_true, tag_gray).size(), 1u);
+  FrameMetadata tag_meta;
+  tag_meta.width = 1280;
+  tag_meta.height = 720;
+  tag_meta.stride = 1280;
+  tag_meta.capture_time_ns = steady_now_ns();
+  const Frame tag_frame = Frame::Borrowed(tag_meta, tag_gray.data(), tag_gray.size());
+
+  for (const char* bad_key : {"cam-bad-trans", "cam-bad-nan", "cam-partial"}) {
+    const auto& bad_entry = bad_loaded.cameras.at(bad_key);
+    PipelineConfig pcfg;
+    pcfg.detector.backend = "cpu";
+    pcfg.detector.min_decision_margin = 15.0;
+    pcfg.camera_model = cam_model;
+    pcfg.extrinsics = bad_entry.extrinsics;
+    pcfg.layout = layout;
+    VisionPipeline bad_pipe(pcfg);
+    const auto res = bad_pipe.ProcessFrame(tag_frame);
+    EXPECT_TRUE(res.success) << bad_key;
+    EXPECT_FALSE(res.pose.valid) << bad_key;
+    EXPECT_EQ(res.pose_trust, "invalid") << bad_key;
+    EXPECT_EQ(res.error_message, "invalid_extrinsics") << bad_key;
+  }
+
+  // 4. Invalid JSON syntax and non-object root must still fail hard.
+  {
+    std::ofstream out(cfg_path);
+    out << "{ bad json";
+  }
+  EXPECT_FALSE(LoadFromFileWithWarnings(cfg_path, &loaded, &warnings, &err));
+  EXPECT_FALSE(err.empty());
+
+  {
+    std::ofstream out(cfg_path);
+    out << "[1, 2, 3]";
+  }
+  EXPECT_FALSE(LoadFromFileWithWarnings(cfg_path, &loaded, &warnings, &err));
+  EXPECT_FALSE(err.empty());
+
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(PersistenceTest, InvalidExtrinsicsPersistsAcrossSaveAndReload) {
+  const auto tmp_dir = UniqueTestTempDir("vision_invalid_ext_persist_test");
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+  const auto cfg_path = tmp_dir / "config.json";
+
+  // 1. Write config with invalid translation = 99 m.
+  {
+    std::ofstream out(cfg_path);
+    out << R"({
+      "schema_version": 1,
+      "cameras": {
+        "cam-bad-mount": {
+          "stable_key": "cam-bad-mount",
+          "name": "bad-mount",
+          "extrinsics": { "x_m": 99.0, "y_m": 0.15, "z_m": 0.5 },
+          "calibrations": {
+            "1280x720": {
+              "width": 1280, "height": 720,
+              "fx": 820.0, "fy": 820.0, "cx": 640.0, "cy": 360.0
+            }
+          }
+        }
+      }
+    })";
+  }
+
+  VisionConfig initial_loaded;
+  std::vector<std::string> warnings;
+  std::string err;
+  ASSERT_TRUE(
+      LoadFromFileWithWarnings(cfg_path, &initial_loaded, &warnings, &err))
+      << err;
+  EXPECT_FALSE(warnings.empty());
+  ASSERT_EQ(initial_loaded.cameras.count("cam-bad-mount"), 1u);
+  EXPECT_FALSE(initial_loaded.cameras.at("cam-bad-mount").HasValidExtrinsics());
+  EXPECT_FALSE(
+      initial_loaded.cameras.at("cam-bad-mount").extrinsics.has_value());
+  ASSERT_TRUE(initial_loaded.cameras.at("cam-bad-mount")
+                  .raw_invalid_extrinsics.has_value());
+
+  // 2. Save via SaveToFile -> disk JSON must keep extrinsics_valid=false and
+  //    preserve the invalid extrinsics payload rather than writing valid zeros.
+  ASSERT_TRUE(SaveToFile(cfg_path, initial_loaded, &err)) << err;
+  {
+    std::ifstream in(cfg_path);
+    nlohmann::json disk_json;
+    in >> disk_json;
+    const auto& cam_j = disk_json.at("cameras").at("cam-bad-mount");
+    ASSERT_TRUE(cam_j.contains("extrinsics_valid"));
+    EXPECT_FALSE(cam_j.at("extrinsics_valid").get<bool>());
+    EXPECT_DOUBLE_EQ(cam_j.at("extrinsics").at("x_m").get<double>(), 99.0);
+  }
+
+  // 3. Reload via LoadFromFileWithWarnings -> extrinsics must stay std::nullopt
+  //    and VisionPipeline::ProcessFrame must still produce pose.valid == false.
+  VisionConfig reloaded;
+  std::vector<std::string> reload_warnings;
+  ASSERT_TRUE(
+      LoadFromFileWithWarnings(cfg_path, &reloaded, &reload_warnings, &err))
+      << err;
+  EXPECT_FALSE(reload_warnings.empty());
+  ASSERT_EQ(reloaded.cameras.count("cam-bad-mount"), 1u);
+  const auto& reloaded_cam = reloaded.cameras.at("cam-bad-mount");
+  EXPECT_FALSE(reloaded_cam.HasValidExtrinsics());
+  EXPECT_FALSE(reloaded_cam.extrinsics.has_value());
+  ASSERT_TRUE(reloaded_cam.raw_invalid_extrinsics.has_value());
+  EXPECT_DOUBLE_EQ((*reloaded_cam.raw_invalid_extrinsics).at("x_m").get<double>(),
+                   99.0);
+
+  const auto layout = MakeDefaultDemoFieldLayout(0.1651);
+  const auto cam_model = gpu_apriltags::CameraModel::make_pinhole(
+      820.0, 820.0, 640.0, 360.0, 1280, 720);
+  const auto valid_ext =
+      CameraExtrinsics::FromXyzYprDeg(0.25, 0.0, 0.50, 0.0, -5.0, 0.0);
+  const auto T_true = MakeFieldRobotPose(4.5, 4.0, 0.0, 0.0);
+  std::vector<uint8_t> tag_gray;
+  ASSERT_GE(
+      RenderFieldTagsGray8(layout, cam_model, valid_ext, T_true, tag_gray).size(),
+      1u);
+  FrameMetadata tag_meta;
+  tag_meta.width = 1280;
+  tag_meta.height = 720;
+  tag_meta.stride = 1280;
+  tag_meta.capture_time_ns = steady_now_ns();
+  const Frame tag_frame =
+      Frame::Borrowed(tag_meta, tag_gray.data(), tag_gray.size());
+
+  PipelineConfig pcfg;
+  pcfg.detector.backend = "cpu";
+  pcfg.detector.min_decision_margin = 15.0;
+  pcfg.camera_model = cam_model;
+  pcfg.extrinsics = reloaded_cam.extrinsics;
+  pcfg.layout = layout;
+  VisionPipeline pipe(pcfg);
+  const auto res = pipe.ProcessFrame(tag_frame);
+  EXPECT_TRUE(res.success);
+  EXPECT_FALSE(res.pose.valid);
+  EXPECT_EQ(res.pose_trust, "invalid");
+  EXPECT_EQ(res.error_message, "invalid_extrinsics");
+
+  // 4. Absent mount (std::nullopt) without raw_invalid_extrinsics
+  //    also survives SaveToFile + LoadFromFileWithWarnings and Export/Import.
+  VisionConfig explicit_invalid;
+  CameraConfigEntry flagged;
+  flagged.stable_key = "cam-flagged";
+  flagged.name = "flagged";
+  flagged.extrinsics = std::nullopt;
+  explicit_invalid.cameras["cam-flagged"] = flagged;
+  const auto flagged_path = tmp_dir / "flagged.json";
+  ASSERT_TRUE(SaveToFile(flagged_path, explicit_invalid, &err)) << err;
+
+  VisionConfig flagged_reloaded;
+  std::vector<std::string> flagged_warnings;
+  ASSERT_TRUE(LoadFromFileWithWarnings(flagged_path, &flagged_reloaded,
+                                       &flagged_warnings, &err))
+      << err;
+  EXPECT_FALSE(flagged_warnings.empty());
+  EXPECT_FALSE(
+      flagged_reloaded.cameras.at("cam-flagged").HasValidExtrinsics());
+  EXPECT_FALSE(
+      flagged_reloaded.cameras.at("cam-flagged").extrinsics.has_value());
+  EXPECT_FALSE(
+      flagged_reloaded.cameras.at("cam-flagged").extrinsics_error.empty());
+
+  // Omitting "extrinsics" completely on disk also reloads as std::nullopt
+  // with non-empty extrinsics_error and emits a warning.
+  const auto omitted_path = tmp_dir / "omitted.json";
+  {
+    std::ofstream out(omitted_path);
+    out << R"({
+      "schema_version": 1,
+      "cameras": {
+        "cam-omitted": {
+          "stable_key": "cam-omitted",
+          "name": "omitted"
+        }
+      }
+    })";
+  }
+  VisionConfig omitted_reloaded;
+  std::vector<std::string> omitted_warnings;
+  ASSERT_TRUE(LoadFromFileWithWarnings(omitted_path, &omitted_reloaded,
+                                       &omitted_warnings, &err))
+      << err;
+  EXPECT_FALSE(omitted_warnings.empty());
+  ASSERT_EQ(omitted_reloaded.cameras.count("cam-omitted"), 1u);
+  const auto& omitted_cam = omitted_reloaded.cameras.at("cam-omitted");
+  EXPECT_FALSE(omitted_cam.HasValidExtrinsics());
+  EXPECT_FALSE(omitted_cam.extrinsics.has_value());
+  EXPECT_FALSE(omitted_cam.extrinsics_error.empty());
+
+  // Strict ImportJson/CameraConfigEntryFromJson preserves explicit
+  // extrinsics_valid = false, while still rejecting invalid extrinsics when
+  // extrinsics_valid is not false.
+  VisionConfig strict_roundtrip;
+  ASSERT_TRUE(ImportJson(ExportJson(initial_loaded), &strict_roundtrip, &err))
+      << err;
+  EXPECT_FALSE(
+      strict_roundtrip.cameras.at("cam-bad-mount").HasValidExtrinsics());
+  EXPECT_FALSE(
+      strict_roundtrip.cameras.at("cam-bad-mount").extrinsics.has_value());
+
+  CameraConfigEntry strict_rejected;
+  EXPECT_FALSE(CameraConfigEntryFromJson(
+      nlohmann::json::parse(
+          R"({"name":"cam","extrinsics":{"x_m":99.0,"y_m":0.0,"z_m":0.5}})"),
+      &strict_rejected, &err));
+
+  // Supplying valid extrinsics serializes the valid extrinsics even if a
+  // stale raw_invalid_extrinsics value was left on the struct.
+  CameraConfigEntry repaired = reloaded_cam;
+  repaired.extrinsics = valid_ext;
+  const auto repaired_json = repaired.ToJson();
+  EXPECT_TRUE(repaired_json.at("extrinsics_valid").get<bool>());
+  EXPECT_NEAR(repaired_json.at("extrinsics").at("x_m").get<double>(), 0.25,
+              1e-9);
+
+  // ApplyCameraExtrinsicsUpdate refuses partial updates (empty or subset of 6
+  // fields) while mount is absent, only promoting to valid when all six
+  // finite in-range fields are supplied.
+  CameraConfigEntry partial_target = reloaded_cam;
+  EXPECT_FALSE(ApplyCameraExtrinsicsUpdate(nlohmann::json::object(),
+                                           &partial_target, &err));
+  EXPECT_FALSE(partial_target.HasValidExtrinsics());
+  EXPECT_FALSE(ApplyCameraExtrinsicsUpdate(
+      nlohmann::json::parse(R"({"yaw_deg":5.0})"), &partial_target, &err));
+  EXPECT_FALSE(partial_target.HasValidExtrinsics());
+  EXPECT_FALSE(ApplyCameraExtrinsicsUpdate(
+      nlohmann::json::parse(
+          R"({"x_m":0.25,"y_m":0.1,"z_m":0.4,"roll_deg":0,"pitch_deg":-5})"),
+      &partial_target, &err));
+  EXPECT_FALSE(partial_target.HasValidExtrinsics());
+  ASSERT_TRUE(ApplyCameraExtrinsicsUpdate(
+      nlohmann::json::parse(
+          R"({"x_m":0.25,"y_m":0.1,"z_m":0.4,"roll_deg":0,"pitch_deg":-5,"yaw_deg":5})"),
+      &partial_target, &err))
+      << err;
+  EXPECT_TRUE(partial_target.HasValidExtrinsics());
+  ASSERT_TRUE(partial_target.extrinsics.has_value());
+  EXPECT_FALSE(partial_target.raw_invalid_extrinsics.has_value());
+  ASSERT_TRUE(ApplyCameraExtrinsicsUpdate(
+      nlohmann::json::parse(R"({"yaw_deg":12.0})"), &partial_target, &err))
+      << err;
+  EXPECT_NEAR(partial_target.extrinsics->yaw_rad, 12.0 * kPi / 180.0, 1e-9);
+
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(FrameHelperTest, ComputeEffectiveCaptureNsUsesFrameOrModelReadout) {
+  FrameMetadata meta;
+  meta.capture_time_ns = 100'000'000LL;
+  meta.timestamp_kind = TimestampKind::kEndOfFrame;
+  meta.exposure_ns = 6'000'000ULL;
+  meta.readout_ns = 0ULL;
+  Frame frame_fallback = Frame::Owned(meta, {});
+  // -10ms/2 (-5ms readout from readout_time_s=0.01) - 6ms/2 (-3ms) = -8ms -> 92ms
+  EXPECT_EQ(ComputeEffectiveCaptureNs(frame_fallback, 0.01), 92'000'000LL);
+
+  meta.readout_ns = 4'000'000ULL;
+  Frame frame_explicit = Frame::Owned(meta, {});
+  // frame.readout_ns() > 0 takes precedence over readout_time_s:
+  // -4ms/2 (-2ms) - 6ms/2 (-3ms) = -5ms -> 95ms
+  EXPECT_EQ(ComputeEffectiveCaptureNs(frame_explicit, 0.01), 95'000'000LL);
+  // Positive & negative latency_offset_ms and disabled correction:
+  EXPECT_EQ(ComputeEffectiveCaptureNs(frame_explicit, 0.01, 2.0, true),
+            93'000'000LL);
+  EXPECT_EQ(ComputeEffectiveCaptureNs(frame_explicit, 0.01, -1.0, true),
+            96'000'000LL);
+  EXPECT_EQ(ComputeEffectiveCaptureNs(frame_explicit, 0.01, 2.0, false),
+            100'000'000LL);
+}
+
+// ============================================================================
+// 8. P2-M1a: Field Layout Hash/Version, CV+Schur Calibration, Snapshot Delete,
+//    OpenCV/PhotonVision Import/Export
+// ============================================================================
+
+TEST(Sha256Test, MatchesRfc6234Vectors) {
+  EXPECT_EQ(Sha256Hex(nullptr, 0),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  EXPECT_EQ(Sha256Hex(""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  EXPECT_EQ(Sha256Hex("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  // Block/padding boundaries: 55, 56, 63, 64, 65 bytes + 112-byte RFC 6234 vector
+  EXPECT_EQ(Sha256Hex(std::string(55, 'a')),
+            "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318");
+  EXPECT_EQ(Sha256Hex(std::string(56, 'a')),
+            "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a");
+  EXPECT_EQ(
+      Sha256Hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+      "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+  EXPECT_EQ(Sha256Hex(std::string(63, 'a')),
+            "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34");
+  EXPECT_EQ(Sha256Hex(std::string(64, 'a')),
+            "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb");
+  EXPECT_EQ(Sha256Hex(std::string(65, 'a')),
+            "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0");
+  const std::string rfc112 =
+      "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmno"
+      "ijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+  EXPECT_EQ(Sha256Hex(rfc112),
+            "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1");
+
+  // Streaming Sha256State fed in odd chunk sizes matches single-shot digest.
+  Sha256State st;
+  for (size_t off = 0; off < rfc112.size(); off += 7) {
+    const size_t n = std::min<size_t>(7, rfc112.size() - off);
+    st.Update(reinterpret_cast<const uint8_t*>(rfc112.data() + off), n);
+  }
+  const auto digest = st.Finalize();
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string streamed_hex;
+  streamed_hex.reserve(64);
+  for (uint8_t b : digest) {
+    streamed_hex.push_back(kHex[b >> 4]);
+    streamed_hex.push_back(kHex[b & 0x0Fu]);
+  }
+  EXPECT_EQ(streamed_hex,
+            "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1");
+}
+
+TEST(FieldLayoutHashTest, DeterministicHashVersionAndSensitivity) {
+  FieldLayout welded;
+  std::string err;
+  ASSERT_TRUE(LoadFieldLayoutFromFile("core/data/2026-rebuilt-welded.json",
+                                      0.1651, &welded, &err))
+      << err;
+  EXPECT_EQ(welded.layout_version, "1");
+  const std::string h_welded = welded.layout_sha256();
+  EXPECT_EQ(h_welded.size(), 64u);
+  EXPECT_EQ(welded.layout_hash_short().size(), 16u);
+  EXPECT_EQ(welded.layout_hash_short(), h_welded.substr(0, 16));
+
+  const auto demo1 = MakeDefaultDemoFieldLayout(0.1651);
+  const auto demo2 = MakeDefaultDemoFieldLayout(0.1651);
+  EXPECT_EQ(demo1.layout_version, "1");
+  EXPECT_EQ(demo1.layout_sha256(), demo2.layout_sha256());
+  EXPECT_NE(demo1.layout_sha256(), h_welded);
+
+  // JSON version / layout_version parsing + tag ordering & quaternion sign invariance.
+  const std::string json_a = R"({
+    "name": "Test Arena",
+    "version": "2026.2",
+    "field-dimensions": {"length": 16.5, "width": 8.0},
+    "tags": [
+      {
+        "ID": 2,
+        "size": 0.1651,
+        "pose": {
+          "translation": {"x": 3.0, "y": 4.0, "z": 1.0},
+          "rotation": {"quaternion": {"W": 1.0, "X": 0.0, "Y": 0.0, "Z": 0.0}}
+        }
+      },
+      {
+        "ID": 1,
+        "size": 0.1651,
+        "pose": {
+          "translation": {"x": 1.0, "y": 2.0, "z": 0.5},
+          "rotation": {"quaternion": {"W": 0.7071067811865476, "X": 0.0, "Y": 0.0, "Z": 0.7071067811865475}}
+        }
+      }
+    ]
+  })";
+  const std::string json_b_reordered_neg_quat = R"({
+    "name": "Different Name",
+    "layout_version": 7,
+    "field-dimensions": {"length": 16.5, "width": 8.0},
+    "tags": [
+      {
+        "ID": 1,
+        "size": 0.1651,
+        "pose": {
+          "translation": {"x": 1.0, "y": 2.0, "z": 0.5},
+          "rotation": {"quaternion": {"W": -0.7071067811865476, "X": 0.0, "Y": 0.0, "Z": -0.7071067811865475}}
+        }
+      },
+      {
+        "ID": 2,
+        "size": 0.1651,
+        "pose": {
+          "translation": {"x": 3.0, "y": 4.0, "z": 1.0},
+          "rotation": {"quaternion": {"W": -1.0, "X": 0.0, "Y": 0.0, "Z": 0.0}}
+        }
+      }
+    ]
+  })";
+  FieldLayout la, lb;
+  ASSERT_TRUE(LoadFieldLayoutFromJson(json_a, 0.1651, &la, &err)) << err;
+  ASSERT_TRUE(LoadFieldLayoutFromJson(json_b_reordered_neg_quat, 0.1651, &lb, &err)) << err;
+  EXPECT_EQ(la.layout_version, "2026.2");
+  EXPECT_EQ(lb.layout_version, "7");
+  EXPECT_EQ(la.layout_sha256(), lb.layout_sha256());
+
+  // Mutating tag pose, tag size, tag ID, or field dimensions changes hash.
+  FieldLayout edited_pose = la;
+  edited_pose.tags[0].wpi_pose.x_m += 0.001;
+  EXPECT_NE(edited_pose.layout_sha256(), la.layout_sha256());
+
+  FieldLayout edited_size = la;
+  edited_size.tags[0].tag_size_m = 0.20;
+  EXPECT_NE(edited_size.layout_sha256(), la.layout_sha256());
+
+  FieldLayout edited_id = la;
+  edited_id.tags[0].id = 99;
+  EXPECT_NE(edited_id.layout_sha256(), la.layout_sha256());
+
+  FieldLayout edited_dim = la;
+  edited_dim.length_m += 0.1;
+  EXPECT_NE(edited_dim.layout_sha256(), la.layout_sha256());
+}
+
+TEST(CalibrationSessionTest, HeldOutCvSchurUncertaintyAndSnapshotDeletion) {
+  const auto true_cam = gpu_apriltags::CameraModel::make_brown_conrady(
+      785.0, 790.0, 652.0, 348.0, 1280, 720, -0.12, 0.035, 0.0008, -0.0006);
+  const auto board = CalibrationBoardSpec::MakeAprilGrid(3, 2, 0.14, 0.04, 0);
+
+  CalibrationSession sess;
+  sess.Start("usb-cv-schur", 1280, 720,
+             gpu_apriltags::DistortionModel::BrownConrady);
+  std::mt19937_64 rng(9001);
+
+  struct ViewPose {
+    double tx, ty, tz;
+    double rx_deg, ry_deg, rz_deg;
+  };
+  const std::vector<ViewPose> views = {
+      { 0.00,  0.00, 0.85,   0.0,   0.0,   0.0},
+      {-0.42, -0.22, 1.10,  22.0,  28.0,   5.0},
+      { 0.00, -0.24, 1.15,  26.0,   5.0,  -4.0},
+      { 0.42, -0.22, 1.10,  20.0, -28.0,   6.0},
+      {-0.46,  0.00, 1.15,  -6.0,  30.0,  -5.0},
+      { 0.46,  0.00, 1.15,   8.0, -30.0,   5.0},
+      {-0.42,  0.22, 1.10, -24.0,  26.0,  -6.0},
+      { 0.00,  0.24, 1.15, -28.0,  -4.0,   4.0},
+      { 0.42,  0.22, 1.10, -22.0, -26.0,   8.0},
+      {-0.75, -0.35, 2.20,  15.0,  22.0,  -3.0},
+      { 0.75,  0.35, 2.25, -18.0, -24.0,   7.0},
+      { 0.00,  0.00, 2.40,  28.0, -20.0,  12.0},
+      {-0.26, -0.14, 0.80, -20.0,  24.0,  -8.0},
+      { 0.26,  0.14, 0.82,  24.0, -22.0,   9.0},
+  };
+
+  std::vector<uint64_t> ids;
+  for (size_t i = 0; i < views.size(); ++i) {
+    const auto& v = views[i];
+    gpu_apriltags::SE3 T;
+    T.R = EulerXYZ(v.rx_deg * kPi / 180.0, v.ry_deg * kPi / 180.0,
+                   v.rz_deg * kPi / 180.0);
+    T.t = {v.tx, v.ty, v.tz};
+    const auto s = ProjectBoardSample(board, true_cam, T, 0.12, rng);
+    const auto r = sess.AddFrameSample(s);
+    ASSERT_TRUE(r.accepted);
+    EXPECT_GT(r.sample_id, 0u);
+    if (!ids.empty()) {
+      EXPECT_GT(r.sample_id, ids.back());
+    }
+    ids.push_back(r.sample_id);
+  }
+
+  // Inject one corrupted outlier sample at the end.
+  {
+    gpu_apriltags::SE3 T;
+    T.R = EulerXYZ(0.25, -0.25, 0.1);
+    T.t = {0.0, 0.0, 1.15};
+    auto outlier = ProjectBoardSample(board, true_cam, T, 0.10, rng);
+    // Corrupt half the corners by 14 pixels.
+    for (size_t k = 0; k < outlier.points.size() / 2; ++k) {
+      outlier.points[k].img_u_px += 14.0;
+      outlier.points[k].img_v_px -= 14.0;
+    }
+    const auto r = sess.AddFrameSample(outlier);
+    ASSERT_TRUE(r.accepted);
+    ids.push_back(r.sample_id);
+  }
+
+  // Before Solve(), per-snapshot reproj_error_px must be -1.0.
+  {
+    const auto st_pre = sess.StatusJson();
+    ASSERT_TRUE(st_pre.contains("samples"));
+    ASSERT_EQ(st_pre["samples"].size(), ids.size());
+    for (size_t i = 0; i < ids.size(); ++i) {
+      EXPECT_EQ(st_pre["samples"][i]["id"].get<uint64_t>(), ids[i]);
+      EXPECT_DOUBLE_EQ(st_pre["samples"][i]["reproj_error_px"].get<double>(),
+                       -1.0);
+    }
+  }
+
+  const auto solved = sess.Solve();
+  ASSERT_TRUE(solved.success) << solved.error;
+  EXPECT_GE(solved.outliers_rejected, 1u);
+  EXPECT_GT(solved.record.held_out_reproj_error_px, 0.0);
+  EXPECT_LT(solved.record.held_out_reproj_error_px, 0.50);
+  EXPECT_GT(solved.record.fx_uncertainty_px, 0.0);
+  EXPECT_GT(solved.record.fy_uncertainty_px, 0.0);
+  EXPECT_GT(solved.record.cx_uncertainty_px, 0.0);
+  EXPECT_GT(solved.record.cy_uncertainty_px, 0.0);
+  EXPECT_GT(solved.record.max_corner_uncertainty_px, 0.0);
+  EXPECT_LT(solved.record.max_corner_uncertainty_px, 2.5);
+
+  const auto st_post = sess.StatusJson();
+  EXPECT_NEAR(st_post["held_out_reproj_error_px"].get<double>(),
+              solved.record.held_out_reproj_error_px, 1e-12);
+  EXPECT_NEAR(st_post["max_corner_uncertainty_px"].get<double>(),
+              solved.record.max_corner_uncertainty_px, 1e-12);
+  EXPECT_NEAR(st_post["fx_uncertainty_px"].get<double>(),
+              solved.record.fx_uncertainty_px, 1e-12);
+  EXPECT_NEAR(st_post["fy_uncertainty_px"].get<double>(),
+              solved.record.fy_uncertainty_px, 1e-12);
+  EXPECT_NEAR(st_post["cx_uncertainty_px"].get<double>(),
+              solved.record.cx_uncertainty_px, 1e-12);
+  EXPECT_NEAR(st_post["cy_uncertainty_px"].get<double>(),
+              solved.record.cy_uncertainty_px, 1e-12);
+  EXPECT_NEAR(
+      st_post["last_result"]["held_out_reproj_error_px"].get<double>(),
+      solved.record.held_out_reproj_error_px, 1e-12);
+  ASSERT_EQ(st_post["samples"].size(), ids.size());
+  // Outlier snapshot (last) must show clearly elevated per-snapshot error.
+  EXPECT_GT(st_post["samples"].back()["reproj_error_px"].get<double>(), 3.0);
+  EXPECT_LT(st_post["samples"][0]["reproj_error_px"].get<double>(), 1.0);
+
+  // Removing the outlier snapshot clears stale solve result & transitions to kCapturing.
+  EXPECT_FALSE(sess.RemoveSample(999999ULL));
+  ASSERT_TRUE(sess.RemoveSample(ids.back()));
+  EXPECT_EQ(sess.state(), CalibrationSessionState::kCapturing);
+  EXPECT_FALSE(sess.last_result().has_value());
+  EXPECT_EQ(sess.sample_count(), ids.size() - 1u);
+  const auto st_after_del = sess.StatusJson();
+  ASSERT_EQ(st_after_del["samples"].size(), ids.size() - 1u);
+  for (const auto& sj : st_after_del["samples"]) {
+    EXPECT_DOUBLE_EQ(sj["reproj_error_px"].get<double>(), -1.0);
+  }
+
+  // Re-solve clean set and confirm zero outliers remain.
+  const auto solved_clean = sess.Solve();
+  ASSERT_TRUE(solved_clean.success) << solved_clean.error;
+  EXPECT_EQ(solved_clean.outliers_rejected, 0u);
+
+  // Remove every remaining sample -> transitions cleanly to kIdle.
+  for (size_t i = 0; i + 1 < ids.size(); ++i) {
+    ASSERT_TRUE(sess.RemoveSample(ids[i]));
+  }
+  EXPECT_EQ(sess.sample_count(), 0u);
+  EXPECT_EQ(sess.cells_covered(), 0u);
+  EXPECT_EQ(sess.scale_near_count(), 0u);
+  EXPECT_EQ(sess.scale_mid_count(), 0u);
+  EXPECT_EQ(sess.scale_far_count(), 0u);
+  EXPECT_EQ(sess.skewed_count(), 0u);
+  EXPECT_EQ(sess.state(), CalibrationSessionState::kIdle);
+  EXPECT_FALSE(sess.IsActive());
+}
+
+TEST(CalibrationSessionTest, HeldOutCrossValidationUsesContiguousBlockFolds) {
+  const auto true_cam = gpu_apriltags::CameraModel::make_brown_conrady(
+      800.0, 800.0, 640.0, 360.0, 1280, 720, -0.25, 0.08, 0.0, 0.0);
+  const auto board = CalibrationBoardSpec::MakeAprilGrid(3, 2, 0.14, 0.04, 0);
+
+  // Build 10 views from the exact same physical camera:
+  //   - Views 0..7: clustered near the optical center at mid-range where radial
+  //     distortion r is small, leaving (k1, k2) weakly constrained on 0..7 alone.
+  //   - Views 8..9: adjacent wide-FOV peripheral sweep pair at corners.
+  // With contiguous block folds (K=5, block size=2), fold 4 holds out [8, 9]
+  // together and trains solely on [0..7], exposing edge extrapolation error.
+  // If those exact same 10 views were interleaved across folds, each edge view
+  // leaks into the training folds of its neighbor and artificially deflates CV.
+  std::mt19937_64 rng(7777);
+  std::vector<CalibrationFrameSample> sweep_samples;
+  struct ViewSpec {
+    double tx, ty, tz;
+    double rx, ry, rz;
+  };
+  const std::vector<ViewSpec> specs = {
+      { 0.00,  0.00, 1.50,  0.05,  0.05,  0.00},
+      {-0.08, -0.05, 1.55,  0.22,  0.18,  0.04},
+      { 0.08, -0.05, 1.52,  0.20, -0.20, -0.04},
+      {-0.08,  0.05, 1.56, -0.22,  0.18, -0.05},
+      { 0.08,  0.05, 1.54, -0.20, -0.18,  0.05},
+      { 0.00, -0.08, 1.65,  0.26,  0.02,  0.02},
+      { 0.00,  0.08, 1.62, -0.26, -0.02, -0.02},
+      { 0.05,  0.02, 1.48,  0.12, -0.24,  0.06},
+      // Contiguous peripheral block [8, 9]:
+      {-0.54, -0.27, 0.85,  0.25,  0.30,  0.10},
+      {-0.52, -0.26, 0.86,  0.24,  0.28,  0.09},
+  };
+  for (const auto& sp : specs) {
+    gpu_apriltags::SE3 T;
+    T.R = EulerXYZ(sp.rx, sp.ry, sp.rz);
+    T.t = {sp.tx, sp.ty, sp.tz};
+    sweep_samples.push_back(ProjectBoardSample(board, true_cam, T, 0.14, rng));
+  }
+
+  auto solve_order = [&](const std::vector<size_t>& order) {
+    CalibrationSession sess;
+    CalibrationSessionOptions opts;
+    opts.camera_key = "usb-cv-blocks";
+    opts.width = 1280;
+    opts.height = 720;
+    opts.distortion_model = gpu_apriltags::DistortionModel::BrownConrady;
+    opts.min_samples = 10;
+    opts.min_solve_samples = 6;
+    opts.min_skewed_samples = 0;
+    opts.min_cells_covered = 2;
+    sess.Start(opts);
+    for (size_t idx : order) {
+      EXPECT_TRUE(sess.AddFrameSample(sweep_samples[idx]).accepted);
+    }
+    return sess.Solve();
+  };
+
+  const auto contig = solve_order({0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
+  // Interleave indices 8 and 9 into separate contiguous blocks [0,8] and [4,9].
+  const auto interleaved = solve_order({0, 8, 1, 2, 3, 9, 4, 5, 6, 7});
+
+  ASSERT_TRUE(contig.success) << contig.error;
+  ASSERT_TRUE(interleaved.success) << interleaved.error;
+  EXPECT_EQ(contig.outliers_rejected, 0u);
+  EXPECT_EQ(interleaved.outliers_rejected, 0u);
+  EXPECT_NEAR(contig.record.reproj_error_px, interleaved.record.reproj_error_px,
+              0.02);
+  EXPECT_GT(contig.record.held_out_reproj_error_px,
+            interleaved.record.held_out_reproj_error_px);
+}
+
+TEST(CalibrationSessionTest, DegeneratePoseCohortRejectedBySchurAndCvEvenIfLowTrainRms) {
+  // Small/ill-conditioned cohort: 6 views across 2 distance buckets with small
+  // 2x1 board (8 corners/view) and minimal tilt variation. Training RMS stays
+  // low (< 0.35 px) by overfitting, while Schur uncertainty and held-out CV
+  // detect poor conditioning and prevent "Good" auto-apply!
+  const auto true_cam = gpu_apriltags::CameraModel::make_brown_conrady(
+      800.0, 800.0, 640.0, 360.0, 1280, 720, -0.10, 0.02, 0.0, 0.0);
+  const auto board = CalibrationBoardSpec::MakeAprilGrid(2, 1, 0.14, 0.04, 0);
+
+  CalibrationSession sess;
+  CalibrationSessionOptions opts;
+  opts.camera_key = "usb-illcond";
+  opts.width = 1280;
+  opts.height = 720;
+  opts.distortion_model = gpu_apriltags::DistortionModel::BrownConrady;
+  opts.min_samples = 6;
+  opts.min_solve_samples = 6;
+  opts.min_skewed_samples = 0;
+  opts.min_cells_covered = 3;
+  sess.Start(opts);
+
+  std::mt19937_64 rng(4242);
+  // Nearly flat views across near (~0.72 m) and far (~1.90 m) buckets across
+  // left/center/right cells with minimal tilts so focal length & distortion
+  // are weakly constrained.
+  for (int i = 0; i < 6; ++i) {
+    gpu_apriltags::SE3 T;
+    const double tz = (i < 3) ? 0.72 : 1.90;
+    const double dx = ((i % 3) - 1) * 0.45 * tz;
+    const double dy = ((i % 2) == 0 ? -0.22 : 0.22) * tz;
+    T.R = EulerXYZ(0.02 * (i - 3), -0.02 * (i - 3), 0.03 * i);
+    T.t = {dx, dy, tz};
+    const auto s = ProjectBoardSample(board, true_cam, T, 0.22, rng);
+    ASSERT_TRUE(sess.AddFrameSample(s).accepted);
+  }
+
+  CameraConfigEntry target;
+  target.stable_key = "usb-illcond";
+  const auto res = sess.Solve(&target);
+  ASSERT_TRUE(res.success) << res.error;
+  // Training RMS is < 0.35 px, yet Schur uncertainty / CV catches the poor
+  // conditioning and refuses to classify as "Good"!
+  EXPECT_LT(res.record.reproj_error_px, 0.35);
+  EXPECT_NE(res.record.quality_label, "Good")
+      << "reproj=" << res.record.reproj_error_px
+      << " held_out=" << res.record.held_out_reproj_error_px
+      << " fx_unc=" << res.record.fx_uncertainty_px
+      << " max_corner_unc=" << res.record.max_corner_uncertainty_px;
+  if (res.record.quality_label == "Poor") {
+    EXPECT_FALSE(res.applied_to_config);
+    EXPECT_EQ(target.FindCalibration(1280, 720), nullptr);
+  }
+}
+
+TEST(PersistenceTest, CalibrationRecordNewFieldsBackwardCompatibleAndRoundTrip) {
+  // Old JSON missing held_out_reproj_error_px & Schur fields loads cleanly.
+  const nlohmann::json legacy = {
+      {"width", 1280},
+      {"height", 720},
+      {"fx", 800.0},
+      {"fy", 800.0},
+      {"cx", 640.0},
+      {"cy", 360.0},
+      {"reproj_error_px", 0.28},
+      {"quality_label", "Good"},
+      {"sample_count", 12},
+  };
+  CalibrationRecord legacy_rec;
+  std::string err;
+  ASSERT_TRUE(CalibrationRecordFromJson(legacy, &legacy_rec, &err)) << err;
+  EXPECT_DOUBLE_EQ(legacy_rec.held_out_reproj_error_px, -1.0);
+  EXPECT_DOUBLE_EQ(legacy_rec.max_corner_uncertainty_px, 0.0);
+  EXPECT_DOUBLE_EQ(legacy_rec.fx_uncertainty_px, 0.0);
+
+  // Full record round-trips all CV + Schur fields.
+  CalibrationRecord full = legacy_rec;
+  full.held_out_reproj_error_px = 0.31;
+  full.max_corner_uncertainty_px = 0.42;
+  full.fx_uncertainty_px = 1.25;
+  full.fy_uncertainty_px = 1.30;
+  full.cx_uncertainty_px = 0.85;
+  full.cy_uncertainty_px = 0.90;
+  CalibrationRecord rt;
+  ASSERT_TRUE(CalibrationRecordFromJson(full.ToJson(), &rt, &err)) << err;
+  EXPECT_DOUBLE_EQ(rt.held_out_reproj_error_px, 0.31);
+  EXPECT_DOUBLE_EQ(rt.max_corner_uncertainty_px, 0.42);
+  EXPECT_DOUBLE_EQ(rt.fx_uncertainty_px, 1.25);
+  EXPECT_DOUBLE_EQ(rt.fy_uncertainty_px, 1.30);
+  EXPECT_DOUBLE_EQ(rt.cx_uncertainty_px, 0.85);
+  EXPECT_DOUBLE_EQ(rt.cy_uncertainty_px, 0.90);
+}
+
+TEST(PersistenceTest, OpenCvAndPhotonVisionImportExportRoundTripAndValidation) {
+  std::string err;
+
+  // 1. Brown-Conrady round-trip (OpenCV & PhotonVision)
+  CalibrationRecord bc;
+  bc.camera_model = gpu_apriltags::CameraModel::make_brown_conrady(
+      812.5, 814.0, 643.2, 357.8, 1280, 720, -0.11, 0.028, 0.0007, -0.0005,
+      -0.004);
+  bc.reproj_error_px = 0.23;
+
+  const nlohmann::json cv_bc = ExportOpenCvCalibrationJson(bc);
+  EXPECT_EQ(cv_bc["image_width"], 1280);
+  EXPECT_EQ(cv_bc["image_height"], 720);
+  EXPECT_EQ(cv_bc["camera_matrix"]["rows"], 3);
+  EXPECT_EQ(cv_bc["camera_matrix"]["cols"], 3);
+  EXPECT_EQ(cv_bc["dist_coeffs"]["cols"], 5);
+  CalibrationRecord cv_bc_rt;
+  ASSERT_TRUE(ImportOpenCvCalibrationJson(cv_bc, &cv_bc_rt, &err)) << err;
+  EXPECT_EQ(cv_bc_rt.camera_model.width, 1280);
+  EXPECT_EQ(cv_bc_rt.camera_model.height, 720);
+  EXPECT_EQ(cv_bc_rt.camera_model.distortion_model,
+            gpu_apriltags::DistortionModel::BrownConrady);
+  EXPECT_DOUBLE_EQ(cv_bc_rt.camera_model.fx, 812.5);
+  EXPECT_DOUBLE_EQ(cv_bc_rt.camera_model.fy, 814.0);
+  EXPECT_DOUBLE_EQ(cv_bc_rt.camera_model.cx, 643.2);
+  EXPECT_DOUBLE_EQ(cv_bc_rt.camera_model.cy, 357.8);
+  EXPECT_DOUBLE_EQ(cv_bc_rt.camera_model.k1, -0.11);
+  EXPECT_DOUBLE_EQ(cv_bc_rt.camera_model.k2, 0.028);
+  EXPECT_DOUBLE_EQ(cv_bc_rt.camera_model.p1, 0.0007);
+  EXPECT_DOUBLE_EQ(cv_bc_rt.camera_model.p2, -0.0005);
+  EXPECT_DOUBLE_EQ(cv_bc_rt.camera_model.k3, -0.004);
+
+  const nlohmann::json pv_bc = ExportPhotonVisionCalibrationJson(bc);
+  EXPECT_EQ(pv_bc["resolution"]["width"], 1280);
+  EXPECT_EQ(pv_bc["cameraIntrinsics"]["type"], 6);
+  EXPECT_EQ(pv_bc["lensModel"], "LENSMODEL_OPENCV");
+  CalibrationRecord pv_bc_rt;
+  ASSERT_TRUE(ImportPhotonVisionCalibrationJson(pv_bc, &pv_bc_rt, &err)) << err;
+  EXPECT_EQ(pv_bc_rt.camera_model.distortion_model,
+            gpu_apriltags::DistortionModel::BrownConrady);
+  EXPECT_DOUBLE_EQ(pv_bc_rt.camera_model.fx, 812.5);
+  EXPECT_DOUBLE_EQ(pv_bc_rt.camera_model.k3, -0.004);
+  EXPECT_DOUBLE_EQ(pv_bc_rt.reproj_error_px, 0.23);
+  EXPECT_EQ(pv_bc_rt.quality_label, "Good");
+
+  // 2. Kannala-Brandt fisheye round-trip (OpenCV & PhotonVision)
+  CalibrationRecord kb;
+  kb.camera_model = gpu_apriltags::CameraModel::make_kannala_brandt(
+      515.0, 516.0, 638.0, 362.0, 1280, 720, -0.045, 0.011, -0.002, 0.0003);
+  kb.reproj_error_px = 0.48;
+
+  const nlohmann::json cv_kb = ExportOpenCvCalibrationJson(kb);
+  EXPECT_EQ(cv_kb["distortion_model"], "kannala_brandt");
+  EXPECT_EQ(cv_kb["dist_coeffs"]["cols"], 4);
+  CalibrationRecord cv_kb_rt;
+  ASSERT_TRUE(ImportOpenCvCalibrationJson(cv_kb, &cv_kb_rt, &err)) << err;
+  EXPECT_EQ(cv_kb_rt.camera_model.distortion_model,
+            gpu_apriltags::DistortionModel::KannalaBrandt);
+  EXPECT_DOUBLE_EQ(cv_kb_rt.camera_model.fisheye_k[0], -0.045);
+  EXPECT_DOUBLE_EQ(cv_kb_rt.camera_model.fisheye_k[3], 0.0003);
+
+  const nlohmann::json pv_kb = ExportPhotonVisionCalibrationJson(kb);
+  EXPECT_EQ(pv_kb["lensModel"], "LENSMODEL_OPENCV_FISHEYE");
+  CalibrationRecord pv_kb_rt;
+  ASSERT_TRUE(ImportPhotonVisionCalibrationJson(pv_kb, &pv_kb_rt, &err)) << err;
+  EXPECT_EQ(pv_kb_rt.camera_model.distortion_model,
+            gpu_apriltags::DistortionModel::KannalaBrandt);
+  EXPECT_DOUBLE_EQ(pv_kb_rt.camera_model.fisheye_k[1], 0.011);
+  EXPECT_DOUBLE_EQ(pv_kb_rt.reproj_error_px, 0.48);
+  EXPECT_EQ(pv_kb_rt.quality_label, "Fair");
+
+  // 3. Reject malformed inputs (bad dimensions, negative fx, wrong coeff count, NaN)
+  CalibrationRecord bad_out;
+  nlohmann::json bad_fx = cv_bc;
+  bad_fx["camera_matrix"]["data"][0] = -100.0;
+  EXPECT_FALSE(ImportOpenCvCalibrationJson(bad_fx, &bad_out, &err));
+
+  nlohmann::json bad_dim = cv_bc;
+  bad_dim["image_width"] = 0;
+  EXPECT_FALSE(ImportOpenCvCalibrationJson(bad_dim, &bad_out, &err));
+
+  nlohmann::json bad_kb_coeffs = cv_kb;
+  bad_kb_coeffs["dist_coeffs"] = {{"rows", 1}, {"cols", 5}, {"data", {0, 0, 0, 0, 0}}};
+  EXPECT_FALSE(ImportOpenCvCalibrationJson(bad_kb_coeffs, &bad_out, &err));
+
+  nlohmann::json bad_pv_nan = pv_bc;
+  bad_pv_nan["cameraIntrinsics"]["data"][4] = std::numeric_limits<double>::infinity();
+  EXPECT_FALSE(ImportPhotonVisionCalibrationJson(bad_pv_nan, &bad_out, &err));
+
+  nlohmann::json bad_pv_model = pv_bc;
+  bad_pv_model["lensModel"] = "UNKNOWN_LENS";
+  EXPECT_FALSE(ImportPhotonVisionCalibrationJson(bad_pv_model, &bad_out, &err));
+
+  nlohmann::json bad_pv_rmse = pv_bc;
+  bad_pv_rmse["calRMSE"] = -0.5;
+  EXPECT_FALSE(ImportPhotonVisionCalibrationJson(bad_pv_rmse, &bad_out, &err));
+
+  // 4. Reject physically implausible or folding imported camera models, and
+  //    mark missing reproj_error / calRMSE as "Unknown" + imported=true (never
+  //    0.0 -> "Good").
+  nlohmann::json folding_bc = cv_bc;
+  folding_bc["dist_coeffs"]["data"] = {-5.0, 0.0, 0.0, 0.0, 0.0};
+  EXPECT_FALSE(ImportOpenCvCalibrationJson(folding_bc, &bad_out, &err));
+
+  nlohmann::json tiny_fx = cv_bc;
+  tiny_fx["camera_matrix"]["data"][0] = 5.0;  // < 0.15 * 1280
+  EXPECT_FALSE(ImportOpenCvCalibrationJson(tiny_fx, &bad_out, &err));
+
+  nlohmann::json bad_cx = pv_bc;
+  bad_cx["cameraIntrinsics"]["data"][2] = 5000.0;  // far outside image
+  EXPECT_FALSE(ImportPhotonVisionCalibrationJson(bad_cx, &bad_out, &err));
+
+  EXPECT_TRUE(cv_bc_rt.imported);
+  EXPECT_EQ(cv_bc_rt.quality_label, "Unknown");
+  EXPECT_DOUBLE_EQ(cv_bc_rt.reproj_error_px, -1.0);
+  // Persisting and reloading an imported record with Unknown quality succeeds.
+  CalibrationRecord reloaded_unknown;
+  ASSERT_TRUE(
+      CalibrationRecordFromJson(cv_bc_rt.ToJson(), &reloaded_unknown, &err))
+      << err;
+  EXPECT_TRUE(reloaded_unknown.imported);
+  EXPECT_EQ(reloaded_unknown.quality_label, "Unknown");
+  EXPECT_DOUBLE_EQ(reloaded_unknown.reproj_error_px, -1.0);
+
+  nlohmann::json pv_no_rmse = pv_bc;
+  pv_no_rmse.erase("calRMSE");
+  CalibrationRecord pv_unknown;
+  ASSERT_TRUE(ImportPhotonVisionCalibrationJson(pv_no_rmse, &pv_unknown, &err))
+      << err;
+  EXPECT_TRUE(pv_unknown.imported);
+  EXPECT_EQ(pv_unknown.quality_label, "Unknown");
+  EXPECT_DOUBLE_EQ(pv_unknown.reproj_error_px, -1.0);
+
+  // 5. Refuse imported "Poor" calibrations (RMS >= 0.80 px) across OpenCV and
+  //    PhotonVision, while accepting "Fair" (< 0.80 px) and "Unknown" (no RMS).
+  nlohmann::json cv_poor = cv_bc;
+  cv_poor["reproj_error_px"] = 5.0;
+  EXPECT_FALSE(ImportOpenCvCalibrationJson(cv_poor, &bad_out, &err));
+  cv_poor["reproj_error_px"] = 0.80;
+  EXPECT_FALSE(ImportOpenCvCalibrationJson(cv_poor, &bad_out, &err));
+  nlohmann::json cv_fair = cv_bc;
+  cv_fair["reproj_error_px"] = 0.79;
+  CalibrationRecord cv_fair_rec;
+  ASSERT_TRUE(ImportOpenCvCalibrationJson(cv_fair, &cv_fair_rec, &err)) << err;
+  EXPECT_EQ(cv_fair_rec.quality_label, "Fair");
+
+  nlohmann::json pv_poor = pv_bc;
+  pv_poor["calRMSE"] = 5.0;
+  EXPECT_FALSE(ImportPhotonVisionCalibrationJson(pv_poor, &bad_out, &err));
+  pv_poor["calRMSE"] = 0.80;
+  EXPECT_FALSE(ImportPhotonVisionCalibrationJson(pv_poor, &bad_out, &err));
+
+  // FindUsableCalibration refuses Poor records even if hand-edited with a
+  // mismatched Good label, while allowing Good, Fair, and Unknown.
+  CameraConfigEntry cal_entry;
+  CalibrationRecord poor_spoofed = bc;
+  poor_spoofed.reproj_error_px = 5.0;
+  poor_spoofed.quality_label = "Good";
+  cal_entry.calibrations["1280x720"] = poor_spoofed;
+  EXPECT_EQ(cal_entry.FindUsableCalibration(1280, 720), nullptr);
+  cal_entry.calibrations["1280x720"] = pv_unknown;
+  EXPECT_NE(cal_entry.FindUsableCalibration(1280, 720), nullptr);
+
+  // Missing reproj_error_px defaults to -1.0 ("Unknown"), never 0.0 ("Good"),
+  // even if quality_label claims Good; explicit -1.0 with a spoofed Good label
+  // is rejected.
+  {
+    const CalibrationRecord default_rec;
+    EXPECT_DOUBLE_EQ(default_rec.reproj_error_px, -1.0);
+
+    nlohmann::json missing_rms = {
+        {"camera_model",
+         {{"distortion_model", "pinhole"},
+          {"width", 1280},
+          {"height", 720},
+          {"fx", 780.0},
+          {"fy", 780.0},
+          {"cx", 640.0},
+          {"cy", 360.0}}},
+    };
+    CalibrationRecord parsed;
+    ASSERT_TRUE(CalibrationRecordFromJson(missing_rms, &parsed, &err)) << err;
+    EXPECT_DOUBLE_EQ(parsed.reproj_error_px, -1.0);
+    EXPECT_EQ(parsed.quality_label, "Unknown");
+
+    nlohmann::json missing_rms_spoofed_good = missing_rms;
+    missing_rms_spoofed_good["quality_label"] = "Good";
+    CalibrationRecord parsed_spoofed;
+    ASSERT_TRUE(
+        CalibrationRecordFromJson(missing_rms_spoofed_good, &parsed_spoofed, &err))
+        << err;
+    EXPECT_DOUBLE_EQ(parsed_spoofed.reproj_error_px, -1.0);
+    EXPECT_EQ(parsed_spoofed.quality_label, "Unknown");
+
+    nlohmann::json neg_one_spoofed_good = missing_rms;
+    neg_one_spoofed_good["imported"] = true;
+    neg_one_spoofed_good["reproj_error_px"] = -1.0;
+    neg_one_spoofed_good["quality_label"] = "Good";
+    EXPECT_FALSE(
+        CalibrationRecordFromJson(neg_one_spoofed_good, &bad_out, &err));
+
+    nlohmann::json neg_one_unknown = missing_rms;
+    neg_one_unknown["imported"] = true;
+    neg_one_unknown["reproj_error_px"] = -1.0;
+    neg_one_unknown["quality_label"] = "Unknown";
+    CalibrationRecord parsed_unknown;
+    ASSERT_TRUE(
+        CalibrationRecordFromJson(neg_one_unknown, &parsed_unknown, &err))
+        << err;
+    EXPECT_DOUBLE_EQ(parsed_unknown.reproj_error_px, -1.0);
+    EXPECT_EQ(parsed_unknown.quality_label, "Unknown");
+  }
+}
+
+TEST(PersistenceTest, PipelineStagesRoundTripAndBackwardCompatibility) {
+  const auto tmp_dir =
+      UniqueTestTempDir("vision_pipeline_stages_persist_test");
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+  const auto cfg_path = tmp_dir / "config.json";
+
+  // 1. Legacy config without pipeline_stages defaults cleanly to [apriltag]
+  //    with zero warnings.
+  {
+    std::ofstream out(cfg_path);
+    out << R"({
+      "schema_version": 1,
+      "cameras": {
+        "usb-port-1": {
+          "stable_key": "usb-port-1",
+          "name": "front-left",
+          "extrinsics": {
+            "x_m": 0.25, "y_m": 0.0, "z_m": 0.45,
+            "roll_deg": 0.0, "pitch_deg": -5.0, "yaw_deg": 0.0
+          }
+        }
+      }
+    })";
+  }
+  VisionConfig legacy_loaded;
+  std::vector<std::string> warnings;
+  std::string err;
+  ASSERT_TRUE(LoadFromFileWithWarnings(cfg_path, &legacy_loaded, &warnings, &err))
+      << err;
+  EXPECT_TRUE(warnings.empty());
+  ASSERT_EQ(legacy_loaded.cameras.count("usb-port-1"), 1u);
+  const auto& leg_stages = legacy_loaded.cameras.at("usb-port-1").pipeline_stages;
+  ASSERT_EQ(leg_stages.size(), 1u);
+  EXPECT_EQ(leg_stages[0].id, "apriltag");
+  EXPECT_EQ(leg_stages[0].kind, "apriltag");
+  EXPECT_TRUE(leg_stages[0].enabled);
+
+  // 2. Multi-stage config round-trips cleanly and affects ConfigContentHash.
+  const uint64_t hash_before = ConfigContentHash(legacy_loaded);
+  legacy_loaded.cameras.at("usb-port-1").pipeline_stages.push_back(
+      PipelineStageSpec{
+          .id = "note_color",
+          .kind = "color",
+          .enabled = true,
+          .config = {{"color_space", "hsv"}, {"h_min", 15.0}, {"h_max", 40.0}},
+      });
+  legacy_loaded.cameras.at("usb-port-1").pipeline_stages.push_back(
+      PipelineStageSpec{
+          .id = "ml_obj",
+          .kind = "ml_object",
+          .enabled = false,
+          .config = {{"runtime", "stub"}, {"confidence_threshold", 0.65}},
+      });
+  EXPECT_TRUE(IsConfigDirty(legacy_loaded, hash_before));
+  ASSERT_TRUE(SaveToFile(cfg_path, legacy_loaded, &err)) << err;
+
+  VisionConfig rt_loaded;
+  ASSERT_TRUE(LoadFromFile(cfg_path, &rt_loaded, &err)) << err;
+  const auto& rt_stages = rt_loaded.cameras.at("usb-port-1").pipeline_stages;
+  ASSERT_EQ(rt_stages.size(), 3u);
+  EXPECT_EQ(rt_stages[1].id, "note_color");
+  EXPECT_EQ(rt_stages[1].kind, "color");
+  EXPECT_DOUBLE_EQ(rt_stages[1].config["h_min"].get<double>(), 15.0);
+  EXPECT_EQ(rt_stages[2].id, "ml_obj");
+  EXPECT_FALSE(rt_stages[2].enabled);
+
+  // 3. Strict ImportJson rejects malformed/unknown/over-cap pipeline_stages;
+  //    lenient load faults that camera with pipeline_stages_valid=false and a
+  //    diagnostic instead of crashing boot or silently dropping the bad entry.
+  VisionConfig bad_cfg;
+  EXPECT_FALSE(ImportJsonString(
+      R"({"cameras":{"k":{"name":"c","pipeline_stages":[{"id":"bad","kind":""}]}}})",
+      &bad_cfg, &err));
+  EXPECT_FALSE(ImportJsonString(
+      R"({"cameras":{"k":{"name":"c","pipeline_stages":[{"id":"bad","kind":"colour"}]}}})",
+      &bad_cfg, &err));
+  EXPECT_FALSE(ImportJsonString(
+      R"({"cameras":{"k":{"name":"c","pipeline_stages":[]}}})",
+      &bad_cfg, &err));
+  EXPECT_FALSE(ImportJsonString(
+      R"({"cameras":{"k":{"name":"c","pipeline_stages":[{"id":"c","kind":"color","enabled":true}]}}})",
+      &bad_cfg, &err));
+  {
+    nlohmann::json too_many = nlohmann::json::array();
+    for (size_t i = 0; i <= kMaxPipelineStages; ++i) {
+      too_many.push_back({{"id", "s" + std::to_string(i)},
+                          {"kind", "apriltag"},
+                          {"enabled", true}});
+    }
+    nlohmann::json big_cfg = {
+        {"cameras", {{"k", {{"name", "c"}, {"pipeline_stages", too_many}}}}}};
+    EXPECT_FALSE(ImportJson(big_cfg, &bad_cfg, &err));
+  }
+  {
+    std::ofstream out(cfg_path);
+    out << R"({
+      "schema_version": 1,
+      "cameras": {
+        "usb-port-1": {
+          "stable_key": "usb-port-1",
+          "name": "front-left",
+          "extrinsics": {
+            "x_m": 0.25, "y_m": 0.0, "z_m": 0.45,
+            "roll_deg": 0.0, "pitch_deg": -5.0, "yaw_deg": 0.0
+          },
+          "pipeline_stages": [
+            {"id": "bad", "kind": "colour", "enabled": true}
+          ]
+        }
+      }
+    })";
+  }
+  VisionConfig partial_loaded;
+  warnings.clear();
+  ASSERT_TRUE(LoadFromFileWithWarnings(cfg_path, &partial_loaded, &warnings, &err))
+      << err;
+  EXPECT_FALSE(warnings.empty());
+  const auto& bad_cam = partial_loaded.cameras.at("usb-port-1");
+  EXPECT_FALSE(bad_cam.pipeline_stages_valid);
+  EXPECT_NE(bad_cam.pipeline_stages_error.find("colour"), std::string::npos);
+  EXPECT_TRUE(bad_cam.pipeline_stages.empty());
+  ASSERT_TRUE(bad_cam.raw_invalid_pipeline_stages.has_value());
+  ASSERT_EQ(bad_cam.raw_invalid_pipeline_stages->size(), 1u);
+  EXPECT_EQ((*bad_cam.raw_invalid_pipeline_stages)[0].at("kind"), "colour");
+
+  // Save + reload must preserve the raw invalid pipeline_stages array rather
+  // than overwriting it with [].
+  ASSERT_TRUE(SaveToFile(cfg_path, partial_loaded, &err)) << err;
+  {
+    std::ifstream in(cfg_path);
+    nlohmann::json disk_json;
+    in >> disk_json;
+    const auto& disk_stages =
+        disk_json.at("cameras").at("usb-port-1").at("pipeline_stages");
+    ASSERT_TRUE(disk_stages.is_array());
+    ASSERT_EQ(disk_stages.size(), 1u);
+    EXPECT_EQ(disk_stages[0].at("kind"), "colour");
+  }
+  VisionConfig reloaded_bad_stages;
+  warnings.clear();
+  ASSERT_TRUE(LoadFromFileWithWarnings(cfg_path, &reloaded_bad_stages, &warnings,
+                                       &err))
+      << err;
+  EXPECT_FALSE(warnings.empty());
+  const auto& reloaded_bad_cam = reloaded_bad_stages.cameras.at("usb-port-1");
+  EXPECT_FALSE(reloaded_bad_cam.pipeline_stages_valid);
+  EXPECT_NE(reloaded_bad_cam.pipeline_stages_error.find("colour"),
+            std::string::npos);
+  ASSERT_TRUE(reloaded_bad_cam.raw_invalid_pipeline_stages.has_value());
+
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(RecordedCameraSourceTest,
+     DiscoverMultiCameraFallbackLoopAndManualPacing) {
+  const auto tmp_dir = UniqueTestTempDir("vision_recorded_src_test");
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  const auto cam_model = gpu_apriltags::CameraModel::make_pinhole(
+      400.0, 400.0, 32.0, 24.0, 64, 48);
+  const auto ext_fl =
+      CameraExtrinsics::FromXyzYprDeg(0.25, 0.20, 0.50, 0.0, -5.0, 15.0);
+  const auto ext_fr =
+      CameraExtrinsics::FromXyzYprDeg(0.25, -0.20, 0.50, 0.0, -5.0, -15.0);
+
+  auto write_sidecar_frame = [&](const std::string& cam_name, uint32_t cam_id,
+                                 const CameraExtrinsics& ext, int64_t ts_ns,
+                                 uint8_t fill_px) {
+    PipelineConfig pcfg;
+    pcfg.camera_id = cam_id;
+    pcfg.camera_name = cam_name;
+    pcfg.camera_model = cam_model;
+    pcfg.extrinsics = ext;
+
+    FrameMetadata meta;
+    meta.camera_id = cam_id;
+    meta.capture_time_ns = ts_ns;
+    meta.width = 64;
+    meta.height = 48;
+    meta.stride = 64;
+    meta.format = PixelFormat::kGray8;
+    Frame f = Frame::Owned(meta, std::vector<uint8_t>(64 * 48, fill_px));
+
+    FrameResult res;
+    res.camera_id = cam_id;
+    res.camera_name = cam_name;
+    res.capture_time_ns = ts_ns;
+    res.width = 64;
+    res.height = 48;
+
+    FrameRecorder rec({.output_dir = tmp_dir});
+    ASSERT_TRUE(rec.WriteNow(f, res, pcfg, "sampled"));
+  };
+
+  // 1. Single-camera recording directory: DiscoverRecordedCameras + auto-fallback.
+  const auto single_dir = tmp_dir / "single";
+  {
+    std::filesystem::create_directories(single_dir);
+    PipelineConfig pcfg;
+    pcfg.camera_id = 7;
+    pcfg.camera_name = "only_cam";
+    pcfg.camera_model = cam_model;
+    pcfg.extrinsics = ext_fl;
+    FrameRecorder rec({.output_dir = single_dir});
+    for (int i = 0; i < 3; ++i) {
+      FrameMetadata meta;
+      meta.camera_id = 7;
+      meta.capture_time_ns = 1'000'000'000LL + i * 20'000'000LL;
+      meta.width = 64;
+      meta.height = 48;
+      meta.stride = 64;
+      Frame f = Frame::Owned(meta, std::vector<uint8_t>(64 * 48, 50 + i));
+      FrameResult res;
+      res.camera_id = 7;
+      res.camera_name = "only_cam";
+      res.capture_time_ns = meta.capture_time_ns;
+      res.width = 64;
+      res.height = 48;
+      ASSERT_TRUE(rec.WriteNow(f, res, pcfg, "sampled"));
+    }
+  }
+
+  std::string err;
+  const auto single_cams = DiscoverRecordedCameras(single_dir, &err);
+  ASSERT_EQ(single_cams.size(), 1u) << err;
+  EXPECT_EQ(single_cams[0].camera_name, "only_cam");
+  EXPECT_EQ(single_cams[0].frame_count, 3u);
+  EXPECT_EQ(single_cams[0].width, 64u);
+  EXPECT_EQ(single_cams[0].height, 48u);
+  EXPECT_NEAR(single_cams[0].estimated_fps, 50.0, 0.5);
+  ASSERT_TRUE(single_cams[0].camera_model.has_value());
+  ASSERT_TRUE(single_cams[0].extrinsics.has_value());
+  EXPECT_NEAR(single_cams[0].extrinsics->y_m, 0.20, 1e-6);
+
+  // Even when config.name differs, single-camera dir auto-falls back + loops.
+  int64_t sim_now = 50'000'000'000LL;
+  {
+    CameraSourceConfig scfg;
+    scfg.camera_id = 99;
+    scfg.name = "different_name";
+    scfg.width = 0;
+    scfg.height = 0;
+    scfg.device_path = std::string(kRecordingDevicePrefix) + single_dir.string();
+    RecordedCameraSource src(
+        scfg, RecordedCameraSource::Options{
+                  .pacing = RecordedCameraSource::Pacing::kManual,
+                  .host_clock = [&]() { return sim_now; },
+                  .loop = true,
+              });
+    std::vector<Frame> emitted;
+    src.SetFrameCallback([&](const Frame& f) { emitted.push_back(f.Clone()); });
+    ASSERT_TRUE(src.Start()) << src.last_error();
+    EXPECT_EQ(src.frame_count(), 3u);
+    EXPECT_EQ(src.clock_domain(), ClockDomain::kHostMonotonic);
+
+    EXPECT_TRUE(src.HasDueFrame(sim_now));
+    EXPECT_EQ(src.DeliverUntil(sim_now, 1), 1u);
+    sim_now += 20'000'000LL;
+    EXPECT_EQ(src.DeliverUntil(sim_now, 1), 1u);
+    sim_now += 20'000'000LL;
+    EXPECT_EQ(src.DeliverUntil(sim_now, 1), 1u);
+    // Advance past end_rel_ns (60ms from start) to trigger loop wrap + frame 0.
+    sim_now += 20'000'000LL;
+    EXPECT_EQ(src.DeliverUntil(sim_now, 1), 1u);
+    EXPECT_EQ(src.loop_count(), 1u);
+    ASSERT_EQ(emitted.size(), 4u);
+    EXPECT_EQ(emitted[0].capture_time_ns(), 50'000'000'000LL);
+    EXPECT_EQ(emitted[0].metadata().raw_timestamp_ns, 1'000'000'000LL);
+    EXPECT_EQ(emitted[1].capture_time_ns(), 50'020'000'000LL);
+    EXPECT_EQ(emitted[2].capture_time_ns(), 50'040'000'000LL);
+    // Wrapped frame must remain strictly monotonic on the node clock.
+    EXPECT_EQ(emitted[3].capture_time_ns(), 50'060'000'000LL);
+    EXPECT_EQ(emitted[3].metadata().raw_timestamp_ns, 1'000'000'000LL);
+    src.Stop();
+  }
+
+  // 2. Multi-camera directory: fails closed when ambiguous, selects cleanly
+  //    when recording_camera_name is set.
+  const auto multi_dir = tmp_dir / "multi";
+  {
+    std::filesystem::create_directories(multi_dir);
+    auto write_to = [&](const std::string& name, uint32_t cid,
+                        const CameraExtrinsics& ext, int64_t ts, uint8_t px) {
+      PipelineConfig pcfg;
+      pcfg.camera_id = cid;
+      pcfg.camera_name = name;
+      pcfg.camera_model = cam_model;
+      pcfg.extrinsics = ext;
+      FrameMetadata meta;
+      meta.camera_id = cid;
+      meta.capture_time_ns = ts;
+      meta.width = 64;
+      meta.height = 48;
+      meta.stride = 64;
+      Frame f = Frame::Owned(meta, std::vector<uint8_t>(64 * 48, px));
+      FrameResult res;
+      res.camera_id = cid;
+      res.camera_name = name;
+      res.capture_time_ns = ts;
+      res.width = 64;
+      res.height = 48;
+      FrameRecorder rec({.output_dir = multi_dir});
+      ASSERT_TRUE(rec.WriteNow(f, res, pcfg, "sampled"));
+    };
+    write_to("front_left", 0, ext_fl, 2'000'000'000LL, 11);
+    write_to("front_right", 1, ext_fr, 2'000'000'000LL, 22);
+    write_to("front_right", 1, ext_fr, 2'040'000'000LL, 23);
+  }
+  (void)write_sidecar_frame;
+
+  const auto multi_cams = DiscoverRecordedCameras(multi_dir, &err);
+  ASSERT_EQ(multi_cams.size(), 2u) << err;
+
+  {
+    CameraSourceConfig ambig_cfg;
+    ambig_cfg.camera_id = 99;
+    ambig_cfg.name = "unknown_cam";
+    ambig_cfg.width = 64;
+    ambig_cfg.height = 48;
+    ambig_cfg.device_path = multi_dir.string();
+    RecordedCameraSource ambig_src(
+        ambig_cfg, RecordedCameraSource::Pacing::kManual,
+        [&]() { return sim_now; });
+    EXPECT_FALSE(ambig_src.Start());
+    EXPECT_NE(ambig_src.last_error().find("front_left"), std::string::npos);
+    EXPECT_NE(ambig_src.last_error().find("front_right"), std::string::npos);
+  }
+
+  {
+    CameraSourceConfig sel_cfg;
+    sel_cfg.camera_id = 0;
+    sel_cfg.name = "ignored";
+    sel_cfg.width = 64;
+    sel_cfg.height = 48;
+    sel_cfg.device_path = multi_dir.string();
+    RecordedCameraSource sel_src(
+        sel_cfg, RecordedCameraSource::Options{
+                     .pacing = RecordedCameraSource::Pacing::kManual,
+                     .host_clock = [&]() { return sim_now; },
+                     .recording_camera_name = "front_right",
+                     .replay_fps = 100.0,
+                 });
+    std::vector<uint8_t> first_pixels;
+    sel_src.SetFrameCallback([&](const Frame& f) {
+      if (f.holds_image()) first_pixels.push_back(f.data()[0]);
+    });
+    ASSERT_TRUE(sel_src.Start()) << sel_src.last_error();
+    EXPECT_EQ(sel_src.frame_count(), 2u);
+    EXPECT_NEAR(sel_src.NegotiatedMode().fps, 100.0, 1e-6);
+    EXPECT_EQ(sel_src.DeliverUntil(sim_now, 1), 1u);
+    sim_now += 10'000'000LL;
+    EXPECT_EQ(sel_src.DeliverUntil(sim_now, 1), 1u);
+    ASSERT_EQ(first_pixels.size(), 2u);
+    EXPECT_EQ(first_pixels[0], 22);
+    EXPECT_EQ(first_pixels[1], 23);
+    sel_src.Stop();
+  }
+
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(CameraRunnerTest, NormalProcessingImuLookupAndLiveStageSwap) {
+  const auto layout = MakeDefaultDemoFieldLayout(0.1651);
+  const auto cam = gpu_apriltags::CameraModel::make_pinhole(
+      820.0, 820.0, 640.0, 360.0, 1280, 720);
+  const auto ext =
+      CameraExtrinsics::FromXyzYprDeg(0.25, -0.05, 0.50, 0.0, -4.0, 0.0);
+  const double true_yaw = 0.12;
+  const auto T_true = MakeFieldRobotPose(2.6, 3.9, true_yaw, 0.0);
+
+  std::vector<uint8_t> gray;
+  ASSERT_GE(RenderFieldTagsGray8(layout, cam, ext, T_true, gray).size(), 2u);
+
+  const auto rec_dir = UniqueTestTempDir("vision_runner_rec_test");
+  std::filesystem::remove_all(rec_dir);
+  auto recorder = std::make_shared<FrameRecorder>(
+      FrameRecorder::Options{.output_dir = rec_dir, .sample_hz = 100.0});
+
+  int64_t queried_imu_ts = 0;
+  std::vector<CameraRunnerUpdate> updates;
+  std::mutex updates_mu;
+  std::condition_variable updates_cv;
+
+  CameraRunner::Config rcfg;
+  rcfg.pipeline_config.camera_id = 1;
+  rcfg.pipeline_config.camera_name = "front_left";
+  rcfg.pipeline_config.detector.backend = "cpu";
+  rcfg.pipeline_config.detector.min_decision_margin = 15.0;
+  rcfg.pipeline_config.camera_model = cam;
+  rcfg.pipeline_config.extrinsics = ext;
+  rcfg.pipeline_config.layout = layout;
+  rcfg.pipeline_config.latency_offset_ms = 2.0;
+  rcfg.recorder = recorder;
+  rcfg.auto_record = true;
+  rcfg.imu_lookup = [&](int64_t ts_ns) -> std::optional<gpu_apriltags::ImuPrior> {
+    queried_imu_ts = ts_ns;
+    return gpu_apriltags::ImuPrior::make_planar_floor_heading(
+        true_yaw, 0.02, 0.05, 0.0, 0.05);
+  };
+
+  CameraRunner runner(std::move(rcfg));
+  runner.SetOnFrameUpdate([&](const CameraRunnerUpdate& u) {
+    std::lock_guard lk(updates_mu);
+    updates.push_back(u);
+    updates_cv.notify_all();
+  });
+  ASSERT_TRUE(runner.Start());
+
+  FrameMetadata meta;
+  meta.camera_id = 1;
+  meta.sequence_number = 1;
+  meta.capture_time_ns = 1'000'000'000LL;
+  meta.timestamp_kind = TimestampKind::kStartOfExposure;
+  meta.exposure_ns = 6'000'000ULL;
+  meta.width = 1280;
+  meta.height = 720;
+  meta.stride = 1280;
+  meta.format = PixelFormat::kGray8;
+  Frame frame1 = Frame::Owned(meta, gray);
+
+  ASSERT_TRUE(runner.PublishFrame(frame1));
+  {
+    std::unique_lock lk(updates_mu);
+    ASSERT_TRUE(updates_cv.wait_for(lk, std::chrono::seconds(5),
+                                    [&]() { return updates.size() >= 1u; }));
+    EXPECT_EQ(queried_imu_ts, 1'001'000'000LL);
+    EXPECT_EQ(updates[0].frames_captured, 1u);
+    EXPECT_EQ(updates[0].frames_processed, 1u);
+    EXPECT_TRUE(updates[0].result.success);
+    EXPECT_TRUE(updates[0].result.pose.valid);
+    EXPECT_TRUE(updates[0].result.pose.used_imu_prior);
+    EXPECT_EQ(updates[0].result.capture_time_ns, 1'001'000'000LL);
+    EXPECT_TRUE(updates[0].result.objects.empty());
+    ASSERT_NE(updates[0].frame, nullptr);
+  }
+
+  // Live stage swap via runner.pipeline() adds StubMlBackend stage while running.
+  std::string err;
+  ASSERT_TRUE(runner.pipeline()->ConfigureStagesFromSpecs(
+      {
+          PipelineStageSpec{.id = "apriltag", .kind = "apriltag", .enabled = true},
+          PipelineStageSpec{
+              .id = "ml",
+              .kind = "ml_object",
+              .enabled = true,
+              .config = {{"runtime", "stub"},
+                         {"options",
+                          {{"detections",
+                            nlohmann::json::array({{
+                                {"class_id", 0},
+                                {"label", "coral"},
+                                {"confidence", 0.95},
+                                {"bbox_norm", {0.2, 0.3, 0.1, 0.1}},
+                            }})}}}},
+          },
+      },
+      &err))
+      << err;
+
+  meta.sequence_number = 2;
+  meta.capture_time_ns = 1'050'000'000LL;
+  ASSERT_TRUE(runner.PublishFrame(Frame::Owned(meta, gray)));
+  {
+    std::unique_lock lk(updates_mu);
+    ASSERT_TRUE(updates_cv.wait_for(lk, std::chrono::seconds(5),
+                                    [&]() { return updates.size() >= 2u; }));
+    EXPECT_EQ(updates[1].frames_processed, 2u);
+    EXPECT_TRUE(updates[1].result.pose.valid);
+    ASSERT_EQ(updates[1].result.objects.size(), 1u);
+    EXPECT_EQ(updates[1].result.objects[0].label, "coral");
+  }
+
+  runner.Stop();
+  recorder->Flush();
+  EXPECT_GE(recorder->frames_written(), 1u);
+  std::filesystem::remove_all(rec_dir);
+}
+
+TEST(CameraRunnerTest, StartupRecoveryGraceAndStallTracking) {
+  struct GraceMockSource final : public CameraSource {
+    std::atomic<bool> running{false};
+    std::atomic<bool> connected{false};
+    std::atomic<bool> starting{true};
+    std::atomic<bool> recovering{false};
+    FrameCallback fcb;
+    ConnectionCallback ccb;
+
+    uint32_t camera_id() const override { return 0; }
+    std::string device_id() const override { return "mock:grace"; }
+    std::string name() const override { return "grace"; }
+    std::vector<CameraMode> SupportedModes() const override {
+      return {CurrentMode()};
+    }
+    CameraMode CurrentMode() const override {
+      return {64, 48, 30.0, PixelFormat::kGray8};
+    }
+    bool SetMode(const CameraMode&) override { return true; }
+    CameraControls GetControls() const override { return {}; }
+    bool SetControls(const CameraControls&) override { return true; }
+    void SetFrameCallback(FrameCallback cb) override { fcb = std::move(cb); }
+    void SetConnectionCallback(ConnectionCallback cb) override {
+      ccb = std::move(cb);
+    }
+    bool Start() override {
+      running = true;
+      connected = true;
+      return true;
+    }
+    void Stop() override {
+      running = false;
+      connected = false;
+    }
+    bool IsRunning() const override { return running; }
+    bool IsConnected() const override { return connected; }
+    bool IsStarting() const override { return starting; }
+    bool IsRecovering() const override { return recovering; }
+  };
+
+  int64_t now_ns = 1'000'000'000LL;
+  auto mock = std::make_unique<GraceMockSource>();
+  auto* mock_ptr = mock.get();
+
+  CameraRunner::Config rcfg;
+  rcfg.pipeline_config.detector.backend = "cpu";
+  rcfg.pipeline_config.camera_model =
+      gpu_apriltags::CameraModel::make_pinhole(100.0, 100.0, 32.0, 24.0, 64, 48);
+  rcfg.initial_source = std::move(mock);
+  rcfg.clock_fn = [&]() { return now_ns; };
+  rcfg.frame_timeout_ns = 500'000'000LL;
+  rcfg.first_frame_timeout_ns = 3'000'000'000LL;
+  rcfg.startup_grace_ns = 5'000'000'000LL;
+
+  CameraRunner runner(std::move(rcfg));
+  runner.WithSource([](CameraSource* s) {
+    ASSERT_NE(s, nullptr);
+    s->Start();
+  });
+
+  // 1. IsStarting() extends grace to startup_grace_ns (5 s).
+  EXPECT_TRUE(runner.IsStarting());
+  EXPECT_FALSE(runner.IsRecovering());
+  EXPECT_FALSE(runner.IsStalled(now_ns + 4'000'000'000LL));
+  EXPECT_TRUE(runner.IsStalled(now_ns + 5'500'000'000LL));
+
+  // 2. Once connected & IsRecovering() == true, IsStalled() never trips.
+  mock_ptr->starting = false;
+  mock_ptr->recovering = true;
+  EXPECT_FALSE(runner.IsStarting());
+  EXPECT_TRUE(runner.IsRecovering());
+  EXPECT_FALSE(runner.IsStalled(now_ns + 10'000'000'000LL));
+
+  // 3. Deliver a frame, end recovery, and verify normal 500 ms frame timeout.
+  mock_ptr->recovering = false;
+  now_ns += 1'000'000'000LL;
+  FrameMetadata meta;
+  meta.width = 64;
+  meta.height = 48;
+  meta.stride = 64;
+  meta.capture_time_ns = now_ns;
+  mock_ptr->fcb(Frame::Owned(meta, std::vector<uint8_t>(64 * 48, 100)));
+  EXPECT_FALSE(runner.IsStalled(now_ns + 200'000'000LL));
+  EXPECT_TRUE(runner.IsStalled(now_ns + 600'000'000LL));
+  runner.Stop();
+}
+
+TEST(CameraRunnerTest, BoundedStopDetachesWedgedSourceAndClearsCallbacks) {
+  struct WedgedSource final : public CameraSource {
+    std::shared_future<void> release_stop;
+    std::promise<void> entered_stop;
+    std::atomic<bool> stop_called{false};
+    std::atomic<bool> destroyed{false};
+    std::atomic<bool> running{false};
+
+    WedgedSource(std::shared_future<void> rel)
+        : release_stop(std::move(rel)) {}
+    ~WedgedSource() override { destroyed = true; }
+
+    uint32_t camera_id() const override { return 0; }
+    std::string device_id() const override { return "mock:wedged"; }
+    std::string name() const override { return "wedged"; }
+    std::vector<CameraMode> SupportedModes() const override {
+      return {CurrentMode()};
+    }
+    CameraMode CurrentMode() const override {
+      return {64, 48, 30.0, PixelFormat::kGray8};
+    }
+    bool SetMode(const CameraMode&) override { return true; }
+    CameraControls GetControls() const override { return {}; }
+    bool SetControls(const CameraControls&) override { return true; }
+    void SetFrameCallback(FrameCallback) override {}
+    void SetConnectionCallback(ConnectionCallback) override {}
+    bool Start() override {
+      running = true;
+      return true;
+    }
+    void Stop() override {
+      running = false;
+      if (!stop_called.exchange(true)) {
+        entered_stop.set_value();
+      }
+      release_stop.wait();
+    }
+    bool IsRunning() const override { return running; }
+    bool IsConnected() const override { return running; }
+  };
+
+  std::promise<void> release_promise;
+  auto release_future = release_promise.get_future().share();
+  auto wedged = std::make_unique<WedgedSource>(release_future);
+  auto entered_future = wedged->entered_stop.get_future();
+
+  auto callback_sentinel = std::make_shared<int>(42);
+  {
+    CameraRunner::Config rcfg;
+    rcfg.pipeline_config.detector.backend = "cpu";
+    rcfg.pipeline_config.camera_model =
+        gpu_apriltags::CameraModel::make_pinhole(100.0, 100.0, 32.0, 24.0, 64, 48);
+    rcfg.initial_source = std::move(wedged);
+    rcfg.stop_timeout_ms = 50;
+    rcfg.imu_lookup = [callback_sentinel](int64_t) {
+      return std::optional<gpu_apriltags::ImuPrior>{};
+    };
+
+    CameraRunner runner(std::move(rcfg));
+    runner.SetOnFrameUpdate([callback_sentinel](const CameraRunnerUpdate&) {});
+    runner.SetOnDimensionChange([callback_sentinel](uint32_t, uint32_t) {});
+    runner.SetOnConnectionEvent(
+        [callback_sentinel](ConnectionState, std::string_view) {});
+    EXPECT_GT(callback_sentinel.use_count(), 1);
+    ASSERT_TRUE(runner.Start());
+
+    const auto t0 = std::chrono::steady_clock::now();
+    runner.Stop(50);
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0)
+            .count();
+    EXPECT_LT(elapsed_ms, 500);
+    entered_future.wait();
+
+    // All caller callbacks must have been cleared synchronously under lock before
+    // Stop() returned, even while the wedged SourceHolder is still blocked.
+    EXPECT_EQ(callback_sentinel.use_count(), 1);
+  }
+
+  // CameraRunner is destroyed while WedgedSource::Stop() is still blocked.
+  EXPECT_EQ(callback_sentinel.use_count(), 1);
+
+  // Release the wedged source cleanly before test exit.
+  release_promise.set_value();
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+}
+
+TEST(PipelineStageTest, ThrowingStageAndHookFailFrameWithoutCrashing) {
+  class ThrowingStage final : public PipelineStage {
+   public:
+    std::string id() const override { return "boom"; }
+    std::string kind() const override { return "custom"; }
+    void Configure(const nlohmann::json&) override {}
+    void Process(const StageContext&, FrameResult&) override {
+      throw std::runtime_error("synthetic stage explosion");
+    }
+  };
+
+  PipelineConfig cfg;
+  cfg.camera_id = 0;
+  cfg.camera_name = "front-left";
+  cfg.detector.backend = "cpu";
+  cfg.camera_model =
+      gpu_apriltags::CameraModel::make_pinhole(100.0, 100.0, 32.0, 24.0, 64, 48);
+
+  VisionPipeline pipe(cfg);
+  pipe.SetStages({std::make_shared<ThrowingStage>()});
+
+  std::vector<uint8_t> gray(64 * 48, 128u);
+  FrameMetadata meta;
+  meta.width = 64;
+  meta.height = 48;
+  meta.stride = 64;
+  meta.format = PixelFormat::kGray8;
+  meta.capture_time_ns = 1'000'000'000LL;
+  const FrameResult res =
+      pipe.ProcessFrame(Frame::Borrowed(meta, gray.data(), gray.size()));
+  EXPECT_FALSE(res.success);
+  EXPECT_FALSE(res.pose.valid);
+  EXPECT_EQ(res.pose_trust, "invalid");
+  EXPECT_NE(res.error_message.find("synthetic stage explosion"),
+            std::string::npos);
+
+  // Also test throwing custom hook after a clean stage.
+  VisionPipeline hook_pipe(cfg);
+  hook_pipe.AddCustomDetector(
+      "bad_hook",
+      [](const Frame&, const uint8_t*) -> std::vector<GenericDetection> {
+        throw std::runtime_error("hook exploded");
+      });
+  const FrameResult hres =
+      hook_pipe.ProcessFrame(Frame::Borrowed(meta, gray.data(), gray.size()));
+  EXPECT_FALSE(hres.success);
+  EXPECT_FALSE(hres.pose.valid);
+  EXPECT_NE(hres.error_message.find("hook exploded"), std::string::npos);
+}
+
+TEST(PipelineStageTest, ZeroEnabledStagesReturnsUnsuccessfulInvalidResult) {
+  const auto layout = MakeDefaultDemoFieldLayout(0.1651);
+  const auto cam_model = gpu_apriltags::CameraModel::make_pinhole(
+      820.0, 820.0, 640.0, 360.0, 1280, 720);
+  const auto extrinsics =
+      CameraExtrinsics::FromXyzYprDeg(0.25, 0.0, 0.50, 0.0, -5.0, 0.0);
+
+  PipelineConfig cfg;
+  cfg.camera_id = 0;
+  cfg.camera_name = "front-left";
+  cfg.detector.backend = "cpu";
+  cfg.camera_model = cam_model;
+  cfg.extrinsics = extrinsics;
+  cfg.layout = layout;
+
+  VisionPipeline pipe(cfg);
+  pipe.SetStages({});
+
+  std::vector<uint8_t> gray;
+  RenderFieldTagsGray8(layout, cam_model, extrinsics,
+                       MakeFieldRobotPose(2.5, 4.0, 0.0, 0.0), gray);
+  FrameMetadata meta;
+  meta.width = 1280;
+  meta.height = 720;
+  meta.stride = 1280;
+  meta.format = PixelFormat::kGray8;
+  meta.capture_time_ns = 1'000'000'000LL;
+
+  const FrameResult res =
+      pipe.ProcessFrame(Frame::Borrowed(meta, gray.data(), gray.size()));
+  EXPECT_FALSE(res.success);
+  EXPECT_FALSE(res.pose.valid);
+  EXPECT_EQ(res.pose_trust, "invalid");
+  EXPECT_FALSE(res.error_message.empty());
+}
+
+TEST(RecordingSourceTest, MultiBootRecordingsSortChronologicallyByWallClock) {
+  const auto tmp_dir = UniqueTestTempDir("vision_multiboot_replay_test");
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  auto write_frame = [&](const std::string& stem, int64_t capture_ns,
+                         uint8_t fill_val) {
+    std::vector<uint8_t> gray(64 * 48, fill_val);
+    const auto bmp = EncodeGray8Bmp(gray.data(), 64, 48, 64);
+    {
+      std::ofstream out(tmp_dir / (stem + ".bmp"), std::ios::binary);
+      out.write(reinterpret_cast<const char*>(bmp.data()),
+                static_cast<std::streamsize>(bmp.size()));
+    }
+    nlohmann::json meta = {
+        {"camera_id", 0},
+        {"camera_name", "front-left"},
+        {"capture_ns", capture_ns},
+        {"width", 64},
+        {"height", 48},
+    };
+    std::ofstream jout(tmp_dir / (stem + ".json"));
+    jout << meta.dump(2);
+  };
+
+  // Boot 1 at 10:00:00Z has monotonic uptime 500 s; Boot 2 at 11:00:00Z
+  // rebooted so its monotonic uptime reset to 10 s (smaller raw PTS!).
+  write_frame("20261208T100000Z_00000000500000000000_front_left_sampled",
+              500'000'000'000LL, 40u);
+  write_frame("20261208T100000Z_00000000500040000000_front_left_sampled",
+              500'040'000'000LL, 80u);
+  write_frame("20261208T110000Z_00000000010000000000_front_left_sampled",
+              10'000'000'000LL, 160u);
+  write_frame("20261208T110000Z_00000000010040000000_front_left_sampled",
+              10'040'000'000LL, 220u);
+
+  CameraSourceConfig scfg;
+  scfg.camera_id = 0;
+  scfg.name = "front-left";
+  scfg.device_path = tmp_dir.string();
+  scfg.width = 64;
+  scfg.height = 48;
+  scfg.fps = 25.0;
+
+  RecordedCameraSource::Options opts;
+  opts.pacing = RecordedCameraSource::Pacing::kManual;
+  opts.loop = false;
+  opts.replay_fps = 0.0;
+  opts.recording_camera_name = "front-left";
+
+  RecordedCameraSource src(scfg, opts);
+  std::vector<uint8_t> observed_fills;
+  std::vector<int64_t> observed_ts;
+  src.SetFrameCallback([&](const Frame& f) {
+    observed_fills.push_back(f.data()[0]);
+    observed_ts.push_back(f.capture_time_ns());
+  });
+  ASSERT_TRUE(src.Start());
+  for (int step = 0; step < 20 && observed_fills.size() < 4u; ++step) {
+    src.DeliverUntil(1'000'000'000LL + step * 40'000'000LL, 4);
+  }
+  src.Stop();
+
+  ASSERT_EQ(observed_fills.size(), 4u);
+  EXPECT_EQ(observed_fills[0], 40u);
+  EXPECT_EQ(observed_fills[1], 80u);
+  EXPECT_EQ(observed_fills[2], 160u);
+  EXPECT_EQ(observed_fills[3], 220u);
+  // Emitted capture timestamps stay strictly monotonic even across reboot reset!
+  ASSERT_EQ(observed_ts.size(), 4u);
+  for (size_t i = 1; i < observed_ts.size(); ++i) {
+    EXPECT_GT(observed_ts[i], observed_ts[i - 1]);
+  }
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(PersistenceTest,
+     DefaultCameraAndPipelineConfigHaveAbsentExtrinsicsAndRefusePose) {
+  CameraConfigEntry default_cam;
+  EXPECT_FALSE(default_cam.extrinsics.has_value());
+  EXPECT_FALSE(default_cam.HasValidExtrinsics());
+  const auto cam_json = default_cam.ToJson();
+  EXPECT_TRUE(cam_json.at("extrinsics").is_null());
+  EXPECT_FALSE(cam_json.at("extrinsics_valid").get<bool>());
+
+  PipelineConfig default_pcfg;
+  EXPECT_FALSE(default_pcfg.extrinsics.has_value());
+  EXPECT_FALSE(default_pcfg.HasValidExtrinsics());
+
+  const auto layout = MakeDefaultDemoFieldLayout(0.1651);
+  const auto cam_model = gpu_apriltags::CameraModel::make_pinhole(
+      820.0, 820.0, 640.0, 360.0, 1280, 720);
+  // Render using zero-initialized identity CameraExtrinsics{} (the old default)
+  // so reverting PipelineConfig::extrinsics to CameraExtrinsics{} causes
+  // VisionPipeline::ProcessFrame to compute a valid pose and fail this test.
+  const CameraExtrinsics zero_ext{};
+  const auto T_true = MakeFieldRobotPose(2.6, 4.0, 0.0, 0.0);
+  std::vector<uint8_t> tag_gray;
+  ASSERT_GE(
+      RenderFieldTagsGray8(layout, cam_model, zero_ext, T_true, tag_gray).size(),
+      2u);
+
+  FrameMetadata meta;
+  meta.width = 1280;
+  meta.height = 720;
+  meta.stride = 1280;
+  meta.format = PixelFormat::kGray8;
+  meta.capture_time_ns = steady_now_ns();
+  const Frame frame = Frame::Borrowed(meta, tag_gray.data(), tag_gray.size());
+
+  PipelineConfig pcfg;
+  pcfg.detector.backend = "cpu";
+  pcfg.detector.min_decision_margin = 15.0;
+  pcfg.camera_model = cam_model;
+  pcfg.layout = layout;
+  VisionPipeline pipe(pcfg);
+  const auto res = pipe.ProcessFrame(frame);
+  EXPECT_TRUE(res.success);
+  EXPECT_FALSE(res.pose.valid);
+  EXPECT_EQ(res.pose_trust, "invalid");
+  EXPECT_EQ(res.error_message, "invalid_extrinsics");
+
+  const auto sidecar = BuildFrameSidecarJson(res, pcfg, "sampled");
+  EXPECT_TRUE(sidecar.at("mounting").is_null());
+}
+
+TEST(RecordedCameraSourceTest,
+     DiscoverRecordedCamerasRejectsPartialAndNullMounting) {
+  const auto tmp_dir = UniqueTestTempDir("vision_rec_partial_mount_test");
+  std::filesystem::remove_all(tmp_dir);
+
+  auto write_case = [&](const std::string& sub,
+                        const nlohmann::json& mounting_val) {
+    const auto dir = tmp_dir / sub;
+    std::filesystem::create_directories(dir);
+    std::vector<uint8_t> gray(64 * 48, 128u);
+    const auto bmp = EncodeGray8Bmp(gray.data(), 64, 48, 64);
+    {
+      std::ofstream out(dir / "0001.bmp", std::ios::binary);
+      out.write(reinterpret_cast<const char*>(bmp.data()),
+                static_cast<std::streamsize>(bmp.size()));
+    }
+    nlohmann::json meta = {
+        {"camera_id", 0},
+        {"camera_name", "front-left"},
+        {"capture_ns", 1'000'000'000LL},
+        {"width", 64},
+        {"height", 48},
+        {"mounting", mounting_val},
+    };
+    std::ofstream jout(dir / "0001.json");
+    jout << meta.dump(2);
+    return dir;
+  };
+
+  std::string err;
+  {
+    const auto dir = write_case("null_mount", nullptr);
+    const auto cams = DiscoverRecordedCameras(dir, &err);
+    ASSERT_EQ(cams.size(), 1u) << err;
+    EXPECT_FALSE(cams[0].extrinsics.has_value());
+  }
+  {
+    const auto dir = write_case("partial_yaw", {{"yaw_deg", 5.0}});
+    const auto cams = DiscoverRecordedCameras(dir, &err);
+    ASSERT_EQ(cams.size(), 1u) << err;
+    EXPECT_FALSE(cams[0].extrinsics.has_value());
+  }
+  {
+    const auto dir =
+        write_case("partial_xyz", {{"x_m", 0.25}, {"y_m", 0.0}, {"z_m", 0.5}});
+    const auto cams = DiscoverRecordedCameras(dir, &err);
+    ASSERT_EQ(cams.size(), 1u) << err;
+    EXPECT_FALSE(cams[0].extrinsics.has_value());
+  }
+  {
+    const auto dir = write_case(
+        "full_mount", {{"x_m", 0.25},
+                       {"y_m", -0.10},
+                       {"z_m", 0.48},
+                       {"roll_deg", 0.0},
+                       {"pitch_deg", -5.0},
+                       {"yaw_deg", 10.0}});
+    const auto cams = DiscoverRecordedCameras(dir, &err);
+    ASSERT_EQ(cams.size(), 1u) << err;
+    ASSERT_TRUE(cams[0].extrinsics.has_value());
+    EXPECT_NEAR(cams[0].extrinsics->x_m, 0.25, 1e-9);
+    EXPECT_NEAR(cams[0].extrinsics->yaw_rad, 10.0 * kPi / 180.0, 1e-9);
+  }
+
+  std::filesystem::remove_all(tmp_dir);
+}
 
 }  // namespace
 }  // namespace vision

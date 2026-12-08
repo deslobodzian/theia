@@ -16,6 +16,48 @@ export interface FieldRenderOptions {
   showCovariance?: boolean;
   showCameraPoses?: boolean;
   truth?: Pose2d | null;
+  /** Live monotonic fused pose age in ms; triggers staleness veil above staleThresholdMs. */
+  fusedAgeMs?: number;
+  /** Threshold in ms before a valid fused pose is veiled as stale (default 500). */
+  staleThresholdMs?: number;
+}
+
+export interface CovarianceEllipseGeometry {
+  rxMeters: number;
+  ryMeters: number;
+  rxPx: number;
+  ryPx: number;
+  rotationCanvasRad: number;
+}
+
+export function computeCovarianceEllipse(
+  fusion: Pick<FusionState, 'x_std_m' | 'y_std_m' | 'cov_xy_m2'>,
+  pxPerMeter: number,
+): CovarianceEllipseGeometry {
+  const sx = Math.max(0, Number.isFinite(fusion.x_std_m) ? fusion.x_std_m : 0);
+  const sy = Math.max(0, Number.isFinite(fusion.y_std_m) ? fusion.y_std_m : 0);
+  const cxy =
+    typeof fusion.cov_xy_m2 === 'number' && Number.isFinite(fusion.cov_xy_m2)
+      ? fusion.cov_xy_m2
+      : 0;
+  const cxx = sx * sx;
+  const cyy = sy * sy;
+  const trace = cxx + cyy;
+  const diff = cxx - cyy;
+  const disc = Math.hypot(diff, 2 * cxy);
+  const lambda1 = Math.max(0, (trace + disc) * 0.5);
+  const lambda2 = Math.max(0, (trace - disc) * 0.5);
+  const rxMeters = 3 * Math.sqrt(lambda1);
+  const ryMeters = 3 * Math.sqrt(lambda2);
+  const rotationCanvasRad =
+    cxy === 0 && cxx >= cyy ? 0 : -0.5 * Math.atan2(2 * cxy, diff);
+  return {
+    rxMeters,
+    ryMeters,
+    rxPx: Math.max(2, rxMeters * pxPerMeter),
+    ryPx: Math.max(2, ryMeters * pxPerMeter),
+    rotationCanvasRad,
+  };
 }
 
 interface FieldPalette {
@@ -501,22 +543,40 @@ export function renderFieldCanvas(
   const labelMinY = marginTop + 4;
   const labelMaxY = ch - 26;
 
-  // 5. Fused Pose + 3-sigma Covariance Ellipse
+  // 5. Fused Pose + Unclamped Rotated 3-sigma Covariance Ellipse
+  const staleThreshold = options.staleThresholdMs ?? 500;
+  const isFusedStale = Boolean(
+    fusion?.valid &&
+      options.fusedAgeMs !== undefined &&
+      options.fusedAgeMs > staleThreshold,
+  );
+
   if (fusion?.valid) {
     const rx = fx(fusion.pose_2d.x_m);
     const ry = fy(fusion.pose_2d.y_m);
 
     if (showCovariance) {
-      const covRx = Math.max(8, Math.min(1.8, Math.max(0.1, fusion.x_std_m * 3)) * pxPerMeter);
-      const covRy = Math.max(8, Math.min(1.8, Math.max(0.1, fusion.y_std_m * 3)) * pxPerMeter);
+      const cov = computeCovarianceEllipse(fusion, pxPerMeter);
       ctx.save();
       ctx.beginPath();
-      ctx.ellipse(rx, ry, covRx, covRy, 0, 0, Math.PI * 2);
-      ctx.fillStyle = fusion.disagreement_alert
-        ? 'rgba(200, 30, 58, 0.14)'
-        : pal.covFill;
+      ctx.ellipse(
+        rx,
+        ry,
+        cov.rxPx,
+        cov.ryPx,
+        cov.rotationCanvasRad,
+        0,
+        Math.PI * 2,
+      );
+      ctx.fillStyle =
+        fusion.disagreement_alert || isFusedStale
+          ? 'rgba(200, 30, 58, 0.14)'
+          : pal.covFill;
       ctx.fill();
-      ctx.strokeStyle = fusion.disagreement_alert ? pal.faultColor : pal.covStroke;
+      ctx.strokeStyle =
+        fusion.disagreement_alert || isFusedStale
+          ? pal.faultColor
+          : pal.covStroke;
       ctx.lineWidth = 1.5;
       ctx.setLineDash([4, 3]);
       ctx.stroke();
@@ -531,8 +591,14 @@ export function renderFieldCanvas(
     drawRoundedRect(ctx, -side * 0.5, -side * 0.5, side, side, 4);
     ctx.fillStyle = pal.fusedFill;
     ctx.fill();
-    ctx.strokeStyle = fusion.disagreement_alert ? pal.faultColor : pal.fusedStroke;
+    ctx.strokeStyle =
+      fusion.disagreement_alert || isFusedStale
+        ? pal.faultColor
+        : pal.fusedStroke;
     ctx.lineWidth = 2.4;
+    if (isFusedStale) {
+      ctx.setLineDash([5, 3]);
+    }
     ctx.stroke();
 
     // Forward chevron pointing +X
@@ -541,7 +607,10 @@ export function renderFieldCanvas(
     ctx.lineTo(side * 0.14, -side * 0.25);
     ctx.lineTo(side * 0.14, side * 0.25);
     ctx.closePath();
-    ctx.fillStyle = fusion.disagreement_alert ? pal.faultColor : pal.fusedStroke;
+    ctx.fillStyle =
+      fusion.disagreement_alert || isFusedStale
+        ? pal.faultColor
+        : pal.fusedStroke;
     ctx.fill();
     ctx.restore();
 
@@ -557,7 +626,9 @@ export function renderFieldCanvas(
       ry - Math.max(28, 0.62 * pxPerMeter),
       pal.pillBg,
       pal.inkPrimary,
-      fusion.disagreement_alert ? pal.faultColor : pal.fusedStroke,
+      fusion.disagreement_alert || isFusedStale
+        ? pal.faultColor
+        : pal.fusedStroke,
       11,
       MONO_FONT,
       cw,
@@ -723,6 +794,34 @@ export function renderFieldCanvas(
       MONO_FONT,
       cw,
       ch,
+    );
+  }
+
+  // 7b. Staleness Veil when valid fused pose stops updating
+  if (isFusedStale) {
+    ctx.save();
+    ctx.fillStyle = 'rgba(14, 19, 25, 0.46)';
+    ctx.fillRect(originX, originY - drawH, drawW, drawH);
+    ctx.strokeStyle = pal.faultColor;
+    ctx.lineWidth = 2.5;
+    ctx.strokeRect(originX, originY - drawH, drawW, drawH);
+    ctx.restore();
+
+    drawLabelPill(
+      ctx,
+      `STALE FUSED POSE (${Math.round(options.fusedAgeMs!)} ms)`,
+      originX + drawW * 0.5,
+      originY - drawH * 0.5,
+      isDark ? 'rgba(200, 30, 58, 0.94)' : '#C81E3A',
+      '#FFFFFF',
+      '#FFFFFF',
+      12,
+      MONO_FONT,
+      cw,
+      ch,
+      placedPills,
+      labelMinY,
+      labelMaxY,
     );
   }
 

@@ -14,6 +14,8 @@ import {
 } from './components/TrustSafetyHeader';
 import {useVisionSnapshot, useVisionStore} from './store/visionStore';
 import type {
+  CalibrationImportFormat,
+  CalibrationIoFormat,
   CalibrationStartRequest,
   CameraConfigPatch,
   CameraState,
@@ -133,15 +135,20 @@ export function App() {
   }, []);
 
   const handleToggleMatchLock = useCallback(
-    async (locked: boolean) => {
-      const next = await store.setMatchLock(locked);
+    async (
+      locked: boolean,
+      opts?: {unlockToken?: string; confirm?: boolean},
+    ) => {
+      const next = await store.setMatchLock(locked, opts);
       if (next) {
         setAnnouncement(
           locked
             ? 'Match Lock enabled. All configuration edits are locked.'
             : 'Match Lock unlocked. Editing is enabled.',
         );
+        return true;
       }
+      return false;
     },
     [store],
   );
@@ -305,6 +312,47 @@ export function App() {
     return list ?? [];
   }, [store]);
 
+  const handleDeleteCalibrationSample = useCallback(
+    async (stableKey: string, sampleId: number) => {
+      const res = await store.deleteCalibrationSample(stableKey, sampleId);
+      if (res?.ok) {
+        setAnnouncement(`Deleted calibration sample #${sampleId}.`);
+      }
+    },
+    [store],
+  );
+
+  const handleExportCalibrationJson = useCallback(
+    async (
+      stableKey: string,
+      format: CalibrationIoFormat,
+      width?: number,
+      height?: number,
+    ) => {
+      const doc = await store.exportCalibrationJson(stableKey, format, width, height);
+      if (doc) {
+        setAnnouncement(`Exported ${format} calibration JSON.`);
+      }
+      return doc;
+    },
+    [store],
+  );
+
+  const handleImportCalibrationJson = useCallback(
+    async (
+      stableKey: string,
+      format: CalibrationImportFormat,
+      data: unknown,
+    ) => {
+      const res = await store.importCalibrationJson(stableKey, format, data);
+      if (res?.ok) {
+        setAnnouncement(`Imported calibration for ${res.resolution}.`);
+      }
+      return res;
+    },
+    [store],
+  );
+
   const isLocked = ui.isMatchLocked;
 
   return (
@@ -317,6 +365,7 @@ export function App() {
         snapshot={snapshot}
         connectionState={ui.connectionState}
         transportMode={ui.transportMode}
+        lastUpdateLocalMs={ui.lastUpdateLocalMs}
         activePage={activePage}
         selectedCameraName={selectedCamera?.name ?? null}
         lastError={ui.lastError}
@@ -395,6 +444,9 @@ export function App() {
             onCalibrateCancel={async (k) => {
               await store.calibrateCancel(k);
             }}
+            onCalibrateDeleteSample={handleDeleteCalibrationSample}
+            onCalibrateExportJson={handleExportCalibrationJson}
+            onCalibrateImportJson={handleImportCalibrationJson}
           />
         ) : activePage === 'field' ? (
           <FieldFusionView

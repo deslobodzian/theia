@@ -1,13 +1,17 @@
 import {
-  decodeVisPacket,
+  decodeVis2Packet,
   type AppSnapshot,
+  type CalibrationImportFormat,
+  type CalibrationIoFormat,
   type CalibrationStartRequest,
   type CameraConfigPatch,
   type ConnectionState,
   type CopyFromCameraRequest,
+  type DeleteCalibrationSampleResponse,
   type FaultScenarioId,
   type FieldLayoutRequest,
   type FusionConfigPatch,
+  type ImportCalibrationResponse,
   type Nt4ConfigPatch,
   type RecordedEntry,
   type SnapshotCaptureResponse,
@@ -31,6 +35,7 @@ export interface VisionTransportCallbacks {
   onSnapshot: (snapshot: AppSnapshot) => void;
   onPacket: (packet: Vis2Packet) => void;
   onConnectionChange: (state: ConnectionState) => void;
+  onLinkActivity?: (localMs: number) => void;
   onError?: (error: Error) => void;
 }
 
@@ -61,11 +66,29 @@ export interface VisionTransport {
   calibrateCapture(stableKey: string): Promise<AppSnapshot>;
   calibrateSolve(stableKey: string): Promise<AppSnapshot>;
   calibrateCancel(stableKey: string): Promise<AppSnapshot>;
+  deleteCalibrationSample(
+    cameraKey: string,
+    sampleId: number,
+  ): Promise<DeleteCalibrationSampleResponse>;
+  exportCalibrationJson(
+    cameraKey: string,
+    format: CalibrationIoFormat,
+    width?: number,
+    height?: number,
+  ): Promise<Record<string, unknown>>;
+  importCalibrationJson(
+    cameraKey: string,
+    format: CalibrationImportFormat,
+    data: unknown,
+  ): Promise<ImportCalibrationResponse>;
 
   saveConfig(): Promise<AppSnapshot>;
   exportConfig(): Promise<Record<string, unknown>>;
   importConfig(config: Record<string, unknown>): Promise<AppSnapshot>;
-  setMatchLock(locked: boolean): Promise<AppSnapshot>;
+  setMatchLock(
+    locked: boolean,
+    opts?: {unlockToken?: string; confirm?: boolean},
+  ): Promise<AppSnapshot>;
 
   updateNt4(patch: Nt4ConfigPatch): Promise<AppSnapshot>;
   updateFusion(patch: FusionConfigPatch): Promise<AppSnapshot>;
@@ -90,6 +113,10 @@ export interface LiveTransportOptions {
   maxBackoffMs?: number;
   /** Background state refresh poll interval in ms (default 2500). */
   statePollMs?: number;
+  /** HTTP request timeout in ms (default 5000). */
+  requestTimeoutMs?: number;
+  /** WebSocket silence timeout in ms before declaring reconnecting (default 2000). */
+  wsSilenceTimeoutMs?: number;
 }
 
 /**
@@ -105,6 +132,8 @@ export class LiveVisionTransport implements VisionTransport {
   private readonly minBackoffMs: number;
   private readonly maxBackoffMs: number;
   private readonly statePollMs: number;
+  private readonly requestTimeoutMs: number;
+  private readonly wsSilenceTimeoutMs: number;
 
   private callbacks: VisionTransportCallbacks | null = null;
   private ws: WebSocket | null = null;
@@ -112,6 +141,8 @@ export class LiveVisionTransport implements VisionTransport {
   private backoffMs: number;
   private reconnectTimer: number | null = null;
   private pollTimer: number | null = null;
+  private wsWatchTimer: number | null = null;
+  private lastWsActivityMs = 0;
   private pollInFlight = false;
   private hasConnectedOnce = false;
 
@@ -124,6 +155,8 @@ export class LiveVisionTransport implements VisionTransport {
     this.minBackoffMs = options.minBackoffMs ?? 250;
     this.maxBackoffMs = options.maxBackoffMs ?? 5000;
     this.statePollMs = options.statePollMs ?? 2500;
+    this.requestTimeoutMs = options.requestTimeoutMs ?? 5000;
+    this.wsSilenceTimeoutMs = options.wsSilenceTimeoutMs ?? 2000;
     this.backoffMs = this.minBackoffMs;
   }
 
@@ -133,27 +166,37 @@ export class LiveVisionTransport implements VisionTransport {
     this.stopped = false;
     this.backoffMs = this.minBackoffMs;
     this.hasConnectedOnce = false;
+    this.lastWsActivityMs = performance.now();
 
     this.callbacks.onConnectionChange('connecting');
     void this.pollStateQuietly();
     this.connectWebSocket();
 
-    if (typeof window !== 'undefined' && this.statePollMs > 0) {
-      this.pollTimer = window.setInterval(() => {
+    if (this.statePollMs > 0) {
+      this.pollTimer = globalThis.setInterval(() => {
         void this.pollStateQuietly();
       }, this.statePollMs);
+    }
+    if (this.wsSilenceTimeoutMs > 0) {
+      this.wsWatchTimer = globalThis.setInterval(() => {
+        this.checkWsSilence();
+      }, 500);
     }
   }
 
   stop(): void {
     this.stopped = true;
-    if (this.reconnectTimer !== null && typeof window !== 'undefined') {
-      window.clearTimeout(this.reconnectTimer);
+    if (this.reconnectTimer !== null) {
+      globalThis.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    if (this.pollTimer !== null && typeof window !== 'undefined') {
-      window.clearInterval(this.pollTimer);
+    if (this.pollTimer !== null) {
+      globalThis.clearInterval(this.pollTimer);
       this.pollTimer = null;
+    }
+    if (this.wsWatchTimer !== null) {
+      globalThis.clearInterval(this.wsWatchTimer);
+      this.wsWatchTimer = null;
     }
     if (this.ws) {
       const sock = this.ws;
@@ -226,6 +269,9 @@ export class LiveVisionTransport implements VisionTransport {
       if (this.stopped || this.ws !== sock) return;
       this.backoffMs = this.minBackoffMs;
       this.hasConnectedOnce = true;
+      const now = performance.now();
+      this.lastWsActivityMs = now;
+      this.callbacks?.onLinkActivity?.(now);
       this.callbacks?.onConnectionChange('connected');
       this.sendStreamSelection();
       void this.pollStateQuietly();
@@ -233,20 +279,31 @@ export class LiveVisionTransport implements VisionTransport {
 
     sock.onmessage = (ev: MessageEvent) => {
       if (this.stopped || this.ws !== sock) return;
+      const now = performance.now();
+      this.lastWsActivityMs = now;
       if (ev.data instanceof ArrayBuffer) {
-        const pkt = decodeVisPacket(ev.data);
+        const pkt = decodeVis2Packet(ev.data);
         if (pkt) {
+          this.callbacks?.onLinkActivity?.(now);
           this.callbacks?.onPacket(pkt);
         }
         return;
       }
       if (typeof ev.data === 'string') {
         try {
-          const msg = JSON.parse(ev.data) as {
+          const raw = JSON.parse(ev.data) as unknown;
+          if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+            return;
+          }
+          const msg = raw as {
             type?: string;
+            timestamp_ms?: number;
             snapshot?: AppSnapshot;
           };
-          if (msg.type === 'state' && msg.snapshot) {
+          if (msg.type === 'heartbeat') {
+            this.callbacks?.onLinkActivity?.(now);
+          } else if (msg.type === 'state' && msg.snapshot && typeof msg.snapshot === 'object') {
+            this.callbacks?.onLinkActivity?.(now);
             this.callbacks?.onSnapshot(msg.snapshot);
           }
         } catch {
@@ -271,12 +328,34 @@ export class LiveVisionTransport implements VisionTransport {
     };
   }
 
+  checkWsSilence(nowMs = performance.now()): boolean {
+    if (this.stopped || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    if (nowMs - this.lastWsActivityMs <= this.wsSilenceTimeoutMs) {
+      return false;
+    }
+    const sock = this.ws;
+    this.ws = null;
+    sock.onopen = null;
+    sock.onmessage = null;
+    sock.onerror = null;
+    sock.onclose = null;
+    try {
+      sock.close();
+    } catch {
+      // Ignore close errors on dead socket
+    }
+    this.callbacks?.onConnectionChange('reconnecting');
+    this.scheduleReconnect();
+    return true;
+  }
+
   private scheduleReconnect(): void {
     if (this.stopped || this.reconnectTimer !== null) return;
-    if (typeof window === 'undefined') return;
     const delay = this.backoffMs;
     this.backoffMs = Math.min(this.maxBackoffMs, this.backoffMs * 2);
-    this.reconnectTimer = window.setTimeout(() => {
+    this.reconnectTimer = globalThis.setTimeout(() => {
       this.reconnectTimer = null;
       this.connectWebSocket();
     }, delay);
@@ -303,9 +382,17 @@ export class LiveVisionTransport implements VisionTransport {
     body?: unknown,
   ): Promise<T> {
     const url = `${this.httpBaseUrl}${path}`;
+    const controller =
+      typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId =
+      controller && this.requestTimeoutMs > 0
+        ? globalThis.setTimeout(() => controller.abort(), this.requestTimeoutMs)
+        : null;
+
     const init: RequestInit = {
       method,
       cache: 'no-store',
+      ...(controller ? {signal: controller.signal} : {}),
     };
     if (body !== undefined) {
       init.headers = {'Content-Type': 'application/json'};
@@ -316,11 +403,17 @@ export class LiveVisionTransport implements VisionTransport {
     try {
       res = await fetch(url, init);
     } catch (err) {
-      const msg =
-        err instanceof Error
+      const isTimeout = err instanceof Error && err.name === 'AbortError';
+      const msg = isTimeout
+        ? `Vision server request timed out after ${this.requestTimeoutMs} ms`
+        : err instanceof Error
           ? `Vision server unreachable: ${err.message}`
           : 'Vision server unreachable';
       throw new TransportError(0, msg, false);
+    } finally {
+      if (timeoutId !== null) {
+        globalThis.clearTimeout(timeoutId);
+      }
     }
 
     if (!res.ok) {
@@ -335,6 +428,16 @@ export class LiveVisionTransport implements VisionTransport {
         if (errJson.match_lock) locked = true;
       } catch {
         // Non-JSON error body
+      }
+      if (res.status === 403) {
+        if (detail === 'unlock_token_required') {
+          detail =
+            'Match Lock change rejected (403): remote Match Lock changes require a provisioned unlock token (or use localhost/SSH).';
+        } else if (detail === 'invalid_unlock_token') {
+          detail = 'Match Lock change rejected (403): invalid unlock token.';
+        } else if (detail === 'confirm_unlock_required') {
+          detail = 'Unlock rejected (403): explicit unlock confirmation is required.';
+        }
       }
       if (locked && !detail.toLowerCase().includes('lock')) {
         detail = `Match Lock is active — unlock before changing settings (${detail}).`;
@@ -478,6 +581,50 @@ export class LiveVisionTransport implements VisionTransport {
     return snap;
   }
 
+  async deleteCalibrationSample(
+    cameraKey: string,
+    sampleId: number,
+  ): Promise<DeleteCalibrationSampleResponse> {
+    return this.requestJson<DeleteCalibrationSampleResponse>(
+      'DELETE',
+      this.camPath(
+        cameraKey,
+        `/calibrate/samples/${encodeURIComponent(String(sampleId))}`,
+      ),
+    );
+  }
+
+  async exportCalibrationJson(
+    cameraKey: string,
+    format: CalibrationIoFormat,
+    width?: number,
+    height?: number,
+  ): Promise<Record<string, unknown>> {
+    const params = new URLSearchParams({format});
+    if (width !== undefined && Number.isFinite(width)) {
+      params.set('width', String(Math.round(width)));
+    }
+    if (height !== undefined && Number.isFinite(height)) {
+      params.set('height', String(Math.round(height)));
+    }
+    return this.requestJson<Record<string, unknown>>(
+      'GET',
+      this.camPath(cameraKey, `/calibrate/export?${params.toString()}`),
+    );
+  }
+
+  async importCalibrationJson(
+    cameraKey: string,
+    format: CalibrationImportFormat,
+    data: unknown,
+  ): Promise<ImportCalibrationResponse> {
+    return this.requestJson<ImportCalibrationResponse>(
+      'POST',
+      this.camPath(cameraKey, '/calibrate/import'),
+      {format, data},
+    );
+  }
+
   async saveConfig(): Promise<AppSnapshot> {
     const snap = await this.requestJson<AppSnapshot>('POST', '/api/config/save', {});
     this.callbacks?.onSnapshot(snap);
@@ -498,11 +645,25 @@ export class LiveVisionTransport implements VisionTransport {
     return snap;
   }
 
-  async setMatchLock(locked: boolean): Promise<AppSnapshot> {
+  async setMatchLock(
+    locked: boolean,
+    opts?: {unlockToken?: string; confirm?: boolean},
+  ): Promise<AppSnapshot> {
+    const payload: {
+      locked: boolean;
+      unlock_token?: string;
+      confirm?: boolean;
+    } = {locked};
+    if (opts?.unlockToken !== undefined) {
+      payload.unlock_token = opts.unlockToken;
+    }
+    if (!locked && opts?.confirm !== undefined) {
+      payload.confirm = opts.confirm;
+    }
     const snap = await this.requestJson<AppSnapshot>(
       'POST',
       '/api/config/match-lock',
-      {locked},
+      payload,
     );
     this.callbacks?.onSnapshot(snap);
     return snap;

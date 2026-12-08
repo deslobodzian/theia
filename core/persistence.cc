@@ -1,4 +1,5 @@
 #include "core/persistence.hpp"
+#include "core/pipeline_stage.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -15,6 +16,15 @@
 
 namespace vision {
 namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+constexpr double kTwoPi = 2.0 * kPi;
+constexpr double kDegToRad = kPi / 180.0;
+
+double NormalizeAngleRad(double rad) noexcept {
+  if (rad >= -kPi && rad <= kPi) return rad;
+  return std::clamp(std::remainder(rad, kTwoPi), -kPi, kPi);
+}
 
 bool IsFiniteNumber(const nlohmann::json& j, double* out) {
   if (!j.is_number()) return false;
@@ -44,7 +54,7 @@ bool DistortionModelFromString(std::string_view s,
     return true;
   }
   if (s == "brown_conrady" || s == "BrownConrady" || s == "opencv" ||
-      s == "plumb_bob") {
+      s == "plumb_bob" || s == "radtan" || s == "rational_polynomial") {
     *out = gpu_apriltags::DistortionModel::BrownConrady;
     return true;
   }
@@ -54,6 +64,174 @@ bool DistortionModelFromString(std::string_view s,
     return true;
   }
   return false;
+}
+
+std::string ToLowerAscii(std::string_view s) {
+  std::string out(s);
+  for (char& c : out) {
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  }
+  return out;
+}
+
+bool ParseCameraMatrix3x3(const nlohmann::json& mat, double& fx, double& fy,
+                          double& cx, double& cy, std::string* error,
+                          const char* field_name) {
+  if (!mat.is_object()) {
+    if (error) *error = std::string(field_name) + " must be a JSON object";
+    return false;
+  }
+  if (!mat.contains("rows") || !mat["rows"].is_number_integer() ||
+      !mat.contains("cols") || !mat["cols"].is_number_integer() ||
+      mat["rows"].get<int>() != 3 || mat["cols"].get<int>() != 3) {
+    if (error) *error = std::string(field_name) + " must have rows=3 and cols=3";
+    return false;
+  }
+  if (!mat.contains("data") || !mat["data"].is_array() ||
+      mat["data"].size() != 9) {
+    if (error) *error = std::string(field_name) + ".data must be a 9-element array";
+    return false;
+  }
+  double d[9]{};
+  for (size_t i = 0; i < 9; ++i) {
+    if (!IsFiniteNumber(mat["data"][i], &d[i])) {
+      if (error) {
+        *error = std::string(field_name) + ".data contains non-finite value";
+      }
+      return false;
+    }
+  }
+  if (!(d[0] > 0.0) || !(d[4] > 0.0)) {
+    if (error) *error = std::string(field_name) + " fx and fy must be positive";
+    return false;
+  }
+  if (std::abs(d[1]) > 1e-3 || std::abs(d[3]) > 1e-6 ||
+      std::abs(d[6]) > 1e-6 || std::abs(d[7]) > 1e-6 ||
+      std::abs(d[8] - 1.0) > 1e-3) {
+    if (error) {
+      *error = std::string(field_name) +
+               " must be a standard pinhole intrinsic matrix [fx,0,cx; 0,fy,cy; 0,0,1]";
+    }
+    return false;
+  }
+  fx = d[0];
+  cx = d[2];
+  fy = d[4];
+  cy = d[5];
+  return true;
+}
+
+bool ParseDistCoeffsVector(const nlohmann::json& vec,
+                           std::vector<double>& coeffs, std::string* error,
+                           const char* field_name) {
+  if (!vec.is_object()) {
+    if (error) *error = std::string(field_name) + " must be a JSON object";
+    return false;
+  }
+  if (!vec.contains("data") || !vec["data"].is_array()) {
+    if (error) *error = std::string(field_name) + ".data must be an array";
+    return false;
+  }
+  const auto& arr = vec["data"];
+  if (vec.contains("rows") || vec.contains("cols")) {
+    if (!vec.contains("rows") || !vec["rows"].is_number_integer() ||
+        !vec.contains("cols") || !vec["cols"].is_number_integer()) {
+      if (error) {
+        *error = std::string(field_name) + " rows and cols must be integers";
+      }
+      return false;
+    }
+    const int64_t r = vec["rows"].get<int64_t>();
+    const int64_t c = vec["cols"].get<int64_t>();
+    if (r <= 0 || c <= 0 || (r != 1 && c != 1) ||
+        static_cast<size_t>(r * c) != arr.size()) {
+      if (error) {
+        *error = std::string(field_name) +
+                 " rows/cols dimensions do not match data length";
+      }
+      return false;
+    }
+  }
+  coeffs.resize(arr.size());
+  for (size_t i = 0; i < arr.size(); ++i) {
+    if (!IsFiniteNumber(arr[i], &coeffs[i])) {
+      if (error) {
+        *error = std::string(field_name) + ".data contains non-finite value";
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
+std::vector<double> DistCoeffsVectorForModel(
+    const gpu_apriltags::CameraModel& cam) {
+  if (cam.distortion_model == gpu_apriltags::DistortionModel::KannalaBrandt) {
+    return {cam.fisheye_k[0], cam.fisheye_k[1], cam.fisheye_k[2],
+            cam.fisheye_k[3]};
+  }
+  if (cam.distortion_model == gpu_apriltags::DistortionModel::None) {
+    return {0.0, 0.0, 0.0, 0.0, 0.0};
+  }
+  if (cam.k4 != 0.0 || cam.k5 != 0.0 || cam.k6 != 0.0) {
+    return {cam.k1, cam.k2, cam.p1, cam.p2, cam.k3, cam.k4, cam.k5, cam.k6};
+  }
+  return {cam.k1, cam.k2, cam.p1, cam.p2, cam.k3};
+}
+
+bool ApplyDistCoeffsToModel(gpu_apriltags::DistortionModel model,
+                            const std::vector<double>& coeffs,
+                            gpu_apriltags::CameraModel& cam,
+                            std::string* error) {
+  cam.distortion_model = model;
+  if (model == gpu_apriltags::DistortionModel::KannalaBrandt) {
+    if (coeffs.size() != 4) {
+      if (error) {
+        *error = "Kannala-Brandt fisheye distortion requires exactly 4 coefficients (k1..k4)";
+      }
+      return false;
+    }
+    cam.fisheye_k = {coeffs[0], coeffs[1], coeffs[2], coeffs[3]};
+    return true;
+  }
+  if (model == gpu_apriltags::DistortionModel::None) {
+    if (!coeffs.empty() && coeffs.size() != 4 && coeffs.size() != 5 &&
+        coeffs.size() != 8) {
+      if (error) *error = "invalid pinhole dist_coeffs length";
+      return false;
+    }
+    for (double v : coeffs) {
+      if (std::abs(v) > 1e-12) {
+        if (error) {
+          *error = "pinhole distortion_model cannot have non-zero distortion coefficients";
+        }
+        return false;
+      }
+    }
+    return true;
+  }
+  // BrownConrady
+  if (coeffs.empty()) {
+    cam.distortion_model = gpu_apriltags::DistortionModel::None;
+    return true;
+  }
+  if (coeffs.size() != 4 && coeffs.size() != 5 && coeffs.size() != 8) {
+    if (error) {
+      *error = "Brown-Conrady distortion requires 4, 5, or 8 coefficients";
+    }
+    return false;
+  }
+  cam.k1 = coeffs[0];
+  cam.k2 = coeffs[1];
+  cam.p1 = coeffs[2];
+  cam.p2 = coeffs[3];
+  if (coeffs.size() >= 5) cam.k3 = coeffs[4];
+  if (coeffs.size() == 8) {
+    cam.k4 = coeffs[5];
+    cam.k5 = coeffs[6];
+    cam.k6 = coeffs[7];
+  }
+  return true;
 }
 
 uint64_t Fnv1a64(std::string_view data) noexcept {
@@ -82,11 +260,170 @@ bool WriteAllFd(int fd, const char* data, size_t len) {
 
 std::string QualityLabelFromReprojError(double reproj_error_px) {
   if (!std::isfinite(reproj_error_px) || reproj_error_px < 0.0) {
-    return "Poor";
+    return "Unknown";
   }
   if (reproj_error_px < 0.35) return "Good";
-  if (reproj_error_px < 0.80) return "Fair";
+  if (reproj_error_px < kPoorCalibrationRmsThresholdPx) return "Fair";
   return "Poor";
+}
+
+bool IsPoorCalibrationQuality(const CalibrationRecord& rec) noexcept {
+  if (rec.quality_label == "Poor" || rec.quality_label == "Uncalibrated") {
+    return true;
+  }
+  if (std::isfinite(rec.reproj_error_px) &&
+      rec.reproj_error_px >= kPoorCalibrationRmsThresholdPx) {
+    return true;
+  }
+  if (std::isfinite(rec.held_out_reproj_error_px) &&
+      rec.held_out_reproj_error_px >= kPoorCalibrationRmsThresholdPx) {
+    return true;
+  }
+  return false;
+}
+
+bool ValidateNonFoldingCameraModel(
+    const gpu_apriltags::CameraModel& cam,
+    const std::vector<std::array<double, 2>>& extra_check_points,
+    std::string* err) {
+  const double W = static_cast<double>(cam.width);
+  const double H = static_cast<double>(cam.height);
+  if (!(W > 0.0 && H > 0.0) || !std::isfinite(cam.fx) ||
+      !std::isfinite(cam.fy) || !std::isfinite(cam.cx) ||
+      !std::isfinite(cam.cy)) {
+    if (err) *err = "non-finite camera intrinsics";
+    return false;
+  }
+  if (cam.fx < 0.15 * W || cam.fx > 10.0 * W || cam.fy < 0.15 * H ||
+      cam.fy > 10.0 * H) {
+    if (err) *err = "focal length out of physically plausible bounds";
+    return false;
+  }
+  if (cam.cx < -0.25 * W || cam.cx > 1.25 * W || cam.cy < -0.25 * H ||
+      cam.cy > 1.25 * H) {
+    if (err) *err = "principal point outside plausible bounds";
+    return false;
+  }
+
+  std::vector<std::array<double, 2>> check_pts;
+  if (cam.distortion_model != gpu_apriltags::DistortionModel::KannalaBrandt) {
+    check_pts = {
+        {0.5 * W, 0.0},
+        {W - 1.0, 0.5 * H},
+        {0.5 * W, H - 1.0},
+        {0.0, 0.5 * H},
+        {0.0, 0.0},
+        {W - 1.0, 0.0},
+        {W - 1.0, H - 1.0},
+        {0.0, H - 1.0},
+    };
+  } else if (!extra_check_points.empty()) {
+    double max_obs_rd = 0.0;
+    check_pts.reserve(extra_check_points.size() + 8);
+    for (const auto& pt : extra_check_points) {
+      check_pts.push_back(pt);
+      const double rd =
+          std::hypot((pt[0] - cam.cx) / cam.fx, (pt[1] - cam.cy) / cam.fy);
+      max_obs_rd = std::max(max_obs_rd, rd);
+    }
+    const double margin_rd = max_obs_rd * 1.05;
+    if (margin_rd > 1e-4) {
+      for (int k = 0; k < 8; ++k) {
+        const double ang =
+            static_cast<double>(k) * (3.14159265358979323846 / 4.0);
+        const double u = std::clamp(cam.cx + cam.fx * margin_rd * std::cos(ang),
+                                    0.0, W - 1.0);
+        const double v = std::clamp(cam.cy + cam.fy * margin_rd * std::sin(ang),
+                                    0.0, H - 1.0);
+        check_pts.push_back({u, v});
+      }
+    }
+  } else {
+    // Imported fisheye model with no sample points: probe center + 8-point
+    // interior circle covering 70% of the inscribed image radius.
+    const double radius = 0.35 * std::min(W, H);
+    check_pts.push_back({std::clamp(cam.cx, 0.0, W - 1.0),
+                         std::clamp(cam.cy, 0.0, H - 1.0)});
+    for (int k = 0; k < 8; ++k) {
+      const double ang =
+          static_cast<double>(k) * (3.14159265358979323846 / 4.0);
+      const double u = std::clamp(cam.cx + radius * std::cos(ang), 0.0, W - 1.0);
+      const double v = std::clamp(cam.cy + radius * std::sin(ang), 0.0, H - 1.0);
+      check_pts.push_back({u, v});
+    }
+  }
+
+  double max_ray_r = 0.0;
+  for (const auto& uv : check_pts) {
+    const auto ray = cam.unproject(uv[0], uv[1]);
+    if (!std::isfinite(ray[0]) || !std::isfinite(ray[1]) ||
+        !std::isfinite(ray[2]) || !(ray[2] > 0.0)) {
+      if (err) *err = "camera model failed unproject validity check";
+      return false;
+    }
+    const auto pr = cam.project(ray);
+    if (!pr.valid || std::hypot(pr.u - uv[0], pr.v - uv[1]) > 2.0) {
+      if (err) *err = "camera model folds or fails corner unproject round-trip";
+      return false;
+    }
+    max_ray_r = std::max(max_ray_r, std::hypot(ray[0], ray[1]));
+  }
+  if (!std::isfinite(max_ray_r) || max_ray_r > 25.0) {
+    if (err) *err = "camera model corner unprojection diverges";
+    return false;
+  }
+
+  if (cam.distortion_model == gpu_apriltags::DistortionModel::BrownConrady) {
+    const std::array<std::array<double, 2>, 4> corners = {{
+        {0.0, 0.0},
+        {W - 1.0, 0.0},
+        {W - 1.0, H - 1.0},
+        {0.0, H - 1.0},
+    }};
+    for (int c = 0; c < 4; ++c) {
+      const auto ray = cam.unproject(corners[static_cast<size_t>(c)][0],
+                                     corners[static_cast<size_t>(c)][1]);
+      double prev_r_px = -1.0;
+      for (int s = 1; s <= 4; ++s) {
+        const double frac = 0.25 * static_cast<double>(s);
+        const double nx = frac * ray[0];
+        const double ny = frac * ray[1];
+        double xd = 0.0, yd = 0.0;
+        std::array<double, 4> Jd{};
+        cam.distort_normalized(nx, ny, xd, yd, &Jd);
+        const double det_j = Jd[0] * Jd[3] - Jd[1] * Jd[2];
+        if (!std::isfinite(det_j) || det_j <= 0.05) {
+          if (err) *err = "Brown-Conrady model folds inside image frame";
+          return false;
+        }
+        const double r_px = std::hypot(cam.fx * xd, cam.fy * yd);
+        if (!std::isfinite(r_px) || r_px <= prev_r_px) {
+          if (err) *err = "Brown-Conrady distortion is non-monotone";
+          return false;
+        }
+        prev_r_px = r_px;
+      }
+    }
+  } else if (cam.distortion_model ==
+             gpu_apriltags::DistortionModel::KannalaBrandt) {
+    const double max_theta = std::atan(max_ray_r);
+    for (int s = 1; s <= 8; ++s) {
+      const double theta = max_theta * (static_cast<double>(s) / 8.0);
+      const double t2 = theta * theta;
+      const double t4 = t2 * t2;
+      const double t6 = t4 * t2;
+      const double t8 = t4 * t4;
+      const double dtheta_d = 1.0 + 3.0 * cam.fisheye_k[0] * t2 +
+                              5.0 * cam.fisheye_k[1] * t4 +
+                              7.0 * cam.fisheye_k[2] * t6 +
+                              9.0 * cam.fisheye_k[3] * t8;
+      if (!std::isfinite(dtheta_d) || dtheta_d <= 0.05) {
+        if (err) *err = "Kannala-Brandt fisheye model folds inside FOV";
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 std::string CurrentUtcIso8601() {
@@ -376,30 +713,113 @@ nlohmann::json CameraExtrinsicsToJson(const CameraExtrinsics& ext) {
   };
 }
 
-bool CameraExtrinsicsFromJson(const nlohmann::json& j, CameraExtrinsics* out,
-                              std::string* error) {
-  if (!out) return false;
+std::optional<CameraExtrinsics> ParseOrMergeCameraExtrinsicsJson(
+    const nlohmann::json& j, const std::optional<CameraExtrinsics>& base,
+    std::string* error) {
   if (!j.is_object()) {
     if (error) *error = "extrinsics must be a JSON object";
-    return false;
+    return std::nullopt;
   }
-  CameraExtrinsics e = *out;
-  auto read_d = [&](const char* k, double& v) -> bool {
+  const bool has_base = vision::HasValidExtrinsics(base);
+  if (!has_base) {
+    const bool has_x = j.contains("x_m");
+    const bool has_y = j.contains("y_m");
+    const bool has_z = j.contains("z_m");
+    const bool has_roll = j.contains("roll_rad") || j.contains("roll_deg");
+    const bool has_pitch = j.contains("pitch_rad") || j.contains("pitch_deg");
+    const bool has_yaw = j.contains("yaw_rad") || j.contains("yaw_deg");
+    if (!has_x || !has_y || !has_z || !has_roll || !has_pitch || !has_yaw) {
+      if (error) {
+        *error =
+            "camera extrinsics are absent or invalid; all six fields "
+            "(x_m, y_m, z_m, roll, pitch, yaw) are required";
+      }
+      return std::nullopt;
+    }
+  }
+  CameraExtrinsics e = has_base ? *base : CameraExtrinsics{};
+  auto read_bounded = [&](const char* k, double& v, double min_v,
+                          double max_v) -> bool {
     if (!j.contains(k)) return true;
-    if (!IsFiniteNumber(j[k], &v)) {
+    double parsed = 0.0;
+    if (!IsFiniteNumber(j[k], &parsed)) {
       if (error) {
         *error = std::string("extrinsics.") + k + " must be a finite number";
       }
       return false;
     }
+    if (parsed < min_v || parsed > max_v) {
+      if (error) {
+        *error = std::string("extrinsics.") + k + " out of range";
+      }
+      return false;
+    }
+    v = parsed;
     return true;
   };
-  if (!read_d("x_m", e.x_m) || !read_d("y_m", e.y_m) || !read_d("z_m", e.z_m) ||
-      !read_d("roll_rad", e.roll_rad) || !read_d("pitch_rad", e.pitch_rad) ||
-      !read_d("yaw_rad", e.yaw_rad)) {
+  auto read_angle = [&](const char* rad_k, const char* deg_k,
+                        double& v) -> bool {
+    double rad_val = v;
+    double deg_val = 0.0;
+    const bool has_rad = j.contains(rad_k);
+    const bool has_deg = j.contains(deg_k);
+    if (has_rad && !IsFiniteNumber(j[rad_k], &rad_val)) {
+      if (error) {
+        *error = std::string("extrinsics.") + rad_k + " must be a finite number";
+      }
+      return false;
+    }
+    if (has_deg && !IsFiniteNumber(j[deg_k], &deg_val)) {
+      if (error) {
+        *error = std::string("extrinsics.") + deg_k + " must be a finite number";
+      }
+      return false;
+    }
+    if (has_rad) {
+      v = NormalizeAngleRad(rad_val);
+    } else if (has_deg) {
+      v = NormalizeAngleRad(deg_val * kDegToRad);
+    }
+    return true;
+  };
+  if (!read_bounded("x_m", e.x_m, -kMaxExtrinsicsTranslationM,
+                    kMaxExtrinsicsTranslationM) ||
+      !read_bounded("y_m", e.y_m, -kMaxExtrinsicsTranslationM,
+                    kMaxExtrinsicsTranslationM) ||
+      !read_bounded("z_m", e.z_m, -kMaxExtrinsicsTranslationM,
+                    kMaxExtrinsicsTranslationM) ||
+      !read_angle("roll_rad", "roll_deg", e.roll_rad) ||
+      !read_angle("pitch_rad", "pitch_deg", e.pitch_rad) ||
+      !read_angle("yaw_rad", "yaw_deg", e.yaw_rad)) {
+    return std::nullopt;
+  }
+  if (!IsValidExtrinsics(e)) {
+    if (error) *error = "extrinsics values are invalid";
+    return std::nullopt;
+  }
+  return e;
+}
+
+bool CameraExtrinsicsFromJson(const nlohmann::json& j, CameraExtrinsics* out,
+                              std::string* error) {
+  if (!out) return false;
+  auto parsed = ParseOrMergeCameraExtrinsicsJson(j, *out, error);
+  if (!parsed.has_value()) return false;
+  *out = *parsed;
+  return true;
+}
+
+bool ApplyCameraExtrinsicsUpdate(const nlohmann::json& j,
+                                 CameraConfigEntry* entry,
+                                 std::string* error) {
+  if (!entry) return false;
+  auto parsed = ParseOrMergeCameraExtrinsicsJson(j, entry->extrinsics, error);
+  if (!parsed.has_value()) {
     return false;
   }
-  *out = e;
+  entry->extrinsics = *parsed;
+  entry->raw_invalid_extrinsics.reset();
+  entry->extrinsics_error.clear();
   return true;
 }
 
@@ -457,13 +877,73 @@ bool StreamSettingsFromJson(const nlohmann::json& j, StreamSettings* out,
   return true;
 }
 
+bool HasEnabledAprilTagStage(
+    const std::vector<PipelineStageSpec>& specs) noexcept {
+  for (const auto& s : specs) {
+    if (s.enabled && s.kind == "apriltag") return true;
+  }
+  return false;
+}
+
+bool PipelineStageSpecFromJson(const nlohmann::json& j, PipelineStageSpec* out,
+                               std::string* error) {
+  if (!out) return false;
+  if (!j.is_object()) {
+    if (error) *error = "pipeline stage spec must be a JSON object";
+    return false;
+  }
+  PipelineStageSpec spec;
+  if (!j.contains("kind") || !j["kind"].is_string() ||
+      j["kind"].get<std::string>().empty()) {
+    if (error) *error = "pipeline stage kind must be a non-empty string";
+    return false;
+  }
+  spec.kind = j["kind"].get<std::string>();
+  if (!IsRegisteredPipelineStageKind(spec.kind)) {
+    if (error) *error = "unknown pipeline stage kind: " + spec.kind;
+    return false;
+  }
+  if (j.contains("id")) {
+    if (!j["id"].is_string() || j["id"].get<std::string>().empty()) {
+      if (error) *error = "pipeline stage id must be a non-empty string";
+      return false;
+    }
+    spec.id = j["id"].get<std::string>();
+  } else {
+    spec.id = spec.kind;
+  }
+  if (j.contains("enabled")) {
+    if (!j["enabled"].is_boolean()) {
+      if (error) *error = "pipeline stage enabled must be boolean";
+      return false;
+    }
+    spec.enabled = j["enabled"].get<bool>();
+  }
+  if (j.contains("config")) {
+    if (!j["config"].is_object()) {
+      if (error) *error = "pipeline stage config must be a JSON object";
+      return false;
+    }
+    spec.config = j["config"];
+  }
+  *out = std::move(spec);
+  return true;
+}
+
 nlohmann::json CalibrationRecord::ToJson() const {
   nlohmann::json j = CameraModelToJson(camera_model);
   j["camera_model"] = CameraModelToJson(camera_model);
   j["reproj_error_px"] = reproj_error_px;
+  j["held_out_reproj_error_px"] = held_out_reproj_error_px;
+  j["max_corner_uncertainty_px"] = max_corner_uncertainty_px;
+  j["fx_uncertainty_px"] = fx_uncertainty_px;
+  j["fy_uncertainty_px"] = fy_uncertainty_px;
+  j["cx_uncertainty_px"] = cx_uncertainty_px;
+  j["cy_uncertainty_px"] = cy_uncertainty_px;
   j["quality_label"] = quality_label;
   j["timestamp_iso"] = timestamp_iso;
   j["sample_count"] = sample_count;
+  j["imported"] = imported;
   return j;
 }
 
@@ -482,21 +962,73 @@ bool CalibrationRecordFromJson(const nlohmann::json& j, CalibrationRecord* out,
   if (!CameraModelFromJson(model_json, &rec.camera_model, error)) {
     return false;
   }
+  if (j.contains("imported")) {
+    if (!j["imported"].is_boolean()) {
+      if (error) *error = "calibration.imported must be a boolean";
+      return false;
+    }
+    rec.imported = j["imported"].get<bool>();
+  }
+  const bool explicit_unknown_label =
+      j.contains("quality_label") && j["quality_label"].is_string() &&
+      j["quality_label"].get<std::string>() == "Unknown";
   if (j.contains("reproj_error_px")) {
-    if (!IsFiniteNumber(j["reproj_error_px"], &rec.reproj_error_px) ||
-        rec.reproj_error_px < 0.0) {
+    if (!IsFiniteNumber(j["reproj_error_px"], &rec.reproj_error_px)) {
+      if (error) *error = "calibration.reproj_error_px must be a finite number";
+      return false;
+    }
+    const bool label_missing_or_unknown =
+        !j.contains("quality_label") || explicit_unknown_label;
+    const bool allow_unknown_sentinel =
+        (rec.reproj_error_px == -1.0) && label_missing_or_unknown;
+    if (rec.reproj_error_px < 0.0 && !allow_unknown_sentinel) {
       if (error) *error = "calibration.reproj_error_px must be non-negative";
       return false;
     }
   }
+  // When reproj_error_px is omitted, CalibrationRecord defaults to -1.0 (Unknown).
+  if (j.contains("held_out_reproj_error_px")) {
+    if (!IsFiniteNumber(j["held_out_reproj_error_px"],
+                        &rec.held_out_reproj_error_px)) {
+      if (error) {
+        *error = "calibration.held_out_reproj_error_px must be a finite number";
+      }
+      return false;
+    }
+  }
+  auto read_nonneg_unc = [&](const char* key, double& dst) -> bool {
+    if (!j.contains(key)) return true;
+    if (!IsFiniteNumber(j[key], &dst) || dst < 0.0) {
+      if (error) {
+        *error = std::string("calibration.") + key + " must be non-negative";
+      }
+      return false;
+    }
+    return true;
+  };
+  if (!read_nonneg_unc("max_corner_uncertainty_px",
+                       rec.max_corner_uncertainty_px) ||
+      !read_nonneg_unc("fx_uncertainty_px", rec.fx_uncertainty_px) ||
+      !read_nonneg_unc("fy_uncertainty_px", rec.fy_uncertainty_px) ||
+      !read_nonneg_unc("cx_uncertainty_px", rec.cx_uncertainty_px) ||
+      !read_nonneg_unc("cy_uncertainty_px", rec.cy_uncertainty_px)) {
+    return false;
+  }
   if (j.contains("quality_label") && j["quality_label"].is_string()) {
     rec.quality_label = j["quality_label"].get<std::string>();
     if (rec.quality_label != "Good" && rec.quality_label != "Fair" &&
-        rec.quality_label != "Poor" && rec.quality_label != "Uncalibrated") {
+        rec.quality_label != "Poor" && rec.quality_label != "Unknown" &&
+        rec.quality_label != "Uncalibrated") {
       if (error) {
-        *error = "calibration.quality_label must be Good, Fair, Poor, or Uncalibrated";
+        *error =
+            "calibration.quality_label must be Good, Fair, Poor, Unknown, or Uncalibrated";
       }
       return false;
+    }
+    // Missing or unknown-sentinel RMS cannot claim Good or Fair quality.
+    if (rec.reproj_error_px < 0.0 && rec.quality_label != "Poor" &&
+        rec.quality_label != "Uncalibrated") {
+      rec.quality_label = "Unknown";
     }
   } else {
     rec.quality_label = QualityLabelFromReprojError(rec.reproj_error_px);
@@ -525,6 +1057,240 @@ bool CalibrationRecordFromJson(const nlohmann::json& j, CalibrationRecord* out,
   return true;
 }
 
+nlohmann::json ExportOpenCvCalibrationJson(const CalibrationRecord& rec) {
+  const auto& cam = rec.camera_model;
+  const std::vector<double> dist = DistCoeffsVectorForModel(cam);
+  return {
+      {"image_width", cam.width},
+      {"image_height", cam.height},
+      {"camera_matrix",
+       {{"rows", 3},
+        {"cols", 3},
+        {"data",
+         {cam.fx, 0.0, cam.cx, 0.0, cam.fy, cam.cy, 0.0, 0.0, 1.0}}}},
+      {"dist_coeffs",
+       {{"rows", 1},
+        {"cols", static_cast<int>(dist.size())},
+        {"data", dist}}},
+      {"distortion_model", DistortionModelToString(cam.distortion_model)},
+  };
+}
+
+bool ImportOpenCvCalibrationJson(const nlohmann::json& j,
+                                 CalibrationRecord* out, std::string* error) {
+  if (!out) return false;
+  if (!j.is_object()) {
+    if (error) *error = "OpenCV calibration JSON must be an object";
+    return false;
+  }
+  if (!j.contains("image_width") || !j["image_width"].is_number_integer() ||
+      !j.contains("image_height") || !j["image_height"].is_number_integer()) {
+    if (error) {
+      *error = "OpenCV calibration requires integer image_width and image_height";
+    }
+    return false;
+  }
+  const int64_t w = j["image_width"].get<int64_t>();
+  const int64_t h = j["image_height"].get<int64_t>();
+  if (w <= 0 || h <= 0 || w > 16384 || h > 16384) {
+    if (error) *error = "OpenCV calibration dimensions out of valid range";
+    return false;
+  }
+  if (!j.contains("camera_matrix")) {
+    if (error) *error = "OpenCV calibration missing camera_matrix";
+    return false;
+  }
+  gpu_apriltags::CameraModel cam;
+  cam.width = static_cast<int>(w);
+  cam.height = static_cast<int>(h);
+  if (!ParseCameraMatrix3x3(j["camera_matrix"], cam.fx, cam.fy, cam.cx, cam.cy,
+                            error, "camera_matrix")) {
+    return false;
+  }
+  if (!j.contains("dist_coeffs")) {
+    if (error) *error = "OpenCV calibration missing dist_coeffs";
+    return false;
+  }
+  std::vector<double> coeffs;
+  if (!ParseDistCoeffsVector(j["dist_coeffs"], coeffs, error, "dist_coeffs")) {
+    return false;
+  }
+
+  gpu_apriltags::DistortionModel model =
+      gpu_apriltags::DistortionModel::BrownConrady;
+  if (j.contains("distortion_model")) {
+    if (!j["distortion_model"].is_string() ||
+        !DistortionModelFromString(j["distortion_model"].get<std::string>(),
+                                   &model)) {
+      if (error) *error = "OpenCV calibration unknown distortion_model";
+      return false;
+    }
+  }
+  if (!ApplyDistCoeffsToModel(model, coeffs, cam, error)) {
+    return false;
+  }
+  if (!ValidateNonFoldingCameraModel(cam, {}, error)) {
+    return false;
+  }
+
+  CalibrationRecord rec;
+  rec.camera_model = cam;
+  rec.imported = true;
+  if (j.contains("reproj_error_px")) {
+    if (!IsFiniteNumber(j["reproj_error_px"], &rec.reproj_error_px) ||
+        rec.reproj_error_px < 0.0) {
+      if (error) *error = "OpenCV calibration reproj_error_px must be non-negative";
+      return false;
+    }
+    rec.quality_label = QualityLabelFromReprojError(rec.reproj_error_px);
+    if (IsPoorCalibrationQuality(rec)) {
+      if (error) {
+        *error = "OpenCV calibration quality is Poor (reproj_error_px=" +
+                 std::to_string(rec.reproj_error_px) + " >= " +
+                 std::to_string(kPoorCalibrationRmsThresholdPx) +
+                 " px); refusing to import poor calibration";
+      }
+      return false;
+    }
+  } else {
+    rec.reproj_error_px = -1.0;
+    rec.quality_label = "Unknown";
+  }
+  rec.timestamp_iso = CurrentUtcIso8601();
+  *out = std::move(rec);
+  return true;
+}
+
+nlohmann::json ExportPhotonVisionCalibrationJson(const CalibrationRecord& rec) {
+  const auto& cam = rec.camera_model;
+  const std::vector<double> dist = DistCoeffsVectorForModel(cam);
+  const char* lens_model =
+      (cam.distortion_model == gpu_apriltags::DistortionModel::KannalaBrandt)
+          ? "LENSMODEL_OPENCV_FISHEYE"
+          : "LENSMODEL_OPENCV";
+  return {
+      {"resolution", {{"width", cam.width}, {"height", cam.height}}},
+      {"cameraIntrinsics",
+       {{"rows", 3},
+        {"cols", 3},
+        {"type", 6},
+        {"data",
+         {cam.fx, 0.0, cam.cx, 0.0, cam.fy, cam.cy, 0.0, 0.0, 1.0}}}},
+      {"distCoeffs",
+       {{"rows", 1},
+        {"cols", static_cast<int>(dist.size())},
+        {"type", 6},
+        {"data", dist}}},
+      {"calRMSE", rec.reproj_error_px},
+      {"lensModel", lens_model},
+  };
+}
+
+bool ImportPhotonVisionCalibrationJson(const nlohmann::json& j,
+                                       CalibrationRecord* out,
+                                       std::string* error) {
+  if (!out) return false;
+  if (!j.is_object()) {
+    if (error) *error = "PhotonVision calibration JSON must be an object";
+    return false;
+  }
+  if (!j.contains("resolution") || !j["resolution"].is_object()) {
+    if (error) *error = "PhotonVision calibration missing resolution object";
+    return false;
+  }
+  const auto& res = j["resolution"];
+  if (!res.contains("width") || !res["width"].is_number_integer() ||
+      !res.contains("height") || !res["height"].is_number_integer()) {
+    if (error) {
+      *error = "PhotonVision resolution requires integer width and height";
+    }
+    return false;
+  }
+  const int64_t w = res["width"].get<int64_t>();
+  const int64_t h = res["height"].get<int64_t>();
+  if (w <= 0 || h <= 0 || w > 16384 || h > 16384) {
+    if (error) *error = "PhotonVision resolution dimensions out of valid range";
+    return false;
+  }
+  if (!j.contains("cameraIntrinsics")) {
+    if (error) *error = "PhotonVision calibration missing cameraIntrinsics";
+    return false;
+  }
+  gpu_apriltags::CameraModel cam;
+  cam.width = static_cast<int>(w);
+  cam.height = static_cast<int>(h);
+  if (!ParseCameraMatrix3x3(j["cameraIntrinsics"], cam.fx, cam.fy, cam.cx,
+                            cam.cy, error, "cameraIntrinsics")) {
+    return false;
+  }
+  if (!j.contains("distCoeffs")) {
+    if (error) *error = "PhotonVision calibration missing distCoeffs";
+    return false;
+  }
+  std::vector<double> coeffs;
+  if (!ParseDistCoeffsVector(j["distCoeffs"], coeffs, error, "distCoeffs")) {
+    return false;
+  }
+
+  gpu_apriltags::DistortionModel model =
+      gpu_apriltags::DistortionModel::BrownConrady;
+  if (j.contains("lensModel")) {
+    if (!j["lensModel"].is_string()) {
+      if (error) *error = "PhotonVision lensModel must be a string";
+      return false;
+    }
+    const std::string lm = ToLowerAscii(j["lensModel"].get<std::string>());
+    if (lm == "lensmodel_opencv_fisheye" || lm == "opencv_fisheye" ||
+        lm == "fisheye" || lm == "kannala_brandt" || lm == "equidistant") {
+      model = gpu_apriltags::DistortionModel::KannalaBrandt;
+    } else if (lm == "lensmodel_opencv" || lm == "opencv" ||
+               lm == "brown_conrady" || lm == "plumb_bob") {
+      model = gpu_apriltags::DistortionModel::BrownConrady;
+    } else if (lm == "pinhole" || lm == "none") {
+      model = gpu_apriltags::DistortionModel::None;
+    } else {
+      if (error) {
+        *error = "PhotonVision unknown lensModel: " +
+                 j["lensModel"].get<std::string>();
+      }
+      return false;
+    }
+  }
+  if (!ApplyDistCoeffsToModel(model, coeffs, cam, error)) {
+    return false;
+  }
+  if (!ValidateNonFoldingCameraModel(cam, {}, error)) {
+    return false;
+  }
+
+  CalibrationRecord rec;
+  rec.camera_model = cam;
+  rec.imported = true;
+  if (j.contains("calRMSE")) {
+    if (!IsFiniteNumber(j["calRMSE"], &rec.reproj_error_px) ||
+        rec.reproj_error_px < 0.0) {
+      if (error) *error = "PhotonVision calRMSE must be non-negative";
+      return false;
+    }
+    rec.quality_label = QualityLabelFromReprojError(rec.reproj_error_px);
+    if (IsPoorCalibrationQuality(rec)) {
+      if (error) {
+        *error = "PhotonVision calibration quality is Poor (calRMSE=" +
+                 std::to_string(rec.reproj_error_px) + " >= " +
+                 std::to_string(kPoorCalibrationRmsThresholdPx) +
+                 " px); refusing to import poor calibration";
+      }
+      return false;
+    }
+  } else {
+    rec.reproj_error_px = -1.0;
+    rec.quality_label = "Unknown";
+  }
+  rec.timestamp_iso = CurrentUtcIso8601();
+  *out = std::move(rec);
+  return true;
+}
+
 std::string CameraConfigEntry::ResolutionKey(uint32_t width, uint32_t height) {
   return std::to_string(width) + "x" + std::to_string(height);
 }
@@ -536,11 +1302,27 @@ const CalibrationRecord* CameraConfigEntry::FindCalibration(
   return &it->second;
 }
 
+const CalibrationRecord* CameraConfigEntry::FindUsableCalibration(
+    uint32_t width, uint32_t height) const noexcept {
+  const CalibrationRecord* cal = FindCalibration(width, height);
+  if (!cal || IsPoorCalibrationQuality(*cal)) return nullptr;
+  return cal;
+}
+
 nlohmann::json CameraConfigEntry::ToJson() const {
   nlohmann::json cals = nlohmann::json::object();
   for (const auto& [res_key, rec] : calibrations) {
     cals[res_key] = rec.ToJson();
   }
+  nlohmann::json stages = nlohmann::json::array();
+  if (!pipeline_stages_valid && raw_invalid_pipeline_stages.has_value()) {
+    stages = *raw_invalid_pipeline_stages;
+  } else {
+    for (const auto& s : pipeline_stages) {
+      stages.push_back(s.ToJson());
+    }
+  }
+  const bool ext_valid = HasValidExtrinsics();
   return {
       {"stable_key", stable_key},
       {"name", name},
@@ -549,8 +1331,15 @@ nlohmann::json CameraConfigEntry::ToJson() const {
       {"requested_mode", CameraModeToJson(requested_mode)},
       {"controls", CameraControlsToJson(controls)},
       {"detector", detector.ToJson()},
+      {"pipeline_stages", std::move(stages)},
       {"stream", stream.ToJson()},
-      {"extrinsics", CameraExtrinsicsToJson(extrinsics)},
+      {"extrinsics", ext_valid
+                         ? CameraExtrinsicsToJson(*extrinsics)
+                         : (raw_invalid_extrinsics.has_value()
+                                ? *raw_invalid_extrinsics
+                                : nlohmann::json(nullptr))},
+      {"extrinsics_valid", ext_valid},
+      {"latency_offset_ms", latency_offset_ms},
       {"calibrations", std::move(cals)},
   };
 }
@@ -563,6 +1352,7 @@ bool CameraConfigEntryFromJson(const nlohmann::json& j, CameraConfigEntry* out,
     return false;
   }
   CameraConfigEntry e;
+  e.extrinsics = std::nullopt;
   if (j.contains("stable_key")) {
     if (!j["stable_key"].is_string()) {
       if (error) *error = "camera.stable_key must be a string";
@@ -613,15 +1403,101 @@ bool CameraConfigEntryFromJson(const nlohmann::json& j, CameraConfigEntry* out,
       return false;
     }
   }
+  if (j.contains("pipeline_stages")) {
+    if (!j["pipeline_stages"].is_array()) {
+      if (error) *error = "camera.pipeline_stages must be a JSON array";
+      return false;
+    }
+    if (j["pipeline_stages"].size() > kMaxPipelineStages) {
+      if (error) {
+        *error = "camera.pipeline_stages exceeds maximum of " +
+                 std::to_string(kMaxPipelineStages) + " stages";
+      }
+      return false;
+    }
+    e.pipeline_stages.clear();
+    for (size_t i = 0; i < j["pipeline_stages"].size(); ++i) {
+      PipelineStageSpec spec;
+      std::string stage_err;
+      if (!PipelineStageSpecFromJson(j["pipeline_stages"][i], &spec,
+                                     &stage_err)) {
+        if (error) {
+          *error = "camera.pipeline_stages[" + std::to_string(i) +
+                   "]: " + stage_err;
+        }
+        return false;
+      }
+      e.pipeline_stages.push_back(std::move(spec));
+    }
+    if (!HasEnabledAprilTagStage(e.pipeline_stages)) {
+      if (error) {
+        *error =
+            "camera.pipeline_stages must include at least one enabled "
+            "'apriltag' stage";
+      }
+      return false;
+    }
+  }
   if (j.contains("stream")) {
     if (!StreamSettingsFromJson(j["stream"], &e.stream, error)) {
       return false;
     }
   }
-  if (j.contains("extrinsics")) {
-    if (!CameraExtrinsicsFromJson(j["extrinsics"], &e.extrinsics, error)) {
+  bool legacy_ext_valid = true;
+  if (j.contains("extrinsics_valid")) {
+    if (!j["extrinsics_valid"].is_boolean()) {
+      if (error) *error = "camera.extrinsics_valid must be boolean";
       return false;
     }
+    legacy_ext_valid = j["extrinsics_valid"].get<bool>();
+  }
+  if (j.contains("extrinsics")) {
+    if (j["extrinsics"].is_null()) {
+      if (j.contains("extrinsics_valid") && legacy_ext_valid) {
+        if (error) {
+          *error =
+              "camera.extrinsics_valid cannot be true when extrinsics is null";
+        }
+        return false;
+      }
+      e.extrinsics = std::nullopt;
+      e.raw_invalid_extrinsics.reset();
+      e.extrinsics_error = "mount extrinsics absent";
+    } else if (j.contains("extrinsics_valid") && !legacy_ext_valid) {
+      e.extrinsics = std::nullopt;
+      e.raw_invalid_extrinsics = j["extrinsics"];
+      e.extrinsics_error = "extrinsics_valid is false";
+    } else {
+      auto parsed = ParseOrMergeCameraExtrinsicsJson(j["extrinsics"],
+                                                    /*base=*/std::nullopt,
+                                                    error);
+      if (!parsed.has_value()) {
+        return false;
+      }
+      e.extrinsics = *parsed;
+      e.raw_invalid_extrinsics.reset();
+      e.extrinsics_error.clear();
+    }
+  } else {
+    if (j.contains("extrinsics_valid") && legacy_ext_valid) {
+      if (error) {
+        *error =
+            "camera.extrinsics_valid cannot be true when extrinsics are omitted";
+      }
+      return false;
+    }
+    e.extrinsics = std::nullopt;
+    e.raw_invalid_extrinsics.reset();
+    e.extrinsics_error =
+        legacy_ext_valid ? "extrinsics missing" : "extrinsics_valid is false";
+  }
+  if (j.contains("latency_offset_ms")) {
+    double lat = 0.0;
+    if (!IsFiniteNumber(j["latency_offset_ms"], &lat)) {
+      if (error) *error = "camera.latency_offset_ms must be a finite number";
+      return false;
+    }
+    e.latency_offset_ms = std::clamp(lat, -500.0, 500.0);
   }
   if (j.contains("calibrations")) {
     if (!j["calibrations"].is_object()) {
@@ -917,7 +1793,16 @@ bool SaveToFile(const std::filesystem::path& path, const VisionConfig& config,
   }
 
   const bool wrote = WriteAllFd(fd, payload.data(), payload.size());
-  const bool synced = wrote && (::fsync(fd) == 0);
+  bool synced = wrote;
+  if (synced) {
+#if defined(__APPLE__)
+    if (::fcntl(fd, F_FULLFSYNC) != 0) {
+      synced = (::fsync(fd) == 0);
+    }
+#else
+    synced = (::fsync(fd) == 0);
+#endif
+  }
   const int saved_errno = errno;
   ::close(fd);
 
@@ -938,6 +1823,513 @@ bool SaveToFile(const std::filesystem::path& path, const VisionConfig& config,
     }
     return false;
   }
+  const std::filesystem::path dir_path =
+      path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
+  const int dir_fd = ::open(dir_path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (dir_fd >= 0) {
+    ::fsync(dir_fd);
+    ::close(dir_fd);
+  }
+  return true;
+}
+
+bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
+                            std::vector<std::string>* warnings,
+                            std::string* error) {
+  if (!out) return false;
+  if (!j.is_object()) {
+    if (error) *error = "config root must be a JSON object";
+    return false;
+  }
+
+  auto warn = [&](std::string msg) {
+    if (warnings) warnings->push_back(std::move(msg));
+  };
+
+  VisionConfig cfg;
+  if (j.contains("schema_version")) {
+    if (!j["schema_version"].is_number_integer() ||
+        j["schema_version"].get<int64_t>() < 1 ||
+        j["schema_version"].get<int64_t>() >
+            static_cast<int64_t>(kConfigSchemaVersion)) {
+      warn("unsupported config schema_version; using default " +
+           std::to_string(kConfigSchemaVersion));
+    } else {
+      cfg.schema_version = j["schema_version"].get<uint32_t>();
+    }
+  }
+  if (j.contains("match_lock")) {
+    if (!j["match_lock"].is_boolean()) {
+      warn("match_lock must be boolean; reset to default false");
+    } else {
+      cfg.match_lock = j["match_lock"].get<bool>();
+    }
+  }
+  if (j.contains("disagreement_threshold_m")) {
+    double v = 0.0;
+    if (!IsFiniteNumber(j["disagreement_threshold_m"], &v) || v <= 0.0 ||
+        v > 20.0) {
+      warn("disagreement_threshold_m out of range (0, 20]; reset to default");
+    } else {
+      cfg.disagreement_threshold_m = v;
+    }
+  }
+  if (j.contains("disagreement_threshold_deg")) {
+    double v = 0.0;
+    if (!IsFiniteNumber(j["disagreement_threshold_deg"], &v) || v <= 0.0 ||
+        v > 180.0) {
+      warn("disagreement_threshold_deg out of range (0, 180]; reset to default");
+    } else {
+      cfg.disagreement_threshold_deg = v;
+    }
+  }
+  if (j.contains("field_layout_path")) {
+    if (!j["field_layout_path"].is_string()) {
+      warn("field_layout_path must be a string; reset to empty");
+    } else {
+      cfg.field_layout_path = j["field_layout_path"].get<std::string>();
+    }
+  }
+
+  if (j.contains("nt4")) {
+    const auto& jn = j["nt4"];
+    if (!jn.is_object()) {
+      warn("nt4 must be a JSON object; reset to defaults");
+    } else {
+      Nt4Settings& n = cfg.nt4;
+      if (jn.contains("enabled")) {
+        if (jn["enabled"].is_boolean()) {
+          n.enabled = jn["enabled"].get<bool>();
+        } else {
+          warn("nt4.enabled must be boolean; reset to default");
+        }
+      }
+      if (jn.contains("server_host")) {
+        if (jn["server_host"].is_string()) {
+          n.server_host = jn["server_host"].get<std::string>();
+        } else {
+          warn("nt4.server_host must be a string; reset to default");
+        }
+      }
+      if (jn.contains("server_port")) {
+        if (jn["server_port"].is_number_integer() &&
+            jn["server_port"].get<int64_t>() >= 1 &&
+            jn["server_port"].get<int64_t>() <= 65535) {
+          n.server_port =
+              static_cast<uint16_t>(jn["server_port"].get<int64_t>());
+        } else {
+          warn("nt4.server_port out of range [1, 65535]; reset to default");
+        }
+      }
+      if (jn.contains("team_number")) {
+        if (jn["team_number"].is_number_integer() &&
+            jn["team_number"].get<int64_t>() >= 0 &&
+            jn["team_number"].get<int64_t>() <= 99999) {
+          n.team_number = static_cast<int>(jn["team_number"].get<int64_t>());
+        } else {
+          warn("nt4.team_number out of range [0, 99999]; reset to default");
+        }
+      }
+      if (jn.contains("client_name")) {
+        if (jn["client_name"].is_string()) {
+          n.client_name = jn["client_name"].get<std::string>();
+        } else {
+          warn("nt4.client_name must be a string; reset to default");
+        }
+      }
+      if (jn.contains("table_prefix")) {
+        if (jn["table_prefix"].is_string()) {
+          n.table_prefix = jn["table_prefix"].get<std::string>();
+        } else {
+          warn("nt4.table_prefix must be a string; reset to default");
+        }
+      }
+      if (jn.contains("reconnect_interval_ms")) {
+        if (jn["reconnect_interval_ms"].is_number_integer() &&
+            jn["reconnect_interval_ms"].get<int64_t>() >= 50) {
+          n.reconnect_interval_ms =
+              static_cast<int>(jn["reconnect_interval_ms"].get<int64_t>());
+        } else {
+          warn("nt4.reconnect_interval_ms must be >= 50; reset to default");
+        }
+      }
+      if (jn.contains("rtt_sync_interval_ms")) {
+        if (jn["rtt_sync_interval_ms"].is_number_integer() &&
+            jn["rtt_sync_interval_ms"].get<int64_t>() >= 100) {
+          n.rtt_sync_interval_ms =
+              static_cast<int>(jn["rtt_sync_interval_ms"].get<int64_t>());
+        } else {
+          warn("nt4.rtt_sync_interval_ms must be >= 100; reset to default");
+        }
+      }
+      if (jn.contains("publish_detections_json")) {
+        if (jn["publish_detections_json"].is_boolean()) {
+          n.publish_detections_json = jn["publish_detections_json"].get<bool>();
+        } else {
+          warn("nt4.publish_detections_json must be boolean; reset to default");
+        }
+      }
+    }
+  }
+
+  if (j.contains("cameras")) {
+    if (!j["cameras"].is_object()) {
+      warn("cameras must be a JSON object keyed by stable_key; skipped");
+    } else {
+      for (auto it = j["cameras"].begin(); it != j["cameras"].end(); ++it) {
+        const std::string& key = it.key();
+        const auto& jc = it.value();
+        if (key.empty()) {
+          warn("cameras contains an empty stable_key; skipped");
+          continue;
+        }
+        if (!jc.is_object()) {
+          warn("cameras[" + key + "] must be a JSON object; skipped");
+          continue;
+        }
+
+        CameraConfigEntry entry;
+        entry.stable_key = key;
+        entry.extrinsics = std::nullopt;
+        if (jc.contains("stable_key")) {
+          if (!jc["stable_key"].is_string() ||
+              (!jc["stable_key"].get<std::string>().empty() &&
+               jc["stable_key"].get<std::string>() != key)) {
+            warn("cameras[" + key +
+                 "].stable_key mismatch or invalid; using map key");
+          }
+        }
+        if (jc.contains("name")) {
+          if (jc["name"].is_string() && !jc["name"].get<std::string>().empty()) {
+            entry.name = jc["name"].get<std::string>();
+          } else {
+            warn("cameras[" + key + "].name invalid; reset to default");
+          }
+        }
+        if (jc.contains("usb_port")) {
+          if (jc["usb_port"].is_string()) {
+            entry.usb_port = jc["usb_port"].get<std::string>();
+          } else {
+            warn("cameras[" + key + "].usb_port must be a string; reset");
+          }
+        }
+        if (jc.contains("enabled")) {
+          if (jc["enabled"].is_boolean()) {
+            entry.enabled = jc["enabled"].get<bool>();
+          } else {
+            warn("cameras[" + key + "].enabled must be boolean; reset");
+          }
+        }
+        if (jc.contains("requested_mode")) {
+          const auto& jm = jc["requested_mode"];
+          if (!jm.is_object()) {
+            warn("cameras[" + key +
+                 "].requested_mode must be object; reset to default");
+          } else {
+            if (jm.contains("width")) {
+              if (jm["width"].is_number_integer() &&
+                  jm["width"].get<int64_t>() > 0 &&
+                  jm["width"].get<int64_t>() <= 16384) {
+                entry.requested_mode.width = jm["width"].get<uint32_t>();
+              } else {
+                warn("cameras[" + key +
+                     "].requested_mode.width out of range; reset to default");
+              }
+            }
+            if (jm.contains("height")) {
+              if (jm["height"].is_number_integer() &&
+                  jm["height"].get<int64_t>() > 0 &&
+                  jm["height"].get<int64_t>() <= 16384) {
+                entry.requested_mode.height = jm["height"].get<uint32_t>();
+              } else {
+                warn("cameras[" + key +
+                     "].requested_mode.height out of range; reset to default");
+              }
+            }
+            if (jm.contains("fps")) {
+              double fps = 0.0;
+              if (IsFiniteNumber(jm["fps"], &fps) && fps > 0.0 &&
+                  fps <= 1000.0) {
+                entry.requested_mode.fps = fps;
+              } else {
+                warn("cameras[" + key +
+                     "].requested_mode.fps out of range; reset to default");
+              }
+            }
+            if (jm.contains("format")) {
+              PixelFormat fmt = entry.requested_mode.format;
+              if (jm["format"].is_string() &&
+                  PixelFormatFromString(jm["format"].get<std::string>(), &fmt)) {
+                entry.requested_mode.format = fmt;
+              } else {
+                warn("cameras[" + key +
+                     "].requested_mode.format invalid; reset to default");
+              }
+            }
+          }
+        }
+        if (jc.contains("controls")) {
+          const auto& jctl = jc["controls"];
+          if (!jctl.is_object()) {
+            warn("cameras[" + key + "].controls must be object; reset");
+          } else {
+            if (jctl.contains("exposure_ms")) {
+              double v = 0.0;
+              if (IsFiniteNumber(jctl["exposure_ms"], &v) && v >= 0.0 &&
+                  v <= 2000.0) {
+                entry.controls.exposure_ms = v;
+              } else {
+                warn("cameras[" + key +
+                     "].controls.exposure_ms out of range; reset to default");
+              }
+            }
+            if (jctl.contains("gain")) {
+              double v = 0.0;
+              if (IsFiniteNumber(jctl["gain"], &v) && v >= 0.0 && v <= 1000.0) {
+                entry.controls.gain = v;
+              } else {
+                warn("cameras[" + key +
+                     "].controls.gain out of range; reset to default");
+              }
+            }
+            if (jctl.contains("auto_exposure")) {
+              if (jctl["auto_exposure"].is_boolean()) {
+                entry.controls.auto_exposure = jctl["auto_exposure"].get<bool>();
+              } else {
+                warn("cameras[" + key +
+                     "].controls.auto_exposure must be boolean; reset");
+              }
+            }
+            if (jctl.contains("auto_gain")) {
+              if (jctl["auto_gain"].is_boolean()) {
+                entry.controls.auto_gain = jctl["auto_gain"].get<bool>();
+              } else {
+                warn("cameras[" + key +
+                     "].controls.auto_gain must be boolean; reset");
+              }
+            }
+          }
+        }
+        if (jc.contains("detector")) {
+          if (!jc["detector"].is_object()) {
+            warn("cameras[" + key + "].detector must be object; reset");
+          } else {
+            try {
+              entry.detector.ApplyJsonPatch(jc["detector"]);
+            } catch (const std::exception& ex) {
+              entry.detector = DetectorSettings{};
+              warn("cameras[" + key + "].detector invalid (" + ex.what() +
+                   "); reset to defaults");
+            }
+          }
+        }
+        if (jc.contains("pipeline_stages")) {
+          const auto& jps = jc["pipeline_stages"];
+          if (!jps.is_array()) {
+            entry.pipeline_stages.clear();
+            entry.pipeline_stages_valid = false;
+            entry.pipeline_stages_error =
+                "pipeline_stages must be a JSON array";
+            entry.raw_invalid_pipeline_stages = jps;
+            warn("cameras[" + key + "].pipeline_stages invalid (" +
+                 entry.pipeline_stages_error + "); camera faulted");
+          } else if (jps.size() > kMaxPipelineStages) {
+            entry.pipeline_stages.clear();
+            entry.pipeline_stages_valid = false;
+            entry.pipeline_stages_error =
+                "pipeline_stages exceeds maximum of " +
+                std::to_string(kMaxPipelineStages) + " stages";
+            entry.raw_invalid_pipeline_stages = jps;
+            warn("cameras[" + key + "].pipeline_stages invalid (" +
+                 entry.pipeline_stages_error + "); camera faulted");
+          } else {
+            std::vector<PipelineStageSpec> parsed_stages;
+            std::string first_err;
+            for (size_t i = 0; i < jps.size(); ++i) {
+              PipelineStageSpec spec;
+              std::string stage_err;
+              if (!PipelineStageSpecFromJson(jps[i], &spec, &stage_err)) {
+                const std::string detail = "pipeline_stages[" +
+                                           std::to_string(i) + "]: " + stage_err;
+                warn("cameras[" + key + "]." + detail + "; camera faulted");
+                if (first_err.empty()) first_err = detail;
+                continue;
+              }
+              parsed_stages.push_back(std::move(spec));
+            }
+            if (!first_err.empty()) {
+              entry.pipeline_stages.clear();
+              entry.pipeline_stages_valid = false;
+              entry.pipeline_stages_error = first_err;
+              entry.raw_invalid_pipeline_stages = jps;
+            } else if (!HasEnabledAprilTagStage(parsed_stages)) {
+              entry.pipeline_stages.clear();
+              entry.pipeline_stages_valid = false;
+              entry.pipeline_stages_error =
+                  "pipeline_stages must include at least one enabled "
+                  "'apriltag' stage";
+              entry.raw_invalid_pipeline_stages = jps;
+              warn("cameras[" + key + "].pipeline_stages invalid (" +
+                   entry.pipeline_stages_error + "); camera faulted");
+            } else {
+              entry.pipeline_stages = std::move(parsed_stages);
+              entry.pipeline_stages_valid = true;
+              entry.pipeline_stages_error.clear();
+              entry.raw_invalid_pipeline_stages.reset();
+            }
+          }
+        }
+        if (jc.contains("stream")) {
+          const auto& js = jc["stream"];
+          if (!js.is_object()) {
+            warn("cameras[" + key + "].stream must be object; reset");
+          } else {
+            if (js.contains("enabled")) {
+              if (js["enabled"].is_boolean()) {
+                entry.stream.enabled = js["enabled"].get<bool>();
+              } else {
+                warn("cameras[" + key + "].stream.enabled invalid; reset");
+              }
+            }
+            if (js.contains("max_fps")) {
+              double v = 0.0;
+              if (IsFiniteNumber(js["max_fps"], &v) && v > 0.0 && v <= 240.0) {
+                entry.stream.max_fps = v;
+              } else {
+                warn("cameras[" + key + "].stream.max_fps out of range; reset");
+              }
+            }
+            if (js.contains("scale")) {
+              double v = 0.0;
+              if (IsFiniteNumber(js["scale"], &v) && v > 0.05 && v <= 1.0) {
+                entry.stream.scale = v;
+              } else {
+                warn("cameras[" + key + "].stream.scale out of range; reset");
+              }
+            }
+            if (js.contains("quality")) {
+              if (js["quality"].is_number_integer() &&
+                  js["quality"].get<int>() >= 1 &&
+                  js["quality"].get<int>() <= 100) {
+                entry.stream.quality = js["quality"].get<int>();
+              } else {
+                warn("cameras[" + key + "].stream.quality out of range; reset");
+              }
+            }
+          }
+        }
+        bool legacy_ext_valid = true;
+        bool extrinsics_valid_warned = false;
+        if (jc.contains("extrinsics_valid")) {
+          if (jc["extrinsics_valid"].is_boolean()) {
+            legacy_ext_valid = jc["extrinsics_valid"].get<bool>();
+          } else {
+            legacy_ext_valid = false;
+            extrinsics_valid_warned = true;
+            entry.extrinsics_error = "extrinsics_valid must be boolean";
+            warn("cameras[" + key +
+                 "].extrinsics_valid must be boolean; marked absent");
+          }
+        }
+        if (jc.contains("extrinsics")) {
+          const auto& je = jc["extrinsics"];
+          if (je.is_null()) {
+            entry.extrinsics = std::nullopt;
+            entry.raw_invalid_extrinsics.reset();
+            entry.extrinsics_error = "mount extrinsics absent";
+            if (!extrinsics_valid_warned) {
+              warn("cameras[" + key + "].extrinsics is absent; marked invalid");
+            }
+          } else {
+            std::string ext_err;
+            auto parsed = ParseOrMergeCameraExtrinsicsJson(
+                je, /*base=*/std::nullopt, &ext_err);
+            if (!parsed.has_value()) {
+              entry.extrinsics = std::nullopt;
+              entry.raw_invalid_extrinsics = je;
+              entry.extrinsics_error =
+                  ext_err.empty() ? "invalid extrinsics" : ext_err;
+              warn("cameras[" + key + "].extrinsics invalid (" +
+                   entry.extrinsics_error + "); marked invalid");
+            } else if (!legacy_ext_valid) {
+              entry.extrinsics = std::nullopt;
+              entry.raw_invalid_extrinsics = je;
+              entry.extrinsics_error = "extrinsics_valid is false";
+              if (!extrinsics_valid_warned) {
+                warn("cameras[" + key +
+                     "].extrinsics_valid is false; marked invalid");
+              }
+            } else {
+              entry.extrinsics = *parsed;
+              entry.raw_invalid_extrinsics.reset();
+              entry.extrinsics_error.clear();
+            }
+          }
+        } else {
+          entry.extrinsics = std::nullopt;
+          entry.raw_invalid_extrinsics.reset();
+          entry.extrinsics_error = "extrinsics missing";
+          if (!extrinsics_valid_warned) {
+            if (!legacy_ext_valid) {
+              warn("cameras[" + key +
+                   "].extrinsics_valid is false; marked invalid");
+            } else {
+              warn("cameras[" + key +
+                   "].extrinsics missing; marked absent");
+            }
+          }
+        }
+        if (jc.contains("latency_offset_ms")) {
+          double lat = 0.0;
+          if (!IsFiniteNumber(jc["latency_offset_ms"], &lat)) {
+            warn("cameras[" + key +
+                 "].latency_offset_ms non-finite; reset to 0.0");
+          } else {
+            if (lat < -500.0 || lat > 500.0) {
+              warn("cameras[" + key +
+                   "].latency_offset_ms out of range; clamped to [-500, 500]");
+            }
+            entry.latency_offset_ms = std::clamp(lat, -500.0, 500.0);
+          }
+        }
+        if (jc.contains("calibrations")) {
+          if (!jc["calibrations"].is_object()) {
+            warn("cameras[" + key + "].calibrations must be object; skipped");
+          } else {
+            for (auto cal_it = jc["calibrations"].begin();
+                 cal_it != jc["calibrations"].end(); ++cal_it) {
+              CalibrationRecord rec;
+              std::string cal_err;
+              if (!CalibrationRecordFromJson(cal_it.value(), &rec, &cal_err)) {
+                warn("cameras[" + key + "].calibrations[" + cal_it.key() +
+                     "] invalid (" + cal_err + "); skipped");
+                continue;
+              }
+              const std::string expected_key = CameraConfigEntry::ResolutionKey(
+                  static_cast<uint32_t>(rec.camera_model.width),
+                  static_cast<uint32_t>(rec.camera_model.height));
+              if (cal_it.key() != expected_key) {
+                warn("cameras[" + key + "].calibrations[" + cal_it.key() +
+                     "] resolution mismatch (expected " + expected_key +
+                     "); skipped");
+                continue;
+              }
+              if (rec.quality_label == "Unknown" || rec.reproj_error_px < 0.0) {
+                warn("cameras[" + key + "].calibrations[" + cal_it.key() +
+                     "] has unknown RMS reprojection error; verify accuracy "
+                     "before competition");
+              }
+              entry.calibrations[cal_it.key()] = std::move(rec);
+            }
+          }
+        }
+
+        cfg.cameras[key] = std::move(entry);
+      }
+    }
+  }
+
+  *out = std::move(cfg);
   return true;
 }
 
@@ -952,6 +2344,30 @@ bool LoadFromFile(const std::filesystem::path& path, VisionConfig* out,
   std::ostringstream ss;
   ss << in.rdbuf();
   return ImportJsonString(ss.str(), out, error);
+}
+
+bool LoadFromFileWithWarnings(const std::filesystem::path& path,
+                              VisionConfig* out,
+                              std::vector<std::string>* warnings,
+                              std::string* error) {
+  if (warnings) warnings->clear();
+  if (!out) return false;
+  std::ifstream in(path);
+  if (!in.is_open()) {
+    if (error) *error = "failed to open config file: " + path.string();
+    return false;
+  }
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  const std::string text = ss.str();
+  nlohmann::json parsed;
+  try {
+    parsed = nlohmann::json::parse(text.begin(), text.end());
+  } catch (const std::exception& e) {
+    if (error) *error = std::string("JSON parse error: ") + e.what();
+    return false;
+  }
+  return ImportJsonWithWarnings(parsed, out, warnings, error);
 }
 
 uint64_t ConfigContentHash(const VisionConfig& config) {

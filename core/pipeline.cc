@@ -2,10 +2,17 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <limits>
+#include <map>
 #include <stdexcept>
+#include <utility>
 
-#include "core/backends/cpu_apriltag_backend.hpp"
+#include "core/backends/apriltag_stage.hpp"
+#include "core/backends/color_blob_stage.hpp"
 #include "core/backends/gpu_apriltag_backend.hpp"
+#include "core/backends/ml_object_stage.hpp"
+#include "core/pipeline_stage.hpp"
 
 namespace vision {
 namespace {
@@ -31,38 +38,124 @@ std::string RoiModeToString(gpu_apriltags::RoiMode m) {
   return "auto_tile";
 }
 
-std::string PredictBackendName(const DetectorSettings& settings) {
-  const std::string& requested = settings.backend;
-  const bool wants_gpu = (requested == "auto" || requested == "metal" ||
-                          requested == "sparse" || requested == "esm");
-  if (wants_gpu && IsMetalGpuDetectorAvailable()) {
-    if (requested == "esm" ||
-        settings.gpu_roi_mode == gpu_apriltags::RoiMode::DirectEsmTracking) {
-      return "gpu-metal-esm";
-    }
-    if (requested == "sparse" ||
-        settings.gpu_pipeline_mode ==
-            gpu_apriltags::PipelineMode::SparseMegakernel) {
-      return "gpu-metal-sparse";
-    }
-    return "gpu-metal-dense";
-  }
-  return "cpu-apriltag3";
-}
+struct StageRegistry {
+  std::mutex mu;
+  std::map<std::string, StageFactory, std::less<>> factories;
 
-gpu_apriltags::CameraModel SafeDetectionCameraModel(
-    const gpu_apriltags::CameraModel& cam, uint32_t width, uint32_t height) {
-  if (cam.width == static_cast<int>(width) &&
-      cam.height == static_cast<int>(height) && cam.fx > 0.0 && cam.fy > 0.0) {
-    return cam;
+  StageRegistry() {
+    factories.emplace("apriltag", [](const PipelineStageSpec& spec)
+                                      -> std::shared_ptr<PipelineStage> {
+      auto stage = std::make_shared<AprilTagStage>(
+          spec.id.empty() ? "apriltag" : spec.id);
+      if (spec.config.is_object() && !spec.config.empty()) {
+        stage->Configure(spec.config);
+      }
+      return stage;
+    });
+    factories.emplace("color", [](const PipelineStageSpec& spec)
+                                   -> std::shared_ptr<PipelineStage> {
+      auto stage =
+          std::make_shared<ColorBlobStage>(spec.id.empty() ? "color" : spec.id);
+      if (spec.config.is_object() && !spec.config.empty()) {
+        stage->Configure(spec.config);
+      }
+      return stage;
+    });
+    factories.emplace("ml_object", [](const PipelineStageSpec& spec)
+                                       -> std::shared_ptr<PipelineStage> {
+      auto stage = std::make_shared<MlObjectStage>(
+          spec.id.empty() ? "ml_object" : spec.id);
+      if (spec.config.is_object() && !spec.config.empty()) {
+        stage->Configure(spec.config);
+      }
+      return stage;
+    });
   }
-  const double f = static_cast<double>(std::max(width, height)) * 0.8;
-  return gpu_apriltags::CameraModel::make_pinhole(
-      f, f, static_cast<double>(width) * 0.5, static_cast<double>(height) * 0.5,
-      static_cast<int>(width), static_cast<int>(height));
+};
+
+StageRegistry& GetStageRegistry() {
+  static StageRegistry* reg = new StageRegistry();
+  return *reg;
 }
 
 }  // namespace
+
+void RegisterStageFactory(std::string kind, StageFactory factory) {
+  if (kind.empty() || !factory) return;
+  auto& reg = GetStageRegistry();
+  std::lock_guard lock(reg.mu);
+  reg.factories[std::move(kind)] = std::move(factory);
+}
+
+bool IsRegisteredPipelineStageKind(std::string_view kind) {
+  if (kind.empty()) return false;
+  auto& reg = GetStageRegistry();
+  std::lock_guard lock(reg.mu);
+  return reg.factories.find(kind) != reg.factories.end();
+}
+
+bool ValidatePipelineStageSpec(const PipelineStageSpec& spec,
+                               std::string* error) {
+  if (spec.kind.empty()) {
+    if (error) *error = "pipeline stage kind must not be empty";
+    return false;
+  }
+  if (spec.kind == "apriltag") {
+    if (!IsRegisteredPipelineStageKind(spec.kind)) {
+      if (error) *error = "unknown pipeline stage kind: " + spec.kind;
+      return false;
+    }
+    return AprilTagStage::ValidateConfig(
+        spec.config.is_null() ? nlohmann::json::object() : spec.config, error);
+  }
+  return CreatePipelineStage(spec, error) != nullptr;
+}
+
+uint64_t AprilTagBackendBuildCountForTesting() noexcept {
+  return AprilTagStage::BackendBuildCountForTesting();
+}
+
+std::shared_ptr<PipelineStage> CreatePipelineStage(const PipelineStageSpec& spec,
+                                                   std::string* error) {
+  if (spec.kind.empty()) {
+    if (error) *error = "pipeline stage kind must not be empty";
+    return nullptr;
+  }
+  StageFactory factory;
+  {
+    auto& reg = GetStageRegistry();
+    std::lock_guard lock(reg.mu);
+    auto it = reg.factories.find(spec.kind);
+    if (it != reg.factories.end()) factory = it->second;
+  }
+  if (!factory) {
+    if (error) *error = "unknown pipeline stage kind: " + spec.kind;
+    return nullptr;
+  }
+  try {
+    auto stage = factory(spec);
+    if (!stage) {
+      if (error) *error = "stage factory returned null for kind: " + spec.kind;
+      return nullptr;
+    }
+    return stage;
+  } catch (const std::exception& e) {
+    if (error) *error = e.what();
+    return nullptr;
+  } catch (...) {
+    if (error) *error = "unknown error creating stage of kind: " + spec.kind;
+    return nullptr;
+  }
+}
+
+nlohmann::json PipelineStageSpec::ToJson() const {
+  return {
+      {"id", id},
+      {"kind", kind},
+      {"enabled", enabled},
+      {"config", config.is_object() ? config : nlohmann::json::object()},
+  };
+}
 
 nlohmann::json DetectorSettings::ToJson() const {
   return {
@@ -172,6 +265,7 @@ nlohmann::json FrameResult::ToJson() const {
         {"label", o.label},
         {"confidence", o.confidence},
         {"bbox_px", o.bbox_px},
+        {"bbox_norm", o.bbox_norm},
         {"points_px", pts},
         {"metrics", o.metrics},
     });
@@ -195,6 +289,7 @@ nlohmann::json FrameResult::ToJson() const {
       {"unknown_tag_ids", unknown_tag_ids},
       {"is_single_tag", is_single_tag},
       {"pose_trust", pose_trust},
+      {"high_ambiguity_warning", high_ambiguity_warning},
       {"tags", std::move(tags_arr)},
       {"objects", std::move(objs_arr)},
       {"pose",
@@ -224,19 +319,16 @@ nlohmann::json FrameResult::ToJson() const {
 VisionPipeline::VisionPipeline(PipelineConfig config,
                                std::shared_ptr<DetectorBackend> custom_backend)
     : config_(std::move(config)),
-      backend_(std::move(custom_backend)),
-      custom_backend_injected_(backend_ != nullptr),
-      applied_backend_mode_(config_.detector.backend) {
+      custom_backend_injected_(custom_backend != nullptr),
+      injected_backend_(std::move(custom_backend)) {
   if (config_.calibrated && config_.enforce_calibrated_size &&
       (config_.camera_model.width <= 0 || config_.camera_model.height <= 0)) {
     throw std::invalid_argument(
         "VisionPipeline: camera_model image_width and image_height must be "
         "positive when enforce_calibrated_size is true");
   }
-  if (!backend_) {
-    RebuildBackendLocked(config_);
-  }
-  active_backend_name_ = backend_ ? backend_->name() : "none";
+  std::lock_guard lock(config_mu_);
+  InitializeStagesLocked(config_, injected_backend_);
 }
 
 VisionPipeline::~VisionPipeline() = default;
@@ -245,29 +337,79 @@ bool VisionPipeline::IsGpuBackendAvailable() noexcept {
   return IsMetalGpuDetectorAvailable();
 }
 
-void VisionPipeline::RebuildBackendLocked(const PipelineConfig& cfg) {
-  if (custom_backend_injected_) return;
-  const std::string& requested = cfg.detector.backend;
-  const bool wants_gpu = (requested == "auto" || requested == "metal" ||
-                          requested == "sparse" || requested == "esm");
-  if (wants_gpu && IsMetalGpuDetectorAvailable()) {
-    const auto safe_cam =
-        (cfg.camera_model.width > 0 && cfg.camera_model.height > 0 &&
-         cfg.camera_model.fx > 0.0 && cfg.camera_model.fy > 0.0)
-            ? cfg.camera_model
-            : gpu_apriltags::CameraModel::make_pinhole(800.0, 800.0, 640.0,
-                                                       360.0, 1280, 720);
-    backend_ = CreateGpuAprilTagBackend(cfg.detector, safe_cam);
-    if (backend_) return;
+std::shared_ptr<PipelineStage> VisionPipeline::CreateStageForSpecLocked(
+    const PipelineStageSpec& spec, std::string* error) const {
+  if (spec.kind.empty()) {
+    if (error) *error = "pipeline stage kind must not be empty";
+    return nullptr;
   }
-  if (requested == "metal" || requested == "sparse" || requested == "esm") {
-    if (!IsMetalGpuDetectorAvailable()) {
-      // Graceful fallback to CPU on Linux / non-Metal hosts.
-      backend_ = CreateCpuAprilTagBackend(cfg.detector, cfg.on_thread_start);
-      return;
+  auto it = stage_factories_.find(spec.kind);
+  if (it != stage_factories_.end() && it->second) {
+    try {
+      auto stage = it->second(spec);
+      if (!stage) {
+        if (error) *error = "stage factory returned null for kind: " + spec.kind;
+        return nullptr;
+      }
+      return stage;
+    } catch (const std::exception& e) {
+      if (error) *error = e.what();
+      return nullptr;
+    } catch (...) {
+      if (error) *error = "unknown error creating stage: " + spec.kind;
+      return nullptr;
     }
   }
-  backend_ = CreateCpuAprilTagBackend(cfg.detector, cfg.on_thread_start);
+  if (spec.kind == "apriltag") {
+    try {
+      auto stage = std::make_shared<AprilTagStage>(
+          spec.id.empty() ? "apriltag" : spec.id, injected_backend_,
+          config_.detector, config_.camera_model, config_.on_thread_start);
+      if (spec.config.is_object() && !spec.config.empty()) {
+        stage->Configure(spec.config);
+      }
+      return stage;
+    } catch (const std::exception& e) {
+      if (error) *error = e.what();
+      return nullptr;
+    }
+  }
+  return CreatePipelineStage(spec, error);
+}
+
+void VisionPipeline::InitializeStagesLocked(
+    const PipelineConfig& cfg,
+    std::shared_ptr<DetectorBackend> custom_backend) {
+  stages_.clear();
+  active_backend_name_ = "none";
+  bool passed_custom_backend = false;
+
+  for (const auto& spec : cfg.pipeline_stages) {
+    if (!spec.enabled) continue;
+    std::shared_ptr<PipelineStage> stage;
+    std::string err;
+    if (spec.kind == "apriltag" && !passed_custom_backend) {
+      passed_custom_backend = true;
+      stage = std::make_shared<AprilTagStage>(
+          spec.id.empty() ? "apriltag" : spec.id, custom_backend, cfg.detector,
+          cfg.camera_model, cfg.on_thread_start);
+      if (spec.config.is_object() && !spec.config.empty()) {
+        stage->Configure(spec.config);
+      }
+    } else {
+      stage = CreateStageForSpecLocked(spec, &err);
+      if (!stage) {
+        throw std::invalid_argument(
+            err.empty() ? ("failed to initialize stage: " + spec.kind) : err);
+      }
+    }
+    if (active_backend_name_ == "none") {
+      if (auto at = std::dynamic_pointer_cast<AprilTagStage>(stage)) {
+        active_backend_name_ = at->ActiveBackendName();
+      }
+    }
+    stages_.push_back(std::move(stage));
+  }
 }
 
 void VisionPipeline::AddCustomDetector(std::string name,
@@ -276,13 +418,169 @@ void VisionPipeline::AddCustomDetector(std::string name,
   custom_detectors_.emplace_back(std::move(name), std::move(hook));
 }
 
+void VisionPipeline::SetStages(
+    std::vector<std::shared_ptr<PipelineStage>> stages) {
+  std::vector<std::shared_ptr<PipelineStage>> filtered;
+  std::vector<PipelineStageSpec> specs;
+  std::string backend_name = "none";
+  filtered.reserve(stages.size());
+  specs.reserve(stages.size());
+  for (auto& s : stages) {
+    if (!s) continue;
+    if (backend_name == "none") {
+      if (auto at = std::dynamic_pointer_cast<AprilTagStage>(s)) {
+        backend_name = at->ActiveBackendName();
+      }
+    }
+    specs.push_back(PipelineStageSpec{
+        .id = s->id(),
+        .kind = s->kind(),
+        .enabled = true,
+        .config = nlohmann::json::object(),
+    });
+    filtered.push_back(std::move(s));
+  }
+  std::lock_guard lock(config_mu_);
+  stages_ = std::move(filtered);
+  config_.pipeline_stages = std::move(specs);
+  active_backend_name_ = std::move(backend_name);
+}
+
+bool VisionPipeline::ConfigureStagesFromSpecs(
+    const std::vector<PipelineStageSpec>& specs, std::string* error) {
+  if (specs.size() > kMaxPipelineStages) {
+    if (error) {
+      *error = "pipeline_stages exceeds maximum of " +
+               std::to_string(kMaxPipelineStages) + " stages";
+    }
+    return false;
+  }
+  std::map<std::string, StageFactory, std::less<>> local_factories;
+  DetectorSettings det;
+  gpu_apriltags::CameraModel cam_model;
+  ThreadInitHook thread_hook;
+  std::shared_ptr<DetectorBackend> custom_backend;
+  {
+    std::lock_guard lock(config_mu_);
+    local_factories = stage_factories_;
+    det = config_.detector;
+    cam_model = config_.camera_model;
+    thread_hook = config_.on_thread_start;
+    custom_backend = injected_backend_;
+  }
+
+  // Pass 1: validate every spec and build lightweight/custom stages before
+  // constructing any heavy AprilTag detector backend so refused configurations
+  // never construct and discard a detector.
+  std::vector<std::shared_ptr<PipelineStage>> built(specs.size());
+  std::vector<size_t> apriltag_indices;
+  apriltag_indices.reserve(specs.size());
+
+  for (size_t i = 0; i < specs.size(); ++i) {
+    const auto& spec = specs[i];
+    if (spec.kind.empty()) {
+      if (error) *error = "pipeline stage kind must not be empty";
+      return false;
+    }
+    if (!spec.enabled) continue;
+
+    auto fit = local_factories.find(spec.kind);
+    if (fit != local_factories.end() && fit->second) {
+      try {
+        built[i] = fit->second(spec);
+      } catch (const std::exception& e) {
+        if (error) *error = e.what();
+        return false;
+      } catch (...) {
+        if (error) *error = "unknown error creating stage: " + spec.kind;
+        return false;
+      }
+      if (!built[i]) {
+        if (error) *error = "stage factory returned null for kind: " + spec.kind;
+        return false;
+      }
+    } else if (spec.kind == "apriltag") {
+      if (!AprilTagStage::ValidateConfig(
+              spec.config.is_null() ? nlohmann::json::object() : spec.config,
+              error)) {
+        return false;
+      }
+      apriltag_indices.push_back(i);
+    } else {
+      built[i] = CreatePipelineStage(spec, error);
+      if (!built[i]) return false;
+    }
+  }
+
+  // Pass 2: construct AprilTag stages now that all specs are validated.
+  bool passed_custom = false;
+  for (size_t idx : apriltag_indices) {
+    const auto& spec = specs[idx];
+    try {
+      auto stage = std::make_shared<AprilTagStage>(
+          spec.id.empty() ? "apriltag" : spec.id,
+          passed_custom ? nullptr : custom_backend, det, cam_model,
+          thread_hook);
+      passed_custom = true;
+      if (spec.config.is_object() && !spec.config.empty()) {
+        stage->Configure(spec.config);
+      }
+      built[idx] = std::move(stage);
+    } catch (const std::exception& e) {
+      if (error) *error = e.what();
+      return false;
+    }
+  }
+
+  std::vector<std::shared_ptr<PipelineStage>> next_stages;
+  next_stages.reserve(specs.size());
+  std::string next_backend_name = "none";
+  for (auto& stage : built) {
+    if (!stage) continue;
+    if (next_backend_name == "none") {
+      if (auto at = std::dynamic_pointer_cast<AprilTagStage>(stage)) {
+        next_backend_name = at->ActiveBackendName();
+      }
+    }
+    next_stages.push_back(std::move(stage));
+  }
+
+  std::lock_guard lock(config_mu_);
+  stages_ = std::move(next_stages);
+  config_.pipeline_stages = specs;
+  active_backend_name_ = std::move(next_backend_name);
+  return true;
+}
+
+void VisionPipeline::RegisterStageFactory(std::string kind,
+                                          StageFactory factory) {
+  if (kind.empty() || !factory) return;
+  std::lock_guard lock(config_mu_);
+  stage_factories_[std::move(kind)] = std::move(factory);
+}
+
+std::vector<std::shared_ptr<PipelineStage>>
+VisionPipeline::GetStagesSnapshot() const {
+  std::lock_guard lock(config_mu_);
+  return stages_;
+}
+
 void VisionPipeline::UpdateDetectorSettings(const DetectorSettings& settings) {
   std::lock_guard lock(config_mu_);
   if (settings == config_.detector) return;
   config_.detector = settings;
   ++detector_settings_version_;
-  if (!custom_backend_injected_) {
-    active_backend_name_ = PredictBackendName(settings);
+  bool has_apriltag = false;
+  bool custom = custom_backend_injected_;
+  for (const auto& s : stages_) {
+    if (auto at = std::dynamic_pointer_cast<AprilTagStage>(s)) {
+      has_apriltag = true;
+      custom = at->custom_backend_injected();
+      break;
+    }
+  }
+  if (has_apriltag && !custom) {
+    active_backend_name_ = AprilTagStage::PredictBackendName(settings);
   }
 }
 
@@ -304,14 +602,23 @@ void VisionPipeline::SetCalibrated(bool calibrated) {
   config_.calibrated = calibrated;
 }
 
-void VisionPipeline::UpdateExtrinsics(const CameraExtrinsics& extrinsics) {
+void VisionPipeline::UpdateExtrinsics(
+    std::optional<CameraExtrinsics> extrinsics) {
   std::lock_guard lock(config_mu_);
-  config_.extrinsics = extrinsics;
+  config_.extrinsics = (extrinsics && IsValidExtrinsics(*extrinsics))
+                           ? std::move(extrinsics)
+                           : std::nullopt;
 }
 
 void VisionPipeline::UpdateFieldLayout(const FieldLayout& layout) {
   std::lock_guard lock(config_mu_);
   config_.layout = layout;
+}
+
+void VisionPipeline::UpdateLatencyOffsetMs(double latency_offset_ms) {
+  if (!std::isfinite(latency_offset_ms)) return;
+  std::lock_guard lock(config_mu_);
+  config_.latency_offset_ms = std::clamp(latency_offset_ms, -500.0, 500.0);
 }
 
 PipelineConfig VisionPipeline::GetConfigSnapshot() const {
@@ -335,49 +642,38 @@ FrameResult VisionPipeline::ProcessFrame(
 
   std::lock_guard proc_lock(process_mu_);
   PipelineConfig cfg;
+  std::vector<std::shared_ptr<PipelineStage>> stages_copy;
   std::vector<std::pair<std::string, CustomDetectorHook>> custom_hooks;
   uint64_t det_ver = 0;
   {
     std::lock_guard cfg_lock(config_mu_);
     cfg = config_;
+    stages_copy = stages_;
     custom_hooks = custom_detectors_;
     det_ver = detector_settings_version_;
   }
 
-  if (det_ver != applied_detector_version_) {
-    const bool backend_switched =
-        (cfg.detector.backend != applied_backend_mode_);
-    if (backend_switched && !custom_backend_injected_) {
-      RebuildBackendLocked(cfg);
-    } else if (backend_) {
-      backend_->UpdateSettings(cfg.detector);
-    }
-    applied_detector_version_ = det_ver;
-    applied_backend_mode_ = cfg.detector.backend;
-    const std::string bname = backend_ ? backend_->name() : "none";
-    std::lock_guard cfg_lock(config_mu_);
-    if (detector_settings_version_ == det_ver) {
-      active_backend_name_ = bname;
-    }
-  }
+  const int64_t effective_capture_ns = ComputeEffectiveCaptureNs(
+      frame, cfg.camera_model.readout_time_s, cfg.latency_offset_ms,
+      cfg.correct_capture_midpoint);
 
   FrameResult result;
   result.camera_id = cfg.camera_id;
   result.camera_name = cfg.camera_name;
   result.sequence_number = frame.sequence_number();
-  result.capture_time_ns = frame.capture_time_ns();
+  result.capture_time_ns = effective_capture_ns;
   result.width = frame.width();
   result.height = frame.height();
-  result.backend_name = backend_ ? backend_->name() : "none";
-  result.pose.timestamp_ns = frame.capture_time_ns();
+  result.backend_name = "none";
+  result.pose.timestamp_ns = effective_capture_ns;
   result.pose_trust = "invalid";
 
   auto finalize_timing = [&]() {
     const int64_t t_end = steady_now_ns();
     result.process_time_us = static_cast<double>(t_end - t_start) / 1000.0;
-    if (frame.capture_time_ns() > 0 && t_end >= frame.capture_time_ns()) {
+    if (effective_capture_ns > 0 && t_end >= effective_capture_ns) {
       result.frame_age_ms =
-          static_cast<double>(t_end - frame.capture_time_ns()) * 1e-6;
+          static_cast<double>(t_end - effective_capture_ns) * 1e-6;
     } else {
       result.frame_age_ms = 0.0;
     }
@@ -419,341 +715,105 @@ FrameResult VisionPipeline::ProcessFrame(
     return result;
   }
 
-  const uint32_t stride =
+  const uint32_t gray_stride =
       (frame.format() == PixelFormat::kGray8 && frame.stride() == frame.width())
           ? frame.stride()
           : frame.width();
 
-  const auto detect_cam =
-      SafeDetectionCameraModel(cfg.camera_model, frame.width(), frame.height());
-
-  // 1. Run AprilTag detector backend (Metal GPU or CPU fallback)
-  if (backend_) {
-    auto det_out = backend_->Detect(gray, frame.width(), frame.height(), stride,
-                                    detect_cam);
-    result.tags = std::move(det_out.tags);
-    result.gpu_time_us = det_out.gpu_time_us;
-    result.tracked_with_esm = det_out.tracked_with_esm;
-  }
-
-  // 2. Run any registered custom / neural / color object detectors
-  for (const auto& [name, hook] : custom_hooks) {
-    if (!hook) continue;
-    auto extra = hook(frame, gray);
-    result.objects.insert(result.objects.end(),
-                          std::make_move_iterator(extra.begin()),
-                          std::make_move_iterator(extra.end()));
-  }
-
-  // Track unknown tag IDs even when uncalibrated so wrong field layout is
-  // always surfaced.
-  auto record_unknown_tag = [&](int32_t tag_id) {
-    if (std::find(result.unknown_tag_ids.begin(), result.unknown_tag_ids.end(),
-                  tag_id) == result.unknown_tag_ids.end()) {
-      result.unknown_tag_ids.push_back(tag_id);
-    }
+  StageContext ctx{
+      .frame = frame,
+      .gray8 = gray,
+      .gray_stride = gray_stride,
+      .camera_model = cfg.camera_model,
+      .extrinsics = cfg.extrinsics,
+      .layout = cfg.layout,
+      .imu_prior = imu_prior,
+      .rolling_shutter = rolling_shutter,
+      .calibrated = is_calibrated_for_res,
+      .effective_capture_ns = effective_capture_ns,
+      .pipeline_config = &cfg,
   };
 
-  if (!is_calibrated_for_res) {
-    // Still filter basic decode quality and surface unknown tags, but suppress
-    // 3D pose solving until this resolution has a valid calibration.
-    uint32_t rejected = 0;
-    for (auto& td : result.tags) {
-      if (td.hamming > cfg.detector.max_hamming) {
-        td.valid = false;
-        td.reject_reason = "hamming";
-        ++rejected;
-      } else if (td.decision_margin < cfg.detector.min_decision_margin) {
-        td.valid = false;
-        td.reject_reason = "decision_margin";
-        ++rejected;
-      } else if (!cfg.layout.FindTag(td.tag_id)) {
-        td.valid = false;
-        td.reject_reason = "not_in_layout";
-        record_unknown_tag(td.tag_id);
-        ++rejected;
-      } else {
-        td.valid = false;
-        td.reject_reason = "uncalibrated";
-        ++rejected;
-      }
-    }
-    std::sort(result.unknown_tag_ids.begin(), result.unknown_tag_ids.end());
+  if (stages_copy.empty()) {
+    result.success = false;
     result.pose.valid = false;
-    result.pose.rejected_tag_count = rejected;
-    result.is_single_tag = false;
-    result.pose_trust = "uncalibrated";
-    result.success = true;
+    result.pose_trust = "invalid";
+    result.error_message = "no enabled pipeline stages configured";
     finalize_timing();
     return result;
   }
 
-  // 3. Validate each tag detection and build FP64 TagObservations
-  std::vector<gpu_apriltags::TagObservation> valid_obs;
-  std::vector<size_t> valid_indices;
-  uint32_t rejected = 0;
-  bool rejected_for_ambiguity = false;
-  double rejected_ambiguity_ratio = 0.0;
-
-  const auto T_robot_cam = cfg.extrinsics.ToRobotFromCamera();
-  const auto T_cam_robot = T_robot_cam.inverse();
-
-  gpu_apriltags::SingleTagPoseOptions single_opts;
-  if (rolling_shutter) single_opts.rolling_shutter = *rolling_shutter;
-
-  for (size_t i = 0; i < result.tags.size(); ++i) {
-    auto& td = result.tags[i];
-    if (td.hamming > cfg.detector.max_hamming) {
-      td.valid = false;
-      td.reject_reason = "hamming";
-      ++rejected;
-      continue;
+  bool ran_apriltag = false;
+  for (const auto& stage : stages_copy) {
+    if (!stage) continue;
+    result.success = true;
+    try {
+      stage->Process(ctx, result);
+    } catch (const std::exception& e) {
+      result.success = false;
+      result.pose.valid = false;
+      result.pose_trust = "invalid";
+      result.error_message =
+          "pipeline stage '" + stage->id() + "' threw: " + e.what();
+      finalize_timing();
+      return result;
+    } catch (...) {
+      result.success = false;
+      result.pose.valid = false;
+      result.pose_trust = "invalid";
+      result.error_message =
+          "pipeline stage '" + stage->id() + "' threw unknown exception";
+      finalize_timing();
+      return result;
     }
-    if (td.decision_margin < cfg.detector.min_decision_margin) {
-      td.valid = false;
-      td.reject_reason = "decision_margin";
-      ++rejected;
-      continue;
-    }
-    if (cfg.detector.min_tag_px > 0) {
-      double max_edge = 0.0;
-      for (int c = 0; c < 4; ++c) {
-        const int nxt = (c + 1) % 4;
-        const double dx = td.corners_px[static_cast<size_t>(nxt)][0] -
-                          td.corners_px[static_cast<size_t>(c)][0];
-        const double dy = td.corners_px[static_cast<size_t>(nxt)][1] -
-                          td.corners_px[static_cast<size_t>(c)][1];
-        max_edge = std::max(max_edge, std::hypot(dx, dy));
-      }
-      if (max_edge < static_cast<double>(cfg.detector.min_tag_px)) {
-        td.valid = false;
-        td.reject_reason = "min_tag_px";
-        ++rejected;
-        continue;
+    if (auto at = std::dynamic_pointer_cast<AprilTagStage>(stage)) {
+      ran_apriltag = true;
+      const std::string bname = at->ActiveBackendName();
+      std::lock_guard cfg_lock(config_mu_);
+      if (detector_settings_version_ == det_ver) {
+        active_backend_name_ = bname;
       }
     }
-    const FieldTag* layout_tag = cfg.layout.FindTag(td.tag_id);
-    if (!layout_tag) {
-      td.valid = false;
-      td.reject_reason = "not_in_layout";
-      record_unknown_tag(td.tag_id);
-      ++rejected;
-      continue;
-    }
-
-    gpu_apriltags::TagObservation obs;
-    obs.tag_id = td.tag_id;
-    obs.tag_size_m = layout_tag->tag_size_m;
-    obs.corners = td.corners_px;
-    obs.decision_margin = td.decision_margin;
-    obs.hamming = td.hamming;
-    obs.timestamp_s = static_cast<double>(frame.capture_time_ns()) * 1e-9;
-    obs.camera_id = static_cast<int32_t>(cfg.camera_id);
-    if (td.has_corner_cov) {
-      // Add a small systematic floor (lens calibration / print / discretization)
-      // while preserving gpu-apriltags's anisotropic covariance structure.
-      constexpr double kSysVar = 0.15 * 0.15;
-      auto cov = td.corner_cov;
-      for (auto& c : cov) {
-        c[0] += kSysVar;
-        c[2] += kSysVar;
-      }
-      obs.set_corner_covariances(cov);
-    } else {
-      obs.set_isotropic_sigma(cfg.default_corner_sigma_px);
-    }
-
-    const auto single_pose =
-        gpu_apriltags::solve_single_tag(obs, cfg.camera_model, single_opts);
-    if (!single_pose.valid) {
-      td.valid = false;
-      td.reject_reason = "pnp_failed";
-      ++rejected;
-      continue;
-    }
-
-    td.T_cam_tag = single_pose.pose;
-    td.range_m = gpu_apriltags::vec3_norm(single_pose.pose.t);
-    td.reprojection_error_px = single_pose.reproj_rms_px;
-    td.ambiguity = single_pose.ambiguity_ratio;
-
-    if (td.range_m > cfg.max_tag_range_m) {
-      td.valid = false;
-      td.reject_reason = "range";
-      ++rejected;
-      continue;
-    }
-    if (td.reprojection_error_px > cfg.max_reproj_error_px) {
-      td.valid = false;
-      td.reject_reason = "reprojection";
-      ++rejected;
-      continue;
-    }
-
-    valid_obs.push_back(obs);
-    valid_indices.push_back(i);
-  }
-
-  std::sort(result.unknown_tag_ids.begin(), result.unknown_tag_ids.end());
-
-  // 4. Solve field-frame robot pose T_field_robot using gpu-apriltags FP64 solver
-  result.pose.rejected_tag_count = rejected;
-  if (!valid_obs.empty()) {
-    gpu_apriltags::MultiTagPoseOptions multi_opts;
-    if (rolling_shutter) multi_opts.rolling_shutter = *rolling_shutter;
-
-    gpu_apriltags::PoseWithCovariance solved;
-    bool used_imu = false;
-
-    if (imu_prior && imu_prior->mode != gpu_apriltags::ImuPriorMode::None) {
-      solved = gpu_apriltags::solve_with_imu_prior(
-          valid_obs, cfg.layout.solver_layout, cfg.camera_model,
-          T_robot_cam, *imu_prior, multi_opts);
-      used_imu = true;
-    } else if (valid_obs.size() >= 2) {
-      const auto T_cam_field_cov = gpu_apriltags::solve_multi_tag(
-          valid_obs, cfg.layout.solver_layout, cfg.camera_model,
-          multi_opts);
-      if (T_cam_field_cov.valid) {
-        // T_field_robot = T_field_cam * T_cam_robot = (T_cam_field)^-1 * T_cam_robot
-        solved = T_cam_field_cov.inverse().compose(T_cam_robot);
-      }
-    } else {
-      // Single-tag solve without external IMU prior:
-      const auto& td = result.tags[valid_indices[0]];
-      const auto* layout_tag = cfg.layout.FindTag(td.tag_id);
-      if (td.ambiguity > cfg.max_single_tag_ambiguity) {
-        result.tags[valid_indices[0]].valid = false;
-        result.tags[valid_indices[0]].reject_reason = "ambiguity";
-        result.pose.rejected_tag_count += 1;
-        rejected_for_ambiguity = true;
-        rejected_ambiguity_ratio = td.ambiguity;
-      } else if (layout_tag) {
-        if (cfg.use_floor_constraint_without_imu) {
-          // Ground single-tag solve with planar floor Z & roll/pitch prior
-          // while leaving yaw unconstrained (sigma_yaw = 1e3 rad).
-          const auto floor_prior =
-              gpu_apriltags::ImuPrior::make_planar_floor_heading(
-                  0.0, 1e3, std::max(1e-3, cfg.floor_tilt_std_rad),
-                  cfg.floor_z_m, std::max(1e-3, cfg.floor_z_std_m));
-          solved = gpu_apriltags::solve_with_imu_prior(
-              valid_obs, cfg.layout.solver_layout, cfg.camera_model,
-              T_robot_cam, floor_prior, multi_opts);
-          if (solved.valid) {
-            solved.ambiguity_ratio = td.ambiguity;
-          }
-        }
-        if (!solved.valid) {
-          const auto single_cov = gpu_apriltags::solve_single_tag(
-              valid_obs[0], cfg.camera_model, single_opts);
-          if (single_cov.valid) {
-            // T_field_robot = T_field_tag * (T_cam_tag)^-1 * T_cam_robot
-            solved = single_cov.inverse()
-                         .transform_by(layout_tag->T_field_tag_at)
-                         .compose(T_cam_robot);
-          }
-        }
-      }
-    }
-
-    // Apply physical pose sanity rejection gates (field bounds, airborne Z, tilt).
-    if (solved.valid && cfg.enable_pose_sanity_gates) {
-      const double px = solved.pose.t[0];
-      const double py = solved.pose.t[1];
-      const double pz = solved.pose.t[2];
-      // Robot +Z axis expressed in field frame is column 2 of R; its dot with
-      // field +Z (0,0,1) is R[8].
-      const double cos_tilt = std::clamp(solved.pose.R[8], -1.0, 1.0);
-      const double tilt_rad = std::acos(cos_tilt);
-
-      bool sane = std::isfinite(px) && std::isfinite(py) && std::isfinite(pz) &&
-                  std::isfinite(tilt_rad);
-      std::string gate_reason;
-      if (!sane) {
-        gate_reason = "pose rejected: non-finite pose";
-      } else if (cfg.layout.length_m > 0.0 && cfg.layout.width_m > 0.0 &&
-                 (px < -cfg.field_margin_m ||
-                  px > cfg.layout.length_m + cfg.field_margin_m ||
-                  py < -cfg.field_margin_m ||
-                  py > cfg.layout.width_m + cfg.field_margin_m)) {
-        sane = false;
-        gate_reason = "pose rejected: outside field bounds";
-      } else if (cfg.max_robot_z_m > 0.0 &&
-                 std::abs(pz - cfg.floor_z_m) > cfg.max_robot_z_m) {
-        sane = false;
-        gate_reason = "pose rejected: airborne Z";
-      } else if (cfg.max_robot_tilt_rad > 0.0 &&
-                 tilt_rad > cfg.max_robot_tilt_rad) {
-        sane = false;
-        gate_reason = "pose rejected: excessive robot tilt";
-      }
-      if (!sane) {
-        solved.valid = false;
-        result.error_message = std::move(gate_reason);
-      }
-    }
-
-    if (solved.valid) {
-      // Compute mean range for extrinsic mount calibration uncertainty floor.
-      double mean_range = 0.0;
-      for (size_t idx : valid_indices) {
-        mean_range += result.tags[idx].range_m;
-      }
-      mean_range /= static_cast<double>(valid_indices.size());
-
-      const double mount_xy_var =
-          cfg.mount_translation_std_m * cfg.mount_translation_std_m +
-          (mean_range * cfg.mount_angle_std_rad) *
-              (mean_range * cfg.mount_angle_std_rad);
-      const double mount_yaw_var =
-          cfg.mount_angle_std_rad * cfg.mount_angle_std_rad;
-
-      // Left-tangent covariance diagonal: [var_x, var_y, var_z, var_rx, var_ry, var_rz]
-      const double var_x = std::max(0.0, solved.cov[0 * 6 + 0]) + mount_xy_var;
-      const double var_y = std::max(0.0, solved.cov[1 * 6 + 1]) + mount_xy_var;
-      const double var_yaw = std::max(0.0, solved.cov[5 * 6 + 5]) + mount_yaw_var;
-
-      result.pose.valid = true;
-      result.pose.pose_3d = Pose3d::FromSE3(solved.pose);
-      result.pose.pose_2d = result.pose.pose_3d.ToPose2d();
-      result.pose.cov_6x6 = solved.cov;
-      result.pose.x_std_m = std::max(cfg.min_xy_std_m, std::sqrt(var_x));
-      result.pose.y_std_m = std::max(cfg.min_xy_std_m, std::sqrt(var_y));
-      result.pose.yaw_std_rad =
-          std::max(cfg.min_yaw_std_rad, std::sqrt(var_yaw));
-      result.pose.reproj_rms_px = solved.reproj_rms_px;
-      result.pose.ambiguity_ratio = solved.ambiguity_ratio;
-      result.pose.log_likelihood_gap = solved.log_likelihood_gap;
-      result.pose.tag_count = static_cast<uint32_t>(
-          solved.inlier_tags > 0 ? solved.inlier_tags : valid_obs.size());
-      result.pose.rejected_tag_count +=
-          static_cast<uint32_t>(std::max(0, solved.rejected_tags));
-      result.pose.used_imu_prior = used_imu;
-    } else if (rejected_for_ambiguity) {
-      result.pose.ambiguity_ratio = rejected_ambiguity_ratio;
+    if (!result.success && !result.error_message.empty()) {
+      finalize_timing();
+      return result;
     }
   }
 
-  // Classify pose trust and single-tag flag cleanly for operators & fusion.
-  if (result.pose.valid) {
-    result.is_single_tag = (result.pose.tag_count == 1);
-    if (result.pose.tag_count >= 2) {
-      result.pose_trust =
-          (result.pose.ambiguity_ratio > cfg.max_single_tag_ambiguity)
-              ? "high_ambiguity"
-              : "multi_tag";
-    } else {
-      result.pose_trust =
-          (result.pose.ambiguity_ratio > cfg.high_ambiguity_warning_threshold)
-              ? "high_ambiguity"
-              : "single_tag_low_trust";
+  for (const auto& [name, hook] : custom_hooks) {
+    if (!hook) continue;
+    try {
+      auto extra = hook(frame, gray);
+      result.objects.insert(result.objects.end(),
+                            std::make_move_iterator(extra.begin()),
+                            std::make_move_iterator(extra.end()));
+    } catch (const std::exception& e) {
+      result.success = false;
+      result.pose.valid = false;
+      result.pose_trust = "invalid";
+      result.error_message =
+          "pipeline hook '" + name + "' threw: " + e.what();
+      finalize_timing();
+      return result;
+    } catch (...) {
+      result.success = false;
+      result.pose.valid = false;
+      result.pose_trust = "invalid";
+      result.error_message =
+          "pipeline hook '" + name + "' threw unknown exception";
+      finalize_timing();
+      return result;
     }
-  } else {
-    result.is_single_tag = rejected_for_ambiguity;
-    result.pose_trust = rejected_for_ambiguity ? "high_ambiguity" : "invalid";
   }
 
-  result.success = true;
+  if (!ran_apriltag) {
+    result.success = true;
+    if (result.backend_name == "none" && !stages_copy.empty()) {
+      result.backend_name =
+          (stages_copy.size() == 1) ? stages_copy[0]->kind() : "stages";
+    }
+  }
+
   finalize_timing();
   return result;
 }

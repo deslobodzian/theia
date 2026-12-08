@@ -3,14 +3,18 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -18,12 +22,14 @@
 #include "adapters/networktables/nt4_adapter.hpp"
 #include "adapters/transport.hpp"
 #include "core/calibration_session.hpp"
+#include "core/camera_runner.hpp"
 #include "core/capture/camera_factory.hpp"
 #include "core/detector.hpp"
 #include "core/field_layout.hpp"
 #include "core/frame.hpp"
 #include "core/persistence.hpp"
 #include "core/recording.hpp"
+#include "core/recording_source.hpp"
 #include "core/system_health.hpp"
 #include "server/fusion_engine.hpp"
 #include "server/jpeg_encoder.hpp"
@@ -45,6 +51,32 @@ std::filesystem::path ResolveOutputPath(const std::filesystem::path& path);
 // Default persistent recordings directory (~/.config/frc-vision/recordings).
 std::filesystem::path DefaultRecordDir();
 
+// RFC 6234 SHA-256 hex digest helpers.
+std::string Sha256Hex(const uint8_t* data, size_t len);
+std::string ComputeRunningExecutableSha256();
+
+// HTTP request/header/host/origin/match-lock validation helpers.
+bool IsValidUtf8String(std::string_view s) noexcept;
+std::string ExtractHttpHeader(std::string_view req_headers, std::string_view name);
+std::string ExtractHostHostname(std::string_view host_header);
+bool IsAllowedHostHeader(std::string_view host_header, int socket_fd = -1);
+bool IsSameOrigin(std::string_view origin, std::string_view host_header);
+bool ParseCameraRoutePath(const std::string& path, std::string& decoded_key_out,
+                          std::string& suffix_out);
+bool IsSocketPeerLoopback(int fd);
+bool EvaluateMatchLockAuth(bool is_loopback,
+                           std::string_view configured_token,
+                           std::string_view header_token,
+                           const nlohmann::json& body_json,
+                           int* http_status_out,
+                           std::string* error_out);
+
+using ClockFn = std::function<int64_t()>;
+using PeerIsLoopbackFn = std::function<bool(int fd)>;
+using EnumerateDevicesFn = std::function<std::vector<CaptureDevice>()>;
+using CameraSourceFactoryFn =
+    std::function<std::unique_ptr<CameraSource>(const CameraSourceConfig&)>;
+
 struct ServerConfig {
   std::string bind_address{"0.0.0.0"};
   uint16_t port{5805};
@@ -57,12 +89,29 @@ struct ServerConfig {
   bool demo_objects_enabled{true};
   std::string camera_device;  // Empty in demo mode (or enumerate all live cams)
   std::string camera_name{"front-left"};
+  std::filesystem::path replay_dir;  // Non-empty enables match-recording replay mode
+  double replay_fps{0.0};            // <= 0 preserves recorded inter-frame deltas
+  bool replay_loop{false};
+  bool replay_publish_nt{false};     // Opt-in to publish NT4 during --replay
   uint32_t width{1280};
   uint32_t height{720};
   double fps{30.0};
   std::string field_layout_path;
   double bandwidth_cap_kbps{4000.0};
   nt4::NetworkTablesConfig nt4_config{};
+  bool nt4_team_override{false};
+  bool nt4_host_override{false};
+  bool nt4_port_override{false};
+  bool nt4_enabled_override{false};
+  std::string bundle_id;
+  std::string binary_sha256;
+  std::filesystem::path unlock_token_file;
+  ClockFn clock_fn;
+  PeerIsLoopbackFn peer_is_loopback;
+  EnumerateDevicesFn enumerate_devices_fn;
+  CameraSourceFactoryFn camera_source_factory;
+  int http_send_buf_bytes{0};
+  int camera_stop_timeout_ms{4000};
 };
 
 // Production embedded HTTP/1.1 + RFC 6455 WebSocket multi-camera vision server.
@@ -98,43 +147,37 @@ class VisionServer {
   struct CameraSlot {
     std::string stable_key;
     uint32_t camera_id{0};
-    std::atomic<bool> stop_requested{false};
-    std::mutex source_mu;  // Serializes Start/Stop/SetMode/hotplug rebind
-    std::unique_ptr<CameraSource> source;
-    SyntheticCameraSource* synthetic_source{nullptr};
-    FrameMailbox mailbox;
-    std::unique_ptr<VisionPipeline> pipeline;
-    std::thread worker_thread;
+    std::shared_ptr<vision::CameraRunner> runner;
 
     mutable std::mutex mu;
     bool persisted_offline{false};
     CameraConfigEntry config;
     CalibrationSession calibration_session;
     uint32_t demo_cal_step{0};
+    uint64_t last_cal_capture_seq{0};
     FrameResult latest_result;
+    std::deque<FrameResult> recent_results;
     CameraTelemetry latest_telemetry;
-    std::vector<uint8_t> latest_gray;
-    uint32_t latest_w{0};
-    uint32_t latest_h{0};
+    std::shared_ptr<const Frame> latest_frame;
     uint32_t last_cal_check_w{0};
     uint32_t last_cal_check_h{0};
     std::optional<Pose2d> latest_truth;
-    uint64_t frames_captured{0};
-    uint64_t frames_processed{0};
-    int64_t started_ns{0};
     int64_t last_reopen_ns{0};
-    int64_t last_frame_rx_ns{0};
-    int64_t last_fps_window_ns{0};
-    uint64_t last_fps_frames{0};
-    double actual_fps{0.0};
-    bool fps_window_valid{false};
     int64_t identify_until_ns{0};
     bool port_swapped{false};
     bool calibrated_for_resolution{true};
+    bool pipeline_stages_valid{true};
+    std::string pipeline_stages_error;
     RollingBitrateTracker bitrate_tracker;
   };
 
   struct WsClient {
+    struct OutFrame {
+      std::vector<uint8_t> bytes;
+      std::string camera_key;
+      bool is_video{false};
+    };
+
     int fd{-1};
     std::string selected_camera_key;
     std::string view{"overview"};  // "overview" | "detail"
@@ -142,7 +185,12 @@ class VisionServer {
     std::unordered_map<std::string, int64_t> last_sent_ns;
     std::unordered_map<std::string, uint64_t> last_sent_seq;
     int64_t last_state_push_ns{0};
+    int64_t last_heartbeat_ns{0};
     uint64_t last_state_version_sent{0};
+    std::deque<OutFrame> tx_queue;
+    size_t tx_offset{0};
+    int64_t tx_stalled_since_ns{0};
+    bool dead{false};
   };
 
   struct FaultBackup {
@@ -155,12 +203,37 @@ class VisionServer {
     std::map<std::string, CameraControls> saved_controls;
   };
 
-  void CameraWorkerLoop(std::shared_ptr<CameraSlot> cam);
+  struct HttpWorker {
+    int fd{-1};
+    std::thread thread;
+    std::atomic<bool> done{false};
+  };
+
+  struct WorkerDeps {
+    std::mutex mu;
+    bool alive{true};
+    std::shared_ptr<nt4::NetworkTablesAdapter> nt4;
+    std::shared_ptr<FrameRecorder> recorder;
+    std::atomic<bool> demo_objects_enabled{true};
+    std::atomic<bool> auto_record{false};
+    ClockFn clock_fn;
+  };
+
+  std::shared_ptr<vision::CameraRunner> CreateCameraRunnerForSlot(
+      const std::shared_ptr<CameraSlot>& slot,
+      PipelineConfig pcfg,
+      std::unique_ptr<CameraSource> initial_source,
+      bool enabled);
   void FusionAndNtLoop();
   void HotplugLoop();
   void AcceptLoop();
+  void WakeAcceptLoop() noexcept;
   void BroadcastLoop();
-  void HandleHttpClient(int cfd);
+  void HandleHttpClient(int cfd, std::string pre_read_req,
+                        std::shared_ptr<HttpWorker> worker);
+  void HandleHttpClientImpl(int cfd, std::string pre_read_req,
+                            bool& fd_transferred_to_ws);
+  int64_t NowNs() const noexcept;
 
   // Thread-safe camera lookup & snapshot helpers
   std::vector<std::shared_ptr<CameraSlot>> SnapshotCameras() const;
@@ -185,14 +258,24 @@ class VisionServer {
                                                 bool& has_fresh_frame_out);
 
   // Configuration / layout / fault operations
+  std::filesystem::path CustomLayoutPath() const;
   bool LoadPresetFieldLayout(const std::string& preset, FieldLayout* out,
                              std::string* resolved_path,
                              std::string* error) const;
   void ApplyFieldLayoutLocked(const FieldLayout& layout,
                               const std::string& path,
                               bool update_synthetic_sources);
-  void ApplyImportedConfigLocked(const VisionConfig& imported);
-  void SyncCameraCalibrationState(CameraSlot* cam);
+  bool ApplyImportedConfigLocked(const VisionConfig& imported,
+                                 std::string* error = nullptr,
+                                 const nlohmann::json* raw_json = nullptr);
+  static void SyncCameraCalibrationState(CameraSlot* cam,
+                                         uint32_t hint_w = 0,
+                                         uint32_t hint_h = 0);
+  bool SaveConfigLocked(std::string* error_out = nullptr);
+  void PopulateNt4LayoutFieldsLocked(nt4::NetworkTablesConfig& nt_cfg) const;
+  void SyncNt4HealthLocked() const;
+  void ClearExtrinsicsWarningsLocked(std::string_view stable_key);
+  void ClearPipelineStagesWarningsLocked(std::string_view stable_key);
   void ClearFaultScenarioLocked();
   bool ApplyFaultScenario(const std::string& scenario,
                           const std::string& camera_key,
@@ -209,13 +292,13 @@ class VisionServer {
   std::atomic<uint64_t> state_version_{1};
   std::atomic<uint32_t> next_camera_id_{0};
   int listen_fd_{-1};
+  int accept_wakeup_fds_[2]{-1, -1};
   int64_t start_time_ns_{0};
 
   mutable SystemHealthMonitor health_monitor_;
-  std::unique_ptr<FrameRecorder> recorder_;
-  std::unique_ptr<nt4::NetworkTablesAdapter> nt4_adapter_;
-  std::atomic<bool> demo_objects_enabled_{true};
-  std::atomic<bool> auto_record_{false};
+  std::shared_ptr<FrameRecorder> recorder_;
+  std::shared_ptr<nt4::NetworkTablesAdapter> nt4_adapter_;
+  std::shared_ptr<WorkerDeps> worker_deps_;
 
   mutable std::mutex config_mu_;
   std::vector<std::shared_ptr<CameraSlot>> cameras_;
@@ -226,6 +309,11 @@ class VisionServer {
   double disagreement_threshold_m_{0.25};
   double disagreement_threshold_deg_{8.0};
   uint64_t saved_config_hash_{0};
+  bool config_corrupt_dirty_{false};
+  std::string config_load_error_;
+  std::vector<std::string> config_warnings_;
+  std::string layout_load_error_;
+  std::string unlock_token_;
   std::string active_fault_scenario_{"none"};
   std::string active_fault_camera_;
   FaultBackup fault_backup_;
@@ -233,12 +321,15 @@ class VisionServer {
   ClockSyncSnapshot latest_clock_sync_;
 
   std::mutex ws_mu_;
-  std::vector<WsClient> ws_clients_;
+  std::vector<std::shared_ptr<WsClient>> ws_clients_;
 
-  // Bounded HTTP worker thread tracking for clean shutdown
+  // Bounded HTTP worker thread tracking for clean shutdown (no detached workers)
+  mutable std::mutex stop_mu_;
+  std::condition_variable stop_cv_;
+  std::atomic<bool> stopping_{false};
   std::mutex http_workers_mu_;
-  std::condition_variable http_workers_cv_;
-  int active_http_workers_{0};
+  std::vector<std::shared_ptr<HttpWorker>> http_workers_;
+  std::unordered_set<int> active_http_fds_;
 
   std::thread fusion_thread_;
   std::thread hotplug_thread_;

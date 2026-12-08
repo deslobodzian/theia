@@ -1,6 +1,6 @@
 namespace vision;
 
-// Telemetry status published on /<camera>/status (88 bytes, compatible with
+// Telemetry status published on /<camera>/status (112 bytes, compatible with
 // talOS Studio's VisionPanel channel discovery).
 struct VisionStatus {
   frames_captured_count:uint64;
@@ -15,4 +15,12 @@ struct VisionStatus {
   stall_count:uint64;
   control_failure_count:uint64;
   controls_applied:bool;
+  sim_truth_outage_count:uint64;
+  stale_timestamp_count:uint64;
+  alert_warning_stale_timestamps:bool;
+  // Occupy trailing struct padding at byte offsets 105 and 106: sizeof == 112
+  // bytes is preserved, while the FlatBuffers schema hash changes (downstream
+  // robot repos must repin @talos_vision).
+  alert_error_empty_device:bool;
+  alert_error_worker_stalled:bool;
 }

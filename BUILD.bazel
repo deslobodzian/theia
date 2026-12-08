@@ -1,5 +1,10 @@
 package(default_visibility = ["//visibility:public"])
 
+exports_files([
+    "BUILD.bazel",
+    "MODULE.bazel",
+])
+
 # Convenience aliases at repo root.
 alias(
     name = "core",

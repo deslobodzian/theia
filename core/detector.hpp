@@ -26,6 +26,7 @@ enum class DetectionKind : uint32_t {
   kObject2D = 1,
   kKeypoints = 2,
   kCustom = 3,
+  kColorBlob = 4,
 };
 
 struct TagDetection {
@@ -56,6 +57,8 @@ struct GenericDetection {
   double confidence{1.0};
   // Axis-aligned bounding box [x, y, width, height] in pixels.
   std::array<double, 4> bbox_px{};
+  // Normalized axis-aligned bounding box [x, y, width, height] in [0, 1].
+  std::array<double, 4> bbox_norm{};
   // Optional polygon / keypoint coordinates.
   std::vector<std::array<double, 2>> points_px;
   std::map<std::string, double> metrics;
@@ -98,6 +101,7 @@ struct FrameResult {
   // One of: "multi_tag", "single_tag_low_trust", "high_ambiguity",
   // "uncalibrated", "invalid".
   std::string pose_trust{"invalid"};
+  bool high_ambiguity_warning{false};
   bool calibrated_for_resolution{true};
 
   std::vector<TagDetection> tags;
@@ -115,7 +119,8 @@ struct BackendDetectionOutput {
 
 // Runtime-tunable detector parameters shared across GPU and CPU backends.
 struct DetectorSettings {
-  // "auto" (Metal on macOS, CPU on Linux), "metal", "sparse", "esm", "cpu"
+  // "auto" (Metal Dense on macOS, CPU on Linux), "metal", "dense", "sparse",
+  // "esm", "cpu"
   std::string backend{"auto"};
   std::string family{"tag36h11"};
   float quad_decimate{1.0f};
@@ -129,9 +134,9 @@ struct DetectorSettings {
   uint32_t min_tag_px{14};
   // GPU pipeline execution modes (ignored on CPU backend).
   gpu_apriltags::PipelineMode gpu_pipeline_mode{
-      gpu_apriltags::PipelineMode::SparseMegakernel};
+      gpu_apriltags::PipelineMode::DenseAprilTag3};
   gpu_apriltags::RoiMode gpu_roi_mode{
-      gpu_apriltags::RoiMode::DirectEsmTracking};
+      gpu_apriltags::RoiMode::AutoTileFilter};
 
   nlohmann::json ToJson() const;
   void ApplyJsonPatch(const nlohmann::json& j);
@@ -150,6 +155,32 @@ class DetectorBackend {
   virtual void UpdateSettings(const DetectorSettings& settings) = 0;
 };
 
+class PipelineStage;
+
+inline constexpr size_t kMaxPipelineStages = 16;
+
+struct PipelineStageSpec {
+  std::string id;
+  std::string kind;  // "apriltag" | "ml_object" | "color" | "custom"
+  bool enabled{true};
+  nlohmann::json config = nlohmann::json::object();
+
+  bool operator==(const PipelineStageSpec&) const = default;
+  nlohmann::json ToJson() const;
+};
+
+using StageFactory =
+    std::function<std::shared_ptr<PipelineStage>(const PipelineStageSpec&)>;
+
+inline std::vector<PipelineStageSpec> DefaultPipelineStageSpecs() {
+  return {PipelineStageSpec{
+      .id = "apriltag",
+      .kind = "apriltag",
+      .enabled = true,
+      .config = nlohmann::json::object(),
+  }};
+}
+
 // Custom object / ML detector hook users can register on VisionPipeline.
 using CustomDetectorHook = std::function<std::vector<GenericDetection>(
     const Frame& frame, const uint8_t* gray)>;
@@ -158,9 +189,14 @@ struct PipelineConfig {
   uint32_t camera_id{0};
   std::string camera_name{"camera"};
   DetectorSettings detector{};
+  std::vector<PipelineStageSpec> pipeline_stages = DefaultPipelineStageSpecs();
   gpu_apriltags::CameraModel camera_model{};
-  CameraExtrinsics extrinsics{};
+  std::optional<CameraExtrinsics> extrinsics{std::nullopt};
   FieldLayout layout{};
+
+  [[nodiscard]] bool HasValidExtrinsics() const noexcept {
+    return vision::HasValidExtrinsics(extrinsics);
+  }
 
   // Validation & covariance floors
   double max_tag_range_m{8.0};
@@ -190,6 +226,12 @@ struct PipelineConfig {
   double max_robot_z_m{0.35};
   double max_robot_tilt_rad{0.35};
 
+  // Exposure-midpoint & latency bias correction applied in ProcessFrame().
+  // Consumers that perform their own CaptureMidpoint() (e.g. talOS CameraNode)
+  // set correct_capture_midpoint = false to avoid double-subtraction.
+  bool correct_capture_midpoint{true};
+  double latency_offset_ms{0.0};
+
   ThreadInitHook on_thread_start{};
 };
 
@@ -205,6 +247,13 @@ class VisionPipeline {
   VisionPipeline(const VisionPipeline&) = delete;
   VisionPipeline& operator=(const VisionPipeline&) = delete;
 
+  // Processes one frame through detection, tag validation, and pose solving.
+  // When `config.correct_capture_midpoint` is true, computes
+  // `effective_capture_ns = CaptureMidpoint(...)` once and stores it in both
+  // `FrameResult::capture_time_ns` and `FrameResult::pose.timestamp_ns`.
+  // Any `imu_prior` (e.g. from `GyroHistoryBuffer::Interpolate`) passed to
+  // ProcessFrame must be queried at this exact exposure-midpoint timestamp in
+  // the host monotonic `steady_now_ns()` domain.
   FrameResult ProcessFrame(
       const Frame& frame,
       const gpu_apriltags::ImuPrior* imu_prior = nullptr,
@@ -214,14 +263,23 @@ class VisionPipeline {
   // whose GenericDetections are fused into FrameResult::objects.
   void AddCustomDetector(std::string name, CustomDetectorHook hook);
 
+  // Runtime swappable pipeline stage API (thread-safe; never blocks on
+  // ProcessFrame()).
+  void SetStages(std::vector<std::shared_ptr<PipelineStage>> stages);
+  bool ConfigureStagesFromSpecs(const std::vector<PipelineStageSpec>& specs,
+                                std::string* error = nullptr);
+  void RegisterStageFactory(std::string kind, StageFactory factory);
+  std::vector<std::shared_ptr<PipelineStage>> GetStagesSnapshot() const;
+
   // Runtime reconfiguration (safe to call from HTTP/WebSocket control thread).
   void UpdateDetectorSettings(const DetectorSettings& settings);
   void UpdateCameraModel(const gpu_apriltags::CameraModel& camera_model);
   void UpdateCalibration(const gpu_apriltags::CameraModel& camera_model,
                          bool calibrated);
   void SetCalibrated(bool calibrated);
-  void UpdateExtrinsics(const CameraExtrinsics& extrinsics);
+  void UpdateExtrinsics(std::optional<CameraExtrinsics> extrinsics);
   void UpdateFieldLayout(const FieldLayout& layout);
+  void UpdateLatencyOffsetMs(double latency_offset_ms);
 
   PipelineConfig GetConfigSnapshot() const;
   std::string ActiveBackendName() const;
@@ -230,24 +288,26 @@ class VisionPipeline {
   static bool IsGpuBackendAvailable() noexcept;
 
  private:
-  void RebuildBackendLocked(const PipelineConfig& cfg);
+  void InitializeStagesLocked(const PipelineConfig& cfg,
+                              std::shared_ptr<DetectorBackend> custom_backend);
+  std::shared_ptr<PipelineStage> CreateStageForSpecLocked(
+      const PipelineStageSpec& spec, std::string* error) const;
 
-  // config_mu_ protects configuration, custom detector hooks, and cached
-  // backend metadata and is NEVER held across Detect() or pose solving so
-  // HTTP/status queries and control updates never stall on ProcessFrame().
+  // config_mu_ protects configuration, stage list, custom detector hooks, and
+  // cached backend metadata and is NEVER held across Detect() or pose solving
+  // so HTTP/status queries and control updates never stall on ProcessFrame().
   mutable std::mutex config_mu_;
   PipelineConfig config_;
+  std::vector<std::shared_ptr<PipelineStage>> stages_;
   std::vector<std::pair<std::string, CustomDetectorHook>> custom_detectors_;
+  std::map<std::string, StageFactory, std::less<>> stage_factories_;
   std::string active_backend_name_{"none"};
+  bool custom_backend_injected_{false};
+  std::shared_ptr<DetectorBackend> injected_backend_;
   uint64_t detector_settings_version_{0};
 
-  // process_mu_ serializes ProcessFrame() execution, scratch buffer access,
-  // and lazy detector backend updates/rebuilds.
+  // process_mu_ serializes ProcessFrame() execution and scratch buffer access.
   mutable std::mutex process_mu_;
-  std::shared_ptr<DetectorBackend> backend_;
-  bool custom_backend_injected_{false};
-  uint64_t applied_detector_version_{0};
-  std::string applied_backend_mode_;
   std::vector<uint8_t> gray_scratch_;
   std::atomic<uint64_t> frame_size_rejected_count_{0};
 };

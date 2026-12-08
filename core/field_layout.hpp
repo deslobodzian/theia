@@ -32,6 +32,12 @@ struct CameraExtrinsics {
                                         double roll_deg) noexcept;
 };
 
+inline constexpr double kMaxExtrinsicsTranslationM = 20.0;
+
+[[nodiscard]] bool IsValidExtrinsics(const CameraExtrinsics& e) noexcept;
+[[nodiscard]] bool HasValidExtrinsics(
+    const std::optional<CameraExtrinsics>& e) noexcept;
+
 // Planar robot pose (WPILib NWU: x forward m, y left m, yaw CCW+ rad).
 struct Pose2d {
   double x_m{0.0};
@@ -74,6 +80,7 @@ struct FieldTag {
 
 struct FieldLayout {
   std::string name;
+  std::string layout_version{"1"};
   double length_m{16.541};
   double width_m{8.069};
   double default_tag_size_m{0.1651};
@@ -81,6 +88,12 @@ struct FieldLayout {
   gpu_apriltags::TagFieldLayout solver_layout;
 
   const FieldTag* FindTag(int32_t id) const noexcept;
+  // Deterministic 64-char lowercase hex SHA-256 over field dimensions and
+  // canonical sorted tags (ID, tag_size_m, 3D position, canonical unit
+  // quaternion).
+  std::string layout_sha256() const;
+  // 16-char lowercase hex prefix of layout_sha256().
+  std::string layout_hash_short() const;
 };
 
 // Loads a WPILib AprilTag layout JSON (both "field-tags" 2026+ and "tags" schemas).
@@ -115,6 +128,10 @@ struct SyntheticRenderOptions {
   double min_facing_cos{0.20};
   double min_tag_edge_px{14.0};
   gpu_apriltags::TagFamilyId family{gpu_apriltags::TagFamilyId::Tag36h11};
+  // Optional 64-bit visibility mask for AprilTag IDs 1..64: bit (tag_id - 1)
+  // is 1 iff tag_id is unobstructed. When set, tags outside 1..64 or with a
+  // cleared bit are skipped; std::nullopt renders all tags unconditionally.
+  std::optional<uint64_t> visible_tag_mask{std::nullopt};
 };
 
 std::vector<RenderedTagGroundTruth> RenderFieldTagsGray8(

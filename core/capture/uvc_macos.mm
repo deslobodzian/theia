@@ -527,11 +527,14 @@ bool MacUvcController::SetExposureMs(double exposure_ms) {
 
 bool MacUvcController::SetGain(double gain, bool auto_gain) {
   if (!open_ || !impl_ || !impl_->gain_supported) return false;
-  impl_->last_manual_gain_set = !auto_gain;
   if (auto_gain) {
-    return true;
+    // Standard UVC Processing Unit Gain (0x04) has no independent auto-gain
+    // selector; fail closed rather than claiming auto-gain was enabled while
+    // leaving manual gain unchanged.
+    return false;
   }
   if (!std::isfinite(gain)) return false;
+  impl_->last_manual_gain_set = true;
   const long rounded = std::lround(gain);
   const uint16_t clamped = static_cast<uint16_t>(std::clamp<long>(
       rounded, static_cast<long>(impl_->gain_min),
@@ -574,8 +577,8 @@ bool MacUvcController::ReadActualControls(CameraControls* actual_out) const {
     if (impl_->UvcRequest(true, kUvcGetCur, impl_->desc.pu_unit_id,
                           kPuGainControl, &val_le, 2)) {
       actual_out->gain = static_cast<double>(NSSwapLittleShortToHost(val_le));
-      actual_out->auto_gain =
-          actual_out->auto_exposure && !impl_->last_manual_gain_set;
+      // UVC PU Gain has no independent auto-gain mode; readback is manual.
+      actual_out->auto_gain = false;
       any_ok = true;
     }
   } else {

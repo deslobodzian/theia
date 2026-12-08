@@ -1,4 +1,4 @@
-import {useEffect, useId, useState} from 'react';
+import {useEffect, useId, useRef, useState, type FormEvent} from 'react';
 import {
   FAULT_SCENARIOS,
   type AppSnapshot,
@@ -38,13 +38,17 @@ interface TrustSafetyHeaderProps {
   snapshot: AppSnapshot | null;
   connectionState: ConnectionState;
   transportMode: TransportMode;
+  lastUpdateLocalMs: number | null;
   activePage: ActivePage;
   selectedCameraName: string | null;
   lastError: string | null;
   saving: boolean;
   onSelectPage: (page: ActivePage) => void;
   onSwitchTransport: (mode: TransportMode) => void;
-  onToggleMatchLock: (locked: boolean) => Promise<void>;
+  onToggleMatchLock: (
+    locked: boolean,
+    opts?: {unlockToken?: string; confirm?: boolean},
+  ) => Promise<boolean | void>;
   onSaveConfig: () => Promise<void>;
   onExportConfig: () => Promise<void>;
   onOpenImport: () => void;
@@ -79,6 +83,7 @@ export function TrustSafetyHeader({
   snapshot,
   connectionState,
   transportMode,
+  lastUpdateLocalMs,
   activePage,
   selectedCameraName,
   lastError,
@@ -93,9 +98,15 @@ export function TrustSafetyHeader({
   onDismissError,
 }: TrustSafetyHeaderProps) {
   const faultSelectId = useId();
+  const unlockTitleId = useId();
+  const unlockTokenInputId = useId();
+  const unlockDialogRef = useRef<HTMLDialogElement | null>(null);
   const [themePref, setThemePref] = useState<ThemePreference>(() => readStoredTheme());
   const isDark = themePref === 'dark';
   const [lockBusy, setLockBusy] = useState(false);
+  const [unlockDialogOpen, setUnlockDialogOpen] = useState(false);
+  const [pendingLockTarget, setPendingLockTarget] = useState(false);
+  const [unlockToken, setUnlockToken] = useState('');
 
   useEffect(() => {
     applyThemeToDocument(themePref);
@@ -110,6 +121,27 @@ export function TrustSafetyHeader({
     };
   }, [themePref]);
 
+  useEffect(() => {
+    const dlg = unlockDialogRef.current;
+    if (!dlg) return;
+    if (unlockDialogOpen && !dlg.open) {
+      dlg.showModal?.();
+    } else if (!unlockDialogOpen && dlg.open) {
+      dlg.close?.();
+    }
+  }, [unlockDialogOpen]);
+
+  useEffect(() => {
+    const dlg = unlockDialogRef.current;
+    if (!dlg) return;
+    const handleClose = () => {
+      dlg.returnValue = '';
+      setUnlockDialogOpen(false);
+    };
+    dlg.addEventListener('close', handleClose);
+    return () => dlg.removeEventListener('close', handleClose);
+  }, []);
+
   function handleToggleTheme() {
     const nextPref: ThemePreference = isDark ? 'light' : 'dark';
     setThemePref(nextPref);
@@ -118,9 +150,39 @@ export function TrustSafetyHeader({
 
   async function handleMatchLockClick() {
     if (!snapshot || lockBusy) return;
+    if (snapshot.match_lock_unlock_requires_token) {
+      onDismissError();
+      setUnlockToken('');
+      setPendingLockTarget(!snapshot.match_lock);
+      setUnlockDialogOpen(true);
+      return;
+    }
     setLockBusy(true);
     try {
-      await onToggleMatchLock(!snapshot.match_lock);
+      const ok = await onToggleMatchLock(!snapshot.match_lock);
+      if (ok === false) {
+        // Server rejected match-lock change (e.g. 403 unlock_token_required on non-loopback)
+        setUnlockToken('');
+      }
+    } finally {
+      setLockBusy(false);
+    }
+  }
+
+  async function handleMatchLockWithTokenSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (!snapshot || lockBusy) return;
+    const token = unlockToken.trim();
+    if (!token) return;
+    setLockBusy(true);
+    try {
+      const ok = await onToggleMatchLock(pendingLockTarget, {
+        unlockToken: token,
+      });
+      if (ok !== false) {
+        setUnlockToken('');
+        setUnlockDialogOpen(false);
+      }
     } finally {
       setLockBusy(false);
     }
@@ -129,6 +191,12 @@ export function TrustSafetyHeader({
   const health = snapshot?.system_health;
   const nt4 = snapshot?.nt4;
   const clock = snapshot?.clock_sync;
+  const field = snapshot?.field;
+  const fieldShortHash =
+    field?.layout_hash ||
+    (field?.layout_sha256 ? field.layout_sha256.slice(0, 16) : '');
+  const fieldFullSha = field?.layout_sha256 || field?.layout_hash || '';
+  const fieldVersion = field?.layout_version;
   const isLocked = Boolean(snapshot?.match_lock);
   const unsaved = Boolean(snapshot?.unsaved_changes);
   const activeFault = snapshot?.active_fault_scenario ?? 'none';
@@ -156,6 +224,20 @@ export function TrustSafetyHeader({
             ? 'warn'
             : 'fault';
   const showFaultTester = Boolean(snapshot?.demo_mode) || transportMode === 'replay';
+  const lastUpdateAgeMs =
+    transportMode === 'live' && lastUpdateLocalMs !== null
+      ? Math.max(0, Math.round(performance.now() - lastUpdateLocalMs))
+      : null;
+  const linkSev: 'ok' | 'warn' | 'fault' | 'neutral' =
+    transportMode === 'replay'
+      ? 'warn'
+      : connectionState === 'connected'
+        ? lastUpdateAgeMs !== null && lastUpdateAgeMs > 2000
+          ? 'warn'
+          : 'ok'
+        : connectionState === 'reconnecting' || connectionState === 'disconnected'
+          ? 'fault'
+          : 'warn';
 
   return (
     <header className="trust-header">
@@ -279,6 +361,40 @@ export function TrustSafetyHeader({
 
       {/* Row 2: Persistent Trust & Safety Strip */}
       <div className="trust-strip" aria-label="System trust and safety telemetry">
+        {/* Link Liveness */}
+        <div className="trust-cell">
+          <span className="trust-cell-label">Link</span>
+          <StatusBadge
+            severity={linkSev}
+            label={
+              transportMode === 'replay'
+                ? 'SIMULATED REPLAY'
+                : connectionState === 'connected'
+                  ? 'Connected'
+                  : connectionState === 'reconnecting'
+                    ? 'Reconnecting'
+                    : connectionState === 'connecting'
+                      ? 'Connecting'
+                      : 'Disconnected'
+            }
+          />
+          {transportMode === 'live' && (
+            <span className="trust-cell-mono">
+              {lastUpdateAgeMs !== null
+                ? `last update ${lastUpdateAgeMs} ms ago`
+                : 'awaiting heartbeat'}
+            </span>
+          )}
+        </div>
+
+        {/* Distinct --demo Simulation Indicator */}
+        {snapshot?.demo_mode === true && (
+          <div className="trust-cell trust-cell-demo">
+            <span className="trust-cell-label">Source</span>
+            <StatusBadge severity="warn" label="SIMULATED (--demo)" />
+          </div>
+        )}
+
         {/* System Health */}
         <div className="trust-cell">
           <IconThermometer size={13} />
@@ -343,6 +459,25 @@ export function TrustSafetyHeader({
           />
         </div>
 
+        {/* Field Layout Version & Short Hash */}
+        {field && (
+          <div
+            className="trust-cell"
+            title={
+              fieldFullSha
+                ? `${field.name}${fieldVersion ? ` (v${fieldVersion})` : ''} · SHA-256: ${fieldFullSha}`
+                : field.name
+            }
+          >
+            <IconMap size={14} />
+            <span className="trust-cell-label">Field</span>
+            <span className="trust-cell-mono">
+              {fieldVersion ? `v${fieldVersion}` : '—'}
+              {fieldShortHash ? ` · ${fieldShortHash}` : ''}
+            </span>
+          </div>
+        )}
+
         {/* Persistence Bar */}
         <div className="trust-cell trust-cell-persistence">
           {unsaved ? (
@@ -382,6 +517,36 @@ export function TrustSafetyHeader({
           </button>
         </div>
       </div>
+
+      {/* Unmistakable Persistent Simulated Replay / --demo Banners */}
+      {transportMode === 'replay' && (
+        <div className="global-banner global-banner-warn" role="alert">
+          <div className="banner-lead">
+            <IconAlertTriangle size={18} />
+            <span>
+              SIMULATED DATA — RECORDED REPLAY MODE (NOT LIVE ROBOT CAMERAS)
+            </span>
+          </div>
+          <button
+            type="button"
+            className="btn btn-compact"
+            onClick={() => onSwitchTransport('live')}
+          >
+            Switch to Live Server
+          </button>
+        </div>
+      )}
+
+      {snapshot?.demo_mode === true && transportMode !== 'replay' && (
+        <div className="global-banner global-banner-warn" role="alert">
+          <div className="banner-lead">
+            <IconAlertTriangle size={18} />
+            <span>
+              SIMULATED (--demo) — Synthetic camera &amp; field telemetry active (NOT live robot hardware)
+            </span>
+          </div>
+        </div>
+      )}
 
       {/* Unmistakable Full-Width Match Lock Banner */}
       {isLocked && (
@@ -444,6 +609,39 @@ export function TrustSafetyHeader({
         </div>
       )}
 
+      {/* Startup Config / Layout Load Fault Banners */}
+      {snapshot?.config_load_error && (
+        <div className="global-banner global-banner-fault" role="alert">
+          <div className="banner-lead">
+            <IconXOctagon size={18} />
+            <span>
+              CONFIG LOAD FAULT — {snapshot.config_load_error}. Save configuration after verifying settings.
+            </span>
+          </div>
+        </div>
+      )}
+      {snapshot?.layout_load_error && (
+        <div className="global-banner global-banner-fault" role="alert">
+          <div className="banner-lead">
+            <IconXOctagon size={18} />
+            <span>
+              FIELD LAYOUT LOAD FAULT — {snapshot.layout_load_error}.
+            </span>
+          </div>
+        </div>
+      )}
+      {snapshot?.config_warnings && snapshot.config_warnings.length > 0 && (
+        <div className="global-banner global-banner-warn" role="alert">
+          <div className="banner-lead">
+            <IconAlertTriangle size={18} />
+            <span>
+              CONFIG WARNING{snapshot.config_warnings.length > 1 ? 'S' : ''} —{' '}
+              {snapshot.config_warnings.join(' · ')}
+            </span>
+          </div>
+        </div>
+      )}
+
       {/* Live Server Connection State Banner */}
       {transportMode === 'live' && connectionState !== 'connected' && (
         <div className="global-banner global-banner-fault" role="alert">
@@ -451,7 +649,11 @@ export function TrustSafetyHeader({
             <IconRefresh size={18} />
             <span>
               {connectionState === 'reconnecting'
-                ? 'Live Server connection dropped — auto-reconnecting with exponential backoff (no page reload needed)…'
+                ? `Live Server connection dropped${
+                    lastUpdateAgeMs !== null
+                      ? ` (last update ${lastUpdateAgeMs} ms ago)`
+                      : ''
+                  } — auto-reconnecting with exponential backoff (no page reload needed)…`
                 : 'Connecting to Mac mini vision server… If running offline without a robot, switch to Recorded Replay mode.'}
             </span>
           </div>
@@ -465,8 +667,8 @@ export function TrustSafetyHeader({
         </div>
       )}
 
-      {/* Error Toast/Banner (e.g. HTTP 423 Locked or validation error) */}
-      {lastError && (
+      {/* Error Toast/Banner (e.g. HTTP 423 Locked, 403 Unlock Rejected, or validation error) */}
+      {lastError && !unlockDialogOpen && (
         <div className="global-banner global-banner-fault" role="alert">
           <div className="banner-lead">
             <IconXOctagon size={18} />
@@ -481,6 +683,80 @@ export function TrustSafetyHeader({
           </button>
         </div>
       )}
+
+      <dialog
+        ref={unlockDialogRef}
+        className="modal-dialog"
+        aria-labelledby={unlockTitleId}
+      >
+        <form onSubmit={(e) => void handleMatchLockWithTokenSubmit(e)}>
+          <div className="modal-header">
+            <h1 id={unlockTitleId} className="row-wrap">
+              {pendingLockTarget ? <IconLock size={18} /> : <IconUnlock size={18} />}
+              <span>Match Lock Token Required</span>
+            </h1>
+          </div>
+          <div className="modal-body">
+            <p className="field-hint">
+              {pendingLockTarget
+                ? 'Enter the Match Lock unlock token to enable Match Lock and lock configuration, calibration, transform, layout, and NetworkTables edits.'
+                : 'Enter the Match Lock unlock token to unlock Match Lock and re-enable configuration and calibration edits.'}
+            </p>
+            <div className="field-group">
+              <label htmlFor={unlockTokenInputId} className="field-label">
+                Unlock Token
+              </label>
+              <input
+                id={unlockTokenInputId}
+                type="password"
+                autoComplete="off"
+                className="field-input field-input-mono"
+                value={unlockToken}
+                disabled={lockBusy}
+                autoFocus
+                onChange={(e) => setUnlockToken(e.target.value)}
+              />
+            </div>
+            {lastError && (
+              <div className="alert-banner alert-banner-fault" role="alert">
+                <span className="alert-icon">
+                  <IconXOctagon size={18} />
+                </span>
+                <div className="alert-body">
+                  <span className="alert-title">Match Lock Change Rejected</span>
+                  <p className="alert-detail">{lastError}</p>
+                </div>
+              </div>
+            )}
+          </div>
+          <div className="modal-footer">
+            <button
+              type="button"
+              className="btn"
+              disabled={lockBusy}
+              onClick={() => setUnlockDialogOpen(false)}
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              className={pendingLockTarget ? 'btn btn-primary' : 'btn btn-danger'}
+              disabled={lockBusy || unlockToken.trim().length === 0}
+            >
+              {pendingLockTarget ? <IconLock size={15} /> : <IconUnlock size={15} />}
+              <span>
+                {pendingLockTarget
+                  ? lockBusy
+                    ? 'Locking…'
+                    : 'Enable Match Lock'
+                  : lockBusy
+                    ? 'Unlocking…'
+                    : 'Unlock Controls'}
+              </span>
+            </button>
+          </div>
+        </form>
+      </dialog>
     </header>
   );
 }

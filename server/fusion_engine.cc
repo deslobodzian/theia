@@ -26,7 +26,29 @@ nlohmann::json Pose3dToJson(const Pose3d& p) {
   };
 }
 
+double EffectiveFrameAgeMs(const PerCameraFusionInput& in,
+                           int64_t reference_now_ns) noexcept {
+  if (reference_now_ns > 0 && in.capture_time_ns > 0) {
+    return std::max(
+        0.0, static_cast<double>(reference_now_ns - in.capture_time_ns) * 1e-6);
+  }
+  return in.frame_age_ms;
+}
+
 }  // namespace
+
+double EffectiveSyncSpreadMs(double max_sync_spread_ms, double max_period_ms) {
+  if (max_sync_spread_ms <= 0.0) return max_sync_spread_ms;
+  if (!std::isfinite(max_period_ms) || max_period_ms <= 0.0) {
+    return max_sync_spread_ms;
+  }
+  constexpr double kMaxAutoSyncSpreadCapMs = 100.0;
+  const double auto_ceiling_ms =
+      std::max(max_sync_spread_ms,
+               std::min(2.0 * max_sync_spread_ms, kMaxAutoSyncSpreadCapMs));
+  return std::max(max_sync_spread_ms,
+                  std::min(1.5 * max_period_ms, auto_ceiling_ms));
+}
 
 FusionSnapshot ComputeMultiCameraFusion(
     const std::vector<PerCameraFusionInput>& inputs,
@@ -34,7 +56,9 @@ FusionSnapshot ComputeMultiCameraFusion(
     double threshold_m,
     double threshold_deg,
     const gpu_apriltags::ImuPrior* imu_prior,
-    double max_fresh_age_ms) {
+    double max_fresh_age_ms,
+    double max_sync_spread_ms,
+    int64_t reference_now_ns) {
   FusionSnapshot out;
   out.disagreement_threshold_m = threshold_m;
   out.disagreement_threshold_deg = threshold_deg;
@@ -47,17 +71,20 @@ FusionSnapshot ComputeMultiCameraFusion(
   eligible.reserve(inputs.size());
 
   for (const auto& in : inputs) {
+    const double eff_age_ms = EffectiveFrameAgeMs(in, reference_now_ns);
+    const bool ext_valid = HasValidExtrinsics(in.extrinsics) &&
+                           in.result.error_message != "invalid_extrinsics";
     PerCameraPoseSnapshot snap;
     snap.stable_key = in.stable_key;
     snap.name = in.name;
-    snap.valid = in.result.pose.valid;
+    snap.valid = in.result.pose.valid && ext_valid;
     snap.pose_2d = in.result.pose.pose_2d;
     snap.pose_3d = in.result.pose.pose_3d;
     snap.tag_count = in.result.pose.tag_count;
     snap.pose_trust = in.pose_trust;
     snap.ambiguity_ratio = in.result.pose.ambiguity_ratio;
     snap.reproj_rms_px = in.result.pose.reproj_rms_px;
-    snap.frame_age_ms = in.frame_age_ms;
+    snap.frame_age_ms = eff_age_ms;
 
     if (!in.enabled) {
       snap.included_in_fusion = false;
@@ -65,20 +92,22 @@ FusionSnapshot ComputeMultiCameraFusion(
     } else if (in.fault_active) {
       snap.included_in_fusion = false;
       snap.exclude_reason = "camera_fault";
-    } else if (in.frame_age_ms > max_fresh_age_ms || in.capture_time_ns <= 0) {
+    } else if (!ext_valid) {
+      snap.included_in_fusion = false;
+      snap.exclude_reason = "invalid_extrinsics";
+    } else if (eff_age_ms > max_fresh_age_ms || in.capture_time_ns <= 0) {
       snap.included_in_fusion = false;
       snap.exclude_reason = "stale_frame";
     } else if (!in.calibrated_for_resolution ||
                in.pose_trust == "uncalibrated") {
       snap.included_in_fusion = false;
       snap.exclude_reason = "uncalibrated_resolution";
+    } else if (in.pose_trust == "high_ambiguity") {
+      snap.included_in_fusion = false;
+      snap.exclude_reason = "high_ambiguity";
     } else if (!in.result.pose.valid || in.result.pose.tag_count == 0) {
       snap.included_in_fusion = false;
       snap.exclude_reason = "no_valid_pose";
-    } else if (in.pose_trust == "high_ambiguity" &&
-               in.result.pose.ambiguity_ratio > 0.25) {
-      snap.included_in_fusion = false;
-      snap.exclude_reason = "high_ambiguity";
     } else {
       snap.included_in_fusion = true;
       snap.exclude_reason.clear();
@@ -92,7 +121,75 @@ FusionSnapshot ComputeMultiCameraFusion(
     return out;
   }
 
-  // Compute pairwise disagreement across all eligible cameras.
+  // Time-align fused camera frames so stale/lagging frames outside the sync
+  // window (scaled to the slowest camera's frame period when known) are
+  // excluded rather than mixed with newer observations.
+  int64_t newest_ts_ns = 0;
+  double max_period_ms = 0.0;
+  for (const auto& e : eligible) {
+    newest_ts_ns = std::max(newest_ts_ns, e.input->capture_time_ns);
+    if (std::isfinite(e.input->frame_period_ms) &&
+        e.input->frame_period_ms > 0.0) {
+      max_period_ms = std::max(max_period_ms, e.input->frame_period_ms);
+    }
+  }
+  const double effective_sync_spread_ms =
+      EffectiveSyncSpreadMs(max_sync_spread_ms, max_period_ms);
+  if (effective_sync_spread_ms > 0.0 && eligible.size() >= 2) {
+    const int64_t max_spread_ns =
+        static_cast<int64_t>(std::llround(effective_sync_spread_ms * 1e6));
+    std::vector<EligibleCamera> aligned;
+    aligned.reserve(eligible.size());
+    for (const auto& e : eligible) {
+      if (newest_ts_ns - e.input->capture_time_ns > max_spread_ns) {
+        out.per_camera_poses[e.per_cam_idx].included_in_fusion = false;
+        out.per_camera_poses[e.per_cam_idx].exclude_reason = "timestamp_spread";
+      } else {
+        aligned.push_back(e);
+      }
+    }
+    eligible = std::move(aligned);
+    if (eligible.empty()) {
+      return out;
+    }
+  }
+
+  int64_t min_contrib_ts_ns = eligible[0].input->capture_time_ns;
+  int64_t max_contrib_ts_ns = eligible[0].input->capture_time_ns;
+  for (const auto& e : eligible) {
+    min_contrib_ts_ns = std::min(min_contrib_ts_ns, e.input->capture_time_ns);
+    max_contrib_ts_ns = std::max(max_contrib_ts_ns, e.input->capture_time_ns);
+  }
+  double sum_w_ts = 0.0;
+  double sum_w_dt = 0.0;
+  for (const auto& e : eligible) {
+    const auto& p = e.input->result.pose;
+    const double sx = std::max(p.x_std_m, 0.02);
+    const double sy = std::max(p.y_std_m, 0.02);
+    const double trust_scale = (p.tag_count >= 2) ? 1.0 : 0.35;
+    const double w = trust_scale / (0.5 * (sx * sx + sy * sy));
+    sum_w_ts += w;
+    sum_w_dt +=
+        w * static_cast<double>(e.input->capture_time_ns - min_contrib_ts_ns);
+  }
+  const int64_t weighted_ts_ns =
+      (sum_w_ts > 0.0)
+          ? (min_contrib_ts_ns +
+             static_cast<int64_t>(std::llround(sum_w_dt / sum_w_ts)))
+          : max_contrib_ts_ns;
+  const double spread_s =
+      eligible.size() >= 2
+          ? std::max(0.0, static_cast<double>(max_contrib_ts_ns -
+                                              min_contrib_ts_ns) *
+                              1e-9)
+          : 0.0;
+  constexpr double kAssumedSpreadVelMps = 4.0;
+  constexpr double kAssumedSpreadYawRateRadS = 4.0;
+  const double sigma_pos_spread_m = kAssumedSpreadVelMps * (spread_s * 0.5);
+  const double sigma_yaw_spread_rad =
+      kAssumedSpreadYawRateRadS * (spread_s * 0.5);
+
+  // Compute pairwise disagreement across all time-aligned eligible cameras.
   for (size_t i = 0; i < eligible.size(); ++i) {
     const auto& pi = eligible[i].input->result.pose.pose_2d;
     for (size_t j = i + 1; j < eligible.size(); ++j) {
@@ -109,13 +206,17 @@ FusionSnapshot ComputeMultiCameraFusion(
       (out.max_disagreement_m > threshold_m ||
        out.max_disagreement_deg > threshold_deg);
 
-  int64_t newest_ts_ns = 0;
   for (const auto& e : eligible) {
     out.contributing_cameras.push_back(e.input->name);
     out.contributing_camera_keys.push_back(e.input->stable_key);
-    newest_ts_ns = std::max(newest_ts_ns, e.input->capture_time_ns);
   }
-  out.timestamp_ns = newest_ts_ns;
+  out.timestamp_ns = weighted_ts_ns;
+
+  // Never publish an averaged pose of disagreeing cameras as valid=true.
+  if (out.disagreement_alert) {
+    out.valid = false;
+    return out;
+  }
 
   // Single contributing camera: directly adopt its pose.
   if (eligible.size() == 1) {
@@ -137,9 +238,12 @@ FusionSnapshot ComputeMultiCameraFusion(
     std::vector<gpu_apriltags::TagObservation> all_obs;
     for (const auto& e : eligible) {
       const auto& in = *e.input;
-      if (in.camera_model.width <= 0 || in.camera_model.height <= 0) continue;
+      if (in.camera_model.width <= 0 || in.camera_model.height <= 0 ||
+          !HasValidExtrinsics(in.extrinsics)) {
+        continue;
+      }
       rig.add_camera(static_cast<int32_t>(in.camera_id), in.camera_model,
-                     in.extrinsics.ToRobotFromCamera());
+                     in.extrinsics->ToRobotFromCamera());
       for (const auto& t : in.result.tags) {
         if (!t.valid) continue;
         const FieldTag* ftag = layout.FindTag(t.tag_id);
@@ -180,13 +284,20 @@ FusionSnapshot ComputeMultiCameraFusion(
         const auto p2 = p3.ToPose2d();
         if (std::isfinite(p2.x_m) && std::isfinite(p2.y_m) &&
             std::isfinite(p2.yaw_rad)) {
+          const auto cov3 = solved.position_yaw_covariance();
           out.valid = true;
           out.pose_3d = p3;
           out.pose_2d = p2;
-          out.x_std_m = std::max(0.015, std::sqrt(std::max(0.0, solved.cov[0])));
-          out.y_std_m = std::max(0.015, std::sqrt(std::max(0.0, solved.cov[7])));
-          out.yaw_std_rad =
-              std::max(0.01, std::sqrt(std::max(0.0, solved.cov[35])));
+          out.x_std_m = std::hypot(
+              std::max(0.015, std::sqrt(std::max(0.0, cov3[0]))),
+              sigma_pos_spread_m);
+          out.y_std_m = std::hypot(
+              std::max(0.015, std::sqrt(std::max(0.0, cov3[4]))),
+              sigma_pos_spread_m);
+          out.yaw_std_rad = std::hypot(
+              std::max(0.01, std::sqrt(std::max(0.0, cov3[8]))),
+              sigma_yaw_spread_rad);
+          out.cov_xy_m2 = cov3[1];
           return out;
         }
       }
@@ -231,9 +342,12 @@ FusionSnapshot ComputeMultiCameraFusion(
     out.valid = true;
     out.pose_2d = Pose2d{x, y, yaw};
     out.pose_3d = Pose3d::FromSE3(MakeFieldRobotPose(x, y, yaw, z));
-    out.x_std_m = std::max(0.015, std::sqrt(1.0 / sum_wx));
-    out.y_std_m = std::max(0.015, std::sqrt(1.0 / sum_wy));
-    out.yaw_std_rad = std::max(0.01, std::sqrt(1.0 / sum_wyaw));
+    out.x_std_m =
+        std::hypot(std::max(0.015, std::sqrt(1.0 / sum_wx)), sigma_pos_spread_m);
+    out.y_std_m =
+        std::hypot(std::max(0.015, std::sqrt(1.0 / sum_wy)), sigma_pos_spread_m);
+    out.yaw_std_rad = std::hypot(std::max(0.01, std::sqrt(1.0 / sum_wyaw)),
+                                 sigma_yaw_spread_rad);
   }
   return out;
 }
@@ -242,20 +356,27 @@ ClockSyncSnapshot ComputeClockSync(
     const std::vector<PerCameraFusionInput>& inputs,
     bool shared_clock,
     const std::string& clock_domain,
-    double max_fresh_age_ms) {
+    double max_fresh_age_ms,
+    int64_t reference_now_ns,
+    double max_sync_spread_ms) {
   ClockSyncSnapshot snap;
   snap.shared_clock = shared_clock;
   snap.clock_domain = clock_domain;
 
   int64_t min_ns = std::numeric_limits<int64_t>::max();
   int64_t max_ns = std::numeric_limits<int64_t>::min();
+  double max_period_ms = 0.0;
   size_t active_count = 0;
 
   for (const auto& in : inputs) {
     if (!in.enabled || in.fault_active) continue;
-    if (in.capture_time_ns <= 0 || in.frame_age_ms > max_fresh_age_ms) continue;
+    const double eff_age_ms = EffectiveFrameAgeMs(in, reference_now_ns);
+    if (in.capture_time_ns <= 0 || eff_age_ms > max_fresh_age_ms) continue;
     min_ns = std::min(min_ns, in.capture_time_ns);
     max_ns = std::max(max_ns, in.capture_time_ns);
+    if (std::isfinite(in.frame_period_ms) && in.frame_period_ms > 0.0) {
+      max_period_ms = std::max(max_period_ms, in.frame_period_ms);
+    }
     ++active_count;
   }
 
@@ -265,9 +386,12 @@ ClockSyncSnapshot ComputeClockSync(
     snap.spread_ms = 0.0;
   }
 
+  const double effective_sync_spread_ms =
+      EffectiveSyncSpreadMs(max_sync_spread_ms, max_period_ms);
   if (!shared_clock) {
     snap.warning = "Cameras do not share a monotonic clock domain";
-  } else if (snap.spread_ms > 50.0) {
+  } else if (effective_sync_spread_ms > 0.0 &&
+             snap.spread_ms > effective_sync_spread_ms) {
     snap.warning = "High inter-camera timestamp spread (" +
                    std::to_string(static_cast<int>(std::round(snap.spread_ms))) +
                    " ms)";
@@ -298,11 +422,13 @@ nlohmann::json ToJson(const FusionSnapshot& f) {
 
   nlohmann::json j = {
       {"valid", f.valid},
+      {"timestamp_ns", f.timestamp_ns},
       {"pose_2d", Pose2dToJson(f.pose_2d)},
       {"pose_3d", Pose3dToJson(f.pose_3d)},
       {"x_std_m", f.x_std_m},
       {"y_std_m", f.y_std_m},
       {"yaw_std_rad", f.yaw_std_rad},
+      {"cov_xy_m2", f.cov_xy_m2},
       {"contributing_cameras", f.contributing_cameras},
       {"contributing_camera_keys", f.contributing_camera_keys},
       {"per_camera_poses", std::move(per_cam)},

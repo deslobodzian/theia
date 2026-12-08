@@ -107,6 +107,7 @@ constexpr std::string_view CalibrationSessionStateToString(
 
 struct CalibrationSampleResult {
   bool accepted{false};
+  uint64_t sample_id{0};
   std::string reason;
   int cell_row{-1};
   int cell_col{-1};
@@ -123,6 +124,9 @@ struct CalibrationSolveResult {
   uint32_t samples_used{0};
   uint32_t outliers_rejected{0};
   uint32_t total_corners{0};
+  std::vector<double> per_view_reproj_error_px;
+  bool applied_to_config{false};
+  std::string apply_rejected_reason;
 };
 
 // Step-by-step guided intrinsic calibration state machine per camera &
@@ -153,9 +157,18 @@ class CalibrationSession {
       int64_t timestamp_ns = 0);
 
   // Computes calibrated CameraModel, reproj_error_px, and Good/Fair/Poor
-  // quality label. If `save_target` is non-null and Solve succeeds, persists
-  // the record into `save_target->calibrations["<width>x<height>"]`.
+  // quality label. If `save_target` is non-null, Solve succeeds, and the result
+  // is neither "Poor" quality nor from a single-tag board, persists the record
+  // into `save_target->calibrations["<width>x<height>"]` and sets
+  // `applied_to_config = true`; otherwise leaves `save_target->calibrations`
+  // untouched and sets `apply_rejected_reason`.
   CalibrationSolveResult Solve(CameraConfigEntry* save_target = nullptr);
+
+  // Removes a previously accepted sample by stable ID, recomputes coverage grid,
+  // scale buckets, and skew counts, clears stale solve results / per-view
+  // errors, and transitions state to kIdle (if empty) or kCapturing (if
+  // non-empty). Returns false if sample_id was not found.
+  bool RemoveSample(uint64_t sample_id);
 
   void Cancel();
 
@@ -192,10 +205,24 @@ class CalibrationSession {
   nlohmann::json StatusJson() const;
 
  private:
+  struct RecordedSample {
+    uint64_t id{0};
+    CalibrationFrameSample sample;
+    int cell_row{-1};
+    int cell_col{-1};
+    std::string scale_bucket;
+    bool skewed{false};
+    double skew_score{0.0};
+    double reproj_error_px{-1.0};
+  };
+
+  void RecomputeCoverageStats();
+
   CalibrationSessionOptions options_{};
   CalibrationBoardSpec board_spec_{};
   CalibrationSessionState state_{CalibrationSessionState::kIdle};
-  std::vector<CalibrationFrameSample> samples_;
+  std::vector<RecordedSample> samples_;
+  uint64_t next_sample_id_{1};
   std::array<std::array<uint32_t, 3>, 3> coverage_grid_{};
   uint32_t scale_near_{0};
   uint32_t scale_mid_{0};

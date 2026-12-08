@@ -1,0 +1,359 @@
+#include "core/backends/color_blob_stage.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+#include <utility>
+
+namespace vision {
+namespace {
+
+uint8_t ClampU8(int v) noexcept {
+  return static_cast<uint8_t>(std::clamp(v, 0, 255));
+}
+
+void ReadRgbPixel(const uint8_t* row, uint32_t x, PixelFormat fmt,
+                  uint8_t& r, uint8_t& g, uint8_t& b) noexcept {
+  switch (fmt) {
+    case PixelFormat::kGray8: {
+      const uint8_t y = row[x];
+      r = y;
+      g = y;
+      b = y;
+      break;
+    }
+    case PixelFormat::kRgb8: {
+      r = row[x * 3 + 0];
+      g = row[x * 3 + 1];
+      b = row[x * 3 + 2];
+      break;
+    }
+    case PixelFormat::kBgr8: {
+      b = row[x * 3 + 0];
+      g = row[x * 3 + 1];
+      r = row[x * 3 + 2];
+      break;
+    }
+    case PixelFormat::kBgra8: {
+      b = row[x * 4 + 0];
+      g = row[x * 4 + 1];
+      r = row[x * 4 + 2];
+      break;
+    }
+    case PixelFormat::kYuyv: {
+      const uint32_t pair_x = (x & ~1u) * 2u;
+      const int y = static_cast<int>(row[x * 2u]);
+      const int u = static_cast<int>(row[pair_x + 1u]) - 128;
+      const int v = static_cast<int>(row[pair_x + 3u]) - 128;
+      const int c = y - 16;
+      const int rr = (298 * c + 409 * v + 128) >> 8;
+      const int gg = (298 * c - 100 * u - 208 * v + 128) >> 8;
+      const int bb = (298 * c + 516 * u + 128) >> 8;
+      r = ClampU8(rr);
+      g = ClampU8(gg);
+      b = ClampU8(bb);
+      break;
+    }
+  }
+}
+
+void RgbToHsv(uint8_t r, uint8_t g, uint8_t b, double& h_deg, uint8_t& s_u8,
+              uint8_t& v_u8) noexcept {
+  const uint8_t max_c = std::max({r, g, b});
+  const uint8_t min_c = std::min({r, g, b});
+  const uint8_t delta = static_cast<uint8_t>(max_c - min_c);
+  v_u8 = max_c;
+  if (max_c == 0 || delta == 0) {
+    s_u8 = (max_c == 0) ? 0 : 0;
+    h_deg = 0.0;
+    return;
+  }
+  s_u8 = static_cast<uint8_t>((static_cast<uint32_t>(delta) * 255u) / max_c);
+  double h = 0.0;
+  const double d = static_cast<double>(delta);
+  if (max_c == r) {
+    h = 60.0 * (static_cast<double>(static_cast<int>(g) - static_cast<int>(b)) /
+                d);
+    if (h < 0.0) h += 360.0;
+  } else if (max_c == g) {
+    h = 60.0 * (static_cast<double>(static_cast<int>(b) - static_cast<int>(r)) /
+                    d +
+                2.0);
+  } else {
+    h = 60.0 * (static_cast<double>(static_cast<int>(r) - static_cast<int>(g)) /
+                    d +
+                4.0);
+  }
+  if (h >= 360.0) h -= 360.0;
+  if (h < 0.0) h += 360.0;
+  h_deg = h;
+}
+
+bool MatchesPixel(uint8_t r, uint8_t g, uint8_t b,
+                  const ColorBlobConfig& cfg) noexcept {
+  if (cfg.color_space == "rgb") {
+    return r >= cfg.r_min && r <= cfg.r_max && g >= cfg.g_min &&
+           g <= cfg.g_max && b >= cfg.b_min && b <= cfg.b_max;
+  }
+  if (cfg.color_space == "luma") {
+    const uint8_t y = static_cast<uint8_t>(
+        (77u * r + 150u * g + 29u * b) >> 8);
+    return y >= cfg.luma_min && y <= cfg.luma_max;
+  }
+  double h = 0.0;
+  uint8_t s = 0;
+  uint8_t v = 0;
+  RgbToHsv(r, g, b, h, s, v);
+  if (s < cfg.s_min || s > cfg.s_max || v < cfg.v_min || v > cfg.v_max) {
+    return false;
+  }
+  if (cfg.h_min <= cfg.h_max) {
+    return h >= cfg.h_min && h <= cfg.h_max;
+  }
+  // Wrap-around hue range (e.g. [340, 20] for red).
+  return h >= cfg.h_min || h <= cfg.h_max;
+}
+
+}  // namespace
+
+ColorBlobStage::ColorBlobStage(std::string id, ColorBlobConfig config)
+    : id_(id.empty() ? "color" : std::move(id)), config_(std::move(config)) {}
+
+ColorBlobConfig ColorBlobStage::config() const {
+  std::lock_guard lock(mu_);
+  return config_;
+}
+
+void ColorBlobStage::Configure(const nlohmann::json& j) {
+  if (!j.is_object()) {
+    throw std::invalid_argument("ColorBlobStage config must be a JSON object");
+  }
+  ColorBlobConfig next = config();
+  if (j.contains("label")) {
+    if (!j["label"].is_string()) {
+      throw std::invalid_argument("color.label must be a string");
+    }
+    next.label = j["label"].get<std::string>();
+  }
+  if (j.contains("class_id")) {
+    if (!j["class_id"].is_number_integer()) {
+      throw std::invalid_argument("color.class_id must be an integer");
+    }
+    next.class_id = j["class_id"].get<int32_t>();
+  }
+  if (j.contains("color_space")) {
+    if (!j["color_space"].is_string()) {
+      throw std::invalid_argument("color.color_space must be a string");
+    }
+    next.color_space = j["color_space"].get<std::string>();
+    if (next.color_space != "hsv" && next.color_space != "rgb" &&
+        next.color_space != "luma") {
+      throw std::invalid_argument(
+          "color.color_space must be one of hsv, rgb, luma");
+    }
+  }
+  auto read_double = [&](const char* key, double& dst, double lo, double hi) {
+    if (!j.contains(key)) return;
+    if (!j[key].is_number() || !std::isfinite(j[key].get<double>())) {
+      throw std::invalid_argument(std::string("color.") + key +
+                                  " must be a finite number");
+    }
+    dst = std::clamp(j[key].get<double>(), lo, hi);
+  };
+  auto read_u8 = [&](const char* key, uint8_t& dst) {
+    if (!j.contains(key)) return;
+    if (!j[key].is_number_integer()) {
+      throw std::invalid_argument(std::string("color.") + key +
+                                  " must be an integer");
+    }
+    dst = ClampU8(j[key].get<int>());
+  };
+
+  read_double("h_min", next.h_min, 0.0, 360.0);
+  read_double("h_max", next.h_max, 0.0, 360.0);
+  read_u8("s_min", next.s_min);
+  read_u8("s_max", next.s_max);
+  read_u8("v_min", next.v_min);
+  read_u8("v_max", next.v_max);
+
+  read_u8("r_min", next.r_min);
+  read_u8("r_max", next.r_max);
+  read_u8("g_min", next.g_min);
+  read_u8("g_max", next.g_max);
+  read_u8("b_min", next.b_min);
+  read_u8("b_max", next.b_max);
+
+  read_u8("luma_min", next.luma_min);
+  read_u8("luma_max", next.luma_max);
+
+  if (j.contains("min_area_px")) {
+    if (!j["min_area_px"].is_number_integer() ||
+        j["min_area_px"].get<int64_t>() < 1) {
+      throw std::invalid_argument("color.min_area_px must be >= 1");
+    }
+    next.min_area_px = static_cast<uint32_t>(j["min_area_px"].get<int64_t>());
+  }
+  if (j.contains("max_area_px")) {
+    if (!j["max_area_px"].is_number_integer() ||
+        j["max_area_px"].get<int64_t>() < 0) {
+      throw std::invalid_argument("color.max_area_px must be >= 0");
+    }
+    next.max_area_px = static_cast<uint32_t>(j["max_area_px"].get<int64_t>());
+  }
+  if (j.contains("decimate")) {
+    if (!j["decimate"].is_number_integer()) {
+      throw std::invalid_argument("color.decimate must be an integer");
+    }
+    next.decimate =
+        static_cast<uint32_t>(std::clamp(j["decimate"].get<int>(), 1, 8));
+  }
+  if (j.contains("max_detections")) {
+    if (!j["max_detections"].is_number_integer() ||
+        j["max_detections"].get<int64_t>() < 1) {
+      throw std::invalid_argument("color.max_detections must be >= 1");
+    }
+    next.max_detections =
+        static_cast<uint32_t>(std::clamp<int64_t>(j["max_detections"].get<int64_t>(), 1, 256));
+  }
+
+  std::lock_guard lock(mu_);
+  config_ = std::move(next);
+}
+
+void ColorBlobStage::Process(const StageContext& ctx, FrameResult& in_out) {
+  if (!ctx.frame.holds_image() || ctx.frame.width() == 0 ||
+      ctx.frame.height() == 0 || ctx.frame.data() == nullptr) {
+    return;
+  }
+
+  std::lock_guard lock(mu_);
+  const ColorBlobConfig cfg = config_;
+  const uint32_t full_w = ctx.frame.width();
+  const uint32_t full_h = ctx.frame.height();
+  const uint32_t step = std::max<uint32_t>(1, cfg.decimate);
+  const uint32_t gw = (full_w + step - 1u) / step;
+  const uint32_t gh = (full_h + step - 1u) / step;
+  const size_t total = static_cast<size_t>(gw) * gh;
+
+  mask_scratch_.assign(total, 0);
+  const uint8_t* base = ctx.frame.data();
+  const uint32_t stride = ctx.frame.stride();
+  const PixelFormat fmt = ctx.frame.format();
+
+  for (uint32_t gy = 0; gy < gh; ++gy) {
+    const uint32_t y = gy * step;
+    const uint8_t* row = base + static_cast<size_t>(y) * stride;
+    uint8_t* mask_row = mask_scratch_.data() + static_cast<size_t>(gy) * gw;
+    for (uint32_t gx = 0; gx < gw; ++gx) {
+      const uint32_t x = gx * step;
+      uint8_t r = 0, g = 0, b = 0;
+      ReadRgbPixel(row, x, fmt, r, g, b);
+      if (MatchesPixel(r, g, b, cfg)) {
+        mask_row[gx] = 1;
+      }
+    }
+  }
+
+  std::vector<GenericDetection> blobs;
+  const double step_area = static_cast<double>(step) * step;
+
+  for (uint32_t sy = 0; sy < gh; ++sy) {
+    for (uint32_t sx = 0; sx < gw; ++sx) {
+      const uint32_t start_idx = sy * gw + sx;
+      if (mask_scratch_[start_idx] != 1) continue;
+
+      mask_scratch_[start_idx] = 2;
+      bfs_queue_.clear();
+      bfs_queue_.push_back(start_idx);
+
+      uint32_t min_gx = sx, max_gx = sx;
+      uint32_t min_gy = sy, max_gy = sy;
+      uint64_t sum_gx = 0;
+      uint64_t sum_gy = 0;
+      uint32_t count = 0;
+
+      for (size_t head = 0; head < bfs_queue_.size(); ++head) {
+        const uint32_t cur = bfs_queue_[head];
+        const uint32_t cx = cur % gw;
+        const uint32_t cy = cur / gw;
+        ++count;
+        sum_gx += cx;
+        sum_gy += cy;
+        min_gx = std::min(min_gx, cx);
+        max_gx = std::max(max_gx, cx);
+        min_gy = std::min(min_gy, cy);
+        max_gy = std::max(max_gy, cy);
+
+        auto try_push = [&](uint32_t nx, uint32_t ny) {
+          const uint32_t nidx = ny * gw + nx;
+          if (mask_scratch_[nidx] == 1) {
+            mask_scratch_[nidx] = 2;
+            bfs_queue_.push_back(nidx);
+          }
+        };
+        if (cx > 0) try_push(cx - 1, cy);
+        if (cx + 1 < gw) try_push(cx + 1, cy);
+        if (cy > 0) try_push(cx, cy - 1);
+        if (cy + 1 < gh) try_push(cx, cy + 1);
+      }
+
+      const double area_px = static_cast<double>(count) * step_area;
+      if (area_px < static_cast<double>(cfg.min_area_px)) continue;
+      if (cfg.max_area_px > 0 &&
+          area_px > static_cast<double>(cfg.max_area_px)) {
+        continue;
+      }
+
+      const double bx = static_cast<double>(min_gx * step);
+      const double by = static_cast<double>(min_gy * step);
+      const double bw = std::min(
+          static_cast<double>(full_w) - bx,
+          static_cast<double>((max_gx - min_gx + 1u) * step));
+      const double bh = std::min(
+          static_cast<double>(full_h) - by,
+          static_cast<double>((max_gy - min_gy + 1u) * step));
+      const double bbox_area = std::max(1.0, bw * bh);
+      const double fill_ratio = std::clamp(area_px / bbox_area, 0.0, 1.0);
+      const double cx_px =
+          (static_cast<double>(sum_gx) / count + 0.5) * step;
+      const double cy_px =
+          (static_cast<double>(sum_gy) / count + 0.5) * step;
+
+      GenericDetection det;
+      det.kind = DetectionKind::kColorBlob;
+      det.id = cfg.class_id;
+      det.label = cfg.label;
+      det.confidence = fill_ratio;
+      det.bbox_px = {bx, by, bw, bh};
+      det.bbox_norm = {
+          bx / static_cast<double>(full_w),
+          by / static_cast<double>(full_h),
+          bw / static_cast<double>(full_w),
+          bh / static_cast<double>(full_h),
+      };
+      det.points_px = {{cx_px, cy_px}};
+      det.metrics["area_px"] = area_px;
+      det.metrics["fill_ratio"] = fill_ratio;
+      det.metrics["centroid_x_px"] = cx_px;
+      det.metrics["centroid_y_px"] = cy_px;
+      blobs.push_back(std::move(det));
+    }
+  }
+
+  std::sort(blobs.begin(), blobs.end(),
+            [](const GenericDetection& a, const GenericDetection& b) {
+              const auto it_a = a.metrics.find("area_px");
+              const auto it_b = b.metrics.find("area_px");
+              const double aa = (it_a != a.metrics.end()) ? it_a->second : 0.0;
+              const double ab = (it_b != b.metrics.end()) ? it_b->second : 0.0;
+              return aa > ab;
+            });
+  if (blobs.size() > cfg.max_detections) {
+    blobs.resize(cfg.max_detections);
+  }
+  in_out.objects.insert(in_out.objects.end(),
+                        std::make_move_iterator(blobs.begin()),
+                        std::make_move_iterator(blobs.end()));
+}
+
+}  // namespace vision

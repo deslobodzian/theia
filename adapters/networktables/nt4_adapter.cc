@@ -31,10 +31,11 @@ constexpr int64_t kJsonDebugMinIntervalNs = 1'000'000'000LL;  // <= 1 Hz
 
 struct SchemaSpec {
   const char* topic;
-  const char* schema;
+  std::string_view schema;
 };
 
-// Exact WPILib struct schema strings (edu.wpi.first.math.geometry.*).
+// Exact WPILib struct schema strings (edu.wpi.first.math.geometry.* +
+// vision::VisionObservation).
 constexpr SchemaSpec kWpilibStructSchemas[] = {
     {"/.schema/struct:Translation2d", "double x;double y"},
     {"/.schema/struct:Rotation2d", "double value"},
@@ -45,7 +46,32 @@ constexpr SchemaSpec kWpilibStructSchemas[] = {
     {"/.schema/struct:Rotation3d", "Quaternion q"},
     {"/.schema/struct:Pose3d",
      "Translation3d translation;Rotation3d rotation"},
+    {"/.schema/struct:VisionObservation", kVisionObservationStructSchema},
 };
+
+std::string LayoutHashShort(std::string_view sha256) {
+  if (sha256.size() <= 16) return std::string(sha256);
+  return std::string(sha256.substr(0, 16));
+}
+
+ObservationSource EffectiveObservationSource(
+    const NetworkTablesConfig& cfg) noexcept {
+  if (cfg.replay_mode) return ObservationSource::kReplay;
+  if (cfg.demo_mode) return ObservationSource::kDemo;
+  return ObservationSource::kLive;
+}
+
+std::string ObservationSourceName(ObservationSource src) {
+  switch (src) {
+    case ObservationSource::kReplay:
+      return "replay";
+    case ObservationSource::kDemo:
+      return "demo";
+    case ObservationSource::kLive:
+    default:
+      return "live";
+  }
+}
 
 std::string ResolveHost(const NetworkTablesConfig& cfg) {
   if (!cfg.server_host.empty()) return cfg.server_host;
@@ -75,9 +101,43 @@ double WrapAngleRad(double a) noexcept {
 }  // namespace
 
 NetworkTablesAdapter::NetworkTablesAdapter(NetworkTablesConfig config)
-    : config_(std::move(config)) {}
+    : clock_fn_(config.clock_fn), config_(std::move(config)) {
+  if (::pipe(wakeup_fds_) == 0) {
+    for (int fd : wakeup_fds_) {
+      const int flags = ::fcntl(fd, F_GETFL, 0);
+      if (flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+      const int fd_flags = ::fcntl(fd, F_GETFD, 0);
+      if (fd_flags >= 0) ::fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC);
+    }
+  } else {
+    wakeup_fds_[0] = -1;
+    wakeup_fds_[1] = -1;
+  }
+}
 
-NetworkTablesAdapter::~NetworkTablesAdapter() { Stop(); }
+NetworkTablesAdapter::~NetworkTablesAdapter() {
+  Stop();
+  for (int& fd : wakeup_fds_) {
+    if (fd >= 0) {
+      ::close(fd);
+      fd = -1;
+    }
+  }
+}
+
+void NetworkTablesAdapter::WakeIoLoop() noexcept {
+  if (wakeup_fds_[1] >= 0) {
+    const uint8_t b = 1;
+    (void)::write(wakeup_fds_[1], &b, 1);
+  }
+}
+
+void NetworkTablesAdapter::DrainWakeupPipe() noexcept {
+  if (wakeup_fds_[0] < 0) return;
+  uint8_t buf[64];
+  while (::read(wakeup_fds_[0], buf, sizeof(buf)) > 0) {
+  }
+}
 
 void NetworkTablesAdapter::Start() {
   if (running_.exchange(true)) return;
@@ -86,6 +146,7 @@ void NetworkTablesAdapter::Start() {
 
 void NetworkTablesAdapter::Stop() {
   if (!running_.exchange(false)) return;
+  WakeIoLoop();
   if (io_thread_.joinable()) io_thread_.join();
   connected_.store(false, std::memory_order_release);
   has_rtt_sync_.store(false, std::memory_order_release);
@@ -94,6 +155,7 @@ void NetworkTablesAdapter::Stop() {
 void NetworkTablesAdapter::Reconfigure(NetworkTablesConfig config) {
   {
     std::lock_guard lock(mutex_);
+    config.clock_fn = clock_fn_;
     config_ = std::move(config);
     pub_by_name_.clear();
     sub_topic_id_to_name_.clear();
@@ -102,10 +164,21 @@ void NetworkTablesAdapter::Reconfigure(NetworkTablesConfig config) {
     pending_text_tx_.clear();
     rtt_offsets_.clear();
     last_fused_ts_ns_ = 0;
+    last_fused_wire_ts_us_ = 0;
+    last_hb_wire_ts_us_ = 0;
+    last_source_wire_ts_us_ = 0;
+    last_source_pub_ns_ = 0;
+    has_published_source_since_sync_ = false;
     has_published_fused_since_connect_ = false;
+    invalid_extrinsics_cameras_.clear();
+    stage_faulted_cameras_.clear();
+    valid_extrinsics_cameras_.clear();
+    // Keep camera_health_sets_known_ sticky across Reconfigure so a reconnect
+    // before the caller's next SyncNt4HealthLocked fails closed (unhealthy).
   }
   has_rtt_sync_.store(false, std::memory_order_release);
   reconnect_requested_.store(true, std::memory_order_release);
+  WakeIoLoop();
 }
 
 NetworkTablesConfig NetworkTablesAdapter::GetConfig() const {
@@ -118,18 +191,22 @@ std::string NetworkTablesAdapter::resolved_address() const {
   return ResolveHost(config_) + ":" + std::to_string(config_.server_port);
 }
 
+int64_t NetworkTablesAdapter::NowNs() const noexcept {
+  return clock_fn_ ? clock_fn_() : steady_now_ns();
+}
+
 bool NetworkTablesAdapter::publishing_active() const noexcept {
   if (!connected_.load(std::memory_order_acquire)) return false;
   const int64_t last_ns = last_publish_ns_.load(std::memory_order_acquire);
   if (last_ns <= 0) return false;
-  return (steady_now_ns() - last_ns) <= 2'000'000'000LL;
+  return (NowNs() - last_ns) <= 2'000'000'000LL;
 }
 
 int64_t NetworkTablesAdapter::last_publish_age_ms() const noexcept {
   if (!connected_.load(std::memory_order_acquire)) return -1;
   const int64_t last_ns = last_publish_ns_.load(std::memory_order_acquire);
   if (last_ns <= 0) return -1;
-  const int64_t delta_ns = steady_now_ns() - last_ns;
+  const int64_t delta_ns = NowNs() - last_ns;
   return delta_ns > 0 ? (delta_ns / 1'000'000LL) : 0;
 }
 
@@ -171,6 +248,7 @@ int32_t NetworkTablesAdapter::EnsureTopicLocked(const std::string& name,
     }});
     pending_text_tx_.push_back(msg.dump());
     pub_by_name_[name].announced = true;
+    WakeIoLoop();
   }
   return uid;
 }
@@ -188,6 +266,23 @@ void NetworkTablesAdapter::QueueBinaryLocked(int32_t pubuid, int64_t ts_us,
   f.type_id = static_cast<int32_t>(type_id);
   f.value = std::move(value);
   pending_tx_.push_back(EncodeNt4DataFrame(f));
+  WakeIoLoop();
+}
+
+void NetworkTablesAdapter::QueueBinaryBatchLocked(
+    const std::vector<Nt4BinaryFrame>& frames) {
+  if (!connected_.load(std::memory_order_acquire) || frames.empty()) return;
+  std::vector<uint8_t> combined;
+  combined.reserve(frames.size() * 48);
+  for (const auto& f : frames) {
+    auto enc = EncodeNt4DataFrame(f);
+    combined.insert(combined.end(), enc.begin(), enc.end());
+  }
+  if (pending_tx_.size() >= kMaxPendingFrames) {
+    pending_tx_.erase(pending_tx_.begin());
+  }
+  pending_tx_.push_back(std::move(combined));
+  WakeIoLoop();
 }
 
 void NetworkTablesAdapter::UnpublishCamera(std::string_view camera_name_or_slug) {
@@ -209,9 +304,202 @@ void NetworkTablesAdapter::UnpublishCamera(std::string_view camera_name_or_slug)
     }
   }
   last_json_pub_ns_.erase(slug);
+  const bool had_ext_err = invalid_extrinsics_cameras_.erase(slug) > 0;
+  const bool had_stage_err = stage_faulted_cameras_.erase(slug) > 0;
+  const bool had_ext_ok = valid_extrinsics_cameras_.erase(slug) > 0;
+  if ((had_ext_err || had_stage_err || had_ext_ok) && config_.enabled) {
+    PublishHealthLocked(/*force_publish=*/false);
+  }
   if (!unpubs.empty()) {
     pending_text_tx_.push_back(unpubs.dump());
+    WakeIoLoop();
   }
+}
+
+void NetworkTablesAdapter::ComputeEffectiveHealthLocked(
+    bool& healthy_out, std::string& error_out) const {
+  // Global /vision/healthy stays true while the field layout is valid and at
+  // least one enabled, connected camera is healthy (valid extrinsics and
+  // pipeline stages), so one bad sibling camera does not cause robot consumers
+  // to discard valid fused poses from healthy cameras. Once SetCameraHealthSets
+  // has been called (authoritative camera roster from VisionServer), zero
+  // healthy cameras (e.g. all offline or disabled) publishes healthy = false.
+  healthy_out = config_.layout_valid &&
+                (camera_health_sets_known_
+                     ? !valid_extrinsics_cameras_.empty()
+                     : ((invalid_extrinsics_cameras_.empty() &&
+                         stage_faulted_cameras_.empty()) ||
+                        !valid_extrinsics_cameras_.empty()));
+  error_out = config_.layout_load_error;
+  auto append_msg = [&](std::string msg) {
+    if (error_out.empty()) {
+      error_out = std::move(msg);
+    } else {
+      error_out += "; " + msg;
+    }
+  };
+  auto append_cam_list = [&](const char* prefix,
+                             const std::set<std::string>& cams) {
+    if (cams.empty()) return;
+    std::string msg = prefix;
+    bool first = true;
+    for (const auto& cam_slug : cams) {
+      if (!first) msg += ", ";
+      msg += cam_slug;
+      first = false;
+    }
+    append_msg(std::move(msg));
+  };
+  append_cam_list("Invalid camera extrinsics for ",
+                  invalid_extrinsics_cameras_);
+  append_cam_list("Invalid camera pipeline stages for ",
+                  stage_faulted_cameras_);
+  if (camera_health_sets_known_ && valid_extrinsics_cameras_.empty() &&
+      invalid_extrinsics_cameras_.empty() && stage_faulted_cameras_.empty()) {
+    append_msg("No enabled connected cameras available");
+  }
+}
+
+void NetworkTablesAdapter::PublishHealthLocked(bool force_publish) {
+  if (!config_.enabled) return;
+  bool healthy_val = true;
+  std::string err_val;
+  ComputeEffectiveHealthLocked(healthy_val, err_val);
+  const std::string layout_hash = LayoutHashShort(config_.layout_sha256);
+  const bool changed =
+      force_publish || (healthy_val != last_overall_healthy_) ||
+      (err_val != last_overall_error_) ||
+      (config_.layout_name != last_layout_name_) ||
+      (config_.layout_version != last_layout_version_) ||
+      (layout_hash != last_layout_hash_);
+  if (!changed) {
+    return;
+  }
+  last_overall_healthy_ = healthy_val;
+  last_overall_error_ = err_val;
+  last_layout_name_ = config_.layout_name;
+  last_layout_version_ = config_.layout_version;
+  last_layout_hash_ = layout_hash;
+  const int32_t uid_healthy =
+      EnsureTopicLocked(config_.table_prefix + "/healthy", "boolean", true);
+  const int32_t uid_layout_err =
+      EnsureTopicLocked(config_.table_prefix + "/layout_error", "string", true);
+  const int32_t uid_layout_name = EnsureTopicLocked(
+      config_.table_prefix + "/field_layout_name", "string", true);
+  const int32_t uid_layout_ver = EnsureTopicLocked(
+      config_.table_prefix + "/field_layout_version", "string", true);
+  const int32_t uid_layout_hash = EnsureTopicLocked(
+      config_.table_prefix + "/field_layout_hash", "string", true);
+  if (connected_.load(std::memory_order_acquire)) {
+    QueueBinaryBatchLocked({
+        Nt4BinaryFrame{uid_healthy, 0, static_cast<int32_t>(Nt4TypeId::kBoolean),
+                       healthy_val},
+        Nt4BinaryFrame{uid_layout_err, 0,
+                       static_cast<int32_t>(Nt4TypeId::kString), err_val},
+        Nt4BinaryFrame{uid_layout_name, 0,
+                       static_cast<int32_t>(Nt4TypeId::kString),
+                       config_.layout_name},
+        Nt4BinaryFrame{uid_layout_ver, 0,
+                       static_cast<int32_t>(Nt4TypeId::kString),
+                       config_.layout_version},
+        Nt4BinaryFrame{uid_layout_hash, 0,
+                       static_cast<int32_t>(Nt4TypeId::kString), layout_hash},
+    });
+  }
+}
+
+void NetworkTablesAdapter::AppendSourceStatusFramesLocked(
+    std::vector<Nt4BinaryFrame>& batch, int64_t ts_us) {
+  const int32_t uid_demo =
+      EnsureTopicLocked(config_.table_prefix + "/demo", "boolean", false);
+  const int32_t uid_replay =
+      EnsureTopicLocked(config_.table_prefix + "/replay", "boolean", false);
+  const int32_t uid_source =
+      EnsureTopicLocked(config_.table_prefix + "/source", "string", false);
+  const ObservationSource src = EffectiveObservationSource(config_);
+  batch.push_back(Nt4BinaryFrame{uid_demo, ts_us,
+                                 static_cast<int32_t>(Nt4TypeId::kBoolean),
+                                 src == ObservationSource::kDemo});
+  batch.push_back(Nt4BinaryFrame{uid_replay, ts_us,
+                                 static_cast<int32_t>(Nt4TypeId::kBoolean),
+                                 src == ObservationSource::kReplay});
+  batch.push_back(Nt4BinaryFrame{uid_source, ts_us,
+                                 static_cast<int32_t>(Nt4TypeId::kString),
+                                 ObservationSourceName(src)});
+}
+
+void NetworkTablesAdapter::PublishDemoMode(bool demo_mode) {
+  std::lock_guard lock(mutex_);
+  config_.demo_mode = demo_mode;
+  if (!config_.enabled) return;
+  if (connected_.load(std::memory_order_acquire)) {
+    const int64_t now_ns = NowNs();
+    int64_t ts_us = 0;
+    if (has_rtt_sync_.load(std::memory_order_acquire)) {
+      ts_us = std::max<int64_t>(
+          1, std::max(HostNsToServerUs(now_ns), last_source_wire_ts_us_));
+      last_source_wire_ts_us_ = ts_us;
+      last_source_pub_ns_ = now_ns;
+      has_published_source_since_sync_ = true;
+    }
+    std::vector<Nt4BinaryFrame> batch;
+    batch.reserve(3);
+    AppendSourceStatusFramesLocked(batch, ts_us);
+    QueueBinaryBatchLocked(batch);
+  } else {
+    EnsureTopicLocked(config_.table_prefix + "/demo", "boolean", false);
+    EnsureTopicLocked(config_.table_prefix + "/replay", "boolean", false);
+    EnsureTopicLocked(config_.table_prefix + "/source", "string", false);
+  }
+}
+
+void NetworkTablesAdapter::SetLayoutStatus(bool layout_valid,
+                                           std::string layout_load_error,
+                                           std::string layout_name,
+                                           std::string layout_version,
+                                           std::string layout_sha256) {
+  std::lock_guard lock(mutex_);
+  config_.layout_valid = layout_valid;
+  config_.layout_load_error = std::move(layout_load_error);
+  config_.layout_name = std::move(layout_name);
+  config_.layout_version = std::move(layout_version);
+  config_.layout_sha256 = std::move(layout_sha256);
+  PublishHealthLocked(/*force_publish=*/true);
+}
+
+void NetworkTablesAdapter::SetCameraHealthSets(
+    std::vector<std::string> invalid_extrinsics_cameras,
+    std::vector<std::string> stage_faulted_cameras,
+    std::vector<std::string> healthy_cameras) {
+  std::lock_guard lock(mutex_);
+  camera_health_sets_known_ = true;
+  invalid_extrinsics_cameras_.clear();
+  stage_faulted_cameras_.clear();
+  valid_extrinsics_cameras_.clear();
+  for (const auto& name : invalid_extrinsics_cameras) {
+    invalid_extrinsics_cameras_.insert(SanitizeNt4TopicSegment(name));
+  }
+  for (const auto& name : stage_faulted_cameras) {
+    const std::string slug = SanitizeNt4TopicSegment(name);
+    if (!invalid_extrinsics_cameras_.count(slug)) {
+      stage_faulted_cameras_.insert(slug);
+    }
+  }
+  for (const auto& name : healthy_cameras) {
+    const std::string slug = SanitizeNt4TopicSegment(name);
+    if (!invalid_extrinsics_cameras_.count(slug) &&
+        !stage_faulted_cameras_.count(slug)) {
+      valid_extrinsics_cameras_.insert(slug);
+    }
+  }
+  PublishHealthLocked(/*force_publish=*/false);
+}
+
+void NetworkTablesAdapter::SetInvalidExtrinsicsCameras(
+    std::vector<std::string> camera_names_or_slugs,
+    std::vector<std::string> valid_camera_names_or_slugs) {
+  SetCameraHealthSets(std::move(camera_names_or_slugs), {},
+                      std::move(valid_camera_names_or_slugs));
 }
 
 void NetworkTablesAdapter::PublishFrame(const FrameResult& result,
@@ -222,6 +510,10 @@ void NetworkTablesAdapter::PublishFrame(const FrameResult& result,
   const std::string slug = SanitizeNt4TopicSegment(result.camera_name);
   const std::string base = config_.table_prefix + "/" + slug;
 
+  const int32_t uid_observation =
+      EnsureTopicLocked(base + "/observation", "struct:VisionObservation");
+  const int32_t uid_cam_heartbeat =
+      EnsureTopicLocked(base + "/heartbeat", "int");
   const int32_t uid_pose3d = EnsureTopicLocked(base + "/pose3d", "struct:Pose3d");
   const int32_t uid_pose2d = EnsureTopicLocked(base + "/pose2d", "struct:Pose2d");
   const int32_t uid_stddevs = EnsureTopicLocked(base + "/stddevs", "double[]");
@@ -232,7 +524,27 @@ void NetworkTablesAdapter::PublishFrame(const FrameResult& result,
   const int32_t uid_lat = EnsureTopicLocked(base + "/latency_ms", "double");
   const int32_t uid_rms = EnsureTopicLocked(base + "/reproj_rms_px", "double");
   const int32_t uid_amb = EnsureTopicLocked(base + "/ambiguity", "double");
+  const int32_t uid_tag_count = EnsureTopicLocked(base + "/tag_count", "int");
+  const int32_t uid_pose_trust =
+      EnsureTopicLocked(base + "/pose_trust", "string");
   const int32_t uid_ts = EnsureTopicLocked(base + "/timestamp_us", "int");
+
+  const bool extrinsics_invalid =
+      (result.error_message == "invalid_extrinsics") ||
+      (result.pose_trust == "invalid_extrinsics");
+  if (extrinsics_invalid) {
+    invalid_extrinsics_cameras_.insert(slug);
+    stage_faulted_cameras_.erase(slug);
+    valid_extrinsics_cameras_.erase(slug);
+  } else if (!result.success) {
+    stage_faulted_cameras_.insert(slug);
+    valid_extrinsics_cameras_.erase(slug);
+  } else if (status.healthy) {
+    invalid_extrinsics_cameras_.erase(slug);
+    stage_faulted_cameras_.erase(slug);
+    valid_extrinsics_cameras_.insert(slug);
+  }
+  PublishHealthLocked(/*force_publish=*/false);
 
   // Gate timestamped vision frames until RTT clock synchronization completes
   // so raw Mac mini uptime microseconds never poison SwerveDrivePoseEstimator.
@@ -241,7 +553,7 @@ void NetworkTablesAdapter::PublishFrame(const FrameResult& result,
     return;
   }
 
-  const int64_t now_ns = steady_now_ns();
+  const int64_t now_ns = NowNs();
   const int64_t ts_us = HostNsToServerUs(
       result.capture_time_ns > 0 ? result.capture_time_ns : now_ns);
 
@@ -250,26 +562,86 @@ void NetworkTablesAdapter::PublishFrame(const FrameResult& result,
     if (t.valid) valid_ids.push_back(t.tag_id);
   }
 
-  QueueBinaryLocked(uid_has_target, ts_us, Nt4TypeId::kBoolean, result.pose.valid);
-  QueueBinaryLocked(uid_healthy, ts_us, Nt4TypeId::kBoolean, status.healthy);
-  QueueBinaryLocked(uid_fps, ts_us, Nt4TypeId::kDouble, status.fps);
-  QueueBinaryLocked(uid_lat, ts_us, Nt4TypeId::kDouble, status.latency_ms);
-  QueueBinaryLocked(uid_tags, ts_us, Nt4TypeId::kIntArray, std::move(valid_ids));
-  QueueBinaryLocked(uid_ts, ts_us, Nt4TypeId::kInt, ts_us);
+  const bool pose_usable = config_.layout_valid && !extrinsics_invalid &&
+                           result.success && result.pose.valid &&
+                           result.pose_trust != "high_ambiguity";
+  const bool cam_healthy = status.healthy && config_.layout_valid &&
+                           !extrinsics_invalid && result.success;
+  const std::string nt_pose_trust = extrinsics_invalid
+                                        ? std::string("invalid_extrinsics")
+                                        : result.pose_trust;
+  const int64_t cam_hb = ++camera_heartbeats_[slug];
 
-  if (result.pose.valid) {
-    QueueBinaryLocked(uid_pose3d, ts_us, Nt4TypeId::kRaw,
-                      EncodeWpilibPose3dStruct(result.pose.pose_3d));
-    QueueBinaryLocked(uid_pose2d, ts_us, Nt4TypeId::kRaw,
-                      EncodeWpilibPose2dStruct(result.pose.pose_2d));
-    QueueBinaryLocked(uid_stddevs, ts_us, Nt4TypeId::kDoubleArray,
-                      std::vector<double>{result.pose.x_std_m,
-                                          result.pose.y_std_m,
-                                          result.pose.yaw_std_rad});
-    QueueBinaryLocked(uid_rms, ts_us, Nt4TypeId::kDouble,
-                      result.pose.reproj_rms_px);
-    QueueBinaryLocked(uid_amb, ts_us, Nt4TypeId::kDouble,
-                      result.pose.ambiguity_ratio);
+  VisionObservationWire obs;
+  obs.capture_time_us = ts_us;
+  obs.valid = pose_usable;
+  obs.source = EffectiveObservationSource(config_);
+  if (pose_usable) {
+    obs.pose_x_m = result.pose.pose_3d.x_m;
+    obs.pose_y_m = result.pose.pose_3d.y_m;
+    obs.pose_z_m = result.pose.pose_3d.z_m;
+    obs.pose_qw = result.pose.pose_3d.qw;
+    obs.pose_qx = result.pose.pose_3d.qx;
+    obs.pose_qy = result.pose.pose_3d.qy;
+    obs.pose_qz = result.pose.pose_3d.qz;
+    obs.std_x_m = result.pose.x_std_m;
+    obs.std_y_m = result.pose.y_std_m;
+    obs.std_yaw_rad = result.pose.yaw_std_rad;
+    obs.ambiguity = result.pose.ambiguity_ratio;
+    obs.tag_count = static_cast<int32_t>(result.pose.tag_count);
+    const size_t copy_n = std::min(valid_ids.size(), kVisionObservationMaxTags);
+    for (size_t i = 0; i < copy_n; ++i) {
+      obs.tag_ids[i] = static_cast<int32_t>(valid_ids[i]);
+    }
+  }
+
+  std::vector<Nt4BinaryFrame> batch;
+  batch.reserve(16);
+  batch.push_back(Nt4BinaryFrame{
+      uid_observation, ts_us, static_cast<int32_t>(Nt4TypeId::kRaw),
+      EncodeWpilibVisionObservationStruct(obs)});
+  batch.push_back(Nt4BinaryFrame{
+      uid_cam_heartbeat, ts_us, static_cast<int32_t>(Nt4TypeId::kInt), cam_hb});
+  batch.push_back(Nt4BinaryFrame{
+      uid_has_target, ts_us, static_cast<int32_t>(Nt4TypeId::kBoolean),
+      pose_usable});
+  batch.push_back(Nt4BinaryFrame{
+      uid_healthy, ts_us, static_cast<int32_t>(Nt4TypeId::kBoolean),
+      cam_healthy});
+  batch.push_back(Nt4BinaryFrame{
+      uid_fps, ts_us, static_cast<int32_t>(Nt4TypeId::kDouble), status.fps});
+  batch.push_back(Nt4BinaryFrame{
+      uid_lat, ts_us, static_cast<int32_t>(Nt4TypeId::kDouble),
+      status.latency_ms});
+  batch.push_back(Nt4BinaryFrame{
+      uid_tags, ts_us, static_cast<int32_t>(Nt4TypeId::kIntArray),
+      std::move(valid_ids)});
+  batch.push_back(Nt4BinaryFrame{
+      uid_tag_count, ts_us, static_cast<int32_t>(Nt4TypeId::kInt),
+      static_cast<int64_t>(result.pose.tag_count)});
+  batch.push_back(Nt4BinaryFrame{
+      uid_pose_trust, ts_us, static_cast<int32_t>(Nt4TypeId::kString),
+      nt_pose_trust});
+  batch.push_back(Nt4BinaryFrame{
+      uid_ts, ts_us, static_cast<int32_t>(Nt4TypeId::kInt), ts_us});
+
+  if (pose_usable) {
+    batch.push_back(Nt4BinaryFrame{
+        uid_pose3d, ts_us, static_cast<int32_t>(Nt4TypeId::kRaw),
+        EncodeWpilibPose3dStruct(result.pose.pose_3d)});
+    batch.push_back(Nt4BinaryFrame{
+        uid_pose2d, ts_us, static_cast<int32_t>(Nt4TypeId::kRaw),
+        EncodeWpilibPose2dStruct(result.pose.pose_2d)});
+    batch.push_back(Nt4BinaryFrame{
+        uid_stddevs, ts_us, static_cast<int32_t>(Nt4TypeId::kDoubleArray),
+        std::vector<double>{result.pose.x_std_m, result.pose.y_std_m,
+                            result.pose.yaw_std_rad}});
+    batch.push_back(Nt4BinaryFrame{
+        uid_rms, ts_us, static_cast<int32_t>(Nt4TypeId::kDouble),
+        result.pose.reproj_rms_px});
+    batch.push_back(Nt4BinaryFrame{
+        uid_amb, ts_us, static_cast<int32_t>(Nt4TypeId::kDouble),
+        result.pose.ambiguity_ratio});
   }
 
   // Raw JSON debug topic is OFF by default and strictly throttled <= 1 Hz.
@@ -278,11 +650,14 @@ void NetworkTablesAdapter::PublishFrame(const FrameResult& result,
     if (last_j == 0 || (now_ns - last_j) >= kJsonDebugMinIntervalNs) {
       const int32_t uid_json =
           EnsureTopicLocked(base + "/detections_json", "string");
-      QueueBinaryLocked(uid_json, ts_us, Nt4TypeId::kString,
-                        result.ToJson().dump());
+      batch.push_back(Nt4BinaryFrame{
+          uid_json, ts_us, static_cast<int32_t>(Nt4TypeId::kString),
+          result.ToJson().dump()});
       last_json_pub_ns_[slug] = now_ns;
     }
   }
+
+  QueueBinaryBatchLocked(batch);
 
   frames_published_.fetch_add(1, std::memory_order_relaxed);
   last_publish_ns_.store(now_ns, std::memory_order_release);
@@ -294,6 +669,10 @@ void NetworkTablesAdapter::PublishFusedPose(const FusedPoseUpdate& fused) {
 
   const std::string base = config_.table_prefix + "/fused";
 
+  const int32_t uid_heartbeat =
+      EnsureTopicLocked(config_.table_prefix + "/heartbeat", "int");
+  const int32_t uid_observation =
+      EnsureTopicLocked(base + "/observation", "struct:VisionObservation");
   const int32_t uid_has_target = EnsureTopicLocked(base + "/has_target", "boolean");
   const int32_t uid_pose3d = EnsureTopicLocked(base + "/pose3d", "struct:Pose3d");
   const int32_t uid_pose2d = EnsureTopicLocked(base + "/pose2d", "struct:Pose2d");
@@ -313,48 +692,144 @@ void NetworkTablesAdapter::PublishFusedPose(const FusedPoseUpdate& fused) {
     return;
   }
 
-  // Skip duplicate fused pose publishes when timestamp has not advanced.
+  const int64_t now_ns = NowNs();
+  const int64_t now_srv_us = HostNsToServerUs(now_ns);
+  const bool fused_valid = config_.layout_valid && fused.valid;
+  const int64_t cap_ts_us =
+      (fused.timestamp_ns > 0) ? HostNsToServerUs(fused.timestamp_ns) : 0;
+
+  // Keep heartbeat wire timestamps monotonically non-decreasing on its own
+  // topic so NT4 never drops a liveness tick.
+  const int64_t hb_ts_us = std::max(now_srv_us, last_hb_wire_ts_us_);
+  const int64_t src_ts_us = std::max<int64_t>(
+      1, std::max(now_srv_us, last_source_wire_ts_us_));
+
+  // Skip duplicate fused pose publishes when timestamp has not advanced,
+  // advancing <prefix>/heartbeat only when camera frame progress occurred.
   if (has_published_fused_since_connect_ &&
-      fused.valid == last_fused_valid_ &&
-      fused.timestamp_ns > 0 &&
-      fused.timestamp_ns == last_fused_ts_ns_) {
+      fused_valid == last_fused_valid_ &&
+      ((fused.timestamp_ns > 0 && fused.timestamp_ns == last_fused_ts_ns_) ||
+       (!fused_valid && !last_fused_valid_))) {
+    if (fused.advance_heartbeat) {
+      const int64_t hb = ++fused_heartbeat_;
+      last_hb_wire_ts_us_ = hb_ts_us;
+      last_source_wire_ts_us_ = src_ts_us;
+      last_source_pub_ns_ = now_ns;
+      has_published_source_since_sync_ = true;
+      std::vector<Nt4BinaryFrame> hb_batch;
+      hb_batch.reserve(4);
+      hb_batch.push_back(Nt4BinaryFrame{
+          uid_heartbeat, hb_ts_us, static_cast<int32_t>(Nt4TypeId::kInt), hb});
+      AppendSourceStatusFramesLocked(hb_batch, src_ts_us);
+      QueueBinaryBatchLocked(hb_batch);
+      last_publish_ns_.store(now_ns, std::memory_order_release);
+    }
     return;
   }
 
-  const int64_t now_ns = steady_now_ns();
-  const int64_t ts_us = HostNsToServerUs(
-      fused.timestamp_ns > 0 ? fused.timestamp_ns : now_ns);
+  // Never stamp invalid fused ticks with wall-clock `now_ns` ahead of an
+  // in-flight camera capture timestamp: real ntcore drops out-of-order updates
+  // whose wire timestamp is older than the last published frame on the topic.
+  int64_t wire_ts_us = 0;
+  if (fused_valid && cap_ts_us > 0) {
+    wire_ts_us = (last_fused_wire_ts_us_ > 0)
+                     ? std::max(cap_ts_us, last_fused_wire_ts_us_)
+                     : cap_ts_us;
+  } else if (cap_ts_us > 0) {
+    wire_ts_us = (last_fused_wire_ts_us_ > 0)
+                     ? std::max(cap_ts_us, last_fused_wire_ts_us_)
+                     : cap_ts_us;
+  } else if (last_fused_wire_ts_us_ > 0) {
+    wire_ts_us = last_fused_wire_ts_us_;
+  } else {
+    // First invalid tick before any capture has completed: stamp safely behind
+    // wall-clock now so the first reacquired capture is strictly newer.
+    wire_ts_us = std::max<int64_t>(1, now_srv_us - 100'000LL);
+  }
+  const int64_t obs_cap_us = fused_valid ? cap_ts_us : 0;
 
-  QueueBinaryLocked(uid_has_target, ts_us, Nt4TypeId::kBoolean, fused.valid);
-  QueueBinaryLocked(uid_contrib, ts_us, Nt4TypeId::kStringArray,
-                    fused.contributing_cameras);
-  QueueBinaryLocked(uid_disagree_m, ts_us, Nt4TypeId::kDouble,
-                    fused.max_disagreement_m);
-  QueueBinaryLocked(uid_disagree_deg, ts_us, Nt4TypeId::kDouble,
-                    fused.max_disagreement_deg);
-  QueueBinaryLocked(uid_disagree_alert, ts_us, Nt4TypeId::kBoolean,
-                    fused.disagreement_alert);
-  QueueBinaryLocked(uid_ts, ts_us, Nt4TypeId::kInt, ts_us);
-
-  if (fused.valid) {
-    QueueBinaryLocked(uid_pose3d, ts_us, Nt4TypeId::kRaw,
-                      EncodeWpilibPose3dStruct(fused.pose_3d));
-    QueueBinaryLocked(uid_pose2d, ts_us, Nt4TypeId::kRaw,
-                      EncodeWpilibPose2dStruct(fused.pose_2d));
-    QueueBinaryLocked(uid_stddevs, ts_us, Nt4TypeId::kDoubleArray,
-                      std::vector<double>{fused.x_std_m, fused.y_std_m,
-                                          fused.yaw_std_rad});
+  VisionObservationWire obs;
+  obs.capture_time_us = obs_cap_us;
+  obs.valid = fused_valid;
+  obs.source = EffectiveObservationSource(config_);
+  if (fused_valid) {
+    obs.pose_x_m = fused.pose_3d.x_m;
+    obs.pose_y_m = fused.pose_3d.y_m;
+    obs.pose_z_m = fused.pose_3d.z_m;
+    obs.pose_qw = fused.pose_3d.qw;
+    obs.pose_qx = fused.pose_3d.qx;
+    obs.pose_qy = fused.pose_3d.qy;
+    obs.pose_qz = fused.pose_3d.qz;
+    obs.std_x_m = fused.x_std_m;
+    obs.std_y_m = fused.y_std_m;
+    obs.std_yaw_rad = fused.yaw_std_rad;
+    obs.ambiguity = fused.ambiguity;
+    obs.tag_count = fused.tag_count;
+    const size_t copy_n = std::min(fused.tag_ids.size(), kVisionObservationMaxTags);
+    for (size_t i = 0; i < copy_n; ++i) {
+      obs.tag_ids[i] = fused.tag_ids[i];
+    }
   }
 
+  std::vector<Nt4BinaryFrame> batch;
+  batch.reserve(15);
+  if (fused.advance_heartbeat) {
+    const int64_t hb = ++fused_heartbeat_;
+    last_hb_wire_ts_us_ = hb_ts_us;
+    batch.push_back(Nt4BinaryFrame{
+        uid_heartbeat, hb_ts_us, static_cast<int32_t>(Nt4TypeId::kInt), hb});
+  }
+  last_source_wire_ts_us_ = src_ts_us;
+  last_source_pub_ns_ = now_ns;
+  has_published_source_since_sync_ = true;
+  AppendSourceStatusFramesLocked(batch, src_ts_us);
+  batch.push_back(Nt4BinaryFrame{
+      uid_observation, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kRaw),
+      EncodeWpilibVisionObservationStruct(obs)});
+  batch.push_back(Nt4BinaryFrame{
+      uid_has_target, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kBoolean),
+      fused_valid});
+  batch.push_back(Nt4BinaryFrame{
+      uid_contrib, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kStringArray),
+      fused.contributing_cameras});
+  batch.push_back(Nt4BinaryFrame{
+      uid_disagree_m, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kDouble),
+      fused.max_disagreement_m});
+  batch.push_back(Nt4BinaryFrame{
+      uid_disagree_deg, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kDouble),
+      fused.max_disagreement_deg});
+  batch.push_back(Nt4BinaryFrame{
+      uid_disagree_alert, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kBoolean),
+      fused.disagreement_alert});
+  batch.push_back(Nt4BinaryFrame{
+      uid_ts, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kInt),
+      obs_cap_us > 0 ? obs_cap_us : wire_ts_us});
+
+  if (fused_valid) {
+    batch.push_back(Nt4BinaryFrame{
+        uid_pose3d, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kRaw),
+        EncodeWpilibPose3dStruct(fused.pose_3d)});
+    batch.push_back(Nt4BinaryFrame{
+        uid_pose2d, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kRaw),
+        EncodeWpilibPose2dStruct(fused.pose_2d)});
+    batch.push_back(Nt4BinaryFrame{
+        uid_stddevs, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kDoubleArray),
+        std::vector<double>{fused.x_std_m, fused.y_std_m,
+                            fused.yaw_std_rad}});
+  }
+
+  QueueBinaryBatchLocked(batch);
+
   last_fused_ts_ns_ = fused.timestamp_ns;
-  last_fused_valid_ = fused.valid;
+  last_fused_wire_ts_us_ = wire_ts_us;
+  last_fused_valid_ = fused_valid;
   has_published_fused_since_connect_ = true;
   last_publish_ns_.store(now_ns, std::memory_order_release);
 }
 
 std::optional<gpu_apriltags::ImuPrior> NetworkTablesAdapter::LatestImuPrior()
     const {
-  return ImuPriorAt(steady_now_ns(), 250'000'000LL);
+  return ImuPriorAt(NowNs(), 250'000'000LL);
 }
 
 std::optional<gpu_apriltags::ImuPrior> NetworkTablesAdapter::ImuPriorAt(
@@ -422,7 +897,7 @@ bool NetworkTablesAdapter::PublishWpilibSchemas(int sock) {
             {"type", "structschema"},
             {"properties", {{"retained", true}}}}},
       });
-      const std::string_view sv(s.schema);
+      const std::string_view sv = s.schema;
       std::vector<uint8_t> raw(sv.begin(), sv.end());
       Nt4BinaryFrame df{uid, 0, static_cast<int32_t>(Nt4TypeId::kRaw),
                         std::move(raw)};
@@ -615,10 +1090,20 @@ void NetworkTablesAdapter::DisconnectSocket(int& sock,
   connected_.store(false, std::memory_order_release);
   has_rtt_sync_.store(false, std::memory_order_release);
   std::lock_guard lock(mutex_);
+  pending_tx_.clear();
+  pending_text_tx_.clear();
+  for (auto& [k, topic] : pub_by_name_) {
+    topic.announced = false;
+  }
   rtt_offsets_.clear();
   sub_topic_id_to_name_.clear();
   has_published_fused_since_connect_ = false;
   last_fused_ts_ns_ = 0;
+  last_fused_wire_ts_us_ = 0;
+  last_hb_wire_ts_us_ = 0;
+  last_source_wire_ts_us_ = 0;
+  last_source_pub_ns_ = 0;
+  has_published_source_since_sync_ = false;
 }
 
 void NetworkTablesAdapter::HandleIncomingText(const std::string& text) {
@@ -649,7 +1134,7 @@ void NetworkTablesAdapter::HandleIncomingBinary(
     const std::vector<uint8_t>& payload) {
   std::vector<Nt4BinaryFrame> frames;
   if (!DecodeNt4DataFrames(payload.data(), payload.size(), frames)) return;
-  const int64_t rx_ns = steady_now_ns();
+  const int64_t rx_ns = NowNs();
   const int64_t rx_us = rx_ns / 1000LL;
 
   std::lock_guard lock(mutex_);
@@ -667,16 +1152,32 @@ void NetworkTablesAdapter::HandleIncomingBinary(
       const int64_t sample_offset =
           f.timestamp_us - (client_tx_us + rtt_us / 2);
 
-      rtt_offsets_.push_back(sample_offset);
+      rtt_offsets_.push_back(RttSample{sample_offset, rtt_us});
       while (rtt_offsets_.size() > kRttMedianWindow) {
         rtt_offsets_.pop_front();
       }
-      std::vector<int64_t> sorted(rtt_offsets_.begin(), rtt_offsets_.end());
-      std::sort(sorted.begin(), sorted.end());
-      const int64_t median_offset = sorted[sorted.size() / 2];
+      int64_t min_rtt = rtt_offsets_.front().rtt_us;
+      for (const auto& s : rtt_offsets_) {
+        min_rtt = std::min(min_rtt, s.rtt_us);
+      }
+      const int64_t rtt_cutoff = std::max<int64_t>(4000, min_rtt * 3);
+      std::vector<int64_t> filtered;
+      filtered.reserve(rtt_offsets_.size());
+      for (const auto& s : rtt_offsets_) {
+        if (s.rtt_us <= rtt_cutoff) {
+          filtered.push_back(s.offset_us);
+        }
+      }
+      if (filtered.empty()) {
+        for (const auto& s : rtt_offsets_) filtered.push_back(s.offset_us);
+      }
+      std::sort(filtered.begin(), filtered.end());
+      const int64_t median_offset = filtered[filtered.size() / 2];
 
       server_offset_us_.store(median_offset, std::memory_order_relaxed);
-      has_rtt_sync_.store(true, std::memory_order_release);
+      if (rtt_offsets_.size() >= kRttMedianWindow) {
+        has_rtt_sync_.store(true, std::memory_order_release);
+      }
       last_rtt_rx_ns_ = rx_ns;
       continue;
     }
@@ -735,10 +1236,16 @@ void NetworkTablesAdapter::IoLoop() {
           std::lock_guard lock(mutex_);
           sleep_ms = std::clamp(config_.reconnect_interval_ms, 50, 5000);
         }
-        const int steps = std::max(1, sleep_ms / 50);
-        for (int i = 0; i < steps && running_.load(std::memory_order_acquire);
-             ++i) {
-          std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        if (wakeup_fds_[0] >= 0) {
+          pollfd wpfd{.fd = wakeup_fds_[0], .events = POLLIN, .revents = 0};
+          const int wpr = ::poll(&wpfd, 1, sleep_ms);
+          if (wpr > 0) DrainWakeupPipe();
+        } else {
+          const int steps = std::max(1, sleep_ms / 50);
+          for (int i = 0; i < steps && running_.load(std::memory_order_acquire);
+               ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+          }
         }
         continue;
       }
@@ -746,13 +1253,18 @@ void NetworkTablesAdapter::IoLoop() {
       connected_.store(true, std::memory_order_release);
       has_rtt_sync_.store(false, std::memory_order_release);
       rx_buf = std::move(initial_rx);
-      const int64_t connect_ns = steady_now_ns();
+      const int64_t connect_ns = NowNs();
       {
         std::lock_guard lock(mutex_);
         rtt_offsets_.clear();
         last_rtt_rx_ns_ = connect_ns;
         has_published_fused_since_connect_ = false;
         last_fused_ts_ns_ = 0;
+        last_fused_wire_ts_us_ = 0;
+        last_hb_wire_ts_us_ = 0;
+        last_source_wire_ts_us_ = 0;
+        last_source_pub_ns_ = 0;
+        has_published_source_since_sync_ = false;
       }
 
       // 1. Publish retained WPILib struct schemas for AdvantageScope / DataLog
@@ -762,9 +1274,71 @@ void NetworkTablesAdapter::IoLoop() {
       }
 
       // 2. Subscribe to inbound robot gyro topics + announce existing topics
+      //    (non-retained <prefix>/demo, <prefix>/replay, <prefix>/source;
+      //    retained <prefix>/healthy, <prefix>/layout_error,
+      //    <prefix>/field_layout_name, <prefix>/field_layout_version, and
+      //    <prefix>/field_layout_hash).
       nlohmann::json ctrl = nlohmann::json::array();
+      bool demo_val = false;
+      bool replay_val = false;
+      std::string source_val;
+      bool healthy_val = true;
+      std::string layout_err_val;
+      std::string layout_name_val;
+      std::string layout_ver_val;
+      std::string layout_hash_val;
+      int32_t demo_uid = 0;
+      int32_t replay_uid = 0;
+      int32_t source_uid = 0;
+      int32_t healthy_uid = 0;
+      int32_t layout_err_uid = 0;
+      int32_t layout_name_uid = 0;
+      int32_t layout_ver_uid = 0;
+      int32_t layout_hash_uid = 0;
       {
         std::lock_guard lock(mutex_);
+        const ObservationSource obs_src = EffectiveObservationSource(config_);
+        demo_val = (obs_src == ObservationSource::kDemo);
+        replay_val = (obs_src == ObservationSource::kReplay);
+        source_val = ObservationSourceName(obs_src);
+        ComputeEffectiveHealthLocked(healthy_val, layout_err_val);
+        layout_name_val = config_.layout_name;
+        layout_ver_val = config_.layout_version;
+        layout_hash_val = LayoutHashShort(config_.layout_sha256);
+        last_overall_healthy_ = healthy_val;
+        last_overall_error_ = layout_err_val;
+        last_layout_name_ = layout_name_val;
+        last_layout_version_ = layout_ver_val;
+        last_layout_hash_ = layout_hash_val;
+        auto ensure_topic_uid = [&](const std::string& tname,
+                                    const std::string& ttype,
+                                    bool retained) -> int32_t {
+          auto it = pub_by_name_.find(tname);
+          if (it == pub_by_name_.end()) {
+            const int32_t uid = next_pubuid_++;
+            pub_by_name_[tname] =
+                PublishedTopic{uid, tname, ttype, retained, false};
+            return uid;
+          }
+          it->second.retained = retained;
+          return it->second.pubuid;
+        };
+        demo_uid =
+            ensure_topic_uid(config_.table_prefix + "/demo", "boolean", false);
+        replay_uid = ensure_topic_uid(config_.table_prefix + "/replay",
+                                      "boolean", false);
+        source_uid =
+            ensure_topic_uid(config_.table_prefix + "/source", "string", false);
+        healthy_uid = ensure_topic_uid(config_.table_prefix + "/healthy",
+                                       "boolean", true);
+        layout_err_uid = ensure_topic_uid(
+            config_.table_prefix + "/layout_error", "string", true);
+        layout_name_uid = ensure_topic_uid(
+            config_.table_prefix + "/field_layout_name", "string", true);
+        layout_ver_uid = ensure_topic_uid(
+            config_.table_prefix + "/field_layout_version", "string", true);
+        layout_hash_uid = ensure_topic_uid(
+            config_.table_prefix + "/field_layout_hash", "string", true);
         ctrl.push_back({
             {"method", "subscribe"},
             {"params",
@@ -793,6 +1367,40 @@ void NetworkTablesAdapter::IoLoop() {
         DisconnectSocket(sock);
         continue;
       }
+      {
+        std::vector<uint8_t> init_bin;
+        auto append_frame = [&](const Nt4BinaryFrame& df) {
+          auto enc = EncodeNt4DataFrame(df);
+          init_bin.insert(init_bin.end(), enc.begin(), enc.end());
+        };
+        append_frame(Nt4BinaryFrame{
+            demo_uid, 0, static_cast<int32_t>(Nt4TypeId::kBoolean), demo_val});
+        append_frame(Nt4BinaryFrame{replay_uid, 0,
+                                    static_cast<int32_t>(Nt4TypeId::kBoolean),
+                                    replay_val});
+        append_frame(Nt4BinaryFrame{source_uid, 0,
+                                    static_cast<int32_t>(Nt4TypeId::kString),
+                                    source_val});
+        append_frame(Nt4BinaryFrame{healthy_uid, 0,
+                                    static_cast<int32_t>(Nt4TypeId::kBoolean),
+                                    healthy_val});
+        append_frame(Nt4BinaryFrame{layout_err_uid, 0,
+                                    static_cast<int32_t>(Nt4TypeId::kString),
+                                    layout_err_val});
+        append_frame(Nt4BinaryFrame{layout_name_uid, 0,
+                                    static_cast<int32_t>(Nt4TypeId::kString),
+                                    layout_name_val});
+        append_frame(Nt4BinaryFrame{layout_ver_uid, 0,
+                                    static_cast<int32_t>(Nt4TypeId::kString),
+                                    layout_ver_val});
+        append_frame(Nt4BinaryFrame{layout_hash_uid, 0,
+                                    static_cast<int32_t>(Nt4TypeId::kString),
+                                    layout_hash_val});
+        if (!SendBinary(sock, init_bin)) {
+          DisconnectSocket(sock);
+          continue;
+        }
+      }
 
       // 3. Immediate initial RTT sync ping
       const int64_t now_us = connect_ns / 1000LL;
@@ -808,6 +1416,27 @@ void NetworkTablesAdapter::IoLoop() {
       // without waiting for another POLLIN wakeup.
       if (!rx_buf.empty() && !ProcessRxFrames(sock, rx_buf)) {
         continue;
+      }
+    }
+
+    // Periodically re-assert non-retained <prefix>/demo, /replay, /source with
+    // real monotonic server timestamps once RTT sync completes so any departed
+    // demo/replay client can never leave stale source markers on the NT4 server.
+    if (has_rtt_sync_.load(std::memory_order_acquire)) {
+      const int64_t src_now_ns = NowNs();
+      std::lock_guard lock(mutex_);
+      if (config_.enabled &&
+          (!has_published_source_since_sync_ ||
+           src_now_ns - last_source_pub_ns_ >= 250'000'000LL)) {
+        const int64_t src_ts_us = std::max<int64_t>(
+            1, std::max(HostNsToServerUs(src_now_ns), last_source_wire_ts_us_));
+        last_source_wire_ts_us_ = src_ts_us;
+        last_source_pub_ns_ = src_now_ns;
+        has_published_source_since_sync_ = true;
+        std::vector<Nt4BinaryFrame> src_batch;
+        src_batch.reserve(3);
+        AppendSourceStatusFramesLocked(src_batch, src_ts_us);
+        QueueBinaryBatchLocked(src_batch);
       }
     }
 
@@ -840,14 +1469,18 @@ void NetworkTablesAdapter::IoLoop() {
       continue;
     }
 
-    // Periodic RTT timestamp sync + 4s dead-peer watchdog
-    const int64_t now_ns = steady_now_ns();
+    // Periodic RTT timestamp sync (rapid 20 ms pings until 5-sample median settles)
+    // + 4s dead-peer watchdog
+    const int64_t now_ns = NowNs();
     int rtt_interval_ms = 1500;
     int64_t last_rtt_rx = 0;
     {
       std::lock_guard lock(mutex_);
       rtt_interval_ms = std::clamp(config_.rtt_sync_interval_ms, 200, 1500);
       last_rtt_rx = last_rtt_rx_ns_;
+    }
+    if (!has_rtt_sync_.load(std::memory_order_acquire)) {
+      rtt_interval_ms = 15;
     }
     if (now_ns - last_rtt_rx > kDeadPeerRttTimeoutNs) {
       DisconnectSocket(sock);
@@ -864,15 +1497,23 @@ void NetworkTablesAdapter::IoLoop() {
       last_rtt_ping_ns = now_ns;
     }
 
-    // Poll for incoming WebSocket messages
-    pollfd pfd{.fd = sock, .events = POLLIN, .revents = 0};
-    const int pr = ::poll(&pfd, 1, 15);
+    // Poll for incoming WebSocket messages or self-pipe wakeup
+    pollfd pfds[2] = {
+        {.fd = sock, .events = POLLIN, .revents = 0},
+        {.fd = wakeup_fds_[0], .events = POLLIN, .revents = 0},
+    };
+    const nfds_t nfds = (wakeup_fds_[0] >= 0) ? 2 : 1;
+    const int poll_ms = has_rtt_sync_.load(std::memory_order_acquire) ? 15 : 5;
+    const int pr = ::poll(pfds, nfds, poll_ms);
     if (pr < 0) {
       if (errno == EINTR) continue;
       DisconnectSocket(sock);
       continue;
     }
-    if (pr > 0 && (pfd.revents & (POLLIN | POLLERR | POLLHUP))) {
+    if (nfds == 2 && (pfds[1].revents & POLLIN)) {
+      DrainWakeupPipe();
+    }
+    if (pr > 0 && (pfds[0].revents & (POLLIN | POLLERR | POLLHUP))) {
       uint8_t tmp[4096];
       const ssize_t n = ::recv(sock, tmp, sizeof(tmp), 0);
       if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {

@@ -7,7 +7,10 @@ import {
   VIS2_FLAG_THUMB,
   type AppSnapshot,
   type CalibrationBoardSpec,
+  type CalibrationImportFormat,
+  type CalibrationIoFormat,
   type CalibrationQuality,
+  type CalibrationSampleEntry,
   type CalibrationSessionState,
   type CalibrationStartRequest,
   type CameraCalibrationEntry,
@@ -16,6 +19,7 @@ import {
   type CameraMode,
   type CameraState,
   type CopyFromCameraRequest,
+  type DeleteCalibrationSampleResponse,
   type DetectorSettings,
   type DistortionModel,
   type FaultScenarioId,
@@ -25,6 +29,7 @@ import {
   type FrameResult,
   type FusionConfigPatch,
   type FusionState,
+  type ImportCalibrationResponse,
   type Nt4ConfigPatch,
   type PerCameraPose,
   type Pose2d,
@@ -40,16 +45,227 @@ import {
 const DEG2RAD = Math.PI / 180;
 const RAD2DEG = 180 / Math.PI;
 
-function quatYaw(w: number, z: number): number {
-  return Math.atan2(2 * w * z, 1 - 2 * z * z);
+function quatYaw(w: number, x: number, y: number, z: number): number {
+  const qn = Math.sqrt(w * w + x * x + y * y + z * z);
+  if (!Number.isFinite(qn) || qn <= 1e-12) return 0;
+  const nw = w / qn;
+  const nx = x / qn;
+  const ny = y / qn;
+  const nz = z / qn;
+  return Math.atan2(2 * (nw * nz + nx * ny), 1 - 2 * (ny * ny + nz * nz));
 }
 
-/** Exact 2026 FRC Rebuilt Welded field tags (matches core/data/2026-rebuilt-welded.json). */
-export const FIELD_2026_REBUILT: FieldSpec = {
-  name: '2026 FRC Rebuilt Welded',
-  length_m: 16.541,
-  width_m: 8.069,
-  tags: [
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+export function sha256HexSync(input: string): string {
+  const bytes = new TextEncoder().encode(input);
+  const bitLen = bytes.length * 8;
+  const totalLen = Math.ceil((bytes.length + 9) / 64) * 64;
+  const buf = new Uint8Array(totalLen);
+  buf.set(bytes);
+  buf[bytes.length] = 0x80;
+  const view = new DataView(buf.buffer);
+  view.setUint32(totalLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(totalLen - 4, bitLen >>> 0, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+
+  const rotr = (v: number, n: number) => ((v >>> n) | (v << (32 - n))) >>> 0;
+
+  for (let off = 0; off < totalLen; off += 64) {
+    for (let i = 0; i < 16; i++) {
+      w[i] = view.getUint32(off + i * 4, false);
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = (rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3)) >>> 0;
+      const s1 = (rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10)) >>> 0;
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) >>> 0;
+      const ch = ((e & f) ^ (~e & g)) >>> 0;
+      const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) >>> 0;
+      const maj = ((a & b) ^ (a & c) ^ (b & c)) >>> 0;
+      const temp2 = (S0 + maj) >>> 0;
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  return [h0, h1, h2, h3, h4, h5, h6, h7]
+    .map((v) => v.toString(16).padStart(8, '0'))
+    .join('');
+}
+
+function cleanZero(v: number): number {
+  if (!Number.isFinite(v)) return 0.0;
+  return v === 0.0 ? 0.0 : v;
+}
+
+function formatCanonicalDouble(v: number): string {
+  return cleanZero(v).toFixed(9);
+}
+
+interface CanonicalFieldTag {
+  id: number;
+  size: number;
+  x: number;
+  y: number;
+  z: number;
+  qw: number;
+  qx: number;
+  qy: number;
+  qz: number;
+}
+
+function canonicalizeFieldTag(t: FieldTagSpec): CanonicalFieldTag {
+  const hasQuat =
+    t.qw !== undefined ||
+    t.qx !== undefined ||
+    t.qy !== undefined ||
+    t.qz !== undefined;
+  let qw: number;
+  let qx: number;
+  let qy: number;
+  let qz: number;
+  if (hasQuat) {
+    qw = Number(t.qw ?? 0);
+    qx = Number(t.qx ?? 0);
+    qy = Number(t.qy ?? 0);
+    qz = Number(t.qz ?? 0);
+  } else {
+    const halfYaw = (Number.isFinite(t.yaw_rad) ? t.yaw_rad : 0) * 0.5;
+    qw = Math.cos(halfYaw);
+    qx = 0.0;
+    qy = 0.0;
+    qz = Math.sin(halfYaw);
+  }
+  const qn = Math.sqrt(qw * qw + qx * qx + qy * qy + qz * qz);
+  if (Number.isFinite(qn) && qn > 1e-12) {
+    qw /= qn;
+    qx /= qn;
+    qy /= qn;
+    qz /= qn;
+    // Canonicalize double-cover sign (q == -q) matching FieldLayout::layout_sha256().
+    const firstNonzero =
+      Math.abs(qw) > 1e-12
+        ? qw
+        : Math.abs(qx) > 1e-12
+          ? qx
+          : Math.abs(qy) > 1e-12
+            ? qy
+            : qz;
+    if (firstNonzero < 0.0) {
+      qw = -qw;
+      qx = -qx;
+      qy = -qy;
+      qz = -qz;
+    }
+  } else {
+    qw = 1.0;
+    qx = 0.0;
+    qy = 0.0;
+    qz = 0.0;
+  }
+  const id = Number.isFinite(t.id) ? cleanZero(Math.trunc(t.id)) : 0;
+  return {
+    id,
+    size: cleanZero(t.size_m),
+    x: cleanZero(t.x_m),
+    y: cleanZero(t.y_m),
+    z: cleanZero(t.z_m),
+    qw: cleanZero(qw),
+    qx: cleanZero(qx),
+    qy: cleanZero(qy),
+    qz: cleanZero(qz),
+  };
+}
+
+/**
+ * Builds the exact UTF-8 canonical payload hashed by C++ FieldLayout::layout_sha256()
+ * in core/field_layout.cc.
+ */
+export function buildCanonicalFieldLayoutPayload(
+  lengthM: number,
+  widthM: number,
+  tags: readonly FieldTagSpec[],
+): string {
+  const sorted = tags.map(canonicalizeFieldTag);
+  sorted.sort((a, b) => {
+    if (a.id !== b.id) return a.id - b.id;
+    if (a.size !== b.size) return a.size - b.size;
+    if (a.x !== b.x) return a.x - b.x;
+    if (a.y !== b.y) return a.y - b.y;
+    if (a.z !== b.z) return a.z - b.z;
+    if (a.qw !== b.qw) return a.qw - b.qw;
+    if (a.qx !== b.qx) return a.qx - b.qx;
+    if (a.qy !== b.qy) return a.qy - b.qy;
+    return a.qz - b.qz;
+  });
+
+  const lines: string[] = [
+    'talos.vision.field_layout.v1',
+    `${formatCanonicalDouble(lengthM)},${formatCanonicalDouble(widthM)},${sorted.length}`,
+  ];
+  for (const t of sorted) {
+    lines.push(
+      `${t.id}:${formatCanonicalDouble(t.size)}:${formatCanonicalDouble(t.x)},${formatCanonicalDouble(t.y)},${formatCanonicalDouble(t.z)}:${formatCanonicalDouble(t.qw)},${formatCanonicalDouble(t.qx)},${formatCanonicalDouble(t.qy)},${formatCanonicalDouble(t.qz)}`,
+    );
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+export function computeReplayLayoutHashes(
+  lengthM: number,
+  widthM: number,
+  tags: readonly FieldTagSpec[],
+): {layout_sha256: string; layout_hash: string} {
+  const canonical = buildCanonicalFieldLayoutPayload(lengthM, widthM, tags);
+  const hex = sha256HexSync(canonical);
+  return {layout_sha256: hex, layout_hash: hex.slice(0, 16)};
+}
+
+const REBUILT_TAGS: FieldTagSpec[] = [
     {id: 1, x_m: 11.878, y_m: 7.425, z_m: 0.889, yaw_rad: Math.PI, size_m: 0.1651},
     {id: 2, x_m: 11.915, y_m: 4.638, z_m: 1.124, yaw_rad: Math.PI / 2, size_m: 0.1651},
     {id: 3, x_m: 11.312, y_m: 4.39, z_m: 1.124, yaw_rad: Math.PI, size_m: 0.1651},
@@ -82,19 +298,32 @@ export const FIELD_2026_REBUILT: FieldSpec = {
     {id: 30, x_m: 0.008, y_m: 1.098, z_m: 0.552, yaw_rad: 0, size_m: 0.1651},
     {id: 31, x_m: 0.008, y_m: 3.746, z_m: 0.552, yaw_rad: 0, size_m: 0.1651},
     {id: 32, x_m: 0.008, y_m: 4.178, z_m: 0.552, yaw_rad: 0, size_m: 0.1651},
-  ],
+];
+
+/** Exact 2026 FRC Rebuilt Welded field tags (matches core/data/2026-rebuilt-welded.json). */
+export const FIELD_2026_REBUILT: FieldSpec = {
+  name: '2026 FRC Rebuilt Welded',
+  length_m: 16.541,
+  width_m: 8.069,
+  layout_version: '1',
+  ...computeReplayLayoutHashes(16.541, 8.069, REBUILT_TAGS),
+  tags: REBUILT_TAGS,
 };
+
+const DEMO_TAGS: FieldTagSpec[] = [
+    {id: 1, x_m: 4.2, y_m: 2.1, z_m: 0.9, yaw_rad: Math.PI, size_m: 0.1651},
+    {id: 2, x_m: 4.2, y_m: 2.7, z_m: 0.9, yaw_rad: Math.PI, size_m: 0.1651},
+    {id: 3, x_m: 4.2, y_m: 3.3, z_m: 0.9, yaw_rad: Math.PI, size_m: 0.1651},
+    {id: 4, x_m: 4.2, y_m: 3.9, z_m: 0.9, yaw_rad: Math.PI, size_m: 0.1651},
+];
 
 export const FIELD_DEMO_ARENA: FieldSpec = {
   name: 'Demo Arena (4-Tag Practice Wall)',
   length_m: 10.0,
   width_m: 6.0,
-  tags: [
-    {id: 1, x_m: 4.2, y_m: 2.1, z_m: 0.9, yaw_rad: Math.PI, size_m: 0.1651},
-    {id: 2, x_m: 4.2, y_m: 2.7, z_m: 0.9, yaw_rad: Math.PI, size_m: 0.1651},
-    {id: 3, x_m: 4.2, y_m: 3.3, z_m: 0.9, yaw_rad: Math.PI, size_m: 0.1651},
-    {id: 4, x_m: 4.2, y_m: 3.9, z_m: 0.9, yaw_rad: Math.PI, size_m: 0.1651},
-  ],
+  layout_version: '1',
+  ...computeReplayLayoutHashes(10.0, 6.0, DEMO_TAGS),
+  tags: DEMO_TAGS,
 };
 
 function makeExtrinsics(
@@ -165,8 +394,15 @@ function idleCalibrationSession(): CalibrationSessionState {
     ready_to_solve: false,
     guidance: 'Start calibration to capture AprilGrid (tag36h11) views across all 9 zones.',
     last_reproj_error_px: null,
+    held_out_reproj_error_px: -1,
+    max_corner_uncertainty_px: 0,
+    fx_uncertainty_px: 0,
+    fy_uncertainty_px: 0,
+    cx_uncertainty_px: 0,
+    cy_uncertainty_px: 0,
     last_quality_label: null,
     error: null,
+    samples: [],
     board_spec: {...DEFAULT_APRILGRID_SPEC},
     distortion_model: 'brown_conrady',
     live_board_detected: false,
@@ -255,7 +491,7 @@ function computeCalibrationGuidance(session: CalibrationSessionState): string {
   return 'Coverage complete! Press Solve Calibration to compute intrinsics.';
 }
 
-function parseUploadedLayout(raw: unknown, fallbackName?: string): FieldSpec {
+export function parseUploadedLayout(raw: unknown, fallbackName?: string): FieldSpec {
   if (!raw || typeof raw !== 'object') {
     throw new Error('Field layout JSON must be an object.');
   }
@@ -274,34 +510,71 @@ function parseUploadedLayout(raw: unknown, fallbackName?: string): FieldSpec {
     const t = item as Record<string, unknown>;
     const id = Number(t.ID ?? t.id);
     if (!Number.isFinite(id)) continue;
+    const rawSize = Number(t.size ?? t.size_m ?? 0.1651);
+    const size_m = Number.isFinite(rawSize) ? rawSize : 0.1651;
     if (t.pose && typeof t.pose === 'object') {
       const pose = t.pose as Record<string, unknown>;
       const tr = (pose.translation ?? {}) as Record<string, unknown>;
       const rot = (pose.rotation ?? {}) as Record<string, unknown>;
       const q = (rot.quaternion ?? {}) as Record<string, unknown>;
+      const qw = Number(q.W ?? q.w ?? 1);
+      const qx = Number(q.X ?? q.x ?? 0);
+      const qy = Number(q.Y ?? q.y ?? 0);
+      const qz = Number(q.Z ?? q.z ?? 0);
       tags.push({
         id,
         x_m: Number(tr.x ?? 0),
         y_m: Number(tr.y ?? 0),
         z_m: Number(tr.z ?? 1.0),
-        yaw_rad: quatYaw(Number(q.W ?? q.w ?? 1), Number(q.Z ?? q.z ?? 0)),
-        size_m: Number(t.size_m ?? 0.1651),
+        yaw_rad: quatYaw(qw, qx, qy, qz),
+        size_m,
+        qw,
+        qx,
+        qy,
+        qz,
       });
     } else {
+      const hasQuat =
+        t.qw !== undefined || t.qx !== undefined || t.qy !== undefined || t.qz !== undefined;
+      const qw = hasQuat ? Number(t.qw ?? 0) : undefined;
+      const qx = hasQuat ? Number(t.qx ?? 0) : undefined;
+      const qy = hasQuat ? Number(t.qy ?? 0) : undefined;
+      const qz = hasQuat ? Number(t.qz ?? 0) : undefined;
+      const yaw_rad =
+        t.yaw_rad !== undefined
+          ? Number(t.yaw_rad)
+          : hasQuat
+            ? quatYaw(qw!, qx!, qy!, qz!)
+            : 0;
       tags.push({
         id,
         x_m: Number(t.x_m ?? 0),
         y_m: Number(t.y_m ?? 0),
         z_m: Number(t.z_m ?? 1.0),
-        yaw_rad: Number(t.yaw_rad ?? 0),
-        size_m: Number(t.size_m ?? 0.1651),
+        yaw_rad,
+        size_m,
+        ...(hasQuat ? {qw, qx, qy, qz} : {}),
       });
     }
   }
   if (tags.length === 0) {
     throw new Error('Field layout JSON contains no valid AprilTag poses.');
   }
-  return {name, length_m, width_m, tags};
+  const layoutVersion =
+    typeof obj.layout_version === 'string' || typeof obj.layout_version === 'number'
+      ? String(obj.layout_version)
+      : typeof obj.version === 'string' || typeof obj.version === 'number'
+        ? String(obj.version)
+        : '1';
+  const hashes = computeReplayLayoutHashes(length_m, width_m, tags);
+  return {
+    name,
+    length_m,
+    width_m,
+    layout_version: layoutVersion,
+    ...hashes,
+    tags,
+  };
 }
 
 /**
@@ -394,6 +667,12 @@ export class ReplayVisionTransport implements VisionTransport {
           cx: 640.0,
           cy: 360.0,
           reproj_error_px: reprojErr,
+          held_out_reproj_error_px: reprojErr + 0.04,
+          max_corner_uncertainty_px: 0.48,
+          fx_uncertainty_px: 1.85,
+          fy_uncertainty_px: 1.82,
+          cx_uncertainty_px: 0.94,
+          cy_uncertainty_px: 0.88,
           quality_label: 'Good',
           timestamp_iso: '2026-03-14T14:22:00Z',
         },
@@ -408,6 +687,12 @@ export class ReplayVisionTransport implements VisionTransport {
           cx: 320.0,
           cy: 240.0,
           reproj_error_px: 0.44,
+          held_out_reproj_error_px: 0.51,
+          max_corner_uncertainty_px: 0.92,
+          fx_uncertainty_px: 2.6,
+          fy_uncertainty_px: 2.55,
+          cx_uncertainty_px: 1.4,
+          cy_uncertainty_px: 1.32,
           quality_label: 'Fair',
           timestamp_iso: '2026-03-10T18:05:00Z',
         };
@@ -455,6 +740,10 @@ export class ReplayVisionTransport implements VisionTransport {
         capabilities: {
           manual_exposure_supported: true,
           manual_gain_supported: true,
+          min_exposure_ms: 0.1,
+          max_exposure_ms: 100,
+          min_gain: 0,
+          max_gain: 100,
           notice: '',
         },
         exposure_ignored: false,
@@ -633,13 +922,14 @@ export class ReplayVisionTransport implements VisionTransport {
     const cy = cal ? cal.cy : srcH * 0.5;
 
     // Camera pose in field frame (2D heading + height + pitch)
+    const ext = s.extrinsics;
     const cosR = Math.cos(truth.yaw_rad);
     const sinR = Math.sin(truth.yaw_rad);
-    const camFieldX = truth.x_m + cosR * s.extrinsics.x_m - sinR * s.extrinsics.y_m;
-    const camFieldY = truth.y_m + sinR * s.extrinsics.x_m + cosR * s.extrinsics.y_m;
-    const camFieldZ = s.extrinsics.z_m;
-    const camYaw = truth.yaw_rad + s.extrinsics.yaw_rad;
-    const camPitch = s.extrinsics.pitch_rad;
+    const camFieldX = ext ? truth.x_m + cosR * ext.x_m - sinR * ext.y_m : truth.x_m;
+    const camFieldY = ext ? truth.y_m + sinR * ext.x_m + cosR * ext.y_m : truth.y_m;
+    const camFieldZ = ext ? ext.z_m : 0;
+    const camYaw = ext ? truth.yaw_rad + ext.yaw_rad : truth.yaw_rad;
+    const camPitch = ext ? ext.pitch_rad : 0;
 
     const cY = Math.cos(camYaw);
     const sY = Math.sin(camYaw);
@@ -730,7 +1020,7 @@ export class ReplayVisionTransport implements VisionTransport {
         range_m: 4.18,
         in_layout: true,
       });
-    } else {
+    } else if (ext) {
       // Project genuine visible field tags
       for (const ft of this.field.tags) {
         // Check tag faces camera
@@ -793,10 +1083,14 @@ export class ReplayVisionTransport implements VisionTransport {
     const isSingleTag = validTags.length === 1;
     const maxAmb = validTags.reduce((m, t) => Math.max(m, t.ambiguity), 0);
 
+    const extrinsicsOk = s.extrinsics !== null && s.extrinsics_valid !== false;
     let poseTrust: PoseTrust = 'invalid';
     let poseValid = false;
     if (!isCalibrated) {
       poseTrust = 'uncalibrated';
+      poseValid = false;
+    } else if (!extrinsicsOk) {
+      poseTrust = 'invalid';
       poseValid = false;
     } else if (validTags.length === 0) {
       poseTrust = 'invalid';
@@ -987,6 +1281,8 @@ export class ReplayVisionTransport implements VisionTransport {
         excludeReason = `Stale / disconnected (${Math.round(s.frame_age_ms)} ms)`;
       } else if (!s.calibrated_for_resolution) {
         excludeReason = `Uncalibrated for ${s.negotiated_mode.width}x${s.negotiated_mode.height}`;
+      } else if (!s.extrinsics || s.extrinsics_valid === false) {
+        excludeReason = 'invalid_extrinsics';
       } else if (!res || !res.pose.valid) {
         excludeReason =
           res && res.unknown_tag_ids.length > 0
@@ -1302,7 +1598,14 @@ export class ReplayVisionTransport implements VisionTransport {
         requested_controls: {...c.state.requested_controls},
         actual_controls: {...c.state.actual_controls},
         capabilities: {...c.state.capabilities},
-        extrinsics: {...c.state.extrinsics},
+        extrinsics: c.state.extrinsics ? {...c.state.extrinsics} : null,
+        ...(c.state.raw_invalid_extrinsics !== undefined
+          ? {
+              raw_invalid_extrinsics: c.state.raw_invalid_extrinsics
+                ? {...c.state.raw_invalid_extrinsics}
+                : null,
+            }
+          : {}),
         detector: {...c.state.detector},
         stream: {...c.state.stream},
         calibrations: {...c.state.calibrations},
@@ -1310,6 +1613,10 @@ export class ReplayVisionTransport implements VisionTransport {
           ...c.state.calibration_session,
           coverage_grid: [...c.state.calibration_session.coverage_grid],
           scale_buckets: {...c.state.calibration_session.scale_buckets},
+          samples: c.state.calibration_session.samples?.map((s) => ({...s})),
+          per_view_errors_px: c.state.calibration_session.per_view_errors_px
+            ? [...c.state.calibration_session.per_view_errors_px]
+            : undefined,
           board_spec: c.state.calibration_session.board_spec
             ? {...c.state.calibration_session.board_spec}
             : undefined,
@@ -1416,14 +1723,59 @@ export class ReplayVisionTransport implements VisionTransport {
       s.stream = {...s.stream, ...patch.stream};
     }
     if (patch.extrinsics) {
-      const e = {...s.extrinsics, ...patch.extrinsics};
-      if (patch.extrinsics.roll_deg !== undefined) e.roll_rad = patch.extrinsics.roll_deg * DEG2RAD;
-      else if (patch.extrinsics.roll_rad !== undefined) e.roll_deg = patch.extrinsics.roll_rad * RAD2DEG;
-      if (patch.extrinsics.pitch_deg !== undefined) e.pitch_rad = patch.extrinsics.pitch_deg * DEG2RAD;
-      else if (patch.extrinsics.pitch_rad !== undefined) e.pitch_deg = patch.extrinsics.pitch_rad * RAD2DEG;
-      if (patch.extrinsics.yaw_deg !== undefined) e.yaw_rad = patch.extrinsics.yaw_deg * DEG2RAD;
-      else if (patch.extrinsics.yaw_rad !== undefined) e.yaw_deg = patch.extrinsics.yaw_rad * RAD2DEG;
+      const extPatch = patch.extrinsics;
+      if (s.extrinsics === null || s.extrinsics_valid === false) {
+        const hasX =
+          typeof extPatch.x_m === 'number' &&
+          Number.isFinite(extPatch.x_m) &&
+          Math.abs(extPatch.x_m) <= 20;
+        const hasY =
+          typeof extPatch.y_m === 'number' &&
+          Number.isFinite(extPatch.y_m) &&
+          Math.abs(extPatch.y_m) <= 20;
+        const hasZ =
+          typeof extPatch.z_m === 'number' &&
+          Number.isFinite(extPatch.z_m) &&
+          Math.abs(extPatch.z_m) <= 20;
+        const hasRoll =
+          (typeof extPatch.roll_deg === 'number' && Number.isFinite(extPatch.roll_deg)) ||
+          (typeof extPatch.roll_rad === 'number' && Number.isFinite(extPatch.roll_rad));
+        const hasPitch =
+          (typeof extPatch.pitch_deg === 'number' && Number.isFinite(extPatch.pitch_deg)) ||
+          (typeof extPatch.pitch_rad === 'number' && Number.isFinite(extPatch.pitch_rad));
+        const hasYaw =
+          (typeof extPatch.yaw_deg === 'number' && Number.isFinite(extPatch.yaw_deg)) ||
+          (typeof extPatch.yaw_rad === 'number' && Number.isFinite(extPatch.yaw_rad));
+        if (!hasX || !hasY || !hasZ || !hasRoll || !hasPitch || !hasYaw) {
+          throw new TransportError(
+            400,
+            'All six finite in-range extrinsics fields are required to clear an invalid mount.',
+            false,
+          );
+        }
+      }
+      const base: CameraExtrinsics = s.extrinsics ?? {
+        x_m: 0,
+        y_m: 0,
+        z_m: 0,
+        roll_rad: 0,
+        pitch_rad: 0,
+        yaw_rad: 0,
+        roll_deg: 0,
+        pitch_deg: 0,
+        yaw_deg: 0,
+      };
+      const e = {...base, ...extPatch};
+      if (extPatch.roll_deg !== undefined) e.roll_rad = extPatch.roll_deg * DEG2RAD;
+      else if (extPatch.roll_rad !== undefined) e.roll_deg = extPatch.roll_rad * RAD2DEG;
+      if (extPatch.pitch_deg !== undefined) e.pitch_rad = extPatch.pitch_deg * DEG2RAD;
+      else if (extPatch.pitch_rad !== undefined) e.pitch_deg = extPatch.pitch_rad * RAD2DEG;
+      if (extPatch.yaw_deg !== undefined) e.yaw_rad = extPatch.yaw_deg * DEG2RAD;
+      else if (extPatch.yaw_rad !== undefined) e.yaw_deg = extPatch.yaw_rad * RAD2DEG;
       s.extrinsics = e;
+      s.extrinsics_valid = true;
+      s.raw_invalid_extrinsics = null;
+      s.extrinsics_error = undefined;
     }
 
     this.unsavedChanges = true;
@@ -1547,10 +1899,30 @@ export class ReplayVisionTransport implements VisionTransport {
     }
     sess.coverage_grid[targetCell] += 1;
     sess.samples_captured += 1;
-    if (sess.samples_captured % 3 === 1) sess.scale_buckets.near += 1;
-    else if (sess.samples_captured % 3 === 2) sess.scale_buckets.mid += 1;
+    const scaleBucket =
+      sess.samples_captured % 3 === 1
+        ? 'near'
+        : sess.samples_captured % 3 === 2
+          ? 'mid'
+          : 'far';
+    if (scaleBucket === 'near') sess.scale_buckets.near += 1;
+    else if (scaleBucket === 'mid') sess.scale_buckets.mid += 1;
     else sess.scale_buckets.far += 1;
-    sess.skew_diversity_ok = sess.samples_captured >= 9;
+    const isSkewed = sess.samples_captured % 2 === 0;
+    const nextSamples: CalibrationSampleEntry[] = [...(sess.samples ?? [])];
+    const nextId =
+      nextSamples.reduce((m, s) => Math.max(m, s.id), 0) + 1;
+    nextSamples.push({
+      id: nextId,
+      cell_row: Math.floor(targetCell / 3),
+      cell_col: targetCell % 3,
+      scale_bucket: scaleBucket,
+      skewed: isSkewed,
+      reproj_error_px: -1,
+    });
+    sess.samples = nextSamples;
+    sess.skew_diversity_ok =
+      nextSamples.filter((s) => s.skewed).length >= 4 && sess.samples_captured >= 9;
     const allCellsCovered = sess.coverage_grid.every((c) => c >= 1);
     sess.ready_to_solve =
       allCellsCovered &&
@@ -1578,6 +1950,12 @@ export class ReplayVisionTransport implements VisionTransport {
     const h = cam.state.negotiated_mode.height;
     const resKey = `${w}x${h}`;
     const reproj = sess.ready_to_solve ? 0.24 : 0.62;
+    const heldOut = sess.ready_to_solve ? 0.29 : 0.74;
+    const maxCornerUnc = sess.ready_to_solve ? 0.45 : 1.35;
+    const fxUnc = sess.ready_to_solve ? 1.6 : 4.4;
+    const fyUnc = sess.ready_to_solve ? 1.58 : 4.35;
+    const cxUnc = sess.ready_to_solve ? 0.88 : 2.1;
+    const cyUnc = sess.ready_to_solve ? 0.84 : 1.95;
     const quality: CalibrationQuality =
       reproj < 0.35 ? 'Good' : reproj < 0.8 ? 'Fair' : 'Poor';
     cam.state.calibrations[resKey] = {
@@ -1589,6 +1967,12 @@ export class ReplayVisionTransport implements VisionTransport {
       cx: w * 0.5,
       cy: h * 0.5,
       reproj_error_px: reproj,
+      held_out_reproj_error_px: heldOut,
+      max_corner_uncertainty_px: maxCornerUnc,
+      fx_uncertainty_px: fxUnc,
+      fy_uncertainty_px: fyUnc,
+      cx_uncertainty_px: cxUnc,
+      cy_uncertainty_px: cyUnc,
       quality_label: quality,
       timestamp_iso: new Date().toISOString(),
     };
@@ -1598,9 +1982,23 @@ export class ReplayVisionTransport implements VisionTransport {
       cam.state.status = 'ok';
       cam.state.fault_message = '';
     }
+    if (sess.samples) {
+      sess.samples = sess.samples.map((s, idx) => ({
+        ...s,
+        reproj_error_px: Number((reproj * (0.82 + (idx % 4) * 0.12)).toFixed(3)),
+      }));
+      sess.per_view_errors_px = sess.samples.map((s) => s.reproj_error_px);
+    }
     sess.active = false;
     sess.last_reproj_error_px = reproj;
+    sess.held_out_reproj_error_px = heldOut;
+    sess.max_corner_uncertainty_px = maxCornerUnc;
+    sess.fx_uncertainty_px = fxUnc;
+    sess.fy_uncertainty_px = fyUnc;
+    sess.cx_uncertainty_px = cxUnc;
+    sess.cy_uncertainty_px = cyUnc;
     sess.last_quality_label = quality;
+    sess.applied_to_config = true;
     sess.guidance = `Calibration saved for ${resKey}: ${reproj.toFixed(2)} px RMS (${quality}).`;
     this.unsavedChanges = true;
     this.stepSimulation(performance.now(), true);
@@ -1611,6 +2009,226 @@ export class ReplayVisionTransport implements VisionTransport {
     const cam = this.findCam(stableKey);
     cam.state.calibration_session = idleCalibrationSession();
     return this.emitSnapshot();
+  }
+
+  async deleteCalibrationSample(
+    cameraKey: string,
+    sampleId: number,
+  ): Promise<DeleteCalibrationSampleResponse> {
+    this.assertUnlocked();
+    const cam = this.findCam(cameraKey);
+    const sess = cam.state.calibration_session;
+    const samples = sess.samples ?? [];
+    const idx = samples.findIndex((s) => s.id === sampleId);
+    if (idx < 0) {
+      throw new TransportError(404, `Calibration sample #${sampleId} not found.`, false);
+    }
+    const nextSamples = samples.filter((s) => s.id !== sampleId);
+    const grid = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+    const buckets = {near: 0, mid: 0, far: 0};
+    let skewedCount = 0;
+    for (const s of nextSamples) {
+      const cell = Math.max(0, Math.min(8, s.cell_row * 3 + s.cell_col));
+      grid[cell] += 1;
+      if (s.scale_bucket === 'near') buckets.near += 1;
+      else if (s.scale_bucket === 'mid') buckets.mid += 1;
+      else buckets.far += 1;
+      if (s.skewed) skewedCount += 1;
+    }
+    sess.samples = nextSamples;
+    sess.samples_captured = nextSamples.length;
+    sess.coverage_grid = grid;
+    sess.scale_buckets = buckets;
+    sess.skew_diversity_ok = skewedCount >= 4 && nextSamples.length >= 9;
+    sess.ready_to_solve =
+      grid.every((c) => c >= 1) &&
+      nextSamples.length >= sess.min_samples &&
+      buckets.near >= 2 &&
+      buckets.far >= 2 &&
+      sess.skew_diversity_ok;
+    sess.guidance = computeCalibrationGuidance(sess);
+    this.emitSnapshot();
+    return {
+      ok: true,
+      calibration: {
+        ...sess,
+        coverage_grid: [...sess.coverage_grid],
+        scale_buckets: {...sess.scale_buckets},
+        samples: nextSamples.map((s) => ({...s})),
+      },
+    };
+  }
+
+  async exportCalibrationJson(
+    cameraKey: string,
+    format: CalibrationIoFormat,
+    width?: number,
+    height?: number,
+  ): Promise<Record<string, unknown>> {
+    const cam = this.findCam(cameraKey);
+    const key =
+      width !== undefined && height !== undefined
+        ? `${Math.round(width)}x${Math.round(height)}`
+        : cam.state.active_calibration_key || Object.keys(cam.state.calibrations)[0] || '';
+    const rec = cam.state.calibrations[key];
+    if (!rec) {
+      throw new TransportError(
+        404,
+        `No calibration stored for ${cam.state.name} (${key || 'any resolution'}).`,
+        false,
+      );
+    }
+    const dist = [0, 0, 0, 0, 0];
+    const mat = [rec.fx, 0, rec.cx, 0, rec.fy, rec.cy, 0, 0, 1];
+    if (format === 'photonvision') {
+      return {
+        resolution: {width: rec.width, height: rec.height},
+        cameraIntrinsics: {rows: 3, cols: 3, type: 6, data: mat},
+        distCoeffs: {rows: 1, cols: dist.length, type: 6, data: dist},
+        calRMSE: rec.reproj_error_px,
+        lensModel:
+          rec.distortion_model === 'kannala_brandt'
+            ? 'LENSMODEL_OPENCV_FISHEYE'
+            : 'LENSMODEL_OPENCV',
+      };
+    }
+    return {
+      image_width: rec.width,
+      image_height: rec.height,
+      camera_matrix: {rows: 3, cols: 3, data: mat},
+      dist_coeffs: {rows: 1, cols: dist.length, data: dist},
+      distortion_model: rec.distortion_model,
+    };
+  }
+
+  async importCalibrationJson(
+    cameraKey: string,
+    format: CalibrationImportFormat,
+    data: unknown,
+  ): Promise<ImportCalibrationResponse> {
+    this.assertUnlocked();
+    const cam = this.findCam(cameraKey);
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      throw new TransportError(400, 'Calibration JSON must be an object.', false);
+    }
+    const j = data as Record<string, unknown>;
+    const detectedFormat: CalibrationIoFormat =
+      format === 'auto'
+        ? 'resolution' in j || 'cameraIntrinsics' in j
+          ? 'photonvision'
+          : 'opencv'
+        : format;
+
+    let width = 0;
+    let height = 0;
+    let matData: number[] = [];
+    let distortionModel = 'brown_conrady';
+    let reproj: number | null = null;
+
+    if (detectedFormat === 'photonvision') {
+      const res = j.resolution as Record<string, unknown> | undefined;
+      const intrinsics = j.cameraIntrinsics as Record<string, unknown> | undefined;
+      if (!res || !intrinsics || !Array.isArray(intrinsics.data)) {
+        throw new TransportError(
+          400,
+          'PhotonVision calibration missing resolution or cameraIntrinsics.',
+          false,
+        );
+      }
+      width = Number(res.width);
+      height = Number(res.height);
+      matData = intrinsics.data.map(Number);
+      if ('calRMSE' in j && j.calRMSE !== undefined && j.calRMSE !== null) {
+        reproj = Number(j.calRMSE);
+      }
+      const lm = String(j.lensModel ?? '').toLowerCase();
+      if (lm.includes('fisheye') || lm.includes('kannala')) {
+        distortionModel = 'kannala_brandt';
+      } else if (lm === 'pinhole' || lm === 'none') {
+        distortionModel = 'pinhole';
+      }
+    } else {
+      const mat = j.camera_matrix as Record<string, unknown> | undefined;
+      if (!mat || !Array.isArray(mat.data)) {
+        throw new TransportError(
+          400,
+          'OpenCV calibration missing camera_matrix.data.',
+          false,
+        );
+      }
+      width = Number(j.image_width);
+      height = Number(j.image_height);
+      matData = mat.data.map(Number);
+      if (
+        'reproj_error_px' in j &&
+        j.reproj_error_px !== undefined &&
+        j.reproj_error_px !== null
+      ) {
+        reproj = Number(j.reproj_error_px);
+      }
+      if (typeof j.distortion_model === 'string') {
+        distortionModel = j.distortion_model;
+      }
+    }
+
+    if (
+      !Number.isInteger(width) ||
+      !Number.isInteger(height) ||
+      width <= 0 ||
+      height <= 0 ||
+      matData.length !== 9 ||
+      matData.some((n) => !Number.isFinite(n))
+    ) {
+      throw new TransportError(
+        400,
+        'Calibration JSON has invalid dimensions or 3x3 intrinsics matrix.',
+        false,
+      );
+    }
+
+    const hasReproj = reproj !== null && Number.isFinite(reproj) && reproj >= 0;
+    const safeReproj = hasReproj ? (reproj as number) : -1;
+    const quality: CalibrationQuality = !hasReproj
+      ? 'Unknown'
+      : safeReproj < 0.35
+        ? 'Good'
+        : safeReproj < 0.8
+          ? 'Fair'
+          : 'Poor';
+    const resKey = `${width}x${height}`;
+    const record: CameraCalibrationEntry = {
+      width,
+      height,
+      distortion_model: distortionModel,
+      fx: matData[0],
+      fy: matData[4],
+      cx: matData[2],
+      cy: matData[5],
+      reproj_error_px: safeReproj,
+      held_out_reproj_error_px: -1,
+      max_corner_uncertainty_px: 0,
+      fx_uncertainty_px: 0,
+      fy_uncertainty_px: 0,
+      cx_uncertainty_px: 0,
+      cy_uncertainty_px: 0,
+      quality_label: quality,
+      timestamp_iso: new Date().toISOString(),
+      imported: true,
+    };
+    cam.state.calibrations[resKey] = record;
+    const activeKey = `${cam.state.negotiated_mode.width}x${cam.state.negotiated_mode.height}`;
+    if (resKey === activeKey) {
+      cam.state.calibrated_for_resolution = true;
+      cam.state.active_calibration_key = resKey;
+      if (cam.state.os_fault === 'none' && cam.state.enabled) {
+        cam.state.status = 'ok';
+        cam.state.fault_message = '';
+      }
+    }
+    this.unsavedChanges = true;
+    this.stepSimulation(performance.now(), true);
+    this.emitSnapshot();
+    return {ok: true, resolution: resKey, calibration_record: record};
   }
 
   async saveConfig(): Promise<AppSnapshot> {
@@ -1644,7 +2262,7 @@ export class ReplayVisionTransport implements VisionTransport {
             controls: c.state.requested_controls,
             detector: c.state.detector,
             stream: c.state.stream,
-            extrinsics: c.state.extrinsics,
+            extrinsics: c.state.extrinsics ? {...c.state.extrinsics} : null,
             calibrations: c.state.calibrations,
           },
         ]),
@@ -1695,11 +2313,33 @@ export class ReplayVisionTransport implements VisionTransport {
             ...(imported.stream as Partial<CameraState['stream']>),
           };
         }
-        if (imported.extrinsics && typeof imported.extrinsics === 'object') {
-          cam.state.extrinsics = {
-            ...cam.state.extrinsics,
-            ...(imported.extrinsics as Partial<CameraExtrinsics>),
+        if (imported.extrinsics === null) {
+          cam.state.extrinsics = null;
+          cam.state.extrinsics_valid = false;
+        } else if (imported.extrinsics && typeof imported.extrinsics === 'object') {
+          const imp = imported.extrinsics as Partial<CameraExtrinsics>;
+          const base: CameraExtrinsics = cam.state.extrinsics ?? {
+            x_m: 0,
+            y_m: 0,
+            z_m: 0,
+            roll_rad: 0,
+            pitch_rad: 0,
+            yaw_rad: 0,
+            roll_deg: 0,
+            pitch_deg: 0,
+            yaw_deg: 0,
           };
+          const e = {...base, ...imp};
+          if (imp.roll_deg !== undefined && imp.roll_rad === undefined) e.roll_rad = imp.roll_deg * DEG2RAD;
+          else if (imp.roll_rad !== undefined && imp.roll_deg === undefined) e.roll_deg = imp.roll_rad * RAD2DEG;
+          if (imp.pitch_deg !== undefined && imp.pitch_rad === undefined) e.pitch_rad = imp.pitch_deg * DEG2RAD;
+          else if (imp.pitch_rad !== undefined && imp.pitch_deg === undefined) e.pitch_deg = imp.pitch_rad * RAD2DEG;
+          if (imp.yaw_deg !== undefined && imp.yaw_rad === undefined) e.yaw_rad = imp.yaw_deg * DEG2RAD;
+          else if (imp.yaw_rad !== undefined && imp.yaw_deg === undefined) e.yaw_deg = imp.yaw_rad * RAD2DEG;
+          cam.state.extrinsics = e;
+          cam.state.extrinsics_valid = true;
+          cam.state.raw_invalid_extrinsics = null;
+          cam.state.extrinsics_error = undefined;
         }
         if (imported.calibrations && typeof imported.calibrations === 'object') {
           cam.state.calibrations = {
@@ -1713,7 +2353,10 @@ export class ReplayVisionTransport implements VisionTransport {
     return this.emitSnapshot();
   }
 
-  async setMatchLock(locked: boolean): Promise<AppSnapshot> {
+  async setMatchLock(
+    locked: boolean,
+    _opts?: {unlockToken?: string; confirm?: boolean},
+  ): Promise<AppSnapshot> {
     this.matchLock = locked;
     return this.emitSnapshot();
   }
@@ -1827,6 +2470,10 @@ export class ReplayVisionTransport implements VisionTransport {
       s.capabilities = {
         manual_exposure_supported: true,
         manual_gain_supported: true,
+        min_exposure_ms: 0.1,
+        max_exposure_ms: 100,
+        min_gain: 0,
+        max_gain: 100,
         notice: '',
       };
       s.requested_controls = {
@@ -1901,6 +2548,10 @@ export class ReplayVisionTransport implements VisionTransport {
         target.state.capabilities = {
           manual_exposure_supported: false,
           manual_gain_supported: true,
+          min_exposure_ms: 0.1,
+          max_exposure_ms: 100,
+          min_gain: 0,
+          max_gain: 100,
           notice:
             'macOS AVFoundation UVC driver does not expose manual exposure duration for this webcam.',
         };
