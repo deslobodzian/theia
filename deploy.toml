@@ -8,7 +8,7 @@
 # your static FRC network values below.
 
 # [robot]
-# team = 5687                          # sets initial NT4 target 10.TE.AM.2 (SystemCore / RoboRIO)
+# team = 5687                          # REQUIRED for robot NT4 connection (10.TE.AM.2); else defaults to localhost
 
 [vision_host]
 # address = "10.56.87.11"              # static FRC IPv4 (used by --network) or SSH host
@@ -22,6 +22,6 @@ port = 5805                            # Vision web dashboard & REST/WS port (FM
 # nt_host = "10.56.87.2"               # optional explicit NT4 IPv4 override (else --nt-team)
 nt_port = 5810                         # NetworkTables 4.1 TCP port (FMS allowed)
 layout = "2026-rebuilt-welded.json"    # bundled layout file under core/data/
-# sign_identity = "Developer ID Application: ..."  # optional stable macOS codesign cert for TCC
+sign_identity = "auto"                 # "auto" creates/uses local "FRC Vision Local Signer" cert for TCC persistence; "-" for ad-hoc; or Developer ID
 build_host = true                      # install Homebrew + Bazelisk for remote-build from Linux/WSL2
 disk_cache_max_gb = 20                 # Bazel disk cache GC cap on 256 GB Mac mini

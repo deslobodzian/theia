@@ -32,6 +32,15 @@ class CliStdlibAstGateTest(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom) and node.module:
                 self.assertIn(node.module.split(".", 1)[0], STDLIB_MODULES)
             self.assertNotEqual(type(node).__name__, "Match")
+            self.assertNotEqual(type(node).__name__, "TryStar")
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                anns = [a.annotation for a in (node.args.posonlyargs + node.args.args + node.args.kwonlyargs) if a.annotation]
+                if node.returns:
+                    anns.append(node.returns)
+                for ann in anns:
+                    for sub in ast.walk(ann):
+                        if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.BitOr):
+                            self.fail("Python 3.10+ X | Y union type annotation forbidden")
 
 
 class TomlAndConfigTest(unittest.TestCase):
@@ -300,6 +309,256 @@ class CliFlowTest(unittest.TestCase):
             cli.check_local_binary_arch(x86_bin, "Darwin", "x86_64")
             with self.assertRaises(RuntimeError):
                 cli.check_local_binary_arch(x86_bin, "Darwin", "arm64")
+
+    def test_subnet_guard_fails_closed_when_local_networks_empty_and_allows_escape_hatch(self):
+        import ipaddress
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("VISION_SKIP_SUBNET_CHECK", None)
+            with mock.patch.object(cli, "_local_ipv4_networks", return_value=[]):
+                with self.assertRaises(ValueError) as ctx:
+                    cli._check_local_subnet_reachable("10.56.87.11", "255.255.255.0")
+                self.assertIn("VISION_SKIP_SUBNET_CHECK=1", str(ctx.exception))
+
+            with mock.patch.object(
+                cli,
+                "_local_ipv4_networks",
+                return_value=[ipaddress.IPv4Network("127.0.0.0/8")],
+            ):
+                with self.assertRaises(ValueError):
+                    cli._check_local_subnet_reachable("10.56.87.11", "255.255.255.0")
+
+        with mock.patch.dict(os.environ, {"VISION_SKIP_SUBNET_CHECK": "1"}), \
+             mock.patch.object(cli, "_local_ipv4_networks", return_value=[]):
+            cli._check_local_subnet_reachable("10.56.87.11", "255.255.255.0")
+
+    def test_deploy_nofetch_and_auto_rollback_on_verify_failure(self):
+        with tempfile.TemporaryDirectory() as td:
+            os.makedirs(os.path.join(td, "web", "dist"))
+            os.makedirs(os.path.join(td, "third_party", "gpu-apriltags"))
+            with open(os.path.join(td, "third_party", "gpu-apriltags", "MODULE.bazel"), "w", encoding="utf-8") as f:
+                f.write('module(name = "gpu_apriltags")\n')
+            with open(os.path.join(td, "web", "dist", "index.html"), "w", encoding="utf-8") as f:
+                f.write("<html>ok</html>")
+            with open(os.path.join(td, "deploy.toml"), "w", encoding="utf-8") as f:
+                f.write('[robot]\nteam = 5687\n[vision_host]\nssh_user = "outlies"\n')
+
+            calls = []
+
+            class FakeSession:
+                def __init__(self, target, dry_run=False, host_key_alias=""):
+                    self.target = target
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return None
+
+                def run_const(self, argv, **_kw):
+                    return mock.MagicMock(returncode=0, stdout="", stderr="")
+
+                def rsync_cmd(self, extra_args, **_kw):
+                    pass
+
+                def stage0_probe(self):
+                    return {"os": "Darwin", "arch": "arm64", "clt_ok": True, "filevault": "FileVault is Off.", "ssh_connection": ""}
+
+                def call_agent(self, verb, payload, use_sudo=False, **_kw):
+                    calls.append((verb, use_sudo, payload))
+                    if verb == "probe":
+                        return {"ok": True, "gate": {"classification": "CONFIRMED_SAFE", "code": "UNLOCKED_SAVED", "detail": "ok"}}
+                    if verb == "remote-build":
+                        return {
+                            "ok": True,
+                            "bundle_id": "b2",
+                            "previous": "bundles/b1",
+                            "manifest": {"bundle_id": "b2", "binary_sha256": "deadbeef"},
+                            "installed": True,
+                        }
+                    if verb == "gate-and-restart":
+                        return {"ok": True, "pre_pid": 100}
+                    if verb == "verify-service":
+                        return {
+                            "ok": False,
+                            "error": "camera 'cam0' fault (status=fault, os_fault=permission_denied)",
+                            "rolled_back": False,
+                        }
+                    if verb == "rollback":
+                        return {"ok": True, "current": "bundles/b1", "manifest": {"bundle_id": "b1"}}
+                    return {"ok": True}
+
+            with mock.patch.object(cli, "SshSession", FakeSession), \
+                 mock.patch.object(cli, "check_git_clean", return_value=("abcdef123456", False, "")), \
+                 mock.patch.object(cli.platform, "system", return_value="Linux"), \
+                 mock.patch.object(cli.platform, "machine", return_value="x86_64"):
+                rc = cli.main(["--repo", td, "deploy", "outlies@10.0.0.253", "--skip-web", "--nofetch"])
+            self.assertEqual(rc, 1)
+            verbs = [c[0] for c in calls]
+            self.assertEqual(verbs, ["probe", "remote-build", "gate-and-restart", "verify-service", "rollback", "gate-and-restart"])
+            rb_payload = dict(calls[1][2])
+            self.assertTrue(rb_payload["nofetch"])
+            verify_payload = dict(calls[3][2])
+            self.assertEqual(verify_payload["expected_binary_sha256"], "deadbeef")
+            self.assertTrue(verify_payload["auto_rollback"])
+
+    def test_setup_signing_dry_run_and_non_sudo_agent_call(self):
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "deploy.toml"), "w", encoding="utf-8") as f:
+                f.write('[vision_host]\naddress = "10.0.0.253"\n')
+            rc = cli.main(["--repo", td, "setup-signing", "--dry-run"])
+            self.assertEqual(rc, 0)
+
+            calls = []
+
+            class FakeSession:
+                def __init__(self, target, dry_run=False, host_key_alias=""):
+                    self.target = target
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return None
+
+                def stage0_probe(self):
+                    return {"os": "Darwin", "arch": "arm64", "user": "outliers", "clt_ok": True}
+
+                def call_agent(self, verb, payload, use_sudo=False, **_kw):
+                    calls.append((verb, use_sudo, payload))
+                    return {"ok": True, "sign_identity": "FRC Vision Local Signer", "keychain": "/Users/outliers/Library/Keychains/frc-vision-signing.keychain-db"}
+
+            with mock.patch.object(cli, "SshSession", FakeSession):
+                rc2 = cli.main(["--repo", td, "setup-signing", "outliers@10.0.0.253"])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(calls, [("ensure-signing", False, {"user": "outliers", "sign_identity": "auto"})])
+
+    def test_linux_auto_rollback_restarts_service_with_sudo(self):
+        with tempfile.TemporaryDirectory() as td:
+            os.makedirs(os.path.join(td, "web", "dist"))
+            os.makedirs(os.path.join(td, "third_party", "gpu-apriltags"))
+            with open(os.path.join(td, "third_party", "gpu-apriltags", "MODULE.bazel"), "w", encoding="utf-8") as f:
+                f.write('module(name = "gpu_apriltags")\n')
+            with open(os.path.join(td, "web", "dist", "index.html"), "w", encoding="utf-8") as f:
+                f.write("<html>ok</html>")
+            with open(os.path.join(td, "deploy.toml"), "w", encoding="utf-8") as f:
+                f.write('[robot]\nteam = 5687\n[vision_host]\nssh_user = "outlies"\n')
+
+            calls = []
+
+            class FakeSession:
+                def __init__(self, target, dry_run=False, host_key_alias=""):
+                    self.target = target
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return None
+
+                def run_const(self, argv, **_kw):
+                    return mock.MagicMock(returncode=0, stdout="", stderr="")
+
+                def rsync_cmd(self, extra_args, **_kw):
+                    pass
+
+                def stage0_probe(self):
+                    return {"os": "Linux", "arch": "x86_64", "clt_ok": True, "filevault": "", "ssh_connection": ""}
+
+                def call_agent(self, verb, payload, use_sudo=False, **_kw):
+                    calls.append((verb, use_sudo, payload))
+                    if verb == "probe":
+                        return {"ok": True, "gate": {"classification": "CONFIRMED_SAFE", "code": "UNLOCKED_SAVED", "detail": "ok"}}
+                    if verb == "remote-build":
+                        return {
+                            "ok": True,
+                            "bundle_id": "b2",
+                            "previous": "bundles/b1",
+                            "manifest": {"bundle_id": "b2", "binary_sha256": "deadbeef"},
+                            "installed": True,
+                        }
+                    if verb == "gate-and-restart":
+                        return {"ok": True, "pre_pid": 100}
+                    if verb == "verify-service":
+                        return {
+                            "ok": False,
+                            "error": "camera 'cam0' fault (status=fault, os_fault=open_failed)",
+                            "rolled_back": True,
+                            "rollback": {"ok": True, "current": "bundles/b1"},
+                        }
+                    return {"ok": True}
+
+            with mock.patch.object(cli, "SshSession", FakeSession), \
+                 mock.patch.object(cli, "check_git_clean", return_value=("abcdef123456", False, "")), \
+                 mock.patch.object(cli.platform, "system", return_value="Darwin"), \
+                 mock.patch.object(cli.platform, "machine", return_value="arm64"):
+                rc = cli.main(["--repo", td, "deploy", "outlies@10.0.0.253", "--skip-web"])
+            self.assertEqual(rc, 1)
+            self.assertEqual([(c[0], c[1]) for c in calls], [
+                ("probe", False),
+                ("remote-build", False),
+                ("gate-and-restart", True),
+                ("verify-service", False),
+                ("gate-and-restart", True),
+            ])
+
+    def test_validators_reject_trailing_newline(self):
+        for fn, valid in (
+            (cli.validate_user, "outlies\n"),
+            (cli.validate_host, "outlies@10.0.0.253\n"),
+            (cli.validate_prefix, "/opt/frc-vision\n"),
+            (cli.validate_layout_name, "2026-rebuilt-welded.json\n"),
+            (cli.validate_sign_identity, "FRC Vision Local Signer\n"),
+        ):
+            with self.assertRaises(ValueError):
+                fn(valid)
+        self.assertIsNone(cli.IFACE_RE.match("Ethernet\n"))
+        self.assertIsNone(cli.HOSTNAME_RE.match("vision-mini\n"))
+        self.assertIsNone(cli.SAFE_PATH_RE.match("/opt/frc-vision\n"))
+
+    def test_deploy_passes_expected_nt_address_and_allow_no_nt_flag(self):
+        with tempfile.TemporaryDirectory() as td:
+            os.makedirs(os.path.join(td, "web", "dist"))
+            os.makedirs(os.path.join(td, "third_party", "gpu-apriltags"))
+            with open(os.path.join(td, "third_party", "gpu-apriltags", "MODULE.bazel"), "w", encoding="utf-8") as f:
+                f.write('module(name = "gpu_apriltags")\n')
+            with open(os.path.join(td, "web", "dist", "index.html"), "w", encoding="utf-8") as f:
+                f.write("<html>ok</html>")
+            with open(os.path.join(td, "deploy.toml"), "w", encoding="utf-8") as f:
+                f.write('[robot]\nteam = 5687\n[vision_host]\nssh_user = "outlies"\n')
+
+            verify_payloads = []
+
+            class FakeSession:
+                def __init__(self, target, **_kw):
+                    self.target = target
+                def __enter__(self): return self
+                def __exit__(self, *a): return None
+                def run_const(self, argv, **_kw):
+                    return mock.MagicMock(returncode=0, stdout="", stderr="")
+                def rsync_cmd(self, extra_args, **_kw):
+                    pass
+                def stage0_probe(self):
+                    return {"os": "Darwin", "arch": "arm64", "clt_ok": True, "filevault": "FileVault is Off.", "ssh_connection": ""}
+                def call_agent(self, verb, payload, **_kw):
+                    if verb == "probe":
+                        return {"ok": True, "gate": {"classification": "CONFIRMED_SAFE", "code": "UNLOCKED_SAVED", "detail": "ok"}}
+                    if verb == "remote-build":
+                        return {"ok": True, "bundle_id": "b1", "manifest": {"bundle_id": "b1", "binary_sha256": "abc"}, "installed": True}
+                    if verb == "gate-and-restart":
+                        return {"ok": True, "pre_pid": 10}
+                    if verb == "verify-service":
+                        verify_payloads.append(dict(payload))
+                        return {"ok": True, "runtime": {"running": True, "pid": 20}, "manifest": {"bundle_id": "b1"}, "live_state": {}}
+                    return {"ok": True}
+
+            with mock.patch.object(cli, "SshSession", FakeSession), \
+                 mock.patch.object(cli, "check_git_clean", return_value=("abcdef123456", False, "")), \
+                 mock.patch.object(cli.platform, "system", return_value="Linux"), \
+                 mock.patch.object(cli.platform, "machine", return_value="x86_64"):
+                rc = cli.main(["--repo", td, "deploy", "outlies@10.0.0.253", "--skip-web", "--allow-no-nt"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(verify_payloads[0]["expected_nt_address"], "10.56.87.2:5810")
+            self.assertTrue(verify_payloads[0]["allow_no_nt"])
 
 
 if __name__ == "__main__":

@@ -26,6 +26,7 @@ import pwd
 import re
 import secrets
 import shutil
+import signal
 import stat
 import struct
 import subprocess
@@ -41,16 +42,28 @@ LABEL_MACOS = "com.frc.vision"
 BUNDLE_IDENTIFIER = "com.frc.vision.server"
 SYSTEMD_UNIT = "frc-vision.service"
 
-SAFE_PATH_RE = re.compile(r"^[A-Za-z0-9._/+:-]+$")
-USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
-HOSTNAME_RE = re.compile(r"^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$")
-IFACE_RE = re.compile(r"^[A-Za-z0-9 ._/-]{1,64}$")
-TX_ID_RE = re.compile(r"^[a-f0-9]{8,64}$")
-LAYOUT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.json$")
-SIGN_ID_RE = re.compile(r"^[A-Za-z0-9 .,:_()/@+-]{1,128}$")
-BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,96}$")
+SAFE_PATH_RE = re.compile(r"^[A-Za-z0-9._/+:-]+\Z")
+USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}\Z")
+HOSTNAME_RE = re.compile(r"^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\Z")
+IFACE_RE = re.compile(r"^[A-Za-z0-9 ._/-]{1,64}\Z")
+TX_ID_RE = re.compile(r"^[a-f0-9]{8,64}\Z")
+LAYOUT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.json\Z")
+SIGN_ID_RE = re.compile(r"^[A-Za-z0-9 .,:_()/@+-]{1,128}\Z")
+BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,96}\Z")
 
-NET_TX_DIR = os.environ.get("VISION_NET_TX_DIR", "/var/tmp")
+NET_TX_DIR = os.environ.get("VISION_NET_TX_DIR", "/var/db/frc-vision")
+NET_RECOVER_LABEL = "com.frc.vision.net-recover"
+NET_RECOVER_PLIST = os.environ.get(
+    "VISION_NET_RECOVER_PLIST",
+    "/Library/LaunchDaemons/com.frc.vision.net-recover.plist",
+)
+NET_RECOVER_AGENT = os.environ.get(
+    "VISION_NET_RECOVER_AGENT",
+    "/Library/Application Support/FRCVision/vision_agent.py",
+)
+
+DEFAULT_SIGN_IDENTITY_NAME = "FRC Vision Local Signer"
+SIGNING_KEYCHAIN_NAME = "frc-vision-signing.keychain-db"
 
 # Competition-hardened pmset targets matching talOS so a Mac mini running
 # vision-only today passes talOS boot-check cleanly if robot code moves here later.
@@ -68,14 +81,14 @@ PMSET_REQUIRED = [
 
 SU_PREFS = "/Library/Preferences/com.apple.SoftwareUpdate"
 SU_REQUIRED_OFF = [
+    "AutomaticDownload",
     "AutomaticallyInstallMacOSUpdates",
     "CriticalUpdateInstall",
-    "ConfigDataInstall",
     "SplatEnabled",
 ]
 SU_RECOMMENDED_OFF = [
     "AutomaticCheckEnabled",
-    "AutomaticDownload",
+    "ConfigDataInstall",
 ]
 
 
@@ -109,30 +122,58 @@ def run_cmd(
     env: Optional[Dict[str, str]] = None,
     cwd: Optional[str] = None,
     capture: bool = True,
+    stdin_text: Optional[str] = None,
 ) -> subprocess.CompletedProcess:
     merged_env = _with_brew_path(env)
+    # Interactive TTY commands (capture=False, timeout=None, e.g. sudo -v) need the
+    # controlling terminal; all timed/captured commands run in their own session
+    # so timeout cleanup can kill the entire process group without orphans.
+    use_new_session = capture or (timeout is not None) or (stdin_text is not None)
+    proc: Optional[subprocess.Popen] = None
     try:
-        if capture:
-            return subprocess.run(
-                argv,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=timeout,
-                env=merged_env,
-                cwd=cwd,
-                check=False,
-            )
-        return subprocess.run(
+        proc = subprocess.Popen(
             argv,
-            timeout=timeout,
+            stdin=subprocess.PIPE if stdin_text is not None else None,
+            stdout=subprocess.PIPE if capture else None,
+            stderr=subprocess.PIPE if capture else None,
+            text=True,
             env=merged_env,
             cwd=cwd,
-            check=False,
+            start_new_session=use_new_session,
+        )
+        out, err = proc.communicate(input=stdin_text, timeout=timeout)
+        return subprocess.CompletedProcess(
+            argv,
+            proc.returncode,
+            out if out is not None else "",
+            err if err is not None else "",
         )
     except FileNotFoundError:
         return subprocess.CompletedProcess(argv, 127, "", f"{argv[0]}: not found")
     except subprocess.TimeoutExpired as exc:
+        if proc is not None:
+            if use_new_session:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except OSError:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+            else:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.communicate(timeout=5.0)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    proc.wait(timeout=1.0)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
         return subprocess.CompletedProcess(argv, 124, "", f"timeout after {timeout}s: {exc}")
 
 
@@ -276,6 +317,63 @@ def run_as_user(user: str, argv: List[str], timeout: float = 60.0) -> subprocess
     if current_user_name() == user:
         return run_cmd(argv, timeout=timeout)
     return run_cmd(["sudo", "-H", "-u", user, "--"] + argv, timeout=timeout)
+
+
+def _resolve_ack_user_home_and_uid(user: str) -> Tuple[str, Optional[int]]:
+    """Validate user via USER_RE + pwd.getpwnam (respecting test env overrides)."""
+    user = validate_user(user)
+    home_override = os.environ.get("VISION_HOME_OVERRIDE")
+    uid_override = os.environ.get("VISION_UID_OVERRIDE")
+    try:
+        pw = pwd.getpwnam(user)
+        home = home_override or pw.pw_dir
+        uid = int(uid_override) if (uid_override and uid_override.isdigit()) else pw.pw_uid
+        return home, uid
+    except KeyError as exc:
+        if home_override:
+            uid = int(uid_override) if (uid_override and uid_override.isdigit()) else None
+            return home_override, uid
+        raise ValueError(f"unknown user {user!r} in passwd database") from exc
+
+
+def _makedirs_owned_under_home(
+    target_dir: str,
+    home: str,
+    user: str,
+    leaf_mode: int = 0o700,
+    ancestor_mode: int = 0o755,
+) -> None:
+    """Create target_dir and chown every newly created ancestor under home when running as root."""
+    home_abs = os.path.abspath(home)
+    target_abs = os.path.abspath(target_dir)
+    created: List[str] = []
+    if target_abs == home_abs or target_abs.startswith(home_abs + os.sep):
+        if not os.path.lexists(home_abs):
+            os.makedirs(home_abs, mode=0o755, exist_ok=True)
+        rel = os.path.relpath(target_abs, home_abs)
+        cur = home_abs
+        parts = [] if rel == "." else rel.split(os.sep)
+        for idx, part in enumerate(parts):
+            cur = os.path.join(cur, part)
+            if not os.path.lexists(cur):
+                created.append(cur)
+                os.mkdir(cur, leaf_mode if idx == len(parts) - 1 else ancestor_mode)
+            else:
+                st = os.lstat(cur)
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                    raise RuntimeError(f"refusing non-directory path component {cur}")
+        os.chmod(target_abs, leaf_mode)
+    else:
+        if not os.path.lexists(target_abs):
+            created.append(target_abs)
+        os.makedirs(target_abs, mode=leaf_mode, exist_ok=True)
+        os.chmod(target_abs, leaf_mode)
+
+    if current_user_name() == "root" and user and user != "root" and created:
+        grp_name = user_primary_group(user)
+        p = run_cmd(["chown", f"{user}:{grp_name}"] + created)
+        if p.returncode != 0:
+            raise RuntimeError(f"chown {user}:{grp_name} failed on {created}: {(p.stderr or p.stdout).strip()}")
 
 
 def _resolve_home_rel(rel: str, label: str) -> str:
@@ -803,19 +901,32 @@ def _mac_probe_apfs_bg(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, An
     notes: List[str] = []
     fix_parts: List[str] = []
     md = run_cmd(["mdutil", "-s", "/"])
-    if "Indexing enabled" in (md.stdout + md.stderr):
+    md_out = md.stdout + md.stderr
+    if md.returncode != 0:
+        notes.append(f"mdutil status unreadable: {md_out.strip() or f'exit {md.returncode}'}")
+    elif "Indexing enabled" in md_out:
         notes.append("Spotlight indexing enabled")
         fix_parts.append("run: ./vision provision")
     tm_auto = run_cmd(["defaults", "read", "/Library/Preferences/com.apple.TimeMachine", "AutoBackup"])
-    if tm_auto.returncode == 0 and tm_auto.stdout.strip() != "0":
-        notes.append(f"Time Machine AutoBackup={tm_auto.stdout.strip()}")
-        if "run: ./vision provision" not in fix_parts:
-            fix_parts.append("run: ./vision provision")
+    if tm_auto.returncode == 0:
+        if tm_auto.stdout.strip() != "0":
+            notes.append(f"Time Machine AutoBackup={tm_auto.stdout.strip()}")
+            if "run: ./vision provision" not in fix_parts:
+                fix_parts.append("run: ./vision provision")
+    else:
+        tm_err = (tm_auto.stderr + tm_auto.stdout).strip()
+        if "does not exist" not in tm_err.lower():
+            notes.append(f"Time Machine AutoBackup unreadable: {tm_err or f'exit {tm_auto.returncode}'}")
+            if "run: ./vision provision" not in fix_parts:
+                fix_parts.append("run: ./vision provision")
     tm_snaps = run_cmd(["tmutil", "listlocalsnapshots", "/"])
-    snaps = [ln.strip() for ln in tm_snaps.stdout.splitlines() if ln.strip().startswith("com.apple.")]
-    if snaps:
-        notes.append(f"{len(snaps)} APFS local snapshot(s)")
-        fix_parts.append("sudo tmutil deletelocalsnapshots /")
+    if tm_snaps.returncode != 0:
+        notes.append(f"tmutil listlocalsnapshots error: {(tm_snaps.stderr or tm_snaps.stdout).strip() or f'exit {tm_snaps.returncode}'}")
+    else:
+        snaps = [ln.strip() for ln in tm_snaps.stdout.splitlines() if ln.strip().startswith("com.apple.")]
+        if snaps:
+            notes.append(f"{len(snaps)} APFS local snapshot(s)")
+            fix_parts.append("sudo tmutil deletelocalsnapshots /")
     if notes:
         return _item_res("macos.apfs_background", "warn", "; ".join(notes),
                          "Spotlight off, Time Machine off, 0 snapshots",
@@ -1026,6 +1137,406 @@ def _mac_probe_cameras(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, An
     return _item_res("macos.cameras", "info", f"{len(cams)} camera(s): {', '.join(cams)}")
 
 
+def _mac_firewall_target_paths(prefix: str) -> List[str]:
+    cands = [
+        os.path.join(prefix, "FRCVisionServer.app", "Contents", "MacOS", "vision_server"),
+        os.path.join(prefix, "FRCVisionServer.app"),
+        os.path.join(prefix, "current", "FRCVisionServer.app", "Contents", "MacOS", "vision_server"),
+        os.path.join(prefix, "current", "vision_server"),
+    ]
+    out: List[str] = []
+    seen = set()
+    for p in cands:
+        if os.path.exists(p):
+            rp = os.path.realpath(p)
+            for cand in (p, rp):
+                if cand not in seen:
+                    seen.add(cand)
+                    out.append(cand)
+    return out
+
+
+def _mac_probe_firewall(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
+    fw_bin = os.environ.get("VISION_SOCKETFILTERFW", "/usr/libexec/ApplicationFirewall/socketfilterfw")
+    if not os.path.isfile(fw_bin):
+        return _item_res("macos.firewall", "info", "socketfilterfw absent")
+    p = run_cmd([fw_bin, "--getglobalstate"])
+    out = (p.stdout + p.stderr).strip()
+    if "State = 0" in out or "disabled" in out.lower():
+        return _item_res("macos.firewall", "ok", "disabled (trusted robot VLAN)")
+    port = validate_port(req.get("port") or 5805, "port")
+    prefix = ctx.get("prefix") or "/opt/frc-vision"
+    la = run_cmd([fw_bin, "--listapps"])
+    la_out = la.stdout + la.stderr
+    targets = _mac_firewall_target_paths(prefix)
+    matched_app = False
+    for line in la_out.splitlines():
+        low = line.lower()
+        is_our_app = (
+            "frcvisionserver.app" in low
+            or "vision_server" in low
+            or any(t.lower() in low for t in targets)
+        )
+        if is_our_app:
+            matched_app = True
+            if "allow incoming connections" in low:
+                return _item_res("macos.firewall", "ok", "enabled (FRCVisionServer allowed)")
+        elif matched_app and (line.startswith(" ") or line.startswith("\t")):
+            if "allow incoming connections" in low:
+                return _item_res("macos.firewall", "ok", "enabled (FRCVisionServer allowed)")
+        else:
+            matched_app = False
+    return _item_res(
+        "macos.firewall",
+        "warn",
+        out or "enabled",
+        f"disabled or FRCVisionServer allowed on TCP {port}",
+        "macOS Application Firewall may block or prompt for incoming dashboard connections",
+        fix="run: ./vision provision (after deploying bundle) or System Settings > Network > Firewall",
+    )
+
+
+def _mac_apply_firewall(req: Dict[str, Any], ctx: Dict[str, Any]) -> Optional[str]:
+    fw_bin = os.environ.get("VISION_SOCKETFILTERFW", "/usr/libexec/ApplicationFirewall/socketfilterfw")
+    if not os.path.isfile(fw_bin):
+        return None
+    p = run_cmd([fw_bin, "--getglobalstate"])
+    out = (p.stdout + p.stderr).strip()
+    if "State = 0" in out or "disabled" in out.lower():
+        return None
+    prefix = ctx.get("prefix") or "/opt/frc-vision"
+    targets = _mac_firewall_target_paths(prefix)
+    for tgt in targets:
+        p_add = run_cmd([fw_bin, "--add", tgt])
+        if p_add.returncode != 0:
+            return f"socketfilterfw --add {tgt} failed: {(p_add.stderr or p_add.stdout).strip()}"
+        p_unb = run_cmd([fw_bin, "--unblockapp", tgt])
+        if p_unb.returncode != 0:
+            return f"socketfilterfw --unblockapp {tgt} failed: {(p_unb.stderr or p_unb.stdout).strip()}"
+    return None
+
+
+HEX_PW_RE = re.compile(r"^[0-9a-f]+\Z")
+
+
+def _validate_hex_pw(pw: str, label: str = "keychain passphrase") -> str:
+    if not isinstance(pw, str) or not HEX_PW_RE.match(pw):
+        raise ValueError(f"invalid {label}: must be lowercase hex")
+    return pw
+
+
+def _security_quote(arg: str) -> str:
+    if any(ch in arg for ch in ('"', "\\", "\n", "\r", "\0")):
+        raise ValueError(f"unsafe character in security -i argument {arg!r}")
+    return f'"{arg}"'
+
+
+def _run_security_interactive(cmd_line: str, timeout: float = 30.0) -> subprocess.CompletedProcess:
+    return run_cmd(["security", "-i"], timeout=timeout, stdin_text=cmd_line + "\n")
+
+
+def _signing_keychain_paths(user: str) -> Tuple[str, str]:
+    kc_override = os.environ.get("VISION_SIGNING_KEYCHAIN")
+    pw_override = os.environ.get("VISION_SIGNING_PASS_FILE")
+    home = user_home_dir(user)
+    kc_path = kc_override or os.path.join(home, "Library", "Keychains", SIGNING_KEYCHAIN_NAME)
+    pw_path = pw_override or os.path.join(home, ".config", "frc-vision", "signing-keychain.pass")
+    return kc_path, pw_path
+
+
+def _read_or_create_signing_passphrase(pw_path: str, user: str) -> str:
+    if os.path.isfile(pw_path):
+        with open(pw_path, encoding="utf-8") as f:
+            val = f.read().strip()
+        if val:
+            return _validate_hex_pw(val, "existing signing passphrase")
+    home = user_home_dir(user)
+    pw_dir = os.path.dirname(pw_path)
+    _makedirs_owned_under_home(pw_dir, home, user, leaf_mode=0o700, ancestor_mode=0o755)
+    pw = secrets.token_hex(24)
+    fd = os.open(pw_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(pw + "\n")
+    os.chmod(pw_path, 0o600)
+    if current_user_name() == "root" and user and user != "root":
+        grp_name = user_primary_group(user)
+        run_cmd(["chown", f"{user}:{grp_name}", pw_dir, pw_path])
+    return pw
+
+
+def _unlock_signing_keychain(user: str) -> Tuple[Optional[str], str]:
+    kc_path, pw_path = _signing_keychain_paths(user)
+    if not (os.path.isfile(kc_path) and os.path.isfile(pw_path)):
+        return None, ""
+    with open(pw_path, encoding="utf-8") as f:
+        pw = f.read().strip()
+    if not pw:
+        return f"empty signing keychain passphrase at {pw_path}", ""
+    _validate_hex_pw(pw, "signing passphrase")
+    p = _run_security_interactive(
+        f"unlock-keychain -p {pw} {_security_quote(kc_path)}",
+        timeout=15.0,
+    )
+    if p.returncode != 0:
+        return f"security unlock-keychain {kc_path} failed: {(p.stderr or p.stdout).strip()}", ""
+    return None, kc_path
+
+
+def _identity_exists_in_keychain(identity: str, kc_path: str = "") -> bool:
+    argv_v = ["security", "find-identity", "-v", "-p", "codesigning"]
+    if kc_path:
+        argv_v.append(kc_path)
+    p = run_cmd(argv_v, timeout=15.0)
+    if p.returncode == 0 and f'"{identity}"' in p.stdout:
+        return True
+    if identity == DEFAULT_SIGN_IDENTITY_NAME or kc_path:
+        argv_all = ["security", "find-identity", "-p", "codesigning"]
+        if kc_path:
+            argv_all.append(kc_path)
+        p2 = run_cmd(argv_all, timeout=15.0)
+        if p2.returncode == 0 and f'"{identity}"' in p2.stdout:
+            return True
+    return False
+
+
+def ensure_local_signing_identity(
+    user: str,
+    identity_name: str = DEFAULT_SIGN_IDENTITY_NAME,
+    trust_system: bool = False,
+) -> Tuple[Optional[str], str, str]:
+    """Non-interactively ensure a self-signed macOS code signing identity exists & is unlocked."""
+    del trust_system  # Never mutate /Library/Keychains/System.keychain.
+    if host_os() != "Darwin":
+        return None, "", ""
+    if not shutil.which("security") or not shutil.which("openssl"):
+        return "security and openssl are required to create local signing identity", identity_name, ""
+
+    kc_path, pw_path = _signing_keychain_paths(user)
+    unlock_err, unlocked_kc = _unlock_signing_keychain(user)
+    if unlock_err:
+        return unlock_err, identity_name, ""
+
+    if _identity_exists_in_keychain(identity_name, unlocked_kc):
+        if unlocked_kc and os.path.isfile(unlocked_kc):
+            os.chmod(unlocked_kc, 0o600)
+        return None, identity_name, unlocked_kc
+
+    if not unlocked_kc and _identity_exists_in_keychain(identity_name):
+        return None, identity_name, ""
+
+    pw = _read_or_create_signing_passphrase(pw_path, user)
+    home = user_home_dir(user)
+    kc_dir = os.path.dirname(kc_path)
+    _makedirs_owned_under_home(kc_dir, home, user, leaf_mode=0o755, ancestor_mode=0o755)
+    if not os.path.isfile(kc_path):
+        p_ck = _run_security_interactive(
+            f"create-keychain -p {pw} {_security_quote(kc_path)}",
+            timeout=15.0,
+        )
+        if p_ck.returncode != 0:
+            return f"security create-keychain failed: {(p_ck.stderr or p_ck.stdout).strip()}", identity_name, ""
+    if os.path.isfile(kc_path):
+        os.chmod(kc_path, 0o600)
+    run_cmd(["security", "set-keychain-settings", "-t", "3600", "-l", kc_path], timeout=15.0)
+    p_ul = _run_security_interactive(
+        f"unlock-keychain -p {pw} {_security_quote(kc_path)}",
+        timeout=15.0,
+    )
+    if p_ul.returncode != 0:
+        return f"security unlock-keychain failed: {(p_ul.stderr or p_ul.stdout).strip()}", identity_name, ""
+
+    td = tempfile.mkdtemp(prefix="vision-cert-")
+    os.chmod(td, 0o700)
+    try:
+        cnf_path = os.path.join(td, "openssl.cnf")
+        key_path = os.path.join(td, "signer.key")
+        cert_path = os.path.join(td, "signer.crt")
+        p12_path = os.path.join(td, "signer.p12")
+        p12_pw_path = os.path.join(td, "p12.pass")
+        p12_pw = secrets.token_hex(16)
+        with open(p12_pw_path, "w", encoding="utf-8") as f:
+            f.write(p12_pw)
+        os.chmod(p12_pw_path, 0o600)
+        with open(cnf_path, "w", encoding="utf-8") as f:
+            f.write(
+                "[req]\n"
+                "distinguished_name = dn\n"
+                "prompt = no\n"
+                "x509_extensions = v3_codesign\n\n"
+                "[dn]\n"
+                f"CN = {identity_name}\n"
+                "O = FRC Vision\n\n"
+                "[v3_codesign]\n"
+                "basicConstraints = critical, CA:false\n"
+                "keyUsage = critical, digitalSignature\n"
+                "extendedKeyUsage = critical, codeSigning\n"
+                "subjectKeyIdentifier = hash\n"
+            )
+        p_req = run_cmd(
+            [
+                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                "-days", "3650", "-keyout", key_path, "-out", cert_path,
+                "-config", cnf_path, "-extensions", "v3_codesign",
+            ],
+            timeout=30.0,
+        )
+        if p_req.returncode != 0:
+            return f"openssl req failed: {(p_req.stderr or p_req.stdout).strip()}", identity_name, ""
+
+        p_p12 = run_cmd(
+            [
+                "openssl", "pkcs12", "-export",
+                "-inkey", key_path, "-in", cert_path, "-out", p12_path,
+                "-passout", f"file:{p12_pw_path}",
+            ],
+            timeout=30.0,
+        )
+        if p_p12.returncode != 0:
+            return f"openssl pkcs12 failed: {(p_p12.stderr or p_p12.stdout).strip()}", identity_name, ""
+
+        p_imp = _run_security_interactive(
+            f"import {_security_quote(p12_path)} -k {_security_quote(kc_path)} "
+            f"-P {p12_pw} -T /usr/bin/codesign -T /usr/bin/security",
+            timeout=30.0,
+        )
+        if p_imp.returncode != 0:
+            return f"security import failed: {(p_imp.stderr or p_imp.stdout).strip()}", identity_name, ""
+
+        p_part = _run_security_interactive(
+            f"set-key-partition-list -S apple-tool:,apple:,codesign: -s -k {pw} {_security_quote(kc_path)}",
+            timeout=30.0,
+        )
+        if p_part.returncode != 0:
+            return f"security set-key-partition-list failed: {(p_part.stderr or p_part.stdout).strip()}", identity_name, ""
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+    if os.path.isfile(kc_path):
+        os.chmod(kc_path, 0o600)
+    if current_user_name() == "root" and user and user != "root":
+        grp_name = user_primary_group(user)
+        run_cmd(["chown", f"{user}:{grp_name}", kc_path])
+
+    if not _identity_exists_in_keychain(identity_name, kc_path):
+        return f"created signing certificate {identity_name!r} but codesigning identity not visible in {kc_path}", identity_name, kc_path
+    return None, identity_name, kc_path
+
+
+def _mac_probe_signing(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
+    req_id = validate_sign_identity(str(req.get("sign_identity") or "auto"))
+    if req_id == "-":
+        return _item_res("macos.signing", "info", "ad-hoc signing requested (-)")
+    target_id = DEFAULT_SIGN_IDENTITY_NAME if req_id in ("", "auto") else req_id
+    user = ctx["user"]
+    _, kc_path = _unlock_signing_keychain(user)
+    if _identity_exists_in_keychain(target_id, kc_path):
+        loc = kc_path or "user keychain"
+        return _item_res("macos.signing", "ok", f"{target_id} ({loc})")
+    return _item_res(
+        "macos.signing",
+        "warn",
+        f"missing {target_id!r}",
+        target_id,
+        "local code signing certificate preserves macOS Camera TCC approval across deploys",
+        fix="run: ./vision provision (or ./vision setup-signing)",
+    )
+
+
+def _mac_apply_signing(req: Dict[str, Any], ctx: Dict[str, Any]) -> Optional[str]:
+    req_id = validate_sign_identity(str(req.get("sign_identity") or "auto"))
+    if req_id == "-":
+        return None
+    target_id = DEFAULT_SIGN_IDENTITY_NAME if req_id in ("", "auto") else req_id
+    if target_id != DEFAULT_SIGN_IDENTITY_NAME and _identity_exists_in_keychain(target_id):
+        return None
+    err, _, _ = ensure_local_signing_identity(
+        ctx["user"],
+        identity_name=target_id,
+    )
+    return err
+
+
+def _unlock_token_path(user: str) -> str:
+    override = os.environ.get("VISION_UNLOCK_TOKEN_FILE")
+    if override:
+        return override
+    home = user_home_dir(user)
+    return os.path.join(home, ".config", "frc-vision", "unlock.token")
+
+
+def _ensure_unlock_token(user: str) -> str:
+    tok_path = _unlock_token_path(user)
+    home = user_home_dir(user)
+    tok_dir = os.path.dirname(tok_path)
+    _makedirs_owned_under_home(tok_dir, home, user, leaf_mode=0o700, ancestor_mode=0o755)
+    if os.path.lexists(tok_path):
+        st = os.lstat(tok_path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"refusing non-regular unlock token file {tok_path}")
+        with open(tok_path, encoding="utf-8") as f:
+            existing = f.read().strip()
+        if existing:
+            os.chmod(tok_path, 0o600)
+            if current_user_name() == "root" and user and user != "root":
+                grp_name = user_primary_group(user)
+                run_cmd(["chown", f"{user}:{grp_name}", tok_path])
+            return tok_path
+    tok = secrets.token_hex(24)
+    flags = os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tok_path, flags, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(tok + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tok_path, 0o600)
+    if current_user_name() == "root" and user and user != "root":
+        grp_name = user_primary_group(user)
+        p = run_cmd(["chown", f"{user}:{grp_name}", tok_path])
+        if p.returncode != 0:
+            raise RuntimeError(f"chown {user}:{grp_name} {tok_path} failed: {(p.stderr or p.stdout).strip()}")
+    return tok_path
+
+
+def _probe_unlock_token(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
+    tok_path = _unlock_token_path(ctx["user"])
+    if not os.path.lexists(tok_path):
+        return _item_res(
+            "security.unlock_token",
+            "warn",
+            "missing",
+            tok_path,
+            "Match Lock unlock token not provisioned yet",
+            fix="run: ./vision provision",
+        )
+    st = os.lstat(tok_path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return _item_res("security.unlock_token", "fail", "non-regular file", tok_path)
+    if (st.st_mode & 0o077) != 0:
+        return _item_res(
+            "security.unlock_token",
+            "warn",
+            f"mode {oct(stat.S_IMODE(st.st_mode))}",
+            "0o600",
+            "unlock token permissions too permissive",
+            fix="run: ./vision provision",
+        )
+    try:
+        with open(tok_path, encoding="utf-8") as f:
+            if not f.read().strip():
+                return _item_res("security.unlock_token", "warn", "empty", "non-empty token", fix="run: ./vision provision")
+    except OSError as exc:
+        return _item_res("security.unlock_token", "fail", str(exc), tok_path)
+    return _item_res("security.unlock_token", "ok", tok_path)
+
+
+def _apply_unlock_token(req: Dict[str, Any], ctx: Dict[str, Any]) -> Optional[str]:
+    try:
+        _ensure_unlock_token(ctx["user"])
+        return None
+    except Exception as exc:
+        return str(exc)
+
+
 def _probe_toolchain(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
     if not req.get("build_host"):
         return _item_res("build_host.toolchain", "info", "not requested")
@@ -1095,11 +1606,14 @@ MACOS_ITEMS: List[Item] = [
     Item("macos.software_update", _mac_probe_software_update, _mac_apply_software_update),
     Item("macos.apfs_background", _mac_probe_apfs_bg, _mac_apply_apfs_bg),
     Item("macos.user_prefs", _mac_probe_user_prefs, _mac_apply_user_prefs),
+    Item("macos.firewall", _mac_probe_firewall, _mac_apply_firewall),
+    Item("macos.signing", _mac_probe_signing, _mac_apply_signing),
     Item("ssh.remote_login", _mac_probe_ssh, _apply_authorized_key),
     Item("macos.radios", _mac_probe_radios, _mac_apply_radios),
     Item("network.ethernet", _mac_probe_network, None),
     Item("network.hostname", _mac_probe_hostname, None),
     Item("storage.prefix", _probe_storage, _apply_storage),
+    Item("security.unlock_token", _probe_unlock_token, _apply_unlock_token),
     Item("build_host.toolchain", _probe_toolchain, None),
     Item("macos.cameras", _mac_probe_cameras, None),
 ]
@@ -1109,6 +1623,7 @@ LINUX_ITEMS: List[Item] = [
     Item("disk.free_gib", _probe_disk, None),
     Item("ssh.authorized_keys", _linux_probe_unmanaged("ssh.authorized_keys", "managed via apply"), _apply_authorized_key),
     Item("storage.prefix", _probe_storage, _apply_storage),
+    Item("security.unlock_token", _probe_unlock_token, _apply_unlock_token),
     Item("build_host.toolchain", _probe_toolchain, None),
     Item("power.management", _linux_probe_unmanaged("power.management", "not managed on Linux"), None),
     Item("network.ethernet", _linux_probe_unmanaged("network.ethernet", "not managed on Linux"), None),
@@ -1230,10 +1745,27 @@ def verb_apply(req: Dict[str, Any]) -> Dict[str, Any]:
             applied.append(it.id)
 
     after = verb_probe(req)
-    non_net_fails = [
-        i for i in after["items"]
-        if i["status"] == "fail" and not i["id"].startswith("network.")
-    ]
+    apply_ids = {it.id for it in table if it.apply is not None}
+    # Items whose apply() is intentionally a no-op unless an opt-in flag/input
+    # was supplied stay advisory warnings when that opt-in was not requested.
+    if not req.get("competition_radios_off"):
+        apply_ids.discard("macos.radios")
+    if not str(req.get("ssh_public_key") or "").strip():
+        apply_ids.discard("ssh.remote_login")
+        apply_ids.discard("ssh.authorized_keys")
+
+    non_net_fails = []
+    for i in after["items"]:
+        if i["id"].startswith("network."):
+            continue
+        if i["status"] == "fail":
+            non_net_fails.append(i)
+        elif i["status"] == "warn" and i["id"] in apply_ids:
+            non_net_fails.append(i)
+            msg = f"{i['id']}: still warn after apply ({i.get('actual', '')})"
+            if not any(e.startswith(f"{i['id']}:") for e in errors):
+                errors.append(msg)
+
     return {
         "ok": (not errors) and (not non_net_fails),
         "platform": sysname,
@@ -1246,16 +1778,41 @@ def verb_apply(req: Dict[str, Any]) -> Dict[str, Any]:
 
 # --- Transactional static Ethernet + hostname (45s auto-rollback) ------------
 
-def _net_tx_path(tx_id: str) -> str:
-    if not TX_ID_RE.match(tx_id):
-        raise ValueError(f"invalid tx_id {tx_id!r}")
-    return os.path.join(NET_TX_DIR, f"frc_vision_net_tx_{tx_id}.pending")
+def _ensure_secure_net_tx_dir(tx_dir: Optional[str] = None) -> str:
+    root = tx_dir or NET_TX_DIR
+    if os.path.lexists(root):
+        st = os.lstat(root)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise RuntimeError(f"refusing non-directory network tx dir {root}")
+        if os.geteuid() == 0 and st.st_uid != 0:
+            raise RuntimeError(f"refusing non-root network tx dir {root} (uid={st.st_uid})")
+        os.chmod(root, 0o700)
+    else:
+        os.makedirs(root, mode=0o700, exist_ok=True)
+        os.chmod(root, 0o700)
+        st = os.lstat(root)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise RuntimeError(f"refusing non-directory network tx dir {root}")
+        if os.geteuid() == 0 and st.st_uid != 0:
+            raise RuntimeError(f"refusing non-root network tx dir {root} (uid={st.st_uid})")
+    return root
 
 
-def _net_ack_path(tx_id: str) -> str:
+def _net_tx_path(tx_id: str, tx_dir: Optional[str] = None) -> str:
     if not TX_ID_RE.match(tx_id):
         raise ValueError(f"invalid tx_id {tx_id!r}")
-    return os.path.join(NET_TX_DIR, f"frc_vision_net_tx_{tx_id}.ack")
+    return os.path.join(tx_dir or NET_TX_DIR, f"frc_vision_net_tx_{tx_id}.pending")
+
+
+def _net_ack_dir(user: str) -> str:
+    home, _ = _resolve_ack_user_home_and_uid(user)
+    return os.path.join(home, ".cache", "frc-vision", "net_ack")
+
+
+def _net_ack_path(tx_id: str, user: str) -> str:
+    if not TX_ID_RE.match(tx_id):
+        raise ValueError(f"invalid tx_id {tx_id!r}")
+    return os.path.join(_net_ack_dir(user), f"frc_vision_net_tx_{tx_id}.ack")
 
 
 def _setmanual_argv(iface: str, ip: str, mask: str, router: str) -> List[str]:
@@ -1271,25 +1828,230 @@ def _restore_network_state(
     prev_host: Dict[str, Any],
     restore_net: bool = True,
     restore_host: bool = True,
-) -> None:
+) -> bool:
+    ok = True
     if restore_net:
         if prev_net.get("mode") == "manual" and prev_net.get("ip"):
-            run_cmd(_setmanual_argv(
+            p = run_cmd(_setmanual_argv(
                 iface,
                 prev_net["ip"],
                 prev_net.get("mask") or "255.255.255.0",
                 prev_net.get("router") or "",
             ))
-        elif prev_net.get("mode") == "dhcp":
-            run_cmd(["networksetup", "-setdhcp", iface])
+        else:
+            # Handle "dhcp", "unknown", or IP-less prior state by restoring DHCP
+            # so a failed/unconfirmed static IP never leaves the host locked out.
+            p = run_cmd(["networksetup", "-setdhcp", iface])
+        if p.returncode != 0:
+            log(f"network restore failed on {iface}: {(p.stderr or p.stdout).strip()}")
+            ok = False
     if restore_host:
         for k in ("ComputerName", "LocalHostName", "HostName"):
             if prev_host.get(k):
-                run_cmd(["scutil", "--set", k, prev_host[k]])
+                p = run_cmd(["scutil", "--set", k, prev_host[k]])
+                if p.returncode != 0:
+                    log(f"hostname restore failed for {k}: {(p.stderr or p.stdout).strip()}")
+                    ok = False
+    return ok
 
 
-def _tx_is_confirmed(token_path: str, ack_path: str, tx_id: str) -> bool:
-    if not os.path.exists(token_path):
+def _macos_boot_epoch_s() -> Optional[int]:
+    if host_os() != "Darwin":
+        return None
+    p = run_cmd(["sysctl", "-n", "kern.boottime"], timeout=5.0)
+    if p.returncode != 0:
+        return None
+    m = re.search(r"sec\s*=\s*(\d+)", p.stdout)
+    return int(m.group(1)) if m else None
+
+
+def _copy_file(src: str, dst: str) -> str:
+    """Copy file bytes and mode bits without chflags (avoids macOS EPERM on flagged files)."""
+    shutil.copyfile(src, dst)
+    os.chmod(dst, stat.S_IMODE(os.stat(src).st_mode))
+    return dst
+
+
+def _ensure_network_recovery_daemon() -> None:
+    """Install root LaunchDaemon on macOS to recover pending network tx after reboot."""
+    if host_os() != "Darwin" or os.geteuid() != 0:
+        return
+    try:
+        agent_dir = os.path.dirname(NET_RECOVER_AGENT)
+        os.makedirs(agent_dir, mode=0o755, exist_ok=True)
+        src_self = os.path.realpath(__file__)
+        if src_self != os.path.realpath(NET_RECOVER_AGENT) and os.path.isfile(src_self):
+            tmp_ag = f"{NET_RECOVER_AGENT}.tmp.{secrets.token_hex(4)}"
+            _copy_file(src_self, tmp_ag)
+            os.chmod(tmp_ag, 0o755)
+            os.replace(tmp_ag, NET_RECOVER_AGENT)
+
+        plist_dir = os.path.dirname(NET_RECOVER_PLIST)
+        os.makedirs(plist_dir, mode=0o755, exist_ok=True)
+        plist_data = {
+            "Label": NET_RECOVER_LABEL,
+            "ProgramArguments": ["/usr/bin/python3", NET_RECOVER_AGENT, "_recover-network"],
+            "RunAtLoad": True,
+            "KeepAlive": False,
+        }
+        tmp_pl = f"{NET_RECOVER_PLIST}.tmp.{secrets.token_hex(4)}"
+        with open(tmp_pl, "wb") as f:
+            plistlib.dump(plist_data, f, fmt=plistlib.FMT_XML, sort_keys=True)
+        os.chmod(tmp_pl, 0o644)
+        os.replace(tmp_pl, NET_RECOVER_PLIST)
+    except OSError as exc:
+        log(f"warning: failed to install network recovery daemon: {exc}")
+
+
+def _validate_prev_host(prev_host: Any) -> Dict[str, str]:
+    if not isinstance(prev_host, dict):
+        raise ValueError("prev_host must be an object")
+    out: Dict[str, str] = {}
+    for k in ("LocalHostName", "HostName"):
+        v = str(prev_host.get(k) or "")
+        if v:
+            out[k] = validate_hostname(v)
+    cn = str(prev_host.get("ComputerName") or "")
+    if cn:
+        if len(cn) > 255 or cn.startswith("-") or any(c in cn for c in ("\n", "\r", "\0")):
+            raise ValueError(f"invalid prev_host.ComputerName {cn!r}")
+        out["ComputerName"] = cn
+    return out
+
+
+def _validate_prev_net(prev_net: Any) -> Dict[str, Any]:
+    if not isinstance(prev_net, dict):
+        raise ValueError("prev_net must be an object")
+    mode = str(prev_net.get("mode") or "unknown")
+    if mode not in ("manual", "dhcp", "unknown"):
+        raise ValueError(f"invalid prev_net.mode {mode!r}")
+    out: Dict[str, Any] = {"mode": mode, "ip": None, "mask": None, "router": None}
+    if prev_net.get("ip"):
+        out["ip"] = validate_ipv4_host(str(prev_net["ip"]), "prev_net.ip")
+    if prev_net.get("mask"):
+        out["mask"] = validate_netmask(str(prev_net["mask"]))
+    if prev_net.get("router"):
+        out["router"] = validate_ipv4_host(str(prev_net["router"]), "prev_net.router")
+    return out
+
+
+def _read_and_validate_tx_token(token_path: str) -> Optional[Dict[str, Any]]:
+    try:
+        st_stat = os.lstat(token_path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st_stat.st_mode) or not stat.S_ISREG(st_stat.st_mode):
+        log(f"refusing non-regular network tx token {token_path}")
+        return None
+    if os.geteuid() == 0:
+        if st_stat.st_uid != 0:
+            log(f"refusing non-root network tx token {token_path} (uid={st_stat.st_uid})")
+            return None
+        if (st_stat.st_mode & 0o077) != 0:
+            log(f"refusing group/world-accessible network tx token {token_path} (mode={oct(stat.S_IMODE(st_stat.st_mode))})")
+            return None
+    try:
+        fd = os.open(token_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as exc:
+        log(f"unreadable network tx token {token_path}: {exc}")
+        return None
+    if not isinstance(data, dict):
+        log(f"invalid non-object network tx token {token_path}")
+        return None
+
+    tx_id = str(data.get("tx_id") or "")
+    if not TX_ID_RE.match(tx_id):
+        log(f"refusing network tx token {token_path} with invalid tx_id {tx_id!r}")
+        return None
+    base = os.path.basename(token_path)
+    if base.startswith("frc_vision_net_tx_") and base.endswith(".pending"):
+        stem = base[len("frc_vision_net_tx_"):-len(".pending")]
+        if stem != tx_id:
+            log(f"refusing network tx token {token_path}: filename tx_id {stem!r} != {tx_id!r}")
+            return None
+
+    try:
+        user = str(data.get("user") or "")
+        _resolve_ack_user_home_and_uid(user)
+        iface = validate_interface(str(data.get("iface") or ""))
+        prev_net = _validate_prev_net(data.get("prev_net") or {})
+        prev_host = _validate_prev_host(data.get("prev_host") or {})
+        ack_path = _net_ack_path(tx_id, user)
+    except ValueError as exc:
+        log(f"refusing invalid network tx token {token_path}: {exc}")
+        return None
+
+    return {
+        "tx_id": tx_id,
+        "user": user,
+        "ack_path": ack_path,  # Derived deterministically from (user, tx_id); never from JSON.
+        "iface": iface,
+        "prev_net": prev_net,
+        "prev_host": prev_host,
+        "want_net": data.get("want_net") if isinstance(data.get("want_net"), dict) else {},
+        "want_host": str(data.get("want_host") or ""),
+        "created_at": float(data.get("created_at") or 0.0),
+        "expires_at": float(data.get("expires_at") or 0.0),
+    }
+
+
+def recover_pending_network_transactions(
+    tx_dir: Optional[str] = None,
+    assume_boot: bool = False,
+) -> List[Dict[str, Any]]:
+    """Recover or clean up persisted network transactions after a reboot or expiry."""
+    root = tx_dir or NET_TX_DIR
+    if not os.path.lexists(root):
+        return []
+    try:
+        root_st = os.lstat(root)
+    except OSError:
+        return []
+    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+        log(f"refusing non-directory network tx root {root}")
+        return []
+    if os.geteuid() == 0 and root_st.st_uid != 0:
+        log(f"refusing non-root network tx root {root} (uid={root_st.st_uid})")
+        return []
+    now_epoch = time.time()
+    boot_epoch = _macos_boot_epoch_s()
+    results: List[Dict[str, Any]] = []
+    for entry in sorted(os.listdir(root)):
+        if not (entry.startswith("frc_vision_net_tx_") and entry.endswith(".pending")):
+            continue
+        token_path = os.path.join(root, entry)
+        st = _read_and_validate_tx_token(token_path)
+        if st is None:
+            continue
+        tx_id = st["tx_id"]
+        user = st["user"]
+        ack_path = st["ack_path"]
+        if _tx_is_confirmed(token_path, ack_path, tx_id, user=user):
+            _cleanup_tx_files(token_path, ack_path)
+            results.append({"tx_id": tx_id, "action": "cleaned_confirmed"})
+            continue
+        created_at = st["created_at"]
+        expires_at = st["expires_at"]
+        rebooted_since = (boot_epoch is not None and created_at > 0.0 and boot_epoch > created_at)
+        expired = (expires_at > 0.0 and now_epoch >= expires_at)
+        if assume_boot or rebooted_since or expired or created_at == 0.0:
+            restored = _restore_network_state(
+                st["iface"],
+                st["prev_net"],
+                st["prev_host"],
+            )
+            if restored:
+                _cleanup_tx_files(token_path, ack_path)
+                results.append({"tx_id": tx_id, "action": "rolled_back"})
+            else:
+                results.append({"tx_id": tx_id, "action": "rollback_failed"})
+    return results
+
+
+def _tx_is_confirmed(token_path: str, ack_path: str, tx_id: str, user: str = "") -> bool:
+    if not os.path.lexists(token_path):
         return True
     if not ack_path or not tx_id or not os.path.lexists(ack_path):
         return False
@@ -1297,10 +2059,16 @@ def _tx_is_confirmed(token_path: str, ack_path: str, tx_id: str) -> bool:
         st = os.lstat(ack_path)
         if not stat.S_ISREG(st.st_mode):
             return False
+        if (st.st_mode & 0o022) != 0:
+            return False
+        if os.geteuid() == 0 and user:
+            _, expected_uid = _resolve_ack_user_home_and_uid(user)
+            if expected_uid is not None and st.st_uid != expected_uid:
+                return False
         fd = os.open(ack_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         with os.fdopen(fd, "r", encoding="utf-8") as f:
             return f.read().strip() == tx_id
-    except OSError:
+    except (OSError, ValueError):
         return False
 
 
@@ -1314,51 +2082,51 @@ def _cleanup_tx_files(token_path: str, ack_path: str = "") -> None:
 
 
 def _run_rollback_timer(token_path: str, delay_s: int) -> int:
-    if not os.path.exists(token_path):
+    if not os.path.lexists(token_path):
         return 0
-    try:
-        with open(token_path, encoding="utf-8") as f:
-            st = json.load(f)
-    except OSError:
-        return 0
-    ack_path = str(st.get("ack_path") or "")
-    tx_id = str(st.get("tx_id") or "")
+    st = _read_and_validate_tx_token(token_path)
+    if st is None:
+        return 1
+    ack_path = st["ack_path"]
+    tx_id = st["tx_id"]
+    user = st["user"]
     deadline = time.monotonic() + max(0, delay_s)
     while True:
-        if _tx_is_confirmed(token_path, ack_path, tx_id):
+        if _tx_is_confirmed(token_path, ack_path, tx_id, user=user):
             _cleanup_tx_files(token_path, ack_path)
             return 0
         rem = deadline - time.monotonic()
         if rem <= 0:
             break
         time.sleep(min(0.25, rem))
-    if _tx_is_confirmed(token_path, ack_path, tx_id):
+    if _tx_is_confirmed(token_path, ack_path, tx_id, user=user):
         _cleanup_tx_files(token_path, ack_path)
         return 0
-    _restore_network_state(st["iface"], st.get("prev_net") or {}, st.get("prev_host") or {})
-    _cleanup_tx_files(token_path, ack_path)
-    return 0
+    restored = _restore_network_state(st["iface"], st["prev_net"], st["prev_host"])
+    if restored:
+        _cleanup_tx_files(token_path, ack_path)
+        return 0
+    return 1
 
 
 def _run_commit_network(token_path: str, apply_delay_s: int, rollback_timeout_s: int) -> int:
     if apply_delay_s > 0:
         time.sleep(apply_delay_s)
-    if not os.path.exists(token_path):
+    if not os.path.lexists(token_path):
         return 0
-    try:
-        with open(token_path, encoding="utf-8") as f:
-            st = json.load(f)
-    except OSError:
-        return 0
+    st = _read_and_validate_tx_token(token_path)
+    if st is None:
+        return 1
     iface = st["iface"]
-    prev_net = st.get("prev_net") or {}
-    prev_host = st.get("prev_host") or {}
-    want_net = st.get("want_net") or {}
-    want_host = str(st.get("want_host") or "")
-    ack_path = str(st.get("ack_path") or "")
+    prev_net = st["prev_net"]
+    prev_host = st["prev_host"]
+    want_net = st["want_net"]
+    want_host = st["want_host"]
+    ack_path = st["ack_path"]
 
     host_dirty = False
     if want_host:
+        want_host = validate_hostname(want_host)
         for k in ("ComputerName", "LocalHostName", "HostName"):
             p = run_cmd(["scutil", "--set", k, want_host])
             if p.returncode != 0:
@@ -1368,7 +2136,10 @@ def _run_commit_network(token_path: str, apply_delay_s: int, rollback_timeout_s:
                 return 1
             host_dirty = True
     if want_net.get("ip"):
-        p = run_cmd(_setmanual_argv(iface, want_net["ip"], want_net["mask"], want_net.get("router") or ""))
+        w_ip = validate_ipv4_host(str(want_net["ip"]), "want_net.ip")
+        w_mask = validate_netmask(str(want_net.get("mask") or "255.255.255.0"))
+        w_router = validate_ipv4_host(str(want_net["router"]), "want_net.router") if want_net.get("router") else ""
+        p = run_cmd(_setmanual_argv(iface, w_ip, w_mask, w_router))
         if p.returncode != 0:
             if host_dirty:
                 _restore_network_state(iface, prev_net, prev_host, restore_net=False, restore_host=True)
@@ -1381,6 +2152,8 @@ def verb_apply_network(req: Dict[str, Any]) -> Dict[str, Any]:
     if host_os() != "Darwin":
         return {"ok": True, "unmanaged": True, "detail": "static network configuration is not managed on Linux"}
 
+    user = resolve_vision_user(req)
+    _resolve_ack_user_home_and_uid(user)
     iface = validate_interface(req.get("interface") or "Ethernet")
     want_ip = validate_ipv4_host(req["ip"], "ip") if req.get("ip") else ""
     want_mask = validate_netmask(req.get("mask") or "255.255.255.0") if want_ip else ""
@@ -1394,8 +2167,10 @@ def verb_apply_network(req: Dict[str, Any]) -> Dict[str, Any]:
     apply_delay_s = 2 if raw_delay is None else int(raw_delay)
     if apply_delay_s < 0 or apply_delay_s > 15:
         raise ValueError(f"invalid apply_delay_s {apply_delay_s}")
+
+    _ensure_secure_net_tx_dir()
     token_path = _net_tx_path(tx_id)
-    ack_path = _net_ack_path(tx_id)
+    ack_path = _net_ack_path(tx_id, user)
 
     svcs = parse_network_services(run_cmd(["networksetup", "-listallnetworkservices"]).stdout)
     if want_ip and svcs.get(iface) != "enabled":
@@ -1423,31 +2198,30 @@ def verb_apply_network(req: Dict[str, Any]) -> Dict[str, Any]:
         return {"ok": True, "changed": False, "tx_id": tx_id, "previous": prev_net}
 
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
-    fd_ack = os.open(ack_path, flags, 0o600)
-    os.close(fd_ack)
-    if current_user_name() == "root":
-        user = resolve_vision_user(req)
-        grp_name = user_primary_group(user)
-        p_ch = run_cmd(["chown", f"{user}:{grp_name}", ack_path])
-        if p_ch.returncode != 0:
-            _cleanup_tx_files("", ack_path)
-            return {"ok": False, "error": f"chown {ack_path} failed: {p_ch.stderr.strip()}"}
-
+    now_epoch = time.time()
     try:
         fd = os.open(token_path, flags, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump({
                 "tx_id": tx_id,
-                "ack_path": ack_path,
+                "user": user,
                 "iface": iface,
                 "prev_net": prev_net,
                 "prev_host": prev_host,
                 "want_net": {"ip": want_ip, "mask": want_mask, "router": want_router},
                 "want_host": want_host,
+                "created_at": now_epoch,
+                "expires_at": now_epoch + float(timeout_s + apply_delay_s),
             }, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(token_path, 0o600)
     except Exception:
         _cleanup_tx_files(token_path, ack_path)
         raise
+
+    if not req.get("no_rollback_timer"):
+        _ensure_network_recovery_daemon()
 
     if apply_delay_s > 0:
         if not req.get("no_rollback_timer"):
@@ -1524,11 +2298,19 @@ def verb_apply_network(req: Dict[str, Any]) -> Dict[str, Any]:
 def verb_confirm_network(req: Dict[str, Any]) -> Dict[str, Any]:
     """Confirm a pending network transaction without requiring root/sudo."""
     tx_id = str(req.get("tx_id") or "")
+    user = resolve_vision_user(req)
     token_path = _net_tx_path(tx_id)
-    ack_path = _net_ack_path(tx_id)
+    ack_dir = _net_ack_dir(user)
+    ack_path = _net_ack_path(tx_id, user)
     iface = validate_interface(req.get("interface") or "Ethernet")
     actual = parse_networksetup_getinfo(run_cmd(["networksetup", "-getinfo", iface]).stdout)
-    if not (os.path.lexists(token_path) and os.path.lexists(ack_path)):
+    # NET_TX_DIR is root-owned 0o700 so non-root confirm cannot stat inside it
+    # (PermissionError); FileNotFoundError proves no transaction is pending.
+    try:
+        os.lstat(token_path)
+    except PermissionError:
+        pass
+    except FileNotFoundError:
         return {
             "ok": False,
             "confirmed": False,
@@ -1554,14 +2336,19 @@ def verb_confirm_network(req: Dict[str, Any]) -> Dict[str, Any]:
                 "error": f"hostname is LocalHostName={lh!r}, HostName={hn!r}, not {want_host!r}",
                 "actual": actual,
             }
-    st = os.lstat(ack_path)
-    if not stat.S_ISREG(st.st_mode):
-        return {"ok": False, "confirmed": False, "error": f"refusing non-regular ack file {ack_path}"}
-    fd = os.open(ack_path, os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0))
+    home, _ = _resolve_ack_user_home_and_uid(user)
+    _makedirs_owned_under_home(ack_dir, home, user, leaf_mode=0o700, ancestor_mode=0o755)
+    if os.path.lexists(ack_path):
+        st = os.lstat(ack_path)
+        if not stat.S_ISREG(st.st_mode):
+            return {"ok": False, "confirmed": False, "error": f"refusing non-regular ack file {ack_path}"}
+    flags = os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(ack_path, flags, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(tx_id + "\n")
         f.flush()
         os.fsync(f.fileno())
+    os.chmod(ack_path, 0o600)
     return {"ok": True, "confirmed": True, "tx_id": tx_id, "actual": actual}
 
 
@@ -1618,6 +2405,20 @@ def _rmtree_readonly(path: str) -> None:
     shutil.rmtree(path)
 
 
+def _build_bundle_info_plist(bundle_id: str) -> Dict[str, Any]:
+    """Generate Info.plist dict for FRCVisionServer.app (matching core/capture/Info.plist)."""
+    return {
+        "CFBundleIdentifier": BUNDLE_IDENTIFIER,
+        "CFBundleName": "FRCVisionServer",
+        "CFBundlePackageType": "APPL",
+        "NSCameraUsageDescription": "Vision captures camera frames for AprilTag detection and pose estimation.",
+        "CFBundleExecutable": "vision_server",
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleShortVersionString": "1.1.0",
+        "CFBundleVersion": bundle_id,
+    }
+
+
 def _render_run_sh(
     prefix: str,
     port: int,
@@ -1625,13 +2426,25 @@ def _render_run_sh(
     nt_team: Optional[int],
     nt_host: str,
     nt_port: int,
+    bundle_id: str = "",
+    binary_sha256: str = "",
+    is_macos: bool = False,
+    unlock_token_file: str = "",
 ) -> str:
+    if is_macos:
+        bin_expr = '"$DIR/FRCVisionServer.app/Contents/MacOS/vision_server"'
+        web_expr = '"$DIR/FRCVisionServer.app/Contents/Resources/web/dist"'
+        layout_expr = f'"$DIR/FRCVisionServer.app/Contents/Resources/layouts/{layout}"'
+    else:
+        bin_expr = '"$DIR/vision_server"'
+        web_expr = '"$DIR/web/dist"'
+        layout_expr = f'"$DIR/layouts/{layout}"'
     args = [
-        '"$DIR/vision_server"',
+        bin_expr,
         "--live",
         "--port", str(port),
-        "--web-dir", '"$DIR/web/dist"',
-        "--layout", f'"$DIR/layouts/{layout}"',
+        "--web-dir", web_expr,
+        "--layout", layout_expr,
         "--config", f'"{prefix}/config/vision_config.json"',
         "--record-dir", f'"{prefix}/recordings"',
         "--nt-port", str(nt_port),
@@ -1640,19 +2453,31 @@ def _render_run_sh(
         args.extend(["--nt-host", f'"{nt_host}"'])
     elif nt_team is not None:
         args.extend(["--nt-team", str(nt_team)])
+    if unlock_token_file:
+        args.extend(["--unlock-token-file", f'"{unlock_token_file}"'])
     args.append('"$@"')
     joined = " \\\n  ".join(args)
+    env_lines = ""
+    if bundle_id:
+        env_lines += f'export VISION_BUNDLE_ID="{bundle_id}"\n'
+    if binary_sha256:
+        env_lines += f'export VISION_BINARY_SHA256="{binary_sha256}"\n'
     return (
         "#!/usr/bin/env bash\n"
         "# Managed by vision deploy (immutable bundle launcher).\n"
         "set -euo pipefail\n"
         'DIR="$(cd "$(dirname "$0")" && pwd -P)"\n'
+        f"{env_lines}"
         f"exec {joined}\n"
     )
 
 
-def _codesign_macos_binary(binary_path: str, sign_identity: str) -> Tuple[Optional[str], str]:
-    """Sign binary on macOS offline (never --timestamp, which fails without internet).
+def _codesign_macos_bundle(
+    target_path: str,
+    sign_identity: str,
+    user: str = "",
+) -> Tuple[Optional[str], str]:
+    """Sign .app bundle (or binary) on macOS offline (never --timestamp).
 
     When Hardened Runtime (`--options runtime`) is enabled for a real signing
     identity, embeds the `com.apple.security.device.camera` entitlement so macOS
@@ -1662,25 +2487,52 @@ def _codesign_macos_binary(binary_path: str, sign_identity: str) -> Tuple[Option
         return None, ""
     if not shutil.which("codesign"):
         return None, "codesign unavailable"
+
+    eff_identity = sign_identity
+    kc_path = ""
+    if eff_identity == "auto":
+        eff_user = user or resolve_vision_user({})
+        err, resolved_id, kc_path = ensure_local_signing_identity(
+            eff_user,
+            identity_name=DEFAULT_SIGN_IDENTITY_NAME,
+        )
+        if err:
+            return err, resolved_id
+        eff_identity = resolved_id
+    elif eff_identity and eff_identity != "-":
+        eff_user = user or ""
+        if eff_user:
+            kc_cand, pw_cand = _signing_keychain_paths(eff_user)
+            if os.path.isfile(kc_cand) and os.path.isfile(pw_cand):
+                unlock_err, kc_path = _unlock_signing_keychain(eff_user)
+                if unlock_err:
+                    return unlock_err, eff_identity
+
     ent_path = ""
     try:
-        if sign_identity and sign_identity != "-":
+        if eff_identity and eff_identity != "-":
             fd, ent_path = tempfile.mkstemp(prefix="vision-ent-", suffix=".plist")
             with os.fdopen(fd, "wb") as ef:
                 plistlib.dump({"com.apple.security.device.camera": True}, ef, fmt=plistlib.FMT_XML)
             argv = [
-                "codesign", "--force", "--options", "runtime",
+                "codesign", "--force", "--deep", "--options", "runtime",
                 "--entitlements", ent_path,
-                "--sign", sign_identity, binary_path,
             ]
-            used = sign_identity
+            if kc_path:
+                argv.extend(["--keychain", kc_path])
+            argv.extend(["--sign", eff_identity, target_path])
+            used = eff_identity
         else:
-            argv = ["codesign", "--force", "--identifier", BUNDLE_IDENTIFIER, "--sign", "-", binary_path]
+            argv = [
+                "codesign", "--force", "--deep",
+                "--identifier", BUNDLE_IDENTIFIER,
+                "--sign", "-", target_path,
+            ]
             used = f"ad-hoc ({BUNDLE_IDENTIFIER})"
         p = run_cmd(argv, timeout=30.0)
         if p.returncode != 0:
             return f"codesign failed ({used}): {(p.stderr or p.stdout).strip()}", used
-        v = run_cmd(["codesign", "--verify", "--verbose=1", binary_path], timeout=30.0)
+        v = run_cmd(["codesign", "--verify", "--deep", "--strict", "--verbose=1", target_path], timeout=30.0)
         if v.returncode != 0:
             return f"codesign verify failed: {(v.stderr or v.stdout).strip()}", used
         return None, used
@@ -1690,6 +2542,11 @@ def _codesign_macos_binary(binary_path: str, sign_identity: str) -> Tuple[Option
                 os.unlink(ent_path)
             except OSError:
                 pass
+
+
+def _codesign_macos_binary(binary_path: str, sign_identity: str) -> Tuple[Optional[str], str]:
+    """Backwards-compatible wrapper around _codesign_macos_bundle."""
+    return _codesign_macos_bundle(binary_path, sign_identity)
 
 
 def _install_bundle_from_parts(
@@ -1752,28 +2609,72 @@ def _install_bundle_from_parts(
         bundle_id = f"{stamp}-{rev_short}-{secrets.token_hex(2)}"
         bundle_dir = os.path.join(prefix, "bundles", bundle_id)
 
+    is_darwin = (host_os() == "Darwin")
     try:
-        os.makedirs(os.path.join(bundle_dir, "layouts"), mode=0o755)
-        bin_dst = os.path.join(bundle_dir, "vision_server")
-        shutil.copy2(binary_src, bin_dst)
-        os.chmod(bin_dst, 0o755)
+        if is_darwin:
+            app_dir = os.path.join(bundle_dir, "FRCVisionServer.app")
+            contents_dir = os.path.join(app_dir, "Contents")
+            macos_dir = os.path.join(contents_dir, "MacOS")
+            res_dir = os.path.join(contents_dir, "Resources")
+            layouts_dst = os.path.join(res_dir, "layouts")
+            web_dst = os.path.join(res_dir, "web", "dist")
+            os.makedirs(macos_dir, mode=0o755)
+            os.makedirs(layouts_dst, mode=0o755)
+            os.makedirs(os.path.dirname(web_dst), mode=0o755)
 
-        sign_err, sign_used = _codesign_macos_binary(bin_dst, sign_identity)
-        if sign_err:
-            raise RuntimeError(sign_err)
+            bin_dst = os.path.join(macos_dir, "vision_server")
+            _copy_file(binary_src, bin_dst)
+            os.chmod(bin_dst, 0o755)
 
-        web_dst = os.path.join(bundle_dir, "web", "dist")
-        shutil.copytree(web_dist_src, web_dst)
+            shutil.copytree(web_dist_src, web_dst, copy_function=_copy_file)
+            for entry in sorted(os.listdir(layouts_src_dir)):
+                if entry.endswith(".json"):
+                    src = os.path.join(layouts_src_dir, entry)
+                    if os.path.isfile(src):
+                        _copy_file(src, os.path.join(layouts_dst, entry))
 
-        for entry in sorted(os.listdir(layouts_src_dir)):
-            if entry.endswith(".json"):
-                src = os.path.join(layouts_src_dir, entry)
-                if os.path.isfile(src):
-                    shutil.copy2(src, os.path.join(bundle_dir, "layouts", entry))
+            info_plist_path = os.path.join(contents_dir, "Info.plist")
+            with open(info_plist_path, "wb") as pf:
+                plistlib.dump(_build_bundle_info_plist(bundle_id), pf, fmt=plistlib.FMT_XML, sort_keys=True)
+            os.chmod(info_plist_path, 0o644)
+
+            sign_err, sign_used = _codesign_macos_bundle(app_dir, sign_identity, user=user)
+            if sign_err:
+                raise RuntimeError(sign_err)
+        else:
+            os.makedirs(os.path.join(bundle_dir, "layouts"), mode=0o755)
+            bin_dst = os.path.join(bundle_dir, "vision_server")
+            _copy_file(binary_src, bin_dst)
+            os.chmod(bin_dst, 0o755)
+            sign_used = ""
+
+            web_dst = os.path.join(bundle_dir, "web", "dist")
+            shutil.copytree(web_dist_src, web_dst, copy_function=_copy_file)
+
+            for entry in sorted(os.listdir(layouts_src_dir)):
+                if entry.endswith(".json"):
+                    src = os.path.join(layouts_src_dir, entry)
+                    if os.path.isfile(src):
+                        _copy_file(src, os.path.join(bundle_dir, "layouts", entry))
+
+        bin_sha = sha256_file(bin_dst)
+        web_sha = sha256_tree(web_dst)
+        unlock_token_path = _ensure_unlock_token(user)
 
         run_sh_path = os.path.join(bundle_dir, "run.sh")
         with open(run_sh_path, "w", encoding="utf-8") as f:
-            f.write(_render_run_sh(prefix, port, layout_name, nt_team, nt_host, nt_port))
+            f.write(_render_run_sh(
+                prefix,
+                port,
+                layout_name,
+                nt_team,
+                nt_host,
+                nt_port,
+                bundle_id=bundle_id,
+                binary_sha256=bin_sha,
+                is_macos=is_darwin,
+                unlock_token_file=unlock_token_path,
+            ))
         os.chmod(run_sh_path, 0o755)
 
         # Warm-up & self-check: run --help from final path so macOS pays its
@@ -1785,8 +2686,6 @@ def _install_bundle_from_parts(
                 f"{(probe.stderr or probe.stdout).strip()}"
             )
 
-        bin_sha = sha256_file(bin_dst)
-        web_sha = sha256_tree(web_dst)
         manifest = {
             "bundle_id": bundle_id,
             "git_revision": git_revision,
@@ -1804,6 +2703,8 @@ def _install_bundle_from_parts(
             "sign_identity": sign_used,
             "installed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
+        if is_darwin:
+            manifest["app_bundle"] = "FRCVisionServer.app"
         with open(os.path.join(bundle_dir, "bundle_manifest.json"), "w", encoding="utf-8") as f:
             json.dump(manifest, f, indent=2, sort_keys=True)
             f.write("\n")
@@ -1820,6 +2721,11 @@ def _install_bundle_from_parts(
             if old_target and os.path.exists(os.path.join(prefix, old_target) if not os.path.isabs(old_target) else old_target):
                 _atomic_symlink(old_target, prev_link)
         _atomic_symlink(os.path.join("bundles", bundle_id), cur_link)
+        if is_darwin:
+            _atomic_symlink(
+                os.path.join("current", "FRCVisionServer.app"),
+                os.path.join(prefix, "FRCVisionServer.app"),
+            )
 
         return {
             "ok": True,
@@ -1889,14 +2795,15 @@ def verb_remote_build(req: Dict[str, Any]) -> Dict[str, Any]:
         f"--experimental_disk_cache_gc_max_size={max_gb}G",
         "-c", "opt",
     ]
+    nofetch = bool(req.get("nofetch"))
+    build_argv = [bazel_bin, "build"] + (["--nofetch"] if nofetch else []) + base_flags + ["//server:vision_server"]
 
-    log("building //server:vision_server (-c opt) on target host...")
-    p = run_cmd([bazel_bin, "build"] + base_flags + ["//server:vision_server"],
-                timeout=None, env=env, cwd=repo_dir, capture=False)
+    log("building //server:vision_server (-c opt" + (", --nofetch" if nofetch else "") + ") on target host...")
+    p = run_cmd(build_argv, timeout=None, env=env, cwd=repo_dir, capture=False)
     if p.returncode != 0:
         return {"ok": False, "error": f"bazel build //server:vision_server failed (exit {p.returncode})"}
 
-    if req.get("verify_nofetch"):
+    if req.get("verify_nofetch") and not nofetch:
         log("verifying offline --nofetch rebuild...")
         p2 = run_cmd([bazel_bin, "build", "--nofetch"] + base_flags + ["//server:vision_server"],
                      timeout=None, env=env, cwd=repo_dir, capture=False)
@@ -1959,7 +2866,12 @@ def verb_rollback(req: Dict[str, Any]) -> Dict[str, Any]:
     if not os.path.isdir(prev_abs):
         return {"ok": False, "error": f"previous bundle directory missing: {prev_abs}"}
 
-    prev_bin = os.path.join(prev_abs, "vision_server")
+    prev_app_bin = os.path.join(prev_abs, "FRCVisionServer.app", "Contents", "MacOS", "vision_server")
+    prev_flat_bin = os.path.join(prev_abs, "vision_server")
+    if host_os() == "Darwin" and os.path.exists(prev_app_bin):
+        prev_bin = prev_app_bin
+    else:
+        prev_bin = prev_flat_bin
     try:
         check_binary_arch(prev_bin, host_os(), host_arch())
     except RuntimeError as exc:
@@ -1970,6 +2882,15 @@ def verb_rollback(req: Dict[str, Any]) -> Dict[str, Any]:
 
     _atomic_symlink(prev_raw, cur_link)
     _atomic_symlink(cur_raw, prev_link)
+    if host_os() == "Darwin":
+        app_link = os.path.join(prefix, "FRCVisionServer.app")
+        if os.path.isdir(os.path.join(prefix, "current", "FRCVisionServer.app")):
+            _atomic_symlink(os.path.join("current", "FRCVisionServer.app"), app_link)
+        elif os.path.islink(app_link):
+            try:
+                os.unlink(app_link)
+            except OSError:
+                pass
     _, manifest = read_current_bundle_manifest(prefix)
     return {
         "ok": True,
@@ -2054,6 +2975,7 @@ def verb_gate_and_restart(req: Dict[str, Any]) -> Dict[str, Any]:
         }
 
     pre_pid = (gate.get("runtime") or {}).get("pid")
+    _ensure_unlock_token(user)
     sysname = host_os()
 
     if sysname == "Darwin":
@@ -2144,22 +3066,136 @@ def verb_gate_and_restart(req: Dict[str, Any]) -> Dict[str, Any]:
     return {"ok": False, "error": f"unsupported OS for service restart: {sysname}"}
 
 
+def _expected_nt_address(
+    nt_host: str = "",
+    nt_team: Optional[int] = None,
+    nt_port: int = 5810,
+) -> str:
+    if nt_host:
+        return f"{nt_host}:{nt_port}"
+    if nt_team is not None and not isinstance(nt_team, bool):
+        t = int(nt_team)
+        if t > 0:
+            return f"10.{t // 100}.{t % 100}.2:{nt_port}"
+    return ""
+
+
+def _check_functional_api_state(
+    state: Dict[str, Any],
+    expected_bundle_id: str,
+    expected_binary_sha256: str,
+    allow_no_camera: bool,
+    expected_nt_address: str = "",
+    allow_no_nt: bool = False,
+) -> Optional[str]:
+    """Validate live /api/state identity, active camera frames, and NT4 status."""
+    reported_bundle = state.get("bundle_id")
+    if expected_bundle_id:
+        if not isinstance(reported_bundle, str) or not reported_bundle:
+            return f"live /api/state missing bundle_id (expected {expected_bundle_id!r})"
+        if reported_bundle != expected_bundle_id:
+            return f"live /api/state bundle_id={reported_bundle!r} != expected {expected_bundle_id!r}"
+
+    reported_sha = state.get("binary_sha256")
+    if expected_binary_sha256:
+        if not isinstance(reported_sha, str) or not reported_sha:
+            return f"live /api/state missing binary_sha256 (expected {expected_binary_sha256!r})"
+        if reported_sha != expected_binary_sha256:
+            return f"live /api/state binary_sha256={reported_sha!r} != expected {expected_binary_sha256!r}"
+
+    if not allow_no_camera:
+        cams = state.get("cameras")
+        if not isinstance(cams, list):
+            return "live /api/state missing cameras list"
+        enabled_cams = [
+            c for c in cams
+            if isinstance(c, dict)
+            and c.get("enabled") is not False
+            and str(c.get("status") or "") != "disabled"
+        ]
+        if not enabled_cams:
+            return "live /api/state reports no active enabled cameras (pass --allow-no-camera to bypass)"
+        for cam in enabled_cams:
+            os_fault = str(cam.get("os_fault") or "")
+            cam_status = str(cam.get("status") or "")
+            cam_name = str(cam.get("name") or cam.get("stable_key") or cam.get("camera_id") or "camera")
+            if os_fault in ("permission_denied", "open_failed", "device_in_use") or cam_status == "fault":
+                msg = str(cam.get("fault_message") or "")
+                return f"camera {cam_name!r} fault (status={cam_status}, os_fault={os_fault}" + (f": {msg}" if msg else "") + ")"
+            if cam_status not in ("ok", "degraded"):
+                return f"camera {cam_name!r} unhealthy (status={cam_status!r})"
+            captured = int(cam.get("frames_captured") or 0)
+            processed = int(cam.get("frames_processed") or 0)
+            if captured <= 0 or processed <= 0:
+                return (
+                    f"camera {cam_name!r} has not captured/processed frames yet "
+                    f"(frames_captured={captured}, frames_processed={processed})"
+                )
+
+    nt4 = state.get("nt4")
+    if expected_nt_address and not allow_no_nt:
+        if not isinstance(nt4, dict):
+            return "live /api/state missing nt4 object"
+        if nt4.get("enabled") is not True:
+            return "live /api/state nt4 is disabled despite configured target"
+        addr = str(nt4.get("resolved_address") or "").strip()
+        if addr != expected_nt_address:
+            return f"live /api/state nt4 resolved_address={addr!r} != expected {expected_nt_address!r}"
+        if nt4.get("connected") is not True:
+            return f"live /api/state nt4 not connected to {expected_nt_address} (connected={nt4.get('connected')!r})"
+    elif "nt4" in state:
+        if not isinstance(nt4, dict):
+            return "live /api/state nt4 field is not an object"
+        if nt4.get("enabled") is True:
+            addr = str(nt4.get("resolved_address") or "").strip()
+            if not addr:
+                return "live /api/state nt4 enabled without resolved_address"
+    return None
+
+
 def verb_verify_service(req: Dict[str, Any]) -> Dict[str, Any]:
-    """Poll /api/state after restart and verify bundle identity and healthy startup."""
+    """Poll /api/state after restart and verify bundle identity, cameras, NT4, and auto-rollback."""
     prefix = validate_prefix(req.get("prefix") or "/opt/frc-vision")
     user = resolve_vision_user(req)
     port = validate_port(req.get("port") or 5805, "port")
     expected_bundle_id = str(req.get("expected_bundle_id") or "")
     pre_pid = req.get("pre_pid")
     timeout_s = float(req.get("timeout_s") or 15.0)
+    allow_no_camera = bool(req.get("allow_no_camera"))
+    allow_no_nt = bool(req.get("allow_no_nt"))
+    auto_rollback = bool(req.get("auto_rollback"))
 
     _, manifest = read_current_bundle_manifest(prefix)
+    expected_sha = str(req.get("expected_binary_sha256") or (manifest or {}).get("binary_sha256") or "")
+    expected_nt_address = str(req.get("expected_nt_address") or "").strip()
+    if not expected_nt_address:
+        expected_nt_address = _expected_nt_address(
+            nt_host=str(req.get("nt_host") or (manifest or {}).get("nt_host") or ""),
+            nt_team=req.get("nt_team") if req.get("nt_team") is not None else (manifest or {}).get("nt_team"),
+            nt_port=int(req.get("nt_port") or (manifest or {}).get("nt_port") or 5810),
+        )
+
+    def _fail_with_optional_rollback(err_msg: str) -> Dict[str, Any]:
+        out: Dict[str, Any] = {"ok": False, "error": err_msg, "manifest": manifest, "rolled_back": False}
+        if auto_rollback and os.path.lexists(os.path.join(prefix, "previous")):
+            rb = verb_rollback({"prefix": prefix, "user": user, "port": port, "force": True})
+            out["rollback"] = rb
+            if rb.get("ok"):
+                out["rolled_back"] = True
+                if host_os() == "Darwin" or os.geteuid() == 0:
+                    out["rollback_restart"] = verb_gate_and_restart({
+                        "prefix": prefix,
+                        "user": user,
+                        "port": port,
+                        "enable_boot": False,
+                        "force": True,
+                    })
+        return out
+
     if expected_bundle_id and (not manifest or manifest.get("bundle_id") != expected_bundle_id):
-        return {
-            "ok": False,
-            "error": f"current bundle mismatch: expected {expected_bundle_id!r}, got {(manifest or {}).get('bundle_id')!r}",
-            "manifest": manifest,
-        }
+        return _fail_with_optional_rollback(
+            f"current bundle mismatch: expected {expected_bundle_id!r}, got {(manifest or {}).get('bundle_id')!r}"
+        )
 
     deadline = time.monotonic() + timeout_s
     last_err = "timed out waiting for vision_server /api/state"
@@ -2174,19 +3210,30 @@ def verb_verify_service(req: Dict[str, Any]) -> Dict[str, Any]:
                 is_fresh = (pid is not None) and (pid != pre_pid)
             else:
                 is_fresh = (pid is not None) and (uptime is None or uptime_fresh)
-            if is_fresh:
-                return {
-                    "ok": True,
-                    "runtime": rt,
-                    "manifest": manifest,
-                    "live_state": state,
-                }
-            last_err = f"old process pid={pid} still answering (pre_pid={pre_pid}, uptime={uptime}s)"
+            if not is_fresh:
+                last_err = f"old process pid={pid} still answering (pre_pid={pre_pid}, uptime={uptime}s)"
+            else:
+                func_err = _check_functional_api_state(
+                    state,
+                    expected_bundle_id=expected_bundle_id,
+                    expected_binary_sha256=expected_sha,
+                    allow_no_camera=allow_no_camera,
+                    expected_nt_address=expected_nt_address,
+                    allow_no_nt=allow_no_nt,
+                )
+                if func_err is None:
+                    return {
+                        "ok": True,
+                        "runtime": rt,
+                        "manifest": manifest,
+                        "live_state": state,
+                    }
+                last_err = func_err
         else:
             last_err = err or f"service running={rt.get('running')} HTTP={code}"
         time.sleep(0.5)
 
-    return {"ok": False, "error": last_err, "manifest": manifest}
+    return _fail_with_optional_rollback(last_err)
 
 
 # --- Logs & clean verbs ------------------------------------------------------
@@ -2286,14 +3333,43 @@ def verb_clean(req: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def verb_ensure_signing(req: Dict[str, Any]) -> Dict[str, Any]:
+    """Ensure local macOS code signing identity & unlocked keychain exist."""
+    if host_os() != "Darwin":
+        return {"ok": True, "unmanaged": True, "detail": "codesigning is not used on Linux"}
+    user = resolve_vision_user(req)
+    req_id = validate_sign_identity(str(req.get("sign_identity") or "auto"))
+    if req_id == "-":
+        return {"ok": True, "sign_identity": "-", "detail": "ad-hoc signing selected"}
+    target_id = DEFAULT_SIGN_IDENTITY_NAME if req_id in ("", "auto") else req_id
+    err, used_id, kc_path = ensure_local_signing_identity(
+        user,
+        identity_name=target_id,
+    )
+    if err:
+        return {"ok": False, "error": err}
+    return {"ok": True, "sign_identity": used_id, "keychain": kc_path}
+
+
+def verb_recover_network(req: Dict[str, Any]) -> Dict[str, Any]:
+    """Recover any persisted unconfirmed network transactions."""
+    actions = recover_pending_network_transactions(
+        tx_dir=req.get("tx_dir"),
+        assume_boot=bool(req.get("assume_boot")),
+    )
+    return {"ok": True, "actions": actions}
+
+
 # --- CLI dispatch ------------------------------------------------------------
 
 VERBS: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
     "probe": verb_probe,
     "apply": verb_apply,
     "setup-build-host": verb_setup_build_host,
+    "ensure-signing": verb_ensure_signing,
     "apply-network": verb_apply_network,
     "confirm-network": verb_confirm_network,
+    "recover-network": verb_recover_network,
     "install": verb_install,
     "remote-build": verb_remote_build,
     "rollback": verb_rollback,
@@ -2310,6 +3386,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         return _run_rollback_timer(args_list[1], int(args_list[2]))
     if len(args_list) >= 4 and args_list[0] == "_commit-network":
         return _run_commit_network(args_list[1], int(args_list[2]), int(args_list[3]))
+    if len(args_list) >= 1 and args_list[0] == "_recover-network":
+        recover_pending_network_transactions(assume_boot=True)
+        return 0
 
     p = argparse.ArgumentParser(prog="vision_agent")
     p.add_argument("verb", choices=sorted(VERBS.keys()))

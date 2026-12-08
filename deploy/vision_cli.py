@@ -9,7 +9,7 @@ Reads static host facts from ./deploy.toml in the vision repository root
 (separate from runtime /opt/frc-vision/config/vision_config.json calibrations).
 
 Verbs:
-  provision  Harden coprocessor, SSH key, build tools, and optional --network
+  provision  Harden coprocessor, SSH key, signing cert, build tools, and --network
   deploy     Build (auto push vs remote-build), gate, install, restart, verify
   status     Inspect service, bundle manifest, GPU, cameras, NT4, and Match Lock
   check      Read-only host audit with exact fix commands
@@ -17,6 +17,7 @@ Verbs:
   logs       Tail vision_server stdout/stderr logs (read-only)
   fetch      Copy logs + vision_config.json backup (+ optional --recordings)
   clean      Preview sizes and prune old bundles & build caches (never config/logs/recordings)
+  setup-signing  Create & unlock local macOS code signing identity for TCC persistence
 """
 
 import argparse
@@ -38,13 +39,13 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
-HOST_RE = re.compile(r"^(?:[a-z_][a-z0-9_-]{0,31}@)?[A-Za-z0-9][A-Za-z0-9._-]{0,252}$")
-USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
-HOSTNAME_RE = re.compile(r"^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$")
-IFACE_RE = re.compile(r"^[A-Za-z0-9 ._/-]{1,64}$")
-SAFE_PATH_RE = re.compile(r"^[A-Za-z0-9._/+:-]+$")
-LAYOUT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.json$")
-SIGN_ID_RE = re.compile(r"^[A-Za-z0-9 .,:_()/@+-]{1,128}$")
+HOST_RE = re.compile(r"^(?:[a-z_][a-z0-9_-]{0,31}@)?[A-Za-z0-9][A-Za-z0-9._-]{0,252}\Z")
+USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}\Z")
+HOSTNAME_RE = re.compile(r"^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\Z")
+IFACE_RE = re.compile(r"^[A-Za-z0-9 ._/-]{1,64}\Z")
+SAFE_PATH_RE = re.compile(r"^[A-Za-z0-9._/+:-]+\Z")
+LAYOUT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.json\Z")
+SIGN_ID_RE = re.compile(r"^[A-Za-z0-9 .,:_()/@+-]{1,128}\Z")
 
 KNOWN_SECTIONS: Dict[str, set] = {
     "robot": {"team"},
@@ -219,16 +220,20 @@ def _check_local_subnet_reachable(target_ip: str, target_mask: str) -> None:
     target_addr = ipaddress.IPv4Address(target_ip)
     target_net = ipaddress.IPv4Network(f"{target_ip}/{target_mask}", strict=False)
     local_nets = _local_ipv4_networks()
-    if not local_nets:
-        return
-    for ln in local_nets:
+    non_loopback = [ln for ln in local_nets if not ln.is_loopback]
+    if not non_loopback:
+        raise ValueError(
+            f"--network targets {target_ip}/{target_net.prefixlen}, but no local non-loopback IPv4 "
+            f"networks were detected (connect to the target subnet or set VISION_SKIP_SUBNET_CHECK=1 to bypass)."
+        )
+    for ln in non_loopback:
         if target_addr in ln or ln.overlaps(target_net):
             return
-    shown = ", ".join(sorted({str(n) for n in local_nets if not n.is_loopback})) or "none"
+    shown = ", ".join(sorted({str(n) for n in non_loopback}))
     raise ValueError(
         f"--network targets {target_ip}/{target_net.prefixlen}, which is not on any local interface "
-        f"(local subnets: {shown}). Re-run without --network on your shop LAN, or configure a local "
-        f"IP on {target_net} before applying the static FRC address."
+        f"(local subnets: {shown}). Re-run without --network on your shop LAN, configure a local "
+        f"IP on {target_net}, or set VISION_SKIP_SUBNET_CHECK=1 (e.g. WSL2 NAT) before applying."
     )
 
 
@@ -274,13 +279,13 @@ def parse_deploy_toml(text: str) -> Dict[str, Any]:
             raise ValueError(f"deploy.toml:{lineno}: key outside section")
         k = k.strip()
         vs = v.strip()
-        if not re.match(r"^[a-z_][a-z0-9_]*$", k):
+        if not re.match(r"^[a-z_][a-z0-9_]*\Z", k):
             raise ValueError(f"deploy.toml:{lineno}: invalid key {k!r}")
         if k in cur:
             raise ValueError(f"deploy.toml:{lineno}: duplicate key {k!r}")
         if vs in ("true", "false"):
             val: Any = (vs == "true")
-        elif re.match(r"^-?\d+$", vs):
+        elif re.match(r"^-?\d+\Z", vs):
             val = int(vs)
         elif vs.startswith('"') and vs.endswith('"'):
             val = json.loads(vs)
@@ -340,8 +345,9 @@ def resolve_config(
         validate_ipv4_host(nt_host, "nt_host")
     nt_port = validate_port(v_sec.get("nt_port", 5810), "nt_port")
     layout = validate_layout_name(str(v_sec.get("layout") or "2026-rebuilt-welded.json"))
+    raw_sign = v_sec.get("sign_identity")
     sign_identity = validate_sign_identity(
-        sign_override if sign_override is not None else str(v_sec.get("sign_identity") or "")
+        sign_override if sign_override is not None else (str(raw_sign) if raw_sign is not None else "auto")
     )
     build_host = bool(v_sec.get("build_host", True))
     disk_cache_max_gb = int(v_sec.get("disk_cache_max_gb", 20))
@@ -886,6 +892,15 @@ def _display_host(target: str, default_user: str = "") -> str:
     return bare
 
 
+def _expected_nt_address(cfg: Dict[str, Any]) -> str:
+    if cfg.get("nt_host"):
+        return f"{cfg['nt_host']}:{cfg['nt_port']}"
+    if cfg.get("team"):
+        t = int(cfg["team"])
+        return f"10.{t // 100}.{t % 100}.2:{cfg['nt_port']}"
+    return ""
+
+
 def _select_deploy_mode(requested_mode: str, target_os: str, target_arch: str) -> str:
     if requested_mode != "auto":
         return requested_mode
@@ -993,6 +1008,7 @@ def cmd_provision(args: argparse.Namespace, repo_dir: str) -> int:
             "hostname": cfg["hostname"] if do_network else "",
             "competition_radios_off": bool(args.radios_off),
             "build_host": build_host,
+            "sign_identity": cfg["sign_identity"],
             "ssh_public_key": pubkey,
             "ssh_connection": s0.get("ssh_connection", ""),
         }
@@ -1117,12 +1133,17 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
         else (f"--nt-team {cfg['team']} (port {cfg['nt_port']})" if cfg["team"] else f"default localhost:{cfg['nt_port']}")
     )
 
+    sign_desc = (
+        "auto (FRC Vision Local Signer)"
+        if cfg["sign_identity"] == "auto"
+        else (cfg["sign_identity"] or "ad-hoc (com.frc.vision.server)")
+    )
     plan = [
         f"Target vision host: {target} (prefix {cfg['prefix']}, HTTP :{cfg['port']}, NT4 {nt_desc})",
         f"Source revision:    {git_rev[:12] or 'nogit'}" + (" (dirty)" if git_dirty else ""),
         f"Web UI:             {'reuse existing web/dist (--skip-web)' if args.skip_web else 'build locally via pnpm build'}",
-        f"Build mode:         {args.mode} (auto: push on matching OS/arch, remote-build across OS/arch)",
-        f"Layout & signing:   {cfg['layout']}, sign={cfg['sign_identity'] or 'ad-hoc (com.frc.vision.server)'}",
+        f"Build mode:         {args.mode}" + (" --nofetch" if args.nofetch else "") + " (auto: push on matching OS/arch, remote-build across OS/arch)",
+        f"Layout & signing:   {cfg['layout']}, sign={sign_desc}",
         "Safety gate:        refuse if Match Lock ON or unsaved Web UI changes (override with --force)",
         "Activation:         " + ("install only (--no-restart)" if args.no_restart else ("install + enable boot + kickstart + live /api/state verify" if args.enable_boot else "install + kickstart + live /api/state verify")),
     ]
@@ -1176,8 +1197,9 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
         }
 
         if mode == "push":
-            say("building //server:vision_server (-c opt) locally...")
-            pb = subprocess.run(["bazel", "build", "-c", "opt", "//server:vision_server"], cwd=repo_dir)
+            say("building //server:vision_server (-c opt" + (", --nofetch" if args.nofetch else "") + ") locally...")
+            build_cmd = ["bazel", "build"] + (["--nofetch"] if args.nofetch else []) + ["-c", "opt", "//server:vision_server"]
+            pb = subprocess.run(build_cmd, cwd=repo_dir)
             if pb.returncode != 0:
                 fail(f"local bazel build failed (exit {pb.returncode})")
                 return 1
@@ -1200,6 +1222,7 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
                 repo_name=repo_name,
                 disk_cache_max_gb=cfg["disk_cache_max_gb"],
                 verify_nofetch=False,
+                nofetch=bool(args.nofetch),
                 install=True,
             )
             inst = ssh.call_agent("remote-build", rb_req, use_sudo=False, timeout=None, stream_output=True)
@@ -1208,6 +1231,7 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
             fail(inst.get("error") or "install failed")
             return 1
         bundle_id = str(inst.get("bundle_id") or "")
+        expected_sha = str((inst.get("manifest") or {}).get("binary_sha256") or "")
         say(f"installed bundle {bundle_id} (config/logs/recordings preserved)")
 
         if args.no_restart:
@@ -1240,6 +1264,11 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
                 "user": eff_user,
                 "port": cfg["port"],
                 "expected_bundle_id": bundle_id,
+                "expected_binary_sha256": expected_sha,
+                "expected_nt_address": _expected_nt_address(cfg),
+                "allow_no_camera": bool(args.allow_no_camera),
+                "allow_no_nt": bool(args.allow_no_nt),
+                "auto_rollback": True,
                 "pre_pid": rres.get("pre_pid"),
                 "timeout_s": 15.0,
             },
@@ -1247,7 +1276,49 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
             timeout=30.0,
         )
         if not vres.get("ok"):
-            fail(f"post-restart verification failed: {vres.get('error')}")
+            if vres.get("rolled_back"):
+                rb = vres.get("rollback") or {}
+                rb_restart = vres.get("rollback_restart") or {}
+                if not rb_restart.get("ok"):
+                    r_rb = ssh.call_agent(
+                        "gate-and-restart",
+                        {"prefix": cfg["prefix"], "user": eff_user, "port": cfg["port"], "enable_boot": False, "force": True},
+                        use_sudo=need_sudo_restart,
+                        timeout=60.0,
+                    )
+                    if not r_rb.get("ok"):
+                        fail(
+                            f"post-restart verification failed ({vres.get('error')}); "
+                            f"auto-rolled back to {rb.get('current', 'previous')} "
+                            f"but restart failed: {r_rb.get('error')}"
+                        )
+                        return 1
+                fail(
+                    f"post-restart verification failed ({vres.get('error')}); "
+                    f"auto-rolled back to {rb.get('current', 'previous')}"
+                )
+            elif inst.get("previous"):
+                warn(f"post-restart verification failed ({vres.get('error')}); rolling back to previous bundle...")
+                rb = ssh.call_agent(
+                    "rollback",
+                    {"prefix": cfg["prefix"], "user": eff_user, "port": cfg["port"], "force": True},
+                    use_sudo=False,
+                )
+                if rb.get("ok"):
+                    ssh.call_agent(
+                        "gate-and-restart",
+                        {"prefix": cfg["prefix"], "user": eff_user, "port": cfg["port"], "enable_boot": False, "force": True},
+                        use_sudo=need_sudo_restart,
+                        timeout=60.0,
+                    )
+                    fail(
+                        f"post-restart verification failed ({vres.get('error')}); "
+                        f"rolled back to {rb.get('current', inst.get('previous'))}"
+                    )
+                else:
+                    fail(f"post-restart verification failed ({vres.get('error')}); rollback also failed: {rb.get('error')}")
+            else:
+                fail(f"post-restart verification failed: {vres.get('error')}")
             return 1
         _print_live_summary(cfg, vres.get("live_state"), vres.get("manifest"), vres.get("runtime"))
         disp_host = _display_host(target, cfg["ssh_user"])
@@ -1384,10 +1455,16 @@ def cmd_rollback(args: argparse.Namespace, repo_dir: str) -> int:
                 "user": eff_user,
                 "port": cfg["port"],
                 "expected_bundle_id": str(manifest.get("bundle_id") or ""),
+                "expected_binary_sha256": str(manifest.get("binary_sha256") or ""),
+                "expected_nt_address": _expected_nt_address(cfg),
+                "allow_no_camera": bool(args.allow_no_camera),
+                "allow_no_nt": bool(args.allow_no_nt),
+                "auto_rollback": False,
                 "pre_pid": rres.get("pre_pid"),
                 "timeout_s": 15.0,
             },
             use_sudo=False,
+            timeout=30.0,
         )
         if not vres.get("ok"):
             fail(f"verification after rollback failed: {vres.get('error')}")
@@ -1481,6 +1558,39 @@ def cmd_clean(args: argparse.Namespace, repo_dir: str) -> int:
         return 0
 
 
+def cmd_setup_signing(args: argparse.Namespace, repo_dir: str) -> int:
+    cfg = resolve_config(repo_dir, host_override=args.host, sign_override=args.sign)
+    if not cfg["address"]:
+        cfg["address"] = require_fact(
+            cfg, "vision_host", "address", "Vision host IP or SSH host", "10.0.0.253", validate_host
+        )
+    target = _ssh_target(cfg)
+    eff_user, _ = _split_user_host(target, cfg["ssh_user"])
+    if args.dry_run:
+        say(f"dry-run: would create & unlock local macOS codesigning identity ({cfg['sign_identity']}) on {target}")
+        return 0
+    with SshSession(target) as ssh:
+        s0 = ssh.stage0_probe()
+        if not eff_user and s0.get("user"):
+            eff_user = validate_user(str(s0["user"]))
+        if s0["os"] != "Darwin":
+            say(f"signing setup skipped: {target} is {s0['os']} (macOS only)")
+            return 0
+        res = ssh.call_agent(
+            "ensure-signing",
+            {"user": eff_user, "sign_identity": cfg["sign_identity"]},
+            use_sudo=False,
+            timeout=60.0,
+        )
+        if not res.get("ok"):
+            fail(res.get("error") or "ensure-signing failed")
+            return 1
+        say(_green(f"signing identity ready on {target}: {res.get('sign_identity')}"))
+        if res.get("keychain"):
+            say(f"keychain: {res['keychain']} (first deploy with this identity requires one user Allow click at the screen for Camera TCC)")
+        return 0
+
+
 # --- CLI parser --------------------------------------------------------------
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1504,6 +1614,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_dep.add_argument("--enable-boot", action="store_true", help="Write/update LaunchAgent or systemd unit and start")
     p_dep.add_argument("--no-restart", action="store_true", help="Install bundle as current without restarting service")
     p_dep.add_argument("--skip-web", action="store_true", help="Reuse existing web/dist instead of running pnpm build")
+    p_dep.add_argument("--nofetch", action="store_true", help="Build offline without fetching Bazel dependencies")
+    p_dep.add_argument("--allow-no-camera", action="store_true", help="Allow post-deploy verification even if cameras report fault/absent")
+    p_dep.add_argument("--allow-no-nt", action="store_true", help="Allow post-deploy verification even if NT4 server is not connected")
     p_dep.add_argument("--sign", default=None, help="macOS codesign identity (overrides deploy.toml sign_identity)")
     p_dep.add_argument("--allow-dirty", action="store_true", help="Allow deploying with uncommitted local edits")
     p_dep.add_argument("--force", action="store_true", help="Override Match Lock / unsaved Web UI changes safety gate")
@@ -1520,6 +1633,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_rb = sub.add_parser("rollback", help="Safe pre-gated atomic rollback to previous bundle + live verify")
     p_rb.add_argument("host", nargs="?", default=None)
     p_rb.add_argument("--no-restart", action="store_true")
+    p_rb.add_argument("--allow-no-camera", action="store_true")
+    p_rb.add_argument("--allow-no-nt", action="store_true")
     p_rb.add_argument("--force", action="store_true")
     p_rb.add_argument("--dry-run", action="store_true")
 
@@ -1540,6 +1655,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_clean.add_argument("--yes", action="store_true")
     p_clean.add_argument("--dry-run", action="store_true")
 
+    p_sign = sub.add_parser("setup-signing", help="Create & unlock local macOS code signing identity for TCC persistence")
+    p_sign.add_argument("host", nargs="?", default=None)
+    p_sign.add_argument("--sign", default=None, help="Override sign_identity (default: deploy.toml / auto)")
+    p_sign.add_argument("--dry-run", action="store_true")
+
     return p
 
 
@@ -1556,6 +1676,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "logs": cmd_logs,
         "fetch": cmd_fetch,
         "clean": cmd_clean,
+        "setup-signing": cmd_setup_signing,
     }
     try:
         return handlers[args.verb](args, repo_dir)

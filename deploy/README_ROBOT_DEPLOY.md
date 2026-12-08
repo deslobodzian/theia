@@ -2,7 +2,7 @@
 
 Production deployment guide for running standalone `vision_server` on a headless Apple Silicon Mac mini (or Linux coprocessor) with Arducam OV9281 / UVC global-shutter USB cameras, publishing AprilTag poses over **NetworkTables 4.1** to **WPILib SystemCore** or **RoboRIO**.
 
-Designed to coexist cleanly with future [`talOS`](https://github.com/deslobodzian/talOS) robot deployments on the same Mac mini: standalone vision lives strictly under `/opt/frc-vision` and uses the same competition-hardened macOS `pmset` / update / storage rules as `talOS`.
+Designed to coexist cleanly with future [`talOS`](https://github.com/deslobodzian/talOS) robot deployments on the same Mac mini: standalone vision lives strictly under `/opt/frc-vision` and uses the same competition-hardened macOS `pmset` / update / storage rules as `talOS`. Measured M4 hardware, Metal GPU, and `.app` deployment verification results are recorded in [BENCH.md](../BENCH.md).
 
 ## 1. Network & FMS Port Plan
 
@@ -22,6 +22,16 @@ Complete these four clicks once on a freshly unboxed Mac mini:
 4. **Auto-Login ON**: `System Settings > Users & Groups > Automatically log in as: <user>` so `~/Library/LaunchAgents/com.frc.vision.plist` runs inside an **Aqua GUI user session**.
    > Do **not** install `vision_server` as a root `LaunchDaemon` in `/Library/LaunchDaemons/` — macOS TCC blocks `AVFoundation` camera capture outside an Aqua user session.
 
+### Laptop Prerequisites
+
+On your Linux, WSL2, or macOS operator laptop:
+- Git checkout of `vision` with `third_party/gpu-apriltags` initialized (`git submodule update --init --recursive`)
+- `python3` (3.9+), `ssh`, and `rsync`
+- `pnpm` (builds the zero-CDN `web/dist` locally; no Node.js is installed on the Mini)
+- `bazel` / `bazelisk` (only needed if deploying from matching OS/arch via `--mode push`; Linux/WSL2 automatically compiles natively on the Mac mini via `--mode remote-build`)
+
+Set your FRC team number in [deploy.toml](../deploy.toml) (`[robot] team = 5687` or `[vision_host] nt_host = "10.TE.AM.2"`) before your first deploy so NT4 publishes to your robot instead of `127.0.0.1`.
+
 ## 3. Universal Provisioning & Deployment (`./vision`)
 
 All provisioning, building, deployment, rollback, and operations run from your Linux, WSL2, or macOS laptop via **`./vision`** ([deploy/vision_cli.py](vision_cli.py) + stdlib Python 3.9+ [deploy/vision_agent.py](vision_agent.py)), reading static host facts from [deploy.toml](../deploy.toml) (separate from live `/opt/frc-vision/config/vision_config.json`, which is **never** overwritten):
@@ -32,33 +42,37 @@ All provisioning, building, deployment, rollback, and operations run from your L
 ./vision provision <user>@<mini-ip>
 
 # 2. Build web UI locally (no Node/pnpm needed on Mini), compile -c opt arm64
-#    vision_server on the Mini, install atomically, enable Aqua LaunchAgent,
-#    and verify live /api/state:
+#    vision_server on the Mini, package & sign FRCVisionServer.app, enable Aqua
+#    LaunchAgent, and verify live /api/state (auto-rolls back on failure):
 ./vision deploy <user>@<mini-ip> --enable-boot
 
-# 3. Inspect live GPU backend, cameras, NT4 sync, Match Lock, and host health
+# 3. Pit offline rebuild (no internet) & status checks:
+./vision deploy <user>@<mini-ip> --nofetch
 ./vision status <user>@<mini-ip>
 ./vision check <user>@<mini-ip>
 ```
 
 ### What `./vision provision` does
-- **Stage 0 (preflight):** Verifies macOS/arm64, FileVault off, and Xcode Command Line Tools (offers headless `softwareupdate` install if CLT is missing).
+- **Stage 0 (preflight):** Verifies macOS/arm64 and Xcode Command Line Tools (offers headless `softwareupdate` install if CLT is missing), and warns if FileVault is still enabled.
 - **Stage 1 (user TTY):** Installs **only** Homebrew + Bazelisk on the Mini (no Node.js, pnpm, or JDK needed on the coprocessor).
-- **Stage 2 (`sudo` hardening):** Installs your SSH public key, applies deterministic `pmset` (`autorestart 1`, `sleep 0`, `displaysleep 0`, `disksleep 0`, `powernap 0`, `standby 0`, `womp 0`, `tcpkeepalive 0`, `ttyskeepawake 1`, `lowpowermode 0`), disables automatic macOS updates (including `SplatEnabled`), Spotlight, Time Machine, App Nap, and CrashReporter dialogs, creates `/opt/frc-vision/{bundles,config,logs,recordings}` owned by the robot user, and checks Auto-Login & USB cameras.
+- **Stage 2 (`sudo` hardening):** Installs your SSH public key, applies deterministic `pmset` (`autorestart 1`, `sleep 0`, `displaysleep 0`, `disksleep 0`, `powernap 0`, `standby 0`, `womp 0`, `tcpkeepalive 0`, `ttyskeepawake 1`, `lowpowermode 0`), disables automatic macOS updates (`AutomaticDownload`, `AutomaticallyInstallMacOSUpdates`, `CriticalUpdateInstall`, `SplatEnabled`, `AutomaticCheckEnabled`, `ConfigDataInstall`), disables Spotlight, Time Machine, App Nap, and CrashReporter dialogs, checks/allows `FRCVisionServer` in the macOS Application Firewall (`socketfilterfw`), creates the isolated `0600` local `"FRC Vision Local Signer"` codesigning keychain in `~/Library/Keychains/frc-vision-signing.keychain-db` (without mutating `/Library/Keychains/System.keychain`), provisions a `0600` Match Lock unlock token at `~/.config/frc-vision/unlock.token`, creates `/opt/frc-vision/{bundles,config,logs,recordings}` owned by the robot user, and checks Auto-Login & USB cameras.
 - **Stage 3 (offline proof):** Syncs `vision` (with `gpu-apriltags`), warms the 20 GB-capped Bazel cache (`~/.cache/frc-vision-bazel-disk`), and verifies an offline `bazel build --nofetch -c opt //server:vision_server` succeeds.
-- **Stage 4 (opt-in `--network`):** Once your laptop is on the robot subnet and `deploy.toml` holds your static `address`/`router`/`hostname`, run `./vision provision <user>@<dhcp-ip> --network --radios-off`. Applies the static Ethernet IP with a 45 s detached auto-rollback timer and non-root confirmation over `HostKeyAlias`.
+- **Stage 4 (opt-in `--network`):** Once your laptop is on the robot subnet and `deploy.toml` holds your static `address`/`router`/`hostname`, run `./vision provision <user>@<dhcp-ip> --network --radios-off`. Verifies your laptop reaches the target subnet (set `VISION_SKIP_SUBNET_CHECK=1` to bypass on WSL2 NAT or routed setups), stores a `0600` root-owned rollback transaction in `/var/db/frc-vision` (`0700` root-owned), applies the static Ethernet IP with a 45 s detached auto-rollback timer, installs a boot-time recovery `LaunchDaemon` (`com.frc.vision.net-recover`) so a power loss inside the 45 s window still rolls back on reboot, restores DHCP even if prior mode was `unknown`, and confirms over `HostKeyAlias` via `<user_home>/.cache/frc-vision/net_ack` without `sudo`.
 
 ### What `./vision deploy` does
-- **Auto-selects build mode (`--mode auto|push|remote-build`):** Compiles locally and pushes when laptop OS/arch matches the coprocessor; automatically builds natively on the Mac mini when deploying from Linux/WSL2/Intel macOS.
+- **Auto-selects build mode (`--mode auto|push|remote-build`):** Compiles locally and pushes when laptop OS/arch matches the coprocessor; automatically builds natively on the Mac mini when deploying from Linux/WSL2/Intel macOS. Pass `--nofetch` in competition pits with no internet.
 - **Safety gate:** Queries `http://127.0.0.1:5805/api/state` before build, install, and restart — refuses when **Match Lock** is ON or **unsaved Web UI edits** exist in RAM (override with `--force`).
-- **Offline codesigning:** Signs `vision_server` offline (never passes `--timestamp`, which fails without internet in competition pits). Configure `sign_identity` in `deploy.toml` (e.g. a local self-signed Keychain cert or Developer ID) to preserve macOS TCC Camera approval across rebuilds without clicking **Allow** again.
-- **Atomic versioned bundles:** Installs read-only `/opt/frc-vision/bundles/<stamp>-<rev>/`, warms `--help`, swaps `current`/`previous` atomically, restarts the Aqua LaunchAgent **without `sudo`**, and verifies `/api/state` live.
+- **`.app` bundle & offline codesigning:** On macOS, packages `bundles/<id>/FRCVisionServer.app` (`CFBundleIdentifier = com.frc.vision.server`, `Info.plist`, `Resources/{web/dist,layouts}`), maintains `/opt/frc-vision/FRCVisionServer.app -> current/FRCVisionServer.app`, and signs the `.app` bundle offline with Hardened Runtime + `com.apple.security.device.camera` (never passes `--timestamp`). With `sign_identity = "auto"` in `deploy.toml` (or `./vision setup-signing`), unlocks `~/Library/Keychains/frc-vision-signing.keychain-db` via `security -i` and passes `--keychain` explicitly so macOS TCC Camera approval persists across future deploys.
+- **Atomic bundles & functional verify with auto-rollback:** Installs read-only `/opt/frc-vision/bundles/<stamp>-<rev>/`, warms `--help`, swaps `current`/`previous` atomically, passes `--unlock-token-file ~/.config/frc-vision/unlock.token` and `VISION_BUNDLE_ID` in `run.sh`, restarts the Aqua LaunchAgent **without `sudo`**, and verifies `/api/state` (`bundle_id`, running executable `binary_sha256`, fresh PID, active camera `frames_captured > 0` & `frames_processed > 0` unless `--allow-no-camera`, and `nt4.connected` matching the configured target unless `--allow-no-nt`). If post-deploy verification fails, automatically rolls back to `previous` and restarts it.
 - **Zero state loss:** `/opt/frc-vision/config/vision_config.json`, `/opt/frc-vision/logs/`, and `/opt/frc-vision/recordings/` are never overwritten or deleted by `deploy`, `rollback`, or `clean`.
 
 ### Day-to-Day Operations
 ```sh
 ./vision deploy                     # Build & deploy (uses deploy.toml host)
+./vision deploy --nofetch           # Offline pit build & deploy
 ./vision deploy --allow-dirty       # Deploy with uncommitted local edits
+./vision deploy --allow-no-nt       # Pit/bench deploy without powered robot NT4 server
+./vision setup-signing              # Create/unlock local macOS codesign cert in isolated keychain
 ./vision rollback                   # Instant pre-gated atomic rollback to previous bundle
 ./vision status                     # Live service, GPU, cameras, NT4 sync, Match Lock
 ./vision logs --lines 120           # Read vision_server stdout/stderr logs
@@ -67,7 +81,11 @@ All provisioning, building, deployment, rollback, and operations run from your L
 ```
 
 ### First-Time Camera Permission (TCC) on macOS
-After the first `./vision deploy --enable-boot`, open a screen/Screen Sharing session on the Mini once and click **Allow** if macOS prompts for Camera access for `FRCVisionServer` (`com.frc.vision.server`). Verify it is toggled ON under `System Settings > Privacy & Security > Camera`.
+When deploying `FRCVisionServer.app` for the first time (or after switching to a new signing identity such as `"FRC Vision Local Signer"`), open a screen/Screen Sharing session on the Mini **once** and click **Allow** when macOS prompts for Camera access for `FRCVisionServer` (`com.frc.vision.server`). Verify it is toggled ON under `System Settings > Privacy & Security > Camera`. Because `FRCVisionServer.app` keeps a consistent `CFBundleIdentifier` and signing identity, subsequent `./vision deploy` updates preserve the TCC grant without re-prompting.
+
+### Troubleshooting
+- **Camera `permission_denied` / dark stream after changing signing identity:** Connect to the Mini's screen/Screen Sharing and click **Allow** once for `FRCVisionServer` (or toggle it ON in `System Settings > Privacy & Security > Camera`), then restart (`launchctl kickstart -k gui/$(id -u)/com.frc.vision`). Never bypass TCC or edit TCC databases.
+- **Static IP lockout or WSL2 NAT subnet error during `--network`:** If you lose connectivity after `--network`, wait 45 seconds (or power-cycle the Mini) for automatic rollback to the prior IP/DHCP configuration. On WSL2 in NAT mode where the Linux VM only sees `172.x`, verify your Windows host is on the robot subnet and run `VISION_SKIP_SUBNET_CHECK=1 ./vision provision --network`.
 
 ## 4. Pre-Match Pit Checklist
 
@@ -126,38 +144,51 @@ public class MacMiniVisionConsumer {
     NetworkTable fused = table.getSubTable("fused");
 
     fusedPoseSub = fused.getStructTopic("pose3d", Pose3d.struct)
-        .subscribe(new Pose3d(), PubSubOption.pollStorage(4));
+        .subscribe(new Pose3d(), PubSubOption.pollStorage(8));
     fusedStdDevsSub = fused.getDoubleArrayTopic("stddevs")
-        .subscribe(new double[] {0.08, 0.08, 0.05});
+        .subscribe(new double[] {0.08, 0.08, 0.05}, PubSubOption.pollStorage(8));
     hasTargetSub = fused.getBooleanTopic("has_target").subscribe(false);
     disagreementAlertSub = fused.getBooleanTopic("disagreement_alert").subscribe(false);
 
     // Stream field-relative robot heading back to vision_server for GyroHistory IMU priors
-    gyroPub = table.getStructTopic("gyro_rotation2d", Rotation2d.struct).publish();
+    // keepDuplicates(true) ensures steady stationary heading samples still refresh GyroHistoryBuffer
+    gyroPub = table.getStructTopic("gyro_rotation2d", Rotation2d.struct)
+        .publish(PubSubOption.keepDuplicates(true));
   }
 
   public void periodic(SwerveDrivePoseEstimator estimator, Rotation2d fieldHeading) {
     gyroPub.set(fieldHeading);
+    NetworkTableInstance.getDefault().flush();
 
-    if (!hasTargetSub.get()) return;
-    double[] stddevs = fusedStdDevsSub.get();
-    boolean disagree = disagreementAlertSub.get();
-    double scale = disagree ? 4.0 : 1.0;
+    // Always drain queues so stale poses never linger across has_target / disagreement toggles
+    TimestampedObject<Pose3d>[] poseSamples = fusedPoseSub.readQueue();
+    TimestampedDoubleArray[] stdDevSamples = fusedStdDevsSub.readQueue();
 
-    for (TimestampedObject<Pose3d> sample : fusedPoseSub.readQueue()) {
+    if (!hasTargetSub.get() || disagreementAlertSub.get()) return;
+
+    double[] fallbackStdDevs = fusedStdDevsSub.get();
+    for (TimestampedObject<Pose3d> sample : poseSamples) {
       if (sample.timestamp <= lastTimestampUs) continue;
       lastTimestampUs = sample.timestamp;
 
+      // Match stddevs to the closest timestamped sample (falling back to latest)
+      double[] stddevs = fallbackStdDevs;
+      long bestDt = Long.MAX_VALUE;
+      for (TimestampedDoubleArray sd : stdDevSamples) {
+        long dt = Math.abs(sd.timestamp - sample.timestamp);
+        if (dt < bestDt) {
+          bestDt = dt;
+          stddevs = sd.value;
+        }
+      }
+      if (stddevs.length < 3) continue;
+
       // NT4 server timestamp is already synchronized to SystemCore / RoboRIO FPGA microseconds
       double fpgaTimeSeconds = sample.timestamp * 1e-6;
-      double sx = stddevs.length >= 3 ? stddevs[0] * scale : 0.10;
-      double sy = stddevs.length >= 3 ? stddevs[1] * scale : 0.10;
-      double syaw = stddevs.length >= 3 ? stddevs[2] * scale : 0.08;
-
       estimator.addVisionMeasurement(
           sample.value.toPose2d(),
           fpgaTimeSeconds,
-          VecBuilder.fill(sx, sy, syaw));
+          VecBuilder.fill(stddevs[0], stddevs[1], stddevs[2]));
     }
   }
 }
