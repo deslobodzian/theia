@@ -24,6 +24,7 @@ extern "C" {
 #include "core/gyro_history.hpp"
 #include "core/persistence.hpp"
 #include "core/recording.hpp"
+#include "core/sha256.hpp"
 #include "core/system_health.hpp"
 #if defined(__APPLE__)
 #include "core/capture/uvc_macos.hpp"
@@ -474,7 +475,12 @@ TEST(CalibrationSessionTest, GuidedCoverageAndBrownConradySolve) {
   EXPECT_TRUE(solved.applied_to_config);
   EXPECT_TRUE(solved.apply_rejected_reason.empty());
   EXPECT_LT(solved.record.reproj_error_px, 0.35);
-  EXPECT_EQ(solved.record.quality_label, "Good");
+  EXPECT_EQ(solved.record.quality_label, "Good")
+      << "reproj=" << solved.record.reproj_error_px
+      << " held_out=" << solved.record.held_out_reproj_error_px
+      << " fx_unc=" << solved.record.fx_uncertainty_px
+      << " fy_unc=" << solved.record.fy_uncertainty_px
+      << " max_corner_unc=" << solved.record.max_corner_uncertainty_px;
   EXPECT_FALSE(solved.record.timestamp_iso.empty());
 
   const auto solved_status = session.StatusJson();
@@ -2281,6 +2287,444 @@ TEST(FrameHelperTest, ComputeEffectiveCaptureNsUsesFrameOrModelReadout) {
             96'000'000LL);
   EXPECT_EQ(ComputeEffectiveCaptureNs(frame_explicit, 0.01, 2.0, false),
             100'000'000LL);
+}
+
+// ============================================================================
+// 8. P2-M1a: Field Layout Hash/Version, CV+Schur Calibration, Snapshot Delete,
+//    OpenCV/PhotonVision Import/Export
+// ============================================================================
+
+TEST(Sha256Test, MatchesRfc6234Vectors) {
+  EXPECT_EQ(Sha256Hex(nullptr, 0),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  EXPECT_EQ(Sha256Hex(""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  EXPECT_EQ(Sha256Hex("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  // Two-block RFC 6234 test vector (56 bytes)
+  EXPECT_EQ(
+      Sha256Hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+      "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+}
+
+TEST(FieldLayoutHashTest, DeterministicHashVersionAndSensitivity) {
+  FieldLayout welded;
+  std::string err;
+  ASSERT_TRUE(LoadFieldLayoutFromFile("core/data/2026-rebuilt-welded.json",
+                                      0.1651, &welded, &err))
+      << err;
+  EXPECT_EQ(welded.layout_version, "1");
+  const std::string h_welded = welded.layout_sha256();
+  EXPECT_EQ(h_welded.size(), 64u);
+  EXPECT_EQ(welded.layout_hash_short().size(), 16u);
+  EXPECT_EQ(welded.layout_hash_short(), h_welded.substr(0, 16));
+
+  const auto demo1 = MakeDefaultDemoFieldLayout(0.1651);
+  const auto demo2 = MakeDefaultDemoFieldLayout(0.1651);
+  EXPECT_EQ(demo1.layout_version, "1");
+  EXPECT_EQ(demo1.layout_sha256(), demo2.layout_sha256());
+  EXPECT_NE(demo1.layout_sha256(), h_welded);
+
+  // JSON version / layout_version parsing + tag ordering & quaternion sign invariance.
+  const std::string json_a = R"({
+    "name": "Test Arena",
+    "version": "2026.2",
+    "field-dimensions": {"length": 16.5, "width": 8.0},
+    "tags": [
+      {
+        "ID": 2,
+        "size": 0.1651,
+        "pose": {
+          "translation": {"x": 3.0, "y": 4.0, "z": 1.0},
+          "rotation": {"quaternion": {"W": 1.0, "X": 0.0, "Y": 0.0, "Z": 0.0}}
+        }
+      },
+      {
+        "ID": 1,
+        "size": 0.1651,
+        "pose": {
+          "translation": {"x": 1.0, "y": 2.0, "z": 0.5},
+          "rotation": {"quaternion": {"W": 0.7071067811865476, "X": 0.0, "Y": 0.0, "Z": 0.7071067811865475}}
+        }
+      }
+    ]
+  })";
+  const std::string json_b_reordered_neg_quat = R"({
+    "name": "Different Name",
+    "layout_version": 7,
+    "field-dimensions": {"length": 16.5, "width": 8.0},
+    "tags": [
+      {
+        "ID": 1,
+        "size": 0.1651,
+        "pose": {
+          "translation": {"x": 1.0, "y": 2.0, "z": 0.5},
+          "rotation": {"quaternion": {"W": -0.7071067811865476, "X": 0.0, "Y": 0.0, "Z": -0.7071067811865475}}
+        }
+      },
+      {
+        "ID": 2,
+        "size": 0.1651,
+        "pose": {
+          "translation": {"x": 3.0, "y": 4.0, "z": 1.0},
+          "rotation": {"quaternion": {"W": -1.0, "X": 0.0, "Y": 0.0, "Z": 0.0}}
+        }
+      }
+    ]
+  })";
+  FieldLayout la, lb;
+  ASSERT_TRUE(LoadFieldLayoutFromJson(json_a, 0.1651, &la, &err)) << err;
+  ASSERT_TRUE(LoadFieldLayoutFromJson(json_b_reordered_neg_quat, 0.1651, &lb, &err)) << err;
+  EXPECT_EQ(la.layout_version, "2026.2");
+  EXPECT_EQ(lb.layout_version, "7");
+  EXPECT_EQ(la.layout_sha256(), lb.layout_sha256());
+
+  // Mutating tag pose, tag size, tag ID, or field dimensions changes hash.
+  FieldLayout edited_pose = la;
+  edited_pose.tags[0].wpi_pose.x_m += 0.001;
+  EXPECT_NE(edited_pose.layout_sha256(), la.layout_sha256());
+
+  FieldLayout edited_size = la;
+  edited_size.tags[0].tag_size_m = 0.20;
+  EXPECT_NE(edited_size.layout_sha256(), la.layout_sha256());
+
+  FieldLayout edited_id = la;
+  edited_id.tags[0].id = 99;
+  EXPECT_NE(edited_id.layout_sha256(), la.layout_sha256());
+
+  FieldLayout edited_dim = la;
+  edited_dim.length_m += 0.1;
+  EXPECT_NE(edited_dim.layout_sha256(), la.layout_sha256());
+}
+
+TEST(CalibrationSessionTest, HeldOutCvSchurUncertaintyAndSnapshotDeletion) {
+  const auto true_cam = gpu_apriltags::CameraModel::make_brown_conrady(
+      785.0, 790.0, 652.0, 348.0, 1280, 720, -0.12, 0.035, 0.0008, -0.0006);
+  const auto board = CalibrationBoardSpec::MakeAprilGrid(3, 2, 0.14, 0.04, 0);
+
+  CalibrationSession sess;
+  sess.Start("usb-cv-schur", 1280, 720,
+             gpu_apriltags::DistortionModel::BrownConrady);
+  std::mt19937_64 rng(9001);
+
+  struct ViewPose {
+    double tx, ty, tz;
+    double rx_deg, ry_deg, rz_deg;
+  };
+  const std::vector<ViewPose> views = {
+      { 0.00,  0.00, 0.85,   0.0,   0.0,   0.0},
+      {-0.42, -0.22, 1.10,  22.0,  28.0,   5.0},
+      { 0.00, -0.24, 1.15,  26.0,   5.0,  -4.0},
+      { 0.42, -0.22, 1.10,  20.0, -28.0,   6.0},
+      {-0.46,  0.00, 1.15,  -6.0,  30.0,  -5.0},
+      { 0.46,  0.00, 1.15,   8.0, -30.0,   5.0},
+      {-0.42,  0.22, 1.10, -24.0,  26.0,  -6.0},
+      { 0.00,  0.24, 1.15, -28.0,  -4.0,   4.0},
+      { 0.42,  0.22, 1.10, -22.0, -26.0,   8.0},
+      {-0.75, -0.35, 2.20,  15.0,  22.0,  -3.0},
+      { 0.75,  0.35, 2.25, -18.0, -24.0,   7.0},
+      { 0.00,  0.00, 2.40,  28.0, -20.0,  12.0},
+      {-0.26, -0.14, 0.80, -20.0,  24.0,  -8.0},
+      { 0.26,  0.14, 0.82,  24.0, -22.0,   9.0},
+  };
+
+  std::vector<uint64_t> ids;
+  for (size_t i = 0; i < views.size(); ++i) {
+    const auto& v = views[i];
+    gpu_apriltags::SE3 T;
+    T.R = EulerXYZ(v.rx_deg * kPi / 180.0, v.ry_deg * kPi / 180.0,
+                   v.rz_deg * kPi / 180.0);
+    T.t = {v.tx, v.ty, v.tz};
+    const auto s = ProjectBoardSample(board, true_cam, T, 0.12, rng);
+    const auto r = sess.AddFrameSample(s);
+    ASSERT_TRUE(r.accepted);
+    EXPECT_GT(r.sample_id, 0u);
+    if (!ids.empty()) {
+      EXPECT_GT(r.sample_id, ids.back());
+    }
+    ids.push_back(r.sample_id);
+  }
+
+  // Inject one corrupted outlier sample at the end.
+  {
+    gpu_apriltags::SE3 T;
+    T.R = EulerXYZ(0.25, -0.25, 0.1);
+    T.t = {0.0, 0.0, 1.15};
+    auto outlier = ProjectBoardSample(board, true_cam, T, 0.10, rng);
+    // Corrupt half the corners by 14 pixels.
+    for (size_t k = 0; k < outlier.points.size() / 2; ++k) {
+      outlier.points[k].img_u_px += 14.0;
+      outlier.points[k].img_v_px -= 14.0;
+    }
+    const auto r = sess.AddFrameSample(outlier);
+    ASSERT_TRUE(r.accepted);
+    ids.push_back(r.sample_id);
+  }
+
+  // Before Solve(), per-snapshot reproj_error_px must be -1.0.
+  {
+    const auto st_pre = sess.StatusJson();
+    ASSERT_TRUE(st_pre.contains("samples"));
+    ASSERT_EQ(st_pre["samples"].size(), ids.size());
+    for (size_t i = 0; i < ids.size(); ++i) {
+      EXPECT_EQ(st_pre["samples"][i]["id"].get<uint64_t>(), ids[i]);
+      EXPECT_DOUBLE_EQ(st_pre["samples"][i]["reproj_error_px"].get<double>(),
+                       -1.0);
+    }
+  }
+
+  const auto solved = sess.Solve();
+  ASSERT_TRUE(solved.success) << solved.error;
+  EXPECT_GE(solved.outliers_rejected, 1u);
+  EXPECT_GT(solved.record.held_out_reproj_error_px, 0.0);
+  EXPECT_LT(solved.record.held_out_reproj_error_px, 0.50);
+  EXPECT_GT(solved.record.fx_uncertainty_px, 0.0);
+  EXPECT_GT(solved.record.fy_uncertainty_px, 0.0);
+  EXPECT_GT(solved.record.cx_uncertainty_px, 0.0);
+  EXPECT_GT(solved.record.cy_uncertainty_px, 0.0);
+  EXPECT_GT(solved.record.max_corner_uncertainty_px, 0.0);
+  EXPECT_LT(solved.record.max_corner_uncertainty_px, 2.5);
+
+  const auto st_post = sess.StatusJson();
+  EXPECT_NEAR(st_post["held_out_reproj_error_px"].get<double>(),
+              solved.record.held_out_reproj_error_px, 1e-12);
+  EXPECT_NEAR(st_post["max_corner_uncertainty_px"].get<double>(),
+              solved.record.max_corner_uncertainty_px, 1e-12);
+  EXPECT_NEAR(st_post["fx_uncertainty_px"].get<double>(),
+              solved.record.fx_uncertainty_px, 1e-12);
+  EXPECT_NEAR(st_post["fy_uncertainty_px"].get<double>(),
+              solved.record.fy_uncertainty_px, 1e-12);
+  EXPECT_NEAR(st_post["cx_uncertainty_px"].get<double>(),
+              solved.record.cx_uncertainty_px, 1e-12);
+  EXPECT_NEAR(st_post["cy_uncertainty_px"].get<double>(),
+              solved.record.cy_uncertainty_px, 1e-12);
+  EXPECT_NEAR(
+      st_post["last_result"]["held_out_reproj_error_px"].get<double>(),
+      solved.record.held_out_reproj_error_px, 1e-12);
+  ASSERT_EQ(st_post["samples"].size(), ids.size());
+  // Outlier snapshot (last) must show clearly elevated per-snapshot error.
+  EXPECT_GT(st_post["samples"].back()["reproj_error_px"].get<double>(), 3.0);
+  EXPECT_LT(st_post["samples"][0]["reproj_error_px"].get<double>(), 1.0);
+
+  // Removing the outlier snapshot clears stale solve result & transitions to kCapturing.
+  EXPECT_FALSE(sess.RemoveSample(999999ULL));
+  ASSERT_TRUE(sess.RemoveSample(ids.back()));
+  EXPECT_EQ(sess.state(), CalibrationSessionState::kCapturing);
+  EXPECT_FALSE(sess.last_result().has_value());
+  EXPECT_EQ(sess.sample_count(), ids.size() - 1u);
+  const auto st_after_del = sess.StatusJson();
+  ASSERT_EQ(st_after_del["samples"].size(), ids.size() - 1u);
+  for (const auto& sj : st_after_del["samples"]) {
+    EXPECT_DOUBLE_EQ(sj["reproj_error_px"].get<double>(), -1.0);
+  }
+
+  // Re-solve clean set and confirm zero outliers remain.
+  const auto solved_clean = sess.Solve();
+  ASSERT_TRUE(solved_clean.success) << solved_clean.error;
+  EXPECT_EQ(solved_clean.outliers_rejected, 0u);
+
+  // Remove every remaining sample -> transitions cleanly to kIdle.
+  for (size_t i = 0; i + 1 < ids.size(); ++i) {
+    ASSERT_TRUE(sess.RemoveSample(ids[i]));
+  }
+  EXPECT_EQ(sess.sample_count(), 0u);
+  EXPECT_EQ(sess.cells_covered(), 0u);
+  EXPECT_EQ(sess.scale_near_count(), 0u);
+  EXPECT_EQ(sess.scale_mid_count(), 0u);
+  EXPECT_EQ(sess.scale_far_count(), 0u);
+  EXPECT_EQ(sess.skewed_count(), 0u);
+  EXPECT_EQ(sess.state(), CalibrationSessionState::kIdle);
+  EXPECT_FALSE(sess.IsActive());
+}
+
+TEST(CalibrationSessionTest, DegeneratePoseCohortRejectedBySchurAndCvEvenIfLowTrainRms) {
+  // Small/ill-conditioned cohort: 6 views across 2 distance buckets with small
+  // 2x1 board (8 corners/view) and minimal tilt variation. Training RMS stays
+  // low (< 0.35 px) by overfitting, while Schur uncertainty and held-out CV
+  // detect poor conditioning and prevent "Good" auto-apply!
+  const auto true_cam = gpu_apriltags::CameraModel::make_brown_conrady(
+      800.0, 800.0, 640.0, 360.0, 1280, 720, -0.10, 0.02, 0.0, 0.0);
+  const auto board = CalibrationBoardSpec::MakeAprilGrid(2, 1, 0.14, 0.04, 0);
+
+  CalibrationSession sess;
+  CalibrationSessionOptions opts;
+  opts.camera_key = "usb-illcond";
+  opts.width = 1280;
+  opts.height = 720;
+  opts.distortion_model = gpu_apriltags::DistortionModel::BrownConrady;
+  opts.min_samples = 6;
+  opts.min_solve_samples = 6;
+  opts.min_skewed_samples = 0;
+  opts.min_cells_covered = 3;
+  sess.Start(opts);
+
+  std::mt19937_64 rng(4242);
+  // Nearly flat views across near (~0.72 m) and far (~1.90 m) buckets across
+  // left/center/right cells with minimal tilts so focal length & distortion
+  // are weakly constrained.
+  for (int i = 0; i < 6; ++i) {
+    gpu_apriltags::SE3 T;
+    const double tz = (i < 3) ? 0.72 : 1.90;
+    const double dx = ((i % 3) - 1) * 0.45 * tz;
+    const double dy = ((i % 2) == 0 ? -0.22 : 0.22) * tz;
+    T.R = EulerXYZ(0.02 * (i - 3), -0.02 * (i - 3), 0.03 * i);
+    T.t = {dx, dy, tz};
+    const auto s = ProjectBoardSample(board, true_cam, T, 0.22, rng);
+    ASSERT_TRUE(sess.AddFrameSample(s).accepted);
+  }
+
+  CameraConfigEntry target;
+  target.stable_key = "usb-illcond";
+  const auto res = sess.Solve(&target);
+  ASSERT_TRUE(res.success) << res.error;
+  // Training RMS is < 0.35 px, yet Schur uncertainty / CV catches the poor
+  // conditioning and refuses to classify as "Good"!
+  EXPECT_LT(res.record.reproj_error_px, 0.35);
+  EXPECT_NE(res.record.quality_label, "Good")
+      << "reproj=" << res.record.reproj_error_px
+      << " held_out=" << res.record.held_out_reproj_error_px
+      << " fx_unc=" << res.record.fx_uncertainty_px
+      << " max_corner_unc=" << res.record.max_corner_uncertainty_px;
+  if (res.record.quality_label == "Poor") {
+    EXPECT_FALSE(res.applied_to_config);
+    EXPECT_EQ(target.FindCalibration(1280, 720), nullptr);
+  }
+}
+
+TEST(PersistenceTest, CalibrationRecordNewFieldsBackwardCompatibleAndRoundTrip) {
+  // Old JSON missing held_out_reproj_error_px & Schur fields loads cleanly.
+  const nlohmann::json legacy = {
+      {"width", 1280},
+      {"height", 720},
+      {"fx", 800.0},
+      {"fy", 800.0},
+      {"cx", 640.0},
+      {"cy", 360.0},
+      {"reproj_error_px", 0.28},
+      {"quality_label", "Good"},
+      {"sample_count", 12},
+  };
+  CalibrationRecord legacy_rec;
+  std::string err;
+  ASSERT_TRUE(CalibrationRecordFromJson(legacy, &legacy_rec, &err)) << err;
+  EXPECT_DOUBLE_EQ(legacy_rec.held_out_reproj_error_px, -1.0);
+  EXPECT_DOUBLE_EQ(legacy_rec.max_corner_uncertainty_px, 0.0);
+  EXPECT_DOUBLE_EQ(legacy_rec.fx_uncertainty_px, 0.0);
+
+  // Full record round-trips all CV + Schur fields.
+  CalibrationRecord full = legacy_rec;
+  full.held_out_reproj_error_px = 0.31;
+  full.max_corner_uncertainty_px = 0.42;
+  full.fx_uncertainty_px = 1.25;
+  full.fy_uncertainty_px = 1.30;
+  full.cx_uncertainty_px = 0.85;
+  full.cy_uncertainty_px = 0.90;
+  CalibrationRecord rt;
+  ASSERT_TRUE(CalibrationRecordFromJson(full.ToJson(), &rt, &err)) << err;
+  EXPECT_DOUBLE_EQ(rt.held_out_reproj_error_px, 0.31);
+  EXPECT_DOUBLE_EQ(rt.max_corner_uncertainty_px, 0.42);
+  EXPECT_DOUBLE_EQ(rt.fx_uncertainty_px, 1.25);
+  EXPECT_DOUBLE_EQ(rt.fy_uncertainty_px, 1.30);
+  EXPECT_DOUBLE_EQ(rt.cx_uncertainty_px, 0.85);
+  EXPECT_DOUBLE_EQ(rt.cy_uncertainty_px, 0.90);
+}
+
+TEST(PersistenceTest, OpenCvAndPhotonVisionImportExportRoundTripAndValidation) {
+  std::string err;
+
+  // 1. Brown-Conrady round-trip (OpenCV & PhotonVision)
+  CalibrationRecord bc;
+  bc.camera_model = gpu_apriltags::CameraModel::make_brown_conrady(
+      812.5, 814.0, 643.2, 357.8, 1280, 720, -0.11, 0.028, 0.0007, -0.0005,
+      -0.004);
+  bc.reproj_error_px = 0.23;
+
+  const nlohmann::json cv_bc = ExportOpenCvCalibrationJson(bc);
+  EXPECT_EQ(cv_bc["image_width"], 1280);
+  EXPECT_EQ(cv_bc["image_height"], 720);
+  EXPECT_EQ(cv_bc["camera_matrix"]["rows"], 3);
+  EXPECT_EQ(cv_bc["camera_matrix"]["cols"], 3);
+  EXPECT_EQ(cv_bc["dist_coeffs"]["cols"], 5);
+  CalibrationRecord cv_bc_rt;
+  ASSERT_TRUE(ImportOpenCvCalibrationJson(cv_bc, &cv_bc_rt, &err)) << err;
+  EXPECT_EQ(cv_bc_rt.camera_model.width, 1280);
+  EXPECT_EQ(cv_bc_rt.camera_model.height, 720);
+  EXPECT_EQ(cv_bc_rt.camera_model.distortion_model,
+            gpu_apriltags::DistortionModel::BrownConrady);
+  EXPECT_DOUBLE_EQ(cv_bc_rt.camera_model.fx, 812.5);
+  EXPECT_DOUBLE_EQ(cv_bc_rt.camera_model.fy, 814.0);
+  EXPECT_DOUBLE_EQ(cv_bc_rt.camera_model.cx, 643.2);
+  EXPECT_DOUBLE_EQ(cv_bc_rt.camera_model.cy, 357.8);
+  EXPECT_DOUBLE_EQ(cv_bc_rt.camera_model.k1, -0.11);
+  EXPECT_DOUBLE_EQ(cv_bc_rt.camera_model.k2, 0.028);
+  EXPECT_DOUBLE_EQ(cv_bc_rt.camera_model.p1, 0.0007);
+  EXPECT_DOUBLE_EQ(cv_bc_rt.camera_model.p2, -0.0005);
+  EXPECT_DOUBLE_EQ(cv_bc_rt.camera_model.k3, -0.004);
+
+  const nlohmann::json pv_bc = ExportPhotonVisionCalibrationJson(bc);
+  EXPECT_EQ(pv_bc["resolution"]["width"], 1280);
+  EXPECT_EQ(pv_bc["cameraIntrinsics"]["type"], 6);
+  EXPECT_EQ(pv_bc["lensModel"], "LENSMODEL_OPENCV");
+  CalibrationRecord pv_bc_rt;
+  ASSERT_TRUE(ImportPhotonVisionCalibrationJson(pv_bc, &pv_bc_rt, &err)) << err;
+  EXPECT_EQ(pv_bc_rt.camera_model.distortion_model,
+            gpu_apriltags::DistortionModel::BrownConrady);
+  EXPECT_DOUBLE_EQ(pv_bc_rt.camera_model.fx, 812.5);
+  EXPECT_DOUBLE_EQ(pv_bc_rt.camera_model.k3, -0.004);
+  EXPECT_DOUBLE_EQ(pv_bc_rt.reproj_error_px, 0.23);
+  EXPECT_EQ(pv_bc_rt.quality_label, "Good");
+
+  // 2. Kannala-Brandt fisheye round-trip (OpenCV & PhotonVision)
+  CalibrationRecord kb;
+  kb.camera_model = gpu_apriltags::CameraModel::make_kannala_brandt(
+      515.0, 516.0, 638.0, 362.0, 1280, 720, -0.045, 0.011, -0.002, 0.0003);
+  kb.reproj_error_px = 0.48;
+
+  const nlohmann::json cv_kb = ExportOpenCvCalibrationJson(kb);
+  EXPECT_EQ(cv_kb["distortion_model"], "kannala_brandt");
+  EXPECT_EQ(cv_kb["dist_coeffs"]["cols"], 4);
+  CalibrationRecord cv_kb_rt;
+  ASSERT_TRUE(ImportOpenCvCalibrationJson(cv_kb, &cv_kb_rt, &err)) << err;
+  EXPECT_EQ(cv_kb_rt.camera_model.distortion_model,
+            gpu_apriltags::DistortionModel::KannalaBrandt);
+  EXPECT_DOUBLE_EQ(cv_kb_rt.camera_model.fisheye_k[0], -0.045);
+  EXPECT_DOUBLE_EQ(cv_kb_rt.camera_model.fisheye_k[3], 0.0003);
+
+  const nlohmann::json pv_kb = ExportPhotonVisionCalibrationJson(kb);
+  EXPECT_EQ(pv_kb["lensModel"], "LENSMODEL_OPENCV_FISHEYE");
+  CalibrationRecord pv_kb_rt;
+  ASSERT_TRUE(ImportPhotonVisionCalibrationJson(pv_kb, &pv_kb_rt, &err)) << err;
+  EXPECT_EQ(pv_kb_rt.camera_model.distortion_model,
+            gpu_apriltags::DistortionModel::KannalaBrandt);
+  EXPECT_DOUBLE_EQ(pv_kb_rt.camera_model.fisheye_k[1], 0.011);
+  EXPECT_DOUBLE_EQ(pv_kb_rt.reproj_error_px, 0.48);
+  EXPECT_EQ(pv_kb_rt.quality_label, "Fair");
+
+  // 3. Reject malformed inputs (bad dimensions, negative fx, wrong coeff count, NaN)
+  CalibrationRecord bad_out;
+  nlohmann::json bad_fx = cv_bc;
+  bad_fx["camera_matrix"]["data"][0] = -100.0;
+  EXPECT_FALSE(ImportOpenCvCalibrationJson(bad_fx, &bad_out, &err));
+
+  nlohmann::json bad_dim = cv_bc;
+  bad_dim["image_width"] = 0;
+  EXPECT_FALSE(ImportOpenCvCalibrationJson(bad_dim, &bad_out, &err));
+
+  nlohmann::json bad_kb_coeffs = cv_kb;
+  bad_kb_coeffs["dist_coeffs"] = {{"rows", 1}, {"cols", 5}, {"data", {0, 0, 0, 0, 0}}};
+  EXPECT_FALSE(ImportOpenCvCalibrationJson(bad_kb_coeffs, &bad_out, &err));
+
+  nlohmann::json bad_pv_nan = pv_bc;
+  bad_pv_nan["cameraIntrinsics"]["data"][4] = std::numeric_limits<double>::infinity();
+  EXPECT_FALSE(ImportPhotonVisionCalibrationJson(bad_pv_nan, &bad_out, &err));
+
+  nlohmann::json bad_pv_model = pv_bc;
+  bad_pv_model["lensModel"] = "UNKNOWN_LENS";
+  EXPECT_FALSE(ImportPhotonVisionCalibrationJson(bad_pv_model, &bad_out, &err));
+
+  nlohmann::json bad_pv_rmse = pv_bc;
+  bad_pv_rmse["calRMSE"] = -0.5;
+  EXPECT_FALSE(ImportPhotonVisionCalibrationJson(bad_pv_rmse, &bad_out, &err));
 }
 
 }  // namespace

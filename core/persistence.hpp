@@ -32,6 +32,12 @@ struct StreamSettings {
 struct CalibrationRecord {
   gpu_apriltags::CameraModel camera_model{};
   double reproj_error_px{0.0};
+  double held_out_reproj_error_px{-1.0};
+  double max_corner_uncertainty_px{0.0};
+  double fx_uncertainty_px{0.0};
+  double fy_uncertainty_px{0.0};
+  double cx_uncertainty_px{0.0};
+  double cy_uncertainty_px{0.0};
   // "Good" (< 0.35 px), "Fair" (< 0.80 px), "Poor" (>= 0.80 px), or "Uncalibrated"
   std::string quality_label{"Uncalibrated"};
   std::string timestamp_iso;
@@ -121,6 +127,17 @@ bool StreamSettingsFromJson(const nlohmann::json& j, StreamSettings* out,
 
 bool CalibrationRecordFromJson(const nlohmann::json& j, CalibrationRecord* out,
                                std::string* error = nullptr);
+
+// OpenCV & PhotonVision JSON calibration import/export (Brown-Conrady and
+// Kannala-Brandt fisheye).
+nlohmann::json ExportOpenCvCalibrationJson(const CalibrationRecord& rec);
+bool ImportOpenCvCalibrationJson(const nlohmann::json& j,
+                                 CalibrationRecord* out,
+                                 std::string* error = nullptr);
+nlohmann::json ExportPhotonVisionCalibrationJson(const CalibrationRecord& rec);
+bool ImportPhotonVisionCalibrationJson(const nlohmann::json& j,
+                                       CalibrationRecord* out,
+                                       std::string* error = nullptr);
 
 bool CameraConfigEntryFromJson(const nlohmann::json& j, CameraConfigEntry* out,
                                std::string* error = nullptr);

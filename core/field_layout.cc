@@ -2,11 +2,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <fstream>
 #include <random>
 #include <sstream>
 
 #include <nlohmann/json.hpp>
+
+#include "core/sha256.hpp"
 
 namespace vision {
 namespace {
@@ -187,6 +190,130 @@ const FieldTag* FieldLayout::FindTag(int32_t id) const noexcept {
   return nullptr;
 }
 
+std::string FieldLayout::layout_sha256() const {
+  auto clean_zero = [](double v) noexcept -> double {
+    if (!std::isfinite(v)) return 0.0;
+    return (v == 0.0) ? 0.0 : v;
+  };
+  auto append_f = [&](Sha256State& st, double v) {
+    char buf[64];
+    const int n = std::snprintf(buf, sizeof(buf), "%.9f", clean_zero(v));
+    if (n > 0) {
+      st.Update(reinterpret_cast<const uint8_t*>(buf),
+                static_cast<size_t>(std::min<int>(n, sizeof(buf) - 1)));
+    }
+  };
+
+  struct CanonicalTag {
+    int32_t id;
+    double size;
+    double x;
+    double y;
+    double z;
+    double qw;
+    double qx;
+    double qy;
+    double qz;
+  };
+  std::vector<CanonicalTag> sorted;
+  sorted.reserve(tags.size());
+  for (const auto& t : tags) {
+    double qw = t.wpi_pose.qw;
+    double qx = t.wpi_pose.qx;
+    double qy = t.wpi_pose.qy;
+    double qz = t.wpi_pose.qz;
+    const double qn = std::sqrt(qw * qw + qx * qx + qy * qy + qz * qz);
+    if (std::isfinite(qn) && qn > 1e-12) {
+      qw /= qn;
+      qx /= qn;
+      qy /= qn;
+      qz /= qn;
+      // Canonicalize double-cover sign (q == -q).
+      const double first_nonzero =
+          (std::abs(qw) > 1e-12)   ? qw
+          : (std::abs(qx) > 1e-12) ? qx
+          : (std::abs(qy) > 1e-12) ? qy
+                                   : qz;
+      if (first_nonzero < 0.0) {
+        qw = -qw;
+        qx = -qx;
+        qy = -qy;
+        qz = -qz;
+      }
+    } else {
+      qw = 1.0;
+      qx = 0.0;
+      qy = 0.0;
+      qz = 0.0;
+    }
+    sorted.push_back(CanonicalTag{
+        t.id,
+        clean_zero(t.tag_size_m),
+        clean_zero(t.wpi_pose.x_m),
+        clean_zero(t.wpi_pose.y_m),
+        clean_zero(t.wpi_pose.z_m),
+        clean_zero(qw),
+        clean_zero(qx),
+        clean_zero(qy),
+        clean_zero(qz),
+    });
+  }
+  std::sort(sorted.begin(), sorted.end(),
+            [](const CanonicalTag& a, const CanonicalTag& b) {
+              if (a.id != b.id) return a.id < b.id;
+              if (a.size != b.size) return a.size < b.size;
+              if (a.x != b.x) return a.x < b.x;
+              if (a.y != b.y) return a.y < b.y;
+              if (a.z != b.z) return a.z < b.z;
+              if (a.qw != b.qw) return a.qw < b.qw;
+              if (a.qx != b.qx) return a.qx < b.qx;
+              if (a.qy != b.qy) return a.qy < b.qy;
+              return a.qz < b.qz;
+            });
+
+  Sha256State st;
+  st.Update("talos.vision.field_layout.v1\n");
+  append_f(st, length_m);
+  st.Update(",");
+  append_f(st, width_m);
+  st.Update(",");
+  const std::string count_str = std::to_string(sorted.size()) + "\n";
+  st.Update(count_str);
+  for (const auto& t : sorted) {
+    st.Update(std::to_string(t.id));
+    st.Update(":");
+    append_f(st, t.size);
+    st.Update(":");
+    append_f(st, t.x);
+    st.Update(",");
+    append_f(st, t.y);
+    st.Update(",");
+    append_f(st, t.z);
+    st.Update(":");
+    append_f(st, t.qw);
+    st.Update(",");
+    append_f(st, t.qx);
+    st.Update(",");
+    append_f(st, t.qy);
+    st.Update(",");
+    append_f(st, t.qz);
+    st.Update("\n");
+  }
+
+  const auto digest = st.Finalize();
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string hex(64, '0');
+  for (size_t i = 0; i < 32; ++i) {
+    hex[i * 2 + 0] = kHex[(digest[i] >> 4) & 0x0Fu];
+    hex[i * 2 + 1] = kHex[digest[i] & 0x0Fu];
+  }
+  return hex;
+}
+
+std::string FieldLayout::layout_hash_short() const {
+  return layout_sha256().substr(0, 16);
+}
+
 bool LoadFieldLayoutFromJson(std::string_view json_text,
                              double default_tag_size_m, FieldLayout* out,
                              std::string* error) {
@@ -210,6 +337,24 @@ bool LoadFieldLayoutFromJson(std::string_view json_text,
   }
 
   out->name = root.value("name", std::string("Unnamed Field"));
+  auto parse_version_field = [&](const char* key) -> bool {
+    if (!root.contains(key)) return false;
+    const auto& v = root[key];
+    if (v.is_string()) {
+      const std::string s = v.get<std::string>();
+      if (!s.empty()) {
+        out->layout_version = s;
+        return true;
+      }
+    } else if (v.is_number_integer()) {
+      out->layout_version = std::to_string(v.get<int64_t>());
+      return true;
+    }
+    return false;
+  };
+  if (!parse_version_field("layout_version")) {
+    parse_version_field("version");
+  }
   out->default_tag_size_m = default_tag_size_m;
 
   if (root.contains("field-dimensions") && root["field-dimensions"].is_object()) {
@@ -293,6 +438,7 @@ bool LoadFieldLayoutFromFile(const std::string& path,
 FieldLayout MakeDefaultDemoFieldLayout(double tag_size_m) {
   FieldLayout layout;
   layout.name = "Demo Arena (6 Tags)";
+  layout.layout_version = "1";
   layout.length_m = 16.541;
   layout.width_m = 8.069;
   layout.default_tag_size_m = tag_size_m;

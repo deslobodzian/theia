@@ -53,7 +53,7 @@ bool DistortionModelFromString(std::string_view s,
     return true;
   }
   if (s == "brown_conrady" || s == "BrownConrady" || s == "opencv" ||
-      s == "plumb_bob") {
+      s == "plumb_bob" || s == "radtan" || s == "rational_polynomial") {
     *out = gpu_apriltags::DistortionModel::BrownConrady;
     return true;
   }
@@ -63,6 +63,174 @@ bool DistortionModelFromString(std::string_view s,
     return true;
   }
   return false;
+}
+
+std::string ToLowerAscii(std::string_view s) {
+  std::string out(s);
+  for (char& c : out) {
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  }
+  return out;
+}
+
+bool ParseCameraMatrix3x3(const nlohmann::json& mat, double& fx, double& fy,
+                          double& cx, double& cy, std::string* error,
+                          const char* field_name) {
+  if (!mat.is_object()) {
+    if (error) *error = std::string(field_name) + " must be a JSON object";
+    return false;
+  }
+  if (!mat.contains("rows") || !mat["rows"].is_number_integer() ||
+      !mat.contains("cols") || !mat["cols"].is_number_integer() ||
+      mat["rows"].get<int>() != 3 || mat["cols"].get<int>() != 3) {
+    if (error) *error = std::string(field_name) + " must have rows=3 and cols=3";
+    return false;
+  }
+  if (!mat.contains("data") || !mat["data"].is_array() ||
+      mat["data"].size() != 9) {
+    if (error) *error = std::string(field_name) + ".data must be a 9-element array";
+    return false;
+  }
+  double d[9]{};
+  for (size_t i = 0; i < 9; ++i) {
+    if (!IsFiniteNumber(mat["data"][i], &d[i])) {
+      if (error) {
+        *error = std::string(field_name) + ".data contains non-finite value";
+      }
+      return false;
+    }
+  }
+  if (!(d[0] > 0.0) || !(d[4] > 0.0)) {
+    if (error) *error = std::string(field_name) + " fx and fy must be positive";
+    return false;
+  }
+  if (std::abs(d[1]) > 1e-3 || std::abs(d[3]) > 1e-6 ||
+      std::abs(d[6]) > 1e-6 || std::abs(d[7]) > 1e-6 ||
+      std::abs(d[8] - 1.0) > 1e-3) {
+    if (error) {
+      *error = std::string(field_name) +
+               " must be a standard pinhole intrinsic matrix [fx,0,cx; 0,fy,cy; 0,0,1]";
+    }
+    return false;
+  }
+  fx = d[0];
+  cx = d[2];
+  fy = d[4];
+  cy = d[5];
+  return true;
+}
+
+bool ParseDistCoeffsVector(const nlohmann::json& vec,
+                           std::vector<double>& coeffs, std::string* error,
+                           const char* field_name) {
+  if (!vec.is_object()) {
+    if (error) *error = std::string(field_name) + " must be a JSON object";
+    return false;
+  }
+  if (!vec.contains("data") || !vec["data"].is_array()) {
+    if (error) *error = std::string(field_name) + ".data must be an array";
+    return false;
+  }
+  const auto& arr = vec["data"];
+  if (vec.contains("rows") || vec.contains("cols")) {
+    if (!vec.contains("rows") || !vec["rows"].is_number_integer() ||
+        !vec.contains("cols") || !vec["cols"].is_number_integer()) {
+      if (error) {
+        *error = std::string(field_name) + " rows and cols must be integers";
+      }
+      return false;
+    }
+    const int64_t r = vec["rows"].get<int64_t>();
+    const int64_t c = vec["cols"].get<int64_t>();
+    if (r <= 0 || c <= 0 || (r != 1 && c != 1) ||
+        static_cast<size_t>(r * c) != arr.size()) {
+      if (error) {
+        *error = std::string(field_name) +
+                 " rows/cols dimensions do not match data length";
+      }
+      return false;
+    }
+  }
+  coeffs.resize(arr.size());
+  for (size_t i = 0; i < arr.size(); ++i) {
+    if (!IsFiniteNumber(arr[i], &coeffs[i])) {
+      if (error) {
+        *error = std::string(field_name) + ".data contains non-finite value";
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
+std::vector<double> DistCoeffsVectorForModel(
+    const gpu_apriltags::CameraModel& cam) {
+  if (cam.distortion_model == gpu_apriltags::DistortionModel::KannalaBrandt) {
+    return {cam.fisheye_k[0], cam.fisheye_k[1], cam.fisheye_k[2],
+            cam.fisheye_k[3]};
+  }
+  if (cam.distortion_model == gpu_apriltags::DistortionModel::None) {
+    return {0.0, 0.0, 0.0, 0.0, 0.0};
+  }
+  if (cam.k4 != 0.0 || cam.k5 != 0.0 || cam.k6 != 0.0) {
+    return {cam.k1, cam.k2, cam.p1, cam.p2, cam.k3, cam.k4, cam.k5, cam.k6};
+  }
+  return {cam.k1, cam.k2, cam.p1, cam.p2, cam.k3};
+}
+
+bool ApplyDistCoeffsToModel(gpu_apriltags::DistortionModel model,
+                            const std::vector<double>& coeffs,
+                            gpu_apriltags::CameraModel& cam,
+                            std::string* error) {
+  cam.distortion_model = model;
+  if (model == gpu_apriltags::DistortionModel::KannalaBrandt) {
+    if (coeffs.size() != 4) {
+      if (error) {
+        *error = "Kannala-Brandt fisheye distortion requires exactly 4 coefficients (k1..k4)";
+      }
+      return false;
+    }
+    cam.fisheye_k = {coeffs[0], coeffs[1], coeffs[2], coeffs[3]};
+    return true;
+  }
+  if (model == gpu_apriltags::DistortionModel::None) {
+    if (!coeffs.empty() && coeffs.size() != 4 && coeffs.size() != 5 &&
+        coeffs.size() != 8) {
+      if (error) *error = "invalid pinhole dist_coeffs length";
+      return false;
+    }
+    for (double v : coeffs) {
+      if (std::abs(v) > 1e-12) {
+        if (error) {
+          *error = "pinhole distortion_model cannot have non-zero distortion coefficients";
+        }
+        return false;
+      }
+    }
+    return true;
+  }
+  // BrownConrady
+  if (coeffs.empty()) {
+    cam.distortion_model = gpu_apriltags::DistortionModel::None;
+    return true;
+  }
+  if (coeffs.size() != 4 && coeffs.size() != 5 && coeffs.size() != 8) {
+    if (error) {
+      *error = "Brown-Conrady distortion requires 4, 5, or 8 coefficients";
+    }
+    return false;
+  }
+  cam.k1 = coeffs[0];
+  cam.k2 = coeffs[1];
+  cam.p1 = coeffs[2];
+  cam.p2 = coeffs[3];
+  if (coeffs.size() >= 5) cam.k3 = coeffs[4];
+  if (coeffs.size() == 8) {
+    cam.k4 = coeffs[5];
+    cam.k5 = coeffs[6];
+    cam.k6 = coeffs[7];
+  }
+  return true;
 }
 
 uint64_t Fnv1a64(std::string_view data) noexcept {
@@ -507,6 +675,12 @@ nlohmann::json CalibrationRecord::ToJson() const {
   nlohmann::json j = CameraModelToJson(camera_model);
   j["camera_model"] = CameraModelToJson(camera_model);
   j["reproj_error_px"] = reproj_error_px;
+  j["held_out_reproj_error_px"] = held_out_reproj_error_px;
+  j["max_corner_uncertainty_px"] = max_corner_uncertainty_px;
+  j["fx_uncertainty_px"] = fx_uncertainty_px;
+  j["fy_uncertainty_px"] = fy_uncertainty_px;
+  j["cx_uncertainty_px"] = cx_uncertainty_px;
+  j["cy_uncertainty_px"] = cy_uncertainty_px;
   j["quality_label"] = quality_label;
   j["timestamp_iso"] = timestamp_iso;
   j["sample_count"] = sample_count;
@@ -534,6 +708,33 @@ bool CalibrationRecordFromJson(const nlohmann::json& j, CalibrationRecord* out,
       if (error) *error = "calibration.reproj_error_px must be non-negative";
       return false;
     }
+  }
+  if (j.contains("held_out_reproj_error_px")) {
+    if (!IsFiniteNumber(j["held_out_reproj_error_px"],
+                        &rec.held_out_reproj_error_px)) {
+      if (error) {
+        *error = "calibration.held_out_reproj_error_px must be a finite number";
+      }
+      return false;
+    }
+  }
+  auto read_nonneg_unc = [&](const char* key, double& dst) -> bool {
+    if (!j.contains(key)) return true;
+    if (!IsFiniteNumber(j[key], &dst) || dst < 0.0) {
+      if (error) {
+        *error = std::string("calibration.") + key + " must be non-negative";
+      }
+      return false;
+    }
+    return true;
+  };
+  if (!read_nonneg_unc("max_corner_uncertainty_px",
+                       rec.max_corner_uncertainty_px) ||
+      !read_nonneg_unc("fx_uncertainty_px", rec.fx_uncertainty_px) ||
+      !read_nonneg_unc("fy_uncertainty_px", rec.fy_uncertainty_px) ||
+      !read_nonneg_unc("cx_uncertainty_px", rec.cx_uncertainty_px) ||
+      !read_nonneg_unc("cy_uncertainty_px", rec.cy_uncertainty_px)) {
+    return false;
   }
   if (j.contains("quality_label") && j["quality_label"].is_string()) {
     rec.quality_label = j["quality_label"].get<std::string>();
@@ -568,6 +769,208 @@ bool CalibrationRecordFromJson(const nlohmann::json& j, CalibrationRecord* out,
     rec.sample_count = static_cast<uint32_t>(sc);
   }
   *out = rec;
+  return true;
+}
+
+nlohmann::json ExportOpenCvCalibrationJson(const CalibrationRecord& rec) {
+  const auto& cam = rec.camera_model;
+  const std::vector<double> dist = DistCoeffsVectorForModel(cam);
+  return {
+      {"image_width", cam.width},
+      {"image_height", cam.height},
+      {"camera_matrix",
+       {{"rows", 3},
+        {"cols", 3},
+        {"data",
+         {cam.fx, 0.0, cam.cx, 0.0, cam.fy, cam.cy, 0.0, 0.0, 1.0}}}},
+      {"dist_coeffs",
+       {{"rows", 1},
+        {"cols", static_cast<int>(dist.size())},
+        {"data", dist}}},
+      {"distortion_model", DistortionModelToString(cam.distortion_model)},
+  };
+}
+
+bool ImportOpenCvCalibrationJson(const nlohmann::json& j,
+                                 CalibrationRecord* out, std::string* error) {
+  if (!out) return false;
+  if (!j.is_object()) {
+    if (error) *error = "OpenCV calibration JSON must be an object";
+    return false;
+  }
+  if (!j.contains("image_width") || !j["image_width"].is_number_integer() ||
+      !j.contains("image_height") || !j["image_height"].is_number_integer()) {
+    if (error) {
+      *error = "OpenCV calibration requires integer image_width and image_height";
+    }
+    return false;
+  }
+  const int64_t w = j["image_width"].get<int64_t>();
+  const int64_t h = j["image_height"].get<int64_t>();
+  if (w <= 0 || h <= 0 || w > 16384 || h > 16384) {
+    if (error) *error = "OpenCV calibration dimensions out of valid range";
+    return false;
+  }
+  if (!j.contains("camera_matrix")) {
+    if (error) *error = "OpenCV calibration missing camera_matrix";
+    return false;
+  }
+  gpu_apriltags::CameraModel cam;
+  cam.width = static_cast<int>(w);
+  cam.height = static_cast<int>(h);
+  if (!ParseCameraMatrix3x3(j["camera_matrix"], cam.fx, cam.fy, cam.cx, cam.cy,
+                            error, "camera_matrix")) {
+    return false;
+  }
+  if (!j.contains("dist_coeffs")) {
+    if (error) *error = "OpenCV calibration missing dist_coeffs";
+    return false;
+  }
+  std::vector<double> coeffs;
+  if (!ParseDistCoeffsVector(j["dist_coeffs"], coeffs, error, "dist_coeffs")) {
+    return false;
+  }
+
+  gpu_apriltags::DistortionModel model =
+      gpu_apriltags::DistortionModel::BrownConrady;
+  if (j.contains("distortion_model")) {
+    if (!j["distortion_model"].is_string() ||
+        !DistortionModelFromString(j["distortion_model"].get<std::string>(),
+                                   &model)) {
+      if (error) *error = "OpenCV calibration unknown distortion_model";
+      return false;
+    }
+  }
+  if (!ApplyDistCoeffsToModel(model, coeffs, cam, error)) {
+    return false;
+  }
+
+  CalibrationRecord rec;
+  rec.camera_model = cam;
+  if (j.contains("reproj_error_px")) {
+    if (!IsFiniteNumber(j["reproj_error_px"], &rec.reproj_error_px) ||
+        rec.reproj_error_px < 0.0) {
+      if (error) *error = "OpenCV calibration reproj_error_px must be non-negative";
+      return false;
+    }
+  }
+  rec.quality_label = QualityLabelFromReprojError(rec.reproj_error_px);
+  rec.timestamp_iso = CurrentUtcIso8601();
+  *out = std::move(rec);
+  return true;
+}
+
+nlohmann::json ExportPhotonVisionCalibrationJson(const CalibrationRecord& rec) {
+  const auto& cam = rec.camera_model;
+  const std::vector<double> dist = DistCoeffsVectorForModel(cam);
+  const char* lens_model =
+      (cam.distortion_model == gpu_apriltags::DistortionModel::KannalaBrandt)
+          ? "LENSMODEL_OPENCV_FISHEYE"
+          : "LENSMODEL_OPENCV";
+  return {
+      {"resolution", {{"width", cam.width}, {"height", cam.height}}},
+      {"cameraIntrinsics",
+       {{"rows", 3},
+        {"cols", 3},
+        {"type", 6},
+        {"data",
+         {cam.fx, 0.0, cam.cx, 0.0, cam.fy, cam.cy, 0.0, 0.0, 1.0}}}},
+      {"distCoeffs",
+       {{"rows", 1},
+        {"cols", static_cast<int>(dist.size())},
+        {"type", 6},
+        {"data", dist}}},
+      {"calRMSE", rec.reproj_error_px},
+      {"lensModel", lens_model},
+  };
+}
+
+bool ImportPhotonVisionCalibrationJson(const nlohmann::json& j,
+                                       CalibrationRecord* out,
+                                       std::string* error) {
+  if (!out) return false;
+  if (!j.is_object()) {
+    if (error) *error = "PhotonVision calibration JSON must be an object";
+    return false;
+  }
+  if (!j.contains("resolution") || !j["resolution"].is_object()) {
+    if (error) *error = "PhotonVision calibration missing resolution object";
+    return false;
+  }
+  const auto& res = j["resolution"];
+  if (!res.contains("width") || !res["width"].is_number_integer() ||
+      !res.contains("height") || !res["height"].is_number_integer()) {
+    if (error) {
+      *error = "PhotonVision resolution requires integer width and height";
+    }
+    return false;
+  }
+  const int64_t w = res["width"].get<int64_t>();
+  const int64_t h = res["height"].get<int64_t>();
+  if (w <= 0 || h <= 0 || w > 16384 || h > 16384) {
+    if (error) *error = "PhotonVision resolution dimensions out of valid range";
+    return false;
+  }
+  if (!j.contains("cameraIntrinsics")) {
+    if (error) *error = "PhotonVision calibration missing cameraIntrinsics";
+    return false;
+  }
+  gpu_apriltags::CameraModel cam;
+  cam.width = static_cast<int>(w);
+  cam.height = static_cast<int>(h);
+  if (!ParseCameraMatrix3x3(j["cameraIntrinsics"], cam.fx, cam.fy, cam.cx,
+                            cam.cy, error, "cameraIntrinsics")) {
+    return false;
+  }
+  if (!j.contains("distCoeffs")) {
+    if (error) *error = "PhotonVision calibration missing distCoeffs";
+    return false;
+  }
+  std::vector<double> coeffs;
+  if (!ParseDistCoeffsVector(j["distCoeffs"], coeffs, error, "distCoeffs")) {
+    return false;
+  }
+
+  gpu_apriltags::DistortionModel model =
+      gpu_apriltags::DistortionModel::BrownConrady;
+  if (j.contains("lensModel")) {
+    if (!j["lensModel"].is_string()) {
+      if (error) *error = "PhotonVision lensModel must be a string";
+      return false;
+    }
+    const std::string lm = ToLowerAscii(j["lensModel"].get<std::string>());
+    if (lm == "lensmodel_opencv_fisheye" || lm == "opencv_fisheye" ||
+        lm == "fisheye" || lm == "kannala_brandt" || lm == "equidistant") {
+      model = gpu_apriltags::DistortionModel::KannalaBrandt;
+    } else if (lm == "lensmodel_opencv" || lm == "opencv" ||
+               lm == "brown_conrady" || lm == "plumb_bob") {
+      model = gpu_apriltags::DistortionModel::BrownConrady;
+    } else if (lm == "pinhole" || lm == "none") {
+      model = gpu_apriltags::DistortionModel::None;
+    } else {
+      if (error) {
+        *error = "PhotonVision unknown lensModel: " +
+                 j["lensModel"].get<std::string>();
+      }
+      return false;
+    }
+  }
+  if (!ApplyDistCoeffsToModel(model, coeffs, cam, error)) {
+    return false;
+  }
+
+  CalibrationRecord rec;
+  rec.camera_model = cam;
+  if (j.contains("calRMSE")) {
+    if (!IsFiniteNumber(j["calRMSE"], &rec.reproj_error_px) ||
+        rec.reproj_error_px < 0.0) {
+      if (error) *error = "PhotonVision calRMSE must be non-negative";
+      return false;
+    }
+  }
+  rec.quality_label = QualityLabelFromReprojError(rec.reproj_error_px);
+  rec.timestamp_iso = CurrentUtcIso8601();
+  *out = std::move(rec);
   return true;
 }
 

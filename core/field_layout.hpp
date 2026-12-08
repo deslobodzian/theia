@@ -74,6 +74,7 @@ struct FieldTag {
 
 struct FieldLayout {
   std::string name;
+  std::string layout_version{"1"};
   double length_m{16.541};
   double width_m{8.069};
   double default_tag_size_m{0.1651};
@@ -81,6 +82,12 @@ struct FieldLayout {
   gpu_apriltags::TagFieldLayout solver_layout;
 
   const FieldTag* FindTag(int32_t id) const noexcept;
+  // Deterministic 64-char lowercase hex SHA-256 over field dimensions and
+  // canonical sorted tags (ID, tag_size_m, 3D position, canonical unit
+  // quaternion).
+  std::string layout_sha256() const;
+  // 16-char lowercase hex prefix of layout_sha256().
+  std::string layout_hash_short() const;
 };
 
 // Loads a WPILib AprilTag layout JSON (both "field-tags" 2026+ and "tags" schemas).

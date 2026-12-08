@@ -70,10 +70,17 @@ cc_library(
 )
 
 cc_library(
+    name = "sha256",
+    srcs = ["sha256.cc"],
+    hdrs = ["sha256.hpp"],
+)
+
+cc_library(
     name = "field_layout",
     srcs = ["field_layout.cc"],
     hdrs = ["field_layout.hpp"],
     deps = [
+        ":sha256",
         "@gpu_apriltags//:pose",
         "@nlohmann_json//:json",
     ],
@@ -199,6 +206,7 @@ cc_test(
         ":persistence",
         ":pipeline",
         ":recording",
+        ":sha256",
         ":system_health",
         "//core/capture",
         "@apriltag",
