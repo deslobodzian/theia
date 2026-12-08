@@ -216,5 +216,19 @@ describe('CameraFaultBanners paused-stream & unknown-status trust signals', () =
     expect(
       collectCameraAlerts(validCam, 15, 'Field').some((a) => a.id === 'extrinsics_invalid'),
     ).toBe(false);
+
+    const nullCam = makeCamera({
+      status: 'ok',
+      extrinsics: null,
+      extrinsics_error: 'extrinsics.x_m out of range',
+    });
+    expect(getCameraStatusDisplay(nullCam, 15)).toEqual({
+      label: 'INVALID EXTRINSICS',
+      severity: 'fault',
+    });
+    const nullAlert = collectCameraAlerts(nullCam, 15, 'Field').find(
+      (a) => a.id === 'extrinsics_invalid',
+    );
+    expect(nullAlert?.detail).toContain('extrinsics.x_m out of range');
   });
 });

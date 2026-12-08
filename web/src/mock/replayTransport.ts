@@ -45,8 +45,14 @@ import {
 const DEG2RAD = Math.PI / 180;
 const RAD2DEG = 180 / Math.PI;
 
-function quatYaw(w: number, z: number): number {
-  return Math.atan2(2 * w * z, 1 - 2 * z * z);
+function quatYaw(w: number, x: number, y: number, z: number): number {
+  const qn = Math.sqrt(w * w + x * x + y * y + z * z);
+  if (!Number.isFinite(qn) || qn <= 1e-12) return 0;
+  const nw = w / qn;
+  const nx = x / qn;
+  const ny = y / qn;
+  const nz = z / qn;
+  return Math.atan2(2 * (nw * nz + nx * ny), 1 - 2 * (ny * ny + nz * nz));
 }
 
 const SHA256_K = new Uint32Array([
@@ -131,25 +137,130 @@ export function sha256HexSync(input: string): string {
     .join('');
 }
 
-function computeReplayLayoutHashes(
+function cleanZero(v: number): number {
+  if (!Number.isFinite(v)) return 0.0;
+  return v === 0.0 ? 0.0 : v;
+}
+
+function formatCanonicalDouble(v: number): string {
+  return cleanZero(v).toFixed(9);
+}
+
+interface CanonicalFieldTag {
+  id: number;
+  size: number;
+  x: number;
+  y: number;
+  z: number;
+  qw: number;
+  qx: number;
+  qy: number;
+  qz: number;
+}
+
+function canonicalizeFieldTag(t: FieldTagSpec): CanonicalFieldTag {
+  const hasQuat =
+    t.qw !== undefined ||
+    t.qx !== undefined ||
+    t.qy !== undefined ||
+    t.qz !== undefined;
+  let qw: number;
+  let qx: number;
+  let qy: number;
+  let qz: number;
+  if (hasQuat) {
+    qw = Number(t.qw ?? 0);
+    qx = Number(t.qx ?? 0);
+    qy = Number(t.qy ?? 0);
+    qz = Number(t.qz ?? 0);
+  } else {
+    const halfYaw = (Number.isFinite(t.yaw_rad) ? t.yaw_rad : 0) * 0.5;
+    qw = Math.cos(halfYaw);
+    qx = 0.0;
+    qy = 0.0;
+    qz = Math.sin(halfYaw);
+  }
+  const qn = Math.sqrt(qw * qw + qx * qx + qy * qy + qz * qz);
+  if (Number.isFinite(qn) && qn > 1e-12) {
+    qw /= qn;
+    qx /= qn;
+    qy /= qn;
+    qz /= qn;
+    // Canonicalize double-cover sign (q == -q) matching FieldLayout::layout_sha256().
+    const firstNonzero =
+      Math.abs(qw) > 1e-12
+        ? qw
+        : Math.abs(qx) > 1e-12
+          ? qx
+          : Math.abs(qy) > 1e-12
+            ? qy
+            : qz;
+    if (firstNonzero < 0.0) {
+      qw = -qw;
+      qx = -qx;
+      qy = -qy;
+      qz = -qz;
+    }
+  } else {
+    qw = 1.0;
+    qx = 0.0;
+    qy = 0.0;
+    qz = 0.0;
+  }
+  const id = Number.isFinite(t.id) ? cleanZero(Math.trunc(t.id)) : 0;
+  return {
+    id,
+    size: cleanZero(t.size_m),
+    x: cleanZero(t.x_m),
+    y: cleanZero(t.y_m),
+    z: cleanZero(t.z_m),
+    qw: cleanZero(qw),
+    qx: cleanZero(qx),
+    qy: cleanZero(qy),
+    qz: cleanZero(qz),
+  };
+}
+
+/**
+ * Builds the exact UTF-8 canonical payload hashed by C++ FieldLayout::layout_sha256()
+ * in core/field_layout.cc.
+ */
+export function buildCanonicalFieldLayoutPayload(
+  lengthM: number,
+  widthM: number,
+  tags: readonly FieldTagSpec[],
+): string {
+  const sorted = tags.map(canonicalizeFieldTag);
+  sorted.sort((a, b) => {
+    if (a.id !== b.id) return a.id - b.id;
+    if (a.size !== b.size) return a.size - b.size;
+    if (a.x !== b.x) return a.x - b.x;
+    if (a.y !== b.y) return a.y - b.y;
+    if (a.z !== b.z) return a.z - b.z;
+    if (a.qw !== b.qw) return a.qw - b.qw;
+    if (a.qx !== b.qx) return a.qx - b.qx;
+    if (a.qy !== b.qy) return a.qy - b.qy;
+    return a.qz - b.qz;
+  });
+
+  const lines: string[] = [
+    'talos.vision.field_layout.v1',
+    `${formatCanonicalDouble(lengthM)},${formatCanonicalDouble(widthM)},${sorted.length}`,
+  ];
+  for (const t of sorted) {
+    lines.push(
+      `${t.id}:${formatCanonicalDouble(t.size)}:${formatCanonicalDouble(t.x)},${formatCanonicalDouble(t.y)},${formatCanonicalDouble(t.z)}:${formatCanonicalDouble(t.qw)},${formatCanonicalDouble(t.qx)},${formatCanonicalDouble(t.qy)},${formatCanonicalDouble(t.qz)}`,
+    );
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+export function computeReplayLayoutHashes(
   lengthM: number,
   widthM: number,
   tags: readonly FieldTagSpec[],
 ): {layout_sha256: string; layout_hash: string} {
-  const canonical = JSON.stringify({
-    length_m: Number(lengthM.toFixed(6)),
-    width_m: Number(widthM.toFixed(6)),
-    tags: [...tags]
-      .sort((a, b) => a.id - b.id)
-      .map((t) => ({
-        id: t.id,
-        x_m: Number(t.x_m.toFixed(6)),
-        y_m: Number(t.y_m.toFixed(6)),
-        z_m: Number(t.z_m.toFixed(6)),
-        yaw_rad: Number(t.yaw_rad.toFixed(6)),
-        size_m: Number(t.size_m.toFixed(6)),
-      })),
-  });
+  const canonical = buildCanonicalFieldLayoutPayload(lengthM, widthM, tags);
   const hex = sha256HexSync(canonical);
   return {layout_sha256: hex, layout_hash: hex.slice(0, 16)};
 }
@@ -380,7 +491,7 @@ function computeCalibrationGuidance(session: CalibrationSessionState): string {
   return 'Coverage complete! Press Solve Calibration to compute intrinsics.';
 }
 
-function parseUploadedLayout(raw: unknown, fallbackName?: string): FieldSpec {
+export function parseUploadedLayout(raw: unknown, fallbackName?: string): FieldSpec {
   if (!raw || typeof raw !== 'object') {
     throw new Error('Field layout JSON must be an object.');
   }
@@ -399,27 +510,50 @@ function parseUploadedLayout(raw: unknown, fallbackName?: string): FieldSpec {
     const t = item as Record<string, unknown>;
     const id = Number(t.ID ?? t.id);
     if (!Number.isFinite(id)) continue;
+    const rawSize = Number(t.size ?? t.size_m ?? 0.1651);
+    const size_m = Number.isFinite(rawSize) ? rawSize : 0.1651;
     if (t.pose && typeof t.pose === 'object') {
       const pose = t.pose as Record<string, unknown>;
       const tr = (pose.translation ?? {}) as Record<string, unknown>;
       const rot = (pose.rotation ?? {}) as Record<string, unknown>;
       const q = (rot.quaternion ?? {}) as Record<string, unknown>;
+      const qw = Number(q.W ?? q.w ?? 1);
+      const qx = Number(q.X ?? q.x ?? 0);
+      const qy = Number(q.Y ?? q.y ?? 0);
+      const qz = Number(q.Z ?? q.z ?? 0);
       tags.push({
         id,
         x_m: Number(tr.x ?? 0),
         y_m: Number(tr.y ?? 0),
         z_m: Number(tr.z ?? 1.0),
-        yaw_rad: quatYaw(Number(q.W ?? q.w ?? 1), Number(q.Z ?? q.z ?? 0)),
-        size_m: Number(t.size_m ?? 0.1651),
+        yaw_rad: quatYaw(qw, qx, qy, qz),
+        size_m,
+        qw,
+        qx,
+        qy,
+        qz,
       });
     } else {
+      const hasQuat =
+        t.qw !== undefined || t.qx !== undefined || t.qy !== undefined || t.qz !== undefined;
+      const qw = hasQuat ? Number(t.qw ?? 0) : undefined;
+      const qx = hasQuat ? Number(t.qx ?? 0) : undefined;
+      const qy = hasQuat ? Number(t.qy ?? 0) : undefined;
+      const qz = hasQuat ? Number(t.qz ?? 0) : undefined;
+      const yaw_rad =
+        t.yaw_rad !== undefined
+          ? Number(t.yaw_rad)
+          : hasQuat
+            ? quatYaw(qw!, qx!, qy!, qz!)
+            : 0;
       tags.push({
         id,
         x_m: Number(t.x_m ?? 0),
         y_m: Number(t.y_m ?? 0),
         z_m: Number(t.z_m ?? 1.0),
-        yaw_rad: Number(t.yaw_rad ?? 0),
-        size_m: Number(t.size_m ?? 0.1651),
+        yaw_rad,
+        size_m,
+        ...(hasQuat ? {qw, qx, qy, qz} : {}),
       });
     }
   }
@@ -788,13 +922,14 @@ export class ReplayVisionTransport implements VisionTransport {
     const cy = cal ? cal.cy : srcH * 0.5;
 
     // Camera pose in field frame (2D heading + height + pitch)
+    const ext = s.extrinsics;
     const cosR = Math.cos(truth.yaw_rad);
     const sinR = Math.sin(truth.yaw_rad);
-    const camFieldX = truth.x_m + cosR * s.extrinsics.x_m - sinR * s.extrinsics.y_m;
-    const camFieldY = truth.y_m + sinR * s.extrinsics.x_m + cosR * s.extrinsics.y_m;
-    const camFieldZ = s.extrinsics.z_m;
-    const camYaw = truth.yaw_rad + s.extrinsics.yaw_rad;
-    const camPitch = s.extrinsics.pitch_rad;
+    const camFieldX = ext ? truth.x_m + cosR * ext.x_m - sinR * ext.y_m : truth.x_m;
+    const camFieldY = ext ? truth.y_m + sinR * ext.x_m + cosR * ext.y_m : truth.y_m;
+    const camFieldZ = ext ? ext.z_m : 0;
+    const camYaw = ext ? truth.yaw_rad + ext.yaw_rad : truth.yaw_rad;
+    const camPitch = ext ? ext.pitch_rad : 0;
 
     const cY = Math.cos(camYaw);
     const sY = Math.sin(camYaw);
@@ -885,7 +1020,7 @@ export class ReplayVisionTransport implements VisionTransport {
         range_m: 4.18,
         in_layout: true,
       });
-    } else {
+    } else if (ext) {
       // Project genuine visible field tags
       for (const ft of this.field.tags) {
         // Check tag faces camera
@@ -948,10 +1083,14 @@ export class ReplayVisionTransport implements VisionTransport {
     const isSingleTag = validTags.length === 1;
     const maxAmb = validTags.reduce((m, t) => Math.max(m, t.ambiguity), 0);
 
+    const extrinsicsOk = s.extrinsics !== null && s.extrinsics_valid !== false;
     let poseTrust: PoseTrust = 'invalid';
     let poseValid = false;
     if (!isCalibrated) {
       poseTrust = 'uncalibrated';
+      poseValid = false;
+    } else if (!extrinsicsOk) {
+      poseTrust = 'invalid';
       poseValid = false;
     } else if (validTags.length === 0) {
       poseTrust = 'invalid';
@@ -1142,6 +1281,8 @@ export class ReplayVisionTransport implements VisionTransport {
         excludeReason = `Stale / disconnected (${Math.round(s.frame_age_ms)} ms)`;
       } else if (!s.calibrated_for_resolution) {
         excludeReason = `Uncalibrated for ${s.negotiated_mode.width}x${s.negotiated_mode.height}`;
+      } else if (!s.extrinsics || s.extrinsics_valid === false) {
+        excludeReason = 'invalid_extrinsics';
       } else if (!res || !res.pose.valid) {
         excludeReason =
           res && res.unknown_tag_ids.length > 0
@@ -1457,7 +1598,14 @@ export class ReplayVisionTransport implements VisionTransport {
         requested_controls: {...c.state.requested_controls},
         actual_controls: {...c.state.actual_controls},
         capabilities: {...c.state.capabilities},
-        extrinsics: {...c.state.extrinsics},
+        extrinsics: c.state.extrinsics ? {...c.state.extrinsics} : null,
+        ...(c.state.raw_invalid_extrinsics !== undefined
+          ? {
+              raw_invalid_extrinsics: c.state.raw_invalid_extrinsics
+                ? {...c.state.raw_invalid_extrinsics}
+                : null,
+            }
+          : {}),
         detector: {...c.state.detector},
         stream: {...c.state.stream},
         calibrations: {...c.state.calibrations},
@@ -1575,14 +1723,59 @@ export class ReplayVisionTransport implements VisionTransport {
       s.stream = {...s.stream, ...patch.stream};
     }
     if (patch.extrinsics) {
-      const e = {...s.extrinsics, ...patch.extrinsics};
-      if (patch.extrinsics.roll_deg !== undefined) e.roll_rad = patch.extrinsics.roll_deg * DEG2RAD;
-      else if (patch.extrinsics.roll_rad !== undefined) e.roll_deg = patch.extrinsics.roll_rad * RAD2DEG;
-      if (patch.extrinsics.pitch_deg !== undefined) e.pitch_rad = patch.extrinsics.pitch_deg * DEG2RAD;
-      else if (patch.extrinsics.pitch_rad !== undefined) e.pitch_deg = patch.extrinsics.pitch_rad * RAD2DEG;
-      if (patch.extrinsics.yaw_deg !== undefined) e.yaw_rad = patch.extrinsics.yaw_deg * DEG2RAD;
-      else if (patch.extrinsics.yaw_rad !== undefined) e.yaw_deg = patch.extrinsics.yaw_rad * RAD2DEG;
+      const extPatch = patch.extrinsics;
+      if (s.extrinsics === null || s.extrinsics_valid === false) {
+        const hasX =
+          typeof extPatch.x_m === 'number' &&
+          Number.isFinite(extPatch.x_m) &&
+          Math.abs(extPatch.x_m) <= 20;
+        const hasY =
+          typeof extPatch.y_m === 'number' &&
+          Number.isFinite(extPatch.y_m) &&
+          Math.abs(extPatch.y_m) <= 20;
+        const hasZ =
+          typeof extPatch.z_m === 'number' &&
+          Number.isFinite(extPatch.z_m) &&
+          Math.abs(extPatch.z_m) <= 20;
+        const hasRoll =
+          (typeof extPatch.roll_deg === 'number' && Number.isFinite(extPatch.roll_deg)) ||
+          (typeof extPatch.roll_rad === 'number' && Number.isFinite(extPatch.roll_rad));
+        const hasPitch =
+          (typeof extPatch.pitch_deg === 'number' && Number.isFinite(extPatch.pitch_deg)) ||
+          (typeof extPatch.pitch_rad === 'number' && Number.isFinite(extPatch.pitch_rad));
+        const hasYaw =
+          (typeof extPatch.yaw_deg === 'number' && Number.isFinite(extPatch.yaw_deg)) ||
+          (typeof extPatch.yaw_rad === 'number' && Number.isFinite(extPatch.yaw_rad));
+        if (!hasX || !hasY || !hasZ || !hasRoll || !hasPitch || !hasYaw) {
+          throw new TransportError(
+            400,
+            'All six finite in-range extrinsics fields are required to clear an invalid mount.',
+            false,
+          );
+        }
+      }
+      const base: CameraExtrinsics = s.extrinsics ?? {
+        x_m: 0,
+        y_m: 0,
+        z_m: 0,
+        roll_rad: 0,
+        pitch_rad: 0,
+        yaw_rad: 0,
+        roll_deg: 0,
+        pitch_deg: 0,
+        yaw_deg: 0,
+      };
+      const e = {...base, ...extPatch};
+      if (extPatch.roll_deg !== undefined) e.roll_rad = extPatch.roll_deg * DEG2RAD;
+      else if (extPatch.roll_rad !== undefined) e.roll_deg = extPatch.roll_rad * RAD2DEG;
+      if (extPatch.pitch_deg !== undefined) e.pitch_rad = extPatch.pitch_deg * DEG2RAD;
+      else if (extPatch.pitch_rad !== undefined) e.pitch_deg = extPatch.pitch_rad * RAD2DEG;
+      if (extPatch.yaw_deg !== undefined) e.yaw_rad = extPatch.yaw_deg * DEG2RAD;
+      else if (extPatch.yaw_rad !== undefined) e.yaw_deg = extPatch.yaw_rad * RAD2DEG;
       s.extrinsics = e;
+      s.extrinsics_valid = true;
+      s.raw_invalid_extrinsics = null;
+      s.extrinsics_error = undefined;
     }
 
     this.unsavedChanges = true;
@@ -2069,7 +2262,7 @@ export class ReplayVisionTransport implements VisionTransport {
             controls: c.state.requested_controls,
             detector: c.state.detector,
             stream: c.state.stream,
-            extrinsics: c.state.extrinsics,
+            extrinsics: c.state.extrinsics ? {...c.state.extrinsics} : null,
             calibrations: c.state.calibrations,
           },
         ]),
@@ -2120,11 +2313,33 @@ export class ReplayVisionTransport implements VisionTransport {
             ...(imported.stream as Partial<CameraState['stream']>),
           };
         }
-        if (imported.extrinsics && typeof imported.extrinsics === 'object') {
-          cam.state.extrinsics = {
-            ...cam.state.extrinsics,
-            ...(imported.extrinsics as Partial<CameraExtrinsics>),
+        if (imported.extrinsics === null) {
+          cam.state.extrinsics = null;
+          cam.state.extrinsics_valid = false;
+        } else if (imported.extrinsics && typeof imported.extrinsics === 'object') {
+          const imp = imported.extrinsics as Partial<CameraExtrinsics>;
+          const base: CameraExtrinsics = cam.state.extrinsics ?? {
+            x_m: 0,
+            y_m: 0,
+            z_m: 0,
+            roll_rad: 0,
+            pitch_rad: 0,
+            yaw_rad: 0,
+            roll_deg: 0,
+            pitch_deg: 0,
+            yaw_deg: 0,
           };
+          const e = {...base, ...imp};
+          if (imp.roll_deg !== undefined && imp.roll_rad === undefined) e.roll_rad = imp.roll_deg * DEG2RAD;
+          else if (imp.roll_rad !== undefined && imp.roll_deg === undefined) e.roll_deg = imp.roll_rad * RAD2DEG;
+          if (imp.pitch_deg !== undefined && imp.pitch_rad === undefined) e.pitch_rad = imp.pitch_deg * DEG2RAD;
+          else if (imp.pitch_rad !== undefined && imp.pitch_deg === undefined) e.pitch_deg = imp.pitch_rad * RAD2DEG;
+          if (imp.yaw_deg !== undefined && imp.yaw_rad === undefined) e.yaw_rad = imp.yaw_deg * DEG2RAD;
+          else if (imp.yaw_rad !== undefined && imp.yaw_deg === undefined) e.yaw_deg = imp.yaw_rad * RAD2DEG;
+          cam.state.extrinsics = e;
+          cam.state.extrinsics_valid = true;
+          cam.state.raw_invalid_extrinsics = null;
+          cam.state.extrinsics_error = undefined;
         }
         if (imported.calibrations && typeof imported.calibrations === 'object') {
           cam.state.calibrations = {

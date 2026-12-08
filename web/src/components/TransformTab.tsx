@@ -1,7 +1,170 @@
 import {useEffect, useId, useState, type FormEvent} from 'react';
-import type {CameraConfigPatch, CameraState} from '../types';
+import type {CameraConfigPatch, CameraExtrinsics, CameraState} from '../types';
 import {UnsavedChangesBanner} from './CameraFaultBanners';
-import {WpiAxisDiagram} from './Icons';
+import {IconXOctagon, WpiAxisDiagram} from './Icons';
+
+export const MAX_EXTRINSIC_TRANSLATION_M = 20;
+
+export interface MountInputStrings {
+  x_m: string;
+  y_m: string;
+  z_m: string;
+  roll_deg: string;
+  pitch_deg: string;
+  yaw_deg: string;
+}
+
+export type MountInputField = keyof MountInputStrings;
+
+export interface MountInputValidation {
+  valid: boolean;
+  values: {
+    x_m: number;
+    y_m: number;
+    z_m: number;
+    roll_deg: number;
+    pitch_deg: number;
+    yaw_deg: number;
+  } | null;
+  errors: Partial<Record<MountInputField, string>>;
+}
+
+function formatRawLinear(
+  raw: Record<string, unknown> | null | undefined,
+  key: string,
+): string {
+  if (!raw) return '';
+  const v = raw[key];
+  if (typeof v === 'number') {
+    return Number.isFinite(v) ? String(v) : '';
+  }
+  if (typeof v === 'string') {
+    return v.trim();
+  }
+  return '';
+}
+
+function formatConvertedRadToDeg(rad: number): string {
+  const deg = (rad * 180) / Math.PI;
+  if (!Number.isFinite(deg)) return '';
+  return String(Math.abs(deg) < 1e12 ? Number(deg.toFixed(6)) : deg);
+}
+
+function formatRawAngleDeg(
+  raw: Record<string, unknown> | null | undefined,
+  degKey: string,
+  radKey: string,
+): string {
+  if (!raw) return '';
+  const deg = raw[degKey];
+  if (typeof deg === 'number' && Number.isFinite(deg)) {
+    return String(deg);
+  }
+  if (typeof deg === 'string' && deg.trim() !== '') {
+    return deg.trim();
+  }
+  const rad = raw[radKey];
+  if (typeof rad === 'number' && Number.isFinite(rad)) {
+    return formatConvertedRadToDeg(rad);
+  }
+  if (typeof rad === 'string' && rad.trim() !== '') {
+    const trimmed = rad.trim();
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? formatConvertedRadToDeg(n) : trimmed;
+  }
+  return '';
+}
+
+/**
+ * Initializes the 6 TransformTab input strings from `camera.extrinsics` when valid,
+ * or from `raw_invalid_extrinsics` (never substituting 0.0 for missing fields) when null.
+ */
+export function initMountInputs(
+  extrinsics: CameraExtrinsics | null | undefined,
+  rawInvalid?: Record<string, unknown> | null,
+): MountInputStrings {
+  if (extrinsics) {
+    return {
+      x_m: Number.isFinite(extrinsics.x_m) ? extrinsics.x_m.toFixed(3) : '',
+      y_m: Number.isFinite(extrinsics.y_m) ? extrinsics.y_m.toFixed(3) : '',
+      z_m: Number.isFinite(extrinsics.z_m) ? extrinsics.z_m.toFixed(3) : '',
+      roll_deg: Number.isFinite(extrinsics.roll_deg)
+        ? extrinsics.roll_deg.toFixed(1)
+        : '',
+      pitch_deg: Number.isFinite(extrinsics.pitch_deg)
+        ? extrinsics.pitch_deg.toFixed(1)
+        : '',
+      yaw_deg: Number.isFinite(extrinsics.yaw_deg)
+        ? extrinsics.yaw_deg.toFixed(1)
+        : '',
+    };
+  }
+  const raw =
+    rawInvalid && typeof rawInvalid === 'object' && !Array.isArray(rawInvalid)
+      ? rawInvalid
+      : null;
+  return {
+    x_m: formatRawLinear(raw, 'x_m'),
+    y_m: formatRawLinear(raw, 'y_m'),
+    z_m: formatRawLinear(raw, 'z_m'),
+    roll_deg: formatRawAngleDeg(raw, 'roll_deg', 'roll_rad'),
+    pitch_deg: formatRawAngleDeg(raw, 'pitch_deg', 'pitch_rad'),
+    yaw_deg: formatRawAngleDeg(raw, 'yaw_deg', 'yaw_rad'),
+  };
+}
+
+/**
+ * Validates that all six mount inputs hold non-empty finite numbers and that
+ * translation offsets (x_m, y_m, z_m) are within ±20 m.
+ */
+export function validateMountInputs(
+  inputs: MountInputStrings,
+): MountInputValidation {
+  const errors: Partial<Record<MountInputField, string>> = {};
+
+  const parseField = (key: MountInputField, maxAbs?: number): number | null => {
+    const raw = inputs[key];
+    const trimmed = raw.trim();
+    if (trimmed === '') {
+      errors[key] = 'Required';
+      return null;
+    }
+    const n = Number(trimmed);
+    if (!Number.isFinite(n)) {
+      errors[key] = 'Must be a finite number';
+      return null;
+    }
+    if (maxAbs !== undefined && Math.abs(n) > maxAbs) {
+      errors[key] = `Must be within ±${maxAbs} m`;
+      return null;
+    }
+    return n;
+  };
+
+  const x_m = parseField('x_m', MAX_EXTRINSIC_TRANSLATION_M);
+  const y_m = parseField('y_m', MAX_EXTRINSIC_TRANSLATION_M);
+  const z_m = parseField('z_m', MAX_EXTRINSIC_TRANSLATION_M);
+  const roll_deg = parseField('roll_deg');
+  const pitch_deg = parseField('pitch_deg');
+  const yaw_deg = parseField('yaw_deg');
+
+  if (
+    x_m === null ||
+    y_m === null ||
+    z_m === null ||
+    roll_deg === null ||
+    pitch_deg === null ||
+    yaw_deg === null
+  ) {
+    return {valid: false, values: null, errors};
+  }
+
+  return {
+    valid: true,
+    values: {x_m, y_m, z_m, roll_deg, pitch_deg, yaw_deg},
+    errors,
+  };
+}
 
 interface TransformTabProps {
   camera: CameraState;
@@ -27,55 +190,51 @@ export function TransformTab({
   const pitchId = useId();
   const yawId = useId();
 
-  const [xM, setXM] = useState(camera.extrinsics.x_m.toFixed(3));
-  const [yM, setYM] = useState(camera.extrinsics.y_m.toFixed(3));
-  const [zM, setZM] = useState(camera.extrinsics.z_m.toFixed(3));
-  const [rollDeg, setRollDeg] = useState(camera.extrinsics.roll_deg.toFixed(1));
-  const [pitchDeg, setPitchDeg] = useState(camera.extrinsics.pitch_deg.toFixed(1));
-  const [yawDeg, setYawDeg] = useState(camera.extrinsics.yaw_deg.toFixed(1));
+  const synced = initMountInputs(camera.extrinsics, camera.raw_invalid_extrinsics);
+  const isExtrinsicsNull = camera.extrinsics === null;
+
+  const [xM, setXM] = useState(synced.x_m);
+  const [yM, setYM] = useState(synced.y_m);
+  const [zM, setZM] = useState(synced.z_m);
+  const [rollDeg, setRollDeg] = useState(synced.roll_deg);
+  const [pitchDeg, setPitchDeg] = useState(synced.pitch_deg);
+  const [yawDeg, setYawDeg] = useState(synced.yaw_deg);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    setXM(camera.extrinsics.x_m.toFixed(3));
-    setYM(camera.extrinsics.y_m.toFixed(3));
-    setZM(camera.extrinsics.z_m.toFixed(3));
-    setRollDeg(camera.extrinsics.roll_deg.toFixed(1));
-    setPitchDeg(camera.extrinsics.pitch_deg.toFixed(1));
-    setYawDeg(camera.extrinsics.yaw_deg.toFixed(1));
+    setXM(synced.x_m);
+    setYM(synced.y_m);
+    setZM(synced.z_m);
+    setRollDeg(synced.roll_deg);
+    setPitchDeg(synced.pitch_deg);
+    setYawDeg(synced.yaw_deg);
   }, [
     camera.stable_key,
-    camera.extrinsics.x_m,
-    camera.extrinsics.y_m,
-    camera.extrinsics.z_m,
-    camera.extrinsics.roll_deg,
-    camera.extrinsics.pitch_deg,
-    camera.extrinsics.yaw_deg,
+    isExtrinsicsNull,
+    synced.x_m,
+    synced.y_m,
+    synced.z_m,
+    synced.roll_deg,
+    synced.pitch_deg,
+    synced.yaw_deg,
   ]);
 
-  const parsed = {
-    x: Number(xM),
-    y: Number(yM),
-    z: Number(zM),
-    roll: Number(rollDeg),
-    pitch: Number(pitchDeg),
-    yaw: Number(yawDeg),
-  };
-  const valid = Object.values(parsed).every((n) => Number.isFinite(n));
+  const validation = validateMountInputs({
+    x_m: xM,
+    y_m: yM,
+    z_m: zM,
+    roll_deg: rollDeg,
+    pitch_deg: pitchDeg,
+    yaw_deg: yawDeg,
+  });
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    if (!valid || disabled || busy) return;
+    if (!validation.valid || !validation.values || disabled || busy) return;
     setBusy(true);
     try {
       await onUpdateConfig({
-        extrinsics: {
-          x_m: parsed.x,
-          y_m: parsed.y,
-          z_m: parsed.z,
-          roll_deg: parsed.roll,
-          pitch_deg: parsed.pitch,
-          yaw_deg: parsed.yaw,
-        },
+        extrinsics: validation.values,
       });
     } finally {
       setBusy(false);
@@ -92,6 +251,23 @@ export function TransformTab({
         context="Save to Mac mini after tuning Robot-to-Camera mounts so transforms survive robot power cycles."
       />
 
+      {isExtrinsicsNull && (
+        <div className="alert-banner alert-banner-fault" role="alert">
+          <span className="alert-icon">
+            <IconXOctagon size={18} />
+          </span>
+          <div className="alert-body">
+            <span className="alert-title">
+              Invalid or missing camera mount extrinsics
+            </span>
+            <p className="alert-detail">
+              {camera.extrinsics_error ? `${camera.extrinsics_error} ` : ''}
+              All six mount values (X, Y, Z within ±{MAX_EXTRINSIC_TRANSLATION_M} m and Roll, Pitch, Yaw) must be entered and applied to clear the invalid mount state.
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* Inline SVG WPILib NWU Axis Diagram right beside the transform inputs */}
       <WpiAxisDiagram />
 
@@ -99,7 +275,7 @@ export function TransformTab({
         <fieldset className="fieldset-box">
           <legend>Camera Position on Robot (meters)</legend>
           <span className="field-hint">
-            Measure from the center of the robot drivetrain on the carpet to the camera lens center.
+            Measure from the center of the robot drivetrain on the carpet to the camera lens center (within ±{MAX_EXTRINSIC_TRANSLATION_M} m).
           </span>
 
           <div className="grid-3">
@@ -114,9 +290,13 @@ export function TransformTab({
                 step="0.005"
                 className="field-input field-input-mono"
                 value={xM}
+                aria-invalid={Boolean(validation.errors.x_m)}
                 disabled={disabled || busy}
                 onChange={(e) => setXM(e.target.value)}
               />
+              {xM.trim() !== '' && validation.errors.x_m && (
+                <span className="field-hint text-fault">{validation.errors.x_m}</span>
+              )}
             </div>
 
             <div className="field-group">
@@ -130,9 +310,13 @@ export function TransformTab({
                 step="0.005"
                 className="field-input field-input-mono"
                 value={yM}
+                aria-invalid={Boolean(validation.errors.y_m)}
                 disabled={disabled || busy}
                 onChange={(e) => setYM(e.target.value)}
               />
+              {yM.trim() !== '' && validation.errors.y_m && (
+                <span className="field-hint text-fault">{validation.errors.y_m}</span>
+              )}
             </div>
 
             <div className="field-group">
@@ -146,9 +330,13 @@ export function TransformTab({
                 step="0.005"
                 className="field-input field-input-mono"
                 value={zM}
+                aria-invalid={Boolean(validation.errors.z_m)}
                 disabled={disabled || busy}
                 onChange={(e) => setZM(e.target.value)}
               />
+              {zM.trim() !== '' && validation.errors.z_m && (
+                <span className="field-hint text-fault">{validation.errors.z_m}</span>
+              )}
             </div>
           </div>
         </fieldset>
@@ -171,9 +359,13 @@ export function TransformTab({
                 step="0.5"
                 className="field-input field-input-mono"
                 value={rollDeg}
+                aria-invalid={Boolean(validation.errors.roll_deg)}
                 disabled={disabled || busy}
                 onChange={(e) => setRollDeg(e.target.value)}
               />
+              {rollDeg.trim() !== '' && validation.errors.roll_deg && (
+                <span className="field-hint text-fault">{validation.errors.roll_deg}</span>
+              )}
             </div>
 
             <div className="field-group">
@@ -187,9 +379,13 @@ export function TransformTab({
                 step="0.5"
                 className="field-input field-input-mono"
                 value={pitchDeg}
+                aria-invalid={Boolean(validation.errors.pitch_deg)}
                 disabled={disabled || busy}
                 onChange={(e) => setPitchDeg(e.target.value)}
               />
+              {pitchDeg.trim() !== '' && validation.errors.pitch_deg && (
+                <span className="field-hint text-fault">{validation.errors.pitch_deg}</span>
+              )}
             </div>
 
             <div className="field-group">
@@ -203,9 +399,13 @@ export function TransformTab({
                 step="0.5"
                 className="field-input field-input-mono"
                 value={yawDeg}
+                aria-invalid={Boolean(validation.errors.yaw_deg)}
                 disabled={disabled || busy}
                 onChange={(e) => setYawDeg(e.target.value)}
               />
+              {yawDeg.trim() !== '' && validation.errors.yaw_deg && (
+                <span className="field-hint text-fault">{validation.errors.yaw_deg}</span>
+              )}
             </div>
           </div>
         </fieldset>
@@ -214,7 +414,7 @@ export function TransformTab({
           <button
             type="submit"
             className="btn btn-primary"
-            disabled={disabled || busy || !valid}
+            disabled={disabled || busy || !validation.valid}
           >
             {busy ? 'Applying…' : 'Apply Robot -> Camera Transform'}
           </button>
@@ -223,12 +423,16 @@ export function TransformTab({
             className="btn"
             disabled={disabled || busy}
             onClick={() => {
-              setXM(camera.extrinsics.x_m.toFixed(3));
-              setYM(camera.extrinsics.y_m.toFixed(3));
-              setZM(camera.extrinsics.z_m.toFixed(3));
-              setRollDeg(camera.extrinsics.roll_deg.toFixed(1));
-              setPitchDeg(camera.extrinsics.pitch_deg.toFixed(1));
-              setYawDeg(camera.extrinsics.yaw_deg.toFixed(1));
+              const reset = initMountInputs(
+                camera.extrinsics,
+                camera.raw_invalid_extrinsics,
+              );
+              setXM(reset.x_m);
+              setYM(reset.y_m);
+              setZM(reset.z_m);
+              setRollDeg(reset.roll_deg);
+              setPitchDeg(reset.pitch_deg);
+              setYawDeg(reset.yaw_deg);
             }}
           >
             Reset Inputs

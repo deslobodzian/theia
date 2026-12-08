@@ -86,7 +86,7 @@ export function getCameraStatusDisplay(
   if (cam.os_fault === 'unknown' || cam.status === 'unknown') {
     return {label: 'UNKNOWN', severity: 'warn'};
   }
-  if (cam.extrinsics_valid === false) {
+  if (cam.extrinsics_valid === false || cam.extrinsics === null) {
     return {label: 'INVALID EXTRINSICS', severity: 'fault'};
   }
   if (!cam.calibrated_for_resolution) {
@@ -204,13 +204,14 @@ export function collectCameraAlerts(
     });
   }
 
-  if (cam.extrinsics_valid === false) {
+  if (cam.extrinsics_valid === false || cam.extrinsics === null) {
     alerts.push({
       id: 'extrinsics_invalid',
       severity: 'fault',
       title: 'Invalid Saved Camera Extrinsics',
-      detail:
-        'Invalid saved camera extrinsics — pose publishing blocked until fixed in Transform tab.',
+      detail: cam.extrinsics_error
+        ? `Invalid saved camera extrinsics (${cam.extrinsics_error}) — pose publishing blocked until fixed in Transform tab.`
+        : 'Invalid saved camera extrinsics — pose publishing blocked until fixed in Transform tab.',
     });
   }
 

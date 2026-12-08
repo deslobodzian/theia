@@ -367,6 +367,20 @@ describe('normalizeCameraState', () => {
     expect(normalized.calibration_session.samples).toEqual([sample]);
   });
 
+  it('preserves extrinsics: null, raw_invalid_extrinsics, and extrinsics_error without substituting zeros', () => {
+    const normalized = normalizeCameraState({
+      ...baseCam,
+      extrinsics: null,
+      extrinsics_valid: false,
+      raw_invalid_extrinsics: {x_m: 99, y_m: 0.2},
+      extrinsics_error: 'extrinsics.x_m out of range',
+    });
+    expect(normalized.extrinsics).toBeNull();
+    expect(normalized.extrinsics_valid).toBe(false);
+    expect(normalized.raw_invalid_extrinsics).toEqual({x_m: 99, y_m: 0.2});
+    expect(normalized.extrinsics_error).toBe('extrinsics.x_m out of range');
+  });
+
   it('supports layout_sha256, layout_hash, and layout_version on FieldSpec / AppSnapshot.field', () => {
     const field: FieldSpec = {
       name: '2026 FRC Rebuilt Welded',

@@ -470,8 +470,10 @@ export interface CameraState {
   active_calibration_key: string;
   calibrations: Record<string, CameraCalibrationEntry>;
   calibration_session: CalibrationSessionState;
-  extrinsics: CameraExtrinsics;
+  extrinsics: CameraExtrinsics | null;
   extrinsics_valid?: boolean;
+  raw_invalid_extrinsics?: Record<string, unknown> | null;
+  extrinsics_error?: string;
   detector: DetectorSettings;
   stream: StreamSettings;
   latest_result: FrameResult | null;
@@ -543,6 +545,10 @@ export interface FieldTagSpec {
   z_m: number;
   yaw_rad: number;
   size_m: number;
+  qw?: number;
+  qx?: number;
+  qy?: number;
+  qz?: number;
 }
 
 export interface FieldSpec {
@@ -1124,6 +1130,7 @@ export function normalizeCameraState(cam: CameraState): CameraState {
     frame_age_ms: frameAgeMs,
     status,
     calibrated_for_resolution: calibrated,
+    extrinsics: cam.extrinsics ?? null,
     latest_result: latestResult,
   };
 }
