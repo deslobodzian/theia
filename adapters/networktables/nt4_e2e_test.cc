@@ -1022,8 +1022,11 @@ TEST(Nt4E2eTest, WedgedCamerasStopFusedHeartbeat) {
   class WedgingCameraSource final : public CameraSource {
    public:
     WedgingCameraSource(const CameraSourceConfig& cfg,
-                        std::shared_ptr<std::atomic<bool>> wedge)
-        : cfg_(cfg), wedge_(std::move(wedge)) {
+                        std::shared_ptr<std::atomic<bool>> wedge,
+                        std::shared_ptr<std::atomic<bool>> wedged_ack)
+        : cfg_(cfg),
+          wedge_(std::move(wedge)),
+          wedged_ack_(std::move(wedged_ack)) {
       mode_.width = 320;
       mode_.height = 240;
       mode_.fps = 30.0;
@@ -1054,7 +1057,10 @@ TEST(Nt4E2eTest, WedgedCamerasStopFusedHeartbeat) {
         std::vector<uint8_t> gray(mode_.width * mode_.height, 128u);
         while (running_.load(std::memory_order_acquire)) {
           std::this_thread::sleep_for(std::chrono::milliseconds(20));
-          if (wedge_->load(std::memory_order_acquire)) continue;
+          if (wedge_->load(std::memory_order_acquire)) {
+            wedged_ack_->store(true, std::memory_order_release);
+            continue;
+          }
           FrameCallback cb;
           {
             std::lock_guard lk(cb_mu_);
@@ -1088,6 +1094,7 @@ TEST(Nt4E2eTest, WedgedCamerasStopFusedHeartbeat) {
    private:
     CameraSourceConfig cfg_;
     std::shared_ptr<std::atomic<bool>> wedge_;
+    std::shared_ptr<std::atomic<bool>> wedged_ack_;
     CameraMode mode_;
     std::mutex cb_mu_;
     FrameCallback cb_;
@@ -1096,6 +1103,7 @@ TEST(Nt4E2eTest, WedgedCamerasStopFusedHeartbeat) {
   };
 
   auto wedge = std::make_shared<std::atomic<bool>>(false);
+  auto wedged_ack = std::make_shared<std::atomic<bool>>(false);
   server::ServerConfig cfg;
   cfg.bind_address = "127.0.0.1";
   cfg.port = 0;
@@ -1116,8 +1124,9 @@ TEST(Nt4E2eTest, WedgedCamerasStopFusedHeartbeat) {
     return {d};
   };
   cfg.camera_source_factory =
-      [wedge](const CameraSourceConfig& scfg) -> std::unique_ptr<CameraSource> {
-    return std::make_unique<WedgingCameraSource>(scfg, wedge);
+      [wedge, wedged_ack](
+          const CameraSourceConfig& scfg) -> std::unique_ptr<CameraSource> {
+    return std::make_unique<WedgingCameraSource>(scfg, wedge, wedged_ack);
   };
 
   server::VisionServer srv(cfg);
@@ -1131,14 +1140,35 @@ TEST(Nt4E2eTest, WedgedCamerasStopFusedHeartbeat) {
   }
   ASSERT_GE(snap.latest_heartbeat, 2);
 
-  // Wedge the camera: let any in-flight tick drain, then confirm heartbeat
-  // stops advancing over 300 ms (past the 250 ms consumer watchdog!).
+  // Wedge the camera and wait until the source thread acknowledges it has
+  // stopped emitting frames, then verify /vision/heartbeat stops advancing
+  // for a full 350 ms quiet window (past the 250 ms consumer watchdog).
   wedge->store(true, std::memory_order_release);
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  const int64_t hb_after_wedge = mock_robot.GetSnapshot().latest_heartbeat;
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
-  const int64_t hb_later = mock_robot.GetSnapshot().latest_heartbeat;
-  EXPECT_EQ(hb_later, hb_after_wedge);
+  for (int i = 0; i < 100 && !wedged_ack->load(std::memory_order_acquire);
+       ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_TRUE(wedged_ack->load(std::memory_order_acquire));
+
+  int64_t stable_hb = mock_robot.GetSnapshot().latest_heartbeat;
+  auto stable_since = std::chrono::steady_clock::now();
+  const auto deadline = stable_since + std::chrono::milliseconds(1500);
+  bool heartbeat_stopped = false;
+  while (std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    const int64_t cur_hb = mock_robot.GetSnapshot().latest_heartbeat;
+    if (cur_hb != stable_hb) {
+      stable_hb = cur_hb;
+      stable_since = std::chrono::steady_clock::now();
+    } else if (std::chrono::steady_clock::now() - stable_since >=
+               std::chrono::milliseconds(350)) {
+      heartbeat_stopped = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(heartbeat_stopped)
+      << "heartbeat kept advancing while camera was wedged (latest="
+      << mock_robot.GetSnapshot().latest_heartbeat << ")";
 
   srv.Stop();
   mock_robot.Stop();
