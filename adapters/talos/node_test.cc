@@ -1586,7 +1586,7 @@ TEST(TalosCameraNodeTest, RecordingDevicePlaysCsvAndFrameRecorderDirectories) {
     ASSERT_EQ(observations.size(), poses.size());
     for (std::size_t i = 0; i < poses.size(); ++i) {
       EXPECT_EQ(observations[i].sample_time_ns(),
-                static_cast<std::uint64_t>(pts[i]));
+                static_cast<std::uint64_t>(start_ns + (pts[i] - pts[0])));
       ASSERT_TRUE(observations[i].valid());
       EXPECT_GE(observations[i].tag_count(), 2u);
       EXPECT_NEAR(observations[i].pose().x_m(), poses[i][0], 0.08);
@@ -1644,7 +1644,9 @@ TEST(TalosCameraNodeTest, RecordingDevicePlaysCsvAndFrameRecorderDirectories) {
         sim.latest<geometry::PoseObservation>("/front_left_camera/state");
     ASSERT_TRUE(obs.has_value());
     EXPECT_TRUE(obs->valid());
-    EXPECT_EQ(obs->sample_time_ns(), 500'000'000ULL);
+    EXPECT_GT(obs->sample_time_ns(), 0u);
+    EXPECT_LE(obs->sample_time_ns(),
+              static_cast<std::uint64_t>(sim.now().nanos()));
     EXPECT_NEAR(obs->pose().x_m(), 2.7, 0.08);
     EXPECT_NEAR(obs->pose().y_m(), 4.0, 0.08);
     EXPECT_NEAR(obs->pose().yaw_rad(), 0.05, 0.04);
@@ -2544,7 +2546,7 @@ TEST(TalosCameraNodeTest, TimestampOwnershipPreventsDoubleSubtraction) {
                      "frame_timeout_us = 10000000\n",
                      "period_us = 1000\n");
   auto& cam = sim.add<LiveTestNode>("front_left_camera");
-  EXPECT_FALSE(cam.pipeline_config().correct_capture_midpoint);
+  EXPECT_TRUE(cam.pipeline_config().correct_capture_midpoint);
   device->pixels = RenderView(cam.pipeline_config(), 2.7, 4.0, 0.08);
 
   sim.pause("front_left_camera", 100ms);
@@ -2757,8 +2759,8 @@ TEST(TalosCameraNodeTest,
     cfg.height = 720;
     cfg.device_path = dir.string();
     RecordedCameraSource src(cfg, RecordedCameraSource::Pacing::kManual);
-    EXPECT_EQ(src.clock_domain(), vision::ClockDomain::kUnknown);
-    EXPECT_FALSE(src.shared_clock());
+    EXPECT_EQ(src.clock_domain(), vision::ClockDomain::kHostMonotonic);
+    EXPECT_TRUE(src.shared_clock());
     std::vector<std::uint64_t> seqs;
     std::vector<std::int64_t> capture_stamps;
     std::vector<std::int64_t> raw_stamps;
@@ -2766,7 +2768,8 @@ TEST(TalosCameraNodeTest,
       seqs.push_back(f.sequence_number());
       capture_stamps.push_back(f.capture_time_ns());
       raw_stamps.push_back(f.metadata().raw_timestamp_ns);
-      EXPECT_EQ(f.metadata().clock_domain, vision::ClockDomain::kUnknown);
+      EXPECT_EQ(f.metadata().clock_domain,
+                vision::ClockDomain::kHostMonotonic);
     });
     ASSERT_TRUE(src.Start());
     EXPECT_EQ(src.frame_count(), 2u);
@@ -2774,7 +2777,7 @@ TEST(TalosCameraNodeTest,
     EXPECT_EQ(src.DeliverUntil(50'000'000LL), 1u);
     ASSERT_EQ(seqs.size(), 2u);
     EXPECT_EQ(capture_stamps,
-              (std::vector<std::int64_t>{2000000000LL, 2000040000LL}));
+              (std::vector<std::int64_t>{10'000'000LL, 10'040'000LL}));
     EXPECT_EQ(raw_stamps,
               (std::vector<std::int64_t>{2000000000LL, 2000040000LL}));
     src.Stop();
@@ -2932,7 +2935,9 @@ TEST(TalosCameraNodeTest,
         sim.latest<geometry::PoseObservation>("/front_left_camera/state");
     ASSERT_TRUE(obs.has_value());
     EXPECT_TRUE(obs->valid());
-    EXPECT_EQ(obs->sample_time_ns(), 900'000'000ULL);
+    EXPECT_GT(obs->sample_time_ns(), 0u);
+    EXPECT_LE(obs->sample_time_ns(),
+              static_cast<std::uint64_t>(sim.now().nanos()));
     EXPECT_NEAR(obs->pose().x_m(), 2.7, 0.08);
     EXPECT_NEAR(obs->pose().y_m(), 4.0, 0.08);
   }
@@ -2978,11 +2983,88 @@ TEST(TalosCameraNodeTest,
     EXPECT_EQ(st->frames_processed_count(), kFrames);
     EXPECT_EQ(st->frames_dropped_count(), 0u);
     EXPECT_FALSE(st->alert_warning_stale_timestamps());
+    const std::uint64_t t0 = observer.frames[0].observation.sample_time_ns();
+    EXPECT_GT(t0, 0u);
+    EXPECT_LE(t0, observer.frames[0].delivery_ns);
     for (std::size_t i = 0; i < kFrames; ++i) {
       EXPECT_TRUE(observer.frames[i].observation.valid());
       EXPECT_EQ(observer.frames[i].observation.sample_time_ns(),
-                9'000'000'000'000ULL + i * 15'000'000ULL);
+                t0 + i * 15'000'000ULL);
     }
+  }
+
+  // 6. Historical pts_ns recording mapped onto node clock enables node-clock
+  // IMU lookup via imu_yaw_topic for single-tag poses.
+  {
+    const auto dir = tmp / "historical_imu_csv";
+    const auto single_tag_layout_path = dir / "single_tag.json";
+    std::filesystem::create_directories(dir);
+    {
+      std::ofstream out(single_tag_layout_path);
+      ASSERT_TRUE(out.is_open());
+      out << R"({
+        "field": {"length": 16.541, "width": 8.069},
+        "tags": [
+          {"ID": 1, "pose": {"translation": {"x": 6.0, "y": 4.0, "z": 0.90}, "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}}
+        ]
+      })";
+    }
+    vision::FieldLayout single_layout;
+    std::string lerr;
+    ASSERT_TRUE(vision::LoadFieldLayoutFromFile(single_tag_layout_path.string(),
+                                                0.1651, &single_layout, &lerr))
+        << lerr;
+    std::vector<std::uint8_t> single_gray;
+    vision::SyntheticRenderOptions single_opts;
+    single_opts.min_tag_edge_px = 4.0;
+    ASSERT_EQ(vision::RenderFieldTagsGray8(
+                  single_layout, model, extr,
+                  vision::MakeFieldRobotPose(2.7, 4.0, 0.05), single_gray,
+                  single_opts)
+                  .size(),
+              1u);
+    const auto single_bmp = vision::EncodeGray8Bmp(single_gray.data(), 1280, 720);
+    std::ofstream(dir / "0.bmp", std::ios::binary)
+        .write(reinterpret_cast<const char*>(single_bmp.data()),
+               static_cast<std::streamsize>(single_bmp.size()));
+    std::ofstream(dir / "1.bmp", std::ios::binary)
+        .write(reinterpret_cast<const char*>(single_bmp.data()),
+               static_cast<std::streamsize>(single_bmp.size()));
+    std::ofstream(dir / "timestamps.csv")
+        << "file,pts_ns\n0.bmp,9000000000000\n1.bmp,9000030000000\n";
+
+    auto sim = MakeSim(
+        /*rasterize=*/false,
+        "device = \"recording:" + dir.string() +
+            "\"\nframe_timeout_us = 10000000\nlatency_offset_us = 0\n"
+            "pitch_rad = 0.0\nmount_angle_std_rad = 0.001\n",
+        "period_us = 10000\nfield_layout_path = " +
+            std::string("\"") + single_tag_layout_path.string() +
+            "\"\nmin_yaw_std_rad = 0.001\n"
+            "imu_yaw_topic = \"/odom\"\nimu_yaw_std_rad = 0.004\n"
+            "imu_max_age_ms = 200.0\n",
+        "[subsystems.observer]\nnode = \"//:node\"\nperiod_us = 10000\n");
+    auto& cam = sim.add<CameraNode>("front_left_camera");
+    auto& observer = sim.add<CameraObserver>("observer");
+    for (int step = 0; step < 10 && observer.frames.size() < 2u; ++step) {
+      sim.publish("/odom",
+                  geometry::OdometrySample{
+                      static_cast<std::uint64_t>(sim.now().nanos()),
+                      geometry::Pose2d{2.7, 4.0, 0.05},
+                      geometry::Twist2d{0.0, 0.0, 0.0}});
+      sim.step(10ms);
+      ASSERT_TRUE(cam.WaitForLiveWorker(60s));
+    }
+    ASSERT_EQ(observer.frames.size(), 2u);
+    for (std::size_t i = 0; i < 2u; ++i) {
+      EXPECT_TRUE(observer.frames[i].observation.valid());
+      EXPECT_LT(observer.frames[i].observation.yaw_std_rad(), 0.01);
+    }
+    EXPECT_GT(observer.frames[0].observation.sample_time_ns(), 0u);
+    EXPECT_LE(observer.frames[0].observation.sample_time_ns(),
+              observer.frames[0].delivery_ns);
+    EXPECT_EQ(observer.frames[1].observation.sample_time_ns(),
+              observer.frames[0].observation.sample_time_ns() + 30'000'000ULL);
   }
 
   std::filesystem::remove_all(tmp);

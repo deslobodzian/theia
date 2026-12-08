@@ -64,7 +64,7 @@ Construction fails closed (`std::invalid_argument` naming the offending key) on 
 | `camera.auto_exposure` | `exposure_ms == 0.0` | `true` by default when `exposure_ms` is `0.0`. |
 | `camera.auto_gain` | `gain == 0.0` | `true` by default when `gain` is `0.0`. |
 | `camera.latency_offset_us` | `0.0` | Finite in `[0, 1e6)`. Subtracted from capture timestamp (live and sim). |
-| `camera.readout_us` | `0.0` | Finite in `[0, 1e6)`. Used for `CaptureMidpoint` on live frames. |
+| `camera.readout_us` | `0.0` | Finite in `[0, 1e6)`. Used for `ComputeEffectiveCaptureNs` on live frames. |
 | `camera.frame_timeout_us` | `500000.0` | Finite in `(0, 1e7]`. Live stall threshold (after first frame) and stale-timestamp gate. Initial connect and first-frame window use `max(frame_timeout_us, 3 s)`. |
 | `camera.mount_angle_std_rad` | `0.0175` | Finite, `>= 0`. Added to published observation covariance. |
 | `camera.mount_translation_std_m` | `0.01` | Finite, `>= 0`. Added to published observation covariance. |
@@ -126,10 +126,10 @@ Relative paths (for both `field_layout_path` and `recording:<dir>`) are resolved
 
 Additional runtime guarantees:
 
-- **Single timestamp correction:** `CameraNode` sets `PipelineConfig::correct_capture_midpoint = false` so `VisionPipeline::ProcessFrame` never double-subtracts exposure midpoint or `latency_offset_us`; `CameraNode::PublishObservation` applies `vision::CaptureMidpoint` once for all capture timestamp kinds (`kStartOfExposure`, `kEndOfFrame`, `kExposure`, `kDelivery`, `kPresentation`).
+- **Single timestamp correction:** `CameraNode` keeps `PipelineConfig::correct_capture_midpoint = true` so `VisionPipeline::ProcessFrame` owns the single `vision::ComputeEffectiveCaptureNs` / `CaptureMidpoint` calculation across all capture timestamp kinds (`kStartOfExposure`, `kEndOfFrame`, `kExposure`, `kDelivery`, `kPresentation`), and `CameraNode` calls `vision::ComputeEffectiveCaptureNs` only for pre-`ProcessFrame` gyro-prior lookup (`imu_yaw_topic`).
 - **High-ambiguity gating:** Single-tag poses exceeding `max_single_tag_ambiguity` (`0.25`) and high-ambiguity multi-tag solves publish `PoseObservation.valid = false` across both `VisionPipeline` and zero-allocation `SimulateDirect`, while `0.15 < ambiguity <= 0.25` surfaces `high_ambiguity_warning` without changing the closed 5-value `pose_trust` enum.
 - **Startup & recovery grace:** `CameraNode` suppresses `frame_timeout_us` preemption while `source_->IsRecovering()` is true (e.g. AVFoundation 3–4 s internal recovery) and applies `>= 5 s` startup grace while `source_->IsStarting()` is active.
-- **Bounded shutdown:** `CameraNode::~CameraNode()` bounds its worker join wait (`1.5 s`) and synchronously clears all `talos::Publisher` / `talos::Subscription` handles before returning, so destroying a node with a wedged `CameraSource` never hangs or triggers a shutdown UAF.
+- **Bounded shutdown:** `CameraNode::~CameraNode()` bounds its worker join wait (`1.5 s`) and holds `shared_ptr<Core>` (`shared_from_this()`) on worker threads until they exit, so destroying a node with a wedged `CameraSource` never hangs or triggers a shutdown UAF.
 
 ## Mock robot / consumer example (`mock_robot_consumer`)
 

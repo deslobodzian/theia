@@ -56,6 +56,9 @@ class RecordedCameraSource final : public vision::CameraSource {
   bool IsRunning() const override;
   bool IsConnected() const override;
   std::uint64_t dropped_frames() const override;
+  // Emitted capture_time_ns is mapped onto the host/node clock using a fixed
+  // offset captured at the first emitted frame (preserving exact recorded
+  // inter-frame spacing), while FrameMetadata::raw_timestamp_ns retains pts_ns.
   vision::ClockDomain clock_domain() const override;
 
   std::size_t DeliverUntil(

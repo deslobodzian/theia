@@ -11,6 +11,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -227,6 +228,8 @@ struct RecordedCameraSource::Impl {
       mean_period_ns_ = mean_period_ns;
       end_rel_ns_ = entries_.back().rel_ns + mean_period_ns_;
       manual_start_ns_.reset();
+      first_pts_ns_.reset();
+      first_emit_node_ns_.reset();
       next_ = 0;
       ++session_;
     }
@@ -269,34 +272,42 @@ struct RecordedCameraSource::Impl {
 
   std::size_t DeliverUntil(std::int64_t now_ns, std::size_t max_frames) {
     if (pacing_ != Pacing::kManual || !IsRunning()) return 0;
-    std::vector<std::size_t> due;
-    bool finished = false;
-    std::uint32_t w = 0;
-    std::uint32_t h = 0;
-    std::uint64_t session = 0;
-    {
-      std::lock_guard lock(state_mutex_);
-      if (!manual_start_ns_.has_value()) manual_start_ns_ = now_ns;
-      const std::int64_t start_ns = *manual_start_ns_;
-      w = width_;
-      h = height_;
-      session = session_;
-      while (next_ < entries_.size() && due.size() < max_frames &&
-             start_ns + entries_[next_].rel_ns <= now_ns) {
-        due.push_back(next_);
-        ++next_;
-      }
-      if (due.empty() && next_ >= entries_.size() &&
-          now_ns >= start_ns + end_rel_ns_) {
-        finished = true;
-      }
-    }
-
     std::size_t delivered = 0;
-    for (const std::size_t idx : due) {
-      if (EmitFrame(idx, session, w, h)) {
-        ++delivered;
+    bool finished = false;
+    while (delivered < max_frames) {
+      std::vector<std::size_t> due;
+      std::uint32_t w = 0;
+      std::uint32_t h = 0;
+      std::uint64_t session = 0;
+      {
+        std::lock_guard lock(state_mutex_);
+        if (!manual_start_ns_.has_value()) manual_start_ns_ = now_ns;
+        const std::int64_t start_ns = *manual_start_ns_;
+        w = width_;
+        h = height_;
+        session = session_;
+        const std::size_t limit =
+            first_emit_node_ns_.has_value() ? (max_frames - delivered) : 1u;
+        while (next_ < entries_.size() && due.size() < limit &&
+               start_ns + entries_[next_].rel_ns <= now_ns) {
+          due.push_back(next_);
+          ++next_;
+        }
+        if (due.empty()) {
+          if (next_ >= entries_.size() && now_ns >= start_ns + end_rel_ns_) {
+            finished = true;
+          }
+          break;
+        }
       }
+
+      const bool anchored_before = HasFirstEmitAnchor();
+      for (const std::size_t idx : due) {
+        if (EmitFrame(idx, now_ns, session, w, h)) {
+          ++delivered;
+        }
+      }
+      if (anchored_before) break;
     }
     if (finished) {
       connected_.store(false, std::memory_order_release);
@@ -502,7 +513,13 @@ struct RecordedCameraSource::Impl {
     return true;
   }
 
-  bool EmitFrame(std::size_t idx, std::uint64_t session, std::uint32_t expected_w,
+  bool HasFirstEmitAnchor() const {
+    std::lock_guard lock(state_mutex_);
+    return first_emit_node_ns_.has_value();
+  }
+
+  bool EmitFrame(std::size_t idx, std::int64_t emit_node_ns,
+                 std::uint64_t session, std::uint32_t expected_w,
                  std::uint32_t expected_h) {
     std::filesystem::path path;
     std::int64_t pts_ns = 0;
@@ -526,14 +543,37 @@ struct RecordedCameraSource::Impl {
       cb = frame_callback_;
     }
     if (!cb) return false;
+    std::int64_t mapped_ns = pts_ns;
+    {
+      // Capture a fixed offset once at the first emitted frame
+      // (offset = first_emit_node_ns - first_pts_ns) so capture_time_ns is
+      // mapped onto the node clock while preserving exact recorded
+      // inter-frame spacing without clock-drift rebasing, and raw_timestamp_ns
+      // retains the original recorded pts_ns.
+      std::lock_guard lock(state_mutex_);
+      if (!first_pts_ns_.has_value()) {
+        first_pts_ns_ = pts_ns;
+        first_emit_node_ns_ = emit_node_ns;
+        if (pacing_ == Pacing::kManual) {
+          manual_start_ns_ = emit_node_ns - entries_[idx].rel_ns;
+        }
+      }
+      const __int128 delta =
+          static_cast<__int128>(pts_ns) - static_cast<__int128>(*first_pts_ns_);
+      const __int128 sum = static_cast<__int128>(*first_emit_node_ns_) + delta;
+      mapped_ns = static_cast<std::int64_t>(std::clamp<__int128>(
+          sum, std::numeric_limits<std::int64_t>::min(),
+          std::numeric_limits<std::int64_t>::max()));
+    }
     vision::FrameMetadata meta;
     meta.camera_id = config_.camera_id;
     meta.session_id = session;
     meta.sequence_number = idx + 1;
-    meta.capture_time_ns = pts_ns;
+    meta.capture_time_ns = mapped_ns;
     meta.raw_timestamp_ns = pts_ns;
-    meta.clock_domain = vision::ClockDomain::kUnknown;
+    meta.clock_domain = vision::ClockDomain::kHostMonotonic;
     meta.timestamp_kind = vision::TimestampKind::kPresentation;
+    meta.mapping_quality = vision::TimestampMappingQuality::kEstimated;
     meta.width = w;
     meta.height = h;
     meta.stride = w;
@@ -559,11 +599,22 @@ struct RecordedCameraSource::Impl {
       session = session_;
       end_rel_ns = end_rel_ns_;
     }
-    const std::int64_t start_ns = NowNs();
+    std::int64_t start_ns = NowNs();
+    bool anchored = false;
     for (std::size_t i = 0; i < entries.size(); ++i) {
       const std::int64_t due_ns = start_ns + entries[i].rel_ns;
       if (!WaitUntil(due_ns)) return;
-      EmitFrame(i, session, w, h);
+      {
+        std::lock_guard lock(stop_mutex_);
+        if (stop_) return;
+      }
+      if (EmitFrame(i, NowNs(), session, w, h) && !anchored) {
+        std::lock_guard lock(state_mutex_);
+        if (first_emit_node_ns_.has_value()) {
+          start_ns = *first_emit_node_ns_ - entries[i].rel_ns;
+          anchored = true;
+        }
+      }
     }
     if (!WaitUntil(start_ns + end_rel_ns)) return;
     connected_.store(false, std::memory_order_release);
@@ -607,6 +658,8 @@ struct RecordedCameraSource::Impl {
   std::int64_t mean_period_ns_{16'666'667LL};
   std::int64_t end_rel_ns_{0};
   std::optional<std::int64_t> manual_start_ns_;
+  std::optional<std::int64_t> first_pts_ns_;
+  std::optional<std::int64_t> first_emit_node_ns_;
   std::size_t next_{0};
   std::uint64_t session_{0};
 
@@ -684,7 +737,7 @@ std::uint64_t RecordedCameraSource::dropped_frames() const {
 }
 
 vision::ClockDomain RecordedCameraSource::clock_domain() const {
-  return vision::ClockDomain::kUnknown;
+  return vision::ClockDomain::kHostMonotonic;
 }
 
 std::size_t RecordedCameraSource::DeliverUntil(std::int64_t now_ns,

@@ -410,13 +410,11 @@ struct CameraNode::Impl {
       geometry::PoseObservation observation;
       std::uint64_t capture_ns{0};
       std::uint64_t received_ns{0};
-      std::uint64_t exposure_ns{0};
-      std::uint64_t readout_ns{0};
       std::uint32_t visible{0};
       std::uint32_t rejected_range{0};
       bool success{false};
       bool shared_clock{true};
-      vision::TimestampKind timestamp_kind{vision::TimestampKind::kExposure};
+      bool timestamp_valid{true};
     };
     static_assert(std::is_trivially_copyable_v<Completed>);
 
@@ -710,6 +708,8 @@ struct CameraNode::Impl {
     pipeline_cfg_.detector.min_tag_px = static_cast<std::uint32_t>(
         std::clamp(std::lround(min_tag_px_), 0L, 200L));
     pipeline_cfg_.camera_model = camera_model_;
+    pipeline_cfg_.camera_model.readout_time_s =
+        simulated_ ? 0.0 : static_cast<double>(readout_ns_) * 1e-9;
     pipeline_cfg_.extrinsics = extrinsics_;
     pipeline_cfg_.layout = layout_;
     pipeline_cfg_.max_tag_range_m = max_range_m_;
@@ -728,7 +728,9 @@ struct CameraNode::Impl {
     pipeline_cfg_.floor_tilt_std_rad = floor_tilt_std_rad_;
     pipeline_cfg_.enable_pose_sanity_gates = true;
     pipeline_cfg_.field_margin_m = 0.0;
-    pipeline_cfg_.correct_capture_midpoint = false;
+    pipeline_cfg_.correct_capture_midpoint = true;
+    pipeline_cfg_.latency_offset_ms =
+        simulated_ ? 0.0 : static_cast<double>(latency_offset_ns_) * 1e-6;
     pipeline_cfg_.on_thread_start = [](std::string_view) {
       talos::process::ConfigureBackgroundThread();
     };
@@ -795,16 +797,14 @@ struct CameraNode::Impl {
         worker_.detach();
       }
     }
-    // Synchronously release all talOS publishers/subscriptions and node_
-    // before Shutdown() returns so a detached worker outliving CameraNode/Sim
-    // touches zero talOS handles when its shared_ptr<Core> is dropped.
+    // Worker threads hold shared_ptr<Core> (via shared_from_this() in
+    // StartWorkers()) and CameraSource callbacks hold weak_from_this(), so
+    // Core and all worker-touched members (source_, pipeline_, mailbox_,
+    // mutexes, atomics) remain alive until any detached worker exits.
+    // talos::Publisher/Subscription handles have trivial destructors (holding
+    // only a non-owning Node* + index) and are accessed solely by Update() on
+    // the node loop thread, so clearing node_ under publisher_mu_ suffices.
     std::lock_guard pub_lock(publisher_mu_);
-    state_.reset();
-    status_.reset();
-    truth_.reset();
-    chassis_truth_.reset();
-    vision_visibility_.reset();
-    imu_sub_.reset();
     node_ = nullptr;
   }
 
@@ -1434,7 +1434,6 @@ struct CameraNode::Impl {
                            std::optional<std::uint64_t> visible_tag_mask) {
     Completed out{truth.sample_time_ns};
     out.success = true;
-    out.timestamp_kind = vision::TimestampKind::kExposure;
 
     const auto T_field_robot_true = MakeFieldRobotPose6d(truth);
     const auto T_field_cam_true = T_field_robot_true.compose(T_robot_cam_sim_);
@@ -1757,6 +1756,15 @@ struct CameraNode::Impl {
   Completed Process(const vision::Frame& frame) {
     EnsurePipeline();
     const auto size_rejected_before = pipeline_->frame_size_rejected_count();
+    vision::Frame effective_frame = frame;
+    if (!simulated_ && effective_frame.exposure_ns() == 0 &&
+        controls_applied_.load(std::memory_order_relaxed) &&
+        !capture_config_.controls.auto_exposure &&
+        capture_config_.controls.exposure_ms > 0.0) {
+      effective_frame.mutable_metadata().exposure_ns =
+          static_cast<std::uint64_t>(
+              std::llround(capture_config_.controls.exposure_ms * 1e6));
+    }
     vision::FrameResult res;
     {
       struct CaptureGuard {
@@ -1767,56 +1775,78 @@ struct CameraNode::Impl {
         }
         ~CaptureGuard() { t_current_detect_capture_ns = prev; }
       } guard(static_cast<std::uint64_t>(
-          std::max<std::int64_t>(0, frame.capture_time_ns())));
+          std::max<std::int64_t>(0, effective_frame.capture_time_ns())));
       std::optional<gpu_apriltags::ImuPrior> imu_prior;
       if (gyro_history_) {
-        const std::uint64_t eff_exposure_ns =
-            frame.exposure_ns() > 0
-                ? frame.exposure_ns()
-                : (controls_applied_.load(std::memory_order_relaxed) &&
-                           !capture_config_.controls.auto_exposure
-                       ? static_cast<std::uint64_t>(
-                             capture_config_.controls.exposure_ms * 1e6)
-                       : 0ULL);
-        const std::uint64_t eff_readout_ns =
-            frame.readout_ns() > 0 ? frame.readout_ns() : readout_ns_;
-        const auto midpoint_ns = vision::CaptureMidpoint(
-            static_cast<std::uint64_t>(
-                std::max<std::int64_t>(0, frame.capture_time_ns())),
-            frame.metadata().timestamp_kind, eff_exposure_ns, eff_readout_ns,
-            latency_offset_ns_);
-        if (midpoint_ns.has_value()) {
+        const std::int64_t midpoint_ns = vision::ComputeEffectiveCaptureNs(
+            effective_frame, pipeline_cfg_.camera_model.readout_time_s,
+            pipeline_cfg_.latency_offset_ms,
+            pipeline_cfg_.correct_capture_midpoint);
+        if (midpoint_ns >= 0) {
           imu_prior = gyro_history_->Interpolate(
-              static_cast<std::int64_t>(*midpoint_ns),
-              static_cast<std::int64_t>(imu_max_age_ms_ * 1.0e6),
+              midpoint_ns, static_cast<std::int64_t>(imu_max_age_ms_ * 1.0e6),
               imu_yaw_std_rad_, floor_tilt_std_rad_, 0.0, floor_z_std_m_);
         }
       }
       res = pipeline_->ProcessFrame(
-          frame, imu_prior.has_value() ? &*imu_prior : nullptr);
+          effective_frame, imu_prior.has_value() ? &*imu_prior : nullptr);
     }
 
     const bool shared_clock =
-        (frame.metadata().clock_domain ==
+        (effective_frame.metadata().clock_domain ==
          vision::ClockDomain::kHostMonotonic) &&
         (!source_ || source_->shared_clock());
-    const auto capture_ns = static_cast<std::uint64_t>(
-        std::max<std::int64_t>(0, frame.capture_time_ns()));
+
+    std::uint64_t capture_ns = 0;
+    bool timestamp_valid = true;
+    if (simulated_) {
+      capture_ns = static_cast<std::uint64_t>(
+          std::max<std::int64_t>(0, res.capture_time_ns));
+    } else {
+      const std::int64_t raw_ns = effective_frame.capture_time_ns();
+      const std::uint64_t eff_readout_ns =
+          effective_frame.readout_ns() > 0 ? effective_frame.readout_ns()
+                                           : readout_ns_;
+      const std::uint64_t applied_lat_ns = static_cast<std::uint64_t>(
+          std::llround(std::clamp(pipeline_cfg_.latency_offset_ms, 0.0, 500.0) *
+                       1e6));
+      const std::uint64_t later_ns =
+          effective_frame.timestamp_kind() ==
+                  vision::TimestampKind::kStartOfExposure
+              ? effective_frame.exposure_ns() / 2
+              : 0ULL;
+      const std::uint64_t earlier_ns =
+          applied_lat_ns +
+          (effective_frame.timestamp_kind() ==
+                   vision::TimestampKind::kEndOfFrame
+               ? (eff_readout_ns / 2 + effective_frame.exposure_ns() / 2)
+               : 0ULL);
+      if (raw_ns < 0) {
+        timestamp_valid = false;
+      } else if (raw_ns == 0) {
+        timestamp_valid = (later_ns >= earlier_ns);
+        capture_ns = 0;
+      } else {
+        timestamp_valid = (res.capture_time_ns >= 0) &&
+                          (later_ns == earlier_ns ||
+                           res.capture_time_ns != raw_ns);
+        capture_ns = timestamp_valid
+                         ? static_cast<std::uint64_t>(res.capture_time_ns)
+                         : 0ULL;
+      }
+    }
+
     if (pipeline_->frame_size_rejected_count() > size_rejected_before) {
       Completed dropped{capture_ns};
       dropped.shared_clock = shared_clock;
-      dropped.timestamp_kind = frame.metadata().timestamp_kind;
-      dropped.exposure_ns = frame.exposure_ns();
-      dropped.readout_ns = frame.readout_ns();
+      dropped.timestamp_valid = timestamp_valid;
       return dropped;
     }
 
     Completed out{capture_ns};
     out.success = res.success;
     out.shared_clock = shared_clock;
-    out.timestamp_kind = frame.metadata().timestamp_kind;
-    out.exposure_ns = frame.exposure_ns();
-    out.readout_ns = frame.readout_ns();
+    out.timestamp_valid = timestamp_valid;
 
     std::uint32_t visible = 0;
     std::uint32_t range_rejected = 0;
@@ -2049,23 +2079,13 @@ struct CameraNode::Impl {
   }
 
   void PublishObservation(const Completed& completed, std::uint64_t now_ns) {
-    const std::uint64_t eff_exposure_ns =
-        completed.exposure_ns > 0
-            ? completed.exposure_ns
-            : (controls_applied_.load(std::memory_order_relaxed) &&
-                       !capture_config_.controls.auto_exposure
-                   ? static_cast<std::uint64_t>(
-                         capture_config_.controls.exposure_ms * 1e6)
-                   : 0ULL);
-    const std::uint64_t eff_readout_ns =
-        completed.readout_ns > 0 ? completed.readout_ns : readout_ns_;
-    const auto stamp =
+    const std::optional<std::uint64_t> stamp =
         simulated_
             ? CorrectCaptureTimestamp(completed.capture_ns, latency_offset_ns_,
                                       sim_timestamp_lag_ns_)
-            : vision::CaptureMidpoint(
-                  completed.capture_ns, completed.timestamp_kind,
-                  eff_exposure_ns, eff_readout_ns, latency_offset_ns_);
+            : (completed.timestamp_valid
+                   ? std::optional<std::uint64_t>{completed.capture_ns}
+                   : std::nullopt);
     const bool timestamp_valid =
         stamp && (!completed.shared_clock || *stamp <= now_ns);
     const std::uint64_t age_ns =
@@ -2457,6 +2477,7 @@ struct CameraNode::Impl {
             (frame->metadata().clock_domain ==
              vision::ClockDomain::kHostMonotonic) &&
             (!source_ || source_->shared_clock());
+        result.timestamp_valid = false;
       }
       result.received_ns = static_cast<std::uint64_t>(serviced_ns);
       const bool size_rejected = CollectPipelineDrops() > 0;
