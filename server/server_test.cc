@@ -1156,7 +1156,7 @@ TEST(VisionServerTest, SlowStalledHttpReaderDuringStopUnblocksCleanly) {
   cfg.demo_camera_count = 1;
   cfg.width = 1920;
   cfg.height = 1080;
-  cfg.fps = 2.0;
+  cfg.fps = 30.0;
   cfg.http_send_buf_bytes = 4096;
   cfg.record_dir = tmp_root / "rec";
   cfg.config_path = tmp_root / "cfg.json";
