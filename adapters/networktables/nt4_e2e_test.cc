@@ -124,6 +124,8 @@ class MockRobotNt4Server {
     std::map<std::string, std::string> schemas;
     std::set<std::string> retained_topics;
     std::optional<bool> demo_mode;
+    std::optional<bool> healthy;
+    std::optional<std::string> layout_error;
     bool fused_has_target{false};
     std::optional<Pose3d> fused_pose3d;
     int64_t fused_pose3d_ts_us{0};
@@ -336,6 +338,12 @@ class MockRobotNt4Server {
               } else if (tname == "/vision/demo" &&
                          std::holds_alternative<bool>(df.value)) {
                 snap_.demo_mode = std::get<bool>(df.value);
+              } else if (tname == "/vision/healthy" &&
+                         std::holds_alternative<bool>(df.value)) {
+                snap_.healthy = std::get<bool>(df.value);
+              } else if (tname == "/vision/layout_error" &&
+                         std::holds_alternative<std::string>(df.value)) {
+                snap_.layout_error = std::get<std::string>(df.value);
               } else if (tname == "/vision/fused/has_target" &&
                          std::holds_alternative<bool>(df.value)) {
                 snap_.fused_has_target = std::get<bool>(df.value);
@@ -706,6 +714,55 @@ TEST(Nt4E2eTest, UpsideDownRoll180AndPositionInvariantStddevsAndGyroRoundTrip) {
 
   adapter.Stop();
   mock_robot.Stop();
+}
+
+TEST(Nt4E2eTest, FailedExplicitLayoutPublishesUnhealthyAndLayoutError) {
+  MockRobotNt4Server mock_robot(0LL, 0.0);
+  ASSERT_TRUE(mock_robot.Start());
+
+  const auto tmp_root =
+      std::filesystem::temp_directory_path() / "vision_nt4_bad_layout_test";
+  std::filesystem::remove_all(tmp_root);
+  std::filesystem::create_directories(tmp_root);
+
+  server::ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = true;
+  cfg.demo_camera_count = 1;
+  cfg.width = 640;
+  cfg.height = 360;
+  cfg.fps = 15.0;
+  cfg.field_layout_path = (tmp_root / "missing_layout.json").string();
+  cfg.record_dir = tmp_root / "rec";
+  cfg.config_path = tmp_root / "cfg.json";
+  cfg.load_persisted_config = false;
+  cfg.nt4_config.enabled = true;
+  cfg.nt4_config.server_host = "127.0.0.1";
+  cfg.nt4_config.server_port = mock_robot.port();
+  cfg.nt4_config.reconnect_interval_ms = 50;
+
+  server::VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+
+  MockRobotNt4Server::Snapshot snap;
+  for (int i = 0; i < 120; ++i) {
+    snap = mock_robot.GetSnapshot();
+    if (snap.healthy.has_value() && snap.layout_error.has_value()) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  ASSERT_TRUE(snap.healthy.has_value());
+  EXPECT_FALSE(*snap.healthy);
+  ASSERT_TRUE(snap.layout_error.has_value());
+  EXPECT_NE(snap.layout_error->find("missing_layout.json"), std::string::npos);
+  EXPECT_FALSE(snap.fused_has_target);
+  EXPECT_TRUE(snap.fused_pose3d == std::nullopt);
+
+  srv.Stop();
+  mock_robot.Stop();
+  std::filesystem::remove_all(tmp_root);
 }
 
 }  // namespace

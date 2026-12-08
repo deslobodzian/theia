@@ -62,7 +62,8 @@ FusionSnapshot ComputeMultiCameraFusion(
     PerCameraPoseSnapshot snap;
     snap.stable_key = in.stable_key;
     snap.name = in.name;
-    snap.valid = in.result.pose.valid;
+    snap.valid = in.result.pose.valid && in.extrinsics_valid &&
+                 in.result.error_message != "invalid_extrinsics";
     snap.pose_2d = in.result.pose.pose_2d;
     snap.pose_3d = in.result.pose.pose_3d;
     snap.tag_count = in.result.pose.tag_count;
@@ -77,6 +78,10 @@ FusionSnapshot ComputeMultiCameraFusion(
     } else if (in.fault_active) {
       snap.included_in_fusion = false;
       snap.exclude_reason = "camera_fault";
+    } else if (!in.extrinsics_valid ||
+               in.result.error_message == "invalid_extrinsics") {
+      snap.included_in_fusion = false;
+      snap.exclude_reason = "invalid_extrinsics";
     } else if (eff_age_ms > max_fresh_age_ms || in.capture_time_ns <= 0) {
       snap.included_in_fusion = false;
       snap.exclude_reason = "stale_frame";
@@ -104,14 +109,24 @@ FusionSnapshot ComputeMultiCameraFusion(
   }
 
   // Time-align fused camera frames so stale/lagging frames outside the sync
-  // window are excluded rather than mixed with newer observations.
+  // window (scaled to the slowest camera's frame period when known) are
+  // excluded rather than mixed with newer observations.
   int64_t newest_ts_ns = 0;
+  double max_period_ms = 0.0;
   for (const auto& e : eligible) {
     newest_ts_ns = std::max(newest_ts_ns, e.input->capture_time_ns);
+    if (std::isfinite(e.input->frame_period_ms) &&
+        e.input->frame_period_ms > 0.0) {
+      max_period_ms = std::max(max_period_ms, e.input->frame_period_ms);
+    }
   }
-  if (max_sync_spread_ms > 0.0 && eligible.size() >= 2) {
+  const double effective_sync_spread_ms =
+      (max_sync_spread_ms > 0.0 && max_period_ms > 0.0)
+          ? std::max(max_sync_spread_ms, 1.5 * max_period_ms)
+          : max_sync_spread_ms;
+  if (effective_sync_spread_ms > 0.0 && eligible.size() >= 2) {
     const int64_t max_spread_ns =
-        static_cast<int64_t>(std::llround(max_sync_spread_ms * 1e6));
+        static_cast<int64_t>(std::llround(effective_sync_spread_ms * 1e6));
     std::vector<EligibleCamera> aligned;
     aligned.reserve(eligible.size());
     for (const auto& e : eligible) {

@@ -21,6 +21,8 @@ struct PerCameraFusionInput {
   bool enabled{true};
   bool fault_active{false};
   bool calibrated_for_resolution{true};
+  bool extrinsics_valid{true};
+  double frame_period_ms{0.0};
   double frame_age_ms{0.0};
   int64_t capture_time_ns{0};
   std::string pose_trust{"invalid"};

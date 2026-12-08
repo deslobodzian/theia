@@ -71,6 +71,9 @@ bool EvaluateMatchLockUnlock(bool is_loopback,
 
 using ClockFn = std::function<int64_t()>;
 using PeerIsLoopbackFn = std::function<bool(int fd)>;
+using EnumerateDevicesFn = std::function<std::vector<CaptureDevice>()>;
+using CameraSourceFactoryFn =
+    std::function<std::unique_ptr<CameraSource>(const CameraSourceConfig&)>;
 
 struct ServerConfig {
   std::string bind_address{"0.0.0.0"};
@@ -99,6 +102,9 @@ struct ServerConfig {
   std::filesystem::path unlock_token_file;
   ClockFn clock_fn;
   PeerIsLoopbackFn peer_is_loopback;
+  EnumerateDevicesFn enumerate_devices_fn;
+  CameraSourceFactoryFn camera_source_factory;
+  int http_send_buf_bytes{0};
 };
 
 // Production embedded HTTP/1.1 + RFC 6455 WebSocket multi-camera vision server.
@@ -149,6 +155,7 @@ class VisionServer {
     uint32_t demo_cal_step{0};
     uint64_t last_cal_capture_seq{0};
     FrameResult latest_result;
+    std::deque<FrameResult> recent_results;
     CameraTelemetry latest_telemetry;
     std::vector<uint8_t> latest_gray;
     uint32_t latest_w{0};
@@ -168,6 +175,7 @@ class VisionServer {
     int64_t identify_until_ns{0};
     bool port_swapped{false};
     bool calibrated_for_resolution{true};
+    bool extrinsics_valid{true};
     RollingBitrateTracker bitrate_tracker;
   };
 
