@@ -3865,7 +3865,9 @@ TEST(VisionServerTest, AbsentMountSurvivesAllRoutesUntilSixValidFieldsSupplied) 
 
   auto wait_for_frame = [&](uint16_t p) {
     nlohmann::json st;
-    for (int i = 0; i < 80; ++i) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (std::chrono::steady_clock::now() < deadline) {
       st = nlohmann::json::parse(DoHttp(p, "GET", "/api/state").body);
       if (!st["cameras"].empty() &&
           st["cameras"][0]["frames_processed"].get<uint64_t>() >= 1u &&
@@ -4056,19 +4058,34 @@ TEST(VisionServerTest, AbsentMountSurvivesAllRoutesUntilSixValidFieldsSupplied) 
   EXPECT_FALSE(repaired_st["cameras"][0]["extrinsics"].is_null());
   EXPECT_FALSE(repaired_st["cameras"][0].contains("raw_invalid_extrinsics"));
 
+  // Wait on processed frames rather than a tight 1.6 s wall-clock loop so
+  // sanitizer slowdowns do not flake: require valid pose + fusion recovery
+  // within 10 further processed frames after the mount POST (with a generous
+  // outer safety deadline to prevent hangs).
+  const uint64_t frames_at_repair =
+      repaired_st["cameras"][0]["frames_processed"].get<uint64_t>();
+  const auto recovery_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(15);
   bool recovered = false;
-  for (int i = 0; i < 80; ++i) {
+  uint64_t last_frames = frames_at_repair;
+  while (std::chrono::steady_clock::now() < recovery_deadline) {
     const auto st =
         nlohmann::json::parse(DoHttp(port2, "GET", "/api/state").body);
+    last_frames = st["cameras"][0]["frames_processed"].get<uint64_t>();
     if (st["fusion"]["valid"].get<bool>() &&
         !st["cameras"][0]["latest_result"].is_null() &&
         st["cameras"][0]["latest_result"]["pose"]["valid"].get<bool>()) {
       recovered = true;
       break;
     }
+    if (last_frames >= frames_at_repair + 10u) {
+      break;
+    }
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
-  EXPECT_TRUE(recovered);
+  EXPECT_TRUE(recovered)
+      << "did not recover valid pose within 10 processed frames (at_repair="
+      << frames_at_repair << ", last=" << last_frames << ")";
 
   srv2.Stop();
   std::filesystem::remove_all(tmp_root);
