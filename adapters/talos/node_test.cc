@@ -2532,5 +2532,753 @@ TEST(TalosCameraNodeTest, RasterSimUpdateDoesNotAllocate) {
   EXPECT_EQ(allocations, 0u) << probe.sites();
 }
 
+TEST(TalosCameraNodeTest, TimestampOwnershipPreventsDoubleSubtraction) {
+  auto device = std::make_shared<FakeCameraDevice>();
+  LiveTestNode::device = device;
+  auto sim = MakeSim(/*rasterize=*/false,
+                     "device = \"fake\"\n"
+                     "exposure_ms = 6.0\n"
+                     "auto_exposure = false\n"
+                     "latency_offset_us = 1000\n"
+                     "frame_timeout_us = 10000000\n",
+                     "period_us = 1000\n");
+  auto& cam = sim.add<LiveTestNode>("front_left_camera");
+  EXPECT_FALSE(cam.pipeline_config().correct_capture_midpoint);
+  device->pixels = RenderView(cam.pipeline_config(), 2.7, 4.0, 0.08);
+
+  sim.pause("front_left_camera", 100ms);
+  sim.step(100ms);
+  ASSERT_TRUE(AdvanceLiveUntil(sim, cam, [&] { return device->starts == 1; }));
+  AdvanceLive(sim, cam, 10);
+
+  std::uint64_t expected_processed = 0;
+  auto emit_kind = [&](std::int64_t stamp_ns, vision::TimestampKind kind) {
+    device->Emit(stamp_ns, kind);
+    EXPECT_TRUE(AdvanceLiveUntil(sim, cam, [&] {
+      const auto st =
+          sim.latest<vision::VisionStatus>("/front_left_camera/status");
+      return st && st->frames_processed_count() == expected_processed + 1;
+    }));
+    ++expected_processed;
+    const auto obs =
+        sim.latest<geometry::PoseObservation>("/front_left_camera/state");
+    EXPECT_TRUE(obs.has_value());
+    return obs.value_or(geometry::PoseObservation{});
+  };
+
+  // V4L2 SOE: adds exposure/2 (+3 ms) and subtracts latency_offset (1 ms) once.
+  const std::int64_t t_soe = sim.now().nanos() - 20'000'000LL;
+  const auto obs_soe = emit_kind(t_soe, vision::TimestampKind::kStartOfExposure);
+  EXPECT_TRUE(obs_soe.valid());
+  EXPECT_EQ(obs_soe.sample_time_ns(),
+            static_cast<std::uint64_t>(t_soe + 3'000'000LL - 1'000'000LL));
+
+  // AVFoundation kExposure: half exposure was already subtracted by source;
+  // CameraNode must subtract only latency_offset (1 ms).
+  const std::int64_t t_exp = sim.now().nanos() - 20'000'000LL;
+  const auto obs_exp = emit_kind(t_exp, vision::TimestampKind::kExposure);
+  EXPECT_TRUE(obs_exp.valid());
+  EXPECT_EQ(obs_exp.sample_time_ns(),
+            static_cast<std::uint64_t>(t_exp - 1'000'000LL));
+
+  // V4L2 kDelivery: subtracts only latency_offset (1 ms).
+  const std::int64_t t_del = sim.now().nanos() - 20'000'000LL;
+  const auto obs_del = emit_kind(t_del, vision::TimestampKind::kDelivery);
+  EXPECT_TRUE(obs_del.valid());
+  EXPECT_EQ(obs_del.sample_time_ns(),
+            static_cast<std::uint64_t>(t_del - 1'000'000LL));
+}
+
+TEST(TalosCameraNodeTest, HungWorkerRaisesWorkerStalledAlertAndRecovers) {
+  auto device = std::make_shared<FakeCameraDevice>();
+  LiveTestNode::device = device;
+  auto sim = MakeSim(/*rasterize=*/false,
+                     "device = \"fake\"\nframe_timeout_us = 500000\n",
+                     "period_us = 50000\n");
+  auto& cam = sim.add<LiveTestNode>("front_left_camera");
+  struct Release {
+    FakeCameraDevice& d;
+    ~Release() { d.Hold(false); }
+  } release{*device};
+
+  ASSERT_TRUE(AdvanceLiveUntil(sim, cam, [&] { return device->starts == 1; }));
+  AdvanceLive(sim, cam, 5);
+  {
+    const auto st =
+        sim.latest<vision::VisionStatus>("/front_left_camera/status");
+    ASSERT_TRUE(st.has_value());
+    EXPECT_FALSE(st->alert_error_worker_stalled());
+    EXPECT_FALSE(st->alert_error_empty_device());
+  }
+
+  // Block worker inside FakeCameraSource::IsRunning() and advance virtual time
+  // past max(frame_timeout_us, kFirstFrameTimeoutNs) = 3 s.
+  device->Hold(true);
+  sim.step(50ms);
+  ASSERT_TRUE(device->WaitBlocked());
+  for (int i = 0; i < 65; ++i) {
+    sim.step(50ms);
+  }
+  const auto stalled_st =
+      sim.latest<vision::VisionStatus>("/front_left_camera/status");
+  ASSERT_TRUE(stalled_st.has_value());
+  EXPECT_TRUE(stalled_st->alert_error_worker_stalled());
+  EXPECT_FALSE(stalled_st->healthy());
+
+  // Unblocking the worker clears the non-latching alert.
+  device->Hold(false);
+  ASSERT_TRUE(AdvanceLiveUntil(sim, cam, [&] {
+    const auto st =
+        sim.latest<vision::VisionStatus>("/front_left_camera/status");
+    return st && !st->alert_error_worker_stalled();
+  }));
+}
+
+struct ReconnectDevice {
+  std::mutex mu;
+  vision::FrameCallback frame_cb;
+  vision::ConnectionCallback conn_cb;
+  std::atomic<bool> running{false};
+  std::atomic<bool> connected{false};
+  std::atomic<int> starts{0};
+  std::atomic<int> stops{0};
+};
+
+class ReconnectSource final : public vision::CameraSource {
+ public:
+  explicit ReconnectSource(std::shared_ptr<ReconnectDevice> dev)
+      : dev_(std::move(dev)) {}
+  std::uint32_t camera_id() const override { return 0; }
+  std::string device_id() const override { return "avf"; }
+  std::string name() const override { return "front_left_camera"; }
+  std::vector<vision::CameraMode> SupportedModes() const override { return {}; }
+  vision::CameraMode CurrentMode() const override { return {}; }
+  bool SetMode(const vision::CameraMode&) override { return true; }
+  vision::CameraControls GetControls() const override { return {}; }
+  bool SetControls(const vision::CameraControls&) override { return true; }
+  void SetFrameCallback(vision::FrameCallback cb) override {
+    std::lock_guard lock(dev_->mu);
+    dev_->frame_cb = std::move(cb);
+  }
+  void SetConnectionCallback(vision::ConnectionCallback cb) override {
+    std::lock_guard lock(dev_->mu);
+    dev_->conn_cb = std::move(cb);
+  }
+  bool Start() override {
+    ++dev_->starts;
+    dev_->running = true;
+    dev_->connected = true;
+    return true;
+  }
+  void Stop() override {
+    ++dev_->stops;
+    dev_->running = false;
+    dev_->connected = false;
+  }
+  bool IsRunning() const override { return dev_->running.load(); }
+  bool IsConnected() const override { return dev_->connected.load(); }
+
+ private:
+  std::shared_ptr<ReconnectDevice> dev_;
+};
+
+struct ReconnectNode : CameraNode {
+  inline static std::shared_ptr<ReconnectDevice> device;
+  explicit ReconnectNode(talos::Node& node)
+      : CameraNode(node, std::nullopt,
+                   [d = device](const vision::CameraSourceConfig&) {
+                     return std::make_unique<ReconnectSource>(d);
+                   }) {}
+};
+
+TEST(TalosCameraNodeTest, InternalReconnectSourceRecoversWithoutPreemption) {
+
+  auto dev = std::make_shared<ReconnectDevice>();
+  ReconnectNode::device = dev;
+  auto sim = MakeSim(/*rasterize=*/false,
+                     "device = \"avf\"\nframe_timeout_us = 200000\n",
+                     "period_us = 10000\n");
+  auto& cam = sim.add<ReconnectNode>("front_left_camera");
+  ASSERT_TRUE(AdvanceLiveUntil(sim, cam, [&] { return dev->starts == 1; }));
+  AdvanceLive(sim, cam, 20);
+
+  // Drop connected while IsRunning() remains true (as AVFoundation monitor does).
+  dev->connected = false;
+  AdvanceLive(sim, cam, 50);
+  EXPECT_EQ(dev->starts.load(), 1);
+  EXPECT_EQ(dev->stops.load(), 0);
+  const auto st_down =
+      sim.latest<vision::VisionStatus>("/front_left_camera/status");
+  ASSERT_TRUE(st_down.has_value());
+  EXPECT_FALSE(st_down->healthy());
+
+  // Reconnect internally: increments reconnect_count without tearing down.
+  dev->connected = true;
+  AdvanceLive(sim, cam, 20);
+  EXPECT_EQ(dev->starts.load(), 1);
+  EXPECT_EQ(dev->stops.load(), 0);
+  const auto st_up =
+      sim.latest<vision::VisionStatus>("/front_left_camera/status");
+  ASSERT_TRUE(st_up.has_value());
+  EXPECT_EQ(st_up->reconnect_count(), 1u);
+}
+
+TEST(TalosCameraNodeTest,
+     RecordedSourceSortsCsvRejectsGarbageAndFiltersMultiCameraSidecars) {
+  const auto tmp = MakeTempDir("recorded_hardening");
+  const auto model = gpu_apriltags::CameraModel::make_pinhole(
+      820.0, 820.0, 640.0, 360.0, 1280, 720);
+  const auto layout = LoadTestLayout();
+  const vision::CameraExtrinsics extr{0.25, 0.0, 0.50, 0.0, -0.05, 0.0};
+  std::vector<std::uint8_t> gray;
+  vision::SyntheticRenderOptions opts;
+  opts.min_tag_edge_px = 4.0;
+  vision::RenderFieldTagsGray8(layout, model, extr,
+                               vision::MakeFieldRobotPose(2.7, 4.0, 0.0), gray,
+                               opts);
+  const auto bmp = vision::EncodeGray8Bmp(gray.data(), 1280, 720);
+
+  // 1. Out-of-order CSV timestamps are sorted cleanly by pts_ns.
+  {
+    const auto dir = tmp / "unsorted_csv";
+    std::filesystem::create_directories(dir);
+    std::ofstream(dir / "early.bmp", std::ios::binary)
+        .write(reinterpret_cast<const char*>(bmp.data()),
+               static_cast<std::streamsize>(bmp.size()));
+    std::ofstream(dir / "late.bmp", std::ios::binary)
+        .write(reinterpret_cast<const char*>(bmp.data()),
+               static_cast<std::streamsize>(bmp.size()));
+    std::ofstream(dir / "timestamps.csv")
+        << "file,pts_ns\nlate.bmp,2000040000\nearly.bmp,2000000000\n";
+
+    vision::CameraSourceConfig cfg;
+    cfg.width = 1280;
+    cfg.height = 720;
+    cfg.device_path = dir.string();
+    RecordedCameraSource src(cfg, RecordedCameraSource::Pacing::kManual);
+    std::vector<std::uint64_t> seqs;
+    src.SetFrameCallback([&](const vision::Frame& f) {
+      seqs.push_back(f.sequence_number());
+    });
+    ASSERT_TRUE(src.Start());
+    EXPECT_EQ(src.frame_count(), 2u);
+    EXPECT_EQ(src.DeliverUntil(10'000'000LL), 1u);
+    EXPECT_EQ(src.DeliverUntil(50'000'000LL), 1u);
+    ASSERT_EQ(seqs.size(), 2u);
+    src.Stop();
+  }
+
+  // 2. Trailing non-numeric garbage in timestamps.csv is rejected.
+  {
+    const auto dir = tmp / "bad_csv";
+    std::filesystem::create_directories(dir);
+    std::ofstream(dir / "0.bmp", std::ios::binary)
+        .write(reinterpret_cast<const char*>(bmp.data()),
+               static_cast<std::streamsize>(bmp.size()));
+    std::ofstream(dir / "timestamps.csv") << "file,pts_ns\n0.bmp,1000abc\n";
+    vision::CameraSourceConfig cfg;
+    cfg.width = 1280;
+    cfg.height = 720;
+    cfg.device_path = dir.string();
+    RecordedCameraSource src(cfg, RecordedCameraSource::Pacing::kManual);
+    EXPECT_FALSE(src.Start());
+  }
+
+  // 3. Multi-camera FrameRecorder sidecar directory filters by camera name/id.
+  {
+    const auto dir = tmp / "multicam_rec";
+    vision::PipelineConfig left_cfg;
+    left_cfg.camera_id = 0;
+    left_cfg.camera_name = "front_left_camera";
+    left_cfg.camera_model = model;
+    left_cfg.extrinsics = extr;
+    left_cfg.layout = layout;
+    left_cfg.detector.backend = "cpu";
+
+    vision::PipelineConfig right_cfg = left_cfg;
+    right_cfg.camera_id = 1;
+    right_cfg.camera_name = "front_right_camera";
+
+    vision::FrameRecorder::Options rec_opts;
+    rec_opts.output_dir = dir;
+    vision::FrameRecorder recorder(rec_opts);
+
+    vision::FrameMetadata meta;
+    meta.width = 1280;
+    meta.height = 720;
+    meta.stride = 1280;
+    meta.format = vision::PixelFormat::kGray8;
+    meta.capture_time_ns = 100'000'000LL;
+    const auto f1 = vision::Frame::Borrowed(meta, gray.data(), gray.size());
+    vision::VisionPipeline left_pipe(left_cfg);
+    ASSERT_TRUE(recorder.WriteNow(f1, left_pipe.ProcessFrame(f1), left_cfg,
+                                  "sampled"));
+
+    meta.capture_time_ns = 200'000'000LL;
+    const auto f2 = vision::Frame::Borrowed(meta, gray.data(), gray.size());
+    vision::VisionPipeline right_pipe(right_cfg);
+    ASSERT_TRUE(recorder.WriteNow(f2, right_pipe.ProcessFrame(f2), right_cfg,
+                                  "sampled"));
+
+    vision::CameraSourceConfig left_src_cfg;
+    left_src_cfg.camera_id = 0;
+    left_src_cfg.name = "front_left_camera";
+    left_src_cfg.width = 1280;
+    left_src_cfg.height = 720;
+    left_src_cfg.device_path = dir.string();
+    RecordedCameraSource left_src(left_src_cfg,
+                                  RecordedCameraSource::Pacing::kManual);
+    ASSERT_TRUE(left_src.Start());
+    EXPECT_EQ(left_src.frame_count(), 1u);
+    left_src.Stop();
+
+    vision::CameraSourceConfig missing_src_cfg = left_src_cfg;
+    missing_src_cfg.camera_id = 2;
+    missing_src_cfg.name = "rear_camera";
+    RecordedCameraSource missing_src(missing_src_cfg,
+                                     RecordedCameraSource::Pacing::kManual);
+    std::string missing_error;
+    missing_src.SetConnectionCallback(
+        [&](vision::ConnectionState state, std::string_view reason) {
+          if (state == vision::ConnectionState::kError) {
+            missing_error = std::string(reason);
+          }
+        });
+    EXPECT_FALSE(missing_src.Start());
+    EXPECT_NE(missing_error.find("front_left_camera"), std::string::npos)
+        << missing_error;
+    EXPECT_NE(missing_error.find("front_right_camera"), std::string::npos)
+        << missing_error;
+
+    // Explicit recording_camera_name selects a specific camera in a
+    // multi-camera directory, and fails closed with diagnostics if absent.
+    RecordedCameraSource explicit_right(missing_src_cfg,
+                                        RecordedCameraSource::Pacing::kManual,
+                                        {}, "front_right_camera");
+    ASSERT_TRUE(explicit_right.Start());
+    EXPECT_EQ(explicit_right.frame_count(), 1u);
+    explicit_right.Stop();
+
+    RecordedCameraSource explicit_bad(missing_src_cfg,
+                                      RecordedCameraSource::Pacing::kManual, {},
+                                      "nonexistent_camera");
+    std::string bad_filter_error;
+    explicit_bad.SetConnectionCallback(
+        [&](vision::ConnectionState state, std::string_view reason) {
+          if (state == vision::ConnectionState::kError) {
+            bad_filter_error = std::string(reason);
+          }
+        });
+    EXPECT_FALSE(explicit_bad.Start());
+    EXPECT_NE(bad_filter_error.find("nonexistent_camera"), std::string::npos)
+        << bad_filter_error;
+    EXPECT_NE(bad_filter_error.find("front_left_camera"), std::string::npos)
+        << bad_filter_error;
+  }
+
+  // 4. Renamed single-camera FrameRecorder directory auto-accepts when all
+  // sidecars share one camera identity even if node name and camera_id differ.
+  {
+    const auto dir = tmp / "renamed_single_cam";
+    vision::PipelineConfig rec_cfg;
+    rec_cfg.camera_id = 7;
+    rec_cfg.camera_name = "legacy_bow_cam";
+    rec_cfg.camera_model = model;
+    rec_cfg.extrinsics = extr;
+    rec_cfg.layout = layout;
+    rec_cfg.detector.backend = "cpu";
+
+    vision::FrameRecorder::Options rec_opts;
+    rec_opts.output_dir = dir;
+    vision::FrameRecorder recorder(rec_opts);
+    vision::VisionPipeline pipe(rec_cfg);
+
+    vision::FrameMetadata meta;
+    meta.width = 1280;
+    meta.height = 720;
+    meta.stride = 1280;
+    meta.format = vision::PixelFormat::kGray8;
+    meta.capture_time_ns = 900'000'000LL;
+    const auto f = vision::Frame::Borrowed(meta, gray.data(), gray.size());
+    ASSERT_TRUE(recorder.WriteNow(f, pipe.ProcessFrame(f), rec_cfg, "sampled"));
+
+    auto sim = MakeSim(
+        /*rasterize=*/false,
+        "device = \"recording:" + dir.string() +
+            "\"\nframe_timeout_us = 10000000\nlatency_offset_us = 0\n",
+        "period_us = 1000\n");
+    auto& cam = sim.add<CameraNode>("front_left_camera");
+    ASSERT_TRUE(AdvanceLiveUntil(
+        sim, cam,
+        [&] {
+          const auto obs =
+              sim.latest<geometry::PoseObservation>("/front_left_camera/state");
+          return obs.has_value() && obs->valid();
+        },
+        1000));
+    const auto obs =
+        sim.latest<geometry::PoseObservation>("/front_left_camera/state");
+    ASSERT_TRUE(obs.has_value());
+    EXPECT_TRUE(obs->valid());
+    EXPECT_NEAR(obs->pose().x_m(), 2.7, 0.08);
+    EXPECT_NEAR(obs->pose().y_m(), 4.0, 0.08);
+  }
+
+  // 5. Coarse deterministic replay period (40 ms > 15 ms frame interval) with
+  // historical timestamps must rebase onto start_ns and pace due frames
+  // one-by-one without dropping any in FrameMailbox or tripping stale_stamps_.
+  {
+    const auto dir = tmp / "burst_pacing_csv";
+    std::filesystem::create_directories(dir);
+    std::ofstream timeline(dir / "timestamps.csv");
+    timeline << "file,pts_ns\n";
+    constexpr std::size_t kFrames = 4;
+    for (std::size_t i = 0; i < kFrames; ++i) {
+      const auto fname = std::to_string(i) + ".bmp";
+      std::ofstream(dir / fname, std::ios::binary)
+          .write(reinterpret_cast<const char*>(bmp.data()),
+                 static_cast<std::streamsize>(bmp.size()));
+      timeline << fname << ','
+               << (9'000'000'000'000LL + static_cast<std::int64_t>(i) * 15'000'000LL)
+               << '\n';
+    }
+    timeline.close();
+
+    auto sim = MakeSim(
+        /*rasterize=*/false,
+        "device = \"recording:" + dir.string() +
+            "\"\nframe_timeout_us = 500000\nlatency_offset_us = 0\n",
+        "period_us = 40000\n",
+        "[subsystems.observer]\nnode = \"//:node\"\nperiod_us = 40000\n");
+    auto& cam = sim.add<CameraNode>("front_left_camera");
+    auto& observer = sim.add<CameraObserver>("observer");
+    for (int step = 0; step < 15 && observer.frames.size() < kFrames; ++step) {
+      sim.step(40ms);
+      ASSERT_TRUE(cam.WaitForLiveWorker(60s));
+    }
+    ASSERT_GE(observer.frames.size(), kFrames);
+    const auto st =
+        sim.latest<vision::VisionStatus>("/front_left_camera/status");
+    ASSERT_TRUE(st.has_value());
+    EXPECT_EQ(st->frames_captured_count(), kFrames);
+    EXPECT_EQ(st->frames_processed_count(), kFrames);
+    EXPECT_EQ(st->frames_dropped_count(), 0u);
+    EXPECT_FALSE(st->alert_warning_stale_timestamps());
+    const std::uint64_t t0 = observer.frames[0].observation.sample_time_ns();
+    for (std::size_t i = 0; i < kFrames; ++i) {
+      EXPECT_TRUE(observer.frames[i].observation.valid());
+      EXPECT_EQ(observer.frames[i].observation.sample_time_ns(),
+                t0 + i * 15'000'000ULL);
+    }
+  }
+
+  std::filesystem::remove_all(tmp);
+}
+
+struct GraceDevice {
+  std::mutex mu;
+  vision::FrameCallback frame_cb;
+  vision::ConnectionCallback conn_cb;
+  std::atomic<bool> running{false};
+  std::atomic<bool> connected{false};
+  std::atomic<bool> starting{false};
+  std::atomic<bool> recovering{false};
+  std::atomic<int> starts{0};
+  std::atomic<int> stops{0};
+  std::shared_ptr<const std::vector<std::uint8_t>> pixels;
+
+  void Emit(std::int64_t stamp_ns) {
+    vision::FrameCallback cb;
+    std::shared_ptr<const std::vector<std::uint8_t>> px;
+    {
+      std::lock_guard lock(mu);
+      cb = frame_cb;
+      px = pixels;
+    }
+    if (!cb || !px) return;
+    vision::FrameMetadata meta;
+    meta.camera_id = 0;
+    meta.session_id = 1;
+    meta.sequence_number = 1;
+    meta.capture_time_ns = stamp_ns;
+    meta.raw_timestamp_ns = stamp_ns;
+    meta.timestamp_kind = vision::TimestampKind::kExposure;
+    meta.width = 1280;
+    meta.height = 720;
+    meta.stride = 1280;
+    meta.format = vision::PixelFormat::kGray8;
+    cb(vision::Frame::Borrowed(meta, px->data(), px->size()));
+  }
+};
+
+class GraceCameraSource final : public vision::CameraSource {
+ public:
+  explicit GraceCameraSource(std::shared_ptr<GraceDevice> dev)
+      : dev_(std::move(dev)) {}
+  std::uint32_t camera_id() const override { return 0; }
+  std::string device_id() const override { return "avf"; }
+  std::string name() const override { return "front_left_camera"; }
+  std::vector<vision::CameraMode> SupportedModes() const override { return {}; }
+  vision::CameraMode CurrentMode() const override { return {}; }
+  bool SetMode(const vision::CameraMode&) override { return true; }
+  vision::CameraControls GetControls() const override { return {}; }
+  bool SetControls(const vision::CameraControls&) override { return true; }
+  void SetFrameCallback(vision::FrameCallback cb) override {
+    std::lock_guard lock(dev_->mu);
+    dev_->frame_cb = std::move(cb);
+  }
+  void SetConnectionCallback(vision::ConnectionCallback cb) override {
+    std::lock_guard lock(dev_->mu);
+    dev_->conn_cb = std::move(cb);
+  }
+  bool Start() override {
+    ++dev_->starts;
+    dev_->running = true;
+    return true;
+  }
+  void Stop() override {
+    ++dev_->stops;
+    dev_->running = false;
+    dev_->connected = false;
+  }
+  bool IsRunning() const override { return dev_->running.load(); }
+  bool IsConnected() const override { return dev_->connected.load(); }
+  bool IsStarting() const override { return dev_->starting.load(); }
+  bool IsRecovering() const override { return dev_->recovering.load(); }
+
+ private:
+  std::shared_ptr<GraceDevice> dev_;
+};
+
+struct GraceTestNode : CameraNode {
+  inline static std::shared_ptr<GraceDevice> device;
+  explicit GraceTestNode(talos::Node& node)
+      : CameraNode(node, std::nullopt,
+                   [d = device](const vision::CameraSourceConfig&) {
+                     return std::make_unique<GraceCameraSource>(d);
+                   }) {}
+};
+
+TEST(TalosCameraNodeTest,
+     StartupAndRecoveryGraceSuppressesPrematureStopAndStallAlert) {
+  auto dev = std::make_shared<GraceDevice>();
+  dev->starting = true;
+  GraceTestNode::device = dev;
+  auto sim = MakeSim(/*rasterize=*/false,
+                     "device = \"avf\"\nframe_timeout_us = 200000\n",
+                     "period_us = 100000\n");
+  auto& cam = sim.add<GraceTestNode>("front_left_camera");
+  dev->pixels = RenderView(cam.pipeline_config(), 2.7, 4.0, 0.08);
+
+  ASSERT_TRUE(AdvanceLiveUntil(sim, cam, [&] { return dev->starts == 1; }));
+
+  // 1. While IsStarting() is true, 3.6 s exceeds the 3 s connect timeout but
+  // remains within the >= 5 s startup grace: source_->Stop() is NOT called.
+  for (int i = 0; i < 36; ++i) {
+    sim.step(100ms);
+    ASSERT_TRUE(cam.WaitForLiveWorker(60s));
+  }
+  EXPECT_EQ(dev->stops.load(), 0);
+  EXPECT_EQ(dev->starts.load(), 1);
+
+  // Transition connected & clear starting; first frame arrives cleanly.
+  dev->starting = false;
+  dev->connected = true;
+  sim.step(100ms);
+  ASSERT_TRUE(cam.WaitForLiveWorker(60s));
+  dev->Emit(sim.now().nanos() - 5'000'000LL);
+  ASSERT_TRUE(AdvanceLiveUntil(sim, cam, [&] {
+    const auto st =
+        sim.latest<vision::VisionStatus>("/front_left_camera/status");
+    return st && st->frames_processed_count() == 1;
+  }));
+
+  // 2. Enter internal recovery (IsRecovering() == true): advance 3.5 s past the
+  // 200 ms frame_timeout_us without calling source_->Stop().
+  dev->recovering = true;
+  for (int i = 0; i < 35; ++i) {
+    sim.step(100ms);
+    ASSERT_TRUE(cam.WaitForLiveWorker(60s));
+  }
+  EXPECT_EQ(dev->stops.load(), 0);
+  EXPECT_EQ(dev->starts.load(), 1);
+
+  // Recovery completes: next frame processes cleanly without reconnect/stop.
+  dev->recovering = false;
+  sim.step(100ms);
+  ASSERT_TRUE(cam.WaitForLiveWorker(60s));
+  dev->Emit(sim.now().nanos() - 5'000'000LL);
+  ASSERT_TRUE(AdvanceLiveUntil(sim, cam, [&] {
+    const auto st =
+        sim.latest<vision::VisionStatus>("/front_left_camera/status");
+    return st && st->frames_processed_count() == 2;
+  }));
+  const auto st_after =
+      sim.latest<vision::VisionStatus>("/front_left_camera/status");
+  ASSERT_TRUE(st_after.has_value());
+  EXPECT_TRUE(st_after->healthy());
+  EXPECT_EQ(st_after->stall_count(), 0u);
+  EXPECT_EQ(dev->stops.load(), 0);
+}
+
+TEST(TalosCameraNodeTest, ImuYawTopicConstrainsSingleTagPoseWithoutAllocating) {
+  const auto dir = MakeTempDir("imu_yaw_prior");
+  const auto layout_path = dir / "single_tag.json";
+  {
+    std::ofstream out(layout_path);
+    ASSERT_TRUE(out.is_open());
+    out << R"({
+      "field": {"length": 16.541, "width": 8.069},
+      "tags": [
+        {"ID": 1, "pose": {"translation": {"x": 6.0, "y": 4.0, "z": 0.90}, "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}}
+      ]
+    })";
+  }
+
+  auto make_single_tag_view = [&](const vision::PipelineConfig& cfg) {
+    auto pixels = std::make_shared<std::vector<std::uint8_t>>();
+    vision::SyntheticRenderOptions opts;
+    opts.noise_sigma = 0.0;
+    opts.min_tag_edge_px = 4.0;
+    const auto visible = vision::RenderFieldTagsGray8(
+        cfg.layout, cfg.camera_model, cfg.extrinsics,
+        vision::MakeFieldRobotPose(2.7, 4.0, 0.05), *pixels, opts);
+    EXPECT_EQ(visible.size(), 1u);
+    return pixels;
+  };
+
+  auto run_once = [&](bool with_imu, bool check_allocs)
+      -> geometry::PoseObservation {
+    auto device = std::make_shared<FakeCameraDevice>();
+    LiveTestNode::device = device;
+    std::ostringstream node_ov;
+    node_ov << "period_us = 10000\n"
+            << "field_layout_path = " << std::quoted(layout_path.string())
+            << "\n"
+            << "min_yaw_std_rad = 0.001\n";
+    if (with_imu) {
+      node_ov << "imu_yaw_topic = \"/odom\"\n"
+              << "imu_yaw_std_rad = 0.004\n"
+              << "imu_max_age_ms = 200.0\n";
+    }
+    auto sim = MakeSim(
+        /*rasterize=*/false,
+        "device = \"fake\"\npitch_rad = 0.0\n"
+        "mount_angle_std_rad = 0.001\nframe_timeout_us = 10000000\n",
+        node_ov.str());
+    auto& cam = sim.add<LiveTestNode>("front_left_camera");
+    device->pixels = make_single_tag_view(cam.pipeline_config());
+
+    sim.pause("front_left_camera", 100ms);
+    sim.step(100ms);
+    EXPECT_TRUE(AdvanceLiveUntil(sim, cam, [&] { return device->starts == 1; }));
+    AdvanceLive(sim, cam, 10);
+
+    auto publish_imu = [&](std::uint64_t ts_ns) {
+      if (!with_imu) return;
+      sim.publish("/odom",
+                  geometry::OdometrySample{ts_ns,
+                                           geometry::Pose2d{2.7, 4.0, 0.05},
+                                           geometry::Twist2d{0.0, 0.0, 0.0}});
+    };
+
+    const std::int64_t t0 = sim.now().nanos() - 5'000'000LL;
+    publish_imu(static_cast<std::uint64_t>(t0 - 2'000'000LL));
+    publish_imu(static_cast<std::uint64_t>(t0 + 2'000'000LL));
+    sim.step(10ms);
+    device->Emit(t0, vision::TimestampKind::kExposure);
+    EXPECT_TRUE(AdvanceLiveUntil(sim, cam, [&] {
+      const auto st =
+          sim.latest<vision::VisionStatus>("/front_left_camera/status");
+      return st && st->frames_processed_count() == 1;
+    }));
+
+    if (check_allocs && with_imu &&
+        talos::testing::AllocationProbe::Unsupported().empty()) {
+      talos::testing::AllocationProbe probe;
+      const auto ts_ns = static_cast<std::uint64_t>(sim.now().nanos());
+      probe.start();
+      publish_imu(ts_ns);
+      sim.step(10ms);
+      EXPECT_EQ(probe.stop(), 0u) << probe.sites();
+    }
+
+    const auto obs =
+        sim.latest<geometry::PoseObservation>("/front_left_camera/state");
+    EXPECT_TRUE(obs.has_value());
+    return obs.value_or(geometry::PoseObservation{});
+  };
+
+  const auto no_imu_obs = run_once(/*with_imu=*/false, /*check_allocs=*/false);
+  const auto imu_obs = run_once(/*with_imu=*/true, /*check_allocs=*/true);
+  ASSERT_TRUE(no_imu_obs.valid());
+  ASSERT_TRUE(imu_obs.valid());
+  EXPECT_NEAR(imu_obs.pose().x_m(), 2.7, 0.06);
+  EXPECT_NEAR(imu_obs.pose().y_m(), 4.0, 0.06);
+  EXPECT_NEAR(imu_obs.pose().yaw_rad(), 0.05, 0.02);
+  // IMU yaw prior constrains single-tag heading uncertainty well below the
+  // unconstrained visual single-tag yaw std dev.
+  EXPECT_LT(imu_obs.yaw_std_rad(), 0.01);
+  EXPECT_LT(imu_obs.yaw_std_rad(), no_imu_obs.yaw_std_rad());
+
+  std::filesystem::remove_all(dir);
+}
+
+TEST(TalosCameraNodeTest, SingleTagHighAmbiguityIsGatedWithoutAllocating) {
+  const auto dir = MakeTempDir("single_tag_ambig");
+  const auto layout_path = dir / "single_tag.json";
+  {
+    std::ofstream out(layout_path);
+    ASSERT_TRUE(out.is_open());
+    out << R"({
+      "field": {"length": 16.541, "width": 8.069},
+      "tags": [
+        {"ID": 1, "pose": {"translation": {"x": 8.0, "y": 4.0, "z": 0.90}, "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}}
+      ]
+    })";
+  }
+
+  // Far fronto-parallel single tag at 6.5 m has high IPPE ambiguity; if the
+  // build supports AllocationProbe, verify single-tag SimulateDirect still
+  // allocates zero bytes on the tick thread.
+  auto sim = MakeSim(
+      /*rasterize=*/false, "pitch_rad = 0.0\npixel_noise_std = 0.25\n",
+      "period_us = 10000\nfield_layout_path = \"" + layout_path.string() +
+          "\"\n");
+  sim.add<CameraNode>("front_left_camera");
+  // Warm up with a valid closer pose (1.5 m from tag 1).
+  sim.step(20ms);
+  sim.publish(sim::topics::kState, Truth(sim, {6.5, 4.0, 0.0}));
+  sim.step(10ms);
+  const auto obs_close =
+      sim.latest<geometry::PoseObservation>("/front_left_camera/state");
+  ASSERT_TRUE(obs_close.has_value());
+  EXPECT_TRUE(obs_close->valid());
+
+  if (const auto why = talos::testing::AllocationProbe::Unsupported();
+      why.empty()) {
+    talos::testing::AllocationProbe probe;
+    std::uint64_t allocations = 0;
+    for (int i = 0; i < 3; ++i) {
+      sim.step(20ms);
+      const auto truth = Truth(sim, {1.5, 4.0, 0.0});
+      probe.start();
+      sim.publish(sim::topics::kState, truth);
+      sim.step(10ms);
+      allocations += probe.stop();
+    }
+    EXPECT_EQ(allocations, 0u) << probe.sites();
+  } else {
+    sim.step(20ms);
+    sim.publish(sim::topics::kState, Truth(sim, {1.5, 4.0, 0.0}));
+    sim.step(10ms);
+  }
+  const auto obs_far =
+      sim.latest<geometry::PoseObservation>("/front_left_camera/state");
+  ASSERT_TRUE(obs_far.has_value());
+  EXPECT_FALSE(obs_far->valid());
+  std::filesystem::remove_all(dir);
+}
+
 }  // namespace
 }  // namespace talos_vision

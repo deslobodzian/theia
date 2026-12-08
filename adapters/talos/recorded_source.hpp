@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -28,7 +29,8 @@ class RecordedCameraSource final : public vision::CameraSource {
   using HostClock = std::function<std::int64_t()>;
 
   RecordedCameraSource(const vision::CameraSourceConfig& config, Pacing pacing,
-                       HostClock host_clock = {});
+                       HostClock host_clock = {},
+                       std::string recording_camera_name = {});
   ~RecordedCameraSource() override;
 
   RecordedCameraSource(const RecordedCameraSource&) = delete;
@@ -55,7 +57,10 @@ class RecordedCameraSource final : public vision::CameraSource {
   bool IsConnected() const override;
   std::uint64_t dropped_frames() const override;
 
-  std::size_t DeliverUntil(std::int64_t now_ns);
+  std::size_t DeliverUntil(
+      std::int64_t now_ns,
+      std::size_t max_frames = std::numeric_limits<std::size_t>::max());
+  bool HasDueFrame(std::int64_t now_ns) const;
   std::size_t frame_count() const;
 
  private:

@@ -4,6 +4,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -13,7 +14,9 @@
 #include <utility>
 
 #include "rules_cc/cc/runfiles/runfiles.h"
+#include "talOS/events/log/log_reader.h"
 #include "talos_vision/camera_node.hpp"
+#include "vision/vision_generated.h"
 
 namespace talos_vision {
 namespace {
@@ -147,6 +150,47 @@ TEST(TalosCameraCliTest, SimulationLogsAndReplaysCleanly) {
   EXPECT_EQ(rep_code, 0) << rep_out;
   EXPECT_NE(rep_out.find("diverged=0 clean_exit=1"), std::string::npos)
       << rep_out;
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(TalosCameraCliTest, NonSimEmptyDevicePublishesAlertErrorAndUnhealthy) {
+  const auto base_cfg =
+      std::filesystem::absolute(Runfile("TALOS_TEST_CONFIG")).string();
+  const auto tmp = MakeTempDir("empty_device");
+  const auto log = (tmp / "camera_nonsim.tlog").string();
+
+  const auto [code, out] =
+      RunNode("--duration-s 1 --log '" + log + "'", base_cfg);
+  ASSERT_EQ(code, 0) << out;
+  EXPECT_NE(out.find("camera.device must be set"), std::string::npos) << out;
+
+  talos::event::log::LogReader reader(log);
+  std::optional<std::uint16_t> status_id;
+  for (const auto& entry : reader.manifest()) {
+    if (entry.name == "/front_left_camera/status" &&
+        entry.kind == talos::event::SourceKind::SENDER) {
+      status_id = entry.id;
+      break;
+    }
+  }
+  ASSERT_TRUE(status_id.has_value());
+
+  std::size_t status_count = 0;
+  talos::event::log::LogReader::Record rec;
+  while (reader.next(rec)) {
+    if (rec.header.source_id == *status_id &&
+        talos::event::log::IsAcceptedSend(rec.header) &&
+        rec.payload.size() >= sizeof(vision::VisionStatus)) {
+      vision::VisionStatus st{};
+      std::memcpy(&st, rec.payload.data(), sizeof(st));
+      EXPECT_FALSE(st.healthy());
+      EXPECT_TRUE(st.alert_error_empty_device());
+      EXPECT_FALSE(st.alert_error_worker_stalled());
+      ++status_count;
+    }
+  }
+  EXPECT_GE(status_count, 1u);
 
   std::filesystem::remove_all(tmp);
 }

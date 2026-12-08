@@ -302,10 +302,13 @@ TEST(CameraShutdownTimingTest,
     sim->publish(sim::topics::kState, Truth(*sim, {2.8, 4.0, 0.08}));
     sim->step(20ms);
 
-    backend->Hold(false);
+    // Keep the detector held across sim.reset() so destructor teardown genuinely
+    // exercises bounded worker detach under active load, releasing only after
+    // verifying shutdown completed promptly within bound.
     const auto start = std::chrono::steady_clock::now();
     sim.reset();
     const auto elapsed = std::chrono::steady_clock::now() - start;
+    backend->Hold(false);
     EXPECT_GE(backend->frames().size(), 1u);
     EXPECT_LT(elapsed, 5s) << "raster shutdown took "
                            << std::chrono::duration<double>(elapsed).count()
@@ -368,6 +371,85 @@ TEST(CameraShutdownTimingTest,
                            << " s";
     std::filesystem::remove_all(dir);
   }
+}
+
+struct WedgedState {
+  std::mutex mu;
+  std::condition_variable cv;
+  bool release{false};
+  bool in_stop{false};
+};
+
+class WedgedSource final : public vision::CameraSource {
+ public:
+  explicit WedgedSource(std::shared_ptr<WedgedState> st)
+      : st_(std::move(st)) {}
+  std::uint32_t camera_id() const override { return 0; }
+  std::string device_id() const override { return "wedged"; }
+  std::string name() const override { return "wedged"; }
+  std::vector<vision::CameraMode> SupportedModes() const override { return {}; }
+  vision::CameraMode CurrentMode() const override { return {}; }
+  bool SetMode(const vision::CameraMode&) override { return true; }
+  vision::CameraControls GetControls() const override { return {}; }
+  bool SetControls(const vision::CameraControls&) override { return true; }
+  void SetFrameCallback(vision::FrameCallback) override {}
+  void SetConnectionCallback(vision::ConnectionCallback) override {}
+  bool Start() override {
+    running_ = true;
+    return true;
+  }
+  void Stop() override {
+    std::unique_lock lock(st_->mu);
+    st_->in_stop = true;
+    st_->cv.notify_all();
+    st_->cv.wait(lock, [this] { return st_->release; });
+    running_ = false;
+  }
+  bool IsRunning() const override { return running_; }
+  bool IsConnected() const override { return running_; }
+
+ private:
+  std::shared_ptr<WedgedState> st_;
+  bool running_{false};
+};
+
+struct WedgedNode : CameraNode {
+  inline static std::shared_ptr<WedgedState> state;
+  explicit WedgedNode(talos::Node& node)
+      : CameraNode(node, std::nullopt,
+                   [s = state](const vision::CameraSourceConfig&) {
+                     return std::make_unique<WedgedSource>(s);
+                   }) {}
+};
+
+TEST(CameraShutdownTimingTest, WedgedCameraSourceShutdownIsBounded) {
+  auto state = std::make_shared<WedgedState>();
+  // Declared before `sim` so cleanup releases the wedged worker after
+  // `sim.reset()` returns cleanly.
+  struct Release {
+    std::shared_ptr<WedgedState> s;
+    ~Release() {
+      {
+        std::lock_guard lock(s->mu);
+        s->release = true;
+      }
+      s->cv.notify_all();
+    }
+  } release{state};
+
+  WedgedNode::state = state;
+  std::optional<talos::testing::Sim> sim{
+      MakeSim(/*rasterize=*/false, "device = \"wedged\"\n")};
+  auto& cam = sim->add<WedgedNode>("front_left_camera");
+  sim->step(10ms);
+  ASSERT_TRUE(cam.WaitForLiveWorker(5s));
+
+  const auto start = std::chrono::steady_clock::now();
+  sim.reset();
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  EXPECT_LT(elapsed, 3s) << "wedged shutdown took "
+                         << std::chrono::duration<double>(elapsed).count()
+                         << " s";
 }
 
 }  // namespace

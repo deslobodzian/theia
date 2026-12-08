@@ -48,6 +48,10 @@ Construction fails closed (`std::invalid_argument` naming the offending key) on 
 | `rasterize` | `false` | `false`: zero-allocation direct projection in `update()`. `true`: synthetic Gray8 render + AprilTag detection on background `SimWork`. |
 | `tag_size_m` | `0.1651` | Finite, `> 0`. Default AprilTag size when omitted per tag in layout JSON. |
 | `camera.device` | `""` | Stable OS device ID (`/dev/v4l/by-id/...` on Linux, AVFoundation `uniqueID` on macOS), or `recording:<dir>` for zero-OpenCV BMP/`timestamps.csv`/`FrameRecorder` playback. |
+| `recording_camera_name`, `camera.recording_camera_name` | `""` | Optional sidecar `camera_name` selector for multi-camera `recording:<dir>` directories. If omitted and no sidecar matches `camera.id` / node name, single-camera directories auto-fallback while multi-camera directories fail closed listing found cameras. |
+| `imu_yaw_topic` | `""` | Optional `geometry::OdometrySample` topic feeding `vision::GyroHistoryBuffer` for exposure-midpoint `ImuPrior` pose solving (`use_floor_constraint_without_imu` fallback when unconfigured or stale). |
+| `imu_yaw_std_rad` | `0.02` | Finite, `> 0`. Base 1-sigma heading prior uncertainty (rad) when `imu_yaw_topic` is active. |
+| `imu_max_age_ms` | `200.0` | Finite, `> 0`. Maximum gyro interpolation age/extrapolation window (ms). |
 | `camera.width`, `camera.height` | `1280`, `720` | `[160, 4096]` × `[120, 2160]`. Live frames at any other size are dropped and counted. |
 | `camera.fps` | `60.0` | Finite, `> 0`. Bounded by max 256 queued frames with `period_us` and `sim_timestamp_lag_us`. |
 | `camera.distortion_model` | `"brown_conrady"` | One of `brown_conrady`, `pinhole`, `none`, `kannala_brandt`, `fisheye`. |
@@ -111,13 +115,36 @@ Relative paths (for both `field_layout_path` and `recording:<dir>`) are resolved
 7. **Recorded playback under `--sim`:** when `camera.device` starts with `recording:<dir>`, `--sim` replays recorded footage (manually paced to the simulated clock) instead of simulating from `/sim/state`.
 8. **Non-latching `alert_warning_stale_timestamps`:** invalid, future, or underflowing capture timestamps (`!timestamp_valid`) clear `alert_warning_stale_timestamps` rather than leaving a previous stale alert latched.
 
+## Status, alerts & safety hardening
+
+`vision::VisionStatus` (112 bytes, `alert_<level>_<name>` schema) publishes:
+
+- `healthy`: `true` only when frame processing succeeded, the live source is connected (or simulation is active), `camera.device` is configured in non-sim mode, and the live worker heartbeat is active.
+- `alert_warning_stale_timestamps`: `true` (non-latching) when a live frame's corrected midpoint timestamp exceeds `camera.frame_timeout_us`.
+- `alert_error_empty_device`: `true` when running outside simulation without a custom `SourceFactory` and `camera.device` is empty.
+- `alert_error_worker_stalled`: `true` (non-latching) when the live worker has not pulsed its heartbeat within `max(camera.frame_timeout_us, 3 s)` while a frame, open, or stop is pending.
+
+Additional runtime guarantees:
+
+- **Single timestamp correction:** `CameraNode` sets `PipelineConfig::correct_capture_midpoint = false` so `VisionPipeline::ProcessFrame` never double-subtracts exposure midpoint or `latency_offset_us`; `CameraNode::PublishObservation` applies `vision::CaptureMidpoint` once for all capture timestamp kinds (`kStartOfExposure`, `kEndOfFrame`, `kExposure`, `kDelivery`, `kPresentation`).
+- **High-ambiguity gating:** Single-tag poses exceeding `max_single_tag_ambiguity` (`0.25`) and high-ambiguity multi-tag solves publish `PoseObservation.valid = false` across both `VisionPipeline` and zero-allocation `SimulateDirect`, while `0.15 < ambiguity <= 0.25` surfaces `high_ambiguity_warning` without changing the closed 5-value `pose_trust` enum.
+- **Startup & recovery grace:** `CameraNode` suppresses `frame_timeout_us` preemption while `source_->IsRecovering()` is true (e.g. AVFoundation 3–4 s internal recovery) and applies `>= 5 s` startup grace while `source_->IsStarting()` is active.
+- **Bounded shutdown:** `CameraNode::~CameraNode()` bounds its worker join wait (`1.5 s`) and synchronously clears all `talos::Publisher` / `talos::Subscription` handles before returning, so destroying a node with a wedged `CameraSource` never hangs or triggers a shutdown UAF.
+
+## Mock robot / consumer example (`mock_robot_consumer`)
+
+`//:mock_robot_consumer` (`mock_robot_consumer.cc`) is a standalone `talos_cc_node` demonstrating end-to-end simulation truth publishing (`/sim/state`, `/sim/state/chassis`, `/sim/state/vision` when `publish_sim_truth = true`; set `publish_sim_truth = false` when running beside `sim_gateway` to avoid two-writer topic conflicts) and vision consumption (`/<camera>/state`, `/<camera>/status` -> `/mock_robot_consumer/state` `geometry::PoseEstimate`) with allocation-free `update()`. `//:mock_robot_e2e_test` exercises real two-process POSIX shared-memory IPC (`//:node` + `//:mock_robot_consumer`), upside-down `roll_rad = pi` (`180°`) camera mounting, `VisionVisibility` occlusion masking, and `AllocationProbe` zero-allocation invariants.
+
 ## Standalone testing
 
-`MODULE.bazel` defaults its `@talos` `local_path_override` to `../../../talOS` (a sibling checkout beside the `vision` repo), and `.bazelrc` `try-import`s `talos.bazelrc` from `../../../talOS` or `../../../talos`. When testing `adapters/talos` standalone against a `talos` checkout at another path, pass `--override_module=talos=/path/to/talos` (plus `--bazelrc=/path/to/talos/talos.bazelrc` if `talos` is not at a sibling path, and `--override_module=gpu_apriltags=...` if running from a worktree without the nested submodule):
+`MODULE.bazel` defaults its `@talos` `local_path_override` to `../../../talOS` (a sibling checkout beside the `vision` repo), and `.bazelrc` `try-import`s `talos.bazelrc` from `../../../talOS` or `../../../talos`. When `@talos` lives at any non-sibling path (`<path/to/talos>`), pass `--bazelrc` and override the module directly:
 
 ```sh
 cd adapters/talos
-bazel --bazelrc=/path/to/talos/talos.bazelrc test \
-  --override_module=talos=/path/to/talos \
-  --nocache_test_results --test_output=errors //...
+bazel --bazelrc=<path/to/talos>/talos.bazelrc test \
+  --override_module=talos=<path/to/talos> \
+  --experimental_cc_implementation_deps \
+  --nocache_test_results --test_output=errors //... //macro_test/...
 ```
+
+Pass `--override_module=gpu_apriltags=...` as well if the nested submodule is absent.

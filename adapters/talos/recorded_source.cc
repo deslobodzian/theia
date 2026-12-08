@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -25,6 +27,30 @@
 
 namespace talos_vision {
 namespace {
+
+std::string_view TrimAscii(std::string_view sv) noexcept {
+  while (!sv.empty() &&
+         std::isspace(static_cast<unsigned char>(sv.front()))) {
+    sv.remove_prefix(1);
+  }
+  while (!sv.empty() &&
+         std::isspace(static_cast<unsigned char>(sv.back()))) {
+    sv.remove_suffix(1);
+  }
+  return sv;
+}
+
+bool ParseInt64Strict(std::string_view sv, std::int64_t* out) noexcept {
+  sv = TrimAscii(sv);
+  if (sv.empty()) return false;
+  std::int64_t value = 0;
+  const char* begin = sv.data();
+  const char* end = sv.data() + sv.size();
+  const auto [ptr, ec] = std::from_chars(begin, end, value);
+  if (ec != std::errc{} || ptr != end) return false;
+  *out = value;
+  return true;
+}
 
 std::uint16_t ReadLe16(const std::uint8_t* p) noexcept {
   return static_cast<std::uint16_t>(p[0]) |
@@ -128,8 +154,11 @@ struct RecordedCameraSource::Impl {
   };
 
   Impl(const vision::CameraSourceConfig& config, Pacing pacing,
-       HostClock host_clock)
-      : config_(config), pacing_(pacing), host_clock_(std::move(host_clock)) {
+       HostClock host_clock, std::string recording_camera_name)
+      : config_(config),
+        pacing_(pacing),
+        host_clock_(std::move(host_clock)),
+        recording_camera_name_(std::move(recording_camera_name)) {
     if (config_.device_path.starts_with(kRecordingDevicePrefix)) {
       config_.device_path.erase(0, kRecordingDevicePrefix.size());
     }
@@ -238,7 +267,7 @@ struct RecordedCameraSource::Impl {
     return dropped_.load(std::memory_order_relaxed);
   }
 
-  std::size_t DeliverUntil(std::int64_t now_ns) {
+  std::size_t DeliverUntil(std::int64_t now_ns, std::size_t max_frames) {
     if (pacing_ != Pacing::kManual || !IsRunning()) return 0;
     std::vector<std::pair<std::size_t, std::int64_t>> due;
     bool finished = false;
@@ -252,12 +281,13 @@ struct RecordedCameraSource::Impl {
       w = width_;
       h = height_;
       session = session_;
-      while (next_ < entries_.size() &&
+      while (next_ < entries_.size() && due.size() < max_frames &&
              start_ns + entries_[next_].rel_ns <= now_ns) {
         due.emplace_back(next_, start_ns + entries_[next_].rel_ns);
         ++next_;
       }
-      if (next_ >= entries_.size() && now_ns >= start_ns + end_rel_ns_) {
+      if (due.empty() && next_ >= entries_.size() &&
+          now_ns >= start_ns + end_rel_ns_) {
         finished = true;
       }
     }
@@ -274,6 +304,18 @@ struct RecordedCameraSource::Impl {
       Report(vision::ConnectionState::kDisconnected, "recording ended");
     }
     return delivered;
+  }
+
+  bool HasDueFrame(std::int64_t now_ns) const {
+    if (pacing_ != Pacing::kManual || !IsRunning()) return false;
+    std::lock_guard lock(state_mutex_);
+    if (entries_.empty()) return false;
+    if (!manual_start_ns_.has_value()) return true;
+    const std::int64_t start_ns = *manual_start_ns_;
+    if (next_ < entries_.size()) {
+      return start_ns + entries_[next_].rel_ns <= now_ns;
+    }
+    return now_ns >= start_ns + end_rel_ns_;
   }
 
   std::size_t frame_count() const {
@@ -299,37 +341,143 @@ struct RecordedCameraSource::Impl {
       std::string line;
       while (std::getline(in, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.empty()) continue;
+        if (TrimAscii(line).empty()) continue;
         const auto comma = line.find(',');
-        if (comma == std::string::npos) continue;
-        const std::string file = line.substr(0, comma);
-        const std::string pts_str = line.substr(comma + 1);
+        if (comma == std::string::npos) {
+          if (error) *error = "invalid row in timestamps.csv: " + line;
+          return false;
+        }
+        const std::string_view file =
+            TrimAscii(std::string_view(line).substr(0, comma));
+        const std::string_view pts_str =
+            TrimAscii(std::string_view(line).substr(comma + 1));
         if (file == "file") continue;  // header row
-        try {
-          const std::int64_t pts = std::stoll(pts_str);
-          out->push_back(Entry{dir / file, pts, 0});
-        } catch (...) {
+        if (file.empty()) {
+          if (error) *error = "empty filename in timestamps.csv: " + line;
+          return false;
+        }
+        std::int64_t pts = 0;
+        if (!ParseInt64Strict(pts_str, &pts)) {
           if (error) *error = "invalid timestamp in timestamps.csv: " + line;
           return false;
         }
-      }
-    } else {
-      // Support vision::FrameRecorder directories (<capture_ns>_<reason>.bmp +
-      // .json sidecar) with their exact capture_ns timeline.
-      const auto recorded = vision::LoadRecordedFrames(dir);
-      for (const auto& rec : recorded) {
-        if (rec.image_path.extension() != ".bmp") continue;
-        if (!rec.metadata.contains("capture_ns") ||
-            !rec.metadata["capture_ns"].is_number_integer()) {
-          continue;
-        }
-        out->push_back(Entry{
-            rec.image_path, rec.metadata["capture_ns"].get<std::int64_t>(), 0});
+        out->push_back(Entry{dir / std::string(file), pts, 0});
       }
       if (!out->empty()) {
         std::stable_sort(
             out->begin(), out->end(),
             [](const Entry& a, const Entry& b) { return a.pts_ns < b.pts_ns; });
+      }
+    } else {
+      // Support vision::FrameRecorder directories (<...>.bmp + .json sidecar)
+      // with their exact capture_ns timeline, filtering multi-camera sidecars
+      // by explicit recording_camera_name or camera_name / camera_id (with
+      // single-camera auto-fallback and fail-closed multi-camera diagnostic).
+      const auto recorded = vision::LoadRecordedFrames(dir);
+      if (!recorded.empty()) {
+        struct SidecarCandidate {
+          std::filesystem::path image_path;
+          std::int64_t capture_ns{0};
+          std::string cam_name;
+          std::optional<std::int64_t> cam_id;
+        };
+        std::vector<SidecarCandidate> candidates;
+        std::vector<std::pair<std::string, std::optional<std::int64_t>>>
+            distinct_cameras;
+        for (const auto& rec : recorded) {
+          if (rec.image_path.extension() != ".bmp") continue;
+          if (!rec.metadata.contains("capture_ns") ||
+              !rec.metadata["capture_ns"].is_number_integer()) {
+            continue;
+          }
+          std::string rec_cam_name;
+          if (rec.metadata.contains("camera_name") &&
+              rec.metadata["camera_name"].is_string()) {
+            rec_cam_name = rec.metadata["camera_name"].get<std::string>();
+          } else if (rec.metadata.contains("camera") &&
+                     rec.metadata["camera"].is_string()) {
+            rec_cam_name = rec.metadata["camera"].get<std::string>();
+          }
+          std::optional<std::int64_t> rec_cam_id;
+          if (rec.metadata.contains("camera_id") &&
+              rec.metadata["camera_id"].is_number_integer()) {
+            rec_cam_id = rec.metadata["camera_id"].get<std::int64_t>();
+          }
+          candidates.push_back(SidecarCandidate{
+              rec.image_path,
+              rec.metadata["capture_ns"].get<std::int64_t>(),
+              rec_cam_name,
+              rec_cam_id,
+          });
+          const auto cam_key = std::pair{rec_cam_name, rec_cam_id};
+          if (std::find(distinct_cameras.begin(), distinct_cameras.end(),
+                        cam_key) == distinct_cameras.end()) {
+            distinct_cameras.push_back(cam_key);
+          }
+        }
+
+        auto format_found_cameras = [&]() {
+          std::string summary;
+          for (std::size_t i = 0; i < distinct_cameras.size(); ++i) {
+            if (i > 0) summary += ", ";
+            const auto& [name, id] = distinct_cameras[i];
+            summary += "camera_name=";
+            summary += name.empty() ? "<unset>" : ("'" + name + "'");
+            summary += " camera_id=";
+            summary += id.has_value() ? std::to_string(*id) : "<unset>";
+          }
+          return summary;
+        };
+
+        if (!recording_camera_name_.empty()) {
+          for (const auto& c : candidates) {
+            if (c.cam_name == recording_camera_name_) {
+              out->push_back(Entry{c.image_path, c.capture_ns, 0});
+            }
+          }
+          if (out->empty() && !candidates.empty()) {
+            if (error) {
+              *error = "no recorded frames matched recording_camera_name '" +
+                       recording_camera_name_ + "' in " + dir.string() +
+                       "; found: [" + format_found_cameras() + "]";
+            }
+            return false;
+          }
+        } else {
+          for (const auto& c : candidates) {
+            if (!config_.name.empty() && !c.cam_name.empty() &&
+                c.cam_name != "camera") {
+              if (c.cam_name != config_.name) continue;
+            } else if (c.cam_id.has_value()) {
+              if (*c.cam_id != static_cast<std::int64_t>(config_.camera_id)) {
+                continue;
+              }
+            }
+            out->push_back(Entry{c.image_path, c.capture_ns, 0});
+          }
+          if (out->empty() && !candidates.empty()) {
+            if (distinct_cameras.size() == 1) {
+              for (const auto& c : candidates) {
+                out->push_back(Entry{c.image_path, c.capture_ns, 0});
+              }
+            } else {
+              if (error) {
+                *error = "no recorded frames matched camera '" + config_.name +
+                         "' (camera_id=" + std::to_string(config_.camera_id) +
+                         ") in " + dir.string() +
+                         "; found multiple cameras: [" +
+                         format_found_cameras() +
+                         "] (set recording_camera_name to select one)";
+              }
+              return false;
+            }
+          }
+        }
+        if (!out->empty()) {
+          std::stable_sort(
+              out->begin(), out->end(),
+              [](const Entry& a, const Entry& b) { return a.pts_ns < b.pts_ns; });
+        }
       } else {
         std::vector<std::filesystem::path> files;
         for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
@@ -400,7 +548,6 @@ struct RecordedCameraSource::Impl {
     std::uint32_t w = 0;
     std::uint32_t h = 0;
     std::uint64_t session = 0;
-    std::int64_t mean_period_ns = 0;
     std::int64_t end_rel_ns = 0;
     {
       std::lock_guard lock(state_mutex_);
@@ -408,16 +555,11 @@ struct RecordedCameraSource::Impl {
       w = width_;
       h = height_;
       session = session_;
-      mean_period_ns = mean_period_ns_;
       end_rel_ns = end_rel_ns_;
     }
     const std::int64_t start_ns = NowNs();
     for (std::size_t i = 0; i < entries.size(); ++i) {
       const std::int64_t due_ns = start_ns + entries[i].rel_ns;
-      if (NowNs() - due_ns > mean_period_ns) {
-        dropped_.fetch_add(1, std::memory_order_relaxed);
-        continue;
-      }
       if (!WaitUntil(due_ns)) return;
       EmitFrame(i, due_ns, session, w, h);
     }
@@ -454,6 +596,7 @@ struct RecordedCameraSource::Impl {
   vision::CameraSourceConfig config_;
   Pacing pacing_;
   HostClock host_clock_;
+  std::string recording_camera_name_;
 
   mutable std::mutex state_mutex_;
   std::vector<Entry> entries_;
@@ -481,8 +624,9 @@ struct RecordedCameraSource::Impl {
 
 RecordedCameraSource::RecordedCameraSource(
     const vision::CameraSourceConfig& config, Pacing pacing,
-    HostClock host_clock)
-    : impl_(std::make_unique<Impl>(config, pacing, std::move(host_clock))) {}
+    HostClock host_clock, std::string recording_camera_name)
+    : impl_(std::make_unique<Impl>(config, pacing, std::move(host_clock),
+                                   std::move(recording_camera_name))) {}
 
 RecordedCameraSource::~RecordedCameraSource() = default;
 
@@ -537,8 +681,13 @@ std::uint64_t RecordedCameraSource::dropped_frames() const {
   return impl_->dropped_frames();
 }
 
-std::size_t RecordedCameraSource::DeliverUntil(std::int64_t now_ns) {
-  return impl_->DeliverUntil(now_ns);
+std::size_t RecordedCameraSource::DeliverUntil(std::int64_t now_ns,
+                                               std::size_t max_frames) {
+  return impl_->DeliverUntil(now_ns, max_frames);
+}
+
+bool RecordedCameraSource::HasDueFrame(std::int64_t now_ns) const {
+  return impl_->HasDueFrame(now_ns);
 }
 
 std::size_t RecordedCameraSource::frame_count() const {

@@ -31,6 +31,7 @@
 #include "core/detector.hpp"
 #include "core/field_layout.hpp"
 #include "core/frame.hpp"
+#include "core/gyro_history.hpp"
 #include "core/time.hpp"
 #include "geometry/geometry_generated.h"
 #include "gpu_apriltags/camera_model.hpp"
@@ -48,106 +49,502 @@ namespace {
 
 thread_local std::uint64_t t_current_detect_capture_ns = 0;
 
+// Stack-only, zero-allocation IPPE-Square + 4-corner LM ambiguity calculator
+// matching gpu_apriltags::solve_single_tag / VisionPipeline::ProcessFrame.
+bool SolveLinear8x8(std::array<double, 64> A, std::array<double, 8> b,
+                   std::array<double, 8>& x) noexcept {
+  for (int col = 0; col < 8; ++col) {
+    int pivot = col;
+    double best = std::abs(A[col * 8 + col]);
+    for (int row = col + 1; row < 8; ++row) {
+      const double v = std::abs(A[row * 8 + col]);
+      if (v > best) {
+        best = v;
+        pivot = row;
+      }
+    }
+    if (best < 1e-15) return false;
+    if (pivot != col) {
+      for (int j = col; j < 8; ++j) {
+        std::swap(A[col * 8 + j], A[pivot * 8 + j]);
+      }
+      std::swap(b[col], b[pivot]);
+    }
+    const double inv_diag = 1.0 / A[col * 8 + col];
+    for (int row = col + 1; row < 8; ++row) {
+      const double factor = A[row * 8 + col] * inv_diag;
+      for (int j = col + 1; j < 8; ++j) {
+        A[row * 8 + j] -= factor * A[col * 8 + j];
+      }
+      b[row] -= factor * b[col];
+    }
+  }
+  for (int row = 7; row >= 0; --row) {
+    double sum = b[row];
+    for (int j = row + 1; j < 8; ++j) {
+      sum -= A[row * 8 + j] * x[j];
+    }
+    x[row] = sum / A[row * 8 + row];
+  }
+  return true;
+}
+
+void Svd2x2Proper(const std::array<double, 4>& B, std::array<double, 4>& U,
+                  double& s1, double& s2, std::array<double, 4>& V) noexcept {
+  const double g00 = B[0] * B[0] + B[2] * B[2];
+  const double g01 = B[0] * B[1] + B[2] * B[3];
+  const double g11 = B[1] * B[1] + B[3] * B[3];
+  const double theta = 0.5 * std::atan2(2.0 * g01, g00 - g11);
+  const double cv = std::cos(theta);
+  const double sv = std::sin(theta);
+  double v00 = cv, v01 = -sv;
+  double v10 = sv, v11 = cv;
+  const double l0 = g00 * v00 * v00 + 2.0 * g01 * v00 * v10 + g11 * v10 * v10;
+  const double l1 = g00 * v01 * v01 + 2.0 * g01 * v01 * v11 + g11 * v11 * v11;
+  if (l1 > l0) {
+    const double nv00 = v01, nv10 = v11;
+    const double nv01 = -v00, nv11 = -v10;
+    v00 = nv00;
+    v10 = nv10;
+    v01 = nv01;
+    v11 = nv11;
+  }
+  V = {v00, v01, v10, v11};
+  const double bv0_x = B[0] * v00 + B[1] * v10;
+  const double bv0_y = B[2] * v00 + B[3] * v10;
+  const double bv1_x = B[0] * v01 + B[1] * v11;
+  const double bv1_y = B[2] * v01 + B[3] * v11;
+  s1 = std::hypot(bv0_x, bv0_y);
+  s2 = std::hypot(bv1_x, bv1_y);
+  if (s1 > 1e-15) {
+    const double u0x = bv0_x / s1;
+    const double u0y = bv0_y / s1;
+    const double u1x = -u0y;
+    const double u1y = u0x;
+    if (u1x * bv1_x + u1y * bv1_y < 0.0) s2 = -s2;
+    U = {u0x, u1x, u0y, u1y};
+  } else {
+    U = {1.0, 0.0, 0.0, 1.0};
+    s1 = 0.0;
+    s2 = 0.0;
+  }
+}
+
+bool SolveOptimalTranslation(const gpu_apriltags::Mat3& R,
+                             const std::array<gpu_apriltags::Vec3, 4>& pts_3d,
+                             const std::array<gpu_apriltags::Vec2, 4>& rays_2d,
+                             gpu_apriltags::Vec3& t_out) noexcept {
+  gpu_apriltags::Mat3 M = gpu_apriltags::mat3_zero();
+  gpu_apriltags::Vec3 rhs{0.0, 0.0, 0.0};
+  for (int i = 0; i < 4; ++i) {
+    const auto q = gpu_apriltags::mat3_vec(R, pts_3d[i]);
+    const double x = rays_2d[i][0];
+    const double y = rays_2d[i][1];
+    const double bx = x * q[2] - q[0];
+    const double by = y * q[2] - q[1];
+    M[0] += 1.0;
+    M[2] += -x;
+    M[4] += 1.0;
+    M[5] += -y;
+    M[6] += -x;
+    M[7] += -y;
+    M[8] += x * x + y * y;
+    rhs[0] += bx;
+    rhs[1] += by;
+    rhs[2] += -x * bx - y * by;
+  }
+  return gpu_apriltags::cholesky_solve_3x3(M, rhs, t_out);
+}
+
+bool SolveIppeSquareZeroAlloc(
+    const std::array<gpu_apriltags::Vec2, 4>& norm_corners, double tag_size_m,
+    gpu_apriltags::SE3& T1, gpu_apriltags::SE3& T2) noexcept {
+  const double h = 0.5 * tag_size_m;
+  if (!(h > 1e-9)) return false;
+  constexpr double kU[4] = {-1.0, 1.0, 1.0, -1.0};
+  constexpr double kV[4] = {1.0, 1.0, -1.0, -1.0};
+  std::array<double, 64> A{};
+  std::array<double, 8> b{};
+  for (int i = 0; i < 4; ++i) {
+    const double u = kU[i];
+    const double v = kV[i];
+    const double x = norm_corners[i][0];
+    const double y = norm_corners[i][1];
+    const int r0 = 2 * i;
+    A[r0 * 8 + 0] = u;
+    A[r0 * 8 + 1] = v;
+    A[r0 * 8 + 2] = 1.0;
+    A[r0 * 8 + 6] = -u * x;
+    A[r0 * 8 + 7] = -v * x;
+    b[r0] = x;
+    const int r1 = 2 * i + 1;
+    A[r1 * 8 + 3] = u;
+    A[r1 * 8 + 4] = v;
+    A[r1 * 8 + 5] = 1.0;
+    A[r1 * 8 + 6] = -u * y;
+    A[r1 * 8 + 7] = -v * y;
+    b[r1] = y;
+  }
+  std::array<double, 8> hv{};
+  if (!SolveLinear8x8(A, b, hv)) return false;
+  for (int i = 0; i < 4; ++i) {
+    if (!(hv[6] * kU[i] + hv[7] * kV[i] + 1.0 > 1e-9)) return false;
+  }
+  const double inv_h = 1.0 / h;
+  const double h00 = hv[0] * inv_h, h01 = hv[1] * inv_h, h02 = hv[2];
+  const double h10 = hv[3] * inv_h, h11 = hv[4] * inv_h, h12 = hv[5];
+  const double h20 = hv[6] * inv_h, h21 = hv[7] * inv_h;
+  const double vx = h02, vy = h12;
+  const double J00 = h00 - h20 * vx, J01 = h01 - h21 * vx;
+  const double J10 = h10 - h20 * vy, J11 = h11 - h21 * vy;
+  const double r2_v = vx * vx + vy * vy;
+  const double tn = std::sqrt(r2_v + 1.0);
+  gpu_apriltags::Mat3 Rv = gpu_apriltags::mat3_identity();
+  if (r2_v > 1e-18) {
+    const double s = std::sqrt(r2_v);
+    const double ax = vy / s, ay = -vx / s;
+    const double ca = 1.0 / tn, sa = s / tn, omc = 1.0 - ca;
+    Rv = {ca + ax * ax * omc,
+          ax * ay * omc,
+          ay * sa,
+          ax * ay * omc,
+          ca + ay * ay * omc,
+          -ax * sa,
+          -ay * sa,
+          ax * sa,
+          ca};
+  }
+  const double a00 = Rv[0] - vx * Rv[2], a01 = Rv[3] - vx * Rv[5];
+  const double a10 = Rv[1] - vy * Rv[2], a11 = Rv[4] - vy * Rv[5];
+  const double detA = a00 * a11 - a01 * a10;
+  if (std::abs(detA) < 1e-12) return false;
+  const double inv_detA = 1.0 / detA;
+  const double ia00 = a11 * inv_detA, ia01 = -a01 * inv_detA;
+  const double ia10 = -a10 * inv_detA, ia11 = a00 * inv_detA;
+  const std::array<double, 4> B = {
+      ia00 * J00 + ia01 * J10, ia00 * J01 + ia01 * J11,
+      ia10 * J00 + ia11 * J10, ia10 * J01 + ia11 * J11};
+  std::array<double, 4> U2{}, V2{};
+  double s1 = 0.0, s2 = 0.0;
+  Svd2x2Proper(B, U2, s1, s2, V2);
+  if (!(s1 > 1e-12)) return false;
+  const double cos_beta = std::clamp(s2 / s1, -1.0, 1.0);
+  const double sin_beta = std::sqrt(std::max(0.0, 1.0 - cos_beta * cos_beta));
+  const gpu_apriltags::Mat3 U3 = {U2[0], U2[1], 0.0, U2[2], U2[3],
+                                  0.0,   0.0,   0.0, 1.0};
+  const gpu_apriltags::Mat3 Vt3 = {V2[0], V2[2], 0.0, V2[1], V2[3],
+                                   0.0,   0.0,   0.0, 1.0};
+  const gpu_apriltags::Mat3 Rtilde1 = {1.0, 0.0,       0.0,       0.0, cos_beta,
+                                       -sin_beta, 0.0, sin_beta, cos_beta};
+  const gpu_apriltags::Mat3 Rtilde2 = {1.0,  0.0,       0.0,       0.0, cos_beta,
+                                       sin_beta, 0.0, -sin_beta, cos_beta};
+  const gpu_apriltags::Mat3 RvT_U3 =
+      gpu_apriltags::mat3_mul(gpu_apriltags::mat3_transpose(Rv), U3);
+  T1.R = gpu_apriltags::mat3_mul(gpu_apriltags::mat3_mul(RvT_U3, Rtilde1), Vt3);
+  T2.R = gpu_apriltags::mat3_mul(gpu_apriltags::mat3_mul(RvT_U3, Rtilde2), Vt3);
+  const auto obj_corners = gpu_apriltags::tag_object_corners(tag_size_m);
+  if (!SolveOptimalTranslation(T1.R, obj_corners, norm_corners, T1.t) ||
+      !SolveOptimalTranslation(T2.R, obj_corners, norm_corners, T2.t)) {
+    return false;
+  }
+  return (T1.t[2] > 1e-6) || (T2.t[2] > 1e-6);
+}
+
+bool RefineTagPoseZeroAlloc(const gpu_apriltags::SE3& seed,
+                            const std::array<gpu_apriltags::Vec3, 4>& obj,
+                            const std::array<std::array<double, 2>, 4>& corners,
+                            const gpu_apriltags::CameraModel& camera,
+                            gpu_apriltags::SE3& out_pose,
+                            double& out_rms_px) noexcept {
+  gpu_apriltags::SE3 T = seed;
+  auto eval_rms = [&](const gpu_apriltags::SE3& cand, double& rms_out) -> bool {
+    double sum_sq = 0.0;
+    for (int i = 0; i < 4; ++i) {
+      const auto pc = cand.transform_point(obj[i]);
+      if (pc[2] <= 1e-4) return false;
+      const auto pr = camera.project(pc);
+      if (!pr.valid) return false;
+      const double du = pr.u - corners[i][0];
+      const double dv = pr.v - corners[i][1];
+      sum_sq += du * du + dv * dv;
+    }
+    rms_out = std::sqrt(sum_sq / 4.0);
+    return std::isfinite(rms_out);
+  };
+  double cur_rms = 0.0;
+  if (!eval_rms(T, cur_rms)) return false;
+  double lambda = 1e-4;
+  for (int iter = 0; iter < 10; ++iter) {
+    gpu_apriltags::Mat6 H = gpu_apriltags::mat6_zero();
+    gpu_apriltags::Vec6 g{};
+    bool ok = true;
+    for (int i = 0; i < 4; ++i) {
+      const auto pc = T.transform_point(obj[i]);
+      if (pc[2] <= 1e-4) {
+        ok = false;
+        break;
+      }
+      const auto pj = camera.project_with_jacobian(pc);
+      if (!pj.valid) {
+        ok = false;
+        break;
+      }
+      const double ru = pj.u - corners[i][0];
+      const double rv = pj.v - corners[i][1];
+      // Left perturbation T' = exp([rho; phi]^) * T => dp_c = rho - [p_c]_x phi.
+      const gpu_apriltags::Mat3 skew_pc = gpu_apriltags::skew(pc);
+      std::array<double, 6> ju{};
+      std::array<double, 6> jv{};
+      for (int k = 0; k < 3; ++k) {
+        ju[k] = pj.jacobian[k];
+        jv[k] = pj.jacobian[3 + k];
+        ju[3 + k] = -(pj.jacobian[0] * skew_pc[0 * 3 + k] +
+                      pj.jacobian[1] * skew_pc[1 * 3 + k] +
+                      pj.jacobian[2] * skew_pc[2 * 3 + k]);
+        jv[3 + k] = -(pj.jacobian[3] * skew_pc[0 * 3 + k] +
+                      pj.jacobian[4] * skew_pc[1 * 3 + k] +
+                      pj.jacobian[5] * skew_pc[2 * 3 + k]);
+      }
+      for (int a = 0; a < 6; ++a) {
+        g[a] += ju[a] * ru + jv[a] * rv;
+        for (int b = a; b < 6; ++b) {
+          const double v = ju[a] * ju[b] + jv[a] * jv[b];
+          H[a * 6 + b] += v;
+          if (a != b) H[b * 6 + a] += v;
+        }
+      }
+    }
+    if (!ok) return false;
+    gpu_apriltags::Mat6 H_damped = H;
+    for (int i = 0; i < 6; ++i) {
+      H_damped[i * 6 + i] += lambda * std::max(H[i * 6 + i], 1e-6);
+    }
+    gpu_apriltags::Vec6 neg_g{};
+    for (int i = 0; i < 6; ++i) neg_g[i] = -g[i];
+    gpu_apriltags::Vec6 step{};
+    if (!gpu_apriltags::cholesky_solve_6x6(H_damped, neg_g, step)) {
+      lambda = std::min(lambda * 10.0, 1e8);
+      continue;
+    }
+    double step_norm = 0.0;
+    for (double v : step) step_norm += v * v;
+    step_norm = std::sqrt(step_norm);
+    if (!std::isfinite(step_norm)) break;
+    const gpu_apriltags::SE3 cand = gpu_apriltags::exp_se3(step).compose(T);
+    double cand_rms = 0.0;
+    if (eval_rms(cand, cand_rms) && cand_rms <= cur_rms + 1e-12) {
+      T = cand;
+      cur_rms = cand_rms;
+      lambda = std::max(lambda * 0.3, 1e-9);
+      if (step_norm < 1e-9) break;
+    } else {
+      lambda = std::min(lambda * 10.0, 1e8);
+    }
+  }
+  out_pose = T;
+  out_rms_px = cur_rms;
+  return true;
+}
+
+double ComputeSingleTagAmbiguityZeroAlloc(
+    double tag_size_m, const std::array<std::array<double, 2>, 4>& corners_px,
+    const gpu_apriltags::CameraModel& camera) noexcept {
+  std::array<gpu_apriltags::Vec2, 4> norm_corners{};
+  for (int i = 0; i < 4; ++i) {
+    const auto ray = camera.unproject(corners_px[i][0], corners_px[i][1]);
+    norm_corners[i] = {ray[0], ray[1]};
+  }
+  gpu_apriltags::SE3 seed1, seed2;
+  if (!SolveIppeSquareZeroAlloc(norm_corners, tag_size_m, seed1, seed2)) {
+    return 0.0;
+  }
+  const auto obj = gpu_apriltags::tag_object_corners(tag_size_m);
+  std::array<gpu_apriltags::SE3, 2> poses{};
+  std::array<double, 2> rms{};
+  int count = 0;
+  for (const auto& seed : {seed1, seed2}) {
+    if (!(seed.t[2] > 1e-4)) continue;
+    gpu_apriltags::SE3 refined;
+    double refined_rms = 0.0;
+    if (!RefineTagPoseZeroAlloc(seed, obj, corners_px, camera, refined,
+                                refined_rms)) {
+      continue;
+    }
+    bool merged = false;
+    for (int k = 0; k < count; ++k) {
+      const double t_diff = gpu_apriltags::vec3_norm(
+          gpu_apriltags::vec3_sub(poses[k].t, refined.t));
+      const double r_diff = gpu_apriltags::vec3_norm(gpu_apriltags::log_so3(
+          gpu_apriltags::mat3_mul(gpu_apriltags::mat3_transpose(poses[k].R),
+                                  refined.R)));
+      if (t_diff < 0.02 && r_diff < 0.01) {
+        if (refined_rms < rms[k]) {
+          poses[k] = refined;
+          rms[k] = refined_rms;
+        }
+        merged = true;
+        break;
+      }
+    }
+    if (!merged && count < 2) {
+      poses[count] = refined;
+      rms[count] = refined_rms;
+      ++count;
+    }
+  }
+  if (count < 2) return 0.0;
+  const double e1 = std::min(rms[0], rms[1]);
+  const double e2 = std::max(rms[0], rms[1]);
+  if (e2 > 1e-12) return std::clamp(e1 / e2, 0.0, 1.0);
+  return 1.0;
+}
+
 }  // namespace
 
 struct CameraNode::Impl {
-  struct Completed {
-    explicit Completed(std::uint64_t stamp = 0)
-        : observation(stamp, geometry::Pose2d{}, 0.0, 0.0, 0.0, 0, false),
-          capture_ns(stamp) {}
-    geometry::PoseObservation observation;
-    std::uint64_t capture_ns{0};
-    std::uint32_t visible{0};
-    std::uint32_t rejected_range{0};
-    bool success{false};
-    vision::TimestampKind timestamp_kind{vision::TimestampKind::kExposure};
-  };
-  static_assert(std::is_trivially_copyable_v<Completed>);
+  struct Core : std::enable_shared_from_this<Core> {
+    struct Completed {
+      explicit Completed(std::uint64_t stamp = 0)
+          : observation(stamp, geometry::Pose2d{}, 0.0, 0.0, 0.0, 0, false),
+            capture_ns(stamp) {}
+      geometry::PoseObservation observation;
+      std::uint64_t capture_ns{0};
+      std::uint64_t exposure_ns{0};
+      std::uint64_t readout_ns{0};
+      std::uint32_t visible{0};
+      std::uint32_t rejected_range{0};
+      bool success{false};
+      vision::TimestampKind timestamp_kind{vision::TimestampKind::kExposure};
+    };
+    static_assert(std::is_trivially_copyable_v<Completed>);
 
-  struct SimPose6d {
-    std::uint64_t sample_time_ns{0};
-    double x_m{0.0};
-    double y_m{0.0};
-    double z_m{0.0};
-    double roll_rad{0.0};
-    double pitch_rad{0.0};
-    double yaw_rad{0.0};
-  };
-  static_assert(std::is_trivially_copyable_v<SimPose6d>);
+    struct SimPose6d {
+      std::uint64_t sample_time_ns{0};
+      double x_m{0.0};
+      double y_m{0.0};
+      double z_m{0.0};
+      double roll_rad{0.0};
+      double pitch_rad{0.0};
+      double yaw_rad{0.0};
+    };
+    static_assert(std::is_trivially_copyable_v<SimPose6d>);
 
-  struct SimRequest {
-    SimPose6d truth{};
-    std::optional<std::uint64_t> visible_tag_mask{};
-    std::uint64_t epoch{0};
-    std::uint64_t sequence{0};
-    std::uint64_t post_seq{0};
-  };
-  static_assert(std::is_trivially_copyable_v<SimRequest>);
+    struct SimRequest {
+      SimPose6d truth{};
+      std::optional<std::uint64_t> visible_tag_mask{};
+      std::uint64_t epoch{0};
+      std::uint64_t sequence{0};
+      std::uint64_t post_seq{0};
+    };
+    static_assert(std::is_trivially_copyable_v<SimRequest>);
 
-  struct Finished {
-    Completed completed;
-    std::uint64_t epoch{0};
-    bool frame{true};
-  };
-  static_assert(std::is_trivially_copyable_v<Finished>);
+    struct Finished {
+      Completed completed;
+      std::uint64_t epoch{0};
+      bool frame{true};
+    };
+    static_assert(std::is_trivially_copyable_v<Finished>);
 
-  struct DirectTagObs {
-    const vision::FieldTag* tag{nullptr};
-    std::array<std::array<double, 2>, 4> corners_px{};
-    double range_m{0.0};
-  };
+    struct DirectTagObs {
+      const vision::FieldTag* tag{nullptr};
+      std::array<std::array<double, 2>, 4> corners_px{};
+      double range_m{0.0};
+    };
 
-  static constexpr std::int64_t kFirstRetryNs = 100'000'000LL;
-  static constexpr std::int64_t kMaxRetryNs = 1'000'000'000LL;
-  static constexpr std::int64_t kFirstFrameTimeoutNs = 3'000'000'000LL;
+    static constexpr std::int64_t kFirstRetryNs = 100'000'000LL;
+    static constexpr std::int64_t kMaxRetryNs = 1'000'000'000LL;
+    static constexpr std::int64_t kFirstFrameTimeoutNs = 3'000'000'000LL;
+    static constexpr std::int64_t kStartupGraceNs = 5'000'000'000LL;
+    static constexpr std::chrono::milliseconds kShutdownTimeout{1500};
 
-  Impl(talos::Node& node, std::optional<vision::FieldLayout> layout_override,
-       SourceFactory source_factory,
-       std::shared_ptr<vision::DetectorBackend> backend)
-      : node_(node),
-        sim_camera_id_(Fnv1a32(node.name())),
-        has_custom_source_factory_(static_cast<bool>(source_factory)),
-        rasterize_(node.param<bool>("rasterize", false)),
-        tag_size_(node.param<double>("tag_size_m", 0.1651)),
-        camera_id_(node.param<int>("camera.id")),
-        device_(node.param<std::string>("camera.device", "")),
-        state_(node.publish<geometry::PoseObservation>("state")),
-        status_(node.publish<vision::VisionStatus>("status")),
-        injected_backend_(std::move(backend)) {
-    const bool is_recording = device_.starts_with(kRecordingDevicePrefix);
-    simulated_ =
-        node.simulation() && !has_custom_source_factory_ && !is_recording;
+    Core(talos::Node& node, std::optional<vision::FieldLayout> layout_override,
+         SourceFactory source_factory,
+         std::shared_ptr<vision::DetectorBackend> backend)
+        : node_(&node),
+          node_name_(node.name()),
+          sim_camera_id_(Fnv1a32(node.name())),
+          has_custom_source_factory_(static_cast<bool>(source_factory)),
+          rasterize_(node.param<bool>("rasterize", false)),
+          tag_size_(node.param<double>("tag_size_m", 0.1651)),
+          camera_id_(node.param<int>("camera.id")),
+          device_(node.param<std::string>("camera.device", "")),
+          injected_backend_(std::move(backend)) {
+      state_.emplace(node.publish<geometry::PoseObservation>("state"));
+      status_.emplace(node.publish<vision::VisionStatus>("status"));
+      const bool is_recording = device_.starts_with(kRecordingDevicePrefix);
+      simulated_ =
+          node.simulation() && !has_custom_source_factory_ && !is_recording;
+      empty_device_error_ =
+          !simulated_ && !has_custom_source_factory_ && device_.empty();
 
-    if (simulated_) {
-      truth_.emplace(node.subscribe<geometry::OdometrySample>(
-          sim::topics::kState, {.optional = true}));
-      chassis_truth_.emplace(node.subscribe<sim::ChassisPose>(
-          sim::topics::kChassis, {.optional = true}));
-      vision_visibility_.emplace(node.subscribe<sim::VisionVisibility>(
-          sim::topics::kVision, {.optional = true}));
-    }
+      if (simulated_) {
+        truth_.emplace(node.subscribe<geometry::OdometrySample>(
+            sim::topics::kState, {.optional = true}));
+        chassis_truth_.emplace(node.subscribe<sim::ChassisPose>(
+            sim::topics::kChassis, {.optional = true}));
+        vision_visibility_.emplace(node.subscribe<sim::VisionVisibility>(
+            sim::topics::kVision, {.optional = true}));
+      }
 
-    if (has_custom_source_factory_) {
-      source_factory_ = std::move(source_factory);
-    } else if (is_recording && node.simulation()) {
-      source_factory_ = [this](const vision::CameraSourceConfig& cfg) {
-        auto made = std::make_unique<RecordedCameraSource>(
-            cfg, RecordedCameraSource::Pacing::kManual);
-        manual_recorded_source_ = made.get();
-        return made;
-      };
-    } else {
-      source_factory_ = CreateRobotCameraSource;
-    }
+      imu_yaw_topic_ = node.param<std::string>("imu_yaw_topic", "");
+      imu_yaw_std_rad_ = node.param<double>("imu_yaw_std_rad", 0.02);
+      imu_max_age_ms_ = node.param<double>("imu_max_age_ms", 200.0);
+      if (!std::isfinite(imu_yaw_std_rad_) || imu_yaw_std_rad_ <= 0.0) {
+        throw std::invalid_argument(std::string(node.name()) +
+                                    ": imu_yaw_std_rad must be finite and positive");
+      }
+      if (!std::isfinite(imu_max_age_ms_) || imu_max_age_ms_ <= 0.0) {
+        throw std::invalid_argument(std::string(node.name()) +
+                                    ": imu_max_age_ms must be finite and positive");
+      }
+      if (!imu_yaw_topic_.empty()) {
+        gyro_history_ = std::make_shared<vision::GyroHistoryBuffer>();
+        imu_sub_.emplace(node.subscribe<geometry::OdometrySample>(
+            imu_yaw_topic_,
+            [history = gyro_history_](const geometry::OdometrySample& sample) {
+              if (!std::isfinite(sample.pose().yaw_rad()) ||
+                  !std::isfinite(sample.velocity().omega_radps())) {
+                return;
+              }
+              history->AddSample(
+                  static_cast<std::int64_t>(sample.sample_time_ns()),
+                  sample.pose().yaw_rad(), sample.velocity().omega_radps());
+            },
+            talos::Wake::kAtDrain, {.optional = true}));
+      }
 
-    if (!node.describing() && !simulated_ && !has_custom_source_factory_ &&
-        device_.empty()) {
-      std::fprintf(stderr,
-                   "%.*s: camera.device must be set to a stable device id "
-                   "(AVFoundation uniqueID on macOS, /dev/v4l/by-id/... on "
-                   "Linux, or recording:<dir>); live capture disabled\n",
-                   static_cast<int>(node_.name().size()), node_.name().data());
-    }
+      const auto cam_rec_name = FindStringParam("camera.recording_camera_name");
+      const auto top_rec_name = FindStringParam("recording_camera_name");
+      recording_camera_name_ =
+          cam_rec_name.value_or(top_rec_name.value_or(""));
+
+      if (has_custom_source_factory_) {
+        source_factory_ = std::move(source_factory);
+      } else if (is_recording && node.simulation()) {
+        source_factory_ = [this](const vision::CameraSourceConfig& cfg) {
+          auto made = std::make_unique<RecordedCameraSource>(
+              cfg, RecordedCameraSource::Pacing::kManual,
+              RecordedCameraSource::HostClock{}, recording_camera_name_);
+          manual_recorded_source_ = made.get();
+          return made;
+        };
+      } else if (is_recording) {
+        source_factory_ = [this](const vision::CameraSourceConfig& cfg) {
+          return std::make_unique<RecordedCameraSource>(
+              cfg, RecordedCameraSource::Pacing::kRealtime,
+              RecordedCameraSource::HostClock{}, recording_camera_name_);
+        };
+      } else {
+        source_factory_ = CreateRobotCameraSource;
+      }
+
+      if (!node.describing() && empty_device_error_) {
+        std::fprintf(stderr,
+                     "%s: camera.device must be set to a stable device id "
+                     "(AVFoundation uniqueID on macOS, /dev/v4l/by-id/... on "
+                     "Linux, or recording:<dir>); live capture disabled\n",
+                     node_name_.c_str());
+      }
 
     if (!std::isfinite(tag_size_) || tag_size_ <= 0.0) {
       throw std::invalid_argument(std::string(node.name()) +
@@ -314,7 +711,7 @@ struct CameraNode::Impl {
     pipeline_cfg_.extrinsics = extrinsics_;
     pipeline_cfg_.layout = layout_;
     pipeline_cfg_.max_tag_range_m = max_range_m_;
-    pipeline_cfg_.max_single_tag_ambiguity = 0.2;
+    pipeline_cfg_.max_single_tag_ambiguity = 0.25;
     pipeline_cfg_.max_reproj_error_px = kDefaultMaxReprojErrorPx;
     pipeline_cfg_.default_corner_sigma_px = pixel_std_px_;
     pipeline_cfg_.mount_angle_std_rad = mount_angle_std_rad_;
@@ -329,6 +726,7 @@ struct CameraNode::Impl {
     pipeline_cfg_.floor_tilt_std_rad = floor_tilt_std_rad_;
     pipeline_cfg_.enable_pose_sanity_gates = true;
     pipeline_cfg_.field_margin_m = 0.0;
+    pipeline_cfg_.correct_capture_midpoint = false;
     pipeline_cfg_.on_thread_start = [](std::string_view) {
       talos::process::ConfigureBackgroundThread();
     };
@@ -352,27 +750,60 @@ struct CameraNode::Impl {
     }
     // Pre-reserve direct-projection scratch so update() allocates nothing.
     direct_obs_.reserve(std::max<std::size_t>(layout_.tags.size(), 64));
+  }
 
+  void StartWorkers() {
+    if (node_ == nullptr || node_->describing()) return;
     if (CanLiveCapture()) {
-      worker_ = std::thread([this] {
+      worker_exited_ = false;
+      auto self = shared_from_this();
+      worker_ = std::thread([self = std::move(self)]() {
         talos::process::ConfigureBackgroundThread();
-        Work();
+        self->Work();
       });
     } else if (simulated_ && rasterize_) {
-      worker_ = std::thread([this] {
+      worker_exited_ = false;
+      auto self = shared_from_this();
+      worker_ = std::thread([self = std::move(self)]() {
         talos::process::ConfigureBackgroundThread();
-        SimWork();
+        self->SimWork();
       });
     }
   }
 
-  ~Impl() {
+  void Shutdown() {
     stopping_.store(true, std::memory_order_seq_cst);
     live_wake_seq_.fetch_add(1, std::memory_order_seq_cst);
     live_wake_seq_.notify_one();
     sim_wake_seq_.fetch_add(1, std::memory_order_seq_cst);
     sim_wake_seq_.notify_one();
-    if (worker_.joinable()) worker_.join();
+    if (worker_.joinable()) {
+      std::unique_lock lock(exit_mutex_);
+      const bool exited = exit_cv_.wait_for(
+          lock, kShutdownTimeout, [this] { return worker_exited_; });
+      lock.unlock();
+      if (exited) {
+        worker_.join();
+      } else {
+        std::fprintf(stderr,
+                     "%s: camera worker did not exit within %lld ms; "
+                     "detaching wedged worker\n",
+                     node_name_.c_str(),
+                     static_cast<long long>(kShutdownTimeout.count()));
+        worker_.detach();
+      }
+    }
+    // Synchronously release all talOS publishers/subscriptions and node_
+    // before Shutdown() returns so a detached worker outliving CameraNode/Sim
+    // touches zero talOS handles when its shared_ptr<Core> is dropped.
+    std::lock_guard pub_lock(publisher_mu_);
+    state_.reset();
+    status_.reset();
+    truth_.reset();
+    chassis_truth_.reset();
+    vision_visibility_.reset();
+    imu_sub_.reset();
+    node_ = nullptr;
   }
 
   bool WaitForSimWorker(std::chrono::milliseconds timeout) {
@@ -398,8 +829,14 @@ struct CameraNode::Impl {
   }
 
   void Update() {
-    const auto now = node_.now();
+    std::lock_guard pub_lock(publisher_mu_);
+    if (stopping_.load(std::memory_order_acquire) || node_ == nullptr ||
+        !state_.has_value() || !status_.has_value()) {
+      return;
+    }
+    const auto now = node_->now();
     const auto now_ns = static_cast<std::uint64_t>(now.nanos());
+    bool worker_stalled = false;
     std::optional<Completed> completed;
     if (truth_.has_value()) {
       const bool chassis_fresh = chassis_truth_.has_value() &&
@@ -444,9 +881,40 @@ struct CameraNode::Impl {
     } else if (!CanLiveCapture()) {
       completed = Completed{now_ns};
     } else {
+      const std::uint64_t hb_seq =
+          worker_heartbeat_seq_.load(std::memory_order_acquire);
+      const std::int64_t hb_ns =
+          worker_heartbeat_ns_.load(std::memory_order_acquire);
+      const bool in_progress =
+          worker_in_progress_.load(std::memory_order_acquire);
+      if (pending_since_ns_.has_value() && hb_seq != last_seen_hb_seq_) {
+        last_seen_hb_seq_ = hb_seq;
+        if (hb_ns >= last_posted_now_ns_ && !in_progress &&
+            !mailbox_.HasReady()) {
+          pending_since_ns_.reset();
+        } else {
+          pending_since_ns_ = now.nanos();
+        }
+      }
       worker_now_ns_.store(now.nanos(), std::memory_order_seq_cst);
+      last_posted_now_ns_ = now.nanos();
+      if (!pending_since_ns_.has_value()) {
+        pending_since_ns_ = now.nanos();
+      }
       live_wake_seq_.fetch_add(1, std::memory_order_seq_cst);
       live_wake_seq_.notify_one();
+
+      const bool startup_or_recovery_grace =
+          source_starting_.load(std::memory_order_acquire) ||
+          source_recovering_.load(std::memory_order_acquire);
+      const std::int64_t stall_limit_ns = std::max(
+          frame_timeout_ns_,
+          startup_or_recovery_grace ? kStartupGraceNs : kFirstFrameTimeoutNs);
+      worker_stalled =
+          pending_since_ns_.has_value() &&
+          now.nanos() >= *pending_since_ns_ &&
+          (now.nanos() - *pending_since_ns_) >= stall_limit_ns;
+
       std::size_t collected = 0;
       {
         std::unique_lock lock(mutex_, std::try_to_lock);
@@ -467,8 +935,9 @@ struct CameraNode::Impl {
     }
     if (completed) PublishObservation(*completed, now_ns);
     const bool healthy =
-        healthy_ && (simulated_ || connected_.load(std::memory_order_acquire));
-    status_.send(vision::VisionStatus{
+        healthy_ && !empty_device_error_ && !worker_stalled &&
+        (simulated_ || connected_.load(std::memory_order_acquire));
+    status_->send(vision::VisionStatus{
         captured_,
         processed_,
         dropped_,
@@ -484,6 +953,8 @@ struct CameraNode::Impl {
         sim_truth_outage_count_,
         stale_timestamp_count_,
         stale_stamps_,
+        empty_device_error_,
+        worker_stalled,
     });
   }
 
@@ -492,17 +963,17 @@ struct CameraNode::Impl {
   }
 
   std::optional<double> FindDoubleParam(std::string_view key) const {
-    const double a = node_.param<double>(key, 0.0);
+    const double a = node_->param<double>(key, 0.0);
     if (a != 0.0) return a;
-    const double b = node_.param<double>(key, 1.0);
+    const double b = node_->param<double>(key, 1.0);
     if (b != 1.0) return a;
     return std::nullopt;
   }
 
   std::optional<std::string> FindStringParam(std::string_view key) const {
-    const std::string a = node_.param<std::string>(key, "a");
+    const std::string a = node_->param<std::string>(key, "a");
     if (a != "a") return a;
-    const std::string b = node_.param<std::string>(key, "b");
+    const std::string b = node_->param<std::string>(key, "b");
     if (b != "b") return a;
     return std::nullopt;
   }
@@ -511,7 +982,7 @@ struct CameraNode::Impl {
                                 vision::FieldLayout* out) const {
     std::ifstream in(path);
     if (!in.is_open()) {
-      throw std::invalid_argument(std::string(node_.name()) +
+      throw std::invalid_argument(node_name_ +
                                   ": field_layout_path: failed to open " +
                                   path);
     }
@@ -524,13 +995,11 @@ struct CameraNode::Impl {
       root = nlohmann::json::parse(json_text);
     } catch (const std::exception& e) {
       throw std::invalid_argument(
-          std::string(node_.name()) +
-          ": field_layout_path JSON parse error: " + e.what());
+          node_name_ + ": field_layout_path JSON parse error: " + e.what());
     }
     if (!root.is_object()) {
       throw std::invalid_argument(
-          std::string(node_.name()) +
-          ": field_layout_path root must be a JSON object");
+          node_name_ + ": field_layout_path root must be a JSON object");
     }
 
     const nlohmann::json* dims = nullptr;
@@ -544,7 +1013,7 @@ struct CameraNode::Impl {
         !dims->contains("width") || !(*dims)["length"].is_number() ||
         !(*dims)["width"].is_number()) {
       throw std::invalid_argument(
-          std::string(node_.name()) + ": field_layout_path '" + path +
+          node_name_ + ": field_layout_path '" + path +
           "' must specify numeric field-dimensions (length and width)");
     }
     const double length_m = (*dims)["length"].get<double>();
@@ -552,14 +1021,13 @@ struct CameraNode::Impl {
     if (!std::isfinite(length_m) || length_m <= 0.0 ||
         !std::isfinite(width_m) || width_m <= 0.0) {
       throw std::invalid_argument(
-          std::string(node_.name()) + ": field_layout_path '" + path +
+          node_name_ + ": field_layout_path '" + path +
           "' field-dimensions length and width must be finite and positive");
     }
 
     std::string err;
     if (!vision::LoadFieldLayoutFromJson(json_text, tag_size_m, out, &err)) {
-      throw std::invalid_argument(std::string(node_.name()) +
-                                  ": field_layout_path: " + err);
+      throw std::invalid_argument(node_name_ + ": field_layout_path: " + err);
     }
   }
 
@@ -637,7 +1105,7 @@ struct CameraNode::Impl {
                   "most %zu",
                   static_cast<long double>(capture_config_.fps), key, value,
                   slots, what, kMaxQueuedFrames);
-    throw std::invalid_argument(std::string(node_.name()) + message);
+    throw std::invalid_argument(node_name_ + message);
   }
 
   bool SimCaptureDue(std::uint64_t stamp) {
@@ -747,12 +1215,11 @@ struct CameraNode::Impl {
 
   void LoadCamera() {
     auto number = [&](const char* key, double fallback) {
-      return node_.param<double>(std::string("camera.") + key, fallback);
+      return node_->param<double>(std::string("camera.") + key, fallback);
     };
     auto require = [&](bool valid, const char* key) {
       if (!valid) {
-        throw std::invalid_argument(std::string(node_.name()) + ": invalid " +
-                                    key);
+        throw std::invalid_argument(node_name_ + ": invalid " + key);
       }
     };
 
@@ -771,8 +1238,8 @@ struct CameraNode::Impl {
       }
       if (cam_val.has_value()) return *cam_val;
       if (mount_val.has_value()) return *mount_val;
-      throw std::invalid_argument(std::string(node_.name()) + ": missing " +
-                                  cam_key + " (or " + mount_key + ")");
+      throw std::invalid_argument(node_name_ + ": missing " + cam_key +
+                                  " (or " + mount_key + ")");
     };
     extrinsics_ = {
         required_mount("x_m"),       required_mount("y_m"),
@@ -780,14 +1247,14 @@ struct CameraNode::Impl {
         required_mount("pitch_rad"), required_mount("yaw_rad"),
     };
 
-    const int width = node_.param<int>("camera.width", 1280);
-    const int height = node_.param<int>("camera.height", 720);
-    const double fx = node_.param<double>("camera.fx");
-    const double fy = node_.param<double>("camera.fy");
-    const double cx = node_.param<double>("camera.cx");
-    const double cy = node_.param<double>("camera.cy");
+    const int width = node_->param<int>("camera.width", 1280);
+    const int height = node_->param<int>("camera.height", 720);
+    const double fx = node_->param<double>("camera.fx");
+    const double fy = node_->param<double>("camera.fy");
+    const double cx = node_->param<double>("camera.cx");
+    const double cy = node_->param<double>("camera.cy");
     const std::string dist_model =
-        node_.param<std::string>("camera.distortion_model", "brown_conrady");
+        node_->param<std::string>("camera.distortion_model", "brown_conrady");
     const double k1 = number("k1", 0.0);
     const double k2 = number("k2", 0.0);
     const double k3 = number("k3", 0.0);
@@ -805,7 +1272,7 @@ struct CameraNode::Impl {
     mount_angle_std_rad_ = number("mount_angle_std_rad", mount_angle_std_rad_);
     mount_translation_std_m_ =
         number("mount_translation_std_m", mount_translation_std_m_);
-    const auto seed = node_.param<std::int64_t>("camera.rng_seed", 0);
+    const auto seed = node_->param<std::int64_t>("camera.rng_seed", 0);
 
     auto duration_ns = [&](const char* key) {
       const auto value = number(key, 0.0);
@@ -893,12 +1360,12 @@ struct CameraNode::Impl {
       const std::string raw_dir =
           resolved_device.substr(kRecordingDevicePrefix.size());
       const std::string resolved_dir = ResolvePathFromConfigOrRunfiles(
-          raw_dir, node_.config_path(), /*want_directory=*/true);
+          raw_dir, node_->config_path(), /*want_directory=*/true);
       resolved_device = std::string(kRecordingDevicePrefix) + resolved_dir;
     }
 
     capture_config_.camera_id = static_cast<std::uint32_t>(camera_id_);
-    capture_config_.name = std::string{node_.name()};
+    capture_config_.name = node_name_;
     capture_config_.device_path = resolved_device;
     capture_config_.stable_key = resolved_device;
     capture_config_.width = static_cast<std::uint32_t>(width);
@@ -910,12 +1377,12 @@ struct CameraNode::Impl {
                 capture_config_.controls.gain < 2147483647.0,
             "camera.gain");
     capture_config_.controls.auto_exposure =
-        node_.param<bool>("camera.auto_exposure", exposure_ms_ == 0.0);
-    capture_config_.controls.auto_gain = node_.param<bool>(
+        node_->param<bool>("camera.auto_exposure", exposure_ms_ == 0.0);
+    capture_config_.controls.auto_gain = node_->param<bool>(
         "camera.auto_gain", capture_config_.controls.gain == 0.0);
-    capture_config_.fps = node_.param<double>("camera.fps", 60.0);
+    capture_config_.fps = node_->param<double>("camera.fps", 60.0);
     if (!std::isfinite(capture_config_.fps) || capture_config_.fps <= 0.0) {
-      throw std::invalid_argument(std::string(node_.name()) +
+      throw std::invalid_argument(node_name_ +
                                   ": camera.fps must be finite and positive");
     }
     capture_config_.on_thread_start = [](std::string_view) {
@@ -1037,6 +1504,16 @@ struct CameraNode::Impl {
     out.rejected_range = range_rejected;
     out.visible = static_cast<std::uint32_t>(direct_obs_.size());
     if (direct_obs_.empty()) return out;
+
+    if (direct_obs_.size() == 1) {
+      const double ambiguity = ComputeSingleTagAmbiguityZeroAlloc(
+          direct_obs_[0].tag->tag_size_m, direct_obs_[0].corners_px,
+          camera_model_);
+      if (ambiguity > pipeline_cfg_.max_single_tag_ambiguity) {
+        out.visible = 0;
+        return out;
+      }
+    }
 
     // Seed from camera optical pose composed with the believed mount so any
     // sim_mount_error_* produces the exact physical observation bias.
@@ -1289,7 +1766,32 @@ struct CameraNode::Impl {
         ~CaptureGuard() { t_current_detect_capture_ns = prev; }
       } guard(static_cast<std::uint64_t>(
           std::max<std::int64_t>(0, frame.capture_time_ns())));
-      res = pipeline_->ProcessFrame(frame);
+      std::optional<gpu_apriltags::ImuPrior> imu_prior;
+      if (gyro_history_) {
+        const std::uint64_t eff_exposure_ns =
+            frame.exposure_ns() > 0
+                ? frame.exposure_ns()
+                : (controls_applied_.load(std::memory_order_relaxed) &&
+                           !capture_config_.controls.auto_exposure
+                       ? static_cast<std::uint64_t>(
+                             capture_config_.controls.exposure_ms * 1e6)
+                       : 0ULL);
+        const std::uint64_t eff_readout_ns =
+            frame.readout_ns() > 0 ? frame.readout_ns() : readout_ns_;
+        const auto midpoint_ns = vision::CaptureMidpoint(
+            static_cast<std::uint64_t>(
+                std::max<std::int64_t>(0, frame.capture_time_ns())),
+            frame.metadata().timestamp_kind, eff_exposure_ns, eff_readout_ns,
+            latency_offset_ns_);
+        if (midpoint_ns.has_value()) {
+          imu_prior = gyro_history_->Interpolate(
+              static_cast<std::int64_t>(*midpoint_ns),
+              static_cast<std::int64_t>(imu_max_age_ms_ * 1.0e6),
+              imu_yaw_std_rad_, floor_tilt_std_rad_, 0.0, floor_z_std_m_);
+        }
+      }
+      res = pipeline_->ProcessFrame(
+          frame, imu_prior.has_value() ? &*imu_prior : nullptr);
     }
 
     const auto capture_ns = static_cast<std::uint64_t>(
@@ -1297,12 +1799,16 @@ struct CameraNode::Impl {
     if (pipeline_->frame_size_rejected_count() > size_rejected_before) {
       Completed dropped{capture_ns};
       dropped.timestamp_kind = frame.metadata().timestamp_kind;
+      dropped.exposure_ns = frame.exposure_ns();
+      dropped.readout_ns = frame.readout_ns();
       return dropped;
     }
 
     Completed out{capture_ns};
     out.success = res.success;
     out.timestamp_kind = frame.metadata().timestamp_kind;
+    out.exposure_ns = frame.exposure_ns();
+    out.readout_ns = frame.readout_ns();
 
     std::uint32_t visible = 0;
     std::uint32_t range_rejected = 0;
@@ -1322,9 +1828,9 @@ struct CameraNode::Impl {
         (p.pose_2d.x_m >= 0.0 && p.pose_2d.y_m >= 0.0 &&
          p.pose_2d.x_m <= layout_.length_m && p.pose_2d.y_m <= layout_.width_m);
     const bool pose_ok =
-        res.success && p.valid && std::isfinite(p.pose_2d.x_m) &&
-        std::isfinite(p.pose_2d.y_m) && std::isfinite(p.pose_2d.yaw_rad) &&
-        std::isfinite(p.reproj_rms_px) &&
+        res.success && p.valid && res.pose_trust != "high_ambiguity" &&
+        std::isfinite(p.pose_2d.x_m) && std::isfinite(p.pose_2d.y_m) &&
+        std::isfinite(p.pose_2d.yaw_rad) && std::isfinite(p.reproj_rms_px) &&
         p.reproj_rms_px <= kDefaultMaxReprojErrorPx &&
         std::isfinite(p.x_std_m) && p.x_std_m > 0.0 &&
         std::isfinite(p.y_std_m) && p.y_std_m > 0.0 &&
@@ -1472,6 +1978,16 @@ struct CameraNode::Impl {
   }
 
   void SimWork() {
+    struct ExitGuard {
+      Core* self;
+      ~ExitGuard() {
+        {
+          std::lock_guard lock(self->exit_mutex_);
+          self->worker_exited_ = true;
+        }
+        self->exit_cv_.notify_all();
+      }
+    } exit_guard{this};
     while (true) {
       if (stopping_.load(std::memory_order_seq_cst)) break;
       const auto seen_wake = sim_wake_seq_.load(std::memory_order_seq_cst);
@@ -1525,18 +2041,23 @@ struct CameraNode::Impl {
   }
 
   void PublishObservation(const Completed& completed, std::uint64_t now_ns) {
+    const std::uint64_t eff_exposure_ns =
+        completed.exposure_ns > 0
+            ? completed.exposure_ns
+            : (controls_applied_.load(std::memory_order_relaxed) &&
+                       !capture_config_.controls.auto_exposure
+                   ? static_cast<std::uint64_t>(
+                         capture_config_.controls.exposure_ms * 1e6)
+                   : 0ULL);
+    const std::uint64_t eff_readout_ns =
+        completed.readout_ns > 0 ? completed.readout_ns : readout_ns_;
     const auto stamp =
         simulated_
             ? CorrectCaptureTimestamp(completed.capture_ns, latency_offset_ns_,
                                       sim_timestamp_lag_ns_)
             : vision::CaptureMidpoint(
                   completed.capture_ns, completed.timestamp_kind,
-                  controls_applied_.load(std::memory_order_relaxed) &&
-                          !capture_config_.controls.auto_exposure
-                      ? static_cast<std::uint64_t>(
-                            capture_config_.controls.exposure_ms * 1e6)
-                      : 0,
-                  readout_ns_, latency_offset_ns_);
+                  eff_exposure_ns, eff_readout_ns, latency_offset_ns_);
     const bool timestamp_valid = stamp && *stamp <= now_ns;
     const std::uint64_t age_ns = timestamp_valid ? now_ns - *stamp : 0;
     const bool stale = !simulated_ && timestamp_valid &&
@@ -1547,7 +2068,8 @@ struct CameraNode::Impl {
     last_latency_us_ = age_ns / 1000;
     visible_ = completed.visible;
     healthy_ = completed.success;
-    state_.send(geometry::PoseObservation{
+    if (!state_.has_value()) return;
+    state_->send(geometry::PoseObservation{
         stamp.value_or(0), observation.pose(), observation.x_std_m(),
         observation.y_std_m(), observation.yaw_std_rad(),
         observation.tag_count(),
@@ -1560,8 +2082,7 @@ struct CameraNode::Impl {
     if (logged_connection_ == state) return;
     logged_connection_ = state;
     const auto name = vision::ConnectionStateToString(state);
-    std::fprintf(stderr, "%.*s: camera %.*s%s%.*s\n",
-                 static_cast<int>(node_.name().size()), node_.name().data(),
+    std::fprintf(stderr, "%s: camera %.*s%s%.*s\n", node_name_.c_str(),
                  static_cast<int>(name.size()), name.data(),
                  reason.empty() ? "" : ": ", static_cast<int>(reason.size()),
                  reason.data());
@@ -1607,6 +2128,12 @@ struct CameraNode::Impl {
     }
   }
 
+  void PulseWorkerHeartbeat(std::int64_t ns, bool in_progress) noexcept {
+    worker_in_progress_.store(in_progress, std::memory_order_release);
+    worker_heartbeat_ns_.store(ns, std::memory_order_release);
+    worker_heartbeat_seq_.fetch_add(1, std::memory_order_acq_rel);
+  }
+
   bool OpenCamera(std::int64_t serviced_ns) {
     if (!CanLiveCapture()) return false;
     manual_recorded_source_ = nullptr;
@@ -1622,31 +2149,40 @@ struct CameraNode::Impl {
                      capture_config_.height);
     awaiting_first_frame_.store(true, std::memory_order_release);
     last_received_ns_.store(serviced_ns, std::memory_order_release);
+    const std::weak_ptr<Core> weak = weak_from_this();
     source_->SetConnectionCallback(
-        [this](vision::ConnectionState state, std::string_view reason) {
-          source_reports_.fetch_add(1, std::memory_order_relaxed);
-          ReportConnection(state, reason);
-          connection_event_seq_.fetch_add(1, std::memory_order_seq_cst);
-          live_wake_seq_.fetch_add(1, std::memory_order_seq_cst);
-          live_wake_seq_.notify_one();
+        [weak](vision::ConnectionState state, std::string_view reason) {
+          auto self = weak.lock();
+          if (!self) return;
+          self->source_reports_.fetch_add(1, std::memory_order_relaxed);
+          self->ReportConnection(state, reason);
+          self->connection_event_seq_.fetch_add(1, std::memory_order_seq_cst);
+          self->live_wake_seq_.fetch_add(1, std::memory_order_seq_cst);
+          self->live_wake_seq_.notify_one();
         });
-    source_->SetFrameCallback([this](const vision::Frame& frame) {
-      if (stopping_.load(std::memory_order_acquire)) return;
-      mailbox_.Publish(frame);
+    source_->SetFrameCallback([weak](const vision::Frame& frame) {
+      auto self = weak.lock();
+      if (!self || self->stopping_.load(std::memory_order_acquire)) return;
+      self->mailbox_.Publish(frame);
       {
-        std::lock_guard lock(mutex_);
-        ++received_;
-        last_received_ns_.store(worker_now_ns_.load(std::memory_order_acquire),
-                                std::memory_order_release);
-        awaiting_first_frame_.store(false, std::memory_order_release);
+        std::lock_guard lock(self->mutex_);
+        ++self->received_;
+        self->last_received_ns_.store(
+            self->worker_now_ns_.load(std::memory_order_acquire),
+            std::memory_order_release);
+        self->awaiting_first_frame_.store(false, std::memory_order_release);
       }
-      live_wake_seq_.fetch_add(1, std::memory_order_seq_cst);
-      live_wake_seq_.notify_one();
+      self->live_wake_seq_.fetch_add(1, std::memory_order_seq_cst);
+      self->live_wake_seq_.notify_one();
     });
     open_reports_ = source_reports_.load(std::memory_order_relaxed);
     // Start() may connect asynchronously (e.g. V4L2CameraSource::Start()
-    // spawns RunLoop() and leaves IsConnected() false until VIDIOC_STREAMON).
+    // spawns RunLoop() and leaves IsConnected() false until VIDIOC_STREAMON)
+    // or block briefly on macOS TCC / AVFoundation session open.
+    source_starting_.store(true, std::memory_order_release);
     const bool started = source_->Start() && source_->IsRunning();
+    source_starting_.store(started && source_->IsStarting(),
+                           std::memory_order_release);
     if (!started) {
       controls_applied_.store(false, std::memory_order_relaxed);
       if (source_reports_.load(std::memory_order_relaxed) == open_reports_) {
@@ -1660,6 +2196,16 @@ struct CameraNode::Impl {
   }
 
   void Work() {
+    struct ExitGuard {
+      Core* self;
+      ~ExitGuard() {
+        {
+          std::lock_guard lock(self->exit_mutex_);
+          self->worker_exited_ = true;
+        }
+        self->exit_cv_.notify_all();
+      }
+    } exit_guard{this};
     std::int64_t serviced_ns = -1;
     std::uint32_t serviced_conn_seq = 0;
     std::int64_t retry_at_ns = 0;
@@ -1673,9 +2219,16 @@ struct CameraNode::Impl {
           worker_now_ns_.load(std::memory_order_seq_cst);
       const std::uint32_t conn_seq =
           connection_event_seq_.load(std::memory_order_seq_cst);
+      const bool has_manual_due =
+          manual_recorded_source_ != nullptr &&
+          manual_recorded_source_->IsRunning() && now_cur >= 0 &&
+          manual_recorded_source_->HasDueFrame(now_cur);
       if (stopping_.load(std::memory_order_seq_cst)) break;
-      if (!has_ready && now_cur == serviced_ns &&
+      if (!has_ready && !has_manual_due && now_cur == serviced_ns &&
           conn_seq == serviced_conn_seq) {
+        if (serviced_ns >= 0) {
+          PulseWorkerHeartbeat(serviced_ns, false);
+        }
         {
           std::lock_guard lock(mutex_);
           live_busy_ = false;
@@ -1684,8 +2237,14 @@ struct CameraNode::Impl {
         }
         live_idle_.notify_all();
         if (stopping_.load(std::memory_order_seq_cst)) break;
-        if (!mailbox_.HasReady() &&
-            worker_now_ns_.load(std::memory_order_seq_cst) == serviced_ns &&
+        const std::int64_t latest_now =
+            worker_now_ns_.load(std::memory_order_seq_cst);
+        const bool still_manual_due =
+            manual_recorded_source_ != nullptr &&
+            manual_recorded_source_->IsRunning() && latest_now >= 0 &&
+            manual_recorded_source_->HasDueFrame(latest_now);
+        if (!mailbox_.HasReady() && !still_manual_due &&
+            latest_now == serviced_ns &&
             connection_event_seq_.load(std::memory_order_seq_cst) ==
                 serviced_conn_seq) {
           live_wake_seq_.wait(seen_wake, std::memory_order_seq_cst);
@@ -1699,23 +2258,35 @@ struct CameraNode::Impl {
       serviced_ns = now_cur;
       serviced_conn_seq = conn_seq;
       if (serviced_ns < 0) continue;
+      PulseWorkerHeartbeat(serviced_ns, true);
 
       if (manual_recorded_source_ != nullptr &&
-          manual_recorded_source_->IsRunning()) {
-        manual_recorded_source_->DeliverUntil(serviced_ns);
+          manual_recorded_source_->IsRunning() && !mailbox_.HasReady()) {
+        manual_recorded_source_->DeliverUntil(serviced_ns, 1);
       }
+
+      const bool is_starting = source_ && source_->IsStarting();
+      const bool is_recovering = source_ && source_->IsRecovering();
+      source_starting_.store(is_starting, std::memory_order_release);
+      source_recovering_.store(is_recovering, std::memory_order_release);
 
       // Async-connecting sources (such as V4L2CameraSource) run while
       // IsConnected() transitions to true on their own capture thread. Give
-      // them a bounded connect window instead of tearing them down on Start().
+      // them a bounded connect window instead of tearing them down on Start(),
+      // and respect source_->IsStarting() / IsRecovering() grace windows.
       bool connect_timed_out = false;
       if (source_ && !source_connected_seen_) {
         if (source_->IsRunning()) {
           if (source_->IsConnected()) {
             OnSourceConnected(serviced_ns, opened_once);
+          } else if (is_recovering) {
+            connect_started_ns_ = serviced_ns;
+            PulseWorkerHeartbeat(serviced_ns, false);
+            continue;
           } else {
-            const std::int64_t connect_limit_ns =
-                std::max(frame_timeout_ns_, kFirstFrameTimeoutNs);
+            const std::int64_t connect_limit_ns = std::max(
+                frame_timeout_ns_,
+                is_starting ? kStartupGraceNs : kFirstFrameTimeoutNs);
             if (serviced_ns >= connect_started_ns_ &&
                 serviced_ns - connect_started_ns_ >= connect_limit_ns) {
               connect_timed_out = true;
@@ -1724,10 +2295,38 @@ struct CameraNode::Impl {
                                "camera did not connect within timeout");
               source_->Stop();
             } else {
+              PulseWorkerHeartbeat(serviced_ns, false);
               continue;
             }
           }
         }
+      }
+
+      if (source_ && source_connected_seen_ && source_->IsRunning() &&
+          !source_->IsConnected()) {
+        // Source is running an internal reconnect loop (e.g.
+        // AVFoundationCameraSource); mark disconnected without tearing down the
+        // source, and monitor recovery under the bounded connect timeout.
+        connected_.store(false, std::memory_order_release);
+        source_connected_seen_ = false;
+        connect_started_ns_ = serviced_ns;
+        awaiting_first_frame_.store(true, std::memory_order_release);
+        last_received_ns_.store(serviced_ns, std::memory_order_release);
+        mailbox_.DiscardReady();
+        {
+          std::lock_guard lock(mutex_);
+          PushFinished(Finished{
+              Completed{static_cast<std::uint64_t>(serviced_ns)}, 0, false});
+        }
+        PulseWorkerHeartbeat(serviced_ns, false);
+        continue;
+      }
+
+      if (is_recovering) {
+        // Do not trip frame_timeout_us or preempt AVFoundation's 3-4 s internal
+        // recovery; grant a fresh first-frame window once recovery completes.
+        awaiting_first_frame_.store(true, std::memory_order_release);
+        last_received_ns_.store(serviced_ns, std::memory_order_release);
       }
 
       const vision::Frame* frame = mailbox_.TakeNewest();
@@ -1742,9 +2341,10 @@ struct CameraNode::Impl {
       }
       const std::int64_t silence_limit_ns =
           awaiting_first_frame
-              ? std::max(frame_timeout_ns_, kFirstFrameTimeoutNs)
+              ? std::max(frame_timeout_ns_,
+                         is_starting ? kStartupGraceNs : kFirstFrameTimeoutNs)
               : frame_timeout_ns_;
-      const bool stalled = source_ &&
+      const bool stalled = source_ && !is_recovering &&
                            connected_.load(std::memory_order_acquire) &&
                            serviced_ns >= last_received &&
                            serviced_ns - last_received >= silence_limit_ns;
@@ -1753,6 +2353,14 @@ struct CameraNode::Impl {
         ReportConnection(vision::ConnectionState::kDisconnected,
                          "no frame within camera.frame_timeout_us");
         source_->Stop();
+      }
+      if (source_ && source_->IsRunning() && !source_->IsConnected() &&
+          is_recovering) {
+        connected_.store(false, std::memory_order_release);
+        source_connected_seen_ = false;
+        connect_started_ns_ = serviced_ns;
+        PulseWorkerHeartbeat(serviced_ns, false);
+        continue;
       }
       if (!source_ || !source_->IsRunning() || !source_->IsConnected()) {
         const bool was_connected =
@@ -1773,6 +2381,8 @@ struct CameraNode::Impl {
           manual_recorded_source_ = nullptr;
           source_.reset();
           source_connected_seen_ = false;
+          source_starting_.store(false, std::memory_order_release);
+          source_recovering_.store(false, std::memory_order_release);
         }
         mailbox_.DiscardReady();
         if (frame != nullptr) {
@@ -1784,7 +2394,10 @@ struct CameraNode::Impl {
           PushFinished(Finished{
               Completed{static_cast<std::uint64_t>(serviced_ns)}, 0, false});
         }
-        if (serviced_ns < retry_at_ns) continue;
+        if (serviced_ns < retry_at_ns) {
+          PulseWorkerHeartbeat(serviced_ns, false);
+          continue;
+        }
         bool started = false;
         try {
           started = OpenCamera(serviced_ns);
@@ -1805,13 +2418,19 @@ struct CameraNode::Impl {
             source_.reset();
           }
           source_connected_seen_ = false;
+          source_starting_.store(false, std::memory_order_release);
+          source_recovering_.store(false, std::memory_order_release);
           std::lock_guard lock(mutex_);
           PushFinished(Finished{
               Completed{static_cast<std::uint64_t>(serviced_ns)}, 0, false});
         }
+        PulseWorkerHeartbeat(serviced_ns, false);
         continue;
       }
-      if (frame == nullptr) continue;
+      if (frame == nullptr) {
+        PulseWorkerHeartbeat(serviced_ns, false);
+        continue;
+      }
       Completed result;
       try {
         result = Process(*frame);
@@ -1828,6 +2447,7 @@ struct CameraNode::Impl {
         std::lock_guard lock(mutex_);
         PushFinished(Finished{result, 0, !size_rejected});
       }
+      PulseWorkerHeartbeat(serviced_ns, false);
     }
     connected_.store(false, std::memory_order_release);
     if (source_) {
@@ -1836,6 +2456,8 @@ struct CameraNode::Impl {
       source_.reset();
     }
     source_connected_seen_ = false;
+    source_starting_.store(false, std::memory_order_release);
+    source_recovering_.store(false, std::memory_order_release);
     {
       std::lock_guard lock(mutex_);
       live_busy_ = false;
@@ -1843,17 +2465,26 @@ struct CameraNode::Impl {
     live_idle_.notify_all();
   }
 
-  talos::Node& node_;
+  std::mutex publisher_mu_;
+  talos::Node* node_{nullptr};
+  std::string node_name_;
   std::uint32_t sim_camera_id_{0};
   bool has_custom_source_factory_{false};
   bool simulated_{false};
+  bool empty_device_error_{false};
   bool rasterize_{false};
   double tag_size_{0.1651};
   int camera_id_{0};
   std::string device_;
+  std::string recording_camera_name_;
+  std::string imu_yaw_topic_;
+  double imu_yaw_std_rad_{0.02};
+  double imu_max_age_ms_{200.0};
+  std::shared_ptr<vision::GyroHistoryBuffer> gyro_history_;
   std::optional<talos::Subscription<geometry::OdometrySample>> truth_;
   std::optional<talos::Subscription<sim::ChassisPose>> chassis_truth_;
   std::optional<talos::Subscription<sim::VisionVisibility>> vision_visibility_;
+  std::optional<talos::Subscription<geometry::OdometrySample>> imu_sub_;
   bool truth_outage_{false};
   std::optional<std::uint64_t> first_sim_capture_ns_;
   std::uint64_t last_sim_capture_ns_{0};
@@ -1863,8 +2494,8 @@ struct CameraNode::Impl {
   std::vector<Completed> sim_pending_;
   std::size_t sim_pending_head_{0};
   std::size_t sim_pending_count_{0};
-  talos::Publisher<geometry::PoseObservation> state_;
-  talos::Publisher<vision::VisionStatus> status_;
+  std::optional<talos::Publisher<geometry::PoseObservation>> state_;
+  std::optional<talos::Publisher<vision::VisionStatus>> status_;
 
   vision::FieldLayout layout_;
   gpu_apriltags::CameraModel camera_model_;
@@ -1930,7 +2561,18 @@ struct CameraNode::Impl {
   bool stale_stamps_{false};
   std::atomic<bool> stopping_{false};
   std::atomic<bool> connected_{false};
+  std::atomic<bool> source_starting_{false};
+  std::atomic<bool> source_recovering_{false};
   std::atomic<std::int64_t> worker_now_ns_{-1};
+  std::atomic<std::int64_t> worker_heartbeat_ns_{-1};
+  std::atomic<std::uint64_t> worker_heartbeat_seq_{0};
+  std::atomic<bool> worker_in_progress_{false};
+  std::uint64_t last_seen_hb_seq_{0};
+  std::int64_t last_posted_now_ns_{-1};
+  std::optional<std::int64_t> pending_since_ns_;
+  std::mutex exit_mutex_;
+  std::condition_variable exit_cv_;
+  bool worker_exited_{true};
   std::atomic<std::uint32_t> live_wake_seq_{0};
   std::int64_t live_serviced_ns_{-1};
   std::uint32_t live_serviced_conn_seq_{0};
@@ -1963,6 +2605,20 @@ struct CameraNode::Impl {
   std::uint64_t frame_period_us_{0};
   std::uint64_t last_latency_us_{0};
   std::uint32_t visible_{0};
+  };  // struct Core
+
+  Impl(talos::Node& node, std::optional<vision::FieldLayout> layout_override,
+       SourceFactory source_factory,
+       std::shared_ptr<vision::DetectorBackend> backend)
+      : core_(std::make_shared<Core>(node, std::move(layout_override),
+                                     std::move(source_factory),
+                                     std::move(backend))) {
+    core_->StartWorkers();
+  }
+
+  ~Impl() { core_->Shutdown(); }
+
+  std::shared_ptr<Core> core_;
 };
 
 CameraNode::CameraNode(talos::Node& node,
@@ -1995,37 +2651,37 @@ std::uint64_t CameraNode::CurrentDetectFrameCaptureNs() noexcept {
 }
 
 bool CameraNode::pipeline_initialized() const noexcept {
-  return impl_->pipeline_initialized_.load(std::memory_order_acquire);
+  return impl_->core_->pipeline_initialized_.load(std::memory_order_acquire);
 }
 
 const vision::PipelineConfig& CameraNode::pipeline_config() const noexcept {
-  return impl_->pipeline_cfg_;
+  return impl_->core_->pipeline_cfg_;
 }
 
 const vision::CameraSourceConfig& CameraNode::capture_config() const noexcept {
-  return impl_->capture_config_;
+  return impl_->core_->capture_config_;
 }
 
 std::uint64_t CameraNode::latency_offset_ns() const noexcept {
-  return impl_->latency_offset_ns_;
+  return impl_->core_->latency_offset_ns_;
 }
 
 std::uint64_t CameraNode::sim_timestamp_lag_ns() const noexcept {
-  return impl_->sim_timestamp_lag_ns_;
+  return impl_->core_->sim_timestamp_lag_ns_;
 }
 
-bool CameraNode::rasterize() const noexcept { return impl_->rasterize_; }
+bool CameraNode::rasterize() const noexcept { return impl_->core_->rasterize_; }
 
-bool CameraNode::simulated() const noexcept { return impl_->simulated_; }
+bool CameraNode::simulated() const noexcept { return impl_->core_->simulated_; }
 
 bool CameraNode::WaitForSimWorker(std::chrono::milliseconds timeout) {
-  return impl_->WaitForSimWorker(timeout);
+  return impl_->core_->WaitForSimWorker(timeout);
 }
 
 bool CameraNode::WaitForLiveWorker(std::chrono::milliseconds timeout) {
-  return impl_->WaitForLiveWorker(timeout);
+  return impl_->core_->WaitForLiveWorker(timeout);
 }
 
-void CameraNode::update() { impl_->Update(); }
+void CameraNode::update() { impl_->core_->Update(); }
 
 }  // namespace talos_vision
