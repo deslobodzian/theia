@@ -112,6 +112,8 @@ Test the `talOS` adapter standalone (expects a sibling `../talOS` checkout):
 - **Experimental target:** Linux V4L2 capture (`core/capture/v4l2_camera_source.cc`) is built and unit/mock-tested in CI, but has **not** been hardware-verified on a physical USB camera.
 - **License:** `vision` is licensed under the [MIT License](LICENSE). Its `third_party/gpu-apriltags` submodule is currently **private / All Rights Reserved** (see `third_party/gpu-apriltags/LICENSE`).
 
-## Private Submodule CI Setup
+## CI & Local macOS Verification
 
-In GitHub repo/org secrets, add a fine-grained PAT (or GitHub App token) named `SUBMODULE_READ_TOKEN` with **`Contents: Read`** on `deslobodzian/gpu-apriltags` (and `vision`/`talOS` if private). `.github/workflows/ci.yaml` explicitly checks that `SUBMODULE_READ_TOKEN` is non-empty before `actions/checkout` and fails immediately with an error message if it is missing. The `talos-adapter` job pins `TALOS_REF` to a specific `talOS` commit SHA (overridable via repository variables `TALOS_REPO` / `TALOS_REF`).
+- **Automatic GitHub Actions CI (`.github/workflows/ci.yaml`):** runs `linux` (plain, `gpu-apriltags` CPU tests, ASan/UBSan, TSan, and 20x TSan `nt4_e2e_test`), `web` (`pnpm test` + `pnpm build`), and `talos-adapter` (plain + ASan + TSan against pinned `TALOS_REF`, overridable via repository variables `TALOS_REPO` / `TALOS_REF`).
+- **macOS & Metal verification:** `macos` and `macos-metal` remain defined in `.github/workflows/ci.yaml` under manual `workflow_dispatch` only. Routine macOS/Metal verification runs locally on an Apple Silicon Mac (`bazel test --nocache_test_results //... //core:metal_backend_required_test @gpu_apriltags//tests:all`), with the tested commit hash, host, command, and result recorded on each push/PR.
+- **Private submodule token:** In GitHub repo/org secrets, add a fine-grained PAT (or GitHub App token) named `SUBMODULE_READ_TOKEN` with **`Contents: Read`** on `deslobodzian/gpu-apriltags` (and `vision`/`talOS` if private). `.github/workflows/ci.yaml` checks that `SUBMODULE_READ_TOKEN` is non-empty before `actions/checkout` and fails immediately if missing.
