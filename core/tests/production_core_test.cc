@@ -2,6 +2,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -10,6 +11,7 @@
 #include <mutex>
 #include <random>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 extern "C" {
@@ -37,6 +39,15 @@ namespace vision {
 namespace {
 
 constexpr double kPi = 3.14159265358979323846;
+
+std::filesystem::path UniqueTestTempDir(const std::string& name) {
+  if (const char* bazel_tmp = std::getenv("TEST_TMPDIR");
+      bazel_tmp && bazel_tmp[0] != '\0') {
+    return std::filesystem::path(bazel_tmp) / name;
+  }
+  return std::filesystem::temp_directory_path() /
+         (name + "_" + std::to_string(static_cast<long>(::getpid())));
+}
 
 gpu_apriltags::Mat3 EulerXYZ(double rx, double ry, double rz) {
   const double cx = std::cos(rx), sx = std::sin(rx);
@@ -220,8 +231,7 @@ TEST(PersistenceTest, AtomicSaveLoadRoundTripAndDirtyHash) {
 
   cfg.cameras[fl.stable_key] = fl;
 
-  const auto tmp_dir =
-      std::filesystem::temp_directory_path() / "vision_persistence_test";
+  const auto tmp_dir = UniqueTestTempDir("vision_persistence_test");
   std::filesystem::remove_all(tmp_dir);
   const auto cfg_path = tmp_dir / "config.json";
 
@@ -1395,8 +1405,7 @@ TEST(CalibrationSessionTest, Caps1x1AprilGridAndRejectsFoldingDistortion) {
 }
 
 TEST(RecordingTest, ThreadSafePruneStartupScanAndDelete) {
-  const auto tmp_dir =
-      std::filesystem::temp_directory_path() / "vision_rec_prune_test";
+  const auto tmp_dir = UniqueTestTempDir("vision_rec_prune_test");
   std::filesystem::remove_all(tmp_dir);
 
   FrameMetadata meta;
@@ -1451,8 +1460,7 @@ TEST(RecordingTest, ThreadSafePruneStartupScanAndDelete) {
 }
 
 TEST(RecordingTest, AsyncMaybeRecordSeparatesCamerasAndDrainsOnDestroy) {
-  const auto tmp_dir =
-      std::filesystem::temp_directory_path() / "vision_rec_async_test";
+  const auto tmp_dir = UniqueTestTempDir("vision_rec_async_test");
   std::filesystem::remove_all(tmp_dir);
 
   FrameMetadata meta;
@@ -1492,7 +1500,7 @@ TEST(RecordingTest, AsyncMaybeRecordSeparatesCamerasAndDrainsOnDestroy) {
 
 TEST(RecordingTest, RestartDoesNotOverwriteExistingStemOrDriftCounts) {
   const auto tmp_dir =
-      std::filesystem::temp_directory_path() / "vision_rec_restart_collision_test";
+      UniqueTestTempDir("vision_rec_restart_collision_test");
   std::filesystem::remove_all(tmp_dir);
 
   FrameMetadata meta;
@@ -1920,8 +1928,7 @@ TEST(PipelineMetadataTest, SingleTagAmbiguityWarningVsHardRejectThreshold) {
 }
 
 TEST(PersistenceTest, LoadFromFileWithWarningsPreservesValidConfigOnBadExtrinsics) {
-  const auto tmp_dir =
-      std::filesystem::temp_directory_path() / "vision_partial_load_test";
+  const auto tmp_dir = UniqueTestTempDir("vision_partial_load_test");
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
   const auto cfg_path = tmp_dir / "config.json";
@@ -2122,8 +2129,7 @@ TEST(PersistenceTest, LoadFromFileWithWarningsPreservesValidConfigOnBadExtrinsic
 }
 
 TEST(PersistenceTest, InvalidExtrinsicsPersistsAcrossSaveAndReload) {
-  const auto tmp_dir =
-      std::filesystem::temp_directory_path() / "vision_invalid_ext_persist_test";
+  const auto tmp_dir = UniqueTestTempDir("vision_invalid_ext_persist_test");
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
   const auto cfg_path = tmp_dir / "config.json";
@@ -2732,7 +2738,7 @@ TEST(PersistenceTest, OpenCvAndPhotonVisionImportExportRoundTripAndValidation) {
 
 TEST(PersistenceTest, PipelineStagesRoundTripAndBackwardCompatibility) {
   const auto tmp_dir =
-      std::filesystem::temp_directory_path() / "vision_pipeline_stages_persist_test";
+      UniqueTestTempDir("vision_pipeline_stages_persist_test");
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
   const auto cfg_path = tmp_dir / "config.json";
@@ -2829,8 +2835,7 @@ TEST(PersistenceTest, PipelineStagesRoundTripAndBackwardCompatibility) {
 
 TEST(RecordedCameraSourceTest,
      DiscoverMultiCameraFallbackLoopAndManualPacing) {
-  const auto tmp_dir =
-      std::filesystem::temp_directory_path() / "vision_recorded_src_test";
+  const auto tmp_dir = UniqueTestTempDir("vision_recorded_src_test");
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
 
@@ -3049,8 +3054,7 @@ TEST(CameraRunnerTest, NormalProcessingImuLookupAndLiveStageSwap) {
   std::vector<uint8_t> gray;
   ASSERT_GE(RenderFieldTagsGray8(layout, cam, ext, T_true, gray).size(), 2u);
 
-  const auto rec_dir =
-      std::filesystem::temp_directory_path() / "vision_runner_rec_test";
+  const auto rec_dir = UniqueTestTempDir("vision_runner_rec_test");
   std::filesystem::remove_all(rec_dir);
   auto recorder = std::make_shared<FrameRecorder>(
       FrameRecorder::Options{.output_dir = rec_dir, .sample_hz = 100.0});

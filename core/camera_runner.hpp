@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -100,9 +101,12 @@ class CameraRunner {
   struct SourceHolder {
     std::mutex mu;
     std::unique_ptr<CameraSource> source;
+    std::atomic<bool> stop_wedged{false};
   };
 
-  explicit CameraRunner(Config config);
+  // Takes Config by rvalue reference so moved-from std::function members are
+  // explicitly cleared after transfer (avoiding libc++ SBO clone retention).
+  explicit CameraRunner(Config&& config);
   ~CameraRunner();
 
   CameraRunner(const CameraRunner&) = delete;

@@ -16,11 +16,12 @@ struct SourceStopSync {
   std::mutex mu;
   std::condition_variable cv;
   bool done{false};
+  bool timed_out{false};
 };
 
 void StopSourceBounded(const std::shared_ptr<CameraRunner::SourceHolder>& holder,
                        int timeout_ms) {
-  if (!holder) return;
+  if (!holder || holder->stop_wedged.load(std::memory_order_acquire)) return;
   const int bounded_ms = std::clamp(timeout_ms, 20, 60000);
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::milliseconds(bounded_ms);
@@ -32,10 +33,12 @@ void StopSourceBounded(const std::shared_ptr<CameraRunner::SourceHolder>& holder
       if (holder->source) {
         holder->source->Stop();
       }
-    }
-    {
       std::lock_guard lk(sync->mu);
       sync->done = true;
+      if (sync->timed_out) {
+        holder->source.reset();
+        holder->stop_wedged.store(false, std::memory_order_release);
+      }
     }
     sync->cv.notify_all();
   });
@@ -44,6 +47,10 @@ void StopSourceBounded(const std::shared_ptr<CameraRunner::SourceHolder>& holder
   {
     std::unique_lock lk(sync->mu);
     finished = sync->cv.wait_until(lk, deadline, [&]() { return sync->done; });
+    if (!finished) {
+      sync->timed_out = true;
+      holder->stop_wedged.store(true, std::memory_order_release);
+    }
   }
   if (finished) {
     if (stopper.joinable()) stopper.join();
@@ -69,7 +76,7 @@ struct CameraRunner::WorkerState : std::enable_shared_from_this<WorkerState> {
     ClockFn clock_fn;
   };
 
-  explicit WorkerState(Config cfg)
+  explicit WorkerState(Config&& cfg)
       : source_config(std::move(cfg.source_config)),
         source_factory(std::move(cfg.source_factory)),
         manage_source_reconnect(cfg.manage_source_reconnect),
@@ -86,9 +93,15 @@ struct CameraRunner::WorkerState : std::enable_shared_from_this<WorkerState> {
             std::move(cfg.pipeline_config), std::move(cfg.custom_backend))),
         enabled(cfg.enabled) {
     callbacks->imu_lookup = std::move(cfg.imu_lookup);
+    cfg.imu_lookup = nullptr;
     callbacks->recorder = std::move(cfg.recorder);
+    cfg.recorder.reset();
     callbacks->auto_record = cfg.auto_record;
     callbacks->clock_fn = std::move(cfg.clock_fn);
+    cfg.clock_fn = nullptr;
+    cfg.source_factory = nullptr;
+    cfg.on_worker_start = nullptr;
+    cfg.custom_backend.reset();
     camera_name_override = pipeline->GetConfigSnapshot().camera_name;
     started_ns.store(NowNs(), std::memory_order_relaxed);
   }
@@ -115,6 +128,9 @@ struct CameraRunner::WorkerState : std::enable_shared_from_this<WorkerState> {
       self->last_frame_rx_ns.store(rx_ns, std::memory_order_release);
       self->awaiting_first_frame.store(false, std::memory_order_release);
       self->mailbox.Publish(f);
+      {
+        std::lock_guard wlk(self->wake_mu);
+      }
       self->wake_cv.notify_one();
     });
     src.SetConnectionCallback([weak](ConnectionState st, std::string_view msg) {
@@ -124,14 +140,19 @@ struct CameraRunner::WorkerState : std::enable_shared_from_this<WorkerState> {
       }
       self->source_reports.fetch_add(1, std::memory_order_relaxed);
       self->connection_event_seq.fetch_add(1, std::memory_order_release);
-      ConnectionEventCallback cb;
       {
-        std::lock_guard lk(self->callbacks->mu);
-        if (!self->callbacks->cleared) {
-          cb = self->callbacks->on_connection;
+        ConnectionEventCallback cb;
+        {
+          std::lock_guard lk(self->callbacks->mu);
+          if (!self->callbacks->cleared) {
+            cb = self->callbacks->on_connection;
+          }
         }
+        if (cb) cb(st, msg);
       }
-      if (cb) cb(st, msg);
+      {
+        std::lock_guard wlk(self->wake_mu);
+      }
       self->wake_cv.notify_one();
     });
   }
@@ -200,7 +221,7 @@ struct CameraRunner::WorkerState : std::enable_shared_from_this<WorkerState> {
   bool stalled_state{false};
 };
 
-CameraRunner::CameraRunner(Config config) {
+CameraRunner::CameraRunner(Config&& config) {
   auto initial_source = std::move(config.initial_source);
   state_ = std::make_shared<WorkerState>(std::move(config));
   if (initial_source) {
@@ -223,7 +244,10 @@ bool CameraRunner::Start() {
     std::lock_guard cb_lk(state_->callbacks->mu);
     state_->callbacks->cleared = false;
   }
-  state_->stop_requested.store(false, std::memory_order_release);
+  {
+    std::lock_guard wlk(state_->wake_mu);
+    state_->stop_requested.store(false, std::memory_order_release);
+  }
   const int64_t now_ns = state_->NowNs();
   state_->started_ns.store(now_ns, std::memory_order_release);
   {
@@ -284,30 +308,35 @@ void CameraRunner::Stop(int timeout_ms) {
       st->callbacks->clock_fn = nullptr;
     }
 
-    st->stop_requested.store(true, std::memory_order_release);
+    {
+      std::lock_guard wlk(st->wake_mu);
+      st->stop_requested.store(true, std::memory_order_release);
+    }
     st->wake_cv.notify_all();
     running_ = false;
     to_join = std::move(worker_thread_);
   }
 
-  // Stop source with bounded wait; detach only SourceHolder if wedged.
-  StopSourceBounded(st->source_holder, eff_timeout_ms);
-
+  // Join the worker first while source_holder->mu is uncontended so the worker
+  // cannot wedge behind a blocked source->Stop(), then bound-stop the source.
+  bool worker_exited = true;
   if (to_join.joinable()) {
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(eff_timeout_ms);
-    bool exited = false;
     {
       std::unique_lock dlk(st->done_mu);
-      exited =
+      worker_exited =
           st->done_cv.wait_until(dlk, deadline, [&]() { return st->worker_done; });
     }
-    if (exited) {
+    if (worker_exited) {
       to_join.join();
     } else {
       to_join.detach();
     }
   }
+
+  // Stop source with bounded wait; detach only SourceHolder if wedged.
+  StopSourceBounded(st->source_holder, worker_exited ? eff_timeout_ms : 20);
 }
 
 bool CameraRunner::IsRunning() const noexcept {
@@ -398,7 +427,10 @@ std::shared_ptr<VisionPipeline> CameraRunner::pipeline() const noexcept {
 }
 
 void CameraRunner::SetEnabled(bool enabled) {
-  state_->enabled.store(enabled, std::memory_order_release);
+  {
+    std::lock_guard wlk(state_->wake_mu);
+    state_->enabled.store(enabled, std::memory_order_release);
+  }
   state_->wake_cv.notify_one();
 }
 
@@ -456,6 +488,9 @@ bool CameraRunner::PublishFrame(const Frame& frame) {
     state_->frames_captured.fetch_add(1, std::memory_order_relaxed);
     state_->last_frame_rx_ns.store(rx_ns, std::memory_order_release);
     state_->awaiting_first_frame.store(false, std::memory_order_release);
+    {
+      std::lock_guard wlk(state_->wake_mu);
+    }
     state_->wake_cv.notify_one();
   }
   return ok;
@@ -772,15 +807,19 @@ bool CameraRunner::ProcessPendingFrameImpl(WorkerState& state, int64_t now_ns,
       *f, pcfg.camera_model.readout_time_s, pcfg.latency_offset_ms,
       pcfg.correct_capture_midpoint);
 
-  ImuLookupFn imu_fn;
+  std::optional<gpu_apriltags::ImuPrior> imu_prior;
   {
-    std::lock_guard clk(state.callbacks->mu);
-    if (!state.callbacks->cleared) {
-      imu_fn = state.callbacks->imu_lookup;
+    ImuLookupFn imu_fn;
+    {
+      std::lock_guard clk(state.callbacks->mu);
+      if (!state.callbacks->cleared) {
+        imu_fn = state.callbacks->imu_lookup;
+      }
+    }
+    if (imu_fn) {
+      imu_prior = imu_fn(effective_capture_ns);
     }
   }
-  const auto imu_prior =
-      imu_fn ? imu_fn(effective_capture_ns) : std::nullopt;
   const uint64_t rejected_before = state.pipeline->frame_size_rejected_count();
   auto res = state.pipeline->ProcessFrame(*f, imu_prior ? &(*imu_prior) : nullptr);
   const uint64_t rejected_after = state.pipeline->frame_size_rejected_count();
@@ -880,22 +919,25 @@ bool CameraRunner::ProcessPendingFrameImpl(WorkerState& state, int64_t now_ns,
     state.latest_update = update;
   }
 
-  std::shared_ptr<FrameRecorder> rec;
-  bool do_rec = false;
-  FrameUpdateCallback update_cb;
   {
-    std::lock_guard clk(state.callbacks->mu);
-    if (!state.callbacks->cleared) {
-      do_rec = state.callbacks->auto_record;
-      rec = state.callbacks->recorder;
-      update_cb = state.callbacks->on_update;
+    std::shared_ptr<FrameRecorder> rec;
+    bool do_rec = false;
+    FrameUpdateCallback update_cb;
+    {
+      std::lock_guard clk(state.callbacks->mu);
+      if (!state.callbacks->cleared) {
+        do_rec = state.callbacks->auto_record;
+        rec = state.callbacks->recorder;
+        update_cb = state.callbacks->on_update;
+      }
     }
-  }
-  if (do_rec && rec) {
-    rec->MaybeRecord(*f, update.result, pcfg, std::nullopt);
-  }
-  if (update_cb) {
-    update_cb(update);
+    if (do_rec && rec) {
+      rec->MaybeRecord(*f, update.result, pcfg, std::nullopt);
+    }
+    rec.reset();
+    if (update_cb) {
+      update_cb(update);
+    }
   }
   if (out) {
     *out = std::move(update);
