@@ -13,15 +13,54 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
+#include <new>
 #include <nlohmann/json.hpp>
 #include <random>
 #include <set>
 #include <string>
 #include <thread>
 #include <vector>
+
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define VISION_TEST_UNDER_SANITIZER 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define VISION_TEST_UNDER_SANITIZER 1
+#endif
+#endif
+
+namespace {
+thread_local size_t g_test_alloc_cap_bytes = 0;
+thread_local size_t g_test_alloc_peak_bytes = 0;
+
+struct ScopedAllocCap {
+  explicit ScopedAllocCap(size_t cap_bytes) {
+    g_test_alloc_peak_bytes = 0;
+    g_test_alloc_cap_bytes = cap_bytes;
+  }
+  ~ScopedAllocCap() { g_test_alloc_cap_bytes = 0; }
+};
+}  // namespace
+
+#if !defined(VISION_TEST_UNDER_SANITIZER)
+void* operator new(size_t size) {
+  if (size > g_test_alloc_peak_bytes) {
+    g_test_alloc_peak_bytes = size;
+  }
+  if (g_test_alloc_cap_bytes > 0 && size > g_test_alloc_cap_bytes) {
+    throw std::bad_alloc();
+  }
+  void* ptr = std::malloc(size == 0 ? 1 : size);
+  if (!ptr) throw std::bad_alloc();
+  return ptr;
+}
+void operator delete(void* ptr) noexcept { std::free(ptr); }
+void operator delete(void* ptr, size_t) noexcept { std::free(ptr); }
+#endif
 
 namespace vision::nt4 {
 namespace {
@@ -899,22 +938,36 @@ TEST(Nt4WireTest, RejectsOverflowWsFramesAndTruncatedMessagePackArrays) {
                                    trunc_str_arr_2p31.size(), dfs));
 
   // Truncated string[] array32 claiming 0xFFFFFFFF elements (~137 GB for
-  // std::string reserve) with trailing 1-byte empty fixstr 0xA0 so mutating
-  // `Has(n)` -> `Has(1)` at nt4_wire.cc:393 fails even with large virtual swap.
+  // std::string reserve) with trailing 1-byte empty fixstr 0xA0. Enforce a
+  // 64 MiB single-allocation cap via global operator new so mutating `Has(n)`
+  // -> `Has(1)` fails deterministically even on hosts with swap overcommit.
+  constexpr size_t kAllocCapBytes = 64ULL * 1024ULL * 1024ULL;
   const std::vector<uint8_t> trunc_str_arr_max_u32 = {
       0x94u, 0x01u, 0x00u, 0x14u, 0xDDu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xA0u};
-  dfs.clear();
-  EXPECT_FALSE(DecodeNt4DataFrames(trunc_str_arr_max_u32.data(),
-                                   trunc_str_arr_max_u32.size(), dfs));
+  {
+    ScopedAllocCap cap(kAllocCapBytes);
+    dfs.clear();
+    EXPECT_FALSE(DecodeNt4DataFrames(trunc_str_arr_max_u32.data(),
+                                     trunc_str_arr_max_u32.size(), dfs));
+#if !defined(VISION_TEST_UNDER_SANITIZER)
+    EXPECT_LE(g_test_alloc_peak_bytes, 1024ULL * 1024ULL);
+#endif
+  }
 
   // Truncated double array32(0x7FFFFFFF)
   const std::vector<uint8_t> trunc_dbl_arr = {
       0x94u, 0x01u, 0x00u, 0x11u,
       0xDDu, 0x7Fu, 0xFFu, 0xFFu, 0xFFu, 0xCBu, 0x00u, 0x00u,
       0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
-  dfs.clear();
-  EXPECT_FALSE(DecodeNt4DataFrames(trunc_dbl_arr.data(), trunc_dbl_arr.size(),
-                                   dfs));
+  {
+    ScopedAllocCap cap(kAllocCapBytes);
+    dfs.clear();
+    EXPECT_FALSE(DecodeNt4DataFrames(trunc_dbl_arr.data(), trunc_dbl_arr.size(),
+                                     dfs));
+#if !defined(VISION_TEST_UNDER_SANITIZER)
+    EXPECT_LE(g_test_alloc_peak_bytes, 1024ULL * 1024ULL);
+#endif
+  }
 
   // Truncated bin32(0xFFFFFFFF)
   const std::vector<uint8_t> trunc_bin = {
@@ -1322,6 +1375,181 @@ TEST(Nt4AdapterTest, RttGateRequiresFiveSampleMedian) {
   EXPECT_TRUE(adapter.clock_synced());
   EXPECT_NEAR(static_cast<double>(adapter.server_time_offset_us()), 75000.0,
               2000.0);
+}
+
+TEST(Nt4AdapterTest,
+     InvalidFusedTickNeverLandsAheadOfReacquiredCaptureAndRespectsHeartbeatFlag) {
+  int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(listen_fd, 0);
+  int one = 1;
+  ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  ASSERT_EQ(::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)),
+            0);
+  socklen_t alen = sizeof(addr);
+  ASSERT_EQ(::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &alen),
+            0);
+  const uint16_t port = ntohs(addr.sin_port);
+  ASSERT_EQ(::listen(listen_fd, 1), 0);
+  MakeNonBlocking(listen_fd);
+
+  std::atomic<bool> stop_server{false};
+  std::mutex srv_mu;
+  std::vector<std::pair<int64_t, VisionObservationWire>> obs_frames;
+  std::vector<int64_t> hb_values;
+
+  std::thread server_thread([&]() {
+    const int cfd = AcceptWithStop(listen_fd, stop_server);
+    if (cfd < 0) return;
+    std::string req;
+    if (!RecvHttpHeaders(cfd, stop_server, req)) {
+      ::close(cfd);
+      return;
+    }
+    const auto kpos = req.find("Sec-WebSocket-Key: ");
+    const auto kend = req.find("\r\n", kpos);
+    const std::string key = req.substr(kpos + 19, kend - (kpos + 19));
+    const std::string resp =
+        "HTTP/1.1 101 Switching Protocols\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Accept: " +
+        ComputeWebSocketAcceptKey(key) +
+        "\r\nSec-WebSocket-Protocol: v4.1.networktables.first.wpi.edu\r\n\r\n";
+    ::send(cfd, resp.data(), resp.size(), 0);
+
+    std::unordered_map<int32_t, std::string> pubuid_to_name;
+    std::vector<uint8_t> rx;
+    timeval tv{.tv_sec = 0, .tv_usec = 20000};
+    ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    while (!stop_server.load()) {
+      uint8_t buf[4096];
+      const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+      if (n == 0) break;
+      if (n < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+        break;
+      }
+      rx.insert(rx.end(), buf, buf + n);
+      WsFrame f;
+      while (TryDecodeWsFrame(rx, f)) {
+        if (f.opcode == WsOpcode::kText) {
+          auto j = nlohmann::json::parse(f.payload.begin(), f.payload.end());
+          for (const auto& m : j) {
+            if (m.value("method", "") == "publish") {
+              const auto& p = m["params"];
+              pubuid_to_name[p["pubuid"].get<int32_t>()] =
+                  p["name"].get<std::string>();
+            }
+          }
+        } else if (f.opcode == WsOpcode::kBinary) {
+          std::vector<Nt4BinaryFrame> dfs;
+          if (!DecodeNt4DataFrames(f.payload.data(), f.payload.size(), dfs)) {
+            continue;
+          }
+          for (const auto& df : dfs) {
+            if (df.topic_id == -1 && std::holds_alternative<int64_t>(df.value)) {
+              const int64_t tx_us = std::get<int64_t>(df.value);
+              auto rmp = EncodeNt4DataFrame(Nt4BinaryFrame{
+                  -1, tx_us, static_cast<int32_t>(Nt4TypeId::kInt), tx_us});
+              auto rws = EncodeWsFrame(WsOpcode::kBinary, rmp.data(), rmp.size(),
+                                       false);
+              ::send(cfd, rws.data(), rws.size(), 0);
+              continue;
+            }
+            auto it = pubuid_to_name.find(static_cast<int32_t>(df.topic_id));
+            if (it == pubuid_to_name.end()) continue;
+            std::lock_guard lk(srv_mu);
+            if (it->second == "/vision/fused/observation" &&
+                std::holds_alternative<std::vector<uint8_t>>(df.value)) {
+              const auto& raw = std::get<std::vector<uint8_t>>(df.value);
+              if (auto dec =
+                      DecodeWpilibVisionObservationStruct(raw.data(), raw.size())) {
+                obs_frames.emplace_back(df.timestamp_us, *dec);
+              }
+            } else if (it->second == "/vision/heartbeat" &&
+                       std::holds_alternative<int64_t>(df.value)) {
+              hb_values.push_back(std::get<int64_t>(df.value));
+            }
+          }
+        }
+      }
+    }
+    ::close(cfd);
+  });
+
+  std::atomic<int64_t> fake_now_ns{10'000'000'000LL};  // 10.000 s
+  NetworkTablesConfig cfg;
+  cfg.server_host = "127.0.0.1";
+  cfg.server_port = port;
+  cfg.reconnect_interval_ms = 50;
+  cfg.clock_fn = [&]() { return fake_now_ns.load(std::memory_order_relaxed); };
+  NetworkTablesAdapter adapter(cfg);
+  MockServerGuard guard{stop_server, listen_fd, server_thread, &adapter};
+  adapter.Start();
+
+  for (int i = 0; i < 100 && !adapter.clock_synced(); ++i) {
+    fake_now_ns.fetch_add(20'000'000LL, std::memory_order_relaxed);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_TRUE(adapter.clock_synced());
+
+  // 1. Invalid tick at now = T with no capture yet (timestamp_ns = 0) and
+  //    advance_heartbeat = false (e.g. wedged camera) must NOT advance heartbeat
+  //    and must stamp wire_ts safely behind T so an in-flight capture at
+  //    T - 15 ms is strictly newer!
+  const int64_t t_now = fake_now_ns.load(std::memory_order_relaxed);
+  FusedPoseUpdate invalid_up;
+  invalid_up.valid = false;
+  invalid_up.timestamp_ns = 0;
+  invalid_up.advance_heartbeat = false;
+  adapter.PublishFusedPose(invalid_up);
+
+  // 2. Reacquired valid frame captured 15 ms BEFORE t_now finishes 5 ms later.
+  fake_now_ns.store(t_now + 5'000'000LL, std::memory_order_relaxed);
+  FusedPoseUpdate valid_up;
+  valid_up.valid = true;
+  valid_up.timestamp_ns = t_now - 15'000'000LL;
+  valid_up.pose_3d = Pose3d{3.0, 2.0, 0.0, 1.0, 0.0, 0.0, 0.0};
+  valid_up.pose_2d = Pose2d{3.0, 2.0, 0.0};
+  valid_up.x_std_m = 0.03;
+  valid_up.y_std_m = 0.04;
+  valid_up.yaw_std_rad = 0.02;
+  valid_up.tag_count = 2;
+  valid_up.advance_heartbeat = true;
+  adapter.PublishFusedPose(valid_up);
+
+  // 3. Subsequent wedged tick (advance_heartbeat = false) must NOT increment hb.
+  fake_now_ns.fetch_add(30'000'000LL, std::memory_order_relaxed);
+  FusedPoseUpdate wedged_dup = valid_up;
+  wedged_dup.advance_heartbeat = false;
+  adapter.PublishFusedPose(wedged_dup);
+
+  for (int i = 0; i < 60; ++i) {
+    {
+      std::lock_guard lk(srv_mu);
+      if (obs_frames.size() >= 2u && hb_values.size() >= 1u) break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+  std::lock_guard lk(srv_mu);
+  ASSERT_EQ(obs_frames.size(), 2u);
+  EXPECT_FALSE(obs_frames[0].second.valid);
+  EXPECT_TRUE(obs_frames[1].second.valid);
+  // Real ntcore monotonicity: valid reacquired observation's wire timestamp
+  // MUST be >= the preceding invalid tick's wire timestamp!
+  EXPECT_GE(obs_frames[1].first, obs_frames[0].first);
+  // Exact capture timestamp preserved inside struct:VisionObservation!
+  EXPECT_EQ(obs_frames[1].second.capture_time_us,
+            (valid_up.timestamp_ns / 1000LL) + adapter.server_time_offset_us());
+  // Only the single tick with advance_heartbeat=true incremented /vision/heartbeat!
+  ASSERT_EQ(hb_values.size(), 1u);
+  EXPECT_EQ(hb_values[0], 1);
 }
 
 }  // namespace

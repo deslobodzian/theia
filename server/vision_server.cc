@@ -2315,6 +2315,7 @@ void VisionServer::SyncCameraCalibrationState(CameraSlot* cam,
 }
 
 void VisionServer::FusionAndNtLoop() {
+  std::unordered_map<std::string, uint64_t> prev_cam_frames;
   while (running_.load(std::memory_order_acquire)) {
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
 
@@ -2336,6 +2337,7 @@ void VisionServer::FusionAndNtLoop() {
     std::vector<std::vector<FrameResult>> per_cam_recent;
     per_cam_recent.reserve(cams.size());
     bool all_shared_clock = true;
+    bool any_camera_progressed = false;
     std::string clock_domain_str = "host_monotonic";
     std::optional<Pose2d> demo_truth;
     int64_t newest_cap_ns = 0;
@@ -2351,6 +2353,13 @@ void VisionServer::FusionAndNtLoop() {
       CameraMode neg_mode;
       const auto rstats =
           cam->runner ? cam->runner->GetStats() : CameraRunnerStats{};
+      {
+        auto& prev = prev_cam_frames[cam->stable_key];
+        if (rstats.frames_processed > prev) {
+          any_camera_progressed = true;
+        }
+        prev = rstats.frames_processed;
+      }
       if (cam->runner) {
         cam->runner->WithSource([&](CameraSource* src) {
           if (src) {
@@ -2536,7 +2545,15 @@ void VisionServer::FusionAndNtLoop() {
     if (nt4_adapter_) {
       nt4::FusedPoseUpdate up;
       up.valid = fused.valid;
-      up.timestamp_ns = fused.timestamp_ns > 0 ? fused.timestamp_ns : now_ns;
+      // Never stamp invalid fused ticks with wall-clock `now_ns`: use the
+      // capture-time domain (`fused.timestamp_ns` when valid, else the latest
+      // camera capture timestamp) so real ntcore never drops the next valid
+      // observation as out-of-order.
+      up.timestamp_ns = fused.valid
+                            ? fused.timestamp_ns
+                            : (fused.timestamp_ns > 0 ? fused.timestamp_ns
+                                                      : newest_cap_ns);
+      up.advance_heartbeat = any_camera_progressed;
       up.pose_3d = fused.pose_3d;
       up.pose_2d = fused.pose_2d;
       up.x_std_m = fused.x_std_m;
@@ -3700,14 +3717,18 @@ void VisionServer::PopulateNt4LayoutFieldsLocked(
 void VisionServer::SyncNt4HealthLocked() const {
   if (!nt4_adapter_) return;
   std::vector<std::string> invalid_ext_cams;
+  std::vector<std::string> valid_ext_cams;
   for (const auto& cam : cameras_) {
     std::lock_guard lk(cam->mu);
-    if (cam->config.enabled &&
-        (!cam->extrinsics_valid || !cam->config.extrinsics_valid)) {
+    if (!cam->config.enabled) continue;
+    if (!cam->extrinsics_valid || !cam->config.extrinsics_valid) {
       invalid_ext_cams.push_back(cam->config.name);
+    } else if (cam->pipeline_stages_valid) {
+      valid_ext_cams.push_back(cam->config.name);
     }
   }
-  nt4_adapter_->SetInvalidExtrinsicsCameras(std::move(invalid_ext_cams));
+  nt4_adapter_->SetInvalidExtrinsicsCameras(std::move(invalid_ext_cams),
+                                            std::move(valid_ext_cams));
 }
 
 void VisionServer::ClearExtrinsicsWarningsLocked(std::string_view stable_key) {

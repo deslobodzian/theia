@@ -164,8 +164,11 @@ void NetworkTablesAdapter::Reconfigure(NetworkTablesConfig config) {
     pending_text_tx_.clear();
     rtt_offsets_.clear();
     last_fused_ts_ns_ = 0;
+    last_fused_wire_ts_us_ = 0;
+    last_hb_wire_ts_us_ = 0;
     has_published_fused_since_connect_ = false;
     invalid_extrinsics_cameras_.clear();
+    valid_extrinsics_cameras_.clear();
   }
   has_rtt_sync_.store(false, std::memory_order_release);
   reconnect_requested_.store(true, std::memory_order_release);
@@ -296,7 +299,8 @@ void NetworkTablesAdapter::UnpublishCamera(std::string_view camera_name_or_slug)
   }
   last_json_pub_ns_.erase(slug);
   const bool had_ext_err = invalid_extrinsics_cameras_.erase(slug) > 0;
-  if (had_ext_err && config_.enabled) {
+  const bool had_ext_ok = valid_extrinsics_cameras_.erase(slug) > 0;
+  if ((had_ext_err || had_ext_ok) && config_.enabled) {
     PublishHealthLocked(/*force_publish=*/false);
   }
   if (!unpubs.empty()) {
@@ -307,7 +311,14 @@ void NetworkTablesAdapter::UnpublishCamera(std::string_view camera_name_or_slug)
 
 void NetworkTablesAdapter::ComputeEffectiveHealthLocked(
     bool& healthy_out, std::string& error_out) const {
-  healthy_out = config_.layout_valid && invalid_extrinsics_cameras_.empty();
+  // Global /vision/healthy stays true while the field layout is valid and at
+  // least one enabled camera has valid extrinsics, so one bad sibling camera
+  // does not cause robot consumers to discard valid fused poses from healthy
+  // cameras. Per-camera <slug>/healthy and /vision/layout_error still flag the
+  // bad camera.
+  healthy_out = config_.layout_valid &&
+                (invalid_extrinsics_cameras_.empty() ||
+                 !valid_extrinsics_cameras_.empty());
   error_out = config_.layout_load_error;
   if (!invalid_extrinsics_cameras_.empty()) {
     std::string ext_err = "Invalid camera extrinsics for ";
@@ -407,11 +418,19 @@ void NetworkTablesAdapter::SetLayoutStatus(bool layout_valid,
 }
 
 void NetworkTablesAdapter::SetInvalidExtrinsicsCameras(
-    std::vector<std::string> camera_names_or_slugs) {
+    std::vector<std::string> camera_names_or_slugs,
+    std::vector<std::string> valid_camera_names_or_slugs) {
   std::lock_guard lock(mutex_);
   invalid_extrinsics_cameras_.clear();
+  valid_extrinsics_cameras_.clear();
   for (const auto& name : camera_names_or_slugs) {
     invalid_extrinsics_cameras_.insert(SanitizeNt4TopicSegment(name));
+  }
+  for (const auto& name : valid_camera_names_or_slugs) {
+    const std::string slug = SanitizeNt4TopicSegment(name);
+    if (!invalid_extrinsics_cameras_.count(slug)) {
+      valid_extrinsics_cameras_.insert(slug);
+    }
   }
   PublishHealthLocked(/*force_publish=*/false);
 }
@@ -448,8 +467,10 @@ void NetworkTablesAdapter::PublishFrame(const FrameResult& result,
       (result.pose_trust == "invalid_extrinsics");
   if (extrinsics_invalid) {
     invalid_extrinsics_cameras_.insert(slug);
+    valid_extrinsics_cameras_.erase(slug);
   } else {
     invalid_extrinsics_cameras_.erase(slug);
+    valid_extrinsics_cameras_.insert(slug);
   }
   PublishHealthLocked(/*force_publish=*/false);
 
@@ -600,24 +621,53 @@ void NetworkTablesAdapter::PublishFusedPose(const FusedPoseUpdate& fused) {
   }
 
   const int64_t now_ns = NowNs();
-  const int64_t ts_us = HostNsToServerUs(
-      fused.timestamp_ns > 0 ? fused.timestamp_ns : now_ns);
-  const int64_t hb = ++fused_heartbeat_;
+  const int64_t now_srv_us = HostNsToServerUs(now_ns);
+  const bool fused_valid = config_.layout_valid && fused.valid;
+  const int64_t cap_ts_us =
+      (fused.timestamp_ns > 0) ? HostNsToServerUs(fused.timestamp_ns) : 0;
+
+  // Keep heartbeat wire timestamps monotonically non-decreasing on its own
+  // topic so NT4 never drops a liveness tick.
+  const int64_t hb_ts_us = std::max(now_srv_us, last_hb_wire_ts_us_);
 
   // Skip duplicate fused pose publishes when timestamp has not advanced,
-  // while still advancing <prefix>/heartbeat on every fusion tick.
-  const bool fused_valid = config_.layout_valid && fused.valid;
+  // advancing <prefix>/heartbeat only when camera frame progress occurred.
   if (has_published_fused_since_connect_ &&
       fused_valid == last_fused_valid_ &&
-      fused.timestamp_ns > 0 &&
-      fused.timestamp_ns == last_fused_ts_ns_) {
-    QueueBinaryLocked(uid_heartbeat, ts_us, Nt4TypeId::kInt, hb);
-    last_publish_ns_.store(now_ns, std::memory_order_release);
+      ((fused.timestamp_ns > 0 && fused.timestamp_ns == last_fused_ts_ns_) ||
+       (!fused_valid && !last_fused_valid_))) {
+    if (fused.advance_heartbeat) {
+      const int64_t hb = ++fused_heartbeat_;
+      last_hb_wire_ts_us_ = hb_ts_us;
+      QueueBinaryLocked(uid_heartbeat, hb_ts_us, Nt4TypeId::kInt, hb);
+      last_publish_ns_.store(now_ns, std::memory_order_release);
+    }
     return;
   }
 
+  // Never stamp invalid fused ticks with wall-clock `now_ns` ahead of an
+  // in-flight camera capture timestamp: real ntcore drops out-of-order updates
+  // whose wire timestamp is older than the last published frame on the topic.
+  int64_t wire_ts_us = 0;
+  if (fused_valid && cap_ts_us > 0) {
+    wire_ts_us = (last_fused_wire_ts_us_ > 0)
+                     ? std::max(cap_ts_us, last_fused_wire_ts_us_)
+                     : cap_ts_us;
+  } else if (cap_ts_us > 0) {
+    wire_ts_us = (last_fused_wire_ts_us_ > 0)
+                     ? std::max(cap_ts_us, last_fused_wire_ts_us_)
+                     : cap_ts_us;
+  } else if (last_fused_wire_ts_us_ > 0) {
+    wire_ts_us = last_fused_wire_ts_us_;
+  } else {
+    // First invalid tick before any capture has completed: stamp safely behind
+    // wall-clock now so the first reacquired capture is strictly newer.
+    wire_ts_us = std::max<int64_t>(1, now_srv_us - 100'000LL);
+  }
+  const int64_t obs_cap_us = fused_valid ? cap_ts_us : 0;
+
   VisionObservationWire obs;
-  obs.capture_time_us = ts_us;
+  obs.capture_time_us = obs_cap_us;
   obs.valid = fused_valid;
   obs.source = EffectiveObservationSource(config_);
   if (fused_valid) {
@@ -641,38 +691,43 @@ void NetworkTablesAdapter::PublishFusedPose(const FusedPoseUpdate& fused) {
 
   std::vector<Nt4BinaryFrame> batch;
   batch.reserve(12);
+  if (fused.advance_heartbeat) {
+    const int64_t hb = ++fused_heartbeat_;
+    last_hb_wire_ts_us_ = hb_ts_us;
+    batch.push_back(Nt4BinaryFrame{
+        uid_heartbeat, hb_ts_us, static_cast<int32_t>(Nt4TypeId::kInt), hb});
+  }
   batch.push_back(Nt4BinaryFrame{
-      uid_heartbeat, ts_us, static_cast<int32_t>(Nt4TypeId::kInt), hb});
-  batch.push_back(Nt4BinaryFrame{
-      uid_observation, ts_us, static_cast<int32_t>(Nt4TypeId::kRaw),
+      uid_observation, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kRaw),
       EncodeWpilibVisionObservationStruct(obs)});
   batch.push_back(Nt4BinaryFrame{
-      uid_has_target, ts_us, static_cast<int32_t>(Nt4TypeId::kBoolean),
+      uid_has_target, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kBoolean),
       fused_valid});
   batch.push_back(Nt4BinaryFrame{
-      uid_contrib, ts_us, static_cast<int32_t>(Nt4TypeId::kStringArray),
+      uid_contrib, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kStringArray),
       fused.contributing_cameras});
   batch.push_back(Nt4BinaryFrame{
-      uid_disagree_m, ts_us, static_cast<int32_t>(Nt4TypeId::kDouble),
+      uid_disagree_m, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kDouble),
       fused.max_disagreement_m});
   batch.push_back(Nt4BinaryFrame{
-      uid_disagree_deg, ts_us, static_cast<int32_t>(Nt4TypeId::kDouble),
+      uid_disagree_deg, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kDouble),
       fused.max_disagreement_deg});
   batch.push_back(Nt4BinaryFrame{
-      uid_disagree_alert, ts_us, static_cast<int32_t>(Nt4TypeId::kBoolean),
+      uid_disagree_alert, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kBoolean),
       fused.disagreement_alert});
   batch.push_back(Nt4BinaryFrame{
-      uid_ts, ts_us, static_cast<int32_t>(Nt4TypeId::kInt), ts_us});
+      uid_ts, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kInt),
+      obs_cap_us > 0 ? obs_cap_us : wire_ts_us});
 
   if (fused_valid) {
     batch.push_back(Nt4BinaryFrame{
-        uid_pose3d, ts_us, static_cast<int32_t>(Nt4TypeId::kRaw),
+        uid_pose3d, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kRaw),
         EncodeWpilibPose3dStruct(fused.pose_3d)});
     batch.push_back(Nt4BinaryFrame{
-        uid_pose2d, ts_us, static_cast<int32_t>(Nt4TypeId::kRaw),
+        uid_pose2d, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kRaw),
         EncodeWpilibPose2dStruct(fused.pose_2d)});
     batch.push_back(Nt4BinaryFrame{
-        uid_stddevs, ts_us, static_cast<int32_t>(Nt4TypeId::kDoubleArray),
+        uid_stddevs, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kDoubleArray),
         std::vector<double>{fused.x_std_m, fused.y_std_m,
                             fused.yaw_std_rad}});
   }
@@ -680,6 +735,7 @@ void NetworkTablesAdapter::PublishFusedPose(const FusedPoseUpdate& fused) {
   QueueBinaryBatchLocked(batch);
 
   last_fused_ts_ns_ = fused.timestamp_ns;
+  last_fused_wire_ts_us_ = wire_ts_us;
   last_fused_valid_ = fused_valid;
   has_published_fused_since_connect_ = true;
   last_publish_ns_.store(now_ns, std::memory_order_release);
@@ -957,6 +1013,8 @@ void NetworkTablesAdapter::DisconnectSocket(int& sock,
   sub_topic_id_to_name_.clear();
   has_published_fused_since_connect_ = false;
   last_fused_ts_ns_ = 0;
+  last_fused_wire_ts_us_ = 0;
+  last_hb_wire_ts_us_ = 0;
 }
 
 void NetworkTablesAdapter::HandleIncomingText(const std::string& text) {
@@ -1113,6 +1171,8 @@ void NetworkTablesAdapter::IoLoop() {
         last_rtt_rx_ns_ = connect_ns;
         has_published_fused_since_connect_ = false;
         last_fused_ts_ns_ = 0;
+        last_fused_wire_ts_us_ = 0;
+        last_hb_wire_ts_us_ = 0;
       }
 
       // 1. Publish retained WPILib struct schemas for AdvantageScope / DataLog

@@ -68,6 +68,9 @@ struct FusedPoseUpdate {
   double max_disagreement_deg{0.0};
   bool disagreement_alert{false};
   std::vector<std::string> contributing_cameras;
+  // Set false when no camera has produced a new frame since the previous tick
+  // so <prefix>/heartbeat stops advancing if all camera capture threads wedge.
+  bool advance_heartbeat{true};
 };
 
 // Pure C++20 WPILib NetworkTables 4.1 communication adapter.
@@ -118,7 +121,8 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
                        std::string layout_version = {},
                        std::string layout_sha256 = {});
   void SetInvalidExtrinsicsCameras(
-      std::vector<std::string> camera_names_or_slugs);
+      std::vector<std::string> camera_names_or_slugs,
+      std::vector<std::string> valid_camera_names_or_slugs = {});
   // Sends NT4 unpublish for all topics belonging to a renamed/disabled camera.
   void UnpublishCamera(std::string_view camera_name_or_slug);
 
@@ -176,14 +180,17 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
   std::deque<RttSample> rtt_offsets_;
   int64_t last_rtt_rx_ns_{0};
 
-  // Deduplication for PublishFusedPose
+  // Deduplication and monotonic wire-timestamp tracking for PublishFusedPose
   int64_t last_fused_ts_ns_{0};
+  int64_t last_fused_wire_ts_us_{0};
+  int64_t last_hb_wire_ts_us_{0};
   bool last_fused_valid_{false};
   bool has_published_fused_since_connect_{false};
 
-  // Per-camera invalid-extrinsics tracking for <prefix>/healthy and
+  // Per-camera extrinsics health tracking for <prefix>/healthy and
   // <prefix>/layout_error, plus layout metadata & monotonic heartbeats.
   std::set<std::string> invalid_extrinsics_cameras_;
+  std::set<std::string> valid_extrinsics_cameras_;
   bool last_overall_healthy_{true};
   std::string last_overall_error_;
   std::string last_layout_name_;

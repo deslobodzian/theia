@@ -119,9 +119,9 @@ When deploying `FRCVisionServer.app` for the first time (or after switching to a
 
 | Topic | NT4 Type | Notes |
 |---|---|---|
-| `/vision/healthy` | `boolean` | Overall vision server readiness (`true` only when the field layout loaded cleanly and every enabled camera has valid extrinsics; `false` on a failed field layout or invalid enabled-camera extrinsics) |
-| `/vision/layout_error` | `string` | Empty `""` when healthy; diagnostic error string describing a failed field layout load and/or any enabled camera with invalid extrinsics |
-| `/vision/heartbeat` | `int` | Monotonic fusion/publish tick counter; robot code gates vision updates off if it fails to advance within **250 ms** |
+| `/vision/healthy` | `boolean` | Overall vision server readiness (`true` when the field layout loaded cleanly and at least one enabled camera has valid extrinsics; `false` on a failed field layout or when zero enabled cameras have valid extrinsics) |
+| `/vision/layout_error` | `string` | Empty `""` when all enabled cameras and the layout are valid; diagnostic string describing a failed field layout load and/or any enabled camera with invalid extrinsics |
+| `/vision/heartbeat` | `int` | Monotonic counter advancing only when at least one camera processes a new frame (stops if all cameras wedge); robot code gates vision updates off if it fails to change within **250 ms** |
 | `/vision/demo` | `boolean` | Retained `true` when `vision_server` is running in `--demo` synthetic mode (`false` in live/replay) |
 | `/vision/replay` | `boolean` | Retained `true` when `vision_server` is running in `--replay --replay-publish-nt` mode |
 | `/vision/source` | `string` | Retained observation source tag: `"live"`, `"demo"`, or `"replay"` |
