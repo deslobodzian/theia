@@ -289,8 +289,14 @@ export function CalibrationTab({
       const parsed = JSON.parse(text) as unknown;
       const res = await onImportJson(importFormat, parsed);
       if (res?.ok) {
+        const rmsLabel =
+          typeof res.calibration_record.reproj_error_px === 'number' &&
+          Number.isFinite(res.calibration_record.reproj_error_px) &&
+          res.calibration_record.reproj_error_px >= 0
+            ? `${res.calibration_record.reproj_error_px.toFixed(3)} px RMS`
+            : 'unknown RMS';
         setIoNotice(
-          `Imported ${res.resolution} calibration (${res.calibration_record.distortion_model}, ${res.calibration_record.reproj_error_px.toFixed(3)} px RMS).`,
+          `Imported ${res.resolution} calibration (${res.calibration_record.distortion_model}, ${rmsLabel}).`,
         );
       }
     } catch (err) {
@@ -1049,7 +1055,12 @@ export function CalibrationTab({
                         {isActive && ' (Active)'}
                       </th>
                       <td data-label="Train / CV RMS" className="mono">
-                        {entry.reproj_error_px.toFixed(3)} px / {heldOutStr}
+                        {typeof entry.reproj_error_px === 'number' &&
+                        Number.isFinite(entry.reproj_error_px) &&
+                        entry.reproj_error_px >= 0
+                          ? `${entry.reproj_error_px.toFixed(3)} px`
+                          : 'unknown'}{' '}
+                        / {heldOutStr}
                       </td>
                       <td
                         data-label="Schur Unc."

@@ -1885,6 +1885,29 @@ class Issue483HardeningTests(unittest.TestCase):
         rc = agent.main(["probe", "--request", "/tmp/req.json", "--result", "/tmp/res.json"])
         self.assertEqual(rc, 2)
 
+    def test_mac_probe_platform_requires_macos_15_0_and_recovery_daemon_returns_false_on_oserror(self):
+        with (
+            mock.patch.object(agent, "host_arch", return_value="arm64"),
+            mock.patch.object(agent, "run_cmd", return_value=mock.MagicMock(returncode=0, stdout="14.7\n", stderr="")),
+        ):
+            r14 = agent._mac_probe_platform({}, {})
+        self.assertEqual(r14["status"], "fail")
+        self.assertIn("15.0", r14["expected"])
+
+        with (
+            mock.patch.object(agent, "host_arch", return_value="arm64"),
+            mock.patch.object(agent, "run_cmd", return_value=mock.MagicMock(returncode=0, stdout="15.0\n", stderr="")),
+        ):
+            r15 = agent._mac_probe_platform({}, {})
+        self.assertEqual(r15["status"], "ok")
+
+        with (
+            mock.patch.object(agent, "host_os", return_value="Darwin"),
+            mock.patch.object(agent.os, "geteuid", return_value=0),
+            mock.patch.object(agent.os, "makedirs", side_effect=PermissionError("read-only fs")),
+        ):
+            self.assertFalse(agent._ensure_network_recovery_daemon())
+
 
 if __name__ == "__main__":
     unittest.main()

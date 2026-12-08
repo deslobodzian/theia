@@ -74,5 +74,6 @@ sh_test(
         "//core:BUILD.bazel",
         "//core/capture:BUILD.bazel",
         "//server:BUILD.bazel",
+        "//third_party:BUILD.bazel",
     ],
 )

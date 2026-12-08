@@ -983,13 +983,13 @@ def _mac_probe_platform(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, A
     ver_str = sv.stdout.strip()
     parsed = parse_macos_version(ver_str)
     if parsed is None:
-        return _item_res("platform.os", "fail", f"{arch} macOS {ver_str or 'unknown'}", ">= 13.4")
-    if parsed < (13, 4):
-        return _item_res("platform.os", "fail", f"{arch} macOS {ver_str}", "arm64 macOS >= 13.4")
+        return _item_res("platform.os", "fail", f"{arch} macOS {ver_str or 'unknown'}", ">= 15.0")
+    if parsed < (15, 0):
+        return _item_res("platform.os", "fail", f"{arch} macOS {ver_str}", "arm64 macOS >= 15.0")
     if arch != "arm64":
-        return _item_res("platform.os", "warn", f"{arch} macOS {ver_str}", "arm64 macOS >= 13.4",
+        return _item_res("platform.os", "warn", f"{arch} macOS {ver_str}", "arm64 macOS >= 15.0",
                          "Apple Silicon (arm64) recommended for Metal AprilTag detector")
-    return _item_res("platform.os", "ok", f"{arch} macOS {ver_str}", "arm64 macOS >= 13.4")
+    return _item_res("platform.os", "ok", f"{arch} macOS {ver_str}", "arm64 macOS >= 15.0")
 
 
 def _probe_disk(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:

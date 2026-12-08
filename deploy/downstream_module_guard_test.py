@@ -53,15 +53,24 @@ def main() -> int:
         print(f"FAIL: expected dev_dependency repos rules_python & vision_pip, got {sorted(dev_repos)}")
         return 1
 
-    public_build_files = [
-        root / "BUILD.bazel",
-        root / "core/BUILD.bazel",
-        root / "core/capture/BUILD.bazel",
-        root / "adapters/BUILD.bazel",
-        root / "adapters/networktables/BUILD.bazel",
-        root / "server/BUILD.bazel",
-        root / "deploy/BUILD.bazel",
-    ]
+    excluded_prefixes = (
+        pathlib.Path("adapters/networktables/interop"),
+        pathlib.Path("adapters/talos"),
+        pathlib.Path("third_party/gpu-apriltags"),
+    )
+    public_build_files = sorted(
+        p
+        for p in root.rglob("BUILD*")
+        if p.name in ("BUILD", "BUILD.bazel")
+        and p.is_file()
+        and not any(
+            p.relative_to(root).parts[: len(ex.parts)] == ex.parts
+            for ex in excluded_prefixes
+        )
+    )
+    if len(public_build_files) < 8:
+        print(f"FAIL: expected at least 8 public BUILD files, found {public_build_files}")
+        return 1
     errors: list[str] = []
     for bf in public_build_files:
         tree = ast.parse(bf.read_text(encoding="utf-8"), filename=str(bf))
