@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -51,6 +52,7 @@ struct CameraConfigEntry {
   StreamSettings stream{};
   CameraExtrinsics extrinsics{};
   bool extrinsics_valid{true};
+  std::optional<nlohmann::json> raw_invalid_extrinsics;
   double latency_offset_ms{0.0};
   // Per-resolution calibrations keyed by "<width>x<height>" (e.g. "1280x720").
   std::map<std::string, CalibrationRecord> calibrations;

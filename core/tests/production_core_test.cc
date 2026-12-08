@@ -2112,6 +2112,153 @@ TEST(PersistenceTest, LoadFromFileWithWarningsPreservesValidConfigOnBadExtrinsic
   std::filesystem::remove_all(tmp_dir);
 }
 
+TEST(PersistenceTest, InvalidExtrinsicsPersistsAcrossSaveAndReload) {
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / "vision_invalid_ext_persist_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+  const auto cfg_path = tmp_dir / "config.json";
+
+  // 1. Write config with invalid translation = 99 m.
+  {
+    std::ofstream out(cfg_path);
+    out << R"({
+      "schema_version": 1,
+      "cameras": {
+        "cam-bad-mount": {
+          "stable_key": "cam-bad-mount",
+          "name": "bad-mount",
+          "extrinsics": { "x_m": 99.0, "y_m": 0.15, "z_m": 0.5 },
+          "calibrations": {
+            "1280x720": {
+              "width": 1280, "height": 720,
+              "fx": 820.0, "fy": 820.0, "cx": 640.0, "cy": 360.0
+            }
+          }
+        }
+      }
+    })";
+  }
+
+  VisionConfig initial_loaded;
+  std::vector<std::string> warnings;
+  std::string err;
+  ASSERT_TRUE(
+      LoadFromFileWithWarnings(cfg_path, &initial_loaded, &warnings, &err))
+      << err;
+  EXPECT_FALSE(warnings.empty());
+  ASSERT_EQ(initial_loaded.cameras.count("cam-bad-mount"), 1u);
+  EXPECT_FALSE(initial_loaded.cameras.at("cam-bad-mount").extrinsics_valid);
+  ASSERT_TRUE(initial_loaded.cameras.at("cam-bad-mount")
+                  .raw_invalid_extrinsics.has_value());
+
+  // 2. Save via SaveToFile -> disk JSON must keep extrinsics_valid=false and
+  //    preserve the invalid extrinsics payload rather than writing valid zeros.
+  ASSERT_TRUE(SaveToFile(cfg_path, initial_loaded, &err)) << err;
+  {
+    std::ifstream in(cfg_path);
+    nlohmann::json disk_json;
+    in >> disk_json;
+    const auto& cam_j = disk_json.at("cameras").at("cam-bad-mount");
+    ASSERT_TRUE(cam_j.contains("extrinsics_valid"));
+    EXPECT_FALSE(cam_j.at("extrinsics_valid").get<bool>());
+    EXPECT_DOUBLE_EQ(cam_j.at("extrinsics").at("x_m").get<double>(), 99.0);
+  }
+
+  // 3. Reload via LoadFromFileWithWarnings -> extrinsics_valid must stay false
+  //    and VisionPipeline::ProcessFrame must still produce pose.valid == false.
+  VisionConfig reloaded;
+  std::vector<std::string> reload_warnings;
+  ASSERT_TRUE(
+      LoadFromFileWithWarnings(cfg_path, &reloaded, &reload_warnings, &err))
+      << err;
+  EXPECT_FALSE(reload_warnings.empty());
+  ASSERT_EQ(reloaded.cameras.count("cam-bad-mount"), 1u);
+  const auto& reloaded_cam = reloaded.cameras.at("cam-bad-mount");
+  EXPECT_FALSE(reloaded_cam.extrinsics_valid);
+  ASSERT_TRUE(reloaded_cam.raw_invalid_extrinsics.has_value());
+  EXPECT_DOUBLE_EQ((*reloaded_cam.raw_invalid_extrinsics).at("x_m").get<double>(),
+                   99.0);
+
+  const auto layout = MakeDefaultDemoFieldLayout(0.1651);
+  const auto cam_model = gpu_apriltags::CameraModel::make_pinhole(
+      820.0, 820.0, 640.0, 360.0, 1280, 720);
+  const auto valid_ext =
+      CameraExtrinsics::FromXyzYprDeg(0.25, 0.0, 0.50, 0.0, -5.0, 0.0);
+  const auto T_true = MakeFieldRobotPose(4.5, 4.0, 0.0, 0.0);
+  std::vector<uint8_t> tag_gray;
+  ASSERT_GE(
+      RenderFieldTagsGray8(layout, cam_model, valid_ext, T_true, tag_gray).size(),
+      1u);
+  FrameMetadata tag_meta;
+  tag_meta.width = 1280;
+  tag_meta.height = 720;
+  tag_meta.stride = 1280;
+  tag_meta.capture_time_ns = steady_now_ns();
+  const Frame tag_frame =
+      Frame::Borrowed(tag_meta, tag_gray.data(), tag_gray.size());
+
+  PipelineConfig pcfg;
+  pcfg.detector.backend = "cpu";
+  pcfg.detector.min_decision_margin = 15.0;
+  pcfg.camera_model = cam_model;
+  pcfg.extrinsics = reloaded_cam.extrinsics;
+  pcfg.extrinsics_valid = reloaded_cam.extrinsics_valid;
+  pcfg.layout = layout;
+  VisionPipeline pipe(pcfg);
+  const auto res = pipe.ProcessFrame(tag_frame);
+  EXPECT_TRUE(res.success);
+  EXPECT_FALSE(res.pose.valid);
+  EXPECT_EQ(res.pose_trust, "invalid");
+  EXPECT_EQ(res.error_message, "invalid_extrinsics");
+
+  // 4. Explicitly marked extrinsics_valid = false without raw_invalid_extrinsics
+  //    also survives SaveToFile + LoadFromFileWithWarnings and Export/Import.
+  VisionConfig explicit_invalid;
+  CameraConfigEntry flagged;
+  flagged.stable_key = "cam-flagged";
+  flagged.name = "flagged";
+  flagged.extrinsics = CameraExtrinsics{};
+  flagged.extrinsics_valid = false;
+  explicit_invalid.cameras["cam-flagged"] = flagged;
+  const auto flagged_path = tmp_dir / "flagged.json";
+  ASSERT_TRUE(SaveToFile(flagged_path, explicit_invalid, &err)) << err;
+
+  VisionConfig flagged_reloaded;
+  std::vector<std::string> flagged_warnings;
+  ASSERT_TRUE(LoadFromFileWithWarnings(flagged_path, &flagged_reloaded,
+                                       &flagged_warnings, &err))
+      << err;
+  EXPECT_FALSE(flagged_warnings.empty());
+  EXPECT_FALSE(flagged_reloaded.cameras.at("cam-flagged").extrinsics_valid);
+
+  // Strict ImportJson/CameraConfigEntryFromJson preserves explicit
+  // extrinsics_valid = false, while still rejecting invalid extrinsics when
+  // extrinsics_valid is not false.
+  VisionConfig strict_roundtrip;
+  ASSERT_TRUE(ImportJson(ExportJson(initial_loaded), &strict_roundtrip, &err))
+      << err;
+  EXPECT_FALSE(strict_roundtrip.cameras.at("cam-bad-mount").extrinsics_valid);
+
+  CameraConfigEntry strict_rejected;
+  EXPECT_FALSE(CameraConfigEntryFromJson(
+      nlohmann::json::parse(
+          R"({"name":"cam","extrinsics":{"x_m":99.0,"y_m":0.0,"z_m":0.5}})"),
+      &strict_rejected, &err));
+
+  // Clearing extrinsics_valid = true serializes the valid extrinsics even if a
+  // stale raw_invalid_extrinsics value was left on the struct.
+  CameraConfigEntry repaired = reloaded_cam;
+  repaired.extrinsics = valid_ext;
+  repaired.extrinsics_valid = true;
+  const auto repaired_json = repaired.ToJson();
+  EXPECT_TRUE(repaired_json.at("extrinsics_valid").get<bool>());
+  EXPECT_NEAR(repaired_json.at("extrinsics").at("x_m").get<double>(), 0.25,
+              1e-9);
+
+  std::filesystem::remove_all(tmp_dir);
+}
+
 TEST(FrameHelperTest, ComputeEffectiveCaptureNsUsesFrameOrModelReadout) {
   FrameMetadata meta;
   meta.capture_time_ns = 100'000'000LL;

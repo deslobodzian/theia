@@ -596,7 +596,10 @@ nlohmann::json CameraConfigEntry::ToJson() const {
       {"controls", CameraControlsToJson(controls)},
       {"detector", detector.ToJson()},
       {"stream", stream.ToJson()},
-      {"extrinsics", CameraExtrinsicsToJson(extrinsics)},
+      {"extrinsics", (!extrinsics_valid && raw_invalid_extrinsics.has_value())
+                         ? *raw_invalid_extrinsics
+                         : CameraExtrinsicsToJson(extrinsics)},
+      {"extrinsics_valid", extrinsics_valid},
       {"latency_offset_ms", latency_offset_ms},
       {"calibrations", std::move(cals)},
   };
@@ -665,9 +668,21 @@ bool CameraConfigEntryFromJson(const nlohmann::json& j, CameraConfigEntry* out,
       return false;
     }
   }
+  if (j.contains("extrinsics_valid")) {
+    if (!j["extrinsics_valid"].is_boolean()) {
+      if (error) *error = "camera.extrinsics_valid must be boolean";
+      return false;
+    }
+    e.extrinsics_valid = j["extrinsics_valid"].get<bool>();
+  }
   if (j.contains("extrinsics")) {
     if (!CameraExtrinsicsFromJson(j["extrinsics"], &e.extrinsics, error)) {
-      return false;
+      if (!e.extrinsics_valid) {
+        e.raw_invalid_extrinsics = j["extrinsics"];
+        if (error) error->clear();
+      } else {
+        return false;
+      }
     }
   }
   if (j.contains("latency_offset_ms")) {
@@ -1340,10 +1355,23 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
             }
           }
         }
+        bool extrinsics_valid_warned = false;
+        if (jc.contains("extrinsics_valid")) {
+          if (jc["extrinsics_valid"].is_boolean()) {
+            entry.extrinsics_valid = jc["extrinsics_valid"].get<bool>();
+          } else {
+            entry.extrinsics_valid = false;
+            extrinsics_valid_warned = true;
+            warn("cameras[" + key +
+                 "].extrinsics_valid must be boolean; marked invalid");
+          }
+        }
+        bool extrinsics_failed = false;
         if (jc.contains("extrinsics")) {
           const auto& je = jc["extrinsics"];
           if (!je.is_object()) {
             entry.extrinsics_valid = false;
+            extrinsics_failed = true;
             warn("cameras[" + key +
                  "].extrinsics must be object; marked invalid");
           } else {
@@ -1353,6 +1381,7 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
               double v = 0.0;
               if (!IsFiniteNumber(je[field], &v) || v < min_v || v > max_v) {
                 entry.extrinsics_valid = false;
+                extrinsics_failed = true;
                 warn("cameras[" + key + "].extrinsics." + field +
                      " invalid or out of range [-20, 20]; marked invalid");
               } else {
@@ -1367,6 +1396,7 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
                 double v = 0.0;
                 if (!IsFiniteNumber(je[rad_k], &v)) {
                   entry.extrinsics_valid = false;
+                  extrinsics_failed = true;
                   warn("cameras[" + key + "].extrinsics." + rad_k +
                        " non-finite; marked invalid");
                 } else {
@@ -1377,6 +1407,7 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
                 double v = 0.0;
                 if (!IsFiniteNumber(je[deg_k], &v)) {
                   entry.extrinsics_valid = false;
+                  extrinsics_failed = true;
                   warn("cameras[" + key + "].extrinsics." + deg_k +
                        " non-finite; marked invalid");
                 } else if (!has_rad) {
@@ -1392,6 +1423,14 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
                            entry.extrinsics.pitch_rad);
             read_ext_angle("yaw_rad", "yaw_deg", entry.extrinsics.yaw_rad);
           }
+          if (extrinsics_failed) {
+            entry.raw_invalid_extrinsics = je;
+          }
+        }
+        if (!entry.extrinsics_valid && !extrinsics_failed &&
+            !extrinsics_valid_warned) {
+          warn("cameras[" + key +
+               "].extrinsics_valid is false; marked invalid");
         }
         if (jc.contains("latency_offset_ms")) {
           double lat = 0.0;
