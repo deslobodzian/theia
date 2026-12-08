@@ -1591,17 +1591,31 @@ TEST(VisionServerTest, PartialConfigWarningsFailedExplicitLayoutAndCliNt4Overrid
     ASSERT_EQ(ext_resp.status, 200);
     auto ext_st = nlohmann::json::parse(ext_resp.body);
     EXPECT_TRUE(ext_st["cameras"][0]["extrinsics_valid"].get<bool>());
+    // Wait on processed frames rather than a fixed 2 s wall-clock loop so
+    // sanitizer CPU slowdowns on CI runners do not flake: require valid fusion
+    // recovery within 10 processed frames after the mount POST.
+    const uint64_t frames_at_repair =
+        ext_st["cameras"][0]["frames_processed"].get<uint64_t>();
+    const auto recovery_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(15);
     bool recovered = false;
-    for (int i = 0; i < 80; ++i) {
+    uint64_t last_frames = frames_at_repair;
+    while (std::chrono::steady_clock::now() < recovery_deadline) {
       auto r_st = nlohmann::json::parse(
           DoHttp(srv.bound_port(), "GET", "/api/state").body);
+      last_frames = r_st["cameras"][0]["frames_processed"].get<uint64_t>();
       if (r_st["fusion"]["valid"].get<bool>()) {
         recovered = true;
         break;
       }
+      if (last_frames >= frames_at_repair + 10u) {
+        break;
+      }
       std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
-    EXPECT_TRUE(recovered);
+    EXPECT_TRUE(recovered)
+        << "did not recover valid fusion within 10 processed frames (at_repair="
+        << frames_at_repair << ", last=" << last_frames << ")";
 
     // CLI NT4 overrides beat persisted NT4 settings
     EXPECT_FALSE(st["nt4"]["enabled"].get<bool>());
