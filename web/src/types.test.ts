@@ -10,7 +10,11 @@ import {
   VIS2_FLAG_THUMB,
   VIS2_HEADER_BYTES,
   VIS2_MAGIC,
+  type AppSnapshot,
+  type CalibrationSampleEntry,
+  type CameraCalibrationEntry,
   type CameraState,
+  type FieldSpec,
 } from './types';
 
 function encodeVis2Packet(
@@ -288,6 +292,72 @@ describe('normalizeCameraState', () => {
     });
     expect(normalized.latest_result?.high_ambiguity_warning).toBe(true);
     expect(normalized.latest_result?.pose_trust).toBe('single_tag_low_trust');
+  });
+
+  it('preserves calibration held-out CV, Schur uncertainty, and per-snapshot sample metrics', () => {
+    const sample: CalibrationSampleEntry = {
+      id: 3,
+      cell_row: 1,
+      cell_col: 2,
+      scale_bucket: 'mid',
+      skewed: true,
+      reproj_error_px: 0.28,
+    };
+    const record: CameraCalibrationEntry = {
+      width: 1280,
+      height: 720,
+      distortion_model: 'brown_conrady',
+      fx: 825.0,
+      fy: 824.5,
+      cx: 640.0,
+      cy: 360.0,
+      reproj_error_px: 0.22,
+      held_out_reproj_error_px: 0.27,
+      max_corner_uncertainty_px: 0.45,
+      fx_uncertainty_px: 1.75,
+      fy_uncertainty_px: 1.72,
+      cx_uncertainty_px: 0.89,
+      cy_uncertainty_px: 0.84,
+      quality_label: 'Good',
+      timestamp_iso: '2026-04-01T00:00:00Z',
+    };
+    const normalized = normalizeCameraState({
+      ...baseCam,
+      calibrations: {'1280x720': record},
+      calibration_session: {
+        ...baseCam.calibration_session,
+        held_out_reproj_error_px: -1,
+        max_corner_uncertainty_px: 0.45,
+        fx_uncertainty_px: 1.75,
+        fy_uncertainty_px: 1.72,
+        cx_uncertainty_px: 0.89,
+        cy_uncertainty_px: 0.84,
+        samples: [sample],
+      },
+    });
+
+    expect(normalized.calibrations['1280x720'].held_out_reproj_error_px).toBe(0.27);
+    expect(normalized.calibrations['1280x720'].max_corner_uncertainty_px).toBe(0.45);
+    expect(normalized.calibrations['1280x720'].fx_uncertainty_px).toBe(1.75);
+    expect(normalized.calibrations['1280x720'].cy_uncertainty_px).toBe(0.84);
+    expect(normalized.calibration_session.held_out_reproj_error_px).toBe(-1);
+    expect(normalized.calibration_session.samples).toEqual([sample]);
+  });
+
+  it('supports layout_sha256, layout_hash, and layout_version on FieldSpec / AppSnapshot.field', () => {
+    const field: FieldSpec = {
+      name: '2026 FRC Rebuilt Welded',
+      length_m: 16.541,
+      width_m: 8.069,
+      layout_sha256: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+      layout_hash: '0123456789abcdef',
+      layout_version: '2026.1',
+      tags: [],
+    };
+    const partialSnap: Pick<AppSnapshot, 'field'> = {field};
+    expect(partialSnap.field.layout_hash).toHaveLength(16);
+    expect(partialSnap.field.layout_sha256).toHaveLength(64);
+    expect(partialSnap.field.layout_version).toBe('2026.1');
   });
 });
 

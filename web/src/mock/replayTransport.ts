@@ -7,7 +7,10 @@ import {
   VIS2_FLAG_THUMB,
   type AppSnapshot,
   type CalibrationBoardSpec,
+  type CalibrationImportFormat,
+  type CalibrationIoFormat,
   type CalibrationQuality,
+  type CalibrationSampleEntry,
   type CalibrationSessionState,
   type CalibrationStartRequest,
   type CameraCalibrationEntry,
@@ -16,6 +19,7 @@ import {
   type CameraMode,
   type CameraState,
   type CopyFromCameraRequest,
+  type DeleteCalibrationSampleResponse,
   type DetectorSettings,
   type DistortionModel,
   type FaultScenarioId,
@@ -25,6 +29,7 @@ import {
   type FrameResult,
   type FusionConfigPatch,
   type FusionState,
+  type ImportCalibrationResponse,
   type Nt4ConfigPatch,
   type PerCameraPose,
   type Pose2d,
@@ -44,12 +49,38 @@ function quatYaw(w: number, z: number): number {
   return Math.atan2(2 * w * z, 1 - 2 * z * z);
 }
 
-/** Exact 2026 FRC Rebuilt Welded field tags (matches core/data/2026-rebuilt-welded.json). */
-export const FIELD_2026_REBUILT: FieldSpec = {
-  name: '2026 FRC Rebuilt Welded',
-  length_m: 16.541,
-  width_m: 8.069,
-  tags: [
+function computeReplayLayoutHashes(
+  lengthM: number,
+  widthM: number,
+  tags: readonly FieldTagSpec[],
+): {layout_sha256: string; layout_hash: string} {
+  const canonical = JSON.stringify({
+    length_m: Number(lengthM.toFixed(6)),
+    width_m: Number(widthM.toFixed(6)),
+    tags: [...tags]
+      .sort((a, b) => a.id - b.id)
+      .map((t) => ({
+        id: t.id,
+        x_m: Number(t.x_m.toFixed(6)),
+        y_m: Number(t.y_m.toFixed(6)),
+        z_m: Number(t.z_m.toFixed(6)),
+        yaw_rad: Number(t.yaw_rad.toFixed(6)),
+        size_m: Number(t.size_m.toFixed(6)),
+      })),
+  });
+  let hex = '';
+  for (let pass = 0; pass < 8; pass++) {
+    let h = (0x811c9dc5 ^ (pass * 0x9e3779b1)) >>> 0;
+    for (let i = 0; i < canonical.length; i++) {
+      h ^= canonical.charCodeAt(i);
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    hex += h.toString(16).padStart(8, '0');
+  }
+  return {layout_sha256: hex, layout_hash: hex.slice(0, 16)};
+}
+
+const REBUILT_TAGS: FieldTagSpec[] = [
     {id: 1, x_m: 11.878, y_m: 7.425, z_m: 0.889, yaw_rad: Math.PI, size_m: 0.1651},
     {id: 2, x_m: 11.915, y_m: 4.638, z_m: 1.124, yaw_rad: Math.PI / 2, size_m: 0.1651},
     {id: 3, x_m: 11.312, y_m: 4.39, z_m: 1.124, yaw_rad: Math.PI, size_m: 0.1651},
@@ -82,19 +113,32 @@ export const FIELD_2026_REBUILT: FieldSpec = {
     {id: 30, x_m: 0.008, y_m: 1.098, z_m: 0.552, yaw_rad: 0, size_m: 0.1651},
     {id: 31, x_m: 0.008, y_m: 3.746, z_m: 0.552, yaw_rad: 0, size_m: 0.1651},
     {id: 32, x_m: 0.008, y_m: 4.178, z_m: 0.552, yaw_rad: 0, size_m: 0.1651},
-  ],
+];
+
+/** Exact 2026 FRC Rebuilt Welded field tags (matches core/data/2026-rebuilt-welded.json). */
+export const FIELD_2026_REBUILT: FieldSpec = {
+  name: '2026 FRC Rebuilt Welded',
+  length_m: 16.541,
+  width_m: 8.069,
+  layout_version: '1',
+  ...computeReplayLayoutHashes(16.541, 8.069, REBUILT_TAGS),
+  tags: REBUILT_TAGS,
 };
+
+const DEMO_TAGS: FieldTagSpec[] = [
+    {id: 1, x_m: 4.2, y_m: 2.1, z_m: 0.9, yaw_rad: Math.PI, size_m: 0.1651},
+    {id: 2, x_m: 4.2, y_m: 2.7, z_m: 0.9, yaw_rad: Math.PI, size_m: 0.1651},
+    {id: 3, x_m: 4.2, y_m: 3.3, z_m: 0.9, yaw_rad: Math.PI, size_m: 0.1651},
+    {id: 4, x_m: 4.2, y_m: 3.9, z_m: 0.9, yaw_rad: Math.PI, size_m: 0.1651},
+];
 
 export const FIELD_DEMO_ARENA: FieldSpec = {
   name: 'Demo Arena (4-Tag Practice Wall)',
   length_m: 10.0,
   width_m: 6.0,
-  tags: [
-    {id: 1, x_m: 4.2, y_m: 2.1, z_m: 0.9, yaw_rad: Math.PI, size_m: 0.1651},
-    {id: 2, x_m: 4.2, y_m: 2.7, z_m: 0.9, yaw_rad: Math.PI, size_m: 0.1651},
-    {id: 3, x_m: 4.2, y_m: 3.3, z_m: 0.9, yaw_rad: Math.PI, size_m: 0.1651},
-    {id: 4, x_m: 4.2, y_m: 3.9, z_m: 0.9, yaw_rad: Math.PI, size_m: 0.1651},
-  ],
+  layout_version: '1',
+  ...computeReplayLayoutHashes(10.0, 6.0, DEMO_TAGS),
+  tags: DEMO_TAGS,
 };
 
 function makeExtrinsics(
@@ -165,8 +209,15 @@ function idleCalibrationSession(): CalibrationSessionState {
     ready_to_solve: false,
     guidance: 'Start calibration to capture AprilGrid (tag36h11) views across all 9 zones.',
     last_reproj_error_px: null,
+    held_out_reproj_error_px: -1,
+    max_corner_uncertainty_px: 0,
+    fx_uncertainty_px: 0,
+    fy_uncertainty_px: 0,
+    cx_uncertainty_px: 0,
+    cy_uncertainty_px: 0,
     last_quality_label: null,
     error: null,
+    samples: [],
     board_spec: {...DEFAULT_APRILGRID_SPEC},
     distortion_model: 'brown_conrady',
     live_board_detected: false,
@@ -301,7 +352,21 @@ function parseUploadedLayout(raw: unknown, fallbackName?: string): FieldSpec {
   if (tags.length === 0) {
     throw new Error('Field layout JSON contains no valid AprilTag poses.');
   }
-  return {name, length_m, width_m, tags};
+  const layoutVersion =
+    typeof obj.layout_version === 'string' || typeof obj.layout_version === 'number'
+      ? String(obj.layout_version)
+      : typeof obj.version === 'string' || typeof obj.version === 'number'
+        ? String(obj.version)
+        : '1';
+  const hashes = computeReplayLayoutHashes(length_m, width_m, tags);
+  return {
+    name,
+    length_m,
+    width_m,
+    layout_version: layoutVersion,
+    ...hashes,
+    tags,
+  };
 }
 
 /**
@@ -394,6 +459,12 @@ export class ReplayVisionTransport implements VisionTransport {
           cx: 640.0,
           cy: 360.0,
           reproj_error_px: reprojErr,
+          held_out_reproj_error_px: reprojErr + 0.04,
+          max_corner_uncertainty_px: 0.48,
+          fx_uncertainty_px: 1.85,
+          fy_uncertainty_px: 1.82,
+          cx_uncertainty_px: 0.94,
+          cy_uncertainty_px: 0.88,
           quality_label: 'Good',
           timestamp_iso: '2026-03-14T14:22:00Z',
         },
@@ -408,6 +479,12 @@ export class ReplayVisionTransport implements VisionTransport {
           cx: 320.0,
           cy: 240.0,
           reproj_error_px: 0.44,
+          held_out_reproj_error_px: 0.51,
+          max_corner_uncertainty_px: 0.92,
+          fx_uncertainty_px: 2.6,
+          fy_uncertainty_px: 2.55,
+          cx_uncertainty_px: 1.4,
+          cy_uncertainty_px: 1.32,
           quality_label: 'Fair',
           timestamp_iso: '2026-03-10T18:05:00Z',
         };
@@ -1314,6 +1391,10 @@ export class ReplayVisionTransport implements VisionTransport {
           ...c.state.calibration_session,
           coverage_grid: [...c.state.calibration_session.coverage_grid],
           scale_buckets: {...c.state.calibration_session.scale_buckets},
+          samples: c.state.calibration_session.samples?.map((s) => ({...s})),
+          per_view_errors_px: c.state.calibration_session.per_view_errors_px
+            ? [...c.state.calibration_session.per_view_errors_px]
+            : undefined,
           board_spec: c.state.calibration_session.board_spec
             ? {...c.state.calibration_session.board_spec}
             : undefined,
@@ -1551,10 +1632,30 @@ export class ReplayVisionTransport implements VisionTransport {
     }
     sess.coverage_grid[targetCell] += 1;
     sess.samples_captured += 1;
-    if (sess.samples_captured % 3 === 1) sess.scale_buckets.near += 1;
-    else if (sess.samples_captured % 3 === 2) sess.scale_buckets.mid += 1;
+    const scaleBucket =
+      sess.samples_captured % 3 === 1
+        ? 'near'
+        : sess.samples_captured % 3 === 2
+          ? 'mid'
+          : 'far';
+    if (scaleBucket === 'near') sess.scale_buckets.near += 1;
+    else if (scaleBucket === 'mid') sess.scale_buckets.mid += 1;
     else sess.scale_buckets.far += 1;
-    sess.skew_diversity_ok = sess.samples_captured >= 9;
+    const isSkewed = sess.samples_captured % 2 === 0;
+    const nextSamples: CalibrationSampleEntry[] = [...(sess.samples ?? [])];
+    const nextId =
+      nextSamples.reduce((m, s) => Math.max(m, s.id), 0) + 1;
+    nextSamples.push({
+      id: nextId,
+      cell_row: Math.floor(targetCell / 3),
+      cell_col: targetCell % 3,
+      scale_bucket: scaleBucket,
+      skewed: isSkewed,
+      reproj_error_px: -1,
+    });
+    sess.samples = nextSamples;
+    sess.skew_diversity_ok =
+      nextSamples.filter((s) => s.skewed).length >= 4 && sess.samples_captured >= 9;
     const allCellsCovered = sess.coverage_grid.every((c) => c >= 1);
     sess.ready_to_solve =
       allCellsCovered &&
@@ -1582,6 +1683,12 @@ export class ReplayVisionTransport implements VisionTransport {
     const h = cam.state.negotiated_mode.height;
     const resKey = `${w}x${h}`;
     const reproj = sess.ready_to_solve ? 0.24 : 0.62;
+    const heldOut = sess.ready_to_solve ? 0.29 : 0.74;
+    const maxCornerUnc = sess.ready_to_solve ? 0.45 : 1.35;
+    const fxUnc = sess.ready_to_solve ? 1.6 : 4.4;
+    const fyUnc = sess.ready_to_solve ? 1.58 : 4.35;
+    const cxUnc = sess.ready_to_solve ? 0.88 : 2.1;
+    const cyUnc = sess.ready_to_solve ? 0.84 : 1.95;
     const quality: CalibrationQuality =
       reproj < 0.35 ? 'Good' : reproj < 0.8 ? 'Fair' : 'Poor';
     cam.state.calibrations[resKey] = {
@@ -1593,6 +1700,12 @@ export class ReplayVisionTransport implements VisionTransport {
       cx: w * 0.5,
       cy: h * 0.5,
       reproj_error_px: reproj,
+      held_out_reproj_error_px: heldOut,
+      max_corner_uncertainty_px: maxCornerUnc,
+      fx_uncertainty_px: fxUnc,
+      fy_uncertainty_px: fyUnc,
+      cx_uncertainty_px: cxUnc,
+      cy_uncertainty_px: cyUnc,
       quality_label: quality,
       timestamp_iso: new Date().toISOString(),
     };
@@ -1602,9 +1715,23 @@ export class ReplayVisionTransport implements VisionTransport {
       cam.state.status = 'ok';
       cam.state.fault_message = '';
     }
+    if (sess.samples) {
+      sess.samples = sess.samples.map((s, idx) => ({
+        ...s,
+        reproj_error_px: Number((reproj * (0.82 + (idx % 4) * 0.12)).toFixed(3)),
+      }));
+      sess.per_view_errors_px = sess.samples.map((s) => s.reproj_error_px);
+    }
     sess.active = false;
     sess.last_reproj_error_px = reproj;
+    sess.held_out_reproj_error_px = heldOut;
+    sess.max_corner_uncertainty_px = maxCornerUnc;
+    sess.fx_uncertainty_px = fxUnc;
+    sess.fy_uncertainty_px = fyUnc;
+    sess.cx_uncertainty_px = cxUnc;
+    sess.cy_uncertainty_px = cyUnc;
     sess.last_quality_label = quality;
+    sess.applied_to_config = true;
     sess.guidance = `Calibration saved for ${resKey}: ${reproj.toFixed(2)} px RMS (${quality}).`;
     this.unsavedChanges = true;
     this.stepSimulation(performance.now(), true);
@@ -1615,6 +1742,211 @@ export class ReplayVisionTransport implements VisionTransport {
     const cam = this.findCam(stableKey);
     cam.state.calibration_session = idleCalibrationSession();
     return this.emitSnapshot();
+  }
+
+  async deleteCalibrationSample(
+    cameraKey: string,
+    sampleId: number,
+  ): Promise<DeleteCalibrationSampleResponse> {
+    this.assertUnlocked();
+    const cam = this.findCam(cameraKey);
+    const sess = cam.state.calibration_session;
+    const samples = sess.samples ?? [];
+    const idx = samples.findIndex((s) => s.id === sampleId);
+    if (idx < 0) {
+      throw new TransportError(404, `Calibration sample #${sampleId} not found.`, false);
+    }
+    const nextSamples = samples.filter((s) => s.id !== sampleId);
+    const grid = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+    const buckets = {near: 0, mid: 0, far: 0};
+    let skewedCount = 0;
+    for (const s of nextSamples) {
+      const cell = Math.max(0, Math.min(8, s.cell_row * 3 + s.cell_col));
+      grid[cell] += 1;
+      if (s.scale_bucket === 'near') buckets.near += 1;
+      else if (s.scale_bucket === 'mid') buckets.mid += 1;
+      else buckets.far += 1;
+      if (s.skewed) skewedCount += 1;
+    }
+    sess.samples = nextSamples;
+    sess.samples_captured = nextSamples.length;
+    sess.coverage_grid = grid;
+    sess.scale_buckets = buckets;
+    sess.skew_diversity_ok = skewedCount >= 4 && nextSamples.length >= 9;
+    sess.ready_to_solve =
+      grid.every((c) => c >= 1) &&
+      nextSamples.length >= sess.min_samples &&
+      buckets.near >= 2 &&
+      buckets.far >= 2 &&
+      sess.skew_diversity_ok;
+    sess.guidance = computeCalibrationGuidance(sess);
+    this.emitSnapshot();
+    return {
+      ok: true,
+      calibration: {
+        ...sess,
+        coverage_grid: [...sess.coverage_grid],
+        scale_buckets: {...sess.scale_buckets},
+        samples: nextSamples.map((s) => ({...s})),
+      },
+    };
+  }
+
+  async exportCalibrationJson(
+    cameraKey: string,
+    format: CalibrationIoFormat,
+    width?: number,
+    height?: number,
+  ): Promise<Record<string, unknown>> {
+    const cam = this.findCam(cameraKey);
+    const key =
+      width !== undefined && height !== undefined
+        ? `${Math.round(width)}x${Math.round(height)}`
+        : cam.state.active_calibration_key || Object.keys(cam.state.calibrations)[0] || '';
+    const rec = cam.state.calibrations[key];
+    if (!rec) {
+      throw new TransportError(
+        404,
+        `No calibration stored for ${cam.state.name} (${key || 'any resolution'}).`,
+        false,
+      );
+    }
+    const dist = [0, 0, 0, 0, 0];
+    const mat = [rec.fx, 0, rec.cx, 0, rec.fy, rec.cy, 0, 0, 1];
+    if (format === 'photonvision') {
+      return {
+        resolution: {width: rec.width, height: rec.height},
+        cameraIntrinsics: {rows: 3, cols: 3, type: 6, data: mat},
+        distCoeffs: {rows: 1, cols: dist.length, type: 6, data: dist},
+        calRMSE: rec.reproj_error_px,
+        lensModel:
+          rec.distortion_model === 'kannala_brandt'
+            ? 'LENSMODEL_OPENCV_FISHEYE'
+            : 'LENSMODEL_OPENCV',
+      };
+    }
+    return {
+      image_width: rec.width,
+      image_height: rec.height,
+      camera_matrix: {rows: 3, cols: 3, data: mat},
+      dist_coeffs: {rows: 1, cols: dist.length, data: dist},
+      distortion_model: rec.distortion_model,
+    };
+  }
+
+  async importCalibrationJson(
+    cameraKey: string,
+    format: CalibrationImportFormat,
+    data: unknown,
+  ): Promise<ImportCalibrationResponse> {
+    this.assertUnlocked();
+    const cam = this.findCam(cameraKey);
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      throw new TransportError(400, 'Calibration JSON must be an object.', false);
+    }
+    const j = data as Record<string, unknown>;
+    const detectedFormat: CalibrationIoFormat =
+      format === 'auto'
+        ? 'resolution' in j || 'cameraIntrinsics' in j
+          ? 'photonvision'
+          : 'opencv'
+        : format;
+
+    let width = 0;
+    let height = 0;
+    let matData: number[] = [];
+    let distortionModel = 'brown_conrady';
+    let reproj = 0;
+
+    if (detectedFormat === 'photonvision') {
+      const res = j.resolution as Record<string, unknown> | undefined;
+      const intrinsics = j.cameraIntrinsics as Record<string, unknown> | undefined;
+      if (!res || !intrinsics || !Array.isArray(intrinsics.data)) {
+        throw new TransportError(
+          400,
+          'PhotonVision calibration missing resolution or cameraIntrinsics.',
+          false,
+        );
+      }
+      width = Number(res.width);
+      height = Number(res.height);
+      matData = intrinsics.data.map(Number);
+      reproj = Number(j.calRMSE ?? 0);
+      const lm = String(j.lensModel ?? '').toLowerCase();
+      if (lm.includes('fisheye') || lm.includes('kannala')) {
+        distortionModel = 'kannala_brandt';
+      } else if (lm === 'pinhole' || lm === 'none') {
+        distortionModel = 'pinhole';
+      }
+    } else {
+      const mat = j.camera_matrix as Record<string, unknown> | undefined;
+      if (!mat || !Array.isArray(mat.data)) {
+        throw new TransportError(
+          400,
+          'OpenCV calibration missing camera_matrix.data.',
+          false,
+        );
+      }
+      width = Number(j.image_width);
+      height = Number(j.image_height);
+      matData = mat.data.map(Number);
+      reproj = Number(j.reproj_error_px ?? 0);
+      if (typeof j.distortion_model === 'string') {
+        distortionModel = j.distortion_model;
+      }
+    }
+
+    if (
+      !Number.isInteger(width) ||
+      !Number.isInteger(height) ||
+      width <= 0 ||
+      height <= 0 ||
+      matData.length !== 9 ||
+      matData.some((n) => !Number.isFinite(n))
+    ) {
+      throw new TransportError(
+        400,
+        'Calibration JSON has invalid dimensions or 3x3 intrinsics matrix.',
+        false,
+      );
+    }
+
+    const safeReproj = Number.isFinite(reproj) && reproj >= 0 ? reproj : 0;
+    const quality: CalibrationQuality =
+      safeReproj < 0.35 ? 'Good' : safeReproj < 0.8 ? 'Fair' : 'Poor';
+    const resKey = `${width}x${height}`;
+    const record: CameraCalibrationEntry = {
+      width,
+      height,
+      distortion_model: distortionModel,
+      fx: matData[0],
+      fy: matData[4],
+      cx: matData[2],
+      cy: matData[5],
+      reproj_error_px: safeReproj,
+      held_out_reproj_error_px: -1,
+      max_corner_uncertainty_px: 0,
+      fx_uncertainty_px: 0,
+      fy_uncertainty_px: 0,
+      cx_uncertainty_px: 0,
+      cy_uncertainty_px: 0,
+      quality_label: quality,
+      timestamp_iso: new Date().toISOString(),
+    };
+    cam.state.calibrations[resKey] = record;
+    const activeKey = `${cam.state.negotiated_mode.width}x${cam.state.negotiated_mode.height}`;
+    if (resKey === activeKey) {
+      cam.state.calibrated_for_resolution = true;
+      cam.state.active_calibration_key = resKey;
+      if (cam.state.os_fault === 'none' && cam.state.enabled) {
+        cam.state.status = 'ok';
+        cam.state.fault_message = '';
+      }
+    }
+    this.unsavedChanges = true;
+    this.stepSimulation(performance.now(), true);
+    this.emitSnapshot();
+    return {ok: true, resolution: resKey, calibration_record: record};
   }
 
   async saveConfig(): Promise<AppSnapshot> {

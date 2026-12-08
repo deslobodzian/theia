@@ -9,6 +9,8 @@ import {
   normalizeCameraState,
   normalizeCameraStatus,
   type AppSnapshot,
+  type CalibrationImportFormat,
+  type CalibrationIoFormat,
   type CalibrationStartRequest,
   type CameraConfigPatch,
   type CameraOsFault,
@@ -16,11 +18,13 @@ import {
   type CameraStatus,
   type ConnectionState,
   type CopyFromCameraRequest,
+  type DeleteCalibrationSampleResponse,
   type FaultScenarioId,
   type FieldLayoutRequest,
   type FrameResult,
   type FusionConfigPatch,
   type FusionState,
+  type ImportCalibrationResponse,
   type Nt4ConfigPatch,
   type Pose2d,
   type RecordedEntry,
@@ -918,6 +922,80 @@ export class VisionStore {
 
   calibrateCancel(stableKey: string): Promise<AppSnapshot | null> {
     return this.runAction((t) => t.calibrateCancel(stableKey));
+  }
+
+  async deleteCalibrationSample(
+    stableKey: string,
+    sampleId: number,
+  ): Promise<DeleteCalibrationSampleResponse | null> {
+    const res = await this.runAction((t) =>
+      t.deleteCalibrationSample(stableKey, sampleId),
+    );
+    if (res?.ok && res.calibration && this.snapshot) {
+      const updatedCameras = this.snapshot.cameras.map((cam) =>
+        cam.stable_key === stableKey
+          ? {...cam, calibration_session: res.calibration}
+          : cam,
+      );
+      this.snapshot = {...this.snapshot, cameras: updatedCameras};
+      this.notifyListenersImmediate();
+    }
+    return res;
+  }
+
+  exportCalibrationJson(
+    stableKey: string,
+    format: CalibrationIoFormat,
+    width?: number,
+    height?: number,
+  ): Promise<Record<string, unknown> | null> {
+    return this.runAction((t) =>
+      t.exportCalibrationJson(stableKey, format, width, height),
+    );
+  }
+
+  async importCalibrationJson(
+    stableKey: string,
+    format: CalibrationImportFormat,
+    data: unknown,
+  ): Promise<ImportCalibrationResponse | null> {
+    const res = await this.runAction((t) =>
+      t.importCalibrationJson(stableKey, format, data),
+    );
+    if (res?.ok && res.calibration_record && this.snapshot) {
+      const updatedCameras = this.snapshot.cameras.map((cam) => {
+        if (cam.stable_key !== stableKey) return cam;
+        const activeResKey =
+          cam.active_calibration_key ||
+          `${cam.negotiated_mode.width || cam.requested_mode.width}x${cam.negotiated_mode.height || cam.requested_mode.height}`;
+        const matchesActive = res.resolution === activeResKey;
+        return {
+          ...cam,
+          calibrations: {
+            ...cam.calibrations,
+            [res.resolution]: res.calibration_record,
+          },
+          ...(matchesActive
+            ? {
+                calibrated_for_resolution: true,
+                active_calibration_key: res.resolution,
+              }
+            : {}),
+        };
+      });
+      this.snapshot = {
+        ...this.snapshot,
+        unsaved_changes: true,
+        cameras: updatedCameras,
+      };
+      this.notifyListenersImmediate();
+      if (this.transport?.mode === 'live') {
+        void this.transport.refreshState().catch(() => {
+          // Next state poll/WS push will synchronize full server snapshot
+        });
+      }
+    }
+    return res;
   }
 
   saveConfig(): Promise<AppSnapshot | null> {

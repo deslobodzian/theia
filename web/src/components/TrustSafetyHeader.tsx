@@ -191,6 +191,12 @@ export function TrustSafetyHeader({
   const health = snapshot?.system_health;
   const nt4 = snapshot?.nt4;
   const clock = snapshot?.clock_sync;
+  const field = snapshot?.field;
+  const fieldShortHash =
+    field?.layout_hash ||
+    (field?.layout_sha256 ? field.layout_sha256.slice(0, 16) : '');
+  const fieldFullSha = field?.layout_sha256 || field?.layout_hash || '';
+  const fieldVersion = field?.layout_version;
   const isLocked = Boolean(snapshot?.match_lock);
   const unsaved = Boolean(snapshot?.unsaved_changes);
   const activeFault = snapshot?.active_fault_scenario ?? 'none';
@@ -452,6 +458,25 @@ export function TrustSafetyHeader({
             }
           />
         </div>
+
+        {/* Field Layout Version & Short Hash */}
+        {field && (
+          <div
+            className="trust-cell"
+            title={
+              fieldFullSha
+                ? `${field.name}${fieldVersion ? ` (v${fieldVersion})` : ''} · SHA-256: ${fieldFullSha}`
+                : field.name
+            }
+          >
+            <IconMap size={14} />
+            <span className="trust-cell-label">Field</span>
+            <span className="trust-cell-mono">
+              {fieldVersion ? `v${fieldVersion}` : '—'}
+              {fieldShortHash ? ` · ${fieldShortHash}` : ''}
+            </span>
+          </div>
+        )}
 
         {/* Persistence Bar */}
         <div className="trust-cell trust-cell-persistence">

@@ -1,13 +1,17 @@
 import {
   decodeVis2Packet,
   type AppSnapshot,
+  type CalibrationImportFormat,
+  type CalibrationIoFormat,
   type CalibrationStartRequest,
   type CameraConfigPatch,
   type ConnectionState,
   type CopyFromCameraRequest,
+  type DeleteCalibrationSampleResponse,
   type FaultScenarioId,
   type FieldLayoutRequest,
   type FusionConfigPatch,
+  type ImportCalibrationResponse,
   type Nt4ConfigPatch,
   type RecordedEntry,
   type SnapshotCaptureResponse,
@@ -62,6 +66,21 @@ export interface VisionTransport {
   calibrateCapture(stableKey: string): Promise<AppSnapshot>;
   calibrateSolve(stableKey: string): Promise<AppSnapshot>;
   calibrateCancel(stableKey: string): Promise<AppSnapshot>;
+  deleteCalibrationSample(
+    cameraKey: string,
+    sampleId: number,
+  ): Promise<DeleteCalibrationSampleResponse>;
+  exportCalibrationJson(
+    cameraKey: string,
+    format: CalibrationIoFormat,
+    width?: number,
+    height?: number,
+  ): Promise<Record<string, unknown>>;
+  importCalibrationJson(
+    cameraKey: string,
+    format: CalibrationImportFormat,
+    data: unknown,
+  ): Promise<ImportCalibrationResponse>;
 
   saveConfig(): Promise<AppSnapshot>;
   exportConfig(): Promise<Record<string, unknown>>;
@@ -560,6 +579,50 @@ export class LiveVisionTransport implements VisionTransport {
     );
     this.callbacks?.onSnapshot(snap);
     return snap;
+  }
+
+  async deleteCalibrationSample(
+    cameraKey: string,
+    sampleId: number,
+  ): Promise<DeleteCalibrationSampleResponse> {
+    return this.requestJson<DeleteCalibrationSampleResponse>(
+      'DELETE',
+      this.camPath(
+        cameraKey,
+        `/calibrate/samples/${encodeURIComponent(String(sampleId))}`,
+      ),
+    );
+  }
+
+  async exportCalibrationJson(
+    cameraKey: string,
+    format: CalibrationIoFormat,
+    width?: number,
+    height?: number,
+  ): Promise<Record<string, unknown>> {
+    const params = new URLSearchParams({format});
+    if (width !== undefined && Number.isFinite(width)) {
+      params.set('width', String(Math.round(width)));
+    }
+    if (height !== undefined && Number.isFinite(height)) {
+      params.set('height', String(Math.round(height)));
+    }
+    return this.requestJson<Record<string, unknown>>(
+      'GET',
+      this.camPath(cameraKey, `/calibrate/export?${params.toString()}`),
+    );
+  }
+
+  async importCalibrationJson(
+    cameraKey: string,
+    format: CalibrationImportFormat,
+    data: unknown,
+  ): Promise<ImportCalibrationResponse> {
+    return this.requestJson<ImportCalibrationResponse>(
+      'POST',
+      this.camPath(cameraKey, '/calibrate/import'),
+      {format, data},
+    );
   }
 
   async saveConfig(): Promise<AppSnapshot> {

@@ -235,6 +235,12 @@ export function FieldFusionView({
   const fusion = snapshot.fusion;
   const clock = snapshot.clock_sync;
   const nt4 = snapshot.nt4;
+  const fieldVersion = snapshot.field.layout_version;
+  const fieldShortHash =
+    snapshot.field.layout_hash ||
+    (snapshot.field.layout_sha256 ? snapshot.field.layout_sha256.slice(0, 16) : '');
+  const fieldFullSha =
+    snapshot.field.layout_sha256 || snapshot.field.layout_hash || '';
   const isDark = detectDocumentDarkTheme();
 
   const allUnknownTags = Array.from(
@@ -305,6 +311,22 @@ export function FieldFusionView({
                   <strong>WPILib Blue Origin:</strong> +X downfield, +Y left, +Z up · Active Field:{' '}
                   <strong>{snapshot.field.name}</strong> ({snapshot.field.length_m.toFixed(2)} m x{' '}
                   {snapshot.field.width_m.toFixed(2)} m, {snapshot.field.tags.length} tags)
+                  {(fieldVersion || fieldShortHash) && (
+                    <>
+                      {' · '}
+                      <span
+                        className="badge badge-neutral mono"
+                        title={
+                          fieldFullSha
+                            ? `Field Layout SHA-256: ${fieldFullSha}`
+                            : undefined
+                        }
+                      >
+                        {fieldVersion ? `v${fieldVersion}` : 'layout'}
+                        {fieldShortHash ? ` · ${fieldShortHash}` : ''}
+                      </span>
+                    </>
+                  )}
                 </p>
               </div>
 
@@ -549,7 +571,36 @@ export function FieldFusionView({
 
           {/* Field Layout Selector */}
           <section className="panel panel-tight">
-            <h3 className="panel-heading">Field Layout</h3>
+            <div className="panel-header">
+              <h3 className="panel-heading">Field Layout</h3>
+              {(fieldVersion || fieldShortHash) && (
+                <span
+                  className="badge badge-neutral mono"
+                  title={
+                    fieldFullSha
+                      ? `Full SHA-256: ${fieldFullSha}`
+                      : undefined
+                  }
+                >
+                  {fieldVersion ? `v${fieldVersion}` : 'layout'}
+                  {fieldShortHash ? ` · ${fieldShortHash}` : ''}
+                </span>
+              )}
+            </div>
+            {(fieldVersion || fieldFullSha) && (
+              <div className="row-between field-hint mono">
+                <span>Version: {fieldVersion ? `v${fieldVersion}` : '—'}</span>
+                <span
+                  title={
+                    fieldFullSha
+                      ? `Full SHA-256: ${fieldFullSha}`
+                      : undefined
+                  }
+                >
+                  Hash: {fieldShortHash || '—'}
+                </span>
+              </div>
+            )}
             <div className="field-group">
               <label htmlFor={layoutSelectId} className="field-label">
                 Active AprilTag Field Map

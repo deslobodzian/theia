@@ -258,6 +258,12 @@ export interface CameraCalibrationEntry {
   cx: number;
   cy: number;
   reproj_error_px: number;
+  held_out_reproj_error_px?: number;
+  max_corner_uncertainty_px?: number;
+  fx_uncertainty_px?: number;
+  fy_uncertainty_px?: number;
+  cx_uncertainty_px?: number;
+  cy_uncertainty_px?: number;
   quality_label: CalibrationQuality;
   timestamp_iso: string;
 }
@@ -266,6 +272,29 @@ export interface CalibrationScaleBuckets {
   near: number;
   mid: number;
   far: number;
+}
+
+export interface CalibrationSampleEntry {
+  id: number;
+  cell_row: number;
+  cell_col: number;
+  scale_bucket: string;
+  skewed: boolean;
+  reproj_error_px: number;
+}
+
+export type CalibrationIoFormat = 'opencv' | 'photonvision';
+export type CalibrationImportFormat = CalibrationIoFormat | 'auto';
+
+export interface DeleteCalibrationSampleResponse {
+  ok: boolean;
+  calibration: CalibrationSessionState;
+}
+
+export interface ImportCalibrationResponse {
+  ok: boolean;
+  resolution: string;
+  calibration_record: CameraCalibrationEntry;
 }
 
 export interface CalibrationSessionState {
@@ -280,9 +309,16 @@ export interface CalibrationSessionState {
   ready_to_solve: boolean;
   guidance: string;
   last_reproj_error_px: number | null;
+  held_out_reproj_error_px?: number;
+  max_corner_uncertainty_px?: number;
+  fx_uncertainty_px?: number;
+  fy_uncertainty_px?: number;
+  cx_uncertainty_px?: number;
+  cy_uncertainty_px?: number;
   last_quality_label: CalibrationQuality | null;
   error: string | null;
   per_view_errors_px?: number[];
+  samples?: CalibrationSampleEntry[];
   board_spec?: CalibrationBoardSpec;
   distortion_model?: DistortionModel;
   live_board_detected?: boolean;
@@ -512,6 +548,9 @@ export interface FieldSpec {
   name: string;
   length_m: number;
   width_m: number;
+  layout_sha256?: string;
+  layout_hash?: string;
+  layout_version?: string;
   tags: FieldTagSpec[];
 }
 

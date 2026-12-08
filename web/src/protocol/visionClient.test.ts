@@ -1,5 +1,5 @@
 import {afterEach, describe, expect, it, vi} from 'vitest';
-import {LiveVisionTransport} from './visionClient';
+import {LiveVisionTransport, TransportError} from './visionClient';
 
 describe('LiveVisionTransport resilience', () => {
   afterEach(() => {
@@ -237,6 +237,184 @@ describe('LiveVisionTransport resilience', () => {
         {locked: true, unlock_token: 'right'},
         {locked: false, unlock_token: 'right'},
         {locked: false},
+      ]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('calls DELETE /calibrate/samples/<id> on deleteCalibrationSample and handles 423 Match Lock', async () => {
+    const originalFetch = globalThis.fetch;
+    const calls: Array<{url: string; method: string}> = [];
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({url: String(input), method: init?.method ?? 'GET'});
+      if (calls.length === 1) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            calibration: {
+              active: true,
+              resolution_key: '1280x720',
+              samples_captured: 1,
+              min_samples: 12,
+              coverage_grid: [1, 0, 0, 0, 0, 0, 0, 0, 0],
+              scale_buckets: {near: 1, mid: 0, far: 0},
+              skew_diversity_ok: false,
+              ready_to_solve: false,
+              guidance: 'Move board',
+              last_reproj_error_px: null,
+              last_quality_label: null,
+              error: null,
+              samples: [
+                {
+                  id: 2,
+                  cell_row: 0,
+                  cell_col: 0,
+                  scale_bucket: 'near',
+                  skewed: true,
+                  reproj_error_px: -1,
+                },
+              ],
+            },
+          }),
+          {status: 200, headers: {'Content-Type': 'application/json'}},
+        );
+      }
+      return new Response(
+        JSON.stringify({error: 'match_lock_active', match_lock: true}),
+        {status: 423, headers: {'Content-Type': 'application/json'}},
+      );
+    }) as typeof fetch;
+
+    try {
+      const transport = new LiveVisionTransport({
+        httpBaseUrl: 'http://127.0.0.1:5805',
+        statePollMs: 0,
+        wsSilenceTimeoutMs: 0,
+      });
+
+      const res = await transport.deleteCalibrationSample('usb/port1', 7);
+      expect(res.ok).toBe(true);
+      expect(res.calibration.samples_captured).toBe(1);
+      expect(res.calibration.samples).toHaveLength(1);
+      expect(res.calibration.samples?.[0].id).toBe(2);
+
+      await expect(
+        transport.deleteCalibrationSample('usb/port1', 2),
+      ).rejects.toMatchObject({
+        name: 'TransportError',
+        status: 423,
+        locked: true,
+      } satisfies Partial<TransportError>);
+
+      expect(calls).toEqual([
+        {
+          url: 'http://127.0.0.1:5805/api/cameras/usb%2Fport1/calibrate/samples/7',
+          method: 'DELETE',
+        },
+        {
+          url: 'http://127.0.0.1:5805/api/cameras/usb%2Fport1/calibrate/samples/2',
+          method: 'DELETE',
+        },
+      ]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('queries GET /calibrate/export with format and optional width/height in exportCalibrationJson', async () => {
+    const originalFetch = globalThis.fetch;
+    const urls: string[] = [];
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      expect(init?.method).toBe('GET');
+      urls.push(String(input));
+      if (urls.length === 1) {
+        return new Response(
+          JSON.stringify({image_width: 1280, image_height: 720, distortion_model: 'brown_conrady'}),
+          {status: 200, headers: {'Content-Type': 'application/json'}},
+        );
+      }
+      return new Response(
+        JSON.stringify({resolution: {width: 640, height: 480}, lensModel: 'LENSMODEL_OPENCV'}),
+        {status: 200, headers: {'Content-Type': 'application/json'}},
+      );
+    }) as typeof fetch;
+
+    try {
+      const transport = new LiveVisionTransport({
+        httpBaseUrl: 'http://127.0.0.1:5805',
+        statePollMs: 0,
+        wsSilenceTimeoutMs: 0,
+      });
+
+      const opencvDoc = await transport.exportCalibrationJson('cam-front', 'opencv');
+      expect(opencvDoc.image_width).toBe(1280);
+
+      const pvDoc = await transport.exportCalibrationJson('cam-front', 'photonvision', 640, 480);
+      expect(pvDoc.lensModel).toBe('LENSMODEL_OPENCV');
+
+      expect(urls).toEqual([
+        'http://127.0.0.1:5805/api/cameras/cam-front/calibrate/export?format=opencv',
+        'http://127.0.0.1:5805/api/cameras/cam-front/calibrate/export?format=photonvision&width=640&height=480',
+      ]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('posts {format, data} to /calibrate/import in importCalibrationJson', async () => {
+    const originalFetch = globalThis.fetch;
+    const requests: Array<{url: string; method: string; body: unknown}> = [];
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      requests.push({
+        url: String(input),
+        method: init?.method ?? 'GET',
+        body: JSON.parse(String(init?.body ?? '{}')),
+      });
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          resolution: '1280x720',
+          calibration_record: {
+            width: 1280,
+            height: 720,
+            distortion_model: 'brown_conrady',
+            fx: 820,
+            fy: 820,
+            cx: 640,
+            cy: 360,
+            reproj_error_px: 0.25,
+            held_out_reproj_error_px: -1,
+            max_corner_uncertainty_px: 0,
+            quality_label: 'Good',
+            timestamp_iso: '2026-04-01T00:00:00Z',
+          },
+        }),
+        {status: 200, headers: {'Content-Type': 'application/json'}},
+      );
+    }) as typeof fetch;
+
+    try {
+      const transport = new LiveVisionTransport({
+        httpBaseUrl: 'http://127.0.0.1:5805',
+        statePollMs: 0,
+        wsSilenceTimeoutMs: 0,
+      });
+
+      const payload = {image_width: 1280, image_height: 720};
+      const res = await transport.importCalibrationJson('cam-0', 'auto', payload);
+      expect(res.ok).toBe(true);
+      expect(res.resolution).toBe('1280x720');
+      expect(res.calibration_record.fx).toBe(820);
+      expect(requests).toEqual([
+        {
+          url: 'http://127.0.0.1:5805/api/cameras/cam-0/calibrate/import',
+          method: 'POST',
+          body: {format: 'auto', data: payload},
+        },
       ]);
     } finally {
       globalThis.fetch = originalFetch;

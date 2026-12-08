@@ -3,9 +3,12 @@ import {hitTestCameraTag, renderCameraCanvas} from '../render/cameraCanvas';
 import type {VisionStore} from '../store/visionStore';
 import type {
   AppSnapshot,
+  CalibrationImportFormat,
+  CalibrationIoFormat,
   CalibrationStartRequest,
   CameraConfigPatch,
   CameraState,
+  ImportCalibrationResponse,
   OverlayOptions,
 } from '../types';
 import {CalibrationTab} from './CalibrationTab';
@@ -51,6 +54,18 @@ interface CameraTuningViewProps {
   onCalibrateCapture: (stableKey: string) => Promise<void>;
   onCalibrateSolve: (stableKey: string) => Promise<void>;
   onCalibrateCancel: (stableKey: string) => Promise<void>;
+  onCalibrateDeleteSample: (stableKey: string, sampleId: number) => Promise<void>;
+  onCalibrateExportJson: (
+    stableKey: string,
+    format: CalibrationIoFormat,
+    width?: number,
+    height?: number,
+  ) => Promise<Record<string, unknown> | null>;
+  onCalibrateImportJson: (
+    stableKey: string,
+    format: CalibrationImportFormat,
+    data: unknown,
+  ) => Promise<ImportCalibrationResponse | null>;
 }
 
 export function CameraTuningView({
@@ -73,6 +88,9 @@ export function CameraTuningView({
   onCalibrateCapture,
   onCalibrateSolve,
   onCalibrateCancel,
+  onCalibrateDeleteSample,
+  onCalibrateExportJson,
+  onCalibrateImportJson,
 }: CameraTuningViewProps) {
   const headingId = useId();
   const [activeTab, setActiveTab] = useState<ControlTabId>('capture');
@@ -491,6 +509,15 @@ export function CameraTuningView({
                   onCapture={() => onCalibrateCapture(camera.stable_key)}
                   onSolve={() => onCalibrateSolve(camera.stable_key)}
                   onCancel={() => onCalibrateCancel(camera.stable_key)}
+                  onDeleteSample={(sampleId) =>
+                    onCalibrateDeleteSample(camera.stable_key, sampleId)
+                  }
+                  onExportJson={(format, width, height) =>
+                    onCalibrateExportJson(camera.stable_key, format, width, height)
+                  }
+                  onImportJson={(format, data) =>
+                    onCalibrateImportJson(camera.stable_key, format, data)
+                  }
                 />
               )}
             </div>
