@@ -26,6 +26,7 @@ enum class DetectionKind : uint32_t {
   kObject2D = 1,
   kKeypoints = 2,
   kCustom = 3,
+  kColorBlob = 4,
 };
 
 struct TagDetection {
@@ -56,6 +57,8 @@ struct GenericDetection {
   double confidence{1.0};
   // Axis-aligned bounding box [x, y, width, height] in pixels.
   std::array<double, 4> bbox_px{};
+  // Normalized axis-aligned bounding box [x, y, width, height] in [0, 1].
+  std::array<double, 4> bbox_norm{};
   // Optional polygon / keypoint coordinates.
   std::vector<std::array<double, 2>> points_px;
   std::map<std::string, double> metrics;
@@ -152,6 +155,30 @@ class DetectorBackend {
   virtual void UpdateSettings(const DetectorSettings& settings) = 0;
 };
 
+class PipelineStage;
+
+struct PipelineStageSpec {
+  std::string id;
+  std::string kind;  // "apriltag" | "ml_object" | "color" | "custom"
+  bool enabled{true};
+  nlohmann::json config = nlohmann::json::object();
+
+  bool operator==(const PipelineStageSpec&) const = default;
+  nlohmann::json ToJson() const;
+};
+
+using StageFactory =
+    std::function<std::shared_ptr<PipelineStage>(const PipelineStageSpec&)>;
+
+inline std::vector<PipelineStageSpec> DefaultPipelineStageSpecs() {
+  return {PipelineStageSpec{
+      .id = "apriltag",
+      .kind = "apriltag",
+      .enabled = true,
+      .config = nlohmann::json::object(),
+  }};
+}
+
 // Custom object / ML detector hook users can register on VisionPipeline.
 using CustomDetectorHook = std::function<std::vector<GenericDetection>(
     const Frame& frame, const uint8_t* gray)>;
@@ -160,6 +187,7 @@ struct PipelineConfig {
   uint32_t camera_id{0};
   std::string camera_name{"camera"};
   DetectorSettings detector{};
+  std::vector<PipelineStageSpec> pipeline_stages = DefaultPipelineStageSpecs();
   gpu_apriltags::CameraModel camera_model{};
   CameraExtrinsics extrinsics{};
   bool extrinsics_valid{true};
@@ -230,6 +258,14 @@ class VisionPipeline {
   // whose GenericDetections are fused into FrameResult::objects.
   void AddCustomDetector(std::string name, CustomDetectorHook hook);
 
+  // Runtime swappable pipeline stage API (thread-safe; never blocks on
+  // ProcessFrame()).
+  void SetStages(std::vector<std::shared_ptr<PipelineStage>> stages);
+  bool ConfigureStagesFromSpecs(const std::vector<PipelineStageSpec>& specs,
+                                std::string* error = nullptr);
+  void RegisterStageFactory(std::string kind, StageFactory factory);
+  std::vector<std::shared_ptr<PipelineStage>> GetStagesSnapshot() const;
+
   // Runtime reconfiguration (safe to call from HTTP/WebSocket control thread).
   void UpdateDetectorSettings(const DetectorSettings& settings);
   void UpdateCameraModel(const gpu_apriltags::CameraModel& camera_model);
@@ -247,27 +283,28 @@ class VisionPipeline {
   static bool IsGpuBackendAvailable() noexcept;
 
  private:
-  void RebuildBackendLocked(const PipelineConfig& cfg);
+  void InitializeStagesLocked(const PipelineConfig& cfg,
+                              std::shared_ptr<DetectorBackend> custom_backend);
+  std::shared_ptr<PipelineStage> CreateStageForSpecLocked(
+      const PipelineStageSpec& spec, std::string* error) const;
 
-  // config_mu_ protects configuration, custom detector hooks, and cached
-  // backend metadata and is NEVER held across Detect() or pose solving so
-  // HTTP/status queries and control updates never stall on ProcessFrame().
+  // config_mu_ protects configuration, stage list, custom detector hooks, and
+  // cached backend metadata and is NEVER held across Detect() or pose solving
+  // so HTTP/status queries and control updates never stall on ProcessFrame().
   mutable std::mutex config_mu_;
   PipelineConfig config_;
+  std::vector<std::shared_ptr<PipelineStage>> stages_;
   std::vector<std::pair<std::string, CustomDetectorHook>> custom_detectors_;
+  std::map<std::string, StageFactory, std::less<>> stage_factories_;
   std::string active_backend_name_{"none"};
+  bool custom_backend_injected_{false};
+  std::shared_ptr<DetectorBackend> injected_backend_;
   uint64_t detector_settings_version_{0};
 
-  // process_mu_ serializes ProcessFrame() execution, scratch buffer access,
-  // and lazy detector backend updates/rebuilds.
+  // process_mu_ serializes ProcessFrame() execution and scratch buffer access.
   mutable std::mutex process_mu_;
-  std::shared_ptr<DetectorBackend> backend_;
-  bool custom_backend_injected_{false};
-  uint64_t applied_detector_version_{0};
-  std::string applied_backend_mode_;
   std::vector<uint8_t> gray_scratch_;
   std::atomic<uint64_t> frame_size_rejected_count_{0};
-  bool gpu_fallback_active_{false};
 };
 
 }  // namespace vision

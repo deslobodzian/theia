@@ -1,0 +1,629 @@
+#include "core/backends/apriltag_stage.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+#include "core/backends/cpu_apriltag_backend.hpp"
+#include "core/backends/gpu_apriltag_backend.hpp"
+
+namespace vision {
+namespace {
+
+bool WantsGpuBackend(const std::string& requested) {
+  return requested == "auto" || requested == "metal" || requested == "dense" ||
+         requested == "sparse" || requested == "esm";
+}
+
+gpu_apriltags::CameraModel SafeDetectionCameraModel(
+    const gpu_apriltags::CameraModel& cam, uint32_t width, uint32_t height) {
+  if (cam.width == static_cast<int>(width) &&
+      cam.height == static_cast<int>(height) && cam.fx > 0.0 && cam.fy > 0.0) {
+    return cam;
+  }
+  const double f = static_cast<double>(std::max(width, height)) * 0.8;
+  return gpu_apriltags::CameraModel::make_pinhole(
+      f, f, static_cast<double>(width) * 0.5, static_cast<double>(height) * 0.5,
+      static_cast<int>(width), static_cast<int>(height));
+}
+
+bool AreExtrinsicsValid(const CameraExtrinsics& ext) noexcept {
+  return std::isfinite(ext.x_m) && std::isfinite(ext.y_m) &&
+         std::isfinite(ext.z_m) && std::isfinite(ext.roll_rad) &&
+         std::isfinite(ext.pitch_rad) && std::isfinite(ext.yaw_rad) &&
+         std::abs(ext.x_m) <= 20.0 && std::abs(ext.y_m) <= 20.0 &&
+         std::abs(ext.z_m) <= 20.0;
+}
+
+}  // namespace
+
+std::string AprilTagStage::PredictBackendName(
+    const DetectorSettings& settings) {
+  const std::string& requested = settings.backend;
+  if (WantsGpuBackend(requested) && IsMetalGpuDetectorAvailable()) {
+    if (requested == "esm") return "gpu-metal-esm";
+    if (requested == "sparse") return "gpu-metal-sparse";
+    if (requested == "metal" || requested == "dense") return "gpu-metal-dense";
+    if (settings.gpu_roi_mode == gpu_apriltags::RoiMode::DirectEsmTracking) {
+      return "gpu-metal-esm";
+    }
+    if (settings.gpu_pipeline_mode ==
+        gpu_apriltags::PipelineMode::SparseMegakernel) {
+      return "gpu-metal-sparse";
+    }
+    return "gpu-metal-dense";
+  }
+  return "cpu-apriltag3";
+}
+
+AprilTagStage::AprilTagStage(
+    std::string id, std::shared_ptr<DetectorBackend> custom_backend,
+    const DetectorSettings& initial_settings,
+    const gpu_apriltags::CameraModel& initial_camera,
+    ThreadInitHook on_thread_start)
+    : id_(id.empty() ? "apriltag" : std::move(id)),
+      backend_(std::move(custom_backend)),
+      custom_backend_injected_(backend_ != nullptr),
+      applied_settings_(initial_settings),
+      on_thread_start_(std::move(on_thread_start)) {
+  if (!backend_) {
+    RebuildBackendLocked(initial_settings, initial_camera, on_thread_start_);
+  }
+  has_applied_settings_ = true;
+  active_backend_name_ =
+      gpu_fallback_active_ ? "cpu-apriltag-fallback"
+                           : (backend_ ? backend_->name() : "none");
+}
+
+void AprilTagStage::Configure(const nlohmann::json& config) {
+  if (!config.is_object()) {
+    throw std::invalid_argument("AprilTagStage config must be a JSON object");
+  }
+  nlohmann::json patch = config;
+  if (config.contains("detector") && config["detector"].is_object()) {
+    patch = config["detector"];
+  }
+  // Validate patch immediately so invalid values fail closed on Configure().
+  DetectorSettings test_settings;
+  test_settings.ApplyJsonPatch(patch);
+  std::lock_guard lock(config_mu_);
+  stage_patch_ = std::move(patch);
+  last_error_.clear();
+}
+
+std::string AprilTagStage::last_error() const {
+  std::lock_guard lock(config_mu_);
+  return last_error_;
+}
+
+std::string AprilTagStage::ActiveBackendName() const {
+  std::lock_guard lock(config_mu_);
+  return active_backend_name_;
+}
+
+bool AprilTagStage::custom_backend_injected() const {
+  return custom_backend_injected_.load(std::memory_order_acquire);
+}
+
+void AprilTagStage::RebuildBackendLocked(
+    const DetectorSettings& settings,
+    const gpu_apriltags::CameraModel& camera_model,
+    const ThreadInitHook& on_thread_start) {
+  if (custom_backend_injected_.load(std::memory_order_acquire)) return;
+  gpu_fallback_active_ = false;
+  const std::string& requested = settings.backend;
+  const bool wants_gpu = WantsGpuBackend(requested);
+  if (wants_gpu && IsMetalGpuDetectorAvailable()) {
+    const auto safe_cam =
+        (camera_model.width > 0 && camera_model.height > 0 &&
+         camera_model.fx > 0.0 && camera_model.fy > 0.0)
+            ? camera_model
+            : gpu_apriltags::CameraModel::make_pinhole(800.0, 800.0, 640.0,
+                                                       360.0, 1280, 720);
+    try {
+      backend_ = CreateGpuAprilTagBackend(settings, safe_cam);
+      if (backend_) return;
+    } catch (const std::exception& e) {
+      std::fprintf(stderr,
+                   "AprilTagStage: GPU backend init failed (%s); falling back to CPU\n",
+                   e.what());
+      gpu_fallback_active_ = true;
+    } catch (...) {
+      std::fprintf(stderr,
+                   "AprilTagStage: GPU backend init failed (unknown error); falling back to CPU\n");
+      gpu_fallback_active_ = true;
+    }
+  }
+  backend_ = CreateCpuAprilTagBackend(settings, on_thread_start);
+}
+
+void AprilTagStage::Process(const StageContext& ctx, FrameResult& result) {
+  PipelineConfig default_cfg;
+  const PipelineConfig& cfg =
+      ctx.pipeline_config ? *ctx.pipeline_config : default_cfg;
+
+  nlohmann::json patch;
+  {
+    std::lock_guard lock(config_mu_);
+    patch = stage_patch_;
+  }
+  DetectorSettings effective_det = cfg.detector;
+  if (patch.is_object() && !patch.empty()) {
+    effective_det.ApplyJsonPatch(patch);
+  }
+
+  std::lock_guard proc_lock(process_mu_);
+  const ThreadInitHook& thread_hook =
+      cfg.on_thread_start ? cfg.on_thread_start : on_thread_start_;
+
+  if (!backend_ || !has_applied_settings_ ||
+      effective_det != applied_settings_) {
+    const bool backend_switched =
+        !backend_ || !has_applied_settings_ ||
+        (effective_det.backend != applied_settings_.backend);
+    if (backend_switched &&
+        !custom_backend_injected_.load(std::memory_order_acquire)) {
+      RebuildBackendLocked(effective_det, ctx.camera_model, thread_hook);
+    } else if (backend_) {
+      try {
+        backend_->UpdateSettings(effective_det);
+      } catch (const std::exception& e) {
+        if (backend_->is_gpu()) {
+          std::fprintf(stderr,
+                       "AprilTagStage: GPU UpdateSettings failed (%s); falling back to CPU\n",
+                       e.what());
+          backend_ = CreateCpuAprilTagBackend(effective_det, thread_hook);
+          custom_backend_injected_.store(false, std::memory_order_release);
+          gpu_fallback_active_ = true;
+        } else {
+          std::fprintf(stderr, "AprilTagStage: UpdateSettings failed (%s)\n",
+                       e.what());
+        }
+      } catch (...) {
+        if (backend_->is_gpu()) {
+          std::fprintf(stderr,
+                       "AprilTagStage: GPU UpdateSettings failed (unknown error); falling back to CPU\n");
+          backend_ = CreateCpuAprilTagBackend(effective_det, thread_hook);
+          custom_backend_injected_.store(false, std::memory_order_release);
+          gpu_fallback_active_ = true;
+        }
+      }
+    }
+    applied_settings_ = effective_det;
+    has_applied_settings_ = true;
+    const std::string bname =
+        gpu_fallback_active_ ? "cpu-apriltag-fallback"
+                             : (backend_ ? backend_->name() : "none");
+    std::lock_guard lock(config_mu_);
+    active_backend_name_ = bname;
+  }
+
+  result.backend_name =
+      gpu_fallback_active_ ? "cpu-apriltag-fallback"
+                           : (backend_ ? backend_->name() : "none");
+
+  const uint32_t stride =
+      ctx.gray_stride > 0 ? ctx.gray_stride : ctx.frame.width();
+  const auto detect_cam =
+      SafeDetectionCameraModel(ctx.camera_model, ctx.frame.width(),
+                               ctx.frame.height());
+
+  // 1. Run AprilTag detector backend (Metal GPU or CPU fallback)
+  if (backend_) {
+    auto run_detect = [&]() {
+      auto det_out = backend_->Detect(ctx.gray8, ctx.frame.width(),
+                                      ctx.frame.height(), stride, detect_cam);
+      result.tags = std::move(det_out.tags);
+      result.gpu_time_us = det_out.gpu_time_us;
+      result.tracked_with_esm = det_out.tracked_with_esm;
+    };
+    try {
+      run_detect();
+    } catch (const std::exception& e) {
+      if (backend_->is_gpu()) {
+        std::fprintf(stderr,
+                     "AprilTagStage: GPU Detect failed (%s); falling back to CPU\n",
+                     e.what());
+        backend_ = CreateCpuAprilTagBackend(effective_det, thread_hook);
+        custom_backend_injected_.store(false, std::memory_order_release);
+        gpu_fallback_active_ = true;
+        result.backend_name = "cpu-apriltag-fallback";
+        {
+          std::lock_guard lock(config_mu_);
+          active_backend_name_ = "cpu-apriltag-fallback";
+        }
+        if (backend_) {
+          try {
+            run_detect();
+          } catch (const std::exception& fallback_e) {
+            result.success = false;
+            result.error_message =
+                std::string("CPU fallback detect failed: ") + fallback_e.what();
+            std::lock_guard lock(config_mu_);
+            last_error_ = result.error_message;
+            return;
+          }
+        }
+      } else {
+        result.success = false;
+        result.error_message =
+            std::string("detector backend error: ") + e.what();
+        std::lock_guard lock(config_mu_);
+        last_error_ = result.error_message;
+        return;
+      }
+    } catch (...) {
+      if (backend_->is_gpu()) {
+        std::fprintf(stderr,
+                     "AprilTagStage: GPU Detect failed (unknown error); falling back to CPU\n");
+        backend_ = CreateCpuAprilTagBackend(effective_det, thread_hook);
+        custom_backend_injected_.store(false, std::memory_order_release);
+        gpu_fallback_active_ = true;
+        result.backend_name = "cpu-apriltag-fallback";
+        {
+          std::lock_guard lock(config_mu_);
+          active_backend_name_ = "cpu-apriltag-fallback";
+        }
+        if (backend_) {
+          try {
+            run_detect();
+          } catch (...) {
+            result.success = false;
+            result.error_message = "CPU fallback detect failed";
+            std::lock_guard lock(config_mu_);
+            last_error_ = result.error_message;
+            return;
+          }
+        }
+      } else {
+        result.success = false;
+        result.error_message = "detector backend error: unknown exception";
+        std::lock_guard lock(config_mu_);
+        last_error_ = result.error_message;
+        return;
+      }
+    }
+  }
+
+  auto record_unknown_tag = [&](int32_t tag_id) {
+    if (std::find(result.unknown_tag_ids.begin(), result.unknown_tag_ids.end(),
+                  tag_id) == result.unknown_tag_ids.end()) {
+      result.unknown_tag_ids.push_back(tag_id);
+    }
+  };
+
+  const int effective_max_hamming = std::clamp(effective_det.max_hamming, 0, 3);
+
+  if (!ctx.calibrated) {
+    uint32_t rejected = 0;
+    for (auto& td : result.tags) {
+      if (td.hamming > effective_max_hamming) {
+        td.valid = false;
+        td.reject_reason = "hamming";
+        ++rejected;
+      } else if (td.decision_margin < effective_det.min_decision_margin) {
+        td.valid = false;
+        td.reject_reason = "decision_margin";
+        ++rejected;
+      } else if (!ctx.layout.FindTag(td.tag_id)) {
+        td.valid = false;
+        td.reject_reason = "not_in_layout";
+        record_unknown_tag(td.tag_id);
+        ++rejected;
+      } else {
+        td.valid = false;
+        td.reject_reason = "uncalibrated";
+        ++rejected;
+      }
+    }
+    std::sort(result.unknown_tag_ids.begin(), result.unknown_tag_ids.end());
+    result.pose.valid = false;
+    result.pose.rejected_tag_count = rejected;
+    result.is_single_tag = false;
+    result.pose_trust = "uncalibrated";
+    result.success = true;
+    return;
+  }
+
+  if (!cfg.extrinsics_valid || !AreExtrinsicsValid(ctx.extrinsics)) {
+    uint32_t rejected = 0;
+    for (auto& td : result.tags) {
+      if (td.hamming > effective_max_hamming) {
+        td.valid = false;
+        td.reject_reason = "hamming";
+      } else if (td.decision_margin < effective_det.min_decision_margin) {
+        td.valid = false;
+        td.reject_reason = "decision_margin";
+      } else if (!ctx.layout.FindTag(td.tag_id)) {
+        td.valid = false;
+        td.reject_reason = "not_in_layout";
+        record_unknown_tag(td.tag_id);
+      } else {
+        td.valid = false;
+        td.reject_reason = "invalid_extrinsics";
+      }
+      ++rejected;
+    }
+    std::sort(result.unknown_tag_ids.begin(), result.unknown_tag_ids.end());
+    result.pose.valid = false;
+    result.pose.rejected_tag_count = rejected;
+    result.is_single_tag = false;
+    result.pose_trust = "invalid";
+    result.error_message = "invalid_extrinsics";
+    result.success = true;
+    return;
+  }
+
+  // 2. Validate each tag detection and build FP64 TagObservations
+  std::vector<gpu_apriltags::TagObservation> valid_obs;
+  std::vector<size_t> valid_indices;
+  uint32_t rejected = 0;
+  bool rejected_for_ambiguity = false;
+  double rejected_ambiguity_ratio = 0.0;
+
+  const auto T_robot_cam = ctx.extrinsics.ToRobotFromCamera();
+  const auto T_cam_robot = T_robot_cam.inverse();
+
+  gpu_apriltags::SingleTagPoseOptions single_opts;
+  if (ctx.rolling_shutter) single_opts.rolling_shutter = *ctx.rolling_shutter;
+
+  for (size_t i = 0; i < result.tags.size(); ++i) {
+    auto& td = result.tags[i];
+    if (td.hamming > effective_max_hamming) {
+      td.valid = false;
+      td.reject_reason = "hamming";
+      ++rejected;
+      continue;
+    }
+    if (td.decision_margin < effective_det.min_decision_margin) {
+      td.valid = false;
+      td.reject_reason = "decision_margin";
+      ++rejected;
+      continue;
+    }
+    if (effective_det.min_tag_px > 0) {
+      double max_edge = 0.0;
+      for (int c = 0; c < 4; ++c) {
+        const int nxt = (c + 1) % 4;
+        const double dx = td.corners_px[static_cast<size_t>(nxt)][0] -
+                          td.corners_px[static_cast<size_t>(c)][0];
+        const double dy = td.corners_px[static_cast<size_t>(nxt)][1] -
+                          td.corners_px[static_cast<size_t>(c)][1];
+        max_edge = std::max(max_edge, std::hypot(dx, dy));
+      }
+      if (max_edge < static_cast<double>(effective_det.min_tag_px)) {
+        td.valid = false;
+        td.reject_reason = "min_tag_px";
+        ++rejected;
+        continue;
+      }
+    }
+    const FieldTag* layout_tag = ctx.layout.FindTag(td.tag_id);
+    if (!layout_tag) {
+      td.valid = false;
+      td.reject_reason = "not_in_layout";
+      record_unknown_tag(td.tag_id);
+      ++rejected;
+      continue;
+    }
+
+    gpu_apriltags::TagObservation obs;
+    obs.tag_id = td.tag_id;
+    obs.tag_size_m = layout_tag->tag_size_m;
+    obs.corners = td.corners_px;
+    obs.decision_margin = td.decision_margin;
+    obs.hamming = td.hamming;
+    obs.timestamp_s = static_cast<double>(ctx.effective_capture_ns) * 1e-9;
+    obs.camera_id = static_cast<int32_t>(cfg.camera_id);
+    if (td.has_corner_cov) {
+      constexpr double kSysVar = 0.15 * 0.15;
+      auto cov = td.corner_cov;
+      for (auto& c : cov) {
+        c[0] += kSysVar;
+        c[2] += kSysVar;
+      }
+      obs.set_corner_covariances(cov);
+    } else {
+      obs.set_isotropic_sigma(cfg.default_corner_sigma_px);
+    }
+
+    const auto single_pose =
+        gpu_apriltags::solve_single_tag(obs, ctx.camera_model, single_opts);
+    if (!single_pose.valid) {
+      td.valid = false;
+      td.reject_reason = "pnp_failed";
+      ++rejected;
+      continue;
+    }
+
+    td.T_cam_tag = single_pose.pose;
+    td.range_m = gpu_apriltags::vec3_norm(single_pose.pose.t);
+    td.reprojection_error_px = single_pose.reproj_rms_px;
+    td.ambiguity = single_pose.ambiguity_ratio;
+
+    if (td.range_m > cfg.max_tag_range_m) {
+      td.valid = false;
+      td.reject_reason = "range";
+      ++rejected;
+      continue;
+    }
+    if (td.reprojection_error_px > cfg.max_reproj_error_px) {
+      td.valid = false;
+      td.reject_reason = "reprojection";
+      ++rejected;
+      continue;
+    }
+
+    valid_obs.push_back(obs);
+    valid_indices.push_back(i);
+  }
+
+  std::sort(result.unknown_tag_ids.begin(), result.unknown_tag_ids.end());
+
+  // 3. Solve field-frame robot pose T_field_robot using gpu-apriltags FP64 solver
+  result.pose.rejected_tag_count = rejected;
+  if (!valid_obs.empty()) {
+    gpu_apriltags::MultiTagPoseOptions multi_opts;
+    if (ctx.rolling_shutter) multi_opts.rolling_shutter = *ctx.rolling_shutter;
+
+    gpu_apriltags::PoseWithCovariance solved;
+    bool used_imu = false;
+
+    if (ctx.imu_prior &&
+        ctx.imu_prior->mode != gpu_apriltags::ImuPriorMode::None) {
+      solved = gpu_apriltags::solve_with_imu_prior(
+          valid_obs, ctx.layout.solver_layout, ctx.camera_model, T_robot_cam,
+          *ctx.imu_prior, multi_opts);
+      used_imu = true;
+    } else if (valid_obs.size() >= 2) {
+      const auto T_cam_field_cov = gpu_apriltags::solve_multi_tag(
+          valid_obs, ctx.layout.solver_layout, ctx.camera_model, multi_opts);
+      if (T_cam_field_cov.valid) {
+        solved = T_cam_field_cov.inverse().compose(T_cam_robot);
+      }
+    } else {
+      const auto& td = result.tags[valid_indices[0]];
+      const auto* layout_tag = ctx.layout.FindTag(td.tag_id);
+      if (td.ambiguity > cfg.max_single_tag_ambiguity) {
+        result.tags[valid_indices[0]].valid = false;
+        result.tags[valid_indices[0]].reject_reason = "ambiguity";
+        result.pose.rejected_tag_count += 1;
+        rejected_for_ambiguity = true;
+        rejected_ambiguity_ratio = td.ambiguity;
+      } else if (layout_tag) {
+        if (cfg.use_floor_constraint_without_imu) {
+          const auto floor_prior =
+              gpu_apriltags::ImuPrior::make_planar_floor_heading(
+                  0.0, 1e3, std::max(1e-3, cfg.floor_tilt_std_rad),
+                  cfg.floor_z_m, std::max(1e-3, cfg.floor_z_std_m));
+          solved = gpu_apriltags::solve_with_imu_prior(
+              valid_obs, ctx.layout.solver_layout, ctx.camera_model,
+              T_robot_cam, floor_prior, multi_opts);
+          if (solved.valid) {
+            solved.ambiguity_ratio = td.ambiguity;
+          }
+        }
+        if (!solved.valid) {
+          const auto single_cov = gpu_apriltags::solve_single_tag(
+              valid_obs[0], ctx.camera_model, single_opts);
+          if (single_cov.valid) {
+            solved = single_cov.inverse()
+                         .transform_by(layout_tag->T_field_tag_at)
+                         .compose(T_cam_robot);
+          }
+        }
+      }
+    }
+
+    if (solved.valid && cfg.enable_pose_sanity_gates) {
+      const double px = solved.pose.t[0];
+      const double py = solved.pose.t[1];
+      const double pz = solved.pose.t[2];
+      const double cos_tilt = std::clamp(solved.pose.R[8], -1.0, 1.0);
+      const double tilt_rad = std::acos(cos_tilt);
+
+      bool sane = std::isfinite(px) && std::isfinite(py) && std::isfinite(pz) &&
+                  std::isfinite(tilt_rad);
+      std::string gate_reason;
+      if (!sane) {
+        gate_reason = "pose rejected: non-finite pose";
+      } else if (ctx.layout.length_m > 0.0 && ctx.layout.width_m > 0.0 &&
+                 (px < -cfg.field_margin_m ||
+                  px > ctx.layout.length_m + cfg.field_margin_m ||
+                  py < -cfg.field_margin_m ||
+                  py > ctx.layout.width_m + cfg.field_margin_m)) {
+        sane = false;
+        gate_reason = "pose rejected: outside field bounds";
+      } else if (cfg.max_robot_z_m > 0.0 &&
+                 std::abs(pz - cfg.floor_z_m) > cfg.max_robot_z_m) {
+        sane = false;
+        gate_reason = "pose rejected: airborne Z";
+      } else if (cfg.max_robot_tilt_rad > 0.0 &&
+                 tilt_rad > cfg.max_robot_tilt_rad) {
+        sane = false;
+        gate_reason = "pose rejected: excessive robot tilt";
+      }
+      if (!sane) {
+        solved.valid = false;
+        result.error_message = std::move(gate_reason);
+      }
+    }
+
+    if (solved.valid) {
+      double mean_range = 0.0;
+      for (size_t idx : valid_indices) {
+        mean_range += result.tags[idx].range_m;
+      }
+      mean_range /= static_cast<double>(valid_indices.size());
+
+      const double mount_xy_var =
+          cfg.mount_translation_std_m * cfg.mount_translation_std_m +
+          (mean_range * cfg.mount_angle_std_rad) *
+              (mean_range * cfg.mount_angle_std_rad);
+      const double mount_yaw_var =
+          cfg.mount_angle_std_rad * cfg.mount_angle_std_rad;
+
+      const auto py_cov = solved.position_yaw_covariance();
+      const double var_x = std::max(0.0, py_cov[0 * 3 + 0]) + mount_xy_var;
+      const double var_y = std::max(0.0, py_cov[1 * 3 + 1]) + mount_xy_var;
+      const double var_yaw = std::max(0.0, py_cov[2 * 3 + 2]) + mount_yaw_var;
+
+      result.pose.valid = true;
+      result.pose.pose_3d = Pose3d::FromSE3(solved.pose);
+      result.pose.pose_2d = result.pose.pose_3d.ToPose2d();
+      result.pose.cov_6x6 = solved.cov;
+      result.pose.x_std_m = std::max(cfg.min_xy_std_m, std::sqrt(var_x));
+      result.pose.y_std_m = std::max(cfg.min_xy_std_m, std::sqrt(var_y));
+      result.pose.yaw_std_rad =
+          std::max(cfg.min_yaw_std_rad, std::sqrt(var_yaw));
+      result.pose.reproj_rms_px = solved.reproj_rms_px;
+      result.pose.ambiguity_ratio = solved.ambiguity_ratio;
+      result.pose.log_likelihood_gap = solved.log_likelihood_gap;
+      result.pose.tag_count = static_cast<uint32_t>(
+          solved.inlier_tags > 0 ? solved.inlier_tags : valid_obs.size());
+      result.pose.rejected_tag_count +=
+          static_cast<uint32_t>(std::max(0, solved.rejected_tags));
+      result.pose.used_imu_prior = used_imu;
+    } else if (rejected_for_ambiguity) {
+      result.pose.ambiguity_ratio = rejected_ambiguity_ratio;
+    }
+  }
+
+  if (result.pose.valid) {
+    result.is_single_tag = (result.pose.tag_count == 1);
+    if (result.pose.tag_count >= 2) {
+      if (result.pose.ambiguity_ratio > cfg.max_single_tag_ambiguity) {
+        result.pose_trust = "high_ambiguity";
+        result.high_ambiguity_warning = true;
+      } else {
+        result.pose_trust = "multi_tag";
+        result.high_ambiguity_warning =
+            (result.pose.ambiguity_ratio > cfg.high_ambiguity_warning_threshold);
+      }
+    } else {
+      if (result.pose.ambiguity_ratio > cfg.max_single_tag_ambiguity) {
+        result.pose_trust = "high_ambiguity";
+        result.high_ambiguity_warning = true;
+      } else {
+        result.pose_trust = "single_tag_low_trust";
+        result.high_ambiguity_warning =
+            (result.pose.ambiguity_ratio > cfg.high_ambiguity_warning_threshold);
+      }
+    }
+  } else {
+    result.is_single_tag = rejected_for_ambiguity;
+    result.pose_trust = rejected_for_ambiguity ? "high_ambiguity" : "invalid";
+    result.high_ambiguity_warning = rejected_for_ambiguity;
+  }
+
+  if (result.pose_trust == "high_ambiguity") {
+    result.pose.valid = false;
+  }
+
+  result.success = true;
+}
+
+}  // namespace vision

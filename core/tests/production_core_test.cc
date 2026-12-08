@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <gtest/gtest.h>
 #include <limits>
 #include <mutex>
@@ -17,6 +18,7 @@ extern "C" {
 }
 
 #include "core/calibration_session.hpp"
+#include "core/camera_runner.hpp"
 #include "core/capture/camera_factory.hpp"
 #include "core/detector.hpp"
 #include "core/field_layout.hpp"
@@ -24,6 +26,7 @@ extern "C" {
 #include "core/gyro_history.hpp"
 #include "core/persistence.hpp"
 #include "core/recording.hpp"
+#include "core/recording_source.hpp"
 #include "core/sha256.hpp"
 #include "core/system_health.hpp"
 #if defined(__APPLE__)
@@ -2725,6 +2728,606 @@ TEST(PersistenceTest, OpenCvAndPhotonVisionImportExportRoundTripAndValidation) {
   nlohmann::json bad_pv_rmse = pv_bc;
   bad_pv_rmse["calRMSE"] = -0.5;
   EXPECT_FALSE(ImportPhotonVisionCalibrationJson(bad_pv_rmse, &bad_out, &err));
+}
+
+TEST(PersistenceTest, PipelineStagesRoundTripAndBackwardCompatibility) {
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / "vision_pipeline_stages_persist_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+  const auto cfg_path = tmp_dir / "config.json";
+
+  // 1. Legacy config without pipeline_stages defaults cleanly to [apriltag]
+  //    with zero warnings.
+  {
+    std::ofstream out(cfg_path);
+    out << R"({
+      "schema_version": 1,
+      "cameras": {
+        "usb-port-1": {
+          "stable_key": "usb-port-1",
+          "name": "front-left"
+        }
+      }
+    })";
+  }
+  VisionConfig legacy_loaded;
+  std::vector<std::string> warnings;
+  std::string err;
+  ASSERT_TRUE(LoadFromFileWithWarnings(cfg_path, &legacy_loaded, &warnings, &err))
+      << err;
+  EXPECT_TRUE(warnings.empty());
+  ASSERT_EQ(legacy_loaded.cameras.count("usb-port-1"), 1u);
+  const auto& leg_stages = legacy_loaded.cameras.at("usb-port-1").pipeline_stages;
+  ASSERT_EQ(leg_stages.size(), 1u);
+  EXPECT_EQ(leg_stages[0].id, "apriltag");
+  EXPECT_EQ(leg_stages[0].kind, "apriltag");
+  EXPECT_TRUE(leg_stages[0].enabled);
+
+  // 2. Multi-stage config round-trips cleanly and affects ConfigContentHash.
+  const uint64_t hash_before = ConfigContentHash(legacy_loaded);
+  legacy_loaded.cameras.at("usb-port-1").pipeline_stages.push_back(
+      PipelineStageSpec{
+          .id = "note_color",
+          .kind = "color",
+          .enabled = true,
+          .config = {{"color_space", "hsv"}, {"h_min", 15.0}, {"h_max", 40.0}},
+      });
+  legacy_loaded.cameras.at("usb-port-1").pipeline_stages.push_back(
+      PipelineStageSpec{
+          .id = "ml_obj",
+          .kind = "ml_object",
+          .enabled = false,
+          .config = {{"runtime", "stub"}, {"confidence_threshold", 0.65}},
+      });
+  EXPECT_TRUE(IsConfigDirty(legacy_loaded, hash_before));
+  ASSERT_TRUE(SaveToFile(cfg_path, legacy_loaded, &err)) << err;
+
+  VisionConfig rt_loaded;
+  ASSERT_TRUE(LoadFromFile(cfg_path, &rt_loaded, &err)) << err;
+  const auto& rt_stages = rt_loaded.cameras.at("usb-port-1").pipeline_stages;
+  ASSERT_EQ(rt_stages.size(), 3u);
+  EXPECT_EQ(rt_stages[1].id, "note_color");
+  EXPECT_EQ(rt_stages[1].kind, "color");
+  EXPECT_DOUBLE_EQ(rt_stages[1].config["h_min"].get<double>(), 15.0);
+  EXPECT_EQ(rt_stages[2].id, "ml_obj");
+  EXPECT_FALSE(rt_stages[2].enabled);
+
+  // 3. Strict ImportJson rejects malformed pipeline_stages; lenient load warns
+  //    and skips bad stage entries while preserving valid sibling stages.
+  VisionConfig bad_cfg;
+  EXPECT_FALSE(ImportJsonString(
+      R"({"cameras":{"k":{"name":"c","pipeline_stages":[{"id":"bad","kind":""}]}}})",
+      &bad_cfg, &err));
+  {
+    std::ofstream out(cfg_path);
+    out << R"({
+      "schema_version": 1,
+      "cameras": {
+        "usb-port-1": {
+          "stable_key": "usb-port-1",
+          "name": "front-left",
+          "pipeline_stages": [
+            {"id": "bad", "kind": ""},
+            {"id": "good_color", "kind": "color", "enabled": true}
+          ]
+        }
+      }
+    })";
+  }
+  VisionConfig partial_loaded;
+  warnings.clear();
+  ASSERT_TRUE(LoadFromFileWithWarnings(cfg_path, &partial_loaded, &warnings, &err))
+      << err;
+  EXPECT_EQ(warnings.size(), 1u);
+  ASSERT_EQ(partial_loaded.cameras.at("usb-port-1").pipeline_stages.size(), 1u);
+  EXPECT_EQ(partial_loaded.cameras.at("usb-port-1").pipeline_stages[0].id,
+            "good_color");
+
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(RecordedCameraSourceTest,
+     DiscoverMultiCameraFallbackLoopAndManualPacing) {
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / "vision_recorded_src_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  const auto cam_model = gpu_apriltags::CameraModel::make_pinhole(
+      400.0, 400.0, 32.0, 24.0, 64, 48);
+  const auto ext_fl =
+      CameraExtrinsics::FromXyzYprDeg(0.25, 0.20, 0.50, 0.0, -5.0, 15.0);
+  const auto ext_fr =
+      CameraExtrinsics::FromXyzYprDeg(0.25, -0.20, 0.50, 0.0, -5.0, -15.0);
+
+  auto write_sidecar_frame = [&](const std::string& cam_name, uint32_t cam_id,
+                                 const CameraExtrinsics& ext, int64_t ts_ns,
+                                 uint8_t fill_px) {
+    PipelineConfig pcfg;
+    pcfg.camera_id = cam_id;
+    pcfg.camera_name = cam_name;
+    pcfg.camera_model = cam_model;
+    pcfg.extrinsics = ext;
+
+    FrameMetadata meta;
+    meta.camera_id = cam_id;
+    meta.capture_time_ns = ts_ns;
+    meta.width = 64;
+    meta.height = 48;
+    meta.stride = 64;
+    meta.format = PixelFormat::kGray8;
+    Frame f = Frame::Owned(meta, std::vector<uint8_t>(64 * 48, fill_px));
+
+    FrameResult res;
+    res.camera_id = cam_id;
+    res.camera_name = cam_name;
+    res.capture_time_ns = ts_ns;
+    res.width = 64;
+    res.height = 48;
+
+    FrameRecorder rec({.output_dir = tmp_dir});
+    ASSERT_TRUE(rec.WriteNow(f, res, pcfg, "sampled"));
+  };
+
+  // 1. Single-camera recording directory: DiscoverRecordedCameras + auto-fallback.
+  const auto single_dir = tmp_dir / "single";
+  {
+    std::filesystem::create_directories(single_dir);
+    PipelineConfig pcfg;
+    pcfg.camera_id = 7;
+    pcfg.camera_name = "only_cam";
+    pcfg.camera_model = cam_model;
+    pcfg.extrinsics = ext_fl;
+    FrameRecorder rec({.output_dir = single_dir});
+    for (int i = 0; i < 3; ++i) {
+      FrameMetadata meta;
+      meta.camera_id = 7;
+      meta.capture_time_ns = 1'000'000'000LL + i * 20'000'000LL;
+      meta.width = 64;
+      meta.height = 48;
+      meta.stride = 64;
+      Frame f = Frame::Owned(meta, std::vector<uint8_t>(64 * 48, 50 + i));
+      FrameResult res;
+      res.camera_id = 7;
+      res.camera_name = "only_cam";
+      res.capture_time_ns = meta.capture_time_ns;
+      res.width = 64;
+      res.height = 48;
+      ASSERT_TRUE(rec.WriteNow(f, res, pcfg, "sampled"));
+    }
+  }
+
+  std::string err;
+  const auto single_cams = DiscoverRecordedCameras(single_dir, &err);
+  ASSERT_EQ(single_cams.size(), 1u) << err;
+  EXPECT_EQ(single_cams[0].camera_name, "only_cam");
+  EXPECT_EQ(single_cams[0].frame_count, 3u);
+  EXPECT_EQ(single_cams[0].width, 64u);
+  EXPECT_EQ(single_cams[0].height, 48u);
+  EXPECT_NEAR(single_cams[0].estimated_fps, 50.0, 0.5);
+  ASSERT_TRUE(single_cams[0].camera_model.has_value());
+  ASSERT_TRUE(single_cams[0].extrinsics.has_value());
+  EXPECT_NEAR(single_cams[0].extrinsics->y_m, 0.20, 1e-6);
+
+  // Even when config.name differs, single-camera dir auto-falls back + loops.
+  int64_t sim_now = 50'000'000'000LL;
+  {
+    CameraSourceConfig scfg;
+    scfg.camera_id = 99;
+    scfg.name = "different_name";
+    scfg.width = 0;
+    scfg.height = 0;
+    scfg.device_path = std::string(kRecordingDevicePrefix) + single_dir.string();
+    RecordedCameraSource src(
+        scfg, RecordedCameraSource::Options{
+                  .pacing = RecordedCameraSource::Pacing::kManual,
+                  .host_clock = [&]() { return sim_now; },
+                  .loop = true,
+              });
+    std::vector<Frame> emitted;
+    src.SetFrameCallback([&](const Frame& f) { emitted.push_back(f.Clone()); });
+    ASSERT_TRUE(src.Start()) << src.last_error();
+    EXPECT_EQ(src.frame_count(), 3u);
+    EXPECT_EQ(src.clock_domain(), ClockDomain::kHostMonotonic);
+
+    EXPECT_TRUE(src.HasDueFrame(sim_now));
+    EXPECT_EQ(src.DeliverUntil(sim_now, 1), 1u);
+    sim_now += 20'000'000LL;
+    EXPECT_EQ(src.DeliverUntil(sim_now, 1), 1u);
+    sim_now += 20'000'000LL;
+    EXPECT_EQ(src.DeliverUntil(sim_now, 1), 1u);
+    // Advance past end_rel_ns (60ms from start) to trigger loop wrap + frame 0.
+    sim_now += 20'000'000LL;
+    EXPECT_EQ(src.DeliverUntil(sim_now, 1), 1u);
+    EXPECT_EQ(src.loop_count(), 1u);
+    ASSERT_EQ(emitted.size(), 4u);
+    EXPECT_EQ(emitted[0].capture_time_ns(), 50'000'000'000LL);
+    EXPECT_EQ(emitted[0].metadata().raw_timestamp_ns, 1'000'000'000LL);
+    EXPECT_EQ(emitted[1].capture_time_ns(), 50'020'000'000LL);
+    EXPECT_EQ(emitted[2].capture_time_ns(), 50'040'000'000LL);
+    // Wrapped frame must remain strictly monotonic on the node clock.
+    EXPECT_EQ(emitted[3].capture_time_ns(), 50'060'000'000LL);
+    EXPECT_EQ(emitted[3].metadata().raw_timestamp_ns, 1'000'000'000LL);
+    src.Stop();
+  }
+
+  // 2. Multi-camera directory: fails closed when ambiguous, selects cleanly
+  //    when recording_camera_name is set.
+  const auto multi_dir = tmp_dir / "multi";
+  {
+    std::filesystem::create_directories(multi_dir);
+    auto write_to = [&](const std::string& name, uint32_t cid,
+                        const CameraExtrinsics& ext, int64_t ts, uint8_t px) {
+      PipelineConfig pcfg;
+      pcfg.camera_id = cid;
+      pcfg.camera_name = name;
+      pcfg.camera_model = cam_model;
+      pcfg.extrinsics = ext;
+      FrameMetadata meta;
+      meta.camera_id = cid;
+      meta.capture_time_ns = ts;
+      meta.width = 64;
+      meta.height = 48;
+      meta.stride = 64;
+      Frame f = Frame::Owned(meta, std::vector<uint8_t>(64 * 48, px));
+      FrameResult res;
+      res.camera_id = cid;
+      res.camera_name = name;
+      res.capture_time_ns = ts;
+      res.width = 64;
+      res.height = 48;
+      FrameRecorder rec({.output_dir = multi_dir});
+      ASSERT_TRUE(rec.WriteNow(f, res, pcfg, "sampled"));
+    };
+    write_to("front_left", 0, ext_fl, 2'000'000'000LL, 11);
+    write_to("front_right", 1, ext_fr, 2'000'000'000LL, 22);
+    write_to("front_right", 1, ext_fr, 2'040'000'000LL, 23);
+  }
+  (void)write_sidecar_frame;
+
+  const auto multi_cams = DiscoverRecordedCameras(multi_dir, &err);
+  ASSERT_EQ(multi_cams.size(), 2u) << err;
+
+  {
+    CameraSourceConfig ambig_cfg;
+    ambig_cfg.camera_id = 99;
+    ambig_cfg.name = "unknown_cam";
+    ambig_cfg.width = 64;
+    ambig_cfg.height = 48;
+    ambig_cfg.device_path = multi_dir.string();
+    RecordedCameraSource ambig_src(
+        ambig_cfg, RecordedCameraSource::Pacing::kManual,
+        [&]() { return sim_now; });
+    EXPECT_FALSE(ambig_src.Start());
+    EXPECT_NE(ambig_src.last_error().find("front_left"), std::string::npos);
+    EXPECT_NE(ambig_src.last_error().find("front_right"), std::string::npos);
+  }
+
+  {
+    CameraSourceConfig sel_cfg;
+    sel_cfg.camera_id = 0;
+    sel_cfg.name = "ignored";
+    sel_cfg.width = 64;
+    sel_cfg.height = 48;
+    sel_cfg.device_path = multi_dir.string();
+    RecordedCameraSource sel_src(
+        sel_cfg, RecordedCameraSource::Options{
+                     .pacing = RecordedCameraSource::Pacing::kManual,
+                     .host_clock = [&]() { return sim_now; },
+                     .recording_camera_name = "front_right",
+                     .replay_fps = 100.0,
+                 });
+    std::vector<uint8_t> first_pixels;
+    sel_src.SetFrameCallback([&](const Frame& f) {
+      if (f.holds_image()) first_pixels.push_back(f.data()[0]);
+    });
+    ASSERT_TRUE(sel_src.Start()) << sel_src.last_error();
+    EXPECT_EQ(sel_src.frame_count(), 2u);
+    EXPECT_NEAR(sel_src.NegotiatedMode().fps, 100.0, 1e-6);
+    EXPECT_EQ(sel_src.DeliverUntil(sim_now, 1), 1u);
+    sim_now += 10'000'000LL;
+    EXPECT_EQ(sel_src.DeliverUntil(sim_now, 1), 1u);
+    ASSERT_EQ(first_pixels.size(), 2u);
+    EXPECT_EQ(first_pixels[0], 22);
+    EXPECT_EQ(first_pixels[1], 23);
+    sel_src.Stop();
+  }
+
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(CameraRunnerTest, NormalProcessingImuLookupAndLiveStageSwap) {
+  const auto layout = MakeDefaultDemoFieldLayout(0.1651);
+  const auto cam = gpu_apriltags::CameraModel::make_pinhole(
+      820.0, 820.0, 640.0, 360.0, 1280, 720);
+  const auto ext =
+      CameraExtrinsics::FromXyzYprDeg(0.25, -0.05, 0.50, 0.0, -4.0, 0.0);
+  const double true_yaw = 0.12;
+  const auto T_true = MakeFieldRobotPose(2.6, 3.9, true_yaw, 0.0);
+
+  std::vector<uint8_t> gray;
+  ASSERT_GE(RenderFieldTagsGray8(layout, cam, ext, T_true, gray).size(), 2u);
+
+  const auto rec_dir =
+      std::filesystem::temp_directory_path() / "vision_runner_rec_test";
+  std::filesystem::remove_all(rec_dir);
+  auto recorder = std::make_shared<FrameRecorder>(
+      FrameRecorder::Options{.output_dir = rec_dir, .sample_hz = 100.0});
+
+  int64_t queried_imu_ts = 0;
+  std::vector<CameraRunnerUpdate> updates;
+  std::mutex updates_mu;
+  std::condition_variable updates_cv;
+
+  CameraRunner::Config rcfg;
+  rcfg.pipeline_config.camera_id = 1;
+  rcfg.pipeline_config.camera_name = "front_left";
+  rcfg.pipeline_config.detector.backend = "cpu";
+  rcfg.pipeline_config.detector.min_decision_margin = 15.0;
+  rcfg.pipeline_config.camera_model = cam;
+  rcfg.pipeline_config.extrinsics = ext;
+  rcfg.pipeline_config.layout = layout;
+  rcfg.pipeline_config.latency_offset_ms = 2.0;
+  rcfg.recorder = recorder;
+  rcfg.auto_record = true;
+  rcfg.imu_lookup = [&](int64_t ts_ns) -> std::optional<gpu_apriltags::ImuPrior> {
+    queried_imu_ts = ts_ns;
+    return gpu_apriltags::ImuPrior::make_planar_floor_heading(
+        true_yaw, 0.02, 0.05, 0.0, 0.05);
+  };
+
+  CameraRunner runner(std::move(rcfg));
+  runner.SetOnFrameUpdate([&](const CameraRunnerUpdate& u) {
+    std::lock_guard lk(updates_mu);
+    updates.push_back(u);
+    updates_cv.notify_all();
+  });
+  ASSERT_TRUE(runner.Start());
+
+  FrameMetadata meta;
+  meta.camera_id = 1;
+  meta.sequence_number = 1;
+  meta.capture_time_ns = 1'000'000'000LL;
+  meta.timestamp_kind = TimestampKind::kStartOfExposure;
+  meta.exposure_ns = 6'000'000ULL;
+  meta.width = 1280;
+  meta.height = 720;
+  meta.stride = 1280;
+  meta.format = PixelFormat::kGray8;
+  Frame frame1 = Frame::Owned(meta, gray);
+
+  ASSERT_TRUE(runner.PublishFrame(frame1));
+  {
+    std::unique_lock lk(updates_mu);
+    ASSERT_TRUE(updates_cv.wait_for(lk, std::chrono::seconds(5),
+                                    [&]() { return updates.size() >= 1u; }));
+    EXPECT_EQ(queried_imu_ts, 1'001'000'000LL);
+    EXPECT_EQ(updates[0].frames_captured, 1u);
+    EXPECT_EQ(updates[0].frames_processed, 1u);
+    EXPECT_TRUE(updates[0].result.success);
+    EXPECT_TRUE(updates[0].result.pose.valid);
+    EXPECT_TRUE(updates[0].result.pose.used_imu_prior);
+    EXPECT_EQ(updates[0].result.capture_time_ns, 1'001'000'000LL);
+    EXPECT_TRUE(updates[0].result.objects.empty());
+    ASSERT_NE(updates[0].frame, nullptr);
+  }
+
+  // Live stage swap via runner.pipeline() adds StubMlBackend stage while running.
+  std::string err;
+  ASSERT_TRUE(runner.pipeline()->ConfigureStagesFromSpecs(
+      {
+          PipelineStageSpec{.id = "apriltag", .kind = "apriltag", .enabled = true},
+          PipelineStageSpec{
+              .id = "ml",
+              .kind = "ml_object",
+              .enabled = true,
+              .config = {{"runtime", "stub"},
+                         {"options",
+                          {{"detections",
+                            nlohmann::json::array({{
+                                {"class_id", 0},
+                                {"label", "coral"},
+                                {"confidence", 0.95},
+                                {"bbox_norm", {0.2, 0.3, 0.1, 0.1}},
+                            }})}}}},
+          },
+      },
+      &err))
+      << err;
+
+  meta.sequence_number = 2;
+  meta.capture_time_ns = 1'050'000'000LL;
+  ASSERT_TRUE(runner.PublishFrame(Frame::Owned(meta, gray)));
+  {
+    std::unique_lock lk(updates_mu);
+    ASSERT_TRUE(updates_cv.wait_for(lk, std::chrono::seconds(5),
+                                    [&]() { return updates.size() >= 2u; }));
+    EXPECT_EQ(updates[1].frames_processed, 2u);
+    EXPECT_TRUE(updates[1].result.pose.valid);
+    ASSERT_EQ(updates[1].result.objects.size(), 1u);
+    EXPECT_EQ(updates[1].result.objects[0].label, "coral");
+  }
+
+  runner.Stop();
+  recorder->Flush();
+  EXPECT_GE(recorder->frames_written(), 1u);
+  std::filesystem::remove_all(rec_dir);
+}
+
+TEST(CameraRunnerTest, StartupRecoveryGraceAndStallTracking) {
+  struct GraceMockSource final : public CameraSource {
+    std::atomic<bool> running{false};
+    std::atomic<bool> connected{false};
+    std::atomic<bool> starting{true};
+    std::atomic<bool> recovering{false};
+    FrameCallback fcb;
+    ConnectionCallback ccb;
+
+    uint32_t camera_id() const override { return 0; }
+    std::string device_id() const override { return "mock:grace"; }
+    std::string name() const override { return "grace"; }
+    std::vector<CameraMode> SupportedModes() const override {
+      return {CurrentMode()};
+    }
+    CameraMode CurrentMode() const override {
+      return {64, 48, 30.0, PixelFormat::kGray8};
+    }
+    bool SetMode(const CameraMode&) override { return true; }
+    CameraControls GetControls() const override { return {}; }
+    bool SetControls(const CameraControls&) override { return true; }
+    void SetFrameCallback(FrameCallback cb) override { fcb = std::move(cb); }
+    void SetConnectionCallback(ConnectionCallback cb) override {
+      ccb = std::move(cb);
+    }
+    bool Start() override {
+      running = true;
+      connected = true;
+      return true;
+    }
+    void Stop() override {
+      running = false;
+      connected = false;
+    }
+    bool IsRunning() const override { return running; }
+    bool IsConnected() const override { return connected; }
+    bool IsStarting() const override { return starting; }
+    bool IsRecovering() const override { return recovering; }
+  };
+
+  int64_t now_ns = 1'000'000'000LL;
+  auto mock = std::make_unique<GraceMockSource>();
+  auto* mock_ptr = mock.get();
+
+  CameraRunner::Config rcfg;
+  rcfg.pipeline_config.detector.backend = "cpu";
+  rcfg.pipeline_config.camera_model =
+      gpu_apriltags::CameraModel::make_pinhole(100.0, 100.0, 32.0, 24.0, 64, 48);
+  rcfg.initial_source = std::move(mock);
+  rcfg.clock_fn = [&]() { return now_ns; };
+  rcfg.frame_timeout_ns = 500'000'000LL;
+  rcfg.first_frame_timeout_ns = 3'000'000'000LL;
+  rcfg.startup_grace_ns = 5'000'000'000LL;
+
+  CameraRunner runner(std::move(rcfg));
+  runner.WithSource([](CameraSource* s) {
+    ASSERT_NE(s, nullptr);
+    s->Start();
+  });
+
+  // 1. IsStarting() extends grace to startup_grace_ns (5 s).
+  EXPECT_TRUE(runner.IsStarting());
+  EXPECT_FALSE(runner.IsRecovering());
+  EXPECT_FALSE(runner.IsStalled(now_ns + 4'000'000'000LL));
+  EXPECT_TRUE(runner.IsStalled(now_ns + 5'500'000'000LL));
+
+  // 2. Once connected & IsRecovering() == true, IsStalled() never trips.
+  mock_ptr->starting = false;
+  mock_ptr->recovering = true;
+  EXPECT_FALSE(runner.IsStarting());
+  EXPECT_TRUE(runner.IsRecovering());
+  EXPECT_FALSE(runner.IsStalled(now_ns + 10'000'000'000LL));
+
+  // 3. Deliver a frame, end recovery, and verify normal 500 ms frame timeout.
+  mock_ptr->recovering = false;
+  now_ns += 1'000'000'000LL;
+  FrameMetadata meta;
+  meta.width = 64;
+  meta.height = 48;
+  meta.stride = 64;
+  meta.capture_time_ns = now_ns;
+  mock_ptr->fcb(Frame::Owned(meta, std::vector<uint8_t>(64 * 48, 100)));
+  EXPECT_FALSE(runner.IsStalled(now_ns + 200'000'000LL));
+  EXPECT_TRUE(runner.IsStalled(now_ns + 600'000'000LL));
+  runner.Stop();
+}
+
+TEST(CameraRunnerTest, BoundedStopDetachesWedgedSourceAndClearsCallbacks) {
+  struct WedgedSource final : public CameraSource {
+    std::shared_future<void> release_stop;
+    std::promise<void> entered_stop;
+    std::atomic<bool> stop_called{false};
+    std::atomic<bool> destroyed{false};
+    std::atomic<bool> running{false};
+
+    WedgedSource(std::shared_future<void> rel)
+        : release_stop(std::move(rel)) {}
+    ~WedgedSource() override { destroyed = true; }
+
+    uint32_t camera_id() const override { return 0; }
+    std::string device_id() const override { return "mock:wedged"; }
+    std::string name() const override { return "wedged"; }
+    std::vector<CameraMode> SupportedModes() const override {
+      return {CurrentMode()};
+    }
+    CameraMode CurrentMode() const override {
+      return {64, 48, 30.0, PixelFormat::kGray8};
+    }
+    bool SetMode(const CameraMode&) override { return true; }
+    CameraControls GetControls() const override { return {}; }
+    bool SetControls(const CameraControls&) override { return true; }
+    void SetFrameCallback(FrameCallback) override {}
+    void SetConnectionCallback(ConnectionCallback) override {}
+    bool Start() override {
+      running = true;
+      return true;
+    }
+    void Stop() override {
+      running = false;
+      if (!stop_called.exchange(true)) {
+        entered_stop.set_value();
+      }
+      release_stop.wait();
+    }
+    bool IsRunning() const override { return running; }
+    bool IsConnected() const override { return running; }
+  };
+
+  std::promise<void> release_promise;
+  auto release_future = release_promise.get_future().share();
+  auto wedged = std::make_unique<WedgedSource>(release_future);
+  auto entered_future = wedged->entered_stop.get_future();
+
+  auto callback_sentinel = std::make_shared<int>(42);
+  {
+    CameraRunner::Config rcfg;
+    rcfg.pipeline_config.detector.backend = "cpu";
+    rcfg.pipeline_config.camera_model =
+        gpu_apriltags::CameraModel::make_pinhole(100.0, 100.0, 32.0, 24.0, 64, 48);
+    rcfg.initial_source = std::move(wedged);
+    rcfg.stop_timeout_ms = 50;
+    rcfg.imu_lookup = [callback_sentinel](int64_t) {
+      return std::optional<gpu_apriltags::ImuPrior>{};
+    };
+
+    CameraRunner runner(std::move(rcfg));
+    runner.SetOnFrameUpdate([callback_sentinel](const CameraRunnerUpdate&) {});
+    runner.SetOnDimensionChange([callback_sentinel](uint32_t, uint32_t) {});
+    runner.SetOnConnectionEvent(
+        [callback_sentinel](ConnectionState, std::string_view) {});
+    EXPECT_GT(callback_sentinel.use_count(), 1);
+    ASSERT_TRUE(runner.Start());
+
+    const auto t0 = std::chrono::steady_clock::now();
+    runner.Stop(50);
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0)
+            .count();
+    EXPECT_LT(elapsed_ms, 500);
+    entered_future.wait();
+
+    // All caller callbacks must have been cleared synchronously under lock before
+    // Stop() returned, even while the wedged SourceHolder is still blocked.
+    EXPECT_EQ(callback_sentinel.use_count(), 1);
+  }
+
+  // CameraRunner is destroyed while WedgedSource::Stop() is still blocked.
+  EXPECT_EQ(callback_sentinel.use_count(), 1);
+
+  // Release the wedged source cleanly before test exit.
+  release_promise.set_value();
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
 }
 
 }  // namespace

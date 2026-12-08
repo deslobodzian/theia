@@ -671,6 +671,47 @@ bool StreamSettingsFromJson(const nlohmann::json& j, StreamSettings* out,
   return true;
 }
 
+bool PipelineStageSpecFromJson(const nlohmann::json& j, PipelineStageSpec* out,
+                               std::string* error) {
+  if (!out) return false;
+  if (!j.is_object()) {
+    if (error) *error = "pipeline stage spec must be a JSON object";
+    return false;
+  }
+  PipelineStageSpec spec;
+  if (!j.contains("kind") || !j["kind"].is_string() ||
+      j["kind"].get<std::string>().empty()) {
+    if (error) *error = "pipeline stage kind must be a non-empty string";
+    return false;
+  }
+  spec.kind = j["kind"].get<std::string>();
+  if (j.contains("id")) {
+    if (!j["id"].is_string() || j["id"].get<std::string>().empty()) {
+      if (error) *error = "pipeline stage id must be a non-empty string";
+      return false;
+    }
+    spec.id = j["id"].get<std::string>();
+  } else {
+    spec.id = spec.kind;
+  }
+  if (j.contains("enabled")) {
+    if (!j["enabled"].is_boolean()) {
+      if (error) *error = "pipeline stage enabled must be boolean";
+      return false;
+    }
+    spec.enabled = j["enabled"].get<bool>();
+  }
+  if (j.contains("config")) {
+    if (!j["config"].is_object()) {
+      if (error) *error = "pipeline stage config must be a JSON object";
+      return false;
+    }
+    spec.config = j["config"];
+  }
+  *out = std::move(spec);
+  return true;
+}
+
 nlohmann::json CalibrationRecord::ToJson() const {
   nlohmann::json j = CameraModelToJson(camera_model);
   j["camera_model"] = CameraModelToJson(camera_model);
@@ -990,6 +1031,10 @@ nlohmann::json CameraConfigEntry::ToJson() const {
   for (const auto& [res_key, rec] : calibrations) {
     cals[res_key] = rec.ToJson();
   }
+  nlohmann::json stages = nlohmann::json::array();
+  for (const auto& s : pipeline_stages) {
+    stages.push_back(s.ToJson());
+  }
   return {
       {"stable_key", stable_key},
       {"name", name},
@@ -998,6 +1043,7 @@ nlohmann::json CameraConfigEntry::ToJson() const {
       {"requested_mode", CameraModeToJson(requested_mode)},
       {"controls", CameraControlsToJson(controls)},
       {"detector", detector.ToJson()},
+      {"pipeline_stages", std::move(stages)},
       {"stream", stream.ToJson()},
       {"extrinsics", (!extrinsics_valid && raw_invalid_extrinsics.has_value())
                          ? *raw_invalid_extrinsics
@@ -1064,6 +1110,26 @@ bool CameraConfigEntryFromJson(const nlohmann::json& j, CameraConfigEntry* out,
     } catch (const std::exception& ex) {
       if (error) *error = std::string("invalid camera.detector: ") + ex.what();
       return false;
+    }
+  }
+  if (j.contains("pipeline_stages")) {
+    if (!j["pipeline_stages"].is_array()) {
+      if (error) *error = "camera.pipeline_stages must be a JSON array";
+      return false;
+    }
+    e.pipeline_stages.clear();
+    for (size_t i = 0; i < j["pipeline_stages"].size(); ++i) {
+      PipelineStageSpec spec;
+      std::string stage_err;
+      if (!PipelineStageSpecFromJson(j["pipeline_stages"][i], &spec,
+                                     &stage_err)) {
+        if (error) {
+          *error = "camera.pipeline_stages[" + std::to_string(i) +
+                   "]: " + stage_err;
+        }
+        return false;
+      }
+      e.pipeline_stages.push_back(std::move(spec));
     }
   }
   if (j.contains("stream")) {
@@ -1716,6 +1782,32 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
               entry.detector = DetectorSettings{};
               warn("cameras[" + key + "].detector invalid (" + ex.what() +
                    "); reset to defaults");
+            }
+          }
+        }
+        if (jc.contains("pipeline_stages")) {
+          const auto& jps = jc["pipeline_stages"];
+          if (!jps.is_array()) {
+            warn("cameras[" + key +
+                 "].pipeline_stages must be array; reset to [apriltag]");
+          } else {
+            std::vector<PipelineStageSpec> parsed_stages;
+            for (size_t i = 0; i < jps.size(); ++i) {
+              PipelineStageSpec spec;
+              std::string stage_err;
+              if (!PipelineStageSpecFromJson(jps[i], &spec, &stage_err)) {
+                warn("cameras[" + key + "].pipeline_stages[" +
+                     std::to_string(i) + "] invalid (" + stage_err +
+                     "); skipped");
+                continue;
+              }
+              parsed_stages.push_back(std::move(spec));
+            }
+            if (!jps.empty() && parsed_stages.empty()) {
+              warn("cameras[" + key +
+                   "].pipeline_stages had no valid stages; reset to [apriltag]");
+            } else {
+              entry.pipeline_stages = std::move(parsed_stages);
             }
           }
         }

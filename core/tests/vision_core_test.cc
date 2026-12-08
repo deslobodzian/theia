@@ -8,10 +8,16 @@
 #include <thread>
 #include <vector>
 
+#include "core/backends/apriltag_stage.hpp"
+#include "core/backends/color_blob_stage.hpp"
+#include "core/backends/ml_object_stage.hpp"
+#include "core/backends/ml_stub_backend.hpp"
 #include "core/capture/camera_factory.hpp"
 #include "core/detector.hpp"
 #include "core/field_layout.hpp"
 #include "core/frame.hpp"
+#include "core/ml_backend.hpp"
+#include "core/pipeline_stage.hpp"
 #include "core/recording.hpp"
 
 namespace vision {
@@ -574,6 +580,380 @@ TEST(PipelineTest, CaptureMidpointAndLatencyOffsetInProcessFrame) {
     EXPECT_EQ(res.capture_time_ns, 100'000'000LL);
     EXPECT_EQ(res.pose.timestamp_ns, 100'000'000LL);
   }
+}
+
+TEST(PipelineStageTest, ColorBlobStageDetectsHsvRedWrapRgbAndLuma) {
+  // 160x120 RGB8 frame with:
+  //   - A 30x20 orange rectangle at (20, 30) (HSV H~25, S~255, V~255)
+  //   - A 20x20 red rectangle at (100, 50) (HSV H=0 / 355 wrap-around)
+  //   - A tiny 2x2 orange speck at (5, 5) below min_area_px
+  const uint32_t w = 160;
+  const uint32_t h = 120;
+  std::vector<uint8_t> rgb(static_cast<size_t>(w) * h * 3, 20);
+  auto paint_rect = [&](uint32_t rx, uint32_t ry, uint32_t rw, uint32_t rh,
+                        uint8_t r, uint8_t g, uint8_t b) {
+    for (uint32_t y = ry; y < ry + rh; ++y) {
+      for (uint32_t x = rx; x < rx + rw; ++x) {
+        const size_t idx = (static_cast<size_t>(y) * w + x) * 3;
+        rgb[idx + 0] = r;
+        rgb[idx + 1] = g;
+        rgb[idx + 2] = b;
+      }
+    }
+  };
+  paint_rect(20, 30, 30, 20, 255, 110, 0);
+  paint_rect(5, 5, 2, 2, 255, 110, 0);
+  paint_rect(100, 50, 20, 20, 250, 10, 20);
+
+  FrameMetadata meta;
+  meta.width = w;
+  meta.height = h;
+  meta.stride = w * 3;
+  meta.format = PixelFormat::kRgb8;
+  meta.capture_time_ns = 1'000'000LL;
+  Frame frame = Frame::Owned(meta, std::move(rgb));
+
+  const auto cam = gpu_apriltags::CameraModel::make_pinhole(
+      400.0, 400.0, 80.0, 60.0, 160, 120);
+  const CameraExtrinsics ext{};
+  const FieldLayout layout{};
+  std::vector<uint8_t> gray_scratch;
+  const uint8_t* gray = frame.AsGray8(gray_scratch);
+  StageContext ctx{
+      .frame = frame,
+      .gray8 = gray,
+      .gray_stride = w,
+      .camera_model = cam,
+      .extrinsics = ext,
+      .layout = layout,
+      .calibrated = false,
+      .effective_capture_ns = 1'000'000LL,
+  };
+
+  // Orange HSV stage filters out the 2x2 speck and finds the 30x20 blob.
+  ColorBlobStage orange_stage("orange_note");
+  orange_stage.Configure({
+      {"label", "note"},
+      {"class_id", 2},
+      {"color_space", "hsv"},
+      {"h_min", 15.0},
+      {"h_max", 40.0},
+      {"s_min", 180},
+      {"v_min", 150},
+      {"min_area_px", 100},
+  });
+  FrameResult res;
+  orange_stage.Process(ctx, res);
+  ASSERT_EQ(res.objects.size(), 1u);
+  const auto& det = res.objects[0];
+  EXPECT_EQ(det.kind, DetectionKind::kColorBlob);
+  EXPECT_EQ(det.id, 2);
+  EXPECT_EQ(det.label, "note");
+  EXPECT_DOUBLE_EQ(det.bbox_px[0], 20.0);
+  EXPECT_DOUBLE_EQ(det.bbox_px[1], 30.0);
+  EXPECT_DOUBLE_EQ(det.bbox_px[2], 30.0);
+  EXPECT_DOUBLE_EQ(det.bbox_px[3], 20.0);
+  EXPECT_NEAR(det.bbox_norm[0], 20.0 / 160.0, 1e-6);
+  EXPECT_NEAR(det.bbox_norm[1], 30.0 / 120.0, 1e-6);
+  EXPECT_NEAR(det.bbox_norm[2], 30.0 / 160.0, 1e-6);
+  EXPECT_NEAR(det.bbox_norm[3], 20.0 / 120.0, 1e-6);
+  EXPECT_DOUBLE_EQ(det.metrics.at("area_px"), 600.0);
+  EXPECT_NEAR(det.confidence, 1.0, 1e-6);
+  ASSERT_EQ(det.points_px.size(), 1u);
+  EXPECT_NEAR(det.points_px[0][0], 35.0, 1e-6);
+  EXPECT_NEAR(det.points_px[0][1], 40.0, 1e-6);
+
+  // Red HSV wrap-around stage (h_min > h_max).
+  ColorBlobStage red_stage("red_target");
+  red_stage.Configure({
+      {"label", "red_zone"},
+      {"color_space", "hsv"},
+      {"h_min", 340.0},
+      {"h_max", 15.0},
+      {"s_min", 150},
+      {"v_min", 150},
+      {"min_area_px", 100},
+  });
+  FrameResult red_res;
+  red_stage.Process(ctx, red_res);
+  ASSERT_EQ(red_res.objects.size(), 1u);
+  EXPECT_EQ(red_res.objects[0].label, "red_zone");
+  EXPECT_DOUBLE_EQ(red_res.objects[0].bbox_px[0], 100.0);
+  EXPECT_DOUBLE_EQ(red_res.objects[0].bbox_px[1], 50.0);
+
+  // Luma stage on Gray8 frame.
+  FrameMetadata gmeta = meta;
+  gmeta.format = PixelFormat::kGray8;
+  gmeta.stride = w;
+  std::vector<uint8_t> gpx(w * h, 10);
+  for (uint32_t y = 10; y < 30; ++y) {
+    for (uint32_t x = 40; x < 70; ++x) {
+      gpx[y * w + x] = 240;
+    }
+  }
+  Frame gframe = Frame::Owned(gmeta, std::move(gpx));
+  StageContext gctx{
+      .frame = gframe,
+      .gray8 = gframe.data(),
+      .gray_stride = w,
+      .camera_model = cam,
+      .extrinsics = ext,
+      .layout = layout,
+      .calibrated = false,
+      .effective_capture_ns = 1'000'000LL,
+  };
+  ColorBlobStage luma_stage("bright");
+  luma_stage.Configure({
+      {"label", "retroreflective"},
+      {"color_space", "luma"},
+      {"luma_min", 200},
+      {"min_area_px", 100},
+  });
+  FrameResult lres;
+  luma_stage.Process(gctx, lres);
+  ASSERT_EQ(lres.objects.size(), 1u);
+  EXPECT_EQ(lres.objects[0].label, "retroreflective");
+  EXPECT_DOUBLE_EQ(lres.objects[0].metrics.at("area_px"), 600.0);
+}
+
+TEST(PipelineStageTest, MlBackendRegistryStubAndMlObjectStage) {
+  // Unregistered runtime fails closed with nullptr.
+  EXPECT_EQ(CreateMlBackend("nonexistent_ml_runtime"), nullptr);
+
+  // Stub backend creates cleanly and filters by confidence_threshold.
+  auto stub = CreateMlBackend("stub");
+  ASSERT_NE(stub, nullptr);
+  EXPECT_EQ(stub->name(), "stub-ml");
+
+  MlObjectStage ml_stage("gamepiece_ml");
+  ml_stage.Configure({
+      {"runtime", "stub"},
+      {"model_path", "models/note.mlpackage"},
+      {"input_width", 320},
+      {"input_height", 320},
+      {"labels", {"coral", "algae"}},
+      {"confidence_threshold", 0.6},
+      {"options",
+       {{"detections",
+         {{{"class_id", 0},
+           {"confidence", 0.45},
+           {"bbox_norm", {0.1, 0.1, 0.1, 0.1}}},
+          {{"class_id", 1},
+           {"confidence", 0.85},
+           {"bbox_norm", {0.25, 0.5, 0.2, 0.25}}},
+          {{"class_id", 0},
+           {"label", "coral_kp"},
+           {"confidence", 0.92},
+           {"bbox_norm", {0.5, 0.25, 0.1, 0.2}},
+           {"keypoints_norm", {{0.55, 0.35}}}}}}}},
+  });
+
+  FrameMetadata meta;
+  meta.width = 640;
+  meta.height = 480;
+  meta.stride = 640;
+  meta.format = PixelFormat::kGray8;
+  Frame frame = Frame::Owned(meta, std::vector<uint8_t>(640 * 480, 64));
+  const auto cam = gpu_apriltags::CameraModel::make_pinhole(
+      500.0, 500.0, 320.0, 240.0, 640, 480);
+  const CameraExtrinsics ext{};
+  const FieldLayout layout{};
+  StageContext ctx{
+      .frame = frame,
+      .gray8 = frame.data(),
+      .gray_stride = 640,
+      .camera_model = cam,
+      .extrinsics = ext,
+      .layout = layout,
+      .calibrated = false,
+      .effective_capture_ns = 2'000'000LL,
+  };
+
+  FrameResult res;
+  ml_stage.Process(ctx, res);
+  ASSERT_EQ(res.objects.size(), 2u);
+  EXPECT_EQ(res.objects[0].kind, DetectionKind::kObject2D);
+  EXPECT_EQ(res.objects[0].label, "algae");
+  EXPECT_NEAR(res.objects[0].bbox_px[0], 160.0, 1e-6);
+  EXPECT_NEAR(res.objects[0].bbox_px[1], 240.0, 1e-6);
+  EXPECT_NEAR(res.objects[0].bbox_px[2], 128.0, 1e-6);
+  EXPECT_NEAR(res.objects[0].bbox_px[3], 120.0, 1e-6);
+  EXPECT_NEAR(res.objects[0].bbox_norm[0], 0.25, 1e-6);
+
+  EXPECT_EQ(res.objects[1].kind, DetectionKind::kKeypoints);
+  EXPECT_EQ(res.objects[1].label, "coral_kp");
+  ASSERT_EQ(res.objects[1].points_px.size(), 1u);
+  EXPECT_NEAR(res.objects[1].points_px[0][0], 0.55 * 640.0, 1e-6);
+  EXPECT_NEAR(res.objects[1].points_px[0][1], 0.35 * 480.0, 1e-6);
+
+  const auto json = res.ToJson();
+  ASSERT_EQ(json["objects"].size(), 2u);
+  EXPECT_NEAR(json["objects"][0]["bbox_norm"][0].get<double>(), 0.25, 1e-6);
+
+  // Custom backend registration via RegisterMlBackendFactory.
+  struct CustomMlBackend final : public MlInferenceBackend {
+    std::string name() const override { return "custom-onnx-mock"; }
+    bool Load(const MlModelSpec&, std::string*) override { return true; }
+    bool Infer(const Frame&, std::vector<MlRawDetection>& out,
+               std::string*) override {
+      out.push_back(MlRawDetection{
+          .class_id = 3,
+          .label = "custom_obj",
+          .confidence = 0.99,
+          .bbox_norm = {0.1, 0.2, 0.3, 0.4},
+      });
+      return true;
+    }
+  };
+  RegisterMlBackendFactory("onnx_mock", []() {
+    return std::make_unique<CustomMlBackend>();
+  });
+  auto custom_backend = CreateMlBackend("onnx_mock");
+  ASSERT_NE(custom_backend, nullptr);
+  EXPECT_EQ(custom_backend->name(), "custom-onnx-mock");
+}
+
+TEST(PipelineStageTest, LiveStageSwappingAndCustomStageFactory) {
+  const auto layout = MakeDefaultDemoFieldLayout(0.1651);
+  const auto cam = gpu_apriltags::CameraModel::make_pinhole(
+      820.0, 820.0, 640.0, 360.0, 1280, 720);
+  const auto ext =
+      CameraExtrinsics::FromXyzYprDeg(0.25, -0.05, 0.50, 0.0, -4.0, 0.0);
+  const auto T_true = MakeFieldRobotPose(2.6, 3.9, 0.12, 0.0);
+
+  std::vector<uint8_t> gray;
+  ASSERT_GE(RenderFieldTagsGray8(layout, cam, ext, T_true, gray).size(), 2u);
+  // Paint a bright 40x40 region in the bottom corner for luma ColorBlobStage.
+  for (uint32_t y = 640; y < 680; ++y) {
+    for (uint32_t x = 40; x < 80; ++x) {
+      gray[y * 1280 + x] = 250;
+    }
+  }
+
+  FrameMetadata meta;
+  meta.width = 1280;
+  meta.height = 720;
+  meta.stride = 1280;
+  meta.format = PixelFormat::kGray8;
+  meta.capture_time_ns = 500'000'000LL;
+  Frame frame = Frame::Owned(meta, std::move(gray));
+
+  PipelineConfig cfg;
+  cfg.detector.backend = "cpu";
+  cfg.detector.min_decision_margin = 15.0;
+  cfg.camera_model = cam;
+  cfg.extrinsics = ext;
+  cfg.layout = layout;
+  VisionPipeline pipeline(cfg);
+
+  // Register a custom stage factory on this pipeline instance.
+  class CustomRingStage final : public PipelineStage {
+   public:
+    explicit CustomRingStage(std::string id) : id_(std::move(id)) {}
+    std::string id() const override { return id_; }
+    std::string kind() const override { return "custom_ring"; }
+    void Configure(const nlohmann::json& c) override {
+      if (c.contains("tag")) tag_ = c["tag"].get<std::string>();
+    }
+    void Process(const StageContext&, FrameResult& in_out) override {
+      GenericDetection d;
+      d.kind = DetectionKind::kCustom;
+      d.label = tag_;
+      d.confidence = 0.77;
+      in_out.objects.push_back(std::move(d));
+    }
+   private:
+    std::string id_;
+    std::string tag_{"ring"};
+  };
+
+  pipeline.RegisterStageFactory(
+      "custom_ring", [](const PipelineStageSpec& spec) {
+        auto s = std::make_shared<CustomRingStage>(spec.id);
+        s->Configure(spec.config);
+        return s;
+      });
+
+  // 1. Default [apriltag] stage runs tags + pose only.
+  const auto r1 = pipeline.ProcessFrame(frame);
+  ASSERT_TRUE(r1.success);
+  ASSERT_TRUE(r1.pose.valid);
+  EXPECT_GE(r1.tags.size(), 2u);
+  EXPECT_TRUE(r1.objects.empty());
+
+  // 2. Swap to [apriltag, color, ml_object, custom_ring].
+  std::string err;
+  ASSERT_TRUE(pipeline.ConfigureStagesFromSpecs(
+      {
+          PipelineStageSpec{.id = "apriltag", .kind = "apriltag", .enabled = true},
+          PipelineStageSpec{.id = "bright_blob",
+                            .kind = "color",
+                            .enabled = true,
+                            .config = {{"color_space", "luma"},
+                                       {"luma_min", 245},
+                                       {"min_area_px", 500},
+                                       {"label", "bright_patch"}}},
+          PipelineStageSpec{.id = "ml",
+                            .kind = "ml_object",
+                            .enabled = true,
+                            .config = {{"runtime", "stub"},
+                                       {"options",
+                                        {{"detections",
+                                          nlohmann::json::array({{
+                                              {"class_id", 0},
+                                              {"label", "stub_gp"},
+                                              {"confidence", 0.9},
+                                              {"bbox_norm", {0.1, 0.2, 0.1, 0.1}},
+                                          }})}}}}},
+          PipelineStageSpec{.id = "ring",
+                            .kind = "custom_ring",
+                            .enabled = true,
+                            .config = {{"tag", "custom_ring_hit"}}},
+      },
+      &err))
+      << err;
+
+  const auto r2 = pipeline.ProcessFrame(frame);
+  ASSERT_TRUE(r2.success);
+  ASSERT_TRUE(r2.pose.valid);
+  EXPECT_GE(r2.tags.size(), 2u);
+  ASSERT_GE(r2.objects.size(), 3u);
+  bool saw_blob = false, saw_ml = false, saw_custom = false;
+  for (const auto& o : r2.objects) {
+    if (o.kind == DetectionKind::kColorBlob && o.label == "bright_patch") {
+      saw_blob = true;
+    } else if (o.kind == DetectionKind::kObject2D && o.label == "stub_gp") {
+      saw_ml = true;
+    } else if (o.kind == DetectionKind::kCustom &&
+               o.label == "custom_ring_hit") {
+      saw_custom = true;
+    }
+  }
+  EXPECT_TRUE(saw_blob);
+  EXPECT_TRUE(saw_ml);
+  EXPECT_TRUE(saw_custom);
+
+  // 3. Invalid stage spec fails closed without dropping active stages.
+  EXPECT_FALSE(pipeline.ConfigureStagesFromSpecs(
+      {PipelineStageSpec{.id = "bad", .kind = "unknown_stage_kind"}}, &err));
+  EXPECT_FALSE(err.empty());
+  EXPECT_EQ(pipeline.GetStagesSnapshot().size(), 4u);
+
+  // 4. Swap via SetStages to [color] only (no apriltag stage).
+  auto color_only = std::make_shared<ColorBlobStage>("color_only");
+  color_only->Configure({{"color_space", "luma"},
+                         {"luma_min", 245},
+                         {"min_area_px", 500},
+                         {"label", "only_blob"}});
+  pipeline.SetStages({color_only});
+  EXPECT_EQ(pipeline.ActiveBackendName(), "none");
+
+  const auto r3 = pipeline.ProcessFrame(frame);
+  ASSERT_TRUE(r3.success);
+  EXPECT_TRUE(r3.tags.empty());
+  EXPECT_FALSE(r3.pose.valid);
+  ASSERT_GE(r3.objects.size(), 1u);
+  EXPECT_EQ(r3.objects[0].label, "only_blob");
 }
 
 }  // namespace
