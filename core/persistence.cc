@@ -617,6 +617,40 @@ bool CameraExtrinsicsFromJson(const nlohmann::json& j, CameraExtrinsics* out,
   return true;
 }
 
+bool ApplyCameraExtrinsicsUpdate(const nlohmann::json& j,
+                                 CameraConfigEntry* entry,
+                                 std::string* error) {
+  if (!entry) return false;
+  if (!j.is_object()) {
+    if (error) *error = "extrinsics must be a JSON object";
+    return false;
+  }
+  if (!entry->extrinsics_valid) {
+    const bool has_x = j.contains("x_m");
+    const bool has_y = j.contains("y_m");
+    const bool has_z = j.contains("z_m");
+    const bool has_roll = j.contains("roll_rad") || j.contains("roll_deg");
+    const bool has_pitch = j.contains("pitch_rad") || j.contains("pitch_deg");
+    const bool has_yaw = j.contains("yaw_rad") || j.contains("yaw_deg");
+    if (!has_x || !has_y || !has_z || !has_roll || !has_pitch || !has_yaw) {
+      if (error) {
+        *error =
+            "camera extrinsics are invalid; clearing invalid state requires "
+            "all six fields (x_m, y_m, z_m, roll, pitch, yaw)";
+      }
+      return false;
+    }
+  }
+  CameraExtrinsics next = entry->extrinsics;
+  if (!CameraExtrinsicsFromJson(j, &next, error)) {
+    return false;
+  }
+  entry->extrinsics = next;
+  entry->extrinsics_valid = true;
+  entry->raw_invalid_extrinsics.reset();
+  return true;
+}
+
 nlohmann::json StreamSettings::ToJson() const {
   return {
       {"enabled", enabled},

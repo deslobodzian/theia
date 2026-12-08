@@ -1549,6 +1549,23 @@ TEST(VisionServerTest, PartialConfigWarningsFailedExplicitLayoutAndCliNt4Overrid
     EXPECT_EQ(st["fusion"]["per_camera_poses"][0]["exclude_reason"],
               "invalid_extrinsics");
 
+    // Partial mount edits while extrinsics_valid=false must be rejected on BOTH
+    // /extrinsics and /config routes so default-substituted fields are never
+    // silently promoted to valid.
+    for (const auto& [route, payload] : std::vector<std::pair<std::string, std::string>>{
+             {"/api/cameras/usb-macmini-port1/extrinsics", R"({"yaw_deg":5.0})"},
+             {"/api/cameras/usb-macmini-port1/extrinsics", R"({})"},
+             {"/api/cameras/usb-macmini-port1/config", R"({"extrinsics":{"yaw_deg":5.0}})"},
+             {"/api/cameras/usb-macmini-port1/config", R"({"extrinsics":{}})"},
+         }) {
+      auto bad_patch = DoHttp(srv.bound_port(), "POST", route, payload);
+      EXPECT_EQ(bad_patch.status, 400) << route << " " << payload;
+      auto check_st = nlohmann::json::parse(
+          DoHttp(srv.bound_port(), "GET", "/api/state").body);
+      EXPECT_FALSE(check_st["cameras"][0]["extrinsics_valid"].get<bool>())
+          << route << " " << payload;
+    }
+
     // Saving valid finite extrinsics via /api/cameras/<key>/extrinsics sets
     // extrinsics_valid = true and re-enables pose solving & fusion!
     auto ext_resp = DoHttp(

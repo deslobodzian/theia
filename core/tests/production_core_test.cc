@@ -2271,6 +2271,33 @@ TEST(PersistenceTest, InvalidExtrinsicsPersistsAcrossSaveAndReload) {
   EXPECT_NEAR(repaired_json.at("extrinsics").at("x_m").get<double>(), 0.25,
               1e-9);
 
+  // ApplyCameraExtrinsicsUpdate refuses partial updates (empty or subset of 6
+  // fields) while extrinsics_valid = false, only clearing the flag when all six
+  // finite in-range fields are supplied.
+  CameraConfigEntry partial_target = reloaded_cam;
+  EXPECT_FALSE(ApplyCameraExtrinsicsUpdate(nlohmann::json::object(),
+                                           &partial_target, &err));
+  EXPECT_FALSE(partial_target.extrinsics_valid);
+  EXPECT_FALSE(ApplyCameraExtrinsicsUpdate(
+      nlohmann::json::parse(R"({"yaw_deg":5.0})"), &partial_target, &err));
+  EXPECT_FALSE(partial_target.extrinsics_valid);
+  EXPECT_FALSE(ApplyCameraExtrinsicsUpdate(
+      nlohmann::json::parse(
+          R"({"x_m":0.25,"y_m":0.1,"z_m":0.4,"roll_deg":0,"pitch_deg":-5})"),
+      &partial_target, &err));
+  EXPECT_FALSE(partial_target.extrinsics_valid);
+  ASSERT_TRUE(ApplyCameraExtrinsicsUpdate(
+      nlohmann::json::parse(
+          R"({"x_m":0.25,"y_m":0.1,"z_m":0.4,"roll_deg":0,"pitch_deg":-5,"yaw_deg":5})"),
+      &partial_target, &err))
+      << err;
+  EXPECT_TRUE(partial_target.extrinsics_valid);
+  EXPECT_FALSE(partial_target.raw_invalid_extrinsics.has_value());
+  ASSERT_TRUE(ApplyCameraExtrinsicsUpdate(
+      nlohmann::json::parse(R"({"yaw_deg":12.0})"), &partial_target, &err))
+      << err;
+  EXPECT_NEAR(partial_target.extrinsics.yaw_rad, 12.0 * kPi / 180.0, 1e-9);
+
   std::filesystem::remove_all(tmp_dir);
 }
 

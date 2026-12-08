@@ -122,6 +122,13 @@ bool CameraControlsFromJson(const nlohmann::json& j, CameraControls* out,
 nlohmann::json CameraExtrinsicsToJson(const CameraExtrinsics& ext);
 bool CameraExtrinsicsFromJson(const nlohmann::json& j, CameraExtrinsics* out,
                               std::string* error = nullptr);
+// Single root validator for updating a camera's extrinsics from JSON. When
+// `entry->extrinsics_valid` is false, all six fields (`x_m`, `y_m`, `z_m`, and
+// roll/pitch/yaw in rad or deg) must be explicitly supplied before clearing
+// `extrinsics_valid = false` and `raw_invalid_extrinsics`.
+bool ApplyCameraExtrinsicsUpdate(const nlohmann::json& j,
+                                 CameraConfigEntry* entry,
+                                 std::string* error = nullptr);
 
 bool StreamSettingsFromJson(const nlohmann::json& j, StreamSettings* out,
                             std::string* error = nullptr);

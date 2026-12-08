@@ -4811,6 +4811,8 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
         {
           std::lock_guard lk(cam->mu);
           candidate = cam->config;
+          candidate.extrinsics_valid =
+              cam->extrinsics_valid && cam->config.extrinsics_valid;
           old_name = cam->config.name;
           cal_active = cam->calibration_session.IsActive();
         }
@@ -4911,13 +4913,11 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
           }
         }
         if (j.contains("extrinsics")) {
-          if (!CameraExtrinsicsFromJson(j["extrinsics"], &candidate.extrinsics,
-                                        &val_err)) {
+          if (!ApplyCameraExtrinsicsUpdate(j["extrinsics"], &candidate,
+                                           &val_err)) {
             SendJson(cfd, 400, {{"error", val_err}});
             return;
           }
-          candidate.extrinsics_valid = true;
-          candidate.raw_invalid_extrinsics.reset();
           extrinsics_changed = true;
         }
         if (j.contains("latency_offset_ms")) {
@@ -5042,22 +5042,25 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
           return;
         }
         const auto& ext_json = j.contains("extrinsics") ? j["extrinsics"] : j;
-        CameraExtrinsics next_ext;
+        CameraConfigEntry candidate;
         {
           std::lock_guard lk(cam->mu);
-          next_ext = cam->config.extrinsics;
+          candidate = cam->config;
+          candidate.extrinsics_valid =
+              cam->extrinsics_valid && cam->config.extrinsics_valid;
         }
         std::string val_err;
-        if (!CameraExtrinsicsFromJson(ext_json, &next_ext, &val_err)) {
+        if (!ApplyCameraExtrinsicsUpdate(ext_json, &candidate, &val_err)) {
           SendJson(cfd, 400, {{"error", val_err}});
           return;
         }
+        const CameraExtrinsics next_ext = candidate.extrinsics;
         {
           std::lock_guard lk(cam->mu);
-          cam->config.extrinsics = next_ext;
-          cam->config.extrinsics_valid = true;
-          cam->config.raw_invalid_extrinsics.reset();
-          cam->extrinsics_valid = true;
+          cam->config.extrinsics = candidate.extrinsics;
+          cam->config.extrinsics_valid = candidate.extrinsics_valid;
+          cam->config.raw_invalid_extrinsics = candidate.raw_invalid_extrinsics;
+          cam->extrinsics_valid = candidate.extrinsics_valid;
         }
         {
           std::lock_guard lock(config_mu_);
