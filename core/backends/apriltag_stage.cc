@@ -30,14 +30,6 @@ gpu_apriltags::CameraModel SafeDetectionCameraModel(
       static_cast<int>(width), static_cast<int>(height));
 }
 
-bool AreExtrinsicsValid(const CameraExtrinsics& ext) noexcept {
-  return std::isfinite(ext.x_m) && std::isfinite(ext.y_m) &&
-         std::isfinite(ext.z_m) && std::isfinite(ext.roll_rad) &&
-         std::isfinite(ext.pitch_rad) && std::isfinite(ext.yaw_rad) &&
-         std::abs(ext.x_m) <= 20.0 && std::abs(ext.y_m) <= 20.0 &&
-         std::abs(ext.z_m) <= 20.0;
-}
-
 }  // namespace
 
 std::string AprilTagStage::PredictBackendName(
@@ -328,7 +320,7 @@ void AprilTagStage::Process(const StageContext& ctx, FrameResult& result) {
     return;
   }
 
-  if (!cfg.extrinsics_valid || !AreExtrinsicsValid(ctx.extrinsics)) {
+  if (!HasValidExtrinsics(ctx.extrinsics)) {
     uint32_t rejected = 0;
     for (auto& td : result.tags) {
       if (td.hamming > effective_max_hamming) {
@@ -364,7 +356,7 @@ void AprilTagStage::Process(const StageContext& ctx, FrameResult& result) {
   bool rejected_for_ambiguity = false;
   double rejected_ambiguity_ratio = 0.0;
 
-  const auto T_robot_cam = ctx.extrinsics.ToRobotFromCamera();
+  const auto T_robot_cam = ctx.extrinsics->ToRobotFromCamera();
   const auto T_cam_robot = T_robot_cam.inverse();
 
   gpu_apriltags::SingleTagPoseOptions single_opts;

@@ -613,7 +613,7 @@ std::shared_ptr<const std::vector<std::uint8_t>> RenderView(
   opts.noise_sigma = 0.0;
   opts.min_tag_edge_px = 4.0;
   const auto visible = vision::RenderFieldTagsGray8(
-      cfg.layout, cfg.camera_model, cfg.extrinsics,
+      cfg.layout, cfg.camera_model, cfg.extrinsics.value(),
       vision::MakeFieldRobotPose(x_m, y_m, yaw_rad), *pixels, opts);
   EXPECT_GE(visible.size(), 2u);
   return pixels;
@@ -1878,8 +1878,9 @@ TEST(TalosCameraNodeTest, HardwareSafeDefaultsAndSchemaPrecedence) {
   auto prec_sim = talos::testing::Sim::FromToml(prec.str());
   auto& prec_cam = prec_sim.add<CameraNode>("front_left_camera");
   EXPECT_EQ(prec_cam.pipeline_config().detector.backend, "cpu");
-  EXPECT_DOUBLE_EQ(prec_cam.pipeline_config().extrinsics.x_m, 0.25);
-  EXPECT_DOUBLE_EQ(prec_cam.pipeline_config().extrinsics.z_m, 0.50);
+  ASSERT_TRUE(prec_cam.pipeline_config().extrinsics.has_value());
+  EXPECT_DOUBLE_EQ(prec_cam.pipeline_config().extrinsics->x_m, 0.25);
+  EXPECT_DOUBLE_EQ(prec_cam.pipeline_config().extrinsics->z_m, 0.50);
 }
 
 // Node test matrix: neither direct-projection update() nor live worker drain in
@@ -3236,7 +3237,7 @@ TEST(TalosCameraNodeTest, ImuYawTopicConstrainsSingleTagPoseWithoutAllocating) {
     opts.noise_sigma = 0.0;
     opts.min_tag_edge_px = 4.0;
     const auto visible = vision::RenderFieldTagsGray8(
-        cfg.layout, cfg.camera_model, cfg.extrinsics,
+        cfg.layout, cfg.camera_model, cfg.extrinsics.value(),
         vision::MakeFieldRobotPose(2.7, 4.0, 0.05), *pixels, opts);
     EXPECT_EQ(visible.size(), 1u);
     return pixels;
@@ -3339,7 +3340,7 @@ TEST(TalosCameraNodeTest, ImuYawTopicSilentOrStaleFallsBackToPlanarFloorPrior) {
     opts.noise_sigma = 0.0;
     opts.min_tag_edge_px = 4.0;
     const auto visible = vision::RenderFieldTagsGray8(
-        cfg.layout, cfg.camera_model, cfg.extrinsics,
+        cfg.layout, cfg.camera_model, cfg.extrinsics.value(),
         vision::MakeFieldRobotPose(2.7, 4.0, 0.05), *pixels, opts);
     EXPECT_EQ(visible.size(), 1u);
     return pixels;

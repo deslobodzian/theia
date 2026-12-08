@@ -266,17 +266,17 @@ const char* StatusTextForCode(int status) noexcept {
   }
 }
 
-bool SendAllFd(int fd, const uint8_t* data, size_t len, int timeout_ms = 5000) {
+bool SendAllFd(int fd, const uint8_t* data, size_t len, int timeout_ms = 5000,
+               const std::atomic<bool>* stop = nullptr) {
   size_t off = 0;
   int waited_ms = 0;
-  while (off < len) {
-    const ssize_t n = ::send(fd, data + off, len - off,
+  int send_flags = MSG_DONTWAIT;
 #ifdef MSG_NOSIGNAL
-                             MSG_NOSIGNAL
-#else
-                             0
+  send_flags |= MSG_NOSIGNAL;
 #endif
-    );
+  while (off < len) {
+    if (stop && stop->load(std::memory_order_acquire)) return false;
+    const ssize_t n = ::send(fd, data + off, len - off, send_flags);
     if (n > 0) {
       off += static_cast<size_t>(n);
       waited_ms = 0;
@@ -286,7 +286,8 @@ bool SendAllFd(int fd, const uint8_t* data, size_t len, int timeout_ms = 5000) {
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
       if (waited_ms >= timeout_ms) return false;
       pollfd pfd{.fd = fd, .events = POLLOUT, .revents = 0};
-      const int pr = ::poll(&pfd, 1, 50);
+      const int pr = ::poll(&pfd, 1, 25);
+      if (stop && stop->load(std::memory_order_acquire)) return false;
       if (pr < 0) {
         if (errno == EINTR) continue;
         return false;
@@ -294,7 +295,7 @@ bool SendAllFd(int fd, const uint8_t* data, size_t len, int timeout_ms = 5000) {
       if (pr > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
         return false;
       }
-      waited_ms += 50;
+      waited_ms += 25;
       continue;
     }
     return false;
@@ -304,7 +305,8 @@ bool SendAllFd(int fd, const uint8_t* data, size_t len, int timeout_ms = 5000) {
 
 void SendHttpResponse(int fd, int status, const std::string& content_type,
                       const uint8_t* body, size_t body_len,
-                      const std::string& extra_headers = "") {
+                      const std::string& extra_headers = "",
+                      const std::atomic<bool>* stop = nullptr) {
   std::ostringstream hdr;
   hdr << "HTTP/1.1 " << status << " " << StatusTextForCode(status) << "\r\n"
       << "Content-Type: " << content_type << "\r\n"
@@ -315,8 +317,11 @@ void SendHttpResponse(int fd, int status, const std::string& content_type,
   }
   hdr << "Connection: close\r\n\r\n";
   const std::string h = hdr.str();
-  SendAllFd(fd, reinterpret_cast<const uint8_t*>(h.data()), h.size());
-  if (body && body_len > 0) SendAllFd(fd, body, body_len);
+  if (!SendAllFd(fd, reinterpret_cast<const uint8_t*>(h.data()), h.size(), 5000,
+                 stop)) {
+    return;
+  }
+  if (body && body_len > 0) SendAllFd(fd, body, body_len, 5000, stop);
 }
 
 void SendJson(int fd, int status, const nlohmann::json& j,
@@ -1187,7 +1192,7 @@ std::shared_ptr<vision::CameraRunner> VisionServer::CreateCameraRunnerForSlot(
             res.pose.valid = false;
             res.pose_trust = "uncalibrated";
           }
-          ext_ok = cam->extrinsics_valid && cam->config.extrinsics_valid;
+          ext_ok = cam->config.HasValidExtrinsics();
           if (!ext_ok) {
             res.pose.valid = false;
             res.pose_trust = "invalid";
@@ -1552,7 +1557,6 @@ bool VisionServer::Start() {
           .max_fps = 15.0, .scale = 0.5, .quality = 72, .enabled = true};
       if (info.extrinsics.has_value()) {
         ccfg.extrinsics = *info.extrinsics;
-        ccfg.extrinsics_valid = true;
       } else {
         ccfg.extrinsics =
             CameraExtrinsics::FromXyzYprDeg(0.25, 0.0, 0.48, 0.0, -5.0, 0.0);
@@ -1612,7 +1616,6 @@ bool VisionServer::Start() {
       }
 
       slot->config = ccfg;
-      slot->extrinsics_valid = ccfg.extrinsics_valid;
       const auto* active_cal = ccfg.FindCalibration(w, h);
       slot->calibrated_for_resolution = (active_cal != nullptr);
 
@@ -1624,7 +1627,6 @@ bool VisionServer::Start() {
       pcfg.camera_model =
           active_cal ? active_cal->camera_model : DefaultCameraModelForSize(w, h);
       pcfg.extrinsics = ccfg.extrinsics;
-      pcfg.extrinsics_valid = ccfg.extrinsics_valid;
       pcfg.layout = layout_;
       pcfg.calibrated = slot->calibrated_for_resolution;
       pcfg.latency_offset_ms = ccfg.latency_offset_ms;
@@ -1713,7 +1715,9 @@ bool VisionServer::Start() {
           sopts.source.height = ccfg.requested_mode.height;
           sopts.source.fps = ccfg.requested_mode.fps;
           sopts.source.controls = ccfg.controls;
-          sopts.extrinsics = ccfg.extrinsics;
+          if (ccfg.HasValidExtrinsics()) {
+            sopts.extrinsics = *ccfg.extrinsics;
+          }
           if (const auto* cal = ccfg.FindCalibration(
                   ccfg.requested_mode.width, ccfg.requested_mode.height)) {
             sopts.camera_model = cal->camera_model;
@@ -1722,7 +1726,6 @@ bool VisionServer::Start() {
       }
 
       slot->config = ccfg;
-      slot->extrinsics_valid = ccfg.extrinsics_valid;
       const auto* active_cal = ccfg.FindCalibration(
           ccfg.requested_mode.width, ccfg.requested_mode.height);
       slot->calibrated_for_resolution = (active_cal != nullptr);
@@ -1737,7 +1740,6 @@ bool VisionServer::Start() {
                      : DefaultCameraModelForSize(ccfg.requested_mode.width,
                                                  ccfg.requested_mode.height);
       pcfg.extrinsics = ccfg.extrinsics;
-      pcfg.extrinsics_valid = ccfg.extrinsics_valid;
       pcfg.layout = layout_;
       pcfg.calibrated = slot->calibrated_for_resolution;
       pcfg.latency_offset_ms = ccfg.latency_offset_ms;
@@ -1819,7 +1821,6 @@ bool VisionServer::Start() {
         }
       }
       slot->config = ccfg;
-      slot->extrinsics_valid = ccfg.extrinsics_valid;
       const auto* active_cal = ccfg.FindCalibration(
           ccfg.requested_mode.width, ccfg.requested_mode.height);
       slot->calibrated_for_resolution = (active_cal != nullptr);
@@ -1834,7 +1835,6 @@ bool VisionServer::Start() {
                      : DefaultCameraModelForSize(ccfg.requested_mode.width,
                                                  ccfg.requested_mode.height);
       pcfg.extrinsics = ccfg.extrinsics;
-      pcfg.extrinsics_valid = ccfg.extrinsics_valid;
       pcfg.layout = layout_;
       pcfg.calibrated = slot->calibrated_for_resolution;
       pcfg.latency_offset_ms = ccfg.latency_offset_ms;
@@ -1864,7 +1864,6 @@ bool VisionServer::Start() {
       slot->persisted_offline = true;
       slot->config = pentry;
       slot->config.stable_key = pkey;
-      slot->extrinsics_valid = pentry.extrinsics_valid;
       const auto* active_cal = pentry.FindCalibration(
           pentry.requested_mode.width, pentry.requested_mode.height);
       slot->calibrated_for_resolution = (active_cal != nullptr);
@@ -1879,7 +1878,6 @@ bool VisionServer::Start() {
                      : DefaultCameraModelForSize(pentry.requested_mode.width,
                                                  pentry.requested_mode.height);
       pcfg.extrinsics = pentry.extrinsics;
-      pcfg.extrinsics_valid = pentry.extrinsics_valid;
       pcfg.layout = layout_;
       pcfg.calibrated = slot->calibrated_for_resolution;
       pcfg.latency_offset_ms = pentry.latency_offset_ms;
@@ -1966,8 +1964,12 @@ void VisionServer::WakeAcceptLoop() noexcept {
 }
 
 void VisionServer::Stop() {
-  if (!running_.exchange(false)) return;
-  stopping_.store(true, std::memory_order_release);
+  {
+    std::lock_guard slk(stop_mu_);
+    if (!running_.exchange(false)) return;
+    stopping_.store(true, std::memory_order_release);
+  }
+  stop_cv_.notify_all();
   WakeAcceptLoop();
   if (listen_fd_ >= 0) {
     ::shutdown(listen_fd_, SHUT_RDWR);
@@ -2166,7 +2168,6 @@ void VisionServer::RescanLiveCameras(bool force_reopen) {
     ccfg.extrinsics =
         CameraExtrinsics::FromXyzYprDeg(0.25, 0.0, 0.48, 0.0, -5.0, 0.0);
     slot->config = ccfg;
-    slot->extrinsics_valid = ccfg.extrinsics_valid;
     slot->calibrated_for_resolution = false;
 
     PipelineConfig pcfg;
@@ -2177,7 +2178,6 @@ void VisionServer::RescanLiveCameras(bool force_reopen) {
     pcfg.camera_model = DefaultCameraModelForSize(ccfg.requested_mode.width,
                                                   ccfg.requested_mode.height);
     pcfg.extrinsics = ccfg.extrinsics;
-    pcfg.extrinsics_valid = ccfg.extrinsics_valid;
     pcfg.layout = layout_copy;
     pcfg.calibrated = false;
     slot->runner = CreateCameraRunnerForSlot(
@@ -2208,8 +2208,11 @@ void VisionServer::RescanLiveCameras(bool force_reopen) {
 
 void VisionServer::HotplugLoop() {
   while (running_.load(std::memory_order_acquire)) {
-    for (int i = 0; i < 20 && running_.load(std::memory_order_acquire); ++i) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    {
+      std::unique_lock lk(stop_mu_);
+      stop_cv_.wait_for(lk, std::chrono::milliseconds(2000), [&]() {
+        return !running_.load(std::memory_order_acquire);
+      });
     }
     if (!running_.load(std::memory_order_acquire)) break;
     RescanLiveCameras();
@@ -2261,6 +2264,7 @@ bool VisionServer::DeleteCameraSlot(const std::string& stable_key,
                        }),
         cameras_.end());
     ClearExtrinsicsWarningsLocked(stable_key);
+    ClearPipelineStagesWarningsLocked(stable_key);
     SyncNt4HealthLocked();
   }
 
@@ -2315,9 +2319,15 @@ void VisionServer::SyncCameraCalibrationState(CameraSlot* cam,
 }
 
 void VisionServer::FusionAndNtLoop() {
-  std::unordered_map<std::string, uint64_t> prev_cam_frames;
+  std::unordered_map<std::string, uint64_t> last_frames_succeeded;
   while (running_.load(std::memory_order_acquire)) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    {
+      std::unique_lock lk(stop_mu_);
+      stop_cv_.wait_for(lk, std::chrono::milliseconds(30), [&]() {
+        return !running_.load(std::memory_order_acquire);
+      });
+    }
+    if (!running_.load(std::memory_order_acquire)) break;
 
     const int64_t now_ns = NowNs();
     FieldLayout layout_copy;
@@ -2353,13 +2363,6 @@ void VisionServer::FusionAndNtLoop() {
       CameraMode neg_mode;
       const auto rstats =
           cam->runner ? cam->runner->GetStats() : CameraRunnerStats{};
-      {
-        auto& prev = prev_cam_frames[cam->stable_key];
-        if (rstats.frames_processed > prev) {
-          any_camera_progressed = true;
-        }
-        prev = rstats.frames_processed;
-      }
       if (cam->runner) {
         cam->runner->WithSource([&](CameraSource* src) {
           if (src) {
@@ -2378,14 +2381,20 @@ void VisionServer::FusionAndNtLoop() {
       }
 
       std::vector<FrameResult> recent_copy;
+      bool cam_prog_eligible = false;
+      bool cam_persisted_offline = false;
+      bool cam_ext_valid = false;
       {
         std::lock_guard lk(cam->mu);
         in.name = cam->config.name;
         in.enabled = cam->config.enabled;
+        cam_persisted_offline = cam->persisted_offline;
+        cam_prog_eligible = cam->config.enabled && !cam->persisted_offline &&
+                            cam->pipeline_stages_valid;
         in.fault_active = cam->persisted_offline || !cam->pipeline_stages_valid ||
                           (fault != CameraFault::kNone) || !src_connected;
         in.calibrated_for_resolution = cam->calibrated_for_resolution;
-        in.extrinsics_valid = cam->extrinsics_valid && cam->config.extrinsics_valid;
+        cam_ext_valid = cam->config.HasValidExtrinsics();
         const double eff_fps =
             neg_mode.fps > 0.0 ? neg_mode.fps : cam->config.requested_mode.fps;
         in.frame_period_ms = 1000.0 / std::max(1.0, eff_fps);
@@ -2397,7 +2406,9 @@ void VisionServer::FusionAndNtLoop() {
               static_cast<double>(now_ns - rstats.started_ns) * 1e-6;
         }
         in.capture_time_ns = cam->latest_result.capture_time_ns;
-        newest_cap_ns = std::max(newest_cap_ns, in.capture_time_ns);
+        if (in.enabled && !cam_persisted_offline) {
+          newest_cap_ns = std::max(newest_cap_ns, in.capture_time_ns);
+        }
         in.pose_trust = cam->latest_result.pose_trust;
         in.extrinsics = cam->config.extrinsics;
         in.result = cam->latest_result;
@@ -2416,7 +2427,14 @@ void VisionServer::FusionAndNtLoop() {
           demo_truth = cam->latest_truth;
         }
       }
-      if (in.enabled && !in.fault_active && in.extrinsics_valid &&
+      {
+        auto& prev_succ = last_frames_succeeded[cam->stable_key];
+        if (cam_prog_eligible && rstats.frames_succeeded > prev_succ) {
+          any_camera_progressed = true;
+        }
+        prev_succ = rstats.frames_succeeded;
+      }
+      if (in.enabled && !in.fault_active && cam_ext_valid &&
           in.calibrated_for_resolution) {
         max_period_ms = std::max(max_period_ms, in.frame_period_ms);
       }
@@ -2434,7 +2452,7 @@ void VisionServer::FusionAndNtLoop() {
 
     auto is_pairable_result = [&](size_t cam_idx, const FrameResult& r) {
       const auto& in = inputs[cam_idx];
-      if (!in.enabled || in.fault_active || !in.extrinsics_valid ||
+      if (!in.enabled || in.fault_active || !HasValidExtrinsics(in.extrinsics) ||
           !in.calibrated_for_resolution) {
         return false;
       }
@@ -2901,6 +2919,8 @@ nlohmann::json VisionServer::BuildCameraStateJsonLocked(
           ? static_cast<double>(cam->identify_until_ns - now_ns) * 1e-6
           : 0.0;
 
+  const bool ext_valid = cam->config.HasValidExtrinsics();
+
   std::string status = "ok";
   std::string fault_msg = src_fault_msg;
   if (fault_msg.empty() && fault != CameraFault::kNone) {
@@ -2937,7 +2957,7 @@ nlohmann::json VisionServer::BuildCameraStateJsonLocked(
       fault_msg = "Camera stream frozen (no new frames received).";
     }
   } else if (mode_mismatch || exposure_ignored || gain_ignored ||
-             !cam->calibrated_for_resolution || !cam->extrinsics_valid ||
+             !cam->calibrated_for_resolution || !ext_valid ||
              cam->port_swapped ||
              !cam->latest_result.unknown_tag_ids.empty() ||
              cam->latest_result.pose_trust == "high_ambiguity") {
@@ -2946,7 +2966,7 @@ nlohmann::json VisionServer::BuildCameraStateJsonLocked(
       if (cam->port_swapped) {
         fault_msg =
             "Physical USB port swap detected — verify mounts with Identify.";
-      } else if (!cam->extrinsics_valid) {
+      } else if (!ext_valid) {
         fault_msg =
             "Camera extrinsics invalid or out of range — pose publishing disabled.";
       } else if (!cam->calibrated_for_resolution) {
@@ -2998,7 +3018,7 @@ nlohmann::json VisionServer::BuildCameraStateJsonLocked(
         latest_res_json["pose"]["valid"] = false;
       }
     }
-    if (!cam->extrinsics_valid) {
+    if (!ext_valid) {
       latest_res_json["pose_trust"] = "invalid";
       latest_res_json["error"] = "invalid_extrinsics";
       if (latest_res_json.contains("pose") &&
@@ -3027,7 +3047,7 @@ nlohmann::json VisionServer::BuildCameraStateJsonLocked(
                               ? cam->bitrate_tracker.EstimateKbps(now_ns)
                               : 0.0;
 
-  return {
+  nlohmann::json cam_json = {
       {"stable_key", cam->stable_key},
       {"camera_id", cam->camera_id},
       {"name", cam->config.name},
@@ -3081,14 +3101,23 @@ nlohmann::json VisionServer::BuildCameraStateJsonLocked(
       {"calibrations", std::move(cals_json)},
       {"calibration_session",
        CalibrationSessionForFrontend(cam->calibration_session)},
-      {"extrinsics", ExtrinsicsForFrontend(cam->config.extrinsics)},
-      {"extrinsics_valid", cam->extrinsics_valid},
+      {"extrinsics", ext_valid ? ExtrinsicsForFrontend(*cam->config.extrinsics)
+                               : nlohmann::json(nullptr)},
+      {"extrinsics_valid", ext_valid},
       {"latency_offset_ms", cam->config.latency_offset_ms},
       {"detector", cam->config.detector.ToJson()},
       {"pipeline_stages", std::move(stages_arr)},
       {"stream", cam->config.stream.ToJson()},
       {"latest_result", std::move(latest_res_json)},
   };
+  if (!ext_valid) {
+    cam_json["raw_invalid_extrinsics"] =
+        cam->config.raw_invalid_extrinsics.has_value()
+            ? *cam->config.raw_invalid_extrinsics
+            : nlohmann::json(nullptr);
+    cam_json["extrinsics_error"] = cam->config.extrinsics_error;
+  }
+  return cam_json;
 }
 
 nlohmann::json VisionServer::BuildAppSnapshotJson() const {
@@ -3378,7 +3407,13 @@ std::vector<uint8_t> VisionServer::BuildVis2PacketForCamera(
 
 void VisionServer::BroadcastLoop() {
   while (running_.load(std::memory_order_acquire)) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    {
+      std::unique_lock lk(stop_mu_);
+      stop_cv_.wait_for(lk, std::chrono::milliseconds(16), [&]() {
+        return !running_.load(std::memory_order_acquire);
+      });
+    }
+    if (!running_.load(std::memory_order_acquire)) break;
     const int64_t now_ns = NowNs();
     const uint64_t cur_state_ver =
         state_version_.load(std::memory_order_acquire);
@@ -3683,9 +3718,13 @@ bool VisionServer::SaveConfigLocked(std::string* error_out) {
   std::vector<std::string> retained_warnings;
   for (const auto& cam : cameras_) {
     bool ext_valid = true;
+    bool stages_valid = true;
+    std::string stages_err;
     {
       std::lock_guard lk(cam->mu);
-      ext_valid = cam->extrinsics_valid && cam->config.extrinsics_valid;
+      ext_valid = cam->config.HasValidExtrinsics();
+      stages_valid = cam->pipeline_stages_valid;
+      stages_err = cam->pipeline_stages_error;
     }
     if (!ext_valid) {
       const std::string prefix = "cameras[" + cam->stable_key + "].extrinsics";
@@ -3698,6 +3737,23 @@ bool VisionServer::SaveConfigLocked(std::string* error_out) {
       }
       if (!found) {
         retained_warnings.push_back(prefix + "_valid is false; marked invalid");
+      }
+    }
+    if (!stages_valid) {
+      const std::string prefix =
+          "cameras[" + cam->stable_key + "].pipeline_stages";
+      bool found = false;
+      for (const auto& w : config_warnings_) {
+        if (w.rfind(prefix, 0) == 0) {
+          retained_warnings.push_back(w);
+          found = true;
+        }
+      }
+      if (!found) {
+        retained_warnings.push_back(
+            prefix + " invalid (" +
+            (stages_err.empty() ? "invalid" : stages_err) +
+            "); camera faulted");
       }
     }
   }
@@ -3717,22 +3773,38 @@ void VisionServer::PopulateNt4LayoutFieldsLocked(
 void VisionServer::SyncNt4HealthLocked() const {
   if (!nt4_adapter_) return;
   std::vector<std::string> invalid_ext_cams;
-  std::vector<std::string> valid_ext_cams;
+  std::vector<std::string> stage_fault_cams;
+  std::vector<std::string> healthy_cams;
   for (const auto& cam : cameras_) {
     std::lock_guard lk(cam->mu);
     if (!cam->config.enabled) continue;
-    if (!cam->extrinsics_valid || !cam->config.extrinsics_valid) {
+    if (!cam->config.HasValidExtrinsics()) {
       invalid_ext_cams.push_back(cam->config.name);
-    } else if (cam->pipeline_stages_valid) {
-      valid_ext_cams.push_back(cam->config.name);
+    } else if (!cam->pipeline_stages_valid) {
+      stage_fault_cams.push_back(cam->config.name);
+    } else {
+      healthy_cams.push_back(cam->config.name);
     }
   }
-  nt4_adapter_->SetInvalidExtrinsicsCameras(std::move(invalid_ext_cams),
-                                            std::move(valid_ext_cams));
+  nt4_adapter_->SetCameraHealthSets(std::move(invalid_ext_cams),
+                                      std::move(stage_fault_cams),
+                                      std::move(healthy_cams));
 }
 
 void VisionServer::ClearExtrinsicsWarningsLocked(std::string_view stable_key) {
   const std::string prefix = "cameras[" + std::string(stable_key) + "].extrinsics";
+  config_warnings_.erase(
+      std::remove_if(config_warnings_.begin(), config_warnings_.end(),
+                     [&](const std::string& w) {
+                       return w.rfind(prefix, 0) == 0;
+                     }),
+      config_warnings_.end());
+}
+
+void VisionServer::ClearPipelineStagesWarningsLocked(
+    std::string_view stable_key) {
+  const std::string prefix =
+      "cameras[" + std::string(stable_key) + "].pipeline_stages";
   config_warnings_.erase(
       std::remove_if(config_warnings_.begin(), config_warnings_.end(),
                      [&](const std::string& w) {
@@ -3769,7 +3841,8 @@ void VisionServer::ApplyFieldLayoutLocked(const FieldLayout& layout,
 }
 
 bool VisionServer::ApplyImportedConfigLocked(const VisionConfig& imported,
-                                             std::string* error) {
+                                             std::string* error,
+                                             const nlohmann::json* raw_json) {
   // Pre-validate every camera's pipeline stages before mutating any live state
   // so a rejected stage configuration cannot corrupt the running server.
   for (const auto& cam : cameras_) {
@@ -3835,6 +3908,43 @@ bool VisionServer::ApplyImportedConfigLocked(const VisionConfig& imported,
     auto it = imported.cameras.find(cam->stable_key);
     if (it == imported.cameras.end()) continue;
     const auto& src = it->second;
+
+    bool json_has_ext_or_flag = true;
+    if (raw_json && raw_json->is_object() && raw_json->contains("cameras") &&
+        (*raw_json)["cameras"].is_object() &&
+        (*raw_json)["cameras"].contains(cam->stable_key)) {
+      const auto& jc = (*raw_json)["cameras"][cam->stable_key];
+      json_has_ext_or_flag =
+          jc.is_object() &&
+          (jc.contains("extrinsics") || jc.contains("extrinsics_valid"));
+    }
+
+    std::optional<CameraExtrinsics> next_ext;
+    std::optional<nlohmann::json> next_raw_invalid_ext;
+    std::string next_ext_error;
+    {
+      std::lock_guard lk(cam->mu);
+      if (src.HasValidExtrinsics()) {
+        next_ext = src.extrinsics;
+        next_raw_invalid_ext.reset();
+        next_ext_error.clear();
+      } else if (json_has_ext_or_flag) {
+        next_ext = std::nullopt;
+        next_raw_invalid_ext = src.raw_invalid_extrinsics;
+        next_ext_error = src.extrinsics_error.empty()
+                             ? std::string("mount extrinsics absent")
+                             : src.extrinsics_error;
+      } else if (cam->config.HasValidExtrinsics()) {
+        next_ext = cam->config.extrinsics;
+        next_raw_invalid_ext.reset();
+        next_ext_error.clear();
+      } else {
+        next_ext = std::nullopt;
+        next_raw_invalid_ext = cam->config.raw_invalid_extrinsics;
+        next_ext_error = cam->config.extrinsics_error;
+      }
+    }
+
     bool was_enabled = false;
     if (cam->runner) {
       if (auto pipe = cam->runner->pipeline()) {
@@ -3847,7 +3957,7 @@ bool VisionServer::ApplyImportedConfigLocked(const VisionConfig& imported,
           return false;
         }
         pipe->UpdateDetectorSettings(src.detector);
-        pipe->UpdateExtrinsics(src.extrinsics);
+        pipe->UpdateExtrinsics(next_ext);
         pipe->UpdateLatencyOffsetMs(src.latency_offset_ms);
       }
     }
@@ -3856,9 +3966,12 @@ bool VisionServer::ApplyImportedConfigLocked(const VisionConfig& imported,
       was_enabled = cam->config.enabled;
       cam->config = src;
       cam->config.stable_key = cam->stable_key;
+      cam->config.extrinsics = next_ext;
+      cam->config.raw_invalid_extrinsics = next_raw_invalid_ext;
+      cam->config.extrinsics_error = next_ext_error;
       cam->config.pipeline_stages_valid = true;
       cam->config.pipeline_stages_error.clear();
-      cam->extrinsics_valid = src.extrinsics_valid;
+      cam->config.raw_invalid_pipeline_stages.reset();
       cam->pipeline_stages_valid = true;
       cam->pipeline_stages_error.clear();
     }
@@ -3875,7 +3988,9 @@ bool VisionServer::ApplyImportedConfigLocked(const VisionConfig& imported,
           }
         }
         if (auto* syn = dynamic_cast<SyntheticCameraSource*>(csrc)) {
-          syn->UpdateExtrinsics(src.extrinsics);
+          if (HasValidExtrinsics(next_ext)) {
+            syn->UpdateExtrinsics(*next_ext);
+          }
           if (const auto* cal = src.FindCalibration(src.requested_mode.width,
                                                     src.requested_mode.height)) {
             syn->UpdateCameraModel(cal->camera_model);
@@ -3884,7 +3999,8 @@ bool VisionServer::ApplyImportedConfigLocked(const VisionConfig& imported,
       });
     }
     SyncCameraCalibrationState(cam.get());
-    if (src.extrinsics_valid) {
+    ClearPipelineStagesWarningsLocked(cam->stable_key);
+    if (HasValidExtrinsics(next_ext)) {
       ClearExtrinsicsWarningsLocked(cam->stable_key);
     } else {
       const std::string prefix = "cameras[" + cam->stable_key + "].extrinsics";
@@ -4048,7 +4164,7 @@ bool VisionServer::ApplyFaultScenario(const std::string& scenario,
     }
     auto c0 = cameras_[0];
     auto c1 = cameras_[1];
-    CameraExtrinsics e0, e1;
+    std::optional<CameraExtrinsics> e0, e1;
     {
       std::lock_guard lk0(c0->mu);
       e0 = c0->config.extrinsics;
@@ -4058,6 +4174,14 @@ bool VisionServer::ApplyFaultScenario(const std::string& scenario,
       std::lock_guard lk1(c1->mu);
       e1 = c1->config.extrinsics;
       c1->port_swapped = true;
+    }
+    if (!e0.has_value()) {
+      with_syn(c0,
+               [&](SyntheticCameraSource& syn) { e0 = syn.GetExtrinsics(); });
+    }
+    if (!e1.has_value()) {
+      with_syn(c1,
+               [&](SyntheticCameraSource& syn) { e1 = syn.GetExtrinsics(); });
     }
     with_syn(c0, [&](SyntheticCameraSource& syn) {
       SyntheticFaultInjection fi0;
@@ -4498,7 +4622,7 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
       }
       {
         std::lock_guard lock(config_mu_);
-        if (!ApplyImportedConfigLocked(imported, &err)) {
+        if (!ApplyImportedConfigLocked(imported, &err, &j)) {
           SendJson(cfd, 400, {{"error", err}});
           return;
         }
@@ -4839,7 +4963,8 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
       if (bmp.empty()) {
         SendJson(cfd, 503, {{"error", "no frame available yet"}});
       } else {
-        SendHttpResponse(cfd, 200, "image/bmp", bmp.data(), bmp.size());
+        SendHttpResponse(cfd, 200, "image/bmp", bmp.data(), bmp.size(), "",
+                         &stopping_);
       }
       return;
     }
@@ -4917,8 +5042,6 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
         {
           std::lock_guard lk(cam->mu);
           candidate = cam->config;
-          candidate.extrinsics_valid =
-              cam->extrinsics_valid && cam->config.extrinsics_valid;
           old_name = cam->config.name;
           cal_active = cam->calibration_session.IsActive();
         }
@@ -5041,6 +5164,21 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
           }
           extrinsics_changed = true;
         }
+        if (j.contains("extrinsics_valid")) {
+          if (!j["extrinsics_valid"].is_boolean()) {
+            SendJson(cfd, 400,
+                     {{"error", "camera.extrinsics_valid must be boolean"}});
+            return;
+          }
+          if (j["extrinsics_valid"].get<bool>() !=
+              candidate.HasValidExtrinsics()) {
+            SendJson(cfd, 400,
+                     {{"error",
+                       "camera.extrinsics_valid is computed from extrinsics "
+                       "and cannot be set directly"}});
+            return;
+          }
+        }
         if (j.contains("latency_offset_ms")) {
           if (!j["latency_offset_ms"].is_number() ||
               !std::isfinite(j["latency_offset_ms"].get<double>())) {
@@ -5072,9 +5210,9 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
           if (stages_changed) {
             candidate.pipeline_stages_valid = true;
             candidate.pipeline_stages_error.clear();
+            candidate.raw_invalid_pipeline_stages.reset();
           }
           cam->config = candidate;
-          cam->extrinsics_valid = candidate.extrinsics_valid;
           cam->pipeline_stages_valid = candidate.pipeline_stages_valid;
           cam->pipeline_stages_error = candidate.pipeline_stages_error;
           if (!candidate.stream.enabled) {
@@ -5106,10 +5244,10 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
         }
         if (extrinsics_changed) {
           if (pipe) pipe->UpdateExtrinsics(candidate.extrinsics);
-          if (cam->runner) {
+          if (cam->runner && candidate.HasValidExtrinsics()) {
             cam->runner->WithSource([&](CameraSource* src) {
               if (auto* syn = dynamic_cast<SyntheticCameraSource*>(src)) {
-                syn->UpdateExtrinsics(candidate.extrinsics);
+                syn->UpdateExtrinsics(*candidate.extrinsics);
               }
             });
           }
@@ -5145,10 +5283,14 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
           }
         }
 
-        if (extrinsics_changed || enabled_changed || name_changed) {
+        if (extrinsics_changed || stages_changed || enabled_changed ||
+            name_changed) {
           std::lock_guard lock(config_mu_);
           if (extrinsics_changed) {
             ClearExtrinsicsWarningsLocked(cam->stable_key);
+          }
+          if (stages_changed) {
+            ClearPipelineStagesWarningsLocked(cam->stable_key);
           }
           SyncNt4HealthLocked();
         }
@@ -5173,21 +5315,33 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
         {
           std::lock_guard lk(cam->mu);
           candidate = cam->config;
-          candidate.extrinsics_valid =
-              cam->extrinsics_valid && cam->config.extrinsics_valid;
         }
         std::string val_err;
         if (!ApplyCameraExtrinsicsUpdate(ext_json, &candidate, &val_err)) {
           SendJson(cfd, 400, {{"error", val_err}});
           return;
         }
-        const CameraExtrinsics next_ext = candidate.extrinsics;
+        if (j.contains("extrinsics_valid")) {
+          if (!j["extrinsics_valid"].is_boolean()) {
+            SendJson(cfd, 400,
+                     {{"error", "extrinsics_valid must be boolean"}});
+            return;
+          }
+          if (j["extrinsics_valid"].get<bool>() !=
+              candidate.HasValidExtrinsics()) {
+            SendJson(cfd, 400,
+                     {{"error",
+                       "extrinsics_valid is computed from extrinsics and "
+                       "cannot be set directly"}});
+            return;
+          }
+        }
+        const std::optional<CameraExtrinsics> next_ext = candidate.extrinsics;
         {
           std::lock_guard lk(cam->mu);
           cam->config.extrinsics = candidate.extrinsics;
-          cam->config.extrinsics_valid = candidate.extrinsics_valid;
           cam->config.raw_invalid_extrinsics = candidate.raw_invalid_extrinsics;
-          cam->extrinsics_valid = candidate.extrinsics_valid;
+          cam->config.extrinsics_error = candidate.extrinsics_error;
         }
         {
           std::lock_guard lock(config_mu_);
@@ -5198,11 +5352,13 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
           if (auto pipe = cam->runner->pipeline()) {
             pipe->UpdateExtrinsics(next_ext);
           }
-          cam->runner->WithSource([&](CameraSource* src) {
-            if (auto* syn = dynamic_cast<SyntheticCameraSource*>(src)) {
-              syn->UpdateExtrinsics(next_ext);
-            }
-          });
+          if (HasValidExtrinsics(next_ext)) {
+            cam->runner->WithSource([&](CameraSource* src) {
+              if (auto* syn = dynamic_cast<SyntheticCameraSource*>(src)) {
+                syn->UpdateExtrinsics(*next_ext);
+              }
+            });
+          }
         }
         BumpStateVersion();
         SendJson(cfd, 200, BuildAppSnapshotJson());

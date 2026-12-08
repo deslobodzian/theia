@@ -144,6 +144,19 @@ CameraExtrinsics CameraExtrinsics::FromXyzYprDeg(double x, double y, double z,
                           yaw_deg * kDegToRad};
 }
 
+bool IsValidExtrinsics(const CameraExtrinsics& e) noexcept {
+  return std::isfinite(e.x_m) && std::isfinite(e.y_m) && std::isfinite(e.z_m) &&
+         std::isfinite(e.roll_rad) && std::isfinite(e.pitch_rad) &&
+         std::isfinite(e.yaw_rad) &&
+         std::abs(e.x_m) <= kMaxExtrinsicsTranslationM &&
+         std::abs(e.y_m) <= kMaxExtrinsicsTranslationM &&
+         std::abs(e.z_m) <= kMaxExtrinsicsTranslationM;
+}
+
+bool HasValidExtrinsics(const std::optional<CameraExtrinsics>& e) noexcept {
+  return e.has_value() && IsValidExtrinsics(*e);
+}
+
 Pose3d Pose3d::FromSE3(const gpu_apriltags::SE3& T) noexcept {
   Pose3d p;
   p.x_m = T.t[0];

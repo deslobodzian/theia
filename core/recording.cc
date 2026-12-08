@@ -127,14 +127,19 @@ nlohmann::json BuildFrameSidecarJson(const FrameResult& result,
   j["camera"] = config.camera_name;
   j["reason"] = std::string(reason);
   j["intrinsics"] = SerializeIntrinsics(config.camera_model);
-  j["mounting"] = {
-      {"x_m", config.extrinsics.x_m},
-      {"y_m", config.extrinsics.y_m},
-      {"z_m", config.extrinsics.z_m},
-      {"roll_rad", config.extrinsics.roll_rad},
-      {"pitch_rad", config.extrinsics.pitch_rad},
-      {"yaw_rad", config.extrinsics.yaw_rad},
-  };
+  if (HasValidExtrinsics(config.extrinsics)) {
+    const auto& ext = *config.extrinsics;
+    j["mounting"] = {
+        {"x_m", ext.x_m},
+        {"y_m", ext.y_m},
+        {"z_m", ext.z_m},
+        {"roll_rad", ext.roll_rad},
+        {"pitch_rad", ext.pitch_rad},
+        {"yaw_rad", ext.yaw_rad},
+    };
+  } else {
+    j["mounting"] = nullptr;
+  }
   j["detector"] = config.detector.ToJson();
   j["detections"] = j["tags"];
   j["observation"] = j["pose"];

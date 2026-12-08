@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -21,7 +22,7 @@ struct StageContext {
   const uint8_t* gray8{nullptr};
   uint32_t gray_stride{0};
   const gpu_apriltags::CameraModel& camera_model;
-  const CameraExtrinsics& extrinsics;
+  std::optional<CameraExtrinsics> extrinsics{std::nullopt};
   const FieldLayout& layout;
   const gpu_apriltags::ImuPrior* imu_prior{nullptr};
   const gpu_apriltags::RollingShutterMotion* rolling_shutter{nullptr};

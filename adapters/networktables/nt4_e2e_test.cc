@@ -1156,5 +1156,167 @@ TEST(Nt4E2eTest, WedgedCamerasStopFusedHeartbeat) {
   std::filesystem::remove_all(tmp_root);
 }
 
+TEST(Nt4E2eTest,
+     StageFaultedSingleCameraPublishesUnhealthyAndFreezesHeartbeatAndRecovers) {
+  MockRobotNt4Server mock_robot(0LL, 0.0);
+  ASSERT_TRUE(mock_robot.Start());
+
+  const auto tmp_root =
+      std::filesystem::temp_directory_path() / "vision_nt4_stage_faulted_test";
+  std::filesystem::remove_all(tmp_root);
+  std::filesystem::create_directories(tmp_root);
+
+  const auto cfg_path = tmp_root / "vision_config.json";
+  const nlohmann::json raw_cfg = {
+      {"schema_version", 1},
+      {"match_lock", false},
+      {"cameras",
+       {{"usb-macmini-port1",
+         {{"stable_key", "usb-macmini-port1"},
+          {"name", "front-left"},
+          {"enabled", true},
+          {"requested_mode", {{"width", 1280}, {"height", 720}, {"fps", 15.0}}},
+          {"extrinsics",
+           {{"x_m", 0.25},
+            {"y_m", 0.18},
+            {"z_m", 0.45},
+            {"roll_deg", 0.0},
+            {"pitch_deg", -5.0},
+            {"yaw_deg", 0.0}}},
+          {"pipeline_stages",
+           nlohmann::json::array({{{"id", "color_only"},
+                                   {"kind", "color"},
+                                   {"enabled", true}}})},
+          {"calibrations",
+           {{"1280x720",
+             {{"distortion_model", "pinhole"},
+              {"width", 1280},
+              {"height", 720},
+              {"fx", 700.0},
+              {"fy", 700.0},
+              {"cx", 640.0},
+              {"cy", 360.0},
+              {"reproj_error_px", 0.19}}}}}}}}},
+  };
+  { std::ofstream(cfg_path) << raw_cfg.dump(2); }
+
+  server::ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = true;
+  cfg.demo_camera_count = 1;
+  cfg.width = 1280;
+  cfg.height = 720;
+  cfg.fps = 15.0;
+  cfg.field_layout_path = "demo-arena";
+  cfg.record_dir = tmp_root / "rec";
+  cfg.config_path = cfg_path;
+  cfg.load_persisted_config = true;
+  cfg.nt4_config.enabled = true;
+  cfg.nt4_config.server_host = "127.0.0.1";
+  cfg.nt4_config.server_port = mock_robot.port();
+  cfg.nt4_config.reconnect_interval_ms = 50;
+  cfg.nt4_enabled_override = true;
+  cfg.nt4_host_override = true;
+  cfg.nt4_port_override = true;
+
+  server::VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+
+  MockRobotNt4Server::Snapshot snap;
+  for (int i = 0; i < 150; ++i) {
+    snap = mock_robot.GetSnapshot();
+    if (snap.healthy.has_value() && snap.layout_error.has_value() &&
+        snap.cam_healthy.count("front-left") == 1 &&
+        snap.cam_has_target.count("front-left") == 1) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  ASSERT_TRUE(snap.healthy.has_value());
+  EXPECT_FALSE(*snap.healthy);
+  ASSERT_TRUE(snap.layout_error.has_value());
+  EXPECT_NE(snap.layout_error->find("front-left"), std::string::npos);
+  ASSERT_EQ(snap.cam_healthy.count("front-left"), 1u);
+  EXPECT_FALSE(snap.cam_healthy["front-left"]);
+  ASSERT_EQ(snap.cam_has_target.count("front-left"), 1u);
+  EXPECT_FALSE(snap.cam_has_target["front-left"]);
+  EXPECT_FALSE(snap.fused_has_target);
+  EXPECT_TRUE(snap.cam_pose3d.count("front-left") == 0);
+
+  // Heartbeat must stay frozen while the only enabled camera is stage-faulted.
+  int64_t stable_hb = mock_robot.GetSnapshot().latest_heartbeat;
+  auto stable_since = std::chrono::steady_clock::now();
+  const auto freeze_deadline = stable_since + std::chrono::milliseconds(1500);
+  bool heartbeat_stopped = false;
+  while (std::chrono::steady_clock::now() < freeze_deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    const int64_t cur_hb = mock_robot.GetSnapshot().latest_heartbeat;
+    if (cur_hb != stable_hb) {
+      stable_hb = cur_hb;
+      stable_since = std::chrono::steady_clock::now();
+    } else if (std::chrono::steady_clock::now() - stable_since >=
+               std::chrono::milliseconds(350)) {
+      heartbeat_stopped = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(heartbeat_stopped)
+      << "heartbeat kept advancing while single camera was stage-faulted (latest="
+      << mock_robot.GetSnapshot().latest_heartbeat << ")";
+
+  // Repair pipeline_stages via HTTP POST /api/cameras/<key>/config and verify
+  // /vision/healthy, /vision/layout_error, per-camera health, heartbeat, and
+  // fused pose all recover!
+  const int hfd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(hfd, 0);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(srv.bound_port());
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  ASSERT_EQ(::connect(hfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+  const std::string cfg_body =
+      R"({"pipeline_stages":[{"id":"apriltag","kind":"apriltag","enabled":true}]})";
+  const std::string req =
+      "POST /api/cameras/usb-macmini-port1/config HTTP/1.1\r\n"
+      "Host: localhost\r\nContent-Type: application/json\r\n"
+      "Content-Length: " +
+      std::to_string(cfg_body.size()) + "\r\nConnection: close\r\n\r\n" +
+      cfg_body;
+  SendAllFd(hfd, reinterpret_cast<const uint8_t*>(req.data()), req.size());
+  std::string resp;
+  char rbuf[4096];
+  for (;;) {
+    const ssize_t n = ::recv(hfd, rbuf, sizeof(rbuf), 0);
+    if (n <= 0) break;
+    resp.append(rbuf, static_cast<size_t>(n));
+  }
+  ::close(hfd);
+  ASSERT_NE(resp.find("200 OK"), std::string::npos) << resp;
+
+  for (int i = 0; i < 150; ++i) {
+    snap = mock_robot.GetSnapshot();
+    if (snap.healthy.has_value() && *snap.healthy &&
+        snap.layout_error.has_value() && snap.layout_error->empty() &&
+        snap.cam_healthy["front-left"] && snap.cam_has_target["front-left"] &&
+        snap.fused_has_target && snap.fused_pose3d.has_value() &&
+        snap.latest_heartbeat > stable_hb) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  EXPECT_TRUE(snap.healthy.value_or(false));
+  EXPECT_TRUE(snap.layout_error.has_value() && snap.layout_error->empty());
+  EXPECT_TRUE(snap.cam_healthy["front-left"]);
+  EXPECT_TRUE(snap.cam_has_target["front-left"]);
+  EXPECT_TRUE(snap.fused_has_target);
+  ASSERT_TRUE(snap.fused_pose3d.has_value());
+  EXPECT_GT(snap.latest_heartbeat, stable_hb);
+
+  srv.Stop();
+  mock_robot.Stop();
+  std::filesystem::remove_all(tmp_root);
+}
+
 }  // namespace
 }  // namespace vision::nt4

@@ -40,6 +40,7 @@ struct CameraRunnerUpdate {
 struct CameraRunnerStats {
   uint64_t frames_captured{0};
   uint64_t frames_processed{0};
+  uint64_t frames_succeeded{0};
   uint64_t dropped_frames{0};
   double actual_fps{0.0};
   uint64_t stalls{0};

@@ -698,14 +698,31 @@ nlohmann::json CameraExtrinsicsToJson(const CameraExtrinsics& ext) {
   };
 }
 
-bool CameraExtrinsicsFromJson(const nlohmann::json& j, CameraExtrinsics* out,
-                              std::string* error) {
-  if (!out) return false;
+std::optional<CameraExtrinsics> ParseOrMergeCameraExtrinsicsJson(
+    const nlohmann::json& j, const std::optional<CameraExtrinsics>& base,
+    std::string* error) {
   if (!j.is_object()) {
     if (error) *error = "extrinsics must be a JSON object";
-    return false;
+    return std::nullopt;
   }
-  CameraExtrinsics e = *out;
+  const bool has_base = vision::HasValidExtrinsics(base);
+  if (!has_base) {
+    const bool has_x = j.contains("x_m");
+    const bool has_y = j.contains("y_m");
+    const bool has_z = j.contains("z_m");
+    const bool has_roll = j.contains("roll_rad") || j.contains("roll_deg");
+    const bool has_pitch = j.contains("pitch_rad") || j.contains("pitch_deg");
+    const bool has_yaw = j.contains("yaw_rad") || j.contains("yaw_deg");
+    if (!has_x || !has_y || !has_z || !has_roll || !has_pitch || !has_yaw) {
+      if (error) {
+        *error =
+            "camera extrinsics are absent or invalid; all six fields "
+            "(x_m, y_m, z_m, roll, pitch, yaw) are required";
+      }
+      return std::nullopt;
+    }
+  }
+  CameraExtrinsics e = has_base ? *base : CameraExtrinsics{};
   auto read_bounded = [&](const char* k, double& v, double min_v,
                           double max_v) -> bool {
     if (!j.contains(k)) return true;
@@ -750,15 +767,30 @@ bool CameraExtrinsicsFromJson(const nlohmann::json& j, CameraExtrinsics* out,
     }
     return true;
   };
-  if (!read_bounded("x_m", e.x_m, -20.0, 20.0) ||
-      !read_bounded("y_m", e.y_m, -20.0, 20.0) ||
-      !read_bounded("z_m", e.z_m, -20.0, 20.0) ||
+  if (!read_bounded("x_m", e.x_m, -kMaxExtrinsicsTranslationM,
+                    kMaxExtrinsicsTranslationM) ||
+      !read_bounded("y_m", e.y_m, -kMaxExtrinsicsTranslationM,
+                    kMaxExtrinsicsTranslationM) ||
+      !read_bounded("z_m", e.z_m, -kMaxExtrinsicsTranslationM,
+                    kMaxExtrinsicsTranslationM) ||
       !read_angle("roll_rad", "roll_deg", e.roll_rad) ||
       !read_angle("pitch_rad", "pitch_deg", e.pitch_rad) ||
       !read_angle("yaw_rad", "yaw_deg", e.yaw_rad)) {
-    return false;
+    return std::nullopt;
   }
-  *out = e;
+  if (!IsValidExtrinsics(e)) {
+    if (error) *error = "extrinsics values are invalid";
+    return std::nullopt;
+  }
+  return e;
+}
+
+bool CameraExtrinsicsFromJson(const nlohmann::json& j, CameraExtrinsics* out,
+                              std::string* error) {
+  if (!out) return false;
+  auto parsed = ParseOrMergeCameraExtrinsicsJson(j, *out, error);
+  if (!parsed.has_value()) return false;
+  *out = *parsed;
   return true;
 }
 
@@ -766,33 +798,13 @@ bool ApplyCameraExtrinsicsUpdate(const nlohmann::json& j,
                                  CameraConfigEntry* entry,
                                  std::string* error) {
   if (!entry) return false;
-  if (!j.is_object()) {
-    if (error) *error = "extrinsics must be a JSON object";
+  auto parsed = ParseOrMergeCameraExtrinsicsJson(j, entry->extrinsics, error);
+  if (!parsed.has_value()) {
     return false;
   }
-  if (!entry->extrinsics_valid) {
-    const bool has_x = j.contains("x_m");
-    const bool has_y = j.contains("y_m");
-    const bool has_z = j.contains("z_m");
-    const bool has_roll = j.contains("roll_rad") || j.contains("roll_deg");
-    const bool has_pitch = j.contains("pitch_rad") || j.contains("pitch_deg");
-    const bool has_yaw = j.contains("yaw_rad") || j.contains("yaw_deg");
-    if (!has_x || !has_y || !has_z || !has_roll || !has_pitch || !has_yaw) {
-      if (error) {
-        *error =
-            "camera extrinsics are invalid; clearing invalid state requires "
-            "all six fields (x_m, y_m, z_m, roll, pitch, yaw)";
-      }
-      return false;
-    }
-  }
-  CameraExtrinsics next = entry->extrinsics;
-  if (!CameraExtrinsicsFromJson(j, &next, error)) {
-    return false;
-  }
-  entry->extrinsics = next;
-  entry->extrinsics_valid = true;
+  entry->extrinsics = *parsed;
   entry->raw_invalid_extrinsics.reset();
+  entry->extrinsics_error.clear();
   return true;
 }
 
@@ -1256,9 +1268,14 @@ nlohmann::json CameraConfigEntry::ToJson() const {
     cals[res_key] = rec.ToJson();
   }
   nlohmann::json stages = nlohmann::json::array();
-  for (const auto& s : pipeline_stages) {
-    stages.push_back(s.ToJson());
+  if (!pipeline_stages_valid && raw_invalid_pipeline_stages.has_value()) {
+    stages = *raw_invalid_pipeline_stages;
+  } else {
+    for (const auto& s : pipeline_stages) {
+      stages.push_back(s.ToJson());
+    }
   }
+  const bool ext_valid = HasValidExtrinsics();
   return {
       {"stable_key", stable_key},
       {"name", name},
@@ -1269,10 +1286,12 @@ nlohmann::json CameraConfigEntry::ToJson() const {
       {"detector", detector.ToJson()},
       {"pipeline_stages", std::move(stages)},
       {"stream", stream.ToJson()},
-      {"extrinsics", (!extrinsics_valid && raw_invalid_extrinsics.has_value())
-                         ? *raw_invalid_extrinsics
-                         : CameraExtrinsicsToJson(extrinsics)},
-      {"extrinsics_valid", extrinsics_valid},
+      {"extrinsics", ext_valid
+                         ? CameraExtrinsicsToJson(*extrinsics)
+                         : (raw_invalid_extrinsics.has_value()
+                                ? *raw_invalid_extrinsics
+                                : nlohmann::json(nullptr))},
+      {"extrinsics_valid", ext_valid},
       {"latency_offset_ms", latency_offset_ms},
       {"calibrations", std::move(cals)},
   };
@@ -1286,6 +1305,7 @@ bool CameraConfigEntryFromJson(const nlohmann::json& j, CameraConfigEntry* out,
     return false;
   }
   CameraConfigEntry e;
+  e.extrinsics = std::nullopt;
   if (j.contains("stable_key")) {
     if (!j["stable_key"].is_string()) {
       if (error) *error = "camera.stable_key must be a string";
@@ -1376,21 +1396,53 @@ bool CameraConfigEntryFromJson(const nlohmann::json& j, CameraConfigEntry* out,
       return false;
     }
   }
+  bool legacy_ext_valid = true;
   if (j.contains("extrinsics_valid")) {
     if (!j["extrinsics_valid"].is_boolean()) {
       if (error) *error = "camera.extrinsics_valid must be boolean";
       return false;
     }
-    e.extrinsics_valid = j["extrinsics_valid"].get<bool>();
+    legacy_ext_valid = j["extrinsics_valid"].get<bool>();
   }
   if (j.contains("extrinsics")) {
-    if (!CameraExtrinsicsFromJson(j["extrinsics"], &e.extrinsics, error)) {
-      if (!e.extrinsics_valid) {
-        e.raw_invalid_extrinsics = j["extrinsics"];
-        if (error) error->clear();
-      } else {
+    if (j["extrinsics"].is_null()) {
+      if (j.contains("extrinsics_valid") && legacy_ext_valid) {
+        if (error) {
+          *error =
+              "camera.extrinsics_valid cannot be true when extrinsics is null";
+        }
         return false;
       }
+      e.extrinsics = std::nullopt;
+      e.raw_invalid_extrinsics.reset();
+      e.extrinsics_error = "mount extrinsics absent";
+    } else if (j.contains("extrinsics_valid") && !legacy_ext_valid) {
+      e.extrinsics = std::nullopt;
+      e.raw_invalid_extrinsics = j["extrinsics"];
+      e.extrinsics_error = "extrinsics_valid is false";
+    } else {
+      auto parsed = ParseOrMergeCameraExtrinsicsJson(j["extrinsics"],
+                                                    /*base=*/std::nullopt,
+                                                    error);
+      if (!parsed.has_value()) {
+        return false;
+      }
+      e.extrinsics = *parsed;
+      e.raw_invalid_extrinsics.reset();
+      e.extrinsics_error.clear();
+    }
+  } else {
+    if (j.contains("extrinsics_valid") && legacy_ext_valid) {
+      if (error) {
+        *error =
+            "camera.extrinsics_valid cannot be true when extrinsics are omitted";
+      }
+      return false;
+    }
+    e.extrinsics = std::nullopt;
+    e.raw_invalid_extrinsics.reset();
+    if (!legacy_ext_valid) {
+      e.extrinsics_error = "extrinsics_valid is false";
     }
   }
   if (j.contains("latency_offset_ms")) {
@@ -1892,6 +1944,7 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
 
         CameraConfigEntry entry;
         entry.stable_key = key;
+        entry.extrinsics = std::nullopt;
         if (jc.contains("stable_key")) {
           if (!jc["stable_key"].is_string() ||
               (!jc["stable_key"].get<std::string>().empty() &&
@@ -2031,6 +2084,7 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
             entry.pipeline_stages_valid = false;
             entry.pipeline_stages_error =
                 "pipeline_stages must be a JSON array";
+            entry.raw_invalid_pipeline_stages = jps;
             warn("cameras[" + key + "].pipeline_stages invalid (" +
                  entry.pipeline_stages_error + "); camera faulted");
           } else if (jps.size() > kMaxPipelineStages) {
@@ -2039,6 +2093,7 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
             entry.pipeline_stages_error =
                 "pipeline_stages exceeds maximum of " +
                 std::to_string(kMaxPipelineStages) + " stages";
+            entry.raw_invalid_pipeline_stages = jps;
             warn("cameras[" + key + "].pipeline_stages invalid (" +
                  entry.pipeline_stages_error + "); camera faulted");
           } else {
@@ -2060,18 +2115,21 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
               entry.pipeline_stages.clear();
               entry.pipeline_stages_valid = false;
               entry.pipeline_stages_error = first_err;
+              entry.raw_invalid_pipeline_stages = jps;
             } else if (!HasEnabledAprilTagStage(parsed_stages)) {
               entry.pipeline_stages.clear();
               entry.pipeline_stages_valid = false;
               entry.pipeline_stages_error =
                   "pipeline_stages must include at least one enabled "
                   "'apriltag' stage";
+              entry.raw_invalid_pipeline_stages = jps;
               warn("cameras[" + key + "].pipeline_stages invalid (" +
                    entry.pipeline_stages_error + "); camera faulted");
             } else {
               entry.pipeline_stages = std::move(parsed_stages);
               entry.pipeline_stages_valid = true;
               entry.pipeline_stages_error.clear();
+              entry.raw_invalid_pipeline_stages.reset();
             }
           }
         }
@@ -2114,82 +2172,66 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
             }
           }
         }
+        bool legacy_ext_valid = true;
         bool extrinsics_valid_warned = false;
         if (jc.contains("extrinsics_valid")) {
           if (jc["extrinsics_valid"].is_boolean()) {
-            entry.extrinsics_valid = jc["extrinsics_valid"].get<bool>();
+            legacy_ext_valid = jc["extrinsics_valid"].get<bool>();
           } else {
-            entry.extrinsics_valid = false;
+            legacy_ext_valid = false;
             extrinsics_valid_warned = true;
+            entry.extrinsics_error = "extrinsics_valid must be boolean";
             warn("cameras[" + key +
-                 "].extrinsics_valid must be boolean; marked invalid");
+                 "].extrinsics_valid must be boolean; marked absent");
           }
         }
-        bool extrinsics_failed = false;
         if (jc.contains("extrinsics")) {
           const auto& je = jc["extrinsics"];
-          if (!je.is_object()) {
-            entry.extrinsics_valid = false;
-            extrinsics_failed = true;
-            warn("cameras[" + key +
-                 "].extrinsics must be object; marked invalid");
+          if (je.is_null()) {
+            entry.extrinsics = std::nullopt;
+            entry.raw_invalid_extrinsics.reset();
+            entry.extrinsics_error = "mount extrinsics absent";
+            if (!extrinsics_valid_warned) {
+              warn("cameras[" + key + "].extrinsics is absent; marked invalid");
+            }
           } else {
-            auto read_ext = [&](const char* field, double& dst, double min_v,
-                                double max_v) {
-              if (!je.contains(field)) return;
-              double v = 0.0;
-              if (!IsFiniteNumber(je[field], &v) || v < min_v || v > max_v) {
-                entry.extrinsics_valid = false;
-                extrinsics_failed = true;
-                warn("cameras[" + key + "].extrinsics." + field +
-                     " invalid or out of range [-20, 20]; marked invalid");
-              } else {
-                dst = v;
+            std::string ext_err;
+            auto parsed = ParseOrMergeCameraExtrinsicsJson(
+                je, /*base=*/std::nullopt, &ext_err);
+            if (!parsed.has_value()) {
+              entry.extrinsics = std::nullopt;
+              entry.raw_invalid_extrinsics = je;
+              entry.extrinsics_error =
+                  ext_err.empty() ? "invalid extrinsics" : ext_err;
+              warn("cameras[" + key + "].extrinsics invalid (" +
+                   entry.extrinsics_error + "); marked invalid");
+            } else if (!legacy_ext_valid) {
+              entry.extrinsics = std::nullopt;
+              entry.raw_invalid_extrinsics = je;
+              entry.extrinsics_error = "extrinsics_valid is false";
+              if (!extrinsics_valid_warned) {
+                warn("cameras[" + key +
+                     "].extrinsics_valid is false; marked invalid");
               }
-            };
-            auto read_ext_angle = [&](const char* rad_k, const char* deg_k,
-                                      double& dst) {
-              const bool has_rad = je.contains(rad_k);
-              const bool has_deg = je.contains(deg_k);
-              if (has_rad) {
-                double v = 0.0;
-                if (!IsFiniteNumber(je[rad_k], &v)) {
-                  entry.extrinsics_valid = false;
-                  extrinsics_failed = true;
-                  warn("cameras[" + key + "].extrinsics." + rad_k +
-                       " non-finite; marked invalid");
-                } else {
-                  dst = NormalizeAngleRad(v);
-                }
-              }
-              if (has_deg) {
-                double v = 0.0;
-                if (!IsFiniteNumber(je[deg_k], &v)) {
-                  entry.extrinsics_valid = false;
-                  extrinsics_failed = true;
-                  warn("cameras[" + key + "].extrinsics." + deg_k +
-                       " non-finite; marked invalid");
-                } else if (!has_rad) {
-                  dst = NormalizeAngleRad(v * kDegToRad);
-                }
-              }
-            };
-            read_ext("x_m", entry.extrinsics.x_m, -20.0, 20.0);
-            read_ext("y_m", entry.extrinsics.y_m, -20.0, 20.0);
-            read_ext("z_m", entry.extrinsics.z_m, -20.0, 20.0);
-            read_ext_angle("roll_rad", "roll_deg", entry.extrinsics.roll_rad);
-            read_ext_angle("pitch_rad", "pitch_deg",
-                           entry.extrinsics.pitch_rad);
-            read_ext_angle("yaw_rad", "yaw_deg", entry.extrinsics.yaw_rad);
+            } else {
+              entry.extrinsics = *parsed;
+              entry.raw_invalid_extrinsics.reset();
+              entry.extrinsics_error.clear();
+            }
           }
-          if (extrinsics_failed) {
-            entry.raw_invalid_extrinsics = je;
+        } else {
+          entry.extrinsics = std::nullopt;
+          entry.raw_invalid_extrinsics.reset();
+          entry.extrinsics_error = "extrinsics missing";
+          if (!extrinsics_valid_warned) {
+            if (!legacy_ext_valid) {
+              warn("cameras[" + key +
+                   "].extrinsics_valid is false; marked invalid");
+            } else {
+              warn("cameras[" + key +
+                   "].extrinsics missing; marked absent");
+            }
           }
-        }
-        if (!entry.extrinsics_valid && !extrinsics_failed &&
-            !extrinsics_valid_warned) {
-          warn("cameras[" + key +
-               "].extrinsics_valid is false; marked invalid");
         }
         if (jc.contains("latency_offset_ms")) {
           double lat = 0.0;

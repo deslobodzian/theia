@@ -160,7 +160,7 @@ vision::FrameResult RunReferencePipeline(
     const gpu_apriltags::SE3& T_field_robot_true,
     const gpu_apriltags::SE3& T_robot_cam_actual,
     std::optional<std::uint64_t> visible_tag_mask = std::nullopt) {
-  const auto T_robot_cam_believed = cfg.extrinsics.ToRobotFromCamera();
+  const auto T_robot_cam_believed = cfg.extrinsics.value().ToRobotFromCamera();
   const auto T_sim_robot = T_field_robot_true.compose(T_robot_cam_actual)
                                .compose(T_robot_cam_believed.inverse());
 
@@ -172,8 +172,9 @@ vision::FrameResult RunReferencePipeline(
   opts.min_facing_cos = 0.2;
   opts.min_tag_edge_px = 4.0;
   opts.visible_tag_mask = visible_tag_mask;
-  vision::RenderFieldTagsGray8(cfg.layout, cfg.camera_model, cfg.extrinsics,
-                               T_sim_robot, pixels, opts);
+  vision::RenderFieldTagsGray8(cfg.layout, cfg.camera_model,
+                               cfg.extrinsics.value(), T_sim_robot, pixels,
+                               opts);
 
   vision::FrameMetadata meta;
   meta.camera_id = cfg.camera_id;
@@ -224,7 +225,8 @@ TEST(VisionConsistencyTest, RasterCameraNodeMatchesVisionPipelineExactly) {
   for (const auto& pose :
        {geometry::Pose2d{2.7, 4.0, 0.05}, geometry::Pose2d{3.2, 3.6, -0.08}}) {
     const auto ref =
-        RunReferencePipeline(pcfg, pose, pcfg.extrinsics.ToRobotFromCamera());
+        RunReferencePipeline(pcfg, pose,
+                     pcfg.extrinsics.value().ToRobotFromCamera());
     ASSERT_TRUE(ref.pose.valid);
     ASSERT_GE(ref.pose.tag_count, 2u);
 
@@ -249,7 +251,8 @@ TEST(VisionConsistencyTest,
   const auto pcfg = cfg_cam.pipeline_config();
 
   const auto ref =
-      RunReferencePipeline(pcfg, pose, pcfg.extrinsics.ToRobotFromCamera());
+      RunReferencePipeline(pcfg, pose,
+                     pcfg.extrinsics.value().ToRobotFromCamera());
   ASSERT_TRUE(ref.pose.valid);
 
   const auto direct = SampleCameraNode(/*rasterize=*/false, pose);
@@ -268,7 +271,7 @@ TEST(VisionConsistencyTest,
   auto tight_cfg = pcfg;
   tight_cfg.max_tag_range_m = 1.0;
   const auto ref_rej = RunReferencePipeline(
-      tight_cfg, pose, tight_cfg.extrinsics.ToRobotFromCamera());
+      tight_cfg, pose, tight_cfg.extrinsics.value().ToRobotFromCamera());
   EXPECT_FALSE(ref_rej.pose.valid);
   std::uint32_t ref_range_rejected = 0;
   for (const auto& t : ref_rej.tags) {
@@ -326,8 +329,8 @@ TEST(
                            "pitch_rad = " + std::to_string(c.pitch_rad) + "\n");
     auto& cfg_cam = cfg_sim.add<CameraNode>("front_left_camera");
     const auto pcfg = cfg_cam.pipeline_config();
-    const auto T_actual = PerturbMountNwu(pcfg.extrinsics, c.dx, c.dy, c.dz,
-                                          c.droll, c.dpitch, c.dyaw);
+    const auto T_actual = PerturbMountNwu(pcfg.extrinsics.value(), c.dx, c.dy,
+                                          c.dz, c.droll, c.dpitch, c.dyaw);
     const auto ref = RunReferencePipeline(pcfg, pose, T_actual);
     ASSERT_TRUE(ref.pose.valid);
 
@@ -530,7 +533,7 @@ TEST(VisionConsistencyTest,
     SCOPED_TRACE(c.name);
     const auto T_true = make_se3(c.x, c.y, c.z, c.roll, c.pitch, c.yaw);
     const auto ref = RunReferencePipeline(
-        pcfg, T_true, pcfg.extrinsics.ToRobotFromCamera(), c.mask);
+        pcfg, T_true, pcfg.extrinsics.value().ToRobotFromCamera(), c.mask);
     ASSERT_TRUE(ref.pose.valid) << ref.error_message;
     EXPECT_EQ(ref.pose.tag_count, c.expected_tags);
     if (c.check_3d) {

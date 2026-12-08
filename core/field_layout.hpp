@@ -32,6 +32,12 @@ struct CameraExtrinsics {
                                         double roll_deg) noexcept;
 };
 
+inline constexpr double kMaxExtrinsicsTranslationM = 20.0;
+
+[[nodiscard]] bool IsValidExtrinsics(const CameraExtrinsics& e) noexcept;
+[[nodiscard]] bool HasValidExtrinsics(
+    const std::optional<CameraExtrinsics>& e) noexcept;
+
 // Planar robot pose (WPILib NWU: x forward m, y left m, yaw CCW+ rad).
 struct Pose2d {
   double x_m{0.0};

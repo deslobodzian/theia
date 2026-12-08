@@ -191,9 +191,12 @@ struct PipelineConfig {
   DetectorSettings detector{};
   std::vector<PipelineStageSpec> pipeline_stages = DefaultPipelineStageSpecs();
   gpu_apriltags::CameraModel camera_model{};
-  CameraExtrinsics extrinsics{};
-  bool extrinsics_valid{true};
+  std::optional<CameraExtrinsics> extrinsics{CameraExtrinsics{}};
   FieldLayout layout{};
+
+  [[nodiscard]] bool HasValidExtrinsics() const noexcept {
+    return vision::HasValidExtrinsics(extrinsics);
+  }
 
   // Validation & covariance floors
   double max_tag_range_m{8.0};
@@ -274,7 +277,7 @@ class VisionPipeline {
   void UpdateCalibration(const gpu_apriltags::CameraModel& camera_model,
                          bool calibrated);
   void SetCalibrated(bool calibrated);
-  void UpdateExtrinsics(const CameraExtrinsics& extrinsics);
+  void UpdateExtrinsics(std::optional<CameraExtrinsics> extrinsics);
   void UpdateFieldLayout(const FieldLayout& layout);
   void UpdateLatencyOffsetMs(double latency_offset_ms);
 

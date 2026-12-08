@@ -72,11 +72,12 @@ FusionSnapshot ComputeMultiCameraFusion(
 
   for (const auto& in : inputs) {
     const double eff_age_ms = EffectiveFrameAgeMs(in, reference_now_ns);
+    const bool ext_valid = HasValidExtrinsics(in.extrinsics) &&
+                           in.result.error_message != "invalid_extrinsics";
     PerCameraPoseSnapshot snap;
     snap.stable_key = in.stable_key;
     snap.name = in.name;
-    snap.valid = in.result.pose.valid && in.extrinsics_valid &&
-                 in.result.error_message != "invalid_extrinsics";
+    snap.valid = in.result.pose.valid && ext_valid;
     snap.pose_2d = in.result.pose.pose_2d;
     snap.pose_3d = in.result.pose.pose_3d;
     snap.tag_count = in.result.pose.tag_count;
@@ -91,8 +92,7 @@ FusionSnapshot ComputeMultiCameraFusion(
     } else if (in.fault_active) {
       snap.included_in_fusion = false;
       snap.exclude_reason = "camera_fault";
-    } else if (!in.extrinsics_valid ||
-               in.result.error_message == "invalid_extrinsics") {
+    } else if (!ext_valid) {
       snap.included_in_fusion = false;
       snap.exclude_reason = "invalid_extrinsics";
     } else if (eff_age_ms > max_fresh_age_ms || in.capture_time_ns <= 0) {
@@ -238,9 +238,12 @@ FusionSnapshot ComputeMultiCameraFusion(
     std::vector<gpu_apriltags::TagObservation> all_obs;
     for (const auto& e : eligible) {
       const auto& in = *e.input;
-      if (in.camera_model.width <= 0 || in.camera_model.height <= 0) continue;
+      if (in.camera_model.width <= 0 || in.camera_model.height <= 0 ||
+          !HasValidExtrinsics(in.extrinsics)) {
+        continue;
+      }
       rig.add_camera(static_cast<int32_t>(in.camera_id), in.camera_model,
-                     in.extrinsics.ToRobotFromCamera());
+                     in.extrinsics->ToRobotFromCamera());
       for (const auto& t : in.result.tags) {
         if (!t.valid) continue;
         const FieldTag* ftag = layout.FindTag(t.tag_id);

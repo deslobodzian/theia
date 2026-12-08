@@ -38,14 +38,6 @@ std::string RoiModeToString(gpu_apriltags::RoiMode m) {
   return "auto_tile";
 }
 
-bool AreExtrinsicsValid(const CameraExtrinsics& ext) noexcept {
-  return std::isfinite(ext.x_m) && std::isfinite(ext.y_m) &&
-         std::isfinite(ext.z_m) && std::isfinite(ext.roll_rad) &&
-         std::isfinite(ext.pitch_rad) && std::isfinite(ext.yaw_rad) &&
-         std::abs(ext.x_m) <= 20.0 && std::abs(ext.y_m) <= 20.0 &&
-         std::abs(ext.z_m) <= 20.0;
-}
-
 struct StageRegistry {
   std::mutex mu;
   std::map<std::string, StageFactory, std::less<>> factories;
@@ -568,10 +560,12 @@ void VisionPipeline::SetCalibrated(bool calibrated) {
   config_.calibrated = calibrated;
 }
 
-void VisionPipeline::UpdateExtrinsics(const CameraExtrinsics& extrinsics) {
+void VisionPipeline::UpdateExtrinsics(
+    std::optional<CameraExtrinsics> extrinsics) {
   std::lock_guard lock(config_mu_);
-  config_.extrinsics = extrinsics;
-  config_.extrinsics_valid = AreExtrinsicsValid(extrinsics);
+  config_.extrinsics = (extrinsics && IsValidExtrinsics(*extrinsics))
+                           ? std::move(extrinsics)
+                           : std::nullopt;
 }
 
 void VisionPipeline::UpdateFieldLayout(const FieldLayout& layout) {

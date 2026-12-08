@@ -166,7 +166,6 @@ class VisionServer {
     int64_t identify_until_ns{0};
     bool port_swapped{false};
     bool calibrated_for_resolution{true};
-    bool extrinsics_valid{true};
     bool pipeline_stages_valid{true};
     std::string pipeline_stages_error;
     RollingBitrateTracker bitrate_tracker;
@@ -267,7 +266,8 @@ class VisionServer {
                               const std::string& path,
                               bool update_synthetic_sources);
   bool ApplyImportedConfigLocked(const VisionConfig& imported,
-                                 std::string* error = nullptr);
+                                 std::string* error = nullptr,
+                                 const nlohmann::json* raw_json = nullptr);
   static void SyncCameraCalibrationState(CameraSlot* cam,
                                          uint32_t hint_w = 0,
                                          uint32_t hint_h = 0);
@@ -275,6 +275,7 @@ class VisionServer {
   void PopulateNt4LayoutFieldsLocked(nt4::NetworkTablesConfig& nt_cfg) const;
   void SyncNt4HealthLocked() const;
   void ClearExtrinsicsWarningsLocked(std::string_view stable_key);
+  void ClearPipelineStagesWarningsLocked(std::string_view stable_key);
   void ClearFaultScenarioLocked();
   bool ApplyFaultScenario(const std::string& scenario,
                           const std::string& camera_key,
@@ -323,6 +324,8 @@ class VisionServer {
   std::vector<std::shared_ptr<WsClient>> ws_clients_;
 
   // Bounded HTTP worker thread tracking for clean shutdown (no detached workers)
+  mutable std::mutex stop_mu_;
+  std::condition_variable stop_cv_;
   std::atomic<bool> stopping_{false};
   std::mutex http_workers_mu_;
   std::vector<std::shared_ptr<HttpWorker>> http_workers_;

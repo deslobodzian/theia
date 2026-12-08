@@ -183,6 +183,7 @@ struct CameraRunner::WorkerState : std::enable_shared_from_this<WorkerState> {
 
   std::atomic<uint64_t> frames_captured{0};
   std::atomic<uint64_t> frames_processed{0};
+  std::atomic<uint64_t> frames_succeeded{0};
   std::atomic<uint64_t> source_drops_seen{0};
   std::atomic<uint64_t> pipeline_drops_seen{0};
   std::atomic<uint64_t> stalls{0};
@@ -866,6 +867,9 @@ bool CameraRunner::ProcessPendingFrameImpl(WorkerState& state, int64_t now_ns,
 
   const uint64_t processed_total =
       state.frames_processed.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (res.success) {
+    state.frames_succeeded.fetch_add(1, std::memory_order_relaxed);
+  }
   const uint64_t captured_total =
       state.frames_captured.load(std::memory_order_relaxed);
   const uint64_t dropped_total = state.mailbox.dropped() + src_dropped;
@@ -993,6 +997,7 @@ CameraRunnerStats CameraRunner::GetStats() const {
   CameraRunnerStats s;
   s.frames_captured = state_->frames_captured.load(std::memory_order_relaxed);
   s.frames_processed = state_->frames_processed.load(std::memory_order_relaxed);
+  s.frames_succeeded = state_->frames_succeeded.load(std::memory_order_relaxed);
   s.stalls = state_->stalls.load(std::memory_order_relaxed);
   s.reconnects = state_->reconnects.load(std::memory_order_relaxed);
   s.control_failures = state_->control_failures.load(std::memory_order_relaxed);
