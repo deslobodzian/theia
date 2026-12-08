@@ -4,6 +4,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -12,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <nlohmann/json.hpp>
+#include <random>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -33,7 +35,8 @@ struct HttpResponse {
 };
 
 HttpResponse DoHttp(uint16_t port, const std::string& method,
-                    const std::string& path, const std::string& body = "") {
+                    const std::string& path, const std::string& body = "",
+                    const std::string& extra_headers = "") {
   HttpResponse res;
   const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
   if (fd < 0) return res;
@@ -52,6 +55,9 @@ HttpResponse DoHttp(uint16_t port, const std::string& method,
 
   std::string req =
       method + " " + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n";
+  if (!extra_headers.empty()) {
+    req += extra_headers;
+  }
   if (method == "POST") {
     req += "Content-Type: application/json\r\nContent-Length: " +
            std::to_string(body.size()) + "\r\n";
@@ -245,10 +251,30 @@ TEST(FusionEngineTest, MultiCamFusionDisagreementAndExclusions) {
   };
   auto f_bad =
       ComputeMultiCameraFusion(disagree, empty_layout, 0.25, 8.0, nullptr);
-  ASSERT_TRUE(f_bad.valid);
+  EXPECT_FALSE(f_bad.valid);
   EXPECT_TRUE(f_bad.disagreement_alert);
   EXPECT_GT(f_bad.max_disagreement_m, 0.5);
   EXPECT_GT(f_bad.max_disagreement_deg, 15.0);
+
+  // Exclude high_ambiguity unconditionally and exclude stale/lagging frames
+  // outside the 50 ms inter-camera sync window.
+  std::vector<PerCameraFusionInput> mixed = {
+      make_cam("k1", "front-left", 3.00, 4.00, 0.10, true, 10.0),
+      make_cam("k2", "front-right", 9.00, 1.00, 2.00, true, 15.0),
+      make_cam("k3", "rear-left", 7.00, 2.00, 1.00, true, 140.0),
+  };
+  mixed[1].pose_trust = "high_ambiguity";
+  mixed[1].result.pose.ambiguity_ratio = 0.18;
+  mixed[0].capture_time_ns = 1'000'000'000LL;
+  mixed[1].capture_time_ns = 1'000'000'000LL;
+  mixed[2].capture_time_ns = 870'000'000LL;  // 130 ms older -> outside 50 ms window
+  auto f_mixed =
+      ComputeMultiCameraFusion(mixed, empty_layout, 0.25, 8.0, nullptr);
+  ASSERT_TRUE(f_mixed.valid);
+  EXPECT_EQ(f_mixed.contributing_cameras.size(), 1u);
+  EXPECT_EQ(f_mixed.contributing_cameras[0], "front-left");
+  EXPECT_EQ(f_mixed.per_camera_poses[1].exclude_reason, "high_ambiguity");
+  EXPECT_EQ(f_mixed.per_camera_poses[2].exclude_reason, "timestamp_spread");
 
   disagree[0].capture_time_ns = 1'000'000'000LL;
   disagree[1].capture_time_ns = 1'003'500'000LL;
@@ -432,6 +458,10 @@ TEST(VisionServerTest, MultiCamJpegVis2PersistenceHotplugAndFaults) {
   EXPECT_LT(
       (*solved_cam)["calibrations"]["1280x720"]["reproj_error_px"].get<double>(),
       0.8);
+  ASSERT_TRUE(
+      (*solved_cam)["calibration_session"].contains("per_view_errors_px"));
+  EXPECT_FALSE(
+      (*solved_cam)["calibration_session"]["per_view_errors_px"].empty());
 
   // 7. Match Lock returns HTTP 423 Locked on ALL mutating endpoints (including sim/fault & DELETE recording!)
   ASSERT_EQ(
@@ -441,6 +471,11 @@ TEST(VisionServerTest, MultiCamJpegVis2PersistenceHotplugAndFaults) {
   EXPECT_EQ(
       DoHttp(port, "POST", "/api/cameras/" + key0 + "/config", R"({"name":"x"})")
           .status,
+      423);
+  EXPECT_EQ(DoHttp(port, "POST", "/api/config/save", "{}").status, 423);
+  EXPECT_EQ(DoHttp(port, "POST", "/api/cameras/rescan", "{}").status, 423);
+  EXPECT_EQ(
+      DoHttp(port, "POST", "/api/cameras/" + key0 + "/snapshot", "{}").status,
       423);
   EXPECT_EQ(
       DoHttp(port, "POST", "/api/sim/fault", R"({"scenario":"unplug"})").status,
@@ -728,6 +763,889 @@ TEST(VisionServerTest, MultiCamJpegVis2PersistenceHotplugAndFaults) {
   }
 
   std::filesystem::remove_all(tmp_root);
+}
+
+TEST(VisionServerTest, HttpWsSecurityPersistenceValidationAndSlowClients) {
+  const auto tmp_root =
+      std::filesystem::temp_directory_path() / "vision_server_hardening_test";
+  std::filesystem::remove_all(tmp_root);
+  std::filesystem::create_directories(tmp_root / "web");
+  std::filesystem::create_directories(tmp_root / "web-old");
+  {
+    std::ofstream(tmp_root / "web" / "index.html") << "<html>ok</html>";
+    std::ofstream(tmp_root / "web-old" / "secret.txt") << "secret-old";
+    std::ofstream(tmp_root / "outside.txt") << "outside-secret";
+    std::error_code sym_ec;
+    std::filesystem::create_symlink(tmp_root / "outside.txt",
+                                    tmp_root / "web" / "escape.txt", sym_ec);
+  }
+
+  // 1. Corrupt config file on startup -> renamed to .corrupt.*, error surfaced,
+  //    unsaved_changes = true.
+  const auto cfg_path = tmp_root / "vision_config.json";
+  { std::ofstream(cfg_path) << "{corrupt json"; }
+
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = true;
+  cfg.demo_camera_count = 1;
+  cfg.web_dir = tmp_root / "web";
+  cfg.record_dir = tmp_root / "recordings";
+  cfg.config_path = cfg_path;
+  cfg.load_persisted_config = true;
+  cfg.nt4_config.enabled = false;
+  cfg.bundle_id = "20261208-test-bundle";
+  cfg.binary_sha256 = "deadbeef1234";
+
+  VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+  ASSERT_GT(port, 0u);
+
+  auto st_resp = DoHttp(port, "GET", "/api/state");
+  ASSERT_EQ(st_resp.status, 200);
+  // No wildcard Access-Control-Allow-Origin: *
+  EXPECT_EQ(st_resp.headers.find("Access-Control-Allow-Origin: *"),
+            std::string::npos);
+  const auto st_json = nlohmann::json::parse(st_resp.body);
+  EXPECT_EQ(st_json["bundle_id"].get<std::string>(), "20261208-test-bundle");
+  EXPECT_EQ(st_json["binary_sha256"].get<std::string>(), "deadbeef1234");
+  EXPECT_TRUE(st_json.contains("config_load_error"));
+  EXPECT_TRUE(st_json["unsaved_changes"].get<bool>());
+  // Default demo detector is DenseAprilTag3 + AutoTileFilter
+  ASSERT_EQ(st_json["cameras"].size(), 1u);
+  const std::string key0 = st_json["cameras"][0]["stable_key"].get<std::string>();
+  EXPECT_EQ(st_json["cameras"][0]["detector"]["gpu_pipeline_mode"], "dense");
+  EXPECT_EQ(st_json["cameras"][0]["detector"]["gpu_roi_mode"], "auto_tile");
+
+  bool found_corrupt_backup = false;
+  for (const auto& entry : std::filesystem::directory_iterator(tmp_root)) {
+    if (entry.path().filename().string().find("vision_config.json.corrupt.") ==
+        0) {
+      found_corrupt_backup = true;
+    }
+  }
+  EXPECT_TRUE(found_corrupt_backup);
+
+  // 2. Static path traversal checks (404, never serving outside web_dir!)
+  EXPECT_EQ(DoHttp(port, "GET", "//etc/passwd").status, 404);
+  EXPECT_EQ(DoHttp(port, "GET", "/../outside.txt").status, 404);
+  EXPECT_EQ(DoHttp(port, "GET", "/%2e%2e/outside.txt").status, 404);
+  EXPECT_EQ(DoHttp(port, "GET", "/../web-old/secret.txt").status, 404);
+  EXPECT_EQ(DoHttp(port, "GET", "/escape.txt").status, 404);
+  auto ok_web = DoHttp(port, "GET", "/index.html");
+  EXPECT_EQ(ok_web.status, 200);
+  EXPECT_EQ(ok_web.body, "<html>ok</html>");
+
+  // 3. Invalid UTF-8 & malformed JSON return 400 JSON without aborting server
+  auto utf8_resp = DoHttp(port, "GET", "/api/cameras/%FF");
+  EXPECT_EQ(utf8_resp.status, 400);
+  auto bad_json_resp =
+      DoHttp(port, "POST", "/api/cameras/" + key0 + "/config", "{bad-json");
+  EXPECT_EQ(bad_json_resp.status, 400);
+
+  // 4. Cross-origin Origin rejected with 403 on mutating routes & WS upgrade;
+  //    same-origin and Origin-less requests allowed.
+  EXPECT_EQ(DoHttp(port, "POST", "/api/cameras/" + key0 + "/config",
+                   R"({"name":"evil"})", "Origin: https://evil.com\r\n")
+                .status,
+            403);
+  EXPECT_EQ(DoHttp(port, "GET", "/ws", "",
+                   "Origin: https://evil.com\r\nUpgrade: websocket\r\n"
+                   "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                   "Sec-WebSocket-Version: 13\r\n")
+                .status,
+            403);
+  EXPECT_EQ(DoHttp(port, "POST", "/api/cameras/" + key0 + "/config",
+                   R"({"name":"same-orig","latency_offset_ms":12.5})",
+                   "Origin: http://localhost\r\n")
+                .status,
+            200);
+  auto after_lat = nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+  EXPECT_DOUBLE_EQ(after_lat["cameras"][0]["latency_offset_ms"].get<double>(),
+                   12.5);
+
+  // 5. REST validation parity & calibration guards
+  EXPECT_EQ(DoHttp(port, "POST", "/api/cameras/" + key0 + "/config",
+                   R"({"distortion_model":"pinhole"})")
+                .status,
+            400);
+  EXPECT_EQ(DoHttp(port, "POST", "/api/cameras/" + key0 + "/config",
+                   R"({"controls":{"exposure_ms":-5.0}})")
+                .status,
+            400);
+  // Start calibration -> requested_mode change returns 409 Conflict!
+  ASSERT_EQ(
+      DoHttp(port, "POST", "/api/cameras/" + key0 + "/calibrate/start", "{}")
+          .status,
+      200);
+  EXPECT_EQ(
+      DoHttp(port, "POST", "/api/cameras/" + key0 + "/config",
+             R"({"requested_mode":{"width":640,"height":480,"fps":60.0}})")
+          .status,
+      409);
+  ASSERT_EQ(
+      DoHttp(port, "POST", "/api/cameras/" + key0 + "/calibrate/cancel", "{}")
+          .status,
+      200);
+
+  // 6. 33 slow clients holding incomplete HTTP requests MUST NOT block /api/state
+  std::vector<int> slow_fds;
+  for (int i = 0; i < 33; ++i) {
+    const int sfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(sfd, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::connect(sfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+      const char partial[] = "GET /api/state HTTP/1.1\r\nHost: localhost\r\n";
+      ::send(sfd, partial, sizeof(partial) - 1, 0);
+      slow_fds.push_back(sfd);
+    } else {
+      ::close(sfd);
+    }
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  auto fast_state = DoHttp(port, "GET", "/api/state");
+  const auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now() - t0)
+                         .count();
+  EXPECT_EQ(fast_state.status, 200);
+  EXPECT_LT(dt_ms, 800);
+  for (int sfd : slow_fds) ::close(sfd);
+
+  // 7. WebSocket 500 ms JSON heartbeat (even with stream paused) + overflow frame drop
+  {
+    ASSERT_EQ(DoHttp(port, "POST", "/api/cameras/" + key0 + "/config",
+                     R"({"stream":{"enabled":false}})")
+                  .status,
+              200);
+    const int ws_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(ws_fd, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ASSERT_EQ(::connect(ws_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)),
+              0);
+    const std::string ws_req =
+        "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
+        "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+    ::send(ws_fd, ws_req.data(), ws_req.size(), 0);
+    timeval tv{.tv_sec = 2, .tv_usec = 0};
+    ::setsockopt(ws_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    std::vector<uint8_t> raw;
+    uint8_t tmp[8192];
+    size_t hdr_end = std::string::npos;
+    while (hdr_end == std::string::npos) {
+      ssize_t n = ::recv(ws_fd, tmp, sizeof(tmp), 0);
+      ASSERT_GT(n, 0);
+      raw.insert(raw.end(), tmp, tmp + n);
+      hdr_end = std::string(raw.begin(), raw.end()).find("\r\n\r\n");
+    }
+    raw.erase(raw.begin(), raw.begin() + static_cast<std::ptrdiff_t>(hdr_end + 4));
+
+    // Send malformed 2^64-14 masked WS length header -> server must not abort!
+    const uint8_t overflow_ws[14] = {0x82u, 0xFFu, 0xFFu, 0xFFu, 0xFFu,
+                                     0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xF2u,
+                                     0x01u, 0x02u, 0x03u, 0x04u};
+    ::send(ws_fd, overflow_ws, sizeof(overflow_ws), 0);
+
+    bool saw_heartbeat = false;
+    for (int tries = 0; tries < 25 && !saw_heartbeat; ++tries) {
+      nt4::WsFrame wf;
+      while (nt4::TryDecodeWsFrame(raw, wf)) {
+        if (wf.opcode == nt4::WsOpcode::kText) {
+          const auto msg =
+              nlohmann::json::parse(wf.payload.begin(), wf.payload.end());
+          if (msg.value("type", "") == "heartbeat" &&
+              msg.contains("timestamp_ms")) {
+            saw_heartbeat = true;
+            break;
+          }
+        }
+      }
+      if (saw_heartbeat) break;
+      ssize_t n = ::recv(ws_fd, tmp, sizeof(tmp), 0);
+      if (n <= 0) break;
+      raw.insert(raw.end(), tmp, tmp + n);
+    }
+    EXPECT_TRUE(saw_heartbeat);
+    ::close(ws_fd);
+  }
+
+  // 8. Custom layout persists across restart + CLI NT4 overrides persisted NT4
+  {
+    const std::string custom_layout_json = R"({
+      "name": "Custom Test Field",
+      "field": {"length": 16.54, "width": 8.07},
+      "tags": [
+        {"ID": 99, "pose": {"translation": {"x": 5.0, "y": 4.0, "z": 1.0}, "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}}
+      ]
+    })";
+    auto lay_resp =
+        DoHttp(port, "POST", "/api/layout",
+               nlohmann::json({{"json", custom_layout_json}}).dump());
+    ASSERT_EQ(lay_resp.status, 200);
+    ASSERT_EQ(DoHttp(port, "POST", "/api/nt4", R"({"team_number":1234,"server_host":""})").status, 200);
+    ASSERT_EQ(DoHttp(port, "POST", "/api/config/save", "{}").status, 200);
+    srv.Stop();
+
+    // Restart with explicit CLI team override -> must override persisted 1234,
+    // and custom layout must reload from <config_dir>/custom_layout.json!
+    ServerConfig cfg2 = cfg;
+    cfg2.nt4_config.team_number = 5687;
+    cfg2.nt4_config.server_host.clear();
+    cfg2.nt4_team_override = true;
+    VisionServer srv2(cfg2);
+    ASSERT_TRUE(srv2.Start());
+    const auto st2 =
+        nlohmann::json::parse(DoHttp(srv2.bound_port(), "GET", "/api/state").body);
+    EXPECT_EQ(st2["nt4"]["team_number"].get<int>(), 5687);
+    ASSERT_EQ(st2["field"]["tags"].size(), 1u);
+    EXPECT_EQ(st2["field"]["tags"][0]["id"].get<int>(), 99);
+    EXPECT_FALSE(st2.contains("config_load_error"));
+    srv2.Stop();
+  }
+
+  // 9. --live mode with missing layout does NOT fall back to 2026 or demo layout
+  {
+    ServerConfig live_cfg;
+    live_cfg.bind_address = "127.0.0.1";
+    live_cfg.port = 0;
+    live_cfg.demo_mode = false;
+    live_cfg.camera_device = "nonexistent_device_for_test";
+    live_cfg.field_layout_path = (tmp_root / "missing_layout.json").string();
+    live_cfg.config_path = tmp_root / "live_cfg.json";
+    live_cfg.record_dir = tmp_root / "live_rec";
+    live_cfg.load_persisted_config = false;
+    live_cfg.nt4_config.enabled = false;
+    VisionServer live_srv(live_cfg);
+    ASSERT_TRUE(live_srv.Start());
+    const auto lst = nlohmann::json::parse(
+        DoHttp(live_srv.bound_port(), "GET", "/api/state").body);
+    EXPECT_TRUE(lst.contains("layout_load_error"));
+    EXPECT_TRUE(lst["field"]["tags"].empty());
+    EXPECT_FALSE(lst["fusion"]["valid"].get<bool>());
+    live_srv.Stop();
+  }
+
+  std::filesystem::remove_all(tmp_root);
+}
+
+TEST(VisionServerTest, SlowStalledHttpReaderDuringStopUnblocksCleanly) {
+  const auto tmp_root =
+      std::filesystem::temp_directory_path() / "vision_server_stop_uaf_test";
+  std::filesystem::remove_all(tmp_root);
+  std::filesystem::create_directories(tmp_root);
+
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = true;
+  cfg.demo_camera_count = 1;
+  cfg.fps = 30.0;
+  cfg.record_dir = tmp_root / "rec";
+  cfg.config_path = tmp_root / "cfg.json";
+  cfg.load_persisted_config = false;
+  cfg.nt4_config.enabled = false;
+
+  VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+
+  std::string key0;
+  for (int i = 0; i < 60; ++i) {
+    auto r = DoHttp(port, "GET", "/api/state");
+    if (r.status == 200) {
+      auto j = nlohmann::json::parse(r.body);
+      if (!j["cameras"].empty() &&
+          j["cameras"][0]["frames_processed"].get<uint64_t>() >= 1u) {
+        key0 = j["cameras"][0]["stable_key"].get<std::string>();
+        break;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  }
+  ASSERT_FALSE(key0.empty());
+
+  // Open multiple stalled /frame.bmp readers with tiny SO_RCVBUF that never
+  // drain the socket so worker threads block inside send().
+  std::vector<int> stalled_fds;
+  for (int i = 0; i < 4; ++i) {
+    const int sfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(sfd, 0);
+    int small_rcv = 1024;
+    ::setsockopt(sfd, SOL_SOCKET, SO_RCVBUF, &small_rcv, sizeof(small_rcv));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ASSERT_EQ(::connect(sfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)),
+              0);
+    const std::string req = "GET /api/cameras/" + key0 +
+                            "/frame.bmp HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    ASSERT_GT(::send(sfd, req.data(), req.size(), 0), 0);
+    stalled_fds.push_back(sfd);
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+  const auto t0 = std::chrono::steady_clock::now();
+  srv.Stop();
+  const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - t0)
+                           .count();
+  EXPECT_LT(stop_ms, 1500);
+
+  for (int sfd : stalled_fds) ::close(sfd);
+  std::filesystem::remove_all(tmp_root);
+}
+
+TEST(VisionServerTest, RunningExecutableSha256AndHostAndMatchLockGuards) {
+  // 1. RFC 6234 SHA-256 test vectors
+  EXPECT_EQ(
+      Sha256Hex(nullptr, 0),
+      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  const uint8_t abc[] = {'a', 'b', 'c'};
+  EXPECT_EQ(
+      Sha256Hex(abc, sizeof(abc)),
+      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+  const std::string exe_sha = ComputeRunningExecutableSha256();
+  ASSERT_EQ(exe_sha.size(), 64u);
+  for (unsigned char c : exe_sha) {
+    EXPECT_TRUE((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
+  }
+
+  const auto tmp_root =
+      std::filesystem::temp_directory_path() / "vision_server_sec_guards_test";
+  std::filesystem::remove_all(tmp_root);
+  std::filesystem::create_directories(tmp_root);
+  const auto token_file = tmp_root / "unlock.token";
+  { std::ofstream(token_file) << "  super-secret-token-42 \n"; }
+
+  const char* prev_env = std::getenv("VISION_BINARY_SHA256");
+  std::optional<std::string> orig_sha_env =
+      prev_env ? std::optional<std::string>(prev_env) : std::nullopt;
+  ::setenv("VISION_BINARY_SHA256", "forged-env-sha256", 1);
+
+  std::atomic<bool> treat_peer_as_loopback{true};
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = true;
+  cfg.demo_camera_count = 1;
+  cfg.record_dir = tmp_root / "rec";
+  cfg.config_path = tmp_root / "cfg.json";
+  cfg.load_persisted_config = false;
+  cfg.nt4_config.enabled = false;
+  cfg.unlock_token_file = token_file;
+  cfg.peer_is_loopback = [&](int) { return treat_peer_as_loopback.load(); };
+
+  {
+    VisionServer srv(cfg);
+    ASSERT_TRUE(srv.Start());
+    const uint16_t port = srv.bound_port();
+
+    auto st_r = DoHttp(port, "GET", "/api/state");
+    ASSERT_EQ(st_r.status, 200);
+    auto st = nlohmann::json::parse(st_r.body);
+    // Must report real executable SHA-256, ignoring VISION_BINARY_SHA256 env var!
+    EXPECT_EQ(st["binary_sha256"].get<std::string>(), exe_sha);
+    EXPECT_NE(st["binary_sha256"].get<std::string>(), "forged-env-sha256");
+    EXPECT_TRUE(st["match_lock_unlock_requires_token"].get<bool>());
+    ASSERT_TRUE(st["config_warnings"].is_array());
+    EXPECT_TRUE(st["config_warnings"].empty());
+
+    // Helper sending custom Host + Origin headers over raw TCP socket
+    auto do_custom_host = [&](const std::string& method,
+                              const std::string& path,
+                              const std::string& host_hdr,
+                              const std::string& extra_hdrs,
+                              const std::string& body = "") -> HttpResponse {
+      HttpResponse res;
+      const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+      if (fd < 0) return res;
+      timeval tv{.tv_sec = 2, .tv_usec = 0};
+      ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+      sockaddr_in addr{};
+      addr.sin_family = AF_INET;
+      addr.sin_port = htons(port);
+      addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) !=
+          0) {
+        ::close(fd);
+        return res;
+      }
+      std::string req = method + " " + path + " HTTP/1.1\r\nHost: " +
+                        host_hdr + "\r\nConnection: close\r\n" + extra_hdrs;
+      if (method == "POST") {
+        req += "Content-Type: application/json\r\nContent-Length: " +
+               std::to_string(body.size()) + "\r\n";
+      }
+      req += "\r\n" + body;
+      ::send(fd, req.data(), req.size(), 0);
+      std::string raw;
+      char buf[4096];
+      for (;;) {
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        raw.append(buf, static_cast<size_t>(n));
+      }
+      ::close(fd);
+      const auto sep = raw.find("\r\n\r\n");
+      if (sep == std::string::npos) return res;
+      res.headers = raw.substr(0, sep);
+      res.body = raw.substr(sep + 4);
+      const auto sp1 = res.headers.find(' ');
+      if (sp1 != std::string::npos) {
+        res.status = std::stoi(res.headers.substr(sp1 + 1, 3));
+      }
+      return res;
+    };
+
+    const std::string key0 =
+        st["cameras"][0]["stable_key"].get<std::string>();
+
+    // DNS-rebinding Host guard: matching evil Origin + evil Host MUST be 403!
+    EXPECT_EQ(
+        do_custom_host("POST", "/api/cameras/" + key0 + "/config",
+                       "evil.example:5891",
+                       "Origin: http://evil.example:5891\r\n",
+                       R"({"name":"rebound"})")
+            .status,
+        403);
+    EXPECT_EQ(
+        do_custom_host("GET", "/ws", "evil.example:5891",
+                       "Origin: http://evil.example:5891\r\n"
+                       "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                       "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                       "Sec-WebSocket-Version: 13\r\n")
+            .status,
+        403);
+    EXPECT_EQ(do_custom_host("GET", "/api/state", "evil.example:5891", "").status,
+              403);
+    // Valid Host literals (127.0.0.1:port, [::1]:port) succeed
+    EXPECT_EQ(do_custom_host("GET", "/api/state",
+                             "127.0.0.1:" + std::to_string(port), "")
+                  .status,
+              200);
+    EXPECT_EQ(
+        do_custom_host("GET", "/api/state", "[::1]:" + std::to_string(port), "")
+            .status,
+        200);
+
+    // Match Lock unlock guard with configured token file:
+    // Locking always allowed
+    ASSERT_EQ(
+        DoHttp(port, "POST", "/api/config/match-lock", R"({"locked":true})")
+            .status,
+        200);
+    // Loopback unlock succeeds without token
+    ASSERT_EQ(
+        DoHttp(port, "POST", "/api/config/match-lock", R"({"locked":false})")
+            .status,
+        200);
+
+    // Remote peer unlock requires valid token
+    treat_peer_as_loopback.store(false);
+    ASSERT_EQ(
+        DoHttp(port, "POST", "/api/config/match-lock", R"({"locked":true})")
+            .status,
+        200);
+    auto r_missing =
+        DoHttp(port, "POST", "/api/config/match-lock", R"({"locked":false})");
+    EXPECT_EQ(r_missing.status, 403);
+    EXPECT_EQ(nlohmann::json::parse(r_missing.body)["error"],
+              "unlock_token_required");
+
+    auto r_wrong = DoHttp(port, "POST", "/api/config/match-lock",
+                          R"({"locked":false,"unlock_token":"wrong"})");
+    EXPECT_EQ(r_wrong.status, 403);
+    EXPECT_EQ(nlohmann::json::parse(r_wrong.body)["error"],
+              "invalid_unlock_token");
+
+    // Valid token in X-Vision-Unlock-Token header unlocks
+    ASSERT_EQ(DoHttp(port, "POST", "/api/config/match-lock",
+                     R"({"locked":false})",
+                     "X-Vision-Unlock-Token: super-secret-token-42\r\n")
+                  .status,
+              200);
+
+    // Valid token in JSON body unlocks
+    ASSERT_EQ(
+        DoHttp(port, "POST", "/api/config/match-lock", R"({"locked":true})")
+            .status,
+        200);
+    ASSERT_EQ(
+        DoHttp(port, "POST", "/api/config/match-lock",
+               R"({"locked":false,"unlock_token":"super-secret-token-42"})")
+            .status,
+        200);
+    srv.Stop();
+  }
+
+  // Remote peer unlock WITHOUT token file requires explicit confirm: true
+  {
+    ServerConfig no_tok_cfg = cfg;
+    no_tok_cfg.unlock_token_file.clear();
+    treat_peer_as_loopback.store(false);
+    VisionServer srv2(no_tok_cfg);
+    ASSERT_TRUE(srv2.Start());
+    const uint16_t p2 = srv2.bound_port();
+    auto s2 = nlohmann::json::parse(DoHttp(p2, "GET", "/api/state").body);
+    EXPECT_FALSE(s2["match_lock_unlock_requires_token"].get<bool>());
+
+    ASSERT_EQ(
+        DoHttp(p2, "POST", "/api/config/match-lock", R"({"locked":true})")
+            .status,
+        200);
+    auto r_noconf =
+        DoHttp(p2, "POST", "/api/config/match-lock", R"({"locked":false})");
+    EXPECT_EQ(r_noconf.status, 403);
+    EXPECT_EQ(nlohmann::json::parse(r_noconf.body)["error"],
+              "confirm_unlock_required");
+    ASSERT_EQ(DoHttp(p2, "POST", "/api/config/match-lock",
+                     R"({"locked":false,"confirm":true})")
+                  .status,
+              200);
+    srv2.Stop();
+  }
+
+  if (orig_sha_env.has_value()) {
+    ::setenv("VISION_BINARY_SHA256", orig_sha_env->c_str(), 1);
+  } else {
+    ::unsetenv("VISION_BINARY_SHA256");
+  }
+  std::filesystem::remove_all(tmp_root);
+}
+
+TEST(VisionServerTest, PartialConfigWarningsFailedExplicitLayoutAndCliNt4Overrides) {
+  const auto tmp_root =
+      std::filesystem::temp_directory_path() / "vision_server_partial_cfg_test";
+  std::filesystem::remove_all(tmp_root);
+  std::filesystem::create_directories(tmp_root);
+
+  // 1. Write config with ONE out-of-range extrinsics field (x_m = 999.0),
+  //    valid y_m = 0.25, valid calibration, and persisted NT4 settings.
+  const auto cfg_path = tmp_root / "vision_config.json";
+  nlohmann::json raw_cfg = {
+      {"schema_version", 1},
+      {"match_lock", false},
+      {"nt4",
+       {{"enabled", true},
+        {"server_host", "10.12.34.2"},
+        {"server_port", 5810},
+        {"team_number", 1234}}},
+      {"cameras",
+       {{"usb-macmini-port1",
+         {{"stable_key", "usb-macmini-port1"},
+          {"name", "preserved-cam"},
+          {"extrinsics", {{"x_m", 999.0}, {"y_m", 0.25}, {"z_m", 0.5}}},
+          {"calibrations",
+           {{"1280x720",
+             {{"distortion_model", "pinhole"},
+              {"width", 1280},
+              {"height", 720},
+              {"fx", 700.0},
+              {"fy", 700.0},
+              {"cx", 640.0},
+              {"cy", 360.0},
+              {"reproj_error_px", 0.19}}}}}}}}},
+  };
+  { std::ofstream(cfg_path) << raw_cfg.dump(2); }
+
+  // CLI overrides for --nt-host, --nt-port, --nt-team, --no-nt
+  {
+    ServerConfig cfg;
+    cfg.bind_address = "127.0.0.1";
+    cfg.port = 0;
+    cfg.demo_mode = true;
+    cfg.demo_camera_count = 1;
+    cfg.config_path = cfg_path;
+    cfg.record_dir = tmp_root / "rec1";
+    cfg.load_persisted_config = true;
+    cfg.nt4_config.enabled = false;  // --no-nt
+    cfg.nt4_enabled_override = true;
+    cfg.nt4_config.server_host = "10.77.88.2";
+    cfg.nt4_host_override = true;
+    cfg.nt4_config.server_port = 5819;
+    cfg.nt4_port_override = true;
+
+    VisionServer srv(cfg);
+    ASSERT_TRUE(srv.Start());
+    const auto st =
+        nlohmann::json::parse(DoHttp(srv.bound_port(), "GET", "/api/state").body);
+
+    // Partial load kept valid fields and populated config_warnings!
+    EXPECT_FALSE(st.contains("config_load_error"));
+    ASSERT_TRUE(st["config_warnings"].is_array());
+    EXPECT_FALSE(st["config_warnings"].empty());
+    EXPECT_EQ(st["cameras"][0]["name"].get<std::string>(), "preserved-cam");
+    EXPECT_DOUBLE_EQ(st["cameras"][0]["extrinsics"]["x_m"].get<double>(), 0.0);
+    EXPECT_DOUBLE_EQ(st["cameras"][0]["extrinsics"]["y_m"].get<double>(), 0.25);
+    EXPECT_TRUE(st["cameras"][0]["calibrations"].contains("1280x720"));
+
+    // CLI NT4 overrides beat persisted NT4 settings
+    EXPECT_FALSE(st["nt4"]["enabled"].get<bool>());
+    EXPECT_EQ(st["nt4"]["server_host"].get<std::string>(), "10.77.88.2");
+    EXPECT_EQ(st["nt4"]["server_port"].get<uint16_t>(), 5819u);
+    srv.Stop();
+  }
+
+  // CLI --nt-team override beats persisted server_host
+  {
+    ServerConfig cfg;
+    cfg.bind_address = "127.0.0.1";
+    cfg.port = 0;
+    cfg.demo_mode = true;
+    cfg.demo_camera_count = 1;
+    cfg.config_path = cfg_path;
+    cfg.record_dir = tmp_root / "rec2";
+    cfg.load_persisted_config = true;
+    cfg.nt4_config.team_number = 5687;
+    cfg.nt4_config.server_host.clear();
+    cfg.nt4_team_override = true;
+    VisionServer srv(cfg);
+    ASSERT_TRUE(srv.Start());
+    const auto st =
+        nlohmann::json::parse(DoHttp(srv.bound_port(), "GET", "/api/state").body);
+    EXPECT_EQ(st["nt4"]["team_number"].get<int>(), 5687);
+    EXPECT_EQ(st["nt4"]["resolved_address"].get<std::string>(), "10.56.87.2:5810");
+    srv.Stop();
+  }
+
+  // 2. Explicit --layout missing file in demo mode MUST NOT fall back to 2026 or
+  //    Demo Arena; layout stays empty and poses remain invalid!
+  {
+    ServerConfig cfg;
+    cfg.bind_address = "127.0.0.1";
+    cfg.port = 0;
+    cfg.demo_mode = true;
+    cfg.demo_camera_count = 2;
+    cfg.fps = 30.0;
+    cfg.field_layout_path = (tmp_root / "nonexistent_layout.json").string();
+    cfg.config_path = tmp_root / "cfg_bad_layout.json";
+    cfg.record_dir = tmp_root / "rec3";
+    cfg.load_persisted_config = false;
+    cfg.nt4_config.enabled = false;
+
+    VisionServer srv(cfg);
+    ASSERT_TRUE(srv.Start());
+    nlohmann::json st;
+    for (int i = 0; i < 40; ++i) {
+      st = nlohmann::json::parse(
+          DoHttp(srv.bound_port(), "GET", "/api/state").body);
+      if (!st["cameras"].empty() &&
+          st["cameras"][0]["frames_processed"].get<uint64_t>() >= 2u) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    EXPECT_TRUE(st.contains("layout_load_error"));
+    EXPECT_TRUE(st["field"]["tags"].empty());
+    EXPECT_FALSE(st["fusion"]["valid"].get<bool>());
+    ASSERT_FALSE(st["cameras"].empty());
+    EXPECT_GT(st["cameras"][0]["frames_processed"].get<uint64_t>(), 0u);
+    ASSERT_FALSE(st["cameras"][0]["latest_result"].is_null());
+    EXPECT_FALSE(st["cameras"][0]["latest_result"]["pose"]["valid"].get<bool>());
+    srv.Stop();
+  }
+
+  std::filesystem::remove_all(tmp_root);
+}
+
+TEST(FusionEngineTest, ClockInjectionWindowAndPositionYawCovarianceInvariance) {
+  auto build_shifted = [](double shift_x, double shift_y) {
+    FieldLayout layout;
+    layout.name = "Shifted Rig Wall";
+    layout.length_m = 30.0;
+    layout.width_m = 20.0;
+    const auto R_wpi_at = WpilibTagFromAprilTagFrame();
+    struct TagDef {
+      int32_t id;
+      double x, y, z;
+    };
+    const TagDef defs[3] = {
+        {1, 4.5 + shift_x, 3.3 + shift_y, 0.90},
+        {2, 4.5 + shift_x, 4.0 + shift_y, 1.05},
+        {3, 4.5 + shift_x, 4.7 + shift_y, 0.90},
+    };
+    for (const auto& d : defs) {
+      const auto T_wpi = MakeFieldRobotPose(d.x, d.y, 3.14159265358979323846, d.z);
+      FieldTag ft;
+      ft.id = d.id;
+      ft.tag_size_m = 0.1651;
+      ft.wpi_pose = Pose3d::FromSE3(T_wpi);
+      ft.T_field_tag_at.R = gpu_apriltags::mat3_mul(T_wpi.R, R_wpi_at);
+      ft.T_field_tag_at.t = T_wpi.t;
+      layout.tags.push_back(ft);
+      layout.solver_layout.add_tag(d.id, ft.T_field_tag_at, 0.1651);
+    }
+
+    const auto cam_model = gpu_apriltags::CameraModel::make_pinhole(
+        760.0, 760.0, 640.0, 360.0, 1280, 720);
+    const auto ext0 =
+        CameraExtrinsics::FromXyzYprDeg(0.25, 0.18, 0.45, 5.0, -5.0, 0.0);
+    const auto ext1 =
+        CameraExtrinsics::FromXyzYprDeg(0.25, -0.18, 0.45, -5.0, -5.0, 0.0);
+    const double rx = 1.8 + shift_x;
+    const double ry = 4.0 + shift_y;
+    const auto T_robot = MakeFieldRobotPose(rx, ry, 0.15, 0.0);
+
+    auto make_cam_input = [&](uint32_t cid, const std::string& key,
+                              const CameraExtrinsics& ext,
+                              int64_t cap_ns) -> PerCameraFusionInput {
+      std::vector<uint8_t> gray;
+      auto gt = RenderFieldTagsGray8(layout, cam_model, ext, T_robot, gray);
+      PerCameraFusionInput in;
+      in.stable_key = key;
+      in.name = key;
+      in.camera_id = cid;
+      in.enabled = true;
+      in.calibrated_for_resolution = true;
+      in.capture_time_ns = cap_ns;
+      in.pose_trust = "multi_tag";
+      in.camera_model = cam_model;
+      in.extrinsics = ext;
+      in.result.pose.valid = true;
+      in.result.pose.tag_count = static_cast<uint32_t>(gt.size());
+      in.result.pose.pose_2d = Pose2d{rx, ry, 0.15};
+      in.result.pose.pose_3d = Pose3d::FromSE3(T_robot);
+      in.result.pose.x_std_m = 0.04;
+      in.result.pose.y_std_m = 0.04;
+      in.result.pose.yaw_std_rad = 0.02;
+      for (const auto& g : gt) {
+        TagDetection td;
+        td.tag_id = g.tag_id;
+        td.valid = true;
+        td.corners_px = g.corners_px;
+        td.decision_margin = 60.0;
+        in.result.tags.push_back(td);
+      }
+      return in;
+    };
+
+    const int64_t ref_now_ns = 10'000'000'000LL;
+    std::vector<PerCameraFusionInput> ins = {
+        make_cam_input(0, "cam0", ext0, ref_now_ns - 10'000'000LL),
+        make_cam_input(1, "cam1", ext1, ref_now_ns - 20'000'000LL),
+    };
+    return ComputeMultiCameraFusion(ins, layout, 0.25, 8.0, nullptr, 500.0,
+                                    50.0, ref_now_ns);
+  };
+
+  const auto f_near = build_shifted(0.0, 0.0);
+  const auto f_far = build_shifted(12.0, 6.0);
+  ASSERT_TRUE(f_near.valid);
+  ASSERT_TRUE(f_far.valid);
+  EXPECT_EQ(f_near.contributing_cameras.size(), 2u);
+  EXPECT_EQ(f_far.contributing_cameras.size(), 2u);
+  // position_yaw_covariance() is invariant to field shift (raw cov[0] would
+  // grow enormously with y_field^2 * sigma_yaw^2 at (13.8, 10.0)!).
+  EXPECT_NEAR(f_near.x_std_m, f_far.x_std_m, 1e-4);
+  EXPECT_NEAR(f_near.y_std_m, f_far.y_std_m, 1e-4);
+  EXPECT_NEAR(f_near.yaw_std_rad, f_far.yaw_std_rad, 1e-4);
+  EXPECT_LT(f_far.x_std_m, 0.15);
+
+  // Clock injection: reference_now_ns computes frame_age_ms and enforces 50 ms
+  // sync window and 500 ms freshness threshold.
+  FieldLayout empty_layout;
+  PerCameraFusionInput c0, c1, c2;
+  c0.stable_key = "k0";
+  c0.name = "c0";
+  c0.capture_time_ns = 2'000'000'000LL;
+  c0.pose_trust = "multi_tag";
+  c0.result.pose.valid = true;
+  c0.result.pose.tag_count = 2;
+  c0.result.pose.pose_2d = {1.0, 2.0, 0.0};
+  c0.result.pose.pose_3d = Pose3d::FromSE3(MakeFieldRobotPose(1.0, 2.0, 0.0));
+  c0.result.pose.x_std_m = 0.03;
+  c0.result.pose.y_std_m = 0.03;
+  c0.result.pose.yaw_std_rad = 0.02;
+
+  c1 = c0;
+  c1.stable_key = "k1";
+  c1.name = "c1";
+  c1.capture_time_ns = 1'940'000'000LL;  // 60 ms older -> timestamp_spread
+
+  c2 = c0;
+  c2.stable_key = "k2";
+  c2.name = "c2";
+  c2.capture_time_ns = 1'400'000'000LL;  // 610 ms old at ref=2010 ms -> stale_frame
+
+  const int64_t ref_ns = 2'010'000'000LL;
+  auto f_win = ComputeMultiCameraFusion({c0, c1, c2}, empty_layout, 0.25, 8.0,
+                                        nullptr, 500.0, 50.0, ref_ns);
+  ASSERT_TRUE(f_win.valid);
+  EXPECT_NEAR(f_win.per_camera_poses[0].frame_age_ms, 10.0, 1e-6);
+  EXPECT_EQ(f_win.per_camera_poses[1].exclude_reason, "timestamp_spread");
+  EXPECT_EQ(f_win.per_camera_poses[2].exclude_reason, "stale_frame");
+}
+
+TEST(VisionServerTest, HttpHeaderHostOriginPathAndMatchLockFuzzPropertyTest) {
+  std::mt19937_64 rng(0xBADC0FFEE2026ULL);
+  auto rand_str = [&](size_t max_len) {
+    const size_t n = static_cast<size_t>(rng() % (max_len + 1));
+    std::string s(n, '\0');
+    for (size_t i = 0; i < n; ++i) {
+      s[i] = static_cast<char>(rng() & 0xFFu);
+    }
+    return s;
+  };
+
+  // Property checks
+  EXPECT_TRUE(IsAllowedHostHeader("localhost:5805"));
+  EXPECT_TRUE(IsAllowedHostHeader("127.0.0.1:5805"));
+  EXPECT_TRUE(IsAllowedHostHeader("[::1]:5805"));
+  EXPECT_FALSE(IsAllowedHostHeader("evil.example:5891"));
+  EXPECT_FALSE(IsAllowedHostHeader("0.0.0.0:5805"));
+  EXPECT_FALSE(IsAllowedHostHeader(""));
+  EXPECT_EQ(ExtractHostHostname("[::1]:5805"), "[::1]");
+  EXPECT_EQ(ExtractHostHostname("LocalHost:5805"), "localhost");
+  EXPECT_EQ(ExtractHostHostname("evil.com/path"), "");
+  EXPECT_EQ(ExtractHostHostname("user@localhost"), "");
+  EXPECT_TRUE(IsSameOrigin("http://localhost:5805", "localhost:5805"));
+  EXPECT_FALSE(IsSameOrigin("null", "localhost:5805"));
+  EXPECT_FALSE(IsSameOrigin("http://evil.com@localhost", "localhost"));
+
+  // Randomized fuzzing across 600 mutated/malformed HTTP parser inputs
+  const std::string sample_hdrs =
+      "GET /api/cameras/usb%2D1/config HTTP/1.1\r\n"
+      "Host: localhost:5805\r\n"
+      "Origin: http://localhost:5805\r\n"
+      "X-Vision-Unlock-Token: tok\r\n\r\n";
+  for (int i = 0; i < 600; ++i) {
+    std::string hdr = (i % 2 == 0) ? rand_str(128) : sample_hdrs;
+    if (i % 2 == 1 && !hdr.empty()) {
+      for (int k = 0; k < 4; ++k) {
+        hdr[rng() % hdr.size()] ^= static_cast<char>(1u << (rng() % 8));
+      }
+    }
+    (void)IsValidUtf8String(hdr);
+    const std::string h = ExtractHttpHeader(hdr, "Host");
+    const std::string o = ExtractHttpHeader(hdr, "Origin");
+    (void)ExtractHostHostname(h);
+    (void)IsAllowedHostHeader(h);
+    (void)IsSameOrigin(o, h);
+
+    const std::string p = rand_str(64);
+    (void)IsValidUtf8String(p);
+    (void)IsValidUtf8String(UrlDecode(p));
+    std::string ck, cs;
+    (void)ParseCameraRoutePath("/api/cameras/" + p, ck, cs);
+
+    int st = 0;
+    std::string err;
+    nlohmann::json bj = nlohmann::json::object();
+    if (i % 3 == 0) bj["unlock_token"] = rand_str(32);
+    if (i % 5 == 0) bj["confirm"] = (i % 2 == 0);
+    (void)EvaluateMatchLockUnlock((i % 7 == 0), "fixed-secret", rand_str(32),
+                                  bj, &st, &err);
+  }
 }
 
 }  // namespace

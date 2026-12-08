@@ -52,6 +52,7 @@ struct FusionSnapshot {
   double x_std_m{0.0};
   double y_std_m{0.0};
   double yaw_std_rad{0.0};
+  double cov_xy_m2{0.0};
   std::vector<std::string> contributing_cameras;
   std::vector<std::string> contributing_camera_keys;
   std::vector<PerCameraPoseSnapshot> per_camera_poses;
@@ -79,13 +80,16 @@ FusionSnapshot ComputeMultiCameraFusion(
     double threshold_m,
     double threshold_deg,
     const gpu_apriltags::ImuPrior* imu_prior = nullptr,
-    double max_fresh_age_ms = 500.0);
+    double max_fresh_age_ms = 500.0,
+    double max_sync_spread_ms = 50.0,
+    int64_t reference_now_ns = 0);
 
 ClockSyncSnapshot ComputeClockSync(
     const std::vector<PerCameraFusionInput>& inputs,
     bool shared_clock = true,
     const std::string& clock_domain = "monotonic_steady",
-    double max_fresh_age_ms = 500.0);
+    double max_fresh_age_ms = 500.0,
+    int64_t reference_now_ns = 0);
 
 nlohmann::json ToJson(const FusionSnapshot& f);
 nlohmann::json ToJson(const ClockSyncSnapshot& c);

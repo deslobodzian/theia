@@ -2,14 +2,20 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -17,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <set>
 #include <sstream>
 
@@ -28,12 +35,332 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kRadToDeg = 180.0 / kPi;
-constexpr double kDegToRad = kPi / 180.0;
 constexpr int64_t kIdentifyPulseDurationNs = 5'000'000'000LL;
 constexpr double kStaleFrameThresholdMs = 500.0;
 constexpr double kThumbnailFps = 2.5;
 constexpr uint32_t kThumbnailMaxWidth = 320;
 constexpr int kMaxConcurrentHttpWorkers = 32;
+constexpr size_t kMaxPendingHttpConns = 96;
+constexpr size_t kMaxWsClients = 32;
+constexpr size_t kMaxHttpHeaderBytes = 65536;
+constexpr size_t kMaxHttpBodyBytes = 2u * 1024u * 1024u;
+constexpr int64_t kWsHeartbeatIntervalNs = 500'000'000LL;
+constexpr int64_t kWsSendStallTimeoutNs = 1'500'000'000LL;
+constexpr int64_t kCalibrationMaxFrameAgeNs = 1'500'000'000LL;
+
+std::string TrimAscii(std::string_view s) {
+  size_t b = 0;
+  while (b < s.size() &&
+         (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) {
+    ++b;
+  }
+  size_t e = s.size();
+  while (e > b &&
+         (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' ||
+          s[e - 1] == '\n')) {
+    --e;
+  }
+  return std::string(s.substr(b, e - b));
+}
+
+bool ConstantTimeEquals(std::string_view a, std::string_view b) noexcept {
+  const size_t max_len = std::max(a.size(), b.size());
+  unsigned char diff = static_cast<unsigned char>(a.size() != b.size());
+  for (size_t i = 0; i < max_len; ++i) {
+    const unsigned char ca =
+        (i < a.size()) ? static_cast<unsigned char>(a[i]) : 0u;
+    const unsigned char cb =
+        (i < b.size()) ? static_cast<unsigned char>(b[i]) : 0u;
+    diff |= static_cast<unsigned char>(ca ^ cb);
+  }
+  return diff == 0;
+}
+
+class Sha256State {
+ public:
+  void Update(const uint8_t* data, size_t len) noexcept {
+    if (!data || len == 0) return;
+    total_bytes_ += len;
+    size_t i = 0;
+    if (buf_len_ > 0) {
+      const size_t take = std::min(len, 64u - buf_len_);
+      std::memcpy(buf_ + buf_len_, data, take);
+      buf_len_ += take;
+      i += take;
+      if (buf_len_ == 64u) {
+        Compress(buf_);
+        buf_len_ = 0;
+      }
+    }
+    while (i + 64u <= len) {
+      Compress(data + i);
+      i += 64u;
+    }
+    if (i < len) {
+      buf_len_ = len - i;
+      std::memcpy(buf_, data + i, buf_len_);
+    }
+  }
+
+  std::array<uint8_t, 32> Finalize() noexcept {
+    const uint64_t bit_len = total_bytes_ * 8ULL;
+    buf_[buf_len_++] = 0x80u;
+    if (buf_len_ > 56u) {
+      while (buf_len_ < 64u) buf_[buf_len_++] = 0x00u;
+      Compress(buf_);
+      buf_len_ = 0;
+    }
+    while (buf_len_ < 56u) buf_[buf_len_++] = 0x00u;
+    for (int i = 7; i >= 0; --i) {
+      buf_[buf_len_++] = static_cast<uint8_t>((bit_len >> (i * 8)) & 0xFFu);
+    }
+    Compress(buf_);
+    std::array<uint8_t, 32> out{};
+    for (int i = 0; i < 8; ++i) {
+      out[static_cast<size_t>(i * 4 + 0)] =
+          static_cast<uint8_t>((h_[i] >> 24) & 0xFFu);
+      out[static_cast<size_t>(i * 4 + 1)] =
+          static_cast<uint8_t>((h_[i] >> 16) & 0xFFu);
+      out[static_cast<size_t>(i * 4 + 2)] =
+          static_cast<uint8_t>((h_[i] >> 8) & 0xFFu);
+      out[static_cast<size_t>(i * 4 + 3)] =
+          static_cast<uint8_t>(h_[i] & 0xFFu);
+    }
+    return out;
+  }
+
+ private:
+  static inline uint32_t Ror(uint32_t v, unsigned n) noexcept {
+    return (v >> n) | (v << (32u - n));
+  }
+
+  void Compress(const uint8_t* block) noexcept {
+    static constexpr uint32_t kK[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu,
+        0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u, 0xd807aa98u, 0x12835b01u,
+        0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u,
+        0xc19bf174u, 0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+        0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau, 0x983e5152u,
+        0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u,
+        0x06ca6351u, 0x14292967u, 0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu,
+        0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u,
+        0xd6990624u, 0xf40e3585u, 0x106aa070u, 0x19a4c116u, 0x1e376c08u,
+        0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu,
+        0x682e6ff3u, 0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+        0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+    };
+    uint32_t w[64]{};
+    for (int i = 0; i < 16; ++i) {
+      w[i] = (static_cast<uint32_t>(block[i * 4 + 0]) << 24) |
+             (static_cast<uint32_t>(block[i * 4 + 1]) << 16) |
+             (static_cast<uint32_t>(block[i * 4 + 2]) << 8) |
+             static_cast<uint32_t>(block[i * 4 + 3]);
+    }
+    for (int i = 16; i < 64; ++i) {
+      const uint32_t s0 = Ror(w[i - 15], 7) ^ Ror(w[i - 15], 18) ^ (w[i - 15] >> 3);
+      const uint32_t s1 = Ror(w[i - 2], 17) ^ Ror(w[i - 2], 19) ^ (w[i - 2] >> 10);
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = h_[0], b = h_[1], c = h_[2], d = h_[3];
+    uint32_t e = h_[4], f = h_[5], g = h_[6], h = h_[7];
+    for (int i = 0; i < 64; ++i) {
+      const uint32_t S1 = Ror(e, 6) ^ Ror(e, 11) ^ Ror(e, 25);
+      const uint32_t ch = (e & f) ^ ((~e) & g);
+      const uint32_t temp1 = h + S1 + ch + kK[i] + w[i];
+      const uint32_t S0 = Ror(a, 2) ^ Ror(a, 13) ^ Ror(a, 22);
+      const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+      const uint32_t temp2 = S0 + maj;
+      h = g;
+      g = f;
+      f = e;
+      e = d + temp1;
+      d = c;
+      c = b;
+      b = a;
+      a = temp1 + temp2;
+    }
+    h_[0] += a;
+    h_[1] += b;
+    h_[2] += c;
+    h_[3] += d;
+    h_[4] += e;
+    h_[5] += f;
+    h_[6] += g;
+    h_[7] += h;
+  }
+
+  uint32_t h_[8] = {
+      0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+      0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
+  };
+  uint64_t total_bytes_{0};
+  uint8_t buf_[64]{};
+  size_t buf_len_{0};
+};
+
+std::string BytesToLowerHex(const uint8_t* data, size_t len) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(len * 2);
+  for (size_t i = 0; i < len; ++i) {
+    out.push_back(kHex[(data[i] >> 4) & 0x0Fu]);
+    out.push_back(kHex[data[i] & 0x0Fu]);
+  }
+  return out;
+}
+
+std::string ResolveRunningExecutablePath() {
+#if defined(__linux__)
+  std::vector<char> buf(4096);
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    const ssize_t n = ::readlink("/proc/self/exe", buf.data(), buf.size() - 1);
+    if (n <= 0) break;
+    if (static_cast<size_t>(n) < buf.size() - 1) {
+      buf[static_cast<size_t>(n)] = '\0';
+      char resolved[PATH_MAX];
+      if (::realpath(buf.data(), resolved) != nullptr) {
+        return std::string(resolved);
+      }
+      return std::string(buf.data(), static_cast<size_t>(n));
+    }
+    buf.resize(buf.size() * 2);
+  }
+#elif defined(__APPLE__)
+  uint32_t size = 0;
+  (void)_NSGetExecutablePath(nullptr, &size);
+  if (size > 0) {
+    std::vector<char> buf(size + 1, '\0');
+    if (_NSGetExecutablePath(buf.data(), &size) == 0) {
+      char resolved[PATH_MAX];
+      if (::realpath(buf.data(), resolved) != nullptr) {
+        return std::string(resolved);
+      }
+      return std::string(buf.data());
+    }
+  }
+#endif
+  return "";
+}
+
+bool IsPathInsideDir(const std::filesystem::path& candidate,
+                     const std::filesystem::path& dir) {
+  std::error_code ec;
+  const auto canon_dir = std::filesystem::weakly_canonical(dir, ec);
+  if (ec || canon_dir.empty()) return false;
+  const auto canon_target = std::filesystem::weakly_canonical(candidate, ec);
+  if (ec || canon_target.empty()) return false;
+  const auto rel = canon_target.lexically_relative(canon_dir);
+  if (rel.empty()) return false;
+  auto it = rel.begin();
+  if (it == rel.end() || *it == "..") return false;
+  return true;
+}
+
+std::string ToLowerAscii(std::string_view s) {
+  std::string out(s);
+  std::transform(out.begin(), out.end(), out.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return out;
+}
+
+bool ParsePortString(std::string_view p) noexcept {
+  if (p.empty() || p.size() > 5) return false;
+  uint32_t v = 0;
+  for (unsigned char c : p) {
+    if (c < '0' || c > '9') return false;
+    v = v * 10u + static_cast<uint32_t>(c - '0');
+  }
+  return v >= 1u && v <= 65535u;
+}
+
+bool SockaddrMatchesHost(const sockaddr* sa,
+                         const in_addr* host_v4,
+                         const in6_addr* host_v6) noexcept {
+  if (!sa) return false;
+  if (sa->sa_family == AF_INET) {
+    const auto* sin = reinterpret_cast<const sockaddr_in*>(sa);
+    if (sin->sin_addr.s_addr == htonl(INADDR_ANY)) return false;
+    if (host_v4 && sin->sin_addr.s_addr == host_v4->s_addr) return true;
+    if (host_v6 && IN6_IS_ADDR_V4MAPPED(host_v6)) {
+      in_addr mapped{};
+      std::memcpy(&mapped, host_v6->s6_addr + 12, 4);
+      if (mapped.s_addr == sin->sin_addr.s_addr) return true;
+    }
+  } else if (sa->sa_family == AF_INET6) {
+    const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(sa);
+    if (IN6_IS_ADDR_UNSPECIFIED(&sin6->sin6_addr)) return false;
+    if (host_v6 &&
+        std::memcmp(&sin6->sin6_addr, host_v6, sizeof(in6_addr)) == 0) {
+      return true;
+    }
+    if (host_v4 && IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr)) {
+      in_addr mapped{};
+      std::memcpy(&mapped, sin6->sin6_addr.s6_addr + 12, 4);
+      if (mapped.s_addr == host_v4->s_addr) return true;
+    }
+  }
+  return false;
+}
+
+bool WriteAtomicallyToFile(const std::filesystem::path& path,
+                           std::string_view payload,
+                           std::string* error) {
+  std::error_code ec;
+  if (path.has_parent_path()) {
+    std::filesystem::create_directories(path.parent_path(), ec);
+    if (ec) {
+      if (error) *error = "failed to create parent directory: " + ec.message();
+      return false;
+    }
+  }
+  const std::filesystem::path tmp_path =
+      path.string() + ".tmp." + std::to_string(::getpid());
+  const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0) {
+    if (error) *error = "failed to open temp file: " + std::string(std::strerror(errno));
+    return false;
+  }
+  size_t off = 0;
+  bool ok = true;
+  while (off < payload.size()) {
+    const ssize_t n = ::write(fd, payload.data() + off, payload.size() - off);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      ok = false;
+      break;
+    }
+    off += static_cast<size_t>(n);
+  }
+  if (ok) {
+#if defined(__APPLE__)
+    if (::fcntl(fd, F_FULLFSYNC) != 0) {
+      ok = (::fsync(fd) == 0);
+    }
+#else
+    ok = (::fsync(fd) == 0);
+#endif
+  }
+  ::close(fd);
+  if (!ok) {
+    std::filesystem::remove(tmp_path, ec);
+    if (error) *error = "failed writing temp file";
+    return false;
+  }
+  if (::rename(tmp_path.c_str(), path.c_str()) != 0) {
+    std::filesystem::remove(tmp_path, ec);
+    if (error) *error = "failed renaming temp file";
+    return false;
+  }
+  const std::filesystem::path dir_path =
+      path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
+  const int dir_fd = ::open(dir_path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (dir_fd >= 0) {
+    ::fsync(dir_fd);
+    ::close(dir_fd);
+  }
+  return true;
+}
 
 const char* StatusTextForCode(int status) noexcept {
   switch (status) {
@@ -85,6 +412,9 @@ bool SendAllFd(int fd, const uint8_t* data, size_t len, int timeout_ms = 1000) {
         if (errno == EINTR) continue;
         return false;
       }
+      if (pr > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+        return false;
+      }
       waited_ms += 50;
       continue;
     }
@@ -100,9 +430,6 @@ void SendHttpResponse(int fd, int status, const std::string& content_type,
   hdr << "HTTP/1.1 " << status << " " << StatusTextForCode(status) << "\r\n"
       << "Content-Type: " << content_type << "\r\n"
       << "Content-Length: " << body_len << "\r\n"
-      << "Access-Control-Allow-Origin: *\r\n"
-      << "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"
-      << "Access-Control-Allow-Headers: Content-Type\r\n"
       << "Cache-Control: no-store\r\n";
   if (!extra_headers.empty()) {
     hdr << extra_headers;
@@ -115,7 +442,8 @@ void SendHttpResponse(int fd, int status, const std::string& content_type,
 
 void SendJson(int fd, int status, const nlohmann::json& j,
               const std::string& extra_headers = "") {
-  const std::string s = j.dump();
+  const std::string s =
+      j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
   SendHttpResponse(fd, status, "application/json; charset=utf-8",
                    reinterpret_cast<const uint8_t*>(s.data()), s.size(),
                    extra_headers);
@@ -143,23 +471,8 @@ std::string MimeTypeForPath(const std::filesystem::path& p) {
   return "application/octet-stream";
 }
 
-std::string ExtractHeader(const std::string& req, const std::string& name) {
-  std::string lower_req = req;
-  std::transform(lower_req.begin(), lower_req.end(), lower_req.begin(),
-                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-  std::string lower_name = name;
-  std::transform(lower_name.begin(), lower_name.end(), lower_name.begin(),
-                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-  const std::string needle = "\r\n" + lower_name + ":";
-  const auto pos = lower_req.find(needle);
-  if (pos == std::string::npos) return "";
-  size_t val_start = pos + needle.size();
-  while (val_start < req.size() && (req[val_start] == ' ' || req[val_start] == '\t')) {
-    ++val_start;
-  }
-  const auto val_end = req.find("\r\n", val_start);
-  if (val_end == std::string::npos) return "";
-  return req.substr(val_start, val_end - val_start);
+std::string ExtractHeader(std::string_view req, std::string_view name) {
+  return ExtractHttpHeader(req, name);
 }
 
 std::string DistortionModelToString(gpu_apriltags::DistortionModel dm) {
@@ -239,17 +552,23 @@ nlohmann::json CalibrationSessionForFrontend(const CalibrationSession& sess) {
   nlohmann::json last_err = nullptr;
   nlohmann::json last_qual = nullptr;
   nlohmann::json err_str = nullptr;
+  nlohmann::json per_view_errors = nlohmann::json::array();
+  bool has_per_view = false;
   if (sess.last_result().has_value()) {
     const auto& lr = *sess.last_result();
     if (lr.success) {
       last_err = lr.record.reproj_error_px;
       last_qual = lr.record.quality_label;
+      if (!lr.per_view_reproj_error_px.empty()) {
+        per_view_errors = lr.per_view_reproj_error_px;
+        has_per_view = true;
+      }
     } else if (!lr.error.empty()) {
       err_str = lr.error;
     }
   }
 
-  return {
+  nlohmann::json out = {
       {"active", sess.IsActive()},
       {"resolution_key", res_key},
       {"samples_captured", sess.sample_count()},
@@ -279,6 +598,10 @@ nlohmann::json CalibrationSessionForFrontend(const CalibrationSession& sess) {
       {"live_matched_tags", sess.live_matched_tags()},
       {"live_matched_corners", sess.live_matched_corners()},
   };
+  if (has_per_view) {
+    out["per_view_errors_px"] = std::move(per_view_errors);
+  }
+  return out;
 }
 
 // Synthesizes a realistic planar 5x4 calibration board projection in the next
@@ -445,7 +768,353 @@ bool ParseCameraRoute(const std::string& path, std::string& decoded_key_out,
   return !decoded_key_out.empty();
 }
 
+int64_t ComputeEffectiveCaptureNs(const Frame& frame,
+                                  const PipelineConfig& pcfg) noexcept {
+  int64_t effective_capture_ns = frame.capture_time_ns();
+  if (!pcfg.correct_capture_midpoint || frame.capture_time_ns() <= 0) {
+    return effective_capture_ns;
+  }
+  const uint64_t raw_ns = static_cast<uint64_t>(frame.capture_time_ns());
+  const uint64_t eff_readout_ns =
+      (frame.readout_ns() > 0)
+          ? frame.readout_ns()
+          : (pcfg.camera_model.readout_time_s > 0.0
+                 ? static_cast<uint64_t>(
+                       std::llround(pcfg.camera_model.readout_time_s * 1e9))
+                 : 0ULL);
+  const double lat_ms = std::isfinite(pcfg.latency_offset_ms)
+                            ? std::clamp(pcfg.latency_offset_ms, -500.0, 500.0)
+                            : 0.0;
+  const uint64_t max_i64 =
+      static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+  if (lat_ms >= 0.0) {
+    const uint64_t lat_ns =
+        static_cast<uint64_t>(std::llround(lat_ms * 1e6));
+    if (const auto mid = CaptureMidpoint(
+            raw_ns, frame.timestamp_kind(), frame.exposure_ns(),
+            eff_readout_ns, lat_ns);
+        mid.has_value() && *mid <= max_i64) {
+      effective_capture_ns = static_cast<int64_t>(*mid);
+    }
+  } else {
+    const uint64_t advance_ns =
+        static_cast<uint64_t>(std::llround(-lat_ms * 1e6));
+    if (const auto mid = CaptureMidpoint(
+            raw_ns, frame.timestamp_kind(), frame.exposure_ns(),
+            eff_readout_ns, 0ULL);
+        mid.has_value() && *mid <= max_i64 - advance_ns) {
+      effective_capture_ns = static_cast<int64_t>(*mid + advance_ns);
+    }
+  }
+  return effective_capture_ns;
+}
+
 }  // namespace
+
+std::string Sha256Hex(const uint8_t* data, size_t len) {
+  Sha256State st;
+  st.Update(data, len);
+  const auto d = st.Finalize();
+  return BytesToLowerHex(d.data(), d.size());
+}
+
+std::string ComputeRunningExecutableSha256() {
+  const std::string exe_path = ResolveRunningExecutablePath();
+  if (exe_path.empty()) return "";
+  std::ifstream in(exe_path, std::ios::binary);
+  if (!in.is_open()) return "";
+  Sha256State st;
+  std::array<uint8_t, 65536> buf{};
+  while (in) {
+    in.read(reinterpret_cast<char*>(buf.data()),
+            static_cast<std::streamsize>(buf.size()));
+    const std::streamsize got = in.gcount();
+    if (got > 0) {
+      st.Update(buf.data(), static_cast<size_t>(got));
+    }
+  }
+  if (!in.eof()) return "";
+  const auto d = st.Finalize();
+  return BytesToLowerHex(d.data(), d.size());
+}
+
+bool IsValidUtf8String(std::string_view s) noexcept {
+  size_t i = 0;
+  const size_t n = s.size();
+  while (i < n) {
+    const uint8_t b0 = static_cast<uint8_t>(s[i]);
+    if (b0 <= 0x7Fu) {
+      ++i;
+      continue;
+    }
+    size_t len = 0;
+    uint32_t cp = 0;
+    uint32_t min_cp = 0;
+    if ((b0 & 0xE0u) == 0xC0u) {
+      len = 2;
+      cp = b0 & 0x1Fu;
+      min_cp = 0x80u;
+    } else if ((b0 & 0xF0u) == 0xE0u) {
+      len = 3;
+      cp = b0 & 0x0Fu;
+      min_cp = 0x800u;
+    } else if ((b0 & 0xF8u) == 0xF0u) {
+      len = 4;
+      cp = b0 & 0x07u;
+      min_cp = 0x10000u;
+    } else {
+      return false;
+    }
+    if (i + len > n) return false;
+    for (size_t k = 1; k < len; ++k) {
+      const uint8_t bk = static_cast<uint8_t>(s[i + k]);
+      if ((bk & 0xC0u) != 0x80u) return false;
+      cp = (cp << 6) | (bk & 0x3Fu);
+    }
+    if (cp < min_cp || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+      return false;
+    }
+    i += len;
+  }
+  return true;
+}
+
+std::string ExtractHttpHeader(std::string_view req_headers,
+                              std::string_view name) {
+  const std::string lower_req = ToLowerAscii(req_headers);
+  const std::string lower_name = ToLowerAscii(name);
+  const std::string needle = "\r\n" + lower_name + ":";
+  const auto pos = lower_req.find(needle);
+  if (pos == std::string::npos) return "";
+  size_t val_start = pos + needle.size();
+  while (val_start < req_headers.size() &&
+         (req_headers[val_start] == ' ' || req_headers[val_start] == '\t')) {
+    ++val_start;
+  }
+  const auto val_end = req_headers.find("\r\n", val_start);
+  if (val_end == std::string_view::npos) return "";
+  return std::string(req_headers.substr(val_start, val_end - val_start));
+}
+
+std::string ExtractHostHostname(std::string_view host_header) {
+  const std::string trimmed = TrimAscii(host_header);
+  if (trimmed.empty()) return "";
+  for (unsigned char c : trimmed) {
+    if (c <= 0x20u || c == 0x7Fu || c == '/' || c == '?' || c == '#' ||
+        c == '@') {
+      return "";
+    }
+  }
+  if (trimmed.front() == '[') {
+    const size_t rb = trimmed.find(']');
+    if (rb == std::string::npos || rb <= 1) return "";
+    if (rb + 1 < trimmed.size()) {
+      if (trimmed[rb + 1] != ':' ||
+          !ParsePortString(std::string_view(trimmed).substr(rb + 2))) {
+        return "";
+      }
+    }
+    std::string inner = trimmed.substr(1, rb - 1);
+    const size_t pct = inner.find('%');
+    if (pct != std::string::npos) inner = inner.substr(0, pct);
+    in6_addr addr6{};
+    if (::inet_pton(AF_INET6, inner.c_str(), &addr6) != 1) return "";
+    char canon[INET6_ADDRSTRLEN]{};
+    if (::inet_ntop(AF_INET6, &addr6, canon, sizeof(canon)) == nullptr) {
+      return "";
+    }
+    return "[" + ToLowerAscii(canon) + "]";
+  }
+
+  const size_t colon = trimmed.find(':');
+  std::string_view host_part = trimmed;
+  if (colon != std::string::npos) {
+    if (trimmed.find(':', colon + 1) != std::string::npos) {
+      return "";  // Unbracketed IPv6 or multiple colons
+    }
+    if (!ParsePortString(std::string_view(trimmed).substr(colon + 1))) {
+      return "";
+    }
+    host_part = std::string_view(trimmed).substr(0, colon);
+  }
+  if (host_part.empty()) return "";
+  return ToLowerAscii(host_part);
+}
+
+bool IsAllowedHostHeader(std::string_view host_header, int socket_fd) {
+  const std::string host = ExtractHostHostname(host_header);
+  if (host.empty()) return false;
+  if (host == "localhost" || host == "127.0.0.1" || host == "[::1]") {
+    return true;
+  }
+
+  in_addr host_v4{};
+  bool has_v4 = false;
+  in6_addr host_v6{};
+  bool has_v6 = false;
+  if (host.front() == '[' && host.back() == ']') {
+    const std::string inner = host.substr(1, host.size() - 2);
+    if (::inet_pton(AF_INET6, inner.c_str(), &host_v6) == 1) {
+      has_v6 = true;
+      if (IN6_IS_ADDR_LOOPBACK(&host_v6)) return true;
+      if (IN6_IS_ADDR_V4MAPPED(&host_v6)) {
+        in_addr mapped{};
+        std::memcpy(&mapped, host_v6.s6_addr + 12, 4);
+        if (mapped.s_addr == htonl(INADDR_LOOPBACK)) return true;
+      }
+    }
+  } else if (::inet_pton(AF_INET, host.c_str(), &host_v4) == 1) {
+    has_v4 = true;
+    if (host_v4.s_addr == htonl(INADDR_LOOPBACK)) return true;
+    if (host_v4.s_addr == htonl(INADDR_ANY)) return false;
+  }
+
+  if (has_v4 || has_v6) {
+    const in_addr* v4p = has_v4 ? &host_v4 : nullptr;
+    const in6_addr* v6p = has_v6 ? &host_v6 : nullptr;
+    if (socket_fd >= 0) {
+      sockaddr_storage ss{};
+      socklen_t slen = sizeof(ss);
+      if (::getsockname(socket_fd, reinterpret_cast<sockaddr*>(&ss), &slen) ==
+          0) {
+        if (SockaddrMatchesHost(reinterpret_cast<const sockaddr*>(&ss), v4p,
+                                v6p)) {
+          return true;
+        }
+      }
+    }
+    ifaddrs* ifas = nullptr;
+    if (::getifaddrs(&ifas) == 0 && ifas != nullptr) {
+      bool matched = false;
+      for (ifaddrs* it = ifas; it != nullptr; it = it->ifa_next) {
+        if (SockaddrMatchesHost(it->ifa_addr, v4p, v6p)) {
+          matched = true;
+          break;
+        }
+      }
+      ::freeifaddrs(ifas);
+      if (matched) return true;
+    }
+    return false;
+  }
+
+  char hn_buf[256]{};
+  if (::gethostname(hn_buf, sizeof(hn_buf) - 1) == 0) {
+    std::string hn = ToLowerAscii(hn_buf);
+    while (!hn.empty() && hn.back() == '.') hn.pop_back();
+    if (!hn.empty()) {
+      if (host == hn) return true;
+      if (hn.size() < 6 || hn.compare(hn.size() - 6, 6, ".local") != 0) {
+        if (host == hn + ".local") return true;
+      }
+      const size_t dot = hn.find('.');
+      if (dot != std::string::npos && dot > 0) {
+        const std::string short_hn = hn.substr(0, dot);
+        if (host == short_hn || host == short_hn + ".local") return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool IsSameOrigin(std::string_view origin, std::string_view host_header) {
+  if (origin.empty()) return true;
+  if (origin == "null") return false;
+  size_t scheme_end = std::string_view::npos;
+  if (origin.rfind("http://", 0) == 0) {
+    scheme_end = 7;
+  } else if (origin.rfind("https://", 0) == 0) {
+    scheme_end = 8;
+  } else {
+    return false;
+  }
+  std::string_view rest = origin.substr(scheme_end);
+  if (rest.empty()) return false;
+  if (rest.back() == '/') rest.remove_suffix(1);
+  if (rest.find('/') != std::string_view::npos ||
+      rest.find('?') != std::string_view::npos ||
+      rest.find('#') != std::string_view::npos ||
+      rest.find('@') != std::string_view::npos) {
+    return false;
+  }
+  if (host_header.empty()) return false;
+  return ToLowerAscii(rest) == ToLowerAscii(host_header);
+}
+
+bool ParseCameraRoutePath(const std::string& path, std::string& decoded_key_out,
+                          std::string& suffix_out) {
+  return ParseCameraRoute(path, decoded_key_out, suffix_out);
+}
+
+bool IsSocketPeerLoopback(int fd) {
+  if (fd < 0) return false;
+  sockaddr_storage ss{};
+  socklen_t slen = sizeof(ss);
+  if (::getpeername(fd, reinterpret_cast<sockaddr*>(&ss), &slen) != 0) {
+    return false;
+  }
+  if (ss.ss_family == AF_INET) {
+    const auto* sin = reinterpret_cast<const sockaddr_in*>(&ss);
+    const uint32_t addr = ntohl(sin->sin_addr.s_addr);
+    return (addr >> 24) == 0x7Fu;  // 127.0.0.0/8
+  }
+  if (ss.ss_family == AF_INET6) {
+    const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&ss);
+    if (IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr)) return true;
+    if (IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr)) {
+      in_addr mapped{};
+      std::memcpy(&mapped, sin6->sin6_addr.s6_addr + 12, 4);
+      const uint32_t addr = ntohl(mapped.s_addr);
+      return (addr >> 24) == 0x7Fu;
+    }
+  }
+  return false;
+}
+
+bool EvaluateMatchLockUnlock(bool is_loopback,
+                             std::string_view configured_token,
+                             std::string_view header_token,
+                             const nlohmann::json& body_json,
+                             int* http_status_out,
+                             std::string* error_out) {
+  if (is_loopback) {
+    if (http_status_out) *http_status_out = 200;
+    if (error_out) error_out->clear();
+    return true;
+  }
+  if (!configured_token.empty()) {
+    std::string provided = TrimAscii(header_token);
+    if (provided.empty() && body_json.is_object() &&
+        body_json.contains("unlock_token") &&
+        body_json["unlock_token"].is_string()) {
+      provided = TrimAscii(body_json["unlock_token"].get<std::string>());
+    }
+    if (provided.empty()) {
+      if (http_status_out) *http_status_out = 403;
+      if (error_out) *error_out = "unlock_token_required";
+      return false;
+    }
+    if (!ConstantTimeEquals(provided, configured_token)) {
+      if (http_status_out) *http_status_out = 403;
+      if (error_out) *error_out = "invalid_unlock_token";
+      return false;
+    }
+    if (http_status_out) *http_status_out = 200;
+    if (error_out) error_out->clear();
+    return true;
+  }
+  const bool confirmed =
+      body_json.is_object() && body_json.contains("confirm") &&
+      body_json["confirm"].is_boolean() && body_json["confirm"].get<bool>();
+  if (!confirmed) {
+    if (http_status_out) *http_status_out = 403;
+    if (error_out) *error_out = "confirm_unlock_required";
+    return false;
+  }
+  if (http_status_out) *http_status_out = 200;
+  if (error_out) error_out->clear();
+  return true;
+}
 
 std::filesystem::path DefaultRecordDir() {
   if (const char* home = std::getenv("HOME"); home && *home) {
@@ -509,9 +1178,26 @@ VisionServer::VisionServer(ServerConfig config)
   config_path_ = config_.config_path.empty()
                      ? DefaultConfigPath()
                      : ResolveOutputPath(config_.config_path);
+  if (!config_.unlock_token_file.empty()) {
+    config_.unlock_token_file = ResolveInputPath(config_.unlock_token_file);
+  }
+  if (config_.binary_sha256.empty()) {
+    config_.binary_sha256 = ComputeRunningExecutableSha256();
+  }
 }
 
 VisionServer::~VisionServer() { Stop(); }
+
+int64_t VisionServer::NowNs() const noexcept {
+  return config_.clock_fn ? config_.clock_fn() : steady_now_ns();
+}
+
+std::filesystem::path VisionServer::CustomLayoutPath() const {
+  if (!config_path_.empty() && config_path_.has_parent_path()) {
+    return config_path_.parent_path() / "custom_layout.json";
+  }
+  return ResolveOutputPath("custom_layout.json");
+}
 
 bool VisionServer::LoadPresetFieldLayout(const std::string& preset,
                                          FieldLayout* out,
@@ -574,16 +1260,17 @@ void VisionServer::AttachLiveSource(const std::shared_ptr<CameraSlot>& slot,
     if (slot->source) {
       slot->mailbox.Reserve(static_cast<size_t>(scfg.width) * scfg.height);
       std::weak_ptr<CameraSlot> weak_slot = slot;
-      slot->source->SetFrameCallback([weak_slot](const Frame& f) {
-        if (auto s = weak_slot.lock()) {
-          {
-            std::lock_guard lk(s->mu);
-            ++s->frames_captured;
-            s->last_frame_rx_ns = steady_now_ns();
-          }
-          s->mailbox.Publish(f);
-        }
-      });
+      slot->source->SetFrameCallback(
+          [weak_slot, clock_fn = config_.clock_fn](const Frame& f) {
+            if (auto s = weak_slot.lock()) {
+              {
+                std::lock_guard lk(s->mu);
+                ++s->frames_captured;
+                s->last_frame_rx_ns = clock_fn ? clock_fn() : steady_now_ns();
+              }
+              s->mailbox.Publish(f);
+            }
+          });
       if (should_start) {
         slot->source->Start();
       }
@@ -593,7 +1280,7 @@ void VisionServer::AttachLiveSource(const std::shared_ptr<CameraSlot>& slot,
   {
     std::lock_guard lk(slot->mu);
     slot->persisted_offline = false;
-    slot->started_ns = steady_now_ns();
+    slot->started_ns = NowNs();
     slot->last_reopen_ns = slot->started_ns;
     slot->last_fps_window_ns = slot->started_ns;
     slot->last_fps_frames = slot->frames_processed;
@@ -604,38 +1291,142 @@ void VisionServer::AttachLiveSource(const std::shared_ptr<CameraSlot>& slot,
 
 bool VisionServer::Start() {
   if (running_.exchange(true)) return true;
-  start_time_ns_ = steady_now_ns();
+  stopping_.store(false, std::memory_order_release);
+  start_time_ns_ = NowNs();
+  {
+    std::lock_guard lock(config_mu_);
+    config_corrupt_dirty_ = false;
+    config_load_error_.clear();
+    config_warnings_.clear();
+    layout_load_error_.clear();
+    unlock_token_.clear();
+  }
 
-  // 1. Optional persisted config load
+  if (!config_.unlock_token_file.empty()) {
+    std::ifstream tok_in(config_.unlock_token_file);
+    if (!tok_in.is_open()) {
+      std::fprintf(stderr, "WARNING: Failed to open unlock token file '%s'\n",
+                   config_.unlock_token_file.string().c_str());
+    } else {
+      std::ostringstream tss;
+      tss << tok_in.rdbuf();
+      const std::string trimmed = TrimAscii(tss.str());
+      if (trimmed.empty()) {
+        std::fprintf(stderr, "WARNING: Unlock token file '%s' is empty\n",
+                     config_.unlock_token_file.string().c_str());
+      } else {
+        std::lock_guard lock(config_mu_);
+        unlock_token_ = trimmed;
+      }
+    }
+  }
+
+  // 1. Optional persisted config load (lenient partial load with warnings)
   std::optional<VisionConfig> persisted;
   if (config_.load_persisted_config && !config_path_.empty()) {
     std::error_code ec;
     if (std::filesystem::is_regular_file(config_path_, ec)) {
       VisionConfig loaded;
+      std::vector<std::string> load_warnings;
       std::string lerr;
-      if (LoadFromFile(config_path_, &loaded, &lerr)) {
+      if (LoadFromFileWithWarnings(config_path_, &loaded, &load_warnings,
+                                   &lerr)) {
         persisted = std::move(loaded);
+        if (!load_warnings.empty()) {
+          for (const auto& w : load_warnings) {
+            std::fprintf(stderr, "WARNING: Config '%s': %s\n",
+                         config_path_.string().c_str(), w.c_str());
+          }
+          std::lock_guard lock(config_mu_);
+          config_warnings_ = std::move(load_warnings);
+        }
+      } else {
+        std::fprintf(stderr, "ERROR: Failed to load config '%s': %s\n",
+                     config_path_.string().c_str(), lerr.c_str());
+        const auto ts = std::chrono::duration_cast<std::chrono::seconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+        const std::filesystem::path corrupt_path(
+            config_path_.string() + ".corrupt." + std::to_string(ts));
+        std::error_code ren_ec;
+        std::filesystem::rename(config_path_, corrupt_path, ren_ec);
+        std::string msg = "Failed to load config '" + config_path_.string() +
+                          "': " + (lerr.empty() ? "parse/validation error" : lerr);
+        if (!ren_ec) {
+          msg += " (moved aside to " + corrupt_path.filename().string() + ")";
+        }
+        std::lock_guard lock(config_mu_);
+        config_load_error_ = std::move(msg);
+        config_corrupt_dirty_ = true;
       }
     }
   }
 
-  // 2. Load field layout
+  // 2. Load field layout (never fall back when an explicit layout fails to load)
   std::string err;
   std::string layout_source = config_.field_layout_path;
   if (layout_source.empty() && persisted && !persisted->field_layout_path.empty()) {
     layout_source = persisted->field_layout_path;
   }
   bool layout_loaded = false;
-  if (!layout_source.empty()) {
-    layout_loaded =
-        LoadPresetFieldLayout(layout_source, &layout_, &layout_path_, &err);
-  }
-  if (!layout_loaded) {
-    if (!LoadPresetFieldLayout("2026-rebuilt-welded", &layout_, &layout_path_,
-                               &err)) {
+  try {
+    if (!layout_source.empty()) {
+      if (layout_source.rfind("custom:", 0) == 0) {
+        const auto custom_p = CustomLayoutPath();
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(custom_p, ec)) {
+          layout_loaded = LoadFieldLayoutFromFile(custom_p.string(), 0.1651,
+                                                  &layout_, &err);
+          if (layout_loaded) layout_path_ = custom_p.string();
+        }
+      } else {
+        layout_loaded =
+            LoadPresetFieldLayout(layout_source, &layout_, &layout_path_, &err);
+      }
+      if (!layout_loaded) {
+        const std::string lmsg =
+            "Failed to load field layout '" + layout_source + "': " +
+            (err.empty() ? "file missing or invalid" : err);
+        std::fprintf(stderr, "ERROR: %s\n", lmsg.c_str());
+        layout_ = FieldLayout{};
+        layout_path_.clear();
+        std::lock_guard lock(config_mu_);
+        layout_load_error_ = lmsg;
+      }
+    } else {
+      std::string default_err;
+      if (LoadPresetFieldLayout("2026-rebuilt-welded", &layout_, &layout_path_,
+                                &default_err)) {
+        layout_loaded = true;
+      } else if (config_.demo_mode) {
+        layout_ = MakeDefaultDemoFieldLayout(0.1651);
+        layout_path_ = "demo-arena";
+        layout_loaded = true;
+      } else {
+        // In --live mode, never fall back to MakeDefaultDemoFieldLayout:
+        // leave layout empty so pose solving suppresses with has_target=false.
+        layout_ = FieldLayout{};
+        layout_path_.clear();
+        std::lock_guard lock(config_mu_);
+        if (layout_load_error_.empty()) {
+          layout_load_error_ =
+              default_err.empty()
+                  ? "No valid field layout loaded in live mode; pose solving disabled"
+                  : default_err;
+        }
+      }
+    }
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "ERROR: Exception loading field layout: %s\n", e.what());
+    if (layout_source.empty() && config_.demo_mode) {
       layout_ = MakeDefaultDemoFieldLayout(0.1651);
       layout_path_ = "demo-arena";
+    } else {
+      layout_ = FieldLayout{};
+      layout_path_.clear();
     }
+    std::lock_guard lock(config_mu_);
+    layout_load_error_ = std::string("Field layout error: ") + e.what();
   }
 
   if (persisted) {
@@ -644,14 +1435,30 @@ bool VisionServer::Start() {
     disagreement_threshold_deg_ = persisted->disagreement_threshold_deg;
   }
 
-  // 3. Recorder + NT4 adapter
+  // 3. Recorder + NT4 adapter (CLI flags override persisted NT4 settings)
   recorder_ = std::make_unique<FrameRecorder>(
       FrameRecorder::Options{.output_dir = config_.record_dir});
 
   nt4::NetworkTablesConfig nt_cfg = config_.nt4_config;
-  if (persisted && config_.nt4_config.enabled) {
+  if (persisted) {
     nt_cfg = Nt4ConfigFromSettings(persisted->nt4);
+    nt_cfg.gyro_rotation2d_topic = config_.nt4_config.gyro_rotation2d_topic;
+    if (!config_.nt4_config.enabled || config_.nt4_enabled_override) {
+      nt_cfg.enabled = config_.nt4_config.enabled;
+    }
+    if (config_.nt4_team_override) {
+      nt_cfg.team_number = config_.nt4_config.team_number;
+      nt_cfg.server_host = config_.nt4_config.server_host;
+    }
+    if (config_.nt4_host_override) {
+      nt_cfg.server_host = config_.nt4_config.server_host;
+    }
+    if (config_.nt4_port_override) {
+      nt_cfg.server_port = config_.nt4_config.server_port;
+    }
   }
+  nt_cfg.demo_mode = config_.demo_mode;
+  nt_cfg.clock_fn = config_.clock_fn;
   nt4_adapter_ = std::make_unique<nt4::NetworkTablesAdapter>(nt_cfg);
   if (nt_cfg.enabled) {
     nt4_adapter_->Start();
@@ -700,10 +1507,7 @@ bool VisionServer::Start() {
       ccfg.controls.exposure_ms = 4.0;
       ccfg.controls.auto_gain = false;
       ccfg.controls.gain = 2.0;
-      ccfg.detector.backend = "auto";
-      ccfg.detector.gpu_pipeline_mode =
-          gpu_apriltags::PipelineMode::SparseMegakernel;
-      ccfg.detector.gpu_roi_mode = gpu_apriltags::RoiMode::DirectEsmTracking;
+      ccfg.detector = DetectorSettings{};
       ccfg.detector.min_decision_margin = 18.0;
       ccfg.stream = StreamSettings{
           .max_fps = 15.0, .scale = 0.5, .quality = 72, .enabled = true};
@@ -755,6 +1559,7 @@ bool VisionServer::Start() {
       pcfg.extrinsics = ccfg.extrinsics;
       pcfg.layout = layout_;
       pcfg.calibrated = slot->calibrated_for_resolution;
+      pcfg.latency_offset_ms = ccfg.latency_offset_ms;
       slot->pipeline = std::make_unique<VisionPipeline>(pcfg);
 
       if (i == 0) {
@@ -788,16 +1593,17 @@ bool VisionServer::Start() {
       slot->source = std::move(syn);
 
       std::weak_ptr<CameraSlot> weak_slot = slot;
-      slot->source->SetFrameCallback([weak_slot](const Frame& f) {
-        if (auto s = weak_slot.lock()) {
-          {
-            std::lock_guard lk(s->mu);
-            ++s->frames_captured;
-            s->last_frame_rx_ns = steady_now_ns();
-          }
-          s->mailbox.Publish(f);
-        }
-      });
+      slot->source->SetFrameCallback(
+          [weak_slot, clock_fn = config_.clock_fn](const Frame& f) {
+            if (auto s = weak_slot.lock()) {
+              {
+                std::lock_guard lk(s->mu);
+                ++s->frames_captured;
+                s->last_frame_rx_ns = clock_fn ? clock_fn() : steady_now_ns();
+              }
+              s->mailbox.Publish(f);
+            }
+          });
       if (slot->config.enabled) {
         slot->source->Start();
       }
@@ -862,6 +1668,7 @@ bool VisionServer::Start() {
       pcfg.extrinsics = ccfg.extrinsics;
       pcfg.layout = layout_;
       pcfg.calibrated = slot->calibrated_for_resolution;
+      pcfg.latency_offset_ms = ccfg.latency_offset_ms;
       slot->pipeline = std::make_unique<VisionPipeline>(pcfg);
 
       AttachLiveSource(slot, dev);
@@ -902,6 +1709,7 @@ bool VisionServer::Start() {
       pcfg.extrinsics = pentry.extrinsics;
       pcfg.layout = layout_;
       pcfg.calibrated = slot->calibrated_for_resolution;
+      pcfg.latency_offset_ms = pentry.latency_offset_ms;
       slot->pipeline = std::make_unique<VisionPipeline>(pcfg);
 
       add_camera_slot(std::move(slot));
@@ -915,6 +1723,18 @@ bool VisionServer::Start() {
   }
 
   // 5. Bind HTTP + WebSocket listening socket
+  if (::pipe(accept_wakeup_fds_) == 0) {
+    for (int fd : accept_wakeup_fds_) {
+      const int fl = ::fcntl(fd, F_GETFL, 0);
+      if (fl >= 0) ::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+      const int fdfl = ::fcntl(fd, F_GETFD, 0);
+      if (fdfl >= 0) ::fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
+    }
+  } else {
+    accept_wakeup_fds_[0] = -1;
+    accept_wakeup_fds_[1] = -1;
+  }
+
   listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
   if (listen_fd_ < 0) {
     Stop();
@@ -922,6 +1742,10 @@ bool VisionServer::Start() {
   }
   int one = 1;
   ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  {
+    const int lfl = ::fcntl(listen_fd_, F_GETFL, 0);
+    if (lfl >= 0) ::fcntl(listen_fd_, F_SETFL, lfl | O_NONBLOCK);
+  }
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
   addr.sin_port = htons(config_.port);
@@ -931,7 +1755,7 @@ bool VisionServer::Start() {
     ::inet_pton(AF_INET, config_.bind_address.c_str(), &addr.sin_addr);
   }
   if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
-      ::listen(listen_fd_, 32) != 0) {
+      ::listen(listen_fd_, 64) != 0) {
     ::close(listen_fd_);
     listen_fd_ = -1;
     Stop();
@@ -955,13 +1779,17 @@ bool VisionServer::Start() {
   return true;
 }
 
+void VisionServer::WakeAcceptLoop() noexcept {
+  if (accept_wakeup_fds_[1] >= 0) {
+    const uint8_t b = 1;
+    (void)::write(accept_wakeup_fds_[1], &b, 1);
+  }
+}
+
 void VisionServer::Stop() {
   if (!running_.exchange(false)) return;
-  if (listen_fd_ >= 0) {
-    ::shutdown(listen_fd_, SHUT_RDWR);
-    ::close(listen_fd_);
-    listen_fd_ = -1;
-  }
+  stopping_.store(true, std::memory_order_release);
+  WakeAcceptLoop();
 
   auto cams = SnapshotCameras();
   for (auto& cam : cams) {
@@ -975,10 +1803,30 @@ void VisionServer::Stop() {
   if (hotplug_thread_.joinable()) hotplug_thread_.join();
   if (accept_thread_.joinable()) accept_thread_.join();
 
-  // Wait for any in-flight detached HTTP worker threads before destroying state.
+  if (listen_fd_ >= 0) {
+    ::shutdown(listen_fd_, SHUT_RDWR);
+    ::close(listen_fd_);
+    listen_fd_ = -1;
+  }
+  for (int& fd : accept_wakeup_fds_) {
+    if (fd >= 0) {
+      ::close(fd);
+      fd = -1;
+    }
+  }
+
+  // Unblock every active HTTP client FD with shutdown(SHUT_RDWR) and join all
+  // HTTP worker threads before destroying any server state.
+  std::vector<std::shared_ptr<HttpWorker>> workers_to_join;
   {
-    std::unique_lock lk(http_workers_mu_);
-    http_workers_cv_.wait(lk, [this]() { return active_http_workers_ == 0; });
+    std::lock_guard lk(http_workers_mu_);
+    for (int cfd : active_http_fds_) {
+      if (cfd >= 0) ::shutdown(cfd, SHUT_RDWR);
+    }
+    workers_to_join.swap(http_workers_);
+  }
+  for (auto& w : workers_to_join) {
+    if (w && w->thread.joinable()) w->thread.join();
   }
 
   for (auto& cam : cams) {
@@ -990,7 +1838,10 @@ void VisionServer::Stop() {
   {
     std::lock_guard lock(ws_mu_);
     for (auto& c : ws_clients_) {
-      if (c.fd >= 0) ::close(c.fd);
+      if (c && c->fd >= 0) {
+        ::close(c->fd);
+        c->fd = -1;
+      }
     }
     ws_clients_.clear();
   }
@@ -1032,7 +1883,7 @@ std::shared_ptr<VisionServer::CameraSlot> VisionServer::FindCamera(
 void VisionServer::RescanLiveCameras(bool force_reopen) {
   if (config_.demo_mode || config_.camera_device == "synthetic") return;
   const auto devs = EnumerateCaptureDevices();
-  const int64_t now_ns = steady_now_ns();
+  const int64_t now_ns = NowNs();
   // Give the camera backend's own capture-stall watchdog & backoff reconnect
   // thread room to recover before background hotplug forces a Stop/Start.
   constexpr int64_t kReopenCooldownNs = 6'000'000'000LL;
@@ -1084,27 +1935,8 @@ void VisionServer::RescanLiveCameras(bool force_reopen) {
           }
         }
       }
-      if (need_attach) {
+      if (need_attach || need_reopen) {
         AttachLiveSource(existing, dev);
-        changed = true;
-      } else if (need_reopen) {
-        {
-          std::lock_guard slk(existing->source_mu);
-          if (existing->source) {
-            existing->source->Stop();
-            existing->source->Start();
-          }
-        }
-        {
-          std::lock_guard lk(existing->mu);
-          const int64_t reopen_ns = steady_now_ns();
-          existing->last_reopen_ns = reopen_ns;
-          existing->started_ns = reopen_ns;
-          existing->last_fps_window_ns = reopen_ns;
-          existing->last_fps_frames = existing->frames_processed;
-          existing->fps_window_valid = false;
-        }
-        SyncCameraCalibrationState(existing.get());
         changed = true;
       }
       continue;
@@ -1120,7 +1952,7 @@ void VisionServer::RescanLiveCameras(bool force_reopen) {
     auto slot = std::make_shared<CameraSlot>();
     slot->camera_id = next_camera_id_.fetch_add(1, std::memory_order_relaxed);
     slot->stable_key = key;
-    slot->started_ns = steady_now_ns();
+    slot->started_ns = NowNs();
 
     CameraConfigEntry ccfg;
     ccfg.stable_key = key;
@@ -1273,7 +2105,7 @@ void VisionServer::CameraWorkerLoop(std::shared_ptr<CameraSlot> cam) {
   std::vector<uint8_t> gray_buf;
   {
     std::lock_guard lk(cam->mu);
-    cam->last_fps_window_ns = steady_now_ns();
+    cam->last_fps_window_ns = NowNs();
   }
 
   while (running_.load(std::memory_order_acquire) &&
@@ -1305,16 +2137,18 @@ void VisionServer::CameraWorkerLoop(std::shared_ptr<CameraSlot> cam) {
       SyncCameraCalibrationState(cam.get());
     }
 
-    // Timestamp-interpolated IMU gyro prior at hardware capture time!
+    // Timestamp-interpolated IMU gyro prior at exposure-midpoint capture time!
+    const auto pcfg = cam->pipeline->GetConfigSnapshot();
+    const int64_t effective_capture_ns = ComputeEffectiveCaptureNs(*f, pcfg);
     auto imu_prior =
-        nt4_adapter_ ? nt4_adapter_->ImuPriorAt(f->capture_time_ns())
+        nt4_adapter_ ? nt4_adapter_->ImuPriorAt(effective_capture_ns)
                      : std::nullopt;
     auto res =
         cam->pipeline->ProcessFrame(*f, imu_prior ? &(*imu_prior) : nullptr);
 
     const uint8_t* gray = f->AsGray8(gray_buf);
     const size_t nbytes = static_cast<size_t>(f->width()) * f->height();
-    const int64_t now_ns = steady_now_ns();
+    const int64_t now_ns = NowNs();
 
     std::optional<Pose2d> truth;
     bool src_healthy = true;
@@ -1406,7 +2240,7 @@ void VisionServer::FusionAndNtLoop() {
   while (running_.load(std::memory_order_acquire)) {
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
 
-    const int64_t now_ns = steady_now_ns();
+    const int64_t now_ns = NowNs();
     FieldLayout layout_copy;
     double thresh_m = 0.25;
     double thresh_deg = 8.0;
@@ -1489,12 +2323,13 @@ void VisionServer::FusionAndNtLoop() {
             : std::nullopt;
     FusionSnapshot fused = ComputeMultiCameraFusion(
         inputs, layout_copy, thresh_m, thresh_deg,
-        imu_prior ? &(*imu_prior) : nullptr, kStaleFrameThresholdMs);
+        imu_prior ? &(*imu_prior) : nullptr, kStaleFrameThresholdMs, 50.0,
+        now_ns);
     fused.truth = demo_truth;
 
     ClockSyncSnapshot csync =
         ComputeClockSync(inputs, all_shared_clock, clock_domain_str,
-                         kStaleFrameThresholdMs);
+                         kStaleFrameThresholdMs, now_ns);
 
     {
       std::lock_guard lock(config_mu_);
@@ -1521,41 +2356,210 @@ void VisionServer::FusionAndNtLoop() {
 }
 
 void VisionServer::AcceptLoop() {
-  while (running_.load(std::memory_order_acquire)) {
-    pollfd pfd{.fd = listen_fd_, .events = POLLIN, .revents = 0};
-    if (::poll(&pfd, 1, 100) <= 0) continue;
-    const int cfd = ::accept(listen_fd_, nullptr, nullptr);
-    if (cfd < 0) continue;
-    int one = 1;
-    ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-#ifdef SO_NOSIGPIPE
-    ::setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#endif
+  struct PendingHttpConn {
+    int fd{-1};
+    std::string rx;
+    size_t header_end{std::string::npos};
+    size_t content_len{0};
+    bool content_len_parsed{false};
+    int64_t deadline_ns{0};
+  };
+  std::vector<PendingHttpConn> pending;
 
-    // Dispatch HTTP handling on bounded worker threads so one slow/stalled
-    // client socket never blocks REST API calls or WS upgrades.
-    bool spawned = false;
+  auto close_pending = [](PendingHttpConn& c) {
+    if (c.fd >= 0) {
+      ::close(c.fd);
+      c.fd = -1;
+    }
+  };
+
+  auto send_503_and_close = [](int fd) {
+    static constexpr std::string_view kBusy =
+        "HTTP/1.1 503 Service Unavailable\r\n"
+        "Content-Type: application/json; charset=utf-8\r\n"
+        "Content-Length: 27\r\n"
+        "Connection: close\r\n\r\n"
+        "{\"error\":\"server is busy\"}\n";
+    (void)::send(fd, kBusy.data(), kBusy.size(),
+#ifdef MSG_NOSIGNAL
+                 MSG_NOSIGNAL
+#else
+                 0
+#endif
+    );
+    ::close(fd);
+  };
+
+  auto reap_finished_workers = [&]() {
+    std::vector<std::shared_ptr<HttpWorker>> finished;
     {
       std::lock_guard lk(http_workers_mu_);
-      if (active_http_workers_ < kMaxConcurrentHttpWorkers &&
-          running_.load(std::memory_order_acquire)) {
-        ++active_http_workers_;
-        spawned = true;
+      for (auto it = http_workers_.begin(); it != http_workers_.end();) {
+        if ((*it)->done.load(std::memory_order_acquire)) {
+          finished.push_back(std::move(*it));
+          it = http_workers_.erase(it);
+        } else {
+          ++it;
+        }
       }
     }
-    if (spawned) {
-      std::thread([this, cfd]() {
-        HandleHttpClient(cfd);
+    for (auto& w : finished) {
+      if (w && w->thread.joinable()) w->thread.join();
+    }
+  };
+
+  while (running_.load(std::memory_order_acquire)) {
+    reap_finished_workers();
+
+    std::vector<pollfd> pfds;
+    pfds.reserve(2 + pending.size());
+    pfds.push_back({.fd = listen_fd_, .events = POLLIN, .revents = 0});
+    const bool has_wake = (accept_wakeup_fds_[0] >= 0);
+    if (has_wake) {
+      pfds.push_back({.fd = accept_wakeup_fds_[0], .events = POLLIN, .revents = 0});
+    }
+    const size_t conn_offset = pfds.size();
+    for (const auto& c : pending) {
+      pfds.push_back({.fd = c.fd, .events = POLLIN, .revents = 0});
+    }
+
+    const int pr = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), 50);
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+
+    if (has_wake && (pfds[1].revents & POLLIN)) {
+      uint8_t wbuf[64];
+      while (::read(accept_wakeup_fds_[0], wbuf, sizeof(wbuf)) > 0) {
+      }
+      if (!running_.load(std::memory_order_acquire)) break;
+    }
+
+    const int64_t now_ns = NowNs();
+
+    // Accept all queued incoming TCP connections non-blockingly.
+    if (pfds[0].revents & POLLIN) {
+      for (int accepted = 0; accepted < 64; ++accepted) {
+        const int cfd = ::accept(listen_fd_, nullptr, nullptr);
+        if (cfd < 0) break;
+        int one = 1;
+        ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef SO_NOSIGPIPE
+        ::setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+        const int fl = ::fcntl(cfd, F_GETFL, 0);
+        if (fl >= 0) ::fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
+        if (pending.size() >= kMaxPendingHttpConns) {
+          send_503_and_close(cfd);
+          continue;
+        }
+        PendingHttpConn pc;
+        pc.fd = cfd;
+        pc.deadline_ns = now_ns + 2'000'000'000LL;
+        pending.push_back(std::move(pc));
+      }
+    }
+
+    // Advance non-blocking HTTP request reads; dispatch complete requests to
+    // the bounded worker pool without ever blocking accept_thread_.
+    for (size_t i = 0; i < pending.size();) {
+      auto& c = pending[i];
+      const short rev =
+          (conn_offset + i < pfds.size()) ? pfds[conn_offset + i].revents : 0;
+      bool drop = false;
+      bool ready = false;
+
+      if (now_ns > c.deadline_ns || (rev & (POLLERR | POLLHUP | POLLNVAL))) {
+        drop = true;
+      } else if (rev & POLLIN) {
+        char buf[4096];
+        for (int reads = 0; reads < 8; ++reads) {
+          const ssize_t n = ::recv(c.fd, buf, sizeof(buf), 0);
+          if (n > 0) {
+            c.rx.append(buf, static_cast<size_t>(n));
+            if (c.header_end == std::string::npos) {
+              c.header_end = c.rx.find("\r\n\r\n");
+              if (c.header_end == std::string::npos &&
+                  c.rx.size() >= kMaxHttpHeaderBytes) {
+                drop = true;
+                break;
+              }
+            }
+            if (c.header_end != std::string::npos && !c.content_len_parsed) {
+              c.content_len_parsed = true;
+              const std::string cl_str =
+                  ExtractHeader(c.rx.substr(0, c.header_end + 2), "Content-Length");
+              if (!cl_str.empty()) {
+                try {
+                  c.content_len =
+                      std::min<size_t>(std::stoul(cl_str), kMaxHttpBodyBytes);
+                } catch (...) {
+                  c.content_len = 0;
+                }
+              }
+            }
+            if (c.header_end != std::string::npos &&
+                c.rx.size() >= c.header_end + 4 + c.content_len) {
+              ready = true;
+              break;
+            }
+          } else if (n == 0) {
+            drop = true;
+            break;
+          } else {
+            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+              drop = true;
+            }
+            break;
+          }
+        }
+      }
+
+      if (ready) {
+        const int ready_fd = c.fd;
+        std::string ready_req = std::move(c.rx);
+        pending.erase(pending.begin() + static_cast<std::ptrdiff_t>(i));
+
+        // Restore blocking mode with bounded timeouts before handing to worker.
+        const int fl = ::fcntl(ready_fd, F_GETFL, 0);
+        if (fl >= 0) ::fcntl(ready_fd, F_SETFL, fl & ~O_NONBLOCK);
+
+        reap_finished_workers();
+        bool spawned = false;
         {
           std::lock_guard lk(http_workers_mu_);
-          --active_http_workers_;
+          if (http_workers_.size() < kMaxConcurrentHttpWorkers &&
+              running_.load(std::memory_order_acquire) &&
+              !stopping_.load(std::memory_order_acquire)) {
+            auto worker = std::make_shared<HttpWorker>();
+            worker->fd = ready_fd;
+            active_http_fds_.insert(ready_fd);
+            worker->thread = std::thread([this, ready_fd,
+                                          req_str = std::move(ready_req),
+                                          worker]() mutable {
+              HandleHttpClient(ready_fd, std::move(req_str), worker);
+            });
+            http_workers_.push_back(std::move(worker));
+            spawned = true;
+          }
         }
-        http_workers_cv_.notify_all();
-      }).detach();
-    } else {
-      HandleHttpClient(cfd);
+        if (!spawned) {
+          send_503_and_close(ready_fd);
+        }
+        continue;
+      }
+
+      if (drop) {
+        close_pending(c);
+        pending.erase(pending.begin() + static_cast<std::ptrdiff_t>(i));
+        continue;
+      }
+      ++i;
     }
   }
+
+  for (auto& c : pending) close_pending(c);
 }
 
 VisionConfig VisionServer::BuildVisionConfigLocked() const {
@@ -1818,6 +2822,7 @@ nlohmann::json VisionServer::BuildCameraStateJsonLocked(
       {"calibration_session",
        CalibrationSessionForFrontend(cam->calibration_session)},
       {"extrinsics", ExtrinsicsForFrontend(cam->config.extrinsics)},
+      {"latency_offset_ms", cam->config.latency_offset_ms},
       {"detector", cam->config.detector.ToJson()},
       {"stream", cam->config.stream.ToJson()},
       {"latest_result", std::move(latest_res_json)},
@@ -1825,7 +2830,7 @@ nlohmann::json VisionServer::BuildCameraStateJsonLocked(
 }
 
 nlohmann::json VisionServer::BuildAppSnapshotJson() const {
-  const int64_t now_ns = steady_now_ns();
+  const int64_t now_ns = NowNs();
   const SystemHealth health = health_monitor_.Sample();
   const auto nt_cfg = nt4_adapter_->GetConfig();
   const bool nt_connected = nt4_adapter_->is_connected();
@@ -1880,14 +2885,19 @@ nlohmann::json VisionServer::BuildAppSnapshotJson() const {
   }
 
   const bool unsaved =
+      config_corrupt_dirty_ ||
       IsConfigDirty(BuildVisionConfigLocked(), saved_config_hash_);
 
-  return {
+  nlohmann::json snap = {
       {"version", "1.1.0"},
+      {"bundle_id", config_.bundle_id},
+      {"binary_sha256", config_.binary_sha256},
       {"gpu_available", VisionPipeline::IsGpuBackendAvailable()},
       {"demo_mode", config_.demo_mode},
       {"match_lock", match_lock_},
+      {"match_lock_unlock_requires_token", !unlock_token_.empty()},
       {"unsaved_changes", unsaved},
+      {"config_warnings", config_warnings_},
       {"config_path", config_path_.string()},
       {"bandwidth_kbps", total_kbps},
       {"bandwidth_cap_kbps", config_.bandwidth_cap_kbps},
@@ -1943,6 +2953,13 @@ nlohmann::json VisionServer::BuildAppSnapshotJson() const {
        }},
       {"cameras", std::move(cameras_arr)},
   };
+  if (!config_load_error_.empty()) {
+    snap["config_load_error"] = config_load_error_;
+  }
+  if (!layout_load_error_.empty()) {
+    snap["layout_load_error"] = layout_load_error_;
+  }
+  return snap;
 }
 
 std::string VisionServer::BuildLegacyStatusJson() const {
@@ -1951,16 +2968,17 @@ std::string VisionServer::BuildLegacyStatusJson() const {
   snap["demo_objects_enabled"] = demo_objects_enabled_.load();
   snap["auto_record"] = auto_record_.load();
   auto cams = SnapshotCameras();
-  if (!cams.empty()) {
+  if (!cams.empty() && cams[0]->pipeline) {
     snap["active_backend"] = cams[0]->pipeline->ActiveBackendName();
     snap["detector"] = snap["cameras"][0]["detector"];
   }
-  return snap.dump();
+  return snap.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 std::string VisionServer::BuildLegacyCamerasJson() const {
   auto snap = BuildAppSnapshotJson();
-  return snap["cameras"].dump();
+  return snap["cameras"].dump(-1, ' ', false,
+                              nlohmann::json::error_handler_t::replace);
 }
 
 std::vector<uint8_t> VisionServer::BuildVis2PacketForCamera(
@@ -2078,130 +3096,173 @@ std::vector<uint8_t> VisionServer::BuildVis2PacketForCamera(
 
   meta["stream_width"] = dst_w;
   meta["stream_height"] = dst_h;
-  return EncodeVis2Packet(flags, dst_w, dst_h, meta.dump(), payload_ptr,
-                          payload_len);
+  return EncodeVis2Packet(
+      flags, dst_w, dst_h,
+      meta.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace),
+      payload_ptr, payload_len);
 }
 
 void VisionServer::BroadcastLoop() {
   while (running_.load(std::memory_order_acquire)) {
     std::this_thread::sleep_for(std::chrono::milliseconds(16));
-    const int64_t now_ns = steady_now_ns();
+    const int64_t now_ns = NowNs();
     const uint64_t cur_state_ver =
         state_version_.load(std::memory_order_acquire);
 
-    std::lock_guard ws_lock(ws_mu_);
-    if (ws_clients_.empty()) continue;
+    // Snapshot shared client handles without holding ws_mu_ across network I/O,
+    // JSON building, or JPEG encoding.
+    std::vector<std::shared_ptr<WsClient>> clients;
+    {
+      std::lock_guard ws_lock(ws_mu_);
+      clients = ws_clients_;
+    }
+    if (clients.empty()) continue;
 
     // 1. Poll & parse inbound control frames from all WS clients
-    for (auto it = ws_clients_.begin(); it != ws_clients_.end();) {
-      bool alive = true;
-      pollfd pfd{.fd = it->fd, .events = POLLIN, .revents = 0};
+    for (auto& c : clients) {
+      if (!c || c->dead || c->fd < 0) continue;
+      pollfd pfd{.fd = c->fd, .events = POLLIN, .revents = 0};
       if (::poll(&pfd, 1, 0) > 0) {
         if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
-          alive = false;
-        } else if (pfd.revents & POLLIN) {
+          c->dead = true;
+          continue;
+        }
+        if (pfd.revents & POLLIN) {
           uint8_t tmp[4096];
           for (int reads = 0; reads < 4; ++reads) {
-            const ssize_t n = ::recv(it->fd, tmp, sizeof(tmp), 0);
+            const ssize_t n = ::recv(c->fd, tmp, sizeof(tmp), 0);
             if (n > 0) {
-              it->rx_buf.insert(it->rx_buf.end(), tmp, tmp + n);
+              c->rx_buf.insert(c->rx_buf.end(), tmp, tmp + n);
             } else if (n == 0) {
-              alive = false;
+              c->dead = true;
               break;
             } else {
-              if (errno != EAGAIN && errno != EWOULDBLOCK) alive = false;
+              if (errno != EAGAIN && errno != EWOULDBLOCK) c->dead = true;
               break;
             }
           }
-          nt4::WsFrame ws_frame;
-          while (alive && nt4::TryDecodeWsFrame(it->rx_buf, ws_frame)) {
-            if (ws_frame.opcode == nt4::WsOpcode::kText) {
-              try {
-                const auto j = nlohmann::json::parse(ws_frame.payload.begin(),
-                                                     ws_frame.payload.end());
-                if (j.is_object()) {
-                  if (j.contains("select_camera") &&
-                      j["select_camera"].is_string()) {
-                    it->selected_camera_key =
-                        j["select_camera"].get<std::string>();
-                    it->last_sent_ns.erase(it->selected_camera_key);
-                    it->last_sent_seq.erase(it->selected_camera_key);
-                  }
-                  if (j.contains("view") && j["view"].is_string()) {
-                    const auto v = j["view"].get<std::string>();
-                    if (v == "detail" || v == "overview") {
-                      it->view = v;
-                      it->last_sent_ns.clear();
-                      it->last_sent_seq.clear();
+          try {
+            nt4::WsFrame ws_frame;
+            while (!c->dead && nt4::TryDecodeWsFrame(c->rx_buf, ws_frame)) {
+              if (ws_frame.opcode == nt4::WsOpcode::kText) {
+                try {
+                  const auto j = nlohmann::json::parse(
+                      ws_frame.payload.begin(), ws_frame.payload.end());
+                  if (j.is_object()) {
+                    if (j.contains("select_camera") &&
+                        j["select_camera"].is_string()) {
+                      c->selected_camera_key =
+                          j["select_camera"].get<std::string>();
+                      c->last_sent_ns.erase(c->selected_camera_key);
+                      c->last_sent_seq.erase(c->selected_camera_key);
+                    }
+                    if (j.contains("view") && j["view"].is_string()) {
+                      const auto v = j["view"].get<std::string>();
+                      if (v == "detail" || v == "overview") {
+                        c->view = v;
+                        c->last_sent_ns.clear();
+                        c->last_sent_seq.clear();
+                      }
                     }
                   }
+                } catch (...) {
                 }
-              } catch (...) {
+              } else if (ws_frame.opcode == nt4::WsOpcode::kPing) {
+                auto pong = nt4::EncodeWsFrame(
+                    nt4::WsOpcode::kPong, ws_frame.payload.data(),
+                    ws_frame.payload.size(), /*masked=*/false);
+                c->tx_queue.push_back(
+                    WsClient::OutFrame{std::move(pong), {}, false});
+              } else if (ws_frame.opcode == nt4::WsOpcode::kClose) {
+                const size_t code_len =
+                    ws_frame.payload.size() >= 2 ? 2u : 0u;
+                auto close_reply = nt4::EncodeWsFrame(
+                    nt4::WsOpcode::kClose,
+                    code_len ? ws_frame.payload.data() : nullptr, code_len,
+                    /*masked=*/false);
+                SendAllFd(c->fd, close_reply.data(), close_reply.size(), 100);
+                c->dead = true;
               }
-            } else if (ws_frame.opcode == nt4::WsOpcode::kPing) {
-              auto pong = nt4::EncodeWsFrame(
-                  nt4::WsOpcode::kPong, ws_frame.payload.data(),
-                  ws_frame.payload.size(), /*masked=*/false);
-              if (!SendAllFd(it->fd, pong.data(), pong.size(), 200)) {
-                alive = false;
-              }
-            } else if (ws_frame.opcode == nt4::WsOpcode::kClose) {
-              const size_t code_len = ws_frame.payload.size() >= 2 ? 2u : 0u;
-              auto close_reply = nt4::EncodeWsFrame(
-                  nt4::WsOpcode::kClose,
-                  code_len ? ws_frame.payload.data() : nullptr, code_len,
-                  /*masked=*/false);
-              SendAllFd(it->fd, close_reply.data(), close_reply.size(), 100);
-              alive = false;
             }
+          } catch (...) {
+            c->dead = true;
           }
         }
       }
-
-      if (!alive) {
-        ::close(it->fd);
-        it = ws_clients_.erase(it);
-      } else {
-        ++it;
-      }
     }
 
-    if (ws_clients_.empty()) continue;
+    auto enqueue_video = [](WsClient& c, std::vector<uint8_t> bytes,
+                            const std::string& cam_key) {
+      constexpr size_t kMaxQueuedVideoFrames = 3;
+      size_t vid_count = 0;
+      for (const auto& f : c.tx_queue) {
+        if (f.is_video) ++vid_count;
+      }
+      if (vid_count >= kMaxQueuedVideoFrames) {
+        // Drop oldest unsent queued video frame (skipping index 0 if partially
+        // transmitted) so slow clients never stall fast clients or bloat RAM.
+        for (size_t idx = (c.tx_offset > 0 ? 1 : 0); idx < c.tx_queue.size();
+             ++idx) {
+          if (c.tx_queue[idx].is_video) {
+            c.tx_queue.erase(c.tx_queue.begin() +
+                             static_cast<std::ptrdiff_t>(idx));
+            break;
+          }
+        }
+      }
+      c.tx_queue.push_back(
+          WsClient::OutFrame{std::move(bytes), cam_key, true});
+    };
 
-    // 2. Push JSON state snapshots every 2s (0.5 Hz) or immediately on mutation
+    // 2. Push JSON state snapshots (every 2s or on mutation) and 500ms heartbeats
     std::optional<std::vector<uint8_t>> state_ws_frame;
-    for (auto it = ws_clients_.begin(); it != ws_clients_.end();) {
+    std::optional<std::vector<uint8_t>> heartbeat_ws_frame;
+    for (auto& c : clients) {
+      if (!c || c->dead) continue;
       const bool need_state =
-          (it->last_state_version_sent != cur_state_ver) ||
-          (now_ns - it->last_state_push_ns >= 2'000'000'000LL);
+          (c->last_state_version_sent != cur_state_ver) ||
+          (now_ns - c->last_state_push_ns >= 2'000'000'000LL);
       if (need_state) {
         if (!state_ws_frame.has_value()) {
           nlohmann::json msg = {
               {"type", "state"},
               {"snapshot", BuildAppSnapshotJson()},
           };
-          const std::string s = msg.dump();
+          const std::string s = msg.dump(
+              -1, ' ', false, nlohmann::json::error_handler_t::replace);
           state_ws_frame = nt4::EncodeWsFrame(
               nt4::WsOpcode::kText,
               reinterpret_cast<const uint8_t*>(s.data()), s.size(), false);
         }
-        if (!SendAllFd(it->fd, state_ws_frame->data(), state_ws_frame->size(),
-                       300)) {
-          ::close(it->fd);
-          it = ws_clients_.erase(it);
-          continue;
+        c->tx_queue.push_back(WsClient::OutFrame{*state_ws_frame, {}, false});
+        c->last_state_push_ns = now_ns;
+        c->last_heartbeat_ns = now_ns;
+        c->last_state_version_sent = cur_state_ver;
+      } else if (now_ns - c->last_heartbeat_ns >= kWsHeartbeatIntervalNs) {
+        if (!heartbeat_ws_frame.has_value()) {
+          const int64_t ts_ms =
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::system_clock::now().time_since_epoch())
+                  .count();
+          const std::string hb = nlohmann::json{
+              {"type", "heartbeat"}, {"timestamp_ms", ts_ms}}.dump();
+          heartbeat_ws_frame = nt4::EncodeWsFrame(
+              nt4::WsOpcode::kText,
+              reinterpret_cast<const uint8_t*>(hb.data()), hb.size(), false);
         }
-        it->last_state_push_ns = now_ns;
-        it->last_state_version_sent = cur_state_ver;
+        c->tx_queue.push_back(
+            WsClient::OutFrame{*heartbeat_ws_frame, {}, false});
+        c->last_heartbeat_ns = now_ns;
       }
-      ++it;
     }
-
-    if (ws_clients_.empty()) continue;
 
     // 3. Stream JPEG VIS2 packets per camera with primary vs thumbnail policy
     auto cams = SnapshotCameras();
+    std::unordered_map<std::string, std::shared_ptr<CameraSlot>> cam_by_k;
+    cam_by_k.reserve(cams.size());
     for (const auto& cam : cams) {
+      cam_by_k[cam->stable_key] = cam;
+
       double primary_fps = 20.0;
       bool stream_enabled = true;
       {
@@ -2223,17 +3284,15 @@ void VisionServer::BroadcastLoop() {
       uint64_t primary_seq = 0, thumb_seq = 0;
       bool primary_built = false, thumb_built = false;
       bool primary_fresh = false, thumb_fresh = false;
-      size_t primary_wire_bytes = 0, thumb_wire_bytes = 0;
-      bool recorded_primary_bw = false, recorded_thumb_bw = false;
 
-      for (auto it = ws_clients_.begin(); it != ws_clients_.end();) {
+      for (auto& c : clients) {
+        if (!c || c->dead) continue;
         const bool is_primary =
-            (it->view == "detail" && it->selected_camera_key == cam->stable_key);
+            (c->view == "detail" && c->selected_camera_key == cam->stable_key);
         const int64_t interval_ns =
             is_primary ? primary_interval_ns : thumb_interval_ns;
-        const int64_t last_ns = it->last_sent_ns[cam->stable_key];
+        const int64_t last_ns = c->last_sent_ns[cam->stable_key];
         if (now_ns - last_ns < interval_ns) {
-          ++it;
           continue;
         }
 
@@ -2242,53 +3301,98 @@ void VisionServer::BroadcastLoop() {
                                               primary_seq, primary_fresh);
           primary_ws = nt4::EncodeWsFrame(nt4::WsOpcode::kBinary, pkt.data(),
                                           pkt.size(), false);
-          primary_wire_bytes = primary_ws.size();
           primary_built = true;
         } else if (!is_primary && !thumb_built) {
           auto pkt = BuildVis2PacketForCamera(cam.get(), true, now_ns,
                                               thumb_seq, thumb_fresh);
           thumb_ws = nt4::EncodeWsFrame(nt4::WsOpcode::kBinary, pkt.data(),
                                         pkt.size(), false);
-          thumb_wire_bytes = thumb_ws.size();
           thumb_built = true;
         }
 
         const auto& ws_bytes = is_primary ? primary_ws : thumb_ws;
         const uint64_t cur_seq = is_primary ? primary_seq : thumb_seq;
         const bool is_fresh = is_primary ? primary_fresh : thumb_fresh;
-        const size_t wire_bytes =
-            is_primary ? primary_wire_bytes : thumb_wire_bytes;
 
-        if (is_fresh && it->last_sent_seq[cam->stable_key] == cur_seq &&
+        if (is_fresh && c->last_sent_seq[cam->stable_key] == cur_seq &&
             cur_seq > 0) {
-          ++it;
           continue;
         }
         if (!is_fresh && (now_ns - last_ns < 500'000'000LL)) {
-          ++it;
           continue;
         }
 
-        if (!SendAllFd(it->fd, ws_bytes.data(), ws_bytes.size(), 300)) {
-          ::close(it->fd);
+        enqueue_video(*c, ws_bytes, cam->stable_key);
+        c->last_sent_ns[cam->stable_key] = now_ns;
+        if (is_fresh) c->last_sent_seq[cam->stable_key] = cur_seq;
+      }
+    }
+
+    // 4. Non-blocking per-client outbound flush + true multi-client bitrate metering
+    for (auto& c : clients) {
+      if (!c || c->dead) continue;
+      while (!c->tx_queue.empty()) {
+        auto& front = c->tx_queue.front();
+        const size_t remaining = front.bytes.size() - c->tx_offset;
+        const ssize_t n =
+            ::send(c->fd, front.bytes.data() + c->tx_offset, remaining,
+#ifdef MSG_NOSIGNAL
+                   MSG_NOSIGNAL
+#else
+                   0
+#endif
+            );
+        if (n > 0) {
+          c->tx_offset += static_cast<size_t>(n);
+          c->tx_stalled_since_ns = 0;
+          if (front.is_video && !front.camera_key.empty()) {
+            auto cit = cam_by_k.find(front.camera_key);
+            if (cit != cam_by_k.end()) {
+              std::lock_guard lk(cit->second->mu);
+              cit->second->bitrate_tracker.RecordBytes(
+                  now_ns, static_cast<size_t>(n));
+            }
+          }
+          if (c->tx_offset >= front.bytes.size()) {
+            c->tx_queue.pop_front();
+            c->tx_offset = 0;
+          }
+        } else if (n < 0 && errno == EINTR) {
+          continue;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+          if (c->tx_stalled_since_ns == 0) {
+            c->tx_stalled_since_ns = now_ns;
+          } else if (now_ns - c->tx_stalled_since_ns > kWsSendStallTimeoutNs) {
+            c->dead = true;
+          }
+          break;
+        } else {
+          c->dead = true;
+          break;
+        }
+      }
+    }
+
+    // 5. Remove closed or stalled clients under ws_mu_
+    bool any_dead = false;
+    for (const auto& c : clients) {
+      if (c && c->dead) {
+        any_dead = true;
+        break;
+      }
+    }
+    if (any_dead) {
+      std::lock_guard ws_lock(ws_mu_);
+      for (auto it = ws_clients_.begin(); it != ws_clients_.end();) {
+        if (!(*it) || (*it)->dead) {
+          if (*it && (*it)->fd >= 0) {
+            ::close((*it)->fd);
+            (*it)->fd = -1;
+          }
           it = ws_clients_.erase(it);
-          continue;
+        } else {
+          ++it;
         }
-
-        it->last_sent_ns[cam->stable_key] = now_ns;
-        if (is_fresh) it->last_sent_seq[cam->stable_key] = cur_seq;
-
-        // Record TRUE post-encode WebSocket wire bytes!
-        if (is_primary && !recorded_primary_bw) {
-          std::lock_guard lk(cam->mu);
-          cam->bitrate_tracker.RecordBytes(now_ns, wire_bytes);
-          recorded_primary_bw = true;
-        } else if (!is_primary && !recorded_thumb_bw) {
-          std::lock_guard lk(cam->mu);
-          cam->bitrate_tracker.RecordBytes(now_ns, wire_bytes);
-          recorded_thumb_bw = true;
-        }
-        ++it;
       }
     }
   }
@@ -2321,12 +3425,15 @@ void VisionServer::ApplyImportedConfigLocked(const VisionConfig& imported) {
     FieldLayout fl;
     std::string rpath, err;
     if (LoadPresetFieldLayout(imported.field_layout_path, &fl, &rpath, &err)) {
+      layout_load_error_.clear();
       ApplyFieldLayoutLocked(fl, rpath, true);
     }
   }
 
   if (nt4_adapter_) {
     auto nt_cfg = Nt4ConfigFromSettings(imported.nt4);
+    nt_cfg.demo_mode = config_.demo_mode;
+    nt_cfg.clock_fn = config_.clock_fn;
     nt4_adapter_->Reconfigure(nt_cfg);
     if (nt_cfg.enabled) {
       nt4_adapter_->Start();
@@ -2349,6 +3456,7 @@ void VisionServer::ApplyImportedConfigLocked(const VisionConfig& imported) {
     if (cam->pipeline) {
       cam->pipeline->UpdateDetectorSettings(src.detector);
       cam->pipeline->UpdateExtrinsics(src.extrinsics);
+      cam->pipeline->UpdateLatencyOffsetMs(src.latency_offset_ms);
     }
     {
       std::lock_guard slk(cam->source_mu);
@@ -2376,7 +3484,7 @@ void VisionServer::ApplyImportedConfigLocked(const VisionConfig& imported) {
 
 void VisionServer::ClearFaultScenarioLocked() {
   health_monitor_.ClearSimulatedOverrides();
-  const int64_t now_ns = steady_now_ns();
+  const int64_t now_ns = NowNs();
   for (const auto& cam : cameras_) {
     {
       std::lock_guard slk(cam->source_mu);
@@ -2691,24 +3799,60 @@ bool VisionServer::ApplyFaultScenario(const std::string& scenario,
   return true;
 }
 
-void VisionServer::HandleHttpClient(int cfd) {
+void VisionServer::HandleHttpClient(int cfd, std::string pre_read_req,
+                                    std::shared_ptr<HttpWorker> worker) {
+  bool transferred_to_ws = false;
+  struct HttpFdAndWorkerGuard {
+    VisionServer* self;
+    int fd;
+    bool& transferred;
+    std::shared_ptr<HttpWorker> w;
+    ~HttpFdAndWorkerGuard() {
+      if (!transferred) {
+        {
+          std::lock_guard lk(self->http_workers_mu_);
+          self->active_http_fds_.erase(fd);
+        }
+        if (fd >= 0) ::close(fd);
+      }
+      if (w) {
+        w->done.store(true, std::memory_order_release);
+      }
+    }
+  } guard{this, cfd, transferred_to_ws, std::move(worker)};
+
+  try {
+    HandleHttpClientImpl(cfd, std::move(pre_read_req), transferred_to_ws);
+  } catch (const std::exception& e) {
+    if (!transferred_to_ws) {
+      SendJson(cfd, 400, {{"error", e.what()}});
+    }
+  } catch (...) {
+    if (!transferred_to_ws) {
+      SendJson(cfd, 400, {{"error", "malformed HTTP request"}});
+    }
+  }
+}
+
+void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
+                                        bool& fd_transferred_to_ws) {
+  if (stopping_.load(std::memory_order_acquire)) return;
+
   timeval tv{.tv_sec = 2, .tv_usec = 0};
   ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
   ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
-  std::string req;
+  std::string req = std::move(pre_read_req);
   char buf[4096];
-  size_t header_end = std::string::npos;
-  while (req.size() < 65536) {
+  size_t header_end = req.find("\r\n\r\n");
+  while (header_end == std::string::npos && req.size() < kMaxHttpHeaderBytes) {
     const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
     if (n < 0 && errno == EINTR) continue;
     if (n <= 0) break;
     req.append(buf, static_cast<size_t>(n));
     header_end = req.find("\r\n\r\n");
-    if (header_end != std::string::npos) break;
   }
   if (header_end == std::string::npos) {
-    ::close(cfd);
     return;
   }
 
@@ -2717,7 +3861,7 @@ void VisionServer::HandleHttpClient(int cfd) {
   size_t content_len = 0;
   if (!cl_str.empty()) {
     try {
-      content_len = std::min<size_t>(std::stoul(cl_str), 2u * 1024u * 1024u);
+      content_len = std::min<size_t>(std::stoul(cl_str), kMaxHttpBodyBytes);
     } catch (...) {
     }
   }
@@ -2739,19 +3883,62 @@ void VisionServer::HandleHttpClient(int cfd) {
   const std::string path =
       (qpos == std::string::npos) ? raw_target : raw_target.substr(0, qpos);
 
+  if (!IsValidUtf8String(raw_target) || !IsValidUtf8String(path) ||
+      !IsValidUtf8String(UrlDecode(path))) {
+    SendJson(cfd, 400, {{"error", "invalid UTF-8 in request URI"}});
+    return;
+  }
+
+  const std::string hdr_block = req.substr(0, header_end + 2);
+  const std::string origin = ExtractHeader(hdr_block, "Origin");
+  const std::string host = ExtractHeader(hdr_block, "Host");
+
+  const bool is_mutating =
+      (method == "POST" || method == "DELETE" || method == "PUT" ||
+       method == "PATCH");
+  const bool is_api_or_ws =
+      (path == "/ws" || path == "/api" || path.rfind("/api/", 0) == 0);
+
+  if ((method == "OPTIONS" || is_mutating || is_api_or_ws) &&
+      !IsAllowedHostHeader(host, cfd)) {
+    SendJson(cfd, 403, {{"error", "forbidden Host header"}});
+    return;
+  }
+
   if (method == "OPTIONS") {
-    SendHttpResponse(cfd, 204, "text/plain", nullptr, 0);
-    ::close(cfd);
+    if (!origin.empty() && !IsSameOrigin(origin, host)) {
+      SendJson(cfd, 403, {{"error", "cross-origin request forbidden"}});
+      return;
+    }
+    std::string cors_hdrs;
+    if (!origin.empty()) {
+      cors_hdrs = "Access-Control-Allow-Origin: " + origin +
+                  "\r\nVary: Origin\r\n"
+                  "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"
+                  "Access-Control-Allow-Headers: Content-Type\r\n";
+    }
+    SendHttpResponse(cfd, 204, "text/plain", nullptr, 0, cors_hdrs);
+    return;
+  }
+
+  if ((is_mutating || path == "/ws") && !origin.empty() &&
+      !IsSameOrigin(origin, host)) {
+    SendJson(cfd, 403, {{"error", "cross-origin request forbidden"}});
     return;
   }
 
   // WebSocket upgrade at /ws
   if (path == "/ws") {
-    const std::string ws_key =
-        ExtractHeader(req.substr(0, header_end + 2), "Sec-WebSocket-Key");
+    {
+      std::lock_guard lock(ws_mu_);
+      if (ws_clients_.size() >= kMaxWsClients) {
+        SendJson(cfd, 503, {{"error", "too many websocket clients"}});
+        return;
+      }
+    }
+    const std::string ws_key = ExtractHeader(hdr_block, "Sec-WebSocket-Key");
     if (ws_key.empty()) {
       SendJson(cfd, 400, {{"error", "missing Sec-WebSocket-Key"}});
-      ::close(cfd);
       return;
     }
     const std::string resp =
@@ -2762,28 +3949,38 @@ void VisionServer::HandleHttpClient(int cfd) {
         nt4::ComputeWebSocketAcceptKey(ws_key) + "\r\n\r\n";
     if (!SendAllFd(cfd, reinterpret_cast<const uint8_t*>(resp.data()),
                    resp.size())) {
-      ::close(cfd);
       return;
     }
     const int flags = ::fcntl(cfd, F_GETFL, 0);
     if (flags >= 0) ::fcntl(cfd, F_SETFL, flags | O_NONBLOCK);
 
-    WsClient client;
-    client.fd = cfd;
-    client.view = "overview";
+    auto client = std::make_shared<WsClient>();
+    client->fd = cfd;
+    client->view = "overview";
+    client->last_heartbeat_ns = NowNs();
     auto cams = SnapshotCameras();
     if (!cams.empty()) {
-      client.selected_camera_key = cams[0]->stable_key;
+      client->selected_camera_key = cams[0]->stable_key;
     }
-    std::lock_guard lock(ws_mu_);
-    ws_clients_.push_back(std::move(client));
+    {
+      std::lock_guard hw_lock(http_workers_mu_);
+      if (stopping_.load(std::memory_order_acquire)) {
+        return;
+      }
+      active_http_fds_.erase(cfd);
+      std::lock_guard lock(ws_mu_);
+      if (ws_clients_.size() >= kMaxWsClients) {
+        return;
+      }
+      ws_clients_.push_back(std::move(client));
+      fd_transferred_to_ws = true;
+    }
     return;  // Socket now owned by ws_clients_
   }
 
   // ---- Primary State & Legacy Read Endpoints ----
   if (method == "GET" && path == "/api/state") {
     SendJson(cfd, 200, BuildAppSnapshotJson());
-    ::close(cfd);
     return;
   }
 
@@ -2791,7 +3988,6 @@ void VisionServer::HandleHttpClient(int cfd) {
     const auto s = BuildLegacyStatusJson();
     SendHttpResponse(cfd, 200, "application/json; charset=utf-8",
                      reinterpret_cast<const uint8_t*>(s.data()), s.size());
-    ::close(cfd);
     return;
   }
 
@@ -2799,14 +3995,19 @@ void VisionServer::HandleHttpClient(int cfd) {
     const auto s = BuildLegacyCamerasJson();
     SendHttpResponse(cfd, 200, "application/json; charset=utf-8",
                      reinterpret_cast<const uint8_t*>(s.data()), s.size());
-    ::close(cfd);
     return;
   }
 
   if (method == "POST" && path == "/api/cameras/rescan") {
+    {
+      std::lock_guard lock(config_mu_);
+      if (match_lock_) {
+        SendMatchLocked(cfd);
+        return;
+      }
+    }
     RescanLiveCameras(/*force_reopen=*/true);
     SendJson(cfd, 200, BuildAppSnapshotJson());
-    ::close(cfd);
     return;
   }
 
@@ -2821,7 +4022,6 @@ void VisionServer::HandleHttpClient(int cfd) {
         cfd, 200, "application/json; charset=utf-8",
         reinterpret_cast<const uint8_t*>(json_str.data()), json_str.size(),
         "Content-Disposition: attachment; filename=\"vision-config.json\"\r\n");
-    ::close(cfd);
     return;
   }
 
@@ -2830,10 +4030,17 @@ void VisionServer::HandleHttpClient(int cfd) {
     bool ok = false;
     {
       std::lock_guard lock(config_mu_);
+      if (match_lock_) {
+        SendMatchLocked(cfd);
+        return;
+      }
       const auto cfg = BuildVisionConfigLocked();
       ok = SaveToFile(config_path_, cfg, &err);
       if (ok) {
         saved_config_hash_ = ConfigContentHash(cfg);
+        config_corrupt_dirty_ = false;
+        config_load_error_.clear();
+        config_warnings_.clear();
       }
     }
     if (!ok) {
@@ -2843,7 +4050,6 @@ void VisionServer::HandleHttpClient(int cfd) {
       BumpStateVersion();
       SendJson(cfd, 200, BuildAppSnapshotJson());
     }
-    ::close(cfd);
     return;
   }
 
@@ -2852,7 +4058,6 @@ void VisionServer::HandleHttpClient(int cfd) {
       std::lock_guard lock(config_mu_);
       if (match_lock_) {
         SendMatchLocked(cfd);
-        ::close(cfd);
         return;
       }
     }
@@ -2862,7 +4067,6 @@ void VisionServer::HandleHttpClient(int cfd) {
       std::string err;
       if (!ImportJson(j, &imported, &err)) {
         SendJson(cfd, 400, {{"error", err}});
-        ::close(cfd);
         return;
       }
       {
@@ -2873,7 +4077,6 @@ void VisionServer::HandleHttpClient(int cfd) {
     } catch (const std::exception& e) {
       SendJson(cfd, 400, {{"error", e.what()}});
     }
-    ::close(cfd);
     return;
   }
 
@@ -2883,19 +4086,37 @@ void VisionServer::HandleHttpClient(int cfd) {
                                   : nlohmann::json::parse(body);
       if (!j.contains("locked") || !j["locked"].is_boolean()) {
         SendJson(cfd, 400, {{"error", "expected boolean field 'locked'"}});
-        ::close(cfd);
         return;
+      }
+      const bool target_locked = j["locked"].get<bool>();
+      if (!target_locked) {
+        const bool is_loopback = config_.peer_is_loopback
+                                     ? config_.peer_is_loopback(cfd)
+                                     : IsSocketPeerLoopback(cfd);
+        const std::string header_tok =
+            ExtractHeader(hdr_block, "X-Vision-Unlock-Token");
+        std::string tok_copy;
+        {
+          std::lock_guard lock(config_mu_);
+          tok_copy = unlock_token_;
+        }
+        int auth_status = 403;
+        std::string auth_err;
+        if (!EvaluateMatchLockUnlock(is_loopback, tok_copy, header_tok, j,
+                                     &auth_status, &auth_err)) {
+          SendJson(cfd, auth_status, {{"error", auth_err}});
+          return;
+        }
       }
       {
         std::lock_guard lock(config_mu_);
-        match_lock_ = j["locked"].get<bool>();
+        match_lock_ = target_locked;
       }
       BumpStateVersion();
       SendJson(cfd, 200, BuildAppSnapshotJson());
     } catch (const std::exception& e) {
       SendJson(cfd, 400, {{"error", e.what()}});
     }
-    ::close(cfd);
     return;
   }
 
@@ -2905,7 +4126,6 @@ void VisionServer::HandleHttpClient(int cfd) {
       std::lock_guard lock(config_mu_);
       if (match_lock_) {
         SendMatchLocked(cfd);
-        ::close(cfd);
         return;
       }
     }
@@ -2932,6 +4152,8 @@ void VisionServer::HandleHttpClient(int cfd) {
         cfg.gyro_rotation2d_topic =
             j["gyro_rotation2d_topic"].get<std::string>();
       }
+      cfg.demo_mode = config_.demo_mode;
+      cfg.clock_fn = config_.clock_fn;
       nt4_adapter_->Reconfigure(cfg);
       if (cfg.enabled) {
         nt4_adapter_->Start();
@@ -2943,7 +4165,6 @@ void VisionServer::HandleHttpClient(int cfd) {
     } catch (const std::exception& e) {
       SendJson(cfd, 400, {{"error", e.what()}});
     }
-    ::close(cfd);
     return;
   }
 
@@ -2952,7 +4173,6 @@ void VisionServer::HandleHttpClient(int cfd) {
       std::lock_guard lock(config_mu_);
       if (match_lock_) {
         SendMatchLocked(cfd);
-        ::close(cfd);
         return;
       }
     }
@@ -2974,7 +4194,6 @@ void VisionServer::HandleHttpClient(int cfd) {
     } catch (const std::exception& e) {
       SendJson(cfd, 400, {{"error", e.what()}});
     }
-    ::close(cfd);
     return;
   }
 
@@ -2983,7 +4202,6 @@ void VisionServer::HandleHttpClient(int cfd) {
       std::lock_guard lock(config_mu_);
       if (match_lock_) {
         SendMatchLocked(cfd);
-        ::close(cfd);
         return;
       }
     }
@@ -3006,29 +4224,42 @@ void VisionServer::HandleHttpClient(int cfd) {
               !j["name"].get<std::string>().empty()) {
             new_layout.name = j["name"].get<std::string>();
           }
-          new_path = "custom:" + new_layout.name;
+          const auto custom_p = CustomLayoutPath();
+          std::string werr;
+          if (WriteAtomicallyToFile(custom_p, raw_json, &werr)) {
+            new_path = custom_p.string();
+          } else {
+            new_path = "custom:" + new_layout.name;
+          }
         }
       } else if (j.contains("field-tags") || j.contains("tags")) {
         ok = LoadFieldLayoutFromJson(body, 0.1651, &new_layout, &err);
-        new_path = "custom:" + new_layout.name;
+        if (ok) {
+          const auto custom_p = CustomLayoutPath();
+          std::string werr;
+          if (WriteAtomicallyToFile(custom_p, body, &werr)) {
+            new_path = custom_p.string();
+          } else {
+            new_path = "custom:" + new_layout.name;
+          }
+        }
       } else {
         err = "Expected 'preset' or 'json' field layout payload";
       }
 
       if (!ok) {
         SendJson(cfd, 400, {{"error", err}});
-        ::close(cfd);
         return;
       }
       {
         std::lock_guard lock(config_mu_);
+        layout_load_error_.clear();
         ApplyFieldLayoutLocked(new_layout, new_path, true);
       }
       SendJson(cfd, 200, BuildAppSnapshotJson());
     } catch (const std::exception& e) {
       SendJson(cfd, 400, {{"error", e.what()}});
     }
-    ::close(cfd);
     return;
   }
 
@@ -3046,14 +4277,12 @@ void VisionServer::HandleHttpClient(int cfd) {
         } else {
           SendJson(cfd, status, {{"error", err}});
         }
-        ::close(cfd);
         return;
       }
       SendJson(cfd, 200, BuildAppSnapshotJson());
     } catch (const std::exception& e) {
       SendJson(cfd, 400, {{"error", e.what()}});
     }
-    ::close(cfd);
     return;
   }
 
@@ -3069,18 +4298,15 @@ void VisionServer::HandleHttpClient(int cfd) {
         } else {
           SendJson(cfd, status, {{"error", err}});
         }
-        ::close(cfd);
         return;
       }
       SendJson(cfd, 200, BuildAppSnapshotJson());
-      ::close(cfd);
       return;
     }
 
     auto cam = FindCamera(cam_key);
     if (!cam) {
       SendJson(cfd, 404, {{"error", "Camera not found: " + cam_key}});
-      ::close(cfd);
       return;
     }
 
@@ -3099,22 +4325,27 @@ void VisionServer::HandleHttpClient(int cfd) {
       } else {
         SendHttpResponse(cfd, 200, "image/bmp", bmp.data(), bmp.size());
       }
-      ::close(cfd);
       return;
     }
 
     if (method == "POST" && cam_suffix == "/identify") {
       {
         std::lock_guard lk(cam->mu);
-        cam->identify_until_ns = steady_now_ns() + kIdentifyPulseDurationNs;
+        cam->identify_until_ns = NowNs() + kIdentifyPulseDurationNs;
       }
       BumpStateVersion();
       SendJson(cfd, 200, BuildAppSnapshotJson());
-      ::close(cfd);
       return;
     }
 
     if (method == "POST" && cam_suffix == "/snapshot") {
+      {
+        std::lock_guard lock(config_mu_);
+        if (match_lock_) {
+          SendMatchLocked(cfd);
+          return;
+        }
+      }
       bool ok = false;
       FrameMetadata meta;
       std::vector<uint8_t> gray_copy;
@@ -3144,7 +4375,6 @@ void VisionServer::HandleHttpClient(int cfd) {
       SendJson(cfd, ok ? 200 : 500,
                {{"saved", ok},
                 {"frames_written", recorder_ ? recorder_->frames_written() : 0}});
-      ::close(cfd);
       return;
     }
 
@@ -3153,7 +4383,6 @@ void VisionServer::HandleHttpClient(int cfd) {
       std::lock_guard lock(config_mu_);
       if (match_lock_) {
         SendMatchLocked(cfd);
-        ::close(cfd);
         return;
       }
     }
@@ -3161,153 +4390,135 @@ void VisionServer::HandleHttpClient(int cfd) {
     if (method == "POST" && cam_suffix == "/config") {
       try {
         const auto j = nlohmann::json::parse(body);
-        std::string old_name;
-        bool name_changed = false;
-        bool enabled_changed = false;
-        bool new_enabled = true;
-        bool mode_changed = false;
-        CameraMode new_mode;
-        bool controls_changed = false;
-        CameraControls new_controls;
-        bool detector_changed = false;
-        DetectorSettings new_detector;
-        bool extrinsics_changed = false;
-        CameraExtrinsics new_extrinsics;
-        bool model_changed = false;
-        gpu_apriltags::CameraModel new_model;
+        if (!j.is_object()) {
+          SendJson(cfd, 400, {{"error", "config patch must be a JSON object"}});
+          return;
+        }
+        if (j.contains("distortion_model")) {
+          SendJson(
+              cfd, 400,
+              {{"error",
+                "distortion_model cannot be changed directly via /config; use "
+                "/calibrate/start + /calibrate/solve, /api/config/import, or "
+                "/copy-from"}});
+          return;
+        }
 
+        CameraConfigEntry candidate;
+        bool cal_active = false;
+        std::string old_name;
         {
           std::lock_guard lk(cam->mu);
+          candidate = cam->config;
           old_name = cam->config.name;
-          if (j.contains("name") && j["name"].is_string()) {
-            const auto nm = j["name"].get<std::string>();
-            if (!nm.empty() && nm != cam->config.name) {
-              cam->config.name = nm;
-              name_changed = true;
-            }
+          cal_active = cam->calibration_session.IsActive();
+        }
+
+        bool name_changed = false;
+        bool enabled_changed = false;
+        bool mode_changed = false;
+        bool controls_changed = false;
+        bool detector_changed = false;
+        bool extrinsics_changed = false;
+        bool latency_changed = false;
+        std::string val_err;
+
+        if (j.contains("name")) {
+          if (!j["name"].is_string() || j["name"].get<std::string>().empty()) {
+            SendJson(cfd, 400, {{"error", "camera.name must be a non-empty string"}});
+            return;
           }
-          if (j.contains("enabled") && j["enabled"].is_boolean()) {
-            new_enabled = j["enabled"].get<bool>();
-            enabled_changed = (new_enabled != cam->config.enabled);
-            cam->config.enabled = new_enabled;
+          const auto nm = j["name"].get<std::string>();
+          if (nm != candidate.name) {
+            candidate.name = nm;
+            name_changed = true;
           }
-          if (j.contains("requested_mode") && j["requested_mode"].is_object()) {
-            new_mode = cam->config.requested_mode;
-            const auto& m = j["requested_mode"];
-            if (m.contains("width")) new_mode.width = m["width"].get<uint32_t>();
-            if (m.contains("height")) new_mode.height = m["height"].get<uint32_t>();
-            if (m.contains("fps")) new_mode.fps = m["fps"].get<double>();
-            if (m.contains("format") && m["format"].is_string()) {
-              PixelFormat pf = new_mode.format;
-              if (PixelFormatFromString(m["format"].get<std::string>(), &pf)) {
-                new_mode.format = pf;
-              }
-            }
-            cam->config.requested_mode = new_mode;
-            mode_changed = true;
+        }
+        if (j.contains("enabled")) {
+          if (!j["enabled"].is_boolean()) {
+            SendJson(cfd, 400, {{"error", "camera.enabled must be boolean"}});
+            return;
           }
-          if (j.contains("controls") && j["controls"].is_object()) {
-            new_controls = cam->config.controls;
-            const auto& c = j["controls"];
-            if (c.contains("exposure_ms")) {
-              new_controls.exposure_ms = c["exposure_ms"].get<double>();
-            }
-            if (c.contains("gain")) new_controls.gain = c["gain"].get<double>();
-            if (c.contains("auto_exposure")) {
-              new_controls.auto_exposure = c["auto_exposure"].get<bool>();
-            }
-            if (c.contains("auto_gain")) {
-              new_controls.auto_gain = c["auto_gain"].get<bool>();
-            }
-            cam->config.controls = new_controls;
-            controls_changed = true;
+          const bool en = j["enabled"].get<bool>();
+          enabled_changed = (en != candidate.enabled);
+          candidate.enabled = en;
+        }
+        if (j.contains("requested_mode")) {
+          if (cal_active) {
+            SendJson(cfd, 409,
+                     {{"error",
+                       "Cannot change requested_mode while calibration "
+                       "session is active"}});
+            return;
           }
-          if (j.contains("detector") && j["detector"].is_object()) {
-            cam->config.detector.ApplyJsonPatch(j["detector"]);
-            new_detector = cam->config.detector;
-            detector_changed = true;
-          } else if (j.contains("min_decision_margin") ||
-                     j.contains("quad_decimate") || j.contains("backend") ||
-                     j.contains("family")) {
-            cam->config.detector.ApplyJsonPatch(j);
-            new_detector = cam->config.detector;
-            detector_changed = true;
+          if (!CameraModeFromJson(j["requested_mode"], &candidate.requested_mode,
+                                  &val_err)) {
+            SendJson(cfd, 400, {{"error", val_err}});
+            return;
           }
-          if (j.contains("stream") && j["stream"].is_object()) {
-            const auto& s = j["stream"];
-            if (s.contains("enabled") && s["enabled"].is_boolean()) {
-              cam->config.stream.enabled = s["enabled"].get<bool>();
-              if (!cam->config.stream.enabled) {
-                cam->bitrate_tracker.Clear();
-              }
-            }
-            if (s.contains("max_fps")) {
-              cam->config.stream.max_fps =
-                  std::clamp(s["max_fps"].get<double>(), 1.0, 60.0);
-            }
-            if (s.contains("scale")) {
-              cam->config.stream.scale =
-                  std::clamp(s["scale"].get<double>(), 0.2, 1.0);
-            }
-            if (s.contains("quality")) {
-              cam->config.stream.quality =
-                  std::clamp(s["quality"].get<int>(), 10, 100);
-            }
+          mode_changed = true;
+        }
+        if (j.contains("controls")) {
+          if (!CameraControlsFromJson(j["controls"], &candidate.controls,
+                                      &val_err)) {
+            SendJson(cfd, 400, {{"error", val_err}});
+            return;
           }
-          if (j.contains("extrinsics") && j["extrinsics"].is_object()) {
-            new_extrinsics = cam->config.extrinsics;
-            const auto& e = j["extrinsics"];
-            if (e.contains("x_m")) new_extrinsics.x_m = e["x_m"].get<double>();
-            if (e.contains("y_m")) new_extrinsics.y_m = e["y_m"].get<double>();
-            if (e.contains("z_m")) new_extrinsics.z_m = e["z_m"].get<double>();
-            if (e.contains("roll_deg")) {
-              new_extrinsics.roll_rad = e["roll_deg"].get<double>() * kDegToRad;
-            } else if (e.contains("roll_rad")) {
-              new_extrinsics.roll_rad = e["roll_rad"].get<double>();
-            }
-            if (e.contains("pitch_deg")) {
-              new_extrinsics.pitch_rad =
-                  e["pitch_deg"].get<double>() * kDegToRad;
-            } else if (e.contains("pitch_rad")) {
-              new_extrinsics.pitch_rad = e["pitch_rad"].get<double>();
-            }
-            if (e.contains("yaw_deg")) {
-              new_extrinsics.yaw_rad = e["yaw_deg"].get<double>() * kDegToRad;
-            } else if (e.contains("yaw_rad")) {
-              new_extrinsics.yaw_rad = e["yaw_rad"].get<double>();
-            }
-            cam->config.extrinsics = new_extrinsics;
-            extrinsics_changed = true;
+          controls_changed = true;
+        }
+        if (j.contains("detector")) {
+          if (!j["detector"].is_object()) {
+            SendJson(cfd, 400, {{"error", "camera.detector must be a JSON object"}});
+            return;
           }
-          if (j.contains("distortion_model") &&
-              j["distortion_model"].is_string()) {
-            const auto dm = j["distortion_model"].get<std::string>();
-            const auto w = static_cast<int>(cam->config.requested_mode.width);
-            const auto h = static_cast<int>(cam->config.requested_mode.height);
-            if (dm == "pinhole") {
-              new_model = gpu_apriltags::CameraModel::make_pinhole(
-                  820.0, 820.0, w * 0.5, h * 0.5, w, h);
-            } else if (dm == "kannala_brandt") {
-              new_model = gpu_apriltags::CameraModel::make_kannala_brandt(
-                  520.0, 520.0, w * 0.5, h * 0.5, w, h, -0.04, 0.008, -0.001,
-                  0.0002);
-            } else {
-              new_model = DefaultCameraModelForSize(static_cast<uint32_t>(w),
-                                                    static_cast<uint32_t>(h));
-            }
-            const auto rkey = CameraConfigEntry::ResolutionKey(
-                static_cast<uint32_t>(w), static_cast<uint32_t>(h));
-            auto& rec = cam->config.calibrations[rkey];
-            rec.camera_model = new_model;
-            if (rec.quality_label == "Uncalibrated") rec.quality_label = "Good";
-            model_changed = true;
+          candidate.detector.ApplyJsonPatch(j["detector"]);
+          detector_changed = true;
+        } else if (j.contains("min_decision_margin") ||
+                   j.contains("quad_decimate") || j.contains("backend") ||
+                   j.contains("family")) {
+          candidate.detector.ApplyJsonPatch(j);
+          detector_changed = true;
+        }
+        if (j.contains("stream")) {
+          if (!StreamSettingsFromJson(j["stream"], &candidate.stream, &val_err)) {
+            SendJson(cfd, 400, {{"error", val_err}});
+            return;
+          }
+        }
+        if (j.contains("extrinsics")) {
+          if (!CameraExtrinsicsFromJson(j["extrinsics"], &candidate.extrinsics,
+                                        &val_err)) {
+            SendJson(cfd, 400, {{"error", val_err}});
+            return;
+          }
+          extrinsics_changed = true;
+        }
+        if (j.contains("latency_offset_ms")) {
+          if (!j["latency_offset_ms"].is_number() ||
+              !std::isfinite(j["latency_offset_ms"].get<double>())) {
+            SendJson(cfd, 400,
+                     {{"error", "camera.latency_offset_ms must be a finite number"}});
+            return;
+          }
+          candidate.latency_offset_ms = std::clamp(
+              j["latency_offset_ms"].get<double>(), -500.0, 500.0);
+          latency_changed = true;
+        }
+
+        // Atomic commit after full validation
+        {
+          std::lock_guard lk(cam->mu);
+          cam->config = candidate;
+          if (!candidate.stream.enabled) {
+            cam->bitrate_tracker.Clear();
           }
         }
 
-        if (j.contains("demo_objects_enabled")) {
+        if (j.contains("demo_objects_enabled") &&
+            j["demo_objects_enabled"].is_boolean()) {
           demo_objects_enabled_.store(j["demo_objects_enabled"].get<bool>());
         }
-        if (j.contains("auto_record")) {
+        if (j.contains("auto_record") && j["auto_record"].is_boolean()) {
           auto_record_.store(j["auto_record"].get<bool>());
         }
 
@@ -3315,52 +4526,43 @@ void VisionServer::HandleHttpClient(int cfd) {
           nt4_adapter_->UnpublishCamera(old_name);
         }
         if (detector_changed && cam->pipeline) {
-          cam->pipeline->UpdateDetectorSettings(new_detector);
+          cam->pipeline->UpdateDetectorSettings(candidate.detector);
         }
         if (extrinsics_changed) {
-          if (cam->pipeline) cam->pipeline->UpdateExtrinsics(new_extrinsics);
+          if (cam->pipeline) cam->pipeline->UpdateExtrinsics(candidate.extrinsics);
           std::lock_guard slk(cam->source_mu);
           if (cam->synthetic_source) {
-            cam->synthetic_source->UpdateExtrinsics(new_extrinsics);
+            cam->synthetic_source->UpdateExtrinsics(candidate.extrinsics);
           }
+        }
+        if (latency_changed && cam->pipeline) {
+          cam->pipeline->UpdateLatencyOffsetMs(candidate.latency_offset_ms);
         }
         if (mode_changed) {
           {
             // Safe SetMode without calling mailbox.Reserve while running!
             std::lock_guard slk(cam->source_mu);
-            if (cam->source) cam->source->SetMode(new_mode);
+            if (cam->source) cam->source->SetMode(candidate.requested_mode);
           }
           SyncCameraCalibrationState(cam.get());
         }
         if (controls_changed) {
           std::lock_guard slk(cam->source_mu);
-          if (cam->source) cam->source->SetControls(new_controls);
-        }
-        if (model_changed) {
-          if (cam->pipeline) cam->pipeline->UpdateCalibration(new_model, true);
-          std::lock_guard slk(cam->source_mu);
-          if (cam->synthetic_source) {
-            cam->synthetic_source->UpdateCameraModel(new_model);
-          }
+          if (cam->source) cam->source->SetControls(candidate.controls);
         }
         if (enabled_changed) {
           std::lock_guard slk(cam->source_mu);
           if (cam->source) {
-            if (new_enabled) {
+            if (candidate.enabled) {
               {
                 std::lock_guard lk(cam->mu);
-                cam->started_ns = steady_now_ns();
+                cam->started_ns = NowNs();
               }
               cam->source->Start();
             } else {
               cam->source->Stop();
               if (nt4_adapter_) {
-                std::string cname;
-                {
-                  std::lock_guard lk(cam->mu);
-                  cname = cam->config.name;
-                }
-                nt4_adapter_->UnpublishCamera(cname);
+                nt4_adapter_->UnpublishCamera(candidate.name);
               }
             }
           }
@@ -3371,7 +4573,6 @@ void VisionServer::HandleHttpClient(int cfd) {
       } catch (const std::exception& e) {
         SendJson(cfd, 400, {{"error", e.what()}});
       }
-      ::close(cfd);
       return;
     }
 
@@ -3382,7 +4583,6 @@ void VisionServer::HandleHttpClient(int cfd) {
         auto src = FindCamera(src_key);
         if (!src) {
           SendJson(cfd, 404, {{"error", "Source camera not found: " + src_key}});
-          ::close(cfd);
           return;
         }
         const bool copy_det = j.value("copy_detector", false);
@@ -3399,7 +4599,6 @@ void VisionServer::HandleHttpClient(int cfd) {
                 "requires explicit confirmation (confirm_calibration_warning: "
                 "true) because each lens/sensor unit has unique intrinsics."},
                {"requires_confirmation", true}});
-          ::close(cfd);
           return;
         }
 
@@ -3430,7 +4629,6 @@ void VisionServer::HandleHttpClient(int cfd) {
       } catch (const std::exception& e) {
         SendJson(cfd, 400, {{"error", e.what()}});
       }
-      ::close(cfd);
       return;
     }
 
@@ -3486,13 +4684,13 @@ void VisionServer::HandleHttpClient(int cfd) {
           std::lock_guard lk(cam->mu);
           cam->calibration_session.Start(opts);
           cam->demo_cal_step = 0;
+          cam->last_cal_capture_seq = 0;
         }
         BumpStateVersion();
         SendJson(cfd, 200, BuildAppSnapshotJson());
       } catch (const std::exception& e) {
         SendJson(cfd, 400, {{"error", e.what()}});
       }
-      ::close(cfd);
       return;
     }
 
@@ -3500,7 +4698,7 @@ void VisionServer::HandleHttpClient(int cfd) {
       try {
         const auto j = body.empty() ? nlohmann::json::object()
                                     : nlohmann::json::parse(body);
-        const int64_t now_ns = steady_now_ns();
+        const int64_t now_ns = NowNs();
         CalibrationSampleResult sres;
         bool is_synthetic = false;
         {
@@ -3511,7 +4709,6 @@ void VisionServer::HandleHttpClient(int cfd) {
           std::lock_guard lk(cam->mu);
           if (!cam->calibration_session.IsActive()) {
             SendJson(cfd, 400, {{"error", "Calibration session is not active"}});
-            ::close(cfd);
             return;
           }
           if (j.contains("points") && j["points"].is_array()) {
@@ -3534,14 +4731,47 @@ void VisionServer::HandleHttpClient(int cfd) {
                 now_ns);
             sres = cam->calibration_session.AddFrameSample(sample);
           } else {
-            // Live camera: uses session's configured AprilGrid or SingleTag board_spec!
+            // Live camera: require fresh frame (<= 1.5s), deduplicate sequence
+            // number, and verify resolution matches active session.
+            if (cam->frames_processed == 0 &&
+                cam->latest_result.sequence_number == 0) {
+              SendJson(cfd, 400, {{"error", "No camera frame processed yet"}});
+              return;
+            }
+            if (cam->last_frame_rx_ns <= 0 ||
+                (now_ns - cam->last_frame_rx_ns) > kCalibrationMaxFrameAgeNs) {
+              SendJson(cfd, 400,
+                       {{"error",
+                         "Camera frame is stale (> 1.5 s old); ensure camera "
+                         "is streaming"}});
+              return;
+            }
+            if (cam->latest_result.sequence_number > 0 &&
+                cam->latest_result.sequence_number == cam->last_cal_capture_seq) {
+              SendJson(cfd, 409,
+                       {{"error",
+                         "Frame already captured for calibration; wait for a "
+                         "new frame"}});
+              return;
+            }
+            const auto& opts = cam->calibration_session.options();
+            if (cam->latest_result.width != opts.width ||
+                cam->latest_result.height != opts.height) {
+              SendJson(cfd, 409,
+                       {{"error",
+                         "Camera frame resolution does not match calibration "
+                         "session resolution"}});
+              return;
+            }
             sres = cam->calibration_session.AddTagDetectionsSample(
                 cam->latest_result.tags, now_ns);
+            if (sres.accepted && cam->latest_result.sequence_number > 0) {
+              cam->last_cal_capture_seq = cam->latest_result.sequence_number;
+            }
           }
         }
         if (!sres.accepted && !sres.reason.empty() && !is_synthetic) {
           SendJson(cfd, 400, {{"error", sres.reason}});
-          ::close(cfd);
           return;
         }
         BumpStateVersion();
@@ -3549,7 +4779,6 @@ void VisionServer::HandleHttpClient(int cfd) {
       } catch (const std::exception& e) {
         SendJson(cfd, 400, {{"error", e.what()}});
       }
-      ::close(cfd);
       return;
     }
 
@@ -3564,13 +4793,11 @@ void VisionServer::HandleHttpClient(int cfd) {
                  {{"error", solve_res.error.empty()
                                 ? "Calibration solve failed"
                                 : solve_res.error}});
-        ::close(cfd);
         return;
       }
       SyncCameraCalibrationState(cam.get());
       BumpStateVersion();
       SendJson(cfd, 200, BuildAppSnapshotJson());
-      ::close(cfd);
       return;
     }
 
@@ -3578,10 +4805,10 @@ void VisionServer::HandleHttpClient(int cfd) {
       {
         std::lock_guard lk(cam->mu);
         cam->calibration_session.Cancel();
+        cam->last_cal_capture_seq = 0;
       }
       BumpStateVersion();
       SendJson(cfd, 200, BuildAppSnapshotJson());
-      ::close(cfd);
       return;
     }
   }
@@ -3598,7 +4825,6 @@ void VisionServer::HandleHttpClient(int cfd) {
       });
     }
     SendJson(cfd, 200, arr);
-    ::close(cfd);
     return;
   }
 
@@ -3607,7 +4833,6 @@ void VisionServer::HandleHttpClient(int cfd) {
       std::lock_guard lock(config_mu_);
       if (match_lock_) {
         SendMatchLocked(cfd);
-        ::close(cfd);
         return;
       }
     }
@@ -3623,56 +4848,95 @@ void VisionServer::HandleHttpClient(int cfd) {
                 {"frames_written", recorder_->frames_written()},
                 {"bytes_written", recorder_->bytes_written()}});
     }
-    ::close(cfd);
     return;
   }
 
   if (method == "GET" && path.rfind("/api/recordings/", 0) == 0) {
     const std::string fname =
         UrlDecode(path.substr(std::strlen("/api/recordings/")));
-    if (fname.find("..") == std::string::npos &&
-        fname.find('/') == std::string::npos) {
+    if (!fname.empty() && fname.find("..") == std::string::npos &&
+        fname.find('/') == std::string::npos &&
+        fname.find('\\') == std::string::npos &&
+        fname.find('\0') == std::string::npos) {
       const auto fpath = config_.record_dir / fname;
-      std::ifstream in(fpath, std::ios::binary);
-      if (in.is_open()) {
-        std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)),
-                                   std::istreambuf_iterator<char>());
-        SendHttpResponse(cfd, 200, MimeTypeForPath(fpath), bytes.data(),
-                         bytes.size());
-        ::close(cfd);
-        return;
+      if (IsPathInsideDir(fpath, config_.record_dir)) {
+        std::ifstream in(fpath, std::ios::binary);
+        if (in.is_open()) {
+          std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)),
+                                     std::istreambuf_iterator<char>());
+          SendHttpResponse(cfd, 200, MimeTypeForPath(fpath), bytes.data(),
+                           bytes.size());
+          return;
+        }
       }
     }
     SendJson(cfd, 404, {{"error", "recording not found"}});
-    ::close(cfd);
     return;
   }
 
-  // ---- Static Web UI from web_dir ----
+  // Never fall back to index.html for unmatched /api routes.
+  if (path.rfind("/api/", 0) == 0 || path == "/api") {
+    SendJson(cfd, 404, {{"error", "not found"}, {"path", path}});
+    return;
+  }
+
+  // ---- Static Web UI from web_dir (canonical component containment) ----
   if (method == "GET") {
-    std::string rel =
-        (path == "/" || path.empty()) ? "index.html" : path.substr(1);
-    if (rel.find("..") == std::string::npos) {
-      auto target = config_.web_dir / rel;
-      std::error_code ec;
-      if (!std::filesystem::is_regular_file(target, ec) &&
-          path.rfind("/api/", 0) != 0) {
-        target = config_.web_dir / "index.html";
+    const bool is_root = (path == "/" || path.empty());
+    // Reject protocol-relative / leading double-slash paths like //etc/passwd
+    if (!is_root && (path.size() < 2 || path[0] != '/' || path[1] == '/')) {
+      SendJson(cfd, 404, {{"error", "not found"}, {"path", path}});
+      return;
+    }
+
+    const std::string rel_str =
+        is_root ? std::string("index.html") : UrlDecode(path.substr(1));
+    if (rel_str.empty() || rel_str[0] == '/' ||
+        rel_str.find('\\') != std::string::npos ||
+        rel_str.find('\0') != std::string::npos) {
+      SendJson(cfd, 404, {{"error", "not found"}, {"path", path}});
+      return;
+    }
+
+    const std::filesystem::path rel_path(rel_str);
+    bool has_dotdot = rel_path.is_absolute();
+    for (const auto& comp : rel_path) {
+      if (comp == "..") {
+        has_dotdot = true;
+        break;
       }
-      if (std::filesystem::is_regular_file(target, ec)) {
+    }
+    if (has_dotdot) {
+      SendJson(cfd, 404, {{"error", "not found"}, {"path", path}});
+      return;
+    }
+
+    std::error_code ec;
+    const auto web_root = std::filesystem::weakly_canonical(config_.web_dir, ec);
+    if (!ec && !web_root.empty()) {
+      auto target = web_root / rel_path;
+      const bool target_exists = std::filesystem::exists(target, ec);
+      if (target_exists && !IsPathInsideDir(target, web_root)) {
+        // Symlink escape or outside web_dir
+        SendJson(cfd, 404, {{"error", "not found"}, {"path", path}});
+        return;
+      }
+      if (!std::filesystem::is_regular_file(target, ec)) {
+        target = web_root / "index.html";
+      }
+      if (IsPathInsideDir(target, web_root) &&
+          std::filesystem::is_regular_file(target, ec)) {
         std::ifstream in(target, std::ios::binary);
         std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)),
                                    std::istreambuf_iterator<char>());
         SendHttpResponse(cfd, 200, MimeTypeForPath(target), bytes.data(),
                          bytes.size());
-        ::close(cfd);
         return;
       }
     }
   }
 
   SendJson(cfd, 404, {{"error", "not found"}, {"path", path}});
-  ::close(cfd);
 }
 
 }  // namespace vision::server
