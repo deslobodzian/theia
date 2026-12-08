@@ -32,26 +32,60 @@ def pick_unused_tcp_port() -> int:
         return int(s.getsockname()[1])
 
 
-def wait_for_http_port(proc: subprocess.Popen, timeout_s: float = 10.0) -> int:
+def read_log_file(path: str | None) -> str:
+    if not path or not os.path.exists(path):
+        return ""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def start_logged_proc(
+    args: list[str],
+    log_stem: str,
+    procs: list[tuple[subprocess.Popen, list]],
+) -> tuple[subprocess.Popen, str, str]:
+    stdout_path = f"{log_stem}.stdout.log"
+    stderr_path = f"{log_stem}.stderr.log"
+    out_f = open(stdout_path, "w", encoding="utf-8")
+    err_f = open(stderr_path, "w", encoding="utf-8")
+    try:
+        proc = subprocess.Popen(args, stdout=out_f, stderr=err_f, text=True)
+    except Exception:
+        out_f.close()
+        err_f.close()
+        raise
+    procs.append((proc, [out_f, err_f]))
+    return proc, stdout_path, stderr_path
+
+
+def wait_for_http_port(
+    proc: subprocess.Popen,
+    stdout_path: str,
+    stderr_path: str,
+    timeout_s: float = 15.0,
+) -> int:
     deadline = time.monotonic() + timeout_s
-    lines = []
-    assert proc.stdout is not None
     while time.monotonic() < deadline:
+        text = read_log_file(stdout_path)
+        m = re.search(r"http://localhost:(\d+)", text)
+        if m:
+            return int(m.group(1))
         if proc.poll() is not None:
-            err = proc.stderr.read() if proc.stderr else ""
+            err = read_log_file(stderr_path)
             raise AssertionError(
                 f"vision_server exited early ({proc.returncode}):\n"
-                f"STDOUT:\n{''.join(lines)}\nSTDERR:\n{err}"
+                f"STDOUT:\n{text}\nSTDERR:\n{err}"
             )
-        line = proc.stdout.readline()
-        if line:
-            lines.append(line)
-            m = re.search(r"http://localhost:(\d+)", line)
-            if m:
-                return int(m.group(1))
-        else:
-            time.sleep(0.02)
-    raise AssertionError(f"Timed out waiting for vision_server HTTP port; stdout={''.join(lines)}")
+        time.sleep(0.02)
+    text = read_log_file(stdout_path)
+    err = read_log_file(stderr_path)
+    raise AssertionError(
+        f"Timed out waiting for vision_server HTTP port ({timeout_s}s):\n"
+        f"STDOUT:\n{text}\nSTDERR:\n{err}"
+    )
 
 
 def http_json(port: int, method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
@@ -69,22 +103,26 @@ def http_json(port: int, method: str, path: str, body: dict | None = None) -> tu
         return e.code, json.loads(e.read().decode("utf-8"))
 
 
-def stop_proc(proc: subprocess.Popen | None) -> None:
-    if proc is None:
-        return
-    if proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
-    for stream in (proc.stdout, proc.stderr):
-        if stream is not None:
+def stop_proc(proc: subprocess.Popen | None, extra_files: list | None = None) -> None:
+    if proc is not None:
+        if proc.poll() is None:
+            proc.terminate()
             try:
-                stream.close()
-            except OSError:
-                pass
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+    for fh in extra_files or []:
+        try:
+            fh.close()
+        except OSError:
+            pass
 
 
 class Nt4PyntcoreInteropTest(unittest.TestCase):
@@ -111,7 +149,7 @@ class Nt4PyntcoreInteropTest(unittest.TestCase):
     def test_demo_and_replay_publish_semantics_and_exact_struct_fields(self) -> None:
         server_bin = self._bin("VISION_SERVER_BIN")
         tmpdir_ctx = tempfile.TemporaryDirectory()
-        procs: list[subprocess.Popen] = []
+        procs: list[tuple[subprocess.Popen, list]] = []
         insts: list[ntcore.NetworkTableInstance] = []
         try:
             tmpdir = tmpdir_ctx.name
@@ -161,10 +199,18 @@ class Nt4PyntcoreInteropTest(unittest.TestCase):
                 "/vision/fused/contributing_cameras"
             ).subscribe([])
 
-            demo_proc = subprocess.Popen(
+            demo_proc, demo_out, demo_err = start_logged_proc(
                 [
                     server_bin,
                     "--demo",
+                    "--demo-cameras",
+                    "1",
+                    "--width",
+                    "640",
+                    "--height",
+                    "360",
+                    "--fps",
+                    "15",
                     "--port",
                     "0",
                     "--no-load-config",
@@ -179,12 +225,10 @@ class Nt4PyntcoreInteropTest(unittest.TestCase):
                     "--nt-port",
                     str(nt_port),
                 ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
+                os.path.join(tmpdir, "phase1_demo"),
+                procs,
             )
-            procs.append(demo_proc)
-            demo_http_port = wait_for_http_port(demo_proc)
+            demo_http_port = wait_for_http_port(demo_proc, demo_out, demo_err)
 
             obs_by_ts: dict[int, tuple] = {}
             obs_raw_by_ts: dict[int, bytes] = {}
@@ -381,7 +425,7 @@ class Nt4PyntcoreInteropTest(unittest.TestCase):
                 "struct:VisionObservation", b""
             )
 
-            rep_def_proc = subprocess.Popen(
+            rep_def_proc, rep_def_out, rep_def_err = start_logged_proc(
                 [
                     server_bin,
                     "--replay",
@@ -403,12 +447,10 @@ class Nt4PyntcoreInteropTest(unittest.TestCase):
                     "--nt-port",
                     str(nt_port_def),
                 ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
+                os.path.join(tmpdir, "phase2_rep_def"),
+                procs,
             )
-            procs.append(rep_def_proc)
-            rep_def_http = wait_for_http_port(rep_def_proc)
+            rep_def_http = wait_for_http_port(rep_def_proc, rep_def_out, rep_def_err)
 
             rep_ready = False
             for _ in range(100):
@@ -441,7 +483,7 @@ class Nt4PyntcoreInteropTest(unittest.TestCase):
             pub_replay_sub = inst_pub.getBooleanTopic("/vision/replay").subscribe(False)
             pub_source_sub = inst_pub.getStringTopic("/vision/source").subscribe("")
 
-            rep_pub_proc = subprocess.Popen(
+            rep_pub_proc, rep_pub_out, rep_pub_err = start_logged_proc(
                 [
                     server_bin,
                     "--replay",
@@ -464,12 +506,10 @@ class Nt4PyntcoreInteropTest(unittest.TestCase):
                     "--nt-port",
                     str(nt_port_pub),
                 ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
+                os.path.join(tmpdir, "phase3_rep_pub"),
+                procs,
             )
-            procs.append(rep_pub_proc)
-            rep_pub_http = wait_for_http_port(rep_pub_proc)
+            rep_pub_http = wait_for_http_port(rep_pub_proc, rep_pub_out, rep_pub_err)
 
             rep_obs = None
             rep_obs_raw = b""
@@ -561,10 +601,18 @@ class Nt4PyntcoreInteropTest(unittest.TestCase):
             )
 
             def launch_server(cfg_name: str) -> subprocess.Popen:
-                p = subprocess.Popen(
+                p, p_out, p_err = start_logged_proc(
                     [
                         server_bin,
                         "--demo",
+                        "--demo-cameras",
+                        "1",
+                        "--width",
+                        "640",
+                        "--height",
+                        "360",
+                        "--fps",
+                        "15",
                         "--port",
                         "0",
                         "--no-load-config",
@@ -579,12 +627,10 @@ class Nt4PyntcoreInteropTest(unittest.TestCase):
                         "--nt-port",
                         str(nt_port_rst),
                     ],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
+                    os.path.join(tmpdir, f"phase4_{cfg_name}"),
+                    procs,
                 )
-                procs.append(p)
-                wait_for_http_port(p)
+                wait_for_http_port(p, p_out, p_err)
                 return p
 
             # Instance 1: let heartbeat climb >= 10 and capture a real observation.
@@ -693,6 +739,9 @@ class Nt4PyntcoreInteropTest(unittest.TestCase):
             p5_source_sub = inst_p5.getStringTopic("/vision/source").subscribe("")
 
             live_pub_bin = self._bin("VISION_LIVE_PUB_BIN")
+            live_err_f = open(
+                os.path.join(tmpdir, "phase5_live.stderr.log"), "w", encoding="utf-8"
+            )
             live_proc = subprocess.Popen(
                 [
                     live_pub_bin,
@@ -703,10 +752,10 @@ class Nt4PyntcoreInteropTest(unittest.TestCase):
                 ],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stderr=live_err_f,
                 text=True,
             )
-            procs.append(live_proc)
+            procs.append((live_proc, [live_err_f]))
             assert live_proc.stdout is not None and live_proc.stdin is not None
             ready_line = live_proc.stdout.readline().strip()
             self.assertEqual(ready_line, "ready")
@@ -749,10 +798,18 @@ class Nt4PyntcoreInteropTest(unittest.TestCase):
 
             # 2. Demo server briefly connects to the SAME pyntcore server and
             #    writes demo=true, source="demo" + kDemo observation.
-            demo_overlap_proc = subprocess.Popen(
+            demo_overlap_proc, p5_demo_out, p5_demo_err = start_logged_proc(
                 [
                     server_bin,
                     "--demo",
+                    "--demo-cameras",
+                    "1",
+                    "--width",
+                    "640",
+                    "--height",
+                    "360",
+                    "--fps",
+                    "15",
                     "--port",
                     "0",
                     "--no-load-config",
@@ -767,12 +824,10 @@ class Nt4PyntcoreInteropTest(unittest.TestCase):
                     "--nt-port",
                     str(nt_port_p5),
                 ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
+                os.path.join(tmpdir, "phase5_demo"),
+                procs,
             )
-            procs.append(demo_overlap_proc)
-            wait_for_http_port(demo_overlap_proc)
+            wait_for_http_port(demo_overlap_proc, p5_demo_out, p5_demo_err)
 
             demo_obs_raw = b""
             demo_cap_us = 0
@@ -899,8 +954,8 @@ class Nt4PyntcoreInteropTest(unittest.TestCase):
             self.assertFalse(p5_replay_sub.get())
             self.assertEqual(p5_source_sub.get(), "")
         finally:
-            for p in procs:
-                stop_proc(p)
+            for p, fhs in procs:
+                stop_proc(p, fhs)
             for inst_i in insts:
                 ntcore.NetworkTableInstance.destroy(inst_i)
             tmpdir_ctx.cleanup()

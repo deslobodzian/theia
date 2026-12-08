@@ -33,6 +33,8 @@ void PrintUsage() {
       "  --nt-team <N>       FRC team number (resolves 10.TE.AM.2)\n"
       "  --nt-port <N>       NetworkTables 4 port (default 5810)\n"
       "  --no-nt             Disable NetworkTables 4 adapter\n"
+      "  --width <N>         Requested camera width in pixels (default 1280)\n"
+      "  --height <N>        Requested camera height in pixels (default 720)\n"
       "  --fps <N>           Requested camera FPS\n"
       "  --bundle-id <id>    Bundle identifier (default $VISION_BUNDLE_ID)\n"
       "  --binary-sha256 <h> Override binary SHA-256 hex (default: running executable)\n"
@@ -216,6 +218,23 @@ int main(int argc, char** argv) {
     } else if (arg == "--no-nt") {
       cfg.nt4_config.enabled = false;
       cfg.nt4_enabled_override = true;
+    } else if (arg == "--width") {
+      std::string v;
+      int w = 0;
+      if (!next("--width", v) || !ParseIntStrict(v, 160, 4096, w, "--width")) {
+        PrintUsage();
+        return 1;
+      }
+      cfg.width = static_cast<uint32_t>(w);
+    } else if (arg == "--height") {
+      std::string v;
+      int h = 0;
+      if (!next("--height", v) ||
+          !ParseIntStrict(v, 120, 3072, h, "--height")) {
+        PrintUsage();
+        return 1;
+      }
+      cfg.height = static_cast<uint32_t>(h);
     } else if (arg == "--fps") {
       std::string v;
       if (!next("--fps", v) ||
