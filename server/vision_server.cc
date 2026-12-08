@@ -4490,7 +4490,7 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
         cfg.gyro_rotation2d_topic =
             j["gyro_rotation2d_topic"].get<std::string>();
       }
-      cfg.demo_mode = config_.demo_mode;
+      cfg.demo_mode = config_.demo_mode && config_.replay_dir.empty();
       cfg.clock_fn = config_.clock_fn;
       {
         std::lock_guard lock(config_mu_);
