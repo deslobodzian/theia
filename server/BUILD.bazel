@@ -93,6 +93,7 @@ cc_test(
     size = "small",
     srcs = ["server_test.cc"],
     data = ["//core:data/2026-rebuilt-welded.json"],
+    shard_count = 4,
     deps = [
         ":fusion_engine",
         ":jpeg_encoder",

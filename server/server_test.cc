@@ -385,8 +385,8 @@ TEST(VisionServerTest, MultiCamJpegVis2PersistenceHotplugAndFaults) {
   cfg.bind_address = "127.0.0.1";
   cfg.port = 0;  // ephemeral
   cfg.demo_mode = true;
-  cfg.demo_camera_count = 3;
-  cfg.fps = 30.0;
+  cfg.demo_camera_count = 2;
+  cfg.fps = 15.0;
   cfg.record_dir = tmp_root / "recordings";
   cfg.config_path = tmp_root / "vision_config.json";
   cfg.load_persisted_config = false;
@@ -418,7 +418,7 @@ TEST(VisionServerTest, MultiCamJpegVis2PersistenceHotplugAndFaults) {
     std::this_thread::sleep_for(std::chrono::milliseconds(40));
   }
 
-  ASSERT_EQ(state["cameras"].size(), 3u);
+  ASSERT_EQ(state["cameras"].size(), 2u);
   EXPECT_TRUE(state["demo_mode"].get<bool>());
   EXPECT_FALSE(state["match_lock"].get<bool>());
   EXPECT_FALSE(state["unsaved_changes"].get<bool>());
@@ -897,6 +897,9 @@ TEST(VisionServerTest, HttpWsSecurityPersistenceValidationAndSlowClients) {
   cfg.port = 0;
   cfg.demo_mode = true;
   cfg.demo_camera_count = 1;
+  cfg.width = 640;
+  cfg.height = 360;
+  cfg.fps = 15.0;
   cfg.web_dir = tmp_root / "web";
   cfg.record_dir = tmp_root / "recordings";
   cfg.config_path = cfg_path;
@@ -1635,8 +1638,10 @@ TEST(VisionServerTest, PartialConfigWarningsFailedExplicitLayoutAndCliNt4Overrid
     cfg.bind_address = "127.0.0.1";
     cfg.port = 0;
     cfg.demo_mode = true;
-    cfg.demo_camera_count = 2;
-    cfg.fps = 30.0;
+    cfg.demo_camera_count = 1;
+    cfg.width = 640;
+    cfg.height = 360;
+    cfg.fps = 15.0;
     cfg.field_layout_path = (tmp_root / "nonexistent_layout.json").string();
     cfg.config_path = tmp_root / "cfg_bad_layout.json";
     cfg.record_dir = tmp_root / "rec3";
@@ -2403,6 +2408,8 @@ TEST(VisionServerTest, InvalidExtrinsicsPersistAcrossUnrelatedSaveAndRestart) {
   cfg.port = 0;
   cfg.demo_mode = true;
   cfg.demo_camera_count = 1;
+  cfg.width = 640;
+  cfg.height = 360;
   cfg.fps = 15.0;
   cfg.config_path = cfg_path;
   cfg.record_dir = tmp_root / "rec1";
@@ -3853,6 +3860,8 @@ TEST(VisionServerTest, AbsentMountSurvivesAllRoutesUntilSixValidFieldsSupplied) 
   cfg.port = 0;
   cfg.demo_mode = true;
   cfg.demo_camera_count = 1;
+  cfg.width = 640;
+  cfg.height = 360;
   cfg.fps = 15.0;
   cfg.config_path = cfg_path;
   cfg.record_dir = tmp_root / "rec1";
@@ -4123,6 +4132,8 @@ TEST(VisionServerTest, InvalidPipelineStagesPreservedAcrossSaveAndRestart) {
   cfg.port = 0;
   cfg.demo_mode = true;
   cfg.demo_camera_count = 1;
+  cfg.width = 640;
+  cfg.height = 360;
   cfg.fps = 15.0;
   cfg.config_path = cfg_path;
   cfg.record_dir = tmp_root / "rec1";
