@@ -113,22 +113,23 @@ When deploying `FRCVisionServer.app` for the first time (or after switching to a
 
 ## 5. WPILib 2027 (SystemCore) C++23 `SwerveDrivePoseEstimator` Consumer (NT4.1)
 
-`vision_server` publishes atomic WPILib binary `struct:VisionObservation` (134-byte packed wire struct) topics alongside retained `/.schema/struct:*` schemas (compatible with AdvantageScope and `.wpilog`), monotonic liveness heartbeats, retained source-mode markers (`/vision/demo`, `/vision/replay`, `/vision/source`), field layout identity/hash topics, and gates pose publication until NT4 RTT clock synchronization completes. Legacy split topics (`pose3d`, `pose2d`, `stddevs`, `has_target`, `tag_ids`) are retained for 1 season alongside `struct:VisionObservation`. `--replay` keeps NT4 publishing disabled by default unless `--replay-publish-nt` is explicitly passed.
+`vision_server` publishes atomic WPILib binary `struct:VisionObservation` (134-byte packed wire struct) topics alongside retained `/.schema/struct:*` schemas (compatible with AdvantageScope and `.wpilog`), monotonic liveness heartbeats, non-retained source-mode markers (`/vision/demo`, `/vision/replay`, `/vision/source`), field layout identity/hash topics, and gates pose publication until NT4 RTT clock synchronization completes. Legacy split topics (`pose3d`, `pose2d`, `stddevs`, `has_target`, `tag_ids`, `timestamp_us`) are retained for 1 season alongside `struct:VisionObservation`. `--replay` keeps NT4 publishing disabled by default unless `--replay-publish-nt` is explicitly passed.
 
 ### Published NT4 Topics (default prefix `/vision`)
 
 | Topic | NT4 Type | Notes |
 |---|---|---|
-| `/vision/healthy` | `boolean` | Overall vision server readiness (`true` when the field layout loaded cleanly and at least one enabled camera has valid extrinsics; `false` on a failed field layout or when zero enabled cameras have valid extrinsics) |
-| `/vision/layout_error` | `string` | Empty `""` when all enabled cameras and the layout are valid; diagnostic string describing a failed field layout load and/or any enabled camera with invalid extrinsics |
+| `/vision/healthy` | `boolean` | Overall vision server readiness (`true` when the field layout loaded cleanly and at least one enabled camera has valid extrinsics and pipeline stages; `false` on a failed field layout or when zero enabled cameras are healthy) |
+| `/vision/layout_error` | `string` | Empty `""` when all enabled cameras and the layout are valid; diagnostic string describing a failed field layout load and/or any enabled camera with invalid extrinsics or invalid pipeline stages |
 | `/vision/heartbeat` | `int` | Monotonic counter advancing only when at least one camera processes a new frame (stops if all cameras wedge); robot code gates vision updates off if it fails to change within **250 ms** |
-| `/vision/demo` | `boolean` | Retained `true` when `vision_server` is running in `--demo` synthetic mode (`false` in live/replay) |
-| `/vision/replay` | `boolean` | Retained `true` when `vision_server` is running in `--replay --replay-publish-nt` mode |
-| `/vision/source` | `string` | Retained observation source tag: `"live"`, `"demo"`, or `"replay"` |
+| `/vision/demo` | `boolean` | Non-retained `true` when `vision_server` is running in `--demo` synthetic mode (`false` in live/replay; cleared on disconnect and republished periodically so a departed demo server never blocks a live server) |
+| `/vision/replay` | `boolean` | Non-retained `true` when `vision_server` is running in `--replay --replay-publish-nt` mode (cleared on disconnect and republished periodically) |
+| `/vision/source` | `string` | Non-retained observation source tag: `"live"`, `"demo"`, or `"replay"` (cleared on disconnect and republished periodically) |
 | `/vision/field_layout_name` | `string` | Retained active field layout name |
 | `/vision/field_layout_version` | `string` | Retained active field layout version |
 | `/vision/field_layout_hash` | `string` | Retained 16-char lowercase hex SHA-256 prefix of the canonical field layout (`FieldLayout::layout_hash_short()`) |
-| `/vision/fused/observation` | `struct:VisionObservation` | Atomic 134-byte fused robot observation (`capture_time_us`, `pose_*`, `std_*`, `ambiguity`, `tag_count`, `tag_ids[8]`, `valid`, `source`) |
+| `/vision/fused/observation` | `struct:VisionObservation` | Atomic 134-byte fused robot observation (`capture_time_us`, `pose_*`, `std_*`, `ambiguity`, `tag_count`, `tag_ids[8]`, `valid`, `source`). This 134-byte layout (ending with `uint8 source`) is the **first published layout**; any future incompatible layout change will publish under a new versioned struct type name (e.g., `VisionObservationV2`) rather than mutating `VisionObservation` in place. |
+| `/vision/fused/timestamp_us` | `int` | Legacy (1 season): true synchronized microsecond capture timestamp for legacy split topics |
 | `/vision/fused/has_target` | `boolean` | Legacy (1 season): true when ≥ 1 calibrated fresh camera contributes |
 | `/vision/fused/pose3d` | `struct:Pose3d` | Legacy (1 season): fused robot pose (WPILib NWU Blue origin) |
 | `/vision/fused/pose2d` | `struct:Pose2d` | Legacy (1 season): planar fused robot pose |
@@ -138,16 +139,18 @@ When deploying `FRCVisionServer.app` for the first time (or after switching to a
 | `/vision/fused/disagreement_alert` | `boolean` | True when disagreement exceeds configured threshold |
 | `/vision/<cam_slug>/observation` | `struct:VisionObservation` | Atomic 134-byte per-camera observation |
 | `/vision/<cam_slug>/heartbeat` | `int` | Per-camera monotonic frame publish counter |
-| `/vision/<cam_slug>/healthy` | `boolean` | Per-camera health (`false` on driver fault/disconnect, failed field layout, or invalid camera extrinsics) |
+| `/vision/<cam_slug>/healthy` | `boolean` | Per-camera health (`false` on driver fault/disconnect, failed pipeline stages, failed field layout, or invalid camera extrinsics) |
 | `/vision/<cam_slug>/has_target` | `boolean` | Legacy (1 season): true when this camera has a usable pose (gated `false` on invalid layout, invalid extrinsics, or high ambiguity) |
 | `/vision/<cam_slug>/pose_trust` | `string` | `"multi_tag"`, `"single_tag_low_trust"`, `"high_ambiguity"`, `"uncalibrated"`, `"invalid_extrinsics"`, or `"invalid"` |
 | `/vision/<cam_slug>/pose3d` | `struct:Pose3d` | Legacy (1 season): per-camera robot pose estimate |
 | `/vision/<cam_slug>/stddevs` | `double[]` | Legacy (1 season): per-camera `[x_std_m, y_std_m, yaw_std_rad]` |
 | `/vision/<cam_slug>/tag_ids` | `int[]` | Legacy (1 season): visible valid AprilTag IDs |
 
-### Timestamp & Liveness Contract (`µs -> ns` & `250 ms` Heartbeat Rule)
+### Timestamp, Versioning & Liveness Contract (`µs -> ns` & `250 ms` Heartbeat Rule)
 
-- `struct:VisionObservation` carries `capture_time_us` synchronized to the NT4 server FPGA clock in **microseconds** (`int64`).
+- `struct:VisionObservation` carries the exact `capture_time_us` synchronized to the NT4 server FPGA clock in **microseconds** (`int64`) inside the struct payload. Its 134-byte layout (ending with `uint8 source`) is the **first published layout**; any future incompatible layout change will publish under a new versioned struct type name (e.g., `VisionObservationV2`) rather than mutating `VisionObservation` in place.
+- **Legacy topic timestamps (`pose3d`, `pose2d`, `stddevs`):** NT4 wire timestamps on fused topics are clamped monotonic (`max(capture_ts, prev_wire_ts)`) so `ntcore` delivers multi-camera weighted-average frames whose capture timestamp steps back slightly; therefore **legacy topic consumers (`pose3d`, `pose2d`, `stddevs`) MUST use `/vision/fused/timestamp_us` (never the NT4 entry value timestamp)**, while `struct:VisionObservation` consumers use the exact `capture_time_us` inside the struct payload.
+- **Frame tearing on legacy split topics:** reading multiple legacy topics (`pose3d`, `pose2d`, `stddevs`, `has_target`, `timestamp_us`) via separate `Get()` calls can **tear across frames**; use atomic `struct:VisionObservation` (`/vision/fused/observation`) to avoid tearing.
 - In WPILib 2027 (SystemCore) C++23, convert wire timestamps to nanosecond units via `obs.CaptureTimeNs()` (`capture_time_us * 1'000LL` as `wpi::units::nanosecond_t`) or `obs.CaptureTimeSec()` (`wpi::units::second_t`) before passing measurements into `wpi::math::SwerveDrivePoseEstimator`.
 - Reject observations when `/vision/heartbeat` has not changed within **250 ms** (any change to a positive counter counts as alive, so mid-match `vision_server` restarts that reset `/vision/heartbeat` back to `1` recover immediately), when `capture_time_us` is older than **500 ms** or > 50 ms in the future, when `/vision/healthy` is `false`, when `/vision/demo` or `/vision/replay` is `true`, when `/vision/source` is not `"live"` (or `obs.source != ObservationSource::kLive`), or when `/vision/fused/disagreement_alert` is `true`.
 

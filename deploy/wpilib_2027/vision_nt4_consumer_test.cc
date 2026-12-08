@@ -97,6 +97,14 @@ TEST(VisionNt4ConsumerTest, StructPackUnpackMatches134ByteWireLayoutAndUnits) {
   EXPECT_TRUE(unpacked.valid);
   EXPECT_EQ(unpacked.source, vision::wpilib2027::ObservationSource::kReplay);
   EXPECT_NEAR(unpacked.ToPose2d().Rotation().Radians(), 0.5, 1e-9);
+
+  // Non-unit quaternions must normalize cleanly (matching RotationFromQuaternion / WPILib).
+  VisionObservation non_unit = unpacked;
+  non_unit.pose_qw *= 2.5;
+  non_unit.pose_qx *= 2.5;
+  non_unit.pose_qy *= 2.5;
+  non_unit.pose_qz *= 2.5;
+  EXPECT_NEAR(non_unit.ToPose2d().Rotation().Radians(), 0.5, 1e-9);
 }
 
 TEST(VisionNt4ConsumerTest, HeartbeatDisagreementAgeAndKeepDuplicatesGating) {

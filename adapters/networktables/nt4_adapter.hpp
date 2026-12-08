@@ -36,8 +36,10 @@ struct NetworkTablesConfig {
   // Optional explicit struct:Rotation2d gyro topic (empty -> <prefix>/gyro_rotation2d).
   std::string gyro_rotation2d_topic;
   // Publishes <table_prefix>/demo, <table_prefix>/replay, and
-  // <table_prefix>/source ("live" | "demo" | "replay") retained topics on NT4,
-  // and tags every VisionObservation struct with ObservationSource.
+  // <table_prefix>/source ("live" | "demo" | "replay") as non-retained NT4
+  // topics (republished on fused updates and periodically so a departed
+  // demo/replay server never blocks a live server), and tags every
+  // VisionObservation struct with ObservationSource.
   bool demo_mode{false};
   bool replay_mode{false};
   // Field layout health & identity published as retained topics under
@@ -123,6 +125,10 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
   void SetInvalidExtrinsicsCameras(
       std::vector<std::string> camera_names_or_slugs,
       std::vector<std::string> valid_camera_names_or_slugs = {});
+  void SetCameraHealthSets(
+      std::vector<std::string> invalid_extrinsics_cameras,
+      std::vector<std::string> stage_faulted_cameras,
+      std::vector<std::string> healthy_cameras);
   // Sends NT4 unpublish for all topics belonging to a renamed/disabled camera.
   void UnpublishCamera(std::string_view camera_name_or_slug);
 
@@ -154,6 +160,8 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
   void QueueBinaryLocked(int32_t pubuid, int64_t ts_us, Nt4TypeId type_id,
                          Nt4Value value);
   void QueueBinaryBatchLocked(const std::vector<Nt4BinaryFrame>& frames);
+  void AppendSourceStatusFramesLocked(std::vector<Nt4BinaryFrame>& batch,
+                                      int64_t ts_us);
   void ComputeEffectiveHealthLocked(bool& healthy_out,
                                     std::string& error_out) const;
   void PublishHealthLocked(bool force_publish);
@@ -184,12 +192,17 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
   int64_t last_fused_ts_ns_{0};
   int64_t last_fused_wire_ts_us_{0};
   int64_t last_hb_wire_ts_us_{0};
+  int64_t last_source_wire_ts_us_{0};
+  int64_t last_source_pub_ns_{0};
+  bool has_published_source_since_sync_{false};
   bool last_fused_valid_{false};
   bool has_published_fused_since_connect_{false};
 
-  // Per-camera extrinsics health tracking for <prefix>/healthy and
-  // <prefix>/layout_error, plus layout metadata & monotonic heartbeats.
+  // Per-camera extrinsics and pipeline-stage health tracking for
+  // <prefix>/healthy and <prefix>/layout_error, plus layout metadata &
+  // monotonic heartbeats.
   std::set<std::string> invalid_extrinsics_cameras_;
+  std::set<std::string> stage_faulted_cameras_;
   std::set<std::string> valid_extrinsics_cameras_;
   bool last_overall_healthy_{true};
   std::string last_overall_error_;

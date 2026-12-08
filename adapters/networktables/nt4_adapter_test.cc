@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -333,6 +334,7 @@ TEST(Nt4AdapterTest, RealLoopbackSchemasRttGateRotation2dDedupAndUnpublish) {
   std::string received_req_line;
   std::map<std::string, std::string> received_schemas;
   std::set<std::string> retained_topics;
+  std::set<std::string> unpublished_topics;
   Pose3d received_pose3d{};
   int64_t received_pose3d_ts_us{0};
   int64_t received_tag_count{-1};
@@ -449,6 +451,14 @@ TEST(Nt4AdapterTest, RealLoopbackSchemasRttGateRotation2dDedupAndUnpublish) {
               }
             } else if (method == "unpublish") {
               unpublish_count.fetch_add(1);
+              if (m.contains("params") && m["params"].contains("pubuid")) {
+                const int32_t uid = m["params"]["pubuid"].get<int32_t>();
+                auto uit = pubuid_to_name.find(uid);
+                if (uit != pubuid_to_name.end()) {
+                  std::lock_guard lk(srv_mu);
+                  unpublished_topics.insert(uit->second);
+                }
+              }
             }
           }
         } else if (f.opcode == WsOpcode::kBinary) {
@@ -624,9 +634,11 @@ TEST(Nt4AdapterTest, RealLoopbackSchemasRttGateRotation2dDedupAndUnpublish) {
               kVisionObservationStructSchema);
     EXPECT_TRUE(retained_topics.count("/.schema/struct:Pose3d") == 1);
     EXPECT_TRUE(retained_topics.count("/.schema/struct:VisionObservation") == 1);
-    EXPECT_TRUE(retained_topics.count("/vision/demo") == 1);
-    EXPECT_TRUE(retained_topics.count("/vision/replay") == 1);
-    EXPECT_TRUE(retained_topics.count("/vision/source") == 1);
+    EXPECT_EQ(retained_topics.count("/vision/demo"), 0u);
+    EXPECT_EQ(retained_topics.count("/vision/replay"), 0u);
+    EXPECT_EQ(retained_topics.count("/vision/source"), 0u);
+    EXPECT_EQ(retained_topics.count("/vision/healthy"), 1u);
+    EXPECT_EQ(retained_topics.count("/vision/layout_error"), 1u);
     EXPECT_TRUE(retained_topics.count("/vision/field_layout_name") == 1);
     EXPECT_TRUE(retained_topics.count("/vision/field_layout_version") == 1);
     EXPECT_TRUE(retained_topics.count("/vision/field_layout_hash") == 1);
@@ -791,6 +803,29 @@ TEST(Nt4AdapterTest, RealLoopbackSchemasRttGateRotation2dDedupAndUnpublish) {
   adapter.Stop();
   EXPECT_FALSE(adapter.publishing_active());
   EXPECT_FALSE(adapter.clock_synced());
+
+  for (int i = 0; i < 40; ++i) {
+    {
+      std::lock_guard lk(srv_mu);
+      if (unpublished_topics.count("/vision/demo") == 1 &&
+          unpublished_topics.count("/vision/replay") == 1 &&
+          unpublished_topics.count("/vision/source") == 1) {
+        break;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  {
+    std::lock_guard lk(srv_mu);
+    EXPECT_EQ(unpublished_topics.count("/vision/demo"), 1u);
+    EXPECT_EQ(unpublished_topics.count("/vision/replay"), 1u);
+    EXPECT_EQ(unpublished_topics.count("/vision/source"), 1u);
+    EXPECT_EQ(unpublished_topics.count("/vision/healthy"), 0u);
+    EXPECT_EQ(unpublished_topics.count("/vision/layout_error"), 0u);
+    EXPECT_EQ(unpublished_topics.count("/vision/field_layout_name"), 0u);
+    EXPECT_EQ(unpublished_topics.count("/vision/field_layout_version"), 0u);
+    EXPECT_EQ(unpublished_topics.count("/vision/field_layout_hash"), 0u);
+  }
 }
 
 TEST(Nt4AdapterTest, ConnectOncePreservesCoalescedWebSocketFrames) {
@@ -1550,6 +1585,775 @@ TEST(Nt4AdapterTest,
   // Only the single tick with advance_heartbeat=true incremented /vision/heartbeat!
   ASSERT_EQ(hb_values.size(), 1u);
   EXPECT_EQ(hb_values[0], 1);
+}
+
+bool CreateLoopbackListener(int& listen_fd, uint16_t& port) {
+  listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (listen_fd < 0) return false;
+  int one = 1;
+  ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  if (::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    ::close(listen_fd);
+    listen_fd = -1;
+    return false;
+  }
+  socklen_t alen = sizeof(addr);
+  if (::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &alen) != 0) {
+    ::close(listen_fd);
+    listen_fd = -1;
+    return false;
+  }
+  port = ntohs(addr.sin_port);
+  if (::listen(listen_fd, 4) != 0) {
+    ::close(listen_fd);
+    listen_fd = -1;
+    return false;
+  }
+  MakeNonBlocking(listen_fd);
+  return true;
+}
+
+int AcceptAndUpgradeWs(int listen_fd, const std::atomic<bool>& stop) {
+  const int cfd = AcceptWithStop(listen_fd, stop);
+  if (cfd < 0) return -1;
+  std::string req;
+  if (!RecvHttpHeaders(cfd, stop, req)) {
+    ::close(cfd);
+    return -1;
+  }
+  const auto kpos = req.find("Sec-WebSocket-Key: ");
+  if (kpos == std::string::npos) {
+    ::close(cfd);
+    return -1;
+  }
+  const auto kend = req.find("\r\n", kpos);
+  const std::string key = req.substr(kpos + 19, kend - (kpos + 19));
+  const std::string resp =
+      "HTTP/1.1 101 Switching Protocols\r\n"
+      "Upgrade: websocket\r\n"
+      "Connection: Upgrade\r\n"
+      "Sec-WebSocket-Accept: " +
+      ComputeWebSocketAcceptKey(key) +
+      "\r\nSec-WebSocket-Protocol: v4.1.networktables.first.wpi.edu\r\n\r\n";
+  ::send(cfd, resp.data(), resp.size(), 0);
+  timeval tv{.tv_sec = 0, .tv_usec = 15000};
+  ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  return cfd;
+}
+
+TEST(Nt4AdapterTest,
+     BackwardSteppingFusedTimestampClampsWireTimestampPreservingCaptureTs) {
+  int listen_fd = -1;
+  uint16_t port = 0;
+  ASSERT_TRUE(CreateLoopbackListener(listen_fd, port));
+
+  constexpr int64_t kServerOffsetUs = 50'000LL;
+  std::atomic<int64_t> fake_now_ns{10'000'000'000LL};
+  std::atomic<bool> stop_server{false};
+  std::mutex srv_mu;
+  std::vector<std::pair<int64_t, VisionObservationWire>> obs_frames;
+  std::vector<std::pair<int64_t, int64_t>> ts_frames;
+  std::vector<int64_t> pose3d_wire_ts;
+
+  std::thread server_thread([&]() {
+    const int cfd = AcceptAndUpgradeWs(listen_fd, stop_server);
+    if (cfd < 0) return;
+
+    std::unordered_map<int32_t, std::string> pubuid_to_name;
+    std::vector<uint8_t> rx;
+    while (!stop_server.load()) {
+      uint8_t buf[4096];
+      const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+      if (n == 0) break;
+      if (n < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+        break;
+      }
+      rx.insert(rx.end(), buf, buf + n);
+      WsFrame f;
+      while (TryDecodeWsFrame(rx, f)) {
+        if (f.opcode == WsOpcode::kText) {
+          auto j = nlohmann::json::parse(f.payload.begin(), f.payload.end());
+          for (const auto& m : j) {
+            if (m.value("method", "") == "publish") {
+              const auto& p = m["params"];
+              pubuid_to_name[p["pubuid"].get<int32_t>()] =
+                  p["name"].get<std::string>();
+            }
+          }
+        } else if (f.opcode == WsOpcode::kBinary) {
+          std::vector<Nt4BinaryFrame> dfs;
+          if (!DecodeNt4DataFrames(f.payload.data(), f.payload.size(), dfs)) {
+            continue;
+          }
+          for (const auto& df : dfs) {
+            if (df.topic_id == -1 && std::holds_alternative<int64_t>(df.value)) {
+              const int64_t tx_us = std::get<int64_t>(df.value);
+              const int64_t srv_us =
+                  (fake_now_ns.load(std::memory_order_relaxed) / 1000LL) +
+                  kServerOffsetUs;
+              auto rmp = EncodeNt4DataFrame(Nt4BinaryFrame{
+                  -1, srv_us, static_cast<int32_t>(Nt4TypeId::kInt), tx_us});
+              auto rws =
+                  EncodeWsFrame(WsOpcode::kBinary, rmp.data(), rmp.size(), false);
+              ::send(cfd, rws.data(), rws.size(), 0);
+              continue;
+            }
+            auto it = pubuid_to_name.find(static_cast<int32_t>(df.topic_id));
+            if (it == pubuid_to_name.end()) continue;
+            std::lock_guard lk(srv_mu);
+            if (it->second == "/vision/fused/observation" &&
+                std::holds_alternative<std::vector<uint8_t>>(df.value)) {
+              const auto& raw = std::get<std::vector<uint8_t>>(df.value);
+              if (auto dec =
+                      DecodeWpilibVisionObservationStruct(raw.data(), raw.size())) {
+                obs_frames.emplace_back(df.timestamp_us, *dec);
+              }
+            } else if (it->second == "/vision/fused/timestamp_us" &&
+                       std::holds_alternative<int64_t>(df.value)) {
+              ts_frames.emplace_back(df.timestamp_us,
+                                     std::get<int64_t>(df.value));
+            } else if (it->second == "/vision/fused/pose3d") {
+              pose3d_wire_ts.push_back(df.timestamp_us);
+            }
+          }
+        }
+      }
+    }
+    ::close(cfd);
+  });
+
+  NetworkTablesConfig cfg;
+  cfg.server_host = "127.0.0.1";
+  cfg.server_port = port;
+  cfg.reconnect_interval_ms = 50;
+  cfg.clock_fn = [&]() { return fake_now_ns.load(std::memory_order_relaxed); };
+  NetworkTablesAdapter adapter(cfg);
+  MockServerGuard guard{stop_server, listen_fd, server_thread, &adapter};
+  adapter.Start();
+
+  for (int i = 0; i < 100 && !adapter.clock_synced(); ++i) {
+    fake_now_ns.fetch_add(20'000'000LL, std::memory_order_relaxed);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_TRUE(adapter.clock_synced());
+  EXPECT_EQ(adapter.server_time_offset_us(), kServerOffsetUs);
+
+  auto make_valid_fused = [](int64_t ts_ns, double x_m) {
+    FusedPoseUpdate up;
+    up.valid = true;
+    up.timestamp_ns = ts_ns;
+    up.pose_3d = Pose3d{x_m, 2.0, 0.0, 1.0, 0.0, 0.0, 0.0};
+    up.pose_2d = Pose2d{x_m, 2.0, 0.0};
+    up.x_std_m = 0.03;
+    up.y_std_m = 0.04;
+    up.yaw_std_rad = 0.02;
+    up.tag_count = 2;
+    return up;
+  };
+
+  // 1. Valid fused frame at t2.
+  const int64_t t2_ns = fake_now_ns.load(std::memory_order_relaxed) + 100'000'000LL;
+  const int64_t cap2_srv_us = (t2_ns / 1000LL) + kServerOffsetUs;
+  adapter.PublishFusedPose(make_valid_fused(t2_ns, 3.1));
+
+  // 2. Subsequent valid fused frame whose weighted-average capture timestamp steps
+  //    backward to t1 < t2: wire_ts_us MUST stay >= wire_ts(t2) while
+  //    VisionObservation.capture_time_us and /vision/fused/timestamp_us carry t1.
+  const int64_t t1_ns = t2_ns - 15'000'000LL;
+  const int64_t cap1_srv_us = (t1_ns / 1000LL) + kServerOffsetUs;
+  adapter.PublishFusedPose(make_valid_fused(t1_ns, 3.2));
+
+  // 3. Invalid tick after a valid tick (last_fused_wire_ts_us_ > 0, ts == 0).
+  FusedPoseUpdate inv_zero;
+  inv_zero.valid = false;
+  inv_zero.timestamp_ns = 0;
+  adapter.PublishFusedPose(inv_zero);
+
+  // 4. Valid frame at t3 > t2, then invalid tick with backward timestamp < t3.
+  const int64_t t3_ns = t2_ns + 20'000'000LL;
+  const int64_t cap3_srv_us = (t3_ns / 1000LL) + kServerOffsetUs;
+  adapter.PublishFusedPose(make_valid_fused(t3_ns, 3.3));
+  FusedPoseUpdate inv_back;
+  inv_back.valid = false;
+  inv_back.timestamp_ns = t3_ns - 5'000'000LL;
+  adapter.PublishFusedPose(inv_back);
+
+  for (int i = 0; i < 60; ++i) {
+    {
+      std::lock_guard lk(srv_mu);
+      if (obs_frames.size() >= 5u && ts_frames.size() >= 5u &&
+          pose3d_wire_ts.size() >= 3u) {
+        break;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+
+  std::lock_guard lk(srv_mu);
+  ASSERT_EQ(obs_frames.size(), 5u);
+  ASSERT_EQ(ts_frames.size(), 5u);
+  ASSERT_EQ(pose3d_wire_ts.size(), 3u);
+
+  EXPECT_EQ(obs_frames[0].first, cap2_srv_us);
+  EXPECT_EQ(obs_frames[0].second.capture_time_us, cap2_srv_us);
+  EXPECT_EQ(ts_frames[0].second, cap2_srv_us);
+
+  // Backward-stepping valid frame at t1 < t2:
+  EXPECT_GE(obs_frames[1].first, obs_frames[0].first);
+  EXPECT_GE(ts_frames[1].first, ts_frames[0].first);
+  EXPECT_GE(pose3d_wire_ts[1], pose3d_wire_ts[0]);
+  EXPECT_TRUE(obs_frames[1].second.valid);
+  EXPECT_EQ(obs_frames[1].second.capture_time_us, cap1_srv_us);
+  EXPECT_LT(obs_frames[1].second.capture_time_us, cap2_srv_us);
+  EXPECT_EQ(ts_frames[1].second, cap1_srv_us);
+
+  // Invalid tick after valid tick (timestamp_ns == 0):
+  EXPECT_GE(obs_frames[2].first, obs_frames[1].first);
+  EXPECT_FALSE(obs_frames[2].second.valid);
+  EXPECT_EQ(obs_frames[2].second.capture_time_us, 0);
+  EXPECT_GE(ts_frames[2].first, ts_frames[1].first);
+  EXPECT_EQ(ts_frames[2].second, obs_frames[2].first);
+
+  // Valid frame at t3 followed by invalid tick with backward timestamp:
+  EXPECT_EQ(obs_frames[3].first, cap3_srv_us);
+  EXPECT_GE(obs_frames[4].first, obs_frames[3].first);
+  EXPECT_FALSE(obs_frames[4].second.valid);
+  EXPECT_EQ(obs_frames[4].second.capture_time_us, 0);
+}
+
+TEST(Nt4AdapterTest, StageFaultedCameraPropagatesToGlobalHealthyAndLayoutError) {
+  int listen_fd = -1;
+  uint16_t port = 0;
+  ASSERT_TRUE(CreateLoopbackListener(listen_fd, port));
+
+  std::atomic<int64_t> fake_now_ns{20'000'000'000LL};
+  std::atomic<bool> stop_server{false};
+  std::mutex srv_mu;
+  bool latest_healthy{true};
+  std::string latest_layout_error;
+  int health_updates{0};
+  std::map<std::string, bool> cam_healthy;
+  std::map<std::string, VisionObservationWire> cam_obs;
+
+  std::thread server_thread([&]() {
+    const int cfd = AcceptAndUpgradeWs(listen_fd, stop_server);
+    if (cfd < 0) return;
+
+    std::unordered_map<int32_t, std::string> pubuid_to_name;
+    std::vector<uint8_t> rx;
+    while (!stop_server.load()) {
+      uint8_t buf[4096];
+      const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+      if (n == 0) break;
+      if (n < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+        break;
+      }
+      rx.insert(rx.end(), buf, buf + n);
+      WsFrame f;
+      while (TryDecodeWsFrame(rx, f)) {
+        if (f.opcode == WsOpcode::kText) {
+          auto j = nlohmann::json::parse(f.payload.begin(), f.payload.end());
+          for (const auto& m : j) {
+            if (m.value("method", "") == "publish") {
+              const auto& p = m["params"];
+              pubuid_to_name[p["pubuid"].get<int32_t>()] =
+                  p["name"].get<std::string>();
+            }
+          }
+        } else if (f.opcode == WsOpcode::kBinary) {
+          std::vector<Nt4BinaryFrame> dfs;
+          if (!DecodeNt4DataFrames(f.payload.data(), f.payload.size(), dfs)) {
+            continue;
+          }
+          for (const auto& df : dfs) {
+            if (df.topic_id == -1 && std::holds_alternative<int64_t>(df.value)) {
+              const int64_t tx_us = std::get<int64_t>(df.value);
+              const int64_t srv_us =
+                  fake_now_ns.load(std::memory_order_relaxed) / 1000LL;
+              auto rmp = EncodeNt4DataFrame(Nt4BinaryFrame{
+                  -1, srv_us, static_cast<int32_t>(Nt4TypeId::kInt), tx_us});
+              auto rws =
+                  EncodeWsFrame(WsOpcode::kBinary, rmp.data(), rmp.size(), false);
+              ::send(cfd, rws.data(), rws.size(), 0);
+              continue;
+            }
+            auto it = pubuid_to_name.find(static_cast<int32_t>(df.topic_id));
+            if (it == pubuid_to_name.end()) continue;
+            const std::string& tname = it->second;
+            std::lock_guard lk(srv_mu);
+            if (tname == "/vision/healthy" &&
+                std::holds_alternative<bool>(df.value)) {
+              latest_healthy = std::get<bool>(df.value);
+              ++health_updates;
+            } else if (tname == "/vision/layout_error" &&
+                       std::holds_alternative<std::string>(df.value)) {
+              latest_layout_error = std::get<std::string>(df.value);
+            } else if (tname == "/vision/front-left/healthy" &&
+                       std::holds_alternative<bool>(df.value)) {
+              cam_healthy["front-left"] = std::get<bool>(df.value);
+            } else if (tname == "/vision/front-left/observation" &&
+                       std::holds_alternative<std::vector<uint8_t>>(df.value)) {
+              const auto& raw = std::get<std::vector<uint8_t>>(df.value);
+              if (auto dec = DecodeWpilibVisionObservationStruct(raw.data(),
+                                                                 raw.size())) {
+                cam_obs["front-left"] = *dec;
+              }
+            }
+          }
+        }
+      }
+    }
+    ::close(cfd);
+  });
+
+  NetworkTablesConfig cfg;
+  cfg.server_host = "127.0.0.1";
+  cfg.server_port = port;
+  cfg.reconnect_interval_ms = 50;
+  cfg.clock_fn = [&]() { return fake_now_ns.load(std::memory_order_relaxed); };
+  NetworkTablesAdapter adapter(cfg);
+  MockServerGuard guard{stop_server, listen_fd, server_thread, &adapter};
+  adapter.Start();
+
+  for (int i = 0; i < 100 && !adapter.clock_synced(); ++i) {
+    fake_now_ns.fetch_add(20'000'000LL, std::memory_order_relaxed);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_TRUE(adapter.clock_synced());
+
+  auto wait_health = [&](bool expected_healthy,
+                         const std::string& expected_err) {
+    for (int i = 0; i < 60; ++i) {
+      {
+        std::lock_guard lk(srv_mu);
+        if (health_updates > 0 && latest_healthy == expected_healthy &&
+            latest_layout_error == expected_err) {
+          return true;
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    return false;
+  };
+
+  // 1. SetCameraHealthSets: single camera stage fault -> /vision/healthy = false
+  adapter.SetCameraHealthSets({}, {"front-left"}, {});
+  EXPECT_TRUE(wait_health(false, "Invalid camera pipeline stages for front-left"));
+
+  // 2. Healthy sibling present -> /vision/healthy = true while layout_error retains fault
+  adapter.SetCameraHealthSets({}, {"front-left"}, {"front-right"});
+  EXPECT_TRUE(wait_health(true, "Invalid camera pipeline stages for front-left"));
+
+  // 3. Both invalid extrinsics & stage fault + overlap deduplication
+  adapter.SetCameraHealthSets({"cam-a"}, {"cam-a", "front-left"},
+                              {"cam-a", "front-left"});
+  EXPECT_TRUE(wait_health(
+      false,
+      "Invalid camera extrinsics for cam-a; Invalid camera pipeline stages for front-left"));
+
+  // 4. Clear faults -> healthy = true, layout_error = ""
+  adapter.SetCameraHealthSets({}, {}, {"front-left", "front-right"});
+  EXPECT_TRUE(wait_health(true, ""));
+
+  // 5. PublishFrame(!result.success) must NOT insert into healthy set and must
+  //    mark single camera unhealthy globally & per-camera!
+  adapter.SetCameraHealthSets({}, {}, {});
+  FrameResult bad_stage;
+  bad_stage.camera_name = "front-left";
+  bad_stage.capture_time_ns = fake_now_ns.load(std::memory_order_relaxed);
+  bad_stage.success = false;
+  bad_stage.pose.valid = false;
+  bad_stage.error_message = "no enabled pipeline stages configured";
+  CameraTelemetry st_ok;
+  st_ok.healthy = true;
+  adapter.PublishFrame(bad_stage, st_ok);
+  EXPECT_TRUE(wait_health(false, "Invalid camera pipeline stages for front-left"));
+  {
+    std::lock_guard lk(srv_mu);
+    ASSERT_EQ(cam_healthy.count("front-left"), 1u);
+    EXPECT_FALSE(cam_healthy["front-left"]);
+    ASSERT_EQ(cam_obs.count("front-left"), 1u);
+    EXPECT_FALSE(cam_obs["front-left"].valid);
+  }
+
+  // 6. Healthy sibling frame keeps global /vision/healthy = true while fault remains
+  FrameResult sibling_ok;
+  sibling_ok.camera_name = "front-right";
+  sibling_ok.capture_time_ns = fake_now_ns.load(std::memory_order_relaxed);
+  sibling_ok.success = true;
+  sibling_ok.pose.valid = true;
+  sibling_ok.pose_trust = "multi_tag";
+  adapter.PublishFrame(sibling_ok, st_ok);
+  EXPECT_TRUE(wait_health(true, "Invalid camera pipeline stages for front-left"));
+
+  // 7. Repaired front-left frame clears fault
+  FrameResult fixed_fl = sibling_ok;
+  fixed_fl.camera_name = "front-left";
+  adapter.PublishFrame(fixed_fl, st_ok);
+  EXPECT_TRUE(wait_health(true, ""));
+
+  // 8. Stage fault cleared via UnpublishCamera
+  adapter.SetCameraHealthSets({}, {}, {});
+  adapter.PublishFrame(bad_stage, st_ok);
+  EXPECT_TRUE(wait_health(false, "Invalid camera pipeline stages for front-left"));
+  adapter.UnpublishCamera("front-left");
+  EXPECT_TRUE(wait_health(true, ""));
+}
+
+TEST(Nt4AdapterTest, DepartedDemoServerDoesNotLockOutRunningLiveServer) {
+  int listen_fd = -1;
+  uint16_t port = 0;
+  ASSERT_TRUE(CreateLoopbackListener(listen_fd, port));
+
+  std::atomic<int64_t> fake_now_ns{30'000'000'000LL};
+  std::atomic<bool> stop_server{false};
+
+  struct TopicState {
+    bool retained{false};
+    int64_t last_ts_us{0};
+    Nt4Value value;
+    std::set<int> publishers;
+  };
+  struct ClientState {
+    int fd{-1};
+    bool upgraded{false};
+    std::string http_req;
+    std::vector<uint8_t> rx;
+    std::unordered_map<int32_t, std::string> pubuid_to_name;
+  };
+
+  std::mutex srv_mu;
+  std::map<std::string, TopicState> topics;
+  std::set<int> upgraded_clients;
+
+  std::thread server_thread([&]() {
+    std::vector<ClientState> clients;
+    auto drop_client = [&](size_t idx) {
+      const int cfd = clients[idx].fd;
+      {
+        std::lock_guard lk(srv_mu);
+        upgraded_clients.erase(cfd);
+        for (const auto& [uid, tname] : clients[idx].pubuid_to_name) {
+          (void)uid;
+          auto tit = topics.find(tname);
+          if (tit != topics.end()) {
+            tit->second.publishers.erase(cfd);
+            if (!tit->second.retained && tit->second.publishers.empty()) {
+              topics.erase(tit);
+            }
+          }
+        }
+      }
+      ::close(cfd);
+      clients.erase(clients.begin() + static_cast<std::ptrdiff_t>(idx));
+    };
+
+    while (!stop_server.load(std::memory_order_acquire)) {
+      std::vector<pollfd> pfds;
+      pfds.push_back({.fd = listen_fd, .events = POLLIN, .revents = 0});
+      for (const auto& c : clients) {
+        pfds.push_back({.fd = c.fd, .events = POLLIN, .revents = 0});
+      }
+      const int pr = ::poll(pfds.data(), pfds.size(), 15);
+      if (pr <= 0) continue;
+
+      const size_t polled_clients = clients.size();
+      if (pfds[0].revents & POLLIN) {
+        for (;;) {
+          const int cfd = ::accept(listen_fd, nullptr, nullptr);
+          if (cfd < 0) break;
+          MakeNonBlocking(cfd);
+          clients.push_back(ClientState{cfd});
+        }
+      }
+
+      for (size_t i = polled_clients; i-- > 0;) {
+        if (!(pfds[i + 1].revents & (POLLIN | POLLERR | POLLHUP))) continue;
+        uint8_t buf[4096];
+        const ssize_t n = ::recv(clients[i].fd, buf, sizeof(buf), 0);
+        if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN &&
+                       errno != EWOULDBLOCK)) {
+          drop_client(i);
+          continue;
+        }
+        if (n < 0) continue;
+
+        if (!clients[i].upgraded) {
+          clients[i].http_req.append(reinterpret_cast<const char*>(buf),
+                                     static_cast<size_t>(n));
+          const auto hdr_end = clients[i].http_req.find("\r\n\r\n");
+          if (hdr_end == std::string::npos) continue;
+          const auto kpos = clients[i].http_req.find("Sec-WebSocket-Key: ");
+          if (kpos == std::string::npos) {
+            drop_client(i);
+            continue;
+          }
+          const auto kend = clients[i].http_req.find("\r\n", kpos);
+          const std::string key =
+              clients[i].http_req.substr(kpos + 19, kend - (kpos + 19));
+          const std::string resp =
+              "HTTP/1.1 101 Switching Protocols\r\n"
+              "Upgrade: websocket\r\n"
+              "Connection: Upgrade\r\n"
+              "Sec-WebSocket-Accept: " +
+              ComputeWebSocketAcceptKey(key) +
+              "\r\nSec-WebSocket-Protocol: v4.1.networktables.first.wpi.edu\r\n\r\n";
+          ::send(clients[i].fd, resp.data(), resp.size(), 0);
+          clients[i].upgraded = true;
+          const size_t trailing = hdr_end + 4;
+          if (trailing < clients[i].http_req.size()) {
+            clients[i].rx.assign(clients[i].http_req.begin() + trailing,
+                                 clients[i].http_req.end());
+          }
+          clients[i].http_req.clear();
+          {
+            std::lock_guard lk(srv_mu);
+            upgraded_clients.insert(clients[i].fd);
+          }
+        } else {
+          clients[i].rx.insert(clients[i].rx.end(), buf, buf + n);
+        }
+
+        WsFrame f;
+        while (TryDecodeWsFrame(clients[i].rx, f)) {
+          if (f.opcode == WsOpcode::kText) {
+            auto j = nlohmann::json::parse(f.payload.begin(), f.payload.end());
+            std::lock_guard lk(srv_mu);
+            for (const auto& m : j) {
+              const auto method = m.value("method", "");
+              if (method == "publish") {
+                const auto& p = m["params"];
+                const int32_t uid = p["pubuid"].get<int32_t>();
+                const std::string name = p["name"].get<std::string>();
+                const bool ret = p.contains("properties") &&
+                                 p["properties"].value("retained", false);
+                clients[i].pubuid_to_name[uid] = name;
+                auto& ts = topics[name];
+                ts.retained = ts.retained || ret;
+                ts.publishers.insert(clients[i].fd);
+              } else if (method == "unpublish") {
+                const int32_t uid = m["params"].value("pubuid", -1);
+                auto uit = clients[i].pubuid_to_name.find(uid);
+                if (uit != clients[i].pubuid_to_name.end()) {
+                  auto tit = topics.find(uit->second);
+                  if (tit != topics.end()) {
+                    tit->second.publishers.erase(clients[i].fd);
+                    if (!tit->second.retained &&
+                        tit->second.publishers.empty()) {
+                      topics.erase(tit);
+                    }
+                  }
+                  clients[i].pubuid_to_name.erase(uit);
+                }
+              }
+            }
+          } else if (f.opcode == WsOpcode::kBinary) {
+            std::vector<Nt4BinaryFrame> dfs;
+            if (!DecodeNt4DataFrames(f.payload.data(), f.payload.size(), dfs)) {
+              continue;
+            }
+            for (const auto& df : dfs) {
+              if (df.topic_id == -1 &&
+                  std::holds_alternative<int64_t>(df.value)) {
+                const int64_t tx_us = std::get<int64_t>(df.value);
+                const int64_t srv_us =
+                    fake_now_ns.load(std::memory_order_relaxed) / 1000LL;
+                auto rmp = EncodeNt4DataFrame(Nt4BinaryFrame{
+                    -1, srv_us, static_cast<int32_t>(Nt4TypeId::kInt), tx_us});
+                auto rws = EncodeWsFrame(WsOpcode::kBinary, rmp.data(),
+                                         rmp.size(), false);
+                ::send(clients[i].fd, rws.data(), rws.size(), 0);
+                continue;
+              }
+              std::lock_guard lk(srv_mu);
+              auto uit = clients[i].pubuid_to_name.find(
+                  static_cast<int32_t>(df.topic_id));
+              if (uit == clients[i].pubuid_to_name.end()) continue;
+              auto& ts = topics[uit->second];
+              const int64_t now_us =
+                  fake_now_ns.load(std::memory_order_relaxed) / 1000LL;
+              const int64_t eff_ts =
+                  (df.timestamp_us > 0) ? df.timestamp_us : now_us;
+              // Simulate real ntcore dropping out-of-order updates.
+              if (df.timestamp_us > 0 && ts.last_ts_us > 0 &&
+                  df.timestamp_us < ts.last_ts_us) {
+                continue;
+              }
+              ts.last_ts_us = eff_ts;
+              ts.value = df.value;
+            }
+          }
+        }
+      }
+    }
+    for (auto& c : clients) ::close(c.fd);
+  });
+
+  NetworkTablesConfig live_cfg;
+  live_cfg.server_host = "127.0.0.1";
+  live_cfg.server_port = port;
+  live_cfg.reconnect_interval_ms = 50;
+  live_cfg.demo_mode = false;
+  live_cfg.replay_mode = false;
+  live_cfg.clock_fn = [&]() {
+    return fake_now_ns.load(std::memory_order_relaxed);
+  };
+  NetworkTablesAdapter live_adapter(live_cfg);
+  MockServerGuard guard{stop_server, listen_fd, server_thread, &live_adapter};
+  live_adapter.Start();
+
+  for (int i = 0; i < 100 && !live_adapter.clock_synced(); ++i) {
+    fake_now_ns.fetch_add(20'000'000LL, std::memory_order_relaxed);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_TRUE(live_adapter.clock_synced());
+
+  auto make_fused = [](int64_t ts_ns, double x_m) {
+    FusedPoseUpdate up;
+    up.valid = true;
+    up.timestamp_ns = ts_ns;
+    up.pose_3d = Pose3d{x_m, 1.5, 0.0, 1.0, 0.0, 0.0, 0.0};
+    up.pose_2d = Pose2d{x_m, 1.5, 0.0};
+    up.x_std_m = 0.03;
+    up.y_std_m = 0.04;
+    up.yaw_std_rad = 0.02;
+    up.tag_count = 2;
+    return up;
+  };
+
+  // 1. Live adapter publishes first fused pose.
+  live_adapter.PublishFusedPose(
+      make_fused(fake_now_ns.load(std::memory_order_relaxed), 2.0));
+  for (int i = 0; i < 60; ++i) {
+    {
+      std::lock_guard lk(srv_mu);
+      if (topics.count("/vision/demo") && topics.count("/vision/replay") &&
+          topics.count("/vision/source") &&
+          std::holds_alternative<std::string>(topics["/vision/source"].value) &&
+          std::get<std::string>(topics["/vision/source"].value) == "live" &&
+          topics["/vision/source"].last_ts_us > 0) {
+        break;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  {
+    std::lock_guard lk(srv_mu);
+    ASSERT_TRUE(topics.count("/vision/demo") == 1);
+    ASSERT_TRUE(topics.count("/vision/replay") == 1);
+    ASSERT_TRUE(topics.count("/vision/source") == 1);
+    EXPECT_FALSE(topics["/vision/demo"].retained);
+    EXPECT_FALSE(topics["/vision/replay"].retained);
+    EXPECT_FALSE(topics["/vision/source"].retained);
+    EXPECT_FALSE(std::get<bool>(topics["/vision/demo"].value));
+    EXPECT_FALSE(std::get<bool>(topics["/vision/replay"].value));
+    EXPECT_EQ(std::get<std::string>(topics["/vision/source"].value), "live");
+  }
+
+  // 2. Demo server briefly connects, publishes demo=true & source="demo", then exits.
+  NetworkTablesConfig demo_cfg = live_cfg;
+  demo_cfg.client_name = "vision-demo";
+  demo_cfg.demo_mode = true;
+  NetworkTablesAdapter demo_adapter(demo_cfg);
+  demo_adapter.Start();
+  for (int i = 0; i < 100 && !demo_adapter.clock_synced(); ++i) {
+    fake_now_ns.fetch_add(20'000'000LL, std::memory_order_relaxed);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_TRUE(demo_adapter.clock_synced());
+
+  fake_now_ns.fetch_add(20'000'000LL, std::memory_order_relaxed);
+  demo_adapter.PublishFusedPose(
+      make_fused(fake_now_ns.load(std::memory_order_relaxed), 4.0));
+  int64_t demo_ts_us = 0;
+  for (int i = 0; i < 60; ++i) {
+    {
+      std::lock_guard lk(srv_mu);
+      const auto dit = topics.find("/vision/demo");
+      const auto sit = topics.find("/vision/source");
+      if (dit != topics.end() && sit != topics.end() &&
+          std::holds_alternative<bool>(dit->second.value) &&
+          std::get<bool>(dit->second.value) &&
+          std::holds_alternative<std::string>(sit->second.value) &&
+          std::get<std::string>(sit->second.value) == "demo") {
+        demo_ts_us = sit->second.last_ts_us;
+        break;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  ASSERT_GT(demo_ts_us, 0);
+
+  demo_adapter.Stop();
+  for (int i = 0; i < 60; ++i) {
+    {
+      std::lock_guard lk(srv_mu);
+      if (upgraded_clients.size() == 1u) break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+
+  // 3. Running live server's next fused publish re-asserts demo=false,
+  //    replay=false, source="live" with monotonic server timestamp!
+  fake_now_ns.fetch_add(20'000'000LL, std::memory_order_relaxed);
+  live_adapter.PublishFusedPose(
+      make_fused(fake_now_ns.load(std::memory_order_relaxed), 2.5));
+  for (int i = 0; i < 60; ++i) {
+    {
+      std::lock_guard lk(srv_mu);
+      const auto dit = topics.find("/vision/demo");
+      const auto sit = topics.find("/vision/source");
+      if (dit != topics.end() && sit != topics.end() &&
+          std::holds_alternative<bool>(dit->second.value) &&
+          !std::get<bool>(dit->second.value) &&
+          std::holds_alternative<std::string>(sit->second.value) &&
+          std::get<std::string>(sit->second.value) == "live" &&
+          sit->second.last_ts_us >= demo_ts_us) {
+        break;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  {
+    std::lock_guard lk(srv_mu);
+    EXPECT_FALSE(std::get<bool>(topics["/vision/demo"].value));
+    EXPECT_FALSE(std::get<bool>(topics["/vision/replay"].value));
+    EXPECT_EQ(std::get<std::string>(topics["/vision/source"].value), "live");
+    EXPECT_GE(topics["/vision/demo"].last_ts_us, demo_ts_us);
+    EXPECT_GE(topics["/vision/source"].last_ts_us, demo_ts_us);
+    ASSERT_TRUE(topics.count("/vision/fused/observation") == 1);
+    const auto& raw =
+        std::get<std::vector<uint8_t>>(topics["/vision/fused/observation"].value);
+    auto obs = DecodeWpilibVisionObservationStruct(raw.data(), raw.size());
+    ASSERT_TRUE(obs.has_value());
+    EXPECT_EQ(obs->source, ObservationSource::kLive);
+    EXPECT_DOUBLE_EQ(obs->pose_x_m, 2.5);
+  }
+
+  // 4. When live server stops, non-retained /demo, /replay, /source are deleted
+  //    while retained /healthy stays on the server.
+  live_adapter.Stop();
+  for (int i = 0; i < 60; ++i) {
+    {
+      std::lock_guard lk(srv_mu);
+      if (upgraded_clients.empty() && !topics.count("/vision/demo") &&
+          !topics.count("/vision/replay") && !topics.count("/vision/source")) {
+        break;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  std::lock_guard lk(srv_mu);
+  EXPECT_EQ(topics.count("/vision/demo"), 0u);
+  EXPECT_EQ(topics.count("/vision/replay"), 0u);
+  EXPECT_EQ(topics.count("/vision/source"), 0u);
+  EXPECT_EQ(topics.count("/vision/healthy"), 1u);
 }
 
 }  // namespace

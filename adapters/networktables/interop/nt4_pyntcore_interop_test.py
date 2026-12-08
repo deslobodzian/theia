@@ -675,6 +675,229 @@ class Nt4PyntcoreInteropTest(unittest.TestCase):
             self.assertEqual(rst_eval[2]["latest_heartbeat"], hb2)
             self.assertEqual(rst_eval[2]["accepted"], 1)
             self.assertEqual(rst_eval[2]["total_accepted"], 2)
+
+            # ---- Phase 5 (#500.1): Departed demo server MUST NOT permanently
+            #      lock out a running live adapter against real pyntcore! ----
+            nt_port_p5 = pick_unused_tcp_port()
+            inst_p5 = ntcore.NetworkTableInstance.create()
+            insts.append(inst_p5)
+            inst_p5.startServer(os.path.join(tmpdir, "nt4_p5.json"), "127.0.0.1", 0, nt_port_p5)
+
+            p5_obs_sub = inst_p5.getRawTopic("/vision/fused/observation").subscribe(
+                "struct:VisionObservation", b"", ntcore.PubSubOptions(pollStorage=32)
+            )
+            p5_hb_sub = inst_p5.getIntegerTopic("/vision/heartbeat").subscribe(0)
+            p5_healthy_sub = inst_p5.getBooleanTopic("/vision/healthy").subscribe(False)
+            p5_demo_sub = inst_p5.getBooleanTopic("/vision/demo").subscribe(False)
+            p5_replay_sub = inst_p5.getBooleanTopic("/vision/replay").subscribe(False)
+            p5_source_sub = inst_p5.getStringTopic("/vision/source").subscribe("")
+
+            live_pub_bin = self._bin("VISION_LIVE_PUB_BIN")
+            live_proc = subprocess.Popen(
+                [
+                    live_pub_bin,
+                    "--nt-host",
+                    "127.0.0.1",
+                    "--nt-port",
+                    str(nt_port_p5),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            procs.append(live_proc)
+            assert live_proc.stdout is not None and live_proc.stdin is not None
+            ready_line = live_proc.stdout.readline().strip()
+            self.assertEqual(ready_line, "ready")
+
+            def pub_live_once() -> int:
+                live_proc.stdin.write("pub\n")
+                live_proc.stdin.flush()
+                ack = live_proc.stdout.readline().strip()
+                self.assertTrue(ack.startswith("published "), f"Unexpected ack: {ack!r}")
+                return int(ack.split()[1])
+
+            # 1. Live adapter publishes first live observation.
+            live1_cap_hint = pub_live_once()
+            live1_obs_raw = b""
+            live1_cap_us = 0
+            live1_hb = 0
+            deadline_p5_1 = time.monotonic() + 10.0
+            while time.monotonic() < deadline_p5_1:
+                for item in p5_obs_sub.readQueue():
+                    if len(item.value) == 134:
+                        u = struct.unpack(VISION_OBSERVATION_STRUCT_FMT, item.value)
+                        if u[21] == 1 and u[22] == 0:
+                            live1_obs_raw = bytes(item.value)
+                            live1_cap_us = u[0]
+                hb_now = int(p5_hb_sub.get())
+                if (
+                    len(live1_obs_raw) == 134
+                    and hb_now >= 1
+                    and p5_healthy_sub.get()
+                    and not p5_demo_sub.get()
+                    and not p5_replay_sub.get()
+                    and p5_source_sub.get() == "live"
+                ):
+                    live1_hb = hb_now
+                    break
+                time.sleep(0.02)
+            self.assertEqual(len(live1_obs_raw), 134)
+            self.assertGreater(live1_cap_us, 0)
+            self.assertGreater(live1_cap_hint, 0)
+
+            # 2. Demo server briefly connects to the SAME pyntcore server and
+            #    writes demo=true, source="demo" + kDemo observation.
+            demo_overlap_proc = subprocess.Popen(
+                [
+                    server_bin,
+                    "--demo",
+                    "--port",
+                    "0",
+                    "--no-load-config",
+                    "--layout",
+                    "demo-arena",
+                    "--config",
+                    os.path.join(tmpdir, "p5_demo_config.json"),
+                    "--record-dir",
+                    os.path.join(tmpdir, "rec_p5_demo"),
+                    "--nt-host",
+                    "127.0.0.1",
+                    "--nt-port",
+                    str(nt_port_p5),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            procs.append(demo_overlap_proc)
+            wait_for_http_port(demo_overlap_proc)
+
+            demo_obs_raw = b""
+            demo_cap_us = 0
+            demo_hb = 0
+            saw_demo_flags = False
+            deadline_p5_2 = time.monotonic() + 15.0
+            while time.monotonic() < deadline_p5_2:
+                for item in p5_obs_sub.readQueue():
+                    if len(item.value) == 134:
+                        u = struct.unpack(VISION_OBSERVATION_STRUCT_FMT, item.value)
+                        if u[21] == 1 and u[22] == 1:
+                            demo_obs_raw = bytes(item.value)
+                            demo_cap_us = u[0]
+                if p5_demo_sub.get() and p5_source_sub.get() == "demo":
+                    saw_demo_flags = True
+                if saw_demo_flags and len(demo_obs_raw) == 134 and int(p5_hb_sub.get()) > 0:
+                    demo_hb = int(p5_hb_sub.get())
+                    break
+                time.sleep(0.02)
+            self.assertTrue(saw_demo_flags)
+            self.assertEqual(len(demo_obs_raw), 134)
+
+            # 3. Demo server exits; live adapter publishes next frame -> must
+            #    re-assert demo=false, replay=false, source="live" with zero lockout!
+            stop_proc(demo_overlap_proc)
+            _ = p5_obs_sub.readQueue()
+
+            pub_live_once()
+
+            live2_obs_raw = b""
+            live2_cap_us = 0
+            live2_hb = 0
+            bumped_hb = False
+            deadline_p5_3 = time.monotonic() + 10.0
+            while time.monotonic() < deadline_p5_3:
+                for item in p5_obs_sub.readQueue():
+                    if len(item.value) == 134:
+                        u = struct.unpack(VISION_OBSERVATION_STRUCT_FMT, item.value)
+                        if u[21] == 1 and u[22] == 0 and u[0] > live1_cap_us:
+                            live2_obs_raw = bytes(item.value)
+                            live2_cap_us = u[0]
+                hb_now = int(p5_hb_sub.get())
+                if len(live2_obs_raw) == 134 and hb_now == demo_hb and not bumped_hb:
+                    bumped_hb = True
+                    pub_live_once()
+                    time.sleep(0.02)
+                    continue
+                if (
+                    len(live2_obs_raw) == 134
+                    and hb_now > 0
+                    and hb_now != demo_hb
+                    and p5_healthy_sub.get()
+                    and not p5_demo_sub.get()
+                    and not p5_replay_sub.get()
+                    and p5_source_sub.get() == "live"
+                ):
+                    live2_hb = hb_now
+                    break
+                time.sleep(0.02)
+
+            self.assertEqual(len(live2_obs_raw), 134)
+            self.assertGreater(live2_cap_us, live1_cap_us)
+            self.assertFalse(p5_demo_sub.get())
+            self.assertFalse(p5_replay_sub.get())
+            self.assertEqual(p5_source_sub.get(), "live")
+
+            p5_eval = self._run_consumer_eval(
+                {
+                    "steps": [
+                        {
+                            "now_us": live1_cap_us + 10_000,
+                            "heartbeat": live1_hb,
+                            "healthy": True,
+                            "demo": False,
+                            "replay": False,
+                            "source": "live",
+                            "observations_hex": [live1_obs_raw.hex()],
+                        },
+                        {
+                            "now_us": demo_cap_us + 10_000,
+                            "heartbeat": demo_hb,
+                            "healthy": True,
+                            "demo": True,
+                            "replay": False,
+                            "source": "demo",
+                            "observations_hex": [demo_obs_raw.hex()],
+                        },
+                        {
+                            "now_us": live2_cap_us + 10_000,
+                            "heartbeat": live2_hb,
+                            "healthy": bool(p5_healthy_sub.get()),
+                            "demo": bool(p5_demo_sub.get()),
+                            "replay": bool(p5_replay_sub.get()),
+                            "source": p5_source_sub.get(),
+                            "observations_hex": [live2_obs_raw.hex()],
+                        },
+                    ]
+                }
+            )
+            self.assertEqual(p5_eval[0]["accepted"], 1)
+            self.assertTrue(p5_eval[0]["live_source"])
+            self.assertEqual(p5_eval[1]["accepted"], 0)
+            self.assertFalse(p5_eval[1]["live_source"])
+            self.assertEqual(p5_eval[2]["accepted"], 1)
+            self.assertTrue(p5_eval[2]["live_source"])
+            self.assertEqual(p5_eval[2]["total_accepted"], 2)
+
+            # 4. Once live adapter also disconnects, non-retained /demo, /replay,
+            #    and /source clear back to subscriber defaults cleanly.
+            live_proc.stdin.write("quit\n")
+            live_proc.stdin.flush()
+            live_proc.stdin.close()
+            stop_proc(live_proc)
+            deadline_p5_4 = time.monotonic() + 3.0
+            while time.monotonic() < deadline_p5_4:
+                if (
+                    not p5_demo_sub.get()
+                    and not p5_replay_sub.get()
+                    and p5_source_sub.get() == ""
+                ):
+                    break
+                time.sleep(0.02)
+            self.assertFalse(p5_demo_sub.get())
+            self.assertFalse(p5_replay_sub.get())
+            self.assertEqual(p5_source_sub.get(), "")
         finally:
             for p in procs:
                 stop_proc(p)

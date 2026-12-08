@@ -88,8 +88,15 @@ struct Translation3d {
 struct Rotation3d {
   Quaternion q;
   double YawRadians() const noexcept {
-    const double siny = 2.0 * (q.w * q.z + q.x * q.y);
-    const double cosy = 1.0 - 2.0 * (q.y * q.y + q.z * q.z);
+    const double n =
+        std::sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
+    if (!(n > 1e-12)) return 0.0;
+    const double w = q.w / n;
+    const double x = q.x / n;
+    const double y = q.y / n;
+    const double z = q.z / n;
+    const double siny = 2.0 * (w * z + x * y);
+    const double cosy = 1.0 - 2.0 * (y * y + z * z);
     return std::atan2(siny, cosy);
   }
 };

@@ -1,3 +1,4 @@
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_python//python:defs.bzl", "py_test")
 load("@vision_pip//:requirements.bzl", "requirement")
 
@@ -5,16 +6,28 @@ package(default_visibility = ["//visibility:private"])
 
 exports_files(["requirements_lock.txt"])
 
+cc_binary(
+    name = "nt4_live_pub",
+    testonly = True,
+    srcs = ["nt4_live_pub_main.cc"],
+    deps = [
+        "//adapters/networktables:nt4_adapter",
+        "//core:time",
+    ],
+)
+
 py_test(
     name = "nt4_pyntcore_interop_test",
     size = "small",
     srcs = ["nt4_pyntcore_interop_test.py"],
     data = [
+        ":nt4_live_pub",
         "//deploy:vision_nt4_consumer_eval",
         "//server:vision_server",
     ],
     env = {
         "VISION_CONSUMER_EVAL_BIN": "$(rlocationpath //deploy:vision_nt4_consumer_eval)",
+        "VISION_LIVE_PUB_BIN": "$(rlocationpath :nt4_live_pub)",
         "VISION_SERVER_BIN": "$(rlocationpath //server:vision_server)",
     },
     tags = [
