@@ -1,6 +1,6 @@
 # Headless Mac mini Vision Deployment Runbook
 
-Production deployment guide for running standalone `vision_server` on a headless Apple Silicon Mac mini (or Linux coprocessor) with Arducam OV9281 / UVC global-shutter USB cameras, publishing AprilTag poses over **NetworkTables 4.1** to **WPILib SystemCore** or **RoboRIO**.
+Production deployment guide for running standalone `vision_server` on a headless Apple Silicon Mac mini (the supported production target: Metal GPU + AVFoundation + IOKit UVC) with Arducam OV9281 / UVC global-shutter USB cameras, publishing AprilTag poses over **NetworkTables 4.1** to **WPILib 2027 (SystemCore) C++23** or **RoboRIO**. Linux V4L2 capture is experimental (CI/unit-tested only; not hardware-verified on physical cameras). Primary distribution is native remote-build via `./vision deploy` (offline-capable via `--nofetch`); prebuilt release bundles are deferred.
 
 Designed to coexist cleanly with future [`talOS`](https://github.com/deslobodzian/talOS) robot deployments on the same Mac mini: standalone vision lives strictly under `/opt/frc-vision` and uses the same competition-hardened macOS `pmset` / update / storage rules as `talOS`. Measured M4 hardware, Metal GPU, and `.app` deployment verification results are recorded in [BENCH.md](../BENCH.md).
 

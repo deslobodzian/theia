@@ -1828,6 +1828,63 @@ class Issue483HardeningTests(unittest.TestCase):
         self.assertNotIn(part_pw, str(ctx.exception))
         self.assertIn("<redacted>", str(ctx.exception))
 
+    def test_apply_network_fails_before_mutating_network_if_rollback_script_staging_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            net_root = os.path.join(td, "net_tx")
+            os.makedirs(net_root, mode=0o700)
+            missing_recover = os.path.join(td, "nonexistent", "net_recover.py")
+            cmd_calls = []
+
+            def fake_run_cmd(argv, **_kw):
+                cmd_calls.append(list(argv))
+                if argv[:2] == ["networksetup", "-listallnetworkservices"]:
+                    return mock.MagicMock(
+                        returncode=0,
+                        stdout="An asterisk (*) denotes that a network service is disabled.\nEthernet\n",
+                        stderr="",
+                    )
+                if argv[:2] == ["networksetup", "-getinfo"]:
+                    return mock.MagicMock(
+                        returncode=0,
+                        stdout="DHCP Configuration\nIP address: 10.0.0.50\nSubnet mask: 255.255.255.0\nRouter: 10.0.0.1\n",
+                        stderr="",
+                    )
+                if argv[:2] == ["scutil", "--get"]:
+                    return mock.MagicMock(returncode=0, stdout="old-host\n", stderr="")
+                return mock.MagicMock(returncode=0, stdout="", stderr="")
+
+            with (
+                mock.patch.object(agent, "NET_TX_DIR", net_root),
+                mock.patch.object(agent, "NET_RECOVER_AGENT", missing_recover),
+                mock.patch.object(agent, "_IN_MEMORY_AGENT_SOURCE", "# stdin source\n"),
+                mock.patch.object(agent, "_ensure_network_recovery_daemon", return_value=False),
+                mock.patch.object(agent, "run_cmd", side_effect=fake_run_cmd),
+                mock.patch.object(agent, "host_os", return_value="Darwin"),
+            ):
+                res = agent.verb_apply_network({
+                    "tx_id": "aabbccddeeff0011",
+                    "iface": "Ethernet",
+                    "ip": "10.56.87.11",
+                    "mask": "255.255.255.0",
+                    "router": "10.56.87.1",
+                    "hostname": "vision-mini",
+                    "user": __import__("pwd").getpwuid(os.getuid()).pw_name,
+                    "rollback_timeout_s": 30,
+                })
+
+            self.assertFalse(res["ok"])
+            self.assertIn("rollback recovery script", res["error"])
+            # Must NEVER invoke scutil --set or networksetup -setmanual when rollback staging failed!
+            for call_argv in cmd_calls:
+                self.assertNotIn("--set", call_argv)
+                self.assertNotIn("-setmanual", call_argv)
+            # Pending tx file cleaned up on failure.
+            self.assertEqual(os.listdir(net_root), [])
+
+    def test_legacy_cli_request_result_mode_removed(self):
+        rc = agent.main(["probe", "--request", "/tmp/req.json", "--result", "/tmp/res.json"])
+        self.assertEqual(rc, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,10 +9,19 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     steps:
+      - name: Verify SUBMODULE_READ_TOKEN secret is configured for private gpu-apriltags
+        env:
+          SUBMODULE_READ_TOKEN: ${{ secrets.SUBMODULE_READ_TOKEN }}
+        run: |
+          if [ -z "$SUBMODULE_READ_TOKEN" ]; then
+            echo "::error::SUBMODULE_READ_TOKEN secret is missing. deslobodzian/gpu-apriltags is private, so recursive submodule checkout requires a PAT/App token with Contents: Read (see README.md)."
+            exit 1
+          fi
+
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-          token: ${{ secrets.SUBMODULE_READ_TOKEN || github.token }}
+          token: ${{ secrets.SUBMODULE_READ_TOKEN }}
 
       - uses: bazel-contrib/setup-bazel@0.19.0
         with:
@@ -43,10 +52,19 @@ jobs:
   macos:
     runs-on: macos-latest
     steps:
+      - name: Verify SUBMODULE_READ_TOKEN secret is configured for private gpu-apriltags
+        env:
+          SUBMODULE_READ_TOKEN: ${{ secrets.SUBMODULE_READ_TOKEN }}
+        run: |
+          if [ -z "$SUBMODULE_READ_TOKEN" ]; then
+            echo "::error::SUBMODULE_READ_TOKEN secret is missing. deslobodzian/gpu-apriltags is private, so recursive submodule checkout requires a PAT/App token with Contents: Read (see README.md)."
+            exit 1
+          fi
+
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-          token: ${{ secrets.SUBMODULE_READ_TOKEN || github.token }}
+          token: ${{ secrets.SUBMODULE_READ_TOKEN }}
 
       - uses: bazel-contrib/setup-bazel@0.19.0
         with:
@@ -61,15 +79,25 @@ jobs:
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
     steps:
+      - name: Verify SUBMODULE_READ_TOKEN secret is configured for private gpu-apriltags
+        env:
+          SUBMODULE_READ_TOKEN: ${{ secrets.SUBMODULE_READ_TOKEN }}
+        run: |
+          if [ -z "$SUBMODULE_READ_TOKEN" ]; then
+            echo "::error::SUBMODULE_READ_TOKEN secret is missing. deslobodzian/gpu-apriltags is private, so recursive submodule checkout requires a PAT/App token with Contents: Read (see README.md)."
+            exit 1
+          fi
+
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-          token: ${{ secrets.SUBMODULE_READ_TOKEN || github.token }}
+          token: ${{ secrets.SUBMODULE_READ_TOKEN }}
 
       - uses: bazel-contrib/setup-bazel@0.19.0
         with:
           bazelisk-cache: true
 
+      # Requires a real Apple Silicon GPU (hosted macOS VMs have no Metal GPU).
       - name: Build and test Apple Silicon Metal + gpu-apriltags + enforcement
         run: >-
           bazel test --test_output=errors //...
@@ -98,20 +126,29 @@ jobs:
   talos-adapter:
     runs-on: ubuntu-latest
     steps:
+      - name: Verify SUBMODULE_READ_TOKEN secret is configured for private gpu-apriltags and talOS
+        env:
+          SUBMODULE_READ_TOKEN: ${{ secrets.SUBMODULE_READ_TOKEN }}
+        run: |
+          if [ -z "$SUBMODULE_READ_TOKEN" ]; then
+            echo "::error::SUBMODULE_READ_TOKEN secret is missing. Private submodule/sibling checkout requires a PAT/App token with Contents: Read on gpu-apriltags and talOS (see README.md)."
+            exit 1
+          fi
+
       - uses: actions/checkout@v4
         with:
           path: vision
           submodules: recursive
-          token: ${{ secrets.SUBMODULE_READ_TOKEN || github.token }}
+          token: ${{ secrets.SUBMODULE_READ_TOKEN }}
 
-      # Sibling talos checkout containing sim::ChassisPose (configurable via
-      # repository variables TALOS_REPO / TALOS_REF).
+      # Pinned sibling talOS commit containing sim::ChassisPose (override via
+      # repository variables TALOS_REPO / TALOS_REF when updating the pin).
       - uses: actions/checkout@v4
         with:
           repository: ${{ vars.TALOS_REPO || 'deslobodzian/talOS' }}
-          ref: ${{ vars.TALOS_REF || 'feature/mujoco-sim' }}
+          ref: ${{ vars.TALOS_REF || 'e2462d736c3231c269402ea08c10e91d45055166' }}
           path: talos
-          token: ${{ secrets.SUBMODULE_READ_TOKEN || github.token }}
+          token: ${{ secrets.SUBMODULE_READ_TOKEN }}
 
       - uses: bazel-contrib/setup-bazel@0.19.0
         with:

@@ -1,4 +1,5 @@
 import {afterEach, describe, expect, it, vi} from 'vitest';
+import {ReplayVisionTransport, sha256HexSync} from '../mock/replayTransport';
 import {LiveVisionTransport, TransportError} from './visionClient';
 
 describe('LiveVisionTransport resilience', () => {
@@ -405,19 +406,57 @@ describe('LiveVisionTransport resilience', () => {
       });
 
       const payload = {image_width: 1280, image_height: 720};
-      const res = await transport.importCalibrationJson('cam-0', 'auto', payload);
-      expect(res.ok).toBe(true);
-      expect(res.resolution).toBe('1280x720');
-      expect(res.calibration_record.fx).toBe(820);
+      for (const fmt of ['auto', 'opencv', 'photonvision'] as const) {
+        const res = await transport.importCalibrationJson('cam-0', fmt, payload);
+        expect(res.ok).toBe(true);
+        expect(res.resolution).toBe('1280x720');
+        expect(res.calibration_record.fx).toBe(820);
+      }
       expect(requests).toEqual([
         {
           url: 'http://127.0.0.1:5805/api/cameras/cam-0/calibrate/import',
           method: 'POST',
           body: {format: 'auto', data: payload},
         },
+        {
+          url: 'http://127.0.0.1:5805/api/cameras/cam-0/calibrate/import',
+          method: 'POST',
+          body: {format: 'opencv', data: payload},
+        },
+        {
+          url: 'http://127.0.0.1:5805/api/cameras/cam-0/calibrate/import',
+          method: 'POST',
+          body: {format: 'photonvision', data: payload},
+        },
       ]);
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it('computes RFC 6234 SHA-256 hashes and marks imported calibrations without RMSE as Unknown', async () => {
+    expect(sha256HexSync('')).toBe(
+      'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+    );
+    expect(sha256HexSync('abc')).toBe(
+      'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+    );
+    expect(
+      sha256HexSync('abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq'),
+    ).toBe('248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1');
+
+    const replay = new ReplayVisionTransport();
+    const snap = await replay.refreshState();
+    const camKey = snap.cameras[0].stable_key;
+    const res = await replay.importCalibrationJson(camKey, 'opencv', {
+      image_width: 1280,
+      image_height: 720,
+      camera_matrix: {rows: 3, cols: 3, data: [812, 0, 640, 0, 814, 360, 0, 0, 1]},
+      dist_coeffs: {rows: 1, cols: 5, data: [0, 0, 0, 0, 0]},
+    });
+    expect(res.ok).toBe(true);
+    expect(res.calibration_record.quality_label).toBe('Unknown');
+    expect(res.calibration_record.reproj_error_px).toBe(-1);
+    expect(res.calibration_record.imported).toBe(true);
   });
 });

@@ -74,7 +74,7 @@ function flattenCoverageGrid(grid: number[] | number[][] | undefined): number[] 
 
 function verdictSeverity(label: CalibrationQuality): 'ok' | 'warn' | 'fault' {
   if (label === 'Good') return 'ok';
-  if (label === 'Fair') return 'warn';
+  if (label === 'Fair' || label === 'Unknown') return 'warn';
   return 'fault';
 }
 

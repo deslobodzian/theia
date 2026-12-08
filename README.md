@@ -1,6 +1,6 @@
 # vision
 
-Standalone, reusable C++20 robotics vision stack powered by [`gpu-apriltags`](https://github.com/deslobodzian/gpu-apriltags) (Apple Silicon Metal + FP64 pose engine), with native camera capture (AVFoundation on macOS, V4L2 on Linux), an extensible detection API, **NetworkTables 4.1** and **`talOS`** communication adapters, and a modern live Web UI.
+Standalone, reusable C++23 robotics vision stack powered by [`gpu-apriltags`](https://github.com/deslobodzian/gpu-apriltags) (Apple Silicon Metal + FP64 pose engine), with native camera capture (**macOS Apple Silicon AVFoundation + IOKit UVC** as the supported production target; **Linux V4L2 is experimental** — CI/unit-tested only and not hardware-verified on physical cameras), a modular swappable pipeline stage & ML inference backend API, **NetworkTables 4.1** (with a WPILib 2027 SystemCore C++23 consumer helper) and **`talOS`** communication adapters, and a modern live Web UI.
 
 ## Architecture
 
@@ -26,7 +26,9 @@ gpu-apriltags (submodule: Metal GPU detector + zero-dep C++20 FP64 pose engine)
 
 ## Quick Start
 
-### 1. Clone (with `gpu-apriltags` submodule)
+### 1. Clone (requires access to private `gpu-apriltags` submodule)
+
+> **`gpu-apriltags` is currently a private repository.** A plain `git clone --recurse-submodules` will fail unless your GitHub account/SSH key or token has read access to `deslobodzian/gpu-apriltags`.
 
 ```sh
 git clone --recurse-submodules https://github.com/deslobodzian/vision.git
@@ -59,7 +61,7 @@ bazel run //server:vision_server -- \
 
 ### 4. Standalone Mac mini / Coprocessor Deployment (`./vision`)
 
-To run `vision_server` standalone on a Mac mini (publishing over NetworkTables 4.1 to WPILib SystemCore or RoboRIO):
+To run `vision_server` standalone on a Mac mini (publishing over NetworkTables 4.1 to WPILib 2027 SystemCore or RoboRIO). Primary distribution is native remote-build via `./vision deploy` (builds `web/dist` locally and compiles `-c opt` `arm64` `vision_server` natively on the Mac mini, offline-capable in the pit via `--nofetch`; prebuilt release bundles are intentionally deferred):
 
 ```sh
 ./vision provision <user>@<mini-ip>            # Harden Mac mini, SSH key, Bazelisk, offline build proof
@@ -104,6 +106,12 @@ Test the `talOS` adapter standalone (expects a sibling `../talOS` checkout):
 (cd adapters/talos && bazel test //:node_test)
 ```
 
+## Platform Support & License
+
+- **Production target:** macOS 15+ on Apple Silicon (Metal GPU AprilTag detector, AVFoundation camera capture, IOKit UVC manual exposure/gain readback, `.app` bundle + Aqua LaunchAgent).
+- **Experimental target:** Linux V4L2 capture (`core/capture/v4l2_camera_source.cc`) is built and unit/mock-tested in CI, but has **not** been hardware-verified on a physical USB camera.
+- **License:** `vision` is licensed under the [MIT License](LICENSE). Its `third_party/gpu-apriltags` submodule is currently **private / All Rights Reserved** (see `third_party/gpu-apriltags/LICENSE`).
+
 ## Private Submodule CI Setup
 
-In GitHub repo/org secrets, add a fine-grained PAT (or GitHub App token) named `SUBMODULE_READ_TOKEN` with **`Contents: Read`** on `gpu-apriltags` (and `vision`/`talOS` if private). `.github/workflows/ci.yaml` passes it to `actions/checkout` with `submodules: recursive`.
+In GitHub repo/org secrets, add a fine-grained PAT (or GitHub App token) named `SUBMODULE_READ_TOKEN` with **`Contents: Read`** on `deslobodzian/gpu-apriltags` (and `vision`/`talOS` if private). `.github/workflows/ci.yaml` explicitly checks that `SUBMODULE_READ_TOKEN` is non-empty before `actions/checkout` and fails immediately with an error message if it is missing. The `talos-adapter` job pins `TALOS_REF` to a specific `talOS` commit SHA (overridable via repository variables `TALOS_REPO` / `TALOS_REF`).

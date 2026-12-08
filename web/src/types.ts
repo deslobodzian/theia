@@ -49,7 +49,7 @@ export type PoseTrust =
   | 'uncalibrated'
   | 'invalid';
 
-export type CalibrationQuality = 'Good' | 'Fair' | 'Poor';
+export type CalibrationQuality = 'Good' | 'Fair' | 'Poor' | 'Unknown';
 export type DistortionModel = 'pinhole' | 'brown_conrady' | 'kannala_brandt';
 export type CalibrationBoardType = 'aprilgrid' | 'single_tag';
 
@@ -266,6 +266,7 @@ export interface CameraCalibrationEntry {
   cy_uncertainty_px?: number;
   quality_label: CalibrationQuality;
   timestamp_iso: string;
+  imported?: boolean;
 }
 
 export interface CalibrationScaleBuckets {

@@ -2355,10 +2355,15 @@ def _copy_file(src: str, dst: str) -> str:
     return dst
 
 
-def _ensure_network_recovery_daemon() -> None:
-    """Install root LaunchDaemon on macOS to recover pending network tx after reboot."""
+def _ensure_network_recovery_daemon() -> bool:
+    """Install root LaunchDaemon on macOS to recover pending network tx after reboot.
+
+    Returns True when the rollback recovery agent script is staged and usable
+    on disk (or on non-Darwin/non-root test hosts where no LaunchDaemon install
+    is performed), and False if staging failed.
+    """
     if host_os() != "Darwin" or os.geteuid() != 0:
-        return
+        return True
     try:
         agent_dir = os.path.dirname(NET_RECOVER_AGENT)
         os.makedirs(agent_dir, mode=0o755, exist_ok=True)
@@ -2389,8 +2394,10 @@ def _ensure_network_recovery_daemon() -> None:
             plistlib.dump(plist_data, f, fmt=plistlib.FMT_XML, sort_keys=True)
         os.chmod(tmp_pl, 0o644)
         os.replace(tmp_pl, NET_RECOVER_PLIST)
+        return os.path.isfile(NET_RECOVER_AGENT)
     except OSError as exc:
-        log(f"warning: failed to install network recovery daemon: {exc}")
+        log(f"error: failed to install network recovery daemon: {exc}")
+        return False
 
 
 def _validate_prev_host(prev_host: Any) -> Dict[str, str]:
@@ -2710,14 +2717,26 @@ def verb_apply_network(req: Dict[str, Any]) -> Dict[str, Any]:
         _cleanup_tx_files(token_path, ack_path)
         raise
 
+    recovery_ok = True
     if not req.get("no_rollback_timer"):
-        _ensure_network_recovery_daemon()
+        recovery_ok = _ensure_network_recovery_daemon()
 
     script_path = (
         NET_RECOVER_AGENT
         if (_IN_MEMORY_AGENT_SOURCE is not None and os.path.isfile(NET_RECOVER_AGENT))
         else (os.path.realpath(__file__) if "__file__" in globals() else "")
     )
+    if not req.get("no_rollback_timer") and (
+        not recovery_ok or not script_path or not os.path.isfile(script_path)
+    ):
+        _cleanup_tx_files(token_path, ack_path)
+        return {
+            "ok": False,
+            "error": (
+                "refusing to apply network changes: failed to stage rollback "
+                f"recovery script ({NET_RECOVER_AGENT})"
+            ),
+        }
 
     if apply_delay_s > 0:
         if not req.get("no_rollback_timer"):
@@ -4114,35 +4133,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         recover_pending_network_transactions(assume_boot=True)
         return 0
 
-    p = argparse.ArgumentParser(prog="vision_agent")
-    p.add_argument("verb", choices=sorted(VERBS.keys()))
-    p.add_argument("--request", required=True, help="JSON request file path")
-    p.add_argument("--result", required=True, help="JSON result file path")
-    ns = p.parse_args(args_list)
-
-    try:
-        with open(ns.request, encoding="utf-8") as f:
-            req = json.load(f)
-        if not isinstance(req, dict):
-            raise ValueError("request payload must be a JSON object")
-        res = VERBS[ns.verb](req)
-    except Exception as exc:
-        res = {"ok": False, "error": str(exc)}
-
-    tmp_res = f"{ns.result}.tmp.{secrets.token_hex(4)}"
-    with open(tmp_res, "w", encoding="utf-8") as f:
-        json.dump(res, f, indent=2, sort_keys=True)
-    os.chmod(tmp_res, 0o600)
-    if os.geteuid() == 0:
-        su = os.environ.get("SUDO_USER", "")
-        if su and su != "root":
-            try:
-                pw = pwd.getpwnam(su)
-                os.chown(tmp_res, pw.pw_uid, pw.pw_gid)
-            except (KeyError, OSError):
-                pass
-    os.replace(tmp_res, ns.result)
-    return 0 if res.get("ok") else 1
+    sys.stderr.write(
+        "vision_agent: direct --request/--result invocation was removed; "
+        "use deploy/vision_cli.py stdin framing or internal recovery verbs.\n"
+    )
+    return 2
 
 
 if __name__ == "__main__":
