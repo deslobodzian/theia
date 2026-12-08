@@ -859,6 +859,21 @@ def _print_live_summary(cfg: Dict[str, Any], live: Optional[Dict[str, Any]], man
         f"nt4:      enabled={nt.get('enabled')} target={nt_addr} connected={nt.get('connected')} "
         f"clock_synced={nt.get('clock_synced')} publishing={nt.get('publishing_active')}"
     )
+    for cam in cams:
+        if not isinstance(cam, dict) or cam.get("enabled") is False:
+            continue
+        os_fault = str(cam.get("os_fault") or "")
+        cam_status = str(cam.get("status") or "")
+        cname = str(cam.get("name") or cam.get("stable_key") or cam.get("camera_id") or "camera")
+        if os_fault == "permission_denied":
+            warn(
+                f"camera {cname!r} has macOS Camera TCC permission_denied; open Screen Sharing on the Mini, "
+                "click Allow for FRCVisionServer (or enable in System Settings > Privacy & Security > Camera), "
+                "then restart the service"
+            )
+        elif cam_status == "fault" or os_fault in ("open_failed", "device_in_use"):
+            msg = str(cam.get("fault_message") or "")
+            warn(f"camera {cname!r} fault (status={cam_status}, os_fault={os_fault}" + (f": {msg}" if msg else "") + ")")
     if nt.get("warning"):
         warn(f"NT4: {nt['warning']}")
     # Flag if persisted vision_config.json NT4 target differs from deploy.toml.
@@ -871,6 +886,22 @@ def _print_live_summary(cfg: Dict[str, Any], live: Optional[Dict[str, Any]], man
         warn(
             f"persisted vision_config.json NT4 team ({nt.get('team_number')}) differs from deploy.toml "
             f"team ({cfg['team']}); update in Web UI and click Save to Mac mini if intended"
+        )
+
+
+def _print_verify_failure_guidance(err_msg: str, failure_kind: str = "") -> None:
+    low = err_msg.lower()
+    if failure_kind == "nt_unreachable" or "nt4 not connected" in low:
+        say(
+            "hint: robot NT4 server is unreachable (is the robot powered off?). "
+            "Re-run with --allow-no-nt (marks deploy installed_unverified while still checking bundle & cameras) "
+            "or --no-rollback."
+        )
+    elif failure_kind == "camera_tcc_permission_denied" or "os_fault=permission_denied" in low:
+        say(
+            "hint: macOS Camera TCC approval is required once for FRCVisionServer.app. "
+            "Open Screen Sharing on the Mini, click Allow for FRCVisionServer, and re-run "
+            "(or pass --allow-no-camera while granting TCC, then run ./vision status)."
         )
 
 
@@ -1256,7 +1287,16 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
             fail(rres.get("error") or "service restart failed")
             return 1
 
+        disp_host = _display_host(target, cfg["ssh_user"])
+        if args.skip_verify:
+            say(_yellow(
+                f"installed_unverified: http://{disp_host}:{cfg['port']}/ "
+                "(post-restart verification skipped via --skip-verify; run ./vision status to verify)"
+            ))
+            return 0
+
         say("verifying live vision_server /api/state after restart...")
+        auto_rb = not bool(args.no_rollback)
         vres = ssh.call_agent(
             "verify-service",
             {
@@ -1268,7 +1308,7 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
                 "expected_nt_address": _expected_nt_address(cfg),
                 "allow_no_camera": bool(args.allow_no_camera),
                 "allow_no_nt": bool(args.allow_no_nt),
-                "auto_rollback": True,
+                "auto_rollback": auto_rb,
                 "pre_pid": rres.get("pre_pid"),
                 "timeout_s": 15.0,
             },
@@ -1276,7 +1316,15 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
             timeout=30.0,
         )
         if not vres.get("ok"):
-            if vres.get("rolled_back"):
+            err_text = str(vres.get("error") or "unknown verification error")
+            failure_kind = str(vres.get("failure_kind") or "")
+            if not auto_rb:
+                warn(
+                    f"installed_unverified: post-restart verification failed ({err_text}); "
+                    f"keeping bundle {bundle_id} (--no-rollback)"
+                )
+                _print_verify_failure_guidance(err_text, failure_kind)
+            elif vres.get("rolled_back"):
                 rb = vres.get("rollback") or {}
                 rb_restart = vres.get("rollback_restart") or {}
                 if not rb_restart.get("ok"):
@@ -1288,17 +1336,19 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
                     )
                     if not r_rb.get("ok"):
                         fail(
-                            f"post-restart verification failed ({vres.get('error')}); "
+                            f"post-restart verification failed ({err_text}); "
                             f"auto-rolled back to {rb.get('current', 'previous')} "
                             f"but restart failed: {r_rb.get('error')}"
                         )
+                        _print_verify_failure_guidance(err_text, failure_kind)
                         return 1
                 fail(
-                    f"post-restart verification failed ({vres.get('error')}); "
+                    f"post-restart verification failed ({err_text}); "
                     f"auto-rolled back to {rb.get('current', 'previous')}"
                 )
+                _print_verify_failure_guidance(err_text, failure_kind)
             elif inst.get("previous"):
-                warn(f"post-restart verification failed ({vres.get('error')}); rolling back to previous bundle...")
+                warn(f"post-restart verification failed ({err_text}); rolling back to previous bundle...")
                 rb = ssh.call_agent(
                     "rollback",
                     {"prefix": cfg["prefix"], "user": eff_user, "port": cfg["port"], "force": True},
@@ -1312,17 +1362,27 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
                         timeout=60.0,
                     )
                     fail(
-                        f"post-restart verification failed ({vres.get('error')}); "
+                        f"post-restart verification failed ({err_text}); "
                         f"rolled back to {rb.get('current', inst.get('previous'))}"
                     )
                 else:
-                    fail(f"post-restart verification failed ({vres.get('error')}); rollback also failed: {rb.get('error')}")
+                    fail(f"post-restart verification failed ({err_text}); rollback also failed: {rb.get('error')}")
+                _print_verify_failure_guidance(err_text, failure_kind)
             else:
-                fail(f"post-restart verification failed: {vres.get('error')}")
+                fail(f"post-restart verification failed: {err_text}")
+                _print_verify_failure_guidance(err_text, failure_kind)
             return 1
         _print_live_summary(cfg, vres.get("live_state"), vres.get("manifest"), vres.get("runtime"))
-        disp_host = _display_host(target, cfg["ssh_user"])
-        say(_green(f"deployed and verified: http://{disp_host}:{cfg['port']}/"))
+        if vres.get("verification_status") == "installed_unverified":
+            reasons = [str(r) for r in (vres.get("unverified_reasons") or []) if r]
+            if reasons:
+                warn("installed_unverified: " + "; ".join(reasons))
+            say(_yellow(
+                f"installed_unverified: http://{disp_host}:{cfg['port']}/ "
+                "(re-run ./vision status once robot/cameras are ready)"
+            ))
+        else:
+            say(_green(f"deployed and verified: http://{disp_host}:{cfg['port']}/"))
         return 0
 
 
@@ -1448,6 +1508,9 @@ def cmd_rollback(args: argparse.Namespace, repo_dir: str) -> int:
         if not rres.get("ok"):
             fail(rres.get("error") or "restart after rollback failed")
             return 1
+        if args.skip_verify:
+            say(_yellow("rollback installed_unverified (post-restart verification skipped via --skip-verify)"))
+            return 0
         vres = ssh.call_agent(
             "verify-service",
             {
@@ -1467,10 +1530,18 @@ def cmd_rollback(args: argparse.Namespace, repo_dir: str) -> int:
             timeout=30.0,
         )
         if not vres.get("ok"):
-            fail(f"verification after rollback failed: {vres.get('error')}")
+            err_text = str(vres.get("error") or "unknown verification error")
+            fail(f"verification after rollback failed: {err_text}")
+            _print_verify_failure_guidance(err_text, str(vres.get("failure_kind") or ""))
             return 1
         _print_live_summary(cfg, vres.get("live_state"), vres.get("manifest"), vres.get("runtime"))
-        say(_green("rollback verified live"))
+        if vres.get("verification_status") == "installed_unverified":
+            reasons = [str(r) for r in (vres.get("unverified_reasons") or []) if r]
+            if reasons:
+                warn("installed_unverified: " + "; ".join(reasons))
+            say(_yellow("rollback installed_unverified (re-run ./vision status once robot/cameras are ready)"))
+        else:
+            say(_green("rollback verified live"))
         return 0
 
 
@@ -1615,8 +1686,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_dep.add_argument("--no-restart", action="store_true", help="Install bundle as current without restarting service")
     p_dep.add_argument("--skip-web", action="store_true", help="Reuse existing web/dist instead of running pnpm build")
     p_dep.add_argument("--nofetch", action="store_true", help="Build offline without fetching Bazel dependencies")
-    p_dep.add_argument("--allow-no-camera", action="store_true", help="Allow post-deploy verification even if cameras report fault/absent")
-    p_dep.add_argument("--allow-no-nt", action="store_true", help="Allow post-deploy verification even if NT4 server is not connected")
+    p_dep.add_argument("--allow-no-camera", action="store_true", help="Allow post-deploy verification even if cameras report fault/absent (marks installed_unverified)")
+    p_dep.add_argument("--allow-no-nt", action="store_true", help="Allow post-deploy verification even if NT4 server is not connected (marks installed_unverified)")
+    p_dep.add_argument("--no-rollback", action="store_true", help="Keep newly installed bundle as installed_unverified if post-restart verification fails")
+    p_dep.add_argument("--skip-verify", action="store_true", help="Skip post-restart /api/state verification and report installed_unverified")
     p_dep.add_argument("--sign", default=None, help="macOS codesign identity (overrides deploy.toml sign_identity)")
     p_dep.add_argument("--allow-dirty", action="store_true", help="Allow deploying with uncommitted local edits")
     p_dep.add_argument("--force", action="store_true", help="Override Match Lock / unsaved Web UI changes safety gate")
@@ -1635,6 +1708,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rb.add_argument("--no-restart", action="store_true")
     p_rb.add_argument("--allow-no-camera", action="store_true")
     p_rb.add_argument("--allow-no-nt", action="store_true")
+    p_rb.add_argument("--skip-verify", action="store_true")
     p_rb.add_argument("--force", action="store_true")
     p_rb.add_argument("--dry-run", action="store_true")
 

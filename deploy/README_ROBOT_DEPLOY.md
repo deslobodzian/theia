@@ -63,7 +63,7 @@ All provisioning, building, deployment, rollback, and operations run from your L
 - **Auto-selects build mode (`--mode auto|push|remote-build`):** Compiles locally and pushes when laptop OS/arch matches the coprocessor; automatically builds natively on the Mac mini when deploying from Linux/WSL2/Intel macOS. Pass `--nofetch` in competition pits with no internet.
 - **Safety gate:** Queries `http://127.0.0.1:5805/api/state` before build, install, and restart — refuses when **Match Lock** is ON or **unsaved Web UI edits** exist in RAM (override with `--force`).
 - **`.app` bundle & offline codesigning:** On macOS, packages `bundles/<id>/FRCVisionServer.app` (`CFBundleIdentifier = com.frc.vision.server`, `Info.plist`, `Resources/{web/dist,layouts}`), maintains `/opt/frc-vision/FRCVisionServer.app -> current/FRCVisionServer.app`, and signs the `.app` bundle offline with Hardened Runtime + `com.apple.security.device.camera` (never passes `--timestamp`). With `sign_identity = "auto"` in `deploy.toml` (or `./vision setup-signing`), unlocks `~/Library/Keychains/frc-vision-signing.keychain-db` via `security -i` and passes `--keychain` explicitly so macOS TCC Camera approval persists across future deploys.
-- **Atomic bundles & functional verify with auto-rollback:** Installs read-only `/opt/frc-vision/bundles/<stamp>-<rev>/`, warms `--help`, swaps `current`/`previous` atomically, passes `--unlock-token-file ~/.config/frc-vision/unlock.token` and `VISION_BUNDLE_ID` in `run.sh`, restarts the Aqua LaunchAgent **without `sudo`**, and verifies `/api/state` (`bundle_id`, running executable `binary_sha256`, fresh PID, active camera `frames_captured > 0` & `frames_processed > 0` unless `--allow-no-camera`, and `nt4.connected` matching the configured target unless `--allow-no-nt`). If post-deploy verification fails, automatically rolls back to `previous` and restarts it.
+- **Atomic bundles & functional verify with auto-rollback:** Installs read-only `/opt/frc-vision/bundles/<stamp>-<rev>/`, warms `--help`, swaps `current`/`previous` atomically, passes `--unlock-token-file ~/.config/frc-vision/unlock.token` and `VISION_BUNDLE_ID` in `run.sh`, restarts the Aqua LaunchAgent **without `sudo`**, and verifies `/api/state` (`bundle_id`, running executable `binary_sha256`, fresh PID, active camera `frames_captured > 0` & `frames_processed > 0` unless `--allow-no-camera`, and `nt4.connected` matching the configured target unless `--allow-no-nt`). If `--allow-no-nt` or `--allow-no-camera` bypasses an unready check (or `--skip-verify` / `--no-rollback` is used), `./vision deploy` clearly reports `installed_unverified` instead of claiming verified. Otherwise, if post-deploy verification fails, it automatically rolls back to `previous` and restarts it.
 - **Zero state loss:** `/opt/frc-vision/config/vision_config.json`, `/opt/frc-vision/logs/`, and `/opt/frc-vision/recordings/` are never overwritten or deleted by `deploy`, `rollback`, or `clean`.
 
 ### Day-to-Day Operations
@@ -71,13 +71,29 @@ All provisioning, building, deployment, rollback, and operations run from your L
 ./vision deploy                     # Build & deploy (uses deploy.toml host)
 ./vision deploy --nofetch           # Offline pit build & deploy
 ./vision deploy --allow-dirty       # Deploy with uncommitted local edits
-./vision deploy --allow-no-nt       # Pit/bench deploy without powered robot NT4 server
+./vision deploy --allow-no-nt       # Pit/bench deploy without powered robot NT4 server (reports installed_unverified)
+./vision deploy --no-rollback       # Keep new bundle as installed_unverified on verify failure for inspection
 ./vision setup-signing              # Create/unlock local macOS codesign cert in isolated keychain
 ./vision rollback                   # Instant pre-gated atomic rollback to previous bundle
 ./vision status                     # Live service, GPU, cameras, NT4 sync, Match Lock
 ./vision logs --lines 120           # Read vision_server stdout/stderr logs
 ./vision fetch ./backup             # Backup logs + vision_config.json (+ --recordings)
 ./vision clean                      # Preview & prune old bundles + caches (never config/logs/recordings)
+```
+
+### Unlocking Match Lock from a Pit Laptop
+Deployed bundles pass `--unlock-token-file ~/.config/frc-vision/unlock.token` (`0600`, owned by the robot user) so non-loopback browsers cannot accidentally disable **Match Lock** without the token. To read the token and unlock from a pit laptop:
+
+```sh
+# 1. Read the token over SSH from your pit laptop (or locally on the Mini: cat ~/.config/frc-vision/unlock.token)
+ssh <user>@<mini-ip> 'cat ~/.config/frc-vision/unlock.token'
+
+# 2. Paste the token into the Web UI Match Lock unlock prompt at http://<mini-ip>:5805,
+#    OR unlock from the terminal:
+TOKEN=$(ssh <user>@<mini-ip> 'cat ~/.config/frc-vision/unlock.token')
+curl -fsS -X POST "http://<mini-ip>:5805/api/config/match-lock" \
+  -H 'Content-Type: application/json' \
+  -d "{\"locked\":false,\"unlock_token\":\"$TOKEN\",\"confirm\":true}"
 ```
 
 ### First-Time Camera Permission (TCC) on macOS

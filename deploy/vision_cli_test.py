@@ -560,6 +560,101 @@ class CliFlowTest(unittest.TestCase):
             self.assertEqual(verify_payloads[0]["expected_nt_address"], "10.56.87.2:5810")
             self.assertTrue(verify_payloads[0]["allow_no_nt"])
 
+    def test_deploy_reports_installed_unverified_skip_verify_and_no_rollback_guidance(self):
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as td:
+            os.makedirs(os.path.join(td, "web", "dist"))
+            os.makedirs(os.path.join(td, "third_party", "gpu-apriltags"))
+            with open(os.path.join(td, "third_party", "gpu-apriltags", "MODULE.bazel"), "w", encoding="utf-8") as f:
+                f.write('module(name = "gpu_apriltags")\n')
+            with open(os.path.join(td, "web", "dist", "index.html"), "w", encoding="utf-8") as f:
+                f.write("<html>ok</html>")
+            with open(os.path.join(td, "deploy.toml"), "w", encoding="utf-8") as f:
+                f.write('[robot]\nteam = 5687\n[vision_host]\nssh_user = "outlies"\n')
+
+            calls = []
+            verify_reply = {}
+
+            class FakeSession:
+                def __init__(self, target, **_kw):
+                    self.target = target
+                def __enter__(self): return self
+                def __exit__(self, *a): return None
+                def run_const(self, argv, **_kw):
+                    return mock.MagicMock(returncode=0, stdout="", stderr="")
+                def rsync_cmd(self, extra_args, **_kw):
+                    pass
+                def stage0_probe(self):
+                    return {"os": "Darwin", "arch": "arm64", "clt_ok": True, "filevault": "FileVault is Off.", "ssh_connection": ""}
+                def call_agent(self, verb, payload, **_kw):
+                    calls.append((verb, dict(payload)))
+                    if verb == "probe":
+                        return {"ok": True, "gate": {"classification": "CONFIRMED_SAFE", "code": "UNLOCKED_SAVED", "detail": "ok"}}
+                    if verb == "remote-build":
+                        return {"ok": True, "bundle_id": "b2", "previous": "bundles/b1", "manifest": {"bundle_id": "b2", "binary_sha256": "abc"}, "installed": True}
+                    if verb == "gate-and-restart":
+                        return {"ok": True, "pre_pid": 10}
+                    if verb == "verify-service":
+                        return dict(verify_reply)
+                    return {"ok": True}
+
+            # 1. --allow-no-nt with verification_status="installed_unverified" prints installed_unverified (not "deployed and verified").
+            verify_reply.update({
+                "ok": True,
+                "verification_status": "installed_unverified",
+                "unverified_reasons": ["live /api/state nt4 not connected to 10.56.87.2:5810 (connected=False)"],
+                "runtime": {"running": True, "pid": 20},
+                "manifest": {"bundle_id": "b2"},
+                "live_state": {},
+            })
+            out1, err1 = io.StringIO(), io.StringIO()
+            with mock.patch.object(cli, "SshSession", FakeSession), \
+                 mock.patch.object(cli, "check_git_clean", return_value=("abcdef123456", False, "")), \
+                 mock.patch.object(cli.platform, "system", return_value="Linux"), \
+                 mock.patch.object(cli.platform, "machine", return_value="x86_64"), \
+                 contextlib.redirect_stdout(out1), contextlib.redirect_stderr(err1):
+                rc1 = cli.main(["--repo", td, "deploy", "outlies@10.0.0.253", "--skip-web", "--allow-no-nt"])
+            self.assertEqual(rc1, 0)
+            self.assertIn("installed_unverified", out1.getvalue())
+            self.assertNotIn("deployed and verified", out1.getvalue())
+
+            # 2. --skip-verify skips verify-service and prints installed_unverified.
+            calls.clear()
+            out2 = io.StringIO()
+            with mock.patch.object(cli, "SshSession", FakeSession), \
+                 mock.patch.object(cli, "check_git_clean", return_value=("abcdef123456", False, "")), \
+                 mock.patch.object(cli.platform, "system", return_value="Linux"), \
+                 mock.patch.object(cli.platform, "machine", return_value="x86_64"), \
+                 contextlib.redirect_stdout(out2):
+                rc2 = cli.main(["--repo", td, "deploy", "outlies@10.0.0.253", "--skip-web", "--skip-verify"])
+            self.assertEqual(rc2, 0)
+            self.assertEqual([c[0] for c in calls], ["probe", "remote-build", "gate-and-restart"])
+            self.assertIn("installed_unverified", out2.getvalue())
+
+            # 3. --no-rollback passes auto_rollback=False and prints nt_unreachable hint without calling rollback.
+            calls.clear()
+            verify_reply.clear()
+            verify_reply.update({
+                "ok": False,
+                "error": "live /api/state nt4 not connected to 10.56.87.2:5810 (connected=False)",
+                "failure_kind": "nt_unreachable",
+                "rolled_back": False,
+            })
+            out3, err3 = io.StringIO(), io.StringIO()
+            with mock.patch.object(cli, "SshSession", FakeSession), \
+                 mock.patch.object(cli, "check_git_clean", return_value=("abcdef123456", False, "")), \
+                 mock.patch.object(cli.platform, "system", return_value="Linux"), \
+                 mock.patch.object(cli.platform, "machine", return_value="x86_64"), \
+                 contextlib.redirect_stdout(out3), contextlib.redirect_stderr(err3):
+                rc3 = cli.main(["--repo", td, "deploy", "outlies@10.0.0.253", "--skip-web", "--no-rollback"])
+            self.assertEqual(rc3, 1)
+            self.assertEqual([c[0] for c in calls], ["probe", "remote-build", "gate-and-restart", "verify-service"])
+            self.assertFalse(calls[3][1]["auto_rollback"])
+            self.assertIn("--allow-no-nt", out3.getvalue())
+            self.assertIn("installed_unverified", err3.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

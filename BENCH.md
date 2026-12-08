@@ -9,7 +9,7 @@ Measured on `outliers` (`10.0.0.253`, macOS 26.5.1 arm64, Apple M4, active Aqua 
 Tested against the live `vision_server` instance at `http://10.0.0.253:5805` (bundle `20261207-234801-53d66b44add0`, active Camera TCC grant prior to `.app` signing identity swap):
 
 - **`1280x720@120 Gray8`:**
-  - Sustained `120.53 fps` (`603` frames over `5.00 s`, `0` drops / `0.0%` drop rate)
+  - Sustained `120.60 fps` (`603` frames over `5.00 s`, `0` drops / `0.0%` drop rate)
   - `actual_fps = 120.98`
   - `gpu_us = 527.5 us`, `latency_ms = 1.483 ms`
 - **`1280x800@120 Gray8`:**

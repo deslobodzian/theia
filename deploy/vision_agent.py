@@ -123,12 +123,22 @@ def run_cmd(
     cwd: Optional[str] = None,
     capture: bool = True,
     stdin_text: Optional[str] = None,
+    user: Optional[int] = None,
+    group: Optional[int] = None,
+    extra_groups: Optional[List[int]] = None,
 ) -> subprocess.CompletedProcess:
     merged_env = _with_brew_path(env)
     # Interactive TTY commands (capture=False, timeout=None, e.g. sudo -v) need the
     # controlling terminal; all timed/captured commands run in their own session
     # so timeout cleanup can kill the entire process group without orphans.
     use_new_session = capture or (timeout is not None) or (stdin_text is not None)
+    popen_kwargs: Dict[str, Any] = {}
+    if user is not None:
+        popen_kwargs["user"] = user
+    if group is not None:
+        popen_kwargs["group"] = group
+    if extra_groups is not None:
+        popen_kwargs["extra_groups"] = extra_groups
     proc: Optional[subprocess.Popen] = None
     try:
         proc = subprocess.Popen(
@@ -140,6 +150,7 @@ def run_cmd(
             env=merged_env,
             cwd=cwd,
             start_new_session=use_new_session,
+            **popen_kwargs,
         )
         out, err = proc.communicate(input=stdin_text, timeout=timeout)
         return subprocess.CompletedProcess(
@@ -291,6 +302,230 @@ def user_uid(user: str) -> int:
     return pwd.getpwnam(user).pw_uid
 
 
+def user_gid(user: str) -> int:
+    override = os.environ.get("VISION_GID_OVERRIDE")
+    if override and override.isdigit():
+        return int(override)
+    try:
+        return pwd.getpwnam(user).pw_gid
+    except KeyError:
+        if os.environ.get("VISION_UID_OVERRIDE"):
+            return os.getgid()
+        raise
+
+
+def _need_privilege_drop(user: str) -> bool:
+    return bool(user and user != "root" and current_user_name() == "root")
+
+
+def _run_as_dropped_user_op(user: str, op: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Execute a user-home filesystem/keychain op with dropped uid/gid so root never touches ~ paths."""
+    user = validate_user(user)
+    uid = user_uid(user)
+    gid = user_gid(user)
+    home = user_home_dir(user)
+    child_env = dict(os.environ)
+    child_env.pop("TMPDIR", None)
+    child_env["HOME"] = home
+    child_env["USER"] = user
+    child_env["LOGNAME"] = user
+    child_env["VISION_HOME_OVERRIDE"] = home
+    child_env["VISION_CURRENT_USER_OVERRIDE"] = user
+    child_env["VISION_UID_OVERRIDE"] = str(uid)
+    child_env["VISION_GID_OVERRIDE"] = str(gid)
+    p = run_cmd(
+        [sys.executable, os.path.realpath(__file__), "_user-op", op],
+        timeout=120.0,
+        env=child_env,
+        stdin_text=json.dumps(payload),
+        user=uid,
+        group=gid,
+        extra_groups=[],
+    )
+    data: Optional[Dict[str, Any]] = None
+    if p.stdout.strip():
+        try:
+            parsed = json.loads(p.stdout)
+            if isinstance(parsed, dict):
+                data = parsed
+        except ValueError:
+            data = None
+    if p.returncode != 0 or not (data and data.get("ok")):
+        err = (data or {}).get("error") or (p.stderr or p.stdout).strip() or f"_user-op {op} failed (exit {p.returncode})"
+        raise RuntimeError(err)
+    return data
+
+
+def _open_dir_nofollow(path: str) -> int:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    return os.open(path, flags)
+
+
+def _stat_in_dir_nofollow(dir_fd: int, name: str) -> Optional[os.stat_result]:
+    try:
+        return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def _ensure_no_symlink_components_under(root_abs: str, target_abs: str, leaf_mode: int, ancestor_mode: int) -> None:
+    if os.path.lexists(root_abs):
+        st = os.lstat(root_abs)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise RuntimeError(f"refusing symlink or non-directory path component {root_abs}")
+    else:
+        os.makedirs(root_abs, mode=0o755, exist_ok=True)
+    rel = os.path.relpath(target_abs, root_abs)
+    cur = root_abs
+    parts = [] if rel == "." else rel.split(os.sep)
+    for idx, part in enumerate(parts):
+        cur = os.path.join(cur, part)
+        if not os.path.lexists(cur):
+            os.mkdir(cur, leaf_mode if idx == len(parts) - 1 else ancestor_mode)
+        else:
+            st = os.lstat(cur)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise RuntimeError(f"refusing symlink or non-directory path component {cur}")
+    dir_fd = _open_dir_nofollow(target_abs)
+    try:
+        os.fchmod(dir_fd, leaf_mode)
+    finally:
+        os.close(dir_fd)
+
+
+def _makedirs_owned_under_home_local(
+    target_dir: str,
+    home: str,
+    leaf_mode: int = 0o700,
+    ancestor_mode: int = 0o755,
+) -> None:
+    """Create target_dir verifying no component under home is a symlink (runs as target user)."""
+    home_abs = os.path.abspath(home)
+    target_abs = os.path.abspath(target_dir)
+    if target_abs == home_abs or target_abs.startswith(home_abs + os.sep):
+        _ensure_no_symlink_components_under(home_abs, target_abs, leaf_mode, ancestor_mode)
+        return
+
+    # Path outside home (e.g. test override): find deepest existing ancestor,
+    # refuse symlinks in any component from there down, and create missing dirs.
+    missing: List[str] = []
+    cur = target_abs
+    while cur and cur != os.path.dirname(cur) and not os.path.lexists(cur):
+        missing.append(os.path.basename(cur))
+        cur = os.path.dirname(cur)
+    if os.path.lexists(cur):
+        st = os.lstat(cur)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise RuntimeError(f"refusing symlink or non-directory path component {cur}")
+    for idx, part in enumerate(reversed(missing)):
+        cur = os.path.join(cur, part)
+        mode = leaf_mode if idx == len(missing) - 1 else ancestor_mode
+        os.mkdir(cur, mode)
+    dir_fd = _open_dir_nofollow(target_abs)
+    try:
+        os.fchmod(dir_fd, leaf_mode)
+    finally:
+        os.close(dir_fd)
+
+
+def _makedirs_owned_under_home(
+    target_dir: str,
+    home: str,
+    user: str,
+    leaf_mode: int = 0o700,
+    ancestor_mode: int = 0o755,
+) -> None:
+    """Create target_dir under home; drop privileges to user when running as root."""
+    if _need_privilege_drop(user):
+        _run_as_dropped_user_op(
+            user,
+            "makedirs",
+            {
+                "target_dir": target_dir,
+                "home": home,
+                "leaf_mode": leaf_mode,
+                "ancestor_mode": ancestor_mode,
+            },
+        )
+        return
+    _makedirs_owned_under_home_local(target_dir, home, leaf_mode=leaf_mode, ancestor_mode=ancestor_mode)
+
+
+def _read_or_create_secret_file_local(
+    secret_path: str,
+    home: str,
+    validator: Optional[Callable[[str], str]] = None,
+) -> Tuple[str, bool]:
+    """Read an existing non-symlink 0600 secret file or create one via O_CREAT|O_EXCL|O_NOFOLLOW + fchmod."""
+    abs_path = os.path.abspath(secret_path)
+    if os.path.lexists(abs_path):
+        st0 = os.lstat(abs_path)
+        if stat.S_ISLNK(st0.st_mode) or not stat.S_ISREG(st0.st_mode):
+            raise RuntimeError(f"refusing symlink or non-regular secret file {abs_path}")
+
+    parent_dir = os.path.dirname(abs_path)
+    base_name = os.path.basename(abs_path)
+    _makedirs_owned_under_home_local(parent_dir, home, leaf_mode=0o700, ancestor_mode=0o755)
+
+    dir_fd = _open_dir_nofollow(parent_dir)
+    try:
+        st = _stat_in_dir_nofollow(dir_fd, base_name)
+        if st is not None:
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise RuntimeError(f"refusing symlink or non-regular secret file {abs_path}")
+            rfd = os.open(base_name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
+            fst = os.fstat(rfd)
+            if not stat.S_ISREG(fst.st_mode):
+                os.close(rfd)
+                raise RuntimeError(f"refusing non-regular secret file {abs_path}")
+            if (fst.st_mode & 0o077) != 0:
+                os.fchmod(rfd, 0o600)
+            with os.fdopen(rfd, "r", encoding="utf-8") as rf:
+                existing = rf.read().strip()
+            if existing:
+                if validator is not None:
+                    existing = validator(existing)
+                return existing, False
+
+            # Empty regular file: replace atomically using O_CREAT|O_EXCL|O_NOFOLLOW temp file.
+            secret_val = secrets.token_hex(24)
+            tmp_name = f".{base_name}.tmp.{secrets.token_hex(6)}"
+            cflags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+            tfd = os.open(tmp_name, cflags, 0o600, dir_fd=dir_fd)
+            try:
+                os.fchmod(tfd, 0o600)
+                with os.fdopen(tfd, "w", encoding="utf-8") as tf:
+                    tf.write(secret_val + "\n")
+                    tf.flush()
+                    os.fsync(tf.fileno())
+                os.rename(tmp_name, base_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            except Exception:
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+                raise
+            return secret_val, True
+
+        secret_val = secrets.token_hex(24)
+        cflags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(base_name, cflags, 0o600, dir_fd=dir_fd)
+        except FileExistsError:
+            st_race = _stat_in_dir_nofollow(dir_fd, base_name)
+            if st_race is not None and (stat.S_ISLNK(st_race.st_mode) or not stat.S_ISREG(st_race.st_mode)):
+                raise RuntimeError(f"refusing symlink or non-regular secret file {abs_path}")
+            raise
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(secret_val + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        return secret_val, True
+    finally:
+        os.close(dir_fd)
+
+
 def user_primary_group(user: str) -> str:
     try:
         return grp.getgrgid(pwd.getpwnam(user).pw_gid).gr_name
@@ -334,46 +569,6 @@ def _resolve_ack_user_home_and_uid(user: str) -> Tuple[str, Optional[int]]:
             uid = int(uid_override) if (uid_override and uid_override.isdigit()) else None
             return home_override, uid
         raise ValueError(f"unknown user {user!r} in passwd database") from exc
-
-
-def _makedirs_owned_under_home(
-    target_dir: str,
-    home: str,
-    user: str,
-    leaf_mode: int = 0o700,
-    ancestor_mode: int = 0o755,
-) -> None:
-    """Create target_dir and chown every newly created ancestor under home when running as root."""
-    home_abs = os.path.abspath(home)
-    target_abs = os.path.abspath(target_dir)
-    created: List[str] = []
-    if target_abs == home_abs or target_abs.startswith(home_abs + os.sep):
-        if not os.path.lexists(home_abs):
-            os.makedirs(home_abs, mode=0o755, exist_ok=True)
-        rel = os.path.relpath(target_abs, home_abs)
-        cur = home_abs
-        parts = [] if rel == "." else rel.split(os.sep)
-        for idx, part in enumerate(parts):
-            cur = os.path.join(cur, part)
-            if not os.path.lexists(cur):
-                created.append(cur)
-                os.mkdir(cur, leaf_mode if idx == len(parts) - 1 else ancestor_mode)
-            else:
-                st = os.lstat(cur)
-                if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-                    raise RuntimeError(f"refusing non-directory path component {cur}")
-        os.chmod(target_abs, leaf_mode)
-    else:
-        if not os.path.lexists(target_abs):
-            created.append(target_abs)
-        os.makedirs(target_abs, mode=leaf_mode, exist_ok=True)
-        os.chmod(target_abs, leaf_mode)
-
-    if current_user_name() == "root" and user and user != "root" and created:
-        grp_name = user_primary_group(user)
-        p = run_cmd(["chown", f"{user}:{grp_name}"] + created)
-        if p.returncode != 0:
-            raise RuntimeError(f"chown {user}:{grp_name} failed on {created}: {(p.stderr or p.stdout).strip()}")
 
 
 def _resolve_home_rel(rel: str, label: str) -> str:
@@ -994,6 +1189,64 @@ def _mac_probe_ssh(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
     return _item_res("ssh.remote_login", "ok", f"sshd on ({ak})")
 
 
+def _apply_authorized_key_local(user: str, pubkey: str) -> None:
+    home = user_home_dir(user)
+    ssh_dir = os.path.join(home, ".ssh")
+    ak = os.path.join(ssh_dir, "authorized_keys")
+    if os.path.lexists(ak):
+        st0 = os.lstat(ak)
+        if stat.S_ISLNK(st0.st_mode) or not stat.S_ISREG(st0.st_mode):
+            raise RuntimeError(f"refusing symlink or non-regular authorized_keys file {ak}")
+    _makedirs_owned_under_home_local(ssh_dir, home, leaf_mode=0o700, ancestor_mode=0o755)
+    dir_fd = _open_dir_nofollow(ssh_dir)
+    try:
+        st = _stat_in_dir_nofollow(dir_fd, "authorized_keys")
+        existing = ""
+        if st is not None:
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise RuntimeError(f"refusing symlink or non-regular authorized_keys file {ak}")
+            rfd = os.open("authorized_keys", os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
+            fst = os.fstat(rfd)
+            if not stat.S_ISREG(fst.st_mode):
+                os.close(rfd)
+                raise RuntimeError(f"refusing non-regular authorized_keys file {ak}")
+            if (fst.st_mode & 0o077) != 0:
+                os.fchmod(rfd, 0o600)
+            with os.fdopen(rfd, "r", encoding="utf-8") as rf:
+                existing = rf.read()
+        if pubkey not in [ln.strip() for ln in existing.splitlines()]:
+            new_body = existing
+            if new_body and not new_body.endswith("\n"):
+                new_body += "\n"
+            new_body += pubkey + "\n"
+            cflags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+            if st is None:
+                fd = os.open("authorized_keys", cflags, 0o600, dir_fd=dir_fd)
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as wf:
+                    wf.write(new_body)
+                    wf.flush()
+                    os.fsync(wf.fileno())
+            else:
+                tmp_name = f".authorized_keys.tmp.{secrets.token_hex(6)}"
+                tfd = os.open(tmp_name, cflags, 0o600, dir_fd=dir_fd)
+                try:
+                    os.fchmod(tfd, 0o600)
+                    with os.fdopen(tfd, "w", encoding="utf-8") as tf:
+                        tf.write(new_body)
+                        tf.flush()
+                        os.fsync(tf.fileno())
+                    os.rename(tmp_name, "authorized_keys", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                except Exception:
+                    try:
+                        os.unlink(tmp_name, dir_fd=dir_fd)
+                    except OSError:
+                        pass
+                    raise
+    finally:
+        os.close(dir_fd)
+
+
 def _apply_authorized_key(req: Dict[str, Any], ctx: Dict[str, Any]) -> Optional[str]:
     pubkey = (req.get("ssh_public_key") or "").strip()
     if not pubkey:
@@ -1001,24 +1254,13 @@ def _apply_authorized_key(req: Dict[str, Any], ctx: Dict[str, Any]) -> Optional[
     if "\n" in pubkey or "\r" in pubkey:
         return "refusing multi-line ssh_public_key"
     user = ctx["user"]
-    home = user_home_dir(user)
-    ssh_dir = os.path.join(home, ".ssh")
-    ak = os.path.join(ssh_dir, "authorized_keys")
-    os.makedirs(ssh_dir, mode=0o700, exist_ok=True)
-    existing = ""
-    if os.path.isfile(ak):
-        with open(ak, encoding="utf-8") as f:
-            existing = f.read()
-    if pubkey not in [ln.strip() for ln in existing.splitlines()]:
-        with open(ak, "a", encoding="utf-8") as f:
-            if existing and not existing.endswith("\n"):
-                f.write("\n")
-            f.write(pubkey + "\n")
-    os.chmod(ssh_dir, 0o700)
-    os.chmod(ak, 0o600)
-    grp_name = user_primary_group(user)
-    if current_user_name() == "root":
-        run_cmd(["chown", "-R", f"{user}:{grp_name}", ssh_dir])
+    try:
+        if _need_privilege_drop(user):
+            _run_as_dropped_user_op(user, "apply-authorized-key", {"user": user, "pubkey": pubkey})
+        else:
+            _apply_authorized_key_local(user, pubkey)
+    except Exception as exc:
+        return str(exc)
     return None
 
 
@@ -1232,7 +1474,17 @@ def _security_quote(arg: str) -> str:
 
 
 def _run_security_interactive(cmd_line: str, timeout: float = 30.0) -> subprocess.CompletedProcess:
-    return run_cmd(["security", "-i"], timeout=timeout, stdin_text=cmd_line + "\n")
+    p = run_cmd(["security", "-i"], timeout=timeout, stdin_text=cmd_line + "\n")
+    if p.returncode == 0:
+        combined = f"{p.stderr or ''}\n{p.stdout or ''}"
+        if re.search(r"(?:^|\n)\s*(?:security:\s|[^:\n]+:\s+returned\s+-?[1-9]\d*\b)", combined):
+            return subprocess.CompletedProcess(
+                p.args,
+                1,
+                p.stdout,
+                p.stderr or "security -i reported subcommand error",
+            )
+    return p
 
 
 def _signing_keychain_paths(user: str) -> Tuple[str, str]:
@@ -1245,30 +1497,77 @@ def _signing_keychain_paths(user: str) -> Tuple[str, str]:
 
 
 def _read_or_create_signing_passphrase(pw_path: str, user: str) -> str:
-    if os.path.isfile(pw_path):
-        with open(pw_path, encoding="utf-8") as f:
-            val = f.read().strip()
-        if val:
-            return _validate_hex_pw(val, "existing signing passphrase")
+    if _need_privilege_drop(user):
+        res = _run_as_dropped_user_op(
+            user,
+            "ensure-signing-passphrase",
+            {"pw_path": pw_path, "user": user},
+        )
+        return _validate_hex_pw(str(res.get("passphrase") or ""), "signing passphrase")
     home = user_home_dir(user)
-    pw_dir = os.path.dirname(pw_path)
-    _makedirs_owned_under_home(pw_dir, home, user, leaf_mode=0o700, ancestor_mode=0o755)
-    pw = secrets.token_hex(24)
-    fd = os.open(pw_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(pw + "\n")
-    os.chmod(pw_path, 0o600)
-    if current_user_name() == "root" and user and user != "root":
-        grp_name = user_primary_group(user)
-        run_cmd(["chown", f"{user}:{grp_name}", pw_dir, pw_path])
-    return pw
+    val, _ = _read_or_create_secret_file_local(
+        pw_path,
+        home,
+        validator=lambda s: _validate_hex_pw(s, "existing signing passphrase"),
+    )
+    return val
 
 
-def _unlock_signing_keychain(user: str) -> Tuple[Optional[str], str]:
+def _check_regular_no_symlink(path: str, label: str) -> Optional[str]:
+    if not os.path.lexists(path):
+        return None
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return f"refusing symlink or non-regular {label} {path}"
+    return None
+
+
+def _check_no_symlink_ancestors_under(home: str, path: str, label: str) -> Optional[str]:
+    home_abs = os.path.abspath(home)
+    path_abs = os.path.abspath(path)
+    if path_abs != home_abs and path_abs.startswith(home_abs + os.sep):
+        rel = os.path.relpath(path_abs, home_abs)
+        cur = home_abs
+        for part in rel.split(os.sep):
+            cur = os.path.join(cur, part)
+            if os.path.lexists(cur):
+                st = os.lstat(cur)
+                if stat.S_ISLNK(st.st_mode):
+                    return f"refusing symlink {label} component {cur}"
+    return None
+
+
+def _fchmod_regular_nofollow(path: str, mode: int, label: str) -> None:
+    err = _check_regular_no_symlink(path, label)
+    if err:
+        raise RuntimeError(err)
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise RuntimeError(f"refusing non-regular {label} {path}")
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
+def _unlock_signing_keychain_local(user: str) -> Tuple[Optional[str], str]:
     kc_path, pw_path = _signing_keychain_paths(user)
+    home = user_home_dir(user)
+    for p_chk, lbl in ((kc_path, "signing keychain"), (pw_path, "signing passphrase file")):
+        anc_err = _check_no_symlink_ancestors_under(home, p_chk, lbl)
+        if anc_err:
+            return anc_err, ""
+    kc_err = _check_regular_no_symlink(kc_path, "signing keychain")
+    if kc_err:
+        return kc_err, ""
+    pw_err = _check_regular_no_symlink(pw_path, "signing passphrase file")
+    if pw_err:
+        return pw_err, ""
     if not (os.path.isfile(kc_path) and os.path.isfile(pw_path)):
         return None, ""
-    with open(pw_path, encoding="utf-8") as f:
+    fd = os.open(pw_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "r", encoding="utf-8") as f:
         pw = f.read().strip()
     if not pw:
         return f"empty signing keychain passphrase at {pw_path}", ""
@@ -1280,6 +1579,13 @@ def _unlock_signing_keychain(user: str) -> Tuple[Optional[str], str]:
     if p.returncode != 0:
         return f"security unlock-keychain {kc_path} failed: {(p.stderr or p.stdout).strip()}", ""
     return None, kc_path
+
+
+def _unlock_signing_keychain(user: str) -> Tuple[Optional[str], str]:
+    if _need_privilege_drop(user):
+        res = _run_as_dropped_user_op(user, "unlock-signing-keychain", {"user": user})
+        return res.get("err"), str(res.get("kc_path") or "")
+    return _unlock_signing_keychain_local(user)
 
 
 def _identity_exists_in_keychain(identity: str, kc_path: str = "") -> bool:
@@ -1299,26 +1605,25 @@ def _identity_exists_in_keychain(identity: str, kc_path: str = "") -> bool:
     return False
 
 
-def ensure_local_signing_identity(
+def _ensure_local_signing_identity_local(
     user: str,
     identity_name: str = DEFAULT_SIGN_IDENTITY_NAME,
-    trust_system: bool = False,
 ) -> Tuple[Optional[str], str, str]:
-    """Non-interactively ensure a self-signed macOS code signing identity exists & is unlocked."""
-    del trust_system  # Never mutate /Library/Keychains/System.keychain.
-    if host_os() != "Darwin":
-        return None, "", ""
-    if not shutil.which("security") or not shutil.which("openssl"):
-        return "security and openssl are required to create local signing identity", identity_name, ""
-
     kc_path, pw_path = _signing_keychain_paths(user)
-    unlock_err, unlocked_kc = _unlock_signing_keychain(user)
+    kc_err = _check_regular_no_symlink(kc_path, "signing keychain")
+    if kc_err:
+        return kc_err, identity_name, ""
+    pw_err = _check_regular_no_symlink(pw_path, "signing passphrase file")
+    if pw_err:
+        return pw_err, identity_name, ""
+
+    unlock_err, unlocked_kc = _unlock_signing_keychain_local(user)
     if unlock_err:
         return unlock_err, identity_name, ""
 
     if _identity_exists_in_keychain(identity_name, unlocked_kc):
-        if unlocked_kc and os.path.isfile(unlocked_kc):
-            os.chmod(unlocked_kc, 0o600)
+        if unlocked_kc and os.path.lexists(unlocked_kc):
+            _fchmod_regular_nofollow(unlocked_kc, 0o600, "signing keychain")
         return None, identity_name, unlocked_kc
 
     if not unlocked_kc and _identity_exists_in_keychain(identity_name):
@@ -1327,16 +1632,19 @@ def ensure_local_signing_identity(
     pw = _read_or_create_signing_passphrase(pw_path, user)
     home = user_home_dir(user)
     kc_dir = os.path.dirname(kc_path)
-    _makedirs_owned_under_home(kc_dir, home, user, leaf_mode=0o755, ancestor_mode=0o755)
-    if not os.path.isfile(kc_path):
+    _makedirs_owned_under_home_local(kc_dir, home, leaf_mode=0o755, ancestor_mode=0o755)
+    kc_err2 = _check_regular_no_symlink(kc_path, "signing keychain")
+    if kc_err2:
+        return kc_err2, identity_name, ""
+    if not os.path.lexists(kc_path):
         p_ck = _run_security_interactive(
             f"create-keychain -p {pw} {_security_quote(kc_path)}",
             timeout=15.0,
         )
         if p_ck.returncode != 0:
             return f"security create-keychain failed: {(p_ck.stderr or p_ck.stdout).strip()}", identity_name, ""
-    if os.path.isfile(kc_path):
-        os.chmod(kc_path, 0o600)
+    if os.path.lexists(kc_path):
+        _fchmod_regular_nofollow(kc_path, 0o600, "signing keychain")
     run_cmd(["security", "set-keychain-settings", "-t", "3600", "-l", kc_path], timeout=15.0)
     p_ul = _run_security_interactive(
         f"unlock-keychain -p {pw} {_security_quote(kc_path)}",
@@ -1411,15 +1719,36 @@ def ensure_local_signing_identity(
     finally:
         shutil.rmtree(td, ignore_errors=True)
 
-    if os.path.isfile(kc_path):
-        os.chmod(kc_path, 0o600)
-    if current_user_name() == "root" and user and user != "root":
-        grp_name = user_primary_group(user)
-        run_cmd(["chown", f"{user}:{grp_name}", kc_path])
+    if os.path.lexists(kc_path):
+        _fchmod_regular_nofollow(kc_path, 0o600, "signing keychain")
 
     if not _identity_exists_in_keychain(identity_name, kc_path):
         return f"created signing certificate {identity_name!r} but codesigning identity not visible in {kc_path}", identity_name, kc_path
     return None, identity_name, kc_path
+
+
+def ensure_local_signing_identity(
+    user: str,
+    identity_name: str = DEFAULT_SIGN_IDENTITY_NAME,
+    trust_system: bool = False,
+) -> Tuple[Optional[str], str, str]:
+    """Non-interactively ensure a self-signed macOS code signing identity exists & is unlocked."""
+    del trust_system  # Never mutate /Library/Keychains/System.keychain.
+    if host_os() != "Darwin":
+        return None, "", ""
+    if not shutil.which("security") or not shutil.which("openssl"):
+        return "security and openssl are required to create local signing identity", identity_name, ""
+    if _need_privilege_drop(user):
+        try:
+            res = _run_as_dropped_user_op(
+                user,
+                "ensure-signing-identity",
+                {"user": user, "identity_name": identity_name},
+            )
+            return res.get("err"), str(res.get("identity_name") or identity_name), str(res.get("kc_path") or "")
+        except Exception as exc:
+            return str(exc), identity_name, ""
+    return _ensure_local_signing_identity_local(user, identity_name=identity_name)
 
 
 def _mac_probe_signing(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
@@ -1428,10 +1757,26 @@ def _mac_probe_signing(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, An
         return _item_res("macos.signing", "info", "ad-hoc signing requested (-)")
     target_id = DEFAULT_SIGN_IDENTITY_NAME if req_id in ("", "auto") else req_id
     user = ctx["user"]
-    _, kc_path = _unlock_signing_keychain(user)
-    if _identity_exists_in_keychain(target_id, kc_path):
-        loc = kc_path or "user keychain"
-        return _item_res("macos.signing", "ok", f"{target_id} ({loc})")
+    if _need_privilege_drop(user):
+        try:
+            res = _run_as_dropped_user_op(
+                user,
+                "probe-signing",
+                {"user": user, "target_id": target_id},
+            )
+            if res.get("found"):
+                return _item_res("macos.signing", "ok", f"{target_id} ({res.get('loc') or 'user keychain'})")
+            if res.get("err"):
+                return _item_res("macos.signing", "fail", str(res["err"]), target_id)
+        except Exception as exc:
+            return _item_res("macos.signing", "fail", str(exc), target_id)
+    else:
+        unlock_err, kc_path = _unlock_signing_keychain_local(user)
+        if unlock_err:
+            return _item_res("macos.signing", "fail", unlock_err, target_id)
+        if _identity_exists_in_keychain(target_id, kc_path):
+            loc = kc_path or "user keychain"
+            return _item_res("macos.signing", "ok", f"{target_id} ({loc})")
     return _item_res(
         "macos.signing",
         "warn",
@@ -1447,7 +1792,7 @@ def _mac_apply_signing(req: Dict[str, Any], ctx: Dict[str, Any]) -> Optional[str
     if req_id == "-":
         return None
     target_id = DEFAULT_SIGN_IDENTITY_NAME if req_id in ("", "auto") else req_id
-    if target_id != DEFAULT_SIGN_IDENTITY_NAME and _identity_exists_in_keychain(target_id):
+    if target_id != DEFAULT_SIGN_IDENTITY_NAME and not _need_privilege_drop(ctx["user"]) and _identity_exists_in_keychain(target_id):
         return None
     err, _, _ = ensure_local_signing_identity(
         ctx["user"],
@@ -1466,39 +1811,23 @@ def _unlock_token_path(user: str) -> str:
 
 def _ensure_unlock_token(user: str) -> str:
     tok_path = _unlock_token_path(user)
+    if _need_privilege_drop(user):
+        res = _run_as_dropped_user_op(
+            user,
+            "ensure-unlock-token",
+            {"user": user, "tok_path": tok_path},
+        )
+        return str(res.get("tok_path") or tok_path)
     home = user_home_dir(user)
-    tok_dir = os.path.dirname(tok_path)
-    _makedirs_owned_under_home(tok_dir, home, user, leaf_mode=0o700, ancestor_mode=0o755)
-    if os.path.lexists(tok_path):
-        st = os.lstat(tok_path)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            raise RuntimeError(f"refusing non-regular unlock token file {tok_path}")
-        with open(tok_path, encoding="utf-8") as f:
-            existing = f.read().strip()
-        if existing:
-            os.chmod(tok_path, 0o600)
-            if current_user_name() == "root" and user and user != "root":
-                grp_name = user_primary_group(user)
-                run_cmd(["chown", f"{user}:{grp_name}", tok_path])
-            return tok_path
-    tok = secrets.token_hex(24)
-    flags = os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(tok_path, flags, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(tok + "\n")
-        f.flush()
-        os.fsync(f.fileno())
-    os.chmod(tok_path, 0o600)
-    if current_user_name() == "root" and user and user != "root":
-        grp_name = user_primary_group(user)
-        p = run_cmd(["chown", f"{user}:{grp_name}", tok_path])
-        if p.returncode != 0:
-            raise RuntimeError(f"chown {user}:{grp_name} {tok_path} failed: {(p.stderr or p.stdout).strip()}")
+    _read_or_create_secret_file_local(tok_path, home)
     return tok_path
 
 
-def _probe_unlock_token(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
-    tok_path = _unlock_token_path(ctx["user"])
+def _probe_unlock_token_local(tok_path: str, home: str = "") -> Dict[str, Any]:
+    if home:
+        anc_err = _check_no_symlink_ancestors_under(home, tok_path, "unlock token")
+        if anc_err:
+            return _item_res("security.unlock_token", "fail", anc_err, tok_path)
     if not os.path.lexists(tok_path):
         return _item_res(
             "security.unlock_token",
@@ -1521,12 +1850,33 @@ def _probe_unlock_token(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, A
             fix="run: ./vision provision",
         )
     try:
-        with open(tok_path, encoding="utf-8") as f:
+        fd = os.open(tok_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            os.close(fd)
+            return _item_res("security.unlock_token", "fail", "non-regular file", tok_path)
+        with os.fdopen(fd, encoding="utf-8") as f:
             if not f.read().strip():
                 return _item_res("security.unlock_token", "warn", "empty", "non-empty token", fix="run: ./vision provision")
     except OSError as exc:
         return _item_res("security.unlock_token", "fail", str(exc), tok_path)
     return _item_res("security.unlock_token", "ok", tok_path)
+
+
+def _probe_unlock_token(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
+    tok_path = _unlock_token_path(ctx["user"])
+    home = user_home_dir(ctx["user"])
+    if _need_privilege_drop(ctx["user"]):
+        try:
+            res = _run_as_dropped_user_op(
+                ctx["user"],
+                "probe-unlock-token",
+                {"tok_path": tok_path, "home": home},
+            )
+            return res["item"]
+        except Exception as exc:
+            return _item_res("security.unlock_token", "fail", str(exc), tok_path)
+    return _probe_unlock_token_local(tok_path, home=home)
 
 
 def _apply_unlock_token(req: Dict[str, Any], ctx: Dict[str, Any]) -> Optional[str]:
@@ -2337,19 +2687,47 @@ def verb_confirm_network(req: Dict[str, Any]) -> Dict[str, Any]:
                 "actual": actual,
             }
     home, _ = _resolve_ack_user_home_and_uid(user)
-    _makedirs_owned_under_home(ack_dir, home, user, leaf_mode=0o700, ancestor_mode=0o755)
-    if os.path.lexists(ack_path):
-        st = os.lstat(ack_path)
-        if not stat.S_ISREG(st.st_mode):
-            return {"ok": False, "confirmed": False, "error": f"refusing non-regular ack file {ack_path}"}
-    flags = os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(ack_path, flags, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(tx_id + "\n")
-        f.flush()
-        os.fsync(f.fileno())
-    os.chmod(ack_path, 0o600)
+    if _need_privilege_drop(user):
+        _run_as_dropped_user_op(
+            user,
+            "write-net-ack",
+            {"user": user, "tx_id": tx_id, "ack_path": ack_path, "ack_dir": ack_dir},
+        )
+    else:
+        _write_net_ack_local(home, ack_dir, ack_path, tx_id)
     return {"ok": True, "confirmed": True, "tx_id": tx_id, "actual": actual}
+
+
+def _write_net_ack_local(home: str, ack_dir: str, ack_path: str, tx_id: str) -> None:
+    if os.path.lexists(ack_path):
+        st0 = os.lstat(ack_path)
+        if stat.S_ISLNK(st0.st_mode) or not stat.S_ISREG(st0.st_mode):
+            raise RuntimeError(f"refusing non-regular ack file {ack_path}")
+    _makedirs_owned_under_home_local(ack_dir, home, leaf_mode=0o700, ancestor_mode=0o755)
+    dir_fd = _open_dir_nofollow(ack_dir)
+    base_name = os.path.basename(ack_path)
+    try:
+        st = _stat_in_dir_nofollow(dir_fd, base_name)
+        if st is not None and (stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode)):
+            raise RuntimeError(f"refusing non-regular ack file {ack_path}")
+        tmp_name = f".{base_name}.tmp.{secrets.token_hex(6)}"
+        cflags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(tmp_name, cflags, 0o600, dir_fd=dir_fd)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(tx_id + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.rename(tmp_name, base_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except Exception:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(dir_fd)
 
 
 # --- Atomic bundle assembly, codesigning, install, rollback ------------------
@@ -2906,9 +3284,11 @@ def _macos_plist_path(user: str) -> str:
     return os.path.join(user_home_dir(user), "Library", "LaunchAgents", f"{LABEL_MACOS}.plist")
 
 
-def _write_macos_launch_agent(user: str, prefix: str) -> str:
+def _write_macos_launch_agent_local(user: str, prefix: str) -> str:
     plist_path = _macos_plist_path(user)
-    os.makedirs(os.path.dirname(plist_path), mode=0o755, exist_ok=True)
+    plist_dir = os.path.dirname(plist_path)
+    plist_name = os.path.basename(plist_path)
+    _makedirs_owned_under_home_local(plist_dir, user_home_dir(user), leaf_mode=0o755, ancestor_mode=0o755)
     plist_data = {
         "Label": LABEL_MACOS,
         "LimitLoadToSessionType": "Aqua",
@@ -2924,12 +3304,37 @@ def _write_macos_launch_agent(user: str, prefix: str) -> str:
             "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
         },
     }
-    tmp = f"{plist_path}.tmp.{secrets.token_hex(4)}"
-    with open(tmp, "wb") as f:
-        plistlib.dump(plist_data, f, fmt=plistlib.FMT_XML, sort_keys=True)
-    os.chmod(tmp, 0o644)
-    os.replace(tmp, plist_path)
+    dir_fd = _open_dir_nofollow(plist_dir)
+    try:
+        st = _stat_in_dir_nofollow(dir_fd, plist_name)
+        if st is not None and (stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode)):
+            raise RuntimeError(f"refusing non-regular LaunchAgent plist {plist_path}")
+        tmp_name = f".{plist_name}.tmp.{secrets.token_hex(4)}"
+        cflags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(tmp_name, cflags, 0o644, dir_fd=dir_fd)
+        try:
+            os.fchmod(fd, 0o644)
+            with os.fdopen(fd, "wb") as f:
+                plistlib.dump(plist_data, f, fmt=plistlib.FMT_XML, sort_keys=True)
+                f.flush()
+                os.fsync(f.fileno())
+            os.rename(tmp_name, plist_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except Exception:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(dir_fd)
     return plist_path
+
+
+def _write_macos_launch_agent(user: str, prefix: str) -> str:
+    if _need_privilege_drop(user):
+        res = _run_as_dropped_user_op(user, "write-launch-agent", {"user": user, "prefix": prefix})
+        return str(res.get("plist_path") or _macos_plist_path(user))
+    return _write_macos_launch_agent_local(user, prefix)
 
 
 def _write_linux_systemd_unit(user: str, prefix: str) -> str:
@@ -3153,6 +3558,21 @@ def _check_functional_api_state(
     return None
 
 
+def _classify_verify_failure(err_msg: str) -> str:
+    low = err_msg.lower()
+    if "nt4 not connected" in low:
+        return "nt_unreachable"
+    if "os_fault=permission_denied" in low:
+        return "camera_tcc_permission_denied"
+    if "camera " in low or "cameras" in low:
+        return "camera_fault"
+    if "old process pid=" in low:
+        return "process_stale"
+    if "bundle" in low or "binary_sha256" in low:
+        return "bundle_mismatch"
+    return "service_unhealthy"
+
+
 def verb_verify_service(req: Dict[str, Any]) -> Dict[str, Any]:
     """Poll /api/state after restart and verify bundle identity, cameras, NT4, and auto-rollback."""
     prefix = validate_prefix(req.get("prefix") or "/opt/frc-vision")
@@ -3176,7 +3596,13 @@ def verb_verify_service(req: Dict[str, Any]) -> Dict[str, Any]:
         )
 
     def _fail_with_optional_rollback(err_msg: str) -> Dict[str, Any]:
-        out: Dict[str, Any] = {"ok": False, "error": err_msg, "manifest": manifest, "rolled_back": False}
+        out: Dict[str, Any] = {
+            "ok": False,
+            "error": err_msg,
+            "failure_kind": _classify_verify_failure(err_msg),
+            "manifest": manifest,
+            "rolled_back": False,
+        }
         if auto_rollback and os.path.lexists(os.path.join(prefix, "previous")):
             rb = verb_rollback({"prefix": prefix, "user": user, "port": port, "force": True})
             out["rollback"] = rb
@@ -3222,8 +3648,34 @@ def verb_verify_service(req: Dict[str, Any]) -> Dict[str, Any]:
                     allow_no_nt=allow_no_nt,
                 )
                 if func_err is None:
+                    unverified_reasons: List[str] = []
+                    if allow_no_camera:
+                        cam_err = _check_functional_api_state(
+                            state,
+                            expected_bundle_id="",
+                            expected_binary_sha256="",
+                            allow_no_camera=False,
+                            expected_nt_address="",
+                            allow_no_nt=True,
+                        )
+                        if cam_err:
+                            unverified_reasons.append(cam_err)
+                    if allow_no_nt and expected_nt_address:
+                        nt_err = _check_functional_api_state(
+                            state,
+                            expected_bundle_id="",
+                            expected_binary_sha256="",
+                            allow_no_camera=True,
+                            expected_nt_address=expected_nt_address,
+                            allow_no_nt=False,
+                        )
+                        if nt_err:
+                            unverified_reasons.append(nt_err)
+                    ver_status = "installed_unverified" if unverified_reasons else "verified"
                     return {
                         "ok": True,
+                        "verification_status": ver_status,
+                        "unverified_reasons": unverified_reasons,
                         "runtime": rt,
                         "manifest": manifest,
                         "live_state": state,
@@ -3380,8 +3832,87 @@ VERBS: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
 }
 
 
+def _handle_user_op_cli(op: str) -> int:
+    try:
+        raw = sys.stdin.read()
+        payload = json.loads(raw) if raw.strip() else {}
+        if not isinstance(payload, dict):
+            raise ValueError("user-op payload must be a JSON object")
+        out: Dict[str, Any] = {"ok": True}
+        if op == "makedirs":
+            _makedirs_owned_under_home_local(
+                str(payload["target_dir"]),
+                str(payload["home"]),
+                leaf_mode=int(payload.get("leaf_mode", 0o700)),
+                ancestor_mode=int(payload.get("ancestor_mode", 0o755)),
+            )
+        elif op == "ensure-signing-passphrase":
+            pw_path = str(payload["pw_path"])
+            user = validate_user(str(payload["user"]))
+            pw, _ = _read_or_create_secret_file_local(
+                pw_path,
+                user_home_dir(user),
+                validator=lambda s: _validate_hex_pw(s, "existing signing passphrase"),
+            )
+            out["passphrase"] = pw
+        elif op == "ensure-unlock-token":
+            user = validate_user(str(payload["user"]))
+            tok_path = str(payload.get("tok_path") or _unlock_token_path(user))
+            _read_or_create_secret_file_local(tok_path, user_home_dir(user))
+            out["tok_path"] = tok_path
+        elif op == "probe-unlock-token":
+            out["item"] = _probe_unlock_token_local(
+                str(payload["tok_path"]),
+                home=str(payload.get("home") or ""),
+            )
+        elif op == "unlock-signing-keychain":
+            user = validate_user(str(payload["user"]))
+            err, kc_path = _unlock_signing_keychain_local(user)
+            out["err"] = err
+            out["kc_path"] = kc_path
+        elif op == "ensure-signing-identity":
+            user = validate_user(str(payload["user"]))
+            ident = str(payload.get("identity_name") or DEFAULT_SIGN_IDENTITY_NAME)
+            err, used_id, kc_path = _ensure_local_signing_identity_local(user, identity_name=ident)
+            out["err"] = err
+            out["identity_name"] = used_id
+            out["kc_path"] = kc_path
+        elif op == "probe-signing":
+            user = validate_user(str(payload["user"]))
+            target_id = str(payload["target_id"])
+            err, kc_path = _unlock_signing_keychain_local(user)
+            if err:
+                out["err"] = err
+                out["found"] = False
+            else:
+                out["found"] = _identity_exists_in_keychain(target_id, kc_path)
+                out["loc"] = kc_path or "user keychain"
+        elif op == "apply-authorized-key":
+            user = validate_user(str(payload["user"]))
+            _apply_authorized_key_local(user, str(payload["pubkey"]))
+        elif op == "write-net-ack":
+            user = validate_user(str(payload["user"]))
+            home, _ = _resolve_ack_user_home_and_uid(user)
+            _write_net_ack_local(home, str(payload["ack_dir"]), str(payload["ack_path"]), str(payload["tx_id"]))
+        elif op == "write-launch-agent":
+            user = validate_user(str(payload["user"]))
+            prefix = validate_prefix(str(payload["prefix"]))
+            out["plist_path"] = _write_macos_launch_agent_local(user, prefix)
+        else:
+            raise ValueError(f"unknown _user-op {op!r}")
+        sys.stdout.write(json.dumps(out))
+        sys.stdout.flush()
+        return 0
+    except Exception as exc:
+        sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}))
+        sys.stdout.flush()
+        return 1
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     args_list = sys.argv[1:] if argv is None else argv
+    if len(args_list) >= 2 and args_list[0] == "_user-op":
+        return _handle_user_op_cli(args_list[1])
     if len(args_list) >= 3 and args_list[0] == "_rollback-network":
         return _run_rollback_timer(args_list[1], int(args_list[2]))
     if len(args_list) >= 4 and args_list[0] == "_commit-network":

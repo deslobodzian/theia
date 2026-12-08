@@ -1015,10 +1015,10 @@ class MacosAppBundleSigningAndVerifyTest(unittest.TestCase):
                 "VISION_SIGNING_PASS_FILE": pw_file,
                 "VISION_HOME_OVERRIDE": td,
                 "VISION_UID_OVERRIDE": "501",
-                "VISION_CURRENT_USER_OVERRIDE": "root",
+                "VISION_GID_OVERRIDE": "20",
+                "VISION_CURRENT_USER_OVERRIDE": "vision",
             }), mock.patch.object(agent.shutil, "which", return_value="/usr/bin/tool"), \
-                mock.patch.object(agent, "user_primary_group", return_value="staff"), \
-                mock.patch.object(agent.os, "geteuid", return_value=0), \
+                mock.patch.object(agent.os, "geteuid", return_value=501), \
                 mock.patch.object(agent, "run_cmd", side_effect=_fake_run):
                 err, ident, used_kc = agent.ensure_local_signing_identity("vision")
             self.assertIsNone(err)
@@ -1030,10 +1030,11 @@ class MacosAppBundleSigningAndVerifyTest(unittest.TestCase):
                 pw_val = f.read().strip()
 
             # Never mutate System.keychain, never call add-trusted-cert, never add to search list,
-            # and never pass passphrases on process argv.
+            # never call chown, and never pass passphrases on process argv.
             self.assertFalse(any("System.keychain" in " ".join(c) for c in seen_argv))
             self.assertFalse(any("add-trusted-cert" in c for c in seen_argv))
             self.assertFalse(any("list-keychains" in c for c in seen_argv))
+            self.assertFalse(any(c and c[0] == "chown" for c in seen_argv))
             self.assertFalse(any(pw_val in " ".join(c) for c in seen_argv))
             self.assertFalse(any("-P" in c for c in seen_argv))
             self.assertTrue(any("create-keychain -p " in s for s in seen_stdin))
@@ -1042,13 +1043,35 @@ class MacosAppBundleSigningAndVerifyTest(unittest.TestCase):
             self.assertTrue(any(c[:2] == ["openssl", "req"] for c in seen_argv))
             self.assertTrue(any(c[:2] == ["openssl", "pkcs12"] for c in seen_argv))
 
-            # Verify ~/.config AND ~/.config/frc-vision were chowned to vision:staff under root/sudo.
-            chown_calls = [c for c in seen_argv if c and c[0] == "chown"]
-            chowned_paths = {p for c in chown_calls for p in c[2:]}
-            self.assertIn(os.path.join(td, ".config"), chowned_paths)
-            self.assertIn(os.path.join(td, ".config", "frc-vision"), chowned_paths)
-            self.assertIn(pw_file, chowned_paths)
-            self.assertIn(kc, chowned_paths)
+            # Under root, ensure_local_signing_identity MUST drop privileges via _user-op (never chown as root).
+            dropped_calls = []
+
+            def _fake_root_drop(argv, **kw):
+                dropped_calls.append((list(argv), kw.get("user"), kw.get("group"), kw.get("extra_groups")))
+                return mock.MagicMock(
+                    returncode=0,
+                    stdout=json.dumps({"ok": True, "err": None, "identity_name": "FRC Vision Local Signer", "kc_path": kc}),
+                    stderr="",
+                )
+
+            with mock.patch.dict(os.environ, {
+                "VISION_HOST_OS_OVERRIDE": "Darwin",
+                "VISION_SIGNING_KEYCHAIN": kc,
+                "VISION_SIGNING_PASS_FILE": pw_file,
+                "VISION_HOME_OVERRIDE": td,
+                "VISION_UID_OVERRIDE": "501",
+                "VISION_GID_OVERRIDE": "20",
+                "VISION_CURRENT_USER_OVERRIDE": "root",
+            }), mock.patch.object(agent.shutil, "which", return_value="/usr/bin/tool"), \
+                mock.patch.object(agent.os, "geteuid", return_value=0), \
+                mock.patch.object(agent, "run_cmd", side_effect=_fake_root_drop):
+                err_r, ident_r, used_kc_r = agent.ensure_local_signing_identity("vision")
+            self.assertIsNone(err_r)
+            self.assertEqual(ident_r, "FRC Vision Local Signer")
+            self.assertEqual(used_kc_r, kc)
+            self.assertEqual(len(dropped_calls), 1)
+            self.assertEqual(dropped_calls[0][0][-2:], ["_user-op", "ensure-signing-identity"])
+            self.assertEqual(dropped_calls[0][1:], (501, 20, []))
 
             # Non-root user keychain cert where -v hides (CSSMERR_TP_NOT_TRUSTED) still succeeds via fallback!
             def _fake_untrusted_run(argv, **_kw):
@@ -1379,6 +1402,225 @@ class P1M2DeployHardeningTests(unittest.TestCase):
                         break
                 with self.assertRaises(ProcessLookupError):
                     os.kill(gpid, 0)
+
+
+class PrivilegeDropAndSymlinkSafetyTests(unittest.TestCase):
+    def _run_user_op_in_child_without_setuid(self, recorded_drops):
+        def _fake_run(argv, **kw):
+            recorded_drops.append((list(argv), kw.get("user"), kw.get("group"), kw.get("extra_groups")))
+            self.assertNotEqual(argv[0], "chown", "root must never run chown on user home files")
+            if len(argv) >= 3 and argv[-2] == "_user-op":
+                # Execute the real _user-op child without uid/gid switch (test runs unprivileged).
+                return subprocess.run(
+                    argv,
+                    input=kw.get("stdin_text"),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=kw.get("env"),
+                    check=False,
+                )
+            raise AssertionError(f"unexpected root command while touching user home: {argv}")
+        return _fake_run
+
+    def test_dangling_symlinks_for_signing_pass_and_unlock_token_are_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = os.path.join(td, "home")
+            outside = os.path.join(td, "outside")
+            cfg_dir = os.path.join(home, ".config", "frc-vision")
+            os.makedirs(cfg_dir)
+            os.makedirs(outside)
+
+            outside_pass = os.path.join(outside, "zshenv_pass")
+            outside_tok = os.path.join(outside, "zshenv_tok")
+            pw_link = os.path.join(cfg_dir, "signing-keychain.pass")
+            tok_link = os.path.join(cfg_dir, "unlock.token")
+            os.symlink(outside_pass, pw_link)
+            os.symlink(outside_tok, tok_link)
+
+            # 1. Direct non-root call refuses both dangling symlinks; target files are NOT created.
+            with mock.patch.dict(os.environ, {
+                "VISION_HOME_OVERRIDE": home,
+                "VISION_CURRENT_USER_OVERRIDE": "vision",
+                "VISION_SIGNING_PASS_FILE": pw_link,
+                "VISION_UNLOCK_TOKEN_FILE": tok_link,
+            }):
+                with self.assertRaises(RuntimeError):
+                    agent._read_or_create_signing_passphrase(pw_link, "vision")
+                with self.assertRaises(RuntimeError):
+                    agent._ensure_unlock_token("vision")
+            self.assertFalse(os.path.lexists(outside_pass))
+            self.assertFalse(os.path.lexists(outside_tok))
+
+            # 2. Root call MUST drop privileges via _user-op (user=501, group=20, extra_groups=[]),
+            #    refuse dangling symlinks, never call chown, and never create outside targets.
+            drops = []
+            with mock.patch.dict(os.environ, {
+                "VISION_HOME_OVERRIDE": home,
+                "VISION_UID_OVERRIDE": "501",
+                "VISION_GID_OVERRIDE": "20",
+                "VISION_CURRENT_USER_OVERRIDE": "root",
+                "VISION_SIGNING_PASS_FILE": pw_link,
+                "VISION_UNLOCK_TOKEN_FILE": tok_link,
+            }), mock.patch.object(agent, "run_cmd", side_effect=self._run_user_op_in_child_without_setuid(drops)):
+                with self.assertRaises(RuntimeError):
+                    agent._read_or_create_signing_passphrase(pw_link, "vision")
+                with self.assertRaises(RuntimeError):
+                    agent._ensure_unlock_token("vision")
+            self.assertEqual([d[0][-2:] for d in drops], [
+                ["_user-op", "ensure-signing-passphrase"],
+                ["_user-op", "ensure-unlock-token"],
+            ])
+            for _, uid, gid, extra in drops:
+                self.assertEqual((uid, gid, extra), (501, 20, []))
+            self.assertFalse(os.path.lexists(outside_pass))
+            self.assertFalse(os.path.lexists(outside_tok))
+
+    def test_symlinked_parent_dir_and_existing_target_and_keychain_symlink_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = os.path.join(td, "home")
+            outside = os.path.join(td, "outside")
+            os.makedirs(os.path.join(home, ".config"))
+            os.makedirs(outside)
+            existing_target = os.path.join(outside, "existing.txt")
+            with open(existing_target, "w", encoding="utf-8") as f:
+                f.write("deadbeef01234567\n")
+            os.chmod(existing_target, 0o644)
+
+            # Parent directory symlink ~/.config/frc-vision -> outside
+            cfg_link = os.path.join(home, ".config", "frc-vision")
+            os.symlink(outside, cfg_link)
+            drops = []
+            with mock.patch.dict(os.environ, {
+                "VISION_HOME_OVERRIDE": home,
+                "VISION_UID_OVERRIDE": "501",
+                "VISION_GID_OVERRIDE": "20",
+                "VISION_CURRENT_USER_OVERRIDE": "root",
+                "VISION_UNLOCK_TOKEN_FILE": os.path.join(cfg_link, "unlock.token"),
+            }), mock.patch.object(agent, "run_cmd", side_effect=self._run_user_op_in_child_without_setuid(drops)):
+                with self.assertRaises(RuntimeError):
+                    agent._makedirs_owned_under_home(cfg_link, home, "vision")
+                with self.assertRaises(RuntimeError):
+                    agent._ensure_unlock_token("vision")
+                probe_res = agent._probe_unlock_token({}, {"user": "vision"})
+                self.assertEqual(probe_res["status"], "fail")
+            self.assertFalse(os.path.lexists(os.path.join(outside, "unlock.token")))
+
+            # Leaf symlink to existing file is also refused and target mode/content untouched.
+            os.unlink(cfg_link)
+            os.makedirs(cfg_link)
+            pw_link = os.path.join(cfg_link, "signing-keychain.pass")
+            os.symlink(existing_target, pw_link)
+            with mock.patch.dict(os.environ, {
+                "VISION_HOME_OVERRIDE": home,
+                "VISION_CURRENT_USER_OVERRIDE": "vision",
+                "VISION_SIGNING_PASS_FILE": pw_link,
+            }):
+                with self.assertRaises(RuntimeError):
+                    agent._read_or_create_signing_passphrase(pw_link, "vision")
+            self.assertEqual(stat.S_IMODE(os.lstat(existing_target).st_mode), 0o644)
+            with open(existing_target, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "deadbeef01234567\n")
+
+            # Symlink at signing keychain path is refused without calling security.
+            kc_dir = os.path.join(home, "Library", "Keychains")
+            os.makedirs(kc_dir)
+            kc_link = os.path.join(kc_dir, "frc-vision-signing.keychain-db")
+            os.symlink(os.path.join(outside, "evil.keychain-db"), kc_link)
+            with mock.patch.dict(os.environ, {
+                "VISION_HOST_OS_OVERRIDE": "Darwin",
+                "VISION_HOME_OVERRIDE": home,
+                "VISION_CURRENT_USER_OVERRIDE": "vision",
+                "VISION_SIGNING_KEYCHAIN": kc_link,
+                "VISION_SIGNING_PASS_FILE": os.path.join(cfg_link, "real.pass"),
+            }), mock.patch.object(agent.shutil, "which", return_value="/usr/bin/tool"), \
+                mock.patch.object(agent, "run_cmd") as m_run:
+                err, _, _ = agent.ensure_local_signing_identity("vision")
+            self.assertIsNotNone(err)
+            self.assertIn("refusing symlink", err)
+            m_run.assert_not_called()
+
+    def test_security_interactive_fails_closed_on_zero_exit_with_error_output(self):
+        with mock.patch.object(
+            agent,
+            "run_cmd",
+            return_value=mock.MagicMock(
+                returncode=0,
+                stdout="",
+                stderr="security: SecKeychainUnlock /tmp/x: The specified keychain could not be found.\nunlock-keychain: returned -25294\n",
+            ),
+        ):
+            p = agent._run_security_interactive("unlock-keychain -p abc /tmp/x")
+            self.assertNotEqual(p.returncode, 0)
+
+    def test_verify_service_reports_installed_unverified_and_failure_kinds(self):
+        with tempfile.TemporaryDirectory() as td:
+            prefix = os.path.join(td, "opt", "frc-vision")
+            bdir = os.path.join(prefix, "bundles", "b1")
+            os.makedirs(bdir)
+            with open(os.path.join(bdir, "bundle_manifest.json"), "w", encoding="utf-8") as f:
+                json.dump({"bundle_id": "b1", "binary_sha256": "sha_b1"}, f)
+            os.symlink(os.path.join("bundles", "b1"), os.path.join(prefix, "current"))
+
+            srv = http.server.HTTPServer(("127.0.0.1", 0), _StateHandler)
+            port = srv.server_address[1]
+            thr = threading.Thread(target=srv.serve_forever, daemon=True)
+            thr.start()
+            try:
+                fresh_rt = {"manager": "launchd-agent", "aqua_session": True, "loaded": True, "running": True, "pid": 888}
+                _StateHandler.payload = {
+                    "bundle_id": "b1",
+                    "binary_sha256": "sha_b1",
+                    "match_lock": False,
+                    "system_health": {"process_uptime_s": 1.0},
+                    "cameras": [{
+                        "name": "cam0",
+                        "enabled": True,
+                        "status": "ok",
+                        "os_fault": "none",
+                        "frames_captured": 10,
+                        "frames_processed": 10,
+                    }],
+                    "nt4": {"enabled": True, "connected": False, "resolved_address": "10.56.87.2:5810"},
+                }
+                with mock.patch.object(agent, "service_runtime_state", return_value=fresh_rt):
+                    # Strict verification still fails and classifies nt_unreachable.
+                    res_strict = agent.verb_verify_service({
+                        "prefix": prefix, "user": "vision", "port": port,
+                        "expected_bundle_id": "b1", "expected_binary_sha256": "sha_b1",
+                        "expected_nt_address": "10.56.87.2:5810",
+                        "pre_pid": 111, "timeout_s": 0.2,
+                    })
+                    self.assertFalse(res_strict["ok"])
+                    self.assertEqual(res_strict["failure_kind"], "nt_unreachable")
+
+                    # With allow_no_nt=True while NT4 is disconnected -> installed_unverified.
+                    res_unv = agent.verb_verify_service({
+                        "prefix": prefix, "user": "vision", "port": port,
+                        "expected_bundle_id": "b1", "expected_binary_sha256": "sha_b1",
+                        "expected_nt_address": "10.56.87.2:5810",
+                        "allow_no_nt": True,
+                        "pre_pid": 111, "timeout_s": 0.4,
+                    })
+                    self.assertTrue(res_unv["ok"], res_unv)
+                    self.assertEqual(res_unv["verification_status"], "installed_unverified")
+                    self.assertTrue(any("nt4 not connected" in r for r in res_unv["unverified_reasons"]))
+
+                    # Once NT4 connects -> verified.
+                    _StateHandler.payload["nt4"]["connected"] = True
+                    res_ver = agent.verb_verify_service({
+                        "prefix": prefix, "user": "vision", "port": port,
+                        "expected_bundle_id": "b1", "expected_binary_sha256": "sha_b1",
+                        "expected_nt_address": "10.56.87.2:5810",
+                        "allow_no_nt": True,
+                        "pre_pid": 111, "timeout_s": 0.4,
+                    })
+                    self.assertTrue(res_ver["ok"], res_ver)
+                    self.assertEqual(res_ver["verification_status"], "verified")
+                    self.assertEqual(res_ver["unverified_reasons"], [])
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":
