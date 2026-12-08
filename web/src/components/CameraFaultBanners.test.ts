@@ -193,4 +193,28 @@ describe('CameraFaultBanners paused-stream & unknown-status trust signals', () =
     expect(alerts.some((a) => a.id === 'high_ambiguity_warning')).toBe(true);
     expect(alerts.some((a) => a.id === 'single_tag')).toBe(true);
   });
+
+  it('surfaces fault alert and INVALID EXTRINSICS status when extrinsics_valid is false', () => {
+    const invalidCam = makeCamera({status: 'ok', extrinsics_valid: false});
+    expect(getCameraStatusDisplay(invalidCam, 15)).toEqual({
+      label: 'INVALID EXTRINSICS',
+      severity: 'fault',
+    });
+    const alerts = collectCameraAlerts(invalidCam, 15, 'Field');
+    const extAlert = alerts.find((a) => a.id === 'extrinsics_invalid');
+    expect(extAlert).toBeDefined();
+    expect(extAlert?.severity).toBe('fault');
+    expect(extAlert?.detail).toContain(
+      'Invalid saved camera extrinsics — pose publishing blocked until fixed in Transform tab.',
+    );
+
+    const validCam = makeCamera({status: 'ok', extrinsics_valid: true});
+    expect(getCameraStatusDisplay(validCam, 15)).toEqual({
+      label: 'LIVE',
+      severity: 'ok',
+    });
+    expect(
+      collectCameraAlerts(validCam, 15, 'Field').some((a) => a.id === 'extrinsics_invalid'),
+    ).toBe(false);
+  });
 });

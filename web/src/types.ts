@@ -434,6 +434,7 @@ export interface CameraState {
   calibrations: Record<string, CameraCalibrationEntry>;
   calibration_session: CalibrationSessionState;
   extrinsics: CameraExtrinsics;
+  extrinsics_valid?: boolean;
   detector: DetectorSettings;
   stream: StreamSettings;
   latest_result: FrameResult | null;

@@ -178,7 +178,7 @@ describe('LiveVisionTransport resilience', () => {
     }
   });
 
-  it('sends unlock_token/confirm on setMatchLock and formats 403 rejection errors clearly', async () => {
+  it('sends {locked: false} / unlock_token on setMatchLock and formats 403 remote unlock errors clearly', async () => {
     const originalFetch = globalThis.fetch;
     const sentBodies: unknown[] = [];
 
@@ -209,21 +209,23 @@ describe('LiveVisionTransport resilience', () => {
         wsSilenceTimeoutMs: 0,
       });
 
-      await expect(transport.setMatchLock(false, {confirm: true})).rejects.toThrow(
-        /403.*unlock token/i,
+      await expect(transport.setMatchLock(false)).rejects.toThrow(
+        /403.*remote.*provisioned unlock token.*localhost\/SSH/i,
       );
       await expect(
-        transport.setMatchLock(false, {unlockToken: 'wrong', confirm: true}),
+        transport.setMatchLock(false, {unlockToken: 'wrong'}),
       ).rejects.toThrow(/403.*invalid unlock token/i);
-      const snap = await transport.setMatchLock(false, {
+      const tokenSnap = await transport.setMatchLock(false, {
         unlockToken: 'right',
-        confirm: true,
       });
-      expect(snap.match_lock).toBe(false);
+      expect(tokenSnap.match_lock).toBe(false);
+      const loopbackSnap = await transport.setMatchLock(false);
+      expect(loopbackSnap.match_lock).toBe(false);
       expect(sentBodies).toEqual([
-        {locked: false, confirm: true},
-        {locked: false, unlock_token: 'wrong', confirm: true},
-        {locked: false, unlock_token: 'right', confirm: true},
+        {locked: false},
+        {locked: false, unlock_token: 'wrong'},
+        {locked: false, unlock_token: 'right'},
+        {locked: false},
       ]);
     } finally {
       globalThis.fetch = originalFetch;

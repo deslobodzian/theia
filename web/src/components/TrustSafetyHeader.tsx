@@ -157,12 +157,9 @@ export function TrustSafetyHeader({
     }
     setLockBusy(true);
     try {
-      const ok = await onToggleMatchLock(
-        !snapshot.match_lock,
-        snapshot.match_lock ? {confirm: true} : undefined,
-      );
+      const ok = await onToggleMatchLock(!snapshot.match_lock);
       if (ok === false && snapshot.match_lock) {
-        // Server rejected unlock (e.g. 403 unlock_token_required)
+        // Server rejected unlock (e.g. 403 unlock_token_required on non-loopback)
         setUnlockToken('');
       }
     } finally {
@@ -179,7 +176,6 @@ export function TrustSafetyHeader({
     try {
       const ok = await onToggleMatchLock(false, {
         unlockToken: token,
-        confirm: true,
       });
       if (ok !== false) {
         setUnlockToken('');

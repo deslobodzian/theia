@@ -413,7 +413,7 @@ export class LiveVisionTransport implements VisionTransport {
       if (res.status === 403) {
         if (detail === 'unlock_token_required') {
           detail =
-            'Unlock rejected (403): an unlock token is required to unlock Match Lock.';
+            'Unlock rejected (403): remote Match Lock unlock requires a provisioned unlock token (or unlock from localhost/SSH).';
         } else if (detail === 'invalid_unlock_token') {
           detail = 'Unlock rejected (403): invalid unlock token.';
         } else if (detail === 'confirm_unlock_required') {

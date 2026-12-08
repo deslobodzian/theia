@@ -86,6 +86,9 @@ export function getCameraStatusDisplay(
   if (cam.os_fault === 'unknown' || cam.status === 'unknown') {
     return {label: 'UNKNOWN', severity: 'warn'};
   }
+  if (cam.extrinsics_valid === false) {
+    return {label: 'INVALID EXTRINSICS', severity: 'fault'};
+  }
   if (!cam.calibrated_for_resolution) {
     return {label: 'UNCALIBRATED', severity: 'warn'};
   }
@@ -198,6 +201,16 @@ export function collectCameraAlerts(
       severity: 'fault',
       title: `No Calibration for Active Resolution (${resKey})`,
       detail: `3D pose estimation is suppressed for "${cam.name}" at ${resKey}. Switch back to a calibrated resolution or run Guided Calibration in the Calibration tab.`,
+    });
+  }
+
+  if (cam.extrinsics_valid === false) {
+    alerts.push({
+      id: 'extrinsics_invalid',
+      severity: 'fault',
+      title: 'Invalid Saved Camera Extrinsics',
+      detail:
+        'Invalid saved camera extrinsics — pose publishing blocked until fixed in Transform tab.',
     });
   }
 
