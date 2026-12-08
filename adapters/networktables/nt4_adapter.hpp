@@ -6,6 +6,7 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -102,6 +103,8 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
   void PublishFusedPose(const FusedPoseUpdate& fused);
   void PublishDemoMode(bool demo_mode);
   void SetLayoutStatus(bool layout_valid, std::string layout_load_error = {});
+  void SetInvalidExtrinsicsCameras(
+      std::vector<std::string> camera_names_or_slugs);
   // Sends NT4 unpublish for all topics belonging to a renamed/disabled camera.
   void UnpublishCamera(std::string_view camera_name_or_slug);
 
@@ -132,6 +135,9 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
                             bool retained = false);
   void QueueBinaryLocked(int32_t pubuid, int64_t ts_us, Nt4TypeId type_id,
                          Nt4Value value);
+  void ComputeEffectiveHealthLocked(bool& healthy_out,
+                                    std::string& error_out) const;
+  void PublishHealthLocked(bool force_publish);
   bool PublishWpilibSchemas(int sock);
   int64_t HostNsToServerUs(int64_t host_ns) const noexcept;
   int64_t ServerUsToHostNs(int64_t server_us, int64_t fallback_rx_ns) const noexcept;
@@ -159,6 +165,12 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
   int64_t last_fused_ts_ns_{0};
   bool last_fused_valid_{false};
   bool has_published_fused_since_connect_{false};
+
+  // Per-camera invalid-extrinsics tracking for <prefix>/healthy and
+  // <prefix>/layout_error.
+  std::set<std::string> invalid_extrinsics_cameras_;
+  bool last_overall_healthy_{true};
+  std::string last_overall_error_;
 
   // Inbound robot gyro history for timestamp-interpolated IMU priors
   GyroHistory gyro_history_{512};

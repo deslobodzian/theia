@@ -139,6 +139,7 @@ void NetworkTablesAdapter::Reconfigure(NetworkTablesConfig config) {
     rtt_offsets_.clear();
     last_fused_ts_ns_ = 0;
     has_published_fused_since_connect_ = false;
+    invalid_extrinsics_cameras_.clear();
   }
   has_rtt_sync_.store(false, std::memory_order_release);
   reconnect_requested_.store(true, std::memory_order_release);
@@ -252,9 +253,54 @@ void NetworkTablesAdapter::UnpublishCamera(std::string_view camera_name_or_slug)
     }
   }
   last_json_pub_ns_.erase(slug);
+  const bool had_ext_err = invalid_extrinsics_cameras_.erase(slug) > 0;
+  if (had_ext_err && config_.enabled) {
+    PublishHealthLocked(/*force_publish=*/false);
+  }
   if (!unpubs.empty()) {
     pending_text_tx_.push_back(unpubs.dump());
     WakeIoLoop();
+  }
+}
+
+void NetworkTablesAdapter::ComputeEffectiveHealthLocked(
+    bool& healthy_out, std::string& error_out) const {
+  healthy_out = config_.layout_valid && invalid_extrinsics_cameras_.empty();
+  error_out = config_.layout_load_error;
+  if (!invalid_extrinsics_cameras_.empty()) {
+    std::string ext_err = "Invalid camera extrinsics for ";
+    bool first = true;
+    for (const auto& cam_slug : invalid_extrinsics_cameras_) {
+      if (!first) ext_err += ", ";
+      ext_err += cam_slug;
+      first = false;
+    }
+    if (error_out.empty()) {
+      error_out = std::move(ext_err);
+    } else {
+      error_out += "; " + ext_err;
+    }
+  }
+}
+
+void NetworkTablesAdapter::PublishHealthLocked(bool force_publish) {
+  if (!config_.enabled) return;
+  bool healthy_val = true;
+  std::string err_val;
+  ComputeEffectiveHealthLocked(healthy_val, err_val);
+  if (!force_publish && healthy_val == last_overall_healthy_ &&
+      err_val == last_overall_error_) {
+    return;
+  }
+  last_overall_healthy_ = healthy_val;
+  last_overall_error_ = err_val;
+  const int32_t uid_healthy =
+      EnsureTopicLocked(config_.table_prefix + "/healthy", "boolean", true);
+  const int32_t uid_layout_err =
+      EnsureTopicLocked(config_.table_prefix + "/layout_error", "string", true);
+  if (connected_.load(std::memory_order_acquire)) {
+    QueueBinaryLocked(uid_healthy, 0, Nt4TypeId::kBoolean, healthy_val);
+    QueueBinaryLocked(uid_layout_err, 0, Nt4TypeId::kString, err_val);
   }
 }
 
@@ -274,17 +320,17 @@ void NetworkTablesAdapter::SetLayoutStatus(bool layout_valid,
   std::lock_guard lock(mutex_);
   config_.layout_valid = layout_valid;
   config_.layout_load_error = std::move(layout_load_error);
-  if (!config_.enabled) return;
-  const int32_t uid_healthy =
-      EnsureTopicLocked(config_.table_prefix + "/healthy", "boolean", true);
-  const int32_t uid_layout_err =
-      EnsureTopicLocked(config_.table_prefix + "/layout_error", "string", true);
-  if (connected_.load(std::memory_order_acquire)) {
-    QueueBinaryLocked(uid_healthy, 0, Nt4TypeId::kBoolean,
-                      config_.layout_valid);
-    QueueBinaryLocked(uid_layout_err, 0, Nt4TypeId::kString,
-                      config_.layout_load_error);
+  PublishHealthLocked(/*force_publish=*/true);
+}
+
+void NetworkTablesAdapter::SetInvalidExtrinsicsCameras(
+    std::vector<std::string> camera_names_or_slugs) {
+  std::lock_guard lock(mutex_);
+  invalid_extrinsics_cameras_.clear();
+  for (const auto& name : camera_names_or_slugs) {
+    invalid_extrinsics_cameras_.insert(SanitizeNt4TopicSegment(name));
   }
+  PublishHealthLocked(/*force_publish=*/false);
 }
 
 void NetworkTablesAdapter::PublishFrame(const FrameResult& result,
@@ -310,6 +356,16 @@ void NetworkTablesAdapter::PublishFrame(const FrameResult& result,
       EnsureTopicLocked(base + "/pose_trust", "string");
   const int32_t uid_ts = EnsureTopicLocked(base + "/timestamp_us", "int");
 
+  const bool extrinsics_invalid =
+      (result.error_message == "invalid_extrinsics") ||
+      (result.pose_trust == "invalid_extrinsics");
+  if (extrinsics_invalid) {
+    invalid_extrinsics_cameras_.insert(slug);
+  } else {
+    invalid_extrinsics_cameras_.erase(slug);
+  }
+  PublishHealthLocked(/*force_publish=*/false);
+
   // Gate timestamped vision frames until RTT clock synchronization completes
   // so raw Mac mini uptime microseconds never poison SwerveDrivePoseEstimator.
   if (!connected_.load(std::memory_order_acquire) ||
@@ -326,18 +382,22 @@ void NetworkTablesAdapter::PublishFrame(const FrameResult& result,
     if (t.valid) valid_ids.push_back(t.tag_id);
   }
 
-  const bool pose_usable = config_.layout_valid && result.pose.valid &&
+  const bool pose_usable = config_.layout_valid && !extrinsics_invalid &&
+                           result.pose.valid &&
                            result.pose_trust != "high_ambiguity";
+  const bool cam_healthy =
+      status.healthy && config_.layout_valid && !extrinsics_invalid;
+  const std::string nt_pose_trust = extrinsics_invalid
+                                        ? std::string("invalid_extrinsics")
+                                        : result.pose_trust;
   QueueBinaryLocked(uid_has_target, ts_us, Nt4TypeId::kBoolean, pose_usable);
-  QueueBinaryLocked(uid_healthy, ts_us, Nt4TypeId::kBoolean,
-                    status.healthy && config_.layout_valid);
+  QueueBinaryLocked(uid_healthy, ts_us, Nt4TypeId::kBoolean, cam_healthy);
   QueueBinaryLocked(uid_fps, ts_us, Nt4TypeId::kDouble, status.fps);
   QueueBinaryLocked(uid_lat, ts_us, Nt4TypeId::kDouble, status.latency_ms);
   QueueBinaryLocked(uid_tags, ts_us, Nt4TypeId::kIntArray, std::move(valid_ids));
   QueueBinaryLocked(uid_tag_count, ts_us, Nt4TypeId::kInt,
                     static_cast<int64_t>(result.pose.tag_count));
-  QueueBinaryLocked(uid_pose_trust, ts_us, Nt4TypeId::kString,
-                    result.pose_trust);
+  QueueBinaryLocked(uid_pose_trust, ts_us, Nt4TypeId::kString, nt_pose_trust);
   QueueBinaryLocked(uid_ts, ts_us, Nt4TypeId::kInt, ts_us);
 
   if (pose_usable) {
@@ -885,8 +945,9 @@ void NetworkTablesAdapter::IoLoop() {
       {
         std::lock_guard lock(mutex_);
         demo_val = config_.demo_mode;
-        healthy_val = config_.layout_valid;
-        layout_err_val = config_.layout_load_error;
+        ComputeEffectiveHealthLocked(healthy_val, layout_err_val);
+        last_overall_healthy_ = healthy_val;
+        last_overall_error_ = layout_err_val;
         auto ensure_retained_uid = [&](const std::string& tname,
                                        const std::string& ttype) -> int32_t {
           auto it = pub_by_name_.find(tname);

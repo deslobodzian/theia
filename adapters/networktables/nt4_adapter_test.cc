@@ -9,6 +9,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -724,6 +725,31 @@ TEST(Nt4WireTest, RejectsOverflowWsFramesAndTruncatedMessagePackArrays) {
   EXPECT_FALSE(DecodeNt4DataFrames(trunc_str_arr.data(), trunc_str_arr.size(),
                                    dfs));
 
+  // Truncated string[] array32 claiming 2^31 elements in a 5-byte payload
+  // ([0xdd, 0x80, 0x00, 0x00, 0x00] and with 1 trailing fixstr byte 0xa0 so
+  // mutating `Has(n)` -> `Has(1)` at nt4_wire.cc:393 would attempt
+  // sarr.reserve(2^31) and throw/crash instead of returning false).
+  const std::vector<uint8_t> trunc_str_arr_2p31_hdr_only = {
+      0x94u, 0x01u, 0x00u, 0x14u, 0xDDu, 0x80u, 0x00u, 0x00u, 0x00u};
+  dfs.clear();
+  EXPECT_FALSE(DecodeNt4DataFrames(trunc_str_arr_2p31_hdr_only.data(),
+                                   trunc_str_arr_2p31_hdr_only.size(), dfs));
+
+  const std::vector<uint8_t> trunc_str_arr_2p31 = {
+      0x94u, 0x01u, 0x00u, 0x14u, 0xDDu, 0x80u, 0x00u, 0x00u, 0x00u, 0xA0u};
+  dfs.clear();
+  EXPECT_FALSE(DecodeNt4DataFrames(trunc_str_arr_2p31.data(),
+                                   trunc_str_arr_2p31.size(), dfs));
+
+  // Truncated string[] array32 claiming 0xFFFFFFFF elements (~137 GB for
+  // std::string reserve) with trailing 1-byte empty fixstr 0xA0 so mutating
+  // `Has(n)` -> `Has(1)` at nt4_wire.cc:393 fails even with large virtual swap.
+  const std::vector<uint8_t> trunc_str_arr_max_u32 = {
+      0x94u, 0x01u, 0x00u, 0x14u, 0xDDu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xA0u};
+  dfs.clear();
+  EXPECT_FALSE(DecodeNt4DataFrames(trunc_str_arr_max_u32.data(),
+                                   trunc_str_arr_max_u32.size(), dfs));
+
   // Truncated double array32(0x7FFFFFFF)
   const std::vector<uint8_t> trunc_dbl_arr = {
       0x94u, 0x01u, 0x00u, 0x11u,
@@ -762,6 +788,8 @@ TEST(Nt4WireTest, RejectsOverflowWsFramesAndTruncatedMessagePackArrays) {
   EXPECT_TRUE(mp_reader.Has(1));
   EXPECT_TRUE(mp_reader.Has(2));
   EXPECT_FALSE(mp_reader.Has(3));
+  const std::array<uint8_t, 2> buf = {0x93u, 0x01u};
+  EXPECT_FALSE(MpReader(buf.data(), buf.size()).Has(3));
 
   const std::vector<uint8_t> fixstr3_two_bytes = {
       0x94u, 0x01u, 0x00u, 0x04u, 0xA3u, 'a', 'b'};
