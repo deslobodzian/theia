@@ -1,10 +1,10 @@
+# Manual workflow_dispatch only (automatic push/pull_request triggers are
+# paused while CI/CD runs exclusively on our hosted Google Cloud setup so this
+# private repository burns zero GitHub Actions minutes).
 name: CI
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-  workflow_dispatch:
+  workflow_dispatch: {}
 
 jobs:
   linux:
