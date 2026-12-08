@@ -6,3 +6,5 @@ build --copt=-O3
 build:macos --macos_minimum_os=13.4 --host_macos_minimum_os=13.4
 build:asan --copt=-fsanitize=address,undefined --linkopt=-fsanitize=address,undefined
 build:asan --copt=-fno-omit-frame-pointer --copt=-O1 --cxxopt=-O1
+build:tsan --copt=-fsanitize=thread --linkopt=-fsanitize=thread
+build:tsan --copt=-fno-omit-frame-pointer --copt=-O1 --cxxopt=-O1
