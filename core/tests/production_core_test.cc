@@ -334,11 +334,47 @@ TEST(PersistenceTest, ExtrinsicsDegKeysAndLatencyOffsetClamping) {
   EXPECT_NEAR(ext.pitch_rad, -10.0 * kPi / 180.0, 1e-9);
   EXPECT_NEAR(ext.yaw_rad, 0.5 * kPi, 1e-9);
 
-  // Reject out-of-range extrinsics
+  // Angles outside [-pi, pi] normalize cleanly into [-pi, pi] and stay valid.
+  {
+    CameraExtrinsics norm_rad;
+    ASSERT_TRUE(CameraExtrinsicsFromJson(
+        nlohmann::json::parse(
+            R"({"x_m":0.1,"y_m":0.2,"z_m":0.3,"roll_rad":0.0,"pitch_rad":-3.5,"yaw_rad":3.5})"),
+        &norm_rad, &err))
+        << err;
+    EXPECT_GE(norm_rad.pitch_rad, -kPi);
+    EXPECT_LE(norm_rad.pitch_rad, kPi);
+    EXPECT_NEAR(norm_rad.pitch_rad, -3.5 + 2.0 * kPi, 1e-9);
+    EXPECT_GE(norm_rad.yaw_rad, -kPi);
+    EXPECT_LE(norm_rad.yaw_rad, kPi);
+    EXPECT_NEAR(norm_rad.yaw_rad, 3.5 - 2.0 * kPi, 1e-9);
+
+    CameraExtrinsics norm_deg;
+    ASSERT_TRUE(CameraExtrinsicsFromJson(
+        nlohmann::json::parse(
+            R"({"roll_deg":400.0,"pitch_deg":-400.0,"yaw_deg":400.0})"),
+        &norm_deg, &err))
+        << err;
+    EXPECT_NEAR(norm_deg.roll_rad, 40.0 * kPi / 180.0, 1e-9);
+    EXPECT_NEAR(norm_deg.pitch_rad, -40.0 * kPi / 180.0, 1e-9);
+    EXPECT_NEAR(norm_deg.yaw_rad, 40.0 * kPi / 180.0, 1e-9);
+  }
+
+  // Reject only out-of-range translations (|x/y/z| > 20 m) and non-finite values.
   EXPECT_FALSE(CameraExtrinsicsFromJson(
       nlohmann::json::parse(R"({"x_m": 25.0})"), &ext, &err));
   EXPECT_FALSE(CameraExtrinsicsFromJson(
-      nlohmann::json::parse(R"({"roll_deg": 400.0})"), &ext, &err));
+      nlohmann::json::parse(R"({"z_m": 99.0})"), &ext, &err));
+  nlohmann::json nan_ext = {
+      {"x_m", std::numeric_limits<double>::quiet_NaN()},
+      {"y_m", 0.0},
+      {"z_m", 0.5},
+  };
+  EXPECT_FALSE(CameraExtrinsicsFromJson(nan_ext, &ext, &err));
+  nlohmann::json inf_yaw = {
+      {"yaw_rad", std::numeric_limits<double>::infinity()},
+  };
+  EXPECT_FALSE(CameraExtrinsicsFromJson(inf_yaw, &ext, &err));
 
   // Clamp latency_offset_ms to [-500.0, 500.0]
   CameraConfigEntry entry;
@@ -1860,6 +1896,18 @@ TEST(PipelineMetadataTest, SingleTagAmbiguityWarningVsHardRejectThreshold) {
   EXPECT_TRUE(res_rej.is_single_tag);
   EXPECT_EQ(res_rej.pose_trust, "high_ambiguity");
   EXPECT_GT(res_rej.pose.ambiguity_ratio, 0.25);
+
+  // 4. Single tag WITH IMU prior at high ambiguity (> 0.25): solve_with_imu_prior
+  //    produces a valid two-mode mixture, so the final pipeline gate
+  //    (pose_trust == "high_ambiguity" -> pose.valid = false) must close it.
+  const auto loose_imu = gpu_apriltags::ImuPrior::make_planar_floor_heading(
+      0.0, 1e3, 0.5, 0.0, 0.5);
+  const auto res_imu_rej = pipe.ProcessFrame(frame, &loose_imu);
+  ASSERT_TRUE(res_imu_rej.success);
+  EXPECT_EQ(res_imu_rej.pose_trust, "high_ambiguity");
+  EXPECT_TRUE(res_imu_rej.high_ambiguity_warning);
+  EXPECT_GT(res_imu_rej.pose.ambiguity_ratio, 0.25);
+  EXPECT_FALSE(res_imu_rej.pose.valid);
 }
 
 TEST(PersistenceTest, LoadFromFileWithWarningsPreservesValidConfigOnBadExtrinsics) {
@@ -1912,15 +1960,16 @@ TEST(PersistenceTest, LoadFromFileWithWarningsPreservesValidConfigOnBadExtrinsic
   std::string err;
   ASSERT_TRUE(LoadFromFileWithWarnings(cfg_path, &loaded, &warnings, &err))
       << err;
-  EXPECT_GE(warnings.size(), 3u);
+  EXPECT_GE(warnings.size(), 2u);
   EXPECT_EQ(loaded.nt4.team_number, 5687);
   EXPECT_EQ(loaded.nt4.server_host, "10.56.87.2");
   ASSERT_EQ(loaded.cameras.count("usb-macmini-port1"), 1u);
   const auto& cam = loaded.cameras.at("usb-macmini-port1");
+  EXPECT_FALSE(cam.extrinsics_valid);
   EXPECT_DOUBLE_EQ(cam.extrinsics.x_m, 0.0);
   EXPECT_NEAR(cam.extrinsics.y_m, 0.22, 1e-9);
   EXPECT_NEAR(cam.extrinsics.z_m, 0.48, 1e-9);
-  EXPECT_DOUBLE_EQ(cam.extrinsics.roll_rad, 0.0);
+  EXPECT_NEAR(cam.extrinsics.roll_rad, 40.0 * kPi / 180.0, 1e-9);
   EXPECT_NEAR(cam.extrinsics.pitch_rad, -10.0 * kPi / 180.0, 1e-9);
   EXPECT_EQ(cam.stream.quality, 85);
   EXPECT_DOUBLE_EQ(cam.stream.scale, 1.0);
@@ -1929,7 +1978,123 @@ TEST(PersistenceTest, LoadFromFileWithWarningsPreservesValidConfigOnBadExtrinsic
   EXPECT_EQ(cal->quality_label, "Good");
   EXPECT_NEAR(cal->camera_model.fx, 780.5, 1e-6);
 
-  // 2. Invalid JSON syntax and non-object root must still fail hard.
+  // 2. Valid wrapped angles (yaw_rad = 3.5, yaw_deg = 400) stay extrinsics_valid = true
+  //    and normalize cleanly into [-pi, pi] with no warnings.
+  {
+    std::ofstream out(cfg_path);
+    out << R"({
+      "schema_version": 1,
+      "cameras": {
+        "cam-rad": {
+          "stable_key": "cam-rad",
+          "name": "rad-cam",
+          "extrinsics": { "x_m": 0.2, "y_m": 0.1, "z_m": 0.4, "yaw_rad": 3.5 }
+        },
+        "cam-deg": {
+          "stable_key": "cam-deg",
+          "name": "deg-cam",
+          "extrinsics": { "x_m": 0.2, "y_m": -0.1, "z_m": 0.4, "yaw_deg": 400.0 }
+        }
+      }
+    })";
+  }
+  VisionConfig norm_loaded;
+  std::vector<std::string> norm_warnings;
+  ASSERT_TRUE(LoadFromFileWithWarnings(cfg_path, &norm_loaded, &norm_warnings, &err))
+      << err;
+  EXPECT_TRUE(norm_warnings.empty());
+  ASSERT_EQ(norm_loaded.cameras.count("cam-rad"), 1u);
+  ASSERT_EQ(norm_loaded.cameras.count("cam-deg"), 1u);
+  EXPECT_TRUE(norm_loaded.cameras.at("cam-rad").extrinsics_valid);
+  EXPECT_TRUE(norm_loaded.cameras.at("cam-deg").extrinsics_valid);
+  EXPECT_NEAR(norm_loaded.cameras.at("cam-rad").extrinsics.yaw_rad,
+              3.5 - 2.0 * kPi, 1e-9);
+  EXPECT_NEAR(norm_loaded.cameras.at("cam-deg").extrinsics.yaw_rad,
+              40.0 * kPi / 180.0, 1e-9);
+
+  // 3. Translation = 99.0 m or non-finite ("NaN") preserves rest of config,
+  //    sets extrinsics_valid = false, appends warning, and VisionPipeline refuses
+  //    to publish any valid pose.
+  {
+    std::ofstream out(cfg_path);
+    out << R"({
+      "schema_version": 1,
+      "nt4": { "team_number": 5687, "server_host": "10.56.87.2" },
+      "cameras": {
+        "cam-bad-trans": {
+          "stable_key": "cam-bad-trans",
+          "name": "bad-trans",
+          "extrinsics": { "x_m": 99.0, "y_m": 0.0, "z_m": 0.5 },
+          "calibrations": {
+            "1280x720": {
+              "width": 1280, "height": 720,
+              "fx": 820.0, "fy": 820.0, "cx": 640.0, "cy": 360.0
+            }
+          }
+        },
+        "cam-bad-nan": {
+          "stable_key": "cam-bad-nan",
+          "name": "bad-nan",
+          "extrinsics": { "x_m": 0.25, "y_m": 0.0, "z_m": 0.5, "yaw_rad": "NaN" },
+          "calibrations": {
+            "1280x720": {
+              "width": 1280, "height": 720,
+              "fx": 820.0, "fy": 820.0, "cx": 640.0, "cy": 360.0
+            }
+          }
+        },
+        "cam-good": {
+          "stable_key": "cam-good",
+          "name": "good",
+          "extrinsics": { "x_m": 0.25, "y_m": 0.0, "z_m": 0.5 }
+        }
+      }
+    })";
+  }
+  VisionConfig bad_loaded;
+  std::vector<std::string> bad_warnings;
+  ASSERT_TRUE(LoadFromFileWithWarnings(cfg_path, &bad_loaded, &bad_warnings, &err))
+      << err;
+  EXPECT_GE(bad_warnings.size(), 2u);
+  EXPECT_EQ(bad_loaded.nt4.team_number, 5687);
+  ASSERT_EQ(bad_loaded.cameras.size(), 3u);
+  EXPECT_FALSE(bad_loaded.cameras.at("cam-bad-trans").extrinsics_valid);
+  EXPECT_FALSE(bad_loaded.cameras.at("cam-bad-nan").extrinsics_valid);
+  EXPECT_TRUE(bad_loaded.cameras.at("cam-good").extrinsics_valid);
+
+  const auto layout = MakeDefaultDemoFieldLayout(0.1651);
+  const auto cam_model = gpu_apriltags::CameraModel::make_pinhole(
+      820.0, 820.0, 640.0, 360.0, 1280, 720);
+  const auto valid_ext =
+      CameraExtrinsics::FromXyzYprDeg(0.25, 0.0, 0.50, 0.0, -5.0, 0.0);
+  const auto T_true = MakeFieldRobotPose(4.5, 4.0, 0.0, 0.0);
+  std::vector<uint8_t> tag_gray;
+  ASSERT_GE(RenderFieldTagsGray8(layout, cam_model, valid_ext, T_true, tag_gray).size(), 1u);
+  FrameMetadata tag_meta;
+  tag_meta.width = 1280;
+  tag_meta.height = 720;
+  tag_meta.stride = 1280;
+  tag_meta.capture_time_ns = steady_now_ns();
+  const Frame tag_frame = Frame::Borrowed(tag_meta, tag_gray.data(), tag_gray.size());
+
+  for (const char* bad_key : {"cam-bad-trans", "cam-bad-nan"}) {
+    const auto& bad_entry = bad_loaded.cameras.at(bad_key);
+    PipelineConfig pcfg;
+    pcfg.detector.backend = "cpu";
+    pcfg.detector.min_decision_margin = 15.0;
+    pcfg.camera_model = cam_model;
+    pcfg.extrinsics = bad_entry.extrinsics;
+    pcfg.extrinsics_valid = bad_entry.extrinsics_valid;
+    pcfg.layout = layout;
+    VisionPipeline bad_pipe(pcfg);
+    const auto res = bad_pipe.ProcessFrame(tag_frame);
+    EXPECT_TRUE(res.success) << bad_key;
+    EXPECT_FALSE(res.pose.valid) << bad_key;
+    EXPECT_EQ(res.pose_trust, "invalid") << bad_key;
+    EXPECT_EQ(res.error_message, "invalid_extrinsics") << bad_key;
+  }
+
+  // 4. Invalid JSON syntax and non-object root must still fail hard.
   {
     std::ofstream out(cfg_path);
     out << "{ bad json";
@@ -1945,6 +2110,30 @@ TEST(PersistenceTest, LoadFromFileWithWarningsPreservesValidConfigOnBadExtrinsic
   EXPECT_FALSE(err.empty());
 
   std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(FrameHelperTest, ComputeEffectiveCaptureNsUsesFrameOrModelReadout) {
+  FrameMetadata meta;
+  meta.capture_time_ns = 100'000'000LL;
+  meta.timestamp_kind = TimestampKind::kEndOfFrame;
+  meta.exposure_ns = 6'000'000ULL;
+  meta.readout_ns = 0ULL;
+  Frame frame_fallback = Frame::Owned(meta, {});
+  // -10ms/2 (-5ms readout from readout_time_s=0.01) - 6ms/2 (-3ms) = -8ms -> 92ms
+  EXPECT_EQ(ComputeEffectiveCaptureNs(frame_fallback, 0.01), 92'000'000LL);
+
+  meta.readout_ns = 4'000'000ULL;
+  Frame frame_explicit = Frame::Owned(meta, {});
+  // frame.readout_ns() > 0 takes precedence over readout_time_s:
+  // -4ms/2 (-2ms) - 6ms/2 (-3ms) = -5ms -> 95ms
+  EXPECT_EQ(ComputeEffectiveCaptureNs(frame_explicit, 0.01), 95'000'000LL);
+  // Positive & negative latency_offset_ms and disabled correction:
+  EXPECT_EQ(ComputeEffectiveCaptureNs(frame_explicit, 0.01, 2.0, true),
+            93'000'000LL);
+  EXPECT_EQ(ComputeEffectiveCaptureNs(frame_explicit, 0.01, -1.0, true),
+            96'000'000LL);
+  EXPECT_EQ(ComputeEffectiveCaptureNs(frame_explicit, 0.01, 2.0, false),
+            100'000'000LL);
 }
 
 }  // namespace

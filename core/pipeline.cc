@@ -68,6 +68,14 @@ gpu_apriltags::CameraModel SafeDetectionCameraModel(
       static_cast<int>(width), static_cast<int>(height));
 }
 
+bool AreExtrinsicsValid(const CameraExtrinsics& ext) noexcept {
+  return std::isfinite(ext.x_m) && std::isfinite(ext.y_m) &&
+         std::isfinite(ext.z_m) && std::isfinite(ext.roll_rad) &&
+         std::isfinite(ext.pitch_rad) && std::isfinite(ext.yaw_rad) &&
+         std::abs(ext.x_m) <= 20.0 && std::abs(ext.y_m) <= 20.0 &&
+         std::abs(ext.z_m) <= 20.0;
+}
+
 }  // namespace
 
 nlohmann::json DetectorSettings::ToJson() const {
@@ -320,6 +328,7 @@ void VisionPipeline::SetCalibrated(bool calibrated) {
 void VisionPipeline::UpdateExtrinsics(const CameraExtrinsics& extrinsics) {
   std::lock_guard lock(config_mu_);
   config_.extrinsics = extrinsics;
+  config_.extrinsics_valid = AreExtrinsicsValid(extrinsics);
 }
 
 void VisionPipeline::UpdateFieldLayout(const FieldLayout& layout) {
@@ -409,41 +418,9 @@ FrameResult VisionPipeline::ProcessFrame(
   // steady_now_ns() domain. Returned in FrameResult::capture_time_ns and
   // FrameResult::pose.timestamp_ns; any IMU / GyroHistoryBuffer lookup for
   // this frame must query this exact midpoint timestamp.
-  int64_t effective_capture_ns = frame.capture_time_ns();
-  if (cfg.correct_capture_midpoint && frame.capture_time_ns() > 0) {
-    const uint64_t raw_ns = static_cast<uint64_t>(frame.capture_time_ns());
-    const uint64_t eff_readout_ns =
-        (frame.readout_ns() > 0)
-            ? frame.readout_ns()
-            : (cfg.camera_model.readout_time_s > 0.0
-                   ? static_cast<uint64_t>(
-                         std::llround(cfg.camera_model.readout_time_s * 1e9))
-                   : 0ULL);
-    const double lat_ms = std::isfinite(cfg.latency_offset_ms)
-                              ? std::clamp(cfg.latency_offset_ms, -500.0, 500.0)
-                              : 0.0;
-    const uint64_t max_i64 =
-        static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
-    if (lat_ms >= 0.0) {
-      const uint64_t lat_ns =
-          static_cast<uint64_t>(std::llround(lat_ms * 1e6));
-      if (const auto mid = CaptureMidpoint(
-              raw_ns, frame.timestamp_kind(), frame.exposure_ns(),
-              eff_readout_ns, lat_ns);
-          mid.has_value() && *mid <= max_i64) {
-        effective_capture_ns = static_cast<int64_t>(*mid);
-      }
-    } else {
-      const uint64_t advance_ns =
-          static_cast<uint64_t>(std::llround(-lat_ms * 1e6));
-      if (const auto mid = CaptureMidpoint(
-              raw_ns, frame.timestamp_kind(), frame.exposure_ns(),
-              eff_readout_ns, 0ULL);
-          mid.has_value() && *mid <= max_i64 - advance_ns) {
-        effective_capture_ns = static_cast<int64_t>(*mid + advance_ns);
-      }
-    }
-  }
+  const int64_t effective_capture_ns = ComputeEffectiveCaptureNs(
+      frame, cfg.camera_model.readout_time_s, cfg.latency_offset_ms,
+      cfg.correct_capture_midpoint);
 
   FrameResult result;
   result.camera_id = cfg.camera_id;
@@ -635,6 +612,36 @@ FrameResult VisionPipeline::ProcessFrame(
     result.pose.rejected_tag_count = rejected;
     result.is_single_tag = false;
     result.pose_trust = "uncalibrated";
+    result.success = true;
+    finalize_timing();
+    return result;
+  }
+
+  if (!cfg.extrinsics_valid || !AreExtrinsicsValid(cfg.extrinsics)) {
+    uint32_t rejected = 0;
+    for (auto& td : result.tags) {
+      if (td.hamming > effective_max_hamming) {
+        td.valid = false;
+        td.reject_reason = "hamming";
+      } else if (td.decision_margin < cfg.detector.min_decision_margin) {
+        td.valid = false;
+        td.reject_reason = "decision_margin";
+      } else if (!cfg.layout.FindTag(td.tag_id)) {
+        td.valid = false;
+        td.reject_reason = "not_in_layout";
+        record_unknown_tag(td.tag_id);
+      } else {
+        td.valid = false;
+        td.reject_reason = "invalid_extrinsics";
+      }
+      ++rejected;
+    }
+    std::sort(result.unknown_tag_ids.begin(), result.unknown_tag_ids.end());
+    result.pose.valid = false;
+    result.pose.rejected_tag_count = rejected;
+    result.is_single_tag = false;
+    result.pose_trust = "invalid";
+    result.error_message = "invalid_extrinsics";
     result.success = true;
     finalize_timing();
     return result;

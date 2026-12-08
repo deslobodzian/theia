@@ -50,6 +50,7 @@ struct CameraConfigEntry {
   DetectorSettings detector{};
   StreamSettings stream{};
   CameraExtrinsics extrinsics{};
+  bool extrinsics_valid{true};
   double latency_offset_ms{0.0};
   // Per-resolution calibrations keyed by "<width>x<height>" (e.g. "1280x720").
   std::map<std::string, CalibrationRecord> calibrations;
@@ -140,10 +141,11 @@ bool SaveToFile(const std::filesystem::path& path, const VisionConfig& config,
 bool LoadFromFile(const std::filesystem::path& path, VisionConfig* out,
                   std::string* error = nullptr);
 // Lenient disk load: rejects only unreadable files, invalid JSON syntax, or a
-// non-object root. Out-of-range or malformed optional fields (such as a single
-// camera's extrinsics, controls, stream, or an individual invalid calibration
-// entry) are clamped or reset to defaults with a diagnostic appended to
-// `*warnings`, preserving valid calibrations, NT4 settings, and sibling cameras.
+// non-object root. Out-of-range or malformed optional fields (such as controls,
+// stream, or an individual invalid calibration entry) are clamped or reset to
+// defaults with a diagnostic appended to `*warnings`, while invalid camera
+// extrinsics mark `cam.extrinsics_valid = false` with a warning (refusing pose
+// publication), preserving valid calibrations, NT4 settings, and sibling cameras.
 bool LoadFromFileWithWarnings(const std::filesystem::path& path,
                               VisionConfig* out,
                               std::vector<std::string>* warnings,

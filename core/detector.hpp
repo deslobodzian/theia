@@ -162,6 +162,7 @@ struct PipelineConfig {
   DetectorSettings detector{};
   gpu_apriltags::CameraModel camera_model{};
   CameraExtrinsics extrinsics{};
+  bool extrinsics_valid{true};
   FieldLayout layout{};
 
   // Validation & covariance floors

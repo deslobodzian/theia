@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -308,6 +309,53 @@ class Frame {
   const uint8_t* borrowed_{nullptr};
   size_t borrowed_size_{0};
 };
+
+// Computes the effective exposure-midpoint capture timestamp (in host monotonic
+// steady_now_ns() domain) for `frame`, using `frame.readout_ns()` when > 0,
+// otherwise `readout_time_s`, and applying `latency_offset_ms` (clamped to
+// [-500, 500] ms) via a single CaptureMidpoint() call.
+inline int64_t ComputeEffectiveCaptureNs(
+    const Frame& frame, double readout_time_s = 0.0,
+    double latency_offset_ms = 0.0,
+    bool correct_capture_midpoint = true) noexcept {
+  int64_t effective_capture_ns = frame.capture_time_ns();
+  if (!correct_capture_midpoint || effective_capture_ns <= 0) {
+    return effective_capture_ns;
+  }
+  const uint64_t raw_ns = static_cast<uint64_t>(effective_capture_ns);
+  const uint64_t eff_readout_ns =
+      (frame.readout_ns() > 0)
+          ? frame.readout_ns()
+          : (std::isfinite(readout_time_s) && readout_time_s > 0.0 &&
+                     readout_time_s < 10.0
+                 ? static_cast<uint64_t>(std::llround(readout_time_s * 1e9))
+                 : 0ULL);
+  const double lat_ms = std::isfinite(latency_offset_ms)
+                            ? std::clamp(latency_offset_ms, -500.0, 500.0)
+                            : 0.0;
+  const uint64_t max_i64 =
+      static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+  if (lat_ms >= 0.0) {
+    const uint64_t lat_ns =
+        static_cast<uint64_t>(std::llround(lat_ms * 1e6));
+    if (const auto mid = CaptureMidpoint(
+            raw_ns, frame.timestamp_kind(), frame.exposure_ns(),
+            eff_readout_ns, lat_ns);
+        mid.has_value() && *mid <= max_i64) {
+      effective_capture_ns = static_cast<int64_t>(*mid);
+    }
+  } else {
+    const uint64_t advance_ns =
+        static_cast<uint64_t>(std::llround(-lat_ms * 1e6));
+    if (const auto mid = CaptureMidpoint(
+            raw_ns, frame.timestamp_kind(), frame.exposure_ns(),
+            eff_readout_ns, 0ULL);
+        mid.has_value() && *mid <= max_i64 - advance_ns) {
+      effective_capture_ns = static_cast<int64_t>(*mid + advance_ns);
+    }
+  }
+  return effective_capture_ns;
+}
 
 // Triple-buffered newest-wins handoff between capture and detector threads.
 class FrameMailbox {

@@ -16,6 +16,15 @@
 namespace vision {
 namespace {
 
+constexpr double kPi = 3.14159265358979323846;
+constexpr double kTwoPi = 2.0 * kPi;
+constexpr double kDegToRad = kPi / 180.0;
+
+double NormalizeAngleRad(double rad) noexcept {
+  if (rad >= -kPi && rad <= kPi) return rad;
+  return std::clamp(std::remainder(rad, kTwoPi), -kPi, kPi);
+}
+
 bool IsFiniteNumber(const nlohmann::json& j, double* out) {
   if (!j.is_number()) return false;
   const double v = j.get<double>();
@@ -383,8 +392,6 @@ bool CameraExtrinsicsFromJson(const nlohmann::json& j, CameraExtrinsics* out,
     if (error) *error = "extrinsics must be a JSON object";
     return false;
   }
-  constexpr double kPi = 3.14159265358979323846;
-  constexpr double kDegToRad = kPi / 180.0;
   CameraExtrinsics e = *out;
   auto read_bounded = [&](const char* k, double& v, double min_v,
                           double max_v) -> bool {
@@ -411,17 +418,22 @@ bool CameraExtrinsicsFromJson(const nlohmann::json& j, CameraExtrinsics* out,
     double deg_val = 0.0;
     const bool has_rad = j.contains(rad_k);
     const bool has_deg = j.contains(deg_k);
-    if (has_rad &&
-        !read_bounded(rad_k, rad_val, -2.0 * kPi - 1e-6, 2.0 * kPi + 1e-6)) {
+    if (has_rad && !IsFiniteNumber(j[rad_k], &rad_val)) {
+      if (error) {
+        *error = std::string("extrinsics.") + rad_k + " must be a finite number";
+      }
       return false;
     }
-    if (has_deg && !read_bounded(deg_k, deg_val, -360.0 - 1e-6, 360.0 + 1e-6)) {
+    if (has_deg && !IsFiniteNumber(j[deg_k], &deg_val)) {
+      if (error) {
+        *error = std::string("extrinsics.") + deg_k + " must be a finite number";
+      }
       return false;
     }
     if (has_rad) {
-      v = rad_val;
+      v = NormalizeAngleRad(rad_val);
     } else if (has_deg) {
-      v = deg_val * kDegToRad;
+      v = NormalizeAngleRad(deg_val * kDegToRad);
     }
     return true;
   };
@@ -1143,8 +1155,6 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
     if (!j["cameras"].is_object()) {
       warn("cameras must be a JSON object keyed by stable_key; skipped");
     } else {
-      constexpr double kPi = 3.14159265358979323846;
-      constexpr double kDegToRad = kPi / 180.0;
       for (auto it = j["cameras"].begin(); it != j["cameras"].end(); ++it) {
         const std::string& key = it.key();
         const auto& jc = it.value();
@@ -1333,39 +1343,44 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
         if (jc.contains("extrinsics")) {
           const auto& je = jc["extrinsics"];
           if (!je.is_object()) {
+            entry.extrinsics_valid = false;
             warn("cameras[" + key +
-                 "].extrinsics must be object; reset to defaults");
+                 "].extrinsics must be object; marked invalid");
           } else {
             auto read_ext = [&](const char* field, double& dst, double min_v,
                                 double max_v) {
               if (!je.contains(field)) return;
               double v = 0.0;
               if (!IsFiniteNumber(je[field], &v) || v < min_v || v > max_v) {
+                entry.extrinsics_valid = false;
                 warn("cameras[" + key + "].extrinsics." + field +
-                     " out of range; reset to default");
+                     " invalid or out of range [-20, 20]; marked invalid");
               } else {
                 dst = v;
               }
             };
             auto read_ext_angle = [&](const char* rad_k, const char* deg_k,
                                       double& dst) {
-              if (je.contains(rad_k)) {
+              const bool has_rad = je.contains(rad_k);
+              const bool has_deg = je.contains(deg_k);
+              if (has_rad) {
                 double v = 0.0;
-                if (!IsFiniteNumber(je[rad_k], &v) ||
-                    v < -2.0 * kPi - 1e-6 || v > 2.0 * kPi + 1e-6) {
+                if (!IsFiniteNumber(je[rad_k], &v)) {
+                  entry.extrinsics_valid = false;
                   warn("cameras[" + key + "].extrinsics." + rad_k +
-                       " out of range; reset to default");
+                       " non-finite; marked invalid");
                 } else {
-                  dst = v;
+                  dst = NormalizeAngleRad(v);
                 }
-              } else if (je.contains(deg_k)) {
+              }
+              if (has_deg) {
                 double v = 0.0;
-                if (!IsFiniteNumber(je[deg_k], &v) || v < -360.0 - 1e-6 ||
-                    v > 360.0 + 1e-6) {
+                if (!IsFiniteNumber(je[deg_k], &v)) {
+                  entry.extrinsics_valid = false;
                   warn("cameras[" + key + "].extrinsics." + deg_k +
-                       " out of range; reset to default");
-                } else {
-                  dst = v * kDegToRad;
+                       " non-finite; marked invalid");
+                } else if (!has_rad) {
+                  dst = NormalizeAngleRad(v * kDegToRad);
                 }
               }
             };
