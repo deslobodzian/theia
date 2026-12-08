@@ -3481,5 +3481,66 @@ TEST(TalosCameraNodeTest, SingleTagHighAmbiguityIsGatedWithoutAllocating) {
   std::filesystem::remove_all(dir);
 }
 
+TEST(TalosCameraNodeTest,
+     PipelineStagesJsonConfiguresMultiStageRunnerAndFailsClosed) {
+  // 1. Valid multi-stage JSON configures AprilTag + ML stub stages on the
+  //    CameraRunner pipeline and localizes live frames normally.
+  auto device = std::make_shared<FakeCameraDevice>();
+  LiveTestNode::device = device;
+  const std::string stages_json =
+      R"([{"id":"apriltag","kind":"apriltag","enabled":true},{"id":"ml","kind":"ml_object","enabled":true,"config":{"runtime":"stub","options":{"detections":[{"class_id":0,"label":"coral","confidence":0.95,"bbox_norm":[0.2,0.3,0.1,0.1]}]}}}])";
+  auto sim = MakeSim(
+      /*rasterize=*/false,
+      "device = \"fake\"\nframe_timeout_us = 10000000\n",
+      "period_us = 1000\npipeline_stages_json = " +
+          ([&] {
+            std::ostringstream os;
+            os << std::quoted(stages_json);
+            return os.str();
+          })() +
+          "\n");
+  auto& cam = sim.add<LiveTestNode>("front_left_camera");
+  ASSERT_EQ(cam.pipeline_config().pipeline_stages.size(), 2u);
+  EXPECT_EQ(cam.pipeline_config().pipeline_stages[0].kind, "apriltag");
+  EXPECT_EQ(cam.pipeline_config().pipeline_stages[1].kind, "ml_object");
+  device->pixels = RenderView(cam.pipeline_config(), 2.7, 4.0, 0.08);
+
+  sim.pause("front_left_camera", 100ms);
+  sim.step(100ms);
+  ASSERT_TRUE(AdvanceLiveUntil(sim, cam, [&] { return device->starts == 1; }));
+  AdvanceLive(sim, cam, 10);
+
+  device->Emit(sim.now().nanos() - 5'000'000LL,
+               vision::TimestampKind::kExposure);
+  ASSERT_TRUE(AdvanceLiveUntil(sim, cam, [&] {
+    const auto st =
+        sim.latest<vision::VisionStatus>("/front_left_camera/status");
+    return st && st->frames_processed_count() == 1;
+  }));
+  const auto obs =
+      sim.latest<geometry::PoseObservation>("/front_left_camera/state");
+  ASSERT_TRUE(obs.has_value());
+  EXPECT_TRUE(obs->valid());
+  EXPECT_NEAR(obs->pose().x_m(), 2.7, 0.05);
+
+  // 2. Invalid or empty pipeline_stages_json fails closed naming the key.
+  for (const std::string& bad :
+       {std::string("not json"), std::string("[]"),
+        std::string(R"([{"id":"bad","kind":""}])")}) {
+    SCOPED_TRACE(bad);
+    std::ostringstream node_ov;
+    node_ov << "pipeline_stages_json = " << std::quoted(bad) << '\n';
+    auto bad_sim = MakeSim(/*rasterize=*/false, {}, node_ov.str());
+    try {
+      bad_sim.add<CameraNode>("front_left_camera");
+      ADD_FAILURE() << "constructed despite invalid pipeline_stages_json";
+    } catch (const std::invalid_argument& err) {
+      EXPECT_NE(std::string(err.what()).find("pipeline_stages_json"),
+                std::string::npos)
+          << err.what();
+    }
+  }
+}
+
 }  // namespace
 }  // namespace talos_vision

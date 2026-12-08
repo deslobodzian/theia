@@ -32,8 +32,10 @@ cc_library(
         "@nlohmann_json//:json",
         "@talos//talOS/hardware:sim_messages",
         "@talos//talOS/process",
+        "@vision//core:camera_runner",
         "@vision//core:frame",
         "@vision//core:gyro_history",
+        "@vision//core:persistence",
         "@vision//core:pipeline",
         "@vision//core:recording",
         "@vision//core:time",
@@ -47,6 +49,7 @@ cc_library(
         "@talos//talOS/node",
         "@vision//core:camera_source",
         "@vision//core:field_layout",
+        "@vision//core:recording_source",
     ],
 )
 

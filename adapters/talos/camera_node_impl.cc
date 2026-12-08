@@ -27,11 +27,13 @@
 #include <utility>
 #include <vector>
 
+#include "core/camera_runner.hpp"
 #include "core/camera_source.hpp"
 #include "core/detector.hpp"
 #include "core/field_layout.hpp"
 #include "core/frame.hpp"
 #include "core/gyro_history.hpp"
+#include "core/persistence.hpp"
 #include "core/time.hpp"
 #include "geometry/geometry_generated.h"
 #include "gpu_apriltags/camera_model.hpp"
@@ -399,6 +401,101 @@ double ComputeSingleTagAmbiguityZeroAlloc(
   return 1.0;
 }
 
+class NotifyingCameraSource final : public vision::CameraSource {
+ public:
+  using FrameHook = std::function<void(const vision::Frame&,
+                                       const vision::FrameCallback&)>;
+  using ConnectionHook = std::function<void(vision::ConnectionState,
+                                            std::string_view,
+                                            const vision::ConnectionCallback&)>;
+
+  NotifyingCameraSource(std::unique_ptr<vision::CameraSource> inner,
+                        FrameHook on_frame, ConnectionHook on_connection)
+      : inner_(std::move(inner)),
+        on_frame_(std::move(on_frame)),
+        on_connection_(std::move(on_connection)) {}
+
+  std::uint32_t camera_id() const override { return inner_->camera_id(); }
+  std::string device_id() const override { return inner_->device_id(); }
+  std::string name() const override { return inner_->name(); }
+  std::string stable_key() const override { return inner_->stable_key(); }
+  std::string usb_port() const override { return inner_->usb_port(); }
+
+  std::vector<vision::CameraMode> SupportedModes() const override {
+    return inner_->SupportedModes();
+  }
+  vision::CameraMode CurrentMode() const override {
+    return inner_->CurrentMode();
+  }
+  vision::CameraMode RequestedMode() const override {
+    return inner_->RequestedMode();
+  }
+  vision::CameraMode NegotiatedMode() const override {
+    return inner_->NegotiatedMode();
+  }
+  bool mode_mismatch() const override { return inner_->mode_mismatch(); }
+  bool SetMode(const vision::CameraMode& mode) override {
+    return inner_->SetMode(mode);
+  }
+
+  vision::CameraControls GetControls() const override {
+    return inner_->GetControls();
+  }
+  bool SetControls(const vision::CameraControls& controls) override {
+    return inner_->SetControls(controls);
+  }
+  vision::ControlCapabilities GetControlCapabilities() const override {
+    return inner_->GetControlCapabilities();
+  }
+  vision::ControlReadback GetActualControls() const override {
+    return inner_->GetActualControls();
+  }
+
+  void SetFrameCallback(vision::FrameCallback callback) override {
+    inner_->SetFrameCallback(
+        [cb = std::move(callback), hook = on_frame_](const vision::Frame& f) {
+          if (hook) {
+            hook(f, cb);
+          } else if (cb) {
+            cb(f);
+          }
+        });
+  }
+  void SetConnectionCallback(vision::ConnectionCallback callback) override {
+    inner_->SetConnectionCallback(
+        [cb = std::move(callback), hook = on_connection_](
+            vision::ConnectionState st, std::string_view reason) {
+          if (hook) {
+            hook(st, reason, cb);
+          } else if (cb) {
+            cb(st, reason);
+          }
+        });
+  }
+
+  bool Start() override { return inner_->Start(); }
+  void Stop() override { inner_->Stop(); }
+  bool IsRunning() const override { return inner_->IsRunning(); }
+  bool IsConnected() const override { return inner_->IsConnected(); }
+  bool IsRecovering() const override { return inner_->IsRecovering(); }
+  bool IsStarting() const override { return inner_->IsStarting(); }
+  std::uint64_t dropped_frames() const override {
+    return inner_->dropped_frames();
+  }
+  bool controls_applied() const override { return inner_->controls_applied(); }
+  vision::CameraFault fault() const override { return inner_->fault(); }
+  std::string fault_message() const override { return inner_->fault_message(); }
+  vision::ClockDomain clock_domain() const override {
+    return inner_->clock_domain();
+  }
+  bool shared_clock() const override { return inner_->shared_clock(); }
+
+ private:
+  std::unique_ptr<vision::CameraSource> inner_;
+  FrameHook on_frame_;
+  ConnectionHook on_connection_;
+};
+
 }  // namespace
 
 struct CameraNode::Impl {
@@ -521,18 +618,19 @@ struct CameraNode::Impl {
       if (has_custom_source_factory_) {
         source_factory_ = std::move(source_factory);
       } else if (is_recording && node.simulation()) {
-        source_factory_ = [this](const vision::CameraSourceConfig& cfg) {
-          auto made = std::make_unique<RecordedCameraSource>(
+        manual_recorded_ = true;
+        source_factory_ = [rec_name = recording_camera_name_](
+                              const vision::CameraSourceConfig& cfg) {
+          return std::make_unique<RecordedCameraSource>(
               cfg, RecordedCameraSource::Pacing::kManual,
-              RecordedCameraSource::HostClock{}, recording_camera_name_);
-          manual_recorded_source_ = made.get();
-          return made;
+              RecordedCameraSource::HostClock{}, rec_name);
         };
       } else if (is_recording) {
-        source_factory_ = [this](const vision::CameraSourceConfig& cfg) {
+        source_factory_ = [rec_name = recording_camera_name_](
+                              const vision::CameraSourceConfig& cfg) {
           return std::make_unique<RecordedCameraSource>(
               cfg, RecordedCameraSource::Pacing::kRealtime,
-              RecordedCameraSource::HostClock{}, recording_camera_name_);
+              RecordedCameraSource::HostClock{}, rec_name);
         };
       } else {
         source_factory_ = CreateRobotCameraSource;
@@ -735,6 +833,35 @@ struct CameraNode::Impl {
       talos::process::ConfigureBackgroundThread();
     };
 
+    const std::string pipeline_stages_json =
+        node.param<std::string>("pipeline_stages_json", "");
+    if (!pipeline_stages_json.empty()) {
+      nlohmann::json parsed;
+      try {
+        parsed = nlohmann::json::parse(pipeline_stages_json);
+      } catch (const std::exception& e) {
+        throw std::invalid_argument(
+            node_name_ + ": pipeline_stages_json parse error: " + e.what());
+      }
+      if (!parsed.is_array() || parsed.empty()) {
+        throw std::invalid_argument(
+            node_name_ +
+            ": pipeline_stages_json must be a non-empty JSON array");
+      }
+      std::vector<vision::PipelineStageSpec> specs;
+      specs.reserve(parsed.size());
+      for (const auto& elem : parsed) {
+        vision::PipelineStageSpec spec;
+        std::string err;
+        if (!vision::PipelineStageSpecFromJson(elem, &spec, &err)) {
+          throw std::invalid_argument(node_name_ +
+                                      ": pipeline_stages_json: " + err);
+        }
+        specs.push_back(std::move(spec));
+      }
+      pipeline_cfg_.pipeline_stages = std::move(specs);
+    }
+
     {
       constexpr std::size_t kMargin = 2;
       const auto period_s =
@@ -759,6 +886,7 @@ struct CameraNode::Impl {
   void StartWorkers() {
     if (node_ == nullptr || node_->describing()) return;
     if (CanLiveCapture()) {
+      InitRunner();
       worker_exited_ = false;
       auto self = shared_from_this();
       worker_ = std::thread([self = std::move(self)]() {
@@ -797,13 +925,18 @@ struct CameraNode::Impl {
         worker_.detach();
       }
     }
+    if (runner_) {
+      runner_->Stop(1000);
+      runner_.reset();
+    }
+    source_factory_ = nullptr;
     // Worker threads hold shared_ptr<Core> (via shared_from_this() in
-    // StartWorkers()) and CameraSource callbacks hold weak_from_this(), so
-    // Core and all worker-touched members (source_, pipeline_, mailbox_,
-    // mutexes, atomics) remain alive until any detached worker exits.
-    // talos::Publisher/Subscription handles have trivial destructors (holding
-    // only a non-owning Node* + index) and are accessed solely by Update() on
-    // the node loop thread, so clearing node_ under publisher_mu_ suffices.
+    // StartWorkers()) and CameraRunner/CameraSource callbacks hold
+    // weak_from_this(), so Core and all worker-touched members remain alive
+    // until any detached worker exits. talos::Publisher/Subscription handles
+    // have trivial destructors (holding only a non-owning Node* + index) and
+    // are accessed solely by Update() on the node loop thread, so clearing
+    // node_ under publisher_mu_ suffices.
     std::lock_guard pub_lock(publisher_mu_);
     node_ = nullptr;
   }
@@ -826,7 +959,8 @@ struct CameraNode::Impl {
                   worker_now_ns_.load(std::memory_order_acquire) &&
               live_serviced_conn_seq_ ==
                   connection_event_seq_.load(std::memory_order_acquire) &&
-              !mailbox_.HasReady());
+              live_serviced_frame_seq_ ==
+                  frame_arrival_seq_.load(std::memory_order_acquire));
     });
   }
 
@@ -889,10 +1023,13 @@ struct CameraNode::Impl {
           worker_heartbeat_ns_.load(std::memory_order_acquire);
       const bool in_progress =
           worker_in_progress_.load(std::memory_order_acquire);
+      const bool has_pending_frame =
+          frame_arrival_seq_.load(std::memory_order_acquire) !=
+          worker_serviced_frame_seq_.load(std::memory_order_acquire);
       if (pending_since_ns_.has_value() && hb_seq != last_seen_hb_seq_) {
         last_seen_hb_seq_ = hb_seq;
         if (hb_ns >= last_posted_now_ns_ && !in_progress &&
-            !mailbox_.HasReady()) {
+            !has_pending_frame) {
           pending_since_ns_.reset();
         } else {
           pending_since_ns_ = now.nanos();
@@ -922,8 +1059,9 @@ struct CameraNode::Impl {
         std::unique_lock lock(mutex_, std::try_to_lock);
         if (lock.owns_lock()) {
           collected = TakeFinished();
-          captured_ = received_;
-          dropped_ = mailbox_.dropped();
+          captured_ = runner_captured_.load(std::memory_order_relaxed);
+          dropped_ = runner_dropped_.load(std::memory_order_relaxed) +
+                     finished_overflow_;
         }
       }
       for (std::size_t i = 0; i < collected; ++i) {
@@ -1753,97 +1891,21 @@ struct CameraNode::Impl {
     return out;
   }
 
-  Completed Process(const vision::Frame& frame) {
-    EnsurePipeline();
-    const auto size_rejected_before = pipeline_->frame_size_rejected_count();
-    vision::Frame effective_frame = frame;
-    if (!simulated_ && effective_frame.exposure_ns() == 0 &&
-        controls_applied_.load(std::memory_order_relaxed) &&
-        !capture_config_.controls.auto_exposure &&
-        capture_config_.controls.exposure_ms > 0.0) {
-      effective_frame.mutable_metadata().exposure_ns =
-          static_cast<std::uint64_t>(
-              std::llround(capture_config_.controls.exposure_ms * 1e6));
-    }
-    vision::FrameResult res;
-    {
-      struct CaptureGuard {
-        std::uint64_t prev;
-        explicit CaptureGuard(std::uint64_t cur)
-            : prev(t_current_detect_capture_ns) {
-          t_current_detect_capture_ns = cur;
-        }
-        ~CaptureGuard() { t_current_detect_capture_ns = prev; }
-      } guard(static_cast<std::uint64_t>(
-          std::max<std::int64_t>(0, effective_frame.capture_time_ns())));
-      std::optional<gpu_apriltags::ImuPrior> imu_prior;
-      if (gyro_history_) {
-        const std::int64_t midpoint_ns = vision::ComputeEffectiveCaptureNs(
-            effective_frame, pipeline_cfg_.camera_model.readout_time_s,
-            pipeline_cfg_.latency_offset_ms,
-            pipeline_cfg_.correct_capture_midpoint);
-        if (midpoint_ns >= 0) {
-          imu_prior = gyro_history_->Interpolate(
-              midpoint_ns, static_cast<std::int64_t>(imu_max_age_ms_ * 1.0e6),
-              imu_yaw_std_rad_, floor_tilt_std_rad_, 0.0, floor_z_std_m_);
-        }
-      }
-      res = pipeline_->ProcessFrame(
-          effective_frame, imu_prior.has_value() ? &*imu_prior : nullptr);
-    }
-
-    const bool shared_clock =
-        (effective_frame.metadata().clock_domain ==
-         vision::ClockDomain::kHostMonotonic) &&
-        (!source_ || source_->shared_clock());
-
-    std::uint64_t capture_ns = 0;
-    bool timestamp_valid = true;
-    if (simulated_) {
-      capture_ns = static_cast<std::uint64_t>(
-          std::max<std::int64_t>(0, res.capture_time_ns));
-    } else {
-      const std::int64_t raw_ns = effective_frame.capture_time_ns();
-      const std::uint64_t eff_readout_ns =
-          effective_frame.readout_ns() > 0 ? effective_frame.readout_ns()
-                                           : readout_ns_;
-      const std::uint64_t applied_lat_ns = static_cast<std::uint64_t>(
-          std::llround(std::clamp(pipeline_cfg_.latency_offset_ms, 0.0, 500.0) *
-                       1e6));
-      const std::uint64_t later_ns =
-          effective_frame.timestamp_kind() ==
-                  vision::TimestampKind::kStartOfExposure
-              ? effective_frame.exposure_ns() / 2
-              : 0ULL;
-      const std::uint64_t earlier_ns =
-          applied_lat_ns +
-          (effective_frame.timestamp_kind() ==
-                   vision::TimestampKind::kEndOfFrame
-               ? (eff_readout_ns / 2 + effective_frame.exposure_ns() / 2)
-               : 0ULL);
-      if (raw_ns < 0) {
-        timestamp_valid = false;
-      } else if (raw_ns == 0) {
-        timestamp_valid = (later_ns >= earlier_ns);
-        capture_ns = 0;
-      } else {
-        timestamp_valid = (res.capture_time_ns >= 0) &&
-                          (later_ns == earlier_ns ||
-                           res.capture_time_ns != raw_ns);
-        capture_ns = timestamp_valid
-                         ? static_cast<std::uint64_t>(res.capture_time_ns)
-                         : 0ULL;
-      }
-    }
-
-    if (pipeline_->frame_size_rejected_count() > size_rejected_before) {
+  Completed BuildCompletedFromResult(const vision::FrameResult& res,
+                                     std::uint64_t capture_ns,
+                                     std::uint64_t received_ns,
+                                     bool shared_clock, bool timestamp_valid,
+                                     bool size_rejected) const {
+    if (size_rejected) {
       Completed dropped{capture_ns};
+      dropped.received_ns = received_ns;
       dropped.shared_clock = shared_clock;
       dropped.timestamp_valid = timestamp_valid;
       return dropped;
     }
 
     Completed out{capture_ns};
+    out.received_ns = received_ns;
     out.success = res.success;
     out.shared_clock = shared_clock;
     out.timestamp_valid = timestamp_valid;
@@ -1864,7 +1926,8 @@ struct CameraNode::Impl {
     const bool in_bounds =
         !(layout_.length_m > 0.0 && layout_.width_m > 0.0) ||
         (p.pose_2d.x_m >= 0.0 && p.pose_2d.y_m >= 0.0 &&
-         p.pose_2d.x_m <= layout_.length_m && p.pose_2d.y_m <= layout_.width_m);
+         p.pose_2d.x_m <= layout_.length_m &&
+         p.pose_2d.y_m <= layout_.width_m);
     const bool pose_ok =
         res.success && p.valid && res.pose_trust != "high_ambiguity" &&
         std::isfinite(p.pose_2d.x_m) && std::isfinite(p.pose_2d.y_m) &&
@@ -1884,6 +1947,46 @@ struct CameraNode::Impl {
           true};
     }
     return out;
+  }
+
+  Completed Process(const vision::Frame& frame) {
+    EnsurePipeline();
+    const auto size_rejected_before = pipeline_->frame_size_rejected_count();
+    vision::FrameResult res;
+    {
+      struct CaptureGuard {
+        std::uint64_t prev;
+        explicit CaptureGuard(std::uint64_t cur)
+            : prev(t_current_detect_capture_ns) {
+          t_current_detect_capture_ns = cur;
+        }
+        ~CaptureGuard() { t_current_detect_capture_ns = prev; }
+      } guard(static_cast<std::uint64_t>(
+          std::max<std::int64_t>(0, frame.capture_time_ns())));
+      std::optional<gpu_apriltags::ImuPrior> imu_prior;
+      if (gyro_history_) {
+        const std::int64_t midpoint_ns = vision::ComputeEffectiveCaptureNs(
+            frame, pipeline_cfg_.camera_model.readout_time_s,
+            pipeline_cfg_.latency_offset_ms,
+            pipeline_cfg_.correct_capture_midpoint);
+        if (midpoint_ns >= 0) {
+          imu_prior = gyro_history_->Interpolate(
+              midpoint_ns, static_cast<std::int64_t>(imu_max_age_ms_ * 1.0e6),
+              imu_yaw_std_rad_, floor_tilt_std_rad_, 0.0, floor_z_std_m_);
+        }
+      }
+      res = pipeline_->ProcessFrame(
+          frame, imu_prior.has_value() ? &*imu_prior : nullptr);
+    }
+
+    const bool shared_clock = (frame.metadata().clock_domain ==
+                               vision::ClockDomain::kHostMonotonic);
+    const std::uint64_t capture_ns =
+        static_cast<std::uint64_t>(std::max<std::int64_t>(0, res.capture_time_ns));
+    const bool size_rejected =
+        pipeline_->frame_size_rejected_count() > size_rejected_before;
+    return BuildCompletedFromResult(res, capture_ns, 0, shared_clock, true,
+                                    size_rejected);
   }
 
   // Worker-only raster simulation.
@@ -1970,11 +2073,7 @@ struct CameraNode::Impl {
   void PushFinished(const Finished& result) {
     if (finished_count_ == finished_.size()) {
       if (finished_[finished_head_].frame) {
-        if (simulated_) {
-          ++finished_overflow_;
-        } else {
-          mailbox_.CountDropped(1);
-        }
+        ++finished_overflow_;
       }
       finished_head_ = (finished_head_ + 1) % finished_.size();
       --finished_count_;
@@ -2124,111 +2223,152 @@ struct CameraNode::Impl {
                  reason.data());
   }
 
-  void CollectSourceDrops() {
-    if (!source_) return;
-    const auto dropped = source_->dropped_frames();
-    if (dropped > source_drops_seen_) {
-      mailbox_.CountDropped(dropped - source_drops_seen_);
-      source_drops_seen_ = dropped;
-    }
-  }
-
-  std::uint64_t CollectPipelineDrops() {
-    if (!pipeline_) return 0;
-    const auto rejected = pipeline_->frame_size_rejected_count();
-    if (rejected <= pipeline_size_drops_seen_) return 0;
-    const auto delta = rejected - pipeline_size_drops_seen_;
-    pipeline_size_drops_seen_ = rejected;
-    mailbox_.CountDropped(delta);
-    return delta;
-  }
-
-  void OnSourceConnected(std::int64_t serviced_ns, bool& opened_once) {
-    source_connected_seen_ = true;
-    connected_.store(true, std::memory_order_release);
-    const bool applied = source_->controls_applied();
-    controls_applied_.store(applied, std::memory_order_relaxed);
-    if (!applied) {
-      control_failures_.fetch_add(1, std::memory_order_relaxed);
-    }
-    ReportConnection(vision::ConnectionState::kConnected, "");
-    if (opened_once) {
-      reconnects_.fetch_add(1, std::memory_order_relaxed);
-    }
-    opened_once = true;
-    {
-      std::lock_guard lock(mutex_);
-      if (awaiting_first_frame_.load(std::memory_order_acquire)) {
-        last_received_ns_.store(serviced_ns, std::memory_order_release);
-      }
-    }
-  }
-
   void PulseWorkerHeartbeat(std::int64_t ns, bool in_progress) noexcept {
     worker_in_progress_.store(in_progress, std::memory_order_release);
     worker_heartbeat_ns_.store(ns, std::memory_order_release);
     worker_heartbeat_seq_.fetch_add(1, std::memory_order_acq_rel);
   }
 
-  bool OpenCamera(std::int64_t serviced_ns) {
-    if (!CanLiveCapture()) return false;
-    manual_recorded_source_ = nullptr;
-    source_connected_seen_ = false;
-    source_ = source_factory_(capture_config_);
-    source_drops_seen_ = 0;
-    if (!source_) {
-      ReportConnection(vision::ConnectionState::kError,
-                       "no capture source on this platform");
-      return false;
+  Completed ConvertRunnerUpdate(const vision::CameraRunnerUpdate& u,
+                                bool size_rejected) const {
+    std::uint64_t capture_ns = 0;
+    bool timestamp_valid = false;
+    if (u.frame && u.frame->capture_time_ns() >= 0) {
+      const std::uint64_t eff_readout_ns =
+          u.frame->readout_ns() > 0 ? u.frame->readout_ns() : readout_ns_;
+      const std::uint64_t applied_lat_ns = static_cast<std::uint64_t>(
+          std::llround(std::clamp(pipeline_cfg_.latency_offset_ms, 0.0, 500.0) *
+                       1e6));
+      const auto mid = vision::CaptureMidpoint(
+          static_cast<std::uint64_t>(u.frame->capture_time_ns()),
+          u.frame->timestamp_kind(), u.frame->exposure_ns(), eff_readout_ns,
+          applied_lat_ns);
+      if (mid.has_value() && u.result.capture_time_ns >= 0) {
+        timestamp_valid = true;
+        capture_ns = static_cast<std::uint64_t>(u.result.capture_time_ns);
+      }
     }
-    mailbox_.Reserve(static_cast<std::size_t>(capture_config_.width) *
-                     capture_config_.height);
-    awaiting_first_frame_.store(true, std::memory_order_release);
-    last_received_ns_.store(serviced_ns, std::memory_order_release);
+    const std::uint64_t received_ns =
+        static_cast<std::uint64_t>(std::max<std::int64_t>(0, u.received_ns));
+    return BuildCompletedFromResult(u.result, capture_ns, received_ns,
+                                    u.shared_clock, timestamp_valid,
+                                    size_rejected);
+  }
+
+  void OnRunnerFrameUpdate(const vision::CameraRunnerUpdate& u) {
+    last_frame_update_seq_.fetch_add(1, std::memory_order_relaxed);
+    std::uint64_t rejected_now = 0;
+    if (auto runner = runner_) {
+      rejected_now = runner->pipeline()->frame_size_rejected_count();
+    }
+    const bool size_rejected = rejected_now > pipeline_size_drops_seen_;
+    if (size_rejected) {
+      pipeline_size_drops_seen_ = rejected_now;
+    }
+    runner_captured_.store(u.frames_captured, std::memory_order_relaxed);
+    runner_dropped_.store(u.dropped_frames, std::memory_order_relaxed);
+
+    const Completed completed = ConvertRunnerUpdate(u, size_rejected);
+    std::lock_guard lock(mutex_);
+    PushFinished(Finished{completed, 0, !size_rejected});
+  }
+
+  void InitRunner() {
+    vision::CameraRunner::Config rcfg;
+    rcfg.pipeline_config = pipeline_cfg_;
+    rcfg.custom_backend = injected_backend_;
+    rcfg.source_config = capture_config_;
+    rcfg.manage_source_reconnect = true;
+    rcfg.frame_timeout_ns = frame_timeout_ns_;
+    rcfg.first_frame_timeout_ns = kFirstFrameTimeoutNs;
+    rcfg.startup_grace_ns = kStartupGraceNs;
+    rcfg.first_retry_ns = kFirstRetryNs;
+    rcfg.max_retry_ns = kMaxRetryNs;
+    rcfg.stop_timeout_ms = static_cast<int>(kShutdownTimeout.count());
+
     const std::weak_ptr<Core> weak = weak_from_this();
-    source_->SetConnectionCallback(
-        [weak](vision::ConnectionState state, std::string_view reason) {
-          auto self = weak.lock();
-          if (!self) return;
-          self->source_reports_.fetch_add(1, std::memory_order_relaxed);
-          self->ReportConnection(state, reason);
-          self->connection_event_seq_.fetch_add(1, std::memory_order_seq_cst);
-          self->live_wake_seq_.fetch_add(1, std::memory_order_seq_cst);
-          self->live_wake_seq_.notify_one();
-        });
-    source_->SetFrameCallback([weak](const vision::Frame& frame) {
+    rcfg.clock_fn = [weak]() -> std::int64_t {
       auto self = weak.lock();
-      if (!self || self->stopping_.load(std::memory_order_acquire)) return;
-      self->mailbox_.Publish(frame);
-      {
-        std::lock_guard lock(self->mutex_);
-        ++self->received_;
-        self->last_received_ns_.store(
-            self->worker_now_ns_.load(std::memory_order_acquire),
-            std::memory_order_release);
-        self->awaiting_first_frame_.store(false, std::memory_order_release);
-      }
-      self->live_wake_seq_.fetch_add(1, std::memory_order_seq_cst);
-      self->live_wake_seq_.notify_one();
-    });
-    open_reports_ = source_reports_.load(std::memory_order_relaxed);
-    // Start() may connect asynchronously (e.g. V4L2CameraSource::Start()
-    // spawns RunLoop() and leaves IsConnected() false until VIDIOC_STREAMON)
-    // or block briefly on macOS TCC / AVFoundation session open.
-    source_starting_.store(true, std::memory_order_release);
-    const bool started = source_->Start() && source_->IsRunning();
-    source_starting_.store(started && source_->IsStarting(),
-                           std::memory_order_release);
-    if (!started) {
-      controls_applied_.store(false, std::memory_order_relaxed);
-      if (source_reports_.load(std::memory_order_relaxed) == open_reports_) {
-        ReportConnection(vision::ConnectionState::kError,
-                         "capture did not start");
-      }
-      return false;
+      if (!self) return vision::steady_now_ns();
+      const std::int64_t now =
+          self->worker_now_ns_.load(std::memory_order_acquire);
+      return now >= 0 ? now : vision::steady_now_ns();
+    };
+    if (gyro_history_) {
+      const std::int64_t max_age_ns =
+          static_cast<std::int64_t>(imu_max_age_ms_ * 1.0e6);
+      const double yaw_std = imu_yaw_std_rad_;
+      const double tilt_std = floor_tilt_std_rad_;
+      const double z_std = floor_z_std_m_;
+      rcfg.imu_lookup =
+          [history = gyro_history_, max_age_ns, yaw_std, tilt_std, z_std](
+              std::int64_t midpoint_ns) -> std::optional<gpu_apriltags::ImuPrior> {
+        if (midpoint_ns < 0) return std::nullopt;
+        return history->Interpolate(midpoint_ns, max_age_ns, yaw_std,
+                                    tilt_std, 0.0, z_std);
+      };
     }
-    connect_started_ns_ = serviced_ns;
-    return true;
+
+    if (manual_recorded_) {
+      rcfg.source_factory = source_factory_;
+    } else {
+      const auto base_factory = source_factory_;
+      const auto controls_cfg = capture_config_.controls;
+      rcfg.source_factory =
+          [base_factory, weak, controls_cfg](
+              const vision::CameraSourceConfig& cfg)
+              -> std::unique_ptr<vision::CameraSource> {
+        auto inner = base_factory ? base_factory(cfg) : nullptr;
+        if (!inner) return nullptr;
+        auto* inner_raw = inner.get();
+        return std::make_unique<NotifyingCameraSource>(
+            std::move(inner),
+            [weak, inner_raw, controls_cfg](
+                const vision::Frame& frame,
+                const vision::FrameCallback& runner_cb) {
+              vision::Frame effective_frame = frame;
+              if (effective_frame.exposure_ns() == 0 &&
+                  inner_raw->controls_applied() &&
+                  !controls_cfg.auto_exposure &&
+                  controls_cfg.exposure_ms > 0.0) {
+                effective_frame.mutable_metadata().exposure_ns =
+                    static_cast<std::uint64_t>(
+                        std::llround(controls_cfg.exposure_ms * 1e6));
+              }
+              if (runner_cb) runner_cb(effective_frame);
+              if (auto self = weak.lock()) {
+                self->frame_arrival_seq_.fetch_add(1,
+                                                   std::memory_order_seq_cst);
+                self->live_wake_seq_.fetch_add(1, std::memory_order_seq_cst);
+                self->live_wake_seq_.notify_one();
+              }
+            },
+            [weak](vision::ConnectionState state, std::string_view reason,
+                   const vision::ConnectionCallback& runner_cb) {
+              if (runner_cb) runner_cb(state, reason);
+              if (auto self = weak.lock()) {
+                self->connection_event_seq_.fetch_add(
+                    1, std::memory_order_seq_cst);
+                self->live_wake_seq_.fetch_add(1, std::memory_order_seq_cst);
+                self->live_wake_seq_.notify_one();
+              }
+            });
+      };
+    }
+
+    runner_ = std::make_shared<vision::CameraRunner>(std::move(rcfg));
+    pipeline_initialized_.store(true, std::memory_order_release);
+    runner_->SetOnConnectionEvent(
+        [weak](vision::ConnectionState state, std::string_view reason) {
+          if (auto self = weak.lock()) {
+            self->ReportConnection(state, reason);
+          }
+        });
+    runner_->SetOnFrameUpdate([weak](const vision::CameraRunnerUpdate& u) {
+      if (auto self = weak.lock()) {
+        self->OnRunnerFrameUpdate(u);
+      }
+    });
   }
 
   void Work() {
@@ -2242,44 +2382,58 @@ struct CameraNode::Impl {
         self->exit_cv_.notify_all();
       }
     } exit_guard{this};
+
+    auto runner = runner_;
+    if (!runner) return;
+
     std::int64_t serviced_ns = -1;
     std::uint32_t serviced_conn_seq = 0;
-    std::int64_t retry_at_ns = 0;
-    std::int64_t retry_delay_ns = kFirstRetryNs;
-    bool opened_once = false;
+    std::uint64_t serviced_frame_seq = 0;
+    bool prev_connected = false;
+    bool prev_had_source = false;
+    bool published_initial_state = false;
+
+    auto is_manual_due = [this, &runner](std::int64_t ns) -> bool {
+      if (!manual_recorded_ || ns < 0) return false;
+      return runner->WithSource([ns](vision::CameraSource* s) {
+        auto* rec = dynamic_cast<RecordedCameraSource*>(s);
+        return rec != nullptr && rec->IsRunning() && rec->HasDueFrame(ns);
+      });
+    };
+
     while (!stopping_.load(std::memory_order_seq_cst)) {
       const std::uint32_t seen_wake =
           live_wake_seq_.load(std::memory_order_seq_cst);
-      const bool has_ready = mailbox_.HasReady();
+      const std::uint64_t frame_seq =
+          frame_arrival_seq_.load(std::memory_order_seq_cst);
       const std::int64_t now_cur =
           worker_now_ns_.load(std::memory_order_seq_cst);
       const std::uint32_t conn_seq =
           connection_event_seq_.load(std::memory_order_seq_cst);
-      const bool has_manual_due =
-          manual_recorded_source_ != nullptr &&
-          manual_recorded_source_->IsRunning() && now_cur >= 0 &&
-          manual_recorded_source_->HasDueFrame(now_cur);
+      const bool has_manual_due = is_manual_due(now_cur);
+
       if (stopping_.load(std::memory_order_seq_cst)) break;
-      if (!has_ready && !has_manual_due && now_cur == serviced_ns &&
-          conn_seq == serviced_conn_seq) {
+      if (frame_seq == serviced_frame_seq && !has_manual_due &&
+          now_cur == serviced_ns && conn_seq == serviced_conn_seq) {
         if (serviced_ns >= 0) {
           PulseWorkerHeartbeat(serviced_ns, false);
         }
+        worker_serviced_frame_seq_.store(serviced_frame_seq,
+                                         std::memory_order_release);
         {
           std::lock_guard lock(mutex_);
           live_busy_ = false;
           live_serviced_ns_ = serviced_ns;
           live_serviced_conn_seq_ = serviced_conn_seq;
+          live_serviced_frame_seq_ = serviced_frame_seq;
         }
         live_idle_.notify_all();
         if (stopping_.load(std::memory_order_seq_cst)) break;
         const std::int64_t latest_now =
             worker_now_ns_.load(std::memory_order_seq_cst);
-        const bool still_manual_due =
-            manual_recorded_source_ != nullptr &&
-            manual_recorded_source_->IsRunning() && latest_now >= 0 &&
-            manual_recorded_source_->HasDueFrame(latest_now);
-        if (!mailbox_.HasReady() && !still_manual_due &&
+        if (frame_arrival_seq_.load(std::memory_order_seq_cst) ==
+                serviced_frame_seq &&
+            !is_manual_due(latest_now) &&
             latest_now == serviced_ns &&
             connection_event_seq_.load(std::memory_order_seq_cst) ==
                 serviced_conn_seq) {
@@ -2287,217 +2441,63 @@ struct CameraNode::Impl {
         }
         continue;
       }
+
       {
         std::lock_guard lock(mutex_);
         live_busy_ = true;
       }
       serviced_ns = now_cur;
       serviced_conn_seq = conn_seq;
+      serviced_frame_seq = frame_seq;
       if (serviced_ns < 0) continue;
       PulseWorkerHeartbeat(serviced_ns, true);
 
-      if (manual_recorded_source_ != nullptr &&
-          manual_recorded_source_->IsRunning() && !mailbox_.HasReady()) {
-        manual_recorded_source_->DeliverUntil(serviced_ns, 1);
-      }
-
-      const bool is_starting = source_ && source_->IsStarting();
-      const bool is_recovering = source_ && source_->IsRecovering();
-      source_starting_.store(is_starting, std::memory_order_release);
-      source_recovering_.store(is_recovering, std::memory_order_release);
-
-      // Async-connecting sources (such as V4L2CameraSource) run while
-      // IsConnected() transitions to true on their own capture thread. Give
-      // them a bounded connect window instead of tearing them down on Start(),
-      // and respect source_->IsStarting() / IsRecovering() grace windows.
-      bool connect_timed_out = false;
-      if (source_ && !source_connected_seen_) {
-        if (source_->IsRunning()) {
-          if (source_->IsConnected()) {
-            OnSourceConnected(serviced_ns, opened_once);
-          } else if (is_recovering) {
-            connect_started_ns_ = serviced_ns;
-            PulseWorkerHeartbeat(serviced_ns, false);
-            continue;
-          } else {
-            const std::int64_t connect_limit_ns = std::max(
-                frame_timeout_ns_,
-                is_starting ? kStartupGraceNs : kFirstFrameTimeoutNs);
-            if (serviced_ns >= connect_started_ns_ &&
-                serviced_ns - connect_started_ns_ >= connect_limit_ns) {
-              connect_timed_out = true;
-              stalls_.fetch_add(1, std::memory_order_relaxed);
-              ReportConnection(vision::ConnectionState::kError,
-                               "camera did not connect within timeout");
-              source_->Stop();
-            } else {
-              PulseWorkerHeartbeat(serviced_ns, false);
-              continue;
-            }
-          }
-        }
-      }
-
-      if (source_ && source_connected_seen_ && source_->IsRunning() &&
-          !source_->IsConnected()) {
-        // Source is running an internal reconnect loop (e.g.
-        // AVFoundationCameraSource); mark disconnected without tearing down the
-        // source, and monitor recovery under the bounded connect timeout.
-        connected_.store(false, std::memory_order_release);
-        source_connected_seen_ = false;
-        connect_started_ns_ = serviced_ns;
-        awaiting_first_frame_.store(true, std::memory_order_release);
-        last_received_ns_.store(serviced_ns, std::memory_order_release);
-        mailbox_.DiscardReady();
-        {
-          std::lock_guard lock(mutex_);
-          PushFinished(Finished{
-              Completed{static_cast<std::uint64_t>(serviced_ns)}, 0, false});
-        }
-        PulseWorkerHeartbeat(serviced_ns, false);
-        continue;
-      }
-
-      if (is_recovering) {
-        // Do not trip frame_timeout_us or preempt AVFoundation's 3-4 s internal
-        // recovery; grant a fresh first-frame window once recovery completes.
-        awaiting_first_frame_.store(true, std::memory_order_release);
-        last_received_ns_.store(serviced_ns, std::memory_order_release);
-      }
-
-      const vision::Frame* frame = mailbox_.TakeNewest();
-      CollectSourceDrops();
-      std::int64_t last_received = 0;
-      bool awaiting_first_frame = true;
-      {
-        std::lock_guard lock(mutex_);
-        last_received = last_received_ns_.load(std::memory_order_acquire);
-        awaiting_first_frame =
-            awaiting_first_frame_.load(std::memory_order_acquire);
-      }
-      const std::int64_t silence_limit_ns =
-          awaiting_first_frame
-              ? std::max(frame_timeout_ns_,
-                         is_starting ? kStartupGraceNs : kFirstFrameTimeoutNs)
-              : frame_timeout_ns_;
-      const bool stalled = source_ && !is_recovering &&
-                           connected_.load(std::memory_order_acquire) &&
-                           serviced_ns >= last_received &&
-                           serviced_ns - last_received >= silence_limit_ns;
-      if (stalled) {
-        stalls_.fetch_add(1, std::memory_order_relaxed);
-        ReportConnection(vision::ConnectionState::kDisconnected,
-                         "no frame within camera.frame_timeout_us");
-        source_->Stop();
-      }
-      if (source_ && source_->IsRunning() && !source_->IsConnected() &&
-          is_recovering) {
-        connected_.store(false, std::memory_order_release);
-        source_connected_seen_ = false;
-        connect_started_ns_ = serviced_ns;
-        PulseWorkerHeartbeat(serviced_ns, false);
-        continue;
-      }
-      if (!source_ || !source_->IsRunning() || !source_->IsConnected()) {
-        const bool was_connected =
-            connected_.exchange(false, std::memory_order_acq_rel);
-        const bool had_source = static_cast<bool>(source_);
-        if (source_) {
-          if (was_connected) {
-            ReportConnection(vision::ConnectionState::kDisconnected,
-                             "capture stopped");
-          } else if (!connect_timed_out &&
-                     source_reports_.load(std::memory_order_relaxed) ==
-                         open_reports_) {
-            ReportConnection(vision::ConnectionState::kError,
-                             "capture stopped before connecting");
-          }
-          source_->Stop();
-          CollectSourceDrops();
-          manual_recorded_source_ = nullptr;
-          source_.reset();
-          source_connected_seen_ = false;
-          source_starting_.store(false, std::memory_order_release);
-          source_recovering_.store(false, std::memory_order_release);
-        }
-        mailbox_.DiscardReady();
-        if (frame != nullptr) {
-          mailbox_.CountDropped(1);
-          frame = nullptr;
-        }
-        if (was_connected || had_source) {
-          std::lock_guard lock(mutex_);
-          PushFinished(Finished{
-              Completed{static_cast<std::uint64_t>(serviced_ns)}, 0, false});
-        }
-        if (serviced_ns < retry_at_ns) {
-          PulseWorkerHeartbeat(serviced_ns, false);
-          continue;
-        }
-        bool started = false;
-        try {
-          started = OpenCamera(serviced_ns);
-        } catch (const std::exception& error) {
-          ReportConnection(vision::ConnectionState::kError, error.what());
-          started = false;
-        }
-        retry_at_ns = serviced_ns + retry_delay_ns;
-        retry_delay_ns = std::min(retry_delay_ns * 2, kMaxRetryNs);
-        if (started) {
-          if (source_->IsConnected()) {
-            OnSourceConnected(serviced_ns, opened_once);
-          }
-        } else {
-          if (source_) {
-            source_->Stop();
-            manual_recorded_source_ = nullptr;
-            source_.reset();
-          }
-          source_connected_seen_ = false;
-          source_starting_.store(false, std::memory_order_release);
-          source_recovering_.store(false, std::memory_order_release);
-          std::lock_guard lock(mutex_);
-          PushFinished(Finished{
-              Completed{static_cast<std::uint64_t>(serviced_ns)}, 0, false});
-        }
-        PulseWorkerHeartbeat(serviced_ns, false);
-        continue;
-      }
-      if (frame == nullptr) {
-        PulseWorkerHeartbeat(serviced_ns, false);
-        continue;
-      }
-      Completed result;
+      const std::uint64_t update_seq_before =
+          last_frame_update_seq_.load(std::memory_order_relaxed);
       try {
-        result = Process(*frame);
+        runner->RunStepOnce(serviced_ns);
       } catch (const std::exception&) {
-        result = Completed{static_cast<std::uint64_t>(
-            std::max<std::int64_t>(0, frame->capture_time_ns()))};
-        result.shared_clock =
-            (frame->metadata().clock_domain ==
-             vision::ClockDomain::kHostMonotonic) &&
-            (!source_ || source_->shared_clock());
-        result.timestamp_valid = false;
       }
-      result.received_ns = static_cast<std::uint64_t>(serviced_ns);
-      const bool size_rejected = CollectPipelineDrops() > 0;
-      if (!size_rejected) {
-        retry_delay_ns = kFirstRetryNs;
-        retry_at_ns = serviced_ns + retry_delay_ns;
-      }
-      {
+
+      if (stopping_.load(std::memory_order_seq_cst)) break;
+
+      const auto stats = runner->GetStats();
+      connected_.store(stats.connected, std::memory_order_release);
+      source_starting_.store(stats.starting, std::memory_order_release);
+      source_recovering_.store(stats.recovering, std::memory_order_release);
+      controls_applied_.store(stats.controls_applied,
+                              std::memory_order_relaxed);
+      reconnects_.store(stats.reconnects, std::memory_order_relaxed);
+      stalls_.store(stats.stalls, std::memory_order_relaxed);
+      control_failures_.store(stats.control_failures,
+                              std::memory_order_relaxed);
+      runner_captured_.store(stats.frames_captured, std::memory_order_relaxed);
+      runner_dropped_.store(stats.dropped_frames, std::memory_order_relaxed);
+
+      const bool has_source_now = runner->HasSource();
+      const bool frame_update_ran =
+          last_frame_update_seq_.load(std::memory_order_relaxed) !=
+          update_seq_before;
+      if (!frame_update_ran &&
+          ((prev_connected && !stats.connected) ||
+           (prev_had_source && !has_source_now) ||
+           (!published_initial_state && !stats.connected))) {
+        published_initial_state = true;
         std::lock_guard lock(mutex_);
-        PushFinished(Finished{result, 0, !size_rejected});
+        PushFinished(Finished{
+            Completed{static_cast<std::uint64_t>(serviced_ns)}, 0, false});
+      } else if (frame_update_ran || stats.connected) {
+        published_initial_state = true;
       }
+      prev_connected = stats.connected;
+      prev_had_source = has_source_now;
+
+      worker_serviced_frame_seq_.store(serviced_frame_seq,
+                                       std::memory_order_release);
       PulseWorkerHeartbeat(serviced_ns, false);
     }
+
     connected_.store(false, std::memory_order_release);
-    if (source_) {
-      source_->Stop();
-      manual_recorded_source_ = nullptr;
-      source_.reset();
-    }
-    source_connected_seen_ = false;
     source_starting_.store(false, std::memory_order_release);
     source_recovering_.store(false, std::memory_order_release);
     {
@@ -2573,26 +2573,23 @@ struct CameraNode::Impl {
   std::vector<std::uint8_t> pixels_;
   std::vector<DirectTagObs> direct_obs_;
 
-  std::unique_ptr<vision::CameraSource> source_;
-  RecordedCameraSource* manual_recorded_source_{nullptr};
-  bool source_connected_seen_{false};
-  std::int64_t connect_started_ns_{0};
-  std::uint64_t open_reports_{0};
+  bool manual_recorded_{false};
+  std::shared_ptr<vision::CameraRunner> runner_;
   std::uint64_t readout_ns_{0};
   std::int64_t frame_timeout_ns_{500'000'000LL};
-  std::atomic<std::int64_t> last_received_ns_{0};
-  std::atomic<bool> awaiting_first_frame_{true};
   std::atomic<std::uint64_t> reconnects_{0};
   std::atomic<std::uint64_t> stalls_{0};
   std::atomic<std::uint64_t> control_failures_{0};
   std::atomic<bool> controls_applied_{true};
+  std::atomic<std::uint64_t> runner_captured_{0};
+  std::atomic<std::uint64_t> runner_dropped_{0};
   std::thread worker_;
   std::mutex mutex_;
-  vision::FrameMailbox mailbox_;
-  std::uint64_t source_drops_seen_{0};
   std::uint64_t pipeline_size_drops_seen_{0};
-  std::atomic<std::uint64_t> source_reports_{0};
   std::atomic<std::uint32_t> connection_event_seq_{0};
+  std::atomic<std::uint64_t> frame_arrival_seq_{0};
+  std::atomic<std::uint64_t> worker_serviced_frame_seq_{0};
+  std::atomic<std::uint64_t> last_frame_update_seq_{0};
   std::mutex connection_mutex_;
   std::optional<vision::ConnectionState> logged_connection_;
   std::vector<Finished> finished_;
@@ -2618,6 +2615,7 @@ struct CameraNode::Impl {
   std::atomic<std::uint32_t> live_wake_seq_{0};
   std::int64_t live_serviced_ns_{-1};
   std::uint32_t live_serviced_conn_seq_{0};
+  std::uint64_t live_serviced_frame_seq_{0};
   bool live_busy_{false};
   std::condition_variable live_idle_;
 
@@ -2637,7 +2635,6 @@ struct CameraNode::Impl {
   std::uint64_t sim_epoch_{0};
   std::uint64_t sim_truth_outage_count_{0};
   std::uint64_t stale_timestamp_count_{0};
-  std::uint64_t received_{0};
   std::uint64_t captured_{0};
   std::uint64_t processed_{0};
   std::uint64_t dropped_{0};

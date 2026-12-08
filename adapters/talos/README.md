@@ -87,6 +87,7 @@ Construction fails closed (`std::invalid_argument` naming the offending key) on 
 | `detector.refine_photometric_interior` | `false` | Boolean. |
 | `detector.hamming_threshold` | `1` | Integer in `[0, 2]`. |
 | `detector.min_decision_margin` | `30.0` | Finite, `>= 0`. |
+| `pipeline_stages_json` | `""` | Optional non-empty JSON array of `vision::PipelineStageSpec` objects (`apriltag`, `color`, `ml_object`, or registered custom stages); empty uses `[apriltag]`. |
 | `recording.enabled` | `false` | Setting `true` throws `std::invalid_argument` until `FrameRecorder` lands. |
 | `recording.sample_hz`, `recording.rejected_hz` | `1.0`, `1.0` | Finite, `>= 0`. |
 | `recording.max_bytes` | `268435456` | `>= 0`. |
@@ -110,7 +111,7 @@ Relative paths (for both `field_layout_path` and `recording:<dir>`) are resolved
 2. **Fail-closed calibration and layout loading:** `camera.id`, `camera.{fx,fy,cx,cy}`, all 6 mount extrinsics (`camera.*` or `mount.*`), and `field_layout_path` (with explicit positive `field-dimensions` / `field` `length` and `width`) are required with no silent uncalibrated defaults or embedded demo layout fallback.
 3. **`recording.enabled` defaults to `false` and fails closed when `true`:** `FrameRecorder` wiring is deferred; setting `recording.enabled = true` throws `std::invalid_argument` instead of silently recording nothing.
 4. **Extended camera/detector schema:** accepts `[mount]` extrinsics as fallback to `[camera]`, `detector.backend`, `detector.family`, `detector.refine_photometric_interior`, and `camera.distortion_model` (`kannala_brandt`/`fisheye` with `k4`).
-5. **Async V4L2 connect lifecycle:** `OpenCamera()` succeeds on `Start() && IsRunning()` and tracks `IsConnected()` and `controls_applied()` asynchronously with a bounded connect timeout (`max(frame_timeout_us, 3 s)`), supporting Linux `V4L2CameraSource::Start()`.
+5. **Async V4L2 connect lifecycle:** `CameraRunner` (`manage_source_reconnect = true`) succeeds on `Start() && IsRunning()` and tracks `IsConnected()` and `controls_applied()` asynchronously with a bounded connect timeout (`max(frame_timeout_us, 3 s)`), supporting Linux `V4L2CameraSource::Start()`.
 6. **Frame sequence numbers start at `1`:** raster simulation (`captured_ + 1`) and `RecordedCameraSource` (`idx + 1`) emit 1-based `sequence_number` values rather than 0-based.
 7. **Recorded playback under `--sim`:** when `camera.device` starts with `recording:<dir>`, `--sim` replays recorded footage (manually paced to the simulated clock) instead of simulating from `/sim/state`.
 8. **Non-latching `alert_warning_stale_timestamps`:** invalid, future, or underflowing capture timestamps (`!timestamp_valid`) clear `alert_warning_stale_timestamps` rather than leaving a previous stale alert latched.
