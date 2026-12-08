@@ -1,3 +1,4 @@
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 
@@ -11,6 +12,25 @@ cc_library(
     visibility = ["//visibility:public"],
 )
 
+cc_library(
+    name = "wpilib_2027_shim_hdr",
+    testonly = True,
+    hdrs = ["wpilib_2027/wpilib_2027_shim.hpp"],
+)
+
+cc_binary(
+    name = "vision_nt4_consumer_eval",
+    testonly = True,
+    srcs = ["wpilib_2027/vision_nt4_consumer_eval_main.cc"],
+    copts = ["-std=c++23"],
+    visibility = ["//adapters/networktables/interop:__pkg__"],
+    deps = [
+        ":wpilib_2027_consumer_hdr",
+        ":wpilib_2027_shim_hdr",
+        "@nlohmann_json//:json",
+    ],
+)
+
 cc_test(
     name = "vision_nt4_consumer_test",
     size = "small",
@@ -18,6 +38,7 @@ cc_test(
     copts = ["-std=c++23"],
     deps = [
         ":wpilib_2027_consumer_hdr",
+        ":wpilib_2027_shim_hdr",
         "//adapters/networktables:nt4_wire",
         "@googletest//:gtest_main",
     ],

@@ -16,336 +16,7 @@
 #include <vector>
 
 #include "adapters/networktables/nt4_wire.hpp"
-
-#define VISION_WPILIB_2027_SHIM 1
-
-namespace wpi {
-
-template <typename T, size_t N>
-using array = std::array<T, N>;
-
-namespace units {
-
-struct nanosecond_t {
-  double val{0.0};
-  constexpr nanosecond_t() = default;
-  constexpr explicit nanosecond_t(double v) : val(v) {}
-  constexpr double value() const noexcept { return val; }
-};
-
-struct second_t {
-  double val{0.0};
-  constexpr second_t() = default;
-  constexpr explicit second_t(double v) : val(v) {}
-  constexpr double value() const noexcept { return val; }
-};
-
-struct meter_t {
-  double val{0.0};
-  constexpr meter_t() = default;
-  constexpr explicit meter_t(double v) : val(v) {}
-  constexpr double value() const noexcept { return val; }
-};
-
-}  // namespace units
-
-namespace math {
-
-struct Quaternion {
-  double w{1.0};
-  double x{0.0};
-  double y{0.0};
-  double z{0.0};
-  double W() const noexcept { return w; }
-  double X() const noexcept { return x; }
-  double Y() const noexcept { return y; }
-  double Z() const noexcept { return z; }
-};
-
-struct Rotation2d {
-  double radians{0.0};
-  Rotation2d() = default;
-  explicit Rotation2d(double r) : radians(r) {}
-  double Radians() const noexcept { return radians; }
-};
-
-struct Pose2d {
-  double x{0.0};
-  double y{0.0};
-  Rotation2d rotation{};
-  double X() const noexcept { return x; }
-  double Y() const noexcept { return y; }
-  const Rotation2d& Rotation() const noexcept { return rotation; }
-};
-
-struct Translation3d {
-  units::meter_t x;
-  units::meter_t y;
-  units::meter_t z;
-};
-
-struct Rotation3d {
-  Quaternion q;
-  double YawRadians() const noexcept {
-    const double siny = 2.0 * (q.w * q.z + q.x * q.y);
-    const double cosy = 1.0 - 2.0 * (q.y * q.y + q.z * q.z);
-    return std::atan2(siny, cosy);
-  }
-};
-
-struct Pose3d {
-  Translation3d translation;
-  Rotation3d rotation;
-  Pose2d ToPose2d() const noexcept {
-    return Pose2d{translation.x.value(), translation.y.value(),
-                  Rotation2d{rotation.YawRadians()}};
-  }
-};
-
-template <size_t NumModules>
-class SwerveDrivePoseEstimator {
- public:
-  struct Measurement {
-    Pose2d pose;
-    units::second_t timestamp;
-    wpi::array<double, 3> stddevs;
-  };
-
-  void AddVisionMeasurement(const Pose2d& pose, units::second_t timestamp,
-                            const wpi::array<double, 3>& stddevs) {
-    measurements.push_back(Measurement{pose, timestamp, stddevs});
-  }
-
-  std::vector<Measurement> measurements;
-};
-
-}  // namespace math
-
-namespace util {
-
-template <typename T>
-struct Struct;
-
-}  // namespace util
-
-namespace nt {
-
-inline int64_t g_shim_now_us = 1'000'000LL;
-inline int64_t Now() { return g_shim_now_us; }
-
-struct PubSubOptions {
-  bool keepDuplicates{false};
-  unsigned int pollStorage{0};
-};
-
-template <typename T>
-struct TimestampedObject {
-  int64_t timestamp{0};
-  T value{};
-};
-
-struct MockNtState {
-  std::map<std::string, std::vector<TimestampedObject<std::vector<uint8_t>>>>
-      raw_queues;
-  std::map<std::string, int64_t> ints;
-  std::map<std::string, bool> bools;
-  std::map<std::string, std::string> strings;
-  std::vector<std::pair<std::string, double>> published_rotations;
-  std::map<std::string, PubSubOptions> pub_options;
-  std::map<std::string, PubSubOptions> sub_options;
-  int flush_count{0};
-};
-
-template <typename T>
-class StructSubscriber {
- public:
-  StructSubscriber() = default;
-  StructSubscriber(std::shared_ptr<MockNtState> state, std::string name,
-                   T default_val)
-      : state_(std::move(state)),
-        name_(std::move(name)),
-        default_val_(std::move(default_val)) {}
-
-  std::vector<TimestampedObject<T>> ReadQueue() const {
-    std::vector<TimestampedObject<T>> out;
-    if (!state_) return out;
-    auto& q = state_->raw_queues[name_];
-    for (const auto& item : q) {
-      out.push_back(TimestampedObject<T>{
-          item.timestamp, wpi::util::Struct<T>::Unpack(item.value)});
-    }
-    q.clear();
-    return out;
-  }
-
- private:
-  std::shared_ptr<MockNtState> state_;
-  std::string name_;
-  T default_val_{};
-};
-
-template <typename T>
-class StructPublisher {
- public:
-  StructPublisher() = default;
-  StructPublisher(std::shared_ptr<MockNtState> state, std::string name)
-      : state_(std::move(state)), name_(std::move(name)) {}
-
-  void Set(const T& value) {
-    if (!state_) return;
-    if constexpr (std::is_same_v<T, wpi::math::Rotation2d>) {
-      state_->published_rotations.emplace_back(name_, value.Radians());
-    }
-  }
-
- private:
-  std::shared_ptr<MockNtState> state_;
-  std::string name_;
-};
-
-template <typename T>
-class StructTopic {
- public:
-  StructTopic(std::shared_ptr<MockNtState> state, std::string name)
-      : state_(std::move(state)), name_(std::move(name)) {}
-
-  StructSubscriber<T> Subscribe(const T& default_val,
-                                PubSubOptions options = {}) {
-    state_->sub_options[name_] = options;
-    return StructSubscriber<T>{state_, name_, default_val};
-  }
-
-  StructPublisher<T> Publish(PubSubOptions options = {}) {
-    state_->pub_options[name_] = options;
-    return StructPublisher<T>{state_, name_};
-  }
-
- private:
-  std::shared_ptr<MockNtState> state_;
-  std::string name_;
-};
-
-class IntegerSubscriber {
- public:
-  IntegerSubscriber() = default;
-  IntegerSubscriber(std::shared_ptr<MockNtState> state, std::string name,
-                    int64_t def)
-      : state_(std::move(state)), name_(std::move(name)), def_(def) {}
-  int64_t Get() const {
-    auto it = state_->ints.find(name_);
-    return it != state_->ints.end() ? it->second : def_;
-  }
-
- private:
-  std::shared_ptr<MockNtState> state_;
-  std::string name_;
-  int64_t def_{0};
-};
-
-class IntegerTopic {
- public:
-  IntegerTopic(std::shared_ptr<MockNtState> state, std::string name)
-      : state_(std::move(state)), name_(std::move(name)) {}
-  IntegerSubscriber Subscribe(int64_t def) {
-    return IntegerSubscriber{state_, name_, def};
-  }
-
- private:
-  std::shared_ptr<MockNtState> state_;
-  std::string name_;
-};
-
-class BooleanSubscriber {
- public:
-  BooleanSubscriber() = default;
-  BooleanSubscriber(std::shared_ptr<MockNtState> state, std::string name,
-                    bool def)
-      : state_(std::move(state)), name_(std::move(name)), def_(def) {}
-  bool Get() const {
-    auto it = state_->bools.find(name_);
-    return it != state_->bools.end() ? it->second : def_;
-  }
-
- private:
-  std::shared_ptr<MockNtState> state_;
-  std::string name_;
-  bool def_{false};
-};
-
-class BooleanTopic {
- public:
-  BooleanTopic(std::shared_ptr<MockNtState> state, std::string name)
-      : state_(std::move(state)), name_(std::move(name)) {}
-  BooleanSubscriber Subscribe(bool def) {
-    return BooleanSubscriber{state_, name_, def};
-  }
-
- private:
-  std::shared_ptr<MockNtState> state_;
-  std::string name_;
-};
-
-class StringSubscriber {
- public:
-  StringSubscriber() = default;
-  StringSubscriber(std::shared_ptr<MockNtState> state, std::string name,
-                   std::string def)
-      : state_(std::move(state)),
-        name_(std::move(name)),
-        def_(std::move(def)) {}
-  std::string Get() const {
-    auto it = state_->strings.find(name_);
-    return it != state_->strings.end() ? it->second : def_;
-  }
-
- private:
-  std::shared_ptr<MockNtState> state_;
-  std::string name_;
-  std::string def_;
-};
-
-class StringTopic {
- public:
-  StringTopic(std::shared_ptr<MockNtState> state, std::string name)
-      : state_(std::move(state)), name_(std::move(name)) {}
-  StringSubscriber Subscribe(std::string def) {
-    return StringSubscriber{state_, name_, std::move(def)};
-  }
-
- private:
-  std::shared_ptr<MockNtState> state_;
-  std::string name_;
-};
-
-class NetworkTableInstance {
- public:
-  NetworkTableInstance() : state_(std::make_shared<MockNtState>()) {}
-  static NetworkTableInstance GetDefault() { return NetworkTableInstance{}; }
-
-  template <typename T>
-  StructTopic<T> GetStructTopic(std::string name) const {
-    return StructTopic<T>{state_, std::move(name)};
-  }
-  IntegerTopic GetIntegerTopic(std::string name) const {
-    return IntegerTopic{state_, std::move(name)};
-  }
-  BooleanTopic GetBooleanTopic(std::string name) const {
-    return BooleanTopic{state_, std::move(name)};
-  }
-  StringTopic GetStringTopic(std::string name) const {
-    return StringTopic{state_, std::move(name)};
-  }
-  void Flush() const { ++state_->flush_count; }
-
-  std::shared_ptr<MockNtState> state() const { return state_; }
-
- private:
-  std::shared_ptr<MockNtState> state_;
-};
-
-}  // namespace nt
-}  // namespace wpi
-
+#include "deploy/wpilib_2027/wpilib_2027_shim.hpp"
 #include "deploy/wpilib_2027/VisionNt4Consumer.hpp"
 
 namespace {
@@ -527,6 +198,285 @@ TEST(VisionNt4ConsumerTest, HeartbeatDisagreementAgeAndKeepDuplicatesGating) {
       1u);
   EXPECT_EQ(estimator.measurements.size(), 2u);
   EXPECT_DOUBLE_EQ(estimator.measurements[1].pose.X(), 6.8);
+}
+
+TEST(VisionNt4ConsumerTest, RefusesDemoAndReplayObservations) {
+  auto inst = wpi::nt::NetworkTableInstance::GetDefault();
+  auto st = inst.state();
+
+  VisionNt4Consumer consumer(inst);
+  wpi::math::SwerveDrivePoseEstimator<4> estimator;
+
+  st->bools["/vision/healthy"] = true;
+  st->bools["/vision/fused/disagreement_alert"] = false;
+  st->bools["/vision/demo"] = false;
+  st->bools["/vision/replay"] = false;
+  st->strings["/vision/source"] = "live";
+  st->ints["/vision/heartbeat"] = 1;
+
+  auto push_obs = [&](int64_t ts_us, double x_m,
+                      vision::wpilib2027::ObservationSource src) {
+    VisionObservation o;
+    o.capture_time_us = ts_us;
+    o.pose_x_m = x_m;
+    o.pose_y_m = 2.0;
+    o.std_x_m = 0.03;
+    o.std_y_m = 0.04;
+    o.std_yaw_rad = 0.02;
+    o.tag_count = 2;
+    o.valid = true;
+    o.source = src;
+    st->raw_queues["/vision/fused/observation"].push_back(
+        wpi::nt::TimestampedObject<std::vector<uint8_t>>{
+            ts_us, PackWireViaServerCodec(o)});
+  };
+
+  int64_t t_us = 20'000'000LL;
+  // 1. Wire source = kDemo refused even when /vision/demo is false.
+  push_obs(t_us - 10'000LL, 3.0, vision::wpilib2027::ObservationSource::kDemo);
+  EXPECT_EQ(
+      consumer.Periodic(estimator, wpi::math::Rotation2d{0.0},
+                        wpi::units::nanosecond_t{static_cast<double>(t_us * 1'000LL)}),
+      0u);
+  EXPECT_TRUE(estimator.measurements.empty());
+
+  // 2. Wire source = kReplay refused even when /vision/replay is false.
+  t_us += 20'000LL;
+  st->ints["/vision/heartbeat"] = 2;
+  push_obs(t_us - 10'000LL, 3.1, vision::wpilib2027::ObservationSource::kReplay);
+  EXPECT_EQ(
+      consumer.Periodic(estimator, wpi::math::Rotation2d{0.0},
+                        wpi::units::nanosecond_t{static_cast<double>(t_us * 1'000LL)}),
+      0u);
+  EXPECT_TRUE(estimator.measurements.empty());
+
+  // 3. Topic /vision/demo=true refuses even an observation claiming kLive.
+  t_us += 20'000LL;
+  st->ints["/vision/heartbeat"] = 3;
+  st->bools["/vision/demo"] = true;
+  push_obs(t_us - 10'000LL, 3.2, vision::wpilib2027::ObservationSource::kLive);
+  EXPECT_EQ(
+      consumer.Periodic(estimator, wpi::math::Rotation2d{0.0},
+                        wpi::units::nanosecond_t{static_cast<double>(t_us * 1'000LL)}),
+      0u);
+  EXPECT_TRUE(estimator.measurements.empty());
+
+  // 4. Topic /vision/replay=true refuses even an observation claiming kLive.
+  t_us += 20'000LL;
+  st->ints["/vision/heartbeat"] = 4;
+  st->bools["/vision/demo"] = false;
+  st->bools["/vision/replay"] = true;
+  push_obs(t_us - 10'000LL, 3.3, vision::wpilib2027::ObservationSource::kLive);
+  EXPECT_EQ(
+      consumer.Periodic(estimator, wpi::math::Rotation2d{0.0},
+                        wpi::units::nanosecond_t{static_cast<double>(t_us * 1'000LL)}),
+      0u);
+  EXPECT_TRUE(estimator.measurements.empty());
+
+  // 5. Topic /vision/source="replay" refuses even when bools are false.
+  t_us += 20'000LL;
+  st->ints["/vision/heartbeat"] = 5;
+  st->bools["/vision/replay"] = false;
+  st->strings["/vision/source"] = "replay";
+  push_obs(t_us - 10'000LL, 3.4, vision::wpilib2027::ObservationSource::kLive);
+  EXPECT_EQ(
+      consumer.Periodic(estimator, wpi::math::Rotation2d{0.0},
+                        wpi::units::nanosecond_t{static_cast<double>(t_us * 1'000LL)}),
+      0u);
+  EXPECT_TRUE(estimator.measurements.empty());
+
+  // 6. Live source + clean topics -> accepted.
+  t_us += 20'000LL;
+  st->ints["/vision/heartbeat"] = 6;
+  st->strings["/vision/source"] = "live";
+  push_obs(t_us - 10'000LL, 3.5, vision::wpilib2027::ObservationSource::kLive);
+  EXPECT_EQ(
+      consumer.Periodic(estimator, wpi::math::Rotation2d{0.0},
+                        wpi::units::nanosecond_t{static_cast<double>(t_us * 1'000LL)}),
+      1u);
+  ASSERT_EQ(estimator.measurements.size(), 1u);
+  EXPECT_DOUBLE_EQ(estimator.measurements[0].pose.X(), 3.5);
+}
+
+TEST(VisionNt4ConsumerTest, RecoversImmediatelyAfterMidMatchServerRestart) {
+  auto inst = wpi::nt::NetworkTableInstance::GetDefault();
+  auto st = inst.state();
+
+  VisionNt4Consumer consumer(inst);
+  wpi::math::SwerveDrivePoseEstimator<4> estimator;
+
+  st->bools["/vision/healthy"] = true;
+  st->bools["/vision/fused/disagreement_alert"] = false;
+  st->bools["/vision/demo"] = false;
+  st->bools["/vision/replay"] = false;
+  st->strings["/vision/source"] = "live";
+
+  auto push_obs = [&](int64_t ts_us, double x_m) {
+    VisionObservation o;
+    o.capture_time_us = ts_us;
+    o.pose_x_m = x_m;
+    o.pose_y_m = 1.5;
+    o.std_x_m = 0.03;
+    o.std_y_m = 0.04;
+    o.std_yaw_rad = 0.02;
+    o.tag_count = 2;
+    o.valid = true;
+    o.source = vision::wpilib2027::ObservationSource::kLive;
+    st->raw_queues["/vision/fused/observation"].push_back(
+        wpi::nt::TimestampedObject<std::vector<uint8_t>>{
+            ts_us, PackWireViaServerCodec(o)});
+  };
+
+  // Before crash: server heartbeat reached 328.
+  int64_t t_us = 30'000'000LL;
+  st->ints["/vision/heartbeat"] = 328;
+  push_obs(t_us - 10'000LL, 4.0);
+  EXPECT_EQ(
+      consumer.Periodic(estimator, wpi::math::Rotation2d{0.0},
+                        wpi::units::nanosecond_t{static_cast<double>(t_us * 1'000LL)}),
+      1u);
+  ASSERT_EQ(estimator.measurements.size(), 1u);
+
+  // Server crashes for 600 ms -> heartbeat stalls and times out (>250 ms).
+  t_us += 600'000LL;
+  push_obs(t_us - 10'000LL, 4.1);
+  EXPECT_EQ(
+      consumer.Periodic(estimator, wpi::math::Rotation2d{0.0},
+                        wpi::units::nanosecond_t{static_cast<double>(t_us * 1'000LL)}),
+      0u);
+  EXPECT_FALSE(consumer.IsHeartbeatAlive(
+      wpi::units::nanosecond_t{static_cast<double>(t_us * 1'000LL)}));
+
+  // Server restarts: heartbeat resets to 1 (much lower than 328!).
+  // Consumer must recover immediately within its staleness window.
+  t_us += 20'000LL;
+  st->ints["/vision/heartbeat"] = 1;
+  push_obs(t_us - 10'000LL, 4.2);
+  EXPECT_EQ(
+      consumer.Periodic(estimator, wpi::math::Rotation2d{0.0},
+                        wpi::units::nanosecond_t{static_cast<double>(t_us * 1'000LL)}),
+      1u);
+  EXPECT_TRUE(consumer.IsHeartbeatAlive(
+      wpi::units::nanosecond_t{static_cast<double>(t_us * 1'000LL)}));
+  EXPECT_EQ(consumer.LatestHeartbeat(), 1);
+  ASSERT_EQ(estimator.measurements.size(), 2u);
+  EXPECT_DOUBLE_EQ(estimator.measurements[1].pose.X(), 4.2);
+
+  // Subsequent restarted tick (heartbeat = 2) continues accepting.
+  t_us += 30'000LL;
+  st->ints["/vision/heartbeat"] = 2;
+  push_obs(t_us - 10'000LL, 4.3);
+  EXPECT_EQ(
+      consumer.Periodic(estimator, wpi::math::Rotation2d{0.0},
+                        wpi::units::nanosecond_t{static_cast<double>(t_us * 1'000LL)}),
+      1u);
+  ASSERT_EQ(estimator.measurements.size(), 3u);
+  EXPECT_DOUBLE_EQ(estimator.measurements[2].pose.X(), 4.3);
+}
+
+TEST(VisionNt4ConsumerTest, RejectsMalformedLayoutMismatchAndDegenerateObservations) {
+  auto inst = wpi::nt::NetworkTableInstance::GetDefault();
+  auto st = inst.state();
+
+  VisionNt4ConsumerConfig cfg;
+  cfg.expected_layout_hash = "0123456789abcdef";
+  VisionNt4Consumer consumer(inst, cfg);
+  wpi::math::SwerveDrivePoseEstimator<4> estimator;
+
+  st->bools["/vision/healthy"] = true;
+  st->bools["/vision/fused/disagreement_alert"] = false;
+  st->bools["/vision/demo"] = false;
+  st->bools["/vision/replay"] = false;
+  st->strings["/vision/source"] = "live";
+  st->strings["/vision/field_layout_hash"] = "0123456789abcdef";
+
+  auto make_valid = [](int64_t ts_us, double x_m) {
+    VisionObservation o;
+    o.capture_time_us = ts_us;
+    o.pose_x_m = x_m;
+    o.pose_y_m = 2.0;
+    o.pose_qw = 1.0;
+    o.std_x_m = 0.03;
+    o.std_y_m = 0.04;
+    o.std_yaw_rad = 0.02;
+    o.tag_count = 2;
+    o.valid = true;
+    o.source = vision::wpilib2027::ObservationSource::kLive;
+    return o;
+  };
+  auto push = [&](const VisionObservation& o) {
+    st->raw_queues["/vision/fused/observation"].push_back(
+        wpi::nt::TimestampedObject<std::vector<uint8_t>>{
+            o.capture_time_us, PackWireViaServerCodec(o)});
+  };
+
+  int64_t t_us = 40'000'000LL;
+  int64_t hb = 1;
+  auto step = [&]() -> size_t {
+    st->ints["/vision/heartbeat"] = hb++;
+    t_us += 20'000LL;
+    return consumer.Periodic(
+        estimator, wpi::math::Rotation2d{0.0},
+        wpi::units::nanosecond_t{static_cast<double>(t_us * 1'000LL)});
+  };
+
+  // Layout hash mismatch -> rejected.
+  st->strings["/vision/field_layout_hash"] = "fedcba9876543210";
+  push(make_valid(t_us + 10'000LL, 1.0));
+  EXPECT_EQ(step(), 0u);
+  st->strings["/vision/field_layout_hash"] = "0123456789abcdef";
+
+  // tag_count == 0 -> rejected.
+  {
+    auto o = make_valid(t_us + 10'000LL, 1.1);
+    o.tag_count = 0;
+    push(o);
+    EXPECT_EQ(step(), 0u);
+  }
+  // Zero quaternion -> rejected.
+  {
+    auto o = make_valid(t_us + 10'000LL, 1.2);
+    o.pose_qw = 0.0;
+    o.pose_qx = 0.0;
+    o.pose_qy = 0.0;
+    o.pose_qz = 0.0;
+    push(o);
+    EXPECT_EQ(step(), 0u);
+  }
+  // Below stddev floor -> rejected.
+  {
+    auto o = make_valid(t_us + 10'000LL, 1.3);
+    o.std_x_m = 0.001;
+    push(o);
+    EXPECT_EQ(step(), 0u);
+  }
+  {
+    auto o = make_valid(t_us + 10'000LL, 1.35);
+    o.std_yaw_rad = 0.0005;
+    push(o);
+    EXPECT_EQ(step(), 0u);
+  }
+  // NaN coordinate -> rejected.
+  {
+    auto o = make_valid(t_us + 10'000LL, std::numeric_limits<double>::quiet_NaN());
+    push(o);
+    EXPECT_EQ(step(), 0u);
+  }
+  // Future timestamp skew > max_future_skew_us (50 ms) -> rejected.
+  {
+    auto o = make_valid(t_us + 200'000LL, 1.4);
+    push(o);
+    EXPECT_EQ(step(), 0u);
+  }
+  EXPECT_TRUE(estimator.measurements.empty());
+
+  // Valid observation accepted; duplicate timestamp immediately after rejected.
+  const int64_t dup_ts = t_us + 10'000LL;
+  push(make_valid(dup_ts, 1.5));
+  push(make_valid(dup_ts, 1.6));
+  EXPECT_EQ(step(), 1u);
+  ASSERT_EQ(estimator.measurements.size(), 1u);
+  EXPECT_DOUBLE_EQ(estimator.measurements[0].pose.X(), 1.5);
 }
 
 }  // namespace

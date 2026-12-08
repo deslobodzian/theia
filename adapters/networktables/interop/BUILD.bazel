@@ -9,8 +9,12 @@ py_test(
     name = "nt4_pyntcore_interop_test",
     size = "small",
     srcs = ["nt4_pyntcore_interop_test.py"],
-    data = ["//server:vision_server"],
+    data = [
+        "//deploy:vision_nt4_consumer_eval",
+        "//server:vision_server",
+    ],
     env = {
+        "VISION_CONSUMER_EVAL_BIN": "$(rlocationpath //deploy:vision_nt4_consumer_eval)",
         "VISION_SERVER_BIN": "$(rlocationpath //server:vision_server)",
     },
     tags = [

@@ -149,7 +149,7 @@ When deploying `FRCVisionServer.app` for the first time (or after switching to a
 
 - `struct:VisionObservation` carries `capture_time_us` synchronized to the NT4 server FPGA clock in **microseconds** (`int64`).
 - In WPILib 2027 (SystemCore) C++23, convert wire timestamps to nanosecond units via `obs.CaptureTimeNs()` (`capture_time_us * 1'000LL` as `wpi::units::nanosecond_t`) or `obs.CaptureTimeSec()` (`wpi::units::second_t`) before passing measurements into `wpi::math::SwerveDrivePoseEstimator`.
-- Reject observations when `/vision/heartbeat` has not advanced within **250 ms**, when `capture_time_us` is older than **500 ms**, when `/vision/healthy` is `false`, or when `/vision/fused/disagreement_alert` is `true`.
+- Reject observations when `/vision/heartbeat` has not changed within **250 ms** (any change to a positive counter counts as alive, so mid-match `vision_server` restarts that reset `/vision/heartbeat` back to `1` recover immediately), when `capture_time_us` is older than **500 ms** or > 50 ms in the future, when `/vision/healthy` is `false`, when `/vision/demo` or `/vision/replay` is `true`, when `/vision/source` is not `"live"` (or `obs.source != ObservationSource::kLive`), or when `/vision/fused/disagreement_alert` is `true`.
 
 ### Inbound Gyro Heading Topics (for IMU-Constrained MegaTag2 Solves)
 
@@ -158,6 +158,8 @@ Publish either topic from robot code at 50–100 Hz (with `keepDuplicates = true
 - `/vision/gyro_yaw_rad` (`double`, CCW+ radians in WPILib Blue field frame).
 
 ### Single-File WPILib 2027 C++23 Helper (`deploy/wpilib_2027/VisionNt4Consumer.hpp`)
+
+> **Verification status:** `VisionNt4Consumer.hpp` targets the published WPILib 2027 (SystemCore) C++23 `wpi::*` namespace layout, and is compiled and tested in CI against an in-repo `VISION_WPILIB_2027_SHIM` plus real `pyntcore` wire bytes — it has **not yet been compiled against official WPILib 2027 C++ SDK headers**. Double-check header paths against your installed WPILib 2027 toolchain when integrating.
 
 Copy [deploy/wpilib_2027/VisionNt4Consumer.hpp](wpilib_2027/VisionNt4Consumer.hpp) directly into your WPILib 2027 C++23 robot project:
 
@@ -170,7 +172,9 @@ class VisionSubsystem {
       : consumer_(wpi::nt::NetworkTableInstance::GetDefault(),
                   vision::wpilib2027::VisionNt4ConsumerConfig{
                       .table_prefix = "/vision",
-                      .expected_layout_hash = "",  // Optional 16-char SHA-256 prefix
+                      // Optional 16-char hex prefix matching `/vision/field_layout_hash`
+                      // (from `/api/state` field.layout_hash — NOT the full 64-char layout_sha256).
+                      .expected_layout_hash = "",
                   }) {}
 
   void Periodic(wpi::math::SwerveDrivePoseEstimator<4>& pose_estimator,

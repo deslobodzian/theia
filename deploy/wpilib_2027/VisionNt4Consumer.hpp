@@ -2,9 +2,17 @@
 
 // Single-file WPILib 2027 (SystemCore) C++23 NT4.1 consumer for frc-vision.
 // Subscribes to atomic `struct:VisionObservation` (134-byte packed wire struct),
-// `<prefix>/heartbeat` (250 ms liveness watchdog), `<prefix>/healthy`,
+// `<prefix>/heartbeat` (250 ms liveness watchdog with server-restart recovery),
+// `<prefix>/healthy`, `<prefix>/demo`, `<prefix>/replay`, `<prefix>/source`,
 // `<prefix>/fused/disagreement_alert`, and field layout identity topics, and
 // streams robot heading on `<prefix>/gyro_rotation2d` with keepDuplicates=true.
+//
+// NOTE (WPILib 2027 SDK verification): Header paths and `wpi::*` symbol names
+// follow the published WPILib 2027 (SystemCore) C++23 namespace layout, but CI
+// currently compiles this file against an in-repo `VISION_WPILIB_2027_SHIM`
+// plus real `pyntcore` wire bytes rather than official WPILib 2027 C++ headers.
+// Verify include paths against your WPILib 2027 toolchain release when copying
+// into a robot project.
 
 #include <algorithm>
 #include <array>
@@ -182,9 +190,15 @@ struct VisionNt4ConsumerConfig {
   int64_t max_observation_age_us{500'000LL};
   // Maximum tolerated future timestamp skew from NT4 clock jitter.
   int64_t max_future_skew_us{50'000LL};
-  // Optional 16-char expected field layout hash; when non-empty, mismatched
-  // layouts are gated off.
+  // Optional 16-char lowercase hex field layout hash prefix matching
+  // `<prefix>/field_layout_hash` (FieldLayout::layout_hash_short() /
+  // `/api/state` field.layout_hash — NOT the full 64-char `layout_sha256`).
+  // When non-empty, mismatched layouts are gated off.
   std::string expected_layout_hash;
+  // Minimum accepted standard deviations to prevent degenerate near-zero
+  // variances from pinning the Kalman filter to a single bad measurement.
+  double min_xy_std_m{0.01};
+  double min_yaw_std_rad{0.005};
 };
 
 }  // namespace vision::wpilib2027
@@ -281,6 +295,9 @@ class VisionNt4Consumer {
 
     heartbeat_sub_ = inst_.GetIntegerTopic(prefix + "/heartbeat").Subscribe(0);
     healthy_sub_ = inst_.GetBooleanTopic(prefix + "/healthy").Subscribe(false);
+    demo_sub_ = inst_.GetBooleanTopic(prefix + "/demo").Subscribe(false);
+    replay_sub_ = inst_.GetBooleanTopic(prefix + "/replay").Subscribe(false);
+    source_sub_ = inst_.GetStringTopic(prefix + "/source").Subscribe("");
     disagreement_alert_sub_ =
         inst_.GetBooleanTopic(prefix + "/fused/disagreement_alert")
             .Subscribe(false);
@@ -312,12 +329,19 @@ class VisionNt4Consumer {
 
     const int64_t now_ns_i64 = static_cast<int64_t>(now_ns.value());
     const int64_t hb = heartbeat_sub_.Get();
-    if (hb > last_heartbeat_value_) {
+    if (hb > 0 && hb != last_heartbeat_value_) {
+      if (hb < last_heartbeat_value_) {
+        // Mid-match vision_server restart (monotonic counter reset to 1):
+        // clear duplicate-timestamp watermark so fresh post-restart frames are
+        // accepted immediately (still bounded by age/skew checks below).
+        last_capture_time_us_ = 0;
+      }
       last_heartbeat_value_ = hb;
       last_heartbeat_advance_ns_ = now_ns_i64;
     }
 
-    if (!IsHealthy() || !IsHeartbeatAlive(now_ns) || HasDisagreementAlert()) {
+    if (!IsHealthy() || !IsLiveSource() || !IsHeartbeatAlive(now_ns) ||
+        HasDisagreementAlert()) {
       return 0;
     }
     if (!config_.expected_layout_hash.empty() &&
@@ -330,7 +354,10 @@ class VisionNt4Consumer {
 
     for (const auto& sample : samples) {
       const VisionObservation& obs = sample.value;
-      if (!obs.valid || obs.capture_time_us <= 0) continue;
+      if (!obs.valid || obs.source != ObservationSource::kLive ||
+          obs.capture_time_us <= 0 || obs.tag_count <= 0) {
+        continue;
+      }
       if (obs.capture_time_us <= last_capture_time_us_) continue;
 
       const int64_t age_us = now_us - obs.capture_time_us;
@@ -344,7 +371,17 @@ class VisionNt4Consumer {
           !std::isfinite(obs.pose_qx) || !std::isfinite(obs.pose_qy) ||
           !std::isfinite(obs.pose_qz) || !std::isfinite(obs.std_x_m) ||
           !std::isfinite(obs.std_y_m) || !std::isfinite(obs.std_yaw_rad) ||
-          obs.std_x_m <= 0.0 || obs.std_y_m <= 0.0 || obs.std_yaw_rad <= 0.0) {
+          obs.std_x_m < config_.min_xy_std_m ||
+          obs.std_y_m < config_.min_xy_std_m ||
+          obs.std_yaw_rad < config_.min_yaw_std_rad) {
+        continue;
+      }
+
+      const double qnorm_sq = obs.pose_qw * obs.pose_qw +
+                              obs.pose_qx * obs.pose_qx +
+                              obs.pose_qy * obs.pose_qy +
+                              obs.pose_qz * obs.pose_qz;
+      if (!std::isfinite(qnorm_sq) || qnorm_sq < 1e-12) {
         continue;
       }
 
@@ -377,6 +414,14 @@ class VisionNt4Consumer {
   }
 
   bool IsHealthy() const { return healthy_sub_.Get(); }
+  bool IsDemoMode() const { return demo_sub_.Get(); }
+  bool IsReplayMode() const { return replay_sub_.Get(); }
+  std::string Source() const { return source_sub_.Get(); }
+  bool IsLiveSource() const {
+    if (demo_sub_.Get() || replay_sub_.Get()) return false;
+    const std::string src = source_sub_.Get();
+    return src.empty() || src == "live";
+  }
   bool HasDisagreementAlert() const { return disagreement_alert_sub_.Get(); }
   std::string LayoutHash() const { return layout_hash_sub_.Get(); }
   std::string LayoutVersion() const { return layout_version_sub_.Get(); }
@@ -390,6 +435,9 @@ class VisionNt4Consumer {
   wpi::nt::StructSubscriber<VisionObservation> fused_obs_sub_;
   wpi::nt::IntegerSubscriber heartbeat_sub_;
   wpi::nt::BooleanSubscriber healthy_sub_;
+  wpi::nt::BooleanSubscriber demo_sub_;
+  wpi::nt::BooleanSubscriber replay_sub_;
+  wpi::nt::StringSubscriber source_sub_;
   wpi::nt::BooleanSubscriber disagreement_alert_sub_;
   wpi::nt::StringSubscriber layout_hash_sub_;
   wpi::nt::StringSubscriber layout_version_sub_;
