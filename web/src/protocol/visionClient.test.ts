@@ -178,7 +178,7 @@ describe('LiveVisionTransport resilience', () => {
     }
   });
 
-  it('sends {locked: false} / unlock_token on setMatchLock and formats 403 remote unlock errors clearly', async () => {
+  it('sends {locked} / unlock_token on setMatchLock (lock and unlock) and formats 403 remote errors clearly', async () => {
     const originalFetch = globalThis.fetch;
     const sentBodies: unknown[] = [];
 
@@ -196,6 +196,12 @@ describe('LiveVisionTransport resilience', () => {
           headers: {'Content-Type': 'application/json'},
         });
       }
+      if (sentBodies.length === 3) {
+        return new Response(JSON.stringify({match_lock: true, cameras: []}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json'},
+        });
+      }
       return new Response(JSON.stringify({match_lock: false, cameras: []}), {
         status: 200,
         headers: {'Content-Type': 'application/json'},
@@ -209,21 +215,26 @@ describe('LiveVisionTransport resilience', () => {
         wsSilenceTimeoutMs: 0,
       });
 
-      await expect(transport.setMatchLock(false)).rejects.toThrow(
-        /403.*remote.*provisioned unlock token.*localhost\/SSH/i,
+      await expect(transport.setMatchLock(true)).rejects.toThrow(
+        /Match Lock change rejected \(403\): remote Match Lock changes require a provisioned unlock token \(or use localhost\/SSH\)\./,
       );
       await expect(
         transport.setMatchLock(false, {unlockToken: 'wrong'}),
       ).rejects.toThrow(/403.*invalid unlock token/i);
-      const tokenSnap = await transport.setMatchLock(false, {
+      const lockSnap = await transport.setMatchLock(true, {
         unlockToken: 'right',
       });
-      expect(tokenSnap.match_lock).toBe(false);
+      expect(lockSnap.match_lock).toBe(true);
+      const unlockTokenSnap = await transport.setMatchLock(false, {
+        unlockToken: 'right',
+      });
+      expect(unlockTokenSnap.match_lock).toBe(false);
       const loopbackSnap = await transport.setMatchLock(false);
       expect(loopbackSnap.match_lock).toBe(false);
       expect(sentBodies).toEqual([
-        {locked: false},
+        {locked: true},
         {locked: false, unlock_token: 'wrong'},
+        {locked: true, unlock_token: 'right'},
         {locked: false, unlock_token: 'right'},
         {locked: false},
       ]);

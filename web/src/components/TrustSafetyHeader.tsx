@@ -105,6 +105,7 @@ export function TrustSafetyHeader({
   const isDark = themePref === 'dark';
   const [lockBusy, setLockBusy] = useState(false);
   const [unlockDialogOpen, setUnlockDialogOpen] = useState(false);
+  const [pendingLockTarget, setPendingLockTarget] = useState(false);
   const [unlockToken, setUnlockToken] = useState('');
 
   useEffect(() => {
@@ -149,17 +150,18 @@ export function TrustSafetyHeader({
 
   async function handleMatchLockClick() {
     if (!snapshot || lockBusy) return;
-    if (snapshot.match_lock && snapshot.match_lock_unlock_requires_token) {
+    if (snapshot.match_lock_unlock_requires_token) {
       onDismissError();
       setUnlockToken('');
+      setPendingLockTarget(!snapshot.match_lock);
       setUnlockDialogOpen(true);
       return;
     }
     setLockBusy(true);
     try {
       const ok = await onToggleMatchLock(!snapshot.match_lock);
-      if (ok === false && snapshot.match_lock) {
-        // Server rejected unlock (e.g. 403 unlock_token_required on non-loopback)
+      if (ok === false) {
+        // Server rejected match-lock change (e.g. 403 unlock_token_required on non-loopback)
         setUnlockToken('');
       }
     } finally {
@@ -167,14 +169,14 @@ export function TrustSafetyHeader({
     }
   }
 
-  async function handleUnlockWithTokenSubmit(e: FormEvent) {
+  async function handleMatchLockWithTokenSubmit(e: FormEvent) {
     e.preventDefault();
     if (!snapshot || lockBusy) return;
     const token = unlockToken.trim();
     if (!token) return;
     setLockBusy(true);
     try {
-      const ok = await onToggleMatchLock(false, {
+      const ok = await onToggleMatchLock(pendingLockTarget, {
         unlockToken: token,
       });
       if (ok !== false) {
@@ -662,16 +664,18 @@ export function TrustSafetyHeader({
         className="modal-dialog"
         aria-labelledby={unlockTitleId}
       >
-        <form onSubmit={(e) => void handleUnlockWithTokenSubmit(e)}>
+        <form onSubmit={(e) => void handleMatchLockWithTokenSubmit(e)}>
           <div className="modal-header">
             <h1 id={unlockTitleId} className="row-wrap">
-              <IconUnlock size={18} />
-              <span>Unlock Match Lock</span>
+              {pendingLockTarget ? <IconLock size={18} /> : <IconUnlock size={18} />}
+              <span>Match Lock Token Required</span>
             </h1>
           </div>
           <div className="modal-body">
             <p className="field-hint">
-              Enter the Match Lock unlock token to re-enable configuration and calibration edits.
+              {pendingLockTarget
+                ? 'Enter the Match Lock unlock token to enable Match Lock and lock configuration, calibration, transform, layout, and NetworkTables edits.'
+                : 'Enter the Match Lock unlock token to unlock Match Lock and re-enable configuration and calibration edits.'}
             </p>
             <div className="field-group">
               <label htmlFor={unlockTokenInputId} className="field-label">
@@ -694,7 +698,7 @@ export function TrustSafetyHeader({
                   <IconXOctagon size={18} />
                 </span>
                 <div className="alert-body">
-                  <span className="alert-title">Unlock Rejected</span>
+                  <span className="alert-title">Match Lock Change Rejected</span>
                   <p className="alert-detail">{lastError}</p>
                 </div>
               </div>
@@ -711,11 +715,19 @@ export function TrustSafetyHeader({
             </button>
             <button
               type="submit"
-              className="btn btn-danger"
+              className={pendingLockTarget ? 'btn btn-primary' : 'btn btn-danger'}
               disabled={lockBusy || unlockToken.trim().length === 0}
             >
-              <IconUnlock size={15} />
-              <span>{lockBusy ? 'Unlocking…' : 'Unlock Controls'}</span>
+              {pendingLockTarget ? <IconLock size={15} /> : <IconUnlock size={15} />}
+              <span>
+                {pendingLockTarget
+                  ? lockBusy
+                    ? 'Locking…'
+                    : 'Enable Match Lock'
+                  : lockBusy
+                    ? 'Unlocking…'
+                    : 'Unlock Controls'}
+              </span>
             </button>
           </div>
         </form>

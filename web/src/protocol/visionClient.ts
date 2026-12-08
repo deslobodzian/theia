@@ -413,9 +413,9 @@ export class LiveVisionTransport implements VisionTransport {
       if (res.status === 403) {
         if (detail === 'unlock_token_required') {
           detail =
-            'Unlock rejected (403): remote Match Lock unlock requires a provisioned unlock token (or unlock from localhost/SSH).';
+            'Match Lock change rejected (403): remote Match Lock changes require a provisioned unlock token (or use localhost/SSH).';
         } else if (detail === 'invalid_unlock_token') {
-          detail = 'Unlock rejected (403): invalid unlock token.';
+          detail = 'Match Lock change rejected (403): invalid unlock token.';
         } else if (detail === 'confirm_unlock_required') {
           detail = 'Unlock rejected (403): explicit unlock confirmation is required.';
         }
@@ -591,13 +591,11 @@ export class LiveVisionTransport implements VisionTransport {
       unlock_token?: string;
       confirm?: boolean;
     } = {locked};
-    if (!locked) {
-      if (opts?.unlockToken !== undefined) {
-        payload.unlock_token = opts.unlockToken;
-      }
-      if (opts?.confirm !== undefined) {
-        payload.confirm = opts.confirm;
-      }
+    if (opts?.unlockToken !== undefined) {
+      payload.unlock_token = opts.unlockToken;
+    }
+    if (!locked && opts?.confirm !== undefined) {
+      payload.confirm = opts.confirm;
     }
     const snap = await this.requestJson<AppSnapshot>(
       'POST',
