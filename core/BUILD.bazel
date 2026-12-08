@@ -337,3 +337,22 @@ cc_test(
         "//conditions:default": [],
     }),
 )
+
+cc_test(
+    name = "metal_backend_required_test",
+    size = "small",
+    srcs = ["tests/metal_backend_required_test.cc"],
+    tags = [
+        "manual",
+        "metal",
+    ],
+    deps = [
+        ":detector_hdr",
+        ":field_layout",
+        ":frame",
+        ":gpu_apriltag_backend",
+        ":pipeline",
+        "@googletest//:gtest_main",
+        "@gpu_apriltags//:pose",
+    ],
+)

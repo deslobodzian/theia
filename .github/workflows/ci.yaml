@@ -18,8 +18,27 @@ jobs:
         with:
           bazelisk-cache: true
 
-      - name: Build and test vision core, NT4 adapter, and server
+      - name: Build and test vision core, NT4 adapter, deploy, and server
         run: bazel test --test_output=errors //...
+
+      - name: Run gpu-apriltags CPU pose and reference tests
+        run: >-
+          bazel test --test_output=errors
+          @gpu_apriltags//tests:test_pose_estimator
+          @gpu_apriltags//tests:test_cpu_reference
+
+      - name: Run ASan/UBSan test suite
+        run: bazel test --config=asan --test_output=errors //...
+
+      - name: Run TSan core, server, and NT4 adapter tests
+        run: >-
+          bazel test --config=tsan --test_output=errors
+          //core/... //server:server_test //adapters/networktables:nt4_adapter_test
+
+      - name: Stress NT4 E2E under TSan (20 runs)
+        run: >-
+          bazel test --config=tsan --runs_per_test=20 --test_output=errors
+          //adapters/networktables:nt4_e2e_test
 
   macos:
     runs-on: macos-latest
@@ -33,8 +52,29 @@ jobs:
         with:
           bazelisk-cache: true
 
-      - name: Build and test with Apple Metal gpu-apriltags + AVFoundation
+      - name: Build and test on hosted macOS
         run: bazel test --test_output=errors //...
+
+  macos-metal:
+    runs-on: [self-hosted, macOS, ARM64, metal]
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          token: ${{ secrets.SUBMODULE_READ_TOKEN || github.token }}
+
+      - uses: bazel-contrib/setup-bazel@0.19.0
+        with:
+          bazelisk-cache: true
+
+      - name: Build and test Apple Silicon Metal + gpu-apriltags + enforcement
+        run: >-
+          bazel test --test_output=errors //...
+          @gpu_apriltags//tests:all
+          //core:metal_backend_required_test
 
   web:
     runs-on: ubuntu-latest
@@ -48,8 +88,57 @@ jobs:
           node-version: 22
           cache: pnpm
           cache-dependency-path: web/pnpm-lock.yaml
-      - name: Type-check and build modern detection UI
+      - name: Test, type-check, and build modern detection UI
         working-directory: web
         run: |
           pnpm install --frozen-lockfile
+          pnpm test
           pnpm build
+
+  talos-adapter:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: vision
+          submodules: recursive
+          token: ${{ secrets.SUBMODULE_READ_TOKEN || github.token }}
+
+      # Sibling talos checkout containing sim::ChassisPose (configurable via
+      # repository variables TALOS_REPO / TALOS_REF).
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.TALOS_REPO || 'deslobodzian/talOS' }}
+          ref: ${{ vars.TALOS_REF || 'feature/mujoco-sim' }}
+          path: talos
+          token: ${{ secrets.SUBMODULE_READ_TOKEN || github.token }}
+
+      - uses: bazel-contrib/setup-bazel@0.19.0
+        with:
+          bazelisk-cache: true
+
+      - name: Test talos adapter suite and macro consumer
+        working-directory: vision/adapters/talos
+        run: >-
+          bazel --bazelrc="$GITHUB_WORKSPACE/talos/talos.bazelrc" test
+          --override_module=talos="$GITHUB_WORKSPACE/talos"
+          --experimental_cc_implementation_deps
+          --test_output=errors //... //macro_test/...
+
+      - name: Run talos adapter ASan/UBSan tests
+        working-directory: vision/adapters/talos
+        run: >-
+          bazel --bazelrc="$GITHUB_WORKSPACE/talos/talos.bazelrc" test
+          --override_module=talos="$GITHUB_WORKSPACE/talos"
+          --experimental_cc_implementation_deps
+          --config=asan --test_output=errors
+          //:shutdown_timing_test //:node_test
+
+      - name: Run talos adapter TSan tests
+        working-directory: vision/adapters/talos
+        run: >-
+          bazel --bazelrc="$GITHUB_WORKSPACE/talos/talos.bazelrc" test
+          --override_module=talos="$GITHUB_WORKSPACE/talos"
+          --experimental_cc_implementation_deps
+          --config=tsan --test_output=errors
+          //:shutdown_timing_test //:node_test
