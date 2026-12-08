@@ -1484,9 +1484,6 @@ bool VisionServer::Start() {
     worker_deps_->auto_record.store(false, std::memory_order_relaxed);
     worker_deps_->clock_fn = config_.clock_fn;
   }
-  if (nt_cfg.enabled) {
-    nt4_adapter_->Start();
-  }
 
   // 4. Initialize 1..N cameras keyed by STABLE KEY (NEVER index!)
   {
@@ -1940,7 +1937,11 @@ bool VisionServer::Start() {
     bound_port_.store(ntohs(addr.sin_port), std::memory_order_release);
   }
 
-  // 6. Start camera runners + fusion + hotplug + accept + WS broadcast
+  // 6. Start NT4 adapter (after SyncNt4HealthLocked populated authoritative
+  //    camera health sets), camera runners, fusion, hotplug, accept, and WS.
+  if (nt_cfg.enabled && nt4_adapter_) {
+    nt4_adapter_->Start();
+  }
   for (auto& cam : SnapshotCameras()) {
     if (cam->runner && !cam->persisted_offline && !cam->runner->IsRunning()) {
       cam->runner->Start();
@@ -2135,6 +2136,10 @@ void VisionServer::RescanLiveCameras(bool force_reopen) {
       if ((need_attach || need_reopen) &&
           !stopping_.load(std::memory_order_acquire)) {
         AttachLiveSource(existing, dev);
+        {
+          std::lock_guard lock(config_mu_);
+          SyncNt4HealthLocked();
+        }
         changed = true;
       }
       continue;
@@ -3778,7 +3783,7 @@ void VisionServer::SyncNt4HealthLocked() const {
   std::vector<std::string> healthy_cams;
   for (const auto& cam : cameras_) {
     std::lock_guard lk(cam->mu);
-    if (!cam->config.enabled) continue;
+    if (!cam->config.enabled || cam->persisted_offline) continue;
     if (!cam->config.HasValidExtrinsics()) {
       invalid_ext_cams.push_back(cam->config.name);
     } else if (!cam->pipeline_stages_valid) {

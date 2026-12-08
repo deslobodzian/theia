@@ -173,6 +173,8 @@ void NetworkTablesAdapter::Reconfigure(NetworkTablesConfig config) {
     invalid_extrinsics_cameras_.clear();
     stage_faulted_cameras_.clear();
     valid_extrinsics_cameras_.clear();
+    // Keep camera_health_sets_known_ sticky across Reconfigure so a reconnect
+    // before the caller's next SyncNt4HealthLocked fails closed (unhealthy).
   }
   has_rtt_sync_.store(false, std::memory_order_release);
   reconnect_requested_.store(true, std::memory_order_release);
@@ -317,15 +319,25 @@ void NetworkTablesAdapter::UnpublishCamera(std::string_view camera_name_or_slug)
 void NetworkTablesAdapter::ComputeEffectiveHealthLocked(
     bool& healthy_out, std::string& error_out) const {
   // Global /vision/healthy stays true while the field layout is valid and at
-  // least one enabled camera is healthy (valid extrinsics and pipeline stages),
-  // so one bad sibling camera does not cause robot consumers to discard valid
-  // fused poses from healthy cameras. Per-camera <slug>/healthy and
-  // /vision/layout_error still flag the bad camera.
+  // least one enabled, connected camera is healthy (valid extrinsics and
+  // pipeline stages), so one bad sibling camera does not cause robot consumers
+  // to discard valid fused poses from healthy cameras. Once SetCameraHealthSets
+  // has been called (authoritative camera roster from VisionServer), zero
+  // healthy cameras (e.g. all offline or disabled) publishes healthy = false.
   healthy_out = config_.layout_valid &&
-                ((invalid_extrinsics_cameras_.empty() &&
-                  stage_faulted_cameras_.empty()) ||
-                 !valid_extrinsics_cameras_.empty());
+                (camera_health_sets_known_
+                     ? !valid_extrinsics_cameras_.empty()
+                     : ((invalid_extrinsics_cameras_.empty() &&
+                         stage_faulted_cameras_.empty()) ||
+                        !valid_extrinsics_cameras_.empty()));
   error_out = config_.layout_load_error;
+  auto append_msg = [&](std::string msg) {
+    if (error_out.empty()) {
+      error_out = std::move(msg);
+    } else {
+      error_out += "; " + msg;
+    }
+  };
   auto append_cam_list = [&](const char* prefix,
                              const std::set<std::string>& cams) {
     if (cams.empty()) return;
@@ -336,16 +348,16 @@ void NetworkTablesAdapter::ComputeEffectiveHealthLocked(
       msg += cam_slug;
       first = false;
     }
-    if (error_out.empty()) {
-      error_out = std::move(msg);
-    } else {
-      error_out += "; " + msg;
-    }
+    append_msg(std::move(msg));
   };
   append_cam_list("Invalid camera extrinsics for ",
                   invalid_extrinsics_cameras_);
   append_cam_list("Invalid camera pipeline stages for ",
                   stage_faulted_cameras_);
+  if (camera_health_sets_known_ && valid_extrinsics_cameras_.empty() &&
+      invalid_extrinsics_cameras_.empty() && stage_faulted_cameras_.empty()) {
+    append_msg("No enabled connected cameras available");
+  }
 }
 
 void NetworkTablesAdapter::PublishHealthLocked(bool force_publish) {
@@ -460,6 +472,7 @@ void NetworkTablesAdapter::SetCameraHealthSets(
     std::vector<std::string> stage_faulted_cameras,
     std::vector<std::string> healthy_cameras) {
   std::lock_guard lock(mutex_);
+  camera_health_sets_known_ = true;
   invalid_extrinsics_cameras_.clear();
   stage_faulted_cameras_.clear();
   valid_extrinsics_cameras_.clear();

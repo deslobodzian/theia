@@ -11,6 +11,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -468,6 +469,15 @@ class MockRobotNt4Server {
   Snapshot snap_;
 };
 
+std::filesystem::path UniqueTestTempDir(const std::string& name) {
+  if (const char* bazel_tmp = std::getenv("TEST_TMPDIR");
+      bazel_tmp && bazel_tmp[0] != '\0') {
+    return std::filesystem::path(bazel_tmp) / name;
+  }
+  return std::filesystem::temp_directory_path() /
+         (name + "_" + std::to_string(static_cast<long>(::getpid())));
+}
+
 std::string DoHttpGet(uint16_t port, const std::string& path) {
   const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
   if (fd < 0) return "";
@@ -499,8 +509,7 @@ TEST(Nt4E2eTest, FullDemoLoopSchemasRttClockSyncGyroAndFusedPose) {
   MockRobotNt4Server mock_robot(kRobotOffsetUs, /*initial_gyro_yaw_rad=*/0.05);
   ASSERT_TRUE(mock_robot.Start());
 
-  const auto tmp_root =
-      std::filesystem::temp_directory_path() / "vision_nt4_e2e_test";
+  const auto tmp_root = UniqueTestTempDir("vision_nt4_e2e_test");
   std::filesystem::remove_all(tmp_root);
   std::filesystem::create_directories(tmp_root);
 
@@ -755,8 +764,7 @@ TEST(Nt4E2eTest, FailedExplicitLayoutPublishesUnhealthyAndLayoutError) {
   MockRobotNt4Server mock_robot(0LL, 0.0);
   ASSERT_TRUE(mock_robot.Start());
 
-  const auto tmp_root =
-      std::filesystem::temp_directory_path() / "vision_nt4_bad_layout_test";
+  const auto tmp_root = UniqueTestTempDir("vision_nt4_bad_layout_test");
   std::filesystem::remove_all(tmp_root);
   std::filesystem::create_directories(tmp_root);
 
@@ -804,8 +812,7 @@ TEST(Nt4E2eTest, InvalidCameraExtrinsicsPublishesUnhealthyAndRecovers) {
   MockRobotNt4Server mock_robot(0LL, 0.0);
   ASSERT_TRUE(mock_robot.Start());
 
-  const auto tmp_root =
-      std::filesystem::temp_directory_path() / "vision_nt4_bad_extrinsics_test";
+  const auto tmp_root = UniqueTestTempDir("vision_nt4_bad_extrinsics_test");
   std::filesystem::remove_all(tmp_root);
   std::filesystem::create_directories(tmp_root);
 
@@ -929,8 +936,8 @@ TEST(Nt4E2eTest,
   MockRobotNt4Server mock_robot(0LL, 0.0);
   ASSERT_TRUE(mock_robot.Start());
 
-  const auto tmp_root = std::filesystem::temp_directory_path() /
-                        "vision_nt4_partial_bad_extrinsics_test";
+  const auto tmp_root =
+      UniqueTestTempDir("vision_nt4_partial_bad_extrinsics_test");
   std::filesystem::remove_all(tmp_root);
   std::filesystem::create_directories(tmp_root);
 
@@ -1014,8 +1021,7 @@ TEST(Nt4E2eTest, WedgedCamerasStopFusedHeartbeat) {
   MockRobotNt4Server mock_robot(0LL, 0.0);
   ASSERT_TRUE(mock_robot.Start());
 
-  const auto tmp_root =
-      std::filesystem::temp_directory_path() / "vision_nt4_wedged_hb_test";
+  const auto tmp_root = UniqueTestTempDir("vision_nt4_wedged_hb_test");
   std::filesystem::remove_all(tmp_root);
   std::filesystem::create_directories(tmp_root);
 
@@ -1180,8 +1186,7 @@ TEST(Nt4E2eTest,
   MockRobotNt4Server mock_robot(0LL, 0.0);
   ASSERT_TRUE(mock_robot.Start());
 
-  const auto tmp_root =
-      std::filesystem::temp_directory_path() / "vision_nt4_stage_faulted_test";
+  const auto tmp_root = UniqueTestTempDir("vision_nt4_stage_faulted_test");
   std::filesystem::remove_all(tmp_root);
   std::filesystem::create_directories(tmp_root);
 
@@ -1342,8 +1347,7 @@ TEST(Nt4E2eTest,
   MockRobotNt4Server mock_robot(0LL, 0.0);
   ASSERT_TRUE(mock_robot.Start());
 
-  const auto tmp_root =
-      std::filesystem::temp_directory_path() / "vision_nt4_null_mount_replay";
+  const auto tmp_root = UniqueTestTempDir("vision_nt4_null_mount_replay");
   std::filesystem::remove_all(tmp_root);
   const auto replay_dir = tmp_root / "rec";
   std::filesystem::create_directories(replay_dir);
@@ -1445,6 +1449,310 @@ TEST(Nt4E2eTest,
     EXPECT_FALSE(snap.fused_observation->valid);
   }
   EXPECT_TRUE(snap.cam_pose3d.count("front-left") == 0);
+
+  srv.Stop();
+  mock_robot.Stop();
+  std::filesystem::remove_all(tmp_root);
+}
+
+TEST(Nt4E2eTest,
+     OfflineConfiguredCameraDoesNotKeepNt4HealthyWhenConnectedCameraUnmounted) {
+  MockRobotNt4Server mock_robot(0LL, 0.0);
+  ASSERT_TRUE(mock_robot.Start());
+
+  const auto tmp_root =
+      UniqueTestTempDir("vision_nt4_offline_cam_health_test");
+  std::filesystem::remove_all(tmp_root);
+  std::filesystem::create_directories(tmp_root);
+
+  // Persisted config has one offline camera with a valid mount, while the only
+  // physically connected camera is unconfigured (absent mount).
+  const auto cfg_path = tmp_root / "vision_config.json";
+  {
+    const nlohmann::json raw_cfg = {
+        {"schema_version", 1},
+        {"match_lock", false},
+        {"cameras",
+         {{"usb-offline-valid",
+           {{"stable_key", "usb-offline-valid"},
+            {"name", "offline-cam"},
+            {"enabled", true},
+            {"requested_mode", {{"width", 640}, {"height", 480}, {"fps", 20.0}}},
+            {"extrinsics",
+             {{"x_m", 0.25},
+              {"y_m", 0.0},
+              {"z_m", 0.48},
+              {"roll_deg", 0.0},
+              {"pitch_deg", -5.0},
+              {"yaw_deg", 0.0}}}}}}},
+    };
+    std::ofstream out(cfg_path);
+    out << raw_cfg.dump(2);
+  }
+
+  server::ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = false;
+  cfg.field_layout_path = "demo-arena";
+  cfg.config_path = cfg_path;
+  cfg.record_dir = tmp_root / "rec";
+  cfg.load_persisted_config = true;
+  cfg.nt4_config.enabled = true;
+  cfg.nt4_config.server_host = "127.0.0.1";
+  cfg.nt4_config.server_port = mock_robot.port();
+  cfg.nt4_config.reconnect_interval_ms = 50;
+  cfg.nt4_enabled_override = true;
+  cfg.nt4_host_override = true;
+  cfg.nt4_port_override = true;
+  cfg.enumerate_devices_fn = []() -> std::vector<CaptureDevice> {
+    CaptureDevice d;
+    d.id = "/dev/video98";
+    d.stable_key = "usb-connected-unmounted";
+    d.name = "live-unmounted";
+    d.usb_port = "USB-C Port 2";
+    return {d};
+  };
+  cfg.camera_source_factory =
+      [](const CameraSourceConfig& scfg) -> std::unique_ptr<CameraSource> {
+    const auto layout = MakeDefaultDemoFieldLayout(0.1651);
+    auto rig = MakeDemoRigOptions(layout, 640, 480, 20.0, 1);
+    rig[0].source = scfg;
+    rig[0].source.width = 640;
+    rig[0].source.height = 480;
+    rig[0].source.fps = 20.0;
+    return std::make_unique<SyntheticCameraSource>(rig[0]);
+  };
+
+  server::VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+
+  MockRobotNt4Server::Snapshot snap;
+  bool observed = false;
+  for (int i = 0; i < 160; ++i) {
+    snap = mock_robot.GetSnapshot();
+    if (snap.healthy.has_value() && snap.layout_error.has_value() &&
+        snap.cam_healthy.count("live-unmounted") == 1 &&
+        snap.cam_pose_trust.count("live-unmounted") == 1) {
+      observed = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  }
+  ASSERT_TRUE(observed);
+  ASSERT_TRUE(snap.healthy.has_value());
+  EXPECT_FALSE(*snap.healthy)
+      << "Offline configured camera must not keep /vision/healthy true when "
+         "no connected camera is healthy";
+  ASSERT_TRUE(snap.layout_error.has_value());
+  EXPECT_NE(snap.layout_error->find("live-unmounted"), std::string::npos);
+  EXPECT_FALSE(snap.cam_healthy["live-unmounted"]);
+  EXPECT_EQ(snap.cam_pose_trust["live-unmounted"], "invalid_extrinsics");
+  EXPECT_FALSE(snap.fused_has_target);
+
+  srv.Stop();
+  mock_robot.Stop();
+  std::filesystem::remove_all(tmp_root);
+}
+
+TEST(Nt4E2eTest,
+     AllCamerasOfflineOrDisabledPublishesUnhealthyAndRecoversOnAttach) {
+  MockRobotNt4Server mock_robot(0LL, 0.0);
+  ASSERT_TRUE(mock_robot.Start());
+
+  const auto tmp_root =
+      UniqueTestTempDir("vision_nt4_all_offline_attach_test");
+  std::filesystem::remove_all(tmp_root);
+  std::filesystem::create_directories(tmp_root);
+
+  // Silent connected source that emits zero frames: proves recovery of
+  // /vision/healthy on re-attach comes directly from SyncNt4HealthLocked()
+  // in RescanLiveCameras, not from PublishFrame().
+  class SilentCameraSource final : public CameraSource {
+   public:
+    explicit SilentCameraSource(CameraSourceConfig cfg)
+        : cfg_(std::move(cfg)),
+          mode_{cfg_.width > 0 ? cfg_.width : 640u,
+                cfg_.height > 0 ? cfg_.height : 480u,
+                cfg_.fps > 0.0 ? cfg_.fps : 20.0, PixelFormat::kGray8} {}
+    uint32_t camera_id() const override { return cfg_.camera_id; }
+    std::string device_id() const override { return cfg_.device_path; }
+    std::string name() const override { return cfg_.name; }
+    std::string stable_key() const override { return cfg_.stable_key; }
+    std::string usb_port() const override { return cfg_.usb_port; }
+    std::vector<CameraMode> SupportedModes() const override { return {mode_}; }
+    CameraMode CurrentMode() const override { return mode_; }
+    bool SetMode(const CameraMode& m) override {
+      mode_ = m;
+      return true;
+    }
+    CameraControls GetControls() const override { return cfg_.controls; }
+    bool SetControls(const CameraControls& c) override {
+      cfg_.controls = c;
+      return true;
+    }
+    void SetFrameCallback(FrameCallback) override {}
+    void SetConnectionCallback(ConnectionCallback) override {}
+    bool Start() override {
+      running_.store(true, std::memory_order_release);
+      return true;
+    }
+    void Stop() override { running_.store(false, std::memory_order_release); }
+    bool IsRunning() const override {
+      return running_.load(std::memory_order_acquire);
+    }
+    bool IsConnected() const override {
+      return running_.load(std::memory_order_acquire);
+    }
+
+   private:
+    CameraSourceConfig cfg_;
+    CameraMode mode_;
+    std::atomic<bool> running_{false};
+  };
+
+  const auto cfg_path = tmp_root / "vision_config.json";
+  {
+    const nlohmann::json raw_cfg = {
+        {"schema_version", 1},
+        {"match_lock", false},
+        {"cameras",
+         {{"usb-offline-only",
+           {{"stable_key", "usb-offline-only"},
+            {"name", "front-left"},
+            {"enabled", true},
+            {"requested_mode", {{"width", 640}, {"height", 480}, {"fps", 20.0}}},
+            {"extrinsics",
+             {{"x_m", 0.25},
+              {"y_m", 0.0},
+              {"z_m", 0.48},
+              {"roll_deg", 0.0},
+              {"pitch_deg", -5.0},
+              {"yaw_deg", 0.0}}}}}}},
+    };
+    std::ofstream out(cfg_path);
+    out << raw_cfg.dump(2);
+  }
+
+  auto attached = std::make_shared<std::atomic<bool>>(false);
+  server::ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = false;
+  cfg.field_layout_path = "demo-arena";
+  cfg.config_path = cfg_path;
+  cfg.record_dir = tmp_root / "rec";
+  cfg.load_persisted_config = true;
+  cfg.nt4_config.enabled = true;
+  cfg.nt4_config.server_host = "127.0.0.1";
+  cfg.nt4_config.server_port = mock_robot.port();
+  cfg.nt4_config.reconnect_interval_ms = 50;
+  cfg.nt4_enabled_override = true;
+  cfg.nt4_host_override = true;
+  cfg.nt4_port_override = true;
+  cfg.enumerate_devices_fn = [attached]() -> std::vector<CaptureDevice> {
+    if (!attached->load(std::memory_order_acquire)) return {};
+    CaptureDevice d;
+    d.id = "/dev/video99";
+    d.stable_key = "usb-offline-only";
+    d.name = "front-left";
+    d.usb_port = "USB-C Port 1";
+    return {d};
+  };
+  cfg.camera_source_factory =
+      [](const CameraSourceConfig& scfg) -> std::unique_ptr<CameraSource> {
+    return std::make_unique<SilentCameraSource>(scfg);
+  };
+
+  auto post_http = [&](uint16_t port, const std::string& path,
+                       const std::string& body) {
+    const int hfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    EXPECT_GE(hfd, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    EXPECT_EQ(::connect(hfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)),
+              0);
+    const std::string req =
+        "POST " + path +
+        " HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+        "Content-Length: " +
+        std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+    SendAllFd(hfd, reinterpret_cast<const uint8_t*>(req.data()), req.size());
+    std::string resp;
+    char rbuf[4096];
+    for (;;) {
+      const ssize_t n = ::recv(hfd, rbuf, sizeof(rbuf), 0);
+      if (n <= 0) break;
+      resp.append(rbuf, static_cast<size_t>(n));
+    }
+    ::close(hfd);
+    return resp;
+  };
+
+  server::VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+
+  // 1. Only configured camera is offline at boot -> /vision/healthy MUST be false.
+  MockRobotNt4Server::Snapshot snap;
+  bool observed_unhealthy = false;
+  for (int i = 0; i < 150; ++i) {
+    snap = mock_robot.GetSnapshot();
+    if (snap.healthy.has_value() && snap.layout_error.has_value()) {
+      observed_unhealthy = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  ASSERT_TRUE(observed_unhealthy);
+  EXPECT_FALSE(*snap.healthy);
+  EXPECT_NE(snap.layout_error->find("No enabled connected cameras"),
+            std::string::npos)
+      << *snap.layout_error;
+
+  // 2. Camera attaches via rescan (with zero frames emitted) -> SyncNt4HealthLocked
+  //    immediately transitions /vision/healthy to true and clears layout_error.
+  attached->store(true, std::memory_order_release);
+  const std::string rescan_resp =
+      post_http(srv.bound_port(), "/api/cameras/rescan", "{}");
+  ASSERT_NE(rescan_resp.find("200 OK"), std::string::npos) << rescan_resp;
+
+  bool observed_healthy = false;
+  for (int i = 0; i < 150; ++i) {
+    snap = mock_robot.GetSnapshot();
+    if (snap.healthy.has_value() && *snap.healthy &&
+        snap.layout_error.has_value() && snap.layout_error->empty()) {
+      observed_healthy = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  EXPECT_TRUE(observed_healthy)
+      << "healthy=" << (snap.healthy ? (*snap.healthy ? "true" : "false") : "unset")
+      << " err=" << snap.layout_error.value_or("<unset>");
+
+  // 3. Disabling the sole connected camera transitions /vision/healthy back to false.
+  const std::string disable_resp = post_http(
+      srv.bound_port(), "/api/cameras/usb-offline-only/config",
+      R"({"enabled":false})");
+  ASSERT_NE(disable_resp.find("200 OK"), std::string::npos) << disable_resp;
+
+  bool observed_disabled_unhealthy = false;
+  for (int i = 0; i < 150; ++i) {
+    snap = mock_robot.GetSnapshot();
+    if (snap.healthy.has_value() && !*snap.healthy &&
+        snap.layout_error.has_value() &&
+        snap.layout_error->find("No enabled connected cameras") !=
+            std::string::npos) {
+      observed_disabled_unhealthy = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  EXPECT_TRUE(observed_disabled_unhealthy)
+      << "healthy=" << (snap.healthy ? (*snap.healthy ? "true" : "false") : "unset")
+      << " err=" << snap.layout_error.value_or("<unset>");
 
   srv.Stop();
   mock_robot.Stop();

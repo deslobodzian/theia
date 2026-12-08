@@ -1998,12 +1998,23 @@ TEST(Nt4AdapterTest, StageFaultedCameraPropagatesToGlobalHealthyAndLayoutError) 
   adapter.PublishFrame(fixed_fl, st_ok);
   EXPECT_TRUE(wait_health(true, ""));
 
-  // 8. Stage fault cleared via UnpublishCamera
-  adapter.SetCameraHealthSets({}, {}, {});
+  // 8. Stage fault cleared via UnpublishCamera: with healthy sibling kept ->
+  //    healthy=true, error=""; unpublishing the last healthy camera ->
+  //    healthy=false ("No enabled connected cameras available").
+  adapter.SetCameraHealthSets({}, {}, {"front-right"});
   adapter.PublishFrame(bad_stage, st_ok);
-  EXPECT_TRUE(wait_health(false, "Invalid camera pipeline stages for front-left"));
+  EXPECT_TRUE(wait_health(true, "Invalid camera pipeline stages for front-left"));
   adapter.UnpublishCamera("front-left");
   EXPECT_TRUE(wait_health(true, ""));
+  adapter.UnpublishCamera("front-right");
+  EXPECT_TRUE(wait_health(false, "No enabled connected cameras available"));
+
+  // 9. Empty authoritative health sets (all cameras offline or disabled) ->
+  //    healthy=false with diagnostic error.
+  adapter.SetCameraHealthSets({}, {}, {"front-right"});
+  EXPECT_TRUE(wait_health(true, ""));
+  adapter.SetCameraHealthSets({}, {}, {});
+  EXPECT_TRUE(wait_health(false, "No enabled connected cameras available"));
 }
 
 TEST(Nt4AdapterTest, DepartedDemoServerDoesNotLockOutRunningLiveServer) {

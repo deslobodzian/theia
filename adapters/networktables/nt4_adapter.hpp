@@ -204,6 +204,7 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
   std::set<std::string> invalid_extrinsics_cameras_;
   std::set<std::string> stage_faulted_cameras_;
   std::set<std::string> valid_extrinsics_cameras_;
+  bool camera_health_sets_known_{false};
   bool last_overall_healthy_{true};
   std::string last_overall_error_;
   std::string last_layout_name_;

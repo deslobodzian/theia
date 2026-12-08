@@ -119,9 +119,9 @@ When deploying `FRCVisionServer.app` for the first time (or after switching to a
 
 | Topic | NT4 Type | Notes |
 |---|---|---|
-| `/vision/healthy` | `boolean` | Overall vision server readiness (`true` when the field layout loaded cleanly and at least one enabled camera has valid extrinsics and pipeline stages; `false` on a failed field layout or when zero enabled cameras are healthy) |
-| `/vision/layout_error` | `string` | Empty `""` when all enabled cameras and the layout are valid; diagnostic string describing a failed field layout load and/or any enabled camera with invalid extrinsics or invalid pipeline stages |
-| `/vision/heartbeat` | `int` | Monotonic counter advancing only when at least one camera processes a new frame (stops if all cameras wedge); robot code gates vision updates off if it fails to change within **250 ms** |
+| `/vision/healthy` | `boolean` | Overall vision server readiness (`true` when the field layout loaded cleanly and at least one enabled, attached camera has valid extrinsics and pipeline stages; `false` on a failed field layout or when zero enabled, attached cameras are healthy, including when all cameras are offline at boot or disabled; mid-run USB dropouts are gated by the `/vision/heartbeat` watchdog) |
+| `/vision/layout_error` | `string` | Empty `""` when all enabled, attached cameras and the layout are valid; diagnostic string describing a failed field layout load, zero enabled connected cameras, and/or any enabled, attached camera with invalid extrinsics or invalid pipeline stages |
+| `/vision/heartbeat` | `int` | Monotonic counter advancing only when at least one enabled, connected camera with valid pipeline stages succeeds on a new frame (stops if all cameras wedge, fault, or drop off USB); robot code gates vision updates off if it fails to change within **250 ms** |
 | `/vision/demo` | `boolean` | Non-retained `true` when `vision_server` is running in `--demo` synthetic mode (`false` in live/replay; cleared on disconnect and republished periodically so a departed demo server never blocks a live server) |
 | `/vision/replay` | `boolean` | Non-retained `true` when `vision_server` is running in `--replay --replay-publish-nt` mode (cleared on disconnect and republished periodically) |
 | `/vision/source` | `string` | Non-retained observation source tag: `"live"`, `"demo"`, or `"replay"` (cleared on disconnect and republished periodically) |
