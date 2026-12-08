@@ -263,7 +263,7 @@ struct FakeCameraDevice {
   }
 };
 
-class FakeCameraSource final : public vision::CameraSource {
+class FakeCameraSource : public vision::CameraSource {
  public:
   FakeCameraSource(std::shared_ptr<FakeCameraDevice> device,
                    const vision::CameraSourceConfig& config)
@@ -3523,11 +3523,13 @@ TEST(TalosCameraNodeTest,
   EXPECT_TRUE(obs->valid());
   EXPECT_NEAR(obs->pose().x_m(), 2.7, 0.05);
 
-  // 2. Invalid, empty, unknown, or non-AprilTag pipeline_stages_json fails closed naming the key.
+  // 2. Invalid, empty, unknown (even alongside a valid apriltag stage), or
+  //    non-AprilTag pipeline_stages_json fails closed naming the key.
   for (const std::string& bad :
        {std::string("not json"), std::string("[]"),
         std::string(R"([{"id":"bad","kind":""}])"),
         std::string(R"([{"id":"bad","kind":"aprltag"}])"),
+        std::string(R"([{"id":"at","kind":"apriltag","enabled":true},{"id":"c","kind":"colour","enabled":true}])"),
         std::string(R"([{"id":"c","kind":"color","enabled":true}])"),
         std::string(R"([{"id":"at","kind":"apriltag","enabled":false}])")}) {
     SCOPED_TRACE(bad);
@@ -3598,6 +3600,102 @@ TEST(TalosCameraNodeTest, ThrowingDetectorBackendFailsClosedWithoutCrash) {
       sim.latest<geometry::PoseObservation>("/front_left_camera/state");
   ASSERT_TRUE(obs.has_value());
   EXPECT_FALSE(obs->valid());
+}
+
+class ThrowingOnceStepSource final : public FakeCameraSource {
+ public:
+  ThrowingOnceStepSource(std::shared_ptr<FakeCameraDevice> d,
+                         const vision::CameraSourceConfig& c)
+      : FakeCameraSource(std::move(d), c) {}
+
+  bool IsConnected() const override {
+    if (throw_next.exchange(false, std::memory_order_acq_rel)) {
+      threw_count.fetch_add(1, std::memory_order_acq_rel);
+      throw std::runtime_error("runner step source boom");
+    }
+    return FakeCameraSource::IsConnected();
+  }
+
+  mutable std::atomic<bool> throw_next{false};
+  mutable std::atomic<int> threw_count{0};
+};
+
+struct ThrowingStepLiveNode : CameraNode {
+  inline static std::shared_ptr<FakeCameraDevice> device;
+  inline static std::atomic<ThrowingOnceStepSource*> source{nullptr};
+  explicit ThrowingStepLiveNode(talos::Node& node)
+      : CameraNode(node, std::nullopt,
+                   [d = device](const vision::CameraSourceConfig& cfg) {
+                     auto made =
+                         std::make_unique<ThrowingOnceStepSource>(d, cfg);
+                     source.store(made.get(), std::memory_order_release);
+                     return made;
+                   }) {}
+};
+
+TEST(TalosCameraNodeTest,
+     RunnerStepExceptionMarksUnhealthyAndPersistsStallCount) {
+  auto device = std::make_shared<FakeCameraDevice>();
+  ThrowingStepLiveNode::device = device;
+  ThrowingStepLiveNode::source.store(nullptr, std::memory_order_release);
+  auto sim = MakeSim(/*rasterize=*/false,
+                     "device = \"fake\"\nframe_timeout_us = 10000000\n",
+                     "period_us = 1000\n");
+  auto& cam = sim.add<ThrowingStepLiveNode>("front_left_camera");
+  device->pixels = RenderView(cam.pipeline_config(), 2.7, 4.0, 0.05);
+
+  sim.pause("front_left_camera", 100ms);
+  sim.step(100ms);
+  ASSERT_TRUE(AdvanceLiveUntil(sim, cam, [&] { return device->starts == 1; }));
+  auto* src = ThrowingStepLiveNode::source.load(std::memory_order_acquire);
+  ASSERT_NE(src, nullptr);
+  AdvanceLive(sim, cam, 5);
+
+  // First establish a healthy baseline with zero stalls.
+  device->Emit(sim.now().nanos() - 5'000'000LL,
+               vision::TimestampKind::kExposure);
+  ASSERT_TRUE(AdvanceLiveUntil(sim, cam, [&] {
+    const auto st =
+        sim.latest<vision::VisionStatus>("/front_left_camera/status");
+    return st && st->healthy();
+  }));
+  {
+    const auto st_init =
+        sim.latest<vision::VisionStatus>("/front_left_camera/status");
+    ASSERT_TRUE(st_init.has_value());
+    EXPECT_TRUE(st_init->healthy());
+    EXPECT_EQ(st_init->stall_count(), 0u);
+  }
+
+  // Trigger an unhandled exception inside CameraRunner::RunStepOnce -> must be
+  // caught by CameraNode's worker loop, mark unhealthy, and increment
+  // stall_count without being overwritten by stats.stalls on the same or
+  // subsequent passes.
+  src->throw_next.store(true, std::memory_order_release);
+  ASSERT_TRUE(AdvanceLiveUntil(sim, cam, [&] {
+    return src->threw_count.load(std::memory_order_acquire) >= 1;
+  }));
+  AdvanceLive(sim, cam, 5);
+
+  const auto st_err =
+      sim.latest<vision::VisionStatus>("/front_left_camera/status");
+  ASSERT_TRUE(st_err.has_value());
+  EXPECT_FALSE(st_err->healthy());
+  EXPECT_GE(st_err->stall_count(), 1u);
+
+  // Subsequent normal frame recovers health while preserving the stall count.
+  device->Emit(sim.now().nanos() - 5'000'000LL,
+               vision::TimestampKind::kExposure);
+  ASSERT_TRUE(AdvanceLiveUntil(sim, cam, [&] {
+    const auto st =
+        sim.latest<vision::VisionStatus>("/front_left_camera/status");
+    return st && st->healthy();
+  }));
+  const auto st_ok =
+      sim.latest<vision::VisionStatus>("/front_left_camera/status");
+  ASSERT_TRUE(st_ok.has_value());
+  EXPECT_TRUE(st_ok->healthy());
+  EXPECT_GE(st_ok->stall_count(), 1u);
 }
 
 }  // namespace

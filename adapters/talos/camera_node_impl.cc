@@ -2478,7 +2478,7 @@ struct CameraNode::Impl {
                      node_name_.c_str());
       }
       if (runner_threw) {
-        stalls_.fetch_add(1, std::memory_order_relaxed);
+        exception_stalls_.fetch_add(1, std::memory_order_relaxed);
         std::lock_guard lock(mutex_);
         PushFinished(Finished{
             Completed{static_cast<std::uint64_t>(serviced_ns)}, 0, false});
@@ -2493,7 +2493,9 @@ struct CameraNode::Impl {
       controls_applied_.store(stats.controls_applied,
                               std::memory_order_relaxed);
       reconnects_.store(stats.reconnects, std::memory_order_relaxed);
-      stalls_.store(stats.stalls, std::memory_order_relaxed);
+      stalls_.store(
+          stats.stalls + exception_stalls_.load(std::memory_order_relaxed),
+          std::memory_order_relaxed);
       control_failures_.store(stats.control_failures,
                               std::memory_order_relaxed);
       runner_captured_.store(stats.frames_captured, std::memory_order_relaxed);
@@ -2604,6 +2606,7 @@ struct CameraNode::Impl {
   std::int64_t frame_timeout_ns_{500'000'000LL};
   std::atomic<std::uint64_t> reconnects_{0};
   std::atomic<std::uint64_t> stalls_{0};
+  std::atomic<std::uint64_t> exception_stalls_{0};
   std::atomic<std::uint64_t> control_failures_{0};
   std::atomic<bool> controls_applied_{true};
   std::atomic<std::uint64_t> runner_captured_{0};
