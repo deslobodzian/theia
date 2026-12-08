@@ -84,6 +84,8 @@ struct WsFrame {
   std::vector<uint8_t> payload;
 };
 
+inline constexpr uint64_t kMaxWsPayloadBytes = 16ULL * 1024ULL * 1024ULL;
+
 std::vector<uint8_t> EncodeWsFrame(WsOpcode opcode, const uint8_t* payload,
                                    size_t len, bool masked);
 // Attempts to parse one complete WebSocket frame from `buffer`.

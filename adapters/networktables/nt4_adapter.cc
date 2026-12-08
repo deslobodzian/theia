@@ -75,9 +75,43 @@ double WrapAngleRad(double a) noexcept {
 }  // namespace
 
 NetworkTablesAdapter::NetworkTablesAdapter(NetworkTablesConfig config)
-    : config_(std::move(config)) {}
+    : clock_fn_(config.clock_fn), config_(std::move(config)) {
+  if (::pipe(wakeup_fds_) == 0) {
+    for (int fd : wakeup_fds_) {
+      const int flags = ::fcntl(fd, F_GETFL, 0);
+      if (flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+      const int fd_flags = ::fcntl(fd, F_GETFD, 0);
+      if (fd_flags >= 0) ::fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC);
+    }
+  } else {
+    wakeup_fds_[0] = -1;
+    wakeup_fds_[1] = -1;
+  }
+}
 
-NetworkTablesAdapter::~NetworkTablesAdapter() { Stop(); }
+NetworkTablesAdapter::~NetworkTablesAdapter() {
+  Stop();
+  for (int& fd : wakeup_fds_) {
+    if (fd >= 0) {
+      ::close(fd);
+      fd = -1;
+    }
+  }
+}
+
+void NetworkTablesAdapter::WakeIoLoop() noexcept {
+  if (wakeup_fds_[1] >= 0) {
+    const uint8_t b = 1;
+    (void)::write(wakeup_fds_[1], &b, 1);
+  }
+}
+
+void NetworkTablesAdapter::DrainWakeupPipe() noexcept {
+  if (wakeup_fds_[0] < 0) return;
+  uint8_t buf[64];
+  while (::read(wakeup_fds_[0], buf, sizeof(buf)) > 0) {
+  }
+}
 
 void NetworkTablesAdapter::Start() {
   if (running_.exchange(true)) return;
@@ -86,6 +120,7 @@ void NetworkTablesAdapter::Start() {
 
 void NetworkTablesAdapter::Stop() {
   if (!running_.exchange(false)) return;
+  WakeIoLoop();
   if (io_thread_.joinable()) io_thread_.join();
   connected_.store(false, std::memory_order_release);
   has_rtt_sync_.store(false, std::memory_order_release);
@@ -94,6 +129,7 @@ void NetworkTablesAdapter::Stop() {
 void NetworkTablesAdapter::Reconfigure(NetworkTablesConfig config) {
   {
     std::lock_guard lock(mutex_);
+    config.clock_fn = clock_fn_;
     config_ = std::move(config);
     pub_by_name_.clear();
     sub_topic_id_to_name_.clear();
@@ -106,6 +142,7 @@ void NetworkTablesAdapter::Reconfigure(NetworkTablesConfig config) {
   }
   has_rtt_sync_.store(false, std::memory_order_release);
   reconnect_requested_.store(true, std::memory_order_release);
+  WakeIoLoop();
 }
 
 NetworkTablesConfig NetworkTablesAdapter::GetConfig() const {
@@ -118,18 +155,22 @@ std::string NetworkTablesAdapter::resolved_address() const {
   return ResolveHost(config_) + ":" + std::to_string(config_.server_port);
 }
 
+int64_t NetworkTablesAdapter::NowNs() const noexcept {
+  return clock_fn_ ? clock_fn_() : steady_now_ns();
+}
+
 bool NetworkTablesAdapter::publishing_active() const noexcept {
   if (!connected_.load(std::memory_order_acquire)) return false;
   const int64_t last_ns = last_publish_ns_.load(std::memory_order_acquire);
   if (last_ns <= 0) return false;
-  return (steady_now_ns() - last_ns) <= 2'000'000'000LL;
+  return (NowNs() - last_ns) <= 2'000'000'000LL;
 }
 
 int64_t NetworkTablesAdapter::last_publish_age_ms() const noexcept {
   if (!connected_.load(std::memory_order_acquire)) return -1;
   const int64_t last_ns = last_publish_ns_.load(std::memory_order_acquire);
   if (last_ns <= 0) return -1;
-  const int64_t delta_ns = steady_now_ns() - last_ns;
+  const int64_t delta_ns = NowNs() - last_ns;
   return delta_ns > 0 ? (delta_ns / 1'000'000LL) : 0;
 }
 
@@ -171,6 +212,7 @@ int32_t NetworkTablesAdapter::EnsureTopicLocked(const std::string& name,
     }});
     pending_text_tx_.push_back(msg.dump());
     pub_by_name_[name].announced = true;
+    WakeIoLoop();
   }
   return uid;
 }
@@ -188,6 +230,7 @@ void NetworkTablesAdapter::QueueBinaryLocked(int32_t pubuid, int64_t ts_us,
   f.type_id = static_cast<int32_t>(type_id);
   f.value = std::move(value);
   pending_tx_.push_back(EncodeNt4DataFrame(f));
+  WakeIoLoop();
 }
 
 void NetworkTablesAdapter::UnpublishCamera(std::string_view camera_name_or_slug) {
@@ -211,6 +254,18 @@ void NetworkTablesAdapter::UnpublishCamera(std::string_view camera_name_or_slug)
   last_json_pub_ns_.erase(slug);
   if (!unpubs.empty()) {
     pending_text_tx_.push_back(unpubs.dump());
+    WakeIoLoop();
+  }
+}
+
+void NetworkTablesAdapter::PublishDemoMode(bool demo_mode) {
+  std::lock_guard lock(mutex_);
+  config_.demo_mode = demo_mode;
+  if (!config_.enabled) return;
+  const int32_t uid_demo =
+      EnsureTopicLocked(config_.table_prefix + "/demo", "boolean", true);
+  if (connected_.load(std::memory_order_acquire)) {
+    QueueBinaryLocked(uid_demo, 0, Nt4TypeId::kBoolean, demo_mode);
   }
 }
 
@@ -232,6 +287,9 @@ void NetworkTablesAdapter::PublishFrame(const FrameResult& result,
   const int32_t uid_lat = EnsureTopicLocked(base + "/latency_ms", "double");
   const int32_t uid_rms = EnsureTopicLocked(base + "/reproj_rms_px", "double");
   const int32_t uid_amb = EnsureTopicLocked(base + "/ambiguity", "double");
+  const int32_t uid_tag_count = EnsureTopicLocked(base + "/tag_count", "int");
+  const int32_t uid_pose_trust =
+      EnsureTopicLocked(base + "/pose_trust", "string");
   const int32_t uid_ts = EnsureTopicLocked(base + "/timestamp_us", "int");
 
   // Gate timestamped vision frames until RTT clock synchronization completes
@@ -241,7 +299,7 @@ void NetworkTablesAdapter::PublishFrame(const FrameResult& result,
     return;
   }
 
-  const int64_t now_ns = steady_now_ns();
+  const int64_t now_ns = NowNs();
   const int64_t ts_us = HostNsToServerUs(
       result.capture_time_ns > 0 ? result.capture_time_ns : now_ns);
 
@@ -250,14 +308,20 @@ void NetworkTablesAdapter::PublishFrame(const FrameResult& result,
     if (t.valid) valid_ids.push_back(t.tag_id);
   }
 
-  QueueBinaryLocked(uid_has_target, ts_us, Nt4TypeId::kBoolean, result.pose.valid);
+  const bool pose_usable =
+      result.pose.valid && result.pose_trust != "high_ambiguity";
+  QueueBinaryLocked(uid_has_target, ts_us, Nt4TypeId::kBoolean, pose_usable);
   QueueBinaryLocked(uid_healthy, ts_us, Nt4TypeId::kBoolean, status.healthy);
   QueueBinaryLocked(uid_fps, ts_us, Nt4TypeId::kDouble, status.fps);
   QueueBinaryLocked(uid_lat, ts_us, Nt4TypeId::kDouble, status.latency_ms);
   QueueBinaryLocked(uid_tags, ts_us, Nt4TypeId::kIntArray, std::move(valid_ids));
+  QueueBinaryLocked(uid_tag_count, ts_us, Nt4TypeId::kInt,
+                    static_cast<int64_t>(result.pose.tag_count));
+  QueueBinaryLocked(uid_pose_trust, ts_us, Nt4TypeId::kString,
+                    result.pose_trust);
   QueueBinaryLocked(uid_ts, ts_us, Nt4TypeId::kInt, ts_us);
 
-  if (result.pose.valid) {
+  if (pose_usable) {
     QueueBinaryLocked(uid_pose3d, ts_us, Nt4TypeId::kRaw,
                       EncodeWpilibPose3dStruct(result.pose.pose_3d));
     QueueBinaryLocked(uid_pose2d, ts_us, Nt4TypeId::kRaw,
@@ -321,7 +385,7 @@ void NetworkTablesAdapter::PublishFusedPose(const FusedPoseUpdate& fused) {
     return;
   }
 
-  const int64_t now_ns = steady_now_ns();
+  const int64_t now_ns = NowNs();
   const int64_t ts_us = HostNsToServerUs(
       fused.timestamp_ns > 0 ? fused.timestamp_ns : now_ns);
 
@@ -354,7 +418,7 @@ void NetworkTablesAdapter::PublishFusedPose(const FusedPoseUpdate& fused) {
 
 std::optional<gpu_apriltags::ImuPrior> NetworkTablesAdapter::LatestImuPrior()
     const {
-  return ImuPriorAt(steady_now_ns(), 250'000'000LL);
+  return ImuPriorAt(NowNs(), 250'000'000LL);
 }
 
 std::optional<gpu_apriltags::ImuPrior> NetworkTablesAdapter::ImuPriorAt(
@@ -615,6 +679,11 @@ void NetworkTablesAdapter::DisconnectSocket(int& sock,
   connected_.store(false, std::memory_order_release);
   has_rtt_sync_.store(false, std::memory_order_release);
   std::lock_guard lock(mutex_);
+  pending_tx_.clear();
+  pending_text_tx_.clear();
+  for (auto& [k, topic] : pub_by_name_) {
+    topic.announced = false;
+  }
   rtt_offsets_.clear();
   sub_topic_id_to_name_.clear();
   has_published_fused_since_connect_ = false;
@@ -649,7 +718,7 @@ void NetworkTablesAdapter::HandleIncomingBinary(
     const std::vector<uint8_t>& payload) {
   std::vector<Nt4BinaryFrame> frames;
   if (!DecodeNt4DataFrames(payload.data(), payload.size(), frames)) return;
-  const int64_t rx_ns = steady_now_ns();
+  const int64_t rx_ns = NowNs();
   const int64_t rx_us = rx_ns / 1000LL;
 
   std::lock_guard lock(mutex_);
@@ -667,16 +736,32 @@ void NetworkTablesAdapter::HandleIncomingBinary(
       const int64_t sample_offset =
           f.timestamp_us - (client_tx_us + rtt_us / 2);
 
-      rtt_offsets_.push_back(sample_offset);
+      rtt_offsets_.push_back(RttSample{sample_offset, rtt_us});
       while (rtt_offsets_.size() > kRttMedianWindow) {
         rtt_offsets_.pop_front();
       }
-      std::vector<int64_t> sorted(rtt_offsets_.begin(), rtt_offsets_.end());
-      std::sort(sorted.begin(), sorted.end());
-      const int64_t median_offset = sorted[sorted.size() / 2];
+      int64_t min_rtt = rtt_offsets_.front().rtt_us;
+      for (const auto& s : rtt_offsets_) {
+        min_rtt = std::min(min_rtt, s.rtt_us);
+      }
+      const int64_t rtt_cutoff = std::max<int64_t>(4000, min_rtt * 3);
+      std::vector<int64_t> filtered;
+      filtered.reserve(rtt_offsets_.size());
+      for (const auto& s : rtt_offsets_) {
+        if (s.rtt_us <= rtt_cutoff) {
+          filtered.push_back(s.offset_us);
+        }
+      }
+      if (filtered.empty()) {
+        for (const auto& s : rtt_offsets_) filtered.push_back(s.offset_us);
+      }
+      std::sort(filtered.begin(), filtered.end());
+      const int64_t median_offset = filtered[filtered.size() / 2];
 
       server_offset_us_.store(median_offset, std::memory_order_relaxed);
-      has_rtt_sync_.store(true, std::memory_order_release);
+      if (rtt_offsets_.size() >= kRttMedianWindow) {
+        has_rtt_sync_.store(true, std::memory_order_release);
+      }
       last_rtt_rx_ns_ = rx_ns;
       continue;
     }
@@ -735,10 +820,16 @@ void NetworkTablesAdapter::IoLoop() {
           std::lock_guard lock(mutex_);
           sleep_ms = std::clamp(config_.reconnect_interval_ms, 50, 5000);
         }
-        const int steps = std::max(1, sleep_ms / 50);
-        for (int i = 0; i < steps && running_.load(std::memory_order_acquire);
-             ++i) {
-          std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        if (wakeup_fds_[0] >= 0) {
+          pollfd wpfd{.fd = wakeup_fds_[0], .events = POLLIN, .revents = 0};
+          const int wpr = ::poll(&wpfd, 1, sleep_ms);
+          if (wpr > 0) DrainWakeupPipe();
+        } else {
+          const int steps = std::max(1, sleep_ms / 50);
+          for (int i = 0; i < steps && running_.load(std::memory_order_acquire);
+               ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+          }
         }
         continue;
       }
@@ -746,7 +837,7 @@ void NetworkTablesAdapter::IoLoop() {
       connected_.store(true, std::memory_order_release);
       has_rtt_sync_.store(false, std::memory_order_release);
       rx_buf = std::move(initial_rx);
-      const int64_t connect_ns = steady_now_ns();
+      const int64_t connect_ns = NowNs();
       {
         std::lock_guard lock(mutex_);
         rtt_offsets_.clear();
@@ -762,9 +853,23 @@ void NetworkTablesAdapter::IoLoop() {
       }
 
       // 2. Subscribe to inbound robot gyro topics + announce existing topics
+      //    (including retained <prefix>/demo boolean).
       nlohmann::json ctrl = nlohmann::json::array();
+      bool demo_val = false;
+      int32_t demo_uid = 0;
       {
         std::lock_guard lock(mutex_);
+        demo_val = config_.demo_mode;
+        const std::string demo_topic = config_.table_prefix + "/demo";
+        auto dit = pub_by_name_.find(demo_topic);
+        if (dit == pub_by_name_.end()) {
+          demo_uid = next_pubuid_++;
+          pub_by_name_[demo_topic] =
+              PublishedTopic{demo_uid, demo_topic, "boolean", true, false};
+        } else {
+          demo_uid = dit->second.pubuid;
+          dit->second.retained = true;
+        }
         ctrl.push_back({
             {"method", "subscribe"},
             {"params",
@@ -792,6 +897,15 @@ void NetworkTablesAdapter::IoLoop() {
       if (!SendText(sock, ctrl.dump())) {
         DisconnectSocket(sock);
         continue;
+      }
+      {
+        Nt4BinaryFrame demo_df{demo_uid, 0,
+                               static_cast<int32_t>(Nt4TypeId::kBoolean),
+                               demo_val};
+        if (!SendBinary(sock, EncodeNt4DataFrame(demo_df))) {
+          DisconnectSocket(sock);
+          continue;
+        }
       }
 
       // 3. Immediate initial RTT sync ping
@@ -840,14 +954,18 @@ void NetworkTablesAdapter::IoLoop() {
       continue;
     }
 
-    // Periodic RTT timestamp sync + 4s dead-peer watchdog
-    const int64_t now_ns = steady_now_ns();
+    // Periodic RTT timestamp sync (rapid 20 ms pings until 5-sample median settles)
+    // + 4s dead-peer watchdog
+    const int64_t now_ns = NowNs();
     int rtt_interval_ms = 1500;
     int64_t last_rtt_rx = 0;
     {
       std::lock_guard lock(mutex_);
       rtt_interval_ms = std::clamp(config_.rtt_sync_interval_ms, 200, 1500);
       last_rtt_rx = last_rtt_rx_ns_;
+    }
+    if (!has_rtt_sync_.load(std::memory_order_acquire)) {
+      rtt_interval_ms = 15;
     }
     if (now_ns - last_rtt_rx > kDeadPeerRttTimeoutNs) {
       DisconnectSocket(sock);
@@ -864,15 +982,23 @@ void NetworkTablesAdapter::IoLoop() {
       last_rtt_ping_ns = now_ns;
     }
 
-    // Poll for incoming WebSocket messages
-    pollfd pfd{.fd = sock, .events = POLLIN, .revents = 0};
-    const int pr = ::poll(&pfd, 1, 15);
+    // Poll for incoming WebSocket messages or self-pipe wakeup
+    pollfd pfds[2] = {
+        {.fd = sock, .events = POLLIN, .revents = 0},
+        {.fd = wakeup_fds_[0], .events = POLLIN, .revents = 0},
+    };
+    const nfds_t nfds = (wakeup_fds_[0] >= 0) ? 2 : 1;
+    const int poll_ms = has_rtt_sync_.load(std::memory_order_acquire) ? 15 : 5;
+    const int pr = ::poll(pfds, nfds, poll_ms);
     if (pr < 0) {
       if (errno == EINTR) continue;
       DisconnectSocket(sock);
       continue;
     }
-    if (pr > 0 && (pfd.revents & (POLLIN | POLLERR | POLLHUP))) {
+    if (nfds == 2 && (pfds[1].revents & POLLIN)) {
+      DrainWakeupPipe();
+    }
+    if (pr > 0 && (pfds[0].revents & (POLLIN | POLLERR | POLLHUP))) {
       uint8_t tmp[4096];
       const ssize_t n = ::recv(sock, tmp, sizeof(tmp), 0);
       if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {

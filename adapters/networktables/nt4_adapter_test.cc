@@ -2,16 +2,21 @@
 #include "adapters/networktables/nt4_wire.hpp"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <gtest/gtest.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <nlohmann/json.hpp>
+#include <random>
 #include <set>
 #include <string>
 #include <thread>
@@ -31,12 +36,69 @@ struct MockServerGuard {
     stop.store(true, std::memory_order_release);
     if (listen_fd >= 0) {
       ::shutdown(listen_fd, SHUT_RDWR);
+    }
+    if (thread.joinable()) thread.join();
+    if (listen_fd >= 0) {
       ::close(listen_fd);
       listen_fd = -1;
     }
-    if (thread.joinable()) thread.join();
   }
 };
+
+void MakeNonBlocking(int fd) {
+  const int fl = ::fcntl(fd, F_GETFL, 0);
+  if (fl >= 0) ::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+}
+
+int AcceptWithStop(int listen_fd, const std::atomic<bool>& stop) {
+  while (!stop.load(std::memory_order_acquire)) {
+    pollfd pfd{.fd = listen_fd, .events = POLLIN, .revents = 0};
+    const int pr = ::poll(&pfd, 1, 20);
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      return -1;
+    }
+    if (pr == 0) continue;
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return -1;
+    const int cfd = ::accept(listen_fd, nullptr, nullptr);
+    if (cfd >= 0) {
+      const int cfl = ::fcntl(cfd, F_GETFL, 0);
+      if (cfl >= 0 && (cfl & O_NONBLOCK)) {
+        ::fcntl(cfd, F_SETFL, cfl & ~O_NONBLOCK);
+      }
+#ifdef SO_NOSIGPIPE
+      int one = 1;
+      ::setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+      timeval tv{.tv_sec = 0, .tv_usec = 20000};
+      ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+      return cfd;
+    }
+    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+    return -1;
+  }
+  return -1;
+}
+
+bool RecvHttpHeaders(int cfd, const std::atomic<bool>& stop, std::string& req) {
+  char tmp[1024];
+  int timeouts = 0;
+  while (!stop.load(std::memory_order_acquire) &&
+         req.find("\r\n\r\n") == std::string::npos && req.size() < 8192) {
+    const ssize_t n = ::recv(cfd, tmp, sizeof(tmp), 0);
+    if (n > 0) {
+      req.append(tmp, static_cast<size_t>(n));
+      continue;
+    }
+    if (n == 0) return false;
+    if (errno == EINTR) continue;
+    if ((errno == EAGAIN || errno == EWOULDBLOCK) && ++timeouts < 100) {
+      continue;
+    }
+    return false;
+  }
+  return req.find("\r\n\r\n") != std::string::npos;
+}
 
 TEST(Nt4WireTest, Rfc6455AcceptKeyTeamIpAndSanitizer) {
   EXPECT_EQ(ComputeWebSocketAcceptKey("dGhlIHNhbXBsZSBub25jZQ=="),
@@ -152,6 +214,7 @@ TEST(Nt4AdapterTest, RealLoopbackSchemasRttGateRotation2dDedupAndUnpublish) {
   ASSERT_EQ(::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &alen), 0);
   const uint16_t port = ntohs(addr.sin_port);
   ASSERT_EQ(::listen(listen_fd, 1), 0);
+  MakeNonBlocking(listen_fd);
 
   std::atomic<bool> stop_server{false};
   std::atomic<bool> allow_rtt_reply{false};
@@ -169,24 +232,26 @@ TEST(Nt4AdapterTest, RealLoopbackSchemasRttGateRotation2dDedupAndUnpublish) {
   std::map<std::string, std::string> received_schemas;
   std::set<std::string> retained_topics;
   Pose3d received_pose3d{};
+  int64_t received_pose3d_ts_us{0};
+  int64_t received_tag_count{-1};
+  std::string received_pose_trust;
+  bool last_front_left_has_target{true};
+  std::atomic<int> front_left_pose3d_count{0};
   Pose3d received_fused_pose3d{};
   Pose2d received_fused_pose2d{};
   std::vector<std::string> received_fused_cams;
   std::mutex srv_mu;
 
+  constexpr int64_t kServerClockOffsetUs = 50'000LL;
+
   std::thread server_thread([&]() {
-    const int cfd = ::accept(listen_fd, nullptr, nullptr);
+    const int cfd = AcceptWithStop(listen_fd, stop_server);
     if (cfd < 0) return;
 
     std::string req;
-    char tmp[1024];
-    while (req.find("\r\n\r\n") == std::string::npos) {
-      ssize_t n = ::recv(cfd, tmp, sizeof(tmp), 0);
-      if (n <= 0) {
-        ::close(cfd);
-        return;
-      }
-      req.append(tmp, static_cast<size_t>(n));
+    if (!RecvHttpHeaders(cfd, stop_server, req)) {
+      ::close(cfd);
+      return;
     }
     {
       std::lock_guard lk(srv_mu);
@@ -233,30 +298,12 @@ TEST(Nt4AdapterTest, RealLoopbackSchemasRttGateRotation2dDedupAndUnpublish) {
 
     std::unordered_map<int32_t, std::string> pubuid_to_name;
     std::vector<uint8_t> rx;
-    std::vector<int64_t> held_rtt_pings;
-    timeval tv{.tv_sec = 0, .tv_usec = 25000};
+    timeval tv{.tv_sec = 0, .tv_usec = 10000};
     ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
-    auto flush_rtt = [&]() {
-      if (!allow_rtt_reply.load()) return;
-      const int64_t now_us = steady_now_ns() / 1000LL;
-      for (int64_t tx_us : held_rtt_pings) {
-        // Symmetric-delay server midpoint timestamp + 5000 us true clock offset.
-        const int64_t srv_ts = (tx_us + now_us) / 2 + 5000LL;
-        Nt4BinaryFrame rtt_reply{-1, srv_ts,
-                                 static_cast<int32_t>(Nt4TypeId::kInt), tx_us};
-        auto rmp = EncodeNt4DataFrame(rtt_reply);
-        auto rws =
-            EncodeWsFrame(WsOpcode::kBinary, rmp.data(), rmp.size(), false);
-        ::send(cfd, rws.data(), rws.size(), 0);
-      }
-      held_rtt_pings.clear();
-    };
-
     while (!stop_server.load()) {
-      flush_rtt();
       if (send_gyro_update.exchange(false)) {
-        const int64_t srv_ts = steady_now_ns() / 1000LL + 5000LL;
+        const int64_t srv_ts = steady_now_ns() / 1000LL + kServerClockOffsetUs;
         Nt4BinaryFrame fresh_gyro{43, srv_ts,
                                   static_cast<int32_t>(Nt4TypeId::kRaw),
                                   EncodeWpilibRotation2dStruct(1.25)};
@@ -268,7 +315,10 @@ TEST(Nt4AdapterTest, RealLoopbackSchemasRttGateRotation2dDedupAndUnpublish) {
       uint8_t buf[4096];
       ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
       if (n == 0) break;
-      if (n < 0) continue;
+      if (n < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+        break;
+      }
       rx.insert(rx.end(), buf, buf + n);
       WsFrame f;
       while (TryDecodeWsFrame(rx, f)) {
@@ -295,9 +345,18 @@ TEST(Nt4AdapterTest, RealLoopbackSchemasRttGateRotation2dDedupAndUnpublish) {
           if (DecodeNt4DataFrames(f.payload.data(), f.payload.size(), dfs)) {
             for (const auto& df : dfs) {
               if (df.topic_id == -1) {
-                held_rtt_pings.push_back(std::get<int64_t>(df.value));
                 got_rtt_ping.store(true);
-                flush_rtt();
+                if (allow_rtt_reply.load()) {
+                  const int64_t tx_us = std::get<int64_t>(df.value);
+                  const int64_t srv_ts =
+                      (steady_now_ns() / 1000LL) + kServerClockOffsetUs;
+                  Nt4BinaryFrame rtt_reply{
+                      -1, srv_ts, static_cast<int32_t>(Nt4TypeId::kInt), tx_us};
+                  auto rmp = EncodeNt4DataFrame(rtt_reply);
+                  auto rws = EncodeWsFrame(WsOpcode::kBinary, rmp.data(),
+                                           rmp.size(), false);
+                  ::send(cfd, rws.data(), rws.size(), 0);
+                }
                 continue;
               }
               auto it = pubuid_to_name.find(static_cast<int32_t>(df.topic_id));
@@ -317,7 +376,24 @@ TEST(Nt4AdapterTest, RealLoopbackSchemasRttGateRotation2dDedupAndUnpublish) {
                 if (p.has_value()) {
                   std::lock_guard lk(srv_mu);
                   received_pose3d = *p;
+                  received_pose3d_ts_us = df.timestamp_us;
+                  front_left_pose3d_count.fetch_add(1);
                   got_pose3d.store(true);
+                }
+              } else if (tname == "/vision/front_left/tag_count") {
+                if (std::holds_alternative<int64_t>(df.value)) {
+                  std::lock_guard lk(srv_mu);
+                  received_tag_count = std::get<int64_t>(df.value);
+                }
+              } else if (tname == "/vision/front_left/pose_trust") {
+                if (std::holds_alternative<std::string>(df.value)) {
+                  std::lock_guard lk(srv_mu);
+                  received_pose_trust = std::get<std::string>(df.value);
+                }
+              } else if (tname == "/vision/front_left/has_target") {
+                if (std::holds_alternative<bool>(df.value)) {
+                  std::lock_guard lk(srv_mu);
+                  last_front_left_has_target = std::get<bool>(df.value);
                 }
               } else if (tname == "/vision/fused/pose3d") {
                 const auto& raw = std::get<std::vector<uint8_t>>(df.value);
@@ -406,6 +482,7 @@ TEST(Nt4AdapterTest, RealLoopbackSchemasRttGateRotation2dDedupAndUnpublish) {
   st.fps = 60.0;
   st.latency_ms = 1.2;
 
+  fr.pose_trust = "multi_tag";
   adapter.PublishFrame(fr, st);
   std::this_thread::sleep_for(std::chrono::milliseconds(80));
   EXPECT_FALSE(got_pose3d.load());  // Gated until RTT sync completes!
@@ -417,8 +494,9 @@ TEST(Nt4AdapterTest, RealLoopbackSchemasRttGateRotation2dDedupAndUnpublish) {
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
   ASSERT_TRUE(adapter.clock_synced());
-  EXPECT_NEAR(static_cast<double>(adapter.server_time_offset_us()), 5000.0,
-              5000.0);
+  EXPECT_NE(adapter.server_time_offset_us(), 0);
+  EXPECT_NEAR(static_cast<double>(adapter.server_time_offset_us()),
+              static_cast<double>(kServerClockOffsetUs), 2000.0);
 
   // 4. Verify inbound struct:Rotation2d populated GyroHistory + ImuPriorAt!
   // Trigger a fresh Rotation2d frame after RTT sync so the sample is within
@@ -434,6 +512,7 @@ TEST(Nt4AdapterTest, RealLoopbackSchemasRttGateRotation2dDedupAndUnpublish) {
 
   // 5. Publish frame + duplicate fused poses -> verify sanitized topic, no JSON,
   //    and fused dedup!
+  fr.pose_trust = "multi_tag";
   adapter.PublishFrame(fr, st);
   EXPECT_TRUE(adapter.publishing_active());
 
@@ -468,10 +547,42 @@ TEST(Nt4AdapterTest, RealLoopbackSchemasRttGateRotation2dDedupAndUnpublish) {
   {
     std::lock_guard lk(srv_mu);
     EXPECT_DOUBLE_EQ(received_pose3d.x_m, 3.25);
+    const int64_t expected_ts_us =
+        (fr.capture_time_ns / 1000LL) + kServerClockOffsetUs;
+    EXPECT_NEAR(static_cast<double>(received_pose3d_ts_us - expected_ts_us),
+                0.0, 2000.0);
+    EXPECT_EQ(received_tag_count, 2);
+    EXPECT_EQ(received_pose_trust, "multi_tag");
+    EXPECT_TRUE(last_front_left_has_target);
     EXPECT_DOUBLE_EQ(received_fused_pose3d.x_m, 3.30);
     EXPECT_DOUBLE_EQ(received_fused_pose2d.yaw_rad, 0.12);
     ASSERT_EQ(received_fused_cams.size(), 2u);
   }
+
+  // 5b. High-ambiguity frame must publish has_target=false and suppress pose3d!
+  const int count_before_amb = front_left_pose3d_count.load();
+  FrameResult fr_amb = fr;
+  fr_amb.capture_time_ns = steady_now_ns();
+  fr_amb.pose.valid = true;
+  fr_amb.pose.tag_count = 1;
+  fr_amb.pose_trust = "high_ambiguity";
+  adapter.PublishFrame(fr_amb, st);
+  for (int i = 0; i < 40; ++i) {
+    {
+      std::lock_guard lk(srv_mu);
+      if (!last_front_left_has_target &&
+          received_pose_trust == "high_ambiguity") {
+        break;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  {
+    std::lock_guard lk(srv_mu);
+    EXPECT_FALSE(last_front_left_has_target);
+    EXPECT_EQ(received_pose_trust, "high_ambiguity");
+  }
+  EXPECT_EQ(front_left_pose3d_count.load(), count_before_amb);
 
   // 6. Unpublish camera sends NT4 unpublish messages!
   adapter.UnpublishCamera("front left");
@@ -501,21 +612,17 @@ TEST(Nt4AdapterTest, ConnectOncePreservesCoalescedWebSocketFrames) {
             0);
   const uint16_t port = ntohs(addr.sin_port);
   ASSERT_EQ(::listen(listen_fd, 1), 0);
+  MakeNonBlocking(listen_fd);
 
   std::atomic<bool> stop_server{false};
   std::thread server_thread([&]() {
-    const int cfd = ::accept(listen_fd, nullptr, nullptr);
+    const int cfd = AcceptWithStop(listen_fd, stop_server);
     if (cfd < 0) return;
 
     std::string req;
-    char tmp[1024];
-    while (req.find("\r\n\r\n") == std::string::npos) {
-      const ssize_t n = ::recv(cfd, tmp, sizeof(tmp), 0);
-      if (n <= 0) {
-        ::close(cfd);
-        return;
-      }
-      req.append(tmp, static_cast<size_t>(n));
+    if (!RecvHttpHeaders(cfd, stop_server, req)) {
+      ::close(cfd);
+      return;
     }
     const auto kpos = req.find("Sec-WebSocket-Key: ");
     if (kpos == std::string::npos) {
@@ -567,6 +674,9 @@ TEST(Nt4AdapterTest, ConnectOncePreservesCoalescedWebSocketFrames) {
     while (!stop_server.load()) {
       const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
       if (n == 0) break;
+      if (n < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+        break;
+      }
     }
     ::close(cfd);
   });
@@ -586,6 +696,307 @@ TEST(Nt4AdapterTest, ConnectOncePreservesCoalescedWebSocketFrames) {
   }
   ASSERT_TRUE(prior.has_value());
   EXPECT_NEAR(prior->yaw_rad, 1.25, 1e-6);
+}
+
+TEST(Nt4WireTest, RejectsOverflowWsFramesAndTruncatedMessagePackArrays) {
+  // 1. WebSocket frame claiming payload length = 2^64 - 14 (0xFFFFFFFFFFFFFFF2)
+  std::vector<uint8_t> overflow_ws = {0x82u, 0x7Fu, 0xFFu, 0xFFu, 0xFFu,
+                                      0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xF2u,
+                                      0x00u, 0x01u, 0x02u, 0x03u};
+  WsFrame ws_out;
+  EXPECT_FALSE(TryDecodeWsFrame(overflow_ws, ws_out));
+  EXPECT_TRUE(overflow_ws.empty());
+
+  // Just above kMaxWsPayloadBytes (16 MiB + 1)
+  const uint64_t over_cap = kMaxWsPayloadBytes + 1;
+  std::vector<uint8_t> over_cap_ws = {0x82u, 0x7Fu};
+  for (int i = 7; i >= 0; --i) {
+    over_cap_ws.push_back(static_cast<uint8_t>((over_cap >> (i * 8)) & 0xFFu));
+  }
+  EXPECT_FALSE(TryDecodeWsFrame(over_cap_ws, ws_out));
+
+  // 2. Truncated MessagePack arrays claiming huge element counts (4-byte length)
+  //    [topic_id=1, ts=0, type_id=20 (string[]), array32(0xFFFFFFFF), "a"]
+  const std::vector<uint8_t> trunc_str_arr = {
+      0x94u, 0x01u, 0x00u, 0x14u,
+      0xDDu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xA1u, 'a'};
+  std::vector<Nt4BinaryFrame> dfs;
+  EXPECT_FALSE(DecodeNt4DataFrames(trunc_str_arr.data(), trunc_str_arr.size(),
+                                   dfs));
+
+  // Truncated double array32(0x7FFFFFFF)
+  const std::vector<uint8_t> trunc_dbl_arr = {
+      0x94u, 0x01u, 0x00u, 0x11u,
+      0xDDu, 0x7Fu, 0xFFu, 0xFFu, 0xFFu, 0xCBu, 0x00u, 0x00u,
+      0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
+  dfs.clear();
+  EXPECT_FALSE(DecodeNt4DataFrames(trunc_dbl_arr.data(), trunc_dbl_arr.size(),
+                                   dfs));
+
+  // Truncated bin32(0xFFFFFFFF)
+  const std::vector<uint8_t> trunc_bin = {
+      0x94u, 0x01u, 0x00u, 0x05u,
+      0xC6u, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0x01u, 0x02u};
+  dfs.clear();
+  EXPECT_FALSE(DecodeNt4DataFrames(trunc_bin.data(), trunc_bin.size(), dfs));
+
+  // 3. Masked WebSocket frame where off == 14 and plen == UINT64_MAX - 10
+  //    (0xFFFFFFFFFFFFFFF5): in unguarded uint64_t arithmetic, off + plen wraps
+  //    to 4 < buf.size() (16 bytes). Must fail closed and clear buffer.
+  static_assert(std::numeric_limits<uint64_t>::max() - 10ULL ==
+                0xFFFFFFFFFFFFFFF5ULL);
+  std::vector<uint8_t> masked_wrap_ws = {
+      0x82u, 0xFFu,                                      // FIN+Binary, masked, len127
+      0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xF5u,  // UINT64_MAX - 10
+      0x11u, 0x22u, 0x33u, 0x44u,                        // 4-byte masking key (off=14)
+      0xAAu, 0xBBu,                                      // buf.size() == 16 > 4
+  };
+  EXPECT_FALSE(TryDecodeWsFrame(masked_wrap_ws, ws_out));
+  EXPECT_TRUE(masked_wrap_ws.empty());
+
+  // 4. MpReader::Has(n) boundary: fixarray(n = 3) precedes only 2 items
+  //    (Has(1) passes, Has(3) fails cleanly).
+  //    [topic_id=1, ts=0, type_id=18 (int[]), fixarray(3)=0x93, 0x01, 0x02]
+  const std::vector<uint8_t> fixarray3_two_items = {
+      0x94u, 0x01u, 0x00u, 0x12u, 0x93u, 0x01u, 0x02u};
+  dfs.clear();
+  EXPECT_FALSE(DecodeNt4DataFrames(fixarray3_two_items.data(),
+                                   fixarray3_two_items.size(), dfs));
+
+  //    fixarray(3) followed by only 2 float64 items (16 bytes > 3, so Has(3)
+  //    passes, element 3 ReadDouble must still fail cleanly).
+  const std::vector<uint8_t> fixarray3_two_doubles = {
+      0x94u, 0x01u, 0x00u, 0x11u, 0x93u,
+      0xCBu, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+      0xCBu, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
+  dfs.clear();
+  EXPECT_FALSE(DecodeNt4DataFrames(fixarray3_two_doubles.data(),
+                                   fixarray3_two_doubles.size(), dfs));
+}
+
+TEST(Nt4WireTest, PropertyAndFuzzTestsWsAndMessagePack) {
+  std::mt19937_64 rng(0x51F2026DCAFE1234ULL);
+
+  // 1. Property test: arbitrary valid WsFrame encode/decode round-trip (masked
+  //    and unmasked, covering len <= 125, len == 126..65535, and split chunks).
+  const std::vector<size_t> lengths = {0, 1, 125, 126, 127, 255, 1024, 70000};
+  for (size_t len : lengths) {
+    for (bool masked : {false, true}) {
+      std::vector<uint8_t> payload(len);
+      for (size_t i = 0; i < len; ++i) {
+        payload[i] = static_cast<uint8_t>(rng() & 0xFFu);
+      }
+      const WsOpcode op = (len % 2 == 0) ? WsOpcode::kBinary : WsOpcode::kText;
+      auto wire = EncodeWsFrame(op, payload.data(), payload.size(), masked);
+
+      // Feed in random chunks to verify incremental framing robustness.
+      std::vector<uint8_t> stream_buf;
+      WsFrame decoded;
+      bool got = false;
+      size_t off = 0;
+      while (off < wire.size()) {
+        const size_t step =
+            std::min(wire.size() - off, static_cast<size_t>(1 + (rng() % 512)));
+        stream_buf.insert(stream_buf.end(), wire.begin() + off,
+                          wire.begin() + off + step);
+        off += step;
+        if (TryDecodeWsFrame(stream_buf, decoded)) {
+          got = true;
+          break;
+        }
+      }
+      ASSERT_TRUE(got);
+      EXPECT_TRUE(stream_buf.empty());
+      EXPECT_EQ(decoded.opcode, op);
+      EXPECT_EQ(decoded.payload, payload);
+    }
+  }
+
+  // 2. Property test: valid Nt4BinaryFrame round-trips across all value types.
+  const std::vector<Nt4BinaryFrame> seed_frames = {
+      {1, 1000LL, static_cast<int32_t>(Nt4TypeId::kBoolean), true},
+      {2, -42LL, static_cast<int32_t>(Nt4TypeId::kDouble), 3.1415926535},
+      {3, 9876543210LL, static_cast<int32_t>(Nt4TypeId::kInt), -123456789LL},
+      {4, 0LL, static_cast<int32_t>(Nt4TypeId::kFloat), 2.5f},
+      {5, 123LL, static_cast<int32_t>(Nt4TypeId::kString), std::string("hello-nt4")},
+      {6, 456LL, static_cast<int32_t>(Nt4TypeId::kRaw),
+       std::vector<uint8_t>{0x01u, 0x02u, 0xFEu, 0xFFu}},
+      {7, 789LL, static_cast<int32_t>(Nt4TypeId::kDoubleArray),
+       std::vector<double>{0.1, 0.2, 0.3}},
+      {8, 1011LL, static_cast<int32_t>(Nt4TypeId::kIntArray),
+       std::vector<int64_t>{10, -20, 300000}},
+      {9, 1213LL, static_cast<int32_t>(Nt4TypeId::kStringArray),
+       std::vector<std::string>{"camA", "camB"}},
+  };
+  std::vector<uint8_t> valid_mp;
+  for (const auto& f : seed_frames) {
+    const auto enc = EncodeNt4DataFrame(f);
+    valid_mp.insert(valid_mp.end(), enc.begin(), enc.end());
+  }
+  {
+    std::vector<Nt4BinaryFrame> out;
+    ASSERT_TRUE(DecodeNt4DataFrames(valid_mp.data(), valid_mp.size(), out));
+    ASSERT_EQ(out.size(), seed_frames.size());
+  }
+
+  // 3. Deterministic randomized fuzzing: 600 mutated/truncated/malformed inputs
+  //    for TryDecodeWsFrame and DecodeNt4DataFrames under ASan/TSan.
+  const auto valid_ws =
+      EncodeWsFrame(WsOpcode::kBinary, valid_mp.data(), valid_mp.size(), true);
+  for (int iter = 0; iter < 600; ++iter) {
+    std::vector<uint8_t> fuzz_ws;
+    std::vector<uint8_t> fuzz_mp;
+    if (iter % 3 == 0) {
+      // Pure random bytes
+      const size_t n = static_cast<size_t>(rng() % 256);
+      fuzz_ws.resize(n);
+      fuzz_mp.resize(n);
+      for (size_t i = 0; i < n; ++i) {
+        fuzz_ws[i] = static_cast<uint8_t>(rng() & 0xFFu);
+        fuzz_mp[i] = static_cast<uint8_t>(rng() & 0xFFu);
+      }
+    } else if (iter % 3 == 1) {
+      // Truncated prefix of valid frame
+      const size_t ws_cut =
+          valid_ws.empty() ? 0 : static_cast<size_t>(rng() % valid_ws.size());
+      const size_t mp_cut =
+          valid_mp.empty() ? 0 : static_cast<size_t>(rng() % valid_mp.size());
+      fuzz_ws.assign(valid_ws.begin(), valid_ws.begin() + ws_cut);
+      fuzz_mp.assign(valid_mp.begin(), valid_mp.begin() + mp_cut);
+    } else {
+      // Bit-flipped valid frame
+      fuzz_ws = valid_ws;
+      fuzz_mp = valid_mp;
+      const int flips = 1 + static_cast<int>(rng() % 5);
+      for (int k = 0; k < flips; ++k) {
+        if (!fuzz_ws.empty()) {
+          fuzz_ws[rng() % fuzz_ws.size()] ^=
+              static_cast<uint8_t>(1u << (rng() % 8));
+        }
+        if (!fuzz_mp.empty()) {
+          fuzz_mp[rng() % fuzz_mp.size()] ^=
+              static_cast<uint8_t>(1u << (rng() % 8));
+        }
+      }
+    }
+
+    WsFrame ws_out;
+    (void)TryDecodeWsFrame(fuzz_ws, ws_out);
+
+    std::vector<Nt4BinaryFrame> mp_out;
+    (void)DecodeNt4DataFrames(fuzz_mp.data(), fuzz_mp.size(), mp_out);
+  }
+}
+
+TEST(Nt4AdapterTest, RttGateRequiresFiveSampleMedian) {
+  int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(listen_fd, 0);
+  int one = 1;
+  ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  ASSERT_EQ(::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)),
+            0);
+  socklen_t alen = sizeof(addr);
+  ASSERT_EQ(::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &alen),
+            0);
+  const uint16_t port = ntohs(addr.sin_port);
+  ASSERT_EQ(::listen(listen_fd, 1), 0);
+  MakeNonBlocking(listen_fd);
+
+  std::atomic<bool> stop_server{false};
+  std::atomic<int> max_replies_allowed{4};
+  std::atomic<int> replies_sent{0};
+
+  std::thread server_thread([&]() {
+    const int cfd = AcceptWithStop(listen_fd, stop_server);
+    if (cfd < 0) return;
+    std::string req;
+    if (!RecvHttpHeaders(cfd, stop_server, req)) {
+      ::close(cfd);
+      return;
+    }
+    const auto kpos = req.find("Sec-WebSocket-Key: ");
+    const auto kend = req.find("\r\n", kpos);
+    const std::string key = req.substr(kpos + 19, kend - (kpos + 19));
+    const std::string resp =
+        "HTTP/1.1 101 Switching Protocols\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Accept: " +
+        ComputeWebSocketAcceptKey(key) +
+        "\r\nSec-WebSocket-Protocol: v4.1.networktables.first.wpi.edu\r\n\r\n";
+    ::send(cfd, resp.data(), resp.size(), 0);
+
+    std::vector<uint8_t> rx;
+    std::vector<int64_t> pending_pings;
+    timeval tv{.tv_sec = 0, .tv_usec = 20000};
+    ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    while (!stop_server.load()) {
+      while (!pending_pings.empty() &&
+             replies_sent.load() < max_replies_allowed.load()) {
+        const int64_t tx_us = pending_pings.front();
+        pending_pings.erase(pending_pings.begin());
+        const int64_t srv_ts = steady_now_ns() / 1000LL + 75'000LL;
+        Nt4BinaryFrame rtt_reply{-1, srv_ts,
+                                 static_cast<int32_t>(Nt4TypeId::kInt), tx_us};
+        auto rmp = EncodeNt4DataFrame(rtt_reply);
+        auto rws =
+            EncodeWsFrame(WsOpcode::kBinary, rmp.data(), rmp.size(), false);
+        ::send(cfd, rws.data(), rws.size(), 0);
+        replies_sent.fetch_add(1);
+      }
+      uint8_t buf[4096];
+      const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+      if (n == 0) break;
+      if (n < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+        break;
+      }
+      rx.insert(rx.end(), buf, buf + n);
+      WsFrame f;
+      while (TryDecodeWsFrame(rx, f)) {
+        if (f.opcode == WsOpcode::kBinary) {
+          std::vector<Nt4BinaryFrame> dfs;
+          if (DecodeNt4DataFrames(f.payload.data(), f.payload.size(), dfs)) {
+            for (const auto& df : dfs) {
+              if (df.topic_id == -1 && std::holds_alternative<int64_t>(df.value)) {
+                pending_pings.push_back(std::get<int64_t>(df.value));
+              }
+            }
+          }
+        }
+      }
+    }
+    ::close(cfd);
+  });
+
+  NetworkTablesConfig cfg;
+  cfg.server_host = "127.0.0.1";
+  cfg.server_port = port;
+  cfg.reconnect_interval_ms = 50;
+  NetworkTablesAdapter adapter(cfg);
+  MockServerGuard guard{stop_server, listen_fd, server_thread, &adapter};
+  adapter.Start();
+
+  // Wait until 4 RTT replies have been delivered; clock_synced() MUST still be false!
+  for (int i = 0; i < 60 && replies_sent.load() < 4; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  ASSERT_EQ(replies_sent.load(), 4);
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  EXPECT_FALSE(adapter.clock_synced());
+
+  // Allow the 5th RTT reply -> clock_synced() settles rapidly!
+  max_replies_allowed.store(5);
+  for (int i = 0; i < 40 && !adapter.clock_synced(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  EXPECT_TRUE(adapter.clock_synced());
+  EXPECT_NEAR(static_cast<double>(adapter.server_time_offset_us()), 75000.0,
+              2000.0);
 }
 
 }  // namespace

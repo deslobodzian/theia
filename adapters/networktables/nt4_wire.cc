@@ -213,7 +213,7 @@ struct MpReader {
   size_t len;
   size_t pos{0};
 
-  bool Has(size_t n) const noexcept { return pos + n <= len; }
+  bool Has(size_t n) const noexcept { return n <= len && pos <= len - n; }
   uint8_t U8() noexcept { return data[pos++]; }
   uint16_t U16() noexcept {
     const uint16_t v =
@@ -412,28 +412,37 @@ struct MpReader {
         }
         return true;
       }
-      if (!Has(1)) return false;
+      if (!Has(n)) return false;
       const uint8_t elem0 = data[pos];
       if ((elem0 & 0xE0u) == 0xA0u || elem0 == 0xD9u || elem0 == 0xDAu ||
           elem0 == 0xDBu) {
-        std::vector<std::string> sarr(n);
+        std::vector<std::string> sarr;
+        sarr.reserve(n);
         for (size_t i = 0; i < n; ++i) {
-          if (!ReadString(sarr[i])) return false;
+          std::string elem;
+          if (!ReadString(elem)) return false;
+          sarr.push_back(std::move(elem));
         }
         out = std::move(sarr);
         return true;
       }
       if (elem0 == 0xCBu || elem0 == 0xCAu) {
-        std::vector<double> arr(n);
+        std::vector<double> arr;
+        arr.reserve(n);
         for (size_t i = 0; i < n; ++i) {
-          if (!ReadDouble(arr[i])) return false;
+          double elem = 0.0;
+          if (!ReadDouble(elem)) return false;
+          arr.push_back(elem);
         }
         out = std::move(arr);
         return true;
       }
-      std::vector<int64_t> iarr(n);
+      std::vector<int64_t> iarr;
+      iarr.reserve(n);
       for (size_t i = 0; i < n; ++i) {
-        if (!ReadInt(iarr[i])) return false;
+        int64_t elem = 0;
+        if (!ReadInt(elem)) return false;
+        iarr.push_back(elem);
       }
       out = std::move(iarr);
       return true;
@@ -592,6 +601,7 @@ std::vector<uint8_t> EncodeNt4DataFrame(const Nt4BinaryFrame& frame) {
 
 bool DecodeNt4DataFrames(const uint8_t* data, size_t len,
                          std::vector<Nt4BinaryFrame>& out) {
+  if (!data && len > 0) return false;
   MpReader r{data, len, 0};
   while (r.pos < r.len) {
     size_t arr_len = 0;
@@ -656,31 +666,36 @@ bool TryDecodeWsFrame(std::vector<uint8_t>& buffer, WsFrame& out) {
   uint64_t plen = b1 & 0x7Fu;
   size_t off = 2;
   if (plen == 126) {
-    if (buffer.size() < off + 2) return false;
+    if (buffer.size() - off < 2) return false;
     plen = (static_cast<uint64_t>(buffer[off]) << 8) | buffer[off + 1];
     off += 2;
   } else if (plen == 127) {
-    if (buffer.size() < off + 8) return false;
+    if (buffer.size() - off < 8) return false;
     plen = 0;
     for (int i = 0; i < 8; ++i) plen = (plen << 8) | buffer[off + i];
     off += 8;
   }
+  if (plen > kMaxWsPayloadBytes) {
+    buffer.clear();
+    return false;
+  }
   uint8_t mask[4] = {0, 0, 0, 0};
   if (masked) {
-    if (buffer.size() < off + 4) return false;
+    if (buffer.size() - off < 4) return false;
     std::memcpy(mask, buffer.data() + off, 4);
     off += 4;
   }
-  if (buffer.size() < off + plen) return false;
+  if (off > buffer.size() || plen > buffer.size() - off) return false;
 
+  const size_t payload_len = static_cast<size_t>(plen);
   out.fin = (b0 & 0x80u) != 0;
   out.opcode = static_cast<WsOpcode>(b0 & 0x0Fu);
-  out.payload.resize(static_cast<size_t>(plen));
-  for (size_t i = 0; i < plen; ++i) {
+  out.payload.resize(payload_len);
+  for (size_t i = 0; i < payload_len; ++i) {
     out.payload[i] = masked ? (buffer[off + i] ^ mask[i & 3u]) : buffer[off + i];
   }
   buffer.erase(buffer.begin(),
-               buffer.begin() + static_cast<std::ptrdiff_t>(off + plen));
+               buffer.begin() + static_cast<std::ptrdiff_t>(off + payload_len));
   return true;
 }
 

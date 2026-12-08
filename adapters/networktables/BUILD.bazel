@@ -1,3 +1,4 @@
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 
@@ -21,6 +22,16 @@ cc_library(
         "//adapters:transport",
         "//core:gyro_history",
         "//core:pipeline",
+        "//core:time",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_binary(
+    name = "nt4_mock_robot",
+    srcs = ["nt4_mock_robot_main.cc"],
+    deps = [
+        ":nt4_wire",
         "//core:time",
         "@nlohmann_json//:json",
     ],

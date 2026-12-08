@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -16,6 +17,8 @@
 #include "core/gyro_history.hpp"
 
 namespace vision::nt4 {
+
+using ClockFn = std::function<int64_t()>;
 
 struct NetworkTablesConfig {
   std::string server_host{"127.0.0.1"};
@@ -31,6 +34,10 @@ struct NetworkTablesConfig {
   bool publish_detections_json{false};
   // Optional explicit struct:Rotation2d gyro topic (empty -> <prefix>/gyro_rotation2d).
   std::string gyro_rotation2d_topic;
+  // Publishes <table_prefix>/demo retained boolean on NT4.
+  bool demo_mode{false};
+  // Optional monotonic clock source (defaults to steady_now_ns).
+  ClockFn clock_fn;
 };
 
 struct FusedPoseUpdate {
@@ -89,6 +96,7 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
   void PublishFrame(const FrameResult& result,
                     const CameraTelemetry& status) override;
   void PublishFusedPose(const FusedPoseUpdate& fused);
+  void PublishDemoMode(bool demo_mode);
   // Sends NT4 unpublish for all topics belonging to a renamed/disabled camera.
   void UnpublishCamera(std::string_view camera_name_or_slug);
 
@@ -122,7 +130,9 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
   bool PublishWpilibSchemas(int sock);
   int64_t HostNsToServerUs(int64_t host_ns) const noexcept;
   int64_t ServerUsToHostNs(int64_t server_us, int64_t fallback_rx_ns) const noexcept;
+  int64_t NowNs() const noexcept;
 
+  const ClockFn clock_fn_;
   mutable std::mutex mutex_;
   NetworkTablesConfig config_;
   std::unordered_map<std::string, PublishedTopic> pub_by_name_;
@@ -133,7 +143,11 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
   std::vector<std::string> pending_text_tx_;
 
   // 5-sample median RTT offset filter & dead-peer watchdog
-  std::deque<int64_t> rtt_offsets_;
+  struct RttSample {
+    int64_t offset_us{0};
+    int64_t rtt_us{0};
+  };
+  std::deque<RttSample> rtt_offsets_;
   int64_t last_rtt_rx_ns_{0};
 
   // Deduplication for PublishFusedPose
@@ -147,6 +161,10 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
   double prev_gyro_yaw_rad_{0.0};
   int64_t prev_gyro_ts_ns_{0};
 
+  void WakeIoLoop() noexcept;
+  void DrainWakeupPipe() noexcept;
+
+  int wakeup_fds_[2]{-1, -1};
   std::atomic<bool> running_{false};
   std::atomic<bool> connected_{false};
   std::atomic<bool> has_rtt_sync_{false};
