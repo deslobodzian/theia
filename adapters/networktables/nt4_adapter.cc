@@ -213,6 +213,14 @@ void NetworkTablesAdapter::Stop() {
   has_rtt_sync_.store(false, std::memory_order_release);
 }
 
+void NetworkTablesAdapter::ResetGyroStateLocked() {
+  gyro_history_.Clear();
+  has_prev_gyro_ = false;
+  prev_gyro_yaw_rad_ = 0.0;
+  prev_gyro_ts_ns_ = 0;
+  prev_gyro_yaw_rate_rad_s_ = 0.0;
+}
+
 void NetworkTablesAdapter::Reconfigure(NetworkTablesConfig config) {
   {
     std::lock_guard lock(mutex_);
@@ -221,6 +229,7 @@ void NetworkTablesAdapter::Reconfigure(NetworkTablesConfig config) {
     pub_by_name_.clear();
     sub_topic_id_to_name_.clear();
     last_json_pub_ns_.clear();
+    last_camera_wire_ts_us_.clear();
     pending_tx_.clear();
     pending_text_tx_.clear();
     rtt_offsets_.clear();
@@ -234,11 +243,13 @@ void NetworkTablesAdapter::Reconfigure(NetworkTablesConfig config) {
     invalid_extrinsics_cameras_.clear();
     stage_faulted_cameras_.clear();
     valid_extrinsics_cameras_.clear();
+    ResetGyroStateLocked();
     // Keep camera_health_sets_known_ sticky across Reconfigure so a reconnect
     // before the caller's next SyncNt4HealthLocked fails closed (unhealthy).
+    connected_.store(false, std::memory_order_release);
+    has_rtt_sync_.store(false, std::memory_order_release);
+    reconnect_requested_.store(true, std::memory_order_release);
   }
-  has_rtt_sync_.store(false, std::memory_order_release);
-  reconnect_requested_.store(true, std::memory_order_release);
   WakeIoLoop();
 }
 
@@ -294,21 +305,28 @@ int32_t NetworkTablesAdapter::EnsureTopicLocked(const std::string& name,
                                                 const std::string& type,
                                                 bool retained) {
   auto it = pub_by_name_.find(name);
-  if (it != pub_by_name_.end()) {
-    return it->second.pubuid;
+  int32_t uid = 0;
+  if (it == pub_by_name_.end()) {
+    uid = next_pubuid_++;
+    it = pub_by_name_
+             .emplace(name, PublishedTopic{uid, name, type, retained, false})
+             .first;
+  } else {
+    uid = it->second.pubuid;
   }
-  const int32_t uid = next_pubuid_++;
-  pub_by_name_[name] = PublishedTopic{uid, name, type, retained, false};
-  if (connected_.load(std::memory_order_acquire)) {
+  if (!it->second.announced && connected_.load(std::memory_order_acquire)) {
     nlohmann::json props = nlohmann::json::object();
-    if (retained) props["retained"] = true;
+    if (it->second.retained) props["retained"] = true;
     nlohmann::json msg = nlohmann::json::array({{
         {"method", "publish"},
         {"params",
-         {{"name", name}, {"pubuid", uid}, {"type", type}, {"properties", props}}},
+         {{"name", it->second.name},
+          {"pubuid", uid},
+          {"type", it->second.type},
+          {"properties", props}}},
     }});
     pending_text_tx_.push_back(msg.dump());
-    pub_by_name_[name].announced = true;
+    it->second.announced = true;
     WakeIoLoop();
   }
   return uid;
@@ -365,6 +383,7 @@ void NetworkTablesAdapter::UnpublishCamera(std::string_view camera_name_or_slug)
     }
   }
   last_json_pub_ns_.erase(slug);
+  last_camera_wire_ts_us_.erase(slug);
   const bool had_ext_err = invalid_extrinsics_cameras_.erase(slug) > 0;
   const bool had_stage_err = stage_faulted_cameras_.erase(slug) > 0;
   const bool had_ext_ok = valid_extrinsics_cameras_.erase(slug) > 0;
@@ -615,8 +634,23 @@ void NetworkTablesAdapter::PublishFrame(const FrameResult& result,
   }
 
   const int64_t now_ns = NowNs();
-  const int64_t ts_us = HostNsToServerUs(
+  const int64_t cap_ts_us = HostNsToServerUs(
       result.capture_time_ns > 0 ? result.capture_time_ns : now_ns);
+  // Enforce per-camera monotonic server wire timestamps (matching
+  // PublishFusedPose) so a downward step in the discrete median
+  // server_offset_us_ never causes real ntcore to drop per-camera frames.
+  const int64_t prev_cam_wire_ts_us = last_camera_wire_ts_us_[slug];
+  int64_t wire_ts_us = 0;
+  if (cap_ts_us > 0) {
+    wire_ts_us = (prev_cam_wire_ts_us > 0)
+                     ? std::max(cap_ts_us, prev_cam_wire_ts_us)
+                     : cap_ts_us;
+  } else if (prev_cam_wire_ts_us > 0) {
+    wire_ts_us = prev_cam_wire_ts_us;
+  } else {
+    wire_ts_us = std::max<int64_t>(1, HostNsToServerUs(now_ns));
+  }
+  last_camera_wire_ts_us_[slug] = wire_ts_us;
 
   std::vector<int64_t> valid_ids;
   for (const auto& t : result.tags) {
@@ -634,7 +668,7 @@ void NetworkTablesAdapter::PublishFrame(const FrameResult& result,
   const int64_t cam_hb = ++camera_heartbeats_[slug];
 
   VisionObservationWire obs;
-  obs.capture_time_us = ts_us;
+  obs.capture_time_us = cap_ts_us;
   obs.valid = pose_usable;
   obs.source = EffectiveObservationSource(config_);
   if (pose_usable) {
@@ -659,49 +693,52 @@ void NetworkTablesAdapter::PublishFrame(const FrameResult& result,
   std::vector<Nt4BinaryFrame> batch;
   batch.reserve(kCameraBatchReserveFrames);
   batch.push_back(Nt4BinaryFrame{
-      uid_observation, ts_us, static_cast<int32_t>(Nt4TypeId::kRaw),
+      uid_observation, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kRaw),
       EncodeWpilibVisionObservationStruct(obs)});
   batch.push_back(Nt4BinaryFrame{
-      uid_cam_heartbeat, ts_us, static_cast<int32_t>(Nt4TypeId::kInt), cam_hb});
+      uid_cam_heartbeat, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kInt),
+      cam_hb});
   batch.push_back(Nt4BinaryFrame{
-      uid_has_target, ts_us, static_cast<int32_t>(Nt4TypeId::kBoolean),
+      uid_has_target, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kBoolean),
       pose_usable});
   batch.push_back(Nt4BinaryFrame{
-      uid_healthy, ts_us, static_cast<int32_t>(Nt4TypeId::kBoolean),
+      uid_healthy, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kBoolean),
       cam_healthy});
   batch.push_back(Nt4BinaryFrame{
-      uid_fps, ts_us, static_cast<int32_t>(Nt4TypeId::kDouble), status.fps});
+      uid_fps, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kDouble),
+      status.fps});
   batch.push_back(Nt4BinaryFrame{
-      uid_lat, ts_us, static_cast<int32_t>(Nt4TypeId::kDouble),
+      uid_lat, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kDouble),
       status.latency_ms});
   batch.push_back(Nt4BinaryFrame{
-      uid_tags, ts_us, static_cast<int32_t>(Nt4TypeId::kIntArray),
+      uid_tags, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kIntArray),
       std::move(valid_ids)});
   batch.push_back(Nt4BinaryFrame{
-      uid_tag_count, ts_us, static_cast<int32_t>(Nt4TypeId::kInt),
+      uid_tag_count, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kInt),
       static_cast<int64_t>(result.pose.tag_count)});
   batch.push_back(Nt4BinaryFrame{
-      uid_pose_trust, ts_us, static_cast<int32_t>(Nt4TypeId::kString),
+      uid_pose_trust, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kString),
       nt_pose_trust});
   batch.push_back(Nt4BinaryFrame{
-      uid_ts, ts_us, static_cast<int32_t>(Nt4TypeId::kInt), ts_us});
+      uid_ts, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kInt),
+      cap_ts_us > 0 ? cap_ts_us : wire_ts_us});
 
   if (pose_usable) {
     batch.push_back(Nt4BinaryFrame{
-        uid_pose3d, ts_us, static_cast<int32_t>(Nt4TypeId::kRaw),
+        uid_pose3d, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kRaw),
         EncodeWpilibPose3dStruct(result.pose.pose_3d)});
     batch.push_back(Nt4BinaryFrame{
-        uid_pose2d, ts_us, static_cast<int32_t>(Nt4TypeId::kRaw),
+        uid_pose2d, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kRaw),
         EncodeWpilibPose2dStruct(result.pose.pose_2d)});
     batch.push_back(Nt4BinaryFrame{
-        uid_stddevs, ts_us, static_cast<int32_t>(Nt4TypeId::kDoubleArray),
+        uid_stddevs, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kDoubleArray),
         std::vector<double>{result.pose.x_std_m, result.pose.y_std_m,
                             result.pose.yaw_std_rad}});
     batch.push_back(Nt4BinaryFrame{
-        uid_rms, ts_us, static_cast<int32_t>(Nt4TypeId::kDouble),
+        uid_rms, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kDouble),
         result.pose.reproj_rms_px});
     batch.push_back(Nt4BinaryFrame{
-        uid_amb, ts_us, static_cast<int32_t>(Nt4TypeId::kDouble),
+        uid_amb, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kDouble),
         result.pose.ambiguity_ratio});
   }
 
@@ -712,7 +749,7 @@ void NetworkTablesAdapter::PublishFrame(const FrameResult& result,
       const int32_t uid_json =
           EnsureTopicLocked(base + "/detections_json", "string");
       batch.push_back(Nt4BinaryFrame{
-          uid_json, ts_us, static_cast<int32_t>(Nt4TypeId::kString),
+          uid_json, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kString),
           result.ToJson().dump()});
       last_json_pub_ns_[slug] = now_ns;
     }
@@ -1159,6 +1196,7 @@ void NetworkTablesAdapter::DisconnectSocket(int& sock,
   }
   rtt_offsets_.clear();
   sub_topic_id_to_name_.clear();
+  last_camera_wire_ts_us_.clear();
   has_published_fused_since_connect_ = false;
   last_fused_ts_ns_ = 0;
   last_fused_wire_ts_us_ = 0;
@@ -1166,6 +1204,7 @@ void NetworkTablesAdapter::DisconnectSocket(int& sock,
   last_source_wire_ts_us_ = 0;
   last_source_pub_ns_ = 0;
   has_published_source_since_sync_ = false;
+  ResetGyroStateLocked();
 }
 
 void NetworkTablesAdapter::HandleIncomingText(const std::string& text) {
@@ -1200,16 +1239,20 @@ void NetworkTablesAdapter::HandleIncomingBinary(
   const int64_t rx_us = rx_ns / kNsPerUs;
 
   std::lock_guard lock(mutex_);
+  if (reconnect_requested_.load(std::memory_order_acquire)) return;
   const std::string gyro_double_topic = config_.table_prefix + "/gyro_yaw_rad";
   const std::string gyro_rot2d_topic = ResolveGyroRot2dTopic(config_);
 
   for (const auto& f : frames) {
     if (f.topic_id == kNt4RttSyncTopicId) {
-      // RTT sync response: timestamp_us = server_time_us, value = client_tx_us
-      int64_t client_tx_us = 0;
-      if (std::holds_alternative<int64_t>(f.value)) {
-        client_tx_us = std::get<int64_t>(f.value);
+      // RTT sync response: timestamp_us = server_time_us, value = client_tx_us.
+      // Reject malformed non-integer pongs instead of defaulting client_tx_us
+      // to 0 and polluting rtt_offsets_.
+      if (f.type_id != static_cast<int32_t>(Nt4TypeId::kInt) ||
+          !std::holds_alternative<int64_t>(f.value)) {
+        continue;
       }
+      const int64_t client_tx_us = std::get<int64_t>(f.value);
       const int64_t rtt_us = std::max<int64_t>(0, rx_us - client_tx_us);
       const int64_t sample_offset =
           f.timestamp_us - (client_tx_us + rtt_us / 2);
@@ -1265,18 +1308,33 @@ void NetworkTablesAdapter::HandleIncomingBinary(
     if (!yaw_opt.has_value() || !std::isfinite(*yaw_opt)) continue;
 
     const int64_t sample_ns = ServerUsToHostNs(f.timestamp_us, rx_ns);
+    if (has_prev_gyro_ && sample_ns < prev_gyro_ts_ns_) {
+      // Ignore out-of-order gyro samples so we never roll back prev_gyro_ts_ns_
+      // or clobber an earlier sample's yaw rate.
+      continue;
+    }
     double yaw_rate = 0.0;
-    if (has_prev_gyro_ && sample_ns > prev_gyro_ts_ns_) {
-      const double dt_s =
-          static_cast<double>(sample_ns - prev_gyro_ts_ns_) * kSecondsPerNs;
-      if (dt_s >= kMinGyroRateDtS && dt_s <= kMaxGyroRateDtS) {
-        yaw_rate = std::clamp(
-            WrapAngleRad(*yaw_opt - prev_gyro_yaw_rad_) / dt_s,
-            -kMaxGyroYawRateRadS, kMaxGyroYawRateRadS);
+    if (has_prev_gyro_) {
+      if (sample_ns == prev_gyro_ts_ns_) {
+        // Dual gyro topics (/gyro_yaw_rad and /gyro_rotation2d) often emit the
+        // same timestamp; preserve the already-computed yaw rate instead of
+        // overwriting samples_.back() with 0.0.
+        yaw_rate = prev_gyro_yaw_rate_rad_s_;
+      } else {
+        const double dt_s =
+            static_cast<double>(sample_ns - prev_gyro_ts_ns_) * kSecondsPerNs;
+        if (dt_s < kMinGyroRateDtS) {
+          yaw_rate = prev_gyro_yaw_rate_rad_s_;
+        } else if (dt_s <= kMaxGyroRateDtS) {
+          yaw_rate = std::clamp(
+              WrapAngleRad(*yaw_opt - prev_gyro_yaw_rad_) / dt_s,
+              -kMaxGyroYawRateRadS, kMaxGyroYawRateRadS);
+        }
       }
     }
     prev_gyro_yaw_rad_ = *yaw_opt;
     prev_gyro_ts_ns_ = sample_ns;
+    prev_gyro_yaw_rate_rad_s_ = yaw_rate;
     has_prev_gyro_ = true;
     gyro_history_.AddSample(sample_ns, *yaw_opt, yaw_rate);
   }
@@ -1318,7 +1376,9 @@ void NetworkTablesAdapter::IoLoop() {
         continue;
       }
 
-      connected_.store(true, std::memory_order_release);
+      // Keep connected_ false until step-2 initial topic announcements finish
+      // locking pub_by_name_ so concurrent EnsureTopicLocked() calls cannot
+      // emit a duplicate "publish" JSON frame for the same pubuid.
       has_rtt_sync_.store(false, std::memory_order_release);
       rx_buf = std::move(initial_rx);
       const int64_t connect_ns = NowNs();
@@ -1326,6 +1386,7 @@ void NetworkTablesAdapter::IoLoop() {
         std::lock_guard lock(mutex_);
         rtt_offsets_.clear();
         last_rtt_rx_ns_ = connect_ns;
+        last_camera_wire_ts_us_.clear();
         has_published_fused_since_connect_ = false;
         last_fused_ts_ns_ = 0;
         last_fused_wire_ts_us_ = 0;
@@ -1363,74 +1424,85 @@ void NetworkTablesAdapter::IoLoop() {
       int32_t layout_name_uid = 0;
       int32_t layout_ver_uid = 0;
       int32_t layout_hash_uid = 0;
+      bool aborted_for_reconnect = false;
       {
         std::lock_guard lock(mutex_);
-        const ObservationSource obs_src = EffectiveObservationSource(config_);
-        demo_val = (obs_src == ObservationSource::kDemo);
-        replay_val = (obs_src == ObservationSource::kReplay);
-        source_val = ObservationSourceName(obs_src);
-        ComputeEffectiveHealthLocked(healthy_val, layout_err_val);
-        layout_name_val = config_.layout_name;
-        layout_ver_val = config_.layout_version;
-        layout_hash_val = LayoutHashShort(config_.layout_sha256);
-        last_overall_healthy_ = healthy_val;
-        last_overall_error_ = layout_err_val;
-        last_layout_name_ = layout_name_val;
-        last_layout_version_ = layout_ver_val;
-        last_layout_hash_ = layout_hash_val;
-        auto ensure_topic_uid = [&](const std::string& tname,
-                                    const std::string& ttype,
-                                    bool retained) -> int32_t {
-          auto it = pub_by_name_.find(tname);
-          if (it == pub_by_name_.end()) {
-            const int32_t uid = next_pubuid_++;
-            pub_by_name_[tname] =
-                PublishedTopic{uid, tname, ttype, retained, false};
-            return uid;
-          }
-          it->second.retained = retained;
-          return it->second.pubuid;
-        };
-        demo_uid =
-            ensure_topic_uid(config_.table_prefix + "/demo", "boolean", false);
-        replay_uid = ensure_topic_uid(config_.table_prefix + "/replay",
-                                      "boolean", false);
-        source_uid =
-            ensure_topic_uid(config_.table_prefix + "/source", "string", false);
-        healthy_uid = ensure_topic_uid(config_.table_prefix + "/healthy",
-                                       "boolean", true);
-        layout_err_uid = ensure_topic_uid(
-            config_.table_prefix + "/layout_error", "string", true);
-        layout_name_uid = ensure_topic_uid(
-            config_.table_prefix + "/field_layout_name", "string", true);
-        layout_ver_uid = ensure_topic_uid(
-            config_.table_prefix + "/field_layout_version", "string", true);
-        layout_hash_uid = ensure_topic_uid(
-            config_.table_prefix + "/field_layout_hash", "string", true);
-        ctrl.push_back({
-            {"method", "subscribe"},
-            {"params",
-             {{"topics",
-               {config_.table_prefix + "/gyro_yaw_rad",
-                ResolveGyroRot2dTopic(config_)}},
-              {"subuid", kGyroSubUid},
-              {"options",
-               {{"periodic", kGyroSubscribePeriodicS}, {"all", true}}}}},
-        });
-        for (auto& [k, topic] : pub_by_name_) {
-          if (topic.retained && topic.type == "structschema") continue;
-          nlohmann::json props = nlohmann::json::object();
-          if (topic.retained) props["retained"] = true;
+        if (reconnect_requested_.load(std::memory_order_acquire) ||
+            !running_.load(std::memory_order_acquire)) {
+          aborted_for_reconnect = true;
+        } else {
+          const ObservationSource obs_src = EffectiveObservationSource(config_);
+          demo_val = (obs_src == ObservationSource::kDemo);
+          replay_val = (obs_src == ObservationSource::kReplay);
+          source_val = ObservationSourceName(obs_src);
+          ComputeEffectiveHealthLocked(healthy_val, layout_err_val);
+          layout_name_val = config_.layout_name;
+          layout_ver_val = config_.layout_version;
+          layout_hash_val = LayoutHashShort(config_.layout_sha256);
+          last_overall_healthy_ = healthy_val;
+          last_overall_error_ = layout_err_val;
+          last_layout_name_ = layout_name_val;
+          last_layout_version_ = layout_ver_val;
+          last_layout_hash_ = layout_hash_val;
+          auto ensure_topic_uid = [&](const std::string& tname,
+                                      const std::string& ttype,
+                                      bool retained) -> int32_t {
+            auto it = pub_by_name_.find(tname);
+            if (it == pub_by_name_.end()) {
+              const int32_t uid = next_pubuid_++;
+              pub_by_name_[tname] =
+                  PublishedTopic{uid, tname, ttype, retained, false};
+              return uid;
+            }
+            it->second.retained = retained;
+            return it->second.pubuid;
+          };
+          demo_uid =
+              ensure_topic_uid(config_.table_prefix + "/demo", "boolean", false);
+          replay_uid = ensure_topic_uid(config_.table_prefix + "/replay",
+                                        "boolean", false);
+          source_uid =
+              ensure_topic_uid(config_.table_prefix + "/source", "string", false);
+          healthy_uid = ensure_topic_uid(config_.table_prefix + "/healthy",
+                                         "boolean", true);
+          layout_err_uid = ensure_topic_uid(
+              config_.table_prefix + "/layout_error", "string", true);
+          layout_name_uid = ensure_topic_uid(
+              config_.table_prefix + "/field_layout_name", "string", true);
+          layout_ver_uid = ensure_topic_uid(
+              config_.table_prefix + "/field_layout_version", "string", true);
+          layout_hash_uid = ensure_topic_uid(
+              config_.table_prefix + "/field_layout_hash", "string", true);
           ctrl.push_back({
-              {"method", "publish"},
+              {"method", "subscribe"},
               {"params",
-               {{"name", topic.name},
-                {"pubuid", topic.pubuid},
-                {"type", topic.type},
-                {"properties", props}}},
+               {{"topics",
+                 {config_.table_prefix + "/gyro_yaw_rad",
+                  ResolveGyroRot2dTopic(config_)}},
+                {"subuid", kGyroSubUid},
+                {"options",
+                 {{"periodic", kGyroSubscribePeriodicS}, {"all", true}}}}},
           });
-          topic.announced = true;
+          for (auto& [k, topic] : pub_by_name_) {
+            if (topic.announced) continue;
+            nlohmann::json props = nlohmann::json::object();
+            if (topic.retained) props["retained"] = true;
+            ctrl.push_back({
+                {"method", "publish"},
+                {"params",
+                 {{"name", topic.name},
+                  {"pubuid", topic.pubuid},
+                  {"type", topic.type},
+                  {"properties", props}}},
+            });
+            topic.announced = true;
+          }
+          connected_.store(true, std::memory_order_release);
         }
+      }
+      if (aborted_for_reconnect) {
+        DisconnectSocket(sock);
+        continue;
       }
       if (!SendText(sock, ctrl.dump())) {
         DisconnectSocket(sock);
@@ -1508,6 +1580,10 @@ void NetworkTablesAdapter::IoLoop() {
         AppendSourceStatusFramesLocked(src_batch, src_ts_us);
         QueueBinaryBatchLocked(src_batch);
       }
+    }
+
+    if (reconnect_requested_.load(std::memory_order_acquire)) {
+      continue;
     }
 
     // Drain outgoing control + binary frames (fail-fast disconnect on TX error)

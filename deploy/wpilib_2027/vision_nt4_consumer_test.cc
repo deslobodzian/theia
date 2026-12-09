@@ -533,4 +533,104 @@ TEST(VisionNt4ConsumerTest, RejectsMalformedLayoutMismatchAndDegenerateObservati
   EXPECT_DOUBLE_EQ(estimator.measurements[0].pose.X(), 1.5);
 }
 
+TEST(VisionNt4ConsumerTest, SingleTagAmbiguityAndInvalidAmbiguityGating) {
+  auto inst = wpi::nt::NetworkTableInstance::GetDefault();
+  auto st = inst.state();
+
+  VisionNt4Consumer consumer(inst);
+  wpi::math::SwerveDrivePoseEstimator<4> estimator;
+
+  st->bools["/vision/healthy"] = true;
+  st->bools["/vision/fused/disagreement_alert"] = false;
+  st->bools["/vision/demo"] = false;
+  st->bools["/vision/replay"] = false;
+  st->strings["/vision/source"] = "live";
+
+  auto make_obs = [](int64_t ts_us, double x_m, int32_t tag_count,
+                     double ambiguity) {
+    VisionObservation o;
+    o.capture_time_us = ts_us;
+    o.pose_x_m = x_m;
+    o.pose_y_m = 2.0;
+    o.pose_qw = 1.0;
+    o.std_x_m = 0.03;
+    o.std_y_m = 0.04;
+    o.std_yaw_rad = 0.02;
+    o.ambiguity = ambiguity;
+    o.tag_count = tag_count;
+    o.valid = true;
+    o.source = vision::wpilib2027::ObservationSource::kLive;
+    return o;
+  };
+  auto push = [&](const VisionObservation& o) {
+    st->raw_queues["/vision/fused/observation"].push_back(
+        wpi::nt::TimestampedObject<std::vector<uint8_t>>{
+            o.capture_time_us, PackWireViaServerCodec(o)});
+  };
+
+  int64_t t_us = 50'000'000LL;
+  int64_t hb = 1;
+  auto step = [&]() -> size_t {
+    st->ints["/vision/heartbeat"] = hb++;
+    t_us += 20'000LL;
+    return consumer.Periodic(
+        estimator, wpi::math::Rotation2d{0.0},
+        wpi::units::nanosecond_t{static_cast<double>(t_us * 1'000LL)});
+  };
+
+  // Single-tag high ambiguity (> 0.25 default) -> rejected.
+  push(make_obs(t_us + 10'000LL, 2.0, /*tag_count=*/1, 0.26));
+  EXPECT_EQ(step(), 0u);
+
+  // Non-finite and negative ambiguity -> always rejected (single & multi-tag).
+  for (int32_t tags : {1, 2}) {
+    push(make_obs(t_us + 10'000LL, 2.1, tags,
+                  std::numeric_limits<double>::quiet_NaN()));
+    EXPECT_EQ(step(), 0u);
+    push(make_obs(t_us + 10'000LL, 2.2, tags,
+                  std::numeric_limits<double>::infinity()));
+    EXPECT_EQ(step(), 0u);
+    push(make_obs(t_us + 10'000LL, 2.3, tags,
+                  -std::numeric_limits<double>::infinity()));
+    EXPECT_EQ(step(), 0u);
+    push(make_obs(t_us + 10'000LL, 2.4, tags, -0.01));
+    EXPECT_EQ(step(), 0u);
+  }
+  EXPECT_TRUE(estimator.measurements.empty());
+
+  // Single-tag low ambiguity (<= 0.25) -> accepted.
+  push(make_obs(t_us + 10'000LL, 2.5, /*tag_count=*/1, 0.12));
+  EXPECT_EQ(step(), 1u);
+  push(make_obs(t_us + 10'000LL, 2.6, /*tag_count=*/1, 0.25));
+  EXPECT_EQ(step(), 1u);
+
+  // Multi-tag with ambiguity > 0.25 (still finite & >= 0) -> accepted.
+  push(make_obs(t_us + 10'000LL, 2.7, /*tag_count=*/2, 0.35));
+  EXPECT_EQ(step(), 1u);
+
+  ASSERT_EQ(estimator.measurements.size(), 3u);
+  EXPECT_DOUBLE_EQ(estimator.measurements[0].pose.X(), 2.5);
+  EXPECT_DOUBLE_EQ(estimator.measurements[1].pose.X(), 2.6);
+  EXPECT_DOUBLE_EQ(estimator.measurements[2].pose.X(), 2.7);
+
+  // Custom max_single_tag_ambiguity config overrides the 0.25 default cleanly.
+  VisionNt4ConsumerConfig strict_cfg;
+  strict_cfg.max_single_tag_ambiguity = 0.15;
+  VisionNt4Consumer strict_consumer(inst, strict_cfg);
+  wpi::math::SwerveDrivePoseEstimator<4> strict_estimator;
+  auto strict_step = [&]() -> size_t {
+    st->ints["/vision/heartbeat"] = hb++;
+    t_us += 20'000LL;
+    return strict_consumer.Periodic(
+        strict_estimator, wpi::math::Rotation2d{0.0},
+        wpi::units::nanosecond_t{static_cast<double>(t_us * 1'000LL)});
+  };
+  push(make_obs(t_us + 10'000LL, 3.0, /*tag_count=*/1, 0.18));
+  EXPECT_EQ(strict_step(), 0u);
+  push(make_obs(t_us + 10'000LL, 3.1, /*tag_count=*/1, 0.14));
+  EXPECT_EQ(strict_step(), 1u);
+  ASSERT_EQ(strict_estimator.measurements.size(), 1u);
+  EXPECT_DOUBLE_EQ(strict_estimator.measurements[0].pose.X(), 3.1);
+}
+
 }  // namespace

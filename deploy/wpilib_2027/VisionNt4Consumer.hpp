@@ -40,6 +40,7 @@
 #include <wpi/nt/NetworkTableValue.hpp>
 #include <wpi/nt/StringTopic.hpp>
 #include <wpi/nt/StructTopic.hpp>
+#include <wpi/nt/ntcore_cpp.hpp>
 #include <wpi/units/length.hpp>
 #include <wpi/units/time.hpp>
 #include <wpi/util/struct/Struct.hpp>
@@ -61,6 +62,8 @@ inline constexpr int64_t kDefaultMaxObservationAgeUs = 500LL * kUsPerMs;
 inline constexpr int64_t kDefaultMaxFutureSkewUs = 50LL * kUsPerMs;
 inline constexpr double kDefaultMinXyStdM = 0.01;
 inline constexpr double kDefaultMinYawStdRad = 0.005;
+// Matches vision::kDefaultMaxSingleTagAmbiguity (0.25 IPPE ambiguity ratio).
+inline constexpr double kDefaultMaxSingleTagAmbiguity = 0.25;
 inline constexpr unsigned int kDefaultPollStorage = 8u;
 inline constexpr double kMinQuaternionNormSq = 1e-12;
 
@@ -254,6 +257,9 @@ struct VisionNt4ConsumerConfig {
   // variances from pinning the Kalman filter to a single bad measurement.
   double min_xy_std_m{kDefaultMinXyStdM};
   double min_yaw_std_rad{kDefaultMinYawStdRad};
+  // Maximum accepted IPPE pose ambiguity ratio for single-tag observations.
+  // Non-finite or negative ambiguity values are always rejected.
+  double max_single_tag_ambiguity{kDefaultMaxSingleTagAmbiguity};
 };
 
 }  // namespace vision::wpilib2027
@@ -453,9 +459,13 @@ class VisionNt4Consumer {
           !std::isfinite(obs.pose_qx) || !std::isfinite(obs.pose_qy) ||
           !std::isfinite(obs.pose_qz) || !std::isfinite(obs.std_x_m) ||
           !std::isfinite(obs.std_y_m) || !std::isfinite(obs.std_yaw_rad) ||
-          obs.std_x_m < config_.min_xy_std_m ||
-          obs.std_y_m < config_.min_xy_std_m ||
-          obs.std_yaw_rad < config_.min_yaw_std_rad) {
+          !std::isfinite(obs.ambiguity) || obs.ambiguity < 0.0 ||
+          (obs.tag_count == 1 &&
+           !(obs.ambiguity <= config_.max_single_tag_ambiguity)) ||
+          obs.std_x_m <= 0.0 || obs.std_y_m <= 0.0 || obs.std_yaw_rad <= 0.0 ||
+          !(obs.std_x_m >= config_.min_xy_std_m) ||
+          !(obs.std_y_m >= config_.min_xy_std_m) ||
+          !(obs.std_yaw_rad >= config_.min_yaw_std_rad)) {
         continue;
       }
 

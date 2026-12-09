@@ -170,6 +170,7 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
   void ComputeEffectiveHealthLocked(bool& healthy_out,
                                     std::string& error_out) const;
   void PublishHealthLocked(bool force_publish);
+  void ResetGyroStateLocked();
   bool PublishWpilibSchemas(int sock);
   int64_t HostNsToServerUs(int64_t host_ns) const noexcept;
   int64_t ServerUsToHostNs(int64_t server_us, int64_t fallback_rx_ns) const noexcept;
@@ -194,11 +195,13 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
   int64_t last_rtt_rx_ns_{0};
 
   // Deduplication and monotonic wire-timestamp tracking for PublishFusedPose
+  // and PublishFrame.
   int64_t last_fused_ts_ns_{0};
   int64_t last_fused_wire_ts_us_{0};
   int64_t last_hb_wire_ts_us_{0};
   int64_t last_source_wire_ts_us_{0};
   int64_t last_source_pub_ns_{0};
+  std::unordered_map<std::string, int64_t> last_camera_wire_ts_us_;
   bool has_published_source_since_sync_{false};
   bool last_fused_valid_{false};
   bool has_published_fused_since_connect_{false};
@@ -223,6 +226,7 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
   bool has_prev_gyro_{false};
   double prev_gyro_yaw_rad_{0.0};
   int64_t prev_gyro_ts_ns_{0};
+  double prev_gyro_yaw_rate_rad_s_{0.0};
 
   void WakeIoLoop() noexcept;
   void DrainWakeupPipe() noexcept;
