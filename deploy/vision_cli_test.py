@@ -14,34 +14,36 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import vision_cli as cli  # noqa: E402
 
 
+MIN_PYTHON_VERSION = (3, 14)
+
 STDLIB_MODULES = {
-    "argparse", "getpass", "ipaddress", "json", "os", "platform", "re",
-    "secrets", "shlex", "shutil", "socket", "struct", "subprocess", "sys",
-    "tempfile", "time", "typing",
+    "argparse", "collections", "getpass", "ipaddress", "json", "os",
+    "platform", "re", "secrets", "shlex", "shutil", "socket", "struct",
+    "subprocess", "sys", "tempfile", "time", "tomllib", "typing",
 }
+LOCAL_SIBLING_MODULES = {"local_dev"}
 
 
 class CliStdlibAstGateTest(unittest.TestCase):
-    def test_python39_stdlib_only(self):
+    def test_python314_stdlib_only(self):
+        self.assertGreaterEqual(
+            sys.version_info,
+            MIN_PYTHON_VERSION,
+            f"vision_cli requires Python >= {MIN_PYTHON_VERSION}, got {sys.version}",
+        )
+        self.assertTrue(
+            STDLIB_MODULES.issubset(sys.stdlib_module_names),
+            f"non-stdlib entries in allowlist: {STDLIB_MODULES - sys.stdlib_module_names}",
+        )
         src_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vision_cli.py")
         with open(src_path, encoding="utf-8") as f:
             tree = ast.parse(f.read(), filename=src_path)
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    self.assertIn(alias.name.split(".", 1)[0], STDLIB_MODULES)
+                    self.assertIn(alias.name.split(".", 1)[0], STDLIB_MODULES | LOCAL_SIBLING_MODULES)
             elif isinstance(node, ast.ImportFrom) and node.module:
-                self.assertIn(node.module.split(".", 1)[0], STDLIB_MODULES)
-            self.assertNotEqual(type(node).__name__, "Match")
-            self.assertNotEqual(type(node).__name__, "TryStar")
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                anns = [a.annotation for a in (node.args.posonlyargs + node.args.args + node.args.kwonlyargs) if a.annotation]
-                if node.returns:
-                    anns.append(node.returns)
-                for ann in anns:
-                    for sub in ast.walk(ann):
-                        if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.BitOr):
-                            self.fail("Python 3.10+ X | Y union type annotation forbidden")
+                self.assertIn(node.module.split(".", 1)[0], STDLIB_MODULES | LOCAL_SIBLING_MODULES)
 
 
 class TomlAndConfigTest(unittest.TestCase):
@@ -71,6 +73,70 @@ class TomlAndConfigTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cli.resolve_config(td)
 
+    def test_parse_deploy_toml_rejects_malformed_or_unsupported_constructs(self):
+        bad_docs = [
+            "team = 5687\n",  # key outside section
+            "[robot]\nteam = 5687\n[robot]\nteam = 1234\n",  # duplicate section
+            "[robot]\nteam = 5687\nteam = 1234\n",  # duplicate key
+            "[vision_host]\nport = [5805]\n",  # array value unsupported
+            "[vision_host]\nport = 5805.0\n",  # float value unsupported
+            "[vision_host.nested]\nport = 5805\n",  # nested table unsupported
+            "not valid toml = = =\n",  # syntax error
+        ]
+        for doc in bad_docs:
+            with self.assertRaises(ValueError, msg=f"expected ValueError for {doc!r}"):
+                cli.parse_deploy_toml(doc)
+
+    def test_vision_wrapper_discovers_python314_and_fails_closed_on_bad_override(self):
+        repo_root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+        wrapper = os.path.join(repo_root, "vision")
+        self.assertTrue(os.path.isfile(wrapper), f"missing ./vision wrapper at {wrapper}")
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_old_dir = os.path.join(td, "old_bin")
+            good_dir = os.path.join(td, "good_bin")
+            os.makedirs(fake_old_dir)
+            os.makedirs(good_dir)
+
+            # Fake python3 shim that always fails the >= 3.14 version probe (like pyenv 3.10 or macOS 3.9).
+            fake_old = os.path.join(fake_old_dir, "python3")
+            with open(fake_old, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\nexit 1\n")
+            os.chmod(fake_old, 0o755)
+
+            good_py = os.path.join(good_dir, "python3.14")
+            os.symlink(sys.executable, good_py)
+
+            # 1. PATH with stale python3 first still discovers python3.14 later on PATH.
+            env = {
+                "PATH": f"{fake_old_dir}:{good_dir}:/usr/bin:/bin",
+                "HOME": os.environ.get("HOME", td),
+            }
+            p_ok = subprocess.run(
+                [wrapper, "--help"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
+            self.assertIn("FRC Vision", p_ok.stdout)
+
+            # 2. Explicit VISION_PYTHON pointing at an older/failing interpreter fails closed.
+            env_bad = dict(env, VISION_PYTHON=fake_old)
+            p_bad = subprocess.run(
+                [wrapper, "--help"],
+                env=env_bad,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(p_bad.returncode, 0)
+            self.assertIn("VISION_PYTHON", p_bad.stderr)
+            self.assertIn("3.14", p_bad.stderr)
+
     def test_root_ssh_user_refused(self):
         with tempfile.TemporaryDirectory() as td:
             with open(os.path.join(td, "deploy.toml"), "w", encoding="utf-8") as f:
@@ -85,8 +151,70 @@ class TomlAndConfigTest(unittest.TestCase):
         try:
             opts = sess.ssh_opts()
             self.assertIn("HostKeyAlias=10.0.0.253", opts)
+            self.assertIn(f"ControlPersist={cli.SSH_CONTROL_PERSIST_S}", opts)
+            self.assertIn(f"ConnectTimeout={cli.SSH_CONNECT_TIMEOUT_S}", opts)
+            self.assertIn(f"ServerAliveInterval={cli.SSH_SERVER_ALIVE_INTERVAL_S}", opts)
+            self.assertIn(f"ServerAliveCountMax={cli.SSH_SERVER_ALIVE_COUNT_MAX}", opts)
         finally:
             sess.close()
+
+    def test_shared_constants_in_sync_across_deploy_modules(self):
+        import local_dev as ld
+        import vision_agent as agent
+
+        for name in (
+            "DEFAULT_HTTP_PORT",
+            "DEFAULT_NT4_PORT",
+            "MIN_TCP_PORT",
+            "MAX_TCP_PORT",
+            "MIN_FRC_TEAM_NUMBER",
+        ):
+            self.assertEqual(getattr(cli, name), getattr(ld, name), name)
+            self.assertEqual(getattr(cli, name), getattr(agent, name), name)
+
+        for name in (
+            "MAX_FRC_TEAM_NUMBER",
+            "FRC_TEAM_OCTET_DIVISOR",
+            "DEFAULT_DISK_CACHE_MAX_GB",
+            "MIN_DISK_CACHE_MAX_GB",
+            "MAX_DISK_CACHE_MAX_GB",
+            "DEFAULT_VERIFY_SERVICE_TIMEOUT_S",
+            "DEFAULT_NETWORK_ROLLBACK_TIMEOUT_S",
+            "DEFAULT_NETWORK_APPLY_DELAY_S",
+            "DEFAULT_LOG_TAIL_LINES",
+            "DEFAULT_CLEAN_KEEP_BUNDLES",
+            "GIT_SHORT_REV_LEN",
+            "BINARY_HEADER_READ_BYTES",
+            "BINARY_HEADER_MIN_BYTES",
+            "BINARY_MAGIC_BYTES",
+            "MACHO_MAGIC_64_LE",
+            "MACHO_MAGIC_FAT_BE",
+            "MACHO_UINT32_BYTES",
+            "MACHO_CPUTYPE_OFFSET_BYTES",
+            "MACHO_FAT_HEADER_BYTES",
+            "MACHO_FAT_ARCH_STRUCT_BYTES",
+            "MACHO_FAT_MAX_SLICES",
+            "MACHO_CPU_TYPE_X86_64",
+            "MACHO_CPU_TYPE_ARM64",
+            "ELF_MAGIC",
+            "ELF_E_MACHINE_OFFSET_BYTES",
+            "ELF_E_MACHINE_BYTES",
+            "ELF_MACHINE_X86_64",
+            "ELF_MACHINE_AARCH64",
+            "MODE_DIR_PRIVATE",
+            "MODE_FILE_PRIVATE",
+            "EXIT_CODE_USAGE_ERROR",
+        ):
+            self.assertEqual(getattr(cli, name), getattr(agent, name), name)
+
+        self.assertEqual(ld.DEFAULT_HTTP_PORT, 5805)
+        self.assertEqual(ld.DEFAULT_NT4_PORT, 5810)
+        self.assertEqual(ld.DEFAULT_VITE_PORT, 5173)
+        self.assertEqual(ld.MIN_TCP_PORT, 1)
+        self.assertEqual(ld.MAX_TCP_PORT, 65535)
+        self.assertEqual(ld.DEFAULT_MOCK_NT_CLOCK_OFFSET_US, 75_000)
+        self.assertEqual(ld.MAX_CLI_FRC_TEAM_NUMBER, 99999)
+        self.assertEqual(cli.MAX_FRC_TEAM_NUMBER, 25599)
 
 
 class CliFlowTest(unittest.TestCase):

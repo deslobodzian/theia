@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+"""Unit tests for deploy/local_dev.py and `./vision dev` / `./vision run`."""
+
+import ast
+import io
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import local_dev as ld  # noqa: E402
+import vision_cli as cli  # noqa: E402
+
+
+MIN_PYTHON_VERSION = (3, 14)
+
+STDLIB_MODULES = {
+    "argparse", "collections", "os", "shlex", "shutil", "signal", "socket",
+    "subprocess", "sys", "threading", "time", "urllib",
+}
+
+
+class LocalDevStdlibAstGateTest(unittest.TestCase):
+    def test_python314_stdlib_only(self):
+        self.assertGreaterEqual(
+            sys.version_info,
+            MIN_PYTHON_VERSION,
+            f"local_dev requires Python >= {MIN_PYTHON_VERSION}, got {sys.version}",
+        )
+        self.assertTrue(
+            STDLIB_MODULES.issubset(sys.stdlib_module_names),
+            f"non-stdlib entries in allowlist: {STDLIB_MODULES - sys.stdlib_module_names}",
+        )
+        src_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "local_dev.py")
+        with open(src_path, encoding="utf-8") as f:
+            tree = ast.parse(f.read(), filename=src_path)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertIn(alias.name.split(".", 1)[0], STDLIB_MODULES)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                self.assertIn(node.module.split(".", 1)[0], STDLIB_MODULES)
+
+
+class ArgumentSplittingAndValidationTest(unittest.TestCase):
+    def _parse(self, argv):
+        cli_argv, extra = ld.split_passthrough_argv(argv)
+        args = cli.build_parser().parse_args(cli_argv)
+        return args, extra
+
+    def test_split_passthrough(self):
+        self.assertEqual(ld.split_passthrough_argv(["dev", "--live"]), (["dev", "--live"], []))
+        self.assertEqual(
+            ld.split_passthrough_argv(["dev", "--live", "--", "--width", "1280", "--fps", "120"]),
+            (["dev", "--live"], ["--width", "1280", "--fps", "120"]),
+        )
+        self.assertEqual(
+            ld.split_passthrough_argv(["run", "--", "--a", "--", "--b"]),
+            (["run"], ["--a", "--", "--b"]),
+        )
+
+    def test_non_local_verb_rejects_passthrough(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            rc = cli.main(["status", "outliers", "--dry-run", "--", "--extra"])
+        self.assertEqual(rc, 2)
+        self.assertIn("only supported for `dev` and `run`", err.getvalue())
+
+    def test_validation_rejects_conflicting_flags(self):
+        bad_cases = [
+            (["dev", "--mock-nt", "--nt-team", "5687"], True),
+            (["dev", "--no-nt", "--nt-host", "10.56.87.2"], True),
+            (["dev", "--nt-team", "5687", "--nt-host", "10.56.87.2"], True),
+            (["dev", "--port", "5173", "--ui-port", "5173"], True),
+            (["dev", "--port", "5810", "--mock-nt", "--nt-port", "5810"], True),
+            (["dev", "--ui-port", "5810", "--mock-nt", "--nt-port", "5810"], True),
+            (["dev", "--live", "--demo-cameras", "2"], True),
+            (["dev", "--demo-cameras", "5"], True),
+            (["dev", "--replay-loop"], True),
+            (["dev", "--replay-fps", "30"], True),
+            (["dev", "--replay-publish-nt"], True),
+            (["run", "--skip-web", "--rebuild-web"], False),
+            (["run", "--replay", "/tmp", "--replay-publish-nt", "--no-nt", "--dry-run"], False),
+            (["run", "--port", "0"], False),
+            (["run", "--nt-team", "100000"], False),
+        ]
+        for argv, is_dev in bad_cases:
+            args, _ = self._parse(argv)
+            with self.assertRaises(ValueError, msg=f"expected ValueError for {argv}"):
+                ld.validate_local_args(args, is_dev=is_dev)
+
+    def test_command_builders(self):
+        with tempfile.TemporaryDirectory() as td:
+            layout_path = os.path.join(td, ld.DEFAULT_LAYOUT_REL)
+            os.makedirs(os.path.dirname(layout_path), exist_ok=True)
+            with open(layout_path, "w", encoding="utf-8") as f:
+                f.write("{}")
+
+            # dev default: fastbuild, --demo, --no-nt
+            args, extra = self._parse(["dev", "--demo-cameras", "2", "--", "--fps", "60"])
+            ld.validate_local_args(args, is_dev=True)
+            self.assertEqual(
+                ld.build_bazel_command("bazel", opt=ld._use_opt(args, True), mock_nt=args.mock_nt),
+                ["bazel", "build", ld.VISION_SERVER_TARGET],
+            )
+            srv_cmd = ld.build_vision_server_command("/bin/vision_server", td, args, extra)
+            self.assertIn("--demo", srv_cmd)
+            self.assertIn("--demo-cameras", srv_cmd)
+            self.assertIn("--no-nt", srv_cmd)
+            self.assertEqual(srv_cmd[-2:], ["--fps", "60"])
+
+            # run default: -c opt, --live auto-layout, --mock-nt
+            args2, extra2 = self._parse(["run", "--live", "--mock-nt", "--nt-port", "5819"])
+            ld.validate_local_args(args2, is_dev=False)
+            self.assertEqual(
+                ld.build_bazel_command("bazel", opt=ld._use_opt(args2, False), mock_nt=args2.mock_nt),
+                ["bazel", "build", "-c", "opt", ld.VISION_SERVER_TARGET, ld.NT4_MOCK_TARGET],
+            )
+            srv_cmd2 = ld.build_vision_server_command("/bin/vision_server", td, args2, extra2)
+            self.assertIn("--live", srv_cmd2)
+            self.assertIn(layout_path, srv_cmd2)
+            self.assertIn("--nt-host", srv_cmd2)
+            self.assertIn("127.0.0.1", srv_cmd2)
+            self.assertIn("5819", srv_cmd2)
+            self.assertNotIn("--no-nt", srv_cmd2)
+
+            mock_cmd = ld.build_mock_nt_command("/bin/nt4_mock_robot", args2)
+            self.assertEqual(
+                mock_cmd,
+                [
+                    "/bin/nt4_mock_robot",
+                    "--port", "5819",
+                    "--clock-offset-us", "75000",
+                    "--gyro-yaw-deg", "0",
+                ],
+            )
+
+
+class WebStalenessAndPreflightTest(unittest.TestCase):
+    def test_is_web_dist_stale(self):
+        with tempfile.TemporaryDirectory() as td:
+            web_dir = os.path.join(td, "web")
+            src_dir = os.path.join(web_dir, "src")
+            dist_dir = os.path.join(web_dir, "dist")
+            os.makedirs(src_dir)
+            src_file = os.path.join(src_dir, "App.tsx")
+            with open(src_file, "w", encoding="utf-8") as f:
+                f.write("export {};\n")
+
+            # Missing dist -> stale
+            self.assertTrue(ld.is_web_dist_stale(td))
+
+            # Build dist newer than src -> fresh
+            os.makedirs(dist_dir)
+            dist_file = os.path.join(dist_dir, "index.html")
+            with open(dist_file, "w", encoding="utf-8") as f:
+                f.write("<html></html>\n")
+            os.utime(src_file, (1000, 1000))
+            os.utime(dist_file, (2000, 2000))
+            self.assertFalse(ld.is_web_dist_stale(td))
+
+            # Touch src newer than dist -> stale
+            os.utime(src_file, (3000, 3000))
+            self.assertTrue(ld.is_web_dist_stale(td))
+
+    def test_check_submodule_status_modes(self):
+        with tempfile.TemporaryDirectory() as td:
+            os.makedirs(os.path.join(td, ".git"))
+
+            def fake_run(stdout_text):
+                return mock.Mock(returncode=0, stdout=stdout_text)
+
+            with mock.patch.object(ld.shutil, "which", return_value="/usr/bin/git"):
+                with mock.patch.object(ld.subprocess, "run", return_value=fake_run("-81d036c third_party/gpu-apriltags\n")):
+                    with self.assertRaises(RuntimeError):
+                        ld.check_submodule_status(td)
+
+                err = io.StringIO()
+                with mock.patch.object(ld.subprocess, "run", return_value=fake_run("+81d036c third_party/gpu-apriltags\n")), \
+                     redirect_stderr(err):
+                    ld.check_submodule_status(td)
+                self.assertIn("differs from HEAD pin", err.getvalue())
+
+                err2 = io.StringIO()
+                with mock.patch.object(ld.subprocess, "run", return_value=fake_run(" 3618122 third_party/gpu-apriltags\n")), \
+                     redirect_stderr(err2):
+                    ld.check_submodule_status(td)
+                self.assertEqual(err2.getvalue(), "")
+
+
+class DryRunAndOrchestrationTest(unittest.TestCase):
+    def test_dry_run_verbs(self):
+        with tempfile.TemporaryDirectory() as td:
+            for argv in (
+                ["--repo", td, "dev", "--dry-run"],
+                ["--repo", td, "dev", "--mock-nt", "--live", "--dry-run", "--", "--width", "1280"],
+                ["--repo", td, "run", "--dry-run"],
+                ["--repo", td, "run", "--fastbuild", "--skip-web", "--dry-run"],
+            ):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    rc = cli.main(argv)
+                self.assertEqual(rc, 0, f"failed for {argv}")
+                self.assertIn("dry-run", out.getvalue())
+
+    def test_dev_orchestration_order(self):
+        with tempfile.TemporaryDirectory() as td:
+            bin_dir = os.path.join(td, "bazel-bin")
+            srv_bin = os.path.join(bin_dir, ld.VISION_SERVER_BIN_REL)
+            mock_bin = os.path.join(bin_dir, ld.NT4_MOCK_BIN_REL)
+            os.makedirs(os.path.dirname(srv_bin), exist_ok=True)
+            os.makedirs(os.path.dirname(mock_bin), exist_ok=True)
+            os.makedirs(os.path.join(td, "web", "node_modules"), exist_ok=True)
+            with open(srv_bin, "w", encoding="utf-8") as f:
+                f.write("")
+            with open(mock_bin, "w", encoding="utf-8") as f:
+                f.write("")
+
+            events = []
+
+            def fake_run(cmd, **_kw):
+                events.append(("run", cmd))
+                return mock.Mock(returncode=0, stdout=bin_dir + "\n")
+
+            class FakeSupervisor:
+                def __init__(self, stop_event=None):
+                    self.stop_event = stop_event
+
+                def spawn(self, name, _tag_fn, argv, cwd, env=None):
+                    events.append(("spawn", name, list(argv), cwd, (env or {}).get("VITE_VISION_SERVER")))
+                    return mock.Mock()
+
+                def wait_until_exit(self):
+                    events.append(("wait",))
+                    return 0
+
+                def shutdown_all(self, grace_s=3.0):
+                    del grace_s
+                    events.append(("shutdown",))
+
+            with mock.patch.object(ld, "find_bazel", return_value="/usr/bin/bazel"), \
+                 mock.patch.object(ld, "find_pnpm", return_value="/usr/bin/pnpm"), \
+                 mock.patch.object(ld, "check_submodule_status"), \
+                 mock.patch.object(ld, "check_ports_available"), \
+                 mock.patch.object(ld.subprocess, "run", side_effect=fake_run), \
+                 mock.patch.object(ld, "ProcessSupervisor", FakeSupervisor), \
+                 mock.patch.object(ld, "wait_for_tcp", return_value=True), \
+                 mock.patch.object(ld, "wait_for_http_ok", return_value=True), \
+                 redirect_stdout(io.StringIO()):
+                rc = cli.main(["--repo", td, "dev", "--mock-nt", "--port", "5815", "--ui-port", "5179"])
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                events[0],
+                ("run", ["/usr/bin/bazel", "build", ld.VISION_SERVER_TARGET, ld.NT4_MOCK_TARGET]),
+            )
+            spawn_names = [e[1] for e in events if e[0] == "spawn"]
+            self.assertEqual(spawn_names, ["nt4", "server", "vite"])
+            vite_event = [e for e in events if e[0] == "spawn" and e[1] == "vite"][0]
+            self.assertEqual(vite_event[4], "http://127.0.0.1:5815")
+            self.assertEqual(events[-1], ("shutdown",))
+
+
+class ProcessSupervisorLiveTest(unittest.TestCase):
+    def test_clean_shutdown_on_stop_event(self):
+        stop = threading.Event()
+        sup = ld.ProcessSupervisor(stop_event=stop)
+        out = io.StringIO()
+        try:
+            with redirect_stdout(out):
+                p1 = sup.spawn("a", lambda s: s, [sys.executable, "-c", "import time; print('hi-a', flush=True); time.sleep(30)"], cwd=".")
+                p2 = sup.spawn("b", lambda s: s, [sys.executable, "-c", "import time; print('hi-b', flush=True); time.sleep(30)"], cwd=".")
+                threading.Timer(0.25, stop.set).start()
+                rc = sup.wait_until_exit()
+        finally:
+            sup.shutdown_all(grace_s=2.0)
+
+        self.assertEqual(rc, 0)
+        self.assertIsNotNone(p1.poll())
+        self.assertIsNotNone(p2.poll())
+        self.assertIn("[a] hi-a", out.getvalue())
+        self.assertIn("[b] hi-b", out.getvalue())
+
+    def test_unexpected_child_crash_stops_siblings(self):
+        sup = ld.ProcessSupervisor()
+        out = io.StringIO()
+        err = io.StringIO()
+        try:
+            with redirect_stdout(out), redirect_stderr(err):
+                p_long = sup.spawn("long", lambda s: s, [sys.executable, "-c", "import time; time.sleep(30)"], cwd=".")
+                sup.spawn("crash", lambda s: s, [sys.executable, "-c", "import sys, time; time.sleep(0.15); sys.exit(7)"], cwd=".")
+                rc = sup.wait_until_exit()
+        finally:
+            sup.shutdown_all(grace_s=2.0)
+
+        self.assertEqual(rc, 7)
+        self.assertIsNotNone(p_long.poll())
+        self.assertIn("exited unexpectedly (code 7)", err.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

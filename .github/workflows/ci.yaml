@@ -24,6 +24,14 @@ jobs:
           submodules: recursive
           token: ${{ secrets.SUBMODULE_READ_TOKEN }}
 
+      - uses: actions/setup-python@v5
+        id: setup-python
+        with:
+          python-version: "3.14"
+
+      - name: Export VISION_PYTHON for Bazel deploy sh_tests
+        run: echo "VISION_PYTHON=${{ steps.setup-python.outputs.python-path }}" >> "$GITHUB_ENV"
+
       - uses: bazel-contrib/setup-bazel@0.19.0
         with:
           bazelisk-cache: true
@@ -67,6 +75,14 @@ jobs:
         with:
           submodules: recursive
           token: ${{ secrets.SUBMODULE_READ_TOKEN }}
+
+      - uses: actions/setup-python@v5
+        id: setup-python
+        with:
+          python-version: "3.14"
+
+      - name: Export VISION_PYTHON for Bazel deploy sh_tests
+        run: echo "VISION_PYTHON=${{ steps.setup-python.outputs.python-path }}" >> "$GITHUB_ENV"
 
       - uses: bazel-contrib/setup-bazel@0.19.0
         with:

@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Universal standalone provisioning, deployment, and operations CLI for FRC Vision.
 
-Runs on Linux, WSL2, or macOS (Python 3.9+ stdlib only) and manages a standalone
+Runs on Linux, WSL2, or macOS (Python 3.14+ stdlib only) and manages a standalone
 vision coprocessor (Apple Silicon Mac mini or Linux) publishing AprilTag poses to
-WPILib SystemCore / RoboRIO over NetworkTables 4.1.
+WPILib SystemCore / RoboRIO over NetworkTables 4.1. Streams the Python 3.9+
+stdlib-only remote host agent (deploy/vision_agent.py) over stdin to stock
+/usr/bin/python3 on the coprocessor.
 
 Reads static host facts from ./deploy.toml in the vision repository root
 (separate from runtime /opt/frc-vision/config/vision_config.json calibrations).
 
 Verbs:
+  dev        Run vision_server + Vite hot-reload UI (+ optional --mock-nt) locally
+  run        Run production-like -c opt vision_server + built web/dist locally
   provision  Harden coprocessor, SSH key, signing cert, build tools, and --network
   deploy     Build (auto push vs remote-build), gate, install, restart, verify
   status     Inspect service, bundle manifest, GPU, cameras, NT4, and Match Lock
@@ -36,7 +40,14 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+import tomllib
+from collections.abc import Callable
+from typing import Any, Self
+
+_DEPLOY_DIR = os.path.dirname(os.path.realpath(__file__))
+if _DEPLOY_DIR not in sys.path:
+    sys.path.insert(0, _DEPLOY_DIR)
+import local_dev  # noqa: E402
 
 
 HOST_RE = re.compile(r"^(?:[a-z_][a-z0-9_-]{0,31}@)?[A-Za-z0-9][A-Za-z0-9._-]{0,252}\Z")
@@ -47,7 +58,7 @@ SAFE_PATH_RE = re.compile(r"^[A-Za-z0-9._/+:-]+\Z")
 LAYOUT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.json\Z")
 SIGN_ID_RE = re.compile(r"^[A-Za-z0-9 .,:_()/@+-]{1,128}\Z")
 
-KNOWN_SECTIONS: Dict[str, set] = {
+KNOWN_SECTIONS: dict[str, set[str]] = {
     "robot": {"team"},
     "vision_host": {
         "address",
@@ -66,6 +77,74 @@ KNOWN_SECTIONS: Dict[str, set] = {
         "disk_cache_max_gb",
     },
 }
+
+# Ports, TCP bounds, and FRC team limits (shared with local_dev where overlapping).
+DEFAULT_HTTP_PORT = local_dev.DEFAULT_HTTP_PORT
+DEFAULT_NT4_PORT = local_dev.DEFAULT_NT4_PORT
+MIN_TCP_PORT = local_dev.MIN_TCP_PORT
+MAX_TCP_PORT = local_dev.MAX_TCP_PORT
+MIN_FRC_TEAM_NUMBER = local_dev.MIN_FRC_TEAM_NUMBER
+MAX_FRC_TEAM_NUMBER = 25599  # 10.TE.AM.2 IPv4 octet limit (TE <= 255, AM <= 99).
+FRC_TEAM_OCTET_DIVISOR = 100  # Splits team number into 10.(team // 100).(team % 100).2.
+
+# Remote Bazel disk cache cap bounds.
+DEFAULT_DISK_CACHE_MAX_GB = 20
+MIN_DISK_CACHE_MAX_GB = 2
+MAX_DISK_CACHE_MAX_GB = 500
+
+# SSH ControlMaster options and remote RPC/command timeouts.
+SSH_CONTROL_PERSIST_S = 60
+SSH_CONNECT_TIMEOUT_S = 10
+SSH_SERVER_ALIVE_INTERVAL_S = 15
+SSH_SERVER_ALIVE_COUNT_MAX = 3
+SSH_CONST_CMD_TIMEOUT_S = 30.0
+SSH_CONFIG_RESOLVE_TIMEOUT_S = 5.0
+SUDO_NONINTERACTIVE_CHECK_TIMEOUT_S = 10.0
+AGENT_DEFAULT_TIMEOUT_S = 180.0
+AGENT_APPLY_TIMEOUT_S = 300.0
+AGENT_SERVICE_OP_TIMEOUT_S = 60.0
+DEFAULT_VERIFY_SERVICE_TIMEOUT_S = 15.0
+AGENT_VERIFY_RPC_TIMEOUT_S = 30.0
+
+# Transactional static network change defaults, timings, and token entropy.
+DEFAULT_NETWORK_ROLLBACK_TIMEOUT_S = 45
+DEFAULT_NETWORK_APPLY_DELAY_S = 2
+NETWORK_CONFIRM_DEADLINE_S = 35.0  # Must confirm before the 45s auto-rollback timer fires.
+NETWORK_CONFIRM_RPC_TIMEOUT_S = 15.0
+NETWORK_CONFIRM_POLL_INTERVAL_S = 1.0
+NETWORK_TX_ID_BYTES = 12  # 96-bit hex transaction identifier.
+STAGE_DIR_TOKEN_BYTES = 6
+
+# Mach-O (<mach-o/loader.h>, <mach-o/fat.h>, <mach/machine.h>) & ELF (<elf.h>) binary inspection.
+BINARY_HEADER_READ_BYTES = 28  # Covers Mach-O header and ELF e_machine field (bytes 18..20).
+BINARY_HEADER_MIN_BYTES = 20   # Minimum header length to inspect ELF e_machine / Mach-O cputype.
+BINARY_MAGIC_BYTES = 4
+MACHO_MAGIC_64_LE = b"\xcf\xfa\xed\xfe"  # MH_MAGIC_64 (little-endian 64-bit Mach-O).
+MACHO_MAGIC_FAT_BE = b"\xca\xfe\xba\xbe"  # FAT_MAGIC (big-endian universal binary).
+MACHO_UINT32_BYTES = 4
+MACHO_CPUTYPE_OFFSET_BYTES = 4  # Offset of mach_header_64.cputype and fat_header.nfat_arch.
+MACHO_FAT_HEADER_BYTES = 8      # sizeof(struct fat_header): magic + nfat_arch.
+MACHO_FAT_ARCH_STRUCT_BYTES = 20  # sizeof(struct fat_arch).
+MACHO_FAT_MAX_SLICES = 16       # Cap inspected universal slices to bound header read.
+# Apple <mach/machine.h>: CPU_ARCH_ABI64 = 0x01000000; CPU_TYPE_X86 = 7, CPU_TYPE_ARM = 12.
+MACHO_CPU_TYPE_X86_64 = 0x01000007
+MACHO_CPU_TYPE_ARM64 = 0x0100000C
+ELF_MAGIC = b"\x7fELF"
+ELF_E_MACHINE_OFFSET_BYTES = 18  # Offset of Elf64_Ehdr.e_machine.
+ELF_E_MACHINE_BYTES = 2
+ELF_MACHINE_X86_64 = 62    # EM_X86_64.
+ELF_MACHINE_AARCH64 = 183  # EM_AARCH64.
+
+# CLI defaults, formatting limits, POSIX permissions, and exit codes.
+DEFAULT_LOG_TAIL_LINES = 80
+DEFAULT_CLEAN_KEEP_BUNDLES = 3
+GIT_SHORT_REV_LEN = 12
+GIT_DIRTY_PREVIEW_MAX_LINES = 5
+BYTES_PER_MIB = 1024.0 * 1024.0
+MODE_DIR_PRIVATE = 0o700
+MODE_FILE_PRIVATE = 0o600
+EXIT_CODE_USAGE_ERROR = 2
+EXIT_CODE_SIGINT = 130  # POSIX 128 + SIGINT(2).
 
 
 # --- Output helpers ----------------------------------------------------------
@@ -109,8 +188,15 @@ def fail(msg: str) -> None:
 # --- Validation --------------------------------------------------------------
 
 def validate_team(team: int) -> int:
-    if not isinstance(team, int) or isinstance(team, bool) or not (1 <= team <= 25599):
-        raise ValueError(f"invalid FRC team number {team!r}: must be 1..25599")
+    if (
+        not isinstance(team, int)
+        or isinstance(team, bool)
+        or not (MIN_FRC_TEAM_NUMBER <= team <= MAX_FRC_TEAM_NUMBER)
+    ):
+        raise ValueError(
+            f"invalid FRC team number {team!r}: must be "
+            f"{MIN_FRC_TEAM_NUMBER}..{MAX_FRC_TEAM_NUMBER}"
+        )
     return team
 
 
@@ -165,8 +251,14 @@ def validate_host(raw: str) -> str:
 
 
 def validate_port(val: Any, label: str) -> int:
-    if isinstance(val, bool) or not isinstance(val, int) or not (1 <= val <= 65535):
-        raise ValueError(f"invalid {label} {val!r}: expected 1..65535")
+    if (
+        isinstance(val, bool)
+        or not isinstance(val, int)
+        or not (MIN_TCP_PORT <= val <= MAX_TCP_PORT)
+    ):
+        raise ValueError(
+            f"invalid {label} {val!r}: expected {MIN_TCP_PORT}..{MAX_TCP_PORT}"
+        )
     return val
 
 
@@ -188,8 +280,8 @@ def validate_sign_identity(val: str) -> str:
 
 # --- Local subnet check before Stage 4 --network -----------------------------
 
-def _local_ipv4_networks() -> List[ipaddress.IPv4Network]:
-    nets: List[ipaddress.IPv4Network] = []
+def _local_ipv4_networks() -> list[ipaddress.IPv4Network]:
+    nets: list[ipaddress.IPv4Network] = []
     if shutil.which("ip"):
         p = subprocess.run(["ip", "-4", "-o", "addr", "show"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         for line in p.stdout.splitlines():
@@ -237,65 +329,30 @@ def _check_local_subnet_reachable(target_ip: str, target_mask: str) -> None:
     )
 
 
-# --- Strict deterministic TOML parser (identical across Python 3.9+) ---------
+# --- Strict TOML parser (Python 3.14 stdlib tomllib) -------------------------
 
-def _strip_toml_comment(line: str) -> str:
-    in_str = False
-    esc = False
-    for idx, ch in enumerate(line):
-        if esc:
-            esc = False
-            continue
-        if ch == "\\" and in_str:
-            esc = True
-            continue
-        if ch == '"':
-            in_str = not in_str
-        elif ch == "#" and not in_str:
-            return line[:idx]
-    return line
-
-
-def parse_deploy_toml(text: str) -> Dict[str, Any]:
-    root: Dict[str, Any] = {}
-    cur: Optional[Dict[str, Any]] = None
-    seen_sections: set = set()
-    for lineno, raw in enumerate(text.splitlines(), 1):
-        line = _strip_toml_comment(raw).strip()
-        if not line:
-            continue
-        if line.startswith("[") and line.endswith("]"):
-            sec = line[1:-1].strip()
-            if not sec or sec in seen_sections:
-                raise ValueError(f"deploy.toml:{lineno}: invalid or duplicate section [{sec}]")
-            seen_sections.add(sec)
-            cur = {}
-            root[sec] = cur
-            continue
-        k, sep, v = line.partition("=")
-        if not sep:
-            raise ValueError(f"deploy.toml:{lineno}: invalid line {raw!r}")
-        if cur is None:
-            raise ValueError(f"deploy.toml:{lineno}: key outside section")
-        k = k.strip()
-        vs = v.strip()
-        if not re.match(r"^[a-z_][a-z0-9_]*\Z", k):
-            raise ValueError(f"deploy.toml:{lineno}: invalid key {k!r}")
-        if k in cur:
-            raise ValueError(f"deploy.toml:{lineno}: duplicate key {k!r}")
-        if vs in ("true", "false"):
-            val: Any = (vs == "true")
-        elif re.match(r"^-?\d+\Z", vs):
-            val = int(vs)
-        elif vs.startswith('"') and vs.endswith('"'):
-            val = json.loads(vs)
-        else:
-            raise ValueError(f"deploy.toml:{lineno}: unsupported literal {vs!r}")
-        cur[k] = val
+def parse_deploy_toml(text: str) -> dict[str, dict[str, bool | int | str]]:
+    try:
+        raw = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ValueError(f"deploy.toml: {exc}") from exc
+    root: dict[str, dict[str, bool | int | str]] = {}
+    for sec, kv in raw.items():
+        if not isinstance(kv, dict):
+            raise ValueError(f"deploy.toml: key {sec!r} outside section")
+        section_map: dict[str, bool | int | str] = {}
+        for k, val in kv.items():
+            if not isinstance(val, (bool, int, str)):
+                raise ValueError(
+                    f"deploy.toml: unsupported value type for [{sec}].{k}: "
+                    f"{type(val).__name__}"
+                )
+            section_map[k] = val
+        root[sec] = section_map
     return root
 
 
-def load_deploy_toml(repo_dir: str) -> Tuple[Dict[str, Any], str]:
+def load_deploy_toml(repo_dir: str) -> tuple[dict[str, dict[str, bool | int | str]], str]:
     path = os.path.join(repo_dir, "deploy.toml")
     if not os.path.isfile(path):
         return {}, path
@@ -312,9 +369,9 @@ def load_deploy_toml(repo_dir: str) -> Tuple[Dict[str, Any], str]:
 
 def resolve_config(
     repo_dir: str,
-    host_override: Optional[str] = None,
-    sign_override: Optional[str] = None,
-) -> Dict[str, Any]:
+    host_override: str | None = None,
+    sign_override: str | None = None,
+) -> dict[str, Any]:
     raw, toml_path = load_deploy_toml(repo_dir)
     r_sec = raw.get("robot", {})
     v_sec = raw.get("vision_host", {})
@@ -339,19 +396,19 @@ def resolve_config(
     if router:
         validate_ipv4_host(router, "router")
 
-    port = validate_port(v_sec.get("port", 5805), "port")
+    port = validate_port(v_sec.get("port", DEFAULT_HTTP_PORT), "port")
     nt_host = str(v_sec.get("nt_host") or "")
     if nt_host:
         validate_ipv4_host(nt_host, "nt_host")
-    nt_port = validate_port(v_sec.get("nt_port", 5810), "nt_port")
+    nt_port = validate_port(v_sec.get("nt_port", DEFAULT_NT4_PORT), "nt_port")
     layout = validate_layout_name(str(v_sec.get("layout") or "2026-rebuilt-welded.json"))
     raw_sign = v_sec.get("sign_identity")
     sign_identity = validate_sign_identity(
         sign_override if sign_override is not None else (str(raw_sign) if raw_sign is not None else "auto")
     )
     build_host = bool(v_sec.get("build_host", True))
-    disk_cache_max_gb = int(v_sec.get("disk_cache_max_gb", 20))
-    if not (2 <= disk_cache_max_gb <= 500):
+    disk_cache_max_gb = int(v_sec.get("disk_cache_max_gb", DEFAULT_DISK_CACHE_MAX_GB))
+    if not (MIN_DISK_CACHE_MAX_GB <= disk_cache_max_gb <= MAX_DISK_CACHE_MAX_GB):
         raise ValueError(f"{toml_path}: invalid disk_cache_max_gb {disk_cache_max_gb}")
 
     return {
@@ -391,7 +448,7 @@ def _insert_toml_key(existing_text: str, section: str, key: str, value: Any) -> 
     lines = existing_text.splitlines(keepends=True)
     header_re = re.compile(r"^\s*\[" + re.escape(section) + r"\]\s*(?:#.*)?$")
     any_sec_re = re.compile(r"^\s*\[[^\]]+\]\s*(?:#.*)?$")
-    sec_start: Optional[int] = None
+    sec_start: int | None = None
     sec_end = len(lines)
     for idx, ln in enumerate(lines):
         if sec_start is None:
@@ -412,7 +469,7 @@ def _insert_toml_key(existing_text: str, section: str, key: str, value: Any) -> 
 
 
 def require_fact(
-    cfg: Dict[str, Any],
+    cfg: dict[str, Any],
     section: str,
     key: str,
     prompt: str,
@@ -452,18 +509,18 @@ def confirm_action(prompt: str) -> bool:
 
 # --- SSH ControlMaster transport ---------------------------------------------
 
-def _quote_remote_argv(argv: List[str]) -> str:
+def _quote_remote_argv(argv: list[str]) -> str:
     return " ".join(shlex.quote(a) for a in argv)
 
 
-def _split_user_host(addr: str, default_user: str = "") -> Tuple[str, str]:
+def _split_user_host(addr: str, default_user: str = "") -> tuple[str, str]:
     if "@" in addr:
         user, host = addr.split("@", 1)
         return user, host
     return default_user, addr
 
 
-def _ssh_target(cfg: Dict[str, Any]) -> str:
+def _ssh_target(cfg: dict[str, Any]) -> str:
     addr = cfg["address"]
     if "@" in addr:
         return validate_host(addr)
@@ -497,7 +554,7 @@ _REMOTE_STDIN_LOADER = (
 )
 
 
-def _build_framed_agent_stdin(agent_bytes: bytes, payload: Dict[str, Any]) -> bytes:
+def _build_framed_agent_stdin(agent_bytes: bytes, payload: dict[str, Any]) -> bytes:
     req_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     hdr = f"FRC_AGENT_STDIN_V1 {len(agent_bytes)} {len(req_bytes)}\n".encode("ascii")
     return hdr + agent_bytes + req_bytes
@@ -512,24 +569,24 @@ class SshSession:
         self.dry_run = dry_run
         self.host_key_alias = host_key_alias
         self._ctl_dir = tempfile.mkdtemp(prefix="vision-ssh-")
-        os.chmod(self._ctl_dir, 0o700)
+        os.chmod(self._ctl_dir, MODE_DIR_PRIVATE)
         self._ctl_path = os.path.join(self._ctl_dir, "ctl")
         self._opened = False
 
-    def __enter__(self) -> "SshSession":
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
         self.close()
 
-    def ssh_opts(self) -> List[str]:
+    def ssh_opts(self) -> list[str]:
         opts = [
             "-o", "ControlMaster=auto",
             "-o", f"ControlPath={self._ctl_path}",
-            "-o", "ControlPersist=60",
-            "-o", "ConnectTimeout=10",
-            "-o", "ServerAliveInterval=15",
-            "-o", "ServerAliveCountMax=3",
+            "-o", f"ControlPersist={SSH_CONTROL_PERSIST_S}",
+            "-o", f"ConnectTimeout={SSH_CONNECT_TIMEOUT_S}",
+            "-o", f"ServerAliveInterval={SSH_SERVER_ALIVE_INTERVAL_S}",
+            "-o", f"ServerAliveCountMax={SSH_SERVER_ALIVE_COUNT_MAX}",
         ]
         if self.host_key_alias:
             opts.extend(["-o", f"HostKeyAlias={self.host_key_alias}"])
@@ -550,11 +607,11 @@ class SshSession:
 
     def run_const(
         self,
-        argv: List[str],
+        argv: list[str],
         check: bool = False,
-        timeout: Optional[float] = 30.0,
+        timeout: float | None = SSH_CONST_CMD_TIMEOUT_S,
         tty: bool = False,
-    ) -> subprocess.CompletedProcess:
+    ) -> subprocess.CompletedProcess[str]:
         cmd = ["ssh"] + (["-tt"] if tty else []) + self.ssh_opts() + ["--", self.target, _quote_remote_argv(argv)]
         self._opened = True
         p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout)
@@ -562,7 +619,7 @@ class SshSession:
             raise RuntimeError(f"SSH command failed ({' '.join(argv)}): {(p.stderr or p.stdout).strip()}")
         return p
 
-    def rsync_cmd(self, extra_args: List[str], timeout: Optional[float] = None) -> None:
+    def rsync_cmd(self, extra_args: list[str], timeout: float | None = None) -> None:
         rsh = "ssh " + " ".join(shlex.quote(o) for o in self.ssh_opts())
         cmd = ["rsync", "-e", rsh] + extra_args
         self._opened = True
@@ -570,7 +627,7 @@ class SshSession:
         if p.returncode != 0:
             raise RuntimeError(f"rsync failed (exit {p.returncode})")
 
-    def stage0_probe(self) -> Dict[str, Any]:
+    def stage0_probe(self) -> dict[str, Any]:
         """Constant-command Stage 0 probe BEFORE invoking remote /usr/bin/python3."""
         u = self.run_const(["uname", "-sm"], check=True)
         parts = u.stdout.strip().split()
@@ -578,7 +635,7 @@ class SshSession:
         arch = parts[1] if len(parts) > 1 else "unknown"
         ssh_conn = self.run_const(["printenv", "SSH_CONNECTION"]).stdout.strip()
         remote_user = self.run_const(["id", "-un"]).stdout.strip()
-        info: Dict[str, Any] = {
+        info: dict[str, Any] = {
             "os": os_name,
             "arch": arch,
             "user": remote_user,
@@ -600,12 +657,12 @@ class SshSession:
     def call_agent(
         self,
         verb: str,
-        payload: Dict[str, Any],
+        payload: dict[str, Any],
         use_sudo: bool = False,
-        timeout: Optional[float] = 180.0,
+        timeout: float | None = AGENT_DEFAULT_TIMEOUT_S,
         tty_if_interactive: bool = False,
         stream_output: bool = False,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         del tty_if_interactive
         agent_src = _agent_source_path()
         with open(agent_src, "rb") as f:
@@ -615,7 +672,13 @@ class SshSession:
         py_cmd = ["/usr/bin/python3", "-c", _REMOTE_STDIN_LOADER, verb]
         sudo_pw = ""
         if use_sudo:
-            if sys.stdin.isatty() and self.run_const(["sudo", "-n", "true"], timeout=10.0).returncode != 0:
+            if (
+                sys.stdin.isatty()
+                and self.run_const(
+                    ["sudo", "-n", "true"],
+                    timeout=SUDO_NONINTERACTIVE_CHECK_TIMEOUT_S,
+                ).returncode != 0
+            ):
                 sudo_pw = getpass.getpass(f"[sudo] password for {self.target}: ")
                 remote_argv = ["sudo", "-S", "-p", ""] + py_cmd
                 stdin_bytes = sudo_pw.encode("utf-8") + b"\n" + stdin_bytes
@@ -663,7 +726,7 @@ class SshSession:
 
 # --- Local repository & build helpers ----------------------------------------
 
-def check_git_clean(repo_dir: str, allow_dirty: bool) -> Tuple[str, bool, str]:
+def check_git_clean(repo_dir: str, allow_dirty: bool) -> tuple[str, bool, str]:
     """Return (git_revision, git_dirty, gpu_apriltags_revision); fail if dirty without --allow-dirty."""
     rev = ""
     dirty = False
@@ -675,7 +738,7 @@ def check_git_clean(repo_dir: str, allow_dirty: bool) -> Tuple[str, bool, str]:
         lines = [ln for ln in st.stdout.splitlines() if ln.strip() and not ln.strip().endswith("deploy.toml")]
         dirty = bool(lines)
         if dirty and not allow_dirty:
-            preview = "; ".join(lines[:5])
+            preview = "; ".join(lines[:GIT_DIRTY_PREVIEW_MAX_LINES])
             raise RuntimeError(f"working tree has uncommitted changes ({preview}); commit or pass --allow-dirty")
     gpu_dir = os.path.join(repo_dir, "third_party", "gpu-apriltags")
     if os.path.isfile(os.path.join(gpu_dir, "MODULE.bazel")):
@@ -698,33 +761,36 @@ def check_local_binary_arch(binary_path: str, target_os: str, target_arch: str) 
     if not os.path.isfile(binary_path):
         raise RuntimeError(f"built binary missing at {binary_path}")
     with open(binary_path, "rb") as f:
-        hdr = f.read(28)
-    if len(hdr) < 20:
+        hdr = f.read(BINARY_HEADER_READ_BYTES)
+    if len(hdr) < BINARY_HEADER_MIN_BYTES:
         raise RuntimeError(f"binary too short: {binary_path}")
-    magic = hdr[:4]
+    magic = hdr[:BINARY_MAGIC_BYTES]
     if target_os == "Darwin":
-        # Apple <mach/machine.h>: CPU_ARCH_ABI64 = 0x01000000; X86 = 7, ARM = 12.
-        CPU_TYPE_X86_64 = 0x01000007
-        CPU_TYPE_ARM64 = 0x0100000c
-        want_cpu = CPU_TYPE_ARM64 if target_arch == "arm64" else CPU_TYPE_X86_64
-        if magic == b"\xcf\xfa\xed\xfe":
-            if struct.unpack("<I", hdr[4:8])[0] == want_cpu:
+        want_cpu = MACHO_CPU_TYPE_ARM64 if target_arch == "arm64" else MACHO_CPU_TYPE_X86_64
+        cputype_end = MACHO_CPUTYPE_OFFSET_BYTES + MACHO_UINT32_BYTES
+        if magic == MACHO_MAGIC_64_LE:
+            if struct.unpack("<I", hdr[MACHO_CPUTYPE_OFFSET_BYTES:cputype_end])[0] == want_cpu:
                 return
             raise RuntimeError(f"{binary_path} Mach-O arch != {target_arch}; use --mode remote-build")
-        if magic == b"\xca\xfe\xba\xbe":
-            nfat = struct.unpack(">I", hdr[4:8])[0]
+        if magic == MACHO_MAGIC_FAT_BE:
+            nfat = struct.unpack(">I", hdr[MACHO_CPUTYPE_OFFSET_BYTES:cputype_end])[0]
+            slice_count = min(nfat, MACHO_FAT_MAX_SLICES)
             with open(binary_path, "rb") as f:
-                data = f.read(8 + 20 * min(nfat, 16))
-            for i in range(min(nfat, 16)):
-                off = 8 + i * 20
-                if off + 4 <= len(data) and struct.unpack(">I", data[off:off + 4])[0] == want_cpu:
+                data = f.read(MACHO_FAT_HEADER_BYTES + MACHO_FAT_ARCH_STRUCT_BYTES * slice_count)
+            for i in range(slice_count):
+                off = MACHO_FAT_HEADER_BYTES + i * MACHO_FAT_ARCH_STRUCT_BYTES
+                if (
+                    off + MACHO_UINT32_BYTES <= len(data)
+                    and struct.unpack(">I", data[off:off + MACHO_UINT32_BYTES])[0] == want_cpu
+                ):
                     return
         raise RuntimeError(f"{binary_path} is not a {target_os}/{target_arch} binary; use --mode remote-build")
     if target_os == "Linux":
-        if magic != b"\x7fELF":
+        if magic != ELF_MAGIC:
             raise RuntimeError(f"{binary_path} is not a Linux ELF binary; use --mode remote-build")
-        e_machine = struct.unpack("<H", hdr[18:20])[0]
-        want_m = 183 if target_arch in ("aarch64", "arm64") else 62
+        e_machine_end = ELF_E_MACHINE_OFFSET_BYTES + ELF_E_MACHINE_BYTES
+        e_machine = struct.unpack("<H", hdr[ELF_E_MACHINE_OFFSET_BYTES:e_machine_end])[0]
+        want_m = ELF_MACHINE_AARCH64 if target_arch in ("aarch64", "arm64") else ELF_MACHINE_X86_64
         if e_machine != want_m:
             raise RuntimeError(f"{binary_path} ELF arch != {target_arch}; use --mode remote-build")
 
@@ -755,7 +821,7 @@ def ensure_web_dist_built(repo_dir: str, skip_web: bool) -> str:
     return dist_dir
 
 
-def _find_local_ssh_pubkey() -> Tuple[str, str]:
+def _find_local_ssh_pubkey() -> tuple[str, str]:
     ssh_dir = os.path.expanduser("~/.ssh")
     for fn in ("id_ed25519.pub", "id_ecdsa.pub", "id_rsa.pub"):
         p = os.path.join(ssh_dir, fn)
@@ -775,11 +841,11 @@ def _write_or_print_ssh_stanza(alias: str, ip: str, user: str, write_flag: bool)
         return
     ssh_dir = os.path.expanduser("~/.ssh")
     conf_d = os.path.join(ssh_dir, "config.d")
-    os.makedirs(conf_d, mode=0o700, exist_ok=True)
+    os.makedirs(conf_d, mode=MODE_DIR_PRIVATE, exist_ok=True)
     own_file = os.path.join(conf_d, f"vision-{alias}.conf")
     with open(own_file, "w", encoding="utf-8") as f:
         f.write("# Managed by FRC vision provision\n" + stanza)
-    os.chmod(own_file, 0o600)
+    os.chmod(own_file, MODE_FILE_PRIVATE)
     main_cfg = os.path.join(ssh_dir, "config")
     inc_line = "Include config.d/vision-*.conf"
     existing = ""
@@ -789,11 +855,11 @@ def _write_or_print_ssh_stanza(alias: str, ip: str, user: str, write_flag: bool)
     if inc_line not in existing.splitlines():
         with open(main_cfg, "w", encoding="utf-8") as f:
             f.write(inc_line + "\n\n" + existing)
-        os.chmod(main_cfg, 0o600)
+        os.chmod(main_cfg, MODE_FILE_PRIVATE)
     say(f"wrote SSH config snippet {own_file}")
 
 
-def _sync_vision_for_remote_build(ssh: SshSession, repo_dir: str, web_dist_dir: Optional[str]) -> str:
+def _sync_vision_for_remote_build(ssh: SshSession, repo_dir: str, web_dist_dir: str | None) -> str:
     repo_abs = os.path.realpath(repo_dir)
     ensure_submodules_present(repo_abs)
     remote_root = ".cache/frc-vision-remote-build"
@@ -832,7 +898,7 @@ def _clt_softwareupdate_script() -> str:
     )
 
 
-def _print_probe_items(items: List[Dict[str, Any]]) -> None:
+def _print_probe_items(items: list[dict[str, Any]]) -> None:
     for r in items:
         st = r.get("status", "info")
         tag = {
@@ -848,9 +914,14 @@ def _print_probe_items(items: List[Dict[str, Any]]) -> None:
             say(f"             fix: {r['fix']}")
 
 
-def _print_live_summary(cfg: Dict[str, Any], live: Optional[Dict[str, Any]], manifest: Optional[Dict[str, Any]], rt: Optional[Dict[str, Any]]) -> None:
+def _print_live_summary(
+    cfg: dict[str, Any],
+    live: dict[str, Any] | None,
+    manifest: dict[str, Any] | None,
+    rt: dict[str, Any] | None,
+) -> None:
     if manifest:
-        rev = (manifest.get("git_revision") or "unknown")[:12]
+        rev = (manifest.get("git_revision") or "unknown")[:GIT_SHORT_REV_LEN]
         dirty = " (dirty)" if manifest.get("git_dirty") else ""
         say(f"bundle:   {manifest.get('bundle_id', '?')} rev={rev}{dirty} sign={manifest.get('sign_identity') or 'none'}")
     else:
@@ -925,7 +996,13 @@ def _display_host(target: str, default_user: str = "") -> str:
     if is_ipv4_literal(bare) or "." in bare:
         return bare
     try:
-        p = subprocess.run(["ssh", "-G", "--", target], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5.0)
+        p = subprocess.run(
+            ["ssh", "-G", "--", target],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=SSH_CONFIG_RESOLVE_TIMEOUT_S,
+        )
         if p.returncode == 0:
             for ln in p.stdout.splitlines():
                 if ln.startswith("hostname "):
@@ -937,12 +1014,12 @@ def _display_host(target: str, default_user: str = "") -> str:
     return bare
 
 
-def _expected_nt_address(cfg: Dict[str, Any]) -> str:
+def _expected_nt_address(cfg: dict[str, Any]) -> str:
     if cfg.get("nt_host"):
         return f"{cfg['nt_host']}:{cfg['nt_port']}"
     if cfg.get("team"):
         t = int(cfg["team"])
-        return f"10.{t // 100}.{t % 100}.2:{cfg['nt_port']}"
+        return f"10.{t // FRC_TEAM_OCTET_DIVISOR}.{t % FRC_TEAM_OCTET_DIVISOR}.2:{cfg['nt_port']}"
     return ""
 
 
@@ -990,7 +1067,8 @@ def cmd_provision(args: argparse.Namespace, repo_dir: str) -> int:
         plan.append("Stage 3 [streaming]: sync vision + warm Bazel cache + verify offline --nofetch //server:vision_server build")
     if do_network:
         plan.append(
-            f"Stage 4 [sudo apply + non-root confirm, 45s auto-rollback]: set {cfg['interface']} "
+            f"Stage 4 [sudo apply + non-root confirm, {DEFAULT_NETWORK_ROLLBACK_TIMEOUT_S}s auto-rollback]: "
+            f"set {cfg['interface']} "
             f"{cfg['static_ip'] or '(unchanged)'} / {cfg['mask']}"
             + (f" gw {cfg['router']}" if cfg["router"] else "")
             + (f", hostname={cfg['hostname']}" if cfg["hostname"] else "")
@@ -1058,7 +1136,7 @@ def cmd_provision(args: argparse.Namespace, repo_dir: str) -> int:
             "ssh_connection": s0.get("ssh_connection", ""),
         }
         say("Stage 2: hardening host and preparing storage...")
-        res = ssh.call_agent("apply", apply_req, use_sudo=True, timeout=300.0)
+        res = ssh.call_agent("apply", apply_req, use_sudo=True, timeout=AGENT_APPLY_TIMEOUT_S)
         _print_probe_items(res.get("items", []))
         if res.get("error"):
             fail(str(res["error"]))
@@ -1091,8 +1169,10 @@ def cmd_provision(args: argparse.Namespace, repo_dir: str) -> int:
             return 1
 
         if do_network and s0["os"] == "Darwin" and (cfg["static_ip"] or cfg["hostname"]):
-            tx_id = secrets.token_hex(12)
-            apply_delay_s = int(os.environ.get("VISION_TEST_APPLY_DELAY_S", "2"))
+            tx_id = secrets.token_hex(NETWORK_TX_ID_BYTES)
+            apply_delay_s = int(
+                os.environ.get("VISION_TEST_APPLY_DELAY_S", str(DEFAULT_NETWORK_APPLY_DELAY_S))
+            )
             net_req = {
                 "user": eff_user,
                 "interface": cfg["interface"],
@@ -1101,11 +1181,19 @@ def cmd_provision(args: argparse.Namespace, repo_dir: str) -> int:
                 "router": cfg["router"],
                 "hostname": cfg["hostname"],
                 "tx_id": tx_id,
-                "rollback_timeout_s": 45,
+                "rollback_timeout_s": DEFAULT_NETWORK_ROLLBACK_TIMEOUT_S,
                 "apply_delay_s": apply_delay_s,
             }
-            say("Stage 4: applying transactional static network (auto-reverts in 45s unless confirmed)...")
-            nres = ssh.call_agent("apply-network", net_req, use_sudo=True, timeout=60.0)
+            say(
+                "Stage 4: applying transactional static network "
+                f"(auto-reverts in {DEFAULT_NETWORK_ROLLBACK_TIMEOUT_S}s unless confirmed)..."
+            )
+            nres = ssh.call_agent(
+                "apply-network",
+                net_req,
+                use_sudo=True,
+                timeout=AGENT_SERVICE_OP_TIMEOUT_S,
+            )
             if not nres.get("ok"):
                 fail(f"network change failed: {nres.get('error')}")
                 return 1
@@ -1117,7 +1205,7 @@ def cmd_provision(args: argparse.Namespace, repo_dir: str) -> int:
                 say(f"reconnecting to {new_target} (HostKeyAlias={orig_bare_host}) to confirm {tx_id} (no sudo required)...")
                 confirmed = False
                 last_err = "no response before deadline"
-                deadline = time.monotonic() + 35.0
+                deadline = time.monotonic() + NETWORK_CONFIRM_DEADLINE_S
                 while time.monotonic() < deadline:
                     try:
                         with SshSession(new_target, host_key_alias=orig_bare_host) as ssh2:
@@ -1130,7 +1218,7 @@ def cmd_provision(args: argparse.Namespace, repo_dir: str) -> int:
                                     "hostname": cfg["hostname"],
                                 },
                                 use_sudo=False,
-                                timeout=15.0,
+                                timeout=NETWORK_CONFIRM_RPC_TIMEOUT_S,
                             )
                             if cres.get("ok") and cres.get("confirmed"):
                                 confirmed = True
@@ -1139,9 +1227,12 @@ def cmd_provision(args: argparse.Namespace, repo_dir: str) -> int:
                             last_err = str(cres.get("error") or cres)
                     except Exception as exc:
                         last_err = str(exc)
-                    time.sleep(1.0)
+                    time.sleep(NETWORK_CONFIRM_POLL_INTERVAL_S)
                 if not confirmed:
-                    fail(f"could not confirm network at {new_target} ({last_err}); host will auto-revert in <= 45s")
+                    fail(
+                        f"could not confirm network at {new_target} ({last_err}); "
+                        f"host will auto-revert in <= {DEFAULT_NETWORK_ROLLBACK_TIMEOUT_S}s"
+                    )
                     return 1
         elif do_network and s0["os"] != "Darwin":
             warn("--network static Ethernet configuration is not managed on Linux")
@@ -1161,7 +1252,7 @@ def cmd_provision(args: argparse.Namespace, repo_dir: str) -> int:
 def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
     if args.enable_boot and args.no_restart:
         fail("--enable-boot activates the boot service and cannot be combined with --no-restart")
-        return 2
+        return EXIT_CODE_USAGE_ERROR
 
     cfg = resolve_config(repo_dir, host_override=args.host, sign_override=args.sign)
     if not cfg["address"]:
@@ -1185,7 +1276,7 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
     )
     plan = [
         f"Target vision host: {target} (prefix {cfg['prefix']}, HTTP :{cfg['port']}, NT4 {nt_desc})",
-        f"Source revision:    {git_rev[:12] or 'nogit'}" + (" (dirty)" if git_dirty else ""),
+        f"Source revision:    {git_rev[:GIT_SHORT_REV_LEN] or 'nogit'}" + (" (dirty)" if git_dirty else ""),
         f"Web UI:             {'reuse existing web/dist (--skip-web)' if args.skip_web else 'build locally via pnpm build'}",
         f"Build mode:         {args.mode}" + (" --nofetch" if args.nofetch else "") + " (auto: push on matching OS/arch, remote-build across OS/arch)",
         f"Layout & signing:   {cfg['layout']}, sign={sign_desc}",
@@ -1226,7 +1317,7 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
         mode = _select_deploy_mode(args.mode, s0["os"], s0["arch"])
         say(f"selected deploy mode: {mode} (local {platform.system()}/{platform.machine()} -> target {s0['os']}/{s0['arch']})")
 
-        common_install_req: Dict[str, Any] = {
+        common_install_req: dict[str, Any] = {
             "prefix": cfg["prefix"],
             "user": eff_user,
             "port": cfg["port"],
@@ -1251,7 +1342,7 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
             bin_local = os.path.join(repo_dir, "bazel-bin", "server", "vision_server")
             check_local_binary_arch(bin_local, s0["os"], s0["arch"])
 
-            stage_rel = f".cache/frc-vision-remote-build/stage_{secrets.token_hex(6)}"
+            stage_rel = f".cache/frc-vision-remote-build/stage_{secrets.token_hex(STAGE_DIR_TOKEN_BYTES)}"
             ssh.run_const(["mkdir", "-p", f"{stage_rel}/web/dist", f"{stage_rel}/layouts"], check=True)
             say(f"uploading binary + web/dist + layouts -> {target}:{stage_rel}")
             ssh.rsync_cmd(["-a", "--", bin_local, f"{target}:{stage_rel}/vision_server"])
@@ -1259,7 +1350,7 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
             ssh.rsync_cmd(["-a", "--", os.path.join(repo_dir, "core", "data") + "/", f"{target}:{stage_rel}/layouts/"])
 
             inst_req = dict(common_install_req, stage_rel=stage_rel, cleanup_stage=True)
-            inst = ssh.call_agent("install", inst_req, use_sudo=False, timeout=180.0)
+            inst = ssh.call_agent("install", inst_req, use_sudo=False, timeout=AGENT_DEFAULT_TIMEOUT_S)
         else:
             repo_name = _sync_vision_for_remote_build(ssh, repo_dir, web_dist_dir=web_dist_dir)
             rb_req = dict(
@@ -1295,7 +1386,7 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
                 "force": bool(args.force),
             },
             use_sudo=need_sudo_restart,
-            timeout=60.0,
+            timeout=AGENT_SERVICE_OP_TIMEOUT_S,
         )
         if not rres.get("ok"):
             fail(rres.get("error") or "service restart failed")
@@ -1328,10 +1419,10 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
                 "allow_no_nt": bool(args.allow_no_nt),
                 "auto_rollback": auto_rb,
                 "pre_pid": rres.get("pre_pid"),
-                "timeout_s": 15.0,
+                "timeout_s": DEFAULT_VERIFY_SERVICE_TIMEOUT_S,
             },
             use_sudo=False,
-            timeout=30.0,
+            timeout=AGENT_VERIFY_RPC_TIMEOUT_S,
         )
         if not vres.get("ok"):
             err_text = str(vres.get("error") or "unknown verification error")
@@ -1350,7 +1441,7 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
                         "gate-and-restart",
                         {"prefix": cfg["prefix"], "user": eff_user, "port": cfg["port"], "enable_boot": False, "force": True},
                         use_sudo=need_sudo_restart,
-                        timeout=60.0,
+                        timeout=AGENT_SERVICE_OP_TIMEOUT_S,
                     )
                     if not r_rb.get("ok"):
                         fail(
@@ -1377,7 +1468,7 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
                         "gate-and-restart",
                         {"prefix": cfg["prefix"], "user": eff_user, "port": cfg["port"], "enable_boot": False, "force": True},
                         use_sudo=need_sudo_restart,
-                        timeout=60.0,
+                        timeout=AGENT_SERVICE_OP_TIMEOUT_S,
                     )
                     fail(
                         f"post-restart verification failed ({err_text}); "
@@ -1546,10 +1637,10 @@ def cmd_rollback(args: argparse.Namespace, repo_dir: str) -> int:
                 "allow_no_nt": bool(args.allow_no_nt),
                 "auto_rollback": False,
                 "pre_pid": rres.get("pre_pid"),
-                "timeout_s": 15.0,
+                "timeout_s": DEFAULT_VERIFY_SERVICE_TIMEOUT_S,
             },
             use_sudo=False,
-            timeout=30.0,
+            timeout=AGENT_VERIFY_RPC_TIMEOUT_S,
         )
         if not vres.get("ok"):
             err_text = str(vres.get("error") or "unknown verification error")
@@ -1628,15 +1719,15 @@ def cmd_clean(args: argparse.Namespace, repo_dir: str) -> int:
             return 1
         bundles = preview.get("bundles", [])
         caches = preview.get("cache_targets", [])
-        total_mb = preview.get("total_bytes", 0) / (1024.0 * 1024.0)
+        total_mb = preview.get("total_bytes", 0) / BYTES_PER_MIB
         if not bundles and not caches:
             say("nothing to clean (config, logs, and recordings are always preserved)")
             return 0
         say(_bold(f"Clean preview ({total_mb:.1f} MiB; config/logs/recordings preserved):"))
         for b in bundles:
-            say(f"  bundle: {b['path']} ({b['bytes'] / (1024.0 * 1024.0):.1f} MiB)")
+            say(f"  bundle: {b['path']} ({b['bytes'] / BYTES_PER_MIB:.1f} MiB)")
         for c in caches:
-            say(f"  cache:  {c['path']} ({c['bytes'] / (1024.0 * 1024.0):.1f} MiB)")
+            say(f"  cache:  {c['path']} ({c['bytes'] / BYTES_PER_MIB:.1f} MiB)")
         if args.dry_run:
             say("dry-run complete: nothing deleted")
             return 0
@@ -1673,7 +1764,7 @@ def cmd_setup_signing(args: argparse.Namespace, repo_dir: str) -> int:
             "ensure-signing",
             {"user": eff_user, "sign_identity": cfg["sign_identity"]},
             use_sudo=False,
-            timeout=60.0,
+            timeout=AGENT_SERVICE_OP_TIMEOUT_S,
         )
         if not res.get("ok"):
             fail(res.get("error") or "ensure-signing failed")
@@ -1687,16 +1778,25 @@ def cmd_setup_signing(args: argparse.Namespace, repo_dir: str) -> int:
 # --- CLI parser --------------------------------------------------------------
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="vision", description="Universal standalone FRC Vision provisioning and deployment CLI")
+    p = argparse.ArgumentParser(prog="vision", description="FRC Vision local dev, provisioning, and deployment CLI")
     p.add_argument("--repo", default="", help="Vision repository root (defaults to cwd)")
     sub = p.add_subparsers(dest="verb", required=True)
+
+    local_dev.register_subparsers(sub)
 
     p_prov = sub.add_parser("provision", help="Harden vision host, SSH key, Bazelisk toolchain, and optional --network")
     p_prov.add_argument("host", nargs="?", default=None, help="Override vision_host.address (e.g. outlies@10.0.0.253)")
     p_prov.add_argument("--dry-run", action="store_true")
     p_prov.add_argument("--build-host", action="store_true", help="Install Homebrew + Bazelisk toolchain")
     p_prov.add_argument("--skip-build-proof", action="store_true", help="Skip Stage 3 offline --nofetch build proof")
-    p_prov.add_argument("--network", action="store_true", help="Apply static Ethernet IP/hostname from deploy.toml (45s rollback)")
+    p_prov.add_argument(
+        "--network",
+        action="store_true",
+        help=(
+            "Apply static Ethernet IP/hostname from deploy.toml "
+            f"({DEFAULT_NETWORK_ROLLBACK_TIMEOUT_S}s rollback)"
+        ),
+    )
     p_prov.add_argument("--radios-off", action="store_true", help="Disable competition radios (Wi-Fi/BT)")
     p_prov.add_argument("--write-ssh-config", action="store_true", help="Write ~/.ssh/config.d/vision-<host>.conf")
     p_prov.add_argument("--yes", action="store_true", help="Accept non-destructive prompts (e.g. headless CLT)")
@@ -1736,7 +1836,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_logs = sub.add_parser("logs", help="Read recent vision_server stdout/stderr logs")
     p_logs.add_argument("host", nargs="?", default=None)
-    p_logs.add_argument("--lines", type=int, default=80)
+    p_logs.add_argument("--lines", type=int, default=DEFAULT_LOG_TAIL_LINES)
     p_logs.add_argument("--dry-run", action="store_true")
 
     p_fetch = sub.add_parser("fetch", help="Copy logs + vision_config.json backup (+ optional --recordings)")
@@ -1747,7 +1847,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_clean = sub.add_parser("clean", help="Preview sizes and prune old bundles & build caches (never config/logs/recordings)")
     p_clean.add_argument("host", nargs="?", default=None)
-    p_clean.add_argument("--keep", type=int, default=3, help="Number of newest bundles to keep (default: 3)")
+    p_clean.add_argument(
+        "--keep",
+        type=int,
+        default=DEFAULT_CLEAN_KEEP_BUNDLES,
+        help=f"Number of newest bundles to keep (default: {DEFAULT_CLEAN_KEEP_BUNDLES})",
+    )
     p_clean.add_argument("--yes", action="store_true")
     p_clean.add_argument("--dry-run", action="store_true")
 
@@ -1759,11 +1864,18 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    cli_argv, extra_args = local_dev.split_passthrough_argv(raw_argv)
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(cli_argv)
     repo_dir = args.repo or os.environ.get("BUILD_WORKSPACE_DIRECTORY") or os.getcwd()
+    if extra_args and args.verb not in ("dev", "run"):
+        fail(f"extra `--` pass-through arguments are only supported for `dev` and `run`, not `{args.verb}`")
+        return EXIT_CODE_USAGE_ERROR
     handlers = {
+        "dev": lambda a, r: local_dev.cmd_dev(a, r, extra_args=extra_args),
+        "run": lambda a, r: local_dev.cmd_run(a, r, extra_args=extra_args),
         "provision": cmd_provision,
         "deploy": cmd_deploy,
         "status": cmd_status,
@@ -1781,7 +1893,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
     except KeyboardInterrupt:
         fail("interrupted")
-        return 130
+        return EXIT_CODE_SIGINT
 
 
 if __name__ == "__main__":

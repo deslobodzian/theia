@@ -26,7 +26,7 @@ Complete these four clicks once on a freshly unboxed Mac mini:
 
 On your Linux, WSL2, or macOS operator laptop:
 - Git checkout of `vision` with `third_party/gpu-apriltags` initialized (`git submodule update --init --recursive`)
-- `python3` (3.9+), `ssh`, and `rsync`
+- `python3` (3.14+, e.g. `brew install python@3.14` on macOS; override via `VISION_PYTHON`), `ssh`, and `rsync`
 - `pnpm` (builds the zero-CDN `web/dist` locally; no Node.js is installed on the Mini)
 - `bazel` / `bazelisk` (only needed if deploying from matching OS/arch via `--mode push`; Linux/WSL2 automatically compiles natively on the Mac mini via `--mode remote-build`)
 
@@ -34,7 +34,7 @@ Set your FRC team number in [deploy.toml](../deploy.toml) (`[robot] team = 5687`
 
 ## 3. Universal Provisioning & Deployment (`./vision`)
 
-All provisioning, building, deployment, rollback, and operations run from your Linux, WSL2, or macOS laptop via **`./vision`** ([deploy/vision_cli.py](vision_cli.py) + stdlib Python 3.9+ [deploy/vision_agent.py](vision_agent.py)), reading static host facts from [deploy.toml](../deploy.toml) (separate from live `/opt/frc-vision/config/vision_config.json`, which is **never** overwritten):
+All provisioning, building, deployment, rollback, and operations run from your Linux, WSL2, or macOS laptop via **`./vision`** (Python 3.14+ stdlib-only [deploy/vision_cli.py](vision_cli.py) + [deploy/local_dev.py](local_dev.py) on the laptop, streaming Python 3.9+ stdlib-only [deploy/vision_agent.py](vision_agent.py) over stdin to stock macOS `/usr/bin/python3` on the coprocessor), reading static host facts from [deploy.toml](../deploy.toml) (separate from live `/opt/frc-vision/config/vision_config.json`, which is **never** overwritten):
 
 ```sh
 # 1. Provision over shop network with internet (preview first)

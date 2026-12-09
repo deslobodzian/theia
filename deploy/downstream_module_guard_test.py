@@ -49,8 +49,13 @@ def main() -> int:
     root = pathlib.Path(".")
     module_file = root / "MODULE.bazel"
     dev_repos = find_dev_repos(module_file)
-    if "rules_python" not in dev_repos or "vision_pip" not in dev_repos:
-        print(f"FAIL: expected dev_dependency repos rules_python & vision_pip, got {sorted(dev_repos)}")
+    expected_dev_repos = ("rules_python", "vision_pip", "python_3_14")
+    missing_dev_repos = [r for r in expected_dev_repos if r not in dev_repos]
+    if missing_dev_repos:
+        print(
+            f"FAIL: expected dev_dependency repos {expected_dev_repos}, "
+            f"missing {missing_dev_repos}, got {sorted(dev_repos)}"
+        )
         return 1
 
     excluded_prefixes = (

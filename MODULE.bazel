@@ -15,14 +15,14 @@ bazel_dep(name = "rules_python", version = "2.0.1", dev_dependency = True)
 python = use_extension("@rules_python//python/extensions:python.bzl", "python", dev_dependency = True)
 python.toolchain(
     is_default = True,
-    python_version = "3.11",
+    python_version = "3.14",
 )
-use_repo(python, "python_3_11")
+use_repo(python, "python_3_14")
 
 pip = use_extension("@rules_python//python/extensions:pip.bzl", "pip", dev_dependency = True)
 pip.parse(
     hub_name = "vision_pip",
-    python_version = "3.11",
+    python_version = "3.14",
     requirements_lock = "//adapters/networktables/interop:requirements_lock.txt",
 )
 use_repo(pip, "vision_pip")
