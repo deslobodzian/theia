@@ -40,21 +40,22 @@ void Sha256State::Update(std::string_view data) noexcept {
   Update(reinterpret_cast<const uint8_t*>(data.data()), data.size());
 }
 
-std::array<uint8_t, 32> Sha256State::Finalize() noexcept {
+std::array<uint8_t, kSha256DigestBytes> Sha256State::Finalize() noexcept {
   const uint64_t bit_len = total_bytes_ * 8ULL;
   buf_[buf_len_++] = 0x80u;
-  if (buf_len_ > 56u) {
-    while (buf_len_ < 64u) buf_[buf_len_++] = 0x00u;
+  constexpr uint32_t kPadThresholdBytes = 56u;
+  if (buf_len_ > kPadThresholdBytes) {
+    while (buf_len_ < kSha256BlockBytes) buf_[buf_len_++] = 0x00u;
     Compress(buf_);
     buf_len_ = 0;
   }
-  while (buf_len_ < 56u) buf_[buf_len_++] = 0x00u;
+  while (buf_len_ < kPadThresholdBytes) buf_[buf_len_++] = 0x00u;
   for (int i = 7; i >= 0; --i) {
     buf_[buf_len_++] = static_cast<uint8_t>((bit_len >> (i * 8)) & 0xFFu);
   }
   Compress(buf_);
 
-  std::array<uint8_t, 32> out{};
+  std::array<uint8_t, kSha256DigestBytes> out{};
   for (int i = 0; i < 8; ++i) {
     out[static_cast<size_t>(i * 4 + 0)] =
         static_cast<uint8_t>((h_[i] >> 24) & 0xFFu);
@@ -131,8 +132,8 @@ std::string Sha256Hex(const uint8_t* data, size_t len) {
   st.Update(data, len);
   const auto digest = st.Finalize();
   static constexpr char kHex[] = "0123456789abcdef";
-  std::string out(64, '0');
-  for (size_t i = 0; i < 32; ++i) {
+  std::string out(kSha256HexLength, '0');
+  for (size_t i = 0; i < kSha256DigestBytes; ++i) {
     out[i * 2 + 0] = kHex[(digest[i] >> 4) & 0x0Fu];
     out[i * 2 + 1] = kHex[digest[i] & 0x0Fu];
   }

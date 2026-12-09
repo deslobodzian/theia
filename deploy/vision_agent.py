@@ -91,6 +91,125 @@ SU_RECOMMENDED_OFF = [
     "ConfigDataInstall",
 ]
 
+# Network ports, TCP bounds, and FRC team limits (kept in sync with vision_cli.py/local_dev.py;
+# vision_agent.py is streamed standalone over stdin and must not import sibling modules).
+DEFAULT_HTTP_PORT = 5805  # FRC team-use range 5800-5810 for vision dashboard/API.
+DEFAULT_NT4_PORT = 5810   # WPILib NetworkTables 4 standard TCP port.
+MIN_TCP_PORT = 1
+MAX_TCP_PORT = 65535      # 16-bit unsigned TCP port ceiling.
+MIN_FRC_TEAM_NUMBER = 1
+MAX_FRC_TEAM_NUMBER = 25599  # 10.TE.AM.2 IPv4 octet limit (TE <= 255, AM <= 99).
+FRC_TEAM_OCTET_DIVISOR = 100  # Splits team number into 10.(team // 100).(team % 100).2.
+
+# Subprocess command timeouts and POSIX/GNU shell exit codes.
+CMD_DEFAULT_TIMEOUT_S = 60.0
+CMD_KILL_DRAIN_TIMEOUT_S = 5.0
+CMD_KILL_WAIT_TIMEOUT_S = 1.0
+USER_OP_TIMEOUT_S = 120.0
+SYSCTL_TIMEOUT_S = 5.0
+BINARY_SELF_CHECK_TIMEOUT_S = 15.0
+SYNC_CMD_TIMEOUT_S = 15.0
+EXIT_CODE_USAGE_ERROR = 2
+EXIT_CODE_TIMEOUT = 124        # Matches GNU timeout exit status.
+EXIT_CODE_CMD_NOT_FOUND = 127  # POSIX shell command-not-found exit status.
+
+# Local HTTP probing and post-restart service verification timings.
+HTTP_OK_STATUS = 200
+FETCH_JSON_DEFAULT_TIMEOUT_S = 2.0
+LOCAL_API_STATE_TIMEOUT_S = 1.5
+DEFAULT_VERIFY_SERVICE_TIMEOUT_S = 15.0
+VERIFY_SERVICE_POLL_INTERVAL_S = 0.5
+VERIFY_MIN_FRESH_UPTIME_WINDOW_S = 30.0
+VERIFY_FRESH_UPTIME_MARGIN_S = 5.0
+
+# Service manager (launchd / systemd) restart policies and control timeouts.
+LAUNCHD_THROTTLE_INTERVAL_S = 2
+SYSTEMD_RESTART_SEC_S = 2
+LAUNCHCTL_PRINT_TIMEOUT_S = 10.0
+LAUNCHCTL_MUTATE_TIMEOUT_S = 15.0
+LAUNCHCTL_UNLOAD_TIMEOUT_S = 5.0
+LAUNCHCTL_UNLOAD_PROBE_TIMEOUT_S = 5.0
+LAUNCHCTL_UNLOAD_POLL_INTERVAL_S = 0.1
+LAUNCHCTL_TEARDOWN_GRACE_S = 0.25  # Grace for TCP socket & USB camera release before bootstrap.
+SYSTEMCTL_CMD_TIMEOUT_S = 30.0
+
+# Codesigning, keychain, certificate, and secret/temp token parameters.
+SECURITY_INTERACTIVE_DEFAULT_TIMEOUT_S = 30.0
+KEYCHAIN_CMD_TIMEOUT_S = 15.0
+KEYCHAIN_LOCK_TIMEOUT_S = 3600  # 1 hour auto-lock for dedicated signing keychain.
+OPENSSL_CMD_TIMEOUT_S = 30.0
+CODESIGN_CMD_TIMEOUT_S = 30.0
+SIGNING_RSA_KEY_BITS = 2048
+SIGNING_CERT_VALIDITY_DAYS = 3650  # ~10-year self-signed local codesigning certificate.
+SECRET_TOKEN_BYTES = 24            # 192-bit hex passphrase / Match Lock unlock token.
+P12_EXPORT_PASSWORD_BYTES = 16     # 128-bit transient PKCS#12 export password.
+TMP_SUFFIX_BYTES = 6
+PLIST_TMP_SUFFIX_BYTES = 4
+BUNDLE_COLLISION_SUFFIX_BYTES = 2
+
+# Transactional static network configuration defaults and bounds.
+DEFAULT_NETWORK_ROLLBACK_TIMEOUT_S = 45
+MIN_NETWORK_ROLLBACK_TIMEOUT_S = 1
+MAX_NETWORK_ROLLBACK_TIMEOUT_S = 300
+DEFAULT_NETWORK_APPLY_DELAY_S = 2
+MIN_NETWORK_APPLY_DELAY_S = 0
+MAX_NETWORK_APPLY_DELAY_S = 15
+NETWORK_ROLLBACK_POLL_INTERVAL_S = 0.25
+MAX_COMPUTER_NAME_LEN = 255
+
+# Host audit, disk, cache, hashing, log tail, and bundle retention bounds.
+MIN_MACOS_VERSION = (15, 0)  # Apple Silicon Metal production floor (macOS 15.0+).
+DEFAULT_MIN_FREE_DISK_GIB = 30
+CRITICAL_FREE_DISK_GIB = 10
+KIB_PER_GIB = 1024 * 1024  # df -k reports 1 KiB blocks.
+DF_MIN_LINES = 2
+DF_AVAILABLE_COL_IDX = 3
+DF_MIN_COLS = 4
+SSH_CONNECTION_SERVER_IP_IDX = 2
+SSH_CONNECTION_MIN_FIELDS = 3
+MACOS_INTERACTIVE_UID_MIN = 500  # Open Directory interactive user UIDs start at 501 (>= 500).
+MACOS_NOBODY_UID = 65534         # Exclude nobody (65534) and system daemon accounts.
+DEFAULT_DISK_CACHE_MAX_GB = 20
+MIN_DISK_CACHE_MAX_GB = 2
+MAX_DISK_CACHE_MAX_GB = 500
+SHA256_READ_CHUNK_BYTES = 65536              # 64 KiB streaming hash buffer.
+BAZELISK_WRAPPER_SCAN_BYTES = 1024 * 1024    # Scan first 1 MiB for bazelisk wrapper marker.
+GIT_SHORT_REV_LEN = 12
+DEFAULT_LOG_TAIL_LINES = 80
+MIN_LOG_TAIL_LINES = 1
+MAX_LOG_TAIL_LINES = 2000
+DEFAULT_CLEAN_KEEP_BUNDLES = 3
+MIN_CLEAN_KEEP_BUNDLES = 1
+
+# Mach-O (<mach-o/loader.h>, <mach-o/fat.h>, <mach/machine.h>) & ELF (<elf.h>) binary inspection.
+BINARY_HEADER_READ_BYTES = 28  # Covers Mach-O header and ELF e_machine field (bytes 18..20).
+BINARY_HEADER_MIN_BYTES = 20   # Minimum header length to inspect ELF e_machine / Mach-O cputype.
+BINARY_MAGIC_BYTES = 4
+MACHO_MAGIC_64_LE = b"\xcf\xfa\xed\xfe"  # MH_MAGIC_64 (little-endian 64-bit Mach-O).
+MACHO_MAGIC_FAT_BE = b"\xca\xfe\xba\xbe"  # FAT_MAGIC (big-endian universal binary).
+MACHO_UINT32_BYTES = 4
+MACHO_CPUTYPE_OFFSET_BYTES = 4  # Offset of mach_header_64.cputype and fat_header.nfat_arch.
+MACHO_FAT_HEADER_BYTES = 8      # sizeof(struct fat_header): magic + nfat_arch.
+MACHO_FAT_ARCH_STRUCT_BYTES = 20  # sizeof(struct fat_arch).
+MACHO_FAT_MAX_SLICES = 16       # Cap inspected universal slices to bound header read.
+# Apple <mach/machine.h>: CPU_ARCH_ABI64 = 0x01000000; CPU_TYPE_X86 = 7, CPU_TYPE_ARM = 12.
+MACHO_CPU_TYPE_X86_64 = 0x01000007
+MACHO_CPU_TYPE_ARM64 = 0x0100000C
+ELF_MAGIC = b"\x7fELF"
+ELF_E_MACHINE_OFFSET_BYTES = 18  # Offset of Elf64_Ehdr.e_machine.
+ELF_E_MACHINE_BYTES = 2
+ELF_MACHINE_X86_64 = 62    # EM_X86_64.
+ELF_MACHINE_AARCH64 = 183  # EM_AARCH64.
+
+# POSIX permission modes and masks.
+MODE_DIR_PRIVATE = 0o700
+MODE_DIR_PUBLIC = 0o755
+MODE_FILE_PRIVATE = 0o600
+MODE_FILE_PUBLIC = 0o644
+MODE_GROUP_WORLD_MASK = 0o077
+MODE_GROUP_WORLD_WRITE_MASK = 0o022
+MODE_ALL_WRITE_MASK = 0o222
+
 
 def log(msg: str) -> None:
     sys.stderr.write(f"vision-agent: {msg}\n")
@@ -118,7 +237,7 @@ def _with_brew_path(env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
 
 def run_cmd(
     argv: List[str],
-    timeout: Optional[float] = 60.0,
+    timeout: Optional[float] = CMD_DEFAULT_TIMEOUT_S,
     env: Optional[Dict[str, str]] = None,
     cwd: Optional[str] = None,
     capture: bool = True,
@@ -162,7 +281,7 @@ def run_cmd(
             err if err is not None else "",
         )
     except FileNotFoundError:
-        return subprocess.CompletedProcess(argv, 127, "", f"{argv[0]}: not found")
+        return subprocess.CompletedProcess(argv, EXIT_CODE_CMD_NOT_FOUND, "", f"{argv[0]}: not found")
     except subprocess.TimeoutExpired as exc:
         if proc is not None:
             if use_new_session:
@@ -181,13 +300,13 @@ def run_cmd(
                 except OSError:
                     pass
             try:
-                proc.communicate(timeout=5.0)
+                proc.communicate(timeout=CMD_KILL_DRAIN_TIMEOUT_S)
             except (OSError, subprocess.TimeoutExpired):
                 try:
-                    proc.wait(timeout=1.0)
+                    proc.wait(timeout=CMD_KILL_WAIT_TIMEOUT_S)
                 except (OSError, subprocess.TimeoutExpired):
                     pass
-        return subprocess.CompletedProcess(argv, 124, "", f"timeout after {timeout}s: {exc}")
+        return subprocess.CompletedProcess(argv, EXIT_CODE_TIMEOUT, "", f"timeout after {timeout}s: {exc}")
 
 
 # --- Input validation --------------------------------------------------------
@@ -246,8 +365,8 @@ def validate_port(value: Any, label: str) -> int:
         p = int(value)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"invalid {label} {value!r}") from exc
-    if not (1 <= p <= 65535):
-        raise ValueError(f"invalid {label} {p}: must be 1..65535")
+    if not (MIN_TCP_PORT <= p <= MAX_TCP_PORT):
+        raise ValueError(f"invalid {label} {p}: must be {MIN_TCP_PORT}..{MAX_TCP_PORT}")
     return p
 
 
@@ -270,8 +389,15 @@ def validate_sign_identity(value: str) -> str:
 def validate_team(value: Any) -> Optional[int]:
     if value is None or value == "":
         return None
-    if isinstance(value, bool) or not isinstance(value, int) or not (1 <= value <= 25599):
-        raise ValueError(f"invalid nt_team {value!r}: expected integer 1..25599")
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not (MIN_FRC_TEAM_NUMBER <= value <= MAX_FRC_TEAM_NUMBER)
+    ):
+        raise ValueError(
+            f"invalid nt_team {value!r}: expected integer "
+            f"{MIN_FRC_TEAM_NUMBER}..{MAX_FRC_TEAM_NUMBER}"
+        )
     return value
 
 
@@ -366,7 +492,7 @@ def _run_as_dropped_user_op(user: str, op: str, payload: Dict[str, Any]) -> Dict
         stdin_str = json.dumps(payload)
     p = run_cmd(
         cmd_argv,
-        timeout=120.0,
+        timeout=USER_OP_TIMEOUT_S,
         env=child_env,
         stdin_text=stdin_str,
         user=uid,
@@ -405,7 +531,7 @@ def _ensure_no_symlink_components_under(root_abs: str, target_abs: str, leaf_mod
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
             raise RuntimeError(f"refusing symlink or non-directory path component {root_abs}")
     else:
-        os.makedirs(root_abs, mode=0o755, exist_ok=True)
+        os.makedirs(root_abs, mode=MODE_DIR_PUBLIC, exist_ok=True)
     rel = os.path.relpath(target_abs, root_abs)
     cur = root_abs
     parts = [] if rel == "." else rel.split(os.sep)
@@ -427,8 +553,8 @@ def _ensure_no_symlink_components_under(root_abs: str, target_abs: str, leaf_mod
 def _makedirs_owned_under_home_local(
     target_dir: str,
     home: str,
-    leaf_mode: int = 0o700,
-    ancestor_mode: int = 0o755,
+    leaf_mode: int = MODE_DIR_PRIVATE,
+    ancestor_mode: int = MODE_DIR_PUBLIC,
 ) -> None:
     """Create target_dir verifying no component under home is a symlink (runs as target user)."""
     home_abs = os.path.abspath(home)
@@ -463,8 +589,8 @@ def _makedirs_owned_under_home(
     target_dir: str,
     home: str,
     user: str,
-    leaf_mode: int = 0o700,
-    ancestor_mode: int = 0o755,
+    leaf_mode: int = MODE_DIR_PRIVATE,
+    ancestor_mode: int = MODE_DIR_PUBLIC,
 ) -> None:
     """Create target_dir under home; drop privileges to user when running as root."""
     if _need_privilege_drop(user):
@@ -496,7 +622,12 @@ def _read_or_create_secret_file_local(
 
     parent_dir = os.path.dirname(abs_path)
     base_name = os.path.basename(abs_path)
-    _makedirs_owned_under_home_local(parent_dir, home, leaf_mode=0o700, ancestor_mode=0o755)
+    _makedirs_owned_under_home_local(
+        parent_dir,
+        home,
+        leaf_mode=MODE_DIR_PRIVATE,
+        ancestor_mode=MODE_DIR_PUBLIC,
+    )
 
     dir_fd = _open_dir_nofollow(parent_dir)
     try:
@@ -509,8 +640,8 @@ def _read_or_create_secret_file_local(
             if not stat.S_ISREG(fst.st_mode):
                 os.close(rfd)
                 raise RuntimeError(f"refusing non-regular secret file {abs_path}")
-            if (fst.st_mode & 0o077) != 0:
-                os.fchmod(rfd, 0o600)
+            if (fst.st_mode & MODE_GROUP_WORLD_MASK) != 0:
+                os.fchmod(rfd, MODE_FILE_PRIVATE)
             with os.fdopen(rfd, "r", encoding="utf-8") as rf:
                 existing = rf.read().strip()
             if existing:
@@ -519,12 +650,12 @@ def _read_or_create_secret_file_local(
                 return existing, False
 
             # Empty regular file: replace atomically using O_CREAT|O_EXCL|O_NOFOLLOW temp file.
-            secret_val = secrets.token_hex(24)
-            tmp_name = f".{base_name}.tmp.{secrets.token_hex(6)}"
+            secret_val = secrets.token_hex(SECRET_TOKEN_BYTES)
+            tmp_name = f".{base_name}.tmp.{secrets.token_hex(TMP_SUFFIX_BYTES)}"
             cflags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
-            tfd = os.open(tmp_name, cflags, 0o600, dir_fd=dir_fd)
+            tfd = os.open(tmp_name, cflags, MODE_FILE_PRIVATE, dir_fd=dir_fd)
             try:
-                os.fchmod(tfd, 0o600)
+                os.fchmod(tfd, MODE_FILE_PRIVATE)
                 with os.fdopen(tfd, "w", encoding="utf-8") as tf:
                     tf.write(secret_val + "\n")
                     tf.flush()
@@ -538,16 +669,16 @@ def _read_or_create_secret_file_local(
                 raise
             return secret_val, True
 
-        secret_val = secrets.token_hex(24)
+        secret_val = secrets.token_hex(SECRET_TOKEN_BYTES)
         cflags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
         try:
-            fd = os.open(base_name, cflags, 0o600, dir_fd=dir_fd)
+            fd = os.open(base_name, cflags, MODE_FILE_PRIVATE, dir_fd=dir_fd)
         except FileExistsError:
             st_race = _stat_in_dir_nofollow(dir_fd, base_name)
             if st_race is not None and (stat.S_ISLNK(st_race.st_mode) or not stat.S_ISREG(st_race.st_mode)):
                 raise RuntimeError(f"refusing symlink or non-regular secret file {abs_path}")
             raise
-        os.fchmod(fd, 0o600)
+        os.fchmod(fd, MODE_FILE_PRIVATE)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(secret_val + "\n")
             f.flush()
@@ -579,7 +710,11 @@ def resolve_vision_user(req: Dict[str, Any]) -> str:
     return validate_user(u)
 
 
-def run_as_user(user: str, argv: List[str], timeout: float = 60.0) -> subprocess.CompletedProcess:
+def run_as_user(
+    user: str,
+    argv: List[str],
+    timeout: float = CMD_DEFAULT_TIMEOUT_S,
+) -> subprocess.CompletedProcess:
     if current_user_name() == user:
         return run_cmd(argv, timeout=timeout)
     return run_cmd(["sudo", "-H", "-u", user, "--"] + argv, timeout=timeout)
@@ -693,12 +828,12 @@ def parse_macos_version(ver: str) -> Optional[Tuple[int, int]]:
 
 def parse_df_free_gib(text: str) -> Optional[int]:
     lines = [ln for ln in text.splitlines() if ln.strip()]
-    if len(lines) < 2:
+    if len(lines) < DF_MIN_LINES:
         return None
     parts = lines[-1].split()
-    if len(parts) < 4 or not parts[3].isdigit():
+    if len(parts) < DF_MIN_COLS or not parts[DF_AVAILABLE_COL_IDX].isdigit():
         return None
-    return int(parts[3]) // (1024 * 1024)
+    return int(parts[DF_AVAILABLE_COL_IDX]) // KIB_PER_GIB
 
 
 def parse_launchctl_pid(text: str) -> Optional[int]:
@@ -729,7 +864,7 @@ def sha256_file(path: str) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
         while True:
-            chunk = f.read(65536)
+            chunk = f.read(SHA256_READ_CHUNK_BYTES)
             if not chunk:
                 break
             h.update(chunk)
@@ -754,37 +889,40 @@ def check_binary_arch(binary_path: str, target_os: str, target_arch: str) -> Non
     if not os.path.isfile(binary_path):
         raise RuntimeError(f"vision_server binary missing at {binary_path}")
     with open(binary_path, "rb") as f:
-        hdr = f.read(28)
-    if len(hdr) < 20:
+        hdr = f.read(BINARY_HEADER_READ_BYTES)
+    if len(hdr) < BINARY_HEADER_MIN_BYTES:
         raise RuntimeError(f"binary too short: {binary_path}")
-    magic = hdr[:4]
+    magic = hdr[:BINARY_MAGIC_BYTES]
     if target_os == "Darwin":
-        # Apple <mach/machine.h>: CPU_ARCH_ABI64 = 0x01000000; X86 = 7, ARM = 12.
-        CPU_TYPE_X86_64 = 0x01000007
-        CPU_TYPE_ARM64 = 0x0100000c
-        want_cpu = CPU_TYPE_ARM64 if target_arch == "arm64" else CPU_TYPE_X86_64
-        if magic == b"\xcf\xfa\xed\xfe":
-            cputype = struct.unpack("<I", hdr[4:8])[0]
+        want_cpu = MACHO_CPU_TYPE_ARM64 if target_arch == "arm64" else MACHO_CPU_TYPE_X86_64
+        cputype_end = MACHO_CPUTYPE_OFFSET_BYTES + MACHO_UINT32_BYTES
+        if magic == MACHO_MAGIC_64_LE:
+            cputype = struct.unpack("<I", hdr[MACHO_CPUTYPE_OFFSET_BYTES:cputype_end])[0]
             if cputype == want_cpu:
                 return
             raise RuntimeError(
                 f"{binary_path} Mach-O cputype 0x{cputype:x} != target {target_arch}"
             )
-        if magic == b"\xca\xfe\xba\xbe":
-            nfat = struct.unpack(">I", hdr[4:8])[0]
+        if magic == MACHO_MAGIC_FAT_BE:
+            nfat = struct.unpack(">I", hdr[MACHO_CPUTYPE_OFFSET_BYTES:cputype_end])[0]
+            slice_count = min(nfat, MACHO_FAT_MAX_SLICES)
             with open(binary_path, "rb") as f:
-                data = f.read(8 + 20 * min(nfat, 16))
-            for i in range(min(nfat, 16)):
-                off = 8 + i * 20
-                if off + 4 <= len(data) and struct.unpack(">I", data[off:off + 4])[0] == want_cpu:
+                data = f.read(MACHO_FAT_HEADER_BYTES + MACHO_FAT_ARCH_STRUCT_BYTES * slice_count)
+            for i in range(slice_count):
+                off = MACHO_FAT_HEADER_BYTES + i * MACHO_FAT_ARCH_STRUCT_BYTES
+                if (
+                    off + MACHO_UINT32_BYTES <= len(data)
+                    and struct.unpack(">I", data[off:off + MACHO_UINT32_BYTES])[0] == want_cpu
+                ):
                     return
             raise RuntimeError(f"universal binary {binary_path} lacks {target_arch} slice")
         raise RuntimeError(f"{binary_path} is not a macOS Mach-O executable")
     if target_os == "Linux":
-        if magic != b"\x7fELF":
+        if magic != ELF_MAGIC:
             raise RuntimeError(f"{binary_path} is not a Linux ELF executable")
-        e_machine = struct.unpack("<H", hdr[18:20])[0]
-        want_m = 183 if target_arch in ("aarch64", "arm64") else 62
+        e_machine_end = ELF_E_MACHINE_OFFSET_BYTES + ELF_E_MACHINE_BYTES
+        e_machine = struct.unpack("<H", hdr[ELF_E_MACHINE_OFFSET_BYTES:e_machine_end])[0]
+        want_m = ELF_MACHINE_AARCH64 if target_arch in ("aarch64", "arm64") else ELF_MACHINE_X86_64
         if e_machine != want_m:
             raise RuntimeError(f"{binary_path} ELF machine {e_machine} != target {target_arch}")
 
@@ -809,7 +947,10 @@ def dir_size_bytes(path: str) -> int:
 
 # --- Live HTTP state & safety gate -------------------------------------------
 
-def fetch_json(url: str, timeout: float = 2.0) -> Tuple[Optional[int], Any, str]:
+def fetch_json(
+    url: str,
+    timeout: float = FETCH_JSON_DEFAULT_TIMEOUT_S,
+) -> Tuple[Optional[int], Any, str]:
     req = urllib.request.Request(url, headers={"Accept": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -882,8 +1023,11 @@ def service_runtime_state(user: str) -> Dict[str, Any]:
 def evaluate_safety_gate(port: int, user: str) -> Dict[str, Any]:
     """Check whether vision_server is Match-Locked or has unsaved UI edits."""
     rt = service_runtime_state(user)
-    code, state, err = fetch_json(f"http://127.0.0.1:{port}/api/state", timeout=1.5)
-    if code == 200 and isinstance(state, dict):
+    code, state, err = fetch_json(
+        f"http://127.0.0.1:{port}/api/state",
+        timeout=LOCAL_API_STATE_TIMEOUT_S,
+    )
+    if code == HTTP_OK_STATUS and isinstance(state, dict):
         if state.get("match_lock") is True:
             return {
                 "classification": "REFUSED",
@@ -982,23 +1126,24 @@ def _mac_probe_platform(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, A
     sv = run_cmd(["sw_vers", "-productVersion"])
     ver_str = sv.stdout.strip()
     parsed = parse_macos_version(ver_str)
+    min_ver_str = f"{MIN_MACOS_VERSION[0]}.{MIN_MACOS_VERSION[1]}"
     if parsed is None:
-        return _item_res("platform.os", "fail", f"{arch} macOS {ver_str or 'unknown'}", ">= 15.0")
-    if parsed < (15, 0):
-        return _item_res("platform.os", "fail", f"{arch} macOS {ver_str}", "arm64 macOS >= 15.0")
+        return _item_res("platform.os", "fail", f"{arch} macOS {ver_str or 'unknown'}", f">= {min_ver_str}")
+    if parsed < MIN_MACOS_VERSION:
+        return _item_res("platform.os", "fail", f"{arch} macOS {ver_str}", f"arm64 macOS >= {min_ver_str}")
     if arch != "arm64":
-        return _item_res("platform.os", "warn", f"{arch} macOS {ver_str}", "arm64 macOS >= 15.0",
+        return _item_res("platform.os", "warn", f"{arch} macOS {ver_str}", f"arm64 macOS >= {min_ver_str}",
                          "Apple Silicon (arm64) recommended for Metal AprilTag detector")
-    return _item_res("platform.os", "ok", f"{arch} macOS {ver_str}", "arm64 macOS >= 15.0")
+    return _item_res("platform.os", "ok", f"{arch} macOS {ver_str}", f"arm64 macOS >= {min_ver_str}")
 
 
 def _probe_disk(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
-    min_gib = int(req.get("min_free_gib") or 30)
+    min_gib = int(req.get("min_free_gib") or DEFAULT_MIN_FREE_DISK_GIB)
     df = run_cmd(["df", "-k", "/"])
     free_gib = parse_df_free_gib(df.stdout)
     if free_gib is None:
         return _item_res("disk.free_gib", "warn", "unknown", f">= {min_gib} GiB")
-    if free_gib < 10:
+    if free_gib < CRITICAL_FREE_DISK_GIB:
         return _item_res("disk.free_gib", "fail", f"{free_gib} GiB", f">= {min_gib} GiB",
                          "critically low free disk space", "run: ./vision clean")
     if free_gib < min_gib:
@@ -1056,7 +1201,7 @@ def _mac_probe_account(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, An
         parts = line.split()
         if len(parts) == 2 and parts[1].isdigit():
             uid = int(parts[1])
-            if 500 <= uid < 65534 and not parts[0].startswith("_"):
+            if MACOS_INTERACTIVE_UID_MIN <= uid < MACOS_NOBODY_UID and not parts[0].startswith("_"):
                 accts.append(parts[0])
     if len(accts) > 1:
         return _item_res("account.single", "warn", ", ".join(accts), "1 interactive account",
@@ -1228,7 +1373,12 @@ def _apply_authorized_key_local(user: str, pubkey: str) -> None:
         st0 = os.lstat(ak)
         if stat.S_ISLNK(st0.st_mode) or not stat.S_ISREG(st0.st_mode):
             raise RuntimeError(f"refusing symlink or non-regular authorized_keys file {ak}")
-    _makedirs_owned_under_home_local(ssh_dir, home, leaf_mode=0o700, ancestor_mode=0o755)
+    _makedirs_owned_under_home_local(
+        ssh_dir,
+        home,
+        leaf_mode=MODE_DIR_PRIVATE,
+        ancestor_mode=MODE_DIR_PUBLIC,
+    )
     dir_fd = _open_dir_nofollow(ssh_dir)
     try:
         st = _stat_in_dir_nofollow(dir_fd, "authorized_keys")
@@ -1241,8 +1391,8 @@ def _apply_authorized_key_local(user: str, pubkey: str) -> None:
             if not stat.S_ISREG(fst.st_mode):
                 os.close(rfd)
                 raise RuntimeError(f"refusing non-regular authorized_keys file {ak}")
-            if (fst.st_mode & 0o077) != 0:
-                os.fchmod(rfd, 0o600)
+            if (fst.st_mode & MODE_GROUP_WORLD_MASK) != 0:
+                os.fchmod(rfd, MODE_FILE_PRIVATE)
             with os.fdopen(rfd, "r", encoding="utf-8") as rf:
                 existing = rf.read()
         if pubkey not in [ln.strip() for ln in existing.splitlines()]:
@@ -1252,17 +1402,17 @@ def _apply_authorized_key_local(user: str, pubkey: str) -> None:
             new_body += pubkey + "\n"
             cflags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
             if st is None:
-                fd = os.open("authorized_keys", cflags, 0o600, dir_fd=dir_fd)
-                os.fchmod(fd, 0o600)
+                fd = os.open("authorized_keys", cflags, MODE_FILE_PRIVATE, dir_fd=dir_fd)
+                os.fchmod(fd, MODE_FILE_PRIVATE)
                 with os.fdopen(fd, "w", encoding="utf-8") as wf:
                     wf.write(new_body)
                     wf.flush()
                     os.fsync(wf.fileno())
             else:
-                tmp_name = f".authorized_keys.tmp.{secrets.token_hex(6)}"
-                tfd = os.open(tmp_name, cflags, 0o600, dir_fd=dir_fd)
+                tmp_name = f".authorized_keys.tmp.{secrets.token_hex(TMP_SUFFIX_BYTES)}"
+                tfd = os.open(tmp_name, cflags, MODE_FILE_PRIVATE, dir_fd=dir_fd)
                 try:
-                    os.fchmod(tfd, 0o600)
+                    os.fchmod(tfd, MODE_FILE_PRIVATE)
                     with os.fdopen(tfd, "w", encoding="utf-8") as tf:
                         tf.write(new_body)
                         tf.flush()
@@ -1298,9 +1448,9 @@ def _apply_authorized_key(req: Dict[str, Any], ctx: Dict[str, Any]) -> Optional[
 def _wifi_ssh_is_active(wifi_dev: str, req: Optional[Dict[str, Any]] = None) -> bool:
     raw = str((req or {}).get("ssh_connection") or "") or os.environ.get("SSH_CONNECTION", "")
     conn = raw.split()
-    if len(conn) < 3 or not wifi_dev:
+    if len(conn) < SSH_CONNECTION_MIN_FIELDS or not wifi_dev:
         return False
-    server_ip = conn[2]
+    server_ip = conn[SSH_CONNECTION_SERVER_IP_IDX]
     p = run_cmd(["ipconfig", "getifaddr", wifi_dev])
     wifi_ip = p.stdout.strip() if p.returncode == 0 else ""
     return bool(wifi_ip and wifi_ip == server_ip)
@@ -1437,7 +1587,7 @@ def _mac_probe_firewall(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, A
     out = (p.stdout + p.stderr).strip()
     if "State = 0" in out or "disabled" in out.lower():
         return _item_res("macos.firewall", "ok", "disabled (trusted robot VLAN)")
-    port = validate_port(req.get("port") or 5805, "port")
+    port = validate_port(req.get("port") or DEFAULT_HTTP_PORT, "port")
     prefix = ctx.get("prefix") or "/opt/frc-vision"
     la = run_cmd([fw_bin, "--listapps"])
     la_out = la.stdout + la.stderr
@@ -1525,7 +1675,7 @@ def _redact_secrets(text: str, secrets_list: List[str]) -> str:
 
 def _run_security_interactive(
     cmd_line: str,
-    timeout: float = 30.0,
+    timeout: float = SECURITY_INTERACTIVE_DEFAULT_TIMEOUT_S,
     secrets_to_redact: Optional[List[str]] = None,
 ) -> subprocess.CompletedProcess:
     redact = list(secrets_to_redact or []) + _extract_security_secrets(cmd_line)
@@ -1634,7 +1784,7 @@ def _unlock_signing_keychain_local(user: str) -> Tuple[Optional[str], str]:
     _validate_hex_pw(pw, "signing passphrase")
     p = _run_security_interactive(
         f"unlock-keychain -p {pw} {_security_quote(kc_path)}",
-        timeout=15.0,
+        timeout=KEYCHAIN_CMD_TIMEOUT_S,
         secrets_to_redact=[pw],
     )
     if p.returncode != 0:
@@ -1653,14 +1803,14 @@ def _identity_exists_in_keychain(identity: str, kc_path: str = "") -> bool:
     argv_v = ["security", "find-identity", "-v", "-p", "codesigning"]
     if kc_path:
         argv_v.append(kc_path)
-    p = run_cmd(argv_v, timeout=15.0)
+    p = run_cmd(argv_v, timeout=KEYCHAIN_CMD_TIMEOUT_S)
     if p.returncode == 0 and f'"{identity}"' in p.stdout:
         return True
     if identity == DEFAULT_SIGN_IDENTITY_NAME or kc_path:
         argv_all = ["security", "find-identity", "-p", "codesigning"]
         if kc_path:
             argv_all.append(kc_path)
-        p2 = run_cmd(argv_all, timeout=15.0)
+        p2 = run_cmd(argv_all, timeout=KEYCHAIN_CMD_TIMEOUT_S)
         if p2.returncode == 0 and f'"{identity}"' in p2.stdout:
             return True
     return False
@@ -1684,7 +1834,7 @@ def _ensure_local_signing_identity_local(
 
     if _identity_exists_in_keychain(identity_name, unlocked_kc):
         if unlocked_kc and os.path.lexists(unlocked_kc):
-            _fchmod_regular_nofollow(unlocked_kc, 0o600, "signing keychain")
+            _fchmod_regular_nofollow(unlocked_kc, MODE_FILE_PRIVATE, "signing keychain")
         return None, identity_name, unlocked_kc
 
     if not unlocked_kc and _identity_exists_in_keychain(identity_name):
@@ -1693,41 +1843,49 @@ def _ensure_local_signing_identity_local(
     pw = _read_or_create_signing_passphrase(pw_path, user)
     home = user_home_dir(user)
     kc_dir = os.path.dirname(kc_path)
-    _makedirs_owned_under_home_local(kc_dir, home, leaf_mode=0o755, ancestor_mode=0o755)
+    _makedirs_owned_under_home_local(
+        kc_dir,
+        home,
+        leaf_mode=MODE_DIR_PUBLIC,
+        ancestor_mode=MODE_DIR_PUBLIC,
+    )
     kc_err2 = _check_regular_no_symlink(kc_path, "signing keychain")
     if kc_err2:
         return kc_err2, identity_name, ""
     if not os.path.lexists(kc_path):
         p_ck = _run_security_interactive(
             f"create-keychain -p {pw} {_security_quote(kc_path)}",
-            timeout=15.0,
+            timeout=KEYCHAIN_CMD_TIMEOUT_S,
             secrets_to_redact=[pw],
         )
         if p_ck.returncode != 0:
             return f"security create-keychain failed: {(p_ck.stderr or p_ck.stdout).strip()}", identity_name, ""
     if os.path.lexists(kc_path):
-        _fchmod_regular_nofollow(kc_path, 0o600, "signing keychain")
-    run_cmd(["security", "set-keychain-settings", "-t", "3600", "-l", kc_path], timeout=15.0)
+        _fchmod_regular_nofollow(kc_path, MODE_FILE_PRIVATE, "signing keychain")
+    run_cmd(
+        ["security", "set-keychain-settings", "-t", str(KEYCHAIN_LOCK_TIMEOUT_S), "-l", kc_path],
+        timeout=KEYCHAIN_CMD_TIMEOUT_S,
+    )
     p_ul = _run_security_interactive(
         f"unlock-keychain -p {pw} {_security_quote(kc_path)}",
-        timeout=15.0,
+        timeout=KEYCHAIN_CMD_TIMEOUT_S,
         secrets_to_redact=[pw],
     )
     if p_ul.returncode != 0:
         return f"security unlock-keychain failed: {(p_ul.stderr or p_ul.stdout).strip()}", identity_name, ""
 
     td = tempfile.mkdtemp(prefix="vision-cert-")
-    os.chmod(td, 0o700)
+    os.chmod(td, MODE_DIR_PRIVATE)
     try:
         cnf_path = os.path.join(td, "openssl.cnf")
         key_path = os.path.join(td, "signer.key")
         cert_path = os.path.join(td, "signer.crt")
         p12_path = os.path.join(td, "signer.p12")
         p12_pw_path = os.path.join(td, "p12.pass")
-        p12_pw = secrets.token_hex(16)
+        p12_pw = secrets.token_hex(P12_EXPORT_PASSWORD_BYTES)
         with open(p12_pw_path, "w", encoding="utf-8") as f:
             f.write(p12_pw)
-        os.chmod(p12_pw_path, 0o600)
+        os.chmod(p12_pw_path, MODE_FILE_PRIVATE)
         with open(cnf_path, "w", encoding="utf-8") as f:
             f.write(
                 "[req]\n"
@@ -1745,11 +1903,11 @@ def _ensure_local_signing_identity_local(
             )
         p_req = run_cmd(
             [
-                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-                "-days", "3650", "-keyout", key_path, "-out", cert_path,
+                "openssl", "req", "-x509", "-newkey", f"rsa:{SIGNING_RSA_KEY_BITS}", "-nodes",
+                "-days", str(SIGNING_CERT_VALIDITY_DAYS), "-keyout", key_path, "-out", cert_path,
                 "-config", cnf_path, "-extensions", "v3_codesign",
             ],
-            timeout=30.0,
+            timeout=OPENSSL_CMD_TIMEOUT_S,
         )
         if p_req.returncode != 0:
             return f"openssl req failed: {(p_req.stderr or p_req.stdout).strip()}", identity_name, ""
@@ -1760,7 +1918,7 @@ def _ensure_local_signing_identity_local(
                 "-inkey", key_path, "-in", cert_path, "-out", p12_path,
                 "-passout", f"file:{p12_pw_path}",
             ],
-            timeout=30.0,
+            timeout=OPENSSL_CMD_TIMEOUT_S,
         )
         if p_p12.returncode != 0:
             return f"openssl pkcs12 failed: {(p_p12.stderr or p_p12.stdout).strip()}", identity_name, ""
@@ -1768,7 +1926,7 @@ def _ensure_local_signing_identity_local(
         p_imp = _run_security_interactive(
             f"import {_security_quote(p12_path)} -k {_security_quote(kc_path)} "
             f"-P {p12_pw} -T /usr/bin/codesign -T /usr/bin/security",
-            timeout=30.0,
+            timeout=SECURITY_INTERACTIVE_DEFAULT_TIMEOUT_S,
             secrets_to_redact=[p12_pw],
         )
         if p_imp.returncode != 0:
@@ -1776,7 +1934,7 @@ def _ensure_local_signing_identity_local(
 
         p_part = _run_security_interactive(
             f"set-key-partition-list -S apple-tool:,apple:,codesign: -s -k {pw} {_security_quote(kc_path)}",
-            timeout=30.0,
+            timeout=SECURITY_INTERACTIVE_DEFAULT_TIMEOUT_S,
             secrets_to_redact=[pw],
         )
         if p_part.returncode != 0:
@@ -1785,7 +1943,7 @@ def _ensure_local_signing_identity_local(
         shutil.rmtree(td, ignore_errors=True)
 
     if os.path.lexists(kc_path):
-        _fchmod_regular_nofollow(kc_path, 0o600, "signing keychain")
+        _fchmod_regular_nofollow(kc_path, MODE_FILE_PRIVATE, "signing keychain")
 
     if not _identity_exists_in_keychain(identity_name, kc_path):
         return f"created signing certificate {identity_name!r} but codesigning identity not visible in {kc_path}", identity_name, kc_path
@@ -1905,12 +2063,12 @@ def _probe_unlock_token_local(tok_path: str, home: str = "") -> Dict[str, Any]:
     st = os.lstat(tok_path)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         return _item_res("security.unlock_token", "fail", "non-regular file", tok_path)
-    if (st.st_mode & 0o077) != 0:
+    if (st.st_mode & MODE_GROUP_WORLD_MASK) != 0:
         return _item_res(
             "security.unlock_token",
             "warn",
             f"mode {oct(stat.S_IMODE(st.st_mode))}",
-            "0o600",
+            oct(MODE_FILE_PRIVATE),
             "unlock token permissions too permissive",
             fix="run: ./vision provision",
         )
@@ -1996,7 +2154,7 @@ def _apply_storage(req: Dict[str, Any], ctx: Dict[str, Any]) -> Optional[str]:
     is_root = (current_user_name() == "root")
     parent = os.path.dirname(prefix)
     if parent and not os.path.lexists(parent):
-        os.makedirs(parent, mode=0o755, exist_ok=True)
+        os.makedirs(parent, mode=MODE_DIR_PUBLIC, exist_ok=True)
 
     if os.path.lexists(prefix):
         st_p = os.lstat(prefix)
@@ -2005,7 +2163,7 @@ def _apply_storage(req: Dict[str, Any], ctx: Dict[str, Any]) -> Optional[str]:
         prefix_created = False
     else:
         try:
-            os.mkdir(prefix, 0o755)
+            os.mkdir(prefix, MODE_DIR_PUBLIC)
             prefix_created = True
         except FileExistsError:
             st_p = os.lstat(prefix)
@@ -2022,7 +2180,7 @@ def _apply_storage(req: Dict[str, Any], ctx: Dict[str, Any]) -> Optional[str]:
         pfst = os.fstat(prefix_fd)
         if not stat.S_ISDIR(pfst.st_mode):
             return f"refusing non-directory storage path {prefix}"
-        os.fchmod(prefix_fd, 0o755)
+        os.fchmod(prefix_fd, MODE_DIR_PUBLIC)
         if is_root and (prefix_created or pfst.st_uid == 0):
             uid = user_uid(user)
             gid = user_gid(user)
@@ -2039,7 +2197,7 @@ def _apply_storage(req: Dict[str, Any], ctx: Dict[str, Any]) -> Optional[str]:
                 sub_created = False
             else:
                 try:
-                    os.mkdir(sub, 0o755, dir_fd=prefix_fd)
+                    os.mkdir(sub, MODE_DIR_PUBLIC, dir_fd=prefix_fd)
                     sub_created = True
                 except FileExistsError:
                     st = _stat_in_dir_nofollow(prefix_fd, sub)
@@ -2055,7 +2213,7 @@ def _apply_storage(req: Dict[str, Any], ctx: Dict[str, Any]) -> Optional[str]:
                 sfst = os.fstat(sub_fd)
                 if not stat.S_ISDIR(sfst.st_mode):
                     return f"refusing non-directory storage path {d}"
-                os.fchmod(sub_fd, 0o755)
+                os.fchmod(sub_fd, MODE_DIR_PUBLIC)
                 if is_root and (sub_created or sfst.st_uid == 0):
                     uid = user_uid(user)
                     gid = user_gid(user)
@@ -2128,7 +2286,7 @@ def verb_setup_build_host(req: Dict[str, Any]) -> Dict[str, Any]:
             brew_url = "https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh"
             env_brew = dict(env)
             env_brew["NONINTERACTIVE"] = "1"
-            p_dl = run_cmd(["curl", "-fsSL", brew_url], timeout=60.0)
+            p_dl = run_cmd(["curl", "-fsSL", brew_url], timeout=CMD_DEFAULT_TIMEOUT_S)
             if p_dl.returncode != 0 or not p_dl.stdout:
                 return {"ok": False, "error": f"failed to download Homebrew installer: {p_dl.stderr.strip()}"}
             p_ins = subprocess.run(["/bin/bash", "-c", p_dl.stdout], env=env_brew, check=False)
@@ -2149,7 +2307,7 @@ def verb_setup_build_host(req: Dict[str, Any]) -> Dict[str, Any]:
                     need_bazelisk = False
                 else:
                     with open(real, "rb") as f:
-                        if b"BAZELISK_SKIP_WRAPPER" in f.read(1024 * 1024):
+                        if b"BAZELISK_SKIP_WRAPPER" in f.read(BAZELISK_WRAPPER_SCAN_BYTES):
                             need_bazelisk = False
             except OSError:
                 pass
@@ -2176,7 +2334,7 @@ def verb_probe(req: Dict[str, Any]) -> Dict[str, Any]:
     sysname = host_os()
     prefix = validate_prefix(req.get("prefix") or "/opt/frc-vision")
     user = resolve_vision_user(req)
-    port = validate_port(req.get("port") or 5805, "port")
+    port = validate_port(req.get("port") or DEFAULT_HTTP_PORT, "port")
     if sysname == "Darwin":
         ctx = build_macos_ctx(req)
         items = [it.probe(req, ctx) for it in MACOS_ITEMS]
@@ -2269,10 +2427,10 @@ def _ensure_secure_net_tx_dir(tx_dir: Optional[str] = None) -> str:
             raise RuntimeError(f"refusing non-directory network tx dir {root}")
         if os.geteuid() == 0 and st.st_uid != 0:
             raise RuntimeError(f"refusing non-root network tx dir {root} (uid={st.st_uid})")
-        os.chmod(root, 0o700)
+        os.chmod(root, MODE_DIR_PRIVATE)
     else:
-        os.makedirs(root, mode=0o700, exist_ok=True)
-        os.chmod(root, 0o700)
+        os.makedirs(root, mode=MODE_DIR_PRIVATE, exist_ok=True)
+        os.chmod(root, MODE_DIR_PRIVATE)
         st = os.lstat(root)
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
             raise RuntimeError(f"refusing non-directory network tx dir {root}")
@@ -2341,7 +2499,7 @@ def _restore_network_state(
 def _macos_boot_epoch_s() -> Optional[int]:
     if host_os() != "Darwin":
         return None
-    p = run_cmd(["sysctl", "-n", "kern.boottime"], timeout=5.0)
+    p = run_cmd(["sysctl", "-n", "kern.boottime"], timeout=SYSCTL_TIMEOUT_S)
     if p.returncode != 0:
         return None
     m = re.search(r"sec\s*=\s*(\d+)", p.stdout)
@@ -2366,33 +2524,33 @@ def _ensure_network_recovery_daemon() -> bool:
         return True
     try:
         agent_dir = os.path.dirname(NET_RECOVER_AGENT)
-        os.makedirs(agent_dir, mode=0o755, exist_ok=True)
+        os.makedirs(agent_dir, mode=MODE_DIR_PUBLIC, exist_ok=True)
         if _IN_MEMORY_AGENT_SOURCE is not None:
-            tmp_ag = f"{NET_RECOVER_AGENT}.tmp.{secrets.token_hex(4)}"
+            tmp_ag = f"{NET_RECOVER_AGENT}.tmp.{secrets.token_hex(PLIST_TMP_SUFFIX_BYTES)}"
             with open(tmp_ag, "w", encoding="utf-8") as af:
                 af.write(_IN_MEMORY_AGENT_SOURCE)
-            os.chmod(tmp_ag, 0o755)
+            os.chmod(tmp_ag, MODE_DIR_PUBLIC)
             os.replace(tmp_ag, NET_RECOVER_AGENT)
         else:
             src_self = os.path.realpath(__file__)
             if src_self != os.path.realpath(NET_RECOVER_AGENT) and os.path.isfile(src_self):
-                tmp_ag = f"{NET_RECOVER_AGENT}.tmp.{secrets.token_hex(4)}"
+                tmp_ag = f"{NET_RECOVER_AGENT}.tmp.{secrets.token_hex(PLIST_TMP_SUFFIX_BYTES)}"
                 _copy_file(src_self, tmp_ag)
-                os.chmod(tmp_ag, 0o755)
+                os.chmod(tmp_ag, MODE_DIR_PUBLIC)
                 os.replace(tmp_ag, NET_RECOVER_AGENT)
 
         plist_dir = os.path.dirname(NET_RECOVER_PLIST)
-        os.makedirs(plist_dir, mode=0o755, exist_ok=True)
+        os.makedirs(plist_dir, mode=MODE_DIR_PUBLIC, exist_ok=True)
         plist_data = {
             "Label": NET_RECOVER_LABEL,
             "ProgramArguments": ["/usr/bin/python3", NET_RECOVER_AGENT, "_recover-network"],
             "RunAtLoad": True,
             "KeepAlive": False,
         }
-        tmp_pl = f"{NET_RECOVER_PLIST}.tmp.{secrets.token_hex(4)}"
+        tmp_pl = f"{NET_RECOVER_PLIST}.tmp.{secrets.token_hex(PLIST_TMP_SUFFIX_BYTES)}"
         with open(tmp_pl, "wb") as f:
             plistlib.dump(plist_data, f, fmt=plistlib.FMT_XML, sort_keys=True)
-        os.chmod(tmp_pl, 0o644)
+        os.chmod(tmp_pl, MODE_FILE_PUBLIC)
         os.replace(tmp_pl, NET_RECOVER_PLIST)
         return os.path.isfile(NET_RECOVER_AGENT)
     except OSError as exc:
@@ -2410,7 +2568,7 @@ def _validate_prev_host(prev_host: Any) -> Dict[str, str]:
             out[k] = validate_hostname(v)
     cn = str(prev_host.get("ComputerName") or "")
     if cn:
-        if len(cn) > 255 or cn.startswith("-") or any(c in cn for c in ("\n", "\r", "\0")):
+        if len(cn) > MAX_COMPUTER_NAME_LEN or cn.startswith("-") or any(c in cn for c in ("\n", "\r", "\0")):
             raise ValueError(f"invalid prev_host.ComputerName {cn!r}")
         out["ComputerName"] = cn
     return out
@@ -2444,7 +2602,7 @@ def _read_and_validate_tx_token(token_path: str) -> Optional[Dict[str, Any]]:
         if st_stat.st_uid != 0:
             log(f"refusing non-root network tx token {token_path} (uid={st_stat.st_uid})")
             return None
-        if (st_stat.st_mode & 0o077) != 0:
+        if (st_stat.st_mode & MODE_GROUP_WORLD_MASK) != 0:
             log(f"refusing group/world-accessible network tx token {token_path} (mode={oct(stat.S_IMODE(st_stat.st_mode))})")
             return None
     try:
@@ -2556,7 +2714,7 @@ def _tx_is_confirmed(token_path: str, ack_path: str, tx_id: str, user: str = "")
         st = os.lstat(ack_path)
         if not stat.S_ISREG(st.st_mode):
             return False
-        if (st.st_mode & 0o022) != 0:
+        if (st.st_mode & MODE_GROUP_WORLD_WRITE_MASK) != 0:
             return False
         if os.geteuid() == 0 and user:
             _, expected_uid = _resolve_ack_user_home_and_uid(user)
@@ -2595,7 +2753,7 @@ def _run_rollback_timer(token_path: str, delay_s: int) -> int:
         rem = deadline - time.monotonic()
         if rem <= 0:
             break
-        time.sleep(min(0.25, rem))
+        time.sleep(min(NETWORK_ROLLBACK_POLL_INTERVAL_S, rem))
     if _tx_is_confirmed(token_path, ack_path, tx_id, user=user):
         _cleanup_tx_files(token_path, ack_path)
         return 0
@@ -2657,12 +2815,12 @@ def verb_apply_network(req: Dict[str, Any]) -> Dict[str, Any]:
     want_router = validate_ipv4_host(req["router"], "router") if (want_ip and req.get("router")) else ""
     want_host = validate_hostname(req["hostname"]) if req.get("hostname") else ""
     tx_id = str(req.get("tx_id") or "")
-    timeout_s = int(req.get("rollback_timeout_s") or 45)
-    if timeout_s < 1 or timeout_s > 300:
+    timeout_s = int(req.get("rollback_timeout_s") or DEFAULT_NETWORK_ROLLBACK_TIMEOUT_S)
+    if timeout_s < MIN_NETWORK_ROLLBACK_TIMEOUT_S or timeout_s > MAX_NETWORK_ROLLBACK_TIMEOUT_S:
         raise ValueError(f"invalid rollback_timeout_s {timeout_s}")
     raw_delay = req.get("apply_delay_s")
-    apply_delay_s = 2 if raw_delay is None else int(raw_delay)
-    if apply_delay_s < 0 or apply_delay_s > 15:
+    apply_delay_s = DEFAULT_NETWORK_APPLY_DELAY_S if raw_delay is None else int(raw_delay)
+    if apply_delay_s < MIN_NETWORK_APPLY_DELAY_S or apply_delay_s > MAX_NETWORK_APPLY_DELAY_S:
         raise ValueError(f"invalid apply_delay_s {apply_delay_s}")
 
     _ensure_secure_net_tx_dir()
@@ -2697,7 +2855,7 @@ def verb_apply_network(req: Dict[str, Any]) -> Dict[str, Any]:
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
     now_epoch = time.time()
     try:
-        fd = os.open(token_path, flags, 0o600)
+        fd = os.open(token_path, flags, MODE_FILE_PRIVATE)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump({
                 "tx_id": tx_id,
@@ -2712,7 +2870,7 @@ def verb_apply_network(req: Dict[str, Any]) -> Dict[str, Any]:
             }, f)
             f.flush()
             os.fsync(f.fileno())
-        os.chmod(token_path, 0o600)
+        os.chmod(token_path, MODE_FILE_PRIVATE)
     except Exception:
         _cleanup_tx_files(token_path, ack_path)
         raise
@@ -2868,18 +3026,23 @@ def _write_net_ack_local(home: str, ack_dir: str, ack_path: str, tx_id: str) -> 
         st0 = os.lstat(ack_path)
         if stat.S_ISLNK(st0.st_mode) or not stat.S_ISREG(st0.st_mode):
             raise RuntimeError(f"refusing non-regular ack file {ack_path}")
-    _makedirs_owned_under_home_local(ack_dir, home, leaf_mode=0o700, ancestor_mode=0o755)
+    _makedirs_owned_under_home_local(
+        ack_dir,
+        home,
+        leaf_mode=MODE_DIR_PRIVATE,
+        ancestor_mode=MODE_DIR_PUBLIC,
+    )
     dir_fd = _open_dir_nofollow(ack_dir)
     base_name = os.path.basename(ack_path)
     try:
         st = _stat_in_dir_nofollow(dir_fd, base_name)
         if st is not None and (stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode)):
             raise RuntimeError(f"refusing non-regular ack file {ack_path}")
-        tmp_name = f".{base_name}.tmp.{secrets.token_hex(6)}"
+        tmp_name = f".{base_name}.tmp.{secrets.token_hex(TMP_SUFFIX_BYTES)}"
         cflags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(tmp_name, cflags, 0o600, dir_fd=dir_fd)
+        fd = os.open(tmp_name, cflags, MODE_FILE_PRIVATE, dir_fd=dir_fd)
         try:
-            os.fchmod(fd, 0o600)
+            os.fchmod(fd, MODE_FILE_PRIVATE)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(tx_id + "\n")
                 f.flush()
@@ -2899,7 +3062,7 @@ def _write_net_ack_local(home: str, ack_dir: str, ack_path: str, tx_id: str) -> 
 
 def _atomic_symlink(target: str, link_path: str) -> None:
     parent = os.path.dirname(link_path)
-    tmp_link = os.path.join(parent, f".{os.path.basename(link_path)}.tmp.{secrets.token_hex(6)}")
+    tmp_link = os.path.join(parent, f".{os.path.basename(link_path)}.tmp.{secrets.token_hex(TMP_SUFFIX_BYTES)}")
     try:
         os.symlink(target, tmp_link)
         os.replace(tmp_link, link_path)
@@ -2917,14 +3080,14 @@ def _make_readonly_tree(root_dir: str) -> None:
             p = os.path.join(dirpath, fn)
             if not os.path.islink(p):
                 mode = stat.S_IMODE(os.lstat(p).st_mode)
-                os.chmod(p, mode & ~0o222)
+                os.chmod(p, mode & ~MODE_ALL_WRITE_MASK)
         for dn in dirnames:
             p = os.path.join(dirpath, dn)
             if not os.path.islink(p):
                 mode = stat.S_IMODE(os.lstat(p).st_mode)
-                os.chmod(p, mode & ~0o222)
+                os.chmod(p, mode & ~MODE_ALL_WRITE_MASK)
     mode = stat.S_IMODE(os.lstat(root_dir).st_mode)
-    os.chmod(root_dir, mode & ~0o222)
+    os.chmod(root_dir, mode & ~MODE_ALL_WRITE_MASK)
 
 
 def _rmtree_readonly(path: str) -> None:
@@ -2935,14 +3098,14 @@ def _rmtree_readonly(path: str) -> None:
         return
     for dirpath, dirnames, filenames in os.walk(path, topdown=True):
         try:
-            os.chmod(dirpath, stat.S_IMODE(os.lstat(dirpath).st_mode) | 0o700)
+            os.chmod(dirpath, stat.S_IMODE(os.lstat(dirpath).st_mode) | MODE_DIR_PRIVATE)
         except OSError:
             pass
         for fn in filenames:
             p = os.path.join(dirpath, fn)
             if not os.path.islink(p):
                 try:
-                    os.chmod(p, stat.S_IMODE(os.lstat(p).st_mode) | 0o600)
+                    os.chmod(p, stat.S_IMODE(os.lstat(p).st_mode) | MODE_FILE_PRIVATE)
                 except OSError:
                     pass
     shutil.rmtree(path)
@@ -3072,10 +3235,13 @@ def _codesign_macos_bundle(
                 "--sign", "-", target_path,
             ]
             used = f"ad-hoc ({BUNDLE_IDENTIFIER})"
-        p = run_cmd(argv, timeout=30.0)
+        p = run_cmd(argv, timeout=CODESIGN_CMD_TIMEOUT_S)
         if p.returncode != 0:
             return f"codesign failed ({used}): {(p.stderr or p.stdout).strip()}", used
-        v = run_cmd(["codesign", "--verify", "--deep", "--strict", "--verbose=1", target_path], timeout=30.0)
+        v = run_cmd(
+            ["codesign", "--verify", "--deep", "--strict", "--verbose=1", target_path],
+            timeout=CODESIGN_CMD_TIMEOUT_S,
+        )
         if v.returncode != 0:
             return f"codesign verify failed: {(v.stderr or v.stdout).strip()}", used
         return None, used
@@ -3147,14 +3313,14 @@ def _install_bundle_from_parts(
             if stat.S_ISLNK(st_d.st_mode) or not stat.S_ISDIR(st_d.st_mode):
                 return {"ok": False, "error": f"refusing symlink or non-directory storage path {d}"}
         else:
-            os.makedirs(d, mode=0o755, exist_ok=True)
+            os.makedirs(d, mode=MODE_DIR_PUBLIC, exist_ok=True)
 
-    rev_short = re.sub(r"[^a-zA-Z0-9]", "", git_revision)[:12] or "nogit"
+    rev_short = re.sub(r"[^a-zA-Z0-9]", "", git_revision)[:GIT_SHORT_REV_LEN] or "nogit"
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
     bundle_id = f"{stamp}-{rev_short}"
     bundle_dir = os.path.join(prefix, "bundles", bundle_id)
     if os.path.exists(bundle_dir):
-        bundle_id = f"{stamp}-{rev_short}-{secrets.token_hex(2)}"
+        bundle_id = f"{stamp}-{rev_short}-{secrets.token_hex(BUNDLE_COLLISION_SUFFIX_BYTES)}"
         bundle_dir = os.path.join(prefix, "bundles", bundle_id)
 
     is_darwin = (host_os() == "Darwin")
@@ -3166,13 +3332,13 @@ def _install_bundle_from_parts(
             res_dir = os.path.join(contents_dir, "Resources")
             layouts_dst = os.path.join(res_dir, "layouts")
             web_dst = os.path.join(res_dir, "web", "dist")
-            os.makedirs(macos_dir, mode=0o755)
-            os.makedirs(layouts_dst, mode=0o755)
-            os.makedirs(os.path.dirname(web_dst), mode=0o755)
+            os.makedirs(macos_dir, mode=MODE_DIR_PUBLIC)
+            os.makedirs(layouts_dst, mode=MODE_DIR_PUBLIC)
+            os.makedirs(os.path.dirname(web_dst), mode=MODE_DIR_PUBLIC)
 
             bin_dst = os.path.join(macos_dir, "vision_server")
             _copy_file(binary_src, bin_dst)
-            os.chmod(bin_dst, 0o755)
+            os.chmod(bin_dst, MODE_DIR_PUBLIC)
 
             shutil.copytree(web_dist_src, web_dst, copy_function=_copy_file)
             for entry in sorted(os.listdir(layouts_src_dir)):
@@ -3184,16 +3350,16 @@ def _install_bundle_from_parts(
             info_plist_path = os.path.join(contents_dir, "Info.plist")
             with open(info_plist_path, "wb") as pf:
                 plistlib.dump(_build_bundle_info_plist(bundle_id), pf, fmt=plistlib.FMT_XML, sort_keys=True)
-            os.chmod(info_plist_path, 0o644)
+            os.chmod(info_plist_path, MODE_FILE_PUBLIC)
 
             sign_err, sign_used = _codesign_macos_bundle(app_dir, sign_identity, user=user)
             if sign_err:
                 raise RuntimeError(sign_err)
         else:
-            os.makedirs(os.path.join(bundle_dir, "layouts"), mode=0o755)
+            os.makedirs(os.path.join(bundle_dir, "layouts"), mode=MODE_DIR_PUBLIC)
             bin_dst = os.path.join(bundle_dir, "vision_server")
             _copy_file(binary_src, bin_dst)
-            os.chmod(bin_dst, 0o755)
+            os.chmod(bin_dst, MODE_DIR_PUBLIC)
             sign_used = ""
 
             web_dst = os.path.join(bundle_dir, "web", "dist")
@@ -3223,11 +3389,11 @@ def _install_bundle_from_parts(
                 is_macos=is_darwin,
                 unlock_token_file=unlock_token_path,
             ))
-        os.chmod(run_sh_path, 0o755)
+        os.chmod(run_sh_path, MODE_DIR_PUBLIC)
 
         # Warm-up & self-check: run --help from final path so macOS pays its
         # first-exec charge outside LaunchAgent startup and proves binary runs.
-        probe = run_cmd([bin_dst, "--help"], timeout=15.0)
+        probe = run_cmd([bin_dst, "--help"], timeout=BINARY_SELF_CHECK_TIMEOUT_S)
         if probe.returncode != 0:
             raise RuntimeError(
                 f"installed binary self-check (--help) failed (exit {probe.returncode}): "
@@ -3258,7 +3424,7 @@ def _install_bundle_from_parts(
             f.write("\n")
 
         _make_readonly_tree(bundle_dir)
-        run_cmd(["sync"], timeout=15.0)
+        run_cmd(["sync"], timeout=SYNC_CMD_TIMEOUT_S)
 
         # Atomic previous/current swap.
         cur_link = os.path.join(prefix, "current")
@@ -3298,14 +3464,14 @@ def verb_install(req: Dict[str, Any]) -> Dict[str, Any]:
         return _install_bundle_from_parts(
             prefix=prefix,
             user=user,
-            port=validate_port(req.get("port") or 5805, "port"),
+            port=validate_port(req.get("port") or DEFAULT_HTTP_PORT, "port"),
             binary_src=os.path.join(stage_abs, "vision_server"),
             web_dist_src=os.path.join(stage_abs, "web", "dist"),
             layouts_src_dir=os.path.join(stage_abs, "layouts"),
             layout_name=str(req.get("layout") or "2026-rebuilt-welded.json"),
             nt_team=req.get("nt_team"),
             nt_host=str(req.get("nt_host") or ""),
-            nt_port=validate_port(req.get("nt_port") or 5810, "nt_port"),
+            nt_port=validate_port(req.get("nt_port") or DEFAULT_NT4_PORT, "nt_port"),
             sign_identity=str(req.get("sign_identity") or ""),
             git_revision=str(req.get("git_revision") or ""),
             git_dirty=bool(req.get("git_dirty")),
@@ -3329,8 +3495,8 @@ def verb_remote_build(req: Dict[str, Any]) -> Dict[str, Any]:
 
     disk_cache = _resolve_home_rel(".cache/frc-vision-bazel-disk", "disk_cache")
     os.makedirs(disk_cache, exist_ok=True)
-    max_gb = int(req.get("disk_cache_max_gb") or 20)
-    if max_gb < 2 or max_gb > 500:
+    max_gb = int(req.get("disk_cache_max_gb") or DEFAULT_DISK_CACHE_MAX_GB)
+    if max_gb < MIN_DISK_CACHE_MAX_GB or max_gb > MAX_DISK_CACHE_MAX_GB:
         raise ValueError(f"invalid disk_cache_max_gb {max_gb}")
 
     env = _with_brew_path()
@@ -3370,14 +3536,14 @@ def verb_remote_build(req: Dict[str, Any]) -> Dict[str, Any]:
     inst = _install_bundle_from_parts(
         prefix=validate_prefix(req.get("prefix") or "/opt/frc-vision"),
         user=resolve_vision_user(req),
-        port=validate_port(req.get("port") or 5805, "port"),
+        port=validate_port(req.get("port") or DEFAULT_HTTP_PORT, "port"),
         binary_src=bin_path,
         web_dist_src=web_dist,
         layouts_src_dir=layouts_dir,
         layout_name=str(req.get("layout") or "2026-rebuilt-welded.json"),
         nt_team=req.get("nt_team"),
         nt_host=str(req.get("nt_host") or ""),
-        nt_port=validate_port(req.get("nt_port") or 5810, "nt_port"),
+        nt_port=validate_port(req.get("nt_port") or DEFAULT_NT4_PORT, "nt_port"),
         sign_identity=str(req.get("sign_identity") or ""),
         git_revision=str(req.get("git_revision") or ""),
         git_dirty=bool(req.get("git_dirty")),
@@ -3392,7 +3558,7 @@ def verb_rollback(req: Dict[str, Any]) -> Dict[str, Any]:
     """Atomically swap current and previous bundles after verifying previous."""
     prefix = validate_prefix(req.get("prefix") or "/opt/frc-vision")
     user = resolve_vision_user(req)
-    port = validate_port(req.get("port") or 5805, "port")
+    port = validate_port(req.get("port") or DEFAULT_HTTP_PORT, "port")
     force = bool(req.get("force"))
 
     allowed, gate = _gate_allowed(port, user, force)
@@ -3424,7 +3590,7 @@ def verb_rollback(req: Dict[str, Any]) -> Dict[str, Any]:
         check_binary_arch(prev_bin, host_os(), host_arch())
     except RuntimeError as exc:
         return {"ok": False, "error": f"previous bundle binary invalid: {exc}"}
-    probe = run_cmd([prev_bin, "--help"], timeout=15.0)
+    probe = run_cmd([prev_bin, "--help"], timeout=BINARY_SELF_CHECK_TIMEOUT_S)
     if probe.returncode != 0:
         return {"ok": False, "error": f"previous bundle binary self-check failed (exit {probe.returncode})"}
 
@@ -3458,7 +3624,12 @@ def _write_macos_launch_agent_local(user: str, prefix: str) -> str:
     plist_path = _macos_plist_path(user)
     plist_dir = os.path.dirname(plist_path)
     plist_name = os.path.basename(plist_path)
-    _makedirs_owned_under_home_local(plist_dir, user_home_dir(user), leaf_mode=0o755, ancestor_mode=0o755)
+    _makedirs_owned_under_home_local(
+        plist_dir,
+        user_home_dir(user),
+        leaf_mode=MODE_DIR_PUBLIC,
+        ancestor_mode=MODE_DIR_PUBLIC,
+    )
     plist_data = {
         "Label": LABEL_MACOS,
         "LimitLoadToSessionType": "Aqua",
@@ -3467,7 +3638,7 @@ def _write_macos_launch_agent_local(user: str, prefix: str) -> str:
         "WorkingDirectory": prefix,
         "RunAtLoad": True,
         "KeepAlive": True,
-        "ThrottleInterval": 2,
+        "ThrottleInterval": LAUNCHD_THROTTLE_INTERVAL_S,
         "StandardOutPath": f"{prefix}/logs/vision_server.out.log",
         "StandardErrorPath": f"{prefix}/logs/vision_server.err.log",
         "EnvironmentVariables": {
@@ -3479,11 +3650,11 @@ def _write_macos_launch_agent_local(user: str, prefix: str) -> str:
         st = _stat_in_dir_nofollow(dir_fd, plist_name)
         if st is not None and (stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode)):
             raise RuntimeError(f"refusing non-regular LaunchAgent plist {plist_path}")
-        tmp_name = f".{plist_name}.tmp.{secrets.token_hex(4)}"
+        tmp_name = f".{plist_name}.tmp.{secrets.token_hex(PLIST_TMP_SUFFIX_BYTES)}"
         cflags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(tmp_name, cflags, 0o644, dir_fd=dir_fd)
+        fd = os.open(tmp_name, cflags, MODE_FILE_PUBLIC, dir_fd=dir_fd)
         try:
-            os.fchmod(fd, 0o644)
+            os.fchmod(fd, MODE_FILE_PUBLIC)
             with os.fdopen(fd, "wb") as f:
                 plistlib.dump(plist_data, f, fmt=plistlib.FMT_XML, sort_keys=True)
                 f.flush()
@@ -3520,16 +3691,16 @@ def _write_linux_systemd_unit(user: str, prefix: str) -> str:
         f"WorkingDirectory={prefix}\n"
         f"ExecStart={prefix}/current/run.sh\n"
         "Restart=always\n"
-        "RestartSec=2\n"
+        f"RestartSec={SYSTEMD_RESTART_SEC_S}\n"
         f"StandardOutput=append:{prefix}/logs/vision_server.out.log\n"
         f"StandardError=append:{prefix}/logs/vision_server.err.log\n\n"
         "[Install]\n"
         "WantedBy=multi-user.target\n"
     )
-    os.makedirs(os.path.dirname(unit_path), mode=0o755, exist_ok=True)
+    os.makedirs(os.path.dirname(unit_path), mode=MODE_DIR_PUBLIC, exist_ok=True)
     with open(unit_path, "w", encoding="utf-8") as f:
         f.write(content)
-    os.chmod(unit_path, 0o644)
+    os.chmod(unit_path, MODE_FILE_PUBLIC)
     return unit_path
 
 
@@ -3537,7 +3708,7 @@ def verb_gate_and_restart(req: Dict[str, Any]) -> Dict[str, Any]:
     """Re-check safety gate, optionally write boot plist/unit, and restart vision_server."""
     prefix = validate_prefix(req.get("prefix") or "/opt/frc-vision")
     user = resolve_vision_user(req)
-    port = validate_port(req.get("port") or 5805, "port")
+    port = validate_port(req.get("port") or DEFAULT_HTTP_PORT, "port")
     enable_boot = bool(req.get("enable_boot"))
     force = bool(req.get("force"))
 
@@ -3573,13 +3744,18 @@ def verb_gate_and_restart(req: Dict[str, Any]) -> Dict[str, Any]:
                 ),
             }
         svc_target = f"gui/{uid}/{LABEL_MACOS}"
-        already_loaded = (run_cmd(["launchctl", "print", svc_target], timeout=10.0).returncode == 0)
+        already_loaded = (
+            run_cmd(["launchctl", "print", svc_target], timeout=LAUNCHCTL_PRINT_TIMEOUT_S).returncode == 0
+        )
 
         # If the job is already loaded and the plist did not change, kickstart -k
         # atomically stops the old process and starts the new current/run.sh without
         # a bootout/bootstrap race.
         if already_loaded and not plist_written:
-            p_kick = run_cmd(["launchctl", "kickstart", "-k", svc_target], timeout=15.0)
+            p_kick = run_cmd(
+                ["launchctl", "kickstart", "-k", svc_target],
+                timeout=LAUNCHCTL_MUTATE_TIMEOUT_S,
+            )
             if p_kick.returncode != 0:
                 return {
                     "ok": False,
@@ -3594,16 +3770,24 @@ def verb_gate_and_restart(req: Dict[str, Any]) -> Dict[str, Any]:
 
         # Otherwise cleanly unload first and wait for teardown before bootstrapping.
         if already_loaded:
-            run_cmd(["launchctl", "bootout", svc_target], timeout=15.0)
-            unload_deadline = time.monotonic() + 5.0
+            run_cmd(["launchctl", "bootout", svc_target], timeout=LAUNCHCTL_MUTATE_TIMEOUT_S)
+            unload_deadline = time.monotonic() + LAUNCHCTL_UNLOAD_TIMEOUT_S
             while time.monotonic() < unload_deadline:
-                if run_cmd(["launchctl", "print", svc_target], timeout=5.0).returncode != 0:
+                if (
+                    run_cmd(
+                        ["launchctl", "print", svc_target],
+                        timeout=LAUNCHCTL_UNLOAD_PROBE_TIMEOUT_S,
+                    ).returncode != 0
+                ):
                     break
-                time.sleep(0.1)
+                time.sleep(LAUNCHCTL_UNLOAD_POLL_INTERVAL_S)
             # Brief grace for TCP socket & USB camera teardown before RunAtLoad spawn.
-            time.sleep(0.25)
+            time.sleep(LAUNCHCTL_TEARDOWN_GRACE_S)
 
-        p_boot = run_cmd(["launchctl", "bootstrap", f"gui/{uid}", plist_path], timeout=15.0)
+        p_boot = run_cmd(
+            ["launchctl", "bootstrap", f"gui/{uid}", plist_path],
+            timeout=LAUNCHCTL_MUTATE_TIMEOUT_S,
+        )
         if p_boot.returncode != 0:
             return {
                 "ok": False,
@@ -3611,9 +3795,12 @@ def verb_gate_and_restart(req: Dict[str, Any]) -> Dict[str, Any]:
             }
         # RunAtLoad=True launches immediately on bootstrap; only kickstart (no -k)
         # if launchd did not spawn a process yet.
-        post = run_cmd(["launchctl", "print", svc_target], timeout=10.0)
+        post = run_cmd(["launchctl", "print", svc_target], timeout=LAUNCHCTL_PRINT_TIMEOUT_S)
         if post.returncode == 0 and parse_launchctl_pid(post.stdout) is None and "state = running" not in post.stdout:
-            p_kick = run_cmd(["launchctl", "kickstart", svc_target], timeout=15.0)
+            p_kick = run_cmd(
+                ["launchctl", "kickstart", svc_target],
+                timeout=LAUNCHCTL_MUTATE_TIMEOUT_S,
+            )
             if p_kick.returncode != 0:
                 return {
                     "ok": False,
@@ -3629,11 +3816,11 @@ def verb_gate_and_restart(req: Dict[str, Any]) -> Dict[str, Any]:
     if sysname == "Linux":
         if enable_boot:
             _write_linux_systemd_unit(user, prefix)
-            run_cmd(["systemctl", "daemon-reload"], timeout=30.0)
-            p_en = run_cmd(["systemctl", "enable", SYSTEMD_UNIT], timeout=30.0)
+            run_cmd(["systemctl", "daemon-reload"], timeout=SYSTEMCTL_CMD_TIMEOUT_S)
+            p_en = run_cmd(["systemctl", "enable", SYSTEMD_UNIT], timeout=SYSTEMCTL_CMD_TIMEOUT_S)
             if p_en.returncode != 0:
                 return {"ok": False, "error": f"systemctl enable failed: {p_en.stderr.strip()}"}
-        p_re = run_cmd(["systemctl", "restart", SYSTEMD_UNIT], timeout=30.0)
+        p_re = run_cmd(["systemctl", "restart", SYSTEMD_UNIT], timeout=SYSTEMCTL_CMD_TIMEOUT_S)
         if p_re.returncode != 0:
             return {"ok": False, "error": f"systemctl restart failed: {p_re.stderr.strip()}"}
         return {"ok": True, "manager": "systemd", "pre_pid": pre_pid}
@@ -3644,14 +3831,14 @@ def verb_gate_and_restart(req: Dict[str, Any]) -> Dict[str, Any]:
 def _expected_nt_address(
     nt_host: str = "",
     nt_team: Optional[int] = None,
-    nt_port: int = 5810,
+    nt_port: int = DEFAULT_NT4_PORT,
 ) -> str:
     if nt_host:
         return f"{nt_host}:{nt_port}"
     if nt_team is not None and not isinstance(nt_team, bool):
         t = int(nt_team)
         if t > 0:
-            return f"10.{t // 100}.{t % 100}.2:{nt_port}"
+            return f"10.{t // FRC_TEAM_OCTET_DIVISOR}.{t % FRC_TEAM_OCTET_DIVISOR}.2:{nt_port}"
     return ""
 
 
@@ -3751,10 +3938,10 @@ def verb_verify_service(req: Dict[str, Any]) -> Dict[str, Any]:
     """Poll /api/state after restart and verify bundle identity, cameras, NT4, and auto-rollback."""
     prefix = validate_prefix(req.get("prefix") or "/opt/frc-vision")
     user = resolve_vision_user(req)
-    port = validate_port(req.get("port") or 5805, "port")
+    port = validate_port(req.get("port") or DEFAULT_HTTP_PORT, "port")
     expected_bundle_id = str(req.get("expected_bundle_id") or "")
     pre_pid = req.get("pre_pid")
-    timeout_s = float(req.get("timeout_s") or 15.0)
+    timeout_s = float(req.get("timeout_s") or DEFAULT_VERIFY_SERVICE_TIMEOUT_S)
     allow_no_camera = bool(req.get("allow_no_camera"))
     allow_no_nt = bool(req.get("allow_no_nt"))
     auto_rollback = bool(req.get("auto_rollback"))
@@ -3766,7 +3953,7 @@ def verb_verify_service(req: Dict[str, Any]) -> Dict[str, Any]:
         expected_nt_address = _expected_nt_address(
             nt_host=str(req.get("nt_host") or (manifest or {}).get("nt_host") or ""),
             nt_team=req.get("nt_team") if req.get("nt_team") is not None else (manifest or {}).get("nt_team"),
-            nt_port=int(req.get("nt_port") or (manifest or {}).get("nt_port") or 5810),
+            nt_port=int(req.get("nt_port") or (manifest or {}).get("nt_port") or DEFAULT_NT4_PORT),
         )
 
     def _fail_with_optional_rollback(err_msg: str) -> Dict[str, Any]:
@@ -3801,11 +3988,18 @@ def verb_verify_service(req: Dict[str, Any]) -> Dict[str, Any]:
     last_err = "timed out waiting for vision_server /api/state"
     while time.monotonic() < deadline:
         rt = service_runtime_state(user)
-        code, state, err = fetch_json(f"http://127.0.0.1:{port}/api/state", timeout=1.5)
-        if code == 200 and isinstance(state, dict) and rt.get("running"):
+        code, state, err = fetch_json(
+            f"http://127.0.0.1:{port}/api/state",
+            timeout=LOCAL_API_STATE_TIMEOUT_S,
+        )
+        if code == HTTP_OK_STATUS and isinstance(state, dict) and rt.get("running"):
             pid = rt.get("pid")
             uptime = (state.get("system_health") or {}).get("process_uptime_s")
-            uptime_fresh = isinstance(uptime, (int, float)) and uptime < max(30.0, timeout_s + 5.0)
+            fresh_window_s = max(
+                VERIFY_MIN_FRESH_UPTIME_WINDOW_S,
+                timeout_s + VERIFY_FRESH_UPTIME_MARGIN_S,
+            )
+            uptime_fresh = isinstance(uptime, (int, float)) and uptime < fresh_window_s
             if pre_pid is not None:
                 is_fresh = (pid is not None) and (pid != pre_pid)
             else:
@@ -3857,7 +4051,7 @@ def verb_verify_service(req: Dict[str, Any]) -> Dict[str, Any]:
                 last_err = func_err
         else:
             last_err = err or f"service running={rt.get('running')} HTTP={code}"
-        time.sleep(0.5)
+        time.sleep(VERIFY_SERVICE_POLL_INTERVAL_S)
 
     return _fail_with_optional_rollback(last_err)
 
@@ -3866,7 +4060,10 @@ def verb_verify_service(req: Dict[str, Any]) -> Dict[str, Any]:
 
 def verb_logs(req: Dict[str, Any]) -> Dict[str, Any]:
     prefix = validate_prefix(req.get("prefix") or "/opt/frc-vision")
-    lines = max(1, min(2000, int(req.get("lines") or 80)))
+    lines = max(
+        MIN_LOG_TAIL_LINES,
+        min(MAX_LOG_TAIL_LINES, int(req.get("lines") or DEFAULT_LOG_TAIL_LINES)),
+    )
     logs_dir = os.path.join(prefix, "logs")
     out: Dict[str, str] = {}
     for name in ("vision_server.out.log", "vision_server.err.log"):
@@ -3889,7 +4086,10 @@ def verb_clean(req: Dict[str, Any]) -> Dict[str, Any]:
     NEVER deletes <prefix>/config, <prefix>/logs, or <prefix>/recordings.
     """
     prefix = validate_prefix(req.get("prefix") or "/opt/frc-vision")
-    keep = max(1, int(req.get("keep") or 3))
+    keep = max(
+        MIN_CLEAN_KEEP_BUNDLES,
+        int(req.get("keep") or DEFAULT_CLEAN_KEEP_BUNDLES),
+    )
     apply_del = bool(req.get("apply"))
 
     bundles_dir = os.path.join(prefix, "bundles")
@@ -4015,8 +4215,8 @@ def _handle_user_op_json(op: str, payload: Any) -> int:
             _makedirs_owned_under_home_local(
                 str(payload["target_dir"]),
                 str(payload["home"]),
-                leaf_mode=int(payload.get("leaf_mode", 0o700)),
-                ancestor_mode=int(payload.get("ancestor_mode", 0o755)),
+                leaf_mode=int(payload.get("leaf_mode", MODE_DIR_PRIVATE)),
+                ancestor_mode=int(payload.get("ancestor_mode", MODE_DIR_PUBLIC)),
             )
         elif op == "ensure-signing-passphrase":
             pw_path = str(payload["pw_path"])
@@ -4137,7 +4337,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "vision_agent: direct --request/--result invocation was removed; "
         "use deploy/vision_cli.py stdin framing or internal recovery verbs.\n"
     )
-    return 2
+    return EXIT_CODE_USAGE_ERROR
 
 
 if __name__ == "__main__":

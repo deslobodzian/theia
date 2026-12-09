@@ -12,6 +12,14 @@
 namespace vision {
 namespace {
 
+// Background worker condition-variable poll intervals.
+constexpr int kDisabledWorkerPollMs = 20;
+constexpr int kReconnectWorkerPollMs = 10;
+constexpr int kIdleWorkerPollMs = 25;
+// Window over which processed-frame FPS is smoothed (400 ms).
+constexpr int64_t kFpsMeasurementWindowNs = 400LL * kNsPerMs;
+constexpr double kFallbackNegotiatedFps = 30.0;
+
 struct SourceStopSync {
   std::mutex mu;
   std::condition_variable cv;
@@ -22,7 +30,8 @@ struct SourceStopSync {
 void StopSourceBounded(const std::shared_ptr<CameraRunner::SourceHolder>& holder,
                        int timeout_ms) {
   if (!holder || holder->stop_wedged.load(std::memory_order_acquire)) return;
-  const int bounded_ms = std::clamp(timeout_ms, 20, 60000);
+  const int bounded_ms =
+      std::clamp(timeout_ms, kMinCameraStopTimeoutMs, kMaxCameraStopTimeoutMs);
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::milliseconds(bounded_ms);
 
@@ -160,12 +169,12 @@ struct CameraRunner::WorkerState : std::enable_shared_from_this<WorkerState> {
   CameraSourceConfig source_config;
   SourceFactory source_factory;
   bool manage_source_reconnect{false};
-  int64_t frame_timeout_ns{500'000'000LL};
-  int64_t first_frame_timeout_ns{3'000'000'000LL};
-  int64_t startup_grace_ns{5'000'000'000LL};
-  int64_t first_retry_ns{100'000'000LL};
-  int64_t max_retry_ns{1'000'000'000LL};
-  int default_stop_timeout_ms{4000};
+  int64_t frame_timeout_ns{kDefaultCameraFrameTimeoutNs};
+  int64_t first_frame_timeout_ns{kDefaultFirstFrameTimeoutNs};
+  int64_t startup_grace_ns{kDefaultStartupGraceNs};
+  int64_t first_retry_ns{kDefaultFirstRetryNs};
+  int64_t max_retry_ns{kDefaultMaxRetryNs};
+  int default_stop_timeout_ms{kDefaultCameraStopTimeoutMs};
   ThreadInitHook on_worker_start;
 
   std::shared_ptr<SourceHolder> source_holder;
@@ -217,7 +226,7 @@ struct CameraRunner::WorkerState : std::enable_shared_from_this<WorkerState> {
   bool opened_once{false};
   int64_t connect_started_ns{0};
   int64_t retry_at_ns{0};
-  int64_t retry_delay_ns{100'000'000LL};
+  int64_t retry_delay_ns{kDefaultFirstRetryNs};
   uint64_t open_reports{0};
   bool stalled_state{false};
 };
@@ -288,13 +297,14 @@ bool CameraRunner::Start() {
 void CameraRunner::Stop(int timeout_ms) {
   std::shared_ptr<WorkerState> st;
   std::thread to_join;
-  int eff_timeout_ms = 4000;
+  int eff_timeout_ms = kDefaultCameraStopTimeoutMs;
   {
     std::lock_guard lk(lifecycle_mu_);
     st = state_;
     eff_timeout_ms =
         (timeout_ms >= 0) ? timeout_ms : st->default_stop_timeout_ms;
-    eff_timeout_ms = std::clamp(eff_timeout_ms, 20, 60000);
+    eff_timeout_ms = std::clamp(eff_timeout_ms, kMinCameraStopTimeoutMs,
+                                kMaxCameraStopTimeoutMs);
 
     // Clear all caller callbacks under lock before stopping/returning so a
     // detached wedged worker or source never retains or invokes caller objects.
@@ -337,7 +347,9 @@ void CameraRunner::Stop(int timeout_ms) {
   }
 
   // Stop source with bounded wait; detach only SourceHolder if wedged.
-  StopSourceBounded(st->source_holder, worker_exited ? eff_timeout_ms : 20);
+  StopSourceBounded(
+      st->source_holder,
+      worker_exited ? eff_timeout_ms : kMinCameraStopTimeoutMs);
 }
 
 bool CameraRunner::IsRunning() const noexcept {
@@ -526,10 +538,11 @@ void CameraRunner::WorkerLoop(std::shared_ptr<WorkerState> state) {
   while (!state->stop_requested.load(std::memory_order_acquire)) {
     if (!state->enabled.load(std::memory_order_acquire)) {
       std::unique_lock lk(state->wake_mu);
-      state->wake_cv.wait_for(lk, std::chrono::milliseconds(20), [&]() {
-        return state->stop_requested.load(std::memory_order_acquire) ||
-               state->enabled.load(std::memory_order_acquire);
-      });
+      state->wake_cv.wait_for(
+          lk, std::chrono::milliseconds(kDisabledWorkerPollMs), [&]() {
+            return state->stop_requested.load(std::memory_order_acquire) ||
+                   state->enabled.load(std::memory_order_acquire);
+          });
       continue;
     }
 
@@ -538,7 +551,9 @@ void CameraRunner::WorkerLoop(std::shared_ptr<WorkerState> state) {
     if (state->stop_requested.load(std::memory_order_acquire)) break;
     if (!processed && !state->mailbox.HasReady()) {
       std::unique_lock lk(state->wake_mu);
-      const int wait_ms = state->manage_source_reconnect ? 10 : 25;
+      const int wait_ms = state->manage_source_reconnect
+                              ? kReconnectWorkerPollMs
+                              : kIdleWorkerPollMs;
       state->wake_cv.wait_for(lk, std::chrono::milliseconds(wait_ms), [&]() {
         return state->stop_requested.load(std::memory_order_acquire) ||
                state->mailbox.HasReady();
@@ -842,7 +857,7 @@ bool CameraRunner::ProcessPendingFrameImpl(WorkerState& state, int64_t now_ns,
   bool src_recovering = false;
   bool ctrl_applied = true;
   bool src_shared_clock = true;
-  double neg_fps = 30.0;
+  double neg_fps = kFallbackNegotiatedFps;
   uint64_t src_dropped = 0;
   CameraFault fault = CameraFault::kNone;
   std::string fault_msg;
@@ -885,10 +900,10 @@ bool CameraRunner::ProcessPendingFrameImpl(WorkerState& state, int64_t now_ns,
       state.fps_window_valid = false;
     } else {
       const int64_t dt_ns = now_ns - state.last_fps_window_ns;
-      if (dt_ns >= 400'000'000LL) {
+      if (dt_ns >= kFpsMeasurementWindowNs) {
         state.actual_fps =
             static_cast<double>(processed_total - state.last_fps_frames) /
-            (static_cast<double>(dt_ns) * 1e-9);
+            (static_cast<double>(dt_ns) * kSecondsPerNs);
         state.last_fps_window_ns = now_ns;
         state.last_fps_frames = processed_total;
         state.fps_window_valid = true;

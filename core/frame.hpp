@@ -19,6 +19,62 @@
 
 namespace vision {
 
+// Symmetric manual latency calibration bound (covers <= 0.5 s transport skew).
+inline constexpr double kMaxLatencyOffsetMs = 500.0;
+// Upper sanity limit on rolling-shutter frame readout time (seconds).
+inline constexpr double kMaxReadoutTimeS = 10.0;
+// Triple-buffered newest-wins mailbox slot count (filling, ready, processing).
+inline constexpr size_t kFrameMailboxSlotCount = 3;
+
+// Integer BT.601 luma coefficients summing to 256 (0.299 R + 0.587 G + 0.114 B).
+inline constexpr uint32_t kBt601LumaWeightR = 77u;
+inline constexpr uint32_t kBt601LumaWeightG = 150u;
+inline constexpr uint32_t kBt601LumaWeightB = 29u;
+inline constexpr unsigned kBt601LumaShiftBits = 8u;
+static_assert(kBt601LumaWeightR + kBt601LumaWeightG + kBt601LumaWeightB ==
+              (1u << kBt601LumaShiftBits));
+
+constexpr uint8_t RgbToLumaBt601(uint32_t r, uint32_t g, uint32_t b) noexcept {
+  return static_cast<uint8_t>((kBt601LumaWeightR * r + kBt601LumaWeightG * g +
+                               kBt601LumaWeightB * b) >>
+                              kBt601LumaShiftBits);
+}
+
+// Windows BMP (BITMAPFILEHEADER + BITMAPINFOHEADER) wire layout constants for
+// uncompressed grayscale / BGR / BGRA frame encoding and decoding.
+inline constexpr uint32_t kBmpFileHeaderBytes = 14u;
+inline constexpr uint32_t kBmpInfoHeaderBytes = 40u;
+inline constexpr uint32_t kBmpMinHeaderBytes =
+    kBmpFileHeaderBytes + kBmpInfoHeaderBytes;
+inline constexpr uint32_t kBmpGrayPaletteEntries = 256u;
+inline constexpr uint32_t kBmpPaletteEntryBytes = 4u;
+inline constexpr uint32_t kBmpGrayPaletteBytes =
+    kBmpGrayPaletteEntries * kBmpPaletteEntryBytes;
+inline constexpr uint32_t kBmpRowAlignBytes = 4u;
+
+inline constexpr size_t kBmpOffsetFileSize = 2u;
+inline constexpr size_t kBmpOffsetPixelData = 10u;
+inline constexpr size_t kBmpOffsetDibHeaderSize = 14u;
+inline constexpr size_t kBmpOffsetWidth = 18u;
+inline constexpr size_t kBmpOffsetHeight = 22u;
+inline constexpr size_t kBmpOffsetPlanes = 26u;
+inline constexpr size_t kBmpOffsetBitsPerPixel = 28u;
+inline constexpr size_t kBmpOffsetCompression = 30u;
+inline constexpr size_t kBmpOffsetImageSize = 34u;
+inline constexpr size_t kBmpOffsetColorsUsed = 46u;
+inline constexpr size_t kBmpOffsetPalette = kBmpMinHeaderBytes;
+
+inline constexpr uint16_t kBmpPlanes = 1u;
+inline constexpr uint16_t kBmpBitsPerPixelGray8 = 8u;
+inline constexpr uint16_t kBmpBitsPerPixelBgr24 = 24u;
+inline constexpr uint16_t kBmpBitsPerPixelBgra32 = 32u;
+inline constexpr uint32_t kBmpCompressionRgb = 0u;  // BI_RGB (uncompressed)
+
+static_assert(kBmpOffsetDibHeaderSize == kBmpFileHeaderBytes);
+static_assert(kBmpMinHeaderBytes == 54u);
+static_assert(kBmpOffsetPalette == kBmpMinHeaderBytes);
+static_assert(kBmpGrayPaletteBytes == 1024u);
+
 enum class PixelFormat : uint32_t {
   kGray8 = 0,
   kRgb8 = 1,
@@ -278,7 +334,7 @@ class Frame {
             const uint32_t r = row[x * 3 + 0];
             const uint32_t g = row[x * 3 + 1];
             const uint32_t b = row[x * 3 + 2];
-            dst[x] = static_cast<uint8_t>((77u * r + 150u * g + 29u * b) >> 8);
+            dst[x] = RgbToLumaBt601(r, g, b);
           }
           break;
         case PixelFormat::kBgr8:
@@ -286,7 +342,7 @@ class Frame {
             const uint32_t b = row[x * 3 + 0];
             const uint32_t g = row[x * 3 + 1];
             const uint32_t r = row[x * 3 + 2];
-            dst[x] = static_cast<uint8_t>((77u * r + 150u * g + 29u * b) >> 8);
+            dst[x] = RgbToLumaBt601(r, g, b);
           }
           break;
         case PixelFormat::kBgra8:
@@ -294,7 +350,7 @@ class Frame {
             const uint32_t b = row[x * 4 + 0];
             const uint32_t g = row[x * 4 + 1];
             const uint32_t r = row[x * 4 + 2];
-            dst[x] = static_cast<uint8_t>((77u * r + 150u * g + 29u * b) >> 8);
+            dst[x] = RgbToLumaBt601(r, g, b);
           }
           break;
       }
@@ -327,17 +383,20 @@ inline int64_t ComputeEffectiveCaptureNs(
       (frame.readout_ns() > 0)
           ? frame.readout_ns()
           : (std::isfinite(readout_time_s) && readout_time_s > 0.0 &&
-                     readout_time_s < 10.0
-                 ? static_cast<uint64_t>(std::llround(readout_time_s * 1e9))
+                     readout_time_s < kMaxReadoutTimeS
+                 ? static_cast<uint64_t>(
+                       std::llround(readout_time_s * static_cast<double>(kNsPerS)))
                  : 0ULL);
-  const double lat_ms = std::isfinite(latency_offset_ms)
-                            ? std::clamp(latency_offset_ms, -500.0, 500.0)
-                            : 0.0;
+  const double lat_ms =
+      std::isfinite(latency_offset_ms)
+          ? std::clamp(latency_offset_ms, -kMaxLatencyOffsetMs,
+                       kMaxLatencyOffsetMs)
+          : 0.0;
   const uint64_t max_i64 =
       static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
   if (lat_ms >= 0.0) {
     const uint64_t lat_ns =
-        static_cast<uint64_t>(std::llround(lat_ms * 1e6));
+        static_cast<uint64_t>(std::llround(lat_ms * static_cast<double>(kNsPerMs)));
     if (const auto mid = CaptureMidpoint(
             raw_ns, frame.timestamp_kind(), frame.exposure_ns(),
             eff_readout_ns, lat_ns);
@@ -345,8 +404,8 @@ inline int64_t ComputeEffectiveCaptureNs(
       effective_capture_ns = static_cast<int64_t>(*mid);
     }
   } else {
-    const uint64_t advance_ns =
-        static_cast<uint64_t>(std::llround(-lat_ms * 1e6));
+    const uint64_t advance_ns = static_cast<uint64_t>(
+        std::llround(-lat_ms * static_cast<double>(kNsPerMs)));
     if (const auto mid = CaptureMidpoint(
             raw_ns, frame.timestamp_kind(), frame.exposure_ns(),
             eff_readout_ns, 0ULL);
@@ -435,7 +494,7 @@ class FrameMailbox {
     Frame frame;
   };
 
-  std::array<Slot, 3> slots_;
+  std::array<Slot, kFrameMailboxSlotCount> slots_;
   mutable std::mutex mutex_;
   size_t filling_{0};
   size_t ready_{1};
@@ -451,9 +510,9 @@ inline std::vector<uint8_t> EncodeGray8Bmp(const uint8_t* gray, uint32_t width,
                                            uint32_t stride = 0) {
   if (!gray || width == 0 || height == 0) return {};
   if (stride == 0) stride = width;
-  const uint32_t row_padded = (width + 3u) & ~3u;
-  const uint32_t palette_bytes = 256u * 4u;
-  const uint32_t pixel_offset = 14u + 40u + palette_bytes;
+  const uint32_t row_padded =
+      (width + (kBmpRowAlignBytes - 1u)) & ~(kBmpRowAlignBytes - 1u);
+  const uint32_t pixel_offset = kBmpMinHeaderBytes + kBmpGrayPaletteBytes;
   const uint32_t pixel_bytes = row_padded * height;
   const uint32_t file_size = pixel_offset + pixel_bytes;
 
@@ -472,22 +531,22 @@ inline std::vector<uint8_t> EncodeGray8Bmp(const uint8_t* gray, uint32_t width,
   // BITMAPFILEHEADER
   out[0] = 'B';
   out[1] = 'M';
-  put32(2, file_size);
-  put32(10, pixel_offset);
+  put32(kBmpOffsetFileSize, file_size);
+  put32(kBmpOffsetPixelData, pixel_offset);
 
   // BITMAPINFOHEADER (negative height = top-down)
-  put32(14, 40u);
-  put32(18, width);
-  put32(22, static_cast<uint32_t>(-static_cast<int32_t>(height)));
-  put16(26, 1u);
-  put16(28, 8u);
-  put32(30, 0u);  // BI_RGB
-  put32(34, pixel_bytes);
-  put32(46, 256u);
+  put32(kBmpOffsetDibHeaderSize, kBmpInfoHeaderBytes);
+  put32(kBmpOffsetWidth, width);
+  put32(kBmpOffsetHeight, static_cast<uint32_t>(-static_cast<int32_t>(height)));
+  put16(kBmpOffsetPlanes, kBmpPlanes);
+  put16(kBmpOffsetBitsPerPixel, kBmpBitsPerPixelGray8);
+  put32(kBmpOffsetCompression, kBmpCompressionRgb);
+  put32(kBmpOffsetImageSize, pixel_bytes);
+  put32(kBmpOffsetColorsUsed, kBmpGrayPaletteEntries);
 
   // Grayscale palette
-  for (uint32_t i = 0; i < 256u; ++i) {
-    const size_t p = 54u + i * 4u;
+  for (uint32_t i = 0; i < kBmpGrayPaletteEntries; ++i) {
+    const size_t p = kBmpOffsetPalette + i * kBmpPaletteEntryBytes;
     out[p + 0] = static_cast<uint8_t>(i);
     out[p + 1] = static_cast<uint8_t>(i);
     out[p + 2] = static_cast<uint8_t>(i);

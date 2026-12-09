@@ -43,6 +43,7 @@ objc_library(
         "//core:camera_source",
         "//core:field_layout",
         "//core:frame",
+        "//core:time",
     ],
 )
 
@@ -71,5 +72,6 @@ cc_library(
         "//core:camera_source",
         "//core:field_layout",
         "//core:frame",
+        "//core:time",
     ],
 )

@@ -1,4 +1,6 @@
 #include <atomic>
+#include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -6,18 +8,40 @@
 #include <string>
 #include <thread>
 
+#include "core/camera_source.hpp"
+#include "core/persistence.hpp"
 #include "server/vision_server.hpp"
 
 namespace {
+constexpr int kDecimalRadix = 10;
+
+// CLI validation bounds (preserving existing daemon CLI contract).
+constexpr int kMinListenPort = 0;  // 0 requests OS ephemeral port binding
+constexpr int kMinTcpPort = static_cast<int>(vision::kMinTcpPort);
+constexpr int kMaxTcpPort = static_cast<int>(vision::kMaxTcpPort);
+constexpr int kMinFrcTeamNumber = 0;  // 0 = unset
+constexpr int kMaxFrcTeamNumber =
+    static_cast<int>(vision::kMaxConfigFrcTeamNumber);
+constexpr int kMinDemoCameras = vision::server::kMinDemoCameraCount;
+constexpr int kMaxDemoCameras = vision::server::kMaxDemoCameraCount;
+constexpr int kMinCliWidthPx = 160;
+constexpr int kMaxCliWidthPx = 4096;
+constexpr int kMinCliHeightPx = 120;
+constexpr int kMaxCliHeightPx = 3072;
+constexpr double kMinReplayFps = 0.0;
+constexpr double kMinCliFps = 1.0;
+constexpr double kMaxCliFps = vision::kMaxCameraModeFps;
+constexpr int kMainLoopPollMs = 100;
+
 std::atomic<bool> g_stop{false};
 void HandleSignal(int) { g_stop.store(true, std::memory_order_release); }
 
 void PrintUsage() {
   std::printf(
       "Usage: vision_server [options]\n"
-      "  --port <N>          HTTP/WebSocket port (default 5805)\n"
+      "  --port <N>          HTTP/WebSocket port (default %u)\n"
       "  --demo              Run synthetic multi-camera 3D AprilTag rig (default)\n"
-      "  --demo-cameras <N>  Number of synthetic demo cameras 1..4 (default 3)\n"
+      "  --demo-cameras <N>  Number of synthetic demo cameras %d..%d (default %d)\n"
       "  --live              Enumerate and open all native OS cameras\n"
       "  --camera <device>   Open single native OS camera (AVFoundation ID or /dev/videoX)\n"
       "  --replay <dir>      Replay recorded FrameRecorder / BMP directory\n"
@@ -31,14 +55,19 @@ void PrintUsage() {
       "  --record-dir <dir>  Snapshot/recording output directory\n"
       "  --nt-host <ip>      NetworkTables 4 server IP (default 127.0.0.1)\n"
       "  --nt-team <N>       FRC team number (resolves 10.TE.AM.2)\n"
-      "  --nt-port <N>       NetworkTables 4 port (default 5810)\n"
+      "  --nt-port <N>       NetworkTables 4 port (default %u)\n"
       "  --no-nt             Disable NetworkTables 4 adapter\n"
-      "  --width <N>         Requested camera width in pixels (default 1280)\n"
-      "  --height <N>        Requested camera height in pixels (default 720)\n"
+      "  --width <N>         Requested camera width in pixels (default %u)\n"
+      "  --height <N>        Requested camera height in pixels (default %u)\n"
       "  --fps <N>           Requested camera FPS\n"
       "  --bundle-id <id>    Bundle identifier (default $VISION_BUNDLE_ID)\n"
       "  --binary-sha256 <h> Override binary SHA-256 hex (default: running executable)\n"
-      "  --unlock-token-file <path> Token file guarding remote Match Lock unlock\n");
+      "  --unlock-token-file <path> Token file guarding remote Match Lock unlock\n",
+      static_cast<unsigned>(vision::kDefaultHttpPort), kMinDemoCameras,
+      kMaxDemoCameras, vision::server::kDefaultDemoCameraCount,
+      static_cast<unsigned>(vision::kDefaultNt4Port),
+      static_cast<unsigned>(vision::kDefaultCameraWidthPx),
+      static_cast<unsigned>(vision::kDefaultCameraHeightPx));
 }
 
 bool ParseIntStrict(const std::string& val, int min_v, int max_v, int& out,
@@ -49,7 +78,7 @@ bool ParseIntStrict(const std::string& val, int min_v, int max_v, int& out,
   }
   try {
     size_t idx = 0;
-    const int v = std::stoi(val, &idx, 10);
+    const int v = std::stoi(val, &idx, kDecimalRadix);
     if (idx != val.size() || v < min_v || v > max_v) {
       std::fprintf(stderr, "Invalid value '%s' for %s (expected [%d, %d])\n",
                    val.c_str(), flag, min_v, max_v);
@@ -119,7 +148,8 @@ int main(int argc, char** argv) {
     if (arg == "--port") {
       std::string v;
       int p = 0;
-      if (!next("--port", v) || !ParseIntStrict(v, 0, 65535, p, "--port")) {
+      if (!next("--port", v) ||
+          !ParseIntStrict(v, kMinListenPort, kMaxTcpPort, p, "--port")) {
         PrintUsage();
         return 1;
       }
@@ -145,7 +175,7 @@ int main(int argc, char** argv) {
     } else if (arg == "--replay-fps") {
       std::string v;
       if (!next("--replay-fps", v) ||
-          !ParseDoubleStrict(v, 0.0, 1000.0, cfg.replay_fps,
+          !ParseDoubleStrict(v, kMinReplayFps, kMaxCliFps, cfg.replay_fps,
                              "--replay-fps")) {
         PrintUsage();
         return 1;
@@ -157,7 +187,8 @@ int main(int argc, char** argv) {
     } else if (arg == "--demo-cameras") {
       std::string v;
       if (!next("--demo-cameras", v) ||
-          !ParseIntStrict(v, 1, 4, cfg.demo_camera_count, "--demo-cameras")) {
+          !ParseIntStrict(v, kMinDemoCameras, kMaxDemoCameras,
+                          cfg.demo_camera_count, "--demo-cameras")) {
         PrintUsage();
         return 1;
       }
@@ -199,7 +230,7 @@ int main(int argc, char** argv) {
       std::string v;
       int p = 0;
       if (!next("--nt-port", v) ||
-          !ParseIntStrict(v, 1, 65535, p, "--nt-port")) {
+          !ParseIntStrict(v, kMinTcpPort, kMaxTcpPort, p, "--nt-port")) {
         PrintUsage();
         return 1;
       }
@@ -208,8 +239,8 @@ int main(int argc, char** argv) {
     } else if (arg == "--nt-team") {
       std::string v;
       if (!next("--nt-team", v) ||
-          !ParseIntStrict(v, 0, 99999, cfg.nt4_config.team_number,
-                          "--nt-team")) {
+          !ParseIntStrict(v, kMinFrcTeamNumber, kMaxFrcTeamNumber,
+                          cfg.nt4_config.team_number, "--nt-team")) {
         PrintUsage();
         return 1;
       }
@@ -221,7 +252,8 @@ int main(int argc, char** argv) {
     } else if (arg == "--width") {
       std::string v;
       int w = 0;
-      if (!next("--width", v) || !ParseIntStrict(v, 160, 4096, w, "--width")) {
+      if (!next("--width", v) ||
+          !ParseIntStrict(v, kMinCliWidthPx, kMaxCliWidthPx, w, "--width")) {
         PrintUsage();
         return 1;
       }
@@ -230,7 +262,8 @@ int main(int argc, char** argv) {
       std::string v;
       int h = 0;
       if (!next("--height", v) ||
-          !ParseIntStrict(v, 120, 3072, h, "--height")) {
+          !ParseIntStrict(v, kMinCliHeightPx, kMaxCliHeightPx, h,
+                          "--height")) {
         PrintUsage();
         return 1;
       }
@@ -238,7 +271,7 @@ int main(int argc, char** argv) {
     } else if (arg == "--fps") {
       std::string v;
       if (!next("--fps", v) ||
-          !ParseDoubleStrict(v, 1.0, 1000.0, cfg.fps, "--fps")) {
+          !ParseDoubleStrict(v, kMinCliFps, kMaxCliFps, cfg.fps, "--fps")) {
         PrintUsage();
         return 1;
       }
@@ -319,7 +352,7 @@ int main(int argc, char** argv) {
   }
 
   while (!g_stop.load(std::memory_order_acquire)) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    std::this_thread::sleep_for(std::chrono::milliseconds(kMainLoopPollMs));
   }
   srv.Stop();
   return 0;

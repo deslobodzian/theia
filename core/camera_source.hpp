@@ -13,10 +13,39 @@
 
 namespace vision {
 
+// Default capture mode and camera control ranges (typical FRC global-shutter
+// UVC sensor such as OV9281 at 1280x720 @ 60 FPS).
+inline constexpr uint32_t kDefaultCameraWidthPx = 1280;
+inline constexpr uint32_t kDefaultCameraHeightPx = 720;
+inline constexpr double kDefaultCameraFps = 60.0;
+inline constexpr double kDefaultExposureMs = 5.0;
+inline constexpr double kDefaultMinExposureMs = 0.1;
+inline constexpr double kDefaultMaxExposureMs = 100.0;
+inline constexpr double kDefaultMinGain = 0.0;
+inline constexpr double kDefaultMaxGain = 100.0;
+// Approximate 1/60 s frame-period fallback exposure when manual control is
+// unsupported by the OS camera driver.
+inline constexpr double kDefaultFallbackExposureMs = 16.6;
+
+// Mode-negotiation and UVC/V4L2 control readback tolerances shared between
+// macOS AVFoundation and Linux V4L2 capture backends.
+inline constexpr double kModeFpsMismatchTolerance = 1.0;
+inline constexpr double kExposureReadbackAbsTolMs = 0.5;
+inline constexpr double kExposureReadbackRelTol = 0.15;
+inline constexpr double kGainReadbackAbsTol = 2.0;
+// UVC 1.1/1.5 & V4L2 EXPOSURE_ABSOLUTE uses 100 us ticks (10 ticks per ms).
+inline constexpr double kUvcExposureUnitsPerMs = 10.0;
+
+constexpr double ExposureReadbackToleranceMs(
+    double requested_exposure_ms) noexcept {
+  const double rel = kExposureReadbackRelTol * requested_exposure_ms;
+  return (rel > kExposureReadbackAbsTolMs) ? rel : kExposureReadbackAbsTolMs;
+}
+
 struct CameraMode {
-  uint32_t width{1280};
-  uint32_t height{720};
-  double fps{60.0};
+  uint32_t width{kDefaultCameraWidthPx};
+  uint32_t height{kDefaultCameraHeightPx};
+  double fps{kDefaultCameraFps};
   PixelFormat format{PixelFormat::kGray8};
 
   constexpr auto operator<=>(const CameraMode&) const = default;
@@ -24,7 +53,7 @@ struct CameraMode {
 };
 
 struct CameraControls {
-  double exposure_ms{5.0};
+  double exposure_ms{kDefaultExposureMs};
   double gain{0.0};
   bool auto_exposure{false};
   bool auto_gain{true};
@@ -77,10 +106,10 @@ constexpr std::string_view CameraFaultDescription(CameraFault fault) noexcept {
 struct ControlCapabilities {
   bool manual_exposure_supported{true};
   bool manual_gain_supported{true};
-  double min_exposure_ms{0.1};
-  double max_exposure_ms{100.0};
-  double min_gain{0.0};
-  double max_gain{100.0};
+  double min_exposure_ms{kDefaultMinExposureMs};
+  double max_exposure_ms{kDefaultMaxExposureMs};
+  double min_gain{kDefaultMinGain};
+  double max_gain{kDefaultMaxGain};
   std::string notes;
 
   bool operator==(const ControlCapabilities&) const = default;
@@ -127,9 +156,9 @@ struct CameraSourceConfig {
   uint32_t camera_id{0};
   std::string name{"camera"};
   std::string device_path;  // OS device id, or "synthetic"
-  uint32_t width{1280};
-  uint32_t height{720};
-  double fps{60.0};
+  uint32_t width{kDefaultCameraWidthPx};
+  uint32_t height{kDefaultCameraHeightPx};
+  double fps{kDefaultCameraFps};
   PixelFormat format{PixelFormat::kGray8};
   CameraControls controls{};
   ThreadInitHook on_thread_start{};
@@ -159,7 +188,7 @@ class CameraSource {
     const auto req = RequestedMode();
     const auto neg = NegotiatedMode();
     return req.width != neg.width || req.height != neg.height ||
-           std::abs(req.fps - neg.fps) > 1.0;
+           std::abs(req.fps - neg.fps) > kModeFpsMismatchTolerance;
   }
   virtual bool SetMode(const CameraMode& mode) = 0;
 

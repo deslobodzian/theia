@@ -1,5 +1,7 @@
 import {useEffect, useId, useMemo, useRef, useState, type FormEvent} from 'react';
 import {
+  BANDWIDTH_FAULT_RATIO,
+  BANDWIDTH_WARN_RATIO,
   resolveCapabilityBounds,
   type CameraConfigPatch,
   type CameraMode,
@@ -25,6 +27,17 @@ interface CaptureStreamTabProps {
   onIdentify: () => Promise<void>;
   onOpenCopyDialog: () => void;
 }
+
+// Frame rate below 80% of requested is flagged degraded in the readback table.
+const FPS_DEGRADED_RATIO = 0.8;
+
+// Dashboard JPEG stream tuning slider ranges (within server/vision_server.cc caps).
+const MIN_STREAM_FPS = 5;
+const MAX_STREAM_FPS = 60;
+const STREAM_FPS_STEP = 5;
+const MIN_JPEG_QUALITY = 30;
+const MAX_JPEG_QUALITY = 95;
+const JPEG_QUALITY_STEP = 5;
 
 const FALLBACK_MODE_PRESETS: CameraMode[] = [
   {width: 1280, height: 800, fps: 120, format: 'Gray8'},
@@ -164,7 +177,7 @@ export function CaptureStreamTab({
     camera.fps_degraded ||
     (camera.requested_mode.fps > 0 &&
       camera.actual_fps > 0 &&
-      camera.actual_fps < camera.requested_mode.fps * 0.8);
+      camera.actual_fps < camera.requested_mode.fps * FPS_DEGRADED_RATIO);
   const fmtMismatch =
     Boolean(camera.negotiated_mode.format) &&
     Boolean(camera.requested_mode.format) &&
@@ -569,9 +582,9 @@ export function CaptureStreamTab({
             severity={
               !streamEnabled
                 ? 'neutral'
-                : totalBandwidthKbps > bandwidthCapKbps * 0.9
+                : totalBandwidthKbps > bandwidthCapKbps * BANDWIDTH_FAULT_RATIO
                   ? 'fault'
-                  : totalBandwidthKbps > bandwidthCapKbps * 0.65
+                  : totalBandwidthKbps > bandwidthCapKbps * BANDWIDTH_WARN_RATIO
                     ? 'warn'
                     : 'ok'
             }
@@ -627,9 +640,9 @@ export function CaptureStreamTab({
               id={maxFpsId}
               type="range"
               className="field-range"
-              min={5}
-              max={60}
-              step={5}
+              min={MIN_STREAM_FPS}
+              max={MAX_STREAM_FPS}
+              step={STREAM_FPS_STEP}
               value={maxFpsDraft}
               disabled={disabled || !streamEnabled}
               onPointerDown={() => {
@@ -669,9 +682,9 @@ export function CaptureStreamTab({
               id={qualityId}
               type="range"
               className="field-range"
-              min={30}
-              max={95}
-              step={5}
+              min={MIN_JPEG_QUALITY}
+              max={MAX_JPEG_QUALITY}
+              step={JPEG_QUALITY_STEP}
               value={qualityDraft}
               disabled={disabled || !streamEnabled}
               onPointerDown={() => {

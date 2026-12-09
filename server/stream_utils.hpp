@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <string>
@@ -7,12 +8,33 @@
 #include <utility>
 #include <vector>
 
+#include "core/time.hpp"
+
 namespace vision::server {
 
-constexpr uint32_t kVis2Magic = 0x32534956u;  // "VIS2" little-endian
-constexpr uint32_t kVis2FlagThumb = 1u << 0;  // bit 0: downsampled thumbnail
-constexpr uint32_t kVis2FlagJpeg = 1u << 1;   // bit 1: payload is JPEG-encoded
-constexpr size_t kVis2HeaderBytes = 24;
+// VIS2 binary WebSocket packet wire format (synchronized with web/src/types.ts).
+inline constexpr uint32_t kVis2Magic = 0x32534956u;  // "VIS2" little-endian
+inline constexpr uint32_t kVis2FlagThumb = 1u << 0;  // bit 0: downsampled thumbnail
+inline constexpr uint32_t kVis2FlagJpeg = 1u << 1;   // bit 1: payload is JPEG-encoded
+inline constexpr size_t kVis2HeaderBytes = 24;
+
+// Little-endian uint32 field byte offsets inside the 24-byte VIS2 header.
+inline constexpr size_t kVis2OffsetMagic = 0;
+inline constexpr size_t kVis2OffsetFlags = 4;
+inline constexpr size_t kVis2OffsetWidth = 8;
+inline constexpr size_t kVis2OffsetHeight = 12;
+inline constexpr size_t kVis2OffsetJsonLen = 16;
+inline constexpr size_t kVis2OffsetPixelLen = 20;
+
+static_assert(kVis2OffsetFlags == kVis2OffsetMagic + sizeof(uint32_t));
+static_assert(kVis2OffsetWidth == kVis2OffsetFlags + sizeof(uint32_t));
+static_assert(kVis2OffsetHeight == kVis2OffsetWidth + sizeof(uint32_t));
+static_assert(kVis2OffsetJsonLen == kVis2OffsetHeight + sizeof(uint32_t));
+static_assert(kVis2OffsetPixelLen == kVis2OffsetJsonLen + sizeof(uint32_t));
+static_assert(kVis2OffsetPixelLen + sizeof(uint32_t) == kVis2HeaderBytes);
+
+// Default sliding window for true post-encode WebSocket bitrate estimation (2 s).
+inline constexpr int64_t kDefaultBitrateWindowNs = 2LL * vision::kNsPerS;
 
 // Fast Gray8 image downsampler (box/bilinear-style sampling) for bandwidth-aware
 // primary scaling and low-rate overview thumbnails.
@@ -40,7 +62,7 @@ std::string UrlDecode(std::string_view encoded);
 // post-encode wire bytes transmitted.
 class RollingBitrateTracker {
  public:
-  explicit RollingBitrateTracker(int64_t window_ns = 2'000'000'000LL)
+  explicit RollingBitrateTracker(int64_t window_ns = kDefaultBitrateWindowNs)
       : window_ns_(window_ns) {}
 
   void RecordBytes(int64_t now_ns, size_t wire_bytes);

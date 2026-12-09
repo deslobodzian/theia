@@ -8,9 +8,28 @@
 #include <optional>
 #include <vector>
 
+#include "core/time.hpp"
 #include "gpu_apriltags/pose.hpp"
 
 namespace vision {
+
+// Default ring capacity (~5-10 s of gyro samples at 50-100 Hz robot rates).
+inline constexpr size_t kDefaultGyroHistoryCapacity = 512;
+// Minimum samples required to bracket an interpolation interval.
+inline constexpr size_t kMinGyroHistoryCapacity = 2;
+// Maximum sample staleness before rejecting gyro prior lookup (200 ms).
+inline constexpr int64_t kDefaultGyroMaxAgeNs = 200LL * kNsPerMs;
+// Maximum bounded forward extrapolation window when yaw rate is supplied (50 ms).
+inline constexpr double kMaxGyroExtrapolationS = 0.05;
+// Reject interpolation across stalled gyro gaps exceeding 2 * max_age_ns.
+inline constexpr int64_t kMaxGyroGapMultiplier = 2;
+
+// Default planar-floor IMU prior standard deviations and drift penalty.
+inline constexpr double kDefaultGyroSigmaYawRad = 0.02;
+inline constexpr double kDefaultGyroSigmaRollPitchRad = 0.02;
+inline constexpr double kDefaultGyroFloorZM = 0.0;
+inline constexpr double kDefaultGyroSigmaZM = 0.03;
+inline constexpr double kDefaultGyroBaselineDriftRadS = 0.05;
 
 struct GyroYawSample {
   int64_t timestamp_ns{0};
@@ -28,8 +47,8 @@ struct GyroYawSample {
 // (`effective_capture_ns` from `CaptureMidpoint` / `FrameResult::capture_time_ns`).
 class GyroHistoryBuffer {
  public:
-  explicit GyroHistoryBuffer(size_t capacity = 512)
-      : capacity_(std::max<size_t>(2, capacity)) {
+  explicit GyroHistoryBuffer(size_t capacity = kDefaultGyroHistoryCapacity)
+      : capacity_(std::max(kMinGyroHistoryCapacity, capacity)) {
     samples_.reserve(capacity_);
   }
 
@@ -70,7 +89,8 @@ class GyroHistoryBuffer {
   // Returns std::nullopt if no sample exists or `timestamp_ns` is farther than
   // `max_age_ns` outside the buffered range.
   std::optional<double> InterpolateYaw(
-      int64_t timestamp_ns, int64_t max_age_ns = 200'000'000LL) const {
+      int64_t timestamp_ns,
+      int64_t max_age_ns = kDefaultGyroMaxAgeNs) const {
     const auto res = InterpolateWithMeta(timestamp_ns, max_age_ns);
     if (!res.has_value()) return std::nullopt;
     return res->yaw_rad;
@@ -81,10 +101,12 @@ class GyroHistoryBuffer {
   // sigma_yaw_rad proportionally with sample age/extrapolation and yaw rate, or
   // std::nullopt when stale/unavailable beyond `max_age_ns`.
   std::optional<gpu_apriltags::ImuPrior> Interpolate(
-      int64_t timestamp_ns, int64_t max_age_ns = 200'000'000LL,
-      double sigma_yaw_rad = 0.02, double sigma_roll_pitch_rad = 0.02,
-      double floor_z_m = 0.0, double sigma_z_m = 0.03,
-      double baseline_drift_rad_s = 0.05) const {
+      int64_t timestamp_ns, int64_t max_age_ns = kDefaultGyroMaxAgeNs,
+      double sigma_yaw_rad = kDefaultGyroSigmaYawRad,
+      double sigma_roll_pitch_rad = kDefaultGyroSigmaRollPitchRad,
+      double floor_z_m = kDefaultGyroFloorZM,
+      double sigma_z_m = kDefaultGyroSigmaZM,
+      double baseline_drift_rad_s = kDefaultGyroBaselineDriftRadS) const {
     const auto res = InterpolateWithMeta(timestamp_ns, max_age_ns);
     if (!res.has_value()) return std::nullopt;
     const double age_penalty =
@@ -143,7 +165,7 @@ class GyroHistoryBuffer {
       if (diff > max_age_ns) return std::nullopt;
       return InterpolatedResult{
           WrapAngle(oldest.yaw_rad),
-          static_cast<double>(diff) * 1e-9,
+          static_cast<double>(diff) * kSecondsPerNs,
           oldest.yaw_rate_rad_s,
       };
     }
@@ -151,9 +173,10 @@ class GyroHistoryBuffer {
     if (timestamp_ns >= newest.timestamp_ns) {
       const int64_t dt_ns = timestamp_ns - newest.timestamp_ns;
       if (dt_ns > max_age_ns) return std::nullopt;
-      const double age_s = static_cast<double>(dt_ns) * 1e-9;
-      // Bounded forward extrapolation (at most 50 ms) when yaw_rate is supplied.
-      const double extrap_s = std::min(age_s, 0.05);
+      const double age_s = static_cast<double>(dt_ns) * kSecondsPerNs;
+      // Bounded forward extrapolation (at most kMaxGyroExtrapolationS) when
+      // yaw_rate is supplied.
+      const double extrap_s = std::min(age_s, kMaxGyroExtrapolationS);
       return InterpolatedResult{
           WrapAngle(newest.yaw_rad + newest.yaw_rate_rad_s * extrap_s),
           age_s,
@@ -178,8 +201,9 @@ class GyroHistoryBuffer {
       return InterpolatedResult{WrapAngle(lower->yaw_rad), 0.0,
                                 lower->yaw_rate_rad_s};
     }
-    // Reject interpolation across huge gaps (> 2 * max_age_ns) where gyro stalled.
-    if (span_ns > max_age_ns * 2) return std::nullopt;
+    // Reject interpolation across huge gaps (> kMaxGyroGapMultiplier * max_age_ns)
+    // where gyro stalled.
+    if (span_ns > max_age_ns * kMaxGyroGapMultiplier) return std::nullopt;
 
     const double alpha = static_cast<double>(timestamp_ns - lower->timestamp_ns) /
                          static_cast<double>(span_ns);
@@ -188,12 +212,13 @@ class GyroHistoryBuffer {
                                         upper->timestamp_ns - timestamp_ns);
     const double interp_rate =
         (1.0 - alpha) * lower->yaw_rate_rad_s + alpha * upper->yaw_rate_rad_s;
-    const double span_rate = std::abs(delta) / (static_cast<double>(span_ns) * 1e-9);
+    const double span_rate =
+        std::abs(delta) / (static_cast<double>(span_ns) * kSecondsPerNs);
     const double eff_rate =
         std::max(std::abs(interp_rate), span_rate);
     return InterpolatedResult{
         WrapAngle(lower->yaw_rad + alpha * delta),
-        static_cast<double>(nearest_ns) * 1e-9,
+        static_cast<double>(nearest_ns) * kSecondsPerNs,
         eff_rate,
     };
   }
@@ -202,7 +227,7 @@ class GyroHistoryBuffer {
     return std::atan2(std::sin(rad), std::cos(rad));
   }
 
-  size_t capacity_{512};
+  size_t capacity_{kDefaultGyroHistoryCapacity};
   mutable std::mutex mutex_;
   std::vector<GyroYawSample> samples_;
 };

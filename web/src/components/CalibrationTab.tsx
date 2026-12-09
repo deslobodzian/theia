@@ -1,6 +1,11 @@
 import {useEffect, useId, useRef, useState} from 'react';
 import {
+  CALIBRATION_CELL_COVERED_SAMPLES,
+  CALIBRATION_GRID_CELLS,
+  CALIBRATION_GRID_DIM,
   getCameraDisplayRotationDeg,
+  GOOD_CALIBRATION_RMS_PX,
+  POOR_CALIBRATION_RMS_PX,
   type CalibrationBoardType,
   type CalibrationImportFormat,
   type CalibrationIoFormat,
@@ -48,6 +53,30 @@ interface CalibrationTabProps {
   ) => Promise<ImportCalibrationResponse | null>;
 }
 
+// Calibration board defaults & input bounds (matches core/calibration_session.hpp & vision_server.cc).
+const MIN_BOARD_COLS = 2;
+const MAX_BOARD_COLS = 12;
+const DEFAULT_BOARD_COLS = 6;
+const MIN_BOARD_ROWS = 2;
+const MAX_BOARD_ROWS = 12;
+const DEFAULT_BOARD_ROWS = 4;
+const MIN_CALIBRATION_TAG_SIZE_M = 0.01;
+const MAX_CALIBRATION_TAG_SIZE_M = 1.0;
+const DEFAULT_CALIBRATION_TAG_SIZE_M = 0.04;
+const CALIBRATION_TAG_SIZE_STEP_M = 0.001;
+const MIN_TAG_SPACING_RATIO = 0.05;
+const MAX_TAG_SPACING_RATIO = 2.0;
+const DEFAULT_TAG_SPACING_RATIO = 0.3;
+const TAG_SPACING_STEP = 0.05;
+const MIN_FIRST_TAG_ID = 0;
+const MAX_SOLVER_TAG_ID = 500;
+const DEFAULT_FIRST_TAG_ID = 0;
+const MM_PER_M = 1000;
+
+// Per-view RMS badge thresholds for visual inspection of individual calibration frames.
+const VIEW_RMS_OK_THRESHOLD_PX = 0.5;
+const VIEW_RMS_WARN_THRESHOLD_PX = 1.0;
+
 const CELL_LABELS = [
   'Top-L',
   'Top-C',
@@ -61,12 +90,14 @@ const CELL_LABELS = [
 ];
 
 function flattenCoverageGrid(grid: number[] | number[][] | undefined): number[] {
-  if (!grid || !Array.isArray(grid)) return [0, 0, 0, 0, 0, 0, 0, 0, 0];
+  if (!grid || !Array.isArray(grid)) {
+    return new Array<number>(CALIBRATION_GRID_CELLS).fill(0);
+  }
   const flat = Array.isArray(grid[0])
     ? (grid as number[][]).flat()
     : (grid as number[]);
-  const out = new Array<number>(9).fill(0);
-  for (let i = 0; i < 9; i++) {
+  const out = new Array<number>(CALIBRATION_GRID_CELLS).fill(0);
+  for (let i = 0; i < CALIBRATION_GRID_CELLS; i++) {
     out[i] = Number(flat[i] ?? 0);
   }
   return out;
@@ -145,16 +176,16 @@ export function CalibrationTab({
   const [boardType, setBoardType] = useState<CalibrationBoardType>(
     specInit?.board_type ?? 'aprilgrid',
   );
-  const [cols, setCols] = useState(String(specInit?.cols ?? 6));
-  const [rows, setRows] = useState(String(specInit?.rows ?? 4));
+  const [cols, setCols] = useState(String(specInit?.cols ?? DEFAULT_BOARD_COLS));
+  const [rows, setRows] = useState(String(specInit?.rows ?? DEFAULT_BOARD_ROWS));
   const [tagSizeM, setTagSizeM] = useState(
-    String(specInit?.tag_size_m ?? 0.04),
+    String(specInit?.tag_size_m ?? DEFAULT_CALIBRATION_TAG_SIZE_M),
   );
   const [spacingRatio, setSpacingRatio] = useState(
-    String(specInit?.tag_spacing_ratio ?? 0.3),
+    String(specInit?.tag_spacing_ratio ?? DEFAULT_TAG_SPACING_RATIO),
   );
   const [firstTagId, setFirstTagId] = useState(
-    String(specInit?.first_tag_id ?? 0),
+    String(specInit?.first_tag_id ?? DEFAULT_FIRST_TAG_ID),
   );
   const [distortionModel, setDistortionModel] = useState<DistortionModel>(
     camera.calibration_session.distortion_model ?? 'brown_conrady',
@@ -185,11 +216,26 @@ export function CalibrationTab({
   const grid = flattenCoverageGrid(session.coverage_grid);
   const rotDeg = getCameraDisplayRotationDeg(camera.extrinsics);
 
-  const parsedCols = Math.max(2, Math.min(12, Math.round(Number(cols) || 6)));
-  const parsedRows = Math.max(2, Math.min(12, Math.round(Number(rows) || 4)));
-  const parsedTagM = Math.max(0.01, Math.min(1.0, Number(tagSizeM) || 0.04));
-  const parsedSpacing = Math.max(0.05, Math.min(2.0, Number(spacingRatio) || 0.3));
-  const parsedFirstId = Math.max(0, Math.min(500, Math.round(Number(firstTagId) || 0)));
+  const parsedCols = Math.max(
+    MIN_BOARD_COLS,
+    Math.min(MAX_BOARD_COLS, Math.round(Number(cols) || DEFAULT_BOARD_COLS)),
+  );
+  const parsedRows = Math.max(
+    MIN_BOARD_ROWS,
+    Math.min(MAX_BOARD_ROWS, Math.round(Number(rows) || DEFAULT_BOARD_ROWS)),
+  );
+  const parsedTagM = Math.max(
+    MIN_CALIBRATION_TAG_SIZE_M,
+    Math.min(MAX_CALIBRATION_TAG_SIZE_M, Number(tagSizeM) || DEFAULT_CALIBRATION_TAG_SIZE_M),
+  );
+  const parsedSpacing = Math.max(
+    MIN_TAG_SPACING_RATIO,
+    Math.min(MAX_TAG_SPACING_RATIO, Number(spacingRatio) || DEFAULT_TAG_SPACING_RATIO),
+  );
+  const parsedFirstId = Math.max(
+    MIN_FIRST_TAG_ID,
+    Math.min(MAX_SOLVER_TAG_ID, Math.round(Number(firstTagId) || DEFAULT_FIRST_TAG_ID)),
+  );
 
   const currentBoardSpec = {
     board_type: boardType,
@@ -375,8 +421,8 @@ export function CalibrationTab({
                 <input
                   id={colsId}
                   type="number"
-                  min={2}
-                  max={12}
+                  min={MIN_BOARD_COLS}
+                  max={MAX_BOARD_COLS}
                   step={1}
                   className="field-input field-input-mono"
                   value={cols}
@@ -392,8 +438,8 @@ export function CalibrationTab({
                 <input
                   id={rowsId}
                   type="number"
-                  min={2}
-                  max={12}
+                  min={MIN_BOARD_ROWS}
+                  max={MAX_BOARD_ROWS}
                   step={1}
                   className="field-input field-input-mono"
                   value={rows}
@@ -411,8 +457,8 @@ export function CalibrationTab({
             <input
               id={firstIdInput}
               type="number"
-              min={0}
-              max={500}
+              min={MIN_FIRST_TAG_ID}
+              max={MAX_SOLVER_TAG_ID}
               step={1}
               className="field-input field-input-mono"
               value={firstTagId}
@@ -426,14 +472,14 @@ export function CalibrationTab({
               Tag Size (m)
             </label>
             <span className="field-hint mono">
-              {(parsedTagM * 1000).toFixed(1)} mm square
+              {(parsedTagM * MM_PER_M).toFixed(1)} mm square
             </span>
             <input
               id={tagSizeId}
               type="number"
-              min={0.01}
-              max={1.0}
-              step={0.001}
+              min={MIN_CALIBRATION_TAG_SIZE_M}
+              max={MAX_CALIBRATION_TAG_SIZE_M}
+              step={CALIBRATION_TAG_SIZE_STEP_M}
               className="field-input field-input-mono"
               value={tagSizeM}
               disabled={disabled || busy || session.active}
@@ -447,14 +493,14 @@ export function CalibrationTab({
                 Spacing Ratio
               </label>
               <span className="field-hint mono">
-                Gap {(parsedTagM * parsedSpacing * 1000).toFixed(1)} mm
+                Gap {(parsedTagM * parsedSpacing * MM_PER_M).toFixed(1)} mm
               </span>
               <input
                 id={spacingId}
                 type="number"
-                min={0.05}
-                max={2.0}
-                step={0.05}
+                min={MIN_TAG_SPACING_RATIO}
+                max={MAX_TAG_SPACING_RATIO}
+                step={TAG_SPACING_STEP}
                 className="field-input field-input-mono"
                 value={spacingRatio}
                 disabled={disabled || busy || session.active}
@@ -474,7 +520,7 @@ export function CalibrationTab({
                 Printable SVG Limited to tag36h11 IDs 0–{MAX_PRINTABLE_TAG_ID}
               </span>
               <p className="alert-detail">
-                This board uses IDs {currentBoardSpec.first_tag_id}–{lastBoardTagId}. Solver sessions still support IDs 0–500, but SVG download/print is disabled above ID {MAX_PRINTABLE_TAG_ID} to prevent emitting wrong tag patterns.
+                This board uses IDs {currentBoardSpec.first_tag_id}–{lastBoardTagId}. Solver sessions still support IDs {MIN_FIRST_TAG_ID}–{MAX_SOLVER_TAG_ID}, but SVG download/print is disabled above ID {MAX_PRINTABLE_TAG_ID} to prevent emitting wrong tag patterns.
               </p>
             </div>
           </div>
@@ -587,23 +633,24 @@ export function CalibrationTab({
                 aria-label="3 by 3 calibration board coverage grid"
               >
                 {grid.map((_, idx) => {
-                  const dr = Math.floor(idx / 3);
-                  const dc = idx % 3;
+                  const maxIdx = CALIBRATION_GRID_DIM - 1;
+                  const dr = Math.floor(idx / CALIBRATION_GRID_DIM);
+                  const dc = idx % CALIBRATION_GRID_DIM;
                   let sr = dr;
                   let sc = dc;
                   if (rotDeg === 90) {
-                    sr = 2 - dc;
+                    sr = maxIdx - dc;
                     sc = dr;
                   } else if (rotDeg === 180) {
-                    sr = 2 - dr;
-                    sc = 2 - dc;
+                    sr = maxIdx - dr;
+                    sc = maxIdx - dc;
                   } else if (rotDeg === 270) {
                     sr = dc;
-                    sc = 2 - dr;
+                    sc = maxIdx - dr;
                   }
-                  const count = grid[sr * 3 + sc] ?? 0;
+                  const count = grid[sr * CALIBRATION_GRID_DIM + sc] ?? 0;
                   const cls =
-                    count >= 2
+                    count >= CALIBRATION_CELL_COVERED_SAMPLES
                       ? 'cal-cell cal-cell-covered'
                       : count === 1
                         ? 'cal-cell cal-cell-partial'
@@ -836,12 +883,12 @@ export function CalibrationTab({
                 )}
                 <p className="alert-detail">
                   {applyRejected
-                    ? 'Re-run calibration with a multi-tag AprilGrid covering all 9 zones and varied tilt before using this camera for pose.'
+                    ? `Re-run calibration with a multi-tag AprilGrid covering all ${CALIBRATION_GRID_CELLS} zones and varied tilt before using this camera for pose.`
                     : session.last_quality_label === 'Good'
-                      ? 'Reprojection error < 0.35 px. Click Save to Mac mini above so this calibration persists across power cycles.'
+                      ? `Reprojection error < ${GOOD_CALIBRATION_RMS_PX.toFixed(2)} px. Click Save to Mac mini above so this calibration persists across power cycles.`
                       : session.last_quality_label === 'Fair'
-                        ? 'Reprojection error 0.35–0.80 px. Usable, or re-run with steadier AprilGrid captures near image corners.'
-                        : 'Reprojection error >= 0.80 px. Check printed board scale (100% size), lighting, and cover all 9 zones before a match.'}
+                        ? `Reprojection error ${GOOD_CALIBRATION_RMS_PX.toFixed(2)}–${POOR_CALIBRATION_RMS_PX.toFixed(2)} px. Usable, or re-run with steadier AprilGrid captures near image corners.`
+                        : `Reprojection error >= ${POOR_CALIBRATION_RMS_PX.toFixed(2)} px. Check printed board scale (100% size), lighting, and cover all ${CALIBRATION_GRID_CELLS} zones before a match.`}
                 </p>
                 {session.per_view_errors_px && session.per_view_errors_px.length > 0 && (
                   <div className="stack-sm" style={{marginBlockStart: '6px'}}>
@@ -853,9 +900,9 @@ export function CalibrationTab({
                         <span
                           key={idx}
                           className={`badge ${
-                            errPx < 0.5
+                            errPx < VIEW_RMS_OK_THRESHOLD_PX
                               ? 'badge-ok'
-                              : errPx < 1.0
+                              : errPx < VIEW_RMS_WARN_THRESHOLD_PX
                                 ? 'badge-warn'
                                 : 'badge-fault'
                           } mono`}

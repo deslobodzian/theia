@@ -31,6 +31,21 @@
 namespace vision {
 namespace {
 
+// Matches FrameRecorder's UTC filename prefix: "YYYYMMDDTHHMMSSZ_" (16 + '_').
+constexpr size_t kWallClockPrefixDateLen = 8;
+constexpr size_t kWallClockPrefixTimeStart = 9;
+constexpr size_t kWallClockPrefixTimeEnd = 15;
+constexpr size_t kWallClockPrefixLen = 16;
+constexpr size_t kWallClockPrefixWithSepLen = 17;
+
+// Recording replay pacing defaults and bounds.
+constexpr double kDefaultEstimatedRecordingFps = 30.0;
+constexpr int64_t kMinReplayStepNs = kNsPerMs;
+constexpr int64_t kMaxContinuousStepNs = 60LL * kNsPerS;
+constexpr int64_t kDefaultMeanPeriod60FpsNs = 16'666'667LL;  // ~1/60 s
+constexpr int64_t kCustomClockWaitSliceNs = 2LL * kNsPerMs;
+constexpr int64_t kSteadyClockWaitSliceNs = 50LL * kNsPerMs;
+
 std::string_view TrimAscii(std::string_view sv) noexcept {
   while (!sv.empty() &&
          std::isspace(static_cast<unsigned char>(sv.front()))) {
@@ -73,7 +88,7 @@ bool ProbeBmpDimensions(const std::filesystem::path& path, uint32_t* width_out,
     if (error) *error = "cannot open image " + path.string();
     return false;
   }
-  uint8_t hdr[54]{};
+  uint8_t hdr[kBmpMinHeaderBytes]{};
   if (!in.read(reinterpret_cast<char*>(hdr), sizeof(hdr))) {
     if (error) *error = "truncated BMP header in " + path.string();
     return false;
@@ -82,17 +97,18 @@ bool ProbeBmpDimensions(const std::filesystem::path& path, uint32_t* width_out,
     if (error) *error = "not a BMP file: " + path.string();
     return false;
   }
-  const uint32_t header_size = ReadLe32(hdr + 14);
-  if (header_size < 40) {
+  const uint32_t header_size = ReadLe32(hdr + kBmpOffsetDibHeaderSize);
+  if (header_size < kBmpInfoHeaderBytes) {
     if (error) *error = "unsupported BMP DIB header in " + path.string();
     return false;
   }
-  const int32_t raw_w = static_cast<int32_t>(ReadLe32(hdr + 18));
-  const int32_t raw_h = static_cast<int32_t>(ReadLe32(hdr + 22));
-  const uint16_t bpp = ReadLe16(hdr + 28);
-  const uint32_t compression = ReadLe32(hdr + 30);
-  if (raw_w <= 0 || raw_h == 0 || compression != 0 ||
-      (bpp != 8 && bpp != 24 && bpp != 32)) {
+  const int32_t raw_w = static_cast<int32_t>(ReadLe32(hdr + kBmpOffsetWidth));
+  const int32_t raw_h = static_cast<int32_t>(ReadLe32(hdr + kBmpOffsetHeight));
+  const uint16_t bpp = ReadLe16(hdr + kBmpOffsetBitsPerPixel);
+  const uint32_t compression = ReadLe32(hdr + kBmpOffsetCompression);
+  if (raw_w <= 0 || raw_h == 0 || compression != kBmpCompressionRgb ||
+      (bpp != kBmpBitsPerPixelGray8 && bpp != kBmpBitsPerPixelBgr24 &&
+       bpp != kBmpBitsPerPixelBgra32)) {
     if (error) *error = "unsupported BMP format in " + path.string();
     return false;
   }
@@ -116,7 +132,7 @@ bool DecodeGray8Bmp(const std::filesystem::path& path, uint32_t* width_out,
     return false;
   }
   const auto sz = in.tellg();
-  if (sz < 54) {
+  if (sz < static_cast<std::streampos>(kBmpMinHeaderBytes)) {
     if (error) *error = "truncated BMP header in " + path.string();
     return false;
   }
@@ -130,18 +146,22 @@ bool DecodeGray8Bmp(const std::filesystem::path& path, uint32_t* width_out,
     if (error) *error = "not a BMP file: " + path.string();
     return false;
   }
-  const uint32_t pixel_offset = ReadLe32(buf.data() + 10);
-  const uint32_t header_size = ReadLe32(buf.data() + 14);
-  if (header_size < 40 || buf.size() < 14u + header_size) {
+  const uint32_t pixel_offset = ReadLe32(buf.data() + kBmpOffsetPixelData);
+  const uint32_t header_size = ReadLe32(buf.data() + kBmpOffsetDibHeaderSize);
+  if (header_size < kBmpInfoHeaderBytes ||
+      buf.size() < static_cast<size_t>(kBmpFileHeaderBytes) + header_size) {
     if (error) *error = "unsupported BMP DIB header in " + path.string();
     return false;
   }
-  const int32_t raw_w = static_cast<int32_t>(ReadLe32(buf.data() + 18));
-  const int32_t raw_h = static_cast<int32_t>(ReadLe32(buf.data() + 22));
-  const uint16_t bpp = ReadLe16(buf.data() + 28);
-  const uint32_t compression = ReadLe32(buf.data() + 30);
-  if (raw_w <= 0 || raw_h == 0 || compression != 0 ||
-      (bpp != 8 && bpp != 24 && bpp != 32)) {
+  const int32_t raw_w =
+      static_cast<int32_t>(ReadLe32(buf.data() + kBmpOffsetWidth));
+  const int32_t raw_h =
+      static_cast<int32_t>(ReadLe32(buf.data() + kBmpOffsetHeight));
+  const uint16_t bpp = ReadLe16(buf.data() + kBmpOffsetBitsPerPixel);
+  const uint32_t compression = ReadLe32(buf.data() + kBmpOffsetCompression);
+  if (raw_w <= 0 || raw_h == 0 || compression != kBmpCompressionRgb ||
+      (bpp != kBmpBitsPerPixelGray8 && bpp != kBmpBitsPerPixelBgr24 &&
+       bpp != kBmpBitsPerPixelBgra32)) {
     if (error) *error = "unsupported BMP format in " + path.string();
     return false;
   }
@@ -149,9 +169,11 @@ bool DecodeGray8Bmp(const std::filesystem::path& path, uint32_t* width_out,
   const uint32_t w = static_cast<uint32_t>(raw_w);
   const uint32_t h = static_cast<uint32_t>(
       top_down ? -static_cast<int64_t>(raw_h) : static_cast<int64_t>(raw_h));
-  const size_t bytes_per_px = bpp / 8;
+  const size_t bytes_per_px = bpp / kBmpBitsPerPixelGray8;
+  const size_t row_align_mask = static_cast<size_t>(kBmpRowAlignBytes - 1u);
   const size_t row_stride =
-      ((static_cast<size_t>(w) * bytes_per_px) + 3u) & ~size_t{3u};
+      ((static_cast<size_t>(w) * bytes_per_px) + row_align_mask) &
+      ~row_align_mask;
   if (pixel_offset > buf.size() || row_stride == 0 ||
       static_cast<size_t>(h) > (buf.size() - pixel_offset) / row_stride) {
     if (error) *error = "truncated BMP pixel data in " + path.string();
@@ -164,14 +186,14 @@ bool DecodeGray8Bmp(const std::filesystem::path& path, uint32_t* width_out,
     const uint8_t* src = buf.data() + pixel_offset +
                          static_cast<size_t>(src_y) * row_stride;
     uint8_t* dst = gray_out->data() + static_cast<size_t>(y) * w;
-    if (bpp == 8) {
+    if (bpp == kBmpBitsPerPixelGray8) {
       std::memcpy(dst, src, w);
     } else {
       for (uint32_t x = 0; x < w; ++x) {
         const uint32_t b = src[x * bytes_per_px + 0];
         const uint32_t g = src[x * bytes_per_px + 1];
         const uint32_t r = src[x * bytes_per_px + 2];
-        dst[x] = static_cast<uint8_t>((77u * r + 150u * g + 29u * b) >> 8);
+        dst[x] = RgbToLumaBt601(r, g, b);
       }
     }
   }
@@ -224,15 +246,16 @@ bool ParseCsvTimestamps(const std::filesystem::path& dir,
 
 bool HasWallClockFilenamePrefix(std::string_view fname) noexcept {
   // Matches FrameRecorder's UTC prefix: YYYYMMDDTHHMMSSZ_
-  if (fname.size() < 17) return false;
-  for (size_t i = 0; i < 8; ++i) {
+  if (fname.size() < kWallClockPrefixWithSepLen) return false;
+  for (size_t i = 0; i < kWallClockPrefixDateLen; ++i) {
     if (!std::isdigit(static_cast<unsigned char>(fname[i]))) return false;
   }
-  if (fname[8] != 'T') return false;
-  for (size_t i = 9; i < 15; ++i) {
+  if (fname[kWallClockPrefixDateLen] != 'T') return false;
+  for (size_t i = kWallClockPrefixTimeStart; i < kWallClockPrefixTimeEnd; ++i) {
     if (!std::isdigit(static_cast<unsigned char>(fname[i]))) return false;
   }
-  return fname[15] == 'Z' && fname[16] == '_';
+  return fname[kWallClockPrefixTimeEnd] == 'Z' &&
+         fname[kWallClockPrefixLen] == '_';
 }
 
 bool CompareRecordedFrameChronological(const std::filesystem::path& path_a,
@@ -242,8 +265,8 @@ bool CompareRecordedFrameChronological(const std::filesystem::path& path_a,
   const std::string fa = path_a.filename().string();
   const std::string fb = path_b.filename().string();
   if (HasWallClockFilenamePrefix(fa) && HasWallClockFilenamePrefix(fb)) {
-    const std::string_view pa(fa.data(), 16);
-    const std::string_view pb(fb.data(), 16);
+    const std::string_view pa(fa.data(), kWallClockPrefixLen);
+    const std::string_view pb(fb.data(), kWallClockPrefixLen);
     if (pa != pb) return pa < pb;
     if (pts_a != pts_b) return pts_a < pts_b;
     return fa < fb;
@@ -277,12 +300,12 @@ std::vector<RecordedCameraInfo> DiscoverRecordedCameras(
     if (!ProbeBmpDimensions(rows.front().first, &w, &h, error)) {
       return out;
     }
-    double fps = 30.0;
+    double fps = kDefaultEstimatedRecordingFps;
     if (rows.size() >= 2) {
       const int64_t span = rows.back().second - rows.front().second;
       if (span > 0) {
         fps = static_cast<double>(rows.size() - 1) /
-              (static_cast<double>(span) * 1e-9);
+              (static_cast<double>(span) * kSecondsPerNs);
       }
     }
     RecordedCameraInfo info;
@@ -362,12 +385,12 @@ std::vector<RecordedCameraInfo> DiscoverRecordedCameras(
       if (g.info.width == 0 || g.info.height == 0) {
         (void)ProbeBmpDimensions(g.first_image, &g.info.width, &g.info.height);
       }
-      double fps = 30.0;
+      double fps = kDefaultEstimatedRecordingFps;
       if (g.timestamps.size() >= 2) {
         const int64_t span = g.timestamps.back() - g.timestamps.front();
         if (span > 0) {
           fps = static_cast<double>(g.timestamps.size() - 1) /
-                (static_cast<double>(span) * 1e-9);
+                (static_cast<double>(span) * kSecondsPerNs);
         }
       }
       g.info.estimated_fps = fps;
@@ -394,7 +417,7 @@ std::vector<RecordedCameraInfo> DiscoverRecordedCameras(
     info.frame_count = files.size();
     info.width = w;
     info.height = h;
-    info.estimated_fps = 30.0;
+    info.estimated_fps = kDefaultEstimatedRecordingFps;
     out.push_back(std::move(info));
     return out;
   }
@@ -425,7 +448,8 @@ struct RecordedCameraSource::Impl {
         (options_.replay_fps > 0.0)
             ? options_.replay_fps
             : (entries_.size() >= 2 && mean_period_ns_ > 0
-                   ? 1.0e9 / static_cast<double>(mean_period_ns_)
+                   ? static_cast<double>(kNsPerS) /
+                         static_cast<double>(mean_period_ns_)
                    : config_.fps);
     return CameraMode{width_ > 0 ? width_ : config_.width,
                       height_ > 0 ? height_ : config_.height,
@@ -481,17 +505,16 @@ struct RecordedCameraSource::Impl {
     }
 
     int64_t mean_period_ns = static_cast<int64_t>(
-        1.0e9 / std::max(1.0, options_.replay_fps > 0.0 ? options_.replay_fps
-                                                        : config_.fps));
+        static_cast<double>(kNsPerS) /
+        std::max(1.0, options_.replay_fps > 0.0 ? options_.replay_fps
+                                                : config_.fps));
     if (options_.replay_fps > 0.0) {
-      const int64_t step_ns =
-          std::max<int64_t>(1'000'000LL, mean_period_ns);
+      const int64_t step_ns = std::max(kMinReplayStepNs, mean_period_ns);
       mean_period_ns = step_ns;
       for (size_t i = 0; i < entries.size(); ++i) {
         entries[i].rel_ns = static_cast<int64_t>(i) * step_ns;
       }
     } else {
-      constexpr int64_t kMaxContinuousStepNs = 60'000'000'000LL;  // 60 s
       if (entries.size() >= 2) {
         int64_t pos_sum = 0;
         size_t pos_count = 0;
@@ -506,7 +529,7 @@ struct RecordedCameraSource::Impl {
           mean_period_ns = pos_sum / static_cast<int64_t>(pos_count);
         }
       }
-      mean_period_ns = std::max<int64_t>(1'000'000LL, mean_period_ns);
+      mean_period_ns = std::max(kMinReplayStepNs, mean_period_ns);
       entries[0].rel_ns = 0;
       for (size_t i = 1; i < entries.size(); ++i) {
         const int64_t dt = entries[i].pts_ns - entries[i - 1].pts_ns;
@@ -807,8 +830,8 @@ struct RecordedCameraSource::Impl {
         std::sort(files.begin(), files.end());
         const double eff_fps =
             (options_.replay_fps > 0.0) ? options_.replay_fps : config_.fps;
-        const int64_t step_ns =
-            static_cast<int64_t>(1.0e9 / std::max(1.0, eff_fps));
+        const int64_t step_ns = static_cast<int64_t>(
+            static_cast<double>(kNsPerS) / std::max(1.0, eff_fps));
         for (size_t i = 0; i < files.size(); ++i) {
           out->push_back(
               Entry{files[i], static_cast<int64_t>(i) * step_ns, 0});
@@ -943,7 +966,7 @@ struct RecordedCameraSource::Impl {
 
   bool WaitUntil(int64_t due_ns) {
     const int64_t max_slice_ns =
-        options_.host_clock ? 2'000'000LL : 50'000'000LL;
+        options_.host_clock ? kCustomClockWaitSliceNs : kSteadyClockWaitSliceNs;
     while (true) {
       const int64_t now_ns = NowNs();
       if (now_ns >= due_ns) return true;
@@ -973,7 +996,7 @@ struct RecordedCameraSource::Impl {
   std::vector<Entry> entries_;
   uint32_t width_{0};
   uint32_t height_{0};
-  int64_t mean_period_ns_{16'666'667LL};
+  int64_t mean_period_ns_{kDefaultMeanPeriod60FpsNs};
   int64_t end_rel_ns_{0};
   std::optional<int64_t> manual_start_ns_;
   std::optional<int64_t> first_pts_ns_;

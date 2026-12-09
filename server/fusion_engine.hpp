@@ -9,10 +9,19 @@
 
 #include "core/detector.hpp"
 #include "core/field_layout.hpp"
+#include "core/time.hpp"
 #include "gpu_apriltags/camera_model.hpp"
 #include "gpu_apriltags/pose.hpp"
 
 namespace vision::server {
+
+// Default inter-camera capture timestamp spread tolerance (ms) before lagging
+// frames are excluded from joint fusion or flagged by ClockSync.
+inline constexpr double kDefaultMaxSyncSpreadMs = 50.0;
+// Default multi-camera pose disagreement thresholds (kept equal to
+// vision::kDefaultDisagreementThresholdM / Deg in core/persistence.hpp).
+inline constexpr double kDefaultFusionDisagreementThresholdM = 0.25;
+inline constexpr double kDefaultFusionDisagreementThresholdDeg = 8.0;
 
 struct PerCameraFusionInput {
   std::string stable_key;
@@ -59,8 +68,8 @@ struct FusionSnapshot {
   std::vector<PerCameraPoseSnapshot> per_camera_poses;
   double max_disagreement_m{0.0};
   double max_disagreement_deg{0.0};
-  double disagreement_threshold_m{0.25};
-  double disagreement_threshold_deg{8.0};
+  double disagreement_threshold_m{kDefaultFusionDisagreementThresholdM};
+  double disagreement_threshold_deg{kDefaultFusionDisagreementThresholdDeg};
   bool disagreement_alert{false};
   std::optional<Pose2d> truth;
 };
@@ -85,17 +94,17 @@ FusionSnapshot ComputeMultiCameraFusion(
     double threshold_m,
     double threshold_deg,
     const gpu_apriltags::ImuPrior* imu_prior = nullptr,
-    double max_fresh_age_ms = 500.0,
-    double max_sync_spread_ms = 50.0,
+    double max_fresh_age_ms = vision::kStaleFrameThresholdMs,
+    double max_sync_spread_ms = kDefaultMaxSyncSpreadMs,
     int64_t reference_now_ns = 0);
 
 ClockSyncSnapshot ComputeClockSync(
     const std::vector<PerCameraFusionInput>& inputs,
     bool shared_clock = true,
     const std::string& clock_domain = "monotonic_steady",
-    double max_fresh_age_ms = 500.0,
+    double max_fresh_age_ms = vision::kStaleFrameThresholdMs,
     int64_t reference_now_ns = 0,
-    double max_sync_spread_ms = 50.0);
+    double max_sync_spread_ms = kDefaultMaxSyncSpreadMs);
 
 nlohmann::json ToJson(const FusionSnapshot& f);
 nlohmann::json ToJson(const ClockSyncSnapshot& c);

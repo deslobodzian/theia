@@ -19,17 +19,21 @@
 
 namespace vision::nt4 {
 
+// Default NetworkTables adapter reconnect and RTT clock-sync intervals.
+inline constexpr int kDefaultReconnectIntervalMs = 1000;
+inline constexpr int kDefaultRttSyncIntervalMs = 1500;
+
 using ClockFn = std::function<int64_t()>;
 
 struct NetworkTablesConfig {
   std::string server_host{"127.0.0.1"};
-  uint16_t server_port{5810};
+  uint16_t server_port{kDefaultNt4Port};
   int team_number{0};  // If > 0 and server_host is empty, resolves to 10.TE.AM.2
   std::string client_name{"vision"};
   std::string table_prefix{"/vision"};
   bool enabled{true};
-  int reconnect_interval_ms{1000};
-  int rtt_sync_interval_ms{1500};
+  int reconnect_interval_ms{kDefaultReconnectIntervalMs};
+  int rtt_sync_interval_ms{kDefaultRttSyncIntervalMs};
   // Disabled by default on competition robots to avoid flooding FMS radio;
   // when enabled, throttled to <= 1 Hz per camera.
   bool publish_detections_json{false};
@@ -134,7 +138,8 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
 
   std::optional<gpu_apriltags::ImuPrior> LatestImuPrior() const override;
   std::optional<gpu_apriltags::ImuPrior> ImuPriorAt(
-      int64_t capture_time_ns, int64_t max_age_ns = 200'000'000LL) const;
+      int64_t capture_time_ns,
+      int64_t max_age_ns = kDefaultGyroMaxAgeNs) const;
   const GyroHistory& gyro_history() const noexcept { return gyro_history_; }
 
  private:
@@ -214,7 +219,7 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
   std::unordered_map<std::string, int64_t> camera_heartbeats_;
 
   // Inbound robot gyro history for timestamp-interpolated IMU priors
-  GyroHistory gyro_history_{512};
+  GyroHistory gyro_history_{kDefaultGyroHistoryCapacity};
   bool has_prev_gyro_{false};
   double prev_gyro_yaw_rad_{0.0};
   int64_t prev_gyro_ts_ns_{0};

@@ -25,6 +25,11 @@ namespace vision {
 // Supports Pinhole, Brown-Conrady (5/8 coeff), and Kannala-Brandt fisheye, as
 // well as both gpu-apriltags and CPU AprilTag (plus extensible object detections).
 inline constexpr int kRecordingFormatVersion = 2;
+// Default disk budget (256 MiB) and async writer queue depth for FrameRecorder.
+inline constexpr uint64_t kDefaultRecordingMaxBytes = 256ULL * 1024ULL * 1024ULL;
+inline constexpr double kDefaultRecordingSampleHz = 2.0;
+inline constexpr double kDefaultRecordingRejectedHz = 2.0;
+inline constexpr size_t kDefaultRecordingMaxQueueSize = 8;
 
 struct RecordedFrameEntry {
   std::string id;
@@ -47,10 +52,10 @@ class FrameRecorder {
  public:
   struct Options {
     std::filesystem::path output_dir;
-    uint64_t max_bytes{256ULL * 1024ULL * 1024ULL};
-    double sample_hz{2.0};
-    double rejected_hz{2.0};
-    size_t max_queue_size{8};
+    uint64_t max_bytes{kDefaultRecordingMaxBytes};
+    double sample_hz{kDefaultRecordingSampleHz};
+    double rejected_hz{kDefaultRecordingRejectedHz};
+    size_t max_queue_size{kDefaultRecordingMaxQueueSize};
   };
 
   explicit FrameRecorder(Options options);

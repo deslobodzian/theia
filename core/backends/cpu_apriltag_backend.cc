@@ -18,6 +18,9 @@ extern "C" {
 namespace vision {
 namespace {
 
+// Standard AprilTag3 decode sharpening factor (matches library default).
+constexpr double kCpuDecodeSharpening = 0.25;
+
 apriltag_family_t* MakeFamily(const std::string& name) {
   if (name == "tag36h11") return tag36h11_create();
   if (name == "tag25h9") return tag25h9_create();
@@ -59,8 +62,8 @@ class CpuAprilTagBackendImpl final : public DetectorBackend {
     const bool family_changed = (settings.family != settings_.family);
     const bool threads_changed = (settings.cpu_threads != settings_.cpu_threads);
     const bool hamming_changed =
-        (std::clamp(settings.max_hamming, 0, 3) !=
-         std::clamp(settings_.max_hamming, 0, 3));
+        (std::clamp(settings.max_hamming, kMinHamming, kMaxHamming) !=
+         std::clamp(settings_.max_hamming, kMinHamming, kMaxHamming));
     settings_ = settings;
     if (family_changed || threads_changed || hamming_changed || !td_) {
       RebuildLocked();
@@ -127,11 +130,11 @@ class CpuAprilTagBackendImpl final : public DetectorBackend {
  private:
   void ApplyDetectorParamsLocked() {
     if (!td_) return;
-    td_->quad_decimate = std::max(1.0f, settings_.quad_decimate);
-    td_->quad_sigma = std::max(0.0f, settings_.quad_sigma);
-    td_->nthreads = std::max(1, settings_.cpu_threads);
+    td_->quad_decimate = std::max(kMinQuadDecimate, settings_.quad_decimate);
+    td_->quad_sigma = std::max(kMinQuadSigma, settings_.quad_sigma);
+    td_->nthreads = std::max(kMinCpuThreads, settings_.cpu_threads);
     td_->refine_edges = settings_.refine_edges ? 1 : 0;
-    td_->decode_sharpening = 0.25;
+    td_->decode_sharpening = kCpuDecodeSharpening;
   }
 
   void DestroyLocked() {
@@ -151,7 +154,8 @@ class CpuAprilTagBackendImpl final : public DetectorBackend {
     td_ = apriltag_detector_create();
     fam_name_ = settings_.family;
     fam_ = MakeFamily(fam_name_);
-    const int bits_corrected = std::clamp(settings_.max_hamming, 0, 3);
+    const int bits_corrected =
+        std::clamp(settings_.max_hamming, kMinHamming, kMaxHamming);
     apriltag_detector_add_family_bits(td_, fam_, bits_corrected);
     ApplyDetectorParamsLocked();
   }

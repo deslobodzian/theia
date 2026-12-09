@@ -9,8 +9,15 @@
 #include <map>
 #include <sstream>
 
+#include "core/time.hpp"
+
 namespace vision {
 namespace {
+
+constexpr size_t kMaxSanitizedTokenLen = 24;
+constexpr size_t kUtcPrefixBufBytes = 32;
+constexpr int kSidecarJsonIndentSpaces = 2;
+constexpr int kTimestampFilenamePadWidth = 20;
 
 std::string DistortionModelName(gpu_apriltags::DistortionModel m) {
   switch (m) {
@@ -73,9 +80,9 @@ bool SanitizeStem(std::string_view input, std::string* stem_out) {
 
 std::string SanitizeToken(std::string_view raw, std::string_view fallback) {
   std::string out;
-  out.reserve(std::min<size_t>(raw.size(), 24));
+  out.reserve(std::min<size_t>(raw.size(), kMaxSanitizedTokenLen));
   for (char c : raw) {
-    if (out.size() >= 24) break;
+    if (out.size() >= kMaxSanitizedTokenLen) break;
     const unsigned char uc = static_cast<unsigned char>(c);
     if (std::isalnum(uc)) {
       out.push_back(static_cast<char>(std::tolower(uc)));
@@ -92,7 +99,7 @@ std::string WallClockPrefixUtc() {
   const std::time_t now = std::time(nullptr);
   std::tm utc{};
   gmtime_r(&now, &utc);
-  char buf[32];
+  char buf[kUtcPrefixBufBytes];
   std::strftime(buf, sizeof(buf), "%Y%m%dT%H%M%SZ", &utc);
   return std::string(buf);
 }
@@ -112,7 +119,8 @@ bool EncodeBmpAndJson(const Frame& frame, const FrameResult& result,
           : frame.width();
   bmp_out = EncodeGray8Bmp(gray, frame.width(), frame.height(), stride);
   if (bmp_out.empty()) return false;
-  json_out = BuildFrameSidecarJson(result, config, reason, truth).dump(2);
+  json_out = BuildFrameSidecarJson(result, config, reason, truth)
+                 .dump(kSidecarJsonIndentSpaces);
   return true;
 }
 
@@ -310,8 +318,8 @@ bool FrameRecorder::MaybeRecord(const Frame& frame, const FrameResult& result,
     const bool has_rejected = (result.pose.rejected_tag_count > 0);
     const int64_t now = frame.capture_time_ns();
     if (has_rejected && options_.rejected_hz > 0.0) {
-      const int64_t period_ns =
-          static_cast<int64_t>(1e9 / options_.rejected_hz);
+      const int64_t period_ns = static_cast<int64_t>(
+          static_cast<double>(kNsPerS) / options_.rejected_hz);
       if (rate.last_rejected_ns == 0 ||
           now < rate.last_rejected_ns ||
           now - rate.last_rejected_ns >= period_ns) {
@@ -320,7 +328,8 @@ bool FrameRecorder::MaybeRecord(const Frame& frame, const FrameResult& result,
       }
     }
     if (chosen_reason.empty() && options_.sample_hz > 0.0) {
-      const int64_t period_ns = static_cast<int64_t>(1e9 / options_.sample_hz);
+      const int64_t period_ns = static_cast<int64_t>(
+          static_cast<double>(kNsPerS) / options_.sample_hz);
       if (rate.last_sampled_ns == 0 ||
           now < rate.last_sampled_ns ||
           now - rate.last_sampled_ns >= period_ns) {
@@ -371,8 +380,8 @@ bool FrameRecorder::WriteEncodedLocked(const Frame& frame,
       "cam");
   const std::string reason_tok = SanitizeToken(reason, "frame");
   std::ostringstream base_stem;
-  base_stem << WallClockPrefixUtc() << "_" << std::setw(20)
-            << std::setfill('0')
+  base_stem << WallClockPrefixUtc() << "_"
+            << std::setw(kTimestampFilenamePadWidth) << std::setfill('0')
             << static_cast<uint64_t>(
                    std::max<int64_t>(0, frame.capture_time_ns()))
             << "_" << cam_tok << "_" << reason_tok;

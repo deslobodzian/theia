@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <mutex>
 
+#include "core/time.hpp"
 #if defined(__APPLE__)
 #include "gpu_apriltags/detector.hpp"
 #endif
@@ -11,6 +12,12 @@ namespace vision {
 
 #if defined(__APPLE__)
 namespace {
+
+// Permissive GPU decision-margin pre-filter so AprilTagStage applies the
+// user's margin gate and keeps rejected tags visible in UI/recording diagnostics.
+constexpr float kGpuPreFilterMinDecisionMargin = 5.0f;
+// Hardware quad-extractor minimum edge length floor in pixels.
+constexpr uint32_t kGpuMinTagPxFloor = 12u;
 
 gpu_apriltags::TagFamilyId ParseFamilyId(const std::string& name) noexcept {
   if (name == "tag25h9") return gpu_apriltags::TagFamilyId::Tag25h9;
@@ -68,16 +75,17 @@ gpu_apriltags::DetectorConfig BuildGpuConfig(
     const DetectorSettings& settings, const gpu_apriltags::CameraModel& cam) {
   gpu_apriltags::DetectorConfig cfg;
   cfg.families = {ParseFamilyId(settings.family)};
-  cfg.quad_decimate = std::max(1.0f, settings.quad_decimate);
-  cfg.quad_sigma = std::max(0.0f, settings.quad_sigma);
+  cfg.quad_decimate = std::max(kMinQuadDecimate, settings.quad_decimate);
+  cfg.quad_sigma = std::max(kMinQuadSigma, settings.quad_sigma);
   cfg.refine_edges = settings.refine_edges;
   cfg.refine_photometric_interior = settings.refine_photometric_interior;
-  cfg.max_hamming = static_cast<uint32_t>(std::clamp(settings.max_hamming, 0, 3));
+  cfg.max_hamming = static_cast<uint32_t>(
+      std::clamp(settings.max_hamming, kMinHamming, kMaxHamming));
   cfg.allow_contiguous_3bit = settings.allow_contiguous_3bit;
   // Let VisionPipeline apply the user's decision margin gate so rejected tags
   // remain visible in diagnostics / recording / UI with reject_reason.
-  cfg.min_decision_margin = 5.0f;
-  cfg.min_tag_px = std::max<uint32_t>(12u, settings.min_tag_px);
+  cfg.min_decision_margin = kGpuPreFilterMinDecisionMargin;
+  cfg.min_tag_px = std::max(kGpuMinTagPxFloor, settings.min_tag_px);
   cfg.camera = ToGpuIntrinsics(cam);
 
   cfg.pipeline_mode = settings.gpu_pipeline_mode;
@@ -193,7 +201,7 @@ class GpuAprilTagBackendImpl final : public DetectorBackend {
     gpu_apriltags::ImageView view{gray, width, height,
                                   stride == 0 ? width : stride};
     const auto res = detector_->detect(view);
-    out.gpu_time_us = res.stats.timings.total_gpu_ms * 1000.0;
+    out.gpu_time_us = res.stats.timings.total_gpu_ms * kUsPerMs;
     const bool esm_active =
         (settings_.backend == "esm" ||
          (settings_.backend == "auto" &&

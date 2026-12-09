@@ -3,15 +3,28 @@ import {
   clampMaxHamming,
   clampToBounds,
   decodeVis2Packet,
+  DEFAULT_BANDWIDTH_CAP_KBPS,
+  DEFAULT_HTTP_PORT,
+  DEFAULT_NT4_PORT,
+  FRC_APRILTAG_SIZE_M,
   getCameraDisplayRotationDeg,
+  GOOD_CALIBRATION_RMS_PX,
   isCameraUpsideDown,
   MAX_HAMMING_BITS,
   normalizeCameraState,
+  POOR_CALIBRATION_RMS_PX,
   resolveCapabilityBounds,
+  STALE_FRAME_THRESHOLD_MS,
   VIS2_FLAG_JPEG,
   VIS2_FLAG_THUMB,
   VIS2_HEADER_BYTES,
   VIS2_MAGIC,
+  VIS2_OFFSET_FLAGS,
+  VIS2_OFFSET_HEIGHT,
+  VIS2_OFFSET_JSON_LEN,
+  VIS2_OFFSET_MAGIC,
+  VIS2_OFFSET_PIXEL_LEN,
+  VIS2_OFFSET_WIDTH,
   type AppSnapshot,
   type CalibrationSampleEntry,
   type CameraCalibrationEntry,
@@ -29,12 +42,12 @@ function encodeVis2Packet(
   const total = VIS2_HEADER_BYTES + jsonBytes.byteLength + pixels.byteLength;
   const buf = new ArrayBuffer(total);
   const view = new DataView(buf);
-  view.setUint32(0, opts.magic ?? VIS2_MAGIC, true);
-  view.setUint32(4, opts.flags ?? 0, true);
-  view.setUint32(8, opts.width ?? 640, true);
-  view.setUint32(12, opts.height ?? 360, true);
-  view.setUint32(16, jsonBytes.byteLength, true);
-  view.setUint32(20, pixels.byteLength, true);
+  view.setUint32(VIS2_OFFSET_MAGIC, opts.magic ?? VIS2_MAGIC, true);
+  view.setUint32(VIS2_OFFSET_FLAGS, opts.flags ?? 0, true);
+  view.setUint32(VIS2_OFFSET_WIDTH, opts.width ?? 640, true);
+  view.setUint32(VIS2_OFFSET_HEIGHT, opts.height ?? 360, true);
+  view.setUint32(VIS2_OFFSET_JSON_LEN, jsonBytes.byteLength, true);
+  view.setUint32(VIS2_OFFSET_PIXEL_LEN, pixels.byteLength, true);
   const bytes = new Uint8Array(buf);
   bytes.set(jsonBytes, VIS2_HEADER_BYTES);
   bytes.set(pixels, VIS2_HEADER_BYTES + jsonBytes.byteLength);
@@ -463,9 +476,9 @@ describe('decodeVis2Packet', () => {
 
     const overflowBuf = new ArrayBuffer(VIS2_HEADER_BYTES + 4);
     const dv = new DataView(overflowBuf);
-    dv.setUint32(0, VIS2_MAGIC, true);
-    dv.setUint32(16, 0xffffffff, true);
-    dv.setUint32(20, 10, true);
+    dv.setUint32(VIS2_OFFSET_MAGIC, VIS2_MAGIC, true);
+    dv.setUint32(VIS2_OFFSET_JSON_LEN, 0xffffffff, true);
+    dv.setUint32(VIS2_OFFSET_PIXEL_LEN, 10, true);
     expect(decodeVis2Packet(overflowBuf)).toBeNull();
 
     // Malformed JSON and non-object JSON (null, array, number, string, boolean)
@@ -544,5 +557,22 @@ describe('decodeVis2Packet', () => {
     expect(onlyNulls).not.toBeNull();
     expect(onlyNulls!.meta.result.tags).toEqual([]);
     expect(onlyNulls!.meta.result.objects).toEqual([]);
+  });
+
+  it('keeps VIS2 header layout offsets and shared domain constants synchronized with C++ server', () => {
+    expect(VIS2_HEADER_BYTES).toBe(24);
+    expect(VIS2_OFFSET_MAGIC).toBe(0);
+    expect(VIS2_OFFSET_FLAGS).toBe(4);
+    expect(VIS2_OFFSET_WIDTH).toBe(8);
+    expect(VIS2_OFFSET_HEIGHT).toBe(12);
+    expect(VIS2_OFFSET_JSON_LEN).toBe(16);
+    expect(VIS2_OFFSET_PIXEL_LEN).toBe(20);
+    expect(STALE_FRAME_THRESHOLD_MS).toBe(500);
+    expect(DEFAULT_HTTP_PORT).toBe(5805);
+    expect(DEFAULT_NT4_PORT).toBe(5810);
+    expect(DEFAULT_BANDWIDTH_CAP_KBPS).toBe(4000);
+    expect(FRC_APRILTAG_SIZE_M).toBe(0.1651);
+    expect(GOOD_CALIBRATION_RMS_PX).toBe(0.35);
+    expect(POOR_CALIBRATION_RMS_PX).toBe(0.8);
   });
 });

@@ -17,6 +17,7 @@ cc_library(
     name = "gyro_history",
     hdrs = ["gyro_history.hpp"],
     deps = [
+        ":time",
         "@gpu_apriltags//:pose",
     ],
 )
@@ -118,6 +119,7 @@ cc_library(
     }),
     deps = [
         ":detector_hdr",
+        ":time",
     ],
 )
 
@@ -157,6 +159,7 @@ cc_library(
         ":frame",
         ":gpu_apriltag_backend",
         ":pipeline_stage",
+        ":time",
         "@gpu_apriltags//:pose",
         "@nlohmann_json//:json",
     ],
@@ -218,6 +221,7 @@ cc_library(
         ":camera_source",
         ":detector_hdr",
         ":field_layout",
+        ":frame",
         ":pipeline",
         "@gpu_apriltags//:pose",
         "@nlohmann_json//:json",
@@ -229,7 +233,9 @@ cc_library(
     srcs = ["calibration_session.cc"],
     hdrs = ["calibration_session.hpp"],
     deps = [
+        ":camera_source",
         ":detector_hdr",
+        ":field_layout",
         ":persistence",
         "@gpu_apriltags//:pose",
         "@nlohmann_json//:json",
@@ -244,6 +250,7 @@ cc_library(
         ":field_layout",
         ":frame",
         ":pipeline",
+        ":time",
         "@nlohmann_json//:json",
     ],
 )

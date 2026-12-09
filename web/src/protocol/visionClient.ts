@@ -1,5 +1,8 @@
 import {
   decodeVis2Packet,
+  DEFAULT_HTTP_PORT,
+  DEG_TO_RAD,
+  RAD_TO_DEG,
   type AppSnapshot,
   type CalibrationImportFormat,
   type CalibrationIoFormat,
@@ -19,11 +22,24 @@ import {
   type Vis2Packet,
 } from '../types';
 
+// HTTP status codes handled specifically by vision_server REST API.
+const HTTP_STATUS_NO_CONTENT = 204;
+const HTTP_STATUS_FORBIDDEN = 403;
+const HTTP_STATUS_LOCKED = 423;
+
+// Default WebSocket reconnect, polling, and silence watchdog timers.
+const DEFAULT_MIN_BACKOFF_MS = 250; // Initial exponential reconnect backoff
+const DEFAULT_MAX_BACKOFF_MS = 5000; // Cap on exponential reconnect backoff
+const DEFAULT_STATE_POLL_MS = 2500; // Background /api/state refresh cadence
+const DEFAULT_REQUEST_TIMEOUT_MS = 5000; // AbortController timeout per HTTP call
+const DEFAULT_WS_SILENCE_TIMEOUT_MS = 2000; // Open-socket silence threshold before reconnect
+const WS_SILENCE_CHECK_INTERVAL_MS = 500; // Watchdog interval checking last WS activity
+
 export class TransportError extends Error {
   readonly status: number;
   readonly locked: boolean;
 
-  constructor(status: number, message: string, locked = status === 423) {
+  constructor(status: number, message: string, locked = status === HTTP_STATUS_LOCKED) {
     super(message);
     this.name = 'TransportError';
     this.status = status;
@@ -152,11 +168,11 @@ export class LiveVisionTransport implements VisionTransport {
   constructor(options: LiveTransportOptions = {}) {
     this.httpBaseUrl = (options.httpBaseUrl ?? '').replace(/\/+$/, '');
     this.wsUrlOverride = options.wsUrl;
-    this.minBackoffMs = options.minBackoffMs ?? 250;
-    this.maxBackoffMs = options.maxBackoffMs ?? 5000;
-    this.statePollMs = options.statePollMs ?? 2500;
-    this.requestTimeoutMs = options.requestTimeoutMs ?? 5000;
-    this.wsSilenceTimeoutMs = options.wsSilenceTimeoutMs ?? 2000;
+    this.minBackoffMs = options.minBackoffMs ?? DEFAULT_MIN_BACKOFF_MS;
+    this.maxBackoffMs = options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
+    this.statePollMs = options.statePollMs ?? DEFAULT_STATE_POLL_MS;
+    this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    this.wsSilenceTimeoutMs = options.wsSilenceTimeoutMs ?? DEFAULT_WS_SILENCE_TIMEOUT_MS;
     this.backoffMs = this.minBackoffMs;
   }
 
@@ -180,7 +196,7 @@ export class LiveVisionTransport implements VisionTransport {
     if (this.wsSilenceTimeoutMs > 0) {
       this.wsWatchTimer = globalThis.setInterval(() => {
         this.checkWsSilence();
-      }, 500);
+      }, WS_SILENCE_CHECK_INTERVAL_MS);
     }
   }
 
@@ -235,7 +251,7 @@ export class LiveVisionTransport implements VisionTransport {
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       return `${proto}//${window.location.host}/ws`;
     }
-    return 'ws://127.0.0.1:5805/ws';
+    return `ws://127.0.0.1:${DEFAULT_HTTP_PORT}/ws`;
   }
 
   private sendStreamSelection(): void {
@@ -418,7 +434,7 @@ export class LiveVisionTransport implements VisionTransport {
 
     if (!res.ok) {
       let detail = `${res.status} ${res.statusText}`;
-      let locked = res.status === 423;
+      let locked = res.status === HTTP_STATUS_LOCKED;
       try {
         const errJson = (await res.json()) as {
           error?: string;
@@ -429,7 +445,7 @@ export class LiveVisionTransport implements VisionTransport {
       } catch {
         // Non-JSON error body
       }
-      if (res.status === 403) {
+      if (res.status === HTTP_STATUS_FORBIDDEN) {
         if (detail === 'unlock_token_required') {
           detail =
             'Match Lock change rejected (403): remote Match Lock changes require a provisioned unlock token (or use localhost/SSH).';
@@ -445,7 +461,7 @@ export class LiveVisionTransport implements VisionTransport {
       throw new TransportError(res.status, detail, locked);
     }
 
-    if (res.status === 204) {
+    if (res.status === HTTP_STATUS_NO_CONTENT) {
       return undefined as T;
     }
     const text = await res.text();
@@ -488,14 +504,12 @@ export class LiveVisionTransport implements VisionTransport {
     const payload: CameraConfigPatch = {...patch};
     if (patch.extrinsics) {
       const e = {...patch.extrinsics};
-      const D2R = Math.PI / 180;
-      const R2D = 180 / Math.PI;
-      if (e.roll_deg !== undefined && e.roll_rad === undefined) e.roll_rad = e.roll_deg * D2R;
-      if (e.pitch_deg !== undefined && e.pitch_rad === undefined) e.pitch_rad = e.pitch_deg * D2R;
-      if (e.yaw_deg !== undefined && e.yaw_rad === undefined) e.yaw_rad = e.yaw_deg * D2R;
-      if (e.roll_rad !== undefined && e.roll_deg === undefined) e.roll_deg = e.roll_rad * R2D;
-      if (e.pitch_rad !== undefined && e.pitch_deg === undefined) e.pitch_deg = e.pitch_rad * R2D;
-      if (e.yaw_rad !== undefined && e.yaw_deg === undefined) e.yaw_deg = e.yaw_rad * R2D;
+      if (e.roll_deg !== undefined && e.roll_rad === undefined) e.roll_rad = e.roll_deg * DEG_TO_RAD;
+      if (e.pitch_deg !== undefined && e.pitch_rad === undefined) e.pitch_rad = e.pitch_deg * DEG_TO_RAD;
+      if (e.yaw_deg !== undefined && e.yaw_rad === undefined) e.yaw_rad = e.yaw_deg * DEG_TO_RAD;
+      if (e.roll_rad !== undefined && e.roll_deg === undefined) e.roll_deg = e.roll_rad * RAD_TO_DEG;
+      if (e.pitch_rad !== undefined && e.pitch_deg === undefined) e.pitch_deg = e.pitch_rad * RAD_TO_DEG;
+      if (e.yaw_rad !== undefined && e.yaw_deg === undefined) e.yaw_deg = e.yaw_rad * RAD_TO_DEG;
       payload.extrinsics = e;
     }
     const snap = await this.requestJson<AppSnapshot>(

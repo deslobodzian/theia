@@ -6,8 +6,11 @@ import {
   type VisionTransport,
 } from '../protocol/visionClient';
 import {
+  DEFAULT_THUMB_HEIGHT_PX,
+  DEFAULT_THUMB_WIDTH_PX,
   normalizeCameraState,
   normalizeCameraStatus,
+  STALE_FRAME_THRESHOLD_MS,
   type AppSnapshot,
   type CalibrationImportFormat,
   type CalibrationIoFormat,
@@ -117,6 +120,15 @@ export interface VisionStoreOptions {
   createReplayTransport?: () => VisionTransport | Promise<VisionTransport>;
 }
 
+// UI telemetry throttle, staleness watchdogs, and reusable buffer sizing.
+const DEFAULT_UI_THROTTLE_MS = 165; // ~6 Hz cap on React telemetry re-renders
+const STALE_WATCHDOG_INTERVAL_MS = 500; // Watchdog cadence to tick HUD ages if all packets halt
+const LINK_SILENCE_TICK_MS = 1000; // Live link silence before watchdog forces a UI age tick
+// Exceeds background state poll interval (2500 ms) so paused streams trust server age until snapshots stall.
+const PAUSED_STREAM_SNAPSHOT_STALE_MS = 3500;
+const INITIAL_JPEG_BUFFER_BYTES = 32 * 1024; // 32 KiB reusable JPEG scratch allocation
+const INITIAL_GRAY8_BUFFER_BYTES = DEFAULT_THUMB_WIDTH_PX * DEFAULT_THUMB_HEIGHT_PX;
+
 function detectInitialModeFromUrl(): TransportMode {
   if (typeof window === 'undefined') return 'live';
   try {
@@ -164,7 +176,7 @@ export class VisionStore {
   private cachedUiState: VisionUiState;
 
   constructor(options: VisionStoreOptions = {}) {
-    this.uiThrottleMs = options.uiThrottleMs ?? 165;
+    this.uiThrottleMs = options.uiThrottleMs ?? DEFAULT_UI_THROTTLE_MS;
     this.transportMode = options.initialMode ?? detectInitialModeFromUrl();
     this.createLive =
       options.createLiveTransport ??
@@ -249,7 +261,8 @@ export class VisionStore {
         ...cam,
         actual_fps: buf.actualFps > 0 ? buf.actualFps : cam.actual_fps,
         latency_ms: buf.latencyMs > 0 ? buf.latencyMs : cam.latency_ms,
-        estimated_bitrate_kbps: liveAge > 500 ? 0 : buf.estimatedBitrateKbps,
+        estimated_bitrate_kbps:
+          liveAge > STALE_FRAME_THRESHOLD_MS ? 0 : buf.estimatedBitrateKbps,
         visible_tag_count: buf.result.tags.filter((t) => t.valid).length,
         calibrated_for_resolution: buf.calibratedForResolution,
         latest_result: buf.result,
@@ -284,23 +297,23 @@ export class VisionStore {
     this.started = true;
     this.attachTransport(this.transportMode);
     if (this.staleWatchTimer === null) {
-      // Lightweight 500ms watchdog ensures HUD ages & STALE badges tick up if ALL packets halt.
+      // Lightweight watchdog ensures HUD ages & STALE badges tick up if ALL packets halt.
       this.staleWatchTimer = globalThis.setInterval(() => {
         const now = performance.now();
         const needsCameraTick =
           this.snapshot?.cameras.some((cam) => {
             if (!cam.enabled) return false;
-            return this.computedFrameAgeMs(cam.stable_key, now) > 500;
+            return this.computedFrameAgeMs(cam.stable_key, now) > STALE_FRAME_THRESHOLD_MS;
           }) ?? false;
         const needsLinkTick =
           this.transportMode === 'live' &&
           this.lastUpdateLocalMs !== null &&
-          now - this.lastUpdateLocalMs >= 1000;
+          now - this.lastUpdateLocalMs >= LINK_SILENCE_TICK_MS;
         if (needsCameraTick || needsLinkTick) {
           this.mergeHighRateTelemetryIntoSnapshot(now);
           this.notifyListenersImmediate();
         }
-      }, 500);
+      }, STALE_WATCHDOG_INTERVAL_MS);
     }
   }
 
@@ -566,7 +579,7 @@ export class VisionStore {
           cam.os_fault === 'none' &&
           cam.status !== 'disconnected' &&
           cam.status !== 'stale' &&
-          cam.frame_age_ms < 500
+          cam.frame_age_ms < STALE_FRAME_THRESHOLD_MS
         ) {
           buf.serverFrameAgeMs = cam.frame_age_ms;
         } else {
@@ -591,7 +604,9 @@ export class VisionStore {
     const reqLen = pkt.pixels.byteLength;
 
     if (!buf) {
-      const initialCap = pkt.isJpeg ? Math.max(reqLen, 32768) : Math.max(reqLen, 320 * 180);
+      const initialCap = pkt.isJpeg
+        ? Math.max(reqLen, INITIAL_JPEG_BUFFER_BYTES)
+        : Math.max(reqLen, INITIAL_GRAY8_BUFFER_BYTES);
       buf = {
         stableKey: key,
         cameraName: pkt.meta.camera_name,
@@ -715,7 +730,7 @@ export class VisionStore {
       normalizedStatus !== 'disconnected' &&
       normalizedStatus !== 'fault' &&
       normalizedStatus !== 'stale' &&
-      pkt.meta.frame_age_ms < 500;
+      pkt.meta.frame_age_ms < STALE_FRAME_THRESHOLD_MS;
     if (isFreshSequence) {
       buf.lastPacketLocalMs = nowMs;
       buf.sequence = incomingSeq;
@@ -810,7 +825,7 @@ export class VisionStore {
       this.connectionState !== 'reconnecting' &&
       this.connectionState !== 'disconnected'
     ) {
-      if (this.lastSnapshotLocalMs > 0 && sinceSnap > 3500) {
+      if (this.lastSnapshotLocalMs > 0 && sinceSnap > PAUSED_STREAM_SNAPSHOT_STALE_MS) {
         return camState.frame_age_ms + sinceSnap;
       }
       return camState.frame_age_ms;

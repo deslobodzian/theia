@@ -25,6 +25,20 @@
 
 namespace {
 
+// Mock NT4 robot server defaults, timeouts, topic IDs, and buffer sizes.
+constexpr int64_t kDefaultMockClockOffsetUs = 125'000LL;
+constexpr int kListenBacklog = 8;
+constexpr int kAcceptPollTimeoutMs = 50;
+constexpr suseconds_t kClientRecvTimeoutUs = 50'000;
+constexpr size_t kHttpHandshakeChunkBytes = 2048;
+constexpr size_t kMaxHttpHandshakeHeaderBytes = 8192;
+constexpr size_t kCrlfBytes = 2;
+constexpr size_t kSocketRxBufBytes = 8192;
+constexpr int64_t kMockGyroDoubleTopicId = 42;
+constexpr int64_t kMockGyroRot2dTopicId = 43;
+constexpr int64_t kMockGyroPublishPeriodNs = 20LL * vision::kNsPerMs;  // 50 Hz
+constexpr int64_t kStatusPrintIntervalNs = 1LL * vision::kNsPerS;      // 1 Hz
+
 std::atomic<bool> g_stop{false};
 void HandleSignal(int) { g_stop.store(true, std::memory_order_release); }
 
@@ -64,8 +78,8 @@ std::string ExtractHeader(const std::string& req, const std::string& name) {
 }
 
 struct MockOptions {
-  uint16_t port{5810};
-  int64_t clock_offset_us{125000};
+  uint16_t port{vision::nt4::kDefaultNt4Port};
+  int64_t clock_offset_us{kDefaultMockClockOffsetUs};
   double gyro_yaw_deg{0.0};
   std::string table_prefix{"/vision"};
   int duration_s{0};
@@ -141,7 +155,7 @@ int main(int argc, char** argv) {
   addr.sin_port = htons(opts.port);
   addr.sin_addr.s_addr = htonl(INADDR_ANY);
   if (::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
-      ::listen(listen_fd, 8) != 0) {
+      ::listen(listen_fd, kListenBacklog) != 0) {
     std::perror("bind/listen");
     ::close(listen_fd);
     return 1;
@@ -158,27 +172,27 @@ int main(int argc, char** argv) {
   std::fflush(stdout);
 
   const int64_t start_ns = vision::steady_now_ns();
-  const double gyro_yaw_rad =
-      opts.gyro_yaw_deg * (3.14159265358979323846 / 180.0);
+  const double gyro_yaw_rad = opts.gyro_yaw_deg * vision::kDegToRad;
 
   while (!g_stop.load(std::memory_order_acquire)) {
     if (opts.duration_s > 0 &&
         (vision::steady_now_ns() - start_ns) >=
-            static_cast<int64_t>(opts.duration_s) * 1'000'000'000LL) {
+            static_cast<int64_t>(opts.duration_s) * vision::kNsPerS) {
       break;
     }
 
     pollfd lpfd{.fd = listen_fd, .events = POLLIN, .revents = 0};
-    if (::poll(&lpfd, 1, 50) <= 0) continue;
+    if (::poll(&lpfd, 1, kAcceptPollTimeoutMs) <= 0) continue;
     const int cfd = ::accept(listen_fd, nullptr, nullptr);
     if (cfd < 0) continue;
     ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 
     std::string req;
-    char hbuf[2048];
-    timeval tv{.tv_sec = 0, .tv_usec = 50000};
+    char hbuf[kHttpHandshakeChunkBytes];
+    timeval tv{.tv_sec = 0, .tv_usec = kClientRecvTimeoutUs};
     ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    while (req.find("\r\n\r\n") == std::string::npos && req.size() < 8192) {
+    while (req.find("\r\n\r\n") == std::string::npos &&
+           req.size() < kMaxHttpHandshakeHeaderBytes) {
       const ssize_t n = ::recv(cfd, hbuf, sizeof(hbuf), 0);
       if (n <= 0) break;
       req.append(hbuf, static_cast<size_t>(n));
@@ -188,7 +202,7 @@ int main(int argc, char** argv) {
       ::close(cfd);
       continue;
     }
-    const std::string hdrs = req.substr(0, hdr_end + 2);
+    const std::string hdrs = req.substr(0, hdr_end + kCrlfBytes);
     const std::string ws_key = ExtractHeader(hdrs, "Sec-WebSocket-Key");
     if (ws_key.empty()) {
       ::close(cfd);
@@ -218,11 +232,13 @@ int main(int argc, char** argv) {
     const std::string ann_str = nlohmann::json::array({
         {{"method", "announce"},
          {"params",
-          {{"name", gyro_dbl_topic}, {"id", 42}, {"type", "double"}}}},
+          {{"name", gyro_dbl_topic},
+           {"id", kMockGyroDoubleTopicId},
+           {"type", "double"}}}},
         {{"method", "announce"},
          {"params",
           {{"name", gyro_r2d_topic},
-           {"id", 43},
+           {"id", kMockGyroRot2dTopicId},
            {"type", "struct:Rotation2d"}}}},
     }).dump();
     auto ann_ws = vision::nt4::EncodeWsFrame(
@@ -243,17 +259,19 @@ int main(int argc, char** argv) {
       const int64_t now_ns = vision::steady_now_ns();
       if (opts.duration_s > 0 &&
           (now_ns - start_ns) >=
-              static_cast<int64_t>(opts.duration_s) * 1'000'000'000LL) {
+              static_cast<int64_t>(opts.duration_s) * vision::kNsPerS) {
         break;
       }
 
-      if (now_ns - last_gyro_ns >= 20'000'000LL) {
-        const int64_t srv_us = (now_ns / 1000LL) + opts.clock_offset_us;
+      if (now_ns - last_gyro_ns >= kMockGyroPublishPeriodNs) {
+        const int64_t srv_us = (now_ns / vision::kNsPerUs) + opts.clock_offset_us;
         auto d_mp = vision::nt4::EncodeNt4DataFrame(vision::nt4::Nt4BinaryFrame{
-            42, srv_us, static_cast<int32_t>(vision::nt4::Nt4TypeId::kDouble),
+            kMockGyroDoubleTopicId, srv_us,
+            static_cast<int32_t>(vision::nt4::Nt4TypeId::kDouble),
             gyro_yaw_rad});
         auto r_mp = vision::nt4::EncodeNt4DataFrame(vision::nt4::Nt4BinaryFrame{
-            43, srv_us, static_cast<int32_t>(vision::nt4::Nt4TypeId::kRaw),
+            kMockGyroRot2dTopicId, srv_us,
+            static_cast<int32_t>(vision::nt4::Nt4TypeId::kRaw),
             vision::nt4::EncodeWpilibRotation2dStruct(gyro_yaw_rad)});
         d_mp.insert(d_mp.end(), r_mp.begin(), r_mp.end());
         auto g_ws = vision::nt4::EncodeWsFrame(
@@ -262,7 +280,7 @@ int main(int argc, char** argv) {
         last_gyro_ns = now_ns;
       }
 
-      uint8_t buf[8192];
+      uint8_t buf[kSocketRxBufBytes];
       const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
       if (n == 0) break;
       if (n > 0) {
@@ -290,14 +308,15 @@ int main(int argc, char** argv) {
             if (vision::nt4::DecodeNt4DataFrames(wf.payload.data(),
                                                  wf.payload.size(), dfs)) {
               for (const auto& df : dfs) {
-                if (df.topic_id == -1 &&
+                if (df.topic_id == vision::nt4::kNt4RttSyncTopicId &&
                     std::holds_alternative<int64_t>(df.value)) {
                   const int64_t tx_us = std::get<int64_t>(df.value);
                   const int64_t srv_us =
-                      (vision::steady_now_ns() / 1000LL) + opts.clock_offset_us;
+                      (vision::steady_now_ns() / vision::kNsPerUs) +
+                      opts.clock_offset_us;
                   auto rmp = vision::nt4::EncodeNt4DataFrame(
                       vision::nt4::Nt4BinaryFrame{
-                          -1, srv_us,
+                          vision::nt4::kNt4RttSyncTopicId, srv_us,
                           static_cast<int32_t>(vision::nt4::Nt4TypeId::kInt),
                           tx_us});
                   auto rws = vision::nt4::EncodeWsFrame(
@@ -341,7 +360,7 @@ int main(int argc, char** argv) {
         }
       }
 
-      if (now_ns - last_print_ns >= 1'000'000'000LL) {
+      if (now_ns - last_print_ns >= kStatusPrintIntervalNs) {
         std::printf(
             "fused has_target=%s pose=(%.3f, %.3f, %.3f) std=(%.3f, %.3f, %.3f)\n",
             fused_has_target ? "true" : "false", fused_pose3d.x_m,

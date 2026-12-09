@@ -1,7 +1,18 @@
 import {useEffect, useId, useRef, useState} from 'react';
 import {renderCameraCanvas} from '../render/cameraCanvas';
 import type {VisionStore} from '../store/visionStore';
-import type {AppSnapshot, CameraConfigPatch, CameraState} from '../types';
+import {
+  BANDWIDTH_FAULT_RATIO,
+  BANDWIDTH_WARN_RATIO,
+  DEFAULT_BANDWIDTH_CAP_KBPS,
+  DEFAULT_THUMB_HEIGHT_PX,
+  DEFAULT_THUMB_WIDTH_PX,
+  MS_PER_S,
+  STALE_FRAME_THRESHOLD_MS,
+  type AppSnapshot,
+  type CameraConfigPatch,
+  type CameraState,
+} from '../types';
 import {
   collectCameraAlerts,
   getCameraStatusDisplay,
@@ -28,6 +39,15 @@ interface OverviewGridProps {
   onRescanCameras: () => Promise<void>;
   onRequestDeleteCamera: (camera: CameraState) => void;
 }
+
+// Overview thumbnail redraw throttle (~15 Hz) to keep multi-camera grid CPU/GPU load light.
+const OVERVIEW_REDRAW_INTERVAL_MS = 66;
+// Maximum inline alerts displayed per overview card before showing "+N more".
+const MAX_CARD_ALERTS_SHOWN = 2;
+// Minimum denominator for the field radio bandwidth meter.
+const MIN_BANDWIDTH_CAP_KBPS = 1000;
+const BANDWIDTH_WARN_PCT = BANDWIDTH_WARN_RATIO * 100;
+const BANDWIDTH_FAULT_PCT = BANDWIDTH_FAULT_RATIO * 100;
 
 const THUMB_OVERLAYS = {
   showQuads: true,
@@ -72,7 +92,7 @@ function CameraOverviewCard({
     const tick = (nowMs: number) => {
       rafId = window.requestAnimationFrame(tick);
       // Throttle overview thumbnail repaints to ~15 Hz to keep CPU/GPU light for multi-cam grids.
-      if (nowMs - lastDrawMs < 66) return;
+      if (nowMs - lastDrawMs < OVERVIEW_REDRAW_INTERVAL_MS) return;
       lastDrawMs = nowMs;
 
       const cam = cameraRef.current;
@@ -81,8 +101,8 @@ function CameraOverviewCard({
       if (ageSpanRef.current) {
         if (!cam.enabled) {
           ageSpanRef.current.textContent = 'Paused';
-        } else if (ageMs >= 1000) {
-          ageSpanRef.current.textContent = `${(ageMs / 1000).toFixed(1)} s`;
+        } else if (ageMs >= MS_PER_S) {
+          ageSpanRef.current.textContent = `${(ageMs / MS_PER_S).toFixed(1)} s`;
         } else {
           ageSpanRef.current.textContent = `${Math.round(ageMs)} ms`;
         }
@@ -91,8 +111,14 @@ function CameraOverviewCard({
       const canvas = canvasRef.current;
       if (!canvas) return;
       const rect = canvas.getBoundingClientRect();
-      const targetW = Math.max(320, Math.round(rect.width || 320));
-      const targetH = Math.max(180, Math.round(rect.height || 180));
+      const targetW = Math.max(
+        DEFAULT_THUMB_WIDTH_PX,
+        Math.round(rect.width || DEFAULT_THUMB_WIDTH_PX),
+      );
+      const targetH = Math.max(
+        DEFAULT_THUMB_HEIGHT_PX,
+        Math.round(rect.height || DEFAULT_THUMB_HEIGHT_PX),
+      );
       if (canvas.width !== targetW || canvas.height !== targetH) {
         canvas.width = targetW;
         canvas.height = targetH;
@@ -137,7 +163,7 @@ function CameraOverviewCard({
         : 'cam-card';
 
   const modeFlagged = camera.mode_mismatch || camera.fps_degraded;
-  const ageFlagged = camera.enabled && liveAgeMs > 500;
+  const ageFlagged = camera.enabled && liveAgeMs > STALE_FRAME_THRESHOLD_MS;
 
   return (
     <article className={cardTone} aria-label={`Camera ${camera.name}`}>
@@ -230,7 +256,7 @@ function CameraOverviewCard({
       ) : (
         alerts.length > 0 && (
           <div className="cam-card-alerts">
-            {alerts.slice(0, 2).map((alert) => (
+            {alerts.slice(0, MAX_CARD_ALERTS_SHOWN).map((alert) => (
               <div
                 key={alert.id}
                 className={`alert-banner ${
@@ -246,9 +272,9 @@ function CameraOverviewCard({
                 </span>
               </div>
             ))}
-            {alerts.length > 2 && (
+            {alerts.length > MAX_CARD_ALERTS_SHOWN && (
               <span className="field-hint">
-                +{alerts.length - 2} more alert(s) — open camera to inspect
+                +{alerts.length - MAX_CARD_ALERTS_SHOWN} more alert(s) — open camera to inspect
               </span>
             )}
           </div>
@@ -325,14 +351,21 @@ export function OverviewGrid({
       c.os_fault === 'none' &&
       c.status === 'ok' &&
       c.calibrated_for_resolution &&
-      store.computedFrameAgeMs(c.stable_key) <= 500,
+      store.computedFrameAgeMs(c.stable_key) <= STALE_FRAME_THRESHOLD_MS,
   ).length;
 
   const bwKbps = snapshot.bandwidth_kbps;
-  const capKbps = Math.max(1000, snapshot.bandwidth_cap_kbps || 4000);
+  const capKbps = Math.max(
+    MIN_BANDWIDTH_CAP_KBPS,
+    snapshot.bandwidth_cap_kbps || DEFAULT_BANDWIDTH_CAP_KBPS,
+  );
   const bwPct = Math.min(100, (bwKbps / capKbps) * 100);
   const bwSeverity =
-    bwPct >= 90 ? 'fault' : bwPct >= 65 ? 'warn' : 'ok';
+    bwPct >= BANDWIDTH_FAULT_PCT
+      ? 'fault'
+      : bwPct >= BANDWIDTH_WARN_PCT
+        ? 'warn'
+        : 'ok';
 
   return (
     <section className="stack-md" aria-labelledby={headingId}>

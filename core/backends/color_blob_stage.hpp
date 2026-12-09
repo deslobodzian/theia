@@ -11,6 +11,13 @@
 
 namespace vision {
 
+// ColorBlobStage validation & channel bounds.
+inline constexpr double kHsvMinHueDeg = 0.0;
+inline constexpr double kHsvMaxHueDeg = 360.0;
+inline constexpr uint32_t kMinColorBlobDecimate = 1;
+inline constexpr uint32_t kMaxColorBlobDecimate = 8;
+inline constexpr int64_t kMaxColorBlobDetections = 256;
+
 struct ColorBlobConfig {
   std::string label{"blob"};
   int32_t class_id{0};
@@ -19,8 +26,8 @@ struct ColorBlobConfig {
 
   // HSV thresholds (H in [0, 360], S & V in [0, 255]; h_min > h_max wraps
   // around 360 -> 0 for red targets).
-  double h_min{0.0};
-  double h_max{360.0};
+  double h_min{kHsvMinHueDeg};
+  double h_max{kHsvMaxHueDeg};
   uint8_t s_min{80};
   uint8_t s_max{255};
   uint8_t v_min{50};

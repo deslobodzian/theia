@@ -6,6 +6,19 @@
 namespace vision::server {
 namespace {
 
+// Downsample ratio threshold above which 4-corner box averaging is used instead
+// of pixel-center nearest-neighbor sampling.
+constexpr double kBoxDownsampleMinRatio = 1.5;
+constexpr double kPixelCenterOffset = 0.5;
+constexpr uint32_t kBoxAvgRoundBias = 2u;
+constexpr unsigned kBoxAvgShiftBits = 2u;
+
+// Bitrate estimation smoothing floors and unit conversion factors.
+constexpr double kMinBitrateSpanS = 0.25;
+constexpr double kMinBitrateDenomS = 0.5;
+constexpr double kBitsPerByte = 8.0;
+constexpr double kBitsPerKilobit = 1000.0;
+
 int HexVal(char c) noexcept {
   if (c >= '0' && c <= '9') return c - '0';
   if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
@@ -38,7 +51,8 @@ void DownsampleGray8(const uint8_t* src, uint32_t src_w, uint32_t src_h,
 
   const double sx_step = static_cast<double>(src_w) / static_cast<double>(dst_w);
   const double sy_step = static_cast<double>(src_h) / static_cast<double>(dst_h);
-  const bool use_box = (sx_step >= 1.5 && sy_step >= 1.5);
+  const bool use_box =
+      (sx_step >= kBoxDownsampleMinRatio && sy_step >= kBoxDownsampleMinRatio);
 
   for (uint32_t dy = 0; dy < dst_h; ++dy) {
     uint8_t* dst_row = out.data() + static_cast<size_t>(dy) * dst_w;
@@ -63,15 +77,18 @@ void DownsampleGray8(const uint8_t* src, uint32_t src_w, uint32_t src_h,
                 src[static_cast<size_t>(sy_b) * src_w + sx0]) +
             static_cast<uint32_t>(
                 src[static_cast<size_t>(sy_b) * src_w + sx_b]);
-        dst_row[dx] = static_cast<uint8_t>((sum + 2u) >> 2);
+        dst_row[dx] =
+            static_cast<uint8_t>((sum + kBoxAvgRoundBias) >> kBoxAvgShiftBits);
       }
     } else {
-      const uint32_t sy =
-          std::min(src_h - 1, static_cast<uint32_t>((dy + 0.5) * sy_step));
+      const uint32_t sy = std::min(
+          src_h - 1,
+          static_cast<uint32_t>((dy + kPixelCenterOffset) * sy_step));
       const uint8_t* src_row = src + static_cast<size_t>(sy) * src_w;
       for (uint32_t dx = 0; dx < dst_w; ++dx) {
-        const uint32_t sx =
-            std::min(src_w - 1, static_cast<uint32_t>((dx + 0.5) * sx_step));
+        const uint32_t sx = std::min(
+            src_w - 1,
+            static_cast<uint32_t>((dx + kPixelCenterOffset) * sx_step));
         dst_row[dx] = src_row[sx];
       }
     }
@@ -88,12 +105,12 @@ std::vector<uint8_t> EncodeVis2Packet(uint32_t flags, uint32_t width,
                             ? static_cast<uint32_t>(payload_len)
                             : 0u;
   std::vector<uint8_t> pkt(kVis2HeaderBytes + jlen + plen);
-  PutLe32(pkt.data() + 0, kVis2Magic);
-  PutLe32(pkt.data() + 4, flags);
-  PutLe32(pkt.data() + 8, width);
-  PutLe32(pkt.data() + 12, height);
-  PutLe32(pkt.data() + 16, jlen);
-  PutLe32(pkt.data() + 20, plen);
+  PutLe32(pkt.data() + kVis2OffsetMagic, kVis2Magic);
+  PutLe32(pkt.data() + kVis2OffsetFlags, flags);
+  PutLe32(pkt.data() + kVis2OffsetWidth, width);
+  PutLe32(pkt.data() + kVis2OffsetHeight, height);
+  PutLe32(pkt.data() + kVis2OffsetJsonLen, jlen);
+  PutLe32(pkt.data() + kVis2OffsetPixelLen, plen);
   if (jlen > 0) {
     std::memcpy(pkt.data() + kVis2HeaderBytes, json_meta.data(), jlen);
   }
@@ -141,11 +158,13 @@ double RollingBitrateTracker::EstimateKbps(int64_t now_ns) const {
     }
   }
   if (total_bytes == 0) return 0.0;
-  const double span_s =
-      std::max(0.25, static_cast<double>(now_ns - oldest_ns) * 1e-9);
-  const double window_s = static_cast<double>(window_ns_) * 1e-9;
-  const double denom_s = std::min(window_s, std::max(span_s, 0.5));
-  return (static_cast<double>(total_bytes) * 8.0) / (denom_s * 1000.0);
+  const double span_s = std::max(
+      kMinBitrateSpanS,
+      static_cast<double>(now_ns - oldest_ns) * vision::kSecondsPerNs);
+  const double window_s = static_cast<double>(window_ns_) * vision::kSecondsPerNs;
+  const double denom_s = std::min(window_s, std::max(span_s, kMinBitrateDenomS));
+  return (static_cast<double>(total_bytes) * kBitsPerByte) /
+         (denom_s * kBitsPerKilobit);
 }
 
 void RollingBitrateTracker::Clear() { samples_.clear(); }

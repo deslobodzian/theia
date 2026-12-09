@@ -2,7 +2,11 @@ import {useEffect, useId, useRef, useState, type FormEvent} from 'react';
 import {renderFieldCanvas} from '../render/fieldCanvas';
 import type {VisionStore} from '../store/visionStore';
 import {
+  DEFAULT_NT4_PORT,
   getCameraVisualIdentity,
+  LAYOUT_SHORT_HASH_CHARS,
+  RAD_TO_DEG,
+  STALE_FRAME_THRESHOLD_MS,
   type AppSnapshot,
   type FieldLayoutRequest,
   type FusionConfigPatch,
@@ -36,7 +40,24 @@ interface FieldFusionViewProps {
   onSetFieldLayout: (req: FieldLayoutRequest) => Promise<void>;
 }
 
-const RAD2DEG = 180 / Math.PI;
+// Field map canvas minimum & fallback dimensions.
+const MIN_FIELD_CANVAS_WIDTH_PX = 540;
+const MIN_FIELD_CANVAS_HEIGHT_PX = 280;
+const FALLBACK_FIELD_CANVAS_WIDTH_PX = 900;
+const FALLBACK_FIELD_CANVAS_HEIGHT_PX = 480;
+
+// FRC team IPv4 octet split (10.TE.AM.2) and config team number upper bound.
+const FRC_TEAM_IP_OCTET_DIVISOR = 100;
+const MAX_CONFIG_FRC_TEAM_NUMBER = 99999;
+const CM_PER_M = 100;
+
+// Multi-camera pose disagreement input limits (matches server/vision_server.cc bounds).
+const MIN_DISAGREEMENT_M = 0.02;
+const MAX_DISAGREEMENT_M = 5.0;
+const DISAGREEMENT_STEP_M = 0.02;
+const MIN_DISAGREEMENT_DEG = 0.5;
+const MAX_DISAGREEMENT_DEG = 90;
+const DISAGREEMENT_STEP_DEG = 0.5;
 
 function detectDocumentDarkTheme(): boolean {
   if (typeof document === 'undefined') return false;
@@ -47,12 +68,12 @@ function detectDocumentDarkTheme(): boolean {
 }
 
 function previewTeamIp(teamStr: string, hostStr: string, portStr: string): string {
-  const port = Number(portStr) || 5810;
+  const port = Number(portStr) || DEFAULT_NT4_PORT;
   if (hostStr.trim()) return `${hostStr.trim()}:${port}`;
   const team = Number(teamStr);
   if (Number.isFinite(team) && team > 0) {
-    const hi = Math.floor(team / 100);
-    const lo = team % 100;
+    const hi = Math.floor(team / FRC_TEAM_IP_OCTET_DIVISOR);
+    const lo = team % FRC_TEAM_IP_OCTET_DIVISOR;
     return `10.${hi}.${lo}.2:${port}`;
   }
   return `127.0.0.1:${port}`;
@@ -157,8 +178,14 @@ export function FieldFusionView({
       const canvas = canvasRef.current;
       if (!canvas) return;
       const rect = canvas.getBoundingClientRect();
-      const targetW = Math.max(540, Math.round(rect.width || 900));
-      const targetH = Math.max(280, Math.round(rect.height || 480));
+      const targetW = Math.max(
+        MIN_FIELD_CANVAS_WIDTH_PX,
+        Math.round(rect.width || FALLBACK_FIELD_CANVAS_WIDTH_PX),
+      );
+      const targetH = Math.max(
+        MIN_FIELD_CANVAS_HEIGHT_PX,
+        Math.round(rect.height || FALLBACK_FIELD_CANVAS_HEIGHT_PX),
+      );
       if (canvas.width !== targetW || canvas.height !== targetH) {
         canvas.width = targetW;
         canvas.height = targetH;
@@ -193,7 +220,7 @@ export function FieldFusionView({
         publish_detections_json: ntPublishDetJson,
         team_number: Number(ntTeam) || 0,
         server_host: ntHost.trim(),
-        server_port: Number(ntPort) || 5810,
+        server_port: Number(ntPort) || DEFAULT_NT4_PORT,
         table_prefix: ntPrefix.trim() || '/vision',
       });
     } finally {
@@ -238,7 +265,9 @@ export function FieldFusionView({
   const fieldVersion = snapshot.field.layout_version;
   const fieldShortHash =
     snapshot.field.layout_hash ||
-    (snapshot.field.layout_sha256 ? snapshot.field.layout_sha256.slice(0, 16) : '');
+    (snapshot.field.layout_sha256
+      ? snapshot.field.layout_sha256.slice(0, LAYOUT_SHORT_HASH_CHARS)
+      : '');
   const fieldFullSha =
     snapshot.field.layout_sha256 || snapshot.field.layout_hash || '';
   const isDark = detectDocumentDarkTheme();
@@ -257,7 +286,7 @@ export function FieldFusionView({
         ? '2026-rebuilt-welded'
         : 'custom';
   const fusedAgeMs = store.computedFusionAgeMs();
-  const fusedStale = fusion.valid && fusedAgeMs > 500;
+  const fusedStale = fusion.valid && fusedAgeMs > STALE_FRAME_THRESHOLD_MS;
 
   const camIndexByKey = new Map<string, number>();
   snapshot.cameras.forEach((c, i) => camIndexByKey.set(c.stable_key, i));
@@ -379,7 +408,7 @@ export function FieldFusionView({
                   <span className="kpi-focal-unit">m</span>
                 </span>
                 <span className="metric-sub">
-                  ±{(fusion.x_std_m * 100).toFixed(1)} cm
+                  ±{(fusion.x_std_m * CM_PER_M).toFixed(1)} cm
                 </span>
               </div>
 
@@ -390,18 +419,18 @@ export function FieldFusionView({
                   <span className="kpi-focal-unit">m</span>
                 </span>
                 <span className="metric-sub">
-                  ±{(fusion.y_std_m * 100).toFixed(1)} cm
+                  ±{(fusion.y_std_m * CM_PER_M).toFixed(1)} cm
                 </span>
               </div>
 
               <div className="telemetry-kpi">
                 <span className="kpi-focal-label">Fused Yaw</span>
                 <span className="telemetry-kpi-val">
-                  {fusion.valid ? (fusion.pose_2d.yaw_rad * RAD2DEG).toFixed(1) : '—'}
+                  {fusion.valid ? (fusion.pose_2d.yaw_rad * RAD_TO_DEG).toFixed(1) : '—'}
                   <span className="kpi-focal-unit">deg</span>
                 </span>
                 <span className="metric-sub">
-                  ±{(fusion.yaw_std_rad * RAD2DEG).toFixed(1)} deg
+                  ±{(fusion.yaw_std_rad * RAD_TO_DEG).toFixed(1)} deg
                 </span>
               </div>
 
@@ -527,7 +556,7 @@ export function FieldFusionView({
                           </td>
                           <td data-label="Yaw (deg)" className="mono">
                             {pcp.valid
-                              ? `${(pcp.pose_2d.yaw_rad * RAD2DEG).toFixed(1)}°`
+                              ? `${(pcp.pose_2d.yaw_rad * RAD_TO_DEG).toFixed(1)}°`
                               : '—'}
                           </td>
                           <td data-label="Tags / Trust">
@@ -668,9 +697,9 @@ export function FieldFusionView({
                   <input
                     id={threshMId}
                     type="number"
-                    step="0.02"
-                    min="0.02"
-                    max="5.0"
+                    step={DISAGREEMENT_STEP_M}
+                    min={MIN_DISAGREEMENT_M}
+                    max={MAX_DISAGREEMENT_M}
                     className="field-input field-input-mono"
                     value={threshM}
                     disabled={disabled || fusionBusy}
@@ -684,9 +713,9 @@ export function FieldFusionView({
                   <input
                     id={threshDegId}
                     type="number"
-                    step="0.5"
-                    min="0.5"
-                    max="90"
+                    step={DISAGREEMENT_STEP_DEG}
+                    min={MIN_DISAGREEMENT_DEG}
+                    max={MAX_DISAGREEMENT_DEG}
                     className="field-input field-input-mono"
                     value={threshDeg}
                     disabled={disabled || fusionBusy}
@@ -796,8 +825,8 @@ export function FieldFusionView({
                   <input
                     id={ntTeamId}
                     type="number"
-                    min="0"
-                    max="99999"
+                    min={0}
+                    max={MAX_CONFIG_FRC_TEAM_NUMBER}
                     className="field-input field-input-mono"
                     value={ntTeam}
                     disabled={disabled || ntBusy}

@@ -1,8 +1,9 @@
-import type {
-  CameraState,
-  FaultScenarioId,
-  PoseTrust,
-  ThermalState,
+import {
+  STALE_FRAME_THRESHOLD_MS,
+  type CameraState,
+  type FaultScenarioId,
+  type PoseTrust,
+  type ThermalState,
 } from '../types';
 import {
   IconAlertTriangle,
@@ -18,12 +19,15 @@ export interface FaultAlertItem {
   detail: string;
 }
 
+const SECONDS_PER_MINUTE = 60;
+const SECONDS_PER_HOUR = 3600;
+
 export function formatDuration(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return '—';
   const total = Math.floor(seconds);
-  const h = Math.floor(total / 3600);
-  const m = Math.floor((total % 3600) / 60);
-  const s = total % 60;
+  const h = Math.floor(total / SECONDS_PER_HOUR);
+  const m = Math.floor((total % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE);
+  const s = total % SECONDS_PER_MINUTE;
   if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m`;
   if (m > 0) return `${m}m ${String(s).padStart(2, '0')}s`;
   return `${s}s`;
@@ -80,7 +84,7 @@ export function getCameraStatusDisplay(
   if (cam.os_fault === 'open_failed' || cam.status === 'fault') {
     return {label: 'FAULT', severity: 'fault'};
   }
-  if (liveAgeMs > 500 || cam.status === 'stale') {
+  if (liveAgeMs > STALE_FRAME_THRESHOLD_MS || cam.status === 'stale') {
     return {label: 'STALE / FROZEN', severity: 'fault'};
   }
   if (cam.os_fault === 'unknown' || cam.status === 'unknown') {
@@ -169,7 +173,7 @@ export function collectCameraAlerts(
       title: 'Camera Failed to Open',
       detail: cam.fault_message || 'Driver failed to open capture stream for this device.',
     });
-  } else if (liveAgeMs > 500 || cam.status === 'stale') {
+  } else if (liveAgeMs > STALE_FRAME_THRESHOLD_MS || cam.status === 'stale') {
     alerts.push({
       id: 'stale',
       severity: 'fault',

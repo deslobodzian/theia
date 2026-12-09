@@ -117,21 +117,61 @@ struct BackendDetectionOutput {
   bool tracked_with_esm{false};
 };
 
+// Runtime-tunable detector defaults and validation clamp bounds.
+inline constexpr float kMinQuadDecimate = 1.0f;
+inline constexpr float kMaxQuadDecimate = 8.0f;
+inline constexpr float kDefaultQuadDecimate = 1.0f;
+inline constexpr float kMinQuadSigma = 0.0f;
+inline constexpr float kMaxQuadSigma = 5.0f;
+inline constexpr float kDefaultQuadSigma = 0.0f;
+inline constexpr int kMinCpuThreads = 1;
+inline constexpr int kMaxCpuThreads = 16;
+inline constexpr int kDefaultCpuThreads = 2;
+inline constexpr int kMinHamming = 0;
+inline constexpr int kMaxHamming = 3;
+inline constexpr int kDefaultMaxHamming = 1;
+inline constexpr double kMinDecisionMargin = 0.0;
+inline constexpr double kMaxDecisionMargin = 200.0;
+inline constexpr double kDefaultMinDecisionMargin = 25.0;
+inline constexpr uint32_t kMinTagPx = 6u;
+inline constexpr uint32_t kMaxTagPx = 200u;
+inline constexpr uint32_t kDefaultMinTagPx = 14u;
+
+// Default pose-validation gates, covariance floors, and planar floor priors.
+inline constexpr double kDefaultMaxTagRangeM = 8.0;
+inline constexpr double kDefaultMaxSingleTagAmbiguity = 0.25;
+inline constexpr double kDefaultHighAmbiguityWarningThreshold = 0.15;
+inline constexpr double kDefaultMaxReprojErrorPx = 3.5;
+inline constexpr double kDefaultCornerSigmaPx = 0.5;
+// ~1.0 deg camera mount angular uncertainty and 1 cm translational uncertainty.
+inline constexpr double kDefaultMountAngleStdRad = 0.0175;
+inline constexpr double kDefaultMountTranslationStdM = 0.01;
+// Minimum per-axis pose uncertainty floors for downstream robot fusion.
+inline constexpr double kDefaultMinXyStdM = 0.02;
+inline constexpr double kDefaultMinYawStdRad = 0.02;
+inline constexpr double kDefaultFloorZM = 0.0;
+inline constexpr double kDefaultFloorZStdM = 0.05;
+inline constexpr double kDefaultFloorTiltStdRad = 0.05;
+// Field-bounds margin, airborne Z limit, and max robot tilt sanity gates.
+inline constexpr double kDefaultFieldMarginM = 0.5;
+inline constexpr double kDefaultMaxRobotZM = 0.35;
+inline constexpr double kDefaultMaxRobotTiltRad = 0.35;
+
 // Runtime-tunable detector parameters shared across GPU and CPU backends.
 struct DetectorSettings {
   // "auto" (Metal Dense on macOS, CPU on Linux), "metal", "dense", "sparse",
   // "esm", "cpu"
   std::string backend{"auto"};
   std::string family{"tag36h11"};
-  float quad_decimate{1.0f};
-  float quad_sigma{0.0f};
-  int cpu_threads{2};
+  float quad_decimate{kDefaultQuadDecimate};
+  float quad_sigma{kDefaultQuadSigma};
+  int cpu_threads{kDefaultCpuThreads};
   bool refine_edges{true};
   bool refine_photometric_interior{false};
   bool allow_contiguous_3bit{true};
-  int max_hamming{1};
-  double min_decision_margin{25.0};
-  uint32_t min_tag_px{14};
+  int max_hamming{kDefaultMaxHamming};
+  double min_decision_margin{kDefaultMinDecisionMargin};
+  uint32_t min_tag_px{kDefaultMinTagPx};
   // GPU pipeline execution modes (ignored on CPU backend).
   gpu_apriltags::PipelineMode gpu_pipeline_mode{
       gpu_apriltags::PipelineMode::DenseAprilTag3};
@@ -199,15 +239,15 @@ struct PipelineConfig {
   }
 
   // Validation & covariance floors
-  double max_tag_range_m{8.0};
-  double max_single_tag_ambiguity{0.25};
-  double high_ambiguity_warning_threshold{0.15};
-  double max_reproj_error_px{3.5};
-  double default_corner_sigma_px{0.5};
-  double mount_angle_std_rad{0.0175};
-  double mount_translation_std_m{0.01};
-  double min_xy_std_m{0.02};
-  double min_yaw_std_rad{0.02};
+  double max_tag_range_m{kDefaultMaxTagRangeM};
+  double max_single_tag_ambiguity{kDefaultMaxSingleTagAmbiguity};
+  double high_ambiguity_warning_threshold{kDefaultHighAmbiguityWarningThreshold};
+  double max_reproj_error_px{kDefaultMaxReprojErrorPx};
+  double default_corner_sigma_px{kDefaultCornerSigmaPx};
+  double mount_angle_std_rad{kDefaultMountAngleStdRad};
+  double mount_translation_std_m{kDefaultMountTranslationStdM};
+  double min_xy_std_m{kDefaultMinXyStdM};
+  double min_yaw_std_rad{kDefaultMinYawStdRad};
   bool enforce_calibrated_size{true};
   // Set false when no calibration exists for the active camera resolution.
   // 2D tag detection still runs (enabling guided calibration capture), while
@@ -216,15 +256,15 @@ struct PipelineConfig {
 
   // Optional planar floor prior when no external IMU prior is provided.
   bool use_floor_constraint_without_imu{true};
-  double floor_z_m{0.0};
-  double floor_z_std_m{0.05};
-  double floor_tilt_std_rad{0.05};
+  double floor_z_m{kDefaultFloorZM};
+  double floor_z_std_m{kDefaultFloorZStdM};
+  double floor_tilt_std_rad{kDefaultFloorTiltStdRad};
 
   // Field-bounds, airborne Z, and robot tilt sanity rejection gates.
   bool enable_pose_sanity_gates{true};
-  double field_margin_m{0.5};
-  double max_robot_z_m{0.35};
-  double max_robot_tilt_rad{0.35};
+  double field_margin_m{kDefaultFieldMarginM};
+  double max_robot_z_m{kDefaultMaxRobotZM};
+  double max_robot_tilt_rad{kDefaultMaxRobotTiltRad};
 
   // Exposure-midpoint & latency bias correction applied in ProcessFrame().
   // Consumers that perform their own CaptureMidpoint() (e.g. talOS CameraNode)

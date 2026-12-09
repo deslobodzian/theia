@@ -1,4 +1,5 @@
 #include "core/persistence.hpp"
+#include "core/frame.hpp"
 #include "core/pipeline_stage.hpp"
 
 #include <algorithm>
@@ -11,19 +12,47 @@
 #include <fcntl.h>
 #include <fstream>
 #include <iomanip>
+#include <numbers>
 #include <sstream>
 #include <unistd.h>
 
 namespace vision {
 namespace {
 
-constexpr double kPi = 3.14159265358979323846;
-constexpr double kTwoPi = 2.0 * kPi;
-constexpr double kDegToRad = kPi / 180.0;
+constexpr double kTwoPi = 2.0 * std::numbers::pi;
+
+// Intrinsic matrix K tolerance checks (zero skew/bottom row, K[2,2] == 1).
+constexpr double kCameraMatrixSkewTol = 1e-3;
+constexpr double kCameraMatrixZeroTol = 1e-6;
+constexpr double kZeroDistCoeffTol = 1e-12;
+
+// Non-folding camera model physical plausibility and monotonicity checks.
+constexpr double kMinFocalLengthRatio = 0.15;
+constexpr double kMaxFocalLengthRatio = 10.0;
+constexpr double kPrincipalPointMarginRatio = 0.25;
+constexpr double kFisheyeObsRadiusMargin = 1.05;
+constexpr double kFisheyeMinProbeRadius = 1e-4;
+constexpr double kFisheyeDefaultProbeRadiusRatio = 0.35;
+constexpr int kFisheyeProbeAngleCount = 8;
+constexpr double kMaxUnprojectRoundTripErrorPx = 2.0;
+constexpr double kMaxCornerRayRadius = 25.0;
+constexpr int kBrownConradyMonotoneSteps = 4;
+constexpr int kFisheyeMonotoneSteps = 8;
+constexpr double kMinDistortionJacobianDet = 0.05;
+
+// FNV-1a 64-bit hash parameters (canonical config dirty detection).
+constexpr uint64_t kFnv1a64OffsetBasis = 14695981039346656037ULL;
+constexpr uint64_t kFnv1a64Prime = 1099511628211ULL;
+
+// OpenCV matrix element type code for 64-bit IEEE float (CV_64F == 6).
+constexpr int kOpenCvCv64FType = 6;
+constexpr mode_t kConfigFilePermissions = 0644;
+constexpr int kConfigJsonIndentSpaces = 2;
 
 double NormalizeAngleRad(double rad) noexcept {
-  if (rad >= -kPi && rad <= kPi) return rad;
-  return std::clamp(std::remainder(rad, kTwoPi), -kPi, kPi);
+  if (rad >= -std::numbers::pi && rad <= std::numbers::pi) return rad;
+  return std::clamp(std::remainder(rad, kTwoPi), -std::numbers::pi,
+                    std::numbers::pi);
 }
 
 bool IsFiniteNumber(const nlohmann::json& j, double* out) {
@@ -105,9 +134,11 @@ bool ParseCameraMatrix3x3(const nlohmann::json& mat, double& fx, double& fy,
     if (error) *error = std::string(field_name) + " fx and fy must be positive";
     return false;
   }
-  if (std::abs(d[1]) > 1e-3 || std::abs(d[3]) > 1e-6 ||
-      std::abs(d[6]) > 1e-6 || std::abs(d[7]) > 1e-6 ||
-      std::abs(d[8] - 1.0) > 1e-3) {
+  if (std::abs(d[1]) > kCameraMatrixSkewTol ||
+      std::abs(d[3]) > kCameraMatrixZeroTol ||
+      std::abs(d[6]) > kCameraMatrixZeroTol ||
+      std::abs(d[7]) > kCameraMatrixZeroTol ||
+      std::abs(d[8] - 1.0) > kCameraMatrixSkewTol) {
     if (error) {
       *error = std::string(field_name) +
                " must be a standard pinhole intrinsic matrix [fx,0,cx; 0,fy,cy; 0,0,1]";
@@ -201,7 +232,7 @@ bool ApplyDistCoeffsToModel(gpu_apriltags::DistortionModel model,
       return false;
     }
     for (double v : coeffs) {
-      if (std::abs(v) > 1e-12) {
+      if (std::abs(v) > kZeroDistCoeffTol) {
         if (error) {
           *error = "pinhole distortion_model cannot have non-zero distortion coefficients";
         }
@@ -235,10 +266,10 @@ bool ApplyDistCoeffsToModel(gpu_apriltags::DistortionModel model,
 }
 
 uint64_t Fnv1a64(std::string_view data) noexcept {
-  uint64_t hash = 14695981039346656037ULL;
+  uint64_t hash = kFnv1a64OffsetBasis;
   for (unsigned char c : data) {
     hash ^= static_cast<uint64_t>(c);
-    hash *= 1099511628211ULL;
+    hash *= kFnv1a64Prime;
   }
   return hash;
 }
@@ -262,7 +293,7 @@ std::string QualityLabelFromReprojError(double reproj_error_px) {
   if (!std::isfinite(reproj_error_px) || reproj_error_px < 0.0) {
     return "Unknown";
   }
-  if (reproj_error_px < 0.35) return "Good";
+  if (reproj_error_px < kGoodCalibrationRmsThresholdPx) return "Good";
   if (reproj_error_px < kPoorCalibrationRmsThresholdPx) return "Fair";
   return "Poor";
 }
@@ -294,13 +325,15 @@ bool ValidateNonFoldingCameraModel(
     if (err) *err = "non-finite camera intrinsics";
     return false;
   }
-  if (cam.fx < 0.15 * W || cam.fx > 10.0 * W || cam.fy < 0.15 * H ||
-      cam.fy > 10.0 * H) {
+  if (cam.fx < kMinFocalLengthRatio * W || cam.fx > kMaxFocalLengthRatio * W ||
+      cam.fy < kMinFocalLengthRatio * H || cam.fy > kMaxFocalLengthRatio * H) {
     if (err) *err = "focal length out of physically plausible bounds";
     return false;
   }
-  if (cam.cx < -0.25 * W || cam.cx > 1.25 * W || cam.cy < -0.25 * H ||
-      cam.cy > 1.25 * H) {
+  if (cam.cx < -kPrincipalPointMarginRatio * W ||
+      cam.cx > (1.0 + kPrincipalPointMarginRatio) * W ||
+      cam.cy < -kPrincipalPointMarginRatio * H ||
+      cam.cy > (1.0 + kPrincipalPointMarginRatio) * H) {
     if (err) *err = "principal point outside plausible bounds";
     return false;
   }
@@ -319,18 +352,19 @@ bool ValidateNonFoldingCameraModel(
     };
   } else if (!extra_check_points.empty()) {
     double max_obs_rd = 0.0;
-    check_pts.reserve(extra_check_points.size() + 8);
+    check_pts.reserve(extra_check_points.size() + kFisheyeProbeAngleCount);
     for (const auto& pt : extra_check_points) {
       check_pts.push_back(pt);
       const double rd =
           std::hypot((pt[0] - cam.cx) / cam.fx, (pt[1] - cam.cy) / cam.fy);
       max_obs_rd = std::max(max_obs_rd, rd);
     }
-    const double margin_rd = max_obs_rd * 1.05;
-    if (margin_rd > 1e-4) {
-      for (int k = 0; k < 8; ++k) {
-        const double ang =
-            static_cast<double>(k) * (3.14159265358979323846 / 4.0);
+    const double margin_rd = max_obs_rd * kFisheyeObsRadiusMargin;
+    if (margin_rd > kFisheyeMinProbeRadius) {
+      const double angle_step =
+          kTwoPi / static_cast<double>(kFisheyeProbeAngleCount);
+      for (int k = 0; k < kFisheyeProbeAngleCount; ++k) {
+        const double ang = static_cast<double>(k) * angle_step;
         const double u = std::clamp(cam.cx + cam.fx * margin_rd * std::cos(ang),
                                     0.0, W - 1.0);
         const double v = std::clamp(cam.cy + cam.fy * margin_rd * std::sin(ang),
@@ -341,12 +375,13 @@ bool ValidateNonFoldingCameraModel(
   } else {
     // Imported fisheye model with no sample points: probe center + 8-point
     // interior circle covering 70% of the inscribed image radius.
-    const double radius = 0.35 * std::min(W, H);
+    const double radius = kFisheyeDefaultProbeRadiusRatio * std::min(W, H);
     check_pts.push_back({std::clamp(cam.cx, 0.0, W - 1.0),
                          std::clamp(cam.cy, 0.0, H - 1.0)});
-    for (int k = 0; k < 8; ++k) {
-      const double ang =
-          static_cast<double>(k) * (3.14159265358979323846 / 4.0);
+    const double angle_step =
+        kTwoPi / static_cast<double>(kFisheyeProbeAngleCount);
+    for (int k = 0; k < kFisheyeProbeAngleCount; ++k) {
+      const double ang = static_cast<double>(k) * angle_step;
       const double u = std::clamp(cam.cx + radius * std::cos(ang), 0.0, W - 1.0);
       const double v = std::clamp(cam.cy + radius * std::sin(ang), 0.0, H - 1.0);
       check_pts.push_back({u, v});
@@ -362,13 +397,14 @@ bool ValidateNonFoldingCameraModel(
       return false;
     }
     const auto pr = cam.project(ray);
-    if (!pr.valid || std::hypot(pr.u - uv[0], pr.v - uv[1]) > 2.0) {
+    if (!pr.valid ||
+        std::hypot(pr.u - uv[0], pr.v - uv[1]) > kMaxUnprojectRoundTripErrorPx) {
       if (err) *err = "camera model folds or fails corner unproject round-trip";
       return false;
     }
     max_ray_r = std::max(max_ray_r, std::hypot(ray[0], ray[1]));
   }
-  if (!std::isfinite(max_ray_r) || max_ray_r > 25.0) {
+  if (!std::isfinite(max_ray_r) || max_ray_r > kMaxCornerRayRadius) {
     if (err) *err = "camera model corner unprojection diverges";
     return false;
   }
@@ -384,15 +420,17 @@ bool ValidateNonFoldingCameraModel(
       const auto ray = cam.unproject(corners[static_cast<size_t>(c)][0],
                                      corners[static_cast<size_t>(c)][1]);
       double prev_r_px = -1.0;
-      for (int s = 1; s <= 4; ++s) {
-        const double frac = 0.25 * static_cast<double>(s);
+      for (int s = 1; s <= kBrownConradyMonotoneSteps; ++s) {
+        const double frac =
+            static_cast<double>(s) /
+            static_cast<double>(kBrownConradyMonotoneSteps);
         const double nx = frac * ray[0];
         const double ny = frac * ray[1];
         double xd = 0.0, yd = 0.0;
         std::array<double, 4> Jd{};
         cam.distort_normalized(nx, ny, xd, yd, &Jd);
         const double det_j = Jd[0] * Jd[3] - Jd[1] * Jd[2];
-        if (!std::isfinite(det_j) || det_j <= 0.05) {
+        if (!std::isfinite(det_j) || det_j <= kMinDistortionJacobianDet) {
           if (err) *err = "Brown-Conrady model folds inside image frame";
           return false;
         }
@@ -407,8 +445,10 @@ bool ValidateNonFoldingCameraModel(
   } else if (cam.distortion_model ==
              gpu_apriltags::DistortionModel::KannalaBrandt) {
     const double max_theta = std::atan(max_ray_r);
-    for (int s = 1; s <= 8; ++s) {
-      const double theta = max_theta * (static_cast<double>(s) / 8.0);
+    for (int s = 1; s <= kFisheyeMonotoneSteps; ++s) {
+      const double theta =
+          max_theta *
+          (static_cast<double>(s) / static_cast<double>(kFisheyeMonotoneSteps));
       const double t2 = theta * theta;
       const double t4 = t2 * t2;
       const double t6 = t4 * t2;
@@ -417,7 +457,7 @@ bool ValidateNonFoldingCameraModel(
                               5.0 * cam.fisheye_k[1] * t4 +
                               7.0 * cam.fisheye_k[2] * t6 +
                               9.0 * cam.fisheye_k[3] * t8;
-      if (!std::isfinite(dtheta_d) || dtheta_d <= 0.05) {
+      if (!std::isfinite(dtheta_d) || dtheta_d <= kMinDistortionJacobianDet) {
         if (err) *err = "Kannala-Brandt fisheye model folds inside FOV";
         return false;
       }
@@ -518,8 +558,8 @@ bool CameraModelFromJson(const nlohmann::json& j,
   }
   cam.width = j["width"].get<int>();
   cam.height = j["height"].get<int>();
-  if (cam.width <= 0 || cam.height <= 0 || cam.width > 16384 ||
-      cam.height > 16384) {
+  if (cam.width <= 0 || cam.height <= 0 || cam.width > kMaxImageDimensionPx ||
+      cam.height > kMaxImageDimensionPx) {
     if (error) *error = "camera_model width/height out of valid range";
     return false;
   }
@@ -622,7 +662,7 @@ bool CameraModeFromJson(const nlohmann::json& j, CameraMode* out,
   CameraMode m = *out;
   if (j.contains("width")) {
     if (!j["width"].is_number_integer() || j["width"].get<int64_t>() <= 0 ||
-        j["width"].get<int64_t>() > 16384) {
+        j["width"].get<int64_t>() > kMaxImageDimensionPx) {
       if (error) *error = "camera mode width out of range";
       return false;
     }
@@ -630,14 +670,15 @@ bool CameraModeFromJson(const nlohmann::json& j, CameraMode* out,
   }
   if (j.contains("height")) {
     if (!j["height"].is_number_integer() || j["height"].get<int64_t>() <= 0 ||
-        j["height"].get<int64_t>() > 16384) {
+        j["height"].get<int64_t>() > kMaxImageDimensionPx) {
       if (error) *error = "camera mode height out of range";
       return false;
     }
     m.height = j["height"].get<uint32_t>();
   }
   if (j.contains("fps")) {
-    if (!IsFiniteNumber(j["fps"], &m.fps) || m.fps <= 0.0 || m.fps > 1000.0) {
+    if (!IsFiniteNumber(j["fps"], &m.fps) || m.fps <= 0.0 ||
+        m.fps > kMaxCameraModeFps) {
       if (error) *error = "camera mode fps must be in (0, 1000]";
       return false;
     }
@@ -672,14 +713,14 @@ bool CameraControlsFromJson(const nlohmann::json& j, CameraControls* out,
   CameraControls c = *out;
   if (j.contains("exposure_ms")) {
     if (!IsFiniteNumber(j["exposure_ms"], &c.exposure_ms) ||
-        c.exposure_ms < 0.0 || c.exposure_ms > 2000.0) {
+        c.exposure_ms < 0.0 || c.exposure_ms > kMaxControlExposureMs) {
       if (error) *error = "controls.exposure_ms must be in [0, 2000]";
       return false;
     }
   }
   if (j.contains("gain")) {
     if (!IsFiniteNumber(j["gain"], &c.gain) || c.gain < 0.0 ||
-        c.gain > 1000.0) {
+        c.gain > kMaxControlGain) {
       if (error) *error = "controls.gain must be in [0, 1000]";
       return false;
     }
@@ -849,14 +890,14 @@ bool StreamSettingsFromJson(const nlohmann::json& j, StreamSettings* out,
   }
   if (j.contains("max_fps")) {
     if (!IsFiniteNumber(j["max_fps"], &s.max_fps) || s.max_fps <= 0.0 ||
-        s.max_fps > 240.0) {
+        s.max_fps > kMaxStreamFps) {
       if (error) *error = "stream.max_fps must be in (0, 240]";
       return false;
     }
   }
   if (j.contains("scale")) {
-    if (!IsFiniteNumber(j["scale"], &s.scale) || s.scale <= 0.05 ||
-        s.scale > 1.0) {
+    if (!IsFiniteNumber(j["scale"], &s.scale) ||
+        s.scale <= kMinStreamScaleExclusive || s.scale > kMaxStreamScale) {
       if (error) *error = "stream.scale must be in (0.05, 1.0]";
       return false;
     }
@@ -867,7 +908,7 @@ bool StreamSettingsFromJson(const nlohmann::json& j, StreamSettings* out,
       return false;
     }
     const int q = j["quality"].get<int>();
-    if (q < 1 || q > 100) {
+    if (q < kMinStreamQuality || q > kMaxStreamQuality) {
       if (error) *error = "stream.quality must be in [1, 100]";
       return false;
     }
@@ -980,7 +1021,8 @@ bool CalibrationRecordFromJson(const nlohmann::json& j, CalibrationRecord* out,
     const bool label_missing_or_unknown =
         !j.contains("quality_label") || explicit_unknown_label;
     const bool allow_unknown_sentinel =
-        (rec.reproj_error_px == -1.0) && label_missing_or_unknown;
+        (rec.reproj_error_px == kUnknownReprojErrorPx) &&
+        label_missing_or_unknown;
     if (rec.reproj_error_px < 0.0 && !allow_unknown_sentinel) {
       if (error) *error = "calibration.reproj_error_px must be non-negative";
       return false;
@@ -1092,7 +1134,8 @@ bool ImportOpenCvCalibrationJson(const nlohmann::json& j,
   }
   const int64_t w = j["image_width"].get<int64_t>();
   const int64_t h = j["image_height"].get<int64_t>();
-  if (w <= 0 || h <= 0 || w > 16384 || h > 16384) {
+  if (w <= 0 || h <= 0 || w > kMaxImageDimensionPx ||
+      h > kMaxImageDimensionPx) {
     if (error) *error = "OpenCV calibration dimensions out of valid range";
     return false;
   }
@@ -1153,7 +1196,7 @@ bool ImportOpenCvCalibrationJson(const nlohmann::json& j,
       return false;
     }
   } else {
-    rec.reproj_error_px = -1.0;
+    rec.reproj_error_px = kUnknownReprojErrorPx;
     rec.quality_label = "Unknown";
   }
   rec.timestamp_iso = CurrentUtcIso8601();
@@ -1173,13 +1216,13 @@ nlohmann::json ExportPhotonVisionCalibrationJson(const CalibrationRecord& rec) {
       {"cameraIntrinsics",
        {{"rows", 3},
         {"cols", 3},
-        {"type", 6},
+        {"type", kOpenCvCv64FType},
         {"data",
          {cam.fx, 0.0, cam.cx, 0.0, cam.fy, cam.cy, 0.0, 0.0, 1.0}}}},
       {"distCoeffs",
        {{"rows", 1},
         {"cols", static_cast<int>(dist.size())},
-        {"type", 6},
+        {"type", kOpenCvCv64FType},
         {"data", dist}}},
       {"calRMSE", rec.reproj_error_px},
       {"lensModel", lens_model},
@@ -1208,7 +1251,8 @@ bool ImportPhotonVisionCalibrationJson(const nlohmann::json& j,
   }
   const int64_t w = res["width"].get<int64_t>();
   const int64_t h = res["height"].get<int64_t>();
-  if (w <= 0 || h <= 0 || w > 16384 || h > 16384) {
+  if (w <= 0 || h <= 0 || w > kMaxImageDimensionPx ||
+      h > kMaxImageDimensionPx) {
     if (error) *error = "PhotonVision resolution dimensions out of valid range";
     return false;
   }
@@ -1283,7 +1327,7 @@ bool ImportPhotonVisionCalibrationJson(const nlohmann::json& j,
       return false;
     }
   } else {
-    rec.reproj_error_px = -1.0;
+    rec.reproj_error_px = kUnknownReprojErrorPx;
     rec.quality_label = "Unknown";
   }
   rec.timestamp_iso = CurrentUtcIso8601();
@@ -1497,7 +1541,8 @@ bool CameraConfigEntryFromJson(const nlohmann::json& j, CameraConfigEntry* out,
       if (error) *error = "camera.latency_offset_ms must be a finite number";
       return false;
     }
-    e.latency_offset_ms = std::clamp(lat, -500.0, 500.0);
+    e.latency_offset_ms =
+        std::clamp(lat, -kMaxLatencyOffsetMs, kMaxLatencyOffsetMs);
   }
   if (j.contains("calibrations")) {
     if (!j["calibrations"].is_object()) {
@@ -1574,7 +1619,7 @@ bool Nt4SettingsFromJson(const nlohmann::json& j, Nt4Settings* out,
       return false;
     }
     const int64_t p = j["server_port"].get<int64_t>();
-    if (p < 1 || p > 65535) {
+    if (p < kMinTcpPort || p > kMaxTcpPort) {
       if (error) *error = "nt4.server_port must be in [1, 65535]";
       return false;
     }
@@ -1586,7 +1631,7 @@ bool Nt4SettingsFromJson(const nlohmann::json& j, Nt4Settings* out,
       return false;
     }
     const int64_t t = j["team_number"].get<int64_t>();
-    if (t < 0 || t > 99999) {
+    if (t < 0 || t > kMaxConfigFrcTeamNumber) {
       if (error) *error = "nt4.team_number must be in [0, 99999]";
       return false;
     }
@@ -1608,7 +1653,7 @@ bool Nt4SettingsFromJson(const nlohmann::json& j, Nt4Settings* out,
   }
   if (j.contains("reconnect_interval_ms")) {
     if (!j["reconnect_interval_ms"].is_number_integer() ||
-        j["reconnect_interval_ms"].get<int>() < 50) {
+        j["reconnect_interval_ms"].get<int>() < kMinNt4ReconnectIntervalMs) {
       if (error) *error = "nt4.reconnect_interval_ms must be >= 50";
       return false;
     }
@@ -1616,7 +1661,7 @@ bool Nt4SettingsFromJson(const nlohmann::json& j, Nt4Settings* out,
   }
   if (j.contains("rtt_sync_interval_ms")) {
     if (!j["rtt_sync_interval_ms"].is_number_integer() ||
-        j["rtt_sync_interval_ms"].get<int>() < 100) {
+        j["rtt_sync_interval_ms"].get<int>() < kMinNt4RttSyncIntervalMs) {
       if (error) *error = "nt4.rtt_sync_interval_ms must be >= 100";
       return false;
     }
@@ -1687,7 +1732,7 @@ bool ImportJson(const nlohmann::json& j, VisionConfig* out,
     if (!IsFiniteNumber(j["disagreement_threshold_m"],
                         &cfg.disagreement_threshold_m) ||
         cfg.disagreement_threshold_m <= 0.0 ||
-        cfg.disagreement_threshold_m > 20.0) {
+        cfg.disagreement_threshold_m > kMaxDisagreementThresholdM) {
       if (error) *error = "disagreement_threshold_m must be in (0, 20]";
       return false;
     }
@@ -1696,7 +1741,7 @@ bool ImportJson(const nlohmann::json& j, VisionConfig* out,
     if (!IsFiniteNumber(j["disagreement_threshold_deg"],
                         &cfg.disagreement_threshold_deg) ||
         cfg.disagreement_threshold_deg <= 0.0 ||
-        cfg.disagreement_threshold_deg > 180.0) {
+        cfg.disagreement_threshold_deg > kMaxDisagreementThresholdDeg) {
       if (error) *error = "disagreement_threshold_deg must be in (0, 180]";
       return false;
     }
@@ -1778,12 +1823,13 @@ bool SaveToFile(const std::filesystem::path& path, const VisionConfig& config,
     }
   }
 
-  const std::string payload = ExportJsonString(config, 2) + "\n";
+  const std::string payload =
+      ExportJsonString(config, kConfigJsonIndentSpaces) + "\n";
   const std::filesystem::path tmp_path =
       path.string() + ".tmp." + std::to_string(::getpid());
 
-  const int fd =
-      ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC,
+                        kConfigFilePermissions);
   if (fd < 0) {
     if (error) {
       *error = "failed to open temp config file '" + tmp_path.string() +
@@ -1868,7 +1914,7 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
   if (j.contains("disagreement_threshold_m")) {
     double v = 0.0;
     if (!IsFiniteNumber(j["disagreement_threshold_m"], &v) || v <= 0.0 ||
-        v > 20.0) {
+        v > kMaxDisagreementThresholdM) {
       warn("disagreement_threshold_m out of range (0, 20]; reset to default");
     } else {
       cfg.disagreement_threshold_m = v;
@@ -1877,7 +1923,7 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
   if (j.contains("disagreement_threshold_deg")) {
     double v = 0.0;
     if (!IsFiniteNumber(j["disagreement_threshold_deg"], &v) || v <= 0.0 ||
-        v > 180.0) {
+        v > kMaxDisagreementThresholdDeg) {
       warn("disagreement_threshold_deg out of range (0, 180]; reset to default");
     } else {
       cfg.disagreement_threshold_deg = v;
@@ -1913,8 +1959,8 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
       }
       if (jn.contains("server_port")) {
         if (jn["server_port"].is_number_integer() &&
-            jn["server_port"].get<int64_t>() >= 1 &&
-            jn["server_port"].get<int64_t>() <= 65535) {
+            jn["server_port"].get<int64_t>() >= kMinTcpPort &&
+            jn["server_port"].get<int64_t>() <= kMaxTcpPort) {
           n.server_port =
               static_cast<uint16_t>(jn["server_port"].get<int64_t>());
         } else {
@@ -1924,7 +1970,7 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
       if (jn.contains("team_number")) {
         if (jn["team_number"].is_number_integer() &&
             jn["team_number"].get<int64_t>() >= 0 &&
-            jn["team_number"].get<int64_t>() <= 99999) {
+            jn["team_number"].get<int64_t>() <= kMaxConfigFrcTeamNumber) {
           n.team_number = static_cast<int>(jn["team_number"].get<int64_t>());
         } else {
           warn("nt4.team_number out of range [0, 99999]; reset to default");
@@ -1946,7 +1992,8 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
       }
       if (jn.contains("reconnect_interval_ms")) {
         if (jn["reconnect_interval_ms"].is_number_integer() &&
-            jn["reconnect_interval_ms"].get<int64_t>() >= 50) {
+            jn["reconnect_interval_ms"].get<int64_t>() >=
+                kMinNt4ReconnectIntervalMs) {
           n.reconnect_interval_ms =
               static_cast<int>(jn["reconnect_interval_ms"].get<int64_t>());
         } else {
@@ -1955,7 +2002,8 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
       }
       if (jn.contains("rtt_sync_interval_ms")) {
         if (jn["rtt_sync_interval_ms"].is_number_integer() &&
-            jn["rtt_sync_interval_ms"].get<int64_t>() >= 100) {
+            jn["rtt_sync_interval_ms"].get<int64_t>() >=
+                kMinNt4RttSyncIntervalMs) {
           n.rtt_sync_interval_ms =
               static_cast<int>(jn["rtt_sync_interval_ms"].get<int64_t>());
         } else {
@@ -2029,7 +2077,7 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
             if (jm.contains("width")) {
               if (jm["width"].is_number_integer() &&
                   jm["width"].get<int64_t>() > 0 &&
-                  jm["width"].get<int64_t>() <= 16384) {
+                  jm["width"].get<int64_t>() <= kMaxImageDimensionPx) {
                 entry.requested_mode.width = jm["width"].get<uint32_t>();
               } else {
                 warn("cameras[" + key +
@@ -2039,7 +2087,7 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
             if (jm.contains("height")) {
               if (jm["height"].is_number_integer() &&
                   jm["height"].get<int64_t>() > 0 &&
-                  jm["height"].get<int64_t>() <= 16384) {
+                  jm["height"].get<int64_t>() <= kMaxImageDimensionPx) {
                 entry.requested_mode.height = jm["height"].get<uint32_t>();
               } else {
                 warn("cameras[" + key +
@@ -2049,7 +2097,7 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
             if (jm.contains("fps")) {
               double fps = 0.0;
               if (IsFiniteNumber(jm["fps"], &fps) && fps > 0.0 &&
-                  fps <= 1000.0) {
+                  fps <= kMaxCameraModeFps) {
                 entry.requested_mode.fps = fps;
               } else {
                 warn("cameras[" + key +
@@ -2076,7 +2124,7 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
             if (jctl.contains("exposure_ms")) {
               double v = 0.0;
               if (IsFiniteNumber(jctl["exposure_ms"], &v) && v >= 0.0 &&
-                  v <= 2000.0) {
+                  v <= kMaxControlExposureMs) {
                 entry.controls.exposure_ms = v;
               } else {
                 warn("cameras[" + key +
@@ -2085,7 +2133,8 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
             }
             if (jctl.contains("gain")) {
               double v = 0.0;
-              if (IsFiniteNumber(jctl["gain"], &v) && v >= 0.0 && v <= 1000.0) {
+              if (IsFiniteNumber(jctl["gain"], &v) && v >= 0.0 &&
+                  v <= kMaxControlGain) {
                 entry.controls.gain = v;
               } else {
                 warn("cameras[" + key +
@@ -2193,7 +2242,8 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
             }
             if (js.contains("max_fps")) {
               double v = 0.0;
-              if (IsFiniteNumber(js["max_fps"], &v) && v > 0.0 && v <= 240.0) {
+              if (IsFiniteNumber(js["max_fps"], &v) && v > 0.0 &&
+                  v <= kMaxStreamFps) {
                 entry.stream.max_fps = v;
               } else {
                 warn("cameras[" + key + "].stream.max_fps out of range; reset");
@@ -2201,7 +2251,8 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
             }
             if (js.contains("scale")) {
               double v = 0.0;
-              if (IsFiniteNumber(js["scale"], &v) && v > 0.05 && v <= 1.0) {
+              if (IsFiniteNumber(js["scale"], &v) &&
+                  v > kMinStreamScaleExclusive && v <= kMaxStreamScale) {
                 entry.stream.scale = v;
               } else {
                 warn("cameras[" + key + "].stream.scale out of range; reset");
@@ -2209,8 +2260,8 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
             }
             if (js.contains("quality")) {
               if (js["quality"].is_number_integer() &&
-                  js["quality"].get<int>() >= 1 &&
-                  js["quality"].get<int>() <= 100) {
+                  js["quality"].get<int>() >= kMinStreamQuality &&
+                  js["quality"].get<int>() <= kMaxStreamQuality) {
                 entry.stream.quality = js["quality"].get<int>();
               } else {
                 warn("cameras[" + key + "].stream.quality out of range; reset");
@@ -2285,11 +2336,12 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
             warn("cameras[" + key +
                  "].latency_offset_ms non-finite; reset to 0.0");
           } else {
-            if (lat < -500.0 || lat > 500.0) {
+            if (lat < -kMaxLatencyOffsetMs || lat > kMaxLatencyOffsetMs) {
               warn("cameras[" + key +
                    "].latency_offset_ms out of range; clamped to [-500, 500]");
             }
-            entry.latency_offset_ms = std::clamp(lat, -500.0, 500.0);
+            entry.latency_offset_ms =
+                std::clamp(lat, -kMaxLatencyOffsetMs, kMaxLatencyOffsetMs);
           }
         }
         if (jc.contains("calibrations")) {

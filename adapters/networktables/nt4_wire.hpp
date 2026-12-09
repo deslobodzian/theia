@@ -13,6 +13,13 @@
 
 namespace vision::nt4 {
 
+// Default WPILib NetworkTables 4 TCP/WebSocket port (matches vision::kDefaultNt4Port).
+inline constexpr uint16_t kDefaultNt4Port = 5810;
+// NT4.1 binary RTT timestamp sync frame uses sentinel topic ID -1.
+inline constexpr int64_t kNt4RttSyncTopicId = -1;
+// NT4.1 MessagePack binary data frame arity: [topic_id, timestamp_us, type_id, value].
+inline constexpr size_t kNt4DataFrameElements = 4;
+
 // WPILib NetworkTables 4.1 binary data type IDs.
 enum class Nt4TypeId : int32_t {
   kBoolean = 0,
@@ -56,6 +63,29 @@ std::string SanitizeNt4TopicSegment(std::string_view raw);
 //   struct:Pose2d             ->  24 bytes: [x_m, y_m, yaw_rad]
 //   struct:Pose3d             ->  56 bytes: [x_m, y_m, z_m, qw, qx, qy, qz]
 //   struct:VisionObservation  -> 134 bytes: packed little-endian struct
+inline constexpr size_t kWpilibRotation2dBytes = sizeof(double);
+
+inline constexpr size_t kWpilibPose2dXOffset = 0;
+inline constexpr size_t kWpilibPose2dYOffset = sizeof(double);
+inline constexpr size_t kWpilibPose2dYawOffset = 2 * sizeof(double);
+inline constexpr size_t kWpilibPose2dBytes = 3 * sizeof(double);
+
+inline constexpr size_t kWpilibPose3dXOffset = 0;
+inline constexpr size_t kWpilibPose3dYOffset = sizeof(double);
+inline constexpr size_t kWpilibPose3dZOffset = 2 * sizeof(double);
+inline constexpr size_t kWpilibPose3dQwOffset = 3 * sizeof(double);
+inline constexpr size_t kWpilibPose3dQxOffset = 4 * sizeof(double);
+inline constexpr size_t kWpilibPose3dQyOffset = 5 * sizeof(double);
+inline constexpr size_t kWpilibPose3dQzOffset = 6 * sizeof(double);
+inline constexpr size_t kWpilibPose3dBytes = 7 * sizeof(double);
+
+static_assert(kWpilibRotation2dBytes == 8);
+static_assert(kWpilibPose2dBytes == 24);
+static_assert(kWpilibPose3dBytes == 56);
+
+inline constexpr size_t kVisionObservationMaxTags = 8;
+inline constexpr size_t kVisionObservationStdDevCount = 3;
+
 enum class ObservationSource : uint8_t {
   kLive = 0,
   kDemo = 1,
@@ -76,19 +106,25 @@ struct VisionObservationWire {
   double std_yaw_rad{0.0};
   double ambiguity{0.0};
   int32_t tag_count{0};
-  std::array<int32_t, 8> tag_ids{};
+  std::array<int32_t, kVisionObservationMaxTags> tag_ids{};
   bool valid{false};
   ObservationSource source{ObservationSource::kLive};
 };
 
-inline constexpr size_t kVisionObservationMaxTags = 8;
 inline constexpr size_t kVisionObservationCaptureTimeOffset = 0;
 inline constexpr size_t kVisionObservationPoseOffset =
     kVisionObservationCaptureTimeOffset + sizeof(int64_t);
 inline constexpr size_t kVisionObservationStdDevsOffset =
-    kVisionObservationPoseOffset + 7 * sizeof(double);
+    kVisionObservationPoseOffset + kWpilibPose3dBytes;
+inline constexpr size_t kVisionObservationStdXOffset =
+    kVisionObservationStdDevsOffset;
+inline constexpr size_t kVisionObservationStdYOffset =
+    kVisionObservationStdXOffset + sizeof(double);
+inline constexpr size_t kVisionObservationStdYawOffset =
+    kVisionObservationStdYOffset + sizeof(double);
 inline constexpr size_t kVisionObservationAmbiguityOffset =
-    kVisionObservationStdDevsOffset + 3 * sizeof(double);
+    kVisionObservationStdDevsOffset +
+    kVisionObservationStdDevCount * sizeof(double);
 inline constexpr size_t kVisionObservationTagCountOffset =
     kVisionObservationAmbiguityOffset + sizeof(double);
 inline constexpr size_t kVisionObservationTagIdsOffset =
@@ -101,10 +137,18 @@ inline constexpr size_t kVisionObservationSourceOffset =
 inline constexpr size_t kVisionObservationWireBytes =
     kVisionObservationSourceOffset + sizeof(uint8_t);
 
-static_assert(8 + 56 + 24 + 8 + 4 + 32 + 1 + 1 == 134);
+static_assert(sizeof(int64_t) + kWpilibPose3dBytes +
+                  kVisionObservationStdDevCount * sizeof(double) +
+                  sizeof(double) + sizeof(int32_t) +
+                  kVisionObservationMaxTags * sizeof(int32_t) +
+                  sizeof(uint8_t) + sizeof(uint8_t) ==
+              134);
 static_assert(kVisionObservationCaptureTimeOffset == 0);
 static_assert(kVisionObservationPoseOffset == 8);
 static_assert(kVisionObservationStdDevsOffset == 64);
+static_assert(kVisionObservationStdXOffset == 64);
+static_assert(kVisionObservationStdYOffset == 72);
+static_assert(kVisionObservationStdYawOffset == 80);
 static_assert(kVisionObservationAmbiguityOffset == 88);
 static_assert(kVisionObservationTagCountOffset == 96);
 static_assert(kVisionObservationTagIdsOffset == 100);
@@ -133,6 +177,8 @@ std::optional<VisionObservationWire> DecodeWpilibVisionObservationStruct(
 // Minimal MessagePack codec for NT4 4-element binary data frames:
 //   [topic_id, timestamp_us, type_id, value]
 struct MpReader {
+  static constexpr unsigned kBitsPerByte = 8u;
+
   const uint8_t* data{nullptr};
   size_t len{0};
   size_t pos{0};
@@ -140,19 +186,23 @@ struct MpReader {
   bool Has(size_t n) const noexcept { return n <= len && pos <= len - n; }
   uint8_t U8() noexcept { return data[pos++]; }
   uint16_t U16() noexcept {
-    const uint16_t v =
-        (static_cast<uint16_t>(data[pos]) << 8) | data[pos + 1];
-    pos += 2;
+    const uint16_t v = static_cast<uint16_t>(
+        (static_cast<uint16_t>(data[pos]) << kBitsPerByte) | data[pos + 1]);
+    pos += sizeof(uint16_t);
     return v;
   }
   uint32_t U32() noexcept {
     uint32_t v = 0;
-    for (int i = 0; i < 4; ++i) v = (v << 8) | data[pos++];
+    for (size_t i = 0; i < sizeof(uint32_t); ++i) {
+      v = (v << kBitsPerByte) | data[pos++];
+    }
     return v;
   }
   uint64_t U64() noexcept {
     uint64_t v = 0;
-    for (int i = 0; i < 8; ++i) v = (v << 8) | data[pos++];
+    for (size_t i = 0; i < sizeof(uint64_t); ++i) {
+      v = (v << kBitsPerByte) | data[pos++];
+    }
     return v;
   }
 

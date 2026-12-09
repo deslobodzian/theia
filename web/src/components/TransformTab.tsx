@@ -1,9 +1,20 @@
 import {useEffect, useId, useState, type FormEvent} from 'react';
-import type {CameraConfigPatch, CameraExtrinsics, CameraState} from '../types';
+import {
+  MAX_EXTRINSIC_TRANSLATION_M,
+  RAD_TO_DEG,
+  type CameraConfigPatch,
+  type CameraExtrinsics,
+  type CameraState,
+} from '../types';
 import {UnsavedChangesBanner} from './CameraFaultBanners';
 import {IconXOctagon, WpiAxisDiagram} from './Icons';
 
-export const MAX_EXTRINSIC_TRANSLATION_M = 20;
+export {MAX_EXTRINSIC_TRANSLATION_M};
+
+// Skip fixed-decimal rounding above this magnitude so extreme raw invalid values display verbatim.
+const LARGE_ANGLE_RAW_FORMAT_DEG = 1e12;
+const MOUNT_LINEAR_STEP_M = 0.005;
+const MOUNT_ANGLE_STEP_DEG = 0.5;
 
 export interface MountInputStrings {
   x_m: string;
@@ -45,9 +56,11 @@ function formatRawLinear(
 }
 
 function formatConvertedRadToDeg(rad: number): string {
-  const deg = (rad * 180) / Math.PI;
+  const deg = rad * RAD_TO_DEG;
   if (!Number.isFinite(deg)) return '';
-  return String(Math.abs(deg) < 1e12 ? Number(deg.toFixed(6)) : deg);
+  return String(
+    Math.abs(deg) < LARGE_ANGLE_RAW_FORMAT_DEG ? Number(deg.toFixed(6)) : deg,
+  );
 }
 
 function formatRawAngleDeg(
@@ -287,7 +300,7 @@ export function TransformTab({
               <input
                 id={xId}
                 type="number"
-                step="0.005"
+                step={MOUNT_LINEAR_STEP_M}
                 className="field-input field-input-mono"
                 value={xM}
                 aria-invalid={Boolean(validation.errors.x_m)}
@@ -307,7 +320,7 @@ export function TransformTab({
               <input
                 id={yId}
                 type="number"
-                step="0.005"
+                step={MOUNT_LINEAR_STEP_M}
                 className="field-input field-input-mono"
                 value={yM}
                 aria-invalid={Boolean(validation.errors.y_m)}
@@ -327,7 +340,7 @@ export function TransformTab({
               <input
                 id={zId}
                 type="number"
-                step="0.005"
+                step={MOUNT_LINEAR_STEP_M}
                 className="field-input field-input-mono"
                 value={zM}
                 aria-invalid={Boolean(validation.errors.z_m)}
@@ -356,7 +369,7 @@ export function TransformTab({
               <input
                 id={rollId}
                 type="number"
-                step="0.5"
+                step={MOUNT_ANGLE_STEP_DEG}
                 className="field-input field-input-mono"
                 value={rollDeg}
                 aria-invalid={Boolean(validation.errors.roll_deg)}
@@ -376,7 +389,7 @@ export function TransformTab({
               <input
                 id={pitchId}
                 type="number"
-                step="0.5"
+                step={MOUNT_ANGLE_STEP_DEG}
                 className="field-input field-input-mono"
                 value={pitchDeg}
                 aria-invalid={Boolean(validation.errors.pitch_deg)}
@@ -396,7 +409,7 @@ export function TransformTab({
               <input
                 id={yawId}
                 type="number"
-                step="0.5"
+                step={MOUNT_ANGLE_STEP_DEG}
                 className="field-input field-input-mono"
                 value={yawDeg}
                 aria-invalid={Boolean(validation.errors.yaw_deg)}

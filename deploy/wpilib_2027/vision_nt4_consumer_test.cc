@@ -25,6 +25,52 @@ using vision::wpilib2027::VisionNt4Consumer;
 using vision::wpilib2027::VisionNt4ConsumerConfig;
 using vision::wpilib2027::VisionObservation;
 
+// Compile-time wire-layout parity check between the standalone WPILib 2027
+// consumer header and adapters/networktables/nt4_wire.hpp.
+static_assert(VisionObservation::kMaxTags ==
+              vision::nt4::kVisionObservationMaxTags);
+static_assert(VisionObservation::kOffsetCaptureTimeUs ==
+              vision::nt4::kVisionObservationCaptureTimeOffset);
+static_assert(VisionObservation::kOffsetPoseXM ==
+              vision::nt4::kVisionObservationPoseOffset +
+                  vision::nt4::kWpilibPose3dXOffset);
+static_assert(VisionObservation::kOffsetPoseYM ==
+              vision::nt4::kVisionObservationPoseOffset +
+                  vision::nt4::kWpilibPose3dYOffset);
+static_assert(VisionObservation::kOffsetPoseZM ==
+              vision::nt4::kVisionObservationPoseOffset +
+                  vision::nt4::kWpilibPose3dZOffset);
+static_assert(VisionObservation::kOffsetPoseQw ==
+              vision::nt4::kVisionObservationPoseOffset +
+                  vision::nt4::kWpilibPose3dQwOffset);
+static_assert(VisionObservation::kOffsetPoseQx ==
+              vision::nt4::kVisionObservationPoseOffset +
+                  vision::nt4::kWpilibPose3dQxOffset);
+static_assert(VisionObservation::kOffsetPoseQy ==
+              vision::nt4::kVisionObservationPoseOffset +
+                  vision::nt4::kWpilibPose3dQyOffset);
+static_assert(VisionObservation::kOffsetPoseQz ==
+              vision::nt4::kVisionObservationPoseOffset +
+                  vision::nt4::kWpilibPose3dQzOffset);
+static_assert(VisionObservation::kOffsetStdXM ==
+              vision::nt4::kVisionObservationStdXOffset);
+static_assert(VisionObservation::kOffsetStdYM ==
+              vision::nt4::kVisionObservationStdYOffset);
+static_assert(VisionObservation::kOffsetStdYawRad ==
+              vision::nt4::kVisionObservationStdYawOffset);
+static_assert(VisionObservation::kOffsetAmbiguity ==
+              vision::nt4::kVisionObservationAmbiguityOffset);
+static_assert(VisionObservation::kOffsetTagCount ==
+              vision::nt4::kVisionObservationTagCountOffset);
+static_assert(VisionObservation::kOffsetTagIds ==
+              vision::nt4::kVisionObservationTagIdsOffset);
+static_assert(VisionObservation::kOffsetValid ==
+              vision::nt4::kVisionObservationValidOffset);
+static_assert(VisionObservation::kOffsetSource ==
+              vision::nt4::kVisionObservationSourceOffset);
+static_assert(VisionObservation::kWireBytes ==
+              vision::nt4::kVisionObservationWireBytes);
+
 std::vector<uint8_t> PackWireViaServerCodec(const VisionObservation& obs) {
   vision::nt4::VisionObservationWire wire;
   wire.capture_time_us = obs.capture_time_us;

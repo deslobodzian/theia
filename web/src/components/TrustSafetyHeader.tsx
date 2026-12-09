@@ -1,6 +1,7 @@
 import {useEffect, useId, useRef, useState, type FormEvent} from 'react';
 import {
   FAULT_SCENARIOS,
+  LAYOUT_SHORT_HASH_CHARS,
   type AppSnapshot,
   type ConnectionState,
   type FaultScenarioId,
@@ -31,6 +32,10 @@ import {
   IconWifiOff,
   IconXOctagon,
 } from './Icons';
+
+// Header health warning thresholds for inter-camera clock spread and live link silence.
+const CLOCK_SPREAD_WARN_MS = 50;
+const LINK_SILENCE_WARN_MS = 2000;
 
 export type ActivePage = 'overview' | 'camera' | 'field' | 'recordings';
 
@@ -194,7 +199,7 @@ export function TrustSafetyHeader({
   const field = snapshot?.field;
   const fieldShortHash =
     field?.layout_hash ||
-    (field?.layout_sha256 ? field.layout_sha256.slice(0, 16) : '');
+    (field?.layout_sha256 ? field.layout_sha256.slice(0, LAYOUT_SHORT_HASH_CHARS) : '');
   const fieldFullSha = field?.layout_sha256 || field?.layout_hash || '';
   const fieldVersion = field?.layout_version;
   const isLocked = Boolean(snapshot?.match_lock);
@@ -204,7 +209,7 @@ export function TrustSafetyHeader({
   const thermalSev = health ? formatThermalSeverity(health.thermal_state) : 'neutral';
   const clockSev = !clock
     ? 'neutral'
-    : !clock.shared_clock || Boolean(clock.warning) || clock.spread_ms > 50
+    : !clock.shared_clock || Boolean(clock.warning) || clock.spread_ms > CLOCK_SPREAD_WARN_MS
       ? 'warn'
       : 'ok';
 
@@ -232,7 +237,7 @@ export function TrustSafetyHeader({
     transportMode === 'replay'
       ? 'warn'
       : connectionState === 'connected'
-        ? lastUpdateAgeMs !== null && lastUpdateAgeMs > 2000
+        ? lastUpdateAgeMs !== null && lastUpdateAgeMs > LINK_SILENCE_WARN_MS
           ? 'warn'
           : 'ok'
         : connectionState === 'reconnecting' || connectionState === 'disconnected'

@@ -3,13 +3,36 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <numbers>
 #include <thread>
+
+#include "core/time.hpp"
 
 namespace vision {
 namespace {
 
-constexpr double kPi = 3.1415926535897932384626433832795;
-constexpr double kTwoPi = 2.0 * kPi;
+constexpr double kTwoPi = 2.0 * std::numbers::pi;
+// Steep-angle synthetic ambiguity scene geometry (4.6 m, 58 deg oblique tilt).
+constexpr double kSteepTagTiltDeg = 58.0;
+constexpr double kSteepTagDistanceM = 4.6;
+constexpr double kSteepTagMinFacingCos = 0.05;
+constexpr double kSteepTagMinEdgePx = 10.0;
+constexpr double kSteepTagMinNoiseSigma = 2.0;
+// Keep shifted unknown tag IDs inside valid tag36h11 ID range [0, 586].
+constexpr int32_t kTag36h11SafeIdModulo = 580;
+
+constexpr double kFpsMultiplierEps = 1e-3;
+constexpr double kDefaultSyntheticFps = 30.0;
+constexpr double kMinSyntheticFps = 1.0;
+constexpr double kMaxSyntheticFps = 120.0;
+constexpr int kSuppressedPollWaitMs = 20;
+
+// Demo multi-camera rig defaults (wide-FOV OV9281-like Brown-Conrady model).
+constexpr int kMaxDemoRigCameras = 4;
+constexpr double kDemoRigRefFocalPx = 680.0;
+constexpr double kDemoRigRefWidthPx = 1280.0;
+constexpr double kDemoRigRefHeightPx = 720.0;
+constexpr double kDemoRigCyclePeriodS = 12.0;
 
 CameraExtrinsics CombineExtrinsics(const CameraExtrinsics& base,
                                    const CameraExtrinsics& delta) {
@@ -44,7 +67,7 @@ FieldLayout MakeSteepAngleTagLayout(const FieldLayout& base_layout,
   // Place tag 4.6 m along camera optical +Z, tilted 58 deg around tag Y so it
   // appears at a steep oblique angle with high IPPE dual-mode ambiguity.
   const auto T_field_cam = T_field_robot.compose(extrinsics.ToRobotFromCamera());
-  const double tilt_rad = 58.0 * kPi / 180.0;
+  const double tilt_rad = kSteepTagTiltDeg * kDegToRad;
   const double c = std::cos(tilt_rad);
   const double s = std::sin(tilt_rad);
   gpu_apriltags::SE3 T_cam_at;
@@ -53,7 +76,7 @@ FieldLayout MakeSteepAngleTagLayout(const FieldLayout& base_layout,
       0.0, 1.0, 0.0,
       -s,  0.0, c,
   };
-  T_cam_at.t = {0.0, 0.0, 4.6};
+  T_cam_at.t = {0.0, 0.0, kSteepTagDistanceM};
 
   const gpu_apriltags::SE3 T_field_at = T_field_cam.compose(T_cam_at);
   const auto R_at_wpi =
@@ -81,8 +104,8 @@ FieldLayout ShiftTagIds(const FieldLayout& base, int32_t offset) {
   for (const auto& t : base.tags) {
     FieldTag ft = t;
     // Keep ID within valid tag36h11 range [0, 586].
-    ft.id = (t.id + offset) % 580;
-    if (ft.id < 0) ft.id += 580;
+    ft.id = (t.id + offset) % kTag36h11SafeIdModulo;
+    if (ft.id < 0) ft.id += kTag36h11SafeIdModulo;
     shifted.tags.push_back(ft);
     shifted.solver_layout.add_tag(ft.id, ft.T_field_tag_at, ft.tag_size_m);
   }
@@ -129,8 +152,8 @@ CameraMode SyntheticCameraSource::NegotiatedMode() const {
   }
   CameraMode neg = negotiated_mode_;
   if (fault_.fps_multiplier > 0.0 &&
-      std::abs(fault_.fps_multiplier - 1.0) > 1e-3) {
-    neg.fps = std::max(1.0, requested_mode_.fps * fault_.fps_multiplier);
+      std::abs(fault_.fps_multiplier - 1.0) > kFpsMultiplierEps) {
+    neg.fps = std::max(kMinSyntheticFps, requested_mode_.fps * fault_.fps_multiplier);
   }
   return neg;
 }
@@ -384,7 +407,7 @@ void SyntheticCameraSource::RunLoop() {
 
   while (running_.load(std::memory_order_acquire)) {
     const int64_t frame_start = steady_now_ns();
-    double fps = 30.0;
+    double fps = kDefaultSyntheticFps;
     gpu_apriltags::CameraModel cam;
     CameraExtrinsics ext;
     FieldLayout layout;
@@ -402,7 +425,7 @@ void SyntheticCameraSource::RunLoop() {
               ? fault.forced_negotiated_mode->fps
               : requested_mode_.fps;
       const double mult = (fault.fps_multiplier > 0.0) ? fault.fps_multiplier : 1.0;
-      fps = std::clamp(base_fps * mult, 1.0, 120.0);
+      fps = std::clamp(base_fps * mult, kMinSyntheticFps, kMaxSyntheticFps);
       cam = options_.camera_model;
       if (fault.forced_negotiated_mode.has_value() &&
           (static_cast<int>(fault.forced_negotiated_mode->width) != cam.width ||
@@ -439,16 +462,18 @@ void SyntheticCameraSource::RunLoop() {
         fault.freeze_frames || fault.os_fault != CameraFault::kNone;
     if (suppress_output) {
       std::unique_lock lock(mutex_);
-      stop_cv_.wait_for(lock, std::chrono::milliseconds(20), [&]() {
-        return !running_.load(std::memory_order_acquire) ||
-               fault_epoch_ != expected_epoch ||
-               (!fault_.freeze_frames &&
-                fault_.os_fault == CameraFault::kNone);
-      });
+      stop_cv_.wait_for(
+          lock, std::chrono::milliseconds(kSuppressedPollWaitMs), [&]() {
+            return !running_.load(std::memory_order_acquire) ||
+                   fault_epoch_ != expected_epoch ||
+                   (!fault_.freeze_frames &&
+                    fault_.os_fault == CameraFault::kNone);
+          });
       continue;
     }
 
-    const double elapsed_s = static_cast<double>(frame_start - epoch_ns) * 1e-9;
+    const double elapsed_s =
+        static_cast<double>(frame_start - epoch_ns) * kSecondsPerNs;
     const double phase =
         kTwoPi * elapsed_s / std::max(1.0, options_.cycle_period_s);
     const double rx =
@@ -467,9 +492,10 @@ void SyntheticCameraSource::RunLoop() {
     FieldLayout render_layout = layout;
     if (fault.inject_steep_angle_tag) {
       render_layout = MakeSteepAngleTagLayout(layout, T_field_robot, ext);
-      render_opts.min_facing_cos = 0.05;
-      render_opts.min_tag_edge_px = 10.0;
-      render_opts.noise_sigma = std::max(render_opts.noise_sigma, 2.0);
+      render_opts.min_facing_cos = kSteepTagMinFacingCos;
+      render_opts.min_tag_edge_px = kSteepTagMinEdgePx;
+      render_opts.noise_sigma =
+          std::max(render_opts.noise_sigma, kSteepTagMinNoiseSigma);
     } else if (fault.inject_unknown_tags) {
       render_layout = ShiftTagIds(layout, fault.unknown_tag_id_offset);
     }
@@ -510,7 +536,8 @@ void SyntheticCameraSource::RunLoop() {
       cb(Frame::Borrowed(meta, pixels.data(), pixels.size()));
     }
 
-    const int64_t period_ns = static_cast<int64_t>(1e9 / fps);
+    const int64_t period_ns =
+        static_cast<int64_t>(static_cast<double>(kNsPerS) / fps);
     const int64_t elapsed_ns = steady_now_ns() - frame_start;
     if (elapsed_ns < period_ns) {
       std::unique_lock lock(mutex_);
@@ -526,7 +553,7 @@ void SyntheticCameraSource::RunLoop() {
 std::vector<SyntheticCameraSource::Options> MakeDemoRigOptions(
     const FieldLayout& layout, uint32_t width, uint32_t height, double fps,
     int camera_count, int64_t trajectory_epoch_ns) {
-  const int count = std::clamp(camera_count, 1, 4);
+  const int count = std::clamp(camera_count, 1, kMaxDemoRigCameras);
   const int64_t epoch =
       (trajectory_epoch_ns > 0) ? trajectory_epoch_ns : steady_now_ns();
 
@@ -542,8 +569,10 @@ std::vector<SyntheticCameraSource::Options> MakeDemoRigOptions(
   const double yaw_sweep = is_2026_field ? 0.12 : 0.16;
 
   // Wide-FOV (~86 deg H-FOV) calibrated Brown-Conrady model typical of FRC OV9281.
-  const double fx = 680.0 * (static_cast<double>(width) / 1280.0);
-  const double fy = 680.0 * (static_cast<double>(height) / 720.0);
+  const double fx =
+      kDemoRigRefFocalPx * (static_cast<double>(width) / kDemoRigRefWidthPx);
+  const double fy =
+      kDemoRigRefFocalPx * (static_cast<double>(height) / kDemoRigRefHeightPx);
   const double cx = 0.5 * static_cast<double>(width);
   const double cy = 0.5 * static_cast<double>(height);
 
@@ -606,7 +635,7 @@ std::vector<SyntheticCameraSource::Options> MakeDemoRigOptions(
     opts.orbit_radius_x_m = rx_orbit;
     opts.orbit_radius_y_m = ry_orbit;
     opts.yaw_sweep_rad = yaw_sweep;
-    opts.cycle_period_s = 12.0;
+    opts.cycle_period_s = kDemoRigCyclePeriodS;
     opts.trajectory_epoch_ns = epoch;
     rig.push_back(std::move(opts));
   }

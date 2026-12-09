@@ -1,15 +1,19 @@
 import {useEffect, useId, useRef, useState, type KeyboardEvent, type MouseEvent} from 'react';
 import {hitTestCameraTag, renderCameraCanvas} from '../render/cameraCanvas';
 import type {VisionStore} from '../store/visionStore';
-import type {
-  AppSnapshot,
-  CalibrationImportFormat,
-  CalibrationIoFormat,
-  CalibrationStartRequest,
-  CameraConfigPatch,
-  CameraState,
-  ImportCalibrationResponse,
-  OverlayOptions,
+import {
+  DEFAULT_BANDWIDTH_CAP_KBPS,
+  MS_PER_S,
+  STALE_FRAME_THRESHOLD_MS,
+  US_PER_MS,
+  type AppSnapshot,
+  type CalibrationImportFormat,
+  type CalibrationIoFormat,
+  type CalibrationStartRequest,
+  type CameraConfigPatch,
+  type CameraState,
+  type ImportCalibrationResponse,
+  type OverlayOptions,
 } from '../types';
 import {CalibrationTab} from './CalibrationTab';
 import {
@@ -24,6 +28,12 @@ import {DetectionTab} from './DetectionTab';
 import {IconCamera, IconCrosshair} from './Icons';
 import {TagsTable} from './TagsTable';
 import {TransformTab} from './TransformTab';
+
+// Minimum and fallback 16:9 detail viewport canvas dimensions.
+const MIN_VIEWPORT_WIDTH_PX = 640;
+const MIN_VIEWPORT_HEIGHT_PX = 360;
+const FALLBACK_VIEWPORT_WIDTH_PX = 960;
+const FALLBACK_VIEWPORT_HEIGHT_PX = 540;
 
 type ControlTabId = 'capture' | 'detection' | 'transform' | 'calibration';
 
@@ -129,8 +139,8 @@ export function CameraTuningView({
       if (ageReadoutRef.current) {
         if (!cam.enabled) {
           ageReadoutRef.current.textContent = 'Paused';
-        } else if (ageMs >= 1000) {
-          ageReadoutRef.current.textContent = `${(ageMs / 1000).toFixed(2)} s`;
+        } else if (ageMs >= MS_PER_S) {
+          ageReadoutRef.current.textContent = `${(ageMs / MS_PER_S).toFixed(2)} s`;
         } else {
           ageReadoutRef.current.textContent = `${Math.round(ageMs)} ms`;
         }
@@ -139,8 +149,14 @@ export function CameraTuningView({
       const canvas = canvasRef.current;
       if (!canvas) return;
       const rect = canvas.getBoundingClientRect();
-      const targetW = Math.max(640, Math.round(rect.width || 960));
-      const targetH = Math.max(360, Math.round(rect.height || 540));
+      const targetW = Math.max(
+        MIN_VIEWPORT_WIDTH_PX,
+        Math.round(rect.width || FALLBACK_VIEWPORT_WIDTH_PX),
+      );
+      const targetH = Math.max(
+        MIN_VIEWPORT_HEIGHT_PX,
+        Math.round(rect.height || FALLBACK_VIEWPORT_HEIGHT_PX),
+      );
       if (canvas.width !== targetW || canvas.height !== targetH) {
         canvas.width = targetW;
         canvas.height = targetH;
@@ -220,7 +236,7 @@ export function CameraTuningView({
     ? getPoseTrustDisplay(camera.latest_result.pose_trust)
     : {label: 'NO POSE', severity: 'neutral' as const};
   const fpsWarn = camera.mode_mismatch || camera.fps_degraded;
-  const ageFault = camera.enabled && liveAgeMs > 500;
+  const ageFault = camera.enabled && liveAgeMs > STALE_FRAME_THRESHOLD_MS;
 
   return (
     <section className="stack-md" aria-labelledby={headingId}>
@@ -325,7 +341,7 @@ export function CameraTuningView({
                 </span>
                 <span className="metric-sub">
                   {camera.latest_result?.gpu_us
-                    ? `GPU ${(camera.latest_result.gpu_us / 1000).toFixed(1)} ms`
+                    ? `GPU ${(camera.latest_result.gpu_us / US_PER_MS).toFixed(1)} ms`
                     : 'CPU/Metal'}
                 </span>
               </div>
@@ -338,7 +354,9 @@ export function CameraTuningView({
                   </span>
                 </span>
                 <span className="metric-sub">
-                  {ageFault ? 'STALE (>500 ms)' : 'Fresh (<500 ms)'}
+                  {ageFault
+                    ? `STALE (>${STALE_FRAME_THRESHOLD_MS} ms)`
+                    : `Fresh (<${STALE_FRAME_THRESHOLD_MS} ms)`}
                 </span>
               </div>
 
@@ -450,7 +468,7 @@ export function CameraTuningView({
                 <CaptureStreamTab
                   camera={camera}
                   totalBandwidthKbps={snapshot.bandwidth_kbps}
-                  bandwidthCapKbps={snapshot.bandwidth_cap_kbps || 4000}
+                  bandwidthCapKbps={snapshot.bandwidth_cap_kbps || DEFAULT_BANDWIDTH_CAP_KBPS}
                   disabled={disabled}
                   onUpdateConfig={(patch) => onUpdateConfig(camera.stable_key, patch)}
                   onIdentify={() => onIdentify(camera.stable_key)}

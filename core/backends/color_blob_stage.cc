@@ -8,8 +8,24 @@
 namespace vision {
 namespace {
 
+constexpr int kByteChannelMax = 255;
+// Integer BT.601 studio-swing YUV -> RGB fixed-point coefficients (>> 8).
+constexpr int kYuvLumaOffset = 16;
+constexpr int kYuvChromaOffset = 128;
+constexpr int kYuvCoeffY = 298;
+constexpr int kYuvCoeffRV = 409;
+constexpr int kYuvCoeffGU = 100;
+constexpr int kYuvCoeffGV = 208;
+constexpr int kYuvCoeffBU = 516;
+constexpr int kYuvRoundBias = 128;
+constexpr unsigned kYuvShiftBits = 8u;
+// HSV hue sector width (360 deg / 6 sectors = 60 deg).
+constexpr double kHsvSectorDeg = 60.0;
+constexpr uint8_t kMaskUnvisited = 1;
+constexpr uint8_t kMaskVisited = 2;
+
 uint8_t ClampU8(int v) noexcept {
-  return static_cast<uint8_t>(std::clamp(v, 0, 255));
+  return static_cast<uint8_t>(std::clamp(v, 0, kByteChannelMax));
 }
 
 void ReadRgbPixel(const uint8_t* row, uint32_t x, PixelFormat fmt,
@@ -43,12 +59,16 @@ void ReadRgbPixel(const uint8_t* row, uint32_t x, PixelFormat fmt,
     case PixelFormat::kYuyv: {
       const uint32_t pair_x = (x & ~1u) * 2u;
       const int y = static_cast<int>(row[x * 2u]);
-      const int u = static_cast<int>(row[pair_x + 1u]) - 128;
-      const int v = static_cast<int>(row[pair_x + 3u]) - 128;
-      const int c = y - 16;
-      const int rr = (298 * c + 409 * v + 128) >> 8;
-      const int gg = (298 * c - 100 * u - 208 * v + 128) >> 8;
-      const int bb = (298 * c + 516 * u + 128) >> 8;
+      const int u = static_cast<int>(row[pair_x + 1u]) - kYuvChromaOffset;
+      const int v = static_cast<int>(row[pair_x + 3u]) - kYuvChromaOffset;
+      const int c = y - kYuvLumaOffset;
+      const int rr =
+          (kYuvCoeffY * c + kYuvCoeffRV * v + kYuvRoundBias) >> kYuvShiftBits;
+      const int gg = (kYuvCoeffY * c - kYuvCoeffGU * u - kYuvCoeffGV * v +
+                      kYuvRoundBias) >>
+                     kYuvShiftBits;
+      const int bb =
+          (kYuvCoeffY * c + kYuvCoeffBU * u + kYuvRoundBias) >> kYuvShiftBits;
       r = ClampU8(rr);
       g = ClampU8(gg);
       b = ClampU8(bb);
@@ -68,24 +88,26 @@ void RgbToHsv(uint8_t r, uint8_t g, uint8_t b, double& h_deg, uint8_t& s_u8,
     h_deg = 0.0;
     return;
   }
-  s_u8 = static_cast<uint8_t>((static_cast<uint32_t>(delta) * 255u) / max_c);
+  s_u8 = static_cast<uint8_t>(
+      (static_cast<uint32_t>(delta) * static_cast<uint32_t>(kByteChannelMax)) /
+      max_c);
   double h = 0.0;
   const double d = static_cast<double>(delta);
   if (max_c == r) {
-    h = 60.0 * (static_cast<double>(static_cast<int>(g) - static_cast<int>(b)) /
-                d);
-    if (h < 0.0) h += 360.0;
+    h = kHsvSectorDeg *
+        (static_cast<double>(static_cast<int>(g) - static_cast<int>(b)) / d);
+    if (h < kHsvMinHueDeg) h += kHsvMaxHueDeg;
   } else if (max_c == g) {
-    h = 60.0 * (static_cast<double>(static_cast<int>(b) - static_cast<int>(r)) /
-                    d +
-                2.0);
+    h = kHsvSectorDeg *
+        (static_cast<double>(static_cast<int>(b) - static_cast<int>(r)) / d +
+         2.0);
   } else {
-    h = 60.0 * (static_cast<double>(static_cast<int>(r) - static_cast<int>(g)) /
-                    d +
-                4.0);
+    h = kHsvSectorDeg *
+        (static_cast<double>(static_cast<int>(r) - static_cast<int>(g)) / d +
+         4.0);
   }
-  if (h >= 360.0) h -= 360.0;
-  if (h < 0.0) h += 360.0;
+  if (h >= kHsvMaxHueDeg) h -= kHsvMaxHueDeg;
+  if (h < kHsvMinHueDeg) h += kHsvMaxHueDeg;
   h_deg = h;
 }
 
@@ -96,8 +118,7 @@ bool MatchesPixel(uint8_t r, uint8_t g, uint8_t b,
            g <= cfg.g_max && b >= cfg.b_min && b <= cfg.b_max;
   }
   if (cfg.color_space == "luma") {
-    const uint8_t y = static_cast<uint8_t>(
-        (77u * r + 150u * g + 29u * b) >> 8);
+    const uint8_t y = RgbToLumaBt601(r, g, b);
     return y >= cfg.luma_min && y <= cfg.luma_max;
   }
   double h = 0.0;
@@ -169,8 +190,8 @@ void ColorBlobStage::Configure(const nlohmann::json& j) {
     dst = ClampU8(j[key].get<int>());
   };
 
-  read_double("h_min", next.h_min, 0.0, 360.0);
-  read_double("h_max", next.h_max, 0.0, 360.0);
+  read_double("h_min", next.h_min, kHsvMinHueDeg, kHsvMaxHueDeg);
+  read_double("h_max", next.h_max, kHsvMinHueDeg, kHsvMaxHueDeg);
   read_u8("s_min", next.s_min);
   read_u8("s_max", next.s_max);
   read_u8("v_min", next.v_min);
@@ -204,16 +225,18 @@ void ColorBlobStage::Configure(const nlohmann::json& j) {
     if (!j["decimate"].is_number_integer()) {
       throw std::invalid_argument("color.decimate must be an integer");
     }
-    next.decimate =
-        static_cast<uint32_t>(std::clamp(j["decimate"].get<int>(), 1, 8));
+    next.decimate = static_cast<uint32_t>(
+        std::clamp(j["decimate"].get<int>(),
+                   static_cast<int>(kMinColorBlobDecimate),
+                   static_cast<int>(kMaxColorBlobDecimate)));
   }
   if (j.contains("max_detections")) {
     if (!j["max_detections"].is_number_integer() ||
         j["max_detections"].get<int64_t>() < 1) {
       throw std::invalid_argument("color.max_detections must be >= 1");
     }
-    next.max_detections =
-        static_cast<uint32_t>(std::clamp<int64_t>(j["max_detections"].get<int64_t>(), 1, 256));
+    next.max_detections = static_cast<uint32_t>(std::clamp<int64_t>(
+        j["max_detections"].get<int64_t>(), 1, kMaxColorBlobDetections));
   }
 
   std::lock_guard lock(mu_);
@@ -249,7 +272,7 @@ void ColorBlobStage::Process(const StageContext& ctx, FrameResult& in_out) {
       uint8_t r = 0, g = 0, b = 0;
       ReadRgbPixel(row, x, fmt, r, g, b);
       if (MatchesPixel(r, g, b, cfg)) {
-        mask_row[gx] = 1;
+        mask_row[gx] = kMaskUnvisited;
       }
     }
   }
@@ -260,9 +283,9 @@ void ColorBlobStage::Process(const StageContext& ctx, FrameResult& in_out) {
   for (uint32_t sy = 0; sy < gh; ++sy) {
     for (uint32_t sx = 0; sx < gw; ++sx) {
       const uint32_t start_idx = sy * gw + sx;
-      if (mask_scratch_[start_idx] != 1) continue;
+      if (mask_scratch_[start_idx] != kMaskUnvisited) continue;
 
-      mask_scratch_[start_idx] = 2;
+      mask_scratch_[start_idx] = kMaskVisited;
       bfs_queue_.clear();
       bfs_queue_.push_back(start_idx);
 
@@ -286,8 +309,8 @@ void ColorBlobStage::Process(const StageContext& ctx, FrameResult& in_out) {
 
         auto try_push = [&](uint32_t nx, uint32_t ny) {
           const uint32_t nidx = ny * gw + nx;
-          if (mask_scratch_[nidx] == 1) {
-            mask_scratch_[nidx] = 2;
+          if (mask_scratch_[nidx] == kMaskUnvisited) {
+            mask_scratch_[nidx] = kMaskVisited;
             bfs_queue_.push_back(nidx);
           }
         };

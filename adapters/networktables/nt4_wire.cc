@@ -2,63 +2,155 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <random>
 
 namespace vision::nt4 {
 namespace {
 
+constexpr unsigned kBitsPerByte = 8u;
+constexpr uint8_t kByteMask = 0xFFu;
+
+// RFC 3174 SHA-1 constants (used solely for RFC 6455 Sec-WebSocket-Accept).
+constexpr size_t kSha1DigestBytes = 20;
+constexpr size_t kSha1BlockBytes = 64;
+constexpr size_t kSha1PadLengthOffsetBytes = 56;
+constexpr int kSha1ScheduleWords = 80;
+constexpr int kSha1InitialWords = 16;
+constexpr int kSha1StateWords = 5;
+constexpr unsigned kSha1WordBits = 32u;
+constexpr uint8_t kSha1PadMarker = 0x80u;
+constexpr uint32_t kSha1InitH0 = 0x67452301u;
+constexpr uint32_t kSha1InitH1 = 0xEFCDAB89u;
+constexpr uint32_t kSha1InitH2 = 0x98BADCFEu;
+constexpr uint32_t kSha1InitH3 = 0x10325476u;
+constexpr uint32_t kSha1InitH4 = 0xC3D2E1F0u;
+constexpr int kSha1Round1End = 20;
+constexpr int kSha1Round2End = 40;
+constexpr int kSha1Round3End = 60;
+constexpr uint32_t kSha1RoundK0 = 0x5A827999u;
+constexpr uint32_t kSha1RoundK1 = 0x6ED9EBA1u;
+constexpr uint32_t kSha1RoundK2 = 0x8F1BBCDCu;
+constexpr uint32_t kSha1RoundK3 = 0xCA62C1D6u;
+constexpr unsigned kSha1RotateA = 5u;
+constexpr unsigned kSha1RotateB = 30u;
+
+// MessagePack format tags, masks, and fix-encoding limits (msgpack spec).
+constexpr int64_t kMpPosFixintMax = 127;
+constexpr uint8_t kMpPosFixintTagMax = 0x7Fu;
+constexpr int64_t kMpNegFixintMin = -32;
+constexpr uint8_t kMpNegFixintTagMin = 0xE0u;
+constexpr uint8_t kMpFixArrayMask = 0xF0u;
+constexpr uint8_t kMpFixArrayPrefix = 0x90u;
+constexpr uint8_t kMpFixArrayLenMask = 0x0Fu;
+constexpr size_t kMpFixArrayMax = 15;
+constexpr uint8_t kMpFixStrMask = 0xE0u;
+constexpr uint8_t kMpFixStrPrefix = 0xA0u;
+constexpr uint8_t kMpFixStrLenMask = 0x1Fu;
+constexpr size_t kMpFixStrMax = 31;
+constexpr uint8_t kMpFalse = 0xC2u;
+constexpr uint8_t kMpTrue = 0xC3u;
+constexpr uint8_t kMpBin8 = 0xC4u;
+constexpr uint8_t kMpBin16 = 0xC5u;
+constexpr uint8_t kMpBin32 = 0xC6u;
+constexpr uint8_t kMpFloat32 = 0xCAu;
+constexpr uint8_t kMpFloat64 = 0xCBu;
+constexpr uint8_t kMpUint8 = 0xCCu;
+constexpr uint8_t kMpUint16 = 0xCDu;
+constexpr uint8_t kMpUint32 = 0xCEu;
+constexpr uint8_t kMpUint64 = 0xCFu;
+constexpr uint8_t kMpInt8 = 0xD0u;
+constexpr uint8_t kMpInt16 = 0xD1u;
+constexpr uint8_t kMpInt32 = 0xD2u;
+constexpr uint8_t kMpInt64 = 0xD3u;
+constexpr uint8_t kMpStr8 = 0xD9u;
+constexpr uint8_t kMpStr16 = 0xDAu;
+constexpr uint8_t kMpStr32 = 0xDBu;
+constexpr uint8_t kMpArray16 = 0xDCu;
+constexpr uint8_t kMpArray32 = 0xDDu;
+constexpr size_t kNt4DataFrameReserveBytes = 64;
+
+// RFC 4648 Base64 encoding constants.
+constexpr size_t kBase64InputGroupBytes = 3;
+constexpr size_t kBase64OutputGroupChars = 4;
+constexpr uint32_t kBase64SextetMask = 0x3Fu;
+constexpr unsigned kBase64Shift0 = 18u;
+constexpr unsigned kBase64Shift1 = 12u;
+constexpr unsigned kBase64Shift2 = 6u;
+
+// FRC static RoboRIO IPv4 mapping: 10.(team / 100).(team % 100).2.
+constexpr int kTeamNumberOctetDivisor = 100;
+
+// RFC 6455 WebSocket wire framing constants.
+constexpr size_t kWsMinHeaderBytes = 2;
+constexpr size_t kWsMaxHeaderBytes = 14;  // 2 base + 8 ext len + 4 mask
+constexpr uint8_t kWsFinBit = 0x80u;
+constexpr uint8_t kWsMaskBit = 0x80u;
+constexpr uint8_t kWsOpcodeMask = 0x0Fu;
+constexpr uint8_t kWsPayloadLenMask = 0x7Fu;
+constexpr size_t kWsShortPayloadMaxBytes = 125;
+constexpr uint8_t kWsExtendedLen16Marker = 126u;
+constexpr uint8_t kWsExtendedLen64Marker = 127u;
+constexpr size_t kWsMaskKeyBytes = 4;
+constexpr size_t kWsMaskIndexMask = kWsMaskKeyBytes - 1;
+// Deterministic non-cryptographic client masking PRNG seed for local NT4 link.
+constexpr uint32_t kWsMaskPrngSeed = 0x5A17BEEFu;
+
 // Self-contained RFC 3174 SHA-1 for RFC 6455 Sec-WebSocket-Accept.
-std::array<uint8_t, 20> Sha1(const uint8_t* data, size_t len) {
+std::array<uint8_t, kSha1DigestBytes> Sha1(const uint8_t* data, size_t len) {
   auto rol = [](uint32_t v, unsigned bits) noexcept -> uint32_t {
-    return (v << bits) | (v >> (32u - bits));
+    return (v << bits) | (v >> (kSha1WordBits - bits));
   };
 
-  uint32_t h0 = 0x67452301u;
-  uint32_t h1 = 0xEFCDAB89u;
-  uint32_t h2 = 0x98BADCFEu;
-  uint32_t h3 = 0x10325476u;
-  uint32_t h4 = 0xC3D2E1F0u;
+  uint32_t h0 = kSha1InitH0;
+  uint32_t h1 = kSha1InitH1;
+  uint32_t h2 = kSha1InitH2;
+  uint32_t h3 = kSha1InitH3;
+  uint32_t h4 = kSha1InitH4;
 
-  const uint64_t bit_len = static_cast<uint64_t>(len) * 8ULL;
+  const uint64_t bit_len = static_cast<uint64_t>(len) * kBitsPerByte;
   std::vector<uint8_t> msg(data, data + len);
-  msg.push_back(0x80u);
-  while ((msg.size() % 64u) != 56u) msg.push_back(0x00u);
-  for (int i = 7; i >= 0; --i) {
-    msg.push_back(static_cast<uint8_t>((bit_len >> (i * 8)) & 0xFFu));
+  msg.push_back(kSha1PadMarker);
+  while ((msg.size() % kSha1BlockBytes) != kSha1PadLengthOffsetBytes) {
+    msg.push_back(0x00u);
+  }
+  for (int i = static_cast<int>(sizeof(uint64_t)) - 1; i >= 0; --i) {
+    msg.push_back(static_cast<uint8_t>((bit_len >> (i * kBitsPerByte)) & kByteMask));
   }
 
-  for (size_t offset = 0; offset < msg.size(); offset += 64u) {
-    uint32_t w[80];
-    for (int i = 0; i < 16; ++i) {
-      w[i] = (static_cast<uint32_t>(msg[offset + i * 4 + 0]) << 24) |
-             (static_cast<uint32_t>(msg[offset + i * 4 + 1]) << 16) |
-             (static_cast<uint32_t>(msg[offset + i * 4 + 2]) << 8) |
-             (static_cast<uint32_t>(msg[offset + i * 4 + 3]));
+  for (size_t offset = 0; offset < msg.size(); offset += kSha1BlockBytes) {
+    uint32_t w[kSha1ScheduleWords];
+    for (int i = 0; i < kSha1InitialWords; ++i) {
+      const size_t base = offset + static_cast<size_t>(i) * sizeof(uint32_t);
+      w[i] = (static_cast<uint32_t>(msg[base + 0]) << (3u * kBitsPerByte)) |
+             (static_cast<uint32_t>(msg[base + 1]) << (2u * kBitsPerByte)) |
+             (static_cast<uint32_t>(msg[base + 2]) << kBitsPerByte) |
+             (static_cast<uint32_t>(msg[base + 3]));
     }
-    for (int i = 16; i < 80; ++i) {
+    for (int i = kSha1InitialWords; i < kSha1ScheduleWords; ++i) {
       w[i] = rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
     }
 
     uint32_t a = h0, b = h1, c = h2, d = h3, e = h4;
-    for (int i = 0; i < 80; ++i) {
+    for (int i = 0; i < kSha1ScheduleWords; ++i) {
       uint32_t f = 0, k = 0;
-      if (i < 20) {
+      if (i < kSha1Round1End) {
         f = (b & c) | ((~b) & d);
-        k = 0x5A827999u;
-      } else if (i < 40) {
+        k = kSha1RoundK0;
+      } else if (i < kSha1Round2End) {
         f = b ^ c ^ d;
-        k = 0x6ED9EBA1u;
-      } else if (i < 60) {
+        k = kSha1RoundK1;
+      } else if (i < kSha1Round3End) {
         f = (b & c) | (b & d) | (c & d);
-        k = 0x8F1BBCDCu;
+        k = kSha1RoundK2;
       } else {
         f = b ^ c ^ d;
-        k = 0xCA62C1D6u;
+        k = kSha1RoundK3;
       }
-      const uint32_t temp = rol(a, 5) + f + e + k + w[i];
+      const uint32_t temp = rol(a, kSha1RotateA) + f + e + k + w[i];
       e = d;
       d = c;
-      c = rol(b, 30);
+      c = rol(b, kSha1RotateB);
       b = a;
       a = temp;
     }
@@ -69,13 +161,14 @@ std::array<uint8_t, 20> Sha1(const uint8_t* data, size_t len) {
     h4 += e;
   }
 
-  std::array<uint8_t, 20> digest{};
-  const uint32_t hs[5] = {h0, h1, h2, h3, h4};
-  for (int i = 0; i < 5; ++i) {
-    digest[i * 4 + 0] = static_cast<uint8_t>((hs[i] >> 24) & 0xFFu);
-    digest[i * 4 + 1] = static_cast<uint8_t>((hs[i] >> 16) & 0xFFu);
-    digest[i * 4 + 2] = static_cast<uint8_t>((hs[i] >> 8) & 0xFFu);
-    digest[i * 4 + 3] = static_cast<uint8_t>(hs[i] & 0xFFu);
+  std::array<uint8_t, kSha1DigestBytes> digest{};
+  const uint32_t hs[kSha1StateWords] = {h0, h1, h2, h3, h4};
+  for (int i = 0; i < kSha1StateWords; ++i) {
+    const size_t base = static_cast<size_t>(i) * sizeof(uint32_t);
+    digest[base + 0] = static_cast<uint8_t>((hs[i] >> (3u * kBitsPerByte)) & kByteMask);
+    digest[base + 1] = static_cast<uint8_t>((hs[i] >> (2u * kBitsPerByte)) & kByteMask);
+    digest[base + 2] = static_cast<uint8_t>((hs[i] >> kBitsPerByte) & kByteMask);
+    digest[base + 3] = static_cast<uint8_t>(hs[i] & kByteMask);
   }
   return digest;
 }
@@ -83,15 +176,15 @@ std::array<uint8_t, 20> Sha1(const uint8_t* data, size_t len) {
 void AppendLeDouble(std::vector<uint8_t>& out, double v) {
   uint64_t bits = 0;
   std::memcpy(&bits, &v, sizeof(bits));
-  for (int i = 0; i < 8; ++i) {
-    out.push_back(static_cast<uint8_t>((bits >> (i * 8)) & 0xFFu));
+  for (size_t i = 0; i < sizeof(bits); ++i) {
+    out.push_back(static_cast<uint8_t>((bits >> (i * kBitsPerByte)) & kByteMask));
   }
 }
 
 double ReadLeDouble(const uint8_t* p) {
   uint64_t bits = 0;
-  for (int i = 0; i < 8; ++i) {
-    bits |= static_cast<uint64_t>(p[i]) << (i * 8);
+  for (size_t i = 0; i < sizeof(bits); ++i) {
+    bits |= static_cast<uint64_t>(p[i]) << (i * kBitsPerByte);
   }
   double v = 0.0;
   std::memcpy(&v, &bits, sizeof(v));
@@ -101,15 +194,15 @@ double ReadLeDouble(const uint8_t* p) {
 void AppendLeI64(std::vector<uint8_t>& out, int64_t v) {
   uint64_t bits = 0;
   std::memcpy(&bits, &v, sizeof(bits));
-  for (int i = 0; i < 8; ++i) {
-    out.push_back(static_cast<uint8_t>((bits >> (i * 8)) & 0xFFu));
+  for (size_t i = 0; i < sizeof(bits); ++i) {
+    out.push_back(static_cast<uint8_t>((bits >> (i * kBitsPerByte)) & kByteMask));
   }
 }
 
 int64_t ReadLeI64(const uint8_t* p) {
   uint64_t bits = 0;
-  for (int i = 0; i < 8; ++i) {
-    bits |= static_cast<uint64_t>(p[i]) << (i * 8);
+  for (size_t i = 0; i < sizeof(bits); ++i) {
+    bits |= static_cast<uint64_t>(p[i]) << (i * kBitsPerByte);
   }
   int64_t v = 0;
   std::memcpy(&v, &bits, sizeof(v));
@@ -119,15 +212,15 @@ int64_t ReadLeI64(const uint8_t* p) {
 void AppendLeI32(std::vector<uint8_t>& out, int32_t v) {
   uint32_t bits = 0;
   std::memcpy(&bits, &v, sizeof(bits));
-  for (int i = 0; i < 4; ++i) {
-    out.push_back(static_cast<uint8_t>((bits >> (i * 8)) & 0xFFu));
+  for (size_t i = 0; i < sizeof(bits); ++i) {
+    out.push_back(static_cast<uint8_t>((bits >> (i * kBitsPerByte)) & kByteMask));
   }
 }
 
 int32_t ReadLeI32(const uint8_t* p) {
   uint32_t bits = 0;
-  for (int i = 0; i < 4; ++i) {
-    bits |= static_cast<uint32_t>(p[i]) << (i * 8);
+  for (size_t i = 0; i < sizeof(bits); ++i) {
+    bits |= static_cast<uint32_t>(p[i]) << (i * kBitsPerByte);
   }
   int32_t v = 0;
   std::memcpy(&v, &bits, sizeof(v));
@@ -136,65 +229,65 @@ int32_t ReadLeI32(const uint8_t* p) {
 
 // MessagePack big-endian helpers
 void MpWriteU16(std::vector<uint8_t>& out, uint16_t v) {
-  out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
-  out.push_back(static_cast<uint8_t>(v & 0xFFu));
+  out.push_back(static_cast<uint8_t>((v >> kBitsPerByte) & kByteMask));
+  out.push_back(static_cast<uint8_t>(v & kByteMask));
 }
 void MpWriteU32(std::vector<uint8_t>& out, uint32_t v) {
-  for (int i = 3; i >= 0; --i) {
-    out.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+  for (int i = static_cast<int>(sizeof(uint32_t)) - 1; i >= 0; --i) {
+    out.push_back(static_cast<uint8_t>((v >> (i * kBitsPerByte)) & kByteMask));
   }
 }
 void MpWriteU64(std::vector<uint8_t>& out, uint64_t v) {
-  for (int i = 7; i >= 0; --i) {
-    out.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+  for (int i = static_cast<int>(sizeof(uint64_t)) - 1; i >= 0; --i) {
+    out.push_back(static_cast<uint8_t>((v >> (i * kBitsPerByte)) & kByteMask));
   }
 }
 
 void MpWriteInt(std::vector<uint8_t>& out, int64_t v) {
-  if (v >= 0 && v <= 127) {
+  if (v >= 0 && v <= kMpPosFixintMax) {
     out.push_back(static_cast<uint8_t>(v));
-  } else if (v < 0 && v >= -32) {
+  } else if (v < 0 && v >= kMpNegFixintMin) {
     out.push_back(static_cast<uint8_t>(static_cast<int8_t>(v)));
   } else if (v >= 0) {
-    if (v <= 0xFF) {
-      out.push_back(0xCCu);
+    if (v <= std::numeric_limits<uint8_t>::max()) {
+      out.push_back(kMpUint8);
       out.push_back(static_cast<uint8_t>(v));
-    } else if (v <= 0xFFFF) {
-      out.push_back(0xCDu);
+    } else if (v <= std::numeric_limits<uint16_t>::max()) {
+      out.push_back(kMpUint16);
       MpWriteU16(out, static_cast<uint16_t>(v));
-    } else if (v <= 0xFFFFFFFFLL) {
-      out.push_back(0xCEu);
+    } else if (v <= std::numeric_limits<uint32_t>::max()) {
+      out.push_back(kMpUint32);
       MpWriteU32(out, static_cast<uint32_t>(v));
     } else {
-      out.push_back(0xCFu);
+      out.push_back(kMpUint64);
       MpWriteU64(out, static_cast<uint64_t>(v));
     }
   } else {
-    if (v >= -128) {
-      out.push_back(0xD0u);
+    if (v >= std::numeric_limits<int8_t>::min()) {
+      out.push_back(kMpInt8);
       out.push_back(static_cast<uint8_t>(static_cast<int8_t>(v)));
-    } else if (v >= -32768) {
-      out.push_back(0xD1u);
+    } else if (v >= std::numeric_limits<int16_t>::min()) {
+      out.push_back(kMpInt16);
       MpWriteU16(out, static_cast<uint16_t>(static_cast<int16_t>(v)));
-    } else if (v >= INT32_MIN) {
-      out.push_back(0xD2u);
+    } else if (v >= std::numeric_limits<int32_t>::min()) {
+      out.push_back(kMpInt32);
       MpWriteU32(out, static_cast<uint32_t>(static_cast<int32_t>(v)));
     } else {
-      out.push_back(0xD3u);
+      out.push_back(kMpInt64);
       MpWriteU64(out, static_cast<uint64_t>(v));
     }
   }
 }
 
 void MpWriteDouble(std::vector<uint8_t>& out, double v) {
-  out.push_back(0xCBu);
+  out.push_back(kMpFloat64);
   uint64_t bits = 0;
   std::memcpy(&bits, &v, sizeof(bits));
   MpWriteU64(out, bits);
 }
 
 void MpWriteFloat(std::vector<uint8_t>& out, float v) {
-  out.push_back(0xCAu);
+  out.push_back(kMpFloat32);
   uint32_t bits = 0;
   std::memcpy(&bits, &v, sizeof(bits));
   MpWriteU32(out, bits);
@@ -202,16 +295,16 @@ void MpWriteFloat(std::vector<uint8_t>& out, float v) {
 
 void MpWriteString(std::vector<uint8_t>& out, const std::string& s) {
   const size_t n = s.size();
-  if (n <= 31) {
-    out.push_back(static_cast<uint8_t>(0xA0u | n));
-  } else if (n <= 0xFF) {
-    out.push_back(0xD9u);
+  if (n <= kMpFixStrMax) {
+    out.push_back(static_cast<uint8_t>(kMpFixStrPrefix | n));
+  } else if (n <= std::numeric_limits<uint8_t>::max()) {
+    out.push_back(kMpStr8);
     out.push_back(static_cast<uint8_t>(n));
-  } else if (n <= 0xFFFF) {
-    out.push_back(0xDAu);
+  } else if (n <= std::numeric_limits<uint16_t>::max()) {
+    out.push_back(kMpStr16);
     MpWriteU16(out, static_cast<uint16_t>(n));
   } else {
-    out.push_back(0xDBu);
+    out.push_back(kMpStr32);
     MpWriteU32(out, static_cast<uint32_t>(n));
   }
   out.insert(out.end(), s.begin(), s.end());
@@ -219,29 +312,43 @@ void MpWriteString(std::vector<uint8_t>& out, const std::string& s) {
 
 void MpWriteBin(std::vector<uint8_t>& out, const std::vector<uint8_t>& b) {
   const size_t n = b.size();
-  if (n <= 0xFF) {
-    out.push_back(0xC4u);
+  if (n <= std::numeric_limits<uint8_t>::max()) {
+    out.push_back(kMpBin8);
     out.push_back(static_cast<uint8_t>(n));
-  } else if (n <= 0xFFFF) {
-    out.push_back(0xC5u);
+  } else if (n <= std::numeric_limits<uint16_t>::max()) {
+    out.push_back(kMpBin16);
     MpWriteU16(out, static_cast<uint16_t>(n));
   } else {
-    out.push_back(0xC6u);
+    out.push_back(kMpBin32);
     MpWriteU32(out, static_cast<uint32_t>(n));
   }
   out.insert(out.end(), b.begin(), b.end());
 }
 
 void MpWriteArrayHeader(std::vector<uint8_t>& out, size_t n) {
-  if (n <= 15) {
-    out.push_back(static_cast<uint8_t>(0x90u | n));
-  } else if (n <= 0xFFFF) {
-    out.push_back(0xDCu);
+  if (n <= kMpFixArrayMax) {
+    out.push_back(static_cast<uint8_t>(kMpFixArrayPrefix | n));
+  } else if (n <= std::numeric_limits<uint16_t>::max()) {
+    out.push_back(kMpArray16);
     MpWriteU16(out, static_cast<uint16_t>(n));
   } else {
-    out.push_back(0xDDu);
+    out.push_back(kMpArray32);
     MpWriteU32(out, static_cast<uint32_t>(n));
   }
+}
+
+bool IsMpStringTag(uint8_t tag) noexcept {
+  return (tag & kMpFixStrMask) == kMpFixStrPrefix || tag == kMpStr8 ||
+         tag == kMpStr16 || tag == kMpStr32;
+}
+
+bool IsMpBinTag(uint8_t tag) noexcept {
+  return tag == kMpBin8 || tag == kMpBin16 || tag == kMpBin32;
+}
+
+bool IsMpArrayTag(uint8_t tag) noexcept {
+  return (tag & kMpFixArrayMask) == kMpFixArrayPrefix || tag == kMpArray16 ||
+         tag == kMpArray32;
 }
 
 }  // namespace
@@ -249,15 +356,15 @@ void MpWriteArrayHeader(std::vector<uint8_t>& out, size_t n) {
 bool MpReader::ReadArrayLen(size_t& n) {
   if (!Has(1)) return false;
   const uint8_t b = U8();
-  if ((b & 0xF0u) == 0x90u) {
-    n = b & 0x0Fu;
+  if ((b & kMpFixArrayMask) == kMpFixArrayPrefix) {
+    n = b & kMpFixArrayLenMask;
     return true;
   }
-  if (b == 0xDCu && Has(2)) {
+  if (b == kMpArray16 && Has(sizeof(uint16_t))) {
     n = U16();
     return true;
   }
-  if (b == 0xDDu && Has(4)) {
+  if (b == kMpArray32 && Has(sizeof(uint32_t))) {
     n = U32();
     return true;
   }
@@ -267,45 +374,45 @@ bool MpReader::ReadArrayLen(size_t& n) {
 bool MpReader::ReadInt(int64_t& out) {
   if (!Has(1)) return false;
   const uint8_t b = U8();
-  if (b <= 0x7Fu) {
+  if (b <= kMpPosFixintTagMax) {
     out = b;
     return true;
   }
-  if (b >= 0xE0u) {
+  if (b >= kMpNegFixintTagMin) {
     out = static_cast<int8_t>(b);
     return true;
   }
   switch (b) {
-    case 0xCCu:
-      if (!Has(1)) return false;
+    case kMpUint8:
+      if (!Has(sizeof(uint8_t))) return false;
       out = U8();
       return true;
-    case 0xCDu:
-      if (!Has(2)) return false;
+    case kMpUint16:
+      if (!Has(sizeof(uint16_t))) return false;
       out = U16();
       return true;
-    case 0xCEu:
-      if (!Has(4)) return false;
+    case kMpUint32:
+      if (!Has(sizeof(uint32_t))) return false;
       out = U32();
       return true;
-    case 0xCFu:
-      if (!Has(8)) return false;
+    case kMpUint64:
+      if (!Has(sizeof(uint64_t))) return false;
       out = static_cast<int64_t>(U64());
       return true;
-    case 0xD0u:
-      if (!Has(1)) return false;
+    case kMpInt8:
+      if (!Has(sizeof(int8_t))) return false;
       out = static_cast<int8_t>(U8());
       return true;
-    case 0xD1u:
-      if (!Has(2)) return false;
+    case kMpInt16:
+      if (!Has(sizeof(int16_t))) return false;
       out = static_cast<int16_t>(U16());
       return true;
-    case 0xD2u:
-      if (!Has(4)) return false;
+    case kMpInt32:
+      if (!Has(sizeof(int32_t))) return false;
       out = static_cast<int32_t>(U32());
       return true;
-    case 0xD3u:
-      if (!Has(8)) return false;
+    case kMpInt64:
+      if (!Has(sizeof(int64_t))) return false;
       out = static_cast<int64_t>(U64());
       return true;
     default:
@@ -316,16 +423,16 @@ bool MpReader::ReadInt(int64_t& out) {
 bool MpReader::ReadDouble(double& out) {
   if (!Has(1)) return false;
   const uint8_t b = data[pos];
-  if (b == 0xCBu) {
+  if (b == kMpFloat64) {
     pos++;
-    if (!Has(8)) return false;
+    if (!Has(sizeof(double))) return false;
     const uint64_t bits = U64();
     std::memcpy(&out, &bits, sizeof(out));
     return true;
   }
-  if (b == 0xCAu) {
+  if (b == kMpFloat32) {
     pos++;
-    if (!Has(4)) return false;
+    if (!Has(sizeof(float))) return false;
     const uint32_t bits = U32();
     float f = 0.0f;
     std::memcpy(&f, &bits, sizeof(f));
@@ -344,13 +451,13 @@ bool MpReader::ReadString(std::string& out) {
   if (!Has(1)) return false;
   const uint8_t b = U8();
   size_t n = 0;
-  if ((b & 0xE0u) == 0xA0u) {
-    n = b & 0x1Fu;
-  } else if (b == 0xD9u && Has(1)) {
+  if ((b & kMpFixStrMask) == kMpFixStrPrefix) {
+    n = b & kMpFixStrLenMask;
+  } else if (b == kMpStr8 && Has(sizeof(uint8_t))) {
     n = U8();
-  } else if (b == 0xDAu && Has(2)) {
+  } else if (b == kMpStr16 && Has(sizeof(uint16_t))) {
     n = U16();
-  } else if (b == 0xDBu && Has(4)) {
+  } else if (b == kMpStr32 && Has(sizeof(uint32_t))) {
     n = U32();
   } else {
     return false;
@@ -364,45 +471,45 @@ bool MpReader::ReadString(std::string& out) {
 bool MpReader::ReadValue(Nt4Value& out, int32_t hint_type_id) {
   if (!Has(1)) return false;
   const uint8_t b = data[pos];
-  if (b == 0xC2u) {
+  if (b == kMpFalse) {
     pos++;
     out = false;
     return true;
   }
-  if (b == 0xC3u) {
+  if (b == kMpTrue) {
     pos++;
     out = true;
     return true;
   }
-  if (b == 0xCBu) {
+  if (b == kMpFloat64) {
     double d = 0.0;
     if (!ReadDouble(d)) return false;
     out = d;
     return true;
   }
-  if (b == 0xCAu) {
+  if (b == kMpFloat32) {
     pos++;
-    if (!Has(4)) return false;
+    if (!Has(sizeof(float))) return false;
     const uint32_t bits = U32();
     float f = 0.0f;
     std::memcpy(&f, &bits, sizeof(f));
     out = f;
     return true;
   }
-  if ((b & 0xE0u) == 0xA0u || b == 0xD9u || b == 0xDAu || b == 0xDBu) {
+  if (IsMpStringTag(b)) {
     std::string s;
     if (!ReadString(s)) return false;
     out = std::move(s);
     return true;
   }
-  if (b == 0xC4u || b == 0xC5u || b == 0xC6u) {
+  if (IsMpBinTag(b)) {
     pos++;
     size_t n = 0;
-    if (b == 0xC4u && Has(1)) {
+    if (b == kMpBin8 && Has(sizeof(uint8_t))) {
       n = U8();
-    } else if (b == 0xC5u && Has(2)) {
+    } else if (b == kMpBin16 && Has(sizeof(uint16_t))) {
       n = U16();
-    } else if (b == 0xC6u && Has(4)) {
+    } else if (b == kMpBin32 && Has(sizeof(uint32_t))) {
       n = U32();
     } else {
       return false;
@@ -413,7 +520,7 @@ bool MpReader::ReadValue(Nt4Value& out, int32_t hint_type_id) {
     out = std::move(bin);
     return true;
   }
-  if ((b & 0xF0u) == 0x90u || b == 0xDCu || b == 0xDDu) {
+  if (IsMpArrayTag(b)) {
     size_t n = 0;
     if (!ReadArrayLen(n)) return false;
     if (n == 0) {
@@ -428,8 +535,7 @@ bool MpReader::ReadValue(Nt4Value& out, int32_t hint_type_id) {
     }
     if (!Has(n)) return false;
     const uint8_t elem0 = data[pos];
-    if ((elem0 & 0xE0u) == 0xA0u || elem0 == 0xD9u || elem0 == 0xDAu ||
-        elem0 == 0xDBu) {
+    if (IsMpStringTag(elem0)) {
       std::vector<std::string> sarr;
       sarr.reserve(n);
       for (size_t i = 0; i < n; ++i) {
@@ -440,7 +546,7 @@ bool MpReader::ReadValue(Nt4Value& out, int32_t hint_type_id) {
       out = std::move(sarr);
       return true;
     }
-    if (elem0 == 0xCBu || elem0 == 0xCAu) {
+    if (elem0 == kMpFloat64 || elem0 == kMpFloat32) {
       std::vector<double> arr;
       arr.reserve(n);
       for (size_t i = 0; i < n; ++i) {
@@ -473,16 +579,20 @@ std::string Base64Encode(const uint8_t* data, size_t len) {
   static constexpr char kTab[] =
       "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   std::string out;
-  out.reserve(((len + 2) / 3) * 4);
-  for (size_t i = 0; i < len; i += 3) {
+  out.reserve(((len + (kBase64InputGroupBytes - 1)) / kBase64InputGroupBytes) *
+              kBase64OutputGroupChars);
+  for (size_t i = 0; i < len; i += kBase64InputGroupBytes) {
     const uint32_t b0 = data[i];
     const uint32_t b1 = (i + 1 < len) ? data[i + 1] : 0u;
     const uint32_t b2 = (i + 2 < len) ? data[i + 2] : 0u;
-    const uint32_t triple = (b0 << 16) | (b1 << 8) | b2;
-    out.push_back(kTab[(triple >> 18) & 0x3Fu]);
-    out.push_back(kTab[(triple >> 12) & 0x3Fu]);
-    out.push_back((i + 1 < len) ? kTab[(triple >> 6) & 0x3Fu] : '=');
-    out.push_back((i + 2 < len) ? kTab[triple & 0x3Fu] : '=');
+    const uint32_t triple =
+        (b0 << (2u * kBitsPerByte)) | (b1 << kBitsPerByte) | b2;
+    out.push_back(kTab[(triple >> kBase64Shift0) & kBase64SextetMask]);
+    out.push_back(kTab[(triple >> kBase64Shift1) & kBase64SextetMask]);
+    out.push_back((i + 1 < len)
+                      ? kTab[(triple >> kBase64Shift2) & kBase64SextetMask]
+                      : '=');
+    out.push_back((i + 2 < len) ? kTab[triple & kBase64SextetMask] : '=');
   }
   return out;
 }
@@ -501,8 +611,8 @@ std::string ComputeWebSocketAcceptKey(std::string_view client_key) {
 
 std::string TeamNumberToRoboRioIp(int team_number) {
   if (team_number <= 0) return "127.0.0.1";
-  const int hi = team_number / 100;
-  const int lo = team_number % 100;
+  const int hi = team_number / kTeamNumberOctetDivisor;
+  const int lo = team_number % kTeamNumberOctetDivisor;
   return "10." + std::to_string(hi) + "." + std::to_string(lo) + ".2";
 }
 
@@ -526,20 +636,20 @@ std::string SanitizeNt4TopicSegment(std::string_view raw) {
 
 std::vector<uint8_t> EncodeWpilibRotation2dStruct(double yaw_rad) {
   std::vector<uint8_t> out;
-  out.reserve(8);
+  out.reserve(kWpilibRotation2dBytes);
   AppendLeDouble(out, yaw_rad);
   return out;
 }
 
 std::optional<double> DecodeWpilibRotation2dStruct(const uint8_t* data,
                                                    size_t len) {
-  if (!data || len < 8) return std::nullopt;
+  if (!data || len < kWpilibRotation2dBytes) return std::nullopt;
   return ReadLeDouble(data);
 }
 
 std::vector<uint8_t> EncodeWpilibPose2dStruct(const Pose2d& p) {
   std::vector<uint8_t> out;
-  out.reserve(24);
+  out.reserve(kWpilibPose2dBytes);
   AppendLeDouble(out, p.x_m);
   AppendLeDouble(out, p.y_m);
   AppendLeDouble(out, p.yaw_rad);
@@ -548,7 +658,7 @@ std::vector<uint8_t> EncodeWpilibPose2dStruct(const Pose2d& p) {
 
 std::vector<uint8_t> EncodeWpilibPose3dStruct(const Pose3d& p) {
   std::vector<uint8_t> out;
-  out.reserve(56);
+  out.reserve(kWpilibPose3dBytes);
   AppendLeDouble(out, p.x_m);
   AppendLeDouble(out, p.y_m);
   AppendLeDouble(out, p.z_m);
@@ -560,17 +670,21 @@ std::vector<uint8_t> EncodeWpilibPose3dStruct(const Pose3d& p) {
 }
 
 std::optional<Pose2d> DecodeWpilibPose2dStruct(const uint8_t* data, size_t len) {
-  if (!data || len < 24) return std::nullopt;
-  return Pose2d{ReadLeDouble(data + 0), ReadLeDouble(data + 8),
-                ReadLeDouble(data + 16)};
+  if (!data || len < kWpilibPose2dBytes) return std::nullopt;
+  return Pose2d{ReadLeDouble(data + kWpilibPose2dXOffset),
+                ReadLeDouble(data + kWpilibPose2dYOffset),
+                ReadLeDouble(data + kWpilibPose2dYawOffset)};
 }
 
 std::optional<Pose3d> DecodeWpilibPose3dStruct(const uint8_t* data, size_t len) {
-  if (!data || len < 56) return std::nullopt;
-  return Pose3d{ReadLeDouble(data + 0),  ReadLeDouble(data + 8),
-                ReadLeDouble(data + 16), ReadLeDouble(data + 24),
-                ReadLeDouble(data + 32), ReadLeDouble(data + 40),
-                ReadLeDouble(data + 48)};
+  if (!data || len < kWpilibPose3dBytes) return std::nullopt;
+  return Pose3d{ReadLeDouble(data + kWpilibPose3dXOffset),
+                ReadLeDouble(data + kWpilibPose3dYOffset),
+                ReadLeDouble(data + kWpilibPose3dZOffset),
+                ReadLeDouble(data + kWpilibPose3dQwOffset),
+                ReadLeDouble(data + kWpilibPose3dQxOffset),
+                ReadLeDouble(data + kWpilibPose3dQyOffset),
+                ReadLeDouble(data + kWpilibPose3dQzOffset)};
 }
 
 std::vector<uint8_t> EncodeWpilibVisionObservationStruct(
@@ -603,16 +717,23 @@ std::optional<VisionObservationWire> DecodeWpilibVisionObservationStruct(
   if (!data || len < kVisionObservationWireBytes) return std::nullopt;
   VisionObservationWire obs;
   obs.capture_time_us = ReadLeI64(data + kVisionObservationCaptureTimeOffset);
-  obs.pose_x_m = ReadLeDouble(data + kVisionObservationPoseOffset + 0);
-  obs.pose_y_m = ReadLeDouble(data + kVisionObservationPoseOffset + 8);
-  obs.pose_z_m = ReadLeDouble(data + kVisionObservationPoseOffset + 16);
-  obs.pose_qw = ReadLeDouble(data + kVisionObservationPoseOffset + 24);
-  obs.pose_qx = ReadLeDouble(data + kVisionObservationPoseOffset + 32);
-  obs.pose_qy = ReadLeDouble(data + kVisionObservationPoseOffset + 40);
-  obs.pose_qz = ReadLeDouble(data + kVisionObservationPoseOffset + 48);
-  obs.std_x_m = ReadLeDouble(data + kVisionObservationStdDevsOffset + 0);
-  obs.std_y_m = ReadLeDouble(data + kVisionObservationStdDevsOffset + 8);
-  obs.std_yaw_rad = ReadLeDouble(data + kVisionObservationStdDevsOffset + 16);
+  obs.pose_x_m =
+      ReadLeDouble(data + kVisionObservationPoseOffset + kWpilibPose3dXOffset);
+  obs.pose_y_m =
+      ReadLeDouble(data + kVisionObservationPoseOffset + kWpilibPose3dYOffset);
+  obs.pose_z_m =
+      ReadLeDouble(data + kVisionObservationPoseOffset + kWpilibPose3dZOffset);
+  obs.pose_qw =
+      ReadLeDouble(data + kVisionObservationPoseOffset + kWpilibPose3dQwOffset);
+  obs.pose_qx =
+      ReadLeDouble(data + kVisionObservationPoseOffset + kWpilibPose3dQxOffset);
+  obs.pose_qy =
+      ReadLeDouble(data + kVisionObservationPoseOffset + kWpilibPose3dQyOffset);
+  obs.pose_qz =
+      ReadLeDouble(data + kVisionObservationPoseOffset + kWpilibPose3dQzOffset);
+  obs.std_x_m = ReadLeDouble(data + kVisionObservationStdXOffset);
+  obs.std_y_m = ReadLeDouble(data + kVisionObservationStdYOffset);
+  obs.std_yaw_rad = ReadLeDouble(data + kVisionObservationStdYawOffset);
   obs.ambiguity = ReadLeDouble(data + kVisionObservationAmbiguityOffset);
   obs.tag_count = ReadLeI32(data + kVisionObservationTagCountOffset);
   for (size_t i = 0; i < kVisionObservationMaxTags; ++i) {
@@ -627,8 +748,8 @@ std::optional<VisionObservationWire> DecodeWpilibVisionObservationStruct(
 
 std::vector<uint8_t> EncodeNt4DataFrame(const Nt4BinaryFrame& frame) {
   std::vector<uint8_t> out;
-  out.reserve(64);
-  MpWriteArrayHeader(out, 4);
+  out.reserve(kNt4DataFrameReserveBytes);
+  MpWriteArrayHeader(out, kNt4DataFrameElements);
   MpWriteInt(out, frame.topic_id);
   MpWriteInt(out, frame.timestamp_us);
   MpWriteInt(out, frame.type_id);
@@ -636,7 +757,7 @@ std::vector<uint8_t> EncodeNt4DataFrame(const Nt4BinaryFrame& frame) {
       [&](const auto& val) {
         using T = std::decay_t<decltype(val)>;
         if constexpr (std::is_same_v<T, bool>) {
-          out.push_back(val ? 0xC3u : 0xC2u);
+          out.push_back(val ? kMpTrue : kMpFalse);
         } else if constexpr (std::is_same_v<T, double>) {
           MpWriteDouble(out, val);
         } else if constexpr (std::is_same_v<T, int64_t>) {
@@ -668,7 +789,9 @@ bool DecodeNt4DataFrames(const uint8_t* data, size_t len,
   MpReader r{data, len, 0};
   while (r.pos < r.len) {
     size_t arr_len = 0;
-    if (!r.ReadArrayLen(arr_len) || arr_len != 4) return false;
+    if (!r.ReadArrayLen(arr_len) || arr_len != kNt4DataFrameElements) {
+      return false;
+    }
     Nt4BinaryFrame f;
     int64_t type_id = 0;
     if (!r.ReadInt(f.topic_id) || !r.ReadInt(f.timestamp_us) ||
@@ -685,35 +808,36 @@ bool DecodeNt4DataFrames(const uint8_t* data, size_t len,
 std::vector<uint8_t> EncodeWsFrame(WsOpcode opcode, const uint8_t* payload,
                                    size_t len, bool masked) {
   std::vector<uint8_t> out;
-  out.reserve(len + 14);
-  out.push_back(static_cast<uint8_t>(0x80u | static_cast<uint8_t>(opcode)));
-  const uint8_t mask_bit = masked ? 0x80u : 0x00u;
-  if (len <= 125) {
+  out.reserve(len + kWsMaxHeaderBytes);
+  out.push_back(static_cast<uint8_t>(kWsFinBit | static_cast<uint8_t>(opcode)));
+  const uint8_t mask_bit = masked ? kWsMaskBit : 0x00u;
+  if (len <= kWsShortPayloadMaxBytes) {
     out.push_back(static_cast<uint8_t>(mask_bit | len));
-  } else if (len <= 0xFFFF) {
-    out.push_back(static_cast<uint8_t>(mask_bit | 126u));
-    out.push_back(static_cast<uint8_t>((len >> 8) & 0xFFu));
-    out.push_back(static_cast<uint8_t>(len & 0xFFu));
+  } else if (len <= std::numeric_limits<uint16_t>::max()) {
+    out.push_back(static_cast<uint8_t>(mask_bit | kWsExtendedLen16Marker));
+    out.push_back(static_cast<uint8_t>((len >> kBitsPerByte) & kByteMask));
+    out.push_back(static_cast<uint8_t>(len & kByteMask));
   } else {
-    out.push_back(static_cast<uint8_t>(mask_bit | 127u));
-    for (int i = 7; i >= 0; --i) {
-      out.push_back(static_cast<uint8_t>((static_cast<uint64_t>(len) >> (i * 8)) & 0xFFu));
+    out.push_back(static_cast<uint8_t>(mask_bit | kWsExtendedLen64Marker));
+    for (int i = static_cast<int>(sizeof(uint64_t)) - 1; i >= 0; --i) {
+      out.push_back(static_cast<uint8_t>(
+          (static_cast<uint64_t>(len) >> (i * kBitsPerByte)) & kByteMask));
     }
   }
   if (masked) {
-    thread_local std::mt19937 rng{0x5A17BEEFu};
+    thread_local std::mt19937 rng{kWsMaskPrngSeed};
     const uint32_t m = rng();
-    const uint8_t mask[4] = {
-        static_cast<uint8_t>((m >> 24) & 0xFFu),
-        static_cast<uint8_t>((m >> 16) & 0xFFu),
-        static_cast<uint8_t>((m >> 8) & 0xFFu),
-        static_cast<uint8_t>(m & 0xFFu),
+    const uint8_t mask[kWsMaskKeyBytes] = {
+        static_cast<uint8_t>((m >> (3u * kBitsPerByte)) & kByteMask),
+        static_cast<uint8_t>((m >> (2u * kBitsPerByte)) & kByteMask),
+        static_cast<uint8_t>((m >> kBitsPerByte) & kByteMask),
+        static_cast<uint8_t>(m & kByteMask),
     };
-    out.insert(out.end(), mask, mask + 4);
+    out.insert(out.end(), mask, mask + kWsMaskKeyBytes);
     const size_t base = out.size();
     out.resize(base + len);
     for (size_t i = 0; i < len; ++i) {
-      out[base + i] = payload[i] ^ mask[i & 3u];
+      out[base + i] = payload[i] ^ mask[i & kWsMaskIndexMask];
     }
   } else if (len > 0) {
     out.insert(out.end(), payload, payload + len);
@@ -722,40 +846,43 @@ std::vector<uint8_t> EncodeWsFrame(WsOpcode opcode, const uint8_t* payload,
 }
 
 bool TryDecodeWsFrame(std::vector<uint8_t>& buffer, WsFrame& out) {
-  if (buffer.size() < 2) return false;
+  if (buffer.size() < kWsMinHeaderBytes) return false;
   const uint8_t b0 = buffer[0];
   const uint8_t b1 = buffer[1];
-  const bool masked = (b1 & 0x80u) != 0;
-  uint64_t plen = b1 & 0x7Fu;
-  size_t off = 2;
-  if (plen == 126) {
-    if (buffer.size() - off < 2) return false;
-    plen = (static_cast<uint64_t>(buffer[off]) << 8) | buffer[off + 1];
-    off += 2;
-  } else if (plen == 127) {
-    if (buffer.size() - off < 8) return false;
+  const bool masked = (b1 & kWsMaskBit) != 0;
+  uint64_t plen = b1 & kWsPayloadLenMask;
+  size_t off = kWsMinHeaderBytes;
+  if (plen == kWsExtendedLen16Marker) {
+    if (buffer.size() - off < sizeof(uint16_t)) return false;
+    plen = (static_cast<uint64_t>(buffer[off]) << kBitsPerByte) | buffer[off + 1];
+    off += sizeof(uint16_t);
+  } else if (plen == kWsExtendedLen64Marker) {
+    if (buffer.size() - off < sizeof(uint64_t)) return false;
     plen = 0;
-    for (int i = 0; i < 8; ++i) plen = (plen << 8) | buffer[off + i];
-    off += 8;
+    for (size_t i = 0; i < sizeof(uint64_t); ++i) {
+      plen = (plen << kBitsPerByte) | buffer[off + i];
+    }
+    off += sizeof(uint64_t);
   }
   if (plen > kMaxWsPayloadBytes) {
     buffer.clear();
     return false;
   }
-  uint8_t mask[4] = {0, 0, 0, 0};
+  uint8_t mask[kWsMaskKeyBytes] = {0, 0, 0, 0};
   if (masked) {
-    if (buffer.size() - off < 4) return false;
-    std::memcpy(mask, buffer.data() + off, 4);
-    off += 4;
+    if (buffer.size() - off < kWsMaskKeyBytes) return false;
+    std::memcpy(mask, buffer.data() + off, kWsMaskKeyBytes);
+    off += kWsMaskKeyBytes;
   }
   if (off > buffer.size() || plen > buffer.size() - off) return false;
 
   const size_t payload_len = static_cast<size_t>(plen);
-  out.fin = (b0 & 0x80u) != 0;
-  out.opcode = static_cast<WsOpcode>(b0 & 0x0Fu);
+  out.fin = (b0 & kWsFinBit) != 0;
+  out.opcode = static_cast<WsOpcode>(b0 & kWsOpcodeMask);
   out.payload.resize(payload_len);
   for (size_t i = 0; i < payload_len; ++i) {
-    out.payload[i] = masked ? (buffer[off + i] ^ mask[i & 3u]) : buffer[off + i];
+    out.payload[i] =
+        masked ? (buffer[off + i] ^ mask[i & kWsMaskIndexMask]) : buffer[off + i];
   }
   buffer.erase(buffer.begin(),
                buffer.begin() + static_cast<std::ptrdiff_t>(off + payload_len));

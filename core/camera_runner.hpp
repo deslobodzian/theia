@@ -19,6 +19,15 @@
 
 namespace vision {
 
+// Default CameraRunner stall, startup grace, reconnect backoff, and shutdown
+// timeouts.
+inline constexpr int64_t kDefaultCameraFrameTimeoutNs = kStaleFrameThresholdNs;
+inline constexpr int64_t kDefaultFirstFrameTimeoutNs = 3LL * kNsPerS;
+inline constexpr int64_t kDefaultStartupGraceNs = 5LL * kNsPerS;
+inline constexpr int64_t kDefaultFirstRetryNs = 100LL * kNsPerMs;
+inline constexpr int64_t kDefaultMaxRetryNs = 1LL * kNsPerS;
+inline constexpr int kDefaultCameraStopTimeoutMs = 4000;
+
 struct CameraRunnerUpdate {
   FrameResult result;
   uint64_t frames_captured{0};
@@ -90,12 +99,12 @@ class CameraRunner {
     bool auto_record{false};
     bool enabled{true};
     bool manage_source_reconnect{false};
-    int64_t frame_timeout_ns{500'000'000LL};
-    int64_t first_frame_timeout_ns{3'000'000'000LL};
-    int64_t startup_grace_ns{5'000'000'000LL};
-    int64_t first_retry_ns{100'000'000LL};
-    int64_t max_retry_ns{1'000'000'000LL};
-    int stop_timeout_ms{4000};
+    int64_t frame_timeout_ns{kDefaultCameraFrameTimeoutNs};
+    int64_t first_frame_timeout_ns{kDefaultFirstFrameTimeoutNs};
+    int64_t startup_grace_ns{kDefaultStartupGraceNs};
+    int64_t first_retry_ns{kDefaultFirstRetryNs};
+    int64_t max_retry_ns{kDefaultMaxRetryNs};
+    int stop_timeout_ms{kDefaultCameraStopTimeoutMs};
     ThreadInitHook on_worker_start{};
   };
 

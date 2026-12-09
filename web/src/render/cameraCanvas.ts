@@ -1,7 +1,16 @@
 import type {CameraFrameBuffer} from '../store/visionStore';
 import {
+  CALIBRATION_CELL_COVERED_SAMPLES,
+  CALIBRATION_GRID_CELLS,
+  CALIBRATION_GRID_DIM,
+  DEFAULT_STREAM_HEIGHT_PX,
+  DEFAULT_STREAM_WIDTH_PX,
+  DEG_TO_RAD,
   getCameraDisplayRotationDeg,
+  HIGH_AMBIGUITY_RATIO_THRESHOLD,
   isCameraUpsideDown,
+  MS_PER_S,
+  STALE_FRAME_THRESHOLD_MS,
   type CameraDisplayRotation,
   type CameraState,
   type FrameResult,
@@ -33,6 +42,27 @@ interface Rect {
 const MONO_FONT = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
 const SANS_FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
 
+// Canvas geometry, overlay layout, and animation constants.
+const ASPECT_MATCH_EPSILON = 0.015; // Avoid hairline letterbox bars for near-matching aspect ratios
+const AGE_COARSE_SECONDS_THRESHOLD_MS = 10_000; // Switch from 2-decimal to 1-decimal seconds >= 10 s
+const RGBA_CHANNELS = 4;
+const GRAY8_ALPHA_OPAQUE = 255;
+const DEFAULT_PILL_OVERLAP_PAD_PX = 3;
+const PILL_MARGIN_PX = 4;
+const PILL_RADIUS_PX = 4;
+const PILL_STACK_GAP_PX = 4;
+const PILL_NUDGE_LEADER_RATIO = 0.65;
+const QUAD_CORNER_COUNT = 4;
+const QUAD_CORNER_COORDS = QUAD_CORNER_COUNT * 2;
+const PLACEHOLDER_GRID_STEP_COMPACT_PX = 32;
+const PLACEHOLDER_GRID_STEP_DETAIL_PX = 48;
+const CROSSHAIR_ARM_PX = 18;
+const CROSSHAIR_RADIUS_PX = 7;
+const IDENTIFY_PULSE_BASE_ALPHA = 0.55;
+const IDENTIFY_PULSE_AMP_ALPHA = 0.45;
+const IDENTIFY_PULSE_RAD_PER_MS = 0.012;
+const TAG_HIT_PADDING_PX = 14; // Generous touch radius around tag quads for canvas click hit-testing
+
 export function computeFitRect(
   canvasW: number,
   canvasH: number,
@@ -47,7 +77,7 @@ export function computeFitRect(
   }
   const canvasAspect = canvasW / Math.max(1, canvasH);
   const srcAspect = effW / effH;
-  if (Math.abs(canvasAspect - srcAspect) < 0.015) {
+  if (Math.abs(canvasAspect - srcAspect) < ASPECT_MATCH_EPSILON) {
     return {x: 0, y: 0, w: canvasW, h: canvasH};
   }
   if (canvasAspect > srcAspect) {
@@ -120,8 +150,8 @@ export function canvasPointToSourcePoint(
 }
 
 function formatAgeMs(ageMs: number): string {
-  if (ageMs >= 10000) return `${(ageMs / 1000).toFixed(1)} s`;
-  if (ageMs >= 1000) return `${(ageMs / 1000).toFixed(2)} s`;
+  if (ageMs >= AGE_COARSE_SECONDS_THRESHOLD_MS) return `${(ageMs / MS_PER_S).toFixed(1)} s`;
+  if (ageMs >= MS_PER_S) return `${(ageMs / MS_PER_S).toFixed(2)} s`;
   return `${Math.round(ageMs)} ms`;
 }
 
@@ -164,12 +194,12 @@ function syncBufferScratchCanvas(buf: CameraFrameBuffer): HTMLCanvasElement | nu
     }
     const dst = buf.imageData.data;
     const n = width * height;
-    for (let i = 0, j = 0; i < n; i++, j += 4) {
+    for (let i = 0, j = 0; i < n; i++, j += RGBA_CHANNELS) {
       const g = pixels[i];
       dst[j] = g;
       dst[j + 1] = g;
       dst[j + 2] = g;
-      dst[j + 3] = 255;
+      dst[j + 3] = GRAY8_ALPHA_OPAQUE;
     }
     sctx.putImageData(buf.imageData, 0, 0);
     buf.lastUploadedPixelVersion = buf.pixelVersion;
@@ -200,7 +230,7 @@ function drawRoundedRect(
   ctx.closePath();
 }
 
-function rectsOverlap(a: Rect, b: Rect, pad = 3): boolean {
+function rectsOverlap(a: Rect, b: Rect, pad = DEFAULT_PILL_OVERLAP_PAD_PX): boolean {
   return (
     a.x < b.x + b.w + pad &&
     a.x + a.w + pad > b.x &&
@@ -230,20 +260,20 @@ function drawPill(
   const bh = Math.ceil(fontSize + padY * 2);
 
   const clampX = (x: number) =>
-    Math.max(bounds.x + 4, Math.min(bounds.x + bounds.w - bw - 4, x));
+    Math.max(bounds.x + PILL_MARGIN_PX, Math.min(bounds.x + bounds.w - bw - PILL_MARGIN_PX, x));
   const clampY = (y: number) =>
-    Math.max(bounds.y + 4, Math.min(bounds.y + bounds.h - bh - 4, y));
+    Math.max(bounds.y + PILL_MARGIN_PX, Math.min(bounds.y + bounds.h - bh - PILL_MARGIN_PX, y));
 
   const rx = clampX(centerX - bw * 0.5);
   let ry = clampY(centerY - bh * 0.5);
 
   if (placedRects && placedRects.length > 0) {
-    const step = bh + 4;
+    const step = bh + PILL_STACK_GAP_PX;
     const offsets = [0, -step, step, -2 * step, 2 * step, -3 * step, 3 * step, -4 * step, 4 * step];
     for (const dy of offsets) {
       const candY = clampY(centerY - bh * 0.5 + dy);
       const cand: Rect = {x: rx, y: candY, w: bw, h: bh};
-      if (!placedRects.some((r) => rectsOverlap(cand, r, 3))) {
+      if (!placedRects.some((r) => rectsOverlap(cand, r, DEFAULT_PILL_OVERLAP_PAD_PX))) {
         ry = candY;
         break;
       }
@@ -257,7 +287,7 @@ function drawPill(
 
   // Draw crisp leader tick if pill was nudged away from anchor center
   const pillMidY = ry + bh * 0.5;
-  if (placedRects && Math.abs(pillMidY - centerY) > bh * 0.65) {
+  if (placedRects && Math.abs(pillMidY - centerY) > bh * PILL_NUDGE_LEADER_RATIO) {
     const edgeY = pillMidY < centerY ? ry + bh : ry;
     ctx.save();
     ctx.strokeStyle = borderColor ?? 'rgba(255, 255, 255, 0.75)';
@@ -269,7 +299,7 @@ function drawPill(
     ctx.restore();
   }
 
-  drawRoundedRect(ctx, rx, ry, bw, bh, 4);
+  drawRoundedRect(ctx, rx, ry, bw, bh, PILL_RADIUS_PX);
   ctx.fillStyle = bgColor;
   ctx.fill();
   if (borderColor) {
@@ -286,21 +316,21 @@ function drawPill(
 }
 
 function normalizeCoverageGrid(raw: unknown): number[] {
-  if (!Array.isArray(raw)) return [0, 0, 0, 0, 0, 0, 0, 0, 0];
-  if (raw.length === 9 && typeof raw[0] === 'number') {
+  if (!Array.isArray(raw)) return new Array<number>(CALIBRATION_GRID_CELLS).fill(0);
+  if (raw.length === CALIBRATION_GRID_CELLS && typeof raw[0] === 'number') {
     return raw as number[];
   }
-  if (raw.length === 3 && Array.isArray(raw[0])) {
+  if (raw.length === CALIBRATION_GRID_DIM && Array.isArray(raw[0])) {
     const flat: number[] = [];
     for (const row of raw as number[][]) {
       for (const v of row) flat.push(Number(v ?? 0));
     }
-    while (flat.length < 9) flat.push(0);
-    return flat.slice(0, 9);
+    while (flat.length < CALIBRATION_GRID_CELLS) flat.push(0);
+    return flat.slice(0, CALIBRATION_GRID_CELLS);
   }
   const out = raw.map((v) => Number(v ?? 0));
-  while (out.length < 9) out.push(0);
-  return out.slice(0, 9);
+  while (out.length < CALIBRATION_GRID_CELLS) out.push(0);
+  return out.slice(0, CALIBRATION_GRID_CELLS);
 }
 
 function drawCalibrationOverlay(
@@ -314,30 +344,31 @@ function drawCalibrationOverlay(
   if (!sess?.active) return;
 
   const grid = normalizeCoverageGrid(sess.coverage_grid);
-  const cellW = videoRect.w / 3;
-  const cellH = videoRect.h / 3;
+  const cellW = videoRect.w / CALIBRATION_GRID_DIM;
+  const cellH = videoRect.h / CALIBRATION_GRID_DIM;
+  const maxIdx = CALIBRATION_GRID_DIM - 1;
 
   ctx.save();
-  for (let r = 0; r < 3; r++) {
-    for (let c = 0; c < 3; c++) {
-      const idx = r * 3 + c;
+  for (let r = 0; r < CALIBRATION_GRID_DIM; r++) {
+    for (let c = 0; c < CALIBRATION_GRID_DIM; c++) {
+      const idx = r * CALIBRATION_GRID_DIM + c;
       const count = grid[idx] ?? 0;
       let displayC = c;
       let displayR = r;
       if (rotDeg === 90) {
-        displayC = 2 - r;
+        displayC = maxIdx - r;
         displayR = c;
       } else if (rotDeg === 180) {
-        displayC = 2 - c;
-        displayR = 2 - r;
+        displayC = maxIdx - c;
+        displayR = maxIdx - r;
       } else if (rotDeg === 270) {
         displayC = r;
-        displayR = 2 - c;
+        displayR = maxIdx - c;
       }
       const x = videoRect.x + displayC * cellW;
       const y = videoRect.y + displayR * cellH;
 
-      if (count >= 2) {
+      if (count >= CALIBRATION_CELL_COVERED_SAMPLES) {
         ctx.fillStyle = 'rgba(45, 212, 168, 0.16)';
         ctx.strokeStyle = '#2DD4A8';
         ctx.setLineDash([]);
@@ -356,9 +387,9 @@ function drawCalibrationOverlay(
       ctx.strokeRect(x + 2, y + 2, cellW - 4, cellH - 4);
 
       if (!compact) {
-        const label = count >= 2 ? `OK (${count})` : `${count}`;
+        const label = count >= CALIBRATION_CELL_COVERED_SAMPLES ? `OK (${count})` : `${count}`;
         const bg =
-          count >= 2
+          count >= CALIBRATION_CELL_COVERED_SAMPLES
             ? 'rgba(10, 122, 89, 0.92)'
             : count === 1
               ? 'rgba(180, 83, 9, 0.92)'
@@ -477,13 +508,13 @@ function drawTagOverlay(
   const isHighAmbiguity =
     !isUnknown &&
     (tag.reject_reason === 'ambiguity' ||
-      tag.ambiguity > 0.2 ||
+      tag.ambiguity > HIGH_AMBIGUITY_RATIO_THRESHOLD ||
       (tag.valid && result.pose_trust === 'high_ambiguity'));
   const isRejected = !isUnknown && !isHighAmbiguity && !tag.valid;
   if (isRejected && !options.showRejected) return;
 
   const c = tag.corners_px;
-  if (!c || c.length < 8) return;
+  if (!c || c.length < QUAD_CORNER_COORDS) return;
 
   const isSingleTag =
     !isUnknown &&
@@ -565,7 +596,7 @@ function drawTagOverlay(
     ctx.font = `700 11px ${MONO_FONT}`;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'bottom';
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < QUAD_CORNER_COUNT; i++) {
       const [px, py] = pts[i];
       ctx.beginPath();
       ctx.arc(px, py, 3.5, 0, Math.PI * 2);
@@ -691,19 +722,19 @@ export function renderCameraCanvas(
   if (cw <= 0 || ch <= 0) return;
 
   const compact = Boolean(options.compact);
-  const staleThreshold = options.staleThresholdMs ?? 500;
+  const staleThreshold = options.staleThresholdMs ?? STALE_FRAME_THRESHOLD_MS;
   const result = cameraBuffer?.result ?? cameraState?.latest_result ?? null;
 
   const srcW =
     cameraBuffer?.sourceWidth ||
     result?.width ||
     cameraState?.negotiated_mode.width ||
-    1280;
+    DEFAULT_STREAM_WIDTH_PX;
   const srcH =
     cameraBuffer?.sourceHeight ||
     result?.height ||
     cameraState?.negotiated_mode.height ||
-    720;
+    DEFAULT_STREAM_HEIGHT_PX;
 
   // Matte instrument background
   ctx.fillStyle = '#11161D';
@@ -725,7 +756,7 @@ export function renderCameraCanvas(
       ctx.save();
       if (rotDeg !== 0) {
         ctx.translate(vcx, vcy);
-        ctx.rotate((rotDeg * Math.PI) / 180);
+        ctx.rotate(rotDeg * DEG_TO_RAD);
         ctx.translate(-vcx, -vcy);
       }
       ctx.imageSmoothingEnabled = true;
@@ -749,7 +780,7 @@ export function renderCameraCanvas(
         ctx.save();
         if (rotDeg !== 0) {
           ctx.translate(vcx, vcy);
-          ctx.rotate((rotDeg * Math.PI) / 180);
+          ctx.rotate(rotDeg * DEG_TO_RAD);
           ctx.translate(-vcx, -vcy);
         }
         ctx.imageSmoothingEnabled = true;
@@ -773,7 +804,9 @@ export function renderCameraCanvas(
     // Subtle neutral grid placeholder before first frame arrives
     ctx.strokeStyle = 'rgba(152, 166, 184, 0.10)';
     ctx.lineWidth = 1;
-    const step = compact ? 32 : 48;
+    const step = compact
+      ? PLACEHOLDER_GRID_STEP_COMPACT_PX
+      : PLACEHOLDER_GRID_STEP_DETAIL_PX;
     ctx.beginPath();
     for (let x = videoRect.x + step; x < videoRect.x + videoRect.w; x += step) {
       ctx.moveTo(x, videoRect.y);
@@ -793,19 +826,19 @@ export function renderCameraCanvas(
     ctx.save();
     if (rotDeg !== 0) {
       ctx.translate(cx, cy);
-      ctx.rotate((rotDeg * Math.PI) / 180);
+      ctx.rotate(rotDeg * DEG_TO_RAD);
       ctx.translate(-cx, -cy);
     }
     ctx.strokeStyle = 'rgba(233, 238, 244, 0.55)';
     ctx.lineWidth = 1.25;
     ctx.beginPath();
-    ctx.moveTo(cx - 18, cy);
-    ctx.lineTo(cx + 18, cy);
-    ctx.moveTo(cx, cy - 18);
-    ctx.lineTo(cx, cy + 18);
+    ctx.moveTo(cx - CROSSHAIR_ARM_PX, cy);
+    ctx.lineTo(cx + CROSSHAIR_ARM_PX, cy);
+    ctx.moveTo(cx, cy - CROSSHAIR_ARM_PX);
+    ctx.lineTo(cx, cy + CROSSHAIR_ARM_PX);
     ctx.stroke();
     ctx.beginPath();
-    ctx.arc(cx, cy, 7, 0, Math.PI * 2);
+    ctx.arc(cx, cy, CROSSHAIR_RADIUS_PX, 0, Math.PI * 2);
     ctx.stroke();
     ctx.restore();
   }
@@ -1042,7 +1075,8 @@ export function renderCameraCanvas(
     ctx.save();
     const pulse = options.reducedMotion
       ? 1.0
-      : 0.55 + 0.45 * Math.sin(nowMs * 0.012);
+      : IDENTIFY_PULSE_BASE_ALPHA +
+        IDENTIFY_PULSE_AMP_ALPHA * Math.sin(nowMs * IDENTIFY_PULSE_RAD_PER_MS);
     ctx.strokeStyle = `rgba(96, 165, 250, ${pulse.toFixed(2)})`;
     ctx.lineWidth = compact ? 5 : 8;
     ctx.strokeRect(
@@ -1086,33 +1120,33 @@ export function hitTestCameraTag(
     cameraBuffer?.sourceWidth ||
     result.width ||
     cameraState?.negotiated_mode.width ||
-    1280;
+    DEFAULT_STREAM_WIDTH_PX;
   const srcH =
     cameraBuffer?.sourceHeight ||
     result.height ||
     cameraState?.negotiated_mode.height ||
-    720;
+    DEFAULT_STREAM_HEIGHT_PX;
   const rotDeg = getCameraDisplayRotationDeg(cameraState?.extrinsics);
   const videoRect = computeFitRect(canvasWidth, canvasHeight, srcW, srcH, rotDeg);
   const mapPt = (px: number, py: number) =>
     sourcePointToCanvasPoint(px, py, srcW, srcH, videoRect, rotDeg);
 
-  // Check bounding box + generous 14px touch radius around each tag
+  // Check bounding box + generous touch radius around each tag
   let bestId: number | null = null;
   let bestDist = Infinity;
   for (const tag of result.tags) {
     const c = tag.corners_px;
-    if (!c || c.length < 8) continue;
+    if (!c || c.length < QUAD_CORNER_COORDS) continue;
     const p0 = mapPt(c[0], c[1]);
     const p1 = mapPt(c[2], c[3]);
     const p2 = mapPt(c[4], c[5]);
     const p3 = mapPt(c[6], c[7]);
     const xs = [p0.x, p1.x, p2.x, p3.x];
     const ys = [p0.y, p1.y, p2.y, p3.y];
-    const minX = Math.min(...xs) - 14;
-    const maxX = Math.max(...xs) + 14;
-    const minY = Math.min(...ys) - 14;
-    const maxY = Math.max(...ys) + 14;
+    const minX = Math.min(...xs) - TAG_HIT_PADDING_PX;
+    const maxX = Math.max(...xs) + TAG_HIT_PADDING_PX;
+    const minY = Math.min(...ys) - TAG_HIT_PADDING_PX;
+    const maxY = Math.max(...ys) + TAG_HIT_PADDING_PX;
     if (clickX >= minX && clickX <= maxX && clickY >= minY && clickY <= maxY) {
       const center = mapPt(tag.center_px[0], tag.center_px[1]);
       const d = Math.hypot(clickX - center.x, clickY - center.y);

@@ -12,15 +12,23 @@ interface RecordingsViewProps {
   getDownloadUrl: (filename: string) => string;
 }
 
+const BYTES_PER_KB = 1024;
+const BYTES_PER_MB = 1024 * BYTES_PER_KB;
+const BYTES_PER_GB = 1024 * BYTES_PER_MB;
+const MIN_RECORDING_MAX_BYTES = BYTES_PER_MB;
+const DEFAULT_RECORDING_MAX_BYTES = 512 * BYTES_PER_MB;
+const DISK_USAGE_WARN_PCT = 75;
+const DISK_USAGE_FAULT_PCT = 90;
+
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 KB';
-  if (bytes >= 1024 * 1024 * 1024) {
-    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (bytes >= BYTES_PER_GB) {
+    return `${(bytes / BYTES_PER_GB).toFixed(2)} GB`;
   }
-  if (bytes >= 1024 * 1024) {
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= BYTES_PER_MB) {
+    return `${(bytes / BYTES_PER_MB).toFixed(1)} MB`;
   }
-  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${Math.max(1, Math.round(bytes / BYTES_PER_KB))} KB`;
 }
 
 export function RecordingsView({
@@ -61,9 +69,17 @@ export function RecordingsView({
   const meta = current?.metadata ?? {};
 
   const bytesUsed = recordingSummary.bytes_written ?? 0;
-  const maxBytes = Math.max(1024 * 1024, recordingSummary.max_bytes ?? 512 * 1024 * 1024);
+  const maxBytes = Math.max(
+    MIN_RECORDING_MAX_BYTES,
+    recordingSummary.max_bytes ?? DEFAULT_RECORDING_MAX_BYTES,
+  );
   const diskPct = Math.min(100, (bytesUsed / maxBytes) * 100);
-  const diskSev = diskPct >= 90 ? 'fault' : diskPct >= 75 ? 'warn' : 'ok';
+  const diskSev =
+    diskPct >= DISK_USAGE_FAULT_PCT
+      ? 'fault'
+      : diskPct >= DISK_USAGE_WARN_PCT
+        ? 'warn'
+        : 'ok';
   const dirPath = recordingSummary.dir || recordingSummary.output_dir || '~/.config/frc-vision/recordings';
 
   function handleDownloadMetadata(entry: RecordedEntry) {

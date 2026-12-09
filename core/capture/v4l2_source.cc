@@ -1,4 +1,5 @@
 #include "core/capture/camera_factory.hpp"
+#include "core/time.hpp"
 
 #if defined(__linux__)
 #include <errno.h>
@@ -30,6 +31,16 @@ extern "C" {
 namespace vision {
 namespace {
 
+// V4L2 mode ranking, mmap buffer pool, and poll/timestamp timing constants.
+constexpr double kFpsTenthsScale = 10.0;
+constexpr double kFormatPenaltySecondary = 0.1;
+constexpr double kFormatPenaltyTertiary = 0.2;
+constexpr double kInitialBestScore = 1e18;
+constexpr double kModeScoreDimWeight = 100.0;
+constexpr double kModeScoreFpsWeight = 10.0;
+constexpr uint32_t kV4l2MmapBufferCount = 4;
+constexpr int kV4l2PollTimeoutMs = 200;
+
 int Xioctl(int fd, unsigned long request, void* arg) {
   int r;
   do {
@@ -41,7 +52,7 @@ int Xioctl(int fd, unsigned long request, void* arg) {
 int64_t ClockMonotonicNs() noexcept {
   timespec ts{};
   if (::clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
-    return static_cast<int64_t>(ts.tv_sec) * 1'000'000'000LL +
+    return static_cast<int64_t>(ts.tv_sec) * kNsPerS +
            static_cast<int64_t>(ts.tv_nsec);
   }
   return steady_now_ns();
@@ -69,13 +80,13 @@ std::vector<CameraMode> QueryV4L2Modes(int fd) {
         }
         const double fps = static_cast<double>(iv.discrete.denominator) /
                            static_cast<double>(iv.discrete.numerator);
-        const int key_fps = static_cast<int>(std::lround(fps * 10.0));
+        const int key_fps = static_cast<int>(std::lround(fps * kFpsTenthsScale));
         if (seen.insert({w, h, key_fps}).second) {
           const PixelFormat pf =
               (fourcc == V4L2_PIX_FMT_YUYV) ? PixelFormat::kYuyv
                                             : PixelFormat::kGray8;
-          modes.push_back(
-              CameraMode{w, h, std::round(fps * 10.0) / 10.0, pf});
+          modes.push_back(CameraMode{
+              w, h, std::round(fps * kFpsTenthsScale) / kFpsTenthsScale, pf});
         }
       }
     }
@@ -150,14 +161,17 @@ std::vector<uint32_t> RankV4L2Fourccs(int fd, const CameraMode& req_mode) {
     if (req_mode.format == PixelFormat::kYuyv) {
       fmt_penalty = (fourcc == V4L2_PIX_FMT_YUYV)
                         ? 0.0
-                        : (fourcc == V4L2_PIX_FMT_GREY ? 0.1 : 0.2);
+                        : (fourcc == V4L2_PIX_FMT_GREY ? kFormatPenaltySecondary
+                                                       : kFormatPenaltyTertiary);
     } else {
       fmt_penalty = (fourcc == V4L2_PIX_FMT_GREY)
                         ? 0.0
-                        : (fourcc == V4L2_PIX_FMT_MJPEG ? 0.1 : 0.2);
+                        : (fourcc == V4L2_PIX_FMT_MJPEG
+                               ? kFormatPenaltySecondary
+                               : kFormatPenaltyTertiary);
     }
 
-    double best_score = 1e18;
+    double best_score = kInitialBestScore;
     bool found_enum = false;
     v4l2_frmsizeenum sz{};
     sz.pixel_format = fourcc;
@@ -189,7 +203,8 @@ std::vector<uint32_t> RankV4L2Fourccs(int fd, const CameraMode& req_mode) {
       if (has_iv) {
         best_fps_err = std::max(0.0, req_mode.fps - max_fps);
       }
-      const double score = res_err * 100.0 + best_fps_err * 10.0 + fmt_penalty;
+      const double score = res_err * kModeScoreDimWeight +
+                           best_fps_err * kModeScoreFpsWeight + fmt_penalty;
       best_score = std::min(best_score, score);
     }
 
@@ -208,7 +223,8 @@ std::vector<uint32_t> RankV4L2Fourccs(int fd, const CameraMode& req_mode) {
         const double res_err =
             std::abs(static_cast<double>(try_fmt.fmt.pix.width) - req_mode.width) +
             std::abs(static_cast<double>(try_fmt.fmt.pix.height) - req_mode.height);
-        ranked.push_back(Cand{fourcc, res_err * 100.0 + fmt_penalty});
+        ranked.push_back(
+            Cand{fourcc, res_err * kModeScoreDimWeight + fmt_penalty});
       }
     }
   }
@@ -312,7 +328,8 @@ class V4L2CameraSource final : public CameraSource {
       if (!capabilities_.manual_exposure_supported) {
         rb.exposure_mismatch = true;
       } else {
-        const double tol = std::max(0.5, 0.15 * requested_controls_.exposure_ms);
+        const double tol =
+            ExposureReadbackToleranceMs(requested_controls_.exposure_ms);
         rb.exposure_mismatch =
             actual_controls_.auto_exposure ||
             std::abs(actual_controls_.exposure_ms -
@@ -325,7 +342,8 @@ class V4L2CameraSource final : public CameraSource {
       } else {
         rb.gain_mismatch =
             actual_controls_.auto_gain ||
-            std::abs(actual_controls_.gain - requested_controls_.gain) > 2.0;
+            std::abs(actual_controls_.gain - requested_controls_.gain) >
+                kGainReadbackAbsTol;
       }
     }
     if (rb.exposure_mismatch) {
@@ -408,8 +426,10 @@ class V4L2CameraSource final : public CameraSource {
     if (Xioctl(fd, VIDIOC_QUERYCTRL, &q) == 0 &&
         !(q.flags & V4L2_CTRL_FLAG_DISABLED)) {
       caps.manual_exposure_supported = true;
-      caps.min_exposure_ms = static_cast<double>(q.minimum) / 10.0;
-      caps.max_exposure_ms = static_cast<double>(q.maximum) / 10.0;
+      caps.min_exposure_ms =
+          static_cast<double>(q.minimum) / kUvcExposureUnitsPerMs;
+      caps.max_exposure_ms =
+          static_cast<double>(q.maximum) / kUvcExposureUnitsPerMs;
     }
 
     q = {};
@@ -456,7 +476,8 @@ class V4L2CameraSource final : public CameraSource {
           v4l2_control exp{};
           exp.id = V4L2_CID_EXPOSURE_ABSOLUTE;
           exp.value = static_cast<int32_t>(std::clamp<long>(
-              std::lround(req.exposure_ms * 10.0), q.minimum, q.maximum));
+              std::lround(req.exposure_ms * kUvcExposureUnitsPerMs), q.minimum,
+              q.maximum));
           exp_ok = (Xioctl(fd, VIDIOC_S_CTRL, &exp) == 0);
         } else {
           exp_ok = false;
@@ -503,7 +524,8 @@ class V4L2CameraSource final : public CameraSource {
     rb = {};
     rb.id = V4L2_CID_EXPOSURE_ABSOLUTE;
     if (Xioctl(fd, VIDIOC_G_CTRL, &rb) == 0) {
-      actual.exposure_ms = static_cast<double>(rb.value) / 10.0;
+      actual.exposure_ms =
+          static_cast<double>(rb.value) / kUvcExposureUnitsPerMs;
     }
     rb = {};
     rb.id = V4L2_CID_AUTOGAIN;
@@ -615,7 +637,7 @@ class V4L2CameraSource final : public CameraSource {
     ProbeCapabilities(fd);
 
     v4l2_requestbuffers req{};
-    req.count = 4;
+    req.count = kV4l2MmapBufferCount;
     req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     req.memory = V4L2_MEMORY_MMAP;
     if (Xioctl(fd, VIDIOC_REQBUFS, &req) < 0 || req.count == 0) {
@@ -693,7 +715,7 @@ class V4L2CameraSource final : public CameraSource {
     std::optional<uint32_t> prev_driver_seq;
     while (running_.load(std::memory_order_acquire)) {
       pollfd pfd{.fd = fd, .events = POLLIN, .revents = 0};
-      const int pr = ::poll(&pfd, 1, 200);
+      const int pr = ::poll(&pfd, 1, kV4l2PollTimeoutMs);
       if (pr <= 0) continue;
       if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
         SetFault(CameraFault::kBusDropped, "V4L2 camera disconnected");
@@ -733,11 +755,11 @@ class V4L2CameraSource final : public CameraSource {
           V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC) {
         const int64_t mono_now_ns = ClockMonotonicNs();
         const int64_t buf_mono_ns =
-            static_cast<int64_t>(buf.timestamp.tv_sec) * 1'000'000'000LL +
-            static_cast<int64_t>(buf.timestamp.tv_usec) * 1'000LL;
+            static_cast<int64_t>(buf.timestamp.tv_sec) * kNsPerS +
+            static_cast<int64_t>(buf.timestamp.tv_usec) * kNsPerUs;
         raw_ts_ns = buf_mono_ns;
         const int64_t age_ns = mono_now_ns - buf_mono_ns;
-        if (age_ns >= 0 && age_ns <= 500'000'000LL) {
+        if (age_ns >= 0 && age_ns <= kStaleFrameThresholdNs) {
           ts_ns = delivery_steady_ns - age_ns;
           const uint32_t tstamp_src = buf.flags & V4L2_BUF_FLAG_TSTAMP_SRC_MASK;
           ts_kind = (tstamp_src == V4L2_BUF_FLAG_TSTAMP_SRC_SOE)
@@ -754,8 +776,8 @@ class V4L2CameraSource final : public CameraSource {
         cb = frame_cb_;
         if (!actual_controls_.auto_exposure &&
             actual_controls_.exposure_ms > 0.0) {
-          frame_exposure_ns = static_cast<uint64_t>(
-              std::llround(actual_controls_.exposure_ms * 1e6));
+          frame_exposure_ns = static_cast<uint64_t>(std::llround(
+              actual_controls_.exposure_ms * static_cast<double>(kNsPerMs)));
         }
       }
 

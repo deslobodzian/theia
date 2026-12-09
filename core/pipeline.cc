@@ -180,13 +180,16 @@ void DetectorSettings::ApplyJsonPatch(const nlohmann::json& j) {
   if (j.contains("backend")) backend = j["backend"].get<std::string>();
   if (j.contains("family")) family = j["family"].get<std::string>();
   if (j.contains("quad_decimate")) {
-    quad_decimate = std::clamp(j["quad_decimate"].get<float>(), 1.0f, 8.0f);
+    quad_decimate = std::clamp(j["quad_decimate"].get<float>(),
+                               kMinQuadDecimate, kMaxQuadDecimate);
   }
   if (j.contains("quad_sigma")) {
-    quad_sigma = std::clamp(j["quad_sigma"].get<float>(), 0.0f, 5.0f);
+    quad_sigma = std::clamp(j["quad_sigma"].get<float>(), kMinQuadSigma,
+                            kMaxQuadSigma);
   }
   if (j.contains("cpu_threads")) {
-    cpu_threads = std::clamp(j["cpu_threads"].get<int>(), 1, 16);
+    cpu_threads = std::clamp(j["cpu_threads"].get<int>(), kMinCpuThreads,
+                             kMaxCpuThreads);
   }
   if (j.contains("refine_edges")) refine_edges = j["refine_edges"].get<bool>();
   if (j.contains("refine_photometric_interior")) {
@@ -196,14 +199,17 @@ void DetectorSettings::ApplyJsonPatch(const nlohmann::json& j) {
     allow_contiguous_3bit = j["allow_contiguous_3bit"].get<bool>();
   }
   if (j.contains("max_hamming")) {
-    max_hamming = std::clamp(j["max_hamming"].get<int>(), 0, 3);
+    max_hamming =
+        std::clamp(j["max_hamming"].get<int>(), kMinHamming, kMaxHamming);
   }
   if (j.contains("min_decision_margin")) {
     min_decision_margin =
-        std::clamp(j["min_decision_margin"].get<double>(), 0.0, 200.0);
+        std::clamp(j["min_decision_margin"].get<double>(), kMinDecisionMargin,
+                   kMaxDecisionMargin);
   }
   if (j.contains("min_tag_px")) {
-    min_tag_px = std::clamp(j["min_tag_px"].get<uint32_t>(), 6u, 200u);
+    min_tag_px =
+        std::clamp(j["min_tag_px"].get<uint32_t>(), kMinTagPx, kMaxTagPx);
   }
   if (j.contains("gpu_pipeline_mode")) {
     const auto s = j["gpu_pipeline_mode"].get<std::string>();
@@ -618,7 +624,8 @@ void VisionPipeline::UpdateFieldLayout(const FieldLayout& layout) {
 void VisionPipeline::UpdateLatencyOffsetMs(double latency_offset_ms) {
   if (!std::isfinite(latency_offset_ms)) return;
   std::lock_guard lock(config_mu_);
-  config_.latency_offset_ms = std::clamp(latency_offset_ms, -500.0, 500.0);
+  config_.latency_offset_ms = std::clamp(
+      latency_offset_ms, -kMaxLatencyOffsetMs, kMaxLatencyOffsetMs);
 }
 
 PipelineConfig VisionPipeline::GetConfigSnapshot() const {
@@ -670,10 +677,11 @@ FrameResult VisionPipeline::ProcessFrame(
 
   auto finalize_timing = [&]() {
     const int64_t t_end = steady_now_ns();
-    result.process_time_us = static_cast<double>(t_end - t_start) / 1000.0;
+    result.process_time_us =
+        static_cast<double>(t_end - t_start) / static_cast<double>(kNsPerUs);
     if (effective_capture_ns > 0 && t_end >= effective_capture_ns) {
       result.frame_age_ms =
-          static_cast<double>(t_end - effective_capture_ns) * 1e-6;
+          static_cast<double>(t_end - effective_capture_ns) * kMsPerNs;
     } else {
       result.frame_age_ms = 0.0;
     }

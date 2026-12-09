@@ -14,11 +14,19 @@
 namespace talos_vision {
 namespace {
 
+// FNV-1a 32-bit standard offset basis and prime for camera name hashing.
+constexpr std::uint32_t kFnv1a32OffsetBasis = 2166136261u;
+constexpr std::uint32_t kFnv1a32Prime = 16777619u;
+constexpr double kSecondsPerNs = 1e-9;
+constexpr double kDefaultStartXM = 2.7;
+constexpr double kDefaultStartYM = 4.0;
+constexpr std::uint32_t kMockVisibilityTagCount = 10;
+
 constexpr std::uint32_t Fnv1a32(std::string_view text) noexcept {
-  std::uint32_t h = 2166136261u;
+  std::uint32_t h = kFnv1a32OffsetBasis;
   for (const char c : text) {
     h ^= static_cast<unsigned char>(c);
-    h *= 16777619u;
+    h *= kFnv1a32Prime;
   }
   return h;
 }
@@ -45,8 +53,8 @@ class MockRobotConsumer {
         publish_sim_truth_(node.param<bool>("publish_sim_truth", false)),
         camera_name_(node.param<std::string>("camera_name", "front_left_camera")),
         camera_id_hash_(Fnv1a32(camera_name_)),
-        x_m_(node.param<double>("x_m", 2.7)),
-        y_m_(node.param<double>("y_m", 4.0)),
+        x_m_(node.param<double>("x_m", kDefaultStartXM)),
+        y_m_(node.param<double>("y_m", kDefaultStartYM)),
         z_m_(node.param<double>("z_m", 0.0)),
         roll_rad_(node.param<double>("roll_rad", 0.0)),
         pitch_rad_(node.param<double>("pitch_rad", 0.0)),
@@ -74,7 +82,7 @@ class MockRobotConsumer {
     if (!start_ns_.has_value()) {
       start_ns_ = now_ns;
     }
-    const double dt_s = static_cast<double>(now_ns - *start_ns_) * 1e-9;
+    const double dt_s = static_cast<double>(now_ns - *start_ns_) * kSecondsPerNs;
     const double cur_x = x_m_ + vx_mps_ * dt_s;
     const double cur_y = y_m_ + vy_mps_ * dt_s;
     const double cur_yaw = yaw_rad_ + wz_radps_ * dt_s;
@@ -90,7 +98,7 @@ class MockRobotConsumer {
         sim::VisionVisibility vis{};
         vis.mutate_sample_time_ns(now_ns);
         vis.mutate_camera_count(1);
-        vis.mutate_tag_count(10);
+        vis.mutate_tag_count(kMockVisibilityTagCount);
         vis.mutable_camera_id()->Mutate(0, camera_id_hash_);
         vis.mutable_visible_tag_mask()->Mutate(
             0, static_cast<std::uint64_t>(visible_tag_mask_));
@@ -136,8 +144,8 @@ class MockRobotConsumer {
   bool publish_sim_truth_{false};
   std::string camera_name_;
   std::uint32_t camera_id_hash_{0};
-  double x_m_{2.7};
-  double y_m_{4.0};
+  double x_m_{kDefaultStartXM};
+  double y_m_{kDefaultStartYM};
   double z_m_{0.0};
   double roll_rad_{0.0};
   double pitch_rad_{0.0};

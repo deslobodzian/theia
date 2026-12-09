@@ -1,10 +1,56 @@
 // Shared types, VIS2 binary packet decoder (Gray8 + JPEG), and visual style constants
 // for the FRC Mac mini Multi-Camera AprilTag Vision Dashboard.
 
+// VIS2 binary WebSocket packet header layout (24 bytes total, little-endian uint32 fields;
+// matches vision::server::EncodeVis2Packet in server/stream_utils.hpp).
 export const VIS2_MAGIC = 0x32534956; // "VIS2" little-endian
 export const VIS2_HEADER_BYTES = 24;
-export const VIS2_FLAG_THUMB = 1 << 0; // 0x01
-export const VIS2_FLAG_JPEG = 1 << 1; // 0x02
+export const VIS2_OFFSET_MAGIC = 0;
+export const VIS2_OFFSET_FLAGS = 4;
+export const VIS2_OFFSET_WIDTH = 8;
+export const VIS2_OFFSET_HEIGHT = 12;
+export const VIS2_OFFSET_JSON_LEN = 16;
+export const VIS2_OFFSET_PIXEL_LEN = 20;
+export const VIS2_FLAG_THUMB = 1 << 0; // 0x01: downsampled overview thumbnail
+export const VIS2_FLAG_JPEG = 1 << 1; // 0x02: compressed JPEG payload
+
+// Network ports & radio bandwidth defaults (FRC team-use ports 5800-5810; ~4 Mbps FMS radio cap).
+export const DEFAULT_HTTP_PORT = 5805;
+export const DEFAULT_NT4_PORT = 5810;
+export const DEFAULT_BANDWIDTH_CAP_KBPS = 4000;
+export const BANDWIDTH_WARN_RATIO = 0.65; // Warn above 65% of radio bandwidth budget
+export const BANDWIDTH_FAULT_RATIO = 0.9; // Fault above 90% of radio bandwidth budget
+
+// Timing & staleness thresholds (matches core/time.hpp kStaleFrameThresholdMs).
+export const STALE_FRAME_THRESHOLD_MS = 500; // Max frame age before health, fusion, and UI flag stale
+export const UNKNOWN_FRAME_AGE_MS = 1000; // Fail-closed fallback age (> STALE_FRAME_THRESHOLD_MS) when omitted
+export const MS_PER_S = 1000;
+export const US_PER_MS = 1000;
+
+// FRC field & AprilTag physical specs.
+export const FRC_APRILTAG_SIZE_M = 0.1651; // Official FRC 6.5 in AprilTag black-border width
+export const DEFAULT_FIELD_LENGTH_M = 16.541; // 2026 FRC Rebuilt Welded field length
+export const DEFAULT_FIELD_WIDTH_M = 8.069; // 2026 FRC Rebuilt Welded field width
+export const LAYOUT_SHORT_HASH_CHARS = 16; // Leading hex chars displayed for field layout SHA-256
+
+// Lens calibration quality & pose/mount bounds (matches core/persistence.hpp & core/field_layout.hpp).
+export const GOOD_CALIBRATION_RMS_PX = 0.35; // Reprojection RMS ceiling for "Good" verdict
+export const POOR_CALIBRATION_RMS_PX = 0.8; // Reprojection RMS floor rejected as "Poor"
+export const HIGH_AMBIGUITY_RATIO_THRESHOLD = 0.2; // Single-tag IPPE ambiguity ratio degrade threshold
+export const MAX_EXTRINSIC_TRANSLATION_M = 20; // Sanity bound on robot-to-camera mount offsets (±20 m)
+export const CALIBRATION_GRID_DIM = 3; // 3x3 spatial coverage grid per axis
+export const CALIBRATION_GRID_CELLS = CALIBRATION_GRID_DIM * CALIBRATION_GRID_DIM; // 9 zones
+export const CALIBRATION_CELL_COVERED_SAMPLES = 2; // Samples per zone for full coverage
+
+// Default thumbnail & fallback stream dimensions.
+export const DEFAULT_THUMB_WIDTH_PX = 320;
+export const DEFAULT_THUMB_HEIGHT_PX = 180;
+export const DEFAULT_STREAM_WIDTH_PX = 1280;
+export const DEFAULT_STREAM_HEIGHT_PX = 720;
+
+// Angular unit conversions.
+export const DEG_TO_RAD = Math.PI / 180;
+export const RAD_TO_DEG = 180 / Math.PI;
 
 export type ThermalState =
   | 'Nominal'
@@ -700,13 +746,19 @@ export interface Vis2Packet {
 
 export type CameraDisplayRotation = 0 | 90 | 180 | 270;
 
+const FULL_CIRCLE_DEG = 360;
+const QUADRANT_STEP_DEG = 90;
+const UPSIDE_DOWN_ROTATION_DEG = 180;
+// Minimum image-plane projection of world +Z before camera is considered pitched nearly straight up/down.
+const MIN_VERTICAL_UP_PROJECTION = 0.25;
+
 function resolveExtrinsicAngleRad(
   deg: number | undefined,
   rad: number | undefined,
 ): number | null {
   if (deg !== undefined) {
     return typeof deg === 'number' && Number.isFinite(deg)
-      ? (deg * Math.PI) / 180
+      ? deg * DEG_TO_RAD
       : null;
   }
   if (rad !== undefined) {
@@ -765,20 +817,20 @@ export function getCameraDisplayRotationDeg(
   // World +Z projected onto camera image right (+X_cam = R[6]) and image up (-Y_cam = -R[7])
   const uUp = r[6];
   const vUp = -r[7];
-  if (Math.hypot(uUp, vUp) < 0.25) {
+  if (Math.hypot(uUp, vUp) < MIN_VERTICAL_UP_PROJECTION) {
     return 0;
   }
 
-  const deg = (-Math.atan2(uUp, vUp) * 180) / Math.PI;
-  const wrapped = ((deg % 360) + 360) % 360;
-  const quadrant = Math.round(wrapped / 90) % 4;
+  const deg = -Math.atan2(uUp, vUp) * RAD_TO_DEG;
+  const wrapped = ((deg % FULL_CIRCLE_DEG) + FULL_CIRCLE_DEG) % FULL_CIRCLE_DEG;
+  const quadrant = Math.round(wrapped / QUADRANT_STEP_DEG) % 4;
   return ([0, 90, 180, 270] as const)[quadrant];
 }
 
 export function isCameraUpsideDown(
   extrinsics?: Partial<CameraExtrinsics> | null,
 ): boolean {
-  return getCameraDisplayRotationDeg(extrinsics) === 180;
+  return getCameraDisplayRotationDeg(extrinsics) === UPSIDE_DOWN_ROTATION_DEG;
 }
 
 export interface ResolvedCapabilityBounds {
@@ -806,32 +858,50 @@ export function clampToBounds(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
 
+// Fallback exposure/gain slider bounds & stepping when hardware capabilities omit limits.
+const MIN_SUPPORTED_EXPOSURE_MS = 0.05;
+const DEFAULT_MIN_EXPOSURE_MS = 0.1;
+const DEFAULT_MAX_EXPOSURE_MS = 100;
+const MIN_EXPOSURE_SPAN_MS = 0.1;
+const COARSE_EXPOSURE_RANGE_MS = 100;
+const COARSE_EXPOSURE_STEP_MS = 0.5;
+const FINE_EXPOSURE_STEP_MS = 0.1;
+const DEFAULT_MIN_GAIN = 0;
+const DEFAULT_MAX_GAIN = 100;
+const FINE_GAIN_RANGE_THRESHOLD = 20;
+const FINE_GAIN_STEP = 0.5;
+const COARSE_GAIN_STEP = 1;
+
 export function resolveCapabilityBounds(
   capabilities?: Partial<ControlCapabilities> | null,
 ): ResolvedCapabilityBounds {
   const minExposureMs =
     typeof capabilities?.min_exposure_ms === 'number' &&
     Number.isFinite(capabilities.min_exposure_ms)
-      ? Math.max(0.05, capabilities.min_exposure_ms)
-      : 0.1;
+      ? Math.max(MIN_SUPPORTED_EXPOSURE_MS, capabilities.min_exposure_ms)
+      : DEFAULT_MIN_EXPOSURE_MS;
   const maxExposureMs =
     typeof capabilities?.max_exposure_ms === 'number' &&
     Number.isFinite(capabilities.max_exposure_ms)
-      ? Math.max(minExposureMs + 0.1, capabilities.max_exposure_ms)
-      : 100;
-  const exposureStepMs = maxExposureMs - minExposureMs >= 100 ? 0.5 : 0.1;
+      ? Math.max(minExposureMs + MIN_EXPOSURE_SPAN_MS, capabilities.max_exposure_ms)
+      : DEFAULT_MAX_EXPOSURE_MS;
+  const exposureStepMs =
+    maxExposureMs - minExposureMs >= COARSE_EXPOSURE_RANGE_MS
+      ? COARSE_EXPOSURE_STEP_MS
+      : FINE_EXPOSURE_STEP_MS;
 
   const minGain =
     typeof capabilities?.min_gain === 'number' &&
     Number.isFinite(capabilities.min_gain)
       ? capabilities.min_gain
-      : 0;
+      : DEFAULT_MIN_GAIN;
   const maxGain =
     typeof capabilities?.max_gain === 'number' &&
     Number.isFinite(capabilities.max_gain)
       ? Math.max(minGain + 1, capabilities.max_gain)
-      : 100;
-  const gainStep = maxGain - minGain <= 20 ? 0.5 : 1;
+      : DEFAULT_MAX_GAIN;
+  const gainStep =
+    maxGain - minGain <= FINE_GAIN_RANGE_THRESHOLD ? FINE_GAIN_STEP : COARSE_GAIN_STEP;
 
   return {
     minExposureMs,
@@ -1023,7 +1093,7 @@ function normalizeFrameResult(raw: unknown): {result: FrameResult; hasAge: boole
       trust = 'uncalibrated';
     } else if (!pose.valid || validTagCount === 0) {
       trust = 'invalid';
-    } else if (pose.ambiguity_ratio > 0.2) {
+    } else if (pose.ambiguity_ratio > HIGH_AMBIGUITY_RATIO_THRESHOLD) {
       trust = 'high_ambiguity';
     } else if (isSingle) {
       trust = 'single_tag_low_trust';
@@ -1038,7 +1108,7 @@ function normalizeFrameResult(raw: unknown): {result: FrameResult; hasAge: boole
     camera_name: String(r.camera_name ?? 'camera'),
     sequence: Number(r.sequence ?? 0),
     capture_ns: Number(r.capture_ns ?? 0),
-    frame_age_ms: hasAge ? Number(r.frame_age_ms) : 1000,
+    frame_age_ms: hasAge ? Number(r.frame_age_ms) : UNKNOWN_FRAME_AGE_MS,
     process_us: Number(r.process_us ?? 0),
     gpu_us: Number(r.gpu_us ?? 0),
     width: Number(r.width ?? 0),
@@ -1090,7 +1160,7 @@ export function normalizeCameraStatus(
       ? 'disconnected'
       : 'fault';
   }
-  if (frameAgeMs > 500) {
+  if (frameAgeMs > STALE_FRAME_THRESHOLD_MS) {
     return validStatus === 'disconnected' ? 'disconnected' : 'stale';
   }
   return validStatus;
@@ -1113,7 +1183,7 @@ export function normalizeCameraState(cam: CameraState): CameraState {
   const frameAgeMs =
     typeof cam.frame_age_ms === 'number' && Number.isFinite(cam.frame_age_ms)
       ? cam.frame_age_ms
-      : 1000;
+      : UNKNOWN_FRAME_AGE_MS;
   const status = normalizeCameraStatus(cam.status, enabled, osFault, frameAgeMs);
   const calibrated =
     typeof cam.calibrated_for_resolution === 'boolean'
@@ -1149,14 +1219,14 @@ export function normalizeCameraState(cam: CameraState): CameraState {
 export function decodeVis2Packet(buf: ArrayBuffer): Vis2Packet | null {
   if (buf.byteLength < VIS2_HEADER_BYTES) return null;
   const view = new DataView(buf);
-  const magic = view.getUint32(0, true);
+  const magic = view.getUint32(VIS2_OFFSET_MAGIC, true);
   if (magic !== VIS2_MAGIC) return null;
 
-  const flags = view.getUint32(4, true);
-  const width = view.getUint32(8, true);
-  const height = view.getUint32(12, true);
-  const jsonLen = view.getUint32(16, true);
-  const pixelLen = view.getUint32(20, true);
+  const flags = view.getUint32(VIS2_OFFSET_FLAGS, true);
+  const width = view.getUint32(VIS2_OFFSET_WIDTH, true);
+  const height = view.getUint32(VIS2_OFFSET_HEIGHT, true);
+  const jsonLen = view.getUint32(VIS2_OFFSET_JSON_LEN, true);
+  const pixelLen = view.getUint32(VIS2_OFFSET_PIXEL_LEN, true);
 
   if (VIS2_HEADER_BYTES + jsonLen + pixelLen > buf.byteLength) {
     return null;
@@ -1191,7 +1261,7 @@ export function decodeVis2Packet(buf: ArrayBuffer): Vis2Packet | null {
     ? Number(parsed.frame_age_ms)
     : hasResultAge
       ? result.frame_age_ms
-      : 1000;
+      : UNKNOWN_FRAME_AGE_MS;
 
   const osFault = normalizeCameraOsFault(parsed.os_fault);
   const status = normalizeCameraStatus(parsed.status, true, osFault, frameAgeMs);
@@ -1212,7 +1282,7 @@ export function decodeVis2Packet(buf: ArrayBuffer): Vis2Packet | null {
     stream_height: Number(parsed.stream_height ?? height),
     frame_age_ms: frameAgeMs,
     actual_fps: Number(parsed.actual_fps ?? 0),
-    latency_ms: Number(parsed.latency_ms ?? result.process_us / 1000),
+    latency_ms: Number(parsed.latency_ms ?? result.process_us / US_PER_MS),
     estimated_bitrate_kbps: Number(parsed.estimated_bitrate_kbps ?? 0),
     total_bandwidth_kbps:
       parsed.total_bandwidth_kbps !== undefined

@@ -32,7 +32,7 @@ struct SyntheticFaultInjection {
   bool ignore_manual_exposure{false};
   bool manual_exposure_supported{true};
   bool manual_gain_supported{true};
-  double forced_actual_exposure_ms{16.6};
+  double forced_actual_exposure_ms{kDefaultFallbackExposureMs};
   // Simulates bumped mount / multi-camera pose disagreement.
   bool inject_extrinsics_offset{false};
   CameraExtrinsics extrinsics_offset{};
@@ -149,7 +149,8 @@ class SyntheticCameraSource final : public CameraSource {
 // "usb-macmini-port1".."usb-macmini-port4" and distinct mounts.
 std::vector<SyntheticCameraSource::Options> MakeDemoRigOptions(
     const FieldLayout& layout = MakeDefaultDemoFieldLayout(),
-    uint32_t width = 1280, uint32_t height = 720, double fps = 30.0,
+    uint32_t width = kDefaultCameraWidthPx,
+    uint32_t height = kDefaultCameraHeightPx, double fps = 30.0,
     int camera_count = 4, int64_t trajectory_epoch_ns = 0);
 
 }  // namespace vision

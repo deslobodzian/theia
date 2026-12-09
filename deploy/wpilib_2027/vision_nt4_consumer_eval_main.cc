@@ -13,10 +13,14 @@
 
 namespace {
 
+constexpr int kHexAlphaBaseValue = 10;
+constexpr unsigned kHexNibbleBits = 4u;
+constexpr size_t kSwerveModuleCount = 4;
+
 int HexNibble(char c) noexcept {
   if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-  if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+  if (c >= 'a' && c <= 'f') return kHexAlphaBaseValue + (c - 'a');
+  if (c >= 'A' && c <= 'F') return kHexAlphaBaseValue + (c - 'A');
   return -1;
 }
 
@@ -28,7 +32,7 @@ std::vector<uint8_t> DecodeHex(const std::string& hex) {
     const int hi = HexNibble(hex[i]);
     const int lo = HexNibble(hex[i + 1]);
     if (hi < 0 || lo < 0) return {};
-    out.push_back(static_cast<uint8_t>((hi << 4) | lo));
+    out.push_back(static_cast<uint8_t>((hi << kHexNibbleBits) | lo));
   }
   return out;
 }
@@ -47,7 +51,7 @@ int main() {
   cfg.table_prefix = req.value("table_prefix", "/vision");
   cfg.expected_layout_hash = req.value("expected_layout_hash", "");
   vision::wpilib2027::VisionNt4Consumer consumer(inst, cfg);
-  wpi::math::SwerveDrivePoseEstimator<4> estimator;
+  wpi::math::SwerveDrivePoseEstimator<kSwerveModuleCount> estimator;
 
   const std::string prefix = cfg.table_prefix;
   nlohmann::json results = nlohmann::json::array();
@@ -73,8 +77,8 @@ int main() {
       }
     }
 
-    const auto now_ns =
-        wpi::units::nanosecond_t{static_cast<double>(now_us * 1'000LL)};
+    const auto now_ns = wpi::units::nanosecond_t{
+        static_cast<double>(now_us * vision::wpilib2027::kNsPerUs)};
     const size_t accepted =
         consumer.Periodic(estimator, wpi::math::Rotation2d{0.0}, now_ns);
 

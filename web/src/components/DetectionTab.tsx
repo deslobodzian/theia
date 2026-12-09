@@ -8,6 +8,13 @@ interface DetectionTabProps {
   onUpdateConfig: (patch: CameraConfigPatch) => Promise<void>;
 }
 
+// AprilTag detector UI slider bounds (matches core/pipeline.cc validation limits).
+const MIN_QUAD_DECIMATE = 1;
+const MAX_QUAD_DECIMATE = 8;
+const QUAD_DECIMATE_STEP = 0.5;
+const MIN_DECISION_MARGIN = 0;
+const MAX_DECISION_MARGIN = 200;
+
 const BACKENDS = [
   {
     value: 'auto',
@@ -174,9 +181,9 @@ export function DetectionTab({
             id={decimateId}
             type="range"
             className="field-range"
-            min={1}
-            max={8}
-            step={0.5}
+            min={MIN_QUAD_DECIMATE}
+            max={MAX_QUAD_DECIMATE}
+            step={QUAD_DECIMATE_STEP}
             value={decimateDraft}
             disabled={disabled}
             onPointerDown={() => {
@@ -219,8 +226,8 @@ export function DetectionTab({
             id={marginId}
             type="range"
             className="field-range"
-            min={0}
-            max={200}
+            min={MIN_DECISION_MARGIN}
+            max={MAX_DECISION_MARGIN}
             step={1}
             value={marginDraft}
             disabled={disabled}

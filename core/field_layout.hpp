@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <numbers>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -33,6 +34,25 @@ struct CameraExtrinsics {
 };
 
 inline constexpr double kMaxExtrinsicsTranslationM = 20.0;
+
+// Official FRC AprilTag size (6.5 in = 0.1651 m, 2024+ FRC game manual).
+inline constexpr double kFrcAprilTagSizeM = 0.1651;
+// Default WPILib FRC field dimensions (meters).
+inline constexpr double kDefaultFieldLengthM = 16.541;
+inline constexpr double kDefaultFieldWidthM = 8.069;
+
+// Angle conversion factors derived from C++23 std::numbers::pi.
+inline constexpr double kDegPerHalfTurn = 180.0;
+inline constexpr double kDegToRad = std::numbers::pi / kDegPerHalfTurn;
+inline constexpr double kRadToDeg = kDegPerHalfTurn / std::numbers::pi;
+
+// Rotation mapping camera optical frame (+X right, +Y down, +Z forward) to
+// WPILib robot NWU frame (+X forward, +Y left, +Z up).
+inline constexpr gpu_apriltags::Mat3 kRotationNwuFromOptical = {
+    0.0,  0.0, 1.0,
+   -1.0,  0.0, 0.0,
+    0.0, -1.0, 0.0,
+};
 
 [[nodiscard]] bool IsValidExtrinsics(const CameraExtrinsics& e) noexcept;
 [[nodiscard]] bool HasValidExtrinsics(
@@ -71,7 +91,7 @@ gpu_apriltags::Mat3 WpilibTagFromAprilTagFrame() noexcept;
 
 struct FieldTag {
   int32_t id{-1};
-  double tag_size_m{0.1651};
+  double tag_size_m{kFrcAprilTagSizeM};
   // WPILib field-frame pose (tag +X out of face, +Z up).
   Pose3d wpi_pose{};
   // Pose in gpu_apriltags tag convention (+X right, +Y down, +Z into tag).
@@ -81,9 +101,9 @@ struct FieldTag {
 struct FieldLayout {
   std::string name;
   std::string layout_version{"1"};
-  double length_m{16.541};
-  double width_m{8.069};
-  double default_tag_size_m{0.1651};
+  double length_m{kDefaultFieldLengthM};
+  double width_m{kDefaultFieldWidthM};
+  double default_tag_size_m{kFrcAprilTagSizeM};
   std::vector<FieldTag> tags;
   gpu_apriltags::TagFieldLayout solver_layout;
 
@@ -106,7 +126,7 @@ bool LoadFieldLayoutFromFile(const std::string& path,
                              std::string* error = nullptr);
 
 // Built-in minimal 4-tag test/demo field wall if no JSON file is supplied.
-FieldLayout MakeDefaultDemoFieldLayout(double tag_size_m = 0.1651);
+FieldLayout MakeDefaultDemoFieldLayout(double tag_size_m = kFrcAprilTagSizeM);
 
 // Renders realistic 3D-projected AprilTags from `layout` as seen by `camera` at
 // `T_field_robot` * `extrinsics` into a tightly-packed Gray8 image buffer.

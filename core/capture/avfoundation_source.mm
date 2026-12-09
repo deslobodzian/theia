@@ -21,6 +21,7 @@
 
 #include "core/capture/camera_factory.hpp"
 #include "core/capture/uvc_macos.hpp"
+#include "core/time.hpp"
 
 @interface VisionAVFDelegate
     : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
@@ -31,6 +32,34 @@ namespace vision {
 namespace {
 
 constexpr char kCaptureQueueSpecificKey = 0;
+
+// Mode enumeration & AVFoundation format scoring constants.
+constexpr std::array<double, 6> kCandidateFpsModes = {15.0, 30.0,  60.0,
+                                                      90.0, 100.0, 120.0};
+constexpr double kFpsRangeMargin = 0.5;
+constexpr double kFpsTenthsScale = 10.0;
+constexpr double kFpsBoundaryEps = 1e-3;
+constexpr CMTimeScale kDefaultCmTimeScale = 1'000'000;
+// Pixel-rate threshold (720p @ 15 FPS) above which MJPG/mono is preferred over
+// 2-byte/px YUYV/UYVY to avoid saturating a shared USB 2.0 hub.
+constexpr double kHighBandwidthPixelRate = 1280.0 * 720.0 * 15.0;
+constexpr double kUncompressedYuvFormatPenalty = 0.25;
+constexpr double kModeScoreDimWeight = 100.0;
+constexpr double kModeScoreFpsWeight = 10.0;
+constexpr double kModeScoreRangeSpanTieWeight = 1e-4;
+
+// TCC camera authorization prompt timeout and supervisor/watchdog timers.
+constexpr int64_t kCameraAuthPromptTimeoutS = 2;
+constexpr double kMaxHardwareTimestampAgeS = kStaleFrameThresholdMs / kMsPerS;
+constexpr int kReconnectInitialBackoffMs = 250;
+constexpr int kReconnectMaxBackoffMs = 2000;
+constexpr int kWatchdogTickIntervalMs = 500;
+constexpr int kReconfigureWaitPollMs = 25;
+constexpr double kFallbackWatchdogFps = 30.0;
+constexpr double kStallExposureMultiplier = 4.0;
+constexpr double kStallFrameBudgetCount = 5.0;
+constexpr double kStallInitialFrameLimitMs = 4000.0;
+constexpr double kStallActiveStreamLimitMs = 3000.0;
 
 NSArray<AVCaptureDeviceType>* VideoDeviceTypes() {
   NSMutableArray<AVCaptureDeviceType>* types = [NSMutableArray
@@ -77,16 +106,22 @@ std::vector<CameraMode> EnumerateDeviceModes(AVCaptureDevice* dev) {
     for (AVFrameRateRange* range in fmt.videoSupportedFrameRateRanges) {
       const double min_r = range.minFrameRate;
       const double max_r = range.maxFrameRate;
-      std::vector<double> candidates = {15.0, 30.0, 60.0, 90.0, 100.0, 120.0};
+      std::vector<double> candidates(kCandidateFpsModes.begin(),
+                                     kCandidateFpsModes.end());
       candidates.push_back(std::round(max_r));
       for (double fps : candidates) {
         if (!(fps > 0.0)) continue;
-        if (fps < min_r - 0.5 || fps > max_r + 0.5) continue;
+        if (fps < min_r - kFpsRangeMargin || fps > max_r + kFpsRangeMargin) {
+          continue;
+        }
         const double clamped = std::clamp(fps, min_r, max_r);
-        const int key_fps = static_cast<int>(std::lround(clamped * 10.0));
+        const int key_fps =
+            static_cast<int>(std::lround(clamped * kFpsTenthsScale));
         if (seen.insert({w, h, key_fps}).second) {
-          modes.push_back(CameraMode{w, h, std::round(clamped * 10.0) / 10.0,
-                                     PixelFormat::kGray8});
+          modes.push_back(
+              CameraMode{w, h,
+                         std::round(clamped * kFpsTenthsScale) / kFpsTenthsScale,
+                         PixelFormat::kGray8});
         }
       }
     }
@@ -107,14 +142,14 @@ CMTime SafeFrameDurationForRange(double req_fps, AVFrameRateRange* range) {
   if (!CMTIME_IS_NUMERIC(min_dur) || !CMTIME_IS_NUMERIC(max_dur)) {
     return kCMTimeInvalid;
   }
-  if (!std::isfinite(req_fps) || req_fps >= range.maxFrameRate - 1e-3) {
+  if (!std::isfinite(req_fps) || req_fps >= range.maxFrameRate - kFpsBoundaryEps) {
     return min_dur;
   }
-  if (req_fps <= range.minFrameRate + 1e-3) {
+  if (req_fps <= range.minFrameRate + kFpsBoundaryEps) {
     return max_dur;
   }
   const CMTimeScale scale =
-      (min_dur.timescale > 0) ? min_dur.timescale : 1000000;
+      (min_dur.timescale > 0) ? min_dur.timescale : kDefaultCmTimeScale;
   // Round UP so duration is never shorter than minFrameDuration (which would
   // exceed maxFrameRate and throw NSInvalidArgumentException in AVFoundation).
   const CMTimeValue val = std::max<CMTimeValue>(
@@ -328,7 +363,7 @@ class AVFoundationCameraSource final : public CameraSource {
         rb.exposure_mismatch = true;
       } else {
         const double tol =
-            std::max(0.5, 0.15 * requested_controls_.exposure_ms);
+            ExposureReadbackToleranceMs(requested_controls_.exposure_ms);
         rb.exposure_mismatch =
             actual_controls_.auto_exposure ||
             (std::abs(actual_controls_.exposure_ms -
@@ -341,7 +376,8 @@ class AVFoundationCameraSource final : public CameraSource {
       } else {
         rb.gain_mismatch =
             actual_controls_.auto_gain ||
-            (std::abs(actual_controls_.gain - requested_controls_.gain) > 2.0);
+            (std::abs(actual_controls_.gain - requested_controls_.gain) >
+             kGainReadbackAbsTol);
       }
     } else if (capabilities_.manual_gain_supported &&
                !actual_controls_.auto_gain) {
@@ -486,14 +522,17 @@ class AVFoundationCameraSource final : public CameraSource {
     if (sess && sess.synchronizationClock && CMTIME_IS_NUMERIC(pts)) {
       const double pts_s = CMTimeGetSeconds(pts);
       if (std::isfinite(pts_s)) {
-        raw_pts_ns = static_cast<int64_t>(pts_s * 1e9);
+        raw_pts_ns = static_cast<int64_t>(pts_s * static_cast<double>(kNsPerS));
       }
       const CMTime host_pts = CMSyncConvertTime(
           pts, sess.synchronizationClock, CMClockGetHostTimeClock());
       const CMTime host_now = CMClockGetTime(CMClockGetHostTimeClock());
       const double age_s = CMTimeGetSeconds(CMTimeSubtract(host_now, host_pts));
-      if (std::isfinite(age_s) && age_s >= 0.0 && age_s <= 0.5) {
-        capture_ns = delivery_ns - static_cast<int64_t>(age_s * 1e9);
+      if (std::isfinite(age_s) && age_s >= 0.0 &&
+          age_s <= kMaxHardwareTimestampAgeS) {
+        capture_ns =
+            delivery_ns -
+            static_cast<int64_t>(age_s * static_cast<double>(kNsPerS));
         map_qual = TimestampMappingQuality::kExact;
         ts_kind = TimestampKind::kStartOfExposure;
       }
@@ -505,8 +544,8 @@ class AVFoundationCameraSource final : public CameraSource {
     {
       std::lock_guard lock(mutex_);
       if (!actual_controls_.auto_exposure && actual_controls_.exposure_ms > 0.0) {
-        frame_exposure_ns = static_cast<uint64_t>(
-            std::llround(actual_controls_.exposure_ms * 1e6));
+        frame_exposure_ns = static_cast<uint64_t>(std::llround(
+            actual_controls_.exposure_ms * static_cast<double>(kNsPerMs)));
       }
     }
 
@@ -666,7 +705,9 @@ class AVFoundationCameraSource final : public CameraSource {
                                    dispatch_semaphore_signal(sem);
                                  }];
         dispatch_semaphore_wait(
-            sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+            sem,
+            dispatch_time(DISPATCH_TIME_NOW,
+                          kCameraAuthPromptTimeoutS * NSEC_PER_SEC));
         if (!granted) {
           SetFault(CameraFault::kPermissionDenied,
                    "macOS Camera permission not granted. Approve Camera access "
@@ -805,7 +846,7 @@ class AVFoundationCameraSource final : public CameraSource {
       const CameraMode post_start = ReadNegotiatedModeFromDevice(dev, req_mode);
       if (post_start.width != req_mode.width ||
           post_start.height != req_mode.height ||
-          std::abs(post_start.fps - req_mode.fps) > 1.0) {
+          std::abs(post_start.fps - req_mode.fps) > kModeFpsMismatchTolerance) {
         ConfigureDeviceMode(dev, req_mode);
       }
       const CameraMode final_neg = ReadNegotiatedModeFromDevice(dev, req_mode);
@@ -872,15 +913,16 @@ class AVFoundationCameraSource final : public CameraSource {
     std::lock_guard lk(monitor_mu_);
     if (monitor_thread_.joinable()) return;
     monitor_thread_ = std::thread([this]() {
-      int backoff_ms = 250;
+      int backoff_ms = kReconnectInitialBackoffMs;
       while (want_running_.load(std::memory_order_acquire)) {
         if (connected_.load(std::memory_order_acquire)) {
-          // Watchdog tick every 500 ms (interruptible immediately by Stop() or
-          // disconnect notifications).
+          // Watchdog tick every kWatchdogTickIntervalMs (interruptible
+          // immediately by Stop() or disconnect notifications).
           {
             std::unique_lock ul(monitor_mu_);
             monitor_cv_.wait_for(
-                ul, std::chrono::milliseconds(500), [this]() {
+                ul, std::chrono::milliseconds(kWatchdogTickIntervalMs),
+                [this]() {
                   return !want_running_.load(std::memory_order_acquire) ||
                          !connected_.load(std::memory_order_acquire);
                 });
@@ -888,10 +930,10 @@ class AVFoundationCameraSource final : public CameraSource {
           if (!want_running_.load(std::memory_order_acquire)) break;
           if (connected_.load(std::memory_order_acquire)) {
             if (CheckStreamStalled()) {
-              backoff_ms = 250;
+              backoff_ms = kReconnectInitialBackoffMs;
               // Fall straight through to reconnect below.
             } else {
-              backoff_ms = 250;
+              backoff_ms = kReconnectInitialBackoffMs;
               continue;
             }
           }
@@ -901,7 +943,7 @@ class AVFoundationCameraSource final : public CameraSource {
         if (reconfiguring_.load(std::memory_order_acquire)) {
           std::unique_lock ul(monitor_mu_);
           monitor_cv_.wait_for(
-              ul, std::chrono::milliseconds(25), [this]() {
+              ul, std::chrono::milliseconds(kReconfigureWaitPollMs), [this]() {
                 return !want_running_.load(std::memory_order_acquire) ||
                        !reconfiguring_.load(std::memory_order_acquire);
               });
@@ -934,9 +976,9 @@ class AVFoundationCameraSource final : public CameraSource {
           reopened = StartSessionOnceLocked();
         }
         if (reopened) {
-          backoff_ms = 250;
+          backoff_ms = kReconnectInitialBackoffMs;
         } else {
-          backoff_ms = std::min(backoff_ms * 2, 2000);
+          backoff_ms = std::min(backoff_ms * 2, kReconnectMaxBackoffMs);
         }
       }
     });
@@ -952,7 +994,7 @@ class AVFoundationCameraSource final : public CameraSource {
     if (ref_ns <= 0 || now_ns <= ref_ns) return false;
 
     double exp_ms = 0.0;
-    double fps = 30.0;
+    double fps = kFallbackWatchdogFps;
     bool dev_disconnected = false;
     {
       std::lock_guard lock(mutex_);
@@ -965,12 +1007,17 @@ class AVFoundationCameraSource final : public CameraSource {
     }
 
     const double exp_bound_ms =
-        (std::isfinite(exp_ms) && exp_ms > 0.0) ? (4.0 * exp_ms) : 0.0;
+        (std::isfinite(exp_ms) && exp_ms > 0.0)
+            ? (kStallExposureMultiplier * exp_ms)
+            : 0.0;
     const double fps_bound_ms =
-        (std::isfinite(fps) && fps > 0.0) ? (5000.0 / fps) : 0.0;
-    const double base_ms = (last_f == 0) ? 4000.0 : 3000.0;
+        (std::isfinite(fps) && fps > 0.0)
+            ? ((kStallFrameBudgetCount * kMsPerS) / fps)
+            : 0.0;
+    const double base_ms =
+        (last_f == 0) ? kStallInitialFrameLimitMs : kStallActiveStreamLimitMs;
     const double limit_ms = std::max({base_ms, exp_bound_ms, fps_bound_ms});
-    const double elapsed_ms = static_cast<double>(now_ns - ref_ns) * 1e-6;
+    const double elapsed_ms = static_cast<double>(now_ns - ref_ns) * kMsPerNs;
 
     if (!dev_disconnected && elapsed_ms < limit_ms) {
       return false;
@@ -1026,7 +1073,7 @@ class AVFoundationCameraSource final : public CameraSource {
     const bool high_bandwidth_req =
         (static_cast<double>(req.width) * static_cast<double>(req.height) *
              std::max(1.0, req.fps) >=
-         1280.0 * 720.0 * 15.0);
+         kHighBandwidthPixelRate);
 
     for (AVCaptureDeviceFormat* fmt in dev.formats) {
       CMVideoDimensions dims =
@@ -1046,20 +1093,22 @@ class AVFoundationCameraSource final : public CameraSource {
                               subtype == kCMVideoCodecType_JPEG);
         const bool is_mono = (subtype == kCVPixelFormatType_OneComponent8);
         if (!is_mjpg && !is_mono) {
-          fmt_penalty = 0.25;
+          fmt_penalty = kUncompressedYuvFormatPenalty;
         }
       }
       for (AVFrameRateRange* r in fmt.videoSupportedFrameRateRanges) {
         double fps_err = 0.0;
-        if (req.fps < r.minFrameRate - 1e-3) {
+        if (req.fps < r.minFrameRate - kFpsBoundaryEps) {
           fps_err = r.minFrameRate - req.fps;
-        } else if (req.fps > r.maxFrameRate + 1e-3) {
+        } else if (req.fps > r.maxFrameRate + kFpsBoundaryEps) {
           fps_err = req.fps - r.maxFrameRate;
         }
         const double range_span_tie =
-            std::max(0.0, r.maxFrameRate - r.minFrameRate) * 1e-4;
-        const double score =
-            dim_err * 100.0 + fps_err * 10.0 + fmt_penalty + range_span_tie;
+            std::max(0.0, r.maxFrameRate - r.minFrameRate) *
+            kModeScoreRangeSpanTieWeight;
+        const double score = dim_err * kModeScoreDimWeight +
+                             fps_err * kModeScoreFpsWeight + fmt_penalty +
+                             range_span_tie;
         if (score < best_score) {
           best_score = score;
           best_fmt = fmt;
@@ -1162,8 +1211,8 @@ class AVFoundationCameraSource final : public CameraSource {
         actual_controls_.auto_exposure = true;
         if (!requested_controls_.auto_exposure) {
           actual_controls_.exposure_ms =
-              negotiated_mode_.fps > 0.0 ? (1000.0 / negotiated_mode_.fps)
-                                         : 16.6;
+              negotiated_mode_.fps > 0.0 ? (kMsPerS / negotiated_mode_.fps)
+                                         : kDefaultFallbackExposureMs;
         }
       }
       if (!capabilities_.manual_gain_supported) {

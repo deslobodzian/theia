@@ -19,10 +19,50 @@ namespace vision {
 
 inline constexpr uint32_t kConfigSchemaVersion = 1;
 
+// Default network ports (FRC robot port allocation range 5800-5810) and TCP bounds.
+inline constexpr uint16_t kDefaultHttpPort = 5805;
+inline constexpr uint16_t kDefaultNt4Port = 5810;
+inline constexpr int64_t kMinTcpPort = 1;
+inline constexpr int64_t kMaxTcpPort = 65535;
+// Existing config validation upper bound on FRC team number (0 = unset).
+inline constexpr int64_t kMaxConfigFrcTeamNumber = 99999;
+
+// Maximum accepted image width/height (pixels) for camera modes and calibrations.
+inline constexpr int64_t kMaxImageDimensionPx = 16384;
+// Config validation bounds for camera mode FPS and manual exposure/gain controls.
+inline constexpr double kMaxCameraModeFps = 1000.0;
+inline constexpr double kMaxControlExposureMs = 2000.0;
+inline constexpr double kMaxControlGain = 1000.0;
+
+// Stream settings defaults and config validation bounds.
+inline constexpr double kDefaultStreamMaxFps = 30.0;
+inline constexpr double kDefaultStreamScale = 1.0;
+inline constexpr int kDefaultStreamQuality = 80;
+inline constexpr double kMaxStreamFps = 240.0;
+inline constexpr double kMinStreamScaleExclusive = 0.05;
+inline constexpr double kMaxStreamScale = 1.0;
+inline constexpr int kMinStreamQuality = 1;
+inline constexpr int kMaxStreamQuality = 100;
+
+// NT4 connection defaults and minimum validation intervals.
+inline constexpr int kDefaultNt4ReconnectIntervalMs = 1000;
+inline constexpr int kDefaultNt4RttSyncIntervalMs = 2000;
+inline constexpr int kMinNt4ReconnectIntervalMs = 50;
+inline constexpr int kMinNt4RttSyncIntervalMs = 100;
+
+// Multi-camera fusion disagreement defaults and config validation upper bounds.
+inline constexpr double kDefaultDisagreementThresholdM = 0.25;
+inline constexpr double kDefaultDisagreementThresholdDeg = 8.0;
+inline constexpr double kMaxDisagreementThresholdM = 20.0;
+inline constexpr double kMaxDisagreementThresholdDeg = 180.0;
+
+// Sentinel value indicating a calibration record has no recorded reprojection RMS.
+inline constexpr double kUnknownReprojErrorPx = -1.0;
+
 struct StreamSettings {
-  double max_fps{30.0};
-  double scale{1.0};
-  int quality{80};
+  double max_fps{kDefaultStreamMaxFps};
+  double scale{kDefaultStreamScale};
+  int quality{kDefaultStreamQuality};
   bool enabled{true};
 
   bool operator==(const StreamSettings&) const = default;
@@ -31,8 +71,8 @@ struct StreamSettings {
 
 struct CalibrationRecord {
   gpu_apriltags::CameraModel camera_model{};
-  double reproj_error_px{-1.0};
-  double held_out_reproj_error_px{-1.0};
+  double reproj_error_px{kUnknownReprojErrorPx};
+  double held_out_reproj_error_px{kUnknownReprojErrorPx};
   double max_corner_uncertainty_px{0.0};
   double fx_uncertainty_px{0.0};
   double fy_uncertainty_px{0.0};
@@ -87,12 +127,12 @@ struct CameraConfigEntry {
 struct Nt4Settings {
   bool enabled{true};
   std::string server_host{"127.0.0.1"};
-  uint16_t server_port{5810};
+  uint16_t server_port{kDefaultNt4Port};
   int team_number{0};
   std::string client_name{"vision"};
   std::string table_prefix{"/vision"};
-  int reconnect_interval_ms{1000};
-  int rtt_sync_interval_ms{2000};
+  int reconnect_interval_ms{kDefaultNt4ReconnectIntervalMs};
+  int rtt_sync_interval_ms{kDefaultNt4RttSyncIntervalMs};
   bool publish_detections_json{false};
 
   bool operator==(const Nt4Settings&) const = default;
@@ -102,8 +142,8 @@ struct Nt4Settings {
 struct VisionConfig {
   uint32_t schema_version{kConfigSchemaVersion};
   bool match_lock{false};
-  double disagreement_threshold_m{0.25};
-  double disagreement_threshold_deg{8.0};
+  double disagreement_threshold_m{kDefaultDisagreementThresholdM};
+  double disagreement_threshold_deg{kDefaultDisagreementThresholdDeg};
   std::string field_layout_path;
   Nt4Settings nt4{};
   // Keyed strictly by CameraConfigEntry::stable_key.
@@ -167,9 +207,12 @@ bool ValidateNonFoldingCameraModel(
     const std::vector<std::array<double, 2>>& extra_check_points,
     std::string* error = nullptr);
 
-// Reprojection RMS threshold (px) at or above which a calibration is
-// classified as "Poor" and refused for active pose estimation (matching
-// QualityLabelFromReprojError and CalibrationSession::Solve).
+// Reprojection RMS thresholds (px):
+//   < kGoodCalibrationRmsThresholdPx -> "Good"
+//   < kPoorCalibrationRmsThresholdPx -> "Fair"
+//   >= kPoorCalibrationRmsThresholdPx -> "Poor" (refused for active pose
+//   estimation, matching QualityLabelFromReprojError and CalibrationSession::Solve).
+inline constexpr double kGoodCalibrationRmsThresholdPx = 0.35;
 inline constexpr double kPoorCalibrationRmsThresholdPx = 0.80;
 
 // Returns true iff `rec` is "Poor"/"Uncalibrated" or reports a train or

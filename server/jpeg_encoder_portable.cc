@@ -4,12 +4,42 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <numbers>
 
 namespace vision::server {
 namespace {
 
+// ITU-T T.81 / ISO 10918-1 baseline JPEG block geometry, markers, and limits.
+constexpr int kDctBlockDim = 8;
+constexpr int kDctBlockSize = kDctBlockDim * kDctBlockDim;
+constexpr uint32_t kMaxJpegDimensionPx = 65535u;  // SOF0 16-bit dimension limit
+constexpr int kJpegMidpointQuality = 50;
+constexpr int kMinQuantValue = 1;
+constexpr int kMaxQuantValue = 255;
+constexpr float kDctLevelShiftCenter = 128.0f;
+constexpr size_t kReserveCompressionDivisor = 6;
+constexpr size_t kReserveHeaderOverheadBytes = 512;
+
+constexpr uint8_t kJpegMarkerPrefix = 0xFFu;
+constexpr uint8_t kJpegByteStuffZero = 0x00u;
+constexpr uint8_t kJpegMarkerSoi = 0xD8u;
+constexpr uint8_t kJpegMarkerDqt = 0xDBu;
+constexpr uint8_t kJpegMarkerSof0 = 0xC0u;
+constexpr uint8_t kJpegMarkerDht = 0xC4u;
+constexpr uint8_t kJpegMarkerSos = 0xDAu;
+constexpr uint8_t kJpegMarkerEoi = 0xD9u;
+constexpr uint8_t kJpegPrecisionBits = 8u;
+constexpr uint8_t kJpegGrayComponents = 1u;
+constexpr uint8_t kJpegSampling1x1 = 0x11u;
+constexpr uint8_t kJpegDhtDcClassTable0 = 0x00u;
+constexpr uint8_t kJpegDhtAcClassTable0 = 0x10u;
+constexpr uint8_t kJpegSymEob = 0x00u;
+constexpr uint8_t kJpegSymZrl = 0xF0u;  // 16 consecutive zero AC coefficients
+constexpr int kJpegZrlRunLength = 16;
+constexpr uint8_t kJpegSosSpectralEnd = 63u;
+
 // Standard JPEG Annex K luminance quantization table (50% quality baseline).
-constexpr uint8_t kStdLumaQuant[64] = {
+constexpr uint8_t kStdLumaQuant[kDctBlockSize] = {
     16, 11, 10, 16,  24,  40,  51,  61,
     12, 12, 14, 19,  26,  58,  60,  55,
     14, 13, 16, 24,  40,  57,  69,  56,
@@ -93,7 +123,9 @@ struct BitWriter {
       bits -= 8;
       const uint8_t b = static_cast<uint8_t>((buf >> bits) & 0xFFu);
       out.push_back(b);
-      if (b == 0xFFu) out.push_back(0x00u);  // Byte-stuffing
+      if (b == kJpegMarkerPrefix) {
+        out.push_back(kJpegByteStuffZero);  // Byte-stuffing
+      }
     }
   }
 
@@ -114,15 +146,16 @@ int BitLength(int v) noexcept {
   return n;
 }
 
-const std::array<std::array<float, 8>, 8>& CosTable() {
+const std::array<std::array<float, kDctBlockDim>, kDctBlockDim>& CosTable() {
   static const auto kCos = []() {
-    std::array<std::array<float, 8>, 8> t{};
-    constexpr double kPi = 3.14159265358979323846;
-    for (int u = 0; u < 8; ++u) {
+    std::array<std::array<float, kDctBlockDim>, kDctBlockDim> t{};
+    for (int u = 0; u < kDctBlockDim; ++u) {
       const double alpha = (u == 0) ? (1.0 / std::sqrt(2.0)) : 1.0;
-      for (int x = 0; x < 8; ++x) {
+      for (int x = 0; x < kDctBlockDim; ++x) {
         t[u][x] = static_cast<float>(
-            0.5 * alpha * std::cos(((2.0 * x + 1.0) * u * kPi) / 16.0));
+            0.5 * alpha *
+            std::cos(((2.0 * x + 1.0) * u * std::numbers::pi) /
+                     (2.0 * kDctBlockDim)));
       }
     }
     return t;
@@ -159,7 +192,8 @@ void PutBe16(std::vector<uint8_t>& out, uint16_t v) {
 bool EncodeGray8Jpeg(const uint8_t* gray, uint32_t width, uint32_t height,
                      int quality, std::vector<uint8_t>& out) {
   out.clear();
-  if (!gray || width == 0 || height == 0 || width > 65535 || height > 65535) {
+  if (!gray || width == 0 || height == 0 || width > kMaxJpegDimensionPx ||
+      height > kMaxJpegDimensionPx) {
     return false;
   }
 
@@ -174,87 +208,93 @@ bool EncodeGray8Jpeg(const uint8_t* gray, uint32_t width, uint32_t height,
     return t;
   }();
 
-  const int q = std::clamp(quality, 10, 100);
-  const int scale = (q < 50) ? (5000 / q) : (200 - 2 * q);
-  uint8_t qtable[64];
-  float inv_qtable[64];
-  for (int i = 0; i < 64; ++i) {
-    int qv = (kStdLumaQuant[i] * scale + 50) / 100;
-    qv = std::clamp(qv, 1, 255);
+  const int q = std::clamp(quality, kMinJpegQuality, kMaxJpegQuality);
+  const int scale = (q < kJpegMidpointQuality)
+                        ? (kJpegMidpointQuality * kMaxJpegQuality / q)
+                        : (2 * kMaxJpegQuality - 2 * q);
+  uint8_t qtable[kDctBlockSize];
+  float inv_qtable[kDctBlockSize];
+  for (int i = 0; i < kDctBlockSize; ++i) {
+    int qv = (kStdLumaQuant[i] * scale + kJpegMidpointQuality) / kMaxJpegQuality;
+    qv = std::clamp(qv, kMinQuantValue, kMaxQuantValue);
     qtable[i] = static_cast<uint8_t>(qv);
     inv_qtable[i] = 1.0f / static_cast<float>(qv);
   }
 
-  out.reserve(static_cast<size_t>(width) * height / 6 + 512);
+  out.reserve(static_cast<size_t>(width) * height / kReserveCompressionDivisor +
+              kReserveHeaderOverheadBytes);
 
   // SOI
-  out.push_back(0xFFu);
-  out.push_back(0xD8u);
+  out.push_back(kJpegMarkerPrefix);
+  out.push_back(kJpegMarkerSoi);
 
   // DQT (single 8-bit luma table id=0 in zigzag order)
-  out.push_back(0xFFu);
-  out.push_back(0xDBu);
-  PutBe16(out, 2 + 1 + 64);
+  out.push_back(kJpegMarkerPrefix);
+  out.push_back(kJpegMarkerDqt);
+  PutBe16(out, static_cast<uint16_t>(2 + 1 + kDctBlockSize));
   out.push_back(0x00u);
-  for (int i = 0; i < 64; ++i) out.push_back(qtable[kZigZag[i]]);
+  for (int i = 0; i < kDctBlockSize; ++i) out.push_back(qtable[kZigZag[i]]);
 
   // SOF0 (Baseline DCT, 8-bit, 1 grayscale component)
-  out.push_back(0xFFu);
-  out.push_back(0xC0u);
+  out.push_back(kJpegMarkerPrefix);
+  out.push_back(kJpegMarkerSof0);
   PutBe16(out, 2 + 1 + 2 + 2 + 1 + 3);
-  out.push_back(8);
+  out.push_back(kJpegPrecisionBits);
   PutBe16(out, static_cast<uint16_t>(height));
   PutBe16(out, static_cast<uint16_t>(width));
-  out.push_back(1);  // 1 component (grayscale)
-  out.push_back(1);  // component id
-  out.push_back(0x11u);  // 1x1 sampling
-  out.push_back(0);  // quant table 0
+  out.push_back(kJpegGrayComponents);  // 1 component (grayscale)
+  out.push_back(1);                    // component id
+  out.push_back(kJpegSampling1x1);     // 1x1 sampling
+  out.push_back(0);                    // quant table 0
 
   // DHT DC table 0
-  out.push_back(0xFFu);
-  out.push_back(0xC4u);
-  PutBe16(out, 2 + 1 + 16 + 12);
-  out.push_back(0x00u);
-  out.insert(out.end(), kDcBits, kDcBits + 16);
-  out.insert(out.end(), kDcVals, kDcVals + 12);
+  out.push_back(kJpegMarkerPrefix);
+  out.push_back(kJpegMarkerDht);
+  PutBe16(out,
+          static_cast<uint16_t>(2 + 1 + sizeof(kDcBits) + sizeof(kDcVals)));
+  out.push_back(kJpegDhtDcClassTable0);
+  out.insert(out.end(), kDcBits, kDcBits + sizeof(kDcBits));
+  out.insert(out.end(), kDcVals, kDcVals + sizeof(kDcVals));
 
   // DHT AC table 0
-  out.push_back(0xFFu);
-  out.push_back(0xC4u);
-  PutBe16(out, 2 + 1 + 16 + 162);
-  out.push_back(0x10u);
-  out.insert(out.end(), kAcBits, kAcBits + 16);
-  out.insert(out.end(), kAcVals, kAcVals + 162);
+  out.push_back(kJpegMarkerPrefix);
+  out.push_back(kJpegMarkerDht);
+  PutBe16(out,
+          static_cast<uint16_t>(2 + 1 + sizeof(kAcBits) + sizeof(kAcVals)));
+  out.push_back(kJpegDhtAcClassTable0);
+  out.insert(out.end(), kAcBits, kAcBits + sizeof(kAcBits));
+  out.insert(out.end(), kAcVals, kAcVals + sizeof(kAcVals));
 
   // SOS
-  out.push_back(0xFFu);
-  out.push_back(0xDAu);
+  out.push_back(kJpegMarkerPrefix);
+  out.push_back(kJpegMarkerSos);
   PutBe16(out, 2 + 1 + 2 + 3);
-  out.push_back(1);  // 1 component
-  out.push_back(1);  // component id
-  out.push_back(0x00u);  // DC table 0, AC table 0
+  out.push_back(kJpegGrayComponents);  // 1 component
+  out.push_back(1);                    // component id
+  out.push_back(0x00u);                // DC table 0, AC table 0
   out.push_back(0);
-  out.push_back(63);
+  out.push_back(kJpegSosSpectralEnd);
   out.push_back(0);
 
   BitWriter bw{out};
   int prev_dc = 0;
-  float block[64];
-  float dct[64];
-  int zz[64];
+  float block[kDctBlockSize];
+  float dct[kDctBlockSize];
+  int zz[kDctBlockSize];
 
-  for (uint32_t by = 0; by < height; by += 8) {
-    for (uint32_t bx = 0; bx < width; bx += 8) {
-      for (int r = 0; r < 8; ++r) {
+  for (uint32_t by = 0; by < height; by += kDctBlockDim) {
+    for (uint32_t bx = 0; bx < width; bx += kDctBlockDim) {
+      for (int r = 0; r < kDctBlockDim; ++r) {
         const uint32_t sy = std::min(height - 1, by + static_cast<uint32_t>(r));
         const uint8_t* row = gray + static_cast<size_t>(sy) * width;
-        for (int c = 0; c < 8; ++c) {
+        for (int c = 0; c < kDctBlockDim; ++c) {
           const uint32_t sx = std::min(width - 1, bx + static_cast<uint32_t>(c));
-          block[r * 8 + c] = static_cast<float>(row[sx]) - 128.0f;
+          block[r * kDctBlockDim + c] =
+              static_cast<float>(row[sx]) - kDctLevelShiftCenter;
         }
       }
       ForwardDct8x8(block, dct);
-      for (int i = 0; i < 64; ++i) {
+      for (int i = 0; i < kDctBlockSize; ++i) {
         const int idx = kZigZag[i];
         zz[i] = static_cast<int>(std::lround(dct[idx] * inv_qtable[idx]));
       }
@@ -273,13 +313,13 @@ bool EncodeGray8Jpeg(const uint8_t* gray, uint32_t width, uint32_t height,
 
       // AC coefficients
       int zero_run = 0;
-      for (int i = 1; i < 64; ++i) {
+      for (int i = 1; i < kDctBlockSize; ++i) {
         if (zz[i] == 0) {
           ++zero_run;
         } else {
-          while (zero_run >= 16) {
-            bw.PutBits(ac_ht.code[0xF0u], ac_ht.size[0xF0u]);
-            zero_run -= 16;
+          while (zero_run >= kJpegZrlRunLength) {
+            bw.PutBits(ac_ht.code[kJpegSymZrl], ac_ht.size[kJpegSymZrl]);
+            zero_run -= kJpegZrlRunLength;
           }
           const int cat = BitLength(zz[i]);
           const uint8_t sym = static_cast<uint8_t>((zero_run << 4) | cat);
@@ -292,15 +332,15 @@ bool EncodeGray8Jpeg(const uint8_t* gray, uint32_t width, uint32_t height,
         }
       }
       if (zero_run > 0) {
-        bw.PutBits(ac_ht.code[0x00u], ac_ht.size[0x00u]);  // EOB
+        bw.PutBits(ac_ht.code[kJpegSymEob], ac_ht.size[kJpegSymEob]);  // EOB
       }
     }
   }
   bw.Flush();
 
   // EOI
-  out.push_back(0xFFu);
-  out.push_back(0xD9u);
+  out.push_back(kJpegMarkerPrefix);
+  out.push_back(kJpegMarkerEoi);
   return true;
 }
 

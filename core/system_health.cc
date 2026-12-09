@@ -21,6 +21,16 @@
 namespace vision {
 namespace {
 
+constexpr double kBytesPerMiB = 1024.0 * 1024.0;
+constexpr double kPercentScale = 100.0;
+// Minimum elapsed wall time (1 ms) before computing process CPU % ratio.
+constexpr double kMinProcCpuSampleDtS = 1e-3;
+#if defined(__linux__)
+constexpr double kKiBPerMiB = 1024.0;
+// Linux sysfs thermal_zone0 reports millidegrees C when reading > 1000.
+constexpr double kSysfsMilliCelsiusThreshold = 1000.0;
+#endif
+
 int64_t DefaultProcessStartNs() noexcept {
   static const int64_t kStartNs = steady_now_ns();
   return kStartNs;
@@ -30,7 +40,7 @@ double ElapsedSeconds(int64_t now_ns, int64_t start_ns) noexcept {
   if (now_ns <= start_ns) return 0.0;
   const uint64_t diff_ns =
       static_cast<uint64_t>(now_ns) - static_cast<uint64_t>(start_ns);
-  return static_cast<double>(diff_ns) * 1e-9;
+  return static_cast<double>(diff_ns) * kSecondsPerNs;
 }
 
 double QueryOsUptimeSeconds() noexcept {
@@ -44,7 +54,7 @@ double QueryOsUptimeSeconds() noexcept {
     if (::gettimeofday(&now, nullptr) == 0) {
       const double sec = static_cast<double>(now.tv_sec - boottime.tv_sec) +
                          static_cast<double>(now.tv_usec - boottime.tv_usec) *
-                             1e-6;
+                             kSecondsPerUs;
       return std::max(0.0, sec);
     }
   }
@@ -67,12 +77,12 @@ double QueryMemoryRssMb() noexcept {
   mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
   if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
                 reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS) {
-    return static_cast<double>(info.resident_size) / (1024.0 * 1024.0);
+    return static_cast<double>(info.resident_size) / kBytesPerMiB;
   }
   struct rusage ru {};
   if (::getrusage(RUSAGE_SELF, &ru) == 0) {
     // On macOS ru_maxrss is in bytes.
-    return static_cast<double>(ru.ru_maxrss) / (1024.0 * 1024.0);
+    return static_cast<double>(ru.ru_maxrss) / kBytesPerMiB;
   }
   return 0.0;
 #elif defined(__linux__)
@@ -83,13 +93,13 @@ double QueryMemoryRssMb() noexcept {
     const long page_size = ::sysconf(_SC_PAGESIZE);
     if (page_size > 0) {
       return static_cast<double>(rss_pages) * static_cast<double>(page_size) /
-             (1024.0 * 1024.0);
+             kBytesPerMiB;
     }
   }
   struct rusage ru {};
   if (::getrusage(RUSAGE_SELF, &ru) == 0) {
     // On Linux ru_maxrss is in KiB.
-    return static_cast<double>(ru.ru_maxrss) / 1024.0;
+    return static_cast<double>(ru.ru_maxrss) / kKiBPerMiB;
   }
   return 0.0;
 #else
@@ -108,10 +118,12 @@ double QueryLoadAvg1m() noexcept {
 double QueryProcessCpuSeconds() noexcept {
   struct rusage ru {};
   if (::getrusage(RUSAGE_SELF, &ru) == 0) {
-    const double user_s = static_cast<double>(ru.ru_utime.tv_sec) +
-                          static_cast<double>(ru.ru_utime.tv_usec) * 1e-6;
-    const double sys_s = static_cast<double>(ru.ru_stime.tv_sec) +
-                         static_cast<double>(ru.ru_stime.tv_usec) * 1e-6;
+    const double user_s =
+        static_cast<double>(ru.ru_utime.tv_sec) +
+        static_cast<double>(ru.ru_utime.tv_usec) * kSecondsPerUs;
+    const double sys_s =
+        static_cast<double>(ru.ru_stime.tv_sec) +
+        static_cast<double>(ru.ru_stime.tv_usec) * kSecondsPerUs;
     return std::max(0.0, user_s + sys_s);
   }
   return 0.0;
@@ -157,7 +169,7 @@ bool QueryHostCpuTicks(uint64_t* busy_ticks, uint64_t* total_ticks) noexcept {
 double FallbackCpuPctFromLoad(double load_1m) noexcept {
   const long ncpu = ::sysconf(_SC_NPROCESSORS_ONLN);
   const double cores = (ncpu > 0) ? static_cast<double>(ncpu) : 1.0;
-  return std::clamp((load_1m / cores) * 100.0, 0.0, 100.0);
+  return std::clamp((load_1m / cores) * kPercentScale, 0.0, kPercentScale);
 }
 
 }  // namespace
@@ -168,10 +180,12 @@ ThermalState QueryPlatformThermalState() noexcept {
   std::ifstream in("/sys/class/thermal/thermal_zone0/temp");
   double milli_c = 0.0;
   if (in >> milli_c && std::isfinite(milli_c) && milli_c > 0.0) {
-    const double c = (milli_c > 1000.0) ? (milli_c / 1000.0) : milli_c;
-    if (c >= 90.0) return ThermalState::kCritical;
-    if (c >= 80.0) return ThermalState::kSerious;
-    if (c >= 70.0) return ThermalState::kFair;
+    const double c = (milli_c > kSysfsMilliCelsiusThreshold)
+                         ? (milli_c / kSysfsMilliCelsiusThreshold)
+                         : milli_c;
+    if (c >= kThermalCriticalTempC) return ThermalState::kCritical;
+    if (c >= kThermalSeriousTempC) return ThermalState::kSerious;
+    if (c >= kThermalFairTempC) return ThermalState::kFair;
   }
 #endif
   return ThermalState::kNominal;
@@ -266,8 +280,9 @@ SystemHealth SystemHealthMonitor::Sample() {
       const uint64_t d_busy = busy - prev_host_busy_ticks_;
       const uint64_t d_total = total - prev_host_total_ticks_;
       h.cpu_pct = std::clamp(
-          100.0 * static_cast<double>(d_busy) / static_cast<double>(d_total),
-          0.0, 100.0);
+          kPercentScale * static_cast<double>(d_busy) /
+              static_cast<double>(d_total),
+          0.0, kPercentScale);
     } else {
       h.cpu_pct = FallbackCpuPctFromLoad(h.load_avg_1m);
     }
@@ -281,10 +296,11 @@ SystemHealth SystemHealthMonitor::Sample() {
   // Compute vision process CPU % (can exceed 100% on multi-core, clamp to cores*100).
   const double proc_cpu_s = QueryProcessCpuSeconds();
   if (has_prev_proc_cpu_ && now_ns > prev_proc_wall_ns_) {
-    const double dt_s = static_cast<double>(now_ns - prev_proc_wall_ns_) * 1e-9;
+    const double dt_s =
+        static_cast<double>(now_ns - prev_proc_wall_ns_) * kSecondsPerNs;
     const double d_cpu = std::max(0.0, proc_cpu_s - prev_proc_cpu_s_);
-    if (dt_s > 1e-3) {
-      h.process_cpu_pct = std::max(0.0, (d_cpu / dt_s) * 100.0);
+    if (dt_s > kMinProcCpuSampleDtS) {
+      h.process_cpu_pct = std::max(0.0, (d_cpu / dt_s) * kPercentScale);
     }
   }
   prev_proc_wall_ns_ = now_ns;

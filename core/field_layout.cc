@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <limits>
 #include <random>
 #include <sstream>
 
@@ -14,12 +15,32 @@
 namespace vision {
 namespace {
 
-constexpr double kPi = 3.1415926535897932384626433832795;
+constexpr double kQuatNormEps = 1e-12;
+constexpr double kLayoutJsonQuatMinNorm = 1e-9;
+constexpr size_t kLayoutHashShortChars = 16;
+
+// Synthetic renderer background & geometry margins.
+constexpr int kBgGradientHalfSwing = 18;
+constexpr int kBgGradientFullSwing = 36;
+constexpr int kBgCheckerDelta = 6;
+constexpr int kBgMinGray = 40;
+constexpr int kBgMaxGray = 215;
+constexpr int kBgCheckerShiftBits = 6;
+constexpr int32_t kMaxVisibilityMaskTagId = 64;
+constexpr double kRenderMinCornerDepthM = 0.1;
+constexpr double kRenderImageMarginPx = 4.0;
+constexpr double kRenderMinOuterDepthM = 0.05;
+constexpr double kRenderQuietZoneScale = 1.15;
+constexpr int kRenderBboxPadPx = 2;
+constexpr double kRenderRayPlaneEps = 1e-9;
+constexpr double kRenderSupersampleWeight = 0.25;
+constexpr long kGray8Min = 0L;
+constexpr long kGray8Max = 255L;
 
 gpu_apriltags::Mat3 RotationFromQuaternion(double w, double x, double y,
                                            double z) noexcept {
   const double n = std::sqrt(w * w + x * x + y * y + z * z);
-  if (!(n > 1e-12)) return gpu_apriltags::mat3_identity();
+  if (!(n > kQuatNormEps)) return gpu_apriltags::mat3_identity();
   w /= n;
   x /= n;
   y /= n;
@@ -120,17 +141,11 @@ std::vector<uint8_t> BuildTagGrid(const gpu_apriltags::TagFamilySpec& spec,
 }  // namespace
 
 gpu_apriltags::SE3 CameraExtrinsics::ToRobotFromCamera() const noexcept {
-  // Optical (+X right, +Y down, +Z forward) -> NWU (+X forward, +Y left, +Z up)
-  constexpr gpu_apriltags::Mat3 kR_nwu_opt = {
-      0.0,  0.0, 1.0,
-     -1.0,  0.0, 0.0,
-      0.0, -1.0, 0.0,
-  };
   const gpu_apriltags::Mat3 R_mount =
       gpu_apriltags::mat3_mul(Rz(yaw_rad),
                               gpu_apriltags::mat3_mul(Ry(pitch_rad), Rx(roll_rad)));
   gpu_apriltags::SE3 T;
-  T.R = gpu_apriltags::mat3_mul(R_mount, kR_nwu_opt);
+  T.R = gpu_apriltags::mat3_mul(R_mount, kRotationNwuFromOptical);
   T.t = {x_m, y_m, z_m};
   return T;
 }
@@ -139,7 +154,6 @@ CameraExtrinsics CameraExtrinsics::FromXyzYprDeg(double x, double y, double z,
                                                  double yaw_deg,
                                                  double pitch_deg,
                                                  double roll_deg) noexcept {
-  constexpr double kDegToRad = kPi / 180.0;
   return CameraExtrinsics{x, y, z, roll_deg * kDegToRad, pitch_deg * kDegToRad,
                           yaw_deg * kDegToRad};
 }
@@ -236,17 +250,17 @@ std::string FieldLayout::layout_sha256() const {
     double qy = t.wpi_pose.qy;
     double qz = t.wpi_pose.qz;
     const double qn = std::sqrt(qw * qw + qx * qx + qy * qy + qz * qz);
-    if (std::isfinite(qn) && qn > 1e-12) {
+    if (std::isfinite(qn) && qn > kQuatNormEps) {
       qw /= qn;
       qx /= qn;
       qy /= qn;
       qz /= qn;
       // Canonicalize double-cover sign (q == -q).
       const double first_nonzero =
-          (std::abs(qw) > 1e-12)   ? qw
-          : (std::abs(qx) > 1e-12) ? qx
-          : (std::abs(qy) > 1e-12) ? qy
-                                   : qz;
+          (std::abs(qw) > kQuatNormEps)   ? qw
+          : (std::abs(qx) > kQuatNormEps) ? qx
+          : (std::abs(qy) > kQuatNormEps) ? qy
+                                          : qz;
       if (first_nonzero < 0.0) {
         qw = -qw;
         qx = -qx;
@@ -315,8 +329,8 @@ std::string FieldLayout::layout_sha256() const {
 
   const auto digest = st.Finalize();
   static constexpr char kHex[] = "0123456789abcdef";
-  std::string hex(64, '0');
-  for (size_t i = 0; i < 32; ++i) {
+  std::string hex(kSha256HexLength, '0');
+  for (size_t i = 0; i < kSha256DigestBytes; ++i) {
     hex[i * 2 + 0] = kHex[(digest[i] >> 4) & 0x0Fu];
     hex[i * 2 + 1] = kHex[digest[i] & 0x0Fu];
   }
@@ -324,7 +338,7 @@ std::string FieldLayout::layout_sha256() const {
 }
 
 std::string FieldLayout::layout_hash_short() const {
-  return layout_sha256().substr(0, 16);
+  return layout_sha256().substr(0, kLayoutHashShortChars);
 }
 
 bool LoadFieldLayoutFromJson(std::string_view json_text,
@@ -413,7 +427,7 @@ bool LoadFieldLayoutFromJson(std::string_view json_text,
                                 wpi_pose.qx * wpi_pose.qx +
                                 wpi_pose.qy * wpi_pose.qy +
                                 wpi_pose.qz * wpi_pose.qz);
-    if (!std::isfinite(qn) || qn < 1e-9) {
+    if (!std::isfinite(qn) || qn < kLayoutJsonQuatMinNorm) {
       if (error) *error = "field layout: zero-norm quaternion on tag " + std::to_string(id);
       return false;
     }
@@ -452,8 +466,8 @@ FieldLayout MakeDefaultDemoFieldLayout(double tag_size_m) {
   FieldLayout layout;
   layout.name = "Demo Arena (6 Tags)";
   layout.layout_version = "1";
-  layout.length_m = 16.541;
-  layout.width_m = 8.069;
+  layout.length_m = kDefaultFieldLengthM;
+  layout.width_m = kDefaultFieldWidthM;
   layout.default_tag_size_m = tag_size_m;
 
   struct Spec {
@@ -470,7 +484,7 @@ FieldLayout MakeDefaultDemoFieldLayout(double tag_size_m) {
   }};
   const auto R_wpi_at = WpilibTagFromAprilTagFrame();
   for (const auto& s : specs) {
-    const double rad = s.yaw_deg * kPi / 180.0;
+    const double rad = s.yaw_deg * kDegToRad;
     gpu_apriltags::SE3 T_field_wpi = MakeFieldRobotPose(s.x, s.y, rad, s.z);
     FieldTag ft;
     ft.id = s.id;
@@ -501,9 +515,15 @@ std::vector<RenderedTagGroundTruth> RenderFieldTagsGray8(
   // tests realistic background contrast.
   for (int y = 0; y < H; ++y) {
     uint8_t* row = gray_out.data() + static_cast<size_t>(y) * W;
-    const int base = static_cast<int>(opts.background_gray) - 18 + (36 * y) / std::max(1, H);
+    const int base = static_cast<int>(opts.background_gray) -
+                     kBgGradientHalfSwing +
+                     (kBgGradientFullSwing * y) / std::max(1, H);
     for (int x = 0; x < W; ++x) {
-      const int v = std::clamp(base + (((x >> 6) ^ (y >> 6)) & 1 ? 6 : -6), 40, 215);
+      const int v = std::clamp(
+          base + (((x >> kBgCheckerShiftBits) ^ (y >> kBgCheckerShiftBits)) & 1
+                      ? kBgCheckerDelta
+                      : -kBgCheckerDelta),
+          kBgMinGray, kBgMaxGray);
       row[x] = static_cast<uint8_t>(v);
     }
   }
@@ -526,7 +546,7 @@ std::vector<RenderedTagGroundTruth> RenderFieldTagsGray8(
 
   for (const auto& tag : layout.tags) {
     if (opts.visible_tag_mask.has_value()) {
-      if (tag.id < 1 || tag.id > 64 ||
+      if (tag.id < 1 || tag.id > kMaxVisibilityMaskTagId ||
           ((*opts.visible_tag_mask >> static_cast<unsigned>(tag.id - 1)) &
            1ULL) == 0ULL) {
         continue;
@@ -550,13 +570,15 @@ std::vector<RenderedTagGroundTruth> RenderFieldTagsGray8(
     bool all_in = true;
     for (int i = 0; i < 4; ++i) {
       const auto p_cam = T_cam_at.transform_point(obj_corners[i]);
-      if (p_cam[2] <= 0.1) {
+      if (p_cam[2] <= kRenderMinCornerDepthM) {
         all_in = false;
         break;
       }
       const auto proj = camera.project(p_cam);
-      if (!proj.valid || proj.u < 4.0 || proj.u >= static_cast<double>(W) - 4.0 ||
-          proj.v < 4.0 || proj.v >= static_cast<double>(H) - 4.0) {
+      if (!proj.valid || proj.u < kRenderImageMarginPx ||
+          proj.u >= static_cast<double>(W) - kRenderImageMarginPx ||
+          proj.v < kRenderImageMarginPx ||
+          proj.v >= static_cast<double>(H) - kRenderImageMarginPx) {
         all_in = false;
         break;
       }
@@ -564,7 +586,7 @@ std::vector<RenderedTagGroundTruth> RenderFieldTagsGray8(
     }
     if (!all_in) continue;
 
-    double min_edge = 1e9;
+    double min_edge = std::numeric_limits<double>::infinity();
     for (int i = 0; i < 4; ++i) {
       const int j = (i + 1) % 4;
       const double dx = img_corners[j][0] - img_corners[i][0];
@@ -585,7 +607,8 @@ std::vector<RenderedTagGroundTruth> RenderFieldTagsGray8(
   // onto the tag plane (exact under Brown-Conrady & Kannala-Brandt distortion!).
   for (const auto& c : candidates) {
     const double half_border = 0.5 * c.tag->tag_size_m;
-    const double half_outer = half_border * outer_scale * 1.15;  // quiet zone
+    const double half_outer =
+        half_border * outer_scale * kRenderQuietZoneScale;  // quiet zone
     const std::array<gpu_apriltags::Vec3, 4> outer_pts = {{
         {-half_outer,  half_outer, 0.0},
         { half_outer,  half_outer, 0.0},
@@ -596,7 +619,7 @@ std::vector<RenderedTagGroundTruth> RenderFieldTagsGray8(
     double vmin = static_cast<double>(H), vmax = 0.0;
     for (const auto& op : outer_pts) {
       const auto pc = c.T_cam_at.transform_point(op);
-      if (pc[2] > 0.05) {
+      if (pc[2] > kRenderMinOuterDepthM) {
         const auto pr = camera.project(pc);
         if (pr.valid) {
           umin = std::min(umin, pr.u);
@@ -606,10 +629,14 @@ std::vector<RenderedTagGroundTruth> RenderFieldTagsGray8(
         }
       }
     }
-    const int x0 = std::max(0, static_cast<int>(std::floor(umin)) - 2);
-    const int x1 = std::min(W - 1, static_cast<int>(std::ceil(umax)) + 2);
-    const int y0 = std::max(0, static_cast<int>(std::floor(vmin)) - 2);
-    const int y1 = std::min(H - 1, static_cast<int>(std::ceil(vmax)) + 2);
+    const int x0 =
+        std::max(0, static_cast<int>(std::floor(umin)) - kRenderBboxPadPx);
+    const int x1 =
+        std::min(W - 1, static_cast<int>(std::ceil(umax)) + kRenderBboxPadPx);
+    const int y0 =
+        std::max(0, static_cast<int>(std::floor(vmin)) - kRenderBboxPadPx);
+    const int y1 =
+        std::min(H - 1, static_cast<int>(std::ceil(vmax)) + kRenderBboxPadPx);
 
     const auto T_at_cam = c.T_cam_at.inverse();
     const auto grid = BuildTagGrid(family_spec, c.tag->id);
@@ -629,7 +656,7 @@ std::vector<RenderedTagGroundTruth> RenderFieldTagsGray8(
             // Ray in tag frame: O + s * D, intersect with z_tag = 0.
             const gpu_apriltags::Vec3 D_tag =
                 gpu_apriltags::mat3_vec(T_at_cam.R, ray);
-            if (std::abs(D_tag[2]) < 1e-9) continue;
+            if (std::abs(D_tag[2]) < kRenderRayPlaneEps) continue;
             const double s = -T_at_cam.t[2] / D_tag[2];
             if (s <= 0.0) continue;
             const double tx = T_at_cam.t[0] + s * D_tag[0];
@@ -655,8 +682,10 @@ std::vector<RenderedTagGroundTruth> RenderFieldTagsGray8(
         }
         if (hits > 0) {
           const double bg = static_cast<double>(row[px]);
-          const double val = (accum + static_cast<double>(4 - hits) * bg) * 0.25;
-          row[px] = static_cast<uint8_t>(std::clamp(std::lround(val), 0L, 255L));
+          const double val = (accum + static_cast<double>(4 - hits) * bg) *
+                             kRenderSupersampleWeight;
+          row[px] = static_cast<uint8_t>(
+              std::clamp(std::lround(val), kGray8Min, kGray8Max));
         }
       }
     }
@@ -669,8 +698,9 @@ std::vector<RenderedTagGroundTruth> RenderFieldTagsGray8(
     std::mt19937_64 rng(opts.rng_seed);
     std::normal_distribution<double> dist(0.0, opts.noise_sigma);
     for (uint8_t& px : gray_out) {
-      px = static_cast<uint8_t>(
-          std::clamp(std::lround(static_cast<double>(px) + dist(rng)), 0L, 255L));
+      px = static_cast<uint8_t>(std::clamp(
+          std::lround(static_cast<double>(px) + dist(rng)), kGray8Min,
+          kGray8Max));
     }
   }
   return visible;

@@ -23,6 +23,7 @@
 #include "adapters/transport.hpp"
 #include "core/calibration_session.hpp"
 #include "core/camera_runner.hpp"
+#include "core/camera_source.hpp"
 #include "core/capture/camera_factory.hpp"
 #include "core/detector.hpp"
 #include "core/field_layout.hpp"
@@ -31,11 +32,20 @@
 #include "core/recording.hpp"
 #include "core/recording_source.hpp"
 #include "core/system_health.hpp"
+#include "core/time.hpp"
 #include "server/fusion_engine.hpp"
 #include "server/jpeg_encoder.hpp"
 #include "server/stream_utils.hpp"
 
 namespace vision::server {
+
+// Default server configuration values shared across CLI, server, and tests.
+inline constexpr int kDefaultDemoCameraCount = 3;
+inline constexpr int kMinDemoCameraCount = 1;
+inline constexpr int kMaxDemoCameraCount = 4;
+inline constexpr double kDefaultServerCameraFps = 30.0;
+// Default aggregate browser VIS2 WebSocket stream budget (4 Mbps).
+inline constexpr double kDefaultBandwidthCapKbps = 4000.0;
 
 // Resolves a relative input path (e.g. --web-dir, --layout) by checking CWD,
 // then BUILD_WORKING_DIRECTORY, then BUILD_WORKSPACE_DIRECTORY (for `bazel run`).
@@ -79,13 +89,13 @@ using CameraSourceFactoryFn =
 
 struct ServerConfig {
   std::string bind_address{"0.0.0.0"};
-  uint16_t port{5805};
+  uint16_t port{vision::kDefaultHttpPort};
   std::filesystem::path web_dir{"web/dist"};
   std::filesystem::path record_dir;  // Empty -> DefaultRecordDir()
   std::filesystem::path config_path;  // Empty -> DefaultConfigPath()
   bool load_persisted_config{true};
   bool demo_mode{true};
-  int demo_camera_count{3};
+  int demo_camera_count{kDefaultDemoCameraCount};
   bool demo_objects_enabled{true};
   std::string camera_device;  // Empty in demo mode (or enumerate all live cams)
   std::string camera_name{"front-left"};
@@ -93,11 +103,11 @@ struct ServerConfig {
   double replay_fps{0.0};            // <= 0 preserves recorded inter-frame deltas
   bool replay_loop{false};
   bool replay_publish_nt{false};     // Opt-in to publish NT4 during --replay
-  uint32_t width{1280};
-  uint32_t height{720};
-  double fps{30.0};
+  uint32_t width{vision::kDefaultCameraWidthPx};
+  uint32_t height{vision::kDefaultCameraHeightPx};
+  double fps{kDefaultServerCameraFps};
   std::string field_layout_path;
-  double bandwidth_cap_kbps{4000.0};
+  double bandwidth_cap_kbps{kDefaultBandwidthCapKbps};
   nt4::NetworkTablesConfig nt4_config{};
   bool nt4_team_override{false};
   bool nt4_host_override{false};
@@ -111,7 +121,7 @@ struct ServerConfig {
   EnumerateDevicesFn enumerate_devices_fn;
   CameraSourceFactoryFn camera_source_factory;
   int http_send_buf_bytes{0};
-  int camera_stop_timeout_ms{4000};
+  int camera_stop_timeout_ms{vision::kDefaultCameraStopTimeoutMs};
 };
 
 // Production embedded HTTP/1.1 + RFC 6455 WebSocket multi-camera vision server.
@@ -306,8 +316,8 @@ class VisionServer {
   FieldLayout layout_;
   std::string layout_path_;
   bool match_lock_{false};
-  double disagreement_threshold_m_{0.25};
-  double disagreement_threshold_deg_{8.0};
+  double disagreement_threshold_m_{vision::kDefaultDisagreementThresholdM};
+  double disagreement_threshold_deg_{vision::kDefaultDisagreementThresholdDeg};
   uint64_t saved_config_hash_{0};
   bool config_corrupt_dirty_{false};
   std::string config_load_error_;

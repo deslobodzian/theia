@@ -2,16 +2,56 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <limits>
+#include <numbers>
 
 namespace vision::server {
 namespace {
 
-constexpr double kPi = 3.14159265358979323846;
+// Upper cap and scaling multipliers for automatic slow-camera sync-spread
+// widening in EffectiveSyncSpreadMs().
+constexpr double kMaxAutoSyncSpreadCapMs = 100.0;
+constexpr double kAutoSyncSpreadCapMultiplier = 2.0;
+constexpr double kSyncSpreadFramePeriodFactor = 1.5;
+
+// Per-camera pose uncertainty floors and single-tag trust downweighting used
+// when weighting timestamps and falling back to inverse-variance SE(2) fusion.
+constexpr double kMinInputXyStdM = vision::kDefaultMinXyStdM;
+constexpr double kMinInputYawStdRad = vision::kDefaultMinYawStdRad;
+constexpr double kMultiTagTrustScale = 1.0;
+constexpr double kSingleTagTrustScale = 0.35;
+constexpr uint32_t kMinMultiTagCount = 2;
+
+// Worst-case FRC robot sprint speed and angular velocity used to inflate fused
+// uncertainty across inter-camera timestamp spread.
+constexpr double kAssumedSpreadVelMps = 4.0;
+constexpr double kAssumedSpreadYawRateRadS = 4.0;
+
+// Multi-camera joint SE(3) Levenberg-Marquardt solver iteration cap and soft
+// planar-floor prior (weak yaw prior so AprilTags govern heading when no IMU
+// heading is available, while constraining roll/pitch/Z to the arena floor).
+constexpr int kMultiCameraMaxLmIters = 20;
+constexpr double kPlanarPriorHeadingYawRad = 0.0;
+constexpr double kPlanarPriorSigmaYawRad = 10.0;
+constexpr double kPlanarPriorSigmaRollPitchRad = vision::kDefaultFloorTiltStdRad;
+constexpr double kPlanarPriorFloorZM = vision::kDefaultFloorZM;
+constexpr double kPlanarPriorSigmaZM = vision::kDefaultFloorZStdM;
+
+// Minimum multi-camera fused output uncertainty floors (meters / radians).
+constexpr double kMinFusedXyStdM = 0.015;
+constexpr double kMinFusedYawStdRad = 0.01;
+
+// Row-major indices into the 3x3 (x, y, yaw) covariance returned by
+// gpu_apriltags::MultiCameraPoseResult::position_yaw_covariance().
+constexpr size_t kCov3IdxXx = 0;
+constexpr size_t kCov3IdxXy = 1;
+constexpr size_t kCov3IdxYy = 4;
+constexpr size_t kCov3IdxYawYaw = 8;
 
 double WrapAngleRad(double a) noexcept {
-  while (a > kPi) a -= 2.0 * kPi;
-  while (a < -kPi) a += 2.0 * kPi;
+  while (a > std::numbers::pi) a -= 2.0 * std::numbers::pi;
+  while (a < -std::numbers::pi) a += 2.0 * std::numbers::pi;
   return a;
 }
 
@@ -29,8 +69,9 @@ nlohmann::json Pose3dToJson(const Pose3d& p) {
 double EffectiveFrameAgeMs(const PerCameraFusionInput& in,
                            int64_t reference_now_ns) noexcept {
   if (reference_now_ns > 0 && in.capture_time_ns > 0) {
-    return std::max(
-        0.0, static_cast<double>(reference_now_ns - in.capture_time_ns) * 1e-6);
+    return std::max(0.0, static_cast<double>(reference_now_ns -
+                                             in.capture_time_ns) *
+                             vision::kMsPerNs);
   }
   return in.frame_age_ms;
 }
@@ -42,12 +83,13 @@ double EffectiveSyncSpreadMs(double max_sync_spread_ms, double max_period_ms) {
   if (!std::isfinite(max_period_ms) || max_period_ms <= 0.0) {
     return max_sync_spread_ms;
   }
-  constexpr double kMaxAutoSyncSpreadCapMs = 100.0;
-  const double auto_ceiling_ms =
-      std::max(max_sync_spread_ms,
-               std::min(2.0 * max_sync_spread_ms, kMaxAutoSyncSpreadCapMs));
-  return std::max(max_sync_spread_ms,
-                  std::min(1.5 * max_period_ms, auto_ceiling_ms));
+  const double auto_ceiling_ms = std::max(
+      max_sync_spread_ms,
+      std::min(kAutoSyncSpreadCapMultiplier * max_sync_spread_ms,
+               kMaxAutoSyncSpreadCapMs));
+  return std::max(
+      max_sync_spread_ms,
+      std::min(kSyncSpreadFramePeriodFactor * max_period_ms, auto_ceiling_ms));
 }
 
 FusionSnapshot ComputeMultiCameraFusion(
@@ -136,8 +178,9 @@ FusionSnapshot ComputeMultiCameraFusion(
   const double effective_sync_spread_ms =
       EffectiveSyncSpreadMs(max_sync_spread_ms, max_period_ms);
   if (effective_sync_spread_ms > 0.0 && eligible.size() >= 2) {
-    const int64_t max_spread_ns =
-        static_cast<int64_t>(std::llround(effective_sync_spread_ms * 1e6));
+    const int64_t max_spread_ns = static_cast<int64_t>(
+        std::llround(effective_sync_spread_ms *
+                     static_cast<double>(vision::kNsPerMs)));
     std::vector<EligibleCamera> aligned;
     aligned.reserve(eligible.size());
     for (const auto& e : eligible) {
@@ -164,9 +207,11 @@ FusionSnapshot ComputeMultiCameraFusion(
   double sum_w_dt = 0.0;
   for (const auto& e : eligible) {
     const auto& p = e.input->result.pose;
-    const double sx = std::max(p.x_std_m, 0.02);
-    const double sy = std::max(p.y_std_m, 0.02);
-    const double trust_scale = (p.tag_count >= 2) ? 1.0 : 0.35;
+    const double sx = std::max(p.x_std_m, kMinInputXyStdM);
+    const double sy = std::max(p.y_std_m, kMinInputXyStdM);
+    const double trust_scale = (p.tag_count >= kMinMultiTagCount)
+                                   ? kMultiTagTrustScale
+                                   : kSingleTagTrustScale;
     const double w = trust_scale / (0.5 * (sx * sx + sy * sy));
     sum_w_ts += w;
     sum_w_dt +=
@@ -181,10 +226,8 @@ FusionSnapshot ComputeMultiCameraFusion(
       eligible.size() >= 2
           ? std::max(0.0, static_cast<double>(max_contrib_ts_ns -
                                               min_contrib_ts_ns) *
-                              1e-9)
+                              vision::kSecondsPerNs)
           : 0.0;
-  constexpr double kAssumedSpreadVelMps = 4.0;
-  constexpr double kAssumedSpreadYawRateRadS = 4.0;
   const double sigma_pos_spread_m = kAssumedSpreadVelMps * (spread_s * 0.5);
   const double sigma_yaw_spread_rad =
       kAssumedSpreadYawRateRadS * (spread_s * 0.5);
@@ -196,7 +239,7 @@ FusionSnapshot ComputeMultiCameraFusion(
       const auto& pj = eligible[j].input->result.pose.pose_2d;
       const double dist_m = std::hypot(pi.x_m - pj.x_m, pi.y_m - pj.y_m);
       const double ang_deg =
-          std::abs(WrapAngleRad(pi.yaw_rad - pj.yaw_rad)) * (180.0 / kPi);
+          std::abs(WrapAngleRad(pi.yaw_rad - pj.yaw_rad)) * vision::kRadToDeg;
       if (dist_m > out.max_disagreement_m) out.max_disagreement_m = dist_m;
       if (ang_deg > out.max_disagreement_deg) out.max_disagreement_deg = ang_deg;
     }
@@ -255,10 +298,11 @@ FusionSnapshot ComputeMultiCameraFusion(
         obs.corners = t.corners_px;
         obs.corner_cov = t.corner_cov;
         obs.has_corner_cov = t.has_corner_cov;
-        obs.default_corner_sigma_px = 0.5;
+        obs.default_corner_sigma_px = vision::kDefaultCornerSigmaPx;
         obs.decision_margin = t.decision_margin;
         obs.hamming = t.hamming;
-        obs.timestamp_s = static_cast<double>(in.capture_time_ns) * 1e-9;
+        obs.timestamp_s =
+            static_cast<double>(in.capture_time_ns) * vision::kSecondsPerNs;
         obs.camera_id = static_cast<int32_t>(in.camera_id);
         all_obs.push_back(obs);
       }
@@ -266,7 +310,7 @@ FusionSnapshot ComputeMultiCameraFusion(
 
     if (rig.size() >= 2 && all_obs.size() >= 2) {
       gpu_apriltags::MultiCameraOptions mopts;
-      mopts.max_lm_iters = 20;
+      mopts.max_lm_iters = kMultiCameraMaxLmIters;
       mopts.robust_loss = gpu_apriltags::RobustLoss::Huber;
       mopts.enable_outlier_rejection = true;
       if (imu_prior != nullptr) {
@@ -274,8 +318,11 @@ FusionSnapshot ComputeMultiCameraFusion(
       } else {
         // Soft planar floor prior for FRC robots when no IMU heading is present.
         mopts.imu_prior = gpu_apriltags::ImuPrior::make_planar_floor_heading(
-            0.0, /*sigma_yaw_rad=*/10.0, /*sigma_roll_pitch_rad=*/0.05,
-            /*floor_z_m=*/0.0, /*sigma_z_m=*/0.05);
+            kPlanarPriorHeadingYawRad,
+            /*sigma_yaw_rad=*/kPlanarPriorSigmaYawRad,
+            /*sigma_roll_pitch_rad=*/kPlanarPriorSigmaRollPitchRad,
+            /*floor_z_m=*/kPlanarPriorFloorZM,
+            /*sigma_z_m=*/kPlanarPriorSigmaZM);
       }
       const auto solved = gpu_apriltags::solve_multi_camera(
           all_obs, layout.solver_layout, rig, mopts);
@@ -289,15 +336,18 @@ FusionSnapshot ComputeMultiCameraFusion(
           out.pose_3d = p3;
           out.pose_2d = p2;
           out.x_std_m = std::hypot(
-              std::max(0.015, std::sqrt(std::max(0.0, cov3[0]))),
+              std::max(kMinFusedXyStdM,
+                       std::sqrt(std::max(0.0, cov3[kCov3IdxXx]))),
               sigma_pos_spread_m);
           out.y_std_m = std::hypot(
-              std::max(0.015, std::sqrt(std::max(0.0, cov3[4]))),
+              std::max(kMinFusedXyStdM,
+                       std::sqrt(std::max(0.0, cov3[kCov3IdxYy]))),
               sigma_pos_spread_m);
           out.yaw_std_rad = std::hypot(
-              std::max(0.01, std::sqrt(std::max(0.0, cov3[8]))),
+              std::max(kMinFusedYawStdRad,
+                       std::sqrt(std::max(0.0, cov3[kCov3IdxYawYaw]))),
               sigma_yaw_spread_rad);
-          out.cov_xy_m2 = cov3[1];
+          out.cov_xy_m2 = cov3[kCov3IdxXy];
           return out;
         }
       }
@@ -312,11 +362,13 @@ FusionSnapshot ComputeMultiCameraFusion(
 
   for (const auto& e : eligible) {
     const auto& p = e.input->result.pose;
-    const double sx = std::max(p.x_std_m, 0.02);
-    const double sy = std::max(p.y_std_m, 0.02);
-    const double syaw = std::max(p.yaw_std_rad, 0.02);
+    const double sx = std::max(p.x_std_m, kMinInputXyStdM);
+    const double sy = std::max(p.y_std_m, kMinInputXyStdM);
+    const double syaw = std::max(p.yaw_std_rad, kMinInputYawStdRad);
     // Slightly downweight single-tag relative to multi-tag
-    const double trust_scale = (p.tag_count >= 2) ? 1.0 : 0.35;
+    const double trust_scale = (p.tag_count >= kMinMultiTagCount)
+                                   ? kMultiTagTrustScale
+                                   : kSingleTagTrustScale;
     const double wx = trust_scale / (sx * sx);
     const double wy = trust_scale / (sy * sy);
     const double wz = wx;
@@ -342,12 +394,13 @@ FusionSnapshot ComputeMultiCameraFusion(
     out.valid = true;
     out.pose_2d = Pose2d{x, y, yaw};
     out.pose_3d = Pose3d::FromSE3(MakeFieldRobotPose(x, y, yaw, z));
-    out.x_std_m =
-        std::hypot(std::max(0.015, std::sqrt(1.0 / sum_wx)), sigma_pos_spread_m);
-    out.y_std_m =
-        std::hypot(std::max(0.015, std::sqrt(1.0 / sum_wy)), sigma_pos_spread_m);
-    out.yaw_std_rad = std::hypot(std::max(0.01, std::sqrt(1.0 / sum_wyaw)),
-                                 sigma_yaw_spread_rad);
+    out.x_std_m = std::hypot(
+        std::max(kMinFusedXyStdM, std::sqrt(1.0 / sum_wx)), sigma_pos_spread_m);
+    out.y_std_m = std::hypot(
+        std::max(kMinFusedXyStdM, std::sqrt(1.0 / sum_wy)), sigma_pos_spread_m);
+    out.yaw_std_rad = std::hypot(
+        std::max(kMinFusedYawStdRad, std::sqrt(1.0 / sum_wyaw)),
+        sigma_yaw_spread_rad);
   }
   return out;
 }
@@ -381,7 +434,7 @@ ClockSyncSnapshot ComputeClockSync(
   }
 
   if (active_count >= 2 && max_ns >= min_ns) {
-    snap.spread_ms = static_cast<double>(max_ns - min_ns) * 1e-6;
+    snap.spread_ms = static_cast<double>(max_ns - min_ns) * vision::kMsPerNs;
   } else {
     snap.spread_ms = 0.0;
   }

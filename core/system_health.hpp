@@ -15,6 +15,15 @@ namespace vision {
 inline constexpr double kRecentOsRebootThresholdS = 180.0;
 inline constexpr double kRecentProcessRestartThresholdS = 30.0;
 
+// Linux sysfs thermal_zone0 temperature cutoffs (degrees Celsius).
+inline constexpr double kThermalFairTempC = 70.0;
+inline constexpr double kThermalSeriousTempC = 80.0;
+inline constexpr double kThermalCriticalTempC = 90.0;
+
+// Default simulated fault-injection reboot uptimes (seconds).
+inline constexpr double kDefaultSimulatedOsUptimeS = 18.0;
+inline constexpr double kDefaultSimulatedProcessUptimeS = 4.0;
+
 enum class ThermalState : uint32_t {
   kNominal = 0,
   kFair = 1,
@@ -71,8 +80,9 @@ class SystemHealthMonitor {
   int64_t process_start_ns() const noexcept { return process_start_ns_; }
 
   // Simulation hooks for testing / live demo fault injection.
-  void SetSimulatedReboot(bool active, double simulated_os_uptime_s = 18.0,
-                          double simulated_process_uptime_s = 4.0);
+  void SetSimulatedReboot(
+      bool active, double simulated_os_uptime_s = kDefaultSimulatedOsUptimeS,
+      double simulated_process_uptime_s = kDefaultSimulatedProcessUptimeS);
   void SetSimulatedThermalState(std::optional<ThermalState> state);
   void ClearSimulatedOverrides();
 
@@ -90,8 +100,8 @@ class SystemHealthMonitor {
 
   bool simulated_reboot_active_{false};
   int64_t simulated_reboot_started_ns_{0};
-  double simulated_os_uptime_base_s_{18.0};
-  double simulated_process_uptime_base_s_{4.0};
+  double simulated_os_uptime_base_s_{kDefaultSimulatedOsUptimeS};
+  double simulated_process_uptime_base_s_{kDefaultSimulatedProcessUptimeS};
   std::optional<ThermalState> simulated_thermal_state_;
 };
 

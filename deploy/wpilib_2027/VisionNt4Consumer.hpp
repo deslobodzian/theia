@@ -47,6 +47,23 @@
 
 namespace vision::wpilib2027 {
 
+// Exact SI time-unit conversion factors (standalone header; no vision::core include).
+inline constexpr int64_t kNsPerUs = 1'000LL;
+inline constexpr int64_t kNsPerMs = 1'000'000LL;
+inline constexpr int64_t kUsPerMs = 1'000LL;
+inline constexpr double kSecondsPerUs = 1e-6;
+
+// Default VisionNt4Consumer liveness, staleness, clock-skew, stddev floor,
+// subscriber queue depth, and quaternion validity thresholds.
+inline constexpr int64_t kDefaultHeartbeatTimeoutNs = 250LL * kNsPerMs;
+// Matches vision::kStaleFrameThresholdMs (500 ms).
+inline constexpr int64_t kDefaultMaxObservationAgeUs = 500LL * kUsPerMs;
+inline constexpr int64_t kDefaultMaxFutureSkewUs = 50LL * kUsPerMs;
+inline constexpr double kDefaultMinXyStdM = 0.01;
+inline constexpr double kDefaultMinYawStdRad = 0.005;
+inline constexpr unsigned int kDefaultPollStorage = 8u;
+inline constexpr double kMinQuaternionNormSq = 1e-12;
+
 enum class ObservationSource : uint8_t {
   kLive = 0,
   kDemo = 1,
@@ -54,6 +71,32 @@ enum class ObservationSource : uint8_t {
 };
 
 struct VisionObservation {
+  static constexpr size_t kMaxTags = 8;
+  static constexpr size_t kOffsetCaptureTimeUs = 0;
+  static constexpr size_t kOffsetPoseXM =
+      kOffsetCaptureTimeUs + sizeof(int64_t);
+  static constexpr size_t kOffsetPoseYM = kOffsetPoseXM + sizeof(double);
+  static constexpr size_t kOffsetPoseZM = kOffsetPoseYM + sizeof(double);
+  static constexpr size_t kOffsetPoseQw = kOffsetPoseZM + sizeof(double);
+  static constexpr size_t kOffsetPoseQx = kOffsetPoseQw + sizeof(double);
+  static constexpr size_t kOffsetPoseQy = kOffsetPoseQx + sizeof(double);
+  static constexpr size_t kOffsetPoseQz = kOffsetPoseQy + sizeof(double);
+  static constexpr size_t kOffsetStdXM = kOffsetPoseQz + sizeof(double);
+  static constexpr size_t kOffsetStdYM = kOffsetStdXM + sizeof(double);
+  static constexpr size_t kOffsetStdYawRad = kOffsetStdYM + sizeof(double);
+  static constexpr size_t kOffsetAmbiguity = kOffsetStdYawRad + sizeof(double);
+  static constexpr size_t kOffsetTagCount = kOffsetAmbiguity + sizeof(double);
+  static constexpr size_t kOffsetTagIds = kOffsetTagCount + sizeof(int32_t);
+  static constexpr size_t kOffsetValid =
+      kOffsetTagIds + kMaxTags * sizeof(int32_t);
+  static constexpr size_t kOffsetSource = kOffsetValid + sizeof(uint8_t);
+  static constexpr size_t kWireBytes = kOffsetSource + sizeof(uint8_t);
+  static constexpr std::string_view kStructSchema =
+      "int64 capture_time_us;double pose_x_m;double pose_y_m;double pose_z_m;"
+      "double pose_qw;double pose_qx;double pose_qy;double pose_qz;"
+      "double std_x_m;double std_y_m;double std_yaw_rad;double ambiguity;"
+      "int32 tag_count;int32 tag_ids[8];bool valid;uint8 source";
+
   int64_t capture_time_us{0};
   double pose_x_m{0.0};
   double pose_y_m{0.0};
@@ -67,27 +110,19 @@ struct VisionObservation {
   double std_yaw_rad{0.0};
   double ambiguity{0.0};
   int32_t tag_count{0};
-  std::array<int32_t, 8> tag_ids{};
+  std::array<int32_t, kMaxTags> tag_ids{};
   bool valid{false};
   ObservationSource source{ObservationSource::kLive};
 
-  static constexpr size_t kMaxTags = 8;
-  static constexpr size_t kWireBytes = 134;
-  static constexpr std::string_view kStructSchema =
-      "int64 capture_time_us;double pose_x_m;double pose_y_m;double pose_z_m;"
-      "double pose_qw;double pose_qx;double pose_qy;double pose_qz;"
-      "double std_x_m;double std_y_m;double std_yaw_rad;double ambiguity;"
-      "int32 tag_count;int32 tag_ids[8];bool valid;uint8 source";
-
   // Converts NT4 wire microsecond timestamp to WPILib 2027 nanoseconds.
   constexpr int64_t CaptureTimeNsInt64() const noexcept {
-    if (capture_time_us > std::numeric_limits<int64_t>::max() / 1'000LL) {
+    if (capture_time_us > std::numeric_limits<int64_t>::max() / kNsPerUs) {
       return std::numeric_limits<int64_t>::max();
     }
-    if (capture_time_us < std::numeric_limits<int64_t>::min() / 1'000LL) {
+    if (capture_time_us < std::numeric_limits<int64_t>::min() / kNsPerUs) {
       return std::numeric_limits<int64_t>::min();
     }
-    return capture_time_us * 1'000LL;
+    return capture_time_us * kNsPerUs;
   }
 
   constexpr wpi::units::nanosecond_t CaptureTimeNs() const noexcept {
@@ -96,7 +131,8 @@ struct VisionObservation {
 
   // Helper for SwerveDrivePoseEstimator::AddVisionMeasurement timestamps.
   constexpr wpi::units::second_t CaptureTimeSec() const noexcept {
-    return wpi::units::second_t{static_cast<double>(capture_time_us) * 1e-6};
+    return wpi::units::second_t{static_cast<double>(capture_time_us) *
+                                kSecondsPerUs};
   }
 
   wpi::math::Pose3d ToPose3d() const noexcept {
@@ -113,23 +149,42 @@ struct VisionObservation {
   }
 };
 
-static_assert(8 + 56 + 24 + 8 + 4 + 32 + 1 + 1 == 134);
+// Verify packed 134-byte wire layout matches adapters/networktables/nt4_wire.hpp.
+static_assert(VisionObservation::kOffsetCaptureTimeUs == 0);
+static_assert(VisionObservation::kOffsetPoseXM == 8);
+static_assert(VisionObservation::kOffsetPoseYM == 16);
+static_assert(VisionObservation::kOffsetPoseZM == 24);
+static_assert(VisionObservation::kOffsetPoseQw == 32);
+static_assert(VisionObservation::kOffsetPoseQx == 40);
+static_assert(VisionObservation::kOffsetPoseQy == 48);
+static_assert(VisionObservation::kOffsetPoseQz == 56);
+static_assert(VisionObservation::kOffsetStdXM == 64);
+static_assert(VisionObservation::kOffsetStdYM == 72);
+static_assert(VisionObservation::kOffsetStdYawRad == 80);
+static_assert(VisionObservation::kOffsetAmbiguity == 88);
+static_assert(VisionObservation::kOffsetTagCount == 96);
+static_assert(VisionObservation::kOffsetTagIds == 100);
+static_assert(VisionObservation::kOffsetValid == 132);
+static_assert(VisionObservation::kOffsetSource == 133);
 static_assert(VisionObservation::kWireBytes == 134);
 
 namespace detail {
 
+inline constexpr unsigned kBitsPerByte = 8u;
+inline constexpr uint8_t kByteMask = 0xFFu;
+
 inline void WriteLeI64(uint8_t* dst, int64_t v) noexcept {
   uint64_t bits = 0;
   std::memcpy(&bits, &v, sizeof(bits));
-  for (size_t i = 0; i < 8; ++i) {
-    dst[i] = static_cast<uint8_t>((bits >> (i * 8)) & 0xFFu);
+  for (size_t i = 0; i < sizeof(bits); ++i) {
+    dst[i] = static_cast<uint8_t>((bits >> (i * kBitsPerByte)) & kByteMask);
   }
 }
 
 inline int64_t ReadLeI64(const uint8_t* src) noexcept {
   uint64_t bits = 0;
-  for (size_t i = 0; i < 8; ++i) {
-    bits |= static_cast<uint64_t>(src[i]) << (i * 8);
+  for (size_t i = 0; i < sizeof(bits); ++i) {
+    bits |= static_cast<uint64_t>(src[i]) << (i * kBitsPerByte);
   }
   int64_t v = 0;
   std::memcpy(&v, &bits, sizeof(v));
@@ -139,15 +194,15 @@ inline int64_t ReadLeI64(const uint8_t* src) noexcept {
 inline void WriteLeI32(uint8_t* dst, int32_t v) noexcept {
   uint32_t bits = 0;
   std::memcpy(&bits, &v, sizeof(bits));
-  for (size_t i = 0; i < 4; ++i) {
-    dst[i] = static_cast<uint8_t>((bits >> (i * 8)) & 0xFFu);
+  for (size_t i = 0; i < sizeof(bits); ++i) {
+    dst[i] = static_cast<uint8_t>((bits >> (i * kBitsPerByte)) & kByteMask);
   }
 }
 
 inline int32_t ReadLeI32(const uint8_t* src) noexcept {
   uint32_t bits = 0;
-  for (size_t i = 0; i < 4; ++i) {
-    bits |= static_cast<uint32_t>(src[i]) << (i * 8);
+  for (size_t i = 0; i < sizeof(bits); ++i) {
+    bits |= static_cast<uint32_t>(src[i]) << (i * kBitsPerByte);
   }
   int32_t v = 0;
   std::memcpy(&v, &bits, sizeof(v));
@@ -157,15 +212,15 @@ inline int32_t ReadLeI32(const uint8_t* src) noexcept {
 inline void WriteLeDouble(uint8_t* dst, double v) noexcept {
   uint64_t bits = 0;
   std::memcpy(&bits, &v, sizeof(bits));
-  for (size_t i = 0; i < 8; ++i) {
-    dst[i] = static_cast<uint8_t>((bits >> (i * 8)) & 0xFFu);
+  for (size_t i = 0; i < sizeof(bits); ++i) {
+    dst[i] = static_cast<uint8_t>((bits >> (i * kBitsPerByte)) & kByteMask);
   }
 }
 
 inline double ReadLeDouble(const uint8_t* src) noexcept {
   uint64_t bits = 0;
-  for (size_t i = 0; i < 8; ++i) {
-    bits |= static_cast<uint64_t>(src[i]) << (i * 8);
+  for (size_t i = 0; i < sizeof(bits); ++i) {
+    bits |= static_cast<uint64_t>(src[i]) << (i * kBitsPerByte);
   }
   double v = 0.0;
   std::memcpy(&v, &bits, sizeof(v));
@@ -185,11 +240,11 @@ inline std::string NormalizePrefix(std::string_view prefix) {
 struct VisionNt4ConsumerConfig {
   std::string table_prefix{"/vision"};
   // Heartbeat must advance at least once within 250 ms to be considered live.
-  int64_t heartbeat_timeout_ns{250'000'000LL};
+  int64_t heartbeat_timeout_ns{kDefaultHeartbeatTimeoutNs};
   // Observations older than 500 ms are rejected.
-  int64_t max_observation_age_us{500'000LL};
+  int64_t max_observation_age_us{kDefaultMaxObservationAgeUs};
   // Maximum tolerated future timestamp skew from NT4 clock jitter.
-  int64_t max_future_skew_us{50'000LL};
+  int64_t max_future_skew_us{kDefaultMaxFutureSkewUs};
   // Optional 16-char lowercase hex field layout hash prefix matching
   // `<prefix>/field_layout_hash` (FieldLayout::layout_hash_short() /
   // `/api/state` field.layout_hash — NOT the full 64-char `layout_sha256`).
@@ -197,8 +252,8 @@ struct VisionNt4ConsumerConfig {
   std::string expected_layout_hash;
   // Minimum accepted standard deviations to prevent degenerate near-zero
   // variances from pinning the Kalman filter to a single bad measurement.
-  double min_xy_std_m{0.01};
-  double min_yaw_std_rad{0.005};
+  double min_xy_std_m{kDefaultMinXyStdM};
+  double min_yaw_std_rad{kDefaultMinYawStdRad};
 };
 
 }  // namespace vision::wpilib2027
@@ -219,60 +274,87 @@ struct wpi::util::Struct<vision::wpilib2027::VisionObservation> {
 
   static vision::wpilib2027::VisionObservation Unpack(
       std::span<const uint8_t> data) {
-    vision::wpilib2027::VisionObservation obs;
-    if (data.size() < vision::wpilib2027::VisionObservation::kWireBytes) {
+    using Obs = vision::wpilib2027::VisionObservation;
+    Obs obs;
+    if (data.size() < Obs::kWireBytes) {
       return obs;
     }
     const uint8_t* p = data.data();
-    obs.capture_time_us = vision::wpilib2027::detail::ReadLeI64(p + 0);
-    obs.pose_x_m = vision::wpilib2027::detail::ReadLeDouble(p + 8);
-    obs.pose_y_m = vision::wpilib2027::detail::ReadLeDouble(p + 16);
-    obs.pose_z_m = vision::wpilib2027::detail::ReadLeDouble(p + 24);
-    obs.pose_qw = vision::wpilib2027::detail::ReadLeDouble(p + 32);
-    obs.pose_qx = vision::wpilib2027::detail::ReadLeDouble(p + 40);
-    obs.pose_qy = vision::wpilib2027::detail::ReadLeDouble(p + 48);
-    obs.pose_qz = vision::wpilib2027::detail::ReadLeDouble(p + 56);
-    obs.std_x_m = vision::wpilib2027::detail::ReadLeDouble(p + 64);
-    obs.std_y_m = vision::wpilib2027::detail::ReadLeDouble(p + 72);
-    obs.std_yaw_rad = vision::wpilib2027::detail::ReadLeDouble(p + 80);
-    obs.ambiguity = vision::wpilib2027::detail::ReadLeDouble(p + 88);
-    obs.tag_count = vision::wpilib2027::detail::ReadLeI32(p + 96);
-    for (size_t i = 0; i < vision::wpilib2027::VisionObservation::kMaxTags;
-         ++i) {
-      obs.tag_ids[i] =
-          vision::wpilib2027::detail::ReadLeI32(p + 100 + i * sizeof(int32_t));
+    obs.capture_time_us =
+        vision::wpilib2027::detail::ReadLeI64(p + Obs::kOffsetCaptureTimeUs);
+    obs.pose_x_m =
+        vision::wpilib2027::detail::ReadLeDouble(p + Obs::kOffsetPoseXM);
+    obs.pose_y_m =
+        vision::wpilib2027::detail::ReadLeDouble(p + Obs::kOffsetPoseYM);
+    obs.pose_z_m =
+        vision::wpilib2027::detail::ReadLeDouble(p + Obs::kOffsetPoseZM);
+    obs.pose_qw =
+        vision::wpilib2027::detail::ReadLeDouble(p + Obs::kOffsetPoseQw);
+    obs.pose_qx =
+        vision::wpilib2027::detail::ReadLeDouble(p + Obs::kOffsetPoseQx);
+    obs.pose_qy =
+        vision::wpilib2027::detail::ReadLeDouble(p + Obs::kOffsetPoseQy);
+    obs.pose_qz =
+        vision::wpilib2027::detail::ReadLeDouble(p + Obs::kOffsetPoseQz);
+    obs.std_x_m =
+        vision::wpilib2027::detail::ReadLeDouble(p + Obs::kOffsetStdXM);
+    obs.std_y_m =
+        vision::wpilib2027::detail::ReadLeDouble(p + Obs::kOffsetStdYM);
+    obs.std_yaw_rad =
+        vision::wpilib2027::detail::ReadLeDouble(p + Obs::kOffsetStdYawRad);
+    obs.ambiguity =
+        vision::wpilib2027::detail::ReadLeDouble(p + Obs::kOffsetAmbiguity);
+    obs.tag_count =
+        vision::wpilib2027::detail::ReadLeI32(p + Obs::kOffsetTagCount);
+    for (size_t i = 0; i < Obs::kMaxTags; ++i) {
+      obs.tag_ids[i] = vision::wpilib2027::detail::ReadLeI32(
+          p + Obs::kOffsetTagIds + i * sizeof(int32_t));
     }
-    obs.valid = (p[132] != 0);
-    obs.source = static_cast<vision::wpilib2027::ObservationSource>(p[133]);
+    obs.valid = (p[Obs::kOffsetValid] != 0);
+    obs.source = static_cast<vision::wpilib2027::ObservationSource>(
+        p[Obs::kOffsetSource]);
     return obs;
   }
 
   static void Pack(std::span<uint8_t> data,
                    const vision::wpilib2027::VisionObservation& value) {
-    if (data.size() < vision::wpilib2027::VisionObservation::kWireBytes) {
+    using Obs = vision::wpilib2027::VisionObservation;
+    if (data.size() < Obs::kWireBytes) {
       return;
     }
     uint8_t* p = data.data();
-    vision::wpilib2027::detail::WriteLeI64(p + 0, value.capture_time_us);
-    vision::wpilib2027::detail::WriteLeDouble(p + 8, value.pose_x_m);
-    vision::wpilib2027::detail::WriteLeDouble(p + 16, value.pose_y_m);
-    vision::wpilib2027::detail::WriteLeDouble(p + 24, value.pose_z_m);
-    vision::wpilib2027::detail::WriteLeDouble(p + 32, value.pose_qw);
-    vision::wpilib2027::detail::WriteLeDouble(p + 40, value.pose_qx);
-    vision::wpilib2027::detail::WriteLeDouble(p + 48, value.pose_qy);
-    vision::wpilib2027::detail::WriteLeDouble(p + 56, value.pose_qz);
-    vision::wpilib2027::detail::WriteLeDouble(p + 64, value.std_x_m);
-    vision::wpilib2027::detail::WriteLeDouble(p + 72, value.std_y_m);
-    vision::wpilib2027::detail::WriteLeDouble(p + 80, value.std_yaw_rad);
-    vision::wpilib2027::detail::WriteLeDouble(p + 88, value.ambiguity);
-    vision::wpilib2027::detail::WriteLeI32(p + 96, value.tag_count);
-    for (size_t i = 0; i < vision::wpilib2027::VisionObservation::kMaxTags;
-         ++i) {
-      vision::wpilib2027::detail::WriteLeI32(p + 100 + i * sizeof(int32_t),
-                                             value.tag_ids[i]);
+    vision::wpilib2027::detail::WriteLeI64(p + Obs::kOffsetCaptureTimeUs,
+                                           value.capture_time_us);
+    vision::wpilib2027::detail::WriteLeDouble(p + Obs::kOffsetPoseXM,
+                                              value.pose_x_m);
+    vision::wpilib2027::detail::WriteLeDouble(p + Obs::kOffsetPoseYM,
+                                              value.pose_y_m);
+    vision::wpilib2027::detail::WriteLeDouble(p + Obs::kOffsetPoseZM,
+                                              value.pose_z_m);
+    vision::wpilib2027::detail::WriteLeDouble(p + Obs::kOffsetPoseQw,
+                                              value.pose_qw);
+    vision::wpilib2027::detail::WriteLeDouble(p + Obs::kOffsetPoseQx,
+                                              value.pose_qx);
+    vision::wpilib2027::detail::WriteLeDouble(p + Obs::kOffsetPoseQy,
+                                              value.pose_qy);
+    vision::wpilib2027::detail::WriteLeDouble(p + Obs::kOffsetPoseQz,
+                                              value.pose_qz);
+    vision::wpilib2027::detail::WriteLeDouble(p + Obs::kOffsetStdXM,
+                                              value.std_x_m);
+    vision::wpilib2027::detail::WriteLeDouble(p + Obs::kOffsetStdYM,
+                                              value.std_y_m);
+    vision::wpilib2027::detail::WriteLeDouble(p + Obs::kOffsetStdYawRad,
+                                              value.std_yaw_rad);
+    vision::wpilib2027::detail::WriteLeDouble(p + Obs::kOffsetAmbiguity,
+                                              value.ambiguity);
+    vision::wpilib2027::detail::WriteLeI32(p + Obs::kOffsetTagCount,
+                                           value.tag_count);
+    for (size_t i = 0; i < Obs::kMaxTags; ++i) {
+      vision::wpilib2027::detail::WriteLeI32(
+          p + Obs::kOffsetTagIds + i * sizeof(int32_t), value.tag_ids[i]);
     }
-    p[132] = value.valid ? 1u : 0u;
-    p[133] = static_cast<uint8_t>(value.source);
+    p[Obs::kOffsetValid] = value.valid ? 1u : 0u;
+    p[Obs::kOffsetSource] = static_cast<uint8_t>(value.source);
   }
 };
 
@@ -288,7 +370,7 @@ class VisionNt4Consumer {
     const std::string prefix = detail::NormalizePrefix(config_.table_prefix);
 
     wpi::nt::PubSubOptions obs_opts;
-    obs_opts.pollStorage = 8;
+    obs_opts.pollStorage = kDefaultPollStorage;
     fused_obs_sub_ =
         inst_.GetStructTopic<VisionObservation>(prefix + "/fused/observation")
             .Subscribe(VisionObservation{}, obs_opts);
@@ -349,7 +431,7 @@ class VisionNt4Consumer {
       return 0;
     }
 
-    const int64_t now_us = now_ns_i64 / 1'000LL;
+    const int64_t now_us = now_ns_i64 / kNsPerUs;
     size_t accepted = 0;
 
     for (const auto& sample : samples) {
@@ -381,7 +463,7 @@ class VisionNt4Consumer {
                               obs.pose_qx * obs.pose_qx +
                               obs.pose_qy * obs.pose_qy +
                               obs.pose_qz * obs.pose_qz;
-      if (!std::isfinite(qnorm_sq) || qnorm_sq < 1e-12) {
+      if (!std::isfinite(qnorm_sq) || qnorm_sq < kMinQuaternionNormSq) {
         continue;
       }
 
@@ -401,7 +483,8 @@ class VisionNt4Consumer {
                   const wpi::math::Rotation2d& field_heading) {
     return Periodic(
         estimator, field_heading,
-        wpi::units::nanosecond_t{static_cast<double>(wpi::nt::Now() * 1'000LL)});
+        wpi::units::nanosecond_t{
+            static_cast<double>(wpi::nt::Now() * kNsPerUs)});
   }
 
   bool IsHeartbeatAlive(wpi::units::nanosecond_t now_ns) const noexcept {

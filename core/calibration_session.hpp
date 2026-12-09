@@ -8,11 +8,32 @@
 
 #include <nlohmann/json.hpp>
 
+#include "core/camera_source.hpp"
 #include "core/detector.hpp"
+#include "core/field_layout.hpp"
 #include "core/persistence.hpp"
 #include "gpu_apriltags/camera_model.hpp"
 
 namespace vision {
+
+// Calibration board geometry defaults and clamping bounds.
+inline constexpr int kDefaultAprilGridCols = 6;
+inline constexpr int kDefaultAprilGridRows = 4;
+inline constexpr int kMinAprilGridDim = 1;
+inline constexpr int kMaxAprilGridDim = 20;
+inline constexpr double kDefaultAprilGridTagSizeM = 0.10;
+inline constexpr double kDefaultAprilGridSpacingRatio = 0.3;
+inline constexpr double kMinAprilGridSpacingRatio = 0.05;
+inline constexpr double kMaxAprilGridSpacingRatio = 2.0;
+
+// Guided calibration coverage grid (3x3) and sample-diversity defaults.
+inline constexpr int kCalibrationCoverageGridDim = 3;
+inline constexpr uint32_t kDefaultMinCalibrationSamples = 12;
+inline constexpr uint32_t kDefaultMinSolveSamples = 6;
+inline constexpr uint32_t kHardMinSolveSamples = 4;
+inline constexpr uint32_t kDefaultMinSkewedSamples = 3;
+inline constexpr uint32_t kDefaultMinCellsCovered = 7;
+inline constexpr uint32_t kMinScaleBucketsRequired = 2;
 
 // Single 2D-3D planar correspondence on the calibration board (board Z = 0).
 struct CalibrationPoint {
@@ -27,7 +48,7 @@ struct CalibrationBoardTag {
   int32_t tag_id{-1};
   double center_x_m{0.0};
   double center_y_m{0.0};
-  double tag_size_m{0.1651};
+  double tag_size_m{kFrcAprilTagSizeM};
 };
 
 // Planar calibration board layout (multi-tag AprilGrid or single AprilTag).
@@ -35,16 +56,17 @@ struct CalibrationBoardSpec {
   std::string name{"aprilgrid_6x4"};
   // "aprilgrid" or "single_tag"
   std::string board_type{"aprilgrid"};
-  int cols{6};
-  int rows{4};
-  double tag_size_m{0.10};
-  double tag_spacing_ratio{0.3};
+  int cols{kDefaultAprilGridCols};
+  int rows{kDefaultAprilGridRows};
+  double tag_size_m{kDefaultAprilGridTagSizeM};
+  double tag_spacing_ratio{kDefaultAprilGridSpacingRatio};
   int32_t first_tag_id{0};
-  double default_tag_size_m{0.1651};
+  double default_tag_size_m{kFrcAprilTagSizeM};
   // If empty (single_tag), treats the largest valid detected tag as target.
   std::vector<CalibrationBoardTag> tags;
 
-  static CalibrationBoardSpec MakeSingleTag(double tag_size_m = 0.1651);
+  static CalibrationBoardSpec MakeSingleTag(
+      double tag_size_m = kFrcAprilTagSizeM);
   static CalibrationBoardSpec MakeAprilGrid(int cols, int rows,
                                             double tag_size_m,
                                             double tag_spacing_m,
@@ -63,22 +85,22 @@ struct CalibrationFrameSample {
 
 struct CalibrationSessionOptions {
   std::string camera_key;
-  uint32_t width{1280};
-  uint32_t height{720};
+  uint32_t width{kDefaultCameraWidthPx};
+  uint32_t height{kDefaultCameraHeightPx};
   gpu_apriltags::DistortionModel distortion_model{
       gpu_apriltags::DistortionModel::BrownConrady};
   // Calibration target geometry (defaults to 6x4 tag36h11 AprilGrid).
   std::string board_type{"aprilgrid"};
-  int cols{6};
-  int rows{4};
-  double tag_size_m{0.10};
-  double tag_spacing_ratio{0.3};
+  int cols{kDefaultAprilGridCols};
+  int rows{kDefaultAprilGridRows};
+  double tag_size_m{kDefaultAprilGridTagSizeM};
+  double tag_spacing_ratio{kDefaultAprilGridSpacingRatio};
   int32_t first_tag_id{0};
 
-  uint32_t min_samples{12};
-  uint32_t min_solve_samples{6};
-  uint32_t min_skewed_samples{3};
-  uint32_t min_cells_covered{7};
+  uint32_t min_samples{kDefaultMinCalibrationSamples};
+  uint32_t min_solve_samples{kDefaultMinSolveSamples};
+  uint32_t min_skewed_samples{kDefaultMinSkewedSamples};
+  uint32_t min_cells_covered{kDefaultMinCellsCovered};
 
   CalibrationBoardSpec BuildBoardSpec() const;
 };
@@ -181,7 +203,9 @@ class CalibrationSession {
   uint32_t sample_count() const noexcept {
     return static_cast<uint32_t>(samples_.size());
   }
-  const std::array<std::array<uint32_t, 3>, 3>& coverage_grid() const noexcept {
+  const std::array<std::array<uint32_t, kCalibrationCoverageGridDim>,
+                   kCalibrationCoverageGridDim>&
+  coverage_grid() const noexcept {
     return coverage_grid_;
   }
   uint32_t cells_covered() const noexcept;
@@ -213,7 +237,7 @@ class CalibrationSession {
     std::string scale_bucket;
     bool skewed{false};
     double skew_score{0.0};
-    double reproj_error_px{-1.0};
+    double reproj_error_px{kUnknownReprojErrorPx};
   };
 
   void RecomputeCoverageStats();
@@ -223,7 +247,9 @@ class CalibrationSession {
   CalibrationSessionState state_{CalibrationSessionState::kIdle};
   std::vector<RecordedSample> samples_;
   uint64_t next_sample_id_{1};
-  std::array<std::array<uint32_t, 3>, 3> coverage_grid_{};
+  std::array<std::array<uint32_t, kCalibrationCoverageGridDim>,
+             kCalibrationCoverageGridDim>
+      coverage_grid_{};
   uint32_t scale_near_{0};
   uint32_t scale_mid_{0};
   uint32_t scale_far_{0};

@@ -86,11 +86,12 @@ struct Translation3d {
 };
 
 struct Rotation3d {
+  static constexpr double kMinQuaternionNorm = 1e-12;
   Quaternion q;
   double YawRadians() const noexcept {
     const double n =
         std::sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
-    if (!(n > 1e-12)) return 0.0;
+    if (!(n > kMinQuaternionNorm)) return 0.0;
     const double w = q.w / n;
     const double x = q.x / n;
     const double y = q.y / n;
@@ -138,7 +139,8 @@ struct Struct;
 
 namespace nt {
 
-inline int64_t g_shim_now_us = 1'000'000LL;
+inline constexpr int64_t kDefaultShimNowUs = 1'000'000LL;
+inline int64_t g_shim_now_us = kDefaultShimNowUs;
 inline int64_t Now() { return g_shim_now_us; }
 
 struct PubSubOptions {

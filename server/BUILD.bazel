@@ -42,6 +42,7 @@ cc_library(
     deps = [
         "//core:detector_hdr",
         "//core:field_layout",
+        "//core:time",
         "@gpu_apriltags//:pose",
         "@nlohmann_json//:json",
     ],
@@ -51,6 +52,7 @@ cc_library(
     name = "stream_utils",
     srcs = ["stream_utils.cc"],
     hdrs = ["stream_utils.hpp"],
+    deps = ["//core:time"],
 )
 
 cc_library(
@@ -85,7 +87,11 @@ cc_binary(
     name = "vision_server",
     srcs = ["vision_daemon_main.cc"],
     data = ["//core:data/2026-rebuilt-welded.json"],
-    deps = [":vision_server_lib"],
+    deps = [
+        ":vision_server_lib",
+        "//core:camera_source",
+        "//core:persistence",
+    ],
 )
 
 cc_test(

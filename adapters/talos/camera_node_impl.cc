@@ -34,6 +34,7 @@
 #include "core/frame.hpp"
 #include "core/gyro_history.hpp"
 #include "core/persistence.hpp"
+#include "core/recording.hpp"
 #include "core/time.hpp"
 #include "geometry/geometry_generated.h"
 #include "gpu_apriltags/camera_model.hpp"
@@ -51,42 +52,118 @@ namespace {
 
 thread_local std::uint64_t t_current_detect_capture_ns = 0;
 
+// Stack-only IPPE-Square, 4-corner LM refinement, and single-tag ambiguity
+// numerical tolerances and dimensions.
+constexpr int kHomographyDof = 8;
+constexpr int kTagCornerCount = 4;
+constexpr int kSe3Dof = 6;
+constexpr int kVec3Dim = 3;
+constexpr double kLinearPivotEps = 1e-15;
+constexpr double kSvdSingularValueEps = 1e-15;
+constexpr double kMinTagHalfSizeM = 1e-9;
+constexpr double kMinHomographyDepth = 1e-9;
+constexpr double kMinViewRaySqNorm = 1e-18;
+constexpr double kMinIppeDetEps = 1e-12;
+constexpr double kMinIppeSingularValue = 1e-12;
+constexpr double kMinPositiveDepthM = 1e-6;
+constexpr double kMinProjectDepthM = 1e-4;
+constexpr double kLmInitialLambda = 1e-4;
+constexpr int kTagRefineMaxIters = 10;
+constexpr int kDirectSolveMaxIters = 15;
+constexpr double kLmDiagFloor = 1e-6;
+constexpr double kLmRejectScale = 10.0;
+constexpr double kLmMaxLambda = 1e8;
+constexpr double kLmAcceptScale = 0.3;
+constexpr double kLmMinLambda = 1e-9;
+constexpr double kLmCostTol = 1e-12;
+constexpr double kLmStepConvergenceTol = 1e-9;
+constexpr double kFallbackInvalidRmsPx = 1e9;
+constexpr double kAmbiguityMergeTranslationM = 0.02;
+constexpr double kAmbiguityMergeRotationRad = 0.01;
+constexpr double kAmbiguityMinSecondErrorPx = 1e-12;
+
+// FNV-1a 32-bit standard offset basis and prime for camera name hashing.
+constexpr std::uint32_t kFnv1a32OffsetBasis = 2166136261u;
+constexpr std::uint32_t kFnv1a32Prime = 16777619u;
+
+// talOS camera node parameter defaults, validation bounds, and simulation
+// constants (exact existing runtime contracts).
+constexpr double kDefaultImuMaxAgeMs =
+    static_cast<double>(vision::kDefaultGyroMaxAgeNs) * vision::kMsPerNs;
+constexpr int kDefaultTalosDetectorThreads = 1;
+constexpr double kDefaultTalosMinDecisionMargin = 30.0;
+constexpr int kMaxTalosHamming = 2;
+constexpr double kDefaultTalosRecordingSampleHz = 1.0;
+constexpr double kDefaultTalosRecordingRejectedHz = 1.0;
+constexpr double kDefaultTalosMinTagPx = 12.0;
+constexpr double kDefaultFacingMinCos = 0.2;
+constexpr double kDefaultTalosPixelStdPx = 0.33;
+constexpr double kDefaultHuberDeltaPx = 2.0;
+constexpr int kMaxCameraId = 31;
+constexpr int kMinCameraWidthPx = 160;
+constexpr int kMaxCameraWidthPx = 4096;
+constexpr int kMinCameraHeightPx = 120;
+constexpr int kMaxCameraHeightPx = 2160;
+constexpr double kMaxDurationParamUs = vision::kUsPerS;
+constexpr double kDefaultFrameTimeoutUs =
+    vision::kStaleFrameThresholdMs * vision::kUsPerMs;
+constexpr double kMaxFrameTimeoutUs = 10.0 * vision::kUsPerS;
+// Exposure/gain parameter caps so conversions to signed 32-bit driver units
+// (tenths of ms for UVC/V4L2 exposure, int32 for gain) cannot overflow.
+constexpr double kMaxExposureParamMs = 214748364.0;
+constexpr double kMaxGainParam = 2147483647.0;
+constexpr std::size_t kMountErrorDof = 6;
+constexpr std::size_t kMinDirectObsReserve = 64;
+constexpr int kMaxConfigAncestorDepth = 4;
+constexpr std::size_t kQueueErrorBufBytes = 256;
+constexpr std::int32_t kMaxTagMaskId = 64;
+constexpr double kMinSimPhysicalMaxRangeM = 15.0;
+constexpr double kMinSimTagRangeM = 0.1;
+constexpr double kMinSimCornerDepthM = 0.05;
+constexpr double kSimRasterMinTagEdgePx = 4.0;
+constexpr double kMinSimExposureGain = 0.5;
+constexpr double kMaxSimExposureGain = 1.5;
+constexpr long kMaxGray8Value = 255L;
+constexpr int kRunnerStopTimeoutMs = 1000;
+constexpr std::uint8_t kInitialSimReadySlot = 2u;
+
 // Stack-only, zero-allocation IPPE-Square + 4-corner LM ambiguity calculator
 // matching gpu_apriltags::solve_single_tag / VisionPipeline::ProcessFrame.
-bool SolveLinear8x8(std::array<double, 64> A, std::array<double, 8> b,
-                   std::array<double, 8>& x) noexcept {
-  for (int col = 0; col < 8; ++col) {
+bool SolveLinear8x8(std::array<double, kHomographyDof * kHomographyDof> A,
+                    std::array<double, kHomographyDof> b,
+                    std::array<double, kHomographyDof>& x) noexcept {
+  for (int col = 0; col < kHomographyDof; ++col) {
     int pivot = col;
-    double best = std::abs(A[col * 8 + col]);
-    for (int row = col + 1; row < 8; ++row) {
-      const double v = std::abs(A[row * 8 + col]);
+    double best = std::abs(A[col * kHomographyDof + col]);
+    for (int row = col + 1; row < kHomographyDof; ++row) {
+      const double v = std::abs(A[row * kHomographyDof + col]);
       if (v > best) {
         best = v;
         pivot = row;
       }
     }
-    if (best < 1e-15) return false;
+    if (best < kLinearPivotEps) return false;
     if (pivot != col) {
-      for (int j = col; j < 8; ++j) {
-        std::swap(A[col * 8 + j], A[pivot * 8 + j]);
+      for (int j = col; j < kHomographyDof; ++j) {
+        std::swap(A[col * kHomographyDof + j], A[pivot * kHomographyDof + j]);
       }
       std::swap(b[col], b[pivot]);
     }
-    const double inv_diag = 1.0 / A[col * 8 + col];
-    for (int row = col + 1; row < 8; ++row) {
-      const double factor = A[row * 8 + col] * inv_diag;
-      for (int j = col + 1; j < 8; ++j) {
-        A[row * 8 + j] -= factor * A[col * 8 + j];
+    const double inv_diag = 1.0 / A[col * kHomographyDof + col];
+    for (int row = col + 1; row < kHomographyDof; ++row) {
+      const double factor = A[row * kHomographyDof + col] * inv_diag;
+      for (int j = col + 1; j < kHomographyDof; ++j) {
+        A[row * kHomographyDof + j] -= factor * A[col * kHomographyDof + j];
       }
       b[row] -= factor * b[col];
     }
   }
-  for (int row = 7; row >= 0; --row) {
+  for (int row = kHomographyDof - 1; row >= 0; --row) {
     double sum = b[row];
-    for (int j = row + 1; j < 8; ++j) {
-      sum -= A[row * 8 + j] * x[j];
+    for (int j = row + 1; j < kHomographyDof; ++j) {
+      sum -= A[row * kHomographyDof + j] * x[j];
     }
-    x[row] = sum / A[row * 8 + row];
+    x[row] = sum / A[row * kHomographyDof + row];
   }
   return true;
 }
@@ -118,7 +195,7 @@ void Svd2x2Proper(const std::array<double, 4>& B, std::array<double, 4>& U,
   const double bv1_y = B[2] * v01 + B[3] * v11;
   s1 = std::hypot(bv0_x, bv0_y);
   s2 = std::hypot(bv1_x, bv1_y);
-  if (s1 > 1e-15) {
+  if (s1 > kSvdSingularValueEps) {
     const double u0x = bv0_x / s1;
     const double u0y = bv0_y / s1;
     const double u1x = -u0y;
@@ -132,13 +209,14 @@ void Svd2x2Proper(const std::array<double, 4>& B, std::array<double, 4>& U,
   }
 }
 
-bool SolveOptimalTranslation(const gpu_apriltags::Mat3& R,
-                             const std::array<gpu_apriltags::Vec3, 4>& pts_3d,
-                             const std::array<gpu_apriltags::Vec2, 4>& rays_2d,
-                             gpu_apriltags::Vec3& t_out) noexcept {
+bool SolveOptimalTranslation(
+    const gpu_apriltags::Mat3& R,
+    const std::array<gpu_apriltags::Vec3, kTagCornerCount>& pts_3d,
+    const std::array<gpu_apriltags::Vec2, kTagCornerCount>& rays_2d,
+    gpu_apriltags::Vec3& t_out) noexcept {
   gpu_apriltags::Mat3 M = gpu_apriltags::mat3_zero();
   gpu_apriltags::Vec3 rhs{0.0, 0.0, 0.0};
-  for (int i = 0; i < 4; ++i) {
+  for (int i = 0; i < kTagCornerCount; ++i) {
     const auto q = gpu_apriltags::mat3_vec(R, pts_3d[i]);
     const double x = rays_2d[i][0];
     const double y = rays_2d[i][1];
@@ -159,38 +237,41 @@ bool SolveOptimalTranslation(const gpu_apriltags::Mat3& R,
 }
 
 bool SolveIppeSquareZeroAlloc(
-    const std::array<gpu_apriltags::Vec2, 4>& norm_corners, double tag_size_m,
-    gpu_apriltags::SE3& T1, gpu_apriltags::SE3& T2) noexcept {
+    const std::array<gpu_apriltags::Vec2, kTagCornerCount>& norm_corners,
+    double tag_size_m, gpu_apriltags::SE3& T1,
+    gpu_apriltags::SE3& T2) noexcept {
   const double h = 0.5 * tag_size_m;
-  if (!(h > 1e-9)) return false;
-  constexpr double kU[4] = {-1.0, 1.0, 1.0, -1.0};
-  constexpr double kV[4] = {1.0, 1.0, -1.0, -1.0};
-  std::array<double, 64> A{};
-  std::array<double, 8> b{};
-  for (int i = 0; i < 4; ++i) {
+  if (!(h > kMinTagHalfSizeM)) return false;
+  constexpr double kU[kTagCornerCount] = {-1.0, 1.0, 1.0, -1.0};
+  constexpr double kV[kTagCornerCount] = {1.0, 1.0, -1.0, -1.0};
+  std::array<double, kHomographyDof * kHomographyDof> A{};
+  std::array<double, kHomographyDof> b{};
+  for (int i = 0; i < kTagCornerCount; ++i) {
     const double u = kU[i];
     const double v = kV[i];
     const double x = norm_corners[i][0];
     const double y = norm_corners[i][1];
     const int r0 = 2 * i;
-    A[r0 * 8 + 0] = u;
-    A[r0 * 8 + 1] = v;
-    A[r0 * 8 + 2] = 1.0;
-    A[r0 * 8 + 6] = -u * x;
-    A[r0 * 8 + 7] = -v * x;
+    A[r0 * kHomographyDof + 0] = u;
+    A[r0 * kHomographyDof + 1] = v;
+    A[r0 * kHomographyDof + 2] = 1.0;
+    A[r0 * kHomographyDof + 6] = -u * x;
+    A[r0 * kHomographyDof + 7] = -v * x;
     b[r0] = x;
     const int r1 = 2 * i + 1;
-    A[r1 * 8 + 3] = u;
-    A[r1 * 8 + 4] = v;
-    A[r1 * 8 + 5] = 1.0;
-    A[r1 * 8 + 6] = -u * y;
-    A[r1 * 8 + 7] = -v * y;
+    A[r1 * kHomographyDof + 3] = u;
+    A[r1 * kHomographyDof + 4] = v;
+    A[r1 * kHomographyDof + 5] = 1.0;
+    A[r1 * kHomographyDof + 6] = -u * y;
+    A[r1 * kHomographyDof + 7] = -v * y;
     b[r1] = y;
   }
-  std::array<double, 8> hv{};
+  std::array<double, kHomographyDof> hv{};
   if (!SolveLinear8x8(A, b, hv)) return false;
-  for (int i = 0; i < 4; ++i) {
-    if (!(hv[6] * kU[i] + hv[7] * kV[i] + 1.0 > 1e-9)) return false;
+  for (int i = 0; i < kTagCornerCount; ++i) {
+    if (!(hv[6] * kU[i] + hv[7] * kV[i] + 1.0 > kMinHomographyDepth)) {
+      return false;
+    }
   }
   const double inv_h = 1.0 / h;
   const double h00 = hv[0] * inv_h, h01 = hv[1] * inv_h, h02 = hv[2];
@@ -202,7 +283,7 @@ bool SolveIppeSquareZeroAlloc(
   const double r2_v = vx * vx + vy * vy;
   const double tn = std::sqrt(r2_v + 1.0);
   gpu_apriltags::Mat3 Rv = gpu_apriltags::mat3_identity();
-  if (r2_v > 1e-18) {
+  if (r2_v > kMinViewRaySqNorm) {
     const double s = std::sqrt(r2_v);
     const double ax = vy / s, ay = -vx / s;
     const double ca = 1.0 / tn, sa = s / tn, omc = 1.0 - ca;
@@ -219,7 +300,7 @@ bool SolveIppeSquareZeroAlloc(
   const double a00 = Rv[0] - vx * Rv[2], a01 = Rv[3] - vx * Rv[5];
   const double a10 = Rv[1] - vy * Rv[2], a11 = Rv[4] - vy * Rv[5];
   const double detA = a00 * a11 - a01 * a10;
-  if (std::abs(detA) < 1e-12) return false;
+  if (std::abs(detA) < kMinIppeDetEps) return false;
   const double inv_detA = 1.0 / detA;
   const double ia00 = a11 * inv_detA, ia01 = -a01 * inv_detA;
   const double ia10 = -a10 * inv_detA, ia11 = a00 * inv_detA;
@@ -229,7 +310,7 @@ bool SolveIppeSquareZeroAlloc(
   std::array<double, 4> U2{}, V2{};
   double s1 = 0.0, s2 = 0.0;
   Svd2x2Proper(B, U2, s1, s2, V2);
-  if (!(s1 > 1e-12)) return false;
+  if (!(s1 > kMinIppeSingularValue)) return false;
   const double cos_beta = std::clamp(s2 / s1, -1.0, 1.0);
   const double sin_beta = std::sqrt(std::max(0.0, 1.0 - cos_beta * cos_beta));
   const gpu_apriltags::Mat3 U3 = {U2[0], U2[1], 0.0, U2[2], U2[3],
@@ -249,40 +330,40 @@ bool SolveIppeSquareZeroAlloc(
       !SolveOptimalTranslation(T2.R, obj_corners, norm_corners, T2.t)) {
     return false;
   }
-  return (T1.t[2] > 1e-6) || (T2.t[2] > 1e-6);
+  return (T1.t[2] > kMinPositiveDepthM) || (T2.t[2] > kMinPositiveDepthM);
 }
 
-bool RefineTagPoseZeroAlloc(const gpu_apriltags::SE3& seed,
-                            const std::array<gpu_apriltags::Vec3, 4>& obj,
-                            const std::array<std::array<double, 2>, 4>& corners,
-                            const gpu_apriltags::CameraModel& camera,
-                            gpu_apriltags::SE3& out_pose,
-                            double& out_rms_px) noexcept {
+bool RefineTagPoseZeroAlloc(
+    const gpu_apriltags::SE3& seed,
+    const std::array<gpu_apriltags::Vec3, kTagCornerCount>& obj,
+    const std::array<std::array<double, 2>, kTagCornerCount>& corners,
+    const gpu_apriltags::CameraModel& camera, gpu_apriltags::SE3& out_pose,
+    double& out_rms_px) noexcept {
   gpu_apriltags::SE3 T = seed;
   auto eval_rms = [&](const gpu_apriltags::SE3& cand, double& rms_out) -> bool {
     double sum_sq = 0.0;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < kTagCornerCount; ++i) {
       const auto pc = cand.transform_point(obj[i]);
-      if (pc[2] <= 1e-4) return false;
+      if (pc[2] <= kMinProjectDepthM) return false;
       const auto pr = camera.project(pc);
       if (!pr.valid) return false;
       const double du = pr.u - corners[i][0];
       const double dv = pr.v - corners[i][1];
       sum_sq += du * du + dv * dv;
     }
-    rms_out = std::sqrt(sum_sq / 4.0);
+    rms_out = std::sqrt(sum_sq / static_cast<double>(kTagCornerCount));
     return std::isfinite(rms_out);
   };
   double cur_rms = 0.0;
   if (!eval_rms(T, cur_rms)) return false;
-  double lambda = 1e-4;
-  for (int iter = 0; iter < 10; ++iter) {
+  double lambda = kLmInitialLambda;
+  for (int iter = 0; iter < kTagRefineMaxIters; ++iter) {
     gpu_apriltags::Mat6 H = gpu_apriltags::mat6_zero();
     gpu_apriltags::Vec6 g{};
     bool ok = true;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < kTagCornerCount; ++i) {
       const auto pc = T.transform_point(obj[i]);
-      if (pc[2] <= 1e-4) {
+      if (pc[2] <= kMinProjectDepthM) {
         ok = false;
         break;
       }
@@ -295,37 +376,38 @@ bool RefineTagPoseZeroAlloc(const gpu_apriltags::SE3& seed,
       const double rv = pj.v - corners[i][1];
       // Left perturbation T' = exp([rho; phi]^) * T => dp_c = rho - [p_c]_x phi.
       const gpu_apriltags::Mat3 skew_pc = gpu_apriltags::skew(pc);
-      std::array<double, 6> ju{};
-      std::array<double, 6> jv{};
-      for (int k = 0; k < 3; ++k) {
+      std::array<double, kSe3Dof> ju{};
+      std::array<double, kSe3Dof> jv{};
+      for (int k = 0; k < kVec3Dim; ++k) {
         ju[k] = pj.jacobian[k];
-        jv[k] = pj.jacobian[3 + k];
-        ju[3 + k] = -(pj.jacobian[0] * skew_pc[0 * 3 + k] +
-                      pj.jacobian[1] * skew_pc[1 * 3 + k] +
-                      pj.jacobian[2] * skew_pc[2 * 3 + k]);
-        jv[3 + k] = -(pj.jacobian[3] * skew_pc[0 * 3 + k] +
-                      pj.jacobian[4] * skew_pc[1 * 3 + k] +
-                      pj.jacobian[5] * skew_pc[2 * 3 + k]);
+        jv[k] = pj.jacobian[kVec3Dim + k];
+        ju[kVec3Dim + k] = -(pj.jacobian[0] * skew_pc[0 * kVec3Dim + k] +
+                             pj.jacobian[1] * skew_pc[1 * kVec3Dim + k] +
+                             pj.jacobian[2] * skew_pc[2 * kVec3Dim + k]);
+        jv[kVec3Dim + k] = -(pj.jacobian[3] * skew_pc[0 * kVec3Dim + k] +
+                             pj.jacobian[4] * skew_pc[1 * kVec3Dim + k] +
+                             pj.jacobian[5] * skew_pc[2 * kVec3Dim + k]);
       }
-      for (int a = 0; a < 6; ++a) {
+      for (int a = 0; a < kSe3Dof; ++a) {
         g[a] += ju[a] * ru + jv[a] * rv;
-        for (int b = a; b < 6; ++b) {
+        for (int b = a; b < kSe3Dof; ++b) {
           const double v = ju[a] * ju[b] + jv[a] * jv[b];
-          H[a * 6 + b] += v;
-          if (a != b) H[b * 6 + a] += v;
+          H[a * kSe3Dof + b] += v;
+          if (a != b) H[b * kSe3Dof + a] += v;
         }
       }
     }
     if (!ok) return false;
     gpu_apriltags::Mat6 H_damped = H;
-    for (int i = 0; i < 6; ++i) {
-      H_damped[i * 6 + i] += lambda * std::max(H[i * 6 + i], 1e-6);
+    for (int i = 0; i < kSe3Dof; ++i) {
+      H_damped[i * kSe3Dof + i] +=
+          lambda * std::max(H[i * kSe3Dof + i], kLmDiagFloor);
     }
     gpu_apriltags::Vec6 neg_g{};
-    for (int i = 0; i < 6; ++i) neg_g[i] = -g[i];
+    for (int i = 0; i < kSe3Dof; ++i) neg_g[i] = -g[i];
     gpu_apriltags::Vec6 step{};
     if (!gpu_apriltags::cholesky_solve_6x6(H_damped, neg_g, step)) {
-      lambda = std::min(lambda * 10.0, 1e8);
+      lambda = std::min(lambda * kLmRejectScale, kLmMaxLambda);
       continue;
     }
     double step_norm = 0.0;
@@ -334,13 +416,13 @@ bool RefineTagPoseZeroAlloc(const gpu_apriltags::SE3& seed,
     if (!std::isfinite(step_norm)) break;
     const gpu_apriltags::SE3 cand = gpu_apriltags::exp_se3(step).compose(T);
     double cand_rms = 0.0;
-    if (eval_rms(cand, cand_rms) && cand_rms <= cur_rms + 1e-12) {
+    if (eval_rms(cand, cand_rms) && cand_rms <= cur_rms + kLmCostTol) {
       T = cand;
       cur_rms = cand_rms;
-      lambda = std::max(lambda * 0.3, 1e-9);
-      if (step_norm < 1e-9) break;
+      lambda = std::max(lambda * kLmAcceptScale, kLmMinLambda);
+      if (step_norm < kLmStepConvergenceTol) break;
     } else {
-      lambda = std::min(lambda * 10.0, 1e8);
+      lambda = std::min(lambda * kLmRejectScale, kLmMaxLambda);
     }
   }
   out_pose = T;
@@ -349,10 +431,11 @@ bool RefineTagPoseZeroAlloc(const gpu_apriltags::SE3& seed,
 }
 
 double ComputeSingleTagAmbiguityZeroAlloc(
-    double tag_size_m, const std::array<std::array<double, 2>, 4>& corners_px,
+    double tag_size_m,
+    const std::array<std::array<double, 2>, kTagCornerCount>& corners_px,
     const gpu_apriltags::CameraModel& camera) noexcept {
-  std::array<gpu_apriltags::Vec2, 4> norm_corners{};
-  for (int i = 0; i < 4; ++i) {
+  std::array<gpu_apriltags::Vec2, kTagCornerCount> norm_corners{};
+  for (int i = 0; i < kTagCornerCount; ++i) {
     const auto ray = camera.unproject(corners_px[i][0], corners_px[i][1]);
     norm_corners[i] = {ray[0], ray[1]};
   }
@@ -365,7 +448,7 @@ double ComputeSingleTagAmbiguityZeroAlloc(
   std::array<double, 2> rms{};
   int count = 0;
   for (const auto& seed : {seed1, seed2}) {
-    if (!(seed.t[2] > 1e-4)) continue;
+    if (!(seed.t[2] > kMinProjectDepthM)) continue;
     gpu_apriltags::SE3 refined;
     double refined_rms = 0.0;
     if (!RefineTagPoseZeroAlloc(seed, obj, corners_px, camera, refined,
@@ -379,7 +462,8 @@ double ComputeSingleTagAmbiguityZeroAlloc(
       const double r_diff = gpu_apriltags::vec3_norm(gpu_apriltags::log_so3(
           gpu_apriltags::mat3_mul(gpu_apriltags::mat3_transpose(poses[k].R),
                                   refined.R)));
-      if (t_diff < 0.02 && r_diff < 0.01) {
+      if (t_diff < kAmbiguityMergeTranslationM &&
+          r_diff < kAmbiguityMergeRotationRad) {
         if (refined_rms < rms[k]) {
           poses[k] = refined;
           rms[k] = refined_rms;
@@ -397,7 +481,7 @@ double ComputeSingleTagAmbiguityZeroAlloc(
   if (count < 2) return 0.0;
   const double e1 = std::min(rms[0], rms[1]);
   const double e2 = std::max(rms[0], rms[1]);
-  if (e2 > 1e-12) return std::clamp(e1 / e2, 0.0, 1.0);
+  if (e2 > kAmbiguityMinSecondErrorPx) return std::clamp(e1 / e2, 0.0, 1.0);
   return 1.0;
 }
 
@@ -548,10 +632,12 @@ struct CameraNode::Impl {
       double range_m{0.0};
     };
 
-    static constexpr std::int64_t kFirstRetryNs = 100'000'000LL;
-    static constexpr std::int64_t kMaxRetryNs = 1'000'000'000LL;
-    static constexpr std::int64_t kFirstFrameTimeoutNs = 3'000'000'000LL;
-    static constexpr std::int64_t kStartupGraceNs = 5'000'000'000LL;
+    static constexpr std::int64_t kFirstRetryNs = vision::kDefaultFirstRetryNs;
+    static constexpr std::int64_t kMaxRetryNs = vision::kDefaultMaxRetryNs;
+    static constexpr std::int64_t kFirstFrameTimeoutNs =
+        vision::kDefaultFirstFrameTimeoutNs;
+    static constexpr std::int64_t kStartupGraceNs =
+        vision::kDefaultStartupGraceNs;
     static constexpr std::chrono::milliseconds kShutdownTimeout{1500};
 
     Core(talos::Node& node, std::optional<vision::FieldLayout> layout_override,
@@ -562,7 +648,7 @@ struct CameraNode::Impl {
           sim_camera_id_(Fnv1a32(node.name())),
           has_custom_source_factory_(static_cast<bool>(source_factory)),
           rasterize_(node.param<bool>("rasterize", false)),
-          tag_size_(node.param<double>("tag_size_m", 0.1651)),
+          tag_size_(node.param<double>("tag_size_m", vision::kFrcAprilTagSizeM)),
           camera_id_(node.param<int>("camera.id")),
           device_(node.param<std::string>("camera.device", "")),
           injected_backend_(std::move(backend)) {
@@ -584,8 +670,10 @@ struct CameraNode::Impl {
       }
 
       imu_yaw_topic_ = node.param<std::string>("imu_yaw_topic", "");
-      imu_yaw_std_rad_ = node.param<double>("imu_yaw_std_rad", 0.02);
-      imu_max_age_ms_ = node.param<double>("imu_max_age_ms", 200.0);
+      imu_yaw_std_rad_ =
+          node.param<double>("imu_yaw_std_rad", vision::kDefaultGyroSigmaYawRad);
+      imu_max_age_ms_ =
+          node.param<double>("imu_max_age_ms", kDefaultImuMaxAgeMs);
       if (!std::isfinite(imu_yaw_std_rad_) || imu_yaw_std_rad_ <= 0.0) {
         throw std::invalid_argument(std::string(node.name()) +
                                     ": imu_yaw_std_rad must be finite and positive");
@@ -682,10 +770,12 @@ struct CameraNode::Impl {
       constexpr std::size_t kMargin = 2;
       const auto frames =
           std::ceil(static_cast<long double>(sim_timestamp_lag_ns_) *
-                    capture_config_.fps / 1.0e9L);
+                    capture_config_.fps /
+                    static_cast<long double>(vision::kNsPerS));
       RequireQueueSize(
           frames + kMargin, "camera.sim_timestamp_lag_us",
-          static_cast<long double>(sim_timestamp_lag_ns_) / 1000.0L,
+          static_cast<long double>(sim_timestamp_lag_ns_) /
+              static_cast<long double>(vision::kNsPerUs),
           "delayed observations");
       sim_pending_.resize(static_cast<std::size_t>(frames) + kMargin);
     }
@@ -741,42 +831,49 @@ struct CameraNode::Impl {
         det_backend.value_or(top_backend.value_or("auto"));
     const std::string family =
         node.param<std::string>("detector.family", "tag36h11");
-    const float decimate =
-        static_cast<float>(node.param<double>("detector.decimate", 1.0));
-    const float sigma =
-        static_cast<float>(node.param<double>("detector.sigma", 0.0));
-    const int threads = node.param<int>("detector.threads", 1);
+    const float decimate = static_cast<float>(node.param<double>(
+        "detector.decimate", static_cast<double>(vision::kDefaultQuadDecimate)));
+    const float sigma = static_cast<float>(node.param<double>(
+        "detector.sigma", static_cast<double>(vision::kDefaultQuadSigma)));
+    const int threads =
+        node.param<int>("detector.threads", kDefaultTalosDetectorThreads);
     const bool refine_edges = node.param<bool>("detector.refine_edges", true);
     const bool refine_photometric_interior =
         node.param<bool>("detector.refine_photometric_interior", false);
     const int hamming_threshold =
-        node.param<int>("detector.hamming_threshold", 1);
-    const double min_decision_margin =
-        node.param<double>("detector.min_decision_margin", 30.0);
+        node.param<int>("detector.hamming_threshold", vision::kDefaultMaxHamming);
+    const double min_decision_margin = node.param<double>(
+        "detector.min_decision_margin", kDefaultTalosMinDecisionMargin);
 
     require_solver(!family.empty(), "detector.family", "must be non-empty");
+    require_solver(std::isfinite(decimate) &&
+                       decimate >= vision::kMinQuadDecimate &&
+                       decimate <= vision::kMaxQuadDecimate,
+                   "detector.decimate", "must be finite in [1, 8]");
     require_solver(
-        std::isfinite(decimate) && decimate >= 1.0f && decimate <= 8.0f,
-        "detector.decimate", "must be finite in [1, 8]");
-    require_solver(threads >= 1 && threads <= 16, "detector.threads",
-                   "must be in [1, 16]");
-    require_solver(std::isfinite(sigma) && sigma >= 0.0f && sigma < 5.0f,
+        threads >= vision::kMinCpuThreads && threads <= vision::kMaxCpuThreads,
+        "detector.threads", "must be in [1, 16]");
+    require_solver(std::isfinite(sigma) && sigma >= vision::kMinQuadSigma &&
+                       sigma < vision::kMaxQuadSigma,
                    "detector.sigma", "must be finite in [0, 5)");
-    require_solver(hamming_threshold >= 0 && hamming_threshold <= 2,
+    require_solver(hamming_threshold >= vision::kMinHamming &&
+                       hamming_threshold <= kMaxTalosHamming,
                    "detector.hamming_threshold", "must be in [0, 2]");
-    require_solver(
-        std::isfinite(min_decision_margin) && min_decision_margin >= 0.0,
-        "detector.min_decision_margin", "must be finite and nonnegative");
+    require_solver(std::isfinite(min_decision_margin) &&
+                       min_decision_margin >= vision::kMinDecisionMargin,
+                   "detector.min_decision_margin",
+                   "must be finite and nonnegative");
 
     // Read & validate optional recording.* TOML keys; fail closed on
     // recording.enabled = true until FrameRecorder support lands.
     const bool recording_enabled = node.param<bool>("recording.enabled", false);
-    const double recording_sample_hz =
-        node.param<double>("recording.sample_hz", 1.0);
-    const double recording_rejected_hz =
-        node.param<double>("recording.rejected_hz", 1.0);
-    const std::int64_t recording_max_bytes =
-        node.param<std::int64_t>("recording.max_bytes", 268435456LL);
+    const double recording_sample_hz = node.param<double>(
+        "recording.sample_hz", kDefaultTalosRecordingSampleHz);
+    const double recording_rejected_hz = node.param<double>(
+        "recording.rejected_hz", kDefaultTalosRecordingRejectedHz);
+    const std::int64_t recording_max_bytes = node.param<std::int64_t>(
+        "recording.max_bytes",
+        static_cast<std::int64_t>(vision::kDefaultRecordingMaxBytes));
     if (recording_enabled) {
       throw std::invalid_argument(
           std::string(node.name()) +
@@ -804,14 +901,17 @@ struct CameraNode::Impl {
     pipeline_cfg_.detector.max_hamming = hamming_threshold;
     pipeline_cfg_.detector.min_decision_margin = min_decision_margin;
     pipeline_cfg_.detector.min_tag_px = static_cast<std::uint32_t>(
-        std::clamp(std::lround(min_tag_px_), 0L, 200L));
+        std::clamp(std::lround(min_tag_px_), 0L,
+                   static_cast<long>(vision::kMaxTagPx)));
     pipeline_cfg_.camera_model = camera_model_;
     pipeline_cfg_.camera_model.readout_time_s =
-        simulated_ ? 0.0 : static_cast<double>(readout_ns_) * 1e-9;
+        simulated_ ? 0.0
+                   : static_cast<double>(readout_ns_) * vision::kSecondsPerNs;
     pipeline_cfg_.extrinsics = extrinsics_;
     pipeline_cfg_.layout = layout_;
     pipeline_cfg_.max_tag_range_m = max_range_m_;
-    pipeline_cfg_.max_single_tag_ambiguity = 0.25;
+    pipeline_cfg_.max_single_tag_ambiguity =
+        vision::kDefaultMaxSingleTagAmbiguity;
     pipeline_cfg_.max_reproj_error_px = kDefaultMaxReprojErrorPx;
     pipeline_cfg_.default_corner_sigma_px = pixel_std_px_;
     pipeline_cfg_.mount_angle_std_rad = mount_angle_std_rad_;
@@ -821,14 +921,15 @@ struct CameraNode::Impl {
     pipeline_cfg_.enforce_calibrated_size = true;
     pipeline_cfg_.calibrated = true;
     pipeline_cfg_.use_floor_constraint_without_imu = true;
-    pipeline_cfg_.floor_z_m = 0.0;
+    pipeline_cfg_.floor_z_m = vision::kDefaultFloorZM;
     pipeline_cfg_.floor_z_std_m = floor_z_std_m_;
     pipeline_cfg_.floor_tilt_std_rad = floor_tilt_std_rad_;
     pipeline_cfg_.enable_pose_sanity_gates = true;
     pipeline_cfg_.field_margin_m = 0.0;
     pipeline_cfg_.correct_capture_midpoint = true;
     pipeline_cfg_.latency_offset_ms =
-        simulated_ ? 0.0 : static_cast<double>(latency_offset_ns_) * 1e-6;
+        simulated_ ? 0.0
+                   : static_cast<double>(latency_offset_ns_) * vision::kMsPerNs;
     pipeline_cfg_.on_thread_start = [](std::string_view) {
       talos::process::ConfigureBackgroundThread();
     };
@@ -878,8 +979,10 @@ struct CameraNode::Impl {
       const auto period_s =
           std::chrono::duration<long double>{node.period()}.count();
       const auto frames = std::ceil(2.0L * period_s * capture_config_.fps);
-      RequireQueueSize(frames + kMargin, "period_us", period_s * 1.0e6L,
-                       "queued results");
+      RequireQueueSize(
+          frames + kMargin, "period_us",
+          period_s * static_cast<long double>(vision::kUsPerS),
+          "queued results");
       finished_.resize(static_cast<std::size_t>(frames) + kMargin);
       collected_.resize(finished_.size());
     }
@@ -891,7 +994,8 @@ struct CameraNode::Impl {
                      static_cast<std::size_t>(camera_model_.height));
     }
     // Pre-reserve direct-projection scratch so update() allocates nothing.
-    direct_obs_.reserve(std::max<std::size_t>(layout_.tags.size(), 64));
+    direct_obs_.reserve(
+        std::max<std::size_t>(layout_.tags.size(), kMinDirectObsReserve));
   }
 
   void StartWorkers() {
@@ -937,7 +1041,7 @@ struct CameraNode::Impl {
       }
     }
     if (runner_) {
-      runner_->Stop(1000);
+      runner_->Stop(kRunnerStopTimeoutMs);
       runner_.reset();
     }
     source_factory_ = nullptr;
@@ -1210,7 +1314,9 @@ struct CameraNode::Impl {
         // so repo-relative paths like "main_processor/vision/data/..." resolve
         // regardless of the process working directory.
         fs::path ancestor = cfg_dir;
-        for (int depth = 0; depth < 4 && ancestor.has_parent_path(); ++depth) {
+        for (int depth = 0;
+             depth < kMaxConfigAncestorDepth && ancestor.has_parent_path();
+             ++depth) {
           const fs::path parent = ancestor.parent_path();
           if (parent == ancestor) break;
           ancestor = parent;
@@ -1250,7 +1356,7 @@ struct CameraNode::Impl {
   void RequireQueueSize(long double slots, const char* key, long double value,
                         const char* what) const {
     if (slots <= static_cast<long double>(kMaxQueuedFrames)) return;
-    char message[256];
+    char message[kQueueErrorBufBytes];
     std::snprintf(message, sizeof(message),
                   ": camera.fps = %.6Lg with %s = %.6Lg needs %.6Lg %s; at "
                   "most %zu",
@@ -1268,7 +1374,8 @@ struct CameraNode::Impl {
     if (stamp <= last_sim_capture_ns_) return false;
     const auto frame =
         std::floor(static_cast<long double>(stamp - *first_sim_capture_ns_) *
-                   capture_config_.fps / 1.0e9L);
+                   capture_config_.fps /
+                   static_cast<long double>(vision::kNsPerS));
     if (frame < next_sim_capture_frame_) return false;
     const auto skipped = frame - next_sim_capture_frame_;
     dropped_ += static_cast<std::uint64_t>(std::min(
@@ -1280,10 +1387,10 @@ struct CameraNode::Impl {
   }
 
   static constexpr std::uint32_t Fnv1a32(std::string_view text) noexcept {
-    std::uint32_t h = 2166136261u;
+    std::uint32_t h = kFnv1a32OffsetBasis;
     for (const char c : text) {
       h ^= static_cast<unsigned char>(c);
-      h *= 16777619u;
+      h *= kFnv1a32Prime;
     }
     return h;
   }
@@ -1325,7 +1432,7 @@ struct CameraNode::Impl {
       std::int32_t tag_id,
       std::optional<std::uint64_t> visible_tag_mask) noexcept {
     if (!visible_tag_mask.has_value()) return true;
-    if (tag_id < 1 || tag_id > 64) return false;
+    if (tag_id < 1 || tag_id > kMaxTagMaskId) return false;
     return ((*visible_tag_mask >> static_cast<unsigned>(tag_id - 1)) & 1ULL) !=
            0ULL;
   }
@@ -1398,8 +1505,10 @@ struct CameraNode::Impl {
         required_mount("pitch_rad"), required_mount("yaw_rad"),
     };
 
-    const int width = node_->param<int>("camera.width", 1280);
-    const int height = node_->param<int>("camera.height", 720);
+    const int width = node_->param<int>(
+        "camera.width", static_cast<int>(vision::kDefaultCameraWidthPx));
+    const int height = node_->param<int>(
+        "camera.height", static_cast<int>(vision::kDefaultCameraHeightPx));
     const double fx = node_->param<double>("camera.fx");
     const double fy = node_->param<double>("camera.fy");
     const double cx = node_->param<double>("camera.cx");
@@ -1413,9 +1522,9 @@ struct CameraNode::Impl {
     const double p1 = number("p1", 0.0);
     const double p2 = number("p2", 0.0);
 
-    max_range_m_ = number("max_range_m", 8.0);
-    min_tag_px_ = number("min_tag_px", 12.0);
-    facing_min_ = number("facing_min", 0.2);
+    max_range_m_ = number("max_range_m", vision::kDefaultMaxTagRangeM);
+    min_tag_px_ = number("min_tag_px", kDefaultTalosMinTagPx);
+    facing_min_ = number("facing_min", kDefaultFacingMinCos);
     pixel_noise_std_ = number("pixel_noise_std", 0.0);
     sensor_noise_std_gray_ = number("sensor_noise_std_gray", 0.0);
     exposure_gain_std_ = number("exposure_gain_std", 0.0);
@@ -1428,22 +1537,26 @@ struct CameraNode::Impl {
     auto duration_ns = [&](const char* key) {
       const auto value = number(key, 0.0);
       const auto qualified_key = std::string("camera.") + key;
-      require(std::isfinite(value) && value >= 0.0 && value < 1.0e6,
+      require(std::isfinite(value) && value >= 0.0 && value < kMaxDurationParamUs,
               qualified_key.c_str());
-      return static_cast<std::uint64_t>(value * 1000.0);
+      return static_cast<std::uint64_t>(value *
+                                        static_cast<double>(vision::kNsPerUs));
     };
     latency_offset_ns_ = duration_ns("latency_offset_us");
     sim_timestamp_lag_ns_ = duration_ns("sim_timestamp_lag_us");
     readout_ns_ = duration_ns("readout_us");
-    const auto timeout_us = number("frame_timeout_us", 500000.0);
-    require(
-        std::isfinite(timeout_us) && timeout_us > 0.0 && timeout_us <= 1.0e7,
-        "camera.frame_timeout_us");
-    frame_timeout_ns_ = static_cast<std::int64_t>(timeout_us * 1000.0);
+    const auto timeout_us = number("frame_timeout_us", kDefaultFrameTimeoutUs);
+    require(std::isfinite(timeout_us) && timeout_us > 0.0 &&
+                timeout_us <= kMaxFrameTimeoutUs,
+            "camera.frame_timeout_us");
+    frame_timeout_ns_ = static_cast<std::int64_t>(
+        timeout_us * static_cast<double>(vision::kNsPerUs));
 
-    require(camera_id_ >= 0 && camera_id_ <= 31, "camera.id");
-    require(width >= 160 && width <= 4096, "camera.width");
-    require(height >= 120 && height <= 2160, "camera.height");
+    require(camera_id_ >= 0 && camera_id_ <= kMaxCameraId, "camera.id");
+    require(width >= kMinCameraWidthPx && width <= kMaxCameraWidthPx,
+            "camera.width");
+    require(height >= kMinCameraHeightPx && height <= kMaxCameraHeightPx,
+            "camera.height");
     require(std::isfinite(mount_angle_std_rad_) && mount_angle_std_rad_ >= 0.0,
             "camera.mount_angle_std_rad");
     require(std::isfinite(mount_translation_std_m_) &&
@@ -1488,7 +1601,7 @@ struct CameraNode::Impl {
     require(std::isfinite(exposure_gain_std_) && exposure_gain_std_ >= 0.0,
             "camera.exposure_gain_std");
     require(std::isfinite(exposure_ms_) && exposure_ms_ >= 0.0 &&
-                exposure_ms_ < 214748364.0,
+                exposure_ms_ < kMaxExposureParamMs,
             "camera.exposure_ms");
     require(seed >= 0, "camera.rng_seed");
     rng_seed_ = static_cast<std::uint64_t>(seed);
@@ -1525,13 +1638,14 @@ struct CameraNode::Impl {
     capture_config_.controls.gain = number("gain", 0.0);
     require(std::isfinite(capture_config_.controls.gain) &&
                 capture_config_.controls.gain >= 0.0 &&
-                capture_config_.controls.gain < 2147483647.0,
+                capture_config_.controls.gain < kMaxGainParam,
             "camera.gain");
     capture_config_.controls.auto_exposure =
         node_->param<bool>("camera.auto_exposure", exposure_ms_ == 0.0);
     capture_config_.controls.auto_gain = node_->param<bool>(
         "camera.auto_gain", capture_config_.controls.gain == 0.0);
-    capture_config_.fps = node_->param<double>("camera.fps", 60.0);
+    capture_config_.fps =
+        node_->param<double>("camera.fps", vision::kDefaultCameraFps);
     if (!std::isfinite(capture_config_.fps) || capture_config_.fps <= 0.0) {
       throw std::invalid_argument(node_name_ +
                                   ": camera.fps must be finite and positive");
@@ -1545,11 +1659,11 @@ struct CameraNode::Impl {
 
     // Always declare sim_mount_error_* keys so `--describe-only` accepts them
     // in shared configs, while only validating/applying them in simulation.
-    constexpr std::array<const char*, 6> kMountErrKeys = {
+    constexpr std::array<const char*, kMountErrorDof> kMountErrKeys = {
         "sim_mount_error_x_m",       "sim_mount_error_y_m",
         "sim_mount_error_z_m",       "sim_mount_error_roll_rad",
         "sim_mount_error_pitch_rad", "sim_mount_error_yaw_rad"};
-    std::array<double, 6> err{};
+    std::array<double, kMountErrorDof> err{};
     for (std::size_t i = 0; i < err.size(); ++i) {
       err[i] = number(kMountErrKeys[i], 0.0);
       if (simulated_) {
@@ -1559,17 +1673,16 @@ struct CameraNode::Impl {
     }
     if (simulated_) {
       // Compose in the mount's NWU frame before the optical-axis mapping.
-      constexpr gpu_apriltags::Mat3 kR_nwu_opt = {0.0, 0.0, 1.0,  -1.0, 0.0,
-                                                  0.0, 0.0, -1.0, 0.0};
       gpu_apriltags::SE3 T_opt_to_nwu;
-      T_opt_to_nwu.R = gpu_apriltags::mat3_transpose(kR_nwu_opt);
+      T_opt_to_nwu.R =
+          gpu_apriltags::mat3_transpose(vision::kRotationNwuFromOptical);
       gpu_apriltags::SE3 T_delta_nwu;
       T_delta_nwu.R = gpu_apriltags::mat3_mul(
           RotationZ(err[5]),
           gpu_apriltags::mat3_mul(RotationY(err[4]), RotationX(err[3])));
       T_delta_nwu.t = {err[0], err[1], err[2]};
       gpu_apriltags::SE3 T_nwu_to_opt;
-      T_nwu_to_opt.R = kR_nwu_opt;
+      T_nwu_to_opt.R = vision::kRotationNwuFromOptical;
       T_robot_cam_sim_ = T_robot_cam_believed_.compose(T_opt_to_nwu)
                              .compose(T_delta_nwu)
                              .compose(T_nwu_to_opt);
@@ -1590,7 +1703,8 @@ struct CameraNode::Impl {
 
     const double W = static_cast<double>(camera_model_.width);
     const double H = static_cast<double>(camera_model_.height);
-    const double physical_max_range = std::max(15.0, max_range_m_);
+    const double physical_max_range =
+        std::max(kMinSimPhysicalMaxRangeM, max_range_m_);
     std::normal_distribution<double> px_noise(0.0, pixel_noise_std_);
 
     direct_obs_.clear();
@@ -1601,7 +1715,10 @@ struct CameraNode::Impl {
       const auto T_cam_at = T_cam_field_true.compose(tag.T_field_tag_at);
       const double z = T_cam_at.t[2];
       const double range = gpu_apriltags::vec3_norm(T_cam_at.t);
-      if (z <= 0.1 || range < 0.1 || range > physical_max_range) continue;
+      if (z <= kMinSimTagRangeM || range < kMinSimTagRangeM ||
+          range > physical_max_range) {
+        continue;
+      }
 
       const gpu_apriltags::Vec3 tag_z_in_cam = {T_cam_at.R[2], T_cam_at.R[5],
                                                 T_cam_at.R[8]};
@@ -1612,11 +1729,11 @@ struct CameraNode::Impl {
 
       const auto obj_corners =
           gpu_apriltags::tag_object_corners(tag.tag_size_m);
-      std::array<std::array<double, 2>, 4> corners_px{};
+      std::array<std::array<double, 2>, kTagCornerCount> corners_px{};
       bool all_in = true;
-      for (int c = 0; c < 4; ++c) {
+      for (int c = 0; c < kTagCornerCount; ++c) {
         const auto p_cam = T_cam_at.transform_point(obj_corners[c]);
-        if (p_cam[2] <= 0.05) {
+        if (p_cam[2] <= kMinSimCornerDepthM) {
           all_in = false;
           break;
         }
@@ -1636,8 +1753,8 @@ struct CameraNode::Impl {
       if (!all_in) continue;
 
       double max_edge = 0.0;
-      for (int c = 0; c < 4; ++c) {
-        const int nxt = (c + 1) % 4;
+      for (int c = 0; c < kTagCornerCount; ++c) {
+        const int nxt = (c + 1) % kTagCornerCount;
         max_edge = std::max(max_edge,
                             std::hypot(corners_px[nxt][0] - corners_px[c][0],
                                        corners_px[nxt][1] - corners_px[c][1]));
@@ -1685,7 +1802,7 @@ struct CameraNode::Impl {
       int corner_count = 0;
       for (const auto& obs : direct_obs_) {
         const auto obj = gpu_apriltags::tag_object_corners(obs.tag->tag_size_m);
-        for (int c = 0; c < 4; ++c) {
+        for (int c = 0; c < kTagCornerCount; ++c) {
           const auto p_f = obs.tag->T_field_tag_at.transform_point(obj[c]);
           const auto p_c = T_cam_field.transform_point(p_f);
           const auto pr = camera_model_.project(p_c);
@@ -1711,8 +1828,8 @@ struct CameraNode::Impl {
                 (rz * rz * inv_z_var + (rtx * rtx + rty * rty) * inv_tilt_var);
       }
       if (reproj_rms_out) {
-        *reproj_rms_out =
-            corner_count > 0 ? std::sqrt(sum_sq_px / corner_count) : 1e9;
+        *reproj_rms_out = corner_count > 0 ? std::sqrt(sum_sq_px / corner_count)
+                                           : kFallbackInvalidRmsPx;
       }
       return cost;
     };
@@ -1721,10 +1838,10 @@ struct CameraNode::Impl {
     double current_cost = evaluate_cost(T, &current_rms);
     if (!std::isfinite(current_cost)) return out;
 
-    double lambda = 1e-4;
+    double lambda = kLmInitialLambda;
     gpu_apriltags::Mat6 H_final = gpu_apriltags::mat6_zero();
 
-    for (int iter = 0; iter < 15; ++iter) {
+    for (int iter = 0; iter < kDirectSolveMaxIters; ++iter) {
       gpu_apriltags::Mat6 H = gpu_apriltags::mat6_zero();
       gpu_apriltags::Vec6 g = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
 
@@ -1735,7 +1852,7 @@ struct CameraNode::Impl {
       bool proj_ok = true;
       for (const auto& obs : direct_obs_) {
         const auto obj = gpu_apriltags::tag_object_corners(obs.tag->tag_size_m);
-        for (int c = 0; c < 4; ++c) {
+        for (int c = 0; c < kTagCornerCount; ++c) {
           const auto p_f = obs.tag->T_field_tag_at.transform_point(obj[c]);
           const auto p_c = T_cam_field.transform_point(p_f);
           const auto pj = camera_model_.project_with_jacobian(p_c);
@@ -1754,28 +1871,28 @@ struct CameraNode::Impl {
               gpu_apriltags::mat3_mul(R_cf, gpu_apriltags::skew(q));
 
           // 2x6 Jacobian J = J_proj * [-R_cf, R_cf * skew(q)]
-          std::array<double, 6> ju{};
-          std::array<double, 6> jv{};
-          for (int k = 0; k < 3; ++k) {
-            ju[k] = -(pj.jacobian[0] * R_cf[0 * 3 + k] +
-                      pj.jacobian[1] * R_cf[1 * 3 + k] +
-                      pj.jacobian[2] * R_cf[2 * 3 + k]);
-            jv[k] = -(pj.jacobian[3] * R_cf[0 * 3 + k] +
-                      pj.jacobian[4] * R_cf[1 * 3 + k] +
-                      pj.jacobian[5] * R_cf[2 * 3 + k]);
-            ju[3 + k] = pj.jacobian[0] * R_cf_skew_q[0 * 3 + k] +
-                        pj.jacobian[1] * R_cf_skew_q[1 * 3 + k] +
-                        pj.jacobian[2] * R_cf_skew_q[2 * 3 + k];
-            jv[3 + k] = pj.jacobian[3] * R_cf_skew_q[0 * 3 + k] +
-                        pj.jacobian[4] * R_cf_skew_q[1 * 3 + k] +
-                        pj.jacobian[5] * R_cf_skew_q[2 * 3 + k];
+          std::array<double, kSe3Dof> ju{};
+          std::array<double, kSe3Dof> jv{};
+          for (int k = 0; k < kVec3Dim; ++k) {
+            ju[k] = -(pj.jacobian[0] * R_cf[0 * kVec3Dim + k] +
+                      pj.jacobian[1] * R_cf[1 * kVec3Dim + k] +
+                      pj.jacobian[2] * R_cf[2 * kVec3Dim + k]);
+            jv[k] = -(pj.jacobian[3] * R_cf[0 * kVec3Dim + k] +
+                      pj.jacobian[4] * R_cf[1 * kVec3Dim + k] +
+                      pj.jacobian[5] * R_cf[2 * kVec3Dim + k]);
+            ju[kVec3Dim + k] = pj.jacobian[0] * R_cf_skew_q[0 * kVec3Dim + k] +
+                               pj.jacobian[1] * R_cf_skew_q[1 * kVec3Dim + k] +
+                               pj.jacobian[2] * R_cf_skew_q[2 * kVec3Dim + k];
+            jv[kVec3Dim + k] = pj.jacobian[3] * R_cf_skew_q[0 * kVec3Dim + k] +
+                               pj.jacobian[4] * R_cf_skew_q[1 * kVec3Dim + k] +
+                               pj.jacobian[5] * R_cf_skew_q[2 * kVec3Dim + k];
           }
-          for (int a = 0; a < 6; ++a) {
+          for (int a = 0; a < kSe3Dof; ++a) {
             g[a] += w * (ju[a] * ru + jv[a] * rv);
-            for (int b = a; b < 6; ++b) {
+            for (int b = a; b < kSe3Dof; ++b) {
               const double v = w * (ju[a] * ju[b] + jv[a] * jv[b]);
-              H[a * 6 + b] += v;
-              if (a != b) H[b * 6 + a] += v;
+              H[a * kSe3Dof + b] += v;
+              if (a != b) H[b * kSe3Dof + a] += v;
             }
           }
         }
@@ -1786,35 +1903,36 @@ struct CameraNode::Impl {
       // Floor prior (single-tag only, matching VisionPipeline::ProcessFrame):
       // z ~ 0, R[:,2] ~ [0, 0, 1].
       if (apply_floor_prior) {
-        H[2 * 6 + 2] += inv_z_var;
+        H[2 * kSe3Dof + 2] += inv_z_var;
         g[2] += inv_z_var * T.t[2];
 
         const double uz0 = T.R[2];
         const double uz1 = T.R[5];
         const double uz2 = T.R[8];
-        const std::array<double, 6> jtx = {0.0, 0.0, 0.0, 0.0, uz2, -uz1};
-        const std::array<double, 6> jty = {0.0, 0.0, 0.0, -uz2, 0.0, uz0};
-        for (int a = 3; a < 6; ++a) {
+        const std::array<double, kSe3Dof> jtx = {0.0, 0.0, 0.0, 0.0, uz2, -uz1};
+        const std::array<double, kSe3Dof> jty = {0.0, 0.0, 0.0, -uz2, 0.0, uz0};
+        for (int a = kVec3Dim; a < kSe3Dof; ++a) {
           g[a] += inv_tilt_var * (jtx[a] * uz0 + jty[a] * uz1);
-          for (int b = a; b < 6; ++b) {
+          for (int b = a; b < kSe3Dof; ++b) {
             const double v = inv_tilt_var * (jtx[a] * jtx[b] + jty[a] * jty[b]);
-            H[a * 6 + b] += v;
-            if (a != b) H[b * 6 + a] += v;
+            H[a * kSe3Dof + b] += v;
+            if (a != b) H[b * kSe3Dof + a] += v;
           }
         }
       }
       H_final = H;
 
       gpu_apriltags::Mat6 H_damped = H;
-      for (int i = 0; i < 6; ++i) {
-        H_damped[i * 6 + i] += lambda * std::max(H[i * 6 + i], 1e-6);
+      for (int i = 0; i < kSe3Dof; ++i) {
+        H_damped[i * kSe3Dof + i] +=
+            lambda * std::max(H[i * kSe3Dof + i], kLmDiagFloor);
       }
       gpu_apriltags::Vec6 neg_g{};
-      for (int i = 0; i < 6; ++i) neg_g[i] = -g[i];
+      for (int i = 0; i < kSe3Dof; ++i) neg_g[i] = -g[i];
       gpu_apriltags::Vec6 step{};
       if (!gpu_apriltags::cholesky_solve_6x6(H_damped, neg_g, step)) {
-        lambda *= 10.0;
-        if (lambda > 1e8) break;
+        lambda *= kLmRejectScale;
+        if (lambda > kLmMaxLambda) break;
         continue;
       }
       const double step_norm =
@@ -1831,14 +1949,14 @@ struct CameraNode::Impl {
 
       double cand_rms = 0.0;
       const double cand_cost = evaluate_cost(cand, &cand_rms);
-      if (std::isfinite(cand_cost) && cand_cost <= current_cost + 1e-12) {
+      if (std::isfinite(cand_cost) && cand_cost <= current_cost + kLmCostTol) {
         T = cand;
         current_cost = cand_cost;
         current_rms = cand_rms;
-        lambda = std::max(lambda * 0.3, 1e-9);
-        if (step_norm < 1e-9) break;
+        lambda = std::max(lambda * kLmAcceptScale, kLmMinLambda);
+        if (step_norm < kLmStepConvergenceTol) break;
       } else {
-        lambda = std::min(lambda * 10.0, 1e8);
+        lambda = std::min(lambda * kLmRejectScale, kLmMaxLambda);
       }
     }
 
@@ -1880,12 +1998,14 @@ struct CameraNode::Impl {
     const double mount_yaw_var = mount_angle_std_rad_ * mount_angle_std_rad_;
 
     const double x_std = std::max(
-        min_xy_std_m_, std::sqrt(std::max(0.0, cov[0 * 6 + 0]) + mount_xy_var));
+        min_xy_std_m_,
+        std::sqrt(std::max(0.0, cov[0 * kSe3Dof + 0]) + mount_xy_var));
     const double y_std = std::max(
-        min_xy_std_m_, std::sqrt(std::max(0.0, cov[1 * 6 + 1]) + mount_xy_var));
-    const double yaw_std =
-        std::max(min_yaw_std_rad_,
-                 std::sqrt(std::max(0.0, cov[5 * 6 + 5]) + mount_yaw_var));
+        min_xy_std_m_,
+        std::sqrt(std::max(0.0, cov[1 * kSe3Dof + 1]) + mount_xy_var));
+    const double yaw_std = std::max(
+        min_yaw_std_rad_,
+        std::sqrt(std::max(0.0, cov[5 * kSe3Dof + 5]) + mount_yaw_var));
     if (!std::isfinite(x_std) || !(x_std > 0.0) || !std::isfinite(y_std) ||
         !(y_std > 0.0) || !std::isfinite(yaw_std) || !(yaw_std > 0.0)) {
       return out;
@@ -1982,8 +2102,11 @@ struct CameraNode::Impl {
             pipeline_cfg_.correct_capture_midpoint);
         if (midpoint_ns >= 0) {
           imu_prior = gyro_history_->Interpolate(
-              midpoint_ns, static_cast<std::int64_t>(imu_max_age_ms_ * 1.0e6),
-              imu_yaw_std_rad_, floor_tilt_std_rad_, 0.0, floor_z_std_m_);
+              midpoint_ns,
+              static_cast<std::int64_t>(imu_max_age_ms_ *
+                                        static_cast<double>(vision::kNsPerMs)),
+              imu_yaw_std_rad_, floor_tilt_std_rad_, vision::kDefaultFloorZM,
+              floor_z_std_m_);
         }
       }
       res = pipeline_->ProcessFrame(
@@ -2013,21 +2136,22 @@ struct CameraNode::Impl {
     vision::SyntheticRenderOptions opts;
     opts.noise_sigma = sensor_noise_std_gray_;
     opts.rng_seed = rng_();
-    opts.min_range_m = 0.1;
-    opts.max_range_m = std::max(15.0, max_range_m_);
+    opts.min_range_m = kMinSimTagRangeM;
+    opts.max_range_m = std::max(kMinSimPhysicalMaxRangeM, max_range_m_);
     opts.min_facing_cos = facing_min_;
     // Allow grazing tags to render and let the detector/pipeline filter them.
-    opts.min_tag_edge_px = 4.0;
+    opts.min_tag_edge_px = kSimRasterMinTagEdgePx;
     opts.visible_tag_mask = visible_tag_mask;
 
     vision::RenderFieldTagsGray8(layout_, camera_model_, extrinsics_,
                                  T_sim_robot, pixels_, opts);
     if (exposure_gain_std_ > 0.0) {
       std::normal_distribution<double> gain_dist(1.0, exposure_gain_std_);
-      const double g = std::clamp(gain_dist(rng_), 0.5, 1.5);
+      const double g = std::clamp(gain_dist(rng_), kMinSimExposureGain,
+                                  kMaxSimExposureGain);
       for (std::uint8_t& px : pixels_) {
-        px = static_cast<std::uint8_t>(
-            std::clamp(std::lround(static_cast<double>(px) * g), 0L, 255L));
+        px = static_cast<std::uint8_t>(std::clamp(
+            std::lround(static_cast<double>(px) * g), 0L, kMaxGray8Value));
       }
     }
 
@@ -2172,7 +2296,8 @@ struct CameraNode::Impl {
     ++processed_;
     frame_period_us_ =
         period_samples_ > 1 && capture_ns >= first_capture_ns_
-            ? (capture_ns - first_capture_ns_) / (period_samples_ - 1) / 1000
+            ? (capture_ns - first_capture_ns_) / (period_samples_ - 1) /
+                  static_cast<std::uint64_t>(vision::kNsPerUs)
             : 0;
   }
 
@@ -2211,7 +2336,7 @@ struct CameraNode::Impl {
     if (stale) ++stale_timestamp_count_;
     stale_stamps_ = stale;
     const auto& observation = completed.observation;
-    last_latency_us_ = age_ns / 1000;
+    last_latency_us_ = age_ns / static_cast<std::uint64_t>(vision::kNsPerUs);
     visible_ = completed.visible;
     healthy_ = completed.success;
     if (!state_.has_value()) return;
@@ -2248,8 +2373,9 @@ struct CameraNode::Impl {
       const std::uint64_t eff_readout_ns =
           u.frame->readout_ns() > 0 ? u.frame->readout_ns() : readout_ns_;
       const std::uint64_t applied_lat_ns = static_cast<std::uint64_t>(
-          std::llround(std::clamp(pipeline_cfg_.latency_offset_ms, 0.0, 500.0) *
-                       1e6));
+          std::llround(std::clamp(pipeline_cfg_.latency_offset_ms, 0.0,
+                                  vision::kMaxLatencyOffsetMs) *
+                       static_cast<double>(vision::kNsPerMs)));
       const auto mid = vision::CaptureMidpoint(
           static_cast<std::uint64_t>(u.frame->capture_time_ns()),
           u.frame->timestamp_kind(), u.frame->exposure_ns(), eff_readout_ns,
@@ -2306,8 +2432,8 @@ struct CameraNode::Impl {
       return now >= 0 ? now : vision::steady_now_ns();
     };
     if (gyro_history_) {
-      const std::int64_t max_age_ns =
-          static_cast<std::int64_t>(imu_max_age_ms_ * 1.0e6);
+      const std::int64_t max_age_ns = static_cast<std::int64_t>(
+          imu_max_age_ms_ * static_cast<double>(vision::kNsPerMs));
       const double yaw_std = imu_yaw_std_rad_;
       const double tilt_std = floor_tilt_std_rad_;
       const double z_std = floor_z_std_m_;
@@ -2315,8 +2441,8 @@ struct CameraNode::Impl {
           [history = gyro_history_, max_age_ns, yaw_std, tilt_std, z_std](
               std::int64_t midpoint_ns) -> std::optional<gpu_apriltags::ImuPrior> {
         if (midpoint_ns < 0) return std::nullopt;
-        return history->Interpolate(midpoint_ns, max_age_ns, yaw_std,
-                                    tilt_std, 0.0, z_std);
+        return history->Interpolate(midpoint_ns, max_age_ns, yaw_std, tilt_std,
+                                    vision::kDefaultFloorZM, z_std);
       };
     }
 
@@ -2343,8 +2469,9 @@ struct CameraNode::Impl {
                   !controls_cfg.auto_exposure &&
                   controls_cfg.exposure_ms > 0.0) {
                 effective_frame.mutable_metadata().exposure_ns =
-                    static_cast<std::uint64_t>(
-                        std::llround(controls_cfg.exposure_ms * 1e6));
+                    static_cast<std::uint64_t>(std::llround(
+                        controls_cfg.exposure_ms *
+                        static_cast<double>(vision::kNsPerMs)));
               }
               if (runner_cb) runner_cb(effective_frame);
               if (auto self = weak.lock()) {
@@ -2543,13 +2670,13 @@ struct CameraNode::Impl {
   bool simulated_{false};
   bool empty_device_error_{false};
   bool rasterize_{false};
-  double tag_size_{0.1651};
+  double tag_size_{vision::kFrcAprilTagSizeM};
   int camera_id_{0};
   std::string device_;
   std::string recording_camera_name_;
   std::string imu_yaw_topic_;
-  double imu_yaw_std_rad_{0.02};
-  double imu_max_age_ms_{200.0};
+  double imu_yaw_std_rad_{vision::kDefaultGyroSigmaYawRad};
+  double imu_max_age_ms_{kDefaultImuMaxAgeMs};
   std::shared_ptr<vision::GyroHistoryBuffer> gyro_history_;
   std::optional<talos::Subscription<geometry::OdometrySample>> truth_;
   std::optional<talos::Subscription<sim::ChassisPose>> chassis_truth_;
@@ -2578,23 +2705,23 @@ struct CameraNode::Impl {
   std::unique_ptr<vision::VisionPipeline> pipeline_;
   std::atomic<bool> pipeline_initialized_{false};
 
-  double max_range_m_{8.0};
-  double min_tag_px_{12.0};
-  double facing_min_{0.2};
+  double max_range_m_{vision::kDefaultMaxTagRangeM};
+  double min_tag_px_{kDefaultTalosMinTagPx};
+  double facing_min_{kDefaultFacingMinCos};
   double pixel_noise_std_{0.0};
   double sensor_noise_std_gray_{0.0};
   double exposure_gain_std_{0.0};
   double exposure_ms_{0.0};
   std::uint64_t rng_seed_{0};
 
-  double pixel_std_px_{0.33};
-  double floor_z_std_m_{0.05};
-  double floor_tilt_std_rad_{0.05};
-  double huber_delta_px_{2.0};
+  double pixel_std_px_{kDefaultTalosPixelStdPx};
+  double floor_z_std_m_{vision::kDefaultFloorZStdM};
+  double floor_tilt_std_rad_{vision::kDefaultFloorTiltStdRad};
+  double huber_delta_px_{kDefaultHuberDeltaPx};
   double min_xy_std_m_{kDefaultMinXyStdM};
   double min_yaw_std_rad_{kDefaultMinYawStdRad};
-  double mount_angle_std_rad_{0.0175};
-  double mount_translation_std_m_{0.01};
+  double mount_angle_std_rad_{vision::kDefaultMountAngleStdRad};
+  double mount_translation_std_m_{vision::kDefaultMountTranslationStdM};
 
   std::mt19937_64 rng_;
   std::vector<std::uint8_t> pixels_;
@@ -2603,7 +2730,7 @@ struct CameraNode::Impl {
   bool manual_recorded_{false};
   std::shared_ptr<vision::CameraRunner> runner_;
   std::uint64_t readout_ns_{0};
-  std::int64_t frame_timeout_ns_{500'000'000LL};
+  std::int64_t frame_timeout_ns_{vision::kStaleFrameThresholdNs};
   std::atomic<std::uint64_t> reconnects_{0};
   std::atomic<std::uint64_t> stalls_{0};
   std::atomic<std::uint64_t> exception_stalls_{0};
@@ -2649,11 +2776,11 @@ struct CameraNode::Impl {
 
   static constexpr std::uint8_t kSimReadyBit = 1u;
   static constexpr std::uint8_t kSimSlotShift = 1u;
-  std::array<SimRequest, 3> sim_request_slots_{};
+  std::array<SimRequest, vision::kFrameMailboxSlotCount> sim_request_slots_{};
   std::uint8_t sim_write_slot_{0};
   std::uint8_t sim_read_slot_{1};
   std::atomic<std::uint8_t> sim_ready_{
-      static_cast<std::uint8_t>(2u << kSimSlotShift)};
+      static_cast<std::uint8_t>(kInitialSimReadySlot << kSimSlotShift)};
   std::atomic<std::uint32_t> sim_wake_seq_{0};
   std::uint64_t sim_next_post_seq_{1};
   std::atomic<std::uint64_t> sim_posted_seq_{0};

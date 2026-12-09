@@ -47,6 +47,28 @@ const BIT_Y: readonly number[] = [
 
 export const MAX_PRINTABLE_TAG_ID = TAG36H11_CODES.length - 1;
 
+// AprilTag tag36h11 geometry and physical millimeter SVG print layout constants.
+const TAG36H11_GRID_CELLS = 8; // 8x8 outer black border + 6x6 data bit grid
+const TAG36H11_DATA_BITS = 36;
+const CELL_SEAM_OVERLAP_MM = 0.04; // Prevents anti-aliased hairline seams when printing white cells
+const MM_PER_M = 1000;
+const MM_PER_INCH = 25.4;
+const MIN_BOARD_DIM = 2;
+const MAX_BOARD_DIM = 12;
+const MIN_TAG_SIZE_MM = 10;
+const MAX_TAG_SIZE_MM = 1000;
+const MIN_SPACING_RATIO = 0.05;
+const MAX_SPACING_RATIO = 2.0;
+const MIN_QUIET_ZONE_MM = 12; // >= 1.5 tag cells minimum white quiet margin
+const QUIET_ZONE_TAG_RATIO = 0.25;
+const FOOTER_HEIGHT_MM = 26;
+const MIN_SVG_WIDTH_MM = 130;
+const SCALE_BAR_MARGIN_MM = 12;
+const LONG_SCALE_BAR_MM = 100;
+const SHORT_SCALE_BAR_MM = 50;
+const SCALE_BAR_TICK_STEP_MM = 10;
+const SCALE_BAR_MAJOR_TICK_MM = 50;
+
 function fmt(n: number): string {
   return Number(n.toFixed(3)).toString();
 }
@@ -58,19 +80,19 @@ function renderTagGroup(tagId: number, xMm: number, yMm: number, sizeMm: number)
     );
   }
   const code = TAG36H11_CODES[tagId];
-  const cell = sizeMm / 8;
-  // Tiny overlap (+0.04 mm) prevents anti-aliased hairline seams between adjacent white cells when printed
-  const whiteW = cell + 0.04;
+  const cell = sizeMm / TAG36H11_GRID_CELLS;
+  const halfOverlap = CELL_SEAM_OVERLAP_MM * 0.5;
+  const whiteW = cell + CELL_SEAM_OVERLAP_MM;
 
   const rects: string[] = [
     `<rect x="${fmt(xMm)}" y="${fmt(yMm)}" width="${fmt(sizeMm)}" height="${fmt(sizeMm)}" fill="#000000"/>`,
   ];
 
-  for (let i = 0; i < 36; i++) {
-    const bit = (code >> BigInt(35 - i)) & 1n;
+  for (let i = 0; i < TAG36H11_DATA_BITS; i++) {
+    const bit = (code >> BigInt(TAG36H11_DATA_BITS - 1 - i)) & 1n;
     if (bit === 1n) {
-      const rx = xMm + BIT_X[i] * cell - 0.02;
-      const ry = yMm + BIT_Y[i] * cell - 0.02;
+      const rx = xMm + BIT_X[i] * cell - halfOverlap;
+      const ry = yMm + BIT_Y[i] * cell - halfOverlap;
       rects.push(
         `<rect x="${fmt(rx)}" y="${fmt(ry)}" width="${fmt(whiteW)}" height="${fmt(whiteW)}" fill="#FFFFFF"/>`,
       );
@@ -89,10 +111,12 @@ export function generateAprilGridSvg(spec: AprilGridSvgSpec): string {
     throw new Error('Invalid first_tag_id for AprilGrid SVG.');
   }
   const isSingle = spec.board_type === 'single_tag';
-  const cols = isSingle ? 1 : Math.max(2, Math.min(12, Math.round(spec.cols)));
-  const rows = isSingle ? 1 : Math.max(2, Math.min(12, Math.round(spec.rows)));
-  const tagSizeMm = Math.max(10, Math.min(1000, spec.tag_size_m * 1000));
-  const spacingRatio = isSingle ? 0 : Math.max(0.05, Math.min(2.0, spec.tag_spacing_ratio));
+  const cols = isSingle ? 1 : Math.max(MIN_BOARD_DIM, Math.min(MAX_BOARD_DIM, Math.round(spec.cols)));
+  const rows = isSingle ? 1 : Math.max(MIN_BOARD_DIM, Math.min(MAX_BOARD_DIM, Math.round(spec.rows)));
+  const tagSizeMm = Math.max(MIN_TAG_SIZE_MM, Math.min(MAX_TAG_SIZE_MM, spec.tag_size_m * MM_PER_M));
+  const spacingRatio = isSingle
+    ? 0
+    : Math.max(MIN_SPACING_RATIO, Math.min(MAX_SPACING_RATIO, spec.tag_spacing_ratio));
   const spacingMm = tagSizeMm * spacingRatio;
   const pitchMm = tagSizeMm + spacingMm;
   const firstId = Math.round(spec.first_tag_id);
@@ -107,11 +131,9 @@ export function generateAprilGridSvg(spec: AprilGridSvgSpec): string {
   const gridW = cols * tagSizeMm + Math.max(0, cols - 1) * spacingMm;
   const gridH = rows * tagSizeMm + Math.max(0, rows - 1) * spacingMm;
 
-  // Quiet white margin >= 1.5 tag cells (minimum 12 mm) + bottom footer for ruler & spec
-  const quietMm = Math.max(12, tagSizeMm * 0.25);
-  const footerMm = 26;
-  const totalW = Math.max(gridW + quietMm * 2, 130);
-  const totalH = gridH + quietMm * 2 + footerMm;
+  const quietMm = Math.max(MIN_QUIET_ZONE_MM, tagSizeMm * QUIET_ZONE_TAG_RATIO);
+  const totalW = Math.max(gridW + quietMm * 2, MIN_SVG_WIDTH_MM);
+  const totalH = gridH + quietMm * 2 + FOOTER_HEIGHT_MM;
 
   const startX = (totalW - gridW) / 2;
   const startY = quietMm;
@@ -128,12 +150,15 @@ export function generateAprilGridSvg(spec: AprilGridSvgSpec): string {
   }
 
   const barY = startY + gridH + quietMm + 4;
-  const barLenMm = totalW - 24 >= 100 ? 100 : 50;
-  const barX = 12;
+  const barLenMm =
+    totalW - SCALE_BAR_MARGIN_MM * 2 >= LONG_SCALE_BAR_MM
+      ? LONG_SCALE_BAR_MM
+      : SHORT_SCALE_BAR_MM;
+  const barX = SCALE_BAR_MARGIN_MM;
 
   const ticks: string[] = [];
-  for (let mm = 0; mm <= barLenMm; mm += 10) {
-    const h = mm % 50 === 0 ? 4.5 : 2.5;
+  for (let mm = 0; mm <= barLenMm; mm += SCALE_BAR_TICK_STEP_MM) {
+    const h = mm % SCALE_BAR_MAJOR_TICK_MM === 0 ? 4.5 : 2.5;
     ticks.push(
       `<line x1="${fmt(barX + mm)}" y1="${fmt(barY)}" x2="${fmt(barX + mm)}" y2="${fmt(barY + h)}" stroke="#11161D" stroke-width="0.4"/>`,
     );
@@ -153,7 +178,7 @@ export function generateAprilGridSvg(spec: AprilGridSvgSpec): string {
     `<!-- Scale verification bar & print instructions -->`,
     `<line x1="${fmt(barX)}" y1="${fmt(barY)}" x2="${fmt(barX + barLenMm)}" y2="${fmt(barY)}" stroke="#11161D" stroke-width="0.6"/>`,
     ticks.join(''),
-    `<text x="${fmt(barX)}" y="${fmt(barY + 9.5)}" font-family="ui-monospace, Menlo, monospace" font-size="3.4" font-weight="700" fill="#11161D">SCALE CHECK: ${barLenMm} mm (${(barLenMm / 25.4).toFixed(2)} in) — Print at 100% / Actual Size (NO Fit-to-Page)</text>`,
+    `<text x="${fmt(barX)}" y="${fmt(barY + 9.5)}" font-family="ui-monospace, Menlo, monospace" font-size="3.4" font-weight="700" fill="#11161D">SCALE CHECK: ${barLenMm} mm (${(barLenMm / MM_PER_INCH).toFixed(2)} in) — Print at 100% / Actual Size (NO Fit-to-Page)</text>`,
     `<text x="${fmt(barX)}" y="${fmt(barY + 14.5)}" font-family="system-ui, -apple-system, sans-serif" font-size="3.2" fill="#4B5563">${title} · Mount flat on rigid foamcore/aluminum before calibrating</text>`,
     `</svg>`,
   ].join('\n');
@@ -164,7 +189,7 @@ export function downloadAprilGridSvg(spec: AprilGridSvgSpec): void {
   const blob = new Blob([svg], {type: 'image/svg+xml;charset=utf-8'});
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
-  const mm = Math.round(spec.tag_size_m * 1000);
+  const mm = Math.round(spec.tag_size_m * MM_PER_M);
   a.href = url;
   a.download =
     spec.board_type === 'single_tag'

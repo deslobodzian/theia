@@ -1,5 +1,5 @@
 import {useId} from 'react';
-import type {CameraState} from '../types';
+import {HIGH_AMBIGUITY_RATIO_THRESHOLD, type CameraState} from '../types';
 import {StatusBadge} from './CameraFaultBanners';
 
 interface TagsTableProps {
@@ -61,7 +61,8 @@ export function TagsTable({
                 const isUnknown = tag.in_layout === false || unknownSet.has(tag.tag_id);
                 const highAmb =
                   !isUnknown &&
-                  (tag.reject_reason === 'ambiguity' || tag.ambiguity > 0.2);
+                  (tag.reject_reason === 'ambiguity' ||
+                    tag.ambiguity > HIGH_AMBIGUITY_RATIO_THRESHOLD);
                 const isSelected = selectedTagId === tag.tag_id;
                 const rowClass = isSelected
                   ? 'row-active'

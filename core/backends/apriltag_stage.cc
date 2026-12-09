@@ -9,9 +9,29 @@
 
 #include "core/backends/cpu_apriltag_backend.hpp"
 #include "core/backends/gpu_apriltag_backend.hpp"
+#include "core/time.hpp"
 
 namespace vision {
 namespace {
+
+// Fallback pinhole focal-length ratio (~64 deg H-FOV) when uncalibrated or
+// frame resolution mismatches the stored calibration.
+constexpr double kFallbackPinholeFocalScale = 0.8;
+// Default nominal pinhole camera used solely to bootstrap Metal GPU buffers
+// before a real calibrated CameraModel is provided.
+constexpr double kDefaultGpuInitFocalPx = 800.0;
+constexpr int kDefaultGpuInitWidthPx = 1280;
+constexpr int kDefaultGpuInitHeightPx = 720;
+// Subpixel quantization + lens systematic corner sigma floor (px) added in
+// quadrature to GPU anisotropic corner covariances.
+constexpr double kCornerSystematicSigmaPx = 0.15;
+constexpr double kCornerSystematicVarPx2 =
+    kCornerSystematicSigmaPx * kCornerSystematicSigmaPx;
+// Effectively unconstrained yaw prior sigma (rad) when enforcing only the
+// planar floor constraint without an external gyro heading.
+constexpr double kUnconstrainedHeadingSigmaRad = 1e3;
+// Numerical floor on floor-constraint sigmas to keep MAP information SPD.
+constexpr double kMinFloorPriorSigma = 1e-3;
 
 std::atomic<uint64_t> g_apriltag_backend_builds{0};
 
@@ -26,7 +46,8 @@ gpu_apriltags::CameraModel SafeDetectionCameraModel(
       cam.height == static_cast<int>(height) && cam.fx > 0.0 && cam.fy > 0.0) {
     return cam;
   }
-  const double f = static_cast<double>(std::max(width, height)) * 0.8;
+  const double f = static_cast<double>(std::max(width, height)) *
+                   kFallbackPinholeFocalScale;
   return gpu_apriltags::CameraModel::make_pinhole(
       f, f, static_cast<double>(width) * 0.5, static_cast<double>(height) * 0.5,
       static_cast<int>(width), static_cast<int>(height));
@@ -141,8 +162,11 @@ void AprilTagStage::RebuildBackendLocked(
         (camera_model.width > 0 && camera_model.height > 0 &&
          camera_model.fx > 0.0 && camera_model.fy > 0.0)
             ? camera_model
-            : gpu_apriltags::CameraModel::make_pinhole(800.0, 800.0, 640.0,
-                                                       360.0, 1280, 720);
+            : gpu_apriltags::CameraModel::make_pinhole(
+                  kDefaultGpuInitFocalPx, kDefaultGpuInitFocalPx,
+                  0.5 * static_cast<double>(kDefaultGpuInitWidthPx),
+                  0.5 * static_cast<double>(kDefaultGpuInitHeightPx),
+                  kDefaultGpuInitWidthPx, kDefaultGpuInitHeightPx);
     try {
       backend_ = CreateGpuAprilTagBackend(settings, safe_cam);
       if (backend_) return;
@@ -315,7 +339,8 @@ void AprilTagStage::Process(const StageContext& ctx, FrameResult& result) {
     }
   };
 
-  const int effective_max_hamming = std::clamp(effective_det.max_hamming, 0, 3);
+  const int effective_max_hamming =
+      std::clamp(effective_det.max_hamming, kMinHamming, kMaxHamming);
 
   if (!ctx.calibrated) {
     uint32_t rejected = 0;
@@ -436,14 +461,14 @@ void AprilTagStage::Process(const StageContext& ctx, FrameResult& result) {
     obs.corners = td.corners_px;
     obs.decision_margin = td.decision_margin;
     obs.hamming = td.hamming;
-    obs.timestamp_s = static_cast<double>(ctx.effective_capture_ns) * 1e-9;
+    obs.timestamp_s =
+        static_cast<double>(ctx.effective_capture_ns) * kSecondsPerNs;
     obs.camera_id = static_cast<int32_t>(cfg.camera_id);
     if (td.has_corner_cov) {
-      constexpr double kSysVar = 0.15 * 0.15;
       auto cov = td.corner_cov;
       for (auto& c : cov) {
-        c[0] += kSysVar;
-        c[2] += kSysVar;
+        c[0] += kCornerSystematicVarPx2;
+        c[2] += kCornerSystematicVarPx2;
       }
       obs.set_corner_covariances(cov);
     } else {
@@ -517,8 +542,10 @@ void AprilTagStage::Process(const StageContext& ctx, FrameResult& result) {
         if (cfg.use_floor_constraint_without_imu) {
           const auto floor_prior =
               gpu_apriltags::ImuPrior::make_planar_floor_heading(
-                  0.0, 1e3, std::max(1e-3, cfg.floor_tilt_std_rad),
-                  cfg.floor_z_m, std::max(1e-3, cfg.floor_z_std_m));
+                  0.0, kUnconstrainedHeadingSigmaRad,
+                  std::max(kMinFloorPriorSigma, cfg.floor_tilt_std_rad),
+                  cfg.floor_z_m,
+                  std::max(kMinFloorPriorSigma, cfg.floor_z_std_m));
           solved = gpu_apriltags::solve_with_imu_prior(
               valid_obs, ctx.layout.solver_layout, ctx.camera_model,
               T_robot_cam, floor_prior, multi_opts);
