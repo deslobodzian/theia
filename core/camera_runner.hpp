@@ -111,7 +111,9 @@ class CameraRunner {
   struct SourceHolder {
     std::mutex mu;
     std::unique_ptr<CameraSource> source;
+    std::shared_ptr<std::atomic<bool>> source_active;
     std::atomic<bool> stop_wedged{false};
+    uint64_t retired_source_drops{0};
   };
 
   // Takes Config by rvalue reference so moved-from std::function members are
@@ -191,7 +193,8 @@ class CameraRunner {
   std::shared_ptr<SourceHolder> source_holder() const noexcept;
   static void WorkerLoop(std::shared_ptr<WorkerState> state);
   static bool RunStepOnceImpl(WorkerState& state, int64_t now_ns,
-                              CameraRunnerUpdate* out);
+                              CameraRunnerUpdate* out,
+                              bool refresh_clock_after_stop = false);
   static bool ProcessPendingFrameImpl(WorkerState& state, int64_t now_ns,
                                       CameraRunnerUpdate* out);
 

@@ -3735,6 +3735,542 @@ TEST(CameraRunnerTest, BoundedStopDetachesWedgedSourceAndClearsCallbacks) {
   std::this_thread::sleep_for(std::chrono::milliseconds(30));
 }
 
+TEST(CameraRunnerTest, SourceDropsCountedOnceAndPreservedAcrossReconnect) {
+  static constexpr uint32_t kWidthPx = 64;
+  static constexpr uint32_t kHeightPx = 48;
+  static constexpr double kFps = 30.0;
+  static constexpr double kFocalPx = 100.0;
+  static constexpr uint8_t kFillLuma = 96u;
+  static constexpr int64_t kStartTimeNs = 10LL * kNsPerS;
+  static constexpr int64_t kFirstRetryNs = 100LL * kNsPerMs;
+  static constexpr int64_t kRetryAdvanceNs = 200LL * kNsPerMs;
+  static constexpr uint64_t kSrc1InitialDrops = 5u;
+  static constexpr uint64_t kSrc1MidDrops = 7u;
+  static constexpr uint64_t kSrc1FinalDrops = 8u;
+  static constexpr uint64_t kSrc2Drops = 4u;
+  static constexpr uint64_t kManualSrcADrops = 3u;
+  static constexpr uint64_t kManualSrcBDrops = 2u;
+
+  struct DropSourceHandle {
+    std::atomic<bool> running{false};
+    std::atomic<bool> connected{false};
+    std::atomic<uint64_t> dropped{0};
+    std::mutex cb_mu;
+    FrameCallback fcb;
+    ConnectionCallback ccb;
+
+    void EmitFrame(int64_t capture_ns, uint64_t seq) {
+      FrameCallback cb;
+      {
+        std::lock_guard lk(cb_mu);
+        cb = fcb;
+      }
+      if (!cb) return;
+      FrameMetadata meta;
+      meta.width = kWidthPx;
+      meta.height = kHeightPx;
+      meta.stride = kWidthPx;
+      meta.format = PixelFormat::kGray8;
+      meta.sequence_number = seq;
+      meta.capture_time_ns = capture_ns;
+      cb(Frame::Owned(meta,
+                      std::vector<uint8_t>(kWidthPx * kHeightPx, kFillLuma)));
+    }
+  };
+
+  struct StubDropSource final : public CameraSource {
+    std::shared_ptr<DropSourceHandle> handle;
+    std::string id;
+
+    StubDropSource(std::shared_ptr<DropSourceHandle> h, std::string dev_id)
+        : handle(std::move(h)), id(std::move(dev_id)) {}
+
+    uint32_t camera_id() const override { return 0; }
+    std::string device_id() const override { return id; }
+    std::string name() const override { return id; }
+    std::vector<CameraMode> SupportedModes() const override {
+      return {CurrentMode()};
+    }
+    CameraMode CurrentMode() const override {
+      return {kWidthPx, kHeightPx, kFps, PixelFormat::kGray8};
+    }
+    bool SetMode(const CameraMode&) override { return true; }
+    CameraControls GetControls() const override { return {}; }
+    bool SetControls(const CameraControls&) override { return true; }
+    void SetFrameCallback(FrameCallback cb) override {
+      std::lock_guard lk(handle->cb_mu);
+      handle->fcb = std::move(cb);
+    }
+    void SetConnectionCallback(ConnectionCallback cb) override {
+      std::lock_guard lk(handle->cb_mu);
+      handle->ccb = std::move(cb);
+    }
+    bool Start() override {
+      handle->running.store(true, std::memory_order_release);
+      handle->connected.store(true, std::memory_order_release);
+      return true;
+    }
+    void Stop() override {
+      handle->running.store(false, std::memory_order_release);
+      handle->connected.store(false, std::memory_order_release);
+    }
+    bool IsRunning() const override {
+      return handle->running.load(std::memory_order_acquire);
+    }
+    bool IsConnected() const override {
+      return handle->connected.load(std::memory_order_acquire);
+    }
+    uint64_t dropped_frames() const override {
+      return handle->dropped.load(std::memory_order_relaxed);
+    }
+  };
+
+  // Part 1: manage_source_reconnect = true must count source drops 1x (never
+  // 2x), add mailbox drops accurately, and preserve prior source drops across
+  // disconnect and reconnect.
+  {
+    int64_t sim_now_ns = kStartTimeNs;
+    auto h1 = std::make_shared<DropSourceHandle>();
+    auto h2 = std::make_shared<DropSourceHandle>();
+    int factory_calls = 0;
+
+    CameraRunner::Config rcfg;
+    rcfg.pipeline_config.detector.backend = "cpu";
+    rcfg.pipeline_config.camera_model =
+        gpu_apriltags::CameraModel::make_pinhole(
+            kFocalPx, kFocalPx, kWidthPx * 0.5, kHeightPx * 0.5, kWidthPx,
+            kHeightPx);
+    rcfg.source_config.width = kWidthPx;
+    rcfg.source_config.height = kHeightPx;
+    rcfg.source_config.fps = kFps;
+    rcfg.manage_source_reconnect = true;
+    rcfg.first_retry_ns = kFirstRetryNs;
+    rcfg.max_retry_ns = kFirstRetryNs;
+    rcfg.clock_fn = [&]() { return sim_now_ns; };
+    rcfg.source_factory = [&](const CameraSourceConfig&)
+        -> std::unique_ptr<CameraSource> {
+      ++factory_calls;
+      if (factory_calls == 1) {
+        return std::make_unique<StubDropSource>(h1, "mock:drop_1");
+      }
+      return std::make_unique<StubDropSource>(h2, "mock:drop_2");
+    };
+
+    CameraRunner runner(std::move(rcfg));
+    EXPECT_FALSE(runner.RunStepOnce(sim_now_ns));
+    ASSERT_EQ(factory_calls, 1);
+    EXPECT_TRUE(runner.GetStats().connected);
+    EXPECT_EQ(runner.GetStats().dropped_frames, 0u);
+    EXPECT_EQ(runner.dropped_frames(), 0u);
+
+    // Repeated polling must count source drops exactly 1x, never 2x.
+    h1->dropped.store(kSrc1InitialDrops, std::memory_order_relaxed);
+    EXPECT_FALSE(runner.RunStepOnce(sim_now_ns));
+    EXPECT_FALSE(runner.RunStepOnce(sim_now_ns));
+    EXPECT_EQ(runner.GetStats().dropped_frames, kSrc1InitialDrops);
+    EXPECT_EQ(runner.dropped_frames(), kSrc1InitialDrops);
+
+    // Overwriting an unread mailbox frame adds +1 mailbox drop on top of source
+    // drops.
+    h1->dropped.store(kSrc1MidDrops, std::memory_order_relaxed);
+    h1->EmitFrame(sim_now_ns, 1u);
+    h1->EmitFrame(sim_now_ns + kNsPerMs, 2u);
+    CameraRunnerUpdate update;
+    ASSERT_TRUE(runner.RunStepOnce(sim_now_ns + kNsPerMs, &update));
+    constexpr uint64_t kMailboxDrops = 1u;
+    EXPECT_EQ(update.dropped_frames, kMailboxDrops + kSrc1MidDrops);
+    EXPECT_EQ(runner.GetStats().dropped_frames, kMailboxDrops + kSrc1MidDrops);
+    EXPECT_EQ(runner.dropped_frames(), kMailboxDrops + kSrc1MidDrops);
+
+    // Disconnect src1 with one additional drop before teardown; during backoff
+    // (no active source), all prior source drops must remain accounted for.
+    h1->dropped.store(kSrc1FinalDrops, std::memory_order_relaxed);
+    h1->running.store(false, std::memory_order_release);
+    h1->connected.store(false, std::memory_order_release);
+    EXPECT_FALSE(runner.RunStepOnce(sim_now_ns + 2LL * kNsPerMs));
+    EXPECT_FALSE(runner.HasSource());
+    EXPECT_EQ(runner.GetStats().dropped_frames,
+              kMailboxDrops + kSrc1FinalDrops);
+    EXPECT_EQ(runner.dropped_frames(), kMailboxDrops + kSrc1FinalDrops);
+
+    // Advance past retry backoff to reconnect src2 (starting at 0 drops).
+    sim_now_ns += kRetryAdvanceNs;
+    EXPECT_FALSE(runner.RunStepOnce(sim_now_ns));
+    ASSERT_EQ(factory_calls, 2);
+    EXPECT_TRUE(runner.HasSource());
+    EXPECT_TRUE(runner.GetStats().connected);
+    EXPECT_EQ(runner.GetStats().reconnects, 1u);
+    EXPECT_EQ(runner.GetStats().dropped_frames,
+              kMailboxDrops + kSrc1FinalDrops);
+
+    // New drops on src2 accumulate on top of retired src1 drops + mailbox drops.
+    h2->dropped.store(kSrc2Drops, std::memory_order_relaxed);
+    h2->EmitFrame(sim_now_ns + kNsPerMs, 3u);
+    ASSERT_TRUE(runner.RunStepOnce(sim_now_ns + kNsPerMs, &update));
+    const uint64_t expected_total =
+        kMailboxDrops + kSrc1FinalDrops + kSrc2Drops;
+    EXPECT_EQ(update.dropped_frames, expected_total);
+    EXPECT_EQ(runner.GetStats().dropped_frames, expected_total);
+    EXPECT_EQ(runner.dropped_frames(), expected_total);
+
+    runner.Stop();
+    EXPECT_EQ(runner.GetStats().dropped_frames, expected_total);
+    EXPECT_EQ(runner.dropped_frames(), expected_total);
+  }
+
+  // Part 2: manage_source_reconnect = false must also count source drops 1x and
+  // preserve prior source drops across DetachSource() / AttachSource().
+  {
+    int64_t sim_now_ns = kStartTimeNs;
+    auto ha = std::make_shared<DropSourceHandle>();
+    auto hb = std::make_shared<DropSourceHandle>();
+
+    CameraRunner::Config rcfg;
+    rcfg.pipeline_config.detector.backend = "cpu";
+    rcfg.pipeline_config.camera_model =
+        gpu_apriltags::CameraModel::make_pinhole(
+            kFocalPx, kFocalPx, kWidthPx * 0.5, kHeightPx * 0.5, kWidthPx,
+            kHeightPx);
+    rcfg.initial_source = std::make_unique<StubDropSource>(ha, "mock:manual_a");
+    rcfg.manage_source_reconnect = false;
+    rcfg.clock_fn = [&]() { return sim_now_ns; };
+
+    CameraRunner runner(std::move(rcfg));
+    runner.WithSource([](CameraSource* src) {
+      ASSERT_NE(src, nullptr);
+      ASSERT_TRUE(src->Start());
+    });
+
+    ha->dropped.store(kManualSrcADrops, std::memory_order_relaxed);
+    ha->EmitFrame(sim_now_ns, 1u);
+    ha->EmitFrame(sim_now_ns + kNsPerMs, 2u);
+    CameraRunnerUpdate update;
+    ASSERT_TRUE(runner.RunStepOnce(sim_now_ns + kNsPerMs, &update));
+    constexpr uint64_t kManualMailboxDrops = 1u;
+    EXPECT_EQ(update.dropped_frames, kManualMailboxDrops + kManualSrcADrops);
+    EXPECT_EQ(runner.GetStats().dropped_frames,
+              kManualMailboxDrops + kManualSrcADrops);
+    EXPECT_EQ(runner.dropped_frames(), kManualMailboxDrops + kManualSrcADrops);
+
+    runner.DetachSource();
+    EXPECT_FALSE(runner.HasSource());
+    EXPECT_EQ(runner.GetStats().dropped_frames,
+              kManualMailboxDrops + kManualSrcADrops);
+    EXPECT_EQ(runner.dropped_frames(), kManualMailboxDrops + kManualSrcADrops);
+
+    ASSERT_TRUE(runner.AttachSource(
+        std::make_unique<StubDropSource>(hb, "mock:manual_b"),
+        /*start_if_enabled=*/true));
+    hb->dropped.store(kManualSrcBDrops, std::memory_order_relaxed);
+    const uint64_t expected_manual_total =
+        kManualMailboxDrops + kManualSrcADrops + kManualSrcBDrops;
+    EXPECT_EQ(runner.GetStats().dropped_frames, expected_manual_total);
+    EXPECT_EQ(runner.dropped_frames(), expected_manual_total);
+
+    runner.Stop();
+    EXPECT_EQ(runner.GetStats().dropped_frames, expected_manual_total);
+  }
+}
+
+TEST(CameraRunnerTest, StallRecoveryStopIsBoundedAndDoesNotBlockQueries) {
+  static constexpr uint32_t kWidthPx = 64;
+  static constexpr uint32_t kHeightPx = 48;
+  static constexpr double kFps = 30.0;
+  static constexpr double kFocalPx = 100.0;
+  static constexpr uint8_t kFillLuma = 112u;
+  static constexpr int kStopTimeoutMs = 50;
+  static constexpr int64_t kFrameTimeoutNs = 100LL * kNsPerMs;
+  static constexpr int64_t kFirstRetryNs = 10LL * kNsPerMs;
+  static constexpr int64_t kMaxRetryNs = 50LL * kNsPerMs;
+  static constexpr int kQueryTimeoutMs = 250;
+  static constexpr int kRecoveryTimeoutMs = 1500;
+  static constexpr int kCleanupWaitS = 5;
+  static constexpr uint64_t kWedgedSourceDrops = 3u;
+
+  struct WedgedSourceSync {
+    std::shared_future<void> release_stop;
+    std::promise<void> entered_stop;
+    std::promise<void> destroyed;
+    std::atomic<bool> stop_signaled{false};
+  };
+
+  struct WedgedStallSource final : public CameraSource {
+    std::shared_ptr<WedgedSourceSync> sync;
+    bool connect_on_start{true};
+    bool emit_initial_frame{true};
+    uint64_t initial_drops{0};
+    std::atomic<bool> running{false};
+    std::atomic<bool> connected{false};
+    FrameCallback fcb;
+    ConnectionCallback ccb;
+
+    WedgedStallSource(std::shared_ptr<WedgedSourceSync> s, bool connect_start,
+                      bool emit_frame, uint64_t drops)
+        : sync(std::move(s)),
+          connect_on_start(connect_start),
+          emit_initial_frame(emit_frame),
+          initial_drops(drops) {}
+
+    ~WedgedStallSource() override { sync->destroyed.set_value(); }
+
+    uint32_t camera_id() const override { return 0; }
+    std::string device_id() const override { return "mock:wedged_stall"; }
+    std::string name() const override { return "wedged_stall"; }
+    std::vector<CameraMode> SupportedModes() const override {
+      return {CurrentMode()};
+    }
+    CameraMode CurrentMode() const override {
+      return {kWidthPx, kHeightPx, kFps, PixelFormat::kGray8};
+    }
+    bool SetMode(const CameraMode&) override { return true; }
+    CameraControls GetControls() const override { return {}; }
+    bool SetControls(const CameraControls&) override { return true; }
+    void SetFrameCallback(FrameCallback cb) override { fcb = std::move(cb); }
+    void SetConnectionCallback(ConnectionCallback cb) override {
+      ccb = std::move(cb);
+    }
+    bool Start() override {
+      running.store(true, std::memory_order_release);
+      connected.store(connect_on_start, std::memory_order_release);
+      if (emit_initial_frame && fcb) {
+        FrameMetadata meta;
+        meta.width = kWidthPx;
+        meta.height = kHeightPx;
+        meta.stride = kWidthPx;
+        meta.format = PixelFormat::kGray8;
+        meta.sequence_number = 1u;
+        meta.capture_time_ns = steady_now_ns();
+        fcb(Frame::Owned(
+            meta, std::vector<uint8_t>(kWidthPx * kHeightPx, kFillLuma)));
+      }
+      return true;
+    }
+    void Stop() override {
+      running.store(false, std::memory_order_release);
+      connected.store(false, std::memory_order_release);
+      if (!sync->stop_signaled.exchange(true, std::memory_order_acq_rel)) {
+        sync->entered_stop.set_value();
+      }
+      sync->release_stop.wait();
+    }
+    bool IsRunning() const override {
+      return running.load(std::memory_order_acquire);
+    }
+    bool IsConnected() const override {
+      return connected.load(std::memory_order_acquire);
+    }
+    uint64_t dropped_frames() const override { return initial_drops; }
+  };
+
+  struct HealthyReplacementSource final : public CameraSource {
+    std::atomic<bool> running{false};
+    std::atomic<bool> connected{false};
+    FrameCallback fcb;
+    ConnectionCallback ccb;
+
+    uint32_t camera_id() const override { return 0; }
+    std::string device_id() const override { return "mock:healthy_recovery"; }
+    std::string name() const override { return "healthy_recovery"; }
+    std::vector<CameraMode> SupportedModes() const override {
+      return {CurrentMode()};
+    }
+    CameraMode CurrentMode() const override {
+      return {kWidthPx, kHeightPx, kFps, PixelFormat::kGray8};
+    }
+    bool SetMode(const CameraMode&) override { return true; }
+    CameraControls GetControls() const override { return {}; }
+    bool SetControls(const CameraControls&) override { return true; }
+    void SetFrameCallback(FrameCallback cb) override { fcb = std::move(cb); }
+    void SetConnectionCallback(ConnectionCallback cb) override {
+      ccb = std::move(cb);
+    }
+    bool Start() override {
+      running.store(true, std::memory_order_release);
+      connected.store(true, std::memory_order_release);
+      if (fcb) {
+        FrameMetadata meta;
+        meta.width = kWidthPx;
+        meta.height = kHeightPx;
+        meta.stride = kWidthPx;
+        meta.format = PixelFormat::kGray8;
+        meta.sequence_number = 2u;
+        meta.capture_time_ns = steady_now_ns();
+        fcb(Frame::Owned(
+            meta, std::vector<uint8_t>(kWidthPx * kHeightPx, kFillLuma)));
+      }
+      return true;
+    }
+    void Stop() override {
+      running.store(false, std::memory_order_release);
+      connected.store(false, std::memory_order_release);
+    }
+    bool IsRunning() const override {
+      return running.load(std::memory_order_acquire);
+    }
+    bool IsConnected() const override {
+      return connected.load(std::memory_order_acquire);
+    }
+  };
+
+  auto run_scenario = [&](bool connect_on_start, bool emit_initial_frame,
+                          uint64_t expected_processed_after_recovery,
+                          uint64_t expected_reconnects) {
+    std::promise<void> release_promise;
+    std::atomic<bool> released{false};
+    auto release_once = [&]() {
+      if (!released.exchange(true, std::memory_order_acq_rel)) {
+        release_promise.set_value();
+      }
+    };
+
+    auto sync = std::make_shared<WedgedSourceSync>();
+    sync->release_stop = release_promise.get_future().share();
+    auto entered_future = sync->entered_stop.get_future();
+    auto destroyed_future = sync->destroyed.get_future();
+
+    std::atomic<int> factory_calls{0};
+    std::mutex upd_mu;
+    std::condition_variable upd_cv;
+    uint64_t processed_frames = 0;
+
+    CameraRunner::Config rcfg;
+    rcfg.pipeline_config.detector.backend = "cpu";
+    rcfg.pipeline_config.camera_model =
+        gpu_apriltags::CameraModel::make_pinhole(
+            kFocalPx, kFocalPx, kWidthPx * 0.5, kHeightPx * 0.5, kWidthPx,
+            kHeightPx);
+    rcfg.source_config.width = kWidthPx;
+    rcfg.source_config.height = kHeightPx;
+    rcfg.source_config.fps = kFps;
+    rcfg.manage_source_reconnect = true;
+    rcfg.frame_timeout_ns = kFrameTimeoutNs;
+    rcfg.first_frame_timeout_ns = kFrameTimeoutNs;
+    rcfg.startup_grace_ns = kFrameTimeoutNs;
+    rcfg.first_retry_ns = kFirstRetryNs;
+    rcfg.max_retry_ns = kMaxRetryNs;
+    rcfg.stop_timeout_ms = kStopTimeoutMs;
+    rcfg.source_factory = [&, sync](const CameraSourceConfig&)
+        -> std::unique_ptr<CameraSource> {
+      if (factory_calls.fetch_add(1, std::memory_order_acq_rel) == 0) {
+        return std::make_unique<WedgedStallSource>(
+            sync, connect_on_start, emit_initial_frame, kWedgedSourceDrops);
+      }
+      return std::make_unique<HealthyReplacementSource>();
+    };
+
+    CameraRunner runner(std::move(rcfg));
+    std::thread stats_probe;
+    std::thread with_source_probe;
+
+    // Ensure a failed assertion still unblocks the wedged Stop(), joins all
+    // threads, and waits for WedgedStallSource destruction cleanly under TSan.
+    struct CleanupGuard {
+      CameraRunner& runner;
+      std::thread& stats_probe;
+      std::thread& with_source_probe;
+      std::function<void()> release_once;
+      std::future<void>& destroyed_future;
+      std::atomic<int>& factory_calls;
+      ~CleanupGuard() {
+        release_once();
+        if (stats_probe.joinable()) stats_probe.join();
+        if (with_source_probe.joinable()) with_source_probe.join();
+        runner.Stop(kStopTimeoutMs);
+        if (factory_calls.load(std::memory_order_acquire) >= 1) {
+          destroyed_future.wait_for(std::chrono::seconds(kCleanupWaitS));
+        }
+      }
+    } cleanup{runner, stats_probe, with_source_probe, release_once,
+              destroyed_future, factory_calls};
+
+    bool recovered_connected = false;
+    runner.SetOnFrameUpdate([&](const CameraRunnerUpdate& u) {
+      {
+        std::lock_guard lk(upd_mu);
+        processed_frames = u.frames_processed;
+        if (processed_frames >= expected_processed_after_recovery) {
+          recovered_connected = u.source_connected;
+        }
+      }
+      upd_cv.notify_all();
+    });
+
+    ASSERT_TRUE(runner.Start());
+    ASSERT_EQ(entered_future.wait_for(std::chrono::seconds(kCleanupWaitS)),
+              std::future_status::ready);
+    const auto t_entered_stop = std::chrono::steady_clock::now();
+
+    // While WedgedStallSource::Stop() is actively blocked, concurrent
+    // GetStats() and WithSource() must return promptly without blocking.
+    auto stats_promise = std::make_shared<std::promise<CameraRunnerStats>>();
+    auto stats_future = stats_promise->get_future();
+    stats_probe = std::thread([&runner, stats_promise]() {
+      stats_promise->set_value(runner.GetStats());
+    });
+
+    auto with_source_promise = std::make_shared<std::promise<bool>>();
+    auto with_source_future = with_source_promise->get_future();
+    with_source_probe = std::thread([&runner, with_source_promise]() {
+      const bool ok = runner.WithSource([](CameraSource*) { return true; });
+      with_source_promise->set_value(ok);
+    });
+
+    ASSERT_EQ(stats_future.wait_for(std::chrono::milliseconds(kQueryTimeoutMs)),
+              std::future_status::ready)
+        << "GetStats() blocked on hung source->Stop() during recovery";
+    ASSERT_EQ(with_source_future.wait_for(
+                  std::chrono::milliseconds(kQueryTimeoutMs)),
+              std::future_status::ready)
+        << "WithSource() blocked on hung source->Stop() during recovery";
+    (void)stats_future.get();
+    EXPECT_TRUE(with_source_future.get());
+    stats_probe.join();
+    with_source_probe.join();
+
+    // Recovery must detach the wedged source after stop_timeout_ms and start
+    // the replacement source BEFORE release_promise is ever unblocked.
+    bool saw_recovered_connected = false;
+    {
+      std::unique_lock lk(upd_mu);
+      ASSERT_TRUE(upd_cv.wait_for(
+          lk, std::chrono::milliseconds(kRecoveryTimeoutMs), [&]() {
+            return processed_frames >= expected_processed_after_recovery;
+          }))
+          << "CameraRunner did not recover within bounded stop_timeout_ms";
+      saw_recovered_connected = recovered_connected;
+    }
+    const auto recovery_elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t_entered_stop)
+            .count();
+    EXPECT_LT(recovery_elapsed_ms, kRecoveryTimeoutMs);
+
+    const auto recovered_stats = runner.GetStats();
+    EXPECT_GE(recovered_stats.stalls, 1u);
+    EXPECT_GE(recovered_stats.reconnects, expected_reconnects);
+    EXPECT_TRUE(saw_recovered_connected);
+    EXPECT_GE(recovered_stats.dropped_frames, kWedgedSourceDrops);
+    EXPECT_GE(factory_calls.load(std::memory_order_acquire), 2);
+    // Confirm recovery completed while old source was still blocked in Stop().
+    EXPECT_EQ(destroyed_future.wait_for(std::chrono::milliseconds(0)),
+              std::future_status::timeout);
+
+    runner.Stop(kStopTimeoutMs);
+    release_once();
+    ASSERT_EQ(destroyed_future.wait_for(std::chrono::seconds(kCleanupWaitS)),
+              std::future_status::ready);
+  };
+
+  // Case 1: Connected source delivers one frame, then stalls -> wedged Stop().
+  run_scenario(/*connect_on_start=*/true, /*emit_initial_frame=*/true,
+               /*expected_processed_after_recovery=*/2u,
+               /*expected_reconnects=*/1u);
+  // Case 2: Async source never connects (connect timeout) -> wedged Stop().
+  run_scenario(/*connect_on_start=*/false, /*emit_initial_frame=*/false,
+               /*expected_processed_after_recovery=*/1u,
+               /*expected_reconnects=*/0u);
+}
+
 TEST(PipelineStageTest, ThrowingStageAndHookFailFrameWithoutCrashing) {
   class ThrowingStage final : public PipelineStage {
    public:
