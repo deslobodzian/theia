@@ -1,6 +1,6 @@
-# AGENTS.md — Engineering Guidelines for `vision`
+# AGENTS.md — Engineering Guidelines for Theia
 
-Standalone C++23/ObjC++23 robotics vision stack (`core/`, `server/`, `adapters/`, `deploy/`, `web/`) built with Bazel/Bzlmod.
+Standalone C++23/ObjC++23 FRC robotics vision stack (`core/`, `server/`, `adapters/`, `deploy/`, `web/`, GitHub repo `deslobodzian/theia`) built with Bazel/Bzlmod (Bazel modules `vision` / `talos_vision`, C++ namespace `vision::`).
 Production target is **Apple Silicon macOS 15+** (Metal `@gpu_apriltags`, AVFoundation, IOKit UVC); Linux V4L2 (`core/capture/v4l2_source.cc`) and CPU AprilTag3 (`@apriltag`) are experimental and CI-tested.
 
 ---
@@ -96,7 +96,7 @@ bool DecodeAndSolve(const FieldLayout& layout, std::span<const uint8_t> packet,
 - **Numeric hygiene**: Validate `std::isfinite` on every geometry, extrinsics, pose, covariance, gyro, and parsed JSON floating-point value before use or publication.
 - **Locking discipline**:
   - Never hold mutexes across blocking I/O, full-frame pixel scans/BFS loops, GPU detector rebuilds, or `Detect()`/pose solves (model: `VisionPipeline::config_mu_` in `core/detector.hpp`; snapshot config under lock before processing).
-  - Preserve `VisionServer`'s strict lock hierarchy: `ws_mu_ -> config_mu_ -> cam->mu` (`server/vision_server.hpp`).
+  - Preserve `VisionServer`'s strict lock hierarchy: `http_workers_mu_ -> ws_mu_ -> rescan_mu_ -> config_save_mu_ -> fault_mu_ -> nt4_health_mu_ -> config_mu_ -> cam->mu` (`server/vision_server.hpp`).
   - Never issue IOKit EP0 UVC control transfers during periodic macOS camera enumeration (`core/capture/avfoundation_source.mm`).
 
 ---

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Universal standalone provisioning, deployment, and operations CLI for FRC Vision.
+"""Theia — universal standalone provisioning, deployment, and operations CLI for FRC Vision.
 
 Runs on Linux, WSL2, or macOS (Python 3.14+ stdlib only) and manages a standalone
 vision coprocessor (Apple Silicon Mac mini or Linux) publishing AprilTag poses to
@@ -1778,14 +1778,17 @@ def cmd_setup_signing(args: argparse.Namespace, repo_dir: str) -> int:
 # --- CLI parser --------------------------------------------------------------
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="vision", description="FRC Vision local dev, provisioning, and deployment CLI")
+    p = argparse.ArgumentParser(
+        prog="vision",
+        description="Theia — FRC Vision local dev, provisioning, and deployment CLI",
+    )
     p.add_argument("--repo", default="", help="Vision repository root (defaults to cwd)")
     sub = p.add_subparsers(dest="verb", required=True)
 
     local_dev.register_subparsers(sub)
 
     p_prov = sub.add_parser("provision", help="Harden vision host, SSH key, Bazelisk toolchain, and optional --network")
-    p_prov.add_argument("host", nargs="?", default=None, help="Override vision_host.address (e.g. outlies@10.0.0.253)")
+    p_prov.add_argument("host", nargs="?", default=None, help="Override vision_host.address (e.g. outliers@10.0.0.253)")
     p_prov.add_argument("--dry-run", action="store_true")
     p_prov.add_argument("--build-host", action="store_true", help="Install Homebrew + Bazelisk toolchain")
     p_prov.add_argument("--skip-build-proof", action="store_true", help="Skip Stage 3 offline --nofetch build proof")

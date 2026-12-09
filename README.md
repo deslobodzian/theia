@@ -1,6 +1,6 @@
-# vision
+# Theia
 
-Standalone, reusable C++23 robotics vision stack powered by [`gpu-apriltags`](https://github.com/deslobodzian/gpu-apriltags) (Apple Silicon Metal + FP64 pose engine), with native camera capture (**macOS Apple Silicon AVFoundation + IOKit UVC** as the supported production target; **Linux V4L2 is experimental** — CI/unit-tested only and not hardware-verified on physical cameras), a modular swappable pipeline stage & ML inference backend API, **NetworkTables 4.1** (with a WPILib 2027 SystemCore C++23 consumer helper) and **`talOS`** communication adapters, and a modern live Web UI.
+**Theia** is the standalone, reusable C++23 FRC robotics vision stack (GitHub repo [`deslobodzian/theia`](https://github.com/deslobodzian/theia); Bazel modules `vision` / `talos_vision`, C++ namespace `vision::`, paired with [`talOS`](https://github.com/deslobodzian/talOS)). Powered by [`gpu-apriltags`](https://github.com/deslobodzian/gpu-apriltags) (Apple Silicon Metal + FP64 pose engine), it provides native camera capture (**macOS Apple Silicon AVFoundation + IOKit UVC** as the supported production target; **Linux V4L2 is experimental** — CI/unit-tested only and not hardware-verified on physical cameras), a modular swappable pipeline stage & ML inference backend API, **NetworkTables 4.1** (with a WPILib 2027 SystemCore C++23 consumer helper) and **`talOS`** communication adapters, and a modern live Web UI.
 
 ## Architecture
 
@@ -8,7 +8,7 @@ Standalone, reusable C++23 robotics vision stack powered by [`gpu-apriltags`](ht
 gpu-apriltags (submodule: Metal GPU detector + zero-dep C++20 FP64 pose engine)
       ▲
       │
-   vision/ (zero talOS deps at root! builds in seconds with zero OpenCV)
+   theia/ (Bazel module vision; zero talOS deps at root! builds in seconds with zero OpenCV)
    ├── core/              Frame, FrameMailbox, V4L2/AVF/Synthetic capture,
    │                      VisionPipeline (GPU Metal + CPU AprilTag3 fallback +
    │                      extensible custom object detector hooks), WPILib field
@@ -20,7 +20,7 @@ gpu-apriltags (submodule: Metal GPU detector + zero-dep C++20 FP64 pose engine)
    │                      talos::Node camera node + Starlark macro (invisible
    │                      to non-talOS consumers via .bazelignore)
    ├── server/            Embedded HTTP/1.1 + WebSocket server (synchronized
-   │                      VIS1 binary frame + detection streaming + REST API)
+   │                      VIS2 binary frame + detection streaming + REST API)
    └── web/               Modern React + TypeScript + Vite live detection console
 ```
 
@@ -31,7 +31,7 @@ gpu-apriltags (submodule: Metal GPU detector + zero-dep C++20 FP64 pose engine)
 > **`gpu-apriltags` is currently a private repository.** A plain `git clone --recurse-submodules` will fail unless your GitHub account/SSH key or token has read access to `deslobodzian/gpu-apriltags`.
 
 ```sh
-git clone --recurse-submodules https://github.com/deslobodzian/vision.git
+git clone --recurse-submodules https://github.com/deslobodzian/theia.git
 ```
 
 ### 2. Build & Test Core, NetworkTables 4.1, and Server
@@ -40,7 +40,17 @@ git clone --recurse-submodules https://github.com/deslobodzian/vision.git
 bazel test //...
 ```
 
-### 3. Build the Web UI & Launch Live Detection Console (Demo Mode)
+### 3. Launch the Live Detection Console Locally (`./vision` or `bazel run`)
+
+For the fastest local loop, use `./vision dev` (fastbuild C++ + Vite HMR UI on `:5173`, with optional `--mock-nt`) or `./vision run` (`-c opt` C++ + built `web/dist` on `:5805`):
+
+```sh
+./vision dev                      # Synthetic demo rig + Vite HMR UI (http://localhost:5173)
+./vision dev --mock-nt            # Also launch local mock NT4 robot server (:5810)
+./vision run                      # Production-like -c opt server + built web/dist (http://localhost:5805)
+```
+
+Or build the Web UI and launch `vision_server` directly via Bazel:
 
 ```sh
 (cd web && pnpm install && pnpm build)
@@ -73,7 +83,7 @@ Configure static team/IP/signing facts once in `deploy.toml`. Full runbook: [dep
 
 ### 5. Using in a `talOS` Robot Repo (e.g., `2026-robot`)
 
-Add `vision` as a submodule, then wire the root overrides in `MODULE.bazel`:
+Add `theia` (`https://github.com/deslobodzian/theia.git`) as a submodule (e.g., at `vision/`), then wire the root overrides in `MODULE.bazel` (the Bazel module names remain `vision` and `talos_vision`, and the C++ namespace remains `vision::`):
 
 ```starlark
 bazel_dep(name = "talos", version = "0.1.0")
@@ -109,11 +119,11 @@ Test the `talOS` adapter standalone (expects a sibling `../talOS` checkout):
 ## Platform Support & License
 
 - **Production target:** macOS 15+ on Apple Silicon (Metal GPU AprilTag detector, AVFoundation camera capture, IOKit UVC manual exposure/gain readback, `.app` bundle + Aqua LaunchAgent).
-- **Experimental target:** Linux V4L2 capture (`core/capture/v4l2_camera_source.cc`) is built and unit/mock-tested in CI, but has **not** been hardware-verified on a physical USB camera.
-- **License:** `vision` is licensed under the [MIT License](LICENSE). Its `third_party/gpu-apriltags` submodule is currently **private / All Rights Reserved** (see `third_party/gpu-apriltags/LICENSE`).
+- **Experimental target:** Linux V4L2 capture (`core/capture/v4l2_source.cc`) is built and unit/mock-tested in CI, but has **not** been hardware-verified on a physical USB camera.
+- **License:** Theia (`deslobodzian/theia`, Bazel module `vision`) is licensed under the [MIT License](LICENSE). Its `third_party/gpu-apriltags` submodule is currently **private / All Rights Reserved** (see `third_party/gpu-apriltags/LICENSE`).
 
 ## CI & Local macOS Verification
 
-- **Automatic GitHub Actions CI (`.github/workflows/ci.yaml`):** runs `linux` (plain, `gpu-apriltags` CPU tests, ASan/UBSan, TSan, and 20x TSan `nt4_e2e_test`), `web` (`pnpm test` + `pnpm build`), and `talos-adapter` (plain + ASan + TSan against pinned `TALOS_REF`, overridable via repository variables `TALOS_REPO` / `TALOS_REF`).
-- **macOS & Metal verification:** `macos` and `macos-metal` remain defined in `.github/workflows/ci.yaml` under manual `workflow_dispatch` only. Routine macOS/Metal verification runs locally on an Apple Silicon Mac (`bazel test --nocache_test_results //... //core:metal_backend_required_test @gpu_apriltags//tests:all`), with the tested commit hash, host, command, and result recorded on each push/PR.
-- **Private submodule token:** In GitHub repo/org secrets, add a fine-grained PAT (or GitHub App token) named `SUBMODULE_READ_TOKEN` with **`Contents: Read`** on `deslobodzian/gpu-apriltags` (and `vision`/`talOS` if private). `.github/workflows/ci.yaml` checks that `SUBMODULE_READ_TOKEN` is non-empty before `actions/checkout` and fails immediately if missing.
+- **GitHub Actions CI (`.github/workflows/ci.yaml`, manual `workflow_dispatch` only):** automatic `push`/`pull_request` triggers are currently paused; when dispatched manually, the workflow runs `linux` (plain, `gpu-apriltags` CPU tests, ASan/UBSan, TSan, and 20x TSan `nt4_e2e_test`), `web` (`pnpm test` + `pnpm build`), `talos-adapter` (plain + ASan + TSan against pinned `TALOS_REF`, overridable via repository variables `TALOS_REPO` / `TALOS_REF`), plus `macos` and self-hosted `macos-metal`.
+- **Local macOS & Metal verification:** routine Apple Silicon Metal verification runs locally (`bazel test --nocache_test_results //... //core:metal_backend_required_test @gpu_apriltags//tests:all`), with the tested commit hash, host, command, and result recorded on each push/PR.
+- **Private submodule token:** In GitHub repo/org secrets, add a fine-grained PAT (or GitHub App token) named `SUBMODULE_READ_TOKEN` with **`Contents: Read`** on `deslobodzian/gpu-apriltags` (and `deslobodzian/theia` / `deslobodzian/talOS` if private). `.github/workflows/ci.yaml` checks that `SUBMODULE_READ_TOKEN` is non-empty before `actions/checkout` and fails immediately if missing.

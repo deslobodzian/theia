@@ -1,6 +1,6 @@
-# Headless Mac mini Vision Deployment Runbook
+# Theia — Headless Mac mini Deployment Runbook
 
-Production deployment guide for running standalone `vision_server` on a headless Apple Silicon Mac mini (the supported production target: Metal GPU + AVFoundation + IOKit UVC) with Arducam OV9281 / UVC global-shutter USB cameras, publishing AprilTag poses over **NetworkTables 4.1** to **WPILib 2027 (SystemCore) C++23** or **RoboRIO**. Linux V4L2 capture is experimental (CI/unit-tested only; not hardware-verified on physical cameras). Primary distribution is native remote-build via `./vision deploy` (offline-capable via `--nofetch`); prebuilt release bundles are deferred.
+Production deployment runbook for running **Theia** (standalone `vision_server` from `deslobodzian/theia`; Bazel module `vision`) on a headless Apple Silicon Mac mini (the supported production target: Metal GPU + AVFoundation + IOKit UVC) with Arducam OV9281 / UVC global-shutter USB cameras, publishing AprilTag poses over **NetworkTables 4.1** to **WPILib 2027 (SystemCore) C++23** or **RoboRIO**. Linux V4L2 capture is experimental (CI/unit-tested only; not hardware-verified on physical cameras). Primary distribution is native remote-build via `./vision deploy` (offline-capable via `--nofetch`); prebuilt release bundles are deferred.
 
 Designed to coexist cleanly with future [`talOS`](https://github.com/deslobodzian/talOS) robot deployments on the same Mac mini: standalone vision lives strictly under `/opt/frc-vision` and uses the same competition-hardened macOS `pmset` / update / storage rules as `talOS`. Measured M4 hardware, Metal GPU, and `.app` deployment verification results are recorded in [BENCH.md](../BENCH.md).
 
@@ -9,14 +9,14 @@ Designed to coexist cleanly with future [`talOS`](https://github.com/deslobodzia
 | Service | Host / IP | Port | FMS Allowed (`5800–5810`) |
 |---|---|---|---|
 | Mac mini Ethernet | `10.TE.AM.11/24` (GW `10.TE.AM.1`) | — | Static IP, **Wi-Fi & Bluetooth OFF** |
-| Vision Dashboard & `VIS2` WS | `http://10.TE.AM.11:5805` | TCP `5805` | Yes |
+| Theia Vision Dashboard & `VIS2` WS | `http://10.TE.AM.11:5805` | TCP `5805` | Yes |
 | SystemCore / RoboRIO NT4.1 Server | `10.TE.AM.2` | TCP `5810` | Yes |
 
 ## 2. One-Time Manual macOS Setup (Apple-Enforced)
 
 Complete these four clicks once on a freshly unboxed Mac mini:
 
-1. **Setup Assistant**: create **one** standard non-root Administrator account (e.g. `outlies` or `robot`) and connect to the shop network with internet.
+1. **Setup Assistant**: create **one** standard non-root Administrator account (e.g. `outliers` or `robot`) and connect to the shop network with internet.
 2. **FileVault OFF**: `System Settings > Privacy & Security > FileVault > Turn Off` (wait for decryption and reboot) so power loss / breaker trips boot straight into macOS without a password prompt.
 3. **Remote Login (SSH) ON**: `System Settings > General > Sharing > Remote Login`.
 4. **Auto-Login ON**: `System Settings > Users & Groups > Automatically log in as: <user>` so `~/Library/LaunchAgents/com.frc.vision.plist` runs inside an **Aqua GUI user session**.
@@ -25,7 +25,7 @@ Complete these four clicks once on a freshly unboxed Mac mini:
 ### Laptop Prerequisites
 
 On your Linux, WSL2, or macOS operator laptop:
-- Git checkout of `vision` with `third_party/gpu-apriltags` initialized (`git submodule update --init --recursive`)
+- Git checkout of `theia` (`https://github.com/deslobodzian/theia.git`) with `third_party/gpu-apriltags` initialized (`git submodule update --init --recursive`)
 - `python3` (3.14+, e.g. `brew install python@3.14` on macOS; override via `VISION_PYTHON`), `ssh`, and `rsync`
 - `pnpm` (builds the zero-CDN `web/dist` locally; no Node.js is installed on the Mini)
 - `bazel` / `bazelisk` (only needed if deploying from matching OS/arch via `--mode push`; Linux/WSL2 automatically compiles natively on the Mac mini via `--mode remote-build`)
@@ -56,7 +56,7 @@ All provisioning, building, deployment, rollback, and operations run from your L
 - **Stage 0 (preflight):** Verifies macOS/arm64 and Xcode Command Line Tools (offers headless `softwareupdate` install if CLT is missing), and warns if FileVault is still enabled.
 - **Stage 1 (user TTY):** Installs **only** Homebrew + Bazelisk on the Mini (no Node.js, pnpm, or JDK needed on the coprocessor).
 - **Stage 2 (`sudo` hardening):** Installs your SSH public key, applies deterministic `pmset` (`autorestart 1`, `sleep 0`, `displaysleep 0`, `disksleep 0`, `powernap 0`, `standby 0`, `womp 0`, `tcpkeepalive 0`, `ttyskeepawake 1`, `lowpowermode 0`), disables automatic macOS updates (`AutomaticDownload`, `AutomaticallyInstallMacOSUpdates`, `CriticalUpdateInstall`, `SplatEnabled`, `AutomaticCheckEnabled`, `ConfigDataInstall`), disables Spotlight, Time Machine, App Nap, and CrashReporter dialogs, checks/allows `FRCVisionServer` in the macOS Application Firewall (`socketfilterfw`), creates the isolated `0600` local `"FRC Vision Local Signer"` codesigning keychain in `~/Library/Keychains/frc-vision-signing.keychain-db` (without mutating `/Library/Keychains/System.keychain`), provisions a `0600` Match Lock unlock token at `~/.config/frc-vision/unlock.token`, creates `/opt/frc-vision/{bundles,config,logs,recordings}` owned by the robot user, and checks Auto-Login & USB cameras.
-- **Stage 3 (offline proof):** Syncs `vision` (with `gpu-apriltags`), warms the 20 GB-capped Bazel cache (`~/.cache/frc-vision-bazel-disk`), and verifies an offline `bazel build --nofetch -c opt //server:vision_server` succeeds.
+- **Stage 3 (offline proof):** Syncs the `theia` checkout (with `gpu-apriltags`), warms the 20 GB-capped Bazel cache (`~/.cache/frc-vision-bazel-disk`), and verifies an offline `bazel build --nofetch -c opt //server:vision_server` succeeds.
 - **Stage 4 (opt-in `--network`):** Once your laptop is on the robot subnet and `deploy.toml` holds your static `address`/`router`/`hostname`, run `./vision provision <user>@<dhcp-ip> --network --radios-off`. Verifies your laptop reaches the target subnet (set `VISION_SKIP_SUBNET_CHECK=1` to bypass on WSL2 NAT or routed setups), stores a `0600` root-owned rollback transaction in `/var/db/frc-vision` (`0700` root-owned), applies the static Ethernet IP with a 45 s detached auto-rollback timer, installs a boot-time recovery `LaunchDaemon` (`com.frc.vision.net-recover`) so a power loss inside the 45 s window still rolls back on reboot, restores DHCP even if prior mode was `unknown`, and confirms over `HostKeyAlias` via `<user_home>/.cache/frc-vision/net_ack` without `sudo`.
 
 ### What `./vision deploy` does
@@ -93,7 +93,7 @@ ssh <user>@<mini-ip> 'cat ~/.config/frc-vision/unlock.token'
 TOKEN=$(ssh <user>@<mini-ip> 'cat ~/.config/frc-vision/unlock.token')
 curl -fsS -X POST "http://<mini-ip>:5805/api/config/match-lock" \
   -H 'Content-Type: application/json' \
-  -d "{\"locked\":false,\"unlock_token\":\"$TOKEN\",\"confirm\":true}"
+  -d "{\"locked\":false,\"unlock_token\":\"$TOKEN\"}"
 ```
 
 ### First-Time Camera Permission (TCC) on macOS

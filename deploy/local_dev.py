@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local development and standalone runner verbs (`dev`, `run`) for ./vision.
+"""Theia — local development and standalone runner verbs (`dev`, `run`) for ./vision.
 
 Python 3.14+ stdlib only (no third-party packages). Keeps Bazel in charge of
 building while orchestrating multi-process local workflows:
@@ -311,14 +311,16 @@ def _add_common_local_args(p: argparse.ArgumentParser, is_dev: bool) -> None:
 def register_subparsers(sub: argparse._SubParsersAction) -> None:
     p_dev = sub.add_parser(
         "dev",
-        help="Run vision_server + Vite hot-reload UI (+ optional --mock-nt) locally",
+        description="Run Theia (vision_server + Vite hot-reload UI + optional --mock-nt) locally",
+        help="Run Theia vision_server + Vite hot-reload UI (+ optional --mock-nt) locally",
         epilog="Pass extra vision_server flags after `--`, e.g.: ./vision dev --live -- --width 1280 --fps 120",
     )
     _add_common_local_args(p_dev, is_dev=True)
 
     p_run = sub.add_parser(
         "run",
-        help="Run production-like -c opt vision_server + built web/dist locally",
+        description="Run Theia (production-like -c opt vision_server + built web/dist) locally",
+        help="Run Theia production-like -c opt vision_server + built web/dist locally",
         epilog="Pass extra vision_server flags after `--`, e.g.: ./vision run --live -- --width 1280 --fps 120",
     )
     _add_common_local_args(p_run, is_dev=False)
@@ -879,7 +881,7 @@ def _run_local(
         bin_root = os.path.join(repo_dir, "bazel-bin")
         server_bin = os.path.join(bin_root, VISION_SERVER_BIN_REL)
         mock_bin = os.path.join(bin_root, NT4_MOCK_BIN_REL)
-        _say(f"dry-run ({'dev' if is_dev else 'run'}, mode={mode}, opt={opt}, vite={use_vite}):")
+        _say(f"Theia dry-run ({'dev' if is_dev else 'run'}, mode={mode}, opt={opt}, vite={use_vite}):")
         if not args.no_build:
             _say(f"  1. {format_cmd(bazel_cmd)}")
         if not use_vite and not getattr(args, "skip_web", False):
@@ -999,7 +1001,7 @@ def _run_local(
                     return 0
                 raise RuntimeError(f"Vite dev server did not become ready on port {args.ui_port}")
 
-        _say(_bold(_green("ready!")))
+        _say(_bold(_green("Theia ready!")))
         if use_vite:
             _say(f"  Web UI (HMR): http://localhost:{args.ui_port}")
             _say(f"  API / Server: http://localhost:{args.port}")
