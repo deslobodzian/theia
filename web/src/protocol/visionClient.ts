@@ -38,12 +38,19 @@ const WS_SILENCE_CHECK_INTERVAL_MS = 500; // Watchdog interval checking last WS 
 export class TransportError extends Error {
   readonly status: number;
   readonly locked: boolean;
+  readonly code?: string;
 
-  constructor(status: number, message: string, locked = status === HTTP_STATUS_LOCKED) {
+  constructor(
+    status: number,
+    message: string,
+    locked = status === HTTP_STATUS_LOCKED,
+    code?: string,
+  ) {
     super(message);
     this.name = 'TransportError';
     this.status = status;
     this.locked = locked;
+    this.code = code;
   }
 }
 
@@ -434,13 +441,17 @@ export class LiveVisionTransport implements VisionTransport {
 
     if (!res.ok) {
       let detail = `${res.status} ${res.statusText}`;
+      let rawCode: string | undefined;
       let locked = res.status === HTTP_STATUS_LOCKED;
       try {
         const errJson = (await res.json()) as {
           error?: string;
           match_lock?: boolean;
         };
-        if (errJson.error) detail = errJson.error;
+        if (errJson.error) {
+          rawCode = errJson.error;
+          detail = errJson.error;
+        }
         if (errJson.match_lock) locked = true;
       } catch {
         // Non-JSON error body
@@ -458,7 +469,7 @@ export class LiveVisionTransport implements VisionTransport {
       if (locked && !detail.toLowerCase().includes('lock')) {
         detail = `Match Lock is active — unlock before changing settings (${detail}).`;
       }
-      throw new TransportError(res.status, detail, locked);
+      throw new TransportError(res.status, detail, locked, rawCode);
     }
 
     if (res.status === HTTP_STATUS_NO_CONTENT) {

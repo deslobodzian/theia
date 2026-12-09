@@ -1,0 +1,987 @@
+import {useEffect, useId, useState, type FormEvent} from 'react';
+import {
+  DEFAULT_NT4_PORT,
+  FAULT_SCENARIOS,
+  LAYOUT_SHORT_HASH_CHARS,
+  type AppSnapshot,
+  type FaultScenarioId,
+  type FieldLayoutRequest,
+  type FusionConfigPatch,
+  type Nt4ConfigPatch,
+  type TransportMode,
+} from '../types';
+import {
+  formatDuration,
+  formatThermalSeverity,
+  StatusBadge,
+  UnsavedChangesBanner,
+} from './CameraFaultBanners';
+import {
+  IconAlertTriangle,
+  IconDownload,
+  IconRefresh,
+  IconSave,
+  IconUpload,
+  IconWifi,
+  IconWifiOff,
+} from './Icons';
+
+interface SetupTestingViewProps {
+  snapshot: AppSnapshot;
+  transportMode: TransportMode;
+  disabled: boolean;
+  saving: boolean;
+  onSaveConfig: () => Promise<void>;
+  onExportConfig: () => Promise<void>;
+  onOpenImport: () => void;
+  onRescanCameras: () => Promise<void>;
+  onUpdateNt4: (patch: Nt4ConfigPatch) => Promise<boolean | void>;
+  onUpdateFusion: (patch: FusionConfigPatch) => Promise<void>;
+  onSetFieldLayout: (req: FieldLayoutRequest) => Promise<void>;
+  onSwitchTransport: (mode: TransportMode) => void;
+  onTriggerFault: (scenario: FaultScenarioId) => Promise<void>;
+}
+
+// FRC team IPv4 octet split (10.TE.AM.2) and persisted config team number upper bound (core/persistence.cc).
+const FRC_TEAM_IP_OCTET_DIVISOR = 100;
+const MAX_CONFIG_FRC_TEAM_NUMBER = 99999;
+
+// Multi-camera pose disagreement input limits (matches server/vision_server.cc bounds).
+const MIN_DISAGREEMENT_M = 0.02;
+const MAX_DISAGREEMENT_M = 5.0;
+const DISAGREEMENT_STEP_M = 0.02;
+const MIN_DISAGREEMENT_DEG = 0.5;
+const MAX_DISAGREEMENT_DEG = 90;
+const DISAGREEMENT_STEP_DEG = 0.5;
+
+function previewTeamIp(teamStr: string, hostStr: string, portStr: string): string {
+  const port = Number(portStr) || DEFAULT_NT4_PORT;
+  if (hostStr.trim()) return `${hostStr.trim()}:${port}`;
+  const team = Number(teamStr);
+  if (Number.isFinite(team) && team > 0) {
+    const hi = Math.floor(team / FRC_TEAM_IP_OCTET_DIVISOR);
+    const lo = team % FRC_TEAM_IP_OCTET_DIVISOR;
+    return `10.${hi}.${lo}.2:${port}`;
+  }
+  return `127.0.0.1:${port}`;
+}
+
+export function SetupTestingView({
+  snapshot,
+  transportMode,
+  disabled,
+  saving,
+  onSaveConfig,
+  onExportConfig,
+  onOpenImport,
+  onRescanCameras,
+  onUpdateNt4,
+  onUpdateFusion,
+  onSetFieldLayout,
+  onSwitchTransport,
+  onTriggerFault,
+}: SetupTestingViewProps) {
+  const headingId = useId();
+  const robotFieldHeadingId = useId();
+  const fusionBackupHeadingId = useId();
+  const diagnosticsHeadingId = useId();
+  const testingHeadingId = useId();
+  const layoutSelectId = useId();
+  const layoutUploadId = useId();
+  const ntEnabledId = useId();
+  const ntDetJsonId = useId();
+  const ntTeamId = useId();
+  const ntHostId = useId();
+  const ntPortId = useId();
+  const ntPrefixId = useId();
+  const ntGyroTopicId = useId();
+  const ntGyroHintId = useId();
+  const threshMId = useId();
+  const threshDegId = useId();
+  const faultSelectId = useId();
+
+  const [ntEnabled, setNtEnabled] = useState(snapshot.nt4.enabled);
+  const [ntPublishDetJson, setNtPublishDetJson] = useState(
+    Boolean(snapshot.nt4.publish_detections_json),
+  );
+  const [ntTeam, setNtTeam] = useState(String(snapshot.nt4.team_number));
+  const [ntHost, setNtHost] = useState(snapshot.nt4.server_host);
+  const [ntPort, setNtPort] = useState(String(snapshot.nt4.server_port));
+  const [ntPrefix, setNtPrefix] = useState(snapshot.nt4.table_prefix);
+  const [ntGyroTopic, setNtGyroTopic] = useState(
+    snapshot.nt4.gyro_rotation2d_topic ?? '',
+  );
+  const [ntGyroDirty, setNtGyroDirty] = useState(false);
+  const [ntBusy, setNtBusy] = useState(false);
+
+  const [threshM, setThreshM] = useState(
+    snapshot.fusion.disagreement_threshold_m.toFixed(2),
+  );
+  const [threshDeg, setThreshDeg] = useState(
+    snapshot.fusion.disagreement_threshold_deg.toFixed(1),
+  );
+  const [fusionBusy, setFusionBusy] = useState(false);
+  const [rescanBusy, setRescanBusy] = useState(false);
+  const [layoutError, setLayoutError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setNtEnabled(snapshot.nt4.enabled);
+    setNtPublishDetJson(Boolean(snapshot.nt4.publish_detections_json));
+    setNtTeam(String(snapshot.nt4.team_number));
+    setNtHost(snapshot.nt4.server_host);
+    setNtPort(String(snapshot.nt4.server_port));
+    setNtPrefix(snapshot.nt4.table_prefix);
+    if (snapshot.nt4.gyro_rotation2d_topic !== undefined) {
+      setNtGyroTopic(snapshot.nt4.gyro_rotation2d_topic);
+      setNtGyroDirty(false);
+    }
+  }, [
+    snapshot.nt4.enabled,
+    snapshot.nt4.publish_detections_json,
+    snapshot.nt4.team_number,
+    snapshot.nt4.server_host,
+    snapshot.nt4.server_port,
+    snapshot.nt4.table_prefix,
+    snapshot.nt4.gyro_rotation2d_topic,
+  ]);
+
+  useEffect(() => {
+    setThreshM(snapshot.fusion.disagreement_threshold_m.toFixed(2));
+    setThreshDeg(snapshot.fusion.disagreement_threshold_deg.toFixed(1));
+  }, [
+    snapshot.fusion.disagreement_threshold_m,
+    snapshot.fusion.disagreement_threshold_deg,
+  ]);
+
+  async function handleNt4Submit(e: FormEvent) {
+    e.preventDefault();
+    if (disabled || ntBusy) return;
+    setNtBusy(true);
+    try {
+      const patch: Nt4ConfigPatch = {
+        enabled: ntEnabled,
+        publish_detections_json: ntPublishDetJson,
+        team_number: Number(ntTeam) || 0,
+        server_host: ntHost.trim(),
+        server_port: Number(ntPort) || DEFAULT_NT4_PORT,
+        table_prefix: ntPrefix.trim() || '/vision',
+      };
+      if (ntGyroDirty || snapshot.nt4.gyro_rotation2d_topic !== undefined) {
+        patch.gyro_rotation2d_topic = ntGyroTopic.trim();
+      }
+      const ok = await onUpdateNt4(patch);
+      if (ok !== false) {
+        setNtGyroDirty(false);
+      }
+    } finally {
+      setNtBusy(false);
+    }
+  }
+
+  async function handleFusionThresholdSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (disabled || fusionBusy) return;
+    const m = Number(threshM);
+    const deg = Number(threshDeg);
+    if (!Number.isFinite(m) || !Number.isFinite(deg)) return;
+    setFusionBusy(true);
+    try {
+      await onUpdateFusion({
+        disagreement_threshold_m: m,
+        disagreement_threshold_deg: deg,
+      });
+    } finally {
+      setFusionBusy(false);
+    }
+  }
+
+  async function handleUploadLayout(file: File | null) {
+    if (!file) return;
+    setLayoutError(null);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as unknown;
+      await onSetFieldLayout({json: parsed, name: file.name});
+    } catch (err) {
+      setLayoutError(
+        `Could not load field JSON: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  const nt4 = snapshot.nt4;
+  const health = snapshot.system_health;
+  const clock = snapshot.clock_sync;
+  const fieldVersion = snapshot.field.layout_version;
+  const fieldShortHash =
+    snapshot.field.layout_hash ||
+    (snapshot.field.layout_sha256
+      ? snapshot.field.layout_sha256.slice(0, LAYOUT_SHORT_HASH_CHARS)
+      : '');
+  const fieldFullSha =
+    snapshot.field.layout_sha256 || snapshot.field.layout_hash || '';
+
+  const binaryFullSha = snapshot.binary_sha256 || '';
+  const binaryShortSha =
+    binaryFullSha.length > LAYOUT_SHORT_HASH_CHARS
+      ? `${binaryFullSha.slice(0, LAYOUT_SHORT_HASH_CHARS)}…`
+      : binaryFullSha;
+
+  const normFieldName = snapshot.field.name.trim().toLowerCase();
+  const currentLayoutPreset =
+    normFieldName === 'demo arena (4-tag practice wall)'
+      ? 'demo-arena'
+      : normFieldName === '2026 frc rebuilt welded'
+        ? '2026-rebuilt-welded'
+        : 'custom';
+
+  const allUnknownTags = Array.from(
+    new Set(
+      snapshot.cameras.flatMap((c) => c.latest_result?.unknown_tag_ids ?? []),
+    ),
+  );
+
+  const showFaultTester =
+    Boolean(snapshot.demo_mode) || transportMode === 'replay';
+  const activeFault = snapshot.active_fault_scenario ?? 'none';
+  const activeFaultDescriptor =
+    FAULT_SCENARIOS.find((sc) => sc.id === activeFault) ?? null;
+
+  const thermalSev = formatThermalSeverity(health.thermal_state);
+  const nt4ClockSyncLabel = !nt4.enabled
+    ? 'Disabled'
+    : !nt4.connected
+      ? 'Disconnected'
+      : nt4.clock_synced === false
+        ? 'Waiting RTT Sync'
+        : `Synced (offset ${nt4.server_offset_us} us)`;
+
+  return (
+    <section className="stack-lg" aria-labelledby={headingId}>
+      <div className="panel panel-tight">
+        <div className="row-between">
+          <div>
+            <h2 id={headingId} className="panel-heading">
+              Setup &amp; Testing
+            </h2>
+            <p className="field-hint">
+              One-time robot configuration, field layout, NetworkTables 4.1 parameters, read-only system diagnostics, and quarantined simulation tools.
+            </p>
+          </div>
+          <StatusBadge
+            severity={snapshot.unsaved_changes ? 'warn' : 'ok'}
+            label={snapshot.unsaved_changes ? 'Unsaved changes' : 'Config saved'}
+          />
+        </div>
+      </div>
+
+      <UnsavedChangesBanner
+        unsaved={snapshot.unsaved_changes}
+        disabled={disabled}
+        saving={saving}
+        onSave={onSaveConfig}
+        context="Save Field Layout, Disagreement Limits, and NT4 team settings to Mac mini disk."
+      />
+
+      {/* Section 1: Robot & Field Setup */}
+      <section className="stack-sm" aria-labelledby={robotFieldHeadingId}>
+        <h2 id={robotFieldHeadingId} className="section-subheading">
+          1. Robot &amp; Field Setup
+        </h2>
+
+        {allUnknownTags.length > 0 && (
+          <div className="alert-banner alert-banner-fault" role="alert">
+            <span className="alert-icon">
+              <IconAlertTriangle size={18} />
+            </span>
+            <div className="alert-body">
+              <span className="alert-title">
+                Unknown AprilTag IDs Seen: {allUnknownTags.map((id) => `#${id}`).join(', ')}
+              </span>
+              <p className="alert-detail">
+                These tags are missing from &ldquo;{snapshot.field.name}&rdquo;. Select the matching official FRC field layout below or upload your custom WPILib JSON.
+              </p>
+            </div>
+          </div>
+        )}
+
+        <div className="setup-grid-2">
+          {/* Field Layout Card */}
+          <div className="panel panel-tight">
+            <div className="panel-header">
+              <h3 className="panel-heading">Field Layout</h3>
+              {(fieldVersion || fieldShortHash) && (
+                <span
+                  className="badge badge-neutral mono"
+                  title={
+                    fieldFullSha
+                      ? `Full SHA-256: ${fieldFullSha}`
+                      : undefined
+                  }
+                >
+                  {fieldVersion ? `v${fieldVersion}` : 'layout'}
+                  {fieldShortHash ? ` · ${fieldShortHash}` : ''}
+                </span>
+              )}
+            </div>
+
+            <dl className="diag-compact-list">
+              <div className="diag-compact-row">
+                <dt>Active Map</dt>
+                <dd>
+                  {snapshot.field.name} ({snapshot.field.length_m.toFixed(2)} m &times;{' '}
+                  {snapshot.field.width_m.toFixed(2)} m, {snapshot.field.tags.length} tags)
+                </dd>
+              </div>
+              <div className="diag-compact-row">
+                <dt>Version</dt>
+                <dd className="mono">{fieldVersion ? `v${fieldVersion}` : '—'}</dd>
+              </div>
+              <div className="diag-compact-row">
+                <dt>SHA-256</dt>
+                <dd
+                  className="mono diag-wrap-value"
+                  title={fieldFullSha || undefined}
+                >
+                  {fieldFullSha || '—'}
+                </dd>
+              </div>
+            </dl>
+
+            <div className="field-group">
+              <label htmlFor={layoutSelectId} className="field-label">
+                Active AprilTag Field Map
+              </label>
+              <span className="field-hint">
+                Must match the official game year layout or practice arena so tag IDs resolve to true field coordinates.
+              </span>
+              <select
+                id={layoutSelectId}
+                className="field-select"
+                disabled={disabled}
+                value={currentLayoutPreset}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (val === '2026-rebuilt-welded' || val === 'demo-arena') {
+                    setLayoutError(null);
+                    void onSetFieldLayout({preset: val});
+                  }
+                }}
+              >
+                <option value="2026-rebuilt-welded">
+                  2026 Rebuilt Welded (Official 32 tags)
+                </option>
+                <option value="demo-arena">
+                  Demo Arena (4-Tag Practice Wall)
+                </option>
+                {currentLayoutPreset === 'custom' && (
+                  <option value="custom">Custom: {snapshot.field.name}</option>
+                )}
+              </select>
+            </div>
+
+            <div className="field-group">
+              <label htmlFor={layoutUploadId} className="field-label">
+                <span className="row-wrap" style={{gap: '6px'}}>
+                  <IconUpload size={14} />
+                  <span>Upload Custom WPILib Field JSON</span>
+                </span>
+              </label>
+              <input
+                id={layoutUploadId}
+                type="file"
+                accept=".json,application/json"
+                className="field-input"
+                disabled={disabled}
+                onChange={(e) =>
+                  void handleUploadLayout(e.target.files?.[0] ?? null)
+                }
+              />
+            </div>
+
+            {layoutError && (
+              <div className="alert-banner alert-banner-fault" role="alert">
+                <p className="alert-detail">{layoutError}</p>
+              </div>
+            )}
+          </div>
+
+          {/* NetworkTables 4.1 Card */}
+          <div className="panel panel-tight">
+            <div className="panel-header">
+              <h3 className="panel-heading row-wrap">
+                {nt4.connected ? <IconWifi size={16} /> : <IconWifiOff size={16} />}
+                <span>NetworkTables 4.1</span>
+              </h3>
+              <StatusBadge
+                severity={
+                  !nt4.enabled
+                    ? 'neutral'
+                    : nt4.connected && nt4.clock_synced === false
+                      ? 'warn'
+                      : nt4.connected && nt4.publishing_active
+                        ? 'ok'
+                        : nt4.connected
+                          ? 'warn'
+                          : 'fault'
+                }
+                label={
+                  !nt4.enabled
+                    ? 'Disabled'
+                    : nt4.connected && nt4.clock_synced === false
+                      ? 'Wait RTT Sync'
+                      : nt4.connected && nt4.publishing_active
+                        ? 'Publishing'
+                        : nt4.connected
+                          ? 'Not Publishing'
+                          : 'Disconnected'
+                }
+              />
+            </div>
+
+            {snapshot.replay_mode === true && (
+              <div className="alert-banner alert-banner-warn" role="alert">
+                <span className="alert-icon">
+                  <IconAlertTriangle size={16} />
+                </span>
+                <p className="alert-detail">
+                  Server is running in <code>--replay</code> mode; NT4 publishing is locked out unless started with <code>--replay-publish-nt</code>.
+                </p>
+              </div>
+            )}
+
+            {nt4.enabled && nt4.connected && nt4.clock_synced === false && (
+              <div className="alert-banner alert-banner-warn" role="alert">
+                <span className="alert-icon">
+                  <IconAlertTriangle size={16} />
+                </span>
+                <div className="alert-body">
+                  <span className="alert-title">Waiting for NT4 RTT clock sync</span>
+                  <p className="alert-detail">
+                    Pose publishing is gated until Mac mini &lt;-&gt; roboRIO RTT clock sync stabilizes so unsynced timestamps cannot corrupt SwerveDrivePoseEstimator.
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {nt4.warning && (
+              <div className="alert-banner alert-banner-warn" role="alert">
+                <span className="alert-icon">
+                  <IconAlertTriangle size={16} />
+                </span>
+                <p className="alert-detail">{nt4.warning}</p>
+              </div>
+            )}
+
+            <form
+              onSubmit={(e) => void handleNt4Submit(e)}
+              aria-label="NetworkTables 4.1 configuration"
+              className="stack-sm"
+            >
+              <label className="check-label" htmlFor={ntEnabledId}>
+                <input
+                  id={ntEnabledId}
+                  name="nt4_enabled"
+                  type="checkbox"
+                  checked={ntEnabled}
+                  disabled={disabled || ntBusy}
+                  onChange={(e) => setNtEnabled(e.target.checked)}
+                />
+                <span>Publish poses to roboRIO via NT4</span>
+              </label>
+
+              <div className="field-group">
+                <label className="check-label" htmlFor={ntDetJsonId}>
+                  <input
+                    id={ntDetJsonId}
+                    name="nt4_publish_detections_json"
+                    type="checkbox"
+                    checked={ntPublishDetJson}
+                    disabled={disabled || ntBusy}
+                    onChange={(e) => setNtPublishDetJson(e.target.checked)}
+                  />
+                  <span>Publish raw detections JSON (debug, &le; 1 Hz)</span>
+                </label>
+                <span className="field-hint">
+                  Keep OFF during matches to save FMS radio bandwidth; Pose3d/Pose2d structs always publish at full rate.
+                </span>
+              </div>
+
+              <div className="grid-2">
+                <div className="field-group">
+                  <label htmlFor={ntTeamId} className="field-label">
+                    FRC Team #
+                  </label>
+                  <input
+                    id={ntTeamId}
+                    name="team_number"
+                    type="number"
+                    min={0}
+                    max={MAX_CONFIG_FRC_TEAM_NUMBER}
+                    className="field-input field-input-mono"
+                    value={ntTeam}
+                    disabled={disabled || ntBusy}
+                    onChange={(e) => setNtTeam(e.target.value)}
+                  />
+                </div>
+
+                <div className="field-group">
+                  <label htmlFor={ntPortId} className="field-label">
+                    NT4 Port
+                  </label>
+                  <input
+                    id={ntPortId}
+                    name="server_port"
+                    type="number"
+                    className="field-input field-input-mono"
+                    value={ntPort}
+                    disabled={disabled || ntBusy}
+                    onChange={(e) => setNtPort(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div className="field-group">
+                <label htmlFor={ntHostId} className="field-label">
+                  Server Host Override (optional)
+                </label>
+                <span className="field-hint">
+                  Leave blank to auto-resolve team IP (<code>10.TE.AM.2</code>). Preview:{' '}
+                  <strong>{previewTeamIp(ntTeam, ntHost, ntPort)}</strong>
+                </span>
+                <input
+                  id={ntHostId}
+                  name="server_host"
+                  type="text"
+                  className="field-input field-input-mono"
+                  value={ntHost}
+                  disabled={disabled || ntBusy}
+                  spellCheck={false}
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  onChange={(e) => setNtHost(e.target.value)}
+                />
+              </div>
+
+              <div className="field-group">
+                <label htmlFor={ntPrefixId} className="field-label">
+                  Table Prefix
+                </label>
+                <input
+                  id={ntPrefixId}
+                  name="table_prefix"
+                  type="text"
+                  className="field-input field-input-mono"
+                  value={ntPrefix}
+                  disabled={disabled || ntBusy}
+                  spellCheck={false}
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  onChange={(e) => setNtPrefix(e.target.value)}
+                />
+              </div>
+
+              <div className="field-group">
+                <label htmlFor={ntGyroTopicId} className="field-label">
+                  Gyro Rotation2d Topic (optional)
+                </label>
+                <span id={ntGyroHintId} className="field-hint">
+                  NT4 <code>struct:Rotation2d</code> topic subscribed for IMU heading prior on single-tag disambiguation (leave blank to disable).
+                </span>
+                <input
+                  id={ntGyroTopicId}
+                  name="gyro_rotation2d_topic"
+                  type="text"
+                  className="field-input field-input-mono"
+                  value={ntGyroTopic}
+                  placeholder="/Drive/GyroRotation"
+                  aria-describedby={ntGyroHintId}
+                  disabled={disabled || ntBusy}
+                  spellCheck={false}
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  onChange={(e) => {
+                    setNtGyroTopic(e.target.value);
+                    setNtGyroDirty(true);
+                  }}
+                />
+              </div>
+
+              <div className="row-between field-hint mono">
+                <span>Target: {nt4.resolved_address || '—'}</span>
+                <span>Frames: {nt4.frames_published}</span>
+                <span>Offset: {nt4.server_offset_us} us</span>
+              </div>
+
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={disabled || ntBusy}
+              >
+                {ntBusy ? 'Applying NT4…' : 'Apply NT4 Settings'}
+              </button>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      {/* Section 2: Fusion Thresholds & Configuration Backup */}
+      <section className="stack-sm" aria-labelledby={fusionBackupHeadingId}>
+        <h2 id={fusionBackupHeadingId} className="section-subheading">
+          2. Fusion Thresholds &amp; Configuration Backup
+        </h2>
+
+        <div className="setup-grid-2">
+          {/* Multi-Camera Fusion Disagreement Limits */}
+          <div className="panel panel-tight">
+            <h3 className="panel-heading">Multi-Camera Fusion Disagreement Limits</h3>
+            <form
+              onSubmit={(e) => void handleFusionThresholdSubmit(e)}
+              aria-label="Fusion disagreement limits"
+              className="stack-sm"
+            >
+              <p className="field-hint">
+                Alerts pit crew when two active cameras report robot poses farther apart than these position or heading limits.
+              </p>
+              <div className="grid-2">
+                <div className="field-group">
+                  <label htmlFor={threshMId} className="field-label">
+                    Max Position (m)
+                  </label>
+                  <input
+                    id={threshMId}
+                    name="disagreement_threshold_m"
+                    type="number"
+                    step={DISAGREEMENT_STEP_M}
+                    min={MIN_DISAGREEMENT_M}
+                    max={MAX_DISAGREEMENT_M}
+                    className="field-input field-input-mono"
+                    value={threshM}
+                    disabled={disabled || fusionBusy}
+                    onChange={(e) => setThreshM(e.target.value)}
+                  />
+                </div>
+                <div className="field-group">
+                  <label htmlFor={threshDegId} className="field-label">
+                    Max Heading (deg)
+                  </label>
+                  <input
+                    id={threshDegId}
+                    name="disagreement_threshold_deg"
+                    type="number"
+                    step={DISAGREEMENT_STEP_DEG}
+                    min={MIN_DISAGREEMENT_DEG}
+                    max={MAX_DISAGREEMENT_DEG}
+                    className="field-input field-input-mono"
+                    value={threshDeg}
+                    disabled={disabled || fusionBusy}
+                    onChange={(e) => setThreshDeg(e.target.value)}
+                  />
+                </div>
+              </div>
+              <button
+                type="submit"
+                className="btn"
+                disabled={disabled || fusionBusy}
+              >
+                {fusionBusy ? 'Updating…' : 'Update Disagreement Thresholds'}
+              </button>
+            </form>
+          </div>
+
+          {/* Configuration Backup & Hardware Actions */}
+          <div className="panel panel-tight">
+            <div className="panel-header">
+              <h3 className="panel-heading">Configuration Backup &amp; Hardware</h3>
+              <StatusBadge
+                severity={snapshot.unsaved_changes ? 'warn' : 'ok'}
+                label={snapshot.unsaved_changes ? 'Unsaved changes' : 'Saved'}
+              />
+            </div>
+            <p className="field-hint">
+              Persist live settings to the Mac mini disk, archive or restore full JSON backups between events, or trigger an immediate USB camera bus rescan.
+            </p>
+            <div className="row-wrap">
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={disabled || saving || !snapshot.unsaved_changes}
+                onClick={() => void onSaveConfig()}
+              >
+                <IconSave size={15} />
+                <span>{saving ? 'Saving…' : 'Save to Mac mini'}</span>
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => void onExportConfig()}
+              >
+                <IconDownload size={15} />
+                <span>Export JSON</span>
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={disabled}
+                onClick={onOpenImport}
+              >
+                <IconUpload size={15} />
+                <span>Import JSON</span>
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={disabled || rescanBusy}
+                onClick={async () => {
+                  setRescanBusy(true);
+                  try {
+                    await onRescanCameras();
+                  } finally {
+                    setRescanBusy(false);
+                  }
+                }}
+              >
+                <IconRefresh size={15} />
+                <span>{rescanBusy ? 'Rescanning…' : 'Rescan USB Cameras'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Section 3: System Diagnostics (Read-Only) */}
+      <section className="stack-sm" aria-labelledby={diagnosticsHeadingId}>
+        <h2 id={diagnosticsHeadingId} className="section-subheading">
+          3. System Diagnostics (Read-Only)
+        </h2>
+
+        <div className="panel panel-tight">
+          <dl className="diagnostics-grid">
+            <div className="diag-item">
+              <dt>Server Version</dt>
+              <dd className="mono">{snapshot.version || '—'}</dd>
+            </div>
+            <div className="diag-item">
+              <dt>Bundle ID</dt>
+              <dd className="mono diag-wrap-value">
+                {snapshot.bundle_id || '—'}
+              </dd>
+            </div>
+            <div className="diag-item">
+              <dt>Binary SHA-256</dt>
+              <dd
+                className="mono diag-wrap-value"
+                title={binaryFullSha || undefined}
+              >
+                {binaryShortSha || '—'}
+              </dd>
+            </div>
+            <div className="diag-item">
+              <dt>Config Path</dt>
+              <dd className="mono diag-wrap-value">
+                {snapshot.config_path || '—'}
+              </dd>
+            </div>
+            <div className="diag-item">
+              <dt>GPU Acceleration</dt>
+              <dd>
+                <StatusBadge
+                  severity={snapshot.gpu_available ? 'ok' : 'warn'}
+                  label={
+                    snapshot.gpu_available
+                      ? 'Apple Metal GPU Available'
+                      : 'CPU Fallback Only'
+                  }
+                />
+              </dd>
+            </div>
+            <div className="diag-item">
+              <dt>CPU / Memory</dt>
+              <dd className="mono">
+                {health.cpu_pct.toFixed(1)}% &middot; {health.memory_mb.toFixed(0)} MB
+              </dd>
+            </div>
+            <div className="diag-item">
+              <dt>OS / Process Uptime</dt>
+              <dd className="mono row-wrap">
+                <span>
+                  {formatDuration(health.os_uptime_s)} /{' '}
+                  {formatDuration(health.process_uptime_s)}
+                </span>
+                {health.rebooted_recently && (
+                  <StatusBadge severity="fault" label="RECENT REBOOT" />
+                )}
+              </dd>
+            </div>
+            <div className="diag-item">
+              <dt>Thermal State</dt>
+              <dd>
+                <StatusBadge
+                  severity={thermalSev}
+                  label={health.thermal_state}
+                />
+              </dd>
+            </div>
+            <div className="diag-item">
+              <dt>NT4 Resolved Address</dt>
+              <dd className="mono diag-wrap-value">
+                {nt4.resolved_address || '—'}
+              </dd>
+            </div>
+            <div className="diag-item">
+              <dt>NT4 Clock Sync</dt>
+              <dd className="mono">{nt4ClockSyncLabel}</dd>
+            </div>
+            <div className="diag-item">
+              <dt>Camera Clock Domain</dt>
+              <dd className="mono">
+                {clock.clock_domain} &middot; spread {clock.spread_ms.toFixed(1)} ms
+              </dd>
+            </div>
+            <div className="diag-item diag-item-wide">
+              <dt>Field Layout SHA-256</dt>
+              <dd
+                className="mono diag-wrap-value"
+                title={fieldFullSha || undefined}
+              >
+                {fieldFullSha || '—'}
+              </dd>
+            </div>
+          </dl>
+        </div>
+      </section>
+
+      {/* Section 4: Testing & Simulation (Quarantined at bottom) */}
+      <section className="stack-sm" aria-labelledby={testingHeadingId}>
+        <h2 id={testingHeadingId} className="section-subheading">
+          4. Testing &amp; Simulation
+        </h2>
+
+        <div className="panel panel-tight panel-testing-quarantine">
+          <div className="panel-header">
+            <h3 className="panel-heading row-wrap">
+              <IconAlertTriangle size={17} />
+              <span>Testing &amp; Simulation (Non-Competition Tools)</span>
+            </h3>
+            <StatusBadge
+              severity={
+                transportMode === 'replay' || activeFault !== 'none'
+                  ? 'warn'
+                  : 'neutral'
+              }
+              label={
+                transportMode === 'replay'
+                  ? 'REPLAY ACTIVE'
+                  : activeFault !== 'none'
+                    ? 'FAULT ACTIVE'
+                    : 'Standby'
+              }
+            />
+          </div>
+
+          <p className="field-hint">
+            Isolated pit-testing and offline browser simulation controls. Never enable Recorded Replay or fault injection during competition matches.
+          </p>
+
+          {/* Data Source Mode (moved out of global header) */}
+          <div className="field-group">
+            <span className="field-label">Data Source Mode</span>
+            <span className="field-hint">
+              Switch between the live Mac mini vision server and the built-in offline Recorded Replay browser simulator.
+            </span>
+            <div className="row-wrap">
+              <div
+                className="segmented-toggle"
+                role="group"
+                aria-label="Data source mode"
+              >
+                <button
+                  type="button"
+                  className="seg-btn"
+                  aria-pressed={transportMode === 'live'}
+                  onClick={() => onSwitchTransport('live')}
+                >
+                  Live Server
+                </button>
+                <button
+                  type="button"
+                  className="seg-btn"
+                  aria-pressed={transportMode === 'replay'}
+                  onClick={() => onSwitchTransport('replay')}
+                >
+                  Recorded Replay
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Fault Scenario Injector inside collapsed-by-default native <details> */}
+          <details className="testing-disclosure">
+            <summary className="testing-disclosure-summary">
+              Fault Scenario Injector (Demo / Replay Only)
+            </summary>
+
+            <div className="testing-disclosure-body stack-sm">
+              {!showFaultTester ? (
+                <p className="field-hint">
+                  Fault injection is unavailable on live non-demo servers. Start the Mac mini server with{' '}
+                  <code>--demo</code> or switch Data Source Mode above to{' '}
+                  <strong>Recorded Replay</strong> to test fault handling.
+                </p>
+              ) : (
+                <>
+                  <div className="field-group">
+                    <label htmlFor={faultSelectId} className="field-label">
+                      Injected Fault Scenario
+                    </label>
+                    <select
+                      id={faultSelectId}
+                      className={`field-select ${
+                        activeFault !== 'none' ? 'fault-active-select' : ''
+                      }`}
+                      value={activeFault}
+                      disabled={disabled}
+                      onChange={(e) =>
+                        void onTriggerFault(e.target.value as FaultScenarioId)
+                      }
+                    >
+                      {FAULT_SCENARIOS.map((sc) => (
+                        <option key={sc.id} value={sc.id}>
+                          {sc.label}
+                        </option>
+                      ))}
+                    </select>
+                    {activeFaultDescriptor && (
+                      <span className="field-hint">
+                        {activeFaultDescriptor.description}
+                      </span>
+                    )}
+                  </div>
+
+                  {disabled && (
+                    <span className="field-hint">
+                      Match Lock is active — unlock Match Lock before triggering or clearing simulated faults.
+                    </span>
+                  )}
+
+                  {activeFault !== 'none' && (
+                    <div className="row-wrap">
+                      <button
+                        type="button"
+                        className="btn btn-danger"
+                        disabled={disabled}
+                        onClick={() => void onTriggerFault('none')}
+                      >
+                        Clear Active Fault
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          </details>
+        </div>
+      </section>
+    </section>
+  );
+}

@@ -8,9 +8,11 @@ import {
 } from './components/Modals';
 import {OverviewGrid} from './components/OverviewGrid';
 import {RecordingsView} from './components/RecordingsView';
+import {SetupTestingView} from './components/SetupTestingView';
 import {
   TrustSafetyHeader,
   type ActivePage,
+  type MatchLockAttemptResult,
 } from './components/TrustSafetyHeader';
 import {useVisionSnapshot, useVisionStore} from './store/visionStore';
 import type {
@@ -28,17 +30,47 @@ import type {
   TransportMode,
 } from './types';
 
-function initialPageFromUrl(): ActivePage {
-  if (typeof window === 'undefined') return 'overview';
+const HTTP_STATUS_FORBIDDEN = 403;
+
+export function parsePageFromSearch(search: string): ActivePage {
   try {
-    const v = new URLSearchParams(window.location.search).get('view');
-    if (v === 'overview' || v === 'camera' || v === 'field' || v === 'recordings') {
+    const v = new URLSearchParams(search).get('view');
+    if (
+      v === 'overview' ||
+      v === 'camera' ||
+      v === 'field' ||
+      v === 'recordings' ||
+      v === 'setup'
+    ) {
       return v;
     }
   } catch {
     // ignore
   }
   return 'overview';
+}
+
+export function initialPageFromUrl(): ActivePage {
+  if (typeof window === 'undefined') return 'overview';
+  return parsePageFromSearch(window.location.search);
+}
+
+export function formatDocumentTitle(
+  activePage: ActivePage,
+  selectedCameraName: string | null,
+): string {
+  const labels: Record<ActivePage, string> = {
+    overview: 'Overview',
+    camera: selectedCameraName ? `Camera ${selectedCameraName}` : 'Camera Tuning',
+    field: 'Field & Fusion',
+    recordings: 'Recordings',
+    setup: 'Setup & Testing',
+  };
+  return `${labels[activePage]} | Theia`;
+}
+
+export function buildConfigExportFilename(date = new Date()): string {
+  return `theia-vision-config-${date.toISOString().slice(0, 10)}.json`;
 }
 
 export function App() {
@@ -82,13 +114,7 @@ export function App() {
 
   // Update SPA document title on view switch (WCAG 2.4.2)
   useEffect(() => {
-    const labels: Record<ActivePage, string> = {
-      overview: 'Overview',
-      camera: selectedCamera ? `Camera ${selectedCamera.name}` : 'Camera Tuning',
-      field: 'Field & Fusion',
-      recordings: 'Recordings',
-    };
-    document.title = `${labels[activePage]} | FRC Vision Console`;
+    document.title = formatDocumentTitle(activePage, selectedCamera?.name ?? null);
   }, [activePage, selectedCamera?.name]);
 
   const handleSelectPage = useCallback((page: ActivePage) => {
@@ -138,7 +164,7 @@ export function App() {
     async (
       locked: boolean,
       opts?: {unlockToken?: string; confirm?: boolean},
-    ) => {
+    ): Promise<MatchLockAttemptResult> => {
       const next = await store.setMatchLock(locked, opts);
       if (next) {
         setAnnouncement(
@@ -146,9 +172,15 @@ export function App() {
             ? 'Match Lock enabled. All configuration edits are locked.'
             : 'Match Lock unlocked. Editing is enabled.',
         );
-        return true;
+        return {ok: true};
       }
-      return false;
+      const errState = store.getUiState();
+      const tokenRequired =
+        errState.lastErrorStatus === HTTP_STATUS_FORBIDDEN &&
+        (errState.lastErrorCode === 'unlock_token_required' ||
+          errState.lastErrorCode === 'invalid_unlock_token' ||
+          Boolean(errState.lastError?.toLowerCase().includes('unlock token')));
+      return {ok: false, tokenRequired};
     },
     [store],
   );
@@ -174,7 +206,7 @@ export function App() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `frc-vision-config-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = buildConfigExportFilename();
     a.click();
     URL.revokeObjectURL(url);
     setAnnouncement('Exported configuration JSON file.');
@@ -278,11 +310,13 @@ export function App() {
   );
 
   const handleUpdateNt4 = useCallback(
-    async (patch: Nt4ConfigPatch) => {
+    async (patch: Nt4ConfigPatch): Promise<boolean> => {
       const res = await store.updateNt4(patch);
       if (res) {
         setAnnouncement('Updated NetworkTables 4.1 settings.');
+        return true;
       }
+      return false;
     },
     [store],
   );
@@ -374,8 +408,6 @@ export function App() {
         onSwitchTransport={handleSwitchTransport}
         onToggleMatchLock={handleToggleMatchLock}
         onSaveConfig={handleSaveConfig}
-        onExportConfig={handleExportConfig}
-        onOpenImport={() => setImportDialogOpen(true)}
         onTriggerFault={handleTriggerFault}
         onDismissError={() => store.clearError()}
       />
@@ -383,7 +415,7 @@ export function App() {
       <main id="main-content" tabIndex={-1} className="app-main">
         {!snapshot ? (
           <section className="empty-state" aria-live="polite">
-            <h2 className="panel-heading">Connecting to Vision Engine…</h2>
+            <h2 className="panel-heading">Connecting to Theia Vision Engine…</h2>
             <p>
               Waiting for telemetry from the Mac mini vision server. You can also test the full multi-camera dashboard standalone without a robot.
             </p>
@@ -452,15 +484,26 @@ export function App() {
           <FieldFusionView
             snapshot={snapshot}
             store={store}
-            disabled={isLocked}
-            saving={saving}
             selectedCameraKey={selectedCamera?.stable_key ?? null}
             selectedTagId={selectedTagId}
             onSelectCamera={handleOpenCamera}
+            onOpenSetup={() => handleSelectPage('setup')}
+          />
+        ) : activePage === 'setup' ? (
+          <SetupTestingView
+            snapshot={snapshot}
+            transportMode={ui.transportMode}
+            disabled={isLocked}
+            saving={saving}
             onSaveConfig={handleSaveConfig}
+            onExportConfig={handleExportConfig}
+            onOpenImport={() => setImportDialogOpen(true)}
+            onRescanCameras={handleRescanCameras}
             onUpdateNt4={handleUpdateNt4}
             onUpdateFusion={handleUpdateFusion}
             onSetFieldLayout={handleSetFieldLayout}
+            onSwitchTransport={handleSwitchTransport}
+            onTriggerFault={handleTriggerFault}
           />
         ) : (
           <RecordingsView

@@ -1,0 +1,763 @@
+import {createElement} from 'react';
+import {renderToStaticMarkup} from 'react-dom/server';
+import {afterEach, describe, expect, it, vi} from 'vitest';
+import {
+  buildConfigExportFilename,
+  formatDocumentTitle,
+  parsePageFromSearch,
+} from './App';
+import {CameraTuningView} from './components/CameraTuningView';
+import {CaptureStreamTab} from './components/CaptureStreamTab';
+import {FieldFusionView} from './components/FieldFusionView';
+import {OverviewGrid} from './components/OverviewGrid';
+import {SetupTestingView} from './components/SetupTestingView';
+import {
+  isLoopbackHostname,
+  shouldOpenTokenDialogAfterAttempt,
+  shouldPromptForMatchLockTokenBeforeRequest,
+  TrustSafetyHeader,
+} from './components/TrustSafetyHeader';
+import {ReplayVisionTransport} from './mock/replayTransport';
+import {LiveVisionTransport} from './protocol/visionClient';
+import {createVisionStore} from './store/visionStore';
+import {
+  MAX_LATENCY_OFFSET_MS,
+  MIN_LATENCY_OFFSET_MS,
+  type AppSnapshot,
+  type CameraState,
+  type OverlayOptions,
+} from './types';
+
+function findButtonOpeningTag(html: string, buttonText: string): string | null {
+  const buttonMatches = html.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/g);
+  for (const m of buttonMatches) {
+    if (m[2].includes(buttonText)) {
+      return m[1];
+    }
+  }
+  return null;
+}
+
+async function readLocalText(relativePath: string): Promise<string> {
+  const fsSpecifier = 'node:fs';
+  const fsMod = (await import(/* @vite-ignore */ fsSpecifier)) as {
+    readFileSync(path: URL, encoding: 'utf8'): string;
+  };
+  return fsMod.readFileSync(new URL(relativePath, import.meta.url), 'utf8');
+}
+
+function makeCamera(overrides: Partial<CameraState> = {}): CameraState {
+  return {
+    stable_key: 'cam-front',
+    camera_id: 0,
+    name: 'front-left',
+    usb_port: 'usb-1-1',
+    device_id: 'dev-1',
+    enabled: true,
+    status: 'ok',
+    os_fault: 'none',
+    fault_message: '',
+    port_swapped: false,
+    identify_active: false,
+    identify_remaining_ms: 0,
+    active_backend: 'gpu-metal-dense',
+    requested_mode: {width: 1280, height: 720, fps: 60, format: 'Gray8'},
+    negotiated_mode: {width: 1280, height: 720, fps: 60, format: 'Gray8'},
+    mode_mismatch: false,
+    fps_degraded: false,
+    actual_fps: 60,
+    latency_ms: 2.4,
+    frame_age_ms: 14,
+    estimated_bitrate_kbps: 420,
+    frames_captured: 100,
+    frames_processed: 100,
+    frames_dropped: 0,
+    visible_tag_count: 2,
+    requested_controls: {auto_exposure: false, exposure_ms: 4, auto_gain: false, gain: 10},
+    actual_controls: {auto_exposure: false, exposure_ms: 4, auto_gain: false, gain: 10},
+    capabilities: {
+      manual_exposure_supported: true,
+      manual_gain_supported: true,
+      notice: '',
+    },
+    exposure_ignored: false,
+    gain_ignored: false,
+    calibrated_for_resolution: true,
+    active_calibration_key: '1280x720',
+    calibrations: {},
+    calibration_session: {
+      active: false,
+      resolution_key: '1280x720',
+      samples_captured: 0,
+      min_samples: 10,
+      coverage_grid: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      scale_buckets: {near: 0, mid: 0, far: 0},
+      skew_diversity_ok: false,
+      ready_to_solve: false,
+      guidance: '',
+      last_reproj_error_px: null,
+      last_quality_label: null,
+      error: null,
+    },
+    extrinsics: {
+      x_m: 0.25,
+      y_m: 0.15,
+      z_m: 0.5,
+      roll_rad: 0,
+      pitch_rad: 0,
+      yaw_rad: 0,
+      roll_deg: 0,
+      pitch_deg: 0,
+      yaw_deg: 0,
+    },
+    latency_offset_ms: 12.5,
+    detector: {
+      backend: 'auto',
+      family: 'tag36h11',
+      quad_decimate: 1,
+      quad_sigma: 0,
+      cpu_threads: 2,
+      refine_edges: true,
+      refine_photometric_interior: false,
+      allow_contiguous_3bit: false,
+      max_hamming: 1,
+      min_decision_margin: 20,
+      min_tag_px: 10,
+      gpu_pipeline_mode: 'dense',
+      gpu_roi_mode: 'auto_tile',
+    },
+    stream: {enabled: true, max_fps: 15, scale: 0.5, quality: 72},
+    latest_result: null,
+    ...overrides,
+  };
+}
+
+function makeSnapshot(overrides: Partial<AppSnapshot> = {}): AppSnapshot {
+  const cam = makeCamera();
+  return {
+    version: '1.1.0',
+    bundle_id: 'com.frc.vision.server',
+    binary_sha256:
+      'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789',
+    gpu_available: true,
+    demo_mode: false,
+    replay_mode: false,
+    match_lock: false,
+    match_lock_unlock_requires_token: true,
+    unsaved_changes: false,
+    config_path: '/opt/frc-vision/config.json',
+    bandwidth_kbps: 420,
+    bandwidth_cap_kbps: 4000,
+    active_fault_scenario: 'none',
+    active_fault_camera: null,
+    system_health: {
+      os_uptime_s: 14820,
+      process_uptime_s: 3420,
+      rebooted_recently: false,
+      thermal_state: 'Nominal',
+      cpu_pct: 18.4,
+      memory_mb: 248,
+    },
+    field: {
+      name: '2026 FRC Rebuilt Welded',
+      length_m: 16.541,
+      width_m: 8.069,
+      layout_version: '2026',
+      layout_sha256:
+        '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+      layout_hash: '0123456789abcdef',
+      tags: [],
+    },
+    nt4: {
+      enabled: true,
+      connected: true,
+      clock_synced: true,
+      resolved_address: '10.56.87.2:5810',
+      server_host: '',
+      server_port: 5810,
+      team_number: 5687,
+      table_prefix: '/vision',
+      gyro_rotation2d_topic: '/Drive/GyroRotation',
+      publishing_active: true,
+      last_publish_age_ms: 15,
+      server_offset_us: 120,
+      frames_published: 120,
+      warning: null,
+    },
+    clock_sync: {
+      shared_clock: true,
+      clock_domain: 'Monotonic',
+      spread_ms: 1.4,
+      warning: null,
+    },
+    fusion: {
+      valid: true,
+      pose_2d: {x_m: 4.12, y_m: 2.34, yaw_rad: 0.5},
+      pose_3d: {x_m: 4.12, y_m: 2.34, z_m: 0, qw: 1, qx: 0, qy: 0, qz: 0},
+      x_std_m: 0.03,
+      y_std_m: 0.03,
+      yaw_std_rad: 0.02,
+      contributing_cameras: [cam.name],
+      contributing_camera_keys: [cam.stable_key],
+      per_camera_poses: [],
+      max_disagreement_m: 0.04,
+      max_disagreement_deg: 0.6,
+      disagreement_threshold_m: 0.25,
+      disagreement_threshold_deg: 8.0,
+      disagreement_alert: false,
+    },
+    devices: [],
+    recording: {
+      output_dir: '/tmp/recordings',
+      frames_written: 3,
+      bytes_written: 1024,
+    },
+    cameras: [cam],
+    ...overrides,
+  };
+}
+
+describe('Theia branding, routing, and export naming', () => {
+  it('brands index.html as Theia with clean noscript and zero external CDN URLs', async () => {
+    const indexHtml = await readLocalText('../index.html');
+    expect(indexHtml).toContain('<title>Theia — FRC Vision Console</title>');
+    expect(indexHtml).toContain('<noscript>');
+    expect(indexHtml).toContain('Theia');
+    expect(indexHtml).not.toMatch(/https?:\/\//i);
+  });
+
+  it('supports ?view=setup routing alongside all existing views', () => {
+    expect(parsePageFromSearch('?view=setup')).toBe('setup');
+    expect(parsePageFromSearch('?view=overview')).toBe('overview');
+    expect(parsePageFromSearch('?view=camera')).toBe('camera');
+    expect(parsePageFromSearch('?view=field')).toBe('field');
+    expect(parsePageFromSearch('?view=recordings')).toBe('recordings');
+    expect(parsePageFromSearch('?view=unknown')).toBe('overview');
+    expect(parsePageFromSearch('')).toBe('overview');
+  });
+
+  it('formats SPA document titles and config export filename with Theia branding', () => {
+    expect(formatDocumentTitle('overview', null)).toBe('Overview | Theia');
+    expect(formatDocumentTitle('camera', 'front-left')).toBe(
+      'Camera front-left | Theia',
+    );
+    expect(formatDocumentTitle('camera', null)).toBe('Camera Tuning | Theia');
+    expect(formatDocumentTitle('field', null)).toBe('Field & Fusion | Theia');
+    expect(formatDocumentTitle('recordings', null)).toBe('Recordings | Theia');
+    expect(formatDocumentTitle('setup', null)).toBe('Setup & Testing | Theia');
+    expect(
+      buildConfigExportFilename(new Date('2026-04-12T15:30:00.000Z')),
+    ).toBe('theia-vision-config-2026-04-12.json');
+  });
+});
+
+describe('Decluttered TrustSafetyHeader & safety banners', () => {
+  it('renders Theia title, Setup & Testing nav tab, and excludes Fault Test / Recorded Replay / Export / Import from the header', () => {
+    const snapshot = makeSnapshot({demo_mode: true});
+    const html = renderToStaticMarkup(
+      createElement(TrustSafetyHeader, {
+        snapshot,
+        connectionState: 'connected',
+        transportMode: 'live',
+        lastUpdateLocalMs: 950,
+        activePage: 'setup',
+        selectedCameraName: 'front-left',
+        lastError: null,
+        saving: false,
+        onSelectPage: () => {},
+        onSwitchTransport: () => {},
+        onToggleMatchLock: async () => {},
+        onSaveConfig: async () => {},
+        onTriggerFault: async () => {},
+        onDismissError: () => {},
+      }),
+    );
+
+    expect(html).toContain('>Theia</h1>');
+    expect(html).not.toContain('FRC Vision Console');
+    expect(html).toContain('Setup &amp; Testing');
+    expect(html).toContain('aria-current="page"');
+    // Decluttered Row 1 & Row 2 checks:
+    expect(html).not.toContain('Fault Test');
+    expect(html).not.toContain('Recorded Replay');
+    expect(html).not.toContain('Export JSON');
+    expect(html).not.toContain('Import JSON');
+    expect(html).toContain('Save to Mac mini');
+    expect(html).toContain('trust-badge-persistence');
+  });
+
+  it('renders unmistakable global warning banners for browser replay, server --replay mode, and active injected fault', () => {
+    const replayHtml = renderToStaticMarkup(
+      createElement(TrustSafetyHeader, {
+        snapshot: makeSnapshot({
+          replay_mode: true,
+          active_fault_scenario: 'half_fps',
+          active_fault_camera: 'cam-front',
+        }),
+        connectionState: 'replay',
+        transportMode: 'replay',
+        lastUpdateLocalMs: null,
+        activePage: 'overview',
+        selectedCameraName: 'front-left',
+        lastError: null,
+        saving: false,
+        onSelectPage: () => {},
+        onSwitchTransport: () => {},
+        onToggleMatchLock: async () => {},
+        onSaveConfig: async () => {},
+        onTriggerFault: async () => {},
+        onDismissError: () => {},
+      }),
+    );
+
+    expect(replayHtml).toContain('RECORDED REPLAY MODE');
+    expect(replayHtml).toContain('Return to Live Server');
+    expect(replayHtml).toContain('SERVER REPLAY MODE (--replay)');
+    expect(replayHtml).toContain('INJECTED FAULT ACTIVE');
+    expect(replayHtml).toContain('3. Camera Delivering Half Requested FPS');
+    expect(replayHtml).toContain('Clear Fault');
+  });
+});
+
+describe('Match Lock loopback unlock policy', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('attempts direct Match Lock toggle on loopback hosts even when unlock token is configured, and prompts remotely or on 403', () => {
+    for (const host of ['localhost', '127.0.0.1', '::1', '[::1]', ' LOCALHOST ']) {
+      expect(isLoopbackHostname(host)).toBe(true);
+      expect(shouldPromptForMatchLockTokenBeforeRequest(true, host)).toBe(false);
+    }
+    for (const host of ['10.56.87.11', 'macmini.local', '', null, undefined]) {
+      expect(isLoopbackHostname(host)).toBe(false);
+      expect(shouldPromptForMatchLockTokenBeforeRequest(true, host)).toBe(true);
+      expect(shouldPromptForMatchLockTokenBeforeRequest(false, host)).toBe(false);
+    }
+
+    expect(shouldOpenTokenDialogAfterAttempt({ok: false, tokenRequired: true})).toBe(
+      true,
+    );
+    expect(
+      shouldOpenTokenDialogAfterAttempt({ok: false, tokenRequired: false}),
+    ).toBe(false);
+    expect(shouldOpenTokenDialogAfterAttempt({ok: true})).toBe(false);
+    expect(shouldOpenTokenDialogAfterAttempt(false)).toBe(false);
+  });
+
+  it('captures 403 unlock_token_required metadata in VisionStore so loopback proxy fallback can open the token dialog', async () => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async () => {
+      return new Response(JSON.stringify({error: 'unlock_token_required'}), {
+        status: 403,
+        headers: {'Content-Type': 'application/json'},
+      });
+    }) as typeof fetch;
+
+    try {
+      const store = createVisionStore({
+        initialMode: 'live',
+        createLiveTransport: () =>
+          new LiveVisionTransport({
+            httpBaseUrl: 'http://127.0.0.1:5805',
+            statePollMs: 0,
+            wsSilenceTimeoutMs: 0,
+          }),
+      });
+      store.start();
+      const result = await store.setMatchLock(false);
+      expect(result).toBeNull();
+      expect(store.getUiState().lastErrorStatus).toBe(403);
+      expect(store.getUiState().lastErrorCode).toBe('unlock_token_required');
+      store.stop();
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+});
+
+describe('SetupTestingView & decluttered FieldFusionView', () => {
+  it('renders all 4 Setup & Testing sections including gyro topic, diagnostics, data source toggle, and collapsed <details> fault injector', () => {
+    const snapshot = makeSnapshot({
+      demo_mode: true,
+      active_fault_scenario: 'robot_offline',
+    });
+    const html = renderToStaticMarkup(
+      createElement(SetupTestingView, {
+        snapshot,
+        transportMode: 'live',
+        disabled: false,
+        saving: false,
+        onSaveConfig: async () => {},
+        onExportConfig: async () => {},
+        onOpenImport: () => {},
+        onRescanCameras: async () => {},
+        onUpdateNt4: async () => {},
+        onUpdateFusion: async () => {},
+        onSetFieldLayout: async () => {},
+        onSwitchTransport: () => {},
+        onTriggerFault: async () => {},
+      }),
+    );
+
+    // Section 1: Robot & Field Setup + gyro_rotation2d_topic
+    expect(html).toContain('1. Robot &amp; Field Setup');
+    expect(html).toContain('Active AprilTag Field Map');
+    expect(html).toContain('name="gyro_rotation2d_topic"');
+    expect(html).toContain('/Drive/GyroRotation');
+
+    // Section 2: Fusion Thresholds & Backup/Hardware
+    expect(html).toContain('2. Fusion Thresholds &amp; Configuration Backup');
+    expect(html).toContain('Save to Mac mini');
+    expect(html).toContain('Export JSON');
+    expect(html).toContain('Import JSON');
+    expect(html).toContain('Rescan USB Cameras');
+
+    // Section 3: System Diagnostics (Read-Only)
+    expect(html).toContain('3. System Diagnostics (Read-Only)');
+    expect(html).toContain('com.frc.vision.server');
+    expect(html).toContain(snapshot.binary_sha256!);
+    expect(html).toContain('/opt/frc-vision/config.json');
+    expect(html).toContain('Apple Metal GPU Available');
+    expect(html).toContain('18.4%');
+    expect(html).toContain('248 MB');
+    expect(html).toContain(snapshot.field.layout_sha256!);
+
+    // Section 4: Quarantined Testing & Simulation with collapsed-by-default <details>
+    expect(html).toContain('Testing &amp; Simulation (Non-Competition Tools)');
+    expect(html).toContain('Live Server');
+    expect(html).toContain('Recorded Replay');
+    expect(html).toContain('<details class="testing-disclosure">');
+    expect(html).not.toMatch(/<details[^>]*\bopen\b/);
+    expect(html).toContain('Fault Scenario Injector (Demo / Replay Only)');
+    expect(html).toContain('Clear Active Fault');
+  });
+
+  it('explains fault injection is unavailable on live non-demo servers', () => {
+    const html = renderToStaticMarkup(
+      createElement(SetupTestingView, {
+        snapshot: makeSnapshot({demo_mode: false}),
+        transportMode: 'live',
+        disabled: false,
+        saving: false,
+        onSaveConfig: async () => {},
+        onExportConfig: async () => {},
+        onOpenImport: () => {},
+        onRescanCameras: async () => {},
+        onUpdateNt4: async () => {},
+        onUpdateFusion: async () => {},
+        onSetFieldLayout: async () => {},
+        onSwitchTransport: () => {},
+        onTriggerFault: async () => {},
+      }),
+    );
+
+    expect(html).toContain('Fault injection is unavailable on live non-demo servers');
+  });
+
+  it('enforces Match Lock disabled state across SetupTestingView and OverviewGrid including Rescan USB Cameras', async () => {
+    const snapshot = makeSnapshot({
+      demo_mode: true,
+      match_lock: true,
+      unsaved_changes: true,
+      active_fault_scenario: 'half_fps',
+    });
+    const store = createVisionStore({initialMode: 'live'});
+    store.applySnapshot(snapshot, 1000);
+
+    const setupLockedHtml = renderToStaticMarkup(
+      createElement(SetupTestingView, {
+        snapshot,
+        transportMode: 'live',
+        disabled: true,
+        saving: false,
+        onSaveConfig: async () => {},
+        onExportConfig: async () => {},
+        onOpenImport: () => {},
+        onRescanCameras: async () => {},
+        onUpdateNt4: async () => true,
+        onUpdateFusion: async () => {},
+        onSetFieldLayout: async () => {},
+        onSwitchTransport: () => {},
+        onTriggerFault: async () => {},
+      }),
+    );
+
+    expect(findButtonOpeningTag(setupLockedHtml, 'Rescan USB Cameras')).toContain(
+      'disabled=""',
+    );
+    expect(findButtonOpeningTag(setupLockedHtml, 'Import JSON')).toContain(
+      'disabled=""',
+    );
+    expect(findButtonOpeningTag(setupLockedHtml, 'Save to Mac mini')).toContain(
+      'disabled=""',
+    );
+    expect(findButtonOpeningTag(setupLockedHtml, 'Apply NT4 Settings')).toContain(
+      'disabled=""',
+    );
+    expect(
+      findButtonOpeningTag(setupLockedHtml, 'Update Disagreement Thresholds'),
+    ).toContain('disabled=""');
+    expect(findButtonOpeningTag(setupLockedHtml, 'Clear Active Fault')).toContain(
+      'disabled=""',
+    );
+    // Export JSON is read-only and remains enabled under Match Lock.
+    const exportBtnAttrs = findButtonOpeningTag(setupLockedHtml, 'Export JSON');
+    expect(exportBtnAttrs).not.toBeNull();
+    expect(exportBtnAttrs).not.toContain('disabled=""');
+
+    const overviewLockedHtml = renderToStaticMarkup(
+      createElement(OverviewGrid, {
+        snapshot,
+        store,
+        disabled: true,
+        onSelectCamera: () => {},
+        onUpdateCameraConfig: async () => {},
+        onIdentifyCamera: async () => {},
+        onRescanCameras: async () => {},
+        onRequestDeleteCamera: () => {},
+      }),
+    );
+    expect(
+      findButtonOpeningTag(overviewLockedHtml, 'Rescan USB Cameras'),
+    ).toContain('disabled=""');
+
+    const overviewUnlockedHtml = renderToStaticMarkup(
+      createElement(OverviewGrid, {
+        snapshot: makeSnapshot({match_lock: false}),
+        store,
+        disabled: false,
+        onSelectCamera: () => {},
+        onUpdateCameraConfig: async () => {},
+        onIdentifyCamera: async () => {},
+        onRescanCameras: async () => {},
+        onRequestDeleteCamera: () => {},
+      }),
+    );
+    const unlockedRescanAttrs = findButtonOpeningTag(
+      overviewUnlockedHtml,
+      'Rescan USB Cameras',
+    );
+    expect(unlockedRescanAttrs).not.toBeNull();
+    expect(unlockedRescanAttrs).not.toContain('disabled=""');
+
+    const replay = new ReplayVisionTransport();
+    await replay.setMatchLock(true);
+    await expect(replay.rescanCameras()).rejects.toMatchObject({
+      name: 'TransportError',
+      status: 423,
+      locked: true,
+    });
+    await replay.setMatchLock(false);
+    await expect(replay.rescanCameras()).resolves.toMatchObject({
+      match_lock: false,
+    });
+
+    const stylesCss = await readLocalText('./styles.css');
+    expect(stylesCss).toMatch(
+      /\.field-range:disabled\s*\{[^}]*opacity:\s*0\.45;[^}]*cursor:\s*not-allowed;/s,
+    );
+  });
+
+  it('declutters FieldFusionView to full-width map + telemetry + Configure Field / NT4 button', () => {
+    const snapshot = makeSnapshot();
+    const store = createVisionStore({initialMode: 'live'});
+    store.applySnapshot(snapshot, 1000);
+    const html = renderToStaticMarkup(
+      createElement(FieldFusionView, {
+        snapshot,
+        store,
+        selectedCameraKey: snapshot.cameras[0].stable_key,
+        selectedTagId: null,
+        onSelectCamera: () => {},
+        onOpenSetup: () => {},
+      }),
+    );
+
+    expect(html).toContain('Configure Field / NT4');
+    expect(html).toContain('Per-Camera Pose Estimates');
+    expect(html).not.toContain('Apply NT4 Settings');
+    expect(html).not.toContain('Update Disagreement Thresholds');
+    expect(html).not.toContain('Active AprilTag Field Map');
+  });
+});
+
+describe('Camera tuning Match Lock & latency_offset_ms parity', () => {
+  const overlays: OverlayOptions = {
+    showQuads: true,
+    showCornerIndices: false,
+    showTagIds: true,
+    showRejected: false,
+    showObjects: true,
+    showCrosshair: false,
+  };
+
+  it('disables Capture Snapshot button in CameraTuningView when Match Lock is active', () => {
+    const snapshot = makeSnapshot({match_lock: true});
+    const store = createVisionStore({initialMode: 'live'});
+    store.applySnapshot(snapshot, 1000);
+
+    const lockedHtml = renderToStaticMarkup(
+      createElement(CameraTuningView, {
+        snapshot,
+        camera: snapshot.cameras[0],
+        store,
+        disabled: true,
+        saving: false,
+        overlays,
+        selectedTagId: null,
+        onSelectCamera: () => {},
+        onSelectTag: () => {},
+        onToggleOverlay: () => {},
+        onUpdateConfig: async () => {},
+        onSaveConfig: async () => {},
+        onIdentify: async () => {},
+        onCaptureSnapshot: async () => {},
+        onOpenCopyDialog: () => {},
+        onCalibrateStart: async () => {},
+        onCalibrateCapture: async () => {},
+        onCalibrateSolve: async () => {},
+        onCalibrateCancel: async () => {},
+        onCalibrateDeleteSample: async () => {},
+        onCalibrateExportJson: async () => null,
+        onCalibrateImportJson: async () => null,
+      }),
+    );
+
+    const unlockedHtml = renderToStaticMarkup(
+      createElement(CameraTuningView, {
+        snapshot: makeSnapshot({match_lock: false}),
+        camera: snapshot.cameras[0],
+        store,
+        disabled: false,
+        saving: false,
+        overlays,
+        selectedTagId: null,
+        onSelectCamera: () => {},
+        onSelectTag: () => {},
+        onToggleOverlay: () => {},
+        onUpdateConfig: async () => {},
+        onSaveConfig: async () => {},
+        onIdentify: async () => {},
+        onCaptureSnapshot: async () => {},
+        onOpenCopyDialog: () => {},
+        onCalibrateStart: async () => {},
+        onCalibrateCapture: async () => {},
+        onCalibrateSolve: async () => {},
+        onCalibrateCancel: async () => {},
+        onCalibrateDeleteSample: async () => {},
+        onCalibrateExportJson: async () => null,
+        onCalibrateImportJson: async () => null,
+      }),
+    );
+
+    expect(findButtonOpeningTag(lockedHtml, 'Capture Snapshot')).toContain(
+      'disabled=""',
+    );
+    const unlockedCaptureAttrs = findButtonOpeningTag(
+      unlockedHtml,
+      'Capture Snapshot',
+    );
+    expect(unlockedCaptureAttrs).not.toBeNull();
+    expect(unlockedCaptureAttrs).not.toContain('disabled=""');
+  });
+
+  it('exposes bounded latency_offset_ms control in CaptureStreamTab and respects Match Lock disabled state', () => {
+    const cam = makeCamera({latency_offset_ms: 18.5});
+    const lockedHtml = renderToStaticMarkup(
+      createElement(CaptureStreamTab, {
+        camera: cam,
+        totalBandwidthKbps: 420,
+        bandwidthCapKbps: 4000,
+        disabled: true,
+        onUpdateConfig: async () => {},
+        onIdentify: async () => {},
+        onOpenCopyDialog: () => {},
+      }),
+    );
+
+    const lockedInputMatch = lockedHtml.match(
+      /<input[^>]*name="latency_offset_ms"[^>]*>/,
+    );
+    expect(lockedInputMatch).not.toBeNull();
+    expect(lockedInputMatch?.[0]).toContain(`min="${MIN_LATENCY_OFFSET_MS}"`);
+    expect(lockedInputMatch?.[0]).toContain(`max="${MAX_LATENCY_OFFSET_MS}"`);
+    expect(lockedInputMatch?.[0]).toContain('value="18.5"');
+    expect(lockedInputMatch?.[0]).toContain('disabled=""');
+    expect(lockedHtml).toMatch(
+      /<button[^>]*type="submit"[^>]*disabled=""[^>]*>Apply Offset<\/button>/,
+    );
+
+    const unlockedHtml = renderToStaticMarkup(
+      createElement(CaptureStreamTab, {
+        camera: cam,
+        totalBandwidthKbps: 420,
+        bandwidthCapKbps: 4000,
+        disabled: false,
+        onUpdateConfig: async () => {},
+        onIdentify: async () => {},
+        onOpenCopyDialog: () => {},
+      }),
+    );
+    const unlockedInputMatch = unlockedHtml.match(
+      /<input[^>]*name="latency_offset_ms"[^>]*>/,
+    );
+    expect(unlockedInputMatch).not.toBeNull();
+    expect(unlockedInputMatch?.[0]).not.toContain('disabled=""');
+    expect(unlockedHtml).not.toMatch(
+      /<button[^>]*type="submit"[^>]*disabled=""[^>]*>Apply Offset<\/button>/,
+    );
+  });
+
+  it('persists latency_offset_ms and gyro_rotation2d_topic through ReplayVisionTransport updates, export, and import', async () => {
+    const replay = new ReplayVisionTransport();
+    const initial = await replay.refreshState();
+    const camKey = initial.cameras[0].stable_key;
+
+    expect(initial.replay_mode).toBe(false);
+    expect(initial.cameras[0].latency_offset_ms).toBe(0);
+    expect(initial.nt4.gyro_rotation2d_topic).toBe('');
+
+    const updatedCam = await replay.updateCameraConfig(camKey, {
+      latency_offset_ms: -22.5,
+    });
+    expect(updatedCam.cameras[0].latency_offset_ms).toBe(-22.5);
+
+    // Rejects non-finite latency_offset_ms
+    await expect(
+      replay.updateCameraConfig(camKey, {latency_offset_ms: Number.NaN}),
+    ).rejects.toThrow(/finite number/i);
+
+    // Clamps out-of-range latency_offset_ms to [-500, 500]
+    const clamped = await replay.updateCameraConfig(camKey, {
+      latency_offset_ms: 999,
+    });
+    expect(clamped.cameras[0].latency_offset_ms).toBe(MAX_LATENCY_OFFSET_MS);
+
+    const updatedNt4 = await replay.updateNt4({
+      gyro_rotation2d_topic: '/AdvantageKit/RealOutputs/Drive/Gyro',
+    });
+    expect(updatedNt4.nt4.gyro_rotation2d_topic).toBe(
+      '/AdvantageKit/RealOutputs/Drive/Gyro',
+    );
+
+    const exported = await replay.exportConfig();
+    expect(
+      (exported.nt4 as Record<string, unknown>).gyro_rotation2d_topic,
+    ).toBe('/AdvantageKit/RealOutputs/Drive/Gyro');
+    expect(
+      (
+        (exported.cameras as Record<string, Record<string, unknown>>)[camKey]
+      ).latency_offset_ms,
+    ).toBe(MAX_LATENCY_OFFSET_MS);
+
+    // Import into a fresh replay transport and confirm persistence
+    const replay2 = new ReplayVisionTransport();
+    const imported = await replay2.importConfig({
+      nt4: {gyro_rotation2d_topic: '/Robot/Heading'},
+      cameras: {[camKey]: {latency_offset_ms: 14.5}},
+    });
+    expect(imported.nt4.gyro_rotation2d_topic).toBe('/Robot/Heading');
+    expect(imported.cameras[0].latency_offset_ms).toBe(14.5);
+  });
+});

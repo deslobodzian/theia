@@ -103,6 +103,8 @@ export interface VisionUiState {
   transportMode: TransportMode;
   lastError: string | null;
   lastErrorLocked: boolean;
+  lastErrorStatus: number | null;
+  lastErrorCode: string | null;
   lastUpdateLocalMs: number | null;
   selectedCameraKey: string | null;
   activeView: StreamViewMode;
@@ -155,6 +157,8 @@ export class VisionStore {
   private lastUpdateLocalMs: number | null = null;
   private lastError: string | null = null;
   private lastErrorLocked = false;
+  private lastErrorStatus: number | null = null;
+  private lastErrorCode: string | null = null;
   private selectedCameraKey: string | null = null;
   private activeView: StreamViewMode = 'overview';
   private revision = 0;
@@ -198,6 +202,8 @@ export class VisionStore {
       transportMode: this.transportMode,
       lastError: this.lastError,
       lastErrorLocked: this.lastErrorLocked,
+      lastErrorStatus: this.lastErrorStatus,
+      lastErrorCode: this.lastErrorCode,
       lastUpdateLocalMs: this.lastUpdateLocalMs,
       selectedCameraKey: this.selectedCameraKey,
       activeView: this.activeView,
@@ -421,6 +427,8 @@ export class VisionStore {
     this.transportMode = mode;
     this.lastError = null;
     this.lastErrorLocked = false;
+    this.lastErrorStatus = null;
+    this.lastErrorCode = null;
     this.lastUpdateLocalMs = null;
     this.lastSnapshotLocalMs = 0;
     this.lastFusionLocalMs = 0;
@@ -504,9 +512,16 @@ export class VisionStore {
   }
 
   clearError(): void {
-    if (this.lastError !== null || this.lastErrorLocked) {
+    if (
+      this.lastError !== null ||
+      this.lastErrorLocked ||
+      this.lastErrorStatus !== null ||
+      this.lastErrorCode !== null
+    ) {
       this.lastError = null;
       this.lastErrorLocked = false;
+      this.lastErrorStatus = null;
+      this.lastErrorCode = null;
       this.notifyListenersImmediate();
     }
   }
@@ -515,12 +530,18 @@ export class VisionStore {
     if (err instanceof TransportError) {
       this.lastError = err.message;
       this.lastErrorLocked = err.locked;
+      this.lastErrorStatus = err.status;
+      this.lastErrorCode = err.code ?? null;
     } else if (err instanceof Error) {
       this.lastError = err.message;
       this.lastErrorLocked = false;
+      this.lastErrorStatus = null;
+      this.lastErrorCode = null;
     } else {
       this.lastError = String(err);
       this.lastErrorLocked = false;
+      this.lastErrorStatus = null;
+      this.lastErrorCode = null;
     }
     this.notifyListenersImmediate();
   }
@@ -871,6 +892,8 @@ export class VisionStore {
     try {
       this.lastError = null;
       this.lastErrorLocked = false;
+      this.lastErrorStatus = null;
+      this.lastErrorCode = null;
       return await fn(this.transport);
     } catch (err) {
       this.recordError(err);

@@ -3,7 +3,6 @@ import {hitTestCameraTag, renderCameraCanvas} from '../render/cameraCanvas';
 import type {VisionStore} from '../store/visionStore';
 import {
   DEFAULT_BANDWIDTH_CAP_KBPS,
-  MS_PER_S,
   STALE_FRAME_THRESHOLD_MS,
   US_PER_MS,
   type AppSnapshot,
@@ -19,6 +18,7 @@ import {CalibrationTab} from './CalibrationTab';
 import {
   CameraFaultBanners,
   collectCameraAlerts,
+  formatFrameAge,
   getCameraStatusDisplay,
   getPoseTrustDisplay,
   StatusBadge,
@@ -137,13 +137,7 @@ export function CameraTuningView({
 
       const ageMs = store.computedFrameAgeMs(cam.stable_key, nowMs);
       if (ageReadoutRef.current) {
-        if (!cam.enabled) {
-          ageReadoutRef.current.textContent = 'Paused';
-        } else if (ageMs >= MS_PER_S) {
-          ageReadoutRef.current.textContent = `${(ageMs / MS_PER_S).toFixed(2)} s`;
-        } else {
-          ageReadoutRef.current.textContent = `${Math.round(ageMs)} ms`;
-        }
+        ageReadoutRef.current.textContent = formatFrameAge(ageMs, cam.enabled, 2);
       }
 
       const canvas = canvasRef.current;
@@ -293,7 +287,7 @@ export function CameraTuningView({
                 <button
                   type="button"
                   className="btn btn-compact"
-                  disabled={snapBusy}
+                  disabled={disabled || snapBusy}
                   onClick={async () => {
                     setSnapBusy(true);
                     try {
@@ -349,8 +343,8 @@ export function CameraTuningView({
               <div className={`telemetry-kpi ${ageFault ? 'telemetry-kpi-fault' : ''}`}>
                 <span className="kpi-focal-label">Frame Age</span>
                 <span className="telemetry-kpi-val">
-                  <span ref={ageReadoutRef}>
-                    {camera.enabled ? `${Math.round(liveAgeMs)} ms` : 'Paused'}
+                  <span ref={ageReadoutRef} className="telemetry-age-val">
+                    {formatFrameAge(liveAgeMs, camera.enabled, 2)}
                   </span>
                 </span>
                 <span className="metric-sub">
@@ -368,7 +362,14 @@ export function CameraTuningView({
                     : Math.round(camera.estimated_bitrate_kbps)}
                   <span className="kpi-focal-unit">kbps</span>
                 </span>
-                <span className="metric-sub">
+                <span
+                  className="metric-sub"
+                  title={
+                    camera.stream.enabled === false
+                      ? 'Stream paused (Zero BW)'
+                      : `Scale ${Math.round(camera.stream.scale * 100)}% · Max ${camera.stream.max_fps} fps`
+                  }
+                >
                   {camera.stream.enabled === false
                     ? 'Stream paused (Zero BW)'
                     : `Scale ${Math.round(camera.stream.scale * 100)}% · Max ${camera.stream.max_fps} fps`}
@@ -377,10 +378,11 @@ export function CameraTuningView({
 
               <div className="telemetry-kpi">
                 <span className="kpi-focal-label">Pose Trust</span>
-                <div style={{marginBlockStart: '4px'}}>
+                <div className="telemetry-kpi-badge-slot">
                   <StatusBadge
                     severity={poseTrust.severity}
                     label={poseTrust.label}
+                    title={poseTrust.label}
                   />
                 </div>
                 <span className="metric-sub">

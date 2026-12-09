@@ -6,6 +6,7 @@ import {
 import {
   CALIBRATION_GRID_CELLS,
   CALIBRATION_GRID_DIM,
+  clampToBounds,
   DEFAULT_BANDWIDTH_CAP_KBPS,
   DEFAULT_FIELD_LENGTH_M,
   DEFAULT_FIELD_WIDTH_M,
@@ -20,6 +21,8 @@ import {
   HIGH_AMBIGUITY_RATIO_THRESHOLD,
   LAYOUT_SHORT_HASH_CHARS,
   MAX_EXTRINSIC_TRANSLATION_M,
+  MAX_LATENCY_OFFSET_MS,
+  MIN_LATENCY_OFFSET_MS,
   MS_PER_S,
   POOR_CALIBRATION_RMS_PX,
   RAD_TO_DEG,
@@ -683,6 +686,7 @@ export class ReplayVisionTransport implements VisionTransport {
     server_port: DEFAULT_NT4_PORT,
     team_number: DEFAULT_REPLAY_TEAM_NUMBER,
     table_prefix: '/Vision',
+    gyro_rotation2d_topic: '',
     publishing_active: true,
     last_publish_age_ms: DEFAULT_PUBLISH_AGE_MS,
     server_offset_us: 340,
@@ -832,6 +836,7 @@ export class ReplayVisionTransport implements VisionTransport {
         calibrations,
         calibration_session: idleCalibrationSession(),
         extrinsics,
+        latency_offset_ms: 0,
         detector: defaultDetector(),
         stream: {enabled: true, max_fps: 20, scale: 0.5, quality: 75},
         latest_result: null,
@@ -1658,6 +1663,7 @@ export class ReplayVisionTransport implements VisionTransport {
       version: '0.2.0-replay',
       gpu_available: true,
       demo_mode: true,
+      replay_mode: false,
       match_lock: this.matchLock,
       unsaved_changes: this.unsavedChanges,
       config_path: '/Users/frc/vision/config.json (Replay)',
@@ -1741,6 +1747,7 @@ export class ReplayVisionTransport implements VisionTransport {
   }
 
   async rescanCameras(): Promise<AppSnapshot> {
+    this.assertUnlocked();
     this.stepSimulation(performance.now(), true);
     return this.emitSnapshot();
   }
@@ -1830,6 +1837,23 @@ export class ReplayVisionTransport implements VisionTransport {
     }
     if (patch.stream) {
       s.stream = {...s.stream, ...patch.stream};
+    }
+    if (patch.latency_offset_ms !== undefined) {
+      if (
+        typeof patch.latency_offset_ms !== 'number' ||
+        !Number.isFinite(patch.latency_offset_ms)
+      ) {
+        throw new TransportError(
+          HTTP_STATUS_BAD_REQUEST,
+          'camera.latency_offset_ms must be a finite number',
+          false,
+        );
+      }
+      s.latency_offset_ms = clampToBounds(
+        patch.latency_offset_ms,
+        MIN_LATENCY_OFFSET_MS,
+        MAX_LATENCY_OFFSET_MS,
+      );
     }
     if (patch.extrinsics) {
       const extPatch = patch.extrinsics;
@@ -2371,6 +2395,7 @@ export class ReplayVisionTransport implements VisionTransport {
         server_port: this.nt4.server_port,
         team_number: this.nt4.team_number,
         table_prefix: this.nt4.table_prefix,
+        gyro_rotation2d_topic: this.nt4.gyro_rotation2d_topic,
       },
       cameras: Object.fromEntries(
         this.cams.map((c) => [
@@ -2385,6 +2410,7 @@ export class ReplayVisionTransport implements VisionTransport {
             detector: c.state.detector,
             stream: c.state.stream,
             extrinsics: c.state.extrinsics ? {...c.state.extrinsics} : null,
+            latency_offset_ms: c.state.latency_offset_ms ?? 0,
             calibrations: c.state.calibrations,
           },
         ]),
@@ -2410,6 +2436,9 @@ export class ReplayVisionTransport implements VisionTransport {
       if (n.server_host !== undefined) this.nt4.server_host = String(n.server_host);
       if (n.server_port !== undefined) this.nt4.server_port = Number(n.server_port);
       if (n.table_prefix !== undefined) this.nt4.table_prefix = String(n.table_prefix);
+      if (n.gyro_rotation2d_topic !== undefined) {
+        this.nt4.gyro_rotation2d_topic = String(n.gyro_rotation2d_topic);
+      }
       this.nt4.resolved_address = resolveNt4Address(
         this.nt4.team_number,
         this.nt4.server_host,
@@ -2434,6 +2463,16 @@ export class ReplayVisionTransport implements VisionTransport {
             ...cam.state.stream,
             ...(imported.stream as Partial<CameraState['stream']>),
           };
+        }
+        if (
+          typeof imported.latency_offset_ms === 'number' &&
+          Number.isFinite(imported.latency_offset_ms)
+        ) {
+          cam.state.latency_offset_ms = clampToBounds(
+            imported.latency_offset_ms,
+            MIN_LATENCY_OFFSET_MS,
+            MAX_LATENCY_OFFSET_MS,
+          );
         }
         if (imported.extrinsics === null) {
           cam.state.extrinsics = null;
@@ -2492,6 +2531,9 @@ export class ReplayVisionTransport implements VisionTransport {
     if (patch.table_prefix !== undefined) this.nt4.table_prefix = patch.table_prefix;
     if (patch.publish_detections_json !== undefined) {
       this.nt4.publish_detections_json = patch.publish_detections_json;
+    }
+    if (patch.gyro_rotation2d_topic !== undefined) {
+      this.nt4.gyro_rotation2d_topic = patch.gyro_rotation2d_topic;
     }
     this.nt4.resolved_address = resolveNt4Address(
       this.nt4.team_number,

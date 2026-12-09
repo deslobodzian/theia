@@ -1,0 +1,587 @@
+import {createElement} from 'react';
+import {renderToStaticMarkup} from 'react-dom/server';
+import {describe, expect, it} from 'vitest';
+import {CameraTuningView} from './components/CameraTuningView';
+import {FieldFusionView} from './components/FieldFusionView';
+import {OverviewGrid} from './components/OverviewGrid';
+import {formatLinkUpdateAge, TrustSafetyHeader} from './components/TrustSafetyHeader';
+import {createVisionStore} from './store/visionStore';
+import type {AppSnapshot, CameraState, OverlayOptions} from './types';
+
+async function readLocalText(relativePath: string): Promise<string> {
+  const fsSpecifier = 'node:fs';
+  const fsMod = (await import(/* @vite-ignore */ fsSpecifier)) as {
+    readFileSync(path: URL, encoding: 'utf8'): string;
+  };
+  return fsMod.readFileSync(new URL(relativePath, import.meta.url), 'utf8');
+}
+
+interface CssRuleBlock {
+  selector: string;
+  body: string;
+  atContext: string[];
+}
+
+/**
+ * Lightweight balanced-brace CSS block scanner so tests verify real CSS
+ * declarations inside exact selector blocks (and respect @media/@container scope)
+ * without external parser dependencies.
+ */
+function parseCssRules(css: string): CssRuleBlock[] {
+  const stripped = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  const rules: CssRuleBlock[] = [];
+
+  function walk(input: string, atContext: string[]): void {
+    let i = 0;
+    const n = input.length;
+    while (i < n) {
+      while (i < n && /\s/.test(input[i])) i++;
+      if (i >= n) break;
+
+      const start = i;
+      while (i < n && input[i] !== '{' && input[i] !== ';') i++;
+      if (i >= n) break;
+      if (input[i] === ';') {
+        i++;
+        continue;
+      }
+
+      const prelude = input.slice(start, i).trim();
+      let depth = 1;
+      const bodyStart = ++i;
+      while (i < n && depth > 0) {
+        if (input[i] === '{') depth++;
+        else if (input[i] === '}') depth--;
+        i++;
+      }
+      const body = input.slice(bodyStart, i - 1);
+
+      if (prelude.startsWith('@')) {
+        walk(body, [...atContext, prelude]);
+      } else {
+        for (const sel of prelude.split(',')) {
+          const trimmed = sel.trim();
+          if (trimmed) {
+            rules.push({selector: trimmed, body, atContext});
+          }
+        }
+      }
+    }
+  }
+
+  walk(stripped, []);
+  return rules;
+}
+
+function getBaseDeclarations(rules: CssRuleBlock[], selector: string): string {
+  return rules
+    .filter(
+      (r) =>
+        r.selector === selector &&
+        !r.atContext.some((c) => c.startsWith('@media') || c.startsWith('@container')),
+    )
+    .map((r) => r.body)
+    .join('\n');
+}
+
+function getAllDeclarations(rules: CssRuleBlock[], selector: string): string {
+  return rules
+    .filter((r) => r.selector === selector)
+    .map((r) => r.body)
+    .join('\n');
+}
+
+function makeCamera(overrides: Partial<CameraState> = {}): CameraState {
+  return {
+    stable_key: 'cam-front',
+    camera_id: 0,
+    name: 'front-left',
+    usb_port: 'usb-1-1',
+    device_id: 'dev-1',
+    enabled: true,
+    status: 'ok',
+    os_fault: 'none',
+    fault_message: '',
+    port_swapped: false,
+    identify_active: false,
+    identify_remaining_ms: 0,
+    active_backend: 'gpu-metal-dense',
+    requested_mode: {width: 1280, height: 720, fps: 60, format: 'Gray8'},
+    negotiated_mode: {width: 1280, height: 720, fps: 60, format: 'Gray8'},
+    mode_mismatch: false,
+    fps_degraded: false,
+    actual_fps: 60,
+    latency_ms: 2.4,
+    frame_age_ms: 14,
+    estimated_bitrate_kbps: 420,
+    frames_captured: 100,
+    frames_processed: 100,
+    frames_dropped: 0,
+    visible_tag_count: 2,
+    requested_controls: {auto_exposure: false, exposure_ms: 4, auto_gain: false, gain: 10},
+    actual_controls: {auto_exposure: false, exposure_ms: 4, auto_gain: false, gain: 10},
+    capabilities: {
+      manual_exposure_supported: true,
+      manual_gain_supported: true,
+      notice: '',
+    },
+    exposure_ignored: false,
+    gain_ignored: false,
+    calibrated_for_resolution: true,
+    active_calibration_key: '1280x720',
+    calibrations: {},
+    calibration_session: {
+      active: false,
+      resolution_key: '1280x720',
+      samples_captured: 0,
+      min_samples: 10,
+      coverage_grid: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      scale_buckets: {near: 0, mid: 0, far: 0},
+      skew_diversity_ok: false,
+      ready_to_solve: false,
+      guidance: '',
+      last_reproj_error_px: null,
+      last_quality_label: null,
+      error: null,
+    },
+    extrinsics: {
+      x_m: 0.25,
+      y_m: 0.15,
+      z_m: 0.5,
+      roll_rad: 0,
+      pitch_rad: 0,
+      yaw_rad: 0,
+      roll_deg: 0,
+      pitch_deg: 0,
+      yaw_deg: 0,
+    },
+    detector: {
+      backend: 'auto',
+      family: 'tag36h11',
+      quad_decimate: 1,
+      quad_sigma: 0,
+      cpu_threads: 2,
+      refine_edges: true,
+      refine_photometric_interior: false,
+      allow_contiguous_3bit: false,
+      max_hamming: 1,
+      min_decision_margin: 20,
+      min_tag_px: 10,
+      gpu_pipeline_mode: 'dense',
+      gpu_roi_mode: 'auto_tile',
+    },
+    stream: {enabled: true, max_fps: 15, scale: 0.5, quality: 72},
+    latest_result: {
+      camera_id: 0,
+      camera_name: 'front-left',
+      sequence: 42,
+      capture_ns: 1000,
+      frame_age_ms: 14,
+      process_us: 2400,
+      gpu_us: 900,
+      width: 1280,
+      height: 720,
+      backend: 'gpu-metal-dense',
+      tracked_with_esm: false,
+      success: true,
+      error: '',
+      calibrated_for_resolution: true,
+      unknown_tag_ids: [],
+      is_single_tag: false,
+      pose_trust: 'multi_tag',
+      tags: [],
+      objects: [],
+      pose: {
+        valid: true,
+        timestamp_ns: 1000,
+        x_m: 4.12,
+        y_m: 2.34,
+        z_m: 0,
+        yaw_rad: 0.5,
+        qw: 1,
+        qx: 0,
+        qy: 0,
+        qz: 0,
+        x_std_m: 0.03,
+        y_std_m: 0.03,
+        yaw_std_rad: 0.02,
+        reproj_rms_px: 0.25,
+        ambiguity_ratio: 0.04,
+        tag_count: 2,
+        rejected_tag_count: 0,
+        used_imu_prior: false,
+      },
+    },
+    ...overrides,
+  };
+}
+
+function makeSnapshot(cameras: CameraState[]): AppSnapshot {
+  return {
+    version: '1.0.0',
+    gpu_available: true,
+    demo_mode: false,
+    match_lock: false,
+    unsaved_changes: false,
+    config_path: '/tmp/config.json',
+    bandwidth_kbps: 420,
+    bandwidth_cap_kbps: 4000,
+    active_fault_scenario: 'none',
+    active_fault_camera: null,
+    system_health: {
+      os_uptime_s: 14820,
+      process_uptime_s: 3420,
+      rebooted_recently: false,
+      thermal_state: 'Nominal',
+      cpu_pct: 12,
+      memory_mb: 256,
+    },
+    field: {
+      name: '2026 FRC Rebuilt Welded',
+      length_m: 16.541,
+      width_m: 8.069,
+      layout_version: '2026',
+      layout_hash: '0123456789abcdef',
+      tags: [],
+    },
+    nt4: {
+      enabled: true,
+      connected: true,
+      clock_synced: true,
+      resolved_address: '10.56.87.2:5810',
+      server_host: '',
+      server_port: 5810,
+      team_number: 5687,
+      table_prefix: '/vision',
+      publishing_active: true,
+      last_publish_age_ms: 15,
+      server_offset_us: 0,
+      frames_published: 120,
+      warning: null,
+    },
+    clock_sync: {
+      shared_clock: true,
+      clock_domain: 'Monotonic',
+      spread_ms: 1.4,
+      warning: null,
+    },
+    fusion: {
+      valid: true,
+      pose_2d: {x_m: 4.12, y_m: 2.34, yaw_rad: 0.5},
+      pose_3d: {x_m: 4.12, y_m: 2.34, z_m: 0, qw: 1, qx: 0, qy: 0, qz: 0},
+      x_std_m: 0.03,
+      y_std_m: 0.03,
+      yaw_std_rad: 0.02,
+      contributing_cameras: cameras.map((c) => c.name),
+      contributing_camera_keys: cameras.map((c) => c.stable_key),
+      per_camera_poses: cameras.map((c) => ({
+        stable_key: c.stable_key,
+        name: c.name,
+        valid: true,
+        included_in_fusion: true,
+        exclude_reason: null,
+        pose_2d: {x_m: 4.12, y_m: 2.34, yaw_rad: 0.5},
+        pose_3d: {x_m: 4.12, y_m: 2.34, z_m: 0, qw: 1, qx: 0, qy: 0, qz: 0},
+        tag_count: c.visible_tag_count,
+        pose_trust: 'multi_tag',
+        ambiguity_ratio: 0.04,
+        reproj_rms_px: 0.25,
+        frame_age_ms: c.frame_age_ms,
+      })),
+      max_disagreement_m: 0.04,
+      max_disagreement_deg: 0.6,
+      disagreement_threshold_m: 0.25,
+      disagreement_threshold_deg: 8.0,
+      disagreement_alert: false,
+    },
+    devices: [],
+    recording: {
+      output_dir: '/tmp/recordings',
+      frames_written: 0,
+      bytes_written: 0,
+    },
+    cameras,
+  };
+}
+
+describe('Telemetry & age-update layout stability invariants', async () => {
+  const stylesCss = await readLocalText('./styles.css');
+  const rules = parseCssRules(stylesCss);
+
+  it('loads the real stylesheet with component rules (never stubbed empty)', () => {
+    expect(stylesCss.length).toBeGreaterThan(1000);
+    expect(rules.length).toBeGreaterThan(50);
+  });
+
+  it('prevents .trust-strip cells from resizing or re-wrapping siblings on age/uptime/clock/NT4 updates', () => {
+    const trustCell = getBaseDeclarations(rules, '.trust-cell');
+    expect(trustCell).toMatch(/flex-wrap:\s*nowrap/);
+
+    const linkAge = getBaseDeclarations(rules, '.trust-link-age');
+    expect(linkAge).toMatch(/min-inline-size:\s*min\(\s*24ch,/);
+    expect(linkAge).toMatch(/white-space:\s*nowrap/);
+    expect(linkAge).toMatch(/display:\s*inline-block/);
+
+    const nt4FieldMono = getBaseDeclarations(rules, '.trust-nt4-addr');
+    expect(nt4FieldMono).toMatch(/min-inline-size:\s*0/);
+    expect(nt4FieldMono).toMatch(/max-inline-size:\s*100%/);
+
+    const mobileTrustMono = rules
+      .filter(
+        (r) =>
+          r.selector === '.trust-cell-mono' &&
+          r.atContext.some((c) => c.includes('max-width: 640px')),
+      )
+      .map((r) => r.body)
+      .join('\n');
+    expect(mobileTrustMono).toMatch(/white-space:\s*normal/);
+    expect(mobileTrustMono).toMatch(/overflow-wrap:\s*anywhere/);
+
+    const uptimeVal = getBaseDeclarations(rules, '.trust-uptime-val');
+    expect(uptimeVal).toMatch(/min-inline-size:\s*\d+ch/);
+    expect(uptimeVal).toMatch(/white-space:\s*nowrap/);
+    expect(uptimeVal).toMatch(/display:\s*inline-block/);
+
+    for (const badgeSel of [
+      '.trust-badge-link',
+      '.trust-badge-thermal',
+      '.trust-badge-nt4',
+      '.trust-badge-clock',
+      '.trust-badge-persistence',
+    ]) {
+      const decls = getBaseDeclarations(rules, badgeSel);
+      expect(decls, `${badgeSel} must clamp ch min-inline-size with min(...)`).toMatch(
+        /min-inline-size:\s*min\(\s*calc\([^)]*ch[^)]*\)/,
+      );
+    }
+  });
+
+  it('prevents .telemetry-bar KPIs from reflowing grid columns or wrapping live values onto 2 lines', () => {
+    const telemetryBar = getBaseDeclarations(rules, '.telemetry-bar');
+    const minColMatch = telemetryBar.match(/minmax\(\s*(?:min\(\s*)?(\d+)px/);
+    expect(minColMatch, '.telemetry-bar must size columns via minmax(...)').not.toBeNull();
+    expect(Number(minColMatch?.[1] ?? 0)).toBeGreaterThanOrEqual(140);
+
+    const telemetryKpi = getBaseDeclarations(rules, '.telemetry-kpi');
+    expect(telemetryKpi).toMatch(/min-inline-size:\s*0/);
+    expect(telemetryKpi).toMatch(/contain:\s*layout\s+style/);
+
+    const telemetryKpiVal = getBaseDeclarations(rules, '.telemetry-kpi-val');
+    expect(telemetryKpiVal).toMatch(/white-space:\s*nowrap/);
+    expect(telemetryKpiVal).toMatch(/font-variant-numeric:\s*tabular-nums/);
+
+    const telemetryBadge = getBaseDeclarations(rules, '.telemetry-kpi .badge');
+    expect(telemetryBadge).toMatch(/white-space:\s*nowrap/);
+    expect(telemetryBadge).not.toMatch(/white-space:\s*normal/);
+
+    const telemetryBadgeSlot = getBaseDeclarations(rules, '.telemetry-kpi-badge-slot');
+    expect(telemetryBadgeSlot).toMatch(/min-block-size:\s*max\(\s*22px,/);
+
+    const kpiLabel = getBaseDeclarations(rules, '.kpi-focal-label');
+    expect(kpiLabel).toMatch(/min-inline-size:\s*0/);
+    expect(kpiLabel).toMatch(/overflow:\s*hidden/);
+    expect(kpiLabel).toMatch(/text-overflow:\s*ellipsis/);
+  });
+
+  it('prevents overview camera cards from jumping border thickness or wrapping live metric rows', () => {
+    for (const stateSel of ['.cam-card-fault', '.cam-card-warn', '.cam-card-identify']) {
+      const decls = getAllDeclarations(rules, stateSel);
+      expect(decls, `${stateSel} must not alter border-width`).not.toMatch(/border-width:/);
+      expect(decls, `${stateSel} must emphasize via inset box-shadow`).toMatch(
+        /box-shadow:\s*inset\s+0\s+0\s+0\s+1px/,
+      );
+    }
+
+    const metricSub = getBaseDeclarations(rules, '.metric-sub');
+    expect(metricSub).toMatch(/font-variant-numeric:\s*tabular-nums/);
+    expect(metricSub).toMatch(/white-space:\s*nowrap/);
+    expect(metricSub).toMatch(/overflow:\s*hidden/);
+    expect(metricSub).toMatch(/text-overflow:\s*ellipsis/);
+
+    const metricVal = getBaseDeclarations(rules, '.metric-val');
+    expect(metricVal).toMatch(/white-space:\s*nowrap/);
+
+    const metricAgeVal = getBaseDeclarations(rules, '.metric-age-val');
+    expect(metricAgeVal).toMatch(/min-inline-size:\s*\d+ch/);
+    expect(metricAgeVal).toMatch(/white-space:\s*nowrap/);
+
+    const kpiFocal = getBaseDeclarations(rules, '.kpi-focal');
+    expect(kpiFocal).toMatch(/min-inline-size:\s*\d+ch/);
+
+    const bwBlock = getBaseDeclarations(rules, '.bandwidth-meter-block');
+    const bwWidthMatch = bwBlock.match(/inline-size:\s*min\(\s*(\d+)px,\s*100%\s*\)/);
+    expect(bwWidthMatch).not.toBeNull();
+    expect(Number(bwWidthMatch?.[1] ?? 0)).toBeGreaterThanOrEqual(360);
+
+    const bwBadge = getBaseDeclarations(rules, '.bandwidth-badge');
+    expect(bwBadge).toMatch(/min-inline-size:\s*min\(\s*calc\([^)]*ch[^)]*\),\s*100%\s*\)/);
+  });
+
+  it('stabilizes Field & Fusion live pose-age/clock badges and Safari-safe numeric table columns', () => {
+    const poseAgeBadge = getBaseDeclarations(rules, '.field-pose-age-badge');
+    expect(poseAgeBadge).toMatch(/min-inline-size:\s*min\(\s*calc\([^)]*ch[^)]*\)/);
+
+    const spreadSlot = getBaseDeclarations(rules, '.num-slot-ms');
+    expect(spreadSlot).toMatch(/min-inline-size:\s*\d+ch/);
+    expect(spreadSlot).toMatch(/font-variant-numeric:\s*tabular-nums/);
+
+    // Safari/WebKit ignores min-inline-size on table-cell unless inline-size or inner wrapper is sized.
+    for (const colSel of ['.col-pose-val', '.col-age-ms', '.col-trust', '.col-fusion']) {
+      const decls = getBaseDeclarations(rules, colSel);
+      expect(decls, `${colSel} must set inline-size for Safari table-cell support`).toMatch(
+        /(?:^|\s)inline-size:\s*[^;]*ch/,
+      );
+      expect(decls, `${colSel} must set min-inline-size`).toMatch(/min-inline-size:\s*[^;]*ch/);
+    }
+
+    const trustGroup = getBaseDeclarations(rules, '.col-trust .table-inline-group');
+    expect(trustGroup).toMatch(/min-inline-size:\s*[^;]*ch/);
+
+    const fusionBadge = getBaseDeclarations(rules, '.col-fusion > .badge');
+    expect(fusionBadge).toMatch(/min-inline-size:\s*[^;]*ch/);
+
+    const mobileTableCell = rules
+      .filter(
+        (r) =>
+          r.selector === '.data-table-responsive td' &&
+          r.atContext.some((c) => c.includes('inline-size < 520px')),
+      )
+      .map((r) => r.body)
+      .join('\n');
+    expect(mobileTableCell).toMatch(/inline-size:\s*auto/);
+    expect(mobileTableCell).toMatch(/min-inline-size:\s*0/);
+
+    const badgeLabel = getBaseDeclarations(rules, '.badge-label');
+    expect(badgeLabel).toMatch(/min-inline-size:\s*0/);
+  });
+
+  it('wires stability classes and consistent sub-second/second age formatting in rendered views', () => {
+    const camFresh = makeCamera({stable_key: 'cam-a', name: 'front-left', frame_age_ms: 14});
+    const camStale = makeCamera({
+      stable_key: 'cam-b',
+      name: 'front-right',
+      status: 'stale',
+      frame_age_ms: 2450,
+    });
+    const snapshot = makeSnapshot([camFresh, camStale]);
+    const store = createVisionStore({initialMode: 'live'});
+    store.applySnapshot(snapshot, 1000);
+
+    const headerHtml = renderToStaticMarkup(
+      createElement(TrustSafetyHeader, {
+        snapshot,
+        connectionState: 'connected',
+        transportMode: 'live',
+        lastUpdateLocalMs: 950,
+        activePage: 'overview',
+        selectedCameraName: camFresh.name,
+        lastError: null,
+        saving: false,
+        onSelectPage: () => {},
+        onSwitchTransport: () => {},
+        onToggleMatchLock: async () => {},
+        onSaveConfig: async () => {},
+        onTriggerFault: async () => {},
+        onDismissError: () => {},
+      }),
+    );
+    expect(headerHtml).toContain('trust-link-age');
+    expect(headerHtml).toContain('trust-uptime-val');
+    expect(headerHtml).toContain('trust-badge-clock');
+    expect(headerHtml).toContain('trust-badge-nt4');
+    expect(headerHtml).toContain('trust-badge-persistence');
+
+    const overviewHtml = renderToStaticMarkup(
+      createElement(OverviewGrid, {
+        snapshot,
+        store,
+        disabled: false,
+        onSelectCamera: () => {},
+        onUpdateCameraConfig: async () => {},
+        onIdentifyCamera: async () => {},
+        onRescanCameras: async () => {},
+        onRequestDeleteCamera: () => {},
+      }),
+    );
+    expect(overviewHtml).toContain('metric-age-val');
+    expect(overviewHtml).toContain('bandwidth-badge');
+    // Stale >= 1000 ms camera renders seconds consistently with the rAF loop (no ms <-> s flicker).
+    expect(overviewHtml).toContain('2.5 s');
+
+    const overlays: OverlayOptions = {
+      showQuads: true,
+      showCornerIndices: false,
+      showTagIds: true,
+      showRejected: false,
+      showObjects: true,
+      showCrosshair: false,
+    };
+    const tuningHtml = renderToStaticMarkup(
+      createElement(CameraTuningView, {
+        snapshot,
+        camera: camStale,
+        store,
+        disabled: false,
+        saving: false,
+        overlays,
+        selectedTagId: null,
+        onSelectCamera: () => {},
+        onSelectTag: () => {},
+        onToggleOverlay: () => {},
+        onUpdateConfig: async () => {},
+        onSaveConfig: async () => {},
+        onIdentify: async () => {},
+        onCaptureSnapshot: async () => {},
+        onOpenCopyDialog: () => {},
+        onCalibrateStart: async () => {},
+        onCalibrateCapture: async () => {},
+        onCalibrateSolve: async () => {},
+        onCalibrateCancel: async () => {},
+        onCalibrateDeleteSample: async () => {},
+        onCalibrateExportJson: async () => null,
+        onCalibrateImportJson: async () => null,
+      }),
+    );
+    expect(tuningHtml).toContain('telemetry-kpi-badge-slot');
+    expect(tuningHtml).toContain('telemetry-age-val');
+    expect(tuningHtml).toContain('2.45 s');
+
+    const fieldHtml = renderToStaticMarkup(
+      createElement(FieldFusionView, {
+        snapshot,
+        store,
+        selectedCameraKey: camFresh.stable_key,
+        selectedTagId: null,
+        onSelectCamera: () => {},
+        onOpenSetup: () => {},
+      }),
+    );
+    expect(fieldHtml).toContain('field-pose-age-badge');
+    expect(fieldHtml).toContain('num-slot-ms');
+    expect(fieldHtml).toContain('col-age-ms');
+    expect(fieldHtml).toContain('title="Camera Disagreement"');
+  });
+
+  it('keeps formatLinkUpdateAge bounded within the 24ch reserved slot across 1-digit to multi-minute values', () => {
+    const samples: [number | null, string][] = [
+      [null, 'awaiting heartbeat'],
+      [0, 'last update 0 ms ago'],
+      [42, 'last update 42 ms ago'],
+      [165, 'last update 165 ms ago'],
+      [9999, 'last update 9999 ms ago'],
+      [10_000, 'last update 10.0 s ago'],
+      [184_231, 'last update 184.2 s ago'],
+    ];
+    for (const [input, expected] of samples) {
+      const formatted = formatLinkUpdateAge(input);
+      expect(formatted).toBe(expected);
+      expect(formatted.length).toBeLessThanOrEqual(24);
+    }
+  });
+
+  it('keeps UI 100% offline-capable with zero external CDN URLs in index.html and styles.css', async () => {
+    const indexHtml = await readLocalText('../index.html');
+    expect(indexHtml).not.toMatch(/https?:\/\//i);
+    expect(stylesCss).not.toMatch(/https?:\/\//i);
+  });
+});

@@ -2,6 +2,7 @@ import {useEffect, useId, useRef, useState, type FormEvent} from 'react';
 import {
   FAULT_SCENARIOS,
   LAYOUT_SHORT_HASH_CHARS,
+  MS_PER_S,
   type AppSnapshot,
   type ConnectionState,
   type FaultScenarioId,
@@ -16,18 +17,18 @@ import {
   IconAlertTriangle,
   IconArchive,
   IconClock,
-  IconDownload,
   IconGrid,
   IconLock,
   IconMap,
   IconMoon,
   IconRefresh,
   IconSave,
+  IconSettings,
   IconSliders,
   IconSun,
+  IconTheiaMark,
   IconThermometer,
   IconUnlock,
-  IconUpload,
   IconWifi,
   IconWifiOff,
   IconXOctagon,
@@ -36,8 +37,63 @@ import {
 // Header health warning thresholds for inter-camera clock spread and live link silence.
 const CLOCK_SPREAD_WARN_MS = 50;
 const LINK_SILENCE_WARN_MS = 2000;
+// Promote long link-silence age readouts (>= 10 s) to seconds so string length stays <= 23 ch.
+const LINK_AGE_SECONDS_PROMOTE_MS = 10_000;
 
-export type ActivePage = 'overview' | 'camera' | 'field' | 'recordings';
+export function formatLinkUpdateAge(ageMs: number | null): string {
+  if (ageMs === null || !Number.isFinite(ageMs) || ageMs < 0) {
+    return 'awaiting heartbeat';
+  }
+  const roundedMs = Math.round(ageMs);
+  if (roundedMs >= LINK_AGE_SECONDS_PROMOTE_MS) {
+    return `last update ${(ageMs / MS_PER_S).toFixed(1)} s ago`;
+  }
+  return `last update ${roundedMs} ms ago`;
+}
+
+export type ActivePage = 'overview' | 'camera' | 'field' | 'recordings' | 'setup';
+
+export interface MatchLockAttemptResult {
+  ok: boolean;
+  tokenRequired?: boolean;
+}
+
+const LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+
+/**
+ * Matches EvaluateMatchLockAuth loopback semantics on the vision server:
+ * loopback connections can toggle Match Lock directly without a token prompt.
+ */
+export function isLoopbackHostname(hostname: string | null | undefined): boolean {
+  if (!hostname) return false;
+  return LOOPBACK_HOSTNAMES.has(hostname.trim().toLowerCase());
+}
+
+export function shouldPromptForMatchLockTokenBeforeRequest(
+  requiresToken: boolean | undefined,
+  hostname: string | null | undefined,
+): boolean {
+  return Boolean(requiresToken) && !isLoopbackHostname(hostname);
+}
+
+export function shouldOpenTokenDialogAfterAttempt(
+  result: boolean | MatchLockAttemptResult | void,
+): boolean {
+  return (
+    typeof result === 'object' &&
+    result !== null &&
+    result.ok === false &&
+    Boolean(result.tokenRequired)
+  );
+}
+
+function didMatchLockAttemptSucceed(
+  result: boolean | MatchLockAttemptResult | void,
+): boolean {
+  if (typeof result === 'boolean') return result;
+  if (typeof result === 'object' && result !== null) return result.ok;
+  return true;
+}
 
 interface TrustSafetyHeaderProps {
   snapshot: AppSnapshot | null;
@@ -53,10 +109,8 @@ interface TrustSafetyHeaderProps {
   onToggleMatchLock: (
     locked: boolean,
     opts?: {unlockToken?: string; confirm?: boolean},
-  ) => Promise<boolean | void>;
+  ) => Promise<boolean | MatchLockAttemptResult | void>;
   onSaveConfig: () => Promise<void>;
-  onExportConfig: () => Promise<void>;
-  onOpenImport: () => void;
   onTriggerFault: (scenario: FaultScenarioId) => Promise<void>;
   onDismissError: () => void;
 }
@@ -97,12 +151,9 @@ export function TrustSafetyHeader({
   onSwitchTransport,
   onToggleMatchLock,
   onSaveConfig,
-  onExportConfig,
-  onOpenImport,
   onTriggerFault,
   onDismissError,
 }: TrustSafetyHeaderProps) {
-  const faultSelectId = useId();
   const unlockTitleId = useId();
   const unlockTokenInputId = useId();
   const unlockDialogRef = useRef<HTMLDialogElement | null>(null);
@@ -155,18 +206,31 @@ export function TrustSafetyHeader({
 
   async function handleMatchLockClick() {
     if (!snapshot || lockBusy) return;
-    if (snapshot.match_lock_unlock_requires_token) {
+    const targetLocked = !snapshot.match_lock;
+    const hostname =
+      typeof window !== 'undefined' ? window.location.hostname : '';
+    if (
+      shouldPromptForMatchLockTokenBeforeRequest(
+        snapshot.match_lock_unlock_requires_token,
+        hostname,
+      )
+    ) {
       onDismissError();
       setUnlockToken('');
-      setPendingLockTarget(!snapshot.match_lock);
+      setPendingLockTarget(targetLocked);
       setUnlockDialogOpen(true);
       return;
     }
     setLockBusy(true);
     try {
-      const ok = await onToggleMatchLock(!snapshot.match_lock);
-      if (ok === false) {
-        // Server rejected match-lock change (e.g. 403 unlock_token_required on non-loopback)
+      const res = await onToggleMatchLock(targetLocked);
+      if (shouldOpenTokenDialogAfterAttempt(res)) {
+        // Server rejected with 403 / unlock_token_required (e.g., proxied loopback or remote client)
+        onDismissError();
+        setUnlockToken('');
+        setPendingLockTarget(targetLocked);
+        setUnlockDialogOpen(true);
+      } else if (!didMatchLockAttemptSucceed(res)) {
         setUnlockToken('');
       }
     } finally {
@@ -181,10 +245,10 @@ export function TrustSafetyHeader({
     if (!token) return;
     setLockBusy(true);
     try {
-      const ok = await onToggleMatchLock(pendingLockTarget, {
+      const res = await onToggleMatchLock(pendingLockTarget, {
         unlockToken: token,
       });
-      if (ok !== false) {
+      if (didMatchLockAttemptSucceed(res)) {
         setUnlockToken('');
         setUnlockDialogOpen(false);
       }
@@ -205,6 +269,15 @@ export function TrustSafetyHeader({
   const isLocked = Boolean(snapshot?.match_lock);
   const unsaved = Boolean(snapshot?.unsaved_changes);
   const activeFault = snapshot?.active_fault_scenario ?? 'none';
+  const activeFaultDescriptor =
+    activeFault !== 'none'
+      ? FAULT_SCENARIOS.find((sc) => sc.id === activeFault) ?? null
+      : null;
+  const activeFaultCameraName =
+    snapshot?.active_fault_camera
+      ? snapshot.cameras.find((c) => c.stable_key === snapshot.active_fault_camera)
+          ?.name ?? snapshot.active_fault_camera
+      : null;
 
   const thermalSev = health ? formatThermalSeverity(health.thermal_state) : 'neutral';
   const clockSev = !clock
@@ -228,7 +301,6 @@ export function TrustSafetyHeader({
           : nt4.connected
             ? 'warn'
             : 'fault';
-  const showFaultTester = Boolean(snapshot?.demo_mode) || transportMode === 'replay';
   const lastUpdateAgeMs =
     transportMode === 'live' && lastUpdateLocalMs !== null
       ? Math.max(0, Math.round(performance.now() - lastUpdateLocalMs))
@@ -246,12 +318,14 @@ export function TrustSafetyHeader({
 
   return (
     <header className="trust-header">
-      {/* Row 1: Identity, Primary Navigation, Mode Switch, Fault Tester, Theme, Match Lock */}
+      {/* Row 1: Identity, Primary Navigation, Theme, Match Lock */}
       <div className="header-top-row">
         <div className="brand-block">
-          <span className="brand-mark" aria-hidden="true">AT</span>
+          <span className="brand-mark" aria-hidden="true">
+            <IconTheiaMark size={18} />
+          </span>
           <div>
-            <h1 className="brand-title">FRC Vision Console</h1>
+            <h1 className="brand-title">Theia</h1>
           </div>
         </div>
 
@@ -294,53 +368,18 @@ export function TrustSafetyHeader({
               Recordings ({snapshot?.recording.frames_written ?? 0})
             </span>
           </button>
+          <button
+            type="button"
+            className={`nav-btn ${activePage === 'setup' ? 'nav-btn-active' : ''}`}
+            aria-current={activePage === 'setup' ? 'page' : undefined}
+            onClick={() => onSelectPage('setup')}
+          >
+            <IconSettings size={16} />
+            <span>Setup &amp; Testing</span>
+          </button>
         </nav>
 
         <div className="header-controls">
-          <div
-            className="segmented-toggle"
-            role="group"
-            aria-label="Data source mode"
-          >
-            <button
-              type="button"
-              className="seg-btn"
-              aria-pressed={transportMode === 'live'}
-              onClick={() => onSwitchTransport('live')}
-            >
-              Live Server
-            </button>
-            <button
-              type="button"
-              className="seg-btn"
-              aria-pressed={transportMode === 'replay'}
-              onClick={() => onSwitchTransport('replay')}
-            >
-              Recorded Replay
-            </button>
-          </div>
-
-          {showFaultTester && (
-            <div className="fault-tester">
-              <label htmlFor={faultSelectId}>Fault Test</label>
-              <select
-                id={faultSelectId}
-                className={activeFault !== 'none' ? 'fault-active-select' : undefined}
-                value={activeFault}
-                disabled={isLocked}
-                onChange={(e) =>
-                  void onTriggerFault(e.target.value as FaultScenarioId)
-                }
-              >
-                {FAULT_SCENARIOS.map((sc) => (
-                  <option key={sc.id} value={sc.id}>
-                    {sc.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-
           <button
             type="button"
             className="btn btn-compact"
@@ -367,9 +406,10 @@ export function TrustSafetyHeader({
       {/* Row 2: Persistent Trust & Safety Strip */}
       <div className="trust-strip" aria-label="System trust and safety telemetry">
         {/* Link Liveness */}
-        <div className="trust-cell">
+        <div className="trust-cell trust-cell-link">
           <span className="trust-cell-label">Link</span>
           <StatusBadge
+            className="trust-badge-link"
             severity={linkSev}
             label={
               transportMode === 'replay'
@@ -384,10 +424,8 @@ export function TrustSafetyHeader({
             }
           />
           {transportMode === 'live' && (
-            <span className="trust-cell-mono">
-              {lastUpdateAgeMs !== null
-                ? `last update ${lastUpdateAgeMs} ms ago`
-                : 'awaiting heartbeat'}
+            <span className="trust-cell-mono trust-link-age">
+              {formatLinkUpdateAge(lastUpdateAgeMs)}
             </span>
           )}
         </div>
@@ -401,17 +439,21 @@ export function TrustSafetyHeader({
         )}
 
         {/* System Health */}
-        <div className="trust-cell">
+        <div className="trust-cell trust-cell-uptime">
           <IconThermometer size={13} />
           <span className="trust-cell-label">Up</span>
-          <span className="trust-cell-mono">
+          <span className="trust-cell-mono trust-uptime-val trust-uptime-os">
             {health ? formatDuration(health.os_uptime_s) : '—'}
           </span>
           <span className="text-muted" aria-hidden="true">/</span>
-          <span className="trust-cell-mono" title="Vision process uptime">
+          <span
+            className="trust-cell-mono trust-uptime-val trust-uptime-proc"
+            title="Vision process uptime"
+          >
             {health ? formatDuration(health.process_uptime_s) : '—'}
           </span>
           <StatusBadge
+            className="trust-badge-thermal"
             severity={thermalSev}
             label={health ? `${health.thermal_state}` : '—'}
           />
@@ -421,10 +463,11 @@ export function TrustSafetyHeader({
         </div>
 
         {/* NetworkTables 4.1 */}
-        <div className="trust-cell">
+        <div className="trust-cell trust-cell-nt4">
           {nt4?.connected ? <IconWifi size={15} /> : <IconWifiOff size={15} />}
           <span className="trust-cell-label">NT4</span>
           <StatusBadge
+            className="trust-badge-nt4"
             severity={nt4Sev}
             label={
               !nt4
@@ -440,7 +483,7 @@ export function TrustSafetyHeader({
                       : 'Disconnected'
             }
           />
-          <span className="trust-cell-mono">
+          <span className="trust-cell-mono trust-nt4-addr">
             {nt4?.resolved_address || '—'}
           </span>
           {nt4 && nt4.team_number > 0 && (
@@ -449,10 +492,11 @@ export function TrustSafetyHeader({
         </div>
 
         {/* Clock Sync */}
-        <div className="trust-cell">
+        <div className="trust-cell trust-cell-clock">
           <IconClock size={15} />
           <span className="trust-cell-label">Clock</span>
           <StatusBadge
+            className="trust-badge-clock"
             severity={clockSev}
             label={
               !clock
@@ -467,7 +511,7 @@ export function TrustSafetyHeader({
         {/* Field Layout Version & Short Hash */}
         {field && (
           <div
-            className="trust-cell"
+            className="trust-cell trust-cell-field"
             title={
               fieldFullSha
                 ? `${field.name}${fieldVersion ? ` (v${fieldVersion})` : ''} · SHA-256: ${fieldFullSha}`
@@ -476,7 +520,7 @@ export function TrustSafetyHeader({
           >
             <IconMap size={14} />
             <span className="trust-cell-label">Field</span>
-            <span className="trust-cell-mono">
+            <span className="trust-cell-mono trust-field-hash">
               {fieldVersion ? `v${fieldVersion}` : '—'}
               {fieldShortHash ? ` · ${fieldShortHash}` : ''}
             </span>
@@ -486,9 +530,17 @@ export function TrustSafetyHeader({
         {/* Persistence Bar */}
         <div className="trust-cell trust-cell-persistence">
           {unsaved ? (
-            <StatusBadge severity="warn" label="Unsaved changes" />
+            <StatusBadge
+              className="trust-badge-persistence"
+              severity="warn"
+              label="Unsaved changes"
+            />
           ) : (
-            <StatusBadge severity="ok" label="Saved" />
+            <StatusBadge
+              className="trust-badge-persistence"
+              severity="ok"
+              label="Saved"
+            />
           )}
           <button
             type="button"
@@ -500,30 +552,10 @@ export function TrustSafetyHeader({
             <IconSave size={13} />
             <span>{saving ? 'Saving…' : 'Save to Mac mini'}</span>
           </button>
-          <button
-            type="button"
-            className="btn btn-trust"
-            aria-label="Export configuration JSON"
-            disabled={!snapshot}
-            onClick={() => void onExportConfig()}
-          >
-            <IconDownload size={13} />
-            <span>Export JSON</span>
-          </button>
-          <button
-            type="button"
-            className="btn btn-trust"
-            aria-label="Import configuration JSON"
-            disabled={!snapshot || isLocked}
-            onClick={onOpenImport}
-          >
-            <IconUpload size={13} />
-            <span>Import JSON</span>
-          </button>
         </div>
       </div>
 
-      {/* Unmistakable Persistent Simulated Replay / --demo Banners */}
+      {/* Unmistakable Persistent Simulated Replay / Server --replay / --demo / Active Fault Banners */}
       {transportMode === 'replay' && (
         <div className="global-banner global-banner-warn" role="alert">
           <div className="banner-lead">
@@ -537,8 +569,19 @@ export function TrustSafetyHeader({
             className="btn btn-compact"
             onClick={() => onSwitchTransport('live')}
           >
-            Switch to Live Server
+            Return to Live Server
           </button>
+        </div>
+      )}
+
+      {snapshot?.replay_mode === true && (
+        <div className="global-banner global-banner-warn" role="alert">
+          <div className="banner-lead">
+            <IconAlertTriangle size={18} />
+            <span>
+              SERVER REPLAY MODE (--replay) — Reading recorded frames from disk. NetworkTables 4 publishing is locked out unless explicitly overridden.
+            </span>
+          </div>
         </div>
       )}
 
@@ -550,6 +593,27 @@ export function TrustSafetyHeader({
               SIMULATED (--demo) — Synthetic camera &amp; field telemetry active (NOT live robot hardware)
             </span>
           </div>
+        </div>
+      )}
+
+      {activeFault !== 'none' && (
+        <div className="global-banner global-banner-warn" role="alert">
+          <div className="banner-lead">
+            <IconAlertTriangle size={18} />
+            <span>
+              INJECTED FAULT ACTIVE —{' '}
+              {activeFaultDescriptor ? activeFaultDescriptor.label : activeFault}
+              {activeFaultCameraName ? ` (${activeFaultCameraName})` : ''}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="btn btn-compact"
+            disabled={isLocked}
+            onClick={() => void onTriggerFault('none')}
+          >
+            Clear Fault
+          </button>
         </div>
       )}
 
@@ -607,7 +671,7 @@ export function TrustSafetyHeader({
           <button
             type="button"
             className="btn btn-compact"
-            onClick={() => onSelectPage('field')}
+            onClick={() => onSelectPage('setup')}
           >
             Check NT4 Settings
           </button>

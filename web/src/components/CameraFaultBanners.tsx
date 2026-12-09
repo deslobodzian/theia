@@ -1,4 +1,6 @@
+import type {ReactNode} from 'react';
 import {
+  MS_PER_S,
   STALE_FRAME_THRESHOLD_MS,
   type CameraState,
   type FaultScenarioId,
@@ -31,6 +33,24 @@ export function formatDuration(seconds: number): string {
   if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m`;
   if (m > 0) return `${m}m ${String(s).padStart(2, '0')}s`;
   return `${s}s`;
+}
+
+/**
+ * Formats live camera/pose age consistently across both React renders and
+ * requestAnimationFrame DOM updates so values never flicker between ms and s.
+ */
+export function formatFrameAge(
+  ageMs: number,
+  enabled: boolean,
+  secondsDecimals = 1,
+): string {
+  if (!enabled) return 'Paused';
+  if (!Number.isFinite(ageMs) || ageMs < 0) return '—';
+  const roundedMs = Math.round(ageMs);
+  if (roundedMs >= MS_PER_S) {
+    return `${(ageMs / MS_PER_S).toFixed(secondsDecimals)} s`;
+  }
+  return `${roundedMs} ms`;
 }
 
 export function formatThermalSeverity(state: ThermalState): 'ok' | 'warn' | 'fault' {
@@ -263,7 +283,7 @@ export function collectCameraAlerts(
       id: 'unknown_tags',
       severity: 'fault',
       title: `Unknown AprilTags Detected (${unknownIds.map((id) => `#${id}`).join(', ')}) — Wrong Field Layout?`,
-      detail: `Tags detected are NOT in the loaded field layout "${fieldName}". Verify the correct FRC field layout is selected in the Field & Fusion view.`,
+      detail: `Tags detected are NOT in the loaded field layout "${fieldName}". Verify the correct FRC field layout is selected in Setup & Testing.`,
     });
   }
 
@@ -299,16 +319,25 @@ export function collectCameraAlerts(
 export function StatusBadge({
   severity,
   label,
+  className,
+  title,
 }: {
   severity: 'ok' | 'warn' | 'fault' | 'primary' | 'neutral';
-  label: string;
+  label: ReactNode;
+  className?: string;
+  title?: string;
 }) {
   return (
-    <span className={`badge badge-${severity}`}>
+    <span
+      className={
+        className ? `badge badge-${severity} ${className}` : `badge badge-${severity}`
+      }
+      title={title}
+    >
       {severity === 'ok' && <IconCheckCircle size={13} />}
       {severity === 'warn' && <IconAlertTriangle size={13} />}
       {severity === 'fault' && <IconXOctagon size={13} />}
-      <span>{label}</span>
+      <span className="badge-label">{label}</span>
     </span>
   );
 }

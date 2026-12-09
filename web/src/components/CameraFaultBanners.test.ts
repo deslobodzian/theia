@@ -1,5 +1,9 @@
 import {describe, expect, it} from 'vitest';
-import {collectCameraAlerts, getCameraStatusDisplay} from './CameraFaultBanners';
+import {
+  collectCameraAlerts,
+  formatFrameAge,
+  getCameraStatusDisplay,
+} from './CameraFaultBanners';
 import type {CameraState} from '../types';
 
 function makeCamera(overrides: Partial<CameraState> = {}): CameraState {
@@ -281,5 +285,20 @@ describe('CameraFaultBanners paused-stream & unknown-status trust signals', () =
         (a) => a.id === 'calibration_unknown_rms',
       ),
     ).toBe(false);
+  });
+
+  it('formats frame age consistently across sub-second ms, rounding boundaries, seconds, disabled, and invalid values', () => {
+    expect(formatFrameAge(14, false, 1)).toBe('Paused');
+    expect(formatFrameAge(14, false, 2)).toBe('Paused');
+    expect(formatFrameAge(Number.NaN, true, 1)).toBe('—');
+    expect(formatFrameAge(-5, true, 1)).toBe('—');
+    expect(formatFrameAge(0, true, 1)).toBe('0 ms');
+    expect(formatFrameAge(14.4, true, 1)).toBe('14 ms');
+    expect(formatFrameAge(999.4, true, 1)).toBe('999 ms');
+    // Rounding boundary: 999.6 ms must promote to seconds instead of displaying 1000 ms.
+    expect(formatFrameAge(999.6, true, 1)).toBe('1.0 s');
+    expect(formatFrameAge(999.6, true, 2)).toBe('1.00 s');
+    expect(formatFrameAge(2450, true, 1)).toBe('2.5 s');
+    expect(formatFrameAge(2450, true, 2)).toBe('2.45 s');
   });
 });

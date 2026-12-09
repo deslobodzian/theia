@@ -2,6 +2,8 @@ import {useEffect, useId, useMemo, useRef, useState, type FormEvent} from 'react
 import {
   BANDWIDTH_FAULT_RATIO,
   BANDWIDTH_WARN_RATIO,
+  MAX_LATENCY_OFFSET_MS,
+  MIN_LATENCY_OFFSET_MS,
   resolveCapabilityBounds,
   type CameraConfigPatch,
   type CameraMode,
@@ -75,6 +77,9 @@ export function CaptureStreamTab({
   const maxFpsId = useId();
   const qualityId = useId();
   const streamEnabledId = useId();
+  const latencyOffsetId = useId();
+  const latencyOffsetHintId = useId();
+  const latencyOffsetErrId = useId();
 
   const {
     minExposureMs: minExpMs,
@@ -96,6 +101,17 @@ export function CaptureStreamTab({
   );
   const [maxFpsDraft, setMaxFpsDraft] = useState(camera.stream.max_fps);
   const [qualityDraft, setQualityDraft] = useState(camera.stream.quality);
+  const currentLatencyOffsetMs =
+    typeof camera.latency_offset_ms === 'number' &&
+    Number.isFinite(camera.latency_offset_ms)
+      ? camera.latency_offset_ms
+      : 0;
+  const [latencyOffsetDraft, setLatencyOffsetDraft] = useState(() =>
+    String(currentLatencyOffsetMs),
+  );
+  const [latencyOffsetError, setLatencyOffsetError] = useState<string | null>(
+    null,
+  );
   const draggingFieldRef = useRef<'exp' | 'gain' | 'fps' | 'quality' | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -149,6 +165,11 @@ export function CaptureStreamTab({
     }
   }, [camera.stable_key, camera.stream.quality]);
 
+  useEffect(() => {
+    setLatencyOffsetDraft(String(currentLatencyOffsetMs));
+    setLatencyOffsetError(null);
+  }, [camera.stable_key, currentLatencyOffsetMs]);
+
   async function runPatch(patch: CameraConfigPatch) {
     setBusy(true);
     try {
@@ -163,6 +184,25 @@ export function CaptureStreamTab({
     const trimmed = nameInput.trim();
     if (!trimmed || trimmed === camera.name) return;
     void runPatch({name: trimmed});
+  }
+
+  function handleLatencyOffsetSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (disabled || busy) return;
+    const raw = latencyOffsetDraft.trim();
+    const parsed = raw === '' ? Number.NaN : Number(raw);
+    if (
+      !Number.isFinite(parsed) ||
+      parsed < MIN_LATENCY_OFFSET_MS ||
+      parsed > MAX_LATENCY_OFFSET_MS
+    ) {
+      setLatencyOffsetError(
+        `Latency offset must be a finite number between ${MIN_LATENCY_OFFSET_MS} and ${MAX_LATENCY_OFFSET_MS} ms.`,
+      );
+      return;
+    }
+    setLatencyOffsetError(null);
+    void runPatch({latency_offset_ms: parsed});
   }
 
   const currentModeKey = modeOptionKey(camera.requested_mode);
@@ -345,6 +385,63 @@ export function CaptureStreamTab({
             </tr>
           </tbody>
         </table>
+      </fieldset>
+
+      {/* Timestamp Latency Calibration */}
+      <fieldset className="fieldset-box">
+        <legend>Timestamp Latency Offset</legend>
+
+        <form onSubmit={handleLatencyOffsetSubmit} noValidate className="field-group">
+          <div className="field-label">
+            <label htmlFor={latencyOffsetId}>Manual Latency Offset (ms)</label>
+            <span className="badge badge-neutral mono">
+              {currentLatencyOffsetMs.toFixed(1)} ms
+            </span>
+          </div>
+          <span id={latencyOffsetHintId} className="field-hint">
+            Range {MIN_LATENCY_OFFSET_MS} to +{MAX_LATENCY_OFFSET_MS} ms. Positive values subtract extra USB/ISP transport delay so published pose timestamps match true exposure midpoint.
+          </span>
+          <div className="row-wrap">
+            <input
+              id={latencyOffsetId}
+              name="latency_offset_ms"
+              type="number"
+              step="any"
+              min={MIN_LATENCY_OFFSET_MS}
+              max={MAX_LATENCY_OFFSET_MS}
+              className="field-input field-input-mono"
+              style={{flex: '1 1 140px'}}
+              value={latencyOffsetDraft}
+              aria-describedby={
+                latencyOffsetError
+                  ? `${latencyOffsetHintId} ${latencyOffsetErrId}`
+                  : latencyOffsetHintId
+              }
+              aria-invalid={latencyOffsetError ? 'true' : undefined}
+              disabled={disabled || busy}
+              onChange={(e) => {
+                setLatencyOffsetDraft(e.target.value);
+                if (latencyOffsetError) setLatencyOffsetError(null);
+              }}
+            />
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={disabled || busy}
+            >
+              Apply Offset
+            </button>
+          </div>
+          {latencyOffsetError && (
+            <p
+              id={latencyOffsetErrId}
+              className="field-hint text-fault"
+              role="alert"
+            >
+              {latencyOffsetError}
+            </p>
+          )}
+        </form>
       </fieldset>
 
       {/* Exposure & Gain (Honest AVFoundation capability check — NEVER show a dead slider!) */}

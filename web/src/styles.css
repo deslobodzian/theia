@@ -226,7 +226,7 @@
     font-variant-numeric: tabular-nums;
   }
 
-  :where(a:any-link, button, input, select, textarea, [tabindex='0']):focus-visible {
+  :where(a:any-link, button, input, select, textarea, summary, [tabindex='0']):focus-visible {
     outline: 3px solid var(--primary);
     outline-offset: 2px;
   }
@@ -292,15 +292,15 @@
     }
   }
 
-  .field-layout {
+  .setup-grid-2 {
     display: grid;
-    grid-template-columns: minmax(0, 1.65fr) minmax(320px, 430px);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: var(--sp-4);
     align-items: start;
   }
 
-  @media (max-width: 1080px) {
-    .field-layout {
+  @media (max-width: 960px) {
+    .setup-grid-2 {
       grid-template-columns: minmax(0, 1fr);
     }
   }
@@ -442,6 +442,7 @@
     white-space: nowrap;
     flex: none;
     position: relative;
+    font-variant-numeric: tabular-nums;
   }
 
   .nav-btn:hover:not(:disabled) {
@@ -502,46 +503,6 @@
     color: var(--surface);
   }
 
-  .fault-tester {
-    display: flex;
-    flex-wrap: nowrap;
-    align-items: center;
-    gap: 6px;
-    max-inline-size: 100%;
-    min-inline-size: 0;
-  }
-
-  .fault-tester label {
-    font-size: 0.74rem;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: var(--ink-muted);
-    white-space: nowrap;
-    flex-shrink: 0;
-  }
-
-  .fault-tester select {
-    min-block-size: 44px;
-    padding: 0 var(--sp-2);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-sm);
-    background-color: var(--surface);
-    color: var(--ink);
-    font-size: 0.82rem;
-    font-weight: 600;
-    inline-size: 195px;
-    max-inline-size: 100%;
-    min-inline-size: 0;
-    text-overflow: ellipsis;
-  }
-
-  .fault-tester select.fault-active-select {
-    border-color: var(--fault);
-    background-color: var(--fault-bg);
-    color: var(--fault-ink);
-  }
-
   /* Match Lock Button */
   .match-lock-btn {
     display: inline-flex;
@@ -585,7 +546,7 @@
 
   .trust-cell {
     display: flex;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     align-items: center;
     gap: 4px;
     padding: 2px 6px;
@@ -596,6 +557,11 @@
     min-block-size: 44px;
     min-inline-size: 0;
     max-inline-size: 100%;
+    flex-shrink: 0;
+  }
+
+  .trust-cell > svg {
+    flex-shrink: 0;
   }
 
   .trust-cell-label {
@@ -604,19 +570,78 @@
     text-transform: uppercase;
     letter-spacing: 0.03em;
     color: var(--ink-muted);
+    white-space: nowrap;
+    flex-shrink: 0;
   }
 
   .trust-cell-mono {
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
     font-weight: 600;
-    overflow-wrap: anywhere;
+    white-space: nowrap;
+  }
+
+  /* Reserved ch widths prevent live age, uptime, clock spread, and status ticks from shifting siblings */
+  .trust-link-age {
+    display: inline-block;
+    min-inline-size: min(24ch, calc(100dvw - 32px));
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .trust-uptime-val {
+    display: inline-block;
+    min-inline-size: 8ch;
+    white-space: nowrap;
+  }
+
+  .trust-uptime-os {
+    text-align: end;
+  }
+
+  .trust-uptime-proc {
+    text-align: start;
+  }
+
+  .trust-nt4-addr,
+  .trust-field-hash {
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .trust-badge-link {
+    min-inline-size: min(calc(13ch + 32px), calc(100dvw - 32px));
+    justify-content: center;
+  }
+
+  .trust-badge-thermal {
+    min-inline-size: min(calc(9ch + 32px), calc(100dvw - 32px));
+    justify-content: center;
+  }
+
+  .trust-badge-nt4 {
+    min-inline-size: min(calc(14ch + 32px), calc(100dvw - 32px));
+    justify-content: center;
+  }
+
+  .trust-badge-clock {
+    min-inline-size: min(calc(21ch + 32px), calc(100dvw - 32px));
+    justify-content: flex-start;
+  }
+
+  .trust-badge-persistence {
+    min-inline-size: min(calc(16ch + 32px), calc(100dvw - 32px));
+    justify-content: center;
   }
 
   .trust-cell-persistence {
     margin-inline-start: auto;
     display: flex;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     align-items: center;
     gap: 4px;
   }
@@ -631,6 +656,7 @@
     padding: 2px 5px;
     font-size: 0.7rem;
     gap: 3px;
+    flex-shrink: 0;
   }
 
   @media (max-width: 1200px) {
@@ -642,6 +668,22 @@
   @media (max-width: 640px) {
     .trust-cell {
       flex: 1 1 100%;
+      flex-wrap: wrap;
+      flex-shrink: 1;
+    }
+    .trust-cell-persistence {
+      flex-wrap: wrap;
+    }
+    .trust-cell-mono {
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+    .trust-link-age {
+      min-inline-size: min(24ch, 100%);
+      white-space: nowrap;
+    }
+    .trust-uptime-val {
+      white-space: nowrap;
     }
     .primary-nav {
       inline-size: 100%;
@@ -654,14 +696,6 @@
     }
     .header-controls {
       inline-size: 100%;
-    }
-    .fault-tester {
-      inline-size: 100%;
-    }
-    .fault-tester select {
-      flex: 1 1 0;
-      inline-size: 0;
-      max-inline-size: 100%;
     }
   }
 
@@ -676,6 +710,7 @@
     border-block-end: 2px solid currentColor;
     font-weight: 600;
     font-size: 0.9rem;
+    font-variant-numeric: tabular-nums;
   }
 
   .global-banner-lock {
@@ -760,11 +795,13 @@
     font-weight: 700;
     display: block;
     margin-block-end: 2px;
+    font-variant-numeric: tabular-nums;
   }
 
   .alert-detail {
     font-size: 0.84rem;
     line-height: 1.4;
+    font-variant-numeric: tabular-nums;
   }
 
   /* Semantic Status Badges (ALWAYS icon + text) */
@@ -782,6 +819,19 @@
     white-space: nowrap;
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
+    max-inline-size: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .badge > svg {
+    flex-shrink: 0;
+  }
+
+  .badge-label {
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .badge-ok {
@@ -917,6 +967,7 @@
     font-weight: 700;
     letter-spacing: -0.01em;
     line-height: 1.25;
+    font-variant-numeric: tabular-nums;
   }
 
   .section-subheading {
@@ -959,6 +1010,7 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
+    min-inline-size: 16ch;
   }
 
   .kpi-focal-label {
@@ -967,6 +1019,10 @@
     text-transform: uppercase;
     letter-spacing: 0.05em;
     color: var(--ink-muted);
+    min-inline-size: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .kpi-focal-value {
@@ -976,6 +1032,7 @@
     font-weight: 800;
     line-height: 1.1;
     color: var(--ink);
+    white-space: nowrap;
   }
 
   .kpi-focal-unit {
@@ -983,6 +1040,43 @@
     font-weight: 600;
     color: var(--ink-muted);
     margin-inline-start: 4px;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .bandwidth-bar-actions {
+    align-items: center;
+    gap: var(--sp-3);
+  }
+
+  .bandwidth-meter-block {
+    inline-size: min(360px, 100%);
+    max-inline-size: 100%;
+  }
+
+  .bandwidth-meter-block .meter-track {
+    inline-size: 100%;
+  }
+
+  .bandwidth-meter-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-2);
+    flex-wrap: nowrap;
+    min-inline-size: 0;
+  }
+
+  .bandwidth-badge {
+    min-inline-size: min(calc(17ch + 40px), 100%);
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  @media (max-width: 460px) {
+    .bandwidth-meter-header {
+      flex-wrap: wrap;
+    }
   }
 
   .meter-track {
@@ -1016,21 +1110,23 @@
     flex-direction: column;
     overflow: hidden;
     min-inline-size: 0;
+    contain: layout style;
   }
 
+  /* Keep border-width constant (1px) and draw emphasis via inset box-shadow so stale transitions never shift cards */
   .cam-card-fault {
     border-color: var(--fault);
-    border-width: 2px;
+    box-shadow: inset 0 0 0 1px var(--fault);
   }
 
   .cam-card-warn {
     border-color: var(--warn);
-    border-width: 2px;
+    box-shadow: inset 0 0 0 1px var(--warn);
   }
 
   .cam-card-identify {
     border-color: var(--primary);
-    border-width: 2px;
+    box-shadow: inset 0 0 0 1px var(--primary);
   }
 
   .cam-card-header {
@@ -1066,14 +1162,10 @@
     color: var(--ink-muted);
     min-inline-size: 0;
     max-inline-size: 100%;
-    overflow-wrap: anywhere;
-    line-height: 1.3;
-  }
-
-  .badge {
-    max-inline-size: 100%;
+    white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    line-height: 1.3;
   }
 
   .cam-thumb-button {
@@ -1130,6 +1222,9 @@
     text-transform: uppercase;
     letter-spacing: 0.04em;
     color: var(--ink-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .metric-val {
@@ -1137,12 +1232,26 @@
     font-variant-numeric: tabular-nums;
     font-size: 0.96rem;
     font-weight: 700;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .metric-sub {
     font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
     font-size: 0.72rem;
     color: var(--ink-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .metric-age-val {
+    display: inline-block;
+    min-inline-size: 7ch;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
 
   .cam-card-alerts {
@@ -1150,6 +1259,19 @@
     display: flex;
     flex-direction: column;
     gap: var(--sp-1);
+  }
+
+  .cam-card-alerts .alert-banner {
+    flex-wrap: nowrap;
+    align-items: flex-start;
+    padding: 6px 8px;
+    font-size: 0.8rem;
+  }
+
+  .cam-card-alerts .alert-title {
+    flex: 1 1 0;
+    min-inline-size: 0;
+    margin: 0;
   }
 
   .cam-card-footer {
@@ -1196,6 +1318,11 @@
     color: var(--primary-contrast);
   }
 
+  .cam-switch-btn .badge {
+    min-inline-size: calc(10ch + 40px);
+    justify-content: center;
+  }
+
   /* Primary Camera Viewport & Telemetry Strip */
   .viewport-frame {
     position: relative;
@@ -1215,8 +1342,9 @@
 
   .telemetry-bar {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(145px, 100%), 1fr));
     gap: var(--sp-2);
+    align-items: stretch;
   }
 
   .telemetry-kpi {
@@ -1227,19 +1355,41 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
+    min-inline-size: 0;
+    contain: layout style;
+  }
+
+  .telemetry-kpi-badge-slot {
+    display: flex;
+    align-items: center;
+    min-block-size: max(22px, calc(clamp(1.05rem, 1.35vw, 1.35rem) * 1.15));
+    min-inline-size: 0;
   }
 
   .telemetry-kpi .badge {
-    white-space: normal;
+    white-space: nowrap;
+    max-inline-size: 100%;
+    font-size: 0.7rem;
+    padding: 2px 6px;
     line-height: 1.2;
   }
 
   .telemetry-kpi-val {
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
-    font-size: 1.45rem;
+    font-size: clamp(1.05rem, 1.35vw, 1.35rem);
     font-weight: 800;
     line-height: 1.15;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .telemetry-age-val {
+    display: inline-block;
+    min-inline-size: 7ch;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
 
   .telemetry-kpi-warn {
@@ -1416,6 +1566,126 @@
     cursor: not-allowed;
   }
 
+  .field-select.fault-active-select {
+    border-color: var(--fault);
+    background-color: var(--fault-bg);
+    color: var(--fault-ink);
+  }
+
+  /* Setup & Testing View: Diagnostics & Quarantined Simulation Controls */
+  .diag-compact-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-1);
+    padding: var(--sp-2);
+    background-color: var(--surface-alt);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    font-size: 0.8rem;
+  }
+
+  .diag-compact-row {
+    display: grid;
+    grid-template-columns: minmax(72px, auto) minmax(0, 1fr);
+    gap: var(--sp-2);
+    align-items: baseline;
+  }
+
+  .diag-compact-row dt {
+    font-size: 0.7rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--ink-muted);
+    white-space: nowrap;
+  }
+
+  .diagnostics-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+    gap: var(--sp-2);
+  }
+
+  .diag-item {
+    background-color: var(--surface-alt);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: var(--sp-2) var(--sp-3);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-inline-size: 0;
+  }
+
+  .diag-item-wide {
+    grid-column: 1 / -1;
+  }
+
+  .diag-item dt {
+    font-size: 0.7rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--ink-muted);
+  }
+
+  .diag-item dd {
+    font-size: 0.86rem;
+    font-weight: 600;
+    color: var(--ink);
+    min-inline-size: 0;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .diag-wrap-value {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  .panel-testing-quarantine {
+    border-color: var(--warn);
+    border-inline-start-width: 4px;
+    background-color: var(--surface);
+    background-color: color-mix(in srgb, var(--warn-bg) 28%, var(--surface));
+  }
+
+  .testing-disclosure {
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    background-color: var(--surface);
+    min-inline-size: 0;
+  }
+
+  .testing-disclosure[open] {
+    border-color: var(--warn);
+  }
+
+  .testing-disclosure-summary {
+    padding: var(--sp-2) var(--sp-3);
+    min-block-size: 44px;
+    display: list-item;
+    line-height: 28px;
+    font-weight: 700;
+    font-size: 0.88rem;
+    color: var(--ink);
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .testing-disclosure-summary:hover {
+    background-color: var(--surface-alt);
+  }
+
+  .testing-disclosure-summary:focus-visible {
+    outline: 3px solid var(--primary);
+    outline-offset: 2px;
+  }
+
+  .testing-disclosure-body {
+    padding: var(--sp-3);
+    border-block-start: 1px solid var(--border);
+  }
+
   .grid-2 {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1447,6 +1717,13 @@
     padding: 6px var(--sp-2);
     border-block-end: 1px solid var(--border);
     text-align: start;
+  }
+
+  .readback-table th:nth-child(1),
+  .readback-table td:nth-child(1),
+  .readback-table th:nth-child(2),
+  .readback-table td:nth-child(2) {
+    white-space: nowrap;
   }
 
   .readback-table th {
@@ -1662,6 +1939,7 @@
   .field-canvas-stage {
     inline-size: 100%;
     aspect-ratio: 16.54 / 8.8;
+    max-block-size: min(560px, 60dvh);
     background-color: var(--surface-alt);
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-sm);
@@ -1678,6 +1956,19 @@
     display: inline-block;
     vertical-align: middle;
     flex-shrink: 0;
+  }
+
+  .field-pose-age-badge {
+    min-inline-size: min(calc(21ch + 40px), calc(100dvw - 48px));
+    justify-content: flex-start;
+  }
+
+  .num-slot-ms {
+    display: inline-block;
+    min-inline-size: 8ch;
+    text-align: end;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
 
   /* Responsive Data Tables (per Modern Web Guidance) */
@@ -1726,6 +2017,54 @@
     white-space: nowrap;
   }
 
+  /* Set both inline-size (honored by WebKit/Safari on table-cell per CSS 2.2 §17.5.2.2) and min-inline-size */
+  .col-pose-val {
+    inline-size: 9ch;
+    min-inline-size: 9ch;
+  }
+
+  .col-age-ms {
+    inline-size: 10ch;
+    min-inline-size: 10ch;
+  }
+
+  .col-trust {
+    inline-size: calc(23ch + 68px);
+    min-inline-size: calc(23ch + 68px);
+  }
+
+  .col-trust .table-inline-group {
+    min-inline-size: calc(23ch + 44px);
+  }
+
+  .col-trust > .badge {
+    min-inline-size: calc(21ch + 40px);
+    justify-content: flex-start;
+  }
+
+  .col-fusion {
+    inline-size: calc(13ch + 64px);
+    min-inline-size: calc(13ch + 64px);
+  }
+
+  .col-fusion > .badge {
+    min-inline-size: calc(13ch + 40px);
+    justify-content: center;
+  }
+
+  .table-inline-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+  }
+
+  .col-tag-count {
+    display: inline-block;
+    min-inline-size: 2ch;
+    text-align: end;
+  }
+
   .data-table thead th {
     font-size: 0.74rem;
     text-transform: uppercase;
@@ -1770,6 +2109,14 @@
     .data-table-responsive th,
     .data-table-responsive td {
       display: block;
+      inline-size: auto;
+      min-inline-size: 0;
+    }
+
+    .data-table-responsive .col-trust .table-inline-group,
+    .data-table-responsive .col-trust > .badge,
+    .data-table-responsive .col-fusion > .badge {
+      min-inline-size: 0;
     }
 
     .data-table-responsive thead {
@@ -1936,7 +2283,8 @@
     .panel,
     .cam-card,
     .alert-banner,
-    .btn {
+    .btn,
+    .testing-disclosure {
       border: 1px solid CanvasText;
     }
     .nav-btn-active::after,

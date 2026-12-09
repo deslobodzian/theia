@@ -7,7 +7,6 @@ import {
   DEFAULT_BANDWIDTH_CAP_KBPS,
   DEFAULT_THUMB_HEIGHT_PX,
   DEFAULT_THUMB_WIDTH_PX,
-  MS_PER_S,
   STALE_FRAME_THRESHOLD_MS,
   type AppSnapshot,
   type CameraConfigPatch,
@@ -15,6 +14,7 @@ import {
 } from '../types';
 import {
   collectCameraAlerts,
+  formatFrameAge,
   getCameraStatusDisplay,
   getPoseTrustDisplay,
   StatusBadge,
@@ -99,13 +99,7 @@ function CameraOverviewCard({
       const ageMs = store.computedFrameAgeMs(cam.stable_key, nowMs);
 
       if (ageSpanRef.current) {
-        if (!cam.enabled) {
-          ageSpanRef.current.textContent = 'Paused';
-        } else if (ageMs >= MS_PER_S) {
-          ageSpanRef.current.textContent = `${(ageMs / MS_PER_S).toFixed(1)} s`;
-        } else {
-          ageSpanRef.current.textContent = `${Math.round(ageMs)} ms`;
-        }
+        ageSpanRef.current.textContent = formatFrameAge(ageMs, cam.enabled, 1);
       }
 
       const canvas = canvasRef.current;
@@ -199,7 +193,10 @@ function CameraOverviewCard({
           <span className="metric-val">
             {camera.enabled ? `${camera.actual_fps.toFixed(1)} fps` : 'Disabled'}
           </span>
-          <span className="metric-sub">
+          <span
+            className="metric-sub"
+            title={`Req ${camera.requested_mode.width}x${camera.requested_mode.height}@${camera.requested_mode.fps}${modeFlagged ? ' MISMATCH' : ''}`}
+          >
             Req {camera.requested_mode.width}x{camera.requested_mode.height}@{camera.requested_mode.fps}
             {modeFlagged ? ' MISMATCH' : ''}
           </span>
@@ -212,8 +209,8 @@ function CameraOverviewCard({
           </span>
           <span className="metric-sub">
             Age:{' '}
-            <span ref={ageSpanRef}>
-              {camera.enabled ? `${Math.round(liveAgeMs)} ms` : 'Paused'}
+            <span ref={ageSpanRef} className="metric-age-val">
+              {formatFrameAge(liveAgeMs, camera.enabled, 1)}
             </span>
           </span>
         </div>
@@ -223,7 +220,9 @@ function CameraOverviewCard({
           <span className="metric-val">
             {camera.visible_tag_count} {camera.visible_tag_count === 1 ? 'tag' : 'tags'}
           </span>
-          <span className="metric-sub">{poseTrust.label}</span>
+          <span className="metric-sub" title={poseTrust.label}>
+            {poseTrust.label}
+          </span>
         </div>
 
         <div className="metric-cell">
@@ -241,14 +240,11 @@ function CameraOverviewCard({
 
       {camera.persisted_offline ? (
         <div className="cam-card-alerts">
-          <div
-            className="alert-banner alert-banner-fault"
-            style={{padding: '6px 8px', fontSize: '0.8rem'}}
-          >
+          <div className="alert-banner alert-banner-fault">
             <span className="alert-icon">
               <IconAlertTriangle size={14} />
             </span>
-            <span className="alert-title" style={{margin: 0}}>
+            <span className="alert-title">
               Saved config preserved — plug camera back in to resume
             </span>
           </div>
@@ -262,14 +258,11 @@ function CameraOverviewCard({
                 className={`alert-banner ${
                   alert.severity === 'fault' ? 'alert-banner-fault' : 'alert-banner-warn'
                 }`}
-                style={{padding: '6px 8px', fontSize: '0.8rem'}}
               >
                 <span className="alert-icon">
                   <IconAlertTriangle size={14} />
                 </span>
-                <span className="alert-title" style={{margin: 0}}>
-                  {alert.title}
-                </span>
+                <span className="alert-title">{alert.title}</span>
               </div>
             ))}
             {alerts.length > MAX_CARD_ALERTS_SHOWN && (
@@ -400,11 +393,12 @@ export function OverviewGrid({
           </div>
         </div>
 
-        <div className="row-wrap" style={{alignItems: 'center', gap: '12px'}}>
-          <div className="stack-sm" style={{minInlineSize: 'min(240px, 100%)'}}>
-            <div className="row-between">
+        <div className="row-wrap bandwidth-bar-actions">
+          <div className="stack-sm bandwidth-meter-block">
+            <div className="bandwidth-meter-header">
               <span className="kpi-focal-label">Field Stream Bandwidth</span>
               <StatusBadge
+                className="bandwidth-badge"
                 severity={bwSeverity}
                 label={`${Math.round(bwKbps)} / ${Math.round(capKbps)} kbps`}
               />
@@ -433,7 +427,7 @@ export function OverviewGrid({
           <button
             type="button"
             className="btn"
-            disabled={rescanBusy}
+            disabled={disabled || rescanBusy}
             onClick={async () => {
               setRescanBusy(true);
               try {

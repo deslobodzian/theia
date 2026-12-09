@@ -21,9 +21,11 @@ export const DEFAULT_BANDWIDTH_CAP_KBPS = 4000;
 export const BANDWIDTH_WARN_RATIO = 0.65; // Warn above 65% of radio bandwidth budget
 export const BANDWIDTH_FAULT_RATIO = 0.9; // Fault above 90% of radio bandwidth budget
 
-// Timing & staleness thresholds (matches core/time.hpp kStaleFrameThresholdMs).
+// Timing & staleness thresholds (matches core/time.hpp kStaleFrameThresholdMs & core/frame.hpp kMaxLatencyOffsetMs).
 export const STALE_FRAME_THRESHOLD_MS = 500; // Max frame age before health, fusion, and UI flag stale
 export const UNKNOWN_FRAME_AGE_MS = 1000; // Fail-closed fallback age (> STALE_FRAME_THRESHOLD_MS) when omitted
+export const MIN_LATENCY_OFFSET_MS = -500; // Symmetric manual latency calibration lower bound (<= 0.5 s)
+export const MAX_LATENCY_OFFSET_MS = 500; // Symmetric manual latency calibration upper bound (<= 0.5 s)
 export const MS_PER_S = 1000;
 export const US_PER_MS = 1000;
 
@@ -521,6 +523,7 @@ export interface CameraState {
   extrinsics_valid?: boolean;
   raw_invalid_extrinsics?: Record<string, unknown> | null;
   extrinsics_error?: string;
+  latency_offset_ms?: number;
   detector: DetectorSettings;
   stream: StreamSettings;
   latest_result: FrameResult | null;
@@ -578,6 +581,7 @@ export interface Nt4State {
   server_port: number;
   team_number: number;
   table_prefix: string;
+  gyro_rotation2d_topic?: string;
   publishing_active: boolean;
   last_publish_age_ms: number;
   server_offset_us: number;
@@ -632,6 +636,7 @@ export interface AppSnapshot {
   layout_load_error?: string;
   gpu_available: boolean;
   demo_mode?: boolean;
+  replay_mode?: boolean;
   match_lock: boolean;
   match_lock_unlock_requires_token?: boolean;
   unsaved_changes: boolean;
@@ -673,6 +678,7 @@ export interface CameraConfigPatch {
   detector?: Partial<DetectorSettings>;
   stream?: Partial<StreamSettings>;
   extrinsics?: Partial<CameraExtrinsics>;
+  latency_offset_ms?: number;
 }
 
 export interface CopyFromCameraRequest {
@@ -691,6 +697,7 @@ export interface Nt4ConfigPatch {
   team_number?: number;
   table_prefix?: string;
   publish_detections_json?: boolean;
+  gyro_rotation2d_topic?: string;
 }
 
 export interface FusionConfigPatch {

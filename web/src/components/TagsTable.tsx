@@ -46,7 +46,7 @@ export function TagsTable({
               <th scope="col">Ambiguity</th>
               <th scope="col">Reproj Error (px)</th>
               <th scope="col">Decision Margin</th>
-              <th scope="col">Trust / Status</th>
+              <th scope="col" className="col-trust">Trust / Status</th>
             </tr>
           </thead>
           <tbody>
@@ -132,7 +132,7 @@ export function TagsTable({
                         ? tag.decision_margin.toFixed(1)
                         : '—'}
                     </td>
-                    <td data-label="Trust">
+                    <td data-label="Trust" className="col-trust">
                       <StatusBadge severity={trustSev} label={trustText} />
                     </td>
                   </tr>
