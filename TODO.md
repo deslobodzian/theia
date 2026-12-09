@@ -31,20 +31,6 @@ file(s) and evidence so a later session can pick it up cold.
 
 ## Open Lower-Priority Items (From Reviews)
 
-- **Runtime USB unplug health & heartbeat reporting (`server/vision_server.cc`,
-  `adapters/networktables/README.md` §5):** Runtime USB unplug currently leaves
-  `/vision/healthy`, per-camera `healthy`, and `pose_trust` true (heartbeat
-  stops if it was the only camera, or keeps advancing if another unmounted
-  camera is running). Align runtime unplug health propagation and update the
-  README §5 caveat.
-- **NT4 startup-order & stickiness mutation tests (`server/vision_server.cc`,
-  `adapters/networktables/nt4_adapter.cc`, `adapters/networktables/nt4_e2e_test.cc`):**
-  Add focused unit/E2E mutation tests guarding `VisionServer::Start()` starting
-  `nt4_adapter_` after `SyncNt4HealthLocked()` and `camera_health_sets_known_`
-  stickiness across `Reconfigure()`.
-- **CLI flag rejection tests (`server/vision_daemon_main.cc`):** Add test
-  coverage for invalid `--width` / `--height` values (non-integer, out-of-range,
-  missing argument).
 - **On-disk calibration edge cases (`core/persistence.cc`, `server/vision_server.cc`):**
   - On-disk `reproj_error_px = -1.0` paired with `quality_label = "Good"` is
     currently dropped on save rather than normalized cleanly.

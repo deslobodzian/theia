@@ -1,0 +1,650 @@
+#include "server/cli_args.hpp"
+
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+#include "core/camera_source.hpp"
+#include "core/persistence.hpp"
+#include "server/vision_server.hpp"
+
+namespace vision::server {
+namespace {
+
+constexpr uint16_t kTestHttpPort = 5806;
+constexpr uint16_t kTestNt4Port = 5811;
+constexpr int kTestFrcTeamNumber = 5687;
+constexpr uint32_t kTestWidthPx = 1280;
+constexpr uint32_t kTestHeightPx = 800;
+constexpr double kTestCameraFps = 120.0;
+constexpr double kTestNtscCameraFps = 59.94;
+constexpr double kTestReplayFps = 60.0;
+constexpr double kTestBandwidthCapKbps = 2500.0;
+
+CliParseStatus ParseVec(const std::vector<const char*>& args,
+                        ServerConfig* cfg, std::string* error,
+                        const char* env_bundle_id = nullptr) {
+  return ParseServerArgs(static_cast<int>(args.size()), args.data(), cfg, error,
+                         env_bundle_id);
+}
+
+TEST(CliArgsTest, DefaultsWithNoFlags) {
+  ServerConfig cfg;
+  std::string err = "stale error";
+  const auto status = ParseVec({"vision_server"}, &cfg, &err);
+  EXPECT_EQ(status, CliParseStatus::kOk);
+  EXPECT_TRUE(err.empty());
+  EXPECT_EQ(cfg.bind_address, "0.0.0.0");
+  EXPECT_EQ(cfg.port, vision::kDefaultHttpPort);
+  EXPECT_DOUBLE_EQ(cfg.bandwidth_cap_kbps, kDefaultBandwidthCapKbps);
+  EXPECT_TRUE(cfg.demo_mode);
+  EXPECT_EQ(cfg.demo_camera_count, kDefaultDemoCameraCount);
+  EXPECT_TRUE(cfg.camera_device.empty());
+  EXPECT_TRUE(cfg.replay_dir.empty());
+  EXPECT_EQ(cfg.width, vision::kDefaultCameraWidthPx);
+  EXPECT_EQ(cfg.height, vision::kDefaultCameraHeightPx);
+  EXPECT_DOUBLE_EQ(cfg.fps, kDefaultServerCameraFps);
+  EXPECT_TRUE(cfg.load_persisted_config);
+  EXPECT_TRUE(cfg.nt4_config.enabled);
+  EXPECT_FALSE(cfg.nt4_team_override);
+  EXPECT_FALSE(cfg.nt4_host_override);
+  EXPECT_FALSE(cfg.nt4_port_override);
+  EXPECT_FALSE(cfg.nt4_enabled_override);
+  EXPECT_TRUE(cfg.bundle_id.empty());
+}
+
+TEST(CliArgsTest, SpanOverloadAndEmptyArgc) {
+  ServerConfig cfg;
+  std::string err;
+  EXPECT_EQ(ParseServerArgs(0, nullptr, &cfg, &err), CliParseStatus::kOk);
+  EXPECT_TRUE(err.empty());
+
+  const char* const argv[] = {"vision_server", "--port", "5806", "--live"};
+  EXPECT_EQ(ParseServerArgs(std::span<const char* const>(argv), &cfg, &err,
+                            "span-bundle"),
+            CliParseStatus::kOk);
+  EXPECT_EQ(cfg.port, kTestHttpPort);
+  EXPECT_FALSE(cfg.demo_mode);
+  EXPECT_EQ(cfg.bundle_id, "span-bundle");
+}
+
+TEST(CliArgsTest, FailsClosedOnInvalidPointerArguments) {
+  ServerConfig cfg;
+  std::string err;
+
+  EXPECT_EQ(ParseServerArgs(1, nullptr, &cfg, &err), CliParseStatus::kError);
+  EXPECT_FALSE(err.empty());
+
+  EXPECT_EQ(ParseServerArgs(-1, nullptr, &cfg, &err), CliParseStatus::kError);
+  EXPECT_FALSE(err.empty());
+
+  const char* const valid_argv[] = {"vision_server"};
+  EXPECT_EQ(ParseServerArgs(1, valid_argv, nullptr, &err),
+            CliParseStatus::kError);
+  EXPECT_FALSE(err.empty());
+
+  const char* const null_entry_argv[] = {"vision_server", nullptr};
+  EXPECT_EQ(ParseServerArgs(2, null_entry_argv, &cfg, &err),
+            CliParseStatus::kError);
+  EXPECT_FALSE(err.empty());
+}
+
+TEST(CliArgsTest, HelpReturnsKHelpWithoutMutatingConfig) {
+  ServerConfig cfg;
+  cfg.port = kTestHttpPort;
+  std::string err = "stale";
+
+  EXPECT_EQ(ParseVec({"vision_server", "--help"}, &cfg, &err),
+            CliParseStatus::kHelp);
+  EXPECT_TRUE(err.empty());
+  EXPECT_EQ(cfg.port, kTestHttpPort);
+
+  EXPECT_EQ(ParseVec({"vision_server", "-h"}, &cfg, &err),
+            CliParseStatus::kHelp);
+  EXPECT_EQ(cfg.port, kTestHttpPort);
+
+  EXPECT_EQ(
+      ParseVec({"vision_server", "--live", "--port", "5809", "--help"}, &cfg,
+               &err),
+      CliParseStatus::kHelp);
+  EXPECT_TRUE(cfg.demo_mode);
+  EXPECT_EQ(cfg.port, kTestHttpPort);
+
+  const std::string usage = FormatServerUsage();
+  EXPECT_NE(usage.find("--port"), std::string::npos);
+  EXPECT_NE(usage.find("--bind"), std::string::npos);
+  EXPECT_NE(usage.find("--bandwidth-cap-kbps"), std::string::npos);
+  EXPECT_NE(usage.find("--width"), std::string::npos);
+  EXPECT_NE(usage.find("--height"), std::string::npos);
+  EXPECT_NE(usage.find("--help"), std::string::npos);
+}
+
+TEST(CliArgsTest, InvalidWidthAndHeightFailClosed) {
+  const std::vector<std::vector<const char*>> bad_width_cases = {
+      {"vision_server", "--width"},
+      {"vision_server", "--width", ""},
+      {"vision_server", "--width", "abc"},
+      {"vision_server", "--width", "1280px"},
+      {"vision_server", "--width", "1280.5"},
+      {"vision_server", "--width", " 1280"},
+      {"vision_server", "--width", "1280 "},
+      {"vision_server", "--width", "+1280"},
+      {"vision_server", "--width", "0"},
+      {"vision_server", "--width", "-1"},
+      {"vision_server", "--width", "159"},
+      {"vision_server", "--width", "4097"},
+      {"vision_server", "--width", "999999999999999999999"},
+      {"vision_server", "--width", "--height", "720"},
+      {"vision_server", "--width", "-h"},
+  };
+  for (const auto& args : bad_width_cases) {
+    ServerConfig cfg;
+    std::string err;
+    EXPECT_EQ(ParseVec(args, &cfg, &err), CliParseStatus::kError)
+        << "Expected --width rejection for case size=" << args.size();
+    EXPECT_NE(err.find("--width"), std::string::npos) << "err=" << err;
+    EXPECT_EQ(cfg.width, vision::kDefaultCameraWidthPx);
+  }
+
+  const std::vector<std::vector<const char*>> bad_height_cases = {
+      {"vision_server", "--height"},
+      {"vision_server", "--height", ""},
+      {"vision_server", "--height", "xyz"},
+      {"vision_server", "--height", "720px"},
+      {"vision_server", "--height", "720.0"},
+      {"vision_server", "--height", " 720"},
+      {"vision_server", "--height", "720 "},
+      {"vision_server", "--height", "+720"},
+      {"vision_server", "--height", "0"},
+      {"vision_server", "--height", "-720"},
+      {"vision_server", "--height", "119"},
+      {"vision_server", "--height", "3073"},
+      {"vision_server", "--height", "999999999999999999999"},
+      {"vision_server", "--height", "--fps", "60"},
+      {"vision_server", "--height", "-h"},
+  };
+  for (const auto& args : bad_height_cases) {
+    ServerConfig cfg;
+    std::string err;
+    EXPECT_EQ(ParseVec(args, &cfg, &err), CliParseStatus::kError)
+        << "Expected --height rejection for case size=" << args.size();
+    EXPECT_NE(err.find("--height"), std::string::npos) << "err=" << err;
+    EXPECT_EQ(cfg.height, vision::kDefaultCameraHeightPx);
+  }
+}
+
+TEST(CliArgsTest, WidthAndHeightExactBoundsAccepted) {
+  ServerConfig min_cfg;
+  std::string err;
+  EXPECT_EQ(ParseVec({"vision_server", "--width", "160", "--height", "120"},
+                     &min_cfg, &err),
+            CliParseStatus::kOk)
+      << err;
+  EXPECT_EQ(min_cfg.width, static_cast<uint32_t>(kMinCliWidthPx));
+  EXPECT_EQ(min_cfg.height, static_cast<uint32_t>(kMinCliHeightPx));
+
+  ServerConfig max_cfg;
+  EXPECT_EQ(ParseVec({"vision_server", "--width", "4096", "--height", "3072"},
+                     &max_cfg, &err),
+            CliParseStatus::kOk)
+      << err;
+  EXPECT_EQ(max_cfg.width, static_cast<uint32_t>(kMaxCliWidthPx));
+  EXPECT_EQ(max_cfg.height, static_cast<uint32_t>(kMaxCliHeightPx));
+}
+
+TEST(CliArgsTest, RejectsUnknownFlagsPositionalArgsAndEqualsSyntax) {
+  {
+    ServerConfig cfg;
+    std::string err;
+    EXPECT_EQ(ParseVec({"vision_server", "--bogus"}, &cfg, &err),
+              CliParseStatus::kError);
+    EXPECT_NE(err.find("--bogus"), std::string::npos);
+  }
+  {
+    ServerConfig cfg;
+    std::string err;
+    EXPECT_EQ(ParseVec({"vision_server", "--prot", "5805"}, &cfg, &err),
+              CliParseStatus::kError);
+    EXPECT_NE(err.find("--prot"), std::string::npos);
+  }
+  {
+    ServerConfig cfg;
+    std::string err;
+    EXPECT_EQ(ParseVec({"vision_server", "-x"}, &cfg, &err),
+              CliParseStatus::kError);
+    EXPECT_NE(err.find("-x"), std::string::npos);
+  }
+  {
+    ServerConfig cfg;
+    std::string err;
+    EXPECT_EQ(ParseVec({"vision_server", "--demo", "extra"}, &cfg, &err),
+              CliParseStatus::kError);
+    EXPECT_NE(err.find("extra"), std::string::npos);
+  }
+  {
+    ServerConfig cfg;
+    std::string err;
+    EXPECT_EQ(ParseVec({"vision_server", "--"}, &cfg, &err),
+              CliParseStatus::kError);
+    EXPECT_EQ(ParseVec({"vision_server", "-"}, &cfg, &err),
+              CliParseStatus::kError);
+    EXPECT_EQ(ParseVec({"vision_server", ""}, &cfg, &err),
+              CliParseStatus::kError);
+  }
+  {
+    ServerConfig cfg;
+    std::string err;
+    EXPECT_EQ(ParseVec({"vision_server", "--nt-team=5687"}, &cfg, &err),
+              CliParseStatus::kError);
+    EXPECT_NE(err.find("--flag value"), std::string::npos) << err;
+    EXPECT_NE(err.find("--flag=value"), std::string::npos) << err;
+  }
+  {
+    ServerConfig cfg;
+    std::string err;
+    EXPECT_EQ(ParseVec({"vision_server", "--port=5805"}, &cfg, &err),
+              CliParseStatus::kError);
+    EXPECT_NE(err.find("--flag value"), std::string::npos) << err;
+  }
+  {
+    ServerConfig cfg;
+    std::string err;
+    EXPECT_EQ(ParseVec({"vision_server", "--bogus", "--help"}, &cfg, &err),
+              CliParseStatus::kError);
+    EXPECT_NE(err.find("--bogus"), std::string::npos);
+  }
+}
+
+TEST(CliArgsTest, RejectsMissingValuesAndConsumingNextFlag) {
+  const std::vector<std::vector<const char*>> cases = {
+      {"vision_server", "--nt-host", "--live"},
+      {"vision_server", "--replay", "--live"},
+      {"vision_server", "--camera", "--demo"},
+      {"vision_server", "--config", "--no-load-config"},
+      {"vision_server", "--layout", "--port", "5805"},
+      {"vision_server", "--web-dir", "--port", "5805"},
+      {"vision_server", "--record-dir", "--port", "5805"},
+      {"vision_server", "--bundle-id", "--binary-sha256", "abc"},
+      {"vision_server", "--binary-sha256", "--live"},
+      {"vision_server", "--unlock-token-file", "--live"},
+      {"vision_server", "--bind", "--port", "5805"},
+      {"vision_server", "--bandwidth-cap-kbps", "--port", "5805"},
+      {"vision_server", "--port"},
+      {"vision_server", "--nt-port"},
+      {"vision_server", "--nt-team"},
+      {"vision_server", "--nt-host"},
+      {"vision_server", "--demo-cameras"},
+      {"vision_server", "--fps"},
+      {"vision_server", "--replay-fps"},
+      {"vision_server", "--replay", ""},
+      {"vision_server", "--nt-host", ""},
+      {"vision_server", "--camera", ""},
+      {"vision_server", "--bind", ""},
+  };
+  for (const auto& args : cases) {
+    ServerConfig cfg;
+    std::string err;
+    EXPECT_EQ(ParseVec(args, &cfg, &err), CliParseStatus::kError)
+        << "Expected rejection for flag " << args[1];
+    EXPECT_FALSE(err.empty());
+  }
+}
+
+TEST(CliArgsTest, ValidatesNumericAndBindFlagBounds) {
+  // --port: [0, 65535]
+  {
+    ServerConfig cfg;
+    std::string err;
+    EXPECT_EQ(ParseVec({"vision_server", "--port", "0"}, &cfg, &err),
+              CliParseStatus::kOk);
+    EXPECT_EQ(cfg.port, 0);
+    EXPECT_EQ(ParseVec({"vision_server", "--port", "65535"}, &cfg, &err),
+              CliParseStatus::kOk);
+    EXPECT_EQ(cfg.port, static_cast<uint16_t>(kMaxCliTcpPort));
+    EXPECT_EQ(ParseVec({"vision_server", "--port", "-1"}, &cfg, &err),
+              CliParseStatus::kError);
+    EXPECT_EQ(ParseVec({"vision_server", "--port", "65536"}, &cfg, &err),
+              CliParseStatus::kError);
+  }
+  // --nt-port: [1, 65535]
+  {
+    ServerConfig cfg;
+    std::string err;
+    EXPECT_EQ(ParseVec({"vision_server", "--nt-port", "1"}, &cfg, &err),
+              CliParseStatus::kOk);
+    EXPECT_EQ(ParseVec({"vision_server", "--nt-port", "0"}, &cfg, &err),
+              CliParseStatus::kError);
+    EXPECT_EQ(ParseVec({"vision_server", "--nt-port", "65536"}, &cfg, &err),
+              CliParseStatus::kError);
+  }
+  // --nt-team: [0, 99999]
+  {
+    ServerConfig cfg;
+    std::string err;
+    EXPECT_EQ(ParseVec({"vision_server", "--nt-team", "0"}, &cfg, &err),
+              CliParseStatus::kOk);
+    EXPECT_EQ(ParseVec({"vision_server", "--nt-team", "99999"}, &cfg, &err),
+              CliParseStatus::kOk);
+    EXPECT_EQ(ParseVec({"vision_server", "--nt-team", "-1"}, &cfg, &err),
+              CliParseStatus::kError);
+    EXPECT_EQ(ParseVec({"vision_server", "--nt-team", "100000"}, &cfg, &err),
+              CliParseStatus::kError);
+  }
+  // --demo-cameras: [1, 4]
+  {
+    ServerConfig cfg;
+    std::string err;
+    EXPECT_EQ(ParseVec({"vision_server", "--demo-cameras", "1"}, &cfg, &err),
+              CliParseStatus::kOk);
+    EXPECT_EQ(ParseVec({"vision_server", "--demo-cameras", "4"}, &cfg, &err),
+              CliParseStatus::kOk);
+    EXPECT_EQ(ParseVec({"vision_server", "--demo-cameras", "0"}, &cfg, &err),
+              CliParseStatus::kError);
+    EXPECT_EQ(ParseVec({"vision_server", "--demo-cameras", "5"}, &cfg, &err),
+              CliParseStatus::kError);
+  }
+  // --fps & --replay-fps
+  {
+    ServerConfig cfg;
+    std::string err;
+    EXPECT_EQ(ParseVec({"vision_server", "--fps", "59.94"}, &cfg, &err),
+              CliParseStatus::kOk);
+    EXPECT_DOUBLE_EQ(cfg.fps, kTestNtscCameraFps);
+    EXPECT_EQ(ParseVec({"vision_server", "--fps", "0"}, &cfg, &err),
+              CliParseStatus::kError);
+    EXPECT_EQ(ParseVec({"vision_server", "--fps", "1000.1"}, &cfg, &err),
+              CliParseStatus::kError);
+    EXPECT_EQ(ParseVec({"vision_server", "--fps", "nan"}, &cfg, &err),
+              CliParseStatus::kError);
+    EXPECT_EQ(ParseVec({"vision_server", "--fps", "inf"}, &cfg, &err),
+              CliParseStatus::kError);
+    EXPECT_EQ(ParseVec({"vision_server", "--fps", "0x1p4"}, &cfg, &err),
+              CliParseStatus::kError);
+    EXPECT_EQ(ParseVec({"vision_server", "--fps", "30fps"}, &cfg, &err),
+              CliParseStatus::kError);
+    EXPECT_EQ(ParseVec({"vision_server", "--fps", "1e400"}, &cfg, &err),
+              CliParseStatus::kError);
+
+    EXPECT_EQ(ParseVec({"vision_server", "--replay-fps", "0"}, &cfg, &err),
+              CliParseStatus::kOk);
+    EXPECT_DOUBLE_EQ(cfg.replay_fps, 0.0);
+    EXPECT_EQ(ParseVec({"vision_server", "--replay-fps", "-0.1"}, &cfg, &err),
+              CliParseStatus::kError);
+  }
+  // --bind IPv4 validation
+  {
+    ServerConfig cfg;
+    std::string err;
+    EXPECT_EQ(ParseVec({"vision_server", "--bind", "127.0.0.1"}, &cfg, &err),
+              CliParseStatus::kOk);
+    EXPECT_EQ(cfg.bind_address, "127.0.0.1");
+    EXPECT_EQ(ParseVec({"vision_server", "--bind", "0.0.0.0"}, &cfg, &err),
+              CliParseStatus::kOk);
+    EXPECT_EQ(ParseVec({"vision_server", "--bind", "localhost"}, &cfg, &err),
+              CliParseStatus::kError);
+    EXPECT_EQ(ParseVec({"vision_server", "--bind", "::1"}, &cfg, &err),
+              CliParseStatus::kError);
+    EXPECT_EQ(ParseVec({"vision_server", "--bind", "999.0.0.1"}, &cfg, &err),
+              CliParseStatus::kError);
+    EXPECT_EQ(
+        ParseVec({"vision_server", "--bind", "127.0.0.1:5805"}, &cfg, &err),
+        CliParseStatus::kError);
+    EXPECT_EQ(ParseVec({"vision_server", "--bind", "127.1"}, &cfg, &err),
+              CliParseStatus::kError);
+  }
+  // --bandwidth-cap-kbps
+  {
+    ServerConfig cfg;
+    std::string err;
+    EXPECT_EQ(
+        ParseVec({"vision_server", "--bandwidth-cap-kbps", "2500"}, &cfg, &err),
+        CliParseStatus::kOk);
+    EXPECT_DOUBLE_EQ(cfg.bandwidth_cap_kbps, kTestBandwidthCapKbps);
+    EXPECT_EQ(
+        ParseVec({"vision_server", "--bandwidth-cap-kbps", "0"}, &cfg, &err),
+        CliParseStatus::kError);
+    EXPECT_EQ(
+        ParseVec({"vision_server", "--bandwidth-cap-kbps", "-50"}, &cfg, &err),
+        CliParseStatus::kError);
+    EXPECT_EQ(ParseVec({"vision_server", "--bandwidth-cap-kbps", "1000001"},
+                       &cfg, &err),
+              CliParseStatus::kError);
+    EXPECT_EQ(
+        ParseVec({"vision_server", "--bandwidth-cap-kbps", "nan"}, &cfg, &err),
+        CliParseStatus::kError);
+  }
+}
+
+TEST(CliArgsTest, FlagOrderInteractionsClearStaleModeFields) {
+  std::string err;
+
+  // --replay followed by --live clears replay_dir.
+  {
+    ServerConfig cfg;
+    EXPECT_EQ(ParseVec({"vision_server", "--replay", "/tmp/x", "--live"}, &cfg,
+                       &err),
+              CliParseStatus::kOk)
+        << err;
+    EXPECT_FALSE(cfg.demo_mode);
+    EXPECT_TRUE(cfg.replay_dir.empty());
+    EXPECT_TRUE(cfg.camera_device.empty());
+  }
+  // --replay followed by --demo clears replay_dir.
+  {
+    ServerConfig cfg;
+    EXPECT_EQ(ParseVec({"vision_server", "--replay", "/tmp/x", "--demo"}, &cfg,
+                       &err),
+              CliParseStatus::kOk)
+        << err;
+    EXPECT_TRUE(cfg.demo_mode);
+    EXPECT_TRUE(cfg.replay_dir.empty());
+    EXPECT_TRUE(cfg.camera_device.empty());
+  }
+  // --replay followed by --camera clears replay_dir.
+  {
+    ServerConfig cfg;
+    EXPECT_EQ(ParseVec({"vision_server", "--replay", "/tmp/x", "--camera",
+                        "/dev/video0"},
+                       &cfg, &err),
+              CliParseStatus::kOk)
+        << err;
+    EXPECT_FALSE(cfg.demo_mode);
+    EXPECT_TRUE(cfg.replay_dir.empty());
+    EXPECT_EQ(cfg.camera_device, "/dev/video0");
+  }
+  // --camera followed by --demo clears camera_device.
+  {
+    ServerConfig cfg;
+    EXPECT_EQ(ParseVec({"vision_server", "--camera", "/dev/video0", "--demo"},
+                       &cfg, &err),
+              CliParseStatus::kOk)
+        << err;
+    EXPECT_TRUE(cfg.demo_mode);
+    EXPECT_TRUE(cfg.camera_device.empty());
+    EXPECT_TRUE(cfg.replay_dir.empty());
+  }
+  // --camera followed by --live clears camera_device.
+  {
+    ServerConfig cfg;
+    EXPECT_EQ(ParseVec({"vision_server", "--camera", "/dev/video0", "--live"},
+                       &cfg, &err),
+              CliParseStatus::kOk)
+        << err;
+    EXPECT_FALSE(cfg.demo_mode);
+    EXPECT_TRUE(cfg.camera_device.empty());
+    EXPECT_TRUE(cfg.replay_dir.empty());
+  }
+  // --camera followed by --replay clears camera_device.
+  {
+    ServerConfig cfg;
+    EXPECT_EQ(ParseVec({"vision_server", "--camera", "/dev/video0", "--replay",
+                        "/tmp/rec"},
+                       &cfg, &err),
+              CliParseStatus::kOk)
+        << err;
+    EXPECT_FALSE(cfg.demo_mode);
+    EXPECT_TRUE(cfg.camera_device.empty());
+    EXPECT_EQ(cfg.replay_dir, "/tmp/rec");
+  }
+  // --camera synthetic enables demo_mode and clears replay_dir.
+  {
+    ServerConfig cfg;
+    EXPECT_EQ(ParseVec({"vision_server", "--replay", "/tmp/x", "--camera",
+                        "synthetic"},
+                       &cfg, &err),
+              CliParseStatus::kOk)
+        << err;
+    EXPECT_TRUE(cfg.demo_mode);
+    EXPECT_TRUE(cfg.replay_dir.empty());
+    EXPECT_EQ(cfg.camera_device, "synthetic");
+  }
+  // --nt-host followed by --nt-team clears host and host override.
+  {
+    ServerConfig cfg;
+    EXPECT_EQ(ParseVec({"vision_server", "--nt-host", "10.56.87.2", "--nt-team",
+                        "5687"},
+                       &cfg, &err),
+              CliParseStatus::kOk)
+        << err;
+    EXPECT_EQ(cfg.nt4_config.team_number, kTestFrcTeamNumber);
+    EXPECT_TRUE(cfg.nt4_config.server_host.empty());
+    EXPECT_TRUE(cfg.nt4_team_override);
+    EXPECT_FALSE(cfg.nt4_host_override);
+  }
+  // --nt-team followed by --nt-host preserves explicit host override.
+  {
+    ServerConfig cfg;
+    EXPECT_EQ(ParseVec({"vision_server", "--nt-team", "5687", "--nt-host",
+                        "127.0.0.1"},
+                       &cfg, &err),
+              CliParseStatus::kOk)
+        << err;
+    EXPECT_EQ(cfg.nt4_config.team_number, kTestFrcTeamNumber);
+    EXPECT_EQ(cfg.nt4_config.server_host, "127.0.0.1");
+    EXPECT_TRUE(cfg.nt4_team_override);
+    EXPECT_TRUE(cfg.nt4_host_override);
+  }
+}
+
+TEST(CliArgsTest, FullValidFlagCombinationsAndBundleIdFallback) {
+  std::string err;
+
+  // Full demo flag set + VISION_BUNDLE_ID fallback.
+  {
+    ServerConfig cfg;
+    const std::vector<const char*> args = {
+        "vision_server",
+        "--bind",
+        "127.0.0.1",
+        "--port",
+        "5806",
+        "--bandwidth-cap-kbps",
+        "2500",
+        "--demo",
+        "--demo-cameras",
+        "4",
+        "--config",
+        "/tmp/vision_cfg.json",
+        "--no-load-config",
+        "--layout",
+        "2026-rebuilt-welded",
+        "--web-dir",
+        "/tmp/web_dist",
+        "--record-dir",
+        "/tmp/recordings",
+        "--nt-team",
+        "5687",
+        "--nt-port",
+        "5811",
+        "--width",
+        "1280",
+        "--height",
+        "800",
+        "--fps",
+        "120",
+        "--binary-sha256",
+        "deadbeef1234",
+        "--unlock-token-file",
+        "/tmp/unlock.token",
+    };
+    EXPECT_EQ(ParseVec(args, &cfg, &err, "env-bundle-2026"),
+              CliParseStatus::kOk)
+        << err;
+    EXPECT_EQ(cfg.bind_address, "127.0.0.1");
+    EXPECT_EQ(cfg.port, kTestHttpPort);
+    EXPECT_DOUBLE_EQ(cfg.bandwidth_cap_kbps, kTestBandwidthCapKbps);
+    EXPECT_TRUE(cfg.demo_mode);
+    EXPECT_EQ(cfg.demo_camera_count, kMaxDemoCameraCount);
+    EXPECT_EQ(cfg.config_path, "/tmp/vision_cfg.json");
+    EXPECT_FALSE(cfg.load_persisted_config);
+    EXPECT_EQ(cfg.field_layout_path, "2026-rebuilt-welded");
+    EXPECT_EQ(cfg.web_dir, "/tmp/web_dist");
+    EXPECT_EQ(cfg.record_dir, "/tmp/recordings");
+    EXPECT_EQ(cfg.nt4_config.team_number, kTestFrcTeamNumber);
+    EXPECT_TRUE(cfg.nt4_config.server_host.empty());
+    EXPECT_EQ(cfg.nt4_config.server_port, kTestNt4Port);
+    EXPECT_TRUE(cfg.nt4_team_override);
+    EXPECT_TRUE(cfg.nt4_port_override);
+    EXPECT_EQ(cfg.width, kTestWidthPx);
+    EXPECT_EQ(cfg.height, kTestHeightPx);
+    EXPECT_DOUBLE_EQ(cfg.fps, kTestCameraFps);
+    EXPECT_EQ(cfg.bundle_id, "env-bundle-2026");
+    EXPECT_EQ(cfg.binary_sha256, "deadbeef1234");
+    EXPECT_EQ(cfg.unlock_token_file, "/tmp/unlock.token");
+  }
+
+  // --bundle-id overrides VISION_BUNDLE_ID; full replay flags + --nt-host +
+  // --no-nt.
+  {
+    ServerConfig cfg;
+    const std::vector<const char*> args = {
+        "vision_server",
+        "--replay",
+        "/tmp/match_recording",
+        "--replay-fps",
+        "60",
+        "--replay-loop",
+        "--replay-publish-nt",
+        "--nt-host",
+        "10.56.87.2",
+        "--no-nt",
+        "--bundle-id",
+        "cli-bundle-override",
+    };
+    EXPECT_EQ(ParseVec(args, &cfg, &err, "env-bundle-ignored"),
+              CliParseStatus::kOk)
+        << err;
+    EXPECT_FALSE(cfg.demo_mode);
+    EXPECT_EQ(cfg.replay_dir, "/tmp/match_recording");
+    EXPECT_DOUBLE_EQ(cfg.replay_fps, kTestReplayFps);
+    EXPECT_TRUE(cfg.replay_loop);
+    EXPECT_TRUE(cfg.replay_publish_nt);
+    EXPECT_EQ(cfg.nt4_config.server_host, "10.56.87.2");
+    EXPECT_TRUE(cfg.nt4_host_override);
+    EXPECT_FALSE(cfg.nt4_config.enabled);
+    EXPECT_TRUE(cfg.nt4_enabled_override);
+    EXPECT_EQ(cfg.bundle_id, "cli-bundle-override");
+  }
+}
+
+TEST(CliArgsTest, ErrorLeavesExistingConfigUnmodified) {
+  ServerConfig cfg;
+  cfg.port = kTestHttpPort;
+  cfg.demo_mode = false;
+  cfg.bundle_id = "existing-bundle";
+
+  std::string err;
+  EXPECT_EQ(
+      ParseVec({"vision_server", "--demo", "--port", "5809", "--bogus"}, &cfg,
+               &err, "new-env-bundle"),
+      CliParseStatus::kError);
+  EXPECT_EQ(cfg.port, kTestHttpPort);
+  EXPECT_FALSE(cfg.demo_mode);
+  EXPECT_EQ(cfg.bundle_id, "existing-bundle");
+}
+
+}  // namespace
+}  // namespace vision::server

@@ -42,6 +42,7 @@ cc_library(
     deps = [
         "//core:detector_hdr",
         "//core:field_layout",
+        "//core:gyro_history",
         "//core:time",
         "@gpu_apriltags//:pose",
         "@nlohmann_json//:json",
@@ -83,14 +84,53 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "cli_args",
+    srcs = ["cli_args.cc"],
+    hdrs = ["cli_args.hpp"],
+    deps = [
+        ":vision_server_lib",
+        "//core:camera_source",
+        "//core:persistence",
+    ],
+)
+
 cc_binary(
     name = "vision_server",
     srcs = ["vision_daemon_main.cc"],
     data = ["//core:data/2026-rebuilt-welded.json"],
     deps = [
+        ":cli_args",
+        ":vision_server_lib",
+        "//core:detector_hdr",
+    ],
+)
+
+cc_test(
+    name = "cli_args_test",
+    size = "small",
+    srcs = ["cli_args_test.cc"],
+    deps = [
+        ":cli_args",
         ":vision_server_lib",
         "//core:camera_source",
         "//core:persistence",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "fusion_engine_test",
+    size = "small",
+    srcs = ["fusion_engine_test.cc"],
+    deps = [
+        ":fusion_engine",
+        "//core:detector_hdr",
+        "//core:field_layout",
+        "//core:gyro_history",
+        "//core:time",
+        "@googletest//:gtest_main",
+        "@gpu_apriltags//:pose",
     ],
 )
 

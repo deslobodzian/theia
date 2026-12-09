@@ -1,10 +1,14 @@
 #include "server/fusion_engine.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <numbers>
+#include <optional>
+#include <vector>
 
 namespace vision::server {
 namespace {
@@ -15,6 +19,16 @@ constexpr double kMaxAutoSyncSpreadCapMs = 100.0;
 constexpr double kAutoSyncSpreadCapMultiplier = 2.0;
 constexpr double kSyncSpreadFramePeriodFactor = 1.5;
 
+// Minimum matched cameras required for synchronized multi-camera pairing and
+// consensus clique selection.
+constexpr size_t kMinPairedCameras = 2;
+constexpr size_t kMinCamerasForOutlierConsensus = 3;
+constexpr int kMinConsensusCliqueSize = 2;
+// Bitmask width limit for exact Bron-Kerbosch clique search (64 cameras).
+constexpr size_t kMaxConsensusBitmaskCameras = 64;
+// Safety cap on enumerated maximal cliques for pathological graphs.
+constexpr size_t kMaxEnumeratedCliques = 256;
+
 // Per-camera pose uncertainty floors and single-tag trust downweighting used
 // when weighting timestamps and falling back to inverse-variance SE(2) fusion.
 constexpr double kMinInputXyStdM = vision::kDefaultMinXyStdM;
@@ -24,7 +38,8 @@ constexpr double kSingleTagTrustScale = 0.35;
 constexpr uint32_t kMinMultiTagCount = 2;
 
 // Worst-case FRC robot sprint speed and angular velocity used to inflate fused
-// uncertainty across inter-camera timestamp spread.
+// uncertainty across inter-camera timestamp spread when gyro motion propagation
+// is unavailable.
 constexpr double kAssumedSpreadVelMps = 4.0;
 constexpr double kAssumedSpreadYawRateRadS = 4.0;
 
@@ -35,24 +50,68 @@ constexpr int kMultiCameraMaxLmIters = 20;
 constexpr double kPlanarPriorHeadingYawRad = 0.0;
 constexpr double kPlanarPriorSigmaYawRad = 10.0;
 constexpr double kPlanarPriorSigmaRollPitchRad = vision::kDefaultFloorTiltStdRad;
-constexpr double kPlanarPriorFloorZM = vision::kDefaultFloorZM;
 constexpr double kPlanarPriorSigmaZM = vision::kDefaultFloorZStdM;
 
 // Minimum multi-camera fused output uncertainty floors (meters / radians).
 constexpr double kMinFusedXyStdM = 0.015;
 constexpr double kMinFusedYawStdRad = 0.01;
 
+// Variance floor matching gpu_apriltags::resolve_imu_prior (1e-12 rad^2) and
+// minimum visual-only yaw information (rad^-2) below which IMU-constrained
+// solves fall back to kImuConstrainedFallbackYawStdRad.
+constexpr double kMinPriorVarianceRad2 = 1e-12;
+constexpr double kMinVisualYawInfoRadInv2 =
+    1.0 / (kImuConstrainedFallbackYawStdRad * kImuConstrainedFallbackYawStdRad);
+
+// Positive denominator floor for normalized clique tie-break metrics.
+constexpr double kMinDisagreementNormFloor = 1e-6;
+
 // Row-major indices into the 3x3 (x, y, yaw) covariance returned by
-// gpu_apriltags::MultiCameraPoseResult::position_yaw_covariance().
+// gpu_apriltags::PoseWithCovariance::position_yaw_covariance().
 constexpr size_t kCov3IdxXx = 0;
 constexpr size_t kCov3IdxXy = 1;
 constexpr size_t kCov3IdxYy = 4;
 constexpr size_t kCov3IdxYawYaw = 8;
 
+// Row-major diagonal index for yaw variance in 6x6 left-tangent covariance
+// [dt_x, dt_y, dt_z, dr_x, dr_y, dr_z].
+constexpr size_t kCov6IdxYawYaw = 5 * 6 + 5;
+
+// Row-major indices of row 2 of a 3x3 rotation matrix R (body-Z in field frame
+// is col 2, field-Z in body frame is row 2; R[8] = cos(tilt)).
+constexpr size_t kMat3IdxR22 = 8;
+
 double WrapAngleRad(double a) noexcept {
-  while (a > std::numbers::pi) a -= 2.0 * std::numbers::pi;
-  while (a < -std::numbers::pi) a += 2.0 * std::numbers::pi;
-  return a;
+  if (!std::isfinite(a)) return 0.0;
+  return std::atan2(std::sin(a), std::cos(a));
+}
+
+bool IsFinitePose2d(const Pose2d& p) noexcept {
+  return std::isfinite(p.x_m) && std::isfinite(p.y_m) &&
+         std::isfinite(p.yaw_rad);
+}
+
+bool IsFinitePose3d(const Pose3d& p) noexcept {
+  return std::isfinite(p.x_m) && std::isfinite(p.y_m) && std::isfinite(p.z_m) &&
+         std::isfinite(p.qw) && std::isfinite(p.qx) && std::isfinite(p.qy) &&
+         std::isfinite(p.qz);
+}
+
+bool IsFiniteCorners(const std::array<std::array<double, 2>, 4>& c) noexcept {
+  for (const auto& pt : c) {
+    if (!std::isfinite(pt[0]) || !std::isfinite(pt[1])) return false;
+  }
+  return true;
+}
+
+bool IsValidCornerCov(const std::array<std::array<double, 3>, 4>& cov) noexcept {
+  for (const auto& c : cov) {
+    if (!std::isfinite(c[0]) || !std::isfinite(c[1]) || !std::isfinite(c[2]) ||
+        c[0] < 0.0 || c[2] < 0.0) {
+      return false;
+    }
+  }
+  return true;
 }
 
 nlohmann::json Pose2dToJson(const Pose2d& p) {
@@ -76,6 +135,532 @@ double EffectiveFrameAgeMs(const PerCameraFusionInput& in,
   return in.frame_age_ms;
 }
 
+Pose2d PropagatePose2dYaw(const Pose2d& p, double delta_yaw_rad) noexcept {
+  if (delta_yaw_rad == 0.0) return p;
+  return Pose2d{p.x_m, p.y_m, WrapAngleRad(p.yaw_rad + delta_yaw_rad)};
+}
+
+Pose3d PropagatePose3dYaw(const Pose3d& p, double delta_yaw_rad) noexcept {
+  if (delta_yaw_rad == 0.0) return p;
+  gpu_apriltags::SE3 T = p.ToSE3();
+  const gpu_apriltags::Mat3 Rz =
+      gpu_apriltags::exp_so3(gpu_apriltags::Vec3{0.0, 0.0, delta_yaw_rad});
+  T.R = gpu_apriltags::mat3_mul(Rz, T.R);
+  return Pose3d::FromSE3(T);
+}
+
+// Expresses camera extrinsics at capture time t_i in the robot frame at
+// reference time t_ref when the robot rotated by delta_yaw_rad = yaw(t_ref) -
+// yaw(t_i):
+//   T_field_cam(t_i) = T_field_robot(t_ref) * Rz(-delta_yaw_rad) * T_robot_cam.
+gpu_apriltags::SE3 PropagateExtrinsicsForReferenceTime(
+    const gpu_apriltags::SE3& T_robot_cam, double delta_yaw_rad) noexcept {
+  if (delta_yaw_rad == 0.0) return T_robot_cam;
+  const gpu_apriltags::SE3 T_ref_to_i{
+      gpu_apriltags::exp_so3(gpu_apriltags::Vec3{0.0, 0.0, -delta_yaw_rad}),
+      gpu_apriltags::Vec3{0.0, 0.0, 0.0}};
+  return T_ref_to_i.compose(T_robot_cam);
+}
+
+bool IsCameraConfigPairable(const PerCameraFusionInput& in) noexcept {
+  return in.enabled && !in.fault_active && HasValidExtrinsics(in.extrinsics) &&
+         in.calibrated_for_resolution;
+}
+
+bool IsFrameResultPairable(const PerCameraFusionInput& in,
+                           const FrameResult& r,
+                           int64_t now_ns,
+                           int64_t fresh_ns) noexcept {
+  if (!IsCameraConfigPairable(in)) return false;
+  if (!r.pose.valid || r.pose.tag_count == 0 ||
+      !IsFinitePose2d(r.pose.pose_2d) || !IsFinitePose3d(r.pose.pose_3d) ||
+      r.pose_trust == "high_ambiguity" || r.pose_trust == "uncalibrated" ||
+      r.error_message == "invalid_extrinsics" || r.capture_time_ns <= 0) {
+    return false;
+  }
+  if (now_ns > 0 && now_ns > r.capture_time_ns &&
+      (now_ns - r.capture_time_ns) > fresh_ns) {
+    return false;
+  }
+  return true;
+}
+
+bool IsLatestInputEligible(const PerCameraFusionInput& in,
+                           int64_t now_ns,
+                           double stale_threshold_ms) noexcept {
+  if (!IsCameraConfigPairable(in)) return false;
+  if (in.result.error_message == "invalid_extrinsics") return false;
+  const double eff_age_ms = EffectiveFrameAgeMs(in, now_ns);
+  if (!std::isfinite(eff_age_ms) || eff_age_ms > stale_threshold_ms ||
+      in.capture_time_ns <= 0) {
+    return false;
+  }
+  if (in.pose_trust == "uncalibrated" || in.pose_trust == "high_ambiguity") {
+    return false;
+  }
+  return in.result.pose.valid && in.result.pose.tag_count > 0 &&
+         IsFinitePose2d(in.result.pose.pose_2d) &&
+         IsFinitePose3d(in.result.pose.pose_3d);
+}
+
+struct EligibleCamera {
+  const PerCameraFusionInput* input{nullptr};
+  size_t per_cam_idx{0};
+  double delta_yaw_rad{0.0};
+  bool has_gyro_prop{false};
+  Pose2d prop_pose_2d{};
+  Pose3d prop_pose_3d{};
+};
+
+struct TimingAndGyroState {
+  int64_t min_contrib_ts_ns{0};
+  int64_t max_contrib_ts_ns{0};
+  int64_t weighted_ts_ns{0};
+  double spread_s{0.0};
+  double sigma_pos_spread_m{0.0};
+  double sigma_yaw_spread_rad{0.0};
+  std::optional<double> yaw_ref_rad;
+  bool all_gyro_propagated{false};
+};
+
+double CameraPositionWeight(const PoseEstimateResult& p) noexcept {
+  const double sx = std::isfinite(p.x_std_m)
+                        ? std::max(p.x_std_m, kMinInputXyStdM)
+                        : kMinInputXyStdM;
+  const double sy = std::isfinite(p.y_std_m)
+                        ? std::max(p.y_std_m, kMinInputXyStdM)
+                        : kMinInputXyStdM;
+  const double trust_scale = (p.tag_count >= kMinMultiTagCount)
+                                 ? kMultiTagTrustScale
+                                 : kSingleTagTrustScale;
+  return trust_scale / (0.5 * (sx * sx + sy * sy));
+}
+
+TimingAndGyroState ComputeTimingAndGyroPropagation(
+    std::vector<EligibleCamera>& eligible,
+    const GyroHistoryBuffer* gyro_history) {
+  TimingAndGyroState state;
+  if (eligible.empty()) return state;
+
+  state.min_contrib_ts_ns = eligible[0].input->capture_time_ns;
+  state.max_contrib_ts_ns = eligible[0].input->capture_time_ns;
+  for (const auto& e : eligible) {
+    state.min_contrib_ts_ns =
+        std::min(state.min_contrib_ts_ns, e.input->capture_time_ns);
+    state.max_contrib_ts_ns =
+        std::max(state.max_contrib_ts_ns, e.input->capture_time_ns);
+  }
+
+  double sum_w_ts = 0.0;
+  double sum_w_dt = 0.0;
+  for (const auto& e : eligible) {
+    const double w = CameraPositionWeight(e.input->result.pose);
+    sum_w_ts += w;
+    sum_w_dt += w * static_cast<double>(e.input->capture_time_ns -
+                                        state.min_contrib_ts_ns);
+  }
+  state.weighted_ts_ns =
+      (sum_w_ts > 0.0)
+          ? (state.min_contrib_ts_ns +
+             static_cast<int64_t>(std::llround(sum_w_dt / sum_w_ts)))
+          : state.max_contrib_ts_ns;
+
+  state.spread_s =
+      eligible.size() >= 2
+          ? std::max(0.0, static_cast<double>(state.max_contrib_ts_ns -
+                                              state.min_contrib_ts_ns) *
+                              vision::kSecondsPerNs)
+          : 0.0;
+  state.sigma_pos_spread_m = kAssumedSpreadVelMps * (state.spread_s * 0.5);
+
+  if (gyro_history != nullptr) {
+    const auto ref_yaw = gyro_history->InterpolateYaw(state.weighted_ts_ns);
+    if (ref_yaw.has_value() && std::isfinite(*ref_yaw)) {
+      state.yaw_ref_rad = *ref_yaw;
+    }
+  }
+
+  bool all_prop = state.yaw_ref_rad.has_value();
+  for (auto& e : eligible) {
+    e.delta_yaw_rad = 0.0;
+    e.has_gyro_prop = false;
+    if (state.yaw_ref_rad.has_value()) {
+      if (e.input->capture_time_ns == state.weighted_ts_ns) {
+        e.delta_yaw_rad = 0.0;
+        e.has_gyro_prop = true;
+      } else {
+        const auto cam_yaw =
+            gyro_history->InterpolateYaw(e.input->capture_time_ns);
+        if (cam_yaw.has_value() && std::isfinite(*cam_yaw)) {
+          e.delta_yaw_rad = WrapAngleRad(*state.yaw_ref_rad - *cam_yaw);
+          e.has_gyro_prop = true;
+        } else {
+          all_prop = false;
+        }
+      }
+    }
+    e.prop_pose_2d =
+        PropagatePose2dYaw(e.input->result.pose.pose_2d, e.delta_yaw_rad);
+    e.prop_pose_3d =
+        PropagatePose3dYaw(e.input->result.pose.pose_3d, e.delta_yaw_rad);
+  }
+  state.all_gyro_propagated = all_prop;
+
+  // When gyro yaw propagation aligned every contributing camera to t_ref,
+  // inter-camera heading spread is reduced from blind worst-case robot spin
+  // down to gyro drift over half the spread window.
+  const double eff_yaw_rate_rad_s =
+      (eligible.size() >= 2 && state.all_gyro_propagated)
+          ? vision::kDefaultGyroBaselineDriftRadS
+          : kAssumedSpreadYawRateRadS;
+  state.sigma_yaw_spread_rad = eff_yaw_rate_rad_s * (state.spread_s * 0.5);
+  return state;
+}
+
+void BronKerboschMaximalCliques(uint64_t r_mask,
+                                uint64_t p_mask,
+                                uint64_t x_mask,
+                                const std::vector<uint64_t>& adj,
+                                std::vector<uint64_t>& cliques) {
+  if (cliques.size() >= kMaxEnumeratedCliques) return;
+  if (p_mask == 0 && x_mask == 0) {
+    if (std::popcount(r_mask) >= kMinConsensusCliqueSize) {
+      cliques.push_back(r_mask);
+    }
+    return;
+  }
+
+  // Choose pivot u in (P | X) maximizing |P & N(u)| to minimize branching.
+  uint64_t px = p_mask | x_mask;
+  int best_deg = -1;
+  int pivot = -1;
+  while (px != 0) {
+    const int u = std::countr_zero(px);
+    px &= (px - 1);
+    const int deg = std::popcount(p_mask & adj[static_cast<size_t>(u)]);
+    if (deg > best_deg) {
+      best_deg = deg;
+      pivot = u;
+    }
+  }
+
+  uint64_t candidates =
+      (pivot >= 0) ? (p_mask & ~adj[static_cast<size_t>(pivot)]) : p_mask;
+  while (candidates != 0) {
+    const int v = std::countr_zero(candidates);
+    const uint64_t v_bit = uint64_t{1} << v;
+    candidates &= ~v_bit;
+    BronKerboschMaximalCliques(r_mask | v_bit,
+                               p_mask & adj[static_cast<size_t>(v)],
+                               x_mask & adj[static_cast<size_t>(v)], adj,
+                               cliques);
+    p_mask &= ~v_bit;
+    x_mask |= v_bit;
+  }
+}
+
+// Finds a clear agreeing consensus clique of size >= 2 among N >= 3 cameras.
+// Prefers largest clique size; fails closed on disjoint equal-size faction
+// splits (e.g., 2 cameras vs 2 cameras). Overlapping ties are broken by higher
+// total tag count, then higher combined positional precision (lower variance),
+// then tighter internal pairwise disagreement.
+std::optional<uint64_t> SelectConsensusClique(
+    const std::vector<EligibleCamera>& eligible,
+    double threshold_m,
+    double threshold_deg) {
+  const size_t n = eligible.size();
+  if (n < kMinCamerasForOutlierConsensus || n > kMaxConsensusBitmaskCameras) {
+    return std::nullopt;
+  }
+
+  std::vector<uint64_t> adj(n, 0);
+  std::vector<double> pair_norm_err(n * n, 0.0);
+  const double denom_m = std::max(threshold_m, kMinDisagreementNormFloor);
+  const double denom_deg = std::max(threshold_deg, kMinDisagreementNormFloor);
+
+  for (size_t i = 0; i < n; ++i) {
+    const auto& pi = eligible[i].prop_pose_2d;
+    for (size_t j = i + 1; j < n; ++j) {
+      const auto& pj = eligible[j].prop_pose_2d;
+      const double dist_m = std::hypot(pi.x_m - pj.x_m, pi.y_m - pj.y_m);
+      const double ang_deg =
+          std::abs(WrapAngleRad(pi.yaw_rad - pj.yaw_rad)) * vision::kRadToDeg;
+      if (dist_m <= threshold_m && ang_deg <= threshold_deg) {
+        adj[i] |= (uint64_t{1} << j);
+        adj[j] |= (uint64_t{1} << i);
+      }
+      const double norm = (dist_m / denom_m) + (ang_deg / denom_deg);
+      pair_norm_err[i * n + j] = norm;
+      pair_norm_err[j * n + i] = norm;
+    }
+  }
+
+  const uint64_t all_mask =
+      (n == kMaxConsensusBitmaskCameras) ? ~uint64_t{0} : ((uint64_t{1} << n) - 1);
+  std::vector<uint64_t> cliques;
+  BronKerboschMaximalCliques(0, all_mask, 0, adj, cliques);
+  if (cliques.empty()) return std::nullopt;
+
+  int max_size = 0;
+  for (uint64_t c : cliques) {
+    max_size = std::max(max_size, std::popcount(c));
+  }
+  if (max_size < kMinConsensusCliqueSize) return std::nullopt;
+
+  std::vector<uint64_t> top_cliques;
+  for (uint64_t c : cliques) {
+    if (std::popcount(c) == max_size) {
+      top_cliques.push_back(c);
+    }
+  }
+
+  // Fail closed when two completely disjoint cliques tie for largest size
+  // (e.g., 4 cameras split 2 vs 2 across opposing field locations).
+  for (size_t i = 0; i < top_cliques.size(); ++i) {
+    for (size_t j = i + 1; j < top_cliques.size(); ++j) {
+      if ((top_cliques[i] & top_cliques[j]) == 0) {
+        return std::nullopt;
+      }
+    }
+  }
+
+  struct CliqueScore {
+    uint64_t mask{0};
+    uint64_t total_tags{0};
+    double total_precision{0.0};
+    double max_internal_norm_err{0.0};
+  };
+
+  auto score_clique = [&](uint64_t mask) -> CliqueScore {
+    CliqueScore s;
+    s.mask = mask;
+    std::vector<size_t> members;
+    uint64_t m = mask;
+    while (m != 0) {
+      const size_t idx = static_cast<size_t>(std::countr_zero(m));
+      m &= (m - 1);
+      members.push_back(idx);
+      const auto& p = eligible[idx].input->result.pose;
+      s.total_tags += p.tag_count;
+      s.total_precision += CameraPositionWeight(p);
+    }
+    for (size_t a = 0; a < members.size(); ++a) {
+      for (size_t b = a + 1; b < members.size(); ++b) {
+        s.max_internal_norm_err =
+            std::max(s.max_internal_norm_err,
+                     pair_norm_err[members[a] * n + members[b]]);
+      }
+    }
+    return s;
+  };
+
+  CliqueScore best = score_clique(top_cliques[0]);
+  for (size_t i = 1; i < top_cliques.size(); ++i) {
+    const CliqueScore cand = score_clique(top_cliques[i]);
+    if (cand.total_tags != best.total_tags) {
+      if (cand.total_tags > best.total_tags) best = cand;
+    } else if (cand.total_precision != best.total_precision) {
+      if (cand.total_precision > best.total_precision) best = cand;
+    } else if (cand.max_internal_norm_err < best.max_internal_norm_err) {
+      best = cand;
+    }
+  }
+  return best.mask;
+}
+
+struct PoseSanityGateBounds {
+  double field_margin_m{vision::kDefaultFieldMarginM};
+  double max_robot_z_m{vision::kDefaultMaxRobotZM};
+  double max_robot_tilt_rad{vision::kDefaultMaxRobotTiltRad};
+  double max_reproj_error_px{vision::kDefaultMaxReprojErrorPx};
+  double floor_z_m{vision::kDefaultFloorZM};
+  bool check_field_bounds{false};
+};
+
+PoseSanityGateBounds AggregateSanityGateBounds(
+    const std::vector<const PerCameraFusionInput*>& cams,
+    const FieldLayout& layout) noexcept {
+  PoseSanityGateBounds b;
+  b.check_field_bounds =
+      !layout.solver_layout.empty() && layout.length_m > 0.0 &&
+      layout.width_m > 0.0;
+
+  if (cams.empty()) return b;
+
+  bool has_margin = false;
+  bool has_max_z = false;
+  bool has_max_tilt = false;
+  bool has_max_reproj = false;
+  double sum_floor_z = 0.0;
+  size_t floor_z_count = 0;
+
+  for (const auto* in : cams) {
+    if (std::isfinite(in->field_margin_m) && in->field_margin_m >= 0.0) {
+      b.field_margin_m = has_margin
+                             ? std::min(b.field_margin_m, in->field_margin_m)
+                             : in->field_margin_m;
+      has_margin = true;
+    }
+    if (std::isfinite(in->max_robot_z_m) && in->max_robot_z_m > 0.0) {
+      b.max_robot_z_m = has_max_z
+                            ? std::min(b.max_robot_z_m, in->max_robot_z_m)
+                            : in->max_robot_z_m;
+      has_max_z = true;
+    }
+    if (std::isfinite(in->max_robot_tilt_rad) && in->max_robot_tilt_rad > 0.0) {
+      b.max_robot_tilt_rad =
+          has_max_tilt ? std::min(b.max_robot_tilt_rad, in->max_robot_tilt_rad)
+                       : in->max_robot_tilt_rad;
+      has_max_tilt = true;
+    }
+    if (std::isfinite(in->max_reproj_error_px) &&
+        in->max_reproj_error_px > 0.0) {
+      b.max_reproj_error_px =
+          has_max_reproj
+              ? std::min(b.max_reproj_error_px, in->max_reproj_error_px)
+              : in->max_reproj_error_px;
+      has_max_reproj = true;
+    }
+    if (std::isfinite(in->floor_z_m)) {
+      sum_floor_z += in->floor_z_m;
+      ++floor_z_count;
+    }
+  }
+  if (!has_max_z) b.max_robot_z_m = 0.0;
+  if (!has_max_tilt) b.max_robot_tilt_rad = 0.0;
+  if (!has_max_reproj) b.max_reproj_error_px = 0.0;
+  if (floor_z_count > 0) {
+    b.floor_z_m = sum_floor_z / static_cast<double>(floor_z_count);
+  }
+  return b;
+}
+
+bool PassesPoseSanityGates(const gpu_apriltags::SE3& T_field_robot,
+                           double reproj_rms_px,
+                           bool check_reproj,
+                           const FieldLayout& layout,
+                           const PoseSanityGateBounds& bounds) noexcept {
+  const Pose3d p3 = Pose3d::FromSE3(T_field_robot);
+  const Pose2d p2 = p3.ToPose2d();
+  if (!IsFinitePose3d(p3) || !IsFinitePose2d(p2) ||
+      !std::isfinite(T_field_robot.R[kMat3IdxR22])) {
+    return false;
+  }
+  if (check_reproj) {
+    if (!std::isfinite(reproj_rms_px)) return false;
+    if (bounds.max_reproj_error_px > 0.0 &&
+        reproj_rms_px > bounds.max_reproj_error_px) {
+      return false;
+    }
+  }
+  if (bounds.check_field_bounds) {
+    if (p2.x_m < -bounds.field_margin_m ||
+        p2.x_m > layout.length_m + bounds.field_margin_m ||
+        p2.y_m < -bounds.field_margin_m ||
+        p2.y_m > layout.width_m + bounds.field_margin_m) {
+      return false;
+    }
+  }
+  if (bounds.max_robot_z_m > 0.0 &&
+      std::abs(p3.z_m - bounds.floor_z_m) > bounds.max_robot_z_m) {
+    return false;
+  }
+  if (bounds.max_robot_tilt_rad > 0.0) {
+    const double cos_tilt =
+        std::clamp(T_field_robot.R[kMat3IdxR22], -1.0, 1.0);
+    const double tilt_rad = std::acos(cos_tilt);
+    if (!std::isfinite(tilt_rad) || tilt_rad > bounds.max_robot_tilt_rad) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Computes the exact yaw Fisher information H_rot[2, 2] (rad^-2) contributed by
+// `prior` at solved pose `T_field_robot`, matching gpu_apriltags::refine_robot_pose_lm.
+// Returns std::nullopt if the prior parameters are invalid/non-finite.
+std::optional<double> ComputeImuPriorYawInfo(
+    const gpu_apriltags::ImuPrior& prior,
+    const gpu_apriltags::SE3& T_field_robot) noexcept {
+  if (prior.mode == gpu_apriltags::ImuPriorMode::None) return 0.0;
+
+  gpu_apriltags::Mat3 R_prior = gpu_apriltags::mat3_identity();
+  gpu_apriltags::Mat3 rot_info = gpu_apriltags::mat3_zero();
+
+  if (prior.mode == gpu_apriltags::ImuPriorMode::OrientationPrior) {
+    for (double v : prior.R_field_robot_prior) {
+      if (!std::isfinite(v)) return std::nullopt;
+    }
+    for (double v : prior.rot_cov) {
+      if (!std::isfinite(v)) return std::nullopt;
+    }
+    R_prior = prior.R_field_robot_prior;
+    if (!gpu_apriltags::invert_spd_3x3(prior.rot_cov, rot_info)) {
+      return std::nullopt;
+    }
+  } else {
+    // ImuPriorMode::PlanarFloorHeadingPrior
+    if (!std::isfinite(prior.yaw_rad) ||
+        !std::isfinite(prior.sigma_roll_pitch_rad) ||
+        !std::isfinite(prior.sigma_yaw_rad) || prior.sigma_yaw_rad <= 0.0 ||
+        prior.sigma_roll_pitch_rad <= 0.0) {
+      return std::nullopt;
+    }
+    const gpu_apriltags::Mat3 Rz =
+        gpu_apriltags::exp_so3(gpu_apriltags::Vec3{0.0, 0.0, prior.yaw_rad});
+    R_prior = gpu_apriltags::mat3_mul(Rz, prior.R_level_reference);
+    const double srp2 = std::max(
+        prior.sigma_roll_pitch_rad * prior.sigma_roll_pitch_rad,
+        kMinPriorVarianceRad2);
+    const double syaw2 =
+        std::max(prior.sigma_yaw_rad * prior.sigma_yaw_rad,
+                 kMinPriorVarianceRad2);
+    rot_info[0] = 1.0 / srp2;
+    rot_info[4] = 1.0 / srp2;
+    rot_info[8] = 1.0 / syaw2;
+  }
+
+  const gpu_apriltags::Mat3 dR =
+      gpu_apriltags::mat3_mul(gpu_apriltags::mat3_transpose(R_prior),
+                              T_field_robot.R);
+  const gpu_apriltags::Vec3 e_rot = gpu_apriltags::log_so3(dR);
+  const gpu_apriltags::Vec3 neg_e{-e_rot[0], -e_rot[1], -e_rot[2]};
+  const gpu_apriltags::Mat3 Jr_inv = gpu_apriltags::left_jacobian_inv_so3(neg_e);
+  const gpu_apriltags::Mat3 Jrot =
+      gpu_apriltags::mat3_mul(Jr_inv, gpu_apriltags::mat3_transpose(T_field_robot.R));
+  const gpu_apriltags::Mat3 IJ = gpu_apriltags::mat3_mul(rot_info, Jrot);
+  const gpu_apriltags::Mat3 H_rot =
+      gpu_apriltags::mat3_mul(gpu_apriltags::mat3_transpose(Jrot), IJ);
+  const double yaw_info = H_rot[kMat3IdxR22];
+  if (!std::isfinite(yaw_info) || yaw_info < 0.0) return std::nullopt;
+  return yaw_info;
+}
+
+// Extracts visual-only yaw variance (rad^2) from an IMU-constrained posterior
+// yaw variance using the Schur complement identity:
+//   1 / var_post = I_visual_eff + I_imu_yaw.
+// Falls back to kImuConstrainedFallbackYawStdRad^2 when visual yaw information
+// is unobservable or non-positive so downstream estimators never double-count
+// the robot's gyro.
+double ExtractVisualOnlyYawVar(double post_yaw_var_rad2,
+                               std::optional<double> imu_yaw_info_rad_inv2,
+                               bool force_unobservable) noexcept {
+  constexpr double kFallbackVar =
+      kImuConstrainedFallbackYawStdRad * kImuConstrainedFallbackYawStdRad;
+  if (force_unobservable || !imu_yaw_info_rad_inv2.has_value() ||
+      !std::isfinite(post_yaw_var_rad2) ||
+      post_yaw_var_rad2 <= kMinPriorVarianceRad2) {
+    return kFallbackVar;
+  }
+  const double total_yaw_info = 1.0 / post_yaw_var_rad2;
+  const double visual_yaw_info = total_yaw_info - *imu_yaw_info_rad_inv2;
+  if (!std::isfinite(visual_yaw_info) ||
+      visual_yaw_info <= kMinVisualYawInfoRadInv2) {
+    return kFallbackVar;
+  }
+  return 1.0 / visual_yaw_info;
+}
+
 }  // namespace
 
 double EffectiveSyncSpreadMs(double max_sync_spread_ms, double max_period_ms) {
@@ -92,6 +677,135 @@ double EffectiveSyncSpreadMs(double max_sync_spread_ms, double max_period_ms) {
       std::min(kSyncSpreadFramePeriodFactor * max_period_ms, auto_ceiling_ms));
 }
 
+SynchronizedSelection SelectSynchronizedCameraFrames(
+    const std::vector<PerCameraFusionInput>& latest_inputs,
+    const std::vector<std::vector<FrameResult>>& per_cam_recent,
+    int64_t now_ns,
+    double stale_threshold_ms,
+    int64_t sync_window_ns) {
+  SynchronizedSelection sel;
+  sel.inputs = latest_inputs;
+  for (auto& in : sel.inputs) {
+    in.pre_exclude_reason.clear();
+  }
+  if (sel.inputs.empty() || !std::isfinite(stale_threshold_ms) ||
+      stale_threshold_ms < 0.0) {
+    return sel;
+  }
+
+  const int64_t fresh_ns = static_cast<int64_t>(
+      std::llround(stale_threshold_ms * static_cast<double>(vision::kNsPerMs)));
+
+  if (sync_window_ns >= 0) {
+    std::vector<int64_t> candidate_anchors;
+    size_t pairable_camera_count = 0;
+    for (size_t ci = 0; ci < sel.inputs.size() && ci < per_cam_recent.size();
+         ++ci) {
+      bool cam_has_pairable = false;
+      for (const auto& r : per_cam_recent[ci]) {
+        if (IsFrameResultPairable(sel.inputs[ci], r, now_ns, fresh_ns)) {
+          candidate_anchors.push_back(r.capture_time_ns);
+          cam_has_pairable = true;
+        }
+      }
+      if (cam_has_pairable) ++pairable_camera_count;
+    }
+
+    if (!candidate_anchors.empty() &&
+        pairable_camera_count >= kMinPairedCameras) {
+      // Sort candidate anchors strictly newest-first. Searching the half-open
+      // window [anchor - sync_window_ns, anchor] guarantees every matched set
+      // has spread <= sync_window_ns and max_t == anchor, so the first anchor
+      // achieving a given match count is strictly the newest valid anchor with
+      // minimum spread for that anchor timestamp (preventing stale-anchor
+      // lock-in).
+      std::sort(candidate_anchors.rbegin(), candidate_anchors.rend());
+      candidate_anchors.erase(
+          std::unique(candidate_anchors.begin(), candidate_anchors.end()),
+          candidate_anchors.end());
+
+      size_t best_count = 0;
+      int64_t best_anchor = 0;
+      for (int64_t anchor : candidate_anchors) {
+        size_t matched = 0;
+        for (size_t ci = 0;
+             ci < sel.inputs.size() && ci < per_cam_recent.size(); ++ci) {
+          bool cam_matched = false;
+          for (const auto& r : per_cam_recent[ci]) {
+            if (!IsFrameResultPairable(sel.inputs[ci], r, now_ns, fresh_ns)) {
+              continue;
+            }
+            if (r.capture_time_ns <= anchor &&
+                (anchor - r.capture_time_ns) <= sync_window_ns) {
+              cam_matched = true;
+              break;
+            }
+          }
+          if (cam_matched) ++matched;
+        }
+        if (matched >= kMinPairedCameras && matched > best_count) {
+          best_count = matched;
+          best_anchor = anchor;
+          if (best_count == pairable_camera_count) break;
+        }
+      }
+
+      if (best_count >= kMinPairedCameras) {
+        sel.matched_count = best_count;
+        sel.newest_cap_ns = 0;
+        for (size_t ci = 0; ci < sel.inputs.size(); ++ci) {
+          const FrameResult* best_r = nullptr;
+          if (ci < per_cam_recent.size()) {
+            for (const auto& r : per_cam_recent[ci]) {
+              if (!IsFrameResultPairable(sel.inputs[ci], r, now_ns, fresh_ns)) {
+                continue;
+              }
+              if (r.capture_time_ns <= best_anchor &&
+                  (best_anchor - r.capture_time_ns) <= sync_window_ns) {
+                if (best_r == nullptr ||
+                    r.capture_time_ns > best_r->capture_time_ns) {
+                  best_r = &r;
+                }
+              }
+            }
+          }
+          if (best_r != nullptr) {
+            sel.inputs[ci].result = *best_r;
+            sel.inputs[ci].capture_time_ns = best_r->capture_time_ns;
+            sel.inputs[ci].pose_trust = best_r->pose_trust;
+            if (now_ns > 0) {
+              sel.inputs[ci].frame_age_ms = std::max(
+                  0.0, static_cast<double>(now_ns - best_r->capture_time_ns) *
+                           vision::kMsPerNs);
+            }
+            sel.inputs[ci].pre_exclude_reason.clear();
+            sel.newest_cap_ns =
+                std::max(sel.newest_cap_ns, best_r->capture_time_ns);
+          } else if (IsLatestInputEligible(sel.inputs[ci], now_ns,
+                                           stale_threshold_ms)) {
+            // Partial match: explicitly exclude unmatched eligible cameras so
+            // a newer unmatched frame timestamp cannot override newest_ts_ns
+            // inside ComputeMultiCameraFusion().
+            sel.inputs[ci].pre_exclude_reason = "timestamp_spread";
+          }
+        }
+        return sel;
+      }
+    }
+  }
+
+  // No synchronized multi-camera match: keep latest_inputs and compute
+  // newest_cap_ns strictly across valid/eligible pose cameras.
+  sel.matched_count = 0;
+  sel.newest_cap_ns = 0;
+  for (const auto& in : sel.inputs) {
+    if (IsLatestInputEligible(in, now_ns, stale_threshold_ms)) {
+      sel.newest_cap_ns = std::max(sel.newest_cap_ns, in.capture_time_ns);
+    }
+  }
+  return sel;
+}
+
 FusionSnapshot ComputeMultiCameraFusion(
     const std::vector<PerCameraFusionInput>& inputs,
     const FieldLayout& layout,
@@ -100,15 +814,12 @@ FusionSnapshot ComputeMultiCameraFusion(
     const gpu_apriltags::ImuPrior* imu_prior,
     double max_fresh_age_ms,
     double max_sync_spread_ms,
-    int64_t reference_now_ns) {
+    int64_t reference_now_ns,
+    const GyroHistoryBuffer* gyro_history) {
   FusionSnapshot out;
   out.disagreement_threshold_m = threshold_m;
   out.disagreement_threshold_deg = threshold_deg;
 
-  struct EligibleCamera {
-    const PerCameraFusionInput* input;
-    size_t per_cam_idx;
-  };
   std::vector<EligibleCamera> eligible;
   eligible.reserve(inputs.size());
 
@@ -116,10 +827,12 @@ FusionSnapshot ComputeMultiCameraFusion(
     const double eff_age_ms = EffectiveFrameAgeMs(in, reference_now_ns);
     const bool ext_valid = HasValidExtrinsics(in.extrinsics) &&
                            in.result.error_message != "invalid_extrinsics";
+    const bool pose_finite = IsFinitePose2d(in.result.pose.pose_2d) &&
+                             IsFinitePose3d(in.result.pose.pose_3d);
     PerCameraPoseSnapshot snap;
     snap.stable_key = in.stable_key;
     snap.name = in.name;
-    snap.valid = in.result.pose.valid && ext_valid;
+    snap.valid = in.result.pose.valid && pose_finite && ext_valid;
     snap.pose_2d = in.result.pose.pose_2d;
     snap.pose_3d = in.result.pose.pose_3d;
     snap.tag_count = in.result.pose.tag_count;
@@ -137,7 +850,8 @@ FusionSnapshot ComputeMultiCameraFusion(
     } else if (!ext_valid) {
       snap.included_in_fusion = false;
       snap.exclude_reason = "invalid_extrinsics";
-    } else if (eff_age_ms > max_fresh_age_ms || in.capture_time_ns <= 0) {
+    } else if (!std::isfinite(eff_age_ms) || !(eff_age_ms <= max_fresh_age_ms) ||
+               in.capture_time_ns <= 0) {
       snap.included_in_fusion = false;
       snap.exclude_reason = "stale_frame";
     } else if (!in.calibrated_for_resolution ||
@@ -147,9 +861,13 @@ FusionSnapshot ComputeMultiCameraFusion(
     } else if (in.pose_trust == "high_ambiguity") {
       snap.included_in_fusion = false;
       snap.exclude_reason = "high_ambiguity";
-    } else if (!in.result.pose.valid || in.result.pose.tag_count == 0) {
+    } else if (!in.result.pose.valid || !pose_finite ||
+               in.result.pose.tag_count == 0) {
       snap.included_in_fusion = false;
       snap.exclude_reason = "no_valid_pose";
+    } else if (!in.pre_exclude_reason.empty()) {
+      snap.included_in_fusion = false;
+      snap.exclude_reason = in.pre_exclude_reason;
     } else {
       snap.included_in_fusion = true;
       snap.exclude_reason.clear();
@@ -197,46 +915,17 @@ FusionSnapshot ComputeMultiCameraFusion(
     }
   }
 
-  int64_t min_contrib_ts_ns = eligible[0].input->capture_time_ns;
-  int64_t max_contrib_ts_ns = eligible[0].input->capture_time_ns;
-  for (const auto& e : eligible) {
-    min_contrib_ts_ns = std::min(min_contrib_ts_ns, e.input->capture_time_ns);
-    max_contrib_ts_ns = std::max(max_contrib_ts_ns, e.input->capture_time_ns);
-  }
-  double sum_w_ts = 0.0;
-  double sum_w_dt = 0.0;
-  for (const auto& e : eligible) {
-    const auto& p = e.input->result.pose;
-    const double sx = std::max(p.x_std_m, kMinInputXyStdM);
-    const double sy = std::max(p.y_std_m, kMinInputXyStdM);
-    const double trust_scale = (p.tag_count >= kMinMultiTagCount)
-                                   ? kMultiTagTrustScale
-                                   : kSingleTagTrustScale;
-    const double w = trust_scale / (0.5 * (sx * sx + sy * sy));
-    sum_w_ts += w;
-    sum_w_dt +=
-        w * static_cast<double>(e.input->capture_time_ns - min_contrib_ts_ns);
-  }
-  const int64_t weighted_ts_ns =
-      (sum_w_ts > 0.0)
-          ? (min_contrib_ts_ns +
-             static_cast<int64_t>(std::llround(sum_w_dt / sum_w_ts)))
-          : max_contrib_ts_ns;
-  const double spread_s =
-      eligible.size() >= 2
-          ? std::max(0.0, static_cast<double>(max_contrib_ts_ns -
-                                              min_contrib_ts_ns) *
-                              vision::kSecondsPerNs)
-          : 0.0;
-  const double sigma_pos_spread_m = kAssumedSpreadVelMps * (spread_s * 0.5);
-  const double sigma_yaw_spread_rad =
-      kAssumedSpreadYawRateRadS * (spread_s * 0.5);
+  // Compute reference timestamp and propagate asynchronous camera poses to
+  // t_ref using gyro yaw history when available.
+  TimingAndGyroState timing =
+      ComputeTimingAndGyroPropagation(eligible, gyro_history);
 
-  // Compute pairwise disagreement across all time-aligned eligible cameras.
+  // Compute pairwise disagreement across all time-aligned eligible cameras
+  // using gyro-propagated poses at t_ref.
   for (size_t i = 0; i < eligible.size(); ++i) {
-    const auto& pi = eligible[i].input->result.pose.pose_2d;
+    const auto& pi = eligible[i].prop_pose_2d;
     for (size_t j = i + 1; j < eligible.size(); ++j) {
-      const auto& pj = eligible[j].input->result.pose.pose_2d;
+      const auto& pj = eligible[j].prop_pose_2d;
       const double dist_m = std::hypot(pi.x_m - pj.x_m, pi.y_m - pj.y_m);
       const double ang_deg =
           std::abs(WrapAngleRad(pi.yaw_rad - pj.yaw_rad)) * vision::kRadToDeg;
@@ -244,51 +933,128 @@ FusionSnapshot ComputeMultiCameraFusion(
       if (ang_deg > out.max_disagreement_deg) out.max_disagreement_deg = ang_deg;
     }
   }
-  out.disagreement_alert =
+
+  const bool has_disagreement =
       eligible.size() >= 2 &&
-      (out.max_disagreement_m > threshold_m ||
-       out.max_disagreement_deg > threshold_deg);
+      !(out.max_disagreement_m <= threshold_m &&
+        out.max_disagreement_deg <= threshold_deg);
+  if (has_disagreement) {
+    std::optional<uint64_t> consensus_mask;
+    if (eligible.size() >= kMinCamerasForOutlierConsensus) {
+      consensus_mask =
+          SelectConsensusClique(eligible, threshold_m, threshold_deg);
+    }
+
+    if (!consensus_mask.has_value()) {
+      // Unresolvable disagreement (2-camera disagreement, all-disagree, or
+      // disjoint equal-size faction split): fail closed.
+      out.disagreement_alert = true;
+      for (const auto& e : eligible) {
+        out.contributing_cameras.push_back(e.input->name);
+        out.contributing_camera_keys.push_back(e.input->stable_key);
+      }
+      out.timestamp_ns = timing.weighted_ts_ns;
+      out.valid = false;
+      return out;
+    }
+
+    // Consensus clique of size >= 2 resolved the disagreement: exclude only
+    // outlier cameras with "pose_outlier" and keep disagreement_alert=false
+    // because the contributing cameras agree within threshold (so downstream
+    // VisionNt4Consumer accepts the valid consensus pose while diagnostics
+    // still observe max_disagreement_m/deg and exclude_reason="pose_outlier").
+    std::vector<EligibleCamera> surviving;
+    surviving.reserve(eligible.size());
+    for (size_t i = 0; i < eligible.size(); ++i) {
+      if ((*consensus_mask & (uint64_t{1} << i)) != 0) {
+        surviving.push_back(eligible[i]);
+      } else {
+        out.per_camera_poses[eligible[i].per_cam_idx].included_in_fusion =
+            false;
+        out.per_camera_poses[eligible[i].per_cam_idx].exclude_reason =
+            "pose_outlier";
+      }
+    }
+    eligible = std::move(surviving);
+    out.disagreement_alert = false;
+    // Recompute timing and gyro deltas over only the agreeing consensus clique.
+    timing = ComputeTimingAndGyroPropagation(eligible, gyro_history);
+  }
 
   for (const auto& e : eligible) {
     out.contributing_cameras.push_back(e.input->name);
     out.contributing_camera_keys.push_back(e.input->stable_key);
   }
-  out.timestamp_ns = weighted_ts_ns;
+  out.timestamp_ns = timing.weighted_ts_ns;
 
-  // Never publish an averaged pose of disagreeing cameras as valid=true.
-  if (out.disagreement_alert) {
-    out.valid = false;
-    return out;
-  }
+  const bool used_external_imu_prior =
+      imu_prior != nullptr &&
+      imu_prior->mode != gpu_apriltags::ImuPriorMode::None;
 
-  // Single contributing camera: directly adopt its pose.
+  // Single contributing camera: directly adopt its pose (still stripping
+  // MegaTag2 IMU yaw prior double-counting when applicable).
   if (eligible.size() == 1) {
-    const auto& p = eligible[0].input->result.pose;
+    const auto& in = *eligible[0].input;
+    const auto& p = in.result.pose;
     out.valid = true;
     out.pose_2d = p.pose_2d;
     out.pose_3d = p.pose_3d;
     out.x_std_m = p.x_std_m;
     out.y_std_m = p.y_std_m;
     out.yaw_std_rad = p.yaw_std_rad;
+    if (used_external_imu_prior && p.used_imu_prior) {
+      const double ma =
+          (std::isfinite(in.mount_angle_std_rad) &&
+           in.mount_angle_std_rad >= 0.0)
+              ? in.mount_angle_std_rad
+              : vision::kDefaultMountAngleStdRad;
+      const double mount_yaw_var = ma * ma;
+      const auto imu_yaw_info =
+          ComputeImuPriorYawInfo(*imu_prior, p.pose_3d.ToSE3());
+      const double post_yaw_var = p.cov_6x6[kCov6IdxYawYaw];
+      const bool force_unobservable =
+          (p.tag_count < kMinMultiTagCount) || !(post_yaw_var > 0.0);
+      const double visual_yaw_var = ExtractVisualOnlyYawVar(
+          post_yaw_var, imu_yaw_info, force_unobservable);
+      out.yaw_std_rad = std::max(
+          kMinFusedYawStdRad, std::sqrt(visual_yaw_var + mount_yaw_var));
+    }
     return out;
   }
 
   // Multi-camera joint solve using gpu_apriltags::solve_multi_camera when
-  // cameras agree (avoids Huber dropping an entire disagreeing camera while
-  // still producing an optimal joint SE(3) estimate in normal operation).
-  if (!out.disagreement_alert && !layout.solver_layout.empty()) {
+  // cameras agree (produces an optimal joint SE(3) estimate with full corner
+  // covariance propagation, mount uncertainty, and post-solve sanity gates).
+  if (!layout.solver_layout.empty()) {
+    struct RigCameraMeta {
+      const PerCameraFusionInput* input{nullptr};
+      gpu_apriltags::SE3 T_robot_cam_eff{};
+      std::vector<std::pair<int32_t, double>> tag_ranges;
+    };
     gpu_apriltags::CameraRig rig;
     std::vector<gpu_apriltags::TagObservation> all_obs;
+    std::vector<RigCameraMeta> rig_cams;
+    std::vector<const PerCameraFusionInput*> rig_cam_inputs;
+    rig_cams.reserve(eligible.size());
+    rig_cam_inputs.reserve(eligible.size());
+
     for (const auto& e : eligible) {
       const auto& in = *e.input;
       if (in.camera_model.width <= 0 || in.camera_model.height <= 0 ||
           !HasValidExtrinsics(in.extrinsics)) {
         continue;
       }
-      rig.add_camera(static_cast<int32_t>(in.camera_id), in.camera_model,
-                     in.extrinsics->ToRobotFromCamera());
+      const gpu_apriltags::SE3 T_robot_cam_eff =
+          PropagateExtrinsicsForReferenceTime(
+              in.extrinsics->ToRobotFromCamera(), e.delta_yaw_rad);
+
+      RigCameraMeta meta;
+      meta.input = &in;
+      meta.T_robot_cam_eff = T_robot_cam_eff;
+
       for (const auto& t : in.result.tags) {
         if (!t.valid) continue;
+        if (!IsFiniteCorners(t.corners_px)) continue;
         const FieldTag* ftag = layout.FindTag(t.tag_id);
         if (!ftag) continue;
         gpu_apriltags::TagObservation obs;
@@ -296,76 +1062,192 @@ FusionSnapshot ComputeMultiCameraFusion(
         obs.family_id = 0;
         obs.tag_size_m = ftag->tag_size_m;
         obs.corners = t.corners_px;
-        obs.corner_cov = t.corner_cov;
-        obs.has_corner_cov = t.has_corner_cov;
-        obs.default_corner_sigma_px = vision::kDefaultCornerSigmaPx;
+        if (t.has_corner_cov && IsValidCornerCov(t.corner_cov)) {
+          // Add subpixel quantization + lens systematic corner variance in
+          // quadrature, matching core/backends/apriltag_stage.cc.
+          auto cov = t.corner_cov;
+          for (auto& c : cov) {
+            c[0] += kCornerSystematicVarPx2;
+            c[2] += kCornerSystematicVarPx2;
+          }
+          obs.set_corner_covariances(cov);
+        } else {
+          obs.set_isotropic_sigma(vision::kDefaultCornerSigmaPx);
+        }
         obs.decision_margin = t.decision_margin;
         obs.hamming = t.hamming;
         obs.timestamp_s =
             static_cast<double>(in.capture_time_ns) * vision::kSecondsPerNs;
         obs.camera_id = static_cast<int32_t>(in.camera_id);
         all_obs.push_back(obs);
+        meta.tag_ranges.emplace_back(t.tag_id, t.range_m);
+      }
+
+      if (!meta.tag_ranges.empty()) {
+        rig.add_camera(static_cast<int32_t>(in.camera_id), in.camera_model,
+                       T_robot_cam_eff);
+        rig_cam_inputs.push_back(&in);
+        rig_cams.push_back(std::move(meta));
       }
     }
 
     if (rig.size() >= 2 && all_obs.size() >= 2) {
+      const PoseSanityGateBounds gate_bounds =
+          AggregateSanityGateBounds(rig_cam_inputs, layout);
+
       gpu_apriltags::MultiCameraOptions mopts;
       mopts.max_lm_iters = kMultiCameraMaxLmIters;
       mopts.robust_loss = gpu_apriltags::RobustLoss::Huber;
       mopts.enable_outlier_rejection = true;
-      if (imu_prior != nullptr) {
+      if (used_external_imu_prior) {
         mopts.imu_prior = *imu_prior;
+        if (mopts.imu_prior.mode ==
+                gpu_apriltags::ImuPriorMode::PlanarFloorHeadingPrior &&
+            timing.yaw_ref_rad.has_value()) {
+          // Synchronize the heading prior to the exact fusion reference time
+          // t_ref that camera extrinsics were propagated to.
+          mopts.imu_prior.yaw_rad = *timing.yaw_ref_rad;
+          mopts.imu_prior.gyro_history = nullptr;
+        }
       } else {
-        // Soft planar floor prior for FRC robots when no IMU heading is present.
+        // Soft planar floor prior for FRC robots when no IMU heading is
+        // present.
         mopts.imu_prior = gpu_apriltags::ImuPrior::make_planar_floor_heading(
             kPlanarPriorHeadingYawRad,
             /*sigma_yaw_rad=*/kPlanarPriorSigmaYawRad,
             /*sigma_roll_pitch_rad=*/kPlanarPriorSigmaRollPitchRad,
-            /*floor_z_m=*/kPlanarPriorFloorZM,
+            /*floor_z_m=*/gate_bounds.floor_z_m,
             /*sigma_z_m=*/kPlanarPriorSigmaZM);
       }
       const auto solved = gpu_apriltags::solve_multi_camera(
           all_obs, layout.solver_layout, rig, mopts);
       if (solved.valid) {
-        const auto p3 = Pose3d::FromSE3(solved.pose);
-        const auto p2 = p3.ToPose2d();
-        if (std::isfinite(p2.x_m) && std::isfinite(p2.y_m) &&
-            std::isfinite(p2.yaw_rad)) {
-          const auto cov3 = solved.position_yaw_covariance();
-          out.valid = true;
-          out.pose_3d = p3;
-          out.pose_2d = p2;
-          out.x_std_m = std::hypot(
-              std::max(kMinFusedXyStdM,
-                       std::sqrt(std::max(0.0, cov3[kCov3IdxXx]))),
-              sigma_pos_spread_m);
-          out.y_std_m = std::hypot(
-              std::max(kMinFusedXyStdM,
-                       std::sqrt(std::max(0.0, cov3[kCov3IdxYy]))),
-              sigma_pos_spread_m);
-          out.yaw_std_rad = std::hypot(
-              std::max(kMinFusedYawStdRad,
-                       std::sqrt(std::max(0.0, cov3[kCov3IdxYawYaw]))),
-              sigma_yaw_spread_rad);
-          out.cov_xy_m2 = cov3[kCov3IdxXy];
+        const auto cov3 = solved.position_yaw_covariance();
+        const bool cov_finite = std::isfinite(cov3[kCov3IdxXx]) &&
+                                std::isfinite(cov3[kCov3IdxXy]) &&
+                                std::isfinite(cov3[kCov3IdxYy]) &&
+                                std::isfinite(cov3[kCov3IdxYawYaw]);
+        if (!cov_finite ||
+            !PassesPoseSanityGates(solved.pose, solved.reproj_rms_px,
+                                   /*check_reproj=*/true, layout,
+                                   gate_bounds)) {
+          // Fail closed on joint solve sanity-gate violations rather than
+          // publishing a garbage pose.
+          out.valid = false;
           return out;
         }
+
+        // Propagate per-camera mount translation and angular uncertainty into
+        // the joint multi-camera estimate. For K independently mounted cameras
+        // contributing to the joint solve, independent mount error variances
+        // combine as (1 / K^2) * sum_c var_mount_c.
+        double sum_mount_xy_var = 0.0;
+        double sum_mount_yaw_var = 0.0;
+        for (const auto& cam_meta : rig_cams) {
+          const auto& in = *cam_meta.input;
+          const gpu_apriltags::SE3 T_field_cam =
+              solved.pose.compose(cam_meta.T_robot_cam_eff);
+          double sum_range_m = 0.0;
+          size_t range_count = 0;
+          for (const auto& [tag_id, det_range_m] : cam_meta.tag_ranges) {
+            if (std::isfinite(det_range_m) && det_range_m > 0.0) {
+              sum_range_m += det_range_m;
+              ++range_count;
+            } else if (const FieldTag* ftag = layout.FindTag(tag_id)) {
+              const double geom_range_m = gpu_apriltags::vec3_norm(
+                  gpu_apriltags::vec3_sub(ftag->T_field_tag_at.t,
+                                          T_field_cam.t));
+              if (std::isfinite(geom_range_m) && geom_range_m > 0.0) {
+                sum_range_m += geom_range_m;
+                ++range_count;
+              }
+            }
+          }
+          const double mean_range_m =
+              (range_count > 0)
+                  ? (sum_range_m / static_cast<double>(range_count))
+                  : 0.0;
+          const double mt =
+              (std::isfinite(in.mount_translation_std_m) &&
+               in.mount_translation_std_m >= 0.0)
+                  ? in.mount_translation_std_m
+                  : vision::kDefaultMountTranslationStdM;
+          const double ma =
+              (std::isfinite(in.mount_angle_std_rad) &&
+               in.mount_angle_std_rad >= 0.0)
+                  ? in.mount_angle_std_rad
+                  : vision::kDefaultMountAngleStdRad;
+          sum_mount_xy_var +=
+              mt * mt + (mean_range_m * ma) * (mean_range_m * ma);
+          sum_mount_yaw_var += ma * ma;
+        }
+        const double k_cams = static_cast<double>(rig_cams.size());
+        const double inv_k2 = 1.0 / (k_cams * k_cams);
+        const double combined_mount_xy_var = sum_mount_xy_var * inv_k2;
+        const double combined_mount_yaw_var = sum_mount_yaw_var * inv_k2;
+
+        // Prevent MegaTag2 gyro double-counting: strip the external IMU yaw
+        // prior information from posterior cov3[8] to recover visual-only yaw
+        // variance.
+        double visual_yaw_var = std::max(0.0, cov3[kCov3IdxYawYaw]);
+        if (used_external_imu_prior) {
+          const auto imu_yaw_info =
+              ComputeImuPriorYawInfo(mopts.imu_prior, solved.pose);
+          const bool force_unobservable = (solved.inlier_tags <= 1);
+          visual_yaw_var = ExtractVisualOnlyYawVar(
+              cov3[kCov3IdxYawYaw], imu_yaw_info, force_unobservable);
+        }
+
+        const auto p3 = Pose3d::FromSE3(solved.pose);
+        const auto p2 = p3.ToPose2d();
+        out.valid = true;
+        out.pose_3d = p3;
+        out.pose_2d = p2;
+        out.x_std_m = std::hypot(
+            std::max(kMinFusedXyStdM,
+                     std::sqrt(std::max(0.0, cov3[kCov3IdxXx]) +
+                               combined_mount_xy_var)),
+            timing.sigma_pos_spread_m);
+        out.y_std_m = std::hypot(
+            std::max(kMinFusedXyStdM,
+                     std::sqrt(std::max(0.0, cov3[kCov3IdxYy]) +
+                               combined_mount_xy_var)),
+            timing.sigma_pos_spread_m);
+        out.yaw_std_rad = std::hypot(
+            std::max(kMinFusedYawStdRad,
+                     std::sqrt(visual_yaw_var + combined_mount_yaw_var)),
+            timing.sigma_yaw_spread_rad);
+        out.cov_xy_m2 = cov3[kCov3IdxXy];
+        return out;
       }
     }
   }
 
-  // Inverse-variance SE(2)/SE(3) weighted fusion fallback (also used when
-  // disagreement_alert is active so the fused pose remains bounded and smooth).
+  // Inverse-variance SE(2)/SE(3) weighted fusion fallback using poses
+  // propagated to t_ref.
   double sum_wx = 0.0, sum_wy = 0.0, sum_wz = 0.0, sum_wyaw = 0.0;
   double acc_x = 0.0, acc_y = 0.0, acc_z = 0.0;
   double acc_sin = 0.0, acc_cos = 0.0;
+  std::vector<const PerCameraFusionInput*> fallback_inputs;
+  fallback_inputs.reserve(eligible.size());
+  bool all_single_tag_imu = used_external_imu_prior;
 
   for (const auto& e : eligible) {
     const auto& p = e.input->result.pose;
-    const double sx = std::max(p.x_std_m, kMinInputXyStdM);
-    const double sy = std::max(p.y_std_m, kMinInputXyStdM);
-    const double syaw = std::max(p.yaw_std_rad, kMinInputYawStdRad);
-    // Slightly downweight single-tag relative to multi-tag
+    fallback_inputs.push_back(e.input);
+    if (!p.used_imu_prior || p.tag_count >= kMinMultiTagCount) {
+      all_single_tag_imu = false;
+    }
+    const double sx = std::isfinite(p.x_std_m)
+                          ? std::max(p.x_std_m, kMinInputXyStdM)
+                          : kMinInputXyStdM;
+    const double sy = std::isfinite(p.y_std_m)
+                          ? std::max(p.y_std_m, kMinInputXyStdM)
+                          : kMinInputXyStdM;
+    const double syaw = std::isfinite(p.yaw_std_rad)
+                            ? std::max(p.yaw_std_rad, kMinInputYawStdRad)
+                            : kMinInputYawStdRad;
+    // Slightly downweight single-tag relative to multi-tag.
     const double trust_scale = (p.tag_count >= kMinMultiTagCount)
                                    ? kMultiTagTrustScale
                                    : kSingleTagTrustScale;
@@ -374,11 +1256,11 @@ FusionSnapshot ComputeMultiCameraFusion(
     const double wz = wx;
     const double wyaw = trust_scale / (syaw * syaw);
 
-    acc_x += wx * p.pose_2d.x_m;
-    acc_y += wy * p.pose_2d.y_m;
-    acc_z += wz * p.pose_3d.z_m;
-    acc_sin += wyaw * std::sin(p.pose_2d.yaw_rad);
-    acc_cos += wyaw * std::cos(p.pose_2d.yaw_rad);
+    acc_x += wx * e.prop_pose_2d.x_m;
+    acc_y += wy * e.prop_pose_2d.y_m;
+    acc_z += wz * e.prop_pose_3d.z_m;
+    acc_sin += wyaw * std::sin(e.prop_pose_2d.yaw_rad);
+    acc_cos += wyaw * std::cos(e.prop_pose_2d.yaw_rad);
 
     sum_wx += wx;
     sum_wy += wy;
@@ -391,16 +1273,28 @@ FusionSnapshot ComputeMultiCameraFusion(
     const double y = acc_y / sum_wy;
     const double z = acc_z / sum_wz;
     const double yaw = std::atan2(acc_sin, acc_cos);
+    const gpu_apriltags::SE3 T_fallback = MakeFieldRobotPose(x, y, yaw, z);
+    const PoseSanityGateBounds gate_bounds =
+        AggregateSanityGateBounds(fallback_inputs, layout);
+    if (!PassesPoseSanityGates(T_fallback, /*reproj_rms_px=*/0.0,
+                               /*check_reproj=*/false, layout, gate_bounds)) {
+      out.valid = false;
+      return out;
+    }
     out.valid = true;
     out.pose_2d = Pose2d{x, y, yaw};
-    out.pose_3d = Pose3d::FromSE3(MakeFieldRobotPose(x, y, yaw, z));
+    out.pose_3d = Pose3d::FromSE3(T_fallback);
     out.x_std_m = std::hypot(
-        std::max(kMinFusedXyStdM, std::sqrt(1.0 / sum_wx)), sigma_pos_spread_m);
+        std::max(kMinFusedXyStdM, std::sqrt(1.0 / sum_wx)),
+        timing.sigma_pos_spread_m);
     out.y_std_m = std::hypot(
-        std::max(kMinFusedXyStdM, std::sqrt(1.0 / sum_wy)), sigma_pos_spread_m);
-    out.yaw_std_rad = std::hypot(
-        std::max(kMinFusedYawStdRad, std::sqrt(1.0 / sum_wyaw)),
-        sigma_yaw_spread_rad);
+        std::max(kMinFusedXyStdM, std::sqrt(1.0 / sum_wy)),
+        timing.sigma_pos_spread_m);
+    const double base_yaw_std =
+        all_single_tag_imu
+            ? kImuConstrainedFallbackYawStdRad
+            : std::max(kMinFusedYawStdRad, std::sqrt(1.0 / sum_wyaw));
+    out.yaw_std_rad = std::hypot(base_yaw_std, timing.sigma_yaw_spread_rad);
   }
   return out;
 }
@@ -424,7 +1318,10 @@ ClockSyncSnapshot ComputeClockSync(
   for (const auto& in : inputs) {
     if (!in.enabled || in.fault_active) continue;
     const double eff_age_ms = EffectiveFrameAgeMs(in, reference_now_ns);
-    if (in.capture_time_ns <= 0 || eff_age_ms > max_fresh_age_ms) continue;
+    if (in.capture_time_ns <= 0 || !std::isfinite(eff_age_ms) ||
+        eff_age_ms > max_fresh_age_ms) {
+      continue;
+    }
     min_ns = std::min(min_ns, in.capture_time_ns);
     max_ns = std::max(max_ns, in.capture_time_ns);
     if (std::isfinite(in.frame_period_ms) && in.frame_period_ms > 0.0) {

@@ -1,0 +1,891 @@
+#include "server/fusion_engine.hpp"
+
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <numbers>
+#include <string>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+#include "core/detector.hpp"
+#include "core/field_layout.hpp"
+#include "core/gyro_history.hpp"
+#include "core/time.hpp"
+#include "gpu_apriltags/camera_model.hpp"
+#include "gpu_apriltags/pose.hpp"
+
+namespace vision::server {
+namespace {
+
+constexpr double kTestFocalPx = 760.0;
+constexpr double kTestCxPx = 640.0;
+constexpr double kTestCyPx = 360.0;
+constexpr int kTestWidthPx = 1280;
+constexpr int kTestHeightPx = 720;
+
+constexpr double kTestFieldLengthM = 16.541;
+constexpr double kTestFieldWidthM = 8.069;
+constexpr double kTestThresholdM = kDefaultFusionDisagreementThresholdM;
+constexpr double kTestThresholdDeg = kDefaultFusionDisagreementThresholdDeg;
+constexpr int64_t kSyncWindow50MsNs = 50LL * vision::kNsPerMs;
+constexpr int64_t kBaseTimeNs = 10'000'000'000LL;
+
+gpu_apriltags::CameraModel MakeTestCameraModel() {
+  return gpu_apriltags::CameraModel::make_pinhole(
+      kTestFocalPx, kTestFocalPx, kTestCxPx, kTestCyPx, kTestWidthPx,
+      kTestHeightPx);
+}
+
+FieldLayout MakeWallLayout(double wall_x_m,
+                           const std::vector<std::array<double, 3>>& tag_xyzs,
+                           double field_length_m = kTestFieldLengthM,
+                           double field_width_m = kTestFieldWidthM) {
+  FieldLayout layout;
+  layout.name = "Fusion Unit Test Wall";
+  layout.length_m = field_length_m;
+  layout.width_m = field_width_m;
+  const auto R_wpi_at = WpilibTagFromAprilTagFrame();
+  int32_t next_id = 1;
+  for (const auto& pos : tag_xyzs) {
+    // Tag faces -X toward the robot (yaw = pi).
+    const auto T_wpi =
+        MakeFieldRobotPose(wall_x_m + pos[0], pos[1], std::numbers::pi, pos[2]);
+    FieldTag ft;
+    ft.id = next_id++;
+    ft.tag_size_m = vision::kFrcAprilTagSizeM;
+    ft.wpi_pose = Pose3d::FromSE3(T_wpi);
+    ft.T_field_tag_at.R = gpu_apriltags::mat3_mul(T_wpi.R, R_wpi_at);
+    ft.T_field_tag_at.t = T_wpi.t;
+    layout.tags.push_back(ft);
+    layout.solver_layout.add_tag(ft.id, ft.T_field_tag_at, ft.tag_size_m);
+  }
+  return layout;
+}
+
+FrameResult MakePoseFrameResult(int64_t capture_ns,
+                                double x_m,
+                                double y_m,
+                                double yaw_rad,
+                                uint32_t tag_count = 2,
+                                double xy_std_m = 0.04,
+                                double yaw_std_rad = 0.03,
+                                const std::string& trust = "multi_tag") {
+  FrameResult r;
+  r.success = true;
+  r.capture_time_ns = capture_ns;
+  r.pose_trust = trust;
+  r.pose.valid = true;
+  r.pose.timestamp_ns = capture_ns;
+  r.pose.tag_count = tag_count;
+  r.pose.pose_2d = Pose2d{x_m, y_m, yaw_rad};
+  r.pose.pose_3d = Pose3d::FromSE3(MakeFieldRobotPose(x_m, y_m, yaw_rad, 0.0));
+  r.pose.x_std_m = xy_std_m;
+  r.pose.y_std_m = xy_std_m;
+  r.pose.yaw_std_rad = yaw_std_rad;
+  return r;
+}
+
+PerCameraFusionInput MakeSimpleCameraInput(uint32_t id,
+                                           const std::string& key,
+                                           const std::string& name,
+                                           const FrameResult& res) {
+  PerCameraFusionInput in;
+  in.stable_key = key;
+  in.name = name;
+  in.camera_id = id;
+  in.enabled = true;
+  in.fault_active = false;
+  in.calibrated_for_resolution = true;
+  in.capture_time_ns = res.capture_time_ns;
+  in.pose_trust = res.pose_trust;
+  in.extrinsics = CameraExtrinsics{};
+  in.result = res;
+  return in;
+}
+
+PerCameraFusionInput MakeRenderedCameraInput(
+    uint32_t id,
+    const std::string& key,
+    const std::string& name,
+    const FieldLayout& layout,
+    const gpu_apriltags::CameraModel& cam_model,
+    const CameraExtrinsics& ext,
+    const gpu_apriltags::SE3& T_field_robot,
+    int64_t capture_ns,
+    double xy_std_m = 0.04,
+    double yaw_std_rad = 0.03) {
+  std::vector<uint8_t> gray;
+  const auto gt =
+      RenderFieldTagsGray8(layout, cam_model, ext, T_field_robot, gray);
+
+  PerCameraFusionInput in;
+  in.stable_key = key;
+  in.name = name;
+  in.camera_id = id;
+  in.enabled = true;
+  in.fault_active = false;
+  in.calibrated_for_resolution = true;
+  in.capture_time_ns = capture_ns;
+  in.pose_trust = (gt.size() >= 2) ? "multi_tag" : "single_tag_low_trust";
+  in.camera_model = cam_model;
+  in.extrinsics = ext;
+
+  const Pose3d p3 = Pose3d::FromSE3(T_field_robot);
+  const Pose2d p2 = p3.ToPose2d();
+  in.result.success = true;
+  in.result.capture_time_ns = capture_ns;
+  in.result.pose_trust = in.pose_trust;
+  in.result.pose.valid = !gt.empty();
+  in.result.pose.timestamp_ns = capture_ns;
+  in.result.pose.tag_count = static_cast<uint32_t>(gt.size());
+  in.result.pose.pose_2d = p2;
+  in.result.pose.pose_3d = p3;
+  in.result.pose.x_std_m = xy_std_m;
+  in.result.pose.y_std_m = xy_std_m;
+  in.result.pose.yaw_std_rad = yaw_std_rad;
+
+  for (const auto& g : gt) {
+    TagDetection td;
+    td.tag_id = g.tag_id;
+    td.valid = true;
+    td.corners_px = g.corners_px;
+    td.range_m = g.range_m;
+    td.decision_margin = 60.0;
+    in.result.tags.push_back(td);
+  }
+  return in;
+}
+
+// ============================================================================
+// 1. Frame Pairing: Stale-Anchor Lock-In Prevention
+// ============================================================================
+
+TEST(FusionEngineUnitTest,
+     SelectSynchronizedFramesPrefersFresherPairOverOlderTighterPair) {
+  const int64_t now_ns = kBaseTimeNs;
+  // Older pair at ~400 ms old (still < 500 ms stale threshold) with tiny 1 ms
+  // spread; fresh pair at ~10 ms old with 12 ms spread (well within 50 ms).
+  const int64_t old_t0 = now_ns - 400LL * vision::kNsPerMs;
+  const int64_t old_t1 = now_ns - 401LL * vision::kNsPerMs;
+  const int64_t fresh_t0 = now_ns - 10LL * vision::kNsPerMs;
+  const int64_t fresh_t1 = now_ns - 22LL * vision::kNsPerMs;
+
+  const FrameResult c0_old = MakePoseFrameResult(old_t0, 1.0, 2.0, 0.0);
+  const FrameResult c0_fresh = MakePoseFrameResult(fresh_t0, 3.0, 4.0, 0.1);
+  const FrameResult c1_old = MakePoseFrameResult(old_t1, 1.01, 2.0, 0.0);
+  const FrameResult c1_fresh = MakePoseFrameResult(fresh_t1, 3.01, 4.0, 0.1);
+
+  std::vector<PerCameraFusionInput> latest = {
+      MakeSimpleCameraInput(0, "cam-0", "front-left", c0_fresh),
+      MakeSimpleCameraInput(1, "cam-1", "front-right", c1_fresh),
+  };
+  std::vector<std::vector<FrameResult>> recent = {
+      {c0_old, c0_fresh},
+      {c1_old, c1_fresh},
+  };
+
+  const SynchronizedSelection sel = SelectSynchronizedCameraFrames(
+      latest, recent, now_ns, vision::kStaleFrameThresholdMs,
+      kSyncWindow50MsNs);
+
+  ASSERT_EQ(sel.inputs.size(), 2u);
+  EXPECT_EQ(sel.matched_count, 2u);
+  EXPECT_EQ(sel.newest_cap_ns, fresh_t0);
+  EXPECT_EQ(sel.inputs[0].capture_time_ns, fresh_t0);
+  EXPECT_EQ(sel.inputs[1].capture_time_ns, fresh_t1);
+  EXPECT_NEAR(sel.inputs[0].result.pose.pose_2d.x_m, 3.0, 1e-9);
+  EXPECT_NEAR(sel.inputs[1].result.pose.pose_2d.x_m, 3.01, 1e-9);
+  EXPECT_TRUE(sel.inputs[0].pre_exclude_reason.empty());
+  EXPECT_TRUE(sel.inputs[1].pre_exclude_reason.empty());
+}
+
+// ============================================================================
+// 2. Frame Pairing: Partial Match Does Not Poison ComputeMultiCameraFusion
+// ============================================================================
+
+TEST(FusionEngineUnitTest,
+     SelectSynchronizedFramesPartialMatchExcludesNewerUnmatchedCamera) {
+  const int64_t now_ns = kBaseTimeNs;
+  // cam0 and cam1 match within 5 ms at t = now - 90 ms; cam2 arrived much
+  // newer at t = now - 10 ms (80 ms ahead > 50 ms sync window).
+  const int64_t pair_t0 = now_ns - 90LL * vision::kNsPerMs;
+  const int64_t pair_t1 = now_ns - 95LL * vision::kNsPerMs;
+  const int64_t unmatched_t2 = now_ns - 10LL * vision::kNsPerMs;
+
+  const FrameResult r0 = MakePoseFrameResult(pair_t0, 3.00, 4.00, 0.10);
+  const FrameResult r1 = MakePoseFrameResult(pair_t1, 3.02, 4.01, 0.11);
+  const FrameResult r2 = MakePoseFrameResult(unmatched_t2, 3.20, 4.00, 0.10);
+
+  std::vector<PerCameraFusionInput> latest = {
+      MakeSimpleCameraInput(0, "cam-0", "front-left", r0),
+      MakeSimpleCameraInput(1, "cam-1", "front-right", r1),
+      MakeSimpleCameraInput(2, "cam-2", "rear-left", r2),
+  };
+  std::vector<std::vector<FrameResult>> recent = {{r0}, {r1}, {r2}};
+
+  const SynchronizedSelection sel = SelectSynchronizedCameraFrames(
+      latest, recent, now_ns, vision::kStaleFrameThresholdMs,
+      kSyncWindow50MsNs);
+
+  ASSERT_EQ(sel.inputs.size(), 3u);
+  EXPECT_EQ(sel.matched_count, 2u);
+  // newest_cap_ns must reflect ONLY the matched pair, NOT cam2's 80 ms newer
+  // unmatched frame.
+  EXPECT_EQ(sel.newest_cap_ns, pair_t0);
+  EXPECT_TRUE(sel.inputs[0].pre_exclude_reason.empty());
+  EXPECT_TRUE(sel.inputs[1].pre_exclude_reason.empty());
+  EXPECT_EQ(sel.inputs[2].pre_exclude_reason, "timestamp_spread");
+
+  // Passing selected inputs to ComputeMultiCameraFusion must fuse the matched
+  // pair cleanly rather than rejecting both cam0 and cam1 via cam2's timestamp.
+  FieldLayout empty_layout;
+  const FusionSnapshot fused = ComputeMultiCameraFusion(
+      sel.inputs, empty_layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+      vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, now_ns);
+
+  ASSERT_TRUE(fused.valid);
+  EXPECT_FALSE(fused.disagreement_alert);
+  ASSERT_EQ(fused.contributing_cameras.size(), 2u);
+  EXPECT_EQ(fused.contributing_cameras[0], "front-left");
+  EXPECT_EQ(fused.contributing_cameras[1], "front-right");
+  ASSERT_EQ(fused.per_camera_poses.size(), 3u);
+  EXPECT_TRUE(fused.per_camera_poses[0].included_in_fusion);
+  EXPECT_TRUE(fused.per_camera_poses[1].included_in_fusion);
+  EXPECT_FALSE(fused.per_camera_poses[2].included_in_fusion);
+  EXPECT_EQ(fused.per_camera_poses[2].exclude_reason, "timestamp_spread");
+}
+
+TEST(FusionEngineUnitTest,
+     SelectSynchronizedFramesPreservesNonSyncExcludeReasonAndNewestPoseCap) {
+  const int64_t now_ns = kBaseTimeNs;
+  const int64_t t0 = now_ns - 20LL * vision::kNsPerMs;
+  const int64_t t1 = now_ns - 100LL * vision::kNsPerMs;
+  const int64_t invalid_t2 = now_ns - 5LL * vision::kNsPerMs;
+
+  const FrameResult r0 = MakePoseFrameResult(t0, 3.0, 4.0, 0.0);
+  const FrameResult r1 = MakePoseFrameResult(t1, 3.0, 4.0, 0.0);
+  FrameResult r2_invalid;
+  r2_invalid.capture_time_ns = invalid_t2;
+  r2_invalid.pose.valid = false;
+  r2_invalid.pose_trust = "invalid";
+
+  // No pair within 50 ms: newest_cap_ns must ignore r2_invalid's newer stamp.
+  std::vector<PerCameraFusionInput> latest = {
+      MakeSimpleCameraInput(0, "cam-0", "front-left", r0),
+      MakeSimpleCameraInput(1, "cam-1", "front-right", r1),
+      MakeSimpleCameraInput(2, "cam-2", "rear-left", r2_invalid),
+  };
+  const SynchronizedSelection sel_none = SelectSynchronizedCameraFrames(
+      latest, {{r0}, {r1}, {r2_invalid}}, now_ns,
+      vision::kStaleFrameThresholdMs, kSyncWindow50MsNs);
+  EXPECT_EQ(sel_none.matched_count, 0u);
+  EXPECT_EQ(sel_none.newest_cap_ns, t0);
+
+  // When cam0 & cam1 do match, disabled cam2 must keep "disabled" (not
+  // overwritten with "timestamp_spread").
+  const FrameResult r1_sync =
+      MakePoseFrameResult(t0 - 10LL * vision::kNsPerMs, 3.0, 4.0, 0.0);
+  latest[1] = MakeSimpleCameraInput(1, "cam-1", "front-right", r1_sync);
+  latest[2].enabled = false;
+  const SynchronizedSelection sel_dis = SelectSynchronizedCameraFrames(
+      latest, {{r0}, {r1_sync}, {r2_invalid}}, now_ns,
+      vision::kStaleFrameThresholdMs, kSyncWindow50MsNs);
+  EXPECT_EQ(sel_dis.matched_count, 2u);
+  EXPECT_TRUE(sel_dis.inputs[2].pre_exclude_reason.empty());
+
+  FieldLayout empty_layout;
+  const FusionSnapshot fused = ComputeMultiCameraFusion(
+      sel_dis.inputs, empty_layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+      vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, now_ns);
+  ASSERT_TRUE(fused.valid);
+  EXPECT_EQ(fused.per_camera_poses[2].exclude_reason, "disabled");
+}
+
+// ============================================================================
+// 3. Gyro Yaw Propagation Across Asynchronous Camera Timestamps During Spin
+// ============================================================================
+
+TEST(FusionEngineUnitTest,
+     GyroYawPropagationEliminatesFalseDisagreementAndAlignsJointSolveDuringSpin) {
+  const auto cam_model = MakeTestCameraModel();
+  const FieldLayout layout = MakeWallLayout(
+      5.0, {{0.0, 3.2, 0.90}, {0.0, 4.0, 1.05}, {0.0, 4.8, 0.90}});
+  // Off-center front-left and front-right cameras with non-zero lever arms.
+  const auto ext0 =
+      CameraExtrinsics::FromXyzYprDeg(0.25, 0.20, 0.45, 5.0, -5.0, 0.0);
+  const auto ext1 =
+      CameraExtrinsics::FromXyzYprDeg(0.25, -0.20, 0.45, -5.0, -5.0, 0.0);
+
+  // Robot spins rapidly at 3.5 rad/s across a 50 ms inter-camera spread:
+  // delta_yaw = 3.5 * 0.050 = 0.175 rad (~10.03 deg > 8.0 deg threshold).
+  constexpr double kSpinRateRadS = 3.5;
+  constexpr double kRobotXM = 2.0;
+  constexpr double kRobotYM = 4.0;
+  constexpr double kBaseYawRad = -0.08;
+  const int64_t t0_ns = kBaseTimeNs - 60LL * vision::kNsPerMs;
+  const int64_t t1_ns = kBaseTimeNs - 10LL * vision::kNsPerMs;
+  const int64_t now_ns = kBaseTimeNs;
+
+  auto yaw_at = [&](int64_t ts_ns) -> double {
+    const double dt_s =
+        static_cast<double>(ts_ns - t0_ns) * vision::kSecondsPerNs;
+    return kBaseYawRad + kSpinRateRadS * dt_s;
+  };
+
+  GyroHistoryBuffer gyro;
+  for (int step_ms = -20; step_ms <= 80; step_ms += 5) {
+    const int64_t ts = t0_ns + static_cast<int64_t>(step_ms) * vision::kNsPerMs;
+    gyro.AddSample(ts, yaw_at(ts), kSpinRateRadS);
+  }
+
+  const auto T_robot_t0 = MakeFieldRobotPose(kRobotXM, kRobotYM, yaw_at(t0_ns));
+  const auto T_robot_t1 = MakeFieldRobotPose(kRobotXM, kRobotYM, yaw_at(t1_ns));
+
+  std::vector<PerCameraFusionInput> inputs = {
+      MakeRenderedCameraInput(0, "cam-0", "front-left", layout, cam_model, ext0,
+                              T_robot_t0, t0_ns),
+      MakeRenderedCameraInput(1, "cam-1", "front-right", layout, cam_model,
+                              ext1, T_robot_t1, t1_ns),
+  };
+  ASSERT_GE(inputs[0].result.tags.size(), 2u);
+  ASSERT_GE(inputs[1].result.tags.size(), 2u);
+
+  // Without gyro_history: 10.03 deg heading difference triggers false
+  // disagreement_alert and invalidates fusion.
+  const FusionSnapshot no_gyro = ComputeMultiCameraFusion(
+      inputs, layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+      vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, now_ns,
+      /*gyro_history=*/nullptr);
+  EXPECT_FALSE(no_gyro.valid);
+  EXPECT_TRUE(no_gyro.disagreement_alert);
+  EXPECT_GT(no_gyro.max_disagreement_deg, 9.5);
+
+  // With gyro_history: both disagreement checking and solve_multi_camera()
+  // propagate extrinsics/poses to t_ref, eliminating the false alert and
+  // recovering the exact pose at t_ref.
+  const FusionSnapshot with_gyro = ComputeMultiCameraFusion(
+      inputs, layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+      vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, now_ns, &gyro);
+  ASSERT_TRUE(with_gyro.valid);
+  EXPECT_FALSE(with_gyro.disagreement_alert);
+  EXPECT_LT(with_gyro.max_disagreement_deg, 0.25);
+  EXPECT_EQ(with_gyro.contributing_cameras.size(), 2u);
+  const double expected_yaw_at_ref = yaw_at(with_gyro.timestamp_ns);
+  EXPECT_NEAR(with_gyro.pose_2d.x_m, kRobotXM, 0.01);
+  EXPECT_NEAR(with_gyro.pose_2d.y_m, kRobotYM, 0.01);
+  EXPECT_NEAR(with_gyro.pose_2d.yaw_rad, expected_yaw_at_ref, 0.01);
+
+  // Combined gyro_history + MegaTag2 imu_prior queried at newest_cap_ns (t1):
+  // fusion must resynchronize the heading prior to t_ref rather than pulling
+  // the solved yaw toward t1.
+  const auto imu_at_newest = gyro.Interpolate(t1_ns);
+  ASSERT_TRUE(imu_at_newest.has_value());
+  const FusionSnapshot with_gyro_and_imu = ComputeMultiCameraFusion(
+      inputs, layout, kTestThresholdM, kTestThresholdDeg, &(*imu_at_newest),
+      vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, now_ns, &gyro);
+  ASSERT_TRUE(with_gyro_and_imu.valid);
+  EXPECT_FALSE(with_gyro_and_imu.disagreement_alert);
+  EXPECT_NEAR(with_gyro_and_imu.pose_2d.x_m, kRobotXM, 0.01);
+  EXPECT_NEAR(with_gyro_and_imu.pose_2d.y_m, kRobotYM, 0.01);
+  EXPECT_NEAR(with_gyro_and_imu.pose_2d.yaw_rad,
+              yaw_at(with_gyro_and_imu.timestamp_ns), 0.01);
+}
+
+TEST(FusionEngineUnitTest, GyroYawPropagationHandlesPiWrapAround) {
+  const int64_t t0_ns = kBaseTimeNs - 50LL * vision::kNsPerMs;
+  const int64_t t1_ns = kBaseTimeNs;
+  const int64_t now_ns = kBaseTimeNs + 5LL * vision::kNsPerMs;
+  // Crosses +pi -> -pi at 4.0 rad/s over 50 ms (0.20 rad = 11.46 deg).
+  const double yaw0 = std::numbers::pi - 0.08;
+  const double yaw1 = -std::numbers::pi + 0.12;
+
+  GyroHistoryBuffer gyro;
+  gyro.AddSample(t0_ns, yaw0, 4.0);
+  gyro.AddSample(t0_ns + 25LL * vision::kNsPerMs,
+                 std::atan2(std::sin(yaw0 + 0.10), std::cos(yaw0 + 0.10)), 4.0);
+  gyro.AddSample(t1_ns, yaw1, 4.0);
+
+  std::vector<PerCameraFusionInput> inputs = {
+      MakeSimpleCameraInput(0, "c0", "c0",
+                            MakePoseFrameResult(t0_ns, 3.0, 4.0, yaw0)),
+      MakeSimpleCameraInput(1, "c1", "c1",
+                            MakePoseFrameResult(t1_ns, 3.0, 4.0, yaw1)),
+  };
+
+  FieldLayout empty_layout;
+  const FusionSnapshot fused = ComputeMultiCameraFusion(
+      inputs, empty_layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+      vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, now_ns, &gyro);
+  ASSERT_TRUE(fused.valid);
+  EXPECT_FALSE(fused.disagreement_alert);
+  EXPECT_LT(fused.max_disagreement_deg, 0.25);
+}
+
+// ============================================================================
+// 4. Consensus Outlier Rejection (N >= 3) & 2-Camera Fail-Closed Preservation
+// ============================================================================
+
+TEST(FusionEngineUnitTest,
+     ThreeCameraConsensusExcludesWildOutlierAndFusesAgreeingPair) {
+  const auto cam_model = MakeTestCameraModel();
+  const FieldLayout layout = MakeWallLayout(
+      5.0, {{0.0, 3.2, 0.90}, {0.0, 4.0, 1.05}, {0.0, 4.8, 0.90}});
+  const auto ext0 =
+      CameraExtrinsics::FromXyzYprDeg(0.25, 0.20, 0.45, 5.0, -5.0, 0.0);
+  const auto ext1 =
+      CameraExtrinsics::FromXyzYprDeg(0.25, -0.20, 0.45, -5.0, -5.0, 0.0);
+  const auto ext2 =
+      CameraExtrinsics::FromXyzYprDeg(-0.20, 0.0, 0.45, 0.0, -5.0, 0.0);
+
+  const int64_t cap_ns = kBaseTimeNs - 10LL * vision::kNsPerMs;
+  const auto T_good = MakeFieldRobotPose(2.0, 4.0, 0.05);
+
+  std::vector<PerCameraFusionInput> inputs = {
+      MakeRenderedCameraInput(0, "k0", "front-left", layout, cam_model, ext0,
+                              T_good, cap_ns),
+      MakeRenderedCameraInput(1, "k1", "front-right", layout, cam_model, ext1,
+                              T_good, cap_ns),
+      // Camera 2 has a wildly corrupted pose (off by 2.2 m and 40 deg).
+      MakeSimpleCameraInput(
+          2, "k2", "rear-bad",
+          MakePoseFrameResult(cap_ns, 4.2, 4.0,
+                              0.05 + 40.0 * vision::kDegToRad)),
+  };
+  inputs[2].camera_model = cam_model;
+  inputs[2].extrinsics = ext2;
+
+  const FusionSnapshot fused = ComputeMultiCameraFusion(
+      inputs, layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+      vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+
+  ASSERT_TRUE(fused.valid);
+  EXPECT_FALSE(fused.disagreement_alert);
+  EXPECT_GT(fused.max_disagreement_m, 2.0);
+  EXPECT_GT(fused.max_disagreement_deg, 35.0);
+  ASSERT_EQ(fused.contributing_cameras.size(), 2u);
+  EXPECT_EQ(fused.contributing_cameras[0], "front-left");
+  EXPECT_EQ(fused.contributing_cameras[1], "front-right");
+  ASSERT_EQ(fused.per_camera_poses.size(), 3u);
+  EXPECT_TRUE(fused.per_camera_poses[0].included_in_fusion);
+  EXPECT_TRUE(fused.per_camera_poses[1].included_in_fusion);
+  EXPECT_FALSE(fused.per_camera_poses[2].included_in_fusion);
+  EXPECT_EQ(fused.per_camera_poses[2].exclude_reason, "pose_outlier");
+  EXPECT_NEAR(fused.pose_2d.x_m, 2.0, 0.01);
+  EXPECT_NEAR(fused.pose_2d.y_m, 4.0, 0.01);
+  EXPECT_NEAR(fused.pose_2d.yaw_rad, 0.05, 0.01);
+}
+
+TEST(FusionEngineUnitTest,
+     TwoCameraDisagreementAndUnresolvableSplitsFailClosed) {
+  FieldLayout empty_layout;
+  const int64_t cap_ns = kBaseTimeNs - 10LL * vision::kNsPerMs;
+
+  // 2-camera disagreement MUST still fail closed.
+  std::vector<PerCameraFusionInput> two_bad = {
+      MakeSimpleCameraInput(0, "k0", "cam0",
+                            MakePoseFrameResult(cap_ns, 2.0, 4.0, 0.0)),
+      MakeSimpleCameraInput(1, "k1", "cam1",
+                            MakePoseFrameResult(cap_ns, 3.0, 4.0, 0.0)),
+  };
+  const FusionSnapshot f_two = ComputeMultiCameraFusion(
+      two_bad, empty_layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+      vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+  EXPECT_FALSE(f_two.valid);
+  EXPECT_TRUE(f_two.disagreement_alert);
+
+  // 3 cameras all mutually disagreeing -> no clique of size >= 2 -> fail closed.
+  std::vector<PerCameraFusionInput> three_bad = {
+      MakeSimpleCameraInput(0, "k0", "cam0",
+                            MakePoseFrameResult(cap_ns, 2.0, 4.0, 0.0)),
+      MakeSimpleCameraInput(1, "k1", "cam1",
+                            MakePoseFrameResult(cap_ns, 4.0, 4.0, 0.0)),
+      MakeSimpleCameraInput(2, "k2", "cam2",
+                            MakePoseFrameResult(cap_ns, 6.0, 4.0, 0.0)),
+  };
+  const FusionSnapshot f_three = ComputeMultiCameraFusion(
+      three_bad, empty_layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+      vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+  EXPECT_FALSE(f_three.valid);
+  EXPECT_TRUE(f_three.disagreement_alert);
+
+  // 4 cameras split 2 vs 2 across disjoint poses -> ambiguous split -> fail closed.
+  std::vector<PerCameraFusionInput> four_split = {
+      MakeSimpleCameraInput(0, "k0", "cam0",
+                            MakePoseFrameResult(cap_ns, 2.00, 4.0, 0.0)),
+      MakeSimpleCameraInput(1, "k1", "cam1",
+                            MakePoseFrameResult(cap_ns, 2.02, 4.0, 0.0)),
+      MakeSimpleCameraInput(2, "k2", "cam2",
+                            MakePoseFrameResult(cap_ns, 7.00, 4.0, 0.0)),
+      MakeSimpleCameraInput(3, "k3", "cam3",
+                            MakePoseFrameResult(cap_ns, 7.02, 4.0, 0.0)),
+  };
+  const FusionSnapshot f_split = ComputeMultiCameraFusion(
+      four_split, empty_layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+      vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+  EXPECT_FALSE(f_split.valid);
+  EXPECT_TRUE(f_split.disagreement_alert);
+
+  // 4 cameras: 3 agreeing + 1 outlier -> 3-camera clique wins.
+  std::vector<PerCameraFusionInput> four_three_agree = {
+      MakeSimpleCameraInput(0, "k0", "cam0",
+                            MakePoseFrameResult(cap_ns, 2.00, 4.0, 0.0)),
+      MakeSimpleCameraInput(1, "k1", "cam1",
+                            MakePoseFrameResult(cap_ns, 2.02, 4.0, 0.0)),
+      MakeSimpleCameraInput(2, "k2", "cam2",
+                            MakePoseFrameResult(cap_ns, 1.99, 4.01, 0.0)),
+      MakeSimpleCameraInput(3, "k3", "cam3",
+                            MakePoseFrameResult(cap_ns, 8.00, 1.0, 1.2)),
+  };
+  const FusionSnapshot f_3of4 = ComputeMultiCameraFusion(
+      four_three_agree, empty_layout, kTestThresholdM, kTestThresholdDeg,
+      nullptr, vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs,
+      kBaseTimeNs);
+  ASSERT_TRUE(f_3of4.valid);
+  EXPECT_FALSE(f_3of4.disagreement_alert);
+  EXPECT_EQ(f_3of4.contributing_cameras.size(), 3u);
+  EXPECT_EQ(f_3of4.per_camera_poses[3].exclude_reason, "pose_outlier");
+
+  // 3-camera overlapping tie (A agrees with B, B agrees with C, A disagrees
+  // with C): clique with higher total tag count wins cleanly.
+  std::vector<PerCameraFusionInput> overlap_tie = {
+      MakeSimpleCameraInput(0, "k0", "cam0",
+                            MakePoseFrameResult(cap_ns, 2.00, 4.0, 0.0, 4)),
+      MakeSimpleCameraInput(1, "k1", "cam1",
+                            MakePoseFrameResult(cap_ns, 2.20, 4.0, 0.0, 3)),
+      MakeSimpleCameraInput(2, "k2", "cam2",
+                            MakePoseFrameResult(cap_ns, 2.40, 4.0, 0.0, 1)),
+  };
+  const FusionSnapshot f_tie = ComputeMultiCameraFusion(
+      overlap_tie, empty_layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+      vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+  ASSERT_TRUE(f_tie.valid);
+  EXPECT_FALSE(f_tie.disagreement_alert);
+  ASSERT_EQ(f_tie.contributing_cameras.size(), 2u);
+  EXPECT_EQ(f_tie.contributing_cameras[0], "cam0");
+  EXPECT_EQ(f_tie.contributing_cameras[1], "cam1");
+  EXPECT_EQ(f_tie.per_camera_poses[2].exclude_reason, "pose_outlier");
+}
+
+// ============================================================================
+// 5. Joint Solve Parity: kCornerSystematicVarPx2, Mount Uncertainty, Sanity Gates
+// ============================================================================
+
+TEST(FusionEngineUnitTest,
+     JointSolveAppliesCornerSystematicVarianceAndMountUncertaintyFloor) {
+  const auto cam_model = MakeTestCameraModel();
+  // Distant wall (~6.0 m away) so 0.15 px corner systematic variance produces
+  // measurable XY uncertainty well above kMinFusedXyStdM (0.015 m).
+  const FieldLayout layout = MakeWallLayout(
+      8.0, {{0.0, 3.6, 0.90}, {0.0, 4.0, 1.05}, {0.0, 4.4, 0.90}});
+  const auto ext0 =
+      CameraExtrinsics::FromXyzYprDeg(0.20, 0.18, 0.45, 2.0, -2.0, 0.0);
+  const auto ext1 =
+      CameraExtrinsics::FromXyzYprDeg(0.20, -0.18, 0.45, -2.0, -2.0, 0.0);
+
+  const int64_t cap_ns = kBaseTimeNs - 10LL * vision::kNsPerMs;
+  const auto T_robot = MakeFieldRobotPose(2.0, 4.0, 0.0);
+
+  auto make_inputs_with_tiny_cov = [&](double mount_trans_m,
+                                       double mount_angle_rad) {
+    std::vector<PerCameraFusionInput> ins = {
+        MakeRenderedCameraInput(0, "k0", "c0", layout, cam_model, ext0, T_robot,
+                                cap_ns),
+        MakeRenderedCameraInput(1, "k1", "c1", layout, cam_model, ext1, T_robot,
+                                cap_ns),
+    };
+    // Ultra-tight raw detector corner covariance (0.005 px sigma -> 2.5e-5 px^2)
+    // to prove kCornerSystematicVarPx2 (0.15^2 = 0.0225 px^2) is added.
+    constexpr double kTinyRawVarPx2 = 2.5e-5;
+    for (auto& in : ins) {
+      in.mount_translation_std_m = mount_trans_m;
+      in.mount_angle_std_rad = mount_angle_rad;
+      for (auto& td : in.result.tags) {
+        td.has_corner_cov = true;
+        for (auto& c : td.corner_cov) {
+          c = {kTinyRawVarPx2, 0.0, kTinyRawVarPx2};
+        }
+      }
+    }
+    return ins;
+  };
+
+  // Zero mount uncertainty isolates corner covariance floor (kSysVar).
+  const auto ins_zero_mount = make_inputs_with_tiny_cov(0.0, 0.0);
+  ASSERT_GE(ins_zero_mount[0].result.tags.size(), 2u);
+  ASSERT_GE(ins_zero_mount[1].result.tags.size(), 2u);
+  const FusionSnapshot f_zero_mount = ComputeMultiCameraFusion(
+      ins_zero_mount, layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+      vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+  ASSERT_TRUE(f_zero_mount.valid);
+  // Without kCornerSystematicVarPx2 (at 0.005 px raw sigma), lateral y_std_m
+  // at 6 m range collapses to the 0.015 m clamp (~0.0026 m unclamped); with
+  // 0.15 px systematic sigma added in quadrature, y_std_m is ~0.08 m.
+  EXPECT_GT(f_zero_mount.y_std_m, 0.05);
+
+  // Non-zero mount uncertainty must propagate into x_std_m, y_std_m, yaw_std_rad
+  // in quadrature: var_total = var_vis + (1 / K^2) * sum_c(mt^2 + (r * ma)^2).
+  constexpr double kMountTransM = 0.04;
+  constexpr double kMountAngleRad = 0.03;
+  const auto ins_with_mount =
+      make_inputs_with_tiny_cov(kMountTransM, kMountAngleRad);
+  const FusionSnapshot f_with_mount = ComputeMultiCameraFusion(
+      ins_with_mount, layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+      vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+  ASSERT_TRUE(f_with_mount.valid);
+  // For K=2 cameras at ~5.8 m range:
+  // combined_mount_xy_std = hypot(0.04, 5.8 * 0.03) / sqrt(2) ~= 0.126 m.
+  // combined_mount_yaw_std = 0.03 / sqrt(2) ~= 0.0212 rad.
+  constexpr double kMinExpectedMountXyStdM = 0.11;
+  constexpr double kMinExpectedMountYawStdRad = 0.018;
+  EXPECT_GT(f_with_mount.x_std_m,
+            std::hypot(f_zero_mount.x_std_m, kMinExpectedMountXyStdM));
+  EXPECT_GT(f_with_mount.y_std_m,
+            std::hypot(f_zero_mount.y_std_m, kMinExpectedMountXyStdM));
+  EXPECT_GT(f_with_mount.yaw_std_rad,
+            std::hypot(f_zero_mount.yaw_std_rad, kMinExpectedMountYawStdRad));
+}
+
+TEST(FusionEngineUnitTest, JointSolvePostSolveSanityGatesFailClosed) {
+  const auto cam_model = MakeTestCameraModel();
+  const FieldLayout layout = MakeWallLayout(
+      5.0, {{0.0, 3.3, 0.90}, {0.0, 4.0, 1.05}, {0.0, 4.7, 0.90}});
+  const auto ext0 =
+      CameraExtrinsics::FromXyzYprDeg(0.25, 0.18, 0.45, 5.0, -5.0, 0.0);
+  const auto ext1 =
+      CameraExtrinsics::FromXyzYprDeg(0.25, -0.18, 0.45, -5.0, -5.0, 0.0);
+  const int64_t cap_ns = kBaseTimeNs - 10LL * vision::kNsPerMs;
+
+  // Gate 1: Reprojection RMS gate rejects non-rigidly distorted tag corners.
+  {
+    const auto T_robot = MakeFieldRobotPose(2.0, 4.0, 0.0);
+    std::vector<PerCameraFusionInput> ins = {
+        MakeRenderedCameraInput(0, "k0", "c0", layout, cam_model, ext0, T_robot,
+                                cap_ns),
+        MakeRenderedCameraInput(1, "k1", "c1", layout, cam_model, ext1, T_robot,
+                                cap_ns),
+    };
+    // Apply a zero-mean alternating vertical corner perturbation orthogonal to
+    // rigid projection so the solved pose remains sane near (2.0, 4.0, 0.0)
+    // while reproj_rms_px exceeds max_reproj_error_px (3.5 px).
+    constexpr double kCornerJitterPx = 6.0;
+    for (auto& in : ins) {
+      for (auto& td : in.result.tags) {
+        td.corners_px[0][1] += kCornerJitterPx;
+        td.corners_px[1][1] -= kCornerJitterPx;
+        td.corners_px[2][1] += kCornerJitterPx;
+        td.corners_px[3][1] -= kCornerJitterPx;
+      }
+    }
+
+    const FusionSnapshot f_bad_reproj = ComputeMultiCameraFusion(
+        ins, layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+        vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+    EXPECT_FALSE(f_bad_reproj.valid);
+
+    // Relaxing only max_reproj_error_px proves the reproj gate itself rejected it.
+    ins[0].max_reproj_error_px = 50.0;
+    ins[1].max_reproj_error_px = 50.0;
+    const FusionSnapshot f_relaxed_reproj = ComputeMultiCameraFusion(
+        ins, layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+        vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+    EXPECT_TRUE(f_relaxed_reproj.valid);
+  }
+
+  // Gate 2: Field-bounds gate rejects a robot solved outside [-margin, L+margin].
+  {
+    // Wall at x = 2.0 m, robot at x = -1.2 m (outside -0.5 m field margin).
+    const FieldLayout edge_layout = MakeWallLayout(
+        2.0, {{0.0, 3.3, 0.90}, {0.0, 4.0, 1.05}, {0.0, 4.7, 0.90}});
+    const auto T_outside = MakeFieldRobotPose(-1.2, 4.0, 0.0);
+    std::vector<PerCameraFusionInput> ins = {
+        MakeRenderedCameraInput(0, "k0", "c0", edge_layout, cam_model, ext0,
+                                T_outside, cap_ns),
+        MakeRenderedCameraInput(1, "k1", "c1", edge_layout, cam_model, ext1,
+                                T_outside, cap_ns),
+    };
+    ASSERT_GE(ins[0].result.tags.size(), 2u);
+    ASSERT_GE(ins[1].result.tags.size(), 2u);
+
+    const FusionSnapshot f_oob = ComputeMultiCameraFusion(
+        ins, edge_layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+        vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+    EXPECT_FALSE(f_oob.valid);
+
+    ins[0].field_margin_m = 2.0;
+    ins[1].field_margin_m = 2.0;
+    const FusionSnapshot f_in_margin = ComputeMultiCameraFusion(
+        ins, edge_layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+        vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+    EXPECT_TRUE(f_in_margin.valid);
+  }
+
+  // Gate 3: Airborne Z gate rejects robot solved above max_robot_z_m.
+  {
+    const auto T_airborne = MakeFieldRobotPose(2.0, 4.0, 0.0, /*z_m=*/0.80);
+    std::vector<PerCameraFusionInput> ins = {
+        MakeRenderedCameraInput(0, "k0", "c0", layout, cam_model, ext0,
+                                T_airborne, cap_ns),
+        MakeRenderedCameraInput(1, "k1", "c1", layout, cam_model, ext1,
+                                T_airborne, cap_ns),
+    };
+    // Use an OrientationPrior (no floor-Z spring) so solve_multi_camera
+    // faithfully recovers z = 0.80 m (> 0.35 m max_robot_z_m).
+    const auto orient_prior = gpu_apriltags::ImuPrior::make_orientation_prior(
+        T_airborne.R, 0.05, 0.05, 0.5);
+    const FusionSnapshot f_airborne = ComputeMultiCameraFusion(
+        ins, layout, kTestThresholdM, kTestThresholdDeg, &orient_prior,
+        vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+    EXPECT_FALSE(f_airborne.valid);
+
+    ins[0].max_robot_z_m = 1.5;
+    ins[1].max_robot_z_m = 1.5;
+    const FusionSnapshot f_z_relaxed = ComputeMultiCameraFusion(
+        ins, layout, kTestThresholdM, kTestThresholdDeg, &orient_prior,
+        vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+    EXPECT_TRUE(f_z_relaxed.valid);
+  }
+
+  // Gate 4: Excessive tilt gate rejects robot solved past max_robot_tilt_rad.
+  {
+    // 35 deg roll (~0.61 rad > 0.35 rad max_robot_tilt_rad).
+    constexpr double kExcessiveRollRad = 35.0 * vision::kDegToRad;
+    gpu_apriltags::SE3 T_tilted = MakeFieldRobotPose(2.0, 4.0, 0.0, 0.0);
+    T_tilted.R = gpu_apriltags::exp_so3({kExcessiveRollRad, 0.0, 0.0});
+    std::vector<PerCameraFusionInput> ins = {
+        MakeRenderedCameraInput(0, "k0", "c0", layout, cam_model, ext0,
+                                T_tilted, cap_ns),
+        MakeRenderedCameraInput(1, "k1", "c1", layout, cam_model, ext1,
+                                T_tilted, cap_ns),
+    };
+    const auto orient_prior = gpu_apriltags::ImuPrior::make_orientation_prior(
+        T_tilted.R, 0.05, 0.05, 0.5);
+    const FusionSnapshot f_tilted = ComputeMultiCameraFusion(
+        ins, layout, kTestThresholdM, kTestThresholdDeg, &orient_prior,
+        vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+    EXPECT_FALSE(f_tilted.valid);
+
+    ins[0].max_robot_tilt_rad = 1.0;
+    ins[1].max_robot_tilt_rad = 1.0;
+    const FusionSnapshot f_tilt_relaxed = ComputeMultiCameraFusion(
+        ins, layout, kTestThresholdM, kTestThresholdDeg, &orient_prior,
+        vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+    EXPECT_TRUE(f_tilt_relaxed.valid);
+  }
+}
+
+// ============================================================================
+// 6. MegaTag2 Gyro Double-Counting Prevention
+// ============================================================================
+
+TEST(FusionEngineUnitTest,
+     MegaTag2JointSolveDoesNotDoubleCountTightImuYawPrior) {
+  const auto cam_model = MakeTestCameraModel();
+  // Single distant tag seen by two closely spaced cameras: visual yaw
+  // observability is weak (~0.10+ rad), whereas the IMU prior is very tight
+  // (0.02 rad).
+  const FieldLayout weak_yaw_layout =
+      MakeWallLayout(6.5, {{0.0, 4.0, 0.95}});
+  const auto ext0 =
+      CameraExtrinsics::FromXyzYprDeg(0.15, 0.08, 0.45, 0.0, -3.0, 0.0);
+  const auto ext1 =
+      CameraExtrinsics::FromXyzYprDeg(0.15, -0.08, 0.45, 0.0, -3.0, 0.0);
+
+  const int64_t cap_ns = kBaseTimeNs - 10LL * vision::kNsPerMs;
+  const auto T_robot = MakeFieldRobotPose(2.0, 4.0, 0.05);
+
+  std::vector<PerCameraFusionInput> ins = {
+      MakeRenderedCameraInput(0, "k0", "c0", weak_yaw_layout, cam_model, ext0,
+                              T_robot, cap_ns),
+      MakeRenderedCameraInput(1, "k1", "c1", weak_yaw_layout, cam_model, ext1,
+                              T_robot, cap_ns),
+  };
+  ASSERT_EQ(ins[0].result.tags.size(), 1u);
+  ASSERT_EQ(ins[1].result.tags.size(), 1u);
+  // Zero mount std so yaw_std_rad directly reflects visual vs IMU covariance.
+  ins[0].mount_translation_std_m = 0.0;
+  ins[0].mount_angle_std_rad = 0.0;
+  ins[1].mount_translation_std_m = 0.0;
+  ins[1].mount_angle_std_rad = 0.0;
+
+  constexpr double kTightImuYawSigmaRad = 0.02;
+  const auto tight_imu = gpu_apriltags::ImuPrior::make_planar_floor_heading(
+      /*yaw_rad=*/0.05,
+      /*sigma_yaw_rad=*/kTightImuYawSigmaRad,
+      /*sigma_roll_pitch_rad=*/0.02,
+      /*floor_z_m=*/0.0,
+      /*sigma_z_m=*/0.03);
+
+  const FusionSnapshot f_vis_only = ComputeMultiCameraFusion(
+      ins, weak_yaw_layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+      vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+  ASSERT_TRUE(f_vis_only.valid);
+  EXPECT_GT(f_vis_only.yaw_std_rad, 0.05);
+
+  const FusionSnapshot f_megatag2 = ComputeMultiCameraFusion(
+      ins, weak_yaw_layout, kTestThresholdM, kTestThresholdDeg, &tight_imu,
+      vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+  ASSERT_TRUE(f_megatag2.valid);
+  EXPECT_TRUE(std::isfinite(f_megatag2.yaw_std_rad));
+  EXPECT_NEAR(f_megatag2.pose_2d.x_m, 2.0, 0.05);
+  EXPECT_NEAR(f_megatag2.pose_2d.y_m, 4.0, 0.05);
+  // Must NOT be artificially tightened down to the 0.02 rad IMU prior!
+  EXPECT_GT(f_megatag2.yaw_std_rad, 3.0 * kTightImuYawSigmaRad);
+  EXPECT_GE(f_megatag2.yaw_std_rad, f_vis_only.yaw_std_rad * 0.75);
+
+  // Conversely, when visual yaw IS well-constrained by a wide multi-tag wall
+  // seen from two cameras, subtracting the IMU yaw prior recovers the visual
+  // yaw stddev cleanly without blowing up to kImuConstrainedFallbackYawStdRad.
+  const FieldLayout strong_yaw_layout = MakeWallLayout(
+      4.2, {{0.0, 3.0, 0.90}, {0.0, 4.0, 1.05}, {0.0, 5.0, 0.90}});
+  std::vector<PerCameraFusionInput> strong_ins = {
+      MakeRenderedCameraInput(0, "k0", "c0", strong_yaw_layout, cam_model, ext0,
+                              T_robot, cap_ns),
+      MakeRenderedCameraInput(1, "k1", "c1", strong_yaw_layout, cam_model, ext1,
+                              T_robot, cap_ns),
+  };
+  strong_ins[0].mount_translation_std_m = 0.0;
+  strong_ins[0].mount_angle_std_rad = 0.0;
+  strong_ins[1].mount_translation_std_m = 0.0;
+  strong_ins[1].mount_angle_std_rad = 0.0;
+  const FusionSnapshot f_strong_vis = ComputeMultiCameraFusion(
+      strong_ins, strong_yaw_layout, kTestThresholdM, kTestThresholdDeg,
+      nullptr, vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs,
+      kBaseTimeNs);
+  const FusionSnapshot f_strong_imu = ComputeMultiCameraFusion(
+      strong_ins, strong_yaw_layout, kTestThresholdM, kTestThresholdDeg,
+      &tight_imu, vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs,
+      kBaseTimeNs);
+  ASSERT_TRUE(f_strong_vis.valid);
+  ASSERT_TRUE(f_strong_imu.valid);
+  EXPECT_LT(f_strong_imu.yaw_std_rad, 0.15);
+  EXPECT_NEAR(f_strong_imu.yaw_std_rad, f_strong_vis.yaw_std_rad, 0.015);
+}
+
+TEST(FusionEngineUnitTest,
+     MegaTag2SingleCameraSingleTagEmitsConservativeFallbackYawStd) {
+  FieldLayout empty_layout;
+  const int64_t cap_ns = kBaseTimeNs - 10LL * vision::kNsPerMs;
+  FrameResult r = MakePoseFrameResult(cap_ns, 2.0, 4.0, 0.10, /*tag_count=*/1,
+                                      /*xy_std_m=*/0.04, /*yaw_std_rad=*/0.02,
+                                      "single_tag_low_trust");
+  r.pose.used_imu_prior = true;
+  r.pose.cov_6x6[5 * 6 + 5] = 0.02 * 0.02;
+
+  std::vector<PerCameraFusionInput> ins = {
+      MakeSimpleCameraInput(0, "k0", "front-left", r),
+  };
+  const auto tight_imu = gpu_apriltags::ImuPrior::make_planar_floor_heading(
+      0.10, /*sigma_yaw_rad=*/0.02);
+
+  const FusionSnapshot fused = ComputeMultiCameraFusion(
+      ins, empty_layout, kTestThresholdM, kTestThresholdDeg, &tight_imu,
+      vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+  ASSERT_TRUE(fused.valid);
+  EXPECT_TRUE(std::isfinite(fused.yaw_std_rad));
+  EXPECT_GE(fused.yaw_std_rad, kImuConstrainedFallbackYawStdRad);
+}
+
+}  // namespace
+}  // namespace vision::server

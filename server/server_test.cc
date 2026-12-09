@@ -1027,44 +1027,78 @@ TEST(VisionServerTest, HttpWsSecurityPersistenceValidationAndSlowClients) {
   EXPECT_LT(dt_ms, 800);
   for (int sfd : slow_fds) ::close(sfd);
 
-  // 7. WebSocket 500 ms JSON heartbeat (even with stream paused) + overflow frame drop
+  // 7. WebSocket 500 ms JSON heartbeat (even with stream paused) + malformed
+  //    overflow frame closes only the offending client cleanly
   {
     ASSERT_EQ(DoHttp(port, "POST", "/api/cameras/" + key0 + "/config",
                      R"({"stream":{"enabled":false}})")
                   .status,
               200);
-    const int ws_fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    ASSERT_GE(ws_fd, 0);
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    ASSERT_EQ(::connect(ws_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)),
-              0);
-    const std::string ws_req =
-        "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
-        "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-        "Sec-WebSocket-Version: 13\r\n\r\n";
-    ::send(ws_fd, ws_req.data(), ws_req.size(), 0);
-    timeval tv{.tv_sec = 2, .tv_usec = 0};
-    ::setsockopt(ws_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    std::vector<uint8_t> raw;
-    uint8_t tmp[8192];
-    size_t hdr_end = std::string::npos;
-    while (hdr_end == std::string::npos) {
-      ssize_t n = ::recv(ws_fd, tmp, sizeof(tmp), 0);
-      ASSERT_GT(n, 0);
-      raw.insert(raw.end(), tmp, tmp + n);
-      hdr_end = std::string(raw.begin(), raw.end()).find("\r\n\r\n");
-    }
-    raw.erase(raw.begin(), raw.begin() + static_cast<std::ptrdiff_t>(hdr_end + 4));
+    auto open_ws = [&]() -> std::pair<int, std::vector<uint8_t>> {
+      const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+      EXPECT_GE(fd, 0);
+      sockaddr_in addr{};
+      addr.sin_family = AF_INET;
+      addr.sin_port = htons(port);
+      addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      EXPECT_EQ(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)),
+                0);
+      const std::string ws_req =
+          "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
+          "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+          "Sec-WebSocket-Version: 13\r\n\r\n";
+      ::send(fd, ws_req.data(), ws_req.size(), 0);
+      timeval tv{.tv_sec = 2, .tv_usec = 0};
+      ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+      std::vector<uint8_t> raw;
+      uint8_t tmp[8192];
+      size_t hdr_end = std::string::npos;
+      while (hdr_end == std::string::npos) {
+        ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+        EXPECT_GT(n, 0);
+        if (n <= 0) break;
+        raw.insert(raw.end(), tmp, tmp + n);
+        hdr_end = std::string(raw.begin(), raw.end()).find("\r\n\r\n");
+      }
+      if (hdr_end != std::string::npos) {
+        raw.erase(raw.begin(),
+                  raw.begin() + static_cast<std::ptrdiff_t>(hdr_end + 4));
+      }
+      return {fd, std::move(raw)};
+    };
 
-    // Send malformed 2^64-14 masked WS length header -> server must not abort!
+    auto [bad_ws_fd, bad_raw] = open_ws();
+    ASSERT_GE(bad_ws_fd, 0);
+    // Send malformed 2^64-14 masked WS length header -> server must close
+    // the offending client cleanly (Close frame + EOF) without aborting!
     const uint8_t overflow_ws[14] = {0x82u, 0xFFu, 0xFFu, 0xFFu, 0xFFu,
                                      0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xF2u,
                                      0x01u, 0x02u, 0x03u, 0x04u};
-    ::send(ws_fd, overflow_ws, sizeof(overflow_ws), 0);
+    ::send(bad_ws_fd, overflow_ws, sizeof(overflow_ws), 0);
+    bool bad_closed = false;
+    uint8_t tmp[8192];
+    for (int tries = 0; tries < 25; ++tries) {
+      ssize_t n = ::recv(bad_ws_fd, tmp, sizeof(tmp), 0);
+      if (n == 0) {
+        bad_closed = true;
+        break;
+      }
+      if (n < 0) break;
+      bad_raw.insert(bad_raw.end(), tmp, tmp + n);
+      nt4::WsFrame wf;
+      while (nt4::TryDecodeWsFrame(bad_raw, wf)) {
+        if (wf.opcode == nt4::WsOpcode::kClose) {
+          bad_closed = true;
+        }
+      }
+      if (bad_closed) break;
+    }
+    EXPECT_TRUE(bad_closed);
+    ::close(bad_ws_fd);
 
+    // Valid WS client continues receiving 500 ms JSON heartbeats normally.
+    auto [ws_fd, raw] = open_ws();
+    ASSERT_GE(ws_fd, 0);
     bool saw_heartbeat = false;
     for (int tries = 0; tries < 25 && !saw_heartbeat; ++tries) {
       nt4::WsFrame wf;
@@ -5719,6 +5753,784 @@ TEST(VisionServerTest,
     ASSERT_EQ(r.status, 200) << r.body;
     EXPECT_EQ(AprilTagBackendBuildCountForTesting() - before, 2u);
   }
+
+  srv.Stop();
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(VisionServerTest,
+     ConcurrentRescanAndDeleteCameraSlotNeverDuplicatesOrLeaksRunners) {
+  const auto tmp_dir = std::filesystem::temp_directory_path() /
+                       "vision_server_rescan_delete_race_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  auto cam_a_present = std::make_shared<std::atomic<bool>>(true);
+  auto cam_b_present = std::make_shared<std::atomic<bool>>(true);
+  auto active_sources = std::make_shared<std::atomic<int>>(0);
+  auto created_sources = std::make_shared<std::atomic<int>>(0);
+
+  class CountingCameraSource final : public CameraSource {
+   public:
+    CountingCameraSource(const CameraSourceConfig& cfg,
+                         std::shared_ptr<std::atomic<bool>> present_flag,
+                         std::shared_ptr<std::atomic<int>> active_counter)
+        : cfg_(cfg),
+          present_(std::move(present_flag)),
+          active_(std::move(active_counter)) {
+      mode_.width = 320;
+      mode_.height = 240;
+      mode_.fps = 15.0;
+      mode_.format = PixelFormat::kGray8;
+    }
+    ~CountingCameraSource() override { Stop(); }
+
+    uint32_t camera_id() const override { return cfg_.camera_id; }
+    std::string device_id() const override { return cfg_.device_path; }
+    std::string name() const override { return cfg_.name; }
+    std::vector<CameraMode> SupportedModes() const override { return {mode_}; }
+    CameraMode CurrentMode() const override { return mode_; }
+    bool SetMode(const CameraMode& m) override {
+      mode_ = m;
+      return true;
+    }
+    CameraControls GetControls() const override { return {}; }
+    bool SetControls(const CameraControls&) override { return true; }
+    void SetFrameCallback(FrameCallback) override {}
+    void SetConnectionCallback(ConnectionCallback) override {}
+    bool Start() override {
+      if (!running_.exchange(true, std::memory_order_acq_rel)) {
+        active_->fetch_add(1, std::memory_order_acq_rel);
+      }
+      return true;
+    }
+    void Stop() override {
+      if (running_.exchange(false, std::memory_order_acq_rel)) {
+        active_->fetch_sub(1, std::memory_order_acq_rel);
+      }
+    }
+    bool IsRunning() const override {
+      return running_.load(std::memory_order_acquire);
+    }
+    bool IsConnected() const override {
+      return running_.load(std::memory_order_acquire) &&
+             present_->load(std::memory_order_acquire);
+    }
+    CameraFault fault() const override {
+      return present_->load(std::memory_order_acquire)
+                 ? CameraFault::kNone
+                 : CameraFault::kBusDropped;
+    }
+
+   private:
+    CameraSourceConfig cfg_;
+    std::shared_ptr<std::atomic<bool>> present_;
+    std::shared_ptr<std::atomic<int>> active_;
+    CameraMode mode_;
+    std::atomic<bool> running_{false};
+  };
+
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = false;
+  cfg.field_layout_path = "demo-arena";
+  cfg.width = 320;
+  cfg.height = 240;
+  cfg.fps = 15.0;
+  cfg.nt4_config.enabled = false;
+  cfg.config_path = tmp_dir / "vision_config.json";
+  cfg.record_dir = tmp_dir / "rec";
+  cfg.load_persisted_config = false;
+  cfg.enumerate_devices_fn =
+      [cam_a_present, cam_b_present]() -> std::vector<CaptureDevice> {
+    std::vector<CaptureDevice> out;
+    if (cam_a_present->load(std::memory_order_acquire)) {
+      CaptureDevice d;
+      d.id = "/dev/video-a";
+      d.stable_key = "usb-race-cam-a";
+      d.name = "race-cam-a";
+      d.usb_port = "Port-A";
+      out.push_back(std::move(d));
+    }
+    if (cam_b_present->load(std::memory_order_acquire)) {
+      CaptureDevice d;
+      d.id = "/dev/video-b";
+      d.stable_key = "usb-race-cam-b";
+      d.name = "race-cam-b";
+      d.usb_port = "Port-B";
+      out.push_back(std::move(d));
+    }
+    return out;
+  };
+  cfg.camera_source_factory =
+      [cam_a_present, cam_b_present, active_sources, created_sources](
+          const CameraSourceConfig& scfg) -> std::unique_ptr<CameraSource> {
+    created_sources->fetch_add(1, std::memory_order_relaxed);
+    auto flag = (scfg.stable_key == "usb-race-cam-a") ? cam_a_present
+                                                      : cam_b_present;
+    return std::make_unique<CountingCameraSource>(scfg, flag, active_sources);
+  };
+
+  VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+
+  std::atomic<bool> done{false};
+  std::atomic<bool> saw_duplicate{false};
+  std::atomic<int> successful_deletes{0};
+
+  auto check_no_dups = [&]() {
+    auto r = DoHttp(port, "GET", "/api/state");
+    if (r.status != 200) return;
+    const auto st = nlohmann::json::parse(r.body);
+    std::set<std::string> keys;
+    for (const auto& c : st["cameras"]) {
+      const std::string k = c.value("stable_key", "");
+      if (!keys.insert(k).second) {
+        saw_duplicate.store(true, std::memory_order_release);
+      }
+    }
+  };
+
+  std::vector<std::thread> workers;
+  // Two concurrent rescan threads hammering /api/cameras/rescan.
+  for (int t = 0; t < 2; ++t) {
+    workers.emplace_back([&]() {
+      while (!done.load(std::memory_order_acquire)) {
+        auto r = DoHttp(port, "POST", "/api/cameras/rescan", "{}");
+        EXPECT_EQ(r.status, 200);
+        check_no_dups();
+      }
+    });
+  }
+  // Two concurrent plug/unplug + delete threads racing against rescans.
+  workers.emplace_back([&]() {
+    int iter = 0;
+    while (!done.load(std::memory_order_acquire)) {
+      const bool present = ((iter++ % 2) == 0);
+      cam_a_present->store(present, std::memory_order_release);
+      if (!present) {
+        auto r = DoHttp(port, "DELETE", "/api/cameras/usb-race-cam-a");
+        if (r.status == 200) {
+          successful_deletes.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  });
+  workers.emplace_back([&]() {
+    int iter = 0;
+    while (!done.load(std::memory_order_acquire)) {
+      const bool present = ((iter++ % 2) == 1);
+      cam_b_present->store(present, std::memory_order_release);
+      if (!present) {
+        auto r = DoHttp(port, "DELETE", "/api/cameras/usb-race-cam-b");
+        if (r.status == 200) {
+          successful_deletes.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  });
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(350));
+  done.store(true, std::memory_order_release);
+  for (auto& w : workers) w.join();
+
+  check_no_dups();
+  EXPECT_FALSE(saw_duplicate.load(std::memory_order_acquire))
+      << "Concurrent rescan/delete created duplicate CameraSlots";
+  EXPECT_GT(created_sources->load(std::memory_order_relaxed), 0);
+  EXPECT_GT(successful_deletes.load(std::memory_order_relaxed), 0);
+
+  srv.Stop();
+  // Every created CameraSource must have been cleanly stopped (zero leaked
+  // capture threads / orphaned runners).
+  EXPECT_EQ(active_sources->load(std::memory_order_acquire), 0);
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(VisionServerTest,
+     WebSocketOversizedControlFrameClosesClientAndBandwidthCapThrottlesVideo) {
+  const auto tmp_dir = std::filesystem::temp_directory_path() /
+                       "vision_server_ws_cap_and_bounds_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  auto open_ws_client = [](uint16_t port, int rcvbuf_bytes = 0)
+      -> std::pair<int, std::vector<uint8_t>> {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    EXPECT_GE(fd, 0);
+    if (fd < 0) return {-1, {}};
+    if (rcvbuf_bytes > 0) {
+      ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf_bytes,
+                   sizeof(rcvbuf_bytes));
+    }
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+      ::close(fd);
+      return {-1, {}};
+    }
+    const std::string req =
+        "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
+        "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+    ::send(fd, req.data(), req.size(), 0);
+    timeval tv{.tv_sec = 2, .tv_usec = 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    std::vector<uint8_t> raw;
+    uint8_t tmp[8192];
+    size_t hdr_end = std::string::npos;
+    while (hdr_end == std::string::npos) {
+      const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+      if (n <= 0) break;
+      raw.insert(raw.end(), tmp, tmp + n);
+      hdr_end = std::string(raw.begin(), raw.end()).find("\r\n\r\n");
+    }
+    if (hdr_end != std::string::npos) {
+      raw.erase(raw.begin(),
+                raw.begin() + static_cast<std::ptrdiff_t>(hdr_end + 4));
+    }
+    return {fd, std::move(raw)};
+  };
+
+  auto measure_detail_video_bytes = [&](double cap_kbps) -> std::pair<int, size_t> {
+    ServerConfig cfg;
+    cfg.bind_address = "127.0.0.1";
+    cfg.port = 0;
+    cfg.demo_mode = true;
+    cfg.demo_camera_count = 1;
+    cfg.width = 640;
+    cfg.height = 360;
+    cfg.fps = 30.0;
+    cfg.bandwidth_cap_kbps = cap_kbps;
+    cfg.nt4_config.enabled = false;
+    cfg.config_path = tmp_dir / "cfg_bw.json";
+    cfg.record_dir = tmp_dir / "rec_bw";
+    cfg.load_persisted_config = false;
+
+    VisionServer srv(cfg);
+    EXPECT_TRUE(srv.Start());
+    const uint16_t port = srv.bound_port();
+
+    EXPECT_EQ(DoHttp(port, "POST", "/api/cameras/usb-macmini-port1/config",
+                     R"({"stream":{"enabled":true,"max_fps":30.0,"scale":1.0,"quality":90}})")
+                  .status,
+              200);
+
+    auto [ws_fd, raw] = open_ws_client(port);
+    EXPECT_GE(ws_fd, 0);
+    if (ws_fd < 0) {
+      srv.Stop();
+      return {0, 0};
+    }
+
+    // Select detail view for camera 0.
+    const std::string sub =
+        R"({"view":"detail","select_camera":"usb-macmini-port1"})";
+    const auto sub_ws = nt4::EncodeWsFrame(
+        nt4::WsOpcode::kText, reinterpret_cast<const uint8_t*>(sub.data()),
+        sub.size(), /*masked=*/true);
+    ::send(ws_fd, sub_ws.data(), sub_ws.size(), 0);
+
+    // Subtest A (run on uncapped pass): verify oversized >64 KiB inbound WS
+    // control frame closes ONLY the offending client with Close/EOF while
+    // `ws_fd` stays alive.
+    if (cap_kbps == 0.0) {
+      auto [bad_fd, bad_raw] = open_ws_client(port);
+      EXPECT_GE(bad_fd, 0);
+      constexpr size_t kOversizedControlBytes = 70u * 1024u;
+      const std::string big_payload(kOversizedControlBytes, 'x');
+      const auto big_ws = nt4::EncodeWsFrame(
+          nt4::WsOpcode::kText,
+          reinterpret_cast<const uint8_t*>(big_payload.data()),
+          big_payload.size(), /*masked=*/true);
+      ::send(bad_fd, big_ws.data(), big_ws.size(), 0);
+
+      bool saw_close_or_eof = false;
+      uint16_t close_code = 0;
+      uint8_t btmp[4096];
+      for (int tries = 0; tries < 25; ++tries) {
+        const ssize_t n = ::recv(bad_fd, btmp, sizeof(btmp), 0);
+        if (n == 0) {
+          saw_close_or_eof = true;
+          break;
+        }
+        if (n < 0) break;
+        bad_raw.insert(bad_raw.end(), btmp, btmp + n);
+        nt4::WsFrame wf;
+        while (nt4::TryDecodeWsFrame(bad_raw, wf)) {
+          if (wf.opcode == nt4::WsOpcode::kClose) {
+            saw_close_or_eof = true;
+            if (wf.payload.size() >= 2) {
+              close_code = static_cast<uint16_t>(
+                  (static_cast<uint16_t>(wf.payload[0]) << 8u) |
+                  static_cast<uint16_t>(wf.payload[1]));
+            }
+          }
+        }
+        if (saw_close_or_eof) break;
+      }
+      EXPECT_TRUE(saw_close_or_eof)
+          << "Oversized >64 KiB WS control frame was not closed by server";
+      if (close_code != 0) {
+        EXPECT_EQ(close_code, 1009u);
+      }
+      ::close(bad_fd);
+    }
+
+    // Measure VIS2 binary frames delivered over an 850 ms window.
+    timeval short_tv{.tv_sec = 0, .tv_usec = 80000};
+    ::setsockopt(ws_fd, SOL_SOCKET, SO_RCVTIMEO, &short_tv, sizeof(short_tv));
+    const auto start = std::chrono::steady_clock::now();
+    const auto end = start + std::chrono::milliseconds(850);
+    int vis2_frames = 0;
+    size_t vis2_bytes = 0;
+    uint8_t tmp[16384];
+    while (std::chrono::steady_clock::now() < end) {
+      nt4::WsFrame wf;
+      while (nt4::TryDecodeWsFrame(raw, wf)) {
+        if (wf.opcode == nt4::WsOpcode::kBinary &&
+            wf.payload.size() >= kVis2HeaderBytes) {
+          uint32_t magic = 0;
+          std::memcpy(&magic, wf.payload.data(), sizeof(magic));
+          if (magic == kVis2Magic) {
+            ++vis2_frames;
+            vis2_bytes += wf.payload.size();
+          }
+        }
+      }
+      const ssize_t n = ::recv(ws_fd, tmp, sizeof(tmp), 0);
+      if (n > 0) {
+        raw.insert(raw.end(), tmp, tmp + n);
+      } else if (n == 0) {
+        break;
+      }
+    }
+    ::close(ws_fd);
+    srv.Stop();
+    return {vis2_frames, vis2_bytes};
+  };
+
+  // Subtest B: Compare uncapped vs 50 kbps capped VIS2 delivery.
+  const auto [uncapped_frames, uncapped_bytes] =
+      measure_detail_video_bytes(0.0);
+  const auto [capped_frames, capped_bytes] = measure_detail_video_bytes(50.0);
+
+  EXPECT_GE(uncapped_frames, 5);
+  EXPECT_GT(uncapped_bytes, 40000u);
+  EXPECT_GE(capped_frames, 1) << "Bandwidth cap starved all video frames";
+  EXPECT_LT(capped_bytes, uncapped_bytes / 3u)
+      << "bandwidth_cap_kbps=50 failed to throttle video bytes (capped="
+      << capped_bytes << ", uncapped=" << uncapped_bytes << ")";
+  EXPECT_LT(capped_frames, uncapped_frames)
+      << "bandwidth_cap_kbps=50 failed to reduce frame count (capped="
+      << capped_frames << ", uncapped=" << uncapped_frames << ")";
+
+  // Subtest C: Trickle WS reader (reads small chunks <1 frame per stall window
+  // so legacy tx_stalled_since_ns keeps resetting, yet never finishes a frame
+  // within kWsFrameSendDeadlineNs = 5 s) must be cleanly evicted!
+  {
+    class NoisyFrameSource final : public CameraSource {
+     public:
+      explicit NoisyFrameSource(const CameraSourceConfig& scfg) : cfg_(scfg) {
+        mode_.width = 640;
+        mode_.height = 360;
+        mode_.fps = 30.0;
+        mode_.format = PixelFormat::kGray8;
+        // High-entropy noise guarantees large (~100-180 KB) q=95 JPEG frames
+        // that saturate loopback TCP buffers within a few ticks.
+        pixels_.resize(static_cast<size_t>(mode_.width) * mode_.height);
+        uint32_t rng = 0x12345678u;
+        for (uint8_t& px : pixels_) {
+          rng = rng * 1664525u + 1013904223u;
+          px = static_cast<uint8_t>(rng >> 24u);
+        }
+      }
+      ~NoisyFrameSource() override { Stop(); }
+      uint32_t camera_id() const override { return cfg_.camera_id; }
+      std::string device_id() const override { return cfg_.device_path; }
+      std::string name() const override { return cfg_.name; }
+      std::vector<CameraMode> SupportedModes() const override { return {mode_}; }
+      CameraMode CurrentMode() const override { return mode_; }
+      bool SetMode(const CameraMode& m) override {
+        mode_ = m;
+        return true;
+      }
+      CameraControls GetControls() const override { return {}; }
+      bool SetControls(const CameraControls&) override { return true; }
+      void SetFrameCallback(FrameCallback cb) override {
+        std::lock_guard lk(mu_);
+        cb_ = std::move(cb);
+      }
+      void SetConnectionCallback(ConnectionCallback) override {}
+      bool Start() override {
+        if (running_.exchange(true, std::memory_order_acq_rel)) return true;
+        worker_ = std::thread([this]() {
+          uint64_t seq = 0;
+          while (running_.load(std::memory_order_acquire)) {
+            FrameCallback cb;
+            {
+              std::lock_guard lk(mu_);
+              cb = cb_;
+            }
+            if (cb) {
+              FrameMetadata meta;
+              meta.camera_id = cfg_.camera_id;
+              meta.sequence_number = ++seq;
+              meta.capture_time_ns = steady_now_ns();
+              meta.width = mode_.width;
+              meta.height = mode_.height;
+              meta.stride = mode_.width;
+              meta.format = PixelFormat::kGray8;
+              cb(Frame::Borrowed(meta, pixels_.data(), pixels_.size()));
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+          }
+        });
+        return true;
+      }
+      void Stop() override {
+        if (!running_.exchange(false, std::memory_order_acq_rel)) return;
+        if (worker_.joinable()) worker_.join();
+      }
+      bool IsRunning() const override {
+        return running_.load(std::memory_order_acquire);
+      }
+      bool IsConnected() const override {
+        return running_.load(std::memory_order_acquire);
+      }
+
+     private:
+      CameraSourceConfig cfg_;
+      CameraMode mode_;
+      std::vector<uint8_t> pixels_;
+      std::mutex mu_;
+      FrameCallback cb_;
+      std::atomic<bool> running_{false};
+      std::thread worker_;
+    };
+
+    auto fake_now_ns =
+        std::make_shared<std::atomic<int64_t>>(steady_now_ns());
+    ServerConfig cfg;
+    cfg.bind_address = "127.0.0.1";
+    cfg.port = 0;
+    cfg.demo_mode = false;
+    cfg.field_layout_path = "demo-arena";
+    cfg.width = 640;
+    cfg.height = 360;
+    cfg.fps = 30.0;
+    cfg.bandwidth_cap_kbps = 0.0;
+    cfg.nt4_config.enabled = false;
+    cfg.config_path = tmp_dir / "cfg_trickle.json";
+    cfg.record_dir = tmp_dir / "rec_trickle";
+    cfg.load_persisted_config = false;
+    cfg.clock_fn = [fake_now_ns]() {
+      return fake_now_ns->load(std::memory_order_acquire);
+    };
+    cfg.enumerate_devices_fn = []() -> std::vector<CaptureDevice> {
+      CaptureDevice d;
+      d.id = "/dev/noisy0";
+      d.stable_key = "usb-noisy-cam0";
+      d.name = "noisy-cam";
+      return {d};
+    };
+    cfg.camera_source_factory =
+        [](const CameraSourceConfig& scfg) -> std::unique_ptr<CameraSource> {
+      return std::make_unique<NoisyFrameSource>(scfg);
+    };
+
+    VisionServer srv(cfg);
+    ASSERT_TRUE(srv.Start());
+    const uint16_t port = srv.bound_port();
+    ASSERT_EQ(DoHttp(port, "POST", "/api/cameras/usb-noisy-cam0/config",
+                     R"({"stream":{"enabled":true,"max_fps":60.0,"scale":1.0,"quality":95}})")
+                  .status,
+              200);
+
+    auto [slow_fd, slow_raw] = open_ws_client(port, /*rcvbuf_bytes=*/4096);
+    ASSERT_GE(slow_fd, 0);
+    const std::string sub =
+        R"({"view":"detail","select_camera":"usb-noisy-cam0"})";
+    const auto sub_ws = nt4::EncodeWsFrame(
+        nt4::WsOpcode::kText, reinterpret_cast<const uint8_t*>(sub.data()),
+        sub.size(), /*masked=*/true);
+    ::send(slow_fd, sub_ws.data(), sub_ws.size(), 0);
+
+    // Step mock clock by +600 ms per tick without reading so BroadcastLoop
+    // rapidly saturates the loopback TCP send buffer with ~150 KB frames.
+    for (int i = 0; i < 25; ++i) {
+      fake_now_ns->fetch_add(600LL * kNsPerMs, std::memory_order_acq_rel);
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+
+    // Trickle-read 4 KiB per +900 ms step (< 1.5 s send-stall window) across
+    // > 6 s of mock time so kWsFrameSendDeadlineNs (5 s) evicts the client.
+    uint8_t trickle_buf[4096];
+    for (int step = 0; step < 10; ++step) {
+      fake_now_ns->fetch_add(900LL * kNsPerMs, std::memory_order_acq_rel);
+      (void)::recv(slow_fd, trickle_buf, sizeof(trickle_buf), MSG_DONTWAIT);
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+
+    // Drain any already-buffered bytes; the server must have closed slow_fd!
+    timeval drain_tv{.tv_sec = 0, .tv_usec = 100000};
+    ::setsockopt(slow_fd, SOL_SOCKET, SO_RCVTIMEO, &drain_tv, sizeof(drain_tv));
+    uint8_t drain_buf[16384];
+    bool saw_eof = false;
+    for (int i = 0; i < 200; ++i) {
+      const ssize_t n = ::recv(slow_fd, drain_buf, sizeof(drain_buf), 0);
+      if (n == 0) {
+        saw_eof = true;
+        break;
+      }
+      if (n < 0) {
+        fake_now_ns->fetch_add(1'000LL * kNsPerMs, std::memory_order_acq_rel);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      }
+    }
+    EXPECT_TRUE(saw_eof) << "Stalled/trickle WS reader was not evicted";
+    ::close(slow_fd);
+    srv.Stop();
+  }
+
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(VisionServerTest,
+     FusionLoopComputesLiveClockSyncBeforeHistoricalFramePairing) {
+  const auto tmp_dir = std::filesystem::temp_directory_path() /
+                       "vision_server_live_clock_sync_pairing_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  static constexpr uint32_t kWidthPx = 640u;
+  static constexpr uint32_t kHeightPx = 360u;
+  const FieldLayout layout = MakeDefaultDemoFieldLayout(0.1651);
+  const auto cam_model = gpu_apriltags::CameraModel::make_pinhole(
+      520.0, 520.0, 320.0, 180.0, kWidthPx, kHeightPx);
+  const auto ext0 =
+      CameraExtrinsics::FromXyzYprDeg(0.25, 0.15, 0.48, 0.0, -5.0, 0.0);
+  const auto ext1 =
+      CameraExtrinsics::FromXyzYprDeg(0.25, -0.15, 0.48, 0.0, -5.0, 0.0);
+  const auto robot_pose = MakeFieldRobotPose(2.2, 4.0, 0.04, 0.0);
+  std::vector<uint8_t> gray0, gray1;
+  ASSERT_GE(
+      RenderFieldTagsGray8(layout, cam_model, ext0, robot_pose, gray0).size(),
+      2u);
+  ASSERT_GE(
+      RenderFieldTagsGray8(layout, cam_model, ext1, robot_pose, gray1).size(),
+      2u);
+
+  const auto cfg_path = tmp_dir / "vision_config.json";
+  auto make_cam_cfg = [&](const std::string& key, const std::string& name,
+                          double y_m) -> nlohmann::json {
+    return {
+        {"stable_key", key},
+        {"name", name},
+        {"enabled", true},
+        {"requested_mode",
+         {{"width", kWidthPx}, {"height", kHeightPx}, {"fps", 30.0}}},
+        {"extrinsics",
+         {{"x_m", 0.25},
+          {"y_m", y_m},
+          {"z_m", 0.48},
+          {"roll_deg", 0.0},
+          {"pitch_deg", -5.0},
+          {"yaw_deg", 0.0}}},
+        {"calibrations",
+         {{"640x360",
+           {{"width", kWidthPx},
+            {"height", kHeightPx},
+            {"fx", 520.0},
+            {"fy", 520.0},
+            {"cx", 320.0},
+            {"cy", 180.0},
+            {"distortion_model", "brown_conrady"},
+            {"dist_coeffs", {0.0, 0.0, 0.0, 0.0, 0.0}},
+            {"reproj_error_px", 0.15},
+            {"quality_label", "Good"}}}}},
+    };
+  };
+  {
+    const nlohmann::json raw_cfg = {
+        {"schema_version", 1},
+        {"match_lock", false},
+        {"cameras",
+         {{"usb-sync-cam0", make_cam_cfg("usb-sync-cam0", "cam-left", 0.15)},
+          {"usb-sync-cam1", make_cam_cfg("usb-sync-cam1", "cam-right", -0.15)}}},
+    };
+    std::ofstream ofs(cfg_path);
+    ASSERT_TRUE(ofs.good());
+    ofs << raw_cfg.dump(2);
+  }
+
+  class ScriptedTimestampSource final : public CameraSource {
+   public:
+    ScriptedTimestampSource(const CameraSourceConfig& cfg,
+                            std::vector<uint8_t> gray,
+                            std::vector<int64_t> capture_times_ns)
+        : cfg_(cfg),
+          gray_(std::move(gray)),
+          times_(std::move(capture_times_ns)) {
+      mode_.width = kWidthPx;
+      mode_.height = kHeightPx;
+      mode_.fps = 30.0;
+      mode_.format = PixelFormat::kGray8;
+    }
+    ~ScriptedTimestampSource() override { Stop(); }
+
+    uint32_t camera_id() const override { return cfg_.camera_id; }
+    std::string device_id() const override { return cfg_.device_path; }
+    std::string name() const override { return cfg_.name; }
+    std::vector<CameraMode> SupportedModes() const override { return {mode_}; }
+    CameraMode CurrentMode() const override { return mode_; }
+    bool SetMode(const CameraMode& m) override {
+      mode_ = m;
+      return true;
+    }
+    CameraControls GetControls() const override { return {}; }
+    bool SetControls(const CameraControls&) override { return true; }
+    void SetFrameCallback(FrameCallback cb) override {
+      std::lock_guard lk(mu_);
+      cb_ = std::move(cb);
+    }
+    void SetConnectionCallback(ConnectionCallback) override {}
+    bool Start() override {
+      if (running_.exchange(true, std::memory_order_acq_rel)) return true;
+      worker_ = std::thread([this]() {
+        uint64_t seq = 0;
+        for (int64_t ts_ns : times_) {
+          if (!running_.load(std::memory_order_acquire)) break;
+          FrameCallback cb;
+          {
+            std::lock_guard lk(mu_);
+            cb = cb_;
+          }
+          if (cb) {
+            FrameMetadata meta;
+            meta.camera_id = cfg_.camera_id;
+            meta.sequence_number = ++seq;
+            meta.capture_time_ns = ts_ns;
+            meta.width = mode_.width;
+            meta.height = mode_.height;
+            meta.stride = mode_.width;
+            meta.format = PixelFormat::kGray8;
+            cb(Frame::Borrowed(meta, gray_.data(), gray_.size()));
+          }
+          // Give CameraRunner time to process each frame into recent_results
+          // so the mailbox never overwrites the earlier frame before it runs.
+          std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        }
+      });
+      return true;
+    }
+    void Stop() override {
+      if (!running_.exchange(false, std::memory_order_acq_rel)) return;
+      if (worker_.joinable()) worker_.join();
+    }
+    bool IsRunning() const override {
+      return running_.load(std::memory_order_acquire);
+    }
+    bool IsConnected() const override {
+      return running_.load(std::memory_order_acquire);
+    }
+
+   private:
+    CameraSourceConfig cfg_;
+    std::vector<uint8_t> gray_;
+    std::vector<int64_t> times_;
+    CameraMode mode_;
+    std::mutex mu_;
+    FrameCallback cb_;
+    std::atomic<bool> running_{false};
+    std::thread worker_;
+  };
+
+  constexpr int64_t kBaseTimeNs = 100'000'000'000LL;
+  constexpr int64_t kSkewNs = 20LL * kNsPerMs;
+  const int64_t t_common_ns = kBaseTimeNs;
+  const int64_t t_newer_ns = kBaseTimeNs + kSkewNs;
+  const int64_t t_now_ns = t_newer_ns + 5LL * kNsPerMs;
+
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = false;
+  cfg.field_layout_path = "demo-arena";
+  cfg.width = kWidthPx;
+  cfg.height = kHeightPx;
+  cfg.fps = 30.0;
+  cfg.nt4_config.enabled = false;
+  cfg.config_path = cfg_path;
+  cfg.record_dir = tmp_dir / "rec";
+  cfg.load_persisted_config = true;
+  cfg.clock_fn = []() { return t_now_ns; };
+  cfg.enumerate_devices_fn = []() -> std::vector<CaptureDevice> {
+    CaptureDevice d0;
+    d0.id = "/dev/sync0";
+    d0.stable_key = "usb-sync-cam0";
+    d0.name = "cam-left";
+    CaptureDevice d1;
+    d1.id = "/dev/sync1";
+    d1.stable_key = "usb-sync-cam1";
+    d1.name = "cam-right";
+    return {d0, d1};
+  };
+  cfg.camera_source_factory =
+      [gray0, gray1](
+          const CameraSourceConfig& scfg) -> std::unique_ptr<CameraSource> {
+    if (scfg.stable_key == "usb-sync-cam0") {
+      // cam0 has a historical frame at t_common_ns AND a live frame 20 ms newer.
+      return std::make_unique<ScriptedTimestampSource>(
+          scfg, gray0, std::vector<int64_t>{t_common_ns, t_newer_ns});
+    }
+    // cam1's live frame is at t_common_ns -> pairing matches cam0's historical
+    // t_common_ns (0 ms paired skew), while LIVE skew is 20 ms!
+    return std::make_unique<ScriptedTimestampSource>(
+        scfg, gray1, std::vector<int64_t>{t_common_ns});
+  };
+
+  VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+
+  bool verified = false;
+  double observed_spread_ms = -1.0;
+  size_t contrib_count = 0;
+  for (int i = 0; i < 80; ++i) {
+    auto r = DoHttp(port, "GET", "/api/state");
+    if (r.status == 200) {
+      const auto st = nlohmann::json::parse(r.body);
+      const bool fusion_valid = st["fusion"].value("valid", false);
+      contrib_count = st["fusion"]["contributing_cameras"].size();
+      observed_spread_ms = st["clock_sync"].value("spread_ms", -1.0);
+      // Wait until cam0 has processed frame #2 (capture_time_ns == t_newer_ns)
+      // and both cameras are contributing to fusion.
+      bool cam0_on_second = false;
+      for (const auto& c : st["cameras"]) {
+        if (c.value("stable_key", "") == "usb-sync-cam0" &&
+            c.value("frames_processed", 0) >= 2) {
+          cam0_on_second = true;
+        }
+      }
+      if (cam0_on_second && fusion_valid && contrib_count == 2u &&
+          observed_spread_ms >= 15.0) {
+        verified = true;
+        break;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  }
+  EXPECT_TRUE(verified)
+      << "Expected live clock_sync.spread_ms ~20ms (not masked to 0ms by "
+         "historical pairing); got spread_ms="
+      << observed_spread_ms << " contributing_cameras=" << contrib_count;
 
   srv.Stop();
   std::filesystem::remove_all(tmp_dir);

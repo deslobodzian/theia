@@ -119,9 +119,9 @@ When deploying `FRCVisionServer.app` for the first time (or after switching to a
 
 | Topic | NT4 Type | Notes |
 |---|---|---|
-| `/vision/healthy` | `boolean` | Overall vision server readiness (`true` when the field layout loaded cleanly and at least one enabled, attached camera has valid extrinsics and pipeline stages; `false` on a failed field layout or when zero enabled, attached cameras are healthy, including when all cameras are offline at boot or disabled; mid-run USB dropouts are gated by the `/vision/heartbeat` watchdog) |
+| `/vision/healthy` | `boolean` | Overall vision server readiness (`true` when the field layout loaded cleanly and at least one enabled, attached camera has valid extrinsics, valid pipeline stages, an active fault-free connection, and fresh frames; `false` on a failed field layout or when zero enabled, mounted cameras are live and healthy — including boot-time offline/disabled cameras and mid-run USB unplugs, driver faults, or stalled feeds) |
 | `/vision/layout_error` | `string` | Empty `""` when all enabled, attached cameras and the layout are valid; diagnostic string describing a failed field layout load, zero enabled connected cameras, and/or any enabled, attached camera with invalid extrinsics or invalid pipeline stages |
-| `/vision/heartbeat` | `int` | Monotonic counter advancing only when at least one enabled, connected camera with valid pipeline stages succeeds on a new frame (stops if all cameras wedge, fault, or drop off USB); robot code gates vision updates off if it fails to change within **250 ms** |
+| `/vision/heartbeat` | `int` | Monotonic counter advancing only when at least one enabled, connected camera with valid extrinsics, valid pipeline stages, and fresh frames succeeds on a new frame (stops if all mounted cameras wedge, fault, or drop off USB — unmounted or faulted siblings cannot keep advancing the heartbeat); robot code gates vision updates off if it fails to change within **250 ms** |
 | `/vision/demo` | `boolean` | Non-retained `true` when `vision_server` is running in `--demo` synthetic mode (`false` in live/replay; cleared on disconnect and republished periodically so a departed demo server never blocks a live server) |
 | `/vision/replay` | `boolean` | Non-retained `true` when `vision_server` is running in `--replay --replay-publish-nt` mode (cleared on disconnect and republished periodically) |
 | `/vision/source` | `string` | Non-retained observation source tag: `"live"`, `"demo"`, or `"replay"` (cleared on disconnect and republished periodically) |
@@ -139,7 +139,7 @@ When deploying `FRCVisionServer.app` for the first time (or after switching to a
 | `/vision/fused/disagreement_alert` | `boolean` | True when disagreement exceeds configured threshold |
 | `/vision/<cam_slug>/observation` | `struct:VisionObservation` | Atomic 134-byte per-camera observation |
 | `/vision/<cam_slug>/heartbeat` | `int` | Per-camera monotonic frame publish counter |
-| `/vision/<cam_slug>/healthy` | `boolean` | Per-camera health (`false` on driver fault/disconnect, failed pipeline stages, failed field layout, or invalid camera extrinsics) |
+| `/vision/<cam_slug>/healthy` | `boolean` | Per-camera health (`false` on runtime USB unplug/driver fault/disconnect, stale/wedged feed, failed pipeline stages, failed field layout, or invalid camera extrinsics; runtime disconnects also immediately publish `has_target = false`, `pose_trust = "invalid"`, and `observation.valid = false`) |
 | `/vision/<cam_slug>/has_target` | `boolean` | Legacy (1 season): true when this camera has a usable pose (gated `false` on invalid layout, invalid extrinsics, or high ambiguity) |
 | `/vision/<cam_slug>/pose_trust` | `string` | `"multi_tag"`, `"single_tag_low_trust"`, `"high_ambiguity"`, `"uncalibrated"`, `"invalid_extrinsics"`, or `"invalid"` |
 | `/vision/<cam_slug>/pose3d` | `struct:Pose3d` | Legacy (1 season): per-camera robot pose estimate |

@@ -178,14 +178,24 @@ class VisionServer {
     bool calibrated_for_resolution{true};
     bool pipeline_stages_valid{true};
     std::string pipeline_stages_error;
+    bool unhealthy_nt_published{false};
+    uint64_t unhealthy_nt_pub_gen{0};
+    std::atomic<uint64_t> healthy_nt_pub_gen{0};
     RollingBitrateTracker bitrate_tracker;
   };
 
   struct WsClient {
+    enum class OutFrameKind : uint8_t {
+      kVideo = 0,
+      kState = 1,
+      kHeartbeat = 2,
+      kPong = 3,
+    };
+
     struct OutFrame {
       std::vector<uint8_t> bytes;
       std::string camera_key;
-      bool is_video{false};
+      OutFrameKind kind{OutFrameKind::kVideo};
     };
 
     int fd{-1};
@@ -200,6 +210,7 @@ class VisionServer {
     std::deque<OutFrame> tx_queue;
     size_t tx_offset{0};
     int64_t tx_stalled_since_ns{0};
+    int64_t tx_front_started_ns{0};
     bool dead{false};
   };
 
@@ -220,13 +231,38 @@ class VisionServer {
   };
 
   struct WorkerDeps {
-    std::mutex mu;
+    mutable std::mutex mu;
     bool alive{true};
     std::shared_ptr<nt4::NetworkTablesAdapter> nt4;
     std::shared_ptr<FrameRecorder> recorder;
     std::atomic<bool> demo_objects_enabled{true};
     std::atomic<bool> auto_record{false};
     ClockFn clock_fn;
+
+    // Shared wakeup/version state so camera callbacks (including detached
+    // wedged drivers) never capture `this`.
+    std::mutex fusion_wake_mu;
+    std::condition_variable fusion_wake_cv;
+    bool fusion_wake_requested{false};
+    std::atomic<bool> nt4_health_dirty{false};
+    std::atomic<uint64_t> state_version{1};
+
+    void WakeFusionLoop() noexcept {
+      {
+        std::lock_guard lk(fusion_wake_mu);
+        fusion_wake_requested = true;
+      }
+      fusion_wake_cv.notify_all();
+    }
+
+    int64_t NowNs() const noexcept {
+      ClockFn fn;
+      {
+        std::lock_guard lk(mu);
+        if (alive) fn = clock_fn;
+      }
+      return fn ? fn() : steady_now_ns();
+    }
   };
 
   std::shared_ptr<vision::CameraRunner> CreateCameraRunnerForSlot(
@@ -235,6 +271,7 @@ class VisionServer {
       std::unique_ptr<CameraSource> initial_source,
       bool enabled);
   void FusionAndNtLoop();
+  void WakeFusionLoop() noexcept;
   void HotplugLoop();
   void AcceptLoop();
   void WakeAcceptLoop() noexcept;
@@ -254,10 +291,18 @@ class VisionServer {
   void AttachLiveSource(const std::shared_ptr<CameraSlot>& slot,
                         const CaptureDevice& dev);
 
-  // Snapshot / serialization helpers (strict lock order: ws_mu_ -> config_mu_ -> cam->mu)
+  // Snapshot / serialization helpers.
+  // Strict lock hierarchy:
+  //   http_workers_mu_ -> ws_mu_ -> rescan_mu_ -> config_save_mu_ ->
+  //   fault_mu_ -> nt4_health_mu_ -> config_mu_ -> cam->mu
+  // `config_mu_` is never held across blocking I/O, `WithSource()`,
+  // `GetStats()`, `F_FULLFSYNC`, GPU detector rebuilds, or
+  // `nt4_adapter_->Stop()`.
+  bool IsMatchLocked() const;
   VisionConfig BuildVisionConfigLocked() const;
-  nlohmann::json BuildCameraStateJsonLocked(CameraSlot* cam,
-                                            int64_t now_ns) const;
+  nlohmann::json BuildCameraStateJson(CameraSlot* cam,
+                                      const FieldLayout& layout,
+                                      int64_t now_ns) const;
   nlohmann::json BuildAppSnapshotJson() const;
   std::string BuildLegacyStatusJson() const;
   std::string BuildLegacyCamerasJson() const;
@@ -265,41 +310,50 @@ class VisionServer {
                                                 bool is_thumb,
                                                 int64_t now_ns,
                                                 uint64_t& seq_out,
-                                                bool& has_fresh_frame_out);
+                                                bool& has_fresh_frame_out,
+                                                int quality_cap = 0);
 
   // Configuration / layout / fault operations
   std::filesystem::path CustomLayoutPath() const;
   bool LoadPresetFieldLayout(const std::string& preset, FieldLayout* out,
                              std::string* resolved_path,
                              std::string* error) const;
-  void ApplyFieldLayoutLocked(const FieldLayout& layout,
-                              const std::string& path,
-                              bool update_synthetic_sources);
-  bool ApplyImportedConfigLocked(const VisionConfig& imported,
-                                 std::string* error = nullptr,
-                                 const nlohmann::json* raw_json = nullptr);
+  void ApplyFieldLayout(const FieldLayout& layout, const std::string& path,
+                        bool update_synthetic_sources,
+                        bool clear_layout_error = false);
+  bool ApplyImportedConfig(const VisionConfig& imported,
+                           std::string* error = nullptr,
+                           const nlohmann::json* raw_json = nullptr,
+                           int* http_status = nullptr);
   static void SyncCameraCalibrationState(CameraSlot* cam,
                                          uint32_t hint_w = 0,
                                          uint32_t hint_h = 0);
-  bool SaveConfigLocked(std::string* error_out = nullptr);
+  bool SaveConfig(std::string* error_out = nullptr,
+                  bool check_match_lock = false,
+                  bool* was_locked_out = nullptr);
   void PopulateNt4LayoutFieldsLocked(nt4::NetworkTablesConfig& nt_cfg) const;
-  void SyncNt4HealthLocked() const;
+  void SyncNt4Health() const;
+  static void PublishCameraUnhealthyToNt4(
+      const std::shared_ptr<CameraSlot>& cam,
+      const std::shared_ptr<WorkerDeps>& deps,
+      std::string_view reason);
   void ClearExtrinsicsWarningsLocked(std::string_view stable_key);
   void ClearPipelineStagesWarningsLocked(std::string_view stable_key);
-  void ClearFaultScenarioLocked();
+  void ClearFaultScenario();
   bool ApplyFaultScenario(const std::string& scenario,
                           const std::string& camera_key,
                           int* http_status,
                           std::string* error);
   void BumpStateVersion() noexcept {
-    state_version_.fetch_add(1, std::memory_order_release);
+    if (worker_deps_) {
+      worker_deps_->state_version.fetch_add(1, std::memory_order_release);
+    }
   }
 
   ServerConfig config_;
   std::filesystem::path config_path_;
   std::atomic<bool> running_{false};
   std::atomic<uint16_t> bound_port_{0};
-  std::atomic<uint64_t> state_version_{1};
   std::atomic<uint32_t> next_camera_id_{0};
   int listen_fd_{-1};
   int accept_wakeup_fds_[2]{-1, -1};
@@ -309,6 +363,15 @@ class VisionServer {
   std::shared_ptr<FrameRecorder> recorder_;
   std::shared_ptr<nt4::NetworkTablesAdapter> nt4_adapter_;
   std::shared_ptr<WorkerDeps> worker_deps_;
+
+  // Topology, persistence, fault-sim, and NT4-health serialization mutexes
+  // ordered strictly before `config_mu_`:
+  //   ws_mu_ -> rescan_mu_ -> config_save_mu_ -> fault_mu_ ->
+  //   nt4_health_mu_ -> config_mu_ -> cam->mu
+  mutable std::mutex rescan_mu_;
+  mutable std::mutex config_save_mu_;
+  mutable std::mutex fault_mu_;
+  mutable std::mutex nt4_health_mu_;
 
   mutable std::mutex config_mu_;
   std::vector<std::shared_ptr<CameraSlot>> cameras_;

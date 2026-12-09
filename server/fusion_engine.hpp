@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -9,6 +10,7 @@
 
 #include "core/detector.hpp"
 #include "core/field_layout.hpp"
+#include "core/gyro_history.hpp"
 #include "core/time.hpp"
 #include "gpu_apriltags/camera_model.hpp"
 #include "gpu_apriltags/pose.hpp"
@@ -22,6 +24,17 @@ inline constexpr double kDefaultMaxSyncSpreadMs = 50.0;
 // vision::kDefaultDisagreementThresholdM / Deg in core/persistence.hpp).
 inline constexpr double kDefaultFusionDisagreementThresholdM = 0.25;
 inline constexpr double kDefaultFusionDisagreementThresholdDeg = 8.0;
+// Subpixel quantization + lens systematic corner sigma floor (px) added in
+// quadrature to GPU anisotropic corner covariances before joint solving
+// (matches core/backends/apriltag_stage.cc).
+inline constexpr double kCornerSystematicSigmaPx = 0.15;
+inline constexpr double kCornerSystematicVarPx2 =
+    kCornerSystematicSigmaPx * kCornerSystematicSigmaPx;
+// Conservative finite yaw standard deviation (rad) emitted when an external
+// IMU prior constrained the solve and visual-only yaw information is
+// unobservable or non-positive, preventing gyro double-counting in downstream
+// pose estimators (e.g., WPILib SwerveDrivePoseEstimator).
+inline constexpr double kImuConstrainedFallbackYawStdRad = 100.0;
 
 struct PerCameraFusionInput {
   std::string stable_key;
@@ -37,6 +50,25 @@ struct PerCameraFusionInput {
   gpu_apriltags::CameraModel camera_model{};
   std::optional<CameraExtrinsics> extrinsics{std::nullopt};
   FrameResult result{};
+  // Mount uncertainty and post-solve pose sanity gate bounds (defaulted from
+  // core/detector.hpp to maintain parity with AprilTagStage).
+  double mount_translation_std_m{vision::kDefaultMountTranslationStdM};
+  double mount_angle_std_rad{vision::kDefaultMountAngleStdRad};
+  double field_margin_m{vision::kDefaultFieldMarginM};
+  double max_robot_z_m{vision::kDefaultMaxRobotZM};
+  double max_robot_tilt_rad{vision::kDefaultMaxRobotTiltRad};
+  double max_reproj_error_px{vision::kDefaultMaxReprojErrorPx};
+  double floor_z_m{vision::kDefaultFloorZM};
+  // Optional pre-fusion exclusion reason (e.g., "timestamp_spread" set by
+  // SelectSynchronizedCameraFrames() for unmatched cameras in a partial match)
+  // so unmatched cameras do not override newest-timestamp alignment.
+  std::string pre_exclude_reason;
+};
+
+struct SynchronizedSelection {
+  std::vector<PerCameraFusionInput> inputs;
+  int64_t newest_cap_ns{0};
+  size_t matched_count{0};
 };
 
 struct PerCameraPoseSnapshot {
@@ -85,9 +117,25 @@ struct ClockSyncSnapshot {
 // slower cameras up to a bounded cap unless explicitly widened.
 double EffectiveSyncSpreadMs(double max_sync_spread_ms, double max_period_ms);
 
-// Computes per-camera pose summaries, pairwise disagreement metrics, and a
-// fused multi-camera robot pose (via gpu_apriltags::solve_multi_camera with
-// inverse-variance SE(2)/SE(3) fallback).
+// Selects synchronized recent frames across cameras within `sync_window_ns`.
+// Prefers maximizing matched camera count (>= 2), and for the same matched
+// count strictly selects the newest valid anchor (preventing stale-anchor
+// lock-in). On a partial match (2 <= matched_count < eligible), marks
+// unmatched otherwise-eligible cameras with
+// `pre_exclude_reason = "timestamp_spread"` and computes `newest_cap_ns` across
+// matched/valid-pose cameras only.
+SynchronizedSelection SelectSynchronizedCameraFrames(
+    const std::vector<PerCameraFusionInput>& latest_inputs,
+    const std::vector<std::vector<FrameResult>>& per_cam_recent,
+    int64_t now_ns,
+    double stale_threshold_ms,
+    int64_t sync_window_ns);
+
+// Computes per-camera pose summaries, pairwise disagreement metrics, consensus
+// outlier exclusion (for N >= 3), optional gyro-based yaw propagation across
+// asynchronous camera timestamps, and a fused multi-camera robot pose (via
+// gpu_apriltags::solve_multi_camera with inverse-variance SE(2)/SE(3)
+// fallback).
 FusionSnapshot ComputeMultiCameraFusion(
     const std::vector<PerCameraFusionInput>& inputs,
     const FieldLayout& layout,
@@ -96,7 +144,8 @@ FusionSnapshot ComputeMultiCameraFusion(
     const gpu_apriltags::ImuPrior* imu_prior = nullptr,
     double max_fresh_age_ms = vision::kStaleFrameThresholdMs,
     double max_sync_spread_ms = kDefaultMaxSyncSpreadMs,
-    int64_t reference_now_ns = 0);
+    int64_t reference_now_ns = 0,
+    const GyroHistoryBuffer* gyro_history = nullptr);
 
 ClockSyncSnapshot ComputeClockSync(
     const std::vector<PerCameraFusionInput>& inputs,

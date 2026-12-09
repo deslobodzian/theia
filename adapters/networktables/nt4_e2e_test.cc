@@ -128,7 +128,9 @@ class MockRobotNt4Server {
     std::set<std::string> retained_topics;
     std::optional<bool> demo_mode;
     std::optional<bool> healthy;
+    std::vector<bool> healthy_history;
     std::optional<std::string> layout_error;
+    int client_connect_count{0};
     int64_t latest_heartbeat{0};
     int heartbeat_updates{0};
     bool fused_has_target{false};
@@ -250,6 +252,10 @@ class MockRobotNt4Server {
         close_client();
         continue;
       }
+      {
+        std::lock_guard lk(mu_);
+        ++snap_.client_connect_count;
+      }
 
       const std::string ann = nlohmann::json::array({
           {{"method", "announce"},
@@ -349,7 +355,9 @@ class MockRobotNt4Server {
                 snap_.demo_mode = std::get<bool>(df.value);
               } else if (tname == "/vision/healthy" &&
                          std::holds_alternative<bool>(df.value)) {
-                snap_.healthy = std::get<bool>(df.value);
+                const bool h = std::get<bool>(df.value);
+                snap_.healthy = h;
+                snap_.healthy_history.push_back(h);
               } else if (tname == "/vision/layout_error" &&
                          std::holds_alternative<std::string>(df.value)) {
                 snap_.layout_error = std::get<std::string>(df.value);
@@ -1110,17 +1118,44 @@ TEST(Nt4E2eTest, WedgedCamerasStopFusedHeartbeat) {
 
   auto wedge = std::make_shared<std::atomic<bool>>(false);
   auto wedged_ack = std::make_shared<std::atomic<bool>>(false);
+
+  const auto cfg_path = tmp_root / "cfg.json";
+  const nlohmann::json raw_cfg = {
+      {"schema_version", 1},
+      {"match_lock", false},
+      {"cameras",
+       {{"wedge-cam",
+         {{"stable_key", "wedge-cam"},
+          {"name", "wedge-cam"},
+          {"enabled", true},
+          {"extrinsics",
+           {{"x_m", 0.30},
+            {"y_m", 0.0},
+            {"z_m", 0.45},
+            {"roll_rad", 0.0},
+            {"pitch_rad", 0.0},
+            {"yaw_rad", 0.0}}}}}}},
+  };
+  {
+    std::ofstream ofs(cfg_path);
+    ASSERT_TRUE(ofs.good());
+    ofs << raw_cfg.dump(2);
+  }
+
   server::ServerConfig cfg;
   cfg.bind_address = "127.0.0.1";
   cfg.port = 0;
   cfg.demo_mode = false;
   cfg.field_layout_path = "demo-arena";
   cfg.record_dir = tmp_root / "rec";
-  cfg.config_path = tmp_root / "cfg.json";
-  cfg.load_persisted_config = false;
+  cfg.config_path = cfg_path;
+  cfg.load_persisted_config = true;
   cfg.nt4_config.enabled = true;
+  cfg.nt4_enabled_override = true;
   cfg.nt4_config.server_host = "127.0.0.1";
+  cfg.nt4_host_override = true;
   cfg.nt4_config.server_port = mock_robot.port();
+  cfg.nt4_port_override = true;
   cfg.nt4_config.reconnect_interval_ms = 50;
   cfg.enumerate_devices_fn = []() -> std::vector<CaptureDevice> {
     CaptureDevice d;
@@ -1757,6 +1792,768 @@ TEST(Nt4E2eTest,
   srv.Stop();
   mock_robot.Stop();
   std::filesystem::remove_all(tmp_root);
+}
+
+namespace {
+
+std::string DoSimpleHttp(uint16_t port, const std::string& method,
+                         const std::string& path,
+                         const std::string& body = "") {
+  const int hfd = ::socket(AF_INET, SOCK_STREAM, 0);
+  EXPECT_GE(hfd, 0);
+  if (hfd < 0) return {};
+  timeval tv{.tv_sec = 3, .tv_usec = 0};
+  ::setsockopt(hfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  ::setsockopt(hfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(port);
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (::connect(hfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    ::close(hfd);
+    return {};
+  }
+  std::string req = method + " " + path +
+                    " HTTP/1.1\r\nHost: localhost\r\n"
+                    "Content-Type: application/json\r\nContent-Length: " +
+                    std::to_string(body.size()) +
+                    "\r\nConnection: close\r\n\r\n" + body;
+  SendAllFd(hfd, reinterpret_cast<const uint8_t*>(req.data()), req.size());
+  std::string resp;
+  char rbuf[4096];
+  for (;;) {
+    const ssize_t n = ::recv(hfd, rbuf, sizeof(rbuf), 0);
+    if (n <= 0) break;
+    resp.append(rbuf, static_cast<size_t>(n));
+  }
+  ::close(hfd);
+  return resp;
+}
+
+std::string HttpBody(const std::string& raw_resp) {
+  const auto sep = raw_resp.find("\r\n\r\n");
+  return (sep == std::string::npos) ? std::string{} : raw_resp.substr(sep + 4);
+}
+
+class ControllableTagCameraSource final : public CameraSource {
+ public:
+  ControllableTagCameraSource(const CameraSourceConfig& cfg,
+                              std::vector<uint8_t> gray_frame,
+                              uint32_t width_px, uint32_t height_px,
+                              double fps)
+      : cfg_(cfg), gray_(std::move(gray_frame)) {
+    mode_.width = width_px;
+    mode_.height = height_px;
+    mode_.fps = fps;
+    mode_.format = PixelFormat::kGray8;
+  }
+  ~ControllableTagCameraSource() override { Stop(); }
+
+  uint32_t camera_id() const override { return cfg_.camera_id; }
+  std::string device_id() const override { return cfg_.device_path; }
+  std::string name() const override { return cfg_.name; }
+  std::vector<CameraMode> SupportedModes() const override { return {mode_}; }
+  CameraMode CurrentMode() const override { return mode_; }
+  bool SetMode(const CameraMode& m) override {
+    mode_ = m;
+    return true;
+  }
+  CameraControls GetControls() const override { return {}; }
+  bool SetControls(const CameraControls&) override { return true; }
+  void SetFrameCallback(FrameCallback cb) override {
+    std::lock_guard lk(cb_mu_);
+    frame_cb_ = std::move(cb);
+  }
+  void SetConnectionCallback(ConnectionCallback cb) override {
+    std::lock_guard lk(cb_mu_);
+    conn_cb_ = std::move(cb);
+  }
+  bool Start() override {
+    if (running_.exchange(true, std::memory_order_acq_rel)) return true;
+    connected_.store(true, std::memory_order_release);
+    fault_.store(CameraFault::kNone, std::memory_order_release);
+    worker_ = std::thread([this]() {
+      uint64_t seq = 0;
+      const auto period = std::chrono::milliseconds(
+          std::max(10, static_cast<int>(1000.0 / std::max(1.0, mode_.fps))));
+      while (running_.load(std::memory_order_acquire)) {
+        if (!connected_.load(std::memory_order_acquire) ||
+            fault_.load(std::memory_order_acquire) != CameraFault::kNone) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(10));
+          continue;
+        }
+        FrameCallback cb;
+        {
+          std::lock_guard lk(cb_mu_);
+          cb = frame_cb_;
+        }
+        if (cb) {
+          FrameMetadata meta;
+          meta.camera_id = cfg_.camera_id;
+          meta.sequence_number = ++seq;
+          meta.capture_time_ns = steady_now_ns();
+          meta.width = mode_.width;
+          meta.height = mode_.height;
+          meta.stride = mode_.width;
+          meta.format = PixelFormat::kGray8;
+          cb(Frame::Borrowed(meta, gray_.data(), gray_.size()));
+        }
+        std::this_thread::sleep_for(period);
+      }
+    });
+    return true;
+  }
+  void Stop() override {
+    if (!running_.exchange(false, std::memory_order_acq_rel)) return;
+    connected_.store(false, std::memory_order_release);
+    if (worker_.joinable()) worker_.join();
+  }
+  bool IsRunning() const override {
+    return running_.load(std::memory_order_acquire);
+  }
+  bool IsConnected() const override {
+    return running_.load(std::memory_order_acquire) &&
+           connected_.load(std::memory_order_acquire);
+  }
+  CameraFault fault() const override {
+    return fault_.load(std::memory_order_acquire);
+  }
+  std::string fault_message() const override {
+    std::lock_guard lk(cb_mu_);
+    return fault_msg_;
+  }
+
+  void SimulateRuntimeUnplug(bool fire_callback) {
+    connected_.store(false, std::memory_order_release);
+    fault_.store(CameraFault::kBusDropped, std::memory_order_release);
+    ConnectionCallback cb;
+    {
+      std::lock_guard lk(cb_mu_);
+      fault_msg_ = "USB camera unplugged / dropped off the bus.";
+      cb = conn_cb_;
+    }
+    if (fire_callback && cb) {
+      cb(ConnectionState::kDisconnected,
+         "USB camera unplugged / dropped off the bus.");
+    }
+  }
+
+ private:
+  CameraSourceConfig cfg_;
+  std::vector<uint8_t> gray_;
+  CameraMode mode_;
+  mutable std::mutex cb_mu_;
+  FrameCallback frame_cb_;
+  ConnectionCallback conn_cb_;
+  std::string fault_msg_;
+  std::atomic<bool> running_{false};
+  std::atomic<bool> connected_{false};
+  std::atomic<CameraFault> fault_{CameraFault::kNone};
+  std::thread worker_;
+};
+
+}  // namespace
+
+TEST(Nt4E2eTest,
+     RuntimeUsbUnplugMarksNt4UnhealthyClearsTargetAndUnmountedSiblingDoesNotAdvanceHeartbeat) {
+  MockRobotNt4Server mock_robot(0LL, 0.0);
+  ASSERT_TRUE(mock_robot.Start());
+
+  const auto tmp_root = UniqueTestTempDir("vision_nt4_runtime_unplug_test");
+  std::filesystem::remove_all(tmp_root);
+  std::filesystem::create_directories(tmp_root);
+
+  static constexpr uint32_t kTestWidthPx = 640u;
+  static constexpr uint32_t kTestHeightPx = 360u;
+  static constexpr double kTestFps = 25.0;
+  const FieldLayout layout = MakeDefaultDemoFieldLayout(0.1651);
+  const auto cam_model = gpu_apriltags::CameraModel::make_pinhole(
+      520.0, 520.0, 320.0, 180.0, kTestWidthPx, kTestHeightPx);
+  const auto mount_ext =
+      CameraExtrinsics::FromXyzYprDeg(0.25, 0.0, 0.48, 0.0, -5.0, 0.0);
+  std::vector<uint8_t> tag_gray;
+  ASSERT_GE(RenderFieldTagsGray8(layout, cam_model, mount_ext,
+                                 MakeFieldRobotPose(2.2, 4.0, 0.04, 0.0),
+                                 tag_gray)
+                .size(),
+            2u);
+  const std::vector<uint8_t> blank_gray(
+      static_cast<size_t>(kTestWidthPx) * kTestHeightPx, 128u);
+
+  const auto cfg_path = tmp_root / "vision_config.json";
+  {
+    const nlohmann::json raw_cfg = {
+        {"schema_version", 1},
+        {"match_lock", false},
+        {"cameras",
+         {{"usb-mounted-cam",
+           {{"stable_key", "usb-mounted-cam"},
+            {"name", "front-left"},
+            {"enabled", true},
+            {"requested_mode",
+             {{"width", kTestWidthPx},
+              {"height", kTestHeightPx},
+              {"fps", kTestFps}}},
+            {"extrinsics",
+             {{"x_m", 0.25},
+              {"y_m", 0.0},
+              {"z_m", 0.48},
+              {"roll_deg", 0.0},
+              {"pitch_deg", -5.0},
+              {"yaw_deg", 0.0}}},
+            {"calibrations",
+             {{"640x360",
+               {{"width", kTestWidthPx},
+                {"height", kTestHeightPx},
+                {"fx", 520.0},
+                {"fy", 520.0},
+                {"cx", 320.0},
+                {"cy", 180.0},
+                {"distortion_model", "brown_conrady"},
+                {"dist_coeffs", {0.0, 0.0, 0.0, 0.0, 0.0}},
+                {"reproj_error_px", 0.15},
+                {"quality_label", "Good"}}}}}}}}},
+    };
+    std::ofstream out(cfg_path);
+    ASSERT_TRUE(out.good());
+    out << raw_cfg.dump(2);
+  }
+
+  auto mounted_present = std::make_shared<std::atomic<bool>>(true);
+  auto active_mounted_mu = std::make_shared<std::mutex>();
+  auto active_mounted_ptr =
+      std::make_shared<ControllableTagCameraSource*>(nullptr);
+
+  server::ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = false;
+  cfg.field_layout_path = "demo-arena";
+  cfg.config_path = cfg_path;
+  cfg.record_dir = tmp_root / "rec";
+  cfg.load_persisted_config = true;
+  cfg.width = kTestWidthPx;
+  cfg.height = kTestHeightPx;
+  cfg.fps = kTestFps;
+  cfg.nt4_config.enabled = true;
+  cfg.nt4_config.server_host = "127.0.0.1";
+  cfg.nt4_config.server_port = mock_robot.port();
+  cfg.nt4_config.reconnect_interval_ms = 50;
+  cfg.nt4_enabled_override = true;
+  cfg.nt4_host_override = true;
+  cfg.nt4_port_override = true;
+  cfg.enumerate_devices_fn =
+      [mounted_present]() -> std::vector<CaptureDevice> {
+    std::vector<CaptureDevice> devs;
+    if (mounted_present->load(std::memory_order_acquire)) {
+      CaptureDevice d0;
+      d0.id = "/dev/video10";
+      d0.stable_key = "usb-mounted-cam";
+      d0.name = "front-left";
+      d0.usb_port = "USB-C Port 1";
+      devs.push_back(std::move(d0));
+    }
+    CaptureDevice d1;
+    d1.id = "/dev/video11";
+    d1.stable_key = "usb-unmounted-sibling";
+    d1.name = "unmounted-sibling";
+    d1.usb_port = "USB-C Port 2";
+    devs.push_back(std::move(d1));
+    return devs;
+  };
+  cfg.camera_source_factory =
+      [tag_gray, blank_gray, active_mounted_mu, active_mounted_ptr](
+          const CameraSourceConfig& scfg) -> std::unique_ptr<CameraSource> {
+    if (scfg.stable_key == "usb-mounted-cam") {
+      auto src = std::make_unique<ControllableTagCameraSource>(
+          scfg, tag_gray, kTestWidthPx, kTestHeightPx, kTestFps);
+      std::lock_guard lk(*active_mounted_mu);
+      *active_mounted_ptr = src.get();
+      return src;
+    }
+    return std::make_unique<ControllableTagCameraSource>(
+        scfg, blank_gray, kTestWidthPx, kTestHeightPx, kTestFps);
+  };
+
+  server::VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+
+  // 1. Wait for initial healthy detection + valid target + advancing heartbeat.
+  MockRobotNt4Server::Snapshot snap;
+  bool initial_ready = false;
+  for (int i = 0; i < 150; ++i) {
+    snap = mock_robot.GetSnapshot();
+    if (snap.healthy.value_or(false) && snap.fused_has_target &&
+        snap.fused_observation.has_value() && snap.fused_observation->valid &&
+        snap.cam_healthy.count("front-left") == 1 &&
+        snap.cam_healthy["front-left"] &&
+        snap.cam_has_target.count("front-left") == 1 &&
+        snap.cam_has_target["front-left"] &&
+        snap.cam_observation.count("front-left") == 1 &&
+        snap.cam_observation["front-left"].valid &&
+        snap.latest_heartbeat >= 2) {
+      initial_ready = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  ASSERT_TRUE(initial_ready)
+      << "healthy=" << snap.healthy.value_or(false)
+      << " fused_has_target=" << snap.fused_has_target
+      << " hb=" << snap.latest_heartbeat;
+
+  // 2. Runtime USB unplug of the sole mounted camera (while unmounted-sibling
+  //    continues streaming at 25 FPS). Do NOT invoke /api/cameras/rescan yet.
+  mounted_present->store(false, std::memory_order_release);
+  {
+    std::lock_guard lk(*active_mounted_mu);
+    ASSERT_NE(*active_mounted_ptr, nullptr);
+    (*active_mounted_ptr)->SimulateRuntimeUnplug(/*fire_callback=*/true);
+  }
+
+  // 3. Per-camera healthy/has_target/pose_trust/observation AND overall
+  //    /vision/healthy + fused observation must promptly transition invalid.
+  bool unplug_propagated = false;
+  for (int i = 0; i < 100; ++i) {
+    snap = mock_robot.GetSnapshot();
+    const bool cam_bad =
+        snap.cam_healthy.count("front-left") == 1 &&
+        !snap.cam_healthy["front-left"] &&
+        snap.cam_has_target.count("front-left") == 1 &&
+        !snap.cam_has_target["front-left"] &&
+        snap.cam_pose_trust.count("front-left") == 1 &&
+        snap.cam_pose_trust["front-left"] == "invalid" &&
+        snap.cam_observation.count("front-left") == 1 &&
+        !snap.cam_observation["front-left"].valid;
+    const bool global_bad =
+        snap.healthy.has_value() && !*snap.healthy && !snap.fused_has_target &&
+        snap.fused_observation.has_value() && !snap.fused_observation->valid;
+    if (cam_bad && global_bad) {
+      unplug_propagated = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  ASSERT_TRUE(unplug_propagated)
+      << "global_healthy=" << snap.healthy.value_or(true)
+      << " cam_healthy=" << snap.cam_healthy["front-left"]
+      << " cam_has_target=" << snap.cam_has_target["front-left"]
+      << " cam_trust=" << snap.cam_pose_trust["front-left"]
+      << " fused_has_target=" << snap.fused_has_target;
+
+  // 4. Unmounted streaming sibling MUST NOT keep advancing /vision/heartbeat!
+  int64_t stable_hb = mock_robot.GetSnapshot().latest_heartbeat;
+  auto stable_since = std::chrono::steady_clock::now();
+  const auto quiet_deadline = stable_since + std::chrono::milliseconds(1500);
+  bool heartbeat_stopped = false;
+  while (std::chrono::steady_clock::now() < quiet_deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    const int64_t cur_hb = mock_robot.GetSnapshot().latest_heartbeat;
+    if (cur_hb != stable_hb) {
+      stable_hb = cur_hb;
+      stable_since = std::chrono::steady_clock::now();
+    } else if (std::chrono::steady_clock::now() - stable_since >=
+               std::chrono::milliseconds(350)) {
+      heartbeat_stopped = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(heartbeat_stopped)
+      << "unmounted sibling kept advancing /vision/heartbeat after mounted "
+         "camera unplugged (latest="
+      << mock_robot.GetSnapshot().latest_heartbeat << ")";
+
+  // 5. Replug mounted camera + rescan -> full recovery!
+  {
+    std::lock_guard lk(*active_mounted_mu);
+    *active_mounted_ptr = nullptr;
+  }
+  mounted_present->store(true, std::memory_order_release);
+  const std::string rescan_resp =
+      DoSimpleHttp(srv.bound_port(), "POST", "/api/cameras/rescan", "{}");
+  ASSERT_NE(rescan_resp.find("200 OK"), std::string::npos) << rescan_resp;
+
+  bool recovered = false;
+  for (int i = 0; i < 150; ++i) {
+    snap = mock_robot.GetSnapshot();
+    if (snap.healthy.value_or(false) &&
+        snap.cam_healthy["front-left"] &&
+        snap.cam_has_target["front-left"] &&
+        snap.cam_observation["front-left"].valid &&
+        snap.fused_has_target &&
+        snap.latest_heartbeat > stable_hb) {
+      recovered = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  EXPECT_TRUE(recovered)
+      << "healthy=" << snap.healthy.value_or(false)
+      << " cam_healthy=" << snap.cam_healthy["front-left"]
+      << " hb=" << snap.latest_heartbeat << " vs " << stable_hb;
+
+  srv.Stop();
+  mock_robot.Stop();
+  std::filesystem::remove_all(tmp_root);
+}
+
+TEST(Nt4E2eTest,
+     VanishedUsbDeviceOnRescanMarksNt4UnhealthyEvenWithoutDisconnectCallback) {
+  MockRobotNt4Server mock_robot(0LL, 0.0);
+  ASSERT_TRUE(mock_robot.Start());
+
+  const auto tmp_root = UniqueTestTempDir("vision_nt4_vanish_rescan_test");
+  std::filesystem::remove_all(tmp_root);
+  std::filesystem::create_directories(tmp_root);
+
+  static constexpr uint32_t kTestWidthPx = 640u;
+  static constexpr uint32_t kTestHeightPx = 360u;
+  static constexpr double kTestFps = 25.0;
+  const FieldLayout layout = MakeDefaultDemoFieldLayout(0.1651);
+  const auto cam_model = gpu_apriltags::CameraModel::make_pinhole(
+      520.0, 520.0, 320.0, 180.0, kTestWidthPx, kTestHeightPx);
+  const auto mount_ext =
+      CameraExtrinsics::FromXyzYprDeg(0.25, 0.0, 0.48, 0.0, -5.0, 0.0);
+  std::vector<uint8_t> tag_gray;
+  ASSERT_GE(RenderFieldTagsGray8(layout, cam_model, mount_ext,
+                                 MakeFieldRobotPose(2.2, 4.0, 0.04, 0.0),
+                                 tag_gray)
+                .size(),
+            2u);
+
+  const auto cfg_path = tmp_root / "vision_config.json";
+  {
+    const nlohmann::json raw_cfg = {
+        {"schema_version", 1},
+        {"match_lock", false},
+        {"cameras",
+         {{"usb-vanish-cam",
+           {{"stable_key", "usb-vanish-cam"},
+            {"name", "front-left"},
+            {"enabled", true},
+            {"requested_mode",
+             {{"width", kTestWidthPx},
+              {"height", kTestHeightPx},
+              {"fps", kTestFps}}},
+            {"extrinsics",
+             {{"x_m", 0.25},
+              {"y_m", 0.0},
+              {"z_m", 0.48},
+              {"roll_deg", 0.0},
+              {"pitch_deg", -5.0},
+              {"yaw_deg", 0.0}}},
+            {"calibrations",
+             {{"640x360",
+               {{"width", kTestWidthPx},
+                {"height", kTestHeightPx},
+                {"fx", 520.0},
+                {"fy", 520.0},
+                {"cx", 320.0},
+                {"cy", 180.0},
+                {"distortion_model", "brown_conrady"},
+                {"dist_coeffs", {0.0, 0.0, 0.0, 0.0, 0.0}},
+                {"reproj_error_px", 0.15},
+                {"quality_label", "Good"}}}}}}}}},
+    };
+    std::ofstream out(cfg_path);
+    ASSERT_TRUE(out.good());
+    out << raw_cfg.dump(2);
+  }
+
+  auto present = std::make_shared<std::atomic<bool>>(true);
+  server::ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = false;
+  cfg.field_layout_path = "demo-arena";
+  cfg.config_path = cfg_path;
+  cfg.record_dir = tmp_root / "rec";
+  cfg.load_persisted_config = true;
+  cfg.width = kTestWidthPx;
+  cfg.height = kTestHeightPx;
+  cfg.fps = kTestFps;
+  cfg.nt4_config.enabled = true;
+  cfg.nt4_config.server_host = "127.0.0.1";
+  cfg.nt4_config.server_port = mock_robot.port();
+  cfg.nt4_config.reconnect_interval_ms = 50;
+  cfg.nt4_enabled_override = true;
+  cfg.nt4_host_override = true;
+  cfg.nt4_port_override = true;
+  cfg.enumerate_devices_fn = [present]() -> std::vector<CaptureDevice> {
+    if (!present->load(std::memory_order_acquire)) return {};
+    CaptureDevice d;
+    d.id = "/dev/video20";
+    d.stable_key = "usb-vanish-cam";
+    d.name = "front-left";
+    d.usb_port = "USB-C Port 1";
+    return {d};
+  };
+  cfg.camera_source_factory =
+      [tag_gray](
+          const CameraSourceConfig& scfg) -> std::unique_ptr<CameraSource> {
+    return std::make_unique<ControllableTagCameraSource>(
+        scfg, tag_gray, kTestWidthPx, kTestHeightPx, kTestFps);
+  };
+
+  server::VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+
+  MockRobotNt4Server::Snapshot snap;
+  bool healthy_first = false;
+  for (int i = 0; i < 150; ++i) {
+    snap = mock_robot.GetSnapshot();
+    if (snap.healthy.value_or(false) && snap.cam_healthy["front-left"] &&
+        snap.cam_has_target["front-left"]) {
+      healthy_first = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  ASSERT_TRUE(healthy_first);
+
+  // Device disappears from bus enumeration WITHOUT firing ConnectionCallback.
+  present->store(false, std::memory_order_release);
+  const std::string rescan_resp =
+      DoSimpleHttp(srv.bound_port(), "POST", "/api/cameras/rescan", "{}");
+  ASSERT_NE(rescan_resp.find("200 OK"), std::string::npos) << rescan_resp;
+
+  bool vanished_unhealthy = false;
+  for (int i = 0; i < 100; ++i) {
+    snap = mock_robot.GetSnapshot();
+    if (snap.healthy.has_value() && !*snap.healthy &&
+        snap.cam_healthy.count("front-left") == 1 &&
+        !snap.cam_healthy["front-left"] &&
+        !snap.cam_has_target["front-left"]) {
+      vanished_unhealthy = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  EXPECT_TRUE(vanished_unhealthy)
+      << "global_healthy=" << snap.healthy.value_or(true)
+      << " cam_healthy=" << snap.cam_healthy["front-left"]
+      << " cam_has_target=" << snap.cam_has_target["front-left"];
+
+  srv.Stop();
+  mock_robot.Stop();
+  std::filesystem::remove_all(tmp_root);
+}
+
+TEST(Nt4E2eTest, Nt4StartupOrderAndHealthSetsStickinessAcrossReconfigure) {
+  // Part A: VisionServer::Start() must sync NT4 health sets BEFORE calling
+  // nt4_adapter_->Start(), so booting with 0 connected cameras NEVER emits a
+  // transient /vision/healthy = true pulse.
+  {
+    MockRobotNt4Server mock_robot(0LL, 0.0);
+    ASSERT_TRUE(mock_robot.Start());
+    const auto tmp_root = UniqueTestTempDir("vision_nt4_start_order_test");
+    std::filesystem::remove_all(tmp_root);
+    std::filesystem::create_directories(tmp_root);
+
+    const auto cfg_path = tmp_root / "vision_config.json";
+    {
+      const nlohmann::json raw_cfg = {
+          {"schema_version", 1},
+          {"match_lock", false},
+          {"cameras",
+           {{"usb-boot-offline",
+             {{"stable_key", "usb-boot-offline"},
+              {"name", "front-left"},
+              {"enabled", true},
+              {"extrinsics",
+               {{"x_m", 0.25},
+                {"y_m", 0.0},
+                {"z_m", 0.48},
+                {"roll_deg", 0.0},
+                {"pitch_deg", -5.0},
+                {"yaw_deg", 0.0}}}}}}},
+      };
+      std::ofstream out(cfg_path);
+      ASSERT_TRUE(out.good());
+      out << raw_cfg.dump(2);
+    }
+
+    server::ServerConfig cfg;
+    cfg.bind_address = "127.0.0.1";
+    cfg.port = 0;
+    cfg.demo_mode = false;
+    cfg.field_layout_path = "demo-arena";
+    cfg.config_path = cfg_path;
+    cfg.record_dir = tmp_root / "rec";
+    cfg.load_persisted_config = true;
+    cfg.nt4_config.enabled = true;
+    cfg.nt4_config.server_host = "127.0.0.1";
+    cfg.nt4_config.server_port = mock_robot.port();
+    cfg.nt4_config.reconnect_interval_ms = 50;
+    cfg.nt4_enabled_override = true;
+    cfg.nt4_host_override = true;
+    cfg.nt4_port_override = true;
+    cfg.enumerate_devices_fn = []() -> std::vector<CaptureDevice> {
+      return {};
+    };
+
+    server::VisionServer srv(cfg);
+    ASSERT_TRUE(srv.Start());
+
+    MockRobotNt4Server::Snapshot snap;
+    for (int i = 0; i < 150; ++i) {
+      snap = mock_robot.GetSnapshot();
+      if (!snap.healthy_history.empty() && snap.rtt_pings_answered >= 1) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    ASSERT_FALSE(snap.healthy_history.empty());
+    for (size_t idx = 0; idx < snap.healthy_history.size(); ++idx) {
+      EXPECT_FALSE(snap.healthy_history[idx])
+          << "Saw spurious /vision/healthy=true pulse at startup update #"
+          << idx;
+    }
+
+    srv.Stop();
+    mock_robot.Stop();
+    std::filesystem::remove_all(tmp_root);
+  }
+
+  // Part B: NetworkTablesAdapter::Reconfigure() must keep
+  // camera_health_sets_known_ sticky (true) across reconnects so an empty
+  // camera set after Reconfigure() fails closed (/vision/healthy = false)
+  // until SetCameraHealthSets repopulates healthy cameras.
+  {
+    MockRobotNt4Server mock_robot(0LL, 0.0);
+    ASSERT_TRUE(mock_robot.Start());
+
+    NetworkTablesConfig ncfg;
+    ncfg.enabled = true;
+    ncfg.server_host = "127.0.0.1";
+    ncfg.server_port = mock_robot.port();
+    ncfg.reconnect_interval_ms = 50;
+    ncfg.layout_valid = true;
+    ncfg.layout_name = "demo-arena";
+
+    NetworkTablesAdapter adapter(ncfg);
+    adapter.SetCameraHealthSets({}, {}, {"front-left"});
+    adapter.Start();
+
+    MockRobotNt4Server::Snapshot snap;
+    for (int i = 0; i < 150; ++i) {
+      snap = mock_robot.GetSnapshot();
+      if (snap.healthy.value_or(false)) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    ASSERT_TRUE(snap.healthy.value_or(false));
+    const int connects_before = snap.client_connect_count;
+
+    // Reconfigure clears healthy_cameras_ while keeping
+    // camera_health_sets_known_ = true -> reconnect MUST publish false!
+    adapter.Reconfigure(ncfg);
+    adapter.Start();
+
+    bool failed_closed_after_reconf = false;
+    for (int i = 0; i < 150; ++i) {
+      snap = mock_robot.GetSnapshot();
+      if (snap.client_connect_count > connects_before &&
+          snap.healthy.has_value() && !*snap.healthy) {
+        failed_closed_after_reconf = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    EXPECT_TRUE(failed_closed_after_reconf)
+        << "connects=" << snap.client_connect_count
+        << " healthy=" << snap.healthy.value_or(true);
+
+    adapter.SetCameraHealthSets({}, {}, {"front-left"});
+    bool recovered_after_sync = false;
+    for (int i = 0; i < 150; ++i) {
+      snap = mock_robot.GetSnapshot();
+      if (snap.healthy.value_or(false)) {
+        recovered_after_sync = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    EXPECT_TRUE(recovered_after_sync);
+
+    adapter.Stop();
+    mock_robot.Stop();
+  }
+
+  // Part C: POST /api/config/import reconfiguring NT4 on a live VisionServer
+  // must call SyncNt4Health() after Reconfigure() and before Start(), keeping
+  // /vision/healthy = true cleanly with zero false-negative stall.
+  {
+    MockRobotNt4Server mock_robot(0LL, 0.0);
+    ASSERT_TRUE(mock_robot.Start());
+    const auto tmp_root = UniqueTestTempDir("vision_nt4_import_reconf_test");
+    std::filesystem::remove_all(tmp_root);
+    std::filesystem::create_directories(tmp_root);
+
+    server::ServerConfig cfg;
+    cfg.bind_address = "127.0.0.1";
+    cfg.port = 0;
+    cfg.demo_mode = true;
+    cfg.demo_camera_count = 1;
+    cfg.width = 640;
+    cfg.height = 360;
+    cfg.fps = 20.0;
+    cfg.config_path = tmp_root / "vision_config.json";
+    cfg.record_dir = tmp_root / "rec";
+    cfg.load_persisted_config = false;
+    cfg.nt4_config.enabled = true;
+    cfg.nt4_config.server_host = "127.0.0.1";
+    cfg.nt4_config.server_port = mock_robot.port();
+    cfg.nt4_config.reconnect_interval_ms = 50;
+    cfg.nt4_enabled_override = true;
+    cfg.nt4_host_override = true;
+    cfg.nt4_port_override = true;
+
+    server::VisionServer srv(cfg);
+    ASSERT_TRUE(srv.Start());
+
+    MockRobotNt4Server::Snapshot snap;
+    for (int i = 0; i < 150; ++i) {
+      snap = mock_robot.GetSnapshot();
+      if (snap.healthy.value_or(false) && snap.latest_heartbeat >= 1) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    ASSERT_TRUE(snap.healthy.value_or(false));
+    const int connects_before = snap.client_connect_count;
+    const size_t hist_before = snap.healthy_history.size();
+
+    const std::string exp_raw =
+        DoSimpleHttp(srv.bound_port(), "GET", "/api/config/export");
+    ASSERT_NE(exp_raw.find("200 OK"), std::string::npos);
+    auto imported = nlohmann::json::parse(HttpBody(exp_raw));
+    imported["nt4"]["enabled"] = true;
+    imported["nt4"]["server_host"] = "127.0.0.1";
+    imported["nt4"]["server_port"] = mock_robot.port();
+
+    const std::string imp_raw = DoSimpleHttp(
+        srv.bound_port(), "POST", "/api/config/import", imported.dump());
+    ASSERT_NE(imp_raw.find("200 OK"), std::string::npos) << imp_raw;
+
+    bool reconnected_healthy = false;
+    for (int i = 0; i < 150; ++i) {
+      snap = mock_robot.GetSnapshot();
+      if (snap.client_connect_count > connects_before &&
+          snap.healthy_history.size() > hist_before &&
+          snap.healthy.value_or(false)) {
+        reconnected_healthy = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    ASSERT_TRUE(reconnected_healthy);
+    for (size_t idx = hist_before; idx < snap.healthy_history.size(); ++idx) {
+      EXPECT_TRUE(snap.healthy_history[idx])
+          << "POST /api/config/import emitted transient /vision/healthy=false "
+             "pulse after Reconfigure() at index "
+          << idx;
+    }
+
+    srv.Stop();
+    mock_robot.Stop();
+    std::filesystem::remove_all(tmp_root);
+  }
 }
 
 }  // namespace
