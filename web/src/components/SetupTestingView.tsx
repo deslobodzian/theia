@@ -274,21 +274,19 @@ export function SetupTestingView({
 
   return (
     <section className="stack-lg" aria-labelledby={headingId}>
-      <div className="panel panel-tight">
-        <div className="row-between">
-          <div>
-            <h2 id={headingId} className="panel-heading">
-              Setup &amp; Testing
-            </h2>
-            <p className="field-hint">
-              One-time robot configuration, field layout, NetworkTables 4.1 parameters, read-only system diagnostics, and quarantined simulation tools.
-            </p>
-          </div>
-          <StatusBadge
-            severity={snapshot.unsaved_changes ? 'warn' : 'ok'}
-            label={snapshot.unsaved_changes ? 'Unsaved changes' : 'Config saved'}
-          />
+      <div className="page-intro">
+        <div>
+          <h2 id={headingId} className="page-intro-title">
+            Setup &amp; Testing
+          </h2>
+          <p className="field-hint">
+            Robot configuration, field layout, NetworkTables 4.1, system diagnostics, and simulation tools.
+          </p>
         </div>
+        <StatusBadge
+          severity={snapshot.unsaved_changes ? 'warn' : 'ok'}
+          label={snapshot.unsaved_changes ? 'Unsaved changes' : 'Config saved'}
+        />
       </div>
 
       <UnsavedChangesBanner

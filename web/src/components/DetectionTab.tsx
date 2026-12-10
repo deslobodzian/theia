@@ -419,7 +419,6 @@ export function DetectionTab({
           Advanced Detector Settings
         </summary>
         <div className="advanced-disclosure-body stack-md">
-          <div className="grid-2">
             <div className="field-group">
               <label htmlFor={gpuPipelineId} className="field-label">
                 GPU Pipeline Mode
@@ -470,7 +469,6 @@ export function DetectionTab({
                 )}
               </select>
             </div>
-          </div>
 
           <div className="field-group">
             <div className="field-label">

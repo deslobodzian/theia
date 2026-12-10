@@ -981,7 +981,6 @@ export function CalibrationTab({
         )}
       </p>
 
-      <div className="grid-2">
         <div className="field-group">
           <label htmlFor={boardTypeId} className="field-label">
             Target Board
@@ -1023,7 +1022,6 @@ export function CalibrationTab({
             <option value="pinhole">Pinhole (Zero Distortion)</option>
           </select>
         </div>
-      </div>
 
       {boardType === 'checkerboard' ? (
         <CheckerboardConfigSection

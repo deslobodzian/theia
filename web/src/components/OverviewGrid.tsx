@@ -290,7 +290,7 @@ function CameraOverviewCard({
           <>
             <button
               type="button"
-              className="btn btn-compact"
+              className="btn btn-compact btn-ghost"
               disabled={disabled}
               aria-pressed={camera.enabled}
               aria-label={camera.enabled ? `Disable ${camera.name}` : `Enable ${camera.name}`}
@@ -302,7 +302,7 @@ function CameraOverviewCard({
 
             <button
               type="button"
-              className="btn btn-compact"
+              className="btn btn-compact btn-ghost"
               aria-label={`Identify ${camera.name}`}
               onClick={onIdentify}
             >

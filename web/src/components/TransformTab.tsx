@@ -7,8 +7,8 @@ import {
   type CameraState,
 } from '../types';
 import {UnsavedChangesBanner} from './CameraFaultBanners';
-import {IconXOctagon, WpiAxisDiagram} from './Icons';
-
+import {IconXOctagon} from './Icons';
+import {RobotMountPreview3D} from './RobotMountPreview3D';
 export {MAX_EXTRINSIC_TRANSLATION_M};
 
 // Skip fixed-decimal rounding above this magnitude so extreme raw invalid values display verbatim.
@@ -281,9 +281,8 @@ export function TransformTab({
         </div>
       )}
 
-      {/* Inline SVG WPILib NWU Axis Diagram right beside the transform inputs */}
-      <WpiAxisDiagram />
-
+      {/* Interactive 3D Robot-to-Camera Mount Preview (updates live as inputs change) */}
+      <RobotMountPreview3D mount={validation.values} />
       <form onSubmit={(e) => void handleSubmit(e)} className="stack-md">
         <fieldset className="fieldset-box">
           <legend>Camera Position on Robot (meters)</legend>

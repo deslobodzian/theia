@@ -267,11 +267,8 @@ export function CameraTuningView({
                 <h2 id={headingId} className="panel-heading">
                   {camera.name}
                 </h2>
-                <span className="badge badge-neutral">
-                  {camera.stable_key}
-                </span>
-                <span className="badge badge-neutral">
-                  {camera.negotiated_mode.width}x{camera.negotiated_mode.height} · {camera.active_backend}
+                <span className="field-hint mono">
+                  {camera.stable_key} · {camera.negotiated_mode.width}×{camera.negotiated_mode.height} · {camera.active_backend}
                 </span>
               </div>
 
