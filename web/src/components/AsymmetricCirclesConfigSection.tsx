@@ -342,7 +342,7 @@ export function AsymmetricCirclesConfigSection({
         </>
       )}
 
-      <div className="row-wrap">
+      <div className="btn-row-split">
         <button
           type="button"
           className="btn btn-compact"

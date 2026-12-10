@@ -1,7 +1,6 @@
 import {useEffect, useId, useRef, useState, type FormEvent} from 'react';
 import {
   FAULT_SCENARIOS,
-  LAYOUT_SHORT_HASH_CHARS,
   MS_PER_S,
   type AppSnapshot,
   type ConnectionState,
@@ -118,21 +117,34 @@ interface TrustSafetyHeaderProps {
 type ThemePreference = 'light' | 'dark';
 
 function readStoredTheme(): ThemePreference {
+  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') {
+    return 'dark';
+  }
   try {
-    const val = localStorage.getItem('vision-color-scheme');
+    const storage = window.localStorage;
+    if (typeof storage.getItem !== 'function') return 'dark';
+    const val = storage.getItem('vision-color-scheme');
+    if (val === 'light') return 'light';
     if (val === 'dark') return 'dark';
   } catch {
     // Ignore storage access errors
   }
-  return 'light';
+  return 'dark';
 }
 
 function applyThemeToDocument(pref: ThemePreference) {
+  if (typeof document === 'undefined') return;
   const meta = document.querySelector('meta[name="color-scheme"]');
   if (meta) meta.setAttribute('content', pref);
   document.documentElement.dataset.theme = pref;
+  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') {
+    return;
+  }
   try {
-    localStorage.setItem('vision-color-scheme', pref);
+    const storage = window.localStorage;
+    if (typeof storage.setItem === 'function') {
+      storage.setItem('vision-color-scheme', pref);
+    }
   } catch {
     // ignore
   }
@@ -156,6 +168,7 @@ export function TrustSafetyHeader({
 }: TrustSafetyHeaderProps) {
   const unlockTitleId = useId();
   const unlockTokenInputId = useId();
+  const headerRef = useRef<HTMLElement | null>(null);
   const unlockDialogRef = useRef<HTMLDialogElement | null>(null);
   const [themePref, setThemePref] = useState<ThemePreference>(() => readStoredTheme());
   const isDark = themePref === 'dark';
@@ -163,6 +176,22 @@ export function TrustSafetyHeader({
   const [unlockDialogOpen, setUnlockDialogOpen] = useState(false);
   const [pendingLockTarget, setPendingLockTarget] = useState(false);
   const [unlockToken, setUnlockToken] = useState('');
+
+  useEffect(() => {
+    const el = headerRef.current;
+    if (!el || typeof document === 'undefined') return;
+    const syncHeight = () => {
+      const h = Math.round(el.getBoundingClientRect().height);
+      if (h > 0) {
+        document.documentElement.style.setProperty('--header-height', `${h}px`);
+      }
+    };
+    syncHeight();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(syncHeight);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   useEffect(() => {
     applyThemeToDocument(themePref);
@@ -261,9 +290,6 @@ export function TrustSafetyHeader({
   const nt4 = snapshot?.nt4;
   const clock = snapshot?.clock_sync;
   const field = snapshot?.field;
-  const fieldShortHash =
-    field?.layout_hash ||
-    (field?.layout_sha256 ? field.layout_sha256.slice(0, LAYOUT_SHORT_HASH_CHARS) : '');
   const fieldFullSha = field?.layout_sha256 || field?.layout_hash || '';
   const fieldVersion = field?.layout_version;
   const isLocked = Boolean(snapshot?.match_lock);
@@ -318,16 +344,14 @@ export function TrustSafetyHeader({
           : 'warn';
 
   return (
-    <header className="trust-header">
-      {/* Row 1: Identity, Primary Navigation, Theme, Match Lock */}
+    <header ref={headerRef} className="trust-header">
+      {/* Row 1 (48px): Brand, Primary Navigation, Compact Utility Cluster */}
       <div className="header-top-row">
         <div className="brand-block">
           <span className="brand-mark" aria-hidden="true">
-            <IconTheiaMark size={18} />
+            <IconTheiaMark size={16} />
           </span>
-          <div>
-            <h1 className="brand-title">Theia</h1>
-          </div>
+          <h1 className="brand-title">Theia</h1>
         </div>
 
         <nav className="primary-nav" aria-label="Primary">
@@ -337,7 +361,7 @@ export function TrustSafetyHeader({
             aria-current={activePage === 'overview' ? 'page' : undefined}
             onClick={() => onSelectPage('overview')}
           >
-            <IconGrid size={16} />
+            <IconGrid size={14} />
             <span>Overview</span>
           </button>
           <button
@@ -346,7 +370,7 @@ export function TrustSafetyHeader({
             aria-current={activePage === 'camera' ? 'page' : undefined}
             onClick={() => onSelectPage('camera')}
           >
-            <IconSliders size={16} />
+            <IconSliders size={14} />
             <span>Camera{selectedCameraName ? `: ${selectedCameraName}` : ''}</span>
           </button>
           <button
@@ -355,7 +379,7 @@ export function TrustSafetyHeader({
             aria-current={activePage === 'field' ? 'page' : undefined}
             onClick={() => onSelectPage('field')}
           >
-            <IconMap size={16} />
+            <IconMap size={14} />
             <span>Field &amp; Fusion</span>
           </button>
           <button
@@ -364,7 +388,7 @@ export function TrustSafetyHeader({
             aria-current={activePage === 'recordings' ? 'page' : undefined}
             onClick={() => onSelectPage('recordings')}
           >
-            <IconArchive size={16} />
+            <IconArchive size={14} />
             <span>
               Recordings ({snapshot?.recording.frames_written ?? 0})
             </span>
@@ -375,7 +399,7 @@ export function TrustSafetyHeader({
             aria-current={activePage === 'setup' ? 'page' : undefined}
             onClick={() => onSelectPage('setup')}
           >
-            <IconSettings size={16} />
+            <IconSettings size={14} />
             <span>Setup &amp; Testing</span>
           </button>
         </nav>
@@ -383,12 +407,26 @@ export function TrustSafetyHeader({
         <div className="header-controls">
           <button
             type="button"
-            className="btn btn-compact"
-            onClick={handleToggleTheme}
-            aria-label={isDark ? 'Switch to Daylight Arena light theme' : 'Switch to Pit dark theme'}
+            className={`btn-save ${unsaved ? 'btn-save-dirty' : 'btn-save-clean'}`}
+            aria-label="Save to Mac mini"
+            title={
+              unsaved
+                ? 'Unsaved changes in RAM — click to Save to Mac mini'
+                : 'All changes saved to Mac mini'
+            }
+            disabled={!snapshot || isLocked || saving || !unsaved}
+            onClick={() => void onSaveConfig()}
           >
-            {isDark ? <IconSun size={16} /> : <IconMoon size={16} />}
-            <span>{isDark ? 'Light' : 'Dark'}</span>
+            <span
+              className={`status-dot ${
+                unsaved ? 'status-dot-warn status-dot-pulse' : 'status-dot-ok'
+              }`}
+              aria-hidden="true"
+            />
+            {unsaved && <IconSave size={13} />}
+            <span className="trust-badge-persistence">
+              {saving ? 'Saving…' : unsaved ? 'Save' : 'Saved'}
+            </span>
           </button>
 
           <button
@@ -398,23 +436,32 @@ export function TrustSafetyHeader({
             disabled={!snapshot || lockBusy}
             onClick={() => void handleMatchLockClick()}
           >
-            {isLocked ? <IconLock size={16} /> : <IconUnlock size={16} />}
-            <span>{isLocked ? 'MATCH LOCK: ON' : 'Match Lock: Off'}</span>
+            {isLocked ? <IconLock size={14} /> : <IconUnlock size={14} />}
+            <span>{isLocked ? 'MATCH LOCK: ON' : 'Match Lock'}</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn-icon-only"
+            onClick={handleToggleTheme}
+            aria-label={isDark ? 'Switch to Daylight Arena light theme' : 'Switch to Pit dark theme'}
+            title={isDark ? 'Switch to Daylight Arena light theme' : 'Switch to Pit dark theme'}
+          >
+            {isDark ? <IconSun size={15} /> : <IconMoon size={15} />}
           </button>
         </div>
       </div>
 
-      {/* Row 2: Persistent Trust & Safety Strip */}
+      {/* Row 2 (32px): Single-Line Quiet Status Telemetry Strip */}
       <div className="trust-strip" aria-label="System trust and safety telemetry">
         {/* Link Liveness */}
         <div className="trust-cell trust-cell-link">
-          <span className="trust-cell-label">Link</span>
           <StatusBadge
             className="trust-badge-link"
             severity={linkSev}
             label={
               transportMode === 'replay'
-                ? 'SIMULATED REPLAY'
+                ? 'SIM REPLAY'
                 : connectionState === 'connected'
                   ? 'Connected'
                   : connectionState === 'reconnecting'
@@ -431,38 +478,21 @@ export function TrustSafetyHeader({
           )}
         </div>
 
-        {/* Distinct --demo / --sim Simulation Indicator */}
-        {snapshot?.demo_mode === true && (
-          <div className="trust-cell trust-cell-demo">
-            <span className="trust-cell-label">Source</span>
-            <StatusBadge
-              className="trust-badge-demo"
-              severity="warn"
-              label={
-                simPoseActive ? 'Sim Pose (Robot NT4)' : 'SIMULATED (--demo)'
-              }
-            />
-          </div>
-        )}
-
-        {/* System Health */}
-        <div className="trust-cell trust-cell-uptime">
-          <IconThermometer size={13} />
-          <span className="trust-cell-label">Up</span>
-          <span className="trust-cell-mono trust-uptime-val trust-uptime-os">
-            {health ? formatDuration(health.os_uptime_s) : '—'}
-          </span>
-          <span className="text-muted" aria-hidden="true">/</span>
-          <span
-            className="trust-cell-mono trust-uptime-val trust-uptime-proc"
-            title="Vision process uptime"
-          >
-            {health ? formatDuration(health.process_uptime_s) : '—'}
-          </span>
+        {/* Thermal Health (OS/Process uptime in tooltip & Setup Diagnostics) */}
+        <div
+          className="trust-cell trust-cell-thermal"
+          title={
+            health
+              ? `OS uptime ${formatDuration(health.os_uptime_s)} · Process uptime ${formatDuration(health.process_uptime_s)}`
+              : undefined
+          }
+        >
+          <IconThermometer size={12} />
+          <span className="trust-cell-label">Temp</span>
           <StatusBadge
             className="trust-badge-thermal"
             severity={thermalSev}
-            label={health ? `${health.thermal_state}` : '—'}
+            label={health ? health.thermal_state : '—'}
           />
           {health?.rebooted_recently && (
             <StatusBadge severity="fault" label="RECENT REBOOT" />
@@ -470,8 +500,15 @@ export function TrustSafetyHeader({
         </div>
 
         {/* NetworkTables 4.1 */}
-        <div className="trust-cell trust-cell-nt4">
-          {nt4?.connected ? <IconWifi size={15} /> : <IconWifiOff size={15} />}
+        <div
+          className="trust-cell trust-cell-nt4"
+          title={
+            nt4
+              ? `NT4 ${nt4.resolved_address || '—'}${nt4.team_number > 0 ? ` · Team ${nt4.team_number}` : ''}`
+              : undefined
+          }
+        >
+          {nt4?.connected ? <IconWifi size={12} /> : <IconWifiOff size={12} />}
           <span className="trust-cell-label">NT4</span>
           <StatusBadge
             className="trust-badge-nt4"
@@ -482,25 +519,31 @@ export function TrustSafetyHeader({
                 : !nt4.enabled
                   ? 'Disabled'
                   : nt4ClockWaiting
-                    ? 'Wait RTT Sync'
+                    ? 'Wait Sync'
                     : nt4.connected
                       ? nt4Publishing
-                        ? 'Publishing'
-                        : 'Connected (Not Publishing)'
-                      : 'Disconnected'
+                        ? 'Synced'
+                        : 'No Pub'
+                      : 'Offline'
             }
           />
-          <span className="trust-cell-mono trust-nt4-addr">
-            {nt4?.resolved_address || '—'}
-          </span>
-          {nt4 && nt4.team_number > 0 && (
-            <span className="badge badge-neutral">Team {nt4.team_number}</span>
+          {nt4?.enabled && nt4.resolved_address && (
+            <span className="trust-cell-mono trust-nt4-addr">
+              {nt4.resolved_address}
+            </span>
           )}
         </div>
 
         {/* Clock Sync */}
-        <div className="trust-cell trust-cell-clock">
-          <IconClock size={15} />
+        <div
+          className="trust-cell trust-cell-clock"
+          title={
+            clock
+              ? `${clock.clock_domain} clock · inter-camera spread ${clock.spread_ms.toFixed(1)} ms`
+              : undefined
+          }
+        >
+          <IconClock size={12} />
           <span className="trust-cell-label">Clock</span>
           <StatusBadge
             className="trust-badge-clock"
@@ -509,13 +552,13 @@ export function TrustSafetyHeader({
               !clock
                 ? '—'
                 : clock.shared_clock
-                  ? `Monotonic · ${clock.spread_ms.toFixed(1)} ms`
+                  ? `${clock.spread_ms.toFixed(1)} ms`
                   : `Unsynced · ${clock.spread_ms.toFixed(1)} ms`
             }
           />
         </div>
 
-        {/* Field Layout Version & Short Hash */}
+        {/* Active Field Name (Full version & SHA-256 in tooltip & Setup Diagnostics) */}
         {field && (
           <div
             className="trust-cell trust-cell-field"
@@ -525,48 +568,20 @@ export function TrustSafetyHeader({
                 : field.name
             }
           >
-            <IconMap size={14} />
+            <IconMap size={12} />
             <span className="trust-cell-label">Field</span>
-            <span className="trust-cell-mono trust-field-hash">
-              {fieldVersion ? `v${fieldVersion}` : '—'}
-              {fieldShortHash ? ` · ${fieldShortHash}` : ''}
+            <span className="trust-cell-mono trust-field-name">
+              {field.name}
             </span>
           </div>
         )}
-
-        {/* Persistence Bar */}
-        <div className="trust-cell trust-cell-persistence">
-          {unsaved ? (
-            <StatusBadge
-              className="trust-badge-persistence"
-              severity="warn"
-              label="Unsaved changes"
-            />
-          ) : (
-            <StatusBadge
-              className="trust-badge-persistence"
-              severity="ok"
-              label="Saved"
-            />
-          )}
-          <button
-            type="button"
-            className="btn btn-primary btn-trust"
-            aria-label="Save configuration to Mac mini"
-            disabled={!snapshot || isLocked || saving || !unsaved}
-            onClick={() => void onSaveConfig()}
-          >
-            <IconSave size={13} />
-            <span>{saving ? 'Saving…' : 'Save to Mac mini'}</span>
-          </button>
-        </div>
       </div>
 
-      {/* Unmistakable Persistent Simulated Replay / Server --replay / --demo / Active Fault Banners */}
+      {/* Slim Compact Alert Bars (shown ONLY when active — zero duplication) */}
       {transportMode === 'replay' && (
         <div className="global-banner global-banner-warn" role="alert">
           <div className="banner-lead">
-            <IconAlertTriangle size={18} />
+            <IconAlertTriangle size={14} />
             <span>
               SIMULATED DATA — RECORDED REPLAY MODE (NOT LIVE ROBOT CAMERAS)
             </span>
@@ -584,7 +599,7 @@ export function TrustSafetyHeader({
       {snapshot?.replay_mode === true && (
         <div className="global-banner global-banner-warn" role="alert">
           <div className="banner-lead">
-            <IconAlertTriangle size={18} />
+            <IconAlertTriangle size={14} />
             <span>
               SERVER REPLAY MODE (--replay) — Reading recorded frames from disk. NetworkTables 4 publishing is locked out unless explicitly overridden.
             </span>
@@ -595,11 +610,15 @@ export function TrustSafetyHeader({
       {snapshot?.demo_mode === true && transportMode !== 'replay' && (
         <div className="global-banner global-banner-warn" role="alert">
           <div className="banner-lead">
-            <IconAlertTriangle size={18} />
+            <StatusBadge
+              className="trust-badge-demo"
+              severity="warn"
+              label={simPoseActive ? 'SIMULATED (--sim)' : 'SIMULATED (--demo)'}
+            />
             <span>
               {simPoseActive
-                ? 'SIMULATED (--sim) — Synthetic cameras driven by inbound NT4 robot pose (NOT live robot hardware)'
-                : 'SIMULATED (--demo) — Synthetic camera & field telemetry active (NOT live robot hardware)'}
+                ? 'Synthetic cameras driven by inbound NT4 robot pose (NOT live robot hardware)'
+                : 'Synthetic camera & field telemetry active (NOT live robot hardware)'}
             </span>
           </div>
           {simPoseActive && (
@@ -611,7 +630,7 @@ export function TrustSafetyHeader({
       {activeFault !== 'none' && (
         <div className="global-banner global-banner-warn" role="alert">
           <div className="banner-lead">
-            <IconAlertTriangle size={18} />
+            <IconAlertTriangle size={14} />
             <span>
               INJECTED FAULT ACTIVE —{' '}
               {activeFaultDescriptor ? activeFaultDescriptor.label : activeFault}
@@ -633,7 +652,7 @@ export function TrustSafetyHeader({
       {isLocked && (
         <div className="global-banner global-banner-lock" role="status">
           <div className="banner-lead">
-            <IconLock size={18} />
+            <IconLock size={14} />
             <span>
               MATCH LOCK ACTIVE — All camera configuration, calibration, transform, layout, and NetworkTables edits are locked during match play.
             </span>
@@ -644,7 +663,7 @@ export function TrustSafetyHeader({
             disabled={lockBusy}
             onClick={() => void handleMatchLockClick()}
           >
-            <IconUnlock size={15} />
+            <IconUnlock size={13} />
             <span>Unlock Controls</span>
           </button>
         </div>
@@ -654,7 +673,7 @@ export function TrustSafetyHeader({
       {health?.rebooted_recently && (
         <div className="global-banner global-banner-fault" role="alert">
           <div className="banner-lead">
-            <IconXOctagon size={18} />
+            <IconXOctagon size={14} />
             <span>
               RECENT REBOOT DETECTED — Mac mini OS uptime is {formatDuration(health.os_uptime_s)} (vision process {formatDuration(health.process_uptime_s)}). Confirm cameras, calibration, and NT4 publishing before match start.
             </span>
@@ -668,7 +687,7 @@ export function TrustSafetyHeader({
         (!nt4.connected || !nt4.publishing_active || nt4ClockWaiting || nt4.warning) && (
         <div className="global-banner global-banner-warn" role="alert">
           <div className="banner-lead">
-            <IconAlertTriangle size={18} />
+            <IconAlertTriangle size={14} />
             <span>
               {nt4ClockWaiting
                 ? `Waiting for NT4 RTT clock sync (${nt4.resolved_address}) — poses are gated until Mac mini <-> roboRIO timestamp offset stabilizes.`
@@ -694,7 +713,7 @@ export function TrustSafetyHeader({
       {snapshot?.config_load_error && (
         <div className="global-banner global-banner-fault" role="alert">
           <div className="banner-lead">
-            <IconXOctagon size={18} />
+            <IconXOctagon size={14} />
             <span>
               CONFIG LOAD FAULT — {snapshot.config_load_error}. Save configuration after verifying settings.
             </span>
@@ -704,7 +723,7 @@ export function TrustSafetyHeader({
       {snapshot?.layout_load_error && (
         <div className="global-banner global-banner-fault" role="alert">
           <div className="banner-lead">
-            <IconXOctagon size={18} />
+            <IconXOctagon size={14} />
             <span>
               FIELD LAYOUT LOAD FAULT — {snapshot.layout_load_error}.
             </span>
@@ -714,7 +733,7 @@ export function TrustSafetyHeader({
       {snapshot?.config_warnings && snapshot.config_warnings.length > 0 && (
         <div className="global-banner global-banner-warn" role="alert">
           <div className="banner-lead">
-            <IconAlertTriangle size={18} />
+            <IconAlertTriangle size={14} />
             <span>
               CONFIG WARNING{snapshot.config_warnings.length > 1 ? 'S' : ''} —{' '}
               {snapshot.config_warnings.join(' · ')}
@@ -727,7 +746,7 @@ export function TrustSafetyHeader({
       {transportMode === 'live' && connectionState !== 'connected' && (
         <div className="global-banner global-banner-fault" role="alert">
           <div className="banner-lead">
-            <IconRefresh size={18} />
+            <IconRefresh size={14} />
             <span>
               {connectionState === 'reconnecting'
                 ? `Live Server connection dropped${
@@ -752,7 +771,7 @@ export function TrustSafetyHeader({
       {lastError && !unlockDialogOpen && (
         <div className="global-banner global-banner-fault" role="alert">
           <div className="banner-lead">
-            <IconXOctagon size={18} />
+            <IconXOctagon size={14} />
             <span>{lastError}</span>
           </div>
           <button

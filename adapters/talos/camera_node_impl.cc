@@ -1970,9 +1970,7 @@ struct CameraNode::Impl {
     const double yaw = std::atan2(T.R[3], T.R[0]);
     const double cos_tilt = std::clamp(T.R[8], -1.0, 1.0);
     const double tilt_rad = std::acos(cos_tilt);
-    const bool out_of_bounds =
-        layout_.length_m > 0.0 && layout_.width_m > 0.0 &&
-        (x < 0.0 || y < 0.0 || x > layout_.length_m || y > layout_.width_m);
+    const bool out_of_bounds = !layout_.IsPointInsideField(x, y);
     const bool failed_sanity_gates =
         pipeline_cfg_.enable_pose_sanity_gates &&
         ((pipeline_cfg_.max_robot_z_m > 0.0 &&
@@ -2055,10 +2053,7 @@ struct CameraNode::Impl {
 
     const auto& p = res.pose;
     const bool in_bounds =
-        !(layout_.length_m > 0.0 && layout_.width_m > 0.0) ||
-        (p.pose_2d.x_m >= 0.0 && p.pose_2d.y_m >= 0.0 &&
-         p.pose_2d.x_m <= layout_.length_m &&
-         p.pose_2d.y_m <= layout_.width_m);
+        layout_.IsPointInsideField(p.pose_2d.x_m, p.pose_2d.y_m);
     const bool pose_ok =
         res.success && p.valid && res.pose_trust != "high_ambiguity" &&
         std::isfinite(p.pose_2d.x_m) && std::isfinite(p.pose_2d.y_m) &&

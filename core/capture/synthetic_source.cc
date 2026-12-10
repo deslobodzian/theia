@@ -35,6 +35,64 @@ constexpr double kDemoRigRefWidthPx = 1280.0;
 constexpr double kDemoRigRefHeightPx = 720.0;
 constexpr double kDemoRigCyclePeriodS = 12.0;
 
+// Signature AprilTag IDs (Blue Hub + Blue Wall) identifying 2026 FRC Rebuilt.
+constexpr int32_t kRebuilt2026BlueHubTagId = 25;
+constexpr int32_t kRebuilt2026BlueWallTagId = 31;
+
+// Demo orbit parameters per field layout & origin convention:
+// - 2026 Rebuilt (WPILib 2027 field-center origin): Red alliance zone facing
+//   Red Hub tags 9/10 (+X, z=1.124 m) with front cameras (-12 deg pitch) and
+//   Red Wall tags 15/16 (-X, z=0.552 m) with rear cameras (-2 deg pitch).
+constexpr double kRebuilt2026CenterOrbitXM = -6.22;
+constexpr double kRebuilt2026CenterOrbitYM = -0.06;
+// - 2026 Rebuilt (legacy Blue-wall origin).
+constexpr double kRebuilt2026BlueWallOrbitXM = 2.05;
+constexpr double kRebuilt2026BlueWallOrbitYM = 4.10;
+constexpr double kRebuilt2026OrbitRadiusXM = 0.35;
+constexpr double kRebuilt2026OrbitRadiusYM = 0.30;
+constexpr double kRebuilt2026YawSweepRad = 0.12;
+// - Built-in Demo Arena (legacy Blue-wall origin).
+constexpr double kDemoArenaOrbitXM = 2.8;
+constexpr double kDemoArenaOrbitYM = 4.0;
+constexpr double kDemoArenaOrbitRadiusXM = 0.55;
+constexpr double kDemoArenaOrbitRadiusYM = 0.45;
+constexpr double kDemoArenaYawSweepRad = 0.16;
+
+struct DemoOrbitParams {
+  double center_x_m{kDemoArenaOrbitXM};
+  double center_y_m{kDemoArenaOrbitYM};
+  double orbit_radius_x_m{kDemoArenaOrbitRadiusXM};
+  double orbit_radius_y_m{kDemoArenaOrbitRadiusYM};
+  double yaw_sweep_rad{kDemoArenaYawSweepRad};
+};
+
+bool Is2026RebuiltLayout(const FieldLayout& layout) noexcept {
+  return layout.FindTag(kRebuilt2026BlueHubTagId) != nullptr &&
+         layout.FindTag(kRebuilt2026BlueWallTagId) != nullptr;
+}
+
+DemoOrbitParams ComputeDemoOrbitForLayout(const FieldLayout& layout) noexcept {
+  if (Is2026RebuiltLayout(layout)) {
+    if (layout.origin_convention == FieldOriginConvention::kFieldCenter2027) {
+      return DemoOrbitParams{
+          .center_x_m = kRebuilt2026CenterOrbitXM,
+          .center_y_m = kRebuilt2026CenterOrbitYM,
+          .orbit_radius_x_m = kRebuilt2026OrbitRadiusXM,
+          .orbit_radius_y_m = kRebuilt2026OrbitRadiusYM,
+          .yaw_sweep_rad = kRebuilt2026YawSweepRad,
+      };
+    }
+    return DemoOrbitParams{
+        .center_x_m = kRebuilt2026BlueWallOrbitXM,
+        .center_y_m = kRebuilt2026BlueWallOrbitYM,
+        .orbit_radius_x_m = kRebuilt2026OrbitRadiusXM,
+        .orbit_radius_y_m = kRebuilt2026OrbitRadiusYM,
+        .yaw_sweep_rad = kRebuilt2026YawSweepRad,
+    };
+  }
+  return DemoOrbitParams{};
+}
+
 CameraExtrinsics CombineExtrinsics(const CameraExtrinsics& base,
                                    const CameraExtrinsics& delta) {
   return CameraExtrinsics{
@@ -58,6 +116,8 @@ FieldLayout MakeSteepAngleTagLayout(const FieldLayout& base_layout,
   steep.length_m = base_layout.length_m;
   steep.width_m = base_layout.width_m;
   steep.default_tag_size_m = base_layout.default_tag_size_m;
+  steep.origin_convention = base_layout.origin_convention;
+  steep.field_image = base_layout.field_image;
 
   const int32_t tag_id =
       base_layout.tags.empty() ? 1 : base_layout.tags.front().id;
@@ -102,6 +162,8 @@ FieldLayout ShiftTagIds(const FieldLayout& base, int32_t offset) {
   shifted.length_m = base.length_m;
   shifted.width_m = base.width_m;
   shifted.default_tag_size_m = base.default_tag_size_m;
+  shifted.origin_convention = base.origin_convention;
+  shifted.field_image = base.field_image;
   for (const auto& t : base.tags) {
     FieldTag ft = t;
     // Keep ID within valid tag36h11 range [0, 586].
@@ -334,6 +396,14 @@ void SyntheticCameraSource::UpdateCameraModel(
 void SyntheticCameraSource::UpdateFieldLayout(const FieldLayout& layout) {
   std::lock_guard lock(mutex_);
   options_.layout = layout;
+  if (options_.auto_recenter_on_layout_change) {
+    const DemoOrbitParams orbit = ComputeDemoOrbitForLayout(layout);
+    options_.center_x_m = orbit.center_x_m;
+    options_.center_y_m = orbit.center_y_m;
+    options_.orbit_radius_x_m = orbit.orbit_radius_x_m;
+    options_.orbit_radius_y_m = orbit.orbit_radius_y_m;
+    options_.yaw_sweep_rad = orbit.yaw_sweep_rad;
+  }
 }
 
 void SyntheticCameraSource::UpdateExtrinsics(
@@ -422,6 +492,8 @@ void SyntheticCameraSource::RunLoop() {
     SyntheticRenderOptions render_opts;
     SyntheticFaultInjection fault;
     Options::ExternalPoseProvider ext_pose_provider;
+    DemoOrbitParams orbit{};
+    double cycle_period_s = kDemoRigCyclePeriodS;
     uint64_t expected_epoch = 0;
     int64_t epoch_ns = fallback_t0_ns;
     {
@@ -460,6 +532,12 @@ void SyntheticCameraSource::RunLoop() {
       layout = options_.layout;
       cb = frame_cb_;
       ext_pose_provider = options_.external_pose_provider;
+      orbit.center_x_m = options_.center_x_m;
+      orbit.center_y_m = options_.center_y_m;
+      orbit.orbit_radius_x_m = options_.orbit_radius_x_m;
+      orbit.orbit_radius_y_m = options_.orbit_radius_y_m;
+      orbit.yaw_sweep_rad = options_.yaw_sweep_rad;
+      cycle_period_s = options_.cycle_period_s;
       render_opts = options_.render;
       render_opts.rng_seed = options_.render.rng_seed + seq;
       if (options_.trajectory_epoch_ns > 0) {
@@ -496,12 +574,12 @@ void SyntheticCameraSource::RunLoop() {
       const double elapsed_s =
           static_cast<double>(frame_start - epoch_ns) * kSecondsPerNs;
       const double phase =
-          kTwoPi * elapsed_s / std::max(1.0, options_.cycle_period_s);
+          kTwoPi * elapsed_s / std::max(1.0, cycle_period_s);
       const double rx =
-          options_.center_x_m + options_.orbit_radius_x_m * std::sin(phase);
-      const double ry = options_.center_y_m +
-                        options_.orbit_radius_y_m * std::sin(2.0 * phase) * 0.5;
-      const double ryaw = options_.yaw_sweep_rad * std::cos(phase);
+          orbit.center_x_m + orbit.orbit_radius_x_m * std::sin(phase);
+      const double ry = orbit.center_y_m +
+                        orbit.orbit_radius_y_m * std::sin(2.0 * phase) * 0.5;
+      const double ryaw = orbit.yaw_sweep_rad * std::cos(phase);
       truth_2d = Pose2d{rx, ry, ryaw};
       T_field_robot = MakeFieldRobotPose(rx, ry, ryaw, 0.0);
     }
@@ -582,14 +660,8 @@ std::vector<SyntheticCameraSource::Options> MakeDemoRigOptions(
 
   // Detect 2026 FRC Rebuilt layout vs built-in Demo Arena so all front & rear
   // cameras have bright multi-tag sightlines on either field!
-  const bool is_2026_field =
-      (layout.FindTag(25) != nullptr && layout.FindTag(31) != nullptr);
-
-  const double cx_field = is_2026_field ? 2.05 : 2.8;
-  const double cy_field = is_2026_field ? 4.10 : 4.0;
-  const double rx_orbit = is_2026_field ? 0.35 : 0.55;
-  const double ry_orbit = is_2026_field ? 0.30 : 0.45;
-  const double yaw_sweep = is_2026_field ? 0.12 : 0.16;
+  const bool is_2026_field = Is2026RebuiltLayout(layout);
+  const DemoOrbitParams orbit = ComputeDemoOrbitForLayout(layout);
 
   // Wide-FOV (~86 deg H-FOV) calibrated Brown-Conrady model typical of FRC OV9281.
   const double fx =
@@ -653,12 +725,13 @@ std::vector<SyntheticCameraSource::Options> MakeDemoRigOptions(
         sp.k1, sp.k2, 0.0002, -0.0001);
     opts.extrinsics = sp.extrinsics;
     opts.layout = layout;
-    opts.center_x_m = cx_field;
-    opts.center_y_m = cy_field;
-    opts.orbit_radius_x_m = rx_orbit;
-    opts.orbit_radius_y_m = ry_orbit;
-    opts.yaw_sweep_rad = yaw_sweep;
+    opts.center_x_m = orbit.center_x_m;
+    opts.center_y_m = orbit.center_y_m;
+    opts.orbit_radius_x_m = orbit.orbit_radius_x_m;
+    opts.orbit_radius_y_m = orbit.orbit_radius_y_m;
+    opts.yaw_sweep_rad = orbit.yaw_sweep_rad;
     opts.cycle_period_s = kDemoRigCyclePeriodS;
+    opts.auto_recenter_on_layout_change = true;
     opts.trajectory_epoch_ns = epoch;
     rig.push_back(std::move(opts));
   }

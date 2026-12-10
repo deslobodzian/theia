@@ -54,7 +54,10 @@ cc_test(
     name = "nt4_e2e_test",
     size = "small",
     srcs = ["nt4_e2e_test.cc"],
-    data = ["//core:data/2026-rebuilt-welded.json"],
+    data = [
+        "//core:data/2026-rebuilt-andymark.json",
+        "//core:data/2026-rebuilt-welded.json",
+    ],
     deps = [
         ":nt4_adapter",
         ":nt4_wire",

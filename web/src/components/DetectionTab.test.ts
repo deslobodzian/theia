@@ -188,4 +188,11 @@ describe('DetectionTab Advanced Detector Settings disclosure', () => {
     expect(html.match(/<input[^>]*name="quad_sigma"[^>]*>/)?.[0]).toContain('value="5"');
     expect(html.match(/<input[^>]*name="cpu_threads"[^>]*>/)?.[0]).toContain('value="16"');
   });
+
+  it('uses compact .panel-disclosure and inline .label-help-tip tooltips inside .field-label-group', () => {
+    const html = renderDetectionTab(makeCamera(), false);
+    expect(html).toContain('<details class="panel-disclosure">');
+    expect(html).toContain('class="field-label-group"');
+    expect(html).toContain('class="label-help-tip"');
+  });
 });

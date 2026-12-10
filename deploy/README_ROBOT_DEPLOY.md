@@ -145,7 +145,7 @@ When deploying `FRCVisionServer.app` for the first time (or after switching to a
 | `/vision/fused/observation` | `struct:VisionObservation` | Atomic 134-byte fused robot observation (`capture_time_us`, `pose_*`, `std_*`, `ambiguity`, `tag_count`, `tag_ids[8]`, `valid`, `source`). This 134-byte layout (ending with `uint8 source`) is the **first published layout**; any future incompatible layout change will publish under a new versioned struct type name (e.g., `VisionObservationV2`) rather than mutating `VisionObservation` in place. |
 | `/vision/fused/timestamp_us` | `int` | Legacy (1 season): true synchronized microsecond capture timestamp for legacy split topics |
 | `/vision/fused/has_target` | `boolean` | Legacy (1 season): true when ≥ 1 calibrated fresh camera contributes |
-| `/vision/fused/pose3d` | `struct:Pose3d` | Legacy (1 season): fused robot pose (WPILib NWU Blue origin) |
+| `/vision/fused/pose3d` | `struct:Pose3d` | Legacy (1 season): fused robot pose (WPILib 2027 NWU field-center origin: +X toward Blue alliance wall, +Y left, +Z up) |
 | `/vision/fused/pose2d` | `struct:Pose2d` | Legacy (1 season): planar fused robot pose |
 | `/vision/fused/stddevs` | `double[]` | Legacy (1 season): `[x_std_m, y_std_m, yaw_std_rad]` |
 | `/vision/fused/contributing_cameras` | `string[]` | Active camera names contributing to this pose |
@@ -172,7 +172,7 @@ When deploying `FRCVisionServer.app` for the first time (or after switching to a
 
 Publish either topic from robot code at 50–100 Hz (with `keepDuplicates = true` and `Flush()`):
 - `/vision/gyro_rotation2d` (`struct:Rotation2d`, recommended) **or**
-- `/vision/gyro_yaw_rad` (`double`, CCW+ radians in WPILib Blue field frame).
+- `/vision/gyro_yaw_rad` (`double`, CCW+ radians in the active WPILib field frame; WPILib 2027 field-center origin has +X toward Blue alliance wall, +Y left, +Z up).
 
 ### Single-File WPILib 2027 C++23 Helper (`deploy/wpilib_2027/VisionNt4Consumer.hpp`)
 

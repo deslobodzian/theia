@@ -1,7 +1,6 @@
 import {
-  DEFAULT_FIELD_LENGTH_M,
-  DEFAULT_FIELD_WIDTH_M,
   getCameraVisualIdentity,
+  getFieldBounds,
   STALE_FRAME_THRESHOLD_MS,
   type CameraMarkerShape,
   type CameraState,
@@ -10,6 +9,11 @@ import {
   type PerCameraPose,
   type Pose2d,
 } from '../types';
+import {
+  getLoadedFieldGraphic,
+  resolveFieldGraphicCrop,
+  type LoadedFieldGraphic,
+} from './fieldImages';
 
 export interface FieldRenderOptions {
   selectedCameraKey?: string | null;
@@ -18,6 +22,8 @@ export interface FieldRenderOptions {
   showSightlines?: boolean;
   showCovariance?: boolean;
   showCameraPoses?: boolean;
+  showFieldGraphic?: boolean;
+  fieldGraphicImage?: LoadedFieldGraphic | null;
   truth?: Pose2d | null;
   /** Live monotonic fused pose age in ms; triggers staleness veil above staleThresholdMs. */
   fusedAgeMs?: number;
@@ -52,16 +58,27 @@ const FIELD_GRID_STEP_M = 2;
 const FIELD_GRID_EPSILON_M = 0.001;
 const TAG_NORMAL_LENGTH_M = 0.34;
 const MIN_TAG_NORMAL_PX = 8;
+const TAG_DOT_RADIUS_SELECTED_PX = 6.2;
+const TAG_DOT_RADIUS_SEEN_PX = 4.8;
+const TAG_DOT_RADIUS_UNSEEN_PX = 3.0;
+const TAG_LABEL_FONT_SEEN_PX = 11;
+const TAG_LABEL_FONT_UNSEEN_PX = 10;
+const TAG_LABEL_PAD_X_PX = 2;
+const TAG_LABEL_PAD_Y_PX = 1;
+const TAG_LABEL_NORMAL_GAP_PX = 3;
+const TAG_LABEL_COLLISION_PAD_PX = 2;
+const TAG_LABEL_FIELD_INSET_PX = 2;
+const TAG_LABEL_LEADER_THRESHOLD_PX = 14;
+const TAG_DOT_AVOID_HALF_PX = 4;
 const TRUTH_ROBOT_SIDE_M = 0.72;
 const MIN_TRUTH_ROBOT_SIDE_PX = 14;
 const FUSED_ROBOT_SIDE_M = 0.78;
 const MIN_FUSED_ROBOT_SIDE_PX = 16;
 const FUSED_CALLOUT_OFFSET_M = 0.62;
 const MIN_FUSED_CALLOUT_OFFSET_PX = 28;
-const CAMERA_HEADING_STEM_PX = 17;
-const CAMERA_LABEL_BASE_OFFSET_PX = 18;
-const CAMERA_LABEL_STAGGER_SLOTS = 3;
-const CAMERA_LABEL_STAGGER_STEP_PX = 18;
+const CAMERA_HEADING_STEM_PX = 16;
+const CAMERA_OUTLIER_LABEL_DIST_PX = 18;
+const CAMERA_LEADER_OFFSET_PX = 26;
 const DISAGREEMENT_ENDCAP_RADIUS_PX = 12;
 const DISAGREEMENT_CHIP_OFFSET_Y_PX = 24;
 const DISAGREEMENT_BANNER_Y_PX = 16;
@@ -69,7 +86,20 @@ const ORIGIN_ARROW_SCALE_M = 0.75;
 const MIN_ORIGIN_ARROW_PX = 20;
 const MAX_ORIGIN_ARROW_PX = 34;
 const FOOTER_BASELINE_OFFSET_PX = 13;
-const FOOTER_LEGEND_MIN_CANVAS_WIDTH_PX = 480;
+const FOOTER_LEGEND_MIN_CANVAS_WIDTH_PX = 420;
+const TAG_HALO_LINE_WIDTH_PRIORITY_PX = 3.2;
+const TAG_HALO_LINE_WIDTH_UNSEEN_PX = 2.6;
+const TAG_HALO_LINE_WIDTH_GRAPHIC_PRIORITY_PX = 3.6;
+const TAG_HALO_LINE_WIDTH_GRAPHIC_UNSEEN_PX = 3.2;
+const FIELD_CENTER_HORIZONTAL_LINE_ALPHA = 0.72;
+const FIELD_GRAPHIC_VEIL_DARK = 'rgba(10, 13, 18, 0.34)';
+const FIELD_GRAPHIC_VEIL_LIGHT = 'rgba(255, 255, 255, 0.14)';
+
+function formatMeterTick(meters: number, signed: boolean): string {
+  if (Math.abs(meters) < FIELD_GRID_EPSILON_M) return '0m';
+  if (signed && meters > 0) return `+${meters}m`;
+  return `${meters}m`;
+}
 
 export function computeCovarianceEllipse(
   fusion: Pick<FusionState, 'x_std_m' | 'y_std_m' | 'cov_xy_m2'>,
@@ -106,7 +136,9 @@ interface FieldPalette {
   floor: string;
   border: string;
   grid: string;
+  gridOverGraphic: string;
   centerLine: string;
+  centerLineOverGraphic: string;
   inkPrimary: string;
   inkSecondary: string;
   blueAccent: string;
@@ -117,7 +149,10 @@ interface FieldPalette {
   tagUnseenFill: string;
   tagUnseenStroke: string;
   tagUnseenText: string;
+  tagUnseenTextOverGraphic: string;
+  tagHaloOverGraphic: string;
   fusedFill: string;
+  fusedFillOverGraphic: string;
   fusedStroke: string;
   covFill: string;
   covStroke: string;
@@ -131,7 +166,9 @@ const LIGHT_PALETTE: FieldPalette = {
   floor: '#FFFFFF',
   border: '#94A3B8',
   grid: '#E2E8F0',
+  gridOverGraphic: 'rgba(17, 22, 29, 0.10)',
   centerLine: '#CBD2DA',
+  centerLineOverGraphic: 'rgba(17, 22, 29, 0.24)',
   inkPrimary: '#11161D',
   inkSecondary: '#4B5563',
   blueAccent: '#005FCC',
@@ -142,7 +179,10 @@ const LIGHT_PALETTE: FieldPalette = {
   tagUnseenFill: '#E2E8F0',
   tagUnseenStroke: '#94A3B8',
   tagUnseenText: '#64748B',
+  tagUnseenTextOverGraphic: '#1E293B',
+  tagHaloOverGraphic: 'rgba(255, 255, 255, 0.92)',
   fusedFill: 'rgba(17, 22, 29, 0.14)',
+  fusedFillOverGraphic: 'rgba(17, 22, 29, 0.32)',
   fusedStroke: '#11161D',
   covFill: 'rgba(10, 122, 89, 0.12)',
   covStroke: '#0A7A59',
@@ -152,28 +192,33 @@ const LIGHT_PALETTE: FieldPalette = {
 };
 
 const DARK_PALETTE: FieldPalette = {
-  bg: '#0E1319',
-  floor: '#151C24',
-  border: '#3B4C61',
-  grid: '#1F2A37',
-  centerLine: '#334155',
-  inkPrimary: '#E9EEF4',
-  inkSecondary: '#98A6B8',
+  bg: '#0a0d12',
+  floor: '#11161f',
+  border: 'rgba(255, 255, 255, 0.14)',
+  grid: 'rgba(255, 255, 255, 0.05)',
+  gridOverGraphic: 'rgba(255, 255, 255, 0.08)',
+  centerLine: 'rgba(255, 255, 255, 0.14)',
+  centerLineOverGraphic: 'rgba(255, 255, 255, 0.24)',
+  inkPrimary: '#edf2f7',
+  inkSecondary: '#94a3b8',
   blueAccent: '#60A5FA',
   redAccent: '#F87171',
   okColor: '#2DD4A8',
   cautionColor: '#F59E0B',
   faultColor: '#F87171',
-  tagUnseenFill: '#1F2A37',
+  tagUnseenFill: '#1a2230',
   tagUnseenStroke: '#475569',
-  tagUnseenText: '#64748B',
-  fusedFill: 'rgba(233, 238, 244, 0.16)',
-  fusedStroke: '#E9EEF4',
+  tagUnseenText: '#7a8a9e',
+  tagUnseenTextOverGraphic: '#e2e8f0',
+  tagHaloOverGraphic: 'rgba(10, 13, 18, 0.94)',
+  fusedFill: 'rgba(237, 242, 247, 0.14)',
+  fusedFillOverGraphic: 'rgba(237, 242, 247, 0.28)',
+  fusedStroke: '#edf2f7',
   covFill: 'rgba(45, 212, 168, 0.14)',
   covStroke: '#2DD4A8',
-  pillBg: 'rgba(14, 19, 25, 0.92)',
-  pillBorder: '#2A3646',
-  truthStroke: '#98A6B8',
+  pillBg: 'rgba(17, 22, 31, 0.92)',
+  pillBorder: 'rgba(255, 255, 255, 0.16)',
+  truthStroke: '#94a3b8',
 };
 
 const MONO_FONT = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
@@ -232,11 +277,34 @@ function drawMarkerShape(
   }
 }
 
-interface PillRect {
+export interface PillRect {
   x: number;
   y: number;
   w: number;
   h: number;
+}
+
+export interface TagLabelLayoutInput {
+  id: number;
+  xPx: number;
+  yPx: number;
+  yawRad: number;
+  seen: boolean;
+  selected: boolean;
+  textWidthPx: number;
+}
+
+export interface PlacedTagLabel {
+  id: number;
+  xPx: number;
+  yPx: number;
+  anchorXPx: number;
+  anchorYPx: number;
+  rect: PillRect;
+  fontSizePx: number;
+  seen: boolean;
+  selected: boolean;
+  needsLeader: boolean;
 }
 
 function pillRectsOverlap(a: PillRect, b: PillRect, pad = DEFAULT_PILL_OVERLAP_PAD_PX): boolean {
@@ -246,6 +314,143 @@ function pillRectsOverlap(a: PillRect, b: PillRect, pad = DEFAULT_PILL_OVERLAP_P
     a.y < b.y + b.h + pad &&
     a.y + a.h + pad > b.y
   );
+}
+
+function pillOverlapArea(a: PillRect, b: PillRect, pad = 0): number {
+  const ox = Math.max(0, Math.min(a.x + a.w + pad, b.x + b.w + pad) - Math.max(a.x, b.x));
+  const oy = Math.max(0, Math.min(a.y + a.h + pad, b.y + b.h + pad) - Math.max(a.y, b.y));
+  return ox * oy;
+}
+
+/**
+ * Computes deterministic, non-overlapping tag-ID label placements anchored along each
+ * tag's outward facing normal first, then nudging tangentially/radially so back-to-back
+ * and adjacent tags (e.g. 22/23, 6/7, 17/28, 18/27) never collide into unreadable text.
+ */
+export function layoutFieldTagLabels(
+  tags: readonly TagLabelLayoutInput[],
+  bounds: {minX: number; maxX: number; minY: number; maxY: number},
+  normalLenPx: number,
+): PlacedTagLabel[] {
+  // Place selected and seen tags first so high-priority tags claim ideal normal-aligned slots.
+  const ordered = [...tags].sort((a, b) => {
+    const pa = a.selected ? 0 : a.seen ? 1 : 2;
+    const pb = b.selected ? 0 : b.seen ? 1 : 2;
+    if (pa !== pb) return pa - pb;
+    return a.id - b.id;
+  });
+
+  const dotRects: PillRect[] = tags.map((t) => ({
+    x: t.xPx - TAG_DOT_AVOID_HALF_PX,
+    y: t.yPx - TAG_DOT_AVOID_HALF_PX,
+    w: TAG_DOT_AVOID_HALF_PX * 2,
+    h: TAG_DOT_AVOID_HALF_PX * 2,
+  }));
+
+  const placedRects: PillRect[] = [];
+  const results: PlacedTagLabel[] = [];
+
+  for (const tag of ordered) {
+    const fontSizePx = tag.seen || tag.selected ? TAG_LABEL_FONT_SEEN_PX : TAG_LABEL_FONT_UNSEEN_PX;
+    const w = Math.ceil(tag.textWidthPx + TAG_LABEL_PAD_X_PX * 2);
+    const h = Math.ceil(fontSizePx + TAG_LABEL_PAD_Y_PX * 2);
+    const ux = Math.cos(tag.yawRad);
+    const uy = -Math.sin(tag.yawRad);
+    const tx = -uy;
+    const ty = ux;
+
+    const halfExtentNormal = Math.abs(ux) * (w * 0.5) + Math.abs(uy) * (h * 0.5);
+    const halfExtentTan = Math.abs(tx) * (w * 0.5) + Math.abs(ty) * (h * 0.5);
+    const dist1 = normalLenPx + halfExtentNormal + TAG_LABEL_NORMAL_GAP_PX;
+    const dist2 = dist1 + halfExtentNormal * 2 + TAG_LABEL_COLLISION_PAD_PX;
+    const dist3 = dist2 + halfExtentNormal * 1.6 + TAG_LABEL_COLLISION_PAD_PX;
+    const tanStep = halfExtentTan * 1.35 + TAG_LABEL_COLLISION_PAD_PX;
+
+    const candidates: [number, number][] = [
+      // 1. Ideal slot directly ahead of the tag's outward facing normal
+      [tag.xPx + ux * dist1, tag.yPx + uy * dist1],
+      // 2. Tangential nudges on the facing side (cleanly separates same-wall pairs)
+      [tag.xPx + ux * dist1 + tx * tanStep, tag.yPx + uy * dist1 + ty * tanStep],
+      [tag.xPx + ux * dist1 - tx * tanStep, tag.yPx + uy * dist1 - ty * tanStep],
+      // 3. Second outward ring along normal + tangential offsets
+      [tag.xPx + ux * dist2, tag.yPx + uy * dist2],
+      [tag.xPx + ux * dist2 + tx * tanStep, tag.yPx + uy * dist2 + ty * tanStep],
+      [tag.xPx + ux * dist2 - tx * tanStep, tag.yPx + uy * dist2 - ty * tanStep],
+      [tag.xPx + ux * dist1 + tx * (tanStep * 2), tag.yPx + uy * dist1 + ty * (tanStep * 2)],
+      [tag.xPx + ux * dist1 - tx * (tanStep * 2), tag.yPx + uy * dist1 - ty * (tanStep * 2)],
+      // 4. Tangential slots beside the tag dot
+      [tag.xPx + tx * (halfExtentTan + 7), tag.yPx + ty * (halfExtentTan + 7)],
+      [tag.xPx - tx * (halfExtentTan + 7), tag.yPx - ty * (halfExtentTan + 7)],
+      // 5. Third outward ring & back-side fallback
+      [tag.xPx + ux * dist3, tag.yPx + uy * dist3],
+      [tag.xPx - ux * (halfExtentNormal + 7), tag.yPx - uy * (halfExtentNormal + 7)],
+      [tag.xPx - ux * (halfExtentNormal + 7) + tx * tanStep, tag.yPx - uy * (halfExtentNormal + 7) + ty * tanStep],
+      [tag.xPx - ux * (halfExtentNormal + 7) - tx * tanStep, tag.yPx - uy * (halfExtentNormal + 7) - ty * tanStep],
+      // 6. Cardinal / diagonal outer fallbacks for densely clustered custom maps
+      [tag.xPx, tag.yPx - h - 10],
+      [tag.xPx, tag.yPx + h + 10],
+      [tag.xPx + w + 8, tag.yPx],
+      [tag.xPx - w - 8, tag.yPx],
+    ];
+
+    const clampRect = (cx: number, cy: number): PillRect => {
+      const minLeft = bounds.minX;
+      const maxLeft = Math.max(bounds.minX, bounds.maxX - w);
+      const minTop = bounds.minY;
+      const maxTop = Math.max(bounds.minY, bounds.maxY - h);
+      return {
+        x: Math.max(minLeft, Math.min(maxLeft, cx - w * 0.5)),
+        y: Math.max(minTop, Math.min(maxTop, cy - h * 0.5)),
+        w,
+        h,
+      };
+    };
+
+    let bestRect = clampRect(candidates[0][0], candidates[0][1]);
+    let bestScore = Number.POSITIVE_INFINITY;
+
+    for (let ci = 0; ci < candidates.length; ci++) {
+      const rect = clampRect(candidates[ci][0], candidates[ci][1]);
+      let labelOverlap = 0;
+      for (const prev of placedRects) {
+        labelOverlap += pillOverlapArea(rect, prev, TAG_LABEL_COLLISION_PAD_PX);
+      }
+      let dotOverlap = 0;
+      for (const dot of dotRects) {
+        dotOverlap += pillOverlapArea(rect, dot, 1);
+      }
+      if (labelOverlap === 0 && dotOverlap === 0) {
+        bestRect = rect;
+        bestScore = 0;
+        break;
+      }
+      // Heavily penalize label-on-label overlap over dot overlap and minor distance drift
+      const score = labelOverlap * 1000 + dotOverlap * 10 + ci * 0.01;
+      if (score < bestScore) {
+        bestScore = score;
+        bestRect = rect;
+      }
+    }
+
+    placedRects.push(bestRect);
+    const centerX = bestRect.x + bestRect.w * 0.5;
+    const centerY = bestRect.y + bestRect.h * 0.5;
+    const distFromDot = Math.hypot(centerX - tag.xPx, centerY - tag.yPx);
+    results.push({
+      id: tag.id,
+      xPx: centerX,
+      yPx: centerY,
+      anchorXPx: tag.xPx,
+      anchorYPx: tag.yPx,
+      rect: bestRect,
+      fontSizePx,
+      seen: tag.seen,
+      selected: tag.selected,
+      needsLeader: distFromDot > dist1 + TAG_LABEL_LEADER_THRESHOLD_PX,
+    });
+  }
+
+  return results;
 }
 
 function drawLabelPill(
@@ -334,7 +539,8 @@ function findDisagreeingPair(
 
 /**
  * Pure Canvas 2D top-down WPILib field & multi-camera pose fusion renderer.
- * Draws field perimeter, explicit WPILib Blue origin axes, seen/unseen field tags,
+ * Supports both official WPILib 2027 center-origin and legacy Blue-wall layouts,
+ * optional cropped offline field graphic underlay, seen/unseen field tags,
  * per-camera sightlines, distinct color+shape+label per-camera pose estimates,
  * fused pose with contributing cameras, and bold disagreement callout when cameras disagree.
  */
@@ -355,13 +561,16 @@ export function renderFieldCanvas(
   const showSightlines = options.showSightlines ?? true;
   const showCovariance = options.showCovariance ?? true;
   const showCameraPoses = options.showCameraPoses ?? true;
+  const showFieldGraphic = options.showFieldGraphic ?? true;
 
   // Flat matte background
   ctx.fillStyle = pal.bg;
   ctx.fillRect(0, 0, cw, ch);
 
-  const fieldLen = field?.length_m ?? DEFAULT_FIELD_LENGTH_M;
-  const fieldWid = field?.width_m ?? DEFAULT_FIELD_WIDTH_M;
+  const bounds = getFieldBounds(field);
+  const fieldLen = bounds.lengthM;
+  const fieldWid = bounds.widthM;
+  const isCenterOrigin = bounds.origin === 'field_center';
 
   // Margins reserve space for top alert banner, axis ticks, and bottom origin/legend bar
   const marginTop = fusion?.disagreement_alert
@@ -376,89 +585,210 @@ export function renderFieldCanvas(
   const pxPerMeter = Math.min(availW / fieldLen, availH / fieldWid);
   const drawW = fieldLen * pxPerMeter;
   const drawH = fieldWid * pxPerMeter;
-  const originX = marginLeft + (availW - drawW) * 0.5;
-  const originY = marginTop + (availH - drawH) * 0.5 + drawH; // y=0 at bottom-left!
+  const fieldLeft = marginLeft + (availW - drawW) * 0.5;
+  const fieldTop = marginTop + (availH - drawH) * 0.5;
+  const fieldBottom = fieldTop + drawH;
 
-  // Map WPILib field (x right, y up) -> Canvas (x right, y down)
-  const fx = (xM: number) => originX + xM * pxPerMeter;
-  const fy = (yM: number) => originY - yM * pxPerMeter;
+  // Map WPILib field (+X right, +Y up) -> Canvas (+X right, +Y down)
+  const fx = (xM: number) => fieldLeft + (xM - bounds.minX) * pxPerMeter;
+  const fy = (yM: number) => fieldTop + (bounds.maxY - yM) * pxPerMeter;
 
-  // 1. Field floor & perimeter
+  const loadedGraphic = showFieldGraphic
+    ? options.fieldGraphicImage !== undefined
+      ? options.fieldGraphicImage
+      : getLoadedFieldGraphic(field)
+    : null;
+  const graphicCrop = loadedGraphic
+    ? resolveFieldGraphicCrop(
+        field,
+        loadedGraphic.naturalWidth,
+        loadedGraphic.naturalHeight,
+      )
+    : null;
+  const hasActiveGraphic = Boolean(
+    loadedGraphic && graphicCrop && typeof ctx.drawImage === 'function',
+  );
+
+  // 1. Field floor, optional official field graphic + veil, grid & perimeter
   ctx.save();
   ctx.fillStyle = pal.floor;
-  ctx.fillRect(originX, originY - drawH, drawW, drawH);
+  ctx.fillRect(fieldLeft, fieldTop, drawW, drawH);
+
+  if (hasActiveGraphic && loadedGraphic && graphicCrop) {
+    ctx.save();
+    if (graphicCrop.rotate180) {
+      ctx.translate(fieldLeft + drawW * 0.5, fieldTop + drawH * 0.5);
+      ctx.rotate(Math.PI);
+      ctx.drawImage(
+        loadedGraphic.image,
+        graphicCrop.sx,
+        graphicCrop.sy,
+        graphicCrop.sw,
+        graphicCrop.sh,
+        -drawW * 0.5,
+        -drawH * 0.5,
+        drawW,
+        drawH,
+      );
+    } else {
+      ctx.drawImage(
+        loadedGraphic.image,
+        graphicCrop.sx,
+        graphicCrop.sy,
+        graphicCrop.sw,
+        graphicCrop.sh,
+        fieldLeft,
+        fieldTop,
+        drawW,
+        drawH,
+      );
+    }
+    ctx.restore();
+
+    ctx.fillStyle = isDark ? FIELD_GRAPHIC_VEIL_DARK : FIELD_GRAPHIC_VEIL_LIGHT;
+    ctx.fillRect(fieldLeft, fieldTop, drawW, drawH);
+  }
 
   // Metric 2m grid + ticks
-  ctx.strokeStyle = pal.grid;
+  ctx.strokeStyle = hasActiveGraphic ? pal.gridOverGraphic : pal.grid;
   ctx.lineWidth = 1;
   ctx.font = `500 10px ${MONO_FONT}`;
   ctx.fillStyle = pal.inkSecondary;
 
-  for (let gx = 0; gx <= fieldLen + FIELD_GRID_EPSILON_M; gx += FIELD_GRID_STEP_M) {
-    const x = fx(gx);
-    ctx.beginPath();
-    ctx.moveTo(x, fy(0));
-    ctx.lineTo(x, fy(fieldWid));
-    ctx.stroke();
+  if (isCenterOrigin) {
+    const maxTickX =
+      Math.floor((bounds.maxX + FIELD_GRID_EPSILON_M) / FIELD_GRID_STEP_M) *
+      FIELD_GRID_STEP_M;
+    for (
+      let gx = -maxTickX;
+      gx <= maxTickX + FIELD_GRID_EPSILON_M;
+      gx += FIELD_GRID_STEP_M
+    ) {
+      const x = fx(gx);
+      ctx.beginPath();
+      ctx.moveTo(x, fieldBottom);
+      ctx.lineTo(x, fieldTop);
+      ctx.stroke();
 
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'top';
-    ctx.fillText(`${gx}m`, x, originY + 5);
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.fillText(formatMeterTick(gx, true), x, fieldBottom + 5);
+    }
+
+    const maxTickY =
+      Math.floor((bounds.maxY + FIELD_GRID_EPSILON_M) / FIELD_GRID_STEP_M) *
+      FIELD_GRID_STEP_M;
+    for (
+      let gy = -maxTickY;
+      gy <= maxTickY + FIELD_GRID_EPSILON_M;
+      gy += FIELD_GRID_STEP_M
+    ) {
+      const y = fy(gy);
+      ctx.beginPath();
+      ctx.moveTo(fieldLeft, y);
+      ctx.lineTo(fieldLeft + drawW, y);
+      ctx.stroke();
+
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(formatMeterTick(gy, true), fieldLeft - 6, y);
+    }
+  } else {
+    for (
+      let gx = 0;
+      gx <= fieldLen + FIELD_GRID_EPSILON_M;
+      gx += FIELD_GRID_STEP_M
+    ) {
+      const x = fx(gx);
+      ctx.beginPath();
+      ctx.moveTo(x, fieldBottom);
+      ctx.lineTo(x, fieldTop);
+      ctx.stroke();
+
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.fillText(formatMeterTick(gx, false), x, fieldBottom + 5);
+    }
+    for (
+      let gy = 0;
+      gy <= fieldWid + FIELD_GRID_EPSILON_M;
+      gy += FIELD_GRID_STEP_M
+    ) {
+      const y = fy(gy);
+      ctx.beginPath();
+      ctx.moveTo(fieldLeft, y);
+      ctx.lineTo(fieldLeft + drawW, y);
+      ctx.stroke();
+
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(formatMeterTick(gy, false), fieldLeft - 6, y);
+    }
   }
-  for (let gy = 0; gy <= fieldWid + FIELD_GRID_EPSILON_M; gy += FIELD_GRID_STEP_M) {
-    const y = fy(gy);
-    ctx.beginPath();
-    ctx.moveTo(fx(0), y);
-    ctx.lineTo(fx(fieldLen), y);
-    ctx.stroke();
 
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(`${gy}m`, originX - 6, y);
-  }
-
-  // Centerline
-  ctx.strokeStyle = pal.centerLine;
+  // Centerlines
+  ctx.strokeStyle = hasActiveGraphic ? pal.centerLineOverGraphic : pal.centerLine;
   ctx.lineWidth = 1.5;
   ctx.setLineDash([6, 4]);
+  const centerX = isCenterOrigin ? fx(0) : fx(fieldLen * 0.5);
   ctx.beginPath();
-  ctx.moveTo(fx(fieldLen * 0.5), fy(0));
-  ctx.lineTo(fx(fieldLen * 0.5), fy(fieldWid));
+  ctx.moveTo(centerX, fieldBottom);
+  ctx.lineTo(centerX, fieldTop);
   ctx.stroke();
+
+  if (isCenterOrigin) {
+    ctx.save();
+    ctx.globalAlpha = FIELD_CENTER_HORIZONTAL_LINE_ALPHA;
+    ctx.lineWidth = 1.1;
+    ctx.setLineDash([4, 5]);
+    const centerY = fy(0);
+    ctx.beginPath();
+    ctx.moveTo(fieldLeft, centerY);
+    ctx.lineTo(fieldLeft + drawW, centerY);
+    ctx.stroke();
+    ctx.restore();
+  }
   ctx.setLineDash([]);
 
-  // Field outer boundary + Blue (left) / Red (right) alliance wall accent lines
+  // Field outer boundary + alliance wall accent lines
   ctx.strokeStyle = pal.border;
   ctx.lineWidth = 1.5;
-  ctx.strokeRect(originX, originY - drawH, drawW, drawH);
+  ctx.strokeRect(fieldLeft, fieldTop, drawW, drawH);
 
-  ctx.strokeStyle = pal.blueAccent;
+  const leftWallColor = isCenterOrigin ? pal.redAccent : pal.blueAccent;
+  const rightWallColor = isCenterOrigin ? pal.blueAccent : pal.redAccent;
+
+  ctx.strokeStyle = leftWallColor;
   ctx.lineWidth = 4;
   ctx.beginPath();
-  ctx.moveTo(originX, originY);
-  ctx.lineTo(originX, originY - drawH);
+  ctx.moveTo(fieldLeft, fieldBottom);
+  ctx.lineTo(fieldLeft, fieldTop);
   ctx.stroke();
 
-  ctx.strokeStyle = pal.redAccent;
+  ctx.strokeStyle = rightWallColor;
   ctx.lineWidth = 4;
   ctx.beginPath();
-  ctx.moveTo(originX + drawW, originY);
-  ctx.lineTo(originX + drawW, originY - drawH);
+  ctx.moveTo(fieldLeft + drawW, fieldBottom);
+  ctx.lineTo(fieldLeft + drawW, fieldTop);
   ctx.stroke();
 
   // Alliance labels at top corners
+  const halfLenLabel = (fieldLen * 0.5).toFixed(1);
+  const leftHeader = isCenterOrigin
+    ? `RED ALLIANCE (X = -${halfLenLabel} m)`
+    : 'BLUE ALLIANCE (X = 0 m)';
+  const rightHeader = isCenterOrigin
+    ? `BLUE ALLIANCE (X = +${halfLenLabel} m)`
+    : `RED ALLIANCE (X = ${fieldLen.toFixed(1)} m)`;
+
   ctx.font = `700 10px ${MONO_FONT}`;
   ctx.textBaseline = 'bottom';
   ctx.textAlign = 'left';
-  ctx.fillStyle = pal.blueAccent;
-  ctx.fillText('BLUE ALLIANCE (X = 0 m)', originX + 4, originY - drawH - 4);
+  ctx.fillStyle = leftWallColor;
+  ctx.fillText(leftHeader, fieldLeft + 4, fieldTop - 4);
   ctx.textAlign = 'right';
-  ctx.fillStyle = pal.redAccent;
-  ctx.fillText(
-    `RED ALLIANCE (X = ${fieldLen.toFixed(1)} m)`,
-    originX + drawW - 4,
-    originY - drawH - 4,
-  );
+  ctx.fillStyle = rightWallColor;
+  ctx.fillText(rightHeader, fieldLeft + drawW - 4, fieldTop - 4);
   ctx.restore();
 
   // Map camera stable_key -> index/color/shape
@@ -516,14 +846,15 @@ export function renderFieldCanvas(
     ctx.restore();
   }
 
-  // 3. Field AprilTags (dimmed unseen vs bright seen + ID)
+  // 3. Field AprilTags (dimmed unseen vs bright seen + de-collided normal-aligned ID labels)
   ctx.save();
+  const normalLenPx = Math.max(MIN_TAG_NORMAL_PX, TAG_NORMAL_LENGTH_M * pxPerMeter);
+  const tagLabelInputs: TagLabelLayoutInput[] = [];
   for (const ft of fieldTags) {
     const seen = seenTagIds.has(ft.id);
     const isSel = options.selectedTagId === ft.id;
     const tx = fx(ft.x_m);
     const ty = fy(ft.y_m);
-    const normalLenPx = Math.max(MIN_TAG_NORMAL_PX, TAG_NORMAL_LENGTH_M * pxPerMeter);
     const nx = Math.cos(ft.yaw_rad) * normalLenPx;
     const ny = -Math.sin(ft.yaw_rad) * normalLenPx;
 
@@ -533,14 +864,18 @@ export function renderFieldCanvas(
       : seen
         ? pal.okColor
         : pal.tagUnseenStroke;
-    ctx.lineWidth = seen || isSel ? 2.2 : 1.1;
+    ctx.lineWidth = seen || isSel ? 2.1 : 1.1;
     ctx.beginPath();
     ctx.moveTo(tx, ty);
     ctx.lineTo(tx + nx, ty + ny);
     ctx.stroke();
 
     // Tag dot
-    const r = isSel ? 6.5 : seen ? 5.2 : 3.2;
+    const r = isSel
+      ? TAG_DOT_RADIUS_SELECTED_PX
+      : seen
+        ? TAG_DOT_RADIUS_SEEN_PX
+        : TAG_DOT_RADIUS_UNSEEN_PX;
     ctx.beginPath();
     ctx.arc(tx, ty, r, 0, Math.PI * 2);
     ctx.fillStyle = isSel
@@ -553,16 +888,73 @@ export function renderFieldCanvas(
     ctx.lineWidth = seen || isSel ? 1.5 : 1;
     ctx.stroke();
 
-    // Tag ID label
-    ctx.font = `${seen || isSel ? '700 11px' : '500 9px'} ${MONO_FONT}`;
-    ctx.fillStyle = isSel
-      ? pal.blueAccent
-      : seen
-        ? pal.inkPrimary
-        : pal.tagUnseenText;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'bottom';
-    ctx.fillText(String(ft.id), tx, ty - r - 2);
+    const fontSize = seen || isSel ? TAG_LABEL_FONT_SEEN_PX : TAG_LABEL_FONT_UNSEEN_PX;
+    ctx.font = `${seen || isSel ? '700' : '500'} ${fontSize}px ${MONO_FONT}`;
+    tagLabelInputs.push({
+      id: ft.id,
+      xPx: tx,
+      yPx: ty,
+      yawRad: ft.yaw_rad,
+      seen,
+      selected: isSel,
+      textWidthPx: ctx.measureText(String(ft.id)).width,
+    });
+  }
+
+  const placedTagLabels = layoutFieldTagLabels(
+    tagLabelInputs,
+    {
+      minX: fieldLeft + TAG_LABEL_FIELD_INSET_PX,
+      maxX: fieldLeft + drawW - TAG_LABEL_FIELD_INSET_PX,
+      minY: fieldTop + TAG_LABEL_FIELD_INSET_PX,
+      maxY: fieldBottom - TAG_LABEL_FIELD_INSET_PX,
+    },
+    normalLenPx,
+  );
+
+  // Draw unseen labels first so seen/selected labels render cleanly on top
+  for (let pass = 0; pass < 2; pass++) {
+    for (const lbl of placedTagLabels) {
+      const highPriority = lbl.seen || lbl.selected;
+      if ((pass === 0 && highPriority) || (pass === 1 && !highPriority)) continue;
+      if (lbl.needsLeader) {
+        ctx.strokeStyle = lbl.selected
+          ? pal.blueAccent
+          : lbl.seen
+            ? pal.okColor
+            : pal.tagUnseenStroke;
+        ctx.globalAlpha = highPriority ? 0.55 : 0.35;
+        ctx.lineWidth = 0.9;
+        ctx.beginPath();
+        ctx.moveTo(lbl.anchorXPx, lbl.anchorYPx);
+        ctx.lineTo(lbl.xPx, lbl.yPx);
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+      }
+      ctx.font = `${highPriority ? '700' : hasActiveGraphic ? '600' : '500'} ${lbl.fontSizePx}px ${MONO_FONT}`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      if (typeof ctx.strokeText === 'function') {
+        ctx.lineJoin = 'round';
+        ctx.lineWidth = hasActiveGraphic
+          ? highPriority
+            ? TAG_HALO_LINE_WIDTH_GRAPHIC_PRIORITY_PX
+            : TAG_HALO_LINE_WIDTH_GRAPHIC_UNSEEN_PX
+          : highPriority
+            ? TAG_HALO_LINE_WIDTH_PRIORITY_PX
+            : TAG_HALO_LINE_WIDTH_UNSEEN_PX;
+        ctx.strokeStyle = hasActiveGraphic ? pal.tagHaloOverGraphic : pal.floor;
+        ctx.strokeText(String(lbl.id), lbl.xPx, lbl.yPx + 0.5);
+      }
+      ctx.fillStyle = lbl.selected
+        ? pal.blueAccent
+        : lbl.seen
+          ? pal.inkPrimary
+          : hasActiveGraphic
+            ? pal.tagUnseenTextOverGraphic
+            : pal.tagUnseenText;
+      ctx.fillText(String(lbl.id), lbl.xPx, lbl.yPx + 0.5);
+    }
   }
   ctx.restore();
 
@@ -635,7 +1027,7 @@ export function renderFieldCanvas(
     ctx.rotate(-fusion.pose_2d.yaw_rad);
     const side = Math.max(MIN_FUSED_ROBOT_SIDE_PX, FUSED_ROBOT_SIDE_M * pxPerMeter);
     drawRoundedRect(ctx, -side * 0.5, -side * 0.5, side, side, 4);
-    ctx.fillStyle = pal.fusedFill;
+    ctx.fillStyle = hasActiveGraphic ? pal.fusedFillOverGraphic : pal.fusedFill;
     ctx.fill();
     ctx.strokeStyle =
       fusion.disagreement_alert || isFusedStale
@@ -660,10 +1052,11 @@ export function renderFieldCanvas(
     ctx.fill();
     ctx.restore();
 
-    // Fused pose contributing-cameras callout
+    // Compact fused pose callout (avoid oversized concatenated camera lists across the field)
+    const contribCount = fusion.contributing_cameras.length;
     const contribLabel =
-      fusion.contributing_cameras.length > 0
-        ? `FUSED: ${fusion.contributing_cameras.join(' + ')}`
+      contribCount > 0
+        ? `FUSED · ${contribCount} ${contribCount === 1 ? 'cam' : 'cams'}`
         : 'FUSED POSE';
     drawLabelPill(
       ctx,
@@ -674,7 +1067,7 @@ export function renderFieldCanvas(
       pal.inkPrimary,
       fusion.disagreement_alert || isFusedStale
         ? pal.faultColor
-        : pal.fusedStroke,
+        : pal.pillBorder,
       11,
       MONO_FONT,
       cw,
@@ -687,8 +1080,8 @@ export function renderFieldCanvas(
     drawLabelPill(
       ctx,
       'NO VALID FUSED POSE',
-      originX + drawW * 0.5,
-      originY - drawH * 0.5,
+      fieldLeft + drawW * 0.5,
+      fieldTop + drawH * 0.5,
       isDark ? 'rgba(200, 30, 58, 0.90)' : '#C81E3A',
       '#FFFFFF',
       '#FFFFFF',
@@ -702,8 +1095,10 @@ export function renderFieldCanvas(
     );
   }
 
-  // 6. Per-Camera Individual Pose Estimates (distinct color + distinct shape + label)
+  // 6. Per-Camera Individual Pose Estimates (clean geometric markers + outlier/excluded leader labels)
   if (showCameraPoses && perCamPoses.length > 0) {
+    const fusedXPx = fusion?.valid ? fx(fusion.pose_2d.x_m) : null;
+    const fusedYPx = fusion?.valid ? fy(fusion.pose_2d.y_m) : null;
     ctx.save();
     for (let i = 0; i < perCamPoses.length; i++) {
       const pcp = perCamPoses[i];
@@ -714,12 +1109,12 @@ export function renderFieldCanvas(
       const px = fx(pcp.pose_2d.x_m);
       const py = fy(pcp.pose_2d.y_m);
       const isSelected = options.selectedCameraKey === pcp.stable_key;
-      const r = isSelected ? 8.5 : 7;
+      const r = isSelected ? 7.2 : 5.8;
 
       // Heading stem
       const hLen = CAMERA_HEADING_STEM_PX;
       ctx.strokeStyle = color;
-      ctx.lineWidth = isSelected ? 2.6 : 2;
+      ctx.lineWidth = isSelected ? 2.4 : 1.8;
       ctx.setLineDash(pcp.included_in_fusion ? [] : [3, 3]);
       ctx.beginPath();
       ctx.moveTo(px, py);
@@ -730,35 +1125,74 @@ export function renderFieldCanvas(
       ctx.stroke();
       ctx.setLineDash([]);
 
-      // Distinct marker shape
+      // Subtle selection halo without noisy floating boxes
+      if (isSelected) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(px, py, r + 4, 0, Math.PI * 2);
+        ctx.strokeStyle = color;
+        ctx.globalAlpha = 0.55;
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Distinct marker shape (mapped cleanly in bottom legend & per-camera table)
       drawMarkerShape(ctx, style.shape, px, py, r);
       ctx.fillStyle = pcp.included_in_fusion ? color : pal.floor;
       ctx.fill();
       ctx.strokeStyle = pcp.included_in_fusion ? pal.floor : color;
-      ctx.lineWidth = 2;
+      ctx.lineWidth = 1.8;
       ctx.stroke();
 
-      // Offset camera text label vertically per index + collision avoidance
-      const yOffset =
-        CAMERA_LABEL_BASE_OFFSET_PX +
-        (idx % CAMERA_LABEL_STAGGER_SLOTS) * CAMERA_LABEL_STAGGER_STEP_PX;
-      const text = pcp.included_in_fusion ? pcp.name : `${pcp.name} (excl)`;
-      drawLabelPill(
-        ctx,
-        text,
-        px,
-        py + yOffset,
-        pal.pillBg,
-        color,
-        color,
-        10,
-        MONO_FONT,
-        cw,
-        ch,
-        placedPills,
-        labelMinY,
-        labelMaxY,
-      );
+      // Only draw an on-field leader label when a camera diverges, is excluded, or disagreement alerts;
+      // agreeing cameras stay crisp and rely on the bottom color+shape legend and pose table.
+      const distFromFused =
+        fusedXPx !== null && fusedYPx !== null
+          ? Math.hypot(px - fusedXPx, py - fusedYPx)
+          : Number.POSITIVE_INFINITY;
+      const showLeaderLabel =
+        !pcp.included_in_fusion ||
+        Boolean(fusion?.disagreement_alert) ||
+        !fusion?.valid ||
+        distFromFused > CAMERA_OUTLIER_LABEL_DIST_PX;
+
+      if (showLeaderLabel) {
+        const dx = fusedXPx !== null ? px - fusedXPx : Math.cos((idx * Math.PI) / 2);
+        const dy = fusedYPx !== null ? py - fusedYPx : Math.sin((idx * Math.PI) / 2);
+        const norm = Math.hypot(dx, dy);
+        const dirX = norm > 1 ? dx / norm : (idx % 2 === 0 ? 1 : -1);
+        const dirY = norm > 1 ? dy / norm : 1;
+        const text = pcp.included_in_fusion ? pcp.name : `${pcp.name} (excl)`;
+        const placed = drawLabelPill(
+          ctx,
+          text,
+          px + dirX * CAMERA_LEADER_OFFSET_PX,
+          py + dirY * CAMERA_LEADER_OFFSET_PX,
+          pal.pillBg,
+          color,
+          pal.pillBorder,
+          10,
+          MONO_FONT,
+          cw,
+          ch,
+          placedPills,
+          labelMinY,
+          labelMaxY,
+        );
+        // Subtle leader line connecting marker to its non-overlapping label
+        const lx = Math.max(placed.x, Math.min(placed.x + placed.w, px));
+        const ly = Math.max(placed.y, Math.min(placed.y + placed.h, py));
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.globalAlpha = 0.65;
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.moveTo(px, py);
+        ctx.lineTo(lx, ly);
+        ctx.stroke();
+        ctx.restore();
+      }
     }
     ctx.restore();
   }
@@ -849,17 +1283,17 @@ export function renderFieldCanvas(
   if (isFusedStale) {
     ctx.save();
     ctx.fillStyle = 'rgba(14, 19, 25, 0.46)';
-    ctx.fillRect(originX, originY - drawH, drawW, drawH);
+    ctx.fillRect(fieldLeft, fieldTop, drawW, drawH);
     ctx.strokeStyle = pal.faultColor;
     ctx.lineWidth = 2.5;
-    ctx.strokeRect(originX, originY - drawH, drawW, drawH);
+    ctx.strokeRect(fieldLeft, fieldTop, drawW, drawH);
     ctx.restore();
 
     drawLabelPill(
       ctx,
       `STALE FUSED POSE (${Math.round(options.fusedAgeMs!)} ms)`,
-      originX + drawW * 0.5,
-      originY - drawH * 0.5,
+      fieldLeft + drawW * 0.5,
+      fieldTop + drawH * 0.5,
       isDark ? 'rgba(200, 30, 58, 0.94)' : '#C81E3A',
       '#FFFFFF',
       '#FFFFFF',
@@ -873,7 +1307,7 @@ export function renderFieldCanvas(
     );
   }
 
-  // 8. Explicit WPILib Blue Origin Coordinate Triad at (0, 0)
+  // 8. Explicit WPILib Origin Coordinate Triad at (0, 0)
   ctx.save();
   const ox = fx(0);
   const oy = fy(0);
@@ -926,7 +1360,9 @@ export function renderFieldCanvas(
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
   ctx.fillText(
-    'Blue origin: +X downfield, +Y left, +Z up',
+    isCenterOrigin
+      ? '2027 Center origin: +X toward Blue, +Y left, +Z up'
+      : 'Blue Wall origin (legacy): +X toward Red, +Y left, +Z up',
     marginLeft,
     footerY,
   );

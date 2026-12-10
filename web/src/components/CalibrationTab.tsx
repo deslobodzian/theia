@@ -442,12 +442,12 @@ export function CalibrationTab({
   const [autoCapture, setAutoCapture] = useState(false);
   const [deletingSampleId, setDeletingSampleId] = useState<number | null>(null);
   const [importFormat, setImportFormat] = useState<CalibrationImportFormat>('auto');
+  const [importFileName, setImportFileName] = useState<string>('');
   const [ioError, setIoError] = useState<string | null>(null);
   const [ioNotice, setIoNotice] = useState<string | null>(null);
   const [ioNoticeSeverity, setIoNoticeSeverity] = useState<'ok' | 'warn'>('ok');
   const [confirmOverwriteOpen, setConfirmOverwriteOpen] = useState(false);
   const overwriteDialogRef = useRef<HTMLDialogElement | null>(null);
-  const importInputRef = useRef<HTMLInputElement | null>(null);
   const autoCaptureInFlightRef = useRef(false);
   const onCaptureRef = useRef(onCapture);
   onCaptureRef.current = onCapture;
@@ -572,6 +572,7 @@ export function CalibrationTab({
       setDistortionModel(camera.calibration_session.distortion_model);
     }
     setAutoCapture(false);
+    setImportFileName('');
     setIoError(null);
     setIoNotice(null);
     setIoNoticeSeverity('ok');
@@ -894,14 +895,23 @@ export function CalibrationTab({
 
   const boardLegendText =
     boardType === 'checkerboard'
-      ? 'Calibration Target Board (Checkerboard — Printable Paper)'
+      ? 'Target Board · Checkerboard'
       : boardType === 'charuco'
-        ? 'Calibration Target Board (ChArUco — Partial-Occlusion / OpenCV)'
+        ? 'Target Board · ChArUco'
         : boardType === 'asymmetric_circles'
-          ? 'Calibration Target Board (Asymmetric Circles Grid — Defocus-Tolerant)'
+          ? 'Target Board · Asymmetric Circles'
           : boardType === 'single_tag'
-            ? 'Calibration Target Board (Single AprilTag)'
-            : 'Calibration Target Board (AprilGrid tag36h11)';
+            ? 'Target Board · Single AprilTag'
+            : 'Target Board · AprilGrid (tag36h11)';
+
+  const boardHelpTip =
+    boardType === 'checkerboard'
+      ? 'Print at 100% / Actual Size on US Letter or A4, verify the 100 mm scale bar, and mount flat on rigid backing.'
+      : boardType === 'charuco'
+        ? 'OpenCV-compatible ChArUco board for wide-angle / fisheye calibration — works even when partially past the image edge.'
+        : boardType === 'asymmetric_circles'
+          ? 'OpenCV Asymmetric Circles Grid for sub-pixel blob centroid calibration that tolerates slight lens defocus.'
+          : 'Use a flat, rigid AprilGrid (tag36h11) board for accurate lens distortion modeling. Measure the black border width after printing.';
 
   const liveStatusTitle = (() => {
     if (activeBoardType === 'checkerboard') {
@@ -961,30 +971,23 @@ export function CalibrationTab({
   const boardConfigFieldset = (
     <fieldset className="fieldset-box">
       <legend>{boardLegendText}</legend>
-      <p className="field-hint">
-        {boardType === 'checkerboard' ? (
-          <>
-            Print a <strong>standard paper checkerboard</strong> at 100% / Actual Size on US Letter or A4, verify the 100 mm ruler bar, and mount flat on rigid backing (foamcore or clipboard).
-          </>
-        ) : boardType === 'charuco' ? (
-          <>
-            Print an OpenCV-compatible <strong>ChArUco board</strong> for wide-angle / fisheye calibration — works even when part of the board extends past the image edge.
-          </>
-        ) : boardType === 'asymmetric_circles' ? (
-          <>
-            Print an OpenCV <strong>Asymmetric Circles Grid</strong> for sub-pixel blob centroid calibration that stays accurate even under slight lens defocus.
-          </>
-        ) : (
-          <>
-            Use a flat, rigid <strong>AprilGrid (tag36h11)</strong> board for accurate wide-angle lens distortion modeling (Brown-Conrady / Fisheye). Measure the black border square width after printing!
-          </>
-        )}
-      </p>
 
+      <div className="grid-2">
         <div className="field-group">
-          <label htmlFor={boardTypeId} className="field-label">
-            Target Board
-          </label>
+          <div className="field-label-group">
+            <span className="field-label-group-lead">
+              <label htmlFor={boardTypeId} className="field-label">
+                Target Board
+              </label>
+              <span
+                className="label-help-tip"
+                title={boardHelpTip}
+                aria-label={boardHelpTip}
+              >
+                ?
+              </span>
+            </span>
+          </div>
           <select
             id={boardTypeId}
             className="field-select"
@@ -1005,9 +1008,20 @@ export function CalibrationTab({
         </div>
 
         <div className="field-group">
-          <label htmlFor={distModelId} className="field-label">
-            Lens Distortion Model
-          </label>
+          <div className="field-label-group">
+            <span className="field-label-group-lead">
+              <label htmlFor={distModelId} className="field-label">
+                Distortion Model
+              </label>
+              <span
+                className="label-help-tip"
+                title="Brown-Conrady (standard / OV9281), Kannala-Brandt (wide fisheye), or Pinhole (zero distortion)."
+                aria-label="Brown-Conrady for standard lenses, Kannala-Brandt for wide fisheye, or Pinhole for zero distortion."
+              >
+                ?
+              </span>
+            </span>
+          </div>
           <select
             id={distModelId}
             className="field-select"
@@ -1017,11 +1031,12 @@ export function CalibrationTab({
               setDistortionModel(e.target.value as DistortionModel)
             }
           >
-            <option value="brown_conrady">Brown-Conrady (Standard / OV9281)</option>
-            <option value="kannala_brandt">Kannala-Brandt (Wide Fisheye)</option>
-            <option value="pinhole">Pinhole (Zero Distortion)</option>
+            <option value="brown_conrady">Brown-Conrady (Std)</option>
+            <option value="kannala_brandt">Kannala-Brandt</option>
+            <option value="pinhole">Pinhole (None)</option>
           </select>
         </div>
+      </div>
 
       {boardType === 'checkerboard' ? (
         <CheckerboardConfigSection
@@ -1202,24 +1217,26 @@ export function CalibrationTab({
             </div>
           )}
 
-          <div className="row-wrap">
+          <div className="btn-row-split">
             <button
               type="button"
               className="btn btn-compact"
               disabled={svgOutOfRange}
-              onClick={() => downloadAprilGridSvg(currentAprilGridSpec)}
+              title="Print Target (100% Scale)"
+              onClick={() => printAprilGridSvg(currentAprilGridSpec)}
             >
-              <IconDownload size={15} />
-              <span>Download AprilGrid SVG Target</span>
+              <IconPrinter size={15} />
+              <span>Print Target</span>
             </button>
             <button
               type="button"
               className="btn btn-compact"
               disabled={svgOutOfRange}
-              onClick={() => printAprilGridSvg(currentAprilGridSpec)}
+              title="Download AprilGrid SVG Target"
+              onClick={() => downloadAprilGridSvg(currentAprilGridSpec)}
             >
-              <IconPrinter size={15} />
-              <span>Print Target (100% Scale)</span>
+              <IconDownload size={15} />
+              <span>Download SVG</span>
             </button>
           </div>
         </>
@@ -1227,43 +1244,11 @@ export function CalibrationTab({
     </fieldset>
   );
 
-  const sessionFieldset = (
+  const activeSessionFieldset = (
     <fieldset className="fieldset-box">
-      <legend>Guided Step-by-Step Lens Calibration</legend>
-      <p className="field-hint">
-        {activeBoardType === 'checkerboard' ? (
-          <>
-            Hold your printed checkerboard target flat in front of <strong>{camera.name}</strong> and fill all 9 image zones at near, mid, and far distances with 25–35 deg board tilt.
-          </>
-        ) : activeBoardType === 'charuco' ? (
-          <>
-            Hold your printed ChArUco target in front of <strong>{camera.name}</strong> and fill all 9 image zones (partial edge views OK) at near, mid, and far distances with 25–35 deg tilt.
-          </>
-        ) : activeBoardType === 'asymmetric_circles' ? (
-          <>
-            Hold your printed asymmetric circles grid flat in front of <strong>{camera.name}</strong> and fill all 9 image zones at near, mid, and far distances with 25–35 deg tilt.
-          </>
-        ) : (
-          <>
-            Hold your printed AprilGrid target in front of <strong>{camera.name}</strong> and fill all 9 image zones at near, mid, and far distances with 25–35 deg board tilt.
-          </>
-        )}
-      </p>
+      <legend>Active Calibration Session</legend>
 
-      {session.error && (
-        <div className="alert-banner alert-banner-fault" role="alert">
-          <span className="alert-icon">
-            <IconAlertTriangle size={18} />
-          </span>
-          <div className="alert-body">
-            <span className="alert-title">Calibration Error</span>
-            <p className="alert-detail">{session.error}</p>
-          </div>
-        </div>
-      )}
-
-      {session.active ? (
-        <div className="stack-md">
+      <div className="stack-sm">
           <div className="row-between">
             <StatusBadge
               severity={session.ready_to_solve ? 'ok' : 'primary'}
@@ -1422,50 +1407,24 @@ export function CalibrationTab({
               </p>
             )}
           </div>
-        ) : (
-          <div className="stack-sm">
-            <div className="row-wrap">
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={disabled || busy || startBlockedByBoard}
-                onClick={() =>
-                  void runAction(() =>
-                    onStart(
-                      buildCalibrationStartPayload({
-                        boardType,
-                        aprilCols: parsedAprilCols,
-                        aprilRows: parsedAprilRows,
-                        tagSizeM: parsedTagM,
-                        spacingRatio: parsedSpacing,
-                        firstTagId: parsedFirstId,
-                        cbCols: parsedCbCols,
-                        cbRows: parsedCbRows,
-                        cbSquareSizeMm: parsedCbSquareMm,
-                        charucoCols: parsedChCols,
-                        charucoRows: parsedChRows,
-                        charucoSquareSizeMm: parsedChSquareMm,
-                        charucoMarkerSizeMm: parsedChMarkerMm,
-                        charucoDictionary: chDictionary,
-                        charucoLegacyPattern: chLegacyPattern,
-                        circlesCols: parsedCiCols,
-                        circlesRows: parsedCiRows,
-                        circlesSpacingMm: parsedCiSpacingMm,
-                        circlesDiameterMm: parsedCiDiameterMm,
-                        distortionModel,
-                      }),
-                    ),
-                  )
-                }
-              >
-                <IconCrosshair size={16} />
-                <span>Start Calibration ({activeResKey})</span>
-              </button>
-            </div>
-          </div>
-        )}
+    </fieldset>
+  );
 
-        {/* Per-Snapshot Calibration Samples Table */}
+  const sessionResultsSection = (
+    <>
+      {session.error && (
+        <div className="alert-banner alert-banner-fault" role="alert">
+          <span className="alert-icon">
+            <IconAlertTriangle size={18} />
+          </span>
+          <div className="alert-body">
+            <span className="alert-title">Calibration Error</span>
+            <p className="alert-detail">{session.error}</p>
+          </div>
+        </div>
+      )}
+
+      {/* Per-Snapshot Calibration Samples Table */}
         {(session.active || samples.length > 0) && (
           <div className="stack-sm">
             <h3 id={samplesTableId} className="section-subheading">
@@ -1662,7 +1621,7 @@ export function CalibrationTab({
               </div>
             </div>
           )}
-      </fieldset>
+    </>
   );
 
   return (
@@ -1696,83 +1655,30 @@ export function CalibrationTab({
       {/* Prioritize active calibration capture & live board feedback at the top while calibrating */}
       {session.active ? (
         <>
-          {sessionFieldset}
-          {boardConfigFieldset}
+          {activeSessionFieldset}
+          {sessionResultsSection}
+          <details className="panel-disclosure">
+            <summary>
+              <span>Active Target Board Settings</span>
+              <span className="field-hint mono" style={{marginInlineStart: 'auto'}}>
+                {activeBoardType}
+              </span>
+            </summary>
+            <div className="panel-disclosure-body">{boardConfigFieldset}</div>
+          </details>
         </>
       ) : (
         <>
           {boardConfigFieldset}
-          {sessionFieldset}
+          {sessionResultsSection}
         </>
       )}
 
-      {/* Saved Calibrations Table + OpenCV / PhotonVision JSON Import/Export */}
+      {/* Saved Calibrations Table + Collapsible OpenCV / PhotonVision JSON Import/Export */}
       <div className="stack-sm">
-        <div className="row-between">
-          <h3 id={calTableId} className="section-subheading">
-            Saved Calibrations for {camera.name}
-          </h3>
-          <div className="row-wrap">
-            <button
-              type="button"
-              className="btn btn-compact"
-              disabled={busy || calEntries.length === 0}
-              onClick={() => void handleExportCalibration('opencv')}
-            >
-              <IconDownload size={14} />
-              <span>Export OpenCV JSON</span>
-            </button>
-            <button
-              type="button"
-              className="btn btn-compact"
-              disabled={busy || calEntries.length === 0}
-              onClick={() => void handleExportCalibration('photonvision')}
-            >
-              <IconDownload size={14} />
-              <span>Export PhotonVision JSON</span>
-            </button>
-          </div>
-        </div>
-
-        <div className="row-wrap">
-          <label htmlFor={importFormatId} className="field-label" style={{fontSize: '0.78rem'}}>
-            Import Format
-          </label>
-          <select
-            id={importFormatId}
-            className="field-select"
-            style={{inlineSize: 'auto', minBlockSize: '44px'}}
-            value={importFormat}
-            disabled={disabled || busy}
-            onChange={(e) => setImportFormat(e.target.value as CalibrationImportFormat)}
-          >
-            <option value="auto">Auto-detect</option>
-            <option value="opencv">OpenCV JSON</option>
-            <option value="photonvision">PhotonVision JSON</option>
-          </select>
-          <input
-            ref={importInputRef}
-            id={importFileId}
-            type="file"
-            accept=".json,application/json"
-            className="visually-hidden"
-            disabled={disabled || busy}
-            onChange={(e) => {
-              const file = e.target.files?.[0] ?? null;
-              e.target.value = '';
-              void handleImportCalibrationFile(file);
-            }}
-          />
-          <button
-            type="button"
-            className="btn btn-compact"
-            disabled={disabled || busy}
-            onClick={() => importInputRef.current?.click()}
-          >
-            <IconUpload size={14} />
-            <span>Import OpenCV / PhotonVision JSON</span>
-          </button>
-        </div>
+        <h3 id={calTableId} className="section-subheading">
+          Saved Calibrations for {camera.name}
+        </h3>
 
         {ioError && (
           <div className="alert-banner alert-banner-fault" role="alert">
@@ -1880,7 +1786,123 @@ export function CalibrationTab({
             </tbody>
           </table>
         </div>
+
+        {/* Collapsible OpenCV / PhotonVision JSON Import & Export */}
+        <details className="panel-disclosure">
+          <summary>
+            <span>Import / Export Calibration JSON</span>
+          </summary>
+          <div className="panel-disclosure-body stack-sm">
+            <div className="field-group">
+              <span className="field-label">Export Calibration JSON</span>
+              <div className="btn-row-split">
+                <button
+                  type="button"
+                  className="btn btn-compact"
+                  aria-label="Export OpenCV JSON"
+                  disabled={busy || calEntries.length === 0}
+                  onClick={() => void handleExportCalibration('opencv')}
+                >
+                  <IconDownload size={14} />
+                  <span>OpenCV</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-compact"
+                  aria-label="Export PhotonVision JSON"
+                  disabled={busy || calEntries.length === 0}
+                  onClick={() => void handleExportCalibration('photonvision')}
+                >
+                  <IconDownload size={14} />
+                  <span>PhotonVision</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="field-group">
+              <label htmlFor={importFormatId} className="field-label">
+                Import Format
+              </label>
+              <select
+                id={importFormatId}
+                className="field-select"
+                value={importFormat}
+                disabled={disabled || busy}
+                onChange={(e) => setImportFormat(e.target.value as CalibrationImportFormat)}
+              >
+                <option value="auto">Auto-detect (OpenCV / PhotonVision)</option>
+                <option value="opencv">OpenCV JSON</option>
+                <option value="photonvision">PhotonVision JSON</option>
+              </select>
+            </div>
+
+            <div className="file-picker-row">
+              <label className="file-picker-btn" htmlFor={importFileId}>
+                <IconUpload size={14} />
+                <span>Import JSON…</span>
+                <input
+                  id={importFileId}
+                  type="file"
+                  accept=".json,application/json"
+                  disabled={disabled || busy}
+                  onChange={(e) => {
+                    const file = e.target.files?.[0] ?? null;
+                    setImportFileName(file?.name ?? '');
+                    e.target.value = '';
+                    void handleImportCalibrationFile(file);
+                  }}
+                />
+              </label>
+              <span className="file-picker-name">
+                {importFileName || 'No file selected'}
+              </span>
+            </div>
+          </div>
+        </details>
       </div>
+
+      {/* Pinned Drawer Footer: Start Calibration always stays visible above the fold */}
+      {!session.active && (
+        <div className="drawer-sticky-footer">
+          <button
+            type="button"
+            className="btn btn-primary"
+            style={{inlineSize: '100%'}}
+            disabled={disabled || busy || startBlockedByBoard}
+            onClick={() =>
+              void runAction(() =>
+                onStart(
+                  buildCalibrationStartPayload({
+                    boardType,
+                    aprilCols: parsedAprilCols,
+                    aprilRows: parsedAprilRows,
+                    tagSizeM: parsedTagM,
+                    spacingRatio: parsedSpacing,
+                    firstTagId: parsedFirstId,
+                    cbCols: parsedCbCols,
+                    cbRows: parsedCbRows,
+                    cbSquareSizeMm: parsedCbSquareMm,
+                    charucoCols: parsedChCols,
+                    charucoRows: parsedChRows,
+                    charucoSquareSizeMm: parsedChSquareMm,
+                    charucoMarkerSizeMm: parsedChMarkerMm,
+                    charucoDictionary: chDictionary,
+                    charucoLegacyPattern: chLegacyPattern,
+                    circlesCols: parsedCiCols,
+                    circlesRows: parsedCiRows,
+                    circlesSpacingMm: parsedCiSpacingMm,
+                    circlesDiameterMm: parsedCiDiameterMm,
+                    distortionModel,
+                  }),
+                ),
+              )
+            }
+          >
+            <IconCrosshair size={16} />
+            <span>Start Calibration ({activeResKey})</span>
+          </button>
+        </div>
+      )}
 
       <dialog
         ref={overwriteDialogRef}

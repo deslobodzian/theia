@@ -211,6 +211,65 @@ gpu_apriltags::Mat3 WpilibTagFromAprilTagFrame() noexcept {
   };
 }
 
+bool ParseFieldOriginConvention(std::string_view text,
+                                FieldOriginConvention* out) noexcept {
+  if (!out) return false;
+  if (text == "field_center") {
+    *out = FieldOriginConvention::kFieldCenter2027;
+    return true;
+  }
+  if (text == "blue_wall") {
+    *out = FieldOriginConvention::kBlueWallLegacy;
+    return true;
+  }
+  return false;
+}
+
+bool FieldImageSpec::valid() const noexcept {
+  return !path.empty() && left_px >= 0 && top_px >= 0 && right_px > left_px &&
+         bottom_px > top_px;
+}
+
+double FieldLayout::min_x_m() const noexcept {
+  return (origin_convention == FieldOriginConvention::kFieldCenter2027)
+             ? (-0.5 * length_m)
+             : 0.0;
+}
+
+double FieldLayout::max_x_m() const noexcept {
+  return (origin_convention == FieldOriginConvention::kFieldCenter2027)
+             ? (0.5 * length_m)
+             : length_m;
+}
+
+double FieldLayout::min_y_m() const noexcept {
+  return (origin_convention == FieldOriginConvention::kFieldCenter2027)
+             ? (-0.5 * width_m)
+             : 0.0;
+}
+
+double FieldLayout::max_y_m() const noexcept {
+  return (origin_convention == FieldOriginConvention::kFieldCenter2027)
+             ? (0.5 * width_m)
+             : width_m;
+}
+
+bool FieldLayout::IsPointInsideField(double x_m, double y_m,
+                                     double margin_m) const noexcept {
+  if (!std::isfinite(x_m) || !std::isfinite(y_m) || !std::isfinite(margin_m) ||
+      !std::isfinite(length_m) || !std::isfinite(width_m)) {
+    return false;
+  }
+  if (length_m <= 0.0 || width_m <= 0.0) {
+    return true;
+  }
+  const double eff_margin_m = std::max(0.0, margin_m);
+  return x_m >= (min_x_m() - eff_margin_m) &&
+         x_m <= (max_x_m() + eff_margin_m) &&
+         y_m >= (min_y_m() - eff_margin_m) &&
+         y_m <= (max_y_m() + eff_margin_m);
+}
+
 const FieldTag* FieldLayout::FindTag(int32_t id) const noexcept {
   for (const auto& t : tags) {
     if (t.id == id) return &t;
@@ -469,6 +528,96 @@ bool LoadFieldLayoutFromJson(std::string_view json_text,
       }
     }
 
+    auto read_i32_px = [&](const nlohmann::json& obj, const char* key,
+                           int32_t* dst, const std::string& ctx) -> bool {
+      if (!obj.contains(key)) {
+        if (error) *error = "field layout: missing " + ctx + "." + key;
+        return false;
+      }
+      const auto& v = obj[key];
+      if (!v.is_number_integer()) {
+        if (error) {
+          *error = "field layout: " + ctx + "." + key + " must be an integer";
+        }
+        return false;
+      }
+      if (v.is_number_unsigned()) {
+        const uint64_t u = v.get<uint64_t>();
+        if (u > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+          if (error) {
+            *error = "field layout: " + ctx + "." + key + " out of valid range";
+          }
+          return false;
+        }
+        *dst = static_cast<int32_t>(u);
+        return true;
+      }
+      const int64_t s = v.get<int64_t>();
+      if (s < std::numeric_limits<int32_t>::min() ||
+          s > std::numeric_limits<int32_t>::max()) {
+        if (error) {
+          *error = "field layout: " + ctx + "." + key + " out of valid range";
+        }
+        return false;
+      }
+      *dst = static_cast<int32_t>(s);
+      return true;
+    };
+
+    if (root.contains("field-image")) {
+      const auto& fi = root["field-image"];
+      if (!fi.is_object()) {
+        if (error) *error = "field layout: 'field-image' must be an object";
+        return false;
+      }
+      if (!fi.contains("path") || !fi["path"].is_string()) {
+        if (error) {
+          *error = "field layout: 'field-image.path' must be a string";
+        }
+        return false;
+      }
+      FieldImageSpec spec;
+      spec.path = fi["path"].get<std::string>();
+      if (spec.path.empty()) {
+        if (error) {
+          *error = "field layout: 'field-image.path' must be non-empty";
+        }
+        return false;
+      }
+      if (!read_i32_px(fi, "top", &spec.top_px, "field-image") ||
+          !read_i32_px(fi, "left", &spec.left_px, "field-image") ||
+          !read_i32_px(fi, "bottom", &spec.bottom_px, "field-image") ||
+          !read_i32_px(fi, "right", &spec.right_px, "field-image")) {
+        return false;
+      }
+      if (!spec.valid()) {
+        if (error) {
+          *error =
+              "field layout: invalid 'field-image' crop bounds "
+              "(require left >= 0, top >= 0, right > left, bottom > top)";
+        }
+        return false;
+      }
+      parsed.field_image = std::move(spec);
+    }
+
+    bool has_explicit_origin = false;
+    if (root.contains("origin")) {
+      if (!root["origin"].is_string()) {
+        if (error) *error = "field layout: 'origin' must be a string";
+        return false;
+      }
+      const std::string origin_str = root["origin"].get<std::string>();
+      if (!ParseFieldOriginConvention(origin_str, &parsed.origin_convention)) {
+        if (error) {
+          *error = "field layout: unknown 'origin' value '" + origin_str +
+                   "' (expected 'field_center' or 'blue_wall')";
+        }
+        return false;
+      }
+      has_explicit_origin = true;
+    }
+
     const nlohmann::json* arr = nullptr;
     if (root.contains("field-tags")) {
       if (!root["field-tags"].is_array()) {
@@ -582,6 +731,31 @@ bool LoadFieldLayoutFromJson(std::string_view json_text,
       parsed.solver_layout.add_tag(id, T_field_at, size_m);
     }
 
+    if (!has_explicit_origin) {
+      bool has_negative_coord = false;
+      bool exceeds_half_extent = false;
+      const double half_length_m = 0.5 * parsed.length_m;
+      const double half_width_m = 0.5 * parsed.width_m;
+      for (const auto& ft : parsed.tags) {
+        if (ft.wpi_pose.x_m < -kOriginInferEpsM ||
+            ft.wpi_pose.y_m < -kOriginInferEpsM) {
+          has_negative_coord = true;
+          break;
+        }
+        if (ft.wpi_pose.x_m > half_length_m + kOriginInferEpsM ||
+            ft.wpi_pose.y_m > half_width_m + kOriginInferEpsM) {
+          exceeds_half_extent = true;
+        }
+      }
+      if (has_negative_coord) {
+        parsed.origin_convention = FieldOriginConvention::kFieldCenter2027;
+      } else if (exceeds_half_extent) {
+        parsed.origin_convention = FieldOriginConvention::kBlueWallLegacy;
+      } else {
+        parsed.origin_convention = FieldOriginConvention::kFieldCenter2027;
+      }
+    }
+
     *out = std::move(parsed);
     return true;
   } catch (const nlohmann::json::exception& e) {
@@ -610,6 +784,7 @@ FieldLayout MakeDefaultDemoFieldLayout(double tag_size_m) {
   layout.length_m = kDefaultFieldLengthM;
   layout.width_m = kDefaultFieldWidthM;
   layout.default_tag_size_m = tag_size_m;
+  layout.origin_convention = FieldOriginConvention::kBlueWallLegacy;
 
   struct Spec {
     int32_t id;

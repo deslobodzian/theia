@@ -5,6 +5,7 @@ load("@rules_cc//cc:objc_library.bzl", "objc_library")
 package(default_visibility = ["//visibility:public"])
 
 exports_files([
+    "data/2026-rebuilt-andymark.json",
     "data/2026-rebuilt-welded.json",
 ])
 
@@ -330,7 +331,10 @@ cc_test(
     name = "vision_core_test",
     size = "small",
     srcs = ["tests/vision_core_test.cc"],
-    data = ["data/2026-rebuilt-welded.json"],
+    data = [
+        "data/2026-rebuilt-andymark.json",
+        "data/2026-rebuilt-welded.json",
+    ],
     deps = [
         ":apriltag_stage",
         ":calibration_session",
@@ -357,7 +361,10 @@ cc_test(
     name = "production_core_test",
     size = "small",
     srcs = ["tests/production_core_test.cc"],
-    data = ["data/2026-rebuilt-welded.json"],
+    data = [
+        "data/2026-rebuilt-andymark.json",
+        "data/2026-rebuilt-welded.json",
+    ],
     deps = [
         ":apriltag_stage",
         ":calibration_session",

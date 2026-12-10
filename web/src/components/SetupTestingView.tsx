@@ -3,6 +3,7 @@ import {
   DEFAULT_NT4_PORT,
   DEFAULT_SIM_ROBOT_POSE_TOPIC,
   FAULT_SCENARIOS,
+  inferFieldOriginConvention,
   LAYOUT_SHORT_HASH_CHARS,
   type AppSnapshot,
   type FaultScenarioId,
@@ -48,9 +49,10 @@ const FRC_TEAM_IP_OCTET_DIVISOR = 100;
 const MAX_CONFIG_FRC_TEAM_NUMBER = 99999;
 
 // Multi-camera pose disagreement input limits (matches server/vision_server.cc bounds).
+// Step 0.01 m ensures default 0.25 m and every centimeter increment passes HTML5 stepMismatch validation.
 const MIN_DISAGREEMENT_M = 0.02;
 const MAX_DISAGREEMENT_M = 5.0;
-const DISAGREEMENT_STEP_M = 0.02;
+const DISAGREEMENT_STEP_M = 0.01;
 const MIN_DISAGREEMENT_DEG = 0.5;
 const MAX_DISAGREEMENT_DEG = 90;
 const DISAGREEMENT_STEP_DEG = 0.5;
@@ -129,6 +131,7 @@ export function SetupTestingView({
   );
   const [fusionBusy, setFusionBusy] = useState(false);
   const [rescanBusy, setRescanBusy] = useState(false);
+  const [layoutFileName, setLayoutFileName] = useState('');
   const [layoutError, setLayoutError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -245,11 +248,15 @@ export function SetupTestingView({
 
   const normFieldName = snapshot.field.name.trim().toLowerCase();
   const currentLayoutPreset =
-    normFieldName === 'demo arena (4-tag practice wall)'
+    normFieldName === 'demo arena (4-tag practice wall)' ||
+    normFieldName === 'demo arena (6 tags)'
       ? 'demo-arena'
       : normFieldName === '2026 frc rebuilt welded'
         ? '2026-rebuilt-welded'
-        : 'custom';
+        : normFieldName === '2026 frc rebuilt andymark'
+          ? '2026-rebuilt-andymark'
+          : 'custom';
+  const fieldOriginConvention = inferFieldOriginConvention(snapshot.field);
 
   const allUnknownTags = Array.from(
     new Set(
@@ -283,10 +290,6 @@ export function SetupTestingView({
             Robot configuration, field layout, NetworkTables 4.1, system diagnostics, and simulation tools.
           </p>
         </div>
-        <StatusBadge
-          severity={snapshot.unsaved_changes ? 'warn' : 'ok'}
-          label={snapshot.unsaved_changes ? 'Unsaved changes' : 'Config saved'}
-        />
       </div>
 
       <UnsavedChangesBanner
@@ -348,6 +351,14 @@ export function SetupTestingView({
                 </dd>
               </div>
               <div className="diag-compact-row">
+                <dt>Coordinates</dt>
+                <dd>
+                  {fieldOriginConvention === 'field_center'
+                    ? '2027 Center (+X Blue)'
+                    : 'Blue Wall (Legacy)'}
+                </dd>
+              </div>
+              <div className="diag-compact-row">
                 <dt>Version</dt>
                 <dd className="mono">{fieldVersion ? `v${fieldVersion}` : '—'}</dd>
               </div>
@@ -363,12 +374,20 @@ export function SetupTestingView({
             </dl>
 
             <div className="field-group">
-              <label htmlFor={layoutSelectId} className="field-label">
-                Active AprilTag Field Map
-              </label>
-              <span className="field-hint">
-                Must match the official game year layout or practice arena so tag IDs resolve to true field coordinates.
-              </span>
+              <div className="field-label-group">
+                <span className="field-label-group-lead">
+                  <label htmlFor={layoutSelectId} className="field-label">
+                    Active AprilTag Field Map
+                  </label>
+                  <span
+                    className="label-help-tip"
+                    title="Must match the official game year layout or practice arena so tag IDs resolve to true field coordinates."
+                    aria-label="Must match the official game year layout or practice arena so tag IDs resolve to true field coordinates."
+                  >
+                    ?
+                  </span>
+                </span>
+              </div>
               <select
                 id={layoutSelectId}
                 className="field-select"
@@ -376,7 +395,11 @@ export function SetupTestingView({
                 value={currentLayoutPreset}
                 onChange={(e) => {
                   const val = e.target.value;
-                  if (val === '2026-rebuilt-welded' || val === 'demo-arena') {
+                  if (
+                    val === '2026-rebuilt-welded' ||
+                    val === '2026-rebuilt-andymark' ||
+                    val === 'demo-arena'
+                  ) {
                     setLayoutError(null);
                     void onSetFieldLayout({preset: val});
                   }
@@ -384,6 +407,9 @@ export function SetupTestingView({
               >
                 <option value="2026-rebuilt-welded">
                   2026 Rebuilt Welded (Official 32 tags)
+                </option>
+                <option value="2026-rebuilt-andymark">
+                  2026 Rebuilt AndyMark (Official 32 tags)
                 </option>
                 <option value="demo-arena">
                   Demo Arena (4-Tag Practice Wall)
@@ -395,22 +421,27 @@ export function SetupTestingView({
             </div>
 
             <div className="field-group">
-              <label htmlFor={layoutUploadId} className="field-label">
-                <span className="row-wrap" style={{gap: '6px'}}>
+              <span className="field-label">Upload Custom WPILib Field JSON</span>
+              <div className="file-picker-row">
+                <label className="file-picker-btn" htmlFor={layoutUploadId}>
                   <IconUpload size={14} />
-                  <span>Upload Custom WPILib Field JSON</span>
+                  <span>Choose JSON…</span>
+                  <input
+                    id={layoutUploadId}
+                    type="file"
+                    accept=".json,application/json"
+                    disabled={disabled}
+                    onChange={(e) => {
+                      const file = e.target.files?.[0] ?? null;
+                      setLayoutFileName(file?.name ?? '');
+                      void handleUploadLayout(file);
+                    }}
+                  />
+                </label>
+                <span className="file-picker-name">
+                  {layoutFileName || 'No file selected'}
                 </span>
-              </label>
-              <input
-                id={layoutUploadId}
-                type="file"
-                accept=".json,application/json"
-                className="field-input"
-                disabled={disabled}
-                onChange={(e) =>
-                  void handleUploadLayout(e.target.files?.[0] ?? null)
-                }
-              />
+              </div>
             </div>
 
             {layoutError && (
@@ -504,23 +535,6 @@ export function SetupTestingView({
                 <span>Publish poses to roboRIO via NT4</span>
               </label>
 
-              <div className="field-group">
-                <label className="check-label" htmlFor={ntDetJsonId}>
-                  <input
-                    id={ntDetJsonId}
-                    name="nt4_publish_detections_json"
-                    type="checkbox"
-                    checked={ntPublishDetJson}
-                    disabled={disabled || ntBusy}
-                    onChange={(e) => setNtPublishDetJson(e.target.checked)}
-                  />
-                  <span>Publish raw detections JSON (debug, &le; 1 Hz)</span>
-                </label>
-                <span className="field-hint">
-                  Keep OFF during matches to save FMS radio bandwidth; Pose3d/Pose2d structs always publish at full rate.
-                </span>
-              </div>
-
               <div className="grid-2">
                 <div className="field-group">
                   <label htmlFor={ntTeamId} className="field-label">
@@ -556,31 +570,14 @@ export function SetupTestingView({
               </div>
 
               <div className="field-group">
-                <label htmlFor={ntHostId} className="field-label">
-                  Server Host Override (optional)
-                </label>
-                <span className="field-hint">
-                  Leave blank to auto-resolve team IP (<code>10.TE.AM.2</code>). Preview:{' '}
-                  <strong>{previewTeamIp(ntTeam, ntHost, ntPort)}</strong>
-                </span>
-                <input
-                  id={ntHostId}
-                  name="server_host"
-                  type="text"
-                  className="field-input field-input-mono"
-                  value={ntHost}
-                  disabled={disabled || ntBusy}
-                  spellCheck={false}
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  onChange={(e) => setNtHost(e.target.value)}
-                />
-              </div>
-
-              <div className="field-group">
-                <label htmlFor={ntPrefixId} className="field-label">
-                  Table Prefix
-                </label>
+                <div className="field-label-group">
+                  <label htmlFor={ntPrefixId} className="field-label">
+                    Table Prefix
+                  </label>
+                  <span className="field-hint mono">
+                    Target: {previewTeamIp(ntTeam, ntHost, ntPort)}
+                  </span>
+                </div>
                 <input
                   id={ntPrefixId}
                   name="table_prefix"
@@ -592,58 +589,6 @@ export function SetupTestingView({
                   autoCapitalize="none"
                   autoCorrect="off"
                   onChange={(e) => setNtPrefix(e.target.value)}
-                />
-              </div>
-
-              <div className="field-group">
-                <label htmlFor={ntGyroTopicId} className="field-label">
-                  Gyro Rotation2d Topic (optional)
-                </label>
-                <span id={ntGyroHintId} className="field-hint">
-                  NT4 <code>struct:Rotation2d</code> topic subscribed for IMU heading prior on single-tag disambiguation (leave blank to disable).
-                </span>
-                <input
-                  id={ntGyroTopicId}
-                  name="gyro_rotation2d_topic"
-                  type="text"
-                  className="field-input field-input-mono"
-                  value={ntGyroTopic}
-                  placeholder="/Drive/GyroRotation"
-                  aria-describedby={ntGyroHintId}
-                  disabled={disabled || ntBusy}
-                  spellCheck={false}
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  onChange={(e) => {
-                    setNtGyroTopic(e.target.value);
-                    setNtGyroDirty(true);
-                  }}
-                />
-              </div>
-
-              <div className="field-group">
-                <label htmlFor={ntSimPoseTopicId} className="field-label">
-                  Sim Robot Pose Topic (optional)
-                </label>
-                <span id={ntSimPoseHintId} className="field-hint">
-                  NT4 <code>struct:Pose3d</code> / <code>struct:Pose2d</code> topic driving synthetic cameras in <code>--sim</code> / <code>--demo</code> mode (leave blank for <code>&lt;prefix&gt;/sim/robot_pose</code>).
-                </span>
-                <input
-                  id={ntSimPoseTopicId}
-                  name="sim_robot_pose_topic"
-                  type="text"
-                  className="field-input field-input-mono"
-                  value={ntSimPoseTopic}
-                  placeholder={DEFAULT_SIM_ROBOT_POSE_TOPIC}
-                  aria-describedby={ntSimPoseHintId}
-                  disabled={disabled || ntBusy}
-                  spellCheck={false}
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  onChange={(e) => {
-                    setNtSimPoseTopic(e.target.value);
-                    setNtSimPoseDirty(true);
-                  }}
                 />
               </div>
 
@@ -661,8 +606,138 @@ export function SetupTestingView({
                 </div>
               )}
 
+              <details className="panel-disclosure">
+                <summary>
+                  <span>Advanced NT4 &amp; Sim Topics</span>
+                </summary>
+                <div className="panel-disclosure-body stack-sm">
+                  <div className="field-group">
+                    <div className="field-label-group">
+                      <span className="field-label-group-lead">
+                        <label htmlFor={ntHostId} className="field-label">
+                          Server Host Override (optional)
+                        </label>
+                        <span
+                          className="label-help-tip"
+                          title="Leave blank to auto-resolve team IP (10.TE.AM.2)."
+                          aria-label="Leave blank to auto-resolve team IP (10.TE.AM.2)."
+                        >
+                          ?
+                        </span>
+                      </span>
+                    </div>
+                    <input
+                      id={ntHostId}
+                      name="server_host"
+                      type="text"
+                      className="field-input field-input-mono"
+                      value={ntHost}
+                      placeholder={previewTeamIp(ntTeam, '', ntPort)}
+                      disabled={disabled || ntBusy}
+                      spellCheck={false}
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      onChange={(e) => setNtHost(e.target.value)}
+                    />
+                  </div>
+
+                  <div className="field-group">
+                    <div className="field-label-group">
+                      <span className="field-label-group-lead">
+                        <label htmlFor={ntGyroTopicId} className="field-label">
+                          Gyro Rotation2d Topic (optional)
+                        </label>
+                        <span
+                          className="label-help-tip"
+                          title="NT4 struct:Rotation2d topic subscribed for IMU heading prior on single-tag disambiguation (leave blank to disable)."
+                          aria-label="NT4 struct:Rotation2d topic subscribed for IMU heading prior on single-tag disambiguation."
+                        >
+                          ?
+                        </span>
+                      </span>
+                    </div>
+                    <input
+                      id={ntGyroTopicId}
+                      name="gyro_rotation2d_topic"
+                      type="text"
+                      className="field-input field-input-mono"
+                      value={ntGyroTopic}
+                      placeholder="/Drive/GyroRotation"
+                      aria-describedby={ntGyroHintId}
+                      disabled={disabled || ntBusy}
+                      spellCheck={false}
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      onChange={(e) => {
+                        setNtGyroTopic(e.target.value);
+                        setNtGyroDirty(true);
+                      }}
+                    />
+                    <span id={ntGyroHintId} className="field-hint">
+                      <code>struct:Rotation2d</code> heading prior (blank = off)
+                    </span>
+                  </div>
+
+                  <div className="field-group">
+                    <div className="field-label-group">
+                      <span className="field-label-group-lead">
+                        <label htmlFor={ntSimPoseTopicId} className="field-label">
+                          Sim Robot Pose Topic (optional)
+                        </label>
+                        <span
+                          className="label-help-tip"
+                          title="NT4 struct:Pose3d / struct:Pose2d topic driving synthetic cameras in --sim / --demo mode (blank uses <prefix>/sim/robot_pose)."
+                          aria-label="NT4 struct:Pose3d / struct:Pose2d topic driving synthetic cameras in --sim / --demo mode."
+                        >
+                          ?
+                        </span>
+                      </span>
+                    </div>
+                    <input
+                      id={ntSimPoseTopicId}
+                      name="sim_robot_pose_topic"
+                      type="text"
+                      className="field-input field-input-mono"
+                      value={ntSimPoseTopic}
+                      placeholder={DEFAULT_SIM_ROBOT_POSE_TOPIC}
+                      aria-describedby={ntSimPoseHintId}
+                      disabled={disabled || ntBusy}
+                      spellCheck={false}
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      onChange={(e) => {
+                        setNtSimPoseTopic(e.target.value);
+                        setNtSimPoseDirty(true);
+                      }}
+                    />
+                    <span id={ntSimPoseHintId} className="field-hint">
+                      <code>--sim</code> / <code>--demo</code> robot pose topic
+                    </span>
+                  </div>
+
+                  <label className="check-label" htmlFor={ntDetJsonId}>
+                    <input
+                      id={ntDetJsonId}
+                      name="nt4_publish_detections_json"
+                      type="checkbox"
+                      checked={ntPublishDetJson}
+                      disabled={disabled || ntBusy}
+                      onChange={(e) => setNtPublishDetJson(e.target.checked)}
+                    />
+                    <span>Publish raw detections JSON (debug, &le; 1 Hz)</span>
+                    <span
+                      className="label-help-tip"
+                      title="Keep OFF during matches to save FMS radio bandwidth; Pose3d/Pose2d structs always publish at full rate."
+                      aria-label="Keep OFF during matches to save FMS radio bandwidth; Pose3d/Pose2d structs always publish at full rate."
+                    >
+                      ?
+                    </span>
+                  </label>
+                </div>
+              </details>
+
               <div className="row-between field-hint mono">
-                <span>Target: {nt4.resolved_address || '—'}</span>
+                <span>Live: {nt4.resolved_address || '—'}</span>
                 <span>Frames: {nt4.frames_published}</span>
                 <span>Offset: {nt4.server_offset_us} us</span>
               </div>
@@ -817,7 +892,10 @@ export function SetupTestingView({
             </div>
             <div className="diag-item">
               <dt>Bundle ID</dt>
-              <dd className="mono diag-wrap-value">
+              <dd
+                className="mono diag-wrap-value"
+                title={snapshot.bundle_id || undefined}
+              >
                 {snapshot.bundle_id || '—'}
               </dd>
             </div>
@@ -832,7 +910,10 @@ export function SetupTestingView({
             </div>
             <div className="diag-item">
               <dt>Config Path</dt>
-              <dd className="mono diag-wrap-value">
+              <dd
+                className="mono diag-wrap-value"
+                title={snapshot.config_path || undefined}
+              >
                 {snapshot.config_path || '—'}
               </dd>
             </div>

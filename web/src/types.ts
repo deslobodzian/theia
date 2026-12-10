@@ -34,6 +34,7 @@ export const US_PER_MS = 1000;
 export const FRC_APRILTAG_SIZE_M = 0.1651; // Official FRC 6.5 in AprilTag black-border width
 export const DEFAULT_FIELD_LENGTH_M = 16.541; // 2026 FRC Rebuilt Welded field length
 export const DEFAULT_FIELD_WIDTH_M = 8.069; // 2026 FRC Rebuilt Welded field width
+export const FIELD_ORIGIN_INFERENCE_EPSILON_M = 1e-6; // Tolerance when inferring center vs Blue-wall tag bounds
 export const LAYOUT_SHORT_HASH_CHARS = 16; // Leading hex chars displayed for field layout SHA-256
 
 // Lens calibration quality & pose/mount bounds (matches core/persistence.hpp & core/field_layout.hpp).
@@ -677,14 +678,123 @@ export interface FieldTagSpec {
   qz?: number;
 }
 
+export type FieldOriginConvention = 'field_center' | 'blue_wall';
+
+export interface FieldImageSpec {
+  path: string;
+  top_px: number;
+  left_px: number;
+  bottom_px: number;
+  right_px: number;
+}
+
 export interface FieldSpec {
   name: string;
   length_m: number;
   width_m: number;
+  origin_convention?: FieldOriginConvention;
+  field_image?: FieldImageSpec | null;
   layout_sha256?: string;
   layout_hash?: string;
   layout_version?: string;
   tags: FieldTagSpec[];
+}
+
+export interface FieldBounds {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  lengthM: number;
+  widthM: number;
+  origin: FieldOriginConvention;
+}
+
+/**
+ * Resolves the WPILib field coordinate origin convention:
+ * - 'field_center': Official WPILib 2027+ convention (allwpilib PR #9590), origin at field center,
+ *   +X toward Blue alliance wall, +Y left when facing +X, bounds [-L/2, +L/2] x [-W/2, +W/2].
+ * - 'blue_wall': Legacy pre-2027 Blue alliance wall origin, +X toward Red, bounds [0, L] x [0, W].
+ */
+export function inferFieldOriginConvention(
+  field:
+    | Pick<FieldSpec, 'origin_convention' | 'length_m' | 'width_m' | 'tags'>
+    | null
+    | undefined,
+): FieldOriginConvention {
+  if (
+    field?.origin_convention === 'field_center' ||
+    field?.origin_convention === 'blue_wall'
+  ) {
+    return field.origin_convention;
+  }
+  const lengthM =
+    field && Number.isFinite(field.length_m) && field.length_m > 0
+      ? field.length_m
+      : DEFAULT_FIELD_LENGTH_M;
+  const widthM =
+    field && Number.isFinite(field.width_m) && field.width_m > 0
+      ? field.width_m
+      : DEFAULT_FIELD_WIDTH_M;
+  const tags = field?.tags ?? [];
+  for (const tag of tags) {
+    if (
+      (Number.isFinite(tag.x_m) && tag.x_m < -FIELD_ORIGIN_INFERENCE_EPSILON_M) ||
+      (Number.isFinite(tag.y_m) && tag.y_m < -FIELD_ORIGIN_INFERENCE_EPSILON_M)
+    ) {
+      return 'field_center';
+    }
+  }
+  const halfLen = lengthM * 0.5;
+  const halfWid = widthM * 0.5;
+  for (const tag of tags) {
+    if (
+      (Number.isFinite(tag.x_m) && tag.x_m > halfLen + FIELD_ORIGIN_INFERENCE_EPSILON_M) ||
+      (Number.isFinite(tag.y_m) && tag.y_m > halfWid + FIELD_ORIGIN_INFERENCE_EPSILON_M)
+    ) {
+      return 'blue_wall';
+    }
+  }
+  return 'field_center';
+}
+
+export function getFieldBounds(
+  field:
+    | Pick<FieldSpec, 'origin_convention' | 'length_m' | 'width_m' | 'tags'>
+    | null
+    | undefined,
+): FieldBounds {
+  const lengthM =
+    field && Number.isFinite(field.length_m) && field.length_m > 0
+      ? field.length_m
+      : DEFAULT_FIELD_LENGTH_M;
+  const widthM =
+    field && Number.isFinite(field.width_m) && field.width_m > 0
+      ? field.width_m
+      : DEFAULT_FIELD_WIDTH_M;
+  const origin = inferFieldOriginConvention(field);
+  if (origin === 'field_center') {
+    const halfLen = lengthM * 0.5;
+    const halfWid = widthM * 0.5;
+    return {
+      minX: -halfLen,
+      maxX: halfLen,
+      minY: -halfWid,
+      maxY: halfWid,
+      lengthM,
+      widthM,
+      origin,
+    };
+  }
+  return {
+    minX: 0,
+    maxX: lengthM,
+    minY: 0,
+    maxY: widthM,
+    lengthM,
+    widthM,
+    origin,
+  };
 }
 
 export interface RecordingSummary {
@@ -782,7 +892,7 @@ export interface FusionConfigPatch {
 }
 
 export type FieldLayoutRequest =
-  | { preset: '2026-rebuilt-welded' | 'demo-arena' }
+  | { preset: '2026-rebuilt-welded' | '2026-rebuilt-andymark' | 'demo-arena' }
   | { json: unknown; name?: string };
 
 export interface SnapshotCaptureResponse {

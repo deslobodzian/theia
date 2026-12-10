@@ -15,7 +15,6 @@ import {
   IconCamera,
   IconCameraOff,
   IconCopy,
-  IconCrosshair,
   IconPause,
   IconPlay,
 } from './Icons';
@@ -26,7 +25,7 @@ interface CaptureStreamTabProps {
   bandwidthCapKbps: number;
   disabled: boolean;
   onUpdateConfig: (patch: CameraConfigPatch) => Promise<void>;
-  onIdentify: () => Promise<void>;
+  onIdentify?: () => Promise<void>;
   onOpenCopyDialog: () => void;
 }
 
@@ -64,7 +63,6 @@ export function CaptureStreamTab({
   bandwidthCapKbps,
   disabled,
   onUpdateConfig,
-  onIdentify,
   onOpenCopyDialog,
 }: CaptureStreamTabProps) {
   const nameId = useId();
@@ -223,235 +221,18 @@ export function CaptureStreamTab({
     Boolean(camera.requested_mode.format) &&
     camera.negotiated_mode.format !== camera.requested_mode.format;
 
+  const modeHasIssue = resMismatch || fpsMismatch || fmtMismatch;
+
   return (
     <div className="tabpanel-inner">
-      {/* Identity, Enable/Disable, Identify & Copy */}
+      {/* 1. High-Frequency Pit Control: Exposure & Gain (Honest AVFoundation capability check) */}
       <fieldset className="fieldset-box">
-        <legend>Camera Identity &amp; Power</legend>
-
-        <form onSubmit={handleRenameSubmit} className="field-group">
-          <label htmlFor={nameId} className="field-label">
-            Camera Name
-          </label>
-          <span className="field-hint">
-            Friendly position name (e.g. front-left). Hardware binding stays locked to stable key{' '}
-            <code>{camera.stable_key}</code>
-            {camera.usb_port && camera.usb_port !== camera.stable_key
-              ? ` (${camera.usb_port})`
-              : ''}
-            .
-          </span>
-          <div className="row-wrap">
-            <input
-              id={nameId}
-              type="text"
-              className="field-input"
-              style={{flex: '1 1 160px'}}
-              value={nameInput}
-              disabled={disabled || busy}
-              onChange={(e) => setNameInput(e.target.value)}
-            />
-            <button
-              type="submit"
-              className="btn btn-primary"
-              disabled={disabled || busy || nameInput.trim() === '' || nameInput.trim() === camera.name}
-            >
-              Rename
-            </button>
-          </div>
-        </form>
-
-        <div className="row-wrap">
-          <button
-            type="button"
-            className="btn"
-            disabled={disabled || busy}
-            aria-pressed={camera.enabled}
-            onClick={() => void runPatch({enabled: !camera.enabled})}
-          >
-            {camera.enabled ? <IconCamera size={16} /> : <IconCameraOff size={16} />}
-            <span>{camera.enabled ? 'Enabled (Click to Disable)' : 'Disabled (Click to Enable)'}</span>
-          </button>
-
-          <button
-            type="button"
-            className="btn"
-            onClick={() => void onIdentify()}
-          >
-            <IconCrosshair size={16} />
-            <span>
-              {camera.identify_active ? 'Identifying (5s)…' : 'Identify Camera'}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            className="btn"
-            disabled={disabled}
-            onClick={onOpenCopyDialog}
-          >
-            <IconCopy size={16} />
-            <span>Copy Settings From…</span>
-          </button>
-        </div>
-      </fieldset>
-
-      {/* Requested vs Negotiated Capture Mode */}
-      <fieldset className="fieldset-box">
-        <legend>Capture Mode Readback (Requested vs Negotiated)</legend>
-
-        <div className="field-group">
-          <div className="field-label">
-            <label htmlFor={modeId}>Requested Capture Mode</label>
-            <span className="badge badge-neutral">
-              {usingHardwareModes
-                ? `${availableModes.length} hardware modes`
-                : 'Generic presets'}
-            </span>
-          </div>
-          <span className="field-hint">
-            {usingHardwareModes
-              ? 'Queried directly from camera hardware (AVFoundation/V4L2). Changing resolution requires calibration for that WxH size.'
-              : 'Changing resolution requires a calibration for that exact WxH size before 3D pose is trusted.'}
-          </span>
-          <select
-            id={modeId}
-            className="field-select mono"
-            disabled={disabled || busy}
-            value={hasCurrentInModes ? currentModeKey : 'custom'}
-            onChange={(e) => {
-              const chosen = availableModes.find(
-                (m) => modeOptionKey(m) === e.target.value,
-              );
-              if (chosen) {
-                void runPatch({
-                  requested_mode: {
-                    width: chosen.width,
-                    height: chosen.height,
-                    fps: chosen.fps,
-                    format: chosen.format,
-                  },
-                });
-              }
-            }}
-          >
-            {!hasCurrentInModes && (
-              <option value="custom">
-                Current: {formatModeLabel(camera.requested_mode)}
-              </option>
-            )}
-            {availableModes.map((m) => {
-              const key = modeOptionKey(m);
-              return (
-                <option key={key} value={key}>
-                  {formatModeLabel(m)}
-                </option>
-              );
-            })}
-          </select>
-        </div>
-
-        <table className="readback-table">
-          <thead>
-            <tr>
-              <th scope="col">Parameter</th>
-              <th scope="col">Requested</th>
-              <th scope="col">Negotiated / Actual</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr className={resMismatch ? 'readback-mismatch' : undefined}>
-              <td>Resolution</td>
-              <td className="mono">
-                {camera.requested_mode.width} x {camera.requested_mode.height}
-              </td>
-              <td className="mono">
-                {camera.negotiated_mode.width} x {camera.negotiated_mode.height}
-                {resMismatch ? ' (MISMATCH)' : ''}
-              </td>
-            </tr>
-            <tr className={fpsMismatch ? 'readback-mismatch' : undefined}>
-              <td>Frame Rate</td>
-              <td className="mono">{camera.requested_mode.fps} fps</td>
-              <td className="mono">
-                {camera.actual_fps.toFixed(1)} fps (neg. {camera.negotiated_mode.fps} fps)
-                {fpsMismatch ? ' (DEGRADED)' : ''}
-              </td>
-            </tr>
-            <tr className={fmtMismatch ? 'readback-mismatch' : undefined}>
-              <td>Pixel Format</td>
-              <td className="mono">{camera.requested_mode.format || '—'}</td>
-              <td className="mono">{camera.negotiated_mode.format || '—'}</td>
-            </tr>
-          </tbody>
-        </table>
-      </fieldset>
-
-      {/* Timestamp Latency Calibration */}
-      <fieldset className="fieldset-box">
-        <legend>Timestamp Latency Offset</legend>
-
-        <form onSubmit={handleLatencyOffsetSubmit} noValidate className="field-group">
-          <div className="field-label">
-            <label htmlFor={latencyOffsetId}>Manual Latency Offset (ms)</label>
-            <span className="badge badge-neutral mono">
-              {currentLatencyOffsetMs.toFixed(1)} ms
-            </span>
-          </div>
-          <span id={latencyOffsetHintId} className="field-hint">
-            Range {MIN_LATENCY_OFFSET_MS} to +{MAX_LATENCY_OFFSET_MS} ms. Positive values subtract extra USB/ISP transport delay so published pose timestamps match true exposure midpoint.
-          </span>
-          <div className="row-wrap">
-            <input
-              id={latencyOffsetId}
-              name="latency_offset_ms"
-              type="number"
-              step="any"
-              min={MIN_LATENCY_OFFSET_MS}
-              max={MAX_LATENCY_OFFSET_MS}
-              className="field-input field-input-mono"
-              style={{flex: '1 1 140px'}}
-              value={latencyOffsetDraft}
-              aria-describedby={
-                latencyOffsetError
-                  ? `${latencyOffsetHintId} ${latencyOffsetErrId}`
-                  : latencyOffsetHintId
-              }
-              aria-invalid={latencyOffsetError ? 'true' : undefined}
-              disabled={disabled || busy}
-              onChange={(e) => {
-                setLatencyOffsetDraft(e.target.value);
-                if (latencyOffsetError) setLatencyOffsetError(null);
-              }}
-            />
-            <button
-              type="submit"
-              className="btn btn-primary"
-              disabled={disabled || busy}
-            >
-              Apply Offset
-            </button>
-          </div>
-          {latencyOffsetError && (
-            <p
-              id={latencyOffsetErrId}
-              className="field-hint text-fault"
-              role="alert"
-            >
-              {latencyOffsetError}
-            </p>
-          )}
-        </form>
-      </fieldset>
-
-      {/* Exposure & Gain (Honest AVFoundation capability check — NEVER show a dead slider!) */}
-      <fieldset className="fieldset-box">
-        <legend>Exposure &amp; Gain Controls</legend>
+        <legend>Exposure &amp; Gain</legend>
 
         {!camera.capabilities.manual_exposure_supported ? (
           <div className="alert-banner alert-banner-warn">
             <span className="alert-icon">
-              <IconAlertTriangle size={18} />
+              <IconAlertTriangle size={16} />
             </span>
             <div className="alert-body">
               <span className="alert-title">
@@ -459,7 +240,7 @@ export function CaptureStreamTab({
               </span>
               <p className="alert-detail">
                 {camera.capabilities.notice ||
-                  'macOS AVFoundation does not expose manual exposure duration for this USB camera. The driver is running hardware auto-exposure; no dead slider is shown.'}
+                  'Hardware auto-exposure is active; macOS AVFoundation does not expose manual exposure for this USB camera.'}
               </p>
             </div>
           </div>
@@ -477,20 +258,33 @@ export function CaptureStreamTab({
                   })
                 }
               />
-              <span>Auto Exposure (uncheck to lock fast shutter for crisp tags)</span>
+              <span>Auto Exposure</span>
+              <span
+                className="label-help-tip"
+                title="Uncheck to lock a fast manual shutter (2–6 ms) and eliminate motion blur on moving robots."
+                aria-label="Uncheck to lock a fast manual shutter (2–6 ms) and eliminate motion blur on moving robots."
+              >
+                ?
+              </span>
             </label>
 
             {!camera.requested_controls.auto_exposure && (
               <div className="field-group">
-                <div className="field-label">
-                  <label htmlFor={expId}>Manual Exposure Duration</label>
+                <div className="field-label-group">
+                  <span className="field-label-group-lead">
+                    <label htmlFor={expId} className="field-label">Manual Exposure</label>
+                    <span
+                      className="label-help-tip"
+                      title={`Device range ${minExpMs.toFixed(1)}–${maxExpMs.toFixed(1)} ms. Lower values (2–6 ms) cut motion blur; higher values brighten dark gyms.`}
+                      aria-label={`Device range ${minExpMs.toFixed(1)}–${maxExpMs.toFixed(1)} ms. Lower values cut motion blur; higher values brighten dark gyms.`}
+                    >
+                      ?
+                    </span>
+                  </span>
                   <output htmlFor={expId} className="mono">
                     {expDraft.toFixed(1)} ms
                   </output>
                 </div>
-                <span className="field-hint">
-                  Device range: {minExpMs.toFixed(1)}–{maxExpMs.toFixed(1)} ms. Lower exposure (2–6 ms) eliminates motion blur on moving robots; higher brightens dark gyms.
-                </span>
                 <input
                   id={expId}
                   type="range"
@@ -533,6 +327,9 @@ export function CaptureStreamTab({
                     }
                   }}
                 />
+                <span className="field-hint mono">
+                  {minExpMs.toFixed(1)}–{maxExpMs.toFixed(1)} ms · 2–6 ms cuts motion blur
+                </span>
               </div>
             )}
           </div>
@@ -540,7 +337,7 @@ export function CaptureStreamTab({
 
         {!camera.capabilities.manual_gain_supported ? (
           <p className="field-hint">
-            Manual sensor gain is controlled automatically by the camera driver on this device.
+            Sensor gain is driver-managed (auto) on this device.
           </p>
         ) : (
           <div className="stack-sm">
@@ -560,15 +357,21 @@ export function CaptureStreamTab({
             </label>
             {!camera.requested_controls.auto_gain && (
               <div className="field-group">
-                <div className="field-label">
-                  <label htmlFor={gainId}>Manual Sensor Gain</label>
+                <div className="field-label-group">
+                  <span className="field-label-group-lead">
+                    <label htmlFor={gainId} className="field-label">Manual Gain</label>
+                    <span
+                      className="label-help-tip"
+                      title={`Raw sensor gain (${minGain}–${maxGain}). Boosts brightness when exposure is short; excessive gain adds pixel noise.`}
+                      aria-label={`Raw sensor gain (${minGain}–${maxGain}). Boosts brightness when exposure is short; excessive gain adds pixel noise.`}
+                    >
+                      ?
+                    </span>
+                  </span>
                   <output htmlFor={gainId} className="mono">
                     {gainStep < 1 ? gainDraft.toFixed(1) : Math.round(gainDraft)}
                   </output>
                 </div>
-                <span className="field-hint">
-                  Device range: {minGain}–{maxGain} (raw sensor units). Boosts brightness when exposure is short; too high adds pixel noise.
-                </span>
                 <input
                   id={gainId}
                   type="range"
@@ -605,6 +408,9 @@ export function CaptureStreamTab({
                     }
                   }}
                 />
+                <span className="field-hint mono">
+                  Range {minGain}–{maxGain} (raw sensor units)
+                </span>
               </div>
             )}
           </div>
@@ -616,7 +422,7 @@ export function CaptureStreamTab({
             <tr>
               <th scope="col">Control</th>
               <th scope="col">Requested</th>
-              <th scope="col">Actual Readback</th>
+              <th scope="col">Actual</th>
             </tr>
           </thead>
           <tbody>
@@ -635,7 +441,7 @@ export function CaptureStreamTab({
               </td>
             </tr>
             <tr className={camera.gain_ignored ? 'readback-mismatch' : undefined}>
-              <td>Gain (raw)</td>
+              <td>Gain</td>
               <td className="mono">
                 {camera.requested_controls.auto_gain
                   ? 'Auto'
@@ -652,26 +458,24 @@ export function CaptureStreamTab({
         </table>
       </fieldset>
 
-      {/* Dashboard Stream Bandwidth Controls */}
+      {/* 2. High-Frequency Pit Control: Dashboard Stream Bandwidth */}
       <fieldset className="fieldset-box">
-        <legend>Dashboard Stream Bandwidth (JPEG over Wire)</legend>
+        <legend>Stream Bandwidth (JPEG)</legend>
 
         <div className="row-between">
           <button
             id={streamEnabledId}
             type="button"
-            className={streamEnabled ? 'btn' : 'btn btn-primary'}
+            className={streamEnabled ? 'btn btn-compact' : 'btn btn-compact btn-primary'}
             aria-pressed={!streamEnabled}
             disabled={disabled || busy}
             onClick={() =>
               void runPatch({stream: {enabled: !streamEnabled}})
             }
           >
-            {streamEnabled ? <IconPause size={15} /> : <IconPlay size={15} />}
+            {streamEnabled ? <IconPause size={14} /> : <IconPlay size={14} />}
             <span>
-              {streamEnabled
-                ? 'Pause Stream (Zero Radio BW)'
-                : 'Resume Video Stream'}
+              {streamEnabled ? 'Pause Stream' : 'Resume Stream'}
             </span>
           </button>
 
@@ -687,28 +491,28 @@ export function CaptureStreamTab({
             }
             label={
               !streamEnabled
-                ? 'STREAM PAUSED (0 kbps)'
-                : `${Math.round(camera.estimated_bitrate_kbps)} kbps (Rig ${Math.round(totalBandwidthKbps)} / ${bandwidthCapKbps} kbps)`
+                ? 'PAUSED (0 kbps)'
+                : `${Math.round(camera.estimated_bitrate_kbps)} kbps (Rig ${Math.round(totalBandwidthKbps)}/${bandwidthCapKbps})`
             }
           />
         </div>
 
-        <span className="field-hint">
-          {streamEnabled
-            ? 'Pausing or shrinking dashboard JPEG video saves FMS radio bandwidth; AprilTag detection & NT4 publishing ALWAYS run at full sensor resolution.'
-            : 'Dashboard video is paused (~0 kbps radio use). AprilTag detection, pose fusion, and NetworkTables 4 publishing are still running live!'}
-        </span>
-
         <div className="field-group">
-          <div className="field-label">
-            <label htmlFor={scaleId}>Stream Resolution Scale</label>
+          <div className="field-label-group">
+            <span className="field-label-group-lead">
+              <label htmlFor={scaleId} className="field-label">Resolution Scale</label>
+              <span
+                className="label-help-tip"
+                title="Shrinks dashboard JPEG frames for FMS radio headroom. AprilTag detection and NT4 always run at full sensor resolution."
+                aria-label="Shrinks dashboard JPEG frames for FMS radio headroom. AprilTag detection and NT4 always run at full sensor resolution."
+              >
+                ?
+              </span>
+            </span>
             <output htmlFor={scaleId} className="mono">
               {Math.round(camera.stream.scale * 100)}%
             </output>
           </div>
-          <span className="field-hint">
-            Shrinks dashboard video frames to stay well under the FRC field radio cap.
-          </span>
           <select
             id={scaleId}
             className="field-select mono"
@@ -719,16 +523,16 @@ export function CaptureStreamTab({
             }
           >
             <option value="0.25">25% (Lowest bandwidth)</option>
-            <option value="0.5">50% (Recommended for field)</option>
+            <option value="0.5">50% (Field recommended)</option>
             <option value="0.75">75% (Pit tuning)</option>
-            <option value="1">100% (Full native preview)</option>
+            <option value="1">100% (Native preview)</option>
           </select>
         </div>
 
         <div className="grid-2">
           <div className="field-group">
-            <div className="field-label">
-              <label htmlFor={maxFpsId}>Max Stream FPS</label>
+            <div className="field-label-group">
+              <label htmlFor={maxFpsId} className="field-label">Max FPS</label>
               <output htmlFor={maxFpsId} className="mono">
                 {maxFpsDraft} fps
               </output>
@@ -769,8 +573,8 @@ export function CaptureStreamTab({
           </div>
 
           <div className="field-group">
-            <div className="field-label">
-              <label htmlFor={qualityId}>JPEG Quality</label>
+            <div className="field-label-group">
+              <label htmlFor={qualityId} className="field-label">JPEG Quality</label>
               <output htmlFor={qualityId} className="mono">
                 {qualityDraft}%
               </output>
@@ -810,7 +614,271 @@ export function CaptureStreamTab({
             />
           </div>
         </div>
+        <span className="field-hint">
+          {streamEnabled
+            ? 'Detection & NT4 always run at full sensor resolution.'
+            : 'Video paused (~0 kbps); detection & NT4 remain live.'}
+        </span>
       </fieldset>
+
+      {/* 3. Low-Frequency Collapsed Disclosures */}
+      <div className="stack-sm">
+        {/* Capture Mode & Hardware Readback */}
+        <details className="panel-disclosure">
+          <summary>
+            <span>Capture Mode &amp; Readback</span>
+            <span
+              className={`field-hint mono${modeHasIssue ? ' text-fault' : ''}`}
+              style={{marginInlineStart: 'auto'}}
+            >
+              {camera.negotiated_mode.width}&times;{camera.negotiated_mode.height} @ {Math.round(camera.actual_fps)} fps
+              {modeHasIssue ? ' · Check' : ''}
+            </span>
+          </summary>
+          <div className="panel-disclosure-body stack-sm">
+            <div className="field-group">
+              <div className="field-label-group">
+                <span className="field-label-group-lead">
+                  <label htmlFor={modeId} className="field-label">Requested Mode</label>
+                  <span
+                    className="label-help-tip"
+                    title={
+                      usingHardwareModes
+                        ? 'Queried directly from camera hardware (AVFoundation/V4L2). Changing resolution requires calibration for that WxH size.'
+                        : 'Changing resolution requires a calibration for that exact WxH size before 3D pose is trusted.'
+                    }
+                    aria-label="Changing resolution requires calibration for that exact WxH size before 3D pose is trusted."
+                  >
+                    ?
+                  </span>
+                </span>
+                <span className="badge badge-neutral">
+                  {usingHardwareModes
+                    ? `${availableModes.length} hw modes`
+                    : 'Presets'}
+                </span>
+              </div>
+              <select
+                id={modeId}
+                className="field-select mono"
+                disabled={disabled || busy}
+                value={hasCurrentInModes ? currentModeKey : 'custom'}
+                onChange={(e) => {
+                  const chosen = availableModes.find(
+                    (m) => modeOptionKey(m) === e.target.value,
+                  );
+                  if (chosen) {
+                    void runPatch({
+                      requested_mode: {
+                        width: chosen.width,
+                        height: chosen.height,
+                        fps: chosen.fps,
+                        format: chosen.format,
+                      },
+                    });
+                  }
+                }}
+              >
+                {!hasCurrentInModes && (
+                  <option value="custom">
+                    Current: {formatModeLabel(camera.requested_mode)}
+                  </option>
+                )}
+                {availableModes.map((m) => {
+                  const key = modeOptionKey(m);
+                  return (
+                    <option key={key} value={key}>
+                      {formatModeLabel(m)}
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
+
+            <table className="readback-table">
+              <thead>
+                <tr>
+                  <th scope="col">Parameter</th>
+                  <th scope="col">Requested</th>
+                  <th scope="col">Negotiated / Actual</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr className={resMismatch ? 'readback-mismatch' : undefined}>
+                  <td>Resolution</td>
+                  <td className="mono">
+                    {camera.requested_mode.width} x {camera.requested_mode.height}
+                  </td>
+                  <td className="mono">
+                    {camera.negotiated_mode.width} x {camera.negotiated_mode.height}
+                    {resMismatch ? ' (MISMATCH)' : ''}
+                  </td>
+                </tr>
+                <tr className={fpsMismatch ? 'readback-mismatch' : undefined}>
+                  <td>Frame Rate</td>
+                  <td className="mono">{camera.requested_mode.fps} fps</td>
+                  <td className="mono">
+                    {camera.actual_fps.toFixed(1)} fps (neg. {camera.negotiated_mode.fps})
+                    {fpsMismatch ? ' (DEGRADED)' : ''}
+                  </td>
+                </tr>
+                <tr className={fmtMismatch ? 'readback-mismatch' : undefined}>
+                  <td>Pixel Format</td>
+                  <td className="mono">{camera.requested_mode.format || '—'}</td>
+                  <td className="mono">{camera.negotiated_mode.format || '—'}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </details>
+
+        {/* Timestamp Latency Offset */}
+        <details className="panel-disclosure">
+          <summary>
+            <span>Timestamp Latency Offset</span>
+            <span className="field-hint mono" style={{marginInlineStart: 'auto'}}>
+              {currentLatencyOffsetMs.toFixed(1)} ms
+            </span>
+          </summary>
+          <div className="panel-disclosure-body">
+            <form onSubmit={handleLatencyOffsetSubmit} noValidate className="field-group">
+              <div className="field-label-group">
+                <span className="field-label-group-lead">
+                  <label htmlFor={latencyOffsetId} className="field-label">
+                    Manual Latency Offset (ms)
+                  </label>
+                  <span
+                    className="label-help-tip"
+                    title="Positive values subtract extra USB/ISP transport delay so published pose timestamps match true exposure midpoint."
+                    aria-label="Positive values subtract extra USB/ISP transport delay so published pose timestamps match true exposure midpoint."
+                  >
+                    ?
+                  </span>
+                </span>
+                <span className="badge badge-neutral mono">
+                  {currentLatencyOffsetMs.toFixed(1)} ms
+                </span>
+              </div>
+              <div className="row-wrap">
+                <input
+                  id={latencyOffsetId}
+                  name="latency_offset_ms"
+                  type="number"
+                  step="any"
+                  min={MIN_LATENCY_OFFSET_MS}
+                  max={MAX_LATENCY_OFFSET_MS}
+                  className="field-input field-input-mono"
+                  style={{flex: '1 1 120px'}}
+                  value={latencyOffsetDraft}
+                  aria-describedby={
+                    latencyOffsetError
+                      ? `${latencyOffsetHintId} ${latencyOffsetErrId}`
+                      : latencyOffsetHintId
+                  }
+                  aria-invalid={latencyOffsetError ? 'true' : undefined}
+                  disabled={disabled || busy}
+                  onChange={(e) => {
+                    setLatencyOffsetDraft(e.target.value);
+                    if (latencyOffsetError) setLatencyOffsetError(null);
+                  }}
+                />
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={disabled || busy}
+                >
+                  Apply Offset
+                </button>
+              </div>
+              <span id={latencyOffsetHintId} className="field-hint mono">
+                Range {MIN_LATENCY_OFFSET_MS} to +{MAX_LATENCY_OFFSET_MS} ms
+              </span>
+              {latencyOffsetError && (
+                <p
+                  id={latencyOffsetErrId}
+                  className="field-hint text-fault"
+                  role="alert"
+                >
+                  {latencyOffsetError}
+                </p>
+              )}
+            </form>
+          </div>
+        </details>
+
+        {/* Camera Identity & Power */}
+        <details className="panel-disclosure">
+          <summary>
+            <span>Camera Identity &amp; Power</span>
+            <span className="field-hint mono" style={{marginInlineStart: 'auto'}}>
+              {camera.stable_key}
+            </span>
+          </summary>
+          <div className="panel-disclosure-body stack-sm">
+            <form onSubmit={handleRenameSubmit} className="field-group">
+              <div className="field-label-group">
+                <span className="field-label-group-lead">
+                  <label htmlFor={nameId} className="field-label">Camera Name</label>
+                  <span
+                    className="label-help-tip"
+                    title={`Hardware binding stays locked to stable key ${camera.stable_key}${camera.usb_port && camera.usb_port !== camera.stable_key ? ` (${camera.usb_port})` : ''}.`}
+                    aria-label={`Hardware binding stays locked to stable key ${camera.stable_key}.`}
+                  >
+                    ?
+                  </span>
+                </span>
+              </div>
+              <div className="row-wrap">
+                <input
+                  id={nameId}
+                  type="text"
+                  className="field-input"
+                  style={{flex: '1 1 140px'}}
+                  value={nameInput}
+                  disabled={disabled || busy}
+                  onChange={(e) => setNameInput(e.target.value)}
+                />
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={disabled || busy || nameInput.trim() === '' || nameInput.trim() === camera.name}
+                >
+                  Rename
+                </button>
+              </div>
+              <span className="field-hint mono">
+                Key: {camera.stable_key}
+                {camera.usb_port && camera.usb_port !== camera.stable_key
+                  ? ` · ${camera.usb_port}`
+                  : ''}
+              </span>
+            </form>
+
+            <div className="btn-row-split">
+              <button
+                type="button"
+                className="btn btn-compact"
+                disabled={disabled || busy}
+                aria-pressed={camera.enabled}
+                onClick={() => void runPatch({enabled: !camera.enabled})}
+              >
+                {camera.enabled ? <IconCamera size={14} /> : <IconCameraOff size={14} />}
+                <span>{camera.enabled ? 'Disable Camera' : 'Enable Camera'}</span>
+              </button>
+
+              <button
+                type="button"
+                className="btn btn-compact"
+                disabled={disabled}
+                onClick={onOpenCopyDialog}
+              >
+                <IconCopy size={14} />
+                <span>Copy Settings…</span>
+              </button>
+            </div>
+          </div>
+        </details>
+      </div>
     </div>
   );
 }

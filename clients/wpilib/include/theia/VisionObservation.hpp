@@ -66,7 +66,8 @@ constexpr std::string_view ObservationSourceToString(
 
 // Atomic 134-byte packed WPILib NT4 struct matching Theia's
 // `struct:VisionObservation` schema. All poses are field-relative in WPILib
-// NWU coordinates (+X forward, +Y left, +Z up) and timestamps are in robot
+// 2027 NWU field-center coordinates (origin at field center, +X toward Blue
+// alliance wall, +Y left when facing +X, +Z up) and timestamps are in robot
 // NT4 server clock microseconds (synchronized via 5-sample median RTT).
 struct VisionObservation {
   static constexpr size_t kMaxTags = 8;

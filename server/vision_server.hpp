@@ -97,7 +97,6 @@ struct ServerConfig {
   bool load_persisted_config{true};
   bool demo_mode{true};
   int demo_camera_count{kDefaultDemoCameraCount};
-  bool demo_objects_enabled{true};
   std::string camera_device;  // Empty in demo mode (or enumerate all live cams)
   std::string camera_name{"front-left"};
   std::filesystem::path replay_dir;  // Non-empty enables match-recording replay mode
@@ -237,7 +236,6 @@ class VisionServer {
     bool alive{true};
     std::shared_ptr<nt4::NetworkTablesAdapter> nt4;
     std::shared_ptr<FrameRecorder> recorder;
-    std::atomic<bool> demo_objects_enabled{true};
     std::atomic<bool> auto_record{false};
     ClockFn clock_fn;
 

@@ -553,13 +553,9 @@ bool PassesPoseSanityGates(const gpu_apriltags::SE3& T_field_robot,
       return false;
     }
   }
-  if (bounds.check_field_bounds) {
-    if (p2.x_m < -bounds.field_margin_m ||
-        p2.x_m > layout.length_m + bounds.field_margin_m ||
-        p2.y_m < -bounds.field_margin_m ||
-        p2.y_m > layout.width_m + bounds.field_margin_m) {
-      return false;
-    }
+  if (bounds.check_field_bounds &&
+      !layout.IsPointInsideField(p2.x_m, p2.y_m, bounds.field_margin_m)) {
+    return false;
   }
   if (bounds.max_robot_z_m > 0.0 &&
       std::abs(p3.z_m - bounds.floor_z_m) > bounds.max_robot_z_m) {

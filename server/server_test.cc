@@ -423,6 +423,18 @@ TEST(VisionServerTest, MultiCamJpegVis2PersistenceHotplugAndFaults) {
 
   ASSERT_EQ(state["cameras"].size(), 2u);
   EXPECT_TRUE(state["demo_mode"].get<bool>());
+  EXPECT_FALSE(state.contains("demo_objects_enabled"));
+  for (const auto& cam : state["cameras"]) {
+    ASSERT_FALSE(cam["latest_result"].is_null());
+    ASSERT_TRUE(cam["latest_result"]["objects"].is_array());
+    EXPECT_TRUE(cam["latest_result"]["objects"].empty());
+  }
+  {
+    auto legacy_resp = DoHttp(port, "GET", "/api/status");
+    ASSERT_EQ(legacy_resp.status, 200);
+    const auto legacy = nlohmann::json::parse(legacy_resp.body);
+    EXPECT_FALSE(legacy.contains("demo_objects_enabled"));
+  }
   EXPECT_FALSE(state["match_lock"].get<bool>());
   EXPECT_FALSE(state["unsaved_changes"].get<bool>());
   EXPECT_TRUE(state["fusion"]["valid"].get<bool>());
@@ -2079,6 +2091,7 @@ TEST(VisionServerTest, GyroPriorMidpointLookupWithExposureAndLatencyOffset) {
   layout.name = "Single Tag Midpoint Field";
   layout.length_m = 16.54;
   layout.width_m = 8.07;
+  layout.origin_convention = FieldOriginConvention::kBlueWallLegacy;
   {
     const auto R_wpi_at = WpilibTagFromAprilTagFrame();
     const auto T_wpi =
@@ -2094,6 +2107,7 @@ TEST(VisionServerTest, GyroPriorMidpointLookupWithExposureAndLatencyOffset) {
   }
   const std::string layout_json = R"({
     "name": "Single Tag Midpoint Field",
+    "origin": "blue_wall",
     "field": {"length": 16.54, "width": 8.07},
     "tags": [
       {"ID": 1, "pose": {"translation": {"x": 5.5, "y": 4.0, "z": 0.90}, "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}}
@@ -3648,7 +3662,6 @@ TEST(VisionServerTest, SwapPipelineStagesViaHttpConfigEmitsColorAndMlObjectsAndP
   cfg.port = 0;
   cfg.demo_mode = true;
   cfg.demo_camera_count = 1;
-  cfg.demo_objects_enabled = false;
   cfg.fps = 30.0;
   cfg.config_path = tmp_root / "cfg.json";
   cfg.record_dir = tmp_root / "rec";
@@ -3673,10 +3686,20 @@ TEST(VisionServerTest, SwapPipelineStagesViaHttpConfigEmitsColorAndMlObjectsAndP
       std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
     ASSERT_EQ(st["cameras"].size(), 1u);
+    ASSERT_GE(st["cameras"][0]["frames_processed"].get<uint64_t>(), 1u);
     EXPECT_FALSE(st["replay_mode"].get<bool>());
+    EXPECT_FALSE(st.contains("demo_objects_enabled"));
+    {
+      auto legacy_resp = DoHttp(port, "GET", "/api/status");
+      ASSERT_EQ(legacy_resp.status, 200);
+      const auto legacy = nlohmann::json::parse(legacy_resp.body);
+      EXPECT_FALSE(legacy.contains("demo_objects_enabled"));
+    }
     const std::string key0 = st["cameras"][0]["stable_key"].get<std::string>();
     ASSERT_EQ(st["cameras"][0]["pipeline_stages"].size(), 1u);
     EXPECT_EQ(st["cameras"][0]["pipeline_stages"][0]["kind"], "apriltag");
+    ASSERT_FALSE(st["cameras"][0]["latest_result"].is_null());
+    ASSERT_TRUE(st["cameras"][0]["latest_result"]["objects"].is_array());
     EXPECT_TRUE(st["cameras"][0]["latest_result"]["objects"].empty());
 
     // Invalid pipeline_stages payloads must fail closed with HTTP 400.
@@ -8768,6 +8791,122 @@ TEST(VisionServerTest,
   nlohmann::json disk_json;
   { std::ifstream(cfg.config_path) >> disk_json; }
   ASSERT_TRUE(disk_json.at("cameras").at(key).at("calibrations").contains("640x480"));
+
+  srv.Stop();
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(VisionServerTest, LayoutPresetsAndFieldOriginImageMetadata) {
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() /
+      ("vision_server_layout_2027_test_" +
+       std::to_string(static_cast<long>(::getpid())));
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  const auto web_dir = tmp_dir / "web";
+  std::filesystem::create_directories(web_dir / "assets");
+  {
+    std::ofstream(web_dir / "assets" / "2026-rebuilt.webp", std::ios::binary)
+        << "RIFF\x00\x00\x00\x00WEBP";
+  }
+
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = true;
+  cfg.demo_camera_count = 2;
+  cfg.width = 640;
+  cfg.height = 360;
+  cfg.fps = 20.0;
+  cfg.web_dir = web_dir;
+  cfg.record_dir = tmp_dir / "rec";
+  cfg.config_path = tmp_dir / "cfg.json";
+  cfg.load_persisted_config = false;
+  cfg.nt4_config.enabled = false;
+
+  VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+  ASSERT_NE(port, 0);
+
+  // 1. Default demo layout is 2026 Rebuilt Welded (WPILib 2027 field-center).
+  const auto st0_resp = DoHttp(port, "GET", "/api/state");
+  ASSERT_EQ(st0_resp.status, 200);
+  const auto st0 = nlohmann::json::parse(st0_resp.body);
+  ASSERT_TRUE(st0.contains("field"));
+  const auto& f0 = st0["field"];
+  EXPECT_EQ(f0.at("origin_convention").get<std::string>(), "field_center");
+  EXPECT_NEAR(f0.at("length_m").get<double>(), 16.541, 1e-4);
+  EXPECT_NEAR(f0.at("width_m").get<double>(), 8.069, 1e-4);
+  ASSERT_TRUE(f0.at("field_image").is_object());
+  EXPECT_EQ(f0["field_image"].at("path").get<std::string>(),
+            "2026-rebuilt.png");
+  EXPECT_EQ(f0["field_image"].at("top_px").get<int>(), 121);
+  EXPECT_EQ(f0["field_image"].at("left_px").get<int>(), 254);
+  EXPECT_EQ(f0["field_image"].at("bottom_px").get<int>(), 1917);
+  EXPECT_EQ(f0["field_image"].at("right_px").get<int>(), 3951);
+  const std::string welded_sha = f0.at("layout_sha256").get<std::string>();
+  EXPECT_EQ(welded_sha,
+            "4c4c06762ae2bf86d5c0cd476f19bd0ee736b00d666c774a89b3f29dde4814bb");
+
+  // 1b. Static .webp field graphic is served with Content-Type: image/webp.
+  const auto webp_resp = DoHttp(port, "GET", "/assets/2026-rebuilt.webp");
+  ASSERT_EQ(webp_resp.status, 200);
+  EXPECT_NE(webp_resp.headers.find("Content-Type: image/webp"),
+            std::string::npos)
+      << webp_resp.headers;
+
+  // 2. Switch to 2026-rebuilt-andymark preset via POST /api/layout.
+  const auto am_resp = DoHttp(port, "POST", "/api/layout",
+                              R"({"preset":"2026-rebuilt-andymark"})");
+  ASSERT_EQ(am_resp.status, 200) << am_resp.body;
+  const auto am = nlohmann::json::parse(am_resp.body);
+  const auto& f_am = am.at("field");
+  EXPECT_EQ(f_am.at("name").get<std::string>(), "2026 FRC Rebuilt AndyMark");
+  EXPECT_EQ(f_am.at("origin_convention").get<std::string>(), "field_center");
+  EXPECT_NEAR(f_am.at("length_m").get<double>(), 16.518, 1e-4);
+  EXPECT_NEAR(f_am.at("width_m").get<double>(), 8.043, 1e-4);
+  ASSERT_TRUE(f_am.at("field_image").is_object());
+  EXPECT_EQ(f_am["field_image"].at("path").get<std::string>(),
+            "2026-rebuilt.png");
+  EXPECT_EQ(f_am["field_image"].at("top_px").get<int>(), 121);
+  EXPECT_EQ(f_am["field_image"].at("left_px").get<int>(), 254);
+  EXPECT_EQ(f_am["field_image"].at("bottom_px").get<int>(), 1917);
+  EXPECT_EQ(f_am["field_image"].at("right_px").get<int>(), 3951);
+  const std::string andymark_sha = f_am.at("layout_sha256").get<std::string>();
+  EXPECT_EQ(andymark_sha,
+            "8e2f4e9809b668ac58515ebf2c1252f6b311e6b8fcd12300358201554570de19");
+  EXPECT_NE(andymark_sha, welded_sha);
+
+  // Confirm GET /api/state persists the active AndyMark layout & metadata.
+  const auto st1_resp = DoHttp(port, "GET", "/api/state");
+  ASSERT_EQ(st1_resp.status, 200);
+  const auto st1 = nlohmann::json::parse(st1_resp.body);
+  EXPECT_EQ(st1["field"].at("layout_sha256").get<std::string>(), andymark_sha);
+  EXPECT_EQ(st1["field"].at("origin_convention").get<std::string>(),
+            "field_center");
+  ASSERT_TRUE(st1["field"].at("field_image").is_object());
+
+  // 3. Switch to demo-arena -> legacy blue_wall origin & null field_image.
+  const auto demo_resp =
+      DoHttp(port, "POST", "/api/layout", R"({"preset":"demo-arena"})");
+  ASSERT_EQ(demo_resp.status, 200) << demo_resp.body;
+  const auto demo = nlohmann::json::parse(demo_resp.body);
+  EXPECT_EQ(demo["field"].at("origin_convention").get<std::string>(),
+            "blue_wall");
+  EXPECT_TRUE(demo["field"].at("field_image").is_null());
+
+  // 4. Invalid origin or malformed field-image fails closed with HTTP 400.
+  const auto bad_origin_resp = DoHttp(
+      port, "POST", "/api/layout",
+      R"({"origin":"invalid_origin","field-dimensions":{"length":16.5,"width":8.0},"field-tags":[{"ID":1,"pose":{"translation":{"x":0,"y":0,"z":1},"rotation":{"quaternion":{"W":1,"X":0,"Y":0,"Z":0}}}}]})");
+  EXPECT_EQ(bad_origin_resp.status, 400);
+
+  const auto bad_img_resp = DoHttp(
+      port, "POST", "/api/layout",
+      R"({"field-image":{"path":"bad.png","top":500,"left":100,"bottom":200,"right":300},"field-dimensions":{"length":16.5,"width":8.0},"field-tags":[{"ID":1,"pose":{"translation":{"x":0,"y":0,"z":1},"rotation":{"quaternion":{"W":1,"X":0,"Y":0,"Z":0}}}}]})");
+  EXPECT_EQ(bad_img_resp.status, 400);
 
   srv.Stop();
   std::filesystem::remove_all(tmp_dir);

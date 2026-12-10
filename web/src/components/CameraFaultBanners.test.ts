@@ -1,8 +1,11 @@
+import {createElement} from 'react';
+import {renderToStaticMarkup} from 'react-dom/server';
 import {describe, expect, it} from 'vitest';
 import {
   collectCameraAlerts,
   formatFrameAge,
   getCameraStatusDisplay,
+  StatusBadge,
 } from './CameraFaultBanners';
 import type {CameraState} from '../types';
 
@@ -300,5 +303,29 @@ describe('CameraFaultBanners paused-stream & unknown-status trust signals', () =
     expect(formatFrameAge(999.6, true, 2)).toBe('1.00 s');
     expect(formatFrameAge(2450, true, 1)).toBe('2.5 s');
     expect(formatFrameAge(2450, true, 2)).toBe('2.45 s');
+  });
+
+  it('renders calm quiet-dot StatusBadge for nominal ok states and icon-backed badges for warn/fault', () => {
+    const okHtml = renderToStaticMarkup(
+      createElement(StatusBadge, {severity: 'ok', label: 'LIVE'}),
+    );
+    expect(okHtml).toContain('badge badge-ok');
+    expect(okHtml).toContain('status-dot status-dot-ok');
+    expect(okHtml).toContain('LIVE');
+    expect(okHtml).not.toContain('<svg');
+
+    const warnHtml = renderToStaticMarkup(
+      createElement(StatusBadge, {severity: 'warn', label: 'DEGRADED'}),
+    );
+    expect(warnHtml).toContain('badge badge-warn');
+    expect(warnHtml).toContain('<svg');
+    expect(warnHtml).toContain('DEGRADED');
+
+    const faultHtml = renderToStaticMarkup(
+      createElement(StatusBadge, {severity: 'fault', label: 'STALE / FROZEN'}),
+    );
+    expect(faultHtml).toContain('badge badge-fault');
+    expect(faultHtml).toContain('<svg');
+    expect(faultHtml).toContain('STALE / FROZEN');
   });
 });

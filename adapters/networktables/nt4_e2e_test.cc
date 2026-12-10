@@ -2601,10 +2601,12 @@ TEST(Nt4E2eTest, Nt4StartupOrderAndHealthSetsStickinessAcrossReconfigure) {
 }
 
 TEST(Nt4E2eTest, ClosedLoopSimRobotPoseDrivesSyntheticCamerasAndFusedOutput) {
+  // WPILib 2027 field-center origin poses in the Red alliance zone
+  // (facing Red Hub tags 9/10 and backed by Red Wall tags 15/16).
   const Pose3d pose_a =
-      Pose3d::FromSE3(MakeFieldRobotPose(2.15, 4.05, 0.08, 0.0));
+      Pose3d::FromSE3(MakeFieldRobotPose(-6.12, -0.02, 0.08, 0.0));
   const Pose3d pose_b =
-      Pose3d::FromSE3(MakeFieldRobotPose(2.65, 3.80, -0.10, 0.0));
+      Pose3d::FromSE3(MakeFieldRobotPose(-5.62, 0.23, -0.10, 0.0));
 
   MockRobotNt4Server mock_robot(0LL, 0.08);
   mock_robot.SetSimRobotPose(pose_a);

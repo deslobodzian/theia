@@ -5,6 +5,7 @@
 #include <fstream>
 #include <future>
 #include <gtest/gtest.h>
+#include <limits>
 #include <thread>
 #include <vector>
 
@@ -68,15 +69,217 @@ TEST(FrameTest, FormatConversionAndMailbox) {
   EXPECT_EQ(latest->width(), 2u);
 }
 
-TEST(FieldLayoutTest, Loads2026WeldedJson) {
-  FieldLayout layout;
+TEST(FieldLayoutTest, Loads2026WeldedAndAndyMark2027FieldCenterAndBounds) {
+  FieldLayout welded;
   std::string err;
   ASSERT_TRUE(LoadFieldLayoutFromFile("core/data/2026-rebuilt-welded.json",
-                                      0.1651, &layout, &err))
+                                      kFrcAprilTagSizeM, &welded, &err))
       << err;
-  EXPECT_GT(layout.tags.size(), 10u);
-  EXPECT_NEAR(layout.length_m, 16.541, 0.05);
-  EXPECT_NE(layout.FindTag(1), nullptr);
+  EXPECT_EQ(welded.tags.size(), 32u);
+  EXPECT_NEAR(welded.length_m, 16.541, 1e-6);
+  EXPECT_NEAR(welded.width_m, 8.069, 1e-6);
+  EXPECT_EQ(welded.origin_convention, FieldOriginConvention::kFieldCenter2027);
+  EXPECT_EQ(FieldOriginConventionToString(welded.origin_convention),
+            "field_center");
+  EXPECT_NEAR(welded.min_x_m(), -0.5 * 16.541, 1e-9);
+  EXPECT_NEAR(welded.max_x_m(), 0.5 * 16.541, 1e-9);
+  EXPECT_NEAR(welded.min_y_m(), -0.5 * 8.069, 1e-9);
+  EXPECT_NEAR(welded.max_y_m(), 0.5 * 8.069, 1e-9);
+  ASSERT_TRUE(welded.field_image.has_value());
+  EXPECT_TRUE(welded.field_image->valid());
+  EXPECT_EQ(welded.field_image->path, "2026-rebuilt.png");
+  EXPECT_EQ(welded.field_image->top_px, 121);
+  EXPECT_EQ(welded.field_image->left_px, 254);
+  EXPECT_EQ(welded.field_image->bottom_px, 1917);
+  EXPECT_EQ(welded.field_image->right_px, 3951);
+
+  const FieldTag* welded_tag1 = welded.FindTag(1);
+  const FieldTag* welded_tag15 = welded.FindTag(15);
+  const FieldTag* welded_tag31 = welded.FindTag(31);
+  ASSERT_NE(welded_tag1, nullptr);
+  ASSERT_NE(welded_tag15, nullptr);
+  ASSERT_NE(welded_tag31, nullptr);
+  EXPECT_LT(welded_tag1->wpi_pose.x_m, 0.0);
+  EXPECT_LT(welded_tag1->wpi_pose.y_m, 0.0);
+  EXPECT_LT(welded_tag15->wpi_pose.x_m, -8.0);
+  EXPECT_GT(welded_tag31->wpi_pose.x_m, 8.0);
+  for (const auto& tag : welded.tags) {
+    EXPECT_TRUE(welded.IsPointInsideField(tag.wpi_pose.x_m, tag.wpi_pose.y_m))
+        << "tag " << tag.id << " outside welded field bounds";
+  }
+
+  FieldLayout andymark;
+  err.clear();
+  ASSERT_TRUE(LoadFieldLayoutFromFile("core/data/2026-rebuilt-andymark.json",
+                                      kFrcAprilTagSizeM, &andymark, &err))
+      << err;
+  EXPECT_EQ(andymark.tags.size(), 32u);
+  EXPECT_NEAR(andymark.length_m, 16.518, 1e-6);
+  EXPECT_NEAR(andymark.width_m, 8.043, 1e-6);
+  EXPECT_EQ(andymark.origin_convention,
+            FieldOriginConvention::kFieldCenter2027);
+  ASSERT_TRUE(andymark.field_image.has_value());
+  EXPECT_TRUE(andymark.field_image->valid());
+  EXPECT_EQ(andymark.field_image->path, "2026-rebuilt.png");
+  EXPECT_EQ(andymark.field_image->top_px, 121);
+  EXPECT_EQ(andymark.field_image->left_px, 254);
+  EXPECT_EQ(andymark.field_image->bottom_px, 1917);
+  EXPECT_EQ(andymark.field_image->right_px, 3951);
+  EXPECT_NE(andymark.layout_sha256(), welded.layout_sha256());
+
+  const FieldTag* am_tag15 = andymark.FindTag(15);
+  const FieldTag* am_tag31 = andymark.FindTag(31);
+  ASSERT_NE(am_tag15, nullptr);
+  ASSERT_NE(am_tag31, nullptr);
+  EXPECT_LT(am_tag15->wpi_pose.x_m, -8.0);
+  EXPECT_GT(am_tag31->wpi_pose.x_m, 8.0);
+  for (const auto& tag : andymark.tags) {
+    EXPECT_TRUE(
+        andymark.IsPointInsideField(tag.wpi_pose.x_m, tag.wpi_pose.y_m))
+        << "tag " << tag.id << " outside andymark field bounds";
+  }
+
+  // IsPointInsideField bounds, margin, non-finite, and disabled-dims checks.
+  EXPECT_TRUE(welded.IsPointInsideField(-6.22, -0.06, 0.0));
+  EXPECT_TRUE(welded.IsPointInsideField(0.0, 0.0, 0.0));
+  EXPECT_FALSE(welded.IsPointInsideField(-8.30, 0.0, 0.0));
+  EXPECT_TRUE(welded.IsPointInsideField(-8.30, 0.0, 0.5));
+  EXPECT_FALSE(welded.IsPointInsideField(-8.80, 0.0, 0.5));
+  EXPECT_FALSE(welded.IsPointInsideField(8.80, 0.0, 0.5));
+  EXPECT_FALSE(welded.IsPointInsideField(0.0, -4.60, 0.5));
+  EXPECT_FALSE(welded.IsPointInsideField(0.0, 4.60, 0.5));
+  EXPECT_FALSE(welded.IsPointInsideField(
+      std::numeric_limits<double>::quiet_NaN(), 0.0, 0.5));
+  EXPECT_FALSE(welded.IsPointInsideField(
+      0.0, std::numeric_limits<double>::infinity(), 0.5));
+  EXPECT_FALSE(welded.IsPointInsideField(
+      0.0, 0.0, std::numeric_limits<double>::quiet_NaN()));
+  // Negative margin is clamped to 0.0 (never shrinks inside exact bounds).
+  EXPECT_TRUE(welded.IsPointInsideField(welded.min_x_m(), welded.min_y_m(),
+                                        -1.0));
+
+  FieldLayout disabled_bounds = welded;
+  disabled_bounds.length_m = 0.0;
+  EXPECT_TRUE(disabled_bounds.IsPointInsideField(1000.0, -1000.0, 0.0));
+  EXPECT_FALSE(disabled_bounds.IsPointInsideField(
+      std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0));
+}
+
+TEST(FieldLayoutTest, OriginConventionParsingInferenceAndFieldImageFailClosed) {
+  FieldOriginConvention parsed_conv = FieldOriginConvention::kBlueWallLegacy;
+  EXPECT_TRUE(ParseFieldOriginConvention("field_center", &parsed_conv));
+  EXPECT_EQ(parsed_conv, FieldOriginConvention::kFieldCenter2027);
+  EXPECT_TRUE(ParseFieldOriginConvention("blue_wall", &parsed_conv));
+  EXPECT_EQ(parsed_conv, FieldOriginConvention::kBlueWallLegacy);
+  EXPECT_FALSE(ParseFieldOriginConvention("", &parsed_conv));
+  EXPECT_FALSE(ParseFieldOriginConvention("red_wall", &parsed_conv));
+  EXPECT_FALSE(ParseFieldOriginConvention("FIELD_CENTER", &parsed_conv));
+  EXPECT_FALSE(ParseFieldOriginConvention("field_center", nullptr));
+
+  // Built-in Demo Arena explicitly uses legacy Blue-Wall origin.
+  const FieldLayout demo = MakeDefaultDemoFieldLayout(kFrcAprilTagSizeM);
+  EXPECT_EQ(demo.origin_convention, FieldOriginConvention::kBlueWallLegacy);
+  EXPECT_EQ(FieldOriginConventionToString(demo.origin_convention), "blue_wall");
+  EXPECT_DOUBLE_EQ(demo.min_x_m(), 0.0);
+  EXPECT_DOUBLE_EQ(demo.max_x_m(), demo.length_m);
+  EXPECT_DOUBLE_EQ(demo.min_y_m(), 0.0);
+  EXPECT_DOUBLE_EQ(demo.max_y_m(), demo.width_m);
+  EXPECT_FALSE(demo.field_image.has_value());
+
+  // Legacy Blue-Wall layout auto-detected when tags exceed half-extents.
+  const std::string legacy_blue_wall_json = R"({
+    "name": "Legacy Blue Wall",
+    "field-dimensions": {"length": 16.541, "width": 8.069},
+    "field-tags": [
+      {"ID": 1, "pose": {"translation": {"x": 15.0, "y": 5.5, "z": 1.0},
+                         "rotation": {"quaternion": {"W": 1.0, "X": 0.0, "Y": 0.0, "Z": 0.0}}}}
+    ]
+  })";
+  FieldLayout out;
+  std::string err;
+  ASSERT_TRUE(LoadFieldLayoutFromJson(legacy_blue_wall_json, kFrcAprilTagSizeM,
+                                      &out, &err))
+      << err;
+  EXPECT_EQ(out.origin_convention, FieldOriginConvention::kBlueWallLegacy);
+  EXPECT_FALSE(out.field_image.has_value());
+
+  // Explicit "origin" overrides tag-based inference in both directions.
+  const std::string explicit_center_json = R"({
+    "name": "Explicit Center",
+    "origin": "field_center",
+    "field-dimensions": {"length": 16.541, "width": 8.069},
+    "field-tags": [
+      {"ID": 1, "pose": {"translation": {"x": 10.0, "y": 5.0, "z": 1.0},
+                         "rotation": {"quaternion": {"W": 1.0, "X": 0.0, "Y": 0.0, "Z": 0.0}}}}
+    ]
+  })";
+  ASSERT_TRUE(LoadFieldLayoutFromJson(explicit_center_json, kFrcAprilTagSizeM,
+                                      &out, &err))
+      << err;
+  EXPECT_EQ(out.origin_convention, FieldOriginConvention::kFieldCenter2027);
+
+  const std::string explicit_blue_json = R"({
+    "name": "Explicit Blue",
+    "origin": "blue_wall",
+    "field-dimensions": {"length": 16.541, "width": 8.069},
+    "field-tags": [
+      {"ID": 1, "pose": {"translation": {"x": 1.0, "y": 1.0, "z": 1.0},
+                         "rotation": {"quaternion": {"W": 1.0, "X": 0.0, "Y": 0.0, "Z": 0.0}}}}
+    ]
+  })";
+  ASSERT_TRUE(
+      LoadFieldLayoutFromJson(explicit_blue_json, kFrcAprilTagSizeM, &out, &err))
+      << err;
+  EXPECT_EQ(out.origin_convention, FieldOriginConvention::kBlueWallLegacy);
+
+  // Ambiguous positive-only tags inside [-L/2, L/2] x [-W/2, W/2] default to 2027.
+  const std::string positive_center_json = R"({
+    "name": "Positive Inside Center",
+    "field-dimensions": {"length": 16.541, "width": 8.069},
+    "field-tags": [
+      {"ID": 1, "pose": {"translation": {"x": 2.0, "y": 1.0, "z": 1.0},
+                         "rotation": {"quaternion": {"W": 1.0, "X": 0.0, "Y": 0.0, "Z": 0.0}}}}
+    ]
+  })";
+  ASSERT_TRUE(LoadFieldLayoutFromJson(positive_center_json, kFrcAprilTagSizeM,
+                                      &out, &err))
+      << err;
+  EXPECT_EQ(out.origin_convention, FieldOriginConvention::kFieldCenter2027);
+
+  // Fail-closed on invalid "origin" values.
+  const std::vector<std::string> bad_origin_jsons = {
+      R"({"origin":"red_wall","field-dimensions":{"length":16.5,"width":8.0},"field-tags":[{"ID":1,"pose":{"translation":{"x":0,"y":0,"z":1},"rotation":{"quaternion":{"W":1,"X":0,"Y":0,"Z":0}}}}]})",
+      R"({"origin":"","field-dimensions":{"length":16.5,"width":8.0},"field-tags":[{"ID":1,"pose":{"translation":{"x":0,"y":0,"z":1},"rotation":{"quaternion":{"W":1,"X":0,"Y":0,"Z":0}}}}]})",
+      R"({"origin":2027,"field-dimensions":{"length":16.5,"width":8.0},"field-tags":[{"ID":1,"pose":{"translation":{"x":0,"y":0,"z":1},"rotation":{"quaternion":{"W":1,"X":0,"Y":0,"Z":0}}}}]})",
+      R"({"origin":null,"field-dimensions":{"length":16.5,"width":8.0},"field-tags":[{"ID":1,"pose":{"translation":{"x":0,"y":0,"z":1},"rotation":{"quaternion":{"W":1,"X":0,"Y":0,"Z":0}}}}]})",
+  };
+  for (const auto& j : bad_origin_jsons) {
+    err.clear();
+    EXPECT_FALSE(LoadFieldLayoutFromJson(j, kFrcAprilTagSizeM, &out, &err))
+        << "Expected rejection for: " << j;
+    EXPECT_FALSE(err.empty());
+  }
+
+  // Fail-closed on malformed "field-image" payloads.
+  const std::vector<std::string> bad_image_jsons = {
+      R"({"field-image":"2026-rebuilt.png","field-tags":[{"ID":1,"pose":{"translation":{"x":0,"y":0,"z":1},"rotation":{"quaternion":{"W":1,"X":0,"Y":0,"Z":0}}}}]})",
+      R"({"field-image":null,"field-tags":[{"ID":1,"pose":{"translation":{"x":0,"y":0,"z":1},"rotation":{"quaternion":{"W":1,"X":0,"Y":0,"Z":0}}}}]})",
+      R"({"field-image":{"path":"","top":10,"left":10,"bottom":20,"right":30},"field-tags":[{"ID":1,"pose":{"translation":{"x":0,"y":0,"z":1},"rotation":{"quaternion":{"W":1,"X":0,"Y":0,"Z":0}}}}]})",
+      R"({"field-image":{"top":10,"left":10,"bottom":20,"right":30},"field-tags":[{"ID":1,"pose":{"translation":{"x":0,"y":0,"z":1},"rotation":{"quaternion":{"W":1,"X":0,"Y":0,"Z":0}}}}]})",
+      R"({"field-image":{"path":"f.png","top":10,"left":10,"bottom":20},"field-tags":[{"ID":1,"pose":{"translation":{"x":0,"y":0,"z":1},"rotation":{"quaternion":{"W":1,"X":0,"Y":0,"Z":0}}}}]})",
+      R"({"field-image":{"path":"f.png","top":10.5,"left":10,"bottom":20,"right":30},"field-tags":[{"ID":1,"pose":{"translation":{"x":0,"y":0,"z":1},"rotation":{"quaternion":{"W":1,"X":0,"Y":0,"Z":0}}}}]})",
+      R"({"field-image":{"path":"f.png","top":-1,"left":10,"bottom":20,"right":30},"field-tags":[{"ID":1,"pose":{"translation":{"x":0,"y":0,"z":1},"rotation":{"quaternion":{"W":1,"X":0,"Y":0,"Z":0}}}}]})",
+      R"({"field-image":{"path":"f.png","top":10,"left":-1,"bottom":20,"right":30},"field-tags":[{"ID":1,"pose":{"translation":{"x":0,"y":0,"z":1},"rotation":{"quaternion":{"W":1,"X":0,"Y":0,"Z":0}}}}]})",
+      R"({"field-image":{"path":"f.png","top":10,"left":30,"bottom":20,"right":30},"field-tags":[{"ID":1,"pose":{"translation":{"x":0,"y":0,"z":1},"rotation":{"quaternion":{"W":1,"X":0,"Y":0,"Z":0}}}}]})",
+      R"({"field-image":{"path":"f.png","top":20,"left":10,"bottom":20,"right":30},"field-tags":[{"ID":1,"pose":{"translation":{"x":0,"y":0,"z":1},"rotation":{"quaternion":{"W":1,"X":0,"Y":0,"Z":0}}}}]})",
+      R"({"field-image":{"path":"f.png","top":25,"left":10,"bottom":20,"right":30},"field-tags":[{"ID":1,"pose":{"translation":{"x":0,"y":0,"z":1},"rotation":{"quaternion":{"W":1,"X":0,"Y":0,"Z":0}}}}]})",
+  };
+  for (const auto& j : bad_image_jsons) {
+    err.clear();
+    EXPECT_FALSE(LoadFieldLayoutFromJson(j, kFrcAprilTagSizeM, &out, &err))
+        << "Expected rejection for: " << j;
+    EXPECT_FALSE(err.empty());
+  }
 }
 
 TEST(PipelineTest, RenderDetectAndLocalizeEndToEndGpuAndCpu) {

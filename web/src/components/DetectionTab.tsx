@@ -193,12 +193,18 @@ export function DetectionTab({
         <legend>AprilTag Detector Engine</legend>
 
         <div className="field-group">
-          <label htmlFor={backendId} className="field-label">
-            Compute Backend
-          </label>
-          <span className="field-hint">
-            Chooses whether tag detection runs on the Mac mini Apple Metal GPU or CPU cores.
-          </span>
+          <div className="field-label-group">
+            <span className="field-label-group-lead">
+              <label htmlFor={backendId} className="field-label">Compute Backend</label>
+              <span
+                className="label-help-tip"
+                title="Selects whether AprilTag detection runs on the Apple Metal GPU or CPU cores."
+                aria-label="Selects whether AprilTag detection runs on the Apple Metal GPU or CPU cores."
+              >
+                ?
+              </span>
+            </span>
+          </div>
           <select
             id={backendId}
             className="field-select"
@@ -215,12 +221,18 @@ export function DetectionTab({
         </div>
 
         <div className="field-group">
-          <label htmlFor={familyId} className="field-label">
-            AprilTag Family
-          </label>
-          <span className="field-hint">
-            Must match the official game tags on the field (FRC uses tag36h11).
-          </span>
+          <div className="field-label-group">
+            <span className="field-label-group-lead">
+              <label htmlFor={familyId} className="field-label">AprilTag Family</label>
+              <span
+                className="label-help-tip"
+                title="Must match official field tags (FRC 2024–2026 uses tag36h11)."
+                aria-label="Must match official field tags (FRC 2024–2026 uses tag36h11)."
+              >
+                ?
+              </span>
+            </span>
+          </div>
           <select
             id={familyId}
             className="field-select mono"
@@ -241,15 +253,21 @@ export function DetectionTab({
         <legend>Detection Tuning &amp; Filtering</legend>
 
         <div className="field-group">
-          <div className="field-label">
-            <label htmlFor={decimateId}>Quad Decimation</label>
+          <div className="field-label-group">
+            <span className="field-label-group-lead">
+              <label htmlFor={decimateId} className="field-label">Quad Decimation</label>
+              <span
+                className="label-help-tip"
+                title="1.0x detects farthest tags; higher values run faster by downsampling initial quad search (1.0–8.0x)."
+                aria-label="1.0x detects farthest tags; higher values run faster by downsampling initial quad search (1.0–8.0x)."
+              >
+                ?
+              </span>
+            </span>
             <output htmlFor={decimateId} className="mono">
               {decimateDraft.toFixed(1)}x
             </output>
           </div>
-          <span className="field-hint">
-            1.0x detects farthest tags; higher values run faster by shrinking the initial quad search image (1.0–8.0x).
-          </span>
           <input
             id={decimateId}
             type="range"
@@ -283,18 +301,25 @@ export function DetectionTab({
               }
             }}
           />
+          <span className="field-hint mono">1.0–8.0x · 1.0x max range</span>
         </div>
 
         <div className="field-group">
-          <div className="field-label">
-            <label htmlFor={marginId}>Min Decision Margin</label>
+          <div className="field-label-group">
+            <span className="field-label-group-lead">
+              <label htmlFor={marginId} className="field-label">Min Decision Margin</label>
+              <span
+                className="label-help-tip"
+                title="Rejects low-contrast false positives (0–200; typical FRC sweet spot: 20–35)."
+                aria-label="Rejects low-contrast false positives (0–200; typical FRC sweet spot: 20–35)."
+              >
+                ?
+              </span>
+            </span>
             <output htmlFor={marginId} className="mono">
               {marginDraft.toFixed(0)}
             </output>
           </div>
-          <span className="field-hint">
-            Rejects low-contrast false positives (0–200; typical FRC sweet spot: 20–35).
-          </span>
           <input
             id={marginId}
             type="range"
@@ -328,18 +353,25 @@ export function DetectionTab({
               }
             }}
           />
+          <span className="field-hint mono">0–200 · typical FRC 20–35</span>
         </div>
 
         <div className="field-group">
-          <div className="field-label">
-            <label htmlFor={hammingId}>Max Hamming Error Bits</label>
+          <div className="field-label-group">
+            <span className="field-label-group-lead">
+              <label htmlFor={hammingId} className="field-label">Max Hamming Error Bits</label>
+              <span
+                className="label-help-tip"
+                title="Keep at 0 or 1 to prevent misreading blurry banners as fake AprilTag IDs (0–3 bits)."
+                aria-label="Keep at 0 or 1 to prevent misreading blurry banners as fake AprilTag IDs (0–3 bits)."
+              >
+                ?
+              </span>
+            </span>
             <output htmlFor={hammingId} className="mono">
               {hammingDraft} bits
             </output>
           </div>
-          <span className="field-hint">
-            Keep at 0 or 1 to prevent misreading blurry banners as fake AprilTag IDs (0–3 bits).
-          </span>
           <input
             id={hammingId}
             type="range"
@@ -373,13 +405,14 @@ export function DetectionTab({
               }
             }}
           />
+          <span className="field-hint mono">0–3 bits · 0–1 avoids false IDs</span>
         </div>
       </fieldset>
 
       <fieldset className="fieldset-box">
         <legend>Corner &amp; Pose Refinement</legend>
 
-        <div className="field-group">
+        <div className="stack-sm">
           <label className="check-label" htmlFor={edgeId}>
             <input
               id={edgeId}
@@ -389,13 +422,15 @@ export function DetectionTab({
               onChange={(e) => void patchDet({refine_edges: e.target.checked})}
             />
             <span>Subpixel Edge Refinement</span>
+            <span
+              className="label-help-tip"
+              title="Sharpens tag corner coordinates to sub-pixel accuracy for tighter robot pose estimates."
+              aria-label="Sharpens tag corner coordinates to sub-pixel accuracy for tighter robot pose estimates."
+            >
+              ?
+            </span>
           </label>
-          <span className="field-hint">
-            Sharpens tag corner coordinates to sub-pixel accuracy for tighter robot pose estimates.
-          </span>
-        </div>
 
-        <div className="field-group">
           <label className="check-label" htmlFor={photoId}>
             <input
               id={photoId}
@@ -406,80 +441,102 @@ export function DetectionTab({
                 void patchDet({refine_photometric_interior: e.target.checked})
               }
             />
-            <span>Photometric Interior Refinement (Stage 6.5)</span>
+            <span>Photometric Interior (Stage 6.5)</span>
+            <span
+              className="label-help-tip"
+              title="Aligns full tag interior intensity to stabilize distant or slightly motion-blurred tags."
+              aria-label="Aligns full tag interior intensity to stabilize distant or slightly motion-blurred tags."
+            >
+              ?
+            </span>
           </label>
-          <span className="field-hint">
-            Aligns full tag interior intensity to stabilize distant or slightly motion-blurred tags.
-          </span>
         </div>
       </fieldset>
 
-      <details className="advanced-disclosure">
-        <summary className="advanced-disclosure-summary">
-          Advanced Detector Settings
+      <details className="panel-disclosure">
+        <summary>
+          <span>Advanced Detector Settings</span>
         </summary>
-        <div className="advanced-disclosure-body stack-md">
-            <div className="field-group">
-              <label htmlFor={gpuPipelineId} className="field-label">
-                GPU Pipeline Mode
-              </label>
-              <span className="field-hint">
-                Metal GPU quad extraction mode (ignored on CPU backend).
+        <div className="panel-disclosure-body stack-sm">
+          <div className="field-group">
+            <div className="field-label-group">
+              <span className="field-label-group-lead">
+                <label htmlFor={gpuPipelineId} className="field-label">GPU Pipeline Mode</label>
+                <span
+                  className="label-help-tip"
+                  title="Metal GPU quad extraction mode (ignored on CPU backend)."
+                  aria-label="Metal GPU quad extraction mode (ignored on CPU backend)."
+                >
+                  ?
+                </span>
               </span>
-              <select
-                id={gpuPipelineId}
-                name="gpu_pipeline_mode"
-                className="field-select"
-                value={det.gpu_pipeline_mode}
-                disabled={disabled || busy}
-                onChange={(e) =>
-                  void patchDet({gpu_pipeline_mode: e.target.value})
-                }
-              >
-                {GPU_PIPELINE_MODES.map((m) => (
-                  <option key={m.value} value={m.value}>
-                    {m.label}
-                  </option>
-                ))}
-              </select>
             </div>
-
-            <div className="field-group">
-              <label htmlFor={gpuRoiId} className="field-label">
-                GPU ROI / Tracking Mode
-              </label>
-              <span className="field-hint">
-                Controls Metal tile filtering and frame-to-frame tag tracking (ignored on CPU backend).
-              </span>
-              <select
-                id={gpuRoiId}
-                name="gpu_roi_mode"
-                className="field-select"
-                value={det.gpu_roi_mode}
-                disabled={disabled || busy}
-                onChange={(e) => void patchDet({gpu_roi_mode: e.target.value})}
-              >
-                {GPU_ROI_MODES.map((m) => (
-                  <option key={m.value} value={m.value}>
-                    {m.label}
-                  </option>
-                ))}
-                {det.gpu_roi_mode === 'external' && (
-                  <option value="external">External Mask</option>
-                )}
-              </select>
-            </div>
+            <select
+              id={gpuPipelineId}
+              name="gpu_pipeline_mode"
+              className="field-select"
+              value={det.gpu_pipeline_mode}
+              disabled={disabled || busy}
+              onChange={(e) =>
+                void patchDet({gpu_pipeline_mode: e.target.value})
+              }
+            >
+              {GPU_PIPELINE_MODES.map((m) => (
+                <option key={m.value} value={m.value}>
+                  {m.label}
+                </option>
+              ))}
+            </select>
+          </div>
 
           <div className="field-group">
-            <div className="field-label">
-              <label htmlFor={minTagPxId}>Min Tag Size (px)</label>
+            <div className="field-label-group">
+              <span className="field-label-group-lead">
+                <label htmlFor={gpuRoiId} className="field-label">GPU ROI / Tracking Mode</label>
+                <span
+                  className="label-help-tip"
+                  title="Controls Metal tile filtering and frame-to-frame tag tracking (ignored on CPU backend)."
+                  aria-label="Controls Metal tile filtering and frame-to-frame tag tracking (ignored on CPU backend)."
+                >
+                  ?
+                </span>
+              </span>
+            </div>
+            <select
+              id={gpuRoiId}
+              name="gpu_roi_mode"
+              className="field-select"
+              value={det.gpu_roi_mode}
+              disabled={disabled || busy}
+              onChange={(e) => void patchDet({gpu_roi_mode: e.target.value})}
+            >
+              {GPU_ROI_MODES.map((m) => (
+                <option key={m.value} value={m.value}>
+                  {m.label}
+                </option>
+              ))}
+              {det.gpu_roi_mode === 'external' && (
+                <option value="external">External Mask</option>
+              )}
+            </select>
+          </div>
+
+          <div className="field-group">
+            <div className="field-label-group">
+              <span className="field-label-group-lead">
+                <label htmlFor={minTagPxId} className="field-label">Min Tag Size</label>
+                <span
+                  className="label-help-tip"
+                  title={`Rejects tiny distant tag quads smaller than this edge length (${MIN_TAG_SIZE_PX}–${MAX_TAG_SIZE_PX} px).`}
+                  aria-label={`Rejects tiny distant tag quads smaller than this edge length (${MIN_TAG_SIZE_PX}–${MAX_TAG_SIZE_PX} px).`}
+                >
+                  ?
+                </span>
+              </span>
               <output htmlFor={minTagPxId} className="mono">
                 {minTagPxDraft} px
               </output>
             </div>
-            <span className="field-hint">
-              Rejects tiny distant tag quads smaller than this edge length ({MIN_TAG_SIZE_PX}–{MAX_TAG_SIZE_PX} px).
-            </span>
             <input
               id={minTagPxId}
               name="min_tag_px"
@@ -516,18 +573,25 @@ export function DetectionTab({
                 }
               }}
             />
+            <span className="field-hint mono">{MIN_TAG_SIZE_PX}–{MAX_TAG_SIZE_PX} px min edge</span>
           </div>
 
           <div className="field-group">
-            <div className="field-label">
-              <label htmlFor={quadSigmaId}>Gaussian Pre-Blur (Quad Sigma)</label>
+            <div className="field-label-group">
+              <span className="field-label-group-lead">
+                <label htmlFor={quadSigmaId} className="field-label">Gaussian Pre-Blur</label>
+                <span
+                  className="label-help-tip"
+                  title={`Gaussian blur sigma before quad segmentation to reduce sensor noise (${MIN_QUAD_SIGMA_PX.toFixed(1)}–${MAX_QUAD_SIGMA_PX.toFixed(1)} px; 0.0 = off).`}
+                  aria-label={`Gaussian blur sigma before quad segmentation to reduce sensor noise (${MIN_QUAD_SIGMA_PX.toFixed(1)}–${MAX_QUAD_SIGMA_PX.toFixed(1)} px; 0.0 = off).`}
+                >
+                  ?
+                </span>
+              </span>
               <output htmlFor={quadSigmaId} className="mono">
                 {quadSigmaDraft.toFixed(1)} px
               </output>
             </div>
-            <span className="field-hint">
-              Applies Gaussian blur before quad segmentation to reduce sensor noise ({MIN_QUAD_SIGMA_PX.toFixed(1)}–{MAX_QUAD_SIGMA_PX.toFixed(1)} px; 0.0 = off).
-            </span>
             <input
               id={quadSigmaId}
               name="quad_sigma"
@@ -564,18 +628,25 @@ export function DetectionTab({
                 }
               }}
             />
+            <span className="field-hint mono">{MIN_QUAD_SIGMA_PX.toFixed(1)}–{MAX_QUAD_SIGMA_PX.toFixed(1)} px (0.0 = off)</span>
           </div>
 
           <div className="field-group">
-            <div className="field-label">
-              <label htmlFor={cpuThreadsId}>CPU Worker Threads</label>
+            <div className="field-label-group">
+              <span className="field-label-group-lead">
+                <label htmlFor={cpuThreadsId} className="field-label">CPU Worker Threads</label>
+                <span
+                  className="label-help-tip"
+                  title={`Worker thread count used by the CPU AprilTag3 backend (${MIN_CPU_THREADS}–${MAX_CPU_THREADS}).`}
+                  aria-label={`Worker thread count used by the CPU AprilTag3 backend (${MIN_CPU_THREADS}–${MAX_CPU_THREADS}).`}
+                >
+                  ?
+                </span>
+              </span>
               <output htmlFor={cpuThreadsId} className="mono">
                 {cpuThreadsDraft}
               </output>
             </div>
-            <span className="field-hint">
-              Worker thread count used by the CPU AprilTag3 backend ({MIN_CPU_THREADS}–{MAX_CPU_THREADS}).
-            </span>
             <input
               id={cpuThreadsId}
               name="cpu_threads"
@@ -612,26 +683,29 @@ export function DetectionTab({
                 }
               }}
             />
+            <span className="field-hint mono">{MIN_CPU_THREADS}–{MAX_CPU_THREADS} threads (CPU backend)</span>
           </div>
 
-          <div className="field-group">
-            <label className="check-label" htmlFor={contig3BitId}>
-              <input
-                id={contig3BitId}
-                name="allow_contiguous_3bit"
-                type="checkbox"
-                checked={Boolean(det.allow_contiguous_3bit)}
-                disabled={disabled || busy}
-                onChange={(e) =>
-                  void patchDet({allow_contiguous_3bit: e.target.checked})
-                }
-              />
-              <span>Allow Contiguous 3-Bit Error Correction</span>
-            </label>
-            <span className="field-hint">
-              Permits decoding when 3 bit errors are adjacent in the tag grid; disable for stricter false-positive rejection.
+          <label className="check-label" htmlFor={contig3BitId}>
+            <input
+              id={contig3BitId}
+              name="allow_contiguous_3bit"
+              type="checkbox"
+              checked={Boolean(det.allow_contiguous_3bit)}
+              disabled={disabled || busy}
+              onChange={(e) =>
+                void patchDet({allow_contiguous_3bit: e.target.checked})
+              }
+            />
+            <span>Allow Contiguous 3-Bit Correction</span>
+            <span
+              className="label-help-tip"
+              title="Permits decoding when 3 bit errors are adjacent in the tag grid; disable for stricter false-positive rejection."
+              aria-label="Permits decoding when 3 bit errors are adjacent in the tag grid; disable for stricter false-positive rejection."
+            >
+              ?
             </span>
-          </div>
+          </label>
         </div>
       </details>
     </div>

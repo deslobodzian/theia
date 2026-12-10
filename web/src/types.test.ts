@@ -24,7 +24,9 @@ import {
   DEFAULT_NT4_PORT,
   FRC_APRILTAG_SIZE_M,
   getCameraDisplayRotationDeg,
+  getFieldBounds,
   GOOD_CALIBRATION_RMS_PX,
+  inferFieldOriginConvention,
   isCameraUpsideDown,
   MAX_CHARUCO_DIM,
   MAX_CHARUCO_MARKER_RATIO,
@@ -459,11 +461,19 @@ describe('normalizeCameraState', () => {
     expect(normalized.extrinsics_error).toBe('extrinsics.x_m out of range');
   });
 
-  it('supports layout_sha256, layout_hash, and layout_version on FieldSpec / AppSnapshot.field', () => {
+  it('supports layout_sha256, layout_hash, layout_version, origin_convention, and field_image on FieldSpec / AppSnapshot.field', () => {
     const field: FieldSpec = {
       name: '2026 FRC Rebuilt Welded',
       length_m: 16.541,
       width_m: 8.069,
+      origin_convention: 'field_center',
+      field_image: {
+        path: '2026-rebuilt.png',
+        top_px: 121,
+        left_px: 254,
+        bottom_px: 1917,
+        right_px: 3951,
+      },
       layout_sha256: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
       layout_hash: '0123456789abcdef',
       layout_version: '2026.1',
@@ -473,6 +483,58 @@ describe('normalizeCameraState', () => {
     expect(partialSnap.field.layout_hash).toHaveLength(16);
     expect(partialSnap.field.layout_sha256).toHaveLength(64);
     expect(partialSnap.field.layout_version).toBe('2026.1');
+    expect(partialSnap.field.origin_convention).toBe('field_center');
+    expect(partialSnap.field.field_image?.path).toBe('2026-rebuilt.png');
+  });
+
+  it('infers field origin convention and bounds accurately across explicit, 2027 center, legacy blue-wall, and empty layouts', () => {
+    // Explicit origin_convention always wins
+    expect(
+      inferFieldOriginConvention({
+        length_m: 16.541,
+        width_m: 8.069,
+        origin_convention: 'blue_wall',
+        tags: [{id: 1, x_m: -3.6, y_m: -3.4, z_m: 0.9, yaw_rad: 0, size_m: 0.1651}],
+      }),
+    ).toBe('blue_wall');
+
+    // Negative tag coordinate infers field_center
+    const centerBounds = getFieldBounds({
+      length_m: 16.541,
+      width_m: 8.069,
+      tags: [{id: 1, x_m: -3.6, y_m: 0.2, z_m: 0.9, yaw_rad: 0, size_m: 0.1651}],
+    });
+    expect(centerBounds).toEqual({
+      minX: -16.541 / 2,
+      maxX: 16.541 / 2,
+      minY: -8.069 / 2,
+      maxY: 8.069 / 2,
+      lengthM: 16.541,
+      widthM: 8.069,
+      origin: 'field_center',
+    });
+
+    // Legacy positive-only tag beyond L/2 or W/2 infers blue_wall
+    const legacyBounds = getFieldBounds({
+      length_m: 16.541,
+      width_m: 8.069,
+      tags: [{id: 13, x_m: 16.53, y_m: 7.4, z_m: 0.55, yaw_rad: Math.PI, size_m: 0.1651}],
+    });
+    expect(legacyBounds).toEqual({
+      minX: 0,
+      maxX: 16.541,
+      minY: 0,
+      maxY: 8.069,
+      lengthM: 16.541,
+      widthM: 8.069,
+      origin: 'blue_wall',
+    });
+
+    // Empty / null field defaults to 2027 field_center
+    expect(inferFieldOriginConvention(null)).toBe('field_center');
+    expect(
+      inferFieldOriginConvention({length_m: 16.541, width_m: 8.069, tags: []}),
+    ).toBe('field_center');
   });
 });
 

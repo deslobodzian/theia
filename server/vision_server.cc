@@ -196,27 +196,13 @@ constexpr double kFallbackFocalLengthAtRefPx = 820.0;
 constexpr double kFallbackDistK1 = -0.06;
 constexpr double kFallbackDistK2 = 0.015;
 
-// Demo-mode camera defaults, synthetic game-piece overlay, and fault-injection
-// simulation parameters.
+// Demo-mode camera defaults and fault-injection simulation parameters.
 constexpr double kDemoExposureMs = 4.0;
 constexpr double kDemoGain = 2.0;
 constexpr double kDemoMinDecisionMargin = 18.0;
 constexpr double kDemoCalBaseReprojPx = 0.21;
 constexpr double kDemoCalPerCamReprojStepPx = 0.03;
 constexpr uint32_t kDemoCalSampleCount = 16;
-
-constexpr double kDemoObjPhaseRate = 0.06;
-constexpr double kDemoObjBaseCenterXFrac = 0.28;
-constexpr double kDemoObjSwingXFrac = 0.12;
-constexpr double kDemoObjBaseCenterYFrac = 0.72;
-constexpr double kDemoObjSwingYFrac = 0.05;
-constexpr double kDemoObjYFreqRatio = 1.3;
-constexpr double kDemoObjBaseConfidence = 0.91;
-constexpr double kDemoObjConfidenceSwing = 0.05;
-constexpr double kDemoObjConfidenceFreqRatio = 0.7;
-constexpr double kDemoObjBoxWidthPx = 96.0;
-constexpr double kDemoObjBoxHeightPx = 68.0;
-constexpr double kDemoObjApproxHfovDeg = 62.0;
 
 constexpr double kFaultHalfFpsMultiplier = 0.5;
 constexpr int kFaultDefaultTeamNumber = 5687;
@@ -537,6 +523,7 @@ std::string MimeTypeForPath(const std::filesystem::path& p) {
   if (ext == ".svg") return "image/svg+xml";
   if (ext == ".json") return "application/json; charset=utf-8";
   if (ext == ".png") return "image/png";
+  if (ext == ".webp") return "image/webp";
   if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
   if (ext == ".bmp") return "image/bmp";
   if (ext == ".ico") return "image/x-icon";
@@ -1252,28 +1239,29 @@ Nt4Settings Nt4SettingsFromConfig(const nt4::NetworkTablesConfig& c) {
   return s;
 }
 
-std::string FindBundled2026LayoutPath() {
+std::string FindBundledLayoutPath(std::string_view filename) {
+  const std::filesystem::path rel_file(filename);
   std::vector<std::filesystem::path> candidates = {
-      "core/data/2026-rebuilt-welded.json",
-      "../core/data/2026-rebuilt-welded.json",
+      std::filesystem::path("core") / "data" / rel_file,
+      std::filesystem::path("..") / "core" / "data" / rel_file,
   };
   if (const char* bwd = std::getenv("BUILD_WORKING_DIRECTORY"); bwd && *bwd) {
     candidates.emplace_back(std::filesystem::path(bwd) / "core" / "data" /
-                            "2026-rebuilt-welded.json");
+                            rel_file);
   }
   if (const char* bws = std::getenv("BUILD_WORKSPACE_DIRECTORY"); bws && *bws) {
     candidates.emplace_back(std::filesystem::path(bws) / "core" / "data" /
-                            "2026-rebuilt-welded.json");
+                            rel_file);
   }
   if (const char* srcdir = std::getenv("TEST_SRCDIR")) {
     candidates.emplace_back(std::filesystem::path(srcdir) / "_main" / "core" /
-                            "data" / "2026-rebuilt-welded.json");
+                            "data" / rel_file);
     candidates.emplace_back(std::filesystem::path(srcdir) / "core" / "data" /
-                            "2026-rebuilt-welded.json");
+                            rel_file);
   }
   if (const char* runfiles = std::getenv("RUNFILES_DIR")) {
     candidates.emplace_back(std::filesystem::path(runfiles) / "_main" / "core" /
-                            "data" / "2026-rebuilt-welded.json");
+                            "data" / rel_file);
   }
   std::error_code ec;
   for (const auto& p : candidates) {
@@ -1830,8 +1818,6 @@ std::filesystem::path ResolveOutputPath(const std::filesystem::path& path) {
 VisionServer::VisionServer(ServerConfig config)
     : config_(std::move(config)),
       worker_deps_(std::make_shared<WorkerDeps>()) {
-  worker_deps_->demo_objects_enabled.store(config_.demo_objects_enabled,
-                                           std::memory_order_relaxed);
   worker_deps_->clock_fn = config_.clock_fn;
   config_.web_dir = ResolveInputPath(config_.web_dir, "index.html");
   if (!config_.replay_dir.empty()) {
@@ -1874,18 +1860,25 @@ bool VisionServer::LoadPresetFieldLayout(const std::string& preset,
     if (resolved_path) *resolved_path = "demo-arena";
     return true;
   }
-  if (preset == "2026-rebuilt-welded" ||
-      preset == "2026-rebuilt-welded.json") {
-    const std::string p = FindBundled2026LayoutPath();
+  auto load_bundled = [&](std::string_view filename) -> bool {
+    const std::string p = FindBundledLayoutPath(filename);
     if (!p.empty() &&
         LoadFieldLayoutFromFile(p, vision::kFrcAprilTagSizeM, out, error)) {
       if (resolved_path) *resolved_path = p;
       return true;
     }
     if (error && error->empty()) {
-      *error = "2026-rebuilt-welded.json not found on disk";
+      *error = std::string(filename) + " not found on disk";
     }
     return false;
+  };
+  if (preset == "2026-rebuilt-welded" ||
+      preset == "2026-rebuilt-welded.json") {
+    return load_bundled("2026-rebuilt-welded.json");
+  }
+  if (preset == "2026-rebuilt-andymark" ||
+      preset == "2026-rebuilt-andymark.json") {
+    return load_bundled("2026-rebuilt-andymark.json");
   }
   const auto resolved = ResolveInputPath(std::filesystem::path(preset));
   if (LoadFieldLayoutFromFile(resolved.string(), vision::kFrcAprilTagSizeM, out,
@@ -2607,43 +2600,6 @@ bool VisionServer::Start() {
       auto syn = std::make_unique<SyntheticCameraSource>(sopts);
       slot->runner = CreateCameraRunnerForSlot(
           slot, std::move(pcfg), std::move(syn), slot->config.enabled);
-
-      if (i == 0 && slot->runner && slot->runner->pipeline()) {
-        slot->runner->pipeline()->AddCustomDetector(
-            "demo_game_piece",
-            [deps = worker_deps_](const Frame& f, const uint8_t*) {
-              std::vector<GenericDetection> out;
-              if (!deps ||
-                  !deps->demo_objects_enabled.load(std::memory_order_relaxed)) {
-                return out;
-              }
-              const double t =
-                  static_cast<double>(f.sequence_number()) * kDemoObjPhaseRate;
-              const double cx =
-                  f.width() *
-                  (kDemoObjBaseCenterXFrac + kDemoObjSwingXFrac * std::sin(t));
-              const double cy =
-                  f.height() *
-                  (kDemoObjBaseCenterYFrac +
-                   kDemoObjSwingYFrac * std::cos(t * kDemoObjYFreqRatio));
-              GenericDetection d;
-              d.kind = DetectionKind::kObject2D;
-              d.id = 1;
-              d.label = "game_piece";
-              d.confidence =
-                  kDemoObjBaseConfidence +
-                  kDemoObjConfidenceSwing *
-                      std::sin(t * kDemoObjConfidenceFreqRatio);
-              d.bbox_px = {cx - kDemoObjBoxWidthPx * 0.5,
-                           cy - kDemoObjBoxHeightPx * 0.5, kDemoObjBoxWidthPx,
-                           kDemoObjBoxHeightPx};
-              d.metrics["area_px"] = kDemoObjBoxWidthPx * kDemoObjBoxHeightPx;
-              d.metrics["yaw_deg"] =
-                  ((cx - f.width() * 0.5) / f.width()) * kDemoObjApproxHfovDeg;
-              out.push_back(std::move(d));
-              return out;
-            });
-      }
 
       SyncCameraCalibrationState(slot.get());
       add_camera_slot(std::move(slot));
@@ -4214,6 +4170,18 @@ nlohmann::json VisionServer::BuildAppSnapshotJson() const {
   const bool unsaved =
       config_corrupt_dirty_copy || IsConfigDirty(vc_copy, saved_hash_copy);
 
+  nlohmann::json field_image_json = nullptr;
+  if (layout_copy.field_image.has_value()) {
+    const auto& img = *layout_copy.field_image;
+    field_image_json = {
+        {"path", img.path},
+        {"top_px", img.top_px},
+        {"left_px", img.left_px},
+        {"bottom_px", img.bottom_px},
+        {"right_px", img.right_px},
+    };
+  }
+
   nlohmann::json snap = {
       {"version", "1.1.0"},
       {"bundle_id", config_.bundle_id},
@@ -4251,6 +4219,10 @@ nlohmann::json VisionServer::BuildAppSnapshotJson() const {
            {"layout_version", layout_copy.layout_version},
            {"layout_sha256", layout_copy.layout_sha256()},
            {"layout_hash", layout_copy.layout_hash_short()},
+           {"origin_convention",
+            std::string(FieldOriginConventionToString(
+                layout_copy.origin_convention))},
+           {"field_image", std::move(field_image_json)},
            {"tags", std::move(tags_arr)},
        }},
       {"nt4",
@@ -4298,8 +4270,6 @@ nlohmann::json VisionServer::BuildAppSnapshotJson() const {
 std::string VisionServer::BuildLegacyStatusJson() const {
   auto snap = BuildAppSnapshotJson();
   snap["uptime_s"] = snap["system_health"]["process_uptime_s"];
-  snap["demo_objects_enabled"] =
-      worker_deps_ ? worker_deps_->demo_objects_enabled.load() : true;
   snap["auto_record"] =
       worker_deps_ ? worker_deps_->auto_record.load() : false;
   auto cams = SnapshotCameras();
@@ -6982,11 +6952,6 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
                 }
               }
 
-              if (j.contains("demo_objects_enabled") &&
-                  j["demo_objects_enabled"].is_boolean() && worker_deps_) {
-                worker_deps_->demo_objects_enabled.store(
-                    j["demo_objects_enabled"].get<bool>());
-              }
               if (j.contains("auto_record") && j["auto_record"].is_boolean() &&
                   worker_deps_) {
                 const bool ar = !replay_mode && j["auto_record"].get<bool>();

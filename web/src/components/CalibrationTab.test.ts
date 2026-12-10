@@ -938,4 +938,78 @@ describe('CalibrationTab ChArUco, Asymmetric Circles Grid & Auto-Capture UX', ()
     expect(shouldTriggerAutoCapture({...activeReady, disabled: true})).toBe(false);
     expect(shouldTriggerAutoCapture({...activeReady, readyToSolve: true})).toBe(false);
   });
+
+  it('unifies Print Target / Download SVG in .btn-row-split across all board types, pins Start Calibration in .drawer-sticky-footer, and collapses JSON Import/Export with .file-picker-btn', () => {
+    const boardSpecs = [
+      {
+        board_type: 'aprilgrid' as const,
+        cols: 6,
+        rows: 4,
+        tag_size_m: 0.04,
+        tag_spacing_ratio: 0.3,
+        first_tag_id: 0,
+      },
+      {
+        board_type: 'checkerboard' as const,
+        cols: 9,
+        rows: 6,
+        tag_size_m: 0.024,
+        tag_spacing_ratio: 0,
+        first_tag_id: 0,
+        square_size_m: 0.024,
+      },
+      {
+        board_type: 'charuco' as const,
+        cols: 9,
+        rows: 6,
+        tag_size_m: 0.025,
+        tag_spacing_ratio: 0,
+        first_tag_id: 0,
+        square_size_m: 0.025,
+        marker_size_m: 0.01875,
+        aruco_dictionary: '5x5_100' as const,
+        legacy_pattern: false,
+      },
+      {
+        board_type: 'asymmetric_circles' as const,
+        cols: 4,
+        rows: 11,
+        tag_size_m: 0.018,
+        tag_spacing_ratio: 0,
+        first_tag_id: 0,
+        spacing_m: 0.018,
+        circle_diameter_m: 0.011,
+      },
+    ];
+
+    for (const board_spec of boardSpecs) {
+      const html = renderCalibrationTab(
+        makeCamera({
+          calibration_session: {
+            ...makeCamera().calibration_session,
+            active: false,
+            board_spec,
+          },
+        }),
+      );
+      expect(html, `board=${board_spec.board_type}`).toMatch(
+        /<div class="btn-row-split">[\s\S]*?Print Target[\s\S]*?Download SVG[\s\S]*?<\/div>/,
+      );
+      expect(html, `board=${board_spec.board_type}`).toMatch(
+        /<div class="drawer-sticky-footer">[\s\S]*?Start Calibration \(1280x720\)[\s\S]*?<\/div>/,
+      );
+      expect(html, `board=${board_spec.board_type}`).toContain(
+        '<details class="panel-disclosure">',
+      );
+      expect(html, `board=${board_spec.board_type}`).not.toMatch(
+        /<details[^>]*\bopen\b/,
+      );
+      expect(html, `board=${board_spec.board_type}`).toContain(
+        'Import / Export Calibration JSON',
+      );
+      expect(html, `board=${board_spec.board_type}`).toContain(
+        'class="file-picker-btn"',
+      );
+    }
+  });
 });

@@ -125,9 +125,10 @@ Methods: `GetStatus()`, `IsHealthy()`, `HasTarget()`, `PoseTrust()`, `TagCount()
 
 ---
 
-## Clock Epoch Note (WPILib 2027)
+## Coordinate Frame & Clock Epoch Notes (WPILib 2027)
 
-In WPILib 2027 (SystemCore), `wpi::nt::Now()` returns monotonic **nanoseconds** on the same `wpi::util::Now()` clock epoch used by `PoseEstimator::Update()` (`MathSharedStore::GetTimestamp()`), while the NT4.1 wire protocol carries **microseconds**. `VisionObservation::capture_time_us` stores robot-clock microseconds synced via RTT, and `CaptureTimeSec()` converts directly to `wpi::units::second_t` in the `PoseEstimator` clock domain.
+- **Field coordinate frame (WPILib 2027):** Official WPILib 2027 field layouts place the origin `(0, 0, 0)` at the **field center** with `+X` pointing toward the Blue alliance wall, `+Y` left when facing `+X`, and `+Z` up (bounds `[-L/2, +L/2] x [-W/2, +W/2]`). All published `VisionObservation` poses and inbound `SendGyroHeading` / `PublishSimRobotPose` inputs use the active field layout's coordinate frame.
+- **Clock epoch:** In WPILib 2027 (SystemCore), `wpi::nt::Now()` returns monotonic **nanoseconds** on the same `wpi::util::Now()` clock epoch used by `PoseEstimator::Update()` (`MathSharedStore::GetTimestamp()`), while the NT4.1 wire protocol carries **microseconds**. `VisionObservation::capture_time_us` stores robot-clock microseconds synced via RTT, and `CaptureTimeSec()` converts directly to `wpi::units::second_t` in the `PoseEstimator` clock domain.
 
 ---
 

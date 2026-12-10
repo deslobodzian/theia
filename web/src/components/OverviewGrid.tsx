@@ -314,10 +314,10 @@ function CameraOverviewCard({
 
         <button
           type="button"
-          className="btn btn-primary btn-compact"
+          className="btn btn-compact cam-card-tune-btn"
           onClick={onSelectCamera}
         >
-          <IconSliders size={15} />
+          <IconSliders size={14} />
           <span>Tune</span>
         </button>
       </div>
@@ -362,47 +362,29 @@ export function OverviewGrid({
 
   return (
     <section className="stack-md" aria-labelledby={headingId}>
-      {/* Top KPI & Field Bandwidth Bar */}
-      <div className="bandwidth-bar-panel">
-        <div className="kpi-focal-group">
-          <div style={{flex: '1 1 220px'}}>
-            <h2 id={headingId} className="panel-heading">
-              Multi-Camera Rig Overview
-            </h2>
-            <p className="field-hint">
-              Low-rate thumbnails conserve radio bandwidth. Click any camera for full-rate tuning.
-            </p>
-          </div>
-
-          <div className="kpi-focal">
-            <span className="kpi-focal-label">Cameras Healthy</span>
-            <span className="kpi-focal-value">
-              {healthyCount}
-              <span className="kpi-focal-unit">/ {enabledCount} active</span>
-            </span>
-          </div>
-
-          <div className="kpi-focal">
-            <span className="kpi-focal-label">Fused Contributors</span>
-            <span className="kpi-focal-value">
-              {snapshot.fusion.contributing_cameras.length}
-              <span className="kpi-focal-unit">
-                {snapshot.fusion.disagreement_alert ? 'DISAGREE' : 'fused'}
-              </span>
-            </span>
-          </div>
+      {/* Compact Inline Rig Toolbar (~36px) */}
+      <div className="overview-toolbar">
+        <div className="overview-toolbar-lead">
+          <h2 id={headingId} className="overview-toolbar-title">
+            Camera Rig
+          </h2>
+          <span className="overview-toolbar-stat mono">
+            <strong>{healthyCount}/{enabledCount}</strong> active
+          </span>
+          <span className="overview-toolbar-stat mono">
+            {snapshot.fusion.disagreement_alert ? (
+              <StatusBadge severity="fault" label="DISAGREE" />
+            ) : (
+              <>
+                <strong>{snapshot.fusion.contributing_cameras.length}</strong> fused
+              </>
+            )}
+          </span>
         </div>
 
-        <div className="row-wrap bandwidth-bar-actions">
-          <div className="stack-sm bandwidth-meter-block">
-            <div className="bandwidth-meter-header">
-              <span className="kpi-focal-label">Field Stream Bandwidth</span>
-              <StatusBadge
-                className="bandwidth-badge"
-                severity={bwSeverity}
-                label={`${Math.round(bwKbps)} / ${Math.round(capKbps)} kbps`}
-              />
-            </div>
+        <div className="bandwidth-bar-actions">
+          <div className="bandwidth-meter-block">
+            <span className="bandwidth-label">Bandwidth</span>
             <div
               className="meter-track"
               role="meter"
@@ -422,11 +404,16 @@ export function OverviewGrid({
                 style={{inlineSize: `${bwPct.toFixed(1)}%`}}
               />
             </div>
+            <StatusBadge
+              className="bandwidth-badge"
+              severity={bwSeverity}
+              label={`${Math.round(bwKbps)} / ${Math.round(capKbps)} kbps`}
+            />
           </div>
 
           <button
             type="button"
-            className="btn"
+            className="btn btn-compact"
             disabled={disabled || rescanBusy}
             onClick={async () => {
               setRescanBusy(true);
@@ -437,7 +424,7 @@ export function OverviewGrid({
               }
             }}
           >
-            <IconRefresh size={15} />
+            <IconRefresh size={14} />
             <span>{rescanBusy ? 'Rescanning…' : 'Rescan USB Cameras'}</span>
           </button>
         </div>

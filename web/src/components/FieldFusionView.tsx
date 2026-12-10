@@ -1,5 +1,9 @@
 import {useEffect, useId, useRef, useState} from 'react';
 import {renderFieldCanvas} from '../render/fieldCanvas';
+import {
+  getLoadedFieldGraphic,
+  hasBundledFieldGraphic,
+} from '../render/fieldImages';
 import type {VisionStore} from '../store/visionStore';
 import {
   getCameraVisualIdentity,
@@ -35,6 +39,37 @@ const MIN_FIELD_CANVAS_HEIGHT_PX = 280;
 const FALLBACK_FIELD_CANVAS_WIDTH_PX = 900;
 const FALLBACK_FIELD_CANVAS_HEIGHT_PX = 480;
 const CM_PER_M = 100;
+const FIELD_GRAPHIC_STORAGE_KEY = 'theia.showFieldGraphic';
+
+function readStoredShowFieldGraphic(): boolean {
+  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') {
+    return true;
+  }
+  try {
+    const storage = window.localStorage;
+    if (typeof storage.getItem !== 'function') return true;
+    const raw = storage.getItem(FIELD_GRAPHIC_STORAGE_KEY);
+    if (raw === 'false') return false;
+    if (raw === 'true') return true;
+  } catch {
+    // Ignore storage access errors in restricted/private browser contexts
+  }
+  return true;
+}
+
+function writeStoredShowFieldGraphic(show: boolean): void {
+  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') {
+    return;
+  }
+  try {
+    const storage = window.localStorage;
+    if (typeof storage.setItem === 'function') {
+      storage.setItem(FIELD_GRAPHIC_STORAGE_KEY, String(show));
+    }
+  } catch {
+    // Ignore storage write errors
+  }
+}
 
 function detectDocumentDarkTheme(): boolean {
   if (typeof document === 'undefined') return false;
@@ -56,9 +91,15 @@ export function FieldFusionView({
   const perCamTableId = useId();
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [showFieldGraphic, setShowFieldGraphic] = useState<boolean>(
+    readStoredShowFieldGraphic,
+  );
   const [showSightlines, setShowSightlines] = useState(true);
   const [showCovariance, setShowCovariance] = useState(true);
   const [showCameraPoses, setShowCameraPoses] = useState(true);
+  const [, setGraphicLoadTick] = useState(0);
+
+  const graphicAvailable = hasBundledFieldGraphic(snapshot.field);
 
   // Refs for rAF Field Canvas loop
   const snapRef = useRef(snapshot);
@@ -66,6 +107,7 @@ export function FieldFusionView({
   const optsRef = useRef({
     selectedCameraKey,
     selectedTagId,
+    showFieldGraphic,
     showSightlines,
     showCovariance,
     showCameraPoses,
@@ -73,10 +115,24 @@ export function FieldFusionView({
   optsRef.current = {
     selectedCameraKey,
     selectedTagId,
+    showFieldGraphic,
     showSightlines,
     showCovariance,
     showCameraPoses,
   };
+
+  useEffect(() => {
+    if (!showFieldGraphic || !hasBundledFieldGraphic(snapshot.field)) return;
+    let cancelled = false;
+    getLoadedFieldGraphic(snapshot.field, () => {
+      if (!cancelled) {
+        setGraphicLoadTick((n) => n + 1);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [snapshot.field, showFieldGraphic]);
 
   useEffect(() => {
     let rafId = 0;
@@ -185,86 +241,141 @@ export function FieldFusionView({
         </div>
       )}
 
-      {/* Full-Width Live 2D Field Map + Fused Pose Telemetry */}
-      <div className="panel panel-tight">
-        <div className="panel-header">
-          <div>
-            <h2 id={headingId} className="panel-heading">
-              Multi-Camera Field Map &amp; Pose Fusion
-            </h2>
-            <p className="field-hint">
-              <strong>WPILib Blue Origin:</strong> +X downfield, +Y left, +Z up · Active Field:{' '}
-              <strong>{snapshot.field.name}</strong> ({snapshot.field.length_m.toFixed(2)} m x{' '}
-              {snapshot.field.width_m.toFixed(2)} m, {snapshot.field.tags.length} tags)
-              {(fieldVersion || fieldShortHash) && (
-                <>
-                  {' · '}
-                  <span
-                    className="badge badge-neutral mono"
-                    title={
-                      fieldFullSha
-                        ? `Field Layout SHA-256: ${fieldFullSha}`
-                        : undefined
-                    }
-                  >
-                    {fieldVersion ? `v${fieldVersion}` : 'layout'}
-                    {fieldShortHash ? ` · ${fieldShortHash}` : ''}
-                  </span>
-                </>
-              )}
-            </p>
+      {/* Asymmetric 2-Column Field & Fusion Cockpit */}
+      <div className="field-cockpit">
+        {/* Left Primary Column: Proportional 2D Field Map */}
+        <div className="panel panel-tight field-cockpit-map">
+          <div className="panel-header">
+            <div>
+              <h2 id={headingId} className="panel-heading">
+                Multi-Camera Field Map &amp; Pose Fusion
+              </h2>
+              <p className="field-hint">
+                <strong>{snapshot.field.name}</strong> ({snapshot.field.length_m.toFixed(2)} m &times;{' '}
+                {snapshot.field.width_m.toFixed(2)} m, {snapshot.field.tags.length} tags)
+                {(fieldVersion || fieldShortHash) && (
+                  <>
+                    {' · '}
+                    <span
+                      className="badge badge-neutral mono"
+                      title={
+                        fieldFullSha
+                          ? `Field Layout SHA-256: ${fieldFullSha}`
+                          : undefined
+                      }
+                    >
+                      {fieldVersion ? `v${fieldVersion}` : 'layout'}
+                      {fieldShortHash ? ` · ${fieldShortHash}` : ''}
+                    </span>
+                  </>
+                )}
+              </p>
+            </div>
+
+            <div className="row-wrap">
+              <label
+                className="check-label"
+                htmlFor="fm-graphic"
+                title={
+                  !graphicAvailable
+                    ? 'No bundled graphic for this layout'
+                    : undefined
+                }
+              >
+                <input
+                  id="fm-graphic"
+                  type="checkbox"
+                  checked={graphicAvailable && showFieldGraphic}
+                  disabled={!graphicAvailable}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setShowFieldGraphic(next);
+                    writeStoredShowFieldGraphic(next);
+                  }}
+                />
+                <span>Field Graphic</span>
+              </label>
+              <label className="check-label" htmlFor="fm-sight">
+                <input
+                  id="fm-sight"
+                  type="checkbox"
+                  checked={showSightlines}
+                  onChange={(e) => setShowSightlines(e.target.checked)}
+                />
+                <span>Sightlines</span>
+              </label>
+              <label className="check-label" htmlFor="fm-cov">
+                <input
+                  id="fm-cov"
+                  type="checkbox"
+                  checked={showCovariance}
+                  onChange={(e) => setShowCovariance(e.target.checked)}
+                />
+                <span>Covariance</span>
+              </label>
+              <label className="check-label" htmlFor="fm-cams">
+                <input
+                  id="fm-cams"
+                  type="checkbox"
+                  checked={showCameraPoses}
+                  onChange={(e) => setShowCameraPoses(e.target.checked)}
+                />
+                <span>Per-Camera Poses</span>
+              </label>
+              <button
+                type="button"
+                className="btn btn-compact"
+                onClick={onOpenSetup}
+              >
+                <IconSettings size={14} />
+                <span>Configure Field / NT4</span>
+              </button>
+            </div>
           </div>
 
-          <div className="row-wrap">
-            <label className="check-label" htmlFor="fm-sight">
-              <input
-                id="fm-sight"
-                type="checkbox"
-                checked={showSightlines}
-                onChange={(e) => setShowSightlines(e.target.checked)}
-              />
-              <span>Sightlines</span>
-            </label>
-            <label className="check-label" htmlFor="fm-cov">
-              <input
-                id="fm-cov"
-                type="checkbox"
-                checked={showCovariance}
-                onChange={(e) => setShowCovariance(e.target.checked)}
-              />
-              <span>Covariance</span>
-            </label>
-            <label className="check-label" htmlFor="fm-cams">
-              <input
-                id="fm-cams"
-                type="checkbox"
-                checked={showCameraPoses}
-                onChange={(e) => setShowCameraPoses(e.target.checked)}
-              />
-              <span>Per-Camera Poses</span>
-            </label>
-            <button
-              type="button"
-              className="btn btn-compact"
-              onClick={onOpenSetup}
-            >
-              <IconSettings size={14} />
-              <span>Configure Field / NT4</span>
-            </button>
+          <div className="field-canvas-stage">
+            <canvas
+              ref={canvasRef}
+              className="field-canvas"
+              role="img"
+              aria-label={`Top-down FRC field map showing fused robot pose and per-camera poses on ${snapshot.field.name}`}
+            />
+          </div>
+
+          <div className="row-between">
+            <div className="row-wrap">
+              {fusion.valid && (
+                <StatusBadge
+                  className="field-pose-age-badge"
+                  severity={fusedStale ? 'fault' : 'ok'}
+                  label={
+                    fusedStale
+                      ? `Pose Stale (${formatFrameAge(fusedAgeMs, true, 1)})`
+                      : `Pose Age ${formatFrameAge(fusedAgeMs, true, 1)}`
+                  }
+                />
+              )}
+            </div>
+            <StatusBadge
+              className="field-clock-badge"
+              severity={clock.shared_clock && !clock.warning ? 'ok' : 'warn'}
+              label={
+                <>
+                  Clock: {clock.clock_domain} · Spread{' '}
+                  <span className="num-slot-ms">{clock.spread_ms.toFixed(1)} ms</span>
+                </>
+              }
+            />
           </div>
         </div>
 
-            <div className="field-canvas-stage">
-              <canvas
-                ref={canvasRef}
-                className="field-canvas"
-                role="img"
-                aria-label={`Top-down FRC field map showing fused robot pose and per-camera poses on ${snapshot.field.name}`}
-              />
-            </div>
-
-            {/* Fused Pose KPI Strip */}
-            <div className="telemetry-bar" aria-label="Fused multi-camera robot pose">
+        {/* Right Telemetry Column: 2x2 Fused Pose KPIs + Contributing Cameras + Per-Camera Table */}
+        <div className="stack-md field-cockpit-side">
+          <div className="panel panel-tight">
+            <div
+              className="telemetry-bar telemetry-bar-2x2"
+              aria-label="Fused multi-camera robot pose"
+            >
               <div className="telemetry-kpi">
                 <span className="kpi-focal-label">Fused X</span>
                 <span className="telemetry-kpi-val">
@@ -304,7 +415,7 @@ export function FieldFusionView({
                 }`}
               >
                 <span className="kpi-focal-label" title="Camera Disagreement">
-                  Camera Disagreement
+                  Disagreement
                 </span>
                 <span className="telemetry-kpi-val">
                   {fusion.max_disagreement_m.toFixed(2)}
@@ -314,45 +425,20 @@ export function FieldFusionView({
                   className="metric-sub"
                   title={`${fusion.max_disagreement_deg.toFixed(1)} deg (limit ${fusion.disagreement_threshold_m.toFixed(2)} m)`}
                 >
-                  {fusion.max_disagreement_deg.toFixed(1)} deg (limit {fusion.disagreement_threshold_m.toFixed(2)} m)
+                  {fusion.max_disagreement_deg.toFixed(1)}° · max {fusion.disagreement_threshold_m.toFixed(2)} m
                 </span>
               </div>
             </div>
 
-            <div className="row-between">
-              <div className="row-wrap">
-                <span className="section-subheading">Contributing cameras:</span>
-                {fusion.contributing_cameras.length > 0 ? (
-                  fusion.contributing_cameras.map((name) => (
-                    <StatusBadge key={name} severity="ok" label={name} />
-                  ))
-                ) : (
-                  <StatusBadge severity="fault" label="None contributing" />
-                )}
-              </div>
-              <div className="row-wrap">
-                {fusion.valid && (
-                  <StatusBadge
-                    className="field-pose-age-badge"
-                    severity={fusedStale ? 'fault' : 'ok'}
-                    label={
-                      fusedStale
-                        ? `Pose Stale (${formatFrameAge(fusedAgeMs, true, 1)})`
-                        : `Pose Age ${formatFrameAge(fusedAgeMs, true, 1)}`
-                    }
-                  />
-                )}
-                <StatusBadge
-                  className="field-clock-badge"
-                  severity={clock.shared_clock && !clock.warning ? 'ok' : 'warn'}
-                  label={
-                    <>
-                      Clock Sync: {clock.clock_domain} · Spread{' '}
-                      <span className="num-slot-ms">{clock.spread_ms.toFixed(1)} ms</span>
-                    </>
-                  }
-                />
-              </div>
+            <div className="row-wrap">
+              <span className="section-subheading">Contributing cameras:</span>
+              {fusion.contributing_cameras.length > 0 ? (
+                fusion.contributing_cameras.map((name) => (
+                  <StatusBadge key={name} severity="ok" label={name} />
+                ))
+              ) : (
+                <StatusBadge severity="fault" label="None contributing" />
+              )}
             </div>
           </div>
 
@@ -367,18 +453,18 @@ export function FieldFusionView({
               aria-labelledby={perCamTableId}
               className="table-wrapper"
             >
-              <table className="data-table data-table-responsive">
+              <table className="data-table field-poses-table">
                 <caption className="visually-hidden">
                   Individual camera robot pose estimates and fusion contribution status
                 </caption>
                 <thead>
                   <tr>
-                    <th scope="col">Camera (Marker)</th>
+                    <th scope="col">Camera</th>
                     <th scope="col" className="col-pose-val">X (m)</th>
                     <th scope="col" className="col-pose-val">Y (m)</th>
-                    <th scope="col" className="col-pose-val">Yaw (deg)</th>
+                    <th scope="col" className="col-pose-val">Yaw</th>
                     <th scope="col" className="col-trust">Tags / Trust</th>
-                    <th scope="col" className="col-age-ms">Age (ms)</th>
+                    <th scope="col" className="col-age-ms">Age</th>
                     <th scope="col" className="col-fusion">Fusion</th>
                   </tr>
                 </thead>
@@ -411,7 +497,8 @@ export function FieldFusionView({
                           <th scope="row">
                             <button
                               type="button"
-                              className="btn btn-compact"
+                              className="btn btn-compact btn-ghost"
+                              title={`Inspect ${pcp.name} (${idStyle.shapeLabel} marker)`}
                               onClick={(ev) => {
                                 ev.stopPropagation();
                                 onSelectCamera(pcp.stable_key);
@@ -419,18 +506,15 @@ export function FieldFusionView({
                             >
                               <CameraMarkerSwatch index={camIdx} color={color} />
                               <span>{pcp.name}</span>
-                              <span className="text-muted" style={{fontSize: '0.72rem'}}>
-                                ({idStyle.shapeLabel})
-                              </span>
                             </button>
                           </th>
                           <td data-label="X (m)" className="mono col-pose-val">
-                            {pcp.valid ? `${pcp.pose_2d.x_m.toFixed(2)} m` : '—'}
+                            {pcp.valid ? pcp.pose_2d.x_m.toFixed(2) : '—'}
                           </td>
                           <td data-label="Y (m)" className="mono col-pose-val">
-                            {pcp.valid ? `${pcp.pose_2d.y_m.toFixed(2)} m` : '—'}
+                            {pcp.valid ? pcp.pose_2d.y_m.toFixed(2) : '—'}
                           </td>
-                          <td data-label="Yaw (deg)" className="mono col-pose-val">
+                          <td data-label="Yaw" className="mono col-pose-val">
                             {pcp.valid
                               ? `${(pcp.pose_2d.yaw_rad * RAD_TO_DEG).toFixed(1)}°`
                               : '—'}
@@ -462,6 +546,8 @@ export function FieldFusionView({
               </table>
             </div>
           </div>
+        </div>
+      </div>
     </section>
   );
 }

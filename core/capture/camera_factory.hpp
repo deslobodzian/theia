@@ -68,6 +68,9 @@ class SyntheticCameraSource final : public CameraSource {
     double orbit_radius_y_m{0.75};
     double yaw_sweep_rad{0.28};
     double cycle_period_s{12.0};
+    // When true, UpdateFieldLayout() automatically updates the built-in orbit
+    // center/radii/sweep to match the new layout's origin convention and tags.
+    bool auto_recenter_on_layout_change{false};
     // Optional shared monotonic epoch (ns) so multi-camera synthetic rigs move
     // in lockstep on the exact same robot trajectory.
     int64_t trajectory_epoch_ns{0};

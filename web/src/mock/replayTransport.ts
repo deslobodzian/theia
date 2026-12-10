@@ -32,6 +32,7 @@ import {
   FRC_APRILTAG_SIZE_M,
   GOOD_CALIBRATION_RMS_PX,
   HIGH_AMBIGUITY_RATIO_THRESHOLD,
+  inferFieldOriginConvention,
   LAYOUT_SHORT_HASH_CHARS,
   MAX_EXTRINSIC_TRANSLATION_M,
   MAX_LATENCY_OFFSET_MS,
@@ -59,7 +60,9 @@ import {
   type DeleteCalibrationSampleResponse,
   type DetectorSettings,
   type FaultScenarioId,
+  type FieldImageSpec,
   type FieldLayoutRequest,
+  type FieldOriginConvention,
   type FieldSpec,
   type FieldTagSpec,
   type FrameResult,
@@ -80,8 +83,18 @@ import {
 
 // Replay simulation timing, network, recording, and synthetic physics constants.
 const QUAT_NORM_EPSILON = 1e-12;
+const ANDYMARK_FIELD_LENGTH_M = 16.518; // 2026 FRC Rebuilt AndyMark field length
+const ANDYMARK_FIELD_WIDTH_M = 8.043; // 2026 FRC Rebuilt AndyMark field width
 const DEMO_FIELD_LENGTH_M = 10.0;
 const DEMO_FIELD_WIDTH_M = 6.0;
+// Official WPILib 2026 FRC Rebuilt field graphic crop bounds (4196x2035 px reference PNG).
+const REBUILT_2026_FIELD_IMAGE: FieldImageSpec = {
+  path: '2026-rebuilt.png',
+  top_px: 121,
+  left_px: 254,
+  bottom_px: 1917,
+  right_px: 3951,
+};
 const FRC_TEAM_IP_OCTET_DIVISOR = 100;
 const DEFAULT_REPLAY_TEAM_NUMBER = 5687;
 const WRONG_TEAM_FAULT_NUMBER = 9999;
@@ -357,48 +370,101 @@ export function computeReplayLayoutHashes(
 }
 
 const REBUILT_TAGS: FieldTagSpec[] = [
-  {id: 1, x_m: 11.8779798, y_m: 7.4247756, z_m: 0.889, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
-  {id: 2, x_m: 11.9154194, y_m: 4.638039999999999, z_m: 1.12395, yaw_rad: Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
-  {id: 3, x_m: 11.3118646, y_m: 4.3902376, z_m: 1.12395, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
-  {id: 4, x_m: 11.3118646, y_m: 4.0346376, z_m: 1.12395, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
-  {id: 5, x_m: 11.9154194, y_m: 3.4312351999999997, z_m: 1.12395, yaw_rad: -Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
-  {id: 6, x_m: 11.8779798, y_m: 0.6444996, z_m: 0.889, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
-  {id: 7, x_m: 11.9528844, y_m: 0.6444996, z_m: 0.889, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
-  {id: 8, x_m: 12.2710194, y_m: 3.4312351999999997, z_m: 1.12395, yaw_rad: -Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
-  {id: 9, x_m: 12.519177399999998, y_m: 3.6790375999999996, z_m: 1.12395, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
-  {id: 10, x_m: 12.519177399999998, y_m: 4.0346376, z_m: 1.12395, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
-  {id: 11, x_m: 12.2710194, y_m: 4.638039999999999, z_m: 1.12395, yaw_rad: Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
-  {id: 12, x_m: 11.9528844, y_m: 7.4247756, z_m: 0.889, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
-  {id: 13, x_m: 16.5333172, y_m: 7.4033126, z_m: 0.55245, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
-  {id: 14, x_m: 16.5333172, y_m: 6.9715126, z_m: 0.55245, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
-  {id: 15, x_m: 16.5329616, y_m: 4.3235626, z_m: 0.55245, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
-  {id: 16, x_m: 16.5329616, y_m: 3.8917626, z_m: 0.55245, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
-  {id: 17, x_m: 4.6630844, y_m: 0.6444996, z_m: 0.889, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
-  {id: 18, x_m: 4.6256194, y_m: 3.4312351999999997, z_m: 1.12395, yaw_rad: -Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
-  {id: 19, x_m: 5.229174199999999, y_m: 3.6790375999999996, z_m: 1.12395, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
-  {id: 20, x_m: 5.229174199999999, y_m: 4.0346376, z_m: 1.12395, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
-  {id: 21, x_m: 4.6256194, y_m: 4.638039999999999, z_m: 1.12395, yaw_rad: Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
-  {id: 22, x_m: 4.6630844, y_m: 7.4247756, z_m: 0.889, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
-  {id: 23, x_m: 4.5881798, y_m: 7.4247756, z_m: 0.889, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
-  {id: 24, x_m: 4.2700194, y_m: 4.638039999999999, z_m: 1.12395, yaw_rad: Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
-  {id: 25, x_m: 4.0218614, y_m: 4.3902376, z_m: 1.12395, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
-  {id: 26, x_m: 4.0218614, y_m: 4.0346376, z_m: 1.12395, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
-  {id: 27, x_m: 4.2700194, y_m: 3.4312351999999997, z_m: 1.12395, yaw_rad: -Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
-  {id: 28, x_m: 4.5881798, y_m: 0.6444996, z_m: 0.889, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
-  {id: 29, x_m: 0.0077469999999999995, y_m: 0.6659626, z_m: 0.55245, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
-  {id: 30, x_m: 0.0077469999999999995, y_m: 1.0977626, z_m: 0.55245, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
-  {id: 31, x_m: 0.0080772, y_m: 3.7457125999999996, z_m: 0.55245, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
-  {id: 32, x_m: 0.0080772, y_m: 4.1775126, z_m: 0.55245, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 1, x_m: -3.6074798000000112, y_m: -3.3902756000000087, z_m: 0.889, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 2, x_m: -3.644919400000011, y_m: -0.603540000000009, z_m: 1.12395, yaw_rad: -Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 3, x_m: -3.041364600000011, y_m: -0.355737600000009, z_m: 1.12395, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 4, x_m: -3.041364600000011, y_m: -0.000137600000009, z_m: 1.12395, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 5, x_m: -3.644919400000011, y_m: 0.6032647999999909, z_m: 1.12395, yaw_rad: Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 6, x_m: -3.6074798000000112, y_m: 3.3900003999999906, z_m: 0.889, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 7, x_m: -3.6823844000000108, y_m: 3.3900003999999906, z_m: 0.889, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 8, x_m: -4.000519400000011, y_m: 0.6032647999999909, z_m: 1.12395, yaw_rad: Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 9, x_m: -4.248677400000012, y_m: 0.355462399999991, z_m: 1.12395, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 10, x_m: -4.248677400000012, y_m: -0.000137600000009, z_m: 1.12395, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 11, x_m: -4.000519400000011, y_m: -0.603540000000009, z_m: 1.12395, yaw_rad: -Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 12, x_m: -3.6823844000000108, y_m: -3.3902756000000087, z_m: 0.889, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 13, x_m: -8.262817200000011, y_m: -3.368812600000009, z_m: 0.55245, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 14, x_m: -8.262817200000011, y_m: -2.937012600000009, z_m: 0.55245, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 15, x_m: -8.26246160000001, y_m: -0.28906260000000894, z_m: 0.55245, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 16, x_m: -8.26246160000001, y_m: 0.142737399999991, z_m: 0.55245, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 17, x_m: 3.607415599999989, y_m: 3.3900003999999906, z_m: 0.889, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 18, x_m: 3.6448805999999885, y_m: 0.6032647999999909, z_m: 1.12395, yaw_rad: Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 19, x_m: 3.0413257999999885, y_m: 0.355462399999991, z_m: 1.12395, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 20, x_m: 3.0413257999999885, y_m: -0.000137600000009, z_m: 1.12395, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 21, x_m: 3.6448805999999885, y_m: -0.603540000000009, z_m: 1.12395, yaw_rad: -Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 22, x_m: 3.607415599999989, y_m: -3.3902756000000087, z_m: 0.889, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 23, x_m: 3.6823201999999884, y_m: -3.3902756000000087, z_m: 0.889, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 24, x_m: 4.000480599999989, y_m: -0.603540000000009, z_m: 1.12395, yaw_rad: -Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 25, x_m: 4.248638599999989, y_m: -0.355737600000009, z_m: 1.12395, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 26, x_m: 4.248638599999989, y_m: -0.000137600000009, z_m: 1.12395, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 27, x_m: 4.000480599999989, y_m: 0.6032647999999909, z_m: 1.12395, yaw_rad: Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 28, x_m: 3.6823201999999884, y_m: 3.3900003999999906, z_m: 0.889, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 29, x_m: 8.26275299999999, y_m: 3.368537399999991, z_m: 0.55245, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 30, x_m: 8.26275299999999, y_m: 2.936737399999991, z_m: 0.55245, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 31, x_m: 8.262422799999987, y_m: 0.28878739999999103, z_m: 0.55245, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 32, x_m: 8.262422799999987, y_m: -0.14301260000000898, z_m: 0.55245, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
 ];
 
-/** Exact 2026 FRC Rebuilt Welded field tags (matches core/data/2026-rebuilt-welded.json). */
+/** Exact 2026 FRC Rebuilt Welded field tags in WPILib 2027 center-origin frame (matches core/data/2026-rebuilt-welded.json). */
 export const FIELD_2026_REBUILT: FieldSpec = {
   name: '2026 FRC Rebuilt Welded',
   length_m: DEFAULT_FIELD_LENGTH_M,
   width_m: DEFAULT_FIELD_WIDTH_M,
+  origin_convention: 'field_center',
+  field_image: REBUILT_2026_FIELD_IMAGE,
   layout_version: '1',
   ...computeReplayLayoutHashes(DEFAULT_FIELD_LENGTH_M, DEFAULT_FIELD_WIDTH_M, REBUILT_TAGS),
   tags: REBUILT_TAGS,
+};
+
+const REBUILT_ANDYMARK_TAGS: FieldTagSpec[] = [
+  {id: 1, x_m: -3.6049589999999903, y_m: -3.3899914000000075, z_m: 0.889, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 2, x_m: -3.6423985999999906, y_m: -0.6032558000000078, z_m: 1.12395, yaw_rad: -Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 3, x_m: -3.0388437999999907, y_m: -0.3554534000000078, z_m: 1.12395, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 4, x_m: -3.0388437999999907, y_m: 0.0001465999999922, z_m: 1.12395, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 5, x_m: -3.6423985999999906, y_m: 0.6035489999999922, z_m: 1.12395, yaw_rad: Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 6, x_m: -3.6049589999999903, y_m: 3.390284599999992, z_m: 0.889, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 7, x_m: -3.6798635999999902, y_m: 3.390284599999992, z_m: 0.889, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 8, x_m: -3.9979985999999905, y_m: 0.6035489999999922, z_m: 1.12395, yaw_rad: Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 9, x_m: -4.24615659999999, y_m: 0.3557465999999922, z_m: 1.12395, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 10, x_m: -4.24615659999999, y_m: 0.0001465999999922, z_m: 1.12395, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 11, x_m: -3.9979985999999905, y_m: -0.6032558000000078, z_m: 1.12395, yaw_rad: -Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 12, x_m: -3.6798635999999902, y_m: -3.3899914000000075, z_m: 0.889, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 13, x_m: -8.24033199999999, y_m: -3.370408000000008, z_m: 0.55245, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 14, x_m: -8.24033199999999, y_m: -2.938608000000008, z_m: 0.55245, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 15, x_m: -8.239976399999989, y_m: -0.29098820000000775, z_m: 0.55245, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 16, x_m: -8.239976399999989, y_m: 0.1408117999999922, z_m: 0.55245, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 17, x_m: 3.6099364000000094, y_m: 3.390284599999992, z_m: 0.889, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 18, x_m: 3.647401400000009, y_m: 0.6035489999999922, z_m: 1.12395, yaw_rad: Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 19, x_m: 3.043846600000009, y_m: 0.3557465999999922, z_m: 1.12395, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 20, x_m: 3.043846600000009, y_m: 0.0001465999999922, z_m: 1.12395, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 21, x_m: 3.647401400000009, y_m: -0.6032558000000078, z_m: 1.12395, yaw_rad: -Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 22, x_m: 3.6099364000000094, y_m: -3.3899914000000075, z_m: 0.889, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 23, x_m: 3.6848410000000094, y_m: -3.3899914000000075, z_m: 0.889, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 24, x_m: 4.003001400000009, y_m: -0.6032558000000078, z_m: 1.12395, yaw_rad: -Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 25, x_m: 4.251134000000009, y_m: -0.3554534000000078, z_m: 1.12395, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 26, x_m: 4.251134000000009, y_m: 0.0001465999999922, z_m: 1.12395, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 27, x_m: 4.003001400000009, y_m: 0.6035489999999922, z_m: 1.12395, yaw_rad: Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 28, x_m: 3.6848410000000094, y_m: 3.390284599999992, z_m: 0.889, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 29, x_m: 8.245309400000009, y_m: 3.370726599999992, z_m: 0.55245, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 30, x_m: 8.245309400000009, y_m: 2.938926599999992, z_m: 0.55245, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 31, x_m: 8.244953800000008, y_m: 0.29130679999999215, z_m: 0.55245, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 32, x_m: 8.244953800000008, y_m: -0.14049320000000778, z_m: 0.55245, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
+];
+
+/** Exact 2026 FRC Rebuilt AndyMark field tags in WPILib 2027 center-origin frame (matches core/data/2026-rebuilt-andymark.json). */
+export const FIELD_2026_REBUILT_ANDYMARK: FieldSpec = {
+  name: '2026 FRC Rebuilt AndyMark',
+  length_m: ANDYMARK_FIELD_LENGTH_M,
+  width_m: ANDYMARK_FIELD_WIDTH_M,
+  origin_convention: 'field_center',
+  field_image: REBUILT_2026_FIELD_IMAGE,
+  layout_version: '1',
+  ...computeReplayLayoutHashes(
+    ANDYMARK_FIELD_LENGTH_M,
+    ANDYMARK_FIELD_WIDTH_M,
+    REBUILT_ANDYMARK_TAGS,
+  ),
+  tags: REBUILT_ANDYMARK_TAGS,
 };
 
 const DEMO_TAGS: FieldTagSpec[] = [
@@ -412,6 +478,8 @@ export const FIELD_DEMO_ARENA: FieldSpec = {
   name: 'Demo Arena (4-Tag Practice Wall)',
   length_m: DEMO_FIELD_LENGTH_M,
   width_m: DEMO_FIELD_WIDTH_M,
+  origin_convention: 'blue_wall',
+  field_image: null,
   layout_version: '1',
   ...computeReplayLayoutHashes(DEMO_FIELD_LENGTH_M, DEMO_FIELD_WIDTH_M, DEMO_TAGS),
   tags: DEMO_TAGS,
@@ -662,6 +730,67 @@ export function parseUploadedLayout(raw: unknown, fallbackName?: string): FieldS
   if (tags.length === 0) {
     throw new Error('Field layout JSON contains no valid AprilTag poses.');
   }
+  const hasFieldImage =
+    'field-image' in obj || 'field_image' in obj;
+  const rawImg = 'field-image' in obj ? obj['field-image'] : obj.field_image;
+  let field_image: FieldImageSpec | null = null;
+  if (hasFieldImage && rawImg !== null && rawImg !== undefined) {
+    if (typeof rawImg !== 'object' || Array.isArray(rawImg)) {
+      throw new Error("Field layout 'field-image' must be an object.");
+    }
+    const imgObj = rawImg as Record<string, unknown>;
+    if (typeof imgObj.path !== 'string' || imgObj.path.trim().length === 0) {
+      throw new Error("Field layout 'field-image.path' must be a non-empty string.");
+    }
+    const path = imgObj.path.trim();
+    const topRaw = imgObj.top_px ?? imgObj.top;
+    const leftRaw = imgObj.left_px ?? imgObj.left;
+    const bottomRaw = imgObj.bottom_px ?? imgObj.bottom;
+    const rightRaw = imgObj.right_px ?? imgObj.right;
+    if (
+      typeof topRaw !== 'number' ||
+      typeof leftRaw !== 'number' ||
+      typeof bottomRaw !== 'number' ||
+      typeof rightRaw !== 'number' ||
+      !Number.isInteger(topRaw) ||
+      !Number.isInteger(leftRaw) ||
+      !Number.isInteger(bottomRaw) ||
+      !Number.isInteger(rightRaw) ||
+      leftRaw < 0 ||
+      topRaw < 0 ||
+      rightRaw <= leftRaw ||
+      bottomRaw <= topRaw
+    ) {
+      throw new Error(
+        "Field layout 'field-image' crop bounds must be valid integers (left >= 0, top >= 0, right > left, bottom > top).",
+      );
+    }
+    field_image = {
+      path,
+      top_px: topRaw,
+      left_px: leftRaw,
+      bottom_px: bottomRaw,
+      right_px: rightRaw,
+    };
+  }
+  const hasOrigin = 'origin_convention' in obj || 'origin' in obj;
+  const rawOrigin = 'origin_convention' in obj ? obj.origin_convention : obj.origin;
+  let explicitOrigin: FieldOriginConvention | undefined;
+  if (hasOrigin && rawOrigin !== undefined) {
+    if (rawOrigin === 'field_center' || rawOrigin === 'blue_wall') {
+      explicitOrigin = rawOrigin;
+    } else {
+      throw new Error(
+        `Field layout unknown 'origin' value '${String(rawOrigin)}' (expected 'field_center' or 'blue_wall').`,
+      );
+    }
+  }
+  const origin_convention = inferFieldOriginConvention({
+    origin_convention: explicitOrigin,
+    length_m,
+    width_m,
+    tags,
+  });
   const layoutVersion =
     typeof obj.layout_version === 'string' || typeof obj.layout_version === 'number'
       ? String(obj.layout_version)
@@ -673,6 +802,8 @@ export function parseUploadedLayout(raw: unknown, fallbackName?: string): FieldS
     name,
     length_m,
     width_m,
+    origin_convention,
+    field_image,
     layout_version: layoutVersion,
     ...hashes,
     tags,
@@ -1003,7 +1134,16 @@ export class ReplayVisionTransport implements VisionTransport {
         yaw_rad: 0.14 * Math.sin(t * 0.5),
       };
     }
-    // Glide smoothly between Blue alliance wall (x~0) and Blue hub (x~4.0..5.2)
+    if (inferFieldOriginConvention(this.field) === 'field_center') {
+      // Orbit in Red alliance zone between Red wall (x~-8.26) and Red hub (x~-4.25),
+      // giving front cameras clean multi-tag sightlines to tags 9/10 and rear camera to 15/16.
+      return {
+        x_m: -6.22 + 0.42 * Math.sin(t * 0.38),
+        y_m: -0.06 + 0.62 * Math.cos(t * 0.29),
+        yaw_rad: 0.18 * Math.sin(t * 0.44),
+      };
+    }
+    // Legacy pre-2027 Blue-wall origin: glide between Blue alliance wall (x~0) and Blue hub (x~4.0..5.2).
     return {
       x_m: 2.05 + 0.42 * Math.sin(t * 0.38),
       y_m: 3.95 + 0.62 * Math.cos(t * 0.29),
@@ -2650,8 +2790,13 @@ export class ReplayVisionTransport implements VisionTransport {
   async setFieldLayout(request: FieldLayoutRequest): Promise<AppSnapshot> {
     this.assertUnlocked();
     if ('preset' in request) {
-      this.field =
-        request.preset === 'demo-arena' ? FIELD_DEMO_ARENA : FIELD_2026_REBUILT;
+      if (request.preset === 'demo-arena') {
+        this.field = FIELD_DEMO_ARENA;
+      } else if (request.preset === '2026-rebuilt-andymark') {
+        this.field = FIELD_2026_REBUILT_ANDYMARK;
+      } else {
+        this.field = FIELD_2026_REBUILT;
+      }
     } else {
       try {
         this.field = parseUploadedLayout(request.json, request.name);

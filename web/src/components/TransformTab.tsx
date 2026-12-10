@@ -285,17 +285,27 @@ export function TransformTab({
       <RobotMountPreview3D mount={validation.values} />
       <form onSubmit={(e) => void handleSubmit(e)} className="stack-md">
         <fieldset className="fieldset-box">
-          <legend>Camera Position on Robot (meters)</legend>
-          <span className="field-hint">
-            Measure from the center of the robot drivetrain on the carpet to the camera lens center (within ±{MAX_EXTRINSIC_TRANSLATION_M} m).
-          </span>
+          <legend>Camera Position on Robot (m)</legend>
+          <div className="field-label-group">
+            <span className="field-label-group-lead">
+              <span className="field-hint">
+                Carpet drivetrain center &rarr; lens center (±{MAX_EXTRINSIC_TRANSLATION_M} m)
+              </span>
+              <span
+                className="label-help-tip"
+                title={`Measure from the center of the robot drivetrain on the carpet to the camera lens center (within ±${MAX_EXTRINSIC_TRANSLATION_M} m, WPILib NWU).`}
+                aria-label={`Measure from the center of the robot drivetrain on the carpet to the camera lens center (within ±${MAX_EXTRINSIC_TRANSLATION_M} m, WPILib NWU).`}
+              >
+                ?
+              </span>
+            </span>
+          </div>
 
           <div className="grid-3">
             <div className="field-group">
               <label htmlFor={xId} className="field-label">
                 X (m)
               </label>
-              <span className="field-hint">+ Forward</span>
               <input
                 id={xId}
                 type="number"
@@ -306,6 +316,7 @@ export function TransformTab({
                 disabled={disabled || busy}
                 onChange={(e) => setXM(e.target.value)}
               />
+              <span className="field-hint">+ Forward</span>
               {xM.trim() !== '' && validation.errors.x_m && (
                 <span className="field-hint text-fault">{validation.errors.x_m}</span>
               )}
@@ -315,7 +326,6 @@ export function TransformTab({
               <label htmlFor={yId} className="field-label">
                 Y (m)
               </label>
-              <span className="field-hint">+ Left</span>
               <input
                 id={yId}
                 type="number"
@@ -326,6 +336,7 @@ export function TransformTab({
                 disabled={disabled || busy}
                 onChange={(e) => setYM(e.target.value)}
               />
+              <span className="field-hint">+ Left</span>
               {yM.trim() !== '' && validation.errors.y_m && (
                 <span className="field-hint text-fault">{validation.errors.y_m}</span>
               )}
@@ -335,7 +346,6 @@ export function TransformTab({
               <label htmlFor={zId} className="field-label">
                 Z (m)
               </label>
-              <span className="field-hint">+ Up</span>
               <input
                 id={zId}
                 type="number"
@@ -346,6 +356,7 @@ export function TransformTab({
                 disabled={disabled || busy}
                 onChange={(e) => setZM(e.target.value)}
               />
+              <span className="field-hint">+ Up</span>
               {zM.trim() !== '' && validation.errors.z_m && (
                 <span className="field-hint text-fault">{validation.errors.z_m}</span>
               )}
@@ -354,17 +365,27 @@ export function TransformTab({
         </fieldset>
 
         <fieldset className="fieldset-box">
-          <legend>Camera Orientation (degrees)</legend>
-          <span className="field-hint">
-            Right-hand WPILib NWU rotations. Remember: <strong>positive Pitch tilts the lens DOWN</strong> (use negative Pitch if angled upward at high tags). Portrait (±90°) and inverted (180°) mounts automatically display the camera view upright (0° / 90° / 180° / 270°) without altering raw sensor pixels.
-          </span>
+          <legend>Camera Orientation (deg)</legend>
+          <div className="field-label-group">
+            <span className="field-label-group-lead">
+              <span className="field-hint">
+                WPILib NWU · <strong>+Pitch tilts lens DOWN</strong>
+              </span>
+              <span
+                className="label-help-tip"
+                title="Right-hand WPILib NWU rotations. Positive Pitch tilts the lens DOWN (use negative Pitch if angled upward). Portrait (±90°) and inverted (180°) mounts auto-display upright without altering raw sensor pixels."
+                aria-label="Right-hand WPILib NWU rotations. Positive Pitch tilts the lens DOWN. Portrait and inverted mounts auto-display upright."
+              >
+                ?
+              </span>
+            </span>
+          </div>
 
           <div className="grid-3">
             <div className="field-group">
               <label htmlFor={rollId} className="field-label">
                 Roll (deg)
               </label>
-              <span className="field-hint">+ CW fwd</span>
               <input
                 id={rollId}
                 type="number"
@@ -375,6 +396,7 @@ export function TransformTab({
                 disabled={disabled || busy}
                 onChange={(e) => setRollDeg(e.target.value)}
               />
+              <span className="field-hint">+ CW fwd</span>
               {rollDeg.trim() !== '' && validation.errors.roll_deg && (
                 <span className="field-hint text-fault">{validation.errors.roll_deg}</span>
               )}
@@ -384,7 +406,6 @@ export function TransformTab({
               <label htmlFor={pitchId} className="field-label">
                 Pitch (deg)
               </label>
-              <span className="field-hint">+ Down</span>
               <input
                 id={pitchId}
                 type="number"
@@ -395,6 +416,7 @@ export function TransformTab({
                 disabled={disabled || busy}
                 onChange={(e) => setPitchDeg(e.target.value)}
               />
+              <span className="field-hint">+ Down</span>
               {pitchDeg.trim() !== '' && validation.errors.pitch_deg && (
                 <span className="field-hint text-fault">{validation.errors.pitch_deg}</span>
               )}
@@ -404,7 +426,6 @@ export function TransformTab({
               <label htmlFor={yawId} className="field-label">
                 Yaw (deg)
               </label>
-              <span className="field-hint">+ Left CCW</span>
               <input
                 id={yawId}
                 type="number"
@@ -415,6 +436,7 @@ export function TransformTab({
                 disabled={disabled || busy}
                 onChange={(e) => setYawDeg(e.target.value)}
               />
+              <span className="field-hint">+ Left CCW</span>
               {yawDeg.trim() !== '' && validation.errors.yaw_deg && (
                 <span className="field-hint text-fault">{validation.errors.yaw_deg}</span>
               )}
@@ -422,13 +444,13 @@ export function TransformTab({
           </div>
         </fieldset>
 
-        <div className="row-wrap">
+        <div className="btn-row-split">
           <button
             type="submit"
             className="btn btn-primary"
             disabled={disabled || busy || !validation.valid}
           >
-            {busy ? 'Applying…' : 'Apply Robot -> Camera Transform'}
+            {busy ? 'Applying…' : 'Apply Transform'}
           </button>
           <button
             type="button"

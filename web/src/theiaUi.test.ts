@@ -17,11 +17,21 @@ import {
   shouldPromptForMatchLockTokenBeforeRequest,
   TrustSafetyHeader,
 } from './components/TrustSafetyHeader';
-import {ReplayVisionTransport} from './mock/replayTransport';
+import {
+  FIELD_2026_REBUILT,
+  FIELD_2026_REBUILT_ANDYMARK,
+  FIELD_DEMO_ARENA,
+  ReplayVisionTransport,
+} from './mock/replayTransport';
 import {LiveVisionTransport} from './protocol/visionClient';
+import {
+  layoutFieldTagLabels,
+  renderFieldCanvas,
+} from './render/fieldCanvas';
 import {createVisionStore} from './store/visionStore';
 import {
   DEFAULT_SIM_ROBOT_POSE_TOPIC,
+  getFieldBounds,
   MAX_LATENCY_OFFSET_MS,
   MIN_LATENCY_OFFSET_MS,
   type AppSnapshot,
@@ -893,5 +903,369 @@ describe('Camera tuning Match Lock & latency_offset_ms parity', () => {
     });
     expect(imported.nt4.gyro_rotation2d_topic).toBe('/Robot/Heading');
     expect(imported.cameras[0].latency_offset_ms).toBe(14.5);
+  });
+});
+
+describe('UI Visual Audit Fixes: Workspace, Pit-First Forms, Field Cockpit, Tag De-Collision & Setup Balance', () => {
+  const overlays: OverlayOptions = {
+    showQuads: true,
+    showCornerIndices: false,
+    showTagIds: true,
+    showRejected: false,
+    showObjects: true,
+    showCrosshair: false,
+  };
+
+  it('uses viewport-locked .camera-workspace with inline .camera-stage-switcher and 5-KPI hairline bar in CameraTuningView', () => {
+    const snapshot = makeSnapshot();
+    const store = createVisionStore({initialMode: 'live'});
+    store.applySnapshot(snapshot, 1000);
+    const html = renderToStaticMarkup(
+      createElement(CameraTuningView, {
+        snapshot,
+        camera: snapshot.cameras[0],
+        store,
+        disabled: false,
+        saving: false,
+        overlays,
+        selectedTagId: null,
+        onSelectCamera: () => {},
+        onSelectTag: () => {},
+        onToggleOverlay: () => {},
+        onUpdateConfig: async () => {},
+        onSaveConfig: async () => {},
+        onIdentify: async () => {},
+        onCaptureSnapshot: async () => {},
+        onOpenCopyDialog: () => {},
+        onCalibrateStart: async () => {},
+        onCalibrateCapture: async () => {},
+        onCalibrateSolve: async () => {},
+        onCalibrateCancel: async () => {},
+        onCalibrateDeleteSample: async () => {},
+        onCalibrateExportJson: async () => null,
+        onCalibrateImportJson: async () => null,
+      }),
+    );
+
+    expect(html).toContain('class="camera-workspace"');
+    expect(html).toContain('class="camera-stage-switcher"');
+    expect(html).not.toContain('class="cam-switcher"');
+    expect(html).toContain('telemetry-bar telemetry-bar-5');
+    expect(html).toContain('class="tuning-drawer"');
+    expect(html).toContain('class="tuning-drawer-body"');
+  });
+
+  it('orders Exposure & Gain and Stream Bandwidth first in CaptureStreamTab, collapses low-frequency groups, and removes duplicate Identify Camera', () => {
+    const html = renderToStaticMarkup(
+      createElement(CaptureStreamTab, {
+        camera: makeCamera(),
+        totalBandwidthKbps: 420,
+        bandwidthCapKbps: 4000,
+        disabled: false,
+        onUpdateConfig: async () => {},
+        onOpenCopyDialog: () => {},
+      }),
+    );
+
+    const expIdx = html.indexOf('Exposure &amp; Gain');
+    const streamIdx = html.indexOf('Stream Bandwidth');
+    const modeIdx = html.indexOf('Capture Mode &amp; Readback');
+    const latencyIdx = html.indexOf('Timestamp Latency Offset');
+    const identityIdx = html.indexOf('Camera Identity &amp; Power');
+
+    expect(expIdx).toBeGreaterThan(-1);
+    expect(streamIdx).toBeGreaterThan(expIdx);
+    expect(modeIdx).toBeGreaterThan(streamIdx);
+    expect(latencyIdx).toBeGreaterThan(modeIdx);
+    expect(identityIdx).toBeGreaterThan(latencyIdx);
+
+    // Low-frequency sections sit in collapsed-by-default disclosures
+    expect(html).toContain('<details class="panel-disclosure">');
+    expect(html).not.toMatch(/<details[^>]*\bopen\b/);
+    // Duplicate Identify button removed (lives in CameraTuningView video header)
+    expect(html).not.toContain('Identify Camera');
+  });
+
+  it('renders FieldFusionView in asymmetric .field-cockpit with 2x2 KPIs and without duplicated WPILib Blue Origin header text', () => {
+    const snapshot = makeSnapshot();
+    const store = createVisionStore({initialMode: 'live'});
+    store.applySnapshot(snapshot, 1000);
+    const html = renderToStaticMarkup(
+      createElement(FieldFusionView, {
+        snapshot,
+        store,
+        selectedCameraKey: snapshot.cameras[0].stable_key,
+        selectedTagId: null,
+        onSelectCamera: () => {},
+        onOpenSetup: () => {},
+      }),
+    );
+
+    expect(html).toContain('class="field-cockpit"');
+    expect(html).toContain('field-cockpit-map');
+    expect(html).toContain('field-cockpit-side');
+    expect(html).toContain('telemetry-bar telemetry-bar-2x2');
+    expect(html).not.toContain('WPILib Blue Origin:');
+    // Field Graphic toggle renders enabled and checked by default for 2026 Rebuilt
+    expect(html).toContain('Field Graphic');
+    const graphicInputMatch = html.match(/<input[^>]*id="fm-graphic"[^>]*>/);
+    expect(graphicInputMatch).not.toBeNull();
+    expect(graphicInputMatch?.[0]).toContain('checked=""');
+    expect(graphicInputMatch?.[0]).not.toContain('disabled=""');
+
+    // Demo Arena (no bundled graphic) disables the Field Graphic toggle with helpful tooltip
+    const demoHtml = renderToStaticMarkup(
+      createElement(FieldFusionView, {
+        snapshot: makeSnapshot({field: FIELD_DEMO_ARENA}),
+        store,
+        selectedCameraKey: snapshot.cameras[0].stable_key,
+        selectedTagId: null,
+        onSelectCamera: () => {},
+        onOpenSetup: () => {},
+      }),
+    );
+    expect(demoHtml).toContain('title="No bundled graphic for this layout"');
+    const demoGraphicInput = demoHtml.match(/<input[^>]*id="fm-graphic"[^>]*>/);
+    expect(demoGraphicInput).not.toBeNull();
+    expect(demoGraphicInput?.[0]).toContain('disabled=""');
+  });
+
+  it('de-collides all 32 tag ID labels of 2026 FRC Rebuilt Welded with zero bounding-box overlaps across desktop canvas sizes', () => {
+    const bounds = getFieldBounds(FIELD_2026_REBUILT);
+    const sizes: [number, number][] = [
+      [760, 400],
+      [900, 500],
+      [1100, 560],
+    ];
+    for (const [cw, ch] of sizes) {
+      const availW = cw - 40 - 24;
+      const availH = ch - 26 - 46;
+      const pxPerMeter = Math.min(
+        availW / bounds.lengthM,
+        availH / bounds.widthM,
+      );
+      const drawW = bounds.lengthM * pxPerMeter;
+      const drawH = bounds.widthM * pxPerMeter;
+      const fieldLeft = 40 + (availW - drawW) * 0.5;
+      const fieldTop = 26 + (availH - drawH) * 0.5;
+      const fieldBottom = fieldTop + drawH;
+
+      const inputs = FIELD_2026_REBUILT.tags.map((ft) => ({
+        id: ft.id,
+        xPx: fieldLeft + (ft.x_m - bounds.minX) * pxPerMeter,
+        yPx: fieldTop + (bounds.maxY - ft.y_m) * pxPerMeter,
+        yawRad: ft.yaw_rad,
+        seen: ft.id === 22 || ft.id === 23 || ft.id === 6 || ft.id === 7,
+        selected: false,
+        textWidthPx: String(ft.id).length * 6.6,
+      }));
+
+      const placed = layoutFieldTagLabels(
+        inputs,
+        {
+          minX: fieldLeft + 2,
+          maxX: fieldLeft + drawW - 2,
+          minY: fieldTop + 2,
+          maxY: fieldBottom - 2,
+        },
+        Math.max(8, 0.34 * pxPerMeter),
+      );
+      expect(placed).toHaveLength(FIELD_2026_REBUILT.tags.length);
+
+      for (let i = 0; i < placed.length; i++) {
+        for (let j = i + 1; j < placed.length; j++) {
+          const a = placed[i].rect;
+          const b = placed[j].rect;
+          const overlaps =
+            a.x < b.x + b.w &&
+            a.x + a.w > b.x &&
+            a.y < b.y + b.h &&
+            a.y + a.h > b.y;
+          expect(
+            overlaps,
+            `tags ${placed[i].id} and ${placed[j].id} overlapped at ${cw}x${ch}`,
+          ).toBe(false);
+        }
+      }
+    }
+  });
+
+  it('suppresses floating mid-field camera name pills when cameras agree, while drawing leader labels for excluded or disagreeing cameras', () => {
+    const makeCtx = () => {
+      const drawnTexts: {text: string; y: number}[] = [];
+      const ctx = {
+        canvas: {width: 900, height: 480},
+        fillStyle: '',
+        strokeStyle: '',
+        lineWidth: 1,
+        globalAlpha: 1,
+        font: '',
+        textAlign: 'left',
+        textBaseline: 'alphabetic',
+        save() {},
+        restore() {},
+        translate() {},
+        rotate() {},
+        fillRect() {},
+        strokeRect() {},
+        beginPath() {},
+        closePath() {},
+        moveTo() {},
+        lineTo() {},
+        rect() {},
+        arc() {},
+        arcTo() {},
+        setLineDash() {},
+        fill() {},
+        stroke() {},
+        strokeText() {},
+        ellipse() {},
+        measureText(t: string) {
+          return {width: t.length * 6.5};
+        },
+        fillText(t: string, _x: number, y: number) {
+          drawnTexts.push({text: t, y});
+        },
+      } as unknown as CanvasRenderingContext2D;
+      return {ctx, drawnTexts};
+    };
+
+    const cams = [
+      makeCamera({stable_key: 'cam-fl', name: 'front-left'}),
+      makeCamera({stable_key: 'cam-fr', name: 'front-right'}),
+      makeCamera({stable_key: 'cam-rl', name: 'rear-left'}),
+    ];
+    const basePose = {x_m: 6.0, y_m: 4.0, yaw_rad: 0.2};
+    const agreeingFusion = makeSnapshot({cameras: cams}).fusion;
+    agreeingFusion.pose_2d = basePose;
+    agreeingFusion.contributing_cameras = ['front-left', 'front-right', 'rear-left'];
+    agreeingFusion.per_camera_poses = cams.map((c) => ({
+      stable_key: c.stable_key,
+      name: c.name,
+      valid: true,
+      included_in_fusion: true,
+      exclude_reason: null,
+      pose_2d: {...basePose},
+      pose_3d: {x_m: 6, y_m: 4, z_m: 0, qw: 1, qx: 0, qy: 0, qz: 0},
+      tag_count: 2,
+      pose_trust: 'multi_tag',
+      ambiguity_ratio: 0.04,
+      reproj_rms_px: 0.2,
+      frame_age_ms: 12,
+    }));
+
+    const agree = makeCtx();
+    renderFieldCanvas(agree.ctx, FIELD_2026_REBUILT, agreeingFusion, cams, 1000);
+    // Compact fused pill (not giant concatenated list)
+    expect(agree.drawnTexts.some((t) => t.text === 'FUSED · 3 cams')).toBe(true);
+    expect(
+      agree.drawnTexts.some((t) => t.text.includes('front-left + front-right')),
+    ).toBe(false);
+    // Agreeing camera names appear ONLY in the bottom footer bar (y > 440), not floating mid-field
+    const midFieldCamLabels = agree.drawnTexts.filter(
+      (t) =>
+        (t.text === 'front-left' ||
+          t.text === 'front-right' ||
+          t.text === 'rear-left') &&
+        t.y < 440,
+    );
+    expect(midFieldCamLabels).toHaveLength(0);
+
+    // Excluded camera DOES receive an on-field leader label
+    const excludedFusion = {
+      ...agreeingFusion,
+      per_camera_poses: agreeingFusion.per_camera_poses.map((p, idx) =>
+        idx === 2 ? {...p, included_in_fusion: false, exclude_reason: 'stale'} : p,
+      ),
+    };
+    const excl = makeCtx();
+    renderFieldCanvas(excl.ctx, FIELD_2026_REBUILT, excludedFusion, cams, 1000);
+    expect(
+      excl.drawnTexts.some((t) => t.text === 'rear-left (excl)' && t.y < 440),
+    ).toBe(true);
+  });
+
+  it('fixes SetupTestingView Max Position step="0.01", collapses Advanced NT4 & Sim Topics, styles file picker, and removes redundant header badge', () => {
+    const html = renderToStaticMarkup(
+      createElement(SetupTestingView, {
+        snapshot: makeSnapshot({unsaved_changes: false}),
+        transportMode: 'live',
+        disabled: false,
+        saving: false,
+        onSaveConfig: async () => {},
+        onExportConfig: async () => {},
+        onOpenImport: () => {},
+        onRescanCameras: async () => {},
+        onUpdateNt4: async () => {},
+        onUpdateFusion: async () => {},
+        onSetFieldLayout: async () => {},
+        onSwitchTransport: () => {},
+        onTriggerFault: async () => {},
+      }),
+    );
+
+    const maxPosInput = html.match(
+      /<input[^>]*name="disagreement_threshold_m"[^>]*>/,
+    );
+    expect(maxPosInput).not.toBeNull();
+    expect(maxPosInput?.[0]).toContain('step="0.01"');
+    expect(maxPosInput?.[0]).toContain('value="0.25"');
+
+    // Advanced NT4 & Sim Topics collapsed disclosure + styled file picker
+    expect(html).toContain('Advanced NT4 &amp; Sim Topics');
+    expect(html).toContain('<details class="panel-disclosure">');
+    expect(html).not.toMatch(/<details[^>]*\bopen\b/);
+    expect(html).toContain('class="file-picker-btn"');
+    // Redundant header "Config saved" badge removed; Config Path exposes full path via title tooltip
+    expect(html).not.toContain('Config saved');
+    expect(html).toContain('title="/opt/frc-vision/config.json"');
+    // SetupTestingView exposes AndyMark preset option & Coordinates row
+    expect(html).toContain('value="2026-rebuilt-andymark"');
+    expect(html).toContain('2026 Rebuilt AndyMark (Official 32 tags)');
+    expect(html).toContain('<dt>Coordinates</dt>');
+    expect(html).toContain('2027 Center (+X Blue)');
+
+    // AndyMark preset selects 2026-rebuilt-andymark and Demo Arena selects demo-arena + Blue Wall (Legacy)
+    const andyHtml = renderToStaticMarkup(
+      createElement(SetupTestingView, {
+        snapshot: makeSnapshot({field: FIELD_2026_REBUILT_ANDYMARK}),
+        transportMode: 'live',
+        disabled: false,
+        saving: false,
+        onSaveConfig: async () => {},
+        onExportConfig: async () => {},
+        onOpenImport: () => {},
+        onRescanCameras: async () => {},
+        onUpdateNt4: async () => {},
+        onUpdateFusion: async () => {},
+        onSetFieldLayout: async () => {},
+        onSwitchTransport: () => {},
+        onTriggerFault: async () => {},
+      }),
+    );
+    expect(andyHtml).toContain('value="2026-rebuilt-andymark" selected=""');
+    expect(andyHtml).toContain('2027 Center (+X Blue)');
+
+    const demoSetupHtml = renderToStaticMarkup(
+      createElement(SetupTestingView, {
+        snapshot: makeSnapshot({
+          field: {...FIELD_DEMO_ARENA, name: 'Demo Arena (6 Tags)'},
+        }),
+        transportMode: 'live',
+        disabled: false,
+        saving: false,
+        onSaveConfig: async () => {},
+        onExportConfig: async () => {},
+        onOpenImport: () => {},
+        onRescanCameras: async () => {},
+        onUpdateNt4: async () => {},
+        onUpdateFusion: async () => {},
+        onSetFieldLayout: async () => {},
+        onSwitchTransport: () => {},
+        onTriggerFault: async () => {},
+      }),
+    );
+    expect(demoSetupHtml).toContain('value="demo-arena" selected=""');
+    expect(demoSetupHtml).toContain('Blue Wall (Legacy)');
   });
 });

@@ -3004,6 +3004,7 @@ TEST(TalosCameraNodeTest,
       std::ofstream out(single_tag_layout_path);
       ASSERT_TRUE(out.is_open());
       out << R"({
+        "origin": "blue_wall",
         "field": {"length": 16.541, "width": 8.069},
         "tags": [
           {"ID": 1, "pose": {"translation": {"x": 6.0, "y": 4.0, "z": 0.90}, "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}}
@@ -3224,6 +3225,7 @@ TEST(TalosCameraNodeTest, ImuYawTopicConstrainsSingleTagPoseWithoutAllocating) {
     std::ofstream out(layout_path);
     ASSERT_TRUE(out.is_open());
     out << R"({
+      "origin": "blue_wall",
       "field": {"length": 16.541, "width": 8.069},
       "tags": [
         {"ID": 1, "pose": {"translation": {"x": 6.0, "y": 4.0, "z": 0.90}, "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}}
@@ -3327,6 +3329,7 @@ TEST(TalosCameraNodeTest, ImuYawTopicSilentOrStaleFallsBackToPlanarFloorPrior) {
     std::ofstream out(layout_path);
     ASSERT_TRUE(out.is_open());
     out << R"({
+      "origin": "blue_wall",
       "field": {"length": 16.541, "width": 8.069},
       "tags": [
         {"ID": 1, "pose": {"translation": {"x": 6.0, "y": 4.0, "z": 0.90}, "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}}
@@ -3433,6 +3436,7 @@ TEST(TalosCameraNodeTest, SingleTagHighAmbiguityIsGatedWithoutAllocating) {
     std::ofstream out(layout_path);
     ASSERT_TRUE(out.is_open());
     out << R"({
+      "origin": "blue_wall",
       "field": {"length": 16.541, "width": 8.069},
       "tags": [
         {"ID": 1, "pose": {"translation": {"x": 8.0, "y": 4.0, "z": 0.90}, "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}}

@@ -489,10 +489,14 @@ describe('Telemetry & age-update layout stability invariants', async () => {
         }),
       );
       expect(headerHtml).toContain('trust-link-age');
-      expect(headerHtml).toContain('trust-uptime-val');
+      expect(headerHtml).toContain('trust-badge-thermal');
+      expect(headerHtml).toContain('OS uptime');
       expect(headerHtml).toContain('trust-badge-clock');
       expect(headerHtml).toContain('trust-badge-nt4');
       expect(headerHtml).toContain('trust-badge-persistence');
+      // Field cell shows clean field name without truncated SHA clutter in visible text
+      expect(headerHtml).toContain('>2026 FRC Rebuilt Welded<');
+      expect(headerHtml).not.toContain('trust-field-hash');
 
       const overviewHtml = renderToStaticMarkup(
         createElement(OverviewGrid, {
@@ -585,9 +589,133 @@ describe('Telemetry & age-update layout stability invariants', async () => {
     }
   });
 
-  it('keeps UI 100% offline-capable with zero external CDN URLs in index.html and styles.css', async () => {
+  it('keeps UI 100% offline-capable with zero external CDN URLs, inline SVG favicon, and dark pre-mount default in index.html', async () => {
     const indexHtml = await readLocalText('../index.html');
     expect(indexHtml).not.toMatch(/https?:\/\//i);
     expect(stylesCss).not.toMatch(/https?:\/\//i);
+    expect(indexHtml).toContain('rel="icon"');
+    expect(indexHtml).toContain('data:image/svg+xml;base64,');
+    expect(indexHtml).toContain('data-theme="dark"');
+    expect(indexHtml).toContain('content="dark"');
+  });
+
+  it('enforces the strict 5-step typography scale (>= 11px floor), calm exception-first badges, Forced Colors Mode tab indicators, and shared workspace classes', () => {
+    const rootDecl = getBaseDeclarations(rules, ':root');
+    expect(rootDecl).toMatch(/--text-micro:\s*11px/);
+    expect(rootDecl).toMatch(/--text-sm:\s*12px/);
+    expect(rootDecl).toMatch(/--text-base:\s*13px/);
+    expect(rootDecl).toMatch(/--text-lg:\s*15px/);
+    expect(rootDecl).toMatch(/--text-kpi:\s*20px/);
+    expect(rootDecl).toMatch(/color-scheme:\s*dark/);
+    expect(rootDecl).toMatch(/accent-color:\s*var\(--primary\)/);
+
+    // Every font-size declaration must use the 5-step tokens (never < 11px or fractional rem sizes).
+    const fontSizes = [...stylesCss.matchAll(/font-size:\s*([^;]+);/g)].map((m) => m[1].trim());
+    expect(fontSizes.length).toBeGreaterThan(20);
+    for (const val of fontSizes) {
+      expect(val, `font-size "${val}" must use a 5-step --text-* token`).toMatch(
+        /^var\(--text-(?:micro|sm|base|lg|kpi)\)$/,
+      );
+    }
+
+    // Single-line desktop status strip with zero wrapping
+    const trustStrip = getBaseDeclarations(rules, '.trust-strip');
+    expect(trustStrip).toMatch(/flex-wrap:\s*nowrap/);
+
+    // Calm exception-first nominal badge (transparent surface, no glowing green pill)
+    const badgeOk = getBaseDeclarations(rules, '.badge-ok');
+    expect(badgeOk).toMatch(/background-color:\s*transparent/);
+    expect(badgeOk).toMatch(/border-color:\s*transparent/);
+
+    // Forced Colors Mode safe border-underline active indicators
+    expect(getBaseDeclarations(rules, ".tab-btn[aria-selected='true']::after")).toMatch(
+      /border-block-end:\s*2px\s+solid/,
+    );
+    expect(getBaseDeclarations(rules, '.nav-btn-active::after')).toMatch(
+      /border-block-end:\s*2px\s+solid/,
+    );
+    const forcedColorsRules = rules.filter((r) =>
+      r.atContext.some((c) => c.includes('forced-colors: active')),
+    );
+    expect(forcedColorsRules.some((r) => r.body.includes('Highlight'))).toBe(true);
+
+    // Overview toolbar prevents Bandwidth label truncation & Rescan button squishing
+    const bwLabel = getBaseDeclarations(rules, '.bandwidth-label');
+    expect(bwLabel).toMatch(/white-space:\s*nowrap/);
+    expect(bwLabel).toMatch(/flex-shrink:\s*0/);
+    expect(bwLabel).not.toMatch(/text-overflow:\s*ellipsis/);
+
+    const btnBase = getBaseDeclarations(rules, '.btn');
+    expect(btnBase).toMatch(/flex-shrink:\s*0/);
+    expect(btnBase).toMatch(/white-space:\s*nowrap/);
+
+    const bwActions = getBaseDeclarations(rules, '.bandwidth-bar-actions');
+    expect(bwActions).toMatch(/flex:\s*1\s+1\s+auto/);
+
+    // Form column separation & 4-column diagnostics grid
+    expect(getBaseDeclarations(rules, '.grid-2')).toMatch(/gap:\s*var\(--sp-3\)\s+var\(--sp-4\)/);
+    expect(getBaseDeclarations(rules, '.diagnostics-grid')).toMatch(
+      /grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\)/,
+    );
+    expect(getBaseDeclarations(rules, '.diag-item:not(.diag-item-wide) .diag-wrap-value')).toMatch(
+      /text-overflow:\s*ellipsis/,
+    );
+
+    // Shared layout & control classes for views
+    expect(getBaseDeclarations(rules, '.camera-workspace')).toMatch(/100dvh/);
+    expect(getBaseDeclarations(rules, '.tuning-drawer-body')).toMatch(/overflow-y:\s*auto/);
+    expect(getBaseDeclarations(rules, '.drawer-sticky-footer')).toMatch(/position:\s*sticky/);
+    expect(getBaseDeclarations(rules, '.field-cockpit')).toMatch(/1\.85fr/);
+    expect(getBaseDeclarations(rules, '.panel-disclosure > summary')).toMatch(/list-style:\s*none/);
+    expect(getBaseDeclarations(rules, '.file-picker-btn')).toMatch(/display:\s*inline-flex/);
+    expect(getBaseDeclarations(rules, '.btn-row-split')).toMatch(/repeat\(2,/);
+  });
+
+  it('renders single non-duplicated --demo banner and compact Overview toolbar without competing primary Tune buttons', () => {
+    const cam = makeCamera({stable_key: 'cam-a', name: 'front-left'});
+    const snapshot = makeSnapshot([cam]);
+    snapshot.demo_mode = true;
+    const store = createVisionStore({initialMode: 'live'});
+    store.applySnapshot(snapshot, 1000);
+
+    const headerHtml = renderToStaticMarkup(
+      createElement(TrustSafetyHeader, {
+        snapshot,
+        connectionState: 'connected',
+        transportMode: 'live',
+        lastUpdateLocalMs: 950,
+        activePage: 'overview',
+        selectedCameraName: cam.name,
+        lastError: null,
+        saving: false,
+        onSelectPage: () => {},
+        onSwitchTransport: () => {},
+        onToggleMatchLock: async () => {},
+        onSaveConfig: async () => {},
+        onTriggerFault: async () => {},
+        onDismissError: () => {},
+      }),
+    );
+    // SIMULATED (--demo) appears once in the slim alert bar, not duplicated in Row 2.
+    expect(headerHtml.match(/SIMULATED \(--demo\)/g)?.length).toBe(1);
+    expect(headerHtml).not.toContain('trust-cell-demo');
+
+    const overviewHtml = renderToStaticMarkup(
+      createElement(OverviewGrid, {
+        snapshot,
+        store,
+        disabled: false,
+        onSelectCamera: () => {},
+        onUpdateCameraConfig: async () => {},
+        onIdentifyCamera: async () => {},
+        onRescanCameras: async () => {},
+        onRequestDeleteCamera: () => {},
+      }),
+    );
+    expect(overviewHtml).toContain('overview-toolbar');
+    expect(overviewHtml).toContain('<span class="bandwidth-label">Bandwidth</span>');
+    expect(overviewHtml).toContain('Rescan USB Cameras');
+    expect(overviewHtml).toContain('cam-card-tune-btn');
+    expect(overviewHtml).not.toMatch(/class="[^"]*btn-primary[^"]*"[^>]*>[\s\S]*?Tune/);
   });
 });

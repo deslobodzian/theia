@@ -9,7 +9,6 @@ import {
 } from '../types';
 import {
   IconAlertTriangle,
-  IconCheckCircle,
   IconSave,
   IconXOctagon,
 } from './Icons';
@@ -334,9 +333,11 @@ export function StatusBadge({
       }
       title={title}
     >
-      {severity === 'ok' && <IconCheckCircle size={13} />}
-      {severity === 'warn' && <IconAlertTriangle size={13} />}
-      {severity === 'fault' && <IconXOctagon size={13} />}
+      {severity === 'ok' && (
+        <span className="status-dot status-dot-ok" aria-hidden="true" />
+      )}
+      {severity === 'warn' && <IconAlertTriangle size={12} />}
+      {severity === 'fault' && <IconXOctagon size={12} />}
       <span className="badge-label">{label}</span>
     </span>
   );

@@ -40,6 +40,47 @@ inline constexpr double kFrcAprilTagSizeM = 0.1651;
 // Default WPILib FRC field dimensions (meters).
 inline constexpr double kDefaultFieldLengthM = 16.541;
 inline constexpr double kDefaultFieldWidthM = 8.069;
+// Tolerance (meters) for inferring FieldOriginConvention from tag coordinates
+// when a field layout JSON omits an explicit "origin" field.
+inline constexpr double kOriginInferEpsM = 1e-6;
+
+// Coordinate-frame origin convention for WPILib AprilTag field layouts.
+// - kFieldCenter2027: Official WPILib 2027+ convention (allwpilib PR #9590):
+//   origin (0, 0, 0) at field center, +X toward Blue alliance wall,
+//   +Y left when facing +X, +Z up; bounds [-L/2, +L/2] x [-W/2, +W/2].
+// - kBlueWallLegacy: Pre-2027 WPILib Blue-alliance-wall origin:
+//   origin (0, 0, 0) at Blue alliance corner, +X toward Red wall, +Y left,
+//   +Z up; bounds [0, L] x [0, W].
+enum class FieldOriginConvention {
+  kFieldCenter2027,
+  kBlueWallLegacy,
+};
+
+[[nodiscard]] constexpr std::string_view FieldOriginConventionToString(
+    FieldOriginConvention convention) noexcept {
+  switch (convention) {
+    case FieldOriginConvention::kFieldCenter2027:
+      return "field_center";
+    case FieldOriginConvention::kBlueWallLegacy:
+      return "blue_wall";
+  }
+  return "field_center";
+}
+
+[[nodiscard]] bool ParseFieldOriginConvention(
+    std::string_view text, FieldOriginConvention* out) noexcept;
+
+// Optional WPILib `field-image` pixel crop specification aligning a top-down
+// field image (pixel origin at top-left) with the physical field bounds.
+struct FieldImageSpec {
+  std::string path;
+  int32_t top_px{0};
+  int32_t left_px{0};
+  int32_t bottom_px{0};
+  int32_t right_px{0};
+
+  [[nodiscard]] bool valid() const noexcept;
+};
 
 // Angle conversion factors derived from C++23 std::numbers::pi.
 inline constexpr double kDegPerHalfTurn = 180.0;
@@ -104,8 +145,22 @@ struct FieldLayout {
   double length_m{kDefaultFieldLengthM};
   double width_m{kDefaultFieldWidthM};
   double default_tag_size_m{kFrcAprilTagSizeM};
+  FieldOriginConvention origin_convention{
+      FieldOriginConvention::kFieldCenter2027};
+  std::optional<FieldImageSpec> field_image;
   std::vector<FieldTag> tags;
   gpu_apriltags::TagFieldLayout solver_layout;
+
+  [[nodiscard]] double min_x_m() const noexcept;
+  [[nodiscard]] double max_x_m() const noexcept;
+  [[nodiscard]] double min_y_m() const noexcept;
+  [[nodiscard]] double max_y_m() const noexcept;
+  // Returns false for non-finite coordinates, margin, or dimensions; returns
+  // true when length_m <= 0 || width_m <= 0 (bounds disabled); otherwise checks
+  // [min_x_m() - max(0, margin_m), max_x_m() + max(0, margin_m)] x
+  // [min_y_m() - max(0, margin_m), max_y_m() + max(0, margin_m)].
+  [[nodiscard]] bool IsPointInsideField(double x_m, double y_m,
+                                        double margin_m = 0.0) const noexcept;
 
   const FieldTag* FindTag(int32_t id) const noexcept;
   // Deterministic 64-char lowercase hex SHA-256 over field dimensions and

@@ -4,6 +4,8 @@ import {
   buildCanonicalFieldLayoutPayload,
   computeReplayLayoutHashes,
   FIELD_2026_REBUILT,
+  FIELD_2026_REBUILT_ANDYMARK,
+  FIELD_DEMO_ARENA,
   formatCanonicalDouble,
   parseUploadedLayout,
   ReplayVisionTransport,
@@ -318,31 +320,99 @@ describe('FieldLayout C++ %.9f banker rounding & 2026 welded JSON parity', () =>
     expect(formatCanonicalDouble(7 / 1024)).toBe('0.006835938');
   });
 
-  it('matches core/data/2026-rebuilt-welded.json coordinates and C++ layout_sha256 exactly', async () => {
-    const rawJson = JSON.parse(
-      await readLocalText('../../../core/data/2026-rebuilt-welded.json'),
-    ) as unknown;
-    const diskLayout = parseUploadedLayout(rawJson);
+  it('matches core/data/2026-rebuilt-welded.json and 2026-rebuilt-andymark.json coordinates, origin_convention, field_image, and C++ layout_sha256 exactly', async () => {
+    const cases = [
+      {
+        relPath: '../../../core/data/2026-rebuilt-welded.json',
+        builtIn: FIELD_2026_REBUILT,
+        expectedSha256:
+          '4c4c06762ae2bf86d5c0cd476f19bd0ee736b00d666c774a89b3f29dde4814bb',
+      },
+      {
+        relPath: '../../../core/data/2026-rebuilt-andymark.json',
+        builtIn: FIELD_2026_REBUILT_ANDYMARK,
+        expectedSha256:
+          '8e2f4e9809b668ac58515ebf2c1252f6b311e6b8fcd12300358201554570de19',
+      },
+    ] as const;
 
-    expect(FIELD_2026_REBUILT.length_m).toBe(diskLayout.length_m);
-    expect(FIELD_2026_REBUILT.width_m).toBe(diskLayout.width_m);
-    expect(FIELD_2026_REBUILT.tags).toHaveLength(diskLayout.tags.length);
+    for (const tc of cases) {
+      const rawJson = JSON.parse(await readLocalText(tc.relPath)) as unknown;
+      const diskLayout = parseUploadedLayout(rawJson);
 
-    for (const diskTag of diskLayout.tags) {
-      const builtIn = FIELD_2026_REBUILT.tags.find((t) => t.id === diskTag.id);
-      expect(builtIn, `missing built-in tag ${diskTag.id}`).toBeDefined();
-      expect(builtIn!.x_m).toBe(diskTag.x_m);
-      expect(builtIn!.y_m).toBe(diskTag.y_m);
-      expect(builtIn!.z_m).toBe(diskTag.z_m);
-      expect(builtIn!.size_m).toBe(diskTag.size_m);
-      expect(builtIn!.yaw_rad).toBeCloseTo(diskTag.yaw_rad, 12);
+      expect(tc.builtIn.length_m).toBe(diskLayout.length_m);
+      expect(tc.builtIn.width_m).toBe(diskLayout.width_m);
+      expect(tc.builtIn.origin_convention).toBe('field_center');
+      expect(diskLayout.origin_convention).toBe('field_center');
+      expect(tc.builtIn.field_image).toEqual({
+        path: '2026-rebuilt.png',
+        top_px: 121,
+        left_px: 254,
+        bottom_px: 1917,
+        right_px: 3951,
+      });
+      expect(diskLayout.field_image).toEqual(tc.builtIn.field_image);
+      expect(tc.builtIn.tags).toHaveLength(diskLayout.tags.length);
+
+      for (const diskTag of diskLayout.tags) {
+        const builtInTag = tc.builtIn.tags.find((t) => t.id === diskTag.id);
+        expect(builtInTag, `missing built-in tag ${diskTag.id}`).toBeDefined();
+        expect(builtInTag!.x_m).toBe(diskTag.x_m);
+        expect(builtInTag!.y_m).toBe(diskTag.y_m);
+        expect(builtInTag!.z_m).toBe(diskTag.z_m);
+        expect(builtInTag!.size_m).toBe(diskTag.size_m);
+        expect(builtInTag!.yaw_rad).toBeCloseTo(diskTag.yaw_rad, 12);
+      }
+
+      expect(diskLayout.layout_sha256).toBe(tc.expectedSha256);
+      expect(tc.builtIn.layout_sha256).toBe(tc.expectedSha256);
+      expect(tc.builtIn.layout_hash).toBe(tc.expectedSha256.slice(0, 16));
     }
 
-    const expectedWeldedSha256 =
-      '4738eb597be54206f0779575f8f28c7e775846e3ebd0837864b8e2c43d48bbe7';
-    expect(diskLayout.layout_sha256).toBe(expectedWeldedSha256);
-    expect(FIELD_2026_REBUILT.layout_sha256).toBe(expectedWeldedSha256);
-    expect(FIELD_2026_REBUILT.layout_hash).toBe(expectedWeldedSha256.slice(0, 16));
+    // Demo Arena explicitly retains legacy blue_wall origin and no bundled graphic
+    expect(FIELD_DEMO_ARENA.origin_convention).toBe('blue_wall');
+    expect(FIELD_DEMO_ARENA.field_image).toBeNull();
+
+    // Replay transport supports switching to AndyMark preset and simulates valid multi-tag Red-zone fusion
+    const replay = new ReplayVisionTransport();
+    const weldedSnap = await replay.rescanCameras();
+    expect(weldedSnap.field.name).toBe('2026 FRC Rebuilt Welded');
+    expect(weldedSnap.fusion.valid).toBe(true);
+    expect(weldedSnap.fusion.pose_2d.x_m).toBeLessThan(0);
+    expect(weldedSnap.fusion.contributing_cameras.length).toBeGreaterThanOrEqual(2);
+
+    const andySnap = await replay.setFieldLayout({preset: '2026-rebuilt-andymark'});
+    expect(andySnap.field.name).toBe('2026 FRC Rebuilt AndyMark');
+    expect(andySnap.field.layout_sha256).toBe(FIELD_2026_REBUILT_ANDYMARK.layout_sha256);
+    expect(andySnap.fusion.valid).toBe(true);
+    expect(andySnap.fusion.pose_2d.x_m).toBeLessThan(0);
+
+    // Fail closed with HTTP 400 on unknown origin or malformed field-image crop (C++ parity)
+    const minimalTag = {
+      ID: 1,
+      pose: {
+        translation: {x: 0, y: 0, z: 1},
+        rotation: {quaternion: {W: 1, X: 0, Y: 0, Z: 0}},
+      },
+    };
+    await expect(
+      replay.setFieldLayout({
+        json: {
+          origin: 'invalid_origin',
+          'field-dimensions': {length: 16.5, width: 8.0},
+          'field-tags': [minimalTag],
+        },
+      }),
+    ).rejects.toMatchObject({name: 'TransportError', status: 400});
+    await expect(
+      replay.setFieldLayout({
+        json: {
+          'field-image': {path: 'bad.png', top: 500, left: 100, bottom: 200, right: 300},
+          'field-dimensions': {length: 16.5, width: 8.0},
+          'field-tags': [minimalTag],
+        },
+      }),
+    ).rejects.toMatchObject({name: 'TransportError', status: 400});
   });
 });
 

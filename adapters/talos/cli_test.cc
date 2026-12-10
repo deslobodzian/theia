@@ -105,6 +105,7 @@ TEST(TalosCameraCliTest,
   {
     std::ofstream f(data_dir / "rel_layout.json");
     f << "{\n"
+      << "  \"origin\": \"blue_wall\",\n"
       << "  \"field-dimensions\": {\"length\": 16.541, \"width\": 8.069},\n"
       << "  \"field-tags\": [\n"
       << "    {\"ID\": 1, \"pose\": {\"translation\": {\"x\": 6.0, \"y\": 4.0, "

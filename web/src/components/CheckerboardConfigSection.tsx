@@ -225,7 +225,7 @@ export function CheckerboardConfigSection({
         </div>
       )}
 
-      <div className="row-wrap">
+      <div className="btn-row-split">
         <button
           type="button"
           className="btn btn-compact"

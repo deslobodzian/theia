@@ -577,11 +577,7 @@ void AprilTagStage::Process(const StageContext& ctx, FrameResult& result) {
       std::string gate_reason;
       if (!sane) {
         gate_reason = "pose rejected: non-finite pose";
-      } else if (ctx.layout.length_m > 0.0 && ctx.layout.width_m > 0.0 &&
-                 (px < -cfg.field_margin_m ||
-                  px > ctx.layout.length_m + cfg.field_margin_m ||
-                  py < -cfg.field_margin_m ||
-                  py > ctx.layout.width_m + cfg.field_margin_m)) {
+      } else if (!ctx.layout.IsPointInsideField(px, py, cfg.field_margin_m)) {
         sane = false;
         gate_reason = "pose rejected: outside field bounds";
       } else if (cfg.max_robot_z_m > 0.0 &&

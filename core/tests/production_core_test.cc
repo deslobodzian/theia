@@ -9,6 +9,7 @@
 #include <gtest/gtest.h>
 #include <limits>
 #include <mutex>
+#include <numbers>
 #include <random>
 #include <thread>
 #include <unistd.h>
@@ -730,17 +731,32 @@ TEST(CalibrationSessionTest, FisheyeAndRenderedAprilTagEndToEnd) {
 // ============================================================================
 
 TEST(MultiCamRigTest, FourCameraRigSeesTagsAndAgreesOnBothFields) {
-  FieldLayout layout_2026;
+  FieldLayout layout_2026_welded;
+  FieldLayout layout_2026_andymark;
   std::string err;
   ASSERT_TRUE(LoadFieldLayoutFromFile("core/data/2026-rebuilt-welded.json",
-                                      0.1651, &layout_2026, &err))
+                                      kFrcAprilTagSizeM, &layout_2026_welded,
+                                      &err))
       << err;
+  ASSERT_TRUE(LoadFieldLayoutFromFile("core/data/2026-rebuilt-andymark.json",
+                                      kFrcAprilTagSizeM, &layout_2026_andymark,
+                                      &err))
+      << err;
+  EXPECT_EQ(layout_2026_welded.origin_convention,
+            FieldOriginConvention::kFieldCenter2027);
+  EXPECT_EQ(layout_2026_andymark.origin_convention,
+            FieldOriginConvention::kFieldCenter2027);
 
   for (const auto& layout :
-       {MakeDefaultDemoFieldLayout(0.1651), layout_2026}) {
+       {MakeDefaultDemoFieldLayout(kFrcAprilTagSizeM), layout_2026_welded,
+        layout_2026_andymark}) {
     const int64_t epoch = steady_now_ns();
     const auto rig = MakeDemoRigOptions(layout, 1280, 720, 30.0, 4, epoch);
     ASSERT_EQ(rig.size(), 4u);
+    EXPECT_TRUE(rig[0].auto_recenter_on_layout_change);
+    if (layout.origin_convention == FieldOriginConvention::kFieldCenter2027) {
+      EXPECT_LT(rig[0].center_x_m, 0.0);
+    }
     EXPECT_EQ(rig[0].source.stable_key, "usb-macmini-port1");
     EXPECT_EQ(rig[1].source.stable_key, "usb-macmini-port2");
     EXPECT_EQ(rig[2].source.stable_key, "usb-macmini-port3");
@@ -1196,6 +1212,105 @@ TEST(PoseGatesTest, RejectsAirborneTiltedAndOutOfFieldPoses) {
       Frame::Borrowed(meta_oob, gray_oob.data(), gray_oob.size()));
   EXPECT_FALSE(res_oob.pose.valid);
   EXPECT_NE(res_oob.error_message.find("field bounds"), std::string::npos);
+}
+
+TEST(PoseGatesTest, FieldCenter2027BoundsAcceptsNegativeAndRejectsOutside) {
+  FieldLayout welded;
+  std::string err;
+  ASSERT_TRUE(LoadFieldLayoutFromFile("core/data/2026-rebuilt-welded.json",
+                                      kFrcAprilTagSizeM, &welded, &err))
+      << err;
+  ASSERT_EQ(welded.origin_convention, FieldOriginConvention::kFieldCenter2027);
+
+  const auto cam = gpu_apriltags::CameraModel::make_pinhole(
+      760.0, 760.0, 640.0, 360.0, 1280, 720);
+  const auto ext =
+      CameraExtrinsics::FromXyzYprDeg(0.26, 0.0, 0.48, 0.0, -12.0, 0.0);
+
+  PipelineConfig cfg;
+  cfg.detector.backend = "cpu";
+  cfg.detector.min_decision_margin = 15.0;
+  cfg.camera_model = cam;
+  cfg.extrinsics = ext;
+  cfg.layout = welded;
+  cfg.enable_pose_sanity_gates = true;
+  cfg.field_margin_m = 0.5;
+  cfg.max_robot_z_m = 0.35;
+  cfg.max_robot_tilt_rad = 0.35;
+  VisionPipeline pipe(cfg);
+
+  auto eval_pose = [&](const FieldLayout& fl,
+                       const gpu_apriltags::SE3& T_field_robot) {
+    pipe.UpdateFieldLayout(fl);
+    std::vector<uint8_t> gray;
+    const auto gt = RenderFieldTagsGray8(fl, cam, ext, T_field_robot, gray);
+    EXPECT_GE(gt.size(), 2u);
+    FrameMetadata meta;
+    meta.width = 1280;
+    meta.height = 720;
+    meta.stride = 1280;
+    meta.capture_time_ns = steady_now_ns();
+    return pipe.ProcessFrame(Frame::Borrowed(meta, gray.data(), gray.size()));
+  };
+
+  // 1. Valid negative 2027 coordinates inside [-L/2, +L/2] x [-W/2, +W/2]
+  //    (Red alliance zone facing Red Hub tags 9/10) -> accepted!
+  const auto res_neg_valid =
+      eval_pose(welded, MakeFieldRobotPose(-6.22, -0.06, 0.0, 0.0));
+  ASSERT_TRUE(res_neg_valid.success);
+  ASSERT_TRUE(res_neg_valid.pose.valid) << res_neg_valid.error_message;
+  EXPECT_NEAR(res_neg_valid.pose.pose_2d.x_m, -6.22, 0.05);
+  EXPECT_NEAR(res_neg_valid.pose.pose_2d.y_m, -0.06, 0.05);
+
+  // Helper to build a 3-tag planar wall facing `tag_yaw_rad` on a 2027 center
+  // layout so we can test boundary violations on -X, +X, and -Y edges.
+  auto make_center_wall = [&](double wall_x_m, double center_y_m,
+                              double tag_yaw_rad) {
+    FieldLayout fl;
+    fl.name = "2027 Center Edge Test Wall";
+    fl.length_m = welded.length_m;
+    fl.width_m = welded.width_m;
+    fl.origin_convention = FieldOriginConvention::kFieldCenter2027;
+    const auto R_wpi_at = WpilibTagFromAprilTagFrame();
+    for (int i = 0; i < 3; ++i) {
+      const double ty = center_y_m + (i - 1) * 0.65;
+      const auto T_wpi =
+          MakeFieldRobotPose(wall_x_m, ty, tag_yaw_rad, 0.95);
+      FieldTag ft;
+      ft.id = i + 1;
+      ft.tag_size_m = kFrcAprilTagSizeM;
+      ft.wpi_pose = Pose3d::FromSE3(T_wpi);
+      ft.T_field_tag_at.R = gpu_apriltags::mat3_mul(T_wpi.R, R_wpi_at);
+      ft.T_field_tag_at.t = T_wpi.t;
+      fl.tags.push_back(ft);
+      fl.solver_layout.add_tag(ft.id, ft.T_field_tag_at, kFrcAprilTagSizeM);
+    }
+    return fl;
+  };
+
+  // 2. Beyond -(L/2 + margin) = -8.7705 m -> rejected!
+  const auto neg_x_wall = make_center_wall(-6.9, 0.0, std::numbers::pi);
+  const auto res_neg_x_oob =
+      eval_pose(neg_x_wall, MakeFieldRobotPose(-9.1, 0.0, 0.0, 0.0));
+  EXPECT_FALSE(res_neg_x_oob.pose.valid);
+  EXPECT_NE(res_neg_x_oob.error_message.find("field bounds"),
+            std::string::npos);
+
+  // 3. Beyond +(L/2 + margin) = +8.7705 m -> rejected!
+  const auto pos_x_wall = make_center_wall(6.9, 0.0, 0.0);
+  const auto res_pos_x_oob = eval_pose(
+      pos_x_wall, MakeFieldRobotPose(9.1, 0.0, std::numbers::pi, 0.0));
+  EXPECT_FALSE(res_pos_x_oob.pose.valid);
+  EXPECT_NE(res_pos_x_oob.error_message.find("field bounds"),
+            std::string::npos);
+
+  // 4. Beyond -(W/2 + margin) = -4.5345 m -> rejected!
+  const auto neg_y_wall = make_center_wall(-1.0, -4.9, std::numbers::pi);
+  const auto res_neg_y_oob =
+      eval_pose(neg_y_wall, MakeFieldRobotPose(-3.2, -4.9, 0.0, 0.0));
+  EXPECT_FALSE(res_neg_y_oob.pose.valid);
+  EXPECT_NE(res_neg_y_oob.error_message.find("field bounds"),
+            std::string::npos);
 }
 
 TEST(CalibrationSessionTest, AprilGridK3LivePreviewAndOutlierRejection) {
@@ -5333,6 +5448,93 @@ TEST(SyntheticCameraSourceTest, FollowsExternalPoseProviderAndFallsBack) {
   }
   EXPECT_FALSE(src.UsingExternalPose());
   src.Stop();
+}
+
+TEST(SyntheticCameraSourceTest,
+     AutoRecenterOnLayoutChangeTracksOriginConvention) {
+  FieldLayout welded;
+  std::string err;
+  ASSERT_TRUE(LoadFieldLayoutFromFile("core/data/2026-rebuilt-welded.json",
+                                      kFrcAprilTagSizeM, &welded, &err))
+      << err;
+  const FieldLayout demo = MakeDefaultDemoFieldLayout(kFrcAprilTagSizeM);
+
+  auto rig = MakeDemoRigOptions(demo, 320, 240, 60.0, 1);
+  ASSERT_EQ(rig.size(), 1u);
+  ASSERT_TRUE(rig[0].auto_recenter_on_layout_change);
+
+  SyntheticCameraSource src(std::move(rig[0]));
+  std::atomic<int> frames{0};
+  src.SetFrameCallback([&](const Frame&) {
+    frames.fetch_add(1, std::memory_order_acq_rel);
+  });
+  ASSERT_TRUE(src.Start());
+
+  // 1. Demo Arena (legacy Blue-Wall) starts in positive [0, L] x [0, W] zone.
+  for (int i = 0; i < 100 && frames.load(std::memory_order_acquire) < 2; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_GE(frames.load(std::memory_order_acquire), 2);
+  const Pose2d demo_pose = src.LatestGroundTruthPose();
+  EXPECT_GT(demo_pose.x_m, 1.5);
+  EXPECT_GT(demo_pose.y_m, 3.0);
+
+  // 2. Switching to 2026 Rebuilt (WPILib 2027 field-center) auto-recenters
+  //    into the Red alliance zone (negative X, inside 2027 bounds).
+  const int before_welded = frames.load(std::memory_order_acquire);
+  src.UpdateFieldLayout(welded);
+  for (int i = 0;
+       i < 100 && frames.load(std::memory_order_acquire) < before_welded + 3;
+       ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  const Pose2d welded_pose = src.LatestGroundTruthPose();
+  EXPECT_LT(welded_pose.x_m, -5.0);
+  EXPECT_TRUE(welded.IsPointInsideField(welded_pose.x_m, welded_pose.y_m));
+
+  // 3. Switching back to Demo Arena recenters back to positive Blue-Wall orbit.
+  const int before_back = frames.load(std::memory_order_acquire);
+  src.UpdateFieldLayout(demo);
+  for (int i = 0;
+       i < 100 && frames.load(std::memory_order_acquire) < before_back + 3;
+       ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  const Pose2d back_pose = src.LatestGroundTruthPose();
+  EXPECT_GT(back_pose.x_m, 1.5);
+  src.Stop();
+
+  // 4. With auto_recenter_on_layout_change=false, custom orbit is preserved.
+  SyntheticCameraSource::Options fixed_opts;
+  fixed_opts.source.camera_id = 1;
+  fixed_opts.source.name = "fixed-orbit-cam";
+  fixed_opts.source.width = 320;
+  fixed_opts.source.height = 240;
+  fixed_opts.source.fps = 60.0;
+  fixed_opts.layout = demo;
+  fixed_opts.center_x_m = 3.5;
+  fixed_opts.center_y_m = 2.5;
+  fixed_opts.orbit_radius_x_m = 0.0;
+  fixed_opts.orbit_radius_y_m = 0.0;
+  fixed_opts.yaw_sweep_rad = 0.0;
+  fixed_opts.auto_recenter_on_layout_change = false;
+
+  SyntheticCameraSource fixed_src(std::move(fixed_opts));
+  std::atomic<int> fixed_frames{0};
+  fixed_src.SetFrameCallback([&](const Frame&) {
+    fixed_frames.fetch_add(1, std::memory_order_acq_rel);
+  });
+  ASSERT_TRUE(fixed_src.Start());
+  fixed_src.UpdateFieldLayout(welded);
+  for (int i = 0; i < 100 && fixed_frames.load(std::memory_order_acquire) < 3;
+       ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_GE(fixed_frames.load(std::memory_order_acquire), 3);
+  const Pose2d fixed_pose = fixed_src.LatestGroundTruthPose();
+  EXPECT_NEAR(fixed_pose.x_m, 3.5, 1e-6);
+  EXPECT_NEAR(fixed_pose.y_m, 2.5, 1e-6);
+  fixed_src.Stop();
 }
 
 }  // namespace

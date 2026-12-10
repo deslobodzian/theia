@@ -38,20 +38,24 @@ gpu_apriltags::CameraModel MakeTestCameraModel() {
       kTestHeightPx);
 }
 
-FieldLayout MakeWallLayout(double wall_x_m,
-                           const std::vector<std::array<double, 3>>& tag_xyzs,
-                           double field_length_m = kTestFieldLengthM,
-                           double field_width_m = kTestFieldWidthM) {
+FieldLayout MakeWallLayout(
+    double wall_x_m,
+    const std::vector<std::array<double, 3>>& tag_xyzs,
+    double field_length_m = kTestFieldLengthM,
+    double field_width_m = kTestFieldWidthM,
+    FieldOriginConvention origin_convention =
+        FieldOriginConvention::kBlueWallLegacy,
+    double tag_yaw_rad = std::numbers::pi) {
   FieldLayout layout;
   layout.name = "Fusion Unit Test Wall";
   layout.length_m = field_length_m;
   layout.width_m = field_width_m;
+  layout.origin_convention = origin_convention;
   const auto R_wpi_at = WpilibTagFromAprilTagFrame();
   int32_t next_id = 1;
   for (const auto& pos : tag_xyzs) {
-    // Tag faces -X toward the robot (yaw = pi).
     const auto T_wpi =
-        MakeFieldRobotPose(wall_x_m + pos[0], pos[1], std::numbers::pi, pos[2]);
+        MakeFieldRobotPose(wall_x_m + pos[0], pos[1], tag_yaw_rad, pos[2]);
     FieldTag ft;
     ft.id = next_id++;
     ft.tag_size_m = vision::kFrcAprilTagSizeM;
@@ -885,6 +889,139 @@ TEST(FusionEngineUnitTest,
   ASSERT_TRUE(fused.valid);
   EXPECT_TRUE(std::isfinite(fused.yaw_std_rad));
   EXPECT_GE(fused.yaw_std_rad, kImuConstrainedFallbackYawStdRad);
+}
+
+TEST(FusionEngineUnitTest,
+     FieldCenter2027BoundsAcceptsNegativeAndRejectsOutsideHalfExtents) {
+  const auto cam_model = MakeTestCameraModel();
+  const auto ext0 =
+      CameraExtrinsics::FromXyzYprDeg(0.25, 0.18, 0.45, 5.0, -5.0, 0.0);
+  const auto ext1 =
+      CameraExtrinsics::FromXyzYprDeg(0.25, -0.18, 0.45, -5.0, -5.0, 0.0);
+  const int64_t cap_ns = kBaseTimeNs - 10LL * vision::kNsPerMs;
+
+  // 1. Negative (x, y) inside [-L/2, +L/2] x [-W/2, +W/2] -> accepted.
+  {
+    const FieldLayout center_layout = MakeWallLayout(
+        -4.0, {{0.0, -0.9, 0.90}, {0.0, -0.3, 1.05}, {0.0, 0.3, 0.90}},
+        kTestFieldLengthM, kTestFieldWidthM,
+        FieldOriginConvention::kFieldCenter2027, std::numbers::pi);
+    const auto T_inside_neg = MakeFieldRobotPose(-6.2, -0.3, 0.0);
+    std::vector<PerCameraFusionInput> ins = {
+        MakeRenderedCameraInput(0, "k0", "c0", center_layout, cam_model, ext0,
+                                T_inside_neg, cap_ns),
+        MakeRenderedCameraInput(1, "k1", "c1", center_layout, cam_model, ext1,
+                                T_inside_neg, cap_ns),
+    };
+    ASSERT_GE(ins[0].result.tags.size(), 2u);
+    ASSERT_GE(ins[1].result.tags.size(), 2u);
+
+    const FusionSnapshot fused = ComputeMultiCameraFusion(
+        ins, center_layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+        vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+    ASSERT_TRUE(fused.valid);
+    EXPECT_NEAR(fused.pose_2d.x_m, -6.2, 0.03);
+    EXPECT_NEAR(fused.pose_2d.y_m, -0.3, 0.03);
+  }
+
+  // 2. Beyond -(L/2 + margin) = -8.7705 m -> rejected unless margin expanded.
+  {
+    const FieldLayout neg_edge_layout = MakeWallLayout(
+        -6.9, {{0.0, -0.9, 0.90}, {0.0, -0.3, 1.05}, {0.0, 0.3, 0.90}},
+        kTestFieldLengthM, kTestFieldWidthM,
+        FieldOriginConvention::kFieldCenter2027, std::numbers::pi);
+    const auto T_neg_oob = MakeFieldRobotPose(-9.1, -0.3, 0.0);
+    std::vector<PerCameraFusionInput> ins = {
+        MakeRenderedCameraInput(0, "k0", "c0", neg_edge_layout, cam_model, ext0,
+                                T_neg_oob, cap_ns),
+        MakeRenderedCameraInput(1, "k1", "c1", neg_edge_layout, cam_model, ext1,
+                                T_neg_oob, cap_ns),
+    };
+    ASSERT_GE(ins[0].result.tags.size(), 2u);
+    ASSERT_GE(ins[1].result.tags.size(), 2u);
+
+    const FusionSnapshot f_oob = ComputeMultiCameraFusion(
+        ins, neg_edge_layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+        vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+    EXPECT_FALSE(f_oob.valid);
+
+    ins[0].field_margin_m = 1.5;
+    ins[1].field_margin_m = 1.5;
+    const FusionSnapshot f_relaxed = ComputeMultiCameraFusion(
+        ins, neg_edge_layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+        vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+    EXPECT_TRUE(f_relaxed.valid);
+  }
+
+  // 3. Beyond +(L/2 + margin) = +8.7705 m -> rejected.
+  {
+    const FieldLayout pos_edge_layout = MakeWallLayout(
+        6.9, {{0.0, -0.6, 0.90}, {0.0, 0.0, 1.05}, {0.0, 0.6, 0.90}},
+        kTestFieldLengthM, kTestFieldWidthM,
+        FieldOriginConvention::kFieldCenter2027, 0.0);
+    const auto T_pos_oob = MakeFieldRobotPose(9.1, 0.0, std::numbers::pi);
+    std::vector<PerCameraFusionInput> ins = {
+        MakeRenderedCameraInput(0, "k0", "c0", pos_edge_layout, cam_model, ext0,
+                                T_pos_oob, cap_ns),
+        MakeRenderedCameraInput(1, "k1", "c1", pos_edge_layout, cam_model, ext1,
+                                T_pos_oob, cap_ns),
+    };
+    ASSERT_GE(ins[0].result.tags.size(), 2u);
+    ASSERT_GE(ins[1].result.tags.size(), 2u);
+
+    const FusionSnapshot f_pos_oob = ComputeMultiCameraFusion(
+        ins, pos_edge_layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+        vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+    EXPECT_FALSE(f_pos_oob.valid);
+  }
+
+  // 4. Beyond -(W/2 + margin) = -4.5345 m -> rejected.
+  {
+    const FieldLayout y_edge_layout = MakeWallLayout(
+        -0.8, {{0.0, -5.5, 0.90}, {0.0, -4.9, 1.05}, {0.0, -4.3, 0.90}},
+        kTestFieldLengthM, kTestFieldWidthM,
+        FieldOriginConvention::kFieldCenter2027, std::numbers::pi);
+    const auto T_y_oob = MakeFieldRobotPose(-3.0, -4.9, 0.0);
+    std::vector<PerCameraFusionInput> ins = {
+        MakeRenderedCameraInput(0, "k0", "c0", y_edge_layout, cam_model, ext0,
+                                T_y_oob, cap_ns),
+        MakeRenderedCameraInput(1, "k1", "c1", y_edge_layout, cam_model, ext1,
+                                T_y_oob, cap_ns),
+    };
+    ASSERT_GE(ins[0].result.tags.size(), 2u);
+    ASSERT_GE(ins[1].result.tags.size(), 2u);
+
+    const FusionSnapshot f_y_oob = ComputeMultiCameraFusion(
+        ins, y_edge_layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+        vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+    EXPECT_FALSE(f_y_oob.valid);
+  }
+
+  // 5. Inverse-variance fallback also honors 2027 center-origin bounds.
+  {
+    const FieldLayout center_layout = MakeWallLayout(
+        -4.0, {{0.0, 0.0, 1.0}}, kTestFieldLengthM, kTestFieldWidthM,
+        FieldOriginConvention::kFieldCenter2027, std::numbers::pi);
+    const auto r_neg_ok = MakePoseFrameResult(cap_ns, -6.0, -2.0, 0.05);
+    std::vector<PerCameraFusionInput> ok_ins = {
+        MakeSimpleCameraInput(0, "k0", "c0", r_neg_ok),
+        MakeSimpleCameraInput(1, "k1", "c1", r_neg_ok),
+    };
+    const FusionSnapshot f_ok = ComputeMultiCameraFusion(
+        ok_ins, center_layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+        vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+    EXPECT_TRUE(f_ok.valid);
+
+    const auto r_neg_oob = MakePoseFrameResult(cap_ns, -9.1, 0.0, 0.05);
+    std::vector<PerCameraFusionInput> oob_ins = {
+        MakeSimpleCameraInput(0, "k0", "c0", r_neg_oob),
+        MakeSimpleCameraInput(1, "k1", "c1", r_neg_oob),
+    };
+    const FusionSnapshot f_oob = ComputeMultiCameraFusion(
+        oob_ins, center_layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+        vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+    EXPECT_FALSE(f_oob.valid);
+  }
 }
 
 }  // namespace

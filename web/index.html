@@ -1,13 +1,18 @@
 <!doctype html>
-<html lang="en" data-theme="light">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="light" />
+    <meta name="color-scheme" content="dark" />
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSI+PHJlY3Qgd2lkdGg9IjI0IiBoZWlnaHQ9IjI0IiByeD0iNSIgZmlsbD0iIzExMTYxZiIvPjxwYXRoIGQ9Ik0zLjUgMTJzMy41LTUuNSA4LjUtNS41UzIwLjUgMTIgMjAuNSAxMnMtMy41IDUuNS04LjUgNS41UzMuNSAxMiAzLjUgMTJaIiBzdHJva2U9IiM2MGE1ZmEiIHN0cm9rZS13aWR0aD0iMS44IiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiLz48Y2lyY2xlIGN4PSIxMiIgY3k9IjEyIiByPSIyLjgiIHN0cm9rZT0iI2VlZjJmNyIgc3Ryb2tlLXdpZHRoPSIxLjYiLz48Y2lyY2xlIGN4PSIxMiIgY3k9IjEyIiByPSIxIiBmaWxsPSIjNjBhNWZhIi8+PC9zdmc+"
+    />
     <script>
       try {
         var savedScheme = localStorage.getItem('vision-color-scheme');
-        var scheme = savedScheme === 'dark' ? 'dark' : 'light';
+        var scheme = savedScheme === 'light' ? 'light' : 'dark';
         var meta = document.querySelector('meta[name="color-scheme"]');
         if (meta) meta.setAttribute('content', scheme);
         document.documentElement.dataset.theme = scheme;

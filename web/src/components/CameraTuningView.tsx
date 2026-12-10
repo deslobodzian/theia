@@ -234,41 +234,52 @@ export function CameraTuningView({
 
   return (
     <section className="stack-md" aria-labelledby={headingId}>
-      {/* Camera Switcher Bar */}
-      <div className="cam-switcher" role="group" aria-label="Switch active camera">
-        {snapshot.cameras.map((cam) => {
-          const camAge = store.computedFrameAgeMs(cam.stable_key);
-          const st = getCameraStatusDisplay(cam, camAge);
-          const isActive = cam.stable_key === camera.stable_key;
-          return (
-            <button
-              key={cam.stable_key}
-              type="button"
-              className={`cam-switch-btn ${isActive ? 'cam-switch-btn-active' : ''}`}
-              aria-pressed={isActive}
-              onClick={() => onSelectCamera(cam.stable_key)}
-            >
-              <span>{cam.name}</span>
-              <StatusBadge severity={st.severity} label={st.label} />
-            </button>
-          );
-        })}
-      </div>
+      <h2 id={headingId} className="visually-hidden">
+        Camera Tuning: {camera.name}
+      </h2>
 
       {/* Contextual Fault Banners directly above the primary viewport */}
       <CameraFaultBanners alerts={alerts} />
 
-      <div className="tuning-layout">
-        {/* Left Primary Column: Dominant Canvas + Key Telemetry Bar + Live Tags Table */}
-        <div className="stack-md">
-          <div className="panel panel-tight">
-            <div className="panel-header">
+      {/* Viewport-Locked Split-Pane: Pinned Live Video Stage + Independently Scrolling Tuning Drawer */}
+      <div className="camera-workspace">
+        {/* Left Stage: Inline Switcher + Live Video + 5-KPI Hairline Bar + Inline Overlays */}
+        <div className="camera-stage">
+          <div className="panel panel-tight camera-stage-panel">
+            <div className="panel-header camera-stage-header">
               <div className="row-wrap">
-                <h2 id={headingId} className="panel-heading">
-                  {camera.name}
-                </h2>
+                <div
+                  className="camera-stage-switcher"
+                  role="group"
+                  aria-label="Switch active camera"
+                >
+                  {snapshot.cameras.map((cam) => {
+                    const camAge = store.computedFrameAgeMs(cam.stable_key);
+                    const st = getCameraStatusDisplay(cam, camAge);
+                    const isActive = cam.stable_key === camera.stable_key;
+                    return (
+                      <button
+                        key={cam.stable_key}
+                        type="button"
+                        className={`camera-stage-switch-btn${isActive ? ' camera-stage-switch-btn-active' : ''}`}
+                        aria-pressed={isActive}
+                        title={`${cam.name} (${st.label}) · ${cam.negotiated_mode.width}×${cam.negotiated_mode.height} · ${cam.active_backend}`}
+                        onClick={() => onSelectCamera(cam.stable_key)}
+                      >
+                        <span
+                          className={`status-dot status-dot-${st.severity}`}
+                          aria-hidden="true"
+                        />
+                        <span>{cam.name}</span>
+                        {st.severity !== 'ok' && (
+                          <StatusBadge severity={st.severity} label={st.label} />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
                 <span className="field-hint mono">
-                  {camera.stable_key} · {camera.negotiated_mode.width}×{camera.negotiated_mode.height} · {camera.active_backend}
+                  {camera.negotiated_mode.width}&times;{camera.negotiated_mode.height} · {camera.active_backend}
                 </span>
               </div>
 
@@ -278,7 +289,7 @@ export function CameraTuningView({
                   className="btn btn-compact"
                   onClick={() => void onIdentify(camera.stable_key)}
                 >
-                  <IconCrosshair size={15} />
+                  <IconCrosshair size={14} />
                   <span>{camera.identify_active ? 'Identifying…' : 'Identify (5s)'}</span>
                 </button>
                 <button
@@ -294,7 +305,7 @@ export function CameraTuningView({
                     }
                   }}
                 >
-                  <IconCamera size={15} />
+                  <IconCamera size={14} />
                   <span>{snapBusy ? 'Saving…' : 'Capture Snapshot'}</span>
                 </button>
               </div>
@@ -311,8 +322,8 @@ export function CameraTuningView({
               />
             </div>
 
-            {/* Immediate Key-Number Readout Bar (3x+ focal contrast, tabular-nums, explicit units) */}
-            <div className="telemetry-bar" aria-label="Camera live key numbers">
+            {/* Compact Single-Row 5-KPI Hairline Bar (tabular-nums, explicit units) */}
+            <div className="telemetry-bar telemetry-bar-5" aria-label="Camera live key numbers">
               <div className={`telemetry-kpi ${fpsWarn ? 'telemetry-kpi-warn' : ''}`}>
                 <span className="kpi-focal-label">Actual FPS</span>
                 <span className="telemetry-kpi-val">
@@ -368,8 +379,8 @@ export function CameraTuningView({
                   }
                 >
                   {camera.stream.enabled === false
-                    ? 'Stream paused (Zero BW)'
-                    : `Scale ${Math.round(camera.stream.scale * 100)}% · Max ${camera.stream.max_fps} fps`}
+                    ? 'Paused (Zero BW)'
+                    : `${Math.round(camera.stream.scale * 100)}% · ${camera.stream.max_fps} fps`}
                 </span>
               </div>
 
@@ -388,7 +399,7 @@ export function CameraTuningView({
               </div>
             </div>
 
-            {/* Canvas Overlay Controls */}
+            {/* Compact Inline Overlay Toggles */}
             <div
               className="overlay-controls"
               role="group"
@@ -396,15 +407,15 @@ export function CameraTuningView({
             >
               {(
                 [
-                  ['showQuads', 'Tag Quads'],
-                  ['showTagIds', 'Tag IDs & Range'],
-                  ['showCornerIndices', 'Corners 0–3'],
+                  ['showQuads', 'Quads'],
+                  ['showTagIds', 'Tag IDs'],
+                  ['showCornerIndices', 'Corners'],
                   ['showRejected', 'Rejected'],
                   ['showObjects', 'Objects'],
-                  ['showCrosshair', 'Center Reticle'],
+                  ['showCrosshair', 'Crosshair'],
                 ] as [keyof OverlayOptions, string][]
               ).map(([key, label]) => (
-                <label key={key} className="check-label" htmlFor={`cam-ov-${key}`}>
+                <label key={key} className="check-label overlay-toggle-chip" htmlFor={`cam-ov-${key}`}>
                   <input
                     id={`cam-ov-${key}`}
                     type="checkbox"
@@ -416,47 +427,40 @@ export function CameraTuningView({
               ))}
             </div>
           </div>
-
-          {/* Live Detected Tags Table */}
-          <TagsTable
-            camera={camera}
-            selectedTagId={selectedTagId}
-            onSelectTag={onSelectTag}
-          />
         </div>
 
-        {/* Right Controls Column: Accessible Tabbed Tuning Sidebar */}
-        <aside className="panel panel-tight" aria-label={`Tuning controls for ${camera.name}`}>
-          <div className="tabs-container">
-            <div
-              className="tablist"
-              role="tablist"
-              aria-label="Camera tuning sections"
-              onKeyDown={handleTabKeyDown}
-            >
-              {CONTROL_TABS.map((tab) => {
-                const selected = activeTab === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    ref={(el) => {
-                      tabRefs.current[tab.id] = el;
-                    }}
-                    type="button"
-                    role="tab"
-                    id={`tab-${tab.id}`}
-                    className="tab-btn"
-                    aria-selected={selected}
-                    aria-controls={`tabpanel-${tab.id}`}
-                    tabIndex={selected ? 0 : -1}
-                    onClick={() => setActiveTab(tab.id)}
-                  >
-                    {tab.label}
-                  </button>
-                );
-              })}
-            </div>
+        {/* Right Controls Drawer: Sticky Tabs + Independently Scrolling Tab Panel */}
+        <aside className="tuning-drawer" aria-label={`Tuning controls for ${camera.name}`}>
+          <div
+            className="tablist"
+            role="tablist"
+            aria-label="Camera tuning sections"
+            onKeyDown={handleTabKeyDown}
+          >
+            {CONTROL_TABS.map((tab) => {
+              const selected = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  ref={(el) => {
+                    tabRefs.current[tab.id] = el;
+                  }}
+                  type="button"
+                  role="tab"
+                  id={`tab-${tab.id}`}
+                  className="tab-btn"
+                  aria-selected={selected}
+                  aria-controls={`tabpanel-${tab.id}`}
+                  tabIndex={selected ? 0 : -1}
+                  onClick={() => setActiveTab(tab.id)}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
 
+          <div className="tuning-drawer-body">
             <div
               id="tabpanel-capture"
               role="tabpanel"
@@ -470,7 +474,6 @@ export function CameraTuningView({
                   bandwidthCapKbps={snapshot.bandwidth_cap_kbps || DEFAULT_BANDWIDTH_CAP_KBPS}
                   disabled={disabled}
                   onUpdateConfig={(patch) => onUpdateConfig(camera.stable_key, patch)}
-                  onIdentify={() => onIdentify(camera.stable_key)}
                   onOpenCopyDialog={onOpenCopyDialog}
                 />
               )}
@@ -541,6 +544,13 @@ export function CameraTuningView({
           </div>
         </aside>
       </div>
+
+      {/* Live Detected Tags Table below the viewport-locked tuning workspace */}
+      <TagsTable
+        camera={camera}
+        selectedTagId={selectedTagId}
+        onSelectTag={onSelectTag}
+      />
     </section>
   );
 }
