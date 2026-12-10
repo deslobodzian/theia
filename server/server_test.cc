@@ -10,12 +10,14 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <nlohmann/json.hpp>
+#include <numbers>
 #include <random>
 #include <string>
 #include <thread>
@@ -6531,6 +6533,2241 @@ TEST(VisionServerTest,
       << "Expected live clock_sync.spread_ms ~20ms (not masked to 0ms by "
          "historical pairing); got spread_ms="
       << observed_spread_ms << " contributing_cameras=" << contrib_count;
+
+  srv.Stop();
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(VisionServerTest, OnDiskPoorCalibrationReportsPoorInSnapshotMetadata) {
+  const auto tmp_dir = std::filesystem::temp_directory_path() /
+                       "vision_server_poor_cal_snapshot_meta_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  const std::string cam_key = "usb-macmini-port1";
+  const auto cfg_path = tmp_dir / "vision_config.json";
+  {
+    const nlohmann::json disk_cfg = {
+        {"schema_version", 1},
+        {"match_lock", false},
+        {"cameras",
+         {{cam_key,
+           {{"stable_key", cam_key},
+            {"name", "front-left"},
+            {"enabled", true},
+            {"requested_mode", {{"width", 640}, {"height", 360}, {"fps", 30.0}}},
+            {"extrinsics",
+             {{"x_m", 0.25},
+              {"y_m", 0.15},
+              {"z_m", 0.48},
+              {"roll_deg", 0.0},
+              {"pitch_deg", -5.0},
+              {"yaw_deg", 0.0}}},
+            {"calibrations",
+             {{"640x360",
+               {{"width", 640},
+                {"height", 360},
+                {"fx", 520.0},
+                {"fy", 520.0},
+                {"cx", 320.0},
+                {"cy", 180.0},
+                {"distortion_model", "brown_conrady"},
+                {"k1", -0.05},
+                {"k2", 0.01},
+                {"p1", 0.0},
+                {"p2", 0.0},
+                {"k3", 0.0},
+                {"reproj_error_px", 5.0},
+                {"quality_label", "Good"}}},
+              {"800x600",
+               {{"width", 800},
+                {"height", 600},
+                {"fx", 650.0},
+                {"fy", 650.0},
+                {"cx", 400.0},
+                {"cy", 300.0},
+                {"distortion_model", "brown_conrady"},
+                {"k1", -0.04},
+                {"k2", 0.01},
+                {"p1", 0.0},
+                {"p2", 0.0},
+                {"k3", 0.0},
+                {"reproj_error_px", 0.20},
+                {"held_out_reproj_error_px", 1.25},
+                {"quality_label", "Good"}}},
+              {"1280x720",
+               {{"width", 1280},
+                {"height", 720},
+                {"fx", 900.0},
+                {"fy", 900.0},
+                {"cx", 640.0},
+                {"cy", 360.0},
+                {"distortion_model", "brown_conrady"},
+                {"k1", -0.03},
+                {"k2", 0.01},
+                {"p1", 0.0},
+                {"p2", 0.0},
+                {"k3", 0.0},
+                {"reproj_error_px", -1.0},
+                {"quality_label", "Good"}}}}}}}}},
+    };
+    std::ofstream ofs(cfg_path);
+    ASSERT_TRUE(ofs.good());
+    ofs << disk_cfg.dump(2);
+  }
+
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = true;
+  cfg.demo_camera_count = 1;
+  cfg.width = 640;
+  cfg.height = 360;
+  cfg.fps = 30.0;
+  cfg.field_layout_path = "demo-arena";
+  cfg.nt4_config.enabled = false;
+  cfg.config_path = cfg_path;
+  cfg.record_dir = tmp_dir / "rec";
+  cfg.load_persisted_config = true;
+
+  VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+
+  nlohmann::json st;
+  for (int i = 0; i < 60; ++i) {
+    auto r = DoHttp(port, "GET", "/api/state");
+    ASSERT_EQ(r.status, 200);
+    st = nlohmann::json::parse(r.body);
+    if (!st["cameras"].empty() &&
+        st["cameras"][0].value("frames_processed", 0ULL) >= 1u) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  const auto* cam = FindCameraJson(st, cam_key);
+  ASSERT_NE(cam, nullptr);
+  EXPECT_FALSE((*cam)["calibrated_for_resolution"].get<bool>());
+  EXPECT_FALSE(st["fusion"]["valid"].get<bool>());
+  ASSERT_TRUE((*cam)["calibrations"].contains("640x360"));
+  EXPECT_EQ((*cam)["calibrations"]["640x360"]["quality_label"], "Poor");
+  ASSERT_TRUE((*cam)["calibrations"].contains("800x600"));
+  EXPECT_EQ((*cam)["calibrations"]["800x600"]["quality_label"], "Poor");
+  ASSERT_TRUE((*cam)["calibrations"].contains("1280x720"));
+  EXPECT_EQ((*cam)["calibrations"]["1280x720"]["quality_label"], "Unknown");
+  EXPECT_NE((*cam)["fault_message"].get<std::string>().find("Poor"),
+            std::string::npos);
+
+  auto exp_r = DoHttp(port, "GET", "/api/config/export");
+  ASSERT_EQ(exp_r.status, 200);
+  const auto exp_j = nlohmann::json::parse(exp_r.body);
+  EXPECT_EQ(exp_j["cameras"][cam_key]["calibrations"]["640x360"]["quality_label"],
+            "Poor");
+  EXPECT_EQ(exp_j["cameras"][cam_key]["calibrations"]["800x600"]["quality_label"],
+            "Poor");
+  EXPECT_EQ(
+      exp_j["cameras"][cam_key]["calibrations"]["1280x720"]["quality_label"],
+      "Unknown");
+
+  srv.Stop();
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(VisionServerTest,
+     MatchLockImportAuthProtectionAndConcurrentMutationToctouGuard) {
+  const auto tmp_dir = std::filesystem::temp_directory_path() /
+                       "vision_server_match_lock_toctou_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  const auto tok_path = tmp_dir / "unlock.token";
+  {
+    std::ofstream ofs(tok_path);
+    ofs << "match-lock-secret-99\n";
+  }
+
+  // Subtest A: /api/config/import must reject unauthenticated match_lock
+  // transitions with HTTP 403 when unlocked, and fail closed with HTTP 423
+  // when Match Lock is active (even with a valid unlock token or loopback).
+  {
+    std::atomic<bool> treat_as_loopback{true};
+    ServerConfig cfg;
+    cfg.bind_address = "127.0.0.1";
+    cfg.port = 0;
+    cfg.demo_mode = true;
+    cfg.demo_camera_count = 1;
+    cfg.width = 640;
+    cfg.height = 360;
+    cfg.fps = 20.0;
+    cfg.field_layout_path = "demo-arena";
+    cfg.nt4_config.enabled = false;
+    cfg.config_path = tmp_dir / "cfg_import_auth.json";
+    cfg.record_dir = tmp_dir / "rec_import_auth";
+    cfg.load_persisted_config = false;
+    cfg.unlock_token_file = tok_path;
+    cfg.peer_is_loopback = [&treat_as_loopback](int) {
+      return treat_as_loopback.load(std::memory_order_acquire);
+    };
+
+    VisionServer srv(cfg);
+    ASSERT_TRUE(srv.Start());
+    const uint16_t port = srv.bound_port();
+
+    nlohmann::json base_cfg =
+        nlohmann::json::parse(DoHttp(port, "GET", "/api/config/export").body);
+    nlohmann::json lock_imp = base_cfg;
+    lock_imp["match_lock"] = true;
+    lock_imp["disagreement_threshold_m"] = 0.42;
+
+    // Remote unauthenticated import attempting to enable match_lock -> 403!
+    treat_as_loopback.store(false, std::memory_order_release);
+    auto r_no_tok =
+        DoHttp(port, "POST", "/api/config/import", lock_imp.dump());
+    EXPECT_EQ(r_no_tok.status, 403) << r_no_tok.body;
+    EXPECT_EQ(nlohmann::json::parse(r_no_tok.body)["error"],
+              "unlock_token_required");
+
+    // Remote wrong token attempting to enable match_lock -> 403!
+    auto r_bad_tok = DoHttp(port, "POST", "/api/config/import", lock_imp.dump(),
+                            "X-Vision-Unlock-Token: wrong-token\r\n");
+    EXPECT_EQ(r_bad_tok.status, 403) << r_bad_tok.body;
+    EXPECT_EQ(nlohmann::json::parse(r_bad_tok.body)["error"],
+              "invalid_unlock_token");
+
+    // State must be completely untouched after rejected imports.
+    auto st_after_reject =
+        nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+    EXPECT_FALSE(st_after_reject["match_lock"].get<bool>());
+    EXPECT_NEAR(st_after_reject["fusion"]["disagreement_threshold_m"]
+                    .get<double>(),
+                0.25, 1e-6);
+
+    // Remote authorized import (valid X-Vision-Unlock-Token) may enable lock.
+    auto r_auth_lock =
+        DoHttp(port, "POST", "/api/config/import", lock_imp.dump(),
+               "X-Vision-Unlock-Token: match-lock-secret-99\r\n");
+    ASSERT_EQ(r_auth_lock.status, 200) << r_auth_lock.body;
+    EXPECT_TRUE(
+        nlohmann::json::parse(r_auth_lock.body)["match_lock"].get<bool>());
+
+    // While Match Lock is active, /api/config/import MUST fail closed with 423
+    // even if the JSON sets match_lock=false AND even from loopback or with a
+    // valid unlock token!
+    nlohmann::json unlock_imp = base_cfg;
+    unlock_imp["match_lock"] = false;
+    unlock_imp["disagreement_threshold_m"] = 0.77;
+
+    auto r_remote_unlock_imp =
+        DoHttp(port, "POST", "/api/config/import", unlock_imp.dump(),
+               "X-Vision-Unlock-Token: match-lock-secret-99\r\n");
+    EXPECT_EQ(r_remote_unlock_imp.status, 423) << r_remote_unlock_imp.body;
+
+    treat_as_loopback.store(true, std::memory_order_release);
+    auto r_local_unlock_imp =
+        DoHttp(port, "POST", "/api/config/import", unlock_imp.dump());
+    EXPECT_EQ(r_local_unlock_imp.status, 423) << r_local_unlock_imp.body;
+
+    auto st_still_locked =
+        nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+    EXPECT_TRUE(st_still_locked["match_lock"].get<bool>());
+    EXPECT_NEAR(st_still_locked["fusion"]["disagreement_threshold_m"]
+                    .get<double>(),
+                0.42, 1e-6);
+
+    srv.Stop();
+  }
+
+  // Subtest B: Deterministic Match Lock TOCTOU gate verification.
+  // An in-flight mutating route (POST /api/cameras/rescan paused inside
+  // enumerate_devices_fn) must finish BEFORE POST /api/config/match-lock
+  // {"locked":true} returns HTTP 200, so zero mutations can land after Match
+  // Lock is reported active.
+  {
+    class DummyLiveSource final : public CameraSource {
+     public:
+      explicit DummyLiveSource(const CameraSourceConfig& scfg) : cfg_(scfg) {
+        mode_.width = 320;
+        mode_.height = 240;
+        mode_.fps = 15.0;
+        mode_.format = PixelFormat::kGray8;
+      }
+      ~DummyLiveSource() override { Stop(); }
+      uint32_t camera_id() const override { return cfg_.camera_id; }
+      std::string device_id() const override { return cfg_.device_path; }
+      std::string name() const override { return cfg_.name; }
+      std::vector<CameraMode> SupportedModes() const override { return {mode_}; }
+      CameraMode CurrentMode() const override { return mode_; }
+      bool SetMode(const CameraMode& m) override {
+        mode_ = m;
+        return true;
+      }
+      CameraControls GetControls() const override { return {}; }
+      bool SetControls(const CameraControls&) override { return true; }
+      void SetFrameCallback(FrameCallback) override {}
+      void SetConnectionCallback(ConnectionCallback) override {}
+      bool Start() override {
+        running_.store(true, std::memory_order_release);
+        return true;
+      }
+      void Stop() override {
+        running_.store(false, std::memory_order_release);
+      }
+      bool IsRunning() const override {
+        return running_.load(std::memory_order_acquire);
+      }
+      bool IsConnected() const override {
+        return running_.load(std::memory_order_acquire);
+      }
+
+     private:
+      CameraSourceConfig cfg_;
+      CameraMode mode_;
+      std::atomic<bool> running_{false};
+    };
+
+    auto plug_cam1 = std::make_shared<std::atomic<bool>>(false);
+    auto pause_enum = std::make_shared<std::atomic<bool>>(false);
+    auto in_enum = std::make_shared<std::atomic<bool>>(false);
+    auto release_enum = std::make_shared<std::atomic<bool>>(false);
+
+    ServerConfig cfg;
+    cfg.bind_address = "127.0.0.1";
+    cfg.port = 0;
+    cfg.demo_mode = false;
+    cfg.width = 320;
+    cfg.height = 240;
+    cfg.fps = 15.0;
+    cfg.field_layout_path = "demo-arena";
+    cfg.nt4_config.enabled = false;
+    cfg.config_path = tmp_dir / "cfg_toctou.json";
+    cfg.record_dir = tmp_dir / "rec_toctou";
+    cfg.load_persisted_config = false;
+    cfg.enumerate_devices_fn =
+        [plug_cam1, pause_enum, in_enum, release_enum]()
+        -> std::vector<CaptureDevice> {
+      if (pause_enum->exchange(false, std::memory_order_acq_rel)) {
+        in_enum->store(true, std::memory_order_release);
+        for (int i = 0;
+             i < 150 && !release_enum->load(std::memory_order_acquire); ++i) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+      }
+      std::vector<CaptureDevice> out;
+      CaptureDevice d0;
+      d0.id = "/dev/toctou0";
+      d0.stable_key = "usb-toctou-0";
+      d0.name = "cam0";
+      out.push_back(std::move(d0));
+      if (plug_cam1->load(std::memory_order_acquire)) {
+        CaptureDevice d1;
+        d1.id = "/dev/toctou1";
+        d1.stable_key = "usb-toctou-1";
+        d1.name = "cam1";
+        out.push_back(std::move(d1));
+      }
+      return out;
+    };
+    cfg.camera_source_factory =
+        [](const CameraSourceConfig& scfg) -> std::unique_ptr<CameraSource> {
+      return std::make_unique<DummyLiveSource>(scfg);
+    };
+
+    VisionServer srv(cfg);
+    ASSERT_TRUE(srv.Start());
+    const uint16_t port = srv.bound_port();
+
+    plug_cam1->store(true, std::memory_order_release);
+    pause_enum->store(true, std::memory_order_release);
+
+    HttpResponse rescan_resp;
+    std::thread rescan_th([&]() {
+      rescan_resp = DoHttp(port, "POST", "/api/cameras/rescan", "{}");
+    });
+
+    for (int i = 0; i < 100 && !in_enum->load(std::memory_order_acquire); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_TRUE(in_enum->load(std::memory_order_acquire));
+
+    std::atomic<bool> lock_returned{false};
+    HttpResponse lock_resp;
+    std::thread lock_th([&]() {
+      lock_resp =
+          DoHttp(port, "POST", "/api/config/match-lock", R"({"locked":true})");
+      lock_returned.store(true, std::memory_order_release);
+    });
+
+    // Give match-lock request plenty of time to arrive; it MUST wait for the
+    // in-flight rescan to finish instead of returning 200 while rescan is
+    // still mutating topology.
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    const bool locked_prematurely =
+        lock_returned.load(std::memory_order_acquire);
+    release_enum->store(true, std::memory_order_release);
+
+    rescan_th.join();
+    lock_th.join();
+
+    EXPECT_FALSE(locked_prematurely)
+        << "Match Lock returned 200 while an in-flight POST /api/cameras/rescan "
+           "was still mutating server state (TOCTOU gap)";
+    ASSERT_EQ(rescan_resp.status, 200);
+    ASSERT_EQ(lock_resp.status, 200);
+    const auto lock_st = nlohmann::json::parse(lock_resp.body);
+    EXPECT_TRUE(lock_st["match_lock"].get<bool>());
+    EXPECT_EQ(lock_st["cameras"].size(), 2u);
+
+    srv.Stop();
+  }
+
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(VisionServerTest,
+     CameraRenameUpdatesPipelineRecorderAndReplayBlocksAutoRecord) {
+  const auto tmp_dir = std::filesystem::temp_directory_path() /
+                       "vision_server_rename_and_replay_autorecord_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  // 1. Camera rename must update CameraRunner::SetPipelineCameraName() so
+  //    auto-recorded frames and manual snapshots carry the new camera name.
+  const auto rec_dir = tmp_dir / "live_rec";
+  {
+    ServerConfig cfg;
+    cfg.bind_address = "127.0.0.1";
+    cfg.port = 0;
+    cfg.demo_mode = true;
+    cfg.demo_camera_count = 1;
+    cfg.width = 640;
+    cfg.height = 360;
+    cfg.fps = 30.0;
+    cfg.field_layout_path = "demo-arena";
+    cfg.nt4_config.enabled = false;
+    cfg.config_path = tmp_dir / "cfg_rename.json";
+    cfg.record_dir = rec_dir;
+    cfg.load_persisted_config = false;
+
+    VisionServer srv(cfg);
+    ASSERT_TRUE(srv.Start());
+    const uint16_t port = srv.bound_port();
+    const std::string key = "usb-macmini-port1";
+
+    // Rename camera BEFORE enabling auto_record.
+    ASSERT_EQ(DoHttp(port, "POST", "/api/cameras/" + key + "/config",
+                     R"({"name":"turret-renamed"})")
+                  .status,
+              200);
+    ASSERT_EQ(DoHttp(port, "POST", "/api/cameras/" + key + "/config",
+                     R"({"auto_record":true})")
+                  .status,
+              200);
+
+    bool saw_renamed_recording = false;
+    std::string observed_cam_name;
+    for (int i = 0; i < 80; ++i) {
+      auto r = DoHttp(port, "GET", "/api/recordings");
+      ASSERT_EQ(r.status, 200);
+      const auto recs = nlohmann::json::parse(r.body);
+      if (recs.is_array() && !recs.empty()) {
+        for (const auto& entry : recs) {
+          observed_cam_name =
+              entry["metadata"].value("camera_name", std::string());
+          if (observed_cam_name == "turret-renamed") {
+            saw_renamed_recording = true;
+            break;
+          }
+        }
+        if (saw_renamed_recording) break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    EXPECT_TRUE(saw_renamed_recording)
+        << "Auto-recorded frame after rename had camera_name='"
+        << observed_cam_name << "' instead of 'turret-renamed'";
+
+    // Also verify rename via /api/config/import updates pipeline camera name.
+    nlohmann::json imp =
+        nlohmann::json::parse(DoHttp(port, "GET", "/api/config/export").body);
+    imp["cameras"][key]["name"] = "imported-cam-name";
+    ASSERT_EQ(DoHttp(port, "POST", "/api/config/import", imp.dump()).status,
+              200);
+    bool saw_imported_name = false;
+    for (int i = 0; i < 80; ++i) {
+      auto r = DoHttp(port, "GET", "/api/recordings");
+      ASSERT_EQ(r.status, 200);
+      const auto recs = nlohmann::json::parse(r.body);
+      for (const auto& entry : recs) {
+        if (entry["metadata"].value("camera_name", std::string()) ==
+            "imported-cam-name") {
+          saw_imported_name = true;
+          break;
+        }
+      }
+      if (saw_imported_name) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    EXPECT_TRUE(saw_imported_name)
+        << "Auto-recorded frame after /api/config/import rename missed "
+           "SetPipelineCameraName()";
+
+    srv.Stop();
+  }
+
+  // 2. --replay mode MUST fail closed on auto_record=true and NEVER write
+  //    replayed frames back to disk.
+  {
+    const auto replay_out_dir = tmp_dir / "replay_should_stay_empty";
+    ServerConfig rcfg;
+    rcfg.bind_address = "127.0.0.1";
+    rcfg.port = 0;
+    rcfg.demo_mode = false;
+    rcfg.replay_dir = rec_dir;
+    rcfg.replay_fps = 30.0;
+    rcfg.replay_loop = true;
+    rcfg.replay_publish_nt = false;
+    rcfg.field_layout_path = "demo-arena";
+    rcfg.nt4_config.enabled = false;
+    rcfg.config_path = tmp_dir / "cfg_replay_ar.json";
+    rcfg.record_dir = replay_out_dir;
+    rcfg.load_persisted_config = false;
+
+    VisionServer rsrv(rcfg);
+    ASSERT_TRUE(rsrv.Start());
+    const uint16_t rport = rsrv.bound_port();
+
+    nlohmann::json st;
+    std::string replay_key;
+    for (int i = 0; i < 80; ++i) {
+      auto r = DoHttp(rport, "GET", "/api/state");
+      ASSERT_EQ(r.status, 200);
+      st = nlohmann::json::parse(r.body);
+      if (!st["cameras"].empty() &&
+          st["cameras"][0].value("frames_processed", 0ULL) >= 1u) {
+        replay_key = st["cameras"][0]["stable_key"].get<std::string>();
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    ASSERT_FALSE(replay_key.empty());
+
+    auto ar_resp = DoHttp(rport, "POST", "/api/cameras/" + replay_key + "/config",
+                          R"({"auto_record":true})");
+    EXPECT_EQ(ar_resp.status, 400)
+        << "auto_record=true in --replay mode must fail closed with HTTP 400; "
+           "body="
+        << ar_resp.body;
+
+    // Wait across multiple replay frames to verify nothing is written to disk.
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    auto legacy_st =
+        nlohmann::json::parse(DoHttp(rport, "GET", "/api/status").body);
+    EXPECT_FALSE(legacy_st["auto_record"].get<bool>());
+    EXPECT_EQ(legacy_st["recording"]["frames_written"].get<uint64_t>(), 0u);
+    auto recs_resp =
+        nlohmann::json::parse(DoHttp(rport, "GET", "/api/recordings").body);
+    EXPECT_TRUE(recs_resp.empty());
+
+    rsrv.Stop();
+  }
+
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(VisionServerTest, WsCapacityLimitReturns503AndCalibrationSolveDoesNotDeadlock) {
+  const auto tmp_dir = std::filesystem::temp_directory_path() /
+                       "vision_server_ws503_and_calsolve_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = true;
+  cfg.demo_camera_count = 1;
+  cfg.width = 640;
+  cfg.height = 360;
+  cfg.fps = 30.0;
+  cfg.field_layout_path = "demo-arena";
+  cfg.nt4_config.enabled = false;
+  cfg.config_path = tmp_dir / "cfg_ws_cal.json";
+  cfg.record_dir = tmp_dir / "rec_ws_cal";
+  cfg.load_persisted_config = false;
+
+  VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+  const std::string key = "usb-macmini-port1";
+
+  // 1. Fill all 32 WebSocket slots and verify 33rd client receives HTTP 503
+  //    without blocking BroadcastLoop or existing clients.
+  constexpr size_t kMaxClients = 32;
+  std::vector<int> ws_fds;
+  ws_fds.reserve(kMaxClients);
+  auto open_ws = [&]() -> std::pair<int, std::string> {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return {-1, ""};
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+      ::close(fd);
+      return {-1, ""};
+    }
+    const std::string req =
+        "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
+        "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+    ::send(fd, req.data(), req.size(), 0);
+    timeval tv{.tv_sec = 2, .tv_usec = 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    std::string resp;
+    char buf[1024];
+    while (resp.find("\r\n\r\n") == std::string::npos) {
+      const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+      if (n <= 0) break;
+      resp.append(buf, static_cast<size_t>(n));
+    }
+    return {fd, resp};
+  };
+
+  for (size_t i = 0; i < kMaxClients; ++i) {
+    auto [fd, resp] = open_ws();
+    ASSERT_GE(fd, 0) << "client " << i;
+    ASSERT_NE(resp.find("101 Switching Protocols"), std::string::npos)
+        << "client " << i << ": " << resp;
+    ws_fds.push_back(fd);
+  }
+  {
+    auto [fd33, resp33] = open_ws();
+    EXPECT_NE(resp33.find("503 Service Unavailable"), std::string::npos)
+        << resp33;
+    if (fd33 >= 0) ::close(fd33);
+  }
+  for (int fd : ws_fds) ::close(fd);
+
+  // 2. Run CalibrationSession::Solve() concurrently with GET /api/state and
+  //    POST /identify to verify lock-free solve execution with no races/stalls,
+  //    and verify Match Lock fails closed with HTTP 423 on /calibrate/solve.
+  ASSERT_EQ(DoHttp(port, "POST", "/api/cameras/" + key + "/calibrate/start",
+                   R"({"board_type":"aprilgrid","cols":5,"rows":4,"min_samples":12})")
+                .status,
+            200);
+  for (int i = 0; i < 12; ++i) {
+    ASSERT_EQ(
+        DoHttp(port, "POST", "/api/cameras/" + key + "/calibrate/capture", "{}")
+            .status,
+        200);
+  }
+
+  ASSERT_EQ(DoHttp(port, "POST", "/api/config/match-lock", R"({"locked":true})")
+                .status,
+            200);
+  EXPECT_EQ(
+      DoHttp(port, "POST", "/api/cameras/" + key + "/calibrate/solve", "{}")
+          .status,
+      423);
+  ASSERT_EQ(DoHttp(port, "POST", "/api/config/match-lock", R"({"locked":false})")
+                .status,
+            200);
+
+  std::atomic<bool> solve_done{false};
+  std::atomic<int> state_polls_ok{0};
+  HttpResponse solve_resp;
+  std::thread poll_th([&]() {
+    while (!solve_done.load(std::memory_order_acquire)) {
+      if (DoHttp(port, "GET", "/api/state").status == 200) {
+        state_polls_ok.fetch_add(1, std::memory_order_relaxed);
+      }
+      (void)DoHttp(port, "POST", "/api/cameras/" + key + "/identify", "{}");
+    }
+  });
+  solve_resp =
+      DoHttp(port, "POST", "/api/cameras/" + key + "/calibrate/solve", "{}");
+  solve_done.store(true, std::memory_order_release);
+  poll_th.join();
+
+  ASSERT_EQ(solve_resp.status, 200) << solve_resp.body;
+  const auto solved_st = nlohmann::json::parse(solve_resp.body);
+  const auto* cam = FindCameraJson(solved_st, key);
+  ASSERT_NE(cam, nullptr);
+  EXPECT_TRUE((*cam)["calibrated_for_resolution"].get<bool>());
+  EXPECT_GT(state_polls_ok.load(std::memory_order_relaxed), 0);
+
+  srv.Stop();
+  std::filesystem::remove_all(tmp_dir);
+}
+
+struct PrecomputedUnprojectGrid {
+  int width{0};
+  int height{0};
+  // Stores normalized ray (xn, yn) for integer coordinates (x, y) in
+  // [0..width] x [0..height] so subpixel samples interpolate in O(1).
+  std::vector<std::array<double, 2>> rays;
+
+  static PrecomputedUnprojectGrid Build(const gpu_apriltags::CameraModel& cam) {
+    PrecomputedUnprojectGrid g;
+    g.width = cam.width;
+    g.height = cam.height;
+    const int gw = g.width + 1;
+    const int gh = g.height + 1;
+    g.rays.resize(static_cast<size_t>(gw) * static_cast<size_t>(gh));
+    for (int y = 0; y < gh; ++y) {
+      for (int x = 0; x < gw; ++x) {
+        const auto ray =
+            cam.unproject(static_cast<double>(x), static_cast<double>(y));
+        g.rays[static_cast<size_t>(y) * static_cast<size_t>(gw) +
+               static_cast<size_t>(x)] = {ray[0], ray[1]};
+      }
+    }
+    return g;
+  }
+
+  std::array<double, 3> SampleRay(double u, double v) const noexcept {
+    const double uc = std::clamp(u, 0.0, static_cast<double>(width));
+    const double vc = std::clamp(v, 0.0, static_cast<double>(height));
+    const int x0 = std::min(static_cast<int>(std::floor(uc)), width - 1);
+    const int y0 = std::min(static_cast<int>(std::floor(vc)), height - 1);
+    const double fx = uc - static_cast<double>(x0);
+    const double fy = vc - static_cast<double>(y0);
+    const int gw = width + 1;
+    const auto& r00 = rays[static_cast<size_t>(y0) * gw + x0];
+    const auto& r10 = rays[static_cast<size_t>(y0) * gw + (x0 + 1)];
+    const auto& r01 = rays[static_cast<size_t>(y0 + 1) * gw + x0];
+    const auto& r11 = rays[static_cast<size_t>(y0 + 1) * gw + (x0 + 1)];
+    const double xn = (1.0 - fx) * (1.0 - fy) * r00[0] +
+                      fx * (1.0 - fy) * r10[0] +
+                      (1.0 - fx) * fy * r01[0] + fx * fy * r11[0];
+    const double yn = (1.0 - fx) * (1.0 - fy) * r00[1] +
+                      fx * (1.0 - fy) * r10[1] +
+                      (1.0 - fx) * fy * r01[1] + fx * fy * r11[1];
+    return {xn, yn, 1.0};
+  }
+};
+
+struct SyntheticCheckerboardPose {
+  double u_frac{0.5};
+  double v_frac{0.5};
+  double depth_m{0.36};
+  double rx_rad{0.0};
+  double ry_rad{0.0};
+  double rz_rad{0.0};
+};
+
+// Renders a distorted, anti-aliased Gray8 checkerboard image for the given
+// CameraModel, inner-corner dimensions (cols x rows), square size, and pose.
+std::vector<uint8_t> RenderDistortedCheckerboardGray8(
+    const gpu_apriltags::CameraModel& cam,
+    const PrecomputedUnprojectGrid& ray_grid,
+    int cols,
+    int rows,
+    double square_size_m,
+    const SyntheticCheckerboardPose& pose) {
+  constexpr uint8_t kBackgroundGray = 118u;
+  constexpr uint8_t kDarkSquareGray = 22u;
+  constexpr uint8_t kLightSquareGray = 236u;
+  constexpr double kQuietBorderSquares = 0.9;
+  constexpr double kRayPlaneEps = 1e-9;
+  constexpr std::array<double, 2> kSubOffsets = {-0.25, 0.25};
+
+  const int W = cam.width;
+  const int H = cam.height;
+  std::vector<uint8_t> img(static_cast<size_t>(W) * static_cast<size_t>(H),
+                           kBackgroundGray);
+
+  const double cx_m =
+      (pose.u_frac * static_cast<double>(W) - cam.cx) * pose.depth_m / cam.fx;
+  const double cy_m =
+      (pose.v_frac * static_cast<double>(H) - cam.cy) * pose.depth_m / cam.fy;
+  const std::array<double, 3> t_center = {cx_m, cy_m, pose.depth_m};
+
+  const double crx = std::cos(pose.rx_rad), srx = std::sin(pose.rx_rad);
+  const double cry = std::cos(pose.ry_rad), sry = std::sin(pose.ry_rad);
+  const double crz = std::cos(pose.rz_rad), srz = std::sin(pose.rz_rad);
+  // R = Rz * Ry * Rx (columns are board X, Y, Z axes in camera frame).
+  const std::array<double, 3> axis_x = {crz * cry, srz * cry, -sry};
+  const std::array<double, 3> axis_y = {
+      crz * sry * srx - srz * crx, srz * sry * srx + crz * crx, cry * srx};
+  const std::array<double, 3> axis_z = {
+      crz * sry * crx + srz * srx, srz * sry * crx - crz * srx, cry * crx};
+
+  auto dot3 = [](const std::array<double, 3>& a,
+                 const std::array<double, 3>& b) noexcept {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  };
+
+  const double board_center_x_m = static_cast<double>(cols - 1) * 0.5 * square_size_m;
+  const double board_center_y_m = static_cast<double>(rows - 1) * 0.5 * square_size_m;
+  const double min_sq_x_m = -square_size_m;
+  const double max_sq_x_m = static_cast<double>(cols) * square_size_m;
+  const double min_sq_y_m = -square_size_m;
+  const double max_sq_y_m = static_cast<double>(rows) * square_size_m;
+  const double min_paper_x_m = min_sq_x_m - kQuietBorderSquares * square_size_m;
+  const double max_paper_x_m = max_sq_x_m + kQuietBorderSquares * square_size_m;
+  const double min_paper_y_m = min_sq_y_m - kQuietBorderSquares * square_size_m;
+  const double max_paper_y_m = max_sq_y_m + kQuietBorderSquares * square_size_m;
+  const double n_dot_t = dot3(axis_z, t_center);
+
+  for (int py = 0; py < H; ++py) {
+    uint8_t* row_ptr = img.data() + static_cast<size_t>(py) * W;
+    for (int px = 0; px < W; ++px) {
+      double accum = 0.0;
+      for (double dy : kSubOffsets) {
+        for (double dx : kSubOffsets) {
+          const auto ray = ray_grid.SampleRay(
+              static_cast<double>(px) + dx, static_cast<double>(py) + dy);
+          const double denom = dot3(axis_z, ray);
+          double val = static_cast<double>(kBackgroundGray);
+          if (std::abs(denom) > kRayPlaneEps) {
+            const double s = n_dot_t / denom;
+            if (s > 0.0) {
+              const std::array<double, 3> d_cam = {
+                  s * ray[0] - t_center[0],
+                  s * ray[1] - t_center[1],
+                  s * ray[2] - t_center[2]};
+              const double bx = dot3(axis_x, d_cam) + board_center_x_m;
+              const double by = dot3(axis_y, d_cam) + board_center_y_m;
+              if (bx >= min_paper_x_m && bx <= max_paper_x_m &&
+                  by >= min_paper_y_m && by <= max_paper_y_m) {
+                if (bx >= min_sq_x_m && bx < max_sq_x_m &&
+                    by >= min_sq_y_m && by < max_sq_y_m) {
+                  const int ix = static_cast<int>(std::floor(bx / square_size_m));
+                  const int iy = static_cast<int>(std::floor(by / square_size_m));
+                  const bool is_black = (((ix + iy) & 1) == 0);
+                  val = static_cast<double>(
+                      is_black ? kDarkSquareGray : kLightSquareGray);
+                } else {
+                  val = static_cast<double>(kLightSquareGray);
+                }
+              }
+            }
+          }
+          accum += val;
+        }
+      }
+      row_ptr[px] = static_cast<uint8_t>(std::lround(accum * 0.25));
+    }
+  }
+  return img;
+}
+
+std::vector<uint8_t> Gray8ToYuyv(const std::vector<uint8_t>& gray) {
+  constexpr uint8_t kNeutralChroma = 128u;
+  std::vector<uint8_t> yuyv(gray.size() * 2u, kNeutralChroma);
+  for (size_t i = 0; i < gray.size(); ++i) {
+    yuyv[i * 2u] = gray[i];
+  }
+  return yuyv;
+}
+
+struct CheckerboardFeedState {
+  std::mutex mu;
+  std::mutex emit_mu;
+  std::condition_variable cv;
+  std::shared_ptr<const std::vector<uint8_t>> pixels;
+  PixelFormat format{PixelFormat::kGray8};
+  uint32_t width{0};
+  uint32_t height{0};
+  uint32_t stride{0};
+  bool emit_enabled{false};
+  uint64_t generation{0};
+  uint64_t first_seq_for_gen{0};
+  uint64_t last_emitted_seq{0};
+
+  void SetFrame(std::vector<uint8_t> data, PixelFormat fmt, uint32_t w,
+                uint32_t h, uint32_t stride_bytes = 0) {
+    {
+      std::lock_guard lk(mu);
+      pixels = std::make_shared<std::vector<uint8_t>>(std::move(data));
+      format = fmt;
+      width = w;
+      height = h;
+      stride = stride_bytes > 0
+                   ? stride_bytes
+                   : w * static_cast<uint32_t>(BytesPerPixel(fmt));
+      ++generation;
+      first_seq_for_gen = 0;
+      emit_enabled = true;
+    }
+    cv.notify_all();
+  }
+
+  uint64_t PauseEmissionAndGetLastSeq() {
+    std::lock_guard elk(emit_mu);
+    std::lock_guard lk(mu);
+    emit_enabled = false;
+    cv.notify_all();
+    return last_emitted_seq;
+  }
+
+  uint64_t WaitForFirstEmittedSeq(int timeout_ms = 2000) {
+    std::unique_lock lk(mu);
+    cv.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                [&]() { return first_seq_for_gen > 0; });
+    return first_seq_for_gen;
+  }
+};
+
+class CheckerboardEmittingLiveSource final : public CameraSource {
+ public:
+  CheckerboardEmittingLiveSource(CameraSourceConfig cfg,
+                                 std::shared_ptr<CheckerboardFeedState> state)
+      : cfg_(std::move(cfg)), state_(std::move(state)) {
+    mode_.width = cfg_.width > 0 ? cfg_.width : 640;
+    mode_.height = cfg_.height > 0 ? cfg_.height : 480;
+    mode_.fps = cfg_.fps > 0.0 ? cfg_.fps : 30.0;
+    mode_.format = PixelFormat::kGray8;
+  }
+  ~CheckerboardEmittingLiveSource() override { Stop(); }
+
+  uint32_t camera_id() const override { return cfg_.camera_id; }
+  std::string device_id() const override { return cfg_.device_path; }
+  std::string name() const override { return cfg_.name; }
+  std::string stable_key() const override { return cfg_.stable_key; }
+  std::vector<CameraMode> SupportedModes() const override { return {mode_}; }
+  CameraMode CurrentMode() const override { return mode_; }
+  bool SetMode(const CameraMode& m) override {
+    mode_ = m;
+    return true;
+  }
+  CameraControls GetControls() const override { return cfg_.controls; }
+  bool SetControls(const CameraControls& c) override {
+    cfg_.controls = c;
+    return true;
+  }
+  void SetFrameCallback(FrameCallback cb) override {
+    std::lock_guard lk(cb_mu_);
+    cb_ = std::move(cb);
+  }
+  void SetConnectionCallback(ConnectionCallback) override {}
+
+  bool Start() override {
+    if (running_.exchange(true, std::memory_order_acq_rel)) return true;
+    worker_ = std::thread([this]() {
+      constexpr int kEmitStepMs = 15;
+      uint64_t seq = 0;
+      while (running_.load(std::memory_order_acquire)) {
+        {
+          std::lock_guard elk(state_->emit_mu);
+          std::shared_ptr<const std::vector<uint8_t>> pix;
+          PixelFormat fmt = PixelFormat::kGray8;
+          uint32_t w = 0;
+          uint32_t h = 0;
+          uint32_t stride = 0;
+          uint64_t gen = 0;
+          {
+            std::lock_guard lk(state_->mu);
+            if (state_->emit_enabled && state_->pixels &&
+                !state_->pixels->empty()) {
+              pix = state_->pixels;
+              fmt = state_->format;
+              w = state_->width;
+              h = state_->height;
+              stride = state_->stride;
+              gen = state_->generation;
+            }
+          }
+          if (pix) {
+            FrameCallback cb;
+            {
+              std::lock_guard lk(cb_mu_);
+              cb = cb_;
+            }
+            if (cb) {
+              const uint64_t cur_seq = ++seq;
+              FrameMetadata meta;
+              meta.camera_id = cfg_.camera_id;
+              meta.sequence_number = cur_seq;
+              meta.capture_time_ns = steady_now_ns();
+              meta.raw_timestamp_ns = meta.capture_time_ns;
+              meta.timestamp_kind = TimestampKind::kExposure;
+              meta.width = w;
+              meta.height = h;
+              meta.stride = stride;
+              meta.format = fmt;
+              cb(Frame::Borrowed(meta, pix->data(), pix->size()));
+              {
+                std::lock_guard lk(state_->mu);
+                state_->last_emitted_seq = cur_seq;
+                if (state_->generation == gen &&
+                    state_->first_seq_for_gen == 0) {
+                  state_->first_seq_for_gen = cur_seq;
+                }
+              }
+              state_->cv.notify_all();
+            }
+          }
+        }
+        std::unique_lock lk(state_->mu);
+        state_->cv.wait_for(lk, std::chrono::milliseconds(kEmitStepMs), [&]() {
+          return !running_.load(std::memory_order_acquire);
+        });
+      }
+    });
+    return true;
+  }
+
+  void Stop() override {
+    if (!running_.exchange(false, std::memory_order_acq_rel)) return;
+    if (state_) state_->cv.notify_all();
+    if (worker_.joinable()) worker_.join();
+  }
+
+  bool IsRunning() const override {
+    return running_.load(std::memory_order_acquire);
+  }
+  bool IsConnected() const override {
+    return running_.load(std::memory_order_acquire);
+  }
+
+ private:
+  CameraSourceConfig cfg_;
+  std::shared_ptr<CheckerboardFeedState> state_;
+  CameraMode mode_;
+  std::mutex cb_mu_;
+  FrameCallback cb_;
+  std::atomic<bool> running_{false};
+  std::thread worker_;
+};
+
+TEST(VisionServerTest, CheckerboardCalibrateStartValidationAndDefaults) {
+  const auto tmp_dir = std::filesystem::temp_directory_path() /
+                       "vision_server_cb_start_validation_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = true;
+  cfg.demo_camera_count = 1;
+  cfg.width = 640;
+  cfg.height = 480;
+  cfg.fps = 30.0;
+  cfg.field_layout_path = "demo-arena";
+  cfg.config_path = tmp_dir / "vision_config.json";
+  cfg.record_dir = tmp_dir / "rec";
+  cfg.load_persisted_config = false;
+  cfg.nt4_config.enabled = false;
+
+  VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+
+  const auto init_st = nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+  ASSERT_EQ(init_st["cameras"].size(), 1u);
+  const std::string key = init_st["cameras"][0]["stable_key"].get<std::string>();
+  const std::string start_url = "/api/cameras/" + key + "/calibrate/start";
+
+  // 1. Checkerboard defaults (9x6 inner corners, 24 mm square size).
+  {
+    const auto resp = DoHttp(port, "POST", start_url, R"({"board_type":"checkerboard"})");
+    ASSERT_EQ(resp.status, 200) << resp.body;
+    const auto st = nlohmann::json::parse(resp.body);
+    const auto* cam = FindCameraJson(st, key);
+    ASSERT_NE(cam, nullptr);
+    const auto& cs = (*cam)["calibration_session"];
+    EXPECT_TRUE(cs["active"].get<bool>());
+    EXPECT_EQ(cs["board_spec"]["board_type"].get<std::string>(), "checkerboard");
+    EXPECT_EQ(cs["board_spec"]["cols"].get<int>(), vision::kDefaultCheckerboardCols);
+    EXPECT_EQ(cs["board_spec"]["rows"].get<int>(), vision::kDefaultCheckerboardRows);
+    EXPECT_DOUBLE_EQ(cs["board_spec"]["square_size_m"].get<double>(),
+                     vision::kDefaultCheckerboardSquareSizeM);
+    ASSERT_TRUE(cs.contains("live_preview_corners"));
+    EXPECT_TRUE(cs["live_preview_corners"].is_array());
+    EXPECT_TRUE(cs["live_preview_corners"].empty());
+  }
+
+  // 2. Custom cols / rows / square_size_m + precedence over tag_size_m.
+  {
+    const auto resp = DoHttp(
+        port, "POST", start_url,
+        R"({"board_type":"checkerboard","cols":7,"rows":5,"square_size_m":0.03,"tag_size_m":0.09,"distortion_model":"kannala_brandt"})");
+    ASSERT_EQ(resp.status, 200) << resp.body;
+    const auto st = nlohmann::json::parse(resp.body);
+    const auto* cam = FindCameraJson(st, key);
+    ASSERT_NE(cam, nullptr);
+    const auto& cs = (*cam)["calibration_session"];
+    EXPECT_EQ(cs["board_spec"]["cols"].get<int>(), 7);
+    EXPECT_EQ(cs["board_spec"]["rows"].get<int>(), 5);
+    EXPECT_DOUBLE_EQ(cs["board_spec"]["square_size_m"].get<double>(), 0.03);
+    EXPECT_EQ(cs["distortion_model"].get<std::string>(), "kannala_brandt");
+  }
+
+  // 3. tag_size_m fallback when square_size_m is omitted.
+  {
+    const auto resp = DoHttp(
+        port, "POST", start_url,
+        R"({"board_type":"checkerboard","cols":8,"rows":5,"tag_size_m":0.025})");
+    ASSERT_EQ(resp.status, 200) << resp.body;
+    const auto st = nlohmann::json::parse(resp.body);
+    const auto* cam = FindCameraJson(st, key);
+    ASSERT_NE(cam, nullptr);
+    const auto& bs = (*cam)["calibration_session"]["board_spec"];
+    EXPECT_EQ(bs["cols"].get<int>(), 8);
+    EXPECT_EQ(bs["rows"].get<int>(), 5);
+    EXPECT_DOUBLE_EQ(bs["square_size_m"].get<double>(), 0.025);
+  }
+
+  // 4. Fail closed with HTTP 400 on unknown board_type, out-of-range, non-integer,
+  //    or non-finite / wrong-type inputs.
+  const std::vector<std::string> invalid_payloads = {
+      R"([1,2,3])",
+      R"({"board_type":"unknown_board"})",
+      R"({"board_type":""})",
+      R"({"board_type":42})",
+      R"({"board_type":"checkerboard","cols":2,"rows":6})",
+      R"({"board_type":"checkerboard","cols":21,"rows":6})",
+      R"({"board_type":"checkerboard","cols":18446744073709551615,"rows":6})",
+      R"({"board_type":"checkerboard","cols":9,"rows":2})",
+      R"({"board_type":"checkerboard","cols":9,"rows":21})",
+      R"({"board_type":"checkerboard","cols":7.5,"rows":5})",
+      R"({"board_type":"checkerboard","cols":"9","rows":6})",
+      R"({"board_type":"checkerboard","cols":9,"rows":true})",
+      R"({"board_type":"checkerboard","square_size_m":0.004})",
+      R"({"board_type":"checkerboard","square_size_m":1.01})",
+      R"({"board_type":"checkerboard","square_size_m":0.0})",
+      R"({"board_type":"checkerboard","square_size_m":-0.024})",
+      R"({"board_type":"checkerboard","square_size_m":"0.024"})",
+      R"({"board_type":"checkerboard","square_size_m":null})",
+      R"({"board_type":"checkerboard","square_size_m":1e309})",
+      R"({"board_type":"checkerboard","tag_size_m":0.001})",
+      R"({"board_type":"checkerboard","tag_size_m":2.5})",
+      R"({"board_type":"checkerboard","distortion_model":"bogus_model"})",
+  };
+  for (const auto& payload : invalid_payloads) {
+    const auto resp = DoHttp(port, "POST", start_url, payload);
+    EXPECT_EQ(resp.status, 400) << "Expected HTTP 400 for payload: " << payload
+                                << " got: " << resp.status << " " << resp.body;
+  }
+
+  srv.Stop();
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(VisionServerTest,
+     LiveCheckerboardCalibrationPreviewCaptureAndSolveEndToEnd) {
+  constexpr uint32_t kWidthPx = 640u;
+  constexpr uint32_t kHeightPx = 480u;
+  constexpr int kBoardCols = 7;
+  constexpr int kBoardRows = 5;
+  constexpr double kSquareSizeM = 0.025;
+  constexpr size_t kExpectedCorners =
+      static_cast<size_t>(kBoardCols) * static_cast<size_t>(kBoardRows);
+  constexpr double kTrueFxPx = 520.0;
+  constexpr double kTrueFyPx = 520.0;
+  constexpr double kTrueCxPx = 320.0;
+  constexpr double kTrueCyPx = 240.0;
+  constexpr double kTrueK1 = -0.14;
+  constexpr double kTrueK2 = 0.04;
+
+  const auto tmp_dir = std::filesystem::temp_directory_path() /
+                       "vision_server_cb_e2e_calibration_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  const auto gt_cam = gpu_apriltags::CameraModel::make_brown_conrady(
+      kTrueFxPx, kTrueFyPx, kTrueCxPx, kTrueCyPx, static_cast<int>(kWidthPx),
+      static_cast<int>(kHeightPx), kTrueK1, kTrueK2, 0.0, 0.0);
+  const auto ray_grid = PrecomputedUnprojectGrid::Build(gt_cam);
+
+  // 12 diverse poses spanning all 9 grid cells, near/mid/far scale buckets,
+  // and multiple tilted orientations so guided calibration reaches ready_to_solve.
+  const std::vector<SyntheticCheckerboardPose> poses = {
+      // Near poses (span >= 0.42)
+      {0.48, 0.48, 0.25,  0.34,  0.26,  0.04},
+      {0.52, 0.50, 0.26, -0.32,  0.30, -0.06},
+      // Mid poses across corners & edges (0.22 <= span < 0.42)
+      {0.28, 0.27, 0.36,  0.36, -0.28,  0.05},
+      {0.50, 0.27, 0.35, -0.35,  0.22, -0.04},
+      {0.72, 0.27, 0.36,  0.28,  0.35,  0.08},
+      {0.28, 0.50, 0.36, -0.26, -0.36, -0.07},
+      {0.72, 0.50, 0.35,  0.38, -0.24,  0.06},
+      {0.28, 0.73, 0.36, -0.34,  0.32, -0.05},
+      {0.50, 0.73, 0.35,  0.30,  0.34,  0.03},
+      {0.72, 0.73, 0.36, -0.36, -0.28, -0.08},
+      // Far poses (span < 0.22)
+      {0.34, 0.36, 0.62,  0.22, -0.30,  0.04},
+      {0.66, 0.64, 0.62, -0.24,  0.28, -0.05},
+  };
+
+  auto feed_state = std::make_shared<CheckerboardFeedState>();
+
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = false;
+  cfg.width = kWidthPx;
+  cfg.height = kHeightPx;
+  cfg.fps = 30.0;
+  cfg.field_layout_path = "demo-arena";
+  cfg.config_path = tmp_dir / "vision_config.json";
+  cfg.record_dir = tmp_dir / "rec";
+  cfg.load_persisted_config = false;
+  cfg.nt4_config.enabled = false;
+  cfg.enumerate_devices_fn = []() -> std::vector<CaptureDevice> {
+    CaptureDevice d;
+    d.id = "live-cb-dev";
+    d.stable_key = "usb-cb-cam";
+    d.name = "cb-front";
+    d.usb_port = "USB-C Port 2";
+    return {d};
+  };
+  cfg.camera_source_factory = [feed_state](const CameraSourceConfig& scfg) {
+    return std::make_unique<CheckerboardEmittingLiveSource>(scfg, feed_state);
+  };
+
+  VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+  const std::string key = "usb-cb-cam";
+
+  // Start checkerboard calibration session before any frame has arrived.
+  {
+    const std::string start_body = nlohmann::json{
+        {"board_type", "checkerboard"},
+        {"cols", kBoardCols},
+        {"rows", kBoardRows},
+        {"square_size_m", kSquareSizeM},
+        {"distortion_model", "brown_conrady"},
+        {"min_samples", static_cast<uint32_t>(poses.size())},
+    }.dump();
+    const auto r = DoHttp(port, "POST", "/api/cameras/" + key + "/calibrate/start",
+                          start_body);
+    ASSERT_EQ(r.status, 200) << r.body;
+  }
+
+  // Capture with no frame processed yet must fail closed with HTTP 400.
+  {
+    const auto r =
+        DoHttp(port, "POST", "/api/cameras/" + key + "/calibrate/capture", "{}");
+    EXPECT_EQ(r.status, 400) << r.body;
+  }
+
+  auto wait_for_seq = [&](uint64_t min_seq) -> nlohmann::json {
+    nlohmann::json st;
+    for (int attempt = 0; attempt < 200; ++attempt) {
+      const auto r = DoHttp(port, "GET", "/api/state");
+      if (r.status == 200) {
+        st = nlohmann::json::parse(r.body);
+        const auto* cam = FindCameraJson(st, key);
+        if (cam != nullptr && !(*cam)["latest_result"].is_null() &&
+            (*cam)["latest_result"].value("sequence", uint64_t{0}) >=
+                min_seq) {
+          return st;
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    return st;
+  };
+
+  // Blank gray frame: live preview must report not detected and capture fails closed.
+  {
+    feed_state->SetFrame(
+        std::vector<uint8_t>(static_cast<size_t>(kWidthPx) * kHeightPx, 128u),
+        PixelFormat::kGray8, kWidthPx, kHeightPx);
+    const uint64_t blank_seq = feed_state->WaitForFirstEmittedSeq();
+    ASSERT_GT(blank_seq, 0u);
+    const auto st = wait_for_seq(blank_seq);
+    const auto* cam = FindCameraJson(st, key);
+    ASSERT_NE(cam, nullptr);
+    EXPECT_FALSE((*cam)["calibration_session"]["live_board_detected"].get<bool>());
+    EXPECT_TRUE((*cam)["calibration_session"]["live_preview_corners"].empty());
+    const auto cap_r =
+        DoHttp(port, "POST", "/api/cameras/" + key + "/calibrate/capture", "{}");
+    EXPECT_EQ(cap_r.status, 400) << cap_r.body;
+  }
+
+  // Stream all 12 diverse distorted checkerboard frames (including a YUYV frame
+  // on pose index 1 to exercise non-Gray8 conversion via Frame::AsGray8) while
+  // concurrently polling GET /api/state to verify lock-free preview/capture
+  // safety under TSan.
+  std::atomic<bool> stop_state_poller{false};
+  std::atomic<int> concurrent_state_ok{0};
+  std::thread state_poller([&]() {
+    while (!stop_state_poller.load(std::memory_order_acquire)) {
+      const auto r = DoHttp(port, "GET", "/api/state");
+      if (r.status == 200) {
+        concurrent_state_ok.fetch_add(1, std::memory_order_relaxed);
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+  });
+
+  nlohmann::json last_capture_snap;
+  for (size_t i = 0; i < poses.size(); ++i) {
+    const auto gray = RenderDistortedCheckerboardGray8(
+        gt_cam, ray_grid, kBoardCols, kBoardRows, kSquareSizeM, poses[i]);
+    if (i == 1u) {
+      feed_state->SetFrame(Gray8ToYuyv(gray), PixelFormat::kYuyv, kWidthPx,
+                           kHeightPx, kWidthPx * 2u);
+    } else {
+      feed_state->SetFrame(gray, PixelFormat::kGray8, kWidthPx, kHeightPx);
+    }
+    const uint64_t pose_seq = feed_state->WaitForFirstEmittedSeq();
+    ASSERT_GT(pose_seq, 0u) << "pose " << i;
+    (void)wait_for_seq(pose_seq);
+
+    // On poses 0 (Gray8) and 1 (YUYV), wait for the throttled live preview
+    // (<= 100 ms interval) to report live_board_detected and all cols*rows corners.
+    if (i <= 1u) {
+      bool preview_ok = false;
+      nlohmann::json preview_cs;
+      for (int attempt = 0; attempt < 80; ++attempt) {
+        const auto st = nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+        const auto* cam = FindCameraJson(st, key);
+        if (cam != nullptr) {
+          preview_cs = (*cam)["calibration_session"];
+          if (preview_cs["live_board_detected"].get<bool>() &&
+              preview_cs["live_preview_corners"].size() == kExpectedCorners) {
+            preview_ok = true;
+            break;
+          }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      }
+      ASSERT_TRUE(preview_ok)
+          << "Live checkerboard preview did not detect pose " << i << ": "
+          << preview_cs.dump();
+      EXPECT_EQ(preview_cs["live_matched_corners"].get<uint32_t>(),
+                static_cast<uint32_t>(kExpectedCorners));
+      for (const auto& corner : preview_cs["live_preview_corners"]) {
+        ASSERT_TRUE(corner.is_array());
+        ASSERT_EQ(corner.size(), 2u);
+        EXPECT_GE(corner[0].get<double>(), 0.0);
+        EXPECT_LT(corner[0].get<double>(), static_cast<double>(kWidthPx));
+        EXPECT_GE(corner[1].get<double>(), 0.0);
+        EXPECT_LT(corner[1].get<double>(), static_cast<double>(kHeightPx));
+      }
+    }
+
+    // Pause frame emission on pose 0 and wait for the last emitted sequence to
+    // finish processing so we deterministically verify HTTP 409 deduplication
+    // when capturing the exact same frame twice.
+    if (i == 0u) {
+      const uint64_t settled_seq = feed_state->PauseEmissionAndGetLastSeq();
+      ASSERT_GT(settled_seq, 0u);
+      (void)wait_for_seq(settled_seq);
+    }
+    const auto cap_r =
+        DoHttp(port, "POST", "/api/cameras/" + key + "/calibrate/capture", "{}");
+    ASSERT_EQ(cap_r.status, 200)
+        << "Capture failed on pose " << i << ": " << cap_r.body;
+    last_capture_snap = nlohmann::json::parse(cap_r.body);
+    const auto* cam = FindCameraJson(last_capture_snap, key);
+    ASSERT_NE(cam, nullptr);
+    EXPECT_EQ((*cam)["calibration_session"]["samples_captured"].get<uint32_t>(),
+              static_cast<uint32_t>(i + 1u));
+    if (i == 0u) {
+      const auto dup_r = DoHttp(
+          port, "POST", "/api/cameras/" + key + "/calibrate/capture", "{}");
+      EXPECT_EQ(dup_r.status, 409) << dup_r.body;
+    }
+  }
+  stop_state_poller.store(true, std::memory_order_release);
+  state_poller.join();
+  EXPECT_GT(concurrent_state_ok.load(std::memory_order_relaxed), 0);
+
+  // Verify Match Lock fails closed on /calibrate/solve.
+  ASSERT_EQ(DoHttp(port, "POST", "/api/config/match-lock", R"({"locked":true})")
+                .status,
+            200);
+  EXPECT_EQ(
+      DoHttp(port, "POST", "/api/cameras/" + key + "/calibrate/solve", "{}")
+          .status,
+      423);
+  ASSERT_EQ(DoHttp(port, "POST", "/api/config/match-lock", R"({"locked":false})")
+                .status,
+            200);
+
+  {
+    const auto* cam = FindCameraJson(last_capture_snap, key);
+    ASSERT_NE(cam, nullptr);
+    EXPECT_TRUE((*cam)["calibration_session"]["ready_to_solve"].get<bool>())
+        << (*cam)["calibration_session"].dump();
+  }
+
+  // Solve end-to-end and verify calibrated intrinsics persisted and applied!
+  const auto solve_r =
+      DoHttp(port, "POST", "/api/cameras/" + key + "/calibrate/solve", "{}");
+  ASSERT_EQ(solve_r.status, 200) << solve_r.body;
+  const auto solve_st = nlohmann::json::parse(solve_r.body);
+  const auto* solved_cam = FindCameraJson(solve_st, key);
+  ASSERT_NE(solved_cam, nullptr);
+  EXPECT_TRUE((*solved_cam)["calibrated_for_resolution"].get<bool>());
+  EXPECT_TRUE(
+      (*solved_cam)["calibration_session"].value("applied_to_config", false));
+  ASSERT_TRUE((*solved_cam)["calibrations"].contains("640x480"));
+  const auto& cal = (*solved_cam)["calibrations"]["640x480"];
+  EXPECT_LT(cal["reproj_error_px"].get<double>(), 0.35);
+  EXPECT_EQ(cal["quality_label"].get<std::string>(), "Good");
+  EXPECT_NEAR(cal["fx"].get<double>(), kTrueFxPx, kTrueFxPx * 0.04);
+  EXPECT_NEAR(cal["fy"].get<double>(), kTrueFyPx, kTrueFyPx * 0.04);
+  EXPECT_NEAR(cal["cx"].get<double>(), kTrueCxPx, 12.0);
+  EXPECT_NEAR(cal["cy"].get<double>(), kTrueCyPx, 12.0);
+
+  // Persist to disk and verify the checkerboard calibration round-trips.
+  ASSERT_EQ(DoHttp(port, "POST", "/api/config/save", "{}").status, 200);
+  nlohmann::json disk_json;
+  { std::ifstream(cfg.config_path) >> disk_json; }
+  ASSERT_TRUE(disk_json.at("cameras").at(key).at("calibrations").contains("640x480"));
+
+  srv.Stop();
+  std::filesystem::remove_all(tmp_dir);
+}
+
+// Renders a distorted, anti-aliased Gray8 ChArUco board matching OpenCV 4.11
+// and vision::DetectCharucoBoard() for any CameraModel and board pose.
+std::vector<uint8_t> RenderDistortedCharucoGray8(
+    const gpu_apriltags::CameraModel& cam,
+    const PrecomputedUnprojectGrid& ray_grid,
+    const vision::CharucoBoardConfig& cfg,
+    const SyntheticCheckerboardPose& pose) {
+  constexpr uint8_t kBackgroundGray = 118u;
+  constexpr uint8_t kDarkGray = 22u;
+  constexpr uint8_t kLightGray = 236u;
+  constexpr double kQuietBorderSquares = 0.6;
+  constexpr double kRayPlaneEps = 1e-9;
+  constexpr std::array<double, 2> kSubOffsets = {-0.25, 0.25};
+
+  const int W = cam.width;
+  const int H = cam.height;
+  std::vector<uint8_t> img(static_cast<size_t>(W) * static_cast<size_t>(H),
+                           kBackgroundGray);
+
+  const auto dict_spec = vision::GetArucoDictionarySpec(cfg.dictionary);
+  const auto layouts = vision::BuildCharucoMarkerLayout(cfg);
+  std::vector<int32_t> sq_to_marker(
+      static_cast<size_t>(cfg.squares_x) * static_cast<size_t>(cfg.squares_y),
+      -1);
+  std::vector<std::vector<uint8_t>> marker_bits(layouts.size());
+  for (const auto& ml : layouts) {
+    sq_to_marker[static_cast<size_t>(ml.square_row) * cfg.squares_x +
+                 ml.square_col] = ml.marker_id;
+    const auto bits = vision::GetArucoMarkerBits(cfg.dictionary, ml.marker_id);
+    if (bits.has_value() && ml.marker_id >= 0 &&
+        static_cast<size_t>(ml.marker_id) < marker_bits.size()) {
+      marker_bits[static_cast<size_t>(ml.marker_id)] = *bits;
+    }
+  }
+
+  const double cx_m =
+      (pose.u_frac * static_cast<double>(W) - cam.cx) * pose.depth_m / cam.fx;
+  const double cy_m =
+      (pose.v_frac * static_cast<double>(H) - cam.cy) * pose.depth_m / cam.fy;
+  const std::array<double, 3> t_center = {cx_m, cy_m, pose.depth_m};
+
+  const double crx = std::cos(pose.rx_rad), srx = std::sin(pose.rx_rad);
+  const double cry = std::cos(pose.ry_rad), sry = std::sin(pose.ry_rad);
+  const double crz = std::cos(pose.rz_rad), srz = std::sin(pose.rz_rad);
+  const std::array<double, 3> axis_x = {crz * cry, srz * cry, -sry};
+  const std::array<double, 3> axis_y = {
+      crz * sry * srx - srz * crx, srz * sry * srx + crz * crx, cry * srx};
+  const std::array<double, 3> axis_z = {
+      crz * sry * crx + srz * srx, srz * sry * crx - crz * srx, cry * crx};
+
+  auto dot3 = [](const std::array<double, 3>& a,
+                 const std::array<double, 3>& b) noexcept {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  };
+
+  const double sq = cfg.square_size_m;
+  const double board_w_m = static_cast<double>(cfg.squares_x) * sq;
+  const double board_h_m = static_cast<double>(cfg.squares_y) * sq;
+  const double board_cx_m = 0.5 * board_w_m;
+  const double board_cy_m = 0.5 * board_h_m;
+  const double quiet_m = kQuietBorderSquares * sq;
+  const double marker_pad_m = 0.5 * (sq - cfg.marker_size_m);
+  const double cell_m =
+      cfg.marker_size_m / static_cast<double>(dict_spec.total_cells);
+  const double n_dot_t = dot3(axis_z, t_center);
+
+  for (int py = 0; py < H; ++py) {
+    uint8_t* row_ptr = img.data() + static_cast<size_t>(py) * W;
+    for (int px = 0; px < W; ++px) {
+      double accum = 0.0;
+      for (double dy : kSubOffsets) {
+        for (double dx : kSubOffsets) {
+          const auto ray = ray_grid.SampleRay(
+              static_cast<double>(px) + dx, static_cast<double>(py) + dy);
+          const double denom = dot3(axis_z, ray);
+          double val = static_cast<double>(kBackgroundGray);
+          if (std::abs(denom) > kRayPlaneEps) {
+            const double s = n_dot_t / denom;
+            if (s > 0.0) {
+              const std::array<double, 3> d_cam = {
+                  s * ray[0] - t_center[0],
+                  s * ray[1] - t_center[1],
+                  s * ray[2] - t_center[2]};
+              const double bx = dot3(axis_x, d_cam) + board_cx_m;
+              const double by = dot3(axis_y, d_cam) + board_cy_m;
+              if (bx >= -quiet_m && bx <= board_w_m + quiet_m &&
+                  by >= -quiet_m && by <= board_h_m + quiet_m) {
+                if (bx >= 0.0 && bx < board_w_m &&
+                    by >= 0.0 && by < board_h_m) {
+                  const int sc = std::clamp(
+                      static_cast<int>(std::floor(bx / sq)), 0,
+                      cfg.squares_x - 1);
+                  const int sr = std::clamp(
+                      static_cast<int>(std::floor(by / sq)), 0,
+                      cfg.squares_y - 1);
+                  const int32_t mid =
+                      sq_to_marker[static_cast<size_t>(sr) * cfg.squares_x + sc];
+                  if (mid < 0) {
+                    val = static_cast<double>(kDarkGray);
+                  } else {
+                    val = static_cast<double>(kLightGray);
+                    const double lx = bx - static_cast<double>(sc) * sq;
+                    const double ly = by - static_cast<double>(sr) * sq;
+                    if (lx >= marker_pad_m && lx < sq - marker_pad_m &&
+                        ly >= marker_pad_m && ly < sq - marker_pad_m) {
+                      const int ci = std::clamp(
+                          static_cast<int>(
+                              std::floor((lx - marker_pad_m) / cell_m)),
+                          0, dict_spec.total_cells - 1);
+                      const int ri = std::clamp(
+                          static_cast<int>(
+                              std::floor((ly - marker_pad_m) / cell_m)),
+                          0, dict_spec.total_cells - 1);
+                      if (ci == 0 || ci == dict_spec.total_cells - 1 ||
+                          ri == 0 || ri == dict_spec.total_cells - 1) {
+                        val = static_cast<double>(kDarkGray);
+                      } else {
+                        const auto& bits =
+                            marker_bits[static_cast<size_t>(mid)];
+                        const uint8_t b =
+                            bits[static_cast<size_t>(ri - 1) *
+                                     static_cast<size_t>(dict_spec.marker_bits) +
+                                 static_cast<size_t>(ci - 1)];
+                        val = static_cast<double>(b ? kLightGray : kDarkGray);
+                      }
+                    }
+                  }
+                } else {
+                  val = static_cast<double>(kLightGray);
+                }
+              }
+            }
+          }
+          accum += val;
+        }
+      }
+      row_ptr[px] = static_cast<uint8_t>(std::lround(accum * 0.25));
+    }
+  }
+  return img;
+}
+
+// Renders a distorted, anti-aliased Gray8 OpenCV CALIB_CB_ASYMMETRIC_GRID board.
+std::vector<uint8_t> RenderDistortedAsymmetricCirclesGray8(
+    const gpu_apriltags::CameraModel& cam,
+    const PrecomputedUnprojectGrid& ray_grid,
+    int cols,
+    int rows,
+    double spacing_m,
+    double diameter_m,
+    const SyntheticCheckerboardPose& pose) {
+  constexpr uint8_t kBackgroundGray = 118u;
+  constexpr uint8_t kDarkCircleGray = 20u;
+  constexpr uint8_t kPaperWhiteGray = 238u;
+  constexpr double kQuietBorderSpacings = 2.0;
+  constexpr double kRayPlaneEps = 1e-9;
+  constexpr std::array<double, 2> kSubOffsets = {-0.25, 0.25};
+
+  const int W = cam.width;
+  const int H = cam.height;
+  std::vector<uint8_t> img(static_cast<size_t>(W) * static_cast<size_t>(H),
+                           kBackgroundGray);
+
+  const double cx_m =
+      (pose.u_frac * static_cast<double>(W) - cam.cx) * pose.depth_m / cam.fx;
+  const double cy_m =
+      (pose.v_frac * static_cast<double>(H) - cam.cy) * pose.depth_m / cam.fy;
+  const std::array<double, 3> t_center = {cx_m, cy_m, pose.depth_m};
+
+  const double crx = std::cos(pose.rx_rad), srx = std::sin(pose.rx_rad);
+  const double cry = std::cos(pose.ry_rad), sry = std::sin(pose.ry_rad);
+  const double crz = std::cos(pose.rz_rad), srz = std::sin(pose.rz_rad);
+  const std::array<double, 3> axis_x = {crz * cry, srz * cry, -sry};
+  const std::array<double, 3> axis_y = {
+      crz * sry * srx - srz * crx, srz * sry * srx + crz * crx, cry * srx};
+  const std::array<double, 3> axis_z = {
+      crz * sry * crx + srz * srx, srz * sry * crx - crz * srx, cry * crx};
+
+  auto dot3 = [](const std::array<double, 3>& a,
+                 const std::array<double, 3>& b) noexcept {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  };
+
+  const double max_x_m =
+      static_cast<double>(2 * (cols - 1) + (rows > 1 ? 1 : 0)) * spacing_m;
+  const double max_y_m = static_cast<double>(rows - 1) * spacing_m;
+  const double board_cx_m = 0.5 * max_x_m;
+  const double board_cy_m = 0.5 * max_y_m;
+  const double quiet_m = kQuietBorderSpacings * spacing_m;
+  const double radius_m = 0.5 * diameter_m;
+  const double radius_sq_m2 = radius_m * radius_m;
+  const double n_dot_t = dot3(axis_z, t_center);
+
+  for (int py = 0; py < H; ++py) {
+    uint8_t* row_ptr = img.data() + static_cast<size_t>(py) * W;
+    for (int px = 0; px < W; ++px) {
+      double accum = 0.0;
+      for (double dy : kSubOffsets) {
+        for (double dx : kSubOffsets) {
+          const auto ray = ray_grid.SampleRay(
+              static_cast<double>(px) + dx, static_cast<double>(py) + dy);
+          const double denom = dot3(axis_z, ray);
+          double val = static_cast<double>(kBackgroundGray);
+          if (std::abs(denom) > kRayPlaneEps) {
+            const double s = n_dot_t / denom;
+            if (s > 0.0) {
+              const std::array<double, 3> d_cam = {
+                  s * ray[0] - t_center[0],
+                  s * ray[1] - t_center[1],
+                  s * ray[2] - t_center[2]};
+              const double bx = dot3(axis_x, d_cam) + board_cx_m;
+              const double by = dot3(axis_y, d_cam) + board_cy_m;
+              if (bx >= -quiet_m && bx <= max_x_m + quiet_m &&
+                  by >= -quiet_m && by <= max_y_m + quiet_m) {
+                val = static_cast<double>(kPaperWhiteGray);
+                const int r_est = static_cast<int>(std::llround(by / spacing_m));
+                const int r0 = std::max(0, r_est - 1);
+                const int r1 = std::min(rows - 1, r_est + 1);
+                for (int r = r0; r <= r1; ++r) {
+                  const double c_est =
+                      (bx / spacing_m - static_cast<double>(r & 1)) * 0.5;
+                  const int c = std::clamp(
+                      static_cast<int>(std::llround(c_est)), 0, cols - 1);
+                  const auto pt =
+                      vision::AsymmetricCirclesGridObjectPointM(c, r, spacing_m);
+                  const double ddx = bx - pt[0];
+                  const double ddy = by - pt[1];
+                  if (ddx * ddx + ddy * ddy <= radius_sq_m2) {
+                    val = static_cast<double>(kDarkCircleGray);
+                    break;
+                  }
+                }
+              }
+            }
+          }
+          accum += val;
+        }
+      }
+      row_ptr[px] = static_cast<uint8_t>(std::lround(accum * 0.25));
+    }
+  }
+  return img;
+}
+
+TEST(VisionServerTest, CharucoAndCirclesCalibrateStartValidationAndDefaults) {
+  const auto tmp_dir = std::filesystem::temp_directory_path() /
+                       "vision_server_charuco_circles_start_val_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = true;
+  cfg.demo_camera_count = 1;
+  cfg.width = 640;
+  cfg.height = 480;
+  cfg.fps = 30.0;
+  cfg.field_layout_path = "demo-arena";
+  cfg.config_path = tmp_dir / "vision_config.json";
+  cfg.record_dir = tmp_dir / "rec";
+  cfg.load_persisted_config = false;
+  cfg.nt4_config.enabled = false;
+
+  VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+
+  const auto init_st = nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+  ASSERT_EQ(init_st["cameras"].size(), 1u);
+  const std::string key = init_st["cameras"][0]["stable_key"].get<std::string>();
+  const std::string start_url = "/api/cameras/" + key + "/calibrate/start";
+
+  // 1. ChArUco defaults (9x6, 25 mm square, 18.75 mm marker, 5x5_100, standard).
+  {
+    const auto resp = DoHttp(port, "POST", start_url, R"({"board_type":"charuco"})");
+    ASSERT_EQ(resp.status, 200) << resp.body;
+    const auto st = nlohmann::json::parse(resp.body);
+    const auto* cam = FindCameraJson(st, key);
+    ASSERT_NE(cam, nullptr);
+    const auto& cs = (*cam)["calibration_session"];
+    const auto& bs = cs["board_spec"];
+    EXPECT_TRUE(cs["active"].get<bool>());
+    EXPECT_EQ(bs["board_type"].get<std::string>(), "charuco");
+    EXPECT_EQ(bs["cols"].get<int>(), vision::kDefaultCharucoSquaresX);
+    EXPECT_EQ(bs["rows"].get<int>(), vision::kDefaultCharucoSquaresY);
+    EXPECT_DOUBLE_EQ(bs["square_size_m"].get<double>(),
+                     vision::kDefaultCharucoSquareSizeM);
+    EXPECT_DOUBLE_EQ(bs["marker_size_m"].get<double>(),
+                     vision::kDefaultCharucoMarkerSizeM);
+    EXPECT_EQ(bs["aruco_dictionary"].get<std::string>(), "5x5_100");
+    EXPECT_FALSE(bs["legacy_pattern"].get<bool>());
+    ASSERT_TRUE(cs.contains("live_preview_corners"));
+    ASSERT_TRUE(cs.contains("live_preview_corner_ids"));
+    EXPECT_TRUE(cs["live_preview_corners"].empty());
+    EXPECT_TRUE(cs["live_preview_corner_ids"].empty());
+  }
+
+  // 2. ChArUco custom params + default marker_size_m scaling when omitted.
+  {
+    const auto resp = DoHttp(
+        port, "POST", start_url,
+        R"({"board_type":"charuco","cols":7,"rows":5,"square_size_m":0.03,"aruco_dictionary":"4x4_50","legacy_pattern":true})");
+    ASSERT_EQ(resp.status, 200) << resp.body;
+    const auto st = nlohmann::json::parse(resp.body);
+    const auto* cam = FindCameraJson(st, key);
+    ASSERT_NE(cam, nullptr);
+    const auto& bs = (*cam)["calibration_session"]["board_spec"];
+    EXPECT_EQ(bs["cols"].get<int>(), 7);
+    EXPECT_EQ(bs["rows"].get<int>(), 5);
+    EXPECT_DOUBLE_EQ(bs["square_size_m"].get<double>(), 0.03);
+    EXPECT_NEAR(bs["marker_size_m"].get<double>(), 0.0225, 1e-9);
+    EXPECT_EQ(bs["aruco_dictionary"].get<std::string>(), "4x4_50");
+    EXPECT_TRUE(bs["legacy_pattern"].get<bool>());
+  }
+
+  // 3. Asymmetric Circles defaults (4x11, 18 mm spacing, 11 mm diameter).
+  {
+    const auto resp = DoHttp(port, "POST", start_url,
+                             R"({"board_type":"asymmetric_circles"})");
+    ASSERT_EQ(resp.status, 200) << resp.body;
+    const auto st = nlohmann::json::parse(resp.body);
+    const auto* cam = FindCameraJson(st, key);
+    ASSERT_NE(cam, nullptr);
+    const auto& cs = (*cam)["calibration_session"];
+    const auto& bs = cs["board_spec"];
+    EXPECT_TRUE(cs["active"].get<bool>());
+    EXPECT_EQ(bs["board_type"].get<std::string>(), "asymmetric_circles");
+    EXPECT_EQ(bs["cols"].get<int>(), vision::kDefaultCirclesGridCols);
+    EXPECT_EQ(bs["rows"].get<int>(), vision::kDefaultCirclesGridRows);
+    EXPECT_DOUBLE_EQ(bs["spacing_m"].get<double>(),
+                     vision::kDefaultCirclesGridSpacingM);
+    EXPECT_DOUBLE_EQ(bs["circle_diameter_m"].get<double>(),
+                     vision::kDefaultCirclesGridDiameterM);
+    ASSERT_TRUE(cs.contains("live_preview_corner_ids"));
+    EXPECT_TRUE(cs["live_preview_corner_ids"].empty());
+  }
+
+  // 4. Asymmetric Circles custom params + proportional default diameter.
+  {
+    const auto resp = DoHttp(
+        port, "POST", start_url,
+        R"({"board_type":"asymmetric_circles","cols":5,"rows":9,"spacing_m":0.024})");
+    ASSERT_EQ(resp.status, 200) << resp.body;
+    const auto st = nlohmann::json::parse(resp.body);
+    const auto* cam = FindCameraJson(st, key);
+    ASSERT_NE(cam, nullptr);
+    const auto& bs = (*cam)["calibration_session"]["board_spec"];
+    EXPECT_EQ(bs["cols"].get<int>(), 5);
+    EXPECT_EQ(bs["rows"].get<int>(), 9);
+    EXPECT_DOUBLE_EQ(bs["spacing_m"].get<double>(), 0.024);
+    EXPECT_GE(bs["circle_diameter_m"].get<double>(), 0.024 * 0.25);
+    EXPECT_LE(bs["circle_diameter_m"].get<double>(), 0.024 * 0.85);
+  }
+
+  // 5. Fail closed with HTTP 400 on invalid ChArUco and Asymmetric Circles inputs.
+  const std::vector<std::string> invalid_payloads = {
+      // ChArUco dimension / physical / dictionary / legacy / capacity violations
+      R"({"board_type":"charuco","cols":2,"rows":6})",
+      R"({"board_type":"charuco","cols":21,"rows":6})",
+      R"({"board_type":"charuco","cols":18446744073709551615,"rows":6})",
+      R"({"board_type":"charuco","cols":9,"rows":2})",
+      R"({"board_type":"charuco","cols":9,"rows":21})",
+      R"({"board_type":"charuco","square_size_m":0.004})",
+      R"({"board_type":"charuco","square_size_m":1.01})",
+      R"({"board_type":"charuco","square_size_m":0.025,"marker_size_m":0.0})",
+      R"({"board_type":"charuco","square_size_m":0.025,"marker_size_m":-0.01})",
+      R"({"board_type":"charuco","square_size_m":0.025,"marker_size_m":0.024})",
+      R"({"board_type":"charuco","square_size_m":0.025,"marker_size_m":0.025})",
+      R"({"board_type":"charuco","square_size_m":0.025,"marker_size_m":"0.018"})",
+      R"({"board_type":"charuco","aruco_dictionary":"unknown_dict"})",
+      R"({"board_type":"charuco","aruco_dictionary":5})",
+      R"({"board_type":"charuco","legacy_pattern":"true"})",
+      R"({"board_type":"charuco","legacy_pattern":1})",
+      R"({"board_type":"charuco","legacy_pattern":null})",
+      // 12x10 needs 60 markers > 4x4_50 capacity (50)
+      R"({"board_type":"charuco","cols":12,"rows":10,"aruco_dictionary":"4x4_50"})",
+      // 15x15 needs 112 markers > 5x5_100 capacity (100)
+      R"({"board_type":"charuco","cols":15,"rows":15,"aruco_dictionary":"5x5_100"})",
+      // Asymmetric Circles dimension / spacing / diameter ratio violations
+      R"({"board_type":"asymmetric_circles","cols":2,"rows":11})",
+      R"({"board_type":"asymmetric_circles","cols":16,"rows":11})",
+      R"({"board_type":"asymmetric_circles","cols":18446744073709551615,"rows":11})",
+      R"({"board_type":"asymmetric_circles","cols":4,"rows":2})",
+      R"({"board_type":"asymmetric_circles","cols":4,"rows":21})",
+      R"({"board_type":"asymmetric_circles","spacing_m":0.004})",
+      R"({"board_type":"asymmetric_circles","spacing_m":1.01})",
+      R"({"board_type":"asymmetric_circles","spacing_m":0.0})",
+      R"({"board_type":"asymmetric_circles","spacing_m":-0.018})",
+      // Default spacing_m=0.018 -> diameter bounds [0.0045, 0.0153]
+      R"({"board_type":"asymmetric_circles","spacing_m":0.018,"circle_diameter_m":0.004})",
+      R"({"board_type":"asymmetric_circles","spacing_m":0.018,"circle_diameter_m":0.016})",
+      R"({"board_type":"asymmetric_circles","spacing_m":0.018,"circle_diameter_m":0.0})",
+      R"({"board_type":"asymmetric_circles","spacing_m":0.018,"circle_diameter_m":"0.011"})",
+  };
+  for (const auto& payload : invalid_payloads) {
+    const auto resp = DoHttp(port, "POST", start_url, payload);
+    EXPECT_EQ(resp.status, 400) << "Expected HTTP 400 for payload: " << payload
+                                << " got: " << resp.status << " " << resp.body;
+  }
+
+  srv.Stop();
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(VisionServerTest,
+     LiveCharucoCalibrationPreviewPartialOcclusionAndSolveEndToEnd) {
+  constexpr uint32_t kWidthPx = 640u;
+  constexpr uint32_t kHeightPx = 480u;
+  constexpr int kSquaresX = 7;
+  constexpr int kSquaresY = 5;
+  constexpr double kSquareSizeM = 0.025;
+  constexpr double kMarkerSizeM = 0.01875;
+  constexpr size_t kFullInnerCorners =
+      static_cast<size_t>(kSquaresX - 1) * static_cast<size_t>(kSquaresY - 1);
+  constexpr double kTrueFxPx = 520.0;
+  constexpr double kTrueFyPx = 520.0;
+  constexpr double kTrueCxPx = 320.0;
+  constexpr double kTrueCyPx = 240.0;
+  constexpr double kTrueK1 = -0.14;
+  constexpr double kTrueK2 = 0.04;
+
+  const auto tmp_dir = std::filesystem::temp_directory_path() /
+                       "vision_server_charuco_e2e_calibration_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  const auto gt_cam = gpu_apriltags::CameraModel::make_brown_conrady(
+      kTrueFxPx, kTrueFyPx, kTrueCxPx, kTrueCyPx, static_cast<int>(kWidthPx),
+      static_cast<int>(kHeightPx), kTrueK1, kTrueK2, 0.0, 0.0);
+  const auto ray_grid = PrecomputedUnprojectGrid::Build(gt_cam);
+
+  vision::CharucoBoardConfig board_cfg;
+  board_cfg.squares_x = kSquaresX;
+  board_cfg.squares_y = kSquaresY;
+  board_cfg.square_size_m = kSquareSizeM;
+  board_cfg.marker_size_m = kMarkerSizeM;
+  board_cfg.dictionary = vision::ArucoDictionaryId::k5x5_100;
+  board_cfg.legacy_pattern = false;
+
+  // 12 diverse poses including 2 partial-occlusion edge-of-frame crops (poses 1
+  // & 2) alongside full near/mid/far tilted views spanning all 9 coverage cells.
+  const std::vector<SyntheticCheckerboardPose> poses = {
+      // Pose 0: Full near view
+      {0.50, 0.50, 0.22,  0.32,  0.26,  0.04},
+      // Pose 1: Partial-occlusion left edge crop (board extends past u < 0)
+      {0.15, 0.50, 0.23, -0.28,  0.28, -0.05},
+      // Pose 2: Partial-occlusion right edge crop (board extends past u > W)
+      {0.85, 0.50, 0.23,  0.26, -0.30,  0.06},
+      // Mid views across corners & top/bottom edges
+      {0.28, 0.27, 0.34,  0.34, -0.26,  0.05},
+      {0.50, 0.27, 0.33, -0.34,  0.22, -0.04},
+      {0.72, 0.27, 0.34,  0.28,  0.34,  0.07},
+      {0.28, 0.73, 0.34, -0.32,  0.30, -0.06},
+      {0.50, 0.73, 0.33,  0.30,  0.32,  0.03},
+      {0.72, 0.73, 0.34, -0.34, -0.26, -0.07},
+      {0.50, 0.50, 0.32,  0.36, -0.32,  0.10},
+      // Far views
+      {0.34, 0.36, 0.50,  0.22, -0.28,  0.04},
+      {0.66, 0.64, 0.50, -0.24,  0.26, -0.05},
+  };
+
+  auto feed_state = std::make_shared<CheckerboardFeedState>();
+
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = false;
+  cfg.width = kWidthPx;
+  cfg.height = kHeightPx;
+  cfg.fps = 30.0;
+  cfg.field_layout_path = "demo-arena";
+  cfg.config_path = tmp_dir / "vision_config.json";
+  cfg.record_dir = tmp_dir / "rec";
+  cfg.load_persisted_config = false;
+  cfg.nt4_config.enabled = false;
+  cfg.enumerate_devices_fn = []() -> std::vector<CaptureDevice> {
+    CaptureDevice d;
+    d.id = "live-charuco-dev";
+    d.stable_key = "usb-charuco-cam";
+    d.name = "charuco-front";
+    d.usb_port = "USB-C Port 3";
+    return {d};
+  };
+  cfg.camera_source_factory = [feed_state](const CameraSourceConfig& scfg) {
+    return std::make_unique<CheckerboardEmittingLiveSource>(scfg, feed_state);
+  };
+
+  VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+  const std::string key = "usb-charuco-cam";
+
+  {
+    const std::string start_body = nlohmann::json{
+        {"board_type", "charuco"},
+        {"cols", kSquaresX},
+        {"rows", kSquaresY},
+        {"square_size_m", kSquareSizeM},
+        {"marker_size_m", kMarkerSizeM},
+        {"aruco_dictionary", "5x5_100"},
+        {"legacy_pattern", false},
+        {"distortion_model", "brown_conrady"},
+        {"min_samples", static_cast<uint32_t>(poses.size())},
+    }.dump();
+    const auto r = DoHttp(port, "POST", "/api/cameras/" + key + "/calibrate/start",
+                          start_body);
+    ASSERT_EQ(r.status, 200) << r.body;
+  }
+
+  auto wait_for_seq = [&](uint64_t min_seq) -> nlohmann::json {
+    nlohmann::json st;
+    for (int attempt = 0; attempt < 200; ++attempt) {
+      const auto r = DoHttp(port, "GET", "/api/state");
+      if (r.status == 200) {
+        st = nlohmann::json::parse(r.body);
+        const auto* cam = FindCameraJson(st, key);
+        if (cam != nullptr && !(*cam)["latest_result"].is_null() &&
+            (*cam)["latest_result"].value("sequence", uint64_t{0}) >= min_seq) {
+          return st;
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    return st;
+  };
+
+  // Blank frame fails closed and clears live_preview_corners + live_preview_corner_ids.
+  {
+    feed_state->SetFrame(
+        std::vector<uint8_t>(static_cast<size_t>(kWidthPx) * kHeightPx, 128u),
+        PixelFormat::kGray8, kWidthPx, kHeightPx);
+    const uint64_t blank_seq = feed_state->WaitForFirstEmittedSeq();
+    ASSERT_GT(blank_seq, 0u);
+    const auto st = wait_for_seq(blank_seq);
+    const auto* cam = FindCameraJson(st, key);
+    ASSERT_NE(cam, nullptr);
+    EXPECT_FALSE((*cam)["calibration_session"]["live_board_detected"].get<bool>());
+    EXPECT_TRUE((*cam)["calibration_session"]["live_preview_corners"].empty());
+    EXPECT_TRUE((*cam)["calibration_session"]["live_preview_corner_ids"].empty());
+    EXPECT_EQ(
+        DoHttp(port, "POST", "/api/cameras/" + key + "/calibrate/capture", "{}")
+            .status,
+        400);
+  }
+
+  bool saw_partial_occlusion_preview = false;
+  nlohmann::json last_capture_snap;
+  for (size_t i = 0; i < poses.size(); ++i) {
+    const auto gray =
+        RenderDistortedCharucoGray8(gt_cam, ray_grid, board_cfg, poses[i]);
+    feed_state->SetFrame(gray, PixelFormat::kGray8, kWidthPx, kHeightPx);
+    const uint64_t pose_seq = feed_state->WaitForFirstEmittedSeq();
+    ASSERT_GT(pose_seq, 0u) << "pose " << i;
+    (void)wait_for_seq(pose_seq);
+
+    if (i <= 1u) {
+      bool preview_ok = false;
+      nlohmann::json preview_cs;
+      for (int attempt = 0; attempt < 80; ++attempt) {
+        const auto st = nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+        const auto* cam = FindCameraJson(st, key);
+        if (cam != nullptr) {
+          preview_cs = (*cam)["calibration_session"];
+          const size_t n_corners = preview_cs["live_preview_corners"].size();
+          const size_t n_ids = preview_cs["live_preview_corner_ids"].size();
+          const bool count_matches =
+              (i == 0u) ? (n_corners == kFullInnerCorners)
+                        : (n_corners >= vision::kMinCharucoDetectedCorners &&
+                           n_corners < kFullInnerCorners);
+          if (preview_cs["live_board_detected"].get<bool>() &&
+              preview_cs["live_matched_tags"].get<uint32_t>() > 0u &&
+              n_corners == n_ids && count_matches) {
+            preview_ok = true;
+            break;
+          }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      }
+      ASSERT_TRUE(preview_ok)
+          << "Live ChArUco preview failed on pose " << i << ": "
+          << preview_cs.dump();
+      EXPECT_GT(preview_cs["live_matched_tags"].get<uint32_t>(), 0u);
+      int32_t prev_id = -1;
+      for (const auto& id_val : preview_cs["live_preview_corner_ids"]) {
+        const int32_t cid = id_val.get<int32_t>();
+        EXPECT_GT(cid, prev_id);
+        EXPECT_LT(cid, static_cast<int32_t>(kFullInnerCorners));
+        prev_id = cid;
+      }
+      if (i == 1u) saw_partial_occlusion_preview = true;
+    }
+
+    const auto cap_r =
+        DoHttp(port, "POST", "/api/cameras/" + key + "/calibrate/capture", "{}");
+    ASSERT_EQ(cap_r.status, 200)
+        << "ChArUco capture failed on pose " << i << ": " << cap_r.body;
+    last_capture_snap = nlohmann::json::parse(cap_r.body);
+    const auto* cam = FindCameraJson(last_capture_snap, key);
+    ASSERT_NE(cam, nullptr);
+    EXPECT_EQ((*cam)["calibration_session"]["samples_captured"].get<uint32_t>(),
+              static_cast<uint32_t>(i + 1u));
+  }
+  EXPECT_TRUE(saw_partial_occlusion_preview);
+
+  {
+    const auto* cam = FindCameraJson(last_capture_snap, key);
+    ASSERT_NE(cam, nullptr);
+    EXPECT_TRUE((*cam)["calibration_session"]["ready_to_solve"].get<bool>())
+        << (*cam)["calibration_session"].dump();
+  }
+
+  const auto solve_r =
+      DoHttp(port, "POST", "/api/cameras/" + key + "/calibrate/solve", "{}");
+  ASSERT_EQ(solve_r.status, 200) << solve_r.body;
+  const auto solve_st = nlohmann::json::parse(solve_r.body);
+  const auto* solved_cam = FindCameraJson(solve_st, key);
+  ASSERT_NE(solved_cam, nullptr);
+  EXPECT_TRUE((*solved_cam)["calibrated_for_resolution"].get<bool>());
+  EXPECT_TRUE(
+      (*solved_cam)["calibration_session"].value("applied_to_config", false));
+  ASSERT_TRUE((*solved_cam)["calibrations"].contains("640x480"));
+  const auto& cal = (*solved_cam)["calibrations"]["640x480"];
+  EXPECT_LT(cal["reproj_error_px"].get<double>(), 0.35);
+  EXPECT_EQ(cal["quality_label"].get<std::string>(), "Good");
+  EXPECT_NEAR(cal["fx"].get<double>(), kTrueFxPx, kTrueFxPx * 0.04);
+  EXPECT_NEAR(cal["fy"].get<double>(), kTrueFyPx, kTrueFyPx * 0.04);
+  EXPECT_NEAR(cal["cx"].get<double>(), kTrueCxPx, 12.0);
+  EXPECT_NEAR(cal["cy"].get<double>(), kTrueCyPx, 12.0);
+
+  ASSERT_EQ(DoHttp(port, "POST", "/api/config/save", "{}").status, 200);
+  nlohmann::json disk_json;
+  { std::ifstream(cfg.config_path) >> disk_json; }
+  ASSERT_TRUE(disk_json.at("cameras").at(key).at("calibrations").contains("640x480"));
+
+  srv.Stop();
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(VisionServerTest,
+     LiveAsymmetricCirclesCalibrationPreviewCaptureAndSolveEndToEnd) {
+  constexpr uint32_t kWidthPx = 640u;
+  constexpr uint32_t kHeightPx = 480u;
+  constexpr int kGridCols = vision::kDefaultCirclesGridCols;
+  constexpr int kGridRows = vision::kDefaultCirclesGridRows;
+  constexpr double kSpacingM = vision::kDefaultCirclesGridSpacingM;
+  constexpr double kDiameterM = vision::kDefaultCirclesGridDiameterM;
+  constexpr size_t kExpectedCircles =
+      static_cast<size_t>(kGridCols) * static_cast<size_t>(kGridRows);
+  constexpr double kTrueFxPx = 520.0;
+  constexpr double kTrueFyPx = 520.0;
+  constexpr double kTrueCxPx = 320.0;
+  constexpr double kTrueCyPx = 240.0;
+  constexpr double kTrueK1 = -0.14;
+  constexpr double kTrueK2 = 0.04;
+  constexpr double kLandscapeRollRad = 0.5 * std::numbers::pi;
+
+  const auto tmp_dir = std::filesystem::temp_directory_path() /
+                       "vision_server_circles_e2e_calibration_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  const auto gt_cam = gpu_apriltags::CameraModel::make_brown_conrady(
+      kTrueFxPx, kTrueFyPx, kTrueCxPx, kTrueCyPx, static_cast<int>(kWidthPx),
+      static_cast<int>(kHeightPx), kTrueK1, kTrueK2, 0.0, 0.0);
+  const auto ray_grid = PrecomputedUnprojectGrid::Build(gt_cam);
+
+  // 12 diverse landscape-oriented 4x11 asymmetric circles poses covering all 9
+  // coverage cells, near/mid/far depths, and tilted planes.
+  const std::vector<SyntheticCheckerboardPose> poses = {
+      // Near poses (span >= 0.42)
+      {0.48, 0.48, 0.32,  0.32,  0.26, kLandscapeRollRad + 0.04},
+      {0.52, 0.52, 0.33, -0.30,  0.28, kLandscapeRollRad - 0.05},
+      // Mid poses across corners & edges (0.22 <= span < 0.42)
+      {0.28, 0.27, 0.48,  0.34, -0.26, kLandscapeRollRad + 0.06},
+      {0.50, 0.27, 0.46, -0.32,  0.22, kLandscapeRollRad - 0.04},
+      {0.72, 0.27, 0.48,  0.26,  0.32, kLandscapeRollRad + 0.07},
+      {0.28, 0.50, 0.47, -0.26, -0.34, kLandscapeRollRad - 0.06},
+      {0.72, 0.50, 0.47,  0.36, -0.24, kLandscapeRollRad + 0.05},
+      {0.28, 0.73, 0.48, -0.32,  0.30, kLandscapeRollRad - 0.05},
+      {0.50, 0.73, 0.46,  0.28,  0.32, kLandscapeRollRad + 0.03},
+      {0.72, 0.73, 0.48, -0.34, -0.26, kLandscapeRollRad - 0.07},
+      // Far poses (span < 0.22)
+      {0.34, 0.36, 0.72,  0.22, -0.28, kLandscapeRollRad + 0.04},
+      {0.66, 0.64, 0.72, -0.24,  0.26, kLandscapeRollRad - 0.05},
+  };
+
+  auto feed_state = std::make_shared<CheckerboardFeedState>();
+
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = false;
+  cfg.width = kWidthPx;
+  cfg.height = kHeightPx;
+  cfg.fps = 30.0;
+  cfg.field_layout_path = "demo-arena";
+  cfg.config_path = tmp_dir / "vision_config.json";
+  cfg.record_dir = tmp_dir / "rec";
+  cfg.load_persisted_config = false;
+  cfg.nt4_config.enabled = false;
+  cfg.enumerate_devices_fn = []() -> std::vector<CaptureDevice> {
+    CaptureDevice d;
+    d.id = "live-circles-dev";
+    d.stable_key = "usb-circles-cam";
+    d.name = "circles-front";
+    d.usb_port = "USB-C Port 4";
+    return {d};
+  };
+  cfg.camera_source_factory = [feed_state](const CameraSourceConfig& scfg) {
+    return std::make_unique<CheckerboardEmittingLiveSource>(scfg, feed_state);
+  };
+
+  VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+  const std::string key = "usb-circles-cam";
+
+  {
+    const std::string start_body = nlohmann::json{
+        {"board_type", "asymmetric_circles"},
+        {"cols", kGridCols},
+        {"rows", kGridRows},
+        {"spacing_m", kSpacingM},
+        {"circle_diameter_m", kDiameterM},
+        {"distortion_model", "brown_conrady"},
+        {"min_samples", static_cast<uint32_t>(poses.size())},
+    }.dump();
+    const auto r = DoHttp(port, "POST", "/api/cameras/" + key + "/calibrate/start",
+                          start_body);
+    ASSERT_EQ(r.status, 200) << r.body;
+  }
+
+  auto wait_for_seq = [&](uint64_t min_seq) -> nlohmann::json {
+    nlohmann::json st;
+    for (int attempt = 0; attempt < 200; ++attempt) {
+      const auto r = DoHttp(port, "GET", "/api/state");
+      if (r.status == 200) {
+        st = nlohmann::json::parse(r.body);
+        const auto* cam = FindCameraJson(st, key);
+        if (cam != nullptr && !(*cam)["latest_result"].is_null() &&
+            (*cam)["latest_result"].value("sequence", uint64_t{0}) >= min_seq) {
+          return st;
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    return st;
+  };
+
+  // Blank frame fails closed and keeps preview empty.
+  {
+    feed_state->SetFrame(
+        std::vector<uint8_t>(static_cast<size_t>(kWidthPx) * kHeightPx, 128u),
+        PixelFormat::kGray8, kWidthPx, kHeightPx);
+    const uint64_t blank_seq = feed_state->WaitForFirstEmittedSeq();
+    ASSERT_GT(blank_seq, 0u);
+    const auto st = wait_for_seq(blank_seq);
+    const auto* cam = FindCameraJson(st, key);
+    ASSERT_NE(cam, nullptr);
+    EXPECT_FALSE((*cam)["calibration_session"]["live_board_detected"].get<bool>());
+    EXPECT_TRUE((*cam)["calibration_session"]["live_preview_corners"].empty());
+    EXPECT_EQ(
+        DoHttp(port, "POST", "/api/cameras/" + key + "/calibrate/capture", "{}")
+            .status,
+        400);
+  }
+
+  nlohmann::json last_capture_snap;
+  for (size_t i = 0; i < poses.size(); ++i) {
+    const auto gray = RenderDistortedAsymmetricCirclesGray8(
+        gt_cam, ray_grid, kGridCols, kGridRows, kSpacingM, kDiameterM, poses[i]);
+    feed_state->SetFrame(gray, PixelFormat::kGray8, kWidthPx, kHeightPx);
+    const uint64_t pose_seq = feed_state->WaitForFirstEmittedSeq();
+    ASSERT_GT(pose_seq, 0u) << "pose " << i;
+    (void)wait_for_seq(pose_seq);
+
+    if (i == 0u) {
+      bool preview_ok = false;
+      nlohmann::json preview_cs;
+      for (int attempt = 0; attempt < 80; ++attempt) {
+        const auto st = nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+        const auto* cam = FindCameraJson(st, key);
+        if (cam != nullptr) {
+          preview_cs = (*cam)["calibration_session"];
+          if (preview_cs["live_board_detected"].get<bool>() &&
+              preview_cs["live_preview_corners"].size() == kExpectedCircles) {
+            preview_ok = true;
+            break;
+          }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      }
+      ASSERT_TRUE(preview_ok)
+          << "Live Asymmetric Circles preview failed on pose 0: "
+          << preview_cs.dump();
+      EXPECT_EQ(preview_cs["live_matched_corners"].get<uint32_t>(),
+                static_cast<uint32_t>(kExpectedCircles));
+      EXPECT_TRUE(preview_cs["live_preview_corner_ids"].empty());
+      for (const auto& pt : preview_cs["live_preview_corners"]) {
+        ASSERT_TRUE(pt.is_array());
+        ASSERT_EQ(pt.size(), 2u);
+        EXPECT_GE(pt[0].get<double>(), 0.0);
+        EXPECT_LT(pt[0].get<double>(), static_cast<double>(kWidthPx));
+        EXPECT_GE(pt[1].get<double>(), 0.0);
+        EXPECT_LT(pt[1].get<double>(), static_cast<double>(kHeightPx));
+      }
+    }
+
+    const auto cap_r =
+        DoHttp(port, "POST", "/api/cameras/" + key + "/calibrate/capture", "{}");
+    ASSERT_EQ(cap_r.status, 200)
+        << "Asymmetric Circles capture failed on pose " << i << ": "
+        << cap_r.body;
+    last_capture_snap = nlohmann::json::parse(cap_r.body);
+    const auto* cam = FindCameraJson(last_capture_snap, key);
+    ASSERT_NE(cam, nullptr);
+    EXPECT_EQ((*cam)["calibration_session"]["samples_captured"].get<uint32_t>(),
+              static_cast<uint32_t>(i + 1u));
+  }
+
+  {
+    const auto* cam = FindCameraJson(last_capture_snap, key);
+    ASSERT_NE(cam, nullptr);
+    EXPECT_TRUE((*cam)["calibration_session"]["ready_to_solve"].get<bool>())
+        << (*cam)["calibration_session"].dump();
+  }
+
+  const auto solve_r =
+      DoHttp(port, "POST", "/api/cameras/" + key + "/calibrate/solve", "{}");
+  ASSERT_EQ(solve_r.status, 200) << solve_r.body;
+  const auto solve_st = nlohmann::json::parse(solve_r.body);
+  const auto* solved_cam = FindCameraJson(solve_st, key);
+  ASSERT_NE(solved_cam, nullptr);
+  EXPECT_TRUE((*solved_cam)["calibrated_for_resolution"].get<bool>());
+  EXPECT_TRUE(
+      (*solved_cam)["calibration_session"].value("applied_to_config", false));
+  ASSERT_TRUE((*solved_cam)["calibrations"].contains("640x480"));
+  const auto& cal = (*solved_cam)["calibrations"]["640x480"];
+  EXPECT_LT(cal["reproj_error_px"].get<double>(), 0.35);
+  EXPECT_EQ(cal["quality_label"].get<std::string>(), "Good");
+  EXPECT_NEAR(cal["fx"].get<double>(), kTrueFxPx, kTrueFxPx * 0.04);
+  EXPECT_NEAR(cal["fy"].get<double>(), kTrueFyPx, kTrueFyPx * 0.04);
+  EXPECT_NEAR(cal["cx"].get<double>(), kTrueCxPx, 12.0);
+  EXPECT_NEAR(cal["cy"].get<double>(), kTrueCyPx, 12.0);
+
+  ASSERT_EQ(DoHttp(port, "POST", "/api/config/save", "{}").status, 200);
+  nlohmann::json disk_json;
+  { std::ifstream(cfg.config_path) >> disk_json; }
+  ASSERT_TRUE(disk_json.at("cameras").at(key).at("calibrations").contains("640x480"));
 
   srv.Stop();
   std::filesystem::remove_all(tmp_dir);

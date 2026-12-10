@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -165,6 +166,7 @@ class VisionServer {
     CalibrationSession calibration_session;
     uint32_t demo_cal_step{0};
     uint64_t last_cal_capture_seq{0};
+    int64_t last_image_cal_preview_ns{0};
     FrameResult latest_result;
     std::deque<FrameResult> recent_results;
     CameraTelemetry latest_telemetry;
@@ -293,11 +295,16 @@ class VisionServer {
 
   // Snapshot / serialization helpers.
   // Strict lock hierarchy:
-  //   http_workers_mu_ -> ws_mu_ -> rescan_mu_ -> config_save_mu_ ->
-  //   fault_mu_ -> nt4_health_mu_ -> config_mu_ -> cam->mu
-  // `config_mu_` is never held across blocking I/O, `WithSource()`,
-  // `GetStats()`, `F_FULLFSYNC`, GPU detector rebuilds, or
-  // `nt4_adapter_->Stop()`.
+  //   http_workers_mu_ -> ws_mu_ -> match_lock_gate_mu_ -> rescan_mu_ ->
+  //   config_save_mu_ -> fault_mu_ -> nt4_health_mu_ -> config_mu_ ->
+  //   cam->mu -> CalibrationSession::mu_
+  // `match_lock_gate_mu_` is acquired shared by mutating REST handlers and
+  // exclusively by Match Lock toggles and full-config imports so Match Lock
+  // cannot race with in-flight mutations, and is never held across socket I/O
+  // (`SendJson`) or `CalibrationSession::Solve()`.
+  // `config_mu_` and `cam->mu` are never held across blocking I/O,
+  // `WithSource()`, `GetStats()`, `F_FULLFSYNC`, GPU detector rebuilds,
+  // `nt4_adapter_->Stop()`, or full-frame image calibration detection.
   bool IsMatchLocked() const;
   VisionConfig BuildVisionConfigLocked() const;
   nlohmann::json BuildCameraStateJson(CameraSlot* cam,
@@ -324,7 +331,8 @@ class VisionServer {
   bool ApplyImportedConfig(const VisionConfig& imported,
                            std::string* error = nullptr,
                            const nlohmann::json* raw_json = nullptr,
-                           int* http_status = nullptr);
+                           int* http_status = nullptr,
+                           bool allow_match_lock_change = false);
   static void SyncCameraCalibrationState(CameraSlot* cam,
                                          uint32_t hint_w = 0,
                                          uint32_t hint_h = 0);
@@ -364,10 +372,11 @@ class VisionServer {
   std::shared_ptr<nt4::NetworkTablesAdapter> nt4_adapter_;
   std::shared_ptr<WorkerDeps> worker_deps_;
 
-  // Topology, persistence, fault-sim, and NT4-health serialization mutexes
-  // ordered strictly before `config_mu_`:
-  //   ws_mu_ -> rescan_mu_ -> config_save_mu_ -> fault_mu_ ->
-  //   nt4_health_mu_ -> config_mu_ -> cam->mu
+  // Match-lock gate, topology, persistence, fault-sim, and NT4-health
+  // serialization mutexes ordered strictly before `config_mu_`:
+  //   ws_mu_ -> match_lock_gate_mu_ -> rescan_mu_ -> config_save_mu_ ->
+  //   fault_mu_ -> nt4_health_mu_ -> config_mu_ -> cam->mu
+  mutable std::shared_mutex match_lock_gate_mu_;
   mutable std::mutex rescan_mu_;
   mutable std::mutex config_save_mu_;
   mutable std::mutex fault_mu_;
