@@ -22,6 +22,10 @@ namespace vision::nt4 {
 // Default NetworkTables adapter reconnect and RTT clock-sync intervals.
 inline constexpr int kDefaultReconnectIntervalMs = 1000;
 inline constexpr int kDefaultRttSyncIntervalMs = 1500;
+// Maximum reassembled inbound WebSocket message payload (1 MiB). Real NT4
+// server announce/gyro frames are < 1 KiB; this cap bounds memory against
+// runaway or malicious fragmented streams while leaving > 100x headroom.
+inline constexpr size_t kMaxReassembledWsMessageBytes = 1024u * 1024u;
 
 using ClockFn = std::function<int64_t()>;
 
@@ -230,6 +234,19 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
 
   void WakeIoLoop() noexcept;
   void DrainWakeupPipe() noexcept;
+
+  // RFC 6455 fragmented inbound message reassembly state (io_thread_ only).
+  struct WsFragmentState {
+    bool active{false};
+    WsOpcode opcode{WsOpcode::kText};
+    std::vector<uint8_t> payload;
+
+    void Reset() {
+      active = false;
+      payload.clear();
+    }
+  };
+  WsFragmentState rx_frag_;
 
   int wakeup_fds_[2]{-1, -1};
   std::atomic<bool> running_{false};

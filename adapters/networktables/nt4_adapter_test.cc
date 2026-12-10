@@ -3185,5 +3185,329 @@ TEST(Nt4AdapterTest, NoDuplicatePublishFramesForSamePubuidOnConnect) {
       << duplicate_publishes[0].second;
 }
 
+std::vector<uint8_t> EncodeRawServerWsFrame(bool fin, uint8_t opcode,
+                                            const uint8_t* payload,
+                                            size_t len) {
+  std::vector<uint8_t> out;
+  out.reserve(len + 10u);
+  out.push_back(static_cast<uint8_t>((fin ? 0x80u : 0x00u) | (opcode & 0x0Fu)));
+  if (len <= 125u) {
+    out.push_back(static_cast<uint8_t>(len));
+  } else if (len <= std::numeric_limits<uint16_t>::max()) {
+    out.push_back(126u);
+    out.push_back(static_cast<uint8_t>((len >> 8u) & 0xFFu));
+    out.push_back(static_cast<uint8_t>(len & 0xFFu));
+  } else {
+    out.push_back(127u);
+    for (int i = 7; i >= 0; --i) {
+      out.push_back(static_cast<uint8_t>((static_cast<uint64_t>(len) >> (i * 8)) &
+                                         0xFFu));
+    }
+  }
+  if (len > 0 && payload != nullptr) {
+    out.insert(out.end(), payload, payload + len);
+  }
+  return out;
+}
+
+bool SendAllTestSocket(int fd, const uint8_t* data, size_t len) {
+  size_t off = 0;
+  while (off < len) {
+    const ssize_t n = ::send(fd, data + off, len - off,
+#ifdef MSG_NOSIGNAL
+                             MSG_NOSIGNAL
+#else
+                             0
+#endif
+    );
+    if (n > 0) {
+      off += static_cast<size_t>(n);
+      continue;
+    }
+    if (n < 0 && errno == EINTR) continue;
+    return false;
+  }
+  return true;
+}
+
+TEST(Nt4AdapterTest, ReassemblesFragmentedTextAndBinaryMessagesWithInterleavedPing) {
+  int listen_fd = -1;
+  uint16_t port = 0;
+  ASSERT_TRUE(CreateLoopbackListener(listen_fd, port));
+
+  std::atomic<bool> stop_server{false};
+  std::atomic<int> connections_seen{0};
+  std::atomic<bool> got_pong{false};
+  std::mutex pong_mu;
+  std::string pong_payload;
+
+  std::thread server_thread([&]() {
+    const int cfd = AcceptAndUpgradeWs(listen_fd, stop_server);
+    if (cfd < 0) return;
+    connections_seen.fetch_add(1, std::memory_order_acq_rel);
+
+    // 1. Send NT4 announce JSON split into 4 fragments with an interleaved Ping
+    //    control frame (RFC 6455 §5.4 allows control frames mid-fragmentation)
+    //    and an empty middle continuation fragment.
+    const std::string ann = nlohmann::json::array({{
+        {"method", "announce"},
+        {"params",
+         {{"name", "/vision/gyro_rotation2d"},
+          {"id", 77},
+          {"type", "struct:Rotation2d"}}},
+    }}).dump();
+    ASSERT_GT(ann.size(), 30u);
+    const size_t cut1 = ann.size() / 3u;
+    const size_t cut2 = (2u * ann.size()) / 3u;
+
+    const auto f_t1 = EncodeRawServerWsFrame(
+        /*fin=*/false, static_cast<uint8_t>(WsOpcode::kText),
+        reinterpret_cast<const uint8_t*>(ann.data()), cut1);
+    const auto f_t2 = EncodeRawServerWsFrame(
+        /*fin=*/false, static_cast<uint8_t>(WsOpcode::kContinuation),
+        reinterpret_cast<const uint8_t*>(ann.data() + cut1), cut2 - cut1);
+    const std::string ping_data = "mid-frag";
+    const auto f_ping = EncodeRawServerWsFrame(
+        /*fin=*/true, static_cast<uint8_t>(WsOpcode::kPing),
+        reinterpret_cast<const uint8_t*>(ping_data.data()), ping_data.size());
+    const auto f_t3_empty = EncodeRawServerWsFrame(
+        /*fin=*/false, static_cast<uint8_t>(WsOpcode::kContinuation), nullptr, 0);
+    const auto f_t4 = EncodeRawServerWsFrame(
+        /*fin=*/true, static_cast<uint8_t>(WsOpcode::kContinuation),
+        reinterpret_cast<const uint8_t*>(ann.data() + cut2), ann.size() - cut2);
+
+    ASSERT_TRUE(SendAllTestSocket(cfd, f_t1.data(), f_t1.size()));
+    ASSERT_TRUE(SendAllTestSocket(cfd, f_t2.data(), f_t2.size()));
+    ASSERT_TRUE(SendAllTestSocket(cfd, f_ping.data(), f_ping.size()));
+    ASSERT_TRUE(SendAllTestSocket(cfd, f_t3_empty.data(), f_t3_empty.size()));
+    ASSERT_TRUE(SendAllTestSocket(cfd, f_t4.data(), f_t4.size()));
+
+    // 2. Send binary Rotation2d gyro update (1.75 rad) split across 3 frames.
+    const Nt4BinaryFrame gyro_msg{77, 0, static_cast<int32_t>(Nt4TypeId::kRaw),
+                                  EncodeWpilibRotation2dStruct(1.75)};
+    const auto mp = EncodeNt4DataFrame(gyro_msg);
+    ASSERT_GT(mp.size(), 6u);
+    const size_t bcut1 = mp.size() / 3u;
+    const size_t bcut2 = (2u * mp.size()) / 3u;
+    const auto f_b1 = EncodeRawServerWsFrame(
+        /*fin=*/false, static_cast<uint8_t>(WsOpcode::kBinary), mp.data(), bcut1);
+    const auto f_b2 = EncodeRawServerWsFrame(
+        /*fin=*/false, static_cast<uint8_t>(WsOpcode::kContinuation),
+        mp.data() + bcut1, bcut2 - bcut1);
+    const auto f_b3 = EncodeRawServerWsFrame(
+        /*fin=*/true, static_cast<uint8_t>(WsOpcode::kContinuation),
+        mp.data() + bcut2, mp.size() - bcut2);
+
+    ASSERT_TRUE(SendAllTestSocket(cfd, f_b1.data(), f_b1.size()));
+    ASSERT_TRUE(SendAllTestSocket(cfd, f_b2.data(), f_b2.size()));
+    ASSERT_TRUE(SendAllTestSocket(cfd, f_b3.data(), f_b3.size()));
+
+    std::vector<uint8_t> rx;
+    while (!stop_server.load(std::memory_order_acquire)) {
+      uint8_t buf[4096];
+      const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+      if (n == 0) break;
+      if (n < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+        break;
+      }
+      rx.insert(rx.end(), buf, buf + n);
+      WsFrame f;
+      while (TryDecodeWsFrame(rx, f)) {
+        if (f.opcode == WsOpcode::kPong) {
+          std::lock_guard lk(pong_mu);
+          pong_payload.assign(f.payload.begin(), f.payload.end());
+          got_pong.store(true, std::memory_order_release);
+        }
+      }
+    }
+    ::close(cfd);
+  });
+
+  NetworkTablesConfig cfg;
+  cfg.server_host = "127.0.0.1";
+  cfg.server_port = port;
+  cfg.reconnect_interval_ms = 50;
+  NetworkTablesAdapter adapter(cfg);
+  MockServerGuard guard{stop_server, listen_fd, server_thread, &adapter};
+  adapter.Start();
+
+  std::optional<gpu_apriltags::ImuPrior> prior;
+  for (int i = 0; i < 80 && !(prior.has_value() && got_pong.load()); ++i) {
+    prior = adapter.ImuPriorAt(steady_now_ns());
+    if (!prior || !got_pong.load()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+  }
+  ASSERT_TRUE(prior.has_value())
+      << "Fragmented announce + binary gyro frames were not reassembled";
+  EXPECT_NEAR(prior->yaw_rad, 1.75, 1e-6);
+  EXPECT_TRUE(got_pong.load());
+  {
+    std::lock_guard lk(pong_mu);
+    EXPECT_EQ(pong_payload, "mid-frag");
+  }
+  EXPECT_EQ(connections_seen.load(std::memory_order_acquire), 1);
+}
+
+TEST(Nt4AdapterTest, MalformedAndOversizedFragmentedStreamsFailClosedAndReconnect) {
+  int listen_fd = -1;
+  uint16_t port = 0;
+  ASSERT_TRUE(CreateLoopbackListener(listen_fd, port));
+
+  // Each bad connection sends one RFC 6455 fragmentation/size violation; the
+  // adapter must disconnect immediately (never process corrupted frames) and
+  // reconnect cleanly until the final valid session delivers a gyro sample.
+  constexpr int kBadScenarios = 7;
+  std::atomic<bool> stop_server{false};
+  std::atomic<int> connections_seen{0};
+  std::atomic<int> closed_bad_connections{0};
+
+  std::thread server_thread([&]() {
+    int conn_idx = 0;
+    while (!stop_server.load(std::memory_order_acquire)) {
+      const int cfd = AcceptAndUpgradeWs(listen_fd, stop_server);
+      if (cfd < 0) break;
+      const int idx = conn_idx++;
+      connections_seen.fetch_add(1, std::memory_order_acq_rel);
+
+      if (idx == 0) {
+        // Unexpected continuation frame with no active fragmented message.
+        const std::string body = "orphan";
+        const auto f = EncodeRawServerWsFrame(
+            /*fin=*/true, static_cast<uint8_t>(WsOpcode::kContinuation),
+            reinterpret_cast<const uint8_t*>(body.data()), body.size());
+        (void)SendAllTestSocket(cfd, f.data(), f.size());
+      } else if (idx == 1) {
+        // Interleaved binary frame while fragmented text message is in flight.
+        const std::string part = "[{\"method\":";
+        const auto f1 = EncodeRawServerWsFrame(
+            /*fin=*/false, static_cast<uint8_t>(WsOpcode::kText),
+            reinterpret_cast<const uint8_t*>(part.data()), part.size());
+        const uint8_t b = 0x01u;
+        const auto f2 = EncodeRawServerWsFrame(
+            /*fin=*/true, static_cast<uint8_t>(WsOpcode::kBinary), &b, 1u);
+        (void)SendAllTestSocket(cfd, f1.data(), f1.size());
+        (void)SendAllTestSocket(cfd, f2.data(), f2.size());
+      } else if (idx == 2) {
+        // Interleaved text frame while fragmented binary message is in flight.
+        const uint8_t b = 0x94u;
+        const auto f1 = EncodeRawServerWsFrame(
+            /*fin=*/false, static_cast<uint8_t>(WsOpcode::kBinary), &b, 1u);
+        const std::string t = "[]";
+        const auto f2 = EncodeRawServerWsFrame(
+            /*fin=*/true, static_cast<uint8_t>(WsOpcode::kText),
+            reinterpret_cast<const uint8_t*>(t.data()), t.size());
+        (void)SendAllTestSocket(cfd, f1.data(), f1.size());
+        (void)SendAllTestSocket(cfd, f2.data(), f2.size());
+      } else if (idx == 3) {
+        // Fragmented Ping control frame (FIN must be true per RFC 6455 §5.5).
+        const std::string p = "bad";
+        const auto f = EncodeRawServerWsFrame(
+            /*fin=*/false, static_cast<uint8_t>(WsOpcode::kPing),
+            reinterpret_cast<const uint8_t*>(p.data()), p.size());
+        (void)SendAllTestSocket(cfd, f.data(), f.size());
+      } else if (idx == 4) {
+        // Fragmented Pong control frame.
+        const std::string p = "bad";
+        const auto f = EncodeRawServerWsFrame(
+            /*fin=*/false, static_cast<uint8_t>(WsOpcode::kPong),
+            reinterpret_cast<const uint8_t*>(p.data()), p.size());
+        (void)SendAllTestSocket(cfd, f.data(), f.size());
+      } else if (idx == 5) {
+        // Fragmented Close control frame.
+        const auto f = EncodeRawServerWsFrame(
+            /*fin=*/false, static_cast<uint8_t>(WsOpcode::kClose), nullptr, 0u);
+        (void)SendAllTestSocket(cfd, f.data(), f.size());
+      } else if (idx == 6) {
+        // Oversized fragmented message exceeding kMaxReassembledWsMessageBytes.
+        const size_t half = kMaxReassembledWsMessageBytes / 2u;
+        const size_t overflow_chunk =
+            kMaxReassembledWsMessageBytes - half + 1u;
+        std::vector<uint8_t> part1(half, static_cast<uint8_t>('a'));
+        std::vector<uint8_t> part2(overflow_chunk, static_cast<uint8_t>('b'));
+        const auto f1 = EncodeRawServerWsFrame(
+            /*fin=*/false, static_cast<uint8_t>(WsOpcode::kText), part1.data(),
+            part1.size());
+        const auto f2 = EncodeRawServerWsFrame(
+            /*fin=*/true, static_cast<uint8_t>(WsOpcode::kContinuation),
+            part2.data(), part2.size());
+        (void)SendAllTestSocket(cfd, f1.data(), f1.size());
+        (void)SendAllTestSocket(cfd, f2.data(), f2.size());
+      } else {
+        // Clean recovery session: valid announce + gyro sample must succeed
+        // with zero residual fragment state from prior broken sessions.
+        const std::string ann = nlohmann::json::array({{
+            {"method", "announce"},
+            {"params",
+             {{"name", "/vision/gyro_rotation2d"},
+              {"id", 88},
+              {"type", "struct:Rotation2d"}}},
+        }}).dump();
+        const auto ann_ws = EncodeRawServerWsFrame(
+            /*fin=*/true, static_cast<uint8_t>(WsOpcode::kText),
+            reinterpret_cast<const uint8_t*>(ann.data()), ann.size());
+        const Nt4BinaryFrame gyro_msg{
+            88, 0, static_cast<int32_t>(Nt4TypeId::kRaw),
+            EncodeWpilibRotation2dStruct(0.85)};
+        const auto g_mp = EncodeNt4DataFrame(gyro_msg);
+        const auto g_ws = EncodeRawServerWsFrame(
+            /*fin=*/true, static_cast<uint8_t>(WsOpcode::kBinary), g_mp.data(),
+            g_mp.size());
+        (void)SendAllTestSocket(cfd, ann_ws.data(), ann_ws.size());
+        (void)SendAllTestSocket(cfd, g_ws.data(), g_ws.size());
+      }
+
+      // Wait until the client closes the bad connection (or stop_server fires).
+      uint8_t buf[4096];
+      bool client_closed = false;
+      while (!stop_server.load(std::memory_order_acquire)) {
+        const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+        if (n == 0) {
+          client_closed = true;
+          break;
+        }
+        if (n < 0) {
+          if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+            continue;
+          }
+          client_closed = true;
+          break;
+        }
+      }
+      if (idx < kBadScenarios && client_closed) {
+        closed_bad_connections.fetch_add(1, std::memory_order_acq_rel);
+      }
+      ::close(cfd);
+    }
+  });
+
+  NetworkTablesConfig cfg;
+  cfg.server_host = "127.0.0.1";
+  cfg.server_port = port;
+  cfg.reconnect_interval_ms = 50;
+  NetworkTablesAdapter adapter(cfg);
+  MockServerGuard guard{stop_server, listen_fd, server_thread, &adapter};
+  adapter.Start();
+
+  std::optional<gpu_apriltags::ImuPrior> prior;
+  for (int i = 0; i < 200; ++i) {
+    if (connections_seen.load(std::memory_order_acquire) >=
+        kBadScenarios + 1) {
+      prior = adapter.ImuPriorAt(steady_now_ns());
+      if (prior.has_value()) break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  EXPECT_EQ(closed_bad_connections.load(std::memory_order_acquire),
+            kBadScenarios)
+      << "Every malformed/oversized WS stream must fail closed and disconnect";
+  EXPECT_GE(connections_seen.load(std::memory_order_acquire),
+            kBadScenarios + 1);
+  ASSERT_TRUE(prior.has_value())
+      << "Adapter failed to recover cleanly after malformed WS disconnects";
+  EXPECT_NEAR(prior->yaw_rad, 0.85, 1e-6);
+}
+
 }  // namespace
 }  // namespace vision::nt4

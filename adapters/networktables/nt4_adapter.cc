@@ -75,6 +75,96 @@ constexpr size_t kCameraBatchReserveFrames = 16;
 constexpr size_t kHeartbeatBatchReserveFrames = 4;
 constexpr size_t kFusedBatchReserveFrames = 15;
 
+// RFC 6455 WebSocket header constants for fail-closed server frame inspection.
+constexpr size_t kWsMinHeaderBytes = 2u;
+constexpr uint8_t kWsFinBit = 0x80u;
+constexpr uint8_t kWsRsvBitsMask = 0x70u;
+constexpr uint8_t kWsOpcodeMask = 0x0Fu;
+constexpr uint8_t kWsControlOpcodeBit = 0x08u;
+constexpr uint8_t kWsPayloadLenMask = 0x7Fu;
+constexpr uint8_t kWsLen16Marker = 126u;
+constexpr uint8_t kWsLen64Marker = 127u;
+constexpr uint64_t kWsLen64MsbBit = uint64_t{1} << 63;
+constexpr size_t kWsMaxControlPayloadBytes = 125u;
+constexpr unsigned kBitsPerByte = 8u;
+
+enum class ServerWsHeaderStatus : uint8_t {
+  kIncomplete = 0,
+  kOk = 1,
+  kProtocolError = 2,
+};
+
+// Fail-closed RFC 6455 header pre-check so oversized, fragmented control,
+// interleaved data, or unexpected continuation frames disconnect immediately
+// before buffering unbounded payloads.
+ServerWsHeaderStatus InspectServerWsFrameHeader(
+    const std::vector<uint8_t>& buf, bool frag_active,
+    size_t frag_bytes) noexcept {
+  if (buf.size() < kWsMinHeaderBytes) return ServerWsHeaderStatus::kIncomplete;
+  const uint8_t b0 = buf[0];
+  const uint8_t b1 = buf[1];
+  if ((b0 & kWsRsvBitsMask) != 0) {
+    return ServerWsHeaderStatus::kProtocolError;
+  }
+  const uint8_t raw_op = b0 & kWsOpcodeMask;
+  const WsOpcode op = static_cast<WsOpcode>(raw_op);
+  const bool valid_op =
+      (op == WsOpcode::kContinuation || op == WsOpcode::kText ||
+       op == WsOpcode::kBinary || op == WsOpcode::kClose ||
+       op == WsOpcode::kPing || op == WsOpcode::kPong);
+  if (!valid_op) {
+    return ServerWsHeaderStatus::kProtocolError;
+  }
+  const bool fin = (b0 & kWsFinBit) != 0;
+  const bool is_control = (raw_op & kWsControlOpcodeBit) != 0;
+
+  uint64_t plen = b1 & kWsPayloadLenMask;
+  size_t off = kWsMinHeaderBytes;
+  if (plen == kWsLen16Marker) {
+    if (buf.size() - off < sizeof(uint16_t)) {
+      return ServerWsHeaderStatus::kIncomplete;
+    }
+    plen = (static_cast<uint64_t>(buf[off]) << kBitsPerByte) | buf[off + 1];
+    off += sizeof(uint16_t);
+  } else if (plen == kWsLen64Marker) {
+    if (buf.size() - off < sizeof(uint64_t)) {
+      return ServerWsHeaderStatus::kIncomplete;
+    }
+    plen = 0;
+    for (size_t i = 0; i < sizeof(uint64_t); ++i) {
+      plen = (plen << kBitsPerByte) | buf[off + i];
+    }
+    off += sizeof(uint64_t);
+    if ((plen & kWsLen64MsbBit) != 0) {
+      return ServerWsHeaderStatus::kProtocolError;
+    }
+  }
+
+  if (is_control) {
+    if (!fin || plen > kWsMaxControlPayloadBytes) {
+      return ServerWsHeaderStatus::kProtocolError;
+    }
+    return ServerWsHeaderStatus::kOk;
+  }
+
+  if (op == WsOpcode::kContinuation) {
+    if (!frag_active) {
+      return ServerWsHeaderStatus::kProtocolError;
+    }
+    if (frag_bytes > kMaxReassembledWsMessageBytes ||
+        plen > kMaxReassembledWsMessageBytes - frag_bytes) {
+      return ServerWsHeaderStatus::kProtocolError;
+    }
+    return ServerWsHeaderStatus::kOk;
+  }
+
+  // Text or Binary data frame.
+  if (frag_active || plen > kMaxReassembledWsMessageBytes) {
+    return ServerWsHeaderStatus::kProtocolError;
+  }
+  return ServerWsHeaderStatus::kOk;
+}
+
 // Inbound gyro subscription and yaw-rate finite-difference sanity bounds.
 constexpr int kGyroSubUid = 1;
 constexpr double kGyroSubscribePeriodicS = 0.01;  // 100 Hz NT4 subscription
@@ -1138,23 +1228,95 @@ bool NetworkTablesAdapter::ConnectOnce(int& sock_out,
 
 bool NetworkTablesAdapter::ProcessRxFrames(int& sock,
                                            std::vector<uint8_t>& rx_buf) {
-  WsFrame frame;
-  while (TryDecodeWsFrame(rx_buf, frame)) {
-    if (frame.opcode == WsOpcode::kText) {
-      HandleIncomingText(
-          std::string(frame.payload.begin(), frame.payload.end()));
-    } else if (frame.opcode == WsOpcode::kBinary) {
-      HandleIncomingBinary(frame.payload);
-    } else if (frame.opcode == WsOpcode::kPing) {
-      auto pong = EncodeWsFrame(WsOpcode::kPong, frame.payload.data(),
-                                frame.payload.size(), /*masked=*/true);
-      if (!SendAll(sock, pong.data(), pong.size())) {
-        DisconnectSocket(sock);
-        return false;
+  auto fail_closed = [&]() -> bool {
+    rx_buf.clear();
+    rx_frag_.Reset();
+    DisconnectSocket(sock);
+    return false;
+  };
+
+  while (!rx_buf.empty()) {
+    const ServerWsHeaderStatus hdr = InspectServerWsFrameHeader(
+        rx_buf, rx_frag_.active, rx_frag_.payload.size());
+    if (hdr == ServerWsHeaderStatus::kIncomplete) {
+      break;
+    }
+    if (hdr == ServerWsHeaderStatus::kProtocolError) {
+      return fail_closed();
+    }
+
+    const size_t before_sz = rx_buf.size();
+    WsFrame frame;
+    if (!TryDecodeWsFrame(rx_buf, frame)) {
+      if (before_sz > 0 && rx_buf.empty()) {
+        return fail_closed();
       }
-    } else if (frame.opcode == WsOpcode::kClose) {
-      DisconnectSocket(sock);
-      return false;
+      break;
+    }
+
+    const uint8_t raw_op = static_cast<uint8_t>(frame.opcode);
+    const bool is_control = (raw_op & kWsControlOpcodeBit) != 0;
+    if (is_control) {
+      if (!frame.fin || frame.payload.size() > kWsMaxControlPayloadBytes) {
+        return fail_closed();
+      }
+      if (frame.opcode == WsOpcode::kPing) {
+        auto pong = EncodeWsFrame(WsOpcode::kPong, frame.payload.data(),
+                                  frame.payload.size(), /*masked=*/true);
+        if (!SendAll(sock, pong.data(), pong.size())) {
+          return fail_closed();
+        }
+      } else if (frame.opcode == WsOpcode::kPong) {
+        // Control frames may be interleaved mid-fragmentation (RFC 6455 §5.4).
+      } else if (frame.opcode == WsOpcode::kClose) {
+        return fail_closed();
+      } else {
+        return fail_closed();
+      }
+      continue;
+    }
+
+    if (frame.opcode == WsOpcode::kContinuation) {
+      if (!rx_frag_.active) {
+        return fail_closed();
+      }
+      if (rx_frag_.payload.size() > kMaxReassembledWsMessageBytes ||
+          frame.payload.size() >
+              kMaxReassembledWsMessageBytes - rx_frag_.payload.size()) {
+        return fail_closed();
+      }
+      rx_frag_.payload.insert(rx_frag_.payload.end(), frame.payload.begin(),
+                              frame.payload.end());
+      if (frame.fin) {
+        const WsOpcode msg_op = rx_frag_.opcode;
+        std::vector<uint8_t> assembled = std::move(rx_frag_.payload);
+        rx_frag_.Reset();
+        if (msg_op == WsOpcode::kText) {
+          HandleIncomingText(std::string(assembled.begin(), assembled.end()));
+        } else {
+          HandleIncomingBinary(assembled);
+        }
+      }
+    } else if (frame.opcode == WsOpcode::kText ||
+               frame.opcode == WsOpcode::kBinary) {
+      if (rx_frag_.active ||
+          frame.payload.size() > kMaxReassembledWsMessageBytes) {
+        return fail_closed();
+      }
+      if (frame.fin) {
+        if (frame.opcode == WsOpcode::kText) {
+          HandleIncomingText(
+              std::string(frame.payload.begin(), frame.payload.end()));
+        } else {
+          HandleIncomingBinary(frame.payload);
+        }
+      } else {
+        rx_frag_.active = true;
+        rx_frag_.opcode = frame.opcode;
+        rx_frag_.payload = std::move(frame.payload);
+      }
+    } else {
+      return fail_closed();
     }
   }
   return true;
@@ -1162,6 +1324,7 @@ bool NetworkTablesAdapter::ProcessRxFrames(int& sock,
 
 void NetworkTablesAdapter::DisconnectSocket(int& sock,
                                             bool send_graceful_unpublish) {
+  rx_frag_.Reset();
   if (sock >= 0) {
     if (send_graceful_unpublish) {
       nlohmann::json unpubs = nlohmann::json::array();
@@ -1380,6 +1543,7 @@ void NetworkTablesAdapter::IoLoop() {
       // locking pub_by_name_ so concurrent EnsureTopicLocked() calls cannot
       // emit a duplicate "publish" JSON frame for the same pubuid.
       has_rtt_sync_.store(false, std::memory_order_release);
+      rx_frag_.Reset();
       rx_buf = std::move(initial_rx);
       const int64_t connect_ns = NowNs();
       {
