@@ -29,21 +29,6 @@ file(s) and evidence so a later session can pick it up cold.
     omitted unless profiling later requires it (fresh rebuild avoids stale
     buffer/threshold state).
 
-## Open Lower-Priority Items (From Reviews)
-
-- **On-disk calibration edge cases (`core/persistence.cc`, `server/vision_server.cc`):**
-  - On-disk `reproj_error_px = -1.0` paired with `quality_label = "Good"` is
-    currently dropped on save rather than normalized cleanly.
-  - On-disk `"Poor"` calibration can still display `"Good"` in snapshot metadata
-    while the camera remains uncalibrated.
-- **Deploy guard & Web UI / replay mock parity (`deploy/downstream_module_guard_test.py`,
-  `web/src/api/replayTransport.ts`, `web/src/components/CalibrationTab.tsx`):**
-  - Harden `downstream_module_guard_test.py` runfiles glob discovery.
-  - Align replay mock layout SHA-256 float formatting (`toFixed(9)` half-away-from-zero
-    vs C++ `%.9f` half-to-even) or drop the hash claim in replay mock.
-  - Add a `CalibrationTab` unit test covering unknown RMS (`reproj_error_px < 0`).
-  - Mirror `"Poor"` / bounds rejection checks in replay mock calibration import.
-
 ## Deferred Physical Bench Verification (`outliers` Mac Mini)
 
 Explicitly deferred by owner while moving `outliers` to the robot:

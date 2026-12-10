@@ -1908,6 +1908,450 @@ class Issue483HardeningTests(unittest.TestCase):
         ):
             self.assertFalse(agent._ensure_network_recovery_daemon())
 
+    def test_setup_build_host_checks_sudo_noninteractive_and_tty_safely(self):
+        # 1. Batch mode (no TTY) without passwordless sudo fails cleanly without running interactive sudo -v.
+        seen_cmds = []
+
+        def _fake_batch_cmd(argv, **kw):
+            seen_cmds.append((list(argv), dict(kw)))
+            if argv[:3] == ["sudo", "-n", "-v"]:
+                return mock.MagicMock(returncode=1, stdout="", stderr="sudo: a password is required")
+            raise AssertionError(f"unexpected interactive command in batch mode: {argv}")
+
+        with mock.patch.object(agent, "host_os", return_value="Darwin"), \
+             mock.patch.object(agent.shutil, "which", return_value=None), \
+             mock.patch.object(agent.sys.stdin, "isatty", return_value=False), \
+             mock.patch.object(agent, "run_cmd", side_effect=_fake_batch_cmd):
+            res_batch = agent.verb_setup_build_host({})
+        self.assertFalse(res_batch["ok"])
+        self.assertIn("TTY", res_batch["error"])
+        self.assertEqual([c[0] for c in seen_cmds], [["sudo", "-n", "-v"]])
+
+        # 2. Interactive TTY runs sudo -v with capture=False, timeout=None when sudo -n -v fails.
+        seen_cmds.clear()
+
+        def _fake_tty_cmd(argv, **kw):
+            seen_cmds.append((list(argv), dict(kw)))
+            if argv[:3] == ["sudo", "-n", "-v"]:
+                return mock.MagicMock(returncode=1, stdout="", stderr="password required")
+            if argv == ["sudo", "-v"]:
+                return mock.MagicMock(returncode=1, stdout="", stderr="auth failed")
+            return mock.MagicMock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(agent, "host_os", return_value="Darwin"), \
+             mock.patch.object(agent.shutil, "which", return_value=None), \
+             mock.patch.object(agent.sys.stdin, "isatty", return_value=True), \
+             mock.patch.object(agent, "run_cmd", side_effect=_fake_tty_cmd):
+            res_tty = agent.verb_setup_build_host({})
+        self.assertFalse(res_tty["ok"])
+        self.assertEqual([c[0] for c in seen_cmds], [["sudo", "-n", "-v"], ["sudo", "-v"]])
+        self.assertFalse(seen_cmds[1][1].get("capture", True))
+        self.assertIsNone(seen_cmds[1][1].get("timeout"))
+
+    def test_run_tty_executes_verb_and_rejects_symlinks(self):
+        with tempfile.TemporaryDirectory() as td:
+            prefix = os.path.join(td, "opt", "frc-vision")
+            os.makedirs(os.path.join(prefix, "logs"))
+            with open(os.path.join(prefix, "logs", "vision_server.out.log"), "w", encoding="utf-8") as f:
+                f.write("hello tty\n")
+            req_path = os.path.join(td, "req.json")
+            res_path = os.path.join(td, "res.json")
+            with open(req_path, "w", encoding="utf-8") as f:
+                json.dump({"prefix": prefix, "lines": 5}, f)
+            rc = agent.main(["_run-tty", "logs", req_path, res_path])
+            self.assertEqual(rc, 0)
+            self.assertTrue(os.path.isfile(res_path))
+            self.assertEqual(stat.S_IMODE(os.lstat(res_path).st_mode), 0o600)
+            with open(res_path, encoding="utf-8") as f:
+                data = json.load(f)
+            self.assertTrue(data["ok"])
+            self.assertIn("hello tty", data["files"]["vision_server.out.log"])
+
+            # Symlink result path refused.
+            outside = os.path.join(td, "outside.json")
+            res_link = os.path.join(td, "res_link.json")
+            os.symlink(outside, res_link)
+            rc_bad = agent.main(["_run-tty", "logs", req_path, res_link])
+            self.assertNotEqual(rc_bad, 0)
+            self.assertFalse(os.path.exists(outside))
+
+    def test_stage2_firewall_fresh_host_defers_cleanly_and_fails_closed_on_real_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            fw_stub = os.path.join(td, "socketfilterfw")
+            with open(fw_stub, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\n")
+            prefix = os.path.join(td, "opt", "frc-vision")
+            os.makedirs(prefix)
+
+            def _fake_fw_enabled(argv, **_kw):
+                if argv[-1] == "--getglobalstate":
+                    return mock.MagicMock(returncode=0, stdout="Firewall is enabled. (State = 1)\n", stderr="")
+                if argv[-1] == "--listapps":
+                    return mock.MagicMock(returncode=0, stdout="ALF: total number of apps = 0\n", stderr="")
+                return mock.MagicMock(returncode=0, stdout="", stderr="")
+
+            fw_only_items = [agent.Item("macos.firewall", agent._mac_probe_firewall, agent._mac_apply_firewall)]
+            fake_ctx = {"user": "vision", "prefix": prefix}
+
+            # 1. Fresh host (no bundle yet): probe reports advisory warn, Stage 2 apply succeeds cleanly!
+            with mock.patch.dict(os.environ, {
+                "VISION_HOST_OS_OVERRIDE": "Darwin",
+                "VISION_SOCKETFILTERFW": fw_stub,
+                "VISION_HOME_OVERRIDE": td,
+                "VISION_CURRENT_USER_OVERRIDE": "vision",
+            }), mock.patch.object(agent, "MACOS_ITEMS", fw_only_items), \
+                mock.patch.object(agent, "build_macos_ctx", return_value=fake_ctx), \
+                mock.patch.object(agent, "evaluate_safety_gate", return_value={"classification": "CONFIRMED_SAFE", "code": "SERVICE_STOPPED", "runtime": {"running": False}}), \
+                mock.patch.object(agent, "read_current_bundle_manifest", return_value=("", None)), \
+                mock.patch.object(agent, "run_cmd", side_effect=_fake_fw_enabled):
+                res_fresh = agent.verb_apply({"prefix": prefix, "user": "vision", "port": 5805})
+            self.assertTrue(res_fresh["ok"], res_fresh)
+            self.assertEqual(res_fresh["errors"], [])
+            self.assertEqual(res_fresh["items"][0]["status"], "warn")
+            self.assertIn("deploy", res_fresh["items"][0]["detail"].lower())
+
+            # 2. Real socketfilterfw error on fresh host MUST still fail closed!
+            def _fake_fw_error(argv, **_kw):
+                return mock.MagicMock(returncode=1, stdout="", stderr="permission denied")
+
+            with mock.patch.dict(os.environ, {
+                "VISION_HOST_OS_OVERRIDE": "Darwin",
+                "VISION_SOCKETFILTERFW": fw_stub,
+                "VISION_HOME_OVERRIDE": td,
+                "VISION_CURRENT_USER_OVERRIDE": "vision",
+            }), mock.patch.object(agent, "MACOS_ITEMS", fw_only_items), \
+                mock.patch.object(agent, "build_macos_ctx", return_value=fake_ctx), \
+                mock.patch.object(agent, "evaluate_safety_gate", return_value={"classification": "CONFIRMED_SAFE", "code": "SERVICE_STOPPED", "runtime": {"running": False}}), \
+                mock.patch.object(agent, "read_current_bundle_manifest", return_value=("", None)), \
+                mock.patch.object(agent, "run_cmd", side_effect=_fake_fw_error):
+                res_err = agent.verb_apply({"prefix": prefix, "user": "vision", "port": 5805})
+            self.assertFalse(res_err["ok"])
+            self.assertEqual(res_err["items"][0]["status"], "fail")
+
+            # 3. Once bundle DOES exist, persistent unallowed firewall MUST fail closed!
+            os.makedirs(os.path.join(prefix, "FRCVisionServer.app", "Contents", "MacOS"))
+            with open(os.path.join(prefix, "FRCVisionServer.app", "Contents", "MacOS", "vision_server"), "w", encoding="utf-8") as f:
+                f.write("bin")
+            with mock.patch.dict(os.environ, {
+                "VISION_HOST_OS_OVERRIDE": "Darwin",
+                "VISION_SOCKETFILTERFW": fw_stub,
+                "VISION_HOME_OVERRIDE": td,
+                "VISION_CURRENT_USER_OVERRIDE": "vision",
+            }), mock.patch.object(agent, "MACOS_ITEMS", fw_only_items), \
+                mock.patch.object(agent, "build_macos_ctx", return_value=fake_ctx), \
+                mock.patch.object(agent, "evaluate_safety_gate", return_value={"classification": "CONFIRMED_SAFE", "code": "SERVICE_STOPPED", "runtime": {"running": False}}), \
+                mock.patch.object(agent, "read_current_bundle_manifest", return_value=("", None)), \
+                mock.patch.object(agent, "run_cmd", side_effect=_fake_fw_enabled):
+                res_post = agent.verb_apply({"prefix": prefix, "user": "vision", "port": 5805})
+            self.assertFalse(res_post["ok"])
+            self.assertTrue(any("macos.firewall" in e for e in res_post["errors"]))
+
+    def test_clean_preserves_offline_pit_caches_by_default_and_respects_flags(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = os.path.join(td, "home")
+            prefix = os.path.join(td, "opt", "frc-vision")
+            for sub in ("bundles/b1", "bundles/b2", "bundles/b3", "config", "logs", "recordings"):
+                os.makedirs(os.path.join(prefix, sub))
+            os.symlink(os.path.join("bundles", "b3"), os.path.join(prefix, "current"))
+            os.symlink(os.path.join("bundles", "b2"), os.path.join(prefix, "previous"))
+            # Ensure b1 is oldest.
+            os.utime(os.path.join(prefix, "bundles", "b1"), (1000, 1000))
+            os.utime(os.path.join(prefix, "bundles", "b2"), (2000, 2000))
+            os.utime(os.path.join(prefix, "bundles", "b3"), (3000, 3000))
+
+            rb_cache = os.path.join(home, ".cache", "frc-vision-remote-build", "vision")
+            bz_cache = os.path.join(home, ".cache", "frc-vision-bazel-disk", "cas")
+            ag_dir = os.path.join(home, ".cache", "frc-vision")
+            os.makedirs(rb_cache)
+            os.makedirs(bz_cache)
+            os.makedirs(ag_dir)
+            with open(os.path.join(rb_cache, "src.cc"), "w", encoding="utf-8") as f:
+                f.write("cached repo\n")
+            with open(os.path.join(bz_cache, "obj.bin"), "wb") as f:
+                f.write(b"bazel-disk-cache")
+            stale_agent = os.path.join(ag_dir, "agent-old.py")
+            with open(stale_agent, "w", encoding="utf-8") as f:
+                f.write("# old\n")
+
+            with mock.patch.dict(os.environ, {"HOME": home}):
+                # 1. --bundles-only preserves BOTH offline build caches AND stale agent files.
+                cl_bo = agent.verb_clean({"prefix": prefix, "keep": 1, "bundles_only": True, "apply": True})
+                self.assertTrue(cl_bo["ok"], cl_bo)
+                self.assertFalse(os.path.exists(os.path.join(prefix, "bundles", "b1")))
+                self.assertTrue(os.path.isdir(rb_cache))
+                self.assertTrue(os.path.isdir(bz_cache))
+                self.assertTrue(os.path.isfile(stale_agent))
+                self.assertEqual(cl_bo["cache_targets"], [])
+                self.assertEqual(len(cl_bo["preserved_caches"]), 2)
+
+                # 2. Default clean (and --keep-cache) STILL preserves offline build/Bazel caches!
+                cl_def = agent.verb_clean({"prefix": prefix, "keep": 1, "apply": True})
+                self.assertTrue(cl_def["ok"], cl_def)
+                self.assertTrue(os.path.isdir(rb_cache))
+                self.assertTrue(os.path.isdir(bz_cache))
+                self.assertEqual(len(cl_def["preserved_caches"]), 2)
+
+                cl_kc = agent.verb_clean({"prefix": prefix, "keep": 1, "keep_cache": True, "apply": True})
+                self.assertTrue(cl_kc["ok"], cl_kc)
+                self.assertTrue(os.path.isdir(rb_cache))
+                self.assertTrue(os.path.isdir(bz_cache))
+
+                # 3. Conflicting include_cache + keep_cache/bundles_only fails closed.
+                with self.assertRaises(ValueError):
+                    agent.verb_clean({"prefix": prefix, "keep": 1, "include_cache": True, "keep_cache": True})
+                with self.assertRaises(ValueError):
+                    agent.verb_clean({"prefix": prefix, "keep": 1, "include_cache": True, "bundles_only": True})
+
+                # 4. Explicit include_cache=True removes offline build/Bazel caches while preserving config/logs/recordings.
+                cl_inc = agent.verb_clean({"prefix": prefix, "keep": 1, "include_cache": True, "apply": True})
+                self.assertTrue(cl_inc["ok"], cl_inc)
+                self.assertFalse(os.path.exists(os.path.join(home, ".cache", "frc-vision-remote-build")))
+                self.assertFalse(os.path.exists(os.path.join(home, ".cache", "frc-vision-bazel-disk")))
+                self.assertTrue(os.path.isdir(os.path.join(prefix, "config")))
+                self.assertTrue(os.path.isdir(os.path.join(prefix, "logs")))
+                self.assertTrue(os.path.isdir(os.path.join(prefix, "recordings")))
+
+    def test_logs_reads_bounded_tail_without_slurping_and_rotates_oversized_logs(self):
+        with tempfile.TemporaryDirectory() as td:
+            prefix = os.path.join(td, "opt", "frc-vision")
+            logs_dir = os.path.join(prefix, "logs")
+            os.makedirs(logs_dir)
+            out_log = os.path.join(logs_dir, "vision_server.out.log")
+            err_log = os.path.join(logs_dir, "vision_server.err.log")
+
+            # Write > 400 KiB of log lines so reading the tail must seek from end
+            # rather than calling f.readlines() on the entire file.
+            line_payload = "x" * 100
+            with open(out_log, "w", encoding="utf-8") as f:
+                for idx in range(4000):
+                    f.write(f"line-{idx:05d} {line_payload}\n")
+
+            res = agent.verb_logs({"prefix": prefix, "lines": 5})
+            self.assertTrue(res["ok"], res)
+            got_lines = res["files"]["vision_server.out.log"].splitlines()
+            self.assertEqual(len(got_lines), 5)
+            self.assertTrue(got_lines[0].startswith("line-03995 "))
+            self.assertTrue(got_lines[-1].startswith("line-03999 "))
+            self.assertGreater(res["sizes_bytes"]["vision_server.out.log"], 400_000)
+
+            # Single giant line exceeding byte cap is bounded (never slurps unbounded bytes).
+            with open(err_log, "w", encoding="utf-8") as f:
+                f.write("A" * 600_000)
+            res_cap = agent.verb_logs({"prefix": prefix, "lines": 20})
+            self.assertTrue(res_cap["ok"], res_cap)
+            self.assertLessEqual(
+                len(res_cap["files"]["vision_server.err.log"].encode("utf-8")),
+                agent.MAX_LOG_TAIL_BYTES,
+            )
+            self.assertTrue(res_cap["truncated_by_byte_cap"]["vision_server.err.log"])
+
+            # Symlink log file is refused safely.
+            secret_file = os.path.join(td, "secret.txt")
+            with open(secret_file, "w", encoding="utf-8") as f:
+                f.write("do-not-read\n")
+            os.unlink(err_log)
+            os.symlink(secret_file, err_log)
+            res_sym = agent.verb_logs({"prefix": prefix, "lines": 5})
+            self.assertNotIn("do-not-read", res_sym["files"]["vision_server.err.log"])
+            os.unlink(err_log)
+
+            # Safe rotation guard: rotates oversized log, keeps bounded tail backup,
+            # truncates active file in-place (preserving inode for O_APPEND FDs).
+            orig_ino = os.stat(out_log).st_ino
+            rotated = agent._rotate_oversized_logs(
+                prefix,
+                max_bytes=100_000,
+                max_backups=2,
+                backup_max_bytes=16_384,
+            )
+            self.assertIn("vision_server.out.log", rotated)
+            self.assertEqual(os.stat(out_log).st_ino, orig_ino)
+            self.assertEqual(os.stat(out_log).st_size, 0)
+            backup1 = out_log + ".1"
+            self.assertTrue(os.path.isfile(backup1))
+            self.assertLessEqual(os.stat(backup1).st_size, 16_384 + 256)
+            with open(backup1, encoding="utf-8") as bf:
+                b_txt = bf.read()
+            self.assertIn("line-03999", b_txt)
+            self.assertIn("truncated", b_txt.lower())
+
+            # Second rotation shifts .1 -> .2 and never exceeds max_backups=2.
+            with open(out_log, "w", encoding="utf-8") as f:
+                f.write("B" * 120_000)
+            agent._rotate_oversized_logs(prefix, max_bytes=100_000, max_backups=2, backup_max_bytes=16_384)
+            self.assertTrue(os.path.isfile(out_log + ".1"))
+            self.assertTrue(os.path.isfile(out_log + ".2"))
+            self.assertFalse(os.path.exists(out_log + ".3"))
+
+    def test_verify_service_auto_rollback_verifies_rolled_back_service_health(self):
+        native_bin = _find_native_help_binary()
+        with tempfile.TemporaryDirectory() as td:
+            home = os.path.join(td, "home")
+            os.makedirs(home)
+            prefix = os.path.join(td, "opt", "frc-vision")
+            b1_dir = os.path.join(prefix, "bundles", "b1")
+            b2_dir = os.path.join(prefix, "bundles", "b2")
+            for bid, bdir in (("b1", b1_dir), ("b2", b2_dir)):
+                os.makedirs(bdir)
+                _copy_file(native_bin, os.path.join(bdir, "vision_server"))
+                with open(os.path.join(bdir, "bundle_manifest.json"), "w", encoding="utf-8") as f:
+                    json.dump({"bundle_id": bid, "binary_sha256": f"sha_{bid}"}, f)
+            os.symlink(os.path.join("bundles", "b2"), os.path.join(prefix, "current"))
+            os.symlink(os.path.join("bundles", "b1"), os.path.join(prefix, "previous"))
+
+            srv = http.server.HTTPServer(("127.0.0.1", 0), _StateHandler)
+            port = srv.server_address[1]
+            thr = threading.Thread(target=srv.serve_forever, daemon=True)
+            thr.start()
+            try:
+                pid_state = {"pid": 888}
+                _StateHandler.payload = {
+                    "bundle_id": "b2",
+                    "binary_sha256": "sha_b2",
+                    "match_lock": False,
+                    "system_health": {"process_uptime_s": 1.0},
+                    "cameras": [{"name": "cam0", "enabled": True, "status": "fault", "os_fault": "open_failed"}],
+                    "nt4": {"enabled": True, "connected": True, "resolved_address": "10.56.87.2:5810"},
+                }
+
+                def _fake_rt(_user):
+                    return {"manager": "launchd-agent", "aqua_session": True, "loaded": True, "running": True, "pid": pid_state["pid"]}
+
+                def _fake_restart(_req):
+                    # Simulate rollback restart bringing b1 up under a new PID.
+                    pid_state["pid"] = 999
+                    _StateHandler.payload = {
+                        "bundle_id": "b1",
+                        "binary_sha256": "sha_b1",
+                        "match_lock": False,
+                        "system_health": {"process_uptime_s": 0.5},
+                        "cameras": [{
+                            "name": "cam0",
+                            "enabled": True,
+                            "status": "ok",
+                            "os_fault": "none",
+                            "frames_captured": 5,
+                            "frames_processed": 5,
+                        }],
+                        "nt4": {"enabled": True, "connected": True, "resolved_address": "10.56.87.2:5810"},
+                    }
+                    return {"ok": True, "manager": "launchd-agent", "pre_pid": 888}
+
+                def _fake_run(argv, **_kw):
+                    if argv[1:] == ["--help"]:
+                        return mock.MagicMock(returncode=0, stdout="", stderr="")
+                    return mock.MagicMock(returncode=0, stdout="", stderr="")
+
+                with mock.patch.dict(os.environ, {
+                    "VISION_HOST_OS_OVERRIDE": "Darwin",
+                    "VISION_HOME_OVERRIDE": home,
+                    "VISION_UID_OVERRIDE": "501",
+                    "VISION_CURRENT_USER_OVERRIDE": "vision",
+                }), mock.patch.object(agent, "service_runtime_state", side_effect=_fake_rt), \
+                    mock.patch.object(agent, "check_binary_arch", return_value=None), \
+                    mock.patch.object(agent, "run_cmd", side_effect=_fake_run), \
+                    mock.patch.object(agent, "verb_gate_and_restart", side_effect=_fake_restart):
+                    res = agent.verb_verify_service({
+                        "prefix": prefix,
+                        "user": "vision",
+                        "port": port,
+                        "expected_bundle_id": "b2",
+                        "expected_binary_sha256": "sha_b2",
+                        "pre_pid": 111,
+                        "timeout_s": 0.3,
+                        "auto_rollback": True,
+                    })
+                self.assertFalse(res["ok"])
+                self.assertTrue(res["rolled_back"])
+                self.assertIn("rollback_verify", res)
+                self.assertTrue(res["rollback_verify"]["ok"], res["rollback_verify"])
+                self.assertEqual(res["rollback_verify"]["manifest"]["bundle_id"], "b1")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_custom_developer_id_lookup_prefers_user_keychain_even_when_local_signing_keychain_exists(self):
+        dev_id = "Developer ID Application: Team 5687 (ABCDE12345)"
+        dev_sha1 = "0123456789ABCDEF0123456789ABCDEF01234567"
+        with tempfile.TemporaryDirectory() as td:
+            kc = os.path.join(td, "Library", "Keychains", agent.SIGNING_KEYCHAIN_NAME)
+            pw_file = os.path.join(td, ".config", "frc-vision", "signing-keychain.pass")
+            os.makedirs(os.path.dirname(kc), exist_ok=True)
+            os.makedirs(os.path.dirname(pw_file), exist_ok=True)
+            with open(kc, "w", encoding="utf-8") as f:
+                f.write("local-kc")
+            os.chmod(kc, 0o600)
+            with open(pw_file, "w", encoding="utf-8") as f:
+                f.write("deadbeef01234567\n")
+            os.chmod(pw_file, 0o600)
+
+            seen_cmds = []
+
+            def _fake_dev_id_run(argv, **_kw):
+                seen_cmds.append(list(argv))
+                if argv[:4] == ["security", "find-identity", "-v", "-p"]:
+                    # Dedicated local keychain has ONLY local signer; default user keychain has Developer ID.
+                    if len(argv) == 6 and argv[5] == kc:
+                        return mock.MagicMock(returncode=0, stdout='  1) 111111 "FRC Vision Local Signer"\n', stderr="")
+                    return mock.MagicMock(
+                        returncode=0,
+                        stdout=f'  1) {dev_sha1} "{dev_id}"\n     1 valid identities found\n',
+                        stderr="",
+                    )
+                if argv[:3] == ["security", "find-identity", "-p"]:
+                    if len(argv) == 5 and argv[4] == kc:
+                        return mock.MagicMock(returncode=0, stdout='  1) 111111 "FRC Vision Local Signer"\n', stderr="")
+                    return mock.MagicMock(
+                        returncode=0,
+                        stdout=f'  1) {dev_sha1} "{dev_id}"\n',
+                        stderr="",
+                    )
+                return mock.MagicMock(returncode=0, stdout="", stderr="")
+
+            env_patch = {
+                "VISION_HOST_OS_OVERRIDE": "Darwin",
+                "VISION_SIGNING_KEYCHAIN": kc,
+                "VISION_SIGNING_PASS_FILE": pw_file,
+                "VISION_HOME_OVERRIDE": td,
+                "VISION_UID_OVERRIDE": "501",
+                "VISION_CURRENT_USER_OVERRIDE": "vision",
+            }
+            with mock.patch.dict(os.environ, env_patch), \
+                 mock.patch.object(agent.shutil, "which", return_value="/usr/bin/tool"), \
+                 mock.patch.object(agent, "run_cmd", side_effect=_fake_dev_id_run):
+                # 1. _codesign_macos_bundle MUST NOT pass --keychain <local_kc> for Developer ID in login keychain!
+                err, used = agent._codesign_macos_bundle("/tmp/FRCVisionServer.app", dev_id, user="vision")
+                self.assertIsNone(err)
+                self.assertEqual(used, dev_id)
+                cs_cmds = [c for c in seen_cmds if c and c[0] == "codesign" and "--sign" in c]
+                self.assertEqual(len(cs_cmds), 1)
+                self.assertNotIn("--keychain", cs_cmds[0])
+
+                # 2. _mac_probe_signing finds Developer ID in user keychain even when local signing keychain exists!
+                probe = agent._mac_probe_signing({"sign_identity": dev_id}, {"user": "vision"})
+                self.assertEqual(probe["status"], "ok", probe)
+
+                # 3. ensure_local_signing_identity finds Developer ID without forging a self-signed cert via openssl!
+                seen_cmds.clear()
+                err_e, used_e, kc_e = agent.ensure_local_signing_identity("vision", identity_name=dev_id)
+                self.assertIsNone(err_e)
+                self.assertEqual(used_e, dev_id)
+                self.assertEqual(kc_e, "")
+                self.assertFalse(any(c and c[0] == "openssl" for c in seen_cmds))
+
+                # 4. 40-char SHA-1 fingerprint lookup matches identity cleanly.
+                self.assertTrue(agent._identity_exists_in_keychain(dev_sha1))
+
+                # 5. Missing Apple Developer ID MUST fail closed instead of forging a self-signed cert!
+                seen_cmds.clear()
+                err_m, _, _ = agent.ensure_local_signing_identity(
+                    "vision",
+                    identity_name="Developer ID Application: Missing Team (9999999999)",
+                )
+                self.assertIsNotNone(err_m)
+                self.assertIn("not found", err_m.lower())
+                self.assertFalse(any(c and c[0] == "openssl" for c in seen_cmds))
+
 
 if __name__ == "__main__":
     unittest.main()

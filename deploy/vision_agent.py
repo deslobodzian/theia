@@ -118,6 +118,7 @@ HTTP_OK_STATUS = 200
 FETCH_JSON_DEFAULT_TIMEOUT_S = 2.0
 LOCAL_API_STATE_TIMEOUT_S = 1.5
 DEFAULT_VERIFY_SERVICE_TIMEOUT_S = 15.0
+DEFAULT_ROLLBACK_VERIFY_TIMEOUT_S = 10.0  # Post-rollback health confirmation window.
 VERIFY_SERVICE_POLL_INTERVAL_S = 0.5
 VERIFY_MIN_FRESH_UPTIME_WINDOW_S = 30.0
 VERIFY_FRESH_UPTIME_MARGIN_S = 5.0
@@ -178,6 +179,21 @@ GIT_SHORT_REV_LEN = 12
 DEFAULT_LOG_TAIL_LINES = 80
 MIN_LOG_TAIL_LINES = 1
 MAX_LOG_TAIL_LINES = 2000
+LOG_TAIL_READ_CHUNK_BYTES = 8192             # 8 KiB backward read chunk for bounded log tailing.
+MAX_LOG_TAIL_BYTES = 256 * 1024              # 256 KiB per-file tail cap so logs never OOM or bloat SSH JSON.
+MAX_LOG_FILE_BYTES = 50 * 1024 * 1024        # 50 MiB per-stream threshold before safe copy-truncate rotation.
+MAX_LOG_BACKUP_BYTES = 10 * 1024 * 1024      # 10 MiB max tail retained per rotated backup file.
+MAX_ROTATED_LOG_BACKUPS = 3                  # Keep .1..3 rotated backups per stream (~30 MiB max history).
+LOG_ROTATE_COPY_CHUNK_BYTES = 65536          # 64 KiB streaming copy buffer during log rotation.
+LOG_STREAM_FILENAMES = ("vision_server.out.log", "vision_server.err.log")
+SHA1_HEX_LEN = 40                            # 40-hex-char SHA-1 certificate fingerprint length.
+APPLE_ISSUED_IDENTITY_PREFIXES = (
+    "Developer ID ",
+    "Apple Development",
+    "Apple Distribution",
+    "Mac Developer",
+    "3rd Party Mac Developer",
+)
 DEFAULT_CLEAN_KEEP_BUNDLES = 3
 MIN_CLEAN_KEEP_BUNDLES = 1
 
@@ -1585,12 +1601,30 @@ def _mac_probe_firewall(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, A
         return _item_res("macos.firewall", "info", "socketfilterfw absent")
     p = run_cmd([fw_bin, "--getglobalstate"])
     out = (p.stdout + p.stderr).strip()
+    if p.returncode != 0:
+        return _item_res(
+            "macos.firewall",
+            "fail",
+            out or f"socketfilterfw --getglobalstate exit {p.returncode}",
+            "readable Application Firewall state",
+            "socketfilterfw --getglobalstate failed",
+            fix="check macOS Application Firewall permissions / run with sudo",
+        )
     if "State = 0" in out or "disabled" in out.lower():
         return _item_res("macos.firewall", "ok", "disabled (trusted robot VLAN)")
     port = validate_port(req.get("port") or DEFAULT_HTTP_PORT, "port")
     prefix = ctx.get("prefix") or "/opt/frc-vision"
     la = run_cmd([fw_bin, "--listapps"])
-    la_out = la.stdout + la.stderr
+    la_out = (la.stdout + la.stderr).strip()
+    if la.returncode != 0:
+        return _item_res(
+            "macos.firewall",
+            "fail",
+            la_out or f"socketfilterfw --listapps exit {la.returncode}",
+            "readable Application Firewall app list",
+            "socketfilterfw --listapps failed",
+            fix="check macOS Application Firewall permissions / run with sudo",
+        )
     targets = _mac_firewall_target_paths(prefix)
     matched_app = False
     for line in la_out.splitlines():
@@ -1609,6 +1643,15 @@ def _mac_probe_firewall(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, A
                 return _item_res("macos.firewall", "ok", "enabled (FRCVisionServer allowed)")
         else:
             matched_app = False
+    if not targets:
+        return _item_res(
+            "macos.firewall",
+            "warn",
+            f"{out or 'enabled'} (no bundle installed yet; deferred until deploy)",
+            f"disabled or FRCVisionServer allowed on TCP {port}",
+            "macOS Application Firewall is enabled; bundle registration is deferred until ./vision deploy installs FRCVisionServer.app",
+            fix="run: ./vision deploy, then ./vision provision (or System Settings > Network > Firewall)",
+        )
     return _item_res(
         "macos.firewall",
         "warn",
@@ -1625,10 +1668,18 @@ def _mac_apply_firewall(req: Dict[str, Any], ctx: Dict[str, Any]) -> Optional[st
         return None
     p = run_cmd([fw_bin, "--getglobalstate"])
     out = (p.stdout + p.stderr).strip()
+    if p.returncode != 0:
+        return f"socketfilterfw --getglobalstate failed (exit {p.returncode}): {out}"
     if "State = 0" in out or "disabled" in out.lower():
         return None
     prefix = ctx.get("prefix") or "/opt/frc-vision"
     targets = _mac_firewall_target_paths(prefix)
+    if not targets:
+        log(
+            f"macOS Application Firewall is enabled, but no bundle exists under {prefix} yet; "
+            "deferring app firewall registration until after ./vision deploy"
+        )
+        return None
     for tgt in targets:
         p_add = run_cmd([fw_bin, "--add", tgt])
         if p_add.returncode != 0:
@@ -1799,21 +1850,71 @@ def _unlock_signing_keychain(user: str) -> Tuple[Optional[str], str]:
     return _unlock_signing_keychain_local(user)
 
 
+_IDENTITY_LINE_RE = re.compile(r'^\s*\d+\)\s+([0-9A-Fa-f]+)\s+"([^"]+)"')
+_SHA1_HEX_RE = re.compile(r"^[0-9A-Fa-f]{40}\Z")
+
+
+def _is_apple_issued_identity(identity: str) -> bool:
+    return any(identity.startswith(prefix) for prefix in APPLE_ISSUED_IDENTITY_PREFIXES)
+
+
+def _identity_output_matches(stdout: str, identity: str) -> bool:
+    want_sha1 = identity.upper() if (len(identity) == SHA1_HEX_LEN and _SHA1_HEX_RE.match(identity)) else ""
+    for line in stdout.splitlines():
+        m = _IDENTITY_LINE_RE.match(line)
+        if not m:
+            continue
+        sha1_hex, cn = m.group(1), m.group(2)
+        if cn == identity:
+            return True
+        if want_sha1 and sha1_hex.upper() == want_sha1:
+            return True
+    return False
+
+
 def _identity_exists_in_keychain(identity: str, kc_path: str = "") -> bool:
     argv_v = ["security", "find-identity", "-v", "-p", "codesigning"]
     if kc_path:
         argv_v.append(kc_path)
     p = run_cmd(argv_v, timeout=KEYCHAIN_CMD_TIMEOUT_S)
-    if p.returncode == 0 and f'"{identity}"' in p.stdout:
+    if p.returncode == 0 and _identity_output_matches(p.stdout, identity):
         return True
     if identity == DEFAULT_SIGN_IDENTITY_NAME or kc_path:
         argv_all = ["security", "find-identity", "-p", "codesigning"]
         if kc_path:
             argv_all.append(kc_path)
         p2 = run_cmd(argv_all, timeout=KEYCHAIN_CMD_TIMEOUT_S)
-        if p2.returncode == 0 and f'"{identity}"' in p2.stdout:
+        if p2.returncode == 0 and _identity_output_matches(p2.stdout, identity):
             return True
     return False
+
+
+def _find_signing_identity_local(user: str, target_id: str) -> Tuple[Optional[str], bool, str]:
+    """Locate a codesigning identity across default user keychains and the isolated signing keychain.
+
+    For custom identities (such as Apple Developer ID certificates installed in
+    login.keychain-db), check the default user keychain search list BEFORE the
+    dedicated frc-vision-signing.keychain-db so existing local signing keychains
+    never shadow Developer ID certs.
+    """
+    if target_id != DEFAULT_SIGN_IDENTITY_NAME:
+        if _identity_exists_in_keychain(target_id, ""):
+            return None, True, ""
+        unlock_err, unlocked_kc = _unlock_signing_keychain_local(user)
+        if unlock_err:
+            return unlock_err, False, ""
+        if unlocked_kc and _identity_exists_in_keychain(target_id, unlocked_kc):
+            return None, True, unlocked_kc
+        return None, False, ""
+
+    unlock_err, unlocked_kc = _unlock_signing_keychain_local(user)
+    if unlock_err:
+        return unlock_err, False, ""
+    if unlocked_kc and _identity_exists_in_keychain(target_id, unlocked_kc):
+        return None, True, unlocked_kc
+    if _identity_exists_in_keychain(target_id, ""):
+        return None, True, ""
+    return None, False, ""
 
 
 def _ensure_local_signing_identity_local(
@@ -1821,24 +1922,34 @@ def _ensure_local_signing_identity_local(
     identity_name: str = DEFAULT_SIGN_IDENTITY_NAME,
 ) -> Tuple[Optional[str], str, str]:
     kc_path, pw_path = _signing_keychain_paths(user)
+    if identity_name == DEFAULT_SIGN_IDENTITY_NAME:
+        kc_err = _check_regular_no_symlink(kc_path, "signing keychain")
+        if kc_err:
+            return kc_err, identity_name, ""
+        pw_err = _check_regular_no_symlink(pw_path, "signing passphrase file")
+        if pw_err:
+            return pw_err, identity_name, ""
+
+    find_err, found, found_kc = _find_signing_identity_local(user, identity_name)
+    if find_err:
+        return find_err, identity_name, ""
+    if found:
+        if found_kc and os.path.lexists(found_kc):
+            _fchmod_regular_nofollow(found_kc, MODE_FILE_PRIVATE, "signing keychain")
+        return None, identity_name, found_kc
+
+    if _is_apple_issued_identity(identity_name):
+        return (
+            f"Apple codesigning identity {identity_name!r} not found in user keychains; "
+            "install the certificate in the user's login keychain (or use sign_identity = 'auto' for a local signer)"
+        ), identity_name, ""
+
     kc_err = _check_regular_no_symlink(kc_path, "signing keychain")
     if kc_err:
         return kc_err, identity_name, ""
     pw_err = _check_regular_no_symlink(pw_path, "signing passphrase file")
     if pw_err:
         return pw_err, identity_name, ""
-
-    unlock_err, unlocked_kc = _unlock_signing_keychain_local(user)
-    if unlock_err:
-        return unlock_err, identity_name, ""
-
-    if _identity_exists_in_keychain(identity_name, unlocked_kc):
-        if unlocked_kc and os.path.lexists(unlocked_kc):
-            _fchmod_regular_nofollow(unlocked_kc, MODE_FILE_PRIVATE, "signing keychain")
-        return None, identity_name, unlocked_kc
-
-    if not unlocked_kc and _identity_exists_in_keychain(identity_name):
-        return None, identity_name, ""
 
     pw = _read_or_create_signing_passphrase(pw_path, user)
     home = user_home_dir(user)
@@ -1994,11 +2105,11 @@ def _mac_probe_signing(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, An
         except Exception as exc:
             return _item_res("macos.signing", "fail", str(exc), target_id)
     else:
-        unlock_err, kc_path = _unlock_signing_keychain_local(user)
-        if unlock_err:
-            return _item_res("macos.signing", "fail", unlock_err, target_id)
-        if _identity_exists_in_keychain(target_id, kc_path):
-            loc = kc_path or "user keychain"
+        find_err, found, found_kc = _find_signing_identity_local(user, target_id)
+        if find_err:
+            return _item_res("macos.signing", "fail", find_err, target_id)
+        if found:
+            loc = found_kc or "user keychain"
             return _item_res("macos.signing", "ok", f"{target_id} ({loc})")
     return _item_res(
         "macos.signing",
@@ -2015,8 +2126,6 @@ def _mac_apply_signing(req: Dict[str, Any], ctx: Dict[str, Any]) -> Optional[str
     if req_id == "-":
         return None
     target_id = DEFAULT_SIGN_IDENTITY_NAME if req_id in ("", "auto") else req_id
-    if target_id != DEFAULT_SIGN_IDENTITY_NAME and not _need_privilege_drop(ctx["user"]) and _identity_exists_in_keychain(target_id):
-        return None
     err, _, _ = ensure_local_signing_identity(
         ctx["user"],
         identity_name=target_id,
@@ -2280,9 +2389,19 @@ def verb_setup_build_host(req: Dict[str, Any]) -> Dict[str, Any]:
     if sysname == "Darwin":
         if not shutil.which("brew", path=env["PATH"]):
             log("Homebrew not found; installing Homebrew (requires sudo password once)...")
-            pv = run_cmd(["sudo", "-v"], timeout=None, capture=False)
-            if pv.returncode != 0:
-                return {"ok": False, "error": "sudo authentication failed before Homebrew install"}
+            pv_cached = run_cmd(["sudo", "-n", "-v"], timeout=CMD_DEFAULT_TIMEOUT_S)
+            if pv_cached.returncode != 0:
+                if not sys.stdin.isatty():
+                    return {
+                        "ok": False,
+                        "error": (
+                            "sudo authentication failed before Homebrew install "
+                            "(no interactive TTY available; re-run from an interactive terminal)"
+                        ),
+                    }
+                pv = run_cmd(["sudo", "-v"], timeout=None, capture=False)
+                if pv.returncode != 0:
+                    return {"ok": False, "error": "sudo authentication failed before Homebrew install"}
             brew_url = "https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh"
             env_brew = dict(env)
             env_brew["NONINTERACTIVE"] = "1"
@@ -2394,6 +2513,12 @@ def verb_apply(req: Dict[str, Any]) -> Dict[str, Any]:
     if not str(req.get("ssh_public_key") or "").strip():
         apply_ids.discard("ssh.remote_login")
         apply_ids.discard("ssh.authorized_keys")
+    if sysname == "Darwin" and not _mac_firewall_target_paths(ctx["prefix"]):
+        # Pre-deploy fresh host: no FRCVisionServer.app exists yet to register
+        # with socketfilterfw. Keep macos.firewall as an advisory warning until
+        # after ./vision deploy installs the bundle; real socketfilterfw errors
+        # still return status="fail" and fail Stage 2 closed.
+        apply_ids.discard("macos.firewall")
 
     non_net_fails = []
     for i in after["items"]:
@@ -3210,9 +3335,18 @@ def _codesign_macos_bundle(
         if eff_user:
             kc_cand, pw_cand = _signing_keychain_paths(eff_user)
             if os.path.isfile(kc_cand) and os.path.isfile(pw_cand):
-                unlock_err, kc_path = _unlock_signing_keychain(eff_user)
-                if unlock_err:
-                    return unlock_err, eff_identity
+                if eff_identity != DEFAULT_SIGN_IDENTITY_NAME and _identity_exists_in_keychain(eff_identity, ""):
+                    # Custom identity (e.g. Developer ID) lives in default user keychain;
+                    # do NOT restrict codesign to frc-vision-signing.keychain-db.
+                    kc_path = ""
+                else:
+                    unlock_err, unlocked_kc = _unlock_signing_keychain(eff_user)
+                    if unlock_err:
+                        return unlock_err, eff_identity
+                    if unlocked_kc and _identity_exists_in_keychain(eff_identity, unlocked_kc):
+                        kc_path = unlocked_kc
+                    else:
+                        kc_path = ""
 
     ent_path = ""
     try:
@@ -3722,6 +3856,12 @@ def verb_gate_and_restart(req: Dict[str, Any]) -> Dict[str, Any]:
 
     pre_pid = (gate.get("runtime") or {}).get("pid")
     _ensure_unlock_token(user)
+    try:
+        rotated_logs = _rotate_oversized_logs(prefix)
+        if rotated_logs:
+            log(f"rotated oversized log file(s) before restart: {', '.join(rotated_logs)}")
+    except OSError as exc:
+        log(f"warning: log rotation check failed: {exc}")
     sysname = host_os()
 
     if sysname == "Darwin":
@@ -3970,13 +4110,28 @@ def verb_verify_service(req: Dict[str, Any]) -> Dict[str, Any]:
             if rb.get("ok"):
                 out["rolled_back"] = True
                 if host_os() == "Darwin" or os.geteuid() == 0:
-                    out["rollback_restart"] = verb_gate_and_restart({
+                    rb_restart = verb_gate_and_restart({
                         "prefix": prefix,
                         "user": user,
                         "port": port,
                         "enable_boot": False,
                         "force": True,
                     })
+                    out["rollback_restart"] = rb_restart
+                    if rb_restart.get("ok"):
+                        rb_manifest = rb.get("manifest") or {}
+                        out["rollback_verify"] = verb_verify_service({
+                            "prefix": prefix,
+                            "user": user,
+                            "port": port,
+                            "expected_bundle_id": str(rb_manifest.get("bundle_id") or ""),
+                            "expected_binary_sha256": str(rb_manifest.get("binary_sha256") or ""),
+                            "allow_no_camera": True,
+                            "allow_no_nt": True,
+                            "auto_rollback": False,
+                            "pre_pid": rb_restart.get("pre_pid"),
+                            "timeout_s": min(timeout_s, DEFAULT_ROLLBACK_VERIFY_TIMEOUT_S),
+                        })
         return out
 
     if expected_bundle_id and (not manifest or manifest.get("bundle_id") != expected_bundle_id):
@@ -4058,30 +4213,230 @@ def verb_verify_service(req: Dict[str, Any]) -> Dict[str, Any]:
 
 # --- Logs & clean verbs ------------------------------------------------------
 
+def _read_log_tail(
+    path: str,
+    max_lines: int,
+    max_bytes: int = MAX_LOG_TAIL_BYTES,
+) -> Tuple[str, bool, int]:
+    """Read at most max_lines / max_bytes from the end of a regular log file without slurping."""
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise OSError(f"refusing symlink or non-regular log file {path}")
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise OSError(f"refusing non-regular log file {path}")
+        file_size = fst.st_size
+        if file_size <= 0:
+            return "", False, 0
+        with os.fdopen(fd, "rb") as f:
+            fd = -1  # Ownership transferred to file object.
+            pos = file_size
+            bytes_read = 0
+            chunks: List[bytes] = []
+            newline_count = 0
+            while pos > 0 and bytes_read < max_bytes and newline_count <= max_lines:
+                step = min(LOG_TAIL_READ_CHUNK_BYTES, pos, max_bytes - bytes_read)
+                pos -= step
+                f.seek(pos)
+                chunk = f.read(step)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                bytes_read += len(chunk)
+                newline_count += chunk.count(b"\n")
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    buf = b"".join(reversed(chunks))
+    hit_byte_cap = pos > 0 and bytes_read >= max_bytes and newline_count <= max_lines
+    if pos > 0:
+        first_nl = buf.find(b"\n")
+        if first_nl != -1:
+            buf = buf[first_nl + 1:]
+    text = buf.decode("utf-8", errors="replace")
+    tail_lines = text.splitlines(keepends=True)[-max_lines:]
+    return "".join(tail_lines), hit_byte_cap, file_size
+
+
+def _rotate_log_file(
+    path: str,
+    max_bytes: int = MAX_LOG_FILE_BYTES,
+    max_backups: int = MAX_ROTATED_LOG_BACKUPS,
+    backup_max_bytes: int = MAX_LOG_BACKUP_BYTES,
+    force: bool = False,
+) -> bool:
+    """Safely rotate an oversized regular log file via bounded copy + in-place ftruncate."""
+    if not os.path.lexists(path):
+        return False
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise OSError(f"refusing symlink or non-regular log file {path}")
+    file_size = st.st_size
+    if not force and file_size < max_bytes:
+        return False
+    if file_size <= 0:
+        return False
+
+    logs_dir = os.path.dirname(os.path.abspath(path))
+    base_name = os.path.basename(path)
+    dir_fd = _open_dir_nofollow(logs_dir)
+    try:
+        # Shift older regular backups .N-1 -> .N, dropping backups beyond max_backups.
+        if max_backups >= 1:
+            oldest_name = f"{base_name}.{max_backups}"
+            st_old = _stat_in_dir_nofollow(dir_fd, oldest_name)
+            if st_old is not None:
+                if stat.S_ISLNK(st_old.st_mode) or not stat.S_ISREG(st_old.st_mode):
+                    raise OSError(f"refusing non-regular rotated log {oldest_name}")
+                os.unlink(oldest_name, dir_fd=dir_fd)
+            for idx in range(max_backups - 1, 0, -1):
+                src_name = f"{base_name}.{idx}"
+                dst_name = f"{base_name}.{idx + 1}"
+                st_src = _stat_in_dir_nofollow(dir_fd, src_name)
+                if st_src is None:
+                    continue
+                if stat.S_ISLNK(st_src.st_mode) or not stat.S_ISREG(st_src.st_mode):
+                    raise OSError(f"refusing non-regular rotated log {src_name}")
+                os.rename(src_name, dst_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+
+            # Write bounded trailing slice to temp file and atomically publish as .1.
+            rfd = os.open(base_name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
+            try:
+                rfst = os.fstat(rfd)
+                if not stat.S_ISREG(rfst.st_mode):
+                    raise OSError(f"refusing non-regular log file {path}")
+                actual_size = rfst.st_size
+                start_offset = max(0, actual_size - backup_max_bytes)
+                tmp_name = f".{base_name}.rot.{secrets.token_hex(TMP_SUFFIX_BYTES)}"
+                cflags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+                tfd = os.open(tmp_name, cflags, MODE_FILE_PUBLIC, dir_fd=dir_fd)
+                try:
+                    os.fchmod(tfd, MODE_FILE_PUBLIC)
+                    with os.fdopen(rfd, "rb") as rf:
+                        rfd = -1
+                        with os.fdopen(tfd, "wb") as tf:
+                            tfd = -1
+                            if start_offset > 0:
+                                marker = (
+                                    f"[... truncated {start_offset} earlier bytes during log rotation ...]\n"
+                                ).encode("utf-8")
+                                tf.write(marker)
+                                rf.seek(start_offset)
+                            remaining = actual_size - start_offset
+                            while remaining > 0:
+                                chunk = rf.read(min(LOG_ROTATE_COPY_CHUNK_BYTES, remaining))
+                                if not chunk:
+                                    break
+                                tf.write(chunk)
+                                remaining -= len(chunk)
+                            tf.flush()
+                            os.fsync(tf.fileno())
+                    os.rename(tmp_name, f"{base_name}.1", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                except Exception:
+                    if tfd >= 0:
+                        os.close(tfd)
+                    try:
+                        os.unlink(tmp_name, dir_fd=dir_fd)
+                    except OSError:
+                        pass
+                    raise
+            finally:
+                if rfd >= 0:
+                    os.close(rfd)
+
+        # Truncate active log file in-place so open O_APPEND launchd/systemd FDs remain valid.
+        wfd = os.open(base_name, os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
+        try:
+            wfst = os.fstat(wfd)
+            if not stat.S_ISREG(wfst.st_mode):
+                raise OSError(f"refusing non-regular log file {path}")
+            os.ftruncate(wfd, 0)
+        finally:
+            os.close(wfd)
+    finally:
+        os.close(dir_fd)
+    return True
+
+
+def _rotate_oversized_logs(
+    prefix: str,
+    max_bytes: int = MAX_LOG_FILE_BYTES,
+    max_backups: int = MAX_ROTATED_LOG_BACKUPS,
+    backup_max_bytes: int = MAX_LOG_BACKUP_BYTES,
+    force: bool = False,
+) -> List[str]:
+    logs_dir = os.path.join(prefix, "logs")
+    if not os.path.isdir(logs_dir) or os.path.islink(logs_dir):
+        return []
+    rotated: List[str] = []
+    for name in LOG_STREAM_FILENAMES:
+        p = os.path.join(logs_dir, name)
+        if _rotate_log_file(
+            p,
+            max_bytes=max_bytes,
+            max_backups=max_backups,
+            backup_max_bytes=backup_max_bytes,
+            force=force,
+        ):
+            rotated.append(name)
+    return rotated
+
+
 def verb_logs(req: Dict[str, Any]) -> Dict[str, Any]:
     prefix = validate_prefix(req.get("prefix") or "/opt/frc-vision")
     lines = max(
         MIN_LOG_TAIL_LINES,
         min(MAX_LOG_TAIL_LINES, int(req.get("lines") or DEFAULT_LOG_TAIL_LINES)),
     )
+    do_rotate = bool(req.get("rotate", False))
     logs_dir = os.path.join(prefix, "logs")
+    rotated: List[str] = []
+    if do_rotate:
+        rotated = _rotate_oversized_logs(prefix, force=True)
+
     out: Dict[str, str] = {}
-    for name in ("vision_server.out.log", "vision_server.err.log"):
+    sizes_bytes: Dict[str, int] = {}
+    truncated_by_byte_cap: Dict[str, bool] = {}
+    oversized_files: Dict[str, int] = {}
+    for name in LOG_STREAM_FILENAMES:
         p = os.path.join(logs_dir, name)
-        if os.path.isfile(p):
+        if os.path.lexists(p):
             try:
-                with open(p, encoding="utf-8", errors="replace") as f:
-                    all_lines = f.readlines()
-                out[name] = "".join(all_lines[-lines:])
+                tail_text, capped, size_bytes = _read_log_tail(p, lines, max_bytes=MAX_LOG_TAIL_BYTES)
+                out[name] = tail_text
+                sizes_bytes[name] = size_bytes
+                truncated_by_byte_cap[name] = capped
+                if size_bytes >= MAX_LOG_FILE_BYTES:
+                    oversized_files[name] = size_bytes
             except OSError as exc:
                 out[name] = f"<unreadable: {exc}>"
+                sizes_bytes[name] = 0
+                truncated_by_byte_cap[name] = False
         else:
             out[name] = ""
-    return {"ok": True, "logs_dir": logs_dir, "files": out}
+            sizes_bytes[name] = 0
+            truncated_by_byte_cap[name] = False
+    return {
+        "ok": True,
+        "logs_dir": logs_dir,
+        "files": out,
+        "sizes_bytes": sizes_bytes,
+        "truncated_by_byte_cap": truncated_by_byte_cap,
+        "oversized_files": oversized_files,
+        "rotated": rotated,
+    }
 
 
 def verb_clean(req: Dict[str, Any]) -> Dict[str, Any]:
-    """Prune old bundles (keeping current, previous, and newest --keep N) and build/Bazel caches.
+    """Prune old bundles (keeping current, previous, and newest --keep N).
+
+    Preserves offline pit build/Bazel caches (~/.cache/frc-vision-remote-build
+    and ~/.cache/frc-vision-bazel-disk) by default (and when keep_cache or
+    bundles_only is set) so offline --nofetch competition deploys keep working.
+    Pass include_cache=True to explicitly remove offline build/Bazel caches.
 
     NEVER deletes <prefix>/config, <prefix>/logs, or <prefix>/recordings.
     """
@@ -4091,6 +4446,11 @@ def verb_clean(req: Dict[str, Any]) -> Dict[str, Any]:
         int(req.get("keep") or DEFAULT_CLEAN_KEEP_BUNDLES),
     )
     apply_del = bool(req.get("apply"))
+    include_cache = bool(req.get("include_cache", False))
+    keep_cache = bool(req.get("keep_cache", False))
+    bundles_only = bool(req.get("bundles_only", False))
+    if include_cache and (keep_cache or bundles_only):
+        raise ValueError("cannot combine include_cache with keep_cache or bundles_only")
 
     bundles_dir = os.path.join(prefix, "bundles")
     protected = set()
@@ -4117,17 +4477,27 @@ def verb_clean(req: Dict[str, Any]) -> Dict[str, Any]:
             continue
         prune_bundles.append({"path": bpath, "bytes": dir_size_bytes(bpath)})
 
-    cache_paths = [
+    offline_cache_paths = [
         _resolve_home_rel(".cache/frc-vision-remote-build", "remote_build"),
         _resolve_home_rel(".cache/frc-vision-bazel-disk", "bazel_disk"),
     ]
-    agent_dir = _resolve_home_rel(".cache/frc-vision", "agent_dir")
-    self_real = os.path.realpath(__file__) if "__file__" in globals() else ""
-    if os.path.isdir(agent_dir):
-        for entry in os.scandir(agent_dir):
-            if entry.name.startswith("agent-") and entry.name.endswith(".py"):
-                if os.path.realpath(entry.path) != self_real:
-                    cache_paths.append(entry.path)
+    cache_paths: List[str] = []
+    preserved_caches: List[Dict[str, Any]] = []
+    if include_cache:
+        cache_paths.extend(offline_cache_paths)
+    else:
+        for cp in offline_cache_paths:
+            if os.path.exists(cp):
+                preserved_caches.append({"path": cp, "bytes": dir_size_bytes(cp)})
+
+    if not bundles_only:
+        agent_dir = _resolve_home_rel(".cache/frc-vision", "agent_dir")
+        self_real = os.path.realpath(__file__) if "__file__" in globals() else ""
+        if os.path.isdir(agent_dir):
+            for entry in os.scandir(agent_dir):
+                if entry.name.startswith("agent-") and entry.name.endswith(".py"):
+                    if os.path.realpath(entry.path) != self_real:
+                        cache_paths.append(entry.path)
 
     cache_targets: List[Dict[str, Any]] = []
     for cp in cache_paths:
@@ -4149,6 +4519,7 @@ def verb_clean(req: Dict[str, Any]) -> Dict[str, Any]:
         "applied": apply_del,
         "bundles": prune_bundles,
         "cache_targets": cache_targets,
+        "preserved_caches": preserved_caches,
         "total_bytes": total_bytes,
         "removed": removed,
         "preserved": [
@@ -4252,13 +4623,13 @@ def _handle_user_op_json(op: str, payload: Any) -> int:
         elif op == "probe-signing":
             user = validate_user(str(payload["user"]))
             target_id = str(payload["target_id"])
-            err, kc_path = _unlock_signing_keychain_local(user)
+            err, found, found_kc = _find_signing_identity_local(user, target_id)
             if err:
                 out["err"] = err
                 out["found"] = False
             else:
-                out["found"] = _identity_exists_in_keychain(target_id, kc_path)
-                out["loc"] = kc_path or "user keychain"
+                out["found"] = found
+                out["loc"] = found_kc or "user keychain"
         elif op == "apply-authorized-key":
             user = validate_user(str(payload["user"]))
             _apply_authorized_key_local(user, str(payload["pubkey"]))
@@ -4321,8 +4692,56 @@ def run_stdin_framed(verb: str, req: Any, agent_source: str = "") -> int:
     return 0 if res.get("ok") else 1
 
 
+def _run_tty_verb(verb: str, req_path: str, res_path: str) -> int:
+    """Execute one non-root agent verb attached to an interactive TTY and write result JSON."""
+    res_abs = os.path.abspath(res_path)
+    res_dir = os.path.dirname(res_abs)
+    res_name = os.path.basename(res_abs)
+    try:
+        req_abs = os.path.abspath(req_path)
+        req_st = os.lstat(req_abs)
+        if stat.S_ISLNK(req_st.st_mode) or not stat.S_ISREG(req_st.st_mode):
+            raise RuntimeError(f"refusing symlink or non-regular request file {req_abs}")
+        rfd = os.open(req_abs, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(rfd, "r", encoding="utf-8") as rf:
+            req = json.load(rf)
+        if verb not in VERBS:
+            raise ValueError(f"unknown verb {verb!r}")
+        if not isinstance(req, dict):
+            raise ValueError("request payload must be a JSON object")
+        res = VERBS[verb](req)
+    except Exception as exc:
+        res = {"ok": False, "error": str(exc)}
+
+    try:
+        dir_fd = _open_dir_nofollow(res_dir)
+    except OSError as exc:
+        log(f"refusing symlink or inaccessible result directory {res_dir}: {exc}")
+        return 1
+    try:
+        st_existing = _stat_in_dir_nofollow(dir_fd, res_name)
+        if st_existing is not None:
+            log(f"refusing pre-existing or symlink result path {res_abs}")
+            return 1
+        cflags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+        wfd = os.open(res_name, cflags, MODE_FILE_PRIVATE, dir_fd=dir_fd)
+        os.fchmod(wfd, MODE_FILE_PRIVATE)
+        with os.fdopen(wfd, "w", encoding="utf-8") as wf:
+            wf.write(json.dumps(res, sort_keys=True) + "\n")
+            wf.flush()
+            os.fsync(wf.fileno())
+    except OSError as exc:
+        log(f"failed writing tty agent result {res_abs}: {exc}")
+        return 1
+    finally:
+        os.close(dir_fd)
+    return 0 if res.get("ok") else 1
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     args_list = sys.argv[1:] if argv is None else argv
+    if len(args_list) == 4 and args_list[0] == "_run-tty":
+        return _run_tty_verb(args_list[1], args_list[2], args_list[3])
     if len(args_list) >= 2 and args_list[0] == "_user-op":
         return _handle_user_op_cli(args_list[1])
     if len(args_list) >= 3 and args_list[0] == "_rollback-network":

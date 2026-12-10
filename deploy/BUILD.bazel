@@ -98,5 +98,9 @@ sh_test(
         "//core/capture:BUILD.bazel",
         "//server:BUILD.bazel",
         "//third_party:BUILD.bazel",
-    ],
+        "//third_party:apriltag.BUILD.bazel",
+    ] + glob(
+        ["*.bzl"],
+        allow_empty = True,
+    ),
 )

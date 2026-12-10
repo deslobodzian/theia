@@ -96,7 +96,7 @@ bool DecodeAndSolve(const FieldLayout& layout, std::span<const uint8_t> packet,
 - **Numeric hygiene**: Validate `std::isfinite` on every geometry, extrinsics, pose, covariance, gyro, and parsed JSON floating-point value before use or publication.
 - **Locking discipline**:
   - Never hold mutexes across blocking I/O, full-frame pixel scans/BFS loops, GPU detector rebuilds, or `Detect()`/pose solves (model: `VisionPipeline::config_mu_` in `core/detector.hpp`; snapshot config under lock before processing).
-  - Preserve `VisionServer`'s strict lock hierarchy: `http_workers_mu_ -> ws_mu_ -> rescan_mu_ -> config_save_mu_ -> fault_mu_ -> nt4_health_mu_ -> config_mu_ -> cam->mu` (`server/vision_server.hpp`).
+  - Preserve `VisionServer`'s strict lock hierarchy: `http_workers_mu_ -> ws_mu_ -> match_lock_gate_mu_ -> rescan_mu_ -> config_save_mu_ -> fault_mu_ -> nt4_health_mu_ -> config_mu_ -> cam->mu -> CalibrationSession::mu_` (`server/vision_server.hpp`, `core/calibration_session.hpp`).
   - Never issue IOKit EP0 UVC control transfers during periodic macOS camera enumeration (`core/capture/avfoundation_source.mm`).
 
 ---

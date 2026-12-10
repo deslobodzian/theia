@@ -57,6 +57,7 @@ IFACE_RE = re.compile(r"^[A-Za-z0-9 ._/-]{1,64}\Z")
 SAFE_PATH_RE = re.compile(r"^[A-Za-z0-9._/+:-]+\Z")
 LAYOUT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.json\Z")
 SIGN_ID_RE = re.compile(r"^[A-Za-z0-9 .,:_()/@+-]{1,128}\Z")
+PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 
 KNOWN_SECTIONS: dict[str, set[str]] = {
     "robot": {"team"},
@@ -77,6 +78,7 @@ KNOWN_SECTIONS: dict[str, set[str]] = {
         "disk_cache_max_gb",
     },
 }
+KNOWN_PROFILE_KEYS: set[str] = KNOWN_SECTIONS["vision_host"] | KNOWN_SECTIONS["robot"]
 
 # Ports, TCP bounds, and FRC team limits (shared with local_dev where overlapping).
 DEFAULT_HTTP_PORT = local_dev.DEFAULT_HTTP_PORT
@@ -101,6 +103,7 @@ SSH_CONST_CMD_TIMEOUT_S = 30.0
 SSH_CONFIG_RESOLVE_TIMEOUT_S = 5.0
 SUDO_NONINTERACTIVE_CHECK_TIMEOUT_S = 10.0
 AGENT_DEFAULT_TIMEOUT_S = 180.0
+AGENT_TTY_STAGE_TIMEOUT_S = 30.0
 AGENT_APPLY_TIMEOUT_S = 300.0
 AGENT_SERVICE_OP_TIMEOUT_S = 60.0
 DEFAULT_VERIFY_SERVICE_TIMEOUT_S = 15.0
@@ -278,6 +281,12 @@ def validate_sign_identity(val: str) -> str:
     return val
 
 
+def validate_profile_name(name: str) -> str:
+    if not isinstance(name, str) or not PROFILE_NAME_RE.match(name):
+        raise ValueError(f"invalid profile name {name!r}: expected [A-Za-z0-9][A-Za-z0-9_-]{{0,63}}")
+    return name
+
+
 # --- Local subnet check before Stage 4 --network -----------------------------
 
 def _local_ipv4_networks() -> list[ipaddress.IPv4Network]:
@@ -331,15 +340,35 @@ def _check_local_subnet_reachable(target_ip: str, target_mask: str) -> None:
 
 # --- Strict TOML parser (Python 3.14 stdlib tomllib) -------------------------
 
-def parse_deploy_toml(text: str) -> dict[str, dict[str, bool | int | str]]:
+def parse_deploy_toml(text: str) -> dict[str, Any]:
     try:
         raw = tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
         raise ValueError(f"deploy.toml: {exc}") from exc
-    root: dict[str, dict[str, bool | int | str]] = {}
+    root: dict[str, Any] = {}
     for sec, kv in raw.items():
         if not isinstance(kv, dict):
             raise ValueError(f"deploy.toml: key {sec!r} outside section")
+        if sec == "profiles":
+            profiles_map: dict[str, dict[str, bool | int | str]] = {}
+            for prof_name, prof_kv in kv.items():
+                if not isinstance(prof_kv, dict):
+                    raise ValueError(
+                        f"deploy.toml: expected table [profiles.{prof_name}], "
+                        f"got {type(prof_kv).__name__}"
+                    )
+                validate_profile_name(prof_name)
+                prof_entries: dict[str, bool | int | str] = {}
+                for k, val in prof_kv.items():
+                    if not isinstance(val, (bool, int, str)):
+                        raise ValueError(
+                            f"deploy.toml: unsupported value type for [profiles.{prof_name}].{k}: "
+                            f"{type(val).__name__}"
+                        )
+                    prof_entries[k] = val
+                profiles_map[prof_name] = prof_entries
+            root["profiles"] = profiles_map
+            continue
         section_map: dict[str, bool | int | str] = {}
         for k, val in kv.items():
             if not isinstance(val, (bool, int, str)):
@@ -352,13 +381,24 @@ def parse_deploy_toml(text: str) -> dict[str, dict[str, bool | int | str]]:
     return root
 
 
-def load_deploy_toml(repo_dir: str) -> tuple[dict[str, dict[str, bool | int | str]], str]:
+def load_deploy_toml(repo_dir: str) -> tuple[dict[str, Any], str]:
     path = os.path.join(repo_dir, "deploy.toml")
     if not os.path.isfile(path):
         return {}, path
     with open(path, encoding="utf-8") as f:
         data = parse_deploy_toml(f.read())
     for sec, kv in data.items():
+        if sec == "profiles":
+            if not isinstance(kv, dict):
+                raise ValueError(f"{path}: [profiles] must contain named profile tables")
+            for prof_name, prof_kv in kv.items():
+                validate_profile_name(prof_name)
+                if not isinstance(prof_kv, dict):
+                    raise ValueError(f"{path}: [profiles.{prof_name}] must be a table")
+                for k in prof_kv:
+                    if k not in KNOWN_PROFILE_KEYS:
+                        raise ValueError(f"{path}: unknown key [profiles.{prof_name}].{k}")
+            continue
         if sec not in KNOWN_SECTIONS or not isinstance(kv, dict):
             raise ValueError(f"{path}: unknown section [{sec}]")
         for k in kv:
@@ -371,10 +411,27 @@ def resolve_config(
     repo_dir: str,
     host_override: str | None = None,
     sign_override: str | None = None,
+    profile: str | None = None,
 ) -> dict[str, Any]:
     raw, toml_path = load_deploy_toml(repo_dir)
-    r_sec = raw.get("robot", {})
-    v_sec = raw.get("vision_host", {})
+    r_sec = dict(raw.get("robot", {}))
+    v_sec = dict(raw.get("vision_host", {}))
+    profiles = raw.get("profiles", {})
+
+    profile_name = ""
+    if profile is not None:
+        profile_name = validate_profile_name(profile)
+        if profile_name not in profiles:
+            avail = ", ".join(sorted(profiles)) or "none"
+            raise ValueError(
+                f"{toml_path}: unknown profile {profile_name!r} (available: {avail})"
+            )
+        p_sec = profiles[profile_name]
+        for k, val in p_sec.items():
+            if k in KNOWN_SECTIONS["robot"]:
+                r_sec[k] = val
+            else:
+                v_sec[k] = val
 
     team = validate_team(r_sec["team"]) if "team" in r_sec else None
     configured_addr = str(v_sec.get("address") or "")
@@ -406,14 +463,21 @@ def resolve_config(
     sign_identity = validate_sign_identity(
         sign_override if sign_override is not None else (str(raw_sign) if raw_sign is not None else "auto")
     )
-    build_host = bool(v_sec.get("build_host", True))
-    disk_cache_max_gb = int(v_sec.get("disk_cache_max_gb", DEFAULT_DISK_CACHE_MAX_GB))
+    raw_build_host = v_sec.get("build_host", True)
+    if not isinstance(raw_build_host, bool):
+        raise ValueError(f"{toml_path}: invalid build_host {raw_build_host!r}: expected bool")
+    build_host = raw_build_host
+    raw_cache_gb = v_sec.get("disk_cache_max_gb", DEFAULT_DISK_CACHE_MAX_GB)
+    if isinstance(raw_cache_gb, bool) or not isinstance(raw_cache_gb, int):
+        raise ValueError(f"{toml_path}: invalid disk_cache_max_gb {raw_cache_gb!r}: expected int")
+    disk_cache_max_gb = raw_cache_gb
     if not (MIN_DISK_CACHE_MAX_GB <= disk_cache_max_gb <= MAX_DISK_CACHE_MAX_GB):
         raise ValueError(f"{toml_path}: invalid disk_cache_max_gb {disk_cache_max_gb}")
 
     return {
         "toml_path": toml_path,
         "raw": raw,
+        "profile": profile_name,
         "team": team,
         "address": address,
         "static_ip": static_ip,
@@ -553,6 +617,58 @@ _REMOTE_STDIN_LOADER = (
     "sys.exit(ns['run_stdin_framed'](sys.argv[1],json.loads(rb.decode('utf-8')),ab.decode('utf-8')))\n"
 )
 
+REMOTE_TTY_STAGE_DIR_PREFIX = "frc-vision-tty-"
+REMOTE_TTY_STAGE_MARKER = "FRC_AGENT_TTY_DIR_V1 "
+
+_REMOTE_TTY_STAGE_LOADER = (
+    "import os,sys,tempfile\n"
+    "def _rx(n):\n"
+    " b=bytearray()\n"
+    " while len(b)<n:\n"
+    "  c=sys.stdin.buffer.read(n-len(b))\n"
+    "  if not c:raise EOFError('truncated stage stdin')\n"
+    "  b.extend(c)\n"
+    " return bytes(b)\n"
+    "h=sys.stdin.buffer.readline().decode('ascii').split()\n"
+    "assert len(h)==3 and h[0]=='FRC_AGENT_STDIN_V1','bad stage framing'\n"
+    "ab=_rx(int(h[1]));rb=_rx(int(h[2]))\n"
+    f"td=tempfile.mkdtemp(prefix={REMOTE_TTY_STAGE_DIR_PREFIX!r})\n"
+    "os.chmod(td,0o700)\n"
+    "for fn,data in (('agent.py',ab),('req.json',rb)):\n"
+    " fd=os.open(os.path.join(td,fn),os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)\n"
+    " with os.fdopen(fd,'wb') as f:f.write(data)\n"
+    f"sys.stdout.write({REMOTE_TTY_STAGE_MARKER!r}+td+'\\n')\n"
+)
+
+_REMOTE_TTY_COLLECT_LOADER = (
+    "import os,shutil,stat,sys\n"
+    "td=sys.argv[1]\n"
+    f"if (not td.startswith('/') or '..' in td.split('/') or not os.path.basename(td).startswith({REMOTE_TTY_STAGE_DIR_PREFIX!r})):\n"
+    " sys.stderr.write('refusing unsafe tty stage dir\\n');sys.exit(2)\n"
+    "if not os.path.lexists(td):sys.exit(0)\n"
+    "st_d=os.lstat(td)\n"
+    "if stat.S_ISLNK(st_d.st_mode) or not stat.S_ISDIR(st_d.st_mode):\n"
+    " sys.stderr.write('refusing symlink or non-directory tty stage dir\\n');sys.exit(2)\n"
+    "rp=os.path.join(td,'res.json')\n"
+    "try:\n"
+    " try:\n"
+    "  fd=os.open(rp,os.O_RDONLY|getattr(os,'O_NOFOLLOW',0))\n"
+    " except OSError:\n"
+    "  fd=-1\n"
+    " if fd>=0:\n"
+    "  try:\n"
+    "   if stat.S_ISREG(os.fstat(fd).st_mode):\n"
+    "    with os.fdopen(fd,'rb') as f:\n"
+    "     fd=-1\n"
+    "     sys.stdout.buffer.write(f.read())\n"
+    "  finally:\n"
+    "   if fd>=0:os.close(fd)\n"
+    "finally:\n"
+    " shutil.rmtree(td,ignore_errors=True)\n"
+)
+
+AGENT_VERB_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}\Z")
+
 
 def _build_framed_agent_stdin(agent_bytes: bytes, payload: dict[str, Any]) -> bytes:
     req_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -654,6 +770,114 @@ class SshSession:
             info["filevault"] = (fv.stdout or fv.stderr).strip()
         return info
 
+    def _call_agent_tty(
+        self,
+        verb: str,
+        agent_bytes: bytes,
+        payload: dict[str, Any],
+        timeout: float | None = AGENT_DEFAULT_TIMEOUT_S,
+    ) -> dict[str, Any]:
+        """Run a non-root agent verb attached to the local interactive TTY via ssh -tt.
+
+        Stages vision_agent.py + request JSON into a private 0700 ephemeral temp
+        directory (never ~/.cache/frc-vision and never under sudo), executes the
+        verb with inherited terminal stdio so interactive prompts (such as
+        Homebrew's `sudo -v`) have a real controlling PTY, then collects the
+        private 0600 result JSON and removes the temp directory in a finally block.
+        """
+        if not AGENT_VERB_RE.match(verb):
+            raise ValueError(f"invalid agent verb {verb!r}")
+        stdin_bytes = _build_framed_agent_stdin(agent_bytes, payload)
+        stage_argv = ["/usr/bin/python3", "-c", _REMOTE_TTY_STAGE_LOADER]
+        stage_cmd = ["ssh"] + self.ssh_opts() + ["--", self.target, _quote_remote_argv(stage_argv)]
+        self._opened = True
+        stage_proc = subprocess.run(
+            stage_cmd,
+            input=stdin_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=AGENT_TTY_STAGE_TIMEOUT_S,
+        )
+        stage_out = (stage_proc.stdout or b"").decode("utf-8", errors="replace").strip()
+        stage_err = (stage_proc.stderr or b"").decode("utf-8", errors="replace").strip()
+        if stage_proc.returncode != 0 or not stage_out:
+            return {
+                "ok": False,
+                "error": f"failed to stage interactive agent ({verb}) (exit {stage_proc.returncode})"
+                + (f": {stage_err}" if stage_err else ""),
+            }
+        marker_lines = [
+            ln[len(REMOTE_TTY_STAGE_MARKER):].strip()
+            for ln in stage_out.splitlines()
+            if ln.startswith(REMOTE_TTY_STAGE_MARKER)
+        ]
+        if len(marker_lines) != 1:
+            return {
+                "ok": False,
+                "error": (
+                    f"remote stage did not return a unique {REMOTE_TTY_STAGE_MARKER.strip()} marker "
+                    f"(got {len(marker_lines)} match(es))"
+                ),
+            }
+        remote_dir = marker_lines[0]
+        if (
+            not remote_dir.startswith("/")
+            or ".." in remote_dir.split("/")
+            or not SAFE_PATH_RE.match(remote_dir)
+            or not os.path.basename(remote_dir).startswith(REMOTE_TTY_STAGE_DIR_PREFIX)
+        ):
+            return {
+                "ok": False,
+                "error": f"remote stage returned unsafe directory path {remote_dir!r}",
+            }
+
+        res_bytes = b""
+        collect_err = ""
+        run_rc = 1
+        try:
+            run_argv = [
+                "/usr/bin/python3",
+                f"{remote_dir}/agent.py",
+                "_run-tty",
+                verb,
+                f"{remote_dir}/req.json",
+                f"{remote_dir}/res.json",
+            ]
+            run_cmd = ["ssh", "-tt"] + self.ssh_opts() + ["--", self.target, _quote_remote_argv(run_argv)]
+            run_proc = subprocess.run(run_cmd, timeout=timeout)
+            run_rc = run_proc.returncode
+        finally:
+            collect_argv = ["/usr/bin/python3", "-c", _REMOTE_TTY_COLLECT_LOADER, remote_dir]
+            collect_cmd = ["ssh"] + self.ssh_opts() + ["--", self.target, _quote_remote_argv(collect_argv)]
+            try:
+                collect_proc = subprocess.run(
+                    collect_cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=AGENT_TTY_STAGE_TIMEOUT_S,
+                )
+                res_bytes = collect_proc.stdout or b""
+                collect_err = (collect_proc.stderr or b"").decode("utf-8", errors="replace").strip()
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                collect_err = str(exc)
+
+        stdout_text = res_bytes.decode("utf-8", errors="replace")
+        if not stdout_text.strip():
+            return {
+                "ok": False,
+                "error": f"remote agent ({verb}) exited {run_rc} without writing result"
+                + (f": {collect_err}" if collect_err else ""),
+            }
+        try:
+            data = json.loads(stdout_text)
+        except ValueError as exc:
+            err_detail = collect_err or stdout_text.strip()
+            return {
+                "ok": False,
+                "error": f"remote agent ({verb}) returned invalid JSON ({exc}): {err_detail}",
+            }
+        return data if isinstance(data, dict) else {"ok": False, "error": "non-object agent result"}
+
     def call_agent(
         self,
         verb: str,
@@ -663,10 +887,15 @@ class SshSession:
         tty_if_interactive: bool = False,
         stream_output: bool = False,
     ) -> dict[str, Any]:
-        del tty_if_interactive
         agent_src = _agent_source_path()
         with open(agent_src, "rb") as f:
             agent_bytes = f.read()
+
+        # Never execute a user-staged temp file under sudo; use ephemeral TTY
+        # staging only for interactive non-root verbs that need a real PTY.
+        if tty_if_interactive and not use_sudo and sys.stdin.isatty():
+            return self._call_agent_tty(verb, agent_bytes, payload, timeout=timeout)
+
         stdin_bytes = _build_framed_agent_stdin(agent_bytes, payload)
 
         py_cmd = ["/usr/bin/python3", "-c", _REMOTE_STDIN_LOADER, verb]
@@ -795,7 +1024,7 @@ def check_local_binary_arch(binary_path: str, target_os: str, target_arch: str) 
             raise RuntimeError(f"{binary_path} ELF arch != {target_arch}; use --mode remote-build")
 
 
-def ensure_web_dist_built(repo_dir: str, skip_web: bool) -> str:
+def ensure_web_dist_built(repo_dir: str, skip_web: bool, nofetch: bool = False) -> str:
     web_dir = os.path.join(repo_dir, "web")
     dist_dir = os.path.join(web_dir, "dist")
     index_html = os.path.join(dist_dir, "index.html")
@@ -810,9 +1039,20 @@ def ensure_web_dist_built(repo_dir: str, skip_web: bool) -> str:
             return dist_dir
         raise RuntimeError("pnpm not found on PATH and web/dist/index.html is missing; install pnpm or pass --skip-web after building web/dist")
     if not os.path.isdir(os.path.join(web_dir, "node_modules")):
-        say("installing web UI dependencies (pnpm install --frozen-lockfile)...")
-        p_in = subprocess.run([pnpm, "install", "--frozen-lockfile"], cwd=web_dir)
+        install_cmd = [pnpm, "install", "--frozen-lockfile"] + (["--offline"] if nofetch else [])
+        say(f"installing web UI dependencies (pnpm {' '.join(install_cmd[1:])})...")
+        p_in = subprocess.run(install_cmd, cwd=web_dir)
         if p_in.returncode != 0:
+            if nofetch:
+                hint = (
+                    "pass --skip-web to reuse existing web/dist or run pnpm install while online"
+                    if os.path.isfile(index_html)
+                    else "run pnpm install while online before offline --nofetch deploys"
+                )
+                raise RuntimeError(
+                    f"offline pnpm install --frozen-lockfile --offline failed in {web_dir} "
+                    f"(exit {p_in.returncode}); {hint}"
+                )
             raise RuntimeError(f"pnpm install failed in {web_dir} (exit {p_in.returncode})")
     say("building zero-CDN web UI (pnpm build)...")
     p_b = subprocess.run([pnpm, "build"], cwd=web_dir)
@@ -1034,13 +1274,73 @@ def _select_deploy_mode(requested_mode: str, target_os: str, target_arch: str) -
     return "remote-build"
 
 
+def _resolve_profile_arg(args: argparse.Namespace) -> str | None:
+    global_prof = getattr(args, "global_profile", None)
+    sub_prof = getattr(args, "profile", None)
+    if global_prof and sub_prof and global_prof != sub_prof:
+        raise ValueError(f"conflicting --profile values: {global_prof!r} vs {sub_prof!r}")
+    return sub_prof or global_prof
+
+
+def _host_section_for_cfg(cfg: dict[str, Any]) -> str:
+    return f"profiles.{cfg['profile']}" if cfg.get("profile") else "vision_host"
+
+
+def _verify_rolled_back_service(
+    ssh: SshSession,
+    cfg: dict[str, Any],
+    eff_user: str,
+    rb_manifest: dict[str, Any],
+    rb_pre_pid: Any,
+) -> dict[str, Any]:
+    """Verify the rolled-back service comes back alive and serving the previous bundle."""
+    return ssh.call_agent(
+        "verify-service",
+        {
+            "prefix": cfg["prefix"],
+            "user": eff_user,
+            "port": cfg["port"],
+            "expected_bundle_id": str(rb_manifest.get("bundle_id") or ""),
+            "expected_binary_sha256": str(rb_manifest.get("binary_sha256") or ""),
+            "expected_nt_address": _expected_nt_address(cfg),
+            "allow_no_camera": True,
+            "allow_no_nt": True,
+            "auto_rollback": False,
+            "pre_pid": rb_pre_pid,
+            "timeout_s": DEFAULT_VERIFY_SERVICE_TIMEOUT_S,
+        },
+        use_sudo=False,
+        timeout=AGENT_VERIFY_RPC_TIMEOUT_S,
+    )
+
+
+def _report_rollback_health(
+    reason_prefix: str,
+    rb_current: str,
+    rb_verify: dict[str, Any] | None,
+) -> None:
+    if isinstance(rb_verify, dict):
+        if rb_verify.get("ok"):
+            fail(f"{reason_prefix}; rolled back to {rb_current} (service health verified)")
+            unv = [str(r) for r in (rb_verify.get("unverified_reasons") or []) if r]
+            if unv:
+                warn("rollback health note: " + "; ".join(unv))
+        else:
+            fail(
+                f"CRITICAL: {reason_prefix}; rolled back to {rb_current}, "
+                f"but rolled-back service health check FAILED: {rb_verify.get('error') or 'unknown error'}"
+            )
+    else:
+        fail(f"{reason_prefix}; rolled back to {rb_current}")
+
+
 # --- Verb handlers -----------------------------------------------------------
 
 def cmd_provision(args: argparse.Namespace, repo_dir: str) -> int:
-    cfg = resolve_config(repo_dir, host_override=args.host)
+    cfg = resolve_config(repo_dir, host_override=args.host, profile=_resolve_profile_arg(args))
     if not cfg["address"]:
         cfg["address"] = require_fact(
-            cfg, "vision_host", "address", "Vision host IP or SSH host", "10.0.0.253", validate_host
+            cfg, _host_section_for_cfg(cfg), "address", "Vision host IP or SSH host", "10.0.0.253", validate_host
         )
     build_host = bool(args.build_host or cfg["build_host"])
     do_network = bool(args.network)
@@ -1052,8 +1352,9 @@ def cmd_provision(args: argparse.Namespace, repo_dir: str) -> int:
     target = _ssh_target(cfg)
     eff_user, orig_bare_host = _split_user_host(target, cfg["ssh_user"])
 
+    prof_tag = f" [profile={cfg['profile']}]" if cfg.get("profile") else ""
     plan = [
-        f"Target vision host: {target} (prefix {cfg['prefix']}, port {cfg['port']})",
+        f"Target vision host: {target}{prof_tag} (prefix {cfg['prefix']}, port {cfg['port']})",
         "Stage 0: constant-command preflight (OS, arch, Xcode CLT, FileVault)",
     ]
     if build_host:
@@ -1254,10 +1555,15 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
         fail("--enable-boot activates the boot service and cannot be combined with --no-restart")
         return EXIT_CODE_USAGE_ERROR
 
-    cfg = resolve_config(repo_dir, host_override=args.host, sign_override=args.sign)
+    cfg = resolve_config(
+        repo_dir,
+        host_override=args.host,
+        sign_override=args.sign,
+        profile=_resolve_profile_arg(args),
+    )
     if not cfg["address"]:
         cfg["address"] = require_fact(
-            cfg, "vision_host", "address", "Vision host IP or SSH host", "10.0.0.253", validate_host
+            cfg, _host_section_for_cfg(cfg), "address", "Vision host IP or SSH host", "10.0.0.253", validate_host
         )
     target = _ssh_target(cfg)
     eff_user, _ = _split_user_host(target, cfg["ssh_user"])
@@ -1274,10 +1580,11 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
         if cfg["sign_identity"] == "auto"
         else (cfg["sign_identity"] or "ad-hoc (com.frc.vision.server)")
     )
+    prof_tag = f" [profile={cfg['profile']}]" if cfg.get("profile") else ""
     plan = [
-        f"Target vision host: {target} (prefix {cfg['prefix']}, HTTP :{cfg['port']}, NT4 {nt_desc})",
+        f"Target vision host: {target}{prof_tag} (prefix {cfg['prefix']}, HTTP :{cfg['port']}, NT4 {nt_desc})",
         f"Source revision:    {git_rev[:GIT_SHORT_REV_LEN] or 'nogit'}" + (" (dirty)" if git_dirty else ""),
-        f"Web UI:             {'reuse existing web/dist (--skip-web)' if args.skip_web else 'build locally via pnpm build'}",
+        f"Web UI:             {'reuse existing web/dist (--skip-web)' if args.skip_web else ('build locally offline via pnpm (--nofetch)' if args.nofetch else 'build locally via pnpm build')}",
         f"Build mode:         {args.mode}" + (" --nofetch" if args.nofetch else "") + " (auto: push on matching OS/arch, remote-build across OS/arch)",
         f"Layout & signing:   {cfg['layout']}, sign={sign_desc}",
         "Safety gate:        refuse if Match Lock ON or unsaved Web UI changes (override with --force)",
@@ -1290,7 +1597,7 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
         say("dry-run complete: nothing built or deployed")
         return 0
 
-    web_dist_dir = ensure_web_dist_built(repo_dir, skip_web=bool(args.skip_web))
+    web_dist_dir = ensure_web_dist_built(repo_dir, skip_web=bool(args.skip_web), nofetch=bool(args.nofetch))
 
     with SshSession(target, dry_run=False) as ssh:
         s0 = ssh.stage0_probe()
@@ -1376,6 +1683,7 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
 
         # macOS Aqua LaunchAgent runs as the robot user (no sudo!). Linux systemd needs sudo.
         need_sudo_restart = (s0["os"] != "Darwin")
+        auto_rb = not bool(args.no_rollback)
         rres = ssh.call_agent(
             "gate-and-restart",
             {
@@ -1389,7 +1697,52 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
             timeout=AGENT_SERVICE_OP_TIMEOUT_S,
         )
         if not rres.get("ok"):
-            fail(rres.get("error") or "service restart failed")
+            restart_err = str(rres.get("error") or "service restart failed")
+            if not auto_rb:
+                warn(
+                    f"installed_unverified: service restart failed ({restart_err}); "
+                    f"keeping bundle {bundle_id} (--no-rollback)"
+                )
+            elif inst.get("previous"):
+                gate_cls = str((rres.get("gate") or {}).get("classification") or "")
+                gate_refused = gate_cls in ("REFUSED", "UNKNOWN")
+                no_aqua = (rres.get("aqua_session_active") is False)
+                warn(f"service restart failed ({restart_err}); rolling back current -> {inst.get('previous')}...")
+                rb = ssh.call_agent(
+                    "rollback",
+                    {"prefix": cfg["prefix"], "user": eff_user, "port": cfg["port"], "force": True},
+                    use_sudo=False,
+                )
+                if not rb.get("ok"):
+                    fail(
+                        f"CRITICAL: service restart failed ({restart_err}); "
+                        f"rollback also failed: {rb.get('error')}"
+                    )
+                    return 1
+                rb_current = str(rb.get("current") or inst.get("previous"))
+                rb_manifest = rb.get("manifest") or {}
+                if gate_refused or no_aqua:
+                    fail(
+                        f"service restart failed ({restart_err}); "
+                        f"restored current symlink to {rb_current} without restarting live service"
+                    )
+                else:
+                    r_rb = ssh.call_agent(
+                        "gate-and-restart",
+                        {"prefix": cfg["prefix"], "user": eff_user, "port": cfg["port"], "enable_boot": False, "force": True},
+                        use_sudo=need_sudo_restart,
+                        timeout=AGENT_SERVICE_OP_TIMEOUT_S,
+                    )
+                    if not r_rb.get("ok"):
+                        fail(
+                            f"CRITICAL: service restart failed ({restart_err}); "
+                            f"rolled back symlink to {rb_current} but rollback restart failed: {r_rb.get('error')}"
+                        )
+                        return 1
+                    rb_verify = _verify_rolled_back_service(ssh, cfg, eff_user, rb_manifest, r_rb.get("pre_pid"))
+                    _report_rollback_health(f"service restart failed ({restart_err})", rb_current, rb_verify)
+            else:
+                fail(restart_err)
             return 1
 
         disp_host = _display_host(target, cfg["ssh_user"])
@@ -1405,7 +1758,6 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
             return 0
 
         say("verifying live vision_server /api/state after restart...")
-        auto_rb = not bool(args.no_rollback)
         vres = ssh.call_agent(
             "verify-service",
             {
@@ -1435,7 +1787,10 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
                 _print_verify_failure_guidance(err_text, failure_kind)
             elif vres.get("rolled_back"):
                 rb = vres.get("rollback") or {}
+                rb_current = str(rb.get("current") or "previous")
+                rb_manifest = rb.get("manifest") or {}
                 rb_restart = vres.get("rollback_restart") or {}
+                rb_verify = vres.get("rollback_verify")
                 if not rb_restart.get("ok"):
                     r_rb = ssh.call_agent(
                         "gate-and-restart",
@@ -1445,15 +1800,19 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
                     )
                     if not r_rb.get("ok"):
                         fail(
-                            f"post-restart verification failed ({err_text}); "
-                            f"auto-rolled back to {rb.get('current', 'previous')} "
+                            f"CRITICAL: post-restart verification failed ({err_text}); "
+                            f"auto-rolled back to {rb_current} "
                             f"but restart failed: {r_rb.get('error')}"
                         )
                         _print_verify_failure_guidance(err_text, failure_kind)
                         return 1
-                fail(
-                    f"post-restart verification failed ({err_text}); "
-                    f"auto-rolled back to {rb.get('current', 'previous')}"
+                    rb_verify = _verify_rolled_back_service(ssh, cfg, eff_user, rb_manifest, r_rb.get("pre_pid"))
+                elif rb_verify is None:
+                    rb_verify = _verify_rolled_back_service(ssh, cfg, eff_user, rb_manifest, rb_restart.get("pre_pid"))
+                _report_rollback_health(
+                    f"post-restart verification failed ({err_text})",
+                    rb_current,
+                    rb_verify,
                 )
                 _print_verify_failure_guidance(err_text, failure_kind)
             elif inst.get("previous"):
@@ -1464,18 +1823,28 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
                     use_sudo=False,
                 )
                 if rb.get("ok"):
-                    ssh.call_agent(
+                    rb_current = str(rb.get("current") or inst.get("previous"))
+                    rb_manifest = rb.get("manifest") or {}
+                    r_rb = ssh.call_agent(
                         "gate-and-restart",
                         {"prefix": cfg["prefix"], "user": eff_user, "port": cfg["port"], "enable_boot": False, "force": True},
                         use_sudo=need_sudo_restart,
                         timeout=AGENT_SERVICE_OP_TIMEOUT_S,
                     )
-                    fail(
-                        f"post-restart verification failed ({err_text}); "
-                        f"rolled back to {rb.get('current', inst.get('previous'))}"
-                    )
+                    if not r_rb.get("ok"):
+                        fail(
+                            f"CRITICAL: post-restart verification failed ({err_text}); "
+                            f"rolled back symlink to {rb_current} but restart failed: {r_rb.get('error')}"
+                        )
+                    else:
+                        rb_verify = _verify_rolled_back_service(ssh, cfg, eff_user, rb_manifest, r_rb.get("pre_pid"))
+                        _report_rollback_health(
+                            f"post-restart verification failed ({err_text})",
+                            rb_current,
+                            rb_verify,
+                        )
                 else:
-                    fail(f"post-restart verification failed ({err_text}); rollback also failed: {rb.get('error')}")
+                    fail(f"CRITICAL: post-restart verification failed ({err_text}); rollback also failed: {rb.get('error')}")
                 _print_verify_failure_guidance(err_text, failure_kind)
             else:
                 fail(f"post-restart verification failed: {err_text}")
@@ -1496,10 +1865,10 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
 
 
 def cmd_status(args: argparse.Namespace, repo_dir: str) -> int:
-    cfg = resolve_config(repo_dir, host_override=args.host)
+    cfg = resolve_config(repo_dir, host_override=args.host, profile=_resolve_profile_arg(args))
     if not cfg["address"]:
         cfg["address"] = require_fact(
-            cfg, "vision_host", "address", "Vision host IP or SSH host", "10.0.0.253", validate_host
+            cfg, _host_section_for_cfg(cfg), "address", "Vision host IP or SSH host", "10.0.0.253", validate_host
         )
     target = _ssh_target(cfg)
     eff_user, _ = _split_user_host(target, cfg["ssh_user"])
@@ -1544,10 +1913,10 @@ def cmd_status(args: argparse.Namespace, repo_dir: str) -> int:
 
 
 def cmd_check(args: argparse.Namespace, repo_dir: str) -> int:
-    cfg = resolve_config(repo_dir, host_override=args.host)
+    cfg = resolve_config(repo_dir, host_override=args.host, profile=_resolve_profile_arg(args))
     if not cfg["address"]:
         cfg["address"] = require_fact(
-            cfg, "vision_host", "address", "Vision host IP or SSH host", "10.0.0.253", validate_host
+            cfg, _host_section_for_cfg(cfg), "address", "Vision host IP or SSH host", "10.0.0.253", validate_host
         )
     target = _ssh_target(cfg)
     eff_user, _ = _split_user_host(target, cfg["ssh_user"])
@@ -1583,10 +1952,10 @@ def cmd_check(args: argparse.Namespace, repo_dir: str) -> int:
 
 
 def cmd_rollback(args: argparse.Namespace, repo_dir: str) -> int:
-    cfg = resolve_config(repo_dir, host_override=args.host)
+    cfg = resolve_config(repo_dir, host_override=args.host, profile=_resolve_profile_arg(args))
     if not cfg["address"]:
         cfg["address"] = require_fact(
-            cfg, "vision_host", "address", "Vision host IP or SSH host", "10.0.0.253", validate_host
+            cfg, _host_section_for_cfg(cfg), "address", "Vision host IP or SSH host", "10.0.0.253", validate_host
         )
     target = _ssh_target(cfg)
     eff_user, _ = _split_user_host(target, cfg["ssh_user"])
@@ -1659,20 +2028,35 @@ def cmd_rollback(args: argparse.Namespace, repo_dir: str) -> int:
 
 
 def cmd_logs(args: argparse.Namespace, repo_dir: str) -> int:
-    cfg = resolve_config(repo_dir, host_override=args.host)
+    cfg = resolve_config(repo_dir, host_override=args.host, profile=_resolve_profile_arg(args))
     if not cfg["address"]:
         cfg["address"] = require_fact(
-            cfg, "vision_host", "address", "Vision host IP or SSH host", "10.0.0.253", validate_host
+            cfg, _host_section_for_cfg(cfg), "address", "Vision host IP or SSH host", "10.0.0.253", validate_host
         )
     target = _ssh_target(cfg)
     if args.dry_run:
-        say(f"dry-run: would read last {args.lines} lines of {cfg['prefix']}/logs/vision_server.{{out,err}}.log on {target}")
+        rot_note = " (with rotation/truncation)" if args.rotate else ""
+        say(f"dry-run: would read last {args.lines} lines{rot_note} of {cfg['prefix']}/logs/vision_server.{{out,err}}.log on {target}")
         return 0
     with SshSession(target) as ssh:
-        res = ssh.call_agent("logs", {"prefix": cfg["prefix"], "lines": args.lines}, use_sudo=False)
+        res = ssh.call_agent(
+            "logs",
+            {"prefix": cfg["prefix"], "lines": args.lines, "rotate": bool(args.rotate)},
+            use_sudo=False,
+        )
         if not res.get("ok"):
             fail(res.get("error") or "logs failed")
             return 1
+        rotated = res.get("rotated") or []
+        if rotated:
+            say(f"rotated log file(s): {', '.join(str(r) for r in rotated)}")
+        oversized = res.get("oversized_files") or {}
+        if isinstance(oversized, dict) and oversized:
+            summary = ", ".join(
+                f"{fname} ({size / BYTES_PER_MIB:.1f} MiB)"
+                for fname, size in sorted(oversized.items())
+            )
+            warn(f"oversized log file(s) detected: {summary}; run `./vision logs --rotate` to rotate & truncate safely")
         for name, text in (res.get("files") or {}).items():
             print(_bold(f"=== {res.get('logs_dir')}/{name} ==="))
             print(text.rstrip() if text.strip() else "(empty)")
@@ -1680,10 +2064,10 @@ def cmd_logs(args: argparse.Namespace, repo_dir: str) -> int:
 
 
 def cmd_fetch(args: argparse.Namespace, repo_dir: str) -> int:
-    cfg = resolve_config(repo_dir, host_override=args.host)
+    cfg = resolve_config(repo_dir, host_override=args.host, profile=_resolve_profile_arg(args))
     if not cfg["address"]:
         cfg["address"] = require_fact(
-            cfg, "vision_host", "address", "Vision host IP or SSH host", "10.0.0.253", validate_host
+            cfg, _host_section_for_cfg(cfg), "address", "Vision host IP or SSH host", "10.0.0.253", validate_host
         )
     target = _ssh_target(cfg)
     dest = os.path.abspath(args.dest)
@@ -1706,23 +2090,46 @@ def cmd_fetch(args: argparse.Namespace, repo_dir: str) -> int:
 
 
 def cmd_clean(args: argparse.Namespace, repo_dir: str) -> int:
-    cfg = resolve_config(repo_dir, host_override=args.host)
+    if args.include_cache and (args.bundles_only or args.keep_cache):
+        fail("--include-cache cannot be combined with --bundles-only or --keep-cache")
+        return EXIT_CODE_USAGE_ERROR
+
+    cfg = resolve_config(repo_dir, host_override=args.host, profile=_resolve_profile_arg(args))
     if not cfg["address"]:
         cfg["address"] = require_fact(
-            cfg, "vision_host", "address", "Vision host IP or SSH host", "10.0.0.253", validate_host
+            cfg, _host_section_for_cfg(cfg), "address", "Vision host IP or SSH host", "10.0.0.253", validate_host
         )
     target = _ssh_target(cfg)
+    clean_opts = {
+        "prefix": cfg["prefix"],
+        "keep": args.keep,
+        "bundles_only": bool(args.bundles_only),
+        "keep_cache": bool(args.keep_cache),
+        "include_cache": bool(args.include_cache),
+    }
     with SshSession(target) as ssh:
-        preview = ssh.call_agent("clean", {"prefix": cfg["prefix"], "keep": args.keep, "apply": False}, use_sudo=False)
+        preview = ssh.call_agent("clean", dict(clean_opts, apply=False), use_sudo=False)
         if not preview.get("ok"):
             fail(preview.get("error") or "clean preview failed")
             return 1
         bundles = preview.get("bundles", [])
         caches = preview.get("cache_targets", [])
+        preserved_caches = preview.get("preserved_caches", [])
         total_mb = preview.get("total_bytes", 0) / BYTES_PER_MIB
+        if preserved_caches:
+            pres_mb = sum(c.get("bytes", 0) for c in preserved_caches) / BYTES_PER_MIB
+            say(
+                f"preserving {len(preserved_caches)} offline build/Bazel cache(s) ({pres_mb:.1f} MiB; "
+                "pass --include-cache to remove them)"
+            )
         if not bundles and not caches:
-            say("nothing to clean (config, logs, and recordings are always preserved)")
+            say("nothing to clean (config, logs, recordings, and offline caches preserved)")
             return 0
+        if args.include_cache and caches:
+            warn(
+                "including offline build/Bazel caches (--include-cache): removing them breaks "
+                "offline --nofetch deploys until rebuilt with internet"
+            )
         say(_bold(f"Clean preview ({total_mb:.1f} MiB; config/logs/recordings preserved):"))
         for b in bundles:
             say(f"  bundle: {b['path']} ({b['bytes'] / BYTES_PER_MIB:.1f} MiB)")
@@ -1731,10 +2138,14 @@ def cmd_clean(args: argparse.Namespace, repo_dir: str) -> int:
         if args.dry_run:
             say("dry-run complete: nothing deleted")
             return 0
-        if not args.yes and not confirm_action(f"Remove {len(bundles)} old bundle(s) and {len(caches)} cache path(s)?"):
+        if caches:
+            prompt = f"Remove {len(bundles)} old bundle(s) and {len(caches)} cache path(s)?"
+        else:
+            prompt = f"Remove {len(bundles)} old bundle(s)?"
+        if not args.yes and not confirm_action(prompt):
             say("cancelled; nothing deleted")
             return 1
-        res = ssh.call_agent("clean", {"prefix": cfg["prefix"], "keep": args.keep, "apply": True}, use_sudo=False)
+        res = ssh.call_agent("clean", dict(clean_opts, apply=True), use_sudo=False)
         if not res.get("ok"):
             fail(res.get("error") or "clean failed")
             return 1
@@ -1743,10 +2154,15 @@ def cmd_clean(args: argparse.Namespace, repo_dir: str) -> int:
 
 
 def cmd_setup_signing(args: argparse.Namespace, repo_dir: str) -> int:
-    cfg = resolve_config(repo_dir, host_override=args.host, sign_override=args.sign)
+    cfg = resolve_config(
+        repo_dir,
+        host_override=args.host,
+        sign_override=args.sign,
+        profile=_resolve_profile_arg(args),
+    )
     if not cfg["address"]:
         cfg["address"] = require_fact(
-            cfg, "vision_host", "address", "Vision host IP or SSH host", "10.0.0.253", validate_host
+            cfg, _host_section_for_cfg(cfg), "address", "Vision host IP or SSH host", "10.0.0.253", validate_host
         )
     target = _ssh_target(cfg)
     eff_user, _ = _split_user_host(target, cfg["ssh_user"])
@@ -1783,12 +2199,27 @@ def build_parser() -> argparse.ArgumentParser:
         description="Theia — FRC Vision local dev, provisioning, and deployment CLI",
     )
     p.add_argument("--repo", default="", help="Vision repository root (defaults to cwd)")
+    p.add_argument(
+        "--profile",
+        dest="global_profile",
+        metavar="PROFILE",
+        default=None,
+        help="Named host profile from [profiles.<name>] in deploy.toml (overrides [vision_host]/[robot] defaults)",
+    )
     sub = p.add_subparsers(dest="verb", required=True)
 
     local_dev.register_subparsers(sub)
 
+    def _add_profile_arg(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument(
+            "--profile",
+            default=None,
+            help="Named host profile from [profiles.<name>] in deploy.toml",
+        )
+
     p_prov = sub.add_parser("provision", help="Harden vision host, SSH key, Bazelisk toolchain, and optional --network")
     p_prov.add_argument("host", nargs="?", default=None, help="Override vision_host.address (e.g. outliers@10.0.0.253)")
+    _add_profile_arg(p_prov)
     p_prov.add_argument("--dry-run", action="store_true")
     p_prov.add_argument("--build-host", action="store_true", help="Install Homebrew + Bazelisk toolchain")
     p_prov.add_argument("--skip-build-proof", action="store_true", help="Skip Stage 3 offline --nofetch build proof")
@@ -1806,11 +2237,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_dep = sub.add_parser("deploy", help="Build web UI + vision_server, gate, install atomically, restart, verify")
     p_dep.add_argument("host", nargs="?", default=None, help="Override vision_host.address")
+    _add_profile_arg(p_dep)
     p_dep.add_argument("--mode", choices=("auto", "push", "remote-build"), default="auto")
     p_dep.add_argument("--enable-boot", action="store_true", help="Write/update LaunchAgent or systemd unit and start")
     p_dep.add_argument("--no-restart", action="store_true", help="Install bundle as current without restarting service")
     p_dep.add_argument("--skip-web", action="store_true", help="Reuse existing web/dist instead of running pnpm build")
-    p_dep.add_argument("--nofetch", action="store_true", help="Build offline without fetching Bazel dependencies")
+    p_dep.add_argument("--nofetch", action="store_true", help="Build offline without fetching Bazel or web UI (pnpm --offline) dependencies")
     p_dep.add_argument("--allow-no-camera", action="store_true", help="Allow post-deploy verification even if cameras report fault/absent (marks installed_unverified)")
     p_dep.add_argument("--allow-no-nt", action="store_true", help="Allow post-deploy verification even if NT4 server is not connected (marks installed_unverified)")
     p_dep.add_argument("--no-rollback", action="store_true", help="Keep newly installed bundle as installed_unverified if post-restart verification fails")
@@ -1822,14 +2254,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_st = sub.add_parser("status", help="Inspect vision service, bundle manifest, GPU, cameras, NT4, Match Lock")
     p_st.add_argument("host", nargs="?", default=None)
+    _add_profile_arg(p_st)
     p_st.add_argument("--dry-run", action="store_true")
 
     p_chk = sub.add_parser("check", help="Read-only host audit with exact fix commands")
     p_chk.add_argument("host", nargs="?", default=None)
+    _add_profile_arg(p_chk)
     p_chk.add_argument("--radios-off", action="store_true")
 
     p_rb = sub.add_parser("rollback", help="Safe pre-gated atomic rollback to previous bundle + live verify")
     p_rb.add_argument("host", nargs="?", default=None)
+    _add_profile_arg(p_rb)
     p_rb.add_argument("--no-restart", action="store_true")
     p_rb.add_argument("--allow-no-camera", action="store_true")
     p_rb.add_argument("--allow-no-nt", action="store_true")
@@ -1837,30 +2272,57 @@ def build_parser() -> argparse.ArgumentParser:
     p_rb.add_argument("--force", action="store_true")
     p_rb.add_argument("--dry-run", action="store_true")
 
-    p_logs = sub.add_parser("logs", help="Read recent vision_server stdout/stderr logs")
+    p_logs = sub.add_parser("logs", help="Read bounded tail of vision_server stdout/stderr logs (+ optional --rotate)")
     p_logs.add_argument("host", nargs="?", default=None)
+    _add_profile_arg(p_logs)
     p_logs.add_argument("--lines", type=int, default=DEFAULT_LOG_TAIL_LINES)
+    p_logs.add_argument(
+        "--rotate",
+        action="store_true",
+        help="Safely rotate & truncate active vision_server log files before printing tail",
+    )
     p_logs.add_argument("--dry-run", action="store_true")
 
     p_fetch = sub.add_parser("fetch", help="Copy logs + vision_config.json backup (+ optional --recordings)")
     p_fetch.add_argument("dest", help="Local destination directory")
     p_fetch.add_argument("host", nargs="?", default=None)
+    _add_profile_arg(p_fetch)
     p_fetch.add_argument("--recordings", action="store_true", help="Also copy /opt/frc-vision/recordings")
     p_fetch.add_argument("--dry-run", action="store_true")
 
-    p_clean = sub.add_parser("clean", help="Preview sizes and prune old bundles & build caches (never config/logs/recordings)")
+    p_clean = sub.add_parser(
+        "clean",
+        help="Preview sizes and prune old bundles (preserves offline build caches unless --include-cache; never config/logs/recordings)",
+    )
     p_clean.add_argument("host", nargs="?", default=None)
+    _add_profile_arg(p_clean)
     p_clean.add_argument(
         "--keep",
         type=int,
         default=DEFAULT_CLEAN_KEEP_BUNDLES,
         help=f"Number of newest bundles to keep (default: {DEFAULT_CLEAN_KEEP_BUNDLES})",
     )
+    p_clean.add_argument(
+        "--bundles-only",
+        action="store_true",
+        help="Prune old bundles only (preserve all cache directories)",
+    )
+    p_clean.add_argument(
+        "--keep-cache",
+        action="store_true",
+        help="Explicitly preserve offline remote-build and Bazel disk caches (default safe behavior)",
+    )
+    p_clean.add_argument(
+        "--include-cache",
+        action="store_true",
+        help="Also remove ~/.cache/frc-vision-remote-build and ~/.cache/frc-vision-bazel-disk (requires internet before next --nofetch deploy)",
+    )
     p_clean.add_argument("--yes", action="store_true")
     p_clean.add_argument("--dry-run", action="store_true")
 
     p_sign = sub.add_parser("setup-signing", help="Create & unlock local macOS code signing identity for TCC persistence")
     p_sign.add_argument("host", nargs="?", default=None)
+    _add_profile_arg(p_sign)
     p_sign.add_argument("--sign", default=None, help="Override sign_identity (default: deploy.toml / auto)")
     p_sign.add_argument("--dry-run", action="store_true")
 
@@ -1875,6 +2337,9 @@ def main(argv: list[str] | None = None) -> int:
     repo_dir = args.repo or os.environ.get("BUILD_WORKSPACE_DIRECTORY") or os.getcwd()
     if extra_args and args.verb not in ("dev", "run"):
         fail(f"extra `--` pass-through arguments are only supported for `dev` and `run`, not `{args.verb}`")
+        return EXIT_CODE_USAGE_ERROR
+    if getattr(args, "global_profile", None) and args.verb in ("dev", "run"):
+        fail(f"--profile is only supported for remote host verbs, not `{args.verb}`")
         return EXIT_CODE_USAGE_ERROR
     handlers = {
         "dev": lambda a, r: local_dev.cmd_dev(a, r, extra_args=extra_args),

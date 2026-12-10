@@ -523,12 +523,15 @@ class CliFlowTest(unittest.TestCase):
                 rc = cli.main(["--repo", td, "deploy", "outlies@10.0.0.253", "--skip-web", "--nofetch"])
             self.assertEqual(rc, 1)
             verbs = [c[0] for c in calls]
-            self.assertEqual(verbs, ["probe", "remote-build", "gate-and-restart", "verify-service", "rollback", "gate-and-restart"])
+            self.assertEqual(verbs, ["probe", "remote-build", "gate-and-restart", "verify-service", "rollback", "gate-and-restart", "verify-service"])
             rb_payload = dict(calls[1][2])
             self.assertTrue(rb_payload["nofetch"])
             verify_payload = dict(calls[3][2])
             self.assertEqual(verify_payload["expected_binary_sha256"], "deadbeef")
             self.assertTrue(verify_payload["auto_rollback"])
+            rb_verify_payload = dict(calls[6][2])
+            self.assertFalse(rb_verify_payload["auto_rollback"])
+            self.assertEqual(rb_verify_payload["expected_bundle_id"], "b1")
 
     def test_setup_signing_dry_run_and_non_sudo_agent_call(self):
         with tempfile.TemporaryDirectory() as td:
@@ -628,7 +631,9 @@ class CliFlowTest(unittest.TestCase):
                 ("gate-and-restart", True),
                 ("verify-service", False),
                 ("gate-and-restart", True),
+                ("verify-service", False),
             ])
+            self.assertFalse(calls[5][2]["auto_rollback"])
 
     def test_validators_reject_trailing_newline(self):
         for fn, valid in (
@@ -922,6 +927,485 @@ class CliFlowTest(unittest.TestCase):
             u_parsed = json.loads(u_proc.stdout.decode("utf-8"))
             self.assertTrue(u_parsed["ok"], u_parsed)
             self.assertTrue(os.path.isfile(payload["tok_path"]))
+
+    def test_call_agent_tty_if_interactive_allocates_pty_without_piping_stdin_and_cleans_up(self):
+        import shlex
+
+        with tempfile.TemporaryDirectory() as td:
+            prefix = os.path.join(td, "opt", "frc-vision")
+            logs_dir = os.path.join(prefix, "logs")
+            os.makedirs(logs_dir)
+            with open(os.path.join(logs_dir, "vision_server.out.log"), "w", encoding="utf-8") as f:
+                f.write("tty path ok\n")
+
+            seen_calls = []
+            staged_dirs = []
+            real_subprocess_run = subprocess.run
+
+            def _local_tty_ssh_sim(cmd, **kw):
+                seen_calls.append((list(cmd), dict(kw)))
+                remote_cmd = cmd[-1]
+                self.assertNotIn(".cache/frc-vision", remote_cmd)
+                argv = shlex.split(remote_cmd)
+                if argv[0] == "/usr/bin/python3":
+                    argv = [sys.executable] + argv[1:]
+                proc = real_subprocess_run(
+                    argv,
+                    input=kw.get("input"),
+                    stdout=subprocess.PIPE if kw.get("stdout") == subprocess.PIPE else None,
+                    stderr=subprocess.PIPE if kw.get("stderr") == subprocess.PIPE else None,
+                    timeout=kw.get("timeout"),
+                    check=False,
+                )
+                if kw.get("stdout") == subprocess.PIPE and proc.stdout:
+                    for raw_ln in proc.stdout.decode("utf-8", errors="replace").splitlines():
+                        if raw_ln.startswith(cli.REMOTE_TTY_STAGE_MARKER):
+                            cand = raw_ln[len(cli.REMOTE_TTY_STAGE_MARKER):].strip()
+                            if cand.startswith("/") and os.path.isdir(cand):
+                                staged_dirs.append(cand)
+                return proc
+
+            sess = cli.SshSession("outlies@10.0.0.253")
+            try:
+                # 1. Interactive TTY + use_sudo=False + tty_if_interactive=True allocates -tt PTY without piping stdin.
+                with mock.patch.object(cli.subprocess, "run", side_effect=_local_tty_ssh_sim), \
+                     mock.patch.object(cli.sys.stdin, "isatty", return_value=True):
+                    res = sess.call_agent(
+                        "logs",
+                        {"prefix": prefix, "lines": 10},
+                        use_sudo=False,
+                        tty_if_interactive=True,
+                        stream_output=True,
+                    )
+                self.assertTrue(res["ok"], res)
+                self.assertIn("tty path ok", res["files"]["vision_server.out.log"])
+                tty_calls = [(c, kw) for c, kw in seen_calls if "-tt" in c]
+                self.assertEqual(len(tty_calls), 1, f"expected 1 ssh -tt invocation, got {seen_calls}")
+                self.assertIsNone(tty_calls[0][1].get("input"))
+                self.assertIsNone(tty_calls[0][1].get("stdout"))
+                self.assertIsNone(tty_calls[0][1].get("stderr"))
+                self.assertTrue(staged_dirs, "expected ephemeral staging dir to be created")
+                for sd in staged_dirs:
+                    self.assertFalse(os.path.exists(sd), f"ephemeral TTY dir leaked: {sd}")
+
+                # 2. Non-TTY batch mode keeps stdin framing and never passes -tt.
+                seen_calls.clear()
+                with mock.patch.object(cli.subprocess, "run", side_effect=_local_tty_ssh_sim), \
+                     mock.patch.object(cli.sys.stdin, "isatty", return_value=False):
+                    res_batch = sess.call_agent(
+                        "logs",
+                        {"prefix": prefix, "lines": 10},
+                        use_sudo=False,
+                        tty_if_interactive=True,
+                        stream_output=True,
+                    )
+                self.assertTrue(res_batch["ok"], res_batch)
+                self.assertFalse(any("-tt" in c for c, _ in seen_calls))
+                self.assertEqual(len(seen_calls), 1)
+
+                # 3. Unmarked or non-frc-vision-tty- stage output fails closed WITHOUT running -tt or collect/rmtree!
+                victim_dir = os.path.join(td, "important_dir")
+                os.makedirs(victim_dir)
+                for bad_stage_out in (
+                    f"{victim_dir}\n".encode("utf-8"),
+                    f"Welcome MOTD\n/Users/robot\n".encode("utf-8"),
+                    f"{cli.REMOTE_TTY_STAGE_MARKER}{victim_dir}\n".encode("utf-8"),
+                ):
+                    bad_calls = []
+
+                    def _fake_bad_stage(cmd, **kw):
+                        bad_calls.append(list(cmd))
+                        return mock.MagicMock(returncode=0, stdout=bad_stage_out, stderr=b"")
+
+                    with mock.patch.object(cli.subprocess, "run", side_effect=_fake_bad_stage), \
+                         mock.patch.object(cli.sys.stdin, "isatty", return_value=True):
+                        res_bad = sess.call_agent("logs", {"prefix": prefix}, use_sudo=False, tty_if_interactive=True)
+                    self.assertFalse(res_bad["ok"], res_bad)
+                    # Must abort right after stage — NEVER invoke ssh -tt or collect/rmtree!
+                    self.assertEqual(len(bad_calls), 1, f"unexpected follow-up calls for {bad_stage_out!r}: {bad_calls}")
+                    self.assertTrue(os.path.isdir(victim_dir))
+
+                # 4. _REMOTE_TTY_COLLECT_LOADER itself refuses to delete non-frc-vision-tty- paths
+                #    and refuses symlink res.json via O_NOFOLLOW + fstat!
+                p_refuse = real_subprocess_run(
+                    [sys.executable, "-c", cli._REMOTE_TTY_COLLECT_LOADER, victim_dir],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    check=False,
+                )
+                self.assertNotEqual(p_refuse.returncode, 0)
+                self.assertTrue(os.path.isdir(victim_dir))
+
+                sym_tty_dir = os.path.join(td, "frc-vision-tty-symtest")
+                os.makedirs(sym_tty_dir)
+                secret_out = os.path.join(victim_dir, "secret.json")
+                with open(secret_out, "w", encoding="utf-8") as sf:
+                    sf.write('{"secret":true}\n')
+                os.symlink(secret_out, os.path.join(sym_tty_dir, "res.json"))
+                p_sym = real_subprocess_run(
+                    [sys.executable, "-c", cli._REMOTE_TTY_COLLECT_LOADER, sym_tty_dir],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    check=False,
+                )
+                self.assertEqual(p_sym.returncode, 0)
+                self.assertEqual(p_sym.stdout, b"")
+                self.assertFalse(os.path.exists(sym_tty_dir))
+                self.assertTrue(os.path.isfile(secret_out))
+            finally:
+                sess.close()
+
+    def test_clean_cli_protects_offline_caches_and_rejects_conflicting_flags(self):
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "deploy.toml"), "w", encoding="utf-8") as f:
+                f.write('[vision_host]\naddress = "10.0.0.253"\nssh_user = "outlies"\n')
+
+            # Conflicting cache flags fail closed with usage error (2).
+            self.assertEqual(
+                cli.main(["--repo", td, "clean", "--include-cache", "--keep-cache"]),
+                cli.EXIT_CODE_USAGE_ERROR,
+            )
+            self.assertEqual(
+                cli.main(["--repo", td, "clean", "--include-cache", "--bundles-only"]),
+                cli.EXIT_CODE_USAGE_ERROR,
+            )
+
+            seen_payloads = []
+
+            class FakeSession:
+                def __init__(self, target, **_kw):
+                    self.target = target
+                def __enter__(self): return self
+                def __exit__(self, *a): return None
+                def call_agent(self, verb, payload, **_kw):
+                    seen_payloads.append((verb, dict(payload)))
+                    if payload.get("include_cache"):
+                        return {
+                            "ok": True,
+                            "bundles": [{"path": "/opt/frc-vision/bundles/old", "bytes": 1024 * 1024}],
+                            "cache_targets": [{"path": "/Users/outlies/.cache/frc-vision-bazel-disk", "bytes": 5 * 1024 * 1024}],
+                            "preserved_caches": [],
+                            "total_bytes": 6 * 1024 * 1024,
+                            "removed": ["/opt/frc-vision/bundles/old", "/Users/outlies/.cache/frc-vision-bazel-disk"] if payload.get("apply") else [],
+                        }
+                    return {
+                        "ok": True,
+                        "bundles": [{"path": "/opt/frc-vision/bundles/old", "bytes": 1024 * 1024}],
+                        "cache_targets": [],
+                        "preserved_caches": [{"path": "/Users/outlies/.cache/frc-vision-bazel-disk", "bytes": 5 * 1024 * 1024}],
+                        "total_bytes": 1024 * 1024,
+                        "removed": ["/opt/frc-vision/bundles/old"] if payload.get("apply") else [],
+                    }
+
+            out_def, err_def = io.StringIO(), io.StringIO()
+            with mock.patch.object(cli, "SshSession", FakeSession), \
+                 contextlib.redirect_stdout(out_def), contextlib.redirect_stderr(err_def):
+                rc_def = cli.main(["--repo", td, "clean", "--yes"])
+            self.assertEqual(rc_def, 0)
+            self.assertFalse(seen_payloads[0][1]["include_cache"])
+            self.assertIn("--include-cache", out_def.getvalue())
+
+            seen_payloads.clear()
+            with mock.patch.object(cli, "SshSession", FakeSession):
+                rc_bo = cli.main(["--repo", td, "clean", "--bundles-only", "--yes"])
+                rc_kc = cli.main(["--repo", td, "clean", "--keep-cache", "--yes"])
+            self.assertEqual(rc_bo, 0)
+            self.assertEqual(rc_kc, 0)
+            self.assertTrue(seen_payloads[0][1]["bundles_only"])
+            self.assertFalse(seen_payloads[0][1]["include_cache"])
+            self.assertTrue(seen_payloads[2][1]["keep_cache"])
+            self.assertFalse(seen_payloads[2][1]["include_cache"])
+
+            seen_payloads.clear()
+            out_inc, err_inc = io.StringIO(), io.StringIO()
+            with mock.patch.object(cli, "SshSession", FakeSession), \
+                 contextlib.redirect_stdout(out_inc), contextlib.redirect_stderr(err_inc):
+                rc_inc = cli.main(["--repo", td, "clean", "--include-cache", "--yes"])
+            self.assertEqual(rc_inc, 0)
+            self.assertTrue(seen_payloads[0][1]["include_cache"])
+            self.assertIn("--nofetch", err_inc.getvalue())
+
+    def test_ensure_web_dist_built_propagates_nofetch_as_pnpm_offline(self):
+        with tempfile.TemporaryDirectory() as td:
+            web_dir = os.path.join(td, "web")
+            dist_dir = os.path.join(web_dir, "dist")
+            os.makedirs(dist_dir)
+            index_html = os.path.join(dist_dir, "index.html")
+            with open(index_html, "w", encoding="utf-8") as f:
+                f.write("<html>existing</html>")
+
+            cmds = []
+
+            def _fake_pnpm(argv, cwd=None, **_kw):
+                cmds.append((list(argv), cwd))
+                return mock.MagicMock(returncode=0)
+
+            with mock.patch.object(cli.shutil, "which", return_value="/usr/local/bin/pnpm"), \
+                 mock.patch.object(cli.subprocess, "run", side_effect=_fake_pnpm):
+                out_dir = cli.ensure_web_dist_built(td, skip_web=False, nofetch=True)
+            self.assertEqual(out_dir, dist_dir)
+            self.assertEqual(
+                cmds,
+                [
+                    (["/usr/local/bin/pnpm", "install", "--frozen-lockfile", "--offline"], web_dir),
+                    (["/usr/local/bin/pnpm", "build"], web_dir),
+                ],
+            )
+
+            # Offline install failure fails closed and hints at --skip-web when web/dist already exists.
+            with mock.patch.object(cli.shutil, "which", return_value="/usr/local/bin/pnpm"), \
+                 mock.patch.object(cli.subprocess, "run", return_value=mock.MagicMock(returncode=1)):
+                with self.assertRaises(RuntimeError) as ctx:
+                    cli.ensure_web_dist_built(td, skip_web=False, nofetch=True)
+            self.assertIn("--offline", str(ctx.exception))
+            self.assertIn("--skip-web", str(ctx.exception))
+
+            # Online (nofetch=False) keeps standard frozen-lockfile install.
+            cmds.clear()
+            with mock.patch.object(cli.shutil, "which", return_value="/usr/local/bin/pnpm"), \
+                 mock.patch.object(cli.subprocess, "run", side_effect=_fake_pnpm):
+                cli.ensure_web_dist_built(td, skip_web=False, nofetch=False)
+            self.assertEqual(
+                cmds[0][0],
+                ["/usr/local/bin/pnpm", "install", "--frozen-lockfile"],
+            )
+
+    def test_logs_cli_supports_rotate_and_warns_on_oversized_logs(self):
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "deploy.toml"), "w", encoding="utf-8") as f:
+                f.write('[vision_host]\naddress = "10.0.0.253"\nssh_user = "outlies"\n')
+
+            seen = []
+
+            class FakeSession:
+                def __init__(self, target, **_kw):
+                    self.target = target
+                def __enter__(self): return self
+                def __exit__(self, *a): return None
+                def call_agent(self, verb, payload, **_kw):
+                    seen.append((verb, dict(payload)))
+                    return {
+                        "ok": True,
+                        "logs_dir": "/opt/frc-vision/logs",
+                        "files": {"vision_server.out.log": "tail line\n", "vision_server.err.log": ""},
+                        "oversized_files": {"vision_server.out.log": 60 * 1024 * 1024} if not payload.get("rotate") else {},
+                        "rotated": ["vision_server.out.log"] if payload.get("rotate") else [],
+                    }
+
+            out1, err1 = io.StringIO(), io.StringIO()
+            with mock.patch.object(cli, "SshSession", FakeSession), \
+                 contextlib.redirect_stdout(out1), contextlib.redirect_stderr(err1):
+                rc1 = cli.main(["--repo", td, "logs", "--lines", "40"])
+            self.assertEqual(rc1, 0)
+            self.assertEqual(seen[-1][1]["lines"], 40)
+            self.assertFalse(seen[-1][1].get("rotate", False))
+            self.assertIn("--rotate", err1.getvalue())
+
+            out2, err2 = io.StringIO(), io.StringIO()
+            with mock.patch.object(cli, "SshSession", FakeSession), \
+                 contextlib.redirect_stdout(out2), contextlib.redirect_stderr(err2):
+                rc2 = cli.main(["--repo", td, "logs", "--rotate"])
+            self.assertEqual(rc2, 0)
+            self.assertTrue(seen[-1][1]["rotate"])
+            self.assertIn("rotated", out2.getvalue().lower())
+
+    def test_deploy_rolls_back_and_verifies_health_when_gate_and_restart_fails(self):
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as td:
+            os.makedirs(os.path.join(td, "web", "dist"))
+            os.makedirs(os.path.join(td, "third_party", "gpu-apriltags"))
+            with open(os.path.join(td, "third_party", "gpu-apriltags", "MODULE.bazel"), "w", encoding="utf-8") as f:
+                f.write('module(name = "gpu_apriltags")\n')
+            with open(os.path.join(td, "web", "dist", "index.html"), "w", encoding="utf-8") as f:
+                f.write("<html>ok</html>")
+            with open(os.path.join(td, "deploy.toml"), "w", encoding="utf-8") as f:
+                f.write('[robot]\nteam = 5687\n[vision_host]\nssh_user = "outlies"\n')
+
+            calls = []
+            scenario = {"restart_count": 0, "gate_refused": False, "rb_verify_ok": True}
+
+            class FakeSession:
+                def __init__(self, target, **_kw):
+                    self.target = target
+                def __enter__(self): return self
+                def __exit__(self, *a): return None
+                def run_const(self, argv, **_kw):
+                    return mock.MagicMock(returncode=0, stdout="", stderr="")
+                def rsync_cmd(self, extra_args, **_kw):
+                    pass
+                def stage0_probe(self):
+                    return {"os": "Darwin", "arch": "arm64", "clt_ok": True, "filevault": "FileVault is Off.", "ssh_connection": ""}
+                def call_agent(self, verb, payload, use_sudo=False, **_kw):
+                    calls.append((verb, use_sudo, dict(payload)))
+                    if verb == "probe":
+                        return {"ok": True, "gate": {"classification": "CONFIRMED_SAFE", "code": "UNLOCKED_SAVED", "detail": "ok"}}
+                    if verb == "remote-build":
+                        return {
+                            "ok": True,
+                            "bundle_id": "b2",
+                            "previous": "bundles/b1",
+                            "manifest": {"bundle_id": "b2", "binary_sha256": "sha_b2"},
+                            "installed": True,
+                        }
+                    if verb == "gate-and-restart":
+                        scenario["restart_count"] += 1
+                        if scenario["restart_count"] == 1:
+                            if scenario["gate_refused"]:
+                                return {
+                                    "ok": False,
+                                    "gate": {"classification": "REFUSED", "code": "MATCH_LOCKED", "detail": "locked"},
+                                    "error": "REFUSED restart (safety gate): MATCH_LOCKED",
+                                }
+                            return {"ok": False, "error": "launchctl kickstart failed: exit 3"}
+                        return {"ok": True, "pre_pid": 100}
+                    if verb == "rollback":
+                        return {
+                            "ok": True,
+                            "current": "bundles/b1",
+                            "manifest": {"bundle_id": "b1", "binary_sha256": "sha_b1"},
+                        }
+                    if verb == "verify-service":
+                        if scenario["rb_verify_ok"]:
+                            return {
+                                "ok": True,
+                                "verification_status": "verified",
+                                "runtime": {"running": True, "pid": 200},
+                                "manifest": {"bundle_id": "b1", "binary_sha256": "sha_b1"},
+                                "live_state": {},
+                            }
+                        return {"ok": False, "error": "timed out waiting for vision_server /api/state"}
+                    return {"ok": True}
+
+            # 1. Restart failure triggers rollback -> restart -> post-rollback health verify.
+            out1, err1 = io.StringIO(), io.StringIO()
+            with mock.patch.object(cli, "SshSession", FakeSession), \
+                 mock.patch.object(cli, "check_git_clean", return_value=("abcdef123456", False, "")), \
+                 mock.patch.object(cli.platform, "system", return_value="Linux"), \
+                 mock.patch.object(cli.platform, "machine", return_value="x86_64"), \
+                 contextlib.redirect_stdout(out1), contextlib.redirect_stderr(err1):
+                rc1 = cli.main(["--repo", td, "deploy", "outlies@10.0.0.253", "--skip-web"])
+            self.assertEqual(rc1, 1)
+            self.assertEqual(
+                [c[0] for c in calls],
+                ["probe", "remote-build", "gate-and-restart", "rollback", "gate-and-restart", "verify-service"],
+            )
+            self.assertFalse(calls[-1][2]["auto_rollback"])
+            self.assertEqual(calls[-1][2]["expected_bundle_id"], "b1")
+            self.assertEqual(calls[-1][2]["expected_binary_sha256"], "sha_b1")
+            self.assertIn("verified", err1.getvalue().lower() + out1.getvalue().lower())
+
+            # 2. Failed post-rollback health verify surfaces CRITICAL error.
+            calls.clear()
+            scenario["restart_count"] = 0
+            scenario["rb_verify_ok"] = False
+            out2, err2 = io.StringIO(), io.StringIO()
+            with mock.patch.object(cli, "SshSession", FakeSession), \
+                 mock.patch.object(cli, "check_git_clean", return_value=("abcdef123456", False, "")), \
+                 mock.patch.object(cli.platform, "system", return_value="Linux"), \
+                 mock.patch.object(cli.platform, "machine", return_value="x86_64"), \
+                 contextlib.redirect_stdout(out2), contextlib.redirect_stderr(err2):
+                rc2 = cli.main(["--repo", td, "deploy", "outlies@10.0.0.253", "--skip-web"])
+            self.assertEqual(rc2, 1)
+            self.assertIn("CRITICAL", err2.getvalue())
+
+            # 3. Safety-gate refusal during restart rolls back symlink WITHOUT restarting live match-locked service!
+            calls.clear()
+            scenario["restart_count"] = 0
+            scenario["gate_refused"] = True
+            with mock.patch.object(cli, "SshSession", FakeSession), \
+                 mock.patch.object(cli, "check_git_clean", return_value=("abcdef123456", False, "")), \
+                 mock.patch.object(cli.platform, "system", return_value="Linux"), \
+                 mock.patch.object(cli.platform, "machine", return_value="x86_64"):
+                rc3 = cli.main(["--repo", td, "deploy", "outlies@10.0.0.253", "--skip-web"])
+            self.assertEqual(rc3, 1)
+            self.assertEqual([c[0] for c in calls], ["probe", "remote-build", "gate-and-restart", "rollback"])
+
+    def test_deploy_toml_named_profiles_override_defaults_and_fail_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            toml_path = os.path.join(td, "deploy.toml")
+            with open(toml_path, "w", encoding="utf-8") as f:
+                f.write(
+                    '[robot]\n'
+                    'team = 5687\n\n'
+                    '[vision_host]\n'
+                    'address = "10.56.87.11"\n'
+                    'ssh_user = "robot"\n'
+                    'port = 5805\n'
+                    'sign_identity = "auto"\n\n'
+                    '[profiles.bench]\n'
+                    'address = "10.0.0.253"\n'
+                    'ssh_user = "outliers"\n'
+                    'nt_host = "127.0.0.1"\n'
+                    'port = 5806\n\n'
+                    '[profiles.practice]\n'
+                    'team = 9999\n'
+                    'address = "10.99.99.11"\n'
+                )
+
+            # 1. Default (no profile): 100% backward-compatible with base [robot]/[vision_host].
+            base_cfg = cli.resolve_config(td)
+            self.assertEqual(base_cfg["address"], "10.56.87.11")
+            self.assertEqual(base_cfg["ssh_user"], "robot")
+            self.assertEqual(base_cfg["port"], 5805)
+            self.assertEqual(base_cfg["team"], 5687)
+            self.assertEqual(base_cfg["profile"], "")
+
+            # 2. Named profile overrides specified fields while inheriting defaults.
+            bench_cfg = cli.resolve_config(td, profile="bench")
+            self.assertEqual(bench_cfg["profile"], "bench")
+            self.assertEqual(bench_cfg["address"], "10.0.0.253")
+            self.assertEqual(bench_cfg["static_ip"], "10.0.0.253")
+            self.assertEqual(bench_cfg["ssh_user"], "outliers")
+            self.assertEqual(bench_cfg["nt_host"], "127.0.0.1")
+            self.assertEqual(bench_cfg["port"], 5806)
+            self.assertEqual(bench_cfg["team"], 5687)
+            self.assertEqual(bench_cfg["sign_identity"], "auto")
+
+            # 3. Profile overriding team + CLI host/sign still take highest precedence.
+            prac_cfg = cli.resolve_config(td, host_override="dev@10.1.2.3", sign_override="-", profile="practice")
+            self.assertEqual(prac_cfg["team"], 9999)
+            self.assertEqual(prac_cfg["address"], "dev@10.1.2.3")
+            self.assertEqual(prac_cfg["static_ip"], "10.99.99.11")
+            self.assertEqual(prac_cfg["sign_identity"], "-")
+
+            # 4. Unknown or invalid profile fails closed.
+            with self.assertRaises(ValueError):
+                cli.resolve_config(td, profile="nonexistent")
+            with self.assertRaises(ValueError):
+                cli.resolve_config(td, profile="../evil")
+
+            # 5. CLI accepts --profile both before and after the verb; rejects conflicts and local verbs.
+            self.assertEqual(cli.main(["--repo", td, "--profile", "bench", "status", "--dry-run"]), 0)
+            self.assertEqual(cli.main(["--repo", td, "status", "--profile", "bench", "--dry-run"]), 0)
+            self.assertEqual(cli.main(["--repo", td, "--profile", "bench", "status", "--profile", "practice", "--dry-run"]), 1)
+            self.assertEqual(cli.main(["--repo", td, "--profile", "bench", "dev", "--dry-run"]), cli.EXIT_CODE_USAGE_ERROR)
+
+            # 6. Strict TOML validation rejects unknown keys or nested sub-tables inside [profiles.*].
+            for bad_toml in (
+                "[profiles.bench]\nbogus_key = 1\n",
+                "[profiles]\naddress = \"10.0.0.1\"\n",
+                "[profiles.bench.nested]\nport = 5805\n",
+                "[profiles.bench]\nport = 5805.5\n",
+            ):
+                with self.assertRaises(ValueError, msg=f"expected ValueError for {bad_toml!r}"):
+                    with open(toml_path, "w", encoding="utf-8") as f:
+                        f.write(bad_toml)
+                    cli.resolve_config(td, profile="bench")
+
+        # 7. Repository root deploy.toml parses cleanly with zero errors.
+        repo_root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+        if os.path.isfile(os.path.join(repo_root, "deploy.toml")):
+            repo_cfg = cli.resolve_config(repo_root)
+            self.assertEqual(repo_cfg["prefix"], "/opt/frc-vision")
+            self.assertEqual(repo_cfg["port"], cli.DEFAULT_HTTP_PORT)
 
 
 if __name__ == "__main__":

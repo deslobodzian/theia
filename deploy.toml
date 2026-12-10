@@ -25,3 +25,18 @@ layout = "2026-rebuilt-welded.json"    # bundled layout file under core/data/
 sign_identity = "auto"                 # "auto" creates/uses local "FRC Vision Local Signer" cert for TCC persistence; "-" for ad-hoc; or Developer ID
 build_host = true                      # install Homebrew + Bazelisk for remote-build from Linux/WSL2
 disk_cache_max_gb = 20                 # Bazel disk cache GC cap on 256 GB Mac mini
+
+# Optional named host profiles selected via `--profile <name>` (e.g.
+# `./vision deploy --profile comp` or `./vision status --profile bench`).
+# Any key from [vision_host] or [robot] (team) may be overridden per profile;
+# omitted keys inherit from [vision_host] and [robot] above.
+# [profiles.comp]
+# address = "10.56.87.11"
+# router = "10.56.87.1"
+# ssh_user = "robot"
+# hostname = "vision-mini"
+#
+# [profiles.bench]
+# address = "10.0.0.253"
+# ssh_user = "outliers"
+# nt_host = "127.0.0.1"
