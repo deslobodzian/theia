@@ -249,8 +249,34 @@ void ColorBlobStage::Process(const StageContext& ctx, FrameResult& in_out) {
     return;
   }
 
-  std::lock_guard lock(mu_);
-  const ColorBlobConfig cfg = config_;
+  // Snapshot config and check out reusable scratch buffers under mu_, then
+  // release mu_ before running the full-frame pixel scan and BFS loop.
+  ColorBlobConfig cfg;
+  std::vector<uint8_t> mask_scratch;
+  std::vector<uint32_t> bfs_queue;
+  {
+    std::lock_guard lock(mu_);
+    cfg = config_;
+    mask_scratch.swap(mask_scratch_);
+    bfs_queue.swap(bfs_queue_);
+  }
+  struct ScratchReturnGuard {
+    std::mutex& mu;
+    std::vector<uint8_t>& pool_mask;
+    std::vector<uint32_t>& pool_queue;
+    std::vector<uint8_t>& local_mask;
+    std::vector<uint32_t>& local_queue;
+    ~ScratchReturnGuard() {
+      std::lock_guard lock(mu);
+      if (local_mask.capacity() >= pool_mask.capacity()) {
+        pool_mask.swap(local_mask);
+      }
+      if (local_queue.capacity() >= pool_queue.capacity()) {
+        pool_queue.swap(local_queue);
+      }
+    }
+  } scratch_guard{mu_, mask_scratch_, bfs_queue_, mask_scratch, bfs_queue};
+
   const uint32_t full_w = ctx.frame.width();
   const uint32_t full_h = ctx.frame.height();
   const uint32_t step = std::max<uint32_t>(1, cfg.decimate);
@@ -258,7 +284,7 @@ void ColorBlobStage::Process(const StageContext& ctx, FrameResult& in_out) {
   const uint32_t gh = (full_h + step - 1u) / step;
   const size_t total = static_cast<size_t>(gw) * gh;
 
-  mask_scratch_.assign(total, 0);
+  mask_scratch.assign(total, 0);
   const uint8_t* base = ctx.frame.data();
   const uint32_t stride = ctx.frame.stride();
   const PixelFormat fmt = ctx.frame.format();
@@ -266,7 +292,7 @@ void ColorBlobStage::Process(const StageContext& ctx, FrameResult& in_out) {
   for (uint32_t gy = 0; gy < gh; ++gy) {
     const uint32_t y = gy * step;
     const uint8_t* row = base + static_cast<size_t>(y) * stride;
-    uint8_t* mask_row = mask_scratch_.data() + static_cast<size_t>(gy) * gw;
+    uint8_t* mask_row = mask_scratch.data() + static_cast<size_t>(gy) * gw;
     for (uint32_t gx = 0; gx < gw; ++gx) {
       const uint32_t x = gx * step;
       uint8_t r = 0, g = 0, b = 0;
@@ -283,11 +309,11 @@ void ColorBlobStage::Process(const StageContext& ctx, FrameResult& in_out) {
   for (uint32_t sy = 0; sy < gh; ++sy) {
     for (uint32_t sx = 0; sx < gw; ++sx) {
       const uint32_t start_idx = sy * gw + sx;
-      if (mask_scratch_[start_idx] != kMaskUnvisited) continue;
+      if (mask_scratch[start_idx] != kMaskUnvisited) continue;
 
-      mask_scratch_[start_idx] = kMaskVisited;
-      bfs_queue_.clear();
-      bfs_queue_.push_back(start_idx);
+      mask_scratch[start_idx] = kMaskVisited;
+      bfs_queue.clear();
+      bfs_queue.push_back(start_idx);
 
       uint32_t min_gx = sx, max_gx = sx;
       uint32_t min_gy = sy, max_gy = sy;
@@ -295,8 +321,8 @@ void ColorBlobStage::Process(const StageContext& ctx, FrameResult& in_out) {
       uint64_t sum_gy = 0;
       uint32_t count = 0;
 
-      for (size_t head = 0; head < bfs_queue_.size(); ++head) {
-        const uint32_t cur = bfs_queue_[head];
+      for (size_t head = 0; head < bfs_queue.size(); ++head) {
+        const uint32_t cur = bfs_queue[head];
         const uint32_t cx = cur % gw;
         const uint32_t cy = cur / gw;
         ++count;
@@ -309,9 +335,9 @@ void ColorBlobStage::Process(const StageContext& ctx, FrameResult& in_out) {
 
         auto try_push = [&](uint32_t nx, uint32_t ny) {
           const uint32_t nidx = ny * gw + nx;
-          if (mask_scratch_[nidx] == kMaskUnvisited) {
-            mask_scratch_[nidx] = kMaskVisited;
-            bfs_queue_.push_back(nidx);
+          if (mask_scratch[nidx] == kMaskUnvisited) {
+            mask_scratch[nidx] = kMaskVisited;
+            bfs_queue.push_back(nidx);
           }
         };
         if (cx > 0) try_push(cx - 1, cy);

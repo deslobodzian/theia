@@ -10,6 +10,7 @@
 
 #include "core/backends/apriltag_stage.hpp"
 #include "core/backends/color_blob_stage.hpp"
+#include "core/backends/gpu_apriltag_backend.hpp"
 #include "core/backends/ml_object_stage.hpp"
 #include "core/backends/ml_stub_backend.hpp"
 #include "core/capture/camera_factory.hpp"
@@ -954,6 +955,321 @@ TEST(PipelineStageTest, LiveStageSwappingAndCustomStageFactory) {
   EXPECT_FALSE(r3.pose.valid);
   ASSERT_GE(r3.objects.size(), 1u);
   EXPECT_EQ(r3.objects[0].label, "only_blob");
+}
+
+TEST(PipelineStageTest, MlObjectStageConcurrentConfigureAndProcessHasNoRace) {
+  // Custom unsynchronized backend that detects any concurrent overlap between
+  // Load() and Infer() on the same backend instance (both logically via atomic
+  // counters and under TSan via an unsynchronized std::string field).
+  struct OverlapDetectingBackend final : public MlInferenceBackend {
+    std::atomic<int> in_load{0};
+    std::atomic<int> in_infer{0};
+    std::atomic<bool> overlap_detected{false};
+    std::string unsync_model_path;
+
+    std::string name() const override { return "overlap-detect-ml"; }
+    bool Load(const MlModelSpec& spec, std::string*) override {
+      in_load.fetch_add(1, std::memory_order_acq_rel);
+      if (in_infer.load(std::memory_order_acquire) > 0) {
+        overlap_detected.store(true, std::memory_order_release);
+      }
+      unsync_model_path = spec.model_path;
+      std::this_thread::sleep_for(std::chrono::microseconds(200));
+      if (in_infer.load(std::memory_order_acquire) > 0) {
+        overlap_detected.store(true, std::memory_order_release);
+      }
+      in_load.fetch_sub(1, std::memory_order_acq_rel);
+      return true;
+    }
+    bool Infer(const Frame&, std::vector<MlRawDetection>& out,
+               std::string*) override {
+      in_infer.fetch_add(1, std::memory_order_acq_rel);
+      if (in_load.load(std::memory_order_acquire) > 0) {
+        overlap_detected.store(true, std::memory_order_release);
+      }
+      const bool non_empty = !unsync_model_path.empty();
+      std::this_thread::sleep_for(std::chrono::microseconds(200));
+      if (in_load.load(std::memory_order_acquire) > 0) {
+        overlap_detected.store(true, std::memory_order_release);
+      }
+      if (non_empty) {
+        out.push_back(MlRawDetection{
+            .class_id = 0,
+            .label = "obj",
+            .confidence = 0.9,
+            .bbox_norm = {0.1, 0.1, 0.2, 0.2},
+        });
+      }
+      in_infer.fetch_sub(1, std::memory_order_acq_rel);
+      return true;
+    }
+  };
+
+  FrameMetadata meta;
+  meta.width = 64;
+  meta.height = 64;
+  meta.stride = 64;
+  meta.format = PixelFormat::kGray8;
+  Frame frame = Frame::Owned(meta, std::vector<uint8_t>(64 * 64, 128));
+  const auto cam = gpu_apriltags::CameraModel::make_pinhole(
+      100.0, 100.0, 32.0, 32.0, 64, 64);
+  const CameraExtrinsics ext{};
+  const FieldLayout layout{};
+  StageContext ctx{
+      .frame = frame,
+      .gray8 = frame.data(),
+      .gray_stride = 64,
+      .camera_model = cam,
+      .extrinsics = ext,
+      .layout = layout,
+      .calibrated = false,
+      .effective_capture_ns = 1'000'000LL,
+  };
+
+  // 1. Injected backend: Configure() + Process() concurrently must never
+  //    overlap Load() and Infer() on the same backend instance.
+  {
+    auto injected = std::make_shared<OverlapDetectingBackend>();
+    MlObjectStage stage("ml_injected", injected);
+    stage.Configure({{"model_path", "m0.mlpackage"}});
+
+    std::atomic<bool> stop{false};
+    std::thread proc_thread([&]() {
+      while (!stop.load(std::memory_order_acquire)) {
+        FrameResult res;
+        stage.Process(ctx, res);
+      }
+    });
+    for (int i = 1; i <= 40; ++i) {
+      stage.Configure({{"model_path", "m" + std::to_string(i) + ".mlpackage"}});
+    }
+    stop.store(true, std::memory_order_release);
+    proc_thread.join();
+    EXPECT_FALSE(injected->overlap_detected.load(std::memory_order_acquire));
+  }
+
+  // 2. Factory-created (non-injected) backend with same runtime re-configured
+  //    concurrently with Process() must never call Load() on an in-use backend.
+  {
+    auto shared_overlap = std::make_shared<std::atomic<bool>>(false);
+    RegisterMlBackendFactory("overlap_detect_runtime", [shared_overlap]() {
+      struct FactoryBackend final : public MlInferenceBackend {
+        explicit FactoryBackend(std::shared_ptr<std::atomic<bool>> flag)
+            : overlap_flag(std::move(flag)) {}
+        std::shared_ptr<std::atomic<bool>> overlap_flag;
+        std::atomic<int> in_load{0};
+        std::atomic<int> in_infer{0};
+        std::string unsync_path;
+
+        std::string name() const override { return "factory-overlap-ml"; }
+        bool Load(const MlModelSpec& spec, std::string*) override {
+          in_load.fetch_add(1, std::memory_order_acq_rel);
+          if (in_infer.load(std::memory_order_acquire) > 0) {
+            overlap_flag->store(true, std::memory_order_release);
+          }
+          unsync_path = spec.model_path;
+          std::this_thread::sleep_for(std::chrono::microseconds(200));
+          if (in_infer.load(std::memory_order_acquire) > 0) {
+            overlap_flag->store(true, std::memory_order_release);
+          }
+          in_load.fetch_sub(1, std::memory_order_acq_rel);
+          return true;
+        }
+        bool Infer(const Frame&, std::vector<MlRawDetection>& out,
+                   std::string*) override {
+          in_infer.fetch_add(1, std::memory_order_acq_rel);
+          if (in_load.load(std::memory_order_acquire) > 0) {
+            overlap_flag->store(true, std::memory_order_release);
+          }
+          const bool ok = !unsync_path.empty();
+          std::this_thread::sleep_for(std::chrono::microseconds(200));
+          if (in_load.load(std::memory_order_acquire) > 0) {
+            overlap_flag->store(true, std::memory_order_release);
+          }
+          if (ok) {
+            out.push_back(MlRawDetection{
+                .class_id = 1,
+                .label = "f_obj",
+                .confidence = 0.95,
+                .bbox_norm = {0.2, 0.2, 0.2, 0.2},
+            });
+          }
+          in_infer.fetch_sub(1, std::memory_order_acq_rel);
+          return true;
+        }
+      };
+      return std::make_unique<FactoryBackend>(shared_overlap);
+    });
+
+    MlObjectStage stage("ml_factory");
+    stage.Configure(
+        {{"runtime", "overlap_detect_runtime"}, {"model_path", "v0"}});
+
+    std::atomic<bool> stop{false};
+    std::thread proc_thread([&]() {
+      while (!stop.load(std::memory_order_acquire)) {
+        FrameResult res;
+        stage.Process(ctx, res);
+      }
+    });
+    for (int i = 1; i <= 40; ++i) {
+      stage.Configure({{"runtime", "overlap_detect_runtime"},
+                       {"model_path", "v" + std::to_string(i)}});
+    }
+    stop.store(true, std::memory_order_release);
+    proc_thread.join();
+    EXPECT_FALSE(shared_overlap->load(std::memory_order_acquire));
+  }
+}
+
+TEST(PipelineStageTest, ColorBlobStageDoesNotHoldMutexAcrossPixelScan) {
+  // Large enough RGB8 HSV frame (1024x1024, decimate=1) that pixel scan + BFS
+  // takes multiple milliseconds, so holding mu_ across Process() stalls
+  // concurrent config() readers until Process() exits.
+  constexpr uint32_t kW = 1024;
+  constexpr uint32_t kH = 1024;
+  std::vector<uint8_t> rgb(static_cast<size_t>(kW) * kH * 3u, 0u);
+  // Fill entire frame with saturated red pixels (huge single BFS component).
+  for (size_t i = 0; i < static_cast<size_t>(kW) * kH; ++i) {
+    rgb[i * 3u + 0u] = 240u;
+    rgb[i * 3u + 1u] = 20u;
+    rgb[i * 3u + 2u] = 20u;
+  }
+  FrameMetadata meta;
+  meta.width = kW;
+  meta.height = kH;
+  meta.stride = kW * 3u;
+  meta.format = PixelFormat::kRgb8;
+  Frame frame = Frame::Owned(meta, std::move(rgb));
+
+  const auto cam = gpu_apriltags::CameraModel::make_pinhole(
+      600.0, 600.0, 512.0, 512.0, static_cast<int>(kW), static_cast<int>(kH));
+  const CameraExtrinsics ext{};
+  const FieldLayout layout{};
+  StageContext ctx{
+      .frame = frame,
+      .gray8 = nullptr,
+      .gray_stride = 0,
+      .camera_model = cam,
+      .extrinsics = ext,
+      .layout = layout,
+      .calibrated = false,
+      .effective_capture_ns = 1'000'000LL,
+  };
+
+  ColorBlobStage stage("color_concurrency");
+  stage.Configure({{"color_space", "hsv"},
+                   {"h_min", 340.0},
+                   {"h_max", 20.0},
+                   {"s_min", 100},
+                   {"v_min", 100},
+                   {"decimate", 1},
+                   {"min_area_px", 100}});
+
+  // Warm up allocations once.
+  {
+    FrameResult warm;
+    stage.Process(ctx, warm);
+    ASSERT_EQ(warm.objects.size(), 1u);
+  }
+
+  std::atomic<bool> in_scan{false};
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> config_reads_during_scan{0};
+
+  std::thread reader([&]() {
+    while (!stop.load(std::memory_order_acquire)) {
+      if (in_scan.load(std::memory_order_acquire)) {
+        const auto cfg = stage.config();
+        if (in_scan.load(std::memory_order_acquire) &&
+            cfg.color_space == "hsv") {
+          config_reads_during_scan.fetch_add(1, std::memory_order_relaxed);
+        }
+      } else {
+        std::this_thread::yield();
+      }
+    }
+  });
+
+  for (int iter = 0; iter < 5; ++iter) {
+    FrameResult res;
+    in_scan.store(true, std::memory_order_release);
+    stage.Process(ctx, res);
+    in_scan.store(false, std::memory_order_release);
+    ASSERT_EQ(res.objects.size(), 1u);
+  }
+  stop.store(true, std::memory_order_release);
+  reader.join();
+
+  // If mu_ is held across Process(), reader blocks until Process() returns and
+  // observes in_scan == false, yielding ~0 reads during scan. When mu_ is
+  // released before scanning, reader completes thousands of reads mid-scan.
+  EXPECT_GT(config_reads_during_scan.load(std::memory_order_acquire), 100u);
+}
+
+TEST(GpuAprilTagBackendTest, PreservesExplicitRoiModeForMetalDenseAndSparse) {
+  // 1. Defaults preserve AutoTileFilter across auto/metal/dense/sparse and
+  //    DirectEsmTracking for esm.
+  {
+    DetectorSettings s;
+    EXPECT_EQ(s.gpu_roi_mode, gpu_apriltags::RoiMode::AutoTileFilter);
+
+    s.backend = "auto";
+    auto m = ResolveGpuDetectorModes(s);
+    EXPECT_EQ(m.pipeline_mode, gpu_apriltags::PipelineMode::DenseAprilTag3);
+    EXPECT_EQ(m.roi_mode, gpu_apriltags::RoiMode::AutoTileFilter);
+
+    s.backend = "metal";
+    m = ResolveGpuDetectorModes(s);
+    EXPECT_EQ(m.pipeline_mode, gpu_apriltags::PipelineMode::DenseAprilTag3);
+    EXPECT_EQ(m.roi_mode, gpu_apriltags::RoiMode::AutoTileFilter);
+
+    s.backend = "dense";
+    m = ResolveGpuDetectorModes(s);
+    EXPECT_EQ(m.pipeline_mode, gpu_apriltags::PipelineMode::DenseAprilTag3);
+    EXPECT_EQ(m.roi_mode, gpu_apriltags::RoiMode::AutoTileFilter);
+
+    s.backend = "sparse";
+    m = ResolveGpuDetectorModes(s);
+    EXPECT_EQ(m.pipeline_mode, gpu_apriltags::PipelineMode::SparseMegakernel);
+    EXPECT_EQ(m.roi_mode, gpu_apriltags::RoiMode::AutoTileFilter);
+
+    s.backend = "esm";
+    m = ResolveGpuDetectorModes(s);
+    EXPECT_EQ(m.pipeline_mode, gpu_apriltags::PipelineMode::SparseMegakernel);
+    EXPECT_EQ(m.roi_mode, gpu_apriltags::RoiMode::DirectEsmTracking);
+  }
+
+  // 2. Explicit TemporalTracking and Disabled ROI modes must NOT be clobbered
+  //    to AutoTileFilter for "metal", "dense", or "sparse".
+  for (const std::string& backend : {"auto", "metal", "dense", "sparse"}) {
+    for (const auto roi_mode : {gpu_apriltags::RoiMode::TemporalTracking,
+                                gpu_apriltags::RoiMode::Disabled,
+                                gpu_apriltags::RoiMode::ExternalMask}) {
+      DetectorSettings s;
+      s.backend = backend;
+      s.gpu_roi_mode = roi_mode;
+      const auto m = ResolveGpuDetectorModes(s);
+      EXPECT_EQ(m.roi_mode, roi_mode) << "backend=" << backend;
+      if (backend == "sparse") {
+        EXPECT_EQ(m.pipeline_mode,
+                  gpu_apriltags::PipelineMode::SparseMegakernel);
+      } else if (backend == "metal" || backend == "dense") {
+        EXPECT_EQ(m.pipeline_mode, gpu_apriltags::PipelineMode::DenseAprilTag3);
+      }
+    }
+  }
+
+  // 3. Explicit "esm" backend preset still forces SparseMegakernel +
+  //    DirectEsmTracking regardless of gpu_roi_mode.
+  {
+    DetectorSettings s;
+    s.backend = "esm";
+    s.gpu_roi_mode = gpu_apriltags::RoiMode::Disabled;
+    const auto m = ResolveGpuDetectorModes(s);
+    EXPECT_EQ(m.pipeline_mode, gpu_apriltags::PipelineMode::SparseMegakernel);
+    EXPECT_EQ(m.roi_mode, gpu_apriltags::RoiMode::DirectEsmTracking);
+  }
 }
 
 }  // namespace

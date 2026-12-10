@@ -1,8 +1,10 @@
 #include "core/persistence.hpp"
 #include "core/frame.hpp"
 #include "core/pipeline_stage.hpp"
+#include "core/time.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -48,6 +50,8 @@ constexpr uint64_t kFnv1a64Prime = 1099511628211ULL;
 constexpr int kOpenCvCv64FType = 6;
 constexpr mode_t kConfigFilePermissions = 0644;
 constexpr int kConfigJsonIndentSpaces = 2;
+// Retry bound when creating a unique O_EXCL temporary file for atomic config save.
+constexpr int kMaxSaveTempFileAttempts = 32;
 
 double NormalizeAngleRad(double rad) noexcept {
   if (rad >= -std::numbers::pi && rad <= std::numbers::pi) return rad;
@@ -988,8 +992,11 @@ nlohmann::json CalibrationRecord::ToJson() const {
   return j;
 }
 
-bool CalibrationRecordFromJson(const nlohmann::json& j, CalibrationRecord* out,
-                               std::string* error) {
+bool ParseCalibrationRecordJson(const nlohmann::json& j, CalibrationRecord* out,
+                                bool allow_normalize_unknown_rms_label,
+                                std::string* normalized_from_label,
+                                std::string* error) {
+  if (normalized_from_label) normalized_from_label->clear();
   if (!out) return false;
   if (!j.is_object()) {
     if (error) *error = "calibration record must be a JSON object";
@@ -1003,6 +1010,9 @@ bool CalibrationRecordFromJson(const nlohmann::json& j, CalibrationRecord* out,
   if (!CameraModelFromJson(model_json, &rec.camera_model, error)) {
     return false;
   }
+  if (!ValidateNonFoldingCameraModel(rec.camera_model, {}, error)) {
+    return false;
+  }
   if (j.contains("imported")) {
     if (!j["imported"].is_boolean()) {
       if (error) *error = "calibration.imported must be a boolean";
@@ -1010,22 +1020,48 @@ bool CalibrationRecordFromJson(const nlohmann::json& j, CalibrationRecord* out,
     }
     rec.imported = j["imported"].get<bool>();
   }
-  const bool explicit_unknown_label =
-      j.contains("quality_label") && j["quality_label"].is_string() &&
-      j["quality_label"].get<std::string>() == "Unknown";
+
+  bool has_quality_label = false;
+  std::string raw_quality_label;
+  if (j.contains("quality_label")) {
+    if (!j["quality_label"].is_string()) {
+      if (error) *error = "calibration.quality_label must be a string";
+      return false;
+    }
+    raw_quality_label = j["quality_label"].get<std::string>();
+    if (raw_quality_label != "Good" && raw_quality_label != "Fair" &&
+        raw_quality_label != "Poor" && raw_quality_label != "Unknown" &&
+        raw_quality_label != "Uncalibrated") {
+      if (error) {
+        *error =
+            "calibration.quality_label must be Good, Fair, Poor, Unknown, or Uncalibrated";
+      }
+      return false;
+    }
+    has_quality_label = true;
+  }
+
   if (j.contains("reproj_error_px")) {
     if (!IsFiniteNumber(j["reproj_error_px"], &rec.reproj_error_px)) {
       if (error) *error = "calibration.reproj_error_px must be a finite number";
       return false;
     }
-    const bool label_missing_or_unknown =
-        !j.contains("quality_label") || explicit_unknown_label;
-    const bool allow_unknown_sentinel =
-        (rec.reproj_error_px == kUnknownReprojErrorPx) &&
-        label_missing_or_unknown;
-    if (rec.reproj_error_px < 0.0 && !allow_unknown_sentinel) {
-      if (error) *error = "calibration.reproj_error_px must be non-negative";
-      return false;
+    if (rec.reproj_error_px < 0.0) {
+      const bool is_unknown_sentinel =
+          (rec.reproj_error_px == kUnknownReprojErrorPx);
+      const bool label_missing_or_unknown =
+          !has_quality_label || raw_quality_label == "Unknown";
+      const bool can_normalize_optimistic_label =
+          allow_normalize_unknown_rms_label &&
+          (raw_quality_label == "Good" || raw_quality_label == "Fair");
+      if (!is_unknown_sentinel ||
+          (!label_missing_or_unknown && !can_normalize_optimistic_label)) {
+        if (error) *error = "calibration.reproj_error_px must be non-negative";
+        return false;
+      }
+      if (can_normalize_optimistic_label && normalized_from_label) {
+        *normalized_from_label = raw_quality_label;
+      }
     }
   }
   // When reproj_error_px is omitted, CalibrationRecord defaults to -1.0 (Unknown).
@@ -1056,17 +1092,8 @@ bool CalibrationRecordFromJson(const nlohmann::json& j, CalibrationRecord* out,
       !read_nonneg_unc("cy_uncertainty_px", rec.cy_uncertainty_px)) {
     return false;
   }
-  if (j.contains("quality_label") && j["quality_label"].is_string()) {
-    rec.quality_label = j["quality_label"].get<std::string>();
-    if (rec.quality_label != "Good" && rec.quality_label != "Fair" &&
-        rec.quality_label != "Poor" && rec.quality_label != "Unknown" &&
-        rec.quality_label != "Uncalibrated") {
-      if (error) {
-        *error =
-            "calibration.quality_label must be Good, Fair, Poor, Unknown, or Uncalibrated";
-      }
-      return false;
-    }
+  if (has_quality_label) {
+    rec.quality_label = raw_quality_label;
     // Missing or unknown-sentinel RMS cannot claim Good or Fair quality.
     if (rec.reproj_error_px < 0.0 && rec.quality_label != "Poor" &&
         rec.quality_label != "Uncalibrated") {
@@ -1097,6 +1124,12 @@ bool CalibrationRecordFromJson(const nlohmann::json& j, CalibrationRecord* out,
   }
   *out = rec;
   return true;
+}
+
+bool CalibrationRecordFromJson(const nlohmann::json& j, CalibrationRecord* out,
+                               std::string* error) {
+  return ParseCalibrationRecordJson(
+      j, out, /*allow_normalize_unknown_rms_label=*/false, nullptr, error);
 }
 
 nlohmann::json ExportOpenCvCalibrationJson(const CalibrationRecord& rec) {
@@ -1825,15 +1858,26 @@ bool SaveToFile(const std::filesystem::path& path, const VisionConfig& config,
 
   const std::string payload =
       ExportJsonString(config, kConfigJsonIndentSpaces) + "\n";
-  const std::filesystem::path tmp_path =
-      path.string() + ".tmp." + std::to_string(::getpid());
-
-  const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC,
-                        kConfigFilePermissions);
+  static std::atomic<uint64_t> next_tmp_seq{1};
+  const auto pid = static_cast<unsigned long>(::getpid());
+  const int64_t now_ns = steady_now_ns();
+  std::filesystem::path tmp_path;
+  int fd = -1;
+  int open_errno = 0;
+  for (int attempt = 0; attempt < kMaxSaveTempFileAttempts; ++attempt) {
+    const uint64_t seq = next_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+    tmp_path = path.string() + ".tmp." + std::to_string(pid) + "." +
+               std::to_string(now_ns) + "." + std::to_string(seq);
+    fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
+                kConfigFilePermissions);
+    if (fd >= 0) break;
+    open_errno = errno;
+    if (open_errno != EEXIST) break;
+  }
   if (fd < 0) {
     if (error) {
       *error = "failed to open temp config file '" + tmp_path.string() +
-               "': " + std::strerror(errno);
+               "': " + std::strerror(open_errno);
     }
     return false;
   }
@@ -2351,8 +2395,12 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
             for (auto cal_it = jc["calibrations"].begin();
                  cal_it != jc["calibrations"].end(); ++cal_it) {
               CalibrationRecord rec;
+              std::string normalized_from_label;
               std::string cal_err;
-              if (!CalibrationRecordFromJson(cal_it.value(), &rec, &cal_err)) {
+              if (!ParseCalibrationRecordJson(
+                      cal_it.value(), &rec,
+                      /*allow_normalize_unknown_rms_label=*/true,
+                      &normalized_from_label, &cal_err)) {
                 warn("cameras[" + key + "].calibrations[" + cal_it.key() +
                      "] invalid (" + cal_err + "); skipped");
                 continue;
@@ -2365,6 +2413,12 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
                      "] resolution mismatch (expected " + expected_key +
                      "); skipped");
                 continue;
+              }
+              if (!normalized_from_label.empty()) {
+                warn("cameras[" + key + "].calibrations[" + cal_it.key() +
+                     "] had unknown reproj_error_px (-1.0) paired with "
+                     "quality_label '" +
+                     normalized_from_label + "'; normalized to 'Unknown'");
               }
               if (rec.quality_label == "Unknown" || rec.reproj_error_px < 0.0) {
                 warn("cameras[" + key + "].calibrations[" + cal_it.key() +

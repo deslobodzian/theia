@@ -223,9 +223,35 @@ cc_library(
         ":field_layout",
         ":frame",
         ":pipeline",
+        ":time",
         "@gpu_apriltags//:pose",
         "@nlohmann_json//:json",
     ],
+)
+
+cc_library(
+    name = "aruco_dict",
+    srcs = ["aruco_dict.cc"],
+    hdrs = ["aruco_dict.hpp"],
+)
+
+cc_library(
+    name = "charuco_detector",
+    srcs = ["charuco_detector.cc"],
+    hdrs = ["charuco_detector.hpp"],
+    deps = [":aruco_dict"],
+)
+
+cc_library(
+    name = "checkerboard_detector",
+    srcs = ["checkerboard_detector.cc"],
+    hdrs = ["checkerboard_detector.hpp"],
+)
+
+cc_library(
+    name = "circles_grid_detector",
+    srcs = ["circles_grid_detector.cc"],
+    hdrs = ["circles_grid_detector.hpp"],
 )
 
 cc_library(
@@ -233,7 +259,11 @@ cc_library(
     srcs = ["calibration_session.cc"],
     hdrs = ["calibration_session.hpp"],
     deps = [
+        ":aruco_dict",
         ":camera_source",
+        ":charuco_detector",
+        ":checkerboard_detector",
+        ":circles_grid_detector",
         ":detector_hdr",
         ":field_layout",
         ":persistence",
@@ -299,6 +329,7 @@ cc_test(
         ":color_blob_stage",
         ":field_layout",
         ":frame",
+        ":gpu_apriltag_backend",
         ":ml_backend",
         ":ml_object_stage",
         ":persistence",
@@ -343,6 +374,53 @@ cc_test(
         "@platforms//os:macos": ["//core/capture:uvc_macos"],
         "//conditions:default": [],
     }),
+)
+
+cc_test(
+    name = "charuco_detector_test",
+    size = "small",
+    srcs = ["tests/charuco_detector_test.cc"],
+    deps = [
+        ":aruco_dict",
+        ":charuco_detector",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "circles_grid_detector_test",
+    size = "small",
+    srcs = ["tests/circles_grid_detector_test.cc"],
+    deps = [
+        ":circles_grid_detector",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "checkerboard_calibration_test",
+    size = "small",
+    srcs = ["tests/checkerboard_calibration_test.cc"],
+    deps = [
+        ":calibration_session",
+        ":checkerboard_detector",
+        "@googletest//:gtest_main",
+        "@gpu_apriltags//:pose",
+    ],
+)
+
+cc_test(
+    name = "multi_target_calibration_test",
+    size = "small",
+    srcs = ["tests/multi_target_calibration_test.cc"],
+    deps = [
+        ":aruco_dict",
+        ":calibration_session",
+        ":charuco_detector",
+        ":circles_grid_detector",
+        "@googletest//:gtest_main",
+        "@gpu_apriltags//:pose",
+    ],
 )
 
 cc_test(

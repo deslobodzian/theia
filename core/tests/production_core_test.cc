@@ -4550,5 +4550,674 @@ TEST(RecordedCameraSourceTest,
   std::filesystem::remove_all(tmp_dir);
 }
 
+TEST(PersistenceTest, LoadFromFileWithWarningsNormalizesUnknownRmsGoodLabel) {
+  const auto tmp_dir =
+      UniqueTestTempDir("vision_unknown_rms_good_disk_normalize");
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+  const auto cfg_path = tmp_dir / "config.json";
+
+  // Hand-edited / legacy disk config with reproj_error_px = -1.0 paired with
+  // optimistic Good/Fair labels alongside a Poor (-1.0 + Poor) and an invalid
+  // negative (-0.5) entry.
+  const nlohmann::json raw_cfg = {
+      {"schema_version", 1},
+      {"cameras",
+       {{"usb-port-1",
+         {{"stable_key", "usb-port-1"},
+          {"name", "front-left"},
+          {"extrinsics",
+           {{"x_m", 0.2},
+            {"y_m", 0.0},
+            {"z_m", 0.5},
+            {"roll_rad", 0.0},
+            {"pitch_rad", 0.0},
+            {"yaw_rad", 0.0}}},
+          {"calibrations",
+           {{"1280x720",
+             {{"camera_model",
+               {{"distortion_model", "brown_conrady"},
+                {"width", 1280},
+                {"height", 720},
+                {"fx", 810.0},
+                {"fy", 812.0},
+                {"cx", 640.0},
+                {"cy", 360.0},
+                {"k1", -0.10},
+                {"k2", 0.02},
+                {"p1", 0.0},
+                {"p2", 0.0},
+                {"k3", 0.0}}},
+              {"reproj_error_px", -1.0},
+              {"quality_label", "Good"},
+              {"imported", true}}},
+            {"640x480",
+             {{"camera_model",
+               {{"distortion_model", "pinhole"},
+                {"width", 640},
+                {"height", 480},
+                {"fx", 500.0},
+                {"fy", 500.0},
+                {"cx", 320.0},
+                {"cy", 240.0}}},
+              {"reproj_error_px", -1.0},
+              {"quality_label", "Fair"}}},
+            {"800x600",
+             {{"camera_model",
+               {{"distortion_model", "pinhole"},
+                {"width", 800},
+                {"height", 600},
+                {"fx", 600.0},
+                {"fy", 600.0},
+                {"cx", 400.0},
+                {"cy", 300.0}}},
+              {"reproj_error_px", -1.0},
+              {"quality_label", "Poor"}}},
+            {"1024x768",
+             {{"camera_model",
+               {{"distortion_model", "pinhole"},
+                {"width", 1024},
+                {"height", 768},
+                {"fx", 700.0},
+                {"fy", 700.0},
+                {"cx", 512.0},
+                {"cy", 384.0}}},
+              {"reproj_error_px", -0.5},
+              {"quality_label", "Unknown"}}}}}}}}}};
+
+  {
+    std::ofstream out(cfg_path);
+    out << raw_cfg.dump(2);
+  }
+
+  VisionConfig loaded;
+  std::vector<std::string> warnings;
+  std::string err;
+  ASSERT_TRUE(LoadFromFileWithWarnings(cfg_path, &loaded, &warnings, &err))
+      << err;
+  ASSERT_EQ(loaded.cameras.count("usb-port-1"), 1u);
+  const auto& cam = loaded.cameras.at("usb-port-1");
+
+  // Unknown-RMS records paired with Good/Fair are normalized to Unknown and
+  // preserved (valid intrinsics are NOT dropped).
+  const auto* cal720 = cam.FindUsableCalibration(1280, 720);
+  ASSERT_NE(cal720, nullptr);
+  EXPECT_DOUBLE_EQ(cal720->reproj_error_px, kUnknownReprojErrorPx);
+  EXPECT_EQ(cal720->quality_label, "Unknown");
+  EXPECT_DOUBLE_EQ(cal720->camera_model.fx, 810.0);
+  EXPECT_DOUBLE_EQ(cal720->camera_model.k1, -0.10);
+
+  const auto* cal480 = cam.FindUsableCalibration(640, 480);
+  ASSERT_NE(cal480, nullptr);
+  EXPECT_DOUBLE_EQ(cal480->reproj_error_px, kUnknownReprojErrorPx);
+  EXPECT_EQ(cal480->quality_label, "Unknown");
+  EXPECT_DOUBLE_EQ(cal480->camera_model.fx, 500.0);
+
+  // Poor (-1.0 + Poor) and invalid negative (-0.5) are still rejected.
+  EXPECT_EQ(cam.FindUsableCalibration(800, 600), nullptr);
+  EXPECT_EQ(cam.FindCalibration(800, 600), nullptr);
+  EXPECT_EQ(cam.FindCalibration(1024, 768), nullptr);
+
+  bool saw_normalized_warn = false;
+  bool saw_unknown_rms_warn = false;
+  for (const auto& w : warnings) {
+    if (w.find("normalized to 'Unknown'") != std::string::npos) {
+      saw_normalized_warn = true;
+    }
+    if (w.find("unknown RMS") != std::string::npos) {
+      saw_unknown_rms_warn = true;
+    }
+  }
+  EXPECT_TRUE(saw_normalized_warn);
+  EXPECT_TRUE(saw_unknown_rms_warn);
+
+  // Save back to disk and reload via strict LoadFromFile -> normalized records
+  // round-trip cleanly without losing intrinsics!
+  ASSERT_TRUE(SaveToFile(cfg_path, loaded, &err)) << err;
+  VisionConfig reloaded;
+  ASSERT_TRUE(LoadFromFile(cfg_path, &reloaded, &err)) << err;
+  const auto* rt720 = reloaded.cameras.at("usb-port-1").FindUsableCalibration(1280, 720);
+  ASSERT_NE(rt720, nullptr);
+  EXPECT_DOUBLE_EQ(rt720->reproj_error_px, kUnknownReprojErrorPx);
+  EXPECT_EQ(rt720->quality_label, "Unknown");
+  EXPECT_DOUBLE_EQ(rt720->camera_model.fx, 810.0);
+
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(PersistenceTest, RejectsFoldingDistortionOnCalibrationLoadAndImport) {
+  const auto tmp_dir = UniqueTestTempDir("vision_folding_cal_load_test");
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+  const auto cfg_path = tmp_dir / "config.json";
+
+  const nlohmann::json folding_bc = {
+      {"camera_model",
+       {{"distortion_model", "brown_conrady"},
+        {"width", 1280},
+        {"height", 720},
+        {"fx", 800.0},
+        {"fy", 800.0},
+        {"cx", 640.0},
+        {"cy", 360.0},
+        {"k1", -5.0},
+        {"k2", 0.0},
+        {"p1", 0.0},
+        {"p2", 0.0},
+        {"k3", 0.0}}},
+      {"reproj_error_px", 0.25},
+      {"quality_label", "Good"},
+  };
+
+  const nlohmann::json folding_kb = {
+      {"camera_model",
+       {{"distortion_model", "kannala_brandt"},
+        {"width", 1280},
+        {"height", 720},
+        {"fx", 515.0},
+        {"fy", 516.0},
+        {"cx", 640.0},
+        {"cy", 360.0},
+        {"fisheye_k", {-2.0, 0.0, 0.0, 0.0}}}},
+      {"reproj_error_px", 0.25},
+      {"quality_label", "Good"},
+  };
+
+  const nlohmann::json implausible_fx = {
+      {"camera_model",
+       {{"distortion_model", "pinhole"},
+        {"width", 1280},
+        {"height", 720},
+        {"fx", 5.0},
+        {"fy", 800.0},
+        {"cx", 640.0},
+        {"cy", 360.0}}},
+      {"reproj_error_px", 0.20},
+      {"quality_label", "Good"},
+  };
+
+  const nlohmann::json valid_640 = {
+      {"camera_model",
+       {{"distortion_model", "brown_conrady"},
+        {"width", 640},
+        {"height", 480},
+        {"fx", 520.0},
+        {"fy", 520.0},
+        {"cx", 320.0},
+        {"cy", 240.0},
+        {"k1", -0.08},
+        {"k2", 0.015},
+        {"p1", 0.0},
+        {"p2", 0.0},
+        {"k3", 0.0}}},
+      {"reproj_error_px", 0.22},
+      {"quality_label", "Good"},
+  };
+
+  CalibrationRecord rec;
+  std::string err;
+  EXPECT_FALSE(CalibrationRecordFromJson(folding_bc, &rec, &err));
+  EXPECT_FALSE(err.empty());
+  err.clear();
+  EXPECT_FALSE(CalibrationRecordFromJson(folding_kb, &rec, &err));
+  EXPECT_FALSE(err.empty());
+  err.clear();
+  EXPECT_FALSE(CalibrationRecordFromJson(implausible_fx, &rec, &err));
+  EXPECT_FALSE(err.empty());
+  ASSERT_TRUE(CalibrationRecordFromJson(valid_640, &rec, &err)) << err;
+
+  // Strict ImportJson rejects configs containing folding Brown-Conrady or
+  // Kannala-Brandt calibrations.
+  auto make_cfg = [&](const nlohmann::json& cal_1280) {
+    return nlohmann::json{
+        {"schema_version", 1},
+        {"cameras",
+         {{"usb-cam-fold",
+           {{"stable_key", "usb-cam-fold"},
+            {"name", "fold-test"},
+            {"extrinsics",
+             {{"x_m", 0.1},
+              {"y_m", 0.0},
+              {"z_m", 0.4},
+              {"roll_rad", 0.0},
+              {"pitch_rad", 0.0},
+              {"yaw_rad", 0.0}}},
+            {"calibrations",
+             {{"1280x720", cal_1280}, {"640x480", valid_640}}}}}}}};
+  };
+
+  VisionConfig strict_cfg;
+  EXPECT_FALSE(ImportJson(make_cfg(folding_bc), &strict_cfg, &err));
+  EXPECT_FALSE(ImportJson(make_cfg(folding_kb), &strict_cfg, &err));
+
+  // Lenient disk load skips folding 1280x720 with warning while preserving valid
+  // 640x480 calibration.
+  {
+    std::ofstream out(cfg_path);
+    out << make_cfg(folding_kb).dump(2);
+  }
+  VisionConfig disk_cfg;
+  std::vector<std::string> warnings;
+  ASSERT_TRUE(LoadFromFileWithWarnings(cfg_path, &disk_cfg, &warnings, &err))
+      << err;
+  ASSERT_EQ(disk_cfg.cameras.count("usb-cam-fold"), 1u);
+  const auto& cam = disk_cfg.cameras.at("usb-cam-fold");
+  EXPECT_EQ(cam.FindCalibration(1280, 720), nullptr);
+  EXPECT_NE(cam.FindUsableCalibration(640, 480), nullptr);
+  EXPECT_FALSE(warnings.empty());
+
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(PersistenceTest, SaveToFileUsesUniqueTempNamesAndSurvivesConcurrentSaves) {
+  const auto tmp_dir = UniqueTestTempDir("vision_atomic_save_concurrent_test");
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+  const auto cfg_path = tmp_dir / "config.json";
+
+  // 1. Pre-existing legacy `<path>.tmp.<pid>` file must NOT be clobbered or
+  //    renamed away by SaveToFile.
+  const std::filesystem::path legacy_tmp_path =
+      cfg_path.string() + ".tmp." + std::to_string(::getpid());
+  {
+    std::ofstream sentinel(legacy_tmp_path);
+    sentinel << "pre-existing-sentinel";
+  }
+
+  VisionConfig base_cfg;
+  base_cfg.nt4.team_number = 1234;
+  std::string err;
+  ASSERT_TRUE(SaveToFile(cfg_path, base_cfg, &err)) << err;
+  ASSERT_TRUE(std::filesystem::exists(legacy_tmp_path));
+  {
+    std::ifstream in(legacy_tmp_path);
+    std::string content;
+    std::getline(in, content);
+    EXPECT_EQ(content, "pre-existing-sentinel");
+  }
+  std::filesystem::remove(legacy_tmp_path);
+
+  // 2. Concurrent multi-threaded SaveToFile calls to the exact same target path
+  //    must all succeed without temp-file collision, leaving valid JSON and zero
+  //    stray `.tmp.*` files.
+  constexpr int kThreads = 6;
+  constexpr int kSavesPerThread = 20;
+  std::atomic<int> failures{0};
+  std::vector<std::thread> workers;
+  workers.reserve(kThreads);
+  for (int t = 0; t < kThreads; ++t) {
+    workers.emplace_back([&, t]() {
+      for (int i = 0; i < kSavesPerThread; ++i) {
+        VisionConfig cfg;
+        cfg.nt4.team_number = 1000 + t * 100 + i;
+        cfg.field_layout_path =
+            "/tmp/layout_" + std::to_string(t) + "_" + std::to_string(i) +
+            "_" + std::string(static_cast<size_t>((t + i) % 17), 'x') + ".json";
+        std::string save_err;
+        if (!SaveToFile(cfg_path, cfg, &save_err)) {
+          failures.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    });
+  }
+  for (auto& w : workers) w.join();
+  EXPECT_EQ(failures.load(), 0);
+
+  VisionConfig final_cfg;
+  ASSERT_TRUE(LoadFromFile(cfg_path, &final_cfg, &err)) << err;
+  EXPECT_GE(final_cfg.nt4.team_number, 1000);
+
+  int leftover_tmp_files = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(tmp_dir)) {
+    if (entry.path().filename().string().find(".tmp.") != std::string::npos) {
+      ++leftover_tmp_files;
+    }
+  }
+  EXPECT_EQ(leftover_tmp_files, 0);
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(CalibrationSessionTest, RejectsDuplicateAndNearIdenticalBoardPoses) {
+  const auto cam = gpu_apriltags::CameraModel::make_brown_conrady(
+      785.0, 790.0, 640.0, 360.0, 1280, 720, -0.10, 0.02, 0.0, 0.0);
+  const auto board = CalibrationBoardSpec::MakeAprilGrid(3, 2, 0.14, 0.04, 0);
+
+  CalibrationSession sess;
+  sess.Start("usb-dup-gate", 1280, 720,
+             gpu_apriltags::DistortionModel::BrownConrady);
+  std::mt19937_64 rng(31415);
+
+  gpu_apriltags::SE3 T1;
+  T1.R = EulerXYZ(0.25, -0.20, 0.05);
+  T1.t = {-0.20, -0.10, 1.10};
+  const auto sample1 = ProjectBoardSample(board, cam, T1, 0.0, rng);
+  const auto r1 = sess.AddFrameSample(sample1);
+  ASSERT_TRUE(r1.accepted) << r1.reason;
+  const uint32_t cells_after_1 = sess.cells_covered();
+  const uint32_t skew_after_1 = sess.skewed_count();
+
+  // Exact duplicate must be rejected without mutating counts/grid.
+  const auto r_exact_dup = sess.AddFrameSample(sample1);
+  EXPECT_FALSE(r_exact_dup.accepted);
+  EXPECT_FALSE(r_exact_dup.reason.empty());
+  EXPECT_EQ(sess.sample_count(), 1u);
+  EXPECT_EQ(sess.cells_covered(), cells_after_1);
+  EXPECT_EQ(sess.skewed_count(), skew_after_1);
+
+  // Near-identical pose with tiny sub-threshold jitter (+1.5 px) must also be
+  // rejected.
+  CalibrationFrameSample near_dup = sample1;
+  for (auto& pt : near_dup.points) {
+    pt.img_u_px += 1.5;
+    pt.img_v_px -= 1.0;
+  }
+  const auto r_near_dup = sess.AddFrameSample(near_dup);
+  EXPECT_FALSE(r_near_dup.accepted);
+  EXPECT_FALSE(r_near_dup.reason.empty());
+  EXPECT_EQ(sess.sample_count(), 1u);
+
+  // Genuinely distinct pose is accepted.
+  gpu_apriltags::SE3 T2;
+  T2.R = EulerXYZ(-0.22, 0.28, -0.06);
+  T2.t = {0.25, 0.12, 1.35};
+  const auto sample2 = ProjectBoardSample(board, cam, T2, 0.0, rng);
+  const auto r2 = sess.AddFrameSample(sample2);
+  ASSERT_TRUE(r2.accepted) << r2.reason;
+  EXPECT_EQ(sess.sample_count(), 2u);
+
+  // Duplicate against an earlier (non-most-recent) sample is still rejected.
+  const auto r_dup_older = sess.AddFrameSample(sample1);
+  EXPECT_FALSE(r_dup_older.accepted);
+  EXPECT_EQ(sess.sample_count(), 2u);
+
+  // Removing sample1 allows capturing T1 again cleanly.
+  ASSERT_TRUE(sess.RemoveSample(r1.sample_id));
+  EXPECT_EQ(sess.sample_count(), 1u);
+  const auto r1_again = sess.AddFrameSample(sample1);
+  EXPECT_TRUE(r1_again.accepted) << r1_again.reason;
+  EXPECT_EQ(sess.sample_count(), 2u);
+}
+
+TEST(CalibrationSessionTest,
+     RemoveLastSampleResetsCleanlyAndConcurrentSolveIsLockFreeAndSafe) {
+  const auto true_cam = gpu_apriltags::CameraModel::make_brown_conrady(
+      785.0, 790.0, 652.0, 348.0, 1280, 720, -0.12, 0.035, 0.0008, -0.0006);
+  const auto board = CalibrationBoardSpec::MakeAprilGrid(3, 2, 0.14, 0.04, 0);
+  std::mt19937_64 rng(2026);
+
+  struct ViewPose {
+    double tx, ty, tz, rx_deg, ry_deg, rz_deg;
+  };
+  const std::vector<ViewPose> views = {
+      { 0.00,  0.00, 0.85,   0.0,   0.0,   0.0},
+      {-0.42, -0.22, 1.10,  22.0,  28.0,   5.0},
+      { 0.00, -0.24, 1.15,  26.0,   5.0,  -4.0},
+      { 0.42, -0.22, 1.10,  20.0, -28.0,   6.0},
+      {-0.46,  0.00, 1.15,  -6.0,  30.0,  -5.0},
+      { 0.46,  0.00, 1.15,   8.0, -30.0,   5.0},
+      {-0.42,  0.22, 1.10, -24.0,  26.0,  -6.0},
+      { 0.00,  0.24, 1.15, -28.0,  -4.0,   4.0},
+      { 0.42,  0.22, 1.10, -22.0, -26.0,   8.0},
+      {-0.75, -0.35, 2.20,  15.0,  22.0,  -3.0},
+      { 0.75,  0.35, 2.25, -18.0, -24.0,   7.0},
+      { 0.00,  0.00, 2.40,  28.0, -20.0,  12.0},
+      {-0.26, -0.14, 0.80, -20.0,  24.0,  -8.0},
+      { 0.26,  0.14, 0.82,  24.0, -22.0,   9.0},
+  };
+
+  auto build_samples = [&]() {
+    std::vector<CalibrationFrameSample> out;
+    out.reserve(views.size());
+    for (const auto& v : views) {
+      gpu_apriltags::SE3 T;
+      T.R = EulerXYZ(v.rx_deg * kPi / 180.0, v.ry_deg * kPi / 180.0,
+                     v.rz_deg * kPi / 180.0);
+      T.t = {v.tx, v.ty, v.tz};
+      out.push_back(ProjectBoardSample(board, true_cam, T, 0.10, rng));
+    }
+    return out;
+  };
+  const auto samples = build_samples();
+
+  // 1. Removing the sole remaining sample during kCapturing resets every
+  //    counter, live-preview field, and StatusJson field cleanly with no stale
+  //    state or out-of-bounds access.
+  {
+    CalibrationSession sess;
+    // Calling Solve() on a fresh kIdle session fails without polluting
+    // last_result_.
+    const auto initial_idle_solve = sess.Solve();
+    EXPECT_FALSE(initial_idle_solve.success);
+    EXPECT_FALSE(initial_idle_solve.error.empty());
+    EXPECT_EQ(sess.state(), CalibrationSessionState::kIdle);
+    EXPECT_FALSE(sess.is_solving());
+    EXPECT_FALSE(sess.GetLastResult().has_value());
+    EXPECT_TRUE(sess.StatusJson()["last_result"].is_null());
+
+    sess.Start("usb-remove-last", 1280, 720,
+               gpu_apriltags::DistortionModel::BrownConrady);
+    std::vector<TagDetection> preview_tags;
+    for (int id = 0; id < 2; ++id) {
+      TagDetection td;
+      td.tag_id = id;
+      preview_tags.push_back(td);
+    }
+    sess.UpdateLivePreview(preview_tags);
+    EXPECT_TRUE(sess.live_board_detected());
+
+    const auto added = sess.AddFrameSample(samples[0]);
+    ASSERT_TRUE(added.accepted);
+    ASSERT_TRUE(sess.RemoveSample(added.sample_id));
+    EXPECT_FALSE(sess.RemoveSample(added.sample_id));
+    EXPECT_EQ(sess.state(), CalibrationSessionState::kIdle);
+    EXPECT_FALSE(sess.IsActive());
+    EXPECT_EQ(sess.sample_count(), 0u);
+    EXPECT_EQ(sess.cells_covered(), 0u);
+    EXPECT_EQ(sess.scale_near_count(), 0u);
+    EXPECT_EQ(sess.scale_mid_count(), 0u);
+    EXPECT_EQ(sess.scale_far_count(), 0u);
+    EXPECT_EQ(sess.skewed_count(), 0u);
+    EXPECT_EQ(sess.flat_count(), 0u);
+    EXPECT_FALSE(sess.live_board_detected());
+    EXPECT_EQ(sess.live_matched_tags(), 0u);
+    EXPECT_EQ(sess.live_matched_corners(), 0u);
+    EXPECT_FALSE(sess.ready_to_solve());
+    EXPECT_FALSE(sess.GetLastResult().has_value());
+    const auto st = sess.StatusJson();
+    EXPECT_EQ(st["active"], false);
+    EXPECT_EQ(st["state"], "idle");
+    EXPECT_EQ(st["samples"].size(), 0u);
+    EXPECT_TRUE(st["last_result"].is_null());
+
+    // Calling Solve() after removing the last sample (kIdle) fails cleanly
+    // without polluting last_result_.
+    const auto empty_solve = sess.Solve();
+    EXPECT_FALSE(empty_solve.success);
+    EXPECT_FALSE(empty_solve.error.empty());
+    EXPECT_EQ(sess.state(), CalibrationSessionState::kIdle);
+    EXPECT_FALSE(sess.is_solving());
+    EXPECT_FALSE(sess.GetLastResult().has_value());
+    EXPECT_TRUE(sess.StatusJson()["last_result"].is_null());
+  }
+
+  // 2. Lock-free Solve(nullptr) allows concurrent StatusJson/UpdateLivePreview/
+  //    getters without blocking on LM optimization, and TryApplySolveResult
+  //    applies cleanly under a separate config lock.
+  {
+    CalibrationSession sess;
+    sess.Start("usb-lockfree-solve", 1280, 720,
+               gpu_apriltags::DistortionModel::BrownConrady);
+    for (const auto& s : samples) {
+      ASSERT_TRUE(sess.AddFrameSample(s).accepted);
+    }
+
+    std::atomic<bool> solve_done{false};
+    std::atomic<uint64_t> concurrent_status_reads{0};
+    std::vector<TagDetection> preview_tags;
+    TagDetection td;
+    td.tag_id = 0;
+    preview_tags.push_back(td);
+
+    std::thread reader([&]() {
+      while (!solve_done.load(std::memory_order_acquire)) {
+        const auto st = sess.StatusJson();
+        (void)sess.IsActive();
+        (void)sess.GetLastResult();
+        (void)sess.options();
+        (void)sess.coverage_grid();
+        sess.UpdateLivePreview(preview_tags);
+        if (st.is_object()) {
+          concurrent_status_reads.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    });
+
+    auto solved = sess.Solve(nullptr);
+    solve_done.store(true, std::memory_order_release);
+    reader.join();
+
+    ASSERT_TRUE(solved.success) << solved.error;
+    EXPECT_EQ(solved.record.quality_label, "Good");
+    EXPECT_FALSE(solved.applied_to_config);
+    EXPECT_GT(concurrent_status_reads.load(std::memory_order_acquire), 10u);
+
+    CameraConfigEntry target;
+    target.stable_key = "usb-lockfree-solve";
+    ASSERT_TRUE(sess.TryApplySolveResult(&solved, &target));
+    EXPECT_TRUE(solved.applied_to_config);
+    ASSERT_NE(target.FindUsableCalibration(1280, 720), nullptr);
+    const auto lr = sess.GetLastResult();
+    ASSERT_TRUE(lr.has_value());
+    EXPECT_TRUE(lr->applied_to_config);
+
+    // Mutating the session (Cancel / RemoveSample) prevents stale apply.
+    sess.Cancel();
+    CameraConfigEntry stale_target;
+    EXPECT_FALSE(sess.TryApplySolveResult(&solved, &stale_target));
+    EXPECT_EQ(stale_target.FindCalibration(1280, 720), nullptr);
+  }
+
+  // 3. Concurrent RemoveSample (removing all samples down to empty) while
+  //    Solve() is executing lock-free must never crash/OOB or resurrect kSolved.
+  {
+    CalibrationSession sess;
+    sess.Start("usb-concurrent-remove", 1280, 720,
+               gpu_apriltags::DistortionModel::BrownConrady);
+    std::vector<uint64_t> ids;
+    for (const auto& s : samples) {
+      const auto r = sess.AddFrameSample(s);
+      ASSERT_TRUE(r.accepted);
+      ids.push_back(r.sample_id);
+    }
+
+    std::atomic<bool> solve_done{false};
+    CameraConfigEntry target;
+    target.stable_key = "usb-concurrent-remove";
+    CalibrationSolveResult solve_res;
+    std::thread solver([&]() {
+      solve_res = sess.Solve(&target);
+      solve_done.store(true, std::memory_order_release);
+    });
+
+    // Wait deterministically until Solve() has snapshotted under mu_ and
+    // entered its lock-free nonlinear solve phase (or exited early).
+    while (!sess.is_solving() && !solve_done.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    // Remove every sample down to empty while Solve() runs lock-free.
+    for (uint64_t id : ids) {
+      ASSERT_TRUE(sess.RemoveSample(id));
+    }
+    const bool still_solving_after_remove = sess.is_solving();
+    solver.join();
+
+    // Session must end cleanly empty/idle with no crash, no stale samples, and
+    // no polluted last_result_.
+    EXPECT_EQ(sess.state(), CalibrationSessionState::kIdle);
+    EXPECT_EQ(sess.sample_count(), 0u);
+    EXPECT_FALSE(sess.is_solving());
+    EXPECT_FALSE(sess.GetLastResult().has_value());
+    if (still_solving_after_remove) {
+      EXPECT_FALSE(solve_res.success);
+      EXPECT_NE(solve_res.error.find("modified during solve"),
+                std::string::npos);
+    }
+    if (!solve_res.success) {
+      EXPECT_EQ(target.FindCalibration(1280, 720), nullptr);
+    }
+  }
+}
+
+TEST(FieldLayoutTest, RejectsMalformedWrongTypesDuplicatesNonFiniteAndZeroQuat) {
+  auto expect_rejected = [](std::string_view json_text, const char* label) {
+    FieldLayout out;
+    std::string err;
+    bool ok = true;
+    EXPECT_NO_THROW({ ok = LoadFieldLayoutFromJson(json_text, 0.1651, &out, &err); })
+        << label;
+    EXPECT_FALSE(ok) << label;
+    EXPECT_FALSE(err.empty()) << label;
+    EXPECT_TRUE(out.tags.empty()) << label;
+  };
+
+  // Missing nested fields (.at() previously threw nlohmann::json::out_of_range)
+  expect_rejected(R"({
+    "tags": [{"ID": 1, "pose": {"rotation": {"quaternion": {"W":1,"X":0,"Y":0,"Z":0}}}}]
+  })", "missing_translation");
+  expect_rejected(R"({
+    "tags": [{"ID": 1, "pose": {"translation": {"x":1,"y":2,"z":3}, "rotation": {}}}]
+  })", "missing_quaternion");
+  expect_rejected(R"({
+    "tags": [{"ID": 1, "pose": {"translation": {"x":1,"y":2}, "rotation": {"quaternion": {"W":1,"X":0,"Y":0,"Z":0}}}}]
+  })", "missing_z");
+
+  // Wrong-typed fields (.get<>() / .value<>() previously threw type_error)
+  expect_rejected(R"({
+    "name": 12345,
+    "tags": [{"ID": 1, "pose": {"translation": {"x":1,"y":2,"z":0.5}, "rotation": {"quaternion": {"W":1,"X":0,"Y":0,"Z":0}}}}]
+  })", "non_string_name");
+  expect_rejected(R"({
+    "field-dimensions": {"length": "wide", "width": 8.0},
+    "tags": [{"ID": 1, "pose": {"translation": {"x":1,"y":2,"z":0.5}, "rotation": {"quaternion": {"W":1,"X":0,"Y":0,"Z":0}}}}]
+  })", "wrong_type_field_length");
+  expect_rejected(R"({
+    "tags": [{"ID": "1", "pose": {"translation": {"x":1,"y":2,"z":0.5}, "rotation": {"quaternion": {"W":1,"X":0,"Y":0,"Z":0}}}}]
+  })", "string_tag_id");
+  expect_rejected(R"({
+    "tags": [{"ID": 1, "pose": {"translation": {"x":"bad","y":2,"z":0.5}, "rotation": {"quaternion": {"W":1,"X":0,"Y":0,"Z":0}}}}]
+  })", "string_translation_x");
+  expect_rejected(R"({
+    "tags": [{"ID": 1, "size": "big", "pose": {"translation": {"x":1,"y":2,"z":0.5}, "rotation": {"quaternion": {"W":1,"X":0,"Y":0,"Z":0}}}}]
+  })", "string_tag_size");
+  expect_rejected(R"({
+    "tags": [{"ID": 1, "size": -0.1, "pose": {"translation": {"x":1,"y":2,"z":0.5}, "rotation": {"quaternion": {"W":1,"X":0,"Y":0,"Z":0}}}}]
+  })", "negative_tag_size");
+  expect_rejected(R"({
+    "field-dimensions": {"length": -16.0, "width": 8.0},
+    "tags": [{"ID": 1, "pose": {"translation": {"x":1,"y":2,"z":0.5}, "rotation": {"quaternion": {"W":1,"X":0,"Y":0,"Z":0}}}}]
+  })", "negative_field_length");
+
+  // Duplicate AprilTag IDs (must fail closed and leave out.tags empty)
+  expect_rejected(R"({
+    "tags": [
+      {"ID": 7, "pose": {"translation": {"x":1,"y":2,"z":0.5}, "rotation": {"quaternion": {"W":1,"X":0,"Y":0,"Z":0}}}},
+      {"ID": 7, "pose": {"translation": {"x":3,"y":4,"z":0.5}, "rotation": {"quaternion": {"W":1,"X":0,"Y":0,"Z":0}}}}
+    ]
+  })", "duplicate_tag_id");
+
+  // Zero-norm quaternion
+  expect_rejected(R"({
+    "tags": [{"ID": 1, "pose": {"translation": {"x":1,"y":2,"z":0.5}, "rotation": {"quaternion": {"W":0,"X":0,"Y":0,"Z":0}}}}]
+  })", "zero_norm_quat");
+
+  // Overflow / non-finite quaternion norm & translation
+  expect_rejected(R"({
+    "tags": [{"ID": 1, "pose": {"translation": {"x":1,"y":2,"z":0.5}, "rotation": {"quaternion": {"W":1e200,"X":0,"Y":0,"Z":0}}}}]
+  })", "overflow_quat_norm");
+  expect_rejected(R"({
+    "tags": [{"ID": 1, "pose": {"translation": {"x":1e309,"y":2,"z":0.5}, "rotation": {"quaternion": {"W":1,"X":0,"Y":0,"Z":0}}}}]
+  })", "overflow_translation");
+}
+
 }  // namespace
 }  // namespace vision

@@ -10,6 +10,22 @@
 
 namespace vision {
 
+ResolvedGpuDetectorModes ResolveGpuDetectorModes(
+    const DetectorSettings& settings) noexcept {
+  ResolvedGpuDetectorModes out;
+  out.pipeline_mode = settings.gpu_pipeline_mode;
+  out.roi_mode = settings.gpu_roi_mode;
+  if (settings.backend == "metal" || settings.backend == "dense") {
+    out.pipeline_mode = gpu_apriltags::PipelineMode::DenseAprilTag3;
+  } else if (settings.backend == "sparse") {
+    out.pipeline_mode = gpu_apriltags::PipelineMode::SparseMegakernel;
+  } else if (settings.backend == "esm") {
+    out.pipeline_mode = gpu_apriltags::PipelineMode::SparseMegakernel;
+    out.roi_mode = gpu_apriltags::RoiMode::DirectEsmTracking;
+  }
+  return out;
+}
+
 #if defined(__APPLE__)
 namespace {
 
@@ -88,18 +104,9 @@ gpu_apriltags::DetectorConfig BuildGpuConfig(
   cfg.min_tag_px = std::max(kGpuMinTagPxFloor, settings.min_tag_px);
   cfg.camera = ToGpuIntrinsics(cam);
 
-  cfg.pipeline_mode = settings.gpu_pipeline_mode;
-  cfg.roi.mode = settings.gpu_roi_mode;
-  if (settings.backend == "metal" || settings.backend == "dense") {
-    cfg.pipeline_mode = gpu_apriltags::PipelineMode::DenseAprilTag3;
-    cfg.roi.mode = gpu_apriltags::RoiMode::AutoTileFilter;
-  } else if (settings.backend == "sparse") {
-    cfg.pipeline_mode = gpu_apriltags::PipelineMode::SparseMegakernel;
-    cfg.roi.mode = gpu_apriltags::RoiMode::AutoTileFilter;
-  } else if (settings.backend == "esm") {
-    cfg.pipeline_mode = gpu_apriltags::PipelineMode::SparseMegakernel;
-    cfg.roi.mode = gpu_apriltags::RoiMode::DirectEsmTracking;
-  }
+  const auto modes = ResolveGpuDetectorModes(settings);
+  cfg.pipeline_mode = modes.pipeline_mode;
+  cfg.roi.mode = modes.roi_mode;
   return cfg;
 }
 
@@ -203,9 +210,8 @@ class GpuAprilTagBackendImpl final : public DetectorBackend {
     const auto res = detector_->detect(view);
     out.gpu_time_us = res.stats.timings.total_gpu_ms * kUsPerMs;
     const bool esm_active =
-        (settings_.backend == "esm" ||
-         (settings_.backend == "auto" &&
-          settings_.gpu_roi_mode == gpu_apriltags::RoiMode::DirectEsmTracking));
+        (ResolveGpuDetectorModes(settings_).roi_mode ==
+         gpu_apriltags::RoiMode::DirectEsmTracking);
     out.tracked_with_esm =
         (esm_active && res.stats.active_tiles == 0 && !res.detections.empty());
     out.tags.reserve(res.detections.size());

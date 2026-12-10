@@ -77,6 +77,11 @@ constexpr double kGoodMaxRelFocalUncertainty = 0.02;
 constexpr double kGoodMaxCornerUncertaintyPx = 2.5;
 constexpr double kFairMaxRelFocalUncertainty = 0.05;
 constexpr double kFairMaxCornerUncertaintyPx = 5.0;
+// Duplicate/near-identical board pose capture gate: require at least
+// max(4.0 px, 0.4% of image diagonal) RMS corner displacement between views.
+constexpr double kBoardPointMatchTolM = 1e-6;
+constexpr double kDuplicatePoseMinCornerDispFloorPx = 4.0;
+constexpr double kDuplicatePoseMinCornerDispDiagFrac = 0.004;
 
 std::string DistortionModelName(gpu_apriltags::DistortionModel m) {
   switch (m) {
@@ -1432,6 +1437,172 @@ uint32_t ExtractBoardPoints(const std::vector<TagDetection>& tags,
   return matched_tags;
 }
 
+bool IsImageBasedBoardType(std::string_view board_type) noexcept {
+  return board_type == "checkerboard" || board_type == "charuco" ||
+         board_type == "asymmetric_circles";
+}
+
+bool IsSingleTagBoard(const CalibrationSessionOptions& opts,
+                      const CalibrationBoardSpec& spec) noexcept {
+  if (opts.board_type == "single_tag" || spec.board_type == "single_tag") {
+    return true;
+  }
+  if (opts.board_type == "checkerboard" && spec.board_type == "checkerboard") {
+    return spec.cols < kMinCheckerboardDim || spec.rows < kMinCheckerboardDim;
+  }
+  if (opts.board_type == "charuco" && spec.board_type == "charuco") {
+    return spec.cols < kMinCharucoSquares || spec.rows < kMinCharucoSquares;
+  }
+  if (opts.board_type == "asymmetric_circles" &&
+      spec.board_type == "asymmetric_circles") {
+    return spec.cols < kMinCirclesGridCols || spec.rows < kMinCirclesGridRows;
+  }
+  return spec.tags.empty() || (spec.tags.size() <= 1) ||
+         (spec.cols * spec.rows <= 1);
+}
+
+struct ImageBoardDetection {
+  bool found{false};
+  uint32_t matched_tags{0};
+  std::vector<std::array<double, 2>> preview_corners_px;
+  std::vector<int32_t> preview_corner_ids;
+  std::vector<CalibrationPoint> points;
+  std::string reason;
+};
+
+// Runs pixel-based calibration target detection off-lock for any image-based
+// board type ("checkerboard", "charuco", or "asymmetric_circles").
+ImageBoardDetection DetectImageBoardOffLock(const CalibrationBoardSpec& spec,
+                                            std::span<const uint8_t> gray_pixels,
+                                            uint32_t width, uint32_t height,
+                                            uint32_t stride_bytes) {
+  ImageBoardDetection out;
+  if (spec.board_type == "checkerboard") {
+    const CheckerboardDetectionResult det = DetectCheckerboard(
+        gray_pixels, width, height, spec.cols, spec.rows, stride_bytes);
+    const size_t expected_corners =
+        static_cast<size_t>(spec.cols) * static_cast<size_t>(spec.rows);
+    if (!det.found || det.cols != spec.cols || det.rows != spec.rows ||
+        det.corners_px.size() != expected_corners ||
+        !std::isfinite(spec.square_size_m) || !(spec.square_size_m > 0.0)) {
+      out.reason =
+          det.reason.empty() ? "checkerboard not detected" : det.reason;
+      return out;
+    }
+    out.found = true;
+    out.matched_tags = 0;
+    out.preview_corners_px = det.corners_px;
+    out.points.reserve(expected_corners);
+    for (int r = 0; r < det.rows; ++r) {
+      for (int c = 0; c < det.cols; ++c) {
+        const size_t idx = static_cast<size_t>(r * det.cols + c);
+        out.points.push_back(CalibrationPoint{
+            static_cast<double>(c) * spec.square_size_m,
+            static_cast<double>(r) * spec.square_size_m,
+            det.corners_px[idx][0],
+            det.corners_px[idx][1],
+        });
+      }
+    }
+    return out;
+  }
+
+  if (spec.board_type == "charuco") {
+    const auto dict = ParseArucoDictionaryId(spec.aruco_dictionary);
+    if (!dict.has_value()) {
+      out.reason = "unsupported ChArUco ArUco dictionary";
+      return out;
+    }
+    constexpr uint32_t kMaxInt =
+        static_cast<uint32_t>(std::numeric_limits<int>::max());
+    if (width > kMaxInt || height > kMaxInt || stride_bytes > kMaxInt) {
+      out.reason = "frame dimensions or stride overflow signed int range";
+      return out;
+    }
+    CharucoBoardConfig cfg;
+    cfg.squares_x = spec.cols;
+    cfg.squares_y = spec.rows;
+    cfg.square_size_m = spec.square_size_m;
+    cfg.marker_size_m = spec.marker_size_m;
+    cfg.dictionary = *dict;
+    cfg.legacy_pattern = spec.legacy_pattern;
+    const CharucoDetectionResult det = DetectCharucoBoard(
+        gray_pixels, static_cast<int>(width), static_cast<int>(height), cfg,
+        static_cast<int>(stride_bytes));
+    if (!det.found || det.corners.size() < kMinCharucoDetectedCorners) {
+      out.reason = det.reason.empty() ? "ChArUco board not detected" : det.reason;
+      return out;
+    }
+    out.found = true;
+    out.matched_tags = det.markers_detected;
+    out.preview_corners_px.reserve(det.corners.size());
+    out.preview_corner_ids.reserve(det.corners.size());
+    out.points.reserve(det.corners.size());
+    for (const auto& corner : det.corners) {
+      if (!std::isfinite(corner.obj_x_m) || !std::isfinite(corner.obj_y_m) ||
+          !std::isfinite(corner.img_u_px) || !std::isfinite(corner.img_v_px)) {
+        out.found = false;
+        out.preview_corners_px.clear();
+        out.preview_corner_ids.clear();
+        out.points.clear();
+        out.reason = "ChArUco detection produced non-finite coordinates";
+        return out;
+      }
+      out.preview_corners_px.push_back({corner.img_u_px, corner.img_v_px});
+      out.preview_corner_ids.push_back(corner.corner_id);
+      out.points.push_back(CalibrationPoint{
+          corner.obj_x_m,
+          corner.obj_y_m,
+          corner.img_u_px,
+          corner.img_v_px,
+      });
+    }
+    return out;
+  }
+
+  if (spec.board_type == "asymmetric_circles") {
+    CirclesGridConfig cfg;
+    cfg.cols = spec.cols;
+    cfg.rows = spec.rows;
+    cfg.spacing_m = spec.spacing_m;
+    const CirclesGridDetectionResult det = DetectAsymmetricCirclesGrid(
+        gray_pixels, width, height, cfg, stride_bytes);
+    const size_t expected_pts =
+        static_cast<size_t>(spec.cols) * static_cast<size_t>(spec.rows);
+    if (!det.found || det.cols != spec.cols || det.rows != spec.rows ||
+        det.points.size() != expected_pts) {
+      out.reason = det.reason.empty() ? "asymmetric circles grid not detected"
+                                      : det.reason;
+      return out;
+    }
+    out.found = true;
+    out.matched_tags = 0;
+    out.preview_corners_px.reserve(det.points.size());
+    out.points.reserve(det.points.size());
+    for (const auto& pt : det.points) {
+      if (!std::isfinite(pt.obj_x_m) || !std::isfinite(pt.obj_y_m) ||
+          !std::isfinite(pt.img_u_px) || !std::isfinite(pt.img_v_px)) {
+        out.found = false;
+        out.preview_corners_px.clear();
+        out.points.clear();
+        out.reason = "circles grid detection produced non-finite coordinates";
+        return out;
+      }
+      out.preview_corners_px.push_back({pt.img_u_px, pt.img_v_px});
+      out.points.push_back(CalibrationPoint{
+          pt.obj_x_m,
+          pt.obj_y_m,
+          pt.img_u_px,
+          pt.img_v_px,
+      });
+    }
+    return out;
+  }
+
+  out.reason = "calibration session is not configured for an image-based board";
+  return out;
+}
+
 }  // namespace
 
 CalibrationBoardSpec CalibrationBoardSpec::MakeSingleTag(double tag_size_m) {
@@ -1495,11 +1666,134 @@ CalibrationBoardSpec CalibrationBoardSpec::MakeAprilGridByRatio(
   return MakeAprilGrid(cols, rows, sz, sz * ratio, first_id);
 }
 
+CalibrationBoardSpec CalibrationBoardSpec::MakeCheckerboard(
+    int cols, int rows, double square_size_m) {
+  const int c_clamped =
+      std::clamp(cols, kMinCheckerboardDim, kMaxCheckerboardDim);
+  const int r_clamped =
+      std::clamp(rows, kMinCheckerboardDim, kMaxCheckerboardDim);
+  const double sq =
+      (std::isfinite(square_size_m) && square_size_m > 0.0)
+          ? std::clamp(square_size_m, kMinCheckerboardSquareSizeM,
+                       kMaxCheckerboardSquareSizeM)
+          : kDefaultCheckerboardSquareSizeM;
+
+  CalibrationBoardSpec spec;
+  spec.name = "checkerboard_" + std::to_string(c_clamped) + "x" +
+              std::to_string(r_clamped);
+  spec.board_type = "checkerboard";
+  spec.cols = c_clamped;
+  spec.rows = r_clamped;
+  spec.square_size_m = sq;
+  spec.tag_size_m = sq;
+  spec.tag_spacing_ratio = 0.0;
+  spec.first_tag_id = 0;
+  spec.default_tag_size_m = sq;
+  return spec;
+}
+
+CalibrationBoardSpec CalibrationBoardSpec::MakeCharuco(
+    int cols, int rows, double square_size_m, double marker_size_m,
+    std::string_view aruco_dictionary, bool legacy_pattern) {
+  const int c_clamped =
+      std::clamp(cols, kMinCharucoSquares, kMaxCharucoSquares);
+  const int r_clamped =
+      std::clamp(rows, kMinCharucoSquares, kMaxCharucoSquares);
+  const double sq =
+      (std::isfinite(square_size_m) && square_size_m > 0.0)
+          ? std::clamp(square_size_m, kMinCharucoSquareSizeM,
+                       kMaxCharucoSquareSizeM)
+          : kDefaultCharucoSquareSizeM;
+  const double max_marker = sq * kMaxCharucoMarkerToSquareRatio;
+  const double mk =
+      (std::isfinite(marker_size_m) && marker_size_m > 0.0)
+          ? std::min(marker_size_m, max_marker)
+          : (sq * kDefaultCharucoMarkerToSquareRatio);
+  const ArucoDictionaryId dict =
+      ParseArucoDictionaryId(aruco_dictionary)
+          .value_or(ArucoDictionaryId::k5x5_100);
+
+  CalibrationBoardSpec spec;
+  spec.name = "charuco_" + std::to_string(c_clamped) + "x" +
+              std::to_string(r_clamped);
+  spec.board_type = "charuco";
+  spec.cols = c_clamped;
+  spec.rows = r_clamped;
+  spec.square_size_m = sq;
+  spec.marker_size_m = mk;
+  spec.aruco_dictionary = std::string(ArucoDictionaryIdToString(dict));
+  spec.legacy_pattern = legacy_pattern;
+  spec.tag_size_m = mk;
+  spec.tag_spacing_ratio = 0.0;
+  spec.first_tag_id = 0;
+  spec.default_tag_size_m = mk;
+  return spec;
+}
+
+CalibrationBoardSpec CalibrationBoardSpec::MakeAsymmetricCircles(
+    int cols, int rows, double spacing_m, double circle_diameter_m) {
+  const int c_clamped =
+      std::clamp(cols, kMinCirclesGridCols, kMaxCirclesGridCols);
+  const int r_clamped =
+      std::clamp(rows, kMinCirclesGridRows, kMaxCirclesGridRows);
+  const double sp =
+      (std::isfinite(spacing_m) && spacing_m > 0.0)
+          ? std::clamp(spacing_m, kMinCirclesGridSpacingM,
+                       kMaxCirclesGridSpacingM)
+          : kDefaultCirclesGridSpacingM;
+  const double min_diam = sp * kMinCirclesGridDiameterRatio;
+  const double max_diam = sp * kMaxCirclesGridDiameterRatio;
+  const double default_diam =
+      std::clamp(sp * (kDefaultCirclesGridDiameterM /
+                       kDefaultCirclesGridSpacingM),
+                 min_diam, max_diam);
+  const double diam =
+      (std::isfinite(circle_diameter_m) && circle_diameter_m > 0.0)
+          ? std::clamp(circle_diameter_m, min_diam, max_diam)
+          : default_diam;
+
+  CalibrationBoardSpec spec;
+  spec.name = "asymmetric_circles_" + std::to_string(c_clamped) + "x" +
+              std::to_string(r_clamped);
+  spec.board_type = "asymmetric_circles";
+  spec.cols = c_clamped;
+  spec.rows = r_clamped;
+  spec.spacing_m = sp;
+  spec.circle_diameter_m = diam;
+  spec.tag_spacing_ratio = 0.0;
+  spec.first_tag_id = 0;
+  return spec;
+}
+
 nlohmann::json CalibrationBoardSpec::ToJson() const {
+  if (board_type == "charuco") {
+    return {
+        {"name", name},
+        {"board_type", board_type},
+        {"cols", cols},
+        {"rows", rows},
+        {"square_size_m", square_size_m},
+        {"marker_size_m", marker_size_m},
+        {"aruco_dictionary", aruco_dictionary},
+        {"legacy_pattern", legacy_pattern},
+    };
+  }
+  if (board_type == "asymmetric_circles") {
+    return {
+        {"name", name},
+        {"board_type", board_type},
+        {"cols", cols},
+        {"rows", rows},
+        {"spacing_m", spacing_m},
+        {"circle_diameter_m", circle_diameter_m},
+    };
+  }
   return {
+      {"name", name},
       {"board_type", board_type},
       {"cols", cols},
       {"rows", rows},
+      {"square_size_m", square_size_m},
       {"tag_size_m", tag_size_m},
       {"tag_spacing_ratio", tag_spacing_ratio},
       {"first_tag_id", first_tag_id},
@@ -1511,26 +1805,106 @@ CalibrationBoardSpec CalibrationSessionOptions::BuildBoardSpec() const {
     return CalibrationBoardSpec::MakeSingleTag(
         tag_size_m > 0.0 ? tag_size_m : kFrcAprilTagSizeM);
   }
+  if (board_type == "checkerboard") {
+    return CalibrationBoardSpec::MakeCheckerboard(cols, rows, square_size_m);
+  }
+  if (board_type == "charuco") {
+    return CalibrationBoardSpec::MakeCharuco(cols, rows, square_size_m,
+                                             marker_size_m, aruco_dictionary,
+                                             legacy_pattern);
+  }
+  if (board_type == "asymmetric_circles") {
+    return CalibrationBoardSpec::MakeAsymmetricCircles(cols, rows, spacing_m,
+                                                       circle_diameter_m);
+  }
   return CalibrationBoardSpec::MakeAprilGridByRatio(
       cols, rows, tag_size_m > 0.0 ? tag_size_m : kDefaultAprilGridTagSizeM,
       tag_spacing_ratio, first_tag_id);
 }
 
 void CalibrationSession::Start(const CalibrationSessionOptions& options) {
+  std::lock_guard lock(mu_);
   options_ = options;
-  if (options_.board_type != "single_tag") {
+  if (options_.board_type != "single_tag" &&
+      !IsImageBasedBoardType(options_.board_type)) {
     options_.board_type = "aprilgrid";
   }
-  options_.cols = std::clamp(options_.cols, kMinAprilGridDim, kMaxAprilGridDim);
-  options_.rows = std::clamp(options_.rows, kMinAprilGridDim, kMaxAprilGridDim);
-  if (!(options_.tag_size_m > 0.0)) {
-    options_.tag_size_m = (options_.board_type == "single_tag")
-                              ? kFrcAprilTagSizeM
-                              : kDefaultAprilGridTagSizeM;
+  if (options_.board_type == "checkerboard") {
+    options_.cols =
+        std::clamp(options_.cols, kMinCheckerboardDim, kMaxCheckerboardDim);
+    options_.rows =
+        std::clamp(options_.rows, kMinCheckerboardDim, kMaxCheckerboardDim);
+    if (!std::isfinite(options_.square_size_m) ||
+        !(options_.square_size_m > 0.0)) {
+      options_.square_size_m = kDefaultCheckerboardSquareSizeM;
+    } else {
+      options_.square_size_m =
+          std::clamp(options_.square_size_m, kMinCheckerboardSquareSizeM,
+                     kMaxCheckerboardSquareSizeM);
+    }
+  } else if (options_.board_type == "charuco") {
+    options_.cols =
+        std::clamp(options_.cols, kMinCharucoSquares, kMaxCharucoSquares);
+    options_.rows =
+        std::clamp(options_.rows, kMinCharucoSquares, kMaxCharucoSquares);
+    if (!std::isfinite(options_.square_size_m) ||
+        !(options_.square_size_m > 0.0)) {
+      options_.square_size_m = kDefaultCharucoSquareSizeM;
+    } else {
+      options_.square_size_m =
+          std::clamp(options_.square_size_m, kMinCharucoSquareSizeM,
+                     kMaxCharucoSquareSizeM);
+    }
+    const double max_marker =
+        options_.square_size_m * kMaxCharucoMarkerToSquareRatio;
+    if (!std::isfinite(options_.marker_size_m) ||
+        !(options_.marker_size_m > 0.0)) {
+      options_.marker_size_m =
+          options_.square_size_m * kDefaultCharucoMarkerToSquareRatio;
+    } else {
+      options_.marker_size_m = std::min(options_.marker_size_m, max_marker);
+    }
+    const ArucoDictionaryId dict =
+        ParseArucoDictionaryId(options_.aruco_dictionary)
+            .value_or(ArucoDictionaryId::k5x5_100);
+    options_.aruco_dictionary = std::string(ArucoDictionaryIdToString(dict));
+  } else if (options_.board_type == "asymmetric_circles") {
+    options_.cols =
+        std::clamp(options_.cols, kMinCirclesGridCols, kMaxCirclesGridCols);
+    options_.rows =
+        std::clamp(options_.rows, kMinCirclesGridRows, kMaxCirclesGridRows);
+    if (!std::isfinite(options_.spacing_m) || !(options_.spacing_m > 0.0)) {
+      options_.spacing_m = kDefaultCirclesGridSpacingM;
+    } else {
+      options_.spacing_m = std::clamp(
+          options_.spacing_m, kMinCirclesGridSpacingM, kMaxCirclesGridSpacingM);
+    }
+    const double min_diam = options_.spacing_m * kMinCirclesGridDiameterRatio;
+    const double max_diam = options_.spacing_m * kMaxCirclesGridDiameterRatio;
+    if (!std::isfinite(options_.circle_diameter_m) ||
+        !(options_.circle_diameter_m > 0.0)) {
+      options_.circle_diameter_m =
+          std::clamp(options_.spacing_m * (kDefaultCirclesGridDiameterM /
+                                           kDefaultCirclesGridSpacingM),
+                     min_diam, max_diam);
+    } else {
+      options_.circle_diameter_m =
+          std::clamp(options_.circle_diameter_m, min_diam, max_diam);
+    }
+  } else {
+    options_.cols =
+        std::clamp(options_.cols, kMinAprilGridDim, kMaxAprilGridDim);
+    options_.rows =
+        std::clamp(options_.rows, kMinAprilGridDim, kMaxAprilGridDim);
+    if (!std::isfinite(options_.tag_size_m) || !(options_.tag_size_m > 0.0)) {
+      options_.tag_size_m = (options_.board_type == "single_tag")
+                                ? kFrcAprilTagSizeM
+                                : kDefaultAprilGridTagSizeM;
+    }
+    options_.tag_spacing_ratio =
+        std::clamp(options_.tag_spacing_ratio, kMinAprilGridSpacingRatio,
+                   kMaxAprilGridSpacingRatio);
   }
-  options_.tag_spacing_ratio =
-      std::clamp(options_.tag_spacing_ratio, kMinAprilGridSpacingRatio,
-                 kMaxAprilGridSpacingRatio);
   if (options_.min_solve_samples < kHardMinSolveSamples) {
     options_.min_solve_samples = kHardMinSolveSamples;
   }
@@ -1540,6 +1914,8 @@ void CalibrationSession::Start(const CalibrationSessionOptions& options) {
   board_spec_ = options_.BuildBoardSpec();
   state_ = CalibrationSessionState::kCapturing;
   samples_.clear();
+  ++session_version_;
+  ++mutation_version_;
   for (auto& row : coverage_grid_) row.fill(0);
   scale_near_ = 0;
   scale_mid_ = 0;
@@ -1549,6 +1925,8 @@ void CalibrationSession::Start(const CalibrationSessionOptions& options) {
   live_board_detected_ = false;
   live_matched_tags_ = 0;
   live_matched_corners_ = 0;
+  live_preview_corners_.clear();
+  live_preview_corner_ids_.clear();
   last_result_.reset();
 }
 
@@ -1564,8 +1942,11 @@ void CalibrationSession::Start(std::string camera_key, uint32_t width,
 }
 
 void CalibrationSession::Cancel() {
+  std::lock_guard lock(mu_);
   state_ = CalibrationSessionState::kIdle;
   samples_.clear();
+  ++session_version_;
+  ++mutation_version_;
   for (auto& row : coverage_grid_) row.fill(0);
   scale_near_ = 0;
   scale_mid_ = 0;
@@ -1575,27 +1956,164 @@ void CalibrationSession::Cancel() {
   live_board_detected_ = false;
   live_matched_tags_ = 0;
   live_matched_corners_ = 0;
+  live_preview_corners_.clear();
+  live_preview_corner_ids_.clear();
 }
 
 void CalibrationSession::UpdateLivePreview(
     const std::vector<TagDetection>& tags) {
-  if (state_ != CalibrationSessionState::kCapturing) {
+  CalibrationBoardSpec spec_copy;
+  uint64_t snap_version = 0;
+  {
+    std::lock_guard lock(mu_);
+    if (state_ != CalibrationSessionState::kCapturing) {
+      live_board_detected_ = false;
+      live_matched_tags_ = 0;
+      live_matched_corners_ = 0;
+      live_preview_corners_.clear();
+      live_preview_corner_ids_.clear();
+      return;
+    }
+    if (IsImageBasedBoardType(board_spec_.board_type)) {
+      return;
+    }
+    spec_copy = board_spec_;
+    snap_version = mutation_version_;
+  }
+  const uint32_t matched = ExtractBoardPoints(tags, spec_copy, nullptr);
+  const uint32_t min_req =
+      (spec_copy.board_type == "aprilgrid" && spec_copy.tags.size() >= 2)
+          ? 2u
+          : 1u;
+
+  std::lock_guard lock(mu_);
+  if (state_ != CalibrationSessionState::kCapturing ||
+      mutation_version_ != snap_version ||
+      IsImageBasedBoardType(board_spec_.board_type)) {
+    return;
+  }
+  live_matched_tags_ = matched;
+  live_matched_corners_ = matched * 4u;
+  live_board_detected_ = (matched >= min_req);
+  live_preview_corners_.clear();
+  live_preview_corner_ids_.clear();
+}
+
+void CalibrationSession::UpdateLiveImagePreview(
+    std::span<const uint8_t> gray_pixels, uint32_t width, uint32_t height,
+    uint32_t stride_bytes) {
+  CalibrationBoardSpec snap_spec;
+  uint32_t opt_width = 0;
+  uint32_t opt_height = 0;
+  uint64_t snap_session_version = 0;
+  uint64_t snap_mutation_version = 0;
+  {
+    std::lock_guard lock(mu_);
+    if (state_ != CalibrationSessionState::kCapturing) {
+      live_board_detected_ = false;
+      live_matched_tags_ = 0;
+      live_matched_corners_ = 0;
+      live_preview_corners_.clear();
+      live_preview_corner_ids_.clear();
+      return;
+    }
+    if (!IsImageBasedBoardType(board_spec_.board_type)) {
+      return;
+    }
+    snap_spec = board_spec_;
+    opt_width = options_.width;
+    opt_height = options_.height;
+    snap_session_version = session_version_;
+    snap_mutation_version = mutation_version_;
+  }
+
+  // Run full-frame pixel detection completely off-lock so StatusJson() and
+  // concurrent callers never block on pixel scans.
+  ImageBoardDetection det;
+  if (width == opt_width && height == opt_height) {
+    det = DetectImageBoardOffLock(snap_spec, gray_pixels, width, height,
+                                  stride_bytes);
+  }
+
+  std::lock_guard lock(mu_);
+  if (state_ != CalibrationSessionState::kCapturing ||
+      session_version_ != snap_session_version ||
+      mutation_version_ != snap_mutation_version ||
+      board_spec_.board_type != snap_spec.board_type) {
+    return;
+  }
+  if (det.found) {
+    live_board_detected_ = true;
+    live_matched_tags_ = det.matched_tags;
+    live_matched_corners_ =
+        static_cast<uint32_t>(det.preview_corners_px.size());
+    live_preview_corners_ = std::move(det.preview_corners_px);
+    live_preview_corner_ids_ = std::move(det.preview_corner_ids);
+  } else {
     live_board_detected_ = false;
     live_matched_tags_ = 0;
     live_matched_corners_ = 0;
-    return;
+    live_preview_corners_.clear();
+    live_preview_corner_ids_.clear();
   }
-  const uint32_t matched = ExtractBoardPoints(tags, board_spec_, nullptr);
-  live_matched_tags_ = matched;
-  live_matched_corners_ = matched * 4u;
-  const uint32_t min_req =
-      (board_spec_.board_type == "aprilgrid" && board_spec_.tags.size() >= 2)
-          ? 2u
-          : 1u;
-  live_board_detected_ = (matched >= min_req);
 }
 
-uint32_t CalibrationSession::cells_covered() const noexcept {
+void CalibrationSession::UpdateLiveCheckerboardPreview(
+    std::span<const uint8_t> gray_pixels, uint32_t width, uint32_t height,
+    uint32_t stride_bytes) {
+  {
+    std::lock_guard lock(mu_);
+    if (state_ == CalibrationSessionState::kCapturing &&
+        board_spec_.board_type != "checkerboard") {
+      return;
+    }
+  }
+  UpdateLiveImagePreview(gray_pixels, width, height, stride_bytes);
+}
+
+bool CalibrationSession::IsActive() const noexcept {
+  std::lock_guard lock(mu_);
+  return state_ == CalibrationSessionState::kCapturing;
+}
+
+bool CalibrationSession::IsImageBasedBoard() const noexcept {
+  std::lock_guard lock(mu_);
+  return IsImageBasedBoardType(board_spec_.board_type);
+}
+
+bool CalibrationSession::is_solving() const noexcept {
+  std::lock_guard lock(mu_);
+  return solving_;
+}
+
+CalibrationSessionState CalibrationSession::state() const noexcept {
+  std::lock_guard lock(mu_);
+  return state_;
+}
+
+CalibrationSessionOptions CalibrationSession::options() const {
+  std::lock_guard lock(mu_);
+  return options_;
+}
+
+CalibrationBoardSpec CalibrationSession::board_spec() const {
+  std::lock_guard lock(mu_);
+  return board_spec_;
+}
+
+uint32_t CalibrationSession::sample_count() const noexcept {
+  std::lock_guard lock(mu_);
+  return static_cast<uint32_t>(samples_.size());
+}
+
+std::array<std::array<uint32_t, kCalibrationCoverageGridDim>,
+           kCalibrationCoverageGridDim>
+CalibrationSession::coverage_grid() const noexcept {
+  std::lock_guard lock(mu_);
+  return coverage_grid_;
+}
+
+uint32_t CalibrationSession::CellsCoveredLocked() const noexcept {
   uint32_t covered = 0;
   for (const auto& row : coverage_grid_) {
     for (uint32_t c : row) {
@@ -1605,10 +2123,66 @@ uint32_t CalibrationSession::cells_covered() const noexcept {
   return covered;
 }
 
-bool CalibrationSession::ready_to_solve() const noexcept {
+uint32_t CalibrationSession::cells_covered() const noexcept {
+  std::lock_guard lock(mu_);
+  return CellsCoveredLocked();
+}
+
+uint32_t CalibrationSession::scale_near_count() const noexcept {
+  std::lock_guard lock(mu_);
+  return scale_near_;
+}
+
+uint32_t CalibrationSession::scale_mid_count() const noexcept {
+  std::lock_guard lock(mu_);
+  return scale_mid_;
+}
+
+uint32_t CalibrationSession::scale_far_count() const noexcept {
+  std::lock_guard lock(mu_);
+  return scale_far_;
+}
+
+uint32_t CalibrationSession::skewed_count() const noexcept {
+  std::lock_guard lock(mu_);
+  return skewed_count_;
+}
+
+uint32_t CalibrationSession::flat_count() const noexcept {
+  std::lock_guard lock(mu_);
+  return flat_count_;
+}
+
+bool CalibrationSession::live_board_detected() const noexcept {
+  std::lock_guard lock(mu_);
+  return live_board_detected_;
+}
+
+uint32_t CalibrationSession::live_matched_tags() const noexcept {
+  std::lock_guard lock(mu_);
+  return live_matched_tags_;
+}
+
+uint32_t CalibrationSession::live_matched_corners() const noexcept {
+  std::lock_guard lock(mu_);
+  return live_matched_corners_;
+}
+
+std::vector<std::array<double, 2>> CalibrationSession::live_preview_corners()
+    const {
+  std::lock_guard lock(mu_);
+  return live_preview_corners_;
+}
+
+std::vector<int32_t> CalibrationSession::live_preview_corner_ids() const {
+  std::lock_guard lock(mu_);
+  return live_preview_corner_ids_;
+}
+
+bool CalibrationSession::ReadyToSolveLocked() const noexcept {
   if (state_ != CalibrationSessionState::kCapturing) return false;
   if (samples_.size() < options_.min_samples) return false;
-  if (cells_covered() < options_.min_cells_covered) return false;
+  if (CellsCoveredLocked() < options_.min_cells_covered) return false;
   const uint32_t scale_buckets_hit = (scale_near_ > 0 ? 1u : 0u) +
                                      (scale_mid_ > 0 ? 1u : 0u) +
                                      (scale_far_ > 0 ? 1u : 0u);
@@ -1617,7 +2191,12 @@ bool CalibrationSession::ready_to_solve() const noexcept {
   return true;
 }
 
-std::string CalibrationSession::guidance() const {
+bool CalibrationSession::ready_to_solve() const noexcept {
+  std::lock_guard lock(mu_);
+  return ReadyToSolveLocked();
+}
+
+std::string CalibrationSession::GuidanceLocked() const {
   if (state_ == CalibrationSessionState::kIdle) {
     return "Start calibration to begin capturing samples.";
   }
@@ -1628,7 +2207,28 @@ std::string CalibrationSession::guidance() const {
   if (state_ == CalibrationSessionState::kFailed && last_result_.has_value()) {
     return "Calibration failed: " + last_result_->error;
   }
+  const bool is_checkerboard = (board_spec_.board_type == "checkerboard");
+  const bool is_charuco = (board_spec_.board_type == "charuco");
+  const bool is_circles = (board_spec_.board_type == "asymmetric_circles");
+  const std::string target_noun =
+      is_checkerboard
+          ? "checkerboard"
+          : (is_charuco ? "ChArUco board"
+                        : (is_circles ? "circles grid" : "board"));
+
   if (samples_.empty()) {
+    if (is_checkerboard) {
+      return "Hold the printed checkerboard flat in the center of the view and "
+             "capture a sample.";
+    }
+    if (is_charuco) {
+      return "Hold the printed ChArUco board flat in the center of the view "
+             "and capture a sample.";
+    }
+    if (is_circles) {
+      return "Hold the printed circles grid flat in the center of the view and "
+             "capture a sample.";
+    }
     return "Hold the calibration board in the center of the view and capture a sample.";
   }
 
@@ -1636,30 +2236,34 @@ std::string CalibrationSession::guidance() const {
       {{0, 0}, {0, 2}, {2, 0}, {2, 2}}};
   for (const auto& [r, c] : kCorners) {
     if (coverage_grid_[static_cast<size_t>(r)][static_cast<size_t>(c)] == 0) {
-      return std::string("Move board to ") + CellName(r, c);
+      return "Move " + target_noun + " to " + CellName(r, c);
     }
   }
 
   if (scale_near_ == 0) {
-    return "Move board closer to the camera (fill ~50% of frame)";
+    return "Move " + target_noun +
+           " closer to the camera (fill ~50% of frame)";
   }
   if (scale_far_ == 0) {
-    return "Move board farther from the camera for a far sample";
+    return "Move " + target_noun +
+           " farther from the camera for a far sample";
   }
   if (scale_mid_ == 0) {
-    return "Hold board at mid-range distance from the camera";
+    return "Hold " + target_noun +
+           " at mid-range distance from the camera";
   }
 
   if (skewed_count_ < options_.min_skewed_samples) {
-    return "Tilt the board 25-35 degrees (left/right or up/down) for perspective skew";
+    return "Tilt the " + target_noun +
+           " 25-35 degrees (left/right or up/down) for perspective skew";
   }
 
-  if (cells_covered() < options_.min_cells_covered) {
-    for (int r = 0; r < 3; ++r) {
-      for (int c = 0; c < 3; ++c) {
+  if (CellsCoveredLocked() < options_.min_cells_covered) {
+    for (int r = 0; r < kCalibrationCoverageGridDim; ++r) {
+      for (int c = 0; c < kCalibrationCoverageGridDim; ++c) {
         if (coverage_grid_[static_cast<size_t>(r)][static_cast<size_t>(c)] ==
             0) {
-          return std::string("Move board to ") + CellName(r, c);
+          return "Move " + target_noun + " to " + CellName(r, c);
         }
       }
     }
@@ -1668,6 +2272,10 @@ std::string CalibrationSession::guidance() const {
   if (samples_.size() < options_.min_samples) {
     const uint32_t rem =
         options_.min_samples - static_cast<uint32_t>(samples_.size());
+    if (is_checkerboard || is_charuco || is_circles) {
+      return "Capture " + std::to_string(rem) + " more varied " + target_noun +
+             " sample(s) across angles and distances";
+    }
     return "Capture " + std::to_string(rem) +
            " more varied sample(s) across angles and distances";
   }
@@ -1675,19 +2283,104 @@ std::string CalibrationSession::guidance() const {
   return "Great coverage! Ready to solve calibration (or capture more samples).";
 }
 
+std::string CalibrationSession::guidance() const {
+  std::lock_guard lock(mu_);
+  return GuidanceLocked();
+}
+
+std::optional<CalibrationSolveResult> CalibrationSession::GetLastResult()
+    const {
+  std::lock_guard lock(mu_);
+  return last_result_;
+}
+
+bool CalibrationSession::IsDuplicatePoseLocked(
+    const CalibrationFrameSample& candidate) const noexcept {
+  if (samples_.empty()) return false;
+  const double diag_px = std::hypot(static_cast<double>(options_.width),
+                                    static_cast<double>(options_.height));
+  const double min_disp_px =
+      std::max(kDuplicatePoseMinCornerDispFloorPx,
+               kDuplicatePoseMinCornerDispDiagFrac * diag_px);
+  const double min_disp_sq_px2 = min_disp_px * min_disp_px;
+
+  for (const auto& existing : samples_) {
+    double sum_sq = 0.0;
+    size_t matched = 0;
+    for (const auto& c_pt : candidate.points) {
+      for (const auto& e_pt : existing.sample.points) {
+        if (std::abs(c_pt.obj_x_m - e_pt.obj_x_m) <= kBoardPointMatchTolM &&
+            std::abs(c_pt.obj_y_m - e_pt.obj_y_m) <= kBoardPointMatchTolM) {
+          const double du = c_pt.img_u_px - e_pt.img_u_px;
+          const double dv = c_pt.img_v_px - e_pt.img_v_px;
+          sum_sq += du * du + dv * dv;
+          ++matched;
+          break;
+        }
+      }
+    }
+    if (matched >= kMinPlanarCorners) {
+      const double mean_sq = sum_sq / static_cast<double>(matched);
+      if (std::isfinite(mean_sq) && mean_sq < min_disp_sq_px2) {
+        return true;
+      }
+      continue;
+    }
+
+    // Fallback when two views observe disjoint tag subsets of the same board:
+    // project candidate board coordinates through the existing view homography.
+    const auto& H = existing.homography;
+    double proj_sum_sq = 0.0;
+    size_t proj_valid = 0;
+    for (const auto& c_pt : candidate.points) {
+      const double denom = H[6] * c_pt.obj_x_m + H[7] * c_pt.obj_y_m + H[8];
+      if (!std::isfinite(denom) ||
+          std::abs(denom) <= kHomographyDegenerateEps) {
+        proj_valid = 0;
+        break;
+      }
+      const double pred_u =
+          (H[0] * c_pt.obj_x_m + H[1] * c_pt.obj_y_m + H[2]) / denom;
+      const double pred_v =
+          (H[3] * c_pt.obj_x_m + H[4] * c_pt.obj_y_m + H[5]) / denom;
+      if (!std::isfinite(pred_u) || !std::isfinite(pred_v)) {
+        proj_valid = 0;
+        break;
+      }
+      const double du = c_pt.img_u_px - pred_u;
+      const double dv = c_pt.img_v_px - pred_v;
+      proj_sum_sq += du * du + dv * dv;
+      ++proj_valid;
+    }
+    if (proj_valid >= kMinPlanarCorners) {
+      const double mean_sq = proj_sum_sq / static_cast<double>(proj_valid);
+      if (std::isfinite(mean_sq) && mean_sq < min_disp_sq_px2) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 CalibrationSampleResult CalibrationSession::AddFrameSample(
+    const CalibrationFrameSample& sample) {
+  std::lock_guard lock(mu_);
+  return AddFrameSampleLocked(sample);
+}
+
+CalibrationSampleResult CalibrationSession::AddFrameSampleLocked(
     const CalibrationFrameSample& sample) {
   CalibrationSampleResult out;
   if (state_ != CalibrationSessionState::kCapturing) {
     out.accepted = false;
     out.reason = "calibration session is not active";
-    out.guidance = guidance();
+    out.guidance = GuidanceLocked();
     return out;
   }
   if (sample.points.size() < kMinPlanarCorners) {
     out.accepted = false;
     out.reason = "need at least 4 planar board/tag corners per frame";
-    out.guidance = guidance();
+    out.guidance = GuidanceLocked();
     return out;
   }
 
@@ -1696,7 +2389,7 @@ CalibrationSampleResult CalibrationSession::AddFrameSample(
   if (!(W > 0.0 && H_img > 0.0)) {
     out.accepted = false;
     out.reason = "invalid session image dimensions";
-    out.guidance = guidance();
+    out.guidance = GuidanceLocked();
     return out;
   }
 
@@ -1711,7 +2404,7 @@ CalibrationSampleResult CalibrationSession::AddFrameSample(
         !std::isfinite(pt.img_u_px) || !std::isfinite(pt.img_v_px)) {
       out.accepted = false;
       out.reason = "sample contains non-finite coordinates";
-      out.guidance = guidance();
+      out.guidance = GuidanceLocked();
       return out;
     }
     sum_u += pt.img_u_px;
@@ -1727,13 +2420,13 @@ CalibrationSampleResult CalibrationSession::AddFrameSample(
   if (mean_u < 0.0 || mean_u >= W || mean_v < 0.0 || mean_v >= H_img) {
     out.accepted = false;
     out.reason = "sample centroid lies outside image bounds";
-    out.guidance = guidance();
+    out.guidance = GuidanceLocked();
     return out;
   }
   if ((u_max - u_min) < kMinBoardSpanPx || (v_max - v_min) < kMinBoardSpanPx) {
     out.accepted = false;
     out.reason = "board/tag appears too small in frame (< 12 px)";
-    out.guidance = guidance();
+    out.guidance = GuidanceLocked();
     return out;
   }
 
@@ -1741,7 +2434,16 @@ CalibrationSampleResult CalibrationSession::AddFrameSample(
   if (!EstimateHomographyDLT(sample.points, H_est)) {
     out.accepted = false;
     out.reason = "degenerate or collinear corners";
-    out.guidance = guidance();
+    out.guidance = GuidanceLocked();
+    return out;
+  }
+
+  if (IsDuplicatePoseLocked(sample)) {
+    out.accepted = false;
+    out.reason =
+        "board pose is too similar to an existing sample; move or tilt the "
+        "board before capturing";
+    out.guidance = GuidanceLocked();
     return out;
   }
 
@@ -1778,6 +2480,7 @@ CalibrationSampleResult CalibrationSession::AddFrameSample(
   RecordedSample rec;
   rec.id = next_sample_id_++;
   rec.sample = sample;
+  rec.homography = H_est;
   rec.cell_row = row;
   rec.cell_col = col;
   rec.scale_bucket = out.scale_bucket;
@@ -1785,6 +2488,7 @@ CalibrationSampleResult CalibrationSession::AddFrameSample(
   rec.skew_score = skew;
   rec.reproj_error_px = kUnknownReprojErrorPx;
   samples_.push_back(std::move(rec));
+  ++mutation_version_;
 
   out.accepted = true;
   out.sample_id = samples_.back().id;
@@ -1793,11 +2497,11 @@ CalibrationSampleResult CalibrationSession::AddFrameSample(
   out.cell_col = col;
   out.skewed = is_skewed;
   out.skew_score = skew;
-  out.guidance = guidance();
+  out.guidance = GuidanceLocked();
   return out;
 }
 
-void CalibrationSession::RecomputeCoverageStats() {
+void CalibrationSession::RecomputeCoverageStatsLocked() {
   for (auto& row : coverage_grid_) row.fill(0);
   scale_near_ = 0;
   scale_mid_ = 0;
@@ -1805,8 +2509,8 @@ void CalibrationSession::RecomputeCoverageStats() {
   skewed_count_ = 0;
   flat_count_ = 0;
   for (const auto& s : samples_) {
-    if (s.cell_row >= 0 && s.cell_row < 3 && s.cell_col >= 0 &&
-        s.cell_col < 3) {
+    if (s.cell_row >= 0 && s.cell_row < kCalibrationCoverageGridDim &&
+        s.cell_col >= 0 && s.cell_col < kCalibrationCoverageGridDim) {
       coverage_grid_[static_cast<size_t>(s.cell_row)]
                     [static_cast<size_t>(s.cell_col)] += 1;
     }
@@ -1826,22 +2530,26 @@ void CalibrationSession::RecomputeCoverageStats() {
 }
 
 bool CalibrationSession::RemoveSample(uint64_t sample_id) {
+  std::lock_guard lock(mu_);
   auto it = std::find_if(samples_.begin(), samples_.end(),
                          [sample_id](const RecordedSample& s) {
                            return s.id == sample_id;
                          });
   if (it == samples_.end()) return false;
   samples_.erase(it);
+  ++mutation_version_;
   for (auto& s : samples_) {
     s.reproj_error_px = kUnknownReprojErrorPx;
   }
-  RecomputeCoverageStats();
+  RecomputeCoverageStatsLocked();
   last_result_.reset();
   if (samples_.empty()) {
     state_ = CalibrationSessionState::kIdle;
     live_board_detected_ = false;
     live_matched_tags_ = 0;
     live_matched_corners_ = 0;
+    live_preview_corners_.clear();
+    live_preview_corner_ids_.clear();
   } else {
     state_ = CalibrationSessionState::kCapturing;
   }
@@ -1851,7 +2559,8 @@ bool CalibrationSession::RemoveSample(uint64_t sample_id) {
 CalibrationSampleResult CalibrationSession::AddTagDetectionsSample(
     const std::vector<TagDetection>& tags, int64_t timestamp_ns) {
   UpdateLivePreview(tags);
-  return AddTagDetectionsSample(tags, board_spec_, timestamp_ns);
+  const CalibrationBoardSpec spec = board_spec();
+  return AddTagDetectionsSample(tags, spec, timestamp_ns);
 }
 
 CalibrationSampleResult CalibrationSession::AddTagDetectionsSample(
@@ -1872,71 +2581,217 @@ CalibrationSampleResult CalibrationSession::AddTagDetectionsSample(
   return AddFrameSample(sample);
 }
 
+CalibrationSampleResult CalibrationSession::AddImageSample(
+    std::span<const uint8_t> gray_pixels, uint32_t width, uint32_t height,
+    uint32_t stride_bytes, int64_t timestamp_ns) {
+  CalibrationBoardSpec snap_spec;
+  uint64_t snap_session_version = 0;
+  {
+    std::lock_guard lock(mu_);
+    CalibrationSampleResult out;
+    if (state_ != CalibrationSessionState::kCapturing) {
+      out.accepted = false;
+      out.reason = "calibration session is not active";
+      out.guidance = GuidanceLocked();
+      return out;
+    }
+    if (!IsImageBasedBoardType(board_spec_.board_type)) {
+      out.accepted = false;
+      out.reason =
+          "active calibration session is not configured for an image-based "
+          "board";
+      out.guidance = GuidanceLocked();
+      return out;
+    }
+    if (width != options_.width || height != options_.height) {
+      out.accepted = false;
+      out.reason = "frame dimensions (" + std::to_string(width) + "x" +
+                   std::to_string(height) +
+                   ") do not match calibration session (" +
+                   std::to_string(options_.width) + "x" +
+                   std::to_string(options_.height) + ")";
+      out.guidance = GuidanceLocked();
+      return out;
+    }
+    snap_spec = board_spec_;
+    snap_session_version = session_version_;
+  }
+
+  // Run pixel-based detection completely off-lock so concurrent StatusJson()
+  // and preview readers never block on full-frame pixel scans.
+  ImageBoardDetection det = DetectImageBoardOffLock(snap_spec, gray_pixels,
+                                                    width, height, stride_bytes);
+
+  CalibrationFrameSample sample;
+  sample.timestamp_ns = timestamp_ns;
+  if (det.found) {
+    sample.points = std::move(det.points);
+  }
+
+  std::lock_guard lock(mu_);
+  if (state_ != CalibrationSessionState::kCapturing ||
+      session_version_ != snap_session_version ||
+      board_spec_.board_type != snap_spec.board_type) {
+    CalibrationSampleResult out;
+    out.accepted = false;
+    out.reason = "calibration session changed during image capture";
+    out.guidance = GuidanceLocked();
+    return out;
+  }
+
+  if (!det.found) {
+    live_board_detected_ = false;
+    live_matched_tags_ = 0;
+    live_matched_corners_ = 0;
+    live_preview_corners_.clear();
+    live_preview_corner_ids_.clear();
+    CalibrationSampleResult out;
+    out.accepted = false;
+    out.reason = det.reason.empty() ? "calibration target not detected"
+                                    : det.reason;
+    out.guidance = GuidanceLocked();
+    return out;
+  }
+
+  live_board_detected_ = true;
+  live_matched_tags_ = det.matched_tags;
+  live_matched_corners_ =
+      static_cast<uint32_t>(det.preview_corners_px.size());
+  live_preview_corners_ = std::move(det.preview_corners_px);
+  live_preview_corner_ids_ = std::move(det.preview_corner_ids);
+  return AddFrameSampleLocked(sample);
+}
+
+CalibrationSampleResult CalibrationSession::AddCheckerboardImageSample(
+    std::span<const uint8_t> gray_pixels, uint32_t width, uint32_t height,
+    uint32_t stride_bytes, int64_t timestamp_ns) {
+  {
+    std::lock_guard lock(mu_);
+    if (state_ == CalibrationSessionState::kCapturing &&
+        board_spec_.board_type != "checkerboard") {
+      CalibrationSampleResult out;
+      out.accepted = false;
+      out.reason =
+          "active calibration session is not configured for checkerboard";
+      out.guidance = GuidanceLocked();
+      return out;
+    }
+  }
+  return AddImageSample(gray_pixels, width, height, stride_bytes, timestamp_ns);
+}
+
 CalibrationSolveResult CalibrationSession::Solve(
     CameraConfigEntry* save_target) {
   CalibrationSolveResult res;
-  if (state_ != CalibrationSessionState::kCapturing &&
-      state_ != CalibrationSessionState::kSolved) {
-    res.success = false;
-    res.error = "calibration session is not active";
-    last_result_ = res;
-    return res;
-  }
-  const uint32_t scale_buckets_hit = (scale_near_ > 0 ? 1u : 0u) +
-                                     (scale_mid_ > 0 ? 1u : 0u) +
-                                     (scale_far_ > 0 ? 1u : 0u);
-  if (samples_.size() < options_.min_samples ||
-      cells_covered() < options_.min_cells_covered ||
-      scale_buckets_hit < kMinScaleBucketsRequired ||
-      skewed_count_ < options_.min_skewed_samples) {
-    res.success = false;
-    if (samples_.size() < options_.min_samples) {
-      res.error = "need at least " + std::to_string(options_.min_samples) +
-                  " samples to solve (currently have " +
-                  std::to_string(samples_.size()) + ")";
-    } else if (cells_covered() < options_.min_cells_covered) {
-      res.error = "need at least " +
-                  std::to_string(options_.min_cells_covered) +
-                  " grid cells covered (currently " +
-                  std::to_string(cells_covered()) + ")";
-    } else if (scale_buckets_hit < kMinScaleBucketsRequired) {
-      res.error = "need samples across at least 2 distance buckets (near/mid/far)";
-    } else {
-      res.error = "need at least " +
-                  std::to_string(options_.min_skewed_samples) +
-                  " tilted/skewed samples (currently " +
-                  std::to_string(skewed_count_) + ")";
+  CalibrationSessionOptions snap_options;
+  CalibrationBoardSpec snap_board_spec;
+  std::vector<CalibrationFrameSample> snap_samples;
+  uint64_t snap_version = 0;
+
+  {
+    std::lock_guard lock(mu_);
+    if (solving_) {
+      res.success = false;
+      res.error = "calibration solve already in progress";
+      return res;
     }
-    last_result_ = res;
-    return res;
+    if (state_ != CalibrationSessionState::kCapturing &&
+        state_ != CalibrationSessionState::kSolved) {
+      res.success = false;
+      res.error = "calibration session is not active";
+      return res;
+    }
+    const uint32_t covered = CellsCoveredLocked();
+    const uint32_t scale_buckets_hit = (scale_near_ > 0 ? 1u : 0u) +
+                                       (scale_mid_ > 0 ? 1u : 0u) +
+                                       (scale_far_ > 0 ? 1u : 0u);
+    if (samples_.size() < options_.min_samples ||
+        covered < options_.min_cells_covered ||
+        scale_buckets_hit < kMinScaleBucketsRequired ||
+        skewed_count_ < options_.min_skewed_samples) {
+      res.success = false;
+      if (samples_.size() < options_.min_samples) {
+        res.error = "need at least " + std::to_string(options_.min_samples) +
+                    " samples to solve (currently have " +
+                    std::to_string(samples_.size()) + ")";
+      } else if (covered < options_.min_cells_covered) {
+        res.error = "need at least " +
+                    std::to_string(options_.min_cells_covered) +
+                    " grid cells covered (currently " +
+                    std::to_string(covered) + ")";
+      } else if (scale_buckets_hit < kMinScaleBucketsRequired) {
+        res.error =
+            "need samples across at least 2 distance buckets (near/mid/far)";
+      } else {
+        res.error = "need at least " +
+                    std::to_string(options_.min_skewed_samples) +
+                    " tilted/skewed samples (currently " +
+                    std::to_string(skewed_count_) + ")";
+      }
+      last_result_ = res;
+      return res;
+    }
+    snap_options = options_;
+    snap_board_spec = board_spec_;
+    snap_version = mutation_version_;
+    snap_samples.reserve(samples_.size());
+    for (const auto& rec : samples_) {
+      snap_samples.push_back(rec.sample);
+    }
+    solving_ = true;
   }
 
+  struct SolvingGuard {
+    std::mutex& mu;
+    bool& flag;
+    bool active{true};
+    ~SolvingGuard() {
+      if (active) {
+        std::lock_guard lock(mu);
+        flag = false;
+      }
+    }
+  } solving_guard{mu_, solving_, true};
+
+  auto commit_failure = [&](std::string err_msg) -> CalibrationSolveResult {
+    res.success = false;
+    res.error = std::move(err_msg);
+    std::lock_guard lock(mu_);
+    solving_ = false;
+    solving_guard.active = false;
+    if (mutation_version_ == snap_version) {
+      state_ = CalibrationSessionState::kFailed;
+      last_result_ = res;
+    } else {
+      res.error = "calibration session was modified during solve";
+    }
+    return res;
+  };
+
+  // Lock-free nonlinear solve phase (Zhang initialization + Huber-LM +
+  // outlier rejection + L2 polish + Schur covariance + K-fold CV).
   std::vector<gpu_apriltags::Mat3> Hs;
   std::vector<CalibrationFrameSample> valid_samples;
   std::vector<size_t> valid_sample_indices;
-  Hs.reserve(samples_.size());
-  valid_samples.reserve(samples_.size());
-  valid_sample_indices.reserve(samples_.size());
-  for (size_t i = 0; i < samples_.size(); ++i) {
+  Hs.reserve(snap_samples.size());
+  valid_samples.reserve(snap_samples.size());
+  valid_sample_indices.reserve(snap_samples.size());
+  for (size_t i = 0; i < snap_samples.size(); ++i) {
     gpu_apriltags::Mat3 H{};
-    if (EstimateHomographyDLT(samples_[i].sample.points, H)) {
+    if (EstimateHomographyDLT(snap_samples[i].points, H)) {
       Hs.push_back(H);
-      valid_samples.push_back(samples_[i].sample);
+      valid_samples.push_back(snap_samples[i]);
       valid_sample_indices.push_back(i);
     }
   }
-  if (valid_samples.size() < options_.min_solve_samples) {
-    res.success = false;
-    res.error = "too few non-degenerate planar samples to solve";
-    state_ = CalibrationSessionState::kFailed;
-    last_result_ = res;
-    return res;
+  if (valid_samples.size() < snap_options.min_solve_samples) {
+    return commit_failure("too few non-degenerate planar samples to solve");
   }
 
   gpu_apriltags::CameraModel cam;
-  cam.width = static_cast<int>(options_.width);
-  cam.height = static_cast<int>(options_.height);
-  cam.distortion_model = options_.distortion_model;
+  cam.width = static_cast<int>(snap_options.width);
+  cam.height = static_cast<int>(snap_options.height);
+  cam.distortion_model = snap_options.distortion_model;
 
   InitializeIntrinsicsZhang(Hs, cam.width, cam.height, cam);
 
@@ -1974,7 +2829,7 @@ CalibrationSolveResult CalibrationSession::Solve(
 
   uint32_t outliers_rejected = 0;
   std::vector<size_t> rejected_sample_indices;
-  if (valid_samples.size() > options_.min_solve_samples &&
+  if (valid_samples.size() > snap_options.min_solve_samples &&
       frame_rms.size() == valid_samples.size()) {
     std::vector<double> sorted_rms = frame_rms;
     std::sort(sorted_rms.begin(), sorted_rms.end());
@@ -1989,7 +2844,7 @@ CalibrationSolveResult CalibrationSession::Solve(
         inlier_idxs.push_back(k);
       }
     }
-    if (inlier_idxs.size() >= options_.min_solve_samples &&
+    if (inlier_idxs.size() >= snap_options.min_solve_samples &&
         inlier_idxs.size() < valid_samples.size()) {
       outliers_rejected =
           static_cast<uint32_t>(valid_samples.size() - inlier_idxs.size());
@@ -2036,58 +2891,43 @@ CalibrationSolveResult CalibrationSession::Solve(
   if (total_pts == 0 || !std::isfinite(raw_sq_sum) || !std::isfinite(cam.fx) ||
       !std::isfinite(cam.fy) || !(cam.fx > kMinConvergedFocalPx) ||
       !(cam.fy > kMinConvergedFocalPx)) {
-    res.success = false;
-    res.error = "calibration optimization did not converge to valid intrinsics";
-    state_ = CalibrationSessionState::kFailed;
-    last_result_ = res;
-    return res;
+    return commit_failure(
+        "calibration optimization did not converge to valid intrinsics");
   }
 
   std::string model_err;
   if (!ValidateNonFoldingCameraModel(cam, valid_samples, &model_err)) {
-    res.success = false;
-    res.error = model_err;
-    state_ = CalibrationSessionState::kFailed;
-    last_result_ = res;
-    return res;
+    return commit_failure(model_err);
   }
 
   double worst_view_rms = 0.0;
   for (double vr : frame_rms) {
     if (!std::isfinite(vr)) {
-      res.success = false;
-      res.error = "calibration produced non-finite per-view residual";
-      state_ = CalibrationSessionState::kFailed;
-      last_result_ = res;
-      return res;
+      return commit_failure("calibration produced non-finite per-view residual");
     }
     worst_view_rms = std::max(worst_view_rms, vr);
   }
   if (worst_view_rms > kMaxWorstViewRmsPx) {
-    res.success = false;
-    res.error = "calibration worst-view reprojection error too high (" +
-                std::to_string(worst_view_rms) + " px)";
-    state_ = CalibrationSessionState::kFailed;
-    last_result_ = res;
-    return res;
+    return commit_failure("calibration worst-view reprojection error too high (" +
+                          std::to_string(worst_view_rms) + " px)");
   }
 
   const double reproj_rms_px =
       std::sqrt(raw_sq_sum / static_cast<double>(total_pts));
 
-  // Populate per-snapshot reprojection errors (inliers + rejected outliers).
-  for (auto& s : samples_) {
-    s.reproj_error_px = kUnknownReprojErrorPx;
-  }
+  // Compute per-snapshot reprojection errors (inliers + rejected outliers)
+  // completely off-lock using the snapshotted samples.
+  std::vector<double> snap_reproj_errors(snap_samples.size(),
+                                         kUnknownReprojErrorPx);
   for (size_t k = 0; k < valid_sample_indices.size(); ++k) {
-    samples_[valid_sample_indices[k]].reproj_error_px = frame_rms[k];
+    snap_reproj_errors[valid_sample_indices[k]] = frame_rms[k];
   }
   for (size_t rej_idx : rejected_sample_indices) {
     gpu_apriltags::Mat3 H_rej{};
-    if (EstimateHomographyDLT(samples_[rej_idx].sample.points, H_rej)) {
+    if (EstimateHomographyDLT(snap_samples[rej_idx].points, H_rej)) {
       gpu_apriltags::SE3 T_rej = PoseFromHomography(H_rej, cam);
-      samples_[rej_idx].reproj_error_px = RefinePoseOnlyLM(
-          samples_[rej_idx].sample, cam, T_rej, kOutlierPoseRefineIters);
+      snap_reproj_errors[rej_idx] = RefinePoseOnlyLM(
+          snap_samples[rej_idx], cam, T_rej, kOutlierPoseRefineIters);
     }
   }
 
@@ -2110,11 +2950,7 @@ CalibrationSolveResult CalibrationSession::Solve(
   rec.cy_uncertainty_px = schur.cy_uncertainty_px;
 
   const bool is_single_tag_board =
-      (options_.board_type == "single_tag") ||
-      (board_spec_.board_type == "single_tag") ||
-      board_spec_.tags.empty() ||
-      (board_spec_.tags.size() <= 1) ||
-      (board_spec_.cols * board_spec_.rows <= 1);
+      IsSingleTagBoard(snap_options, snap_board_spec);
 
   const double effective_reproj =
       (held_out_rms >= 0.0) ? std::max(reproj_rms_px, held_out_rms)
@@ -2150,7 +2986,7 @@ CalibrationSolveResult CalibrationSession::Solve(
   if (is_single_tag_board) {
     apply_rejected_reason =
         "single_tag calibrations cannot be applied to active camera config; "
-        "use a multi-tag AprilGrid";
+        "use a multi-tag AprilGrid, checkerboard, ChArUco, or circles grid";
   } else if (rec.quality_label == "Poor") {
     apply_rejected_reason =
         "calibration quality is Poor (held_out_reproj=" +
@@ -2158,9 +2994,28 @@ CalibrationSolveResult CalibrationSession::Solve(
         " px, max_corner_unc=" +
         std::to_string(rec.max_corner_uncertainty_px) +
         " px); existing camera config preserved";
-  } else if (save_target != nullptr) {
+  }
+
+  // Commit phase under internal mutex: abort cleanly if the session changed
+  // while Solve() was executing lock-free.
+  std::lock_guard lock(mu_);
+  solving_ = false;
+  solving_guard.active = false;
+  if (mutation_version_ != snap_version) {
+    res.success = false;
+    res.error = "calibration session was modified during solve";
+    res.applied_to_config = false;
+    return res;
+  }
+
+  for (size_t i = 0; i < samples_.size() && i < snap_reproj_errors.size();
+       ++i) {
+    samples_[i].reproj_error_px = snap_reproj_errors[i];
+  }
+  if (apply_rejected_reason.empty() && save_target != nullptr) {
     const std::string res_key =
-        CameraConfigEntry::ResolutionKey(options_.width, options_.height);
+        CameraConfigEntry::ResolutionKey(snap_options.width,
+                                         snap_options.height);
     save_target->calibrations[res_key] = rec;
     applied_to_config = true;
   }
@@ -2174,16 +3029,45 @@ CalibrationSolveResult CalibrationSession::Solve(
   res.applied_to_config = applied_to_config;
   res.apply_rejected_reason = std::move(apply_rejected_reason);
   state_ = CalibrationSessionState::kSolved;
+  solved_version_ = snap_version;
   last_result_ = res;
   return res;
 }
 
+bool CalibrationSession::TryApplySolveResult(
+    CalibrationSolveResult* solve_result, CameraConfigEntry* save_target) {
+  if (!solve_result || !save_target || !solve_result->success) {
+    return false;
+  }
+  if (!solve_result->apply_rejected_reason.empty() ||
+      IsPoorCalibrationQuality(solve_result->record)) {
+    return false;
+  }
+  std::lock_guard lock(mu_);
+  if (state_ != CalibrationSessionState::kSolved ||
+      !last_result_.has_value() || !last_result_->success ||
+      solved_version_ != mutation_version_) {
+    return false;
+  }
+  const bool is_single_tag_board = IsSingleTagBoard(options_, board_spec_);
+  if (is_single_tag_board) {
+    return false;
+  }
+  const std::string res_key =
+      CameraConfigEntry::ResolutionKey(options_.width, options_.height);
+  save_target->calibrations[res_key] = solve_result->record;
+  solve_result->applied_to_config = true;
+  last_result_->applied_to_config = true;
+  return true;
+}
+
 nlohmann::json CalibrationSession::StatusJson() const {
+  std::lock_guard lock(mu_);
   nlohmann::json grid_flat = nlohmann::json::array();
   nlohmann::json grid_2d = nlohmann::json::array();
-  for (int r = 0; r < 3; ++r) {
+  for (int r = 0; r < kCalibrationCoverageGridDim; ++r) {
     nlohmann::json row_arr = nlohmann::json::array();
-    for (int c = 0; c < 3; ++c) {
+    for (int c = 0; c < kCalibrationCoverageGridDim; ++c) {
       const uint32_t cnt =
           coverage_grid_[static_cast<size_t>(r)][static_cast<size_t>(c)];
       grid_flat.push_back(cnt);
@@ -2262,9 +3146,21 @@ nlohmann::json CalibrationSession::StatusJson() const {
       (options_.width > 0 && options_.height > 0)
           ? CameraConfigEntry::ResolutionKey(options_.width, options_.height)
           : "";
+  const uint32_t count = static_cast<uint32_t>(samples_.size());
+
+  nlohmann::json preview_corners = nlohmann::json::array();
+  nlohmann::json preview_corner_ids = nlohmann::json::array();
+  if (live_board_detected_ && !live_preview_corners_.empty()) {
+    for (const auto& pt : live_preview_corners_) {
+      preview_corners.push_back({pt[0], pt[1]});
+    }
+    for (int32_t cid : live_preview_corner_ids_) {
+      preview_corner_ids.push_back(cid);
+    }
+  }
 
   return {
-      {"active", IsActive()},
+      {"active", state_ == CalibrationSessionState::kCapturing},
       {"state", std::string(CalibrationSessionStateToString(state_))},
       {"camera_key", options_.camera_key},
       {"width", options_.width},
@@ -2275,19 +3171,21 @@ nlohmann::json CalibrationSession::StatusJson() const {
       {"live_board_detected", live_board_detected_},
       {"live_matched_tags", live_matched_tags_},
       {"live_matched_corners", live_matched_corners_},
-      {"samples_captured", sample_count()},
-      {"sample_count", sample_count()},
+      {"live_preview_corners", std::move(preview_corners)},
+      {"live_preview_corner_ids", std::move(preview_corner_ids)},
+      {"samples_captured", count},
+      {"sample_count", count},
       {"samples", std::move(samples_arr)},
       {"min_samples", options_.min_samples},
       {"coverage_grid", std::move(grid_flat)},
       {"coverage_grid_2d", std::move(grid_2d)},
-      {"cells_covered", cells_covered()},
+      {"cells_covered", CellsCoveredLocked()},
       {"scale_buckets",
        {{"near", scale_near_}, {"mid", scale_mid_}, {"far", scale_far_}}},
       {"skew_counts", {{"flat", flat_count_}, {"skewed", skewed_count_}}},
       {"skew_diversity_ok", skewed_count_ >= options_.min_skewed_samples},
-      {"ready_to_solve", ready_to_solve()},
-      {"guidance", guidance()},
+      {"ready_to_solve", ReadyToSolveLocked()},
+      {"guidance", GuidanceLocked()},
       {"last_reproj_error_px", std::move(last_reproj)},
       {"held_out_reproj_error_px", held_out_reproj},
       {"max_corner_uncertainty_px", max_corner_unc},

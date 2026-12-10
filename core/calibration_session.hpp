@@ -2,13 +2,19 @@
 
 #include <array>
 #include <cstdint>
+#include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
 #include <nlohmann/json.hpp>
 
+#include "core/aruco_dict.hpp"
 #include "core/camera_source.hpp"
+#include "core/charuco_detector.hpp"
+#include "core/checkerboard_detector.hpp"
+#include "core/circles_grid_detector.hpp"
 #include "core/detector.hpp"
 #include "core/field_layout.hpp"
 #include "core/persistence.hpp"
@@ -25,6 +31,28 @@ inline constexpr double kDefaultAprilGridTagSizeM = 0.10;
 inline constexpr double kDefaultAprilGridSpacingRatio = 0.3;
 inline constexpr double kMinAprilGridSpacingRatio = 0.05;
 inline constexpr double kMaxAprilGridSpacingRatio = 2.0;
+
+// Printable normal-paper checkerboard defaults and physical validation bounds
+// (kMinCheckerboardDim / kMaxCheckerboardDim live in checkerboard_detector.hpp).
+// Default 9x6 inner corners (10x7 squares) at 24 mm = 240x168 mm fits both
+// US Letter (279.4x215.9 mm) and A4 (297x210 mm) landscape with margins.
+inline constexpr int kDefaultCheckerboardCols = 9;
+inline constexpr int kDefaultCheckerboardRows = 6;
+inline constexpr double kDefaultCheckerboardSquareSizeM = 0.024;
+inline constexpr double kMinCheckerboardSquareSizeM = 0.005;
+inline constexpr double kMaxCheckerboardSquareSizeM = 1.0;
+
+// ChArUco square-size validation bounds and defaults (dimension/marker defaults
+// live in core/charuco_detector.hpp).
+inline constexpr double kMinCharucoSquareSizeM = 0.005;
+inline constexpr double kMaxCharucoSquareSizeM = 1.0;
+inline constexpr double kDefaultCharucoMarkerToSquareRatio = 0.75;
+inline constexpr std::string_view kDefaultCharucoDictionary = "5x5_100";
+
+// Asymmetric circles grid dot-diameter ratio bounds (dimension/spacing defaults
+// live in core/circles_grid_detector.hpp).
+inline constexpr double kMinCirclesGridDiameterRatio = 0.25;
+inline constexpr double kMaxCirclesGridDiameterRatio = 0.85;
 
 // Guided calibration coverage grid (3x3) and sample-diversity defaults.
 inline constexpr int kCalibrationCoverageGridDim = 3;
@@ -51,13 +79,20 @@ struct CalibrationBoardTag {
   double tag_size_m{kFrcAprilTagSizeM};
 };
 
-// Planar calibration board layout (multi-tag AprilGrid or single AprilTag).
+// Planar calibration board layout (AprilGrid, checkerboard, ChArUco,
+// asymmetric circles grid, or single AprilTag).
 struct CalibrationBoardSpec {
   std::string name{"aprilgrid_6x4"};
-  // "aprilgrid" or "single_tag"
+  // "aprilgrid", "checkerboard", "charuco", "asymmetric_circles", or "single_tag"
   std::string board_type{"aprilgrid"};
   int cols{kDefaultAprilGridCols};
   int rows{kDefaultAprilGridRows};
+  double square_size_m{kDefaultCheckerboardSquareSizeM};
+  double marker_size_m{kDefaultCharucoMarkerSizeM};
+  std::string aruco_dictionary{std::string(kDefaultCharucoDictionary)};
+  bool legacy_pattern{false};
+  double spacing_m{kDefaultCirclesGridSpacingM};
+  double circle_diameter_m{kDefaultCirclesGridDiameterM};
   double tag_size_m{kDefaultAprilGridTagSizeM};
   double tag_spacing_ratio{kDefaultAprilGridSpacingRatio};
   int32_t first_tag_id{0};
@@ -75,6 +110,19 @@ struct CalibrationBoardSpec {
                                                    double tag_size_m,
                                                    double tag_spacing_ratio,
                                                    int32_t first_id = 0);
+  static CalibrationBoardSpec MakeCheckerboard(
+      int cols = kDefaultCheckerboardCols, int rows = kDefaultCheckerboardRows,
+      double square_size_m = kDefaultCheckerboardSquareSizeM);
+  static CalibrationBoardSpec MakeCharuco(
+      int cols = kDefaultCharucoSquaresX, int rows = kDefaultCharucoSquaresY,
+      double square_size_m = kDefaultCharucoSquareSizeM,
+      double marker_size_m = kDefaultCharucoMarkerSizeM,
+      std::string_view aruco_dictionary = kDefaultCharucoDictionary,
+      bool legacy_pattern = false);
+  static CalibrationBoardSpec MakeAsymmetricCircles(
+      int cols = kDefaultCirclesGridCols, int rows = kDefaultCirclesGridRows,
+      double spacing_m = kDefaultCirclesGridSpacingM,
+      double circle_diameter_m = kDefaultCirclesGridDiameterM);
   nlohmann::json ToJson() const;
 };
 
@@ -93,6 +141,12 @@ struct CalibrationSessionOptions {
   std::string board_type{"aprilgrid"};
   int cols{kDefaultAprilGridCols};
   int rows{kDefaultAprilGridRows};
+  double square_size_m{kDefaultCheckerboardSquareSizeM};
+  double marker_size_m{kDefaultCharucoMarkerSizeM};
+  std::string aruco_dictionary{std::string(kDefaultCharucoDictionary)};
+  bool legacy_pattern{false};
+  double spacing_m{kDefaultCirclesGridSpacingM};
+  double circle_diameter_m{kDefaultCirclesGridDiameterM};
   double tag_size_m{kDefaultAprilGridTagSizeM};
   double tag_spacing_ratio{kDefaultAprilGridSpacingRatio};
   int32_t first_tag_id{0};
@@ -159,6 +213,8 @@ struct CalibrationSolveResult {
 class CalibrationSession {
  public:
   CalibrationSession() = default;
+  CalibrationSession(const CalibrationSession&) = delete;
+  CalibrationSession& operator=(const CalibrationSession&) = delete;
 
   void Start(const CalibrationSessionOptions& options);
   void Start(std::string camera_key, uint32_t width, uint32_t height,
@@ -166,8 +222,20 @@ class CalibrationSession {
                  gpu_apriltags::DistortionModel::BrownConrady);
 
   // Updates real-time board detection feedback for live UI preview without
-  // recording a sample.
+  // recording a sample. No-op when IsImageBasedBoard() is true.
   void UpdateLivePreview(const std::vector<TagDetection>& tags);
+  // Updates real-time detection feedback for any image-based calibration target
+  // ("checkerboard", "charuco", "asymmetric_circles"). Snapshots session state
+  // under mu_, runs pixel detection completely off-lock, and commits preview
+  // state only if the session remained unchanged.
+  void UpdateLiveImagePreview(std::span<const uint8_t> gray_pixels,
+                              uint32_t width, uint32_t height,
+                              uint32_t stride_bytes = 0);
+  // Checkerboard-specific live preview wrapper (delegates to
+  // UpdateLiveImagePreview when configured for "checkerboard").
+  void UpdateLiveCheckerboardPreview(std::span<const uint8_t> gray_pixels,
+                                     uint32_t width, uint32_t height,
+                                     uint32_t stride_bytes = 0);
 
   CalibrationSampleResult AddFrameSample(const CalibrationFrameSample& sample);
   // Uses the session's configured board_spec (AprilGrid or Single Tag).
@@ -177,14 +245,38 @@ class CalibrationSession {
   CalibrationSampleResult AddTagDetectionsSample(
       const std::vector<TagDetection>& tags, const CalibrationBoardSpec& board,
       int64_t timestamp_ns = 0);
+  // Runs pixel-based board detection completely off-lock for the configured
+  // image-based target ("checkerboard", "charuco", "asymmetric_circles"),
+  // updates live preview corners/IDs, and records the sample if valid.
+  CalibrationSampleResult AddImageSample(std::span<const uint8_t> gray_pixels,
+                                         uint32_t width, uint32_t height,
+                                         uint32_t stride_bytes = 0,
+                                         int64_t timestamp_ns = 0);
+  // Checkerboard-specific capture wrapper (delegates to AddImageSample when
+  // configured for "checkerboard").
+  CalibrationSampleResult AddCheckerboardImageSample(
+      std::span<const uint8_t> gray_pixels, uint32_t width, uint32_t height,
+      uint32_t stride_bytes = 0, int64_t timestamp_ns = 0);
 
   // Computes calibrated CameraModel, reproj_error_px, and Good/Fair/Poor
-  // quality label. If `save_target` is non-null, Solve succeeds, and the result
-  // is neither "Poor" quality nor from a single-tag board, persists the record
-  // into `save_target->calibrations["<width>x<height>"]` and sets
+  // quality label. Thread-safe: snapshots session state under an internal
+  // mutex, executes the nonlinear LM + Schur + CV solve lock-free (so callers
+  // need not hold external camera locks across Solve()), and commits results
+  // under the internal mutex only if the session was not mutated mid-solve.
+  // If `save_target` is non-null, Solve succeeds, and the result is neither
+  // "Poor" quality nor from a single-tag board, persists the record into
+  // `save_target->calibrations["<width>x<height>"]` and sets
   // `applied_to_config = true`; otherwise leaves `save_target->calibrations`
   // untouched and sets `apply_rejected_reason`.
   CalibrationSolveResult Solve(CameraConfigEntry* save_target = nullptr);
+
+  // Applies a successful, non-Poor, multi-tag solve result to `save_target`
+  // (e.g. after running Solve(nullptr) without holding an external config lock)
+  // if the session is still in the matching solved state, and marks
+  // `applied_to_config = true` on both `*solve_result` and `last_result_`.
+  // Returns true iff `save_target->calibrations` was updated.
+  bool TryApplySolveResult(CalibrationSolveResult* solve_result,
+                           CameraConfigEntry* save_target);
 
   // Removes a previously accepted sample by stable ID, recomputes coverage grid,
   // scale buckets, and skew counts, clears stale solve results / per-view
@@ -194,34 +286,37 @@ class CalibrationSession {
 
   void Cancel();
 
-  bool IsActive() const noexcept {
-    return state_ == CalibrationSessionState::kCapturing;
-  }
-  CalibrationSessionState state() const noexcept { return state_; }
-  const CalibrationSessionOptions& options() const noexcept { return options_; }
-  const CalibrationBoardSpec& board_spec() const noexcept { return board_spec_; }
-  uint32_t sample_count() const noexcept {
-    return static_cast<uint32_t>(samples_.size());
-  }
-  const std::array<std::array<uint32_t, kCalibrationCoverageGridDim>,
-                   kCalibrationCoverageGridDim>&
-  coverage_grid() const noexcept {
-    return coverage_grid_;
-  }
+  bool IsActive() const noexcept;
+  // Returns true when the configured board_type uses direct Gray8 pixel
+  // detection ("checkerboard", "charuco", "asymmetric_circles").
+  bool IsImageBasedBoard() const noexcept;
+  bool is_solving() const noexcept;
+  CalibrationSessionState state() const noexcept;
+  CalibrationSessionOptions options() const;
+  CalibrationBoardSpec board_spec() const;
+  uint32_t sample_count() const noexcept;
+  std::array<std::array<uint32_t, kCalibrationCoverageGridDim>,
+             kCalibrationCoverageGridDim>
+  coverage_grid() const noexcept;
   uint32_t cells_covered() const noexcept;
-  uint32_t scale_near_count() const noexcept { return scale_near_; }
-  uint32_t scale_mid_count() const noexcept { return scale_mid_; }
-  uint32_t scale_far_count() const noexcept { return scale_far_; }
-  uint32_t skewed_count() const noexcept { return skewed_count_; }
-  uint32_t flat_count() const noexcept { return flat_count_; }
-  bool live_board_detected() const noexcept { return live_board_detected_; }
-  uint32_t live_matched_tags() const noexcept { return live_matched_tags_; }
-  uint32_t live_matched_corners() const noexcept {
-    return live_matched_corners_;
-  }
+  uint32_t scale_near_count() const noexcept;
+  uint32_t scale_mid_count() const noexcept;
+  uint32_t scale_far_count() const noexcept;
+  uint32_t skewed_count() const noexcept;
+  uint32_t flat_count() const noexcept;
+  bool live_board_detected() const noexcept;
+  uint32_t live_matched_tags() const noexcept;
+  uint32_t live_matched_corners() const noexcept;
+  std::vector<std::array<double, 2>> live_preview_corners() const;
+  std::vector<int32_t> live_preview_corner_ids() const;
   bool ready_to_solve() const noexcept;
   std::string guidance() const;
 
+  // Thread-safe by-value snapshot of the last solve result. Prefer this (or
+  // StatusJson()) whenever Solve() may run concurrently with readers.
+  std::optional<CalibrationSolveResult> GetLastResult() const;
+
+  // Legacy single-threaded accessor preserved for source compatibility.
   const std::optional<CalibrationSolveResult>& last_result() const noexcept {
     return last_result_;
   }
@@ -232,6 +327,7 @@ class CalibrationSession {
   struct RecordedSample {
     uint64_t id{0};
     CalibrationFrameSample sample;
+    gpu_apriltags::Mat3 homography{};
     int cell_row{-1};
     int cell_col{-1};
     std::string scale_bucket;
@@ -240,13 +336,25 @@ class CalibrationSession {
     double reproj_error_px{kUnknownReprojErrorPx};
   };
 
-  void RecomputeCoverageStats();
+  void RecomputeCoverageStatsLocked();
+  uint32_t CellsCoveredLocked() const noexcept;
+  bool ReadyToSolveLocked() const noexcept;
+  std::string GuidanceLocked() const;
+  bool IsDuplicatePoseLocked(
+      const CalibrationFrameSample& candidate) const noexcept;
+  CalibrationSampleResult AddFrameSampleLocked(
+      const CalibrationFrameSample& sample);
 
+  mutable std::mutex mu_;
   CalibrationSessionOptions options_{};
   CalibrationBoardSpec board_spec_{};
   CalibrationSessionState state_{CalibrationSessionState::kIdle};
   std::vector<RecordedSample> samples_;
   uint64_t next_sample_id_{1};
+  uint64_t session_version_{0};
+  uint64_t mutation_version_{0};
+  uint64_t solved_version_{0};
+  bool solving_{false};
   std::array<std::array<uint32_t, kCalibrationCoverageGridDim>,
              kCalibrationCoverageGridDim>
       coverage_grid_{};
@@ -258,6 +366,8 @@ class CalibrationSession {
   bool live_board_detected_{false};
   uint32_t live_matched_tags_{0};
   uint32_t live_matched_corners_{0};
+  std::vector<std::array<double, 2>> live_preview_corners_;
+  std::vector<int32_t> live_preview_corner_ids_;
   std::optional<CalibrationSolveResult> last_result_;
 };
 

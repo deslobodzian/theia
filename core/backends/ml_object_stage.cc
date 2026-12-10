@@ -79,25 +79,42 @@ void MlObjectStage::Configure(const nlohmann::json& config) {
   }
 
   std::shared_ptr<MlInferenceBackend> target_backend;
-  {
-    std::lock_guard lock(mu_);
-    if (backend_injected_) {
-      target_backend = backend_;
-    } else if (backend_ && next.runtime == spec_.runtime) {
+  if (backend_injected_) {
+    {
+      std::lock_guard lock(mu_);
       target_backend = backend_;
     }
-  }
-  if (!target_backend) {
-    target_backend = std::shared_ptr<MlInferenceBackend>(
-        CreateMlBackend(next.runtime).release());
-    if (!target_backend) {
-      std::string err = "unknown ML backend runtime: " + next.runtime;
+    // Serialize Load() against concurrent Infer() on the shared injected
+    // backend without holding mu_.
+    std::lock_guard io_lock(injected_backend_mu_);
+    std::string load_err;
+    if (!target_backend->Load(next, &load_err)) {
       {
         std::lock_guard lock(mu_);
-        last_error_ = err;
+        last_error_ = load_err;
       }
-      throw std::invalid_argument(err);
+      throw std::runtime_error(load_err.empty() ? "failed to load ML model"
+                                                : load_err);
     }
+    std::lock_guard lock(mu_);
+    spec_ = std::move(next);
+    loaded_ = true;
+    last_error_.clear();
+    return;
+  }
+
+  // Non-injected backend: always build and load a fresh private instance
+  // off-lock so concurrent Process() calls continue running Infer() safely on
+  // the previous shared_ptr until the atomic swap succeeds.
+  target_backend = std::shared_ptr<MlInferenceBackend>(
+      CreateMlBackend(next.runtime).release());
+  if (!target_backend) {
+    std::string err = "unknown ML backend runtime: " + next.runtime;
+    {
+      std::lock_guard lock(mu_);
+      last_error_ = err;
+    }
+    throw std::invalid_argument(err);
   }
 
   std::string load_err;
@@ -131,7 +148,14 @@ void MlObjectStage::Process(const StageContext& ctx, FrameResult& in_out) {
 
   std::vector<MlRawDetection> raw;
   std::string infer_err;
-  if (!backend->Infer(ctx.frame, raw, &infer_err)) {
+  bool ok = false;
+  if (backend_injected_) {
+    std::lock_guard io_lock(injected_backend_mu_);
+    ok = backend->Infer(ctx.frame, raw, &infer_err);
+  } else {
+    ok = backend->Infer(ctx.frame, raw, &infer_err);
+  }
+  if (!ok) {
     std::lock_guard lock(mu_);
     last_error_ = infer_err;
     return;

@@ -68,6 +68,8 @@ class ColorBlobStage final : public PipelineStage {
 
  private:
   const std::string id_;
+  // Protects config_ and reusable scratch buffer pool checkout/return.
+  // Never held across full-frame pixel scans or BFS connected-component loops.
   mutable std::mutex mu_;
   ColorBlobConfig config_{};
   std::vector<uint8_t> mask_scratch_;

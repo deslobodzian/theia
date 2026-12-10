@@ -7,6 +7,7 @@
 #include <limits>
 #include <random>
 #include <sstream>
+#include <unordered_set>
 
 #include <nlohmann/json.hpp>
 
@@ -363,90 +364,230 @@ bool LoadFieldLayoutFromJson(std::string_view json_text,
     return false;
   }
 
-  out->name = root.value("name", std::string("Unnamed Field"));
-  auto parse_version_field = [&](const char* key) -> bool {
-    if (!root.contains(key)) return false;
-    const auto& v = root[key];
-    if (v.is_string()) {
-      const std::string s = v.get<std::string>();
-      if (!s.empty()) {
-        out->layout_version = s;
+  auto read_finite_double = [&](const nlohmann::json& obj, const char* key,
+                                double* dst, const std::string& ctx) -> bool {
+    if (!obj.contains(key)) {
+      if (error) *error = "field layout: missing " + ctx + "." + key;
+      return false;
+    }
+    const auto& v = obj[key];
+    if (!v.is_number()) {
+      if (error) *error = "field layout: " + ctx + "." + key + " must be a number";
+      return false;
+    }
+    const double d = v.get<double>();
+    if (!std::isfinite(d)) {
+      if (error) {
+        *error = "field layout: " + ctx + "." + key + " must be finite";
+      }
+      return false;
+    }
+    *dst = d;
+    return true;
+  };
+
+  try {
+    FieldLayout parsed;
+    if (root.contains("name")) {
+      if (!root["name"].is_string()) {
+        if (error) *error = "field layout: 'name' must be a string";
+        return false;
+      }
+      parsed.name = root["name"].get<std::string>();
+    } else {
+      parsed.name = "Unnamed Field";
+    }
+
+    auto parse_version_field = [&](const char* key, bool* found) -> bool {
+      *found = false;
+      if (!root.contains(key)) return true;
+      const auto& v = root[key];
+      if (v.is_string()) {
+        const std::string s = v.get<std::string>();
+        if (s.empty()) {
+          if (error) *error = std::string("field layout: '") + key + "' must be non-empty";
+          return false;
+        }
+        parsed.layout_version = s;
+        *found = true;
         return true;
       }
-    } else if (v.is_number_integer()) {
-      out->layout_version = std::to_string(v.get<int64_t>());
-      return true;
+      if (v.is_number_integer()) {
+        parsed.layout_version = std::to_string(v.get<int64_t>());
+        *found = true;
+        return true;
+      }
+      if (error) {
+        *error = std::string("field layout: '") + key + "' must be a string or integer";
+      }
+      return false;
+    };
+    bool has_version = false;
+    if (!parse_version_field("layout_version", &has_version)) return false;
+    if (!has_version) {
+      if (!parse_version_field("version", &has_version)) return false;
     }
-    return false;
-  };
-  if (!parse_version_field("layout_version")) {
-    parse_version_field("version");
-  }
-  out->default_tag_size_m = default_tag_size_m;
+    parsed.default_tag_size_m = default_tag_size_m;
 
-  if (root.contains("field-dimensions") && root["field-dimensions"].is_object()) {
-    out->length_m = root["field-dimensions"].value("length", out->length_m);
-    out->width_m = root["field-dimensions"].value("width", out->width_m);
-  } else if (root.contains("field") && root["field"].is_object()) {
-    out->length_m = root["field"].value("length", out->length_m);
-    out->width_m = root["field"].value("width", out->width_m);
-  }
+    const nlohmann::json* dims = nullptr;
+    const char* dims_key = nullptr;
+    if (root.contains("field-dimensions")) {
+      if (!root["field-dimensions"].is_object()) {
+        if (error) *error = "field layout: 'field-dimensions' must be an object";
+        return false;
+      }
+      dims = &root["field-dimensions"];
+      dims_key = "field-dimensions";
+    } else if (root.contains("field")) {
+      if (!root["field"].is_object()) {
+        if (error) *error = "field layout: 'field' must be an object";
+        return false;
+      }
+      dims = &root["field"];
+      dims_key = "field";
+    }
+    if (dims != nullptr) {
+      if (dims->contains("length")) {
+        if (!read_finite_double(*dims, "length", &parsed.length_m, dims_key) ||
+            !(parsed.length_m > 0.0)) {
+          if (error && error->empty()) {
+            *error = std::string("field layout: ") + dims_key +
+                     ".length must be positive";
+          }
+          return false;
+        }
+      }
+      if (dims->contains("width")) {
+        if (!read_finite_double(*dims, "width", &parsed.width_m, dims_key) ||
+            !(parsed.width_m > 0.0)) {
+          if (error && error->empty()) {
+            *error = std::string("field layout: ") + dims_key +
+                     ".width must be positive";
+          }
+          return false;
+        }
+      }
+    }
 
-  const nlohmann::json* arr = nullptr;
-  if (root.contains("field-tags") && root["field-tags"].is_array()) {
-    arr = &root["field-tags"];
-  } else if (root.contains("tags") && root["tags"].is_array()) {
-    arr = &root["tags"];
-  }
-  if (!arr || arr->empty()) {
-    if (error) *error = "field layout: missing non-empty 'field-tags' or 'tags' array";
-    return false;
-  }
-
-  const auto R_wpi_at = WpilibTagFromAprilTagFrame();
-  for (const auto& item : *arr) {
-    if (!item.is_object() || !item.contains("ID") || !item.contains("pose")) {
-      if (error) *error = "field layout: malformed tag entry";
+    const nlohmann::json* arr = nullptr;
+    if (root.contains("field-tags")) {
+      if (!root["field-tags"].is_array()) {
+        if (error) *error = "field layout: 'field-tags' must be an array";
+        return false;
+      }
+      arr = &root["field-tags"];
+    } else if (root.contains("tags")) {
+      if (!root["tags"].is_array()) {
+        if (error) *error = "field layout: 'tags' must be an array";
+        return false;
+      }
+      arr = &root["tags"];
+    }
+    if (!arr || arr->empty()) {
+      if (error) *error = "field layout: missing non-empty 'field-tags' or 'tags' array";
       return false;
     }
-    const int32_t id = item.at("ID").get<int32_t>();
-    const auto& pose = item.at("pose");
-    const auto& tr = pose.at("translation");
-    const auto& q = pose.at("rotation").at("quaternion");
 
-    Pose3d wpi_pose;
-    wpi_pose.x_m = tr.at("x").get<double>();
-    wpi_pose.y_m = tr.at("y").get<double>();
-    wpi_pose.z_m = tr.at("z").get<double>();
-    wpi_pose.qw = q.at("W").get<double>();
-    wpi_pose.qx = q.at("X").get<double>();
-    wpi_pose.qy = q.at("Y").get<double>();
-    wpi_pose.qz = q.at("Z").get<double>();
+    const auto R_wpi_at = WpilibTagFromAprilTagFrame();
+    std::unordered_set<int32_t> seen_ids;
+    seen_ids.reserve(arr->size());
+    parsed.tags.reserve(arr->size());
 
-    const double qn = std::sqrt(wpi_pose.qw * wpi_pose.qw +
-                                wpi_pose.qx * wpi_pose.qx +
-                                wpi_pose.qy * wpi_pose.qy +
-                                wpi_pose.qz * wpi_pose.qz);
-    if (!std::isfinite(qn) || qn < kLayoutJsonQuatMinNorm) {
-      if (error) *error = "field layout: zero-norm quaternion on tag " + std::to_string(id);
-      return false;
+    for (size_t idx = 0; idx < arr->size(); ++idx) {
+      const auto& item = (*arr)[idx];
+      const std::string tag_ctx = "tag[" + std::to_string(idx) + "]";
+      if (!item.is_object() || !item.contains("ID") || !item.contains("pose")) {
+        if (error) *error = "field layout: malformed " + tag_ctx + " entry";
+        return false;
+      }
+      const auto& id_json = item["ID"];
+      if (!id_json.is_number_integer()) {
+        if (error) *error = "field layout: " + tag_ctx + ".ID must be an integer";
+        return false;
+      }
+      const int64_t id_raw = id_json.get<int64_t>();
+      if (id_raw < 0 || id_raw > std::numeric_limits<int32_t>::max()) {
+        if (error) *error = "field layout: " + tag_ctx + ".ID out of valid range";
+        return false;
+      }
+      const int32_t id = static_cast<int32_t>(id_raw);
+      if (!seen_ids.insert(id).second) {
+        if (error) {
+          *error = "field layout: duplicate AprilTag ID " + std::to_string(id);
+        }
+        return false;
+      }
+
+      const auto& pose = item["pose"];
+      if (!pose.is_object() || !pose.contains("translation") ||
+          !pose["translation"].is_object() || !pose.contains("rotation") ||
+          !pose["rotation"].is_object() ||
+          !pose["rotation"].contains("quaternion") ||
+          !pose["rotation"]["quaternion"].is_object()) {
+        if (error) {
+          *error = "field layout: malformed pose/translation/quaternion on tag " +
+                   std::to_string(id);
+        }
+        return false;
+      }
+      const auto& tr = pose["translation"];
+      const auto& q = pose["rotation"]["quaternion"];
+      const std::string id_ctx = "tag " + std::to_string(id);
+
+      Pose3d wpi_pose;
+      if (!read_finite_double(tr, "x", &wpi_pose.x_m, id_ctx + ".translation") ||
+          !read_finite_double(tr, "y", &wpi_pose.y_m, id_ctx + ".translation") ||
+          !read_finite_double(tr, "z", &wpi_pose.z_m, id_ctx + ".translation") ||
+          !read_finite_double(q, "W", &wpi_pose.qw, id_ctx + ".quaternion") ||
+          !read_finite_double(q, "X", &wpi_pose.qx, id_ctx + ".quaternion") ||
+          !read_finite_double(q, "Y", &wpi_pose.qy, id_ctx + ".quaternion") ||
+          !read_finite_double(q, "Z", &wpi_pose.qz, id_ctx + ".quaternion")) {
+        return false;
+      }
+
+      const double qn = std::sqrt(wpi_pose.qw * wpi_pose.qw +
+                                  wpi_pose.qx * wpi_pose.qx +
+                                  wpi_pose.qy * wpi_pose.qy +
+                                  wpi_pose.qz * wpi_pose.qz);
+      if (!std::isfinite(qn) || qn < kLayoutJsonQuatMinNorm) {
+        if (error) {
+          *error = "field layout: invalid/zero-norm quaternion on tag " +
+                   std::to_string(id);
+        }
+        return false;
+      }
+
+      double size_m = default_tag_size_m;
+      if (item.contains("size")) {
+        if (!read_finite_double(item, "size", &size_m, id_ctx) ||
+            !(size_m > 0.0)) {
+          if (error && error->empty()) {
+            *error = "field layout: " + id_ctx + ".size must be positive";
+          }
+          return false;
+        }
+      }
+
+      const gpu_apriltags::SE3 T_field_wpi = wpi_pose.ToSE3();
+      gpu_apriltags::SE3 T_field_at;
+      T_field_at.R = gpu_apriltags::mat3_mul(T_field_wpi.R, R_wpi_at);
+      T_field_at.t = T_field_wpi.t;
+
+      FieldTag ft;
+      ft.id = id;
+      ft.tag_size_m = size_m;
+      ft.wpi_pose = wpi_pose;
+      ft.T_field_tag_at = T_field_at;
+      parsed.tags.push_back(ft);
+      parsed.solver_layout.add_tag(id, T_field_at, size_m);
     }
 
-    const double size_m = item.value("size", default_tag_size_m);
-    const gpu_apriltags::SE3 T_field_wpi = wpi_pose.ToSE3();
-    gpu_apriltags::SE3 T_field_at;
-    T_field_at.R = gpu_apriltags::mat3_mul(T_field_wpi.R, R_wpi_at);
-    T_field_at.t = T_field_wpi.t;
-
-    FieldTag ft;
-    ft.id = id;
-    ft.tag_size_m = size_m;
-    ft.wpi_pose = wpi_pose;
-    ft.T_field_tag_at = T_field_at;
-    out->tags.push_back(ft);
-    out->solver_layout.add_tag(id, T_field_at, size_m);
+    *out = std::move(parsed);
+    return true;
+  } catch (const nlohmann::json::exception& e) {
+    if (error) *error = std::string("field layout JSON error: ") + e.what();
+    return false;
   }
-  return true;
 }
 
 bool LoadFieldLayoutFromFile(const std::string& path,

@@ -31,9 +31,15 @@ class MlObjectStage final : public PipelineStage {
 
  private:
   const std::string id_;
+  // Protects metadata/pointers (`backend_`, `spec_`, `loaded_`, `last_error_`).
+  // Never held across Load() or Infer().
   mutable std::mutex mu_;
+  // Serializes Load() and Infer() solely when a caller injected a shared
+  // backend instance that cannot be replaced with a fresh factory instance.
+  // Lock order: injected_backend_mu_ -> mu_ (never reversed).
+  std::mutex injected_backend_mu_;
   std::shared_ptr<MlInferenceBackend> backend_;
-  bool backend_injected_{false};
+  const bool backend_injected_{false};
   MlModelSpec spec_{};
   bool loaded_{false};
   std::string last_error_;
