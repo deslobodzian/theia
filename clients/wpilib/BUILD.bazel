@@ -1,0 +1,56 @@
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["BUILD.bazel"])
+
+cc_library(
+    name = "theialib_headers",
+    hdrs = [
+        "include/theia/TheiaCamera.hpp",
+        "include/theia/TheiaVision.hpp",
+        "include/theia/Types.hpp",
+        "include/theia/Version.hpp",
+        "include/theia/VisionObservation.hpp",
+        "include/theia/WireCodec.hpp",
+    ],
+    strip_include_prefix = "include",
+)
+
+cc_library(
+    name = "wpilib_2027_test_shim",
+    testonly = True,
+    hdrs = ["tests/wpilib_2027_test_shim.hpp"],
+)
+
+cc_test(
+    name = "theialib_test",
+    size = "small",
+    srcs = ["tests/theialib_test.cc"],
+    copts = [
+        "-std=c++23",
+        "-Wall",
+        "-Wextra",
+    ],
+    deps = [
+        ":theialib_headers",
+        ":wpilib_2027_test_shim",
+        "//adapters/networktables:nt4_wire",
+        "@googletest//:gtest_main",
+    ],
+)
+
+sh_test(
+    name = "package_vendordep_test",
+    size = "small",
+    srcs = ["packaging/run_package_vendordep_test.sh"],
+    args = ["$(location packaging/package_vendordep_test.py)"],
+    data = [
+        "//deploy:find_python314.sh",
+        "//deploy:run_py314_test.sh",
+        "packaging/package_vendordep.py",
+        "packaging/package_vendordep_test.py",
+    ] + glob(["include/theia/*.hpp"]),
+    env_inherit = ["VISION_PYTHON"],
+)

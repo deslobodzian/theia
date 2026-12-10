@@ -7,12 +7,10 @@
 // `<prefix>/fused/disagreement_alert`, and field layout identity topics, and
 // streams robot heading on `<prefix>/gyro_rotation2d` with keepDuplicates=true.
 //
-// NOTE (WPILib 2027 SDK verification): Header paths and `wpi::*` symbol names
-// follow the published WPILib 2027 (SystemCore) C++23 namespace layout, but CI
-// currently compiles this file against an in-repo `VISION_WPILIB_2027_SHIM`
-// plus real `pyntcore` wire bytes rather than official WPILib 2027 C++ headers.
-// Verify include paths against your WPILib 2027 toolchain release when copying
-// into a robot project.
+// Verified to compile cleanly with -std=c++23 -Wall -Wextra -Werror against
+// official WPILib 2027 (2027_alpha7 / 2027.0.0-alpha-8) C++ SDK headers.
+// In-repo unit and pyntcore-interop tests define VISION_WPILIB_2027_SHIM to
+// exercise the consumer without bundling the full WPILib SDK in Bazel.
 
 #include <algorithm>
 #include <array>
@@ -26,7 +24,6 @@
 #include <string_view>
 
 #if !defined(VISION_WPILIB_2027_SHIM)
-#include <wpi/array.hpp>
 #include <wpi/math/estimator/SwerveDrivePoseEstimator.hpp>
 #include <wpi/math/geometry/Pose2d.hpp>
 #include <wpi/math/geometry/Pose3d.hpp>
@@ -43,6 +40,7 @@
 #include <wpi/nt/ntcore_cpp.hpp>
 #include <wpi/units/length.hpp>
 #include <wpi/units/time.hpp>
+#include <wpi/util/array.hpp>
 #include <wpi/util/struct/Struct.hpp>
 #endif
 
@@ -237,6 +235,15 @@ inline std::string NormalizePrefix(std::string_view prefix) {
   while (out.size() > 1 && out.back() == '/') out.pop_back();
   return out;
 }
+
+#if defined(VISION_WPILIB_2027_SHIM)
+using StdDevArray3 = wpi::array<double, 3>;
+inline int64_t CurrentNtNowNs() noexcept { return wpi::nt::Now() * kNsPerUs; }
+#else
+using StdDevArray3 = wpi::util::array<double, 3>;
+// In WPILib 2027 (SystemCore), wpi::nt::Now() already returns nanoseconds.
+inline int64_t CurrentNtNowNs() noexcept { return wpi::nt::Now(); }
+#endif
 
 }  // namespace detail
 
@@ -480,7 +487,7 @@ class VisionNt4Consumer {
       last_capture_time_us_ = obs.capture_time_us;
       estimator.AddVisionMeasurement(
           obs.ToPose2d(), obs.CaptureTimeSec(),
-          wpi::array<double, 3>{obs.std_x_m, obs.std_y_m, obs.std_yaw_rad});
+          detail::StdDevArray3{obs.std_x_m, obs.std_y_m, obs.std_yaw_rad});
       ++accepted;
       ++accepted_count_;
     }
@@ -494,7 +501,7 @@ class VisionNt4Consumer {
     return Periodic(
         estimator, field_heading,
         wpi::units::nanosecond_t{
-            static_cast<double>(wpi::nt::Now() * kNsPerUs)});
+            static_cast<double>(detail::CurrentNtNowNs())});
   }
 
   bool IsHeartbeatAlive(wpi::units::nanosecond_t now_ns) const noexcept {
