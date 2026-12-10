@@ -1,20 +1,64 @@
 import {describe, expect, it} from 'vitest';
 import {
+  clampCpuThreads,
+  clampDecisionMargin,
   clampMaxHamming,
+  clampMinTagPx,
+  clampQuadDecimate,
+  clampQuadSigmaPx,
   clampToBounds,
   decodeVis2Packet,
   DEFAULT_BANDWIDTH_CAP_KBPS,
+  DEFAULT_CHARUCO_COLS,
+  DEFAULT_CHARUCO_MARKER_SIZE_M,
+  DEFAULT_CHARUCO_ROWS,
+  DEFAULT_CHARUCO_SQUARE_SIZE_M,
+  DEFAULT_CHECKERBOARD_COLS,
+  DEFAULT_CHECKERBOARD_ROWS,
+  DEFAULT_CHECKERBOARD_SQUARE_SIZE_M,
+  DEFAULT_CIRCLES_COLS,
+  DEFAULT_CIRCLES_DIAMETER_M,
+  DEFAULT_CIRCLES_ROWS,
+  DEFAULT_CIRCLES_SPACING_M,
   DEFAULT_HTTP_PORT,
   DEFAULT_NT4_PORT,
   FRC_APRILTAG_SIZE_M,
   getCameraDisplayRotationDeg,
   GOOD_CALIBRATION_RMS_PX,
   isCameraUpsideDown,
+  MAX_CHARUCO_DIM,
+  MAX_CHARUCO_MARKER_RATIO,
+  MAX_CHARUCO_SQUARE_SIZE_M,
+  MAX_CHECKERBOARD_DIM,
+  MAX_CHECKERBOARD_SQUARE_SIZE_M,
+  MAX_CIRCLES_COLS,
+  MAX_CIRCLES_ROWS,
+  MAX_CIRCLES_SPACING_M,
+  MAX_CPU_THREADS,
+  MAX_DECISION_MARGIN,
   MAX_HAMMING_BITS,
+  MAX_IMAGE_DIMENSION_PX,
+  MAX_QUAD_DECIMATE,
+  MAX_QUAD_SIGMA_PX,
+  MAX_TAG_SIZE_PX,
+  MIN_CHARUCO_DIM,
+  MIN_CHARUCO_SQUARE_SIZE_M,
+  MIN_CHECKERBOARD_DIM,
+  MIN_CHECKERBOARD_SQUARE_SIZE_M,
+  MIN_CIRCLES_COLS,
+  MIN_CIRCLES_ROWS,
+  MIN_CIRCLES_SPACING_M,
+  MIN_CPU_THREADS,
+  MIN_DECISION_MARGIN,
+  MIN_HAMMING_BITS,
+  MIN_QUAD_DECIMATE,
+  MIN_QUAD_SIGMA_PX,
+  MIN_TAG_SIZE_PX,
   normalizeCameraState,
   POOR_CALIBRATION_RMS_PX,
   resolveCapabilityBounds,
   STALE_FRAME_THRESHOLD_MS,
+  UNKNOWN_REPROJ_ERROR_PX,
   VIS2_FLAG_JPEG,
   VIS2_FLAG_THUMB,
   VIS2_HEADER_BYTES,
@@ -369,6 +413,20 @@ describe('normalizeCameraState', () => {
         cx_uncertainty_px: 0.89,
         cy_uncertainty_px: 0.84,
         samples: [sample],
+        board_spec: {
+          board_type: 'checkerboard',
+          cols: DEFAULT_CHECKERBOARD_COLS,
+          rows: DEFAULT_CHECKERBOARD_ROWS,
+          tag_size_m: DEFAULT_CHECKERBOARD_SQUARE_SIZE_M,
+          tag_spacing_ratio: 0,
+          first_tag_id: 0,
+          square_size_m: DEFAULT_CHECKERBOARD_SQUARE_SIZE_M,
+        },
+        live_preview_corners: [
+          [100.5, 200.25],
+          [140.5, 200.25],
+        ],
+        live_preview_corner_ids: [0, 1],
       },
     });
 
@@ -378,6 +436,13 @@ describe('normalizeCameraState', () => {
     expect(normalized.calibrations['1280x720'].cy_uncertainty_px).toBe(0.84);
     expect(normalized.calibration_session.held_out_reproj_error_px).toBe(-1);
     expect(normalized.calibration_session.samples).toEqual([sample]);
+    expect(normalized.calibration_session.board_spec?.board_type).toBe('checkerboard');
+    expect(normalized.calibration_session.board_spec?.square_size_m).toBe(0.024);
+    expect(normalized.calibration_session.live_preview_corners).toEqual([
+      [100.5, 200.25],
+      [140.5, 200.25],
+    ]);
+    expect(normalized.calibration_session.live_preview_corner_ids).toEqual([0, 1]);
   });
 
   it('preserves extrinsics: null, raw_invalid_extrinsics, and extrinsics_error without substituting zeros', () => {
@@ -574,5 +639,58 @@ describe('decodeVis2Packet', () => {
     expect(FRC_APRILTAG_SIZE_M).toBe(0.1651);
     expect(GOOD_CALIBRATION_RMS_PX).toBe(0.35);
     expect(POOR_CALIBRATION_RMS_PX).toBe(0.8);
+    expect(UNKNOWN_REPROJ_ERROR_PX).toBe(-1);
+    expect(MAX_IMAGE_DIMENSION_PX).toBe(16384);
+    expect(MIN_QUAD_DECIMATE).toBe(1);
+    expect(MAX_QUAD_DECIMATE).toBe(8);
+    expect(MIN_QUAD_SIGMA_PX).toBe(0);
+    expect(MAX_QUAD_SIGMA_PX).toBe(5);
+    expect(MIN_CPU_THREADS).toBe(1);
+    expect(MAX_CPU_THREADS).toBe(16);
+    expect(MIN_HAMMING_BITS).toBe(0);
+    expect(MAX_HAMMING_BITS).toBe(3);
+    expect(MIN_DECISION_MARGIN).toBe(0);
+    expect(MAX_DECISION_MARGIN).toBe(200);
+    expect(MIN_TAG_SIZE_PX).toBe(6);
+    expect(MAX_TAG_SIZE_PX).toBe(200);
+    expect(DEFAULT_CHECKERBOARD_COLS).toBe(9);
+    expect(DEFAULT_CHECKERBOARD_ROWS).toBe(6);
+    expect(MIN_CHECKERBOARD_DIM).toBe(3);
+    expect(MAX_CHECKERBOARD_DIM).toBe(20);
+    expect(DEFAULT_CHECKERBOARD_SQUARE_SIZE_M).toBe(0.024);
+    expect(MIN_CHECKERBOARD_SQUARE_SIZE_M).toBe(0.005);
+    expect(MAX_CHECKERBOARD_SQUARE_SIZE_M).toBe(1.0);
+    expect(DEFAULT_CHARUCO_COLS).toBe(9);
+    expect(DEFAULT_CHARUCO_ROWS).toBe(6);
+    expect(MIN_CHARUCO_DIM).toBe(3);
+    expect(MAX_CHARUCO_DIM).toBe(20);
+    expect(DEFAULT_CHARUCO_SQUARE_SIZE_M).toBe(0.025);
+    expect(DEFAULT_CHARUCO_MARKER_SIZE_M).toBe(0.01875);
+    expect(MIN_CHARUCO_SQUARE_SIZE_M).toBe(0.005);
+    expect(MAX_CHARUCO_SQUARE_SIZE_M).toBe(1.0);
+    expect(MAX_CHARUCO_MARKER_RATIO).toBe(0.95);
+    expect(DEFAULT_CIRCLES_COLS).toBe(4);
+    expect(DEFAULT_CIRCLES_ROWS).toBe(11);
+    expect(MIN_CIRCLES_COLS).toBe(3);
+    expect(MAX_CIRCLES_COLS).toBe(15);
+    expect(MIN_CIRCLES_ROWS).toBe(3);
+    expect(MAX_CIRCLES_ROWS).toBe(20);
+    expect(DEFAULT_CIRCLES_SPACING_M).toBe(0.018);
+    expect(DEFAULT_CIRCLES_DIAMETER_M).toBe(0.011);
+    expect(MIN_CIRCLES_SPACING_M).toBe(0.005);
+    expect(MAX_CIRCLES_SPACING_M).toBe(1.0);
+
+    expect(clampQuadDecimate(0.5)).toBe(1);
+    expect(clampQuadDecimate(12)).toBe(8);
+    expect(clampQuadSigmaPx(-1)).toBe(0);
+    expect(clampQuadSigmaPx(9.5)).toBe(5);
+    expect(clampCpuThreads(0)).toBe(1);
+    expect(clampCpuThreads(99)).toBe(16);
+    expect(clampCpuThreads(Number.NaN)).toBe(1);
+    expect(clampDecisionMargin(-5)).toBe(0);
+    expect(clampDecisionMargin(999)).toBe(200);
+    expect(clampMinTagPx(2)).toBe(6);
+    expect(clampMinTagPx(500)).toBe(200);
+    expect(clampMinTagPx(Number.NaN)).toBe(6);
   });
 });

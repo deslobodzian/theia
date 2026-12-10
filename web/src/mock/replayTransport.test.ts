@@ -3,9 +3,19 @@ import type {FieldTagSpec} from '../types';
 import {
   buildCanonicalFieldLayoutPayload,
   computeReplayLayoutHashes,
+  FIELD_2026_REBUILT,
+  formatCanonicalDouble,
   parseUploadedLayout,
   ReplayVisionTransport,
 } from './replayTransport';
+
+async function readLocalText(relativePath: string): Promise<string> {
+  const fsSpecifier = 'node:fs';
+  const fsMod = (await import(/* @vite-ignore */ fsSpecifier)) as {
+    readFileSync(path: URL, encoding: 'utf8'): string;
+  };
+  return fsMod.readFileSync(new URL(relativePath, import.meta.url), 'utf8');
+}
 
 describe('FieldLayout canonical payload & SHA-256 parity (#498.4)', () => {
   const tag1: FieldTagSpec = {
@@ -245,5 +255,610 @@ describe('ReplayVisionTransport null extrinsics safety (#499.1)', () => {
     expect(camRepaired.extrinsics_valid).toBe(true);
     expect(camRepaired.extrinsics).not.toBeNull();
     expect(camRepaired.extrinsics?.x_m).toBe(0.25);
+  });
+});
+
+describe('FieldLayout C++ %.9f banker rounding & 2026 welded JSON parity', () => {
+  it('formats exact half-way IEEE-754 binary64 midpoints with round-half-to-even matching C++ snprintf("%.9f")', () => {
+    // k / 1024 has exact decimal expansion ending in ...5 at the 10th fractional digit:
+    // 1/1024 = 0.0009765625 -> %.9f = 0.000976562 (even), whereas JS toFixed(9) = 0.000976563.
+    const midpointTagPos: FieldTagSpec = {
+      id: 1,
+      x_m: 1 / 1024,
+      y_m: 3 / 1024,
+      z_m: 5 / 1024,
+      yaw_rad: 0,
+      size_m: 0.1651,
+      qw: 1,
+      qx: 0,
+      qy: 0,
+      qz: 0,
+    };
+    const midpointTagNeg: FieldTagSpec = {
+      id: 2,
+      x_m: -1 / 1024,
+      y_m: -3 / 1024,
+      z_m: -5 / 1024,
+      yaw_rad: 0,
+      size_m: 0.1651,
+      qw: 1,
+      qx: 0,
+      qy: 0,
+      qz: 0,
+    };
+    const expectedPayload =
+      'talos.vision.field_layout.v1\n' +
+      '1.000976562,1.002929688,2\n' +
+      '1:0.165100000:0.000976562,0.002929688,0.004882812:1.000000000,0.000000000,0.000000000,0.000000000\n' +
+      '2:0.165100000:-0.000976562,-0.002929688,-0.004882812:1.000000000,0.000000000,0.000000000,0.000000000\n';
+    const expectedHash =
+      'f24f28180ae2d660d7b94f8abf44fa762eb3aec09d3d92782fffaba1ae9aac97';
+
+    const payload = buildCanonicalFieldLayoutPayload(1025 / 1024, 1027 / 1024, [
+      midpointTagPos,
+      midpointTagNeg,
+    ]);
+    expect(payload).toBe(expectedPayload);
+
+    const hashes = computeReplayLayoutHashes(1025 / 1024, 1027 / 1024, [
+      midpointTagPos,
+      midpointTagNeg,
+    ]);
+    expect(hashes.layout_sha256).toBe(expectedHash);
+    expect(hashes.layout_hash).toBe(expectedHash.slice(0, 16));
+
+    // Direct formatCanonicalDouble edge-case checks matching libc snprintf("%.9f")
+    expect(formatCanonicalDouble(0)).toBe('0.000000000');
+    expect(formatCanonicalDouble(-0)).toBe('0.000000000');
+    expect(formatCanonicalDouble(Number.NaN)).toBe('0.000000000');
+    expect(formatCanonicalDouble(Number.POSITIVE_INFINITY)).toBe('0.000000000');
+    expect(formatCanonicalDouble(Number.MIN_VALUE)).toBe('0.000000000');
+    expect(formatCanonicalDouble(-1e-12)).toBe('-0.000000000');
+    expect(formatCanonicalDouble(1e12)).toBe('1000000000000.000000000');
+    expect(formatCanonicalDouble(7 / 1024)).toBe('0.006835938');
+  });
+
+  it('matches core/data/2026-rebuilt-welded.json coordinates and C++ layout_sha256 exactly', async () => {
+    const rawJson = JSON.parse(
+      await readLocalText('../../../core/data/2026-rebuilt-welded.json'),
+    ) as unknown;
+    const diskLayout = parseUploadedLayout(rawJson);
+
+    expect(FIELD_2026_REBUILT.length_m).toBe(diskLayout.length_m);
+    expect(FIELD_2026_REBUILT.width_m).toBe(diskLayout.width_m);
+    expect(FIELD_2026_REBUILT.tags).toHaveLength(diskLayout.tags.length);
+
+    for (const diskTag of diskLayout.tags) {
+      const builtIn = FIELD_2026_REBUILT.tags.find((t) => t.id === diskTag.id);
+      expect(builtIn, `missing built-in tag ${diskTag.id}`).toBeDefined();
+      expect(builtIn!.x_m).toBe(diskTag.x_m);
+      expect(builtIn!.y_m).toBe(diskTag.y_m);
+      expect(builtIn!.z_m).toBe(diskTag.z_m);
+      expect(builtIn!.size_m).toBe(diskTag.size_m);
+      expect(builtIn!.yaw_rad).toBeCloseTo(diskTag.yaw_rad, 12);
+    }
+
+    const expectedWeldedSha256 =
+      '4738eb597be54206f0779575f8f28c7e775846e3ebd0837864b8e2c43d48bbe7';
+    expect(diskLayout.layout_sha256).toBe(expectedWeldedSha256);
+    expect(FIELD_2026_REBUILT.layout_sha256).toBe(expectedWeldedSha256);
+    expect(FIELD_2026_REBUILT.layout_hash).toBe(expectedWeldedSha256.slice(0, 16));
+  });
+});
+
+describe('ReplayVisionTransport calibration import Poor & bounds validation parity', () => {
+  const validOpenCv = {
+    image_width: 1280,
+    image_height: 720,
+    camera_matrix: {rows: 3, cols: 3, data: [812, 0, 640, 0, 814, 360, 0, 0, 1]},
+    dist_coeffs: {rows: 1, cols: 5, data: [0.01, -0.02, 0, 0, 0]},
+    distortion_model: 'brown_conrady',
+  };
+
+  const validPhotonVision = {
+    resolution: {width: 1280, height: 720},
+    cameraIntrinsics: {rows: 3, cols: 3, type: 6, data: [812, 0, 640, 0, 814, 360, 0, 0, 1]},
+    distCoeffs: {rows: 1, cols: 5, type: 6, data: [0.01, -0.02, 0, 0, 0]},
+    lensModel: 'LENSMODEL_OPENCV',
+  };
+
+  it('rejects Poor calibrations (>= 0.80 px) and negative/non-finite RMS in both OpenCV and PhotonVision formats without mutating state', async () => {
+    const replay = new ReplayVisionTransport();
+    const initial = await replay.refreshState();
+    const camKey = initial.cameras[0].stable_key;
+    const originalFx = initial.cameras[0].calibrations['1280x720'].fx;
+
+    for (const badRms of [0.8, 0.81, 1.45, -0.1, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expect(
+        replay.importCalibrationJson(camKey, 'opencv', {
+          ...validOpenCv,
+          reproj_error_px: badRms,
+        }),
+      ).rejects.toMatchObject({name: 'TransportError', status: 400});
+
+      await expect(
+        replay.importCalibrationJson(camKey, 'photonvision', {
+          ...validPhotonVision,
+          calRMSE: badRms,
+        }),
+      ).rejects.toMatchObject({name: 'TransportError', status: 400});
+    }
+
+    const after = await replay.refreshState();
+    expect(after.cameras[0].calibrations['1280x720'].fx).toBe(originalFx);
+  });
+
+  it('rejects out-of-bounds dimensions, implausible intrinsics, malformed matrices, bad dist_coeffs, and unknown distortion models', async () => {
+    const replay = new ReplayVisionTransport();
+    const camKey = (await replay.refreshState()).cameras[0].stable_key;
+
+    const invalidPayloads: Array<{fmt: 'opencv' | 'photonvision'; data: Record<string, unknown>}> = [
+      // Dimensions exceeding kMaxImageDimensionPx (16384)
+      {fmt: 'opencv', data: {...validOpenCv, image_width: 16385}},
+      {fmt: 'photonvision', data: {...validPhotonVision, resolution: {width: 1280, height: 20000}}},
+      // Non-positive or implausible focal length (must be in [0.15, 10.0] * dim)
+      {
+        fmt: 'opencv',
+        data: {...validOpenCv, camera_matrix: {rows: 3, cols: 3, data: [0, 0, 640, 0, 814, 360, 0, 0, 1]}},
+      },
+      {
+        fmt: 'opencv',
+        data: {...validOpenCv, camera_matrix: {rows: 3, cols: 3, data: [-800, 0, 640, 0, 814, 360, 0, 0, 1]}},
+      },
+      {
+        fmt: 'opencv',
+        data: {...validOpenCv, camera_matrix: {rows: 3, cols: 3, data: [100, 0, 640, 0, 814, 360, 0, 0, 1]}},
+      },
+      {
+        fmt: 'opencv',
+        data: {...validOpenCv, camera_matrix: {rows: 3, cols: 3, data: [20000, 0, 640, 0, 814, 360, 0, 0, 1]}},
+      },
+      // Principal point outside [-0.25, 1.25] * dim
+      {
+        fmt: 'opencv',
+        data: {...validOpenCv, camera_matrix: {rows: 3, cols: 3, data: [812, 0, -400, 0, 814, 360, 0, 0, 1]}},
+      },
+      {
+        fmt: 'opencv',
+        data: {...validOpenCv, camera_matrix: {rows: 3, cols: 3, data: [812, 0, 640, 0, 814, 1200, 0, 0, 1]}},
+      },
+      // Invalid camera_matrix shape / skew / bottom row
+      {
+        fmt: 'opencv',
+        data: {...validOpenCv, camera_matrix: {rows: 2, cols: 3, data: [812, 0, 640, 0, 814, 360, 0, 0, 1]}},
+      },
+      {
+        fmt: 'opencv',
+        data: {...validOpenCv, camera_matrix: {rows: 3, cols: 3, data: [812, 0.2, 640, 0, 814, 360, 0, 0, 1]}},
+      },
+      {
+        fmt: 'opencv',
+        data: {...validOpenCv, camera_matrix: {rows: 3, cols: 3, data: [812, 0, 640, 0, 814, 360, 0, 0, 2]}},
+      },
+      // Missing or invalid dist_coeffs / distCoeffs
+      {
+        fmt: 'opencv',
+        data: {image_width: 1280, image_height: 720, camera_matrix: validOpenCv.camera_matrix},
+      },
+      {
+        fmt: 'opencv',
+        data: {...validOpenCv, dist_coeffs: {rows: 1, cols: 3, data: [0.1, 0.2, 0.3]}},
+      },
+      {
+        fmt: 'opencv',
+        data: {...validOpenCv, distortion_model: 'kannala_brandt', dist_coeffs: {rows: 1, cols: 5, data: [0, 0, 0, 0, 0]}},
+      },
+      {
+        fmt: 'opencv',
+        data: {...validOpenCv, distortion_model: 'pinhole', dist_coeffs: {rows: 1, cols: 5, data: [0.05, 0, 0, 0, 0]}},
+      },
+      // Unknown distortion model / lensModel (fail closed)
+      {fmt: 'opencv', data: {...validOpenCv, distortion_model: 'unknown_lens'}},
+      {fmt: 'photonvision', data: {...validPhotonVision, lensModel: 'LENSMODEL_UNSUPPORTED'}},
+    ];
+
+    for (const tc of invalidPayloads) {
+      await expect(
+        replay.importCalibrationJson(camKey, tc.fmt, tc.data),
+      ).rejects.toMatchObject({name: 'TransportError', status: 400});
+    }
+  });
+
+  it('returns quality_warning when importing Unknown-RMS calibration and round-trips fisheye export/import', async () => {
+    const replay = new ReplayVisionTransport();
+    const camKey = (await replay.refreshState()).cameras[0].stable_key;
+
+    const unknownRes = await replay.importCalibrationJson(camKey, 'opencv', validOpenCv);
+    expect(unknownRes.ok).toBe(true);
+    expect(unknownRes.calibration_record.reproj_error_px).toBe(-1);
+    expect(unknownRes.calibration_record.quality_label).toBe('Unknown');
+    expect(unknownRes.quality_warning).toMatch(/unknown RMS/i);
+
+    const fisheyeImport = await replay.importCalibrationJson(camKey, 'opencv', {
+      image_width: 1280,
+      image_height: 720,
+      camera_matrix: {rows: 3, cols: 3, data: [640, 0, 640, 0, 640, 360, 0, 0, 1]},
+      dist_coeffs: {rows: 1, cols: 4, data: [0.01, -0.005, 0, 0]},
+      distortion_model: 'kannala_brandt',
+      reproj_error_px: 0.28,
+    });
+    expect(fisheyeImport.calibration_record.distortion_model).toBe('kannala_brandt');
+    expect(fisheyeImport.calibration_record.quality_label).toBe('Good');
+
+    const exportedPv = await replay.exportCalibrationJson(camKey, 'photonvision', 1280, 720);
+    const reimported = await replay.importCalibrationJson(camKey, 'auto', exportedPv);
+    expect(reimported.calibration_record.distortion_model).toBe('kannala_brandt');
+    expect(reimported.calibration_record.quality_label).toBe('Good');
+  });
+});
+
+describe('ReplayVisionTransport Match Lock enforcement parity (HTTP 423)', () => {
+  it('rejects every mutating action with TransportError(423, locked=true) while allowing read-only and identify', async () => {
+    const replay = new ReplayVisionTransport();
+    const initial = await replay.refreshState();
+    const camKey = initial.cameras[0].stable_key;
+    const cam2Key = initial.cameras[1].stable_key;
+
+    await replay.setMatchLock(true);
+
+    const lockedExpectation = {name: 'TransportError', status: 423, locked: true};
+    await expect(replay.captureSnapshot(camKey)).rejects.toMatchObject(lockedExpectation);
+    await expect(replay.calibrateCancel(camKey)).rejects.toMatchObject(lockedExpectation);
+    await expect(replay.saveConfig()).rejects.toMatchObject(lockedExpectation);
+    await expect(replay.rescanCameras()).rejects.toMatchObject(lockedExpectation);
+    await expect(replay.deleteCamera(camKey)).rejects.toMatchObject(lockedExpectation);
+    await expect(replay.updateCameraConfig(camKey, {name: 'blocked'})).rejects.toMatchObject(lockedExpectation);
+    await expect(
+      replay.copyCameraSettings(camKey, {
+        source_key: cam2Key,
+        copy_detector: true,
+        copy_stream: false,
+        copy_controls: false,
+        copy_calibration: false,
+        confirm_calibration_warning: false,
+      }),
+    ).rejects.toMatchObject(lockedExpectation);
+    await expect(replay.calibrateStart(camKey)).rejects.toMatchObject(lockedExpectation);
+    await expect(replay.calibrateCapture(camKey)).rejects.toMatchObject(lockedExpectation);
+    await expect(replay.calibrateSolve(camKey)).rejects.toMatchObject(lockedExpectation);
+    await expect(replay.deleteCalibrationSample(camKey, 1)).rejects.toMatchObject(lockedExpectation);
+    await expect(
+      replay.importCalibrationJson(camKey, 'opencv', {
+        image_width: 1280,
+        image_height: 720,
+        camera_matrix: {rows: 3, cols: 3, data: [812, 0, 640, 0, 814, 360, 0, 0, 1]},
+        dist_coeffs: {rows: 1, cols: 5, data: [0, 0, 0, 0, 0]},
+      }),
+    ).rejects.toMatchObject(lockedExpectation);
+    await expect(replay.importConfig({})).rejects.toMatchObject(lockedExpectation);
+    await expect(replay.updateNt4({team_number: 1234})).rejects.toMatchObject(lockedExpectation);
+    await expect(replay.updateFusion({disagreement_threshold_m: 0.4})).rejects.toMatchObject(lockedExpectation);
+    await expect(replay.setFieldLayout({preset: 'demo-arena'})).rejects.toMatchObject(lockedExpectation);
+    await expect(replay.triggerFaultScenario('half_fps', camKey)).rejects.toMatchObject(lockedExpectation);
+    await expect(replay.deleteRecording('replay-sample-001.png')).rejects.toMatchObject(lockedExpectation);
+
+    // Read-only actions & camera identify remain allowed under Match Lock (matching vision_server.cc).
+    await expect(replay.refreshState()).resolves.toMatchObject({match_lock: true});
+    await expect(replay.exportConfig()).resolves.toMatchObject({match_lock: true});
+    await expect(replay.exportCalibrationJson(camKey, 'opencv')).resolves.toMatchObject({
+      image_width: 1280,
+    });
+    await expect(replay.listRecordings()).resolves.toHaveLength(1);
+    await expect(replay.identifyCamera(camKey)).resolves.toMatchObject({match_lock: true});
+
+    // Unlocking restores mutating actions
+    await replay.setMatchLock(false);
+    await expect(replay.captureSnapshot(camKey)).resolves.toMatchObject({saved: true});
+    await expect(replay.calibrateCancel(camKey)).resolves.toMatchObject({match_lock: false});
+    await expect(replay.saveConfig()).resolves.toMatchObject({unsaved_changes: false});
+  });
+});
+
+describe('ReplayVisionTransport advanced DetectorSettings clamping & round-trip', () => {
+  it('clamps detector bounds matching core/detector.hpp, rejects non-finite numbers, and round-trips export/import', async () => {
+    const replay = new ReplayVisionTransport();
+    const camKey = (await replay.refreshState()).cameras[0].stable_key;
+
+    const updated = await replay.updateCameraConfig(camKey, {
+      detector: {
+        gpu_pipeline_mode: 'dense',
+        gpu_roi_mode: 'temporal',
+        min_tag_px: 28,
+        quad_sigma: 1.5,
+        cpu_threads: 6,
+        allow_contiguous_3bit: false,
+      },
+    });
+    const det = updated.cameras[0].detector;
+    expect(det.gpu_pipeline_mode).toBe('dense');
+    expect(det.gpu_roi_mode).toBe('temporal');
+    expect(det.min_tag_px).toBe(28);
+    expect(det.quad_sigma).toBe(1.5);
+    expect(det.cpu_threads).toBe(6);
+    expect(det.allow_contiguous_3bit).toBe(false);
+
+    // Out-of-bounds finite values clamp to backend limits
+    const clampedHigh = await replay.updateCameraConfig(camKey, {
+      detector: {
+        min_tag_px: 999,
+        quad_sigma: 12.0,
+        cpu_threads: 64,
+        quad_decimate: 25,
+        min_decision_margin: 500,
+        max_hamming: 9,
+      },
+    });
+    expect(clampedHigh.cameras[0].detector.min_tag_px).toBe(200);
+    expect(clampedHigh.cameras[0].detector.quad_sigma).toBe(5);
+    expect(clampedHigh.cameras[0].detector.cpu_threads).toBe(16);
+    expect(clampedHigh.cameras[0].detector.quad_decimate).toBe(8);
+    expect(clampedHigh.cameras[0].detector.min_decision_margin).toBe(200);
+    expect(clampedHigh.cameras[0].detector.max_hamming).toBe(3);
+
+    const clampedLow = await replay.updateCameraConfig(camKey, {
+      detector: {
+        min_tag_px: 1,
+        quad_sigma: -2.0,
+        cpu_threads: 0,
+        quad_decimate: 0.2,
+        min_decision_margin: -5,
+        max_hamming: -1,
+      },
+    });
+    expect(clampedLow.cameras[0].detector.min_tag_px).toBe(6);
+    expect(clampedLow.cameras[0].detector.quad_sigma).toBe(0);
+    expect(clampedLow.cameras[0].detector.cpu_threads).toBe(1);
+    expect(clampedLow.cameras[0].detector.quad_decimate).toBe(1);
+    expect(clampedLow.cameras[0].detector.min_decision_margin).toBe(0);
+    expect(clampedLow.cameras[0].detector.max_hamming).toBe(0);
+
+    // Non-finite detector values fail closed
+    await expect(
+      replay.updateCameraConfig(camKey, {detector: {quad_sigma: Number.NaN}}),
+    ).rejects.toMatchObject({name: 'TransportError', status: 400});
+
+    // Export and import into a fresh transport
+    await replay.updateCameraConfig(camKey, {
+      detector: {
+        gpu_pipeline_mode: 'dense',
+        gpu_roi_mode: 'disabled',
+        min_tag_px: 32,
+        quad_sigma: 0.8,
+        cpu_threads: 8,
+        allow_contiguous_3bit: false,
+      },
+    });
+    const exported = await replay.exportConfig();
+    const replay2 = new ReplayVisionTransport();
+    const imported = await replay2.importConfig(exported);
+    const det2 = imported.cameras[0].detector;
+    expect(det2.gpu_pipeline_mode).toBe('dense');
+    expect(det2.gpu_roi_mode).toBe('disabled');
+    expect(det2.min_tag_px).toBe(32);
+    expect(det2.quad_sigma).toBe(0.8);
+    expect(det2.cpu_threads).toBe(8);
+    expect(det2.allow_contiguous_3bit).toBe(false);
+  });
+});
+
+describe('ReplayVisionTransport checkerboard calibration parity', () => {
+  it('runs start -> live preview corners -> capture -> solve -> apply intrinsics for checkerboard', async () => {
+    const replay = new ReplayVisionTransport();
+    const initial = await replay.refreshState();
+    const camKey = initial.cameras[0].stable_key;
+
+    const started = await replay.calibrateStart(camKey, {
+      board_type: 'checkerboard',
+      cols: 9,
+      rows: 6,
+      square_size_m: 0.024,
+      distortion_model: 'kannala_brandt',
+    });
+    const sess = started.cameras[0].calibration_session;
+    expect(sess.active).toBe(true);
+    expect(sess.board_spec?.board_type).toBe('checkerboard');
+    expect(sess.board_spec?.cols).toBe(9);
+    expect(sess.board_spec?.rows).toBe(6);
+    expect(sess.board_spec?.square_size_m).toBe(0.024);
+    expect(sess.distortion_model).toBe('kannala_brandt');
+    expect(sess.live_board_detected).toBe(true);
+    expect(sess.live_matched_tags).toBe(0);
+    expect(sess.live_matched_corners).toBe(54);
+    expect(sess.live_preview_corners).toHaveLength(54);
+    for (const [u, v] of sess.live_preview_corners!) {
+      expect(Number.isFinite(u)).toBe(true);
+      expect(Number.isFinite(v)).toBe(true);
+      expect(u).toBeGreaterThan(0);
+      expect(u).toBeLessThan(1280);
+      expect(v).toBeGreaterThan(0);
+      expect(v).toBeLessThan(720);
+    }
+
+    // Verify simulation tick refreshes synthetic checkerboard preview corners cleanly
+    const ticked = await replay.rescanCameras();
+    expect(ticked.cameras[0].calibration_session.live_board_detected).toBe(true);
+    expect(ticked.cameras[0].calibration_session.live_preview_corners).toHaveLength(54);
+
+    let snap = ticked;
+    for (let i = 0; i < 12; i++) {
+      snap = await replay.calibrateCapture(camKey);
+    }
+    expect(snap.cameras[0].calibration_session.samples_captured).toBe(12);
+    expect(snap.cameras[0].calibration_session.ready_to_solve).toBe(true);
+
+    const solved = await replay.calibrateSolve(camKey);
+    const solvedCam = solved.cameras[0];
+    expect(solvedCam.calibration_session.active).toBe(false);
+    expect(solvedCam.calibration_session.applied_to_config).toBe(true);
+    expect(solvedCam.calibration_session.last_quality_label).toBe('Good');
+    expect(solvedCam.calibration_session.live_preview_corners).toEqual([]);
+    expect(solvedCam.calibrated_for_resolution).toBe(true);
+    expect(solvedCam.calibrations['1280x720'].distortion_model).toBe('kannala_brandt');
+    expect(solvedCam.calibrations['1280x720'].quality_label).toBe('Good');
+  });
+
+  it('rejects invalid board_type and out-of-range checkerboard dimensions with HTTP 400', async () => {
+    const replay = new ReplayVisionTransport();
+    const camKey = (await replay.refreshState()).cameras[0].stable_key;
+
+    const badRequests = [
+      {board_type: 'unknown_board' as unknown as 'checkerboard'},
+      {board_type: 'checkerboard' as const, cols: 2, rows: 6, square_size_m: 0.024},
+      {board_type: 'checkerboard' as const, cols: 21, rows: 6, square_size_m: 0.024},
+      {board_type: 'checkerboard' as const, cols: 9, rows: 2, square_size_m: 0.024},
+      {board_type: 'checkerboard' as const, cols: 9, rows: 6, square_size_m: 0.001},
+      {board_type: 'checkerboard' as const, cols: 9, rows: 6, square_size_m: 1.5},
+      {board_type: 'checkerboard' as const, cols: 9, rows: 6, square_size_m: Number.NaN},
+    ];
+
+    for (const req of badRequests) {
+      await expect(replay.calibrateStart(camKey, req)).rejects.toMatchObject({
+        name: 'TransportError',
+        status: 400,
+      });
+    }
+  });
+
+  it('runs start -> partial-occlusion live preview -> capture -> solve -> apply for ChArUco', async () => {
+    const replay = new ReplayVisionTransport();
+    const camKey = (await replay.refreshState()).cameras[0].stable_key;
+
+    const started = await replay.calibrateStart(camKey, {
+      board_type: 'charuco',
+      cols: 9,
+      rows: 6,
+      square_size_m: 0.025,
+      marker_size_m: 0.01875,
+      aruco_dictionary: '5x5_100',
+      legacy_pattern: true,
+      distortion_model: 'kannala_brandt',
+    });
+    const sess = started.cameras[0].calibration_session;
+    expect(sess.active).toBe(true);
+    expect(sess.board_spec?.board_type).toBe('charuco');
+    expect(sess.board_spec?.cols).toBe(9);
+    expect(sess.board_spec?.rows).toBe(6);
+    expect(sess.board_spec?.square_size_m).toBe(0.025);
+    expect(sess.board_spec?.marker_size_m).toBe(0.01875);
+    expect(sess.board_spec?.aruco_dictionary).toBe('5x5_100');
+    expect(sess.board_spec?.legacy_pattern).toBe(true);
+    expect(sess.live_board_detected).toBe(true);
+    expect(sess.live_matched_tags).toBeGreaterThan(0);
+    // Partial-occlusion synthetic preview omits a 2-corner edge wedge on 8x5=40 inner corners -> 38 corners
+    expect(sess.live_preview_corners).toHaveLength(38);
+    expect(sess.live_preview_corner_ids).toHaveLength(38);
+    expect(sess.live_matched_corners).toBe(38);
+    expect(new Set(sess.live_preview_corner_ids).size).toBe(38);
+
+    const ticked = await replay.rescanCameras();
+    expect(ticked.cameras[0].calibration_session.live_preview_corner_ids).toHaveLength(38);
+
+    for (let i = 0; i < 12; i++) {
+      await replay.calibrateCapture(camKey);
+    }
+    const solved = await replay.calibrateSolve(camKey);
+    const solvedCam = solved.cameras[0];
+    expect(solvedCam.calibration_session.active).toBe(false);
+    expect(solvedCam.calibration_session.applied_to_config).toBe(true);
+    expect(solvedCam.calibration_session.last_quality_label).toBe('Good');
+    expect(solvedCam.calibration_session.live_preview_corners).toEqual([]);
+    expect(solvedCam.calibration_session.live_preview_corner_ids).toEqual([]);
+    expect(solvedCam.calibrations['1280x720'].distortion_model).toBe('kannala_brandt');
+  });
+
+  it('runs start -> staggered preview -> capture -> solve -> apply for Asymmetric Circles Grid', async () => {
+    const replay = new ReplayVisionTransport();
+    const camKey = (await replay.refreshState()).cameras[0].stable_key;
+
+    const started = await replay.calibrateStart(camKey, {
+      board_type: 'asymmetric_circles',
+      cols: 4,
+      rows: 11,
+      spacing_m: 0.018,
+      circle_diameter_m: 0.011,
+      distortion_model: 'brown_conrady',
+    });
+    const sess = started.cameras[0].calibration_session;
+    expect(sess.active).toBe(true);
+    expect(sess.board_spec?.board_type).toBe('asymmetric_circles');
+    expect(sess.board_spec?.cols).toBe(4);
+    expect(sess.board_spec?.rows).toBe(11);
+    expect(sess.board_spec?.spacing_m).toBe(0.018);
+    expect(sess.board_spec?.circle_diameter_m).toBe(0.011);
+    expect(sess.live_board_detected).toBe(true);
+    expect(sess.live_matched_tags).toBe(0);
+    expect(sess.live_matched_corners).toBe(44);
+    expect(sess.live_preview_corners).toHaveLength(44);
+    expect(sess.live_preview_corner_ids).toEqual([]);
+
+    const ticked = await replay.rescanCameras();
+    expect(ticked.cameras[0].calibration_session.live_preview_corners).toHaveLength(44);
+
+    for (let i = 0; i < 12; i++) {
+      await replay.calibrateCapture(camKey);
+    }
+    const solved = await replay.calibrateSolve(camKey);
+    expect(solved.cameras[0].calibration_session.applied_to_config).toBe(true);
+    expect(solved.cameras[0].calibration_session.last_quality_label).toBe('Good');
+    expect(solved.cameras[0].calibration_session.live_preview_corners).toEqual([]);
+  });
+
+  it('fails closed with HTTP 400 on invalid ChArUco and Asymmetric Circles start parameters', async () => {
+    const replay = new ReplayVisionTransport();
+    const camKey = (await replay.refreshState()).cameras[0].stable_key;
+
+    const badRequests = [
+      // ChArUco: marker >= 0.95*square, unknown dict, marker capacity overflow, non-boolean legacy
+      {
+        board_type: 'charuco' as const,
+        cols: 9,
+        rows: 6,
+        square_size_m: 0.025,
+        marker_size_m: 0.0245,
+      },
+      {
+        board_type: 'charuco' as const,
+        cols: 9,
+        rows: 6,
+        aruco_dictionary: '7x7_1000' as unknown as '5x5_100',
+      },
+      {
+        board_type: 'charuco' as const,
+        cols: 12,
+        rows: 10,
+        aruco_dictionary: '4x4_50' as const,
+      },
+      {
+        board_type: 'charuco' as const,
+        cols: 9,
+        rows: 6,
+        legacy_pattern: 'yes' as unknown as boolean,
+      },
+      // Asymmetric circles: cols > 15, rows < 3, spacing out of range, diameter outside [0.25, 0.85]*spacing
+      {board_type: 'asymmetric_circles' as const, cols: 16, rows: 11, spacing_m: 0.018},
+      {board_type: 'asymmetric_circles' as const, cols: 4, rows: 2, spacing_m: 0.018},
+      {board_type: 'asymmetric_circles' as const, cols: 4, rows: 11, spacing_m: 0.002},
+      {
+        board_type: 'asymmetric_circles' as const,
+        cols: 4,
+        rows: 11,
+        spacing_m: 0.018,
+        circle_diameter_m: 0.017,
+      },
+      {
+        board_type: 'asymmetric_circles' as const,
+        cols: 4,
+        rows: 11,
+        spacing_m: 0.018,
+        circle_diameter_m: 0.002,
+      },
+    ];
+
+    for (const req of badRequests) {
+      await expect(replay.calibrateStart(camKey, req)).rejects.toMatchObject({
+        name: 'TransportError',
+        status: 400,
+      });
+    }
   });
 });

@@ -1686,6 +1686,43 @@
     border-block-start: 1px solid var(--border);
   }
 
+  .advanced-disclosure {
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    background-color: var(--surface);
+    min-inline-size: 0;
+  }
+
+  .advanced-disclosure[open] {
+    border-color: var(--primary);
+  }
+
+  .advanced-disclosure-summary {
+    padding: var(--sp-2) var(--sp-3);
+    min-block-size: 44px;
+    display: list-item;
+    line-height: 28px;
+    font-weight: 700;
+    font-size: 0.88rem;
+    color: var(--ink);
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .advanced-disclosure-summary:hover {
+    background-color: var(--surface-alt);
+  }
+
+  .advanced-disclosure-summary:focus-visible {
+    outline: 3px solid var(--primary);
+    outline-offset: 2px;
+  }
+
+  .advanced-disclosure-body {
+    padding: var(--sp-3);
+    border-block-start: 1px solid var(--border);
+  }
+
   .grid-2 {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2284,7 +2321,8 @@
     .cam-card,
     .alert-banner,
     .btn,
-    .testing-disclosure {
+    .testing-disclosure,
+    .advanced-disclosure {
       border: 1px solid CanvasText;
     }
     .nav-btn-active::after,

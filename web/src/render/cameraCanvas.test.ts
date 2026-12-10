@@ -42,6 +42,13 @@ interface RecordedRect {
   rotationRad: number;
 }
 
+interface RecordedArc {
+  x: number;
+  y: number;
+  radius: number;
+  rotationRad: number;
+}
+
 function createMockCanvasContext(width: number, height: number) {
   let rotationRad = 0;
   const stack: number[] = [];
@@ -49,6 +56,7 @@ function createMockCanvasContext(width: number, height: number) {
   const drawImages: RecordedDrawImage[] = [];
   const paths: RecordedPathOp[] = [];
   const rects: RecordedRect[] = [];
+  const arcs: RecordedArc[] = [];
 
   const ctx = {
     canvas: {width, height},
@@ -56,6 +64,7 @@ function createMockCanvasContext(width: number, height: number) {
     strokeStyle: '',
     lineWidth: 1,
     lineJoin: 'miter',
+    lineCap: 'butt',
     font: '',
     textAlign: 'left',
     textBaseline: 'alphabetic',
@@ -84,7 +93,9 @@ function createMockCanvasContext(width: number, height: number) {
     lineTo(x: number, y: number) {
       paths.push({op: 'lineTo', x, y, rotationRad});
     },
-    arc() {},
+    arc(x: number, y: number, radius: number) {
+      arcs.push({x, y, radius, rotationRad});
+    },
     arcTo() {},
     setLineDash() {},
     fill() {},
@@ -102,7 +113,7 @@ function createMockCanvasContext(width: number, height: number) {
     strokeText(_text: string, _x: number, _y: number) {},
   } as unknown as CanvasRenderingContext2D;
 
-  return {ctx, texts, drawImages, paths, rects};
+  return {ctx, texts, drawImages, paths, rects, arcs};
 }
 
 function makeTestCamera(rollDeg: number): CameraState {
@@ -531,6 +542,380 @@ describe('cameraCanvas 90° and 270° portrait mount support', () => {
       expect(tagPill!.x).toBeLessThanOrEqual(vr.x + vr.w);
       expect(Math.abs(tagPill!.x - expectedCenter.x)).toBeLessThan(20);
       expect(tagPill!.y).toBeCloseTo(expectedCenter.y + 0.5, 4);
+    }
+  });
+});
+
+describe('cameraCanvas live checkerboard lattice overlay', () => {
+  it('renders rotated checkerboard lattice lines, corner dots, and upright origin marker across 0°, 90°, 180°, and 270°', () => {
+    const cols = 4;
+    const rows = 3;
+    const corners: [number, number][] = [];
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        corners.push([300 + c * 80, 200 + r * 80]);
+      }
+    }
+
+    const noOverlayOpts: OverlayOptions = {
+      showQuads: false,
+      showCornerIndices: false,
+      showTagIds: false,
+      showRejected: false,
+      showObjects: false,
+      showCrosshair: false,
+    };
+
+    for (const [rollDeg, expectedRot] of [
+      [0, 0],
+      [90, 90],
+      [180, 180],
+      [-90, 270],
+    ] as const) {
+      const cam = makeTestCamera(rollDeg);
+      cam.latest_result = {...cam.latest_result!, tags: [], objects: []};
+      cam.identify_active = false;
+      cam.calibration_session = {
+        ...cam.calibration_session,
+        active: true,
+        board_spec: {
+          board_type: 'checkerboard',
+          cols,
+          rows,
+          tag_size_m: 0.024,
+          tag_spacing_ratio: 0,
+          first_tag_id: 0,
+          square_size_m: 0.024,
+        },
+        live_board_detected: true,
+        live_matched_tags: 0,
+        live_matched_corners: corners.length,
+        live_preview_corners: corners,
+      };
+
+      const mock = createMockCanvasContext(1280, 720);
+      renderCameraCanvas(mock.ctx, undefined, cam, {...noOverlayOpts, frameAgeMs: 12}, 1012);
+
+      const vr = computeFitRect(1280, 720, 1280, 720, expectedRot);
+      const originCanvas = sourcePointToCanvasPoint(
+        corners[0][0],
+        corners[0][1],
+        1280,
+        720,
+        vr,
+        expectedRot,
+      );
+      const lastCornerCanvas = sourcePointToCanvasPoint(
+        corners[corners.length - 1][0],
+        corners[corners.length - 1][1],
+        1280,
+        720,
+        vr,
+        expectedRot,
+      );
+
+      // Lattice path connects origin corner and reaches the last corner
+      expect(
+        mock.paths.some(
+          (p) =>
+            p.op === 'moveTo' &&
+            Math.abs(p.x - originCanvas.x) < 1e-4 &&
+            Math.abs(p.y - originCanvas.y) < 1e-4,
+        ),
+      ).toBe(true);
+      expect(
+        mock.paths.some(
+          (p) =>
+            p.op === 'lineTo' &&
+            Math.abs(p.x - lastCornerCanvas.x) < 1e-4 &&
+            Math.abs(p.y - lastCornerCanvas.y) < 1e-4,
+        ),
+      ).toBe(true);
+
+      // Origin marker ring drawn at rotated corner 0 (radius > corner dot)
+      expect(
+        mock.arcs.some(
+          (a) =>
+            Math.abs(a.x - originCanvas.x) < 1e-4 &&
+            Math.abs(a.y - originCanvas.y) < 1e-4 &&
+            a.radius >= 8,
+        ),
+      ).toBe(true);
+
+      // Upright origin '0' label drawn in unrotated canvas coordinates near rotated corner 0
+      const originLabel = mock.texts.find(
+        (t) =>
+          t.text === '0' &&
+          Math.abs(t.x - (originCanvas.x + 10)) < 1e-4 &&
+          Math.abs(t.y - (originCanvas.y - 8)) < 1e-4,
+      );
+      expect(originLabel).toBeDefined();
+      expect(originLabel!.rotationRad).toBe(0);
+    }
+  });
+
+  it('skips checkerboard lattice drawing when inactive or when board_type is aprilgrid', () => {
+    const cam = makeTestCamera(0);
+    cam.latest_result = {...cam.latest_result!, tags: [], objects: []};
+    cam.identify_active = false;
+    cam.calibration_session = {
+      ...cam.calibration_session,
+      active: true,
+      board_spec: {
+        board_type: 'aprilgrid',
+        cols: 6,
+        rows: 4,
+        tag_size_m: 0.04,
+        tag_spacing_ratio: 0.3,
+        first_tag_id: 0,
+      },
+      live_preview_corners: [
+        [300, 200],
+        [400, 200],
+      ],
+    };
+
+    const mock = createMockCanvasContext(1280, 720);
+    renderCameraCanvas(
+      mock.ctx,
+      undefined,
+      cam,
+      {
+        showQuads: false,
+        showCornerIndices: false,
+        showTagIds: false,
+        showRejected: false,
+        showObjects: false,
+        showCrosshair: false,
+        frameAgeMs: 12,
+      },
+      1012,
+    );
+    expect(mock.arcs).toHaveLength(0);
+  });
+});
+
+describe('cameraCanvas live ChArUco (partial occlusion) & Asymmetric Circles Grid overlays', () => {
+  const noOverlayOpts: OverlayOptions = {
+    showQuads: false,
+    showCornerIndices: false,
+    showTagIds: false,
+    showRejected: false,
+    showObjects: false,
+    showCrosshair: false,
+  };
+
+  it('connects ONLY adjacent detected ChArUco corners via live_preview_corner_ids with no criss-cross lines across gaps across 0°/90°/180°/270°', () => {
+    // 5x4 squares -> 4x3 inner corners (IDs 0..11).
+    // Omit corner ID 1 (middle of row 0) and corner ID 0 (so anchor falls back to lowest detected ID #2? Or keep ID 0 and omit ID 1!).
+    // With IDs [0, 2, 3, 4, 5, 6, 7]:
+    //   Row 0 has (0,0)=ID0, GAP at (1,0)=ID1, (2,0)=ID2, (3,0)=ID3 -> ID0 MUST NOT connect horizontally to ID2!
+    //   ID2 MUST connect horizontally to ID3; ID0 MUST connect vertically to ID4!
+    const innerCols = 4;
+    const gridPt = (id: number): [number, number] => [
+      300 + (id % innerCols) * 100,
+      200 + Math.floor(id / innerCols) * 100,
+    ];
+    const cornerIds = [0, 2, 3, 4, 5, 6, 7];
+    const corners = cornerIds.map(gridPt);
+
+    for (const [rollDeg, expectedRot] of [
+      [0, 0],
+      [90, 90],
+      [180, 180],
+      [-90, 270],
+    ] as const) {
+      const cam = makeTestCamera(rollDeg);
+      cam.latest_result = {...cam.latest_result!, tags: [], objects: []};
+      cam.identify_active = false;
+      cam.calibration_session = {
+        ...cam.calibration_session,
+        active: true,
+        board_spec: {
+          board_type: 'charuco',
+          cols: 5,
+          rows: 4,
+          tag_size_m: 0.025,
+          tag_spacing_ratio: 0,
+          first_tag_id: 0,
+          square_size_m: 0.025,
+          marker_size_m: 0.01875,
+          aruco_dictionary: '5x5_100',
+          legacy_pattern: false,
+        },
+        live_board_detected: true,
+        live_matched_tags: 8,
+        live_matched_corners: corners.length,
+        live_preview_corners: corners,
+        live_preview_corner_ids: cornerIds,
+      };
+
+      const mock = createMockCanvasContext(1280, 720);
+      renderCameraCanvas(mock.ctx, undefined, cam, {...noOverlayOpts, frameAgeMs: 12}, 1012);
+
+      const vr = computeFitRect(1280, 720, 1280, 720, expectedRot);
+      const mapId = (id: number) => {
+        const [u, v] = gridPt(id);
+        return sourcePointToCanvasPoint(u, v, 1280, 720, vr, expectedRot);
+      };
+
+      const p0 = mapId(0);
+      const p2 = mapId(2);
+      const p3 = mapId(3);
+      const p4 = mapId(4);
+
+      const hasSegment = (a: {x: number; y: number}, b: {x: number; y: number}) => {
+        for (let i = 0; i + 1 < mock.paths.length; i++) {
+          const cur = mock.paths[i];
+          const nxt = mock.paths[i + 1];
+          if (cur.op !== 'moveTo' || nxt.op !== 'lineTo') continue;
+          const fwd =
+            Math.abs(cur.x - a.x) < 1e-4 &&
+            Math.abs(cur.y - a.y) < 1e-4 &&
+            Math.abs(nxt.x - b.x) < 1e-4 &&
+            Math.abs(nxt.y - b.y) < 1e-4;
+          const rev =
+            Math.abs(cur.x - b.x) < 1e-4 &&
+            Math.abs(cur.y - b.y) < 1e-4 &&
+            Math.abs(nxt.x - a.x) < 1e-4 &&
+            Math.abs(nxt.y - a.y) < 1e-4;
+          if (fwd || rev) return true;
+        }
+        return false;
+      };
+
+      // Adjacent horizontal (2 <-> 3) and vertical (0 <-> 4) MUST be drawn
+      expect(hasSegment(p2, p3)).toBe(true);
+      expect(hasSegment(p0, p4)).toBe(true);
+      // Non-adjacent across missing corner ID 1 (0 <-> 2) MUST NOT be drawn!
+      expect(hasSegment(p0, p2)).toBe(false);
+
+      // Upright origin label '0' near rotated corner 0
+      const originLabel = mock.texts.find(
+        (t) =>
+          t.text === '0' &&
+          Math.abs(t.x - (p0.x + 10)) < 1e-4 &&
+          Math.abs(t.y - (p0.y - 8)) < 1e-4,
+      );
+      expect(originLabel).toBeDefined();
+      expect(originLabel!.rotationRad).toBe(0);
+    }
+
+    // When corner ID 0 itself is occluded, reticle anchors on lowest detected ID ('#2') upright
+    const croppedCam = makeTestCamera(180);
+    croppedCam.latest_result = {...croppedCam.latest_result!, tags: [], objects: []};
+    croppedCam.identify_active = false;
+    croppedCam.calibration_session = {
+      ...croppedCam.calibration_session,
+      active: true,
+      board_spec: {
+        board_type: 'charuco',
+        cols: 5,
+        rows: 4,
+        tag_size_m: 0.025,
+        tag_spacing_ratio: 0,
+        first_tag_id: 0,
+        square_size_m: 0.025,
+        marker_size_m: 0.01875,
+        aruco_dictionary: '5x5_100',
+        legacy_pattern: false,
+      },
+      live_board_detected: true,
+      live_matched_tags: 6,
+      live_matched_corners: 6,
+      live_preview_corners: [2, 3, 4, 5, 6, 7].map(gridPt),
+      live_preview_corner_ids: [2, 3, 4, 5, 6, 7],
+    };
+    const mockCropped = createMockCanvasContext(1280, 720);
+    renderCameraCanvas(mockCropped.ctx, undefined, croppedCam, {...noOverlayOpts, frameAgeMs: 12}, 1012);
+    const anchorLabel = mockCropped.texts.find((t) => t.text === '#2');
+    expect(anchorLabel).toBeDefined();
+    expect(anchorLabel!.rotationRad).toBe(0);
+  });
+
+  it('renders staggered Asymmetric Circles Grid connectors, target rings, and upright origin reticle across 0°/90°/180°/270°', () => {
+    const cols = 3;
+    const rows = 4;
+    const centers: [number, number][] = [];
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        centers.push([360 + (2 * c + (r % 2)) * 45, 180 + r * 45]);
+      }
+    }
+
+    for (const [rollDeg, expectedRot] of [
+      [0, 0],
+      [90, 90],
+      [180, 180],
+      [-90, 270],
+    ] as const) {
+      const cam = makeTestCamera(rollDeg);
+      cam.latest_result = {...cam.latest_result!, tags: [], objects: []};
+      cam.identify_active = false;
+      cam.calibration_session = {
+        ...cam.calibration_session,
+        active: true,
+        board_spec: {
+          board_type: 'asymmetric_circles',
+          cols,
+          rows,
+          tag_size_m: 0.018,
+          tag_spacing_ratio: 0,
+          first_tag_id: 0,
+          spacing_m: 0.018,
+          circle_diameter_m: 0.011,
+        },
+        live_board_detected: true,
+        live_matched_tags: 0,
+        live_matched_corners: centers.length,
+        live_preview_corners: centers,
+      };
+
+      const mock = createMockCanvasContext(1280, 720);
+      renderCameraCanvas(mock.ctx, undefined, cam, {...noOverlayOpts, frameAgeMs: 12}, 1012);
+
+      const vr = computeFitRect(1280, 720, 1280, 720, expectedRot);
+      const originCanvas = sourcePointToCanvasPoint(
+        centers[0][0],
+        centers[0][1],
+        1280,
+        720,
+        vr,
+        expectedRot,
+      );
+      const diagNeighbor = sourcePointToCanvasPoint(
+        centers[cols][0], // (c=0, r=1)
+        centers[cols][1],
+        1280,
+        720,
+        vr,
+        expectedRot,
+      );
+
+      // Diagonal connector links (0, 0) -> (0, 1)
+      expect(
+        mock.paths.some(
+          (p, i) =>
+            i + 1 < mock.paths.length &&
+            p.op === 'moveTo' &&
+            mock.paths[i + 1].op === 'lineTo' &&
+            Math.abs(p.x - originCanvas.x) < 1e-4 &&
+            Math.abs(p.y - originCanvas.y) < 1e-4 &&
+            Math.abs(mock.paths[i + 1].x - diagNeighbor.x) < 1e-4 &&
+            Math.abs(mock.paths[i + 1].y - diagNeighbor.y) < 1e-4,
+        ),
+      ).toBe(true);
+
+      // Target rings drawn for all 12 centers + origin reticle at (0,0)
+      expect(mock.arcs.length).toBeGreaterThanOrEqual(centers.length * 3);
+      const originLabel = mock.texts.find(
+        (t) =>
+          t.text === '0' &&
+          Math.abs(t.x - (originCanvas.x + 10)) < 1e-4 &&
+          Math.abs(t.y - (originCanvas.y - 8)) < 1e-4,
+      );
+      expect(originLabel).toBeDefined();
+      expect(originLabel!.rotationRad).toBe(0);
     }
   });
 });

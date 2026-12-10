@@ -4,6 +4,19 @@ import {
   type VisionTransportCallbacks,
 } from '../protocol/visionClient';
 import {
+  applyDetectorSettingsPatch,
+  cleanZero,
+  describeReplayBackend,
+  formatCanonicalDouble,
+  generateSyntheticCharucoPreview,
+  generateSyntheticCheckerboardCorners,
+  generateSyntheticCirclesGridCorners,
+  isPoorCalibrationRecord,
+  parseAndValidateCalibrationImport,
+  parseAndValidateCalibrationStart,
+} from './replayParity';
+export {formatCanonicalDouble} from './replayParity';
+import {
   CALIBRATION_GRID_CELLS,
   CALIBRATION_GRID_DIM,
   clampToBounds,
@@ -45,7 +58,6 @@ import {
   type CopyFromCameraRequest,
   type DeleteCalibrationSampleResponse,
   type DetectorSettings,
-  type DistortionModel,
   type FaultScenarioId,
   type FieldLayoutRequest,
   type FieldSpec,
@@ -112,6 +124,7 @@ const MIN_CALIBRATION_SAMPLES = 12;
 const MIN_SOLVE_SAMPLES = 4;
 const MIN_SKEWED_SAMPLES = 4;
 const MIN_SCALE_BUCKET_SAMPLES = 2;
+const MIN_CHARUCO_PREVIEW_CORNERS = 6; // Matches core/charuco_detector.hpp kMinCharucoDetectedCorners
 const HTTP_STATUS_BAD_REQUEST = 400;
 const HTTP_STATUS_NOT_FOUND = 404;
 const HTTP_STATUS_CONFLICT = 409;
@@ -207,15 +220,6 @@ export function sha256HexSync(input: string): string {
   return [h0, h1, h2, h3, h4, h5, h6, h7]
     .map((v) => v.toString(16).padStart(8, '0'))
     .join('');
-}
-
-function cleanZero(v: number): number {
-  if (!Number.isFinite(v)) return 0.0;
-  return v === 0.0 ? 0.0 : v;
-}
-
-function formatCanonicalDouble(v: number): string {
-  return cleanZero(v).toFixed(9);
 }
 
 interface CanonicalFieldTag {
@@ -338,38 +342,38 @@ export function computeReplayLayoutHashes(
 }
 
 const REBUILT_TAGS: FieldTagSpec[] = [
-    {id: 1, x_m: 11.878, y_m: 7.425, z_m: 0.889, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
-    {id: 2, x_m: 11.915, y_m: 4.638, z_m: 1.124, yaw_rad: Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
-    {id: 3, x_m: 11.312, y_m: 4.39, z_m: 1.124, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
-    {id: 4, x_m: 11.312, y_m: 4.035, z_m: 1.124, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
-    {id: 5, x_m: 11.915, y_m: 3.431, z_m: 1.124, yaw_rad: -Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
-    {id: 6, x_m: 11.878, y_m: 0.644, z_m: 0.889, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
-    {id: 7, x_m: 11.953, y_m: 0.644, z_m: 0.889, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
-    {id: 8, x_m: 12.271, y_m: 3.431, z_m: 1.124, yaw_rad: -Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
-    {id: 9, x_m: 12.519, y_m: 3.679, z_m: 1.124, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
-    {id: 10, x_m: 12.519, y_m: 4.035, z_m: 1.124, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
-    {id: 11, x_m: 12.271, y_m: 4.638, z_m: 1.124, yaw_rad: Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
-    {id: 12, x_m: 11.953, y_m: 7.425, z_m: 0.889, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
-    {id: 13, x_m: 16.533, y_m: 7.403, z_m: 0.552, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
-    {id: 14, x_m: 16.533, y_m: 6.972, z_m: 0.552, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
-    {id: 15, x_m: 16.533, y_m: 4.324, z_m: 0.552, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
-    {id: 16, x_m: 16.533, y_m: 3.892, z_m: 0.552, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
-    {id: 17, x_m: 4.663, y_m: 0.644, z_m: 0.889, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
-    {id: 18, x_m: 4.626, y_m: 3.431, z_m: 1.124, yaw_rad: -Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
-    {id: 19, x_m: 5.229, y_m: 3.679, z_m: 1.124, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
-    {id: 20, x_m: 5.229, y_m: 4.035, z_m: 1.124, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
-    {id: 21, x_m: 4.626, y_m: 4.638, z_m: 1.124, yaw_rad: Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
-    {id: 22, x_m: 4.663, y_m: 7.425, z_m: 0.889, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
-    {id: 23, x_m: 4.588, y_m: 7.425, z_m: 0.889, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
-    {id: 24, x_m: 4.27, y_m: 4.638, z_m: 1.124, yaw_rad: Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
-    {id: 25, x_m: 4.022, y_m: 4.39, z_m: 1.124, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
-    {id: 26, x_m: 4.022, y_m: 4.035, z_m: 1.124, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
-    {id: 27, x_m: 4.27, y_m: 3.431, z_m: 1.124, yaw_rad: -Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
-    {id: 28, x_m: 4.588, y_m: 0.644, z_m: 0.889, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
-    {id: 29, x_m: 0.008, y_m: 0.666, z_m: 0.552, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
-    {id: 30, x_m: 0.008, y_m: 1.098, z_m: 0.552, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
-    {id: 31, x_m: 0.008, y_m: 3.746, z_m: 0.552, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
-    {id: 32, x_m: 0.008, y_m: 4.178, z_m: 0.552, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 1, x_m: 11.8779798, y_m: 7.4247756, z_m: 0.889, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 2, x_m: 11.9154194, y_m: 4.638039999999999, z_m: 1.12395, yaw_rad: Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 3, x_m: 11.3118646, y_m: 4.3902376, z_m: 1.12395, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 4, x_m: 11.3118646, y_m: 4.0346376, z_m: 1.12395, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 5, x_m: 11.9154194, y_m: 3.4312351999999997, z_m: 1.12395, yaw_rad: -Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 6, x_m: 11.8779798, y_m: 0.6444996, z_m: 0.889, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 7, x_m: 11.9528844, y_m: 0.6444996, z_m: 0.889, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 8, x_m: 12.2710194, y_m: 3.4312351999999997, z_m: 1.12395, yaw_rad: -Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 9, x_m: 12.519177399999998, y_m: 3.6790375999999996, z_m: 1.12395, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 10, x_m: 12.519177399999998, y_m: 4.0346376, z_m: 1.12395, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 11, x_m: 12.2710194, y_m: 4.638039999999999, z_m: 1.12395, yaw_rad: Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 12, x_m: 11.9528844, y_m: 7.4247756, z_m: 0.889, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 13, x_m: 16.5333172, y_m: 7.4033126, z_m: 0.55245, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 14, x_m: 16.5333172, y_m: 6.9715126, z_m: 0.55245, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 15, x_m: 16.5329616, y_m: 4.3235626, z_m: 0.55245, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 16, x_m: 16.5329616, y_m: 3.8917626, z_m: 0.55245, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 17, x_m: 4.6630844, y_m: 0.6444996, z_m: 0.889, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 18, x_m: 4.6256194, y_m: 3.4312351999999997, z_m: 1.12395, yaw_rad: -Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 19, x_m: 5.229174199999999, y_m: 3.6790375999999996, z_m: 1.12395, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 20, x_m: 5.229174199999999, y_m: 4.0346376, z_m: 1.12395, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 21, x_m: 4.6256194, y_m: 4.638039999999999, z_m: 1.12395, yaw_rad: Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 22, x_m: 4.6630844, y_m: 7.4247756, z_m: 0.889, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 23, x_m: 4.5881798, y_m: 7.4247756, z_m: 0.889, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 24, x_m: 4.2700194, y_m: 4.638039999999999, z_m: 1.12395, yaw_rad: Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 25, x_m: 4.0218614, y_m: 4.3902376, z_m: 1.12395, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 26, x_m: 4.0218614, y_m: 4.0346376, z_m: 1.12395, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 27, x_m: 4.2700194, y_m: 3.4312351999999997, z_m: 1.12395, yaw_rad: -Math.PI / 2, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 28, x_m: 4.5881798, y_m: 0.6444996, z_m: 0.889, yaw_rad: Math.PI, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 29, x_m: 0.0077469999999999995, y_m: 0.6659626, z_m: 0.55245, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 30, x_m: 0.0077469999999999995, y_m: 1.0977626, z_m: 0.55245, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 31, x_m: 0.0080772, y_m: 3.7457125999999996, z_m: 0.55245, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
+  {id: 32, x_m: 0.0080772, y_m: 4.1775126, z_m: 0.55245, yaw_rad: 0, size_m: FRC_APRILTAG_SIZE_M},
 ];
 
 /** Exact 2026 FRC Rebuilt Welded field tags (matches core/data/2026-rebuilt-welded.json). */
@@ -480,6 +484,8 @@ function idleCalibrationSession(): CalibrationSessionState {
     live_board_detected: false,
     live_matched_tags: 0,
     live_matched_corners: 0,
+    live_preview_corners: [],
+    live_preview_corner_ids: [],
   };
 }
 
@@ -537,6 +543,15 @@ const GRID_ZONE_NAMES = [
 
 function computeCalibrationGuidance(session: CalibrationSessionState): string {
   const g = session.coverage_grid;
+  const bt = session.board_spec?.board_type;
+  const targetLabel =
+    bt === 'checkerboard'
+      ? 'checkerboard'
+      : bt === 'charuco'
+        ? 'ChArUco board'
+        : bt === 'asymmetric_circles'
+          ? 'circles grid'
+          : 'calibration board';
   let minIdx = 0;
   let minVal = g[0] ?? 0;
   for (let i = 1; i < CALIBRATION_GRID_CELLS; i++) {
@@ -546,16 +561,16 @@ function computeCalibrationGuidance(session: CalibrationSessionState): string {
     }
   }
   if (minVal === 0) {
-    return `Move calibration board to ${GRID_ZONE_NAMES[minIdx]} zone and press Capture.`;
+    return `Move ${targetLabel} to ${GRID_ZONE_NAMES[minIdx]} zone and press Capture.`;
   }
   if (session.scale_buckets.near < MIN_SCALE_BUCKET_SAMPLES) {
-    return `Move board closer (near distance) toward ${GRID_ZONE_NAMES[minIdx]} and Capture.`;
+    return `Move ${targetLabel} closer (near distance) toward ${GRID_ZONE_NAMES[minIdx]} and Capture.`;
   }
   if (session.scale_buckets.far < MIN_SCALE_BUCKET_SAMPLES) {
     return `Step back (far distance) in ${GRID_ZONE_NAMES[minIdx]} and Capture.`;
   }
   if (!session.skew_diversity_ok) {
-    return `Tilt board 30° left/right in ${GRID_ZONE_NAMES[minIdx]} for focal length accuracy.`;
+    return `Tilt ${targetLabel} 30° left/right in ${GRID_ZONE_NAMES[minIdx]} for focal length accuracy.`;
   }
   if (session.samples_captured < session.min_samples) {
     return `Capture ${session.min_samples - session.samples_captured} more frame(s) in ${GRID_ZONE_NAMES[minIdx]}.`;
@@ -1001,14 +1016,14 @@ export class ReplayVisionTransport implements VisionTransport {
     const srcH = s.negotiated_mode.height;
     const resKey = `${srcW}x${srcH}`;
     const cal = s.calibrations[resKey];
-    const isCalibrated = Boolean(cal);
+    const isCalibrated = Boolean(cal) && !isPoorCalibrationRecord(cal);
     s.calibrated_for_resolution = isCalibrated;
     s.active_calibration_key = isCalibrated ? resKey : '';
 
-    const fx = cal ? cal.fx : srcW * DEFAULT_FALLBACK_FOCAL_RATIO;
-    const fy = cal ? cal.fy : srcW * DEFAULT_FALLBACK_FOCAL_RATIO;
-    const cx = cal ? cal.cx : srcW * 0.5;
-    const cy = cal ? cal.cy : srcH * 0.5;
+    const fx = isCalibrated && cal ? cal.fx : srcW * DEFAULT_FALLBACK_FOCAL_RATIO;
+    const fy = isCalibrated && cal ? cal.fy : srcW * DEFAULT_FALLBACK_FOCAL_RATIO;
+    const cx = isCalibrated && cal ? cal.cx : srcW * 0.5;
+    const cy = isCalibrated && cal ? cal.cy : srcH * 0.5;
 
     // Camera pose in field frame (2D heading + height + pitch)
     const ext = s.extrinsics;
@@ -1566,15 +1581,65 @@ export class ReplayVisionTransport implements VisionTransport {
       // Update live calibration board detection preview while a calibration session is active
       if (s.calibration_session.active) {
         const spec = s.calibration_session.board_spec ?? DEFAULT_APRILGRID_SPEC;
-        const maxTags =
-          spec.board_type === 'single_tag' ? 1 : Math.max(1, spec.cols * spec.rows);
-        const matchedTags =
-          spec.board_type === 'single_tag'
-            ? 1
-            : Math.max(4, Math.min(maxTags, Math.round(maxTags * (0.75 + 0.15 * Math.sin(this.simTimeS)))));
-        s.calibration_session.live_board_detected = true;
-        s.calibration_session.live_matched_tags = matchedTags;
-        s.calibration_session.live_matched_corners = matchedTags * 4;
+        if (spec.board_type === 'checkerboard') {
+          const corners = generateSyntheticCheckerboardCorners(
+            spec.cols,
+            spec.rows,
+            result.width,
+            result.height,
+            this.simTimeS,
+          );
+          s.calibration_session.live_board_detected = corners.length === spec.cols * spec.rows;
+          s.calibration_session.live_matched_tags = 0;
+          s.calibration_session.live_matched_corners = corners.length;
+          s.calibration_session.live_preview_corners = corners;
+          s.calibration_session.live_preview_corner_ids = [];
+        } else if (spec.board_type === 'charuco') {
+          const preview = generateSyntheticCharucoPreview(
+            spec.cols,
+            spec.rows,
+            result.width,
+            result.height,
+            this.simTimeS,
+          );
+          s.calibration_session.live_board_detected =
+            preview.corners.length >= MIN_CHARUCO_PREVIEW_CORNERS;
+          s.calibration_session.live_matched_tags = preview.matchedMarkers;
+          s.calibration_session.live_matched_corners = preview.corners.length;
+          s.calibration_session.live_preview_corners = preview.corners;
+          s.calibration_session.live_preview_corner_ids = preview.cornerIds;
+        } else if (spec.board_type === 'asymmetric_circles') {
+          const centers = generateSyntheticCirclesGridCorners(
+            spec.cols,
+            spec.rows,
+            result.width,
+            result.height,
+            this.simTimeS,
+          );
+          s.calibration_session.live_board_detected = centers.length === spec.cols * spec.rows;
+          s.calibration_session.live_matched_tags = 0;
+          s.calibration_session.live_matched_corners = centers.length;
+          s.calibration_session.live_preview_corners = centers;
+          s.calibration_session.live_preview_corner_ids = [];
+        } else {
+          const maxTags =
+            spec.board_type === 'single_tag' ? 1 : Math.max(1, spec.cols * spec.rows);
+          const matchedTags =
+            spec.board_type === 'single_tag'
+              ? 1
+              : Math.max(
+                  4,
+                  Math.min(
+                    maxTags,
+                    Math.round(maxTags * (0.75 + 0.15 * Math.sin(this.simTimeS))),
+                  ),
+                );
+          s.calibration_session.live_board_detected = true;
+          s.calibration_session.live_matched_tags = matchedTags;
+          s.calibration_session.live_matched_corners = matchedTags * 4;
+          s.calibration_session.live_preview_corners = [];
+          s.calibration_session.live_preview_corner_ids = [];
+        }
       }
 
       const streamEnabled = s.stream.enabled !== false;
@@ -1731,6 +1796,14 @@ export class ReplayVisionTransport implements VisionTransport {
           board_spec: c.state.calibration_session.board_spec
             ? {...c.state.calibration_session.board_spec}
             : undefined,
+          live_preview_corners: c.state.calibration_session.live_preview_corners
+            ? c.state.calibration_session.live_preview_corners.map(
+                ([u, v]) => [u, v] as [number, number],
+              )
+            : undefined,
+          live_preview_corner_ids: c.state.calibration_session.live_preview_corner_ids
+            ? [...c.state.calibration_session.live_preview_corner_ids]
+            : undefined,
         },
       })),
     };
@@ -1799,7 +1872,8 @@ export class ReplayVisionTransport implements VisionTransport {
       s.requested_mode = {...s.requested_mode, ...patch.requested_mode};
       s.negotiated_mode = {...s.requested_mode};
       const key = `${s.negotiated_mode.width}x${s.negotiated_mode.height}`;
-      s.calibrated_for_resolution = Boolean(s.calibrations[key]);
+      const cal = s.calibrations[key];
+      s.calibrated_for_resolution = Boolean(cal) && !isPoorCalibrationRecord(cal);
       s.active_calibration_key = s.calibrated_for_resolution ? key : '';
       s.mode_mismatch = false;
       s.fps_degraded = false;
@@ -1829,11 +1903,8 @@ export class ReplayVisionTransport implements VisionTransport {
       }
     }
     if (patch.detector) {
-      s.detector = {...s.detector, ...patch.detector};
-      s.active_backend =
-        s.detector.backend === 'cpu'
-          ? 'CPU AprilTag 3'
-          : 'Apple Metal GPU (Sparse+ESM)';
+      s.detector = applyDetectorSettingsPatch(s.detector, patch.detector);
+      s.active_backend = describeReplayBackend(s.detector);
     }
     if (patch.stream) {
       s.stream = {...s.stream, ...patch.stream};
@@ -1955,7 +2026,8 @@ export class ReplayVisionTransport implements VisionTransport {
         dst.state.calibrations[k] = {...v};
       }
       const key = `${dst.state.negotiated_mode.width}x${dst.state.negotiated_mode.height}`;
-      dst.state.calibrated_for_resolution = Boolean(dst.state.calibrations[key]);
+      const cal = dst.state.calibrations[key];
+      dst.state.calibrated_for_resolution = Boolean(cal) && !isPoorCalibrationRecord(cal);
       dst.state.active_calibration_key = dst.state.calibrated_for_resolution ? key : '';
     }
     this.unsavedChanges = true;
@@ -1963,6 +2035,7 @@ export class ReplayVisionTransport implements VisionTransport {
   }
 
   async captureSnapshot(stableKey: string): Promise<SnapshotCaptureResponse> {
+    this.assertUnlocked();
     const cam = this.cams.find((c) => c.state.stable_key === stableKey) ?? this.cams[0];
     const id = `replay-${cam?.state.name ?? 'cam'}-${Date.now()}.png`;
     this.recordings.unshift({
@@ -1986,29 +2059,66 @@ export class ReplayVisionTransport implements VisionTransport {
   ): Promise<AppSnapshot> {
     this.assertUnlocked();
     const cam = this.findCam(stableKey);
-    const resKey = `${cam.state.negotiated_mode.width}x${cam.state.negotiated_mode.height}`;
+    const {boardSpec, distortionModel} = parseAndValidateCalibrationStart(opts);
+    const w = cam.state.negotiated_mode.width;
+    const h = cam.state.negotiated_mode.height;
+    const resKey = `${w}x${h}`;
     const sess = idleCalibrationSession();
-    const boardSpec: CalibrationBoardSpec = {
-      board_type: opts?.board_type ?? DEFAULT_APRILGRID_SPEC.board_type,
-      cols: Math.max(1, opts?.cols ?? DEFAULT_APRILGRID_SPEC.cols),
-      rows: Math.max(1, opts?.rows ?? DEFAULT_APRILGRID_SPEC.rows),
-      tag_size_m: Math.max(0.01, opts?.tag_size_m ?? DEFAULT_APRILGRID_SPEC.tag_size_m),
-      tag_spacing_ratio: Math.max(
-        0.05,
-        opts?.tag_spacing_ratio ?? DEFAULT_APRILGRID_SPEC.tag_spacing_ratio,
-      ),
-      first_tag_id: Math.max(0, opts?.first_tag_id ?? DEFAULT_APRILGRID_SPEC.first_tag_id),
-    };
-    const distModel: DistortionModel = opts?.distortion_model ?? 'brown_conrady';
     sess.active = true;
     sess.resolution_key = resKey;
     sess.board_spec = boardSpec;
-    sess.distortion_model = distModel;
-    const matchedTags =
-      boardSpec.board_type === 'single_tag' ? 1 : Math.max(4, Math.round(boardSpec.cols * boardSpec.rows * 0.8));
-    sess.live_board_detected = true;
-    sess.live_matched_tags = matchedTags;
-    sess.live_matched_corners = matchedTags * 4;
+    sess.distortion_model = distortionModel;
+    if (boardSpec.board_type === 'checkerboard') {
+      const corners = generateSyntheticCheckerboardCorners(
+        boardSpec.cols,
+        boardSpec.rows,
+        w,
+        h,
+        this.simTimeS,
+      );
+      sess.live_board_detected = corners.length === boardSpec.cols * boardSpec.rows;
+      sess.live_matched_tags = 0;
+      sess.live_matched_corners = corners.length;
+      sess.live_preview_corners = corners;
+      sess.live_preview_corner_ids = [];
+    } else if (boardSpec.board_type === 'charuco') {
+      const preview = generateSyntheticCharucoPreview(
+        boardSpec.cols,
+        boardSpec.rows,
+        w,
+        h,
+        this.simTimeS,
+      );
+      sess.live_board_detected =
+        preview.corners.length >= MIN_CHARUCO_PREVIEW_CORNERS;
+      sess.live_matched_tags = preview.matchedMarkers;
+      sess.live_matched_corners = preview.corners.length;
+      sess.live_preview_corners = preview.corners;
+      sess.live_preview_corner_ids = preview.cornerIds;
+    } else if (boardSpec.board_type === 'asymmetric_circles') {
+      const centers = generateSyntheticCirclesGridCorners(
+        boardSpec.cols,
+        boardSpec.rows,
+        w,
+        h,
+        this.simTimeS,
+      );
+      sess.live_board_detected = centers.length === boardSpec.cols * boardSpec.rows;
+      sess.live_matched_tags = 0;
+      sess.live_matched_corners = centers.length;
+      sess.live_preview_corners = centers;
+      sess.live_preview_corner_ids = [];
+    } else {
+      const matchedTags =
+        boardSpec.board_type === 'single_tag'
+          ? 1
+          : Math.max(4, Math.round(boardSpec.cols * boardSpec.rows * 0.8));
+      sess.live_board_detected = true;
+      sess.live_matched_tags = matchedTags;
+      sess.live_matched_corners = matchedTags * 4;
+      sess.live_preview_corners = [];
+      sess.live_preview_corner_ids = [];
+    }
     sess.guidance = computeCalibrationGuidance(sess);
     cam.state.calibration_session = sess;
     return this.emitSnapshot();
@@ -2128,6 +2238,8 @@ export class ReplayVisionTransport implements VisionTransport {
       sess.per_view_errors_px = sess.samples.map((s) => s.reproj_error_px);
     }
     sess.active = false;
+    sess.live_preview_corners = [];
+    sess.live_preview_corner_ids = [];
     sess.last_reproj_error_px = reproj;
     sess.held_out_reproj_error_px = heldOut;
     sess.max_corner_uncertainty_px = maxCornerUnc;
@@ -2144,6 +2256,7 @@ export class ReplayVisionTransport implements VisionTransport {
   }
 
   async calibrateCancel(stableKey: string): Promise<AppSnapshot> {
+    this.assertUnlocked();
     const cam = this.findCam(stableKey);
     cam.state.calibration_session = idleCalibrationSession();
     return this.emitSnapshot();
@@ -2201,6 +2314,13 @@ export class ReplayVisionTransport implements VisionTransport {
         coverage_grid: [...sess.coverage_grid],
         scale_buckets: {...sess.scale_buckets},
         samples: nextSamples.map((s) => ({...s})),
+        board_spec: sess.board_spec ? {...sess.board_spec} : undefined,
+        live_preview_corners: sess.live_preview_corners
+          ? sess.live_preview_corners.map(([u, v]) => [u, v] as [number, number])
+          : undefined,
+        live_preview_corner_ids: sess.live_preview_corner_ids
+          ? [...sess.live_preview_corner_ids]
+          : undefined,
       },
     };
   }
@@ -2224,7 +2344,8 @@ export class ReplayVisionTransport implements VisionTransport {
         false,
       );
     }
-    const dist = [0, 0, 0, 0, 0];
+    const dist =
+      rec.distortion_model === 'kannala_brandt' ? [0, 0, 0, 0] : [0, 0, 0, 0, 0];
     const mat = [rec.fx, 0, rec.cx, 0, rec.fy, rec.cy, 0, 0, 1];
     if (format === 'photonvision') {
       return {
@@ -2254,119 +2375,16 @@ export class ReplayVisionTransport implements VisionTransport {
   ): Promise<ImportCalibrationResponse> {
     this.assertUnlocked();
     const cam = this.findCam(cameraKey);
-    if (!data || typeof data !== 'object' || Array.isArray(data)) {
-      throw new TransportError(HTTP_STATUS_BAD_REQUEST, 'Calibration JSON must be an object.', false);
-    }
-    const j = data as Record<string, unknown>;
-    const detectedFormat: CalibrationIoFormat =
-      format === 'auto'
-        ? 'resolution' in j || 'cameraIntrinsics' in j
-          ? 'photonvision'
-          : 'opencv'
-        : format;
-
-    let width = 0;
-    let height = 0;
-    let matData: number[] = [];
-    let distortionModel = 'brown_conrady';
-    let reproj: number | null = null;
-
-    if (detectedFormat === 'photonvision') {
-      const res = j.resolution as Record<string, unknown> | undefined;
-      const intrinsics = j.cameraIntrinsics as Record<string, unknown> | undefined;
-      if (!res || !intrinsics || !Array.isArray(intrinsics.data)) {
-        throw new TransportError(
-          HTTP_STATUS_BAD_REQUEST,
-          'PhotonVision calibration missing resolution or cameraIntrinsics.',
-          false,
-        );
-      }
-      width = Number(res.width);
-      height = Number(res.height);
-      matData = intrinsics.data.map(Number);
-      if ('calRMSE' in j && j.calRMSE !== undefined && j.calRMSE !== null) {
-        reproj = Number(j.calRMSE);
-      }
-      const lm = String(j.lensModel ?? '').toLowerCase();
-      if (lm.includes('fisheye') || lm.includes('kannala')) {
-        distortionModel = 'kannala_brandt';
-      } else if (lm === 'pinhole' || lm === 'none') {
-        distortionModel = 'pinhole';
-      }
-    } else {
-      const mat = j.camera_matrix as Record<string, unknown> | undefined;
-      if (!mat || !Array.isArray(mat.data)) {
-        throw new TransportError(
-          HTTP_STATUS_BAD_REQUEST,
-          'OpenCV calibration missing camera_matrix.data.',
-          false,
-        );
-      }
-      width = Number(j.image_width);
-      height = Number(j.image_height);
-      matData = mat.data.map(Number);
-      if (
-        'reproj_error_px' in j &&
-        j.reproj_error_px !== undefined &&
-        j.reproj_error_px !== null
-      ) {
-        reproj = Number(j.reproj_error_px);
-      }
-      if (typeof j.distortion_model === 'string') {
-        distortionModel = j.distortion_model;
-      }
-    }
-
-    if (
-      !Number.isInteger(width) ||
-      !Number.isInteger(height) ||
-      width <= 0 ||
-      height <= 0 ||
-      matData.length !== 9 ||
-      matData.some((n) => !Number.isFinite(n))
-    ) {
-      throw new TransportError(
-        HTTP_STATUS_BAD_REQUEST,
-        'Calibration JSON has invalid dimensions or 3x3 intrinsics matrix.',
-        false,
-      );
-    }
-
-    const hasReproj = reproj !== null && Number.isFinite(reproj) && reproj >= 0;
-    const safeReproj = hasReproj ? (reproj as number) : -1;
-    const quality: CalibrationQuality = !hasReproj
-      ? 'Unknown'
-      : safeReproj < GOOD_CALIBRATION_RMS_PX
-        ? 'Good'
-        : safeReproj < POOR_CALIBRATION_RMS_PX
-          ? 'Fair'
-          : 'Poor';
-    const resKey = `${width}x${height}`;
-    const record: CameraCalibrationEntry = {
-      width,
-      height,
-      distortion_model: distortionModel,
-      fx: matData[0],
-      fy: matData[4],
-      cx: matData[2],
-      cy: matData[5],
-      reproj_error_px: safeReproj,
-      held_out_reproj_error_px: -1,
-      max_corner_uncertainty_px: 0,
-      fx_uncertainty_px: 0,
-      fy_uncertainty_px: 0,
-      cx_uncertainty_px: 0,
-      cy_uncertainty_px: 0,
-      quality_label: quality,
-      timestamp_iso: new Date().toISOString(),
-      imported: true,
-    };
+    const {resKey, record, qualityWarning} = parseAndValidateCalibrationImport(
+      format,
+      data,
+    );
     cam.state.calibrations[resKey] = record;
     const activeKey = `${cam.state.negotiated_mode.width}x${cam.state.negotiated_mode.height}`;
     if (resKey === activeKey) {
-      cam.state.calibrated_for_resolution = true;
-      cam.state.active_calibration_key = resKey;
-      if (cam.state.os_fault === 'none' && cam.state.enabled) {
+      cam.state.calibrated_for_resolution = !isPoorCalibrationRecord(record);
+      cam.state.active_calibration_key = cam.state.calibrated_for_resolution ? resKey : '';
+      if (cam.state.calibrated_for_resolution && cam.state.os_fault === 'none' && cam.state.enabled) {
         cam.state.status = 'ok';
         cam.state.fault_message = '';
       }
@@ -2374,10 +2392,16 @@ export class ReplayVisionTransport implements VisionTransport {
     this.unsavedChanges = true;
     this.stepSimulation(performance.now(), true);
     this.emitSnapshot();
-    return {ok: true, resolution: resKey, calibration_record: record};
+    return {
+      ok: true,
+      resolution: resKey,
+      calibration_record: record,
+      ...(qualityWarning ? {quality_warning: qualityWarning} : {}),
+    };
   }
 
   async saveConfig(): Promise<AppSnapshot> {
+    this.assertUnlocked();
     this.unsavedChanges = false;
     return this.emitSnapshot();
   }
@@ -2423,6 +2447,9 @@ export class ReplayVisionTransport implements VisionTransport {
     if (!config || typeof config !== 'object') {
       throw new TransportError(HTTP_STATUS_BAD_REQUEST, 'Invalid configuration JSON object.', false);
     }
+    if (typeof config.match_lock === 'boolean') {
+      this.matchLock = config.match_lock;
+    }
     if (typeof config.disagreement_threshold_m === 'number') {
       this.disagreementThresholdM = config.disagreement_threshold_m;
     }
@@ -2453,10 +2480,11 @@ export class ReplayVisionTransport implements VisionTransport {
         if (typeof imported.name === 'string') cam.state.name = imported.name;
         if (typeof imported.enabled === 'boolean') cam.state.enabled = imported.enabled;
         if (imported.detector && typeof imported.detector === 'object') {
-          cam.state.detector = {
-            ...cam.state.detector,
-            ...(imported.detector as Partial<DetectorSettings>),
-          };
+          cam.state.detector = applyDetectorSettingsPatch(
+            cam.state.detector,
+            imported.detector as Partial<DetectorSettings>,
+          );
+          cam.state.active_backend = describeReplayBackend(cam.state.detector);
         }
         if (imported.stream && typeof imported.stream === 'object') {
           cam.state.stream = {
@@ -2669,7 +2697,8 @@ export class ReplayVisionTransport implements VisionTransport {
       s.actual_controls = {...s.requested_controls};
       s.exposure_ignored = false;
       s.gain_ignored = false;
-      s.calibrated_for_resolution = Boolean(s.calibrations['1280x720']);
+      const cal1280 = s.calibrations['1280x720'];
+      s.calibrated_for_resolution = Boolean(cal1280) && !isPoorCalibrationRecord(cal1280);
       s.active_calibration_key = s.calibrated_for_resolution ? '1280x720' : '';
     }
   }

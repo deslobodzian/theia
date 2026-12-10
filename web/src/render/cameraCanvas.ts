@@ -63,6 +63,51 @@ const IDENTIFY_PULSE_AMP_ALPHA = 0.45;
 const IDENTIFY_PULSE_RAD_PER_MS = 0.012;
 const TAG_HIT_PADDING_PX = 14; // Generous touch radius around tag quads for canvas click hit-testing
 
+// Live checkerboard calibration lattice overlay palette & sizing (row-by-row rainbow coding).
+const CHECKERBOARD_ROW_COLORS: readonly string[] = [
+  '#EF4444', // Red (origin row 0)
+  '#F97316', // Orange
+  '#EAB308', // Yellow
+  '#22C55E', // Green
+  '#06B6D4', // Cyan
+  '#3B82F6', // Blue
+  '#8B5CF6', // Violet
+  '#EC4899', // Magenta
+];
+const CHECKERBOARD_COL_LINE_WIDTH_COMPACT_PX = 1.0;
+const CHECKERBOARD_COL_LINE_WIDTH_DETAIL_PX = 1.5;
+const CHECKERBOARD_ROW_HALO_WIDTH_COMPACT_PX = 2.8;
+const CHECKERBOARD_ROW_HALO_WIDTH_DETAIL_PX = 4.5;
+const CHECKERBOARD_ROW_LINE_WIDTH_COMPACT_PX = 1.5;
+const CHECKERBOARD_ROW_LINE_WIDTH_DETAIL_PX = 2.5;
+const CHECKERBOARD_CORNER_HALO_RADIUS_COMPACT_PX = 3.0;
+const CHECKERBOARD_CORNER_HALO_RADIUS_DETAIL_PX = 4.6;
+const CHECKERBOARD_CORNER_DOT_RADIUS_COMPACT_PX = 1.9;
+const CHECKERBOARD_CORNER_DOT_RADIUS_DETAIL_PX = 3.0;
+const CHECKERBOARD_ORIGIN_RING_RADIUS_COMPACT_PX = 5.5;
+const CHECKERBOARD_ORIGIN_RING_RADIUS_DETAIL_PX = 8.5;
+const CHECKERBOARD_ORIGIN_RING_HALO_EXTRA_PX = 1.6;
+const CHECKERBOARD_ORIGIN_RING_WIDTH_COMPACT_PX = 1.8;
+const CHECKERBOARD_ORIGIN_RING_WIDTH_DETAIL_PX = 2.6;
+const CHECKERBOARD_ORIGIN_LABEL_OFFSET_X_PX = 10;
+const CHECKERBOARD_ORIGIN_LABEL_OFFSET_Y_PX = -8;
+const CHECKERBOARD_ORIGIN_LABEL_FONT_PX = 11;
+const CHECKERBOARD_ORIGIN_LABEL_STROKE_PX = 3;
+
+// Asymmetric circles grid live preview overlay sizing.
+const CIRCLES_DIAG_LINE_WIDTH_COMPACT_PX = 1.0;
+const CIRCLES_DIAG_LINE_WIDTH_DETAIL_PX = 1.6;
+const CIRCLES_ROW_HALO_WIDTH_COMPACT_PX = 2.6;
+const CIRCLES_ROW_HALO_WIDTH_DETAIL_PX = 4.0;
+const CIRCLES_ROW_LINE_WIDTH_COMPACT_PX = 1.4;
+const CIRCLES_ROW_LINE_WIDTH_DETAIL_PX = 2.2;
+const CIRCLES_TARGET_RING_RADIUS_COMPACT_PX = 4.2;
+const CIRCLES_TARGET_RING_RADIUS_DETAIL_PX = 6.5;
+const CIRCLES_TARGET_RING_WIDTH_COMPACT_PX = 1.4;
+const CIRCLES_TARGET_RING_WIDTH_DETAIL_PX = 2.0;
+const CIRCLES_TARGET_CENTER_RADIUS_COMPACT_PX = 1.4;
+const CIRCLES_TARGET_CENTER_RADIUS_DETAIL_PX = 2.2;
+
 export function computeFitRect(
   canvasW: number,
   canvasH: number,
@@ -333,9 +378,431 @@ function normalizeCoverageGrid(raw: unknown): number[] {
   return out.slice(0, CALIBRATION_GRID_CELLS);
 }
 
+function drawCalibrationOriginReticle(
+  ctx: CanvasRenderingContext2D,
+  origin: {x: number; y: number},
+  label: string,
+  compact: boolean,
+): void {
+  const ringR = compact
+    ? CHECKERBOARD_ORIGIN_RING_RADIUS_COMPACT_PX
+    : CHECKERBOARD_ORIGIN_RING_RADIUS_DETAIL_PX;
+  const ringW = compact
+    ? CHECKERBOARD_ORIGIN_RING_WIDTH_COMPACT_PX
+    : CHECKERBOARD_ORIGIN_RING_WIDTH_DETAIL_PX;
+  ctx.beginPath();
+  ctx.arc(origin.x, origin.y, ringR, 0, Math.PI * 2);
+  ctx.strokeStyle = 'rgba(14, 19, 25, 0.90)';
+  ctx.lineWidth = ringW + CHECKERBOARD_ORIGIN_RING_HALO_EXTRA_PX;
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.arc(origin.x, origin.y, ringR, 0, Math.PI * 2);
+  ctx.strokeStyle = '#FFFFFF';
+  ctx.lineWidth = ringW;
+  ctx.stroke();
+
+  if (!compact) {
+    ctx.font = `700 ${CHECKERBOARD_ORIGIN_LABEL_FONT_PX}px ${MONO_FONT}`;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'bottom';
+    const lx = origin.x + CHECKERBOARD_ORIGIN_LABEL_OFFSET_X_PX;
+    const ly = origin.y + CHECKERBOARD_ORIGIN_LABEL_OFFSET_Y_PX;
+    ctx.lineWidth = CHECKERBOARD_ORIGIN_LABEL_STROKE_PX;
+    ctx.strokeStyle = 'rgba(14, 19, 25, 0.92)';
+    ctx.strokeText(label, lx, ly);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillText(label, lx, ly);
+  }
+}
+
+function drawRegularLatticePreview(
+  ctx: CanvasRenderingContext2D,
+  mapped: ReadonlyArray<{x: number; y: number} | null>,
+  cols: number,
+  rows: number,
+  compact: boolean,
+): void {
+  const hasFullLattice =
+    cols >= 2 &&
+    rows >= 2 &&
+    mapped.length === cols * rows &&
+    mapped.every((p) => p !== null);
+
+  if (hasFullLattice) {
+    const pts = mapped as Array<{x: number; y: number}>;
+
+    // Subtle column connectors reveal radial/tangential distortion along vertical grid lines.
+    ctx.strokeStyle = 'rgba(233, 238, 244, 0.45)';
+    ctx.lineWidth = compact
+      ? CHECKERBOARD_COL_LINE_WIDTH_COMPACT_PX
+      : CHECKERBOARD_COL_LINE_WIDTH_DETAIL_PX;
+    ctx.beginPath();
+    for (let c = 0; c < cols; c++) {
+      ctx.moveTo(pts[c].x, pts[c].y);
+      for (let r = 1; r < rows; r++) {
+        const pt = pts[r * cols + c];
+        ctx.lineTo(pt.x, pt.y);
+      }
+    }
+    ctx.stroke();
+
+    // Row-by-row color-coded lattice lines with dark contrast halo beneath.
+    const haloW = compact
+      ? CHECKERBOARD_ROW_HALO_WIDTH_COMPACT_PX
+      : CHECKERBOARD_ROW_HALO_WIDTH_DETAIL_PX;
+    const lineW = compact
+      ? CHECKERBOARD_ROW_LINE_WIDTH_COMPACT_PX
+      : CHECKERBOARD_ROW_LINE_WIDTH_DETAIL_PX;
+    for (let r = 0; r < rows; r++) {
+      const rowColor = CHECKERBOARD_ROW_COLORS[r % CHECKERBOARD_ROW_COLORS.length];
+      const traceRow = () => {
+        ctx.beginPath();
+        const first = pts[r * cols];
+        ctx.moveTo(first.x, first.y);
+        for (let c = 1; c < cols; c++) {
+          const pt = pts[r * cols + c];
+          ctx.lineTo(pt.x, pt.y);
+        }
+      };
+      traceRow();
+      ctx.strokeStyle = 'rgba(14, 19, 25, 0.84)';
+      ctx.lineWidth = haloW;
+      ctx.stroke();
+
+      traceRow();
+      ctx.strokeStyle = rowColor;
+      ctx.lineWidth = lineW;
+      ctx.stroke();
+    }
+  }
+
+  // Crisp corner circles color-coded by row.
+  const haloR = compact
+    ? CHECKERBOARD_CORNER_HALO_RADIUS_COMPACT_PX
+    : CHECKERBOARD_CORNER_HALO_RADIUS_DETAIL_PX;
+  const dotR = compact
+    ? CHECKERBOARD_CORNER_DOT_RADIUS_COMPACT_PX
+    : CHECKERBOARD_CORNER_DOT_RADIUS_DETAIL_PX;
+  for (let i = 0; i < mapped.length; i++) {
+    const pt = mapped[i];
+    if (!pt) continue;
+    const rowIdx = cols > 0 ? Math.floor(i / cols) : 0;
+    const color = CHECKERBOARD_ROW_COLORS[rowIdx % CHECKERBOARD_ROW_COLORS.length];
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, haloR, 0, Math.PI * 2);
+    ctx.fillStyle = '#11161D';
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, dotR, 0, Math.PI * 2);
+    ctx.fillStyle = color;
+    ctx.fill();
+  }
+
+  const origin = mapped[0];
+  if (origin) {
+    drawCalibrationOriginReticle(ctx, origin, '0', compact);
+  }
+}
+
+function drawCharucoPreview(
+  ctx: CanvasRenderingContext2D,
+  mapped: ReadonlyArray<{x: number; y: number} | null>,
+  cornerIds: readonly number[] | undefined,
+  innerCols: number,
+  innerRows: number,
+  compact: boolean,
+): void {
+  const hasValidIds =
+    Array.isArray(cornerIds) &&
+    cornerIds.length === mapped.length &&
+    innerCols >= 2 &&
+    innerRows >= 2;
+  if (!hasValidIds) {
+    drawRegularLatticePreview(ctx, mapped, innerCols, innerRows, compact);
+    return;
+  }
+
+  const maxCornerId = innerCols * innerRows;
+  const byId = new Map<number, {x: number; y: number; ic: number; ir: number}>();
+  let minDetectedId = Infinity;
+  for (let i = 0; i < mapped.length; i++) {
+    const pt = mapped[i];
+    const id = cornerIds[i];
+    if (
+      !pt ||
+      typeof id !== 'number' ||
+      !Number.isInteger(id) ||
+      id < 0 ||
+      id >= maxCornerId
+    ) {
+      continue;
+    }
+    byId.set(id, {x: pt.x, y: pt.y, ic: id % innerCols, ir: Math.floor(id / innerCols)});
+    if (id < minDetectedId) minDetectedId = id;
+  }
+
+  if (byId.size === 0) return;
+
+  // Vertical neighbor segments (ic, ir) <-> (ic, ir + 1) ONLY where both corners are detected.
+  ctx.strokeStyle = 'rgba(233, 238, 244, 0.45)';
+  ctx.lineWidth = compact
+    ? CHECKERBOARD_COL_LINE_WIDTH_COMPACT_PX
+    : CHECKERBOARD_COL_LINE_WIDTH_DETAIL_PX;
+  ctx.beginPath();
+  for (const [id, pt] of byId) {
+    if (pt.ir + 1 < innerRows) {
+      const below = byId.get(id + innerCols);
+      if (below) {
+        ctx.moveTo(pt.x, pt.y);
+        ctx.lineTo(below.x, below.y);
+      }
+    }
+  }
+  ctx.stroke();
+
+  // Horizontal neighbor segments (ic, ir) <-> (ic + 1, ir) color-coded per row, skipping gaps.
+  const haloW = compact
+    ? CHECKERBOARD_ROW_HALO_WIDTH_COMPACT_PX
+    : CHECKERBOARD_ROW_HALO_WIDTH_DETAIL_PX;
+  const lineW = compact
+    ? CHECKERBOARD_ROW_LINE_WIDTH_COMPACT_PX
+    : CHECKERBOARD_ROW_LINE_WIDTH_DETAIL_PX;
+  for (let ir = 0; ir < innerRows; ir++) {
+    const rowColor = CHECKERBOARD_ROW_COLORS[ir % CHECKERBOARD_ROW_COLORS.length];
+    const segments: Array<[{x: number; y: number}, {x: number; y: number}]> = [];
+    for (let ic = 0; ic + 1 < innerCols; ic++) {
+      const a = byId.get(ir * innerCols + ic);
+      const b = byId.get(ir * innerCols + ic + 1);
+      if (a && b) {
+        segments.push([a, b]);
+      }
+    }
+    if (segments.length === 0) continue;
+
+    const traceRowSegments = () => {
+      ctx.beginPath();
+      for (const [a, b] of segments) {
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+      }
+    };
+    traceRowSegments();
+    ctx.strokeStyle = 'rgba(14, 19, 25, 0.84)';
+    ctx.lineWidth = haloW;
+    ctx.stroke();
+
+    traceRowSegments();
+    ctx.strokeStyle = rowColor;
+    ctx.lineWidth = lineW;
+    ctx.stroke();
+  }
+
+  // Crisp corner markers color-coded by board row.
+  const haloR = compact
+    ? CHECKERBOARD_CORNER_HALO_RADIUS_COMPACT_PX
+    : CHECKERBOARD_CORNER_HALO_RADIUS_DETAIL_PX;
+  const dotR = compact
+    ? CHECKERBOARD_CORNER_DOT_RADIUS_COMPACT_PX
+    : CHECKERBOARD_CORNER_DOT_RADIUS_DETAIL_PX;
+  for (const pt of byId.values()) {
+    const color = CHECKERBOARD_ROW_COLORS[pt.ir % CHECKERBOARD_ROW_COLORS.length];
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, haloR, 0, Math.PI * 2);
+    ctx.fillStyle = '#11161D';
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, dotR, 0, Math.PI * 2);
+    ctx.fillStyle = color;
+    ctx.fill();
+  }
+
+  // Origin reticle at corner ID 0 if visible, else at the lowest detected corner ID.
+  const anchorId = byId.has(0) ? 0 : minDetectedId;
+  const anchor = byId.get(anchorId);
+  if (anchor) {
+    drawCalibrationOriginReticle(
+      ctx,
+      anchor,
+      anchorId === 0 ? '0' : `#${anchorId}`,
+      compact,
+    );
+  }
+}
+
+function drawAsymmetricCirclesPreview(
+  ctx: CanvasRenderingContext2D,
+  mapped: ReadonlyArray<{x: number; y: number} | null>,
+  cols: number,
+  rows: number,
+  compact: boolean,
+): void {
+  const hasFullGrid =
+    cols >= 2 &&
+    rows >= 2 &&
+    mapped.length === cols * rows &&
+    mapped.every((p) => p !== null);
+
+  if (hasFullGrid) {
+    const pts = mapped as Array<{x: number; y: number}>;
+
+    // Staggered diagonal connectors matching OpenCV CALIB_CB_ASYMMETRIC_GRID topology:
+    // even row r connects (c, r) -> (c, r+1) and (c-1, r+1); odd row r -> (c, r+1) and (c+1, r+1).
+    ctx.strokeStyle = 'rgba(45, 212, 168, 0.55)';
+    ctx.lineWidth = compact
+      ? CIRCLES_DIAG_LINE_WIDTH_COMPACT_PX
+      : CIRCLES_DIAG_LINE_WIDTH_DETAIL_PX;
+    ctx.beginPath();
+    for (let r = 0; r + 1 < rows; r++) {
+      const isEvenRow = r % 2 === 0;
+      for (let c = 0; c < cols; c++) {
+        const src = pts[r * cols + c];
+        const sameColNext = pts[(r + 1) * cols + c];
+        ctx.moveTo(src.x, src.y);
+        ctx.lineTo(sameColNext.x, sameColNext.y);
+        const diagCol = isEvenRow ? c - 1 : c + 1;
+        if (diagCol >= 0 && diagCol < cols) {
+          const diagNext = pts[(r + 1) * cols + diagCol];
+          ctx.moveTo(src.x, src.y);
+          ctx.lineTo(diagNext.x, diagNext.y);
+        }
+      }
+    }
+    ctx.stroke();
+
+    // Within-row horizontal connectors (2*spacing pitch) with contrast halo.
+    const traceRows = () => {
+      ctx.beginPath();
+      for (let r = 0; r < rows; r++) {
+        const first = pts[r * cols];
+        ctx.moveTo(first.x, first.y);
+        for (let c = 1; c < cols; c++) {
+          const pt = pts[r * cols + c];
+          ctx.lineTo(pt.x, pt.y);
+        }
+      }
+    };
+    traceRows();
+    ctx.strokeStyle = 'rgba(14, 19, 25, 0.80)';
+    ctx.lineWidth = compact
+      ? CIRCLES_ROW_HALO_WIDTH_COMPACT_PX
+      : CIRCLES_ROW_HALO_WIDTH_DETAIL_PX;
+    ctx.stroke();
+
+    traceRows();
+    ctx.strokeStyle = '#06B6D4';
+    ctx.lineWidth = compact
+      ? CIRCLES_ROW_LINE_WIDTH_COMPACT_PX
+      : CIRCLES_ROW_LINE_WIDTH_DETAIL_PX;
+    ctx.stroke();
+  }
+
+  // Cyan/emerald target rings around every detected circle center.
+  const targetR = compact
+    ? CIRCLES_TARGET_RING_RADIUS_COMPACT_PX
+    : CIRCLES_TARGET_RING_RADIUS_DETAIL_PX;
+  const targetW = compact
+    ? CIRCLES_TARGET_RING_WIDTH_COMPACT_PX
+    : CIRCLES_TARGET_RING_WIDTH_DETAIL_PX;
+  const centerR = compact
+    ? CIRCLES_TARGET_CENTER_RADIUS_COMPACT_PX
+    : CIRCLES_TARGET_CENTER_RADIUS_DETAIL_PX;
+  for (let i = 0; i < mapped.length; i++) {
+    const pt = mapped[i];
+    if (!pt) continue;
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, targetR, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(14, 19, 25, 0.88)';
+    ctx.lineWidth = targetW + CHECKERBOARD_ORIGIN_RING_HALO_EXTRA_PX;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, targetR, 0, Math.PI * 2);
+    ctx.strokeStyle = '#2DD4A8';
+    ctx.lineWidth = targetW;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, centerR, 0, Math.PI * 2);
+    ctx.fillStyle = '#06B6D4';
+    ctx.fill();
+  }
+
+  const origin = mapped[0];
+  if (origin) {
+    drawCalibrationOriginReticle(ctx, origin, '0', compact);
+  }
+}
+
+function drawCalibrationTargetPreviewOverlay(
+  ctx: CanvasRenderingContext2D,
+  videoRect: Rect,
+  srcW: number,
+  srcH: number,
+  cameraState: CameraState,
+  compact: boolean,
+  rotDeg: CameraDisplayRotation,
+): void {
+  const sess = cameraState.calibration_session;
+  const boardType = sess?.board_spec?.board_type;
+  if (
+    !sess?.active ||
+    (boardType !== 'checkerboard' &&
+      boardType !== 'charuco' &&
+      boardType !== 'asymmetric_circles')
+  ) {
+    return;
+  }
+  const rawCorners = sess.live_preview_corners;
+  if (!Array.isArray(rawCorners) || rawCorners.length === 0) return;
+
+  const mapped: Array<{x: number; y: number} | null> = rawCorners.map((pt) => {
+    if (
+      !Array.isArray(pt) ||
+      pt.length < 2 ||
+      typeof pt[0] !== 'number' ||
+      typeof pt[1] !== 'number' ||
+      !Number.isFinite(pt[0]) ||
+      !Number.isFinite(pt[1])
+    ) {
+      return null;
+    }
+    return sourcePointToCanvasPoint(pt[0], pt[1], srcW, srcH, videoRect, rotDeg);
+  });
+
+  const cols = Math.trunc(sess.board_spec!.cols);
+  const rows = Math.trunc(sess.board_spec!.rows);
+
+  ctx.save();
+  ctx.setLineDash([]);
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+
+  if (boardType === 'charuco') {
+    drawCharucoPreview(
+      ctx,
+      mapped,
+      sess.live_preview_corner_ids,
+      Math.max(0, cols - 1),
+      Math.max(0, rows - 1),
+      compact,
+    );
+  } else if (boardType === 'asymmetric_circles') {
+    drawAsymmetricCirclesPreview(ctx, mapped, cols, rows, compact);
+  } else {
+    drawRegularLatticePreview(ctx, mapped, cols, rows, compact);
+  }
+
+  ctx.restore();
+}
+
 function drawCalibrationOverlay(
   ctx: CanvasRenderingContext2D,
   videoRect: Rect,
+  srcW: number,
+  srcH: number,
   cameraState: CameraState,
   compact: boolean,
   rotDeg: CameraDisplayRotation,
@@ -409,6 +876,17 @@ function drawCalibrationOverlay(
       }
     }
   }
+
+  // Live calibration target overlay (checkerboard, partial-occlusion ChArUco, asymmetric circles)
+  drawCalibrationTargetPreviewOverlay(
+    ctx,
+    videoRect,
+    srcW,
+    srcH,
+    cameraState,
+    compact,
+    rotDeg,
+  );
 
   // Bottom guidance banner
   ctx.setLineDash([]);
@@ -908,9 +1386,9 @@ export function renderCameraCanvas(
     }
   }
 
-  // 5. Guided 3x3 calibration coverage grid overlay
+  // 5. Guided 3x3 calibration coverage grid & live checkerboard lattice overlay
   if (cameraState?.calibration_session?.active) {
-    drawCalibrationOverlay(ctx, videoRect, cameraState, compact, rotDeg);
+    drawCalibrationOverlay(ctx, videoRect, srcW, srcH, cameraState, compact, rotDeg);
   }
 
   // 6. Compute live frame age & detect blocking faults

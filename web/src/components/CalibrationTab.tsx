@@ -3,9 +3,38 @@ import {
   CALIBRATION_CELL_COVERED_SAMPLES,
   CALIBRATION_GRID_CELLS,
   CALIBRATION_GRID_DIM,
+  DEFAULT_CHARUCO_COLS,
+  DEFAULT_CHARUCO_MARKER_SIZE_M,
+  DEFAULT_CHARUCO_ROWS,
+  DEFAULT_CHARUCO_SQUARE_SIZE_M,
+  DEFAULT_CHECKERBOARD_COLS,
+  DEFAULT_CHECKERBOARD_ROWS,
+  DEFAULT_CHECKERBOARD_SQUARE_SIZE_M,
+  DEFAULT_CIRCLES_COLS,
+  DEFAULT_CIRCLES_DIAMETER_M,
+  DEFAULT_CIRCLES_ROWS,
+  DEFAULT_CIRCLES_SPACING_M,
   getCameraDisplayRotationDeg,
   GOOD_CALIBRATION_RMS_PX,
+  MAX_CHARUCO_DIM,
+  MAX_CHARUCO_MARKER_RATIO,
+  MAX_CHARUCO_SQUARE_SIZE_M,
+  MAX_CHECKERBOARD_DIM,
+  MAX_CHECKERBOARD_SQUARE_SIZE_M,
+  MAX_CIRCLES_COLS,
+  MAX_CIRCLES_ROWS,
+  MAX_CIRCLES_SPACING_M,
+  MIN_CHARUCO_DIM,
+  MIN_CHARUCO_SQUARE_SIZE_M,
+  MIN_CHECKERBOARD_DIM,
+  MIN_CHECKERBOARD_SQUARE_SIZE_M,
+  MIN_CIRCLES_COLS,
+  MIN_CIRCLES_ROWS,
+  MIN_CIRCLES_SPACING_M,
+  MS_PER_S,
   POOR_CALIBRATION_RMS_PX,
+  type ArucoDictionaryId,
+  type CalibrationBoardSpec,
   type CalibrationBoardType,
   type CalibrationImportFormat,
   type CalibrationIoFormat,
@@ -20,6 +49,22 @@ import {
   MAX_PRINTABLE_TAG_ID,
   printAprilGridSvg,
 } from './aprilGridSvg';
+import {getArucoDictionary, isArucoDictionaryId} from './arucoDictionaries';
+import {AsymmetricCirclesConfigSection} from './AsymmetricCirclesConfigSection';
+import {
+  MAX_CIRCLES_DIAMETER_RATIO,
+  MIN_CIRCLES_DIAMETER_RATIO,
+  type CirclesGridPaperSize,
+} from './asymmetricCirclesSvg';
+import {CharucoConfigSection} from './CharucoConfigSection';
+import type {CharucoPaperSize} from './charucoSvg';
+import {
+  checkCheckerboardPaperFit,
+  MM_PER_M,
+  type CheckerboardPaperSize,
+  type CheckerboardSvgSpec,
+} from './checkerboardSvg';
+import {CheckerboardConfigSection} from './CheckerboardConfigSection';
 import {StatusBadge, UnsavedChangesBanner} from './CameraFaultBanners';
 import {
   IconAlertTriangle,
@@ -71,7 +116,23 @@ const TAG_SPACING_STEP = 0.05;
 const MIN_FIRST_TAG_ID = 0;
 const MAX_SOLVER_TAG_ID = 500;
 const DEFAULT_FIRST_TAG_ID = 0;
-const MM_PER_M = 1000;
+const DEFAULT_CHECKERBOARD_SQUARE_SIZE_MM = DEFAULT_CHECKERBOARD_SQUARE_SIZE_M * MM_PER_M;
+const MIN_CHECKERBOARD_SQUARE_SIZE_MM = MIN_CHECKERBOARD_SQUARE_SIZE_M * MM_PER_M;
+const MAX_CHECKERBOARD_SQUARE_SIZE_MM = MAX_CHECKERBOARD_SQUARE_SIZE_M * MM_PER_M;
+const DEFAULT_CHARUCO_SQUARE_SIZE_MM = DEFAULT_CHARUCO_SQUARE_SIZE_M * MM_PER_M;
+const MIN_CHARUCO_SQUARE_SIZE_MM = MIN_CHARUCO_SQUARE_SIZE_M * MM_PER_M;
+const MAX_CHARUCO_SQUARE_SIZE_MM = MAX_CHARUCO_SQUARE_SIZE_M * MM_PER_M;
+const DEFAULT_CHARUCO_MARKER_SIZE_MM = DEFAULT_CHARUCO_MARKER_SIZE_M * MM_PER_M;
+const DEFAULT_CHARUCO_DICT: ArucoDictionaryId = '5x5_100';
+const DEFAULT_CIRCLES_SPACING_MM = DEFAULT_CIRCLES_SPACING_M * MM_PER_M;
+const MIN_CIRCLES_SPACING_MM = MIN_CIRCLES_SPACING_M * MM_PER_M;
+const MAX_CIRCLES_SPACING_MM = MAX_CIRCLES_SPACING_M * MM_PER_M;
+const DEFAULT_CIRCLES_DIAMETER_MM = DEFAULT_CIRCLES_DIAMETER_M * MM_PER_M;
+const SQUARE_SIZE_M_DECIMALS = 6;
+const MARKER_RATIO_TOLERANCE = 1e-6;
+
+// Hands-free Auto-Capture cadence (relies on backend duplicate-pose rejection while user sweeps zones).
+export const AUTO_CAPTURE_INTERVAL_MS = 1500;
 
 // Per-view RMS badge thresholds for visual inspection of individual calibration frames.
 const VIEW_RMS_OK_THRESHOLD_PX = 0.5;
@@ -103,17 +164,80 @@ function flattenCoverageGrid(grid: number[] | number[][] | undefined): number[] 
   return out;
 }
 
-function verdictSeverity(label: CalibrationQuality): 'ok' | 'warn' | 'fault' {
+export function hasKnownRms(rmsPx: number | null | undefined): rmsPx is number {
+  return typeof rmsPx === 'number' && Number.isFinite(rmsPx) && rmsPx >= 0;
+}
+
+export function formatCalibrationRms(
+  rmsPx: number | null | undefined,
+  options: {suffix?: string; unknownLabel?: string} = {},
+): string {
+  const {suffix = ' px', unknownLabel = 'unknown'} = options;
+  return hasKnownRms(rmsPx) ? `${rmsPx.toFixed(3)}${suffix}` : unknownLabel;
+}
+
+/**
+ * Resolves the effective calibration verdict fail-closed against RMS thresholds:
+ * - "Poor"/"Uncalibrated" or train/held-out RMS >= POOR_CALIBRATION_RMS_PX -> "Poor"
+ * - Missing or negative RMS (< 0) -> "Unknown" (never "Good" or "Fair")
+ * - Train RMS >= GOOD_CALIBRATION_RMS_PX -> at most "Fair"
+ */
+export function resolveCalibrationQuality(src: {
+  quality_label?: string | null;
+  reproj_error_px?: number | null;
+  held_out_reproj_error_px?: number | null;
+}): CalibrationQuality {
+  const label = src.quality_label ?? null;
+  if (
+    label === 'Poor' ||
+    label === 'Uncalibrated' ||
+    (hasKnownRms(src.reproj_error_px) &&
+      src.reproj_error_px >= POOR_CALIBRATION_RMS_PX) ||
+    (hasKnownRms(src.held_out_reproj_error_px) &&
+      src.held_out_reproj_error_px >= POOR_CALIBRATION_RMS_PX)
+  ) {
+    return 'Poor';
+  }
+  if (!hasKnownRms(src.reproj_error_px)) {
+    return 'Unknown';
+  }
+  if (label === 'Unknown') {
+    return 'Unknown';
+  }
+  if (label === 'Fair' || src.reproj_error_px >= GOOD_CALIBRATION_RMS_PX) {
+    return 'Fair';
+  }
+  return 'Good';
+}
+
+export function verdictSeverity(label: CalibrationQuality): 'ok' | 'warn' | 'fault' {
   if (label === 'Good') return 'ok';
   if (label === 'Fair' || label === 'Unknown') return 'warn';
   return 'fault';
 }
 
-function formatHeldOutRms(val: number | undefined): string {
-  if (typeof val !== 'number' || !Number.isFinite(val) || val < 0) {
-    return 'Unavailable';
-  }
-  return `${val.toFixed(3)} px`;
+export function formatHeldOutRms(val: number | null | undefined): string {
+  return formatCalibrationRms(val, {unknownLabel: 'Unavailable'});
+}
+
+export function formatImportCalibrationNotice(
+  res: ImportCalibrationResponse,
+): {message: string; severity: 'ok' | 'warn'} {
+  const rec = res.calibration_record;
+  const effectiveQuality = resolveCalibrationQuality(rec);
+  const rmsLabel = formatCalibrationRms(rec.reproj_error_px, {
+    suffix: ' px RMS',
+    unknownLabel: 'unknown RMS',
+  });
+  const warningSuffix =
+    res.quality_warning ||
+    (effectiveQuality === 'Unknown'
+      ? 'Warning: RMS error is unknown — verify pose accuracy before competition.'
+      : '');
+  return {
+    message: `Imported ${res.resolution} calibration (${rec.distortion_model}, ${rmsLabel}).${warningSuffix ? ` ${warningSuffix}` : ''}`,
+    severity: warningSuffix || effectiveQuality === 'Unknown' ? 'warn' : 'ok',
+  };
 }
 
 function hasSchurUncertainty(src: {
@@ -134,6 +258,158 @@ function hasSchurUncertainty(src: {
       Number.isFinite(src.fy_uncertainty_px) &&
       src.fy_uncertainty_px > 0)
   );
+}
+
+export function shouldAutoCaptureRemainEnabled(state: {
+  autoCaptureEnabled: boolean;
+  sessionActive: boolean;
+  disabled: boolean;
+  readyToSolve: boolean;
+}): boolean {
+  return (
+    state.autoCaptureEnabled &&
+    state.sessionActive &&
+    !state.disabled &&
+    !state.readyToSolve
+  );
+}
+
+export function shouldTriggerAutoCapture(state: {
+  autoCaptureEnabled: boolean;
+  sessionActive: boolean;
+  disabled: boolean;
+  busy: boolean;
+  inFlight: boolean;
+  readyToSolve: boolean;
+  liveBoardDetected: boolean;
+}): boolean {
+  return (
+    shouldAutoCaptureRemainEnabled(state) &&
+    !state.busy &&
+    !state.inFlight &&
+    state.liveBoardDetected
+  );
+}
+
+export function buildCalibrationStartPayload(params: {
+  boardType: CalibrationBoardType;
+  aprilCols: number;
+  aprilRows: number;
+  tagSizeM: number;
+  spacingRatio: number;
+  firstTagId: number;
+  cbCols: number;
+  cbRows: number;
+  cbSquareSizeMm: number;
+  charucoCols?: number;
+  charucoRows?: number;
+  charucoSquareSizeMm?: number;
+  charucoMarkerSizeMm?: number;
+  charucoDictionary?: ArucoDictionaryId;
+  charucoLegacyPattern?: boolean;
+  circlesCols?: number;
+  circlesRows?: number;
+  circlesSpacingMm?: number;
+  circlesDiameterMm?: number;
+  distortionModel: DistortionModel;
+}): CalibrationStartRequest {
+  if (params.boardType === 'checkerboard') {
+    const squareSizeM = Number(
+      (params.cbSquareSizeMm / MM_PER_M).toFixed(SQUARE_SIZE_M_DECIMALS),
+    );
+    return {
+      board_type: 'checkerboard',
+      cols: params.cbCols,
+      rows: params.cbRows,
+      square_size_m: squareSizeM,
+      distortion_model: params.distortionModel,
+    };
+  }
+  if (params.boardType === 'charuco') {
+    const sqMm = params.charucoSquareSizeMm ?? DEFAULT_CHARUCO_SQUARE_SIZE_MM;
+    const mkMm = params.charucoMarkerSizeMm ?? DEFAULT_CHARUCO_MARKER_SIZE_MM;
+    return {
+      board_type: 'charuco',
+      cols: params.charucoCols ?? DEFAULT_CHARUCO_COLS,
+      rows: params.charucoRows ?? DEFAULT_CHARUCO_ROWS,
+      square_size_m: Number((sqMm / MM_PER_M).toFixed(SQUARE_SIZE_M_DECIMALS)),
+      marker_size_m: Number((mkMm / MM_PER_M).toFixed(SQUARE_SIZE_M_DECIMALS)),
+      aruco_dictionary: params.charucoDictionary ?? DEFAULT_CHARUCO_DICT,
+      legacy_pattern: params.charucoLegacyPattern ?? false,
+      distortion_model: params.distortionModel,
+    };
+  }
+  if (params.boardType === 'asymmetric_circles') {
+    const spMm = params.circlesSpacingMm ?? DEFAULT_CIRCLES_SPACING_MM;
+    const diaMm = params.circlesDiameterMm ?? DEFAULT_CIRCLES_DIAMETER_MM;
+    return {
+      board_type: 'asymmetric_circles',
+      cols: params.circlesCols ?? DEFAULT_CIRCLES_COLS,
+      rows: params.circlesRows ?? DEFAULT_CIRCLES_ROWS,
+      spacing_m: Number((spMm / MM_PER_M).toFixed(SQUARE_SIZE_M_DECIMALS)),
+      circle_diameter_m: Number((diaMm / MM_PER_M).toFixed(SQUARE_SIZE_M_DECIMALS)),
+      distortion_model: params.distortionModel,
+    };
+  }
+  return {
+    board_type: params.boardType,
+    cols: params.boardType === 'single_tag' ? 1 : params.aprilCols,
+    rows: params.boardType === 'single_tag' ? 1 : params.aprilRows,
+    tag_size_m: params.tagSizeM,
+    tag_spacing_ratio: params.boardType === 'single_tag' ? 0 : params.spacingRatio,
+    first_tag_id: params.firstTagId,
+    distortion_model: params.distortionModel,
+  };
+}
+
+function initialCheckerboardSquareMm(spec?: CalibrationBoardSpec): string {
+  if (spec?.board_type === 'checkerboard') {
+    const sizeM = spec.square_size_m ?? spec.tag_size_m ?? DEFAULT_CHECKERBOARD_SQUARE_SIZE_M;
+    if (Number.isFinite(sizeM) && sizeM > 0) {
+      return String(Number((sizeM * MM_PER_M).toFixed(1)));
+    }
+  }
+  return String(DEFAULT_CHECKERBOARD_SQUARE_SIZE_MM);
+}
+
+function initialCharucoSquareMm(spec?: CalibrationBoardSpec): string {
+  if (spec?.board_type === 'charuco') {
+    const sizeM = spec.square_size_m ?? DEFAULT_CHARUCO_SQUARE_SIZE_M;
+    if (Number.isFinite(sizeM) && sizeM > 0) {
+      return String(Number((sizeM * MM_PER_M).toFixed(2)));
+    }
+  }
+  return String(DEFAULT_CHARUCO_SQUARE_SIZE_MM);
+}
+
+function initialCharucoMarkerMm(spec?: CalibrationBoardSpec): string {
+  if (spec?.board_type === 'charuco') {
+    const sizeM = spec.marker_size_m ?? DEFAULT_CHARUCO_MARKER_SIZE_M;
+    if (Number.isFinite(sizeM) && sizeM > 0) {
+      return String(Number((sizeM * MM_PER_M).toFixed(2)));
+    }
+  }
+  return String(DEFAULT_CHARUCO_MARKER_SIZE_MM);
+}
+
+function initialCirclesSpacingMm(spec?: CalibrationBoardSpec): string {
+  if (spec?.board_type === 'asymmetric_circles') {
+    const sizeM = spec.spacing_m ?? DEFAULT_CIRCLES_SPACING_M;
+    if (Number.isFinite(sizeM) && sizeM > 0) {
+      return String(Number((sizeM * MM_PER_M).toFixed(2)));
+    }
+  }
+  return String(DEFAULT_CIRCLES_SPACING_MM);
+}
+
+function initialCirclesDiameterMm(spec?: CalibrationBoardSpec): string {
+  if (spec?.board_type === 'asymmetric_circles') {
+    const sizeM = spec.circle_diameter_m ?? DEFAULT_CIRCLES_DIAMETER_M;
+    if (Number.isFinite(sizeM) && sizeM > 0) {
+      return String(Number((sizeM * MM_PER_M).toFixed(2)));
+    }
+  }
+  return String(DEFAULT_CIRCLES_DIAMETER_MM);
 }
 
 export function CalibrationTab({
@@ -163,30 +439,101 @@ export function CalibrationTab({
   const distModelId = useId();
 
   const [busy, setBusy] = useState(false);
+  const [autoCapture, setAutoCapture] = useState(false);
   const [deletingSampleId, setDeletingSampleId] = useState<number | null>(null);
   const [importFormat, setImportFormat] = useState<CalibrationImportFormat>('auto');
   const [ioError, setIoError] = useState<string | null>(null);
   const [ioNotice, setIoNotice] = useState<string | null>(null);
+  const [ioNoticeSeverity, setIoNoticeSeverity] = useState<'ok' | 'warn'>('ok');
   const [confirmOverwriteOpen, setConfirmOverwriteOpen] = useState(false);
   const overwriteDialogRef = useRef<HTMLDialogElement | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
+  const autoCaptureInFlightRef = useRef(false);
+  const onCaptureRef = useRef(onCapture);
+  onCaptureRef.current = onCapture;
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
   const overwriteTitleId = useId();
 
   const specInit = camera.calibration_session.board_spec;
+  const isInitApril =
+    specInit !== undefined &&
+    (specInit.board_type === 'aprilgrid' || specInit.board_type === 'single_tag');
+  const isInitCb = specInit?.board_type === 'checkerboard';
+  const isInitCharuco = specInit?.board_type === 'charuco';
+  const isInitCircles = specInit?.board_type === 'asymmetric_circles';
+
   const [boardType, setBoardType] = useState<CalibrationBoardType>(
     specInit?.board_type ?? 'aprilgrid',
   );
-  const [cols, setCols] = useState(String(specInit?.cols ?? DEFAULT_BOARD_COLS));
-  const [rows, setRows] = useState(String(specInit?.rows ?? DEFAULT_BOARD_ROWS));
+  // Keep per-board target parameters in independent state so switching
+  // board types never clobbers the user's settings for another target.
+  const [aprilCols, setAprilCols] = useState(
+    String(isInitApril ? specInit.cols : DEFAULT_BOARD_COLS),
+  );
+  const [aprilRows, setAprilRows] = useState(
+    String(isInitApril ? specInit.rows : DEFAULT_BOARD_ROWS),
+  );
   const [tagSizeM, setTagSizeM] = useState(
-    String(specInit?.tag_size_m ?? DEFAULT_CALIBRATION_TAG_SIZE_M),
+    String(
+      isInitApril
+        ? (specInit.tag_size_m ?? DEFAULT_CALIBRATION_TAG_SIZE_M)
+        : DEFAULT_CALIBRATION_TAG_SIZE_M,
+    ),
   );
   const [spacingRatio, setSpacingRatio] = useState(
-    String(specInit?.tag_spacing_ratio ?? DEFAULT_TAG_SPACING_RATIO),
+    String(
+      isInitApril
+        ? (specInit.tag_spacing_ratio ?? DEFAULT_TAG_SPACING_RATIO)
+        : DEFAULT_TAG_SPACING_RATIO,
+    ),
   );
   const [firstTagId, setFirstTagId] = useState(
-    String(specInit?.first_tag_id ?? DEFAULT_FIRST_TAG_ID),
+    String(
+      isInitApril
+        ? (specInit.first_tag_id ?? DEFAULT_FIRST_TAG_ID)
+        : DEFAULT_FIRST_TAG_ID,
+    ),
   );
+  const [cbCols, setCbCols] = useState(
+    String(isInitCb ? specInit.cols : DEFAULT_CHECKERBOARD_COLS),
+  );
+  const [cbRows, setCbRows] = useState(
+    String(isInitCb ? specInit.rows : DEFAULT_CHECKERBOARD_ROWS),
+  );
+  const [cbSquareSizeMm, setCbSquareSizeMm] = useState(
+    initialCheckerboardSquareMm(specInit),
+  );
+  const [cbPaperSize, setCbPaperSize] = useState<CheckerboardPaperSize>('letter');
+
+  const [chCols, setChCols] = useState(
+    String(isInitCharuco ? specInit.cols : DEFAULT_CHARUCO_COLS),
+  );
+  const [chRows, setChRows] = useState(
+    String(isInitCharuco ? specInit.rows : DEFAULT_CHARUCO_ROWS),
+  );
+  const [chSquareSizeMm, setChSquareSizeMm] = useState(initialCharucoSquareMm(specInit));
+  const [chMarkerSizeMm, setChMarkerSizeMm] = useState(initialCharucoMarkerMm(specInit));
+  const [chDictionary, setChDictionary] = useState<ArucoDictionaryId>(
+    isInitCharuco && specInit.aruco_dictionary && isArucoDictionaryId(specInit.aruco_dictionary)
+      ? specInit.aruco_dictionary
+      : DEFAULT_CHARUCO_DICT,
+  );
+  const [chLegacyPattern, setChLegacyPattern] = useState<boolean>(
+    isInitCharuco ? Boolean(specInit.legacy_pattern) : false,
+  );
+  const [chPaperSize, setChPaperSize] = useState<CharucoPaperSize>('letter');
+
+  const [ciCols, setCiCols] = useState(
+    String(isInitCircles ? specInit.cols : DEFAULT_CIRCLES_COLS),
+  );
+  const [ciRows, setCiRows] = useState(
+    String(isInitCircles ? specInit.rows : DEFAULT_CIRCLES_ROWS),
+  );
+  const [ciSpacingMm, setCiSpacingMm] = useState(initialCirclesSpacingMm(specInit));
+  const [ciDiameterMm, setCiDiameterMm] = useState(initialCirclesDiameterMm(specInit));
+  const [ciPaperSize, setCiPaperSize] = useState<CirclesGridPaperSize>('letter');
+
   const [distortionModel, setDistortionModel] = useState<DistortionModel>(
     camera.calibration_session.distortion_model ?? 'brown_conrady',
   );
@@ -195,17 +542,39 @@ export function CalibrationTab({
     const bs = camera.calibration_session.board_spec;
     if (bs) {
       setBoardType(bs.board_type);
-      setCols(String(bs.cols));
-      setRows(String(bs.rows));
-      setTagSizeM(String(bs.tag_size_m));
-      setSpacingRatio(String(bs.tag_spacing_ratio));
-      setFirstTagId(String(bs.first_tag_id));
+      if (bs.board_type === 'checkerboard') {
+        setCbCols(String(bs.cols));
+        setCbRows(String(bs.rows));
+        setCbSquareSizeMm(initialCheckerboardSquareMm(bs));
+      } else if (bs.board_type === 'charuco') {
+        setChCols(String(bs.cols));
+        setChRows(String(bs.rows));
+        setChSquareSizeMm(initialCharucoSquareMm(bs));
+        setChMarkerSizeMm(initialCharucoMarkerMm(bs));
+        if (bs.aruco_dictionary && isArucoDictionaryId(bs.aruco_dictionary)) {
+          setChDictionary(bs.aruco_dictionary);
+        }
+        setChLegacyPattern(Boolean(bs.legacy_pattern));
+      } else if (bs.board_type === 'asymmetric_circles') {
+        setCiCols(String(bs.cols));
+        setCiRows(String(bs.rows));
+        setCiSpacingMm(initialCirclesSpacingMm(bs));
+        setCiDiameterMm(initialCirclesDiameterMm(bs));
+      } else {
+        setAprilCols(String(bs.cols));
+        setAprilRows(String(bs.rows));
+        setTagSizeM(String(bs.tag_size_m ?? DEFAULT_CALIBRATION_TAG_SIZE_M));
+        setSpacingRatio(String(bs.tag_spacing_ratio ?? DEFAULT_TAG_SPACING_RATIO));
+        setFirstTagId(String(bs.first_tag_id ?? DEFAULT_FIRST_TAG_ID));
+      }
     }
     if (camera.calibration_session.distortion_model) {
       setDistortionModel(camera.calibration_session.distortion_model);
     }
+    setAutoCapture(false);
     setIoError(null);
     setIoNotice(null);
+    setIoNoticeSeverity('ok');
   }, [camera.stable_key]);
 
   const activeResKey =
@@ -216,13 +585,13 @@ export function CalibrationTab({
   const grid = flattenCoverageGrid(session.coverage_grid);
   const rotDeg = getCameraDisplayRotationDeg(camera.extrinsics);
 
-  const parsedCols = Math.max(
+  const parsedAprilCols = Math.max(
     MIN_BOARD_COLS,
-    Math.min(MAX_BOARD_COLS, Math.round(Number(cols) || DEFAULT_BOARD_COLS)),
+    Math.min(MAX_BOARD_COLS, Math.round(Number(aprilCols) || DEFAULT_BOARD_COLS)),
   );
-  const parsedRows = Math.max(
+  const parsedAprilRows = Math.max(
     MIN_BOARD_ROWS,
-    Math.min(MAX_BOARD_ROWS, Math.round(Number(rows) || DEFAULT_BOARD_ROWS)),
+    Math.min(MAX_BOARD_ROWS, Math.round(Number(aprilRows) || DEFAULT_BOARD_ROWS)),
   );
   const parsedTagM = Math.max(
     MIN_CALIBRATION_TAG_SIZE_M,
@@ -237,20 +606,116 @@ export function CalibrationTab({
     Math.min(MAX_SOLVER_TAG_ID, Math.round(Number(firstTagId) || DEFAULT_FIRST_TAG_ID)),
   );
 
-  const currentBoardSpec = {
-    board_type: boardType,
-    cols: boardType === 'single_tag' ? 1 : parsedCols,
-    rows: boardType === 'single_tag' ? 1 : parsedRows,
+  const parsedCbCols = Math.max(
+    MIN_CHECKERBOARD_DIM,
+    Math.min(MAX_CHECKERBOARD_DIM, Math.round(Number(cbCols) || DEFAULT_CHECKERBOARD_COLS)),
+  );
+  const parsedCbRows = Math.max(
+    MIN_CHECKERBOARD_DIM,
+    Math.min(MAX_CHECKERBOARD_DIM, Math.round(Number(cbRows) || DEFAULT_CHECKERBOARD_ROWS)),
+  );
+  const parsedCbSquareMm = Math.max(
+    MIN_CHECKERBOARD_SQUARE_SIZE_MM,
+    Math.min(
+      MAX_CHECKERBOARD_SQUARE_SIZE_MM,
+      Number(cbSquareSizeMm) || DEFAULT_CHECKERBOARD_SQUARE_SIZE_MM,
+    ),
+  );
+  const parsedCbSquareM = Number(
+    (parsedCbSquareMm / MM_PER_M).toFixed(SQUARE_SIZE_M_DECIMALS),
+  );
+
+  const parsedChCols = Math.max(
+    MIN_CHARUCO_DIM,
+    Math.min(MAX_CHARUCO_DIM, Math.round(Number(chCols) || DEFAULT_CHARUCO_COLS)),
+  );
+  const parsedChRows = Math.max(
+    MIN_CHARUCO_DIM,
+    Math.min(MAX_CHARUCO_DIM, Math.round(Number(chRows) || DEFAULT_CHARUCO_ROWS)),
+  );
+  const parsedChSquareMm = Math.max(
+    MIN_CHARUCO_SQUARE_SIZE_MM,
+    Math.min(
+      MAX_CHARUCO_SQUARE_SIZE_MM,
+      Number(chSquareSizeMm) || DEFAULT_CHARUCO_SQUARE_SIZE_MM,
+    ),
+  );
+  const parsedChSquareM = Number(
+    (parsedChSquareMm / MM_PER_M).toFixed(SQUARE_SIZE_M_DECIMALS),
+  );
+  const rawChMarkerMm = Number(chMarkerSizeMm);
+  const parsedChMarkerMm =
+    Number.isFinite(rawChMarkerMm) && rawChMarkerMm > 0
+      ? rawChMarkerMm
+      : DEFAULT_CHARUCO_MARKER_SIZE_MM;
+  const parsedChMarkerM = Number(
+    (parsedChMarkerMm / MM_PER_M).toFixed(SQUARE_SIZE_M_DECIMALS),
+  );
+  const chDictSpec = getArucoDictionary(chDictionary);
+  const chRequiredMarkers = Math.floor((parsedChCols * parsedChRows) / 2);
+  const chStartValid =
+    chRequiredMarkers <= chDictSpec.markerCount &&
+    parsedChMarkerM > 0 &&
+    parsedChMarkerM <= parsedChSquareM * MAX_CHARUCO_MARKER_RATIO + MARKER_RATIO_TOLERANCE;
+
+  const parsedCiCols = Math.max(
+    MIN_CIRCLES_COLS,
+    Math.min(MAX_CIRCLES_COLS, Math.round(Number(ciCols) || DEFAULT_CIRCLES_COLS)),
+  );
+  const parsedCiRows = Math.max(
+    MIN_CIRCLES_ROWS,
+    Math.min(MAX_CIRCLES_ROWS, Math.round(Number(ciRows) || DEFAULT_CIRCLES_ROWS)),
+  );
+  const parsedCiSpacingMm = Math.max(
+    MIN_CIRCLES_SPACING_MM,
+    Math.min(
+      MAX_CIRCLES_SPACING_MM,
+      Number(ciSpacingMm) || DEFAULT_CIRCLES_SPACING_MM,
+    ),
+  );
+  const parsedCiSpacingM = Number(
+    (parsedCiSpacingMm / MM_PER_M).toFixed(SQUARE_SIZE_M_DECIMALS),
+  );
+  const rawCiDiameterMm = Number(ciDiameterMm);
+  const parsedCiDiameterMm =
+    Number.isFinite(rawCiDiameterMm) && rawCiDiameterMm > 0
+      ? rawCiDiameterMm
+      : DEFAULT_CIRCLES_DIAMETER_MM;
+  const parsedCiDiameterM = Number(
+    (parsedCiDiameterMm / MM_PER_M).toFixed(SQUARE_SIZE_M_DECIMALS),
+  );
+
+  const currentAprilGridSpec = {
+    board_type: (boardType === 'single_tag' ? 'single_tag' : 'aprilgrid') as
+      | 'aprilgrid'
+      | 'single_tag',
+    cols: boardType === 'single_tag' ? 1 : parsedAprilCols,
+    rows: boardType === 'single_tag' ? 1 : parsedAprilRows,
     tag_size_m: parsedTagM,
     tag_spacing_ratio: boardType === 'single_tag' ? 0 : parsedSpacing,
     first_tag_id: parsedFirstId,
   };
+  const currentCheckerboardSpec: CheckerboardSvgSpec = {
+    cols: parsedCbCols,
+    rows: parsedCbRows,
+    square_size_m: parsedCbSquareM,
+    paper: cbPaperSize,
+  };
+  const paperFit = checkCheckerboardPaperFit(currentCheckerboardSpec, cbPaperSize);
+
   const lastBoardTagId =
-    currentBoardSpec.first_tag_id +
-    currentBoardSpec.cols * currentBoardSpec.rows -
+    currentAprilGridSpec.first_tag_id +
+    currentAprilGridSpec.cols * currentAprilGridSpec.rows -
     1;
   const svgOutOfRange =
-    currentBoardSpec.first_tag_id < 0 || lastBoardTagId > MAX_PRINTABLE_TAG_ID;
+    (boardType === 'aprilgrid' || boardType === 'single_tag') &&
+    (currentAprilGridSpec.first_tag_id < 0 || lastBoardTagId > MAX_PRINTABLE_TAG_ID);
+  const ciStartValid =
+    parsedCiDiameterM >= parsedCiSpacingM * MIN_CIRCLES_DIAMETER_RATIO - MARKER_RATIO_TOLERANCE &&
+    parsedCiDiameterM <= parsedCiSpacingM * MAX_CIRCLES_DIAMETER_RATIO + MARKER_RATIO_TOLERANCE;
+  const startBlockedByBoard =
+    (boardType === 'charuco' && !chStartValid) ||
+    (boardType === 'asymmetric_circles' && !ciStartValid);
   const existingCalibration = camera.calibrations?.[activeResKey];
 
   useEffect(() => {
@@ -319,6 +784,7 @@ export function CalibrationTab({
       a.download = `${safeName}-${targetResKey}-${format}.json`;
       a.click();
       URL.revokeObjectURL(url);
+      setIoNoticeSeverity('ok');
       setIoNotice(`Exported ${format} calibration JSON (${targetResKey}).`);
     } finally {
       setBusy(false);
@@ -335,20 +801,9 @@ export function CalibrationTab({
       const parsed = JSON.parse(text) as unknown;
       const res = await onImportJson(importFormat, parsed);
       if (res?.ok) {
-        const rmsLabel =
-          typeof res.calibration_record.reproj_error_px === 'number' &&
-          Number.isFinite(res.calibration_record.reproj_error_px) &&
-          res.calibration_record.reproj_error_px >= 0
-            ? `${res.calibration_record.reproj_error_px.toFixed(3)} px RMS`
-            : 'unknown RMS';
-        const warningSuffix =
-          res.quality_warning ||
-          (res.calibration_record.quality_label === 'Unknown'
-            ? 'Warning: RMS error is unknown — verify pose accuracy before competition.'
-            : '');
-        setIoNotice(
-          `Imported ${res.resolution} calibration (${res.calibration_record.distortion_model}, ${rmsLabel}).${warningSuffix ? ` ${warningSuffix}` : ''}`,
-        );
+        const notice = formatImportCalibrationNotice(res);
+        setIoNoticeSeverity(notice.severity);
+        setIoNotice(notice.message);
       }
     } catch (err) {
       setIoError(
@@ -362,267 +817,494 @@ export function CalibrationTab({
   const samples = session.samples ?? [];
 
   const liveDetected = Boolean(session.live_board_detected);
+  const liveDetectedRef = useRef(liveDetected);
+  liveDetectedRef.current = liveDetected;
   const liveTags = session.live_matched_tags ?? 0;
   const liveCorners = session.live_matched_corners ?? 0;
+  const activeBoardType: CalibrationBoardType = session.active
+    ? (session.board_spec?.board_type ?? boardType)
+    : boardType;
+  const activeCbCols =
+    session.active && session.board_spec?.board_type === 'checkerboard'
+      ? session.board_spec.cols
+      : parsedCbCols;
+  const activeCbRows =
+    session.active && session.board_spec?.board_type === 'checkerboard'
+      ? session.board_spec.rows
+      : parsedCbRows;
+  const expectedCbCorners = activeCbCols * activeCbRows;
+  const activeCiCols =
+    session.active && session.board_spec?.board_type === 'asymmetric_circles'
+      ? session.board_spec.cols
+      : parsedCiCols;
+  const activeCiRows =
+    session.active && session.board_spec?.board_type === 'asymmetric_circles'
+      ? session.board_spec.rows
+      : parsedCiRows;
+  const expectedCircleCenters = activeCiCols * activeCiRows;
+
+  // Auto-disable hands-free Auto-Capture if session stops, Match Lock activates, or coverage completes.
+  useEffect(() => {
+    if (
+      autoCapture &&
+      !shouldAutoCaptureRemainEnabled({
+        autoCaptureEnabled: autoCapture,
+        sessionActive: session.active,
+        disabled,
+        readyToSolve: session.ready_to_solve,
+      })
+    ) {
+      setAutoCapture(false);
+    }
+  }, [autoCapture, session.active, disabled, session.ready_to_solve]);
+
+  // Hands-free Auto-Capture timer (non-overlapping single-in-flight capture attempts on steady cooldown).
+  useEffect(() => {
+    if (
+      !shouldAutoCaptureRemainEnabled({
+        autoCaptureEnabled: autoCapture,
+        sessionActive: session.active,
+        disabled,
+        readyToSolve: session.ready_to_solve,
+      })
+    ) {
+      return;
+    }
+    const timerId = globalThis.setInterval(() => {
+      if (
+        !shouldTriggerAutoCapture({
+          autoCaptureEnabled: true,
+          sessionActive: true,
+          disabled,
+          busy: busyRef.current,
+          inFlight: autoCaptureInFlightRef.current,
+          readyToSolve: false,
+          liveBoardDetected: liveDetectedRef.current,
+        })
+      ) {
+        return;
+      }
+      autoCaptureInFlightRef.current = true;
+      void runAction(() => onCaptureRef.current()).finally(() => {
+        autoCaptureInFlightRef.current = false;
+      });
+    }, AUTO_CAPTURE_INTERVAL_MS);
+    return () => globalThis.clearInterval(timerId);
+  }, [autoCapture, session.active, disabled, session.ready_to_solve]);
+
+  const boardLegendText =
+    boardType === 'checkerboard'
+      ? 'Calibration Target Board (Checkerboard — Printable Paper)'
+      : boardType === 'charuco'
+        ? 'Calibration Target Board (ChArUco — Partial-Occlusion / OpenCV)'
+        : boardType === 'asymmetric_circles'
+          ? 'Calibration Target Board (Asymmetric Circles Grid — Defocus-Tolerant)'
+          : boardType === 'single_tag'
+            ? 'Calibration Target Board (Single AprilTag)'
+            : 'Calibration Target Board (AprilGrid tag36h11)';
+
+  const liveStatusTitle = (() => {
+    if (activeBoardType === 'checkerboard') {
+      return liveDetected
+        ? `Checkerboard detected (${liveCorners}/${expectedCbCorners} corners)`
+        : 'No checkerboard detected — hold printed pattern flat in view';
+    }
+    if (activeBoardType === 'charuco') {
+      return liveDetected
+        ? `ChArUco detected (${liveTags} ${liveTags === 1 ? 'marker' : 'markers'}, ${liveCorners} ${liveCorners === 1 ? 'corner' : 'corners'})`
+        : 'No ChArUco board detected — hold printed pattern in view';
+    }
+    if (activeBoardType === 'asymmetric_circles') {
+      return liveDetected
+        ? `Circles grid detected (${liveCorners}/${expectedCircleCenters} centers)`
+        : 'No circles grid detected — hold printed pattern flat in view';
+    }
+    return liveDetected
+      ? `Board detected: ${liveTags} ${liveTags === 1 ? 'tag' : 'tags'} / ${liveCorners} corners`
+      : 'No calibration board in view';
+  })();
+
+  const liveStatusDetail = (() => {
+    if (activeBoardType === 'checkerboard') {
+      return liveDetected
+        ? 'Hold the printed checkerboard steady and click Capture Sample.'
+        : `Keep all ${activeCbCols}×${activeCbRows} inner corners (${activeCbCols + 1}×${activeCbRows + 1} squares) clearly visible with even lighting and a clean white border.`;
+    }
+    if (activeBoardType === 'charuco') {
+      return liveDetected
+        ? 'Partial board views near image edges are supported — hold steady and click Capture Sample.'
+        : 'Show at least 6 interior ChArUco corners adjacent to decoded ArUco markers clearly inside the frame.';
+    }
+    if (activeBoardType === 'asymmetric_circles') {
+      return liveDetected
+        ? 'Hold the circles grid steady and click Capture Sample.'
+        : `Keep all ${activeCiCols}×${activeCiRows} (${expectedCircleCenters}) dark circles visible against a clean white surround.`;
+    }
+    return liveDetected
+      ? 'Hold the target steady and click Capture Sample.'
+      : `Show AprilGrid tag36h11 IDs ${currentAprilGridSpec.first_tag_id}–${
+          currentAprilGridSpec.first_tag_id +
+          currentAprilGridSpec.cols * currentAprilGridSpec.rows -
+          1
+        } clearly inside the frame.`;
+  })();
+
+  const fallbackGuidanceText =
+    activeBoardType === 'checkerboard'
+      ? 'Move checkerboard pattern to an uncovered zone and click Capture Sample.'
+      : activeBoardType === 'charuco'
+        ? 'Move ChArUco board to an uncovered zone (edges and corners welcome) and click Capture Sample.'
+        : activeBoardType === 'asymmetric_circles'
+          ? 'Move asymmetric circles grid to an uncovered zone and click Capture Sample.'
+          : 'Move AprilGrid board to an uncovered zone and click Capture Sample.';
 
   const boardConfigFieldset = (
     <fieldset className="fieldset-box">
-      <legend>Calibration Target Board (AprilGrid tag36h11)</legend>
+      <legend>{boardLegendText}</legend>
       <p className="field-hint">
-        Use a flat, rigid <strong>AprilGrid (tag36h11)</strong> board for accurate wide-angle lens distortion modeling (Brown-Conrady / Fisheye). Measure the black border square width after printing!
+        {boardType === 'checkerboard' ? (
+          <>
+            Print a <strong>standard paper checkerboard</strong> at 100% / Actual Size on US Letter or A4, verify the 100 mm ruler bar, and mount flat on rigid backing (foamcore or clipboard).
+          </>
+        ) : boardType === 'charuco' ? (
+          <>
+            Print an OpenCV-compatible <strong>ChArUco board</strong> for wide-angle / fisheye calibration — works even when part of the board extends past the image edge.
+          </>
+        ) : boardType === 'asymmetric_circles' ? (
+          <>
+            Print an OpenCV <strong>Asymmetric Circles Grid</strong> for sub-pixel blob centroid calibration that stays accurate even under slight lens defocus.
+          </>
+        ) : (
+          <>
+            Use a flat, rigid <strong>AprilGrid (tag36h11)</strong> board for accurate wide-angle lens distortion modeling (Brown-Conrady / Fisheye). Measure the black border square width after printing!
+          </>
+        )}
       </p>
 
-        <div className="grid-2">
-          <div className="field-group">
-            <label htmlFor={boardTypeId} className="field-label">
-              Target Type
-            </label>
-            <select
-              id={boardTypeId}
-              className="field-select"
-              value={boardType}
-              disabled={disabled || busy || session.active}
-              onChange={(e) =>
-                setBoardType(e.target.value as CalibrationBoardType)
-              }
-            >
-              <option value="aprilgrid">AprilGrid (Recommended)</option>
-              <option value="single_tag">Single Tag (Fallback)</option>
-            </select>
-          </div>
-
-          <div className="field-group">
-            <label htmlFor={distModelId} className="field-label">
-              Lens Distortion Model
-            </label>
-            <select
-              id={distModelId}
-              className="field-select"
-              value={distortionModel}
-              disabled={disabled || busy || session.active}
-              onChange={(e) =>
-                setDistortionModel(e.target.value as DistortionModel)
-              }
-            >
-              <option value="brown_conrady">Brown-Conrady (Standard / OV9281)</option>
-              <option value="kannala_brandt">Kannala-Brandt (Wide Fisheye)</option>
-              <option value="pinhole">Pinhole (Zero Distortion)</option>
-            </select>
-          </div>
+      <div className="grid-2">
+        <div className="field-group">
+          <label htmlFor={boardTypeId} className="field-label">
+            Target Board
+          </label>
+          <select
+            id={boardTypeId}
+            className="field-select"
+            value={boardType}
+            disabled={disabled || busy || session.active}
+            onChange={(e) =>
+              setBoardType(e.target.value as CalibrationBoardType)
+            }
+          >
+            <option value="aprilgrid">AprilGrid (Multi-Tag)</option>
+            <option value="checkerboard">Checkerboard (Printable Paper)</option>
+            <option value="charuco">ChArUco (Partial-Occlusion / OpenCV)</option>
+            <option value="asymmetric_circles">
+              Asymmetric Circles Grid (Defocus-Tolerant)
+            </option>
+            <option value="single_tag">Single AprilTag (Quick)</option>
+          </select>
         </div>
 
-        <div className="grid-3">
-          {boardType === 'aprilgrid' && (
-            <>
-              <div className="field-group">
-                <label htmlFor={colsId} className="field-label">
-                  Cols
-                </label>
-                <input
-                  id={colsId}
-                  type="number"
-                  min={MIN_BOARD_COLS}
-                  max={MAX_BOARD_COLS}
-                  step={1}
-                  className="field-input field-input-mono"
-                  value={cols}
-                  disabled={disabled || busy || session.active}
-                  onChange={(e) => setCols(e.target.value)}
-                />
-              </div>
+        <div className="field-group">
+          <label htmlFor={distModelId} className="field-label">
+            Lens Distortion Model
+          </label>
+          <select
+            id={distModelId}
+            className="field-select"
+            value={distortionModel}
+            disabled={disabled || busy || session.active}
+            onChange={(e) =>
+              setDistortionModel(e.target.value as DistortionModel)
+            }
+          >
+            <option value="brown_conrady">Brown-Conrady (Standard / OV9281)</option>
+            <option value="kannala_brandt">Kannala-Brandt (Wide Fisheye)</option>
+            <option value="pinhole">Pinhole (Zero Distortion)</option>
+          </select>
+        </div>
+      </div>
 
-              <div className="field-group">
-                <label htmlFor={rowsId} className="field-label">
-                  Rows
-                </label>
-                <input
-                  id={rowsId}
-                  type="number"
-                  min={MIN_BOARD_ROWS}
-                  max={MAX_BOARD_ROWS}
-                  step={1}
-                  className="field-input field-input-mono"
-                  value={rows}
-                  disabled={disabled || busy || session.active}
-                  onChange={(e) => setRows(e.target.value)}
-                />
-              </div>
-            </>
-          )}
+      {boardType === 'checkerboard' ? (
+        <CheckerboardConfigSection
+          cols={cbCols}
+          rows={cbRows}
+          squareSizeMm={cbSquareSizeMm}
+          paperSize={cbPaperSize}
+          parsedCols={parsedCbCols}
+          parsedRows={parsedCbRows}
+          parsedSquareMm={parsedCbSquareMm}
+          parsedSquareM={parsedCbSquareM}
+          paperFit={paperFit}
+          spec={currentCheckerboardSpec}
+          inputsDisabled={disabled || busy || session.active}
+          onChangeCols={setCbCols}
+          onChangeRows={setCbRows}
+          onChangeSquareSizeMm={setCbSquareSizeMm}
+          onChangePaperSize={setCbPaperSize}
+        />
+      ) : boardType === 'charuco' ? (
+        <CharucoConfigSection
+          cols={chCols}
+          rows={chRows}
+          squareSizeMm={chSquareSizeMm}
+          markerSizeMm={chMarkerSizeMm}
+          dictionary={chDictionary}
+          legacyPattern={chLegacyPattern}
+          paperSize={chPaperSize}
+          parsedCols={parsedChCols}
+          parsedRows={parsedChRows}
+          parsedSquareMm={parsedChSquareMm}
+          parsedSquareM={parsedChSquareM}
+          parsedMarkerMm={parsedChMarkerMm}
+          parsedMarkerM={parsedChMarkerM}
+          inputsDisabled={disabled || busy || session.active}
+          onChangeCols={setChCols}
+          onChangeRows={setChRows}
+          onChangeSquareSizeMm={setChSquareSizeMm}
+          onChangeMarkerSizeMm={setChMarkerSizeMm}
+          onChangeDictionary={setChDictionary}
+          onChangeLegacyPattern={setChLegacyPattern}
+          onChangePaperSize={setChPaperSize}
+        />
+      ) : boardType === 'asymmetric_circles' ? (
+        <AsymmetricCirclesConfigSection
+          cols={ciCols}
+          rows={ciRows}
+          spacingMm={ciSpacingMm}
+          diameterMm={ciDiameterMm}
+          paperSize={ciPaperSize}
+          parsedCols={parsedCiCols}
+          parsedRows={parsedCiRows}
+          parsedSpacingMm={parsedCiSpacingMm}
+          parsedSpacingM={parsedCiSpacingM}
+          parsedDiameterMm={parsedCiDiameterMm}
+          parsedDiameterM={parsedCiDiameterM}
+          inputsDisabled={disabled || busy || session.active}
+          onChangeCols={setCiCols}
+          onChangeRows={setCiRows}
+          onChangeSpacingMm={setCiSpacingMm}
+          onChangeDiameterMm={setCiDiameterMm}
+          onChangePaperSize={setCiPaperSize}
+        />
+      ) : (
+        <>
+          <div className="grid-3">
+            {boardType === 'aprilgrid' && (
+              <>
+                <div className="field-group">
+                  <label htmlFor={colsId} className="field-label">
+                    Cols
+                  </label>
+                  <input
+                    id={colsId}
+                    type="number"
+                    min={MIN_BOARD_COLS}
+                    max={MAX_BOARD_COLS}
+                    step={1}
+                    className="field-input field-input-mono"
+                    value={aprilCols}
+                    disabled={disabled || busy || session.active}
+                    onChange={(e) => setAprilCols(e.target.value)}
+                  />
+                </div>
 
-          <div className="field-group">
-            <label htmlFor={firstIdInput} className="field-label">
-              First Tag ID
-            </label>
-            <input
-              id={firstIdInput}
-              type="number"
-              min={MIN_FIRST_TAG_ID}
-              max={MAX_SOLVER_TAG_ID}
-              step={1}
-              className="field-input field-input-mono"
-              value={firstTagId}
-              disabled={disabled || busy || session.active}
-              onChange={(e) => setFirstTagId(e.target.value)}
-            />
-          </div>
+                <div className="field-group">
+                  <label htmlFor={rowsId} className="field-label">
+                    Rows
+                  </label>
+                  <input
+                    id={rowsId}
+                    type="number"
+                    min={MIN_BOARD_ROWS}
+                    max={MAX_BOARD_ROWS}
+                    step={1}
+                    className="field-input field-input-mono"
+                    value={aprilRows}
+                    disabled={disabled || busy || session.active}
+                    onChange={(e) => setAprilRows(e.target.value)}
+                  />
+                </div>
+              </>
+            )}
 
-          <div className="field-group">
-            <label htmlFor={tagSizeId} className="field-label">
-              Tag Size (m)
-            </label>
-            <span className="field-hint mono">
-              {(parsedTagM * MM_PER_M).toFixed(1)} mm square
-            </span>
-            <input
-              id={tagSizeId}
-              type="number"
-              min={MIN_CALIBRATION_TAG_SIZE_M}
-              max={MAX_CALIBRATION_TAG_SIZE_M}
-              step={CALIBRATION_TAG_SIZE_STEP_M}
-              className="field-input field-input-mono"
-              value={tagSizeM}
-              disabled={disabled || busy || session.active}
-              onChange={(e) => setTagSizeM(e.target.value)}
-            />
-          </div>
-
-          {boardType === 'aprilgrid' && (
             <div className="field-group">
-              <label htmlFor={spacingId} className="field-label">
-                Spacing Ratio
+              <label htmlFor={firstIdInput} className="field-label">
+                First Tag ID
               </label>
-              <span className="field-hint mono">
-                Gap {(parsedTagM * parsedSpacing * MM_PER_M).toFixed(1)} mm
-              </span>
               <input
-                id={spacingId}
+                id={firstIdInput}
                 type="number"
-                min={MIN_TAG_SPACING_RATIO}
-                max={MAX_TAG_SPACING_RATIO}
-                step={TAG_SPACING_STEP}
+                min={MIN_FIRST_TAG_ID}
+                max={MAX_SOLVER_TAG_ID}
+                step={1}
                 className="field-input field-input-mono"
-                value={spacingRatio}
+                value={firstTagId}
                 disabled={disabled || busy || session.active}
-                onChange={(e) => setSpacingRatio(e.target.value)}
+                onChange={(e) => setFirstTagId(e.target.value)}
               />
             </div>
-          )}
-        </div>
 
-        {svgOutOfRange && (
-          <div className="alert-banner alert-banner-warn" role="status">
-            <span className="alert-icon">
-              <IconAlertTriangle size={18} />
-            </span>
-            <div className="alert-body">
-              <span className="alert-title">
-                Printable SVG Limited to tag36h11 IDs 0–{MAX_PRINTABLE_TAG_ID}
+            <div className="field-group">
+              <label htmlFor={tagSizeId} className="field-label">
+                Tag Size (m)
+              </label>
+              <span className="field-hint mono">
+                {(parsedTagM * MM_PER_M).toFixed(1)} mm square
               </span>
-              <p className="alert-detail">
-                This board uses IDs {currentBoardSpec.first_tag_id}–{lastBoardTagId}. Solver sessions still support IDs {MIN_FIRST_TAG_ID}–{MAX_SOLVER_TAG_ID}, but SVG download/print is disabled above ID {MAX_PRINTABLE_TAG_ID} to prevent emitting wrong tag patterns.
-              </p>
+              <input
+                id={tagSizeId}
+                type="number"
+                min={MIN_CALIBRATION_TAG_SIZE_M}
+                max={MAX_CALIBRATION_TAG_SIZE_M}
+                step={CALIBRATION_TAG_SIZE_STEP_M}
+                className="field-input field-input-mono"
+                value={tagSizeM}
+                disabled={disabled || busy || session.active}
+                onChange={(e) => setTagSizeM(e.target.value)}
+              />
             </div>
-          </div>
-        )}
 
-        <div className="row-wrap">
-          <button
-            type="button"
-            className="btn btn-compact"
-            disabled={svgOutOfRange}
-            onClick={() => downloadAprilGridSvg(currentBoardSpec)}
-          >
-            <IconDownload size={15} />
-            <span>Download AprilGrid SVG Target</span>
-          </button>
-          <button
-            type="button"
-            className="btn btn-compact"
-            disabled={svgOutOfRange}
-            onClick={() => printAprilGridSvg(currentBoardSpec)}
-          >
-            <IconPrinter size={15} />
-            <span>Print Target (100% Scale)</span>
-          </button>
-        </div>
-      </fieldset>
+            {boardType === 'aprilgrid' && (
+              <div className="field-group">
+                <label htmlFor={spacingId} className="field-label">
+                  Spacing Ratio
+                </label>
+                <span className="field-hint mono">
+                  Gap {(parsedTagM * parsedSpacing * MM_PER_M).toFixed(1)} mm
+                </span>
+                <input
+                  id={spacingId}
+                  type="number"
+                  min={MIN_TAG_SPACING_RATIO}
+                  max={MAX_TAG_SPACING_RATIO}
+                  step={TAG_SPACING_STEP}
+                  className="field-input field-input-mono"
+                  value={spacingRatio}
+                  disabled={disabled || busy || session.active}
+                  onChange={(e) => setSpacingRatio(e.target.value)}
+                />
+              </div>
+            )}
+          </div>
+
+          {svgOutOfRange && (
+            <div className="alert-banner alert-banner-warn" role="status">
+              <span className="alert-icon">
+                <IconAlertTriangle size={18} />
+              </span>
+              <div className="alert-body">
+                <span className="alert-title">
+                  Printable SVG Limited to tag36h11 IDs 0–{MAX_PRINTABLE_TAG_ID}
+                </span>
+                <p className="alert-detail">
+                  This board uses IDs {currentAprilGridSpec.first_tag_id}–{lastBoardTagId}. Solver sessions still support IDs {MIN_FIRST_TAG_ID}–{MAX_SOLVER_TAG_ID}, but SVG download/print is disabled above ID {MAX_PRINTABLE_TAG_ID} to prevent emitting wrong tag patterns.
+                </p>
+              </div>
+            </div>
+          )}
+
+          <div className="row-wrap">
+            <button
+              type="button"
+              className="btn btn-compact"
+              disabled={svgOutOfRange}
+              onClick={() => downloadAprilGridSvg(currentAprilGridSpec)}
+            >
+              <IconDownload size={15} />
+              <span>Download AprilGrid SVG Target</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-compact"
+              disabled={svgOutOfRange}
+              onClick={() => printAprilGridSvg(currentAprilGridSpec)}
+            >
+              <IconPrinter size={15} />
+              <span>Print Target (100% Scale)</span>
+            </button>
+          </div>
+        </>
+      )}
+    </fieldset>
   );
 
   const sessionFieldset = (
     <fieldset className="fieldset-box">
       <legend>Guided Step-by-Step Lens Calibration</legend>
-        <p className="field-hint">
-          Hold your printed AprilGrid target in front of <strong>{camera.name}</strong> and fill all 9 image zones at near, mid, and far distances with 25–35 deg board tilt.
-        </p>
+      <p className="field-hint">
+        {activeBoardType === 'checkerboard' ? (
+          <>
+            Hold your printed checkerboard target flat in front of <strong>{camera.name}</strong> and fill all 9 image zones at near, mid, and far distances with 25–35 deg board tilt.
+          </>
+        ) : activeBoardType === 'charuco' ? (
+          <>
+            Hold your printed ChArUco target in front of <strong>{camera.name}</strong> and fill all 9 image zones (partial edge views OK) at near, mid, and far distances with 25–35 deg tilt.
+          </>
+        ) : activeBoardType === 'asymmetric_circles' ? (
+          <>
+            Hold your printed asymmetric circles grid flat in front of <strong>{camera.name}</strong> and fill all 9 image zones at near, mid, and far distances with 25–35 deg tilt.
+          </>
+        ) : (
+          <>
+            Hold your printed AprilGrid target in front of <strong>{camera.name}</strong> and fill all 9 image zones at near, mid, and far distances with 25–35 deg board tilt.
+          </>
+        )}
+      </p>
 
-        {session.error && (
-          <div className="alert-banner alert-banner-fault" role="alert">
+      {session.error && (
+        <div className="alert-banner alert-banner-fault" role="alert">
+          <span className="alert-icon">
+            <IconAlertTriangle size={18} />
+          </span>
+          <div className="alert-body">
+            <span className="alert-title">Calibration Error</span>
+            <p className="alert-detail">{session.error}</p>
+          </div>
+        </div>
+      )}
+
+      {session.active ? (
+        <div className="stack-md">
+          <div className="row-between">
+            <StatusBadge
+              severity={session.ready_to_solve ? 'ok' : 'primary'}
+              label={`Calibrating ${session.resolution_key || activeResKey}`}
+            />
+            <span className="mono">
+              <strong>{session.samples_captured}</strong> / {session.min_samples} samples
+            </span>
+          </div>
+
+          {/* Real-time live board detection feedback right above Capture */}
+          <div
+            className={`alert-banner ${
+              liveDetected ? 'alert-banner-ok' : 'alert-banner-warn'
+            }`}
+            role="status"
+            aria-live="polite"
+          >
             <span className="alert-icon">
-              <IconAlertTriangle size={18} />
+              {liveDetected ? (
+                <IconCheckCircle size={18} />
+              ) : (
+                <IconAlertTriangle size={18} />
+              )}
             </span>
             <div className="alert-body">
-              <span className="alert-title">Calibration Error</span>
-              <p className="alert-detail">{session.error}</p>
+              <span className="alert-title">{liveStatusTitle}</span>
+              <p className="alert-detail">{liveStatusDetail}</p>
             </div>
           </div>
-        )}
 
-        {session.active ? (
-          <div className="stack-md">
-            <div className="row-between">
-              <StatusBadge
-                severity={session.ready_to_solve ? 'ok' : 'primary'}
-                label={`Calibrating ${session.resolution_key || activeResKey}`}
-              />
-              <span className="mono">
-                <strong>{session.samples_captured}</strong> / {session.min_samples} samples
+          <div className="cal-instruction-box" role="status" aria-live="polite">
+            <div className="row-wrap">
+              <IconCrosshair size={18} />
+              <span>
+                Next step: {session.guidance || fallbackGuidanceText}
               </span>
             </div>
-
-            {/* Real-time live board detection feedback right above Capture */}
-            <div
-              className={`alert-banner ${
-                liveDetected ? 'alert-banner-ok' : 'alert-banner-warn'
-              }`}
-              role="status"
-              aria-live="polite"
-            >
-              <span className="alert-icon">
-                {liveDetected ? (
-                  <IconCheckCircle size={18} />
-                ) : (
-                  <IconAlertTriangle size={18} />
-                )}
-              </span>
-              <div className="alert-body">
-                <span className="alert-title">
-                  {liveDetected
-                    ? `Board detected: ${liveTags} ${liveTags === 1 ? 'tag' : 'tags'} / ${liveCorners} corners`
-                    : 'No calibration board in view'}
-                </span>
-                <p className="alert-detail">
-                  {liveDetected
-                    ? 'Hold the target steady and click Capture Sample.'
-                    : `Show AprilGrid tag36h11 IDs ${currentBoardSpec.first_tag_id}–${
-                        currentBoardSpec.first_tag_id +
-                        currentBoardSpec.cols * currentBoardSpec.rows -
-                        1
-                      } clearly inside the frame.`}
-                </p>
-              </div>
-            </div>
-
-            <div className="cal-instruction-box" role="status" aria-live="polite">
-              <div className="row-wrap">
-                <IconCrosshair size={18} />
-                <span>
-                  Next step:{' '}
-                  {session.guidance ||
-                    'Move AprilGrid board to an uncovered zone and click Capture Sample.'}
-                </span>
-              </div>
-            </div>
+          </div>
 
             {/* Live 3x3 spatial coverage grid */}
             <div className="stack-sm">
@@ -700,9 +1382,19 @@ export function CalibrationTab({
               </button>
               <button
                 type="button"
+                className={`btn${autoCapture ? ' btn-primary' : ''}`}
+                aria-pressed={autoCapture}
+                disabled={disabled || busy || session.ready_to_solve}
+                onClick={() => setAutoCapture((prev) => !prev)}
+              >
+                {autoCapture ? 'Auto-Capture: ON' : 'Auto-Capture'}
+              </button>
+              <button
+                type="button"
                 className="btn btn-primary"
                 disabled={disabled || busy || !session.ready_to_solve}
                 onClick={() => {
+                  setAutoCapture(false);
                   if (existingCalibration) {
                     setConfirmOverwriteOpen(true);
                   } else {
@@ -716,11 +1408,21 @@ export function CalibrationTab({
                 type="button"
                 className="btn"
                 disabled={disabled || busy}
-                onClick={() => void runAction(onCancel)}
+                onClick={() => {
+                  setAutoCapture(false);
+                  void runAction(onCancel);
+                }}
               >
                 Cancel
               </button>
             </div>
+            {autoCapture && (
+              <p className="field-hint" role="status" aria-live="polite">
+                Auto-capture active — hold steady in each zone (
+                {(AUTO_CAPTURE_INTERVAL_MS / MS_PER_S).toFixed(1)} s interval; duplicate
+                poses are skipped automatically).
+              </p>
+            )}
           </div>
         ) : (
           <div className="stack-sm">
@@ -728,13 +1430,33 @@ export function CalibrationTab({
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={disabled || busy}
+                disabled={disabled || busy || startBlockedByBoard}
                 onClick={() =>
                   void runAction(() =>
-                    onStart({
-                      ...currentBoardSpec,
-                      distortion_model: distortionModel,
-                    }),
+                    onStart(
+                      buildCalibrationStartPayload({
+                        boardType,
+                        aprilCols: parsedAprilCols,
+                        aprilRows: parsedAprilRows,
+                        tagSizeM: parsedTagM,
+                        spacingRatio: parsedSpacing,
+                        firstTagId: parsedFirstId,
+                        cbCols: parsedCbCols,
+                        cbRows: parsedCbRows,
+                        cbSquareSizeMm: parsedCbSquareMm,
+                        charucoCols: parsedChCols,
+                        charucoRows: parsedChRows,
+                        charucoSquareSizeMm: parsedChSquareMm,
+                        charucoMarkerSizeMm: parsedChMarkerMm,
+                        charucoDictionary: chDictionary,
+                        charucoLegacyPattern: chLegacyPattern,
+                        circlesCols: parsedCiCols,
+                        circlesRows: parsedCiRows,
+                        circlesSpacingMm: parsedCiSpacingMm,
+                        circlesDiameterMm: parsedCiDiameterMm,
+                        distortionModel,
+                      }),
+                    ),
                   )
                 }
               >
@@ -795,11 +1517,9 @@ export function CalibrationTab({
                           />
                         </td>
                         <td data-label="Reproj (px)" className="mono">
-                          {typeof s.reproj_error_px === 'number' &&
-                          Number.isFinite(s.reproj_error_px) &&
-                          s.reproj_error_px >= 0
-                            ? `${s.reproj_error_px.toFixed(3)} px`
-                            : 'Pending'}
+                          {formatCalibrationRms(s.reproj_error_px, {
+                            unknownLabel: 'Pending',
+                          })}
                         </td>
                         <td data-label="Action">
                           <button
@@ -827,17 +1547,24 @@ export function CalibrationTab({
         {/* Post-solve Verdict Card */}
         {session.last_reproj_error_px !== null && session.last_quality_label && (() => {
           const applyRejected = session.applied_to_config === false;
-          const isFault =
-            applyRejected || session.last_quality_label === 'Poor';
+          const effectiveQuality = resolveCalibrationQuality({
+            quality_label: session.last_quality_label,
+            reproj_error_px: session.last_reproj_error_px,
+            held_out_reproj_error_px: session.held_out_reproj_error_px,
+          });
+          const formattedTrainRms = formatCalibrationRms(
+            session.last_reproj_error_px,
+          );
+          const isFault = applyRejected || effectiveQuality === 'Poor';
           const bannerClass = isFault
             ? 'alert-banner-fault'
-            : session.last_quality_label === 'Fair'
-              ? 'alert-banner-warn'
-              : 'alert-banner-ok';
+            : effectiveQuality === 'Good'
+              ? 'alert-banner-ok'
+              : 'alert-banner-warn';
           return (
             <div className={`alert-banner ${bannerClass}`} role={isFault ? 'alert' : 'status'}>
               <span className="alert-icon">
-                {!applyRejected && session.last_quality_label === 'Good' ? (
+                {!applyRejected && effectiveQuality === 'Good' ? (
                   <IconCheckCircle size={18} />
                 ) : (
                   <IconAlertTriangle size={18} />
@@ -845,15 +1572,15 @@ export function CalibrationTab({
               </span>
               <div className="alert-body">
                 <span className="alert-title">
-                  Last Solve Result: {session.last_reproj_error_px.toFixed(3)} px —{' '}
-                  {session.last_quality_label.toUpperCase()}
+                  Last Solve Result: {formattedTrainRms} —{' '}
+                  {effectiveQuality.toUpperCase()}
                   {applyRejected ? ' (NOT APPLIED TO ACTIVE CONFIG)' : ''}
                 </span>
                 <table className="readback-table" style={{marginBlock: '6px'}}>
                   <tbody>
                     <tr>
                       <th scope="row">Training RMS</th>
-                      <td className="mono">{session.last_reproj_error_px.toFixed(3)} px</td>
+                      <td className="mono">{formattedTrainRms}</td>
                       <th scope="row">Held-Out CV RMS</th>
                       <td className="mono">{formatHeldOutRms(session.held_out_reproj_error_px)}</td>
                     </tr>
@@ -883,12 +1610,14 @@ export function CalibrationTab({
                 )}
                 <p className="alert-detail">
                   {applyRejected
-                    ? `Re-run calibration with a multi-tag AprilGrid covering all ${CALIBRATION_GRID_CELLS} zones and varied tilt before using this camera for pose.`
-                    : session.last_quality_label === 'Good'
+                    ? `Re-run calibration with a multi-point board (AprilGrid or Checkerboard) covering all ${CALIBRATION_GRID_CELLS} zones and varied tilt before using this camera for pose.`
+                    : effectiveQuality === 'Good'
                       ? `Reprojection error < ${GOOD_CALIBRATION_RMS_PX.toFixed(2)} px. Click Save to Mac mini above so this calibration persists across power cycles.`
-                      : session.last_quality_label === 'Fair'
-                        ? `Reprojection error ${GOOD_CALIBRATION_RMS_PX.toFixed(2)}–${POOR_CALIBRATION_RMS_PX.toFixed(2)} px. Usable, or re-run with steadier AprilGrid captures near image corners.`
-                        : `Reprojection error >= ${POOR_CALIBRATION_RMS_PX.toFixed(2)} px. Check printed board scale (100% size), lighting, and cover all ${CALIBRATION_GRID_CELLS} zones before a match.`}
+                      : effectiveQuality === 'Fair'
+                        ? `Reprojection error ${GOOD_CALIBRATION_RMS_PX.toFixed(2)}–${POOR_CALIBRATION_RMS_PX.toFixed(2)} px. Usable, or re-run with steadier captures near image corners.`
+                        : effectiveQuality === 'Unknown'
+                          ? 'Reprojection RMS is unknown — verify pose accuracy before competition.'
+                          : `Reprojection error >= ${POOR_CALIBRATION_RMS_PX.toFixed(2)} px. Check printed board scale (100% size), lighting, and cover all ${CALIBRATION_GRID_CELLS} zones before a match.`}
                 </p>
                 {session.per_view_errors_px && session.per_view_errors_px.length > 0 && (
                   <div className="stack-sm" style={{marginBlockStart: '6px'}}>
@@ -1056,9 +1785,18 @@ export function CalibrationTab({
           </div>
         )}
         {ioNotice && (
-          <div className="alert-banner alert-banner-ok" role="status">
+          <div
+            className={`alert-banner ${
+              ioNoticeSeverity === 'warn' ? 'alert-banner-warn' : 'alert-banner-ok'
+            }`}
+            role="status"
+          >
             <span className="alert-icon">
-              <IconCheckCircle size={16} />
+              {ioNoticeSeverity === 'warn' ? (
+                <IconAlertTriangle size={16} />
+              ) : (
+                <IconCheckCircle size={16} />
+              )}
             </span>
             <p className="alert-detail">{ioNotice}</p>
           </div>
@@ -1093,12 +1831,11 @@ export function CalibrationTab({
               ) : (
                 calEntries.map(([resKey, entry]) => {
                   const isActive = resKey === activeResKey;
-                  const heldOutStr =
-                    typeof entry.held_out_reproj_error_px === 'number' &&
-                    Number.isFinite(entry.held_out_reproj_error_px) &&
-                    entry.held_out_reproj_error_px >= 0
-                      ? `${entry.held_out_reproj_error_px.toFixed(3)} px`
-                      : '—';
+                  const effectiveQuality = resolveCalibrationQuality(entry);
+                  const heldOutStr = formatCalibrationRms(
+                    entry.held_out_reproj_error_px,
+                    {unknownLabel: '—'},
+                  );
                   const hasUnc = hasSchurUncertainty(entry);
                   return (
                     <tr key={resKey} className={isActive ? 'row-active' : undefined}>
@@ -1107,12 +1844,7 @@ export function CalibrationTab({
                         {isActive && ' (Active)'}
                       </th>
                       <td data-label="Train / CV RMS" className="mono">
-                        {typeof entry.reproj_error_px === 'number' &&
-                        Number.isFinite(entry.reproj_error_px) &&
-                        entry.reproj_error_px >= 0
-                          ? `${entry.reproj_error_px.toFixed(3)} px`
-                          : 'unknown'}{' '}
-                        / {heldOutStr}
+                        {formatCalibrationRms(entry.reproj_error_px)} / {heldOutStr}
                       </td>
                       <td
                         data-label="Schur Unc."
@@ -1136,8 +1868,8 @@ export function CalibrationTab({
                       </td>
                       <td data-label="Verdict">
                         <StatusBadge
-                          severity={verdictSeverity(entry.quality_label)}
-                          label={entry.quality_label.toUpperCase()}
+                          severity={verdictSeverity(effectiveQuality)}
+                          label={effectiveQuality.toUpperCase()}
                         />
                       </td>
                       <td data-label="fx / fy" className="mono">
@@ -1166,14 +1898,17 @@ export function CalibrationTab({
         <div className="modal-body">
           <p className="alert-detail">
             Camera <strong>{camera.name}</strong> already has a saved{' '}
-            <strong>{existingCalibration?.quality_label ?? ''}</strong> calibration for{' '}
-            <code>{activeResKey}</code> (
+            <strong>
+              {existingCalibration
+                ? resolveCalibrationQuality(existingCalibration)
+                : ''}
+            </strong>{' '}
+            calibration for <code>{activeResKey}</code> (
             {existingCalibration
-              ? typeof existingCalibration.reproj_error_px === 'number' &&
-                Number.isFinite(existingCalibration.reproj_error_px) &&
-                existingCalibration.reproj_error_px >= 0
-                ? `${existingCalibration.reproj_error_px.toFixed(3)} px RMS`
-                : 'unknown RMS'
+              ? formatCalibrationRms(existingCalibration.reproj_error_px, {
+                  suffix: ' px RMS',
+                  unknownLabel: 'unknown RMS',
+                })
               : ''}
             ). Solving will replace it in RAM.
           </p>

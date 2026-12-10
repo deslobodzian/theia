@@ -1,5 +1,28 @@
 import {useEffect, useId, useRef, useState} from 'react';
-import {clampMaxHamming, MAX_HAMMING_BITS, type CameraConfigPatch, type CameraState} from '../types';
+import {
+  clampCpuThreads,
+  clampDecisionMargin,
+  clampMaxHamming,
+  clampMinTagPx,
+  clampQuadDecimate,
+  clampQuadSigmaPx,
+  MAX_CPU_THREADS,
+  MAX_DECISION_MARGIN,
+  MAX_HAMMING_BITS,
+  MAX_QUAD_DECIMATE,
+  MAX_QUAD_SIGMA_PX,
+  MAX_TAG_SIZE_PX,
+  MIN_CPU_THREADS,
+  MIN_DECISION_MARGIN,
+  MIN_HAMMING_BITS,
+  MIN_QUAD_DECIMATE,
+  MIN_QUAD_SIGMA_PX,
+  MIN_TAG_SIZE_PX,
+  QUAD_DECIMATE_STEP,
+  QUAD_SIGMA_STEP_PX,
+  type CameraConfigPatch,
+  type CameraState,
+} from '../types';
 import {IconAlertTriangle} from './Icons';
 
 interface DetectionTabProps {
@@ -8,12 +31,17 @@ interface DetectionTabProps {
   onUpdateConfig: (patch: CameraConfigPatch) => Promise<void>;
 }
 
-// AprilTag detector UI slider bounds (matches core/pipeline.cc validation limits).
-const MIN_QUAD_DECIMATE = 1;
-const MAX_QUAD_DECIMATE = 8;
-const QUAD_DECIMATE_STEP = 0.5;
-const MIN_DECISION_MARGIN = 0;
-const MAX_DECISION_MARGIN = 200;
+const GPU_PIPELINE_MODES = [
+  {value: 'dense', label: 'Dense AprilTag3 (Full-Frame)'},
+  {value: 'sparse', label: 'Sparse Megakernel (Low Power)'},
+] as const;
+
+const GPU_ROI_MODES = [
+  {value: 'auto_tile', label: 'Auto Tile Filter (Default)'},
+  {value: 'direct_esm', label: 'Direct ESM Tracking'},
+  {value: 'temporal', label: 'Temporal Tracking'},
+  {value: 'disabled', label: 'Disabled (Full Frame)'},
+] as const;
 
 const BACKENDS = [
   {
@@ -62,20 +90,47 @@ export function DetectionTab({
   const hammingId = useId();
   const edgeId = useId();
   const photoId = useId();
+  const gpuPipelineId = useId();
+  const gpuRoiId = useId();
+  const minTagPxId = useId();
+  const quadSigmaId = useId();
+  const cpuThreadsId = useId();
+  const contig3BitId = useId();
 
   const [busy, setBusy] = useState(false);
   const det = camera.detector;
-  const [decimateDraft, setDecimateDraft] = useState(det.quad_decimate);
-  const [marginDraft, setMarginDraft] = useState(det.min_decision_margin);
-  const [hammingDraft, setHammingDraft] = useState(clampMaxHamming(det.max_hamming));
-  const draggingRef = useRef<'decimate' | 'margin' | 'hamming' | null>(null);
+  const [decimateDraft, setDecimateDraft] = useState(() =>
+    clampQuadDecimate(det.quad_decimate),
+  );
+  const [marginDraft, setMarginDraft] = useState(() =>
+    clampDecisionMargin(det.min_decision_margin),
+  );
+  const [hammingDraft, setHammingDraft] = useState(() =>
+    clampMaxHamming(det.max_hamming),
+  );
+  const [minTagPxDraft, setMinTagPxDraft] = useState(() =>
+    clampMinTagPx(det.min_tag_px),
+  );
+  const [quadSigmaDraft, setQuadSigmaDraft] = useState(() =>
+    clampQuadSigmaPx(det.quad_sigma),
+  );
+  const [cpuThreadsDraft, setCpuThreadsDraft] = useState(() =>
+    clampCpuThreads(det.cpu_threads),
+  );
+  const draggingRef = useRef<
+    'decimate' | 'margin' | 'hamming' | 'min_tag_px' | 'quad_sigma' | 'cpu_threads' | null
+  >(null);
 
   useEffect(() => {
-    if (draggingRef.current !== 'decimate') setDecimateDraft(det.quad_decimate);
+    if (draggingRef.current !== 'decimate') {
+      setDecimateDraft(clampQuadDecimate(det.quad_decimate));
+    }
   }, [camera.stable_key, det.quad_decimate]);
 
   useEffect(() => {
-    if (draggingRef.current !== 'margin') setMarginDraft(det.min_decision_margin);
+    if (draggingRef.current !== 'margin') {
+      setMarginDraft(clampDecisionMargin(det.min_decision_margin));
+    }
   }, [camera.stable_key, det.min_decision_margin]);
 
   useEffect(() => {
@@ -83,6 +138,24 @@ export function DetectionTab({
       setHammingDraft(clampMaxHamming(det.max_hamming));
     }
   }, [camera.stable_key, det.max_hamming]);
+
+  useEffect(() => {
+    if (draggingRef.current !== 'min_tag_px') {
+      setMinTagPxDraft(clampMinTagPx(det.min_tag_px));
+    }
+  }, [camera.stable_key, det.min_tag_px]);
+
+  useEffect(() => {
+    if (draggingRef.current !== 'quad_sigma') {
+      setQuadSigmaDraft(clampQuadSigmaPx(det.quad_sigma));
+    }
+  }, [camera.stable_key, det.quad_sigma]);
+
+  useEffect(() => {
+    if (draggingRef.current !== 'cpu_threads') {
+      setCpuThreadsDraft(clampCpuThreads(det.cpu_threads));
+    }
+  }, [camera.stable_key, det.cpu_threads]);
 
   async function patchDet(partial: Partial<CameraState['detector']>) {
     setBusy(true);
@@ -271,7 +344,7 @@ export function DetectionTab({
             id={hammingId}
             type="range"
             className="field-range"
-            min={0}
+            min={MIN_HAMMING_BITS}
             max={MAX_HAMMING_BITS}
             step={1}
             value={hammingDraft}
@@ -340,6 +413,229 @@ export function DetectionTab({
           </span>
         </div>
       </fieldset>
+
+      <details className="advanced-disclosure">
+        <summary className="advanced-disclosure-summary">
+          Advanced Detector Settings
+        </summary>
+        <div className="advanced-disclosure-body stack-md">
+          <div className="grid-2">
+            <div className="field-group">
+              <label htmlFor={gpuPipelineId} className="field-label">
+                GPU Pipeline Mode
+              </label>
+              <span className="field-hint">
+                Metal GPU quad extraction mode (ignored on CPU backend).
+              </span>
+              <select
+                id={gpuPipelineId}
+                name="gpu_pipeline_mode"
+                className="field-select"
+                value={det.gpu_pipeline_mode}
+                disabled={disabled || busy}
+                onChange={(e) =>
+                  void patchDet({gpu_pipeline_mode: e.target.value})
+                }
+              >
+                {GPU_PIPELINE_MODES.map((m) => (
+                  <option key={m.value} value={m.value}>
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="field-group">
+              <label htmlFor={gpuRoiId} className="field-label">
+                GPU ROI / Tracking Mode
+              </label>
+              <span className="field-hint">
+                Controls Metal tile filtering and frame-to-frame tag tracking (ignored on CPU backend).
+              </span>
+              <select
+                id={gpuRoiId}
+                name="gpu_roi_mode"
+                className="field-select"
+                value={det.gpu_roi_mode}
+                disabled={disabled || busy}
+                onChange={(e) => void patchDet({gpu_roi_mode: e.target.value})}
+              >
+                {GPU_ROI_MODES.map((m) => (
+                  <option key={m.value} value={m.value}>
+                    {m.label}
+                  </option>
+                ))}
+                {det.gpu_roi_mode === 'external' && (
+                  <option value="external">External Mask</option>
+                )}
+              </select>
+            </div>
+          </div>
+
+          <div className="field-group">
+            <div className="field-label">
+              <label htmlFor={minTagPxId}>Min Tag Size (px)</label>
+              <output htmlFor={minTagPxId} className="mono">
+                {minTagPxDraft} px
+              </output>
+            </div>
+            <span className="field-hint">
+              Rejects tiny distant tag quads smaller than this edge length ({MIN_TAG_SIZE_PX}–{MAX_TAG_SIZE_PX} px).
+            </span>
+            <input
+              id={minTagPxId}
+              name="min_tag_px"
+              type="range"
+              className="field-range"
+              min={MIN_TAG_SIZE_PX}
+              max={MAX_TAG_SIZE_PX}
+              step={1}
+              value={minTagPxDraft}
+              disabled={disabled}
+              onPointerDown={() => {
+                draggingRef.current = 'min_tag_px';
+              }}
+              onChange={(e) =>
+                setMinTagPxDraft(clampMinTagPx(Number(e.target.value)))
+              }
+              onPointerUp={() => {
+                draggingRef.current = null;
+                if (minTagPxDraft !== det.min_tag_px) {
+                  void patchDet({min_tag_px: minTagPxDraft});
+                }
+              }}
+              onKeyUp={() => {
+                if (minTagPxDraft !== det.min_tag_px) {
+                  void patchDet({min_tag_px: minTagPxDraft});
+                }
+              }}
+              onBlur={() => {
+                if (draggingRef.current === 'min_tag_px') {
+                  draggingRef.current = null;
+                  if (minTagPxDraft !== det.min_tag_px) {
+                    void patchDet({min_tag_px: minTagPxDraft});
+                  }
+                }
+              }}
+            />
+          </div>
+
+          <div className="field-group">
+            <div className="field-label">
+              <label htmlFor={quadSigmaId}>Gaussian Pre-Blur (Quad Sigma)</label>
+              <output htmlFor={quadSigmaId} className="mono">
+                {quadSigmaDraft.toFixed(1)} px
+              </output>
+            </div>
+            <span className="field-hint">
+              Applies Gaussian blur before quad segmentation to reduce sensor noise ({MIN_QUAD_SIGMA_PX.toFixed(1)}–{MAX_QUAD_SIGMA_PX.toFixed(1)} px; 0.0 = off).
+            </span>
+            <input
+              id={quadSigmaId}
+              name="quad_sigma"
+              type="range"
+              className="field-range"
+              min={MIN_QUAD_SIGMA_PX}
+              max={MAX_QUAD_SIGMA_PX}
+              step={QUAD_SIGMA_STEP_PX}
+              value={quadSigmaDraft}
+              disabled={disabled}
+              onPointerDown={() => {
+                draggingRef.current = 'quad_sigma';
+              }}
+              onChange={(e) =>
+                setQuadSigmaDraft(clampQuadSigmaPx(Number(e.target.value)))
+              }
+              onPointerUp={() => {
+                draggingRef.current = null;
+                if (quadSigmaDraft !== det.quad_sigma) {
+                  void patchDet({quad_sigma: quadSigmaDraft});
+                }
+              }}
+              onKeyUp={() => {
+                if (quadSigmaDraft !== det.quad_sigma) {
+                  void patchDet({quad_sigma: quadSigmaDraft});
+                }
+              }}
+              onBlur={() => {
+                if (draggingRef.current === 'quad_sigma') {
+                  draggingRef.current = null;
+                  if (quadSigmaDraft !== det.quad_sigma) {
+                    void patchDet({quad_sigma: quadSigmaDraft});
+                  }
+                }
+              }}
+            />
+          </div>
+
+          <div className="field-group">
+            <div className="field-label">
+              <label htmlFor={cpuThreadsId}>CPU Worker Threads</label>
+              <output htmlFor={cpuThreadsId} className="mono">
+                {cpuThreadsDraft}
+              </output>
+            </div>
+            <span className="field-hint">
+              Worker thread count used by the CPU AprilTag3 backend ({MIN_CPU_THREADS}–{MAX_CPU_THREADS}).
+            </span>
+            <input
+              id={cpuThreadsId}
+              name="cpu_threads"
+              type="range"
+              className="field-range"
+              min={MIN_CPU_THREADS}
+              max={MAX_CPU_THREADS}
+              step={1}
+              value={cpuThreadsDraft}
+              disabled={disabled}
+              onPointerDown={() => {
+                draggingRef.current = 'cpu_threads';
+              }}
+              onChange={(e) =>
+                setCpuThreadsDraft(clampCpuThreads(Number(e.target.value)))
+              }
+              onPointerUp={() => {
+                draggingRef.current = null;
+                if (cpuThreadsDraft !== det.cpu_threads) {
+                  void patchDet({cpu_threads: cpuThreadsDraft});
+                }
+              }}
+              onKeyUp={() => {
+                if (cpuThreadsDraft !== det.cpu_threads) {
+                  void patchDet({cpu_threads: cpuThreadsDraft});
+                }
+              }}
+              onBlur={() => {
+                if (draggingRef.current === 'cpu_threads') {
+                  draggingRef.current = null;
+                  if (cpuThreadsDraft !== det.cpu_threads) {
+                    void patchDet({cpu_threads: cpuThreadsDraft});
+                  }
+                }
+              }}
+            />
+          </div>
+
+          <div className="field-group">
+            <label className="check-label" htmlFor={contig3BitId}>
+              <input
+                id={contig3BitId}
+                name="allow_contiguous_3bit"
+                type="checkbox"
+                checked={Boolean(det.allow_contiguous_3bit)}
+                disabled={disabled || busy}
+                onChange={(e) =>
+                  void patchDet({allow_contiguous_3bit: e.target.checked})
+                }
+              />
+              <span>Allow Contiguous 3-Bit Error Correction</span>
+            </label>
+            <span className="field-hint">
+              Permits decoding when 3 bit errors are adjacent in the tag grid; disable for stricter false-positive rejection.
+            </span>
+          </div>
+        </div>
+      </details>
     </div>
   );
 }

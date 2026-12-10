@@ -38,11 +38,61 @@ export const LAYOUT_SHORT_HASH_CHARS = 16; // Leading hex chars displayed for fi
 // Lens calibration quality & pose/mount bounds (matches core/persistence.hpp & core/field_layout.hpp).
 export const GOOD_CALIBRATION_RMS_PX = 0.35; // Reprojection RMS ceiling for "Good" verdict
 export const POOR_CALIBRATION_RMS_PX = 0.8; // Reprojection RMS floor rejected as "Poor"
+export const UNKNOWN_REPROJ_ERROR_PX = -1; // Sentinel for calibration with no recorded reprojection RMS
+export const MAX_IMAGE_DIMENSION_PX = 16384; // Matches core/persistence.hpp kMaxImageDimensionPx
 export const HIGH_AMBIGUITY_RATIO_THRESHOLD = 0.2; // Single-tag IPPE ambiguity ratio degrade threshold
 export const MAX_EXTRINSIC_TRANSLATION_M = 20; // Sanity bound on robot-to-camera mount offsets (±20 m)
 export const CALIBRATION_GRID_DIM = 3; // 3x3 spatial coverage grid per axis
 export const CALIBRATION_GRID_CELLS = CALIBRATION_GRID_DIM * CALIBRATION_GRID_DIM; // 9 zones
 export const CALIBRATION_CELL_COVERED_SAMPLES = 2; // Samples per zone for full coverage
+
+// Traditional checkerboard calibration defaults & bounds (matches core/calibration_session.hpp).
+export const DEFAULT_CHECKERBOARD_COLS = 9; // Inner corners (10x7 squares, asymmetric)
+export const DEFAULT_CHECKERBOARD_ROWS = 6;
+export const MIN_CHECKERBOARD_DIM = 3;
+export const MAX_CHECKERBOARD_DIM = 20;
+export const DEFAULT_CHECKERBOARD_SQUARE_SIZE_M = 0.024; // 24 mm: 240x168 mm fits US Letter & A4 landscape
+export const MIN_CHECKERBOARD_SQUARE_SIZE_M = 0.005; // 5 mm minimum printable square
+export const MAX_CHECKERBOARD_SQUARE_SIZE_M = 1.0; // 1 m maximum large-format square
+
+// ChArUco calibration defaults & bounds (matches core/charuco_detector.hpp & core/calibration_session.hpp).
+export const DEFAULT_CHARUCO_COLS = 9; // Chessboard squares X (8 inner corner cols)
+export const DEFAULT_CHARUCO_ROWS = 6; // Chessboard squares Y (5 inner corner rows -> 40 corners, 27 markers)
+export const MIN_CHARUCO_DIM = 3;
+export const MAX_CHARUCO_DIM = 20;
+export const DEFAULT_CHARUCO_SQUARE_SIZE_M = 0.025; // 25 mm: 225x150 mm fits US Letter & A4 landscape
+export const DEFAULT_CHARUCO_MARKER_SIZE_M = 0.01875; // 0.75x square size (18.75 mm)
+export const MIN_CHARUCO_SQUARE_SIZE_M = 0.005; // 5 mm minimum printable square
+export const MAX_CHARUCO_SQUARE_SIZE_M = 1.0; // 1 m maximum large-format square
+export const MAX_CHARUCO_MARKER_RATIO = 0.95; // Leaves >= 2.5% white quiet zone per side inside square
+
+// Asymmetric circles grid defaults & bounds (matches core/circles_grid_detector.hpp & OpenCV CALIB_CB_ASYMMETRIC_GRID).
+export const DEFAULT_CIRCLES_COLS = 4; // Circles per row
+export const DEFAULT_CIRCLES_ROWS = 11; // Staggered rows (44 circles total)
+export const MIN_CIRCLES_COLS = 3;
+export const MAX_CIRCLES_COLS = 15;
+export const MIN_CIRCLES_ROWS = 3;
+export const MAX_CIRCLES_ROWS = 20;
+export const DEFAULT_CIRCLES_SPACING_M = 0.018; // 18 mm half-pitch: 137x191 mm fits US Letter & A4 portrait
+export const DEFAULT_CIRCLES_DIAMETER_M = 0.011; // 11 mm dot diameter (~0.61x spacing)
+export const MIN_CIRCLES_SPACING_M = 0.005; // 5 mm minimum half-pitch
+export const MAX_CIRCLES_SPACING_M = 1.0; // 1 m maximum large-format half-pitch
+
+// AprilTag detector tuning bounds (matches core/detector.hpp kMin*/kMax* constants).
+export const MIN_QUAD_DECIMATE = 1;
+export const MAX_QUAD_DECIMATE = 8;
+export const QUAD_DECIMATE_STEP = 0.5;
+export const MIN_QUAD_SIGMA_PX = 0;
+export const MAX_QUAD_SIGMA_PX = 5;
+export const QUAD_SIGMA_STEP_PX = 0.1;
+export const MIN_CPU_THREADS = 1;
+export const MAX_CPU_THREADS = 16;
+export const MIN_HAMMING_BITS = 0;
+export const MAX_HAMMING_BITS = 3;
+export const MIN_DECISION_MARGIN = 0;
+export const MAX_DECISION_MARGIN = 200;
+export const MIN_TAG_SIZE_PX = 6;
+export const MAX_TAG_SIZE_PX = 200;
 
 // Default thumbnail & fallback stream dimensions.
 export const DEFAULT_THUMB_WIDTH_PX = 320;
@@ -99,7 +149,13 @@ export type PoseTrust =
 
 export type CalibrationQuality = 'Good' | 'Fair' | 'Poor' | 'Unknown';
 export type DistortionModel = 'pinhole' | 'brown_conrady' | 'kannala_brandt';
-export type CalibrationBoardType = 'aprilgrid' | 'single_tag';
+export type CalibrationBoardType =
+  | 'aprilgrid'
+  | 'checkerboard'
+  | 'charuco'
+  | 'asymmetric_circles'
+  | 'single_tag';
+export type ArucoDictionaryId = '4x4_50' | '5x5_100' | '6x6_250' | 'apriltag_36h11';
 
 export interface CalibrationBoardSpec {
   board_type: CalibrationBoardType;
@@ -108,6 +164,12 @@ export interface CalibrationBoardSpec {
   tag_size_m: number;
   tag_spacing_ratio: number;
   first_tag_id: number;
+  square_size_m?: number;
+  marker_size_m?: number;
+  aruco_dictionary?: ArucoDictionaryId;
+  legacy_pattern?: boolean;
+  spacing_m?: number;
+  circle_diameter_m?: number;
 }
 
 export interface CalibrationStartRequest {
@@ -117,6 +179,12 @@ export interface CalibrationStartRequest {
   tag_size_m?: number;
   tag_spacing_ratio?: number;
   first_tag_id?: number;
+  square_size_m?: number;
+  marker_size_m?: number;
+  aruco_dictionary?: ArucoDictionaryId;
+  legacy_pattern?: boolean;
+  spacing_m?: number;
+  circle_diameter_m?: number;
   distortion_model?: DistortionModel;
 }
 
@@ -374,6 +442,10 @@ export interface CalibrationSessionState {
   live_board_detected?: boolean;
   live_matched_tags?: number;
   live_matched_corners?: number;
+  /** Row-major [u, v] source-pixel inner corners/centers for live calibration target overlay. */
+  live_preview_corners?: [number, number][];
+  /** Optional canonical corner IDs (ir * (cols - 1) + ic) parallel to live_preview_corners for partial ChArUco grids. */
+  live_preview_corner_ids?: number[];
   applied_to_config?: boolean;
   apply_rejected_reason?: string;
 }
@@ -851,18 +923,38 @@ export interface ResolvedCapabilityBounds {
   clampGain: (value: number) => number;
 }
 
-export const MAX_HAMMING_BITS = 3;
-
-export function clampMaxHamming(value: number): number {
-  if (Number.isNaN(value)) return 0;
-  return Math.min(MAX_HAMMING_BITS, Math.max(0, Math.round(value)));
-}
-
 export function clampToBounds(value: number, min: number, max: number): number {
   if (Number.isNaN(value)) return min;
   if (value === Infinity) return max;
   if (value === -Infinity) return min;
   return Math.max(min, Math.min(max, value));
+}
+
+export function clampMaxHamming(value: number): number {
+  if (Number.isNaN(value)) return MIN_HAMMING_BITS;
+  return clampToBounds(Math.round(value), MIN_HAMMING_BITS, MAX_HAMMING_BITS);
+}
+
+export function clampQuadDecimate(value: number): number {
+  return clampToBounds(value, MIN_QUAD_DECIMATE, MAX_QUAD_DECIMATE);
+}
+
+export function clampQuadSigmaPx(value: number): number {
+  return clampToBounds(value, MIN_QUAD_SIGMA_PX, MAX_QUAD_SIGMA_PX);
+}
+
+export function clampCpuThreads(value: number): number {
+  if (Number.isNaN(value)) return MIN_CPU_THREADS;
+  return clampToBounds(Math.round(value), MIN_CPU_THREADS, MAX_CPU_THREADS);
+}
+
+export function clampDecisionMargin(value: number): number {
+  return clampToBounds(value, MIN_DECISION_MARGIN, MAX_DECISION_MARGIN);
+}
+
+export function clampMinTagPx(value: number): number {
+  if (Number.isNaN(value)) return MIN_TAG_SIZE_PX;
+  return clampToBounds(Math.round(value), MIN_TAG_SIZE_PX, MAX_TAG_SIZE_PX);
 }
 
 // Fallback exposure/gain slider bounds & stepping when hardware capabilities omit limits.

@@ -1,6 +1,6 @@
 import {createElement} from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
-import {describe, expect, it} from 'vitest';
+import {describe, expect, it, vi} from 'vitest';
 import {CameraTuningView} from './components/CameraTuningView';
 import {FieldFusionView} from './components/FieldFusionView';
 import {OverviewGrid} from './components/OverviewGrid';
@@ -456,110 +456,115 @@ describe('Telemetry & age-update layout stability invariants', async () => {
   });
 
   it('wires stability classes and consistent sub-second/second age formatting in rendered views', () => {
-    const camFresh = makeCamera({stable_key: 'cam-a', name: 'front-left', frame_age_ms: 14});
-    const camStale = makeCamera({
-      stable_key: 'cam-b',
-      name: 'front-right',
-      status: 'stale',
-      frame_age_ms: 2450,
-    });
-    const snapshot = makeSnapshot([camFresh, camStale]);
-    const store = createVisionStore({initialMode: 'live'});
-    store.applySnapshot(snapshot, 1000);
+    vi.spyOn(performance, 'now').mockReturnValue(1000);
+    try {
+      const camFresh = makeCamera({stable_key: 'cam-a', name: 'front-left', frame_age_ms: 14});
+      const camStale = makeCamera({
+        stable_key: 'cam-b',
+        name: 'front-right',
+        status: 'stale',
+        frame_age_ms: 2450,
+      });
+      const snapshot = makeSnapshot([camFresh, camStale]);
+      const store = createVisionStore({initialMode: 'live'});
+      store.applySnapshot(snapshot, 1000);
 
-    const headerHtml = renderToStaticMarkup(
-      createElement(TrustSafetyHeader, {
-        snapshot,
-        connectionState: 'connected',
-        transportMode: 'live',
-        lastUpdateLocalMs: 950,
-        activePage: 'overview',
-        selectedCameraName: camFresh.name,
-        lastError: null,
-        saving: false,
-        onSelectPage: () => {},
-        onSwitchTransport: () => {},
-        onToggleMatchLock: async () => {},
-        onSaveConfig: async () => {},
-        onTriggerFault: async () => {},
-        onDismissError: () => {},
-      }),
-    );
-    expect(headerHtml).toContain('trust-link-age');
-    expect(headerHtml).toContain('trust-uptime-val');
-    expect(headerHtml).toContain('trust-badge-clock');
-    expect(headerHtml).toContain('trust-badge-nt4');
-    expect(headerHtml).toContain('trust-badge-persistence');
+      const headerHtml = renderToStaticMarkup(
+        createElement(TrustSafetyHeader, {
+          snapshot,
+          connectionState: 'connected',
+          transportMode: 'live',
+          lastUpdateLocalMs: 950,
+          activePage: 'overview',
+          selectedCameraName: camFresh.name,
+          lastError: null,
+          saving: false,
+          onSelectPage: () => {},
+          onSwitchTransport: () => {},
+          onToggleMatchLock: async () => {},
+          onSaveConfig: async () => {},
+          onTriggerFault: async () => {},
+          onDismissError: () => {},
+        }),
+      );
+      expect(headerHtml).toContain('trust-link-age');
+      expect(headerHtml).toContain('trust-uptime-val');
+      expect(headerHtml).toContain('trust-badge-clock');
+      expect(headerHtml).toContain('trust-badge-nt4');
+      expect(headerHtml).toContain('trust-badge-persistence');
 
-    const overviewHtml = renderToStaticMarkup(
-      createElement(OverviewGrid, {
-        snapshot,
-        store,
-        disabled: false,
-        onSelectCamera: () => {},
-        onUpdateCameraConfig: async () => {},
-        onIdentifyCamera: async () => {},
-        onRescanCameras: async () => {},
-        onRequestDeleteCamera: () => {},
-      }),
-    );
-    expect(overviewHtml).toContain('metric-age-val');
-    expect(overviewHtml).toContain('bandwidth-badge');
-    // Stale >= 1000 ms camera renders seconds consistently with the rAF loop (no ms <-> s flicker).
-    expect(overviewHtml).toContain('2.5 s');
+      const overviewHtml = renderToStaticMarkup(
+        createElement(OverviewGrid, {
+          snapshot,
+          store,
+          disabled: false,
+          onSelectCamera: () => {},
+          onUpdateCameraConfig: async () => {},
+          onIdentifyCamera: async () => {},
+          onRescanCameras: async () => {},
+          onRequestDeleteCamera: () => {},
+        }),
+      );
+      expect(overviewHtml).toContain('metric-age-val');
+      expect(overviewHtml).toContain('bandwidth-badge');
+      // Stale >= 1000 ms camera renders seconds consistently with the rAF loop (no ms <-> s flicker).
+      expect(overviewHtml).toContain('2.5 s');
 
-    const overlays: OverlayOptions = {
-      showQuads: true,
-      showCornerIndices: false,
-      showTagIds: true,
-      showRejected: false,
-      showObjects: true,
-      showCrosshair: false,
-    };
-    const tuningHtml = renderToStaticMarkup(
-      createElement(CameraTuningView, {
-        snapshot,
-        camera: camStale,
-        store,
-        disabled: false,
-        saving: false,
-        overlays,
-        selectedTagId: null,
-        onSelectCamera: () => {},
-        onSelectTag: () => {},
-        onToggleOverlay: () => {},
-        onUpdateConfig: async () => {},
-        onSaveConfig: async () => {},
-        onIdentify: async () => {},
-        onCaptureSnapshot: async () => {},
-        onOpenCopyDialog: () => {},
-        onCalibrateStart: async () => {},
-        onCalibrateCapture: async () => {},
-        onCalibrateSolve: async () => {},
-        onCalibrateCancel: async () => {},
-        onCalibrateDeleteSample: async () => {},
-        onCalibrateExportJson: async () => null,
-        onCalibrateImportJson: async () => null,
-      }),
-    );
-    expect(tuningHtml).toContain('telemetry-kpi-badge-slot');
-    expect(tuningHtml).toContain('telemetry-age-val');
-    expect(tuningHtml).toContain('2.45 s');
+      const overlays: OverlayOptions = {
+        showQuads: true,
+        showCornerIndices: false,
+        showTagIds: true,
+        showRejected: false,
+        showObjects: true,
+        showCrosshair: false,
+      };
+      const tuningHtml = renderToStaticMarkup(
+        createElement(CameraTuningView, {
+          snapshot,
+          camera: camStale,
+          store,
+          disabled: false,
+          saving: false,
+          overlays,
+          selectedTagId: null,
+          onSelectCamera: () => {},
+          onSelectTag: () => {},
+          onToggleOverlay: () => {},
+          onUpdateConfig: async () => {},
+          onSaveConfig: async () => {},
+          onIdentify: async () => {},
+          onCaptureSnapshot: async () => {},
+          onOpenCopyDialog: () => {},
+          onCalibrateStart: async () => {},
+          onCalibrateCapture: async () => {},
+          onCalibrateSolve: async () => {},
+          onCalibrateCancel: async () => {},
+          onCalibrateDeleteSample: async () => {},
+          onCalibrateExportJson: async () => null,
+          onCalibrateImportJson: async () => null,
+        }),
+      );
+      expect(tuningHtml).toContain('telemetry-kpi-badge-slot');
+      expect(tuningHtml).toContain('telemetry-age-val');
+      expect(tuningHtml).toContain('2.45 s');
 
-    const fieldHtml = renderToStaticMarkup(
-      createElement(FieldFusionView, {
-        snapshot,
-        store,
-        selectedCameraKey: camFresh.stable_key,
-        selectedTagId: null,
-        onSelectCamera: () => {},
-        onOpenSetup: () => {},
-      }),
-    );
-    expect(fieldHtml).toContain('field-pose-age-badge');
-    expect(fieldHtml).toContain('num-slot-ms');
-    expect(fieldHtml).toContain('col-age-ms');
-    expect(fieldHtml).toContain('title="Camera Disagreement"');
+      const fieldHtml = renderToStaticMarkup(
+        createElement(FieldFusionView, {
+          snapshot,
+          store,
+          selectedCameraKey: camFresh.stable_key,
+          selectedTagId: null,
+          onSelectCamera: () => {},
+          onOpenSetup: () => {},
+        }),
+      );
+      expect(fieldHtml).toContain('field-pose-age-badge');
+      expect(fieldHtml).toContain('num-slot-ms');
+      expect(fieldHtml).toContain('col-age-ms');
+      expect(fieldHtml).toContain('title="Camera Disagreement"');
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 
   it('keeps formatLinkUpdateAge bounded within the 24ch reserved slot across 1-digit to multi-minute values', () => {
