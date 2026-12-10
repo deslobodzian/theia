@@ -23,6 +23,15 @@ cc_library(
 )
 
 cc_library(
+    name = "pose_history",
+    hdrs = ["pose_history.hpp"],
+    deps = [
+        ":field_layout",
+        ":time",
+    ],
+)
+
+cc_library(
     name = "frame",
     hdrs = ["frame.hpp"],
     deps = [":time"],
@@ -362,6 +371,7 @@ cc_test(
         ":persistence",
         ":pipeline",
         ":pipeline_stage",
+        ":pose_history",
         ":recording",
         ":recording_source",
         ":sha256",

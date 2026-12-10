@@ -22,6 +22,7 @@ cc_library(
         "//adapters:transport",
         "//core:gyro_history",
         "//core:pipeline",
+        "//core:pose_history",
         "//core:time",
         "@nlohmann_json//:json",
     ],

@@ -16,6 +16,7 @@
 #include "adapters/networktables/nt4_wire.hpp"
 #include "adapters/transport.hpp"
 #include "core/gyro_history.hpp"
+#include "core/pose_history.hpp"
 
 namespace vision::nt4 {
 
@@ -43,6 +44,11 @@ struct NetworkTablesConfig {
   bool publish_detections_json{false};
   // Optional explicit struct:Rotation2d gyro topic (empty -> <prefix>/gyro_rotation2d).
   std::string gyro_rotation2d_topic;
+  // Optional explicit struct:Pose3d or struct:Pose2d ground-truth robot pose
+  // topic for closed-loop desktop simulation (empty -> <prefix>/sim/robot_pose).
+  // Subscribed ONLY when demo_mode is true and replay_mode is false so real
+  // competition cameras can never be driven by inbound NT4 pose topics.
+  std::string sim_robot_pose_topic;
   // Publishes <table_prefix>/demo, <table_prefix>/replay, and
   // <table_prefix>/source ("live" | "demo" | "replay") as non-retained NT4
   // topics (republished on fused updates and periodically so a departed
@@ -146,6 +152,19 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
       int64_t max_age_ns = kDefaultGyroMaxAgeNs) const;
   const GyroHistory& gyro_history() const noexcept { return gyro_history_; }
 
+  // Interpolates inbound closed-loop simulation ground-truth robot pose from
+  // `<prefix>/sim/robot_pose` (or `config.sim_robot_pose_topic`) at explicit
+  // host monotonic `capture_time_ns`. Always returns std::nullopt unless
+  // `demo_mode && !replay_mode` and a fresh valid pose has been received.
+  std::optional<Pose3d> SimRobotPoseAt(
+      int64_t capture_time_ns,
+      int64_t max_age_ns = kDefaultSimPoseMaxAgeNs) const;
+  bool HasActiveSimRobotPose(
+      int64_t max_age_ns = kDefaultSimPoseMaxAgeNs) const;
+  const PoseHistoryBuffer& sim_pose_history() const noexcept {
+    return sim_pose_history_;
+  }
+
  private:
   struct PublishedTopic {
     int32_t pubuid{0};
@@ -185,6 +204,7 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
   NetworkTablesConfig config_;
   std::unordered_map<std::string, PublishedTopic> pub_by_name_;
   std::unordered_map<int64_t, std::string> sub_topic_id_to_name_;
+  std::unordered_map<int64_t, std::string> sub_topic_id_to_type_;
   std::unordered_map<std::string, int64_t> last_json_pub_ns_;
   int32_t next_pubuid_{1};
   std::vector<std::vector<uint8_t>> pending_tx_;
@@ -231,6 +251,10 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
   double prev_gyro_yaw_rad_{0.0};
   int64_t prev_gyro_ts_ns_{0};
   double prev_gyro_yaw_rate_rad_s_{0.0};
+
+  // Inbound closed-loop simulation ground-truth pose history (demo mode only)
+  PoseHistoryBuffer sim_pose_history_{kDefaultSimPoseHistoryCapacity};
+  std::atomic<bool> sim_pose_enabled_{false};
 
   void WakeIoLoop() noexcept;
   void DrainWakeupPipe() noexcept;

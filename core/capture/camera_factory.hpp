@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -70,6 +71,13 @@ class SyntheticCameraSource final : public CameraSource {
     // Optional shared monotonic epoch (ns) so multi-camera synthetic rigs move
     // in lockstep on the exact same robot trajectory.
     int64_t trajectory_epoch_ns{0};
+    // Optional external ground-truth robot pose provider (host monotonic
+    // capture_time_ns -> field-relative robot Pose3d), e.g. driven by WPILib
+    // desktop sim over NT4 `<prefix>/sim/robot_pose`. Falls back to the
+    // built-in demo orbit whenever unset or returning std::nullopt.
+    using ExternalPoseProvider =
+        std::function<std::optional<Pose3d>(int64_t capture_time_ns)>;
+    ExternalPoseProvider external_pose_provider;
   };
 
   explicit SyntheticCameraSource(Options options);
@@ -113,6 +121,10 @@ class SyntheticCameraSource final : public CameraSource {
 
   // Returns the synthetic ground-truth robot pose at the latest emitted frame.
   Pose2d LatestGroundTruthPose() const;
+  bool UsingExternalPose() const noexcept {
+    return using_external_pose_.load(std::memory_order_acquire);
+  }
+  void SetExternalPoseProvider(Options::ExternalPoseProvider provider);
   void UpdateCameraModel(const gpu_apriltags::CameraModel& model);
   void UpdateFieldLayout(const FieldLayout& layout);
   void UpdateExtrinsics(const CameraExtrinsics& extrinsics);
@@ -139,6 +151,7 @@ class SyntheticCameraSource final : public CameraSource {
   FrameCallback frame_cb_;
   ConnectionCallback conn_cb_;
   Pose2d latest_truth_{};
+  std::atomic<bool> using_external_pose_{false};
   std::atomic<bool> running_{false};
   std::atomic<bool> connected_{false};
   std::thread thread_;

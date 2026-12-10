@@ -3509,5 +3509,174 @@ TEST(Nt4AdapterTest, MalformedAndOversizedFragmentedStreamsFailClosedAndReconnec
   EXPECT_NEAR(prior->yaw_rad, 0.85, 1e-6);
 }
 
+TEST(Nt4AdapterTest, SimRobotPoseSubscribesOnlyInDemoModeAndDecodesPose3dAnd2d) {
+  auto run_scenario = [](bool demo_mode, bool replay_mode,
+                         const std::string& custom_topic, bool send_pose2d,
+                         bool& saw_sim_sub_out,
+                         std::optional<Pose3d>& decoded_out) {
+    saw_sim_sub_out = false;
+    decoded_out.reset();
+    const std::string expected_topic =
+        custom_topic.empty() ? "/vision/sim/robot_pose" : custom_topic;
+
+    int listen_fd = -1;
+    uint16_t port = 0;
+    ASSERT_TRUE(CreateLoopbackListener(listen_fd, port));
+
+    std::atomic<bool> stop_server{false};
+    std::atomic<bool> saw_sim_sub{false};
+    std::thread server_thread([&]() {
+      const int cfd = AcceptAndUpgradeWs(listen_fd, stop_server);
+      if (cfd < 0) return;
+      timeval tv{.tv_sec = 0, .tv_usec = 50000};
+      ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+      // Announce sim pose topic unconditionally so we verify that live/replay
+      // mode ignores even unsolicited inbound pose packets fail-closed.
+      const std::string topic_type =
+          send_pose2d ? "struct:Pose2d" : "struct:Pose3d";
+      const std::string ann = nlohmann::json::array({
+          {{"method", "announce"},
+           {"params",
+            {{"name", expected_topic}, {"id", 77}, {"type", topic_type}}}},
+      }).dump();
+      const auto ann_ws = EncodeRawServerWsFrame(
+          true, static_cast<uint8_t>(WsOpcode::kText),
+          reinterpret_cast<const uint8_t*>(ann.data()), ann.size());
+      (void)SendAllTestSocket(cfd, ann_ws.data(), ann_ws.size());
+
+      // Send a bad NaN pose first, then a valid pose.
+      Pose3d bad_pose{};
+      bad_pose.x_m = std::numeric_limits<double>::quiet_NaN();
+      const auto bad_bytes = EncodeWpilibPose3dStruct(bad_pose);
+      const auto bad_mp = EncodeNt4DataFrame(Nt4BinaryFrame{
+          77, 0, static_cast<int32_t>(Nt4TypeId::kRaw), bad_bytes});
+      const auto bad_ws = EncodeRawServerWsFrame(
+          true, static_cast<uint8_t>(WsOpcode::kBinary), bad_mp.data(),
+          bad_mp.size());
+      (void)SendAllTestSocket(cfd, bad_ws.data(), bad_ws.size());
+
+      const std::vector<uint8_t> good_bytes =
+          send_pose2d
+              ? EncodeWpilibPose2dStruct(Pose2d{3.4, 2.75, 0.35})
+              : EncodeWpilibPose3dStruct(
+                    Pose3d::FromSE3(MakeFieldRobotPose(3.4, 2.75, 0.35, 0.12)));
+      const auto good_mp = EncodeNt4DataFrame(Nt4BinaryFrame{
+          77, 0, static_cast<int32_t>(Nt4TypeId::kRaw), good_bytes});
+      const auto good_ws = EncodeRawServerWsFrame(
+          true, static_cast<uint8_t>(WsOpcode::kBinary), good_mp.data(),
+          good_mp.size());
+      (void)SendAllTestSocket(cfd, good_ws.data(), good_ws.size());
+
+      std::vector<uint8_t> rx;
+      uint8_t buf[4096];
+      while (!stop_server.load(std::memory_order_acquire)) {
+        const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+        if (n == 0) break;
+        if (n < 0) {
+          if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+            continue;
+          }
+          break;
+        }
+        rx.insert(rx.end(), buf, buf + n);
+        WsFrame wf;
+        while (TryDecodeWsFrame(rx, wf)) {
+          if (wf.opcode == WsOpcode::kText) {
+            auto j = nlohmann::json::parse(wf.payload.begin(), wf.payload.end(),
+                                           nullptr, false);
+            if (!j.is_array()) continue;
+            for (const auto& item : j) {
+              if (item.value("method", "") == "subscribe" &&
+                  item.contains("params") &&
+                  item["params"].contains("topics")) {
+                for (const auto& t : item["params"]["topics"]) {
+                  if (t.is_string() && t.get<std::string>() == expected_topic) {
+                    saw_sim_sub.store(true, std::memory_order_release);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      ::close(cfd);
+    });
+
+    NetworkTablesConfig cfg;
+    cfg.server_host = "127.0.0.1";
+    cfg.server_port = port;
+    cfg.demo_mode = demo_mode;
+    cfg.replay_mode = replay_mode;
+    cfg.sim_robot_pose_topic = custom_topic;
+    cfg.reconnect_interval_ms = 50;
+    NetworkTablesAdapter adapter(cfg);
+    MockServerGuard guard{stop_server, listen_fd, server_thread, &adapter};
+    adapter.Start();
+
+    for (int i = 0; i < 80; ++i) {
+      if (demo_mode && !replay_mode) {
+        decoded_out = adapter.SimRobotPoseAt(steady_now_ns());
+        if (decoded_out.has_value() && saw_sim_sub.load(std::memory_order_acquire)) {
+          break;
+        }
+      } else if (adapter.is_connected() && i >= 12) {
+        decoded_out = adapter.SimRobotPoseAt(steady_now_ns());
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    saw_sim_sub_out = saw_sim_sub.load(std::memory_order_acquire);
+  };
+
+  // 1. Demo mode subscribes to default /vision/sim/robot_pose and decodes Pose3d.
+  {
+    bool saw_sub = false;
+    std::optional<Pose3d> pose;
+    run_scenario(/*demo_mode=*/true, /*replay_mode=*/false, "", false, saw_sub,
+                 pose);
+    EXPECT_TRUE(saw_sub);
+    ASSERT_TRUE(pose.has_value());
+    EXPECT_NEAR(pose->x_m, 3.4, 1e-6);
+    EXPECT_NEAR(pose->y_m, 2.75, 1e-6);
+    EXPECT_NEAR(pose->z_m, 0.12, 1e-6);
+    EXPECT_NEAR(pose->ToPose2d().yaw_rad, 0.35, 1e-5);
+  }
+
+  // 2. Custom topic override with struct:Pose2d promotes cleanly to Pose3d.
+  {
+    bool saw_sub = false;
+    std::optional<Pose3d> pose;
+    run_scenario(/*demo_mode=*/true, /*replay_mode=*/false,
+                 "/AdvantageKit/Sim/TruePose", true, saw_sub, pose);
+    EXPECT_TRUE(saw_sub);
+    ASSERT_TRUE(pose.has_value());
+    EXPECT_NEAR(pose->x_m, 3.4, 1e-6);
+    EXPECT_NEAR(pose->y_m, 2.75, 1e-6);
+    EXPECT_NEAR(pose->z_m, 0.0, 1e-6);
+    EXPECT_NEAR(pose->ToPose2d().yaw_rad, 0.35, 1e-5);
+  }
+
+  // 3. Live competition mode NEVER subscribes and rejects unsolicited sim poses.
+  {
+    bool saw_sub = false;
+    std::optional<Pose3d> pose;
+    run_scenario(/*demo_mode=*/false, /*replay_mode=*/false, "", false, saw_sub,
+                 pose);
+    EXPECT_FALSE(saw_sub);
+    EXPECT_FALSE(pose.has_value());
+  }
+
+  // 4. Replay mode NEVER subscribes even if demo_mode is set.
+  {
+    bool saw_sub = false;
+    std::optional<Pose3d> pose;
+    run_scenario(/*demo_mode=*/true, /*replay_mode=*/true, "", false, saw_sub,
+                 pose);
+    EXPECT_FALSE(saw_sub);
+    EXPECT_FALSE(pose.has_value());
+  }
+}
+
 }  // namespace
 }  // namespace vision::nt4

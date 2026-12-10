@@ -165,9 +165,11 @@ ServerWsHeaderStatus InspectServerWsFrameHeader(
   return ServerWsHeaderStatus::kOk;
 }
 
-// Inbound gyro subscription and yaw-rate finite-difference sanity bounds.
+// Inbound gyro and closed-loop sim pose subscriptions and yaw-rate bounds.
 constexpr int kGyroSubUid = 1;
-constexpr double kGyroSubscribePeriodicS = 0.01;  // 100 Hz NT4 subscription
+constexpr int kSimPoseSubUid = 2;
+constexpr double kGyroSubscribePeriodicS = 0.01;     // 100 Hz NT4 subscription
+constexpr double kSimPoseSubscribePeriodicS = 0.01;  // 100 Hz NT4 subscription
 constexpr double kMinGyroRateDtS = 1e-4;
 constexpr double kMaxGyroRateDtS = 0.25;
 constexpr double kMaxGyroYawRateRadS = 20.0;
@@ -233,6 +235,45 @@ std::string ResolveGyroRot2dTopic(const NetworkTablesConfig& cfg) {
   return cfg.table_prefix + "/gyro_rotation2d";
 }
 
+std::string ResolveSimRobotPoseTopic(const NetworkTablesConfig& cfg) {
+  if (!cfg.sim_robot_pose_topic.empty()) return cfg.sim_robot_pose_topic;
+  return cfg.table_prefix + "/sim/robot_pose";
+}
+
+// Fail-closed gate: closed-loop sim ground-truth pose subscription is strictly
+// limited to synthetic demo mode (never live competition cameras or replay).
+bool ShouldSubscribeSimRobotPose(const NetworkTablesConfig& cfg) noexcept {
+  return cfg.demo_mode && !cfg.replay_mode;
+}
+
+std::optional<Pose3d> DecodeSimRobotPosePayload(
+    const std::vector<uint8_t>& raw, std::string_view topic_type) {
+  auto decode_pose3d = [&]() -> std::optional<Pose3d> {
+    if (raw.size() != kWpilibPose3dBytes) return std::nullopt;
+    auto p = DecodeWpilibPose3dStruct(raw.data(), raw.size());
+    if (!p.has_value() || !IsValidPose3d(*p)) return std::nullopt;
+    return p;
+  };
+  auto decode_pose2d = [&]() -> std::optional<Pose3d> {
+    if (raw.size() != kWpilibPose2dBytes) return std::nullopt;
+    auto p2 = DecodeWpilibPose2dStruct(raw.data(), raw.size());
+    if (!p2.has_value() || !std::isfinite(p2->x_m) || !std::isfinite(p2->y_m) ||
+        !std::isfinite(p2->yaw_rad)) {
+      return std::nullopt;
+    }
+    return Pose3d::FromSE3(
+        MakeFieldRobotPose(p2->x_m, p2->y_m, p2->yaw_rad, 0.0));
+  };
+
+  if (topic_type == "struct:Pose3d") return decode_pose3d();
+  if (topic_type == "struct:Pose2d") return decode_pose2d();
+  if (topic_type.empty() || topic_type == "raw") {
+    if (raw.size() == kWpilibPose3dBytes) return decode_pose3d();
+    if (raw.size() == kWpilibPose2dBytes) return decode_pose2d();
+  }
+  return std::nullopt;
+}
+
 std::string MakeUniqueClientId(const std::string& base_name) {
   static std::atomic<uint32_t> counter{0};
   const uint32_t pid = static_cast<uint32_t>(::getpid());
@@ -252,7 +293,9 @@ double WrapAngleRad(double a) noexcept {
 }  // namespace
 
 NetworkTablesAdapter::NetworkTablesAdapter(NetworkTablesConfig config)
-    : clock_fn_(config.clock_fn), config_(std::move(config)) {
+    : clock_fn_(config.clock_fn),
+      config_(std::move(config)),
+      sim_pose_enabled_(ShouldSubscribeSimRobotPose(config_)) {
   if (::pipe(wakeup_fds_) == 0) {
     for (int fd : wakeup_fds_) {
       const int flags = ::fcntl(fd, F_GETFL, 0);
@@ -309,6 +352,7 @@ void NetworkTablesAdapter::ResetGyroStateLocked() {
   prev_gyro_yaw_rad_ = 0.0;
   prev_gyro_ts_ns_ = 0;
   prev_gyro_yaw_rate_rad_s_ = 0.0;
+  sim_pose_history_.Clear();
 }
 
 void NetworkTablesAdapter::Reconfigure(NetworkTablesConfig config) {
@@ -316,8 +360,11 @@ void NetworkTablesAdapter::Reconfigure(NetworkTablesConfig config) {
     std::lock_guard lock(mutex_);
     config.clock_fn = clock_fn_;
     config_ = std::move(config);
+    sim_pose_enabled_.store(ShouldSubscribeSimRobotPose(config_),
+                            std::memory_order_release);
     pub_by_name_.clear();
     sub_topic_id_to_name_.clear();
+    sub_topic_id_to_type_.clear();
     last_json_pub_ns_.clear();
     last_camera_wire_ts_us_.clear();
     pending_tx_.clear();
@@ -599,28 +646,58 @@ void NetworkTablesAdapter::AppendSourceStatusFramesLocked(
 }
 
 void NetworkTablesAdapter::PublishDemoMode(bool demo_mode) {
-  std::lock_guard lock(mutex_);
-  config_.demo_mode = demo_mode;
-  if (!config_.enabled) return;
-  if (connected_.load(std::memory_order_acquire)) {
-    const int64_t now_ns = NowNs();
-    int64_t ts_us = 0;
-    if (has_rtt_sync_.load(std::memory_order_acquire)) {
-      ts_us = std::max<int64_t>(
-          1, std::max(HostNsToServerUs(now_ns), last_source_wire_ts_us_));
-      last_source_wire_ts_us_ = ts_us;
-      last_source_pub_ns_ = now_ns;
-      has_published_source_since_sync_ = true;
+  bool wake = false;
+  {
+    std::lock_guard lock(mutex_);
+    const bool prev_sim_sub = ShouldSubscribeSimRobotPose(config_);
+    config_.demo_mode = demo_mode;
+    const bool next_sim_sub = ShouldSubscribeSimRobotPose(config_);
+    sim_pose_enabled_.store(next_sim_sub, std::memory_order_release);
+    if (!next_sim_sub) {
+      sim_pose_history_.Clear();
     }
-    std::vector<Nt4BinaryFrame> batch;
-    batch.reserve(kSourceStatusFrameCount);
-    AppendSourceStatusFramesLocked(batch, ts_us);
-    QueueBinaryBatchLocked(batch);
-  } else {
-    EnsureTopicLocked(config_.table_prefix + "/demo", "boolean", false);
-    EnsureTopicLocked(config_.table_prefix + "/replay", "boolean", false);
-    EnsureTopicLocked(config_.table_prefix + "/source", "string", false);
+    if (!config_.enabled) return;
+    if (connected_.load(std::memory_order_acquire)) {
+      if (prev_sim_sub != next_sim_sub) {
+        nlohmann::json ctrl = nlohmann::json::array();
+        if (next_sim_sub) {
+          ctrl.push_back({
+              {"method", "subscribe"},
+              {"params",
+               {{"topics", {ResolveSimRobotPoseTopic(config_)}},
+                {"subuid", kSimPoseSubUid},
+                {"options",
+                 {{"periodic", kSimPoseSubscribePeriodicS}, {"all", true}}}}},
+          });
+        } else {
+          ctrl.push_back({
+              {"method", "unsubscribe"},
+              {"params", {{"subuid", kSimPoseSubUid}}},
+          });
+        }
+        pending_text_tx_.push_back(ctrl.dump());
+        wake = true;
+      }
+      const int64_t now_ns = NowNs();
+      int64_t ts_us = 0;
+      if (has_rtt_sync_.load(std::memory_order_acquire)) {
+        ts_us = std::max<int64_t>(
+            1, std::max(HostNsToServerUs(now_ns), last_source_wire_ts_us_));
+        last_source_wire_ts_us_ = ts_us;
+        last_source_pub_ns_ = now_ns;
+        has_published_source_since_sync_ = true;
+      }
+      std::vector<Nt4BinaryFrame> batch;
+      batch.reserve(kSourceStatusFrameCount);
+      AppendSourceStatusFramesLocked(batch, ts_us);
+      QueueBinaryBatchLocked(batch);
+    } else {
+      EnsureTopicLocked(config_.table_prefix + "/demo", "boolean", false);
+      EnsureTopicLocked(config_.table_prefix + "/replay", "boolean", false);
+      EnsureTopicLocked(config_.table_prefix + "/source", "string", false);
+    }
   }
+  if (wake) WakeIoLoop();
 }
 
 void NetworkTablesAdapter::SetLayoutStatus(bool layout_valid,
@@ -1027,6 +1104,18 @@ std::optional<gpu_apriltags::ImuPrior> NetworkTablesAdapter::ImuPriorAt(
                                    kNt4ImuFloorZM, kNt4ImuSigmaZM);
 }
 
+std::optional<Pose3d> NetworkTablesAdapter::SimRobotPoseAt(
+    int64_t capture_time_ns, int64_t max_age_ns) const {
+  if (!sim_pose_enabled_.load(std::memory_order_acquire)) {
+    return std::nullopt;
+  }
+  return sim_pose_history_.Interpolate(capture_time_ns, max_age_ns);
+}
+
+bool NetworkTablesAdapter::HasActiveSimRobotPose(int64_t max_age_ns) const {
+  return SimRobotPoseAt(NowNs(), max_age_ns).has_value();
+}
+
 bool NetworkTablesAdapter::SendAll(int sock, const uint8_t* data, size_t len) {
   size_t sent = 0;
   while (sent < len) {
@@ -1359,6 +1448,7 @@ void NetworkTablesAdapter::DisconnectSocket(int& sock,
   }
   rtt_offsets_.clear();
   sub_topic_id_to_name_.clear();
+  sub_topic_id_to_type_.clear();
   last_camera_wire_ts_us_.clear();
   has_published_fused_since_connect_ = false;
   last_fused_ts_ns_ = 0;
@@ -1382,12 +1472,15 @@ void NetworkTablesAdapter::HandleIncomingText(const std::string& text) {
         const auto& p = item["params"];
         const int64_t id = p.value("id", -1LL);
         const std::string name = p.value("name", std::string());
+        const std::string type = p.value("type", std::string());
         if (id >= 0 && !name.empty()) {
           sub_topic_id_to_name_[id] = name;
+          sub_topic_id_to_type_[id] = type;
         }
       } else if (method == "unannounce" && item.contains("params")) {
         const int64_t id = item["params"].value("id", -1LL);
         sub_topic_id_to_name_.erase(id);
+        sub_topic_id_to_type_.erase(id);
       }
     }
   } catch (...) {
@@ -1405,6 +1498,9 @@ void NetworkTablesAdapter::HandleIncomingBinary(
   if (reconnect_requested_.load(std::memory_order_acquire)) return;
   const std::string gyro_double_topic = config_.table_prefix + "/gyro_yaw_rad";
   const std::string gyro_rot2d_topic = ResolveGyroRot2dTopic(config_);
+  const bool sim_pose_allowed = ShouldSubscribeSimRobotPose(config_);
+  const std::string sim_pose_topic =
+      sim_pose_allowed ? ResolveSimRobotPoseTopic(config_) : std::string();
 
   for (const auto& f : frames) {
     if (f.topic_id == kNt4RttSyncTopicId) {
@@ -1454,6 +1550,23 @@ void NetworkTablesAdapter::HandleIncomingBinary(
 
     auto it = sub_topic_id_to_name_.find(f.topic_id);
     if (it == sub_topic_id_to_name_.end()) continue;
+
+    if (sim_pose_allowed && it->second == sim_pose_topic) {
+      if (std::holds_alternative<std::vector<uint8_t>>(f.value)) {
+        const auto& raw = std::get<std::vector<uint8_t>>(f.value);
+        std::string_view topic_type;
+        if (const auto tit = sub_topic_id_to_type_.find(f.topic_id);
+            tit != sub_topic_id_to_type_.end()) {
+          topic_type = tit->second;
+        }
+        if (const auto pose_opt = DecodeSimRobotPosePayload(raw, topic_type);
+            pose_opt.has_value()) {
+          const int64_t sample_ns = ServerUsToHostNs(f.timestamp_us, rx_ns);
+          sim_pose_history_.AddSample(sample_ns, *pose_opt);
+        }
+      }
+      continue;
+    }
 
     std::optional<double> yaw_opt;
     if (it->second == gyro_double_topic) {
@@ -1647,6 +1760,16 @@ void NetworkTablesAdapter::IoLoop() {
                 {"options",
                  {{"periodic", kGyroSubscribePeriodicS}, {"all", true}}}}},
           });
+          if (ShouldSubscribeSimRobotPose(config_)) {
+            ctrl.push_back({
+                {"method", "subscribe"},
+                {"params",
+                 {{"topics", {ResolveSimRobotPoseTopic(config_)}},
+                  {"subuid", kSimPoseSubUid},
+                  {"options",
+                   {{"periodic", kSimPoseSubscribePeriodicS}, {"all", true}}}}},
+            });
+          }
           for (auto& [k, topic] : pub_by_name_) {
             if (topic.announced) continue;
             nlohmann::json props = nlohmann::json::object();

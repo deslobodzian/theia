@@ -120,12 +120,21 @@ class MockRobotNt4Server {
     force_gyro_push_.store(true, std::memory_order_release);
   }
 
+  void SetSimRobotPose(std::optional<Pose3d> pose) {
+    {
+      std::lock_guard lk(sim_pose_mu_);
+      sim_robot_pose_ = pose;
+    }
+    force_sim_pose_push_.store(true, std::memory_order_release);
+  }
+
   uint16_t port() const noexcept { return port_; }
   int64_t fpga_offset_us() const noexcept { return fpga_offset_us_; }
 
   struct Snapshot {
     std::map<std::string, std::string> schemas;
     std::set<std::string> retained_topics;
+    std::set<std::string> subscribed_topics;
     std::optional<bool> demo_mode;
     std::optional<bool> healthy;
     std::vector<bool> healthy_history;
@@ -266,6 +275,11 @@ class MockRobotNt4Server {
             {{"name", "/vision/gyro_rotation2d"},
              {"id", 43},
              {"type", "struct:Rotation2d"}}}},
+          {{"method", "announce"},
+           {"params",
+            {{"name", "/vision/sim/robot_pose"},
+             {"id", 44},
+             {"type", "struct:Pose3d"}}}},
       }).dump();
       auto ann_ws = EncodeWsFrame(
           WsOpcode::kText, reinterpret_cast<const uint8_t*>(ann.data()),
@@ -275,6 +289,7 @@ class MockRobotNt4Server {
       std::unordered_map<int32_t, std::string> pubuid_to_name;
       std::vector<uint8_t> rx;
       int64_t last_gyro_ns = 0;
+      int64_t last_sim_pose_ns = 0;
 
       while (!stop_.load(std::memory_order_acquire)) {
         const int64_t now_ns = NowNs();
@@ -292,6 +307,24 @@ class MockRobotNt4Server {
                                     false);
           if (!SendAllFd(cfd, g_ws.data(), g_ws.size())) break;
           last_gyro_ns = now_ns;
+        }
+        if (force_sim_pose_push_.exchange(false, std::memory_order_acq_rel) ||
+            now_ns - last_sim_pose_ns >= 20'000'000LL) {
+          std::optional<Pose3d> sp;
+          {
+            std::lock_guard lk(sim_pose_mu_);
+            sp = sim_robot_pose_;
+          }
+          if (sp.has_value()) {
+            const int64_t srv_us = (now_ns / 1000LL) + fpga_offset_us_;
+            auto p_mp = EncodeNt4DataFrame(Nt4BinaryFrame{
+                44, srv_us, static_cast<int32_t>(Nt4TypeId::kRaw),
+                EncodeWpilibPose3dStruct(*sp)});
+            auto p_ws = EncodeWsFrame(WsOpcode::kBinary, p_mp.data(),
+                                      p_mp.size(), false);
+            if (!SendAllFd(cfd, p_ws.data(), p_ws.size())) break;
+            last_sim_pose_ns = now_ns;
+          }
         }
 
         uint8_t buf[8192];
@@ -318,6 +351,14 @@ class MockRobotNt4Server {
                   if (p.contains("properties") &&
                       p["properties"].value("retained", false)) {
                     snap_.retained_topics.insert(name);
+                  }
+                }
+              } else if (method == "subscribe" && m.contains("params") &&
+                         m["params"].contains("topics")) {
+                std::lock_guard lk(mu_);
+                for (const auto& t : m["params"]["topics"]) {
+                  if (t.is_string()) {
+                    snap_.subscribed_topics.insert(t.get<std::string>());
                   }
                 }
               }
@@ -466,6 +507,9 @@ class MockRobotNt4Server {
   const int64_t fpga_offset_us_{0};
   std::atomic<double> gyro_yaw_rad_{0.0};
   std::atomic<bool> force_gyro_push_{false};
+  mutable std::mutex sim_pose_mu_;
+  std::optional<Pose3d> sim_robot_pose_;
+  std::atomic<bool> force_sim_pose_push_{false};
   const ClockFn clock_fn_;
   mutable std::mutex fd_mu_;
   int listen_fd_{-1};
@@ -2554,6 +2598,96 @@ TEST(Nt4E2eTest, Nt4StartupOrderAndHealthSetsStickinessAcrossReconfigure) {
     mock_robot.Stop();
     std::filesystem::remove_all(tmp_root);
   }
+}
+
+TEST(Nt4E2eTest, ClosedLoopSimRobotPoseDrivesSyntheticCamerasAndFusedOutput) {
+  const Pose3d pose_a =
+      Pose3d::FromSE3(MakeFieldRobotPose(2.15, 4.05, 0.08, 0.0));
+  const Pose3d pose_b =
+      Pose3d::FromSE3(MakeFieldRobotPose(2.65, 3.80, -0.10, 0.0));
+
+  MockRobotNt4Server mock_robot(0LL, 0.08);
+  mock_robot.SetSimRobotPose(pose_a);
+  ASSERT_TRUE(mock_robot.Start());
+
+  const auto tmp_root = UniqueTestTempDir("vision_nt4_closed_loop_sim_test");
+  std::filesystem::remove_all(tmp_root);
+  std::filesystem::create_directories(tmp_root);
+
+  server::ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = true;
+  cfg.demo_camera_count = 2;
+  cfg.width = 640;
+  cfg.height = 360;
+  cfg.fps = 25.0;
+  cfg.field_layout_path = "core/data/2026-rebuilt-welded.json";
+  cfg.config_path = tmp_root / "vision_config.json";
+  cfg.record_dir = tmp_root / "rec";
+  cfg.load_persisted_config = false;
+  cfg.nt4_config.enabled = true;
+  cfg.nt4_config.server_host = "127.0.0.1";
+  cfg.nt4_config.server_port = mock_robot.port();
+  cfg.nt4_config.reconnect_interval_ms = 50;
+  cfg.nt4_enabled_override = true;
+  cfg.nt4_host_override = true;
+  cfg.nt4_port_override = true;
+
+  server::VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+
+  // 1. Wait for fused VisionObservation to converge on Pose A.
+  MockRobotNt4Server::Snapshot snap;
+  bool converged_a = false;
+  for (int i = 0; i < 200; ++i) {
+    snap = mock_robot.GetSnapshot();
+    if (snap.fused_observation.has_value() && snap.fused_observation->valid &&
+        snap.fused_observation->tag_count >= 1) {
+      const double err = std::hypot(snap.fused_observation->pose_x_m - pose_a.x_m,
+                                    snap.fused_observation->pose_y_m - pose_a.y_m);
+      if (err < 0.12) {
+        converged_a = true;
+        break;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  EXPECT_TRUE(snap.subscribed_topics.count("/vision/sim/robot_pose") > 0);
+  ASSERT_TRUE(converged_a)
+      << "Fused vision pose did not converge to NT4 sim Pose A";
+  EXPECT_EQ(snap.fused_observation->source, ObservationSource::kDemo);
+
+  const std::string status_raw =
+      DoSimpleHttp(srv.bound_port(), "GET", "/api/state");
+  ASSERT_NE(status_raw.find("200 OK"), std::string::npos);
+  const auto status_json = nlohmann::json::parse(HttpBody(status_raw));
+  EXPECT_TRUE(status_json["nt4"]["sim_pose_active"].get<bool>());
+
+  // 2. Move simulated robot to Pose B + update gyro heading -> verify fused
+  //    vision output follows the new simulated ground-truth pose!
+  mock_robot.SetGyroYaw(-0.10);
+  mock_robot.SetSimRobotPose(pose_b);
+  bool converged_b = false;
+  for (int i = 0; i < 200; ++i) {
+    snap = mock_robot.GetSnapshot();
+    if (snap.fused_observation.has_value() && snap.fused_observation->valid &&
+        snap.fused_observation->tag_count >= 1) {
+      const double err = std::hypot(snap.fused_observation->pose_x_m - pose_b.x_m,
+                                    snap.fused_observation->pose_y_m - pose_b.y_m);
+      if (err < 0.12) {
+        converged_b = true;
+        break;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  ASSERT_TRUE(converged_b)
+      << "Fused vision pose did not track updated NT4 sim Pose B";
+
+  srv.Stop();
+  mock_robot.Stop();
+  std::filesystem::remove_all(tmp_root);
 }
 
 }  // namespace

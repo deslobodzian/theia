@@ -28,6 +28,7 @@ extern "C" {
 #include "core/gyro_history.hpp"
 #include "core/persistence.hpp"
 #include "core/pipeline_stage.hpp"
+#include "core/pose_history.hpp"
 #include "core/recording.hpp"
 #include "core/recording_source.hpp"
 #include "core/sha256.hpp"
@@ -5217,6 +5218,121 @@ TEST(FieldLayoutTest, RejectsMalformedWrongTypesDuplicatesNonFiniteAndZeroQuat) 
   expect_rejected(R"({
     "tags": [{"ID": 1, "pose": {"translation": {"x":1e309,"y":2,"z":0.5}, "rotation": {"quaternion": {"W":1,"X":0,"Y":0,"Z":0}}}}]
   })", "overflow_translation");
+}
+
+TEST(PoseHistoryBufferTest, InterpolationExtrapolationAndValidation) {
+  PoseHistoryBuffer buf;
+  EXPECT_TRUE(buf.empty());
+  EXPECT_FALSE(buf.Interpolate(1000LL * kNsPerMs).has_value());
+
+  // Reject non-finite and zero-norm quaternion poses fail-closed.
+  Pose3d nan_pose{};
+  nan_pose.x_m = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_FALSE(buf.AddSample(1000LL * kNsPerMs, nan_pose));
+
+  Pose3d zero_quat{};
+  zero_quat.qw = 0.0;
+  EXPECT_FALSE(buf.AddSample(1000LL * kNsPerMs, zero_quat));
+  EXPECT_TRUE(buf.empty());
+
+  // Add two poses 20 ms apart rotating from 0 deg to +90 deg with antipodal
+  // quaternion sign flip on sample 2 to exercise shortest-arc SLERP.
+  const int64_t t0 = 1000LL * kNsPerMs;
+  const int64_t t1 = 1020LL * kNsPerMs;
+  const Pose3d p0 = Pose3d::FromSE3(MakeFieldRobotPose(1.0, 2.0, 0.0, 0.0));
+  Pose3d p1 =
+      Pose3d::FromSE3(MakeFieldRobotPose(1.1, 2.2, 0.5 * std::numbers::pi, 0.0));
+  p1.qw = -p1.qw;
+  p1.qx = -p1.qx;
+  p1.qy = -p1.qy;
+  p1.qz = -p1.qz;
+
+  ASSERT_TRUE(buf.AddSample(t0, p0));
+  ASSERT_TRUE(buf.AddSample(t1, p1));
+
+  // Midpoint at t0 + 10 ms -> x=1.05, y=2.10, yaw=+45 deg.
+  const auto mid = buf.Interpolate(t0 + 10LL * kNsPerMs);
+  ASSERT_TRUE(mid.has_value());
+  EXPECT_NEAR(mid->x_m, 1.05, 1e-6);
+  EXPECT_NEAR(mid->y_m, 2.10, 1e-6);
+  EXPECT_NEAR(mid->ToPose2d().yaw_rad, 0.25 * std::numbers::pi, 1e-6);
+
+  // Bounded forward extrapolation: 10 ms past t1 (linear speed ~5.59 m/s? Wait:
+  // dx=0.1, dy=0.2 in 0.02 s -> 11.18 m/s > 10 m/s -> treated as jump/held!).
+  // Use a realistic 2 m/s motion in a second buffer to test extrapolation vs
+  // teleport hold explicitly.
+  PoseHistoryBuffer smooth_buf;
+  const Pose3d s0 = Pose3d::FromSE3(MakeFieldRobotPose(2.0, 3.0, 0.0, 0.0));
+  const Pose3d s1 = Pose3d::FromSE3(MakeFieldRobotPose(2.04, 3.0, 0.04, 0.0));
+  ASSERT_TRUE(smooth_buf.AddSample(t0, s0));
+  ASSERT_TRUE(smooth_buf.AddSample(t1, s1));
+
+  const auto ext_10ms = smooth_buf.Interpolate(t1 + 10LL * kNsPerMs);
+  ASSERT_TRUE(ext_10ms.has_value());
+  EXPECT_NEAR(ext_10ms->x_m, 2.06, 1e-6);
+  EXPECT_NEAR(ext_10ms->ToPose2d().yaw_rad, 0.06, 1e-5);
+
+  // Extrapolation caps cleanly at kMaxSimPoseExtrapolationS (40 ms).
+  const auto ext_200ms = smooth_buf.Interpolate(t1 + 200LL * kNsPerMs);
+  ASSERT_TRUE(ext_200ms.has_value());
+  EXPECT_NEAR(ext_200ms->x_m, 2.12, 1e-6);
+
+  // Beyond max_age_ns (500 ms) returns std::nullopt.
+  EXPECT_FALSE(smooth_buf.Interpolate(t1 + 600LL * kNsPerMs).has_value());
+
+  // Teleport (> 10 m/s) holds newest pose without overshoot.
+  const Pose3d teleport =
+      Pose3d::FromSE3(MakeFieldRobotPose(8.0, 3.0, 0.0, 0.0));
+  ASSERT_TRUE(smooth_buf.AddSample(t1 + 20LL * kNsPerMs, teleport));
+  const auto after_tp = smooth_buf.Interpolate(t1 + 30LL * kNsPerMs);
+  ASSERT_TRUE(after_tp.has_value());
+  EXPECT_NEAR(after_tp->x_m, 8.0, 1e-6);
+}
+
+TEST(SyntheticCameraSourceTest, FollowsExternalPoseProviderAndFallsBack) {
+  std::atomic<bool> use_external{true};
+  SyntheticCameraSource::Options opts;
+  opts.source.camera_id = 0;
+  opts.source.name = "ext-sim-cam";
+  opts.source.width = 320;
+  opts.source.height = 240;
+  opts.source.fps = 60.0;
+  opts.layout = MakeDefaultDemoFieldLayout();
+  opts.external_pose_provider =
+      [&](int64_t /*capture_time_ns*/) -> std::optional<Pose3d> {
+    if (!use_external.load(std::memory_order_acquire)) {
+      return std::nullopt;
+    }
+    return Pose3d::FromSE3(MakeFieldRobotPose(3.25, 4.15, 0.25, 0.0));
+  };
+
+  SyntheticCameraSource src(std::move(opts));
+  std::atomic<int> frames{0};
+  src.SetFrameCallback([&](const Frame&) {
+    frames.fetch_add(1, std::memory_order_acq_rel);
+  });
+  ASSERT_TRUE(src.Start());
+
+  for (int i = 0; i < 100 && frames.load(std::memory_order_acquire) < 3; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_GE(frames.load(std::memory_order_acquire), 3);
+  EXPECT_TRUE(src.UsingExternalPose());
+  const Pose2d ext_truth = src.LatestGroundTruthPose();
+  EXPECT_NEAR(ext_truth.x_m, 3.25, 1e-5);
+  EXPECT_NEAR(ext_truth.y_m, 4.15, 1e-5);
+  EXPECT_NEAR(ext_truth.yaw_rad, 0.25, 1e-5);
+
+  // Stop supplying external pose -> falls back gracefully to built-in orbit.
+  const int before_fallback = frames.load(std::memory_order_acquire);
+  use_external.store(false, std::memory_order_release);
+  for (int i = 0;
+       i < 100 && frames.load(std::memory_order_acquire) < before_fallback + 3;
+       ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  EXPECT_FALSE(src.UsingExternalPose());
+  src.Stop();
 }
 
 }  // namespace

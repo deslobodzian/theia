@@ -6,6 +6,7 @@
 #include <numbers>
 #include <thread>
 
+#include "core/pose_history.hpp"
 #include "core/time.hpp"
 
 namespace vision {
@@ -318,6 +319,12 @@ Pose2d SyntheticCameraSource::LatestGroundTruthPose() const {
   return latest_truth_;
 }
 
+void SyntheticCameraSource::SetExternalPoseProvider(
+    Options::ExternalPoseProvider provider) {
+  std::lock_guard lock(mutex_);
+  options_.external_pose_provider = std::move(provider);
+}
+
 void SyntheticCameraSource::UpdateCameraModel(
     const gpu_apriltags::CameraModel& model) {
   std::lock_guard lock(mutex_);
@@ -414,6 +421,7 @@ void SyntheticCameraSource::RunLoop() {
     FrameCallback cb;
     SyntheticRenderOptions render_opts;
     SyntheticFaultInjection fault;
+    Options::ExternalPoseProvider ext_pose_provider;
     uint64_t expected_epoch = 0;
     int64_t epoch_ns = fallback_t0_ns;
     {
@@ -451,6 +459,7 @@ void SyntheticCameraSource::RunLoop() {
       }
       layout = options_.layout;
       cb = frame_cb_;
+      ext_pose_provider = options_.external_pose_provider;
       render_opts = options_.render;
       render_opts.rng_seed = options_.render.rng_seed + seq;
       if (options_.trajectory_epoch_ns > 0) {
@@ -472,22 +481,36 @@ void SyntheticCameraSource::RunLoop() {
       continue;
     }
 
-    const double elapsed_s =
-        static_cast<double>(frame_start - epoch_ns) * kSecondsPerNs;
-    const double phase =
-        kTwoPi * elapsed_s / std::max(1.0, options_.cycle_period_s);
-    const double rx =
-        options_.center_x_m + options_.orbit_radius_x_m * std::sin(phase);
-    const double ry = options_.center_y_m +
-                      options_.orbit_radius_y_m * std::sin(2.0 * phase) * 0.5;
-    const double ryaw = options_.yaw_sweep_rad * std::cos(phase);
-
-    {
-      std::lock_guard lock(mutex_);
-      latest_truth_ = Pose2d{rx, ry, ryaw};
+    gpu_apriltags::SE3 T_field_robot{};
+    Pose2d truth_2d{};
+    bool used_external_pose = false;
+    if (ext_pose_provider) {
+      if (const auto ext_pose = ext_pose_provider(frame_start);
+          ext_pose.has_value() && IsValidPose3d(*ext_pose)) {
+        T_field_robot = ext_pose->ToSE3();
+        truth_2d = ext_pose->ToPose2d();
+        used_external_pose = true;
+      }
+    }
+    if (!used_external_pose) {
+      const double elapsed_s =
+          static_cast<double>(frame_start - epoch_ns) * kSecondsPerNs;
+      const double phase =
+          kTwoPi * elapsed_s / std::max(1.0, options_.cycle_period_s);
+      const double rx =
+          options_.center_x_m + options_.orbit_radius_x_m * std::sin(phase);
+      const double ry = options_.center_y_m +
+                        options_.orbit_radius_y_m * std::sin(2.0 * phase) * 0.5;
+      const double ryaw = options_.yaw_sweep_rad * std::cos(phase);
+      truth_2d = Pose2d{rx, ry, ryaw};
+      T_field_robot = MakeFieldRobotPose(rx, ry, ryaw, 0.0);
     }
 
-    const auto T_field_robot = MakeFieldRobotPose(rx, ry, ryaw, 0.0);
+    using_external_pose_.store(used_external_pose, std::memory_order_release);
+    {
+      std::lock_guard lock(mutex_);
+      latest_truth_ = truth_2d;
+    }
 
     FieldLayout render_layout = layout;
     if (fault.inject_steep_angle_tag) {
