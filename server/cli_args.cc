@@ -2,6 +2,7 @@
 
 #include <arpa/inet.h>
 
+#include <cctype>
 #include <cerrno>
 #include <charconv>
 #include <cmath>
@@ -34,6 +35,20 @@ bool IsValidIpv4Address(std::string_view value) noexcept {
   in_addr addr{};
   const std::string copy(value);
   return ::inet_pton(AF_INET, copy.c_str(), &addr) == 1;
+}
+
+bool IsValidNonEmptyNtTopic(std::string_view value) noexcept {
+  if (value.empty()) return false;
+  if (std::isspace(static_cast<unsigned char>(value.front())) != 0 ||
+      std::isspace(static_cast<unsigned char>(value.back())) != 0) {
+    return false;
+  }
+  for (const char ch : value) {
+    if (std::iscntrl(static_cast<unsigned char>(ch)) != 0) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool ParseIntStrict(std::string_view val, int min_v, int max_v, int* out,
@@ -116,6 +131,7 @@ std::string FormatServerUsage() {
       << "  --bandwidth-cap-kbps <N>  Aggregate browser stream cap in kbps (default "
       << static_cast<int>(kDefaultBandwidthCapKbps) << ")\n"
       << "  --demo                    Run synthetic multi-camera 3D AprilTag rig (default)\n"
+      << "  --sim                     Run synthetic multi-camera rig driven by inbound NT4 robot pose (enables NT4)\n"
       << "  --demo-cameras <N>        Number of synthetic demo cameras "
       << kMinDemoCameraCount << ".." << kMaxDemoCameraCount << " (default "
       << kDefaultDemoCameraCount << ")\n"
@@ -134,6 +150,7 @@ std::string FormatServerUsage() {
       << "  --nt-team <N>             FRC team number (resolves 10.TE.AM.2)\n"
       << "  --nt-port <N>             NetworkTables 4 port (default "
       << vision::kDefaultNt4Port << ")\n"
+      << "  --sim-pose-topic <topic>  NT4 struct:Pose3d/Pose2d topic driving --sim/--demo cameras (default <prefix>/sim/robot_pose)\n"
       << "  --no-nt                   Disable NetworkTables 4 adapter\n"
       << "  --width <N>               Requested camera width in pixels (default "
       << vision::kDefaultCameraWidthPx << ")\n"
@@ -169,6 +186,14 @@ CliParseStatus ParseServerArgs(std::span<const char* const> args,
   if (!env_bundle_id.empty()) {
     parsed.bundle_id.assign(env_bundle_id);
   }
+
+  bool saw_sim = false;
+  bool saw_no_nt = false;
+  bool saw_live = false;
+  bool saw_camera = false;
+  bool saw_replay = false;
+  bool saw_demo = false;
+  bool saw_sim_pose_topic = false;
 
   for (size_t i = 1; i < args.size(); ++i) {
     const std::string_view arg(args[i]);
@@ -227,21 +252,32 @@ CliParseStatus ParseServerArgs(std::span<const char* const> args,
       if (!next("--camera", parsed.camera_device)) {
         return CliParseStatus::kError;
       }
+      saw_camera = true;
       parsed.demo_mode = (parsed.camera_device == "synthetic");
       parsed.replay_dir.clear();
     } else if (arg == "--live") {
+      saw_live = true;
       parsed.demo_mode = false;
       parsed.replay_dir.clear();
       parsed.camera_device.clear();
     } else if (arg == "--demo") {
+      saw_demo = true;
       parsed.demo_mode = true;
       parsed.replay_dir.clear();
       parsed.camera_device.clear();
+    } else if (arg == "--sim") {
+      saw_sim = true;
+      parsed.demo_mode = true;
+      parsed.replay_dir.clear();
+      parsed.camera_device.clear();
+      parsed.nt4_config.enabled = true;
+      parsed.nt4_enabled_override = true;
     } else if (arg == "--replay") {
       std::string v;
       if (!next("--replay", v)) {
         return CliParseStatus::kError;
       }
+      saw_replay = true;
       parsed.replay_dir = std::move(v);
       parsed.demo_mode = false;
       parsed.camera_device.clear();
@@ -312,7 +348,22 @@ CliParseStatus ParseServerArgs(std::span<const char* const> args,
       parsed.nt4_config.server_host.clear();
       parsed.nt4_team_override = true;
       parsed.nt4_host_override = false;
+    } else if (arg == "--sim-pose-topic") {
+      std::string v;
+      if (!next("--sim-pose-topic", v)) {
+        return CliParseStatus::kError;
+      }
+      if (!IsValidNonEmptyNtTopic(v)) {
+        SetError(error,
+                 "Invalid topic '" + v +
+                     "' for --sim-pose-topic (must be non-blank without "
+                     "leading/trailing whitespace or control characters)");
+        return CliParseStatus::kError;
+      }
+      parsed.nt4_config.sim_robot_pose_topic = std::move(v);
+      saw_sim_pose_topic = true;
     } else if (arg == "--no-nt") {
+      saw_no_nt = true;
       parsed.nt4_config.enabled = false;
       parsed.nt4_enabled_override = true;
     } else if (arg == "--width") {
@@ -368,6 +419,35 @@ CliParseStatus ParseServerArgs(std::span<const char* const> args,
                           "'");
       return CliParseStatus::kError;
     }
+  }
+
+  if (saw_sim) {
+    if (saw_no_nt) {
+      SetError(error, "--sim cannot be combined with --no-nt");
+      return CliParseStatus::kError;
+    }
+    if (saw_live) {
+      SetError(error, "--sim cannot be combined with --live");
+      return CliParseStatus::kError;
+    }
+    if (saw_camera) {
+      SetError(error, "--sim cannot be combined with --camera");
+      return CliParseStatus::kError;
+    }
+    if (saw_replay) {
+      SetError(error, "--sim cannot be combined with --replay");
+      return CliParseStatus::kError;
+    }
+    if (saw_demo) {
+      SetError(error, "--sim cannot be combined with --demo");
+      return CliParseStatus::kError;
+    }
+  }
+  if (saw_sim_pose_topic && (!parsed.demo_mode || !parsed.replay_dir.empty())) {
+    SetError(
+        error,
+        "--sim-pose-topic is only valid in synthetic --sim or --demo mode");
+    return CliParseStatus::kError;
   }
 
   *out_cfg = std::move(parsed);

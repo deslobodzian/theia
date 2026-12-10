@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -1209,6 +1210,20 @@ CalibrationFrameSample GenerateDemoCalibrationSample(
   return sample;
 }
 
+bool IsValidOptionalNtTopic(std::string_view value) noexcept {
+  if (value.empty()) return true;
+  if (std::isspace(static_cast<unsigned char>(value.front())) != 0 ||
+      std::isspace(static_cast<unsigned char>(value.back())) != 0) {
+    return false;
+  }
+  for (const char ch : value) {
+    if (std::iscntrl(static_cast<unsigned char>(ch)) != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
 nt4::NetworkTablesConfig Nt4ConfigFromSettings(const Nt4Settings& s) {
   nt4::NetworkTablesConfig c;
   c.enabled = s.enabled;
@@ -2279,6 +2294,7 @@ bool VisionServer::Start() {
   if (persisted) {
     nt_cfg = Nt4ConfigFromSettings(persisted->nt4);
     nt_cfg.gyro_rotation2d_topic = config_.nt4_config.gyro_rotation2d_topic;
+    nt_cfg.sim_robot_pose_topic = config_.nt4_config.sim_robot_pose_topic;
     if (!config_.nt4_config.enabled || config_.nt4_enabled_override) {
       nt_cfg.enabled = config_.nt4_config.enabled;
     }
@@ -2578,6 +2594,16 @@ bool VisionServer::Start() {
       pcfg.calibrated = slot->calibrated_for_resolution;
       pcfg.latency_offset_ms = ccfg.latency_offset_ms;
 
+      if (nt4_adapter_) {
+        std::weak_ptr<nt4::NetworkTablesAdapter> weak_nt4 = nt4_adapter_;
+        sopts.external_pose_provider =
+            [weak_nt4](int64_t capture_time_ns) -> std::optional<Pose3d> {
+          if (auto nt4 = weak_nt4.lock()) {
+            return nt4->SimRobotPoseAt(capture_time_ns);
+          }
+          return std::nullopt;
+        };
+      }
       auto syn = std::make_unique<SyntheticCameraSource>(sopts);
       slot->runner = CreateCameraRunnerForSlot(
           slot, std::move(pcfg), std::move(syn), slot->config.enabled);
@@ -4238,6 +4264,8 @@ nlohmann::json VisionServer::BuildAppSnapshotJson() const {
            {"server_port", nt_cfg.server_port},
            {"team_number", nt_cfg.team_number},
            {"table_prefix", nt_cfg.table_prefix},
+           {"sim_robot_pose_topic", nt_cfg.sim_robot_pose_topic},
+           {"sim_pose_active", nt4_adapter_->HasActiveSimRobotPose()},
            {"publishing_active", nt_publishing},
            {"last_publish_age_ms", nt4_adapter_->last_publish_age_ms()},
            {"server_offset_us", nt4_adapter_->server_time_offset_us()},
@@ -5212,6 +5240,38 @@ bool VisionServer::ApplyImportedConfig(const VisionConfig& imported,
     }
   }
 
+  // Pre-validate optional runtime NT4 topic overrides in raw_json before
+  // mutating live state.
+  std::optional<std::string> imported_gyro_topic;
+  std::optional<std::string> imported_sim_pose_topic;
+  if (raw_json && raw_json->contains("nt4") &&
+      (*raw_json)["nt4"].is_object()) {
+    const auto& nt_j = (*raw_json)["nt4"];
+    if (nt_j.contains("gyro_rotation2d_topic")) {
+      if (!nt_j["gyro_rotation2d_topic"].is_string()) {
+        if (error) *error = "nt4.gyro_rotation2d_topic must be a string";
+        return false;
+      }
+      imported_gyro_topic = nt_j["gyro_rotation2d_topic"].get<std::string>();
+    }
+    if (nt_j.contains("sim_robot_pose_topic")) {
+      if (!nt_j["sim_robot_pose_topic"].is_string()) {
+        if (error) *error = "nt4.sim_robot_pose_topic must be a string";
+        return false;
+      }
+      const std::string topic = nt_j["sim_robot_pose_topic"].get<std::string>();
+      if (!IsValidOptionalNtTopic(topic)) {
+        if (error) {
+          *error =
+              "nt4.sim_robot_pose_topic must be empty or a non-blank topic "
+              "without leading/trailing whitespace or control characters";
+        }
+        return false;
+      }
+      imported_sim_pose_topic = topic;
+    }
+  }
+
   // Load any updated field layout outside config_mu_.
   std::optional<FieldLayout> next_layout;
   std::string next_layout_path;
@@ -5300,6 +5360,8 @@ bool VisionServer::ApplyImportedConfig(const VisionConfig& imported,
   }
 
   // Commit in-memory server/camera configuration atomically under brief locks.
+  const nt4::NetworkTablesConfig prev_nt_cfg =
+      nt4_adapter_ ? nt4_adapter_->GetConfig() : nt4::NetworkTablesConfig{};
   nt4::NetworkTablesConfig nt_cfg;
   bool update_nt4 = false;
   {
@@ -5380,6 +5442,10 @@ bool VisionServer::ApplyImportedConfig(const VisionConfig& imported,
     }
     if (nt4_adapter_) {
       nt_cfg = Nt4ConfigFromSettings(imported.nt4);
+      nt_cfg.gyro_rotation2d_topic = imported_gyro_topic.value_or(
+          prev_nt_cfg.gyro_rotation2d_topic);
+      nt_cfg.sim_robot_pose_topic = imported_sim_pose_topic.value_or(
+          prev_nt_cfg.sim_robot_pose_topic);
       const bool replay_mode = !config_.replay_dir.empty();
       nt_cfg.demo_mode = config_.demo_mode && !replay_mode;
       nt_cfg.replay_mode = replay_mode;
@@ -6268,6 +6334,7 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
       std::optional<std::string> next_prefix;
       std::optional<bool> next_pub_json;
       std::optional<std::string> next_gyro_topic;
+      std::optional<std::string> next_sim_pose_topic;
       if (j.contains("enabled")) next_enabled = j["enabled"].get<bool>();
       if (j.contains("server_host")) {
         next_host = j["server_host"].get<std::string>();
@@ -6286,6 +6353,24 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
       }
       if (j.contains("gyro_rotation2d_topic")) {
         next_gyro_topic = j["gyro_rotation2d_topic"].get<std::string>();
+      }
+      if (j.contains("sim_robot_pose_topic")) {
+        if (!j["sim_robot_pose_topic"].is_string()) {
+          SendJson(cfd, kHttpStatusBadRequest,
+                   {{"error", "sim_robot_pose_topic must be a string"}});
+          return;
+        }
+        const std::string topic = j["sim_robot_pose_topic"].get<std::string>();
+        if (!IsValidOptionalNtTopic(topic)) {
+          SendJson(
+              cfd, kHttpStatusBadRequest,
+              {{"error",
+                "sim_robot_pose_topic must be empty (for default) or a "
+                "non-blank topic without leading/trailing whitespace or "
+                "control characters"}});
+          return;
+        }
+        next_sim_pose_topic = topic;
       }
 
       bool locked = false;
@@ -6308,6 +6393,9 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
           }
           if (next_gyro_topic.has_value()) {
             cfg.gyro_rotation2d_topic = *next_gyro_topic;
+          }
+          if (next_sim_pose_topic.has_value()) {
+            cfg.sim_robot_pose_topic = *next_sim_pose_topic;
           }
           cfg.demo_mode = config_.demo_mode && !replay_mode;
           cfg.replay_mode = replay_mode;

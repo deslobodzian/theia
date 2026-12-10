@@ -117,6 +117,8 @@ TEST(CliArgsTest, HelpReturnsKHelpWithoutMutatingConfig) {
   EXPECT_NE(usage.find("--port"), std::string::npos);
   EXPECT_NE(usage.find("--bind"), std::string::npos);
   EXPECT_NE(usage.find("--bandwidth-cap-kbps"), std::string::npos);
+  EXPECT_NE(usage.find("--sim "), std::string::npos);
+  EXPECT_NE(usage.find("--sim-pose-topic"), std::string::npos);
   EXPECT_NE(usage.find("--width"), std::string::npos);
   EXPECT_NE(usage.find("--height"), std::string::npos);
   EXPECT_NE(usage.find("--help"), std::string::npos);
@@ -559,6 +561,8 @@ TEST(CliArgsTest, FullValidFlagCombinationsAndBundleIdFallback) {
         "5687",
         "--nt-port",
         "5811",
+        "--sim-pose-topic",
+        "/Robot/SimPose",
         "--width",
         "1280",
         "--height",
@@ -586,6 +590,7 @@ TEST(CliArgsTest, FullValidFlagCombinationsAndBundleIdFallback) {
     EXPECT_EQ(cfg.nt4_config.team_number, kTestFrcTeamNumber);
     EXPECT_TRUE(cfg.nt4_config.server_host.empty());
     EXPECT_EQ(cfg.nt4_config.server_port, kTestNt4Port);
+    EXPECT_EQ(cfg.nt4_config.sim_robot_pose_topic, "/Robot/SimPose");
     EXPECT_TRUE(cfg.nt4_team_override);
     EXPECT_TRUE(cfg.nt4_port_override);
     EXPECT_EQ(cfg.width, kTestWidthPx);
@@ -627,6 +632,191 @@ TEST(CliArgsTest, FullValidFlagCombinationsAndBundleIdFallback) {
     EXPECT_FALSE(cfg.nt4_config.enabled);
     EXPECT_TRUE(cfg.nt4_enabled_override);
     EXPECT_EQ(cfg.bundle_id, "cli-bundle-override");
+  }
+}
+
+TEST(CliArgsTest, SimFlagConfiguresSyntheticModeWithForcedNt4AndDefaults) {
+  std::string err;
+
+  // Bare --sim enables synthetic rig with forced NT4 and preserves default
+  // 127.0.0.1:5810 target, clearing any stale non-synthetic fields.
+  {
+    ServerConfig cfg;
+    cfg.demo_mode = false;
+    cfg.replay_dir = "/tmp/stale_replay";
+    cfg.camera_device = "/dev/video0";
+    cfg.nt4_config.enabled = false;
+    cfg.nt4_enabled_override = false;
+
+    EXPECT_EQ(ParseVec({"vision_server", "--sim"}, &cfg, &err),
+              CliParseStatus::kOk)
+        << err;
+    EXPECT_TRUE(err.empty());
+    EXPECT_TRUE(cfg.demo_mode);
+    EXPECT_TRUE(cfg.replay_dir.empty());
+    EXPECT_TRUE(cfg.camera_device.empty());
+    EXPECT_TRUE(cfg.nt4_config.enabled);
+    EXPECT_TRUE(cfg.nt4_enabled_override);
+    EXPECT_EQ(cfg.nt4_config.server_host, "127.0.0.1");
+    EXPECT_EQ(cfg.nt4_config.server_port, vision::kDefaultNt4Port);
+    EXPECT_EQ(cfg.nt4_config.team_number, 0);
+    EXPECT_FALSE(cfg.nt4_host_override);
+    EXPECT_FALSE(cfg.nt4_team_override);
+    EXPECT_FALSE(cfg.nt4_port_override);
+  }
+
+  // --sim combined with --sim-pose-topic, --demo-cameras, and NT4 overrides.
+  {
+    ServerConfig cfg;
+    const std::vector<const char*> args = {
+        "vision_server",
+        "--sim",
+        "--sim-pose-topic",
+        "/SmartDashboard/RobotPose",
+        "--demo-cameras",
+        "2",
+        "--nt-host",
+        "127.0.0.1",
+        "--nt-port",
+        "5811",
+        "--layout",
+        "core/data/2026-rebuilt-welded.json",
+    };
+    EXPECT_EQ(ParseVec(args, &cfg, &err), CliParseStatus::kOk) << err;
+    EXPECT_TRUE(cfg.demo_mode);
+    EXPECT_EQ(cfg.demo_camera_count, 2);
+    EXPECT_EQ(cfg.nt4_config.sim_robot_pose_topic, "/SmartDashboard/RobotPose");
+    EXPECT_TRUE(cfg.nt4_config.enabled);
+    EXPECT_TRUE(cfg.nt4_enabled_override);
+    EXPECT_EQ(cfg.nt4_config.server_host, "127.0.0.1");
+    EXPECT_EQ(cfg.nt4_config.server_port, kTestNt4Port);
+    EXPECT_TRUE(cfg.nt4_host_override);
+    EXPECT_TRUE(cfg.nt4_port_override);
+    EXPECT_EQ(cfg.field_layout_path, "core/data/2026-rebuilt-welded.json");
+  }
+
+  // NT4 overrides placed before --sim are preserved (not reset to 127.0.0.1).
+  {
+    ServerConfig cfg;
+    EXPECT_EQ(ParseVec({"vision_server", "--nt-team", "5687", "--nt-port",
+                        "5811", "--sim"},
+                       &cfg, &err),
+              CliParseStatus::kOk)
+        << err;
+    EXPECT_TRUE(cfg.demo_mode);
+    EXPECT_TRUE(cfg.nt4_config.enabled);
+    EXPECT_TRUE(cfg.nt4_enabled_override);
+    EXPECT_EQ(cfg.nt4_config.team_number, kTestFrcTeamNumber);
+    EXPECT_TRUE(cfg.nt4_config.server_host.empty());
+    EXPECT_EQ(cfg.nt4_config.server_port, kTestNt4Port);
+    EXPECT_TRUE(cfg.nt4_team_override);
+    EXPECT_TRUE(cfg.nt4_port_override);
+  }
+
+  // --sim-pose-topic is also allowed in default synthetic mode and --camera
+  // synthetic.
+  {
+    ServerConfig cfg;
+    EXPECT_EQ(ParseVec({"vision_server", "--sim-pose-topic",
+                        "/SmartDashboard/Robot Pose"},
+                       &cfg, &err),
+              CliParseStatus::kOk)
+        << err;
+    EXPECT_TRUE(cfg.demo_mode);
+    EXPECT_EQ(cfg.nt4_config.sim_robot_pose_topic,
+              "/SmartDashboard/Robot Pose");
+  }
+  {
+    ServerConfig cfg;
+    EXPECT_EQ(ParseVec({"vision_server", "--camera", "synthetic",
+                        "--sim-pose-topic", "/Robot/Pose"},
+                       &cfg, &err),
+              CliParseStatus::kOk)
+        << err;
+    EXPECT_TRUE(cfg.demo_mode);
+    EXPECT_EQ(cfg.nt4_config.sim_robot_pose_topic, "/Robot/Pose");
+  }
+}
+
+TEST(CliArgsTest, SimAndSimPoseTopicFailClosedOnInvalidCombinations) {
+  // --sim cannot be combined with --no-nt in either order.
+  for (const std::vector<const char*>& args :
+       std::vector<std::vector<const char*>>{
+           {"vision_server", "--sim", "--no-nt"},
+           {"vision_server", "--no-nt", "--sim"},
+       }) {
+    ServerConfig cfg;
+    cfg.port = kTestHttpPort;
+    std::string err;
+    EXPECT_EQ(ParseVec(args, &cfg, &err), CliParseStatus::kError);
+    EXPECT_NE(err.find("--sim cannot be combined with --no-nt"),
+              std::string::npos)
+        << "err=" << err;
+    EXPECT_EQ(cfg.port, kTestHttpPort);
+    EXPECT_FALSE(cfg.nt4_enabled_override);
+  }
+
+  // --sim is mutually exclusive with --live, --demo, --camera, and --replay in
+  // either argument order.
+  const std::vector<std::pair<std::vector<const char*>, const char*>>
+      mode_conflicts = {
+          {{"vision_server", "--sim", "--live"}, "--live"},
+          {{"vision_server", "--live", "--sim"}, "--live"},
+          {{"vision_server", "--sim", "--demo"}, "--demo"},
+          {{"vision_server", "--demo", "--sim"}, "--demo"},
+          {{"vision_server", "--sim", "--camera", "/dev/video0"}, "--camera"},
+          {{"vision_server", "--camera", "synthetic", "--sim"}, "--camera"},
+          {{"vision_server", "--sim", "--replay", "/tmp/rec"}, "--replay"},
+          {{"vision_server", "--replay", "/tmp/rec", "--sim"}, "--replay"},
+      };
+  for (const auto& [args, expected_flag] : mode_conflicts) {
+    ServerConfig cfg;
+    cfg.port = kTestHttpPort;
+    std::string err;
+    EXPECT_EQ(ParseVec(args, &cfg, &err), CliParseStatus::kError)
+        << "Expected conflict with " << expected_flag;
+    EXPECT_NE(err.find("--sim"), std::string::npos) << "err=" << err;
+    EXPECT_NE(err.find(expected_flag), std::string::npos) << "err=" << err;
+    EXPECT_EQ(cfg.port, kTestHttpPort);
+  }
+
+  // --sim-pose-topic is rejected whenever the final mode is not synthetic.
+  const std::vector<std::vector<const char*>> non_synthetic_topic_cases = {
+      {"vision_server", "--live", "--sim-pose-topic", "/Robot/SimPose"},
+      {"vision_server", "--sim-pose-topic", "/Robot/SimPose", "--live"},
+      {"vision_server", "--camera", "/dev/video0", "--sim-pose-topic",
+       "/Robot/SimPose"},
+      {"vision_server", "--replay", "/tmp/rec", "--sim-pose-topic",
+       "/Robot/SimPose"},
+      {"vision_server", "--demo", "--sim-pose-topic", "/Robot/SimPose",
+       "--replay", "/tmp/rec"},
+  };
+  for (const auto& args : non_synthetic_topic_cases) {
+    ServerConfig cfg;
+    std::string err;
+    EXPECT_EQ(ParseVec(args, &cfg, &err), CliParseStatus::kError);
+    EXPECT_NE(err.find("--sim-pose-topic"), std::string::npos) << "err=" << err;
+    EXPECT_TRUE(cfg.nt4_config.sim_robot_pose_topic.empty());
+  }
+
+  // Empty, whitespace-only, leading/trailing-whitespace, control-character, and
+  // missing --sim-pose-topic values fail closed.
+  const std::vector<std::vector<const char*>> bad_topic_cases = {
+      {"vision_server", "--sim", "--sim-pose-topic"},
+      {"vision_server", "--sim", "--sim-pose-topic", ""},
+      {"vision_server", "--sim", "--sim-pose-topic", " "},
+      {"vision_server", "--sim", "--sim-pose-topic", "   \t\n  "},
+      {"vision_server", "--sim", "--sim-pose-topic", " /vision/sim/robot_pose"},
+      {"vision_server", "--sim", "--sim-pose-topic", "/vision/sim/robot_pose "},
+      {"vision_server", "--sim", "--sim-pose-topic", "/vision/sim\npose"},
+      {"vision_server", "--sim", "--sim-pose-topic", "--demo-cameras", "2"},
+  };
+  for (const auto& args : bad_topic_cases) {
+    ServerConfig cfg;
+    std::string err;
+    EXPECT_EQ(ParseVec(args, &cfg, &err), CliParseStatus::kError);
+    EXPECT_NE(err.find("--sim-pose-topic"), std::string::npos) << "err=" << err;
+    EXPECT_TRUE(cfg.nt4_config.sim_robot_pose_topic.empty());
   }
 }
 
