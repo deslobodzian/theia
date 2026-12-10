@@ -4,6 +4,7 @@
 import ast
 import io
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -140,6 +141,131 @@ class ArgumentSplittingAndValidationTest(unittest.TestCase):
                 ],
             )
 
+    def test_sim_mode_defaults_and_overrides(self):
+        self.assertEqual(ld.DEFAULT_SIM_NT_HOST, "127.0.0.1")
+        self.assertEqual(ld.DEFAULT_SIM_POSE_TOPIC, "/vision/sim/robot_pose")
+
+        with tempfile.TemporaryDirectory() as td:
+            layout_path = os.path.join(td, ld.DEFAULT_LAYOUT_REL)
+            os.makedirs(os.path.dirname(layout_path), exist_ok=True)
+            with open(layout_path, "w", encoding="utf-8") as f:
+                f.write("{}")
+
+            # 1. Default `run --sim` and `dev --sim`: --sim, auto-layout, NT4 127.0.0.1:5810, never --no-nt.
+            for verb, is_dev in (("run", False), ("dev", True)):
+                args, extra = self._parse([verb, "--sim"])
+                ld.validate_local_args(args, is_dev=is_dev)
+                self.assertEqual(ld._effective_mode(args), "sim")
+                self.assertEqual(
+                    ld.build_bazel_command("bazel", opt=ld._use_opt(args, is_dev), mock_nt=args.mock_nt),
+                    ["bazel", "build", "-c", "opt", ld.VISION_SERVER_TARGET]
+                    if not is_dev
+                    else ["bazel", "build", ld.VISION_SERVER_TARGET],
+                )
+                cmd = ld.build_vision_server_command("/bin/vision_server", td, args, extra)
+                self.assertIn("--sim", cmd)
+                self.assertNotIn("--demo", cmd)
+                self.assertNotIn("--no-nt", cmd)
+                self.assertNotIn("--sim-pose-topic", cmd)
+                self.assertEqual(cmd[cmd.index("--layout") + 1], layout_path)
+                self.assertEqual(cmd[cmd.index("--nt-host") + 1], "127.0.0.1")
+                self.assertEqual(cmd[cmd.index("--nt-port") + 1], "5810")
+
+            # 2. --sim with --sim-cameras, --sim-pose-topic, explicit --nt-host/--nt-port, and extra passthrough.
+            args_host, extra_host = self._parse([
+                "run", "--sim", "--sim-cameras", "2",
+                "--sim-pose-topic", "/SmartDashboard/RobotPose",
+                "--nt-host", "192.168.1.50", "--nt-port", "5819",
+                "--layout", "/custom/field.json",
+                "--", "--width", "1280",
+            ])
+            ld.validate_local_args(args_host, is_dev=False)
+            cmd_host = ld.build_vision_server_command("/bin/vision_server", td, args_host, extra_host)
+            self.assertIn("--sim", cmd_host)
+            self.assertEqual(cmd_host[cmd_host.index("--demo-cameras") + 1], "2")
+            self.assertEqual(cmd_host[cmd_host.index("--sim-pose-topic") + 1], "/SmartDashboard/RobotPose")
+            self.assertEqual(cmd_host[cmd_host.index("--nt-host") + 1], "192.168.1.50")
+            self.assertEqual(cmd_host[cmd_host.index("--nt-port") + 1], "5819")
+            self.assertEqual(cmd_host[cmd_host.index("--layout") + 1], "/custom/field.json")
+            self.assertNotIn("--no-nt", cmd_host)
+            self.assertEqual(cmd_host[-2:], ["--width", "1280"])
+
+            # 3. --sim accepts --demo-cameras alias and --nt-team override.
+            args_team, extra_team = self._parse([
+                "dev", "--sim", "--demo-cameras", "4", "--nt-team", "5687", "--nt-port", "5815",
+            ])
+            ld.validate_local_args(args_team, is_dev=True)
+            cmd_team = ld.build_vision_server_command("/bin/vision_server", td, args_team, extra_team)
+            self.assertIn("--sim", cmd_team)
+            self.assertEqual(cmd_team[cmd_team.index("--demo-cameras") + 1], "4")
+            self.assertEqual(cmd_team[cmd_team.index("--nt-team") + 1], "5687")
+            self.assertEqual(cmd_team[cmd_team.index("--nt-port") + 1], "5815")
+            self.assertNotIn("--nt-host", cmd_team)
+            self.assertNotIn("--no-nt", cmd_team)
+
+            # 4. --demo also forwards explicit --sim-pose-topic.
+            args_demo, extra_demo = self._parse([
+                "dev", "--demo", "--sim-pose-topic", "/AdvantageKit/RealOutputs/RobotPose",
+            ])
+            ld.validate_local_args(args_demo, is_dev=True)
+            cmd_demo = ld.build_vision_server_command("/bin/vision_server", td, args_demo, extra_demo)
+            self.assertIn("--demo", cmd_demo)
+            self.assertEqual(
+                cmd_demo[cmd_demo.index("--sim-pose-topic") + 1],
+                "/AdvantageKit/RealOutputs/RobotPose",
+            )
+
+    def test_sim_mode_fail_closed_rejections(self):
+        args_no_nt, _ = self._parse(["run", "--sim", "--no-nt"])
+        with self.assertRaises(ValueError) as ctx_no_nt:
+            ld.validate_local_args(args_no_nt, is_dev=False)
+        self.assertIn("--sim requires NetworkTables 4", str(ctx_no_nt.exception))
+        self.assertIn("--no-nt", str(ctx_no_nt.exception))
+
+        args_mock_nt, _ = self._parse(["dev", "--sim", "--mock-nt"])
+        with self.assertRaises(ValueError) as ctx_mock_nt:
+            ld.validate_local_args(args_mock_nt, is_dev=True)
+        self.assertIn("--demo --mock-nt", str(ctx_mock_nt.exception))
+
+        bad_cases = [
+            (["run", "--sim", "--sim-cameras", "2", "--demo-cameras", "2"], False),
+            (["dev", "--sim", "--sim-cameras", "0"], True),
+            (["dev", "--sim", "--sim-cameras", "5"], True),
+            (["dev", "--demo", "--sim-cameras", "2"], True),
+            (["dev", "--live", "--sim-cameras", "2"], True),
+            (["run", "--camera", "/dev/video0", "--sim-cameras", "2"], False),
+            (["run", "--replay", "/tmp", "--dry-run", "--sim-cameras", "2"], False),
+            (["run", "--sim", "--sim-pose-topic", ""], False),
+            (["run", "--sim", "--sim-pose-topic", "   \t "], False),
+            (["run", "--sim", "--sim-pose-topic", "/vision/sim/robot_pose\n"], False),
+            (["dev", "--live", "--sim-pose-topic", "/SmartDashboard/Pose"], True),
+            (["run", "--camera", "/dev/video0", "--sim-pose-topic", "/SmartDashboard/Pose"], False),
+            (["run", "--replay", "/tmp", "--dry-run", "--sim-pose-topic", "/SmartDashboard/Pose"], False),
+            (["run", "--sim", "--nt-host", "127.0.0.1", "--nt-team", "5687"], False),
+            (["run", "--sim", "--port", "5810", "--nt-port", "5810"], False),
+            (["dev", "--sim", "--ui-port", "5810", "--nt-port", "5810"], True),
+        ]
+        for argv, is_dev in bad_cases:
+            args, _ = self._parse(argv)
+            with self.assertRaises(ValueError, msg=f"expected ValueError for {argv}"):
+                ld.validate_local_args(args, is_dev=is_dev)
+
+        # Remote --nt-host on same port number as local --port is permitted.
+        args_remote_port, _ = self._parse(["run", "--sim", "--nt-host", "10.56.87.2", "--port", "5810", "--nt-port", "5810"])
+        ld.validate_local_args(args_remote_port, is_dev=False)
+
+        # Mutually exclusive mode flags with --sim rejected by argparse.
+        for bad_mutex in (
+            ["run", "--sim", "--demo"],
+            ["run", "--sim", "--live"],
+            ["dev", "--sim", "--camera", "cam0"],
+            ["dev", "--sim", "--replay", "/tmp"],
+        ):
+            err = io.StringIO()
+            with redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+                self._parse(bad_mutex)
+            self.assertEqual(cm.exception.code, 2, f"expected argparse exit 2 for {bad_mutex}")
+
 
 class WebStalenessAndPreflightTest(unittest.TestCase):
     def test_is_web_dist_stale(self):
@@ -264,6 +390,154 @@ class DryRunAndOrchestrationTest(unittest.TestCase):
             vite_event = [e for e in events if e[0] == "spawn" and e[1] == "vite"][0]
             self.assertEqual(vite_event[4], "http://127.0.0.1:5815")
             self.assertEqual(events[-1], ("shutdown",))
+
+    def test_sim_dry_run_skips_probe_and_prints_sim_plan(self):
+        with tempfile.TemporaryDirectory() as td:
+            layout_path = os.path.join(td, ld.DEFAULT_LAYOUT_REL)
+            os.makedirs(os.path.dirname(layout_path), exist_ok=True)
+            with open(layout_path, "w", encoding="utf-8") as f:
+                f.write("{}")
+
+            with mock.patch.object(
+                ld, "is_tcp_endpoint_reachable", side_effect=AssertionError("must not probe during --dry-run")
+            ):
+                for argv, expected_tokens in (
+                    (
+                        ["--repo", td, "run", "--sim", "--dry-run"],
+                        ["mode=sim", "--sim", "--nt-host 127.0.0.1", "--nt-port 5810", "/vision/sim/robot_pose"],
+                    ),
+                    (
+                        ["--repo", td, "dev", "--sim", "--dry-run"],
+                        ["mode=sim", "--sim", "--nt-host 127.0.0.1", "--nt-port 5810", "sim (robot-driven pose via NT4)"],
+                    ),
+                    (
+                        [
+                            "--repo", td, "run", "--sim",
+                            "--sim-pose-topic", "/SmartDashboard/RobotPose",
+                            "--sim-cameras", "2", "--dry-run",
+                        ],
+                        ["--sim", "--demo-cameras 2", "--sim-pose-topic /SmartDashboard/RobotPose"],
+                    ),
+                ):
+                    out = io.StringIO()
+                    with redirect_stdout(out):
+                        rc = cli.main(argv)
+                    self.assertEqual(rc, 0, f"failed for {argv}")
+                    text = out.getvalue()
+                    self.assertNotIn("--no-nt", text)
+                    for tok in expected_tokens:
+                        self.assertIn(tok, text, f"missing {tok!r} for {argv}")
+
+    def test_sim_orchestration_allows_bound_nt_port_and_reports_banner(self):
+        with tempfile.TemporaryDirectory() as td:
+            bin_dir = os.path.join(td, "bazel-bin")
+            srv_bin = os.path.join(bin_dir, ld.VISION_SERVER_BIN_REL)
+            os.makedirs(os.path.dirname(srv_bin), exist_ok=True)
+            os.makedirs(os.path.join(td, "web", "dist"), exist_ok=True)
+            with open(srv_bin, "w", encoding="utf-8") as f:
+                f.write("")
+            with open(os.path.join(td, "web", "dist", "index.html"), "w", encoding="utf-8") as f:
+                f.write("<html></html>")
+
+            # Reserve an unused HTTP port (closed immediately) and keep a real TCP listener
+            # bound on nt_port to simulate an already-running WPILib desktop robot simulator.
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as free_sock:
+                free_sock.bind(("127.0.0.1", 0))
+                http_port = free_sock.getsockname()[1]
+
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as closed_nt_sock:
+                closed_nt_sock.bind(("127.0.0.1", 0))
+                unbound_nt_port = closed_nt_sock.getsockname()[1]
+
+            def fake_run(_cmd, **_kw):
+                return mock.Mock(returncode=0, stdout=bin_dir + "\n")
+
+            spawned_cmds = []
+
+            class FakeSupervisor:
+                def __init__(self, stop_event=None):
+                    self.stop_event = stop_event
+
+                def spawn(self, name, _tag_fn, argv, cwd, env=None):
+                    del cwd, env
+                    spawned_cmds.append((name, list(argv)))
+                    return mock.Mock()
+
+                def wait_until_exit(self):
+                    return 0
+
+                def shutdown_all(self, grace_s=3.0):
+                    del grace_s
+
+            # 1. Bound robot simulator NT4 port is ALLOWED by port preflight and detected in banner.
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sim_listener:
+                sim_listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sim_listener.bind(("127.0.0.1", 0))
+                sim_listener.listen(1)
+                bound_nt_port = sim_listener.getsockname()[1]
+
+                out_detected = io.StringIO()
+                with mock.patch.object(ld, "find_bazel", return_value="/usr/bin/bazel"), \
+                     mock.patch.object(ld, "check_submodule_status"), \
+                     mock.patch.object(ld.subprocess, "run", side_effect=fake_run), \
+                     mock.patch.object(ld, "ProcessSupervisor", FakeSupervisor), \
+                     mock.patch.object(ld, "wait_for_http_ok", return_value=True), \
+                     redirect_stdout(out_detected):
+                    rc = cli.main([
+                        "--repo", td, "run", "--sim",
+                        "--port", str(http_port),
+                        "--nt-port", str(bound_nt_port),
+                        "--skip-web",
+                    ])
+                self.assertEqual(rc, 0)
+                self.assertEqual(len(spawned_cmds), 1)
+                self.assertEqual(spawned_cmds[0][0], "server")
+                self.assertIn("--sim", spawned_cmds[0][1])
+                self.assertNotIn("--no-nt", spawned_cmds[0][1])
+                banner = out_detected.getvalue()
+                self.assertIn("sim (robot-driven pose via NT4)", banner)
+                self.assertIn(f"127.0.0.1:{bound_nt_port} (detected)", banner)
+                self.assertIn("/vision/sim/robot_pose", banner)
+
+            # 2. Unbound NT4 port prints waiting status and custom sim pose topic.
+            out_waiting = io.StringIO()
+            with mock.patch.object(ld, "find_bazel", return_value="/usr/bin/bazel"), \
+                 mock.patch.object(ld, "check_submodule_status"), \
+                 mock.patch.object(ld.subprocess, "run", side_effect=fake_run), \
+                 mock.patch.object(ld, "ProcessSupervisor", FakeSupervisor), \
+                 mock.patch.object(ld, "wait_for_http_ok", return_value=True), \
+                 redirect_stdout(out_waiting):
+                rc2 = cli.main([
+                    "--repo", td, "run", "--sim",
+                    "--port", str(http_port),
+                    "--nt-port", str(unbound_nt_port),
+                    "--sim-pose-topic", "/SmartDashboard/RobotPose",
+                    "--skip-web",
+                ])
+            self.assertEqual(rc2, 0)
+            banner2 = out_waiting.getvalue()
+            self.assertIn(f"127.0.0.1:{unbound_nt_port} (waiting for robot sim to start)", banner2)
+            self.assertIn("/SmartDashboard/RobotPose", banner2)
+
+            # 3. --nt-team skips direct probe and reports team-resolved target.
+            out_team = io.StringIO()
+            with mock.patch.object(ld, "find_bazel", return_value="/usr/bin/bazel"), \
+                 mock.patch.object(ld, "check_submodule_status"), \
+                 mock.patch.object(ld.subprocess, "run", side_effect=fake_run), \
+                 mock.patch.object(ld, "ProcessSupervisor", FakeSupervisor), \
+                 mock.patch.object(ld, "wait_for_http_ok", return_value=True), \
+                 mock.patch.object(
+                     ld, "is_tcp_endpoint_reachable", side_effect=AssertionError("must not probe external --nt-team")
+                 ), \
+                 redirect_stdout(out_team):
+                rc3 = cli.main([
+                    "--repo", td, "run", "--sim",
+                    "--port", str(http_port),
+                    "--nt-team", "5687",
+                    "--skip-web",
+                ])
+            self.assertEqual(rc3, 0)
+            self.assertIn("10.56.87.2:5810", out_team.getvalue())
 
 
 class ProcessSupervisorLiveTest(unittest.TestCase):

@@ -113,6 +113,21 @@ const STREAM_DIM_ALIGN_PX = 8;
 const NS_PER_MS = 1_000_000;
 const DEFAULT_FRAME_AGE_MS = 16;
 const DEFAULT_PUBLISH_AGE_MS = 18;
+// Printable ASCII bounds for NT4 topic validation (0x20 space .. 0x7E tilde).
+const ASCII_PRINTABLE_MIN_CODE = 0x20;
+const ASCII_DEL_CODE = 0x7f;
+
+function isValidOptionalNtTopic(topic: string): boolean {
+  if (topic.length === 0) return true;
+  if (topic.trim() !== topic) return false;
+  for (let i = 0; i < topic.length; i++) {
+    const code = topic.charCodeAt(i);
+    if (code < ASCII_PRINTABLE_MIN_CODE || code === ASCII_DEL_CODE) {
+      return false;
+    }
+  }
+  return true;
+}
 const DEFAULT_FALLBACK_FOCAL_RATIO = 0.64;
 const MIN_TAG_Z_RANGE_M = 0.35;
 const MAX_TAG_Z_RANGE_M = 9.5;
@@ -702,6 +717,8 @@ export class ReplayVisionTransport implements VisionTransport {
     team_number: DEFAULT_REPLAY_TEAM_NUMBER,
     table_prefix: '/Vision',
     gyro_rotation2d_topic: '',
+    sim_robot_pose_topic: '',
+    sim_pose_active: false,
     publishing_active: true,
     last_publish_age_ms: DEFAULT_PUBLISH_AGE_MS,
     server_offset_us: 340,
@@ -2420,6 +2437,7 @@ export class ReplayVisionTransport implements VisionTransport {
         team_number: this.nt4.team_number,
         table_prefix: this.nt4.table_prefix,
         gyro_rotation2d_topic: this.nt4.gyro_rotation2d_topic,
+        sim_robot_pose_topic: this.nt4.sim_robot_pose_topic,
       },
       cameras: Object.fromEntries(
         this.cams.map((c) => [
@@ -2465,6 +2483,17 @@ export class ReplayVisionTransport implements VisionTransport {
       if (n.table_prefix !== undefined) this.nt4.table_prefix = String(n.table_prefix);
       if (n.gyro_rotation2d_topic !== undefined) {
         this.nt4.gyro_rotation2d_topic = String(n.gyro_rotation2d_topic);
+      }
+      if (n.sim_robot_pose_topic !== undefined) {
+        const topic = String(n.sim_robot_pose_topic);
+        if (!isValidOptionalNtTopic(topic)) {
+          throw new TransportError(
+            HTTP_STATUS_BAD_REQUEST,
+            'nt4.sim_robot_pose_topic must be empty or a non-blank topic without leading/trailing whitespace or control characters.',
+            false,
+          );
+        }
+        this.nt4.sim_robot_pose_topic = topic;
       }
       this.nt4.resolved_address = resolveNt4Address(
         this.nt4.team_number,
@@ -2562,6 +2591,17 @@ export class ReplayVisionTransport implements VisionTransport {
     }
     if (patch.gyro_rotation2d_topic !== undefined) {
       this.nt4.gyro_rotation2d_topic = patch.gyro_rotation2d_topic;
+    }
+    if (patch.sim_robot_pose_topic !== undefined) {
+      const topic = patch.sim_robot_pose_topic;
+      if (!isValidOptionalNtTopic(topic)) {
+        throw new TransportError(
+          HTTP_STATUS_BAD_REQUEST,
+          'sim_robot_pose_topic must be empty (for default) or a non-blank topic without leading/trailing whitespace or control characters.',
+          false,
+        );
+      }
+      this.nt4.sim_robot_pose_topic = topic;
     }
     this.nt4.resolved_address = resolveNt4Address(
       this.nt4.team_number,

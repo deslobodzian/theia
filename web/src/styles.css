@@ -618,6 +618,11 @@
     justify-content: center;
   }
 
+  .trust-badge-demo {
+    min-inline-size: min(calc(22ch + 32px), calc(100dvw - 32px));
+    justify-content: center;
+  }
+
   .trust-badge-thermal {
     min-inline-size: min(calc(9ch + 32px), calc(100dvw - 32px));
     justify-content: center;

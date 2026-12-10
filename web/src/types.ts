@@ -17,6 +17,7 @@ export const VIS2_FLAG_JPEG = 1 << 1; // 0x02: compressed JPEG payload
 // Network ports & radio bandwidth defaults (FRC team-use ports 5800-5810; ~4 Mbps FMS radio cap).
 export const DEFAULT_HTTP_PORT = 5805;
 export const DEFAULT_NT4_PORT = 5810;
+export const DEFAULT_SIM_ROBOT_POSE_TOPIC = '/vision/sim/robot_pose';
 export const DEFAULT_BANDWIDTH_CAP_KBPS = 4000;
 export const BANDWIDTH_WARN_RATIO = 0.65; // Warn above 65% of radio bandwidth budget
 export const BANDWIDTH_FAULT_RATIO = 0.9; // Fault above 90% of radio bandwidth budget
@@ -654,6 +655,8 @@ export interface Nt4State {
   team_number: number;
   table_prefix: string;
   gyro_rotation2d_topic?: string;
+  sim_robot_pose_topic?: string;
+  sim_pose_active?: boolean;
   publishing_active: boolean;
   last_publish_age_ms: number;
   server_offset_us: number;
@@ -770,6 +773,7 @@ export interface Nt4ConfigPatch {
   table_prefix?: string;
   publish_detections_json?: boolean;
   gyro_rotation2d_topic?: string;
+  sim_robot_pose_topic?: string;
 }
 
 export interface FusionConfigPatch {

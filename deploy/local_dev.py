@@ -3,8 +3,8 @@
 
 Python 3.14+ stdlib only (no third-party packages). Keeps Bazel in charge of
 building while orchestrating multi-process local workflows:
-  - `./vision dev`: fastbuild C++ + Vite hot-reload (:5173) + optional mock NT4
-  - `./vision run`: -c opt C++ + static web/dist (:5805) + optional mock NT4
+  - `./vision dev`: fastbuild C++ + Vite hot-reload (:5173) + optional --sim / --mock-nt
+  - `./vision run`: -c opt C++ + static web/dist (:5805) + optional --sim / --mock-nt
 """
 
 import argparse
@@ -35,10 +35,15 @@ DEFAULT_VITE_PORT = 5173  # Vite HMR dev server default port.
 MIN_TCP_PORT = 1
 MAX_TCP_PORT = 65535      # 16-bit unsigned TCP port ceiling.
 MIN_FRC_TEAM_NUMBER = 1
+MAX_FRC_TEAM_NUMBER = 25599  # 10.TE.AM.2 IPv4 octet limit (TE <= 255, AM <= 99).
+FRC_TEAM_OCTET_DIVISOR = 100  # Splits team number into 10.(team // 100).(team % 100).2.
 MIN_CLI_FRC_TEAM_NUMBER = 0
 MAX_CLI_FRC_TEAM_NUMBER = 99999  # Matches vision_server CLI/config 5-digit team ceiling.
 
 # Local simulation & validation defaults/bounds.
+DEFAULT_SIM_NT_HOST = "127.0.0.1"  # WPILib desktop robot simulator default NT4 server host.
+DEFAULT_SIM_POSE_TOPIC = "/vision/sim/robot_pose"  # Matches TheiaVision::PublishSimRobotPose default topic.
+LOCALHOST_HOSTS = frozenset({DEFAULT_SIM_NT_HOST, "localhost", "::1"})
 DEFAULT_MOCK_NT_CLOCK_OFFSET_US = 75_000  # Simulated 75 ms FPGA clock offset for --mock-nt.
 DEFAULT_MOCK_NT_GYRO_YAW_DEG = 0.0
 MIN_DEMO_CAMERAS = 1
@@ -134,6 +139,14 @@ def _add_common_local_args(p: argparse.ArgumentParser, is_dev: bool) -> None:
         help="Run synthetic multi-camera AprilTag rig (default)",
     )
     mode.add_argument(
+        "--sim",
+        action="store_true",
+        help=(
+            "Run synthetic multi-camera rig driven by robot simulator pose over NT4 "
+            f"(default {DEFAULT_SIM_NT_HOST}:{DEFAULT_NT4_PORT}, topic {DEFAULT_SIM_POSE_TOPIC})"
+        ),
+    )
+    mode.add_argument(
         "--live",
         action="store_true",
         help="Enumerate and open all native OS cameras",
@@ -159,6 +172,25 @@ def _add_common_local_args(p: argparse.ArgumentParser, is_dev: bool) -> None:
         help=(
             f"Number of synthetic demo cameras {MIN_DEMO_CAMERAS}..{MAX_DEMO_CAMERAS} "
             f"(default: {DEFAULT_DEMO_CAMERAS})"
+        ),
+    )
+    p.add_argument(
+        "--sim-cameras",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            f"Number of synthetic sim cameras {MIN_DEMO_CAMERAS}..{MAX_DEMO_CAMERAS} "
+            f"(default: {DEFAULT_DEMO_CAMERAS}; requires --sim)"
+        ),
+    )
+    p.add_argument(
+        "--sim-pose-topic",
+        default=None,
+        metavar="TOPIC",
+        help=(
+            "NT4 struct:Pose3d/Pose2d robot pose topic driving synthetic cameras "
+            f"(default: {DEFAULT_SIM_POSE_TOPIC}; valid in --sim or --demo)"
         ),
     )
     p.add_argument(
@@ -258,7 +290,7 @@ def _add_common_local_args(p: argparse.ArgumentParser, is_dev: bool) -> None:
     p.add_argument(
         "--no-nt",
         action="store_true",
-        help="Disable NetworkTables 4 adapter (default unless --mock-nt/--nt-team/--nt-host)",
+        help="Disable NetworkTables 4 adapter (default unless --sim/--mock-nt/--nt-team/--nt-host)",
     )
 
     if is_dev:
@@ -311,17 +343,31 @@ def _add_common_local_args(p: argparse.ArgumentParser, is_dev: bool) -> None:
 def register_subparsers(sub: argparse._SubParsersAction) -> None:
     p_dev = sub.add_parser(
         "dev",
-        description="Run Theia (vision_server + Vite hot-reload UI + optional --mock-nt) locally",
-        help="Run Theia vision_server + Vite hot-reload UI (+ optional --mock-nt) locally",
-        epilog="Pass extra vision_server flags after `--`, e.g.: ./vision dev --live -- --width 1280 --fps 120",
+        description=(
+            "Run Theia (vision_server + Vite hot-reload UI; supports --demo, --sim, "
+            "--live, --camera, --replay, and optional --mock-nt) locally"
+        ),
+        help="Run Theia vision_server + Vite hot-reload UI (--demo/--sim/--live/--replay) locally",
+        epilog=(
+            f"Examples: `./vision dev --sim` (connect to robot simulator NT4 on "
+            f"{DEFAULT_SIM_NT_HOST}:{DEFAULT_NT4_PORT}); pass extra vision_server flags "
+            "after `--`, e.g.: `./vision dev --live -- --width 1280 --fps 120`"
+        ),
     )
     _add_common_local_args(p_dev, is_dev=True)
 
     p_run = sub.add_parser(
         "run",
-        description="Run Theia (production-like -c opt vision_server + built web/dist) locally",
-        help="Run Theia production-like -c opt vision_server + built web/dist locally",
-        epilog="Pass extra vision_server flags after `--`, e.g.: ./vision run --live -- --width 1280 --fps 120",
+        description=(
+            "Run Theia (production-like -c opt vision_server + built web/dist; supports "
+            "--demo, --sim, --live, --camera, --replay, and optional --mock-nt) locally"
+        ),
+        help="Run Theia production-like -c opt vision_server + built web/dist (--demo/--sim/--live/--replay) locally",
+        epilog=(
+            f"Examples: `./vision run --sim` (connect to robot simulator NT4 on "
+            f"{DEFAULT_SIM_NT_HOST}:{DEFAULT_NT4_PORT}); pass extra vision_server flags "
+            "after `--`, e.g.: `./vision run --live -- --width 1280 --fps 120`"
+        ),
     )
     _add_common_local_args(p_run, is_dev=False)
 
@@ -329,6 +375,8 @@ def register_subparsers(sub: argparse._SubParsersAction) -> None:
 # --- Validation & command planning ------------------------------------------
 
 def _effective_mode(args: argparse.Namespace) -> str:
+    if args.sim:
+        return "sim"
     if args.live:
         return "live"
     if args.camera is not None:
@@ -336,6 +384,22 @@ def _effective_mode(args: argparse.Namespace) -> str:
     if args.replay is not None:
         return "replay"
     return "demo"
+
+
+def _resolve_sim_nt_target(args: argparse.Namespace) -> tuple[str, str | None]:
+    """Return (display_endpoint, probe_host_or_none) for --sim NT4 target."""
+    if args.nt_host is not None:
+        host = args.nt_host.strip()
+        return f"{host}:{args.nt_port}", host
+    if args.nt_team is not None:
+        if args.nt_team == 0:
+            return f"{DEFAULT_SIM_NT_HOST}:{args.nt_port}", DEFAULT_SIM_NT_HOST
+        if MIN_FRC_TEAM_NUMBER <= args.nt_team <= MAX_FRC_TEAM_NUMBER:
+            hi = args.nt_team // FRC_TEAM_OCTET_DIVISOR
+            lo = args.nt_team % FRC_TEAM_OCTET_DIVISOR
+            return f"10.{hi}.{lo}.2:{args.nt_port}", None
+        return f"team {args.nt_team}:{args.nt_port}", None
+    return f"{DEFAULT_SIM_NT_HOST}:{args.nt_port}", DEFAULT_SIM_NT_HOST
 
 
 def _use_opt(args: argparse.Namespace, is_dev: bool) -> bool:
@@ -368,14 +432,47 @@ def validate_local_args(args: argparse.Namespace, is_dev: bool) -> None:
     if args.mock_nt and args.port == args.nt_port:
         raise ValueError(f"--port ({args.port}) cannot match --nt-port ({args.nt_port}) with --mock-nt")
 
+    if mode == "sim":
+        if args.no_nt:
+            raise ValueError(
+                "--sim requires NetworkTables 4 to receive the robot simulator pose; remove --no-nt"
+            )
+        if args.mock_nt:
+            raise ValueError(
+                "--sim connects to your robot simulator's NT4 server "
+                f"(e.g. WPILib desktop sim on {DEFAULT_SIM_NT_HOST}:{DEFAULT_NT4_PORT}); "
+                "use --demo --mock-nt for standalone mock NT4"
+            )
+
+    if args.sim_cameras is not None and args.demo_cameras is not None:
+        raise ValueError("Choose at most one of --sim-cameras or --demo-cameras")
+    if args.sim_cameras is not None:
+        if not (MIN_DEMO_CAMERAS <= args.sim_cameras <= MAX_DEMO_CAMERAS):
+            raise ValueError(
+                f"--sim-cameras must be in {MIN_DEMO_CAMERAS}..{MAX_DEMO_CAMERAS}, "
+                f"got {args.sim_cameras}"
+            )
+        if mode != "sim":
+            raise ValueError("--sim-cameras can only be used in --sim mode")
+
     if args.demo_cameras is not None:
         if not (MIN_DEMO_CAMERAS <= args.demo_cameras <= MAX_DEMO_CAMERAS):
             raise ValueError(
                 f"--demo-cameras must be in {MIN_DEMO_CAMERAS}..{MAX_DEMO_CAMERAS}, "
                 f"got {args.demo_cameras}"
             )
-        if mode != "demo":
-            raise ValueError("--demo-cameras can only be used in --demo mode")
+        if mode not in ("demo", "sim"):
+            raise ValueError("--demo-cameras can only be used in --demo or --sim mode")
+
+    if args.sim_pose_topic is not None:
+        if (
+            not args.sim_pose_topic.strip()
+            or "\n" in args.sim_pose_topic
+            or "\r" in args.sim_pose_topic
+        ):
+            raise ValueError("--sim-pose-topic requires a non-empty single-line topic path")
+        if mode not in ("sim", "demo"):
+            raise ValueError("--sim-pose-topic can only be used in --sim or --demo mode")
 
     if mode != "replay":
         if args.replay_fps is not None:
@@ -413,6 +510,20 @@ def validate_local_args(args: argparse.Namespace, is_dev: bool) -> None:
         )
     if args.nt_host is not None and not args.nt_host.strip():
         raise ValueError("--nt-host requires a non-empty hostname or IP")
+
+    if mode == "sim":
+        _, probe_host = _resolve_sim_nt_target(args)
+        if probe_host in LOCALHOST_HOSTS:
+            if args.port == args.nt_port:
+                raise ValueError(
+                    f"--port ({args.port}) cannot match --nt-port ({args.nt_port}) "
+                    f"in --sim mode on {probe_host}"
+                )
+            if use_vite and args.ui_port == args.nt_port:
+                raise ValueError(
+                    f"--ui-port ({args.ui_port}) cannot match --nt-port ({args.nt_port}) "
+                    f"in --sim mode on {probe_host}"
+                )
 
     if not is_dev and args.skip_web and args.rebuild_web:
         raise ValueError("--skip-web and --rebuild-web cannot be combined")
@@ -461,10 +572,19 @@ def build_vision_server_command(
     mode = _effective_mode(args)
     cmd = [binary_path, "--port", str(args.port)]
 
-    if mode == "demo":
+    if mode == "sim":
+        cmd.append("--sim")
+        sim_cameras = args.sim_cameras if args.sim_cameras is not None else args.demo_cameras
+        if sim_cameras is not None:
+            cmd.extend(["--demo-cameras", str(sim_cameras)])
+        if args.sim_pose_topic is not None:
+            cmd.extend(["--sim-pose-topic", args.sim_pose_topic.strip()])
+    elif mode == "demo":
         cmd.append("--demo")
         if args.demo_cameras is not None:
             cmd.extend(["--demo-cameras", str(args.demo_cameras)])
+        if args.sim_pose_topic is not None:
+            cmd.extend(["--sim-pose-topic", args.sim_pose_topic.strip()])
     elif mode == "live":
         cmd.append("--live")
     elif mode == "camera":
@@ -479,7 +599,7 @@ def build_vision_server_command(
             cmd.append("--replay-publish-nt")
 
     layout_path = args.layout
-    if layout_path is None and mode in ("live", "camera"):
+    if layout_path is None and mode in ("sim", "live", "camera"):
         default_layout = os.path.join(repo_dir, DEFAULT_LAYOUT_REL)
         if os.path.isfile(default_layout):
             layout_path = default_layout
@@ -497,11 +617,13 @@ def build_vision_server_command(
     cmd.extend(["--web-dir", web_dist])
 
     if args.mock_nt:
-        cmd.extend(["--nt-host", "127.0.0.1", "--nt-port", str(args.nt_port)])
+        cmd.extend(["--nt-host", DEFAULT_SIM_NT_HOST, "--nt-port", str(args.nt_port)])
     elif args.nt_team is not None:
         cmd.extend(["--nt-team", str(args.nt_team), "--nt-port", str(args.nt_port)])
     elif args.nt_host is not None:
-        cmd.extend(["--nt-host", args.nt_host, "--nt-port", str(args.nt_port)])
+        cmd.extend(["--nt-host", args.nt_host.strip(), "--nt-port", str(args.nt_port)])
+    elif mode == "sim":
+        cmd.extend(["--nt-host", DEFAULT_SIM_NT_HOST, "--nt-port", str(args.nt_port)])
     elif args.no_nt or not args.replay_publish_nt:
         cmd.append("--no-nt")
 
@@ -655,10 +777,23 @@ def resolve_bazel_bin_dir(repo_dir: str, bazel_bin: str, opt: bool) -> str:
     return os.path.join(repo_dir, "bazel-bin")
 
 
+def is_tcp_endpoint_reachable(
+    host: str,
+    port: int,
+    timeout_s: float = TCP_PROBE_TIMEOUT_S,
+) -> bool:
+    """Return True if a TCP listener accepts connections at (host, port)."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout_s):
+            return True
+    except OSError:
+        return False
+
+
 def is_port_in_use(port: int) -> bool:
     """Return True if anything is currently accepting TCP connections on localhost:port."""
     targets = (
-        (socket.AF_INET, ("127.0.0.1", port)),
+        (socket.AF_INET, (DEFAULT_SIM_NT_HOST, port)),
         (socket.AF_INET6, ("::1", port, 0, 0)),
     )
     for family, addr in targets:
@@ -882,6 +1017,16 @@ def _run_local(
         server_bin = os.path.join(bin_root, VISION_SERVER_BIN_REL)
         mock_bin = os.path.join(bin_root, NT4_MOCK_BIN_REL)
         _say(f"Theia dry-run ({'dev' if is_dev else 'run'}, mode={mode}, opt={opt}, vite={use_vite}):")
+        if mode == "sim":
+            sim_target, _ = _resolve_sim_nt_target(args)
+            sim_topic = (
+                args.sim_pose_topic.strip()
+                if args.sim_pose_topic is not None
+                else DEFAULT_SIM_POSE_TOPIC
+            )
+            _say("  Mode:           sim (robot-driven pose via NT4)")
+            _say(f"  NT4 robot sim:  {sim_target}")
+            _say(f"  Sim pose topic: {sim_topic}")
         if not args.no_build:
             _say(f"  1. {format_cmd(bazel_cmd)}")
         if not use_vite and not getattr(args, "skip_web", False):
@@ -1002,13 +1147,32 @@ def _run_local(
                 raise RuntimeError(f"Vite dev server did not become ready on port {args.ui_port}")
 
         _say(_bold(_green("Theia ready!")))
+        if mode == "sim":
+            sim_target, probe_host = _resolve_sim_nt_target(args)
+            sim_topic = (
+                args.sim_pose_topic.strip()
+                if args.sim_pose_topic is not None
+                else DEFAULT_SIM_POSE_TOPIC
+            )
+            if probe_host is not None:
+                detected = is_tcp_endpoint_reachable(probe_host, args.nt_port)
+                sim_state = (
+                    _green("detected")
+                    if detected
+                    else _yellow("waiting for robot sim to start")
+                )
+            else:
+                sim_state = f"via --nt-team {args.nt_team}"
+            _say("  Mode:           sim (robot-driven pose via NT4)")
+            _say(f"  NT4 robot sim:  {sim_target} ({sim_state})")
+            _say(f"  Sim pose topic: {sim_topic}")
         if use_vite:
-            _say(f"  Web UI (HMR): http://localhost:{args.ui_port}")
-            _say(f"  API / Server: http://localhost:{args.port}")
+            _say(f"  Web UI (HMR):   http://localhost:{args.ui_port}")
+            _say(f"  API / Server:   http://localhost:{args.port}")
         else:
-            _say(f"  Web UI & API: http://localhost:{args.port}")
+            _say(f"  Web UI & API:   http://localhost:{args.port}")
         if args.mock_nt:
-            _say(f"  NT4 Mock:     127.0.0.1:{args.nt_port}")
+            _say(f"  NT4 Mock:       {DEFAULT_SIM_NT_HOST}:{args.nt_port}")
         _say("Press Ctrl-C to stop.")
 
         return sup.wait_until_exit()

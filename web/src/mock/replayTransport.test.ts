@@ -862,3 +862,45 @@ describe('ReplayVisionTransport checkerboard calibration parity', () => {
     }
   });
 });
+
+describe('ReplayVisionTransport sim_robot_pose_topic & sim_pose_active parity', () => {
+  it('exposes sim_pose_active: false, validates and round-trips sim_robot_pose_topic across update/export/import, and enforces Match Lock', async () => {
+    const replay = new ReplayVisionTransport();
+    const initial = await replay.refreshState();
+    expect(initial.nt4.sim_robot_pose_topic).toBe('');
+    expect(initial.nt4.sim_pose_active).toBe(false);
+
+    const updated = await replay.updateNt4({
+      sim_robot_pose_topic: '/SmartDashboard/RobotPose',
+    });
+    expect(updated.nt4.sim_robot_pose_topic).toBe('/SmartDashboard/RobotPose');
+    expect(updated.nt4.sim_pose_active).toBe(false);
+
+    // Rejects whitespace-only, leading/trailing-whitespace, or control-char topics
+    for (const badTopic of ['   ', ' /vision/sim/robot_pose', '/vision/sim/robot_pose ', '/vision/sim\npose']) {
+      await expect(
+        replay.updateNt4({sim_robot_pose_topic: badTopic}),
+      ).rejects.toMatchObject({name: 'TransportError', status: 400});
+    }
+
+    // Export & import into a fresh replay transport preserves sim_robot_pose_topic
+    const exported = await replay.exportConfig();
+    expect((exported.nt4 as Record<string, unknown>).sim_robot_pose_topic).toBe(
+      '/SmartDashboard/RobotPose',
+    );
+    const replay2 = new ReplayVisionTransport();
+    const imported = await replay2.importConfig(exported);
+    expect(imported.nt4.sim_robot_pose_topic).toBe('/SmartDashboard/RobotPose');
+    expect(imported.nt4.sim_pose_active).toBe(false);
+
+    // Clearing topic back to '' (default <prefix>/sim/robot_pose) succeeds
+    const cleared = await replay2.updateNt4({sim_robot_pose_topic: ''});
+    expect(cleared.nt4.sim_robot_pose_topic).toBe('');
+
+    // Match Lock rejects sim_robot_pose_topic mutations with HTTP 423
+    await replay2.setMatchLock(true);
+    await expect(
+      replay2.updateNt4({sim_robot_pose_topic: '/Robot/Locked'}),
+    ).rejects.toMatchObject({name: 'TransportError', status: 423, locked: true});
+  });
+});

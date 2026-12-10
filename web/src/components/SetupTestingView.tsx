@@ -1,6 +1,7 @@
 import {useEffect, useId, useState, type FormEvent} from 'react';
 import {
   DEFAULT_NT4_PORT,
+  DEFAULT_SIM_ROBOT_POSE_TOPIC,
   FAULT_SCENARIOS,
   LAYOUT_SHORT_HASH_CHARS,
   type AppSnapshot,
@@ -96,6 +97,8 @@ export function SetupTestingView({
   const ntPrefixId = useId();
   const ntGyroTopicId = useId();
   const ntGyroHintId = useId();
+  const ntSimPoseTopicId = useId();
+  const ntSimPoseHintId = useId();
   const threshMId = useId();
   const threshDegId = useId();
   const faultSelectId = useId();
@@ -112,6 +115,10 @@ export function SetupTestingView({
     snapshot.nt4.gyro_rotation2d_topic ?? '',
   );
   const [ntGyroDirty, setNtGyroDirty] = useState(false);
+  const [ntSimPoseTopic, setNtSimPoseTopic] = useState(
+    snapshot.nt4.sim_robot_pose_topic ?? '',
+  );
+  const [ntSimPoseDirty, setNtSimPoseDirty] = useState(false);
   const [ntBusy, setNtBusy] = useState(false);
 
   const [threshM, setThreshM] = useState(
@@ -135,6 +142,10 @@ export function SetupTestingView({
       setNtGyroTopic(snapshot.nt4.gyro_rotation2d_topic);
       setNtGyroDirty(false);
     }
+    if (snapshot.nt4.sim_robot_pose_topic !== undefined) {
+      setNtSimPoseTopic(snapshot.nt4.sim_robot_pose_topic);
+      setNtSimPoseDirty(false);
+    }
   }, [
     snapshot.nt4.enabled,
     snapshot.nt4.publish_detections_json,
@@ -143,6 +154,7 @@ export function SetupTestingView({
     snapshot.nt4.server_port,
     snapshot.nt4.table_prefix,
     snapshot.nt4.gyro_rotation2d_topic,
+    snapshot.nt4.sim_robot_pose_topic,
   ]);
 
   useEffect(() => {
@@ -169,9 +181,13 @@ export function SetupTestingView({
       if (ntGyroDirty || snapshot.nt4.gyro_rotation2d_topic !== undefined) {
         patch.gyro_rotation2d_topic = ntGyroTopic.trim();
       }
+      if (ntSimPoseDirty || snapshot.nt4.sim_robot_pose_topic !== undefined) {
+        patch.sim_robot_pose_topic = ntSimPoseTopic.trim();
+      }
       const ok = await onUpdateNt4(patch);
       if (ok !== false) {
         setNtGyroDirty(false);
+        setNtSimPoseDirty(false);
       }
     } finally {
       setNtBusy(false);
@@ -606,6 +622,46 @@ export function SetupTestingView({
                   }}
                 />
               </div>
+
+              <div className="field-group">
+                <label htmlFor={ntSimPoseTopicId} className="field-label">
+                  Sim Robot Pose Topic (optional)
+                </label>
+                <span id={ntSimPoseHintId} className="field-hint">
+                  NT4 <code>struct:Pose3d</code> / <code>struct:Pose2d</code> topic driving synthetic cameras in <code>--sim</code> / <code>--demo</code> mode (leave blank for <code>&lt;prefix&gt;/sim/robot_pose</code>).
+                </span>
+                <input
+                  id={ntSimPoseTopicId}
+                  name="sim_robot_pose_topic"
+                  type="text"
+                  className="field-input field-input-mono"
+                  value={ntSimPoseTopic}
+                  placeholder={DEFAULT_SIM_ROBOT_POSE_TOPIC}
+                  aria-describedby={ntSimPoseHintId}
+                  disabled={disabled || ntBusy}
+                  spellCheck={false}
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  onChange={(e) => {
+                    setNtSimPoseTopic(e.target.value);
+                    setNtSimPoseDirty(true);
+                  }}
+                />
+              </div>
+
+              {snapshot.demo_mode === true && (
+                <div className="row-between">
+                  <span className="field-label">Sim Pose</span>
+                  <StatusBadge
+                    severity={nt4.sim_pose_active ? 'ok' : 'neutral'}
+                    label={
+                      nt4.sim_pose_active
+                        ? 'Robot NT4 Pose Active'
+                        : 'Waiting / Scripted Orbit'
+                    }
+                  />
+                </div>
+              )}
 
               <div className="row-between field-hint mono">
                 <span>Target: {nt4.resolved_address || '—'}</span>

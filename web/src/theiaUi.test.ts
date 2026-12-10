@@ -21,6 +21,7 @@ import {ReplayVisionTransport} from './mock/replayTransport';
 import {LiveVisionTransport} from './protocol/visionClient';
 import {createVisionStore} from './store/visionStore';
 import {
+  DEFAULT_SIM_ROBOT_POSE_TOPIC,
   MAX_LATENCY_OFFSET_MS,
   MIN_LATENCY_OFFSET_MS,
   type AppSnapshot,
@@ -317,6 +318,59 @@ describe('Decluttered TrustSafetyHeader & safety banners', () => {
     expect(replayHtml).toContain('3. Camera Delivering Half Requested FPS');
     expect(replayHtml).toContain('Clear Fault');
   });
+
+  it('shows layout-stable Sim Pose (Robot NT4) indicator in TrustSafetyHeader only when demo_mode and sim_pose_active are both true', () => {
+    const baseNt4 = makeSnapshot().nt4;
+    const renderHeader = (snapshot: AppSnapshot) =>
+      renderToStaticMarkup(
+        createElement(TrustSafetyHeader, {
+          snapshot,
+          connectionState: 'connected',
+          transportMode: 'live',
+          lastUpdateLocalMs: 950,
+          activePage: 'overview',
+          selectedCameraName: 'front-left',
+          lastError: null,
+          saving: false,
+          onSelectPage: () => {},
+          onSwitchTransport: () => {},
+          onToggleMatchLock: async () => {},
+          onSaveConfig: async () => {},
+          onTriggerFault: async () => {},
+          onDismissError: () => {},
+        }),
+      );
+
+    const activeSimHtml = renderHeader(
+      makeSnapshot({
+        demo_mode: true,
+        nt4: {...baseNt4, sim_pose_active: true},
+      }),
+    );
+    expect(activeSimHtml).toContain('trust-badge-demo');
+    expect(activeSimHtml).toContain('Sim Pose (Robot NT4)');
+    expect(activeSimHtml).toContain('SIMULATED (--sim)');
+
+    const waitingDemoHtml = renderHeader(
+      makeSnapshot({
+        demo_mode: true,
+        nt4: {...baseNt4, sim_pose_active: false},
+      }),
+    );
+    expect(waitingDemoHtml).toContain('trust-badge-demo');
+    expect(waitingDemoHtml).toContain('SIMULATED (--demo)');
+    expect(waitingDemoHtml).not.toContain('Sim Pose (Robot NT4)');
+
+    // Fail-closed: live non-demo mode never shows sim-pose indicators even if flag were set.
+    const liveHtml = renderHeader(
+      makeSnapshot({
+        demo_mode: false,
+        nt4: {...baseNt4, sim_pose_active: true},
+      }),
+    );
+    expect(liveHtml).not.toContain('Sim Pose (Robot NT4)');
+    expect(liveHtml).not.toContain('trust-cell-demo');
+  });
 });
 
 describe('Match Lock loopback unlock policy', () => {
@@ -453,6 +507,86 @@ describe('SetupTestingView & decluttered FieldFusionView', () => {
     );
 
     expect(html).toContain('Fault injection is unavailable on live non-demo servers');
+  });
+
+  it('exposes Match-Lock guarded Sim Robot Pose Topic input and live Sim Pose status in SetupTestingView', () => {
+    const baseNt4 = makeSnapshot().nt4;
+    const renderSetup = (snapshot: AppSnapshot, disabled: boolean) =>
+      renderToStaticMarkup(
+        createElement(SetupTestingView, {
+          snapshot,
+          transportMode: 'live',
+          disabled,
+          saving: false,
+          onSaveConfig: async () => {},
+          onExportConfig: async () => {},
+          onOpenImport: () => {},
+          onRescanCameras: async () => {},
+          onUpdateNt4: async () => true,
+          onUpdateFusion: async () => {},
+          onSetFieldLayout: async () => {},
+          onSwitchTransport: () => {},
+          onTriggerFault: async () => {},
+        }),
+      );
+
+    const activeHtml = renderSetup(
+      makeSnapshot({
+        demo_mode: true,
+        nt4: {
+          ...baseNt4,
+          sim_robot_pose_topic: '/SmartDashboard/RobotPose',
+          sim_pose_active: true,
+        },
+      }),
+      false,
+    );
+    const activeInput = activeHtml.match(
+      /<input[^>]*name="sim_robot_pose_topic"[^>]*>/,
+    );
+    expect(activeInput).not.toBeNull();
+    expect(activeInput?.[0]).toContain(
+      `placeholder="${DEFAULT_SIM_ROBOT_POSE_TOPIC}"`,
+    );
+    expect(activeInput?.[0]).toContain('value="/SmartDashboard/RobotPose"');
+    expect(activeInput?.[0]).not.toContain('disabled=""');
+    expect(activeHtml).toContain('Sim Pose');
+    expect(activeHtml).toContain('Robot NT4 Pose Active');
+    expect(activeHtml).not.toContain('Waiting / Scripted Orbit');
+
+    const waitingHtml = renderSetup(
+      makeSnapshot({
+        demo_mode: true,
+        nt4: {
+          ...baseNt4,
+          sim_robot_pose_topic: '',
+          sim_pose_active: false,
+        },
+      }),
+      true,
+    );
+    const lockedInput = waitingHtml.match(
+      /<input[^>]*name="sim_robot_pose_topic"[^>]*>/,
+    );
+    expect(lockedInput).not.toBeNull();
+    expect(lockedInput?.[0]).toContain('disabled=""');
+    expect(waitingHtml).toContain('Waiting / Scripted Orbit');
+    expect(waitingHtml).not.toContain('Robot NT4 Pose Active');
+
+    const liveHtml = renderSetup(
+      makeSnapshot({
+        demo_mode: false,
+        nt4: {
+          ...baseNt4,
+          sim_robot_pose_topic: '',
+          sim_pose_active: false,
+        },
+      }),
+      false,
+    );
+    expect(liveHtml).toContain('name="sim_robot_pose_topic"');
+    expect(liveHtml).not.toContain('Robot NT4 Pose Active');
+    expect(liveHtml).not.toContain('Waiting / Scripted Orbit');
   });
 
   it('enforces Match Lock disabled state across SetupTestingView and OverviewGrid including Rescan USB Cameras', async () => {

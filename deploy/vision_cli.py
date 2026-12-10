@@ -11,8 +11,8 @@ Reads static host facts from ./deploy.toml in the vision repository root
 (separate from runtime /opt/frc-vision/config/vision_config.json calibrations).
 
 Verbs:
-  dev        Run vision_server + Vite hot-reload UI (+ optional --mock-nt) locally
-  run        Run production-like -c opt vision_server + built web/dist locally
+  dev        Run vision_server + Vite hot-reload UI (--demo/--sim/--live/--replay) locally
+  run        Run production-like -c opt vision_server + built web/dist (--demo/--sim/--live/--replay) locally
   provision  Harden coprocessor, SSH key, signing cert, build tools, and --network
   deploy     Build (auto push vs remote-build), gate, install, restart, verify
   status     Inspect service, bundle manifest, GPU, cameras, NT4, and Match Lock
@@ -86,8 +86,8 @@ DEFAULT_NT4_PORT = local_dev.DEFAULT_NT4_PORT
 MIN_TCP_PORT = local_dev.MIN_TCP_PORT
 MAX_TCP_PORT = local_dev.MAX_TCP_PORT
 MIN_FRC_TEAM_NUMBER = local_dev.MIN_FRC_TEAM_NUMBER
-MAX_FRC_TEAM_NUMBER = 25599  # 10.TE.AM.2 IPv4 octet limit (TE <= 255, AM <= 99).
-FRC_TEAM_OCTET_DIVISOR = 100  # Splits team number into 10.(team // 100).(team % 100).2.
+MAX_FRC_TEAM_NUMBER = local_dev.MAX_FRC_TEAM_NUMBER
+FRC_TEAM_OCTET_DIVISOR = local_dev.FRC_TEAM_OCTET_DIVISOR
 
 # Remote Bazel disk cache cap bounds.
 DEFAULT_DISK_CACHE_MAX_GB = 20

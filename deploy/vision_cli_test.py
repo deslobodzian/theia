@@ -168,6 +168,8 @@ class TomlAndConfigTest(unittest.TestCase):
             "MIN_TCP_PORT",
             "MAX_TCP_PORT",
             "MIN_FRC_TEAM_NUMBER",
+            "MAX_FRC_TEAM_NUMBER",
+            "FRC_TEAM_OCTET_DIVISOR",
         ):
             self.assertEqual(getattr(cli, name), getattr(ld, name), name)
             self.assertEqual(getattr(cli, name), getattr(agent, name), name)
@@ -213,6 +215,8 @@ class TomlAndConfigTest(unittest.TestCase):
         self.assertEqual(ld.MIN_TCP_PORT, 1)
         self.assertEqual(ld.MAX_TCP_PORT, 65535)
         self.assertEqual(ld.DEFAULT_MOCK_NT_CLOCK_OFFSET_US, 75_000)
+        self.assertEqual(ld.DEFAULT_SIM_NT_HOST, "127.0.0.1")
+        self.assertEqual(ld.DEFAULT_SIM_POSE_TOPIC, "/vision/sim/robot_pose")
         self.assertEqual(ld.MAX_CLI_FRC_TEAM_NUMBER, 99999)
         self.assertEqual(cli.MAX_FRC_TEAM_NUMBER, 25599)
 

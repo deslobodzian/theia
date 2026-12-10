@@ -344,6 +344,7 @@ describe('Telemetry & age-update layout stability invariants', async () => {
 
     for (const badgeSel of [
       '.trust-badge-link',
+      '.trust-badge-demo',
       '.trust-badge-thermal',
       '.trust-badge-nt4',
       '.trust-badge-clock',

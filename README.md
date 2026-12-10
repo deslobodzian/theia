@@ -50,6 +50,19 @@ For the fastest local loop, use `./vision dev` (fastbuild C++ + Vite HMR UI on `
 ./vision run                      # Production-like -c opt server + built web/dist (http://localhost:5805)
 ```
 
+#### Closed-Loop Robot Simulation (`./vision run --sim`)
+
+To run Theia's synthetic multi-camera rig driven by your WPILib desktop robot simulator's live ground-truth pose over NetworkTables 4.1 (real AprilTag rasterization, GPU/CPU detection, PnP/fusion, and NT4 observations back to the robot):
+
+```sh
+./vision run --sim                                         # Connect to local WPILib sim (127.0.0.1:5810)
+./vision dev --sim --sim-cameras 2                         # Fastbuild + Vite HMR UI with 2 synthetic cameras
+./vision run --sim --sim-pose-topic /SmartDashboard/Pose   # Subscribe to a custom struct:Pose3d/Pose2d topic
+```
+
+- Automatically loads the default field layout (`core/data/2026-rebuilt-welded.json`, override with `--layout`) and connects NT4 to `127.0.0.1:5810` (override with `--nt-host`, `--nt-port`, or `--nt-team`).
+- Subscribes to `/vision/sim/robot_pose` by default (`struct:Pose3d` or `struct:Pose2d`, matching `theia::TheiaVision::PublishSimRobotPose(...)` in `clients/wpilib/`). In robot simulation code, publish your simulated drivetrain pose in `SimulationPeriodic()` (and enable `allow_demo_source = true` only while simulating so live matches remain fail-closed).
+
 Or build the Web UI and launch `vision_server` directly via Bazel:
 
 ```sh

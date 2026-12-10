@@ -290,6 +290,7 @@ export function TrustSafetyHeader({
     nt4?.enabled && nt4?.connected && nt4?.clock_synced === false,
   );
   const nt4Publishing = Boolean(nt4?.connected && nt4?.publishing_active);
+  const simPoseActive = Boolean(snapshot?.demo_mode && nt4?.sim_pose_active);
   const nt4Sev: 'ok' | 'warn' | 'fault' | 'neutral' = !nt4
     ? 'neutral'
     : !nt4.enabled
@@ -430,11 +431,17 @@ export function TrustSafetyHeader({
           )}
         </div>
 
-        {/* Distinct --demo Simulation Indicator */}
+        {/* Distinct --demo / --sim Simulation Indicator */}
         {snapshot?.demo_mode === true && (
           <div className="trust-cell trust-cell-demo">
             <span className="trust-cell-label">Source</span>
-            <StatusBadge severity="warn" label="SIMULATED (--demo)" />
+            <StatusBadge
+              className="trust-badge-demo"
+              severity="warn"
+              label={
+                simPoseActive ? 'Sim Pose (Robot NT4)' : 'SIMULATED (--demo)'
+              }
+            />
           </div>
         )}
 
@@ -590,9 +597,14 @@ export function TrustSafetyHeader({
           <div className="banner-lead">
             <IconAlertTriangle size={18} />
             <span>
-              SIMULATED (--demo) — Synthetic camera &amp; field telemetry active (NOT live robot hardware)
+              {simPoseActive
+                ? 'SIMULATED (--sim) — Synthetic cameras driven by inbound NT4 robot pose (NOT live robot hardware)'
+                : 'SIMULATED (--demo) — Synthetic camera & field telemetry active (NOT live robot hardware)'}
             </span>
           </div>
+          {simPoseActive && (
+            <StatusBadge severity="ok" label="Sim Pose (Robot NT4)" />
+          )}
         </div>
       )}
 
