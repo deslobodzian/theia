@@ -376,14 +376,22 @@ def validate_interface(value: str) -> str:
     return value
 
 
+def _find_bazel_bin(path_str: str) -> Optional[str]:
+    for name in ("bazel", "bazelisk"):
+        found = shutil.which(name, path=path_str)
+        if found:
+            return found
+    return None
+
+
 def validate_port(value: Any, label: str) -> int:
-    try:
-        p = int(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"invalid {label} {value!r}") from exc
-    if not (MIN_TCP_PORT <= p <= MAX_TCP_PORT):
-        raise ValueError(f"invalid {label} {p}: must be {MIN_TCP_PORT}..{MAX_TCP_PORT}")
-    return p
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            f"invalid {label} {value!r}: expected integer {MIN_TCP_PORT}..{MAX_TCP_PORT}"
+        )
+    if not (MIN_TCP_PORT <= value <= MAX_TCP_PORT):
+        raise ValueError(f"invalid {label} {value}: must be {MIN_TCP_PORT}..{MAX_TCP_PORT}")
+    return value
 
 
 def validate_layout_name(name: str) -> str:
@@ -968,8 +976,9 @@ def fetch_json(
     timeout: float = FETCH_JSON_DEFAULT_TIMEOUT_S,
 ) -> Tuple[Optional[int], Any, str]:
     req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             return resp.status, json.loads(raw), ""
     except urllib.error.HTTPError as exc:
@@ -1336,13 +1345,10 @@ def _mac_apply_apfs_bg(req: Dict[str, Any], ctx: Dict[str, Any]) -> Optional[str
 
 def _mac_probe_user_prefs(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
     user = ctx["user"]
-    home = user_home_dir(user)
-    if current_user_name() == user:
-        an = run_cmd(["defaults", "read", "-g", "NSAppSleepDisabled"])
-        cr = run_cmd(["defaults", "read", "com.apple.CrashReporter", "DialogType"])
-    else:
-        an = run_cmd(["defaults", "read", os.path.join(home, "Library/Preferences/.GlobalPreferences"), "NSAppSleepDisabled"])
-        cr = run_cmd(["defaults", "read", os.path.join(home, "Library/Preferences/com.apple.CrashReporter"), "DialogType"])
+    # Always query through the target user's cfprefsd domain (matching _mac_apply_user_prefs)
+    # rather than reading raw plist paths as root, which can return stale cached values.
+    an = run_as_user(user, ["defaults", "read", "-g", "NSAppSleepDisabled"])
+    cr = run_as_user(user, ["defaults", "read", "com.apple.CrashReporter", "DialogType"])
     an_v = an.stdout.strip() if an.returncode == 0 else "unset"
     cr_v = cr.stdout.strip() if cr.returncode == 0 else "unset"
     bad: List[str] = []
@@ -2223,7 +2229,7 @@ def _probe_toolchain(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]
     if not req.get("build_host"):
         return _item_res("build_host.toolchain", "info", "not requested")
     path_str = _with_brew_path()["PATH"]
-    bazel = shutil.which("bazel", path=path_str)
+    bazel = _find_bazel_bin(path_str)
     if not bazel:
         return _item_res("build_host.toolchain", "fail", "bazel/bazelisk not found",
                          "bazelisk on PATH", fix="run: ./vision provision")
@@ -2417,7 +2423,7 @@ def verb_setup_build_host(req: Dict[str, Any]) -> Dict[str, Any]:
         if not brew_bin:
             return {"ok": False, "error": "brew still not on PATH after install"}
 
-        bazel_bin = shutil.which("bazel", path=env["PATH"])
+        bazel_bin = _find_bazel_bin(env["PATH"])
         need_bazelisk = True
         if bazel_bin:
             try:
@@ -2436,13 +2442,16 @@ def verb_setup_build_host(req: Dict[str, Any]) -> Dict[str, Any]:
             if p.returncode != 0:
                 return {"ok": False, "error": f"brew install bazelisk failed (exit {p.returncode})"}
 
-        return {"ok": True, "bazel": shutil.which("bazel", path=_with_brew_path()["PATH"]) or ""}
+        return {"ok": True, "bazel": _find_bazel_bin(_with_brew_path()["PATH"]) or ""}
 
     if sysname == "Linux":
-        missing = [c for c in ("git", "curl", "bazel") if not shutil.which(c, path=env["PATH"])]
+        missing = [c for c in ("git", "curl") if not shutil.which(c, path=env["PATH"])]
+        bazel_bin = _find_bazel_bin(env["PATH"])
+        if not bazel_bin:
+            missing.append("bazel/bazelisk")
         if missing:
             return {"ok": False, "error": f"missing Linux build tools: {', '.join(missing)}"}
-        return {"ok": True, "bazel": shutil.which("bazel", path=env["PATH"]) or ""}
+        return {"ok": True, "bazel": bazel_bin}
 
     return {"ok": False, "error": f"unsupported build host OS: {sysname}"}
 
@@ -2617,6 +2626,13 @@ def _restore_network_state(
                 p = run_cmd(["scutil", "--set", k, prev_host[k]])
                 if p.returncode != 0:
                     log(f"hostname restore failed for {k}: {(p.stderr or p.stdout).strip()}")
+                    ok = False
+            elif k == "HostName" and k in prev_host:
+                # Fresh macOS hosts typically have HostName unset (empty); clear it back
+                # to unset instead of leaving the unconfirmed hostname active.
+                p = run_cmd(["scutil", "--set", k, ""])
+                if p.returncode != 0:
+                    log(f"hostname clear failed for {k}: {(p.stderr or p.stdout).strip()}")
                     ok = False
     return ok
 
@@ -3258,7 +3274,6 @@ def _render_run_sh(
     nt_host: str,
     nt_port: int,
     bundle_id: str = "",
-    binary_sha256: str = "",
     is_macos: bool = False,
     unlock_token_file: str = "",
 ) -> str:
@@ -3291,8 +3306,6 @@ def _render_run_sh(
     env_lines = ""
     if bundle_id:
         env_lines += f'export VISION_BUNDLE_ID="{bundle_id}"\n'
-    if binary_sha256:
-        env_lines += f'export VISION_BINARY_SHA256="{binary_sha256}"\n'
     return (
         "#!/usr/bin/env bash\n"
         "# Managed by vision deploy (immutable bundle launcher).\n"
@@ -3458,6 +3471,12 @@ def _install_bundle_from_parts(
         bundle_dir = os.path.join(prefix, "bundles", bundle_id)
 
     is_darwin = (host_os() == "Darwin")
+    cur_link = os.path.join(prefix, "current")
+    prev_link = os.path.join(prefix, "previous")
+    old_target = ""
+    old_prev_target = ""
+    swapped_prev = False
+    swapped_current = False
     try:
         if is_darwin:
             app_dir = os.path.join(bundle_dir, "FRCVisionServer.app")
@@ -3519,7 +3538,6 @@ def _install_bundle_from_parts(
                 nt_host,
                 nt_port,
                 bundle_id=bundle_id,
-                binary_sha256=bin_sha,
                 is_macos=is_darwin,
                 unlock_token_file=unlock_token_path,
             ))
@@ -3561,14 +3579,15 @@ def _install_bundle_from_parts(
         run_cmd(["sync"], timeout=SYNC_CMD_TIMEOUT_S)
 
         # Atomic previous/current swap.
-        cur_link = os.path.join(prefix, "current")
-        prev_link = os.path.join(prefix, "previous")
-        old_target = ""
+        if os.path.lexists(prev_link):
+            old_prev_target = os.readlink(prev_link) if os.path.islink(prev_link) else os.path.realpath(prev_link)
         if os.path.lexists(cur_link):
             old_target = os.readlink(cur_link) if os.path.islink(cur_link) else os.path.realpath(cur_link)
             if old_target and os.path.exists(os.path.join(prefix, old_target) if not os.path.isabs(old_target) else old_target):
                 _atomic_symlink(old_target, prev_link)
+                swapped_prev = True
         _atomic_symlink(os.path.join("bundles", bundle_id), cur_link)
+        swapped_current = True
         if is_darwin:
             _atomic_symlink(
                 os.path.join("current", "FRCVisionServer.app"),
@@ -3584,6 +3603,22 @@ def _install_bundle_from_parts(
             "sign_used": sign_used,
         }
     except Exception as exc:
+        if swapped_current:
+            try:
+                if old_target:
+                    _atomic_symlink(old_target, cur_link)
+                elif os.path.islink(cur_link):
+                    os.unlink(cur_link)
+            except OSError as restore_exc:
+                log(f"warning: failed to restore {cur_link} after install error: {restore_exc}")
+        if swapped_prev:
+            try:
+                if old_prev_target:
+                    _atomic_symlink(old_prev_target, prev_link)
+                elif os.path.islink(prev_link):
+                    os.unlink(prev_link)
+            except OSError as restore_exc:
+                log(f"warning: failed to restore {prev_link} after install error: {restore_exc}")
         _rmtree_readonly(bundle_dir)
         return {"ok": False, "error": str(exc)}
 
@@ -3628,18 +3663,21 @@ def verb_remote_build(req: Dict[str, Any]) -> Dict[str, Any]:
         return {"ok": False, "error": f"synced vision repo not found at {repo_dir}"}
 
     disk_cache = _resolve_home_rel(".cache/frc-vision-bazel-disk", "disk_cache")
+    repo_cache = _resolve_home_rel(".cache/frc-vision-bazel-repo", "repo_cache")
     os.makedirs(disk_cache, exist_ok=True)
+    os.makedirs(repo_cache, exist_ok=True)
     max_gb = int(req.get("disk_cache_max_gb") or DEFAULT_DISK_CACHE_MAX_GB)
     if max_gb < MIN_DISK_CACHE_MAX_GB or max_gb > MAX_DISK_CACHE_MAX_GB:
         raise ValueError(f"invalid disk_cache_max_gb {max_gb}")
 
     env = _with_brew_path()
-    bazel_bin = shutil.which("bazel", path=env["PATH"])
+    bazel_bin = _find_bazel_bin(env["PATH"])
     if not bazel_bin:
         return {"ok": False, "error": "bazel/bazelisk not found on PATH; run ./vision provision first"}
 
     base_flags = [
         f"--disk_cache={disk_cache}",
+        f"--repository_cache={repo_cache}",
         f"--experimental_disk_cache_gc_max_size={max_gb}G",
         "-c", "opt",
     ]
@@ -3710,9 +3748,15 @@ def verb_rollback(req: Dict[str, Any]) -> Dict[str, Any]:
 
     cur_raw = os.readlink(cur_link) if os.path.islink(cur_link) else os.path.realpath(cur_link)
     prev_raw = os.readlink(prev_link) if os.path.islink(prev_link) else os.path.realpath(prev_link)
+    cur_abs = os.path.realpath(cur_link)
     prev_abs = os.path.realpath(prev_link)
     if not os.path.isdir(prev_abs):
         return {"ok": False, "error": f"previous bundle directory missing: {prev_abs}"}
+    if cur_abs == prev_abs:
+        return {
+            "ok": False,
+            "error": f"cannot rollback: current and previous point to the same bundle ({prev_abs})",
+        }
 
     prev_app_bin = os.path.join(prev_abs, "FRCVisionServer.app", "Contents", "MacOS", "vision_server")
     prev_flat_bin = os.path.join(prev_abs, "vision_server")
@@ -3812,8 +3856,12 @@ def _write_macos_launch_agent(user: str, prefix: str) -> str:
     return _write_macos_launch_agent_local(user, prefix)
 
 
+def _linux_systemd_unit_path() -> str:
+    return os.environ.get("VISION_SYSTEMD_UNIT_PATH", f"/etc/systemd/system/{SYSTEMD_UNIT}")
+
+
 def _write_linux_systemd_unit(user: str, prefix: str) -> str:
-    unit_path = os.environ.get("VISION_SYSTEMD_UNIT_PATH", f"/etc/systemd/system/{SYSTEMD_UNIT}")
+    unit_path = _linux_systemd_unit_path()
     content = (
         "[Unit]\n"
         "Description=Standalone FRC Vision Server\n"
@@ -3954,15 +4002,28 @@ def verb_gate_and_restart(req: Dict[str, Any]) -> Dict[str, Any]:
         }
 
     if sysname == "Linux":
-        if enable_boot:
+        unit_path = _linux_systemd_unit_path()
+        if enable_boot or not os.path.isfile(unit_path):
             _write_linux_systemd_unit(user, prefix)
-            run_cmd(["systemctl", "daemon-reload"], timeout=SYSTEMCTL_CMD_TIMEOUT_S)
-            p_en = run_cmd(["systemctl", "enable", SYSTEMD_UNIT], timeout=SYSTEMCTL_CMD_TIMEOUT_S)
-            if p_en.returncode != 0:
-                return {"ok": False, "error": f"systemctl enable failed: {p_en.stderr.strip()}"}
+            p_dr = run_cmd(["systemctl", "daemon-reload"], timeout=SYSTEMCTL_CMD_TIMEOUT_S)
+            if p_dr.returncode != 0:
+                return {
+                    "ok": False,
+                    "error": f"systemctl daemon-reload failed: {(p_dr.stderr or p_dr.stdout).strip()}",
+                }
+            if enable_boot:
+                p_en = run_cmd(["systemctl", "enable", SYSTEMD_UNIT], timeout=SYSTEMCTL_CMD_TIMEOUT_S)
+                if p_en.returncode != 0:
+                    return {
+                        "ok": False,
+                        "error": f"systemctl enable failed: {(p_en.stderr or p_en.stdout).strip()}",
+                    }
         p_re = run_cmd(["systemctl", "restart", SYSTEMD_UNIT], timeout=SYSTEMCTL_CMD_TIMEOUT_S)
         if p_re.returncode != 0:
-            return {"ok": False, "error": f"systemctl restart failed: {p_re.stderr.strip()}"}
+            return {
+                "ok": False,
+                "error": f"systemctl restart failed: {(p_re.stderr or p_re.stdout).strip()}",
+            }
         return {"ok": True, "manager": "systemd", "pre_pid": pre_pid}
 
     return {"ok": False, "error": f"unsupported OS for service restart: {sysname}"}
@@ -4433,9 +4494,10 @@ def verb_logs(req: Dict[str, Any]) -> Dict[str, Any]:
 def verb_clean(req: Dict[str, Any]) -> Dict[str, Any]:
     """Prune old bundles (keeping current, previous, and newest --keep N).
 
-    Preserves offline pit build/Bazel caches (~/.cache/frc-vision-remote-build
-    and ~/.cache/frc-vision-bazel-disk) by default (and when keep_cache or
-    bundles_only is set) so offline --nofetch competition deploys keep working.
+    Preserves offline pit build/Bazel caches (~/.cache/frc-vision-remote-build,
+    ~/.cache/frc-vision-bazel-disk, and ~/.cache/frc-vision-bazel-repo) by
+    default (and when keep_cache or bundles_only is set) so offline --nofetch
+    competition deploys keep working.
     Pass include_cache=True to explicitly remove offline build/Bazel caches.
 
     NEVER deletes <prefix>/config, <prefix>/logs, or <prefix>/recordings.
@@ -4480,6 +4542,7 @@ def verb_clean(req: Dict[str, Any]) -> Dict[str, Any]:
     offline_cache_paths = [
         _resolve_home_rel(".cache/frc-vision-remote-build", "remote_build"),
         _resolve_home_rel(".cache/frc-vision-bazel-disk", "bazel_disk"),
+        _resolve_home_rel(".cache/frc-vision-bazel-repo", "bazel_repo"),
     ]
     cache_paths: List[str] = []
     preserved_caches: List[Dict[str, Any]] = []

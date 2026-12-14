@@ -39,6 +39,9 @@ jobs:
       - name: Build and test vision core, NT4 adapter, deploy, and server
         run: bazel test --test_output=errors //...
 
+      - name: Verify downstream module guard (direct repo sync check)
+        run: python3 deploy/downstream_module_guard_test.py
+
       - name: Run gpu-apriltags CPU pose and reference tests
         run: >-
           bazel test --test_output=errors
@@ -91,6 +94,9 @@ jobs:
       - name: Build and test on hosted macOS
         run: bazel test --test_output=errors //...
 
+      - name: Test remote agent on stock macOS /usr/bin/python3
+        run: NO_PROXY=127.0.0.1,localhost /usr/bin/python3 deploy/vision_agent_test.py
+
   macos-metal:
     runs-on: [self-hosted, macOS, ARM64, metal]
     if: github.event_name == 'workflow_dispatch'
@@ -113,12 +119,22 @@ jobs:
         with:
           bazelisk-cache: true
 
+      - name: Export VISION_PYTHON for Bazel deploy sh_tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          source deploy/find_python314.sh
+          echo "VISION_PYTHON=$(find_vision_python314)" >> "$GITHUB_ENV"
+
       # Requires a real Apple Silicon GPU (hosted macOS VMs have no Metal GPU).
       - name: Build and test Apple Silicon Metal + gpu-apriltags + enforcement
         run: >-
           bazel test --test_output=errors //...
           @gpu_apriltags//tests:all
           //core:metal_backend_required_test
+
+      - name: Test remote agent on stock macOS /usr/bin/python3
+        run: NO_PROXY=127.0.0.1,localhost /usr/bin/python3 deploy/vision_agent_test.py
 
   web:
     runs-on: ubuntu-latest

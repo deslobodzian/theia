@@ -174,32 +174,32 @@ Publish either topic from robot code at 50–100 Hz (with `keepDuplicates = true
 - `/vision/gyro_rotation2d` (`struct:Rotation2d`, recommended) **or**
 - `/vision/gyro_yaw_rad` (`double`, CCW+ radians in the active WPILib field frame; WPILib 2027 field-center origin has +X toward Blue alliance wall, +Y left, +Z up).
 
-### Single-File WPILib 2027 C++23 Helper (`deploy/wpilib_2027/VisionNt4Consumer.hpp`)
+### WPILib 2027 C++23 Client (`clients/wpilib/` — `TheiaLib`)
 
-> **Verification status:** `VisionNt4Consumer.hpp` targets the published WPILib 2027 (SystemCore) C++23 `wpi::*` namespace layout, and is compiled and tested in CI against an in-repo `VISION_WPILIB_2027_SHIM` plus real `pyntcore` wire bytes — it has **not yet been compiled against official WPILib 2027 C++ SDK headers**. Double-check header paths against your installed WPILib 2027 toolchain when integrating.
-
-Copy [deploy/wpilib_2027/VisionNt4Consumer.hpp](wpilib_2027/VisionNt4Consumer.hpp) directly into your WPILib 2027 C++23 robot project:
+Use **`TheiaLib`** ([clients/wpilib/README.md](../clients/wpilib/README.md)) as the primary header-only WPILib 2027 (SystemCore) C++23 client (`namespace theia`). It supports all standard WPILib pose estimators (`SwerveDrivePoseEstimator<N>`, `SwerveDrivePoseEstimator3d<N>`, `DifferentialDrivePoseEstimator`, `MecanumDrivePoseEstimator`), exposes per-camera diagnostics (`theia::TheiaCamera`), and is distributed as a WPILib vendordep (`TheiaLib.json`):
 
 ```cpp
-#include "VisionNt4Consumer.hpp"
+#include <theia/TheiaVision.hpp>
+#include <wpi/math/estimator/SwerveDrivePoseEstimator.hpp>
 
 class VisionSubsystem {
  public:
   VisionSubsystem()
-      : consumer_(wpi::nt::NetworkTableInstance::GetDefault(),
-                  vision::wpilib2027::VisionNt4ConsumerConfig{
-                      .table_prefix = "/vision",
-                      // Optional 16-char hex prefix matching `/vision/field_layout_hash`
-                      // (from `/api/state` field.layout_hash — NOT the full 64-char layout_sha256).
-                      .expected_layout_hash = "",
-                  }) {}
+      : vision_(theia::Config{
+            .table_prefix = "/vision",
+            // Optional 16-char hex prefix matching `/vision/field_layout_hash`
+            // (from `/api/state` field.layout_hash — NOT the full 64-char layout_sha256).
+            .expected_layout_hash = "",
+        }) {}
 
   void Periodic(wpi::math::SwerveDrivePoseEstimator<4>& pose_estimator,
                 const wpi::math::Rotation2d& field_heading) {
-    consumer_.Periodic(pose_estimator, field_heading);
+    vision_.UpdatePoseEstimator(pose_estimator, field_heading);
   }
 
  private:
-  vision::wpilib2027::VisionNt4Consumer consumer_;
+  theia::TheiaVision vision_;
 };
 ```
+
+> **Legacy single-file helper (`deploy/wpilib_2027/VisionNt4Consumer.hpp`):** [deploy/wpilib_2027/VisionNt4Consumer.hpp](wpilib_2027/VisionNt4Consumer.hpp) is kept as a legacy single-file consumer for backwards compatibility. New robot code should integrate **`TheiaLib`** from [clients/wpilib/](../clients/wpilib/) instead. Both target the published WPILib 2027 (SystemCore) C++23 `wpi::*` namespace layout and are tested in CI against the in-repo `VISION_WPILIB_2027_SHIM` plus real `pyntcore` wire bytes — double-check header paths against your installed WPILib 2027 toolchain when integrating.

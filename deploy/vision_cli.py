@@ -94,7 +94,18 @@ DEFAULT_DISK_CACHE_MAX_GB = 20
 MIN_DISK_CACHE_MAX_GB = 2
 MAX_DISK_CACHE_MAX_GB = 500
 
-# SSH ControlMaster options and remote RPC/command timeouts.
+# SSH ControlMaster options, defaults, and remote RPC/command timeouts.
+SSH_DEFAULT_PORT = 22
+_SSH_DEFAULT_IDENTITY_FILES = frozenset({
+    "~/.ssh/id_rsa",
+    "~/.ssh/id_ecdsa",
+    "~/.ssh/id_ecdsa_sk",
+    "~/.ssh/id_ed25519",
+    "~/.ssh/id_ed25519_sk",
+    "~/.ssh/id_xmss",
+    "~/.ssh/id_dsa",
+    "~/.ssh/id_mldsa44_ed25519",
+})
 SSH_CONTROL_PERSIST_S = 60
 SSH_CONNECT_TIMEOUT_S = 10
 SSH_SERVER_ALIVE_INTERVAL_S = 15
@@ -107,7 +118,11 @@ AGENT_TTY_STAGE_TIMEOUT_S = 30.0
 AGENT_APPLY_TIMEOUT_S = 300.0
 AGENT_SERVICE_OP_TIMEOUT_S = 60.0
 DEFAULT_VERIFY_SERVICE_TIMEOUT_S = 15.0
-AGENT_VERIFY_RPC_TIMEOUT_S = 30.0
+DEFAULT_ROLLBACK_VERIFY_TIMEOUT_S = 10.0  # Matches vision_agent.DEFAULT_ROLLBACK_VERIFY_TIMEOUT_S.
+# Worst-case remote auto-rollback budget: rollback self-check (<=15s) + restart (~20s) + rollback verify (10s).
+VERIFY_ROLLBACK_BUDGET_S = 45.0
+AGENT_RPC_SLACK_S = 15.0  # SSH + remote agent overhead beyond service verification deadline.
+AGENT_VERIFY_RPC_TIMEOUT_S = DEFAULT_VERIFY_SERVICE_TIMEOUT_S + AGENT_RPC_SLACK_S
 
 # Transactional static network change defaults, timings, and token entropy.
 DEFAULT_NETWORK_ROLLBACK_TIMEOUT_S = 45
@@ -679,11 +694,22 @@ def _build_framed_agent_stdin(agent_bytes: bytes, payload: dict[str, Any]) -> by
 class SshSession:
     """Manages one SSH ControlMaster socket and stdin-framed vision_agent calls."""
 
-    def __init__(self, target: str, dry_run: bool = False, host_key_alias: str = ""):
+    def __init__(
+        self,
+        target: str,
+        dry_run: bool = False,
+        host_key_alias: str = "",
+        port: int | None = None,
+        identity_files: list[str] | None = None,
+        identities_only: bool = False,
+    ):
         validate_host(target)
         self.target = target
         self.dry_run = dry_run
         self.host_key_alias = host_key_alias
+        self.port = validate_port(port, "ssh_port") if port is not None else None
+        self.identity_files = list(identity_files) if identity_files else []
+        self.identities_only = bool(identities_only)
         self._ctl_dir = tempfile.mkdtemp(prefix="vision-ssh-")
         os.chmod(self._ctl_dir, MODE_DIR_PRIVATE)
         self._ctl_path = os.path.join(self._ctl_dir, "ctl")
@@ -706,6 +732,12 @@ class SshSession:
         ]
         if self.host_key_alias:
             opts.extend(["-o", f"HostKeyAlias={self.host_key_alias}"])
+        if self.port is not None:
+            opts.extend(["-o", f"Port={self.port}"])
+        if self.identities_only:
+            opts.extend(["-o", "IdentitiesOnly=yes"])
+        for ident in self.identity_files:
+            opts.extend(["-o", f"IdentityFile={ident}"])
         if not sys.stdin.isatty():
             opts.extend(["-o", "BatchMode=yes"])
         return opts
@@ -909,10 +941,28 @@ class SshSession:
                 ).returncode != 0
             ):
                 sudo_pw = getpass.getpass(f"[sudo] password for {self.target}: ")
-                remote_argv = ["sudo", "-S", "-p", ""] + py_cmd
-                stdin_bytes = sudo_pw.encode("utf-8") + b"\n" + stdin_bytes
-            else:
-                remote_argv = ["sudo", "-n"] + py_cmd
+                # Pre-validate credentials with `sudo -S -v` passing ONLY the password
+                # line so a mistyped password fails immediately on attempt 1 instead of
+                # feeding framed agent lines as sudo password retries 2 and 3.
+                auth_cmd = ["ssh"] + self.ssh_opts() + ["--", self.target, _quote_remote_argv(["sudo", "-S", "-p", "", "-v"])]
+                self._opened = True
+                auth_proc = subprocess.run(
+                    auth_cmd,
+                    input=sudo_pw.encode("utf-8") + b"\n",
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=SUDO_NONINTERACTIVE_CHECK_TIMEOUT_S,
+                )
+                if auth_proc.returncode != 0:
+                    auth_err = (auth_proc.stderr or auth_proc.stdout or b"").decode("utf-8", errors="replace").strip()
+                    if sudo_pw:
+                        auth_err = auth_err.replace(sudo_pw, "<redacted>")
+                    return {
+                        "ok": False,
+                        "error": f"sudo authentication failed for {self.target}"
+                        + (f": {auth_err}" if auth_err else f" (exit {auth_proc.returncode})"),
+                    }
+            remote_argv = ["sudo", "-n"] + py_cmd
         else:
             remote_argv = py_cmd
 
@@ -933,7 +983,6 @@ class SshSession:
 
         stdout_text = (proc.stdout or b"").decode("utf-8", errors="replace")
         if sudo_pw:
-            stdout_text = stdout_text.replace(sudo_pw, "<redacted>")
             stderr_text = stderr_text.replace(sudo_pw, "<redacted>")
 
         if not stdout_text.strip():
@@ -946,6 +995,8 @@ class SshSession:
             data = json.loads(stdout_text)
         except ValueError as exc:
             err_detail = stderr_text or stdout_text.strip()
+            if sudo_pw:
+                err_detail = err_detail.replace(sudo_pw, "<redacted>")
             return {
                 "ok": False,
                 "error": f"remote agent ({verb}) returned invalid JSON ({exc}): {err_detail}",
@@ -1230,11 +1281,15 @@ def _print_verify_failure_guidance(err_msg: str, failure_kind: str = "") -> None
         )
 
 
-def _display_host(target: str, default_user: str = "") -> str:
-    """Resolve SSH Host alias to its HostName for clickable http:// URLs."""
-    _, bare = _split_user_host(target, default_user)
-    if is_ipv4_literal(bare) or "." in bare:
-        return bare
+def _resolve_ssh_connection_config(target: str, fallback_host: str) -> dict[str, Any]:
+    """Resolve effective HostName/HostKeyAlias/Port/IdentityFile via `ssh -G`."""
+    resolved: dict[str, Any] = {
+        "hostname": fallback_host,
+        "host_key_alias": fallback_host,
+        "port": None,
+        "identity_files": [],
+        "identities_only": False,
+    }
     try:
         p = subprocess.run(
             ["ssh", "-G", "--", target],
@@ -1243,15 +1298,65 @@ def _display_host(target: str, default_user: str = "") -> str:
             text=True,
             timeout=SSH_CONFIG_RESOLVE_TIMEOUT_S,
         )
-        if p.returncode == 0:
-            for ln in p.stdout.splitlines():
-                if ln.startswith("hostname "):
-                    hn = ln.split(" ", 1)[1].strip()
-                    if hn:
-                        return hn
     except (OSError, subprocess.TimeoutExpired):
-        pass
-    return bare
+        return resolved
+    if p.returncode != 0:
+        return resolved
+
+    explicit_alias = ""
+    hostname = ""
+    port: int | None = None
+    identities_only = False
+    all_identities: list[str] = []
+    expanded_defaults = {os.path.expanduser(d) for d in _SSH_DEFAULT_IDENTITY_FILES}
+
+    for ln in p.stdout.splitlines():
+        parts = ln.strip().split(" ", 1)
+        if len(parts) != 2:
+            continue
+        key, val = parts[0].lower(), parts[1].strip()
+        if not val:
+            continue
+        if key == "hostname":
+            hostname = val
+        elif key == "hostkeyalias" and val.lower() != "none":
+            explicit_alias = val
+        elif key == "port":
+            try:
+                parsed_port = int(val)
+                if MIN_TCP_PORT <= parsed_port <= MAX_TCP_PORT and parsed_port != SSH_DEFAULT_PORT:
+                    port = parsed_port
+            except ValueError:
+                pass
+        elif key == "identitiesonly":
+            identities_only = (val.lower() == "yes")
+        elif key == "identityfile":
+            if val not in all_identities:
+                all_identities.append(val)
+
+    if hostname:
+        resolved["hostname"] = hostname
+    resolved["host_key_alias"] = explicit_alias or hostname or fallback_host
+    resolved["port"] = port
+    resolved["identities_only"] = identities_only
+    if identities_only:
+        resolved["identity_files"] = all_identities
+    else:
+        resolved["identity_files"] = [
+            ident
+            for ident in all_identities
+            if ident not in _SSH_DEFAULT_IDENTITY_FILES
+            and os.path.expanduser(ident) not in expanded_defaults
+        ]
+    return resolved
+
+
+def _display_host(target: str, default_user: str = "") -> str:
+    """Resolve SSH Host alias to its HostName for clickable http:// URLs."""
+    _, bare = _split_user_host(target, default_user)
+    if is_ipv4_literal(bare) or "." in bare:
+        return bare
+    return str(_resolve_ssh_connection_config(target, bare)["hostname"] or bare)
 
 
 def _expected_nt_address(cfg: dict[str, Any]) -> str:
@@ -1286,6 +1391,12 @@ def _host_section_for_cfg(cfg: dict[str, Any]) -> str:
     return f"profiles.{cfg['profile']}" if cfg.get("profile") else "vision_host"
 
 
+def _verify_service_rpc_timeout_s(verify_timeout_s: float, auto_rollback: bool) -> float:
+    """Compute SSH RPC timeout covering verify-service plus worst-case remote auto-rollback."""
+    rollback_budget = VERIFY_ROLLBACK_BUDGET_S if auto_rollback else 0.0
+    return float(verify_timeout_s) + rollback_budget + AGENT_RPC_SLACK_S
+
+
 def _verify_rolled_back_service(
     ssh: SshSession,
     cfg: dict[str, Any],
@@ -1310,7 +1421,7 @@ def _verify_rolled_back_service(
             "timeout_s": DEFAULT_VERIFY_SERVICE_TIMEOUT_S,
         },
         use_sudo=False,
-        timeout=AGENT_VERIFY_RPC_TIMEOUT_S,
+        timeout=_verify_service_rpc_timeout_s(DEFAULT_VERIFY_SERVICE_TIMEOUT_S, auto_rollback=False),
     )
 
 
@@ -1443,7 +1554,15 @@ def cmd_provision(args: argparse.Namespace, repo_dir: str) -> int:
             fail(str(res["error"]))
         for err in res.get("errors", []):
             fail(err)
-        stage2_failed = bool(res.get("error") or res.get("errors"))
+        stage2_failed = not bool(res.get("ok"))
+        if stage2_failed:
+            failing_ids = [
+                str(item.get("id"))
+                for item in (res.get("items") or [])
+                if isinstance(item, dict) and item.get("status") == "fail" and item.get("id")
+            ]
+            if failing_ids:
+                fail(f"Stage 2 failing check(s): {', '.join(failing_ids)}")
 
         if build_host and not args.skip_build_proof and not stage2_failed:
             say("Stage 3: syncing vision and proving offline --nofetch build on host...")
@@ -1470,6 +1589,16 @@ def cmd_provision(args: argparse.Namespace, repo_dir: str) -> int:
             return 1
 
         if do_network and s0["os"] == "Darwin" and (cfg["static_ip"] or cfg["hostname"]):
+            orig_ssh_cfg = _resolve_ssh_connection_config(target, orig_bare_host)
+            confirm_host_key_alias = str(orig_ssh_cfg["host_key_alias"] or orig_bare_host)
+            confirm_ssh_kwargs: dict[str, Any] = {}
+            if orig_ssh_cfg.get("port") is not None:
+                confirm_ssh_kwargs["port"] = orig_ssh_cfg["port"]
+            if orig_ssh_cfg.get("identity_files"):
+                confirm_ssh_kwargs["identity_files"] = orig_ssh_cfg["identity_files"]
+            if orig_ssh_cfg.get("identities_only"):
+                confirm_ssh_kwargs["identities_only"] = True
+
             tx_id = secrets.token_hex(NETWORK_TX_ID_BYTES)
             apply_delay_s = int(
                 os.environ.get("VISION_TEST_APPLY_DELAY_S", str(DEFAULT_NETWORK_APPLY_DELAY_S))
@@ -1503,13 +1632,13 @@ def cmd_provision(args: argparse.Namespace, repo_dir: str) -> int:
                 if apply_delay_s > 0:
                     time.sleep(apply_delay_s)
                 new_target = f"{eff_user}@{cfg['static_ip']}" if (cfg["static_ip"] and eff_user) else (cfg["static_ip"] or target)
-                say(f"reconnecting to {new_target} (HostKeyAlias={orig_bare_host}) to confirm {tx_id} (no sudo required)...")
+                say(f"reconnecting to {new_target} (HostKeyAlias={confirm_host_key_alias}) to confirm {tx_id} (no sudo required)...")
                 confirmed = False
                 last_err = "no response before deadline"
                 deadline = time.monotonic() + NETWORK_CONFIRM_DEADLINE_S
                 while time.monotonic() < deadline:
                     try:
-                        with SshSession(new_target, host_key_alias=orig_bare_host) as ssh2:
+                        with SshSession(new_target, host_key_alias=confirm_host_key_alias, **confirm_ssh_kwargs) as ssh2:
                             cres = ssh2.call_agent(
                                 "confirm-network",
                                 {
@@ -1641,12 +1770,14 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
 
         if mode == "push":
             say("building //server:vision_server (-c opt" + (", --nofetch" if args.nofetch else "") + ") locally...")
-            build_cmd = ["bazel", "build"] + (["--nofetch"] if args.nofetch else []) + ["-c", "opt", "//server:vision_server"]
+            bazel_bin = local_dev.find_bazel()
+            build_cmd = [bazel_bin, "build"] + (["--nofetch"] if args.nofetch else []) + ["-c", "opt", "//server:vision_server"]
             pb = subprocess.run(build_cmd, cwd=repo_dir)
             if pb.returncode != 0:
                 fail(f"local bazel build failed (exit {pb.returncode})")
                 return 1
-            bin_local = os.path.join(repo_dir, "bazel-bin", "server", "vision_server")
+            bin_dir = local_dev.resolve_bazel_bin_dir(repo_dir, bazel_bin, opt=True)
+            bin_local = os.path.join(bin_dir, "server", "vision_server")
             check_local_binary_arch(bin_local, s0["os"], s0["arch"])
 
             stage_rel = f".cache/frc-vision-remote-build/stage_{secrets.token_hex(STAGE_DIR_TOKEN_BYTES)}"
@@ -1758,24 +1889,67 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
             return 0
 
         say("verifying live vision_server /api/state after restart...")
-        vres = ssh.call_agent(
-            "verify-service",
-            {
-                "prefix": cfg["prefix"],
-                "user": eff_user,
-                "port": cfg["port"],
-                "expected_bundle_id": bundle_id,
-                "expected_binary_sha256": expected_sha,
-                "expected_nt_address": _expected_nt_address(cfg),
-                "allow_no_camera": bool(args.allow_no_camera),
-                "allow_no_nt": bool(args.allow_no_nt),
-                "auto_rollback": auto_rb,
-                "pre_pid": rres.get("pre_pid"),
-                "timeout_s": DEFAULT_VERIFY_SERVICE_TIMEOUT_S,
-            },
-            use_sudo=False,
-            timeout=AGENT_VERIFY_RPC_TIMEOUT_S,
+        verify_rpc_timeout_s = _verify_service_rpc_timeout_s(
+            DEFAULT_VERIFY_SERVICE_TIMEOUT_S,
+            auto_rollback=auto_rb,
         )
+        try:
+            vres = ssh.call_agent(
+                "verify-service",
+                {
+                    "prefix": cfg["prefix"],
+                    "user": eff_user,
+                    "port": cfg["port"],
+                    "expected_bundle_id": bundle_id,
+                    "expected_binary_sha256": expected_sha,
+                    "expected_nt_address": _expected_nt_address(cfg),
+                    "allow_no_camera": bool(args.allow_no_camera),
+                    "allow_no_nt": bool(args.allow_no_nt),
+                    "auto_rollback": auto_rb,
+                    "pre_pid": rres.get("pre_pid"),
+                    "timeout_s": DEFAULT_VERIFY_SERVICE_TIMEOUT_S,
+                },
+                use_sudo=False,
+                timeout=verify_rpc_timeout_s,
+            )
+        except subprocess.TimeoutExpired:
+            fail(
+                f"verify-service timed out after {verify_rpc_timeout_s:g}s while waiting for "
+                "post-restart verification/rollback; probing live host status..."
+            )
+            try:
+                status_probe = ssh.call_agent(
+                    "probe",
+                    {"prefix": cfg["prefix"], "user": eff_user, "port": cfg["port"]},
+                    use_sudo=False,
+                    timeout=AGENT_SERVICE_OP_TIMEOUT_S,
+                )
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as probe_exc:
+                fail(
+                    f"unable to probe active bundle after verify-service timeout ({probe_exc}); "
+                    "run `./vision status` to inspect host state"
+                )
+            else:
+                if status_probe.get("error") and not status_probe.get("bundle_manifest") and not status_probe.get("runtime"):
+                    fail(
+                        f"status probe failed after verify-service timeout ({status_probe['error']}); "
+                        "run `./vision status` to inspect host state"
+                    )
+                else:
+                    active_manifest = status_probe.get("bundle_manifest")
+                    active_bundle = (
+                        (active_manifest or {}).get("bundle_id")
+                        or status_probe.get("current_bundle")
+                        or "unknown"
+                    )
+                    say(f"post-timeout host status: active bundle is {active_bundle}")
+                    _print_live_summary(
+                        cfg,
+                        status_probe.get("live_state"),
+                        active_manifest,
+                        status_probe.get("runtime"),
+                    )
+            return 1
         if not vres.get("ok"):
             err_text = str(vres.get("error") or "unknown verification error")
             failure_kind = str(vres.get("failure_kind") or "")
@@ -2009,7 +2183,7 @@ def cmd_rollback(args: argparse.Namespace, repo_dir: str) -> int:
                 "timeout_s": DEFAULT_VERIFY_SERVICE_TIMEOUT_S,
             },
             use_sudo=False,
-            timeout=AGENT_VERIFY_RPC_TIMEOUT_S,
+            timeout=_verify_service_rpc_timeout_s(DEFAULT_VERIFY_SERVICE_TIMEOUT_S, auto_rollback=False),
         )
         if not vres.get("ok"):
             err_text = str(vres.get("error") or "unknown verification error")
@@ -2315,7 +2489,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_clean.add_argument(
         "--include-cache",
         action="store_true",
-        help="Also remove ~/.cache/frc-vision-remote-build and ~/.cache/frc-vision-bazel-disk (requires internet before next --nofetch deploy)",
+        help="Also remove ~/.cache/frc-vision-{remote-build,bazel-disk,bazel-repo} (requires internet before next --nofetch deploy)",
     )
     p_clean.add_argument("--yes", action="store_true")
     p_clean.add_argument("--dry-run", action="store_true")

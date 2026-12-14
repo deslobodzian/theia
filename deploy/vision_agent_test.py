@@ -94,29 +94,127 @@ def _find_native_help_binary() -> str:
     raise RuntimeError("no native binary found for test")
 
 
+# Python 3.10+ stdlib symbols forbidden in Python 3.9 remote agent.
+FORBIDDEN_310_PLUS_SYMBOLS = {
+    "typing": {
+        "Concatenate", "ParamSpec", "ParamSpecArgs", "ParamSpecKwargs",
+        "TypeAlias", "TypeGuard", "is_typeddict",
+        "Self", "LiteralString", "Never", "Required", "NotRequired", "Unpack",
+        "TypeVarTuple", "assert_never", "assert_type", "dataclass_transform",
+        "reveal_type", "TypeAliasType", "override", "TypeIs", "ReadOnly",
+        "NoDefault",
+    },
+    "datetime": {"UTC"},
+    "sys": {"stdlib_module_names", "exception"},
+    "os": {"login_tty", "process_cpu_count"},
+    "itertools": {"pairwise", "batched"},
+}
+
+
+def _audit_python39_source(source: str, filename: str = "<test>") -> list:
+    """Return list of Python 3.9 compatibility / stdlib-allowlist violations."""
+    violations = []
+    tree = ast.parse(source, filename=filename)
+    imported_mod_aliases = {}
+
+    def _check_bitor_union(expr, context: str) -> None:
+        for sub in ast.walk(expr):
+            if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.BitOr):
+                violations.append(f"Python 3.10+ X | Y union forbidden in {context}")
+                return
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".", 1)[0]
+                if top not in STDLIB_MODULES:
+                    violations.append(f"non-stdlib import {alias.name}")
+                imported_mod_aliases[alias.asname or alias.name] = alias.name
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            top = node.module.split(".", 1)[0]
+            if top not in STDLIB_MODULES:
+                violations.append(f"non-stdlib import {node.module}")
+            forbidden = FORBIDDEN_310_PLUS_SYMBOLS.get(node.module)
+            if forbidden:
+                for alias in node.names:
+                    if alias.name in forbidden:
+                        violations.append(
+                            f"Python 3.10+ stdlib symbol {node.module}.{alias.name} forbidden"
+                        )
+        node_name = type(node).__name__
+        if node_name == "Match":
+            violations.append("Python 3.10+ match syntax forbidden")
+        elif node_name == "TryStar":
+            violations.append("Python 3.11+ except* syntax forbidden")
+        elif node_name == "TypeAlias":
+            violations.append("Python 3.12+ type statement (TypeAlias) forbidden")
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            arg_nodes = list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs)
+            if node.args.vararg is not None:
+                arg_nodes.append(node.args.vararg)
+            if node.args.kwarg is not None:
+                arg_nodes.append(node.args.kwarg)
+            for arg in arg_nodes:
+                if arg.annotation is not None:
+                    _check_bitor_union(arg.annotation, f"function arg {arg.arg}")
+            if node.returns is not None:
+                _check_bitor_union(node.returns, f"function return {node.name}")
+        elif isinstance(node, ast.AnnAssign) and node.annotation is not None:
+            _check_bitor_union(node.annotation, "AnnAssign annotation")
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in ("isinstance", "issubclass"):
+                if len(node.args) >= 2:
+                    _check_bitor_union(node.args[1], f"{node.func.id}() type union")
+            elif isinstance(node.func, ast.Name) and node.func.id == "zip":
+                if any(kw.arg == "strict" for kw in node.keywords):
+                    violations.append("Python 3.10+ zip(..., strict=...) forbidden")
+        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            mod_name = imported_mod_aliases.get(node.value.id, node.value.id)
+            forbidden = FORBIDDEN_310_PLUS_SYMBOLS.get(mod_name)
+            if forbidden and node.attr in forbidden:
+                violations.append(f"Python 3.10+ stdlib symbol {mod_name}.{node.attr} forbidden")
+    return violations
+
+
 class StdlibAstGateTest(unittest.TestCase):
     def test_python39_stdlib_only(self):
         src_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vision_agent.py")
         with open(src_path, encoding="utf-8") as f:
-            tree = ast.parse(f.read(), filename=src_path)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    top = alias.name.split(".", 1)[0]
-                    self.assertIn(top, STDLIB_MODULES, f"non-stdlib import {alias.name}")
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                top = node.module.split(".", 1)[0]
-                self.assertIn(top, STDLIB_MODULES, f"non-stdlib import {node.module}")
-            self.assertNotEqual(type(node).__name__, "Match", "Python 3.10+ match syntax forbidden")
-            self.assertNotEqual(type(node).__name__, "TryStar", "Python 3.11+ except* syntax forbidden")
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                anns = [a.annotation for a in (node.args.posonlyargs + node.args.args + node.args.kwonlyargs) if a.annotation]
-                if node.returns:
-                    anns.append(node.returns)
-                for ann in anns:
-                    for sub in ast.walk(ann):
-                        if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.BitOr):
-                            self.fail("Python 3.10+ X | Y union type annotation forbidden")
+            violations = _audit_python39_source(f.read(), filename=src_path)
+        self.assertEqual(violations, [], f"vision_agent.py failed Python 3.9 AST gate: {violations}")
+
+    def test_ast_gate_rejects_python310_plus_constructs(self):
+        # Always parseable on Python 3.9+ and MUST be caught by _audit_python39_source.
+        always_parseable_bad = [
+            "x: int | str = 1\n",
+            "def f(*args: int | str): pass\n",
+            "def f(**kwargs: str | None): pass\n",
+            "isinstance(x, int | str)\n",
+            "issubclass(c, int | str)\n",
+            "from typing import Self\n",
+            "from typing import TypeGuard\n",
+            "from typing import TypeAlias\n",
+            "from datetime import UTC\n",
+            "import typing\nx: typing.Self\n",
+            "import datetime\nt = datetime.UTC\n",
+            "zip([1], [2], strict=True)\n",
+        ]
+        for snippet in always_parseable_bad:
+            violations = _audit_python39_source(snippet)
+            self.assertTrue(violations, f"AST gate missed forbidden construct: {snippet!r}")
+
+        # Syntax added in 3.10/3.11/3.12: SyntaxError on older Python, AST violation on newer Python.
+        syntax_bad = [
+            "match x:\n    case 1: pass\n",
+            "try:\n    pass\nexcept* ValueError:\n    pass\n",
+            "type MyInt = int\n",
+        ]
+        for snippet in syntax_bad:
+            try:
+                violations = _audit_python39_source(snippet)
+            except SyntaxError:
+                continue
+            self.assertTrue(violations, f"AST gate missed forbidden syntax: {snippet!r}")
 
 
 class ValidationAndParserTest(unittest.TestCase):
@@ -841,7 +939,7 @@ class MacosAppBundleSigningAndVerifyTest(unittest.TestCase):
                 with open(os.path.join(b1_dir, "run.sh"), encoding="utf-8") as rf:
                     run_sh = rf.read()
                 self.assertIn(f'export VISION_BUNDLE_ID="{b1}"', run_sh)
-                self.assertIn("export VISION_BINARY_SHA256=", run_sh)
+                self.assertNotIn("VISION_BINARY_SHA256", run_sh)
                 self.assertIn('"$DIR/FRCVisionServer.app/Contents/MacOS/vision_server"', run_sh)
                 self.assertIn('"$DIR/FRCVisionServer.app/Contents/Resources/web/dist"', run_sh)
 
@@ -1144,6 +1242,11 @@ class MacosAppBundleSigningAndVerifyTest(unittest.TestCase):
                 rb = agent.verb_remote_build({"repo_name": "vision", "nofetch": True, "install": False})
             self.assertTrue(rb["ok"], rb)
             self.assertIn("--nofetch", baz_cmds[0])
+            expected_repo_cache = os.path.join(
+                os.path.realpath(td), ".cache", "frc-vision-bazel-repo"
+            )
+            self.assertIn(f"--repository_cache={expected_repo_cache}", baz_cmds[0])
+            self.assertTrue(os.path.isdir(expected_repo_cache))
 
 
 class P1M2DeployHardeningTests(unittest.TestCase):
@@ -2061,40 +2164,47 @@ class Issue483HardeningTests(unittest.TestCase):
 
             rb_cache = os.path.join(home, ".cache", "frc-vision-remote-build", "vision")
             bz_cache = os.path.join(home, ".cache", "frc-vision-bazel-disk", "cas")
+            repo_cache = os.path.join(home, ".cache", "frc-vision-bazel-repo", "content_addressable")
             ag_dir = os.path.join(home, ".cache", "frc-vision")
             os.makedirs(rb_cache)
             os.makedirs(bz_cache)
+            os.makedirs(repo_cache)
             os.makedirs(ag_dir)
             with open(os.path.join(rb_cache, "src.cc"), "w", encoding="utf-8") as f:
                 f.write("cached repo\n")
             with open(os.path.join(bz_cache, "obj.bin"), "wb") as f:
                 f.write(b"bazel-disk-cache")
+            with open(os.path.join(repo_cache, "mod.tar.gz"), "wb") as f:
+                f.write(b"bazel-repo-cache")
             stale_agent = os.path.join(ag_dir, "agent-old.py")
             with open(stale_agent, "w", encoding="utf-8") as f:
                 f.write("# old\n")
 
             with mock.patch.dict(os.environ, {"HOME": home}):
-                # 1. --bundles-only preserves BOTH offline build caches AND stale agent files.
+                # 1. --bundles-only preserves ALL offline build caches AND stale agent files.
                 cl_bo = agent.verb_clean({"prefix": prefix, "keep": 1, "bundles_only": True, "apply": True})
                 self.assertTrue(cl_bo["ok"], cl_bo)
                 self.assertFalse(os.path.exists(os.path.join(prefix, "bundles", "b1")))
                 self.assertTrue(os.path.isdir(rb_cache))
                 self.assertTrue(os.path.isdir(bz_cache))
+                self.assertTrue(os.path.isdir(repo_cache))
                 self.assertTrue(os.path.isfile(stale_agent))
                 self.assertEqual(cl_bo["cache_targets"], [])
-                self.assertEqual(len(cl_bo["preserved_caches"]), 2)
+                self.assertEqual(len(cl_bo["preserved_caches"]), 3)
 
                 # 2. Default clean (and --keep-cache) STILL preserves offline build/Bazel caches!
                 cl_def = agent.verb_clean({"prefix": prefix, "keep": 1, "apply": True})
                 self.assertTrue(cl_def["ok"], cl_def)
                 self.assertTrue(os.path.isdir(rb_cache))
                 self.assertTrue(os.path.isdir(bz_cache))
-                self.assertEqual(len(cl_def["preserved_caches"]), 2)
+                self.assertTrue(os.path.isdir(repo_cache))
+                self.assertEqual(len(cl_def["preserved_caches"]), 3)
 
                 cl_kc = agent.verb_clean({"prefix": prefix, "keep": 1, "keep_cache": True, "apply": True})
                 self.assertTrue(cl_kc["ok"], cl_kc)
                 self.assertTrue(os.path.isdir(rb_cache))
                 self.assertTrue(os.path.isdir(bz_cache))
+                self.assertTrue(os.path.isdir(repo_cache))
 
                 # 3. Conflicting include_cache + keep_cache/bundles_only fails closed.
                 with self.assertRaises(ValueError):
@@ -2107,6 +2217,7 @@ class Issue483HardeningTests(unittest.TestCase):
                 self.assertTrue(cl_inc["ok"], cl_inc)
                 self.assertFalse(os.path.exists(os.path.join(home, ".cache", "frc-vision-remote-build")))
                 self.assertFalse(os.path.exists(os.path.join(home, ".cache", "frc-vision-bazel-disk")))
+                self.assertFalse(os.path.exists(os.path.join(home, ".cache", "frc-vision-bazel-repo")))
                 self.assertTrue(os.path.isdir(os.path.join(prefix, "config")))
                 self.assertTrue(os.path.isdir(os.path.join(prefix, "logs")))
                 self.assertTrue(os.path.isdir(os.path.join(prefix, "recordings")))
@@ -2351,6 +2462,214 @@ class Issue483HardeningTests(unittest.TestCase):
                 self.assertIsNotNone(err_m)
                 self.assertIn("not found", err_m.lower())
                 self.assertFalse(any(c and c[0] == "openssl" for c in seen_cmds))
+
+
+class DeployAuditHardeningTest(unittest.TestCase):
+    def test_fetch_json_bypasses_http_proxy_on_loopback(self):
+        class _Handler(_StateHandler):
+            payload = {"ok": True, "proxy_bypass": "yes"}
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            proxy_env = {
+                "HTTP_PROXY": "http://127.0.0.1:1",
+                "http_proxy": "http://127.0.0.1:1",
+                "NO_PROXY": "",
+                "no_proxy": "",
+            }
+            with mock.patch.dict(os.environ, proxy_env):
+                code, data, err = agent.fetch_json(f"http://127.0.0.1:{port}/api/state", timeout=2.0)
+            self.assertEqual(code, 200, err)
+            self.assertEqual(data, {"ok": True, "proxy_bypass": "yes"})
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_validate_port_rejects_bool_and_non_int(self):
+        self.assertEqual(agent.validate_port(5805, "port"), 5805)
+        for bad in (True, False, "5805", 5805.0, None, 0, -1, 65536):
+            with self.assertRaises(ValueError, msg=f"expected ValueError for {bad!r}"):
+                agent.validate_port(bad, "port")
+
+    def test_restore_network_state_clears_previously_unset_hostname(self):
+        cmds = []
+
+        def _fake_cmd(argv, **_kw):
+            cmds.append(list(argv))
+            return mock.MagicMock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(agent, "run_cmd", side_effect=_fake_cmd):
+            ok = agent._restore_network_state(
+                "Ethernet",
+                {"mode": "dhcp"},
+                {"ComputerName": "Mac", "LocalHostName": "Mac", "HostName": ""},
+            )
+        self.assertTrue(ok)
+        self.assertIn(["scutil", "--set", "ComputerName", "Mac"], cmds)
+        self.assertIn(["scutil", "--set", "LocalHostName", "Mac"], cmds)
+        self.assertIn(["scutil", "--set", "HostName", ""], cmds)
+
+    def test_install_restores_current_symlink_on_post_swap_failure(self):
+        with tempfile.TemporaryDirectory() as td:
+            prefix = os.path.join(td, "opt", "frc-vision")
+            home = os.path.join(td, "home")
+            stage = os.path.join(td, "stage")
+            os.makedirs(home)
+            os.makedirs(os.path.join(prefix, "bundles", "b_old"))
+            os.makedirs(os.path.join(prefix, "bundles", "b_older"))
+            os.symlink(os.path.join("bundles", "b_old"), os.path.join(prefix, "current"))
+            os.symlink(os.path.join("bundles", "b_older"), os.path.join(prefix, "previous"))
+            os.makedirs(os.path.join(stage, "web", "dist"))
+            os.makedirs(os.path.join(stage, "layouts"))
+            _make_macho_stub(os.path.join(stage, "vision_server"), arm64=True)
+            with open(os.path.join(stage, "web", "dist", "index.html"), "w", encoding="utf-8") as f:
+                f.write("<html>ok</html>")
+            with open(os.path.join(stage, "layouts", "2026-rebuilt-welded.json"), "w", encoding="utf-8") as f:
+                f.write("{}")
+
+            real_atomic_symlink = agent._atomic_symlink
+
+            def _fail_on_app_symlink(target, link_path):
+                if os.path.basename(link_path) == "FRCVisionServer.app":
+                    raise OSError("simulated .app symlink failure")
+                return real_atomic_symlink(target, link_path)
+
+            env = {
+                "VISION_HOST_OS_OVERRIDE": "Darwin",
+                "VISION_HOST_ARCH_OVERRIDE": "arm64",
+                "VISION_HOME_OVERRIDE": home,
+                "VISION_CURRENT_USER_OVERRIDE": "vision",
+            }
+            with mock.patch.dict(os.environ, env), \
+                 mock.patch.object(agent, "run_cmd", return_value=mock.MagicMock(returncode=0, stdout="", stderr="")), \
+                 mock.patch.object(agent, "_codesign_macos_bundle", return_value=(None, "ad-hoc")), \
+                 mock.patch.object(agent, "_gate_allowed", return_value=(True, {"classification": "CONFIRMED_SAFE", "code": "OK"})), \
+                 mock.patch.object(agent, "_atomic_symlink", side_effect=_fail_on_app_symlink):
+                res = agent._install_bundle_from_parts(
+                    prefix=prefix, user="vision", port=5805,
+                    binary_src=os.path.join(stage, "vision_server"),
+                    web_dist_src=os.path.join(stage, "web", "dist"),
+                    layouts_src_dir=os.path.join(stage, "layouts"),
+                    layout_name="2026-rebuilt-welded.json",
+                    nt_team=5687, nt_host="", nt_port=5810,
+                    sign_identity="-", git_revision="deadbeef1234",
+                    git_dirty=False, gpu_apriltags_revision="abcd", force=False,
+                )
+            self.assertFalse(res["ok"])
+            self.assertEqual(os.readlink(os.path.join(prefix, "current")), os.path.join("bundles", "b_old"))
+            self.assertEqual(os.readlink(os.path.join(prefix, "previous")), os.path.join("bundles", "b_older"))
+            self.assertTrue(os.path.isdir(os.path.realpath(os.path.join(prefix, "current"))))
+
+    def test_rollback_fails_closed_when_current_equals_previous(self):
+        with tempfile.TemporaryDirectory() as td:
+            prefix = os.path.join(td, "opt", "frc-vision")
+            os.makedirs(os.path.join(prefix, "bundles", "b1"))
+            os.symlink(os.path.join("bundles", "b1"), os.path.join(prefix, "current"))
+            os.symlink(os.path.join("bundles", "b1"), os.path.join(prefix, "previous"))
+            with mock.patch.object(agent, "_gate_allowed", return_value=(True, {"classification": "CONFIRMED_SAFE", "code": "OK"})):
+                rb = agent.verb_rollback({"prefix": prefix, "user": "vision", "port": 5805})
+            self.assertFalse(rb["ok"])
+            self.assertIn("same bundle", rb["error"])
+
+    def test_linux_gate_and_restart_autowrites_missing_unit_and_checks_daemon_reload(self):
+        with tempfile.TemporaryDirectory() as td:
+            prefix = os.path.join(td, "opt", "frc-vision")
+            home = os.path.join(td, "home")
+            unit_path = os.path.join(td, "systemd", "frc-vision.service")
+            os.makedirs(prefix)
+            os.makedirs(home)
+
+            seen_cmds = []
+
+            def _fake_ok(argv, **_kw):
+                seen_cmds.append(list(argv))
+                return mock.MagicMock(returncode=0, stdout="", stderr="")
+
+            env = {
+                "VISION_HOST_OS_OVERRIDE": "Linux",
+                "VISION_HOME_OVERRIDE": home,
+                "VISION_CURRENT_USER_OVERRIDE": "vision",
+                "VISION_SYSTEMD_UNIT_PATH": unit_path,
+            }
+            with mock.patch.dict(os.environ, env), \
+                 mock.patch.object(agent, "_gate_allowed", return_value=(True, {"classification": "CONFIRMED_SAFE", "code": "OK", "runtime": {"pid": 11}})), \
+                 mock.patch.object(agent, "run_cmd", side_effect=_fake_ok):
+                res = agent.verb_gate_and_restart({"prefix": prefix, "user": "vision", "port": 5805, "enable_boot": False})
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(os.path.isfile(unit_path))
+            self.assertEqual(seen_cmds, [
+                ["systemctl", "daemon-reload"],
+                ["systemctl", "restart", agent.SYSTEMD_UNIT],
+            ])
+
+            # daemon-reload failure must fail closed without calling systemctl restart.
+            os.unlink(unit_path)
+            seen_cmds.clear()
+
+            def _fake_dr_fail(argv, **_kw):
+                seen_cmds.append(list(argv))
+                if argv == ["systemctl", "daemon-reload"]:
+                    return mock.MagicMock(returncode=1, stdout="", stderr="dbus unavailable")
+                return mock.MagicMock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.dict(os.environ, env), \
+                 mock.patch.object(agent, "_gate_allowed", return_value=(True, {"classification": "CONFIRMED_SAFE", "code": "OK", "runtime": {}})), \
+                 mock.patch.object(agent, "run_cmd", side_effect=_fake_dr_fail):
+                res_fail = agent.verb_gate_and_restart({"prefix": prefix, "user": "vision", "port": 5805, "enable_boot": False})
+            self.assertFalse(res_fail["ok"])
+            self.assertIn("daemon-reload", res_fail["error"])
+            self.assertEqual(seen_cmds, [["systemctl", "daemon-reload"]])
+
+    def test_mac_probe_user_prefs_queries_via_run_as_user(self):
+        seen_cmds = []
+
+        def _fake_cmd(argv, **_kw):
+            seen_cmds.append(list(argv))
+            if "NSAppSleepDisabled" in argv:
+                return mock.MagicMock(returncode=0, stdout="1\n", stderr="")
+            if "DialogType" in argv:
+                return mock.MagicMock(returncode=0, stdout="none\n", stderr="")
+            return mock.MagicMock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.dict(os.environ, {"VISION_CURRENT_USER_OVERRIDE": "root"}), \
+             mock.patch.object(agent, "run_cmd", side_effect=_fake_cmd):
+            res = agent._mac_probe_user_prefs({}, {"user": "vision"})
+        self.assertEqual(res["status"], "ok", res)
+        self.assertEqual(seen_cmds, [
+            ["sudo", "-H", "-u", "vision", "--", "defaults", "read", "-g", "NSAppSleepDisabled"],
+            ["sudo", "-H", "-u", "vision", "--", "defaults", "read", "com.apple.CrashReporter", "DialogType"],
+        ])
+
+    def test_bazelisk_fallback_in_toolchain_setup_and_remote_build(self):
+        def _only_bazelisk(name, path=None):
+            del path
+            return {"git": "/usr/bin/git", "curl": "/usr/bin/curl", "bazelisk": "/usr/local/bin/bazelisk"}.get(name)
+
+        with mock.patch.object(agent.shutil, "which", side_effect=_only_bazelisk):
+            probe = agent._probe_toolchain({"build_host": True}, {})
+            self.assertEqual(probe["status"], "ok", probe)
+            self.assertIn("bazelisk", probe["actual"])
+
+            with mock.patch.dict(os.environ, {"VISION_HOST_OS_OVERRIDE": "Linux"}):
+                bh = agent.verb_setup_build_host({})
+            self.assertTrue(bh["ok"], bh)
+            self.assertEqual(bh["bazel"], "/usr/local/bin/bazelisk")
+
+            with tempfile.TemporaryDirectory() as td:
+                repo_dir = os.path.join(td, ".cache", "frc-vision-remote-build", "vision")
+                bin_dir = os.path.join(repo_dir, "bazel-bin", "server")
+                os.makedirs(bin_dir)
+                with open(os.path.join(bin_dir, "vision_server"), "wb") as f:
+                    f.write(b"\x00")
+                cmds = []
+                with mock.patch.dict(os.environ, {"HOME": td}), \
+                     mock.patch.object(agent, "run_cmd", side_effect=lambda argv, **_kw: (cmds.append(list(argv)), mock.MagicMock(returncode=0, stdout="", stderr=""))[1]):
+                    rb = agent.verb_remote_build({"repo_name": "vision", "install": False})
+                self.assertTrue(rb["ok"], rb)
+                self.assertEqual(cmds[0][0], "/usr/local/bin/bazelisk")
 
 
 if __name__ == "__main__":

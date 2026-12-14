@@ -88,6 +88,7 @@ class ArgumentSplittingAndValidationTest(unittest.TestCase):
             (["run", "--skip-web", "--rebuild-web"], False),
             (["run", "--replay", "/tmp", "--replay-publish-nt", "--no-nt", "--dry-run"], False),
             (["run", "--port", "0"], False),
+            (["run", "--nt-team", "25600"], False),
             (["run", "--nt-team", "100000"], False),
         ]
         for argv, is_dev in bad_cases:
@@ -575,6 +576,53 @@ class ProcessSupervisorLiveTest(unittest.TestCase):
         self.assertEqual(rc, 7)
         self.assertIsNotNone(p_long.poll())
         self.assertIn("exited unexpectedly (code 7)", err.getvalue())
+
+    def test_wait_for_http_ok_bypasses_http_proxy(self):
+        import http.server
+
+        class _OkHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def log_message(self, _fmt, *_args):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), _OkHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            proxy_env = {
+                "HTTP_PROXY": "http://127.0.0.1:1",
+                "http_proxy": "http://127.0.0.1:1",
+                "NO_PROXY": "",
+                "no_proxy": "",
+            }
+            with mock.patch.dict(os.environ, proxy_env):
+                ok = ld.wait_for_http_ok(f"http://127.0.0.1:{port}/api/state", timeout_s=2.0)
+            self.assertTrue(ok)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_signal_handler_does_not_print_reentrantly(self):
+        src_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "local_dev.py")
+        with open(src_path, encoding="utf-8") as f:
+            tree = ast.parse(f.read(), filename=src_path)
+        on_sig_fns = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == "_on_signal"
+        ]
+        self.assertEqual(len(on_sig_fns), 1)
+        called_names = {
+            sub.func.id
+            for sub in ast.walk(on_sig_fns[0])
+            if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name)
+        }
+        self.assertNotIn("_say", called_names)
+        self.assertNotIn("print", called_names)
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ build:linux --host_cxxopt=-std=c++23 --host_cxxopt=-O3
 build:macos --cxxopt=-std=c++23 --cxxopt=-O3 --cxxopt=-fexperimental-library --linkopt=-fexperimental-library
 build:macos --host_cxxopt=-std=c++23 --host_cxxopt=-O3 --host_cxxopt=-fexperimental-library --host_linkopt=-fexperimental-library
 build:macos --macos_minimum_os=15.0 --host_macos_minimum_os=15.0
+build:opt --compilation_mode=opt
 build:asan --copt=-fsanitize=address,undefined --linkopt=-fsanitize=address,undefined
 build:asan --copt=-fno-omit-frame-pointer --copt=-O1 --cxxopt=-O1
 test:asan --test_tag_filters=-no_asan,-perf

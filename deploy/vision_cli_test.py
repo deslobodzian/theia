@@ -175,12 +175,12 @@ class TomlAndConfigTest(unittest.TestCase):
             self.assertEqual(getattr(cli, name), getattr(agent, name), name)
 
         for name in (
-            "MAX_FRC_TEAM_NUMBER",
             "FRC_TEAM_OCTET_DIVISOR",
             "DEFAULT_DISK_CACHE_MAX_GB",
             "MIN_DISK_CACHE_MAX_GB",
             "MAX_DISK_CACHE_MAX_GB",
             "DEFAULT_VERIFY_SERVICE_TIMEOUT_S",
+            "DEFAULT_ROLLBACK_VERIFY_TIMEOUT_S",
             "DEFAULT_NETWORK_ROLLBACK_TIMEOUT_S",
             "DEFAULT_NETWORK_APPLY_DELAY_S",
             "DEFAULT_LOG_TAIL_LINES",
@@ -217,7 +217,7 @@ class TomlAndConfigTest(unittest.TestCase):
         self.assertEqual(ld.DEFAULT_MOCK_NT_CLOCK_OFFSET_US, 75_000)
         self.assertEqual(ld.DEFAULT_SIM_NT_HOST, "127.0.0.1")
         self.assertEqual(ld.DEFAULT_SIM_POSE_TOPIC, "/vision/sim/robot_pose")
-        self.assertEqual(ld.MAX_CLI_FRC_TEAM_NUMBER, 99999)
+        self.assertEqual(ld.MAX_FRC_TEAM_NUMBER, 25599)
         self.assertEqual(cli.MAX_FRC_TEAM_NUMBER, 25599)
 
 
@@ -1410,6 +1410,296 @@ class CliFlowTest(unittest.TestCase):
             repo_cfg = cli.resolve_config(repo_root)
             self.assertEqual(repo_cfg["prefix"], "/opt/frc-vision")
             self.assertEqual(repo_cfg["port"], cli.DEFAULT_HTTP_PORT)
+
+    def test_verify_service_rpc_timeout_and_timeout_status_probe(self):
+        import contextlib
+        import io
+
+        self.assertEqual(cli._verify_service_rpc_timeout_s(15.0, auto_rollback=False), 30.0)
+        self.assertEqual(cli._verify_service_rpc_timeout_s(15.0, auto_rollback=True), 75.0)
+
+        with tempfile.TemporaryDirectory() as td:
+            os.makedirs(os.path.join(td, "web", "dist"))
+            os.makedirs(os.path.join(td, "third_party", "gpu-apriltags"))
+            with open(os.path.join(td, "third_party", "gpu-apriltags", "MODULE.bazel"), "w", encoding="utf-8") as f:
+                f.write('module(name = "gpu_apriltags")\n')
+            with open(os.path.join(td, "web", "dist", "index.html"), "w", encoding="utf-8") as f:
+                f.write("<html>ok</html>")
+            with open(os.path.join(td, "deploy.toml"), "w", encoding="utf-8") as f:
+                f.write('[robot]\nteam = 5687\n[vision_host]\nssh_user = "outlies"\n')
+
+            verify_timeouts = []
+            probe_calls = []
+
+            class FakeSession:
+                def __init__(self, target, **_kw):
+                    self.target = target
+                def __enter__(self): return self
+                def __exit__(self, *a): return None
+                def run_const(self, argv, **_kw):
+                    return mock.MagicMock(returncode=0, stdout="", stderr="")
+                def rsync_cmd(self, extra_args, **_kw):
+                    pass
+                def stage0_probe(self):
+                    return {"os": "Darwin", "arch": "arm64", "clt_ok": True, "filevault": "FileVault is Off.", "ssh_connection": ""}
+                def call_agent(self, verb, payload, **kw):
+                    if verb == "probe":
+                        probe_calls.append(dict(payload))
+                        if len(probe_calls) == 1:
+                            return {"ok": True, "gate": {"classification": "CONFIRMED_SAFE", "code": "UNLOCKED_SAVED", "detail": "ok"}}
+                        return {
+                            "ok": True,
+                            "current_bundle": "/opt/frc-vision/bundles/b1-rolled-back",
+                            "bundle_manifest": {"bundle_id": "b1-rolled-back", "git_revision": "1111aaaa"},
+                            "runtime": {"manager": "launchd-agent", "loaded": True, "running": True, "pid": 42},
+                            "live_state": {"gpu_available": True, "cameras": [], "nt4": {}, "system_health": {}},
+                        }
+                    if verb == "remote-build":
+                        return {"ok": True, "bundle_id": "b2", "previous": "bundles/b1-rolled-back", "manifest": {"bundle_id": "b2", "binary_sha256": "abc"}, "installed": True}
+                    if verb == "gate-and-restart":
+                        return {"ok": True, "pre_pid": 10}
+                    if verb == "verify-service":
+                        verify_timeouts.append(kw.get("timeout"))
+                        raise subprocess.TimeoutExpired(cmd=["ssh"], timeout=kw.get("timeout"))
+                    return {"ok": True}
+
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(cli, "SshSession", FakeSession), \
+                 mock.patch.object(cli, "check_git_clean", return_value=("abcdef123456", False, "")), \
+                 mock.patch.object(cli.platform, "system", return_value="Linux"), \
+                 mock.patch.object(cli.platform, "machine", return_value="x86_64"), \
+                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = cli.main(["--repo", td, "deploy", "outlies@10.0.0.253", "--skip-web"])
+            self.assertEqual(rc, 1)
+            self.assertEqual(verify_timeouts, [75.0])
+            self.assertEqual(len(probe_calls), 2)
+            self.assertIn("b1-rolled-back", out.getvalue())
+            self.assertIn("timed out", err.getvalue())
+
+    def test_sudo_prevalidation_and_json_safe_redaction(self):
+        import shlex
+
+        sess = cli.SshSession("outlies@10.0.0.253")
+        try:
+            # 1. Password matching JSON keys ("ok") must NOT corrupt parsed JSON stdout,
+            #    while sudo -S -v receives ONLY b"ok\n" and agent runs under sudo -n.
+            seen_calls = []
+
+            def _fake_ssh_ok(cmd, **kw):
+                remote = shlex.split(cmd[-1])
+                seen_calls.append((remote, kw.get("input")))
+                if remote == ["sudo", "-n", "true"]:
+                    return mock.MagicMock(returncode=1, stdout="", stderr="sudo: a password is required")
+                if remote == ["sudo", "-S", "-p", "", "-v"]:
+                    return mock.MagicMock(returncode=0, stdout=b"", stderr=b"")
+                return mock.MagicMock(returncode=0, stdout=b'{"ok":true,"status":"ok"}', stderr=b"")
+
+            with mock.patch.object(cli.sys.stdin, "isatty", return_value=True), \
+                 mock.patch.object(cli.getpass, "getpass", return_value="ok"), \
+                 mock.patch.object(cli.subprocess, "run", side_effect=_fake_ssh_ok):
+                res = sess.call_agent("apply", {"prefix": "/opt/frc-vision"}, use_sudo=True)
+            self.assertEqual(res, {"ok": True, "status": "ok"})
+            self.assertEqual(seen_calls[1][0], ["sudo", "-S", "-p", "", "-v"])
+            self.assertEqual(seen_calls[1][1], b"ok\n")
+            self.assertEqual(seen_calls[2][0][:4], ["sudo", "-n", "/usr/bin/python3", "-c"])
+            self.assertTrue(seen_calls[2][1].startswith(b"FRC_AGENT_STDIN_V1 "))
+
+            # 2. Failed sudo -S -v fails immediately on attempt 1 without streaming the agent.
+            seen_calls.clear()
+
+            def _fake_ssh_bad_pw(cmd, **kw):
+                remote = shlex.split(cmd[-1])
+                seen_calls.append((remote, kw.get("input")))
+                if remote == ["sudo", "-n", "true"]:
+                    return mock.MagicMock(returncode=1, stdout="", stderr="")
+                if remote == ["sudo", "-S", "-p", "", "-v"]:
+                    return mock.MagicMock(returncode=1, stdout=b"", stderr=b"Sorry, bad secretpw")
+                raise AssertionError("agent must not be streamed after sudo -v failure")
+
+            with mock.patch.object(cli.sys.stdin, "isatty", return_value=True), \
+                 mock.patch.object(cli.getpass, "getpass", return_value="secretpw"), \
+                 mock.patch.object(cli.subprocess, "run", side_effect=_fake_ssh_bad_pw):
+                res_bad = sess.call_agent("apply", {}, use_sudo=True)
+            self.assertFalse(res_bad["ok"])
+            self.assertNotIn("secretpw", res_bad["error"])
+            self.assertIn("<redacted>", res_bad["error"])
+            self.assertEqual(len(seen_calls), 2)
+
+            # 3. Unparseable JSON stdout containing sudo_pw still redacts sudo_pw in error output.
+            def _fake_ssh_bad_json(cmd, **kw):
+                remote = shlex.split(cmd[-1])
+                if remote == ["sudo", "-n", "true"]:
+                    return mock.MagicMock(returncode=1, stdout="", stderr="")
+                if remote == ["sudo", "-S", "-p", "", "-v"]:
+                    return mock.MagicMock(returncode=0, stdout=b"", stderr=b"")
+                return mock.MagicMock(returncode=1, stdout=b"not json secretpw", stderr=b"")
+
+            with mock.patch.object(cli.sys.stdin, "isatty", return_value=True), \
+                 mock.patch.object(cli.getpass, "getpass", return_value="secretpw"), \
+                 mock.patch.object(cli.subprocess, "run", side_effect=_fake_ssh_bad_json):
+                res_err = sess.call_agent("apply", {}, use_sudo=True)
+            self.assertFalse(res_err["ok"])
+            self.assertNotIn("secretpw", res_err["error"])
+            self.assertIn("<redacted>", res_err["error"])
+        finally:
+            sess.close()
+
+    def test_provision_aborts_stage3_and_stage4_on_probe_only_stage2_failure(self):
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "deploy.toml"), "w", encoding="utf-8") as f:
+                f.write(
+                    '[vision_host]\naddress = "10.56.87.11"\nmask = "255.255.255.0"\n'
+                    'router = "10.56.87.1"\nssh_user = "outlies"\nhostname = "vision-mini"\nbuild_host = true\n'
+                )
+            seen_verbs = []
+
+            class FakeSession:
+                def __init__(self, target, **_kw):
+                    self.target = target
+                def __enter__(self): return self
+                def __exit__(self, *a): return None
+                def close(self): pass
+                def stage0_probe(self):
+                    return {"os": "Darwin", "arch": "arm64", "clt_ok": True, "filevault": "FileVault is On.", "ssh_connection": ""}
+                def call_agent(self, verb, _payload, **_kw):
+                    seen_verbs.append(verb)
+                    if verb == "setup-build-host":
+                        return {"ok": True}
+                    if verb == "apply":
+                        # Probe-only item failed: errors=[] but ok=False!
+                        return {
+                            "ok": False,
+                            "errors": [],
+                            "items": [
+                                {"id": "macos.filevault", "status": "fail", "actual": "FileVault is On.", "expected": "FileVault is Off."},
+                            ],
+                        }
+                    raise AssertionError(f"Stage 3/4 verb {verb!r} must not run after Stage 2 probe-only failure")
+
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(cli, "SshSession", FakeSession), \
+                 mock.patch.dict(os.environ, {"VISION_SKIP_SUBNET_CHECK": "1", "VISION_TEST_APPLY_DELAY_S": "0"}), \
+                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = cli.main(["--repo", td, "provision", "outlies@10.0.0.253", "--network"])
+            self.assertEqual(rc, 1)
+            self.assertEqual(seen_verbs, ["setup-build-host", "apply"])
+            self.assertIn("macos.filevault", err.getvalue())
+
+    def test_provision_stage4_resolves_ssh_alias_hostname_port_and_identity(self):
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "deploy.toml"), "w", encoding="utf-8") as f:
+                f.write(
+                    '[vision_host]\naddress = "10.56.87.11"\nmask = "255.255.255.0"\n'
+                    'router = "10.56.87.1"\nssh_user = "outlies"\nhostname = "vision-mini"\nbuild_host = false\n'
+                )
+            seen_sessions = []
+
+            class FakeSession:
+                def __init__(self, target, dry_run=False, host_key_alias="", **kw):
+                    self.target = target
+                    seen_sessions.append((target, host_key_alias, dict(kw)))
+                def __enter__(self): return self
+                def __exit__(self, *a): return None
+                def close(self): pass
+                def stage0_probe(self):
+                    return {"os": "Darwin", "arch": "arm64", "clt_ok": True, "filevault": "FileVault is Off.", "ssh_connection": ""}
+                def call_agent(self, verb, payload, **_kw):
+                    if verb == "apply":
+                        return {"ok": True, "items": [], "errors": []}
+                    if verb == "apply-network":
+                        return {"ok": True, "changed": True, "tx_id": payload["tx_id"]}
+                    if verb == "confirm-network":
+                        return {"ok": True, "confirmed": True, "actual": {"ip": "10.56.87.11"}}
+                    return {"ok": True}
+
+            ssh_g_out = (
+                "user outlies\n"
+                "hostname 10.0.0.253\n"
+                "port 2222\n"
+                "identitiesonly no\n"
+                "identityfile ~/.ssh/id_rsa\n"
+                "identityfile ~/.ssh/id_vision_custom\n"
+            )
+            with mock.patch.object(cli, "SshSession", FakeSession), \
+                 mock.patch.object(cli.subprocess, "run", return_value=mock.MagicMock(returncode=0, stdout=ssh_g_out, stderr="")), \
+                 mock.patch.dict(os.environ, {"VISION_SKIP_SUBNET_CHECK": "1", "VISION_TEST_APPLY_DELAY_S": "0"}):
+                rc = cli.main(["--repo", td, "provision", "vision-mini", "--network"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen_sessions[1], (
+                "outlies@10.56.87.11",
+                "10.0.0.253",
+                {"port": 2222, "identity_files": ["~/.ssh/id_vision_custom"]},
+            ))
+
+            # Verify real SshSession propagates HostKeyAlias, Port, and IdentityFile into ssh_opts().
+            real_sess = cli.SshSession(
+                "outlies@10.56.87.11",
+                host_key_alias="10.0.0.253",
+                port=2222,
+                identity_files=["~/.ssh/id_vision_custom"],
+            )
+            try:
+                opts = real_sess.ssh_opts()
+                self.assertIn("HostKeyAlias=10.0.0.253", opts)
+                self.assertIn("Port=2222", opts)
+                self.assertIn("IdentityFile=~/.ssh/id_vision_custom", opts)
+            finally:
+                real_sess.close()
+
+    def test_deploy_push_mode_uses_bazelisk_and_resolve_bazel_bin_dir(self):
+        import struct
+
+        with tempfile.TemporaryDirectory() as td:
+            custom_bin = os.path.join(td, "custom-bazel-bin")
+            bin_path = os.path.join(custom_bin, "server", "vision_server")
+            os.makedirs(os.path.dirname(bin_path))
+            with open(bin_path, "wb") as f:
+                f.write(b"\x7fELF" + b"\x02\x01\x01" + b"\x00" * 9 + struct.pack("<HH", 2, 62) + b"\x00" * 16)
+            os.makedirs(os.path.join(td, "web", "dist"))
+            with open(os.path.join(td, "web", "dist", "index.html"), "w", encoding="utf-8") as f:
+                f.write("<html>ok</html>")
+            os.makedirs(os.path.join(td, "core", "data"))
+            with open(os.path.join(td, "deploy.toml"), "w", encoding="utf-8") as f:
+                f.write('[vision_host]\nssh_user = "outlies"\n')
+
+            seen_build_cmds = []
+
+            class FakeSession:
+                def __init__(self, target, **_kw):
+                    self.target = target
+                def __enter__(self): return self
+                def __exit__(self, *a): return None
+                def run_const(self, argv, **_kw):
+                    return mock.MagicMock(returncode=0, stdout="", stderr="")
+                def rsync_cmd(self, extra_args, **_kw):
+                    pass
+                def stage0_probe(self):
+                    return {"os": "Linux", "arch": "x86_64", "clt_ok": True, "filevault": "", "ssh_connection": ""}
+                def call_agent(self, verb, _payload, **_kw):
+                    if verb == "probe":
+                        return {"ok": True, "gate": {"classification": "CONFIRMED_SAFE", "code": "OK", "detail": "ok"}}
+                    if verb == "install":
+                        return {"ok": True, "bundle_id": "b1", "manifest": {"bundle_id": "b1", "binary_sha256": "abc"}}
+                    return {"ok": True}
+
+            def _fake_build(cmd, **_kw):
+                seen_build_cmds.append(list(cmd))
+                return mock.MagicMock(returncode=0)
+
+            with mock.patch.object(cli, "SshSession", FakeSession), \
+                 mock.patch.object(cli, "check_git_clean", return_value=("abcdef123456", False, "")), \
+                 mock.patch.object(cli.local_dev, "find_bazel", return_value="/usr/local/bin/bazelisk"), \
+                 mock.patch.object(cli.local_dev, "resolve_bazel_bin_dir", return_value=custom_bin) as mock_bin_dir, \
+                 mock.patch.object(cli.subprocess, "run", side_effect=_fake_build), \
+                 mock.patch.object(cli.platform, "system", return_value="Linux"), \
+                 mock.patch.object(cli.platform, "machine", return_value="x86_64"):
+                rc = cli.main(["--repo", td, "deploy", "outlies@10.0.0.253", "--skip-web", "--no-restart"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen_build_cmds[0], ["/usr/local/bin/bazelisk", "build", "-c", "opt", "//server:vision_server"])
+            mock_bin_dir.assert_called_once_with(td, "/usr/local/bin/bazelisk", opt=True)
 
 
 if __name__ == "__main__":

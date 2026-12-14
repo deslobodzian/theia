@@ -4,6 +4,16 @@ load("@rules_cc//cc:cc_library.bzl", "cc_library")
 
 package(default_visibility = ["//visibility:public"])
 
+config_setting(
+    name = "asan",
+    values = {"copt": "-fsanitize=address,undefined"},
+)
+
+config_setting(
+    name = "tsan",
+    values = {"copt": "-fsanitize=thread"},
+)
+
 cc_library(
     name = "apriltag",
     srcs = [
@@ -24,8 +34,14 @@ cc_library(
         "common/*.h",
     ]),
     # Camera simulation and capture must sustain their frame rate in fastbuild.
-    # Keep this third-party pixel-processing kernel optimized in every mode.
-    copts = ["-O2"],
+    # Keep this third-party pixel-processing kernel optimized outside sanitizer
+    # builds, while letting --config=asan / --config=tsan keep -O1 for accurate
+    # stack traces and race/bounds instrumentation.
+    copts = select({
+        ":asan": [],
+        ":tsan": [],
+        "//conditions:default": ["-O2"],
+    }),
     includes = ["."],
     linkopts = ["-lm", "-lpthread"],
 )

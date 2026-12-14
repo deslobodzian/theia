@@ -38,7 +38,6 @@ MIN_FRC_TEAM_NUMBER = 1
 MAX_FRC_TEAM_NUMBER = 25599  # 10.TE.AM.2 IPv4 octet limit (TE <= 255, AM <= 99).
 FRC_TEAM_OCTET_DIVISOR = 100  # Splits team number into 10.(team // 100).(team % 100).2.
 MIN_CLI_FRC_TEAM_NUMBER = 0
-MAX_CLI_FRC_TEAM_NUMBER = 99999  # Matches vision_server CLI/config 5-digit team ceiling.
 
 # Local simulation & validation defaults/bounds.
 DEFAULT_SIM_NT_HOST = "127.0.0.1"  # WPILib desktop robot simulator default NT4 server host.
@@ -503,9 +502,9 @@ def validate_local_args(args: argparse.Namespace, is_dev: bool) -> None:
         raise ValueError("--no-nt cannot be combined with --mock-nt, --nt-team, or --nt-host")
     if args.no_nt and args.replay_publish_nt:
         raise ValueError("--no-nt cannot be combined with --replay-publish-nt")
-    if args.nt_team is not None and not (MIN_CLI_FRC_TEAM_NUMBER <= args.nt_team <= MAX_CLI_FRC_TEAM_NUMBER):
+    if args.nt_team is not None and not (MIN_CLI_FRC_TEAM_NUMBER <= args.nt_team <= MAX_FRC_TEAM_NUMBER):
         raise ValueError(
-            f"--nt-team must be in {MIN_CLI_FRC_TEAM_NUMBER}..{MAX_CLI_FRC_TEAM_NUMBER}, "
+            f"--nt-team must be in {MIN_CLI_FRC_TEAM_NUMBER}..{MAX_FRC_TEAM_NUMBER}, "
             f"got {args.nt_team}"
         )
     if args.nt_host is not None and not args.nt_host.strip():
@@ -846,13 +845,14 @@ def wait_for_http_ok(
     stop_event: threading.Event | None = None,
 ) -> bool:
     deadline = time.monotonic() + timeout_s
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     while time.monotonic() < deadline:
         if stop_event and stop_event.is_set():
             return False
         if proc is not None and proc.poll() is not None:
             return False
         try:
-            with urllib.request.urlopen(url, timeout=HTTP_PROBE_TIMEOUT_S) as resp:
+            with opener.open(url, timeout=HTTP_PROBE_TIMEOUT_S) as resp:
                 if HTTP_OK_MIN_STATUS <= resp.status < HTTP_OK_MAX_STATUS_EXCLUSIVE:
                     return True
         except (urllib.error.URLError, OSError):
@@ -1089,9 +1089,8 @@ def _run_local(
     prev_sigterm = signal.getsignal(signal.SIGTERM)
 
     def _on_signal(_signum: int, _frame: object) -> None:
-        if not stop_event.is_set():
-            _say("shutting down...")
-            stop_event.set()
+        # Never call print()/I/O inside a signal handler (re-entrant stdout lock).
+        stop_event.set()
 
     signal.signal(signal.SIGINT, _on_signal)
     signal.signal(signal.SIGTERM, _on_signal)
@@ -1177,6 +1176,8 @@ def _run_local(
 
         return sup.wait_until_exit()
     finally:
+        if stop_event.is_set():
+            _say("shutting down...")
         sup.shutdown_all()
         signal.signal(signal.SIGINT, prev_sigint)
         signal.signal(signal.SIGTERM, prev_sigterm)
