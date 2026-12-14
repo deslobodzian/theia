@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <ctime>
 #include <fstream>
@@ -164,12 +165,18 @@ nlohmann::json BuildFrameSidecarJson(const FrameResult& result,
 }
 
 FrameRecorder::FrameRecorder(Options options) : options_(std::move(options)) {
+  auto sanitize_hz = [](double hz) noexcept -> double {
+    if (!std::isfinite(hz) || hz <= 0.0) return 0.0;
+    return std::max(hz, kMinPositiveRecordingHz);
+  };
+  options_.sample_hz = sanitize_hz(options_.sample_hz);
+  options_.rejected_hz = sanitize_hz(options_.rejected_hz);
   {
-    std::lock_guard lock(mutex_);
+    std::lock_guard lock(disk_mu_);
     if (!options_.output_dir.empty()) {
       std::error_code ec;
       std::filesystem::create_directories(options_.output_dir, ec);
-      ScanExistingLocked();
+      ScanExistingDiskLocked();
     }
   }
   if (!options_.output_dir.empty()) {
@@ -179,7 +186,7 @@ FrameRecorder::FrameRecorder(Options options) : options_(std::move(options)) {
 
 FrameRecorder::~FrameRecorder() {
   {
-    std::lock_guard lock(mutex_);
+    std::lock_guard lock(queue_mu_);
     stopping_ = true;
   }
   queue_cv_.notify_all();
@@ -188,15 +195,15 @@ FrameRecorder::~FrameRecorder() {
   }
 }
 
-void FrameRecorder::FlushLocked(std::unique_lock<std::mutex>& lock) {
-  flush_cv_.wait(lock, [this]() {
+void FrameRecorder::FlushQueueLocked(std::unique_lock<std::mutex>& queue_lock) {
+  flush_cv_.wait(queue_lock, [this]() {
     return write_queue_.empty() && !write_in_progress_;
   });
 }
 
 void FrameRecorder::Flush() {
-  std::unique_lock lock(mutex_);
-  FlushLocked(lock);
+  std::unique_lock lock(queue_mu_);
+  FlushQueueLocked(lock);
 }
 
 void FrameRecorder::WriterLoop() {
@@ -204,7 +211,7 @@ void FrameRecorder::WriterLoop() {
   while (true) {
     PendingWrite item;
     {
-      std::unique_lock lock(mutex_);
+      std::unique_lock lock(queue_mu_);
       queue_cv_.wait(lock, [this]() {
         return stopping_ || !write_queue_.empty();
       });
@@ -221,20 +228,20 @@ void FrameRecorder::WriterLoop() {
     std::string json_str;
     if (EncodeBmpAndJson(item.frame, item.result, item.config, item.reason,
                          item.truth, worker_scratch, bmp, json_str)) {
-      std::lock_guard lock(mutex_);
-      (void)WriteEncodedLocked(item.frame, bmp, json_str, item.config,
-                               item.reason);
+      std::lock_guard lock(disk_mu_);
+      (void)WriteEncodedDiskLocked(item.frame, bmp, json_str, item.config,
+                                   item.reason);
     }
 
     {
-      std::lock_guard lock(mutex_);
+      std::lock_guard lock(queue_mu_);
       write_in_progress_ = false;
     }
     flush_cv_.notify_all();
   }
 }
 
-void FrameRecorder::ScanExistingLocked() {
+void FrameRecorder::ScanExistingDiskLocked() {
   uint64_t total_bytes = 0;
   uint64_t pair_count = 0;
   std::error_code ec;
@@ -258,7 +265,7 @@ void FrameRecorder::ScanExistingLocked() {
   frames_written_.store(pair_count, std::memory_order_relaxed);
 }
 
-void FrameRecorder::PruneOldestLocked(uint64_t incoming_bytes) {
+void FrameRecorder::PruneOldestDiskLocked(uint64_t incoming_bytes) {
   if (options_.max_bytes == 0 || options_.output_dir.empty()) return;
   uint64_t cur = bytes_written_.load(std::memory_order_relaxed);
   if (cur + incoming_bytes <= options_.max_bytes) return;
@@ -307,7 +314,7 @@ bool FrameRecorder::MaybeRecord(const Frame& frame, const FrameResult& result,
                                 std::optional<Pose2d> truth) {
   std::string chosen_reason;
   {
-    std::lock_guard lock(mutex_);
+    std::lock_guard lock(queue_mu_);
     if (options_.output_dir.empty() || stopping_ || !frame.holds_image()) {
       return false;
     }
@@ -354,22 +361,22 @@ bool FrameRecorder::WriteNow(const Frame& frame, const FrameResult& result,
                              const PipelineConfig& config,
                              std::string_view reason,
                              std::optional<Pose2d> truth) {
-  std::unique_lock lock(mutex_);
-  FlushLocked(lock);
-  return WriteNowLocked(frame, result, config, reason, truth);
+  Flush();
+  std::lock_guard lock(disk_mu_);
+  return WriteNowDiskLocked(frame, result, config, reason, truth);
 }
 
-bool FrameRecorder::WriteEncodedLocked(const Frame& frame,
-                                       const std::vector<uint8_t>& bmp,
-                                       const std::string& json_str,
-                                       const PipelineConfig& config,
-                                       std::string_view reason) {
+bool FrameRecorder::WriteEncodedDiskLocked(const Frame& frame,
+                                           const std::vector<uint8_t>& bmp,
+                                           const std::string& json_str,
+                                           const PipelineConfig& config,
+                                           std::string_view reason) {
   if (options_.output_dir.empty() || bmp.empty()) return false;
   const uint64_t total_new = bmp.size() + json_str.size();
   if (options_.max_bytes > 0 && total_new > options_.max_bytes) {
     return false;
   }
-  PruneOldestLocked(total_new);
+  PruneOldestDiskLocked(total_new);
 
   std::error_code ec;
   std::filesystem::create_directories(options_.output_dir, ec);
@@ -415,11 +422,11 @@ bool FrameRecorder::WriteEncodedLocked(const Frame& frame,
   return true;
 }
 
-bool FrameRecorder::WriteNowLocked(const Frame& frame,
-                                   const FrameResult& result,
-                                   const PipelineConfig& config,
-                                   std::string_view reason,
-                                   std::optional<Pose2d> truth) {
+bool FrameRecorder::WriteNowDiskLocked(const Frame& frame,
+                                       const FrameResult& result,
+                                       const PipelineConfig& config,
+                                       std::string_view reason,
+                                       std::optional<Pose2d> truth) {
   if (options_.output_dir.empty() || !frame.holds_image()) return false;
   std::vector<uint8_t> bmp;
   std::string json_str;
@@ -427,12 +434,12 @@ bool FrameRecorder::WriteNowLocked(const Frame& frame,
                         bmp, json_str)) {
     return false;
   }
-  return WriteEncodedLocked(frame, bmp, json_str, config, reason);
+  return WriteEncodedDiskLocked(frame, bmp, json_str, config, reason);
 }
 
 bool FrameRecorder::DeleteRecording(std::string_view id_or_filename) {
-  std::unique_lock lock(mutex_);
-  FlushLocked(lock);
+  Flush();
+  std::lock_guard lock(disk_mu_);
   if (options_.output_dir.empty()) return false;
   uint64_t freed = 0;
   if (!DeleteRecordedFrame(options_.output_dir, id_or_filename, &freed)) {

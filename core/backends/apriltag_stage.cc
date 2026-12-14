@@ -17,9 +17,8 @@ namespace {
 // Fallback pinhole focal-length ratio (~64 deg H-FOV) when uncalibrated or
 // frame resolution mismatches the stored calibration.
 constexpr double kFallbackPinholeFocalScale = 0.8;
-// Default nominal pinhole camera used solely to bootstrap Metal GPU buffers
-// before a real calibrated CameraModel is provided.
-constexpr double kDefaultGpuInitFocalPx = 800.0;
+// Default nominal resolution used to bootstrap Metal GPU buffers when the
+// initial CameraModel has no dimensions yet.
 constexpr int kDefaultGpuInitWidthPx = 1280;
 constexpr int kDefaultGpuInitHeightPx = 720;
 // Subpixel quantization + lens systematic corner sigma floor (px) added in
@@ -43,7 +42,9 @@ bool WantsGpuBackend(const std::string& requested) {
 gpu_apriltags::CameraModel SafeDetectionCameraModel(
     const gpu_apriltags::CameraModel& cam, uint32_t width, uint32_t height) {
   if (cam.width == static_cast<int>(width) &&
-      cam.height == static_cast<int>(height) && cam.fx > 0.0 && cam.fy > 0.0) {
+      cam.height == static_cast<int>(height) && std::isfinite(cam.fx) &&
+      std::isfinite(cam.fy) && std::isfinite(cam.cx) && std::isfinite(cam.cy) &&
+      cam.fx > 0.0 && cam.fy > 0.0) {
     return cam;
   }
   const double f = static_cast<double>(std::max(width, height)) *
@@ -51,6 +52,37 @@ gpu_apriltags::CameraModel SafeDetectionCameraModel(
   return gpu_apriltags::CameraModel::make_pinhole(
       f, f, static_cast<double>(width) * 0.5, static_cast<double>(height) * 0.5,
       static_cast<int>(width), static_cast<int>(height));
+}
+
+bool IsFiniteSE3(const gpu_apriltags::SE3& pose) noexcept {
+  for (double v : pose.R) {
+    if (!std::isfinite(v)) return false;
+  }
+  for (double v : pose.t) {
+    if (!std::isfinite(v)) return false;
+  }
+  return true;
+}
+
+bool IsFinitePoseAndCovariance(const gpu_apriltags::PoseWithCovariance& solved,
+                               const gpu_apriltags::Mat3& py_cov) noexcept {
+  if (!IsFiniteSE3(solved.pose)) return false;
+  for (double c : solved.cov) {
+    if (!std::isfinite(c)) return false;
+  }
+  for (double c : py_cov) {
+    if (!std::isfinite(c)) return false;
+  }
+  if (!std::isfinite(solved.reproj_rms_px) || solved.reproj_rms_px < 0.0) {
+    return false;
+  }
+  if (!std::isfinite(solved.ambiguity_ratio) || solved.ambiguity_ratio < 0.0) {
+    return false;
+  }
+  // log_likelihood_gap is +infinity for unambiguous multi-tag solves; reject
+  // NaN only.
+  if (std::isnan(solved.log_likelihood_gap)) return false;
+  return true;
 }
 
 }  // namespace
@@ -158,15 +190,16 @@ void AprilTagStage::RebuildBackendLocked(
   const std::string& requested = settings.backend;
   const bool wants_gpu = WantsGpuBackend(requested);
   if (wants_gpu && IsMetalGpuDetectorAvailable()) {
+    const uint32_t init_w =
+        camera_model.width > 0
+            ? static_cast<uint32_t>(camera_model.width)
+            : static_cast<uint32_t>(kDefaultGpuInitWidthPx);
+    const uint32_t init_h =
+        camera_model.height > 0
+            ? static_cast<uint32_t>(camera_model.height)
+            : static_cast<uint32_t>(kDefaultGpuInitHeightPx);
     const auto safe_cam =
-        (camera_model.width > 0 && camera_model.height > 0 &&
-         camera_model.fx > 0.0 && camera_model.fy > 0.0)
-            ? camera_model
-            : gpu_apriltags::CameraModel::make_pinhole(
-                  kDefaultGpuInitFocalPx, kDefaultGpuInitFocalPx,
-                  0.5 * static_cast<double>(kDefaultGpuInitWidthPx),
-                  0.5 * static_cast<double>(kDefaultGpuInitHeightPx),
-                  kDefaultGpuInitWidthPx, kDefaultGpuInitHeightPx);
+        SafeDetectionCameraModel(camera_model, init_w, init_h);
     try {
       backend_ = CreateGpuAprilTagBackend(settings, safe_cam);
       if (backend_) return;
@@ -349,7 +382,8 @@ void AprilTagStage::Process(const StageContext& ctx, FrameResult& result) {
         td.valid = false;
         td.reject_reason = "hamming";
         ++rejected;
-      } else if (td.decision_margin < effective_det.min_decision_margin) {
+      } else if (!std::isfinite(td.decision_margin) ||
+                 td.decision_margin < effective_det.min_decision_margin) {
         td.valid = false;
         td.reject_reason = "decision_margin";
         ++rejected;
@@ -379,7 +413,8 @@ void AprilTagStage::Process(const StageContext& ctx, FrameResult& result) {
       if (td.hamming > effective_max_hamming) {
         td.valid = false;
         td.reject_reason = "hamming";
-      } else if (td.decision_margin < effective_det.min_decision_margin) {
+      } else if (!std::isfinite(td.decision_margin) ||
+                 td.decision_margin < effective_det.min_decision_margin) {
         td.valid = false;
         td.reject_reason = "decision_margin";
       } else if (!ctx.layout.FindTag(td.tag_id)) {
@@ -423,11 +458,41 @@ void AprilTagStage::Process(const StageContext& ctx, FrameResult& result) {
       ++rejected;
       continue;
     }
-    if (td.decision_margin < effective_det.min_decision_margin) {
+    if (!std::isfinite(td.decision_margin) ||
+        td.decision_margin < effective_det.min_decision_margin) {
       td.valid = false;
       td.reject_reason = "decision_margin";
       ++rejected;
       continue;
+    }
+    bool corners_finite = true;
+    for (const auto& c : td.corners_px) {
+      if (!std::isfinite(c[0]) || !std::isfinite(c[1])) {
+        corners_finite = false;
+        break;
+      }
+    }
+    if (!corners_finite) {
+      td.valid = false;
+      td.reject_reason = "non_finite";
+      ++rejected;
+      continue;
+    }
+    if (td.has_corner_cov) {
+      bool cov_finite = true;
+      for (const auto& c : td.corner_cov) {
+        if (!std::isfinite(c[0]) || !std::isfinite(c[1]) ||
+            !std::isfinite(c[2])) {
+          cov_finite = false;
+          break;
+        }
+      }
+      if (!cov_finite) {
+        td.valid = false;
+        td.reject_reason = "non_finite";
+        ++rejected;
+        continue;
+      }
     }
     if (effective_det.min_tag_px > 0) {
       double max_edge = 0.0;
@@ -439,7 +504,8 @@ void AprilTagStage::Process(const StageContext& ctx, FrameResult& result) {
                           td.corners_px[static_cast<size_t>(c)][1];
         max_edge = std::max(max_edge, std::hypot(dx, dy));
       }
-      if (max_edge < static_cast<double>(effective_det.min_tag_px)) {
+      if (!std::isfinite(max_edge) ||
+          max_edge < static_cast<double>(effective_det.min_tag_px)) {
         td.valid = false;
         td.reject_reason = "min_tag_px";
         ++rejected;
@@ -488,6 +554,16 @@ void AprilTagStage::Process(const StageContext& ctx, FrameResult& result) {
     td.range_m = gpu_apriltags::vec3_norm(single_pose.pose.t);
     td.reprojection_error_px = single_pose.reproj_rms_px;
     td.ambiguity = single_pose.ambiguity_ratio;
+
+    if (!IsFiniteSE3(single_pose.pose) || !std::isfinite(td.range_m) ||
+        !std::isfinite(td.reprojection_error_px) ||
+        !std::isfinite(td.ambiguity) || td.range_m < 0.0 ||
+        td.reprojection_error_px < 0.0 || td.ambiguity < 0.0) {
+      td.valid = false;
+      td.reject_reason = "non_finite";
+      ++rejected;
+      continue;
+    }
 
     if (td.range_m > cfg.max_tag_range_m) {
       td.valid = false;
@@ -565,6 +641,18 @@ void AprilTagStage::Process(const StageContext& ctx, FrameResult& result) {
       }
     }
 
+    // Unconditionally fail closed on any non-finite pose, covariance,
+    // reprojection RMS, or ambiguity (regardless of enable_pose_sanity_gates),
+    // preventing NaN covariance collapse via std::max(0.0, NaN) == 0.0.
+    gpu_apriltags::Mat3 py_cov = gpu_apriltags::mat3_zero();
+    if (solved.valid) {
+      py_cov = solved.position_yaw_covariance();
+      if (!IsFinitePoseAndCovariance(solved, py_cov)) {
+        solved.valid = false;
+        result.error_message = "pose rejected: non-finite pose or covariance";
+      }
+    }
+
     if (solved.valid && cfg.enable_pose_sanity_gates) {
       const double px = solved.pose.t[0];
       const double py = solved.pose.t[1];
@@ -609,27 +697,44 @@ void AprilTagStage::Process(const StageContext& ctx, FrameResult& result) {
       const double mount_yaw_var =
           cfg.mount_angle_std_rad * cfg.mount_angle_std_rad;
 
-      const auto py_cov = solved.position_yaw_covariance();
       const double var_x = std::max(0.0, py_cov[0 * 3 + 0]) + mount_xy_var;
       const double var_y = std::max(0.0, py_cov[1 * 3 + 1]) + mount_xy_var;
       const double var_yaw = std::max(0.0, py_cov[2 * 3 + 2]) + mount_yaw_var;
-
-      result.pose.valid = true;
-      result.pose.pose_3d = Pose3d::FromSE3(solved.pose);
-      result.pose.pose_2d = result.pose.pose_3d.ToPose2d();
-      result.pose.cov_6x6 = solved.cov;
-      result.pose.x_std_m = std::max(cfg.min_xy_std_m, std::sqrt(var_x));
-      result.pose.y_std_m = std::max(cfg.min_xy_std_m, std::sqrt(var_y));
-      result.pose.yaw_std_rad =
+      const double x_std_m = std::max(cfg.min_xy_std_m, std::sqrt(var_x));
+      const double y_std_m = std::max(cfg.min_xy_std_m, std::sqrt(var_y));
+      const double yaw_std_rad =
           std::max(cfg.min_yaw_std_rad, std::sqrt(var_yaw));
-      result.pose.reproj_rms_px = solved.reproj_rms_px;
-      result.pose.ambiguity_ratio = solved.ambiguity_ratio;
-      result.pose.log_likelihood_gap = solved.log_likelihood_gap;
-      result.pose.tag_count = static_cast<uint32_t>(
-          solved.inlier_tags > 0 ? solved.inlier_tags : valid_obs.size());
-      result.pose.rejected_tag_count +=
-          static_cast<uint32_t>(std::max(0, solved.rejected_tags));
-      result.pose.used_imu_prior = used_imu;
+      const Pose3d pose_3d = Pose3d::FromSE3(solved.pose);
+      const Pose2d pose_2d = pose_3d.ToPose2d();
+      const bool outputs_finite =
+          std::isfinite(var_x) && std::isfinite(var_y) &&
+          std::isfinite(var_yaw) && std::isfinite(x_std_m) &&
+          std::isfinite(y_std_m) && std::isfinite(yaw_std_rad) &&
+          std::isfinite(pose_3d.x_m) && std::isfinite(pose_3d.y_m) &&
+          std::isfinite(pose_3d.z_m) && std::isfinite(pose_3d.qw) &&
+          std::isfinite(pose_3d.qx) && std::isfinite(pose_3d.qy) &&
+          std::isfinite(pose_3d.qz) && std::isfinite(pose_2d.x_m) &&
+          std::isfinite(pose_2d.y_m) && std::isfinite(pose_2d.yaw_rad);
+      if (!outputs_finite) {
+        solved.valid = false;
+        result.error_message = "pose rejected: non-finite pose or uncertainty";
+      } else {
+        result.pose.valid = true;
+        result.pose.pose_3d = pose_3d;
+        result.pose.pose_2d = pose_2d;
+        result.pose.cov_6x6 = solved.cov;
+        result.pose.x_std_m = x_std_m;
+        result.pose.y_std_m = y_std_m;
+        result.pose.yaw_std_rad = yaw_std_rad;
+        result.pose.reproj_rms_px = solved.reproj_rms_px;
+        result.pose.ambiguity_ratio = solved.ambiguity_ratio;
+        result.pose.log_likelihood_gap = solved.log_likelihood_gap;
+        result.pose.tag_count = static_cast<uint32_t>(
+            solved.inlier_tags > 0 ? solved.inlier_tags : valid_obs.size());
+        result.pose.rejected_tag_count +=
+            static_cast<uint32_t>(std::max(0, solved.rejected_tags));
+        result.pose.used_imu_prior = used_imu;
+      }
     } else if (rejected_for_ambiguity) {
       result.pose.ambiguity_ratio = rejected_ambiguity_ratio;
     }

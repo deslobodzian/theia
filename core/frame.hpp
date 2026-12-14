@@ -429,9 +429,10 @@ class FrameMailbox {
   FrameMailbox& operator=(const FrameMailbox&) = delete;
 
   void Reserve(size_t bytes) {
-    std::lock_guard lock(mutex_);
-    reserved_bytes_ = bytes;
-    for (auto& slot : slots_) slot.storage->reserve(bytes);
+    // Only record the target reservation size; never mutate active slot
+    // storage here because slots may be concurrently read by the consumer or
+    // external Frame copies, or being written by Publish().
+    reserved_bytes_.store(bytes, std::memory_order_relaxed);
   }
 
   bool Publish(const Frame& frame) {
@@ -439,15 +440,23 @@ class FrameMailbox {
       dropped_.fetch_add(1, std::memory_order_relaxed);
       return false;
     }
+    // Serialize concurrent producers (e.g. live camera callbacks + external
+    // PublishFrame()) so filling_ and slots_[filling_] have a single writer.
+    std::lock_guard pub_lock(publish_mu_);
     Slot& slot = slots_[filling_];
+    const size_t bytes = frame.size();
+    const size_t target_cap =
+        std::max(bytes, reserved_bytes_.load(std::memory_order_relaxed));
     if (slot.storage.use_count() > 2) {
       slot.storage = std::make_shared<std::vector<uint8_t>>();
-      if (reserved_bytes_ > 0) slot.storage->reserve(reserved_bytes_);
+      if (target_cap > 0) slot.storage->reserve(target_cap);
       slot.frame = Frame(0, 0, 0, 0, 0, 0, 0, PixelFormat::kGray8, slot.storage);
     } else {
       std::atomic_thread_fence(std::memory_order_acquire);
+      if (target_cap > slot.storage->capacity()) {
+        slot.storage->reserve(target_cap);
+      }
     }
-    const size_t bytes = frame.size();
     slot.storage->resize(bytes);
     std::memcpy(slot.storage->data(), frame.data(), bytes);
     slot.frame.set_metadata(frame.metadata());
@@ -495,11 +504,12 @@ class FrameMailbox {
   };
 
   std::array<Slot, kFrameMailboxSlotCount> slots_;
+  std::mutex publish_mu_;
   mutable std::mutex mutex_;
   size_t filling_{0};
   size_t ready_{1};
   size_t processing_{2};
-  size_t reserved_bytes_{0};
+  std::atomic<size_t> reserved_bytes_{0};
   bool ready_fresh_{false};
   std::atomic<uint64_t> dropped_{0};
 };

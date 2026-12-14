@@ -1475,5 +1475,47 @@ TEST(GpuAprilTagBackendTest, PreservesExplicitRoiModeForMetalDenseAndSparse) {
   }
 }
 
+TEST(PipelineStageTest, ColorBlobStageOddWidthYuyvDoesNotReadOutOfBounds) {
+  ColorBlobStage stage("odd_yuyv");
+  stage.Configure(nlohmann::json{
+      {"color_space", "luma"},
+      {"luma_min", 180},
+      {"luma_max", 255},
+      {"min_area_px", 1},
+      {"decimate", 1},
+  });
+
+  // Exercise odd widths (1, 3, 5, 7) with tightly packed YUYV buffers (2 bytes/px)
+  // so any 2-byte OOB chroma read on the trailing odd pixel triggers ASan.
+  for (const uint32_t w : {1u, 3u, 5u, 7u}) {
+    const uint32_t h = 4u;
+    std::vector<uint8_t> yuyv(static_cast<size_t>(w) * h * 2u, 128u);
+    for (uint32_t y = 0; y < h; ++y) {
+      for (uint32_t x = 0; x < w; ++x) {
+        yuyv[(static_cast<size_t>(y) * w + x) * 2u] = 220u;  // bright Y
+      }
+    }
+    FrameMetadata meta;
+    meta.width = w;
+    meta.height = h;
+    meta.stride = w * 2u;
+    meta.format = PixelFormat::kYuyv;
+    Frame frame = Frame::Owned(meta, std::move(yuyv));
+    ASSERT_TRUE(frame.holds_image());
+
+    gpu_apriltags::CameraModel cam;
+    FieldLayout layout;
+    StageContext ctx{
+        .frame = frame,
+        .camera_model = cam,
+        .layout = layout,
+    };
+    FrameResult res;
+    stage.Process(ctx, res);
+    ASSERT_EQ(res.objects.size(), 1u) << "width=" << w;
+    EXPECT_EQ(res.objects[0].kind, DetectionKind::kColorBlob);
+  }
+}
+
 }  // namespace
 }  // namespace vision

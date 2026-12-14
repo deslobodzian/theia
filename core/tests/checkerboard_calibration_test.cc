@@ -203,7 +203,8 @@ RenderedCheckerboard RenderDistortedCheckerboard(
   };
 
   std::mt19937 rng(opt.noise_seed);
-  std::normal_distribution<double> noise_dist(0.0, opt.noise_sigma);
+  std::normal_distribution<double> noise_dist(
+      0.0, opt.noise_sigma > 0.0 ? opt.noise_sigma : 1.0);
 
   constexpr int kSuperSamples = 4;
   for (int v = 0; v < cam.height; ++v) {

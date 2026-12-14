@@ -1611,7 +1611,9 @@ CalibrationBoardSpec CalibrationBoardSpec::MakeSingleTag(double tag_size_m) {
   spec.board_type = "single_tag";
   spec.cols = 1;
   spec.rows = 1;
-  spec.tag_size_m = tag_size_m > 0.0 ? tag_size_m : kFrcAprilTagSizeM;
+  spec.tag_size_m =
+      (std::isfinite(tag_size_m) && tag_size_m > 0.0) ? tag_size_m
+                                                      : kFrcAprilTagSizeM;
   spec.tag_spacing_ratio = 0.0;
   spec.first_tag_id = 0;
   spec.default_tag_size_m = spec.tag_size_m;
@@ -1624,9 +1626,12 @@ CalibrationBoardSpec CalibrationBoardSpec::MakeAprilGrid(int cols, int rows,
                                                          int32_t first_id) {
   const int c_clamped = std::clamp(cols, kMinAprilGridDim, kMaxAprilGridDim);
   const int r_clamped = std::clamp(rows, kMinAprilGridDim, kMaxAprilGridDim);
-  const double sz =
-      tag_size_m > 0.0 ? tag_size_m : kDefaultAprilGridTagSizeM;
-  const double sp = std::max(0.0, tag_spacing_m);
+  const double sz = (std::isfinite(tag_size_m) && tag_size_m > 0.0)
+                        ? tag_size_m
+                        : kDefaultAprilGridTagSizeM;
+  const double sp = std::isfinite(tag_spacing_m)
+                        ? std::max(0.0, tag_spacing_m)
+                        : (sz * kDefaultAprilGridSpacingRatio);
 
   CalibrationBoardSpec spec;
   spec.name =
@@ -1659,10 +1664,14 @@ CalibrationBoardSpec CalibrationBoardSpec::MakeAprilGrid(int cols, int rows,
 CalibrationBoardSpec CalibrationBoardSpec::MakeAprilGridByRatio(
     int cols, int rows, double tag_size_m, double tag_spacing_ratio,
     int32_t first_id) {
-  const double sz =
-      tag_size_m > 0.0 ? tag_size_m : kDefaultAprilGridTagSizeM;
-  const double ratio = std::clamp(tag_spacing_ratio, kMinAprilGridSpacingRatio,
-                                  kMaxAprilGridSpacingRatio);
+  const double sz = (std::isfinite(tag_size_m) && tag_size_m > 0.0)
+                        ? tag_size_m
+                        : kDefaultAprilGridTagSizeM;
+  const double ratio =
+      std::isfinite(tag_spacing_ratio)
+          ? std::clamp(tag_spacing_ratio, kMinAprilGridSpacingRatio,
+                       kMaxAprilGridSpacingRatio)
+          : kDefaultAprilGridSpacingRatio;
   return MakeAprilGrid(cols, rows, sz, sz * ratio, first_id);
 }
 
@@ -1902,8 +1911,10 @@ void CalibrationSession::Start(const CalibrationSessionOptions& options) {
                                 : kDefaultAprilGridTagSizeM;
     }
     options_.tag_spacing_ratio =
-        std::clamp(options_.tag_spacing_ratio, kMinAprilGridSpacingRatio,
-                   kMaxAprilGridSpacingRatio);
+        std::isfinite(options_.tag_spacing_ratio)
+            ? std::clamp(options_.tag_spacing_ratio, kMinAprilGridSpacingRatio,
+                         kMaxAprilGridSpacingRatio)
+            : kDefaultAprilGridSpacingRatio;
   }
   if (options_.min_solve_samples < kHardMinSolveSamples) {
     options_.min_solve_samples = kHardMinSolveSamples;

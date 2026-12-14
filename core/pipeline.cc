@@ -177,58 +177,146 @@ nlohmann::json DetectorSettings::ToJson() const {
 
 void DetectorSettings::ApplyJsonPatch(const nlohmann::json& j) {
   if (!j.is_object()) return;
-  if (j.contains("backend")) backend = j["backend"].get<std::string>();
-  if (j.contains("family")) family = j["family"].get<std::string>();
+  DetectorSettings next = *this;
+  if (j.contains("backend")) {
+    if (!j["backend"].is_string()) {
+      throw std::invalid_argument("detector.backend must be a string");
+    }
+    const auto s = j["backend"].get<std::string>();
+    if (s != "auto" && s != "metal" && s != "dense" && s != "sparse" &&
+        s != "esm" && s != "cpu") {
+      throw std::invalid_argument(
+          "detector.backend must be one of auto, metal, dense, sparse, esm, "
+          "cpu");
+    }
+    next.backend = s;
+  }
+  if (j.contains("family")) {
+    if (!j["family"].is_string()) {
+      throw std::invalid_argument("detector.family must be a string");
+    }
+    const auto s = j["family"].get<std::string>();
+    if (s != "tag36h11" && s != "tag25h9" && s != "tag16h5" &&
+        s != "tagStandard41h12") {
+      throw std::invalid_argument(
+          "detector.family must be one of tag36h11, tag25h9, tag16h5, "
+          "tagStandard41h12");
+    }
+    next.family = s;
+  }
   if (j.contains("quad_decimate")) {
-    quad_decimate = std::clamp(j["quad_decimate"].get<float>(),
-                               kMinQuadDecimate, kMaxQuadDecimate);
+    if (!j["quad_decimate"].is_number()) {
+      throw std::invalid_argument("detector.quad_decimate must be a number");
+    }
+    const float v = j["quad_decimate"].get<float>();
+    if (!std::isfinite(v)) {
+      throw std::invalid_argument("detector.quad_decimate must be finite");
+    }
+    next.quad_decimate = std::clamp(v, kMinQuadDecimate, kMaxQuadDecimate);
   }
   if (j.contains("quad_sigma")) {
-    quad_sigma = std::clamp(j["quad_sigma"].get<float>(), kMinQuadSigma,
-                            kMaxQuadSigma);
+    if (!j["quad_sigma"].is_number()) {
+      throw std::invalid_argument("detector.quad_sigma must be a number");
+    }
+    const float v = j["quad_sigma"].get<float>();
+    if (!std::isfinite(v)) {
+      throw std::invalid_argument("detector.quad_sigma must be finite");
+    }
+    next.quad_sigma = std::clamp(v, kMinQuadSigma, kMaxQuadSigma);
   }
   if (j.contains("cpu_threads")) {
-    cpu_threads = std::clamp(j["cpu_threads"].get<int>(), kMinCpuThreads,
-                             kMaxCpuThreads);
+    if (!j["cpu_threads"].is_number_integer()) {
+      throw std::invalid_argument("detector.cpu_threads must be an integer");
+    }
+    next.cpu_threads = std::clamp(j["cpu_threads"].get<int>(), kMinCpuThreads,
+                                  kMaxCpuThreads);
   }
-  if (j.contains("refine_edges")) refine_edges = j["refine_edges"].get<bool>();
+  if (j.contains("refine_edges")) {
+    if (!j["refine_edges"].is_boolean()) {
+      throw std::invalid_argument("detector.refine_edges must be boolean");
+    }
+    next.refine_edges = j["refine_edges"].get<bool>();
+  }
   if (j.contains("refine_photometric_interior")) {
-    refine_photometric_interior = j["refine_photometric_interior"].get<bool>();
+    if (!j["refine_photometric_interior"].is_boolean()) {
+      throw std::invalid_argument(
+          "detector.refine_photometric_interior must be boolean");
+    }
+    next.refine_photometric_interior =
+        j["refine_photometric_interior"].get<bool>();
   }
   if (j.contains("allow_contiguous_3bit")) {
-    allow_contiguous_3bit = j["allow_contiguous_3bit"].get<bool>();
+    if (!j["allow_contiguous_3bit"].is_boolean()) {
+      throw std::invalid_argument(
+          "detector.allow_contiguous_3bit must be boolean");
+    }
+    next.allow_contiguous_3bit = j["allow_contiguous_3bit"].get<bool>();
   }
   if (j.contains("max_hamming")) {
-    max_hamming =
+    if (!j["max_hamming"].is_number_integer()) {
+      throw std::invalid_argument("detector.max_hamming must be an integer");
+    }
+    next.max_hamming =
         std::clamp(j["max_hamming"].get<int>(), kMinHamming, kMaxHamming);
   }
   if (j.contains("min_decision_margin")) {
-    min_decision_margin =
-        std::clamp(j["min_decision_margin"].get<double>(), kMinDecisionMargin,
-                   kMaxDecisionMargin);
+    if (!j["min_decision_margin"].is_number()) {
+      throw std::invalid_argument(
+          "detector.min_decision_margin must be a number");
+    }
+    const double v = j["min_decision_margin"].get<double>();
+    if (!std::isfinite(v)) {
+      throw std::invalid_argument(
+          "detector.min_decision_margin must be finite");
+    }
+    next.min_decision_margin =
+        std::clamp(v, kMinDecisionMargin, kMaxDecisionMargin);
   }
   if (j.contains("min_tag_px")) {
-    min_tag_px =
-        std::clamp(j["min_tag_px"].get<uint32_t>(), kMinTagPx, kMaxTagPx);
+    if (!j["min_tag_px"].is_number_integer()) {
+      throw std::invalid_argument("detector.min_tag_px must be an integer");
+    }
+    const int64_t raw = j["min_tag_px"].get<int64_t>();
+    next.min_tag_px = static_cast<uint32_t>(std::clamp<int64_t>(
+        raw, static_cast<int64_t>(kMinTagPx), static_cast<int64_t>(kMaxTagPx)));
   }
   if (j.contains("gpu_pipeline_mode")) {
+    if (!j["gpu_pipeline_mode"].is_string()) {
+      throw std::invalid_argument(
+          "detector.gpu_pipeline_mode must be a string");
+    }
     const auto s = j["gpu_pipeline_mode"].get<std::string>();
-    gpu_pipeline_mode = (s == "dense")
-                            ? gpu_apriltags::PipelineMode::DenseAprilTag3
-                            : gpu_apriltags::PipelineMode::SparseMegakernel;
-  }
-  if (j.contains("gpu_roi_mode")) {
-    const auto s = j["gpu_roi_mode"].get<std::string>();
-    if (s == "disabled") {
-      gpu_roi_mode = gpu_apriltags::RoiMode::Disabled;
-    } else if (s == "direct_esm") {
-      gpu_roi_mode = gpu_apriltags::RoiMode::DirectEsmTracking;
-    } else if (s == "temporal") {
-      gpu_roi_mode = gpu_apriltags::RoiMode::TemporalTracking;
+    if (s == "dense") {
+      next.gpu_pipeline_mode = gpu_apriltags::PipelineMode::DenseAprilTag3;
+    } else if (s == "sparse") {
+      next.gpu_pipeline_mode = gpu_apriltags::PipelineMode::SparseMegakernel;
     } else {
-      gpu_roi_mode = gpu_apriltags::RoiMode::AutoTileFilter;
+      throw std::invalid_argument(
+          "detector.gpu_pipeline_mode must be 'dense' or 'sparse'");
     }
   }
+  if (j.contains("gpu_roi_mode")) {
+    if (!j["gpu_roi_mode"].is_string()) {
+      throw std::invalid_argument("detector.gpu_roi_mode must be a string");
+    }
+    const auto s = j["gpu_roi_mode"].get<std::string>();
+    if (s == "disabled") {
+      next.gpu_roi_mode = gpu_apriltags::RoiMode::Disabled;
+    } else if (s == "auto_tile") {
+      next.gpu_roi_mode = gpu_apriltags::RoiMode::AutoTileFilter;
+    } else if (s == "temporal") {
+      next.gpu_roi_mode = gpu_apriltags::RoiMode::TemporalTracking;
+    } else if (s == "external") {
+      next.gpu_roi_mode = gpu_apriltags::RoiMode::ExternalMask;
+    } else if (s == "direct_esm") {
+      next.gpu_roi_mode = gpu_apriltags::RoiMode::DirectEsmTracking;
+    } else {
+      throw std::invalid_argument(
+          "detector.gpu_roi_mode must be one of disabled, auto_tile, temporal, "
+          "external, direct_esm");
+    }
+  }
+  *this = std::move(next);
 }
 
 nlohmann::json FrameResult::ToJson() const {

@@ -304,12 +304,15 @@ class V4L2CameraSource final : public CameraSource {
     return requested_controls_;
   }
   bool SetControls(const CameraControls& controls) override {
-    int open_fd = -1;
+    if (!std::isfinite(controls.exposure_ms) || !std::isfinite(controls.gain)) {
+      return false;
+    }
     {
       std::lock_guard lock(mutex_);
       requested_controls_ = controls;
-      open_fd = active_fd_.load(std::memory_order_acquire);
     }
+    std::lock_guard fd_lock(fd_mu_);
+    const int open_fd = active_fd_.load(std::memory_order_acquire);
     if (open_fd >= 0) {
       return ApplyAndReadControls(open_fd, controls);
     }
@@ -466,18 +469,20 @@ class V4L2CameraSource final : public CameraSource {
       ae_set = (Xioctl(fd, VIDIOC_S_CTRL, &ae) == 0);
     }
     if (!req.auto_exposure) {
-      if (!caps.manual_exposure_supported) {
+      if (!caps.manual_exposure_supported || !std::isfinite(req.exposure_ms)) {
         exp_ok = false;
       } else {
         v4l2_queryctrl q{};
         q.id = V4L2_CID_EXPOSURE_ABSOLUTE;
         if (Xioctl(fd, VIDIOC_QUERYCTRL, &q) == 0 &&
             !(q.flags & V4L2_CTRL_FLAG_DISABLED)) {
+          const double scaled_exp = std::clamp(
+              req.exposure_ms * kUvcExposureUnitsPerMs,
+              static_cast<double>(q.minimum), static_cast<double>(q.maximum));
           v4l2_control exp{};
           exp.id = V4L2_CID_EXPOSURE_ABSOLUTE;
-          exp.value = static_cast<int32_t>(std::clamp<long>(
-              std::lround(req.exposure_ms * kUvcExposureUnitsPerMs), q.minimum,
-              q.maximum));
+          exp.value = static_cast<int32_t>(
+              std::clamp<long>(std::lround(scaled_exp), q.minimum, q.maximum));
           exp_ok = (Xioctl(fd, VIDIOC_S_CTRL, &exp) == 0);
         } else {
           exp_ok = false;
@@ -493,17 +498,20 @@ class V4L2CameraSource final : public CameraSource {
     ag.value = req.auto_gain ? 1 : 0;
     const bool ag_set = (Xioctl(fd, VIDIOC_S_CTRL, &ag) == 0);
     if (!req.auto_gain) {
-      if (!caps.manual_gain_supported) {
+      if (!caps.manual_gain_supported || !std::isfinite(req.gain)) {
         gain_ok = false;
       } else {
         v4l2_queryctrl q{};
         q.id = V4L2_CID_GAIN;
         if (Xioctl(fd, VIDIOC_QUERYCTRL, &q) == 0 &&
             !(q.flags & V4L2_CTRL_FLAG_DISABLED)) {
+          const double clamped_gain = std::clamp(
+              req.gain, static_cast<double>(q.minimum),
+              static_cast<double>(q.maximum));
           v4l2_control g{};
           g.id = V4L2_CID_GAIN;
           g.value = static_cast<int32_t>(std::clamp<long>(
-              std::lround(req.gain), q.minimum, q.maximum));
+              std::lround(clamped_gain), q.minimum, q.maximum));
           gain_ok = (Xioctl(fd, VIDIOC_S_CTRL, &g) == 0);
         } else {
           gain_ok = false;
@@ -704,8 +712,11 @@ class V4L2CameraSource final : public CameraSource {
 
     // Apply UVC/V4L2 controls AFTER STREAMON so driver/VS_COMMIT does not
     // reset manual exposure or gain registers.
-    ApplyAndReadControls(fd, req_ctrls);
-    active_fd_.store(fd, std::memory_order_release);
+    {
+      std::lock_guard fd_lock(fd_mu_);
+      ApplyAndReadControls(fd, req_ctrls);
+      active_fd_.store(fd, std::memory_order_release);
+    }
 
     SetFault(CameraFault::kNone, "");
     connected_.store(true);
@@ -762,9 +773,13 @@ class V4L2CameraSource final : public CameraSource {
         if (age_ns >= 0 && age_ns <= kStaleFrameThresholdNs) {
           ts_ns = delivery_steady_ns - age_ns;
           const uint32_t tstamp_src = buf.flags & V4L2_BUF_FLAG_TSTAMP_SRC_MASK;
-          ts_kind = (tstamp_src == V4L2_BUF_FLAG_TSTAMP_SRC_SOE)
-                        ? TimestampKind::kStartOfExposure
-                        : TimestampKind::kDelivery;
+          if (tstamp_src == V4L2_BUF_FLAG_TSTAMP_SRC_SOE) {
+            ts_kind = TimestampKind::kStartOfExposure;
+          } else if (tstamp_src == V4L2_BUF_FLAG_TSTAMP_SRC_EOF) {
+            ts_kind = TimestampKind::kEndOfFrame;
+          } else {
+            ts_kind = TimestampKind::kDelivery;
+          }
           map_qual = TimestampMappingQuality::kExact;
         }
       }
@@ -836,18 +851,26 @@ class V4L2CameraSource final : public CameraSource {
     }
 
     running_.store(false, std::memory_order_release);
-    active_fd_.store(-1, std::memory_order_release);
-    Xioctl(fd, VIDIOC_STREAMOFF, &type);
-    for (auto& b : bufs) {
-      if (b.start && b.start != MAP_FAILED) munmap(b.start, b.length);
+    {
+      // Serialize active_fd_ invalidation + close with SetControls() so no
+      // ioctl can ever target a closed or recycled file descriptor.
+      std::lock_guard fd_lock(fd_mu_);
+      active_fd_.store(-1, std::memory_order_release);
+      Xioctl(fd, VIDIOC_STREAMOFF, &type);
+      for (auto& b : bufs) {
+        if (b.start && b.start != MAP_FAILED) munmap(b.start, b.length);
+      }
+      ::close(fd);
     }
-    ::close(fd);
     connected_.store(false);
     NotifyConn(ConnectionState::kDisconnected, "V4L2 camera stopped");
   }
 
   CameraSourceConfig config_;
   std::mutex lifecycle_mu_;
+  // Serializes active_fd_ ioctls in SetControls() against ::close(fd) in
+  // RunLoop(); lock order: lifecycle_mu_ -> fd_mu_ -> mutex_.
+  std::mutex fd_mu_;
   mutable std::mutex mutex_;
   CameraMode requested_mode_;
   CameraMode negotiated_mode_;

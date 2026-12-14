@@ -24,8 +24,9 @@ inline constexpr uint16_t kDefaultHttpPort = 5805;
 inline constexpr uint16_t kDefaultNt4Port = 5810;
 inline constexpr int64_t kMinTcpPort = 1;
 inline constexpr int64_t kMaxTcpPort = 65535;
-// Existing config validation upper bound on FRC team number (0 = unset).
-inline constexpr int64_t kMaxConfigFrcTeamNumber = 99999;
+// FRC team number upper bound matching 10.TE.AM.2 IPv4 octet limit
+// (TE <= 255, AM <= 99; 0 = unset).
+inline constexpr int64_t kMaxConfigFrcTeamNumber = 25599;
 
 // Maximum accepted image width/height (pixels) for camera modes and calibrations.
 inline constexpr int64_t kMaxImageDimensionPx = 16384;

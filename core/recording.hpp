@@ -29,6 +29,9 @@ inline constexpr int kRecordingFormatVersion = 2;
 inline constexpr uint64_t kDefaultRecordingMaxBytes = 256ULL * 1024ULL * 1024ULL;
 inline constexpr double kDefaultRecordingSampleHz = 2.0;
 inline constexpr double kDefaultRecordingRejectedHz = 2.0;
+// Minimum positive recording rate (1 frame / day) to avoid int64_t period
+// overflow when converting Hz to nanoseconds.
+inline constexpr double kMinPositiveRecordingHz = 1.0 / 86400.0;
 inline constexpr size_t kDefaultRecordingMaxQueueSize = 8;
 
 struct RecordedFrameEntry {
@@ -110,19 +113,25 @@ class FrameRecorder {
   };
 
   void WriterLoop();
-  void FlushLocked(std::unique_lock<std::mutex>& lock);
-  void ScanExistingLocked();
-  void PruneOldestLocked(uint64_t incoming_bytes);
-  bool WriteEncodedLocked(const Frame& frame, const std::vector<uint8_t>& bmp,
-                          const std::string& json_str,
-                          const PipelineConfig& config,
-                          std::string_view reason);
-  bool WriteNowLocked(const Frame& frame, const FrameResult& result,
-                      const PipelineConfig& config, std::string_view reason,
-                      std::optional<Pose2d> truth);
+  void FlushQueueLocked(std::unique_lock<std::mutex>& queue_lock);
+  void ScanExistingDiskLocked();
+  void PruneOldestDiskLocked(uint64_t incoming_bytes);
+  bool WriteEncodedDiskLocked(const Frame& frame,
+                              const std::vector<uint8_t>& bmp,
+                              const std::string& json_str,
+                              const PipelineConfig& config,
+                              std::string_view reason);
+  bool WriteNowDiskLocked(const Frame& frame, const FrameResult& result,
+                          const PipelineConfig& config, std::string_view reason,
+                          std::optional<Pose2d> truth);
 
   Options options_;
-  mutable std::mutex mutex_;
+  // queue_mu_ guards the in-memory async queue and rate limiter; MaybeRecord()
+  // only ever acquires queue_mu_ and never blocks on disk I/O.
+  // disk_mu_ guards all filesystem writes, prunes, scans, deletes, write_seq_,
+  // and gray_scratch_. Neither lock is ever nested inside the other.
+  mutable std::mutex queue_mu_;
+  mutable std::mutex disk_mu_;
   std::condition_variable queue_cv_;
   std::condition_variable flush_cv_;
   std::deque<PendingWrite> write_queue_;

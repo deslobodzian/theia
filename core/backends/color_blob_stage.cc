@@ -28,8 +28,9 @@ uint8_t ClampU8(int v) noexcept {
   return static_cast<uint8_t>(std::clamp(v, 0, kByteChannelMax));
 }
 
-void ReadRgbPixel(const uint8_t* row, uint32_t x, PixelFormat fmt,
-                  uint8_t& r, uint8_t& g, uint8_t& b) noexcept {
+void ReadRgbPixel(const uint8_t* row, uint32_t x, size_t row_bytes,
+                  PixelFormat fmt, uint8_t& r, uint8_t& g,
+                  uint8_t& b) noexcept {
   switch (fmt) {
     case PixelFormat::kGray8: {
       const uint8_t y = row[x];
@@ -57,10 +58,21 @@ void ReadRgbPixel(const uint8_t* row, uint32_t x, PixelFormat fmt,
       break;
     }
     case PixelFormat::kYuyv: {
-      const uint32_t pair_x = (x & ~1u) * 2u;
-      const int y = static_cast<int>(row[x * 2u]);
-      const int u = static_cast<int>(row[pair_x + 1u]) - kYuvChromaOffset;
-      const int v = static_cast<int>(row[pair_x + 3u]) - kYuvChromaOffset;
+      const size_t pair_x = static_cast<size_t>(x & ~1u) * 2u;
+      const int y = static_cast<int>(row[static_cast<size_t>(x) * 2u]);
+      // Odd-width YUYV rows have a trailing 2-byte unpaired pixel without a
+      // full 4-byte [Y0 U Y1 V] macropixel. Reuse the adjacent complete pair's
+      // chroma when available, or neutral chroma for 1-px-wide frames.
+      int u = 0;
+      int v = 0;
+      if (pair_x + 3u < row_bytes) {
+        u = static_cast<int>(row[pair_x + 1u]) - kYuvChromaOffset;
+        v = static_cast<int>(row[pair_x + 3u]) - kYuvChromaOffset;
+      } else if (pair_x >= 4u) {
+        const size_t prev_pair = pair_x - 4u;
+        u = static_cast<int>(row[prev_pair + 1u]) - kYuvChromaOffset;
+        v = static_cast<int>(row[prev_pair + 3u]) - kYuvChromaOffset;
+      }
       const int c = y - kYuvLumaOffset;
       const int rr =
           (kYuvCoeffY * c + kYuvCoeffRV * v + kYuvRoundBias) >> kYuvShiftBits;
@@ -288,6 +300,8 @@ void ColorBlobStage::Process(const StageContext& ctx, FrameResult& in_out) {
   const uint8_t* base = ctx.frame.data();
   const uint32_t stride = ctx.frame.stride();
   const PixelFormat fmt = ctx.frame.format();
+  const size_t row_bytes =
+      static_cast<size_t>(full_w) * BytesPerPixel(fmt);
 
   for (uint32_t gy = 0; gy < gh; ++gy) {
     const uint32_t y = gy * step;
@@ -296,7 +310,7 @@ void ColorBlobStage::Process(const StageContext& ctx, FrameResult& in_out) {
     for (uint32_t gx = 0; gx < gw; ++gx) {
       const uint32_t x = gx * step;
       uint8_t r = 0, g = 0, b = 0;
-      ReadRgbPixel(row, x, fmt, r, g, b);
+      ReadRgbPixel(row, x, row_bytes, fmt, r, g, b);
       if (MatchesPixel(r, g, b, cfg)) {
         mask_row[gx] = kMaskUnvisited;
       }

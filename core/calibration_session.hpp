@@ -312,13 +312,12 @@ class CalibrationSession {
   bool ready_to_solve() const noexcept;
   std::string guidance() const;
 
-  // Thread-safe by-value snapshot of the last solve result. Prefer this (or
-  // StatusJson()) whenever Solve() may run concurrently with readers.
+  // Thread-safe by-value snapshot of the last solve result.
   std::optional<CalibrationSolveResult> GetLastResult() const;
 
-  // Legacy single-threaded accessor preserved for source compatibility.
-  const std::optional<CalibrationSolveResult>& last_result() const noexcept {
-    return last_result_;
+  // Thread-safe by-value alias for GetLastResult().
+  std::optional<CalibrationSolveResult> last_result() const {
+    return GetLastResult();
   }
 
   nlohmann::json StatusJson() const;

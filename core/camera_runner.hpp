@@ -110,7 +110,7 @@ class CameraRunner {
 
   struct SourceHolder {
     std::mutex mu;
-    std::unique_ptr<CameraSource> source;
+    std::shared_ptr<CameraSource> source;
     std::shared_ptr<std::atomic<bool>> source_active;
     std::atomic<bool> stop_wedged{false};
     uint64_t retired_source_drops{0};
@@ -201,7 +201,7 @@ class CameraRunner {
   mutable std::mutex lifecycle_mu_;
   std::shared_ptr<WorkerState> state_;
   std::thread worker_thread_;
-  bool running_{false};
+  std::atomic<bool> running_{false};
 };
 
 }  // namespace vision

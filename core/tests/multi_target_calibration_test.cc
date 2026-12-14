@@ -140,7 +140,8 @@ std::vector<uint8_t> RenderPlanarTarget(const gpu_apriltags::CameraModel& cam,
   }
 
   std::mt19937 rng(opt.noise_seed);
-  std::normal_distribution<double> noise_dist(0.0, opt.noise_sigma);
+  std::normal_distribution<double> noise_dist(
+      0.0, opt.noise_sigma > 0.0 ? opt.noise_sigma : 1.0);
 
   for (int v = 0; v < cam.height; ++v) {
     uint8_t* row = pixels.data() + static_cast<size_t>(v * cam.width);

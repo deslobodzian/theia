@@ -12,11 +12,13 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "core/capture/camera_factory.hpp"
@@ -218,11 +220,29 @@ CameraFault ClassifyAVFError(NSError* err) {
 }
 
 OSType SelectBestPixelFormat(AVCaptureVideoDataOutput* output,
+                             PixelFormat requested_fmt,
                              PixelFormat* effective_fmt_out) {
   NSArray<NSNumber*>* avail = output.availableVideoCVPixelFormatTypes;
   auto supports = [&](OSType t) -> bool {
     return avail && [avail containsObject:@(t)];
   };
+  if (requested_fmt != PixelFormat::kGray8) {
+    // Color capture requested (e.g. ColorBlobStage or ML object detection):
+    // preserve chroma via YUYV when explicitly requested, otherwise 32BGRA.
+    if (requested_fmt == PixelFormat::kYuyv &&
+        supports(kCVPixelFormatType_422YpCbCr8_yuvs)) {
+      *effective_fmt_out = PixelFormat::kYuyv;
+      return kCVPixelFormatType_422YpCbCr8_yuvs;
+    }
+    if (supports(kCVPixelFormatType_32BGRA)) {
+      *effective_fmt_out = PixelFormat::kBgra8;
+      return kCVPixelFormatType_32BGRA;
+    }
+    if (supports(kCVPixelFormatType_422YpCbCr8_yuvs)) {
+      *effective_fmt_out = PixelFormat::kYuyv;
+      return kCVPixelFormatType_422YpCbCr8_yuvs;
+    }
+  }
   // Prefer native 8-bit monochrome (OV9281 L008), then 420 planar luma,
   // then packed YUV (YUYV/UYVY), then BGRA.
   if (supports(kCVPixelFormatType_OneComponent8)) {
@@ -238,7 +258,8 @@ OSType SelectBestPixelFormat(AVCaptureVideoDataOutput* output,
     return kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
   }
   if (supports(kCVPixelFormatType_422YpCbCr8_yuvs)) {
-    *effective_fmt_out = PixelFormat::kYuyv;
+    // Extracted to Gray8 inside OnSampleBuffer when kGray8 is requested.
+    *effective_fmt_out = PixelFormat::kGray8;
     return kCVPixelFormatType_422YpCbCr8_yuvs;
   }
   if (supports(kCVPixelFormatType_422YpCbCr8)) {
@@ -250,12 +271,17 @@ OSType SelectBestPixelFormat(AVCaptureVideoDataOutput* output,
   return kCVPixelFormatType_32BGRA;
 }
 
+struct PendingConnEvent {
+  ConnectionState state;
+  std::string message;
+};
+
 class AVFoundationCameraSource final : public CameraSource {
  public:
   explicit AVFoundationCameraSource(CameraSourceConfig config)
       : config_(std::move(config)),
         requested_mode_{config_.width, config_.height, config_.fps,
-                        PixelFormat::kGray8},
+                        config_.format},
         negotiated_mode_{requested_mode_},
         requested_controls_(config_.controls),
         actual_controls_(config_.controls) {
@@ -304,27 +330,34 @@ class AVFoundationCameraSource final : public CameraSource {
   }
 
   bool SetMode(const CameraMode& mode) override {
-    std::lock_guard life_lock(lifecycle_mu_);
-    bool active_session = false;
+    std::optional<PendingConnEvent> conn_event;
+    bool ok = true;
     {
-      std::lock_guard lock(mutex_);
-      requested_mode_ = mode;
-      active_session = (session_ != nil);
-    }
-    if (active_session) {
-      // Stop, reconfigure, and restart cleanly rather than mutating activeFormat
-      // while startRunning is active (which can stall UVC streams for 5-8s).
-      reconfiguring_.store(true, std::memory_order_release);
-      TeardownSessionLocked();
-      const bool ok = StartSessionOnceLocked();
-      reconfiguring_.store(false, std::memory_order_release);
+      std::lock_guard life_lock(lifecycle_mu_);
+      bool active_session = false;
       {
-        std::lock_guard lk(monitor_mu_);
-        monitor_cv_.notify_all();
+        std::lock_guard lock(mutex_);
+        requested_mode_ = mode;
+        active_session = (session_ != nil);
       }
-      return ok;
+      if (active_session) {
+        // Stop, reconfigure, and restart cleanly rather than mutating
+        // activeFormat while startRunning is active (which can stall UVC
+        // streams for 5-8s).
+        reconfiguring_.store(true, std::memory_order_release);
+        TeardownSessionLocked();
+        ok = StartSessionOnceLocked(&conn_event);
+        reconfiguring_.store(false, std::memory_order_release);
+        {
+          std::lock_guard lk(monitor_mu_);
+          monitor_cv_.notify_all();
+        }
+      }
     }
-    return true;
+    if (conn_event.has_value()) {
+      NotifyConn(conn_event->state, conn_event->message);
+    }
+    return ok;
   }
 
   CameraControls GetControls() const override {
@@ -435,6 +468,7 @@ class AVFoundationCameraSource final : public CameraSource {
     want_running_.store(true, std::memory_order_release);
     RegisterHotplugObserver();
     bool ok = false;
+    std::optional<PendingConnEvent> conn_event;
     {
       starting_.store(true, std::memory_order_release);
       struct StartingResetGuard {
@@ -442,7 +476,7 @@ class AVFoundationCameraSource final : public CameraSource {
         ~StartingResetGuard() { flag.store(false, std::memory_order_release); }
       } guard{starting_};
       std::lock_guard life_lock(lifecycle_mu_);
-      ok = StartSessionOnceLocked();
+      ok = StartSessionOnceLocked(&conn_event);
     }
     if (ok || fault() == CameraFault::kBusDropped) {
       // Keep supervisor thread running for both stall watchdog (silent USB
@@ -452,6 +486,9 @@ class AVFoundationCameraSource final : public CameraSource {
       want_running_.store(false, std::memory_order_release);
       running_.store(false, std::memory_order_release);
       UnregisterHotplugObserver();
+    }
+    if (conn_event.has_value()) {
+      NotifyConn(conn_event->state, conn_event->message);
     }
     return ok;
   }
@@ -541,8 +578,10 @@ class AVFoundationCameraSource final : public CameraSource {
     // Record exposure duration without altering capture_ns here so
     // CaptureMidpoint() in core/frame.hpp applies the midpoint offset once.
     uint64_t frame_exposure_ns = 0;
+    PixelFormat req_fmt = PixelFormat::kGray8;
     {
       std::lock_guard lock(mutex_);
+      req_fmt = requested_mode_.format;
       if (!actual_controls_.auto_exposure && actual_controls_.exposure_ms > 0.0) {
         frame_exposure_ns = static_cast<uint64_t>(std::llround(
             actual_controls_.exposure_ms * static_cast<double>(kNsPerMs)));
@@ -584,17 +623,24 @@ class AVFoundationCameraSource final : public CameraSource {
           byte_len = stride * h;
           out_fmt = PixelFormat::kGray8;
         } else if (pix_type == kCVPixelFormatType_422YpCbCr8_yuvs) {
-          // Packed YUYV (Y0 U Y1 V): extract tightly-packed Gray8 luma.
-          luma_scratch_.resize(w * h);
-          for (size_t y = 0; y < h; ++y) {
-            const uint8_t* src = base + y * stride;
-            uint8_t* dst = luma_scratch_.data() + y * w;
-            for (size_t x = 0; x < w; ++x) dst[x] = src[x * 2];
+          if (req_fmt != PixelFormat::kGray8) {
+            // Preserve packed YUYV chroma for color/ML pipeline stages.
+            ptr = base;
+            byte_len = stride * h;
+            out_fmt = PixelFormat::kYuyv;
+          } else {
+            // Packed YUYV (Y0 U Y1 V): extract tightly-packed Gray8 luma.
+            luma_scratch_.resize(w * h);
+            for (size_t y = 0; y < h; ++y) {
+              const uint8_t* src = base + y * stride;
+              uint8_t* dst = luma_scratch_.data() + y * w;
+              for (size_t x = 0; x < w; ++x) dst[x] = src[x * 2];
+            }
+            ptr = luma_scratch_.data();
+            stride = w;
+            byte_len = w * h;
+            out_fmt = PixelFormat::kGray8;
           }
-          ptr = luma_scratch_.data();
-          stride = w;
-          byte_len = w * h;
-          out_fmt = PixelFormat::kGray8;
         } else if (pix_type == kCVPixelFormatType_422YpCbCr8) {
           // Packed UYVY / 2vuy (U Y0 V Y1): extract odd bytes as Gray8 luma.
           luma_scratch_.resize(w * h);
@@ -683,7 +729,16 @@ class AVFoundationCameraSource final : public CameraSource {
   }
 
  private:
-  bool StartSessionOnceLocked() {
+  // Must be called with lifecycle_mu_ held. Populates `*conn_event_out` so the
+  // caller emits NotifyConn() AFTER releasing lifecycle_mu_ (avoiding
+  // re-entrancy deadlock if the user callback calls SetMode/SetControls/Stop).
+  bool StartSessionOnceLocked(
+      std::optional<PendingConnEvent>* conn_event_out) {
+    auto record_conn = [&](ConnectionState st, std::string msg) {
+      if (conn_event_out) {
+        *conn_event_out = PendingConnEvent{st, std::move(msg)};
+      }
+    };
     @autoreleasepool {
       // 1. Check macOS TCC camera authorization explicitly.
       const AVAuthorizationStatus auth =
@@ -693,7 +748,7 @@ class AVFoundationCameraSource final : public CameraSource {
         SetFault(CameraFault::kPermissionDenied,
                  std::string(CameraFaultDescription(
                      CameraFault::kPermissionDenied)));
-        NotifyConn(ConnectionState::kError, fault_message());
+        record_conn(ConnectionState::kError, fault_message());
         return false;
       }
       if (auth == AVAuthorizationStatusNotDetermined) {
@@ -712,7 +767,7 @@ class AVFoundationCameraSource final : public CameraSource {
           SetFault(CameraFault::kPermissionDenied,
                    "macOS Camera permission not granted. Approve Camera access "
                    "in System Settings > Privacy & Security > Camera.");
-          NotifyConn(ConnectionState::kError, fault_message());
+          record_conn(ConnectionState::kError, fault_message());
           return false;
         }
       }
@@ -723,7 +778,7 @@ class AVFoundationCameraSource final : public CameraSource {
         SetFault(CameraFault::kBusDropped,
                  "Camera not found (unplugged or bus dropped): " +
                      config_.device_path);
-        NotifyConn(ConnectionState::kDisconnected, fault_message());
+        record_conn(ConnectionState::kDisconnected, fault_message());
         return false;
       }
 
@@ -731,7 +786,7 @@ class AVFoundationCameraSource final : public CameraSource {
       if (dev.inUseByAnotherApplication) {
         SetFault(CameraFault::kDeviceInUse,
                  std::string(CameraFaultDescription(CameraFault::kDeviceInUse)));
-        NotifyConn(ConnectionState::kError, fault_message());
+        record_conn(ConnectionState::kError, fault_message());
         return false;
       }
 
@@ -763,7 +818,7 @@ class AVFoundationCameraSource final : public CameraSource {
             err ? std::string(err.localizedDescription.UTF8String)
                 : std::string(CameraFaultDescription(classified));
         SetFault(classified, detail);
-        NotifyConn(ConnectionState::kError, detail);
+        record_conn(ConnectionState::kError, detail);
         return false;
       }
 
@@ -773,7 +828,7 @@ class AVFoundationCameraSource final : public CameraSource {
         [session_ commitConfiguration];
         session_ = nil;
         SetFault(CameraFault::kOpenFailed, "Cannot add AVFoundation input");
-        NotifyConn(ConnectionState::kError, fault_message());
+        record_conn(ConnectionState::kError, fault_message());
         return false;
       }
       [session_ addInput:input];
@@ -789,7 +844,8 @@ class AVFoundationCameraSource final : public CameraSource {
       output_ = [[AVCaptureVideoDataOutput alloc] init];
       output_.alwaysDiscardsLateVideoFrames = YES;
       PixelFormat eff_fmt = PixelFormat::kGray8;
-      const OSType cv_fmt = SelectBestPixelFormat(output_, &eff_fmt);
+      const OSType cv_fmt =
+          SelectBestPixelFormat(output_, req_mode.format, &eff_fmt);
       output_.videoSettings = @{
         (id)kCVPixelBufferPixelFormatTypeKey : @(cv_fmt)
       };
@@ -816,14 +872,16 @@ class AVFoundationCameraSource final : public CameraSource {
         queue_ = nil;
         session_ = nil;
         SetFault(CameraFault::kOpenFailed, "Cannot add AVFoundation output");
-        NotifyConn(ConnectionState::kError, fault_message());
+        record_conn(ConnectionState::kError, fault_message());
         return false;
       }
       [session_ addOutput:output_];
 
       // Configure activeFormat and frame duration AFTER adding both input and
       // output so addOutput does not reset them via sessionPreset.
-      ConfigureDeviceMode(dev, req_mode);
+      CameraMode eff_req_mode = req_mode;
+      eff_req_mode.format = eff_fmt;
+      ConfigureDeviceMode(dev, eff_req_mode);
       [session_ commitConfiguration];
 
       RegisterSessionObservers(dev, session_);
@@ -843,13 +901,15 @@ class AVFoundationCameraSource final : public CameraSource {
       // or activeVideoMinFrameDuration back to the format default (e.g.
       // 1920x1080 or 120 FPS). Verify after startRunning and re-lock if needed,
       // then read back the true hardware-negotiated mode.
-      const CameraMode post_start = ReadNegotiatedModeFromDevice(dev, req_mode);
+      const CameraMode post_start =
+          ReadNegotiatedModeFromDevice(dev, eff_req_mode);
       if (post_start.width != req_mode.width ||
           post_start.height != req_mode.height ||
           std::abs(post_start.fps - req_mode.fps) > kModeFpsMismatchTolerance) {
-        ConfigureDeviceMode(dev, req_mode);
+        ConfigureDeviceMode(dev, eff_req_mode);
       }
-      const CameraMode final_neg = ReadNegotiatedModeFromDevice(dev, req_mode);
+      const CameraMode final_neg =
+          ReadNegotiatedModeFromDevice(dev, eff_req_mode);
       {
         std::lock_guard lock(mutex_);
         negotiated_mode_ = final_neg;
@@ -860,7 +920,8 @@ class AVFoundationCameraSource final : public CameraSource {
       ApplyControls(dev, req_ctrls);
 
       SetFault(CameraFault::kNone, "");
-      NotifyConn(ConnectionState::kConnected, "AVFoundation camera streaming");
+      record_conn(ConnectionState::kConnected,
+                  "AVFoundation camera streaming");
       return true;
     }
   }
@@ -929,7 +990,11 @@ class AVFoundationCameraSource final : public CameraSource {
           }
           if (!want_running_.load(std::memory_order_acquire)) break;
           if (connected_.load(std::memory_order_acquire)) {
-            if (CheckStreamStalled()) {
+            std::optional<PendingConnEvent> stall_event;
+            if (CheckStreamStalled(&stall_event)) {
+              if (stall_event.has_value()) {
+                NotifyConn(stall_event->state, stall_event->message);
+              }
               backoff_ms = kReconnectInitialBackoffMs;
               // Fall straight through to reconnect below.
             } else {
@@ -952,15 +1017,22 @@ class AVFoundationCameraSource final : public CameraSource {
 
         // Disconnected or stalled: tear down stale AVCaptureSession, wait
         // bounded backoff, and reopen cleanly.
+        bool skip_reconnect = false;
+        std::optional<PendingConnEvent> stall_event;
         {
           std::lock_guard life_lock(lifecycle_mu_);
           if (reconfiguring_.load(std::memory_order_acquire) ||
               (connected_.load(std::memory_order_acquire) &&
-               !CheckStreamStalled())) {
-            continue;
+               !CheckStreamStalled(&stall_event))) {
+            skip_reconnect = true;
+          } else {
+            TeardownSessionLocked();
           }
-          TeardownSessionLocked();
         }
+        if (stall_event.has_value()) {
+          NotifyConn(stall_event->state, stall_event->message);
+        }
+        if (skip_reconnect) continue;
         {
           std::unique_lock ul(monitor_mu_);
           monitor_cv_.wait_for(
@@ -971,9 +1043,13 @@ class AVFoundationCameraSource final : public CameraSource {
         if (!want_running_.load(std::memory_order_acquire)) break;
 
         bool reopened = false;
+        std::optional<PendingConnEvent> reopen_event;
         {
           std::lock_guard life_lock(lifecycle_mu_);
-          reopened = StartSessionOnceLocked();
+          reopened = StartSessionOnceLocked(&reopen_event);
+        }
+        if (reopen_event.has_value()) {
+          NotifyConn(reopen_event->state, reopen_event->message);
         }
         if (reopened) {
           backoff_ms = kReconnectInitialBackoffMs;
@@ -986,7 +1062,7 @@ class AVFoundationCameraSource final : public CameraSource {
 
   // Detects silent USB freezes or quick USB bounces where AVFoundation does not
   // fire AVCaptureDeviceWasDisconnectedNotification.
-  bool CheckStreamStalled() {
+  bool CheckStreamStalled(std::optional<PendingConnEvent>* conn_event_out) {
     const int64_t now_ns = steady_now_ns();
     const int64_t last_f = last_frame_ns_.load(std::memory_order_acquire);
     const int64_t start_t = session_start_ns_.load(std::memory_order_acquire);
@@ -1031,7 +1107,10 @@ class AVFoundationCameraSource final : public CameraSource {
                std::to_string(static_cast<int>(elapsed_ms)) +
                " ms); attempting reconnect.");
     SetFault(CameraFault::kBusDropped, reason);
-    NotifyConn(ConnectionState::kDisconnected, reason);
+    if (conn_event_out) {
+      *conn_event_out =
+          PendingConnEvent{ConnectionState::kDisconnected, std::move(reason)};
+    }
     return true;
   }
 
@@ -1060,7 +1139,6 @@ class AVFoundationCameraSource final : public CameraSource {
       neg.fps =
           dev.activeFormat.videoSupportedFrameRateRanges.firstObject.maxFrameRate;
     }
-    neg.format = PixelFormat::kGray8;
     return neg;
   }
 
@@ -1091,7 +1169,8 @@ class AVFoundationCameraSource final : public CameraSource {
       if (high_bandwidth_req) {
         const bool is_mjpg = (subtype == kCMVideoCodecType_JPEG_OpenDML ||
                               subtype == kCMVideoCodecType_JPEG);
-        const bool is_mono = (subtype == kCVPixelFormatType_OneComponent8);
+        const bool is_mono = (req.format == PixelFormat::kGray8) &&
+                             (subtype == kCVPixelFormatType_OneComponent8);
         if (!is_mjpg && !is_mono) {
           fmt_penalty = kUncompressedYuvFormatPenalty;
         }

@@ -279,7 +279,7 @@ CameraRunner::source_holder() const noexcept {
 
 bool CameraRunner::Start() {
   std::lock_guard lk(lifecycle_mu_);
-  if (running_) return true;
+  if (running_.load(std::memory_order_acquire)) return true;
 
   {
     std::lock_guard cb_lk(state_->callbacks->mu);
@@ -299,16 +299,35 @@ bool CameraRunner::Start() {
   }
 
   if (state_->enabled.load(std::memory_order_acquire)) {
-    bool started = false;
+    std::shared_ptr<CameraSource> src_to_start;
     {
       std::lock_guard sh_lk(state_->source_holder->mu);
       if (state_->source_holder->source &&
           !state_->source_holder->source->IsRunning()) {
+        src_to_start = state_->source_holder->source;
         state_->source_starting.store(true, std::memory_order_release);
-        started = state_->source_holder->source->Start();
-        state_->source_starting.store(
-            started && state_->source_holder->source->IsStarting(),
-            std::memory_order_release);
+      }
+    }
+    bool started = false;
+    if (src_to_start) {
+      // Invoke Start() outside source_holder->mu so a synchronous
+      // ConnectionCallback can safely re-enter GetStats()/WithSource().
+      started = src_to_start->Start();
+      std::shared_ptr<SourceHolder> detached_started;
+      {
+        std::lock_guard sh_lk(state_->source_holder->mu);
+        if (state_->source_holder->source == src_to_start) {
+          state_->source_starting.store(
+              started && src_to_start->IsStarting(),
+              std::memory_order_release);
+        } else if (started) {
+          detached_started = std::make_shared<SourceHolder>();
+          detached_started->source = std::move(src_to_start);
+          started = false;
+        }
+      }
+      if (detached_started) {
+        StopSourceBounded(detached_started, state_->default_stop_timeout_ms);
       }
     }
     if (started) {
@@ -323,7 +342,7 @@ bool CameraRunner::Start() {
     std::lock_guard dlk(state_->done_mu);
     state_->worker_done = false;
   }
-  running_ = true;
+  running_.store(true, std::memory_order_release);
   worker_thread_ = std::thread([st = state_]() { WorkerLoop(std::move(st)); });
   return true;
 }
@@ -358,7 +377,7 @@ void CameraRunner::Stop(int timeout_ms) {
       st->stop_requested.store(true, std::memory_order_release);
     }
     st->wake_cv.notify_all();
-    running_ = false;
+    running_.store(false, std::memory_order_release);
     to_join = std::move(worker_thread_);
   }
 
@@ -398,8 +417,7 @@ void CameraRunner::Stop(int timeout_ms) {
 }
 
 bool CameraRunner::IsRunning() const noexcept {
-  std::lock_guard lk(lifecycle_mu_);
-  return running_;
+  return running_.load(std::memory_order_acquire);
 }
 
 bool CameraRunner::AttachSource(std::unique_ptr<CameraSource> source,
@@ -441,27 +459,47 @@ bool CameraRunner::AttachSource(std::unique_ptr<CameraSource> source,
 
   bool started = true;
   std::shared_ptr<SourceHolder> raced_old;
+  std::shared_ptr<CameraSource> src_to_start;
   {
     std::lock_guard slk(state_->source_holder->mu);
     raced_old = DetachSourceHolderLocked(*state_->source_holder);
-    state_->source_holder->source = std::move(source);
+    std::shared_ptr<CameraSource> shared_src(std::move(source));
+    state_->source_holder->source = shared_src;
     state_->source_holder->source_active = std::move(active);
     if (start_if_enabled && state_->enabled.load(std::memory_order_acquire)) {
       state_->source_starting.store(true, std::memory_order_release);
-      started = state_->source_holder->source->Start();
-      state_->source_starting.store(
-          started && state_->source_holder->source->IsStarting(),
-          std::memory_order_release);
-      state_->source_connected.store(
-          state_->source_holder->source->IsConnected(),
-          std::memory_order_release);
-      state_->controls_applied.store(
-          state_->source_holder->source->controls_applied(),
-          std::memory_order_relaxed);
+      src_to_start = std::move(shared_src);
     }
   }
   if (raced_old) {
     StopSourceBounded(raced_old, state_->default_stop_timeout_ms);
+  }
+  if (src_to_start) {
+    // Invoke Start() outside source_holder->mu so a synchronous
+    // ConnectionCallback can safely inspect or interact with the runner.
+    started = src_to_start->Start();
+    std::shared_ptr<SourceHolder> detached_started;
+    {
+      std::lock_guard slk(state_->source_holder->mu);
+      if (state_->source_holder->source == src_to_start) {
+        state_->source_starting.store(
+            started && src_to_start->IsStarting(),
+            std::memory_order_release);
+        state_->source_connected.store(
+            src_to_start->IsConnected(),
+            std::memory_order_release);
+        state_->controls_applied.store(
+            src_to_start->controls_applied(),
+            std::memory_order_relaxed);
+      } else if (started) {
+        detached_started = std::make_shared<SourceHolder>();
+        detached_started->source = std::move(src_to_start);
+        started = false;
+      }
+    }
+    if (detached_started) {
+      StopSourceBounded(detached_started, state_->default_stop_timeout_ms);
+    }
   }
   return started;
 }
@@ -624,10 +662,15 @@ bool CameraRunner::RunStepOnceImpl(WorkerState& state, int64_t now_ns,
   }
 
   // Step manual-paced RecordedCameraSource if attached and mailbox is empty.
+  // Release source_holder->mu before DeliverUntil() so synchronous frame or
+  // connection callbacks cannot deadlock by re-entering runner APIs.
   if (!state.mailbox.HasReady()) {
-    std::lock_guard slk(state.source_holder->mu);
-    if (auto* rec = dynamic_cast<RecordedCameraSource*>(
-            state.source_holder->source.get())) {
+    std::shared_ptr<CameraSource> src_ref;
+    {
+      std::lock_guard slk(state.source_holder->mu);
+      src_ref = state.source_holder->source;
+    }
+    if (auto* rec = dynamic_cast<RecordedCameraSource*>(src_ref.get())) {
       if (rec->IsRunning()) {
         rec->DeliverUntil(now_ns, 1);
       }
@@ -635,6 +678,32 @@ bool CameraRunner::RunStepOnceImpl(WorkerState& state, int64_t now_ns,
   }
 
   if (state.manage_source_reconnect) {
+    struct PendingConnEvent {
+      ConnectionState state;
+      std::string message;
+    };
+    std::vector<PendingConnEvent> pending_conn_events;
+    auto flush_conn_events = [&]() {
+      if (pending_conn_events.empty()) return;
+      auto events = std::move(pending_conn_events);
+      pending_conn_events.clear();
+      ConnectionEventCallback cb;
+      {
+        std::lock_guard clk(state.callbacks->mu);
+        if (!state.callbacks->cleared) cb = state.callbacks->on_connection;
+      }
+      if (!cb) return;
+      for (const auto& ev : events) {
+        cb(ev.state, ev.message);
+      }
+    };
+    // Declared before rlk so C++ destroys rlk (unlocking reconnect_mu) BEFORE
+    // flushing any queued user on_connection callbacks on every return path.
+    struct ConnEventFlushGuard {
+      decltype(flush_conn_events)& fn;
+      ~ConnEventFlushGuard() { fn(); }
+    } conn_flush_guard{flush_conn_events};
+
     std::unique_lock rlk(state.reconnect_mu);
     bool has_src = false;
     bool src_running = false;
@@ -659,12 +728,7 @@ bool CameraRunner::RunStepOnceImpl(WorkerState& state, int64_t now_ns,
     state.source_recovering.store(is_recovering, std::memory_order_release);
 
     auto emit_conn = [&](ConnectionState cs, std::string_view msg) {
-      ConnectionEventCallback cb;
-      {
-        std::lock_guard clk(state.callbacks->mu);
-        if (!state.callbacks->cleared) cb = state.callbacks->on_connection;
-      }
-      if (cb) cb(cs, msg);
+      pending_conn_events.push_back(PendingConnEvent{cs, std::string(msg)});
     };
 
     auto on_connected = [&]() {
@@ -773,6 +837,7 @@ bool CameraRunner::RunStepOnceImpl(WorkerState& state, int64_t now_ns,
       // GetStats(), WithSource(), DetachSource(), or Stop().
       if (detached_old) {
         rlk.unlock();
+        flush_conn_events();
         StopSourceBounded(detached_old, state.default_stop_timeout_ms);
         if (state.stop_requested.load(std::memory_order_acquire) ||
             !state.enabled.load(std::memory_order_acquire)) {
@@ -817,10 +882,8 @@ bool CameraRunner::RunStepOnceImpl(WorkerState& state, int64_t now_ns,
                             state.source_config.height);
       auto active = state.BindSourceCallbacks(*new_src);
 
-      bool started = false;
-      bool new_src_connected = false;
+      std::shared_ptr<CameraSource> shared_src(std::move(new_src));
       bool install_aborted = false;
-      std::shared_ptr<SourceHolder> failed_start_holder;
       {
         std::lock_guard slk(state.source_holder->mu);
         if (state.stop_requested.load(std::memory_order_acquire) ||
@@ -833,31 +896,55 @@ bool CameraRunner::RunStepOnceImpl(WorkerState& state, int64_t now_ns,
           state.awaiting_first_frame.store(true, std::memory_order_release);
           state.last_frame_rx_ns.store(now_ns, std::memory_order_release);
           state.source_starting.store(true, std::memory_order_release);
-          state.source_holder->source = std::move(new_src);
+          state.source_holder->source = shared_src;
           state.source_holder->source_active = std::move(active);
-          started = state.source_holder->source->Start() &&
-                    state.source_holder->source->IsRunning();
-          state.source_starting.store(
-              started && state.source_holder->source->IsStarting(),
-              std::memory_order_release);
-          if (started && state.source_holder->source->IsConnected()) {
-            ctrl_ok = state.source_holder->source->controls_applied();
-            new_src_connected = true;
-          }
-          if (!started) {
-            failed_start_holder =
-                DetachSourceHolderLocked(*state.source_holder);
-          }
         }
       }
       if (install_aborted) {
         active->store(false, std::memory_order_release);
         return false;
       }
-      if (!started) {
-        state.controls_applied.store(false, std::memory_order_relaxed);
+
+      // Invoke Start() outside both source_holder->mu and reconnect_mu so a
+      // synchronous ConnectionCallback can safely re-enter runner APIs.
+      rlk.unlock();
+      flush_conn_events();
+      const bool started = shared_src->Start() && shared_src->IsRunning();
+      rlk.lock();
+
+      bool still_attached = false;
+      bool new_src_connected = false;
+      std::shared_ptr<SourceHolder> failed_start_holder;
+      {
+        std::lock_guard slk(state.source_holder->mu);
+        still_attached = (state.source_holder->source == shared_src);
+        if (still_attached) {
+          if (!started ||
+              state.stop_requested.load(std::memory_order_acquire) ||
+              !state.enabled.load(std::memory_order_acquire)) {
+            state.source_starting.store(false, std::memory_order_release);
+            failed_start_holder =
+                DetachSourceHolderLocked(*state.source_holder);
+          } else {
+            state.source_starting.store(
+                shared_src->IsStarting(), std::memory_order_release);
+            if (shared_src->IsConnected()) {
+              ctrl_ok = shared_src->controls_applied();
+              new_src_connected = true;
+            }
+          }
+        } else if (started) {
+          failed_start_holder = std::make_shared<SourceHolder>();
+          failed_start_holder->source = shared_src;
+        }
+      }
+      if (!still_attached || !started || failed_start_holder) {
+        if (!started && still_attached) {
+          state.controls_applied.store(false, std::memory_order_relaxed);
+        }
         if (failed_start_holder) {
           rlk.unlock();
+          flush_conn_events();
           StopSourceBounded(failed_start_holder, state.default_stop_timeout_ms);
         }
         return false;

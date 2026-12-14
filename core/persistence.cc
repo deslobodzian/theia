@@ -637,10 +637,22 @@ bool CameraModelFromJson(const nlohmann::json& j,
     if (error) *error = "camera_model.readout_time_s must be non-negative";
     return false;
   }
-  if (j.contains("readout_axis") && j["readout_axis"].is_string()) {
-    cam.readout_axis = (j["readout_axis"].get<std::string>() == "columns")
-                           ? gpu_apriltags::ReadoutAxis::Columns
-                           : gpu_apriltags::ReadoutAxis::Rows;
+  if (j.contains("readout_axis")) {
+    if (!j["readout_axis"].is_string()) {
+      if (error) *error = "camera_model.readout_axis must be a string";
+      return false;
+    }
+    const std::string axis = j["readout_axis"].get<std::string>();
+    if (axis == "rows") {
+      cam.readout_axis = gpu_apriltags::ReadoutAxis::Rows;
+    } else if (axis == "columns") {
+      cam.readout_axis = gpu_apriltags::ReadoutAxis::Columns;
+    } else {
+      if (error) {
+        *error = "camera_model.readout_axis must be 'rows' or 'columns'";
+      }
+      return false;
+    }
   }
 
   *out = cam;
@@ -1073,6 +1085,14 @@ bool ParseCalibrationRecordJson(const nlohmann::json& j, CalibrationRecord* out,
       }
       return false;
     }
+    if (rec.held_out_reproj_error_px < 0.0 &&
+        rec.held_out_reproj_error_px != kUnknownReprojErrorPx) {
+      if (error) {
+        *error =
+            "calibration.held_out_reproj_error_px must be non-negative or -1.0";
+      }
+      return false;
+    }
   }
   auto read_nonneg_unc = [&](const char* key, double& dst) -> bool {
     if (!j.contains(key)) return true;
@@ -1244,7 +1264,7 @@ nlohmann::json ExportPhotonVisionCalibrationJson(const CalibrationRecord& rec) {
       (cam.distortion_model == gpu_apriltags::DistortionModel::KannalaBrandt)
           ? "LENSMODEL_OPENCV_FISHEYE"
           : "LENSMODEL_OPENCV";
-  return {
+  nlohmann::json out = {
       {"resolution", {{"width", cam.width}, {"height", cam.height}}},
       {"cameraIntrinsics",
        {{"rows", 3},
@@ -1257,9 +1277,12 @@ nlohmann::json ExportPhotonVisionCalibrationJson(const CalibrationRecord& rec) {
         {"cols", static_cast<int>(dist.size())},
         {"type", kOpenCvCv64FType},
         {"data", dist}}},
-      {"calRMSE", rec.reproj_error_px},
       {"lensModel", lens_model},
   };
+  if (std::isfinite(rec.reproj_error_px) && rec.reproj_error_px >= 0.0) {
+    out["calRMSE"] = rec.reproj_error_px;
+  }
+  return out;
 }
 
 bool ImportPhotonVisionCalibrationJson(const nlohmann::json& j,
@@ -1574,8 +1597,11 @@ bool CameraConfigEntryFromJson(const nlohmann::json& j, CameraConfigEntry* out,
       if (error) *error = "camera.latency_offset_ms must be a finite number";
       return false;
     }
-    e.latency_offset_ms =
-        std::clamp(lat, -kMaxLatencyOffsetMs, kMaxLatencyOffsetMs);
+    if (lat < -kMaxLatencyOffsetMs || lat > kMaxLatencyOffsetMs) {
+      if (error) *error = "camera.latency_offset_ms must be in [-500, 500]";
+      return false;
+    }
+    e.latency_offset_ms = lat;
   }
   if (j.contains("calibrations")) {
     if (!j["calibrations"].is_object()) {
@@ -1665,7 +1691,10 @@ bool Nt4SettingsFromJson(const nlohmann::json& j, Nt4Settings* out,
     }
     const int64_t t = j["team_number"].get<int64_t>();
     if (t < 0 || t > kMaxConfigFrcTeamNumber) {
-      if (error) *error = "nt4.team_number must be in [0, 99999]";
+      if (error) {
+        *error = "nt4.team_number must be in [0, " +
+                 std::to_string(kMaxConfigFrcTeamNumber) + "]";
+      }
       return false;
     }
     n.team_number = static_cast<int>(t);
@@ -2017,7 +2046,8 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
             jn["team_number"].get<int64_t>() <= kMaxConfigFrcTeamNumber) {
           n.team_number = static_cast<int>(jn["team_number"].get<int64_t>());
         } else {
-          warn("nt4.team_number out of range [0, 99999]; reset to default");
+          warn("nt4.team_number out of range [0, " +
+               std::to_string(kMaxConfigFrcTeamNumber) + "]; reset to default");
         }
       }
       if (jn.contains("client_name")) {
