@@ -546,5 +546,93 @@ TEST(CameraShutdownTimingTest, WedgedCameraSourceShutdownIsBounded) {
   }
 }
 
+class SingleFrameSource final : public vision::CameraSource {
+ public:
+  explicit SingleFrameSource(std::shared_ptr<std::vector<std::uint8_t>> pixels)
+      : pixels_(std::move(pixels)) {}
+  std::uint32_t camera_id() const override { return 0; }
+  std::string device_id() const override { return "single_frame"; }
+  std::string name() const override { return "single_frame"; }
+  std::vector<vision::CameraMode> SupportedModes() const override { return {}; }
+  vision::CameraMode CurrentMode() const override { return {}; }
+  bool SetMode(const vision::CameraMode&) override { return true; }
+  vision::CameraControls GetControls() const override { return {}; }
+  bool SetControls(const vision::CameraControls&) override { return true; }
+  void SetFrameCallback(vision::FrameCallback cb) override {
+    std::lock_guard lock(mu_);
+    frame_cb_ = std::move(cb);
+  }
+  void SetConnectionCallback(vision::ConnectionCallback) override {}
+  bool Start() override {
+    running_ = true;
+    vision::FrameCallback cb;
+    {
+      std::lock_guard lock(mu_);
+      cb = frame_cb_;
+    }
+    if (cb && pixels_) {
+      vision::Frame frame(0, 1, 1, 1'000'000'000LL, 1280, 720, 1280,
+                          vision::PixelFormat::kGray8, pixels_);
+      frame.mutable_metadata().timestamp_kind =
+          vision::TimestampKind::kExposure;
+      cb(frame);
+    }
+    return true;
+  }
+  void Stop() override { running_ = false; }
+  bool IsRunning() const override { return running_; }
+  bool IsConnected() const override { return running_; }
+
+ private:
+  std::shared_ptr<std::vector<std::uint8_t>> pixels_;
+  std::mutex mu_;
+  vision::FrameCallback frame_cb_;
+  bool running_{false};
+};
+
+struct WedgedLiveDetectNode : CameraNode {
+  inline static std::shared_ptr<GatedBackend> backend;
+  inline static std::shared_ptr<std::vector<std::uint8_t>> pixels;
+  explicit WedgedLiveDetectNode(talos::Node& node)
+      : CameraNode(
+            node, std::nullopt,
+            [px = pixels](const vision::CameraSourceConfig&) {
+              return std::make_unique<SingleFrameSource>(px);
+            },
+            backend) {}
+};
+
+// Regression test: when the live worker thread is wedged inside Detect() during
+// Shutdown(), detaching the worker and resetting runner_ must not race with
+// OnRunnerFrameUpdate() once the detector unblocks.
+TEST(CameraShutdownTimingTest, WedgedLiveWorkerShutdownHasNoRunnerDataRace) {
+  auto backend = std::make_shared<GatedBackend>();
+  auto pixels = std::make_shared<std::vector<std::uint8_t>>(1280u * 720u, 128u);
+  WedgedLiveDetectNode::backend = backend;
+  WedgedLiveDetectNode::pixels = pixels;
+
+  struct Release {
+    std::shared_ptr<GatedBackend> b;
+    ~Release() { b->Hold(false); }
+  } release{backend};
+
+  backend->Hold(true);
+  std::optional<talos::testing::Sim> sim{MakeSim(
+      /*rasterize=*/false, "device = \"single_frame\"\n")};
+  sim->add<WedgedLiveDetectNode>("front_left_camera");
+  sim->step(10ms);
+  ASSERT_TRUE(backend->WaitForFrames(1));
+
+  // Destroy the node while Detect() is held; Shutdown() detaches the live
+  // worker and stops/resets runner_ concurrently with the blocked worker.
+  const auto start = std::chrono::steady_clock::now();
+  sim.reset();
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  backend->Hold(false);
+  EXPECT_LT(elapsed, 5s) << "wedged live shutdown took "
+                         << std::chrono::duration<double>(elapsed).count()
+                         << " s";
+}
+
 }  // namespace
 }  // namespace talos_vision

@@ -105,6 +105,9 @@ constexpr int kMaxCameraWidthPx = 4096;
 constexpr int kMinCameraHeightPx = 120;
 constexpr int kMaxCameraHeightPx = 2160;
 constexpr double kMaxDurationParamUs = vision::kUsPerS;
+// Matches vision::kMaxLatencyOffsetMs (500 ms) so sim and live never diverge.
+constexpr double kMaxLatencyOffsetUs =
+    vision::kMaxLatencyOffsetMs * vision::kUsPerMs;
 constexpr double kDefaultFrameTimeoutUs =
     vision::kStaleFrameThresholdMs * vision::kUsPerMs;
 constexpr double kMaxFrameTimeoutUs = 10.0 * vision::kUsPerS;
@@ -1040,9 +1043,13 @@ struct CameraNode::Impl {
         worker_.detach();
       }
     }
-    if (runner_) {
-      runner_->Stop(kRunnerStopTimeoutMs);
-      runner_.reset();
+    std::shared_ptr<vision::CameraRunner> runner;
+    {
+      std::lock_guard lock(runner_mu_);
+      runner = std::move(runner_);
+    }
+    if (runner) {
+      runner->Stop(kRunnerStopTimeoutMs);
     }
     source_factory_ = nullptr;
     // Worker threads hold shared_ptr<Core> (via shared_from_this() in
@@ -1542,7 +1549,12 @@ struct CameraNode::Impl {
       return static_cast<std::uint64_t>(value *
                                         static_cast<double>(vision::kNsPerUs));
     };
-    latency_offset_ns_ = duration_ns("latency_offset_us");
+    const auto latency_offset_us = number("latency_offset_us", 0.0);
+    require(std::isfinite(latency_offset_us) && latency_offset_us >= 0.0 &&
+                latency_offset_us <= kMaxLatencyOffsetUs,
+            "camera.latency_offset_us");
+    latency_offset_ns_ = static_cast<std::uint64_t>(
+        latency_offset_us * static_cast<double>(vision::kNsPerUs));
     sim_timestamp_lag_ns_ = duration_ns("sim_timestamp_lag_us");
     readout_ns_ = duration_ns("readout_us");
     const auto timeout_us = number("frame_timeout_us", kDefaultFrameTimeoutUs);
@@ -1617,6 +1629,11 @@ struct CameraNode::Impl {
     } else {
       camera_model_ = gpu_apriltags::CameraModel::make_brown_conrady(
           fx, fy, cx, cy, width, height, k1, k2, p1, p2, k3);
+    }
+    std::string model_err;
+    if (!vision::ValidateNonFoldingCameraModel(camera_model_, {}, &model_err)) {
+      throw std::invalid_argument(node_name_ + ": invalid camera model: " +
+                                  model_err);
     }
 
     std::string resolved_device = device_;
@@ -2387,11 +2404,13 @@ struct CameraNode::Impl {
                                     size_rejected);
   }
 
-  void OnRunnerFrameUpdate(const vision::CameraRunnerUpdate& u) {
+  void OnRunnerFrameUpdate(
+      const vision::CameraRunnerUpdate& u,
+      const std::weak_ptr<vision::VisionPipeline>& weak_pipeline) {
     last_frame_update_seq_.fetch_add(1, std::memory_order_relaxed);
     std::uint64_t rejected_now = 0;
-    if (auto runner = runner_) {
-      rejected_now = runner->pipeline()->frame_size_rejected_count();
+    if (auto pipeline = weak_pipeline.lock()) {
+      rejected_now = pipeline->frame_size_rejected_count();
     }
     const bool size_rejected = rejected_now > pipeline_size_drops_seen_;
     if (size_rejected) {
@@ -2489,19 +2508,26 @@ struct CameraNode::Impl {
       };
     }
 
-    runner_ = std::make_shared<vision::CameraRunner>(std::move(rcfg));
+    auto runner = std::make_shared<vision::CameraRunner>(std::move(rcfg));
+    {
+      std::lock_guard lock(runner_mu_);
+      runner_ = runner;
+    }
     pipeline_initialized_.store(true, std::memory_order_release);
-    runner_->SetOnConnectionEvent(
+    runner->SetOnConnectionEvent(
         [weak](vision::ConnectionState state, std::string_view reason) {
           if (auto self = weak.lock()) {
             self->ReportConnection(state, reason);
           }
         });
-    runner_->SetOnFrameUpdate([weak](const vision::CameraRunnerUpdate& u) {
-      if (auto self = weak.lock()) {
-        self->OnRunnerFrameUpdate(u);
-      }
-    });
+    const std::weak_ptr<vision::VisionPipeline> weak_pipeline =
+        runner->pipeline();
+    runner->SetOnFrameUpdate(
+        [weak, weak_pipeline](const vision::CameraRunnerUpdate& u) {
+          if (auto self = weak.lock()) {
+            self->OnRunnerFrameUpdate(u, weak_pipeline);
+          }
+        });
   }
 
   void Work() {
@@ -2516,7 +2542,11 @@ struct CameraNode::Impl {
       }
     } exit_guard{this};
 
-    auto runner = runner_;
+    std::shared_ptr<vision::CameraRunner> runner;
+    {
+      std::lock_guard lock(runner_mu_);
+      runner = runner_;
+    }
     if (!runner) return;
 
     std::int64_t serviced_ns = -1;
@@ -2723,6 +2753,7 @@ struct CameraNode::Impl {
   std::vector<DirectTagObs> direct_obs_;
 
   bool manual_recorded_{false};
+  std::mutex runner_mu_;
   std::shared_ptr<vision::CameraRunner> runner_;
   std::uint64_t readout_ns_{0};
   std::int64_t frame_timeout_ns_{vision::kStaleFrameThresholdNs};

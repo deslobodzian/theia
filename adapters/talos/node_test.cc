@@ -1990,6 +1990,7 @@ TEST(TalosCameraNodeTest, BadParameterFailsConstruction) {
   };
   const std::vector<Row> rows = {
       {".camera", "latency_offset_us", "-1.0"},
+      {".camera", "latency_offset_us", "500001.0"},
       {".camera", "latency_offset_us", "1000000.0"},
       {".camera", "sim_timestamp_lag_us", "nan"},
       {".camera", "sim_timestamp_lag_us", "1000000.0"},
@@ -3701,6 +3702,30 @@ TEST(TalosCameraNodeTest,
   ASSERT_TRUE(st_ok.has_value());
   EXPECT_TRUE(st_ok->healthy());
   EXPECT_GE(st_ok->stall_count(), 1u);
+}
+
+TEST(TalosCameraNodeTest, FoldingCameraModelFailsConstruction) {
+  {
+    auto sim = MakeSim(/*rasterize=*/false,
+                       "distortion_model = \"brown_conrady\"\n"
+                       "k1 = -2.0\n"
+                       "k2 = -2.0\n");
+    EXPECT_THROW(sim.add<CameraNode>("front_left_camera"),
+                 std::invalid_argument);
+  }
+  {
+    auto sim = MakeSim(/*rasterize=*/false,
+                       "distortion_model = \"kannala_brandt\"\n"
+                       "k1 = -5.0\n");
+    EXPECT_THROW(sim.add<CameraNode>("front_left_camera"),
+                 std::invalid_argument);
+  }
+}
+
+TEST(TalosCameraNodeTest, LatencyOffsetAtExactMaxBoundConstructs) {
+  auto sim = MakeSim(/*rasterize=*/false, "latency_offset_us = 500000.0\n");
+  auto& cam = sim.add<CameraNode>("front_left_camera");
+  EXPECT_EQ(cam.latency_offset_ns(), 500'000'000ULL);
 }
 
 }  // namespace
