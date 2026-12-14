@@ -117,4 +117,16 @@ inline std::string SanitizeTopicSegment(std::string_view raw) {
   return out.empty() ? std::string(kDefaultCameraTopicSlug) : out;
 }
 
+// Lowercases ASCII A-Z characters without locale dependency (used for hex
+// field layout hash normalization).
+inline std::string ToLowerAscii(std::string_view input) {
+  std::string out(input);
+  for (char& ch : out) {
+    if (ch >= 'A' && ch <= 'Z') {
+      ch = static_cast<char>(ch - 'A' + 'a');
+    }
+  }
+  return out;
+}
+
 }  // namespace theia

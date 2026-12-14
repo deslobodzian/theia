@@ -25,6 +25,12 @@
 
 namespace wpi {
 
+class RobotBase {
+ public:
+  inline static bool g_is_simulation = false;
+  static bool IsSimulation() noexcept { return g_is_simulation; }
+};
+
 namespace util {
 
 struct empty_array_t {};
@@ -454,12 +460,35 @@ class IntegerSubscriber {
   int64_t def_{0};
 };
 
+class IntegerPublisher {
+ public:
+  IntegerPublisher() = default;
+  IntegerPublisher(std::shared_ptr<MockNtState> state, std::string name)
+      : state_(std::move(state)), name_(std::move(name)) {}
+  IntegerPublisher(const IntegerPublisher&) = delete;
+  IntegerPublisher& operator=(const IntegerPublisher&) = delete;
+  IntegerPublisher(IntegerPublisher&&) = default;
+  IntegerPublisher& operator=(IntegerPublisher&&) = default;
+
+  void Set(int64_t value) {
+    if (state_) state_->ints[name_] = value;
+  }
+
+ private:
+  std::shared_ptr<MockNtState> state_;
+  std::string name_;
+};
+
 class IntegerTopic {
  public:
   IntegerTopic(std::shared_ptr<MockNtState> state, std::string name)
       : state_(std::move(state)), name_(std::move(name)) {}
   IntegerSubscriber Subscribe(int64_t def) {
     return IntegerSubscriber{state_, name_, def};
+  }
+  IntegerPublisher Publish(const PubSubOptions& opts = {}) {
+    if (state_) state_->pub_options[name_] = opts;
+    return IntegerPublisher{state_, name_};
   }
 
  private:
@@ -490,12 +519,35 @@ class BooleanSubscriber {
   bool def_{false};
 };
 
+class BooleanPublisher {
+ public:
+  BooleanPublisher() = default;
+  BooleanPublisher(std::shared_ptr<MockNtState> state, std::string name)
+      : state_(std::move(state)), name_(std::move(name)) {}
+  BooleanPublisher(const BooleanPublisher&) = delete;
+  BooleanPublisher& operator=(const BooleanPublisher&) = delete;
+  BooleanPublisher(BooleanPublisher&&) = default;
+  BooleanPublisher& operator=(BooleanPublisher&&) = default;
+
+  void Set(bool value) {
+    if (state_) state_->bools[name_] = value;
+  }
+
+ private:
+  std::shared_ptr<MockNtState> state_;
+  std::string name_;
+};
+
 class BooleanTopic {
  public:
   BooleanTopic(std::shared_ptr<MockNtState> state, std::string name)
       : state_(std::move(state)), name_(std::move(name)) {}
   BooleanSubscriber Subscribe(bool def) {
     return BooleanSubscriber{state_, name_, def};
+  }
+  BooleanPublisher Publish(const PubSubOptions& opts = {}) {
+    if (state_) state_->pub_options[name_] = opts;
+    return BooleanPublisher{state_, name_};
   }
 
  private:
@@ -526,12 +578,35 @@ class DoubleSubscriber {
   double def_{0.0};
 };
 
+class DoublePublisher {
+ public:
+  DoublePublisher() = default;
+  DoublePublisher(std::shared_ptr<MockNtState> state, std::string name)
+      : state_(std::move(state)), name_(std::move(name)) {}
+  DoublePublisher(const DoublePublisher&) = delete;
+  DoublePublisher& operator=(const DoublePublisher&) = delete;
+  DoublePublisher(DoublePublisher&&) = default;
+  DoublePublisher& operator=(DoublePublisher&&) = default;
+
+  void Set(double value) {
+    if (state_) state_->doubles[name_] = value;
+  }
+
+ private:
+  std::shared_ptr<MockNtState> state_;
+  std::string name_;
+};
+
 class DoubleTopic {
  public:
   DoubleTopic(std::shared_ptr<MockNtState> state, std::string name)
       : state_(std::move(state)), name_(std::move(name)) {}
   DoubleSubscriber Subscribe(double def) {
     return DoubleSubscriber{state_, name_, def};
+  }
+  DoublePublisher Publish(const PubSubOptions& opts = {}) {
+    if (state_) state_->pub_options[name_] = opts;
+    return DoublePublisher{state_, name_};
   }
 
  private:
@@ -564,12 +639,35 @@ class StringSubscriber {
   std::string def_;
 };
 
+class StringPublisher {
+ public:
+  StringPublisher() = default;
+  StringPublisher(std::shared_ptr<MockNtState> state, std::string name)
+      : state_(std::move(state)), name_(std::move(name)) {}
+  StringPublisher(const StringPublisher&) = delete;
+  StringPublisher& operator=(const StringPublisher&) = delete;
+  StringPublisher(StringPublisher&&) = default;
+  StringPublisher& operator=(StringPublisher&&) = default;
+
+  void Set(std::string_view value) {
+    if (state_) state_->strings[name_] = std::string(value);
+  }
+
+ private:
+  std::shared_ptr<MockNtState> state_;
+  std::string name_;
+};
+
 class StringTopic {
  public:
   StringTopic(std::shared_ptr<MockNtState> state, std::string name)
       : state_(std::move(state)), name_(std::move(name)) {}
   StringSubscriber Subscribe(std::string_view def) {
     return StringSubscriber{state_, name_, std::string(def)};
+  }
+  StringPublisher Publish(const PubSubOptions& opts = {}) {
+    if (state_) state_->pub_options[name_] = opts;
+    return StringPublisher{state_, name_};
   }
 
  private:

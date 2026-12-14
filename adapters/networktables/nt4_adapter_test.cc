@@ -3678,5 +3678,557 @@ TEST(Nt4AdapterTest, SimRobotPoseSubscribesOnlyInDemoModeAndDecodesPose3dAnd2d) 
   }
 }
 
+
+TEST(Nt4WireTest, TeamNumberBoundsPrefixNormalizationAndArrayHints) {
+  EXPECT_EQ(TeamNumberToRoboRioIp(1), "10.0.1.2");
+  EXPECT_EQ(TeamNumberToRoboRioIp(25599), "10.255.99.2");
+  EXPECT_EQ(TeamNumberToRoboRioIp(25600), "127.0.0.1");
+  EXPECT_EQ(TeamNumberToRoboRioIp(99999), "127.0.0.1");
+  EXPECT_EQ(TeamNumberToRoboRioIp(-5), "127.0.0.1");
+
+  EXPECT_EQ(NormalizeNt4TablePrefix(""), "/vision");
+  EXPECT_EQ(NormalizeNt4TablePrefix("/"), "/vision");
+  EXPECT_EQ(NormalizeNt4TablePrefix("///"), "/vision");
+  EXPECT_EQ(NormalizeNt4TablePrefix("vision/"), "/vision");
+  EXPECT_EQ(NormalizeNt4TablePrefix("//custom/sub///"), "/custom/sub");
+
+  NetworkTablesConfig cfg;
+  cfg.enabled = false;
+  cfg.table_prefix = "///custom///";
+  NetworkTablesAdapter adapter(cfg);
+  EXPECT_EQ(adapter.GetConfig().table_prefix, "/custom");
+
+  cfg.table_prefix = "///";
+  adapter.Reconfigure(cfg);
+  EXPECT_EQ(adapter.GetConfig().table_prefix, "/vision");
+
+  // MpReader respects hint_type_id for kBooleanArray (empty & non-empty) and
+  // kDoubleArray even when elements are msgpack integers.
+  {
+    Nt4BinaryFrame bframe{7, 100, static_cast<int32_t>(Nt4TypeId::kBooleanArray),
+                          std::vector<bool>{true, false, true}};
+    Nt4BinaryFrame bempty{8, 101, static_cast<int32_t>(Nt4TypeId::kBooleanArray),
+                          std::vector<bool>{}};
+    auto raw = EncodeNt4DataFrame(bframe);
+    auto raw2 = EncodeNt4DataFrame(bempty);
+    raw.insert(raw.end(), raw2.begin(), raw2.end());
+
+    std::vector<Nt4BinaryFrame> decoded;
+    ASSERT_TRUE(DecodeNt4DataFrames(raw.data(), raw.size(), decoded));
+    ASSERT_EQ(decoded.size(), 2u);
+    ASSERT_TRUE(std::holds_alternative<std::vector<bool>>(decoded[0].value));
+    EXPECT_EQ(std::get<std::vector<bool>>(decoded[0].value),
+              (std::vector<bool>{true, false, true}));
+    ASSERT_TRUE(std::holds_alternative<std::vector<bool>>(decoded[1].value));
+    EXPECT_TRUE(std::get<std::vector<bool>>(decoded[1].value).empty());
+  }
+  {
+    // Hand-craft a kDoubleArray frame whose msgpack array elements are fixints
+    // [1, 2]: MpReader must decode them as std::vector<double> via hint_type_id.
+    std::vector<uint8_t> mp = {
+        0x94u,  // 4-element frame
+        0x09u,  // topic_id = 9
+        0x64u,  // timestamp_us = 100
+        static_cast<uint8_t>(Nt4TypeId::kDoubleArray),
+        0x92u,  // 2-element array
+        0x01u,  // fixint 1
+        0x02u,  // fixint 2
+    };
+    std::vector<Nt4BinaryFrame> decoded;
+    ASSERT_TRUE(DecodeNt4DataFrames(mp.data(), mp.size(), decoded));
+    ASSERT_EQ(decoded.size(), 1u);
+    ASSERT_TRUE(std::holds_alternative<std::vector<double>>(decoded[0].value));
+    const auto& vals = std::get<std::vector<double>>(decoded[0].value);
+    ASSERT_EQ(vals.size(), 2u);
+    EXPECT_DOUBLE_EQ(vals[0], 1.0);
+    EXPECT_DOUBLE_EQ(vals[1], 2.0);
+  }
+}
+
+TEST(Nt4AdapterTest, ReconfigureSendsGracefulUnpublishAndFreshWsKey) {
+  int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(listen_fd, 0);
+  int one = 1;
+  ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  ASSERT_EQ(::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)),
+            0);
+  socklen_t alen = sizeof(addr);
+  ASSERT_EQ(::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &alen),
+            0);
+  const uint16_t port = ntohs(addr.sin_port);
+  ASSERT_EQ(::listen(listen_fd, 4), 0);
+  MakeNonBlocking(listen_fd);
+
+  std::atomic<bool> stop_server{false};
+  std::mutex mu;
+  std::vector<std::string> seen_ws_keys;
+  int first_conn_unpublishes = 0;
+  int connections = 0;
+  bool first_conn_ready = false;
+
+  std::thread server_thread([&]() {
+    while (!stop_server.load(std::memory_order_acquire)) {
+      int cfd = ::accept(listen_fd, nullptr, nullptr);
+      if (cfd < 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        continue;
+      }
+      timeval tv{.tv_sec = 0, .tv_usec = 100000};
+      ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+      std::string req;
+      char hbuf[1024];
+      while (req.find("\r\n\r\n") == std::string::npos) {
+        const ssize_t n = ::recv(cfd, hbuf, sizeof(hbuf), 0);
+        if (n <= 0) break;
+        req.append(hbuf, static_cast<size_t>(n));
+      }
+      const auto kpos = req.find("Sec-WebSocket-Key: ");
+      if (kpos == std::string::npos) {
+        ::close(cfd);
+        continue;
+      }
+      const auto kend = req.find("\r\n", kpos);
+      const std::string key = req.substr(kpos + 19, kend - (kpos + 19));
+      int conn_idx = 0;
+      {
+        std::lock_guard lk(mu);
+        seen_ws_keys.push_back(key);
+        conn_idx = connections++;
+      }
+      const std::string accept_key = ComputeWebSocketAcceptKey(key);
+      const std::string resp =
+          "HTTP/1.1 101 Switching Protocols\r\n"
+          "Upgrade: websocket\r\n"
+          "Connection: Upgrade\r\n"
+          "Sec-WebSocket-Accept: " +
+          accept_key + "\r\n\r\n";
+      (void)SendAllTestSocket(cfd, reinterpret_cast<const uint8_t*>(resp.data()),
+                              resp.size());
+
+      std::vector<uint8_t> rx;
+      uint8_t buf[4096];
+      while (!stop_server.load(std::memory_order_acquire)) {
+        const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+        if (n == 0) break;
+        if (n < 0) {
+          if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+            continue;
+          }
+          break;
+        }
+        rx.insert(rx.end(), buf, buf + n);
+        WsFrame wf;
+        while (TryDecodeWsFrame(rx, wf)) {
+          if (wf.opcode == WsOpcode::kText) {
+            auto arr = nlohmann::json::parse(
+                std::string(wf.payload.begin(), wf.payload.end()), nullptr,
+                false);
+            if (arr.is_array()) {
+              std::lock_guard lk(mu);
+              for (const auto& item : arr) {
+                const auto method = item.value("method", std::string());
+                if (conn_idx == 0 && method == "publish") {
+                  first_conn_ready = true;
+                } else if (conn_idx == 0 && method == "unpublish") {
+                  first_conn_unpublishes++;
+                }
+              }
+            }
+          } else if (wf.opcode == WsOpcode::kClose) {
+            goto close_conn;
+          }
+        }
+      }
+    close_conn:
+      ::close(cfd);
+    }
+  });
+
+  NetworkTablesConfig cfg;
+  cfg.server_host = "127.0.0.1";
+  cfg.server_port = port;
+  cfg.reconnect_interval_ms = 50;
+  NetworkTablesAdapter adapter(cfg);
+  MockServerGuard guard{stop_server, listen_fd, server_thread, &adapter};
+  adapter.Start();
+
+  for (int i = 0; i < 100; ++i) {
+    {
+      std::lock_guard lk(mu);
+      if (first_conn_ready) break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  {
+    std::lock_guard lk(mu);
+    ASSERT_TRUE(first_conn_ready);
+  }
+
+  // Reconfigure must emit graceful "unpublish" for non-retained topics
+  // (/demo, /replay, /source) before closing socket, and reconnect with a
+  // newly generated random Sec-WebSocket-Key.
+  cfg.table_prefix = "/vision2";
+  adapter.Reconfigure(cfg);
+
+  for (int i = 0; i < 100; ++i) {
+    {
+      std::lock_guard lk(mu);
+      if (connections >= 2 && first_conn_unpublishes > 0) break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  std::lock_guard lk(mu);
+  EXPECT_GE(first_conn_unpublishes, 3)
+      << "Reconfigure() must unpublish active non-retained topics before drop";
+  ASSERT_GE(seen_ws_keys.size(), 2u);
+  EXPECT_NE(seen_ws_keys[0], seen_ws_keys[1])
+      << "Each WebSocket handshake must use a fresh random Sec-WebSocket-Key";
+  EXPECT_NE(seen_ws_keys[0], "dmlzaW9uLW50NC1jbGllbnQ=");
+}
+
+TEST(Nt4AdapterTest, HealthLeakNumericTrustGatesAndRfc6455RttValidation) {
+  int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(listen_fd, 0);
+  int one = 1;
+  ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  ASSERT_EQ(::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)),
+            0);
+  socklen_t alen = sizeof(addr);
+  ASSERT_EQ(::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &alen),
+            0);
+  const uint16_t port = ntohs(addr.sin_port);
+  ASSERT_EQ(::listen(listen_fd, 4), 0);
+  MakeNonBlocking(listen_fd);
+
+  std::atomic<bool> stop_server{false};
+  std::atomic<int64_t> fake_now_ns{10'000'000'000LL};
+  std::atomic<bool> send_bad_rtt{true};
+  std::mutex mu;
+  int conn_attempt = 0;
+  int masked_disconnects = 0;
+  std::map<int32_t, std::string> pub_names;
+  bool latest_healthy = true;
+  int healthy_updates = 0;
+  std::vector<VisionObservationWire> cam_obs;
+  std::vector<VisionObservationWire> fused_obs;
+
+  std::thread server_thread([&]() {
+    while (!stop_server.load(std::memory_order_acquire)) {
+      int cfd = ::accept(listen_fd, nullptr, nullptr);
+      if (cfd < 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        continue;
+      }
+      timeval tv{.tv_sec = 0, .tv_usec = 80000};
+      ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+      std::string req;
+      char hbuf[1024];
+      while (req.find("\r\n\r\n") == std::string::npos) {
+        const ssize_t n = ::recv(cfd, hbuf, sizeof(hbuf), 0);
+        if (n <= 0) break;
+        req.append(hbuf, static_cast<size_t>(n));
+      }
+      const auto kpos = req.find("Sec-WebSocket-Key: ");
+      if (kpos == std::string::npos) {
+        ::close(cfd);
+        continue;
+      }
+      const auto kend = req.find("\r\n", kpos);
+      const std::string key = req.substr(kpos + 19, kend - (kpos + 19));
+      const std::string accept_key = ComputeWebSocketAcceptKey(key);
+      int idx = 0;
+      {
+        std::lock_guard lk(mu);
+        idx = conn_attempt++;
+      }
+
+      if (idx == 0) {
+        // Attempt 0: HTTP 200 containing "101" in an unrelated header MUST be
+        // rejected (only HTTP/1.1 101 status line is valid).
+        const std::string bad_resp =
+            "HTTP/1.1 200 OK\r\n"
+            "X-Fake-Code: 101\r\n"
+            "Sec-WebSocket-Accept: " +
+            accept_key + "\r\n\r\n";
+        (void)SendAllTestSocket(
+            cfd, reinterpret_cast<const uint8_t*>(bad_resp.data()),
+            bad_resp.size());
+        ::close(cfd);
+        continue;
+      }
+
+      const std::string resp =
+          "HTTP/1.1 101 Switching Protocols\r\n"
+          "Upgrade: websocket\r\n"
+          "Connection: Upgrade\r\n"
+          "Sec-WebSocket-Accept: " +
+          accept_key + "\r\n\r\n";
+      (void)SendAllTestSocket(cfd, reinterpret_cast<const uint8_t*>(resp.data()),
+                              resp.size());
+
+      if (idx == 1) {
+        // Attempt 1: RFC 6455 §5.1 masked server-to-client frame MUST be
+        // rejected with immediate disconnect.
+        const std::string txt = "[]";
+        auto masked_ws = EncodeWsFrame(
+            WsOpcode::kText, reinterpret_cast<const uint8_t*>(txt.data()),
+            txt.size(), /*masked=*/true);
+        (void)SendAllTestSocket(cfd, masked_ws.data(), masked_ws.size());
+        uint8_t buf[256];
+        while (!stop_server.load(std::memory_order_acquire)) {
+          const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+          if (n == 0) {
+            std::lock_guard lk(mu);
+            masked_disconnects++;
+            break;
+          }
+          if (n < 0 && errno != EINTR && errno != EAGAIN &&
+              errno != EWOULDBLOCK) {
+            std::lock_guard lk(mu);
+            masked_disconnects++;
+            break;
+          }
+        }
+        ::close(cfd);
+        continue;
+      }
+
+      // Attempt 2: normal connection verifying malformed RTT pongs, health
+      // leak, numeric/trust gates, and Tag 0 padding.
+      std::vector<uint8_t> rx;
+      uint8_t buf[4096];
+      while (!stop_server.load(std::memory_order_acquire)) {
+        const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+        if (n == 0) break;
+        if (n < 0) {
+          if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+            continue;
+          }
+          break;
+        }
+        rx.insert(rx.end(), buf, buf + n);
+        WsFrame wf;
+        while (TryDecodeWsFrame(rx, wf)) {
+          if (wf.opcode == WsOpcode::kText) {
+            auto arr = nlohmann::json::parse(
+                std::string(wf.payload.begin(), wf.payload.end()), nullptr,
+                false);
+            if (arr.is_array()) {
+              std::lock_guard lk(mu);
+              for (const auto& item : arr) {
+                if (item.value("method", "") == "publish" &&
+                    item.contains("params")) {
+                  pub_names[item["params"].value("pubuid", 0)] =
+                      item["params"].value("name", "");
+                }
+              }
+            }
+          } else if (wf.opcode == WsOpcode::kBinary) {
+            std::vector<Nt4BinaryFrame> dfs;
+            if (!DecodeNt4DataFrames(wf.payload.data(), wf.payload.size(), dfs)) {
+              continue;
+            }
+            for (const auto& df : dfs) {
+              if (df.topic_id == kNt4RttSyncTopicId &&
+                  std::holds_alternative<int64_t>(df.value)) {
+                const int64_t client_tx = std::get<int64_t>(df.value);
+                Nt4BinaryFrame pong;
+                pong.topic_id = kNt4RttSyncTopicId;
+                pong.type_id = static_cast<int32_t>(Nt4TypeId::kInt);
+                if (send_bad_rtt.load(std::memory_order_acquire)) {
+                  // Malformed future client_tx_us (> rx_us) & non-positive
+                  // server timestamp MUST be discarded.
+                  pong.timestamp_us = 500'000LL;
+                  pong.value = client_tx + 5'000'000LL;
+                } else {
+                  pong.timestamp_us = client_tx + 1'000'000LL;
+                  pong.value = client_tx;
+                }
+                auto mp = EncodeNt4DataFrame(pong);
+                auto ws = EncodeWsFrame(WsOpcode::kBinary, mp.data(), mp.size(),
+                                        false);
+                (void)SendAllTestSocket(cfd, ws.data(), ws.size());
+              } else {
+                std::lock_guard lk(mu);
+                const auto it = pub_names.find(static_cast<int32_t>(df.topic_id));
+                if (it == pub_names.end()) continue;
+                if (it->second == "/vision/healthy" &&
+                    std::holds_alternative<bool>(df.value)) {
+                  latest_healthy = std::get<bool>(df.value);
+                  healthy_updates++;
+                } else if (it->second == "/vision/cam0/observation" &&
+                           std::holds_alternative<std::vector<uint8_t>>(
+                               df.value)) {
+                  const auto& raw = std::get<std::vector<uint8_t>>(df.value);
+                  if (auto o = DecodeWpilibVisionObservationStruct(raw.data(),
+                                                                   raw.size())) {
+                    cam_obs.push_back(*o);
+                  }
+                } else if (it->second == "/vision/fused/observation" &&
+                           std::holds_alternative<std::vector<uint8_t>>(
+                               df.value)) {
+                  const auto& raw = std::get<std::vector<uint8_t>>(df.value);
+                  if (auto o = DecodeWpilibVisionObservationStruct(raw.data(),
+                                                                   raw.size())) {
+                    fused_obs.push_back(*o);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      ::close(cfd);
+    }
+  });
+
+  NetworkTablesConfig cfg;
+  cfg.server_host = "127.0.0.1";
+  cfg.server_port = port;
+  cfg.reconnect_interval_ms = 50;
+  cfg.clock_fn = [&]() { return fake_now_ns.load(std::memory_order_acquire); };
+  NetworkTablesAdapter adapter(cfg);
+  MockServerGuard guard{stop_server, listen_fd, server_thread, &adapter};
+  adapter.Start();
+
+  // Wait until attempt 2 connects (proving attempt 0's HTTP 200 and attempt 1's
+  // masked server frame were both rejected).
+  for (int i = 0; i < 120; ++i) {
+    fake_now_ns.fetch_add(20'000'000LL, std::memory_order_acq_rel);
+    {
+      std::lock_guard lk(mu);
+      if (conn_attempt >= 3 && adapter.is_connected()) break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  {
+    std::lock_guard lk(mu);
+    ASSERT_GE(conn_attempt, 3);
+    EXPECT_EQ(masked_disconnects, 1);
+  }
+  // While server replies with malformed RTT pongs, clock_synced() MUST stay false.
+  for (int i = 0; i < 10; ++i) {
+    fake_now_ns.fetch_add(25'000'000LL, std::memory_order_acq_rel);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  EXPECT_FALSE(adapter.clock_synced());
+
+  // Switch to valid RTT replies -> clock_synced() becomes true.
+  send_bad_rtt.store(false, std::memory_order_release);
+  for (int i = 0; i < 100 && !adapter.clock_synced(); ++i) {
+    fake_now_ns.fetch_add(25'000'000LL, std::memory_order_acq_rel);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  ASSERT_TRUE(adapter.clock_synced());
+
+  // 1. Health leak check: establish healthy roster with cam0, then publish a
+  //    frame with result.success=true and status.healthy=false -> /vision/healthy
+  //    MUST transition to false.
+  adapter.SetCameraHealthSets({}, {}, {"cam0"});
+  FrameResult fr_unhealthy;
+  fr_unhealthy.camera_name = "cam0";
+  fr_unhealthy.capture_time_ns = fake_now_ns.load(std::memory_order_acquire);
+  fr_unhealthy.success = true;
+  CameraTelemetry tel_bad;
+  tel_bad.healthy = false;
+  adapter.PublishFrame(fr_unhealthy, tel_bad);
+  for (int i = 0; i < 60; ++i) {
+    {
+      std::lock_guard lk(mu);
+      if (!latest_healthy) break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  {
+    std::lock_guard lk(mu);
+    EXPECT_FALSE(latest_healthy)
+        << "status.healthy=false must erase camera from valid_extrinsics_cameras_";
+  }
+
+  // 2. Numeric & pose_trust publication gates + Tag 0 padding (-1 trailing).
+  CameraTelemetry tel_ok;
+  tel_ok.healthy = true;
+
+  // 2a. Untrusted pose_trust ("uncalibrated") MUST gate obs.valid = false.
+  FrameResult fr_untrusted;
+  fr_untrusted.camera_name = "cam0";
+  fr_untrusted.capture_time_ns = fake_now_ns.fetch_add(10'000'000LL);
+  fr_untrusted.success = true;
+  fr_untrusted.pose.valid = true;
+  fr_untrusted.pose.pose_3d = Pose3d{1.0, 2.0, 0.0, 1.0, 0.0, 0.0, 0.0};
+  fr_untrusted.pose.x_std_m = 0.05;
+  fr_untrusted.pose.y_std_m = 0.05;
+  fr_untrusted.pose.yaw_std_rad = 0.02;
+  fr_untrusted.pose.tag_count = 1;
+  fr_untrusted.pose_trust = "uncalibrated";
+  adapter.PublishFrame(fr_untrusted, tel_ok);
+
+  // 2b. NaN pose / non-positive stddev MUST gate obs.valid = false.
+  FrameResult fr_nan = fr_untrusted;
+  fr_nan.capture_time_ns = fake_now_ns.fetch_add(10'000'000LL);
+  fr_nan.pose_trust = "multi_tag";
+  fr_nan.pose.pose_3d.x_m = std::numeric_limits<double>::quiet_NaN();
+  adapter.PublishFrame(fr_nan, tel_ok);
+
+  // 2c. Valid Tag 0 observation MUST publish obs.valid = true with tag_ids[0]=0
+  //     and trailing unused slots padded with -1.
+  FrameResult fr_tag0 = fr_untrusted;
+  fr_tag0.capture_time_ns = fake_now_ns.fetch_add(10'000'000LL);
+  fr_tag0.pose_trust = "single_tag_low_trust";
+  TagDetection td0;
+  td0.tag_id = 0;
+  td0.valid = true;
+  fr_tag0.tags.push_back(td0);
+  adapter.PublishFrame(fr_tag0, tel_ok);
+
+  // 2d. Fused pose with NaN stddev MUST gate obs.valid = false; valid Tag 0
+  //     fused pose MUST publish valid = true with -1 padding.
+  FusedPoseUpdate fused_bad;
+  fused_bad.valid = true;
+  fused_bad.timestamp_ns = fake_now_ns.fetch_add(10'000'000LL);
+  fused_bad.pose_3d = Pose3d{2.0, 3.0, 0.0, 1.0, 0.0, 0.0, 0.0};
+  fused_bad.x_std_m = 0.0;  // Non-positive stddev
+  fused_bad.y_std_m = 0.05;
+  fused_bad.yaw_std_rad = 0.02;
+  fused_bad.tag_count = 1;
+  fused_bad.tag_ids = {0};
+  adapter.PublishFusedPose(fused_bad);
+
+  FusedPoseUpdate fused_ok = fused_bad;
+  fused_ok.timestamp_ns = fake_now_ns.fetch_add(10'000'000LL);
+  fused_ok.x_std_m = 0.04;
+  adapter.PublishFusedPose(fused_ok);
+
+  for (int i = 0; i < 80; ++i) {
+    {
+      std::lock_guard lk(mu);
+      if (cam_obs.size() >= 4u && fused_obs.size() >= 2u) break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+
+  std::lock_guard lk(mu);
+  ASSERT_GE(cam_obs.size(), 4u);
+  EXPECT_FALSE(cam_obs[1].valid) << "uncalibrated pose_trust must not be valid";
+  EXPECT_FALSE(cam_obs[2].valid) << "NaN pose must not be valid";
+  EXPECT_TRUE(cam_obs[3].valid);
+  EXPECT_EQ(cam_obs[3].tag_ids[0], 0);
+  EXPECT_EQ(cam_obs[3].tag_ids[1], -1);
+
+  ASSERT_GE(fused_obs.size(), 2u);
+  EXPECT_FALSE(fused_obs[0].valid) << "non-positive stddev must not be valid";
+  EXPECT_TRUE(fused_obs[1].valid);
+  EXPECT_EQ(fused_obs[1].tag_ids[0], 0);
+  EXPECT_EQ(fused_obs[1].tag_ids[1], -1);
+}
+
 }  // namespace
 }  // namespace vision::nt4

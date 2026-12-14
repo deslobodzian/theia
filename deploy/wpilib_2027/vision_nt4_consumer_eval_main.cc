@@ -88,7 +88,7 @@ int main() {
         {"heartbeat_alive", consumer.IsHeartbeatAlive(now_ns)},
         {"latest_heartbeat", consumer.LatestHeartbeat()},
         {"live_source", consumer.IsLiveSource()},
-        {"healthy", consumer.IsHealthy()},
+        {"healthy", consumer.IsHealthy(now_ns)},
     });
   }
 

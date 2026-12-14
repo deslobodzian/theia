@@ -24,6 +24,14 @@ cc_library(
     hdrs = ["tests/wpilib_2027_test_shim.hpp"],
 )
 
+cc_library(
+    name = "wpilib_2027_wpi_headers_shim",
+    testonly = True,
+    hdrs = glob(["tests/wpi_shim/wpi/**/*.hpp"]),
+    strip_include_prefix = "tests/wpi_shim",
+    deps = [":wpilib_2027_test_shim"],
+)
+
 cc_test(
     name = "theialib_test",
     size = "small",
@@ -37,6 +45,26 @@ cc_test(
         ":theialib_headers",
         ":wpilib_2027_test_shim",
         "//adapters/networktables:nt4_wire",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "swerve_vision_subsystem_test",
+    size = "small",
+    srcs = [
+        "examples/SwerveVisionSubsystem.hpp",
+        "tests/swerve_vision_subsystem_test.cc",
+    ],
+    copts = [
+        "-std=c++23",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    deps = [
+        ":theialib_headers",
+        ":wpilib_2027_wpi_headers_shim",
         "@googletest//:gtest_main",
     ],
 )

@@ -37,7 +37,7 @@ enum class Nt4TypeId : int32_t {
 
 using Nt4Value =
     std::variant<bool, double, int64_t, float, std::string,
-                 std::vector<uint8_t>, std::vector<double>,
+                 std::vector<uint8_t>, std::vector<bool>, std::vector<double>,
                  std::vector<int64_t>, std::vector<std::string>>;
 
 struct Nt4BinaryFrame {
@@ -51,8 +51,17 @@ struct Nt4BinaryFrame {
 std::string ComputeWebSocketAcceptKey(std::string_view client_key);
 std::string Base64Encode(const uint8_t* data, size_t len);
 
-// Converts FRC team number (e.g. 5687) to standard RoboRIO IP ("10.56.87.2").
+// Maximum valid FRC team number representable in 10.TE.AM.2 IPv4 octets
+// (TE <= 255, AM <= 99).
+inline constexpr int kMaxFrcTeamNumber = 25599;
+
+// Converts FRC team number (1..25599, e.g. 5687) to RoboRIO IP ("10.56.87.2").
+// Out-of-range values fail closed to "127.0.0.1".
 std::string TeamNumberToRoboRioIp(int team_number);
+
+// Normalizes an NT4 table prefix to a single leading '/' and no trailing '/'.
+// Empty or slash-only inputs fall back to "/vision".
+std::string NormalizeNt4TablePrefix(std::string_view raw);
 
 // Sanitizes a camera name or identifier into a safe NT4 topic path segment
 // containing only [a-zA-Z0-9_-] (no spaces or slashes).
@@ -106,7 +115,9 @@ struct VisionObservationWire {
   double std_yaw_rad{0.0};
   double ambiguity{0.0};
   int32_t tag_count{0};
-  std::array<int32_t, kVisionObservationMaxTags> tag_ids{};
+  // Unused trailing slots are padded with -1 so valid AprilTag ID 0 is unambiguous.
+  std::array<int32_t, kVisionObservationMaxTags> tag_ids{-1, -1, -1, -1,
+                                                         -1, -1, -1, -1};
   bool valid{false};
   ObservationSource source{ObservationSource::kLive};
 };

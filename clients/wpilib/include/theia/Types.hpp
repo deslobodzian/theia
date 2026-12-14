@@ -1,8 +1,10 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -32,6 +34,10 @@ inline constexpr int64_t kDefaultMaxFutureSkewMs = 50;
 inline constexpr double kDefaultMinXyStdM = 0.01;
 // Minimum heading standard deviation floor (radians).
 inline constexpr double kDefaultMinYawStdRad = 0.005;
+// Default multiplier applied to max(std_x_m, std_y_m) for 3D pose estimators.
+inline constexpr double kDefaultZStdScale = 1.0;
+// Minimum Z translation standard deviation floor (meters) for 3D pose estimators.
+inline constexpr double kDefaultMinZStdM = kDefaultMinXyStdM;
 // Maximum accepted IPPE pose ambiguity ratio for single-tag solves.
 inline constexpr double kDefaultMaxSingleTagAmbiguity = 0.25;
 // Maximum accepted |pose_z_m| (meters) to reject airborne or flipped 3D solves
@@ -51,9 +57,13 @@ struct Config {
   int64_t max_future_skew_ms{kDefaultMaxFutureSkewMs};
   // Optional 16-char lowercase hex field layout hash prefix matching
   // `<prefix>/field_layout_hash`. Empty disables layout hash enforcement.
-  std::string expected_layout_hash;
+  std::string expected_layout_hash{};
   double min_xy_std_m{kDefaultMinXyStdM};
   double min_yaw_std_rad{kDefaultMinYawStdRad};
+  // Multiplier and floor used to synthesize the Z standard deviation for 3D
+  // pose estimators (`PoseEstimate::StdDevs3d()`).
+  double z_std_scale{kDefaultZStdScale};
+  double min_z_std_m{kDefaultMinZStdM};
   // When false (default), observations with stddevs below the configured floor
   // are rejected. When true, positive finite stddevs below the floor are
   // clamped up to the floor.
@@ -134,18 +144,33 @@ struct PoseEstimate {
   wpi::math::Pose2d pose2d{};
   wpi::units::second_t timestamp_sec{0.0};
   wpi::util::array<double, kPose2dStdDevCount> std_devs{0.0, 0.0, 0.0};
+  // Synthesized Z translation standard deviation (meters) for 3D pose
+  // estimators, computed from Config::z_std_scale and Config::min_z_std_m.
+  double z_std_m{0.0};
   double ambiguity{0.0};
   int32_t tag_count{0};
   std::vector<int32_t> tag_ids;
   ObservationSource source{ObservationSource::kLive};
   VisionObservation raw{};
 
-  // Conservative 3D standard deviations [x_m, y_m, max(x_m, y_m), yaw_rad]
-  // for WPILib PoseEstimator3d::AddVisionMeasurement().
+  // Returns 3D standard deviations [x_m, y_m, z_m, yaw_rad] for WPILib
+  // PoseEstimator3d::AddVisionMeasurement(). Uses configured `z_std_m` when
+  // positive/finite; otherwise falls back to max(x_m, y_m).
   wpi::util::array<double, kPose3dStdDevCount> StdDevs3d() const noexcept {
-    return wpi::util::array<double, kPose3dStdDevCount>{
-        std_devs[0], std_devs[1], std::max(std_devs[0], std_devs[1]),
-        std_devs[2]};
+    const double eff_z = (std::isfinite(z_std_m) && z_std_m > 0.0)
+                             ? z_std_m
+                             : std::max(std_devs[0], std_devs[1]);
+    return wpi::util::array<double, kPose3dStdDevCount>{std_devs[0], std_devs[1],
+                                                        eff_z, std_devs[2]};
+  }
+
+  // Computes 3D standard deviations with an explicit scale and floor override.
+  wpi::util::array<double, kPose3dStdDevCount> StdDevs3d(
+      double z_std_scale, double min_z_std_m) const noexcept {
+    const double eff_z =
+        std::max(min_z_std_m, z_std_scale * std::max(std_devs[0], std_devs[1]));
+    return wpi::util::array<double, kPose3dStdDevCount>{std_devs[0], std_devs[1],
+                                                        eff_z, std_devs[2]};
   }
 
   constexpr bool IsMultiTag() const noexcept { return tag_count >= 2; }
@@ -191,5 +216,61 @@ struct SystemStatus {
   uint64_t rejected_count{0};
   RejectionReason last_rejection_reason{RejectionReason::kNone};
 };
+
+namespace detail {
+
+// Overflow-safe duration conversions for user-configured millisecond bounds.
+constexpr int64_t SaturatingMsToNs(int64_t ms) noexcept {
+  if (ms >= std::numeric_limits<int64_t>::max() / kNsPerMs) {
+    return std::numeric_limits<int64_t>::max();
+  }
+  if (ms <= std::numeric_limits<int64_t>::min() / kNsPerMs) {
+    return std::numeric_limits<int64_t>::min();
+  }
+  return ms * kNsPerMs;
+}
+
+constexpr int64_t SaturatingMsToUs(int64_t ms) noexcept {
+  if (ms >= std::numeric_limits<int64_t>::max() / kUsPerMs) {
+    return std::numeric_limits<int64_t>::max();
+  }
+  if (ms <= std::numeric_limits<int64_t>::min() / kUsPerMs) {
+    return std::numeric_limits<int64_t>::min();
+  }
+  return ms * kUsPerMs;
+}
+
+// Safely converts a double-valued nanosecond_t to int64_t without UB on
+// non-finite or out-of-range values.
+inline bool TryNanosecondsToInt64(wpi::units::nanosecond_t t,
+                                  int64_t* out_ns) noexcept {
+  const double raw = t.value();
+  // 2^63 is exactly representable in IEEE-754 double; strictly less than 2^63
+  // and >= -2^63 ensures exact conversion to int64_t without UB.
+  constexpr double kMinI64AsDouble = -9223372036854775808.0;
+  constexpr double kMaxI64ExclusiveAsDouble = 9223372036854775808.0;
+  if (!std::isfinite(raw) || raw < kMinI64AsDouble ||
+      raw >= kMaxI64ExclusiveAsDouble) {
+    return false;
+  }
+  *out_ns = static_cast<int64_t>(raw);
+  return true;
+}
+
+inline bool IsObservationSourceAllowedByConfig(
+    ObservationSource source, const Config& config) noexcept {
+  switch (source) {
+    case ObservationSource::kLive:
+      return true;
+    case ObservationSource::kDemo:
+      return config.allow_demo_source;
+    case ObservationSource::kReplay:
+      return config.allow_replay_source;
+    default:
+      return false;
+  }
+}
+
+}  // namespace detail
 
 }  // namespace theia

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <optional>
@@ -20,6 +21,7 @@
 #include <wpi/nt/StringTopic.hpp>
 #include <wpi/nt/StructTopic.hpp>
 #include <wpi/nt/ntcore_cpp.hpp>
+#include <wpi/units/time.hpp>
 #endif
 
 namespace theia {
@@ -33,14 +35,15 @@ class TheiaCamera {
   TheiaCamera() = default;
 
   TheiaCamera(wpi::nt::NetworkTableInstance inst, std::string_view camera_name,
-              std::string_view table_prefix = kDefaultTablePrefix,
-              unsigned int poll_storage = kDefaultPollStorage)
+              Config config)
       : camera_name_(camera_name),
         topic_slug_(SanitizeTopicSegment(camera_name)),
-        topic_prefix_(NormalizeTablePrefix(table_prefix) + "/" + topic_slug_) {
+        topic_prefix_(NormalizeTablePrefix(config.table_prefix) + "/" +
+                      topic_slug_),
+        config_(std::move(config)) {
     wpi::nt::PubSubOptions obs_opts;
     obs_opts.pollStorage =
-        poll_storage > 0u ? poll_storage : kDefaultPollStorage;
+        config_.poll_storage > 0u ? config_.poll_storage : kDefaultPollStorage;
 
     obs_sub_ =
         inst.GetStructTopic<VisionObservation>(topic_prefix_ + "/observation")
@@ -64,6 +67,15 @@ class TheiaCamera {
         inst.GetDoubleTopic(topic_prefix_ + "/ambiguity").Subscribe(0.0);
   }
 
+  TheiaCamera(wpi::nt::NetworkTableInstance inst, std::string_view camera_name,
+              std::string_view table_prefix = kDefaultTablePrefix,
+              unsigned int poll_storage = kDefaultPollStorage)
+      : TheiaCamera(std::move(inst), camera_name,
+                    Config{
+                        .table_prefix = std::string(table_prefix),
+                        .poll_storage = poll_storage,
+                    }) {}
+
   TheiaCamera(const TheiaCamera&) = delete;
   TheiaCamera& operator=(const TheiaCamera&) = delete;
   TheiaCamera(TheiaCamera&&) = default;
@@ -86,31 +98,24 @@ class TheiaCamera {
   // Returns the most recently cached VisionObservation struct (unchecked).
   VisionObservation LatestObservation() const { return obs_sub_.Get(); }
 
-  // Returns the latest VisionObservation only if it passes structural,
-  // finiteness, positive-stddev, ambiguity, quaternion, and known-source
-  // checks; otherwise fails closed with std::nullopt.
+  // Returns the latest VisionObservation only if the camera is healthy and the
+  // observation passes competition safety gates: source lockout (rejecting
+  // kDemo/kReplay unless allowed by Config), structural/finiteness/quaternion
+  // checks, max_pose_z_m, max_single_tag_ambiguity, and stddev floors (clamping
+  // when Config::clamp_std_devs is true). Otherwise fails closed with nullopt.
   std::optional<VisionObservation> LatestValidObservation() const {
-    const VisionObservation obs = obs_sub_.Get();
-    if (!obs.valid || obs.capture_time_us <= 0 || obs.tag_count <= 0 ||
-        !IsKnownObservationSource(obs.source)) {
+    return LatestValidObservationImpl(/*check_time=*/false, 0);
+  }
+
+  // Same as LatestValidObservation(), plus enforces timestamp staleness and
+  // future-skew bounds relative to `now_ns`.
+  std::optional<VisionObservation> LatestValidObservation(
+      wpi::units::nanosecond_t now_ns) const {
+    int64_t now_ns_i64 = 0;
+    if (!detail::TryNanosecondsToInt64(now_ns, &now_ns_i64)) {
       return std::nullopt;
     }
-    if (!std::isfinite(obs.pose_x_m) || !std::isfinite(obs.pose_y_m) ||
-        !std::isfinite(obs.pose_z_m) || !std::isfinite(obs.pose_qw) ||
-        !std::isfinite(obs.pose_qx) || !std::isfinite(obs.pose_qy) ||
-        !std::isfinite(obs.pose_qz) || !std::isfinite(obs.std_x_m) ||
-        !std::isfinite(obs.std_y_m) || !std::isfinite(obs.std_yaw_rad) ||
-        !std::isfinite(obs.ambiguity) || obs.std_x_m <= 0.0 ||
-        obs.std_y_m <= 0.0 || obs.std_yaw_rad <= 0.0 || obs.ambiguity < 0.0) {
-      return std::nullopt;
-    }
-    const double qnorm_sq =
-        obs.pose_qw * obs.pose_qw + obs.pose_qx * obs.pose_qx +
-        obs.pose_qy * obs.pose_qy + obs.pose_qz * obs.pose_qz;
-    if (!std::isfinite(qnorm_sq) || qnorm_sq < kMinQuaternionNormSq) {
-      return std::nullopt;
-    }
-    return obs;
+    return LatestValidObservationImpl(/*check_time=*/true, now_ns_i64);
   }
 
   // Drains queued per-camera VisionObservation updates since the previous call.
@@ -142,9 +147,82 @@ class TheiaCamera {
   }
 
  private:
+  std::optional<VisionObservation> LatestValidObservationImpl(
+      bool check_time, int64_t now_ns) const {
+    if (!IsHealthy()) {
+      return std::nullopt;
+    }
+    VisionObservation obs = obs_sub_.Get();
+    if (!obs.valid || obs.capture_time_us <= 0 || obs.tag_count <= 0 ||
+        !detail::IsObservationSourceAllowedByConfig(obs.source, config_)) {
+      return std::nullopt;
+    }
+    if (check_time) {
+      if (config_.max_observation_age_ms < 0 ||
+          config_.max_future_skew_ms < 0) {
+        return std::nullopt;
+      }
+      const int64_t now_us = now_ns / kNsPerUs;
+      const int64_t max_age_us =
+          detail::SaturatingMsToUs(config_.max_observation_age_ms);
+      const int64_t max_future_us =
+          detail::SaturatingMsToUs(config_.max_future_skew_ms);
+      if (now_us > obs.capture_time_us &&
+          (now_us - obs.capture_time_us) > max_age_us) {
+        return std::nullopt;
+      }
+      if (obs.capture_time_us > now_us &&
+          (obs.capture_time_us - now_us) > max_future_us) {
+        return std::nullopt;
+      }
+    }
+    if (!std::isfinite(obs.pose_x_m) || !std::isfinite(obs.pose_y_m) ||
+        !std::isfinite(obs.pose_z_m) || !std::isfinite(obs.pose_qw) ||
+        !std::isfinite(obs.pose_qx) || !std::isfinite(obs.pose_qy) ||
+        !std::isfinite(obs.pose_qz) || !std::isfinite(obs.std_x_m) ||
+        !std::isfinite(obs.std_y_m) || !std::isfinite(obs.std_yaw_rad) ||
+        !std::isfinite(obs.ambiguity)) {
+      return std::nullopt;
+    }
+    const double qnorm_sq =
+        obs.pose_qw * obs.pose_qw + obs.pose_qx * obs.pose_qx +
+        obs.pose_qy * obs.pose_qy + obs.pose_qz * obs.pose_qz;
+    if (!std::isfinite(qnorm_sq) || qnorm_sq < kMinQuaternionNormSq) {
+      return std::nullopt;
+    }
+    if (!std::isfinite(config_.max_pose_z_m) ||
+        (config_.max_pose_z_m > 0.0 &&
+         std::abs(obs.pose_z_m) > config_.max_pose_z_m)) {
+      return std::nullopt;
+    }
+    if (!std::isfinite(config_.max_single_tag_ambiguity) ||
+        config_.max_single_tag_ambiguity < 0.0 || obs.ambiguity < 0.0 ||
+        (obs.tag_count == 1 &&
+         !(obs.ambiguity <= config_.max_single_tag_ambiguity))) {
+      return std::nullopt;
+    }
+    if (!std::isfinite(config_.min_xy_std_m) ||
+        !std::isfinite(config_.min_yaw_std_rad) ||
+        config_.min_xy_std_m <= 0.0 || config_.min_yaw_std_rad <= 0.0 ||
+        obs.std_x_m <= 0.0 || obs.std_y_m <= 0.0 || obs.std_yaw_rad <= 0.0) {
+      return std::nullopt;
+    }
+    if (config_.clamp_std_devs) {
+      obs.std_x_m = std::max(obs.std_x_m, config_.min_xy_std_m);
+      obs.std_y_m = std::max(obs.std_y_m, config_.min_xy_std_m);
+      obs.std_yaw_rad = std::max(obs.std_yaw_rad, config_.min_yaw_std_rad);
+    } else if (!(obs.std_x_m >= config_.min_xy_std_m) ||
+               !(obs.std_y_m >= config_.min_xy_std_m) ||
+               !(obs.std_yaw_rad >= config_.min_yaw_std_rad)) {
+      return std::nullopt;
+    }
+    return obs;
+  }
+
   std::string camera_name_;
   std::string topic_slug_;
   std::string topic_prefix_;
+  Config config_{};
 
   wpi::nt::StructSubscriber<VisionObservation> obs_sub_;
   wpi::nt::IntegerSubscriber heartbeat_sub_;

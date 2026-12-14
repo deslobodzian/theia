@@ -523,19 +523,24 @@ bool MpReader::ReadValue(Nt4Value& out, int32_t hint_type_id) {
   if (IsMpArrayTag(b)) {
     size_t n = 0;
     if (!ReadArrayLen(n)) return false;
-    if (n == 0) {
-      if (hint_type_id == static_cast<int32_t>(Nt4TypeId::kStringArray)) {
-        out = std::vector<std::string>{};
-      } else if (hint_type_id == static_cast<int32_t>(Nt4TypeId::kIntArray)) {
-        out = std::vector<int64_t>{};
-      } else {
-        out = std::vector<double>{};
+    auto read_bool_array = [&]() -> bool {
+      std::vector<bool> barr;
+      barr.reserve(n);
+      for (size_t i = 0; i < n; ++i) {
+        if (!Has(1)) return false;
+        const uint8_t elem = U8();
+        if (elem == kMpFalse) {
+          barr.push_back(false);
+        } else if (elem == kMpTrue) {
+          barr.push_back(true);
+        } else {
+          return false;
+        }
       }
+      out = std::move(barr);
       return true;
-    }
-    if (!Has(n)) return false;
-    const uint8_t elem0 = data[pos];
-    if (IsMpStringTag(elem0)) {
+    };
+    auto read_string_array = [&]() -> bool {
       std::vector<std::string> sarr;
       sarr.reserve(n);
       for (size_t i = 0; i < n; ++i) {
@@ -545,27 +550,59 @@ bool MpReader::ReadValue(Nt4Value& out, int32_t hint_type_id) {
       }
       out = std::move(sarr);
       return true;
-    }
-    if (elem0 == kMpFloat64 || elem0 == kMpFloat32) {
-      std::vector<double> arr;
-      arr.reserve(n);
+    };
+    auto read_double_array = [&]() -> bool {
+      std::vector<double> darr;
+      darr.reserve(n);
       for (size_t i = 0; i < n; ++i) {
         double elem = 0.0;
         if (!ReadDouble(elem)) return false;
-        arr.push_back(elem);
+        darr.push_back(elem);
       }
-      out = std::move(arr);
+      out = std::move(darr);
+      return true;
+    };
+    auto read_int_array = [&]() -> bool {
+      std::vector<int64_t> iarr;
+      iarr.reserve(n);
+      for (size_t i = 0; i < n; ++i) {
+        int64_t elem = 0;
+        if (!ReadInt(elem)) return false;
+        iarr.push_back(elem);
+      }
+      out = std::move(iarr);
+      return true;
+    };
+
+    if (!Has(n)) return false;
+    if (hint_type_id == static_cast<int32_t>(Nt4TypeId::kBooleanArray)) {
+      return read_bool_array();
+    }
+    if (hint_type_id == static_cast<int32_t>(Nt4TypeId::kStringArray)) {
+      return read_string_array();
+    }
+    if (hint_type_id == static_cast<int32_t>(Nt4TypeId::kDoubleArray) ||
+        hint_type_id == static_cast<int32_t>(Nt4TypeId::kFloatArray)) {
+      return read_double_array();
+    }
+    if (hint_type_id == static_cast<int32_t>(Nt4TypeId::kIntArray)) {
+      return read_int_array();
+    }
+    if (n == 0) {
+      out = std::vector<double>{};
       return true;
     }
-    std::vector<int64_t> iarr;
-    iarr.reserve(n);
-    for (size_t i = 0; i < n; ++i) {
-      int64_t elem = 0;
-      if (!ReadInt(elem)) return false;
-      iarr.push_back(elem);
+    const uint8_t elem0 = data[pos];
+    if (elem0 == kMpFalse || elem0 == kMpTrue) {
+      return read_bool_array();
     }
-    out = std::move(iarr);
-    return true;
+    if (IsMpStringTag(elem0)) {
+      return read_string_array();
+    }
+    if (elem0 == kMpFloat64 || elem0 == kMpFloat32) {
+      return read_double_array();
+    }
+    return read_int_array();
   }
   int64_t iv = 0;
   if (ReadInt(iv)) {
@@ -610,10 +647,21 @@ std::string ComputeWebSocketAcceptKey(std::string_view client_key) {
 }
 
 std::string TeamNumberToRoboRioIp(int team_number) {
-  if (team_number <= 0) return "127.0.0.1";
+  if (team_number <= 0 || team_number > kMaxFrcTeamNumber) return "127.0.0.1";
   const int hi = team_number / kTeamNumberOctetDivisor;
   const int lo = team_number % kTeamNumberOctetDivisor;
   return "10." + std::to_string(hi) + "." + std::to_string(lo) + ".2";
+}
+
+std::string NormalizeNt4TablePrefix(std::string_view raw) {
+  while (!raw.empty() && raw.front() == '/') raw.remove_prefix(1);
+  while (!raw.empty() && raw.back() == '/') raw.remove_suffix(1);
+  if (raw.empty()) return "/vision";
+  std::string out;
+  out.reserve(raw.size() + 1);
+  out.push_back('/');
+  out.append(raw);
+  return out;
 }
 
 std::string SanitizeNt4TopicSegment(std::string_view raw) {
@@ -768,6 +816,9 @@ std::vector<uint8_t> EncodeNt4DataFrame(const Nt4BinaryFrame& frame) {
           MpWriteString(out, val);
         } else if constexpr (std::is_same_v<T, std::vector<uint8_t>>) {
           MpWriteBin(out, val);
+        } else if constexpr (std::is_same_v<T, std::vector<bool>>) {
+          MpWriteArrayHeader(out, val.size());
+          for (bool b : val) out.push_back(b ? kMpTrue : kMpFalse);
         } else if constexpr (std::is_same_v<T, std::vector<double>>) {
           MpWriteArrayHeader(out, val.size());
           for (double d : val) MpWriteDouble(out, d);

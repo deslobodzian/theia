@@ -22,6 +22,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #if !defined(VISION_WPILIB_2027_SHIM)
 #include <wpi/math/estimator/SwerveDrivePoseEstimator.hpp>
@@ -62,6 +63,8 @@ inline constexpr double kDefaultMinXyStdM = 0.01;
 inline constexpr double kDefaultMinYawStdRad = 0.005;
 // Matches vision::kDefaultMaxSingleTagAmbiguity (0.25 IPPE ambiguity ratio).
 inline constexpr double kDefaultMaxSingleTagAmbiguity = 0.25;
+// Matches theia::kDefaultMaxPoseZM (0.75 m airborne/flipped Z gate).
+inline constexpr double kDefaultMaxPoseZM = 0.75;
 inline constexpr unsigned int kDefaultPollStorage = 8u;
 inline constexpr double kMinQuaternionNormSq = 1e-12;
 
@@ -111,9 +114,27 @@ struct VisionObservation {
   double std_yaw_rad{0.0};
   double ambiguity{0.0};
   int32_t tag_count{0};
-  std::array<int32_t, kMaxTags> tag_ids{};
+  // Unused trailing slots are padded with -1 so valid AprilTag ID 0 is unambiguous.
+  std::array<int32_t, kMaxTags> tag_ids{-1, -1, -1, -1, -1, -1, -1, -1};
   bool valid{false};
   ObservationSource source{ObservationSource::kLive};
+
+  // Extracts non-negative AprilTag IDs (>= 0, preserving Tag 0) up to
+  // min(tag_count, kMaxTags).
+  std::vector<int32_t> ActiveTagIds() const {
+    std::vector<int32_t> ids;
+    if (tag_count <= 0) {
+      return ids;
+    }
+    const size_t limit = std::min(static_cast<size_t>(tag_count), kMaxTags);
+    ids.reserve(limit);
+    for (size_t i = 0; i < limit; ++i) {
+      if (tag_ids[i] >= 0) {
+        ids.push_back(tag_ids[i]);
+      }
+    }
+    return ids;
+  }
 
   // Converts NT4 wire microsecond timestamp to WPILib 2027 nanoseconds.
   constexpr int64_t CaptureTimeNsInt64() const noexcept {
@@ -229,20 +250,48 @@ inline double ReadLeDouble(const uint8_t* src) noexcept {
 }
 
 inline std::string NormalizePrefix(std::string_view prefix) {
-  std::string out(prefix);
-  if (out.empty()) return "/vision";
-  if (out.front() != '/') out.insert(out.begin(), '/');
-  while (out.size() > 1 && out.back() == '/') out.pop_back();
+  while (!prefix.empty() && prefix.front() == '/') {
+    prefix.remove_prefix(1);
+  }
+  while (!prefix.empty() && prefix.back() == '/') {
+    prefix.remove_suffix(1);
+  }
+  if (prefix.empty()) return "/vision";
+  std::string out;
+  out.reserve(prefix.size() + 1);
+  out.push_back('/');
+  out.append(prefix);
   return out;
+}
+
+// Safely converts a double-valued nanosecond_t to int64_t without UB on
+// non-finite or out-of-range values.
+inline bool TryNanosecondsToInt64(wpi::units::nanosecond_t t,
+                                  int64_t* out_ns) noexcept {
+  const double raw = t.value();
+  constexpr double kMinI64AsDouble = -9223372036854775808.0;
+  constexpr double kMaxI64ExclusiveAsDouble = 9223372036854775808.0;
+  if (!std::isfinite(raw) || raw < kMinI64AsDouble ||
+      raw >= kMaxI64ExclusiveAsDouble) {
+    return false;
+  }
+  *out_ns = static_cast<int64_t>(raw);
+  return true;
 }
 
 #if defined(VISION_WPILIB_2027_SHIM)
 using StdDevArray3 = wpi::array<double, 3>;
 inline int64_t CurrentNtNowNs() noexcept { return wpi::nt::Now() * kNsPerUs; }
+inline double RotationRadians(const wpi::math::Rotation2d& r) noexcept {
+  return r.Radians();
+}
 #else
 using StdDevArray3 = wpi::util::array<double, 3>;
 // In WPILib 2027 (SystemCore), wpi::nt::Now() already returns nanoseconds.
 inline int64_t CurrentNtNowNs() noexcept { return wpi::nt::Now(); }
+inline double RotationRadians(const wpi::math::Rotation2d& r) noexcept {
+  return r.Radians().value();
+}
 #endif
 
 }  // namespace detail
@@ -267,6 +316,9 @@ struct VisionNt4ConsumerConfig {
   // Maximum accepted IPPE pose ambiguity ratio for single-tag observations.
   // Non-finite or negative ambiguity values are always rejected.
   double max_single_tag_ambiguity{kDefaultMaxSingleTagAmbiguity};
+  // Maximum accepted |pose_z_m| (meters) to reject airborne or flipped 3D
+  // solves on a planar FRC field. Set <= 0.0 to disable.
+  double max_pose_z_m{kDefaultMaxPoseZM};
 };
 
 }  // namespace vision::wpilib2027
@@ -416,13 +468,18 @@ class VisionNt4Consumer {
   size_t Periodic(wpi::math::SwerveDrivePoseEstimator<NumModules>& estimator,
                   const wpi::math::Rotation2d& field_heading,
                   wpi::units::nanosecond_t now_ns) {
-    gyro_pub_.Set(field_heading);
-    inst_.Flush();
+    if (std::isfinite(detail::RotationRadians(field_heading))) {
+      gyro_pub_.Set(field_heading);
+      inst_.Flush();
+    }
 
     // Always drain queue so stale poses never linger across gating toggles.
     const auto samples = fused_obs_sub_.ReadQueue();
 
-    const int64_t now_ns_i64 = static_cast<int64_t>(now_ns.value());
+    int64_t now_ns_i64 = 0;
+    if (!detail::TryNanosecondsToInt64(now_ns, &now_ns_i64)) {
+      return 0;
+    }
     const int64_t hb = heartbeat_sub_.Get();
     if (hb > 0 && hb != last_heartbeat_value_) {
       if (hb < last_heartbeat_value_) {
@@ -435,8 +492,7 @@ class VisionNt4Consumer {
       last_heartbeat_advance_ns_ = now_ns_i64;
     }
 
-    if (!IsHealthy() || !IsLiveSource() || !IsHeartbeatAlive(now_ns) ||
-        HasDisagreementAlert()) {
+    if (!IsHealthy(now_ns) || !IsLiveSource() || HasDisagreementAlert()) {
       return 0;
     }
     if (!config_.expected_layout_hash.empty() &&
@@ -455,9 +511,17 @@ class VisionNt4Consumer {
       }
       if (obs.capture_time_us <= last_capture_time_us_) continue;
 
-      const int64_t age_us = now_us - obs.capture_time_us;
-      if (age_us > config_.max_observation_age_us ||
-          age_us < -config_.max_future_skew_us) {
+      if (config_.max_observation_age_us < 0 ||
+          config_.max_future_skew_us < 0) {
+        continue;
+      }
+      // Overflow-safe age and future-skew comparisons.
+      if (now_us > obs.capture_time_us &&
+          (now_us - obs.capture_time_us) > config_.max_observation_age_us) {
+        continue;
+      }
+      if (obs.capture_time_us > now_us &&
+          (obs.capture_time_us - now_us) > config_.max_future_skew_us) {
         continue;
       }
 
@@ -466,9 +530,17 @@ class VisionNt4Consumer {
           !std::isfinite(obs.pose_qx) || !std::isfinite(obs.pose_qy) ||
           !std::isfinite(obs.pose_qz) || !std::isfinite(obs.std_x_m) ||
           !std::isfinite(obs.std_y_m) || !std::isfinite(obs.std_yaw_rad) ||
-          !std::isfinite(obs.ambiguity) || obs.ambiguity < 0.0 ||
+          !std::isfinite(obs.ambiguity) ||
+          !std::isfinite(config_.max_pose_z_m) ||
+          (config_.max_pose_z_m > 0.0 &&
+           std::abs(obs.pose_z_m) > config_.max_pose_z_m) ||
+          !std::isfinite(config_.max_single_tag_ambiguity) ||
+          config_.max_single_tag_ambiguity < 0.0 || obs.ambiguity < 0.0 ||
           (obs.tag_count == 1 &&
            !(obs.ambiguity <= config_.max_single_tag_ambiguity)) ||
+          !std::isfinite(config_.min_xy_std_m) ||
+          !std::isfinite(config_.min_yaw_std_rad) ||
+          config_.min_xy_std_m <= 0.0 || config_.min_yaw_std_rad <= 0.0 ||
           obs.std_x_m <= 0.0 || obs.std_y_m <= 0.0 || obs.std_yaw_rad <= 0.0 ||
           !(obs.std_x_m >= config_.min_xy_std_m) ||
           !(obs.std_y_m >= config_.min_xy_std_m) ||
@@ -505,15 +577,32 @@ class VisionNt4Consumer {
   }
 
   bool IsHeartbeatAlive(wpi::units::nanosecond_t now_ns) const noexcept {
-    if (last_heartbeat_value_ <= 0 || last_heartbeat_advance_ns_ < 0) {
+    int64_t now_ns_i64 = 0;
+    if (!detail::TryNanosecondsToInt64(now_ns, &now_ns_i64)) {
       return false;
     }
-    const int64_t now_ns_i64 = static_cast<int64_t>(now_ns.value());
+    if (config_.heartbeat_timeout_ns <= 0 || last_heartbeat_value_ <= 0 ||
+        last_heartbeat_advance_ns_ < 0 ||
+        now_ns_i64 < last_heartbeat_advance_ns_) {
+      return false;
+    }
     const int64_t elapsed_ns = now_ns_i64 - last_heartbeat_advance_ns_;
-    return elapsed_ns >= 0 && elapsed_ns <= config_.heartbeat_timeout_ns;
+    return elapsed_ns <= config_.heartbeat_timeout_ns;
   }
 
-  bool IsHealthy() const { return healthy_sub_.Get(); }
+  // Raw retained `<prefix>/healthy` topic from the coprocessor.
+  bool IsServerHealthy() const { return healthy_sub_.Get(); }
+
+  // Fail-closed overall health: requires both a live heartbeat and healthy
+  // coprocessor state so a retained `healthy=true` never masks a crash.
+  bool IsHealthy(wpi::units::nanosecond_t now_ns) const {
+    return IsHeartbeatAlive(now_ns) && IsServerHealthy();
+  }
+
+  bool IsHealthy() const {
+    return IsHealthy(wpi::units::nanosecond_t{
+        static_cast<double>(detail::CurrentNtNowNs())});
+  }
   bool IsDemoMode() const { return demo_sub_.Get(); }
   bool IsReplayMode() const { return replay_sub_.Get(); }
   std::string Source() const { return source_sub_.Get(); }

@@ -177,7 +177,8 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
   void IoLoop();
   bool ConnectOnce(int& sock_out, std::vector<uint8_t>& initial_rx_out);
   bool ProcessRxFrames(int& sock, std::vector<uint8_t>& rx_buf);
-  void DisconnectSocket(int& sock, bool send_graceful_unpublish = false);
+  void DisconnectSocket(int& sock, bool send_graceful_unpublish = false,
+                        bool clear_topics = false);
   bool SendAll(int sock, const uint8_t* data, size_t len);
   bool SendText(int sock, const std::string& json_text);
   bool SendBinary(int sock, const std::vector<uint8_t>& mp_bytes);

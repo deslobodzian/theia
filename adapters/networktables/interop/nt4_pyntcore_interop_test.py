@@ -146,6 +146,18 @@ class Nt4PyntcoreInteropTest(unittest.TestCase):
         )
         return json.loads(res.stdout)
 
+    def _run_theialib_eval(self, payload: dict) -> list[dict]:
+        eval_bin = self._bin("THEIALIB_EVAL_BIN")
+        res = subprocess.run(
+            [eval_bin],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+        return json.loads(res.stdout)
+
     def test_demo_and_replay_publish_semantics_and_exact_struct_fields(self) -> None:
         server_bin = self._bin("VISION_SERVER_BIN")
         tmpdir_ctx = tempfile.TemporaryDirectory()
@@ -722,6 +734,60 @@ class Nt4PyntcoreInteropTest(unittest.TestCase):
             self.assertEqual(rst_eval[2]["accepted"], 1)
             self.assertEqual(rst_eval[2]["total_accepted"], 2)
 
+            # Validate the exact same pyntcore restart timeline in TheiaLib
+            # (TheiaVision::UpdatePoseEstimator + TheiaCamera::LatestValidObservation).
+            theia_rst_eval = self._run_theialib_eval(
+                {
+                    "camera_name": "front-left",
+                    "steps": [
+                        {
+                            "now_us": ts1 + 10_000,
+                            "heartbeat": hb1,
+                            "healthy": True,
+                            "demo": False,
+                            "replay": False,
+                            "source": "live",
+                            "observations_hex": [bytes(live_obs1).hex()],
+                            "camera_healthy": True,
+                            "camera_observation_hex": bytes(live_obs1).hex(),
+                        },
+                        {
+                            "now_us": ts1 + 600_000,
+                            "heartbeat": hb1,
+                            "healthy": True,
+                            "demo": False,
+                            "replay": False,
+                            "source": "live",
+                            "observations_hex": [],
+                            "camera_healthy": True,
+                            "camera_observation_hex": bytes(live_obs1).hex(),
+                        },
+                        {
+                            "now_us": ts2 + 10_000,
+                            "heartbeat": hb2,
+                            "healthy": True,
+                            "demo": False,
+                            "replay": False,
+                            "source": "live",
+                            "observations_hex": [bytes(live_obs2).hex()],
+                            "camera_healthy": True,
+                            "camera_observation_hex": bytes(live_obs2).hex(),
+                        },
+                    ],
+                }
+            )
+            self.assertEqual(theia_rst_eval[0]["accepted"], 1)
+            self.assertTrue(theia_rst_eval[0]["heartbeat_alive"])
+            self.assertTrue(theia_rst_eval[0]["camera_obs_valid"])
+            self.assertFalse(theia_rst_eval[1]["heartbeat_alive"])
+            self.assertFalse(theia_rst_eval[1]["healthy"])
+            self.assertFalse(theia_rst_eval[1]["camera_obs_valid"])
+            self.assertTrue(theia_rst_eval[2]["heartbeat_alive"])
+            self.assertEqual(theia_rst_eval[2]["latest_heartbeat"], hb2)
+            self.assertEqual(theia_rst_eval[2]["accepted"], 1)
+            self.assertEqual(theia_rst_eval[2]["total_accepted"], 2)
+            self.assertTrue(theia_rst_eval[2]["camera_obs_valid"])
+
             # ---- Phase 5 (#500.1): Departed demo server MUST NOT permanently
             #      lock out a running live adapter against real pyntcore! ----
             nt_port_p5 = pick_unused_tcp_port()
@@ -843,7 +909,12 @@ class Nt4PyntcoreInteropTest(unittest.TestCase):
                             demo_cap_us = u[0]
                 if p5_demo_sub.get() and p5_source_sub.get() == "demo":
                     saw_demo_flags = True
-                if saw_demo_flags and len(demo_obs_raw) == 134 and int(p5_hb_sub.get()) > 0:
+                if (
+                    saw_demo_flags
+                    and len(demo_obs_raw) == 134
+                    and int(p5_hb_sub.get()) > 0
+                    and int(p5_hb_sub.get()) != live1_hb
+                ):
                     demo_hb = int(p5_hb_sub.get())
                     break
                 time.sleep(0.02)
@@ -934,6 +1005,62 @@ class Nt4PyntcoreInteropTest(unittest.TestCase):
             self.assertEqual(p5_eval[2]["accepted"], 1)
             self.assertTrue(p5_eval[2]["live_source"])
             self.assertEqual(p5_eval[2]["total_accepted"], 2)
+
+            # Validate the exact same pyntcore demo-overlap / live-recovery
+            # timeline in TheiaLib (rejecting demo by default, recovering live).
+            theia_p5_eval = self._run_theialib_eval(
+                {
+                    "camera_name": "front-left",
+                    "steps": [
+                        {
+                            "now_us": live1_cap_us + 10_000,
+                            "heartbeat": live1_hb,
+                            "healthy": True,
+                            "demo": False,
+                            "replay": False,
+                            "source": "live",
+                            "observations_hex": [live1_obs_raw.hex()],
+                            "camera_healthy": True,
+                            "camera_observation_hex": live1_obs_raw.hex(),
+                        },
+                        {
+                            "now_us": demo_cap_us + 10_000,
+                            "heartbeat": demo_hb,
+                            "healthy": True,
+                            "demo": True,
+                            "replay": False,
+                            "source": "demo",
+                            "observations_hex": [demo_obs_raw.hex()],
+                            "camera_healthy": True,
+                            "camera_observation_hex": demo_obs_raw.hex(),
+                        },
+                        {
+                            "now_us": live2_cap_us + 10_000,
+                            "heartbeat": live2_hb,
+                            "healthy": bool(p5_healthy_sub.get()),
+                            "demo": bool(p5_demo_sub.get()),
+                            "replay": bool(p5_replay_sub.get()),
+                            "source": p5_source_sub.get(),
+                            "observations_hex": [live2_obs_raw.hex()],
+                            "camera_healthy": True,
+                            "camera_observation_hex": live2_obs_raw.hex(),
+                        },
+                    ],
+                }
+            )
+            self.assertEqual(theia_p5_eval[0]["accepted"], 1)
+            self.assertTrue(theia_p5_eval[0]["source_allowed"])
+            self.assertTrue(theia_p5_eval[0]["camera_obs_valid"])
+            self.assertEqual(theia_p5_eval[1]["accepted"], 0)
+            self.assertFalse(theia_p5_eval[1]["source_allowed"])
+            self.assertEqual(
+                theia_p5_eval[1]["last_rejection_reason"], "disallowed_source"
+            )
+            self.assertFalse(theia_p5_eval[1]["camera_obs_valid"])
+            self.assertEqual(theia_p5_eval[2]["accepted"], 1)
+            self.assertTrue(theia_p5_eval[2]["source_allowed"])
+            self.assertEqual(theia_p5_eval[2]["total_accepted"], 2)
+            self.assertTrue(theia_p5_eval[2]["camera_obs_valid"])
 
             # 4. Once live adapter also disconnects, non-retained /demo, /replay,
             #    and /source clear back to subscriber defaults cleanly.

@@ -16,16 +16,34 @@ cc_binary(
     ],
 )
 
+cc_binary(
+    name = "theialib_eval",
+    testonly = True,
+    srcs = ["theialib_eval_main.cc"],
+    copts = [
+        "-std=c++23",
+        "-Wall",
+        "-Wextra",
+    ],
+    deps = [
+        "//clients/wpilib:theialib_headers",
+        "//clients/wpilib:wpilib_2027_test_shim",
+        "@nlohmann_json//:json",
+    ],
+)
+
 py_test(
     name = "nt4_pyntcore_interop_test",
     size = "small",
     srcs = ["nt4_pyntcore_interop_test.py"],
     data = [
         ":nt4_live_pub",
+        ":theialib_eval",
         "//deploy:vision_nt4_consumer_eval",
         "//server:vision_server",
     ],
     env = {
+        "THEIALIB_EVAL_BIN": "$(rlocationpath :theialib_eval)",
         "VISION_CONSUMER_EVAL_BIN": "$(rlocationpath //deploy:vision_nt4_consumer_eval)",
         "VISION_LIVE_PUB_BIN": "$(rlocationpath :nt4_live_pub)",
         "VISION_SERVER_BIN": "$(rlocationpath //server:vision_server)",

@@ -76,6 +76,8 @@ All fields have fail-closed competition defaults and support C++23 designated in
 | `expected_layout_hash` | `""` | Optional 16-char lowercase hex prefix matching `<prefix>/field_layout_hash`. Empty disables layout lock. |
 | `min_xy_std_m` | `0.01` | Minimum X/Y translation standard deviation floor (meters). |
 | `min_yaw_std_rad` | `0.005` | Minimum heading standard deviation floor (radians). |
+| `z_std_scale` | `1.0` | Multiplier applied to `max(std_x_m, std_y_m)` when synthesizing the Z standard deviation for 3D pose estimators (`PoseEstimate::StdDevs3d()`). |
+| `min_z_std_m` | `0.01` | Minimum Z translation standard deviation floor (meters) for 3D pose estimators. |
 | `clamp_std_devs` | `false` | When `false`, observations below the floor are rejected (`kStdDevBelowFloor`). When `true`, positive finite stddevs below the floor are clamped up to the floor. Non-positive or non-finite stddevs are always rejected. |
 | `max_single_tag_ambiguity` | `0.25` | Maximum accepted IPPE pose ambiguity ratio for single-tag observations (`tag_count == 1`). |
 | `max_pose_z_m` | `0.75` | Maximum accepted `|pose_z_m|` (meters) to reject airborne/flipped 3D solves. Set `<= 0.0` to disable. |
@@ -92,17 +94,18 @@ All fields have fail-closed competition defaults and support C++23 designated in
 - `TheiaVision(Config config = {})` / `TheiaVision(wpi::nt::NetworkTableInstance inst, Config config = {})`
 - `void SendGyroHeading(const wpi::math::Rotation2d& field_heading)` — publishes `<prefix>/gyro_rotation2d` (`keepDuplicates = true`) and flushes immediately.
 - `void PublishSimRobotPose(const wpi::math::Pose2d& pose)` & `void PublishSimRobotPose(const wpi::math::Pose3d& pose)` — lazily publishes `<prefix>/sim/robot_pose` (`struct:Pose3d`) for closed-loop simulation.
+- `void RefreshHeartbeat([wpi::units::nanosecond_t now_ns])` — updates the heartbeat liveness watchdog without sending gyro headings or draining observations (useful for disabled-mode pit checks).
 - `std::vector<PoseEstimate> PollEstimates(const wpi::math::Rotation2d& field_heading [, wpi::units::nanosecond_t now_ns])` — sends gyro heading, updates heartbeat watchdog (automatically recovering from mid-match server restarts when the counter resets), drains the observation queue unconditionally, applies all fail-closed safety gates, and returns accepted estimates.
 - `size_t UpdatePoseEstimator(Estimator& estimator, const wpi::math::Rotation2d& field_heading [, wpi::units::nanosecond_t now_ns])` — calls `PollEstimates(...)` and feeds each accepted estimate into `estimator.AddVisionMeasurement(...)` (supporting 2D with 3 stddevs, 3D with 4 stddevs, or 2-argument 2D/3D estimators).
-- `TheiaCamera GetCamera(std::string_view camera_name) const` — returns a per-camera reader for `<prefix>/<sanitized_camera_name>`. Store it as a member variable rather than calling `GetCamera(...)` inside `Periodic()`.
-- Health & diagnostics: `GetStatus([now_ns])`, `IsConnected([now_ns])`, `IsHealthy([now_ns])`, `IsServerHealthy()`, `HasDisagreementAlert()`, `LayoutMatchesExpected()`, `LastRejectionReason()`, `AcceptedCount()`, `RejectedCount()`, `LatestHeartbeat()`, `ResetDiagnostics()`.
+- `TheiaCamera GetCamera(std::string_view camera_name) const` — returns a per-camera reader for `<prefix>/<sanitized_camera_name>` inheriting this client's `Config` safety gates. Store it as a member variable rather than calling `GetCamera(...)` inside `Periodic()`.
+- Health & diagnostics: `RefreshHeartbeat([now_ns])`, `GetStatus([now_ns])`, `IsConnected([now_ns])`, `IsHealthy([now_ns])`, `IsServerHealthy()`, `HasDisagreementAlert()`, `LayoutMatchesExpected()`, `LastRejectionReason()`, `AcceptedCount()`, `RejectedCount()`, `LatestHeartbeat()`, `ResetDiagnostics()`.
 
 ### Per-Camera Reader (`theia::TheiaCamera`)
 
 Subscribes to `<prefix>/<sanitized_slug>/*`:
 `observation` (`struct:VisionObservation`), `heartbeat` (`int`), `healthy` (`boolean`), `has_target` (`boolean`), `pose_trust` (`string`), `tag_count` (`int`), `fps` (`double`), `latency_ms` (`double`), `reproj_rms_px` (`double`), `ambiguity` (`double`).
 
-Methods: `GetStatus()`, `IsHealthy()`, `HasTarget()`, `PoseTrust()`, `TagCount()`, `Fps()`, `LatencyMs()`, `ReprojRmsPx()`, `Ambiguity()`, `Heartbeat()`, `LatestObservation()`, `LatestValidObservation()`, `ReadObservationQueue()`.
+Methods: `GetStatus()`, `IsHealthy()`, `HasTarget()`, `PoseTrust()`, `TagCount()`, `Fps()`, `LatencyMs()`, `ReprojRmsPx()`, `Ambiguity()`, `Heartbeat()`, `LatestObservation()`, `LatestValidObservation([now_ns])`, `ReadObservationQueue()`.
 
 ---
 

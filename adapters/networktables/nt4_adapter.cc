@@ -77,7 +77,9 @@ constexpr size_t kFusedBatchReserveFrames = 15;
 
 // RFC 6455 WebSocket header constants for fail-closed server frame inspection.
 constexpr size_t kWsMinHeaderBytes = 2u;
+constexpr size_t kWsKeyRandomBytes = 16u;
 constexpr uint8_t kWsFinBit = 0x80u;
+constexpr uint8_t kWsMaskBit = 0x80u;
 constexpr uint8_t kWsRsvBitsMask = 0x70u;
 constexpr uint8_t kWsOpcodeMask = 0x0Fu;
 constexpr uint8_t kWsControlOpcodeBit = 0x08u;
@@ -87,6 +89,8 @@ constexpr uint8_t kWsLen64Marker = 127u;
 constexpr uint64_t kWsLen64MsbBit = uint64_t{1} << 63;
 constexpr size_t kWsMaxControlPayloadBytes = 125u;
 constexpr unsigned kBitsPerByte = 8u;
+// Minimum squared quaternion norm below which published orientation is degenerate.
+constexpr double kMinQuaternionNormSq = 1e-12;
 
 enum class ServerWsHeaderStatus : uint8_t {
   kIncomplete = 0,
@@ -94,16 +98,17 @@ enum class ServerWsHeaderStatus : uint8_t {
   kProtocolError = 2,
 };
 
-// Fail-closed RFC 6455 header pre-check so oversized, fragmented control,
-// interleaved data, or unexpected continuation frames disconnect immediately
-// before buffering unbounded payloads.
+// Fail-closed RFC 6455 header pre-check so masked server-to-client, oversized,
+// fragmented control, interleaved data, or unexpected continuation frames
+// disconnect immediately before buffering unbounded payloads.
 ServerWsHeaderStatus InspectServerWsFrameHeader(
     const std::vector<uint8_t>& buf, bool frag_active,
     size_t frag_bytes) noexcept {
   if (buf.size() < kWsMinHeaderBytes) return ServerWsHeaderStatus::kIncomplete;
   const uint8_t b0 = buf[0];
   const uint8_t b1 = buf[1];
-  if ((b0 & kWsRsvBitsMask) != 0) {
+  // RFC 6455 §5.1: server-to-client frames MUST NOT be masked; RSV bits MUST be 0.
+  if ((b0 & kWsRsvBitsMask) != 0 || (b1 & kWsMaskBit) != 0) {
     return ServerWsHeaderStatus::kProtocolError;
   }
   const uint8_t raw_op = b0 & kWsOpcodeMask;
@@ -286,6 +291,42 @@ std::string MakeUniqueClientId(const std::string& base_name) {
   return SanitizeNt4TopicSegment(base_name) + suffix;
 }
 
+std::string GenerateWebSocketKey() {
+  uint8_t raw[kWsKeyRandomBytes];
+  std::random_device rd;
+  for (size_t i = 0; i < kWsKeyRandomBytes; i += sizeof(uint32_t)) {
+    const uint32_t v = rd();
+    const size_t n = std::min(sizeof(uint32_t), kWsKeyRandomBytes - i);
+    std::memcpy(raw + i, &v, n);
+  }
+  return Base64Encode(raw, kWsKeyRandomBytes);
+}
+
+bool IsAllowedPoseTrust(std::string_view trust) noexcept {
+  return trust == "multi_tag" || trust == "single_tag_low_trust";
+}
+
+bool IsFiniteValidObservation(const Pose3d& pose, double std_x_m,
+                              double std_y_m, double std_yaw_rad,
+                              double ambiguity, int32_t tag_count) noexcept {
+  if (tag_count <= 0) return false;
+  if (!std::isfinite(pose.x_m) || !std::isfinite(pose.y_m) ||
+      !std::isfinite(pose.z_m) || !std::isfinite(pose.qw) ||
+      !std::isfinite(pose.qx) || !std::isfinite(pose.qy) ||
+      !std::isfinite(pose.qz) || !std::isfinite(std_x_m) ||
+      !std::isfinite(std_y_m) || !std::isfinite(std_yaw_rad) ||
+      !std::isfinite(ambiguity)) {
+    return false;
+  }
+  if (std_x_m <= 0.0 || std_y_m <= 0.0 || std_yaw_rad <= 0.0 ||
+      ambiguity < 0.0) {
+    return false;
+  }
+  const double qnorm_sq = pose.qw * pose.qw + pose.qx * pose.qx +
+                          pose.qy * pose.qy + pose.qz * pose.qz;
+  return std::isfinite(qnorm_sq) && qnorm_sq >= kMinQuaternionNormSq;
+}
+
 double WrapAngleRad(double a) noexcept {
   return std::atan2(std::sin(a), std::cos(a));
 }
@@ -296,6 +337,7 @@ NetworkTablesAdapter::NetworkTablesAdapter(NetworkTablesConfig config)
     : clock_fn_(config.clock_fn),
       config_(std::move(config)),
       sim_pose_enabled_(ShouldSubscribeSimRobotPose(config_)) {
+  config_.table_prefix = NormalizeNt4TablePrefix(config_.table_prefix);
   if (::pipe(wakeup_fds_) == 0) {
     for (int fd : wakeup_fds_) {
       const int flags = ::fcntl(fd, F_GETFL, 0);
@@ -359,13 +401,19 @@ void NetworkTablesAdapter::Reconfigure(NetworkTablesConfig config) {
   {
     std::lock_guard lock(mutex_);
     config.clock_fn = clock_fn_;
+    config.table_prefix = NormalizeNt4TablePrefix(config.table_prefix);
     config_ = std::move(config);
     sim_pose_enabled_.store(ShouldSubscribeSimRobotPose(config_),
                             std::memory_order_release);
-    pub_by_name_.clear();
+    // Keep pub_by_name_ intact while IoLoop is running so DisconnectSocket
+    // can send graceful "unpublish" messages for previously announced
+    // non-retained topics before clearing pub_by_name_ and watermarks.
+    if (!running_.load(std::memory_order_acquire)) {
+      pub_by_name_.clear();
+      last_json_pub_ns_.clear();
+    }
     sub_topic_id_to_name_.clear();
     sub_topic_id_to_type_.clear();
-    last_json_pub_ns_.clear();
     last_camera_wire_ts_us_.clear();
     pending_tx_.clear();
     pending_text_tx_.clear();
@@ -790,6 +838,10 @@ void NetworkTablesAdapter::PublishFrame(const FrameResult& result,
     invalid_extrinsics_cameras_.erase(slug);
     stage_faulted_cameras_.erase(slug);
     valid_extrinsics_cameras_.insert(slug);
+  } else {
+    invalid_extrinsics_cameras_.erase(slug);
+    stage_faulted_cameras_.erase(slug);
+    valid_extrinsics_cameras_.erase(slug);
   }
   PublishHealthLocked(/*force_publish=*/false);
 
@@ -824,9 +876,13 @@ void NetworkTablesAdapter::PublishFrame(const FrameResult& result,
     if (t.valid) valid_ids.push_back(t.tag_id);
   }
 
-  const bool pose_usable = config_.layout_valid && !extrinsics_invalid &&
-                           result.success && result.pose.valid &&
-                           result.pose_trust != "high_ambiguity";
+  const bool pose_usable =
+      config_.layout_valid && !extrinsics_invalid && result.success &&
+      result.pose.valid && IsAllowedPoseTrust(result.pose_trust) &&
+      IsFiniteValidObservation(result.pose.pose_3d, result.pose.x_std_m,
+                               result.pose.y_std_m, result.pose.yaw_std_rad,
+                               result.pose.ambiguity_ratio,
+                               static_cast<int32_t>(result.pose.tag_count));
   const bool cam_healthy = status.healthy && config_.layout_valid &&
                            !extrinsics_invalid && result.success;
   const std::string nt_pose_trust = extrinsics_invalid
@@ -838,6 +894,7 @@ void NetworkTablesAdapter::PublishFrame(const FrameResult& result,
   obs.capture_time_us = cap_ts_us;
   obs.valid = pose_usable;
   obs.source = EffectiveObservationSource(config_);
+  obs.tag_ids.fill(-1);
   if (pose_usable) {
     obs.pose_x_m = result.pose.pose_3d.x_m;
     obs.pose_y_m = result.pose.pose_3d.y_m;
@@ -959,7 +1016,11 @@ void NetworkTablesAdapter::PublishFusedPose(const FusedPoseUpdate& fused) {
 
   const int64_t now_ns = NowNs();
   const int64_t now_srv_us = HostNsToServerUs(now_ns);
-  const bool fused_valid = config_.layout_valid && fused.valid;
+  const bool fused_valid =
+      config_.layout_valid && fused.valid &&
+      IsFiniteValidObservation(fused.pose_3d, fused.x_std_m, fused.y_std_m,
+                               fused.yaw_std_rad, fused.ambiguity,
+                               fused.tag_count);
   const int64_t cap_ts_us =
       (fused.timestamp_ns > 0) ? HostNsToServerUs(fused.timestamp_ns) : 0;
 
@@ -1017,6 +1078,7 @@ void NetworkTablesAdapter::PublishFusedPose(const FusedPoseUpdate& fused) {
   obs.capture_time_us = obs_cap_us;
   obs.valid = fused_valid;
   obs.source = EffectiveObservationSource(config_);
+  obs.tag_ids.fill(-1);
   if (fused_valid) {
     obs.pose_x_m = fused.pose_3d.x_m;
     obs.pose_y_m = fused.pose_3d.y_m;
@@ -1260,7 +1322,7 @@ bool NetworkTablesAdapter::ConnectOnce(int& sock_out,
   // RFC 6455 HTTP Upgrade for WPILib NT4.1 with unique client suffix so
   // rapid reconnects never collide with stale half-open server sessions.
   const std::string unique_client = MakeUniqueClientId(cfg.client_name);
-  const std::string ws_key = "dmlzaW9uLW50NC1jbGllbnQ=";
+  const std::string ws_key = GenerateWebSocketKey();
   const std::string expected_accept = ComputeWebSocketAcceptKey(ws_key);
   const std::string req =
       "GET /nt/" + unique_client + " HTTP/1.1\r\n" +
@@ -1296,7 +1358,14 @@ bool NetworkTablesAdapter::ConnectOnce(int& sock_out,
     return false;
   }
   const std::string_view hdr_view(resp.data(), hdr_end);
-  if (hdr_view.find("101") == std::string_view::npos ||
+  const size_t status_end = hdr_view.find("\r\n");
+  const std::string_view status_line =
+      status_end == std::string_view::npos ? hdr_view
+                                           : hdr_view.substr(0, status_end);
+  const bool status_ok =
+      status_line == "HTTP/1.1 101" ||
+      status_line.starts_with("HTTP/1.1 101 ");
+  if (!status_ok ||
       hdr_view.find(expected_accept) == std::string_view::npos) {
     ::close(sock);
     return false;
@@ -1412,7 +1481,8 @@ bool NetworkTablesAdapter::ProcessRxFrames(int& sock,
 }
 
 void NetworkTablesAdapter::DisconnectSocket(int& sock,
-                                            bool send_graceful_unpublish) {
+                                            bool send_graceful_unpublish,
+                                            bool clear_topics) {
   rx_frag_.Reset();
   if (sock >= 0) {
     if (send_graceful_unpublish) {
@@ -1443,8 +1513,13 @@ void NetworkTablesAdapter::DisconnectSocket(int& sock,
   std::lock_guard lock(mutex_);
   pending_tx_.clear();
   pending_text_tx_.clear();
-  for (auto& [k, topic] : pub_by_name_) {
-    topic.announced = false;
+  if (clear_topics) {
+    pub_by_name_.clear();
+    last_json_pub_ns_.clear();
+  } else {
+    for (auto& [k, topic] : pub_by_name_) {
+      topic.announced = false;
+    }
   }
   rtt_offsets_.clear();
   sub_topic_id_to_name_.clear();
@@ -1512,7 +1587,10 @@ void NetworkTablesAdapter::HandleIncomingBinary(
         continue;
       }
       const int64_t client_tx_us = std::get<int64_t>(f.value);
-      const int64_t rtt_us = std::max<int64_t>(0, rx_us - client_tx_us);
+      if (f.timestamp_us <= 0 || client_tx_us <= 0 || rx_us < client_tx_us) {
+        continue;
+      }
+      const int64_t rtt_us = rx_us - client_tx_us;
       const int64_t sample_offset =
           f.timestamp_us - (client_tx_us + rtt_us / 2);
 
@@ -1623,7 +1701,8 @@ void NetworkTablesAdapter::IoLoop() {
 
   while (running_.load(std::memory_order_acquire)) {
     if (reconnect_requested_.exchange(false, std::memory_order_acq_rel)) {
-      DisconnectSocket(sock, /*send_graceful_unpublish=*/true);
+      DisconnectSocket(sock, /*send_graceful_unpublish=*/true,
+                       /*clear_topics=*/true);
       rx_buf.clear();
     }
 

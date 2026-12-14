@@ -633,4 +633,99 @@ TEST(VisionNt4ConsumerTest, SingleTagAmbiguityAndInvalidAmbiguityGating) {
   EXPECT_DOUBLE_EQ(strict_estimator.measurements[0].pose.X(), 3.1);
 }
 
+TEST(VisionNt4ConsumerTest, SafetyParityHeartbeatHealthGyroFinitenessOverflowZAndTagZero) {
+  // 1. NormalizePrefix("///") falls back to "/vision".
+  EXPECT_EQ(vision::wpilib2027::detail::NormalizePrefix(""), "/vision");
+  EXPECT_EQ(vision::wpilib2027::detail::NormalizePrefix("/"), "/vision");
+  EXPECT_EQ(vision::wpilib2027::detail::NormalizePrefix("///"), "/vision");
+  EXPECT_EQ(vision::wpilib2027::detail::NormalizePrefix("//custom///"),
+            "/custom");
+
+  // 2. ActiveTagIds preserves Tag 0 and ignores -1 trailing padding.
+  {
+    VisionObservation obs;
+    obs.tag_count = 2;
+    obs.tag_ids[0] = 0;
+    obs.tag_ids[1] = 7;
+    EXPECT_EQ(obs.ActiveTagIds(), (std::vector<int32_t>{0, 7}));
+  }
+
+  auto inst = wpi::nt::NetworkTableInstance::GetDefault();
+  auto st = inst.state();
+
+  VisionNt4ConsumerConfig cfg;
+  cfg.table_prefix = "///";
+  VisionNt4Consumer consumer(inst, cfg);
+  wpi::math::SwerveDrivePoseEstimator<4> estimator;
+
+  st->bools["/vision/healthy"] = true;
+  st->strings["/vision/source"] = "live";
+  st->ints["/vision/heartbeat"] = 1;
+
+  // 3. Retained healthy=true MUST NOT report IsHealthy() before heartbeat is alive.
+  const int64_t t0_us = 60'000'000LL;
+  const auto t0_ns =
+      wpi::units::nanosecond_t{static_cast<double>(t0_us * 1'000LL)};
+  EXPECT_TRUE(consumer.IsServerHealthy());
+  EXPECT_FALSE(consumer.IsHealthy(t0_ns));
+
+  // 4. Non-finite gyro heading MUST NOT be published or flushed, and NaN/huge
+  //    now_ns MUST fail closed without UB.
+  EXPECT_EQ(
+      consumer.Periodic(
+          estimator,
+          wpi::math::Rotation2d{std::numeric_limits<double>::quiet_NaN()},
+          wpi::units::nanosecond_t{std::numeric_limits<double>::quiet_NaN()}),
+      0u);
+  EXPECT_EQ(st->published_rotations.size(), 0u);
+  EXPECT_EQ(st->flush_count, 0);
+  EXPECT_FALSE(consumer.IsHeartbeatAlive(
+      wpi::units::nanosecond_t{std::numeric_limits<double>::infinity()}));
+  EXPECT_FALSE(consumer.IsHeartbeatAlive(wpi::units::nanosecond_t{1e30}));
+
+  // 5. Valid heartbeat brings IsHealthy(now_ns) true; stalled heartbeat drops it
+  //    false even when retained /vision/healthy remains true.
+  auto make_obs = [](int64_t ts_us, double z_m) {
+    VisionObservation o;
+    o.capture_time_us = ts_us;
+    o.pose_x_m = 2.0;
+    o.pose_y_m = 3.0;
+    o.pose_z_m = z_m;
+    o.pose_qw = 1.0;
+    o.std_x_m = 0.04;
+    o.std_y_m = 0.04;
+    o.std_yaw_rad = 0.02;
+    o.tag_count = 1;
+    o.tag_ids[0] = 0;  // Tag 0
+    o.valid = true;
+    o.source = vision::wpilib2027::ObservationSource::kLive;
+    return o;
+  };
+  auto push = [&](const VisionObservation& o) {
+    st->raw_queues["/vision/fused/observation"].push_back(
+        wpi::nt::TimestampedObject<std::vector<uint8_t>>{
+            o.capture_time_us, PackWireViaServerCodec(o)});
+  };
+
+  // Airborne pose_z_m > max_pose_z_m (0.75 m) is rejected.
+  push(make_obs(t0_us - 10'000LL, 1.25));
+  EXPECT_EQ(consumer.Periodic(estimator, wpi::math::Rotation2d{0.1}, t0_ns), 0u);
+  EXPECT_TRUE(consumer.IsHealthy(t0_ns));
+  EXPECT_EQ(st->published_rotations.size(), 1u);
+
+  // Overflow-extreme capture_time_us (INT64_MAX) is rejected without signed overflow UB.
+  push(make_obs(std::numeric_limits<int64_t>::max(), 0.05));
+  EXPECT_EQ(consumer.Periodic(estimator, wpi::math::Rotation2d{0.1}, t0_ns), 0u);
+
+  // Valid Tag 0 observation within Z bounds is accepted.
+  push(make_obs(t0_us - 5'000LL, 0.20));
+  EXPECT_EQ(consumer.Periodic(estimator, wpi::math::Rotation2d{0.1}, t0_ns), 1u);
+  ASSERT_EQ(estimator.measurements.size(), 1u);
+
+  // Stalled heartbeat > 250 ms causes IsHealthy(now_ns) to return false.
+  const auto t_stale_ns = wpi::units::nanosecond_t{
+      static_cast<double>((t0_us + 300'000LL) * 1'000LL)};
+  EXPECT_FALSE(consumer.IsHealthy(t_stale_ns));
+}
+
 }  // namespace

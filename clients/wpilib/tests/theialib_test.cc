@@ -780,4 +780,190 @@ TEST(TheiaLibTest, SimRobotPosePublishingAndMoveSemantics) {
   EXPECT_DOUBLE_EQ(st->published_poses3d[1].second.Z().value(), 0.25);
 }
 
+TEST(TheiaLibTest, ActiveTagIdsPreservesTagZeroAndSkipsNegativePadding) {
+  VisionObservation obs;
+  obs.tag_count = 3;
+  obs.tag_ids = {0, 4, 12, -1, -1, -1, -1, -1};
+  EXPECT_EQ(obs.ActiveTagIds(), (std::vector<int32_t>{0, 4, 12}));
+
+  VisionObservation single_zero;
+  single_zero.tag_count = 1;
+  single_zero.tag_ids[0] = 0;
+  EXPECT_EQ(single_zero.ActiveTagIds(), (std::vector<int32_t>{0}));
+}
+
+TEST(TheiaLibTest, TheiaCameraEnforcesCompetitionSafetyGates) {
+  auto inst = wpi::nt::NetworkTableInstance::GetDefault();
+  auto st = inst.state();
+
+  TheiaVision vision{
+      inst,
+      Config{
+          .max_observation_age_ms = 500,
+          .max_future_skew_ms = 50,
+          .min_xy_std_m = 0.05,
+          .min_yaw_std_rad = 0.02,
+          .clamp_std_devs = false,
+          .max_single_tag_ambiguity = 0.20,
+          .max_pose_z_m = 0.50,
+          .allow_demo_source = false,
+          .allow_replay_source = false,
+      }};
+  TheiaCamera cam = vision.GetCamera("Front Left");
+
+  const int64_t cap_us = 10'000'000LL;
+  auto make_ok = [&]() {
+    VisionObservation o = MakeValidObs(cap_us, 2.0, 3.0, 0.10);
+    o.std_x_m = 0.08;
+    o.std_y_m = 0.08;
+    o.std_yaw_rad = 0.03;
+    o.ambiguity = 0.10;
+    o.tag_count = 1;
+    o.tag_ids[0] = 0;
+    return o;
+  };
+
+  // Unhealthy camera fails closed.
+  st->bools["/vision/Front_Left/healthy"] = false;
+  st->raw_latest["/vision/Front_Left/observation"] =
+      PackWireViaServerCodec(make_ok());
+  EXPECT_FALSE(cam.LatestValidObservation().has_value());
+
+  st->bools["/vision/Front_Left/healthy"] = true;
+  ASSERT_TRUE(cam.LatestValidObservation().has_value());
+  EXPECT_EQ(cam.LatestValidObservation()->ActiveTagIds(),
+            (std::vector<int32_t>{0}));
+
+  // Demo and Replay sources rejected unless allowed in Config.
+  {
+    auto demo = make_ok();
+    demo.source = ObservationSource::kDemo;
+    st->raw_latest["/vision/Front_Left/observation"] =
+        PackWireViaServerCodec(demo);
+    EXPECT_FALSE(cam.LatestValidObservation().has_value());
+
+    auto replay = make_ok();
+    replay.source = ObservationSource::kReplay;
+    st->raw_latest["/vision/Front_Left/observation"] =
+        PackWireViaServerCodec(replay);
+    EXPECT_FALSE(cam.LatestValidObservation().has_value());
+  }
+
+  // Single-tag ambiguity gate.
+  {
+    auto amb = make_ok();
+    amb.ambiguity = 0.25;
+    st->raw_latest["/vision/Front_Left/observation"] =
+        PackWireViaServerCodec(amb);
+    EXPECT_FALSE(cam.LatestValidObservation().has_value());
+  }
+
+  // Airborne Z gate.
+  {
+    auto high_z = make_ok();
+    high_z.pose_z_m = 0.80;
+    st->raw_latest["/vision/Front_Left/observation"] =
+        PackWireViaServerCodec(high_z);
+    EXPECT_FALSE(cam.LatestValidObservation().has_value());
+  }
+
+  // Stddev floor gate (reject when clamp_std_devs=false, clamp when true).
+  {
+    auto tiny_std = make_ok();
+    tiny_std.std_x_m = 0.01;
+    st->raw_latest["/vision/Front_Left/observation"] =
+        PackWireViaServerCodec(tiny_std);
+    EXPECT_FALSE(cam.LatestValidObservation().has_value());
+
+    TheiaVision clamp_vision{
+        inst,
+        Config{
+            .min_xy_std_m = 0.05,
+            .min_yaw_std_rad = 0.02,
+            .clamp_std_devs = true,
+            .allow_demo_source = true,
+        }};
+    TheiaCamera clamp_cam = clamp_vision.GetCamera("Front Left");
+    tiny_std.source = ObservationSource::kDemo;
+    st->raw_latest["/vision/Front_Left/observation"] =
+        PackWireViaServerCodec(tiny_std);
+    const auto clamped = clamp_cam.LatestValidObservation();
+    ASSERT_TRUE(clamped.has_value());
+    EXPECT_DOUBLE_EQ(clamped->std_x_m, 0.05);
+  }
+
+  // Timestamp age & future-skew gating when now_ns is provided.
+  st->raw_latest["/vision/Front_Left/observation"] =
+      PackWireViaServerCodec(make_ok());
+  EXPECT_TRUE(cam.LatestValidObservation(UsToNs(cap_us + 100'000LL)).has_value());
+  EXPECT_FALSE(
+      cam.LatestValidObservation(UsToNs(cap_us + 600'000LL)).has_value());
+  EXPECT_FALSE(
+      cam.LatestValidObservation(UsToNs(cap_us - 100'000LL)).has_value());
+}
+
+TEST(TheiaLibTest, RefreshHeartbeatLayoutHashNormalizationAnd3dZStdDevs) {
+  auto inst = wpi::nt::NetworkTableInstance::GetDefault();
+  auto st = inst.state();
+
+  TheiaVision vision{
+      inst,
+      Config{
+          .expected_layout_hash = "0123456789ABCDEF",
+          .z_std_scale = 2.5,
+          .min_z_std_m = 0.20,
+      }};
+  EXPECT_EQ(vision.GetConfig().expected_layout_hash, "0123456789abcdef");
+
+  // Disabled-mode pit check: RefreshHeartbeat() updates IsConnected/GetStatus
+  // without calling UpdatePoseEstimator() or publishing gyro headings.
+  const int64_t t0_us = 20'000'000LL;
+  st->ints["/vision/heartbeat"] = 1;
+  st->bools["/vision/healthy"] = true;
+  st->strings["/vision/field_layout_hash"] = "0123456789abcdef";
+  EXPECT_FALSE(vision.IsConnected(UsToNs(t0_us)));
+  vision.RefreshHeartbeat(UsToNs(t0_us));
+  EXPECT_TRUE(vision.IsConnected(UsToNs(t0_us + 50'000LL)));
+  EXPECT_TRUE(vision.IsHealthy(UsToNs(t0_us + 50'000LL)));
+  EXPECT_TRUE(vision.LayoutMatchesExpected());
+  EXPECT_EQ(st->flush_count, 0u);  // No gyro publish during pit check!
+
+  const SystemStatus status = vision.GetStatus(UsToNs(t0_us + 50'000LL));
+  EXPECT_TRUE(status.connected);
+  EXPECT_TRUE(status.healthy);
+  EXPECT_TRUE(status.layout_matches_expected);
+  EXPECT_EQ(status.heartbeat_age_ms, 50);
+
+  // Configured z_std_scale & min_z_std_m flow into 3D pose estimators.
+  wpi::math::SwerveDrivePoseEstimator3d<4> est3d;
+  st->ints["/vision/heartbeat"] = 2;
+  VisionObservation obs = MakeValidObs(t0_us + 80'000LL, 3.0, 4.0, 0.05);
+  obs.std_x_m = 0.04;
+  obs.std_y_m = 0.06;
+  obs.std_yaw_rad = 0.02;
+  PushFusedObs(st, obs);
+  ASSERT_EQ(
+      vision.UpdatePoseEstimator(est3d, wpi::math::Rotation2d{0.0},
+                                 UsToNs(t0_us + 100'000LL)),
+      1u);
+  ASSERT_EQ(est3d.measurements.size(), 1u);
+  // max(min_z_std_m=0.20, 2.5 * max(0.04, 0.06)=0.15) == 0.20.
+  EXPECT_DOUBLE_EQ(est3d.measurements[0].stddevs[2], 0.20);
+
+  // Larger XY stddev where z_std_scale dominates min_z_std_m.
+  st->ints["/vision/heartbeat"] = 3;
+  VisionObservation obs2 = MakeValidObs(t0_us + 180'000LL, 3.2, 4.1, 0.05);
+  obs2.std_x_m = 0.12;
+  obs2.std_y_m = 0.08;
+  obs2.std_yaw_rad = 0.02;
+  PushFusedObs(st, obs2);
+  ASSERT_EQ(
+      vision.UpdatePoseEstimator(est3d, wpi::math::Rotation2d{0.0},
+                                 UsToNs(t0_us + 200'000LL)),
+      1u);
+  ASSERT_EQ(est3d.measurements.size(), 2u);
+  // max(0.20, 2.5 * 0.12=0.30) == 0.30.
+  EXPECT_DOUBLE_EQ(est3d.measurements[1].stddevs[2], 0.30);
+}
+
 }  // namespace

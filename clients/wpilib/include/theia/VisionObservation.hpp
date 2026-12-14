@@ -110,7 +110,8 @@ struct VisionObservation {
   double std_yaw_rad{0.0};
   double ambiguity{0.0};
   int32_t tag_count{0};
-  std::array<int32_t, kMaxTags> tag_ids{};
+  // Unused trailing slots are padded with -1 so valid AprilTag ID 0 is unambiguous.
+  std::array<int32_t, kMaxTags> tag_ids{-1, -1, -1, -1, -1, -1, -1, -1};
   bool valid{false};
   ObservationSource source{ObservationSource::kLive};
 
@@ -155,13 +156,17 @@ struct VisionObservation {
   }
 
   // Returns conservative 3D pose estimator standard deviations
-  // [x_m, y_m, max(x_m, y_m), yaw_rad].
-  wpi::util::array<double, kPose3dStdDevCount> StdDevs3d() const noexcept {
-    return wpi::util::array<double, kPose3dStdDevCount>{
-        std_x_m, std_y_m, std::max(std_x_m, std_y_m), std_yaw_rad};
+  // [x_m, y_m, max(min_z_std_m, z_std_scale * max(x_m, y_m)), yaw_rad].
+  wpi::util::array<double, kPose3dStdDevCount> StdDevs3d(
+      double z_std_scale = 1.0, double min_z_std_m = 0.0) const noexcept {
+    const double scaled_z = z_std_scale * std::max(std_x_m, std_y_m);
+    const double z_std = std::max(min_z_std_m, scaled_z);
+    return wpi::util::array<double, kPose3dStdDevCount>{std_x_m, std_y_m, z_std,
+                                                        std_yaw_rad};
   }
 
-  // Extracts positive AprilTag IDs up to min(tag_count, kMaxTags).
+  // Extracts non-negative AprilTag IDs (>= 0, preserving Tag 0) up to
+  // min(tag_count, kMaxTags).
   std::vector<int32_t> ActiveTagIds() const {
     std::vector<int32_t> ids;
     if (tag_count <= 0) {
@@ -170,7 +175,7 @@ struct VisionObservation {
     const size_t limit = std::min(static_cast<size_t>(tag_count), kMaxTags);
     ids.reserve(limit);
     for (size_t i = 0; i < limit; ++i) {
-      if (tag_ids[i] > 0) {
+      if (tag_ids[i] >= 0) {
         ids.push_back(tag_ids[i]);
       }
     }
