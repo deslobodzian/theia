@@ -322,18 +322,22 @@ TEST(CliArgsTest, ValidatesNumericAndBindFlagBounds) {
     EXPECT_EQ(ParseVec({"vision_server", "--nt-port", "65536"}, &cfg, &err),
               CliParseStatus::kError);
   }
-  // --nt-team: [0, 99999]
+  // --nt-team: [kMinCliFrcTeamNumber, kMaxCliFrcTeamNumber]
   {
     ServerConfig cfg;
     std::string err;
+    const std::string max_team = std::to_string(kMaxCliFrcTeamNumber);
+    const std::string over_team = std::to_string(kMaxCliFrcTeamNumber + 1);
     EXPECT_EQ(ParseVec({"vision_server", "--nt-team", "0"}, &cfg, &err),
               CliParseStatus::kOk);
-    EXPECT_EQ(ParseVec({"vision_server", "--nt-team", "99999"}, &cfg, &err),
-              CliParseStatus::kOk);
+    EXPECT_EQ(
+        ParseVec({"vision_server", "--nt-team", max_team.c_str()}, &cfg, &err),
+        CliParseStatus::kOk);
     EXPECT_EQ(ParseVec({"vision_server", "--nt-team", "-1"}, &cfg, &err),
               CliParseStatus::kError);
-    EXPECT_EQ(ParseVec({"vision_server", "--nt-team", "100000"}, &cfg, &err),
-              CliParseStatus::kError);
+    EXPECT_EQ(
+        ParseVec({"vision_server", "--nt-team", over_team.c_str()}, &cfg, &err),
+        CliParseStatus::kError);
   }
   // --demo-cameras: [1, 4]
   {

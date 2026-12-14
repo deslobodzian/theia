@@ -73,8 +73,9 @@ constexpr size_t kCov3IdxXy = 1;
 constexpr size_t kCov3IdxYy = 4;
 constexpr size_t kCov3IdxYawYaw = 8;
 
-// Row-major diagonal index for yaw variance in 6x6 left-tangent covariance
+// Row-major indices into 6x6 left-tangent covariance
 // [dt_x, dt_y, dt_z, dr_x, dr_y, dr_z].
+constexpr size_t kCov6IdxXy = 0 * 6 + 1;
 constexpr size_t kCov6IdxYawYaw = 5 * 6 + 5;
 
 // Row-major indices of row 2 of a 3x3 rotation matrix R (body-Z in field frame
@@ -987,17 +988,31 @@ FusionSnapshot ComputeMultiCameraFusion(
       imu_prior != nullptr &&
       imu_prior->mode != gpu_apriltags::ImuPriorMode::None;
 
-  // Single contributing camera: directly adopt its pose (still stripping
-  // MegaTag2 IMU yaw prior double-counting when applicable).
+  // Single contributing camera: directly adopt its pose (validating finiteness,
+  // applying stddev floors, propagating cov_xy_m2, and stripping MegaTag2 IMU
+  // yaw prior double-counting when applicable).
   if (eligible.size() == 1) {
     const auto& in = *eligible[0].input;
     const auto& p = in.result.pose;
     out.valid = true;
     out.pose_2d = p.pose_2d;
     out.pose_3d = p.pose_3d;
-    out.x_std_m = p.x_std_m;
-    out.y_std_m = p.y_std_m;
-    out.yaw_std_rad = p.yaw_std_rad;
+    out.x_std_m = (std::isfinite(p.x_std_m) && p.x_std_m > 0.0)
+                      ? std::max(p.x_std_m, kMinFusedXyStdM)
+                      : kMinInputXyStdM;
+    out.y_std_m = (std::isfinite(p.y_std_m) && p.y_std_m > 0.0)
+                      ? std::max(p.y_std_m, kMinFusedXyStdM)
+                      : kMinInputXyStdM;
+    out.yaw_std_rad = (std::isfinite(p.yaw_std_rad) && p.yaw_std_rad > 0.0)
+                          ? std::max(p.yaw_std_rad, kMinFusedYawStdRad)
+                          : kMinInputYawStdRad;
+    const double raw_cov_xy = p.cov_6x6[kCov6IdxXy];
+    if (std::isfinite(raw_cov_xy)) {
+      const double max_cov_xy = out.x_std_m * out.y_std_m;
+      out.cov_xy_m2 = std::clamp(raw_cov_xy, -max_cov_xy, max_cov_xy);
+    } else {
+      out.cov_xy_m2 = 0.0;
+    }
     if (used_external_imu_prior && p.used_imu_prior) {
       const double ma =
           (std::isfinite(in.mount_angle_std_rad) &&
@@ -1134,11 +1149,20 @@ FusionSnapshot ComputeMultiCameraFusion(
         }
 
         // Propagate per-camera mount translation and angular uncertainty into
-        // the joint multi-camera estimate. For K independently mounted cameras
-        // contributing to the joint solve, independent mount error variances
-        // combine as (1 / K^2) * sum_c var_mount_c.
-        double sum_mount_xy_var = 0.0;
-        double sum_mount_yaw_var = 0.0;
+        // the joint multi-camera estimate. Weight each independent camera's
+        // mount variance by its normalized positional precision weight w_c:
+        //   var_combined = sum_c (w_c^2 * var_mount_c), sum_c w_c = 1.
+        // This reduces to (1 / K^2) * sum_c var_mount_c for equal-precision
+        // cameras while avoiding underestimating mount error when one high-
+        // precision camera dominates a distant/single-tag sibling.
+        struct MountVarTerm {
+          double xy_var{0.0};
+          double yaw_var{0.0};
+          double raw_weight{0.0};
+        };
+        std::vector<MountVarTerm> mount_terms;
+        mount_terms.reserve(rig_cams.size());
+        double sum_pos_weight = 0.0;
         for (const auto& cam_meta : rig_cams) {
           const auto& in = *cam_meta.input;
           const gpu_apriltags::SE3 T_field_cam =
@@ -1173,14 +1197,26 @@ FusionSnapshot ComputeMultiCameraFusion(
                in.mount_angle_std_rad >= 0.0)
                   ? in.mount_angle_std_rad
                   : vision::kDefaultMountAngleStdRad;
-          sum_mount_xy_var +=
-              mt * mt + (mean_range_m * ma) * (mean_range_m * ma);
-          sum_mount_yaw_var += ma * ma;
+          MountVarTerm term;
+          term.xy_var = mt * mt + (mean_range_m * ma) * (mean_range_m * ma);
+          term.yaw_var = ma * ma;
+          const double w = CameraPositionWeight(in.result.pose);
+          term.raw_weight = (std::isfinite(w) && w > 0.0) ? w : 0.0;
+          sum_pos_weight += term.raw_weight;
+          mount_terms.push_back(term);
         }
-        const double k_cams = static_cast<double>(rig_cams.size());
-        const double inv_k2 = 1.0 / (k_cams * k_cams);
-        const double combined_mount_xy_var = sum_mount_xy_var * inv_k2;
-        const double combined_mount_yaw_var = sum_mount_yaw_var * inv_k2;
+        double combined_mount_xy_var = 0.0;
+        double combined_mount_yaw_var = 0.0;
+        const double inv_k = 1.0 / static_cast<double>(rig_cams.size());
+        const bool use_precision_weights =
+            std::isfinite(sum_pos_weight) && sum_pos_weight > 0.0;
+        for (const auto& term : mount_terms) {
+          const double w_c =
+              use_precision_weights ? (term.raw_weight / sum_pos_weight) : inv_k;
+          const double w_c2 = w_c * w_c;
+          combined_mount_xy_var += w_c2 * term.xy_var;
+          combined_mount_yaw_var += w_c2 * term.yaw_var;
+        }
 
         // Prevent MegaTag2 gyro double-counting: strip the external IMU yaw
         // prior information from posterior cov3[8] to recover visual-only yaw
@@ -1240,9 +1276,31 @@ FusionSnapshot ComputeMultiCameraFusion(
     const double sy = std::isfinite(p.y_std_m)
                           ? std::max(p.y_std_m, kMinInputXyStdM)
                           : kMinInputXyStdM;
-    const double syaw = std::isfinite(p.yaw_std_rad)
-                            ? std::max(p.yaw_std_rad, kMinInputYawStdRad)
-                            : kMinInputYawStdRad;
+    double syaw = std::isfinite(p.yaw_std_rad)
+                      ? std::max(p.yaw_std_rad, kMinInputYawStdRad)
+                      : kMinInputYawStdRad;
+    if (p.used_imu_prior) {
+      // Strip the shared IMU yaw prior per camera before summing inverse
+      // variances so mixing multi-tag + single-tag-IMU cameras (or multiple
+      // IMU-constrained cameras) never double-counts the robot's gyro.
+      const double ma =
+          (std::isfinite(e.input->mount_angle_std_rad) &&
+           e.input->mount_angle_std_rad >= 0.0)
+              ? e.input->mount_angle_std_rad
+              : vision::kDefaultMountAngleStdRad;
+      const double mount_yaw_var = ma * ma;
+      const std::optional<double> imu_yaw_info =
+          used_external_imu_prior
+              ? ComputeImuPriorYawInfo(*imu_prior, p.pose_3d.ToSE3())
+              : std::nullopt;
+      const double post_yaw_var = p.cov_6x6[kCov6IdxYawYaw];
+      const bool force_unobservable =
+          (p.tag_count < kMinMultiTagCount) || !(post_yaw_var > 0.0);
+      const double visual_yaw_var = ExtractVisualOnlyYawVar(
+          post_yaw_var, imu_yaw_info, force_unobservable);
+      syaw = std::max(kMinInputYawStdRad,
+                      std::sqrt(visual_yaw_var + mount_yaw_var));
+    }
     // Slightly downweight single-tag relative to multi-tag.
     const double trust_scale = (p.tag_count >= kMinMultiTagCount)
                                    ? kMultiTagTrustScale

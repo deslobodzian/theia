@@ -1024,5 +1024,152 @@ TEST(FusionEngineUnitTest,
   }
 }
 
+TEST(FusionEngineUnitTest,
+     MegaTag2InverseVarianceFallbackStripsImuPriorAcrossMixedCameras) {
+  FieldLayout empty_layout;
+  const int64_t cap_ns = kBaseTimeNs - 10LL * vision::kNsPerMs;
+  constexpr double kTightImuYawSigmaRad = 0.02;
+  const auto tight_imu = gpu_apriltags::ImuPrior::make_planar_floor_heading(
+      0.10, /*sigma_yaw_rad=*/kTightImuYawSigmaRad);
+
+  // Case 1: Mix a visual-only multi-tag camera (yaw_std = 0.08 rad) with a
+  // single-tag IMU-constrained camera (posterior yaw_std = 0.02 rad).
+  // Without per-camera IMU stripping, the single-tag camera's tight gyro prior
+  // pulls fused yaw_std_rad down near 0.03 rad (double-counting the gyro).
+  FrameResult r_multi = MakePoseFrameResult(
+      cap_ns, 2.0, 4.0, 0.10, /*tag_count=*/3, /*xy_std_m=*/0.04,
+      /*yaw_std_rad=*/0.08, "multi_tag");
+  r_multi.pose.used_imu_prior = false;
+
+  FrameResult r_single_imu = MakePoseFrameResult(
+      cap_ns, 2.01, 4.01, 0.10, /*tag_count=*/1, /*xy_std_m=*/0.06,
+      /*yaw_std_rad=*/kTightImuYawSigmaRad, "single_tag_low_trust");
+  r_single_imu.pose.used_imu_prior = true;
+  r_single_imu.pose.cov_6x6[5 * 6 + 5] =
+      kTightImuYawSigmaRad * kTightImuYawSigmaRad;
+
+  std::vector<PerCameraFusionInput> mixed = {
+      MakeSimpleCameraInput(0, "k0", "cam-multi", r_multi),
+      MakeSimpleCameraInput(1, "k1", "cam-single-imu", r_single_imu),
+  };
+  const FusionSnapshot f_mixed = ComputeMultiCameraFusion(
+      mixed, empty_layout, kTestThresholdM, kTestThresholdDeg, &tight_imu,
+      vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+  ASSERT_TRUE(f_mixed.valid);
+  EXPECT_EQ(f_mixed.contributing_cameras.size(), 2u);
+  EXPECT_GT(f_mixed.yaw_std_rad, 0.075);
+
+  // Case 2: Two multi-tag cameras both solved with the same tight IMU prior
+  // (0.02 rad) and weak visual yaw (0.12 rad each). Stripping the IMU prior
+  // per camera leaves visual-only yaw_std ~= 0.12 / sqrt(2) ~= 0.085 rad
+  // instead of 0.02 / sqrt(2) ~= 0.014 rad.
+  constexpr double kVisualYawStdRad = 0.12;
+  const double post_yaw_var =
+      1.0 / (1.0 / (kTightImuYawSigmaRad * kTightImuYawSigmaRad) +
+             1.0 / (kVisualYawStdRad * kVisualYawStdRad));
+  const double post_yaw_std = std::sqrt(post_yaw_var);
+
+  FrameResult r_imu0 = MakePoseFrameResult(cap_ns, 2.0, 4.0, 0.10,
+                                           /*tag_count=*/2, 0.04, post_yaw_std,
+                                           "multi_tag");
+  r_imu0.pose.used_imu_prior = true;
+  r_imu0.pose.cov_6x6[5 * 6 + 5] = post_yaw_var;
+
+  FrameResult r_imu1 = MakePoseFrameResult(cap_ns, 2.01, 4.0, 0.10,
+                                           /*tag_count=*/2, 0.04, post_yaw_std,
+                                           "multi_tag");
+  r_imu1.pose.used_imu_prior = true;
+  r_imu1.pose.cov_6x6[5 * 6 + 5] = post_yaw_var;
+
+  std::vector<PerCameraFusionInput> dual_imu = {
+      MakeSimpleCameraInput(0, "k0", "cam-0", r_imu0),
+      MakeSimpleCameraInput(1, "k1", "cam-1", r_imu1),
+  };
+  dual_imu[0].mount_angle_std_rad = 0.0;
+  dual_imu[1].mount_angle_std_rad = 0.0;
+  const FusionSnapshot f_dual = ComputeMultiCameraFusion(
+      dual_imu, empty_layout, kTestThresholdM, kTestThresholdDeg, &tight_imu,
+      vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+  ASSERT_TRUE(f_dual.valid);
+  EXPECT_NEAR(f_dual.yaw_std_rad, kVisualYawStdRad / std::sqrt(2.0), 0.01);
+}
+
+TEST(FusionEngineUnitTest, JointSolveWeightsMountVarianceByCameraPrecision) {
+  const auto cam_model = MakeTestCameraModel();
+  const FieldLayout layout = MakeWallLayout(
+      5.0, {{0.0, 3.3, 0.90}, {0.0, 4.0, 1.05}, {0.0, 4.7, 0.90}});
+  const auto ext0 =
+      CameraExtrinsics::FromXyzYprDeg(0.25, 0.18, 0.45, 5.0, -5.0, 0.0);
+  const auto ext1 =
+      CameraExtrinsics::FromXyzYprDeg(0.25, -0.18, 0.45, -5.0, -5.0, 0.0);
+
+  const int64_t cap_ns = kBaseTimeNs - 10LL * vision::kNsPerMs;
+  const auto T_robot = MakeFieldRobotPose(2.0, 4.0, 0.0);
+
+  // Camera 0 dominates positional precision (xy_std = 0.02 m, multi-tag) and has
+  // large mount translation uncertainty (0.12 m). Camera 1 has very low
+  // precision (xy_std = 0.80 m) and zero mount uncertainty. Precision-weighted
+  // mount variance yields ~0.12 m (not equal-weight 0.12 / 2 = 0.06 m).
+  std::vector<PerCameraFusionInput> ins = {
+      MakeRenderedCameraInput(0, "k0", "c0", layout, cam_model, ext0, T_robot,
+                              cap_ns, /*xy_std_m=*/0.02, /*yaw_std_rad=*/0.02),
+      MakeRenderedCameraInput(1, "k1", "c1", layout, cam_model, ext1, T_robot,
+                              cap_ns, /*xy_std_m=*/0.80, /*yaw_std_rad=*/0.50),
+  };
+  ASSERT_GE(ins[0].result.tags.size(), 2u);
+  ASSERT_GE(ins[1].result.tags.size(), 2u);
+  ins[0].mount_translation_std_m = 0.12;
+  ins[0].mount_angle_std_rad = 0.0;
+  ins[1].mount_translation_std_m = 0.0;
+  ins[1].mount_angle_std_rad = 0.0;
+
+  const FusionSnapshot fused = ComputeMultiCameraFusion(
+      ins, layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+      vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+  ASSERT_TRUE(fused.valid);
+  EXPECT_GT(fused.x_std_m, 0.11);
+  EXPECT_GT(fused.y_std_m, 0.11);
+}
+
+TEST(FusionEngineUnitTest,
+     SingleCameraValidatesStddevFinitenessFloorsAndPropagatesCovXy) {
+  FieldLayout empty_layout;
+  const int64_t cap_ns = kBaseTimeNs - 10LL * vision::kNsPerMs;
+
+  // Non-finite, negative, and sub-floor stddevs must be sanitized to finite
+  // positive floors, and non-finite cov_xy must become 0.0.
+  FrameResult r_bad = MakePoseFrameResult(cap_ns, 2.0, 4.0, 0.10, 2, 0.05, 0.03);
+  r_bad.pose.x_std_m = std::numeric_limits<double>::quiet_NaN();
+  r_bad.pose.y_std_m = 0.001;
+  r_bad.pose.yaw_std_rad = -0.5;
+  r_bad.pose.cov_6x6[0 * 6 + 1] = std::numeric_limits<double>::infinity();
+
+  const FusionSnapshot f_sanitized = ComputeMultiCameraFusion(
+      {MakeSimpleCameraInput(0, "k0", "cam-0", r_bad)}, empty_layout,
+      kTestThresholdM, kTestThresholdDeg, nullptr,
+      vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+  ASSERT_TRUE(f_sanitized.valid);
+  EXPECT_TRUE(std::isfinite(f_sanitized.x_std_m));
+  EXPECT_TRUE(std::isfinite(f_sanitized.y_std_m));
+  EXPECT_TRUE(std::isfinite(f_sanitized.yaw_std_rad));
+  EXPECT_GE(f_sanitized.x_std_m, 0.015);
+  EXPECT_GE(f_sanitized.y_std_m, 0.015);
+  EXPECT_GE(f_sanitized.yaw_std_rad, 0.01);
+  EXPECT_DOUBLE_EQ(f_sanitized.cov_xy_m2, 0.0);
+
+  // Valid cov_xy_m2 must propagate from cov_6x6[0*6+1].
+  FrameResult r_good =
+      MakePoseFrameResult(cap_ns, 2.0, 4.0, 0.10, 2, 0.05, 0.03);
+  r_good.pose.y_std_m = 0.04;
+  r_good.pose.cov_6x6[0 * 6 + 1] = 0.0012;
+
+  const FusionSnapshot f_cov = ComputeMultiCameraFusion(
+      {MakeSimpleCameraInput(0, "k0", "cam-0", r_good)}, empty_layout,
+      kTestThresholdM, kTestThresholdDeg, nullptr,
+      vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+  ASSERT_TRUE(f_cov.valid);
+  EXPECT_DOUBLE_EQ(f_cov.cov_xy_m2, 0.0012);
+}
+
 }  // namespace
 }  // namespace vision::server

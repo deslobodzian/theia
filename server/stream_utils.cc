@@ -120,7 +120,9 @@ std::vector<uint8_t> EncodeVis2Packet(uint32_t flags, uint32_t width,
   return pkt;
 }
 
-std::string UrlDecode(std::string_view encoded) {
+namespace {
+
+std::string UrlDecodeImpl(std::string_view encoded, bool plus_as_space) {
   std::string out;
   out.reserve(encoded.size());
   for (size_t i = 0; i < encoded.size(); ++i) {
@@ -132,13 +134,27 @@ std::string UrlDecode(std::string_view encoded) {
         i += 2;
         continue;
       }
-    } else if (encoded[i] == '+') {
+    } else if (plus_as_space && encoded[i] == '+') {
       out.push_back(' ');
       continue;
     }
     out.push_back(encoded[i]);
   }
   return out;
+}
+
+}  // namespace
+
+std::string UrlDecodePath(std::string_view encoded) {
+  return UrlDecodeImpl(encoded, /*plus_as_space=*/false);
+}
+
+std::string UrlDecodeQuery(std::string_view encoded) {
+  return UrlDecodeImpl(encoded, /*plus_as_space=*/true);
+}
+
+std::string UrlDecode(std::string_view encoded) {
+  return UrlDecodeQuery(encoded);
 }
 
 void RollingBitrateTracker::RecordBytes(int64_t now_ns, size_t wire_bytes) {

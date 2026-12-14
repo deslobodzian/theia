@@ -55,7 +55,15 @@ std::vector<uint8_t> EncodeVis2Packet(uint32_t flags, uint32_t width,
                                       const uint8_t* payload,
                                       size_t payload_len);
 
-// Decodes percent-encoded URI path segments (e.g. AVFoundation uniqueIDs).
+// Decodes percent-encoded URI path segments (e.g. AVFoundation uniqueIDs),
+// leaving literal '+' characters intact per RFC 3986.
+std::string UrlDecodePath(std::string_view encoded);
+
+// Decodes application/x-www-form-urlencoded query strings (percent-decoding
+// plus '+' -> space).
+std::string UrlDecodeQuery(std::string_view encoded);
+
+// Backward-compatible alias for UrlDecodeQuery.
 std::string UrlDecode(std::string_view encoded);
 
 // Sliding-window bitrate estimator in kilobits per second (kbps) over TRUE

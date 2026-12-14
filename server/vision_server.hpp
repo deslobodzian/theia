@@ -294,8 +294,8 @@ class VisionServer {
   // Snapshot / serialization helpers.
   // Strict lock hierarchy:
   //   http_workers_mu_ -> ws_mu_ -> match_lock_gate_mu_ -> rescan_mu_ ->
-  //   config_save_mu_ -> fault_mu_ -> nt4_health_mu_ -> config_mu_ ->
-  //   cam->mu -> CalibrationSession::mu_
+  //   config_save_mu_ -> fault_mu_ -> nt4_reconfig_mu_ -> nt4_health_mu_ ->
+  //   config_mu_ -> cam->mu -> CalibrationSession::mu_
   // `match_lock_gate_mu_` is acquired shared by mutating REST handlers and
   // exclusively by Match Lock toggles and full-config imports so Match Lock
   // cannot race with in-flight mutations, and is never held across socket I/O
@@ -303,20 +303,45 @@ class VisionServer {
   // `config_mu_` and `cam->mu` are never held across blocking I/O,
   // `WithSource()`, `GetStats()`, `F_FULLFSYNC`, GPU detector rebuilds,
   // `nt4_adapter_->Stop()`, or full-frame image calibration detection.
+  void SendHttpResponse(int fd, int status, const std::string& content_type,
+                        const uint8_t* body, size_t body_len,
+                        const std::string& extra_headers = "") const;
+  void SendJson(int fd, int status, const nlohmann::json& j,
+                const std::string& extra_headers = "") const;
+  void SendMatchLocked(int fd) const;
   bool IsMatchLocked() const;
   VisionConfig BuildVisionConfigLocked() const;
   nlohmann::json BuildCameraStateJson(CameraSlot* cam,
                                       const FieldLayout& layout,
                                       int64_t now_ns) const;
+  nlohmann::json BuildVis2MetadataJson(CameraSlot* cam,
+                                       bool is_thumb,
+                                       const FieldLayout& layout,
+                                       const FusionSnapshot& fusion_copy,
+                                       double total_bandwidth_kbps,
+                                       int64_t now_ns,
+                                       uint64_t& seq_out,
+                                       bool& has_fresh_frame_out,
+                                       bool& send_pixels_out,
+                                       std::shared_ptr<const Frame>& frame_out,
+                                       uint32_t& src_w_out,
+                                       uint32_t& src_h_out,
+                                       double& stream_scale_out,
+                                       int& stream_quality_out,
+                                       int quality_cap) const;
   nlohmann::json BuildAppSnapshotJson() const;
   std::string BuildLegacyStatusJson() const;
   std::string BuildLegacyCamerasJson() const;
-  std::vector<uint8_t> BuildVis2PacketForCamera(CameraSlot* cam,
-                                                bool is_thumb,
-                                                int64_t now_ns,
-                                                uint64_t& seq_out,
-                                                bool& has_fresh_frame_out,
-                                                int quality_cap = 0);
+  std::vector<uint8_t> BuildVis2PacketForCamera(
+      CameraSlot* cam,
+      bool is_thumb,
+      const FieldLayout& layout_copy,
+      const FusionSnapshot& fusion_copy,
+      double agg_video_kbps,
+      int64_t now_ns,
+      uint64_t& seq_out,
+      bool& has_fresh_frame_out,
+      int quality_cap = 0);
 
   // Configuration / layout / fault operations
   std::filesystem::path CustomLayoutPath() const;
@@ -370,14 +395,15 @@ class VisionServer {
   std::shared_ptr<nt4::NetworkTablesAdapter> nt4_adapter_;
   std::shared_ptr<WorkerDeps> worker_deps_;
 
-  // Match-lock gate, topology, persistence, fault-sim, and NT4-health
-  // serialization mutexes ordered strictly before `config_mu_`:
+  // Match-lock gate, topology, persistence, fault-sim, NT4-reconfigure, and
+  // NT4-health serialization mutexes ordered strictly before `config_mu_`:
   //   ws_mu_ -> match_lock_gate_mu_ -> rescan_mu_ -> config_save_mu_ ->
-  //   fault_mu_ -> nt4_health_mu_ -> config_mu_ -> cam->mu
+  //   fault_mu_ -> nt4_reconfig_mu_ -> nt4_health_mu_ -> config_mu_ -> cam->mu
   mutable std::shared_mutex match_lock_gate_mu_;
   mutable std::mutex rescan_mu_;
   mutable std::mutex config_save_mu_;
   mutable std::mutex fault_mu_;
+  mutable std::mutex nt4_reconfig_mu_;
   mutable std::mutex nt4_health_mu_;
 
   mutable std::mutex config_mu_;
@@ -402,6 +428,7 @@ class VisionServer {
 
   std::mutex ws_mu_;
   std::vector<std::shared_ptr<WsClient>> ws_clients_;
+  size_t ws_pending_upgrades_{0};
 
   // Bounded HTTP worker thread tracking for clean shutdown (no detached workers)
   mutable std::mutex stop_mu_;
