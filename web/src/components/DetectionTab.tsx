@@ -1,4 +1,4 @@
-import {useEffect, useId, useRef, useState} from 'react';
+import {memo, useId, useState} from 'react';
 import {
   clampCpuThreads,
   clampDecisionMargin,
@@ -23,12 +23,13 @@ import {
   type CameraConfigPatch,
   type CameraState,
 } from '../types';
+import {CommittedRangeSlider} from './CommittedRangeSlider';
 import {IconAlertTriangle} from './Icons';
 
 interface DetectionTabProps {
   camera: CameraState;
   disabled: boolean;
-  onUpdateConfig: (patch: CameraConfigPatch) => Promise<void>;
+  onUpdateConfig: (patch: CameraConfigPatch) => Promise<boolean | void>;
 }
 
 const GPU_PIPELINE_MODES = [
@@ -78,7 +79,7 @@ const TAG_FAMILIES = [
   {value: 'tagStandard41h12', label: 'tagStandard41h12'},
 ];
 
-export function DetectionTab({
+export const DetectionTab = memo(function DetectionTab({
   camera,
   disabled,
   onUpdateConfig,
@@ -99,68 +100,14 @@ export function DetectionTab({
 
   const [busy, setBusy] = useState(false);
   const det = camera.detector;
-  const [decimateDraft, setDecimateDraft] = useState(() =>
-    clampQuadDecimate(det.quad_decimate),
-  );
-  const [marginDraft, setMarginDraft] = useState(() =>
-    clampDecisionMargin(det.min_decision_margin),
-  );
-  const [hammingDraft, setHammingDraft] = useState(() =>
-    clampMaxHamming(det.max_hamming),
-  );
-  const [minTagPxDraft, setMinTagPxDraft] = useState(() =>
-    clampMinTagPx(det.min_tag_px),
-  );
-  const [quadSigmaDraft, setQuadSigmaDraft] = useState(() =>
-    clampQuadSigmaPx(det.quad_sigma),
-  );
-  const [cpuThreadsDraft, setCpuThreadsDraft] = useState(() =>
-    clampCpuThreads(det.cpu_threads),
-  );
-  const draggingRef = useRef<
-    'decimate' | 'margin' | 'hamming' | 'min_tag_px' | 'quad_sigma' | 'cpu_threads' | null
-  >(null);
 
-  useEffect(() => {
-    if (draggingRef.current !== 'decimate') {
-      setDecimateDraft(clampQuadDecimate(det.quad_decimate));
-    }
-  }, [camera.stable_key, det.quad_decimate]);
-
-  useEffect(() => {
-    if (draggingRef.current !== 'margin') {
-      setMarginDraft(clampDecisionMargin(det.min_decision_margin));
-    }
-  }, [camera.stable_key, det.min_decision_margin]);
-
-  useEffect(() => {
-    if (draggingRef.current !== 'hamming') {
-      setHammingDraft(clampMaxHamming(det.max_hamming));
-    }
-  }, [camera.stable_key, det.max_hamming]);
-
-  useEffect(() => {
-    if (draggingRef.current !== 'min_tag_px') {
-      setMinTagPxDraft(clampMinTagPx(det.min_tag_px));
-    }
-  }, [camera.stable_key, det.min_tag_px]);
-
-  useEffect(() => {
-    if (draggingRef.current !== 'quad_sigma') {
-      setQuadSigmaDraft(clampQuadSigmaPx(det.quad_sigma));
-    }
-  }, [camera.stable_key, det.quad_sigma]);
-
-  useEffect(() => {
-    if (draggingRef.current !== 'cpu_threads') {
-      setCpuThreadsDraft(clampCpuThreads(det.cpu_threads));
-    }
-  }, [camera.stable_key, det.cpu_threads]);
-
-  async function patchDet(partial: Partial<CameraState['detector']>) {
+  async function patchDet(partial: Partial<CameraState['detector']>): Promise<boolean> {
     setBusy(true);
     try {
-      await onUpdateConfig({detector: partial});
+      const res = await onUpdateConfig({detector: partial});
+      return res !== false;
+    } catch {
+      return false;
     } finally {
       setBusy(false);
     }
@@ -252,161 +199,53 @@ export function DetectionTab({
       <fieldset className="fieldset-box">
         <legend>Detection Tuning &amp; Filtering</legend>
 
-        <div className="field-group">
-          <div className="field-label-group">
-            <span className="field-label-group-lead">
-              <label htmlFor={decimateId} className="field-label">Quad Decimation</label>
-              <span
-                className="label-help-tip"
-                title="1.0x detects farthest tags; higher values run faster by downsampling initial quad search (1.0–8.0x)."
-                aria-label="1.0x detects farthest tags; higher values run faster by downsampling initial quad search (1.0–8.0x)."
-              >
-                ?
-              </span>
-            </span>
-            <output htmlFor={decimateId} className="mono">
-              {decimateDraft.toFixed(1)}x
-            </output>
-          </div>
-          <input
-            id={decimateId}
-            type="range"
-            className="field-range"
-            min={MIN_QUAD_DECIMATE}
-            max={MAX_QUAD_DECIMATE}
-            step={QUAD_DECIMATE_STEP}
-            value={decimateDraft}
-            disabled={disabled}
-            onPointerDown={() => {
-              draggingRef.current = 'decimate';
-            }}
-            onChange={(e) => setDecimateDraft(Number(e.target.value))}
-            onPointerUp={() => {
-              draggingRef.current = null;
-              if (decimateDraft !== det.quad_decimate) {
-                void patchDet({quad_decimate: decimateDraft});
-              }
-            }}
-            onKeyUp={() => {
-              if (decimateDraft !== det.quad_decimate) {
-                void patchDet({quad_decimate: decimateDraft});
-              }
-            }}
-            onBlur={() => {
-              if (draggingRef.current === 'decimate') {
-                draggingRef.current = null;
-                if (decimateDraft !== det.quad_decimate) {
-                  void patchDet({quad_decimate: decimateDraft});
-                }
-              }
-            }}
-          />
-          <span className="field-hint mono">1.0–8.0x · 1.0x max range</span>
-        </div>
+        <CommittedRangeSlider
+          id={decimateId}
+          label="Quad Decimation"
+          helpTip="1.0x detects farthest tags; higher values run faster by downsampling initial quad search (1.0–8.0x)."
+          hint="1.0–8.0x · 1.0x max range"
+          min={MIN_QUAD_DECIMATE}
+          max={MAX_QUAD_DECIMATE}
+          step={QUAD_DECIMATE_STEP}
+          value={det.quad_decimate}
+          resetKey={camera.stable_key}
+          normalize={clampQuadDecimate}
+          formatValue={(v) => `${v.toFixed(1)}x`}
+          disabled={disabled}
+          onCommit={(val) => patchDet({quad_decimate: val})}
+        />
 
-        <div className="field-group">
-          <div className="field-label-group">
-            <span className="field-label-group-lead">
-              <label htmlFor={marginId} className="field-label">Min Decision Margin</label>
-              <span
-                className="label-help-tip"
-                title="Rejects low-contrast false positives (0–200; typical FRC sweet spot: 20–35)."
-                aria-label="Rejects low-contrast false positives (0–200; typical FRC sweet spot: 20–35)."
-              >
-                ?
-              </span>
-            </span>
-            <output htmlFor={marginId} className="mono">
-              {marginDraft.toFixed(0)}
-            </output>
-          </div>
-          <input
-            id={marginId}
-            type="range"
-            className="field-range"
-            min={MIN_DECISION_MARGIN}
-            max={MAX_DECISION_MARGIN}
-            step={1}
-            value={marginDraft}
-            disabled={disabled}
-            onPointerDown={() => {
-              draggingRef.current = 'margin';
-            }}
-            onChange={(e) => setMarginDraft(Number(e.target.value))}
-            onPointerUp={() => {
-              draggingRef.current = null;
-              if (marginDraft !== det.min_decision_margin) {
-                void patchDet({min_decision_margin: marginDraft});
-              }
-            }}
-            onKeyUp={() => {
-              if (marginDraft !== det.min_decision_margin) {
-                void patchDet({min_decision_margin: marginDraft});
-              }
-            }}
-            onBlur={() => {
-              if (draggingRef.current === 'margin') {
-                draggingRef.current = null;
-                if (marginDraft !== det.min_decision_margin) {
-                  void patchDet({min_decision_margin: marginDraft});
-                }
-              }
-            }}
-          />
-          <span className="field-hint mono">0–200 · typical FRC 20–35</span>
-        </div>
+        <CommittedRangeSlider
+          id={marginId}
+          label="Min Decision Margin"
+          helpTip="Rejects low-contrast false positives (0–200; typical FRC sweet spot: 20–35)."
+          hint="0–200 · typical FRC 20–35"
+          min={MIN_DECISION_MARGIN}
+          max={MAX_DECISION_MARGIN}
+          step={1}
+          value={det.min_decision_margin}
+          resetKey={camera.stable_key}
+          normalize={clampDecisionMargin}
+          formatValue={(v) => v.toFixed(0)}
+          disabled={disabled}
+          onCommit={(val) => patchDet({min_decision_margin: val})}
+        />
 
-        <div className="field-group">
-          <div className="field-label-group">
-            <span className="field-label-group-lead">
-              <label htmlFor={hammingId} className="field-label">Max Hamming Error Bits</label>
-              <span
-                className="label-help-tip"
-                title="Keep at 0 or 1 to prevent misreading blurry banners as fake AprilTag IDs (0–3 bits)."
-                aria-label="Keep at 0 or 1 to prevent misreading blurry banners as fake AprilTag IDs (0–3 bits)."
-              >
-                ?
-              </span>
-            </span>
-            <output htmlFor={hammingId} className="mono">
-              {hammingDraft} bits
-            </output>
-          </div>
-          <input
-            id={hammingId}
-            type="range"
-            className="field-range"
-            min={MIN_HAMMING_BITS}
-            max={MAX_HAMMING_BITS}
-            step={1}
-            value={hammingDraft}
-            disabled={disabled}
-            onPointerDown={() => {
-              draggingRef.current = 'hamming';
-            }}
-            onChange={(e) => setHammingDraft(Number(e.target.value))}
-            onPointerUp={() => {
-              draggingRef.current = null;
-              if (hammingDraft !== det.max_hamming) {
-                void patchDet({max_hamming: hammingDraft});
-              }
-            }}
-            onKeyUp={() => {
-              if (hammingDraft !== det.max_hamming) {
-                void patchDet({max_hamming: hammingDraft});
-              }
-            }}
-            onBlur={() => {
-              if (draggingRef.current === 'hamming') {
-                draggingRef.current = null;
-                if (hammingDraft !== det.max_hamming) {
-                  void patchDet({max_hamming: hammingDraft});
-                }
-              }
-            }}
-          />
-          <span className="field-hint mono">0–3 bits · 0–1 avoids false IDs</span>
-        </div>
+        <CommittedRangeSlider
+          id={hammingId}
+          label="Max Hamming Error Bits"
+          helpTip="Keep at 0 or 1 to prevent misreading blurry banners as fake AprilTag IDs (0–3 bits)."
+          hint="0–3 bits · 0–1 avoids false IDs"
+          min={MIN_HAMMING_BITS}
+          max={MAX_HAMMING_BITS}
+          step={1}
+          value={det.max_hamming}
+          resetKey={camera.stable_key}
+          normalize={clampMaxHamming}
+          formatValue={(v) => `${v} bits`}
+          disabled={disabled}
+          onCommit={(val) => patchDet({max_hamming: val})}
+        />
       </fieldset>
 
       <fieldset className="fieldset-box">
@@ -521,170 +360,56 @@ export function DetectionTab({
             </select>
           </div>
 
-          <div className="field-group">
-            <div className="field-label-group">
-              <span className="field-label-group-lead">
-                <label htmlFor={minTagPxId} className="field-label">Min Tag Size</label>
-                <span
-                  className="label-help-tip"
-                  title={`Rejects tiny distant tag quads smaller than this edge length (${MIN_TAG_SIZE_PX}–${MAX_TAG_SIZE_PX} px).`}
-                  aria-label={`Rejects tiny distant tag quads smaller than this edge length (${MIN_TAG_SIZE_PX}–${MAX_TAG_SIZE_PX} px).`}
-                >
-                  ?
-                </span>
-              </span>
-              <output htmlFor={minTagPxId} className="mono">
-                {minTagPxDraft} px
-              </output>
-            </div>
-            <input
-              id={minTagPxId}
-              name="min_tag_px"
-              type="range"
-              className="field-range"
-              min={MIN_TAG_SIZE_PX}
-              max={MAX_TAG_SIZE_PX}
-              step={1}
-              value={minTagPxDraft}
-              disabled={disabled}
-              onPointerDown={() => {
-                draggingRef.current = 'min_tag_px';
-              }}
-              onChange={(e) =>
-                setMinTagPxDraft(clampMinTagPx(Number(e.target.value)))
-              }
-              onPointerUp={() => {
-                draggingRef.current = null;
-                if (minTagPxDraft !== det.min_tag_px) {
-                  void patchDet({min_tag_px: minTagPxDraft});
-                }
-              }}
-              onKeyUp={() => {
-                if (minTagPxDraft !== det.min_tag_px) {
-                  void patchDet({min_tag_px: minTagPxDraft});
-                }
-              }}
-              onBlur={() => {
-                if (draggingRef.current === 'min_tag_px') {
-                  draggingRef.current = null;
-                  if (minTagPxDraft !== det.min_tag_px) {
-                    void patchDet({min_tag_px: minTagPxDraft});
-                  }
-                }
-              }}
-            />
-            <span className="field-hint mono">{MIN_TAG_SIZE_PX}–{MAX_TAG_SIZE_PX} px min edge</span>
-          </div>
+          <CommittedRangeSlider
+            id={minTagPxId}
+            name="min_tag_px"
+            label="Min Tag Size"
+            helpTip={`Rejects tiny distant tag quads smaller than this edge length (${MIN_TAG_SIZE_PX}–${MAX_TAG_SIZE_PX} px).`}
+            hint={`${MIN_TAG_SIZE_PX}–${MAX_TAG_SIZE_PX} px min edge`}
+            min={MIN_TAG_SIZE_PX}
+            max={MAX_TAG_SIZE_PX}
+            step={1}
+            value={det.min_tag_px}
+            resetKey={camera.stable_key}
+            normalize={clampMinTagPx}
+            formatValue={(v) => `${v} px`}
+            disabled={disabled}
+            onCommit={(val) => patchDet({min_tag_px: val})}
+          />
 
-          <div className="field-group">
-            <div className="field-label-group">
-              <span className="field-label-group-lead">
-                <label htmlFor={quadSigmaId} className="field-label">Gaussian Pre-Blur</label>
-                <span
-                  className="label-help-tip"
-                  title={`Gaussian blur sigma before quad segmentation to reduce sensor noise (${MIN_QUAD_SIGMA_PX.toFixed(1)}–${MAX_QUAD_SIGMA_PX.toFixed(1)} px; 0.0 = off).`}
-                  aria-label={`Gaussian blur sigma before quad segmentation to reduce sensor noise (${MIN_QUAD_SIGMA_PX.toFixed(1)}–${MAX_QUAD_SIGMA_PX.toFixed(1)} px; 0.0 = off).`}
-                >
-                  ?
-                </span>
-              </span>
-              <output htmlFor={quadSigmaId} className="mono">
-                {quadSigmaDraft.toFixed(1)} px
-              </output>
-            </div>
-            <input
-              id={quadSigmaId}
-              name="quad_sigma"
-              type="range"
-              className="field-range"
-              min={MIN_QUAD_SIGMA_PX}
-              max={MAX_QUAD_SIGMA_PX}
-              step={QUAD_SIGMA_STEP_PX}
-              value={quadSigmaDraft}
-              disabled={disabled}
-              onPointerDown={() => {
-                draggingRef.current = 'quad_sigma';
-              }}
-              onChange={(e) =>
-                setQuadSigmaDraft(clampQuadSigmaPx(Number(e.target.value)))
-              }
-              onPointerUp={() => {
-                draggingRef.current = null;
-                if (quadSigmaDraft !== det.quad_sigma) {
-                  void patchDet({quad_sigma: quadSigmaDraft});
-                }
-              }}
-              onKeyUp={() => {
-                if (quadSigmaDraft !== det.quad_sigma) {
-                  void patchDet({quad_sigma: quadSigmaDraft});
-                }
-              }}
-              onBlur={() => {
-                if (draggingRef.current === 'quad_sigma') {
-                  draggingRef.current = null;
-                  if (quadSigmaDraft !== det.quad_sigma) {
-                    void patchDet({quad_sigma: quadSigmaDraft});
-                  }
-                }
-              }}
-            />
-            <span className="field-hint mono">{MIN_QUAD_SIGMA_PX.toFixed(1)}–{MAX_QUAD_SIGMA_PX.toFixed(1)} px (0.0 = off)</span>
-          </div>
+          <CommittedRangeSlider
+            id={quadSigmaId}
+            name="quad_sigma"
+            label="Gaussian Pre-Blur"
+            helpTip={`Gaussian blur sigma before quad segmentation to reduce sensor noise (${MIN_QUAD_SIGMA_PX.toFixed(1)}–${MAX_QUAD_SIGMA_PX.toFixed(1)} px; 0.0 = off).`}
+            hint={`${MIN_QUAD_SIGMA_PX.toFixed(1)}–${MAX_QUAD_SIGMA_PX.toFixed(1)} px (0.0 = off)`}
+            min={MIN_QUAD_SIGMA_PX}
+            max={MAX_QUAD_SIGMA_PX}
+            step={QUAD_SIGMA_STEP_PX}
+            value={det.quad_sigma}
+            resetKey={camera.stable_key}
+            normalize={clampQuadSigmaPx}
+            formatValue={(v) => `${v.toFixed(1)} px`}
+            disabled={disabled}
+            onCommit={(val) => patchDet({quad_sigma: val})}
+          />
 
-          <div className="field-group">
-            <div className="field-label-group">
-              <span className="field-label-group-lead">
-                <label htmlFor={cpuThreadsId} className="field-label">CPU Worker Threads</label>
-                <span
-                  className="label-help-tip"
-                  title={`Worker thread count used by the CPU AprilTag3 backend (${MIN_CPU_THREADS}–${MAX_CPU_THREADS}).`}
-                  aria-label={`Worker thread count used by the CPU AprilTag3 backend (${MIN_CPU_THREADS}–${MAX_CPU_THREADS}).`}
-                >
-                  ?
-                </span>
-              </span>
-              <output htmlFor={cpuThreadsId} className="mono">
-                {cpuThreadsDraft}
-              </output>
-            </div>
-            <input
-              id={cpuThreadsId}
-              name="cpu_threads"
-              type="range"
-              className="field-range"
-              min={MIN_CPU_THREADS}
-              max={MAX_CPU_THREADS}
-              step={1}
-              value={cpuThreadsDraft}
-              disabled={disabled}
-              onPointerDown={() => {
-                draggingRef.current = 'cpu_threads';
-              }}
-              onChange={(e) =>
-                setCpuThreadsDraft(clampCpuThreads(Number(e.target.value)))
-              }
-              onPointerUp={() => {
-                draggingRef.current = null;
-                if (cpuThreadsDraft !== det.cpu_threads) {
-                  void patchDet({cpu_threads: cpuThreadsDraft});
-                }
-              }}
-              onKeyUp={() => {
-                if (cpuThreadsDraft !== det.cpu_threads) {
-                  void patchDet({cpu_threads: cpuThreadsDraft});
-                }
-              }}
-              onBlur={() => {
-                if (draggingRef.current === 'cpu_threads') {
-                  draggingRef.current = null;
-                  if (cpuThreadsDraft !== det.cpu_threads) {
-                    void patchDet({cpu_threads: cpuThreadsDraft});
-                  }
-                }
-              }}
-            />
-            <span className="field-hint mono">{MIN_CPU_THREADS}–{MAX_CPU_THREADS} threads (CPU backend)</span>
-          </div>
+          <CommittedRangeSlider
+            id={cpuThreadsId}
+            name="cpu_threads"
+            label="CPU Worker Threads"
+            helpTip={`Worker thread count used by the CPU AprilTag3 backend (${MIN_CPU_THREADS}–${MAX_CPU_THREADS}).`}
+            hint={`${MIN_CPU_THREADS}–${MAX_CPU_THREADS} threads (CPU backend)`}
+            min={MIN_CPU_THREADS}
+            max={MAX_CPU_THREADS}
+            step={1}
+            value={det.cpu_threads}
+            resetKey={camera.stable_key}
+            normalize={clampCpuThreads}
+            formatValue={(v) => String(v)}
+            disabled={disabled}
+            onCommit={(val) => patchDet({cpu_threads: val})}
+          />
 
           <label className="check-label" htmlFor={contig3BitId}>
             <input
@@ -710,4 +435,4 @@ export function DetectionTab({
       </details>
     </div>
   );
-}
+});

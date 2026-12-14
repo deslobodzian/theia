@@ -75,6 +75,26 @@ export function shouldPromptForMatchLockTokenBeforeRequest(
   return Boolean(requiresToken) && !isLoopbackHostname(hostname);
 }
 
+/**
+ * Engaging Match Lock (Off -> ON) stays one-click when no remote token is required,
+ * whereas unlocking Match Lock (ON -> Off) ALWAYS opens a native <dialog> confirmation
+ * (even on loopback or when no unlock token is configured).
+ */
+export function shouldConfirmMatchLockAction(
+  targetLocked: boolean,
+  requiresToken: boolean | undefined,
+  hostname: string | null | undefined,
+): {openDialog: boolean; requireToken: boolean} {
+  const requireToken = shouldPromptForMatchLockTokenBeforeRequest(
+    requiresToken,
+    hostname,
+  );
+  if (!targetLocked) {
+    return {openDialog: true, requireToken};
+  }
+  return {openDialog: requireToken, requireToken};
+}
+
 export function shouldOpenTokenDialogAfterAttempt(
   result: boolean | MatchLockAttemptResult | void,
 ): boolean {
@@ -99,6 +119,7 @@ interface TrustSafetyHeaderProps {
   connectionState: ConnectionState;
   transportMode: TransportMode;
   lastUpdateLocalMs: number | null;
+  serverHost?: string;
   activePage: ActivePage;
   selectedCameraName: string | null;
   lastError: string | null;
@@ -155,6 +176,7 @@ export function TrustSafetyHeader({
   connectionState,
   transportMode,
   lastUpdateLocalMs,
+  serverHost,
   activePage,
   selectedCameraName,
   lastError,
@@ -175,7 +197,12 @@ export function TrustSafetyHeader({
   const [lockBusy, setLockBusy] = useState(false);
   const [unlockDialogOpen, setUnlockDialogOpen] = useState(false);
   const [pendingLockTarget, setPendingLockTarget] = useState(false);
+  const [dialogRequiresToken, setDialogRequiresToken] = useState(false);
   const [unlockToken, setUnlockToken] = useState('');
+
+  const resolvedServerHost =
+    (serverHost && serverHost.trim()) ||
+    (typeof window !== 'undefined' && window.location?.host ? window.location.host : '');
 
   useEffect(() => {
     const el = headerRef.current;
@@ -238,18 +265,20 @@ export function TrustSafetyHeader({
     const targetLocked = !snapshot.match_lock;
     const hostname =
       typeof window !== 'undefined' ? window.location.hostname : '';
-    if (
-      shouldPromptForMatchLockTokenBeforeRequest(
-        snapshot.match_lock_unlock_requires_token,
-        hostname,
-      )
-    ) {
+    const policy = shouldConfirmMatchLockAction(
+      targetLocked,
+      snapshot.match_lock_unlock_requires_token,
+      hostname,
+    );
+    if (policy.openDialog) {
       onDismissError();
       setUnlockToken('');
       setPendingLockTarget(targetLocked);
+      setDialogRequiresToken(policy.requireToken);
       setUnlockDialogOpen(true);
       return;
     }
+    // One-click rapid Match Lock engage (Off -> ON) when no remote token is required.
     setLockBusy(true);
     try {
       const res = await onToggleMatchLock(targetLocked);
@@ -258,6 +287,7 @@ export function TrustSafetyHeader({
         onDismissError();
         setUnlockToken('');
         setPendingLockTarget(targetLocked);
+        setDialogRequiresToken(true);
         setUnlockDialogOpen(true);
       } else if (!didMatchLockAttemptSucceed(res)) {
         setUnlockToken('');
@@ -267,19 +297,28 @@ export function TrustSafetyHeader({
     }
   }
 
-  async function handleMatchLockWithTokenSubmit(e: FormEvent) {
+  async function handleMatchLockDialogSubmit(e: FormEvent) {
     e.preventDefault();
     if (!snapshot || lockBusy) return;
     const token = unlockToken.trim();
-    if (!token) return;
+    if (dialogRequiresToken && !token) return;
     setLockBusy(true);
     try {
-      const res = await onToggleMatchLock(pendingLockTarget, {
-        unlockToken: token,
-      });
+      const opts: {unlockToken?: string; confirm?: boolean} = {};
+      if (!pendingLockTarget) {
+        opts.confirm = true;
+      }
+      if (dialogRequiresToken) {
+        opts.unlockToken = token;
+      }
+      const res = await onToggleMatchLock(pendingLockTarget, opts);
       if (didMatchLockAttemptSucceed(res)) {
         setUnlockToken('');
         setUnlockDialogOpen(false);
+      } else if (shouldOpenTokenDialogAfterAttempt(res)) {
+        // Server required an unlock token (e.g., proxied loopback): stay open and reveal token input.
+        setDialogRequiresToken(true);
+        setUnlockToken('');
       }
     } finally {
       setLockBusy(false);
@@ -455,7 +494,14 @@ export function TrustSafetyHeader({
       {/* Row 2 (32px): Single-Line Quiet Status Telemetry Strip */}
       <div className="trust-strip" aria-label="System trust and safety telemetry">
         {/* Link Liveness */}
-        <div className="trust-cell trust-cell-link">
+        <div
+          className="trust-cell trust-cell-link"
+          title={
+            transportMode === 'live' && resolvedServerHost
+              ? `Vision server: ${resolvedServerHost}`
+              : undefined
+          }
+        >
           <StatusBadge
             className="trust-badge-link"
             severity={linkSev}
@@ -471,6 +517,11 @@ export function TrustSafetyHeader({
                       : 'Disconnected'
             }
           />
+          {transportMode === 'live' && resolvedServerHost && (
+            <span className="trust-cell-mono trust-link-host">
+              {resolvedServerHost}
+            </span>
+          )}
           {transportMode === 'live' && (
             <span className="trust-cell-mono trust-link-age">
               {formatLinkUpdateAge(lastUpdateAgeMs)}
@@ -749,12 +800,12 @@ export function TrustSafetyHeader({
             <IconRefresh size={14} />
             <span>
               {connectionState === 'reconnecting'
-                ? `Live Server connection dropped${
+                ? `Live Server${resolvedServerHost ? ` (${resolvedServerHost})` : ''} connection dropped${
                     lastUpdateAgeMs !== null
                       ? ` (last update ${lastUpdateAgeMs} ms ago)`
                       : ''
                   } — auto-reconnecting with exponential backoff (no page reload needed)…`
-                : 'Connecting to Mac mini vision server… If running offline without a robot, switch to Recorded Replay mode.'}
+                : `Connecting to vision server${resolvedServerHost ? ` (${resolvedServerHost})` : ''}… If running offline without a robot, switch to Recorded Replay mode.`}
             </span>
           </div>
           <button
@@ -789,34 +840,42 @@ export function TrustSafetyHeader({
         className="modal-dialog"
         aria-labelledby={unlockTitleId}
       >
-        <form onSubmit={(e) => void handleMatchLockWithTokenSubmit(e)}>
+        <form onSubmit={(e) => void handleMatchLockDialogSubmit(e)}>
           <div className="modal-header">
-            <h1 id={unlockTitleId} className="row-wrap">
+            <h2 id={unlockTitleId} className="row-wrap">
               {pendingLockTarget ? <IconLock size={18} /> : <IconUnlock size={18} />}
-              <span>Match Lock Token Required</span>
-            </h1>
+              <span>
+                {pendingLockTarget
+                  ? 'Match Lock Token Required'
+                  : 'Confirm Match Lock Unlock'}
+              </span>
+            </h2>
           </div>
           <div className="modal-body">
             <p className="field-hint">
               {pendingLockTarget
                 ? 'Enter the Match Lock unlock token to enable Match Lock and lock configuration, calibration, transform, layout, and NetworkTables edits.'
-                : 'Enter the Match Lock unlock token to unlock Match Lock and re-enable configuration and calibration edits.'}
+                : dialogRequiresToken
+                  ? 'Unlocking Match Lock re-enables live configuration, calibration, transform, layout, and NetworkTables edits. Enter the unlock token to confirm.'
+                  : 'Unlocking Match Lock re-enables live configuration, calibration, transform, layout, and NetworkTables edits. Confirm before making changes near a match.'}
             </p>
-            <div className="field-group">
-              <label htmlFor={unlockTokenInputId} className="field-label">
-                Unlock Token
-              </label>
-              <input
-                id={unlockTokenInputId}
-                type="password"
-                autoComplete="off"
-                className="field-input field-input-mono"
-                value={unlockToken}
-                disabled={lockBusy}
-                autoFocus
-                onChange={(e) => setUnlockToken(e.target.value)}
-              />
-            </div>
+            {dialogRequiresToken && (
+              <div className="field-group">
+                <label htmlFor={unlockTokenInputId} className="field-label">
+                  Unlock Token
+                </label>
+                <input
+                  id={unlockTokenInputId}
+                  type="password"
+                  autoComplete="off"
+                  className="field-input field-input-mono"
+                  value={unlockToken}
+                  disabled={lockBusy}
+                  autoFocus
+                  onChange={(e) => setUnlockToken(e.target.value)}
+                />
+              </div>
+            )}
             {lastError && (
               <div className="alert-banner alert-banner-fault" role="alert">
                 <span className="alert-icon">
@@ -833,6 +892,7 @@ export function TrustSafetyHeader({
             <button
               type="button"
               className="btn"
+              autoFocus={!dialogRequiresToken}
               disabled={lockBusy}
               onClick={() => setUnlockDialogOpen(false)}
             >
@@ -841,7 +901,9 @@ export function TrustSafetyHeader({
             <button
               type="submit"
               className={pendingLockTarget ? 'btn btn-primary' : 'btn btn-danger'}
-              disabled={lockBusy || unlockToken.trim().length === 0}
+              disabled={
+                lockBusy || (dialogRequiresToken && unlockToken.trim().length === 0)
+              }
             >
               {pendingLockTarget ? <IconLock size={15} /> : <IconUnlock size={15} />}
               <span>

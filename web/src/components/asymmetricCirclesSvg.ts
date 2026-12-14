@@ -16,6 +16,7 @@ import {
   MIN_CIRCLES_ROWS,
   MIN_CIRCLES_SPACING_M,
 } from '../types';
+import {openPrintHtmlWindow} from './svgPrint';
 
 export type CirclesGridPaperSize = 'letter' | 'a4';
 export type CirclesGridOrientation = 'landscape' | 'portrait';
@@ -573,16 +574,5 @@ export function downloadAsymmetricCirclesSvg(spec: AsymmetricCirclesSvgSpec): vo
 
 export function printAsymmetricCirclesSvg(spec: AsymmetricCirclesSvgSpec): boolean {
   const html = buildAsymmetricCirclesPrintHtml(spec);
-  // Omit 'noopener,noreferrer' in windowFeatures because HTML Living Standard forces
-  // window.open(..., 'noopener') to return null; sever opener explicitly after writing HTML.
-  const win = window.open('', '_blank');
-  if (!win) {
-    downloadAsymmetricCirclesSvg(spec);
-    return false;
-  }
-  win.document.open();
-  win.document.write(html);
-  win.document.close();
-  win.opener = null;
-  return true;
+  return openPrintHtmlWindow(html, () => downloadAsymmetricCirclesSvg(spec));
 }

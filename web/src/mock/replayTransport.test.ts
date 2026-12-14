@@ -605,7 +605,7 @@ describe('ReplayVisionTransport Match Lock enforcement parity (HTTP 423)', () =>
     await expect(replay.updateFusion({disagreement_threshold_m: 0.4})).rejects.toMatchObject(lockedExpectation);
     await expect(replay.setFieldLayout({preset: 'demo-arena'})).rejects.toMatchObject(lockedExpectation);
     await expect(replay.triggerFaultScenario('half_fps', camKey)).rejects.toMatchObject(lockedExpectation);
-    await expect(replay.deleteRecording('replay-sample-001.png')).rejects.toMatchObject(lockedExpectation);
+    await expect(replay.deleteRecording('replay-sample-001')).rejects.toMatchObject(lockedExpectation);
 
     // Read-only actions & camera identify remain allowed under Match Lock (matching vision_server.cc).
     await expect(replay.refreshState()).resolves.toMatchObject({match_lock: true});
@@ -972,5 +972,51 @@ describe('ReplayVisionTransport sim_robot_pose_topic & sim_pose_active parity', 
     await expect(
       replay2.updateNt4({sim_robot_pose_topic: '/Robot/Locked'}),
     ).rejects.toMatchObject({name: 'TransportError', status: 423, locked: true});
+  });
+
+  it('maintains stem-only recording IDs, live-parity fusion clamps [0.02..5.0 m, 0.5..90 deg], and unsaved_changes=false on importCalibrationJson', async () => {
+    const replay = new ReplayVisionTransport();
+    const initialSnap = await replay.refreshState();
+    const camKey = initialSnap.cameras[0].stable_key;
+
+    // Initial + captured recording IDs are stem-only (no file extension, matching core/recording.cc)
+    const initialList = await replay.listRecordings();
+    expect(initialList[0].id).toBe('replay-sample-001');
+    expect(initialList[0].id).not.toMatch(/\.(?:png|bmp|json)$/i);
+
+    await replay.captureSnapshot(camKey);
+    const afterCapture = await replay.listRecordings();
+    expect(afterCapture[0].id).not.toMatch(/\.(?:png|bmp|json)$/i);
+
+    // Fusion disagreement clamps match server/vision_server.cc [0.02, 5.0] m and [0.5, 90.0] deg
+    const lowClamped = await replay.updateFusion({
+      disagreement_threshold_m: 0.001,
+      disagreement_threshold_deg: 0.1,
+    });
+    expect(lowClamped.fusion.disagreement_threshold_m).toBe(0.02);
+    expect(lowClamped.fusion.disagreement_threshold_deg).toBe(0.5);
+
+    const highClamped = await replay.updateFusion({
+      disagreement_threshold_m: 25.0,
+      disagreement_threshold_deg: 180.0,
+    });
+    expect(highClamped.fusion.disagreement_threshold_m).toBe(5.0);
+    expect(highClamped.fusion.disagreement_threshold_deg).toBe(90.0);
+
+    await expect(
+      replay.updateFusion({disagreement_threshold_m: Number.NaN}),
+    ).rejects.toMatchObject({name: 'TransportError', status: 400});
+
+    // updateFusion marked unsaved_changes = true; importCalibrationJson persists immediately (unsaved_changes = false)
+    expect(highClamped.unsaved_changes).toBe(true);
+    await replay.importCalibrationJson(camKey, 'opencv', {
+      image_width: 1280,
+      image_height: 720,
+      camera_matrix: {rows: 3, cols: 3, data: [812, 0, 640, 0, 814, 360, 0, 0, 1]},
+      dist_coeffs: {rows: 1, cols: 5, data: [0, 0, 0, 0, 0]},
+      reproj_error_px: 0.24,
+    });
+    const afterCalImport = await replay.refreshState();
+    expect(afterCalImport.unsaved_changes).toBe(false);
   });
 });

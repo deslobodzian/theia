@@ -1,4 +1,4 @@
-import {useEffect, useId, useRef, useState} from 'react';
+import {memo, useEffect, useId, useRef, useState} from 'react';
 import type {CameraState, CopyFromCameraRequest} from '../types';
 import {IconAlertTriangle, IconCopy, IconTrash, IconUpload} from './Icons';
 
@@ -8,10 +8,10 @@ interface CopySettingsDialogProps {
   allCameras: CameraState[];
   disabled: boolean;
   onClose: () => void;
-  onConfirm: (req: CopyFromCameraRequest) => Promise<void>;
+  onConfirm: (req: CopyFromCameraRequest) => Promise<boolean | void>;
 }
 
-export function CopySettingsDialog({
+export const CopySettingsDialog = memo(function CopySettingsDialog({
   open,
   targetCamera,
   allCameras,
@@ -34,6 +34,7 @@ export function CopySettingsDialog({
   const [copyCalibration, setCopyCalibration] = useState(false);
   const [confirmCalWarn, setConfirmCalWarn] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   useEffect(() => {
     const dlg = dialogRef.current;
@@ -42,6 +43,7 @@ export function CopySettingsDialog({
       setSourceKey(otherCameras[0]?.stable_key ?? '');
       setCopyCalibration(false);
       setConfirmCalWarn(false);
+      setActionError(null);
       dlg.showModal();
     } else if (!open && dlg.open) {
       dlg.close();
@@ -69,8 +71,9 @@ export function CopySettingsDialog({
   async function handleApply() {
     if (!canSubmit) return;
     setBusy(true);
+    setActionError(null);
     try {
-      await onConfirm({
+      const result = await onConfirm({
         source_key: sourceKey,
         copy_detector: copyDetector,
         copy_stream: copyStream,
@@ -78,7 +81,15 @@ export function CopySettingsDialog({
         copy_calibration: copyCalibration,
         confirm_calibration_warning: confirmCalWarn,
       });
+      if (result === false) {
+        setActionError('Failed to copy camera settings. Check server connection and try again.');
+        return;
+      }
       dialogRef.current?.close();
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : 'Failed to copy camera settings.',
+      );
     } finally {
       setBusy(false);
     }
@@ -91,10 +102,10 @@ export function CopySettingsDialog({
       aria-labelledby={titleId}
     >
       <div className="modal-header">
-        <h1 id={titleId} className="row-wrap">
+        <h2 id={titleId} className="row-wrap">
           <IconCopy size={18} />
           <span>Copy Settings to {targetCamera.name}</span>
-        </h1>
+        </h2>
       </div>
 
       <div className="modal-body">
@@ -196,6 +207,17 @@ export function CopySettingsDialog({
                 </div>
               </div>
             )}
+            {actionError && (
+              <div className="alert-banner alert-banner-fault" role="alert">
+                <span className="alert-icon">
+                  <IconAlertTriangle size={18} />
+                </span>
+                <div className="alert-body">
+                  <span className="alert-title">Cannot copy settings</span>
+                  <p className="alert-detail">{actionError}</p>
+                </div>
+              </div>
+            )}
           </>
         )}
       </div>
@@ -220,7 +242,7 @@ export function CopySettingsDialog({
       </div>
     </dialog>
   );
-}
+});
 
 interface ImportConfigDialogProps {
   open: boolean;
@@ -229,7 +251,7 @@ interface ImportConfigDialogProps {
   onImport: (configObj: unknown) => Promise<void>;
 }
 
-export function ImportConfigDialog({
+export const ImportConfigDialog = memo(function ImportConfigDialog({
   open,
   disabled,
   onClose,
@@ -306,10 +328,10 @@ export function ImportConfigDialog({
       aria-labelledby={titleId}
     >
       <div className="modal-header">
-        <h1 id={titleId} className="row-wrap">
+        <h2 id={titleId} className="row-wrap">
           <IconUpload size={18} />
           <span>Import Vision Configuration JSON</span>
-        </h1>
+        </h2>
       </div>
 
       <div className="modal-body">
@@ -382,16 +404,16 @@ export function ImportConfigDialog({
       </div>
     </dialog>
   );
-}
+});
 
 interface DeleteCameraDialogProps {
   camera: CameraState | null;
   disabled: boolean;
   onClose: () => void;
-  onConfirm: (stableKey: string) => Promise<void>;
+  onConfirm: (stableKey: string) => Promise<boolean | void>;
 }
 
-export function DeleteCameraDialog({
+export const DeleteCameraDialog = memo(function DeleteCameraDialog({
   camera,
   disabled,
   onClose,
@@ -400,11 +422,13 @@ export function DeleteCameraDialog({
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const titleId = useId();
   const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   useEffect(() => {
     const dlg = dialogRef.current;
     if (!dlg) return;
     if (camera && !dlg.open) {
+      setActionError(null);
       dlg.showModal();
     } else if (!camera && dlg.open) {
       dlg.close();
@@ -425,9 +449,18 @@ export function DeleteCameraDialog({
   async function handleDelete() {
     if (!camera || disabled || busy) return;
     setBusy(true);
+    setActionError(null);
     try {
-      await onConfirm(camera.stable_key);
+      const result = await onConfirm(camera.stable_key);
+      if (result === false) {
+        setActionError('Failed to remove saved camera. Check server connection and try again.');
+        return;
+      }
       dialogRef.current?.close();
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : 'Failed to remove saved camera.',
+      );
     } finally {
       setBusy(false);
     }
@@ -440,10 +473,10 @@ export function DeleteCameraDialog({
       aria-labelledby={titleId}
     >
       <div className="modal-header">
-        <h1 id={titleId} className="row-wrap">
+        <h2 id={titleId} className="row-wrap">
           <IconTrash size={18} />
           <span>Remove Saved Offline Camera?</span>
-        </h1>
+        </h2>
       </div>
 
       <div className="modal-body">
@@ -459,6 +492,17 @@ export function DeleteCameraDialog({
               <p className="alert-detail">
                 This deletes its saved Robot-to-Camera extrinsics, detector settings, and per-resolution lens calibrations from configuration memory. If the camera is merely unplugged right now, click Cancel and plug it back in instead.
               </p>
+            </div>
+          </div>
+        )}
+        {actionError && (
+          <div className="alert-banner alert-banner-fault" role="alert">
+            <span className="alert-icon">
+              <IconAlertTriangle size={18} />
+            </span>
+            <div className="alert-body">
+              <span className="alert-title">Cannot remove camera</span>
+              <p className="alert-detail">{actionError}</p>
             </div>
           </div>
         )}
@@ -484,4 +528,4 @@ export function DeleteCameraDialog({
       </div>
     </dialog>
   );
-}
+});

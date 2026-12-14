@@ -21,6 +21,7 @@ import {
   getArucoMarkerBitMatrix,
   isArucoDictionaryId,
 } from './arucoDictionaries';
+import {openPrintHtmlWindow} from './svgPrint';
 
 export type CharucoPaperSize = 'letter' | 'a4';
 export type CharucoOrientation = 'landscape' | 'portrait';
@@ -675,16 +676,5 @@ export function downloadCharucoSvg(spec: CharucoSvgSpec): void {
 
 export function printCharucoSvg(spec: CharucoSvgSpec): boolean {
   const html = buildCharucoPrintHtml(spec);
-  // Omit 'noopener,noreferrer' in windowFeatures because HTML Living Standard forces
-  // window.open(..., 'noopener') to return null; sever opener explicitly after writing HTML.
-  const win = window.open('', '_blank');
-  if (!win) {
-    downloadCharucoSvg(spec);
-    return false;
-  }
-  win.document.open();
-  win.document.write(html);
-  win.document.close();
-  win.opener = null;
-  return true;
+  return openPrintHtmlWindow(html, () => downloadCharucoSvg(spec));
 }

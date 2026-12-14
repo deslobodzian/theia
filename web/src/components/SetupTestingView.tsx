@@ -1,10 +1,17 @@
-import {useEffect, useId, useState, type FormEvent} from 'react';
+import {memo, useEffect, useId, useState, type FormEvent} from 'react';
 import {
   DEFAULT_NT4_PORT,
   DEFAULT_SIM_ROBOT_POSE_TOPIC,
   FAULT_SCENARIOS,
   inferFieldOriginConvention,
   LAYOUT_SHORT_HASH_CHARS,
+  MAX_DISAGREEMENT_THRESHOLD_DEG,
+  MAX_DISAGREEMENT_THRESHOLD_M,
+  MAX_FRC_TEAM_NUMBER,
+  MAX_TCP_PORT,
+  MIN_DISAGREEMENT_THRESHOLD_DEG,
+  MIN_DISAGREEMENT_THRESHOLD_M,
+  MIN_TCP_PORT,
   type AppSnapshot,
   type FaultScenarioId,
   type FieldLayoutRequest,
@@ -44,23 +51,26 @@ interface SetupTestingViewProps {
   onTriggerFault: (scenario: FaultScenarioId) => Promise<void>;
 }
 
-// FRC team IPv4 octet split (10.TE.AM.2) and persisted config team number upper bound (core/persistence.cc).
+// FRC team IPv4 octet split (10.TE.AM.2). Teams above MAX_FRC_TEAM_NUMBER (25599) cannot
+// encode TE into a valid IPv4 octet (<= 255) and require an explicit Server Host Override.
 const FRC_TEAM_IP_OCTET_DIVISOR = 100;
-const MAX_CONFIG_FRC_TEAM_NUMBER = 99999;
 
-// Multi-camera pose disagreement input limits (matches server/vision_server.cc bounds).
+// Multi-camera pose disagreement input step sizes (bounds imported from types.ts).
 // Step 0.01 m ensures default 0.25 m and every centimeter increment passes HTML5 stepMismatch validation.
-const MIN_DISAGREEMENT_M = 0.02;
-const MAX_DISAGREEMENT_M = 5.0;
 const DISAGREEMENT_STEP_M = 0.01;
-const MIN_DISAGREEMENT_DEG = 0.5;
-const MAX_DISAGREEMENT_DEG = 90;
 const DISAGREEMENT_STEP_DEG = 0.5;
 
-function previewTeamIp(teamStr: string, hostStr: string, portStr: string): string {
-  const port = Number(portStr) || DEFAULT_NT4_PORT;
+export function previewTeamIp(teamStr: string, hostStr: string, portStr: string): string {
+  const rawPort = Number(portStr);
+  const port =
+    Number.isInteger(rawPort) && rawPort >= MIN_TCP_PORT && rawPort <= MAX_TCP_PORT
+      ? rawPort
+      : DEFAULT_NT4_PORT;
   if (hostStr.trim()) return `${hostStr.trim()}:${port}`;
   const team = Number(teamStr);
+  if (Number.isFinite(team) && team > MAX_FRC_TEAM_NUMBER) {
+    return `Invalid team # (max ${MAX_FRC_TEAM_NUMBER} for 10.TE.AM.2 — set Host Override)`;
+  }
   if (Number.isFinite(team) && team > 0) {
     const hi = Math.floor(team / FRC_TEAM_IP_OCTET_DIVISOR);
     const lo = team % FRC_TEAM_IP_OCTET_DIVISOR;
@@ -69,7 +79,7 @@ function previewTeamIp(teamStr: string, hostStr: string, portStr: string): strin
   return `127.0.0.1:${port}`;
 }
 
-export function SetupTestingView({
+export const SetupTestingView = memo(function SetupTestingView({
   snapshot,
   transportMode,
   disabled,
@@ -545,7 +555,7 @@ export function SetupTestingView({
                     name="team_number"
                     type="number"
                     min={0}
-                    max={MAX_CONFIG_FRC_TEAM_NUMBER}
+                    max={MAX_FRC_TEAM_NUMBER}
                     className="field-input field-input-mono"
                     value={ntTeam}
                     disabled={disabled || ntBusy}
@@ -561,6 +571,8 @@ export function SetupTestingView({
                     id={ntPortId}
                     name="server_port"
                     type="number"
+                    min={MIN_TCP_PORT}
+                    max={MAX_TCP_PORT}
                     className="field-input field-input-mono"
                     value={ntPort}
                     disabled={disabled || ntBusy}
@@ -575,7 +587,16 @@ export function SetupTestingView({
                     Table Prefix
                   </label>
                   <span className="field-hint mono">
-                    Target: {previewTeamIp(ntTeam, ntHost, ntPort)}
+                    Target:{' '}
+                    <span
+                      className={
+                        !ntHost.trim() && Number(ntTeam) > MAX_FRC_TEAM_NUMBER
+                          ? 'text-fault'
+                          : undefined
+                      }
+                    >
+                      {previewTeamIp(ntTeam, ntHost, ntPort)}
+                    </span>
                   </span>
                 </div>
                 <input
@@ -782,8 +803,8 @@ export function SetupTestingView({
                     name="disagreement_threshold_m"
                     type="number"
                     step={DISAGREEMENT_STEP_M}
-                    min={MIN_DISAGREEMENT_M}
-                    max={MAX_DISAGREEMENT_M}
+                    min={MIN_DISAGREEMENT_THRESHOLD_M}
+                    max={MAX_DISAGREEMENT_THRESHOLD_M}
                     className="field-input field-input-mono"
                     value={threshM}
                     disabled={disabled || fusionBusy}
@@ -799,8 +820,8 @@ export function SetupTestingView({
                     name="disagreement_threshold_deg"
                     type="number"
                     step={DISAGREEMENT_STEP_DEG}
-                    min={MIN_DISAGREEMENT_DEG}
-                    max={MAX_DISAGREEMENT_DEG}
+                    min={MIN_DISAGREEMENT_THRESHOLD_DEG}
+                    max={MAX_DISAGREEMENT_THRESHOLD_DEG}
                     className="field-input field-input-mono"
                     value={threshDeg}
                     disabled={disabled || fusionBusy}
@@ -1119,4 +1140,4 @@ export function SetupTestingView({
       </section>
     </section>
   );
-}
+});

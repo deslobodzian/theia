@@ -1,4 +1,4 @@
-import {useId} from 'react';
+import {memo, useId} from 'react';
 import {HIGH_AMBIGUITY_RATIO_THRESHOLD, type CameraState} from '../types';
 import {StatusBadge} from './CameraFaultBanners';
 
@@ -8,7 +8,7 @@ interface TagsTableProps {
   onSelectTag: (tagId: number | null) => void;
 }
 
-export function TagsTable({
+export const TagsTable = memo(function TagsTable({
   camera,
   selectedTagId,
   onSelectTag,
@@ -144,4 +144,4 @@ export function TagsTable({
       </div>
     </section>
   );
-}
+});

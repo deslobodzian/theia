@@ -447,4 +447,135 @@ describe('VisionStore non-ratcheting frame age & replay isolation', () => {
 
     store.stop();
   });
+
+  it('prevents an in-flight JPEG decode from clobbering a newer Gray8 frame and defers JPEG dimensions until commit', async () => {
+    const dummy = makeDummyTransport();
+    const store = createVisionStore({
+      initialMode: 'live',
+      uiThrottleMs: 0,
+      createLiveTransport: () => dummy.transport,
+    });
+    store.start();
+
+    let resolveBitmap!: (bmp: ImageBitmap) => void;
+    const origCreateImageBitmap = globalThis.createImageBitmap;
+    globalThis.createImageBitmap = vi.fn(
+      () =>
+        new Promise<ImageBitmap>((resolve) => {
+          resolveBitmap = resolve;
+        }),
+    ) as typeof createImageBitmap;
+
+    try {
+      const jpegPkt: Vis2Packet = {
+        ...makePacket('cam-a', 1, 10),
+        isJpeg: true,
+        width: 640,
+        height: 360,
+        pixels: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
+      };
+      store.ingestPacket(jpegPkt, 1000);
+      const buf = store.getCameraBuffer('cam-a')!;
+      expect(buf.decodeInFlight).toBe(true);
+      // Width/height deferred until async bitmap commits
+      expect(buf.width).toBe(0);
+      expect(buf.height).toBe(0);
+
+      // Newer Gray8 frame arrives while JPEG createImageBitmap is still pending
+      const grayBytes = new Uint8Array(16 * 12).fill(128);
+      const grayPkt: Vis2Packet = {
+        ...makePacket('cam-a', 2, 10),
+        isJpeg: false,
+        width: 16,
+        height: 12,
+        pixels: grayBytes,
+      };
+      store.ingestPacket(grayPkt, 1016);
+      expect(buf.isJpegFrame).toBe(false);
+      expect(buf.decodeInFlight).toBe(false);
+      expect(buf.width).toBe(16);
+      expect(buf.height).toBe(12);
+
+      // Stale JPEG decode resolves afterward: bitmap MUST be closed and NOT clobber Gray8
+      let closed = false;
+      const staleBmp = {
+        width: 640,
+        height: 360,
+        close() {
+          closed = true;
+        },
+      } as unknown as ImageBitmap;
+      resolveBitmap(staleBmp);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(closed).toBe(true);
+      expect(buf.bitmap).toBeNull();
+      expect(buf.isJpegFrame).toBe(false);
+      expect(buf.width).toBe(16);
+      expect(buf.height).toBe(12);
+    } finally {
+      globalThis.createImageBitmap = origCreateImageBitmap;
+      store.stop();
+    }
+  });
+
+  it('resets scratchCanvas dimensions to 0x0 on buffer disposal and notifies listeners when runAction clears lastError', async () => {
+    let failNext = true;
+    const transport = {
+      mode: 'live',
+      start(c: VisionTransportCallbacks) {
+        c.onConnectionChange('connected');
+      },
+      stop() {},
+      setStreamSelection() {},
+      async exportConfig() {
+        if (failNext) {
+          failNext = false;
+          throw new Error('temporary failure');
+        }
+        return {schema_version: 1};
+      },
+    } as unknown as VisionTransport;
+
+    const store = createVisionStore({
+      initialMode: 'live',
+      uiThrottleMs: 0,
+      createLiveTransport: () => transport,
+    });
+    store.start();
+
+    store.ingestPacket(
+      {
+        ...makePacket('cam-a', 1, 10),
+        width: 8,
+        height: 6,
+        pixels: new Uint8Array(48).fill(64),
+      },
+      1000,
+    );
+    const buf = store.getCameraBuffer('cam-a')!;
+    const fakeScratch = {width: 8, height: 6} as HTMLCanvasElement;
+    buf.scratchCanvas = fakeScratch;
+
+    // First action records an error
+    expect(await store.exportConfig()).toBeNull();
+    expect(store.getUiState().lastError).toBe('temporary failure');
+
+    // Second action succeeds without emitting a snapshot -> subscribers MUST still be notified of cleared error
+    let notifications = 0;
+    const unsub = store.subscribe(() => {
+      notifications += 1;
+    });
+    expect(await store.exportConfig()).toEqual({schema_version: 1});
+    expect(store.getUiState().lastError).toBeNull();
+    expect(notifications).toBeGreaterThanOrEqual(1);
+    unsub();
+
+    // Disposing buffers resets scratchCanvas backing store dimensions to 0x0
+    store.stop();
+    expect(fakeScratch.width).toBe(0);
+    expect(fakeScratch.height).toBe(0);
+    expect(buf.scratchCanvas).toBeNull();
+  });
 });

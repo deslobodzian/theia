@@ -239,11 +239,13 @@ export function App() {
   );
 
   const handleUpdateCameraConfig = useCallback(
-    async (stableKey: string, patch: CameraConfigPatch) => {
+    async (stableKey: string, patch: CameraConfigPatch): Promise<boolean> => {
       const res = await store.updateCameraConfig(stableKey, patch);
       if (res) {
         setAnnouncement('Updated camera configuration.');
+        return true;
       }
+      return false;
     },
     [store],
   );
@@ -268,9 +270,12 @@ export function App() {
   const handleDeleteCamera = useCallback(
     async (stableKey: string) => {
       const res = await store.deleteCamera(stableKey);
-      if (res) {
-        setAnnouncement('Removed offline saved camera.');
+      if (!res) {
+        throw new Error(
+          store.getUiState().lastError || 'Failed to remove saved camera.',
+        );
       }
+      setAnnouncement('Removed offline saved camera.');
     },
     [store],
   );
@@ -279,9 +284,12 @@ export function App() {
     async (req: CopyFromCameraRequest) => {
       if (!selectedCamera) return;
       const res = await store.copyCameraSettings(selectedCamera.stable_key, req);
-      if (res) {
-        setAnnouncement(`Copied settings into ${selectedCamera.name}.`);
+      if (!res) {
+        throw new Error(
+          store.getUiState().lastError || 'Failed to copy camera settings.',
+        );
       }
+      setAnnouncement(`Copied settings into ${selectedCamera.name}.`);
     },
     [store, selectedCamera],
   );
@@ -342,9 +350,47 @@ export function App() {
   );
 
   const listRecordings = useCallback(async () => {
-    const list = await store.listRecordings();
-    return list ?? [];
+    return store.listRecordings();
   }, [store]);
+
+  const getRecordingDownloadUrl = useCallback(
+    (imageUrlOrFilename: string) => store.recordingDownloadUrl(imageUrlOrFilename),
+    [store],
+  );
+
+  const getLastError = useCallback(() => store.getUiState().lastError, [store]);
+  const handleDismissError = useCallback(() => store.clearError(), [store]);
+  const handleOpenCopyDialog = useCallback(() => setCopyDialogOpen(true), []);
+  const handleCloseCopyDialog = useCallback(() => setCopyDialogOpen(false), []);
+  const handleOpenImportDialog = useCallback(() => setImportDialogOpen(true), []);
+  const handleCloseImportDialog = useCallback(() => setImportDialogOpen(false), []);
+  const handleCloseDeleteDialog = useCallback(() => setDeleteTargetCamera(null), []);
+  const handleOpenSetup = useCallback(() => handleSelectPage('setup'), [handleSelectPage]);
+
+  const handleCalibrateStart = useCallback(
+    async (k: string, opts?: CalibrationStartRequest) => {
+      await store.calibrateStart(k, opts);
+    },
+    [store],
+  );
+  const handleCalibrateCapture = useCallback(
+    async (k: string) => {
+      await store.calibrateCapture(k);
+    },
+    [store],
+  );
+  const handleCalibrateSolve = useCallback(
+    async (k: string) => {
+      await store.calibrateSolve(k);
+    },
+    [store],
+  );
+  const handleCalibrateCancel = useCallback(
+    async (k: string) => {
+      await store.calibrateCancel(k);
+    },
+    [store],
+  );
 
   const handleDeleteCalibrationSample = useCallback(
     async (stableKey: string, sampleId: number) => {
@@ -400,6 +446,7 @@ export function App() {
         connectionState={ui.connectionState}
         transportMode={ui.transportMode}
         lastUpdateLocalMs={ui.lastUpdateLocalMs}
+        serverHost={store.getServerHost()}
         activePage={activePage}
         selectedCameraName={selectedCamera?.name ?? null}
         lastError={ui.lastError}
@@ -409,7 +456,7 @@ export function App() {
         onToggleMatchLock={handleToggleMatchLock}
         onSaveConfig={handleSaveConfig}
         onTriggerFault={handleTriggerFault}
-        onDismissError={() => store.clearError()}
+        onDismissError={handleDismissError}
       />
 
       <main id="main-content" tabIndex={-1} className="app-main">
@@ -463,19 +510,11 @@ export function App() {
             onSaveConfig={handleSaveConfig}
             onIdentify={handleIdentifyCamera}
             onCaptureSnapshot={handleCaptureSnapshot}
-            onOpenCopyDialog={() => setCopyDialogOpen(true)}
-            onCalibrateStart={async (k: string, opts?: CalibrationStartRequest) => {
-              await store.calibrateStart(k, opts);
-            }}
-            onCalibrateCapture={async (k) => {
-              await store.calibrateCapture(k);
-            }}
-            onCalibrateSolve={async (k) => {
-              await store.calibrateSolve(k);
-            }}
-            onCalibrateCancel={async (k) => {
-              await store.calibrateCancel(k);
-            }}
+            onOpenCopyDialog={handleOpenCopyDialog}
+            onCalibrateStart={handleCalibrateStart}
+            onCalibrateCapture={handleCalibrateCapture}
+            onCalibrateSolve={handleCalibrateSolve}
+            onCalibrateCancel={handleCalibrateCancel}
             onCalibrateDeleteSample={handleDeleteCalibrationSample}
             onCalibrateExportJson={handleExportCalibrationJson}
             onCalibrateImportJson={handleImportCalibrationJson}
@@ -487,7 +526,7 @@ export function App() {
             selectedCameraKey={selectedCamera?.stable_key ?? null}
             selectedTagId={selectedTagId}
             onSelectCamera={handleOpenCamera}
-            onOpenSetup={() => handleSelectPage('setup')}
+            onOpenSetup={handleOpenSetup}
           />
         ) : activePage === 'setup' ? (
           <SetupTestingView
@@ -497,7 +536,7 @@ export function App() {
             saving={saving}
             onSaveConfig={handleSaveConfig}
             onExportConfig={handleExportConfig}
-            onOpenImport={() => setImportDialogOpen(true)}
+            onOpenImport={handleOpenImportDialog}
             onRescanCameras={handleRescanCameras}
             onUpdateNt4={handleUpdateNt4}
             onUpdateFusion={handleUpdateFusion}
@@ -512,7 +551,8 @@ export function App() {
             disabled={isLocked}
             listRecordings={listRecordings}
             onDeleteRecording={handleDeleteRecording}
-            getDownloadUrl={(f) => store.recordingDownloadUrl(f)}
+            getDownloadUrl={getRecordingDownloadUrl}
+            getLastError={getLastError}
           />
         )}
       </main>
@@ -523,7 +563,7 @@ export function App() {
           targetCamera={selectedCamera}
           allCameras={snapshot.cameras}
           disabled={isLocked}
-          onClose={() => setCopyDialogOpen(false)}
+          onClose={handleCloseCopyDialog}
           onConfirm={handleCopyCameraSettings}
         />
       )}
@@ -531,14 +571,14 @@ export function App() {
       <ImportConfigDialog
         open={importDialogOpen}
         disabled={isLocked}
-        onClose={() => setImportDialogOpen(false)}
+        onClose={handleCloseImportDialog}
         onImport={handleImportConfig}
       />
 
       <DeleteCameraDialog
         camera={deleteTargetCamera}
         disabled={isLocked}
-        onClose={() => setDeleteTargetCamera(null)}
+        onClose={handleCloseDeleteDialog}
         onConfirm={handleDeleteCamera}
       />
 

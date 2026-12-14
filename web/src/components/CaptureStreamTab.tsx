@@ -1,4 +1,4 @@
-import {useEffect, useId, useMemo, useRef, useState, type FormEvent} from 'react';
+import {memo, useEffect, useId, useMemo, useState, type FormEvent} from 'react';
 import {
   BANDWIDTH_FAULT_RATIO,
   BANDWIDTH_WARN_RATIO,
@@ -10,6 +10,7 @@ import {
   type CameraState,
 } from '../types';
 import {StatusBadge} from './CameraFaultBanners';
+import {CommittedRangeSlider} from './CommittedRangeSlider';
 import {
   IconAlertTriangle,
   IconCamera,
@@ -24,7 +25,7 @@ interface CaptureStreamTabProps {
   totalBandwidthKbps: number;
   bandwidthCapKbps: number;
   disabled: boolean;
-  onUpdateConfig: (patch: CameraConfigPatch) => Promise<void>;
+  onUpdateConfig: (patch: CameraConfigPatch) => Promise<boolean | void>;
   onIdentify?: () => Promise<void>;
   onOpenCopyDialog: () => void;
 }
@@ -57,7 +58,7 @@ function formatModeLabel(m: CameraMode): string {
   return `${m.width} × ${m.height} @ ${Math.round(m.fps)} fps (${m.format || 'Gray8'})`;
 }
 
-export function CaptureStreamTab({
+export const CaptureStreamTab = memo(function CaptureStreamTab({
   camera,
   totalBandwidthKbps,
   bandwidthCapKbps,
@@ -91,14 +92,6 @@ export function CaptureStreamTab({
   } = resolveCapabilityBounds(camera.capabilities);
 
   const [nameInput, setNameInput] = useState(camera.name);
-  const [expDraft, setExpDraft] = useState(() =>
-    clampExp(camera.requested_controls.exposure_ms),
-  );
-  const [gainDraft, setGainDraft] = useState(() =>
-    clampGain(camera.requested_controls.gain),
-  );
-  const [maxFpsDraft, setMaxFpsDraft] = useState(camera.stream.max_fps);
-  const [qualityDraft, setQualityDraft] = useState(camera.stream.quality);
   const currentLatencyOffsetMs =
     typeof camera.latency_offset_ms === 'number' &&
     Number.isFinite(camera.latency_offset_ms)
@@ -110,7 +103,6 @@ export function CaptureStreamTab({
   const [latencyOffsetError, setLatencyOffsetError] = useState<string | null>(
     null,
   );
-  const draggingFieldRef = useRef<'exp' | 'gain' | 'fps' | 'quality' | null>(null);
   const [busy, setBusy] = useState(false);
 
   const availableModes = useMemo(() => {
@@ -140,38 +132,17 @@ export function CaptureStreamTab({
   }, [camera.stable_key, camera.name]);
 
   useEffect(() => {
-    if (draggingFieldRef.current !== 'exp') {
-      setExpDraft(clampExp(camera.requested_controls.exposure_ms));
-    }
-  }, [camera.stable_key, camera.requested_controls.exposure_ms, minExpMs, maxExpMs]);
-
-  useEffect(() => {
-    if (draggingFieldRef.current !== 'gain') {
-      setGainDraft(clampGain(camera.requested_controls.gain));
-    }
-  }, [camera.stable_key, camera.requested_controls.gain, minGain, maxGain]);
-
-  useEffect(() => {
-    if (draggingFieldRef.current !== 'fps') {
-      setMaxFpsDraft(camera.stream.max_fps);
-    }
-  }, [camera.stable_key, camera.stream.max_fps]);
-
-  useEffect(() => {
-    if (draggingFieldRef.current !== 'quality') {
-      setQualityDraft(camera.stream.quality);
-    }
-  }, [camera.stable_key, camera.stream.quality]);
-
-  useEffect(() => {
     setLatencyOffsetDraft(String(currentLatencyOffsetMs));
     setLatencyOffsetError(null);
   }, [camera.stable_key, currentLatencyOffsetMs]);
 
-  async function runPatch(patch: CameraConfigPatch) {
+  async function runPatch(patch: CameraConfigPatch): Promise<boolean> {
     setBusy(true);
     try {
-      await onUpdateConfig(patch);
+      const res = await onUpdateConfig(patch);
+      return res !== false;
+    } catch {
+      return false;
     } finally {
       setBusy(false);
     }
@@ -269,68 +240,24 @@ export function CaptureStreamTab({
             </label>
 
             {!camera.requested_controls.auto_exposure && (
-              <div className="field-group">
-                <div className="field-label-group">
-                  <span className="field-label-group-lead">
-                    <label htmlFor={expId} className="field-label">Manual Exposure</label>
-                    <span
-                      className="label-help-tip"
-                      title={`Device range ${minExpMs.toFixed(1)}–${maxExpMs.toFixed(1)} ms. Lower values (2–6 ms) cut motion blur; higher values brighten dark gyms.`}
-                      aria-label={`Device range ${minExpMs.toFixed(1)}–${maxExpMs.toFixed(1)} ms. Lower values cut motion blur; higher values brighten dark gyms.`}
-                    >
-                      ?
-                    </span>
-                  </span>
-                  <output htmlFor={expId} className="mono">
-                    {expDraft.toFixed(1)} ms
-                  </output>
-                </div>
-                <input
-                  id={expId}
-                  type="range"
-                  className="field-range"
-                  min={minExpMs}
-                  max={maxExpMs}
-                  step={expStep}
-                  value={clampExp(expDraft)}
-                  disabled={disabled}
-                  onPointerDown={() => {
-                    draggingFieldRef.current = 'exp';
-                  }}
-                  onChange={(e) => setExpDraft(clampExp(Number(e.target.value)))}
-                  onPointerUp={() => {
-                    draggingFieldRef.current = null;
-                    const val = clampExp(expDraft);
-                    if (val !== camera.requested_controls.exposure_ms) {
-                      void runPatch({
-                        controls: {auto_exposure: false, exposure_ms: val},
-                      });
-                    }
-                  }}
-                  onKeyUp={() => {
-                    const val = clampExp(expDraft);
-                    if (val !== camera.requested_controls.exposure_ms) {
-                      void runPatch({
-                        controls: {auto_exposure: false, exposure_ms: val},
-                      });
-                    }
-                  }}
-                  onBlur={() => {
-                    if (draggingFieldRef.current === 'exp') {
-                      draggingFieldRef.current = null;
-                      const val = clampExp(expDraft);
-                      if (val !== camera.requested_controls.exposure_ms) {
-                        void runPatch({
-                          controls: {auto_exposure: false, exposure_ms: val},
-                        });
-                      }
-                    }
-                  }}
-                />
-                <span className="field-hint mono">
-                  {minExpMs.toFixed(1)}–{maxExpMs.toFixed(1)} ms · 2–6 ms cuts motion blur
-                </span>
-              </div>
+              <CommittedRangeSlider
+                id={expId}
+                label="Manual Exposure"
+                helpTip={`Device range ${minExpMs.toFixed(1)}–${maxExpMs.toFixed(1)} ms. Lower values (2–6 ms) cut motion blur; higher values brighten dark gyms.`}
+                helpTipAriaLabel={`Device range ${minExpMs.toFixed(1)}–${maxExpMs.toFixed(1)} ms. Lower values cut motion blur; higher values brighten dark gyms.`}
+                hint={`${minExpMs.toFixed(1)}–${maxExpMs.toFixed(1)} ms · 2–6 ms cuts motion blur`}
+                min={minExpMs}
+                max={maxExpMs}
+                step={expStep}
+                value={camera.requested_controls.exposure_ms}
+                resetKey={camera.stable_key}
+                normalize={clampExp}
+                formatValue={(v) => `${v.toFixed(1)} ms`}
+                disabled={disabled}
+                onCommit={(val) =>
+                  runPatch({controls: {auto_exposure: false, exposure_ms: val}})
+                }
+              />
             )}
           </div>
         )}
@@ -356,62 +283,25 @@ export function CaptureStreamTab({
               <span>Auto Sensor Gain</span>
             </label>
             {!camera.requested_controls.auto_gain && (
-              <div className="field-group">
-                <div className="field-label-group">
-                  <span className="field-label-group-lead">
-                    <label htmlFor={gainId} className="field-label">Manual Gain</label>
-                    <span
-                      className="label-help-tip"
-                      title={`Raw sensor gain (${minGain}–${maxGain}). Boosts brightness when exposure is short; excessive gain adds pixel noise.`}
-                      aria-label={`Raw sensor gain (${minGain}–${maxGain}). Boosts brightness when exposure is short; excessive gain adds pixel noise.`}
-                    >
-                      ?
-                    </span>
-                  </span>
-                  <output htmlFor={gainId} className="mono">
-                    {gainStep < 1 ? gainDraft.toFixed(1) : Math.round(gainDraft)}
-                  </output>
-                </div>
-                <input
-                  id={gainId}
-                  type="range"
-                  className="field-range"
-                  min={minGain}
-                  max={maxGain}
-                  step={gainStep}
-                  value={clampGain(gainDraft)}
-                  disabled={disabled}
-                  onPointerDown={() => {
-                    draggingFieldRef.current = 'gain';
-                  }}
-                  onChange={(e) => setGainDraft(clampGain(Number(e.target.value)))}
-                  onPointerUp={() => {
-                    draggingFieldRef.current = null;
-                    const val = clampGain(gainDraft);
-                    if (val !== camera.requested_controls.gain) {
-                      void runPatch({controls: {auto_gain: false, gain: val}});
-                    }
-                  }}
-                  onKeyUp={() => {
-                    const val = clampGain(gainDraft);
-                    if (val !== camera.requested_controls.gain) {
-                      void runPatch({controls: {auto_gain: false, gain: val}});
-                    }
-                  }}
-                  onBlur={() => {
-                    if (draggingFieldRef.current === 'gain') {
-                      draggingFieldRef.current = null;
-                      const val = clampGain(gainDraft);
-                      if (val !== camera.requested_controls.gain) {
-                        void runPatch({controls: {auto_gain: false, gain: val}});
-                      }
-                    }
-                  }}
-                />
-                <span className="field-hint mono">
-                  Range {minGain}–{maxGain} (raw sensor units)
-                </span>
-              </div>
+              <CommittedRangeSlider
+                id={gainId}
+                label="Manual Gain"
+                helpTip={`Raw sensor gain (${minGain}–${maxGain}). Boosts brightness when exposure is short; excessive gain adds pixel noise.`}
+                hint={`Range ${minGain}–${maxGain} (raw sensor units)`}
+                min={minGain}
+                max={maxGain}
+                step={gainStep}
+                value={camera.requested_controls.gain}
+                resetKey={camera.stable_key}
+                normalize={clampGain}
+                formatValue={(v) =>
+                  gainStep < 1 ? v.toFixed(1) : String(Math.round(v))
+                }
+                disabled={disabled}
+                onCommit={(val) =>
+                  runPatch({controls: {auto_gain: false, gain: val}})
+                }
+              />
             )}
           </div>
         )}
@@ -530,89 +420,31 @@ export function CaptureStreamTab({
         </div>
 
         <div className="grid-2">
-          <div className="field-group">
-            <div className="field-label-group">
-              <label htmlFor={maxFpsId} className="field-label">Max FPS</label>
-              <output htmlFor={maxFpsId} className="mono">
-                {maxFpsDraft} fps
-              </output>
-            </div>
-            <input
-              id={maxFpsId}
-              type="range"
-              className="field-range"
-              min={MIN_STREAM_FPS}
-              max={MAX_STREAM_FPS}
-              step={STREAM_FPS_STEP}
-              value={maxFpsDraft}
-              disabled={disabled || !streamEnabled}
-              onPointerDown={() => {
-                draggingFieldRef.current = 'fps';
-              }}
-              onChange={(e) => setMaxFpsDraft(Number(e.target.value))}
-              onPointerUp={() => {
-                draggingFieldRef.current = null;
-                if (maxFpsDraft !== camera.stream.max_fps) {
-                  void runPatch({stream: {max_fps: maxFpsDraft}});
-                }
-              }}
-              onKeyUp={() => {
-                if (maxFpsDraft !== camera.stream.max_fps) {
-                  void runPatch({stream: {max_fps: maxFpsDraft}});
-                }
-              }}
-              onBlur={() => {
-                if (draggingFieldRef.current === 'fps') {
-                  draggingFieldRef.current = null;
-                  if (maxFpsDraft !== camera.stream.max_fps) {
-                    void runPatch({stream: {max_fps: maxFpsDraft}});
-                  }
-                }
-              }}
-            />
-          </div>
+          <CommittedRangeSlider
+            id={maxFpsId}
+            label="Max FPS"
+            min={MIN_STREAM_FPS}
+            max={MAX_STREAM_FPS}
+            step={STREAM_FPS_STEP}
+            value={camera.stream.max_fps}
+            resetKey={camera.stable_key}
+            formatValue={(v) => `${v} fps`}
+            disabled={disabled || !streamEnabled}
+            onCommit={(val) => runPatch({stream: {max_fps: val}})}
+          />
 
-          <div className="field-group">
-            <div className="field-label-group">
-              <label htmlFor={qualityId} className="field-label">JPEG Quality</label>
-              <output htmlFor={qualityId} className="mono">
-                {qualityDraft}%
-              </output>
-            </div>
-            <input
-              id={qualityId}
-              type="range"
-              className="field-range"
-              min={MIN_JPEG_QUALITY}
-              max={MAX_JPEG_QUALITY}
-              step={JPEG_QUALITY_STEP}
-              value={qualityDraft}
-              disabled={disabled || !streamEnabled}
-              onPointerDown={() => {
-                draggingFieldRef.current = 'quality';
-              }}
-              onChange={(e) => setQualityDraft(Number(e.target.value))}
-              onPointerUp={() => {
-                draggingFieldRef.current = null;
-                if (qualityDraft !== camera.stream.quality) {
-                  void runPatch({stream: {quality: qualityDraft}});
-                }
-              }}
-              onKeyUp={() => {
-                if (qualityDraft !== camera.stream.quality) {
-                  void runPatch({stream: {quality: qualityDraft}});
-                }
-              }}
-              onBlur={() => {
-                if (draggingFieldRef.current === 'quality') {
-                  draggingFieldRef.current = null;
-                  if (qualityDraft !== camera.stream.quality) {
-                    void runPatch({stream: {quality: qualityDraft}});
-                  }
-                }
-              }}
-            />
-          </div>
+          <CommittedRangeSlider
+            id={qualityId}
+            label="JPEG Quality"
+            min={MIN_JPEG_QUALITY}
+            max={MAX_JPEG_QUALITY}
+            step={JPEG_QUALITY_STEP}
+            value={camera.stream.quality}
+            resetKey={camera.stable_key}
+            formatValue={(v) => `${v}%`}
+            disabled={disabled || !streamEnabled}
+            onCommit={(val) => runPatch({stream: {quality: val}})}
+          />
         </div>
         <span className="field-hint">
           {streamEnabled
@@ -881,4 +713,4 @@ export function CaptureStreamTab({
       </div>
     </div>
   );
-}
+});

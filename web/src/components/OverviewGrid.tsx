@@ -1,5 +1,11 @@
 import {useEffect, useId, useRef, useState} from 'react';
 import {renderCameraCanvas} from '../render/cameraCanvas';
+import {
+  observeCanvasCssSize,
+  resolveCanvasDpr,
+  syncCanvasBackingStore,
+  type CanvasLogicalSize,
+} from '../render/canvasMetrics';
 import type {VisionStore} from '../store/visionStore';
 import {
   BANDWIDTH_FAULT_RATIO,
@@ -34,7 +40,7 @@ interface OverviewGridProps {
   store: VisionStore;
   disabled: boolean;
   onSelectCamera: (stableKey: string) => void;
-  onUpdateCameraConfig: (stableKey: string, patch: CameraConfigPatch) => Promise<void>;
+  onUpdateCameraConfig: (stableKey: string, patch: CameraConfigPatch) => Promise<boolean | void>;
   onIdentifyCamera: (stableKey: string) => Promise<void>;
   onRescanCameras: () => Promise<void>;
   onRequestDeleteCamera: (camera: CameraState) => void;
@@ -78,16 +84,51 @@ function CameraOverviewCard({
   onRequestDelete: () => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const logicalSizeRef = useRef<CanvasLogicalSize>({
+    width: DEFAULT_THUMB_WIDTH_PX,
+    height: DEFAULT_THUMB_HEIGHT_PX,
+  });
   const ageSpanRef = useRef<HTMLSpanElement | null>(null);
   const cameraRef = useRef<CameraState>(camera);
   cameraRef.current = camera;
 
   useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d', {alpha: false});
+    if (!ctx) return;
+
     let rafId = 0;
     let lastDrawMs = 0;
     const reducedMotion =
       typeof window !== 'undefined' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    let lastAgeText = '';
+    let hasDrawnOnce = false;
+    let lastLogicalW = -1;
+    let lastLogicalH = -1;
+    let lastDpr = -1;
+    let lastPixelVersion = -1;
+    let lastBufRef: unknown = null;
+    let lastResultRef: unknown = null;
+    let lastCamRef: CameraState | null = null;
+    let lastStaleAgeKey = '';
+    let lastBufStatus: unknown = null;
+    let lastBufOsFault: unknown = null;
+    let lastBufIdentify = false;
+    let lastBufCalibrated = false;
+
+    const disconnectResize = observeCanvasCssSize(
+      canvas,
+      DEFAULT_THUMB_WIDTH_PX,
+      DEFAULT_THUMB_HEIGHT_PX,
+      DEFAULT_THUMB_WIDTH_PX,
+      DEFAULT_THUMB_HEIGHT_PX,
+      (nextSize) => {
+        logicalSizeRef.current = nextSize;
+      },
+    );
 
     const tick = (nowMs: number) => {
       rafId = window.requestAnimationFrame(tick);
@@ -97,30 +138,61 @@ function CameraOverviewCard({
 
       const cam = cameraRef.current;
       const ageMs = store.computedFrameAgeMs(cam.stable_key, nowMs);
+      const ageText = formatFrameAge(ageMs, cam.enabled, 1);
 
-      if (ageSpanRef.current) {
-        ageSpanRef.current.textContent = formatFrameAge(ageMs, cam.enabled, 1);
+      if (ageSpanRef.current && ageText !== lastAgeText) {
+        ageSpanRef.current.textContent = ageText;
+        lastAgeText = ageText;
       }
 
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-      const rect = canvas.getBoundingClientRect();
-      const targetW = Math.max(
-        DEFAULT_THUMB_WIDTH_PX,
-        Math.round(rect.width || DEFAULT_THUMB_WIDTH_PX),
-      );
-      const targetH = Math.max(
-        DEFAULT_THUMB_HEIGHT_PX,
-        Math.round(rect.height || DEFAULT_THUMB_HEIGHT_PX),
-      );
-      if (canvas.width !== targetW || canvas.height !== targetH) {
-        canvas.width = targetW;
-        canvas.height = targetH;
+      const {width: logicalW, height: logicalH} = logicalSizeRef.current;
+      const dpr = resolveCanvasDpr();
+      const resized =
+        logicalW !== lastLogicalW ||
+        logicalH !== lastLogicalH ||
+        dpr !== lastDpr;
+      if (resized) {
+        syncCanvasBackingStore(canvas, ctx, logicalW, logicalH, dpr);
       }
-      const ctx = canvas.getContext('2d', {alpha: false});
-      if (!ctx) return;
 
       const buf = store.getCameraBuffer(cam.stable_key);
+      const pixelVersion = buf?.pixelVersion ?? -1;
+      const resultRef = buf?.result ?? cam.latest_result ?? null;
+      const bufStatus = buf?.status ?? null;
+      const bufOsFault = buf?.osFault ?? null;
+      const bufIdentify = Boolean(buf?.identifyActive);
+      const bufCalibrated = Boolean(buf?.calibratedForResolution);
+      const identifyActive = Boolean(cam.identify_active || bufIdentify);
+      const identifyAnimating = identifyActive && !reducedMotion;
+      const isDisconnected =
+        cam.os_fault === 'bus_dropped' ||
+        bufOsFault === 'bus_dropped' ||
+        cam.status === 'disconnected';
+      const isStale =
+        cam.enabled &&
+        !isDisconnected &&
+        (cam.status === 'stale' || ageMs > STALE_FRAME_THRESHOLD_MS);
+      const staleAgeKey = isStale || isDisconnected ? ageText : '';
+
+      const dirty =
+        !hasDrawnOnce ||
+        resized ||
+        identifyAnimating ||
+        pixelVersion !== lastPixelVersion ||
+        buf !== lastBufRef ||
+        resultRef !== lastResultRef ||
+        cam !== lastCamRef ||
+        staleAgeKey !== lastStaleAgeKey ||
+        bufStatus !== lastBufStatus ||
+        bufOsFault !== lastBufOsFault ||
+        bufIdentify !== lastBufIdentify ||
+        bufCalibrated !== lastBufCalibrated;
+
+      if (!dirty) return;
+
+      if (!resized) {
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
       renderCameraCanvas(
         ctx,
         buf,
@@ -130,13 +202,32 @@ function CameraOverviewCard({
           compact: true,
           reducedMotion,
           frameAgeMs: ageMs,
+          logicalWidth: logicalW,
+          logicalHeight: logicalH,
         },
         nowMs,
       );
+
+      hasDrawnOnce = true;
+      lastLogicalW = logicalW;
+      lastLogicalH = logicalH;
+      lastDpr = dpr;
+      lastPixelVersion = pixelVersion;
+      lastBufRef = buf;
+      lastResultRef = resultRef;
+      lastCamRef = cam;
+      lastStaleAgeKey = staleAgeKey;
+      lastBufStatus = bufStatus;
+      lastBufOsFault = bufOsFault;
+      lastBufIdentify = bufIdentify;
+      lastBufCalibrated = bufCalibrated;
     };
 
     rafId = window.requestAnimationFrame(tick);
-    return () => window.cancelAnimationFrame(rafId);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      disconnectResize();
+    };
   }, [store, camera.stable_key]);
 
   const liveAgeMs = store.computedFrameAgeMs(camera.stable_key);
@@ -453,7 +544,7 @@ export function OverviewGrid({
             <strong>No cameras detected on this Mac mini.</strong>
           </p>
           <p>
-            Plug in USB cameras or switch to <strong>Recorded Replay</strong> in the header to test the multi-camera dashboard offline.
+            Plug in USB cameras or switch to <strong>Recorded Replay</strong> in <strong>Setup &amp; Testing</strong> to test the multi-camera dashboard offline.
           </p>
         </div>
       ) : (

@@ -405,4 +405,50 @@ describe('fieldCanvas 2027 center-origin, legacy blue-wall, and bundled field gr
       6,
     );
   });
+
+  it('draws using logicalWidth/logicalHeight when the backing store is DPR-scaled', () => {
+    const filledRects: {w: number; h: number}[] = [];
+    const ctx = {
+      canvas: {width: 1800, height: 1000},
+      fillStyle: '',
+      strokeStyle: '',
+      lineWidth: 1,
+      globalAlpha: 1,
+      font: '',
+      textAlign: 'left',
+      textBaseline: 'alphabetic',
+      save() {},
+      restore() {},
+      translate() {},
+      rotate() {},
+      fillRect(_x: number, _y: number, w: number, h: number) {
+        filledRects.push({w, h});
+      },
+      strokeRect() {},
+      beginPath() {},
+      closePath() {},
+      moveTo() {},
+      lineTo() {},
+      rect() {},
+      arc() {},
+      arcTo() {},
+      setLineDash() {},
+      fill() {},
+      stroke() {},
+      ellipse() {},
+      measureText(t: string) {
+        return {width: t.length * 7};
+      },
+      fillText() {},
+    } as unknown as CanvasRenderingContext2D;
+
+    renderFieldCanvas(ctx, makeField(), makeFusion(), [] as CameraState[], 1000, {
+      fusedAgeMs: 15,
+      logicalWidth: 900,
+      logicalHeight: 500,
+    });
+
+    // Background fill uses logical 900x500, not physical 1800x1000
+    expect(filledRects[0]).toEqual({w: 900, h: 500});
+  });
 });

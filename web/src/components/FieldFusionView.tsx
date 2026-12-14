@@ -1,4 +1,10 @@
 import {useEffect, useId, useRef, useState} from 'react';
+import {
+  observeCanvasCssSize,
+  resolveCanvasDpr,
+  syncCanvasBackingStore,
+  type CanvasLogicalSize,
+} from '../render/canvasMetrics';
 import {renderFieldCanvas} from '../render/fieldCanvas';
 import {
   getLoadedFieldGraphic,
@@ -38,6 +44,7 @@ const MIN_FIELD_CANVAS_WIDTH_PX = 540;
 const MIN_FIELD_CANVAS_HEIGHT_PX = 280;
 const FALLBACK_FIELD_CANVAS_WIDTH_PX = 900;
 const FALLBACK_FIELD_CANVAS_HEIGHT_PX = 480;
+const STALE_VEIL_REDRAW_BUCKET_MS = 100; // Quantize stale fused pose canvas redraws to 10 Hz
 const CM_PER_M = 100;
 const FIELD_GRAPHIC_STORAGE_KEY = 'theia.showFieldGraphic';
 
@@ -91,19 +98,25 @@ export function FieldFusionView({
   const perCamTableId = useId();
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const logicalSizeRef = useRef<CanvasLogicalSize>({
+    width: FALLBACK_FIELD_CANVAS_WIDTH_PX,
+    height: FALLBACK_FIELD_CANVAS_HEIGHT_PX,
+  });
   const [showFieldGraphic, setShowFieldGraphic] = useState<boolean>(
     readStoredShowFieldGraphic,
   );
   const [showSightlines, setShowSightlines] = useState(true);
   const [showCovariance, setShowCovariance] = useState(true);
   const [showCameraPoses, setShowCameraPoses] = useState(true);
-  const [, setGraphicLoadTick] = useState(0);
+  const [graphicLoadTick, setGraphicLoadTick] = useState(0);
 
   const graphicAvailable = hasBundledFieldGraphic(snapshot.field);
 
   // Refs for rAF Field Canvas loop
   const snapRef = useRef(snapshot);
   snapRef.current = snapshot;
+  const graphicLoadTickRef = useRef(graphicLoadTick);
+  graphicLoadTickRef.current = graphicLoadTick;
   const optsRef = useRef({
     selectedCameraKey,
     selectedTagId,
@@ -135,42 +148,124 @@ export function FieldFusionView({
   }, [snapshot.field, showFieldGraphic]);
 
   useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d', {alpha: false});
+    if (!ctx) return;
+
     let rafId = 0;
+    let hasDrawnOnce = false;
+    let lastLogicalW = -1;
+    let lastLogicalH = -1;
+    let lastDpr = -1;
+    let lastFieldRef: unknown = null;
+    let lastCamerasRef: unknown = null;
+    let lastFusionRef: unknown = null;
+    let lastTruthRef: unknown = null;
+    let lastTheme: 'light' | 'dark' | null = null;
+    let lastSelectedCameraKey: string | null = null;
+    let lastSelectedTagId: number | null = null;
+    let lastShowFieldGraphic = true;
+    let lastGraphicLoadTick = -1;
+    let lastShowSightlines = true;
+    let lastShowCovariance = true;
+    let lastShowCameraPoses = true;
+    let lastStaleAgeBucket = -1;
+
+    const disconnectResize = observeCanvasCssSize(
+      canvas,
+      MIN_FIELD_CANVAS_WIDTH_PX,
+      MIN_FIELD_CANVAS_HEIGHT_PX,
+      FALLBACK_FIELD_CANVAS_WIDTH_PX,
+      FALLBACK_FIELD_CANVAS_HEIGHT_PX,
+      (nextSize) => {
+        logicalSizeRef.current = nextSize;
+      },
+    );
+
     const tick = (nowMs: number) => {
       rafId = window.requestAnimationFrame(tick);
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-      const rect = canvas.getBoundingClientRect();
-      const targetW = Math.max(
-        MIN_FIELD_CANVAS_WIDTH_PX,
-        Math.round(rect.width || FALLBACK_FIELD_CANVAS_WIDTH_PX),
-      );
-      const targetH = Math.max(
-        MIN_FIELD_CANVAS_HEIGHT_PX,
-        Math.round(rect.height || FALLBACK_FIELD_CANVAS_HEIGHT_PX),
-      );
-      if (canvas.width !== targetW || canvas.height !== targetH) {
-        canvas.width = targetW;
-        canvas.height = targetH;
+
+      const {width: logicalW, height: logicalH} = logicalSizeRef.current;
+      const dpr = resolveCanvasDpr();
+      const resized =
+        logicalW !== lastLogicalW ||
+        logicalH !== lastLogicalH ||
+        dpr !== lastDpr;
+      if (resized) {
+        syncCanvasBackingStore(canvas, ctx, logicalW, logicalH, dpr);
       }
-      const ctx = canvas.getContext('2d', {alpha: false});
-      if (!ctx) return;
 
       const snap = snapRef.current;
       const fusion = store.getLatestFusion() ?? snap.fusion;
       const truth = store.getLatestTruth() ?? null;
       const fusedAgeMs = store.computedFusionAgeMs(nowMs);
-      const dark = detectDocumentDarkTheme();
+      const theme: 'light' | 'dark' = detectDocumentDarkTheme() ? 'dark' : 'light';
+      const opts = optsRef.current;
+      const loadTick = graphicLoadTickRef.current;
+      const isFusedStale = Boolean(
+        fusion.valid && fusedAgeMs > STALE_FRAME_THRESHOLD_MS,
+      );
+      // Quantize stale veil redraws to 100 ms steps while stale; -1 when fresh.
+      const staleAgeBucket = isFusedStale
+        ? Math.floor(fusedAgeMs / STALE_VEIL_REDRAW_BUCKET_MS)
+        : -1;
 
+      const dirty =
+        !hasDrawnOnce ||
+        resized ||
+        snap.field !== lastFieldRef ||
+        snap.cameras !== lastCamerasRef ||
+        fusion !== lastFusionRef ||
+        truth !== lastTruthRef ||
+        theme !== lastTheme ||
+        opts.selectedCameraKey !== lastSelectedCameraKey ||
+        opts.selectedTagId !== lastSelectedTagId ||
+        opts.showFieldGraphic !== lastShowFieldGraphic ||
+        loadTick !== lastGraphicLoadTick ||
+        opts.showSightlines !== lastShowSightlines ||
+        opts.showCovariance !== lastShowCovariance ||
+        opts.showCameraPoses !== lastShowCameraPoses ||
+        staleAgeBucket !== lastStaleAgeBucket;
+
+      if (!dirty) return;
+
+      if (!resized) {
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
       renderFieldCanvas(ctx, snap.field, fusion, snap.cameras, nowMs, {
-        ...optsRef.current,
-        theme: dark ? 'dark' : 'light',
+        ...opts,
+        theme,
         truth,
         fusedAgeMs,
+        logicalWidth: logicalW,
+        logicalHeight: logicalH,
       });
+
+      hasDrawnOnce = true;
+      lastLogicalW = logicalW;
+      lastLogicalH = logicalH;
+      lastDpr = dpr;
+      lastFieldRef = snap.field;
+      lastCamerasRef = snap.cameras;
+      lastFusionRef = fusion;
+      lastTruthRef = truth;
+      lastTheme = theme;
+      lastSelectedCameraKey = opts.selectedCameraKey;
+      lastSelectedTagId = opts.selectedTagId;
+      lastShowFieldGraphic = opts.showFieldGraphic;
+      lastGraphicLoadTick = loadTick;
+      lastShowSightlines = opts.showSightlines;
+      lastShowCovariance = opts.showCovariance;
+      lastShowCameraPoses = opts.showCameraPoses;
+      lastStaleAgeBucket = staleAgeBucket;
     };
+
     rafId = window.requestAnimationFrame(tick);
-    return () => window.cancelAnimationFrame(rafId);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      disconnectResize();
+    };
   }, [store]);
 
   const fusion = snapshot.fusion;

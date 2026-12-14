@@ -34,8 +34,12 @@ import {
   HIGH_AMBIGUITY_RATIO_THRESHOLD,
   inferFieldOriginConvention,
   LAYOUT_SHORT_HASH_CHARS,
+  MAX_DISAGREEMENT_THRESHOLD_DEG,
+  MAX_DISAGREEMENT_THRESHOLD_M,
   MAX_EXTRINSIC_TRANSLATION_M,
   MAX_LATENCY_OFFSET_MS,
+  MIN_DISAGREEMENT_THRESHOLD_DEG,
+  MIN_DISAGREEMENT_THRESHOLD_M,
   MIN_LATENCY_OFFSET_MS,
   MS_PER_S,
   POOR_CALIBRATION_RMS_PX,
@@ -108,8 +112,6 @@ const STEADY_OS_UPTIME_OFFSET_S = 14_820; // ~4h 07m steady uptime
 const STEADY_PROCESS_UPTIME_OFFSET_S = 3420; // ~57m steady uptime
 const DEFAULT_DISAGREEMENT_THRESHOLD_M = 0.25;
 const DEFAULT_DISAGREEMENT_THRESHOLD_DEG = 8.0;
-const MIN_REPLAY_DISAGREEMENT_M = 0.05;
-const MIN_REPLAY_DISAGREEMENT_DEG = 1.0;
 const BYTES_PER_MB = 1024 * 1024;
 const RECORDING_MAX_BYTES = 512 * BYTES_PER_MB;
 const INITIAL_RECORDING_BYTES = 1_420_800;
@@ -863,7 +865,7 @@ export class ReplayVisionTransport implements VisionTransport {
   private recordingBytes = INITIAL_RECORDING_BYTES;
   private recordings: RecordedEntry[] = [
     {
-      id: 'replay-sample-001.png',
+      id: 'replay-sample-001',
       image_url: '',
       metadata: {
         camera: 'front-left',
@@ -2194,7 +2196,7 @@ export class ReplayVisionTransport implements VisionTransport {
   async captureSnapshot(stableKey: string): Promise<SnapshotCaptureResponse> {
     this.assertUnlocked();
     const cam = this.cams.find((c) => c.state.stable_key === stableKey) ?? this.cams[0];
-    const id = `replay-${cam?.state.name ?? 'cam'}-${Date.now()}.png`;
+    const id = `replay-${cam?.state.name ?? 'cam'}-${Date.now()}`;
     this.recordings.unshift({
       id,
       image_url: '',
@@ -2546,7 +2548,8 @@ export class ReplayVisionTransport implements VisionTransport {
         cam.state.fault_message = '';
       }
     }
-    this.unsavedChanges = true;
+    // Live vision_server immediately persists config on /calibrate/import, clearing unsaved_changes.
+    this.unsavedChanges = false;
     this.stepSimulation(performance.now(), true);
     this.emitSnapshot();
     return {
@@ -2771,15 +2774,37 @@ export class ReplayVisionTransport implements VisionTransport {
   async updateFusion(patch: FusionConfigPatch): Promise<AppSnapshot> {
     this.assertUnlocked();
     if (patch.disagreement_threshold_m !== undefined) {
-      this.disagreementThresholdM = Math.max(
-        MIN_REPLAY_DISAGREEMENT_M,
+      if (
+        typeof patch.disagreement_threshold_m !== 'number' ||
+        !Number.isFinite(patch.disagreement_threshold_m)
+      ) {
+        throw new TransportError(
+          HTTP_STATUS_BAD_REQUEST,
+          'disagreement_threshold_m must be finite',
+          false,
+        );
+      }
+      this.disagreementThresholdM = clampToBounds(
         patch.disagreement_threshold_m,
+        MIN_DISAGREEMENT_THRESHOLD_M,
+        MAX_DISAGREEMENT_THRESHOLD_M,
       );
     }
     if (patch.disagreement_threshold_deg !== undefined) {
-      this.disagreementThresholdDeg = Math.max(
-        MIN_REPLAY_DISAGREEMENT_DEG,
+      if (
+        typeof patch.disagreement_threshold_deg !== 'number' ||
+        !Number.isFinite(patch.disagreement_threshold_deg)
+      ) {
+        throw new TransportError(
+          HTTP_STATUS_BAD_REQUEST,
+          'disagreement_threshold_deg must be finite',
+          false,
+        );
+      }
+      this.disagreementThresholdDeg = clampToBounds(
         patch.disagreement_threshold_deg,
+        MIN_DISAGREEMENT_THRESHOLD_DEG,
+        MAX_DISAGREEMENT_THRESHOLD_DEG,
       );
     }
     this.unsavedChanges = true;
@@ -3082,7 +3107,12 @@ export class ReplayVisionTransport implements VisionTransport {
     this.emitSnapshot();
   }
 
-  recordingDownloadUrl(filename: string): string {
-    return `/api/recordings/${encodeURIComponent(filename)}`;
+  recordingDownloadUrl(imageUrlOrFilename: string): string {
+    const trimmed = imageUrlOrFilename.trim();
+    if (!trimmed) return '';
+    if (/^(?:https?:|data:|blob:)/i.test(trimmed) || trimmed.startsWith('/')) {
+      return trimmed;
+    }
+    return `/api/recordings/${encodeURIComponent(trimmed)}`;
   }
 }

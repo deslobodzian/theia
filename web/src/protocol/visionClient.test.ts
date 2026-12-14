@@ -459,4 +459,164 @@ describe('LiveVisionTransport resilience', () => {
     expect(res.calibration_record.reproj_error_px).toBe(-1);
     expect(res.calibration_record.imported).toBe(true);
   });
+
+  it('resolves relative recording image_url paths against httpBaseUrl without double-prefixing', () => {
+    const transport = new LiveVisionTransport({
+      httpBaseUrl: 'http://10.56.87.11:5805/',
+      statePollMs: 0,
+      wsSilenceTimeoutMs: 0,
+    });
+    expect(transport.recordingDownloadUrl('/api/recordings/0001_cam0.bmp')).toBe(
+      'http://10.56.87.11:5805/api/recordings/0001_cam0.bmp',
+    );
+    expect(transport.recordingDownloadUrl('0001_cam0.bmp')).toBe(
+      'http://10.56.87.11:5805/api/recordings/0001_cam0.bmp',
+    );
+    expect(transport.recordingDownloadUrl('https://cdn.local/snap.png')).toBe(
+      'https://cdn.local/snap.png',
+    );
+    expect(transport.getServerHost()).toBe('10.56.87.11:5805');
+  });
+
+  it('pauses periodic GET /api/state polling while WebSocket is OPEN and active, and resumes when WS closes', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(100_000);
+      let stateFetchCount = 0;
+
+      class FakeWebSocket {
+        static readonly CONNECTING = 0;
+        static readonly OPEN = 1;
+        static readonly CLOSED = 3;
+        readyState = FakeWebSocket.CONNECTING;
+        binaryType = 'blob';
+        onopen: (() => void) | null = null;
+        onmessage: ((ev: MessageEvent) => void) | null = null;
+        onerror: (() => void) | null = null;
+        onclose: (() => void) | null = null;
+        send() {}
+        close() {
+          this.readyState = FakeWebSocket.CLOSED;
+        }
+      }
+
+      const origWs = globalThis.WebSocket;
+      const origFetch = globalThis.fetch;
+      let lastSock: FakeWebSocket | null = null;
+      globalThis.WebSocket = class extends FakeWebSocket {
+        constructor(_url: string) {
+          super();
+          lastSock = this;
+        }
+      } as unknown as typeof WebSocket;
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).endsWith('/api/state')) {
+          stateFetchCount += 1;
+        }
+        return new Response(JSON.stringify({cameras: []}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json'},
+        });
+      }) as typeof fetch;
+
+      try {
+        const transport = new LiveVisionTransport({
+          httpBaseUrl: 'http://127.0.0.1:5805',
+          statePollMs: 1000,
+          wsSilenceTimeoutMs: 0,
+        });
+        transport.start({
+          onSnapshot() {},
+          onPacket() {},
+          onConnectionChange() {},
+        });
+
+        // Flush initial pollStateQuietly() so pollInFlight resets to false
+        await Promise.resolve();
+        await Promise.resolve();
+        lastSock!.readyState = FakeWebSocket.OPEN;
+        lastSock!.onopen?.();
+        await Promise.resolve();
+        await Promise.resolve();
+        const countAfterOpen = stateFetchCount;
+        expect(countAfterOpen).toBeGreaterThanOrEqual(1);
+
+        // Keep WS active with periodic heartbeats over 3 poll cycles -> zero extra /api/state fetches
+        for (let i = 0; i < 3; i++) {
+          await vi.advanceTimersByTimeAsync(1000);
+          lastSock!.onmessage?.({
+            data: JSON.stringify({type: 'heartbeat', timestamp_ms: 100_000 + i * 1000}),
+          } as MessageEvent);
+        }
+        expect(stateFetchCount).toBe(countAfterOpen);
+
+        // Close WS (next reconnect socket stays CONNECTING) -> fallback periodic polling resumes
+        lastSock!.readyState = FakeWebSocket.CLOSED;
+        lastSock!.onclose?.();
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(stateFetchCount).toBeGreaterThan(countAfterOpen);
+
+        transport.stop();
+      } finally {
+        globalThis.WebSocket = origWs;
+        globalThis.fetch = origFetch;
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('uses extended 30 s per-request timeout for calibrateSolve, importConfig, and rescanCameras', async () => {
+    vi.useFakeTimers();
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+      return new Promise<Response>((resolve, reject) => {
+        const timer = globalThis.setTimeout(() => {
+          resolve(
+            new Response(JSON.stringify({cameras: []}), {
+              status: 200,
+              headers: {'Content-Type': 'application/json'},
+            }),
+          );
+        }, 100);
+        init?.signal?.addEventListener('abort', () => {
+          globalThis.clearTimeout(timer);
+          const err = new Error('Aborted');
+          err.name = 'AbortError';
+          reject(err);
+        });
+      });
+    }) as typeof fetch;
+
+    try {
+      const transport = new LiveVisionTransport({
+        httpBaseUrl: 'http://127.0.0.1:5805',
+        requestTimeoutMs: 25,
+        statePollMs: 0,
+        wsSilenceTimeoutMs: 0,
+      });
+
+      // Normal request aborts at 25 ms
+      const fastFail = transport.refreshState();
+      const fastExpect = expect(fastFail).rejects.toThrow(/timed out after 25 ms/i);
+      await vi.advanceTimersByTimeAsync(30);
+      await fastExpect;
+
+      // Heavy requests survive 100 ms under the 30_000 ms per-request timeout
+      const solvePromise = transport.calibrateSolve('cam-0');
+      await vi.advanceTimersByTimeAsync(110);
+      await expect(solvePromise).resolves.toMatchObject({cameras: []});
+
+      const rescanPromise = transport.rescanCameras();
+      await vi.advanceTimersByTimeAsync(110);
+      await expect(rescanPromise).resolves.toMatchObject({cameras: []});
+
+      const importPromise = transport.importConfig({});
+      await vi.advanceTimersByTimeAsync(110);
+      await expect(importPromise).resolves.toMatchObject({cameras: []});
+    } finally {
+      globalThis.fetch = originalFetch;
+      vi.useRealTimers();
+    }
+  });
 });

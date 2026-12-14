@@ -1,4 +1,4 @@
-import {useEffect, useId, useState} from 'react';
+import {memo, useEffect, useId, useState} from 'react';
 import type {RecordedEntry, RecordingSummary} from '../types';
 import {StatusBadge} from './CameraFaultBanners';
 import {IconArchive, IconDownload, IconRefresh, IconTrash} from './Icons';
@@ -7,9 +7,31 @@ interface RecordingsViewProps {
   refreshTrigger: number;
   recordingSummary: RecordingSummary;
   disabled: boolean;
-  listRecordings: () => Promise<RecordedEntry[]>;
+  listRecordings: () => Promise<RecordedEntry[] | null>;
   onDeleteRecording: (filename: string) => Promise<boolean>;
-  getDownloadUrl: (filename: string) => string;
+  getDownloadUrl: (imageUrlOrFilename: string) => string;
+  getLastError?: () => string | null;
+}
+
+/**
+ * Extracts the download filename (with extension) from a recording's image_url
+ * (e.g. "/api/recordings/00001_cam0_snap.bmp" -> "00001_cam0_snap.bmp"), falling
+ * back to entry.id only when image_url has no path basename.
+ */
+export function extractRecordingDownloadFilename(
+  imageUrl: string,
+  fallbackId: string,
+): string {
+  const withoutQuery = imageUrl.split(/[?#]/, 1)[0] ?? '';
+  const segment = withoutQuery.split('/').filter(Boolean).pop() ?? '';
+  if (segment) {
+    try {
+      return decodeURIComponent(segment);
+    } catch {
+      return segment;
+    }
+  }
+  return fallbackId;
 }
 
 const BYTES_PER_KB = 1024;
@@ -31,13 +53,14 @@ function formatBytes(bytes: number): string {
   return `${Math.max(1, Math.round(bytes / BYTES_PER_KB))} KB`;
 }
 
-export function RecordingsView({
+export const RecordingsView = memo(function RecordingsView({
   refreshTrigger,
   recordingSummary,
   disabled,
   listRecordings,
   onDeleteRecording,
   getDownloadUrl,
+  getLastError,
 }: RecordingsViewProps) {
   const headingId = useId();
   const [entries, setEntries] = useState<RecordedEntry[]>([]);
@@ -51,6 +74,10 @@ export function RecordingsView({
     setError(null);
     try {
       const data = await listRecordings();
+      if (data === null) {
+        setError(getLastError?.() || 'Failed to load recordings from vision server.');
+        return;
+      }
       const rev = [...data].reverse();
       setEntries(rev);
       setSelectedIdx((prev) => Math.min(prev, Math.max(0, rev.length - 1)));
@@ -102,6 +129,8 @@ export function RecordingsView({
       const ok = await onDeleteRecording(current.id);
       if (ok) {
         await loadList();
+      } else {
+        setError(getLastError?.() || 'Failed to delete recording.');
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to delete recording');
@@ -176,7 +205,7 @@ export function RecordingsView({
         </div>
       )}
 
-      {!loading && entries.length === 0 ? (
+      {!loading && !error && entries.length === 0 ? (
         <div className="empty-state">
           <IconArchive size={28} />
           <p>
@@ -186,7 +215,7 @@ export function RecordingsView({
             Open any camera in the Camera view and click <strong>Capture Snapshot</strong> to inspect frames and JSON sidecar metadata here.
           </p>
         </div>
-      ) : (
+      ) : entries.length > 0 ? (
         <div className="recordings-grid">
           <ul className="rec-list" aria-label="Recorded snapshots">
             {entries.map((entry, idx) => (
@@ -211,78 +240,86 @@ export function RecordingsView({
             ))}
           </ul>
 
-          {current && (
-            <div className="stack-md">
-              <div className="row-between">
-                <span className="mono" style={{fontWeight: 700}}>
-                  {current.id}
-                </span>
-                <div className="row-wrap">
-                  {current.image_url ? (
-                    <a
-                      className="btn btn-compact"
-                      href={getDownloadUrl(current.id) || current.image_url}
-                      download={current.id}
-                    >
-                      <IconDownload size={15} />
-                      <span>Download Frame</span>
-                    </a>
-                  ) : (
+          {current && (() => {
+            const resolvedImageHref = current.image_url
+              ? getDownloadUrl(current.image_url) || current.image_url
+              : '';
+            const downloadFilename = current.image_url
+              ? extractRecordingDownloadFilename(current.image_url, current.id)
+              : current.id;
+            return (
+              <div className="stack-md">
+                <div className="row-between">
+                  <span className="mono" style={{fontWeight: 700}}>
+                    {current.id}
+                  </span>
+                  <div className="row-wrap">
+                    {current.image_url ? (
+                      <a
+                        className="btn btn-compact"
+                        href={resolvedImageHref}
+                        download={downloadFilename}
+                      >
+                        <IconDownload size={15} />
+                        <span>Download Frame</span>
+                      </a>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-compact"
+                        onClick={() => handleDownloadMetadata(current)}
+                      >
+                        <IconDownload size={15} />
+                        <span>Download JSON</span>
+                      </button>
+                    )}
+
                     <button
                       type="button"
-                      className="btn btn-compact"
-                      onClick={() => handleDownloadMetadata(current)}
+                      className="btn btn-danger btn-compact"
+                      disabled={disabled || deleting}
+                      onClick={() => void handleDeleteCurrent()}
                     >
-                      <IconDownload size={15} />
-                      <span>Download JSON</span>
+                      <IconTrash size={15} />
+                      <span>{deleting ? 'Deleting…' : 'Delete Snapshot'}</span>
                     </button>
-                  )}
+                  </div>
+                </div>
 
-                  <button
-                    type="button"
-                    className="btn btn-danger btn-compact"
-                    disabled={disabled || deleting}
-                    onClick={() => void handleDeleteCurrent()}
-                  >
-                    <IconTrash size={15} />
-                    <span>{deleting ? 'Deleting…' : 'Delete Snapshot'}</span>
-                  </button>
+                {current.image_url ? (
+                  <div className="viewport-frame">
+                    <img
+                      src={resolvedImageHref}
+                      alt={`Recorded frame ${current.id}`}
+                      className="viewport-canvas"
+                      style={{objectFit: 'contain'}}
+                    />
+                  </div>
+                ) : (
+                  <div className="empty-state">
+                    <p>Snapshot captured in Replay mode (metadata preview below).</p>
+                  </div>
+                )}
+
+                <div className="grid-2">
+                  <div className="stack-sm">
+                    <h3 className="section-subheading">Detector Metadata</h3>
+                    <pre className="code-snippet">
+                      {JSON.stringify(meta.detector ?? meta, null, 2)}
+                    </pre>
+                  </div>
+                  <div className="stack-sm">
+                    <h3 className="section-subheading">Camera &amp; Pose Metadata</h3>
+                    <pre className="code-snippet">
+                      {JSON.stringify(meta.intrinsics ?? meta.pose ?? {}, null, 2)}
+                    </pre>
+                  </div>
                 </div>
               </div>
-
-              {current.image_url ? (
-                <div className="viewport-frame">
-                  <img
-                    src={current.image_url}
-                    alt={`Recorded frame ${current.id}`}
-                    className="viewport-canvas"
-                    style={{objectFit: 'contain'}}
-                  />
-                </div>
-              ) : (
-                <div className="empty-state">
-                  <p>Snapshot captured in Replay mode (metadata preview below).</p>
-                </div>
-              )}
-
-              <div className="grid-2">
-                <div className="stack-sm">
-                  <h3 className="section-subheading">Detector Metadata</h3>
-                  <pre className="code-snippet">
-                    {JSON.stringify(meta.detector ?? meta, null, 2)}
-                  </pre>
-                </div>
-                <div className="stack-sm">
-                  <h3 className="section-subheading">Camera &amp; Pose Metadata</h3>
-                  <pre className="code-snippet">
-                    {JSON.stringify(meta.intrinsics ?? meta.pose ?? {}, null, 2)}
-                  </pre>
-                </div>
-              </div>
-            </div>
-          )}
+            );
+          })()}
         </div>
-      )}
+      ) : null}
     </section>
   );
-}
+});

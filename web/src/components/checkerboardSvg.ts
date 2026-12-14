@@ -13,6 +13,8 @@ import {
   MIN_CHECKERBOARD_SQUARE_SIZE_M,
 } from '../types';
 
+import {openPrintHtmlWindow} from './svgPrint';
+
 export type CheckerboardPaperSize = 'letter' | 'a4';
 export type CheckerboardOrientation = 'landscape' | 'portrait';
 
@@ -452,16 +454,5 @@ export function downloadCheckerboardSvg(spec: CheckerboardSvgSpec): void {
 
 export function printCheckerboardSvg(spec: CheckerboardSvgSpec): boolean {
   const html = buildCheckerboardPrintHtml(spec);
-  const win = window.open('', '_blank');
-  if (!win) {
-    downloadCheckerboardSvg(spec);
-    return false;
-  }
-  // Clear opener for reverse-tabnabbing safety after obtaining the window handle;
-  // passing 'noopener'/'noreferrer' to window.open() forces browsers to return null.
-  win.opener = null;
-  win.document.open();
-  win.document.write(html);
-  win.document.close();
-  return true;
+  return openPrintHtmlWindow(html, () => downloadCheckerboardSvg(spec));
 }

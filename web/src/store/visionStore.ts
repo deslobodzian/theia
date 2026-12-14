@@ -337,6 +337,16 @@ export class VisionStore {
     }
     buf.bitmapWidth = 0;
     buf.bitmapHeight = 0;
+    if (buf.scratchCanvas) {
+      buf.scratchCanvas.width = 0;
+      buf.scratchCanvas.height = 0;
+      buf.scratchCanvas = null;
+      buf.scratchCtx = null;
+    }
+    buf.imageData = null;
+    buf.rgbaWidth = 0;
+    buf.rgbaHeight = 0;
+    buf.lastUploadedPixelVersion = -1;
   }
 
   private disposeAllBuffers(): void {
@@ -631,8 +641,8 @@ export class VisionStore {
       buf = {
         stableKey: key,
         cameraName: pkt.meta.camera_name,
-        width: pkt.width,
-        height: pkt.height,
+        width: pkt.isJpeg ? 0 : pkt.width,
+        height: pkt.isJpeg ? 0 : pkt.height,
         sourceWidth: pkt.sourceWidth,
         sourceHeight: pkt.sourceHeight,
         isThumb: pkt.isThumb,
@@ -676,7 +686,6 @@ export class VisionStore {
     // Grow reusable buffer ONLY if capacity is insufficient (flat steady-state memory).
     if (reqLen > 0) {
       if (pkt.isJpeg) {
-        buf.isJpegFrame = true;
         if (buf.decodeInFlight) {
           // Single-in-flight coalescing: overwrite pending slot, dropping stale frame bytes.
           if (reqLen > buf.pendingJpegCapacity) {
@@ -688,17 +697,16 @@ export class VisionStore {
           buf.pendingJpegWidth = pkt.width;
           buf.pendingJpegHeight = pkt.height;
         } else {
-          if (reqLen > buf.pixelCapacity) {
-            buf.pixels = new Uint8Array(reqLen);
-            buf.pixelCapacity = reqLen;
-          }
-          buf.pixels.set(pkt.pixels, 0);
-          buf.pixelLength = reqLen;
-          buf.width = pkt.width;
-          buf.height = pkt.height;
-          this.kickJpegDecode(buf, buf.pixels, reqLen, pkt.width, pkt.height);
+          // Defer updating buf.width / buf.height / buf.isJpegFrame until async bitmap commit,
+          // and pass pkt.pixels directly into Blob without overwriting any prior Gray8 pixels.
+          this.kickJpegDecode(buf, pkt.pixels, reqLen, pkt.width, pkt.height);
         }
       } else {
+        // Bump generation and clear decodeInFlight so any in-flight JPEG createImageBitmap
+        // is discarded and closed on resolution instead of clobbering this newer Gray8 frame.
+        buf.generation += 1;
+        buf.decodeInFlight = false;
+        buf.pendingJpegLength = 0;
         if (buf.bitmap) {
           try {
             buf.bitmap.close();
@@ -709,7 +717,6 @@ export class VisionStore {
           buf.bitmapWidth = 0;
           buf.bitmapHeight = 0;
         }
-        buf.pendingJpegLength = 0;
         buf.isJpegFrame = false;
         if (reqLen > buf.pixelCapacity) {
           buf.pixels = new Uint8Array(reqLen);
@@ -890,10 +897,18 @@ export class VisionStore {
       return null;
     }
     try {
+      const hadError =
+        this.lastError !== null ||
+        this.lastErrorLocked ||
+        this.lastErrorStatus !== null ||
+        this.lastErrorCode !== null;
       this.lastError = null;
       this.lastErrorLocked = false;
       this.lastErrorStatus = null;
       this.lastErrorCode = null;
+      if (hadError) {
+        this.notifyListenersImmediate();
+      }
       return await fn(this.transport);
     } catch (err) {
       this.recordError(err);
@@ -1023,7 +1038,7 @@ export class VisionStore {
       });
       this.snapshot = {
         ...this.snapshot,
-        unsaved_changes: true,
+        unsaved_changes: false,
         cameras: updatedCameras,
       };
       this.notifyListenersImmediate();
@@ -1086,11 +1101,26 @@ export class VisionStore {
     return res === true;
   }
 
-  recordingDownloadUrl(filename: string): string {
+  recordingDownloadUrl(imageUrlOrFilename: string): string {
     if (this.transport) {
-      return this.transport.recordingDownloadUrl(filename);
+      return this.transport.recordingDownloadUrl(imageUrlOrFilename);
     }
-    return `/api/recordings/${encodeURIComponent(filename)}`;
+    const trimmed = imageUrlOrFilename.trim();
+    if (!trimmed) return '';
+    if (/^(?:https?:|data:|blob:)/i.test(trimmed) || trimmed.startsWith('/')) {
+      return trimmed;
+    }
+    return `/api/recordings/${encodeURIComponent(trimmed)}`;
+  }
+
+  getServerHost(): string {
+    if (this.transport?.getServerHost) {
+      return this.transport.getServerHost();
+    }
+    if (typeof window !== 'undefined' && window.location?.host) {
+      return window.location.host;
+    }
+    return '';
   }
 }
 

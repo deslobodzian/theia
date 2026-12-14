@@ -8,6 +8,7 @@ import {
   renderCameraCanvas,
   sourcePointToCanvasPoint,
 } from './cameraCanvas';
+import {MAX_CANVAS_DPR, syncCanvasBackingStore} from './canvasMetrics';
 import type {CameraFrameBuffer} from '../store/visionStore';
 import type {CameraDisplayRotation, CameraState, FrameResult, OverlayOptions} from '../types';
 
@@ -917,5 +918,44 @@ describe('cameraCanvas live ChArUco (partial occlusion) & Asymmetric Circles Gri
       expect(originLabel).toBeDefined();
       expect(originLabel!.rotationRad).toBe(0);
     }
+  });
+
+  it('scales backing store by capped Retina DPR and renders camera canvas in logical CSS coordinates', () => {
+    const transforms: number[][] = [];
+    const canvas = {width: 0, height: 0} as HTMLCanvasElement;
+    const mock = createMockCanvasContext(1280, 720);
+    const ctx = mock.ctx as unknown as {
+      canvas: HTMLCanvasElement;
+      setTransform: (...args: number[]) => void;
+    };
+    ctx.canvas = canvas;
+    ctx.setTransform = (...args: number[]) => {
+      transforms.push(args);
+    };
+
+    // DPR 3 caps to MAX_CANVAS_DPR (2): backing store is 1920x1080 for 960x540 logical CSS size
+    const resized = syncCanvasBackingStore(canvas, mock.ctx, 960, 540, 3);
+    expect(resized).toBe(true);
+    expect(canvas.width).toBe(960 * MAX_CANVAS_DPR);
+    expect(canvas.height).toBe(540 * MAX_CANVAS_DPR);
+    expect(transforms[0]).toEqual([MAX_CANVAS_DPR, 0, 0, MAX_CANVAS_DPR, 0, 0]);
+
+    // Second sync with unchanged dimensions does not reallocate backing store
+    expect(syncCanvasBackingStore(canvas, mock.ctx, 960, 540, 3)).toBe(false);
+
+    // Drawing with logicalWidth/logicalHeight fills logical 960x540 instead of overflowing 1920x1080
+    renderCameraCanvas(
+      mock.ctx,
+      undefined,
+      makeTestCamera(0),
+      {
+        ...DEFAULT_OVERLAYS,
+        frameAgeMs: 10,
+        logicalWidth: 960,
+        logicalHeight: 540,
+      },
+      1000,
+    );
+    expect(mock.rects[0]).toMatchObject({op: 'fillRect', x: 0, y: 0, w: 960, h: 540});
   });
 });

@@ -30,6 +30,10 @@ export interface CameraRenderOptions extends OverlayOptions {
   staleThresholdMs?: number;
   /** Live monotonic frame age from VisionStore.computedFrameAgeMs. */
   frameAgeMs?: number;
+  /** Logical CSS width in px when ctx is DPR-scaled via ctx.setTransform(dpr, ...). */
+  logicalWidth?: number;
+  /** Logical CSS height in px when ctx is DPR-scaled via ctx.setTransform(dpr, ...). */
+  logicalHeight?: number;
 }
 
 interface Rect {
@@ -1195,8 +1199,8 @@ export function renderCameraCanvas(
   options: CameraRenderOptions,
   nowMs: number,
 ): void {
-  const cw = ctx.canvas.width;
-  const ch = ctx.canvas.height;
+  const cw = options.logicalWidth ?? ctx.canvas.width;
+  const ch = options.logicalHeight ?? ctx.canvas.height;
   if (cw <= 0 || ch <= 0) return;
 
   const compact = Boolean(options.compact);

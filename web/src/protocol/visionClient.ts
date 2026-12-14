@@ -32,8 +32,10 @@ const DEFAULT_MIN_BACKOFF_MS = 250; // Initial exponential reconnect backoff
 const DEFAULT_MAX_BACKOFF_MS = 5000; // Cap on exponential reconnect backoff
 const DEFAULT_STATE_POLL_MS = 2500; // Background /api/state refresh cadence
 const DEFAULT_REQUEST_TIMEOUT_MS = 5000; // AbortController timeout per HTTP call
+const LONG_REQUEST_TIMEOUT_MS = 30_000; // Extended timeout for calibration solve, config import, and USB rescan
 const DEFAULT_WS_SILENCE_TIMEOUT_MS = 2000; // Open-socket silence threshold before reconnect
 const WS_SILENCE_CHECK_INTERVAL_MS = 500; // Watchdog interval checking last WS activity
+const WS_POLL_PAUSE_MULTIPLIER = 2; // Pause fallback GET /api/state while WS activity <= 2 * statePollMs
 
 export class TransportError extends Error {
   readonly status: number;
@@ -122,7 +124,8 @@ export interface VisionTransport {
   ): Promise<AppSnapshot>;
   listRecordings(): Promise<RecordedEntry[]>;
   deleteRecording(filename: string): Promise<void>;
-  recordingDownloadUrl(filename: string): string;
+  recordingDownloadUrl(imageUrlOrFilename: string): string;
+  getServerHost?(): string;
 }
 
 export interface LiveTransportOptions {
@@ -197,6 +200,7 @@ export class LiveVisionTransport implements VisionTransport {
 
     if (this.statePollMs > 0) {
       this.pollTimer = globalThis.setInterval(() => {
+        if (this.shouldSkipPeriodicStatePoll()) return;
         void this.pollStateQuietly();
       }, this.statePollMs);
     }
@@ -384,6 +388,31 @@ export class LiveVisionTransport implements VisionTransport {
     }, delay);
   }
 
+  /**
+   * Returns true while the WebSocket is OPEN and has seen traffic within
+   * 2 * statePollMs, so periodic fallback GET /api/state polling can pause.
+   */
+  shouldSkipPeriodicStatePoll(nowMs = performance.now()): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    return nowMs - this.lastWsActivityMs <= WS_POLL_PAUSE_MULTIPLIER * this.statePollMs;
+  }
+
+  getServerHost(): string {
+    if (this.httpBaseUrl) {
+      try {
+        return new URL(this.httpBaseUrl).host;
+      } catch {
+        return this.httpBaseUrl.replace(/^https?:\/\//i, '');
+      }
+    }
+    if (typeof window !== 'undefined' && window.location?.host) {
+      return window.location.host;
+    }
+    return `127.0.0.1:${DEFAULT_HTTP_PORT}`;
+  }
+
   private async pollStateQuietly(): Promise<void> {
     if (this.stopped || this.pollInFlight) return;
     this.pollInFlight = true;
@@ -403,13 +432,15 @@ export class LiveVisionTransport implements VisionTransport {
     method: 'GET' | 'POST' | 'DELETE',
     path: string,
     body?: unknown,
+    options?: {timeoutMs?: number},
   ): Promise<T> {
     const url = `${this.httpBaseUrl}${path}`;
+    const timeoutMs = options?.timeoutMs ?? this.requestTimeoutMs;
     const controller =
       typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timeoutId =
-      controller && this.requestTimeoutMs > 0
-        ? globalThis.setTimeout(() => controller.abort(), this.requestTimeoutMs)
+      controller && timeoutMs > 0
+        ? globalThis.setTimeout(() => controller.abort(), timeoutMs)
         : null;
 
     const init: RequestInit = {
@@ -428,7 +459,7 @@ export class LiveVisionTransport implements VisionTransport {
     } catch (err) {
       const isTimeout = err instanceof Error && err.name === 'AbortError';
       const msg = isTimeout
-        ? `Vision server request timed out after ${this.requestTimeoutMs} ms`
+        ? `Vision server request timed out after ${timeoutMs} ms`
         : err instanceof Error
           ? `Vision server unreachable: ${err.message}`
           : 'Vision server unreachable';
@@ -493,7 +524,12 @@ export class LiveVisionTransport implements VisionTransport {
   }
 
   async rescanCameras(): Promise<AppSnapshot> {
-    const snap = await this.requestJson<AppSnapshot>('POST', '/api/cameras/rescan', {});
+    const snap = await this.requestJson<AppSnapshot>(
+      'POST',
+      '/api/cameras/rescan',
+      {},
+      {timeoutMs: LONG_REQUEST_TIMEOUT_MS},
+    );
     this.callbacks?.onSnapshot(snap);
     return snap;
   }
@@ -591,6 +627,7 @@ export class LiveVisionTransport implements VisionTransport {
       'POST',
       this.camPath(stableKey, '/calibrate/solve'),
       {},
+      {timeoutMs: LONG_REQUEST_TIMEOUT_MS},
     );
     this.callbacks?.onSnapshot(snap);
     return snap;
@@ -665,6 +702,7 @@ export class LiveVisionTransport implements VisionTransport {
       'POST',
       '/api/config/import',
       config,
+      {timeoutMs: LONG_REQUEST_TIMEOUT_MS},
     );
     this.callbacks?.onSnapshot(snap);
     return snap;
@@ -735,7 +773,15 @@ export class LiveVisionTransport implements VisionTransport {
     );
   }
 
-  recordingDownloadUrl(filename: string): string {
-    return `${this.httpBaseUrl}/api/recordings/${encodeURIComponent(filename)}`;
+  recordingDownloadUrl(imageUrlOrFilename: string): string {
+    const trimmed = imageUrlOrFilename.trim();
+    if (!trimmed) return '';
+    if (/^(?:https?:|data:|blob:)/i.test(trimmed)) {
+      return trimmed;
+    }
+    if (trimmed.startsWith('/')) {
+      return `${this.httpBaseUrl}${trimmed}`;
+    }
+    return `${this.httpBaseUrl}/api/recordings/${encodeURIComponent(trimmed)}`;
   }
 }

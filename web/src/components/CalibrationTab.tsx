@@ -1,4 +1,4 @@
-import {useEffect, useId, useRef, useState} from 'react';
+import {memo, useEffect, useId, useRef, useState} from 'react';
 import {
   CALIBRATION_CELL_COVERED_SAMPLES,
   CALIBRATION_GRID_CELLS,
@@ -96,6 +96,7 @@ interface CalibrationTabProps {
     format: CalibrationImportFormat,
     data: unknown,
   ) => Promise<ImportCalibrationResponse | null>;
+  getLastError?: () => string | null;
 }
 
 // Calibration board defaults & input bounds (matches core/calibration_session.hpp & vision_server.cc).
@@ -412,7 +413,7 @@ function initialCirclesDiameterMm(spec?: CalibrationBoardSpec): string {
   return String(DEFAULT_CIRCLES_DIAMETER_MM);
 }
 
-export function CalibrationTab({
+export const CalibrationTab = memo(function CalibrationTab({
   camera,
   disabled,
   unsavedChanges,
@@ -425,6 +426,7 @@ export function CalibrationTab({
   onDeleteSample,
   onExportJson,
   onImportJson,
+  getLastError,
 }: CalibrationTabProps) {
   const calTableId = useId();
   const samplesTableId = useId();
@@ -774,7 +776,10 @@ export function CalibrationTab({
         targetEntry?.width,
         targetEntry?.height,
       );
-      if (!doc) return;
+      if (!doc) {
+        setIoError(getLastError?.() || 'Calibration export failed.');
+        return;
+      }
       const blob = new Blob([JSON.stringify(doc, null, 2)], {
         type: 'application/json',
       });
@@ -799,16 +804,26 @@ export function CalibrationTab({
     setBusy(true);
     try {
       const text = await file.text();
-      const parsed = JSON.parse(text) as unknown;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text) as unknown;
+      } catch (parseErr) {
+        setIoError(
+          `Could not parse calibration JSON: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`,
+        );
+        return;
+      }
       const res = await onImportJson(importFormat, parsed);
       if (res?.ok) {
         const notice = formatImportCalibrationNotice(res);
         setIoNoticeSeverity(notice.severity);
         setIoNotice(notice.message);
+      } else {
+        setIoError(getLastError?.() || 'Calibration import failed.');
       }
     } catch (err) {
       setIoError(
-        `Could not parse calibration JSON: ${err instanceof Error ? err.message : String(err)}`,
+        err instanceof Error ? err.message : String(err),
       );
     } finally {
       setBusy(false);
@@ -1910,10 +1925,10 @@ export function CalibrationTab({
         aria-labelledby={overwriteTitleId}
       >
         <div className="modal-header">
-          <h1 id={overwriteTitleId} className="row-wrap">
+          <h2 id={overwriteTitleId} className="row-wrap">
             <IconAlertTriangle size={18} />
             <span>Overwrite Existing Calibration?</span>
-          </h1>
+          </h2>
         </div>
         <div className="modal-body">
           <p className="alert-detail">
@@ -1957,4 +1972,4 @@ export function CalibrationTab({
       </dialog>
     </div>
   );
-}
+});

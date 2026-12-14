@@ -1,5 +1,11 @@
-import {useEffect, useId, useRef, useState, type KeyboardEvent, type MouseEvent} from 'react';
+import {useCallback, useEffect, useId, useRef, useState, type KeyboardEvent, type MouseEvent} from 'react';
 import {hitTestCameraTag, renderCameraCanvas} from '../render/cameraCanvas';
+import {
+  observeCanvasCssSize,
+  resolveCanvasDpr,
+  syncCanvasBackingStore,
+  type CanvasLogicalSize,
+} from '../render/canvasMetrics';
 import type {VisionStore} from '../store/visionStore';
 import {
   DEFAULT_BANDWIDTH_CAP_KBPS,
@@ -55,7 +61,7 @@ interface CameraTuningViewProps {
   onSelectCamera: (stableKey: string) => void;
   onSelectTag: (tagId: number | null) => void;
   onToggleOverlay: (key: keyof OverlayOptions) => void;
-  onUpdateConfig: (stableKey: string, patch: CameraConfigPatch) => Promise<void>;
+  onUpdateConfig: (stableKey: string, patch: CameraConfigPatch) => Promise<boolean | void>;
   onSaveConfig: () => Promise<void>;
   onIdentify: (stableKey: string) => Promise<void>;
   onCaptureSnapshot: (stableKey: string) => Promise<void>;
@@ -107,6 +113,10 @@ export function CameraTuningView({
   const [snapBusy, setSnapBusy] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const logicalSizeRef = useRef<CanvasLogicalSize>({
+    width: FALLBACK_VIEWPORT_WIDTH_PX,
+    height: FALLBACK_VIEWPORT_HEIGHT_PX,
+  });
   const ageReadoutRef = useRef<HTMLSpanElement | null>(null);
   const tabRefs = useRef<Record<ControlTabId, HTMLButtonElement | null>>({
     capture: null,
@@ -125,10 +135,43 @@ export function CameraTuningView({
 
   useEffect(() => {
     if (!camera) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d', {alpha: false});
+    if (!ctx) return;
+
     let rafId = 0;
     const reducedMotion =
       typeof window !== 'undefined' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    let lastAgeText = '';
+    let hasDrawnOnce = false;
+    let lastLogicalW = -1;
+    let lastLogicalH = -1;
+    let lastDpr = -1;
+    let lastPixelVersion = -1;
+    let lastBufRef: unknown = null;
+    let lastResultRef: unknown = null;
+    let lastCamRef: CameraState | null = null;
+    let lastOverlaysRef: OverlayOptions | null = null;
+    let lastSelectedTag: number | null = null;
+    let lastStaleAgeKey = '';
+    let lastBufStatus: unknown = null;
+    let lastBufOsFault: unknown = null;
+    let lastBufIdentify = false;
+    let lastBufCalibrated = false;
+
+    const disconnectResize = observeCanvasCssSize(
+      canvas,
+      MIN_VIEWPORT_WIDTH_PX,
+      MIN_VIEWPORT_HEIGHT_PX,
+      FALLBACK_VIEWPORT_WIDTH_PX,
+      FALLBACK_VIEWPORT_HEIGHT_PX,
+      (nextSize) => {
+        logicalSizeRef.current = nextSize;
+      },
+    );
 
     const tick = (nowMs: number) => {
       rafId = window.requestAnimationFrame(tick);
@@ -136,46 +179,102 @@ export function CameraTuningView({
       if (!cam) return;
 
       const ageMs = store.computedFrameAgeMs(cam.stable_key, nowMs);
-      if (ageReadoutRef.current) {
-        ageReadoutRef.current.textContent = formatFrameAge(ageMs, cam.enabled, 2);
+      const ageText = formatFrameAge(ageMs, cam.enabled, 2);
+      if (ageReadoutRef.current && ageText !== lastAgeText) {
+        ageReadoutRef.current.textContent = ageText;
+        lastAgeText = ageText;
       }
 
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-      const rect = canvas.getBoundingClientRect();
-      const targetW = Math.max(
-        MIN_VIEWPORT_WIDTH_PX,
-        Math.round(rect.width || FALLBACK_VIEWPORT_WIDTH_PX),
-      );
-      const targetH = Math.max(
-        MIN_VIEWPORT_HEIGHT_PX,
-        Math.round(rect.height || FALLBACK_VIEWPORT_HEIGHT_PX),
-      );
-      if (canvas.width !== targetW || canvas.height !== targetH) {
-        canvas.width = targetW;
-        canvas.height = targetH;
+      const {width: logicalW, height: logicalH} = logicalSizeRef.current;
+      const dpr = resolveCanvasDpr();
+      const resized =
+        logicalW !== lastLogicalW ||
+        logicalH !== lastLogicalH ||
+        dpr !== lastDpr;
+      if (resized) {
+        syncCanvasBackingStore(canvas, ctx, logicalW, logicalH, dpr);
       }
-      const ctx = canvas.getContext('2d', {alpha: false});
-      if (!ctx) return;
 
       const buf = store.getCameraBuffer(cam.stable_key);
+      const pixelVersion = buf?.pixelVersion ?? -1;
+      const resultRef = buf?.result ?? cam.latest_result ?? null;
+      const ov = overlaysRef.current;
+      const selTag = selectedTagRef.current;
+      const bufStatus = buf?.status ?? null;
+      const bufOsFault = buf?.osFault ?? null;
+      const bufIdentify = Boolean(buf?.identifyActive);
+      const bufCalibrated = Boolean(buf?.calibratedForResolution);
+      const identifyActive = Boolean(cam.identify_active || bufIdentify);
+      const identifyAnimating = identifyActive && !reducedMotion;
+      const isDisconnected =
+        cam.os_fault === 'bus_dropped' ||
+        bufOsFault === 'bus_dropped' ||
+        cam.status === 'disconnected';
+      const isStale =
+        cam.enabled &&
+        !isDisconnected &&
+        (cam.status === 'stale' || ageMs > STALE_FRAME_THRESHOLD_MS);
+      const staleAgeKey = isStale || isDisconnected ? ageText : '';
+
+      const dirty =
+        !hasDrawnOnce ||
+        resized ||
+        identifyAnimating ||
+        pixelVersion !== lastPixelVersion ||
+        buf !== lastBufRef ||
+        resultRef !== lastResultRef ||
+        cam !== lastCamRef ||
+        ov !== lastOverlaysRef ||
+        selTag !== lastSelectedTag ||
+        staleAgeKey !== lastStaleAgeKey ||
+        bufStatus !== lastBufStatus ||
+        bufOsFault !== lastBufOsFault ||
+        bufIdentify !== lastBufIdentify ||
+        bufCalibrated !== lastBufCalibrated;
+
+      if (!dirty) return;
+
+      if (!resized) {
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
       renderCameraCanvas(
         ctx,
         buf,
         cam,
         {
-          ...overlaysRef.current,
-          selectedTagId: selectedTagRef.current,
+          ...ov,
+          selectedTagId: selTag,
           compact: false,
           reducedMotion,
           frameAgeMs: ageMs,
+          logicalWidth: logicalW,
+          logicalHeight: logicalH,
         },
         nowMs,
       );
+
+      hasDrawnOnce = true;
+      lastLogicalW = logicalW;
+      lastLogicalH = logicalH;
+      lastDpr = dpr;
+      lastPixelVersion = pixelVersion;
+      lastBufRef = buf;
+      lastResultRef = resultRef;
+      lastCamRef = cam;
+      lastOverlaysRef = ov;
+      lastSelectedTag = selTag;
+      lastStaleAgeKey = staleAgeKey;
+      lastBufStatus = bufStatus;
+      lastBufOsFault = bufOsFault;
+      lastBufIdentify = bufIdentify;
+      lastBufCalibrated = bufCalibrated;
     };
 
     rafId = window.requestAnimationFrame(tick);
-    return () => window.cancelAnimationFrame(rafId);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      disconnectResize();
+    };
   }, [store, camera?.stable_key]);
 
   function handleCanvasClick(ev: MouseEvent<HTMLCanvasElement>) {
@@ -183,19 +282,60 @@ export function CameraTuningView({
     if (!canvas || !camera) return;
     const rect = canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
-    const clickX = ((ev.clientX - rect.left) / rect.width) * canvas.width;
-    const clickY = ((ev.clientY - rect.top) / rect.height) * canvas.height;
+    const {width: logicalW, height: logicalH} = logicalSizeRef.current;
+    const clickX = ((ev.clientX - rect.left) / rect.width) * logicalW;
+    const clickY = ((ev.clientY - rect.top) / rect.height) * logicalH;
     const buf = store.getCameraBuffer(camera.stable_key);
     const hitId = hitTestCameraTag(
       buf,
       camera,
-      canvas.width,
-      canvas.height,
+      logicalW,
+      logicalH,
       clickX,
       clickY,
     );
     onSelectTag(hitId === selectedTagId ? null : hitId);
   }
+
+  const activeCameraKey = camera?.stable_key ?? '';
+  const handleUpdateCurrentCamera = useCallback(
+    (patch: CameraConfigPatch) => onUpdateConfig(activeCameraKey, patch),
+    [onUpdateConfig, activeCameraKey],
+  );
+  const handleCalStart = useCallback(
+    (opts: CalibrationStartRequest) => onCalibrateStart(activeCameraKey, opts),
+    [onCalibrateStart, activeCameraKey],
+  );
+  const handleCalCapture = useCallback(
+    () => onCalibrateCapture(activeCameraKey),
+    [onCalibrateCapture, activeCameraKey],
+  );
+  const handleCalSolve = useCallback(
+    () => onCalibrateSolve(activeCameraKey),
+    [onCalibrateSolve, activeCameraKey],
+  );
+  const handleCalCancel = useCallback(
+    () => onCalibrateCancel(activeCameraKey),
+    [onCalibrateCancel, activeCameraKey],
+  );
+  const handleCalDeleteSample = useCallback(
+    (sampleId: number) => onCalibrateDeleteSample(activeCameraKey, sampleId),
+    [onCalibrateDeleteSample, activeCameraKey],
+  );
+  const handleCalExportJson = useCallback(
+    (format: CalibrationIoFormat, width?: number, height?: number) =>
+      onCalibrateExportJson(activeCameraKey, format, width, height),
+    [onCalibrateExportJson, activeCameraKey],
+  );
+  const handleCalImportJson = useCallback(
+    (format: CalibrationImportFormat, data: unknown) =>
+      onCalibrateImportJson(activeCameraKey, format, data),
+    [onCalibrateImportJson, activeCameraKey],
+  );
+  const getLastError = useCallback(
+    () => store.getUiState().lastError,
+    [store],
+  );
 
   function handleTabKeyDown(ev: KeyboardEvent<HTMLDivElement>) {
     const idx = CONTROL_TABS.findIndex((t) => t.id === activeTab);
@@ -473,7 +613,7 @@ export function CameraTuningView({
                   totalBandwidthKbps={snapshot.bandwidth_kbps}
                   bandwidthCapKbps={snapshot.bandwidth_cap_kbps || DEFAULT_BANDWIDTH_CAP_KBPS}
                   disabled={disabled}
-                  onUpdateConfig={(patch) => onUpdateConfig(camera.stable_key, patch)}
+                  onUpdateConfig={handleUpdateCurrentCamera}
                   onOpenCopyDialog={onOpenCopyDialog}
                 />
               )}
@@ -489,7 +629,7 @@ export function CameraTuningView({
                 <DetectionTab
                   camera={camera}
                   disabled={disabled}
-                  onUpdateConfig={(patch) => onUpdateConfig(camera.stable_key, patch)}
+                  onUpdateConfig={handleUpdateCurrentCamera}
                 />
               )}
             </div>
@@ -507,7 +647,7 @@ export function CameraTuningView({
                   unsavedChanges={snapshot.unsaved_changes}
                   saving={saving}
                   onSaveConfig={onSaveConfig}
-                  onUpdateConfig={(patch) => onUpdateConfig(camera.stable_key, patch)}
+                  onUpdateConfig={handleUpdateCurrentCamera}
                 />
               )}
             </div>
@@ -525,19 +665,14 @@ export function CameraTuningView({
                   unsavedChanges={snapshot.unsaved_changes}
                   saving={saving}
                   onSaveConfig={onSaveConfig}
-                  onStart={(opts) => onCalibrateStart(camera.stable_key, opts)}
-                  onCapture={() => onCalibrateCapture(camera.stable_key)}
-                  onSolve={() => onCalibrateSolve(camera.stable_key)}
-                  onCancel={() => onCalibrateCancel(camera.stable_key)}
-                  onDeleteSample={(sampleId) =>
-                    onCalibrateDeleteSample(camera.stable_key, sampleId)
-                  }
-                  onExportJson={(format, width, height) =>
-                    onCalibrateExportJson(camera.stable_key, format, width, height)
-                  }
-                  onImportJson={(format, data) =>
-                    onCalibrateImportJson(camera.stable_key, format, data)
-                  }
+                  onStart={handleCalStart}
+                  onCapture={handleCalCapture}
+                  onSolve={handleCalSolve}
+                  onCancel={handleCalCancel}
+                  onDeleteSample={handleCalDeleteSample}
+                  onExportJson={handleCalExportJson}
+                  onImportJson={handleCalImportJson}
+                  getLastError={getLastError}
                 />
               )}
             </div>

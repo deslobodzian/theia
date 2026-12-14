@@ -6,13 +6,22 @@ import {
   formatDocumentTitle,
   parsePageFromSearch,
 } from './App';
+import {CalibrationTab} from './components/CalibrationTab';
 import {CameraTuningView} from './components/CameraTuningView';
 import {CaptureStreamTab} from './components/CaptureStreamTab';
+import {CommittedRangeSlider} from './components/CommittedRangeSlider';
 import {FieldFusionView} from './components/FieldFusionView';
+import {
+  CopySettingsDialog,
+  DeleteCameraDialog,
+  ImportConfigDialog,
+} from './components/Modals';
 import {OverviewGrid} from './components/OverviewGrid';
-import {SetupTestingView} from './components/SetupTestingView';
+import {extractRecordingDownloadFilename} from './components/RecordingsView';
+import {previewTeamIp, SetupTestingView} from './components/SetupTestingView';
 import {
   isLoopbackHostname,
+  shouldConfirmMatchLockAction,
   shouldOpenTokenDialogAfterAttempt,
   shouldPromptForMatchLockTokenBeforeRequest,
   TrustSafetyHeader,
@@ -32,8 +41,11 @@ import {createVisionStore} from './store/visionStore';
 import {
   DEFAULT_SIM_ROBOT_POSE_TOPIC,
   getFieldBounds,
+  MAX_FRC_TEAM_NUMBER,
   MAX_LATENCY_OFFSET_MS,
+  MAX_TCP_PORT,
   MIN_LATENCY_OFFSET_MS,
+  MIN_TCP_PORT,
   type AppSnapshot,
   type CameraState,
   type OverlayOptions,
@@ -1267,5 +1279,209 @@ describe('UI Visual Audit Fixes: Workspace, Pit-First Forms, Field Cockpit, Tag 
     );
     expect(demoSetupHtml).toContain('value="demo-arena" selected=""');
     expect(demoSetupHtml).toContain('Blue Wall (Legacy)');
+  });
+});
+
+describe('Audit fixes: Match Lock confirmation, Recordings download, accessibility, & Setup validation', () => {
+  it('keeps Match Lock engage one-click on loopback while ALWAYS requiring dialog confirmation on unlock', () => {
+    // Engaging (Off -> ON): one-click on loopback or when no token is configured
+    expect(shouldConfirmMatchLockAction(true, false, '10.56.87.11')).toEqual({
+      openDialog: false,
+      requireToken: false,
+    });
+    expect(shouldConfirmMatchLockAction(true, true, '127.0.0.1')).toEqual({
+      openDialog: false,
+      requireToken: false,
+    });
+    expect(shouldConfirmMatchLockAction(true, true, '10.56.87.11')).toEqual({
+      openDialog: true,
+      requireToken: true,
+    });
+
+    // Unlocking (ON -> Off): ALWAYS opens confirmation dialog even on loopback or without token
+    expect(shouldConfirmMatchLockAction(false, false, 'localhost')).toEqual({
+      openDialog: true,
+      requireToken: false,
+    });
+    expect(shouldConfirmMatchLockAction(false, true, '127.0.0.1')).toEqual({
+      openDialog: true,
+      requireToken: false,
+    });
+    expect(shouldConfirmMatchLockAction(false, false, '10.56.87.11')).toEqual({
+      openDialog: true,
+      requireToken: false,
+    });
+    expect(shouldConfirmMatchLockAction(false, true, '10.56.87.11')).toEqual({
+      openDialog: true,
+      requireToken: true,
+    });
+  });
+
+  it('derives recording download filename with extension from image_url basename', () => {
+    expect(
+      extractRecordingDownloadFilename(
+        '/api/recordings/00001_cam0_snap.bmp',
+        '00001_cam0_snap',
+      ),
+    ).toBe('00001_cam0_snap.bmp');
+    expect(
+      extractRecordingDownloadFilename(
+        'http://10.56.87.11:5805/api/recordings/frame%2042.png?download=1',
+        'frame 42',
+      ),
+    ).toBe('frame 42.png');
+    expect(extractRecordingDownloadFilename('', 'fallback-stem')).toBe('fallback-stem');
+  });
+
+  it('surfaces target vision server host in Link telemetry & reconnecting banner and keeps a single <h1> across modals', () => {
+    const snapshot = makeSnapshot();
+    const headerHtml = renderToStaticMarkup(
+      createElement(TrustSafetyHeader, {
+        snapshot,
+        connectionState: 'reconnecting',
+        transportMode: 'live',
+        lastUpdateLocalMs: 900,
+        serverHost: '10.56.87.11:5805',
+        activePage: 'overview',
+        selectedCameraName: 'front-left',
+        lastError: null,
+        saving: false,
+        onSelectPage: () => {},
+        onSwitchTransport: () => {},
+        onToggleMatchLock: async () => {},
+        onSaveConfig: async () => {},
+        onTriggerFault: async () => {},
+        onDismissError: () => {},
+      }),
+    );
+
+    expect(headerHtml).toContain('trust-link-host');
+    expect(headerHtml).toContain('10.56.87.11:5805');
+    expect(headerHtml).toContain('Live Server (10.56.87.11:5805) connection dropped');
+    // Only the brand title is <h1>; dialog heading is <h2>
+    expect(headerHtml.match(/<h1\b/g)).toHaveLength(1);
+    expect(headerHtml).toMatch(/<dialog[\s\S]*?<h2\b/);
+
+    const cam = makeCamera();
+    const copyHtml = renderToStaticMarkup(
+      createElement(CopySettingsDialog, {
+        open: false,
+        targetCamera: cam,
+        allCameras: [cam],
+        disabled: false,
+        onClose: () => {},
+        onConfirm: async () => {},
+      }),
+    );
+    const importHtml = renderToStaticMarkup(
+      createElement(ImportConfigDialog, {
+        open: false,
+        disabled: false,
+        onClose: () => {},
+        onImport: async () => {},
+      }),
+    );
+    const deleteHtml = renderToStaticMarkup(
+      createElement(DeleteCameraDialog, {
+        camera: cam,
+        disabled: false,
+        onClose: () => {},
+        onConfirm: async () => {},
+      }),
+    );
+    const calHtml = renderToStaticMarkup(
+      createElement(CalibrationTab, {
+        camera: cam,
+        disabled: false,
+        unsavedChanges: false,
+        saving: false,
+        onSaveConfig: async () => {},
+        onStart: async () => {},
+        onCapture: async () => {},
+        onSolve: async () => {},
+        onCancel: async () => {},
+        onDeleteSample: async () => {},
+        onExportJson: async () => null,
+        onImportJson: async () => null,
+      }),
+    );
+
+    for (const html of [copyHtml, importHtml, deleteHtml, calHtml]) {
+      expect(html).not.toMatch(/<h1\b/);
+      expect(html).toMatch(/<dialog[\s\S]*?<h2\b/);
+    }
+
+    // Calibration import <input type="file"> stays a single accessible focus stop inside .file-picker-btn
+    expect(calHtml).toMatch(/<label class="file-picker-btn"[^>]*>[\s\S]*?<input[^>]*type="file"[^>]*>/);
+  });
+
+  it('points OverviewGrid empty state to Setup & Testing, validates team IP/port bounds, and renders CommittedRangeSlider', () => {
+    const emptySnapshot = makeSnapshot({cameras: []});
+    const store = createVisionStore({initialMode: 'live'});
+    store.applySnapshot(emptySnapshot, 1000);
+    const overviewHtml = renderToStaticMarkup(
+      createElement(OverviewGrid, {
+        snapshot: emptySnapshot,
+        store,
+        disabled: false,
+        onSelectCamera: () => {},
+        onUpdateCameraConfig: async () => {},
+        onIdentifyCamera: async () => {},
+        onRescanCameras: async () => {},
+        onRequestDeleteCamera: () => {},
+      }),
+    );
+    expect(overviewHtml).toContain('Setup &amp; Testing');
+    expect(overviewHtml).not.toContain('in the header');
+
+    // previewTeamIp caps/warns above MAX_FRC_TEAM_NUMBER (25599) while allowing explicit host override
+    expect(previewTeamIp('5687', '', '5810')).toBe('10.56.87.2:5810');
+    expect(previewTeamIp(String(MAX_FRC_TEAM_NUMBER), '', '5810')).toBe('10.255.99.2:5810');
+    expect(previewTeamIp(String(MAX_FRC_TEAM_NUMBER + 1), '', '5810')).toMatch(/Invalid team #/i);
+    expect(previewTeamIp('30000', '10.0.0.2', '5810')).toBe('10.0.0.2:5810');
+
+    const setupHtml = renderToStaticMarkup(
+      createElement(SetupTestingView, {
+        snapshot: makeSnapshot(),
+        transportMode: 'live',
+        disabled: false,
+        saving: false,
+        onSaveConfig: async () => {},
+        onExportConfig: async () => {},
+        onOpenImport: () => {},
+        onRescanCameras: async () => {},
+        onUpdateNt4: async () => true,
+        onUpdateFusion: async () => {},
+        onSetFieldLayout: async () => {},
+        onSwitchTransport: () => {},
+        onTriggerFault: async () => {},
+      }),
+    );
+    const teamInput = setupHtml.match(/<input[^>]*name="team_number"[^>]*>/);
+    expect(teamInput?.[0]).toContain(`max="${MAX_FRC_TEAM_NUMBER}"`);
+    const portInput = setupHtml.match(/<input[^>]*name="server_port"[^>]*>/);
+    expect(portInput?.[0]).toContain(`min="${MIN_TCP_PORT}"`);
+    expect(portInput?.[0]).toContain(`max="${MAX_TCP_PORT}"`);
+
+    const sliderHtml = renderToStaticMarkup(
+      createElement(CommittedRangeSlider, {
+        id: 'test-slider',
+        name: 'exposure_ms',
+        label: 'Exposure',
+        helpTip: 'Short shutter reduces blur',
+        hint: '2–6 ms',
+        min: 1,
+        max: 20,
+        step: 0.5,
+        value: 4.5,
+        formatValue: (v) => `${v.toFixed(1)} ms`,
+        disabled: true,
+        onCommit: async () => true,
+      }),
+    );
+    expect(sliderHtml).toContain('for="test-slider"');
+    expect(sliderHtml).toContain('4.5 ms');
+    expect(sliderHtml).toContain('disabled=""');
+    expect(sliderHtml).toContain('label-help-tip');
   });
 });

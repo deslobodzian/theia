@@ -2,6 +2,8 @@
 // Bit patterns & bit coordinates match official April Robotics Lab tag36h11.c
 // and vision/core/calibration_session.cc CalibrationBoardSpec::MakeAprilGrid().
 
+import {openPrintHtmlWindow} from './svgPrint';
+
 export interface AprilGridSvgSpec {
   board_type: 'aprilgrid' | 'single_tag';
   cols: number;
@@ -199,19 +201,16 @@ export function downloadAprilGridSvg(spec: AprilGridSvgSpec): void {
   URL.revokeObjectURL(url);
 }
 
-export function printAprilGridSvg(spec: AprilGridSvgSpec): boolean {
+export function buildAprilGridPrintHtml(spec: AprilGridSvgSpec): string {
   const svg = generateAprilGridSvg(spec);
-  const win = window.open('', '_blank', 'noopener,noreferrer');
-  if (!win) {
-    downloadAprilGridSvg(spec);
-    return false;
-  }
-  win.document.open();
-  win.document.write(
+  return (
     `<!doctype html><html lang="en"><head><meta charset="utf-8"/><title>Print AprilGrid Target</title>` +
-      `<style>@page{margin:6mm}html,body{margin:0;padding:0;background:#fff}svg{display:block;margin:0 auto}</style>` +
-      `</head><body>${svg}<script>window.onload=function(){window.print();};</script></body></html>`,
+    `<style>@page{margin:6mm}html,body{margin:0;padding:0;background:#fff}svg{display:block;margin:0 auto}</style>` +
+    `</head><body>${svg}<script>window.onload=function(){window.focus();window.print();};</script></body></html>`
   );
-  win.document.close();
-  return true;
+}
+
+export function printAprilGridSvg(spec: AprilGridSvgSpec): boolean {
+  const html = buildAprilGridPrintHtml(spec);
+  return openPrintHtmlWindow(html, () => downloadAprilGridSvg(spec));
 }

@@ -1,4 +1,4 @@
-import {useEffect, useId, useState, type FormEvent} from 'react';
+import {memo, useEffect, useId, useState, type FormEvent} from 'react';
 import {
   MAX_EXTRINSIC_TRANSLATION_M,
   RAD_TO_DEG,
@@ -185,10 +185,10 @@ interface TransformTabProps {
   unsavedChanges: boolean;
   saving: boolean;
   onSaveConfig: () => Promise<void>;
-  onUpdateConfig: (patch: CameraConfigPatch) => Promise<void>;
+  onUpdateConfig: (patch: CameraConfigPatch) => Promise<boolean | void>;
 }
 
-export function TransformTab({
+export const TransformTab = memo(function TransformTab({
   camera,
   disabled,
   unsavedChanges,
@@ -475,4 +475,4 @@ export function TransformTab({
       </form>
     </div>
   );
-}
+});

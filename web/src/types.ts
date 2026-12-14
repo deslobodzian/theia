@@ -14,13 +14,22 @@ export const VIS2_OFFSET_PIXEL_LEN = 20;
 export const VIS2_FLAG_THUMB = 1 << 0; // 0x01: downsampled overview thumbnail
 export const VIS2_FLAG_JPEG = 1 << 1; // 0x02: compressed JPEG payload
 
-// Network ports & radio bandwidth defaults (FRC team-use ports 5800-5810; ~4 Mbps FMS radio cap).
+// Network ports, FRC team IPv4 limits & radio bandwidth defaults (FRC team-use ports 5800-5810; ~4 Mbps FMS radio cap).
 export const DEFAULT_HTTP_PORT = 5805;
 export const DEFAULT_NT4_PORT = 5810;
+export const MIN_TCP_PORT = 1;
+export const MAX_TCP_PORT = 65535;
+export const MAX_FRC_TEAM_NUMBER = 25599; // 10.TE.AM.2 IPv4 octet limit (TE <= 255, AM <= 99)
 export const DEFAULT_SIM_ROBOT_POSE_TOPIC = '/vision/sim/robot_pose';
 export const DEFAULT_BANDWIDTH_CAP_KBPS = 4000;
 export const BANDWIDTH_WARN_RATIO = 0.65; // Warn above 65% of radio bandwidth budget
 export const BANDWIDTH_FAULT_RATIO = 0.9; // Fault above 90% of radio bandwidth budget
+
+// Multi-camera pose disagreement limits (matches server/vision_server.cc kMin/kMaxRuntimeDisagreementThreshold*).
+export const MIN_DISAGREEMENT_THRESHOLD_M = 0.02;
+export const MAX_DISAGREEMENT_THRESHOLD_M = 5.0;
+export const MIN_DISAGREEMENT_THRESHOLD_DEG = 0.5;
+export const MAX_DISAGREEMENT_THRESHOLD_DEG = 90.0;
 
 // Timing & staleness thresholds (matches core/time.hpp kStaleFrameThresholdMs & core/frame.hpp kMaxLatencyOffsetMs).
 export const STALE_FRAME_THRESHOLD_MS = 500; // Max frame age before health, fusion, and UI flag stale

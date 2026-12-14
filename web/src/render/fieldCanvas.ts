@@ -29,6 +29,10 @@ export interface FieldRenderOptions {
   fusedAgeMs?: number;
   /** Threshold in ms before a valid fused pose is veiled as stale (default 500). */
   staleThresholdMs?: number;
+  /** Logical CSS width in px when ctx is DPR-scaled via ctx.setTransform(dpr, ...). */
+  logicalWidth?: number;
+  /** Logical CSS height in px when ctx is DPR-scaled via ctx.setTransform(dpr, ...). */
+  logicalHeight?: number;
 }
 
 export interface CovarianceEllipseGeometry {
@@ -552,8 +556,8 @@ export function renderFieldCanvas(
   _nowMs: number,
   options: FieldRenderOptions = {},
 ): void {
-  const cw = ctx.canvas.width;
-  const ch = ctx.canvas.height;
+  const cw = options.logicalWidth ?? ctx.canvas.width;
+  const ch = options.logicalHeight ?? ctx.canvas.height;
   if (cw <= 0 || ch <= 0) return;
 
   const isDark = options.theme === 'dark';
