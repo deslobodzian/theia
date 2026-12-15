@@ -715,6 +715,40 @@ bool TryParseDistortionModel(std::string_view s,
   return false;
 }
 
+bool IsPinnedSingleCameraMode(const ServerConfig& config) noexcept {
+  return !config.camera_device.empty() && config.camera_device != "synthetic";
+}
+
+// Selects at most one OS CaptureDevice matching `--camera <selector>`.
+// Checks resolved canonical key and exact hardware identity (id, stable_key,
+// usb_port) before localized display name so duplicate-named USB cameras remain
+// unambiguously addressable by uniqueID or USB port.
+std::optional<CaptureDevice> SelectPinnedCaptureDevice(
+    const std::vector<CaptureDevice>& devices,
+    std::string_view selector,
+    std::string_view resolved_key = {}) {
+  if (!resolved_key.empty()) {
+    for (const auto& dev : devices) {
+      if (dev.stable_key == resolved_key || dev.id == resolved_key) {
+        return dev;
+      }
+    }
+  }
+  if (selector.empty()) return std::nullopt;
+  for (const auto& dev : devices) {
+    if (dev.id == selector || dev.stable_key == selector ||
+        (!dev.usb_port.empty() && dev.usb_port == selector)) {
+      return dev;
+    }
+  }
+  for (const auto& dev : devices) {
+    if (!dev.name.empty() && dev.name == selector) {
+      return dev;
+    }
+  }
+  return std::nullopt;
+}
+
 // Returns a contiguous Gray8 pixel view for `frame`, converting YUYV/RGB/BGR/BGRA
 // via Frame::AsGray8 into `scratch` only when the source is not already kGray8.
 std::span<const uint8_t> ExtractGray8Span(const Frame& frame,
@@ -2424,6 +2458,8 @@ bool VisionServer::Start() {
     config_warnings_.clear();
     layout_load_error_.clear();
     unlock_token_.clear();
+    pinned_camera_key_.clear();
+    preserved_unselected_cameras_.clear();
   }
 
   if (!config_.unlock_token_file.empty()) {
@@ -2894,16 +2930,51 @@ bool VisionServer::Start() {
     }
   } else {
     // Live platform cameras keyed by stable_key (AVFoundation uniqueID / USB port)
+    const auto all_devs = config_.enumerate_devices_fn
+                              ? config_.enumerate_devices_fn()
+                              : EnumerateCaptureDevices();
     std::vector<CaptureDevice> live_devs;
-    if (!config_.camera_device.empty()) {
-      CaptureDevice d;
-      d.id = config_.camera_device;
-      d.stable_key = config_.camera_device;
-      d.name = config_.camera_name;
-      live_devs.push_back(std::move(d));
+    if (IsPinnedSingleCameraMode(config_)) {
+      if (auto matched =
+              SelectPinnedCaptureDevice(all_devs, config_.camera_device);
+          matched.has_value()) {
+        const std::string resolved_key =
+            matched->stable_key.empty() ? matched->id : matched->stable_key;
+        {
+          std::lock_guard lock(config_mu_);
+          pinned_camera_key_ = resolved_key;
+        }
+        live_devs.push_back(std::move(*matched));
+      } else {
+        // Requested camera is absent at boot (or a direct non-enumerated path):
+        // create the single requested slot and bind any matching persisted entry
+        // without opening any sibling OS cameras.
+        CaptureDevice d;
+        d.id = config_.camera_device;
+        d.stable_key = config_.camera_device;
+        d.name = config_.camera_name;
+        if (persisted) {
+          for (const auto& [pkey, pentry] : persisted->cameras) {
+            if (pkey == config_.camera_device ||
+                (!pentry.usb_port.empty() &&
+                 pentry.usb_port == config_.camera_device) ||
+                (!pentry.name.empty() &&
+                 pentry.name == config_.camera_device)) {
+              d.stable_key = pkey;
+              if (!pentry.name.empty()) d.name = pentry.name;
+              if (!pentry.usb_port.empty()) d.usb_port = pentry.usb_port;
+              if (pkey != config_.camera_device) {
+                std::lock_guard lock(config_mu_);
+                pinned_camera_key_ = pkey;
+              }
+              break;
+            }
+          }
+        }
+        live_devs.push_back(std::move(d));
+      }
     } else {
-      live_devs = config_.enumerate_devices_fn ? config_.enumerate_devices_fn()
-                                               : EnumerateCaptureDevices();
+      live_devs = all_devs;
     }
 
     std::unordered_set<std::string> used_live_keys;
@@ -2987,14 +3058,21 @@ bool VisionServer::Start() {
 
   // Preserve ALL persisted cameras that are currently absent at boot so their
   // saved calibrations/extrinsics are surfaced in UI and never lost on Save!
+  // In explicit single-camera `--camera <device>` mode, keep unselected
+  // persisted cameras out-of-band so Save preserves them without surfacing or
+  // opening sibling cameras.
   if (persisted && !replay_mode) {
+    const bool pinned_single = IsPinnedSingleCameraMode(config_);
     for (const auto& [pkey, pentry] : persisted->cameras) {
       bool exists = false;
       {
         std::lock_guard lock(config_mu_);
         exists = (camera_by_key_.find(pkey) != camera_by_key_.end());
+        if (!exists && pinned_single) {
+          preserved_unselected_cameras_[pkey] = pentry;
+        }
       }
-      if (exists) continue;
+      if (exists || pinned_single) continue;
 
       auto slot = std::make_shared<CameraSlot>();
       slot->camera_id = next_camera_id_.fetch_add(1, std::memory_order_relaxed);
@@ -3239,17 +3317,57 @@ void VisionServer::RescanLiveCameras(bool force_reopen) {
       config_.camera_device == "synthetic") {
     return;
   }
-  const auto devs = config_.enumerate_devices_fn
-                        ? config_.enumerate_devices_fn()
-                        : EnumerateCaptureDevices();
+  const auto all_devs = config_.enumerate_devices_fn
+                            ? config_.enumerate_devices_fn()
+                            : EnumerateCaptureDevices();
   if (stopping_.load(std::memory_order_acquire)) return;
+
+  const bool pinned_single = IsPinnedSingleCameraMode(config_);
+  std::vector<CaptureDevice> devs;
+  if (pinned_single) {
+    std::string pinned_key;
+    {
+      std::lock_guard lock(config_mu_);
+      pinned_key = pinned_camera_key_;
+    }
+    auto matched = SelectPinnedCaptureDevice(all_devs, config_.camera_device,
+                                             pinned_key);
+    if (!matched.has_value() && pinned_key.empty()) {
+      // Fallback for direct paths (e.g., Linux /dev/v4l/by-id/...) whose
+      // opened source resolved a canonical stable_key or usb_port.
+      for (const auto& cam : SnapshotCameras()) {
+        if (!cam || !cam->runner) continue;
+        std::string src_key;
+        std::string src_usb;
+        cam->runner->WithSource([&](CameraSource* src) {
+          if (src) {
+            src_key = src->stable_key();
+            src_usb = src->usb_port();
+          }
+        });
+        if (!src_key.empty()) {
+          matched = SelectPinnedCaptureDevice(all_devs, src_key);
+        }
+        if (!matched.has_value() && !src_usb.empty()) {
+          matched = SelectPinnedCaptureDevice(all_devs, src_usb);
+        }
+        if (matched.has_value()) break;
+      }
+    }
+    if (matched.has_value()) {
+      devs.push_back(std::move(*matched));
+    }
+  } else {
+    devs = all_devs;
+  }
+
   const int64_t now_ns = NowNs();
   const int stop_timeout_ms =
       std::clamp(config_.camera_stop_timeout_ms, vision::kMinCameraStopTimeoutMs,
                  vision::kMaxCameraStopTimeoutMs);
 
   std::unordered_set<std::string> present_keys;
-  present_keys.reserve(devs.size() * 2);
+  present_keys.reserve(devs.size() * 2 + 1);
   for (const auto& dev : devs) {
     const std::string key = dev.stable_key.empty() ? dev.id : dev.stable_key;
     if (!key.empty()) present_keys.insert(key);
@@ -3271,13 +3389,33 @@ void VisionServer::RescanLiveCameras(bool force_reopen) {
       std::lock_guard lock(config_mu_);
       if (stopping_.load(std::memory_order_acquire)) return;
       auto it = camera_by_key_.find(key);
-      if (it != camera_by_key_.end()) existing = it->second;
+      if (it != camera_by_key_.end()) {
+        existing = it->second;
+      } else if (pinned_single) {
+        // Pinned camera was absent at startup (placeholder slot keyed by
+        // config_.camera_device) and has now been enumerated: reuse that
+        // single slot rather than creating a duplicate camera entry.
+        auto pit = camera_by_key_.find(config_.camera_device);
+        if (pit != camera_by_key_.end()) {
+          existing = pit->second;
+        }
+      }
+      if (pinned_single && pinned_camera_key_.empty()) {
+        pinned_camera_key_ = key;
+      }
     }
 
     if (existing) {
+      present_keys.insert(existing->stable_key);
       bool need_attach = false;
       bool need_reopen = false;
       const bool has_source = existing->runner && existing->runner->HasSource();
+      std::string current_src_id;
+      if (existing->runner) {
+        existing->runner->WithSource([&](CameraSource* src) {
+          if (src) current_src_id = src->device_id();
+        });
+      }
       const auto rstats =
           existing->runner ? existing->runner->GetStats() : CameraRunnerStats{};
       {
@@ -3308,9 +3446,13 @@ void VisionServer::RescanLiveCameras(bool force_reopen) {
               std::max(rstats.started_ns, existing->last_reopen_ns);
           const bool cooldown_elapsed =
               (now_ns - cooldown_ref_ns) >= kReopenCooldownNs;
-          if ((fault == CameraFault::kBusDropped || !connected ||
-               stream_stalled) &&
-              (force_reopen || cooldown_elapsed)) {
+          const bool placeholder_resolved =
+              pinned_single && !connected && !dev.id.empty() &&
+              current_src_id != dev.id;
+          if (placeholder_resolved ||
+              ((fault == CameraFault::kBusDropped || !connected ||
+                stream_stalled) &&
+               (force_reopen || cooldown_elapsed))) {
             need_reopen = true;
           }
         }
@@ -3323,12 +3465,19 @@ void VisionServer::RescanLiveCameras(bool force_reopen) {
         {
           std::lock_guard lock(config_mu_);
           if (!stopping_.load(std::memory_order_acquire)) {
-            auto it = camera_by_key_.find(key);
+            auto it = camera_by_key_.find(existing->stable_key);
             still_registered =
                 (it != camera_by_key_.end() && it->second == existing);
           }
         }
         if (still_registered) {
+          if (!dev.usb_port.empty()) {
+            std::lock_guard lk(existing->mu);
+            if (existing->config.usb_port.empty() ||
+                existing->config.usb_port == config_.camera_device) {
+              existing->config.usb_port = dev.usb_port;
+            }
+          }
           AttachLiveSource(existing, dev);
           health_changed = true;
           changed = true;
@@ -3339,11 +3488,16 @@ void VisionServer::RescanLiveCameras(bool force_reopen) {
 
     // Brand-new camera plugged in after startup: adopt keyed by stable_key!
     FieldLayout layout_copy;
+    std::optional<CameraConfigEntry> preserved_entry;
     {
       std::lock_guard lock(config_mu_);
       if (stopping_.load(std::memory_order_acquire)) return;
       if (camera_by_key_.find(key) != camera_by_key_.end()) continue;
       layout_copy = layout_;
+      auto pres_it = preserved_unselected_cameras_.find(key);
+      if (pres_it != preserved_unselected_cameras_.end()) {
+        preserved_entry = pres_it->second;
+      }
     }
 
     auto slot = std::make_shared<CameraSlot>();
@@ -3352,34 +3506,47 @@ void VisionServer::RescanLiveCameras(bool force_reopen) {
     slot->last_reopen_ns = NowNs();
 
     CameraConfigEntry ccfg;
-    ccfg.stable_key = key;
-    ccfg.name = dev.name.empty()
-                    ? ("camera-" + std::to_string(slot->camera_id + 1))
-                    : dev.name;
-    ccfg.usb_port = dev.usb_port.empty() ? key : dev.usb_port;
-    ccfg.enabled = true;
-    ccfg.requested_mode = CameraMode{config_.width, config_.height,
-                                     config_.fps, PixelFormat::kGray8};
-    ccfg.detector.backend = "auto";
-    ccfg.stream = StreamSettings{.max_fps = kInitialStreamMaxFps,
-                                 .scale = kInitialStreamScale,
-                                 .quality = kInitialStreamQuality,
-                                 .enabled = true};
-    ccfg.extrinsics = std::nullopt;
-    ccfg.extrinsics_error = "camera mount extrinsics not configured";
+    if (preserved_entry.has_value()) {
+      ccfg = std::move(*preserved_entry);
+      ccfg.stable_key = key;
+      if (ccfg.usb_port.empty()) {
+        ccfg.usb_port = dev.usb_port.empty() ? key : dev.usb_port;
+      }
+    } else {
+      ccfg.stable_key = key;
+      ccfg.name = dev.name.empty()
+                      ? ("camera-" + std::to_string(slot->camera_id + 1))
+                      : dev.name;
+      ccfg.usb_port = dev.usb_port.empty() ? key : dev.usb_port;
+      ccfg.enabled = true;
+      ccfg.requested_mode = CameraMode{config_.width, config_.height,
+                                       config_.fps, PixelFormat::kGray8};
+      ccfg.detector.backend = "auto";
+      ccfg.stream = StreamSettings{.max_fps = kInitialStreamMaxFps,
+                                   .scale = kInitialStreamScale,
+                                   .quality = kInitialStreamQuality,
+                                   .enabled = true};
+      ccfg.extrinsics = std::nullopt;
+      ccfg.extrinsics_error = "camera mount extrinsics not configured";
+    }
     slot->config = ccfg;
-    slot->calibrated_for_resolution = false;
+    const auto* active_cal = ccfg.FindUsableCalibration(
+        ccfg.requested_mode.width, ccfg.requested_mode.height);
+    slot->calibrated_for_resolution = (active_cal != nullptr);
 
     PipelineConfig pcfg;
     pcfg.camera_id = slot->camera_id;
     pcfg.camera_name = ccfg.name;
     pcfg.detector = ccfg.detector;
     pcfg.pipeline_stages = ccfg.pipeline_stages;
-    pcfg.camera_model = DefaultCameraModelForSize(ccfg.requested_mode.width,
-                                                  ccfg.requested_mode.height);
+    pcfg.camera_model =
+        active_cal ? active_cal->camera_model
+                   : DefaultCameraModelForSize(ccfg.requested_mode.width,
+                                               ccfg.requested_mode.height);
     pcfg.extrinsics = ccfg.extrinsics;
     pcfg.layout = layout_copy;
-    pcfg.calibrated = false;
+    pcfg.calibrated = slot->calibrated_for_resolution;
+    pcfg.latency_offset_ms = ccfg.latency_offset_ms;
     slot->runner = CreateCameraRunnerForSlot(
         slot, std::move(pcfg), nullptr, ccfg.enabled);
 
@@ -3391,6 +3558,7 @@ void VisionServer::RescanLiveCameras(bool force_reopen) {
           camera_by_key_.find(slot->stable_key) == camera_by_key_.end()) {
         camera_by_key_.emplace(slot->stable_key, slot);
         cameras_.push_back(slot);
+        preserved_unselected_cameras_.erase(slot->stable_key);
         inserted = true;
       }
     }
@@ -3518,6 +3686,9 @@ bool VisionServer::DeleteCameraSlot(const std::string& stable_key,
     }
     removed = std::move(it->second);
     camera_by_key_.erase(it);
+    if (pinned_camera_key_ == stable_key) {
+      pinned_camera_key_.clear();
+    }
     cameras_.erase(
         std::remove_if(cameras_.begin(), cameras_.end(),
                        [&](const std::shared_ptr<CameraSlot>& c) {
@@ -4110,6 +4281,9 @@ VisionConfig VisionServer::BuildVisionConfigLocked() const {
   vc.field_layout_path = layout_path_;
   if (nt4_adapter_) {
     vc.nt4 = Nt4SettingsFromConfig(nt4_adapter_->GetConfig());
+  }
+  for (const auto& [k, entry] : preserved_unselected_cameras_) {
+    vc.cameras[k] = entry;
   }
   for (const auto& cam : cameras_) {
     std::lock_guard lk(cam->mu);

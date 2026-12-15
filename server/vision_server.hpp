@@ -413,6 +413,11 @@ class VisionServer {
   mutable std::mutex config_mu_;
   std::vector<std::shared_ptr<CameraSlot>> cameras_;
   std::unordered_map<std::string, std::shared_ptr<CameraSlot>> camera_by_key_;
+  // In explicit single-camera (`--camera <selector>`) mode, tracks the
+  // resolved canonical hardware key of the pinned camera and preserves
+  // unselected persisted cameras out-of-band so Save never drops them.
+  std::string pinned_camera_key_;
+  std::map<std::string, CameraConfigEntry> preserved_unselected_cameras_;
   FieldLayout layout_;
   std::string layout_path_;
   bool match_lock_{false};

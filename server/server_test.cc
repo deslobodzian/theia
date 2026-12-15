@@ -9534,5 +9534,267 @@ TEST(VisionServerTest,
   std::filesystem::remove_all(tmp_dir);
 }
 
+TEST(VisionServerTest, SingleCameraModeFiltersHotplugAndPreservesPersistedConfigs) {
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / "vision_server_single_camera_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  auto make_source_factory =
+      [](std::mutex& mu, std::vector<std::string>& opened_ids) {
+        return [&mu, &opened_ids](const CameraSourceConfig& scfg)
+                   -> std::unique_ptr<CameraSource> {
+          {
+            std::lock_guard lk(mu);
+            opened_ids.push_back(scfg.device_path);
+          }
+          SyntheticCameraSource::Options opts;
+          opts.source = scfg;
+          opts.layout = MakeDefaultDemoFieldLayout(vision::kFrcAprilTagSizeM);
+          opts.camera_model = gpu_apriltags::CameraModel::make_pinhole(
+              520.0, 520.0, 320.0, 180.0, 640, 360);
+          return std::make_unique<SyntheticCameraSource>(opts);
+        };
+      };
+
+  CaptureDevice facetime;
+  facetime.id = "1F06D5FF-4C76-410E-9770-C04C467C1317";
+  facetime.stable_key = facetime.id;
+  facetime.name = "FaceTime HD Camera";
+  facetime.usb_port = facetime.id;
+
+  CaptureDevice arducam;
+  arducam.id = "0x11400000c456366";
+  arducam.stable_key = arducam.id;
+  arducam.name = "Arducam OV9281 USB Camera";
+  arducam.usb_port = "macOS-USB-0x11400000";
+
+  CaptureDevice continuity;
+  continuity.id = "FC35660C-D899-4D43-98EE-699300000001";
+  continuity.stable_key = continuity.id;
+  continuity.name = "DS Camera";
+  continuity.usb_port = continuity.id;
+
+  // 1. Pin by exact uniqueID: ignores other OS cameras at boot & rescan,
+  //    handles unplug/replug of the pinned camera, and preserves other saved
+  //    cameras in vision_config.json without surfacing or opening them.
+  {
+    const auto cfg_path = tmp_dir / "pinned_id_config.json";
+    VisionConfig initial_cfg;
+    initial_cfg.field_layout_path = "demo-arena";
+    {
+      CameraConfigEntry e;
+      e.stable_key = arducam.stable_key;
+      e.name = "arducam-front";
+      e.usb_port = arducam.usb_port;
+      e.enabled = true;
+      e.requested_mode = CameraMode{640, 360, 20.0, PixelFormat::kGray8};
+      initial_cfg.cameras[e.stable_key] = e;
+    }
+    {
+      CameraConfigEntry e;
+      e.stable_key = facetime.stable_key;
+      e.name = "facetime-saved";
+      e.usb_port = facetime.usb_port;
+      e.enabled = true;
+      e.requested_mode = CameraMode{640, 360, 20.0, PixelFormat::kGray8};
+      initial_cfg.cameras[e.stable_key] = e;
+    }
+    ASSERT_TRUE(SaveToFile(cfg_path, initial_cfg));
+
+    std::atomic<bool> arducam_present{true};
+    std::mutex open_mu;
+    std::vector<std::string> opened_ids;
+
+    ServerConfig cfg;
+    cfg.bind_address = "127.0.0.1";
+    cfg.port = 0;
+    cfg.demo_mode = false;
+    cfg.camera_device = arducam.id;
+    cfg.width = 640;
+    cfg.height = 360;
+    cfg.fps = 20.0;
+    cfg.field_layout_path = "demo-arena";
+    cfg.config_path = cfg_path;
+    cfg.record_dir = tmp_dir / "rec1";
+    cfg.load_persisted_config = true;
+    cfg.nt4_config.enabled = false;
+    cfg.enumerate_devices_fn = [&]() -> std::vector<CaptureDevice> {
+      std::vector<CaptureDevice> out = {facetime, continuity};
+      if (arducam_present.load(std::memory_order_acquire)) {
+        out.push_back(arducam);
+      }
+      return out;
+    };
+    cfg.camera_source_factory = make_source_factory(open_mu, opened_ids);
+
+    VisionServer srv(cfg);
+    ASSERT_TRUE(srv.Start());
+    const uint16_t port = srv.bound_port();
+
+    const auto st0 = nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+    ASSERT_EQ(st0["cameras"].size(), 1u) << st0["cameras"].dump();
+    EXPECT_EQ(st0["cameras"][0]["stable_key"].get<std::string>(), arducam.stable_key);
+    EXPECT_EQ(st0["cameras"][0]["name"].get<std::string>(), "arducam-front");
+
+    // Trigger rescan: must NOT adopt FaceTime or Continuity cameras.
+    const auto r_rescan = DoHttp(port, "POST", "/api/cameras/rescan", "{}");
+    ASSERT_EQ(r_rescan.status, 200);
+    const auto st_rescan = nlohmann::json::parse(r_rescan.body);
+    ASSERT_EQ(st_rescan["cameras"].size(), 1u) << st_rescan["cameras"].dump();
+    EXPECT_EQ(st_rescan["cameras"][0]["stable_key"].get<std::string>(),
+              arducam.stable_key);
+
+    // Unplug pinned camera -> disconnects cleanly; sibling cameras stay ignored.
+    arducam_present.store(false, std::memory_order_release);
+    const auto r_unplug = DoHttp(port, "POST", "/api/cameras/rescan", "{}");
+    ASSERT_EQ(r_unplug.status, 200);
+    const auto st_unplug = nlohmann::json::parse(r_unplug.body);
+    ASSERT_EQ(st_unplug["cameras"].size(), 1u);
+    EXPECT_EQ(st_unplug["cameras"][0]["status"].get<std::string>(),
+              "disconnected");
+
+    // Replug pinned camera -> reconnects cleanly; sibling cameras stay ignored.
+    arducam_present.store(true, std::memory_order_release);
+    const auto r_replug = DoHttp(port, "POST", "/api/cameras/rescan", "{}");
+    ASSERT_EQ(r_replug.status, 200);
+    const auto st_replug = nlohmann::json::parse(r_replug.body);
+    ASSERT_EQ(st_replug["cameras"].size(), 1u);
+    EXPECT_NE(st_replug["cameras"][0]["status"].get<std::string>(),
+              "disconnected");
+    EXPECT_EQ(st_replug["cameras"][0]["device_id"].get<std::string>(),
+              arducam.id);
+
+    // Mutate pinned camera and Save -> must preserve unselected persisted cameras.
+    ASSERT_EQ(DoHttp(port, "POST",
+                     "/api/cameras/" + arducam.stable_key + "/config",
+                     R"({"name":"arducam-renamed"})")
+                  .status,
+              200);
+    ASSERT_EQ(DoHttp(port, "POST", "/api/config/save", "{}").status, 200);
+
+    {
+      std::lock_guard lk(open_mu);
+      ASSERT_FALSE(opened_ids.empty());
+      for (const auto& id : opened_ids) {
+        EXPECT_EQ(id, arducam.id) << "Unexpected camera opened: " << id;
+      }
+    }
+
+    srv.Stop();
+
+    VisionConfig reloaded;
+    ASSERT_TRUE(LoadFromFile(cfg_path, &reloaded));
+    ASSERT_EQ(reloaded.cameras.count(arducam.stable_key), 1u);
+    EXPECT_EQ(reloaded.cameras.at(arducam.stable_key).name, "arducam-renamed");
+    ASSERT_EQ(reloaded.cameras.count(facetime.stable_key), 1u);
+    EXPECT_EQ(reloaded.cameras.at(facetime.stable_key).name, "facetime-saved");
+  }
+
+  // 2. Pin by localizedName: resolves canonical stable_key & usb_port at boot
+  //    and never creates duplicate slots or opens siblings on rescan.
+  {
+    std::mutex open_mu;
+    std::vector<std::string> opened_ids;
+
+    ServerConfig cfg;
+    cfg.bind_address = "127.0.0.1";
+    cfg.port = 0;
+    cfg.demo_mode = false;
+    cfg.camera_device = arducam.name;
+    cfg.width = 640;
+    cfg.height = 360;
+    cfg.fps = 20.0;
+    cfg.field_layout_path = "demo-arena";
+    cfg.config_path = tmp_dir / "pinned_name_config.json";
+    cfg.record_dir = tmp_dir / "rec2";
+    cfg.load_persisted_config = false;
+    cfg.nt4_config.enabled = false;
+    cfg.enumerate_devices_fn = [&]() -> std::vector<CaptureDevice> {
+      return {facetime, arducam, continuity};
+    };
+    cfg.camera_source_factory = make_source_factory(open_mu, opened_ids);
+
+    VisionServer srv(cfg);
+    ASSERT_TRUE(srv.Start());
+    const uint16_t port = srv.bound_port();
+
+    const auto r_rescan = DoHttp(port, "POST", "/api/cameras/rescan", "{}");
+    ASSERT_EQ(r_rescan.status, 200);
+    const auto st = nlohmann::json::parse(r_rescan.body);
+    ASSERT_EQ(st["cameras"].size(), 1u) << st["cameras"].dump();
+    EXPECT_EQ(st["cameras"][0]["stable_key"].get<std::string>(), arducam.stable_key);
+    EXPECT_EQ(st["cameras"][0]["usb_port"].get<std::string>(), arducam.usb_port);
+    EXPECT_EQ(st["cameras"][0]["name"].get<std::string>(), arducam.name);
+
+    {
+      std::lock_guard lk(open_mu);
+      ASSERT_FALSE(opened_ids.empty());
+      for (const auto& id : opened_ids) {
+        EXPECT_EQ(id, arducam.id) << "Unexpected camera opened: " << id;
+      }
+    }
+    srv.Stop();
+  }
+
+  // 3. Pin by localizedName when camera is unplugged at startup and plugged in
+  //    later: reuses the single slot without creating a duplicate or opening siblings.
+  {
+    std::atomic<bool> arducam_present{false};
+    std::mutex open_mu;
+    std::vector<std::string> opened_ids;
+
+    ServerConfig cfg;
+    cfg.bind_address = "127.0.0.1";
+    cfg.port = 0;
+    cfg.demo_mode = false;
+    cfg.camera_device = arducam.name;
+    cfg.width = 640;
+    cfg.height = 360;
+    cfg.fps = 20.0;
+    cfg.field_layout_path = "demo-arena";
+    cfg.config_path = tmp_dir / "pinned_late_plug_config.json";
+    cfg.record_dir = tmp_dir / "rec3";
+    cfg.load_persisted_config = false;
+    cfg.nt4_config.enabled = false;
+    cfg.enumerate_devices_fn = [&]() -> std::vector<CaptureDevice> {
+      std::vector<CaptureDevice> out = {facetime};
+      if (arducam_present.load(std::memory_order_acquire)) {
+        out.push_back(arducam);
+      }
+      return out;
+    };
+    cfg.camera_source_factory = make_source_factory(open_mu, opened_ids);
+
+    VisionServer srv(cfg);
+    ASSERT_TRUE(srv.Start());
+    const uint16_t port = srv.bound_port();
+
+    // Rescan while still unplugged: FaceTime stays ignored; 1 slot only.
+    const auto r0 = DoHttp(port, "POST", "/api/cameras/rescan", "{}");
+    ASSERT_EQ(r0.status, 200);
+    ASSERT_EQ(nlohmann::json::parse(r0.body)["cameras"].size(), 1u);
+
+    // Plug in Arducam -> single slot attaches without duplicates.
+    arducam_present.store(true, std::memory_order_release);
+    const auto r1 = DoHttp(port, "POST", "/api/cameras/rescan", "{}");
+    ASSERT_EQ(r1.status, 200);
+    const auto st1 = nlohmann::json::parse(r1.body);
+    ASSERT_EQ(st1["cameras"].size(), 1u) << st1["cameras"].dump();
+    EXPECT_NE(st1["cameras"][0]["status"].get<std::string>(), "disconnected");
+    EXPECT_EQ(st1["cameras"][0]["device_id"].get<std::string>(), arducam.id);
+
+    {
+      std::lock_guard lk(open_mu);
+      for (const auto& id : opened_ids) {
+        EXPECT_NE(id, facetime.id) << "FaceTime should never be opened";
+      }
+    }
+    srv.Stop();
+  }
+
+  std::filesystem::remove_all(tmp_dir);
+}
+
 }  // namespace
 }  // namespace vision::server
