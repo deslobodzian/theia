@@ -646,8 +646,14 @@ void SyntheticCameraSource::RunLoop() {
       render_opts.min_tag_edge_px = kSteepTagMinEdgePx;
       render_opts.noise_sigma =
           std::max(render_opts.noise_sigma, kSteepTagMinNoiseSigma);
+      render_opts.render_3d_field = false;
     } else if (fault.inject_unknown_tags) {
       render_layout = ShiftTagIds(layout, fault.unknown_tag_id_offset);
+      render_opts.render_3d_field =
+          (render_layout.length_m > 0.0 && render_layout.width_m > 0.0);
+    } else {
+      render_opts.render_3d_field =
+          (render_layout.length_m > 0.0 && render_layout.width_m > 0.0);
     }
 
     if (rasterize) {

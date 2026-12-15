@@ -6,7 +6,6 @@ import {
   BANDWIDTH_FAULT_RATIO,
   BANDWIDTH_WARN_RATIO,
   DEFAULT_BANDWIDTH_CAP_KBPS,
-  STALE_FRAME_THRESHOLD_MS,
   type AppSnapshot,
   type CameraConfigPatch,
   type CameraState,
@@ -67,8 +66,9 @@ function CameraOverviewCard({
 }) {
   const ageSpanRef = useRef<HTMLSpanElement | null>(null);
   const liveAgeMs = store.computedFrameAgeMs(camera.stable_key);
-  const statusDisp = getCameraStatusDisplay(camera, liveAgeMs);
-  const {alerts, poseTrust} = getCameraFeedback(camera, liveAgeMs, fieldName);
+  const staleThresholdMs = store.staleThresholdMsForCamera(camera.stable_key);
+  const statusDisp = getCameraStatusDisplay(camera, liveAgeMs, staleThresholdMs);
+  const {alerts, poseTrust} = getCameraFeedback(camera, liveAgeMs, fieldName, staleThresholdMs);
   const visibleAlerts = useStabilizedAlerts(alerts, camera.stable_key);
   const hasFault = visibleAlerts.some((a) => a.severity === 'fault');
   const hasWarn = !hasFault && visibleAlerts.length > 0;
@@ -81,7 +81,8 @@ function CameraOverviewCard({
         : 'cam-card';
 
   const modeFlagged = camera.mode_mismatch || camera.fps_degraded;
-  const ageFlagged = camera.enabled && liveAgeMs > STALE_FRAME_THRESHOLD_MS;
+  const ageFlagged =
+    camera.enabled && (camera.status === 'stale' || liveAgeMs > staleThresholdMs);
 
   return (
     <article className={cardTone} aria-label={`Camera ${camera.name}`}>
@@ -245,7 +246,7 @@ export function OverviewGrid({
       c.os_fault === 'none' &&
       c.status === 'ok' &&
       c.calibrated_for_resolution &&
-      store.computedFrameAgeMs(c.stable_key) <= STALE_FRAME_THRESHOLD_MS,
+      store.computedFrameAgeMs(c.stable_key) <= store.staleThresholdMsForCamera(c.stable_key),
   ).length;
 
   const bwKbps = snapshot.bandwidth_kbps;

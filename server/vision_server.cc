@@ -151,6 +151,10 @@ constexpr int kInitialStreamQuality = 72;
 
 // Runtime WebSocket VIS2 stream delivery clamps and thumbnail sizing.
 constexpr double kThumbnailFps = 2.5;
+// Overview grid thumbnails run at a responsive 10 Hz across all cameras.
+constexpr double kOverviewThumbnailFps = 10.0;
+constexpr int64_t kOverviewThumbnailIntervalNs =
+    static_cast<int64_t>(vision::kNsPerS / kOverviewThumbnailFps);
 // Match thumbnails render at about 15 Hz in CameraThumbnail.
 constexpr int64_t kMatchThumbnailIntervalNs =
     static_cast<int64_t>(vision::kNsPerS / kInitialStreamMaxFps);
@@ -5422,16 +5426,35 @@ void VisionServer::BroadcastLoop() {
   };
 
   auto enqueue_video = [&](WsClient& c, std::vector<uint8_t> bytes,
-                           const std::string& cam_key) -> bool {
+                           const std::string& cam_key,
+                           size_t active_cam_count) -> bool {
+    const size_t start_idx = (c.tx_offset > 0 ? 1u : 0u);
+    // Coalesce per-camera first: replacing an unsent queued frame for the SAME
+    // camera keeps latency low without ever evicting a sibling camera on
+    // multi-camera grids (e.g. 4-camera Overview).
+    for (size_t idx = start_idx; idx < c.tx_queue.size(); ++idx) {
+      if (c.tx_queue[idx].kind == WsClient::OutFrameKind::kVideo &&
+          c.tx_queue[idx].camera_key == cam_key) {
+        const size_t old_size = c.tx_queue[idx].bytes.size();
+        const size_t cur_bytes = queued_tx_bytes(c);
+        if (cur_bytes - old_size + bytes.size() > kMaxWsClientTxQueueBytes) {
+          return false;
+        }
+        c.tx_queue[idx].bytes = std::move(bytes);
+        return true;
+      }
+    }
+
+    const size_t max_video_slots =
+        std::max<size_t>(kMaxQueuedVideoFrames, active_cam_count);
     size_t vid_count = 0;
     for (const auto& f : c.tx_queue) {
       if (f.kind == WsClient::OutFrameKind::kVideo) ++vid_count;
     }
-    if (vid_count >= kMaxQueuedVideoFrames) {
+    if (vid_count >= max_video_slots) {
       // Drop oldest unsent queued video frame (skipping index 0 if partially
       // transmitted) so slow clients never stall fast clients or bloat RAM.
-      for (size_t idx = (c.tx_offset > 0 ? 1 : 0); idx < c.tx_queue.size();
-           ++idx) {
+      for (size_t idx = start_idx; idx < c.tx_queue.size(); ++idx) {
         if (c.tx_queue[idx].kind == WsClient::OutFrameKind::kVideo) {
           c.tx_queue.erase(c.tx_queue.begin() +
                            static_cast<std::ptrdiff_t>(idx));
@@ -5795,11 +5818,14 @@ void VisionServer::BroadcastLoop() {
         }
         const bool is_primary =
             (c->view == "detail" && c->selected_camera_key == cam->stable_key);
-        // Match feeds retain thumbnail size and quality, up to the browser's
-        // thumbnail redraw rate. Field-only clients need no faster JPEGs.
+        // Overview thumbnails run at up to 10 Hz; Match feeds run at up to
+        // 15 Hz; Field/background thumbnails stay at 2.5 Hz.
         int64_t interval_ns = thumb_interval_ns;
         if (is_primary) {
           interval_ns = primary_interval_ns;
+        } else if (c->view == "overview") {
+          interval_ns =
+              std::max(primary_interval_ns, kOverviewThumbnailIntervalNs);
         } else if (c->view == "match") {
           interval_ns = std::max(primary_interval_ns, kMatchThumbnailIntervalNs);
         }
@@ -5844,7 +5870,7 @@ void VisionServer::BroadcastLoop() {
           continue;
         }
 
-        if (enqueue_video(*c, ws_bytes, cam->stable_key)) {
+        if (enqueue_video(*c, ws_bytes, cam->stable_key, cam_count)) {
           if (bw_cap_active) {
             bw_tokens_bytes -= static_cast<double>(ws_bytes.size());
           }

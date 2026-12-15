@@ -10407,5 +10407,120 @@ TEST(VisionServerTest,
   std::filesystem::remove_all(tmp_dir);
 }
 
+TEST(VisionServerTest,
+     OverviewFourCameraVis2StreamsAllFourWithoutEvictionOrStarvation) {
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / "vision_server_overview_4cam_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = true;
+  cfg.sim_mode = true;
+  cfg.sim_rasterize = false;
+  cfg.demo_camera_count = 4;
+  cfg.width = 640;
+  cfg.height = 360;
+  cfg.fps = 30.0;
+  cfg.field_layout_path = "demo-arena";
+  cfg.config_path = tmp_dir / "overview_4cam.json";
+  cfg.record_dir = tmp_dir / "rec";
+  cfg.load_persisted_config = false;
+  cfg.nt4_config.enabled = false;
+
+  VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+
+  // Open a raw WS client on /ws and set view="overview".
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(fd, 0);
+  timeval tv{.tv_sec = 0, .tv_usec = 100000};
+  ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(port);
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  ASSERT_EQ(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+
+  const std::string upg =
+      "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+      "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+      "Sec-WebSocket-Version: 13\r\n\r\n";
+  ASSERT_EQ(::send(fd, upg.data(), upg.size(), 0),
+            static_cast<ssize_t>(upg.size()));
+  std::vector<uint8_t> rx;
+  char hbuf[4096];
+  while (true) {
+    const ssize_t n = ::recv(fd, hbuf, sizeof(hbuf), 0);
+    ASSERT_GT(n, 0);
+    rx.insert(rx.end(), hbuf, hbuf + n);
+    std::string_view sv(reinterpret_cast<const char*>(rx.data()), rx.size());
+    const auto pos = sv.find("\r\n\r\n");
+    if (pos != std::string_view::npos) {
+      rx.erase(rx.begin(), rx.begin() + static_cast<std::ptrdiff_t>(pos + 4));
+      break;
+    }
+  }
+
+  const std::string view_cmd = R"({"view":"overview"})";
+  auto ws_cmd = nt4::EncodeWsFrame(
+      nt4::WsOpcode::kText, reinterpret_cast<const uint8_t*>(view_cmd.data()),
+      view_cmd.size(), /*masked=*/true);
+  ASSERT_EQ(::send(fd, ws_cmd.data(), ws_cmd.size(), 0),
+            static_cast<ssize_t>(ws_cmd.size()));
+
+  std::map<std::string, int> cam_frame_counts;
+  std::map<std::string, int64_t> cam_last_rx_ns;
+  std::map<std::string, int64_t> cam_max_gap_ns;
+  const int64_t deadline_ns = steady_now_ns() + 900LL * vision::kNsPerMs;
+  while (steady_now_ns() < deadline_ns) {
+    const ssize_t n = ::recv(fd, hbuf, sizeof(hbuf), 0);
+    if (n > 0) {
+      rx.insert(rx.end(), hbuf, hbuf + n);
+      nt4::WsFrame wf;
+      while (nt4::TryDecodeWsFrame(rx, wf)) {
+        if (wf.opcode == nt4::WsOpcode::kBinary && wf.payload.size() >= 24 &&
+            std::memcmp(wf.payload.data(), "VIS2", 4) == 0) {
+          uint32_t meta_len = 0;
+          std::memcpy(&meta_len, wf.payload.data() + 16, 4);
+          if (24u + meta_len <= wf.payload.size()) {
+            const auto mj = nlohmann::json::parse(
+                wf.payload.begin() + 24, wf.payload.begin() + 24 + meta_len);
+            const std::string key = mj.value("stable_key", "");
+            if (!key.empty()) {
+              const int64_t now_ns = steady_now_ns();
+              if (auto it = cam_last_rx_ns.find(key);
+                  it != cam_last_rx_ns.end()) {
+                cam_max_gap_ns[key] =
+                    std::max(cam_max_gap_ns[key], now_ns - it->second);
+              }
+              cam_last_rx_ns[key] = now_ns;
+              ++cam_frame_counts[key];
+            }
+          }
+        }
+      }
+    }
+  }
+  ::close(fd);
+  srv.Stop();
+  std::filesystem::remove_all(tmp_dir);
+
+  // All 4 cameras must receive responsive Overview thumbnails (~10 Hz) with
+  // zero eviction/starvation (previously 1 of 4 cameras dropped every tick ->
+  // 800 ms gaps and <= 1 frame per 800 ms).
+  ASSERT_EQ(cam_frame_counts.size(), 4u);
+  for (const auto& [key, count] : cam_frame_counts) {
+    EXPECT_GE(count, 4) << "camera " << key << " starved on Overview";
+    EXPECT_LT(cam_max_gap_ns[key], 450LL * vision::kNsPerMs)
+        << "camera " << key << " had excessive gap "
+        << (cam_max_gap_ns[key] / vision::kNsPerMs) << " ms";
+  }
+}
+
 }  // namespace
 }  // namespace vision::server

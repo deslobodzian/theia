@@ -207,6 +207,10 @@ struct SyntheticRenderOptions {
   // is 1 iff tag_id is unobstructed. When set, tags outside 1..64 or with a
   // cleared bit are skipped; std::nullopt renders all tags unconditionally.
   std::optional<uint64_t> visible_tag_mask{std::nullopt};
+  // When true, renders a fast 3D perspective FRC field (carpet, zone markings,
+  // perimeter alliance/guardrail walls, hubs, trench arches, and tag mounts)
+  // behind the AprilTags instead of a flat 2D checkerboard.
+  bool render_3d_field{false};
 };
 
 std::vector<RenderedTagGroundTruth> ProjectFieldTags(

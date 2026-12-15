@@ -1,7 +1,13 @@
 import {describe, expect, it, vi} from 'vitest';
 import type {VisionTransport, VisionTransportCallbacks} from '../protocol/visionClient';
 import {createVisionStore} from './visionStore';
-import type {AppSnapshot, CameraState, Vis2Packet} from '../types';
+import {
+  STALE_FRAME_THRESHOLD_MS,
+  THUMB_STALE_THRESHOLD_MS,
+  type AppSnapshot,
+  type CameraState,
+  type Vis2Packet,
+} from '../types';
 
 function makeCamera(key: string, overrides: Partial<CameraState> = {}): CameraState {
   return {
@@ -426,7 +432,12 @@ describe('VisionStore non-ratcheting frame age & replay isolation', () => {
       store.start();
 
       store.applySnapshot(makeSnapshot([makeCamera('cam-a', {frame_age_ms: 10, status: 'ok'})]));
-      store.ingestPacket(makePacket('cam-a', 1, 10));
+      // Primary full-rate stream on Detail view uses STALE_FRAME_THRESHOLD_MS (500 ms).
+      store.setStreamSelection('cam-a', 'detail');
+      const primaryPkt = makePacket('cam-a', 1, 10);
+      primaryPkt.isThumb = false;
+      primaryPkt.meta.is_thumb = false;
+      store.ingestPacket(primaryPkt);
       const revAfterPacket = store.getUiState().revision;
       const countAfterPacket = notifyCount;
 
@@ -438,6 +449,14 @@ describe('VisionStore non-ratcheting frame age & replay isolation', () => {
       vi.advanceTimersByTime(100);
       expect(notifyCount).toBeGreaterThan(countAfterPacket);
       expect(store.getUiState().revision).toBeGreaterThan(revAfterPacket);
+      expect(store.getUiState().snapshot!.cameras[0].estimated_bitrate_kbps).toBe(0);
+
+      // On Overview thumbnail stream (isThumb = true), 800 ms gap keeps bitrate live; >2000 ms zeroes bitrate.
+      store.setStreamSelection('cam-a', 'overview');
+      store.ingestPacket(makePacket('cam-a', 2, 10));
+      vi.advanceTimersByTime(800);
+      expect(store.getUiState().snapshot!.cameras[0].estimated_bitrate_kbps).toBe(150);
+      vi.advanceTimersByTime(1300);
       expect(store.getUiState().snapshot!.cameras[0].estimated_bitrate_kbps).toBe(0);
 
       unsub();
@@ -612,5 +631,66 @@ describe('VisionStore non-ratcheting frame age & replay isolation', () => {
     expect(fakeScratch.width).toBe(0);
     expect(fakeScratch.height).toBe(0);
     expect(buf.scratchCanvas).toBeNull();
+  });
+
+  it('uses THUMB_STALE_THRESHOLD_MS for throttled Overview thumbnails while tightening to 500 ms for primary streams, server stalls, and link drops', () => {
+    const dummy = makeDummyTransport();
+    const store = createVisionStore({
+      initialMode: 'live',
+      uiThrottleMs: 0,
+      createLiveTransport: () => dummy.transport,
+    });
+    store.start();
+    try {
+      const camA = makeCamera('cam-a', {frame_age_ms: 18, status: 'ok'});
+      const camB = makeCamera('cam-b', {frame_age_ms: 20, status: 'ok'});
+      store.applySnapshot(makeSnapshot([camA, camB]), 1000);
+      store.setStreamSelection('cam-a', 'overview');
+
+      // Overview thumbnail packets (isThumb = true)
+      store.ingestPacket(makePacket('cam-a', 1, 18), 1000);
+      expect(store.staleThresholdMsForCamera('cam-a')).toBe(THUMB_STALE_THRESHOLD_MS);
+      // 800 ms jitter gap on a healthy Overview thumbnail is below THUMB_STALE_THRESHOLD_MS (2000 ms)
+      expect(store.computedFrameAgeMs('cam-a', 1800)).toBe(818);
+      expect(store.computedFrameAgeMs('cam-a', 1800)).toBeLessThanOrEqual(
+        store.staleThresholdMsForCamera('cam-a'),
+      );
+      // Genuine thumbnail freeze past 2000 ms still trips stale
+      expect(store.computedFrameAgeMs('cam-a', 3100)).toBeGreaterThan(
+        store.staleThresholdMsForCamera('cam-a'),
+      );
+
+      // Switching Overview -> Detail stays protected while buffer still holds last thumbnail
+      store.setStreamSelection('cam-a', 'detail');
+      expect(store.staleThresholdMsForCamera('cam-a')).toBe(THUMB_STALE_THRESHOLD_MS);
+
+      // Once a primary full-rate (isThumb = false) packet arrives on Detail, threshold tightens to 500 ms
+      const primaryPkt = makePacket('cam-a', 2, 16);
+      primaryPkt.isThumb = false;
+      primaryPkt.meta.is_thumb = false;
+      store.ingestPacket(primaryPkt, 2000);
+      expect(store.staleThresholdMsForCamera('cam-a')).toBe(STALE_FRAME_THRESHOLD_MS);
+      // Background non-selected camera in Detail still receives thumbnails and keeps 2000 ms threshold
+      expect(store.staleThresholdMsForCamera('cam-b')).toBe(THUMB_STALE_THRESHOLD_MS);
+
+      // Server-reported camera stall immediately drops threshold back to 500 ms even on Overview
+      store.setStreamSelection('cam-a', 'overview');
+      store.applySnapshot(
+        makeSnapshot([
+          makeCamera('cam-a', {frame_age_ms: 820, status: 'stale'}),
+          camB,
+        ]),
+        2200,
+      );
+      expect(store.staleThresholdMsForCamera('cam-a')).toBe(STALE_FRAME_THRESHOLD_MS);
+
+      // WebSocket drop tightens all cameras back to 500 ms immediately
+      store.applySnapshot(makeSnapshot([camA, camB]), 2400);
+      expect(store.staleThresholdMsForCamera('cam-b')).toBe(THUMB_STALE_THRESHOLD_MS);
+      dummy.callbacks()!.onConnectionChange('reconnecting');
+      expect(store.staleThresholdMsForCamera('cam-b')).toBe(STALE_FRAME_THRESHOLD_MS);
+    } finally {
+      store.stop();
+    }
   });
 });

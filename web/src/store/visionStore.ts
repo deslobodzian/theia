@@ -8,9 +8,11 @@ import {
 import {
   DEFAULT_THUMB_HEIGHT_PX,
   DEFAULT_THUMB_WIDTH_PX,
+  MS_PER_S,
   normalizeCameraState,
   normalizeCameraStatus,
   STALE_FRAME_THRESHOLD_MS,
+  THUMB_STALE_THRESHOLD_MS,
   type AppSnapshot,
   type CalibrationImportFormat,
   type CalibrationIoFormat,
@@ -269,12 +271,13 @@ export class VisionStore {
       }
       changed = true;
       const liveAge = this.computedFrameAgeMs(cam.stable_key, nowMs);
+      const staleThresholdMs = this.staleThresholdMsForCamera(cam.stable_key);
       return {
         ...cam,
         actual_fps: buf.actualFps > 0 ? buf.actualFps : cam.actual_fps,
         latency_ms: buf.latencyMs > 0 ? buf.latencyMs : cam.latency_ms,
         estimated_bitrate_kbps:
-          liveAge > STALE_FRAME_THRESHOLD_MS ? 0 : buf.estimatedBitrateKbps,
+          liveAge > staleThresholdMs ? 0 : buf.estimatedBitrateKbps,
         visible_tag_count: buf.result.tags.filter((t) => t.valid).length,
         calibrated_for_resolution: buf.calibratedForResolution,
         latest_result: buf.result,
@@ -315,7 +318,10 @@ export class VisionStore {
         const needsCameraTick =
           this.snapshot?.cameras.some((cam) => {
             if (!cam.enabled) return false;
-            return this.computedFrameAgeMs(cam.stable_key, now) > STALE_FRAME_THRESHOLD_MS;
+            return (
+              this.computedFrameAgeMs(cam.stable_key, now) >
+              this.staleThresholdMsForCamera(cam.stable_key)
+            );
           }) ?? false;
         const needsLinkTick =
           this.transportMode === 'live' &&
@@ -921,6 +927,50 @@ export class VisionStore {
     }
 
     return 0;
+  }
+
+  /**
+   * Returns the staleness threshold (ms) appropriate for a camera's active VIS2 stream role.
+   * Primary full-rate streams use STALE_FRAME_THRESHOLD_MS (500 ms), whereas intentionally
+   * throttled thumbnail previews (Overview, Match, background cameras) allow THUMB_STALE_THRESHOLD_MS
+   * (2000 ms) so pacing jitter never flashes false "Stream Stale / Frozen" alerts on healthy cameras.
+   * Drops back to STALE_FRAME_THRESHOLD_MS immediately whenever the server reports a camera stall/fault
+   * or the live WebSocket link disconnects.
+   */
+  staleThresholdMsForCamera(stableKey: string): number {
+    if (
+      this.connectionState === 'reconnecting' ||
+      this.connectionState === 'disconnected'
+    ) {
+      return STALE_FRAME_THRESHOLD_MS;
+    }
+    const camState = this.snapshot?.cameras.find((c) => c.stable_key === stableKey);
+    if (
+      camState &&
+      (camState.os_fault !== 'none' ||
+        camState.status === 'stale' ||
+        camState.status === 'disconnected' ||
+        camState.status === 'fault' ||
+        camState.frame_age_ms > STALE_FRAME_THRESHOLD_MS ||
+        camState.stream?.enabled === false)
+    ) {
+      return STALE_FRAME_THRESHOLD_MS;
+    }
+
+    const buf = this.buffers.get(stableKey);
+    const isThumbStream =
+      Boolean(buf?.isThumb) ||
+      this.activeView !== 'detail' ||
+      this.selectedCameraKey !== stableKey;
+    const maxFps = camState?.stream?.max_fps;
+    const fpsAllowanceMs =
+      typeof maxFps === 'number' && Number.isFinite(maxFps) && maxFps > 0
+        ? Math.ceil((MS_PER_S / maxFps) * 2.5)
+        : 0;
+    const baseThreshold = isThumbStream
+      ? THUMB_STALE_THRESHOLD_MS
+      : STALE_FRAME_THRESHOLD_MS;
+    return Math.max(baseThreshold, fpsAllowanceMs);
   }
 
   private async runAction<T>(fn: (transport: VisionTransport) => Promise<T>): Promise<T | null> {

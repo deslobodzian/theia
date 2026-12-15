@@ -227,6 +227,7 @@ export function CameraTuningView({
       if (!cam) return;
 
       const ageMs = store.computedFrameAgeMs(cam.stable_key, nowMs);
+      const staleThresholdMs = store.staleThresholdMsForCamera(cam.stable_key);
       const ageText = formatFrameAge(ageMs, cam.enabled, 2);
       if (ageReadoutRef.current && ageText !== lastAgeText) {
         ageReadoutRef.current.textContent = ageText;
@@ -261,7 +262,7 @@ export function CameraTuningView({
       const isStale =
         cam.enabled &&
         !isDisconnected &&
-        (cam.status === 'stale' || ageMs > STALE_FRAME_THRESHOLD_MS);
+        (cam.status === 'stale' || ageMs > staleThresholdMs);
       const staleAgeKey = isStale || isDisconnected ? ageText : '';
 
       const dirty =
@@ -294,6 +295,7 @@ export function CameraTuningView({
           selectedTagId: selTag,
           compact: false,
           reducedMotion,
+          staleThresholdMs,
           frameAgeMs: ageMs,
           logicalWidth: logicalW,
           logicalHeight: logicalH,
@@ -402,8 +404,11 @@ export function CameraTuningView({
   }
 
   const liveAgeMs = camera ? store.computedFrameAgeMs(camera.stable_key) : 0;
+  const activeStaleThresholdMs = camera
+    ? store.staleThresholdMsForCamera(camera.stable_key)
+    : STALE_FRAME_THRESHOLD_MS;
   const feedback = camera
-    ? getCameraFeedback(camera, liveAgeMs, snapshot.field.name)
+    ? getCameraFeedback(camera, liveAgeMs, snapshot.field.name, activeStaleThresholdMs)
     : null;
   const visibleAlerts = useStabilizedAlerts(
     feedback?.alerts ?? [],
@@ -424,7 +429,8 @@ export function CameraTuningView({
   const {poseTrust} = feedback;
   const hasFaultAlert = visibleAlerts.some((alert) => alert.severity === 'fault');
   const fpsWarn = camera.mode_mismatch || camera.fps_degraded;
-  const ageFault = camera.enabled && liveAgeMs > STALE_FRAME_THRESHOLD_MS;
+  const ageFault =
+    camera.enabled && (camera.status === 'stale' || liveAgeMs > activeStaleThresholdMs);
 
   return (
     <section className="stack-md" aria-labelledby={headingId}>
@@ -447,7 +453,8 @@ export function CameraTuningView({
                   {snapshot.cameras.filter((cam) => !cam.persisted_offline ||
                     cam.stable_key === camera.stable_key).map((cam) => {
                     const camAge = store.computedFrameAgeMs(cam.stable_key);
-                    const st = getCameraStatusDisplay(cam, camAge);
+                    const camStaleThreshold = store.staleThresholdMsForCamera(cam.stable_key);
+                    const st = getCameraStatusDisplay(cam, camAge, camStaleThreshold);
                     const isActive = cam.stable_key === camera.stable_key;
                     return (
                       <button
@@ -591,8 +598,8 @@ export function CameraTuningView({
                 </span>
                 <span className="metric-sub">
                   {ageFault
-                    ? `STALE (>${STALE_FRAME_THRESHOLD_MS} ms)`
-                    : `Fresh (<${STALE_FRAME_THRESHOLD_MS} ms)`}
+                    ? `STALE (>${activeStaleThresholdMs} ms)`
+                    : `Fresh (<${activeStaleThresholdMs} ms)`}
                 </span>
               </div>
 

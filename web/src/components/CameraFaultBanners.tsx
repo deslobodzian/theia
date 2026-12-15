@@ -81,6 +81,7 @@ export function getPoseTrustDisplay(trust: PoseTrust): {
 export function getCameraStatusDisplay(
   cam: CameraState,
   liveAgeMs: number,
+  staleThresholdMs = STALE_FRAME_THRESHOLD_MS,
 ): {
   label: string;
   severity: 'ok' | 'warn' | 'fault' | 'neutral';
@@ -103,7 +104,7 @@ export function getCameraStatusDisplay(
   if (cam.os_fault === 'open_failed' || cam.status === 'fault') {
     return {label: 'FAULT', severity: 'fault'};
   }
-  if (liveAgeMs > STALE_FRAME_THRESHOLD_MS || cam.status === 'stale') {
+  if (liveAgeMs > staleThresholdMs || cam.status === 'stale') {
     return {label: 'STALE / FROZEN', severity: 'fault'};
   }
   if (cam.os_fault === 'unknown' || cam.status === 'unknown') {
@@ -134,6 +135,7 @@ export function collectCameraAlerts(
   cam: CameraState,
   liveAgeMs: number,
   fieldName: string,
+  staleThresholdMs = STALE_FRAME_THRESHOLD_MS,
 ): FaultAlertItem[] {
   const alerts: FaultAlertItem[] = [];
 
@@ -192,7 +194,7 @@ export function collectCameraAlerts(
       title: 'Camera Failed to Open',
       detail: cam.fault_message || 'Driver failed to open capture stream for this device.',
     });
-  } else if (liveAgeMs > STALE_FRAME_THRESHOLD_MS || cam.status === 'stale') {
+  } else if (liveAgeMs > staleThresholdMs || cam.status === 'stale') {
     alerts.push({
       id: 'stale',
       severity: 'fault',
@@ -317,8 +319,13 @@ export function collectCameraAlerts(
 
 // Tag count can change every frame. Keep low trust in the existing telemetry
 // slot so the preview stays put, while independent alerts still get banners.
-export function getCameraFeedback(cam: CameraState, liveAgeMs: number, fieldName: string) {
-  const alerts = collectCameraAlerts(cam, liveAgeMs, fieldName);
+export function getCameraFeedback(
+  cam: CameraState,
+  liveAgeMs: number,
+  fieldName: string,
+  staleThresholdMs = STALE_FRAME_THRESHOLD_MS,
+) {
+  const alerts = collectCameraAlerts(cam, liveAgeMs, fieldName, staleThresholdMs);
   const singleTag = alerts.find((alert) => alert.id === 'single_tag');
   const trust = getPoseTrustDisplay(cam.latest_result?.pose_trust ?? 'invalid');
   if (!singleTag) return {alerts, poseTrust: {...trust, title: trust.label}};

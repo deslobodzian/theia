@@ -886,6 +886,635 @@ std::vector<RenderedTagGroundTruth> ProjectFieldTags(
   return out;
 }
 
+namespace {
+
+// Fast half-resolution Z-buffered 3D perspective FRC field renderer.
+// Draws venue backdrop, perspective carpet + field tape markings, perimeter
+// alliance walls & side guardrails, plus 3D interior structures (Hubs, Trench
+// arches, and mounting panels) derived automatically from FieldLayout tags.
+// Keeps grays in a moderate [32..166] band so full-resolution 1x1 AprilTags
+// (black=22, white=238) drawn on top retain maximum detection contrast.
+struct FieldQuad3D {
+  std::array<gpu_apriltags::Vec3, 4> pts;  // World BL, BR, TR, TL
+  gpu_apriltags::Vec3 normal{};
+  float u_offset_m{0.0f};
+  float u_len_m{1.0f};
+  float z_bot_m{0.0f};
+  float z_top_m{1.0f};
+  uint8_t base_gray{100};
+  uint8_t kind{0};  // 0=hub/solid, 1=alliance_wall, 2=guardrail, 3=trench, 4=cap
+  bool double_sided{false};
+};
+
+uint8_t ShadeWallPixel(uint8_t kind, uint8_t base_gray, float u_m, float z_m,
+                       float z_bot_m, float z_top_m, float u_len_m,
+                       float depth_m) noexcept {
+  int v = static_cast<int>(base_gray);
+  const float h = std::max(0.01f, z_top_m - z_bot_m);
+  const float u_local = u_m;
+  if (kind == 1) {
+    // Alliance wall: dark baseboard, solid driver station wall with vertical
+    // bay dividers, upper polycarbonate glass, and top steel rail.
+    const float bay_rem = std::fmod(std::abs(u_local), 1.85f);
+    const bool is_post = (bay_rem < 0.055f || bay_rem > 1.795f);
+    if (z_m < 0.12f) {
+      v = 56;
+    } else if (z_m < 1.05f) {
+      v = is_post ? 62 : v;
+      if (std::abs(z_m - 0.52f) < 0.025f) v -= 14;
+    } else if (z_m < 1.88f) {
+      v = is_post ? 66 : (v + 30);
+      if (z_m > 1.05f && z_m < 1.11f) v = 64;  // sill bar
+    } else {
+      v = 60;  // top steel header
+    }
+  } else if (kind == 2) {
+    // Side guardrail: dark kickplate, lower solid rail, clear polycarbonate,
+    // top rail, and vertical stanchion posts every 2.0 m.
+    const float post_rem = std::fmod(std::abs(u_local), 2.0f);
+    const bool is_post = (post_rem < 0.05f || post_rem > 1.95f);
+    if (z_m < 0.10f) {
+      v = 54;
+    } else if (z_m < 0.50f) {
+      v = is_post ? 62 : v;
+    } else if (z_m < 0.98f) {
+      v = is_post ? 68 : (v + 30);
+      if (z_m < 0.55f) v = 64;
+    } else {
+      v = 62;
+    }
+  } else if (kind == 0) {
+    // Hub / structural tower face: bumper skirt, corner posts, panel seam,
+    // and brighter upper rim collar.
+    const bool edge_post = (u_local < 0.055f || u_local > u_len_m - 0.055f);
+    if (z_m < z_bot_m + 0.26f) {
+      v -= 26;
+    } else if (z_m > z_top_m - 0.05f) {
+      v -= 22;
+    } else if (z_m > z_top_m - 0.16f) {
+      v += 24;
+    } else if (std::abs(z_m - (z_bot_m + 0.68f)) < 0.022f) {
+      v -= 16;
+    }
+    if (edge_post) v -= 16;
+    // Slight vertical gradient for natural overhead arena lighting.
+    v += static_cast<int>(10.0f * ((z_m - z_bot_m) / h - 0.5f));
+  } else if (kind == 3) {
+    // Trench crossbar / support pillar: structural aluminum framing look.
+    if (z_m < z_bot_m + 0.05f || z_m > z_top_m - 0.05f) {
+      v -= 20;
+    } else if (u_local < 0.045f || u_local > u_len_m - 0.045f) {
+      v -= 16;
+    }
+  }
+  // Subtle depth fog beyond 12 m for natural spatial depth cues.
+  if (depth_m > 10.0f) {
+    const float fog = std::clamp((depth_m - 10.0f) * 0.028f, 0.0f, 0.42f);
+    v = static_cast<int>(static_cast<float>(v) * (1.0f - fog) + 64.0f * fog);
+  }
+  return static_cast<uint8_t>(std::clamp(v, 32, 166));
+}
+
+uint8_t DirectionalFaceGray(const gpu_apriltags::Vec3& n,
+                            int base_ambient = 94) noexcept {
+  // Overhead slightly angled arena light so adjacent cube faces contrast crisply.
+  const double dot =
+      n[0] * 0.38 + n[1] * 0.24 + n[2] * 0.89;
+  const int v = base_ambient + static_cast<int>(std::lround(dot * 24.0));
+  return static_cast<uint8_t>(std::clamp(v, 68, 128));
+}
+
+void AppendSegmentedWall(std::vector<FieldQuad3D>& quads, double x0, double y0,
+                         double x1, double y1, double z_bot, double z_top,
+                         const gpu_apriltags::Vec3& normal, uint8_t base_gray,
+                         uint8_t kind, double max_seg_m = 2.0) {
+  const double len = std::hypot(x1 - x0, y1 - y0);
+  if (len < 1e-4) return;
+  const int segs = std::max(1, static_cast<int>(std::ceil(len / max_seg_m)));
+  for (int s = 0; s < segs; ++s) {
+    const double t0 = static_cast<double>(s) / static_cast<double>(segs);
+    const double t1 = static_cast<double>(s + 1) / static_cast<double>(segs);
+    const double sx0 = x0 + (x1 - x0) * t0;
+    const double sy0 = y0 + (y1 - y0) * t0;
+    const double sx1 = x0 + (x1 - x0) * t1;
+    const double sy1 = y0 + (y1 - y0) * t1;
+    FieldQuad3D q;
+    q.pts = {{
+        {sx0, sy0, z_bot},
+        {sx1, sy1, z_bot},
+        {sx1, sy1, z_top},
+        {sx0, sy0, z_top},
+    }};
+    q.normal = normal;
+    q.u_offset_m = static_cast<float>(len * t0);
+    q.u_len_m = static_cast<float>(len * (t1 - t0));
+    q.z_bot_m = static_cast<float>(z_bot);
+    q.z_top_m = static_cast<float>(z_top);
+    q.base_gray = base_gray;
+    q.kind = kind;
+    quads.push_back(q);
+  }
+}
+
+void AppendBoxPrisms(std::vector<FieldQuad3D>& quads, double x0, double x1,
+                     double y0, double y1, double z0, double z1,
+                     uint8_t kind, bool include_top_cap,
+                     bool include_bottom_cap = false) {
+  if (x1 <= x0 || y1 <= y0 || z1 <= z0) return;
+  const auto add_face = [&](gpu_apriltags::Vec3 p0, gpu_apriltags::Vec3 p1,
+                            gpu_apriltags::Vec3 p2, gpu_apriltags::Vec3 p3,
+                            gpu_apriltags::Vec3 n, uint8_t face_kind) {
+    FieldQuad3D q;
+    q.pts = {{p0, p1, p2, p3}};
+    q.normal = n;
+    q.u_offset_m = 0.0f;
+    q.u_len_m = static_cast<float>(std::hypot(p1[0] - p0[0], p1[1] - p0[1]));
+    q.z_bot_m = static_cast<float>(z0);
+    q.z_top_m = static_cast<float>(z1);
+    q.base_gray = DirectionalFaceGray(n, face_kind == 4 ? 72 : 98);
+    q.kind = face_kind;
+    quads.push_back(q);
+  };
+  // -X face
+  add_face({x0, y1, z0}, {x0, y0, z0}, {x0, y0, z1}, {x0, y1, z1},
+           {-1.0, 0.0, 0.0}, kind);
+  // +X face
+  add_face({x1, y0, z0}, {x1, y1, z0}, {x1, y1, z1}, {x1, y0, z1},
+           {1.0, 0.0, 0.0}, kind);
+  // -Y face
+  add_face({x0, y0, z0}, {x1, y0, z0}, {x1, y0, z1}, {x0, y0, z1},
+           {0.0, -1.0, 0.0}, kind);
+  // +Y face
+  add_face({x1, y1, z0}, {x0, y1, z0}, {x0, y1, z1}, {x1, y1, z1},
+           {0.0, 1.0, 0.0}, kind);
+  if (include_top_cap) {
+    add_face({x0, y0, z1}, {x1, y0, z1}, {x1, y1, z1}, {x0, y1, z1},
+             {0.0, 0.0, 1.0}, 4);
+  }
+  if (include_bottom_cap) {
+    add_face({x0, y1, z0}, {x1, y1, z0}, {x1, y0, z0}, {x0, y0, z0},
+             {0.0, 0.0, -1.0}, 4);
+  }
+}
+
+void BuildFieldSceneQuads(const FieldLayout& layout,
+                          std::vector<FieldQuad3D>& quads) {
+  quads.clear();
+  const double min_x = layout.min_x_m();
+  const double max_x = layout.max_x_m();
+  const double min_y = layout.min_y_m();
+  const double max_y = layout.max_y_m();
+  if (!(max_x > min_x && max_y > min_y)) return;
+
+  // 1. Perimeter Alliance Walls (x = min_x facing +X, x = max_x facing -X)
+  //    inset 0.015 m outward so perimeter AprilTags sit cleanly inside the field.
+  constexpr double kWallBacksetM = 0.015;
+  AppendSegmentedWall(quads, min_x - kWallBacksetM, min_y,
+                      min_x - kWallBacksetM, max_y, 0.0, 1.95, {1.0, 0.0, 0.0},
+                      108, 1, 2.0);
+  AppendSegmentedWall(quads, max_x + kWallBacksetM, max_y,
+                      max_x + kWallBacksetM, min_y, 0.0, 1.95, {-1.0, 0.0, 0.0},
+                      100, 1, 2.0);
+  // 2. Perimeter Side Guardrails (y = min_y facing +Y, y = max_y facing -Y)
+  AppendSegmentedWall(quads, min_x, min_y - kWallBacksetM, max_x,
+                      min_y - kWallBacksetM, 0.0, 1.05, {0.0, 1.0, 0.0}, 98, 2,
+                      2.0);
+  AppendSegmentedWall(quads, max_x, max_y + kWallBacksetM, min_x,
+                      max_y + kWallBacksetM, 0.0, 1.05, {0.0, -1.0, 0.0}, 94, 2,
+                      2.0);
+
+  // 3. Automatically cluster interior AprilTags into 3D field structures
+  //    (Hubs, Trench Arches, or standalone mounting panels) so tags always sit
+  //    flush on physically grounded structures across any FRC field layout.
+  std::vector<const FieldTag*> interior;
+  interior.reserve(layout.tags.size());
+  for (const auto& t : layout.tags) {
+    const double x = t.wpi_pose.x_m;
+    const double y = t.wpi_pose.y_m;
+    const bool near_perimeter = (x < min_x + 0.25 || x > max_x - 0.25 ||
+                                 y < min_y + 0.25 || y > max_y - 0.25);
+    if (!near_perimeter) interior.push_back(&t);
+  }
+
+  std::vector<bool> visited(interior.size(), false);
+  for (size_t i = 0; i < interior.size(); ++i) {
+    if (visited[i]) continue;
+    std::vector<const FieldTag*> cluster;
+    std::vector<size_t> queue = {i};
+    visited[i] = true;
+    while (!queue.empty()) {
+      const size_t cur = queue.back();
+      queue.pop_back();
+      cluster.push_back(interior[cur]);
+      for (size_t j = 0; j < interior.size(); ++j) {
+        if (visited[j]) continue;
+        const double d = std::hypot(
+            interior[cur]->wpi_pose.x_m - interior[j]->wpi_pose.x_m,
+            interior[cur]->wpi_pose.y_m - interior[j]->wpi_pose.y_m);
+        if (d <= 1.45) {
+          visited[j] = true;
+          queue.push_back(j);
+        }
+      }
+    }
+
+    double cx_min = cluster[0]->wpi_pose.x_m;
+    double cx_max = cx_min;
+    double cy_min = cluster[0]->wpi_pose.y_m;
+    double cy_max = cy_min;
+    double cz_max = cluster[0]->wpi_pose.z_m;
+    double cz_sum = 0.0;
+    for (const auto* t : cluster) {
+      cx_min = std::min(cx_min, t->wpi_pose.x_m);
+      cx_max = std::max(cx_max, t->wpi_pose.x_m);
+      cy_min = std::min(cy_min, t->wpi_pose.y_m);
+      cy_max = std::max(cy_max, t->wpi_pose.y_m);
+      cz_max = std::max(cz_max, t->wpi_pose.z_m);
+      cz_sum += t->wpi_pose.z_m;
+    }
+    const double span_x = cx_max - cx_min;
+    const double span_y = cy_max - cy_min;
+
+    if (cluster.size() >= 4 && span_x >= 0.40 && span_y >= 0.40) {
+      // Multi-face Hub / Tower (e.g. Blue Hub & Red Hub in 2026 REBUILT).
+      constexpr double kHubInsetM = 0.018;
+      AppendBoxPrisms(quads, cx_min + kHubInsetM, cx_max - kHubInsetM,
+                      cy_min + kHubInsetM, cy_max - kHubInsetM, 0.0,
+                      cz_max + 0.72, /*kind=*/0, /*include_top_cap=*/true);
+    } else if (cluster.size() == 2 &&
+               std::hypot(span_x, span_y) <= 0.30) {
+      // Back-to-back thin barrier / Trench Arch (e.g. 2026 REBUILT trenches).
+      const double mx = 0.5 * (cx_min + cx_max);
+      const double my = 0.5 * (cy_min + cy_max);
+      const double avg_z = cz_sum / static_cast<double>(cluster.size());
+      const double z_top = avg_z + 0.30;
+      const double z_beam_bot = std::max(0.52, avg_z - 0.30);
+      const double ht = std::max(0.022, 0.5 * span_x - 0.012);
+      const double hw = 0.62;
+      if (span_x >= span_y) {
+        // Crossbar spanning Y with open drive-through tunnel beneath, flanked
+        // by two vertical support columns.
+        AppendBoxPrisms(quads, mx - ht, mx + ht, my - hw, my + hw, z_beam_bot,
+                        z_top, /*kind=*/3, /*include_top_cap=*/true,
+                        /*include_bottom_cap=*/true);
+        AppendBoxPrisms(quads, mx - ht - 0.03, mx + ht + 0.03, my - hw,
+                        my - hw + 0.13, 0.0, z_top, /*kind=*/3, false);
+        AppendBoxPrisms(quads, mx - ht - 0.03, mx + ht + 0.03, my + hw - 0.13,
+                        my + hw, 0.0, z_top, /*kind=*/3, false);
+      } else {
+        const double hty = std::max(0.022, 0.5 * span_y - 0.012);
+        AppendBoxPrisms(quads, mx - hw, mx + hw, my - hty, my + hty, z_beam_bot,
+                        z_top, /*kind=*/3, /*include_top_cap=*/true,
+                        /*include_bottom_cap=*/true);
+        AppendBoxPrisms(quads, mx - hw, mx - hw + 0.13, my - hty - 0.03,
+                        my + hty + 0.03, 0.0, z_top, /*kind=*/3, false);
+        AppendBoxPrisms(quads, mx + hw - 0.13, mx + hw, my - hty - 0.03,
+                        my + hty + 0.03, 0.0, z_top, /*kind=*/3, false);
+      }
+    } else {
+      // Fallback: standing mounting panel behind each interior tag.
+      for (const auto* t : cluster) {
+        const auto T = t->wpi_pose.ToSE3();
+        // WPILib tag +X points out of face; +Y is left along panel; +Z is up.
+        const gpu_apriltags::Vec3 n = {T.R[0], T.R[3], T.R[6]};
+        const gpu_apriltags::Vec3 tang = {T.R[1], T.R[4], T.R[7]};
+        const double bx = T.t[0] - n[0] * 0.018;
+        const double by = T.t[1] - n[1] * 0.018;
+        constexpr double kHalfPanelW = 0.28;
+        const double z_top = t->wpi_pose.z_m + 0.34;
+        FieldQuad3D q;
+        q.pts = {{
+            {bx - tang[0] * kHalfPanelW, by - tang[1] * kHalfPanelW, 0.0},
+            {bx + tang[0] * kHalfPanelW, by + tang[1] * kHalfPanelW, 0.0},
+            {bx + tang[0] * kHalfPanelW, by + tang[1] * kHalfPanelW, z_top},
+            {bx - tang[0] * kHalfPanelW, by - tang[1] * kHalfPanelW, z_top},
+        }};
+        q.normal = n;
+        q.u_offset_m = 0.0f;
+        q.u_len_m = static_cast<float>(2.0 * kHalfPanelW);
+        q.z_bot_m = 0.0f;
+        q.z_top_m = static_cast<float>(z_top);
+        q.base_gray = DirectionalFaceGray(n, 98);
+        q.kind = 0;
+        q.double_sided = true;
+        quads.push_back(q);
+      }
+    }
+  }
+}
+
+struct ClipVert {
+  gpu_apriltags::Vec3 cam;
+  float u_m;
+  float z_m;
+};
+
+struct ScreenVert {
+  float sx;
+  float sy;
+  float inv_z;
+  float u_over_z;
+  float z_over_z;
+};
+
+void RasterizeTriangleHalfRes(const ScreenVert& a, const ScreenVert& b,
+                              const ScreenVert& c, int hb_w, int hb_h,
+                              const FieldQuad3D& q, uint8_t* hb_gray,
+                              float* hb_zbuf) noexcept {
+  const float min_xf = std::min({a.sx, b.sx, c.sx});
+  const float max_xf = std::max({a.sx, b.sx, c.sx});
+  const float min_yf = std::min({a.sy, b.sy, c.sy});
+  const float max_yf = std::max({a.sy, b.sy, c.sy});
+  const int x0 = std::max(0, static_cast<int>(std::floor(min_xf)));
+  const int x1 = std::min(hb_w - 1, static_cast<int>(std::ceil(max_xf)));
+  const int y0 = std::max(0, static_cast<int>(std::floor(min_yf)));
+  const int y1 = std::min(hb_h - 1, static_cast<int>(std::ceil(max_yf)));
+  if (x0 > x1 || y0 > y1) return;
+
+  auto edge = [](float ax, float ay, float bx, float by, float px,
+                 float py) noexcept {
+    return (px - ax) * (by - ay) - (py - ay) * (bx - ax);
+  };
+  const float area = edge(a.sx, a.sy, b.sx, b.sy, c.sx, c.sy);
+  if (std::abs(area) < 1e-4f) return;
+  const float inv_area = 1.0f / area;
+
+  const float dw0_dx = (c.sy - b.sy) * inv_area;
+  const float dw1_dx = (a.sy - c.sy) * inv_area;
+  const float dw2_dx = (b.sy - a.sy) * inv_area;
+
+  for (int y = y0; y <= y1; ++y) {
+    const float py = static_cast<float>(y) + 0.5f;
+    const float px0 = static_cast<float>(x0) + 0.5f;
+    float w0 = edge(b.sx, b.sy, c.sx, c.sy, px0, py) * inv_area;
+    float w1 = edge(c.sx, c.sy, a.sx, a.sy, px0, py) * inv_area;
+    float w2 = edge(a.sx, a.sy, b.sx, b.sy, px0, py) * inv_area;
+    uint8_t* gray_row = hb_gray + static_cast<size_t>(y) * hb_w;
+    float* z_row = hb_zbuf + static_cast<size_t>(y) * hb_w;
+    for (int x = x0; x <= x1; ++x) {
+      if (w0 >= -1e-4f && w1 >= -1e-4f && w2 >= -1e-4f) {
+        const float inv_z = w0 * a.inv_z + w1 * b.inv_z + w2 * c.inv_z;
+        if (inv_z > 1e-4f) {
+          const float depth = 1.0f / inv_z;
+          if (depth < z_row[x]) {
+            z_row[x] = depth;
+            const float u_m =
+                (w0 * a.u_over_z + w1 * b.u_over_z + w2 * c.u_over_z) * depth;
+            const float z_m =
+                (w0 * a.z_over_z + w1 * b.z_over_z + w2 * c.z_over_z) * depth;
+            gray_row[x] = ShadeWallPixel(q.kind, q.base_gray, u_m, z_m,
+                                         q.z_bot_m, q.z_top_m, q.u_len_m, depth);
+          }
+        }
+      }
+      w0 += dw0_dx;
+      w1 += dw1_dx;
+      w2 += dw2_dx;
+    }
+  }
+}
+
+void RenderField3DBackdrop(const FieldLayout& layout,
+                           const gpu_apriltags::CameraModel& camera,
+                           const gpu_apriltags::SE3& T_field_cam,
+                           const gpu_apriltags::SE3& T_cam_field,
+                           std::vector<uint8_t>& gray_out) {
+  const int W = camera.width;
+  const int H = camera.height;
+  const int hb_w = (W + 1) / 2;
+  const int hb_h = (H + 1) / 2;
+  const size_t hb_pixels = static_cast<size_t>(hb_w) * static_cast<size_t>(hb_h);
+
+  thread_local std::vector<uint8_t> hb_gray;
+  thread_local std::vector<float> hb_zbuf;
+  thread_local std::vector<FieldQuad3D> quads;
+  hb_gray.resize(hb_pixels);
+  hb_zbuf.resize(hb_pixels);
+
+  const double min_x = layout.min_x_m();
+  const double max_x = layout.max_x_m();
+  const double min_y = layout.min_y_m();
+  const double max_y = layout.max_y_m();
+  const double field_l = max_x - min_x;
+  const double field_w = max_y - min_y;
+  const double half_l = 0.5 * field_l;
+  const double half_w = 0.5 * field_w;
+  const double zone_line = std::min(4.0, 0.28 * field_l);
+
+  const double fx = std::max(1.0, camera.fx);
+  const double fy = std::max(1.0, camera.fy);
+  const double cx = camera.cx;
+  const double cy = camera.cy;
+  const double inv_fx = 1.0 / fx;
+  const double inv_fy = 1.0 / fy;
+
+  const auto& R = T_field_cam.R;
+  const double cam_x = T_field_cam.t[0];
+  const double cam_y = T_field_cam.t[1];
+  const double cam_z = std::max(0.02, T_field_cam.t[2]);
+
+  // Incremental ray-direction step per half-res column (+2 full-res pixels).
+  const double dux = R[0] * (2.0 * inv_fx);
+  const double duy = R[3] * (2.0 * inv_fx);
+  const double duz = R[6] * (2.0 * inv_fx);
+
+  // Pass 1: Analytical venue backdrop + perspective FRC field carpet (z = 0).
+  for (int hy = 0; hy < hb_h; ++hy) {
+    const double v = static_cast<double>(2 * hy) + 0.5;
+    const double ry = (v - cy) * inv_fy;
+    const double rx0 = (0.5 - cx) * inv_fx;
+    double dx = R[0] * rx0 + R[1] * ry + R[2];
+    double dy = R[3] * rx0 + R[4] * ry + R[5];
+    double dz = R[6] * rx0 + R[7] * ry + R[8];
+    uint8_t* gray_row = hb_gray.data() + static_cast<size_t>(hy) * hb_w;
+    float* z_row = hb_zbuf.data() + static_cast<size_t>(hy) * hb_w;
+
+    for (int hx = 0; hx < hb_w; ++hx) {
+      if (dz >= -1e-4) {
+        // Above horizon: dark arena ceiling gradient + subtle overhead light bands.
+        const double inv_len = 1.0 / std::sqrt(dx * dx + dy * dy + dz * dz + 1e-12);
+        const double elev = std::clamp(dz * inv_len, 0.0, 1.0);
+        int sky = 56 - static_cast<int>(elev * 24.0);
+        if (std::abs(elev - 0.24) < 0.025 || std::abs(elev - 0.44) < 0.025) {
+          sky += 8;
+        }
+        gray_row[hx] = static_cast<uint8_t>(std::clamp(sky, 30, 68));
+        z_row[hx] = 1e6f;
+      } else {
+        // Intersect ray with floor plane z = 0; t is exact optical z_cam depth.
+        const double t = cam_z / (-dz);
+        const double wx = cam_x + t * dx;
+        const double wy = cam_y + t * dy;
+        z_row[hx] = static_cast<float>(t);
+
+        if (wx >= min_x && wx <= max_x && wy >= min_y && wy <= max_y) {
+          const double fx_pos = wx - min_x;
+          const double fy_pos = wy - min_y;
+          int cval = (fx_pos < zone_line)
+                         ? 96
+                         : ((fx_pos > field_l - zone_line) ? 76 : 85);
+          const int ix = static_cast<int>(std::floor(fx_pos));
+          const int iy = static_cast<int>(std::floor(fy_pos));
+          cval += (((ix ^ iy) & 1) ? 3 : -3);
+
+          // Soft 1 m perspective grid guides for immediate motion/speed cues.
+          if (t < 11.0) {
+            const double gx = fx_pos - std::floor(fx_pos);
+            const double gy = fy_pos - std::floor(fy_pos);
+            if (gx < 0.028 || gx > 0.972 || gy < 0.028 || gy > 0.972) {
+              cval += 7;
+            }
+          }
+
+          // Crisp field tape markings (perimeter, center line, zone lines,
+          // center circle).
+          const bool on_border =
+              (fx_pos < 0.06 || fx_pos > field_l - 0.06 || fy_pos < 0.06 ||
+               fy_pos > field_w - 0.06);
+          const bool on_center_line = (std::abs(fx_pos - half_l) < 0.038);
+          const bool on_zone_line =
+              (std::abs(fx_pos - zone_line) < 0.032 ||
+               std::abs(fx_pos - (field_l - zone_line)) < 0.032);
+          const double cr = std::hypot(fx_pos - half_l, fy_pos - half_w);
+          const bool on_center_circle = (std::abs(cr - 1.25) < 0.038);
+          if (on_border || on_center_line || on_zone_line || on_center_circle) {
+            cval = 158;
+          }
+
+          if (t > 10.0) {
+            const double fog = std::clamp((t - 10.0) * 0.03, 0.0, 0.45);
+            cval = static_cast<int>(static_cast<double>(cval) * (1.0 - fog) +
+                                    66.0 * fog);
+          }
+          gray_row[hx] = static_cast<uint8_t>(std::clamp(cval, 36, 166));
+        } else {
+          // Outer venue concrete floor.
+          const int cx_tile = static_cast<int>(std::floor(wx * 0.5));
+          const int cy_tile = static_cast<int>(std::floor(wy * 0.5));
+          int fval = 50 + (((cx_tile ^ cy_tile) & 1) ? 3 : -3);
+          if (t > 12.0) {
+            const double fog = std::clamp((t - 12.0) * 0.03, 0.0, 0.4);
+            fval = static_cast<int>(static_cast<double>(fval) * (1.0 - fog) +
+                                    56.0 * fog);
+          }
+          gray_row[hx] = static_cast<uint8_t>(std::clamp(fval, 36, 70));
+        }
+      }
+      dx += dux;
+      dy += duy;
+      dz += duz;
+    }
+  }
+
+  // Pass 2: Z-buffered 3D perimeter walls, hubs, trench arches & tag panels.
+  BuildFieldSceneQuads(layout, quads);
+  constexpr double kNearZ = 0.15;
+
+  for (const auto& q : quads) {
+    if (!q.double_sided) {
+      const double qx = 0.25 * (q.pts[0][0] + q.pts[1][0] + q.pts[2][0] + q.pts[3][0]);
+      const double qy = 0.25 * (q.pts[0][1] + q.pts[1][1] + q.pts[2][1] + q.pts[3][1]);
+      const double qz = 0.25 * (q.pts[0][2] + q.pts[1][2] + q.pts[2][2] + q.pts[3][2]);
+      const double facing = (cam_x - qx) * q.normal[0] +
+                            (cam_y - qy) * q.normal[1] +
+                            (cam_z - qz) * q.normal[2];
+      if (facing <= 0.0) continue;
+    }
+
+    const std::array<ClipVert, 4> in_poly = {{
+        {T_cam_field.transform_point(q.pts[0]), q.u_offset_m, q.z_bot_m},
+        {T_cam_field.transform_point(q.pts[1]), q.u_offset_m + q.u_len_m,
+         q.z_bot_m},
+        {T_cam_field.transform_point(q.pts[2]), q.u_offset_m + q.u_len_m,
+         q.z_top_m},
+        {T_cam_field.transform_point(q.pts[3]), q.u_offset_m, q.z_top_m},
+    }};
+
+    bool any_in_front = false;
+    for (const auto& v : in_poly) {
+      if (v.cam[2] > kNearZ) {
+        any_in_front = true;
+        break;
+      }
+    }
+    if (!any_in_front) continue;
+
+    // Sutherland-Hodgman clip against near plane z >= kNearZ.
+    std::array<ClipVert, 6> clipped{};
+    size_t clip_n = 0;
+    for (size_t i = 0; i < 4; ++i) {
+      const ClipVert& cur = in_poly[i];
+      const ClipVert& nxt = in_poly[(i + 1) & 3u];
+      const bool cur_in = (cur.cam[2] >= kNearZ);
+      const bool nxt_in = (nxt.cam[2] >= kNearZ);
+      if (cur_in && clip_n < clipped.size()) {
+        clipped[clip_n++] = cur;
+      }
+      if (cur_in != nxt_in && clip_n < clipped.size()) {
+        const double denom = nxt.cam[2] - cur.cam[2];
+        const double alpha =
+            (std::abs(denom) > 1e-9) ? ((kNearZ - cur.cam[2]) / denom) : 0.0;
+        ClipVert iv;
+        iv.cam = {
+            cur.cam[0] + alpha * (nxt.cam[0] - cur.cam[0]),
+            cur.cam[1] + alpha * (nxt.cam[1] - cur.cam[1]),
+            kNearZ,
+        };
+        iv.u_m = cur.u_m + static_cast<float>(alpha) * (nxt.u_m - cur.u_m);
+        iv.z_m = cur.z_m + static_cast<float>(alpha) * (nxt.z_m - cur.z_m);
+        clipped[clip_n++] = iv;
+      }
+    }
+    if (clip_n < 3) continue;
+
+    std::array<ScreenVert, 6> sverts{};
+    bool proj_ok = true;
+    for (size_t i = 0; i < clip_n; ++i) {
+      const auto pr = camera.project(clipped[i].cam);
+      if (!pr.valid || !std::isfinite(pr.u) || !std::isfinite(pr.v)) {
+        proj_ok = false;
+        break;
+      }
+      const float inv_z = static_cast<float>(1.0 / clipped[i].cam[2]);
+      sverts[i] = ScreenVert{
+          .sx = static_cast<float>(0.5 * pr.u),
+          .sy = static_cast<float>(0.5 * pr.v),
+          .inv_z = inv_z,
+          .u_over_z = clipped[i].u_m * inv_z,
+          .z_over_z = clipped[i].z_m * inv_z,
+      };
+    }
+    if (!proj_ok) continue;
+
+    for (size_t i = 1; i + 1 < clip_n; ++i) {
+      RasterizeTriangleHalfRes(sverts[0], sverts[i], sverts[i + 1], hb_w, hb_h,
+                               q, hb_gray.data(), hb_zbuf.data());
+    }
+  }
+
+  // Upsample 2x2 half-res backdrop into full-resolution Gray8 image buffer.
+  for (int hy = 0; hy < hb_h; ++hy) {
+    const uint8_t* src = hb_gray.data() + static_cast<size_t>(hy) * hb_w;
+    const int y0 = 2 * hy;
+    const int y1 = std::min(H - 1, y0 + 1);
+    uint8_t* dst0 = gray_out.data() + static_cast<size_t>(y0) * W;
+    uint8_t* dst1 = gray_out.data() + static_cast<size_t>(y1) * W;
+    int x = 0;
+    for (int hx = 0; hx < hb_w; ++hx) {
+      const uint8_t v = src[hx];
+      dst0[x] = v;
+      dst1[x] = v;
+      if (x + 1 < W) {
+        dst0[x + 1] = v;
+        dst1[x + 1] = v;
+      }
+      x += 2;
+    }
+  }
+}
+
+}  // namespace
+
 std::vector<RenderedTagGroundTruth> RenderFieldTagsGray8(
     const FieldLayout& layout, const gpu_apriltags::CameraModel& camera,
     const CameraExtrinsics& extrinsics,
@@ -896,28 +1525,31 @@ std::vector<RenderedTagGroundTruth> RenderFieldTagsGray8(
 
   const int W = camera.width;
   const int H = camera.height;
-  gray_out.assign(static_cast<size_t>(W) * static_cast<size_t>(H),
-                  opts.background_gray);
-
-  // Subtle background checkerboard/gradient so the live preview looks alive and
-  // tests realistic background contrast.
-  for (int y = 0; y < H; ++y) {
-    uint8_t* row = gray_out.data() + static_cast<size_t>(y) * W;
-    const int base = static_cast<int>(opts.background_gray) -
-                     kBgGradientHalfSwing +
-                     (kBgGradientFullSwing * y) / std::max(1, H);
-    for (int x = 0; x < W; ++x) {
-      const int v = std::clamp(
-          base + (((x >> kBgCheckerShiftBits) ^ (y >> kBgCheckerShiftBits)) & 1
-                      ? kBgCheckerDelta
-                      : -kBgCheckerDelta),
-          kBgMinGray, kBgMaxGray);
-      row[x] = static_cast<uint8_t>(v);
-    }
-  }
+  gray_out.resize(static_cast<size_t>(W) * static_cast<size_t>(H));
 
   const auto T_field_cam = T_field_robot.compose(extrinsics.ToRobotFromCamera());
   const auto T_cam_field = T_field_cam.inverse();
+
+  if (opts.render_3d_field && layout.length_m > 0.0 && layout.width_m > 0.0) {
+    RenderField3DBackdrop(layout, camera, T_field_cam, T_cam_field, gray_out);
+  } else {
+    // Subtle background checkerboard/gradient so unit tests & non-field layouts
+    // keep their exact deterministic baseline backdrop.
+    for (int y = 0; y < H; ++y) {
+      uint8_t* row = gray_out.data() + static_cast<size_t>(y) * W;
+      const int base = static_cast<int>(opts.background_gray) -
+                       kBgGradientHalfSwing +
+                       (kBgGradientFullSwing * y) / std::max(1, H);
+      for (int x = 0; x < W; ++x) {
+        const int v = std::clamp(
+            base + (((x >> kBgCheckerShiftBits) ^ (y >> kBgCheckerShiftBits)) & 1
+                        ? kBgCheckerDelta
+                        : -kBgCheckerDelta),
+            kBgMinGray, kBgMaxGray);
+        row[x] = static_cast<uint8_t>(v);
+      }
+    }
+  }
   const auto& family_spec = gpu_apriltags::get_builtin_family(opts.family);
   const int tw = static_cast<int>(family_spec.total_width);
   const int wb = static_cast<int>(family_spec.width_at_border);

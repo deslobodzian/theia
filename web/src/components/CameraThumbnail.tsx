@@ -10,7 +10,6 @@ import type {VisionStore} from '../store/visionStore';
 import {
   DEFAULT_THUMB_HEIGHT_PX,
   DEFAULT_THUMB_WIDTH_PX,
-  STALE_FRAME_THRESHOLD_MS,
   type CameraState,
 } from '../types';
 import {formatFrameAge} from './CameraFaultBanners';
@@ -89,6 +88,7 @@ export function CameraThumbnail({
 
       const cam = cameraRef.current;
       const ageMs = store.computedFrameAgeMs(cam.stable_key, nowMs);
+      const staleThresholdMs = store.staleThresholdMsForCamera(cam.stable_key);
       const ageText = formatFrameAge(ageMs, cam.enabled, 1);
 
       if (ageSpanRef?.current && ageText !== lastAgeText) {
@@ -122,7 +122,7 @@ export function CameraThumbnail({
       const isStale =
         cam.enabled &&
         !isDisconnected &&
-        (cam.status === 'stale' || ageMs > STALE_FRAME_THRESHOLD_MS);
+        (cam.status === 'stale' || ageMs > staleThresholdMs);
       const staleAgeKey = isStale || isDisconnected ? ageText : '';
 
       const dirty =
@@ -152,6 +152,7 @@ export function CameraThumbnail({
           ...THUMB_OVERLAYS,
           compact: true,
           reducedMotion,
+          staleThresholdMs,
           frameAgeMs: ageMs,
           logicalWidth: logicalW,
           logicalHeight: logicalH,

@@ -21,8 +21,9 @@ function MatchFeedCard({
   store: VisionStore;
 }) {
   const ageMs = store.computedFrameAgeMs(cam.stable_key);
-  const status = getCameraStatusDisplay(cam, ageMs);
-  const {alerts, poseTrust} = getCameraFeedback(cam, ageMs, fieldName);
+  const staleThresholdMs = store.staleThresholdMsForCamera(cam.stable_key);
+  const status = getCameraStatusDisplay(cam, ageMs, staleThresholdMs);
+  const {alerts, poseTrust} = getCameraFeedback(cam, ageMs, fieldName, staleThresholdMs);
   const visibleAlerts = useStabilizedAlerts(alerts, cam.stable_key);
 
   return (

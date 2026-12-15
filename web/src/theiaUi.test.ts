@@ -1863,4 +1863,163 @@ describe('Transport-aware talOS IPC vs NT4 rendering & POST /api/talos', () => {
       locked: true,
     });
   });
+
+  it('prevents false Stream Stale / Frozen banners on healthy Overview thumbnails while tripping on genuine freezes and server stalls', () => {
+    const nowSpy = vi.spyOn(performance, 'now');
+    let callbacks: {onConnectionChange: (s: 'connected' | 'reconnecting') => void} | null = null;
+    const dummyTransport = {
+      mode: 'live' as const,
+      start(cb: {onConnectionChange: (s: 'connected' | 'reconnecting') => void}) {
+        callbacks = cb;
+        cb.onConnectionChange('connected');
+      },
+      stop() {},
+      setStreamSelection() {},
+    };
+
+    const store = createVisionStore({
+      initialMode: 'live',
+      uiThrottleMs: 0,
+      createLiveTransport: () => dummyTransport as never,
+    });
+    store.start();
+
+    try {
+      const cams = [
+        makeCamera({stable_key: 'cam-fl', name: 'front_left', actual_fps: 53, frame_age_ms: 40}),
+        makeCamera({stable_key: 'cam-fr', name: 'front_right', actual_fps: 53, frame_age_ms: 40}),
+        makeCamera({stable_key: 'cam-rl', name: 'rear_left', actual_fps: 53, frame_age_ms: 40}),
+        makeCamera({stable_key: 'cam-rr', name: 'rear_right', actual_fps: 53, frame_age_ms: 40}),
+      ];
+      const snap = makeSnapshot({cameras: cams});
+      nowSpy.mockReturnValue(1000);
+      store.applySnapshot(snap, 1000);
+      store.setStreamSelection('cam-fl', 'overview');
+
+      // Ingest healthy Overview thumbnail packets at t=1000
+      for (const cam of cams) {
+        store.ingestPacket(
+          {
+            version: 2,
+            flags: 1,
+            isThumb: true,
+            isJpeg: false,
+            width: 320,
+            height: 180,
+            sourceWidth: 1280,
+            sourceHeight: 720,
+            pixels: new Uint8Array(0),
+            meta: {
+              stable_key: cam.stable_key,
+              camera_name: cam.name,
+              is_thumb: true,
+              source_width: 1280,
+              source_height: 720,
+              stream_width: 320,
+              stream_height: 180,
+              frame_age_ms: 40,
+              actual_fps: 53,
+              latency_ms: 2.1,
+              estimated_bitrate_kbps: 140,
+              status: 'ok',
+              os_fault: 'none',
+              identify_active: false,
+              calibrated_for_resolution: true,
+              result: {
+                camera_id: cam.camera_id,
+                camera_name: cam.name,
+                sequence: 10,
+                capture_ns: 1_000_000_000,
+                frame_age_ms: 40,
+                process_us: 2100,
+                gpu_us: 0,
+                width: 1280,
+                height: 720,
+                backend: 'cpu',
+                tracked_with_esm: false,
+                success: true,
+                error: '',
+                calibrated_for_resolution: true,
+                unknown_tag_ids: [],
+                is_single_tag: false,
+                pose_trust: 'multi_tag',
+                tags: [],
+                objects: [],
+                pose: {
+                  valid: true,
+                  timestamp_ns: 1_000_000_000,
+                  x_m: 2,
+                  y_m: 2,
+                  z_m: 0,
+                  yaw_rad: 0,
+                  qw: 1,
+                  qx: 0,
+                  qy: 0,
+                  qz: 0,
+                  x_std_m: 0.03,
+                  y_std_m: 0.03,
+                  yaw_std_rad: 0.02,
+                  reproj_rms_px: 0.2,
+                  ambiguity_ratio: 0.03,
+                  tag_count: 2,
+                  rejected_tag_count: 0,
+                  used_imu_prior: false,
+                },
+              },
+            },
+          },
+          1000,
+        );
+      }
+
+      const renderOverview = () =>
+        renderToStaticMarkup(
+          createElement(OverviewGrid, {
+            snapshot: store.getUiState().snapshot!,
+            store,
+            disabled: false,
+            onSelectCamera: () => {},
+            onUpdateCameraConfig: async () => {},
+            onIdentifyCamera: async () => {},
+            onRescanCameras: async () => {},
+            onRequestDeleteCamera: () => {},
+          }),
+        );
+
+      // 800 ms gap on healthy Overview thumbnails -> ZERO false stale warnings, 4/4 active
+      nowSpy.mockReturnValue(1800);
+      const jitterHtml = renderOverview();
+      expect(jitterHtml).toContain('<strong>4/4</strong> active');
+      expect(jitterHtml).not.toContain('Stream Stale / Frozen');
+      expect(jitterHtml).not.toContain('STALE / FROZEN');
+
+      // Genuine thumbnail freeze past 2000 ms (t=3100 -> 2140 ms) -> surfaces STALE / FROZEN
+      nowSpy.mockReturnValue(3100);
+      const frozenHtml = renderOverview();
+      expect(frozenHtml).toContain('<strong>0/4</strong> active');
+      expect(frozenHtml).toContain('Stream Stale / Frozen');
+      expect(frozenHtml).toContain('STALE / FROZEN');
+
+      // Server-reported single-camera stall while others are fresh -> only stalled camera flags
+      nowSpy.mockReturnValue(1200);
+      const stalledSnap = makeSnapshot({
+        cameras: [
+          makeCamera({
+            stable_key: 'cam-fl',
+            name: 'front_left',
+            status: 'stale',
+            frame_age_ms: 900,
+          }),
+          ...cams.slice(1),
+        ],
+      });
+      store.applySnapshot(stalledSnap, 1200);
+      const partialStallHtml = renderOverview();
+      expect(partialStallHtml).toContain('<strong>3/4</strong> active');
+      expect(partialStallHtml).toContain('Stream Stale / Frozen');
+      expect(callbacks).not.toBeNull();
+    } finally {
+      store.stop();
+    }
+  });
 });

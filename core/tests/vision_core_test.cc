@@ -1517,5 +1517,76 @@ TEST(PipelineStageTest, ColorBlobStageOddWidthYuyvDoesNotReadOutOfBounds) {
   }
 }
 
+TEST(FieldLayout3DRenderTest,
+     RendersPerspectiveFieldStructuresAndPreservesAprilTagPoseAccuracy) {
+  FieldLayout layout;
+  std::string err;
+  ASSERT_TRUE(LoadFieldLayoutFromFile("core/data/2026-rebuilt-welded.json",
+                                      kFrcAprilTagSizeM, &layout, &err))
+      << err;
+
+  const auto cam_model = gpu_apriltags::CameraModel::make_pinhole(
+      910.5, 910.5, 640.0, 360.0, 1280, 720);
+  const auto ext =
+      CameraExtrinsics::FromXyzYprDeg(0.305, 0.0, 0.34, 0.0, -10.0, 0.0);
+  // Robot in Red alliance zone facing Red Hub tags 9/10 (+X in field_center2027)
+  // so ceiling/venue, perspective carpet, Hub walls, and AprilTags are all visible.
+  const double robot_x = layout.min_x_m() + 1.8;
+  const double robot_y = 0.5 * (layout.min_y_m() + layout.max_y_m());
+  const auto T_true = MakeFieldRobotPose(robot_x, robot_y, 0.0, 0.0);
+
+  SyntheticRenderOptions opts;
+  opts.render_3d_field = true;
+  opts.noise_sigma = 0.0;
+  std::vector<uint8_t> gray;
+  const auto gt_tags =
+      RenderFieldTagsGray8(layout, cam_model, ext, T_true, gray, opts);
+  ASSERT_EQ(gray.size(), static_cast<size_t>(1280) * 720u);
+  ASSERT_GE(gt_tags.size(), 2u);
+
+  // Verify 3D perspective scene contrast: dark venue ceiling at top, richer
+  // perspective carpet/markings at bottom, and crisp AprilTag borders on top.
+  uint64_t top_sum = 0;
+  uint64_t bot_sum = 0;
+  uint8_t min_px = 255;
+  uint8_t max_px = 0;
+  for (int x = 0; x < 1280; ++x) {
+    top_sum += gray[static_cast<size_t>(20) * 1280u + static_cast<size_t>(x)];
+    bot_sum += gray[static_cast<size_t>(690) * 1280u + static_cast<size_t>(x)];
+  }
+  for (uint8_t px : gray) {
+    min_px = std::min(min_px, px);
+    max_px = std::max(max_px, px);
+  }
+  EXPECT_LT(top_sum / 1280.0, 75.0);
+  EXPECT_GT(bot_sum / 1280.0, 70.0);
+  EXPECT_LE(min_px, 30u);
+  EXPECT_GE(max_px, 230u);
+
+  // Run full VisionPipeline (CPU AprilTag detector + FP64 pose solver) on the
+  // 3D rendered frame and verify high pose accuracy with zero false detections.
+  PipelineConfig pcfg;
+  pcfg.camera_model = cam_model;
+  pcfg.extrinsics = ext;
+  pcfg.layout = layout;
+  pcfg.detector.backend = "cpu";
+  pcfg.detector.quad_decimate = 2.0f;
+  VisionPipeline pipe(pcfg);
+
+  FrameMetadata meta;
+  meta.width = 1280;
+  meta.height = 720;
+  meta.stride = 1280;
+  meta.format = PixelFormat::kGray8;
+  meta.capture_time_ns = steady_now_ns();
+  const auto res = pipe.ProcessFrame(Frame::Borrowed(meta, gray.data(), gray.size()));
+  ASSERT_TRUE(res.success);
+  ASSERT_TRUE(res.pose.valid) << res.error_message;
+  EXPECT_GE(res.pose.tag_count, 2u);
+  EXPECT_NEAR(res.pose.pose_2d.x_m, robot_x, 0.03);
+  EXPECT_NEAR(res.pose.pose_2d.y_m, robot_y, 0.03);
+  EXPECT_NEAR(res.pose.pose_2d.yaw_rad, 0.0, 0.02);
+}
+
 }  // namespace
 }  // namespace vision

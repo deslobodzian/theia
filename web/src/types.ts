@@ -33,6 +33,7 @@ export const MAX_DISAGREEMENT_THRESHOLD_DEG = 90.0;
 
 // Timing & staleness thresholds (matches core/time.hpp kStaleFrameThresholdMs & core/frame.hpp kMaxLatencyOffsetMs).
 export const STALE_FRAME_THRESHOLD_MS = 500; // Max frame age before health, fusion, and UI flag stale
+export const THUMB_STALE_THRESHOLD_MS = 2000; // Max browser WS receive gap for throttled is_thumb previews before flagging frozen
 export const UNKNOWN_FRAME_AGE_MS = 1000; // Fail-closed fallback age (> STALE_FRAME_THRESHOLD_MS) when omitted
 export const MIN_LATENCY_OFFSET_MS = -500; // Symmetric manual latency calibration lower bound (<= 0.5 s)
 export const MAX_LATENCY_OFFSET_MS = 500; // Symmetric manual latency calibration upper bound (<= 0.5 s)
