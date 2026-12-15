@@ -215,7 +215,7 @@ export type FaultScenarioId =
   | 'pose_disagree'
   | 'reboot_mid_match';
 
-export type StreamViewMode = 'overview' | 'detail';
+export type StreamViewMode = 'overview' | 'detail' | 'field' | 'match';
 export type TransportMode = 'live' | 'replay';
 export type ConnectionState =
   | 'connecting'
@@ -613,6 +613,7 @@ export interface CameraState {
 }
 
 export interface PerCameraPose {
+  visible_tag_ids?: number[];
   stable_key: string;
   name: string;
   valid: boolean;
@@ -645,6 +646,39 @@ export interface FusionState {
   disagreement_threshold_deg: number;
   disagreement_alert: boolean;
   truth?: Pose2d;
+}
+
+function isPose2d(p: unknown): p is Pose2d {
+  return isPlainObject(p) && [p.x_m, p.y_m, p.yaw_rad].every(Number.isFinite);
+}
+
+function isPose3d(p: unknown): p is Pose3d {
+  return isPlainObject(p) &&
+    [p.x_m, p.y_m, p.z_m, p.qw, p.qx, p.qy, p.qz].every(Number.isFinite);
+}
+
+export function isFusionState(f: unknown): f is FusionState {
+  return isPlainObject(f) && typeof f.valid === 'boolean' &&
+    typeof f.disagreement_alert === 'boolean' &&
+    isPose2d(f.pose_2d) && isPose3d(f.pose_3d) &&
+    (f.truth === undefined || isPose2d(f.truth)) &&
+    [f.timestamp_ns, f.x_std_m, f.y_std_m, f.yaw_std_rad, f.max_disagreement_m,
+      f.max_disagreement_deg, f.disagreement_threshold_m,
+      f.disagreement_threshold_deg].every(Number.isFinite) &&
+    (f.cov_xy_m2 === undefined || Number.isFinite(f.cov_xy_m2)) &&
+    [f.contributing_cameras, f.contributing_camera_keys].every(
+      (keys) => Array.isArray(keys) && keys.every((key) => typeof key === 'string'),
+    ) &&
+    Array.isArray(f.per_camera_poses) && f.per_camera_poses.every((p) =>
+      isPlainObject(p) && typeof p.stable_key === 'string' && typeof p.name === 'string' &&
+      typeof p.valid === 'boolean' && typeof p.included_in_fusion === 'boolean' &&
+      (p.exclude_reason === null || typeof p.exclude_reason === 'string') &&
+      isPose2d(p.pose_2d) && isPose3d(p.pose_3d) &&
+      (p.visible_tag_ids === undefined ||
+        (Array.isArray(p.visible_tag_ids) && p.visible_tag_ids.every(Number.isInteger))) &&
+      VALID_POSE_TRUST.has(p.pose_trust as PoseTrust) &&
+      [p.tag_count, p.ambiguity_ratio, p.reproj_rms_px, p.frame_age_ms].every(Number.isFinite),
+    );
 }
 
 export interface ClockSyncState {
@@ -830,6 +864,8 @@ export interface AppSnapshot {
   layout_load_error?: string;
   gpu_available: boolean;
   demo_mode?: boolean;
+  /** Robot-driven simulation requested, independent of NT4 pose availability. */
+  sim_mode?: boolean;
   replay_mode?: boolean;
   match_lock: boolean;
   match_lock_unlock_requires_token?: boolean;

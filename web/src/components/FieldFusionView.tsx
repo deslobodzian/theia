@@ -15,9 +15,10 @@ import {
   getCameraVisualIdentity,
   LAYOUT_SHORT_HASH_CHARS,
   RAD_TO_DEG,
-  STALE_FRAME_THRESHOLD_MS,
   type AppSnapshot,
 } from '../types';
+import {MatchFeeds} from './MatchFeeds';
+import {clockNeedsAttention, fusionStatus, staleFusionAge} from './telemetryStatus';
 import {
   formatFrameAge,
   getPoseTrustDisplay,
@@ -31,6 +32,7 @@ import {
 } from './Icons';
 
 interface FieldFusionViewProps {
+  matchView?: boolean;
   snapshot: AppSnapshot;
   store: VisionStore;
   selectedCameraKey: string | null;
@@ -87,6 +89,7 @@ function detectDocumentDarkTheme(): boolean {
 }
 
 export function FieldFusionView({
+  matchView = false,
   snapshot,
   store,
   selectedCameraKey,
@@ -204,7 +207,7 @@ export function FieldFusionView({
       const opts = optsRef.current;
       const loadTick = graphicLoadTickRef.current;
       const isFusedStale = Boolean(
-        fusion.valid && fusedAgeMs > STALE_FRAME_THRESHOLD_MS,
+        fusion.valid && staleFusionAge(fusedAgeMs),
       );
       // Quantize stale veil redraws to 100 ms steps while stale; -1 when fresh.
       const staleAgeBucket = isFusedStale
@@ -287,7 +290,8 @@ export function FieldFusionView({
   );
 
   const fusedAgeMs = store.computedFusionAgeMs();
-  const fusedStale = fusion.valid && fusedAgeMs > STALE_FRAME_THRESHOLD_MS;
+  const fusedStale = fusion.valid && staleFusionAge(fusedAgeMs);
+  const poseStatus = fusionStatus(fusion, fusedStale, clock);
 
   const camIndexByKey = new Map<string, number>();
   snapshot.cameras.forEach((c, i) => camIndexByKey.set(c.stable_key, i));
@@ -325,30 +329,30 @@ export function FieldFusionView({
               These AprilTags are not defined in &ldquo;{snapshot.field.name}&rdquo;. Select the matching official FRC field layout or upload your custom WPILib field JSON in Setup &amp; Testing.
             </p>
           </div>
-          <button
+          {!matchView && <button
             type="button"
             className="btn btn-compact"
             onClick={onOpenSetup}
           >
             <IconSettings size={14} />
             <span>Configure Field / NT4</span>
-          </button>
+          </button>}
         </div>
       )}
 
       {/* Asymmetric 2-Column Field & Fusion Cockpit */}
-      <div className="field-cockpit">
+      <div className={matchView ? 'match-layout' : 'field-cockpit'}>
         {/* Left Primary Column: Proportional 2D Field Map */}
         <div className="panel panel-tight field-cockpit-map">
           <div className="panel-header">
             <div>
               <h2 id={headingId} className="panel-heading">
-                Multi-Camera Field Map &amp; Pose Fusion
+                {matchView ? 'Match View' : 'Field & Fusion'}
               </h2>
               <p className="field-hint">
                 <strong>{snapshot.field.name}</strong> ({snapshot.field.length_m.toFixed(2)} m &times;{' '}
                 {snapshot.field.width_m.toFixed(2)} m, {snapshot.field.tags.length} tags)
-                {(fieldVersion || fieldShortHash) && (
+                {!matchView && (fieldVersion || fieldShortHash) && (
                   <>
                     {' · '}
                     <span
@@ -365,66 +369,6 @@ export function FieldFusionView({
                   </>
                 )}
               </p>
-            </div>
-
-            <div className="row-wrap">
-              <label
-                className="check-label"
-                htmlFor="fm-graphic"
-                title={
-                  !graphicAvailable
-                    ? 'No bundled graphic for this layout'
-                    : undefined
-                }
-              >
-                <input
-                  id="fm-graphic"
-                  type="checkbox"
-                  checked={graphicAvailable && showFieldGraphic}
-                  disabled={!graphicAvailable}
-                  onChange={(e) => {
-                    const next = e.target.checked;
-                    setShowFieldGraphic(next);
-                    writeStoredShowFieldGraphic(next);
-                  }}
-                />
-                <span>Field Graphic</span>
-              </label>
-              <label className="check-label" htmlFor="fm-sight">
-                <input
-                  id="fm-sight"
-                  type="checkbox"
-                  checked={showSightlines}
-                  onChange={(e) => setShowSightlines(e.target.checked)}
-                />
-                <span>Sightlines</span>
-              </label>
-              <label className="check-label" htmlFor="fm-cov">
-                <input
-                  id="fm-cov"
-                  type="checkbox"
-                  checked={showCovariance}
-                  onChange={(e) => setShowCovariance(e.target.checked)}
-                />
-                <span>Covariance</span>
-              </label>
-              <label className="check-label" htmlFor="fm-cams">
-                <input
-                  id="fm-cams"
-                  type="checkbox"
-                  checked={showCameraPoses}
-                  onChange={(e) => setShowCameraPoses(e.target.checked)}
-                />
-                <span>Per-Camera Poses</span>
-              </label>
-              <button
-                type="button"
-                className="btn btn-compact"
-                onClick={onOpenSetup}
-              >
-                <IconSettings size={14} />
-                <span>Configure Field / NT4</span>
-              </button>
             </div>
           </div>
 
@@ -453,7 +397,7 @@ export function FieldFusionView({
             </div>
             <StatusBadge
               className="field-clock-badge"
-              severity={clock.shared_clock && !clock.warning ? 'ok' : 'warn'}
+              severity={clockNeedsAttention(clock) ? 'warn' : 'ok'}
               label={
                 <>
                   Clock: {clock.clock_domain} · Spread{' '}
@@ -464,9 +408,13 @@ export function FieldFusionView({
           </div>
         </div>
 
-        {/* Right Telemetry Column: 2x2 Fused Pose KPIs + Contributing Cameras + Per-Camera Table */}
+        {/* Keep pose quality visible independently of the camera table. */}
         <div className="stack-md field-cockpit-side">
           <div className="panel panel-tight">
+            <div className="row-between">
+              <h3 className="panel-heading">Fused pose</h3>
+              <StatusBadge {...poseStatus} />
+            </div>
             <div
               className="telemetry-bar telemetry-bar-2x2"
               aria-label="Fused multi-camera robot pose"
@@ -478,7 +426,7 @@ export function FieldFusionView({
                   <span className="kpi-focal-unit">m</span>
                 </span>
                 <span className="metric-sub">
-                  ±{(fusion.x_std_m * CM_PER_M).toFixed(1)} cm
+                  {fusion.valid ? `±${(fusion.x_std_m * CM_PER_M).toFixed(1)} cm` : '—'}
                 </span>
               </div>
 
@@ -489,7 +437,7 @@ export function FieldFusionView({
                   <span className="kpi-focal-unit">m</span>
                 </span>
                 <span className="metric-sub">
-                  ±{(fusion.y_std_m * CM_PER_M).toFixed(1)} cm
+                  {fusion.valid ? `±${(fusion.y_std_m * CM_PER_M).toFixed(1)} cm` : '—'}
                 </span>
               </div>
 
@@ -500,7 +448,7 @@ export function FieldFusionView({
                   <span className="kpi-focal-unit">deg</span>
                 </span>
                 <span className="metric-sub">
-                  ±{(fusion.yaw_std_rad * RAD_TO_DEG).toFixed(1)} deg
+                  {fusion.valid ? `±${(fusion.yaw_std_rad * RAD_TO_DEG).toFixed(1)} deg` : '—'}
                 </span>
               </div>
 
@@ -536,9 +484,74 @@ export function FieldFusionView({
               )}
             </div>
           </div>
+          {!matchView && (
+            <div className="panel panel-tight">
+              <h3 className="panel-heading">Map overlays</h3>
+              <div className="field-map-controls">
+                <label
+                  className="check-label"
+                  htmlFor="fm-graphic"
+                  title={
+                    !graphicAvailable
+                      ? 'No bundled graphic for this layout'
+                      : undefined
+                  }
+                >
+                  <input
+                    id="fm-graphic"
+                    type="checkbox"
+                    checked={graphicAvailable && showFieldGraphic}
+                    disabled={!graphicAvailable}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setShowFieldGraphic(next);
+                      writeStoredShowFieldGraphic(next);
+                    }}
+                  />
+                  <span>Field Graphic</span>
+                </label>
+                <label className="check-label" htmlFor="fm-sight">
+                  <input
+                    id="fm-sight"
+                    type="checkbox"
+                    checked={showSightlines}
+                    onChange={(e) => setShowSightlines(e.target.checked)}
+                  />
+                  <span>Sightlines</span>
+                </label>
+                <label className="check-label" htmlFor="fm-cov">
+                  <input
+                    id="fm-cov"
+                    type="checkbox"
+                    checked={showCovariance}
+                    onChange={(e) => setShowCovariance(e.target.checked)}
+                  />
+                  <span>Covariance</span>
+                </label>
+                <label className="check-label" htmlFor="fm-cams">
+                  <input
+                    id="fm-cams"
+                    type="checkbox"
+                    checked={showCameraPoses}
+                    onChange={(e) => setShowCameraPoses(e.target.checked)}
+                  />
+                  <span>Per-Camera Poses</span>
+                </label>
+              </div>
+              <button
+                type="button"
+                className="btn btn-compact"
+                onClick={onOpenSetup}
+              >
+                <IconSettings size={14} />
+                <span>Configure Field / NT4</span>
+              </button>
+            </div>
+          )}
+        </div>
 
-          {/* Per-Camera Pose Table (Color + Distinct Shape + Label) */}
-          <div className="panel panel-tight">
+        {matchView ? <MatchFeeds snapshot={snapshot} store={store} /> : (
+          <div className="panel panel-tight pose-table-panel">
             <h3 id={perCamTableId} className="panel-heading">
               Per-Camera Pose Estimates
             </h3>
@@ -548,7 +561,7 @@ export function FieldFusionView({
               aria-labelledby={perCamTableId}
               className="table-wrapper"
             >
-              <table className="data-table field-poses-table">
+              <table className="data-table data-table-responsive field-poses-table">
                 <caption className="visually-hidden">
                   Individual camera robot pose estimates and fusion contribution status
                 </caption>
@@ -576,7 +589,7 @@ export function FieldFusionView({
                       const idStyle = getCameraVisualIdentity(camIdx);
                       const color = isDark ? idStyle.colorDark : idStyle.colorLight;
                       const trust = getPoseTrustDisplay(pcp.pose_trust);
-                      const age = store.computedFrameAgeMs(pcp.stable_key);
+                      const age = store.computedCameraPoseAgeMs(pcp.stable_key, pcp.frame_age_ms);
                       const rowClass = !pcp.included_in_fusion
                         ? 'row-warn'
                         : selectedCameraKey === pcp.stable_key
@@ -641,7 +654,7 @@ export function FieldFusionView({
               </table>
             </div>
           </div>
-        </div>
+        )}
       </div>
     </section>
   );

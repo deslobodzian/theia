@@ -166,6 +166,20 @@ PerCameraFusionInput MakeRenderedCameraInput(
 // 1. Frame Pairing: Stale-Anchor Lock-In Prevention
 // ============================================================================
 
+TEST(FusionEngineUnitTest, SightlinesUseValidLayoutTagsFromSelectedFrame) {
+  const auto layout = MakeWallLayout(5.0, {{0, 1, 1}, {0, 2, 1}});
+  auto frame = MakePoseFrameResult(kBaseTimeNs, 1, 1, 0);
+  frame.tags = {TagDetection{.tag_id = 1},
+                TagDetection{.tag_id = 2, .valid = false},
+                TagDetection{.tag_id = 99}};
+  const auto input = MakeSimpleCameraInput(0, "front", "Front", frame);
+  const auto fused = ComputeMultiCameraFusion(
+      {input}, layout, kTestThresholdM, kTestThresholdDeg);
+  const auto poses = ToJson(fused).at("per_camera_poses");
+  ASSERT_EQ(poses.size(), 1u);
+  EXPECT_EQ(poses.at(0).at("visible_tag_ids"), nlohmann::json::array({1}));
+}
+
 TEST(FusionEngineUnitTest,
      SelectSynchronizedFramesPrefersFresherPairOverOlderTighterPair) {
   const int64_t now_ns = kBaseTimeNs;

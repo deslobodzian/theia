@@ -1,4 +1,4 @@
-import {describe, expect, it} from 'vitest';
+import {describe, expect, it, vi} from 'vitest';
 import {computeCovarianceEllipse, renderFieldCanvas} from './fieldCanvas';
 import {
   hasBundledFieldGraphic,
@@ -119,6 +119,28 @@ function makeFusion(overrides: Partial<FusionState> = {}): FusionState {
 }
 
 describe('fieldCanvas covariance & staleness veil', () => {
+  it('updates sightlines with the pose even before a video frame arrives', () => {
+    const field = makeField({
+      tags: [{id: 9, x_m: -4, y_m: 0, z_m: 1, yaw_rad: 0, size_m: 0.1651}],
+    });
+    const fusion = makeFusion();
+    const pose = {
+      stable_key: 'front', name: 'Front', valid: true, included_in_fusion: true,
+      pose_2d: fusion.pose_2d, pose_3d: fusion.pose_3d, exclude_reason: null,
+      tag_count: 1, pose_trust: 'single_tag_low_trust' as const, ambiguity_ratio: 0,
+      reproj_rms_px: 0, frame_age_ms: 15, visible_tag_ids: [9],
+    };
+    fusion.per_camera_poses = [pose];
+    const {ctx} = makeMockCtx();
+    const stroke = vi.spyOn(ctx, 'stroke');
+    renderFieldCanvas(ctx, field, fusion, [], 1000, {showSightlines: true});
+    const visible = stroke.mock.calls.length;
+    stroke.mockClear();
+    pose.visible_tag_ids = [];
+    renderFieldCanvas(ctx, field, fusion, [], 1040, {showSightlines: true});
+    expect(visible).toBeGreaterThan(stroke.mock.calls.length);
+  });
+
   it('draws 3-sigma covariance ellipse unclamped (even > 1.8 m) and rotates with covariance', () => {
     const pxPerMeter = 50;
     // x_std_m = 1.5 m -> 3*sigma = 4.5 m (previously clamped to 1.8 m!)

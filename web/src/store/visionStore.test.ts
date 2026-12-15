@@ -244,6 +244,41 @@ function makeDummyTransport(): {
 }
 
 describe('VisionStore non-ratcheting frame age & replay isolation', () => {
+  it.each(['field', 'match'] as const)('keeps %s pose timing independent of video', (view) => {
+    const dummy = makeDummyTransport();
+    const store = createVisionStore({
+      initialMode: 'live',
+      uiThrottleMs: 0,
+      createLiveTransport: () => dummy.transport,
+    });
+    store.start();
+    try {
+      const snap = makeSnapshot([makeCamera('cam-a')]);
+      store.applySnapshot(snap, 1000);
+      store.setStreamSelection('cam-a', view);
+      const pose = {...snap.fusion, timestamp_ns: 1200000000};
+      dummy.callbacks()!.onFusion!(pose, 18, 1218);
+      expect(store.getLatestFusion()).toBe(pose);
+      expect(store.computedFusionAgeMs(1220)).toBe(20);
+      const packet = makePacket('cam-a', 1, 10);
+      packet.meta.fusion = snap.fusion;
+      store.ingestPacket(packet, 1250);
+      store.applySnapshot(snap, 1280);
+      expect(store.getLatestFusion()).toBe(pose);
+      expect(store.computedFusionAgeMs(1800)).toBe(600);
+      expect(store.computedCameraPoseAgeMs('cam-a', 22, 1800)).toBe(604);
+      dummy.callbacks()!.onFusion!({...pose, valid: false}, 0, 1801);
+      expect(store.getLatestFusion()?.valid).toBe(false);
+      store.setStreamSelection('cam-a', 'overview');
+      store.ingestPacket(makePacket('cam-a', 2, 10), 1820);
+      store.applySnapshot(snap, 1830);
+      dummy.callbacks()!.onFusion!(pose, 10, 1840);
+      expect(store.getLatestFusion()).toBe(snap.fusion);
+    } finally {
+      store.stop();
+    }
+  });
+
   it('never ratchets snapshot.cameras[].frame_age_ms or status upward and recovers immediately after a packet gap', () => {
     const dummy = makeDummyTransport();
     const store = createVisionStore({

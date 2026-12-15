@@ -1,28 +1,20 @@
-import {useEffect, useId, useRef, useState} from 'react';
-import {renderCameraCanvas} from '../render/cameraCanvas';
-import {
-  observeCanvasCssSize,
-  resolveCanvasDpr,
-  syncCanvasBackingStore,
-  type CanvasLogicalSize,
-} from '../render/canvasMetrics';
+import {useId, useRef, useState} from 'react';
+import {CameraThumbnail} from './CameraThumbnail';
+import {sourceMode} from './telemetryStatus';
 import type {VisionStore} from '../store/visionStore';
 import {
   BANDWIDTH_FAULT_RATIO,
   BANDWIDTH_WARN_RATIO,
   DEFAULT_BANDWIDTH_CAP_KBPS,
-  DEFAULT_THUMB_HEIGHT_PX,
-  DEFAULT_THUMB_WIDTH_PX,
   STALE_FRAME_THRESHOLD_MS,
   type AppSnapshot,
   type CameraConfigPatch,
   type CameraState,
 } from '../types';
 import {
-  collectCameraAlerts,
+  getCameraFeedback,
   formatFrameAge,
   getCameraStatusDisplay,
-  getPoseTrustDisplay,
   StatusBadge,
 } from './CameraFaultBanners';
 import {
@@ -46,23 +38,12 @@ interface OverviewGridProps {
   onRequestDeleteCamera: (camera: CameraState) => void;
 }
 
-// Overview thumbnail redraw throttle (~15 Hz) to keep multi-camera grid CPU/GPU load light.
-const OVERVIEW_REDRAW_INTERVAL_MS = 66;
 // Maximum inline alerts displayed per overview card before showing "+N more".
 const MAX_CARD_ALERTS_SHOWN = 2;
 // Minimum denominator for the field radio bandwidth meter.
 const MIN_BANDWIDTH_CAP_KBPS = 1000;
 const BANDWIDTH_WARN_PCT = BANDWIDTH_WARN_RATIO * 100;
 const BANDWIDTH_FAULT_PCT = BANDWIDTH_FAULT_RATIO * 100;
-
-const THUMB_OVERLAYS = {
-  showQuads: true,
-  showCornerIndices: false,
-  showTagIds: true,
-  showRejected: false,
-  showObjects: true,
-  showCrosshair: false,
-};
 
 function CameraOverviewCard({
   camera,
@@ -72,7 +53,7 @@ function CameraOverviewCard({
   onSelectCamera,
   onToggleEnabled,
   onIdentify,
-  onRequestDelete,
+  source,
 }: {
   camera: CameraState;
   fieldName: string;
@@ -81,162 +62,12 @@ function CameraOverviewCard({
   onSelectCamera: () => void;
   onToggleEnabled: () => void;
   onIdentify: () => void;
-  onRequestDelete: () => void;
+  source: ReturnType<typeof sourceMode>;
 }) {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const logicalSizeRef = useRef<CanvasLogicalSize>({
-    width: DEFAULT_THUMB_WIDTH_PX,
-    height: DEFAULT_THUMB_HEIGHT_PX,
-  });
   const ageSpanRef = useRef<HTMLSpanElement | null>(null);
-  const cameraRef = useRef<CameraState>(camera);
-  cameraRef.current = camera;
-
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d', {alpha: false});
-    if (!ctx) return;
-
-    let rafId = 0;
-    let lastDrawMs = 0;
-    const reducedMotion =
-      typeof window !== 'undefined' &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-
-    let lastAgeText = '';
-    let hasDrawnOnce = false;
-    let lastLogicalW = -1;
-    let lastLogicalH = -1;
-    let lastDpr = -1;
-    let lastPixelVersion = -1;
-    let lastBufRef: unknown = null;
-    let lastResultRef: unknown = null;
-    let lastCamRef: CameraState | null = null;
-    let lastStaleAgeKey = '';
-    let lastBufStatus: unknown = null;
-    let lastBufOsFault: unknown = null;
-    let lastBufIdentify = false;
-    let lastBufCalibrated = false;
-
-    const disconnectResize = observeCanvasCssSize(
-      canvas,
-      DEFAULT_THUMB_WIDTH_PX,
-      DEFAULT_THUMB_HEIGHT_PX,
-      DEFAULT_THUMB_WIDTH_PX,
-      DEFAULT_THUMB_HEIGHT_PX,
-      (nextSize) => {
-        logicalSizeRef.current = nextSize;
-      },
-    );
-
-    const tick = (nowMs: number) => {
-      rafId = window.requestAnimationFrame(tick);
-      // Throttle overview thumbnail repaints to ~15 Hz to keep CPU/GPU light for multi-cam grids.
-      if (nowMs - lastDrawMs < OVERVIEW_REDRAW_INTERVAL_MS) return;
-      lastDrawMs = nowMs;
-
-      const cam = cameraRef.current;
-      const ageMs = store.computedFrameAgeMs(cam.stable_key, nowMs);
-      const ageText = formatFrameAge(ageMs, cam.enabled, 1);
-
-      if (ageSpanRef.current && ageText !== lastAgeText) {
-        ageSpanRef.current.textContent = ageText;
-        lastAgeText = ageText;
-      }
-
-      const {width: logicalW, height: logicalH} = logicalSizeRef.current;
-      const dpr = resolveCanvasDpr();
-      const resized =
-        logicalW !== lastLogicalW ||
-        logicalH !== lastLogicalH ||
-        dpr !== lastDpr;
-      if (resized) {
-        syncCanvasBackingStore(canvas, ctx, logicalW, logicalH, dpr);
-      }
-
-      const buf = store.getCameraBuffer(cam.stable_key);
-      const pixelVersion = buf?.pixelVersion ?? -1;
-      const resultRef = buf?.result ?? cam.latest_result ?? null;
-      const bufStatus = buf?.status ?? null;
-      const bufOsFault = buf?.osFault ?? null;
-      const bufIdentify = Boolean(buf?.identifyActive);
-      const bufCalibrated = Boolean(buf?.calibratedForResolution);
-      const identifyActive = Boolean(cam.identify_active || bufIdentify);
-      const identifyAnimating = identifyActive && !reducedMotion;
-      const isDisconnected =
-        cam.os_fault === 'bus_dropped' ||
-        bufOsFault === 'bus_dropped' ||
-        cam.status === 'disconnected';
-      const isStale =
-        cam.enabled &&
-        !isDisconnected &&
-        (cam.status === 'stale' || ageMs > STALE_FRAME_THRESHOLD_MS);
-      const staleAgeKey = isStale || isDisconnected ? ageText : '';
-
-      const dirty =
-        !hasDrawnOnce ||
-        resized ||
-        identifyAnimating ||
-        pixelVersion !== lastPixelVersion ||
-        buf !== lastBufRef ||
-        resultRef !== lastResultRef ||
-        cam !== lastCamRef ||
-        staleAgeKey !== lastStaleAgeKey ||
-        bufStatus !== lastBufStatus ||
-        bufOsFault !== lastBufOsFault ||
-        bufIdentify !== lastBufIdentify ||
-        bufCalibrated !== lastBufCalibrated;
-
-      if (!dirty) return;
-
-      if (!resized) {
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      }
-      renderCameraCanvas(
-        ctx,
-        buf,
-        cam,
-        {
-          ...THUMB_OVERLAYS,
-          compact: true,
-          reducedMotion,
-          frameAgeMs: ageMs,
-          logicalWidth: logicalW,
-          logicalHeight: logicalH,
-        },
-        nowMs,
-      );
-
-      hasDrawnOnce = true;
-      lastLogicalW = logicalW;
-      lastLogicalH = logicalH;
-      lastDpr = dpr;
-      lastPixelVersion = pixelVersion;
-      lastBufRef = buf;
-      lastResultRef = resultRef;
-      lastCamRef = cam;
-      lastStaleAgeKey = staleAgeKey;
-      lastBufStatus = bufStatus;
-      lastBufOsFault = bufOsFault;
-      lastBufIdentify = bufIdentify;
-      lastBufCalibrated = bufCalibrated;
-    };
-
-    rafId = window.requestAnimationFrame(tick);
-    return () => {
-      window.cancelAnimationFrame(rafId);
-      disconnectResize();
-    };
-  }, [store, camera.stable_key]);
-
   const liveAgeMs = store.computedFrameAgeMs(camera.stable_key);
   const statusDisp = getCameraStatusDisplay(camera, liveAgeMs);
-  const alerts = collectCameraAlerts(camera, liveAgeMs, fieldName);
-  const poseTrust = camera.latest_result
-    ? getPoseTrustDisplay(camera.latest_result.pose_trust)
-    : {label: 'NO POSE', severity: 'neutral' as const};
-
+  const {alerts, poseTrust} = getCameraFeedback(camera, liveAgeMs, fieldName);
   const hasFault = alerts.some((a) => a.severity === 'fault');
   const hasWarn = !hasFault && alerts.length > 0;
   const cardTone = camera.identify_active
@@ -256,13 +87,15 @@ function CameraOverviewCard({
         <div className="cam-card-identity">
           <h3 className="cam-card-name">{camera.name}</h3>
           <div className="cam-card-port" title={camera.stable_key}>
-            {camera.usb_port && camera.usb_port !== camera.stable_key
-              ? `${camera.usb_port} · `
-              : ''}
-            {camera.stable_key}
+            <span className="camera-port-name">{camera.usb_port || camera.stable_key} · </span>
+            {camera.negotiated_mode.width}×{camera.negotiated_mode.height}
+            {' · '}{camera.stream.enabled ? `${Math.round(camera.estimated_bitrate_kbps)} kbps` : 'Stream paused'}
           </div>
         </div>
-        <StatusBadge severity={statusDisp.severity} label={statusDisp.label} />
+        <StatusBadge
+          severity={statusDisp.severity === 'ok' && source !== 'Live' ? 'primary' : statusDisp.severity}
+          label={statusDisp.severity === 'ok' ? source.toUpperCase() : statusDisp.label}
+        />
       </div>
 
       <button
@@ -271,16 +104,12 @@ function CameraOverviewCard({
         aria-label={`Open tuning view for ${camera.name}`}
         onClick={onSelectCamera}
       >
-        <canvas
-          ref={canvasRef}
-          className="cam-thumb-canvas"
-          aria-hidden="true"
-        />
+        <CameraThumbnail camera={camera} store={store} ageSpanRef={ageSpanRef} />
       </button>
 
       <div className="cam-card-metrics">
         <div className={`metric-cell ${modeFlagged ? 'metric-cell-warn' : ''}`}>
-          <span className="metric-label">FPS / Mode</span>
+          <span className="metric-label">Frame rate</span>
           <span className="metric-val">
             {camera.enabled ? `${camera.actual_fps.toFixed(1)} fps` : 'Disabled'}
           </span>
@@ -294,7 +123,7 @@ function CameraOverviewCard({
         </div>
 
         <div className={`metric-cell ${ageFlagged ? 'metric-cell-fault' : ''}`}>
-          <span className="metric-label">Latency / Age</span>
+          <span className="metric-label">Latency</span>
           <span className="metric-val">
             {camera.enabled ? `${camera.latency_ms.toFixed(1)} ms` : '—'}
           </span>
@@ -307,101 +136,60 @@ function CameraOverviewCard({
         </div>
 
         <div className="metric-cell">
-          <span className="metric-label">Tags &amp; Pose Trust</span>
-          <span className="metric-val">
-            {camera.visible_tag_count} {camera.visible_tag_count === 1 ? 'tag' : 'tags'}
-          </span>
-          <span className="metric-sub" title={poseTrust.label}>
-            {poseTrust.label}
-          </span>
+          <span className="metric-label">Tags</span>
+          <span className="metric-val">{camera.visible_tag_count}</span>
         </div>
-
         <div className="metric-cell">
-          <span className="metric-label">Stream / Resolution</span>
-          <span className="metric-val">
-            {camera.stream.enabled === false
-              ? 'Paused (0 kbps)'
-              : `${Math.round(camera.estimated_bitrate_kbps)} kbps`}
-          </span>
-          <span className="metric-sub">
-            Neg {camera.negotiated_mode.width}x{camera.negotiated_mode.height}
-          </span>
+          <span className="metric-label">Pose trust</span>
+          <StatusBadge {...poseTrust} />
         </div>
       </div>
 
-      {camera.persisted_offline ? (
+      {alerts.length > 0 && (
         <div className="cam-card-alerts">
-          <div className="alert-banner alert-banner-fault">
-            <span className="alert-icon">
-              <IconAlertTriangle size={14} />
-            </span>
-            <span className="alert-title">
-              Saved config preserved — plug camera back in to resume
-            </span>
-          </div>
-        </div>
-      ) : (
-        alerts.length > 0 && (
-          <div className="cam-card-alerts">
-            {alerts.slice(0, MAX_CARD_ALERTS_SHOWN).map((alert) => (
-              <div
-                key={alert.id}
-                className={`alert-banner ${
-                  alert.severity === 'fault' ? 'alert-banner-fault' : 'alert-banner-warn'
-                }`}
-              >
-                <span className="alert-icon">
-                  <IconAlertTriangle size={14} />
-                </span>
-                <span className="alert-title">{alert.title}</span>
-              </div>
-            ))}
-            {alerts.length > MAX_CARD_ALERTS_SHOWN && (
-              <span className="field-hint">
-                +{alerts.length - MAX_CARD_ALERTS_SHOWN} more alert(s) — open camera to inspect
+          {alerts.slice(0, MAX_CARD_ALERTS_SHOWN).map((alert) => (
+            <div
+              key={alert.id}
+              className={`alert-banner ${
+                alert.severity === 'fault' ? 'alert-banner-fault' : 'alert-banner-warn'
+              }`}
+            >
+              <span className="alert-icon">
+                <IconAlertTriangle size={14} />
               </span>
-            )}
-          </div>
-        )
+              <span className="alert-title">{alert.title}</span>
+            </div>
+          ))}
+          {alerts.length > MAX_CARD_ALERTS_SHOWN && (
+            <span className="field-hint">
+              +{alerts.length - MAX_CARD_ALERTS_SHOWN} more alert(s) — open camera to inspect
+            </span>
+          )}
+        </div>
       )}
 
       <div className="cam-card-footer">
-        {camera.persisted_offline ? (
-          <button
-            type="button"
-            className="btn btn-danger btn-compact"
-            disabled={disabled}
-            aria-label={`Remove saved camera ${camera.name}`}
-            onClick={onRequestDelete}
-          >
-            <IconTrash size={15} />
-            <span>Remove Saved Camera</span>
-          </button>
-        ) : (
-          <>
-            <button
-              type="button"
-              className="btn btn-compact btn-ghost"
-              disabled={disabled}
-              aria-pressed={camera.enabled}
-              aria-label={camera.enabled ? `Disable ${camera.name}` : `Enable ${camera.name}`}
-              onClick={onToggleEnabled}
-            >
-              {camera.enabled ? <IconCamera size={15} /> : <IconCameraOff size={15} />}
-              <span>{camera.enabled ? 'Enabled' : 'Disabled'}</span>
-            </button>
+        <button
+          type="button"
+          className="btn btn-compact btn-ghost"
+          disabled={disabled}
+          aria-pressed={camera.enabled}
+          aria-label={camera.enabled ? `Disable ${camera.name}` : `Enable ${camera.name}`}
+          onClick={onToggleEnabled}
+        >
+          {camera.enabled ? <IconCamera size={15} /> : <IconCameraOff size={15} />}
+          <span>{camera.enabled ? 'Enabled' : 'Disabled'}</span>
+        </button>
 
-            <button
-              type="button"
-              className="btn btn-compact btn-ghost"
-              aria-label={`Identify ${camera.name}`}
-              onClick={onIdentify}
-            >
-              <IconCrosshair size={15} />
-              <span>{camera.identify_active ? 'Identifying…' : 'Identify'}</span>
-            </button>
-          </>
-        )}
+        <button
+          type="button"
+          className="btn btn-compact btn-ghost"
+          aria-label={`Identify ${camera.name}`}
+          onClick={onIdentify}
+        >
+          <IconCrosshair size={15} />
+          <span>{camera.identify_active ? 'Identifying…' : 'Identify'}</span>
+        </button>
 
         <button
           type="button"
@@ -428,8 +216,11 @@ export function OverviewGrid({
 }: OverviewGridProps) {
   const headingId = useId();
   const [rescanBusy, setRescanBusy] = useState(false);
-  const enabledCount = snapshot.cameras.filter((c) => c.enabled && !c.persisted_offline).length;
-  const healthyCount = snapshot.cameras.filter(
+  const source = sourceMode(snapshot, store.getUiState().transportMode);
+  const cameras = snapshot.cameras.filter((c) => !c.persisted_offline);
+  const saved = snapshot.cameras.filter((c) => c.persisted_offline);
+  const enabledCount = cameras.filter((c) => c.enabled).length;
+  const healthyCount = cameras.filter(
     (c) =>
       c.enabled &&
       c.os_fault === 'none' &&
@@ -537,7 +328,7 @@ export function OverviewGrid({
         </div>
       )}
 
-      {snapshot.cameras.length === 0 ? (
+      {cameras.length === 0 ? (
         <div className="empty-state">
           <IconCameraOff size={28} />
           <p>
@@ -549,7 +340,7 @@ export function OverviewGrid({
         </div>
       ) : (
         <div className="overview-grid">
-          {snapshot.cameras.map((cam) => (
+          {cameras.map((cam) => (
             <CameraOverviewCard
               key={cam.stable_key}
               camera={cam}
@@ -561,10 +352,32 @@ export function OverviewGrid({
                 void onUpdateCameraConfig(cam.stable_key, {enabled: !cam.enabled})
               }
               onIdentify={() => void onIdentifyCamera(cam.stable_key)}
-              onRequestDelete={() => onRequestDeleteCamera(cam)}
+              source={source}
             />
           ))}
         </div>
+      )}
+      {saved.length > 0 && (
+        <details className="saved-cameras panel-disclosure">
+          <summary>Saved cameras · {saved.length} offline</summary>
+          {saved.map((cam) => (
+            <div key={cam.stable_key} className="row-between saved-camera">
+              <div>
+                <strong>{cam.name}</strong>
+                <div className="field-hint mono">{cam.stable_key}</div>
+              </div>
+              <div className="row-wrap">
+                <button type="button" className="btn btn-compact"
+                  onClick={() => onSelectCamera(cam.stable_key)}>Inspect</button>
+                <button type="button" className="btn btn-compact btn-danger"
+                  aria-label={`Remove saved camera ${cam.name}`}
+                  disabled={disabled} onClick={() => onRequestDeleteCamera(cam)}>
+                  <IconTrash size={15} /> Remove Saved Camera
+                </button>
+              </div>
+            </div>
+          ))}
+        </details>
       )}
     </section>
   );

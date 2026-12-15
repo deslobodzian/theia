@@ -151,6 +151,9 @@ constexpr int kInitialStreamQuality = 72;
 
 // Runtime WebSocket VIS2 stream delivery clamps and thumbnail sizing.
 constexpr double kThumbnailFps = 2.5;
+// Match thumbnails render at about 15 Hz in CameraThumbnail.
+constexpr int64_t kMatchThumbnailIntervalNs =
+    static_cast<int64_t>(vision::kNsPerS / kInitialStreamMaxFps);
 constexpr uint32_t kThumbnailMaxWidthPx = 320u;
 constexpr uint32_t kMinStreamWidthPx = 160u;
 constexpr uint32_t kMinStreamHeightPx = 90u;
@@ -1708,6 +1711,21 @@ void SendNonBlockingWsClose(int fd, uint16_t close_code) noexcept {
   flags |= MSG_NOSIGNAL;
 #endif
   (void)::send(fd, frame.data(), frame.size(), flags);
+}
+
+std::vector<uint8_t> EncodeFusionUpdate(const FusionSnapshot& fusion,
+                                        int64_t now_ns) {
+  // Capture timestamps live on the server's monotonic clock, not the browser's.
+  const double age_ms = fusion.timestamp_ns > 0 && now_ns > fusion.timestamp_ns
+                            ? (now_ns - fusion.timestamp_ns) * vision::kMsPerNs
+                            : 0.0;
+  const nlohmann::json msg = {
+      {"type", "fusion"}, {"age_ms", age_ms}, {"fusion", ToJson(fusion)}};
+  const auto json = msg.dump(-1, ' ', false,
+                             nlohmann::json::error_handler_t::replace);
+  return nt4::EncodeWsFrame(nt4::WsOpcode::kText,
+                            reinterpret_cast<const uint8_t*>(json.data()),
+                            json.size(), /*masked=*/false);
 }
 
 }  // namespace
@@ -3805,6 +3823,7 @@ void VisionServer::FusionAndNtLoop() {
     {
       std::lock_guard lock(config_mu_);
       latest_fusion_ = fused;
+      ++fusion_revision_;
       latest_clock_sync_ = csync;
     }
 
@@ -4414,6 +4433,7 @@ nlohmann::json VisionServer::BuildAppSnapshotJson() const {
   std::string layout_load_error_copy;
   std::string active_fault_scenario_copy;
   std::string active_fault_camera_copy;
+  double total_kbps = 0.0;
   ClockSyncSnapshot clock_sync_copy;
   FusionSnapshot fusion_copy;
   bool config_corrupt_dirty_copy = false;
@@ -4430,6 +4450,7 @@ nlohmann::json VisionServer::BuildAppSnapshotJson() const {
     layout_load_error_copy = layout_load_error_;
     active_fault_scenario_copy = active_fault_scenario_;
     active_fault_camera_copy = active_fault_camera_;
+    total_kbps = fusion_bitrate_.EstimateKbps(now_ns);
     clock_sync_copy = latest_clock_sync_;
     fusion_copy = latest_fusion_;
     config_corrupt_dirty_copy = config_corrupt_dirty_;
@@ -4457,7 +4478,6 @@ nlohmann::json VisionServer::BuildAppSnapshotJson() const {
   }
 
   nlohmann::json cameras_arr = nlohmann::json::array();
-  double total_kbps = 0.0;
   for (const auto& cam : cams) {
     auto cj = BuildCameraStateJson(cam.get(), layout_copy, now_ns);
     total_kbps += cj.value("estimated_bitrate_kbps", 0.0);
@@ -4502,6 +4522,7 @@ nlohmann::json VisionServer::BuildAppSnapshotJson() const {
       {"binary_sha256", config_.binary_sha256},
       {"gpu_available", VisionPipeline::IsGpuBackendAvailable()},
       {"demo_mode", config_.demo_mode && config_.replay_dir.empty()},
+      {"sim_mode", config_.sim_mode && config_.demo_mode && config_.replay_dir.empty()},
       {"replay_mode", !config_.replay_dir.empty()},
       {"match_lock", match_lock_copy},
       {"match_lock_unlock_requires_token", unlock_requires_token},
@@ -4805,7 +4826,7 @@ nlohmann::json VisionServer::BuildVis2MetadataJson(
 
 std::vector<uint8_t> VisionServer::BuildVis2PacketForCamera(
     CameraSlot* cam, bool is_thumb, const FieldLayout& layout_copy,
-    const FusionSnapshot& fusion_copy, double agg_video_kbps, int64_t now_ns,
+    const FusionSnapshot& fusion_copy, double stream_kbps, int64_t now_ns,
     uint64_t& seq_out, bool& has_fresh_frame_out, int quality_cap) {
   std::shared_ptr<const Frame> frame_copy;
   uint32_t src_w = 0, src_h = 0;
@@ -4814,7 +4835,7 @@ std::vector<uint8_t> VisionServer::BuildVis2PacketForCamera(
   bool send_pixels = false;
 
   nlohmann::json meta = BuildVis2MetadataJson(
-      cam, is_thumb, layout_copy, fusion_copy, agg_video_kbps, now_ns, seq_out,
+      cam, is_thumb, layout_copy, fusion_copy, stream_kbps, now_ns, seq_out,
       has_fresh_frame_out, send_pixels, frame_copy, src_w, src_h, stream_scale,
       stream_quality, quality_cap);
 
@@ -5057,8 +5078,10 @@ void VisionServer::BroadcastLoop() {
                     }
                     if (j.contains("view") && j["view"].is_string()) {
                       const auto v = j["view"].get<std::string>();
-                      if (v == "detail" || v == "overview") {
+                      if (v == "detail" || v == "overview" ||
+                          v == "field" || v == "match") {
                         c->view = v;
+                        c->last_fusion_revision = 0;
                         c->last_sent_ns.clear();
                         c->last_sent_seq.clear();
                       }
@@ -5139,8 +5162,7 @@ void VisionServer::BroadcastLoop() {
       }
     }
 
-    // 3. Stream JPEG VIS2 packets per camera with primary vs thumbnail policy
-    //    and aggregate bandwidth_cap_kbps token-bucket enforcement.
+    // 3. Pose updates and VIS2 video share the aggregate bandwidth budget.
     if (bw_cap_active) {
       if (prev_bw_refill_ns == 0) {
         prev_bw_refill_ns = now_ns;
@@ -5158,30 +5180,53 @@ void VisionServer::BroadcastLoop() {
     std::vector<std::shared_ptr<CameraSlot>> cams;
     FieldLayout layout_copy;
     FusionSnapshot fusion_copy;
+    uint64_t fusion_revision;
+    double stream_kbps;
     {
       std::lock_guard lock(config_mu_);
       cams = cameras_;
       layout_copy = layout_;
       fusion_copy = latest_fusion_;
+      fusion_revision = fusion_revision_;
+      stream_kbps = fusion_bitrate_.EstimateKbps(now_ns);
     }
+
+    // Map views need the latest solve even when camera zero's video is paused.
+    // Coalesce slow readers and serialize at most once per broadcast tick.
+    std::vector<uint8_t> fusion_ws;
+    for (auto& c : clients) {
+      if (!c || c->dead || (c->view != "field" && c->view != "match") ||
+          c->last_fusion_revision == fusion_revision) {
+        continue;
+      }
+      if (bw_cap_active && bw_tokens_bytes <= 0.0) break;
+      if (fusion_ws.empty()) {
+        fusion_ws = EncodeFusionUpdate(fusion_copy, now_ns);
+      }
+      enqueue_coalesced(*c, fusion_ws, WsClient::OutFrameKind::kFusion);
+      c->last_fusion_revision = fusion_revision;
+      if (bw_cap_active) {
+        bw_tokens_bytes -= static_cast<double>(fusion_ws.size());
+      }
+    }
+
     std::unordered_map<std::string, std::shared_ptr<CameraSlot>> cam_by_k;
     cam_by_k.reserve(cams.size());
-    double agg_video_kbps = 0.0;
     for (const auto& cam : cams) {
       cam_by_k[cam->stable_key] = cam;
       std::lock_guard lk(cam->mu);
       if (cam->config.stream.enabled) {
-        agg_video_kbps += cam->bitrate_tracker.EstimateKbps(now_ns);
+        stream_kbps += cam->bitrate_tracker.EstimateKbps(now_ns);
       }
     }
 
     int adaptive_quality_cap = 0;
     if (bw_cap_active &&
         (config_.bandwidth_cap_kbps <= kBwLowCapQualityThresholdKbps ||
-         agg_video_kbps >= config_.bandwidth_cap_kbps * kBwQualityThrottleRatio)) {
+         stream_kbps >= config_.bandwidth_cap_kbps * kBwQualityThrottleRatio)) {
       const double ratio =
-          (agg_video_kbps > 0.0)
-              ? std::clamp(config_.bandwidth_cap_kbps / agg_video_kbps,
+          (stream_kbps > 0.0)
+              ? std::clamp(config_.bandwidth_cap_kbps / stream_kbps,
                            kMinAdaptiveQualityRatio, kMaxAdaptiveQualityRatio)
               : kDefaultLowCapQualityRatio;
       adaptive_quality_cap = std::clamp(
@@ -5244,8 +5289,14 @@ void VisionServer::BroadcastLoop() {
         }
         const bool is_primary =
             (c->view == "detail" && c->selected_camera_key == cam->stable_key);
-        const int64_t interval_ns =
-            is_primary ? primary_interval_ns : thumb_interval_ns;
+        // Match feeds retain thumbnail size and quality, up to the browser's
+        // thumbnail redraw rate. Field-only clients need no faster JPEGs.
+        int64_t interval_ns = thumb_interval_ns;
+        if (is_primary) {
+          interval_ns = primary_interval_ns;
+        } else if (c->view == "match") {
+          interval_ns = std::max(primary_interval_ns, kMatchThumbnailIntervalNs);
+        }
         const int64_t last_ns = c->last_sent_ns[cam->stable_key];
         if (now_ns - last_ns < interval_ns) {
           continue;
@@ -5261,14 +5312,14 @@ void VisionServer::BroadcastLoop() {
 
         if (is_primary && !primary_built) {
           auto pkt = BuildVis2PacketForCamera(
-              cam.get(), false, layout_copy, fusion_copy, agg_video_kbps,
+              cam.get(), false, layout_copy, fusion_copy, stream_kbps,
               now_ns, primary_seq, primary_fresh, adaptive_quality_cap);
           primary_ws = nt4::EncodeWsFrame(nt4::WsOpcode::kBinary, pkt.data(),
                                           pkt.size(), false);
           primary_built = true;
         } else if (!is_primary && !thumb_built) {
           auto pkt = BuildVis2PacketForCamera(
-              cam.get(), true, layout_copy, fusion_copy, agg_video_kbps, now_ns,
+              cam.get(), true, layout_copy, fusion_copy, stream_kbps, now_ns,
               thumb_seq, thumb_fresh, adaptive_quality_cap);
           thumb_ws = nt4::EncodeWsFrame(nt4::WsOpcode::kBinary, pkt.data(),
                                         pkt.size(), false);
@@ -5318,8 +5369,11 @@ void VisionServer::BroadcastLoop() {
         if (n > 0) {
           c->tx_offset += static_cast<size_t>(n);
           c->tx_stalled_since_ns = 0;
-          if (front.kind == WsClient::OutFrameKind::kVideo &&
-              !front.camera_key.empty()) {
+          if (front.kind == WsClient::OutFrameKind::kFusion) {
+            std::lock_guard lock(config_mu_);
+            fusion_bitrate_.RecordBytes(now_ns, static_cast<size_t>(n));
+          } else if (front.kind == WsClient::OutFrameKind::kVideo &&
+                     !front.camera_key.empty()) {
             auto cit = cam_by_k.find(front.camera_key);
             if (cit != cam_by_k.end()) {
               std::lock_guard lk(cit->second->mu);

@@ -3,6 +3,7 @@ import {renderToStaticMarkup} from 'react-dom/server';
 import {describe, expect, it, vi} from 'vitest';
 import {CameraTuningView} from './components/CameraTuningView';
 import {FieldFusionView} from './components/FieldFusionView';
+import {MatchFeeds} from './components/MatchFeeds';
 import {OverviewGrid} from './components/OverviewGrid';
 import {formatLinkUpdateAge, TrustSafetyHeader} from './components/TrustSafetyHeader';
 import {createVisionStore} from './store/visionStore';
@@ -456,6 +457,83 @@ describe('Telemetry & age-update layout stability invariants', async () => {
     expect(badgeLabel).toMatch(/min-inline-size:\s*0/);
   });
 
+  function renderTuning(
+    snapshot: AppSnapshot,
+    camera: CameraState,
+    store: ReturnType<typeof createVisionStore>,
+  ) {
+    const overlays: OverlayOptions = {
+      showQuads: true,
+      showCornerIndices: false,
+      showTagIds: true,
+      showRejected: false,
+      showObjects: true,
+      showCrosshair: false,
+    };
+    return renderToStaticMarkup(
+      createElement(CameraTuningView, {
+        snapshot,
+        camera,
+        store,
+        disabled: false,
+        saving: false,
+        overlays,
+        selectedTagId: null,
+        onSelectCamera: () => {},
+        onSelectTag: () => {},
+        onToggleOverlay: () => {},
+        onUpdateConfig: async () => {},
+        onSaveConfig: async () => {},
+        onIdentify: async () => {},
+        onCaptureSnapshot: async () => {},
+        onOpenCopyDialog: () => {},
+        onCalibrateStart: async () => {},
+        onCalibrateCapture: async () => {},
+        onCalibrateSolve: async () => {},
+        onCalibrateCancel: async () => {},
+        onCalibrateDeleteSample: async () => {},
+        onCalibrateExportJson: async () => null,
+        onCalibrateImportJson: async () => null,
+      }),
+    );
+  }
+
+  it.each(['overview', 'camera', 'match'])(
+    'keeps single-tag trust in place on %s without suppressing independent alerts',
+    (view) => {
+      const camera = makeCamera();
+      const snapshot = makeSnapshot([camera]);
+      const store = createVisionStore({initialMode: 'live'});
+      const render = () => {
+        store.applySnapshot(snapshot, performance.now());
+        if (view === 'camera') return renderTuning(snapshot, camera, store);
+        if (view === 'match') return renderToStaticMarkup(createElement(MatchFeeds, {snapshot, store}));
+        return renderToStaticMarkup(createElement(OverviewGrid, {
+          snapshot, store, disabled: false, onSelectCamera: vi.fn(),
+          onUpdateCameraConfig: vi.fn(), onIdentifyCamera: vi.fn(),
+          onRescanCameras: vi.fn(), onRequestDeleteCamera: vi.fn(),
+        }));
+      };
+
+      const result = camera.latest_result!;
+      for (const single of [false, true, false, true]) {
+        result.is_single_tag = single;
+        result.pose_trust = single ? 'single_tag_low_trust' : 'multi_tag';
+        camera.visible_tag_count = result.pose.tag_count = single ? 1 : 2;
+        const html = render();
+        expect(html).not.toContain('alert-banner');
+        expect(html).not.toContain('cam-card-warn');
+        expect(html).toContain(single ? '>LOW TRUST<' : '>MULTI-TAG<');
+        if (single) expect(html).toContain('Single-Tag Pose (Low Trust)');
+      }
+
+      result.high_ambiguity_warning = true;
+      expect(render()).toContain('High Ambiguity Warning');
+      camera.extrinsics_valid = false;
+      expect(render()).toContain('Invalid Saved Camera Extrinsics');
+    },
+  );
+
   it('wires stability classes and consistent sub-second/second age formatting in rendered views', () => {
     vi.spyOn(performance, 'now').mockReturnValue(1000);
     try {
@@ -515,40 +593,7 @@ describe('Telemetry & age-update layout stability invariants', async () => {
       // Stale >= 1000 ms camera renders seconds consistently with the rAF loop (no ms <-> s flicker).
       expect(overviewHtml).toContain('2.5 s');
 
-      const overlays: OverlayOptions = {
-        showQuads: true,
-        showCornerIndices: false,
-        showTagIds: true,
-        showRejected: false,
-        showObjects: true,
-        showCrosshair: false,
-      };
-      const tuningHtml = renderToStaticMarkup(
-        createElement(CameraTuningView, {
-          snapshot,
-          camera: camStale,
-          store,
-          disabled: false,
-          saving: false,
-          overlays,
-          selectedTagId: null,
-          onSelectCamera: () => {},
-          onSelectTag: () => {},
-          onToggleOverlay: () => {},
-          onUpdateConfig: async () => {},
-          onSaveConfig: async () => {},
-          onIdentify: async () => {},
-          onCaptureSnapshot: async () => {},
-          onOpenCopyDialog: () => {},
-          onCalibrateStart: async () => {},
-          onCalibrateCapture: async () => {},
-          onCalibrateSolve: async () => {},
-          onCalibrateCancel: async () => {},
-          onCalibrateDeleteSample: async () => {},
-          onCalibrateExportJson: async () => null,
-          onCalibrateImportJson: async () => null,
-        }),
-      );
+      const tuningHtml = renderTuning(snapshot, camStale, store);
       expect(tuningHtml).toContain('telemetry-kpi-badge-slot');
       expect(tuningHtml).toContain('telemetry-age-val');
       expect(tuningHtml).toContain('2.45 s');

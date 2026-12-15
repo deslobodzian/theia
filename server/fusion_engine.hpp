@@ -80,6 +80,8 @@ struct PerCameraPoseSnapshot {
   Pose2d pose_2d{};
   Pose3d pose_3d{};
   uint32_t tag_count{0};
+  // Sightlines must follow the synchronized pose even with video paused.
+  std::vector<int32_t> visible_tag_ids;
   std::string pose_trust{"invalid"};
   double ambiguity_ratio{0.0};
   double reproj_rms_px{0.0};

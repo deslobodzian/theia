@@ -91,6 +91,9 @@ const MIN_ORIGIN_ARROW_PX = 20;
 const MAX_ORIGIN_ARROW_PX = 34;
 const FOOTER_BASELINE_OFFSET_PX = 13;
 const FOOTER_LEGEND_MIN_CANVAS_WIDTH_PX = 420;
+// Reserve space between the caption and the leftmost camera marker.
+const LEGEND_MARKER_OFFSET_PX = 10;
+const LEGEND_ITEM_GAP_PX = 16;
 const TAG_HALO_LINE_WIDTH_PRIORITY_PX = 3.2;
 const TAG_HALO_LINE_WIDTH_UNSEEN_PX = 2.6;
 const TAG_HALO_LINE_WIDTH_GRAPHIC_PRIORITY_PX = 3.6;
@@ -802,7 +805,15 @@ export function renderFieldCanvas(
   // Build seen tag sets per camera
   const seenTagIds = new Set<number>();
   const camSeenTags = new Map<string, Set<number>>();
+  const perCamPoses = fusion?.per_camera_poses ?? [];
+  for (const pose of perCamPoses) {
+    if (!Array.isArray(pose.visible_tag_ids)) continue;
+    camSeenTags.set(pose.stable_key, new Set(pose.visible_tag_ids));
+    for (const id of pose.visible_tag_ids) seenTagIds.add(id);
+  }
+  // Replay and older servers only carry tag IDs in the camera packets.
   for (const cam of cameras) {
+    if (camSeenTags.has(cam.stable_key)) continue;
     if (!cam.enabled || cam.os_fault !== 'none' || cam.status === 'disconnected') continue;
     const res = cam.latest_result;
     if (!res) continue;
@@ -816,7 +827,6 @@ export function renderFieldCanvas(
     camSeenTags.set(cam.stable_key, set);
   }
 
-  const perCamPoses = fusion?.per_camera_poses ?? [];
   const fieldTags = field?.tags ?? [];
   const fieldTagById = new Map(fieldTags.map((t) => [t.id, t]));
 
@@ -1363,13 +1373,11 @@ export function renderFieldCanvas(
   ctx.fillStyle = pal.inkSecondary;
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
-  ctx.fillText(
-    isCenterOrigin
-      ? '2027 Center origin: +X toward Blue, +Y left, +Z up'
-      : 'Blue Wall origin (legacy): +X toward Red, +Y left, +Z up',
-    marginLeft,
-    footerY,
-  );
+  const originCaption = isCenterOrigin
+    ? '2027 Center origin: +X toward Blue, +Y left, +Z up'
+    : 'Blue Wall origin (legacy): +X toward Red, +Y left, +Z up';
+  ctx.fillText(originCaption, marginLeft, footerY);
+  const captionEnd = marginLeft + ctx.measureText(originCaption).width;
 
   // Right-aligned compact camera shape+color legend in bottom bar
   if (cameras.length > 0 && cw >= FOOTER_LEGEND_MIN_CANVAS_WIDTH_PX) {
@@ -1377,19 +1385,22 @@ export function renderFieldCanvas(
     let cursorX = cw - marginRight;
     for (let i = cameras.length - 1; i >= 0; i--) {
       const cam = cameras[i];
+      // Keep original indices so shapes and colors still match the pose table.
+      if (!cam.enabled || cam.persisted_offline || cam.status === 'disconnected') continue;
       const style = getCameraVisualIdentity(i);
       const color = isDark ? style.colorDark : style.colorLight;
       const label = cam.name;
       const tw = ctx.measureText(label).width;
+      if (cursorX - tw - LEGEND_MARKER_OFFSET_PX - LEGEND_ITEM_GAP_PX < captionEnd) break;
       cursorX -= tw;
       ctx.fillStyle = pal.inkPrimary;
       ctx.textAlign = 'left';
       ctx.fillText(label, cursorX, footerY);
-      cursorX -= 10;
+      cursorX -= LEGEND_MARKER_OFFSET_PX;
       drawMarkerShape(ctx, style.shape, cursorX, footerY, 4.5);
       ctx.fillStyle = color;
       ctx.fill();
-      cursorX -= 16;
+      cursorX -= LEGEND_ITEM_GAP_PX;
     }
   }
   ctx.restore();

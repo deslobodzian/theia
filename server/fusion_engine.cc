@@ -837,6 +837,14 @@ FusionSnapshot ComputeMultiCameraFusion(
     snap.ambiguity_ratio = in.result.pose.ambiguity_ratio;
     snap.reproj_rms_px = in.result.pose.reproj_rms_px;
     snap.frame_age_ms = eff_age_ms;
+    if (in.enabled && !in.fault_active && in.capture_time_ns > 0 &&
+        eff_age_ms <= max_fresh_age_ms) {
+      for (const auto& tag : in.result.tags) {
+        if (tag.valid && layout.FindTag(tag.tag_id)) {
+          snap.visible_tag_ids.push_back(tag.tag_id);
+        }
+      }
+    }
 
     if (!in.enabled) {
       snap.included_in_fusion = false;
@@ -1417,6 +1425,7 @@ nlohmann::json ToJson(const FusionSnapshot& f) {
         {"pose_2d", Pose2dToJson(p.pose_2d)},
         {"pose_3d", Pose3dToJson(p.pose_3d)},
         {"tag_count", p.tag_count},
+        {"visible_tag_ids", p.visible_tag_ids},
         {"pose_trust", p.pose_trust},
         {"ambiguity_ratio", p.ambiguity_ratio},
         {"reproj_rms_px", p.reproj_rms_px},

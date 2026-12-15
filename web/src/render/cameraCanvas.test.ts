@@ -387,6 +387,20 @@ describe('cameraCanvas 180° extrinsics orientation (R2)', () => {
     expect(mock.texts.some((t) => t.text.startsWith('IDENTIFYING:'))).toBe(true);
   });
 
+  it('keeps tag labels compact until selected and reveals selected corner indices', () => {
+    const cam = makeTestCamera(0);
+    const labels = (selectedTagId: number | null) => {
+      const mock = createMockCanvasContext(1280, 720);
+      renderCameraCanvas(mock.ctx, undefined, cam, {
+        ...DEFAULT_OVERLAYS, showCornerIndices: false, selectedTagId, frameAgeMs: 12,
+      }, 1012);
+      return mock.texts.map((t) => t.text);
+    };
+    expect(labels(null)).toContain('#7');
+    expect(labels(7)).toContain('1');
+    expect(labels(7).some((label) => label.includes('#7') && label.includes('amb'))).toBe(true);
+  });
+
   it('hitTestCameraTag maps clicks accurately for both upright and 180°-inverted cameras (including letterboxed canvas)', () => {
     const camUpright = makeTestCamera(0);
     const camInverted = makeTestCamera(180);

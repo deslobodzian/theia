@@ -27,10 +27,16 @@ import type {
   FusionConfigPatch,
   Nt4ConfigPatch,
   OverlayOptions,
+  StreamViewMode,
   TransportMode,
 } from './types';
 
 const HTTP_STATUS_FORBIDDEN = 403;
+
+function streamView(page: ActivePage): StreamViewMode {
+  if (page === 'field' || page === 'match') return page;
+  return page === 'camera' ? 'detail' : 'overview';
+}
 
 export function parsePageFromSearch(search: string): ActivePage {
   try {
@@ -39,6 +45,7 @@ export function parsePageFromSearch(search: string): ActivePage {
       v === 'overview' ||
       v === 'camera' ||
       v === 'field' ||
+      v === 'match' ||
       v === 'recordings' ||
       v === 'setup'
     ) {
@@ -63,6 +70,7 @@ export function formatDocumentTitle(
     overview: 'Overview',
     camera: selectedCameraName ? `Camera ${selectedCameraName}` : 'Camera Tuning',
     field: 'Field & Fusion',
+    match: 'Match View',
     recordings: 'Recordings',
     setup: 'Setup & Testing',
   };
@@ -87,7 +95,7 @@ export function App() {
   const [announcement, setAnnouncement] = useState('');
   const [overlays, setOverlays] = useState<OverlayOptions>({
     showQuads: true,
-    showCornerIndices: true,
+    showCornerIndices: false,
     showTagIds: true,
     showRejected: true,
     showObjects: true,
@@ -108,8 +116,7 @@ export function App() {
 
   // Keep bandwidth-aware WebSocket stream selection in sync with active page & camera
   useEffect(() => {
-    const viewMode = activePage === 'camera' ? 'detail' : 'overview';
-    store.setStreamSelection(selectedCamera?.stable_key ?? null, viewMode);
+    store.setStreamSelection(selectedCamera?.stable_key ?? null, streamView(activePage));
   }, [store, activePage, selectedCamera?.stable_key]);
 
   // Update SPA document title on view switch (WCAG 2.4.2)
@@ -136,10 +143,7 @@ export function App() {
   const handleSwitchCamera = useCallback(
     (stableKey: string) => {
       setSelectedTagId(null);
-      store.setStreamSelection(
-        stableKey,
-        activePage === 'camera' ? 'detail' : 'overview',
-      );
+      store.setStreamSelection(stableKey, streamView(activePage));
     },
     [store, activePage],
   );
@@ -519,8 +523,9 @@ export function App() {
             onCalibrateExportJson={handleExportCalibrationJson}
             onCalibrateImportJson={handleImportCalibrationJson}
           />
-        ) : activePage === 'field' ? (
+        ) : activePage === 'field' || activePage === 'match' ? (
           <FieldFusionView
+            matchView={activePage === 'match'}
             snapshot={snapshot}
             store={store}
             selectedCameraKey={selectedCamera?.stable_key ?? null}

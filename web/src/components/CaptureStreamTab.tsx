@@ -262,6 +262,7 @@ export const CaptureStreamTab = memo(function CaptureStreamTab({
           </div>
         )}
 
+        <hr className="control-divider" />
         {!camera.capabilities.manual_gain_supported ? (
           <p className="field-hint">
             Sensor gain is driver-managed (auto) on this device.

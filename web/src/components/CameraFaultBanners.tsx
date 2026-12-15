@@ -307,12 +307,29 @@ export function collectCameraAlerts(
         id: 'single_tag',
         severity: 'warn',
         title: 'Single-Tag Pose (Low Trust)',
-        detail: 'Only one tag is visible. Multi-tag PnP is significantly more accurate and immune to pose ambiguity.',
+        detail: 'Only one tag contributed to this pose. A second tag can help resolve pose ambiguity.',
       });
     }
   }
 
   return alerts;
+}
+
+// Tag count can change every frame. Keep low trust in the existing telemetry
+// slot so the preview stays put, while independent alerts still get banners.
+export function getCameraFeedback(cam: CameraState, liveAgeMs: number, fieldName: string) {
+  const alerts = collectCameraAlerts(cam, liveAgeMs, fieldName);
+  const singleTag = alerts.find((alert) => alert.id === 'single_tag');
+  const trust = getPoseTrustDisplay(cam.latest_result?.pose_trust ?? 'invalid');
+  if (!singleTag) return {alerts, poseTrust: {...trust, title: trust.label}};
+  return {
+    alerts: alerts.filter((alert) => alert !== singleTag),
+    poseTrust: {
+      severity: singleTag.severity,
+      label: 'LOW TRUST',
+      title: `${singleTag.title}. ${singleTag.detail}`,
+    },
+  };
 }
 
 export function StatusBadge({

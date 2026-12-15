@@ -23,15 +23,15 @@ import {
 import {CalibrationTab} from './CalibrationTab';
 import {
   CameraFaultBanners,
-  collectCameraAlerts,
+  getCameraFeedback,
   formatFrameAge,
   getCameraStatusDisplay,
-  getPoseTrustDisplay,
   StatusBadge,
 } from './CameraFaultBanners';
 import {CaptureStreamTab} from './CaptureStreamTab';
 import {DetectionTab} from './DetectionTab';
 import {IconCamera, IconCrosshair} from './Icons';
+import {sourceMode} from './telemetryStatus';
 import {TagsTable} from './TagsTable';
 import {TransformTab} from './TransformTab';
 
@@ -40,6 +40,15 @@ const MIN_VIEWPORT_WIDTH_PX = 640;
 const MIN_VIEWPORT_HEIGHT_PX = 360;
 const FALLBACK_VIEWPORT_WIDTH_PX = 960;
 const FALLBACK_VIEWPORT_HEIGHT_PX = 540;
+
+const CLEAN_OVERLAYS: OverlayOptions = {
+  showQuads: false,
+  showTagIds: false,
+  showCornerIndices: false,
+  showRejected: false,
+  showObjects: false,
+  showCrosshair: false,
+};
 
 type ControlTabId = 'capture' | 'detection' | 'transform' | 'calibration';
 
@@ -111,6 +120,33 @@ export function CameraTuningView({
   const headingId = useId();
   const [activeTab, setActiveTab] = useState<ControlTabId>('capture');
   const [snapBusy, setSnapBusy] = useState(false);
+  const [clean, setClean] = useState(false);
+  const [fullscreen, setFullscreen] = useState(false);
+  const stageRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const sync = () => setFullscreen(Boolean(document.fullscreenElement));
+    const escape = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape' && !document.fullscreenElement) setFullscreen(false);
+    };
+    document.addEventListener('fullscreenchange', sync);
+    document.addEventListener('keydown', escape);
+    return () => {
+      document.removeEventListener('fullscreenchange', sync);
+      document.removeEventListener('keydown', escape);
+    };
+  }, []);
+
+  async function toggleFullscreen() {
+    if (fullscreen) {
+      if (document.fullscreenElement) await document.exitFullscreen();
+      setFullscreen(false);
+      return;
+    }
+    // Browsers without element fullscreen can still expand to the viewport.
+    setFullscreen(true);
+    await stageRef.current?.requestFullscreen?.().catch(() => {});
+  }
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const logicalSizeRef = useRef<CanvasLogicalSize>({
@@ -129,9 +165,9 @@ export function CameraTuningView({
   const cameraRef = useRef<CameraState | null>(camera);
   cameraRef.current = camera;
   const overlaysRef = useRef<OverlayOptions>(overlays);
-  overlaysRef.current = overlays;
+  overlaysRef.current = clean ? CLEAN_OVERLAYS : overlays;
   const selectedTagRef = useRef<number | null>(selectedTagId);
-  selectedTagRef.current = selectedTagId;
+  selectedTagRef.current = clean ? null : selectedTagId;
 
   useEffect(() => {
     if (!camera) return;
@@ -279,7 +315,7 @@ export function CameraTuningView({
 
   function handleCanvasClick(ev: MouseEvent<HTMLCanvasElement>) {
     const canvas = canvasRef.current;
-    if (!canvas || !camera) return;
+    if (!canvas || !camera || clean) return;
     const rect = canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
     const {width: logicalW, height: logicalH} = logicalSizeRef.current;
@@ -365,10 +401,7 @@ export function CameraTuningView({
   }
 
   const liveAgeMs = store.computedFrameAgeMs(camera.stable_key);
-  const alerts = collectCameraAlerts(camera, liveAgeMs, snapshot.field.name);
-  const poseTrust = camera.latest_result
-    ? getPoseTrustDisplay(camera.latest_result.pose_trust)
-    : {label: 'NO POSE', severity: 'neutral' as const};
+  const {alerts, poseTrust} = getCameraFeedback(camera, liveAgeMs, snapshot.field.name);
   const fpsWarn = camera.mode_mismatch || camera.fps_degraded;
   const ageFault = camera.enabled && liveAgeMs > STALE_FRAME_THRESHOLD_MS;
 
@@ -385,7 +418,7 @@ export function CameraTuningView({
       <div className="camera-workspace">
         {/* Left Stage: Inline Switcher + Live Video + 5-KPI Hairline Bar + Inline Overlays */}
         <div className="camera-stage">
-          <div className="panel panel-tight camera-stage-panel">
+          <div ref={stageRef} className="panel panel-tight camera-stage-panel" data-fullscreen={fullscreen}>
             <div className="panel-header camera-stage-header">
               <div className="row-wrap">
                 <div
@@ -393,7 +426,8 @@ export function CameraTuningView({
                   role="group"
                   aria-label="Switch active camera"
                 >
-                  {snapshot.cameras.map((cam) => {
+                  {snapshot.cameras.filter((cam) => !cam.persisted_offline ||
+                    cam.stable_key === camera.stable_key).map((cam) => {
                     const camAge = store.computedFrameAgeMs(cam.stable_key);
                     const st = getCameraStatusDisplay(cam, camAge);
                     const isActive = cam.stable_key === camera.stable_key;
@@ -418,8 +452,8 @@ export function CameraTuningView({
                     );
                   })}
                 </div>
-                <span className="field-hint mono">
-                  {camera.negotiated_mode.width}&times;{camera.negotiated_mode.height} · {camera.active_backend}
+                <span className="field-hint" title={`${camera.negotiated_mode.width}×${camera.negotiated_mode.height} · ${camera.active_backend}`}>
+                  {sourceMode(snapshot, store.getUiState().transportMode)}
                 </span>
               </div>
 
@@ -457,7 +491,7 @@ export function CameraTuningView({
                 ref={canvasRef}
                 className="viewport-canvas"
                 role="img"
-                aria-label={`Live grayscale camera stream and AprilTag overlays for ${camera.name}`}
+                aria-label={`Grayscale camera stream for ${camera.name}`}
                 onClick={handleCanvasClick}
               />
             </div>
@@ -527,11 +561,7 @@ export function CameraTuningView({
               <div className="telemetry-kpi">
                 <span className="kpi-focal-label">Pose Trust</span>
                 <div className="telemetry-kpi-badge-slot">
-                  <StatusBadge
-                    severity={poseTrust.severity}
-                    label={poseTrust.label}
-                    title={poseTrust.label}
-                  />
+                  <StatusBadge {...poseTrust} />
                 </div>
                 <span className="metric-sub">
                   {camera.visible_tag_count} valid tag(s)
@@ -545,11 +575,13 @@ export function CameraTuningView({
               role="group"
               aria-label="Canvas overlay toggles"
             >
-              {(
+              <button type="button" className="btn btn-compact" aria-pressed={clean}
+                onClick={() => setClean(!clean)}>Clean View</button>
+              {!clean && (
                 [
                   ['showQuads', 'Quads'],
                   ['showTagIds', 'Tag IDs'],
-                  ['showCornerIndices', 'Corners'],
+                  ['showCornerIndices', 'All corners'],
                   ['showRejected', 'Rejected'],
                   ['showObjects', 'Objects'],
                   ['showCrosshair', 'Crosshair'],
@@ -565,6 +597,10 @@ export function CameraTuningView({
                   <span>{label}</span>
                 </label>
               ))}
+              <button type="button" className="btn btn-compact fullscreen-button"
+                aria-pressed={fullscreen} onClick={() => void toggleFullscreen()}>
+                {fullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
+              </button>
             </div>
           </div>
         </div>

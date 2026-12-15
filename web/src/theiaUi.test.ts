@@ -250,6 +250,7 @@ describe('Theia branding, routing, and export naming', () => {
   });
 
   it('supports ?view=setup routing alongside all existing views', () => {
+    expect(parsePageFromSearch('?view=match')).toBe('match');
     expect(parsePageFromSearch('?view=setup')).toBe('setup');
     expect(parsePageFromSearch('?view=overview')).toBe('overview');
     expect(parsePageFromSearch('?view=camera')).toBe('camera');
@@ -372,6 +373,17 @@ describe('Decluttered TrustSafetyHeader & safety banners', () => {
     expect(activeSimHtml).toContain('trust-badge-demo');
     expect(activeSimHtml).toContain('Sim Pose (Robot NT4)');
     expect(activeSimHtml).toContain('SIMULATED (--sim)');
+
+    const waitingSimHtml = renderHeader(makeSnapshot({
+      demo_mode: true,
+      sim_mode: true,
+      config_warnings: ['Missing extrinsics'],
+      nt4: {...baseNt4, connected: false, sim_pose_active: false},
+    }));
+    expect(waitingSimHtml).toContain('Waiting for robot pose');
+    expect(waitingSimHtml).not.toContain('--demo');
+    expect(waitingSimHtml).toContain('Diagnostics');
+    expect(waitingSimHtml).toContain('Missing extrinsics');
 
     const waitingDemoHtml = renderHeader(
       makeSnapshot({
@@ -959,6 +971,8 @@ describe('UI Visual Audit Fixes: Workspace, Pit-First Forms, Field Cockpit, Tag 
       }),
     );
 
+    expect(html).toContain('Clean View');
+    expect(html).toContain('Fullscreen');
     expect(html).toContain('class="camera-workspace"');
     expect(html).toContain('class="camera-stage-switcher"');
     expect(html).not.toContain('class="cam-switcher"');
@@ -996,6 +1010,49 @@ describe('UI Visual Audit Fixes: Workspace, Pit-First Forms, Field Cockpit, Tag 
     expect(html).not.toMatch(/<details[^>]*\bopen\b/);
     // Duplicate Identify button removed (lives in CameraTuningView video header)
     expect(html).not.toContain('Identify Camera');
+  });
+
+  it('keeps saved cameras separate and shows the actual source on healthy streams', () => {
+    const cam = makeCamera();
+    const saved = makeCamera({stable_key: 'saved', name: 'Desk', persisted_offline: true});
+    const snapshot = makeSnapshot({demo_mode: true, sim_mode: true, cameras: [saved, cam]});
+    const store = createVisionStore({initialMode: 'live'});
+    store.applySnapshot(snapshot, performance.now());
+    const html = renderToStaticMarkup(createElement(OverviewGrid, {
+      snapshot, store, disabled: false, onSelectCamera: vi.fn(),
+      onUpdateCameraConfig: vi.fn(), onIdentifyCamera: vi.fn(),
+      onRescanCameras: vi.fn(), onRequestDeleteCamera: vi.fn(),
+    }));
+    expect(html).toContain('>SIMULATION<');
+    expect(html).not.toContain('>LIVE<');
+    expect(html).toMatch(/front-left[\s\S]*<details[^>]*>[\s\S]*Saved cameras[\s\S]*Desk/);
+    expect(html.match(/<canvas/g)).toHaveLength(1);
+  });
+
+  it('shows field, pose quality and camera feeds without configuration in Match View', () => {
+    const snapshot = makeSnapshot();
+    const store = createVisionStore({initialMode: 'live'});
+    store.applySnapshot(snapshot, performance.now());
+    const render = () => renderToStaticMarkup(createElement(FieldFusionView, {
+      snapshot, store, matchView: true, selectedCameraKey: null, selectedTagId: null,
+      onSelectCamera: vi.fn(), onOpenSetup: vi.fn(),
+    }));
+    const html = render();
+    expect(html).toContain('Single camera');
+    expect(html).toContain('cam-thumb-canvas');
+    expect(html).toContain('field-canvas');
+    expect(html).not.toContain('Configure Field');
+    expect(html).not.toContain('Identify');
+    expect(html).not.toContain('Tune');
+    snapshot.clock_sync.spread_ms = 75;
+    expect(render()).toContain('Check clock sync');
+    snapshot.clock_sync.spread_ms = 0;
+    vi.spyOn(store, 'computedFusionAgeMs').mockReturnValue(600);
+    expect(render()).toContain('Stale pose');
+    snapshot.fusion.valid = false;
+    expect(render()).toContain('No valid pose');
+    snapshot.fusion.disagreement_alert = true;
+    expect(render()).toContain('CAMERAS DISAGREE');
   });
 
   it('renders FieldFusionView in asymmetric .field-cockpit with 2x2 KPIs and without duplicated WPILib Blue Origin header text', () => {
@@ -1165,6 +1222,17 @@ describe('UI Visual Audit Fixes: Workspace, Pit-First Forms, Field Cockpit, Tag 
       reproj_rms_px: 0.2,
       frame_age_ms: 12,
     }));
+
+    const legend = makeCtx();
+    renderFieldCanvas(legend.ctx, FIELD_2026_REBUILT, agreeingFusion, [
+      ...cams,
+      makeCamera({stable_key: 'saved', name: 'Saved', persisted_offline: true}),
+      makeCamera({stable_key: 'disabled', name: 'Disabled', enabled: false}),
+    ], 1000);
+    const names = legend.drawnTexts.filter((t) => t.y > 440).map((t) => t.text);
+    expect(names).toContain('front-right');
+    expect(names).not.toContain('Saved');
+    expect(names).not.toContain('Disabled');
 
     const agree = makeCtx();
     renderFieldCanvas(agree.ctx, FIELD_2026_REBUILT, agreeingFusion, cams, 1000);

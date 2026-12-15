@@ -657,6 +657,7 @@ TEST(CliArgsTest, SimFlagConfiguresSyntheticModeWithForcedNt4AndDefaults) {
         << err;
     EXPECT_TRUE(err.empty());
     EXPECT_TRUE(cfg.demo_mode);
+    EXPECT_TRUE(cfg.sim_mode);
     EXPECT_TRUE(cfg.replay_dir.empty());
     EXPECT_TRUE(cfg.camera_device.empty());
     EXPECT_TRUE(cfg.nt4_config.enabled);

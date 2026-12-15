@@ -96,6 +96,8 @@ struct ServerConfig {
   std::filesystem::path config_path;  // Empty -> DefaultConfigPath()
   bool load_persisted_config{true};
   bool demo_mode{true};
+  // --sim requests robot-driven synthetic cameras even before a pose arrives.
+  bool sim_mode{false};
   int demo_camera_count{kDefaultDemoCameraCount};
   std::string camera_device;  // Empty in demo mode (or enumerate all live cams)
   std::string camera_name{"front-left"};
@@ -191,6 +193,7 @@ class VisionServer {
       kState = 1,
       kHeartbeat = 2,
       kPong = 3,
+      kFusion = 4,
     };
 
     struct OutFrame {
@@ -201,7 +204,8 @@ class VisionServer {
 
     int fd{-1};
     std::string selected_camera_key;
-    std::string view{"overview"};  // "overview" | "detail"
+    std::string view{"overview"};
+    uint64_t last_fusion_revision{0};
     std::vector<uint8_t> rx_buf;
     std::unordered_map<std::string, int64_t> last_sent_ns;
     std::unordered_map<std::string, uint64_t> last_sent_seq;
@@ -424,6 +428,8 @@ class VisionServer {
   std::string active_fault_camera_;
   FaultBackup fault_backup_;
   FusionSnapshot latest_fusion_;
+  uint64_t fusion_revision_{0};
+  RollingBitrateTracker fusion_bitrate_;
   ClockSyncSnapshot latest_clock_sync_;
 
   std::mutex ws_mu_;

@@ -109,20 +109,21 @@ export interface VisionUiState {
   selectedCameraKey: string | null;
   activeView: StreamViewMode;
   isMatchLocked: boolean;
-  /** Monotonic counter bumped on ~6 Hz telemetry refresh or immediate state change */
+  /** Monotonic counter bumped on throttled telemetry refresh or immediate state change */
   revision: number;
 }
 
 export interface VisionStoreOptions {
   initialMode?: TransportMode;
   liveOptions?: LiveTransportOptions;
-  /** Throttle interval in ms for low-rate React telemetry updates (default 165ms ≈ 6 Hz). */
+  /** Throttle interval in ms for low-rate React telemetry updates (overrides per-view defaults). */
   uiThrottleMs?: number;
   createLiveTransport?: () => VisionTransport;
   createReplayTransport?: () => VisionTransport | Promise<VisionTransport>;
 }
 
 // UI telemetry throttle, staleness watchdogs, and reusable buffer sizing.
+const MAP_UI_THROTTLE_MS = 66; // ~15 Hz for readouts. Canvas consumes each solve directly.
 const DEFAULT_UI_THROTTLE_MS = 165; // ~6 Hz cap on React telemetry re-renders
 const STALE_WATCHDOG_INTERVAL_MS = 500; // Watchdog cadence to tick HUD ages if all packets halt
 const LINK_SILENCE_TICK_MS = 1000; // Live link silence before watchdog forces a UI age tick
@@ -143,7 +144,7 @@ function detectInitialModeFromUrl(): TransportMode {
 }
 
 export class VisionStore {
-  private readonly uiThrottleMs: number;
+  private readonly uiThrottleMs?: number;
   private readonly createLive: () => VisionTransport;
   private readonly createReplay: () => VisionTransport | Promise<VisionTransport>;
 
@@ -168,6 +169,8 @@ export class VisionStore {
   /** High-rate latest fusion & truth — read directly by fieldCanvas in rAF! */
   private latestFusion: FusionState | null = null;
   private lastFusionLocalMs = 0;
+  // Null until a dedicated map update arrives (older servers only send VIS2).
+  private fusionAgeAtReceiptMs: number | null = null;
   private latestTruth: Pose2d | undefined = undefined;
   private latestTotalBandwidthKbps: number | null = null;
 
@@ -180,7 +183,7 @@ export class VisionStore {
   private cachedUiState: VisionUiState;
 
   constructor(options: VisionStoreOptions = {}) {
-    this.uiThrottleMs = options.uiThrottleMs ?? DEFAULT_UI_THROTTLE_MS;
+    this.uiThrottleMs = options.uiThrottleMs;
     this.transportMode = options.initialMode ?? detectInitialModeFromUrl();
     this.createLive =
       options.createLiveTransport ??
@@ -231,7 +234,9 @@ export class VisionStore {
     if (this.throttleTimer !== null) return;
     const now = performance.now();
     const elapsed = now - this.lastUiNotifyMs;
-    const delay = Math.max(0, this.uiThrottleMs - elapsed);
+    const mapView = this.activeView === 'field' || this.activeView === 'match';
+    const throttleMs = this.uiThrottleMs ?? (mapView ? MAP_UI_THROTTLE_MS : DEFAULT_UI_THROTTLE_MS);
+    const delay = Math.max(0, throttleMs - elapsed);
 
     const flush = () => {
       this.throttleTimer = null;
@@ -250,7 +255,7 @@ export class VisionStore {
 
   /**
    * Projects lightweight telemetry (FPS, latency, detections, fusion) from mutable buffers
-   * into the throttled UI snapshot at ~6 Hz. Pixel arrays are NEVER placed in React state,
+   * into the throttled UI snapshot. Pixel arrays are NEVER placed in React state,
    * and server-reported frame_age_ms / status are NEVER mutated or ratcheted upward.
    */
   private mergeHighRateTelemetryIntoSnapshot(nowMs = performance.now()): void {
@@ -286,7 +291,7 @@ export class VisionStore {
     }
   }
 
-  /** Subscribe for React useSyncExternalStore (fires at <= ~6 Hz for frames, immediate for config/state). */
+  /** Subscribe for React useSyncExternalStore (throttled for frames, immediate for config/state). */
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
     return () => {
@@ -442,6 +447,7 @@ export class VisionStore {
     this.lastUpdateLocalMs = null;
     this.lastSnapshotLocalMs = 0;
     this.lastFusionLocalMs = 0;
+    this.fusionAgeAtReceiptMs = null;
     this.disposeAllBuffers();
     this.latestFusion = null;
     this.latestTruth = undefined;
@@ -460,11 +466,21 @@ export class VisionStore {
     t.start({
       onSnapshot: (snap) => this.applySnapshot(snap),
       onPacket: (pkt) => this.ingestPacket(pkt),
+      onFusion: (fusion, ageMs, localMs) => {
+        if (this.activeView !== 'field' && this.activeView !== 'match') return;
+        this.latestFusion = fusion;
+        this.latestTruth = fusion.truth;
+        this.lastUpdateLocalMs = localMs;
+        this.lastFusionLocalMs = localMs;
+        this.fusionAgeAtReceiptMs = ageMs;
+        this.scheduleThrottledUiNotify();
+      },
       onLinkActivity: (localMs) => {
         this.lastUpdateLocalMs = localMs;
       },
       onConnectionChange: (state) => {
         if (this.connectionState !== state) {
+          if (state === 'connected') this.fusionAgeAtReceiptMs = null;
           this.connectionState = state;
           this.notifyListenersImmediate();
         }
@@ -515,6 +531,7 @@ export class VisionStore {
       this.selectedCameraKey !== stableKey || this.activeView !== view;
     this.selectedCameraKey = stableKey;
     this.activeView = view;
+    if (view !== 'field' && view !== 'match') this.fusionAgeAtReceiptMs = null;
     this.transport?.setStreamSelection(stableKey, view);
     if (changed) {
       this.notifyListenersImmediate();
@@ -568,7 +585,10 @@ export class VisionStore {
     this.snapshot = normalizedSnap;
     this.lastSnapshotLocalMs = nowMs;
     this.lastUpdateLocalMs = nowMs;
-    if (normalizedSnap.fusion) {
+    // HTTP state and thumbnail responses can lag behind the live pose.
+    if (this.fusionAgeAtReceiptMs !== null && this.latestFusion) {
+      normalizedSnap.fusion = this.latestFusion;
+    } else if (normalizedSnap.fusion) {
       this.latestFusion = normalizedSnap.fusion;
       this.lastFusionLocalMs = nowMs;
       if (normalizedSnap.fusion.truth) {
@@ -627,7 +647,7 @@ export class VisionStore {
 
   /**
    * Ingests a high-rate VIS2 binary packet directly into pre-allocated mutable memory.
-   * Zero React allocations on the hot path; throttles UI metadata updates to ~6 Hz.
+   * Zero React allocations on the hot path; throttles UI metadata updates per view.
    */
   ingestPacket(pkt: Vis2Packet, nowMs = performance.now()): void {
     const key = pkt.meta.stable_key;
@@ -767,11 +787,11 @@ export class VisionStore {
     this.lastUpdateLocalMs = nowMs;
     buf.result = pkt.meta.result;
 
-    if (pkt.meta.fusion) {
+    if (this.fusionAgeAtReceiptMs === null && pkt.meta.fusion) {
       this.latestFusion = pkt.meta.fusion;
       this.lastFusionLocalMs = nowMs;
     }
-    if (pkt.meta.truth) {
+    if (this.fusionAgeAtReceiptMs === null && pkt.meta.truth) {
       this.latestTruth = pkt.meta.truth;
     }
     if (pkt.meta.total_bandwidth_kbps !== undefined) {
@@ -802,10 +822,21 @@ export class VisionStore {
     return Math.max(0, nowMs - this.lastUpdateLocalMs);
   }
 
+  /** The synchronized solve can select a different frame than the preview. */
+  computedCameraPoseAgeMs(key: string, frameAgeMs: number, nowMs = performance.now()): number {
+    return this.fusionAgeAtReceiptMs === null
+      ? this.computedFrameAgeMs(key, nowMs)
+      : frameAgeMs + Math.max(0, nowMs - this.lastFusionLocalMs);
+  }
+
   /** Computes monotonic fused pose age in milliseconds for FieldCanvas staleness veil. */
   computedFusionAgeMs(nowMs = performance.now()): number {
     const fusion = this.getLatestFusion();
     if (!fusion || !fusion.valid) return 0;
+
+    if (this.fusionAgeAtReceiptMs !== null) {
+      return this.fusionAgeAtReceiptMs + Math.max(0, nowMs - this.lastFusionLocalMs);
+    }
 
     const keys = fusion.contributing_camera_keys;
     if (keys && keys.length > 0 && this.snapshot) {
@@ -1132,7 +1163,7 @@ export function createVisionStore(options?: VisionStoreOptions): VisionStore {
 export const visionStore = new VisionStore();
 
 /**
- * React hook returning the throttled (~6 Hz + immediate on state/config change) UI snapshot.
+ * React hook returning the throttled (immediate on state/config change) UI snapshot.
  * High-rate video pixels never enter React state.
  */
 export function useVisionSnapshot(store: VisionStore = visionStore): VisionUiState {

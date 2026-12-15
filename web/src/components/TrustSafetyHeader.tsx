@@ -1,4 +1,5 @@
 import {useEffect, useId, useRef, useState, type FormEvent} from 'react';
+import {clockNeedsAttention, nt4Status, sourceMode} from './telemetryStatus';
 import {
   FAULT_SCENARIOS,
   MS_PER_S,
@@ -16,6 +17,7 @@ import {
   IconAlertTriangle,
   IconArchive,
   IconClock,
+  IconCrosshair,
   IconGrid,
   IconLock,
   IconMap,
@@ -33,8 +35,7 @@ import {
   IconXOctagon,
 } from './Icons';
 
-// Header health warning thresholds for inter-camera clock spread and live link silence.
-const CLOCK_SPREAD_WARN_MS = 50;
+// Highlight a silent vision server even if its socket has not closed.
 const LINK_SILENCE_WARN_MS = 2000;
 // Promote long link-silence age readouts (>= 10 s) to seconds so string length stays <= 23 ch.
 const LINK_AGE_SECONDS_PROMOTE_MS = 10_000;
@@ -50,7 +51,7 @@ export function formatLinkUpdateAge(ageMs: number | null): string {
   return `last update ${roundedMs} ms ago`;
 }
 
-export type ActivePage = 'overview' | 'camera' | 'field' | 'recordings' | 'setup';
+export type ActivePage = 'overview' | 'camera' | 'field' | 'match' | 'recordings' | 'setup';
 
 export interface MatchLockAttemptResult {
   ok: boolean;
@@ -345,28 +346,15 @@ export function TrustSafetyHeader({
       : null;
 
   const thermalSev = health ? formatThermalSeverity(health.thermal_state) : 'neutral';
-  const clockSev = !clock
-    ? 'neutral'
-    : !clock.shared_clock || Boolean(clock.warning) || clock.spread_ms > CLOCK_SPREAD_WARN_MS
-      ? 'warn'
-      : 'ok';
-
-  const nt4ClockWaiting = Boolean(
-    nt4?.enabled && nt4?.connected && nt4?.clock_synced === false,
-  );
-  const nt4Publishing = Boolean(nt4?.connected && nt4?.publishing_active);
-  const simPoseActive = Boolean(snapshot?.demo_mode && nt4?.sim_pose_active);
-  const nt4Sev: 'ok' | 'warn' | 'fault' | 'neutral' = !nt4
-    ? 'neutral'
-    : !nt4.enabled
-      ? 'neutral'
-      : nt4ClockWaiting
-        ? 'warn'
-        : nt4.connected && nt4.publishing_active
-          ? 'ok'
-          : nt4.connected
-            ? 'warn'
-            : 'fault';
+  const clockSev = !clock ? 'neutral' : clockNeedsAttention(clock) ? 'warn' : 'ok';
+  const ntStatus = nt4Status(nt4);
+  const source = snapshot && sourceMode(snapshot, transportMode);
+  const simPoseActive = source === 'Simulation' && nt4?.sim_pose_active;
+  const [expanded, setExpanded] = useState(false);
+  const diagnosticsId = useId();
+  const ntIssue = ntStatus.severity === 'fault' || ntStatus.severity === 'warn';
+  const issueCount = (snapshot?.config_warnings?.length ?? 0) + (ntIssue ? 1 : 0);
+  const monitoring = activePage === 'match';
   const lastUpdateAgeMs =
     transportMode === 'live' && lastUpdateLocalMs !== null
       ? Math.max(0, Math.round(performance.now() - lastUpdateLocalMs))
@@ -401,7 +389,18 @@ export function TrustSafetyHeader({
             onClick={() => onSelectPage('overview')}
           >
             <IconGrid size={14} />
+            <span className="short-nav">Rig</span>
             <span>Overview</span>
+          </button>
+          <button
+            type="button"
+            className={`nav-btn ${monitoring ? 'nav-btn-active' : ''}`}
+            aria-current={monitoring ? 'page' : undefined}
+            onClick={() => onSelectPage('match')}
+          >
+            <IconCrosshair size={14} />
+            <span className="short-nav">Match</span>
+            <span>Match View</span>
           </button>
           <button
             type="button"
@@ -410,7 +409,8 @@ export function TrustSafetyHeader({
             onClick={() => onSelectPage('camera')}
           >
             <IconSliders size={14} />
-            <span>Camera{selectedCameraName ? `: ${selectedCameraName}` : ''}</span>
+            <span className="short-nav">Camera</span>
+            <span title={selectedCameraName ?? undefined}>Camera</span>
           </button>
           <button
             type="button"
@@ -419,6 +419,7 @@ export function TrustSafetyHeader({
             onClick={() => onSelectPage('field')}
           >
             <IconMap size={14} />
+            <span className="short-nav">Field</span>
             <span>Field &amp; Fusion</span>
           </button>
           <button
@@ -428,6 +429,7 @@ export function TrustSafetyHeader({
             onClick={() => onSelectPage('recordings')}
           >
             <IconArchive size={14} />
+            <span className="short-nav">Shots</span>
             <span>
               Recordings ({snapshot?.recording.frames_written ?? 0})
             </span>
@@ -439,34 +441,39 @@ export function TrustSafetyHeader({
             onClick={() => onSelectPage('setup')}
           >
             <IconSettings size={14} />
+            <span className="short-nav">Setup</span>
             <span>Setup &amp; Testing</span>
           </button>
         </nav>
 
         <div className="header-controls">
-          <button
-            type="button"
-            className={`btn-save ${unsaved ? 'btn-save-dirty' : 'btn-save-clean'}`}
-            aria-label="Save to Mac mini"
-            title={
-              unsaved
-                ? 'Unsaved changes in RAM — click to Save to Mac mini'
-                : 'All changes saved to Mac mini'
-            }
-            disabled={!snapshot || isLocked || saving || !unsaved}
-            onClick={() => void onSaveConfig()}
-          >
-            <span
-              className={`status-dot ${
-                unsaved ? 'status-dot-warn status-dot-pulse' : 'status-dot-ok'
-              }`}
-              aria-hidden="true"
-            />
-            {unsaved && <IconSave size={13} />}
-            <span className="trust-badge-persistence">
-              {saving ? 'Saving…' : unsaved ? 'Save' : 'Saved'}
-            </span>
-          </button>
+          {monitoring ? (
+            unsaved && <StatusBadge severity="warn" label="Unsaved" />
+          ) : (
+            <button
+              type="button"
+              className={`btn-save ${unsaved ? 'btn-save-dirty' : 'btn-save-clean'}`}
+              aria-label="Save to Mac mini"
+              title={
+                unsaved
+                  ? 'Unsaved changes in RAM — click to Save to Mac mini'
+                  : 'All changes saved to Mac mini'
+              }
+              disabled={!snapshot || isLocked || saving || !unsaved}
+              onClick={() => void onSaveConfig()}
+            >
+              <span
+                className={`status-dot ${
+                  unsaved ? 'status-dot-warn status-dot-pulse' : 'status-dot-ok'
+                }`}
+                aria-hidden="true"
+              />
+              {unsaved && <IconSave size={13} />}
+              <span className="trust-badge-persistence">
+                {saving ? 'Saving…' : unsaved ? 'Save' : 'Saved'}
+              </span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -492,7 +499,21 @@ export function TrustSafetyHeader({
       </div>
 
       {/* Row 2 (32px): Single-Line Quiet Status Telemetry Strip */}
-      <div className="trust-strip" aria-label="System trust and safety telemetry">
+      <div className="trust-strip" aria-label="System trust and safety telemetry" data-expanded={expanded}>
+        {(source === 'Demo' || source === 'Simulation') && (
+          <div className="source-indicator" role="status">
+            <StatusBadge
+              className="trust-badge-demo"
+              severity={source === 'Simulation' && !simPoseActive ? 'warn' : 'primary'}
+              title={source === 'Simulation'
+                ? 'SIMULATED (--sim) · Synthetic cameras'
+                : 'SIMULATED (--demo) · Synthetic cameras'}
+              label={source === 'Demo' ? 'Demo · Synthetic cameras' : simPoseActive
+                ? 'Simulation · Sim Pose (Robot NT4)'
+                : 'Simulation · Waiting for robot pose'}
+            />
+          </div>
+        )}
         {/* Link Liveness */}
         <div
           className="trust-cell trust-cell-link"
@@ -509,7 +530,7 @@ export function TrustSafetyHeader({
               transportMode === 'replay'
                 ? 'SIM REPLAY'
                 : connectionState === 'connected'
-                  ? 'Connected'
+                  ? linkSev === 'warn' ? 'Server delayed' : 'Server online'
                   : connectionState === 'reconnecting'
                     ? 'Reconnecting'
                     : connectionState === 'connecting'
@@ -532,6 +553,7 @@ export function TrustSafetyHeader({
         {/* Thermal Health (OS/Process uptime in tooltip & Setup Diagnostics) */}
         <div
           className="trust-cell trust-cell-thermal"
+          data-severity={thermalSev}
           title={
             health
               ? `OS uptime ${formatDuration(health.os_uptime_s)} · Process uptime ${formatDuration(health.process_uptime_s)}`
@@ -561,23 +583,7 @@ export function TrustSafetyHeader({
         >
           {nt4?.connected ? <IconWifi size={12} /> : <IconWifiOff size={12} />}
           <span className="trust-cell-label">NT4</span>
-          <StatusBadge
-            className="trust-badge-nt4"
-            severity={nt4Sev}
-            label={
-              !nt4
-                ? 'Waiting'
-                : !nt4.enabled
-                  ? 'Disabled'
-                  : nt4ClockWaiting
-                    ? 'Wait Sync'
-                    : nt4.connected
-                      ? nt4Publishing
-                        ? 'Synced'
-                        : 'No Pub'
-                      : 'Offline'
-            }
-          />
+          <StatusBadge className="trust-badge-nt4" {...ntStatus} />
           {nt4?.enabled && nt4.resolved_address && (
             <span className="trust-cell-mono trust-nt4-addr">
               {nt4.resolved_address}
@@ -588,6 +594,7 @@ export function TrustSafetyHeader({
         {/* Clock Sync */}
         <div
           className="trust-cell trust-cell-clock"
+          data-severity={clockSev}
           title={
             clock
               ? `${clock.clock_domain} clock · inter-camera spread ${clock.spread_ms.toFixed(1)} ms`
@@ -626,6 +633,59 @@ export function TrustSafetyHeader({
             </span>
           </div>
         )}
+        <button
+          type="button"
+          className="diagnostics-toggle"
+          data-warning={issueCount > 0}
+          aria-expanded={expanded}
+          aria-controls={diagnosticsId}
+          onClick={() => setExpanded(!expanded)}
+        >
+          {issueCount > 0 && <IconAlertTriangle size={14} />}
+          Diagnostics{issueCount > 0 ? ` (${issueCount})` : ''}
+          <span aria-hidden="true">{expanded ? '▴' : '▾'}</span>
+        </button>
+      </div>
+      <div id={diagnosticsId} hidden={!expanded}>
+        {/* NT4 Disconnected / Waiting for RTT Clock Sync / Wrong Team Warning Banner */}
+        {nt4 && ntIssue && (
+          <div className="global-banner global-banner-warn" role="alert">
+            <div className="banner-lead">
+              <IconAlertTriangle size={14} />
+              <span>
+                {nt4.connected && nt4.clock_synced === false
+                  ? `Waiting for NT4 RTT clock sync (${nt4.resolved_address}) — poses are gated until Mac mini <-> roboRIO timestamp offset stabilizes.`
+                  : `NT4 ${!nt4.connected ? 'DISCONNECTED' : nt4.publishing_active ? 'WARNING' : 'NOT PUBLISHING'} (${nt4.resolved_address}${
+                      nt4.team_number > 0 ? `, Team ${nt4.team_number}` : ''
+                    }): ${
+                      nt4.warning ||
+                      'Robot code is offline or wrong team number configured. Poses are NOT reaching the roboRIO.'
+                    }`}
+              </span>
+            </div>
+            <button
+              type="button"
+              className="btn btn-compact"
+              onClick={() => onSelectPage('setup')}
+            >
+              Check NT4 Settings
+            </button>
+          </div>
+        )}
+
+        {snapshot?.config_warnings && snapshot.config_warnings.length > 0 && (
+          <div className="global-banner global-banner-warn" role="alert">
+            <div className="banner-lead">
+              <IconAlertTriangle size={14} />
+              <span>
+                CONFIG WARNING{snapshot.config_warnings.length > 1 ? 'S' : ''} —{' '}
+                {snapshot.config_warnings.join(' · ')}
+              </span>
+            </div>
+          </div>
+        )}
+
+        {!issueCount && <div className="diagnostics-empty">No NT4 or configuration warnings.</div>}
       </div>
 
       {/* Slim Compact Alert Bars (shown ONLY when active — zero duplication) */}
@@ -658,26 +718,6 @@ export function TrustSafetyHeader({
         </div>
       )}
 
-      {snapshot?.demo_mode === true && transportMode !== 'replay' && (
-        <div className="global-banner global-banner-warn" role="alert">
-          <div className="banner-lead">
-            <StatusBadge
-              className="trust-badge-demo"
-              severity="warn"
-              label={simPoseActive ? 'SIMULATED (--sim)' : 'SIMULATED (--demo)'}
-            />
-            <span>
-              {simPoseActive
-                ? 'Synthetic cameras driven by inbound NT4 robot pose (NOT live robot hardware)'
-                : 'Synthetic camera & field telemetry active (NOT live robot hardware)'}
-            </span>
-          </div>
-          {simPoseActive && (
-            <StatusBadge severity="ok" label="Sim Pose (Robot NT4)" />
-          )}
-        </div>
-      )}
-
       {activeFault !== 'none' && (
         <div className="global-banner global-banner-warn" role="alert">
           <div className="banner-lead">
@@ -688,14 +728,14 @@ export function TrustSafetyHeader({
               {activeFaultCameraName ? ` (${activeFaultCameraName})` : ''}
             </span>
           </div>
-          <button
+          {!monitoring && <button
             type="button"
             className="btn btn-compact"
             disabled={isLocked}
             onClick={() => void onTriggerFault('none')}
           >
             Clear Fault
-          </button>
+          </button>}
         </div>
       )}
 
@@ -732,34 +772,6 @@ export function TrustSafetyHeader({
         </div>
       )}
 
-      {/* NT4 Disconnected / Waiting for RTT Clock Sync / Wrong Team Warning Banner */}
-      {nt4 &&
-        nt4.enabled &&
-        (!nt4.connected || !nt4.publishing_active || nt4ClockWaiting || nt4.warning) && (
-        <div className="global-banner global-banner-warn" role="alert">
-          <div className="banner-lead">
-            <IconAlertTriangle size={14} />
-            <span>
-              {nt4ClockWaiting
-                ? `Waiting for NT4 RTT clock sync (${nt4.resolved_address}) — poses are gated until Mac mini <-> roboRIO timestamp offset stabilizes.`
-                : `NT4 ${nt4.connected ? 'NOT PUBLISHING' : 'DISCONNECTED'} (${nt4.resolved_address}${
-                    nt4.team_number > 0 ? `, Team ${nt4.team_number}` : ''
-                  }): ${
-                    nt4.warning ||
-                    'Robot code is offline or wrong team number configured. Poses are NOT reaching the roboRIO.'
-                  }`}
-            </span>
-          </div>
-          <button
-            type="button"
-            className="btn btn-compact"
-            onClick={() => onSelectPage('setup')}
-          >
-            Check NT4 Settings
-          </button>
-        </div>
-      )}
-
       {/* Startup Config / Layout Load Fault Banners */}
       {snapshot?.config_load_error && (
         <div className="global-banner global-banner-fault" role="alert">
@@ -781,18 +793,6 @@ export function TrustSafetyHeader({
           </div>
         </div>
       )}
-      {snapshot?.config_warnings && snapshot.config_warnings.length > 0 && (
-        <div className="global-banner global-banner-warn" role="alert">
-          <div className="banner-lead">
-            <IconAlertTriangle size={14} />
-            <span>
-              CONFIG WARNING{snapshot.config_warnings.length > 1 ? 'S' : ''} —{' '}
-              {snapshot.config_warnings.join(' · ')}
-            </span>
-          </div>
-        </div>
-      )}
-
       {/* Live Server Connection State Banner */}
       {transportMode === 'live' && connectionState !== 'connected' && (
         <div className="global-banner global-banner-fault" role="alert">

@@ -441,6 +441,8 @@ TEST(VisionServerTest, MultiCamJpegVis2PersistenceHotplugAndFaults) {
 
   ASSERT_EQ(state["cameras"].size(), 2u);
   EXPECT_TRUE(state["demo_mode"].get<bool>());
+  ASSERT_TRUE(state.contains("sim_mode"));
+  EXPECT_FALSE(state.at("sim_mode").get<bool>());
   EXPECT_FALSE(state.contains("demo_objects_enabled"));
   for (const auto& cam : state["cameras"]) {
     ASSERT_FALSE(cam["latest_result"].is_null());
@@ -746,6 +748,34 @@ TEST(VisionServerTest, MultiCamJpegVis2PersistenceHotplugAndFaults) {
                                       key0))["estimated_bitrate_kbps"]
                          .get<double>(),
                      0.0);
+    // Both map views must keep receiving poses when camera zero has no video.
+    for (const std::string view : {"field", "match"}) {
+      const auto request = nlohmann::json{{"view", view}}.dump();
+      const auto frame = nt4::EncodeWsFrame(
+          nt4::WsOpcode::kText,
+          reinterpret_cast<const uint8_t*>(request.data()), request.size(),
+          /*masked=*/true);
+      ASSERT_EQ(::send(ws_fd, frame.data(), frame.size(), 0),
+                static_cast<ssize_t>(frame.size()));
+      int updates = 0;
+      for (int attempt = 0; attempt < 12 && updates < 2; ++attempt) {
+        fake_now_ns.fetch_add(500'000'000LL, std::memory_order_acq_rel);
+        const ssize_t n = ::recv(ws_fd, tmp, sizeof(tmp), 0);
+        ASSERT_GT(n, 0);
+        raw.insert(raw.end(), tmp, tmp + n);
+        nt4::WsFrame wf;
+        while (nt4::TryDecodeWsFrame(raw, wf)) {
+          if (wf.opcode != nt4::WsOpcode::kText) continue;
+          const auto msg = nlohmann::json::parse(wf.payload);
+          if (msg.value("type", "") != "fusion") continue;
+          EXPECT_TRUE(msg.at("fusion").at("valid").is_boolean());
+          EXPECT_GE(msg.at("age_ms").get<double>(), 0.0);
+          ++updates;
+        }
+      }
+      EXPECT_GE(updates, 2) << view;
+    }
+
     ASSERT_EQ(DoHttp(port, "POST", "/api/cameras/" + key0 + "/config",
                      R"({"stream":{"enabled":true}})")
                   .status,

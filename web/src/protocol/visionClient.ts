@@ -1,5 +1,6 @@
 import {
   decodeVis2Packet,
+  isFusionState,
   DEFAULT_HTTP_PORT,
   DEG_TO_RAD,
   RAD_TO_DEG,
@@ -14,6 +15,7 @@ import {
   type FaultScenarioId,
   type FieldLayoutRequest,
   type FusionConfigPatch,
+  type FusionState,
   type ImportCalibrationResponse,
   type Nt4ConfigPatch,
   type RecordedEntry,
@@ -59,6 +61,7 @@ export class TransportError extends Error {
 export interface VisionTransportCallbacks {
   onSnapshot: (snapshot: AppSnapshot) => void;
   onPacket: (packet: Vis2Packet) => void;
+  onFusion?: (fusion: FusionState, ageMs: number, localMs: number) => void;
   onConnectionChange: (state: ConnectionState) => void;
   onLinkActivity?: (localMs: number) => void;
   onError?: (error: Error) => void;
@@ -325,10 +328,17 @@ export class LiveVisionTransport implements VisionTransport {
           const msg = raw as {
             type?: string;
             timestamp_ms?: number;
+            age_ms?: number;
+            fusion?: unknown;
             snapshot?: AppSnapshot;
           };
           if (msg.type === 'heartbeat') {
             this.callbacks?.onLinkActivity?.(now);
+          } else if (
+            msg.type === 'fusion' && typeof msg.age_ms === 'number' &&
+            Number.isFinite(msg.age_ms) && msg.age_ms >= 0 && isFusionState(msg.fusion)
+          ) {
+            this.callbacks?.onFusion?.(msg.fusion, msg.age_ms, now);
           } else if (msg.type === 'state' && msg.snapshot && typeof msg.snapshot === 'object') {
             this.callbacks?.onLinkActivity?.(now);
             this.callbacks?.onSnapshot(msg.snapshot);

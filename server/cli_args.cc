@@ -450,6 +450,9 @@ CliParseStatus ParseServerArgs(std::span<const char* const> args,
     return CliParseStatus::kError;
   }
 
+  if (saw_sim || saw_demo || saw_live || saw_camera || saw_replay) {
+    parsed.sim_mode = saw_sim;
+  }
   *out_cfg = std::move(parsed);
   return CliParseStatus::kOk;
 }

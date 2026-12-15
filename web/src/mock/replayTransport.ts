@@ -1701,7 +1701,9 @@ export class ReplayVisionTransport implements VisionTransport {
 
       const isPrimary =
         this.viewMode === 'detail' && this.selectedCameraKey === s.stable_key;
-      const targetStreamFps = isPrimary
+      // Replay synthesizes the poses and video together on each camera tick.
+      const mapView = this.viewMode === 'match' || this.viewMode === 'field';
+      const targetStreamFps = isPrimary || mapView
         ? Math.min(PRIMARY_MAX_STREAM_FPS, Math.max(PRIMARY_MIN_STREAM_FPS, s.stream.max_fps))
         : THUMB_STREAM_FPS;
       const intervalMs = MS_PER_S / targetStreamFps;

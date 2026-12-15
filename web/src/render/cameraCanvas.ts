@@ -1068,7 +1068,7 @@ function drawTagOverlay(
 
   // Corner indices 0..3 (detail mode)
   ctx.setLineDash([]);
-  if (options.showCornerIndices && !compact) {
+  if ((options.showCornerIndices || isSelected) && !compact) {
     const pts: [number, number][] = [
       [p0x, p0y],
       [p1x, p1y],
@@ -1129,7 +1129,7 @@ function drawTagOverlay(
 
     const rangeStr = Number.isFinite(tag.range_m) ? tag.range_m.toFixed(2) : '—';
     const ambStr = Number.isFinite(tag.ambiguity) ? tag.ambiguity.toFixed(2) : '—';
-    const mainLabel = compact
+    const mainLabel = compact || !isSelected
       ? `#${tag.tag_id}`
       : `#${tag.tag_id}  ${rangeStr} m  amb ${ambStr}`;
 
@@ -1141,7 +1141,7 @@ function drawTagOverlay(
       mainBg,
       '#FFFFFF',
       mainBorder,
-      compact ? 11 : 12,
+      compact || !isSelected ? 11 : 12,
       MONO_FONT,
       videoRect,
       placedLabelRects,
