@@ -30,6 +30,7 @@ import {
   IconSettings,
   IconXOctagon,
 } from './Icons';
+import {useStabilizedAlerts} from './uiStability';
 
 interface FieldFusionViewProps {
   matchView?: boolean;
@@ -88,6 +89,69 @@ function detectDocumentDarkTheme(): boolean {
   return window.matchMedia('(prefers-color-scheme: dark)').matches;
 }
 
+export interface ContributingCameraSlot {
+  key: string;
+  name: string;
+  active: boolean;
+}
+
+/**
+ * Keeps every enabled camera in a permanent, stable-order slot so cameras
+ * joining or leaving fusion never add/remove badges or shift the side panel.
+ */
+export function buildContributingCameraSlots(
+  cameras: readonly AppSnapshot['cameras'][number][],
+  fusion: AppSnapshot['fusion'],
+): ContributingCameraSlot[] {
+  const activeKeySet = new Set(fusion.contributing_camera_keys ?? []);
+  const activeNameSet = new Set(fusion.contributing_cameras ?? []);
+  const hasKeyParity =
+    activeKeySet.size > 0 && activeKeySet.size === activeNameSet.size;
+  const seenKeys = new Set<string>();
+  const seenNames = new Set<string>();
+  const slots: ContributingCameraSlot[] = [];
+
+  for (const cam of cameras) {
+    if (cam.persisted_offline || !cam.enabled) continue;
+    seenKeys.add(cam.stable_key);
+    seenNames.add(cam.name);
+    const active =
+      activeNameSet.size > 0 &&
+      (hasKeyParity
+        ? activeKeySet.has(cam.stable_key)
+        : activeNameSet.has(cam.name));
+    slots.push({key: cam.stable_key, name: cam.name, active});
+  }
+
+  for (const pcp of fusion.per_camera_poses) {
+    if (seenKeys.has(pcp.stable_key)) continue;
+    seenKeys.add(pcp.stable_key);
+    seenNames.add(pcp.name);
+    const active =
+      activeNameSet.size > 0 &&
+      (pcp.included_in_fusion ||
+        (hasKeyParity
+          ? activeKeySet.has(pcp.stable_key)
+          : activeNameSet.has(pcp.name)));
+    slots.push({key: pcp.stable_key, name: pcp.name, active});
+  }
+
+  for (const name of fusion.contributing_cameras) {
+    if (seenNames.has(name)) continue;
+    seenNames.add(name);
+    slots.push({key: `name:${name}`, name, active: true});
+  }
+
+  return slots;
+}
+
+interface FieldOverlayAlert {
+  id: 'disagreement' | 'unknown_tags';
+  kind: 'disagreement' | 'unknown_tags';
+  title: string;
+  detail: string;
+}
+
 export function FieldFusionView({
   matchView = false,
   snapshot,
@@ -112,6 +176,7 @@ export function FieldFusionView({
   const [showCovariance, setShowCovariance] = useState(true);
   const [showCameraPoses, setShowCameraPoses] = useState(true);
   const [graphicLoadTick, setGraphicLoadTick] = useState(0);
+  const [alertsCollapsed, setAlertsCollapsed] = useState(false);
 
   const graphicAvailable = hasBundledFieldGraphic(snapshot.field);
 
@@ -296,50 +361,43 @@ export function FieldFusionView({
   const camIndexByKey = new Map<string, number>();
   snapshot.cameras.forEach((c, i) => camIndexByKey.set(c.stable_key, i));
 
+  const liveFieldAlerts: FieldOverlayAlert[] = [];
+  if (fusion.disagreement_alert) {
+    liveFieldAlerts.push({
+      id: 'disagreement',
+      kind: 'disagreement',
+      title: `CAMERAS DISAGREE ON ROBOT POSE — Spread ${fusion.max_disagreement_m.toFixed(2)} m / ${fusion.max_disagreement_deg.toFixed(1)} deg (Threshold ${fusion.disagreement_threshold_m.toFixed(2)} m / ${fusion.disagreement_threshold_deg.toFixed(1)} deg)`,
+      detail:
+        'At least two active cameras disagree on robot field position. Inspect camera extrinsics (especially Pitch/Yaw sign), verify USB ports were not swapped, and check camera mount rigidity.',
+    });
+  }
+  if (allUnknownTags.length > 0) {
+    liveFieldAlerts.push({
+      id: 'unknown_tags',
+      kind: 'unknown_tags',
+      title: `WRONG FIELD LAYOUT DETECTED — Unknown Tag IDs Seen: ${allUnknownTags.map((id) => `#${id}`).join(', ')}`,
+      detail: `These AprilTags are not defined in “${snapshot.field.name}”. Select the matching official FRC field layout or upload your custom WPILib field JSON in Setup & Testing.`,
+    });
+  }
+  const visibleFieldAlerts = useStabilizedAlerts(
+    liveFieldAlerts,
+    snapshot.field.name,
+  );
+  const contributingSlots = buildContributingCameraSlots(
+    snapshot.cameras,
+    fusion,
+  );
+  const contributingCount = fusion.contributing_cameras.length;
+  const totalCameraSlots = Math.max(contributingSlots.length, contributingCount);
+  const orderedPerCameraPoses = [...fusion.per_camera_poses].sort((a, b) => {
+    const aIdx = camIndexByKey.get(a.stable_key) ?? Number.MAX_SAFE_INTEGER;
+    const bIdx = camIndexByKey.get(b.stable_key) ?? Number.MAX_SAFE_INTEGER;
+    if (aIdx !== bIdx) return aIdx - bIdx;
+    return a.name.localeCompare(b.name);
+  });
+
   return (
     <section className="stack-md" aria-labelledby={headingId}>
-      {/* Bold Disagreement Alert */}
-      {fusion.disagreement_alert && (
-        <div className="alert-banner alert-banner-fault" role="alert">
-          <span className="alert-icon">
-            <IconXOctagon size={20} />
-          </span>
-          <div className="alert-body">
-            <span className="alert-title">
-              CAMERAS DISAGREE ON ROBOT POSE — Spread {fusion.max_disagreement_m.toFixed(2)} m / {fusion.max_disagreement_deg.toFixed(1)} deg (Threshold {fusion.disagreement_threshold_m.toFixed(2)} m / {fusion.disagreement_threshold_deg.toFixed(1)} deg)
-            </span>
-            <p className="alert-detail">
-              At least two active cameras disagree on robot field position. Inspect camera extrinsics (especially Pitch/Yaw sign), verify USB ports were not swapped, and check camera mount rigidity.
-            </p>
-          </div>
-        </div>
-      )}
-
-      {/* Unknown Tags / Wrong Field Layout Alert */}
-      {allUnknownTags.length > 0 && (
-        <div className="alert-banner alert-banner-fault" role="alert">
-          <span className="alert-icon">
-            <IconAlertTriangle size={20} />
-          </span>
-          <div className="alert-body">
-            <span className="alert-title">
-              WRONG FIELD LAYOUT DETECTED — Unknown Tag IDs Seen: {allUnknownTags.map((id) => `#${id}`).join(', ')}
-            </span>
-            <p className="alert-detail">
-              These AprilTags are not defined in &ldquo;{snapshot.field.name}&rdquo;. Select the matching official FRC field layout or upload your custom WPILib field JSON in Setup &amp; Testing.
-            </p>
-          </div>
-          {!matchView && <button
-            type="button"
-            className="btn btn-compact"
-            onClick={onOpenSetup}
-          >
-            <IconSettings size={14} />
-            <span>Configure Field / NT4</span>
-          </button>}
-        </div>
-      )}
-
       {/* Asymmetric 2-Column Field & Fusion Cockpit */}
       <div className={matchView ? 'match-layout' : 'field-cockpit'}>
         {/* Left Primary Column: Proportional 2D Field Map */}
@@ -379,11 +437,73 @@ export function FieldFusionView({
               role="img"
               aria-label={`Top-down FRC field map showing fused robot pose and per-camera poses on ${snapshot.field.name}`}
             />
+            {/* Non-flow alert overlay keeps field map, KPIs, overlays, and pose table vertically pinned */}
+            {visibleFieldAlerts.length > 0 && (
+              <div
+                className="viewport-alert-overlay"
+                data-collapsed={alertsCollapsed}
+              >
+                {alertsCollapsed ? (
+                  <button
+                    type="button"
+                    className="viewport-alert-pill viewport-alert-pill-fault"
+                    aria-expanded={false}
+                    onClick={() => setAlertsCollapsed(false)}
+                  >
+                    <IconXOctagon size={14} />
+                    <span>
+                      {visibleFieldAlerts.length}{' '}
+                      {visibleFieldAlerts.length === 1 ? 'Alert' : 'Alerts'}
+                    </span>
+                  </button>
+                ) : (
+                  <div className="viewport-alert-sheet">
+                    <div className="alert-stack" role="alert" aria-live="polite">
+                      {visibleFieldAlerts.map((alert) => (
+                        <div key={alert.id} className="alert-banner alert-banner-fault">
+                          <span className="alert-icon">
+                            {alert.kind === 'disagreement' ? (
+                              <IconXOctagon size={20} />
+                            ) : (
+                              <IconAlertTriangle size={20} />
+                            )}
+                          </span>
+                          <div className="alert-body">
+                            <span className="alert-title">{alert.title}</span>
+                            <p className="alert-detail">{alert.detail}</p>
+                          </div>
+                          {alert.kind === 'unknown_tags' && !matchView && (
+                            <button
+                              type="button"
+                              className="btn btn-compact"
+                              onClick={onOpenSetup}
+                            >
+                              <IconSettings size={14} />
+                              <span>Configure Field / NT4</span>
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-compact viewport-alert-collapse-btn"
+                      aria-expanded={true}
+                      aria-label="Hide field alert banners"
+                      title="Collapse alerts to a compact corner pill"
+                      onClick={() => setAlertsCollapsed(true)}
+                    >
+                      Hide
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
-          <div className="row-between">
+          <div className="row-between field-map-footer">
             <div className="row-wrap">
-              {fusion.valid && (
+              {fusion.valid ? (
                 <StatusBadge
                   className="field-pose-age-badge"
                   severity={fusedStale ? 'fault' : 'ok'}
@@ -392,6 +512,12 @@ export function FieldFusionView({
                       ? `Pose Stale (${formatFrameAge(fusedAgeMs, true, 1)})`
                       : `Pose Age ${formatFrameAge(fusedAgeMs, true, 1)}`
                   }
+                />
+              ) : (
+                <StatusBadge
+                  className="field-pose-age-badge"
+                  severity="neutral"
+                  label="Pose Age —"
                 />
               )}
             </div>
@@ -411,9 +537,9 @@ export function FieldFusionView({
         {/* Keep pose quality visible independently of the camera table. */}
         <div className="stack-md field-cockpit-side">
           <div className="panel panel-tight">
-            <div className="row-between">
+            <div className="row-between field-fused-header">
               <h3 className="panel-heading">Fused pose</h3>
-              <StatusBadge {...poseStatus} />
+              <StatusBadge className="field-pose-status-badge" {...poseStatus} />
             </div>
             <div
               className="telemetry-bar telemetry-bar-2x2"
@@ -473,14 +599,35 @@ export function FieldFusionView({
               </div>
             </div>
 
-            <div className="row-wrap">
-              <span className="section-subheading">Contributing cameras:</span>
-              {fusion.contributing_cameras.length > 0 ? (
-                fusion.contributing_cameras.map((name) => (
-                  <StatusBadge key={name} severity="ok" label={name} />
-                ))
-              ) : (
-                <StatusBadge severity="fault" label="None contributing" />
+            <div className="field-contributing-section">
+              <div className="row-between field-contributing-header">
+                <span className="section-subheading">Contributing cameras</span>
+                <StatusBadge
+                  className="field-contributing-summary"
+                  severity={contributingCount > 0 ? 'ok' : 'fault'}
+                  label={
+                    contributingCount > 0
+                      ? `${contributingCount} / ${totalCameraSlots} active`
+                      : 'None contributing'
+                  }
+                />
+              </div>
+              {contributingSlots.length > 0 && (
+                <div className="field-contributing-grid">
+                  {contributingSlots.map((slot) => (
+                    <StatusBadge
+                      key={slot.key}
+                      className="field-contributing-chip"
+                      severity={slot.active ? 'ok' : 'neutral'}
+                      label={slot.name}
+                      title={
+                        slot.active
+                          ? `${slot.name} is contributing to fused pose`
+                          : `${slot.name} is currently not contributing to fused pose`
+                      }
+                    />
+                  ))}
+                </div>
               )}
             </div>
           </div>
@@ -559,7 +706,7 @@ export function FieldFusionView({
               tabIndex={0}
               role="region"
               aria-labelledby={perCamTableId}
-              className="table-wrapper"
+              className="table-wrapper pose-table-wrapper"
             >
               <table className="data-table data-table-responsive field-poses-table">
                 <caption className="visually-hidden">
@@ -577,14 +724,14 @@ export function FieldFusionView({
                   </tr>
                 </thead>
                 <tbody>
-                  {fusion.per_camera_poses.length === 0 ? (
+                  {orderedPerCameraPoses.length === 0 ? (
                     <tr>
                       <td colSpan={7} className="text-muted">
                         No camera pose estimates available yet.
                       </td>
                     </tr>
                   ) : (
-                    fusion.per_camera_poses.map((pcp, idx) => {
+                    orderedPerCameraPoses.map((pcp, idx) => {
                       const camIdx = camIndexByKey.get(pcp.stable_key) ?? idx;
                       const idStyle = getCameraVisualIdentity(camIdx);
                       const color = isDark ? idStyle.colorDark : idStyle.colorLight;
@@ -634,7 +781,7 @@ export function FieldFusionView({
                             </span>
                           </td>
                           <td data-label="Age" className="mono col-age-ms">
-                            {Math.round(age)} ms
+                            {formatFrameAge(age, true, 1)}
                           </td>
                           <td data-label="Fusion" className="col-fusion">
                             {pcp.included_in_fusion ? (

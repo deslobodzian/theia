@@ -350,11 +350,13 @@ export function StatusBadge({
       }
       title={title}
     >
-      {severity === 'ok' && (
-        <span className="status-dot status-dot-ok" aria-hidden="true" />
-      )}
-      {severity === 'warn' && <IconAlertTriangle size={12} />}
-      {severity === 'fault' && <IconXOctagon size={12} />}
+      <span className="badge-indicator" aria-hidden="true">
+        {(severity === 'ok' || severity === 'neutral' || severity === 'primary') && (
+          <span className={`status-dot status-dot-${severity}`} />
+        )}
+        {severity === 'warn' && <IconAlertTriangle size={12} />}
+        {severity === 'fault' && <IconXOctagon size={12} />}
+      </span>
       <span className="badge-label">{label}</span>
     </span>
   );

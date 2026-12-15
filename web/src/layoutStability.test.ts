@@ -5,6 +5,7 @@ import {CameraTuningView} from './components/CameraTuningView';
 import {FieldFusionView} from './components/FieldFusionView';
 import {MatchFeeds} from './components/MatchFeeds';
 import {OverviewGrid} from './components/OverviewGrid';
+import {TagsTable} from './components/TagsTable';
 import {formatLinkUpdateAge, TrustSafetyHeader} from './components/TrustSafetyHeader';
 import {createVisionStore} from './store/visionStore';
 import type {AppSnapshot, CameraState, OverlayOptions} from './types';
@@ -762,5 +763,362 @@ describe('Telemetry & age-update layout stability invariants', async () => {
     expect(overviewHtml).toContain('Rescan USB Cameras');
     expect(overviewHtml).toContain('cam-card-tune-btn');
     expect(overviewHtml).not.toMatch(/class="[^"]*btn-primary[^"]*"[^>]*>[\s\S]*?Tune/);
+  });
+
+  it('keeps Camera page warnings out of document flow so appearing/clearing alerts never shift the workspace', () => {
+    // 1. CSS invariants: alert overlay is position: absolute inside .viewport-frame,
+    //    passes canvas clicks through, contains scroll, and desktop stage header never wraps.
+    const viewportFrame = getBaseDeclarations(rules, '.viewport-frame');
+    expect(viewportFrame).toMatch(/position:\s*relative/);
+
+    const overlay = getBaseDeclarations(rules, '.viewport-alert-overlay');
+    expect(overlay).toMatch(/position:\s*absolute/);
+    expect(overlay).toMatch(/pointer-events:\s*none/);
+    expect(overlay).toMatch(/overscroll-behavior:\s*contain/);
+
+    const overlayStack = getBaseDeclarations(rules, '.viewport-alert-sheet > .alert-stack');
+    expect(overlayStack).toMatch(/pointer-events:\s*auto/);
+
+    const stageHeader = getBaseDeclarations(rules, '.camera-stage-header');
+    expect(stageHeader).toMatch(/flex-wrap:\s*nowrap/);
+
+    const stageLead = getBaseDeclarations(rules, '.camera-stage-header-lead');
+    expect(stageLead).toMatch(/min-inline-size:\s*0/);
+    expect(stageLead).toMatch(/flex-wrap:\s*nowrap/);
+
+    // 2. DOM invariants: when alerts appear on CameraTuningView, ZERO alert-banner
+    //    elements render before .camera-workspace; they render strictly inside
+    //    .viewport-frame > .viewport-alert-overlay with a collapse control.
+    const camera = makeCamera();
+    camera.latest_result!.high_ambiguity_warning = true;
+    camera.fps_degraded = true;
+    const snapshot = makeSnapshot([camera]);
+    const store = createVisionStore({initialMode: 'live'});
+    store.applySnapshot(snapshot, 1000);
+
+    const htmlWithAlerts = renderTuning(snapshot, camera, store);
+    const workspaceIdx = htmlWithAlerts.indexOf('class="camera-workspace"');
+    const viewportIdx = htmlWithAlerts.indexOf('class="viewport-frame"');
+    const overlayIdx = htmlWithAlerts.indexOf('class="viewport-alert-overlay"');
+    const alertIdx = htmlWithAlerts.indexOf('alert-banner');
+    const telemetryIdx = htmlWithAlerts.indexOf('class="telemetry-bar');
+
+    expect(workspaceIdx).toBeGreaterThan(-1);
+    expect(viewportIdx).toBeGreaterThan(workspaceIdx);
+    expect(overlayIdx).toBeGreaterThan(viewportIdx);
+    expect(alertIdx).toBeGreaterThan(overlayIdx);
+    expect(alertIdx).toBeLessThan(telemetryIdx);
+    expect(htmlWithAlerts.slice(0, workspaceIdx)).not.toContain('alert-banner');
+    expect(htmlWithAlerts.slice(0, workspaceIdx)).not.toContain('alert-stack');
+    expect(htmlWithAlerts).toContain('High Ambiguity Warning');
+    expect(htmlWithAlerts).toContain('Half FPS / Capture Mode Mismatch');
+    expect(htmlWithAlerts).toContain('viewport-alert-collapse-btn');
+
+    // 3. Clearing alerts removes only the absolute overlay, leaving the workspace DOM skeleton identical.
+    camera.latest_result!.high_ambiguity_warning = false;
+    camera.fps_degraded = false;
+    store.applySnapshot(snapshot, 1050);
+    const htmlCleared = renderTuning(snapshot, camera, store);
+    expect(htmlCleared).not.toContain('viewport-alert-overlay');
+    expect(htmlCleared).not.toContain('alert-banner');
+    expect(htmlCleared.slice(0, htmlCleared.indexOf('class="camera-workspace"'))).toBe(
+      htmlWithAlerts.slice(0, workspaceIdx),
+    );
+  });
+
+  it('keeps Field & Fusion and Match View warnings out of document flow so appearing/clearing alerts never shift the cockpit', () => {
+    // 1. CSS invariants for Field & Fusion and Match View overlays & single-row headers/grids.
+    const fieldStage = getBaseDeclarations(rules, '.field-canvas-stage');
+    expect(fieldStage).toMatch(/position:\s*relative/);
+
+    const fusedHeader = getBaseDeclarations(rules, '.field-fused-header');
+    expect(fusedHeader).toMatch(/flex-wrap:\s*nowrap/);
+
+    const poseStatusBadge = getBaseDeclarations(rules, '.field-pose-status-badge');
+    expect(poseStatusBadge).toMatch(/min-inline-size:\s*min\(\s*calc\([^)]*ch/);
+
+    const contribHeader = getBaseDeclarations(rules, '.field-contributing-header');
+    expect(contribHeader).toMatch(/flex-wrap:\s*nowrap/);
+
+    const contribSummary = getBaseDeclarations(rules, '.field-contributing-summary');
+    expect(contribSummary).toMatch(/min-inline-size:\s*min\(\s*calc\([^)]*ch/);
+
+    const contribGrid = getBaseDeclarations(rules, '.field-contributing-grid');
+    expect(contribGrid).toMatch(/display:\s*grid/);
+    expect(contribGrid).toMatch(/grid-template-columns:\s*repeat\(2,/);
+
+    const matchPreview = getBaseDeclarations(rules, '.match-preview');
+    expect(matchPreview).toMatch(/position:\s*relative/);
+    expect(matchPreview).toMatch(/overflow:\s*hidden/);
+
+    const matchFeedRow = getBaseDeclarations(rules, '.match-feed .row-between');
+    expect(matchFeedRow).toMatch(/flex-wrap:\s*nowrap/);
+
+    const matchOverlayStack = getBaseDeclarations(
+      rules,
+      '.match-preview-alert-overlay > .alert-stack',
+    );
+    expect(matchOverlayStack).toMatch(/pointer-events:\s*auto/);
+
+    // 2. Field & Fusion DOM invariants: alerts render strictly inside .field-canvas-stage > .viewport-alert-overlay.
+    const camA = makeCamera({stable_key: 'cam-a', name: 'front-left'});
+    const camB = makeCamera({stable_key: 'cam-b', name: 'front-right'});
+    camA.latest_result!.unknown_tag_ids = [99];
+    const snapshot = makeSnapshot([camA, camB]);
+    snapshot.fusion.disagreement_alert = true;
+    snapshot.fusion.max_disagreement_m = 0.85;
+    snapshot.fusion.max_disagreement_deg = 14.2;
+    const store = createVisionStore({initialMode: 'live'});
+    store.applySnapshot(snapshot, 1000);
+
+    const renderField = (matchView = false) =>
+      renderToStaticMarkup(
+        createElement(FieldFusionView, {
+          matchView,
+          snapshot,
+          store,
+          selectedCameraKey: camA.stable_key,
+          selectedTagId: null,
+          onSelectCamera: () => {},
+          onOpenSetup: () => {},
+        }),
+      );
+
+    for (const matchView of [false, true]) {
+      const layoutClass = matchView ? 'class="match-layout"' : 'class="field-cockpit"';
+      const htmlWithAlerts = renderField(matchView);
+      const layoutIdx = htmlWithAlerts.indexOf(layoutClass);
+      const stageIdx = htmlWithAlerts.indexOf('class="field-canvas-stage"');
+      const overlayIdx = htmlWithAlerts.indexOf('class="viewport-alert-overlay"');
+      const alertIdx = htmlWithAlerts.indexOf('alert-banner');
+      const footerIdx = htmlWithAlerts.indexOf('field-map-footer');
+
+      expect(layoutIdx).toBeGreaterThan(-1);
+      expect(stageIdx).toBeGreaterThan(layoutIdx);
+      expect(overlayIdx).toBeGreaterThan(stageIdx);
+      expect(alertIdx).toBeGreaterThan(overlayIdx);
+      expect(alertIdx).toBeLessThan(footerIdx);
+      expect(htmlWithAlerts.slice(0, layoutIdx)).not.toContain('alert-banner');
+      expect(htmlWithAlerts.slice(0, layoutIdx)).not.toContain('alert-stack');
+      expect(htmlWithAlerts).toContain('CAMERAS DISAGREE ON ROBOT POSE');
+      expect(htmlWithAlerts).toContain('WRONG FIELD LAYOUT DETECTED');
+      expect(htmlWithAlerts).toContain('viewport-alert-collapse-btn');
+      expect(htmlWithAlerts).toContain('field-contributing-grid');
+      expect(htmlWithAlerts).toContain('field-fused-header');
+      if (matchView) {
+        expect(htmlWithAlerts).not.toContain('Configure Field / NT4');
+      } else {
+        expect(htmlWithAlerts).toContain('Configure Field / NT4');
+      }
+    }
+
+    // 3. Contributing cameras keep permanent grid slots regardless of 2 -> 1 -> 0 active contributors.
+    const extractChips = (html: string) =>
+      [...html.matchAll(/class="badge badge-(ok|neutral) field-contributing-chip"[^>]*>[\s\S]*?<span class="badge-label">([^<]+)<\/span>/g)].map(
+        (m) => [m[1], m[2]],
+      );
+    expect(extractChips(renderField(false))).toEqual([
+      ['ok', 'front-left'],
+      ['ok', 'front-right'],
+    ]);
+    expect(renderField(false)).toContain('2 / 2 active');
+
+    snapshot.fusion.contributing_cameras = ['front-right'];
+    snapshot.fusion.contributing_camera_keys = ['cam-b'];
+    const htmlOneContrib = renderField(false);
+    expect(extractChips(htmlOneContrib)).toEqual([
+      ['neutral', 'front-left'],
+      ['ok', 'front-right'],
+    ]);
+    expect(htmlOneContrib).toContain('1 / 2 active');
+
+    snapshot.fusion.contributing_cameras = [];
+    snapshot.fusion.contributing_camera_keys = [];
+    const htmlZeroContrib = renderField(false);
+    expect(extractChips(htmlZeroContrib)).toEqual([
+      ['neutral', 'front-left'],
+      ['neutral', 'front-right'],
+    ]);
+    expect(htmlZeroContrib).toContain('None contributing');
+
+    // 4. Clearing field alerts & invalidating fusion leaves prefix identical and keeps pose-age badge slot mounted.
+    const prefixWithAlerts = renderField(false).slice(
+      0,
+      renderField(false).indexOf('class="field-cockpit"'),
+    );
+    snapshot.fusion.disagreement_alert = false;
+    snapshot.fusion.valid = false;
+    camA.latest_result!.unknown_tag_ids = [];
+    store.applySnapshot(snapshot, 1050);
+
+    const htmlCleared = renderField(false);
+    expect(htmlCleared).not.toContain('viewport-alert-overlay');
+    expect(htmlCleared).not.toContain('alert-banner');
+    expect(htmlCleared.slice(0, htmlCleared.indexOf('class="field-cockpit"'))).toBe(
+      prefixWithAlerts,
+    );
+    expect(htmlCleared).toContain('field-pose-age-badge');
+    expect(htmlCleared).toContain('Pose Age —');
+
+    // 5. MatchFeeds DOM invariants: camera alerts render strictly inside .match-preview > .viewport-alert-overlay.
+    camA.latest_result!.high_ambiguity_warning = true;
+    camA.fps_degraded = true;
+    store.applySnapshot(snapshot, 1100);
+    const matchFeedsHtml = renderToStaticMarkup(
+      createElement(MatchFeeds, {snapshot, store}),
+    );
+    const previewIdx = matchFeedsHtml.indexOf('class="match-preview"');
+    const previewOverlayIdx = matchFeedsHtml.indexOf('match-preview-alert-overlay');
+    const previewAlertIdx = matchFeedsHtml.indexOf('High Ambiguity Warning');
+    const footerStreamIdx = matchFeedsHtml.indexOf('Live', previewIdx);
+
+    expect(previewIdx).toBeGreaterThan(-1);
+    expect(previewOverlayIdx).toBeGreaterThan(previewIdx);
+    expect(previewAlertIdx).toBeGreaterThan(previewOverlayIdx);
+    expect(previewAlertIdx).toBeLessThan(footerStreamIdx);
+
+    camA.latest_result!.high_ambiguity_warning = false;
+    camA.fps_degraded = false;
+    store.applySnapshot(snapshot, 1150);
+    const matchFeedsCleared = renderToStaticMarkup(
+      createElement(MatchFeeds, {snapshot, store}),
+    );
+    expect(matchFeedsCleared).not.toContain('match-preview-alert-overlay');
+    expect(matchFeedsCleared).not.toContain('alert-banner');
+  });
+
+  it('prevents Live Detected AprilTags, Overview cards/alerts, camera switcher, and StatusBadge transitions from jumping', () => {
+    // 1. Live Detected AprilTags table: fixed height, fixed Safari-safe column widths, deterministic ID sort.
+    const tagsWrapper = getBaseDeclarations(rules, '.tags-table-wrapper');
+    expect(tagsWrapper).toMatch(/block-size:\s*224px/);
+
+    const tagsCountSlot = getBaseDeclarations(rules, '.tags-count-slot');
+    expect(tagsCountSlot).toMatch(/min-inline-size:\s*\d+ch/);
+    expect(tagsCountSlot).toMatch(/font-variant-numeric:\s*tabular-nums/);
+
+    for (const colSel of [
+      '.col-tag-id',
+      '.col-dist-m',
+      '.col-ambiguity',
+      '.col-reproj-px',
+      '.col-margin',
+    ]) {
+      const decls = getBaseDeclarations(rules, colSel);
+      expect(decls, `${colSel} must set inline-size`).toMatch(/(?:^|\s)inline-size:\s*[^;]*ch/);
+      expect(decls, `${colSel} must set min-inline-size`).toMatch(/min-inline-size:\s*[^;]*ch/);
+    }
+
+    const cam = makeCamera();
+    cam.latest_result!.tags = [
+      {
+        tag_id: 14,
+        family: 'tag36h11',
+        hamming: 0,
+        decision_margin: 50,
+        center_px: [100, 100],
+        corners_px: [90, 90, 110, 90, 110, 110, 90, 110],
+        range_m: 3.2,
+        ambiguity: 0.02,
+        reprojection_error_px: 0.3,
+        valid: true,
+        reject_reason: null,
+        in_layout: true,
+      },
+      {
+        tag_id: 2,
+        family: 'tag36h11',
+        hamming: 0,
+        decision_margin: 80,
+        center_px: [200, 100],
+        corners_px: [190, 90, 210, 90, 210, 110, 190, 110],
+        range_m: 1.5,
+        ambiguity: 0.01,
+        reprojection_error_px: 0.2,
+        valid: true,
+        reject_reason: null,
+        in_layout: true,
+      },
+      {
+        tag_id: 7,
+        family: 'tag36h11',
+        hamming: 0,
+        decision_margin: 65,
+        center_px: [300, 100],
+        corners_px: [290, 90, 310, 90, 310, 110, 290, 110],
+        range_m: 2.1,
+        ambiguity: 0.04,
+        reprojection_error_px: 0.25,
+        valid: true,
+        reject_reason: null,
+        in_layout: true,
+      },
+    ];
+    const tagsHtml = renderToStaticMarkup(
+      createElement(TagsTable, {
+        camera: cam,
+        selectedTagId: null,
+        onSelectTag: () => {},
+      }),
+    );
+    expect(tagsHtml).toContain('tags-table-wrapper');
+    const idx2 = tagsHtml.indexOf('#2');
+    const idx7 = tagsHtml.indexOf('#7');
+    const idx14 = tagsHtml.indexOf('#14');
+    expect(idx2).toBeGreaterThan(-1);
+    expect(idx7).toBeGreaterThan(idx2);
+    expect(idx14).toBeGreaterThan(idx7);
+
+    // 2. Uniform badge geometry: fixed 12px indicator slot and no padding-inline reduction on .badge-ok.
+    const badgeIndicator = getBaseDeclarations(rules, '.badge-indicator');
+    expect(badgeIndicator).toMatch(/inline-size:\s*12px/);
+    expect(badgeIndicator).toMatch(/block-size:\s*12px/);
+    const badgeOk = getBaseDeclarations(rules, '.badge-ok');
+    expect(badgeOk).not.toMatch(/padding-inline:/);
+
+    // 3. Overview Grid: disagreement & per-card alerts render strictly in non-flow overlays.
+    expect(getBaseDeclarations(rules, '.overview-grid-stage')).toMatch(/position:\s*relative/);
+    expect(getBaseDeclarations(rules, '.cam-thumb-stage')).toMatch(/position:\s*relative/);
+    expect(getBaseDeclarations(rules, '.overview-toolbar-fusion-stat')).toMatch(
+      /min-inline-size:\s*calc\(/,
+    );
+
+    cam.latest_result!.high_ambiguity_warning = true;
+    const snap = makeSnapshot([cam]);
+    snap.fusion.disagreement_alert = true;
+    const store = createVisionStore({initialMode: 'live'});
+    store.applySnapshot(snap, 1000);
+    const overviewHtml = renderToStaticMarkup(
+      createElement(OverviewGrid, {
+        snapshot: snap,
+        store,
+        disabled: false,
+        onSelectCamera: () => {},
+        onUpdateCameraConfig: async () => {},
+        onIdentifyCamera: async () => {},
+        onRescanCameras: async () => {},
+        onRequestDeleteCamera: () => {},
+      }),
+    );
+    const gridStageIdx = overviewHtml.indexOf('class="overview-grid-stage"');
+    const overviewOverlayIdx = overviewHtml.indexOf('overview-alert-overlay');
+    const thumbStageIdx = overviewHtml.indexOf('class="cam-thumb-stage"');
+    const cardOverlayIdx = overviewHtml.indexOf('cam-card-alert-overlay');
+    const metricsIdx = overviewHtml.indexOf('class="cam-card-metrics"');
+
+    expect(overviewHtml.slice(0, gridStageIdx)).not.toContain('alert-banner');
+    expect(overviewOverlayIdx).toBeGreaterThan(gridStageIdx);
+    expect(cardOverlayIdx).toBeGreaterThan(thumbStageIdx);
+    expect(cardOverlayIdx).toBeLessThan(metricsIdx);
+    expect(overviewHtml).not.toContain('class="cam-card-alerts"');
+
+    // 4. Camera switcher button stays fixed-width (no nested StatusBadge mounted on degraded status).
+    cam.fps_degraded = true;
+    const tuningHtml = renderTuning(snap, cam, store);
+    const switchBtnMatch = tuningHtml.match(
+      /<button[^>]*camera-stage-switch-btn[^>]*>[\s\S]*?<\/button>/,
+    );
+    expect(switchBtnMatch).not.toBeNull();
+    expect(switchBtnMatch?.[0]).not.toContain('class="badge');
+    expect(switchBtnMatch?.[0]).toContain('status-dot status-dot-');
   });
 });

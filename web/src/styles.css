@@ -514,6 +514,20 @@
     padding: var(--sp-1) var(--sp-3);
     color: var(--ink-secondary);
     font-size: var(--text-sm);
+    flex-wrap: nowrap;
+    min-block-size: 32px;
+  }
+
+  .match-feed .row-between > .panel-heading {
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .match-feed .row-between > :not(.panel-heading) {
+    flex-shrink: 0;
+    white-space: nowrap;
   }
 
   .match-preview {
@@ -521,12 +535,30 @@
     flex: 1 1 0;
     min-block-size: 82px;
     position: relative;
+    overflow: hidden;
   }
 
   .match-preview > canvas {
     position: absolute;
     inset: 0;
     object-fit: contain;
+  }
+
+  .match-preview-alert-overlay {
+    inset-block-start: var(--sp-1);
+    inset-inline: var(--sp-1);
+    max-block-size: calc(100% - var(--sp-2));
+  }
+
+  .match-preview-alert-overlay > .alert-stack {
+    inline-size: 100%;
+    gap: var(--sp-1);
+    pointer-events: auto;
+  }
+
+  .match-preview-alert-overlay .alert-banner {
+    padding: 4px var(--sp-2);
+    font-size: var(--text-sm);
   }
 
   @media (min-width: 1100px) {
@@ -1385,6 +1417,10 @@
     background-color: var(--ink-muted);
   }
 
+  .status-dot-primary {
+    background-color: var(--primary);
+  }
+
   @keyframes status-pulse {
     0%,
     100% {
@@ -1419,7 +1455,17 @@
     text-overflow: ellipsis;
   }
 
-  .badge > svg {
+  .badge-indicator {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    inline-size: 12px;
+    block-size: 12px;
+    flex-shrink: 0;
+  }
+
+  .badge > svg,
+  .badge-indicator > svg {
     flex-shrink: 0;
   }
 
@@ -1429,12 +1475,11 @@
     text-overflow: ellipsis;
   }
 
-  /* Nominal state: quiet neutral text + crisp 6px green status dot (no loud glowing green box) */
+  /* Nominal state: quiet neutral text + crisp 6px green status dot (uniform padding prevents ok <-> warn width jumps) */
   .badge-ok {
     background-color: transparent;
     border-color: transparent;
     color: var(--ink-secondary);
-    padding-inline: 2px;
     font-weight: 500;
   }
 
@@ -1666,6 +1711,20 @@
   .overview-toolbar-stat strong {
     color: var(--ink);
     font-weight: 600;
+  }
+
+  .overview-toolbar-fusion-stat {
+    min-inline-size: calc(10ch + 36px);
+    min-block-size: 26px;
+  }
+
+  .overview-grid-stage {
+    position: relative;
+    min-inline-size: 0;
+  }
+
+  .overview-alert-overlay {
+    z-index: 4;
   }
 
   /* Bandwidth Summary Bar / Inline Meter */
@@ -1903,9 +1962,15 @@
     line-height: 1.3;
   }
 
+  .cam-thumb-stage {
+    position: relative;
+    overflow: hidden;
+    border-block: 1px solid var(--border);
+    background-color: #070a0e;
+  }
+
   .cam-thumb-button {
     border: 0;
-    border-block: 1px solid var(--border);
     padding: 0;
     margin: 0;
     background-color: #070a0e;
@@ -1914,6 +1979,46 @@
     inline-size: 100%;
     aspect-ratio: 16 / 9;
     position: relative;
+  }
+
+  .cam-card-alert-overlay {
+    inset-block-start: var(--sp-1);
+    inset-inline: var(--sp-1);
+    max-block-size: calc(100% - var(--sp-2));
+  }
+
+  .cam-card-alert-overlay > .alert-stack {
+    inline-size: 100%;
+    gap: var(--sp-1);
+    pointer-events: none;
+  }
+
+  .cam-card-alert-overlay .alert-banner {
+    flex-wrap: nowrap;
+    align-items: center;
+    padding: 4px 8px;
+    font-size: var(--text-sm);
+  }
+
+  .cam-card-alert-overlay .alert-title {
+    flex: 1 1 0;
+    min-inline-size: 0;
+    margin: 0;
+    font-size: var(--text-sm);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .cam-card-alert-more {
+    align-self: flex-start;
+    padding: 2px 7px;
+    border-radius: var(--radius-pill);
+    background-color: color-mix(in srgb, var(--surface) 90%, transparent);
+    border: 1px solid var(--border-strong);
+    color: var(--ink-secondary);
+    font-size: var(--text-micro);
+    font-weight: 600;
   }
 
   .cam-thumb-canvas {
@@ -2050,6 +2155,31 @@
   }
 
   /* Inline Segmented Camera Switcher (inside Video Stage Header) */
+  .camera-stage-header {
+    flex-wrap: nowrap;
+  }
+
+  .camera-stage-header-lead {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    flex: 1 1 0;
+    min-inline-size: 0;
+    flex-wrap: nowrap;
+  }
+
+  .camera-stage-source {
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .camera-stage-header-actions {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    flex: none;
+  }
+
   .camera-stage-switcher {
     display: inline-flex;
     align-items: center;
@@ -2089,6 +2219,14 @@
     border-color: var(--border-strong);
     color: var(--ink);
     font-weight: 600;
+  }
+
+  .camera-stage-switch-btn[data-severity='warn'] {
+    color: var(--warn-ink);
+  }
+
+  .camera-stage-switch-btn[data-severity='fault'] {
+    color: var(--fault-ink);
   }
 
   /* Legacy Camera Switcher Bar (kept styled for compatibility) */
@@ -2153,6 +2291,86 @@
     inline-size: 100%;
     block-size: 100%;
     display: block;
+  }
+
+  /* Non-flow alert overlay inside .viewport-frame, .field-canvas-stage, and .match-preview: warnings never shift the workspace */
+  .viewport-alert-overlay {
+    position: absolute;
+    inset-block-start: var(--sp-2);
+    inset-inline: var(--sp-2);
+    z-index: 3;
+    pointer-events: none;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    max-block-size: calc(100% - var(--sp-4));
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  .viewport-alert-sheet {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--sp-1);
+    inline-size: 100%;
+    pointer-events: none;
+  }
+
+  .viewport-alert-sheet > .alert-stack {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    gap: var(--sp-1);
+    pointer-events: auto;
+  }
+
+  .viewport-alert-overlay .alert-banner {
+    padding: 6px var(--sp-2);
+    box-shadow: var(--shadow-sm);
+    backdrop-filter: blur(8px);
+  }
+
+  .viewport-alert-overlay .alert-banner-fault {
+    background-color: color-mix(in srgb, var(--fault-bg) 94%, var(--surface));
+  }
+
+  .viewport-alert-overlay .alert-banner-warn {
+    background-color: color-mix(in srgb, var(--warn-bg) 94%, var(--surface));
+  }
+
+  .viewport-alert-collapse-btn {
+    flex: none;
+    pointer-events: auto;
+    background-color: color-mix(in srgb, var(--surface) 92%, transparent);
+    box-shadow: var(--shadow-sm);
+    backdrop-filter: blur(8px);
+  }
+
+  .viewport-alert-pill {
+    pointer-events: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-block-size: 28px;
+    padding: 0 10px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-pill);
+    font-size: var(--text-sm);
+    font-weight: 600;
+    cursor: pointer;
+    box-shadow: var(--shadow-sm);
+    backdrop-filter: blur(8px);
+  }
+
+  .viewport-alert-pill-fault {
+    background-color: color-mix(in srgb, var(--fault-bg) 94%, var(--surface));
+    border-color: var(--fault);
+    color: var(--fault-ink);
+  }
+
+  .viewport-alert-pill-warn {
+    background-color: color-mix(in srgb, var(--warn-bg) 94%, var(--surface));
+    border-color: var(--warn);
+    color: var(--warn-ink);
   }
 
   .telemetry-bar {
@@ -2243,10 +2461,6 @@
     font-size: var(--text-sm);
     padding: 1px 6px;
     line-height: 1.25;
-  }
-
-  .telemetry-kpi .badge-ok {
-    padding-inline: 0;
   }
 
   .telemetry-kpi-val {
@@ -2479,7 +2693,11 @@
   }
 
   @media (max-width: 640px) {
-    .app-main :is(.btn, .tab-btn, .camera-stage-switch-btn, .check-label, summary) {
+    .camera-stage-header {
+      flex-wrap: wrap;
+    }
+
+    .app-main :is(.btn, .tab-btn, .camera-stage-switch-btn, .viewport-alert-pill, .check-label, summary) {
       min-block-size: 44px;
     }
 
@@ -3203,6 +3421,7 @@
 
   /* Field Canvas Container */
   .field-canvas-stage {
+    position: relative;
     inline-size: 100%;
     aspect-ratio: 16.54 / 8.85;
     max-block-size: min(640px, 72dvh);
@@ -3231,6 +3450,10 @@
     .match-layout .telemetry-bar-2x2 > .telemetry-kpi:last-child {
       border-inline-end: 0;
     }
+
+    .match-layout .field-contributing-grid {
+      grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    }
   }
 
   .field-canvas {
@@ -3245,9 +3468,124 @@
     flex-shrink: 0;
   }
 
+  .field-map-footer {
+    flex-wrap: nowrap;
+    min-block-size: 28px;
+  }
+
+  @media (max-width: 640px) {
+    .field-map-footer {
+      flex-wrap: wrap;
+    }
+  }
+
   .field-pose-age-badge {
     min-inline-size: min(calc(21ch + 24px), calc(100dvw - 48px));
     justify-content: flex-start;
+  }
+
+  .field-fused-header {
+    flex-wrap: nowrap;
+    min-block-size: 26px;
+  }
+
+  .field-fused-header > .panel-heading {
+    white-space: nowrap;
+  }
+
+  .field-pose-status-badge {
+    min-inline-size: min(calc(16ch + 36px), 100%);
+    justify-content: flex-start;
+  }
+
+  .field-contributing-section {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+    min-inline-size: 0;
+  }
+
+  .field-contributing-header {
+    flex-wrap: nowrap;
+    min-block-size: 26px;
+  }
+
+  .field-contributing-summary {
+    min-inline-size: min(calc(17ch + 36px), 100%);
+    justify-content: flex-start;
+  }
+
+  .field-contributing-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--sp-1);
+    min-inline-size: 0;
+  }
+
+  .field-contributing-chip {
+    inline-size: 100%;
+    justify-content: flex-start;
+    background-color: var(--surface-alt);
+    border-color: var(--border);
+  }
+
+  .field-contributing-chip.badge-ok {
+    background-color: color-mix(in srgb, var(--ok) 10%, var(--surface-alt));
+    border-color: color-mix(in srgb, var(--ok) 32%, var(--border));
+    color: var(--ink);
+  }
+
+  .pose-table-wrapper {
+    min-block-size: 136px;
+  }
+
+  .tags-table-header {
+    flex-wrap: nowrap;
+    min-block-size: 24px;
+  }
+
+  @media (max-width: 640px) {
+    .tags-table-header {
+      flex-wrap: wrap;
+    }
+  }
+
+  .tags-count-slot {
+    display: inline-block;
+    min-inline-size: 2ch;
+    text-align: end;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Fixed height prevents Live Detected AprilTags from shifting scroll height as tags enter/leave view */
+  .tags-table-wrapper {
+    block-size: 224px;
+    max-block-size: 224px;
+  }
+
+  .col-tag-id {
+    inline-size: 10ch;
+    min-inline-size: 10ch;
+  }
+
+  .col-dist-m {
+    inline-size: 11ch;
+    min-inline-size: 11ch;
+  }
+
+  .col-ambiguity {
+    inline-size: 10ch;
+    min-inline-size: 10ch;
+  }
+
+  .col-reproj-px {
+    inline-size: 13ch;
+    min-inline-size: 13ch;
+  }
+
+  .col-margin {
+    inline-size: 12ch;
+    min-inline-size: 12ch;
   }
 
   .num-slot-ms {
@@ -3392,6 +3730,11 @@
   .data-table tbody tr.row-active td,
   .data-table tbody tr.row-active th {
     background-color: var(--primary-bg);
+  }
+
+  .data-table tbody tr.row-held td,
+  .data-table tbody tr.row-held th {
+    opacity: 0.62;
   }
 
   @container (inline-size < 520px) {
@@ -3598,6 +3941,7 @@
     .panel,
     .cam-card,
     .alert-banner,
+    .viewport-alert-pill,
     .btn,
     .btn-save,
     .btn-icon-only,

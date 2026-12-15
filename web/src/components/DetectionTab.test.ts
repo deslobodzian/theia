@@ -195,4 +195,57 @@ describe('DetectionTab Advanced Detector Settings disclosure', () => {
     expect(html).toContain('class="field-label-group"');
     expect(html).toContain('class="label-help-tip"');
   });
+
+  it('renders transient High Ambiguity Warning below interactive controls so detector inputs never shift vertically', () => {
+    const cam = makeCamera();
+    cam.latest_result = {
+      camera_id: 0,
+      camera_name: 'front-left',
+      sequence: 10,
+      capture_ns: 1000,
+      frame_age_ms: 12,
+      process_us: 1000,
+      gpu_us: 500,
+      width: 1280,
+      height: 720,
+      backend: 'gpu-metal-dense',
+      tracked_with_esm: false,
+      success: true,
+      error: '',
+      calibrated_for_resolution: true,
+      unknown_tag_ids: [],
+      is_single_tag: true,
+      pose_trust: 'high_ambiguity',
+      high_ambiguity_warning: true,
+      tags: [],
+      objects: [],
+      pose: {
+        valid: true,
+        timestamp_ns: 1000,
+        x_m: 1,
+        y_m: 1,
+        z_m: 0,
+        yaw_rad: 0,
+        qw: 1,
+        qx: 0,
+        qy: 0,
+        qz: 0,
+        x_std_m: 0.1,
+        y_std_m: 0.1,
+        yaw_std_rad: 0.05,
+        reproj_rms_px: 0.3,
+        ambiguity_ratio: 0.28,
+        tag_count: 1,
+        rejected_tag_count: 0,
+        used_imu_prior: false,
+      },
+    };
+    const html = renderDetectionTab(cam, false);
+    const engineIdx = html.indexOf('AprilTag Detector Engine');
+    const detailsEndIdx = html.indexOf('</details>');
+    const warnIdx = html.indexOf('High Ambiguity Warning');
+    expect(engineIdx).toBeGreaterThan(-1);
+    expect(detailsEndIdx).toBeGreaterThan(engineIdx);
+    expect(warnIdx).toBeGreaterThan(detailsEndIdx);
+  });
 });

@@ -26,6 +26,7 @@ import {
   IconSliders,
   IconTrash,
 } from './Icons';
+import {useStabilizedAlerts} from './uiStability';
 
 interface OverviewGridProps {
   snapshot: AppSnapshot;
@@ -68,8 +69,9 @@ function CameraOverviewCard({
   const liveAgeMs = store.computedFrameAgeMs(camera.stable_key);
   const statusDisp = getCameraStatusDisplay(camera, liveAgeMs);
   const {alerts, poseTrust} = getCameraFeedback(camera, liveAgeMs, fieldName);
-  const hasFault = alerts.some((a) => a.severity === 'fault');
-  const hasWarn = !hasFault && alerts.length > 0;
+  const visibleAlerts = useStabilizedAlerts(alerts, camera.stable_key);
+  const hasFault = visibleAlerts.some((a) => a.severity === 'fault');
+  const hasWarn = !hasFault && visibleAlerts.length > 0;
   const cardTone = camera.identify_active
     ? 'cam-card cam-card-identify'
     : hasFault
@@ -98,14 +100,40 @@ function CameraOverviewCard({
         />
       </div>
 
-      <button
-        type="button"
-        className="cam-thumb-button"
-        aria-label={`Open tuning view for ${camera.name}`}
-        onClick={onSelectCamera}
-      >
-        <CameraThumbnail camera={camera} store={store} ageSpanRef={ageSpanRef} />
-      </button>
+      <div className="cam-thumb-stage">
+        <button
+          type="button"
+          className="cam-thumb-button"
+          aria-label={`Open tuning view for ${camera.name}`}
+          onClick={onSelectCamera}
+        >
+          <CameraThumbnail camera={camera} store={store} ageSpanRef={ageSpanRef} />
+        </button>
+        {visibleAlerts.length > 0 && (
+          <div className="viewport-alert-overlay cam-card-alert-overlay">
+            <div className="alert-stack">
+              {visibleAlerts.slice(0, MAX_CARD_ALERTS_SHOWN).map((alert) => (
+                <div
+                  key={alert.id}
+                  className={`alert-banner ${
+                    alert.severity === 'fault' ? 'alert-banner-fault' : 'alert-banner-warn'
+                  }`}
+                >
+                  <span className="alert-icon">
+                    <IconAlertTriangle size={14} />
+                  </span>
+                  <span className="alert-title">{alert.title}</span>
+                </div>
+              ))}
+              {visibleAlerts.length > MAX_CARD_ALERTS_SHOWN && (
+                <span className="cam-card-alert-more">
+                  +{visibleAlerts.length - MAX_CARD_ALERTS_SHOWN} more alert(s)
+                </span>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
 
       <div className="cam-card-metrics">
         <div className={`metric-cell ${modeFlagged ? 'metric-cell-warn' : ''}`}>
@@ -144,29 +172,6 @@ function CameraOverviewCard({
           <StatusBadge {...poseTrust} />
         </div>
       </div>
-
-      {alerts.length > 0 && (
-        <div className="cam-card-alerts">
-          {alerts.slice(0, MAX_CARD_ALERTS_SHOWN).map((alert) => (
-            <div
-              key={alert.id}
-              className={`alert-banner ${
-                alert.severity === 'fault' ? 'alert-banner-fault' : 'alert-banner-warn'
-              }`}
-            >
-              <span className="alert-icon">
-                <IconAlertTriangle size={14} />
-              </span>
-              <span className="alert-title">{alert.title}</span>
-            </div>
-          ))}
-          {alerts.length > MAX_CARD_ALERTS_SHOWN && (
-            <span className="field-hint">
-              +{alerts.length - MAX_CARD_ALERTS_SHOWN} more alert(s) — open camera to inspect
-            </span>
-          )}
-        </div>
-      )}
 
       <div className="cam-card-footer">
         <button
@@ -216,7 +221,21 @@ export function OverviewGrid({
 }: OverviewGridProps) {
   const headingId = useId();
   const [rescanBusy, setRescanBusy] = useState(false);
+  const [disagreementCollapsed, setDisagreementCollapsed] = useState(false);
   const source = sourceMode(snapshot, store.getUiState().transportMode);
+  const liveDisagreementAlerts = snapshot.fusion.disagreement_alert
+    ? [
+        {
+          id: 'overview-disagreement',
+          title: `Multi-Camera Pose Disagreement (${snapshot.fusion.max_disagreement_m.toFixed(2)} m / ${snapshot.fusion.max_disagreement_deg.toFixed(1)} deg)`,
+          detail: `Cameras disagree beyond the ${snapshot.fusion.disagreement_threshold_m.toFixed(2)} m threshold. Check camera mounts, transforms, or swapped USB ports in Field & Fusion view.`,
+        },
+      ]
+    : [];
+  const visibleDisagreementAlerts = useStabilizedAlerts(
+    liveDisagreementAlerts,
+    snapshot.field.name,
+  );
   const cameras = snapshot.cameras.filter((c) => !c.persisted_offline);
   const saved = snapshot.cameras.filter((c) => c.persisted_offline);
   const enabledCount = cameras.filter((c) => c.enabled).length;
@@ -253,7 +272,7 @@ export function OverviewGrid({
           <span className="overview-toolbar-stat mono">
             <strong>{healthyCount}/{enabledCount}</strong> active
           </span>
-          <span className="overview-toolbar-stat mono">
+          <span className="overview-toolbar-stat overview-toolbar-fusion-stat mono">
             {snapshot.fusion.disagreement_alert ? (
               <StatusBadge severity="fault" label="DISAGREE" />
             ) : (
@@ -312,51 +331,82 @@ export function OverviewGrid({
         </div>
       </div>
 
-      {snapshot.fusion.disagreement_alert && (
-        <div className="alert-banner alert-banner-fault" role="alert">
-          <span className="alert-icon">
-            <IconAlertTriangle size={18} />
-          </span>
-          <div className="alert-body">
-            <span className="alert-title">
-              Multi-Camera Pose Disagreement ({snapshot.fusion.max_disagreement_m.toFixed(2)} m / {snapshot.fusion.max_disagreement_deg.toFixed(1)} deg)
-            </span>
-            <p className="alert-detail">
-              Cameras disagree beyond the {snapshot.fusion.disagreement_threshold_m.toFixed(2)} m threshold. Check camera mounts, transforms, or swapped USB ports in Field &amp; Fusion view.
+      <div className="overview-grid-stage">
+        {visibleDisagreementAlerts.length > 0 && (
+          <div
+            className="viewport-alert-overlay overview-alert-overlay"
+            data-collapsed={disagreementCollapsed}
+          >
+            {disagreementCollapsed ? (
+              <button
+                type="button"
+                className="viewport-alert-pill viewport-alert-pill-fault"
+                aria-expanded={false}
+                onClick={() => setDisagreementCollapsed(false)}
+              >
+                <IconAlertTriangle size={14} />
+                <span>Pose Disagreement</span>
+              </button>
+            ) : (
+              <div className="viewport-alert-sheet">
+                <div className="alert-stack" role="alert" aria-live="polite">
+                  {visibleDisagreementAlerts.map((alert) => (
+                    <div key={alert.id} className="alert-banner alert-banner-fault">
+                      <span className="alert-icon">
+                        <IconAlertTriangle size={18} />
+                      </span>
+                      <div className="alert-body">
+                        <span className="alert-title">{alert.title}</span>
+                        <p className="alert-detail">{alert.detail}</p>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-compact viewport-alert-collapse-btn"
+                  aria-expanded={true}
+                  aria-label="Hide disagreement alert banner"
+                  title="Collapse alert to a compact corner pill"
+                  onClick={() => setDisagreementCollapsed(true)}
+                >
+                  Hide
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {cameras.length === 0 ? (
+          <div className="empty-state">
+            <IconCameraOff size={28} />
+            <p>
+              <strong>No cameras detected on this Mac mini.</strong>
+            </p>
+            <p>
+              Plug in USB cameras or switch to <strong>Recorded Replay</strong> in <strong>Setup &amp; Testing</strong> to test the multi-camera dashboard offline.
             </p>
           </div>
-        </div>
-      )}
-
-      {cameras.length === 0 ? (
-        <div className="empty-state">
-          <IconCameraOff size={28} />
-          <p>
-            <strong>No cameras detected on this Mac mini.</strong>
-          </p>
-          <p>
-            Plug in USB cameras or switch to <strong>Recorded Replay</strong> in <strong>Setup &amp; Testing</strong> to test the multi-camera dashboard offline.
-          </p>
-        </div>
-      ) : (
-        <div className="overview-grid">
-          {cameras.map((cam) => (
-            <CameraOverviewCard
-              key={cam.stable_key}
-              camera={cam}
-              fieldName={snapshot.field.name}
-              store={store}
-              disabled={disabled}
-              onSelectCamera={() => onSelectCamera(cam.stable_key)}
-              onToggleEnabled={() =>
-                void onUpdateCameraConfig(cam.stable_key, {enabled: !cam.enabled})
-              }
-              onIdentify={() => void onIdentifyCamera(cam.stable_key)}
-              source={source}
-            />
-          ))}
-        </div>
-      )}
+        ) : (
+          <div className="overview-grid">
+            {cameras.map((cam) => (
+              <CameraOverviewCard
+                key={cam.stable_key}
+                camera={cam}
+                fieldName={snapshot.field.name}
+                store={store}
+                disabled={disabled}
+                onSelectCamera={() => onSelectCamera(cam.stable_key)}
+                onToggleEnabled={() =>
+                  void onUpdateCameraConfig(cam.stable_key, {enabled: !cam.enabled})
+                }
+                onIdentify={() => void onIdentifyCamera(cam.stable_key)}
+                source={source}
+              />
+            ))}
+          </div>
+        )}
+      </div>
       {saved.length > 0 && (
         <details className="saved-cameras panel-disclosure">
           <summary>Saved cameras · {saved.length} offline</summary>

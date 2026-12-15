@@ -120,22 +120,6 @@ export const DetectionTab = memo(function DetectionTab({
 
   return (
     <div className="tabpanel-inner">
-      {hasHighAmbWarn && latestRes && (
-        <div className="alert-banner alert-banner-warn" role="status">
-          <span className="alert-icon">
-            <IconAlertTriangle size={18} />
-          </span>
-          <div className="alert-body">
-            <span className="alert-title">
-              High Ambiguity Warning (ratio {latestRes.pose.ambiguity_ratio.toFixed(2)})
-            </span>
-            <p className="alert-detail">
-              Current detections show elevated IPPE ambiguity. Lowering quad decimation or enabling Subpixel Edge / Photometric Interior refinement can improve corner stability.
-            </p>
-          </div>
-        </div>
-      )}
-
       <fieldset className="fieldset-box">
         <legend>AprilTag Detector Engine</legend>
 
@@ -433,6 +417,23 @@ export const DetectionTab = memo(function DetectionTab({
           </label>
         </div>
       </details>
+
+      {/* Placed below interactive controls so transient ambiguity flicker never shifts inputs */}
+      {hasHighAmbWarn && latestRes && (
+        <div className="alert-banner alert-banner-warn" role="status">
+          <span className="alert-icon">
+            <IconAlertTriangle size={18} />
+          </span>
+          <div className="alert-body">
+            <span className="alert-title">
+              High Ambiguity Warning (ratio {latestRes.pose.ambiguity_ratio.toFixed(2)})
+            </span>
+            <p className="alert-detail">
+              Current detections show elevated IPPE ambiguity. Lowering quad decimation or enabling Subpixel Edge / Photometric Interior refinement can improve corner stability.
+            </p>
+          </div>
+        </div>
+      )}
     </div>
   );
 });

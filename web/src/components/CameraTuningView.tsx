@@ -30,10 +30,16 @@ import {
 } from './CameraFaultBanners';
 import {CaptureStreamTab} from './CaptureStreamTab';
 import {DetectionTab} from './DetectionTab';
-import {IconCamera, IconCrosshair} from './Icons';
+import {
+  IconAlertTriangle,
+  IconCamera,
+  IconCrosshair,
+  IconXOctagon,
+} from './Icons';
 import {sourceMode} from './telemetryStatus';
 import {TagsTable} from './TagsTable';
 import {TransformTab} from './TransformTab';
+import {useStabilizedAlerts} from './uiStability';
 
 // Minimum and fallback 16:9 detail viewport canvas dimensions.
 const MIN_VIEWPORT_WIDTH_PX = 640;
@@ -122,7 +128,13 @@ export function CameraTuningView({
   const [snapBusy, setSnapBusy] = useState(false);
   const [clean, setClean] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
+  const [alertsCollapsed, setAlertsCollapsed] = useState(false);
   const stageRef = useRef<HTMLDivElement>(null);
+
+  // Reset manual alert-overlay collapse when switching cameras.
+  useEffect(() => {
+    setAlertsCollapsed(false);
+  }, [camera?.stable_key]);
 
   useEffect(() => {
     const sync = () => setFullscreen(Boolean(document.fullscreenElement));
@@ -389,7 +401,16 @@ export function CameraTuningView({
     tabRefs.current[nextTab]?.focus();
   }
 
-  if (!camera) {
+  const liveAgeMs = camera ? store.computedFrameAgeMs(camera.stable_key) : 0;
+  const feedback = camera
+    ? getCameraFeedback(camera, liveAgeMs, snapshot.field.name)
+    : null;
+  const visibleAlerts = useStabilizedAlerts(
+    feedback?.alerts ?? [],
+    camera?.stable_key ?? '',
+  );
+
+  if (!camera || !feedback) {
     return (
       <section className="empty-state" aria-labelledby={headingId}>
         <h2 id={headingId} className="panel-heading">
@@ -400,8 +421,8 @@ export function CameraTuningView({
     );
   }
 
-  const liveAgeMs = store.computedFrameAgeMs(camera.stable_key);
-  const {alerts, poseTrust} = getCameraFeedback(camera, liveAgeMs, snapshot.field.name);
+  const {poseTrust} = feedback;
+  const hasFaultAlert = visibleAlerts.some((alert) => alert.severity === 'fault');
   const fpsWarn = camera.mode_mismatch || camera.fps_degraded;
   const ageFault = camera.enabled && liveAgeMs > STALE_FRAME_THRESHOLD_MS;
 
@@ -411,16 +432,13 @@ export function CameraTuningView({
         Camera Tuning: {camera.name}
       </h2>
 
-      {/* Contextual Fault Banners directly above the primary viewport */}
-      <CameraFaultBanners alerts={alerts} />
-
       {/* Viewport-Locked Split-Pane: Pinned Live Video Stage + Independently Scrolling Tuning Drawer */}
       <div className="camera-workspace">
         {/* Left Stage: Inline Switcher + Live Video + 5-KPI Hairline Bar + Inline Overlays */}
         <div className="camera-stage">
           <div ref={stageRef} className="panel panel-tight camera-stage-panel" data-fullscreen={fullscreen}>
             <div className="panel-header camera-stage-header">
-              <div className="row-wrap">
+              <div className="camera-stage-header-lead">
                 <div
                   className="camera-stage-switcher"
                   role="group"
@@ -436,7 +454,9 @@ export function CameraTuningView({
                         key={cam.stable_key}
                         type="button"
                         className={`camera-stage-switch-btn${isActive ? ' camera-stage-switch-btn-active' : ''}`}
+                        data-severity={st.severity}
                         aria-pressed={isActive}
+                        aria-label={`${cam.name}, status ${st.label}`}
                         title={`${cam.name} (${st.label}) · ${cam.negotiated_mode.width}×${cam.negotiated_mode.height} · ${cam.active_backend}`}
                         onClick={() => onSelectCamera(cam.stable_key)}
                       >
@@ -445,19 +465,16 @@ export function CameraTuningView({
                           aria-hidden="true"
                         />
                         <span>{cam.name}</span>
-                        {st.severity !== 'ok' && (
-                          <StatusBadge severity={st.severity} label={st.label} />
-                        )}
                       </button>
                     );
                   })}
                 </div>
-                <span className="field-hint" title={`${camera.negotiated_mode.width}×${camera.negotiated_mode.height} · ${camera.active_backend}`}>
+                <span className="field-hint camera-stage-source" title={`${camera.negotiated_mode.width}×${camera.negotiated_mode.height} · ${camera.active_backend}`}>
                   {sourceMode(snapshot, store.getUiState().transportMode)}
                 </span>
               </div>
 
-              <div className="row-wrap">
+              <div className="camera-stage-header-actions">
                 <button
                   type="button"
                   className="btn btn-compact"
@@ -494,6 +511,49 @@ export function CameraTuningView({
                 aria-label={`Grayscale camera stream for ${camera.name}`}
                 onClick={handleCanvasClick}
               />
+              {/* Non-flow alert overlay keeps video, KPIs, and tuning drawer vertically pinned */}
+              {visibleAlerts.length > 0 && (
+                <div
+                  className="viewport-alert-overlay"
+                  data-collapsed={alertsCollapsed}
+                >
+                  {alertsCollapsed ? (
+                    <button
+                      type="button"
+                      className={`viewport-alert-pill ${
+                        hasFaultAlert
+                          ? 'viewport-alert-pill-fault'
+                          : 'viewport-alert-pill-warn'
+                      }`}
+                      aria-expanded={false}
+                      onClick={() => setAlertsCollapsed(false)}
+                    >
+                      {hasFaultAlert ? (
+                        <IconXOctagon size={14} />
+                      ) : (
+                        <IconAlertTriangle size={14} />
+                      )}
+                      <span>
+                        {visibleAlerts.length} {visibleAlerts.length === 1 ? 'Alert' : 'Alerts'}
+                      </span>
+                    </button>
+                  ) : (
+                    <div className="viewport-alert-sheet">
+                      <CameraFaultBanners alerts={visibleAlerts} />
+                      <button
+                        type="button"
+                        className="btn btn-compact viewport-alert-collapse-btn"
+                        aria-expanded={true}
+                        aria-label="Hide camera alert banners"
+                        title="Collapse alerts to a compact corner pill"
+                        onClick={() => setAlertsCollapsed(true)}
+                      >
+                        Hide
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Compact Single-Row 5-KPI Hairline Bar (tabular-nums, explicit units) */}

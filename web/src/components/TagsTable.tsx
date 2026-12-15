@@ -1,6 +1,7 @@
 import {memo, useId} from 'react';
 import {HIGH_AMBIGUITY_RATIO_THRESHOLD, type CameraState} from '../types';
 import {StatusBadge} from './CameraFaultBanners';
+import {useStabilizedTags} from './uiStability';
 
 interface TagsTableProps {
   camera: CameraState;
@@ -17,12 +18,13 @@ export const TagsTable = memo(function TagsTable({
   const result = camera.latest_result;
   const tags = result?.tags ?? [];
   const unknownSet = new Set(result?.unknown_tag_ids ?? []);
+  const rows = useStabilizedTags(tags, camera.stable_key);
 
   return (
     <section className="panel panel-tight" aria-labelledby={captionId}>
-      <div className="row-between">
+      <div className="row-between tags-table-header">
         <h3 id={captionId} className="panel-heading">
-          Live Detected AprilTags ({tags.length})
+          Live Detected AprilTags (<span className="tags-count-slot">{tags.length}</span>)
         </h3>
         <span className="field-hint">
           Click a row to highlight that tag on the camera canvas.
@@ -33,48 +35,55 @@ export const TagsTable = memo(function TagsTable({
         tabIndex={0}
         role="region"
         aria-labelledby={captionId}
-        className="table-wrapper"
+        className="table-wrapper tags-table-wrapper"
       >
-        <table className="data-table data-table-responsive">
+        <table className="data-table data-table-responsive tags-table">
           <caption className="visually-hidden">
             Live AprilTag detections for camera {camera.name}
           </caption>
           <thead>
             <tr>
-              <th scope="col">Tag ID</th>
-              <th scope="col">Distance (m)</th>
-              <th scope="col">Ambiguity</th>
-              <th scope="col">Reproj Error (px)</th>
-              <th scope="col">Decision Margin</th>
+              <th scope="col" className="col-tag-id">Tag ID</th>
+              <th scope="col" className="col-dist-m">Distance (m)</th>
+              <th scope="col" className="col-ambiguity">Ambiguity</th>
+              <th scope="col" className="col-reproj-px">Reproj Error (px)</th>
+              <th scope="col" className="col-margin">Decision Margin</th>
               <th scope="col" className="col-trust">Trust / Status</th>
             </tr>
           </thead>
           <tbody>
-            {tags.length === 0 ? (
+            {rows.length === 0 ? (
               <tr>
                 <td colSpan={6} className="text-muted">
                   No AprilTags currently detected in {camera.name}.
                 </td>
               </tr>
             ) : (
-              tags.map((tag, idx) => {
+              rows.map(({key, tag, isHeld}) => {
                 const isUnknown = tag.in_layout === false || unknownSet.has(tag.tag_id);
                 const highAmb =
                   !isUnknown &&
                   (tag.reject_reason === 'ambiguity' ||
                     tag.ambiguity > HIGH_AMBIGUITY_RATIO_THRESHOLD);
                 const isSelected = selectedTagId === tag.tag_id;
-                const rowClass = isSelected
-                  ? 'row-active'
-                  : isUnknown || (!tag.valid && !highAmb)
-                    ? 'row-fault'
-                    : highAmb
-                      ? 'row-warn'
-                      : undefined;
+                const rowClass = isHeld
+                  ? isSelected
+                    ? 'row-active row-held'
+                    : 'row-held'
+                  : isSelected
+                    ? 'row-active'
+                    : isUnknown || (!tag.valid && !highAmb)
+                      ? 'row-fault'
+                      : highAmb
+                        ? 'row-warn'
+                        : undefined;
 
-                let trustSev: 'ok' | 'warn' | 'fault' = 'ok';
+                let trustSev: 'ok' | 'warn' | 'fault' | 'neutral' = 'ok';
                 let trustText = result?.is_single_tag ? 'Single-Tag' : 'Multi-Tag';
-                if (!camera.calibrated_for_resolution) {
+                if (isHeld) {
+                  trustSev = 'neutral';
+                  trustText = 'Recent';
+                } else if (!camera.calibrated_for_resolution) {
                   trustSev = 'fault';
                   trustText = 'Uncalibrated';
                 } else if (isUnknown) {
@@ -93,13 +102,13 @@ export const TagsTable = memo(function TagsTable({
 
                 return (
                   <tr
-                    key={`${tag.tag_id}-${idx}`}
+                    key={key}
                     className={rowClass}
                     onClick={() =>
                       onSelectTag(isSelected ? null : tag.tag_id)
                     }
                   >
-                    <th scope="row">
+                    <th scope="row" className="col-tag-id">
                       <button
                         type="button"
                         className="btn btn-compact"
@@ -112,22 +121,22 @@ export const TagsTable = memo(function TagsTable({
                         #{tag.tag_id}
                       </button>
                     </th>
-                    <td data-label="Distance" className="mono">
+                    <td data-label="Distance" className="mono col-dist-m">
                       {Number.isFinite(tag.range_m) && tag.range_m > 0
                         ? `${tag.range_m.toFixed(2)} m`
                         : '—'}
                     </td>
-                    <td data-label="Ambiguity" className="mono">
+                    <td data-label="Ambiguity" className="mono col-ambiguity">
                       {Number.isFinite(tag.ambiguity)
                         ? tag.ambiguity.toFixed(3)
                         : '—'}
                     </td>
-                    <td data-label="Reproj Error" className="mono">
+                    <td data-label="Reproj Error" className="mono col-reproj-px">
                       {Number.isFinite(tag.reprojection_error_px)
                         ? `${tag.reprojection_error_px.toFixed(2)} px`
                         : '—'}
                     </td>
-                    <td data-label="Decision Margin" className="mono">
+                    <td data-label="Decision Margin" className="mono col-margin">
                       {Number.isFinite(tag.decision_margin)
                         ? tag.decision_margin.toFixed(1)
                         : '—'}
