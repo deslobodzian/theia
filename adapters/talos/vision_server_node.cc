@@ -2,6 +2,10 @@
 
 #include <unistd.h>
 
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -153,6 +157,25 @@ world::ObjectClass MapObjectClass(const vision::GenericDetection& det) noexcept 
   return world::ObjectClass::Unknown;
 }
 
+std::filesystem::path CurrentExecutablePath() {
+  std::error_code ec;
+#if defined(__linux__)
+  const auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+  if (!ec && !exe.empty()) return exe;
+#elif defined(__APPLE__)
+  std::uint32_t size = 0;
+  (void)::_NSGetExecutablePath(nullptr, &size);
+  if (size > 0) {
+    std::string buf(size, '\0');
+    if (::_NSGetExecutablePath(buf.data(), &size) == 0) {
+      return std::filesystem::weakly_canonical(
+          std::filesystem::path(buf.c_str()), ec);
+    }
+  }
+#endif
+  return {};
+}
+
 std::filesystem::path ResolveRelativeAsset(
     const std::string& raw, const std::string& config_path,
     const std::filesystem::path& expected_child = {}) {
@@ -165,28 +188,57 @@ std::filesystem::path ResolveRelativeAsset(
     }
     return std::filesystem::exists(cand / expected_child, ec);
   };
+  auto try_root = [&](const std::filesystem::path& root)
+      -> std::optional<std::filesystem::path> {
+    if (root.empty()) return std::nullopt;
+    const auto cand = root / p;
+    if (matches(cand)) {
+      const auto canon = std::filesystem::weakly_canonical(cand, ec);
+      return (!ec && !canon.empty()) ? canon : cand;
+    }
+    return std::nullopt;
+  };
   if (p.is_absolute()) {
     return p;
   }
   if (matches(p)) {
-    return std::filesystem::weakly_canonical(p, ec);
+    const auto canon = std::filesystem::weakly_canonical(p, ec);
+    return (!ec && !canon.empty()) ? canon : p;
+  }
+  for (const char* env_var : {"RUNFILES_DIR", "TEST_SRCDIR"}) {
+    if (const char* base = std::getenv(env_var);
+        base != nullptr && *base != '\0') {
+      const std::filesystem::path root(base);
+      if (auto hit = try_root(root / "_main")) return *hit;
+      if (auto hit = try_root(root)) return *hit;
+    }
+  }
+  if (const auto exe = CurrentExecutablePath(); !exe.empty()) {
+    const std::filesystem::path rf(exe.string() + ".runfiles");
+    if (auto hit = try_root(rf / "_main")) return *hit;
+    if (auto hit = try_root(rf)) return *hit;
+    std::filesystem::path dir = exe.parent_path();
+    for (int depth = 0; depth < kMaxAncestorSearchDepth && !dir.empty();
+         ++depth) {
+      if (auto hit = try_root(dir)) return *hit;
+      const auto parent = dir.parent_path();
+      if (parent == dir) break;
+      dir = parent;
+    }
   }
   if (const char* bwd = std::getenv("BUILD_WORKSPACE_DIRECTORY");
       bwd != nullptr && *bwd != '\0') {
-    const auto cand = std::filesystem::path(bwd) / p;
-    if (matches(cand)) return std::filesystem::weakly_canonical(cand, ec);
+    if (auto hit = try_root(std::filesystem::path(bwd))) return *hit;
   }
   if (const char* bwd = std::getenv("BUILD_WORKING_DIRECTORY");
       bwd != nullptr && *bwd != '\0') {
-    const auto cand = std::filesystem::path(bwd) / p;
-    if (matches(cand)) return std::filesystem::weakly_canonical(cand, ec);
+    if (auto hit = try_root(std::filesystem::path(bwd))) return *hit;
   }
   if (!config_path.empty()) {
     std::filesystem::path dir = std::filesystem::path(config_path).parent_path();
     for (int depth = 0; depth < kMaxAncestorSearchDepth && !dir.empty();
          ++depth) {
-      const auto cand = dir / p;
-      if (matches(cand)) return std::filesystem::weakly_canonical(cand, ec);
+      if (auto hit = try_root(dir)) return *hit;
       const auto parent = dir.parent_path();
       if (parent == dir) break;
       dir = parent;
@@ -266,6 +318,7 @@ struct SharedBridgeState {
   std::vector<std::string> camera_names;
   std::vector<std::string> published_topics;
   std::vector<std::uint32_t> camera_ids;
+  std::vector<std::uint64_t> latency_offset_ns;
   std::vector<std::uint64_t> sim_timestamp_lag_ns;
   std::unordered_map<std::string, std::size_t> cam_index_by_name;
 
@@ -316,11 +369,16 @@ class TalosVisionTransport final : public vision::VisionTransportAdapter {
         result.capture_time_ns > 0
             ? static_cast<std::uint64_t>(result.capture_time_ns)
             : 0ULL;
+    const std::uint64_t lat_ns =
+        (cam_idx < shared_->latency_offset_ns.size())
+            ? shared_->latency_offset_ns[cam_idx]
+            : 0ULL;
     const std::uint64_t lag_ns =
         (shared_->sim_mode && cam_idx < shared_->sim_timestamp_lag_ns.size())
             ? shared_->sim_timestamp_lag_ns[cam_idx]
             : 0ULL;
     const std::uint64_t stamped_ns = base_cap_ns + lag_ns;
+    const std::uint64_t delivery_ns = base_cap_ns + lat_ns + lag_ns;
 
     const bool pose_valid =
         result.success && result.pose.valid &&
@@ -353,7 +411,7 @@ class TalosVisionTransport final : public vision::VisionTransportAdapter {
     }
     q.push_back(QueuedPoseObs{
         .capture_ns = base_cap_ns,
-        .delivery_ns = stamped_ns,
+        .delivery_ns = delivery_ns,
         .obs = obs,
     });
 
@@ -624,6 +682,7 @@ struct VisionServerNode::Impl {
     std::vector<vision::server::SeededCameraConfig> seeded;
     seeded.reserve(cam_names.size());
     shared->camera_ids.reserve(cam_names.size());
+    shared->latency_offset_ns.reserve(cam_names.size());
     shared->sim_timestamp_lag_ns.reserve(cam_names.size());
     shared->published_topics.reserve(cam_names.size());
     shared->pending_obs.resize(cam_names.size());
@@ -785,6 +844,8 @@ struct VisionServerNode::Impl {
 
       shared->cam_index_by_name[cam] = i;
       shared->camera_ids.push_back(talos::hardware::sim::VisionCameraId(cam));
+      shared->latency_offset_ns.push_back(static_cast<std::uint64_t>(
+          std::max<long long>(0LL, std::llround(cam_latency_us * vision::kNsPerUs))));
       shared->sim_timestamp_lag_ns.push_back(
           static_cast<std::uint64_t>(std::max<std::int64_t>(0, sc.sim_timestamp_lag_ns)));
       shared->published_topics.push_back("/" + shared->node_name + "/state/" +
@@ -851,9 +912,19 @@ struct VisionServerNode::Impl {
     // 5. Build and start embedded Theia VisionServer in "talos" transport mode.
     transport = std::make_shared<TalosVisionTransport>(shared);
 
+    // Under Bazel test (`TEST_TMPDIR` set), avoid colliding on default port
+    // 5806 across concurrent parallel test processes unless explicitly opted in.
+    const bool in_bazel_test = (std::getenv("TEST_TMPDIR") != nullptr);
+    const bool keep_test_port =
+        (std::getenv("THEIA_TALOS_KEEP_HTTP_PORT") != nullptr);
+    const std::uint16_t effective_http_port =
+        (in_bazel_test && !keep_test_port && http_port == kDefaultTalosHttpPort)
+            ? 0
+            : static_cast<std::uint16_t>(http_port);
+
     vision::server::ServerConfig scfg;
     scfg.bind_address = bind_address;
-    scfg.port = static_cast<std::uint16_t>(http_port);
+    scfg.port = effective_http_port;
     scfg.enable_http_server = enable_http;
     scfg.web_dir = ResolveWebDir(raw_web_dir, node.config_path());
     scfg.config_path = effective_config_path;

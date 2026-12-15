@@ -384,5 +384,39 @@ TEST(VisionServerNodeTest, RasterizedSimTracksMovingChassisOverIpc) {
   std::filesystem::remove_all(tmp);
 }
 
+TEST(VisionServerNodeTest,
+     ResolvesRelativeLayoutViaRunfilesAndAvoidsPort5806CollisionUnderBazelTest) {
+  const auto tmp = std::filesystem::path(::testing::TempDir()) /
+                   ("talos_vision_srv_rf_" + std::to_string(::getpid()));
+  std::filesystem::remove_all(tmp);
+  // Relative path resolved via RUNFILES_DIR / TEST_SRCDIR even when config lives
+  // in an unrelated temp dir.
+  const auto robot_toml = WriteTestRobotConfig(
+      tmp, "testdata/test_field_layout.json", false, 5806);
+
+  // Two concurrent nodes configured with default http_port = 5806 both succeed
+  // under Bazel test (TEST_TMPDIR set) by binding distinct ephemeral ports, and
+  // resolve the relative field layout via Bazel runfiles.
+  talos::testing::Sim sim1(robot_toml.string());
+  auto& n1 = sim1.add<VisionServerNode>("vision");
+  ASSERT_TRUE(n1.server_started());
+  ASSERT_GT(n1.http_port(), 0u);
+  EXPECT_NE(n1.http_port(), 5806u);
+
+  talos::testing::Sim sim2(robot_toml.string());
+  auto& n2 = sim2.add<VisionServerNode>("vision");
+  ASSERT_TRUE(n2.server_started());
+  ASSERT_GT(n2.http_port(), 0u);
+  EXPECT_NE(n2.http_port(), n1.http_port());
+
+  const auto st_resp = DoHttp(n1.http_port(), "GET", "/api/state");
+  ASSERT_EQ(st_resp.status, 200) << st_resp.body;
+  const auto st = nlohmann::json::parse(st_resp.body);
+  EXPECT_FALSE(st["field"]["tags"].empty()) << st["field"].dump();
+  EXPECT_FALSE(st.contains("layout_load_error")) << st.dump();
+
+  std::filesystem::remove_all(tmp);
+}
+
 }  // namespace
 }  // namespace talos_vision
