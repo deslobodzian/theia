@@ -2403,10 +2403,12 @@ TEST(VisionServerTest, GyroPriorMidpointLookupWithExposureAndLatencyOffset) {
   scfg.record_dir = tmp_root / "rec";
   scfg.load_persisted_config = true;
   scfg.nt4_config.enabled = true;
+  scfg.nt4_config.use_imu_prior = true;
   scfg.nt4_config.server_host = "127.0.0.1";
   scfg.nt4_config.server_port = nt_port;
   scfg.nt4_config.reconnect_interval_ms = 50;
   scfg.nt4_enabled_override = true;
+  scfg.nt4_use_imu_override = true;
   scfg.nt4_host_override = true;
   scfg.nt4_port_override = true;
   scfg.clock_fn = clock_fn;
@@ -8986,27 +8988,39 @@ TEST(VisionServerTest,
   ASSERT_TRUE(srv.Start());
   const uint16_t port = srv.bound_port();
 
-  // 1. gyro_rotation2d_topic emitted in live /api/state and round-trips via POST /api/nt4.
+  // 1. use_imu_prior defaults false and gyro_rotation2d_topic round-trips via POST /api/nt4,
+  //    export, import, and disk persistence.
   {
     const auto st0 = nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+    ASSERT_TRUE(st0["nt4"].contains("use_imu_prior"));
+    EXPECT_FALSE(st0["nt4"]["use_imu_prior"].get<bool>());
     ASSERT_TRUE(st0["nt4"].contains("gyro_rotation2d_topic"));
     EXPECT_EQ(st0["nt4"]["gyro_rotation2d_topic"].get<std::string>(), "");
 
     const auto r_set = DoHttp(
         port, "POST", "/api/nt4",
-        R"({"gyro_rotation2d_topic":"/SmartDashboard/Gyro","team_number":5687,"table_prefix":"/vision_alt"})");
+        R"({"use_imu_prior":true,"gyro_rotation2d_topic":"/SmartDashboard/Gyro","team_number":5687,"table_prefix":"/vision_alt"})");
     ASSERT_EQ(r_set.status, 200) << r_set.body;
     const auto st1 = nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+    EXPECT_TRUE(st1["nt4"]["use_imu_prior"].get<bool>());
     EXPECT_EQ(st1["nt4"]["gyro_rotation2d_topic"].get<std::string>(),
               "/SmartDashboard/Gyro");
     EXPECT_EQ(st1["nt4"]["team_number"].get<int>(), 5687);
     EXPECT_EQ(st1["nt4"]["table_prefix"].get<std::string>(), "/vision_alt");
 
-    // Empty string resets custom gyro topic override cleanly.
+    // Exported config carries both use_imu_prior and gyro_rotation2d_topic.
+    const auto exp =
+        nlohmann::json::parse(DoHttp(port, "GET", "/api/config/export").body);
+    EXPECT_TRUE(exp["nt4"]["use_imu_prior"].get<bool>());
+    EXPECT_EQ(exp["nt4"]["gyro_rotation2d_topic"].get<std::string>(),
+              "/SmartDashboard/Gyro");
+
+    // Empty string resets custom gyro topic override and false disables IMU prior.
     const auto r_clr = DoHttp(port, "POST", "/api/nt4",
-                              R"({"gyro_rotation2d_topic":""})");
+                              R"({"use_imu_prior":false,"gyro_rotation2d_topic":""})");
     ASSERT_EQ(r_clr.status, 200) << r_clr.body;
     const auto st2 = nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+    EXPECT_FALSE(st2["nt4"]["use_imu_prior"].get<bool>());
     EXPECT_EQ(st2["nt4"]["gyro_rotation2d_topic"].get<std::string>(), "");
   }
 
@@ -9016,6 +9030,8 @@ TEST(VisionServerTest,
       R"("not-an-object")",
       R"({"enabled":"true"})",
       R"({"publish_detections_json":1})",
+      R"({"use_imu_prior":"true"})",
+      R"({"use_imu_prior":1})",
       R"({"server_port":0})",
       R"({"server_port":-1})",
       R"({"server_port":65536})",
@@ -9794,6 +9810,426 @@ TEST(VisionServerTest, SingleCameraModeFiltersHotplugAndPreservesPersistedConfig
   }
 
   std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(VisionServerTest,
+     ImuPriorDisabledByDefaultProtectsAgainstBiasedGyroAndTogglesAtRuntime) {
+  const auto tmp_root =
+      std::filesystem::temp_directory_path() / "vision_server_imu_toggle_test";
+  std::filesystem::remove_all(tmp_root);
+  std::filesystem::create_directories(tmp_root);
+
+  // Single-tag layout where a wildly biased IMU heading (+1.2 rad error)
+  // would severely corrupt pose estimation if erroneously enabled.
+  FieldLayout layout;
+  layout.name = "Single Tag IMU Toggle Field";
+  layout.length_m = 16.54;
+  layout.width_m = 8.07;
+  layout.origin_convention = FieldOriginConvention::kBlueWallLegacy;
+  {
+    const auto R_wpi_at = WpilibTagFromAprilTagFrame();
+    const auto T_wpi =
+        MakeFieldRobotPose(4.5, 4.0, 3.14159265358979323846, 0.90);
+    FieldTag ft;
+    ft.id = 1;
+    ft.tag_size_m = 0.1651;
+    ft.wpi_pose = Pose3d::FromSE3(T_wpi);
+    ft.T_field_tag_at.R = gpu_apriltags::mat3_mul(T_wpi.R, R_wpi_at);
+    ft.T_field_tag_at.t = T_wpi.t;
+    layout.tags.push_back(ft);
+    layout.solver_layout.add_tag(1, ft.T_field_tag_at, 0.1651);
+  }
+  const auto layout_path = tmp_root / "single_tag_layout.json";
+  {
+    std::ofstream(layout_path) << R"({
+      "name": "Single Tag IMU Toggle Field",
+      "origin": "blue_wall",
+      "field": {"length": 16.54, "width": 8.07},
+      "tags": [
+        {"ID": 1, "pose": {"translation": {"x": 4.5, "y": 4.0, "z": 0.90}, "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}}
+      ]
+    })";
+  }
+
+  // Multi-session mock NT4 server that replies to RTT pings and immediately
+  // pushes a wildly biased gyro heading (+1.25 rad vs true 0.05 rad).
+  constexpr double kTrueYawRad = 0.05;
+  constexpr double kBiasedGyroYawRad = 1.25;
+  int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(lfd, 0);
+  int one = 1;
+  ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  ASSERT_EQ(::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+  socklen_t alen = sizeof(addr);
+  ASSERT_EQ(::getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &alen), 0);
+  const uint16_t nt_port = ntohs(addr.sin_port);
+  ASSERT_EQ(::listen(lfd, 4), 0);
+  {
+    const int fl = ::fcntl(lfd, F_GETFL, 0);
+    if (fl >= 0) ::fcntl(lfd, F_SETFL, fl | O_NONBLOCK);
+  }
+
+  std::atomic<bool> nt_stop{false};
+  std::atomic<int> nt_sessions{0};
+  std::thread nt_thread;
+  struct Cleanup {
+    std::atomic<bool>& stop;
+    int& fd;
+    std::thread& th;
+    std::filesystem::path dir;
+    ~Cleanup() {
+      stop.store(true, std::memory_order_release);
+      if (fd >= 0) {
+        ::shutdown(fd, SHUT_RDWR);
+      }
+      if (th.joinable()) th.join();
+      if (fd >= 0) {
+        ::close(fd);
+        fd = -1;
+      }
+      std::error_code ec;
+      std::filesystem::remove_all(dir, ec);
+    }
+  } guard{nt_stop, lfd, nt_thread, tmp_root};
+
+  nt_thread = std::thread([&]() {
+    while (!nt_stop.load(std::memory_order_acquire)) {
+      pollfd pfd{.fd = lfd, .events = POLLIN, .revents = 0};
+      if (::poll(&pfd, 1, 20) <= 0) continue;
+      const int cfd = ::accept(lfd, nullptr, nullptr);
+      if (cfd < 0) continue;
+      {
+        const int fl = ::fcntl(cfd, F_GETFL, 0);
+        if (fl >= 0) ::fcntl(cfd, F_SETFL, fl & ~O_NONBLOCK);
+      }
+      timeval tv{.tv_sec = 0, .tv_usec = 15000};
+      ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+      std::string req;
+      char hbuf[1024];
+      while (!nt_stop.load(std::memory_order_acquire) &&
+             req.find("\r\n\r\n") == std::string::npos) {
+        const ssize_t n = ::recv(cfd, hbuf, sizeof(hbuf), 0);
+        if (n > 0) req.append(hbuf, static_cast<size_t>(n));
+        else if (n == 0) break;
+      }
+      const auto kpos = req.find("Sec-WebSocket-Key: ");
+      if (kpos == std::string::npos) {
+        ::close(cfd);
+        continue;
+      }
+      const auto kend = req.find("\r\n", kpos);
+      const std::string key = req.substr(kpos + 19, kend - (kpos + 19));
+      const std::string resp =
+          "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+          "Connection: Upgrade\r\nSec-WebSocket-Accept: " +
+          nt4::ComputeWebSocketAcceptKey(key) +
+          "\r\nSec-WebSocket-Protocol: v4.1.networktables.first.wpi.edu\r\n\r\n";
+      ::send(cfd, resp.data(), resp.size(), 0);
+      nt_sessions.fetch_add(1, std::memory_order_acq_rel);
+
+      const std::string ann = nlohmann::json::array({{
+          {"method", "announce"},
+          {"params",
+           {{"name", "/vision/gyro_yaw_rad"}, {"id", 42}, {"type", "double"}}},
+      }}).dump();
+      auto ann_ws = nt4::EncodeWsFrame(
+          nt4::WsOpcode::kText, reinterpret_cast<const uint8_t*>(ann.data()),
+          ann.size(), false);
+      ::send(cfd, ann_ws.data(), ann_ws.size(), 0);
+
+      std::vector<uint8_t> rx;
+      int64_t last_gyro_push_ns = 0;
+      while (!nt_stop.load(std::memory_order_acquire)) {
+        const int64_t now_ns = steady_now_ns();
+        if (now_ns - last_gyro_push_ns >= 15'000'000LL) {
+          auto df = nt4::EncodeNt4DataFrame(nt4::Nt4BinaryFrame{
+              42, now_ns / 1000LL, static_cast<int32_t>(nt4::Nt4TypeId::kDouble),
+              kBiasedGyroYawRad});
+          auto ws =
+              nt4::EncodeWsFrame(nt4::WsOpcode::kBinary, df.data(), df.size(), false);
+          ::send(cfd, ws.data(), ws.size(), 0);
+          last_gyro_push_ns = now_ns;
+        }
+        uint8_t buf[4096];
+        const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+        if (n == 0) break;
+        if (n < 0) {
+          if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+          break;
+        }
+        rx.insert(rx.end(), buf, buf + n);
+        nt4::WsFrame wf;
+        while (nt4::TryDecodeWsFrame(rx, wf)) {
+          if (wf.opcode == nt4::WsOpcode::kBinary) {
+            std::vector<nt4::Nt4BinaryFrame> dfs;
+            if (nt4::DecodeNt4DataFrames(wf.payload.data(), wf.payload.size(),
+                                         dfs)) {
+              for (const auto& df : dfs) {
+                if (df.topic_id == -1 &&
+                    std::holds_alternative<int64_t>(df.value)) {
+                  const int64_t tx_us = std::get<int64_t>(df.value);
+                  const int64_t srv_us = steady_now_ns() / 1000LL;
+                  auto rmp = nt4::EncodeNt4DataFrame(nt4::Nt4BinaryFrame{
+                      -1, srv_us, static_cast<int32_t>(nt4::Nt4TypeId::kInt),
+                      tx_us});
+                  auto rws = nt4::EncodeWsFrame(nt4::WsOpcode::kBinary,
+                                                rmp.data(), rmp.size(), false);
+                  ::send(cfd, rws.data(), rws.size(), 0);
+                }
+              }
+            }
+          }
+        }
+      }
+      ::close(cfd);
+    }
+  });
+
+  class ManualFrameSource final : public CameraSource {
+   public:
+    explicit ManualFrameSource(CameraSourceConfig c) : cfg_(std::move(c)) {}
+    ~ManualFrameSource() override { Stop(); }
+    uint32_t camera_id() const override { return cfg_.camera_id; }
+    std::string device_id() const override { return cfg_.device_path; }
+    std::string name() const override { return cfg_.name; }
+    std::string stable_key() const override { return cfg_.stable_key; }
+    std::vector<CameraMode> SupportedModes() const override {
+      return {{1280, 720, 30.0, PixelFormat::kGray8}};
+    }
+    CameraMode CurrentMode() const override {
+      return {1280, 720, 30.0, PixelFormat::kGray8};
+    }
+    bool SetMode(const CameraMode&) override { return true; }
+    CameraControls GetControls() const override { return cfg_.controls; }
+    bool SetControls(const CameraControls&) override { return true; }
+    void SetFrameCallback(FrameCallback cb) override {
+      std::lock_guard lk(mu_);
+      cb_ = std::move(cb);
+    }
+    void SetConnectionCallback(ConnectionCallback) override {}
+    bool Start() override {
+      running_.store(true, std::memory_order_release);
+      return true;
+    }
+    void Stop() override { running_.store(false, std::memory_order_release); }
+    bool IsRunning() const override {
+      return running_.load(std::memory_order_acquire);
+    }
+    bool IsConnected() const override {
+      return running_.load(std::memory_order_acquire);
+    }
+    void EmitFrame(const Frame& f) {
+      FrameCallback cb;
+      {
+        std::lock_guard lk(mu_);
+        cb = cb_;
+      }
+      if (cb) cb(f);
+    }
+
+   private:
+    CameraSourceConfig cfg_;
+    mutable std::mutex mu_;
+    FrameCallback cb_;
+    std::atomic<bool> running_{false};
+  };
+
+  const auto cam_model = gpu_apriltags::CameraModel::make_pinhole(
+      760.0, 760.0, 640.0, 360.0, 1280, 720);
+  const auto extrinsics =
+      CameraExtrinsics::FromXyzYprDeg(0.25, 0.0, 0.45, 0.0, 0.0, 0.0);
+  const auto cfg_path = tmp_root / "vision_config.json";
+  {
+    VisionConfig vc;
+    vc.field_layout_path = layout_path.string();
+    CameraConfigEntry cam;
+    cam.stable_key = "imu-toggle-cam1";
+    cam.name = "imu-toggle-cam";
+    cam.enabled = true;
+    cam.requested_mode = CameraMode{1280, 720, 30.0, PixelFormat::kGray8};
+    cam.detector.backend = "cpu";
+    cam.extrinsics = extrinsics;
+    CalibrationRecord rec;
+    rec.camera_model = cam_model;
+    rec.reproj_error_px = 0.1;
+    rec.quality_label = "Good";
+    rec.timestamp_iso = CurrentUtcIso8601();
+    cam.calibrations["1280x720"] = rec;
+    vc.cameras["imu-toggle-cam1"] = cam;
+    std::string err;
+    ASSERT_TRUE(SaveToFile(cfg_path, vc, &err)) << err;
+  }
+
+  std::vector<uint8_t> gray;
+  const auto T_robot_true = MakeFieldRobotPose(2.7, 4.0, kTrueYawRad, 0.0);
+  ASSERT_EQ(RenderFieldTagsGray8(layout, cam_model, extrinsics, T_robot_true, gray)
+                .size(),
+            1u);
+
+  ManualFrameSource* raw_src = nullptr;
+  ServerConfig scfg;
+  scfg.bind_address = "127.0.0.1";
+  scfg.port = 0;
+  scfg.demo_mode = false;
+  scfg.width = 1280;
+  scfg.height = 720;
+  scfg.fps = 30.0;
+  scfg.field_layout_path = layout_path.string();
+  scfg.config_path = cfg_path;
+  scfg.record_dir = tmp_root / "rec";
+  scfg.load_persisted_config = true;
+  scfg.nt4_config.enabled = true;
+  scfg.nt4_config.server_host = "127.0.0.1";
+  scfg.nt4_config.server_port = nt_port;
+  scfg.nt4_config.reconnect_interval_ms = 50;
+  scfg.nt4_enabled_override = true;
+  scfg.nt4_host_override = true;
+  scfg.nt4_port_override = true;
+  scfg.enumerate_devices_fn = []() -> std::vector<CaptureDevice> {
+    CaptureDevice d;
+    d.id = "imu-toggle-dev";
+    d.stable_key = "imu-toggle-cam1";
+    d.name = "imu-toggle-cam";
+    return {d};
+  };
+  scfg.camera_source_factory = [&](const CameraSourceConfig& c) {
+    auto s = std::make_unique<ManualFrameSource>(c);
+    raw_src = s.get();
+    return s;
+  };
+
+  VisionServer srv(scfg);
+  ASSERT_TRUE(srv.Start());
+  ASSERT_NE(raw_src, nullptr);
+  const uint16_t port = srv.bound_port();
+
+  auto wait_for_nt_sync = [&]() {
+    for (int i = 0; i < 150; ++i) {
+      const auto r = DoHttp(port, "GET", "/api/state");
+      if (r.status == 200) {
+        const auto j = nlohmann::json::parse(r.body);
+        if (j["nt4"]["clock_synced"].get<bool>()) return true;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    return false;
+  };
+  auto emit_and_wait = [&](uint64_t seq) -> nlohmann::json {
+    const int64_t ts = steady_now_ns();
+    FrameMetadata meta;
+    meta.camera_id = 0;
+    meta.sequence_number = seq;
+    meta.capture_time_ns = ts;
+    meta.raw_timestamp_ns = ts;
+    meta.timestamp_kind = TimestampKind::kExposure;
+    meta.width = 1280;
+    meta.height = 720;
+    meta.stride = 1280;
+    meta.format = PixelFormat::kGray8;
+    raw_src->EmitFrame(Frame::Borrowed(meta, gray.data(), gray.size()));
+    for (int i = 0; i < 120; ++i) {
+      const auto r = DoHttp(port, "GET", "/api/state");
+      if (r.status == 200) {
+        const auto st = nlohmann::json::parse(r.body);
+        if (!st["cameras"].empty() &&
+            st["cameras"][0]["frames_processed"].get<uint64_t>() >= seq) {
+          return st;
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    return nlohmann::json{};
+  };
+
+  ASSERT_TRUE(wait_for_nt_sync());
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+  // 1. Default OFF: biased +1.25 rad gyro MUST be ignored -> pure visual pose
+  //    stays accurate to ground truth (2.7, 4.0, 0.05).
+  {
+    const auto st = emit_and_wait(1);
+    ASSERT_TRUE(st.is_object() && !st.empty());
+    EXPECT_FALSE(st["nt4"]["use_imu_prior"].get<bool>());
+    const auto& pose = st["cameras"][0]["latest_result"]["pose"];
+    ASSERT_TRUE(pose["valid"].get<bool>());
+    EXPECT_FALSE(pose["used_imu_prior"].get<bool>());
+    EXPECT_NEAR(pose["x_m"].get<double>(), 2.7, 0.08);
+    EXPECT_NEAR(pose["y_m"].get<double>(), 4.0, 0.08);
+    EXPECT_NEAR(pose["yaw_rad"].get<double>(), kTrueYawRad, 0.06);
+  }
+
+  // 2. Opt in live via POST /api/nt4 -> server uses IMU heading prior.
+  {
+    const int prev_sessions = nt_sessions.load(std::memory_order_acquire);
+    const auto r = DoHttp(port, "POST", "/api/nt4", R"({"use_imu_prior":true})");
+    ASSERT_EQ(r.status, 200) << r.body;
+    for (int i = 0; i < 120 && nt_sessions.load(std::memory_order_acquire) <= prev_sessions; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    ASSERT_TRUE(wait_for_nt_sync());
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    const auto st = emit_and_wait(2);
+    ASSERT_TRUE(st.is_object() && !st.empty());
+    EXPECT_TRUE(st["nt4"]["use_imu_prior"].get<bool>());
+    const auto& pose = st["cameras"][0]["latest_result"]["pose"];
+    ASSERT_TRUE(pose["valid"].get<bool>());
+    EXPECT_TRUE(pose["used_imu_prior"].get<bool>());
+    // Confirm the biased gyro actually pulled the solve away from true yaw
+    // when enabled (proving our test's Frame 1 & Frame 3 assertions are real).
+    EXPECT_GT(std::abs(pose["yaw_rad"].get<double>() - kTrueYawRad), 0.3);
+  }
+
+  // 3. Save with use_imu_prior=true, then disable live via POST /api/nt4 ->
+  //    immediately reverts to unbiased visual pose.
+  ASSERT_EQ(DoHttp(port, "POST", "/api/config/save", "{}").status, 200);
+  {
+    const auto r = DoHttp(port, "POST", "/api/nt4", R"({"use_imu_prior":false})");
+    ASSERT_EQ(r.status, 200) << r.body;
+    const auto st = emit_and_wait(3);
+    ASSERT_TRUE(st.is_object() && !st.empty());
+    EXPECT_FALSE(st["nt4"]["use_imu_prior"].get<bool>());
+    const auto& pose = st["cameras"][0]["latest_result"]["pose"];
+    ASSERT_TRUE(pose["valid"].get<bool>());
+    EXPECT_FALSE(pose["used_imu_prior"].get<bool>());
+    EXPECT_NEAR(pose["x_m"].get<double>(), 2.7, 0.08);
+    EXPECT_NEAR(pose["y_m"].get<double>(), 4.0, 0.08);
+    EXPECT_NEAR(pose["yaw_rad"].get<double>(), kTrueYawRad, 0.06);
+  }
+  srv.Stop();
+
+  // 4. Restart loading persisted config -> restores saved use_imu_prior=true.
+  {
+    ServerConfig reload_cfg = scfg;
+    reload_cfg.nt4_config.enabled = false;
+    reload_cfg.nt4_enabled_override = true;
+    reload_cfg.nt4_use_imu_override = false;
+    VisionServer srv_reloaded(reload_cfg);
+    ASSERT_TRUE(srv_reloaded.Start());
+    const auto st =
+        nlohmann::json::parse(DoHttp(srv_reloaded.bound_port(), "GET", "/api/state").body);
+    EXPECT_TRUE(st["nt4"]["use_imu_prior"].get<bool>());
+    srv_reloaded.Stop();
+  }
+
+  // 5. Restart with CLI --no-imu override -> overrides persisted true back to false.
+  {
+    ServerConfig cli_off_cfg = scfg;
+    cli_off_cfg.nt4_config.enabled = false;
+    cli_off_cfg.nt4_enabled_override = true;
+    cli_off_cfg.nt4_config.use_imu_prior = false;
+    cli_off_cfg.nt4_use_imu_override = true;
+    VisionServer srv_cli_off(cli_off_cfg);
+    ASSERT_TRUE(srv_cli_off.Start());
+    const auto st =
+        nlohmann::json::parse(DoHttp(srv_cli_off.bound_port(), "GET", "/api/state").body);
+    EXPECT_FALSE(st["nt4"]["use_imu_prior"].get<bool>());
+    srv_cli_off.Stop();
+  }
 }
 
 }  // namespace

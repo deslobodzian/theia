@@ -102,6 +102,8 @@ export const SetupTestingView = memo(function SetupTestingView({
   const layoutSelectId = useId();
   const layoutUploadId = useId();
   const ntEnabledId = useId();
+  const ntUseImuId = useId();
+  const ntUseImuHintId = useId();
   const ntDetJsonId = useId();
   const ntTeamId = useId();
   const ntHostId = useId();
@@ -116,6 +118,9 @@ export const SetupTestingView = memo(function SetupTestingView({
   const faultSelectId = useId();
 
   const [ntEnabled, setNtEnabled] = useState(snapshot.nt4.enabled);
+  const [ntUseImuPrior, setNtUseImuPrior] = useState(
+    Boolean(snapshot.nt4.use_imu_prior),
+  );
   const [ntPublishDetJson, setNtPublishDetJson] = useState(
     Boolean(snapshot.nt4.publish_detections_json),
   );
@@ -146,6 +151,7 @@ export const SetupTestingView = memo(function SetupTestingView({
 
   useEffect(() => {
     setNtEnabled(snapshot.nt4.enabled);
+    setNtUseImuPrior(Boolean(snapshot.nt4.use_imu_prior));
     setNtPublishDetJson(Boolean(snapshot.nt4.publish_detections_json));
     setNtTeam(String(snapshot.nt4.team_number));
     setNtHost(snapshot.nt4.server_host);
@@ -161,6 +167,7 @@ export const SetupTestingView = memo(function SetupTestingView({
     }
   }, [
     snapshot.nt4.enabled,
+    snapshot.nt4.use_imu_prior,
     snapshot.nt4.publish_detections_json,
     snapshot.nt4.team_number,
     snapshot.nt4.server_host,
@@ -185,6 +192,7 @@ export const SetupTestingView = memo(function SetupTestingView({
     try {
       const patch: Nt4ConfigPatch = {
         enabled: ntEnabled,
+        use_imu_prior: ntUseImuPrior,
         publish_detections_json: ntPublishDetJson,
         team_number: Number(ntTeam) || 0,
         server_host: ntHost.trim(),
@@ -613,6 +621,26 @@ export const SetupTestingView = memo(function SetupTestingView({
                 />
               </div>
 
+              <div className="field-group">
+                <label className="check-label" htmlFor={ntUseImuId}>
+                  <input
+                    id={ntUseImuId}
+                    name="nt4_use_imu_prior"
+                    type="checkbox"
+                    checked={ntUseImuPrior}
+                    aria-describedby={ntUseImuHintId}
+                    disabled={disabled || ntBusy}
+                    onChange={(e) => setNtUseImuPrior(e.target.checked)}
+                  />
+                  <span>Use robot IMU heading prior for pose estimation</span>
+                </label>
+                <span id={ntUseImuHintId} className="field-hint">
+                  Off by default (pure visual AprilTag pose). Only enable when the
+                  robot gyro is accurately zeroed and low-drift — a biased IMU
+                  will bias estimated poses.
+                </span>
+              </div>
+
               {snapshot.demo_mode === true && (
                 <div className="row-between">
                   <span className="field-label">Sim Pose</span>
@@ -670,8 +698,8 @@ export const SetupTestingView = memo(function SetupTestingView({
                         </label>
                         <span
                           className="label-help-tip"
-                          title="NT4 struct:Rotation2d topic subscribed for IMU heading prior on single-tag disambiguation (leave blank to disable)."
-                          aria-label="NT4 struct:Rotation2d topic subscribed for IMU heading prior on single-tag disambiguation."
+                          title="Optional custom NT4 struct:Rotation2d topic when IMU heading prior is enabled (blank uses <prefix>/gyro_rotation2d)."
+                          aria-label="Optional custom NT4 struct:Rotation2d topic when IMU heading prior is enabled (blank uses <prefix>/gyro_rotation2d)."
                         >
                           ?
                         </span>
@@ -683,9 +711,9 @@ export const SetupTestingView = memo(function SetupTestingView({
                       type="text"
                       className="field-input field-input-mono"
                       value={ntGyroTopic}
-                      placeholder="/Drive/GyroRotation"
+                      placeholder={`${ntPrefix.trim() || '/vision'}/gyro_rotation2d`}
                       aria-describedby={ntGyroHintId}
-                      disabled={disabled || ntBusy}
+                      disabled={disabled || ntBusy || !ntUseImuPrior}
                       spellCheck={false}
                       autoCapitalize="none"
                       autoCorrect="off"
@@ -695,7 +723,16 @@ export const SetupTestingView = memo(function SetupTestingView({
                       }}
                     />
                     <span id={ntGyroHintId} className="field-hint">
-                      <code>struct:Rotation2d</code> heading prior (blank = off)
+                      {ntUseImuPrior ? (
+                        <>
+                          Custom <code>struct:Rotation2d</code> topic (blank uses{' '}
+                          <code>{`${ntPrefix.trim() || '/vision'}/gyro_rotation2d`}</code>)
+                        </>
+                      ) : (
+                        <>
+                          Inactive while IMU heading prior is off (enable above to subscribe)
+                        </>
+                      )}
                     </span>
                   </div>
 

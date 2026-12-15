@@ -693,6 +693,7 @@ export interface Nt4State {
   connected: boolean;
   clock_synced?: boolean;
   publish_detections_json?: boolean;
+  use_imu_prior?: boolean;
   resolved_address: string;
   server_host: string;
   server_port: number;
@@ -927,6 +928,7 @@ export interface Nt4ConfigPatch {
   team_number?: number;
   table_prefix?: string;
   publish_detections_json?: boolean;
+  use_imu_prior?: boolean;
   gyro_rotation2d_topic?: string;
   sim_robot_pose_topic?: string;
 }

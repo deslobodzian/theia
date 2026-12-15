@@ -211,10 +211,25 @@ class ArgumentSplittingAndValidationTest(unittest.TestCase):
             ld.validate_local_args(args_demo, is_dev=True)
             cmd_demo = ld.build_vision_server_command("/bin/vision_server", td, args_demo, extra_demo)
             self.assertIn("--demo", cmd_demo)
+            self.assertNotIn("--use-imu", cmd_demo)
+            self.assertNotIn("--no-imu", cmd_demo)
             self.assertEqual(
                 cmd_demo[cmd_demo.index("--sim-pose-topic") + 1],
                 "/AdvantageKit/RealOutputs/RobotPose",
             )
+
+            # 5. --use-imu and --no-imu forward cleanly to vision_server.
+            args_imu, extra_imu = self._parse(["run", "--sim", "--use-imu"])
+            ld.validate_local_args(args_imu, is_dev=False)
+            cmd_imu = ld.build_vision_server_command("/bin/vision_server", td, args_imu, extra_imu)
+            self.assertIn("--use-imu", cmd_imu)
+            self.assertNotIn("--no-imu", cmd_imu)
+
+            args_no_imu, extra_no_imu = self._parse(["run", "--sim", "--no-imu"])
+            ld.validate_local_args(args_no_imu, is_dev=False)
+            cmd_no_imu = ld.build_vision_server_command("/bin/vision_server", td, args_no_imu, extra_no_imu)
+            self.assertIn("--no-imu", cmd_no_imu)
+            self.assertNotIn("--use-imu", cmd_no_imu)
 
     def test_sim_mode_fail_closed_rejections(self):
         args_no_nt, _ = self._parse(["run", "--sim", "--no-nt"])
@@ -245,6 +260,8 @@ class ArgumentSplittingAndValidationTest(unittest.TestCase):
             (["run", "--sim", "--nt-host", "127.0.0.1", "--nt-team", "5687"], False),
             (["run", "--sim", "--port", "5810", "--nt-port", "5810"], False),
             (["dev", "--sim", "--ui-port", "5810", "--nt-port", "5810"], True),
+            (["run", "--sim", "--use-imu", "--no-imu"], False),
+            (["dev", "--demo", "--use-imu", "--no-nt"], True),
         ]
         for argv, is_dev in bad_cases:
             args, _ = self._parse(argv)

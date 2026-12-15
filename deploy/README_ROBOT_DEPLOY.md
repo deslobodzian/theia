@@ -168,10 +168,12 @@ When deploying `FRCVisionServer.app` for the first time (or after switching to a
 - In WPILib 2027 (SystemCore) C++23, convert wire timestamps to nanosecond units via `obs.CaptureTimeNs()` (`capture_time_us * 1'000LL` as `wpi::units::nanosecond_t`) or `obs.CaptureTimeSec()` (`wpi::units::second_t`) before passing measurements into `wpi::math::SwerveDrivePoseEstimator`.
 - Reject observations when `/vision/heartbeat` has not changed within **250 ms** (any change to a positive counter counts as alive, so mid-match `vision_server` restarts that reset `/vision/heartbeat` back to `1` recover immediately), when `capture_time_us` is older than **500 ms** or > 50 ms in the future, when `/vision/healthy` is `false`, when `/vision/demo` or `/vision/replay` is `true`, when `/vision/source` is not `"live"` (or `obs.source != ObservationSource::kLive`), or when `/vision/fused/disagreement_alert` is `true`.
 
-### Inbound Gyro Heading Topics (for IMU-Constrained MegaTag2 Solves)
+### Inbound Gyro Heading Topics (Optional IMU-Constrained MegaTag2 Solves)
 
-Publish either topic from robot code at 50–100 Hz (with `keepDuplicates = true` and `Flush()`):
-- `/vision/gyro_rotation2d` (`struct:Rotation2d`, recommended) **or**
+> **Off by default:** IMU-aided pose estimation (`nt4.use_imu_prior`) defaults to `false` so an uncalibrated, mis-zeroed, or drifted robot IMU cannot bias AprilTag pose solves. Opt in explicitly via the Setup UI (**Use robot IMU heading prior for pose estimation**), `POST /api/nt4` (`{"use_imu_prior": true}`), persisted `nt4.use_imu_prior`, or `--use-imu` only when the robot gyro heading is accurately zeroed and low-drift.
+
+When enabled, publish either topic from robot code at 50–100 Hz (with `keepDuplicates = true` and `Flush()`):
+- `/vision/gyro_rotation2d` (`struct:Rotation2d`, recommended; or custom `nt4.gyro_rotation2d_topic`) **or**
 - `/vision/gyro_yaw_rad` (`double`, CCW+ radians in the active WPILib field frame; WPILib 2027 field-center origin has +X toward Blue alliance wall, +Y left, +Z up).
 
 ### WPILib 2027 C++23 Client (`clients/wpilib/` — `TheiaLib`)

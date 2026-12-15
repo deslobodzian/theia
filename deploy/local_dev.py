@@ -287,6 +287,16 @@ def _add_common_local_args(p: argparse.ArgumentParser, is_dev: bool) -> None:
         help=f"NetworkTables 4 TCP port (default: {DEFAULT_NT4_PORT})",
     )
     p.add_argument(
+        "--use-imu",
+        action="store_true",
+        help="Enable robot IMU/gyro heading prior for pose estimation (off by default)",
+    )
+    p.add_argument(
+        "--no-imu",
+        action="store_true",
+        help="Disable robot IMU/gyro heading prior (overrides persisted config)",
+    )
+    p.add_argument(
         "--no-nt",
         action="store_true",
         help="Disable NetworkTables 4 adapter (default unless --sim/--mock-nt/--nt-team/--nt-host)",
@@ -500,6 +510,10 @@ def validate_local_args(args: argparse.Namespace, is_dev: bool) -> None:
         raise ValueError("Choose at most one of --mock-nt, --nt-team, or --nt-host")
     if args.no_nt and nt_sources > 0:
         raise ValueError("--no-nt cannot be combined with --mock-nt, --nt-team, or --nt-host")
+    if args.use_imu and args.no_imu:
+        raise ValueError("--use-imu cannot be combined with --no-imu")
+    if args.use_imu and args.no_nt:
+        raise ValueError("--use-imu cannot be combined with --no-nt")
     if args.no_nt and args.replay_publish_nt:
         raise ValueError("--no-nt cannot be combined with --replay-publish-nt")
     if args.nt_team is not None and not (MIN_CLI_FRC_TEAM_NUMBER <= args.nt_team <= MAX_FRC_TEAM_NUMBER):
@@ -625,6 +639,11 @@ def build_vision_server_command(
         cmd.extend(["--nt-host", DEFAULT_SIM_NT_HOST, "--nt-port", str(args.nt_port)])
     elif args.no_nt or not args.replay_publish_nt:
         cmd.append("--no-nt")
+
+    if args.use_imu:
+        cmd.append("--use-imu")
+    elif args.no_imu:
+        cmd.append("--no-imu")
 
     if extra_args:
         cmd.extend(extra_args)

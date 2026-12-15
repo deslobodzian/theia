@@ -151,6 +151,8 @@ std::string FormatServerUsage() {
       << "  --nt-port <N>             NetworkTables 4 port (default "
       << vision::kDefaultNt4Port << ")\n"
       << "  --sim-pose-topic <topic>  NT4 struct:Pose3d/Pose2d topic driving --sim/--demo cameras (default <prefix>/sim/robot_pose)\n"
+      << "  --use-imu                 Enable robot IMU/gyro heading prior for pose estimation (off by default)\n"
+      << "  --no-imu                  Disable robot IMU/gyro heading prior (overrides persisted config)\n"
       << "  --no-nt                   Disable NetworkTables 4 adapter\n"
       << "  --width <N>               Requested camera width in pixels (default "
       << vision::kDefaultCameraWidthPx << ")\n"
@@ -189,6 +191,8 @@ CliParseStatus ParseServerArgs(std::span<const char* const> args,
 
   bool saw_sim = false;
   bool saw_no_nt = false;
+  bool saw_use_imu = false;
+  bool saw_no_imu = false;
   bool saw_live = false;
   bool saw_camera = false;
   bool saw_replay = false;
@@ -362,6 +366,14 @@ CliParseStatus ParseServerArgs(std::span<const char* const> args,
       }
       parsed.nt4_config.sim_robot_pose_topic = std::move(v);
       saw_sim_pose_topic = true;
+    } else if (arg == "--use-imu") {
+      saw_use_imu = true;
+      parsed.nt4_config.use_imu_prior = true;
+      parsed.nt4_use_imu_override = true;
+    } else if (arg == "--no-imu") {
+      saw_no_imu = true;
+      parsed.nt4_config.use_imu_prior = false;
+      parsed.nt4_use_imu_override = true;
     } else if (arg == "--no-nt") {
       saw_no_nt = true;
       parsed.nt4_config.enabled = false;
@@ -421,6 +433,10 @@ CliParseStatus ParseServerArgs(std::span<const char* const> args,
     }
   }
 
+  if (saw_use_imu && saw_no_imu) {
+    SetError(error, "--use-imu cannot be combined with --no-imu");
+    return CliParseStatus::kError;
+  }
   if (saw_sim) {
     if (saw_no_nt) {
       SetError(error, "--sim cannot be combined with --no-nt");

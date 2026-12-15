@@ -42,7 +42,12 @@ struct NetworkTablesConfig {
   // Disabled by default on competition robots to avoid flooding FMS radio;
   // when enabled, throttled to <= 1 Hz per camera.
   bool publish_detections_json{false};
-  // Optional explicit struct:Rotation2d gyro topic (empty -> <prefix>/gyro_rotation2d).
+  // Disabled by default: an uncalibrated or drifted robot IMU heading biases
+  // AprilTag pose estimation. Opt in explicitly only when the robot gyro is
+  // accurately zeroed and low-drift.
+  bool use_imu_prior{false};
+  // Optional explicit struct:Rotation2d gyro topic (empty -> <prefix>/gyro_rotation2d
+  // when use_imu_prior is true).
   std::string gyro_rotation2d_topic;
   // Optional explicit struct:Pose3d or struct:Pose2d ground-truth robot pose
   // topic for closed-loop desktop simulation (empty -> <prefix>/sim/robot_pose).
@@ -146,6 +151,9 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
   // Sends NT4 unpublish for all topics belonging to a renamed/disabled camera.
   void UnpublishCamera(std::string_view camera_name_or_slug);
 
+  bool imu_prior_enabled() const noexcept {
+    return imu_prior_enabled_.load(std::memory_order_acquire);
+  }
   std::optional<gpu_apriltags::ImuPrior> LatestImuPrior() const override;
   std::optional<gpu_apriltags::ImuPrior> ImuPriorAt(
       int64_t capture_time_ns,
@@ -248,6 +256,7 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
 
   // Inbound robot gyro history for timestamp-interpolated IMU priors
   GyroHistory gyro_history_{kDefaultGyroHistoryCapacity};
+  std::atomic<bool> imu_prior_enabled_{false};
   bool has_prev_gyro_{false};
   double prev_gyro_yaw_rad_{0.0};
   int64_t prev_gyro_ts_ns_{0};

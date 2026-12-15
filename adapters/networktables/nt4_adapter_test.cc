@@ -597,6 +597,7 @@ TEST(Nt4AdapterTest, RealLoopbackSchemasRttGateRotation2dDedupAndUnpublish) {
   cfg.server_port = port;
   cfg.reconnect_interval_ms = 50;
   cfg.publish_detections_json = false;  // Verify default OFF
+  cfg.use_imu_prior = true;             // Opt in to test gyro Rotation2d decode
   cfg.layout_name = "2026-rebuilt-welded";
   cfg.layout_version = "2026.1";
   cfg.layout_sha256 =
@@ -917,6 +918,7 @@ TEST(Nt4AdapterTest, ConnectOncePreservesCoalescedWebSocketFrames) {
   cfg.server_host = "127.0.0.1";
   cfg.server_port = port;
   cfg.reconnect_interval_ms = 50;
+  cfg.use_imu_prior = true;
   NetworkTablesAdapter adapter(cfg);
   MockServerGuard guard{stop_server, listen_fd, server_thread, &adapter};
   adapter.Start();
@@ -2483,6 +2485,7 @@ TEST(Nt4AdapterTest, DualGyroTopicsSameTimestampPreserveYawRate) {
   cfg.server_host = "127.0.0.1";
   cfg.server_port = port;
   cfg.reconnect_interval_ms = 50;
+  cfg.use_imu_prior = true;
   cfg.clock_fn = [&]() { return fake_now_ns.load(std::memory_order_acquire); };
   NetworkTablesAdapter adapter(cfg);
   MockServerGuard guard{stop_server, listen_fd, server_thread, &adapter};
@@ -2999,6 +3002,7 @@ TEST(Nt4AdapterTest, GyroHistoryClearedOnDisconnectAndReconfigure) {
   cfg.server_host = "127.0.0.1";
   cfg.server_port = port_a;
   cfg.reconnect_interval_ms = 50;
+  cfg.use_imu_prior = true;
   cfg.clock_fn = [&]() { return fake_now_ns.load(std::memory_order_acquire); };
   NetworkTablesAdapter adapter(cfg);
   MockServerGuard guard_a{stop_a, listen_a, server_a, &adapter};
@@ -3328,6 +3332,7 @@ TEST(Nt4AdapterTest, ReassemblesFragmentedTextAndBinaryMessagesWithInterleavedPi
   cfg.server_host = "127.0.0.1";
   cfg.server_port = port;
   cfg.reconnect_interval_ms = 50;
+  cfg.use_imu_prior = true;
   NetworkTablesAdapter adapter(cfg);
   MockServerGuard guard{stop_server, listen_fd, server_thread, &adapter};
   adapter.Start();
@@ -3486,6 +3491,7 @@ TEST(Nt4AdapterTest, MalformedAndOversizedFragmentedStreamsFailClosedAndReconnec
   cfg.server_host = "127.0.0.1";
   cfg.server_port = port;
   cfg.reconnect_interval_ms = 50;
+  cfg.use_imu_prior = true;
   NetworkTablesAdapter adapter(cfg);
   MockServerGuard guard{stop_server, listen_fd, server_thread, &adapter};
   adapter.Start();
@@ -4228,6 +4234,153 @@ TEST(Nt4AdapterTest, HealthLeakNumericTrustGatesAndRfc6455RttValidation) {
   EXPECT_TRUE(fused_obs[1].valid);
   EXPECT_EQ(fused_obs[1].tag_ids[0], 0);
   EXPECT_EQ(fused_obs[1].tag_ids[1], -1);
+}
+
+TEST(Nt4AdapterTest, ImuPriorDisabledByDefaultIgnoresGyroAndTogglesViaReconfigure) {
+  int listen_fd = -1;
+  uint16_t port = 0;
+  ASSERT_TRUE(CreateLoopbackListener(listen_fd, port));
+
+  std::atomic<bool> stop_server{false};
+  std::atomic<int> connections{0};
+  std::mutex mu;
+  std::vector<bool> conn_saw_gyro_sub;
+
+  std::thread server_thread([&]() {
+    while (!stop_server.load(std::memory_order_acquire)) {
+      const int cfd = AcceptAndUpgradeWs(listen_fd, stop_server);
+      if (cfd < 0) break;
+      const int conn_idx = connections.fetch_add(1, std::memory_order_acq_rel);
+
+      // Push unsolicited gyro announce + sample immediately on every session
+      // to verify fail-closed ignoring when use_imu_prior == false.
+      const std::string ann = nlohmann::json::array({{
+          {"method", "announce"},
+          {"params",
+           {{"name", "/vision/gyro_rotation2d"},
+            {"id", 91},
+            {"type", "struct:Rotation2d"}}},
+      }}).dump();
+      const auto ann_ws = EncodeWsFrame(
+          WsOpcode::kText, reinterpret_cast<const uint8_t*>(ann.data()),
+          ann.size(), false);
+      const Nt4BinaryFrame gyro_msg{91, 0, static_cast<int32_t>(Nt4TypeId::kRaw),
+                                    EncodeWpilibRotation2dStruct(1.45)};
+      const auto g_mp = EncodeNt4DataFrame(gyro_msg);
+      const auto g_ws =
+          EncodeWsFrame(WsOpcode::kBinary, g_mp.data(), g_mp.size(), false);
+      (void)SendAllTestSocket(cfd, ann_ws.data(), ann_ws.size());
+      (void)SendAllTestSocket(cfd, g_ws.data(), g_ws.size());
+
+      bool saw_gyro_sub = false;
+      std::vector<uint8_t> rx;
+      uint8_t buf[4096];
+      while (!stop_server.load(std::memory_order_acquire)) {
+        const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+        if (n == 0) break;
+        if (n < 0) {
+          if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+            continue;
+          }
+          break;
+        }
+        rx.insert(rx.end(), buf, buf + n);
+        WsFrame f;
+        while (TryDecodeWsFrame(rx, f)) {
+          if (f.opcode == WsOpcode::kText) {
+            try {
+              const auto arr = nlohmann::json::parse(f.payload.begin(),
+                                                     f.payload.end());
+              if (arr.is_array()) {
+                for (const auto& msg : arr) {
+                  if (msg.value("method", "") == "subscribe" &&
+                      msg.contains("params") &&
+                      msg["params"].contains("topics")) {
+                    for (const auto& t : msg["params"]["topics"]) {
+                      const std::string name = t.get<std::string>();
+                      if (name.find("gyro") != std::string::npos) {
+                        saw_gyro_sub = true;
+                      }
+                    }
+                  }
+                }
+              }
+            } catch (...) {
+            }
+          }
+        }
+      }
+      {
+        std::lock_guard lk(mu);
+        if (static_cast<size_t>(conn_idx) >= conn_saw_gyro_sub.size()) {
+          conn_saw_gyro_sub.resize(static_cast<size_t>(conn_idx) + 1, false);
+        }
+        conn_saw_gyro_sub[static_cast<size_t>(conn_idx)] = saw_gyro_sub;
+      }
+      ::close(cfd);
+    }
+  });
+
+  // 1. Default NetworkTablesConfig MUST have use_imu_prior == false.
+  NetworkTablesConfig cfg;
+  EXPECT_FALSE(cfg.use_imu_prior);
+  cfg.server_host = "127.0.0.1";
+  cfg.server_port = port;
+  cfg.reconnect_interval_ms = 50;
+  NetworkTablesAdapter adapter(cfg);
+  MockServerGuard guard{stop_server, listen_fd, server_thread, &adapter};
+  EXPECT_FALSE(adapter.imu_prior_enabled());
+  adapter.Start();
+
+  for (int i = 0; i < 60 && !adapter.is_connected(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  ASSERT_TRUE(adapter.is_connected());
+  std::this_thread::sleep_for(std::chrono::milliseconds(80));
+  EXPECT_TRUE(adapter.gyro_history().empty());
+  EXPECT_FALSE(adapter.ImuPriorAt(steady_now_ns()).has_value());
+  EXPECT_FALSE(adapter.LatestImuPrior().has_value());
+
+  // 2. Reconfigure with use_imu_prior = true -> subscribes and serves prior.
+  cfg.use_imu_prior = true;
+  adapter.Reconfigure(cfg);
+  EXPECT_TRUE(adapter.imu_prior_enabled());
+  std::optional<gpu_apriltags::ImuPrior> prior;
+  for (int i = 0; i < 80 && !prior.has_value(); ++i) {
+    prior = adapter.ImuPriorAt(steady_now_ns());
+    if (!prior) std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  ASSERT_TRUE(prior.has_value());
+  EXPECT_NEAR(prior->yaw_rad, 1.45, 1e-6);
+
+  // 3. Reconfigure back to use_imu_prior = false -> immediately clears history
+  //    and stops subscribing/serving priors.
+  cfg.use_imu_prior = false;
+  adapter.Reconfigure(cfg);
+  EXPECT_FALSE(adapter.imu_prior_enabled());
+  EXPECT_TRUE(adapter.gyro_history().empty());
+  EXPECT_FALSE(adapter.ImuPriorAt(steady_now_ns()).has_value());
+  for (int i = 0; i < 80 && connections.load(std::memory_order_acquire) < 3;
+       ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(80));
+  EXPECT_TRUE(adapter.gyro_history().empty());
+  EXPECT_FALSE(adapter.ImuPriorAt(steady_now_ns()).has_value());
+
+  adapter.Stop();
+  stop_server.store(true, std::memory_order_release);
+  ::shutdown(listen_fd, SHUT_RDWR);
+  if (server_thread.joinable()) server_thread.join();
+
+  std::lock_guard lk(mu);
+  ASSERT_GE(conn_saw_gyro_sub.size(), 3u);
+  EXPECT_FALSE(conn_saw_gyro_sub[0])
+      << "Default config must not subscribe to gyro topics";
+  EXPECT_TRUE(conn_saw_gyro_sub[1])
+      << "Enabled use_imu_prior must subscribe to gyro topics";
+  EXPECT_FALSE(conn_saw_gyro_sub[2])
+      << "Disabled use_imu_prior must stop subscribing to gyro topics";
 }
 
 }  // namespace

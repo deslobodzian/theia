@@ -3430,6 +3430,115 @@ TEST(TalosCameraNodeTest, ImuYawTopicSilentOrStaleFallsBackToPlanarFloorPrior) {
   std::filesystem::remove_all(dir);
 }
 
+TEST(TalosCameraNodeTest, UseImuPriorFlagCanDisableConfiguredTopicAndRejectsMissingTopic) {
+  const auto dir = MakeTempDir("use_imu_prior_toggle");
+  const auto layout_path = dir / "single_tag.json";
+  {
+    std::ofstream out(layout_path);
+    ASSERT_TRUE(out.is_open());
+    out << R"({
+      "origin": "blue_wall",
+      "field": {"length": 16.541, "width": 8.069},
+      "tags": [
+        {"ID": 1, "pose": {"translation": {"x": 6.0, "y": 4.0, "z": 0.90}, "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}}
+      ]
+    })";
+  }
+
+  // 1. use_imu_prior = true without imu_yaw_topic must fail closed.
+  {
+    auto device = std::make_shared<FakeCameraDevice>();
+    LiveTestNode::device = device;
+    std::ostringstream node_ov;
+    node_ov << "period_us = 10000\n"
+            << "field_layout_path = " << std::quoted(layout_path.string())
+            << "\n"
+            << "use_imu_prior = true\n";
+    auto sim = MakeSim(
+        /*rasterize=*/false,
+        "device = \"fake\"\npitch_rad = 0.0\nframe_timeout_us = 10000000\n",
+        node_ov.str());
+    EXPECT_THROW(sim.add<LiveTestNode>("front_left_camera"),
+                 std::invalid_argument);
+  }
+
+  // 2. use_imu_prior = false disables IMU aiding even when imu_yaw_topic is
+  //    set and publishing a wildly biased yaw (1.25 rad vs true 0.05 rad),
+  //    producing the exact same solve as no IMU topic at all.
+  auto run_single_tag = [&](bool with_disabled_topic) {
+    auto device = std::make_shared<FakeCameraDevice>();
+    LiveTestNode::device = device;
+    std::ostringstream node_ov;
+    node_ov << "period_us = 10000\n"
+            << "field_layout_path = " << std::quoted(layout_path.string())
+            << "\n"
+            << "min_yaw_std_rad = 0.001\n";
+    if (with_disabled_topic) {
+      node_ov << "imu_yaw_topic = \"/odom\"\n"
+              << "use_imu_prior = false\n"
+              << "imu_yaw_std_rad = 0.004\n"
+              << "imu_max_age_ms = 200.0\n";
+    }
+    auto sim = MakeSim(
+        /*rasterize=*/false,
+        "device = \"fake\"\npitch_rad = 0.0\n"
+        "mount_angle_std_rad = 0.001\nframe_timeout_us = 10000000\n",
+        node_ov.str());
+    auto& cam = sim.add<LiveTestNode>("front_left_camera");
+    auto pixels = std::make_shared<std::vector<std::uint8_t>>();
+    vision::SyntheticRenderOptions opts;
+    opts.noise_sigma = 0.0;
+    opts.min_tag_edge_px = 4.0;
+    EXPECT_EQ(vision::RenderFieldTagsGray8(
+                  cam.pipeline_config().layout,
+                  cam.pipeline_config().camera_model,
+                  cam.pipeline_config().extrinsics.value(),
+                  vision::MakeFieldRobotPose(2.7, 4.0, 0.05), *pixels, opts)
+                  .size(),
+              1u);
+    device->pixels = pixels;
+
+    sim.pause("front_left_camera", 100ms);
+    sim.step(100ms);
+    EXPECT_TRUE(AdvanceLiveUntil(sim, cam, [&] { return device->starts == 1; }));
+    AdvanceLive(sim, cam, 10);
+
+    sim.step(50ms);
+    const std::int64_t t_frame = sim.now().nanos() - 2'000'000LL;
+    if (with_disabled_topic) {
+      sim.publish("/odom",
+                  geometry::OdometrySample{static_cast<std::uint64_t>(t_frame),
+                                           geometry::Pose2d{2.7, 4.0, 1.25},
+                                           geometry::Twist2d{0.0, 0.0, 0.0}});
+      sim.step(10ms);
+    }
+    device->Emit(t_frame, vision::TimestampKind::kExposure);
+    EXPECT_TRUE(AdvanceLiveUntil(sim, cam, [&] {
+      const auto st =
+          sim.latest<vision::VisionStatus>("/front_left_camera/status");
+      return st && st->frames_processed_count() == 1;
+    }));
+
+    const auto obs =
+        sim.latest<geometry::PoseObservation>("/front_left_camera/state");
+    EXPECT_TRUE(obs.has_value());
+    return obs.value_or(geometry::PoseObservation{});
+  };
+
+  const auto baseline_obs = run_single_tag(/*with_disabled_topic=*/false);
+  const auto disabled_obs = run_single_tag(/*with_disabled_topic=*/true);
+  ASSERT_TRUE(baseline_obs.valid());
+  ASSERT_TRUE(disabled_obs.valid());
+  EXPECT_NEAR(disabled_obs.pose().x_m(), baseline_obs.pose().x_m(), 1e-6);
+  EXPECT_NEAR(disabled_obs.pose().y_m(), baseline_obs.pose().y_m(), 1e-6);
+  EXPECT_NEAR(disabled_obs.pose().yaw_rad(), baseline_obs.pose().yaw_rad(), 1e-6);
+  EXPECT_NEAR(disabled_obs.yaw_std_rad(), baseline_obs.yaw_std_rad(), 1e-6);
+  EXPECT_GT(disabled_obs.yaw_std_rad(), 0.01);
+  EXPECT_GT(std::abs(disabled_obs.pose().yaw_rad() - 1.25), 0.5);
+
+  std::filesystem::remove_all(dir);
+}
+
 TEST(TalosCameraNodeTest, SingleTagHighAmbiguityIsGatedWithoutAllocating) {
   const auto dir = MakeTempDir("single_tag_ambig");
   const auto layout_path = dir / "single_tag.json";

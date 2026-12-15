@@ -631,6 +631,7 @@ struct Nt4PatchUpdate {
   std::optional<int> team_number;
   std::optional<std::string> table_prefix;
   std::optional<bool> publish_detections_json;
+  std::optional<bool> use_imu_prior;
   std::optional<std::string> gyro_rotation2d_topic;
 };
 
@@ -641,18 +642,6 @@ bool IsValidNt4TablePrefix(std::string_view prefix) noexcept {
   if (prefix.find("//") != std::string_view::npos) return false;
   for (unsigned char c : prefix) {
     if (c <= 0x20u || c == 0x7Fu) return false;
-  }
-  return true;
-}
-
-bool IsValidNt4TopicPath(std::string_view topic) noexcept {
-  if (topic.empty()) return true;  // Empty clears override and uses default topic
-  if (topic.size() < 2 || topic.front() != '/' || topic.back() == '/') {
-    return false;
-  }
-  if (topic.find("//") != std::string_view::npos) return false;
-  for (unsigned char c : topic) {
-    if (c < 0x20u || c == 0x7Fu) return false;
   }
   return true;
 }
@@ -1421,6 +1410,8 @@ nt4::NetworkTablesConfig Nt4ConfigFromSettings(const Nt4Settings& s) {
   c.reconnect_interval_ms = s.reconnect_interval_ms;
   c.rtt_sync_interval_ms = s.rtt_sync_interval_ms;
   c.publish_detections_json = s.publish_detections_json;
+  c.use_imu_prior = s.use_imu_prior;
+  c.gyro_rotation2d_topic = s.gyro_rotation2d_topic;
   return c;
 }
 
@@ -1435,6 +1426,8 @@ Nt4Settings Nt4SettingsFromConfig(const nt4::NetworkTablesConfig& c) {
   s.reconnect_interval_ms = c.reconnect_interval_ms;
   s.rtt_sync_interval_ms = c.rtt_sync_interval_ms;
   s.publish_detections_json = c.publish_detections_json;
+  s.use_imu_prior = c.use_imu_prior;
+  s.gyro_rotation2d_topic = c.gyro_rotation2d_topic;
   return s;
 }
 
@@ -1584,13 +1577,20 @@ bool ValidateNt4PatchJson(const nlohmann::json& j, Nt4PatchUpdate* out,
     }
     u.publish_detections_json = j["publish_detections_json"].get<bool>();
   }
+  if (j.contains("use_imu_prior")) {
+    if (!j["use_imu_prior"].is_boolean()) {
+      if (error) *error = "nt4.use_imu_prior must be boolean";
+      return false;
+    }
+    u.use_imu_prior = j["use_imu_prior"].get<bool>();
+  }
   if (j.contains("gyro_rotation2d_topic")) {
     if (!j["gyro_rotation2d_topic"].is_string()) {
       if (error) *error = "nt4.gyro_rotation2d_topic must be a string";
       return false;
     }
     const auto topic = j["gyro_rotation2d_topic"].get<std::string>();
-    if (!IsValidNt4TopicPath(topic)) {
+    if (!vision::IsValidNt4TopicPath(topic)) {
       if (error) {
         *error =
             "nt4.gyro_rotation2d_topic must be empty or a valid '/' topic path";
@@ -2610,10 +2610,15 @@ bool VisionServer::Start() {
   nt4::NetworkTablesConfig nt_cfg = config_.nt4_config;
   if (persisted) {
     nt_cfg = Nt4ConfigFromSettings(persisted->nt4);
-    nt_cfg.gyro_rotation2d_topic = config_.nt4_config.gyro_rotation2d_topic;
+    if (!config_.nt4_config.gyro_rotation2d_topic.empty()) {
+      nt_cfg.gyro_rotation2d_topic = config_.nt4_config.gyro_rotation2d_topic;
+    }
     nt_cfg.sim_robot_pose_topic = config_.nt4_config.sim_robot_pose_topic;
     if (!config_.nt4_config.enabled || config_.nt4_enabled_override) {
       nt_cfg.enabled = config_.nt4_config.enabled;
+    }
+    if (config_.nt4_use_imu_override) {
+      nt_cfg.use_imu_prior = config_.nt4_config.use_imu_prior;
     }
     if (config_.nt4_team_override) {
       nt_cfg.team_number = config_.nt4_config.team_number;
@@ -3977,14 +3982,15 @@ void VisionServer::FusionAndNtLoop() {
     const int64_t effective_newest_cap_ns =
         synced.newest_cap_ns > 0 ? synced.newest_cap_ns : newest_live_cap_ns;
 
+    const bool use_imu = nt4_adapter_ && nt4_adapter_->imu_prior_enabled();
     auto imu_prior =
-        nt4_adapter_
+        use_imu
             ? nt4_adapter_->ImuPriorAt(effective_newest_cap_ns > 0
                                            ? effective_newest_cap_ns
                                            : now_ns)
             : std::nullopt;
     const GyroHistoryBuffer* gyro_hist =
-        nt4_adapter_ ? &nt4_adapter_->gyro_history() : nullptr;
+        use_imu ? &nt4_adapter_->gyro_history() : nullptr;
     FusionSnapshot fused = ComputeMultiCameraFusion(
         synced.inputs, layout_copy, thresh_m, thresh_deg,
         imu_prior ? &(*imu_prior) : nullptr, vision::kStaleFrameThresholdMs,
@@ -4740,6 +4746,7 @@ nlohmann::json VisionServer::BuildAppSnapshotJson() const {
            {"connected", nt_connected},
            {"clock_synced", nt_clock_synced},
            {"publish_detections_json", nt_cfg.publish_detections_json},
+           {"use_imu_prior", nt_cfg.use_imu_prior},
            {"resolved_address", nt_addr},
            {"server_host", nt_cfg.server_host},
            {"server_port", nt_cfg.server_port},
@@ -5921,18 +5928,10 @@ bool VisionServer::ApplyImportedConfig(const VisionConfig& imported,
 
   // Pre-validate optional runtime NT4 topic overrides in raw_json before
   // mutating live state.
-  std::optional<std::string> imported_gyro_topic;
   std::optional<std::string> imported_sim_pose_topic;
   if (raw_json && raw_json->contains("nt4") &&
       (*raw_json)["nt4"].is_object()) {
     const auto& nt_j = (*raw_json)["nt4"];
-    if (nt_j.contains("gyro_rotation2d_topic")) {
-      if (!nt_j["gyro_rotation2d_topic"].is_string()) {
-        if (error) *error = "nt4.gyro_rotation2d_topic must be a string";
-        return false;
-      }
-      imported_gyro_topic = nt_j["gyro_rotation2d_topic"].get<std::string>();
-    }
     if (nt_j.contains("sim_robot_pose_topic")) {
       if (!nt_j["sim_robot_pose_topic"].is_string()) {
         if (error) *error = "nt4.sim_robot_pose_topic must be a string";
@@ -6144,8 +6143,6 @@ bool VisionServer::ApplyImportedConfig(const VisionConfig& imported,
       }
       if (nt4_adapter_) {
         nt_cfg = Nt4ConfigFromSettings(imported.nt4);
-        nt_cfg.gyro_rotation2d_topic = imported_gyro_topic.value_or(
-            prev_nt_cfg.gyro_rotation2d_topic);
         nt_cfg.sim_robot_pose_topic = imported_sim_pose_topic.value_or(
             prev_nt_cfg.sim_robot_pose_topic);
         const bool replay_mode = !config_.replay_dir.empty();
@@ -7128,6 +7125,9 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
           }
           if (patch.publish_detections_json.has_value()) {
             cfg.publish_detections_json = *patch.publish_detections_json;
+          }
+          if (patch.use_imu_prior.has_value()) {
+            cfg.use_imu_prior = *patch.use_imu_prior;
           }
           if (patch.gyro_rotation2d_topic.has_value()) {
             cfg.gyro_rotation2d_topic = *patch.gyro_rotation2d_topic;

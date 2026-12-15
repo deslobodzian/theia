@@ -336,6 +336,7 @@ double WrapAngleRad(double a) noexcept {
 NetworkTablesAdapter::NetworkTablesAdapter(NetworkTablesConfig config)
     : clock_fn_(config.clock_fn),
       config_(std::move(config)),
+      imu_prior_enabled_(config_.use_imu_prior),
       sim_pose_enabled_(ShouldSubscribeSimRobotPose(config_)) {
   config_.table_prefix = NormalizeNt4TablePrefix(config_.table_prefix);
   if (::pipe(wakeup_fds_) == 0) {
@@ -403,6 +404,7 @@ void NetworkTablesAdapter::Reconfigure(NetworkTablesConfig config) {
     config.clock_fn = clock_fn_;
     config.table_prefix = NormalizeNt4TablePrefix(config.table_prefix);
     config_ = std::move(config);
+    imu_prior_enabled_.store(config_.use_imu_prior, std::memory_order_release);
     sim_pose_enabled_.store(ShouldSubscribeSimRobotPose(config_),
                             std::memory_order_release);
     // Keep pub_by_name_ intact while IoLoop is running so DisconnectSocket
@@ -1161,6 +1163,9 @@ std::optional<gpu_apriltags::ImuPrior> NetworkTablesAdapter::LatestImuPrior()
 
 std::optional<gpu_apriltags::ImuPrior> NetworkTablesAdapter::ImuPriorAt(
     int64_t capture_time_ns, int64_t max_age_ns) const {
+  if (!imu_prior_enabled_.load(std::memory_order_acquire)) {
+    return std::nullopt;
+  }
   return gyro_history_.Interpolate(capture_time_ns, max_age_ns,
                                    kNt4ImuSigmaYawRad, kNt4ImuSigmaRollPitchRad,
                                    kNt4ImuFloorZM, kNt4ImuSigmaZM);
@@ -1571,8 +1576,12 @@ void NetworkTablesAdapter::HandleIncomingBinary(
 
   std::lock_guard lock(mutex_);
   if (reconnect_requested_.load(std::memory_order_acquire)) return;
-  const std::string gyro_double_topic = config_.table_prefix + "/gyro_yaw_rad";
-  const std::string gyro_rot2d_topic = ResolveGyroRot2dTopic(config_);
+  const bool imu_prior_allowed = config_.use_imu_prior;
+  const std::string gyro_double_topic =
+      imu_prior_allowed ? (config_.table_prefix + "/gyro_yaw_rad")
+                        : std::string();
+  const std::string gyro_rot2d_topic =
+      imu_prior_allowed ? ResolveGyroRot2dTopic(config_) : std::string();
   const bool sim_pose_allowed = ShouldSubscribeSimRobotPose(config_);
   const std::string sim_pose_topic =
       sim_pose_allowed ? ResolveSimRobotPoseTopic(config_) : std::string();
@@ -1645,6 +1654,8 @@ void NetworkTablesAdapter::HandleIncomingBinary(
       }
       continue;
     }
+
+    if (!imu_prior_allowed) continue;
 
     std::optional<double> yaw_opt;
     if (it->second == gyro_double_topic) {
@@ -1829,16 +1840,18 @@ void NetworkTablesAdapter::IoLoop() {
               config_.table_prefix + "/field_layout_version", "string", true);
           layout_hash_uid = ensure_topic_uid(
               config_.table_prefix + "/field_layout_hash", "string", true);
-          ctrl.push_back({
-              {"method", "subscribe"},
-              {"params",
-               {{"topics",
-                 {config_.table_prefix + "/gyro_yaw_rad",
-                  ResolveGyroRot2dTopic(config_)}},
-                {"subuid", kGyroSubUid},
-                {"options",
-                 {{"periodic", kGyroSubscribePeriodicS}, {"all", true}}}}},
-          });
+          if (config_.use_imu_prior) {
+            ctrl.push_back({
+                {"method", "subscribe"},
+                {"params",
+                 {{"topics",
+                   {config_.table_prefix + "/gyro_yaw_rad",
+                    ResolveGyroRot2dTopic(config_)}},
+                  {"subuid", kGyroSubUid},
+                  {"options",
+                   {{"periodic", kGyroSubscribePeriodicS}, {"all", true}}}}},
+            });
+          }
           if (ShouldSubscribeSimRobotPose(config_)) {
             ctrl.push_back({
                 {"method", "subscribe"},

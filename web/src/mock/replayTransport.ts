@@ -844,6 +844,7 @@ export class ReplayVisionTransport implements VisionTransport {
     connected: true,
     clock_synced: true,
     publish_detections_json: false,
+    use_imu_prior: false,
     resolved_address: resolveNt4Address(DEFAULT_REPLAY_TEAM_NUMBER, '', DEFAULT_NT4_PORT),
     server_host: '',
     server_port: DEFAULT_NT4_PORT,
@@ -2581,6 +2582,8 @@ export class ReplayVisionTransport implements VisionTransport {
         server_port: this.nt4.server_port,
         team_number: this.nt4.team_number,
         table_prefix: this.nt4.table_prefix,
+        publish_detections_json: this.nt4.publish_detections_json,
+        use_imu_prior: this.nt4.use_imu_prior,
         gyro_rotation2d_topic: this.nt4.gyro_rotation2d_topic,
         sim_robot_pose_topic: this.nt4.sim_robot_pose_topic,
       },
@@ -2626,6 +2629,12 @@ export class ReplayVisionTransport implements VisionTransport {
       if (n.server_host !== undefined) this.nt4.server_host = String(n.server_host);
       if (n.server_port !== undefined) this.nt4.server_port = Number(n.server_port);
       if (n.table_prefix !== undefined) this.nt4.table_prefix = String(n.table_prefix);
+      if (n.publish_detections_json !== undefined) {
+        this.nt4.publish_detections_json = Boolean(n.publish_detections_json);
+      }
+      if (n.use_imu_prior !== undefined) {
+        this.nt4.use_imu_prior = Boolean(n.use_imu_prior);
+      }
       if (n.gyro_rotation2d_topic !== undefined) {
         this.nt4.gyro_rotation2d_topic = String(n.gyro_rotation2d_topic);
       }
@@ -2733,6 +2742,9 @@ export class ReplayVisionTransport implements VisionTransport {
     if (patch.table_prefix !== undefined) this.nt4.table_prefix = patch.table_prefix;
     if (patch.publish_detections_json !== undefined) {
       this.nt4.publish_detections_json = patch.publish_detections_json;
+    }
+    if (patch.use_imu_prior !== undefined) {
+      this.nt4.use_imu_prior = patch.use_imu_prior;
     }
     if (patch.gyro_rotation2d_topic !== undefined) {
       this.nt4.gyro_rotation2d_topic = patch.gyro_rotation2d_topic;

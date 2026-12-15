@@ -49,7 +49,8 @@ Construction fails closed (`std::invalid_argument` naming the offending key) on 
 | `tag_size_m` | `0.1651` | Finite, `> 0`. Default AprilTag size when omitted per tag in layout JSON. |
 | `camera.device` | `""` | Stable OS device ID (`/dev/v4l/by-id/...` on Linux, AVFoundation `uniqueID` on macOS), or `recording:<dir>` for zero-OpenCV BMP/`timestamps.csv`/`FrameRecorder` playback. |
 | `recording_camera_name`, `camera.recording_camera_name` | `""` | Optional sidecar `camera_name` selector for multi-camera `recording:<dir>` directories. If omitted and no sidecar matches `camera.id` / node name, single-camera directories auto-fallback while multi-camera directories fail closed listing found cameras. |
-| `imu_yaw_topic` | `""` | Optional `geometry::OdometrySample` topic feeding `vision::GyroHistoryBuffer` for exposure-midpoint `ImuPrior` pose solving (`use_floor_constraint_without_imu` fallback when unconfigured or stale). |
+| `use_imu_prior` | `imu_yaw_topic != ""` (`false` by default) | Boolean toggle for IMU heading-aided pose solving. Set `false` to disable IMU aiding even when `imu_yaw_topic` is configured; setting `true` with an empty `imu_yaw_topic` fails closed. |
+| `imu_yaw_topic` | `""` | Optional `geometry::OdometrySample` topic feeding `vision::GyroHistoryBuffer` for exposure-midpoint `ImuPrior` pose solving when `use_imu_prior` is enabled (`use_floor_constraint_without_imu` fallback when disabled, unconfigured, or stale). |
 | `imu_yaw_std_rad` | `0.02` | Finite, `> 0`. Base 1-sigma heading prior uncertainty (rad) when `imu_yaw_topic` is active. |
 | `imu_max_age_ms` | `200.0` | Finite, `> 0`. Maximum gyro interpolation age/extrapolation window (ms). |
 | `camera.width`, `camera.height` | `1280`, `720` | `[160, 4096]` × `[120, 2160]`. Live frames at any other size are dropped and counted. |

@@ -488,11 +488,45 @@ describe('SetupTestingView & decluttered FieldFusionView', () => {
       }),
     );
 
-    // Section 1: Robot & Field Setup + gyro_rotation2d_topic
+    // Section 1: Robot & Field Setup + IMU toggle (off by default) + gyro_rotation2d_topic
     expect(html).toContain('1. Robot &amp; Field Setup');
     expect(html).toContain('Active AprilTag Field Map');
+    expect(html).toContain('name="nt4_use_imu_prior"');
+    expect(html).toContain('Use robot IMU heading prior for pose estimation');
     expect(html).toContain('name="gyro_rotation2d_topic"');
     expect(html).toContain('/Drive/GyroRotation');
+    const imuCheckboxOff = html.match(/<input[^>]*name="nt4_use_imu_prior"[^>]*>/);
+    expect(imuCheckboxOff?.[0]).not.toContain('checked=""');
+    const gyroInputOff = html.match(/<input[^>]*name="gyro_rotation2d_topic"[^>]*>/);
+    expect(gyroInputOff?.[0]).toContain('disabled=""');
+    expect(html).toContain('Inactive while IMU heading prior is off');
+
+    // Enabling use_imu_prior enables gyro_rotation2d_topic input and updates hint
+    const imuEnabledHtml = renderToStaticMarkup(
+      createElement(SetupTestingView, {
+        snapshot: {
+          ...snapshot,
+          nt4: {...snapshot.nt4, use_imu_prior: true},
+        },
+        transportMode: 'live',
+        disabled: false,
+        saving: false,
+        onSaveConfig: async () => {},
+        onExportConfig: async () => {},
+        onOpenImport: () => {},
+        onRescanCameras: async () => {},
+        onUpdateNt4: async () => {},
+        onUpdateFusion: async () => {},
+        onSetFieldLayout: async () => {},
+        onSwitchTransport: () => {},
+        onTriggerFault: async () => {},
+      }),
+    );
+    const imuCheckboxOn = imuEnabledHtml.match(/<input[^>]*name="nt4_use_imu_prior"[^>]*>/);
+    expect(imuCheckboxOn?.[0]).toContain('checked=""');
+    const gyroInputOn = imuEnabledHtml.match(/<input[^>]*name="gyro_rotation2d_topic"[^>]*>/);
+    expect(gyroInputOn?.[0]).not.toContain('disabled=""');
+    expect(imuEnabledHtml).toContain('Custom <code>struct:Rotation2d</code> topic');
 
     // Section 2: Fusion Thresholds & Backup/Hardware
     expect(html).toContain('2. Fusion Thresholds &amp; Configuration Backup');
@@ -884,6 +918,7 @@ describe('Camera tuning Match Lock & latency_offset_ms parity', () => {
 
     expect(initial.replay_mode).toBe(false);
     expect(initial.cameras[0].latency_offset_ms).toBe(0);
+    expect(initial.nt4.use_imu_prior).toBe(false);
     expect(initial.nt4.gyro_rotation2d_topic).toBe('');
 
     const updatedCam = await replay.updateCameraConfig(camKey, {
@@ -903,13 +938,16 @@ describe('Camera tuning Match Lock & latency_offset_ms parity', () => {
     expect(clamped.cameras[0].latency_offset_ms).toBe(MAX_LATENCY_OFFSET_MS);
 
     const updatedNt4 = await replay.updateNt4({
+      use_imu_prior: true,
       gyro_rotation2d_topic: '/AdvantageKit/RealOutputs/Drive/Gyro',
     });
+    expect(updatedNt4.nt4.use_imu_prior).toBe(true);
     expect(updatedNt4.nt4.gyro_rotation2d_topic).toBe(
       '/AdvantageKit/RealOutputs/Drive/Gyro',
     );
 
     const exported = await replay.exportConfig();
+    expect((exported.nt4 as Record<string, unknown>).use_imu_prior).toBe(true);
     expect(
       (exported.nt4 as Record<string, unknown>).gyro_rotation2d_topic,
     ).toBe('/AdvantageKit/RealOutputs/Drive/Gyro');
@@ -922,9 +960,10 @@ describe('Camera tuning Match Lock & latency_offset_ms parity', () => {
     // Import into a fresh replay transport and confirm persistence
     const replay2 = new ReplayVisionTransport();
     const imported = await replay2.importConfig({
-      nt4: {gyro_rotation2d_topic: '/Robot/Heading'},
+      nt4: {use_imu_prior: true, gyro_rotation2d_topic: '/Robot/Heading'},
       cameras: {[camKey]: {latency_offset_ms: 14.5}},
     });
+    expect(imported.nt4.use_imu_prior).toBe(true);
     expect(imported.nt4.gyro_rotation2d_topic).toBe('/Robot/Heading');
     expect(imported.cameras[0].latency_offset_ms).toBe(14.5);
   });

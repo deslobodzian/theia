@@ -673,10 +673,17 @@ struct CameraNode::Impl {
       }
 
       imu_yaw_topic_ = node.param<std::string>("imu_yaw_topic", "");
+      use_imu_prior_ =
+          node.param<bool>("use_imu_prior", !imu_yaw_topic_.empty());
       imu_yaw_std_rad_ =
           node.param<double>("imu_yaw_std_rad", vision::kDefaultGyroSigmaYawRad);
       imu_max_age_ms_ =
           node.param<double>("imu_max_age_ms", kDefaultImuMaxAgeMs);
+      if (use_imu_prior_ && imu_yaw_topic_.empty()) {
+        throw std::invalid_argument(
+            std::string(node.name()) +
+            ": use_imu_prior requires a non-empty imu_yaw_topic");
+      }
       if (!std::isfinite(imu_yaw_std_rad_) || imu_yaw_std_rad_ <= 0.0) {
         throw std::invalid_argument(std::string(node.name()) +
                                     ": imu_yaw_std_rad must be finite and positive");
@@ -685,7 +692,7 @@ struct CameraNode::Impl {
         throw std::invalid_argument(std::string(node.name()) +
                                     ": imu_max_age_ms must be finite and positive");
       }
-      if (!imu_yaw_topic_.empty()) {
+      if (use_imu_prior_ && !imu_yaw_topic_.empty()) {
         gyro_history_ = std::make_shared<vision::GyroHistoryBuffer>();
         imu_sub_.emplace(node.subscribe<geometry::OdometrySample>(
             imu_yaw_topic_,
@@ -2700,6 +2707,7 @@ struct CameraNode::Impl {
   std::string device_;
   std::string recording_camera_name_;
   std::string imu_yaw_topic_;
+  bool use_imu_prior_{false};
   double imu_yaw_std_rad_{vision::kDefaultGyroSigmaYawRad};
   double imu_max_age_ms_{kDefaultImuMaxAgeMs};
   std::shared_ptr<vision::GyroHistoryBuffer> gyro_history_;

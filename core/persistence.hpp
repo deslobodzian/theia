@@ -135,6 +135,13 @@ struct Nt4Settings {
   int reconnect_interval_ms{kDefaultNt4ReconnectIntervalMs};
   int rtt_sync_interval_ms{kDefaultNt4RttSyncIntervalMs};
   bool publish_detections_json{false};
+  // Disabled by default: an uncalibrated or drifted robot IMU heading prior
+  // biases AprilTag pose estimation. Opt in explicitly only when the robot
+  // gyro is accurately zeroed and low-drift.
+  bool use_imu_prior{false};
+  // Optional explicit struct:Rotation2d gyro topic (empty -> <prefix>/gyro_rotation2d
+  // when use_imu_prior is enabled).
+  std::string gyro_rotation2d_topic;
 
   bool operator==(const Nt4Settings&) const = default;
   nlohmann::json ToJson() const;
@@ -239,6 +246,11 @@ bool ImportPhotonVisionCalibrationJson(const nlohmann::json& j,
 
 bool CameraConfigEntryFromJson(const nlohmann::json& j, CameraConfigEntry* out,
                                std::string* error = nullptr);
+
+// Validates an optional NT4 topic path: empty clears override (uses default);
+// non-empty must begin with '/', not end with '/', contain no "//", and
+// contain only printable ASCII characters.
+bool IsValidNt4TopicPath(std::string_view topic) noexcept;
 
 bool Nt4SettingsFromJson(const nlohmann::json& j, Nt4Settings* out,
                          std::string* error = nullptr);

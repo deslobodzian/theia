@@ -669,6 +669,7 @@ TEST(Nt4E2eTest, UpsideDownRoll180AndPositionInvariantStddevsAndGyroRoundTrip) {
 
   NetworkTablesConfig ncfg;
   ncfg.enabled = true;
+  ncfg.use_imu_prior = true;
   ncfg.server_host = "127.0.0.1";
   ncfg.server_port = mock_robot.port();
   ncfg.reconnect_interval_ms = 50;

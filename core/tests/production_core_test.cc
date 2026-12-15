@@ -192,6 +192,8 @@ TEST(SystemHealthTest, NegativeProcessStartNsComputesAccurateUptime) {
 
 TEST(PersistenceTest, AtomicSaveLoadRoundTripAndDirtyHash) {
   VisionConfig cfg;
+  EXPECT_FALSE(cfg.nt4.use_imu_prior);
+  EXPECT_TRUE(cfg.nt4.gyro_rotation2d_topic.empty());
   cfg.match_lock = true;
   cfg.disagreement_threshold_m = 0.30;
   cfg.disagreement_threshold_deg = 6.5;
@@ -202,6 +204,8 @@ TEST(PersistenceTest, AtomicSaveLoadRoundTripAndDirtyHash) {
   cfg.nt4.server_port = 5810;
   cfg.nt4.table_prefix = "/vision";
   cfg.nt4.publish_detections_json = true;
+  cfg.nt4.use_imu_prior = true;
+  cfg.nt4.gyro_rotation2d_topic = "/Drive/GyroRotation";
 
   CameraConfigEntry fl;
   fl.stable_key = "usb-macmini-port1";
@@ -258,6 +262,8 @@ TEST(PersistenceTest, AtomicSaveLoadRoundTripAndDirtyHash) {
   EXPECT_DOUBLE_EQ(loaded.disagreement_threshold_deg, 6.5);
   EXPECT_EQ(loaded.nt4.team_number, 5687);
   EXPECT_TRUE(loaded.nt4.publish_detections_json);
+  EXPECT_TRUE(loaded.nt4.use_imu_prior);
+  EXPECT_EQ(loaded.nt4.gyro_rotation2d_topic, "/Drive/GyroRotation");
   ASSERT_EQ(loaded.cameras.size(), 1u);
 
   const auto& lcam = loaded.cameras.at("usb-macmini-port1");
@@ -332,6 +338,39 @@ TEST(PersistenceTest, ValidationRejectsBadSchemasAndIndexCameras) {
       R"({"cameras": {"k": {"name": "a", "stream": {"scale": 2.5}}}})", &out,
       &err));
   EXPECT_FALSE(ImportJsonString(R"({"disagreement_threshold_m": -1.0})", &out, &err));
+
+  // Reject invalid nt4.use_imu_prior and nt4.gyro_rotation2d_topic; default OFF when omitted.
+  EXPECT_FALSE(ImportJsonString(R"({"nt4": {"use_imu_prior": "true"}})", &out, &err));
+  EXPECT_FALSE(ImportJsonString(R"({"nt4": {"use_imu_prior": 1}})", &out, &err));
+  EXPECT_FALSE(ImportJsonString(R"({"nt4": {"gyro_rotation2d_topic": 42}})", &out, &err));
+  EXPECT_FALSE(ImportJsonString(R"({"nt4": {"gyro_rotation2d_topic": "NoLeadingSlash"}})", &out, &err));
+  EXPECT_FALSE(ImportJsonString(R"({"nt4": {"gyro_rotation2d_topic": "/a//b"}})", &out, &err));
+  EXPECT_FALSE(ImportJsonString(R"({"nt4": {"gyro_rotation2d_topic": "/a/"}})", &out, &err));
+  {
+    VisionConfig def_out;
+    ASSERT_TRUE(ImportJsonString(R"({"nt4": {"team_number": 5687}})", &def_out, &err))
+        << err;
+    EXPECT_FALSE(def_out.nt4.use_imu_prior);
+    EXPECT_TRUE(def_out.nt4.gyro_rotation2d_topic.empty());
+  }
+  {
+    const auto warn_dir = UniqueTestTempDir("vision_persistence_imu_warn_test");
+    std::filesystem::remove_all(warn_dir);
+    std::filesystem::create_directories(warn_dir);
+    const auto warn_path = warn_dir / "bad_imu.json";
+    {
+      std::ofstream f(warn_path);
+      f << R"({"nt4": {"use_imu_prior": "yes", "gyro_rotation2d_topic": "bad"}})";
+    }
+    VisionConfig warn_cfg;
+    std::vector<std::string> warnings;
+    ASSERT_TRUE(LoadFromFileWithWarnings(warn_path, &warn_cfg, &warnings, &err))
+        << err;
+    EXPECT_FALSE(warn_cfg.nt4.use_imu_prior);
+    EXPECT_TRUE(warn_cfg.nt4.gyro_rotation2d_topic.empty());
+    EXPECT_GE(warnings.size(), 2u);
+    std::filesystem::remove_all(warn_dir);
+  }
 
   // Quality label thresholds
   EXPECT_EQ(QualityLabelFromReprojError(0.10), "Good");

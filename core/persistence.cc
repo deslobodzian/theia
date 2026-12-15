@@ -52,6 +52,10 @@ constexpr mode_t kConfigFilePermissions = 0644;
 constexpr int kConfigJsonIndentSpaces = 2;
 // Retry bound when creating a unique O_EXCL temporary file for atomic config save.
 constexpr int kMaxSaveTempFileAttempts = 32;
+// Printable ASCII bounds for NT4 topic path validation (0x20..0x7E).
+constexpr unsigned char kMinPrintableAscii = 0x20u;
+constexpr unsigned char kAsciiDel = 0x7Fu;
+constexpr size_t kMinNonEmptyNt4TopicLen = 2u;
 
 double NormalizeAngleRad(double rad) noexcept {
   if (rad >= -std::numbers::pi && rad <= std::numbers::pi) return rad;
@@ -1636,6 +1640,19 @@ bool CameraConfigEntryFromJson(const nlohmann::json& j, CameraConfigEntry* out,
   return true;
 }
 
+bool IsValidNt4TopicPath(std::string_view topic) noexcept {
+  if (topic.empty()) return true;  // Empty clears override and uses default topic
+  if (topic.size() < kMinNonEmptyNt4TopicLen || topic.front() != '/' ||
+      topic.back() == '/') {
+    return false;
+  }
+  if (topic.find("//") != std::string_view::npos) return false;
+  for (unsigned char c : topic) {
+    if (c < kMinPrintableAscii || c == kAsciiDel) return false;
+  }
+  return true;
+}
+
 nlohmann::json Nt4Settings::ToJson() const {
   return {
       {"enabled", enabled},
@@ -1647,6 +1664,8 @@ nlohmann::json Nt4Settings::ToJson() const {
       {"reconnect_interval_ms", reconnect_interval_ms},
       {"rtt_sync_interval_ms", rtt_sync_interval_ms},
       {"publish_detections_json", publish_detections_json},
+      {"use_imu_prior", use_imu_prior},
+      {"gyro_rotation2d_topic", gyro_rotation2d_topic},
   };
 }
 
@@ -1735,6 +1754,28 @@ bool Nt4SettingsFromJson(const nlohmann::json& j, Nt4Settings* out,
       return false;
     }
     n.publish_detections_json = j["publish_detections_json"].get<bool>();
+  }
+  if (j.contains("use_imu_prior")) {
+    if (!j["use_imu_prior"].is_boolean()) {
+      if (error) *error = "nt4.use_imu_prior must be boolean";
+      return false;
+    }
+    n.use_imu_prior = j["use_imu_prior"].get<bool>();
+  }
+  if (j.contains("gyro_rotation2d_topic")) {
+    if (!j["gyro_rotation2d_topic"].is_string()) {
+      if (error) *error = "nt4.gyro_rotation2d_topic must be a string";
+      return false;
+    }
+    const auto topic = j["gyro_rotation2d_topic"].get<std::string>();
+    if (!IsValidNt4TopicPath(topic)) {
+      if (error) {
+        *error =
+            "nt4.gyro_rotation2d_topic must be empty or a valid '/' topic path";
+      }
+      return false;
+    }
+    n.gyro_rotation2d_topic = topic;
   }
   *out = std::move(n);
   return true;
@@ -2089,6 +2130,22 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
           n.publish_detections_json = jn["publish_detections_json"].get<bool>();
         } else {
           warn("nt4.publish_detections_json must be boolean; reset to default");
+        }
+      }
+      if (jn.contains("use_imu_prior")) {
+        if (jn["use_imu_prior"].is_boolean()) {
+          n.use_imu_prior = jn["use_imu_prior"].get<bool>();
+        } else {
+          warn("nt4.use_imu_prior must be boolean; reset to default");
+        }
+      }
+      if (jn.contains("gyro_rotation2d_topic")) {
+        if (jn["gyro_rotation2d_topic"].is_string() &&
+            IsValidNt4TopicPath(jn["gyro_rotation2d_topic"].get<std::string>())) {
+          n.gyro_rotation2d_topic =
+              jn["gyro_rotation2d_topic"].get<std::string>();
+        } else {
+          warn("nt4.gyro_rotation2d_topic invalid; reset to default");
         }
       }
     }

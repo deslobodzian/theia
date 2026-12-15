@@ -115,6 +115,7 @@ struct ServerConfig {
   bool nt4_host_override{false};
   bool nt4_port_override{false};
   bool nt4_enabled_override{false};
+  bool nt4_use_imu_override{false};
   std::string bundle_id;
   std::string binary_sha256;
   std::filesystem::path unlock_token_file;

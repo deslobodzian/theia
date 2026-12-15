@@ -825,6 +825,50 @@ TEST(CliArgsTest, SimAndSimPoseTopicFailClosedOnInvalidCombinations) {
   }
 }
 
+TEST(CliArgsTest, UseImuAndNoImuFlagsAndConflict) {
+  // Default: IMU prior is disabled and not CLI-overridden.
+  {
+    ServerConfig cfg;
+    std::string err;
+    EXPECT_EQ(ParseVec({"vision_server"}, &cfg, &err), CliParseStatus::kOk);
+    EXPECT_FALSE(cfg.nt4_config.use_imu_prior);
+    EXPECT_FALSE(cfg.nt4_use_imu_override);
+  }
+  // --use-imu opts in and marks CLI override.
+  {
+    ServerConfig cfg;
+    std::string err;
+    EXPECT_EQ(ParseVec({"vision_server", "--use-imu"}, &cfg, &err),
+              CliParseStatus::kOk)
+        << err;
+    EXPECT_TRUE(cfg.nt4_config.use_imu_prior);
+    EXPECT_TRUE(cfg.nt4_use_imu_override);
+  }
+  // --no-imu disables and marks CLI override (overrides persisted config).
+  {
+    ServerConfig cfg;
+    cfg.nt4_config.use_imu_prior = true;
+    std::string err;
+    EXPECT_EQ(ParseVec({"vision_server", "--no-imu"}, &cfg, &err),
+              CliParseStatus::kOk)
+        << err;
+    EXPECT_FALSE(cfg.nt4_config.use_imu_prior);
+    EXPECT_TRUE(cfg.nt4_use_imu_override);
+  }
+  // Conflicting --use-imu + --no-imu fails closed.
+  {
+    ServerConfig cfg;
+    std::string err;
+    EXPECT_EQ(ParseVec({"vision_server", "--use-imu", "--no-imu"}, &cfg, &err),
+              CliParseStatus::kError);
+    EXPECT_NE(err.find("--use-imu"), std::string::npos) << err;
+    EXPECT_NE(err.find("--no-imu"), std::string::npos) << err;
+  }
+  const std::string usage = FormatServerUsage();
+  EXPECT_NE(usage.find("--use-imu"), std::string::npos);
+  EXPECT_NE(usage.find("--no-imu"), std::string::npos);
+}
+
 TEST(CliArgsTest, ErrorLeavesExistingConfigUnmodified) {
   ServerConfig cfg;
   cfg.port = kTestHttpPort;
