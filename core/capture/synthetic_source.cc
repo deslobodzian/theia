@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <numbers>
+#include <random>
 #include <thread>
 
 #include "core/pose_history.hpp"
@@ -381,10 +382,22 @@ Pose2d SyntheticCameraSource::LatestGroundTruthPose() const {
   return latest_truth_;
 }
 
+std::vector<RenderedTagGroundTruth> SyntheticCameraSource::LatestProjectedTags()
+    const {
+  std::lock_guard lock(mutex_);
+  return latest_projected_tags_;
+}
+
 void SyntheticCameraSource::SetExternalPoseProvider(
     Options::ExternalPoseProvider provider) {
   std::lock_guard lock(mutex_);
   options_.external_pose_provider = std::move(provider);
+}
+
+void SyntheticCameraSource::SetSimTruthProvider(
+    Options::SimTruthProvider provider) {
+  std::lock_guard lock(mutex_);
+  options_.sim_truth_provider = std::move(provider);
 }
 
 void SyntheticCameraSource::UpdateCameraModel(
@@ -481,6 +494,7 @@ void SyntheticCameraSource::RunLoop() {
   uint64_t seq = 0;
   const int64_t fallback_t0_ns = steady_now_ns();
   std::vector<uint8_t> pixels;
+  std::mt19937_64 direct_rng(options_.render.rng_seed);
 
   while (running_.load(std::memory_order_acquire)) {
     const int64_t frame_start = steady_now_ns();
@@ -492,6 +506,10 @@ void SyntheticCameraSource::RunLoop() {
     SyntheticRenderOptions render_opts;
     SyntheticFaultInjection fault;
     Options::ExternalPoseProvider ext_pose_provider;
+    Options::SimTruthProvider sim_truth_provider;
+    bool rasterize = true;
+    double direct_pixel_noise_std = 0.0;
+    bool require_external_truth = false;
     DemoOrbitParams orbit{};
     double cycle_period_s = kDemoRigCyclePeriodS;
     uint64_t expected_epoch = 0;
@@ -526,12 +544,19 @@ void SyntheticCameraSource::RunLoop() {
       ext = fault.render_extrinsics_override.has_value()
                 ? *fault.render_extrinsics_override
                 : options_.extrinsics;
+      if (options_.sim_mount_error.has_value()) {
+        ext = CombineExtrinsics(ext, *options_.sim_mount_error);
+      }
       if (fault.inject_extrinsics_offset) {
         ext = CombineExtrinsics(ext, fault.extrinsics_offset);
       }
       layout = options_.layout;
       cb = frame_cb_;
       ext_pose_provider = options_.external_pose_provider;
+      sim_truth_provider = options_.sim_truth_provider;
+      rasterize = options_.rasterize;
+      direct_pixel_noise_std = options_.direct_pixel_noise_std;
+      require_external_truth = options_.require_external_truth;
       orbit.center_x_m = options_.center_x_m;
       orbit.center_y_m = options_.center_y_m;
       orbit.orbit_radius_x_m = options_.orbit_radius_x_m;
@@ -562,13 +587,37 @@ void SyntheticCameraSource::RunLoop() {
     gpu_apriltags::SE3 T_field_robot{};
     Pose2d truth_2d{};
     bool used_external_pose = false;
-    if (ext_pose_provider) {
+    int64_t capture_stamp_ns = frame_start;
+    if (sim_truth_provider) {
+      const SyntheticSimTruth truth = sim_truth_provider(frame_start);
+      if (truth.active && IsValidPose3d(truth.robot_pose)) {
+        T_field_robot = truth.robot_pose.ToSE3();
+        truth_2d = truth.robot_pose.ToPose2d();
+        used_external_pose = true;
+        if (truth.occlusion_active) {
+          render_opts.visible_tag_mask = truth.visible_tag_mask;
+        }
+        if (truth.truth_time_ns > 0) {
+          capture_stamp_ns = truth.truth_time_ns;
+        }
+      }
+    } else if (ext_pose_provider) {
       if (const auto ext_pose = ext_pose_provider(frame_start);
           ext_pose.has_value() && IsValidPose3d(*ext_pose)) {
         T_field_robot = ext_pose->ToSE3();
         truth_2d = ext_pose->ToPose2d();
         used_external_pose = true;
       }
+    }
+    if (!used_external_pose && require_external_truth) {
+      using_external_pose_.store(false, std::memory_order_release);
+      std::unique_lock lock(mutex_);
+      stop_cv_.wait_for(
+          lock, std::chrono::milliseconds(kSuppressedPollWaitMs), [&]() {
+            return !running_.load(std::memory_order_acquire) ||
+                   fault_epoch_ != expected_epoch;
+          });
+      continue;
     }
     if (!used_external_pose) {
       const double elapsed_s =
@@ -601,8 +650,30 @@ void SyntheticCameraSource::RunLoop() {
       render_layout = ShiftTagIds(layout, fault.unknown_tag_id_offset);
     }
 
-    RenderFieldTagsGray8(render_layout, cam, ext, T_field_robot, pixels,
-                         render_opts);
+    if (rasterize) {
+      RenderFieldTagsGray8(render_layout, cam, ext, T_field_robot, pixels,
+                           render_opts);
+    } else {
+      const size_t expected_bytes =
+          static_cast<size_t>(std::max(1, cam.width)) *
+          static_cast<size_t>(std::max(1, cam.height));
+      if (pixels.size() != expected_bytes) {
+        pixels.assign(expected_bytes, render_opts.background_gray);
+      }
+      auto projected = ProjectFieldTags(render_layout, cam, ext, T_field_robot,
+                                        render_opts);
+      if (direct_pixel_noise_std > 0.0 && std::isfinite(direct_pixel_noise_std)) {
+        std::normal_distribution<double> px_noise(0.0, direct_pixel_noise_std);
+        for (auto& tag : projected) {
+          for (auto& corner : tag.corners_px) {
+            corner[0] += px_noise(direct_rng);
+            corner[1] += px_noise(direct_rng);
+          }
+        }
+      }
+      std::lock_guard lock(mutex_);
+      latest_projected_tags_ = std::move(projected);
+    }
 
     bool drop_stale = false;
     {
@@ -619,9 +690,9 @@ void SyntheticCameraSource::RunLoop() {
       meta.camera_id = options_.source.camera_id;
       meta.session_id = 1;
       meta.sequence_number = ++seq;
-      // Stamp capture_time_ns with frame_start so the timestamp matches the
-      // exact trajectory instant rendered into the frame across multi-cam rigs.
-      const int64_t ts = frame_start + fault.timestamp_offset_ns;
+      // Stamp capture_time_ns with capture_stamp_ns so the timestamp matches
+      // the exact trajectory/sim instant rendered into the frame.
+      const int64_t ts = capture_stamp_ns + fault.timestamp_offset_ns;
       meta.capture_time_ns = ts;
       meta.raw_timestamp_ns = ts;
       meta.clock_domain = fault.clock_domain;

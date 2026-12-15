@@ -1,5 +1,12 @@
 import {useEffect, useId, useRef, useState, type FormEvent} from 'react';
-import {clockNeedsAttention, nt4Status, sourceMode} from './telemetryStatus';
+import {
+  clockNeedsAttention,
+  formatTalosPublishAge,
+  isTalosTransport,
+  nt4Status,
+  sourceMode,
+  talosStatus,
+} from './telemetryStatus';
 import {
   FAULT_SCENARIOS,
   MS_PER_S,
@@ -327,7 +334,9 @@ export function TrustSafetyHeader({
   }
 
   const health = snapshot?.system_health;
+  const isTalos = isTalosTransport(snapshot);
   const nt4 = snapshot?.nt4;
+  const talos = snapshot?.talos ?? null;
   const clock = snapshot?.clock_sync;
   const field = snapshot?.field;
   const fieldFullSha = field?.layout_sha256 || field?.layout_hash || '';
@@ -346,14 +355,26 @@ export function TrustSafetyHeader({
       : null;
 
   const thermalSev = health ? formatThermalSeverity(health.thermal_state) : 'neutral';
-  const clockSev = !clock ? 'neutral' : clockNeedsAttention(clock) ? 'warn' : 'ok';
+  const clockSev = !clock
+    ? isTalos
+      ? 'ok'
+      : 'neutral'
+    : clockNeedsAttention(clock, isTalos)
+      ? 'warn'
+      : 'ok';
   const ntStatus = nt4Status(nt4);
+  const talosBadge = talosStatus(talos);
   const source = snapshot && sourceMode(snapshot, transportMode);
-  const simPoseActive = source === 'Simulation' && nt4?.sim_pose_active;
+  const simPoseActive =
+    source === 'Simulation' &&
+    (isTalos ? Boolean(talos?.sim_pose_active) : Boolean(nt4?.sim_pose_active));
   const [expanded, setExpanded] = useState(false);
   const diagnosticsId = useId();
-  const ntIssue = ntStatus.severity === 'fault' || ntStatus.severity === 'warn';
-  const issueCount = (snapshot?.config_warnings?.length ?? 0) + (ntIssue ? 1 : 0);
+  const ntIssue = !isTalos && (ntStatus.severity === 'fault' || ntStatus.severity === 'warn');
+  const talosIssue =
+    isTalos && (talosBadge.severity === 'fault' || talosBadge.severity === 'warn');
+  const issueCount =
+    (snapshot?.config_warnings?.length ?? 0) + (ntIssue || talosIssue ? 1 : 0);
   const monitoring = activePage === 'match';
   const lastUpdateAgeMs =
     transportMode === 'live' && lastUpdateLocalMs !== null
@@ -505,12 +526,24 @@ export function TrustSafetyHeader({
             <StatusBadge
               className="trust-badge-demo"
               severity={source === 'Simulation' && !simPoseActive ? 'warn' : 'primary'}
-              title={source === 'Simulation'
-                ? 'SIMULATED (--sim) · Synthetic cameras'
-                : 'SIMULATED (--demo) · Synthetic cameras'}
-              label={source === 'Demo' ? 'Demo · Synthetic cameras' : simPoseActive
-                ? 'Simulation · Sim Pose (Robot NT4)'
-                : 'Simulation · Waiting for robot pose'}
+              title={
+                source === 'Simulation'
+                  ? isTalos
+                    ? 'SIMULATED (--sim) · Synthetic cameras via talOS IPC'
+                    : 'SIMULATED (--sim) · Synthetic cameras'
+                  : 'SIMULATED (--demo) · Synthetic cameras'
+              }
+              label={
+                source === 'Demo'
+                  ? 'Demo · Synthetic cameras'
+                  : simPoseActive
+                    ? isTalos
+                      ? 'Simulation · Sim Pose (talOS IPC)'
+                      : 'Simulation · Sim Pose (Robot NT4)'
+                    : isTalos
+                      ? 'Simulation · Waiting for chassis pose'
+                      : 'Simulation · Waiting for robot pose'
+              }
             />
           </div>
         )}
@@ -572,33 +605,65 @@ export function TrustSafetyHeader({
           )}
         </div>
 
-        {/* NetworkTables 4.1 */}
-        <div
-          className="trust-cell trust-cell-nt4"
-          title={
-            nt4
-              ? `NT4 ${nt4.resolved_address || '—'}${nt4.team_number > 0 ? ` · Team ${nt4.team_number}` : ''}`
-              : undefined
-          }
-        >
-          {nt4?.connected ? <IconWifi size={12} /> : <IconWifiOff size={12} />}
-          <span className="trust-cell-label">NT4</span>
-          <StatusBadge className="trust-badge-nt4" {...ntStatus} />
-          {nt4?.enabled && nt4.resolved_address && (
-            <span className="trust-cell-mono trust-nt4-addr">
-              {nt4.resolved_address}
-            </span>
-          )}
-        </div>
+        {/* Robot Transport: talOS IPC or NetworkTables 4.1 (shared fixed-width slot) */}
+        {isTalos ? (
+          <div
+            className="trust-cell trust-cell-nt4"
+            title={
+              talos
+                ? `talOS IPC (${talos.node_name || 'vision'}) · ${
+                    talos.connected
+                      ? talos.sim_mode
+                        ? 'Simulation'
+                        : 'Live'
+                      : 'Offline'
+                  } · ${talos.frames_published} frames · last publish ${formatTalosPublishAge(talos.last_publish_age_ms)}`
+                : 'talOS IPC · waiting for status'
+            }
+          >
+            {talos?.connected ? <IconWifi size={12} /> : <IconWifiOff size={12} />}
+            <span className="trust-cell-label">talOS IPC</span>
+            <StatusBadge className="trust-badge-nt4" {...talosBadge} />
+            {talos?.node_name && (
+              <span className="trust-cell-mono trust-nt4-addr">
+                {talos.node_name}
+              </span>
+            )}
+          </div>
+        ) : (
+          <div
+            className="trust-cell trust-cell-nt4"
+            title={
+              nt4
+                ? `NT4 ${nt4.resolved_address || '—'}${nt4.team_number > 0 ? ` · Team ${nt4.team_number}` : ''}`
+                : undefined
+            }
+          >
+            {nt4?.connected ? <IconWifi size={12} /> : <IconWifiOff size={12} />}
+            <span className="trust-cell-label">NT4</span>
+            <StatusBadge className="trust-badge-nt4" {...ntStatus} />
+            {nt4?.enabled && nt4.resolved_address && (
+              <span className="trust-cell-mono trust-nt4-addr">
+                {nt4.resolved_address}
+              </span>
+            )}
+          </div>
+        )}
 
         {/* Clock Sync */}
         <div
           className="trust-cell trust-cell-clock"
           data-severity={clockSev}
           title={
-            clock
-              ? `${clock.clock_domain} clock · inter-camera spread ${clock.spread_ms.toFixed(1)} ms`
-              : undefined
+            isTalos
+              ? `Host monotonic clock (shared talOS IPC)${
+                  clock && Number.isFinite(clock.spread_ms)
+                    ? ` · inter-camera spread ${clock.spread_ms.toFixed(1)} ms`
+                    : ''
+                }`
+              : clock
+                ? `${clock.clock_domain} clock · inter-camera spread ${clock.spread_ms.toFixed(1)} ms`
+                : undefined
           }
         >
           <IconClock size={12} />
@@ -607,11 +672,13 @@ export function TrustSafetyHeader({
             className="trust-badge-clock"
             severity={clockSev}
             label={
-              !clock
-                ? '—'
-                : clock.shared_clock
-                  ? `${clock.spread_ms.toFixed(1)} ms`
-                  : `Unsynced · ${clock.spread_ms.toFixed(1)} ms`
+              isTalos
+                ? 'Host Monotonic'
+                : !clock
+                  ? '—'
+                  : clock.shared_clock
+                    ? `${clock.spread_ms.toFixed(1)} ms`
+                    : `Unsynced · ${clock.spread_ms.toFixed(1)} ms`
             }
           />
         </div>
@@ -647,8 +714,29 @@ export function TrustSafetyHeader({
         </button>
       </div>
       <div id={diagnosticsId} hidden={!expanded}>
+        {/* talOS IPC Offline / Sim Waiting Warning Banner */}
+        {isTalos && talosIssue && (
+          <div className="global-banner global-banner-warn" role="alert">
+            <div className="banner-lead">
+              <IconAlertTriangle size={14} />
+              <span>
+                {!talos?.connected
+                  ? `talOS IPC OFFLINE (${talos?.node_name || 'vision'}): Vision node is not connected to talOS IPC. Pose observations are not reaching pose_estimator.`
+                  : `talOS IPC waiting for simulated chassis pose (${talos.node_name || 'vision'}) — synthetic cameras are waiting for /sim/state/chassis.`}
+              </span>
+            </div>
+            <button
+              type="button"
+              className="btn btn-compact"
+              onClick={() => onSelectPage('setup')}
+            >
+              Check talOS Settings
+            </button>
+          </div>
+        )}
+
         {/* NT4 Disconnected / Waiting for RTT Clock Sync / Wrong Team Warning Banner */}
-        {nt4 && ntIssue && (
+        {!isTalos && nt4 && ntIssue && (
           <div className="global-banner global-banner-warn" role="alert">
             <div className="banner-lead">
               <IconAlertTriangle size={14} />
@@ -685,7 +773,13 @@ export function TrustSafetyHeader({
           </div>
         )}
 
-        {!issueCount && <div className="diagnostics-empty">No NT4 or configuration warnings.</div>}
+        {!issueCount && (
+          <div className="diagnostics-empty">
+            {isTalos
+              ? 'No talOS IPC or configuration warnings.'
+              : 'No NT4 or configuration warnings.'}
+          </div>
+        )}
       </div>
 
       {/* Slim Compact Alert Bars (shown ONLY when active — zero duplication) */}
@@ -745,7 +839,9 @@ export function TrustSafetyHeader({
           <div className="banner-lead">
             <IconLock size={14} />
             <span>
-              MATCH LOCK ACTIVE — All camera configuration, calibration, transform, layout, and NetworkTables edits are locked during match play.
+              {isTalos
+                ? 'MATCH LOCK ACTIVE — All camera configuration, calibration, transform, layout, and talOS IPC edits are locked during match play.'
+                : 'MATCH LOCK ACTIVE — All camera configuration, calibration, transform, layout, and NetworkTables edits are locked during match play.'}
             </span>
           </div>
           <button
@@ -766,7 +862,7 @@ export function TrustSafetyHeader({
           <div className="banner-lead">
             <IconXOctagon size={14} />
             <span>
-              RECENT REBOOT DETECTED — Mac mini OS uptime is {formatDuration(health.os_uptime_s)} (vision process {formatDuration(health.process_uptime_s)}). Confirm cameras, calibration, and NT4 publishing before match start.
+              RECENT REBOOT DETECTED — Mac mini OS uptime is {formatDuration(health.os_uptime_s)} (vision process {formatDuration(health.process_uptime_s)}). Confirm cameras, calibration, and {isTalos ? 'talOS IPC' : 'NT4'} publishing before match start.
             </span>
           </div>
         </div>

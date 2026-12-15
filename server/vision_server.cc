@@ -2145,7 +2145,73 @@ VisionServer::VisionServer(ServerConfig config)
   if (config_.binary_sha256.empty()) {
     config_.binary_sha256 = ComputeRunningExecutableSha256();
   }
+  if (config_.robot_transport.empty()) {
+    config_.robot_transport = "nt4";
+  }
 }
+
+namespace {
+
+class DirectProjectionDetectorBackend final : public DetectorBackend {
+ public:
+  using TagProvider = std::function<std::vector<RenderedTagGroundTruth>()>;
+  explicit DirectProjectionDetectorBackend(TagProvider provider)
+      : provider_(std::move(provider)) {}
+
+  std::string name() const override { return "sim-direct"; }
+  bool is_gpu() const override { return false; }
+
+  BackendDetectionOutput Detect(
+      const uint8_t* /*gray*/, uint32_t /*width*/, uint32_t /*height*/,
+      uint32_t /*stride*/,
+      const gpu_apriltags::CameraModel& /*camera*/) override {
+    BackendDetectionOutput out;
+    if (!provider_) return out;
+    const auto projected = provider_();
+    out.tags.reserve(projected.size());
+    for (const auto& gt : projected) {
+      TagDetection td;
+      td.tag_id = gt.tag_id;
+      td.family = "tag36h11";
+      td.hamming = 0;
+      td.decision_margin = 100.0;
+      td.corners_px = gt.corners_px;
+      td.center_px = {
+          0.25 * (gt.corners_px[0][0] + gt.corners_px[1][0] +
+                  gt.corners_px[2][0] + gt.corners_px[3][0]),
+          0.25 * (gt.corners_px[0][1] + gt.corners_px[1][1] +
+                  gt.corners_px[2][1] + gt.corners_px[3][1]),
+      };
+      td.valid = true;
+      out.tags.push_back(std::move(td));
+    }
+    return out;
+  }
+
+  void UpdateSettings(const DetectorSettings& /*settings*/) override {}
+
+ private:
+  TagProvider provider_;
+};
+
+nlohmann::json DefaultTalosStatusJson(bool connected, bool sim_mode) {
+  return {
+      {"node_name", "vision"},
+      {"connected", connected},
+      {"published_topics", nlohmann::json::array()},
+      {"status_topic", "/vision/status"},
+      {"detections_topic", "/vision/event/detections"},
+      {"frames_published", 0},
+      {"last_publish_age_ms", nullptr},
+      {"sim_mode", sim_mode},
+      {"sim_pose_active", false},
+      {"sim_occlusion_active", false},
+      {"use_imu_prior", false},
+      {"imu_yaw_topic", ""},
+  };
+}
+
+}  // namespace
 
 VisionServer::~VisionServer() { Stop(); }
 
@@ -2190,9 +2256,13 @@ bool VisionServer::LoadPresetFieldLayout(const std::string& preset,
       preset == "2026-rebuilt-andymark.json") {
     return load_bundled("2026-rebuilt-andymark.json");
   }
+  const double tag_size_m =
+      (std::isfinite(config_.default_tag_size_m) &&
+       config_.default_tag_size_m > 0.0)
+          ? config_.default_tag_size_m
+          : vision::kFrcAprilTagSizeM;
   const auto resolved = ResolveInputPath(std::filesystem::path(preset));
-  if (LoadFieldLayoutFromFile(resolved.string(), vision::kFrcAprilTagSizeM, out,
-                              error)) {
+  if (LoadFieldLayoutFromFile(resolved.string(), tag_size_m, out, error)) {
     if (resolved_path) *resolved_path = resolved.string();
     return true;
   }
@@ -2203,7 +2273,8 @@ std::shared_ptr<vision::CameraRunner> VisionServer::CreateCameraRunnerForSlot(
     const std::shared_ptr<CameraSlot>& slot,
     PipelineConfig pcfg,
     std::unique_ptr<CameraSource> initial_source,
-    bool enabled) {
+    bool enabled,
+    std::shared_ptr<DetectorBackend> custom_backend) {
   {
     std::lock_guard lk(slot->mu);
     slot->pipeline_stages_valid = slot->config.pipeline_stages_valid;
@@ -2215,6 +2286,7 @@ std::shared_ptr<vision::CameraRunner> VisionServer::CreateCameraRunnerForSlot(
   const bool replay_mode = !config_.replay_dir.empty();
   CameraRunner::Config rcfg;
   rcfg.pipeline_config = std::move(pcfg);
+  rcfg.custom_backend = std::move(custom_backend);
   rcfg.initial_source = std::move(initial_source);
   rcfg.clock_fn = config_.clock_fn;
   rcfg.recorder = replay_mode ? nullptr : recorder_;
@@ -2228,11 +2300,16 @@ std::shared_ptr<vision::CameraRunner> VisionServer::CreateCameraRunnerForSlot(
                  vision::kMaxCameraStopTimeoutMs);
   rcfg.imu_lookup = [deps = worker_deps_](int64_t effective_capture_ns)
       -> std::optional<gpu_apriltags::ImuPrior> {
+    std::shared_ptr<VisionTransportAdapter> ext;
     std::shared_ptr<nt4::NetworkTablesAdapter> nt4;
     {
       std::lock_guard dlk(deps->mu);
-      if (deps->alive) nt4 = deps->nt4;
+      if (deps->alive) {
+        ext = deps->external_transport;
+        nt4 = deps->nt4;
+      }
     }
+    if (ext) return ext->LatestImuPriorAt(effective_capture_ns);
     return nt4 ? nt4->ImuPriorAt(effective_capture_ns) : std::nullopt;
   };
 
@@ -2337,14 +2414,23 @@ std::shared_ptr<vision::CameraRunner> VisionServer::CreateCameraRunnerForSlot(
           should_pub_nt = cam->config.enabled && !cam->persisted_offline;
         }
 
+        std::shared_ptr<VisionTransportAdapter> pub_ext;
         std::shared_ptr<nt4::NetworkTablesAdapter> pub_nt4;
         bool deps_alive = true;
         if (deps) {
           std::lock_guard dlk(deps->mu);
           deps_alive = deps->alive;
-          if (should_pub_nt && deps_alive) pub_nt4 = deps->nt4;
+          if (should_pub_nt && deps_alive) {
+            pub_ext = deps->external_transport;
+            pub_nt4 = deps->nt4;
+          }
         }
-        if (pub_nt4) {
+        if (pub_ext) {
+          pub_ext->PublishFrame(res, tel);
+          if (tel.healthy) {
+            cam->healthy_nt_pub_gen.fetch_add(1, std::memory_order_release);
+          }
+        } else if (pub_nt4) {
           pub_nt4->PublishFrame(res, tel);
           if (tel.healthy) {
             cam->healthy_nt_pub_gen.fetch_add(1, std::memory_order_release);
@@ -2633,9 +2719,12 @@ bool VisionServer::Start() {
   }
   nt_cfg.demo_mode = effective_demo_mode;
   nt_cfg.replay_mode = replay_mode;
-  if (replay_mode && !config_.replay_publish_nt) {
-    // Replay must never publish recorded poses to a live robot NT4 server
-    // unless explicitly opted in with --replay-publish-nt.
+  const bool using_external_transport =
+      (config_.external_transport != nullptr) ||
+      (config_.robot_transport == "talos");
+  if ((replay_mode && !config_.replay_publish_nt) || using_external_transport) {
+    // Replay (unless --replay-publish-nt) and external transports (e.g. talOS
+    // native IPC) never open an NT4 client connection.
     nt_cfg.enabled = false;
   }
   nt_cfg.clock_fn = config_.clock_fn;
@@ -2648,6 +2737,7 @@ bool VisionServer::Start() {
     std::lock_guard dlk(worker_deps_->mu);
     worker_deps_->alive = true;
     worker_deps_->nt4 = nt4_adapter_;
+    worker_deps_->external_transport = config_.external_transport;
     worker_deps_->recorder = replay_mode ? nullptr : recorder_;
     worker_deps_->auto_record.store(false, std::memory_order_relaxed);
     worker_deps_->clock_fn = config_.clock_fn;
@@ -2827,13 +2917,61 @@ bool VisionServer::Start() {
       add_camera_slot(std::move(slot));
     }
   } else if (effective_demo_mode || config_.camera_device == "synthetic") {
-    const int cam_count = std::clamp(config_.demo_camera_count,
-                                     kMinDemoCameraCount, kMaxDemoCameraCount);
-    auto rig_opts = MakeDemoRigOptions(layout_, config_.width, config_.height,
-                                       config_.fps, cam_count, demo_epoch_ns);
+    std::vector<SyntheticCameraSource::Options> rig_opts;
+    if (!config_.seeded_cameras.empty()) {
+      rig_opts.reserve(config_.seeded_cameras.size());
+      for (size_t i = 0; i < config_.seeded_cameras.size(); ++i) {
+        const auto& sc = config_.seeded_cameras[i];
+        SyntheticCameraSource::Options sopts;
+        sopts.source.camera_id = static_cast<uint32_t>(i);
+        sopts.source.name = sc.name;
+        sopts.source.stable_key =
+            sc.stable_key.empty() ? ("sim:" + sc.name) : sc.stable_key;
+        sopts.source.device_path = "synthetic://" + sopts.source.stable_key;
+        sopts.source.usb_port =
+            sc.device.empty() ? sopts.source.stable_key : sc.device;
+        sopts.source.width = sc.width > 0 ? sc.width : config_.width;
+        sopts.source.height = sc.height > 0 ? sc.height : config_.height;
+        sopts.source.fps = sc.fps > 0.0 ? sc.fps : config_.fps;
+        sopts.source.format = PixelFormat::kGray8;
+        sopts.source.controls = CameraControls{4.0, 12.0, false, false};
+        sopts.camera_model =
+            sc.has_camera_model
+                ? sc.camera_model
+                : DefaultCameraModelForSize(sopts.source.width,
+                                            sopts.source.height);
+        if (sc.extrinsics.has_value()) {
+          sopts.extrinsics = *sc.extrinsics;
+        }
+        sopts.sim_mount_error = sc.sim_mount_error;
+        sopts.layout = layout_;
+        sopts.rasterize = config_.sim_rasterize;
+        sopts.direct_pixel_noise_std = sc.sim_pixel_noise_std;
+        sopts.require_external_truth = config_.sim_require_external_truth;
+        sopts.render.max_range_m = std::max(15.0, sc.max_tag_range_m);
+        sopts.render.min_facing_cos = sc.sim_facing_min;
+        sopts.render.min_tag_edge_px = sc.sim_min_tag_px;
+        sopts.render.noise_sigma = sc.sim_sensor_noise_std;
+        sopts.render.rng_seed = sc.sim_rng_seed;
+        sopts.trajectory_epoch_ns = demo_epoch_ns;
+        rig_opts.push_back(std::move(sopts));
+      }
+    } else {
+      const int cam_count = std::clamp(config_.demo_camera_count,
+                                       kMinDemoCameraCount, kMaxDemoCameraCount);
+      rig_opts = MakeDemoRigOptions(layout_, config_.width, config_.height,
+                                    config_.fps, cam_count, demo_epoch_ns);
+      for (auto& sopts : rig_opts) {
+        sopts.rasterize = config_.sim_rasterize;
+        sopts.require_external_truth = config_.sim_require_external_truth;
+      }
+    }
 
     for (size_t i = 0; i < rig_opts.size(); ++i) {
       auto& sopts = rig_opts[i];
+      const SeededCameraConfig* seeded =
+          (i < config_.seeded_cameras.size()) ? &config_.seeded_cameras[i]
+                                              : nullptr;
       auto slot = std::make_shared<CameraSlot>();
       slot->camera_id = next_camera_id_.fetch_add(1, std::memory_order_relaxed);
       slot->stable_key = sopts.source.stable_key.empty()
@@ -2855,13 +2993,18 @@ bool VisionServer::Start() {
       ccfg.controls.exposure_ms = kDemoExposureMs;
       ccfg.controls.auto_gain = false;
       ccfg.controls.gain = kDemoGain;
-      ccfg.detector = DetectorSettings{};
-      ccfg.detector.min_decision_margin = kDemoMinDecisionMargin;
+      ccfg.detector = seeded ? seeded->detector : DetectorSettings{};
+      if (!seeded) {
+        ccfg.detector.min_decision_margin = kDemoMinDecisionMargin;
+      }
       ccfg.stream = StreamSettings{.max_fps = kInitialStreamMaxFps,
                                    .scale = kInitialStreamScale,
                                    .quality = kInitialStreamQuality,
                                    .enabled = true};
       ccfg.extrinsics = sopts.extrinsics;
+      if (seeded) {
+        ccfg.latency_offset_ms = seeded->latency_offset_ms;
+      }
 
       const auto res_key = CameraConfigEntry::ResolutionKey(
           ccfg.requested_mode.width, ccfg.requested_mode.height);
@@ -2915,8 +3058,35 @@ bool VisionServer::Start() {
       pcfg.layout = layout_;
       pcfg.calibrated = slot->calibrated_for_resolution;
       pcfg.latency_offset_ms = ccfg.latency_offset_ms;
+      if (seeded) {
+        pcfg.max_tag_range_m = seeded->max_tag_range_m;
+        pcfg.max_reproj_error_px = seeded->max_reproj_error_px;
+        pcfg.default_corner_sigma_px = seeded->default_corner_sigma_px;
+        pcfg.floor_z_std_m = seeded->floor_z_std_m;
+        pcfg.floor_tilt_std_rad = seeded->floor_tilt_std_rad;
+        pcfg.mount_angle_std_rad = seeded->mount_angle_std_rad;
+        pcfg.mount_translation_std_m = seeded->mount_translation_std_m;
+        pcfg.min_xy_std_m = seeded->min_xy_std_m;
+        pcfg.min_yaw_std_rad = seeded->min_yaw_std_rad;
+      }
 
-      if (nt4_adapter_) {
+      if (config_.sim_truth_provider) {
+        const std::string cam_name_for_truth = ccfg.name;
+        auto truth_fn = config_.sim_truth_provider;
+        sopts.sim_truth_provider =
+            [truth_fn, cam_name_for_truth](
+                int64_t capture_time_ns) -> SyntheticSimTruth {
+          const SimTruthSample s =
+              truth_fn(cam_name_for_truth, capture_time_ns);
+          return SyntheticSimTruth{
+              .active = s.active,
+              .robot_pose = s.robot_pose,
+              .visible_tag_mask = s.visible_tag_mask,
+              .occlusion_active = s.occlusion_active,
+              .truth_time_ns = s.truth_time_ns,
+          };
+        };
+      } else if (nt4_adapter_) {
         std::weak_ptr<nt4::NetworkTablesAdapter> weak_nt4 = nt4_adapter_;
         sopts.external_pose_provider =
             [weak_nt4](int64_t capture_time_ns) -> std::optional<Pose3d> {
@@ -2927,8 +3097,25 @@ bool VisionServer::Start() {
         };
       }
       auto syn = std::make_unique<SyntheticCameraSource>(sopts);
+      std::shared_ptr<DetectorBackend> custom_backend;
+      if (!sopts.rasterize) {
+        std::weak_ptr<CameraSlot> weak_slot = slot;
+        custom_backend = std::make_shared<DirectProjectionDetectorBackend>(
+            [weak_slot]() -> std::vector<RenderedTagGroundTruth> {
+              std::vector<RenderedTagGroundTruth> tags;
+              if (auto cam = weak_slot.lock(); cam && cam->runner) {
+                cam->runner->WithSource([&](CameraSource* src) {
+                  if (auto* s = dynamic_cast<SyntheticCameraSource*>(src)) {
+                    tags = s->LatestProjectedTags();
+                  }
+                });
+              }
+              return tags;
+            });
+      }
       slot->runner = CreateCameraRunnerForSlot(
-          slot, std::move(pcfg), std::move(syn), slot->config.enabled);
+          slot, std::move(pcfg), std::move(syn), slot->config.enabled,
+          std::move(custom_backend));
 
       SyncCameraCalibrationState(slot.get());
       add_camera_slot(std::move(slot));
@@ -3110,60 +3297,169 @@ bool VisionServer::Start() {
     }
   }
 
+  // In live mode with host-seeded cameras (e.g. talOS vision.toml), ensure
+  // every configured logical camera exists as a slot seeded with its checked-in
+  // extrinsics/intrinsics/solver defaults if not already matched to a live OS
+  // camera, overlaying any runtime persisted config.
+  if (!replay_mode && !effective_demo_mode &&
+      config_.camera_device != "synthetic" && !config_.seeded_cameras.empty()) {
+    for (const auto& sc : config_.seeded_cameras) {
+      const std::string skey =
+          sc.stable_key.empty() ? ("seeded:" + sc.name) : sc.stable_key;
+      bool matched_existing = false;
+      {
+        std::lock_guard lock(config_mu_);
+        if (camera_by_key_.find(skey) != camera_by_key_.end()) {
+          matched_existing = true;
+        } else {
+          for (const auto& existing : cameras_) {
+            std::lock_guard elk(existing->mu);
+            if (existing->config.name == sc.name ||
+                (!sc.device.empty() &&
+                 (existing->stable_key == sc.device ||
+                  existing->config.usb_port == sc.device))) {
+              matched_existing = true;
+              break;
+            }
+          }
+        }
+      }
+      if (matched_existing) continue;
+
+      auto slot = std::make_shared<CameraSlot>();
+      slot->camera_id = next_camera_id_.fetch_add(1, std::memory_order_relaxed);
+      slot->stable_key = skey;
+      slot->last_reopen_ns = start_time_ns_;
+      slot->persisted_offline = true;
+
+      CameraConfigEntry ccfg;
+      ccfg.stable_key = skey;
+      ccfg.name = sc.name;
+      ccfg.usb_port = sc.device.empty() ? skey : sc.device;
+      ccfg.enabled = true;
+      ccfg.requested_mode = CameraMode{
+          sc.width > 0 ? sc.width : config_.width,
+          sc.height > 0 ? sc.height : config_.height,
+          sc.fps > 0.0 ? sc.fps : config_.fps,
+          PixelFormat::kGray8,
+      };
+      ccfg.detector = sc.detector;
+      ccfg.stream = StreamSettings{.max_fps = kInitialStreamMaxFps,
+                                   .scale = kInitialStreamScale,
+                                   .quality = kInitialStreamQuality,
+                                   .enabled = true};
+      ccfg.extrinsics = sc.extrinsics;
+      ccfg.latency_offset_ms = sc.latency_offset_ms;
+      if (sc.has_camera_model) {
+        const auto res_key = CameraConfigEntry::ResolutionKey(
+            ccfg.requested_mode.width, ccfg.requested_mode.height);
+        CalibrationRecord cal_rec;
+        cal_rec.camera_model = sc.camera_model;
+        cal_rec.reproj_error_px = kUnknownReprojErrorPx;
+        cal_rec.quality_label = "Unknown";
+        cal_rec.imported = true;
+        ccfg.calibrations[res_key] = std::move(cal_rec);
+      }
+      if (persisted) {
+        if (auto pit = persisted->cameras.find(skey);
+            pit != persisted->cameras.end()) {
+          ccfg = pit->second;
+          ccfg.stable_key = skey;
+        }
+      }
+
+      slot->config = ccfg;
+      const auto* active_cal = ccfg.FindUsableCalibration(
+          ccfg.requested_mode.width, ccfg.requested_mode.height);
+      slot->calibrated_for_resolution = (active_cal != nullptr);
+
+      PipelineConfig pcfg;
+      pcfg.camera_id = slot->camera_id;
+      pcfg.camera_name = ccfg.name;
+      pcfg.detector = ccfg.detector;
+      pcfg.pipeline_stages = ccfg.pipeline_stages;
+      pcfg.camera_model =
+          active_cal ? active_cal->camera_model
+                     : DefaultCameraModelForSize(ccfg.requested_mode.width,
+                                                 ccfg.requested_mode.height);
+      pcfg.extrinsics = ccfg.extrinsics;
+      pcfg.layout = layout_;
+      pcfg.calibrated = slot->calibrated_for_resolution;
+      pcfg.latency_offset_ms = ccfg.latency_offset_ms;
+      pcfg.max_tag_range_m = sc.max_tag_range_m;
+      pcfg.max_reproj_error_px = sc.max_reproj_error_px;
+      pcfg.default_corner_sigma_px = sc.default_corner_sigma_px;
+      pcfg.floor_z_std_m = sc.floor_z_std_m;
+      pcfg.floor_tilt_std_rad = sc.floor_tilt_std_rad;
+      pcfg.mount_angle_std_rad = sc.mount_angle_std_rad;
+      pcfg.mount_translation_std_m = sc.mount_translation_std_m;
+      pcfg.min_xy_std_m = sc.min_xy_std_m;
+      pcfg.min_yaw_std_rad = sc.min_yaw_std_rad;
+
+      slot->runner =
+          CreateCameraRunnerForSlot(slot, std::move(pcfg), nullptr, false);
+      add_camera_slot(std::move(slot));
+    }
+  }
+
   // Record clean baseline hash for unsaved-changes tracking.
   {
     std::lock_guard lock(config_mu_);
     saved_config_hash_ = ConfigContentHash(BuildVisionConfigLocked());
   }
 
-  // 5. Bind HTTP + WebSocket listening socket
-  if (::pipe(accept_wakeup_fds_) == 0) {
-    for (int fd : accept_wakeup_fds_) {
-      const int fl = ::fcntl(fd, F_GETFL, 0);
-      if (fl >= 0) ::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-      const int fdfl = ::fcntl(fd, F_GETFD, 0);
-      if (fdfl >= 0) ::fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
+  // 5. Bind HTTP + WebSocket listening socket (when enabled)
+  if (config_.enable_http_server) {
+    if (::pipe(accept_wakeup_fds_) == 0) {
+      for (int fd : accept_wakeup_fds_) {
+        const int fl = ::fcntl(fd, F_GETFL, 0);
+        if (fl >= 0) ::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+        const int fdfl = ::fcntl(fd, F_GETFD, 0);
+        if (fdfl >= 0) ::fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
+      }
+    } else {
+      accept_wakeup_fds_[0] = -1;
+      accept_wakeup_fds_[1] = -1;
+    }
+
+    listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (listen_fd_ < 0) {
+      Stop();
+      return false;
+    }
+    int one = 1;
+    ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    {
+      const int lfl = ::fcntl(listen_fd_, F_GETFL, 0);
+      if (lfl >= 0) ::fcntl(listen_fd_, F_SETFL, lfl | O_NONBLOCK);
+    }
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(config_.port);
+    if (config_.bind_address.empty() || config_.bind_address == "0.0.0.0") {
+      addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    } else if (::inet_pton(AF_INET, config_.bind_address.c_str(),
+                           &addr.sin_addr) != 1) {
+      std::fprintf(stderr, "ERROR: Invalid bind_address '%s'\n",
+                   config_.bind_address.c_str());
+      ::close(listen_fd_);
+      listen_fd_ = -1;
+      Stop();
+      return false;
+    }
+    if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+        ::listen(listen_fd_, kListenBacklog) != 0) {
+      ::close(listen_fd_);
+      listen_fd_ = -1;
+      Stop();
+      return false;
+    }
+    socklen_t alen = sizeof(addr);
+    if (::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&addr), &alen) == 0) {
+      bound_port_.store(ntohs(addr.sin_port), std::memory_order_release);
     }
   } else {
-    accept_wakeup_fds_[0] = -1;
-    accept_wakeup_fds_[1] = -1;
-  }
-
-  listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
-  if (listen_fd_ < 0) {
-    Stop();
-    return false;
-  }
-  int one = 1;
-  ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-  {
-    const int lfl = ::fcntl(listen_fd_, F_GETFL, 0);
-    if (lfl >= 0) ::fcntl(listen_fd_, F_SETFL, lfl | O_NONBLOCK);
-  }
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_port = htons(config_.port);
-  if (config_.bind_address.empty() || config_.bind_address == "0.0.0.0") {
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-  } else if (::inet_pton(AF_INET, config_.bind_address.c_str(),
-                         &addr.sin_addr) != 1) {
-    std::fprintf(stderr, "ERROR: Invalid bind_address '%s'\n",
-                 config_.bind_address.c_str());
-    ::close(listen_fd_);
-    listen_fd_ = -1;
-    Stop();
-    return false;
-  }
-  if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
-      ::listen(listen_fd_, kListenBacklog) != 0) {
-    ::close(listen_fd_);
-    listen_fd_ = -1;
-    Stop();
-    return false;
-  }
-  socklen_t alen = sizeof(addr);
-  if (::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&addr), &alen) == 0) {
-    bound_port_.store(ntohs(addr.sin_port), std::memory_order_release);
+    bound_port_.store(0, std::memory_order_release);
   }
 
   // 6. Start camera runners FIRST so live/demo/replay sources connect before
@@ -3191,8 +3487,10 @@ bool VisionServer::Start() {
       config_.camera_device != "synthetic") {
     hotplug_thread_ = std::thread([this]() { HotplugLoop(); });
   }
-  accept_thread_ = std::thread([this]() { AcceptLoop(); });
-  broadcast_thread_ = std::thread([this]() { BroadcastLoop(); });
+  if (config_.enable_http_server) {
+    accept_thread_ = std::thread([this]() { AcceptLoop(); });
+    broadcast_thread_ = std::thread([this]() { BroadcastLoop(); });
+  }
   return true;
 }
 
@@ -3267,6 +3565,7 @@ void VisionServer::Stop() {
     std::lock_guard dlk(worker_deps_->mu);
     worker_deps_->alive = false;
     worker_deps_->nt4.reset();
+    worker_deps_->external_transport.reset();
     worker_deps_->recorder.reset();
   }
 
@@ -3982,15 +4281,21 @@ void VisionServer::FusionAndNtLoop() {
     const int64_t effective_newest_cap_ns =
         synced.newest_cap_ns > 0 ? synced.newest_cap_ns : newest_live_cap_ns;
 
-    const bool use_imu = nt4_adapter_ && nt4_adapter_->imu_prior_enabled();
-    auto imu_prior =
-        use_imu
-            ? nt4_adapter_->ImuPriorAt(effective_newest_cap_ns > 0
-                                           ? effective_newest_cap_ns
-                                           : now_ns)
-            : std::nullopt;
+    const bool using_external =
+        (config_.external_transport != nullptr) ||
+        (config_.robot_transport == "talos");
+    const bool use_nt4_imu =
+        !using_external && nt4_adapter_ && nt4_adapter_->imu_prior_enabled();
+    const int64_t imu_query_ns =
+        effective_newest_cap_ns > 0 ? effective_newest_cap_ns : now_ns;
+    std::optional<gpu_apriltags::ImuPrior> imu_prior;
+    if (config_.external_transport) {
+      imu_prior = config_.external_transport->LatestImuPriorAt(imu_query_ns);
+    } else if (use_nt4_imu) {
+      imu_prior = nt4_adapter_->ImuPriorAt(imu_query_ns);
+    }
     const GyroHistoryBuffer* gyro_hist =
-        use_imu ? &nt4_adapter_->gyro_history() : nullptr;
+        use_nt4_imu ? &nt4_adapter_->gyro_history() : nullptr;
     FusionSnapshot fused = ComputeMultiCameraFusion(
         synced.inputs, layout_copy, thresh_m, thresh_deg,
         imu_prior ? &(*imu_prior) : nullptr, vision::kStaleFrameThresholdMs,
@@ -4004,7 +4309,7 @@ void VisionServer::FusionAndNtLoop() {
       latest_clock_sync_ = csync;
     }
 
-    if (nt4_adapter_) {
+    if (!using_external && nt4_adapter_) {
       nt4::FusedPoseUpdate up;
       up.valid = fused.valid;
       // Never stamp invalid fused ticks with wall-clock `now_ns`: use the
@@ -4696,13 +5001,53 @@ nlohmann::json VisionServer::BuildAppSnapshotJson() const {
     };
   }
 
+  const bool is_talos_transport = (config_.robot_transport == "talos");
+  const bool sim_mode_active =
+      config_.sim_mode && config_.demo_mode && config_.replay_dir.empty();
+  nlohmann::json talos_json = nullptr;
+  if (is_talos_transport) {
+    if (config_.talos_status_fn) {
+      talos_json = config_.talos_status_fn();
+    } else {
+      const bool ext_connected =
+          config_.external_transport &&
+          config_.external_transport->is_connected();
+      talos_json = DefaultTalosStatusJson(ext_connected, sim_mode_active);
+    }
+  }
+  nlohmann::json nt4_json = nullptr;
+  if (!is_talos_transport) {
+    nt4_json = {
+        {"enabled", nt_cfg.enabled},
+        {"connected", nt_connected},
+        {"clock_synced", nt_clock_synced},
+        {"publish_detections_json", nt_cfg.publish_detections_json},
+        {"use_imu_prior", nt_cfg.use_imu_prior},
+        {"resolved_address", nt_addr},
+        {"server_host", nt_cfg.server_host},
+        {"server_port", nt_cfg.server_port},
+        {"team_number", nt_cfg.team_number},
+        {"table_prefix", nt_cfg.table_prefix},
+        {"sim_robot_pose_topic", nt_cfg.sim_robot_pose_topic},
+        {"sim_pose_active", nt4_adapter_->HasActiveSimRobotPose()},
+        {"gyro_rotation2d_topic", nt_cfg.gyro_rotation2d_topic},
+        {"publishing_active", nt_publishing},
+        {"last_publish_age_ms", nt4_adapter_->last_publish_age_ms()},
+        {"server_offset_us", nt4_adapter_->server_time_offset_us()},
+        {"frames_published", nt4_adapter_->frames_published()},
+        {"warning", nt_warning.empty() ? nlohmann::json(nullptr)
+                                       : nlohmann::json(nt_warning)},
+    };
+  }
+
   nlohmann::json snap = {
       {"version", "1.1.0"},
       {"bundle_id", config_.bundle_id},
       {"binary_sha256", config_.binary_sha256},
       {"gpu_available", VisionPipeline::IsGpuBackendAvailable()},
+      {"robot_transport", config_.robot_transport},
       {"demo_mode", config_.demo_mode && config_.replay_dir.empty()},
-      {"sim_mode", config_.sim_mode && config_.demo_mode && config_.replay_dir.empty()},
+      {"sim_mode", sim_mode_active},
       {"replay_mode", !config_.replay_dir.empty()},
       {"match_lock", match_lock_copy},
       {"match_lock_unlock_requires_token", unlock_requires_token},
@@ -4740,28 +5085,8 @@ nlohmann::json VisionServer::BuildAppSnapshotJson() const {
            {"field_image", std::move(field_image_json)},
            {"tags", std::move(tags_arr)},
        }},
-      {"nt4",
-       {
-           {"enabled", nt_cfg.enabled},
-           {"connected", nt_connected},
-           {"clock_synced", nt_clock_synced},
-           {"publish_detections_json", nt_cfg.publish_detections_json},
-           {"use_imu_prior", nt_cfg.use_imu_prior},
-           {"resolved_address", nt_addr},
-           {"server_host", nt_cfg.server_host},
-           {"server_port", nt_cfg.server_port},
-           {"team_number", nt_cfg.team_number},
-           {"table_prefix", nt_cfg.table_prefix},
-           {"sim_robot_pose_topic", nt_cfg.sim_robot_pose_topic},
-           {"sim_pose_active", nt4_adapter_->HasActiveSimRobotPose()},
-           {"gyro_rotation2d_topic", nt_cfg.gyro_rotation2d_topic},
-           {"publishing_active", nt_publishing},
-           {"last_publish_age_ms", nt4_adapter_->last_publish_age_ms()},
-           {"server_offset_us", nt4_adapter_->server_time_offset_us()},
-           {"frames_published", nt4_adapter_->frames_published()},
-           {"warning", nt_warning.empty() ? nlohmann::json(nullptr)
-                                          : nlohmann::json(nt_warning)},
-       }},
+      {"nt4", std::move(nt4_json)},
+      {"talos", std::move(talos_json)},
       {"clock_sync", ToJson(clock_sync_copy)},
       {"fusion", ToJson(fusion_copy)},
       {"devices", std::move(devices_arr)},
@@ -6148,7 +6473,9 @@ bool VisionServer::ApplyImportedConfig(const VisionConfig& imported,
         const bool replay_mode = !config_.replay_dir.empty();
         nt_cfg.demo_mode = config_.demo_mode && !replay_mode;
         nt_cfg.replay_mode = replay_mode;
-        if (replay_mode && !config_.replay_publish_nt) {
+        if ((replay_mode && !config_.replay_publish_nt) ||
+            config_.external_transport != nullptr ||
+            config_.robot_transport == "talos") {
           nt_cfg.enabled = false;
         }
         nt_cfg.clock_fn = config_.clock_fn;
@@ -6515,7 +6842,16 @@ bool VisionServer::ApplyFaultScenario(const std::string& scenario,
       syn.SetFaultInjection(fi);
     });
     next_active_camera = target->stable_key;
-  } else if (scenario == "robot_offline") {
+  } else if (scenario == "robot_offline" || scenario == "wrong_team") {
+    if (config_.robot_transport == "talos" ||
+        config_.external_transport != nullptr) {
+      if (http_status) *http_status = kHttpStatusBadRequest;
+      if (error) {
+        *error =
+            "NT4 fault scenarios are unavailable while talOS transport is active";
+      }
+      return false;
+    }
     std::lock_guard nt4_lk(nt4_reconfig_mu_);
     auto prev_cfg = nt4_adapter_->GetConfig();
     {
@@ -6528,28 +6864,9 @@ bool VisionServer::ApplyFaultScenario(const std::string& scenario,
     cfg.enabled = true;
     cfg.server_host.clear();
     cfg.team_number =
-        cfg.team_number > 0 ? cfg.team_number : kFaultDefaultTeamNumber;
-    cfg.server_port = vision::kDefaultNt4Port;
-    {
-      std::lock_guard lock(config_mu_);
-      PopulateNt4LayoutFieldsLocked(cfg);
-    }
-    nt4_adapter_->Reconfigure(cfg);
-    SyncNt4Health();
-    nt4_adapter_->Start();
-  } else if (scenario == "wrong_team") {
-    std::lock_guard nt4_lk(nt4_reconfig_mu_);
-    auto prev_cfg = nt4_adapter_->GetConfig();
-    {
-      std::lock_guard lock(config_mu_);
-      fault_backup_.active = true;
-      fault_backup_.nt4_config = prev_cfg;
-      fault_backup_.nt4_modified = true;
-    }
-    auto cfg = prev_cfg;
-    cfg.enabled = true;
-    cfg.server_host.clear();
-    cfg.team_number = kFaultWrongTeamNumber;
+        (scenario == "wrong_team")
+            ? kFaultWrongTeamNumber
+            : (cfg.team_number > 0 ? cfg.team_number : kFaultDefaultTeamNumber);
     cfg.server_port = vision::kDefaultNt4Port;
     {
       std::lock_guard lock(config_mu_);
@@ -7056,10 +7373,74 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
     return;
   }
 
-  // ---- NT4, Field Layout, Fusion, Fault Simulation ----
+  // ---- talOS, NT4, Field Layout, Fusion, Fault Simulation ----
+  if (method == "POST" && path == "/api/talos") {
+    if (IsMatchLocked()) {
+      SendMatchLocked(cfd);
+      return;
+    }
+    if (config_.robot_transport != "talos") {
+      SendJson(cfd, kHttpStatusBadRequest,
+               {{"error", "talOS transport is not active"}});
+      return;
+    }
+    try {
+      const auto j = nlohmann::json::parse(body);
+      if (!j.is_object()) {
+        SendJson(cfd, kHttpStatusBadRequest,
+                 {{"error", "talos payload must be a JSON object"}});
+        return;
+      }
+      if (!j.contains("use_imu_prior") || !j["use_imu_prior"].is_boolean()) {
+        SendJson(cfd, kHttpStatusBadRequest,
+                 {{"error", "use_imu_prior must be a boolean"}});
+        return;
+      }
+      const bool use_imu_prior = j["use_imu_prior"].get<bool>();
+      bool locked = false;
+      bool ok = true;
+      std::string toggle_err;
+      {
+        std::shared_lock<std::shared_mutex> gate_lk(match_lock_gate_mu_);
+        if (IsMatchLocked()) {
+          locked = true;
+        } else if (config_.on_talos_imu_toggle) {
+          ok = config_.on_talos_imu_toggle(use_imu_prior, &toggle_err);
+        } else {
+          ok = false;
+          toggle_err = "talOS IMU toggle handler not configured";
+        }
+      }
+      if (locked) {
+        SendMatchLocked(cfd);
+        return;
+      }
+      if (!ok) {
+        SendJson(cfd, kHttpStatusBadRequest,
+                 {{"error", toggle_err.empty()
+                                ? "failed to update talOS IMU prior setting"
+                                : toggle_err}});
+        return;
+      }
+      WakeFusionLoop();
+      BumpStateVersion();
+      SendJson(cfd, kHttpStatusOk, BuildAppSnapshotJson());
+    } catch (const std::exception& e) {
+      SendJson(cfd, kHttpStatusBadRequest, {{"error", e.what()}});
+    }
+    return;
+  }
+
   if (method == "POST" && path == "/api/nt4") {
     if (IsMatchLocked()) {
       SendMatchLocked(cfd);
+      return;
+    }
+    if (config_.robot_transport == "talos" ||
+        config_.external_transport != nullptr) {
+      SendJson(cfd, kHttpStatusBadRequest,
+               {{"error",
+                 "NT4 configuration is disabled while talOS transport is active"}});
       return;
     }
     try {

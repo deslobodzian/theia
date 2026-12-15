@@ -814,6 +814,78 @@ FieldLayout MakeDefaultDemoFieldLayout(double tag_size_m) {
   return layout;
 }
 
+std::vector<RenderedTagGroundTruth> ProjectFieldTags(
+    const FieldLayout& layout, const gpu_apriltags::CameraModel& camera,
+    const CameraExtrinsics& extrinsics,
+    const gpu_apriltags::SE3& T_field_robot,
+    const SyntheticRenderOptions& opts) {
+  std::vector<RenderedTagGroundTruth> out;
+  if (camera.width <= 0 || camera.height <= 0 || camera.fx <= 0.0 ||
+      camera.fy <= 0.0) {
+    return out;
+  }
+  const int W = camera.width;
+  const int H = camera.height;
+  const auto T_field_cam = T_field_robot.compose(extrinsics.ToRobotFromCamera());
+  const auto T_cam_field = T_field_cam.inverse();
+
+  for (const auto& tag : layout.tags) {
+    if (opts.visible_tag_mask.has_value()) {
+      if (tag.id < 1 || tag.id > kMaxVisibilityMaskTagId ||
+          ((*opts.visible_tag_mask >> static_cast<unsigned>(tag.id - 1)) &
+           1ULL) == 0ULL) {
+        continue;
+      }
+    }
+    const auto T_cam_at = T_cam_field.compose(tag.T_field_tag_at);
+    const double z = T_cam_at.t[2];
+    const double range = gpu_apriltags::vec3_norm(T_cam_at.t);
+    if (z <= opts.min_range_m || range < opts.min_range_m ||
+        range > opts.max_range_m) {
+      continue;
+    }
+    const gpu_apriltags::Vec3 tag_z_in_cam = {T_cam_at.R[2], T_cam_at.R[5],
+                                              T_cam_at.R[8]};
+    const gpu_apriltags::Vec3 ray_dir =
+        gpu_apriltags::vec3_scale(T_cam_at.t, 1.0 / range);
+    const double facing = gpu_apriltags::vec3_dot(tag_z_in_cam, ray_dir);
+    if (facing < opts.min_facing_cos) continue;
+
+    const auto obj_corners = gpu_apriltags::tag_object_corners(tag.tag_size_m);
+    std::array<std::array<double, 2>, 4> img_corners{};
+    bool all_in = true;
+    for (int i = 0; i < 4; ++i) {
+      const auto p_cam = T_cam_at.transform_point(obj_corners[i]);
+      if (p_cam[2] <= kRenderMinCornerDepthM) {
+        all_in = false;
+        break;
+      }
+      const auto proj = camera.project(p_cam);
+      if (!proj.valid || proj.u < kRenderImageMarginPx ||
+          proj.u >= static_cast<double>(W) - kRenderImageMarginPx ||
+          proj.v < kRenderImageMarginPx ||
+          proj.v >= static_cast<double>(H) - kRenderImageMarginPx) {
+        all_in = false;
+        break;
+      }
+      img_corners[i] = {proj.u, proj.v};
+    }
+    if (!all_in) continue;
+
+    double min_edge = std::numeric_limits<double>::infinity();
+    for (int i = 0; i < 4; ++i) {
+      const int j = (i + 1) % 4;
+      const double dx = img_corners[j][0] - img_corners[i][0];
+      const double dy = img_corners[j][1] - img_corners[i][1];
+      min_edge = std::min(min_edge, std::hypot(dx, dy));
+    }
+    if (min_edge < opts.min_tag_edge_px) continue;
+
+    out.push_back(RenderedTagGroundTruth{tag.id, img_corners, range});
+  }
+  return out;
+}
+
 std::vector<RenderedTagGroundTruth> RenderFieldTagsGray8(
     const FieldLayout& layout, const gpu_apriltags::CameraModel& camera,
     const CameraExtrinsics& extrinsics,

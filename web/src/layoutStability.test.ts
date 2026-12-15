@@ -1121,4 +1121,62 @@ describe('Telemetry & age-update layout stability invariants', async () => {
     expect(switchBtnMatch?.[0]).not.toContain('class="badge');
     expect(switchBtnMatch?.[0]).toContain('status-dot status-dot-');
   });
+
+  it('reuses the exact fixed-width NT4 header slot for talOS IPC with zero vertical layout shift', () => {
+    const cam = makeCamera();
+    const talosSnap: AppSnapshot = {
+      ...makeSnapshot([cam]),
+      robot_transport: 'talos',
+      nt4: null as unknown as AppSnapshot['nt4'],
+      talos: {
+        node_name: 'vision',
+        connected: true,
+        published_topics: ['/vision/state/front_left'],
+        status_topic: '/vision/status',
+        detections_topic: '/vision/event/detections',
+        frames_published: 99,
+        last_publish_age_ms: 11,
+        sim_mode: true,
+        sim_pose_active: true,
+        sim_occlusion_active: true,
+        use_imu_prior: false,
+        imu_yaw_topic: '',
+      },
+    };
+
+    const talosHeaderHtml = renderToStaticMarkup(
+      createElement(TrustSafetyHeader, {
+        snapshot: talosSnap,
+        connectionState: 'connected',
+        transportMode: 'live',
+        lastUpdateLocalMs: 950,
+        activePage: 'overview',
+        selectedCameraName: cam.name,
+        lastError: null,
+        saving: false,
+        onSelectPage: () => {},
+        onSwitchTransport: () => {},
+        onToggleMatchLock: async () => {},
+        onSaveConfig: async () => {},
+        onTriggerFault: async () => {},
+        onDismissError: () => {},
+      }),
+    );
+
+    // Same fixed-width transport cell and badge classes as NT4 mode, and no data-severity wrap trigger
+    const transportCellMatch = talosHeaderHtml.match(
+      /<div class="trust-cell trust-cell-nt4"[^>]*>/,
+    );
+    expect(transportCellMatch).not.toBeNull();
+    expect(transportCellMatch?.[0]).not.toContain('data-severity=');
+    expect(talosHeaderHtml).toContain('class="badge badge-ok trust-badge-nt4"');
+    expect(talosHeaderHtml).toContain('trust-nt4-addr');
+    expect(talosHeaderHtml).toContain('class="badge badge-ok trust-badge-clock"');
+    expect(talosHeaderHtml).toContain('>Host Monotonic<');
+
+    // Topic list wraps long IPC paths cleanly without causing horizontal overflow
+    const topicItem = getBaseDeclarations(rules, '.talos-topic-item');
+    expect(topicItem).toMatch(/overflow-wrap:\s*anywhere/);
+    expect(topicItem).toMatch(/font-size:\s*var\(--text-sm\)/);
+  });
 });

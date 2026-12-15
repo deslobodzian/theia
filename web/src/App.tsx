@@ -28,6 +28,7 @@ import type {
   Nt4ConfigPatch,
   OverlayOptions,
   StreamViewMode,
+  TalosConfigPatch,
   TransportMode,
 } from './types';
 
@@ -333,6 +334,22 @@ export function App() {
     [store],
   );
 
+  const handleUpdateTalos = useCallback(
+    async (patch: TalosConfigPatch): Promise<boolean> => {
+      const res = await store.updateTalos(patch);
+      if (res) {
+        setAnnouncement(
+          patch.use_imu_prior
+            ? 'Enabled talOS IMU heading prior.'
+            : 'Disabled talOS IMU heading prior.',
+        );
+        return true;
+      }
+      return false;
+    },
+    [store],
+  );
+
   const handleUpdateFusion = useCallback(
     async (patch: FusionConfigPatch) => {
       const res = await store.updateFusion(patch);
@@ -544,6 +561,7 @@ export function App() {
             onOpenImport={handleOpenImportDialog}
             onRescanCameras={handleRescanCameras}
             onUpdateNt4={handleUpdateNt4}
+            onUpdateTalos={handleUpdateTalos}
             onUpdateFusion={handleUpdateFusion}
             onSetFieldLayout={handleSetFieldLayout}
             onSwitchTransport={handleSwitchTransport}

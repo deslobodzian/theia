@@ -18,7 +18,12 @@ import {
   type AppSnapshot,
 } from '../types';
 import {MatchFeeds} from './MatchFeeds';
-import {clockNeedsAttention, fusionStatus, staleFusionAge} from './telemetryStatus';
+import {
+  clockNeedsAttention,
+  fusionStatus,
+  isTalosTransport,
+  staleFusionAge,
+} from './telemetryStatus';
 import {
   formatFrameAge,
   getPoseTrustDisplay,
@@ -354,9 +359,10 @@ export function FieldFusionView({
     ),
   );
 
+  const isTalos = isTalosTransport(snapshot);
   const fusedAgeMs = store.computedFusionAgeMs();
   const fusedStale = fusion.valid && staleFusionAge(fusedAgeMs);
-  const poseStatus = fusionStatus(fusion, fusedStale, clock);
+  const poseStatus = fusionStatus(fusion, fusedStale, clock, isTalos);
 
   const camIndexByKey = new Map<string, number>();
   snapshot.cameras.forEach((c, i) => camIndexByKey.set(c.stable_key, i));
@@ -479,7 +485,7 @@ export function FieldFusionView({
                               onClick={onOpenSetup}
                             >
                               <IconSettings size={14} />
-                              <span>Configure Field / NT4</span>
+                              <span>{isTalos ? 'Configure Field / talOS' : 'Configure Field / NT4'}</span>
                             </button>
                           )}
                         </div>
@@ -523,7 +529,7 @@ export function FieldFusionView({
             </div>
             <StatusBadge
               className="field-clock-badge"
-              severity={clockNeedsAttention(clock) ? 'warn' : 'ok'}
+              severity={clockNeedsAttention(clock, isTalos) ? 'warn' : 'ok'}
               label={
                 <>
                   Clock: {clock.clock_domain} · Spread{' '}
@@ -691,7 +697,7 @@ export function FieldFusionView({
                 onClick={onOpenSetup}
               >
                 <IconSettings size={14} />
-                <span>Configure Field / NT4</span>
+                <span>{isTalos ? 'Configure Field / talOS' : 'Configure Field / NT4'}</span>
               </button>
             </div>
           )}

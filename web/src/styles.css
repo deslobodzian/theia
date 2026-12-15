@@ -3019,6 +3019,35 @@
     white-space: nowrap;
   }
 
+  .talos-sim-status {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-1);
+    padding: var(--sp-2) var(--sp-3);
+    background-color: var(--surface-alt);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+  }
+
+  .talos-topic-list {
+    list-style: none;
+    margin: 0;
+    padding: var(--sp-2) var(--sp-3);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    background-color: var(--surface-alt);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+  }
+
+  .talos-topic-item {
+    font-size: var(--text-sm);
+    color: var(--ink-secondary);
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+  }
+
   .diagnostics-grid {
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));

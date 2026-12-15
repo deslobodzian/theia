@@ -1592,3 +1592,275 @@ describe('Audit fixes: Match Lock confirmation, Recordings download, accessibili
     expect(sliderHtml).toContain('label-help-tip');
   });
 });
+
+describe('Transport-aware talOS IPC vs NT4 rendering & POST /api/talos', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function makeTalosSnapshot(
+    talosOverrides: Partial<NonNullable<AppSnapshot['talos']>> = {},
+    snapOverrides: Partial<AppSnapshot> = {},
+  ): AppSnapshot {
+    return makeSnapshot({
+      robot_transport: 'talos',
+      // Verify full crash-safety even when backend sends nt4: null in talos mode.
+      nt4: null as unknown as AppSnapshot['nt4'],
+      talos: {
+        node_name: 'vision',
+        connected: true,
+        published_topics: [
+          '/vision/state/front_left',
+          '/vision/state/front_right',
+        ],
+        status_topic: '/vision/status',
+        detections_topic: '/vision/event/detections',
+        frames_published: 482,
+        last_publish_age_ms: 14,
+        sim_mode: false,
+        sim_pose_active: false,
+        sim_occlusion_active: false,
+        use_imu_prior: false,
+        imu_yaw_topic: '/imu/state',
+        ...talosOverrides,
+      },
+      ...snapOverrides,
+    });
+  }
+
+  it('renders talOS IPC status pills and Host Monotonic clock in TrustSafetyHeader while suppressing NT4 clock warnings', () => {
+    const renderHeader = (snapshot: AppSnapshot) =>
+      renderToStaticMarkup(
+        createElement(TrustSafetyHeader, {
+          snapshot,
+          connectionState: 'connected',
+          transportMode: 'live',
+          lastUpdateLocalMs: 950,
+          activePage: 'overview',
+          selectedCameraName: 'front-left',
+          lastError: null,
+          saving: false,
+          onSelectPage: () => {},
+          onSwitchTransport: () => {},
+          onToggleMatchLock: async () => {},
+          onSaveConfig: async () => {},
+          onTriggerFault: async () => {},
+          onDismissError: () => {},
+        }),
+      );
+
+    // Live talOS IPC with simulated stale NT4-like clock_sync warning suppressed
+    const liveTalosHtml = renderHeader(
+      makeTalosSnapshot(
+        {connected: true, sim_mode: false, frames_published: 482, last_publish_age_ms: 14},
+        {
+          clock_sync: {
+            shared_clock: false,
+            clock_domain: 'CLOCK_MONOTONIC',
+            spread_ms: 1.2,
+            warning: 'NT4 RTT offset not synced',
+          },
+        },
+      ),
+    );
+    expect(liveTalosHtml).toContain('talOS IPC');
+    expect(liveTalosHtml).toContain('>Live<');
+    expect(liveTalosHtml).toContain('482 frames');
+    expect(liveTalosHtml).toContain('last publish 14 ms');
+    expect(liveTalosHtml).toContain('>Host Monotonic<');
+    expect(liveTalosHtml).not.toContain('Waiting for NT4 RTT clock sync');
+    expect(liveTalosHtml).not.toContain('>NT4<');
+    expect(liveTalosHtml).toContain('No talOS IPC or configuration warnings.');
+
+    // Sim talOS IPC (active chassis pose)
+    const simTalosHtml = renderHeader(
+      makeTalosSnapshot({
+        connected: true,
+        sim_mode: true,
+        sim_pose_active: true,
+        sim_occlusion_active: true,
+      }),
+    );
+    expect(simTalosHtml).toContain('>Sim<');
+    expect(simTalosHtml).toContain('Sim Pose (talOS IPC)');
+    expect(simTalosHtml).not.toContain('Robot NT4');
+
+    // Offline talOS IPC surfaces fault clearly
+    const offlineTalosHtml = renderHeader(
+      makeTalosSnapshot({connected: false, last_publish_age_ms: null}),
+    );
+    expect(offlineTalosHtml).toContain('>Offline<');
+    expect(offlineTalosHtml).toContain('talOS IPC OFFLINE');
+    expect(offlineTalosHtml).toContain('Check talOS Settings');
+
+    // NT4 mode (undefined robot_transport) remains 100% unchanged
+    const nt4Html = renderHeader(makeSnapshot());
+    expect(nt4Html).toContain('>NT4<');
+    expect(nt4Html).toContain('>Synced<');
+    expect(nt4Html).toContain('10.56.87.2:5810');
+    expect(nt4Html).not.toContain('talOS IPC');
+  });
+
+  it('replaces the NT4 form with the talOS IPC panel in SetupTestingView and updates FieldFusionView label', () => {
+    const renderSetup = (snapshot: AppSnapshot, disabled = false) =>
+      renderToStaticMarkup(
+        createElement(SetupTestingView, {
+          snapshot,
+          transportMode: 'live',
+          disabled,
+          saving: false,
+          onSaveConfig: async () => {},
+          onExportConfig: async () => {},
+          onOpenImport: () => {},
+          onRescanCameras: async () => {},
+          onUpdateNt4: async () => true,
+          onUpdateTalos: async () => true,
+          onUpdateFusion: async () => {},
+          onSetFieldLayout: async () => {},
+          onSwitchTransport: () => {},
+          onTriggerFault: async () => {},
+        }),
+      );
+
+    // Sim mode ON: shows Chassis Pose, MuJoCo Occlusion, published topics, and IMU toggle
+    const simSnap = makeTalosSnapshot({
+      sim_mode: true,
+      sim_pose_active: true,
+      sim_occlusion_active: true,
+      use_imu_prior: false,
+      imu_yaw_topic: '/odometry/imu',
+    });
+    const simHtml = renderSetup(simSnap, false);
+    expect(simHtml).toContain('talOS IPC');
+    expect(simHtml).toContain('Host Monotonic (shared IPC)');
+    expect(simHtml).toContain('482 published');
+    expect(simHtml).toContain('/vision/state/front_left');
+    expect(simHtml).toContain('/vision/state/front_right');
+    expect(simHtml).toContain('/vision/status');
+    expect(simHtml).toContain('/vision/event/detections');
+    expect(simHtml).toContain('Chassis Pose');
+    expect(simHtml).toContain('MuJoCo Occlusion');
+    expect(simHtml).toContain('Use IMU Heading Prior');
+    expect(simHtml).toContain('/odometry/imu');
+    expect(simHtml).toContain('Robot Transport');
+    expect(simHtml).toContain('Transport Clock');
+    // NT4 form controls must not appear in talos mode
+    expect(simHtml).not.toContain('name="team_number"');
+    expect(simHtml).not.toContain('name="server_port"');
+    expect(simHtml).not.toContain('name="table_prefix"');
+    expect(simHtml).not.toContain('Apply NT4 Settings');
+    // Field Layout, Fusion Limits, Backup/Export/Import, Diagnostics stay intact
+    expect(simHtml).toContain('Active AprilTag Field Map');
+    expect(simHtml).toContain('Multi-Camera Fusion Disagreement Limits');
+    expect(simHtml).toContain('Export JSON');
+    expect(simHtml).toContain('Import JSON');
+    const imuUnlocked = simHtml.match(/<input[^>]*name="talos_use_imu_prior"[^>]*>/);
+    expect(imuUnlocked).not.toBeNull();
+    expect(imuUnlocked?.[0]).not.toContain('checked=""');
+    expect(imuUnlocked?.[0]).not.toContain('disabled=""');
+
+    // Live non-sim mode, empty imu_yaw_topic, Match Lock enabled
+    const lockedSnap = makeTalosSnapshot(
+      {
+        sim_mode: false,
+        use_imu_prior: true,
+        imu_yaw_topic: '',
+      },
+      {match_lock: true},
+    );
+    const lockedHtml = renderSetup(lockedSnap, true);
+    expect(lockedHtml).not.toContain('Simulation Inputs');
+    expect(lockedHtml).not.toContain('MuJoCo Occlusion');
+    expect(lockedHtml).toContain('None configured');
+    expect(lockedHtml).toContain('Locked while Match Lock is active.');
+    const imuLocked = lockedHtml.match(/<input[^>]*name="talos_use_imu_prior"[^>]*>/);
+    expect(imuLocked?.[0]).toContain('checked=""');
+    expect(imuLocked?.[0]).toContain('disabled=""');
+
+    // FieldFusionView uses transport-aware setup button label
+    const store = createVisionStore({initialMode: 'live'});
+    store.applySnapshot(simSnap, 1000);
+    const fieldTalosHtml = renderToStaticMarkup(
+      createElement(FieldFusionView, {
+        snapshot: simSnap,
+        store,
+        selectedCameraKey: simSnap.cameras[0].stable_key,
+        selectedTagId: null,
+        onSelectCamera: () => {},
+        onOpenSetup: () => {},
+      }),
+    );
+    expect(fieldTalosHtml).toContain('Configure Field / talOS');
+    expect(fieldTalosHtml).not.toContain('Configure Field / NT4');
+  });
+
+  it('sends POST /api/talos for IMU toggle and enforces Match Lock in both live and replay transports', async () => {
+    const talosRequests: Array<{url: string; method?: string; body?: string}> = [];
+    const updatedSnap = makeTalosSnapshot({use_imu_prior: true});
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/talos')) {
+        talosRequests.push({
+          url,
+          method: init?.method,
+          body: typeof init?.body === 'string' ? init.body : undefined,
+        });
+        if (talosRequests.length === 1) {
+          return new Response(JSON.stringify(updatedSnap), {
+            status: 200,
+            headers: {'Content-Type': 'application/json'},
+          });
+        }
+        return new Response(
+          JSON.stringify({error: 'match_lock_active', match_lock: true}),
+          {status: 423, headers: {'Content-Type': 'application/json'}},
+        );
+      }
+      return new Response(JSON.stringify(makeTalosSnapshot()), {
+        status: 200,
+        headers: {'Content-Type': 'application/json'},
+      });
+    }) as typeof fetch;
+
+    try {
+      const store = createVisionStore({
+        initialMode: 'live',
+        createLiveTransport: () =>
+          new LiveVisionTransport({
+            httpBaseUrl: 'http://127.0.0.1:5806',
+            statePollMs: 0,
+            wsSilenceTimeoutMs: 0,
+          }),
+      });
+      store.start();
+      const okSnap = await store.updateTalos({use_imu_prior: true});
+      expect(okSnap?.talos?.use_imu_prior).toBe(true);
+      expect(talosRequests[0]).toEqual({
+        url: 'http://127.0.0.1:5806/api/talos',
+        method: 'POST',
+        body: JSON.stringify({use_imu_prior: true}),
+      });
+
+      const lockedRes = await store.updateTalos({use_imu_prior: false});
+      expect(lockedRes).toBeNull();
+      expect(store.getUiState().lastErrorLocked).toBe(true);
+      expect(store.getUiState().lastErrorStatus).toBe(423);
+      store.stop();
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // Replay transport in talos mode mirrors POST /api/talos & Match Lock 423
+    const replayTalos = new ReplayVisionTransport({robotTransport: 'talos'});
+    const toggled = await replayTalos.updateTalos({use_imu_prior: true});
+    expect(toggled.robot_transport).toBe('talos');
+    expect(toggled.talos?.use_imu_prior).toBe(true);
+    await replayTalos.setMatchLock(true);
+    await expect(replayTalos.updateTalos({use_imu_prior: false})).rejects.toMatchObject({
+      name: 'TransportError',
+      status: 423,
+      locked: true,
+    });
+  });
+});

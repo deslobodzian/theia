@@ -17,8 +17,15 @@ import {
   type FieldLayoutRequest,
   type FusionConfigPatch,
   type Nt4ConfigPatch,
+  type TalosConfigPatch,
   type TransportMode,
 } from '../types';
+import {
+  collectTalosPublishedTopics,
+  formatTalosPublishAge,
+  isTalosTransport,
+  talosStatus,
+} from './telemetryStatus';
 import {
   formatDuration,
   formatThermalSeverity,
@@ -45,6 +52,7 @@ interface SetupTestingViewProps {
   onOpenImport: () => void;
   onRescanCameras: () => Promise<void>;
   onUpdateNt4: (patch: Nt4ConfigPatch) => Promise<boolean | void>;
+  onUpdateTalos?: (patch: TalosConfigPatch) => Promise<boolean | void>;
   onUpdateFusion: (patch: FusionConfigPatch) => Promise<void>;
   onSetFieldLayout: (req: FieldLayoutRequest) => Promise<void>;
   onSwitchTransport: (mode: TransportMode) => void;
@@ -89,6 +97,7 @@ export const SetupTestingView = memo(function SetupTestingView({
   onOpenImport,
   onRescanCameras,
   onUpdateNt4,
+  onUpdateTalos,
   onUpdateFusion,
   onSetFieldLayout,
   onSwitchTransport,
@@ -113,30 +122,37 @@ export const SetupTestingView = memo(function SetupTestingView({
   const ntGyroHintId = useId();
   const ntSimPoseTopicId = useId();
   const ntSimPoseHintId = useId();
+  const talosImuId = useId();
+  const talosImuHintId = useId();
   const threshMId = useId();
   const threshDegId = useId();
   const faultSelectId = useId();
 
-  const [ntEnabled, setNtEnabled] = useState(snapshot.nt4.enabled);
+  const nt4 = snapshot.nt4 ?? null;
+  const isTalos = isTalosTransport(snapshot);
+  const talos = snapshot.talos ?? null;
+
+  const [ntEnabled, setNtEnabled] = useState(Boolean(nt4?.enabled));
   const [ntUseImuPrior, setNtUseImuPrior] = useState(
-    Boolean(snapshot.nt4.use_imu_prior),
+    Boolean(nt4?.use_imu_prior),
   );
   const [ntPublishDetJson, setNtPublishDetJson] = useState(
-    Boolean(snapshot.nt4.publish_detections_json),
+    Boolean(nt4?.publish_detections_json),
   );
-  const [ntTeam, setNtTeam] = useState(String(snapshot.nt4.team_number));
-  const [ntHost, setNtHost] = useState(snapshot.nt4.server_host);
-  const [ntPort, setNtPort] = useState(String(snapshot.nt4.server_port));
-  const [ntPrefix, setNtPrefix] = useState(snapshot.nt4.table_prefix);
+  const [ntTeam, setNtTeam] = useState(String(nt4?.team_number ?? 0));
+  const [ntHost, setNtHost] = useState(nt4?.server_host ?? '');
+  const [ntPort, setNtPort] = useState(String(nt4?.server_port ?? DEFAULT_NT4_PORT));
+  const [ntPrefix, setNtPrefix] = useState(nt4?.table_prefix ?? '/vision');
   const [ntGyroTopic, setNtGyroTopic] = useState(
-    snapshot.nt4.gyro_rotation2d_topic ?? '',
+    nt4?.gyro_rotation2d_topic ?? '',
   );
   const [ntGyroDirty, setNtGyroDirty] = useState(false);
   const [ntSimPoseTopic, setNtSimPoseTopic] = useState(
-    snapshot.nt4.sim_robot_pose_topic ?? '',
+    nt4?.sim_robot_pose_topic ?? '',
   );
   const [ntSimPoseDirty, setNtSimPoseDirty] = useState(false);
   const [ntBusy, setNtBusy] = useState(false);
+  const [talosBusy, setTalosBusy] = useState(false);
 
   const [threshM, setThreshM] = useState(
     snapshot.fusion.disagreement_threshold_m.toFixed(2),
@@ -150,31 +166,32 @@ export const SetupTestingView = memo(function SetupTestingView({
   const [layoutError, setLayoutError] = useState<string | null>(null);
 
   useEffect(() => {
-    setNtEnabled(snapshot.nt4.enabled);
-    setNtUseImuPrior(Boolean(snapshot.nt4.use_imu_prior));
-    setNtPublishDetJson(Boolean(snapshot.nt4.publish_detections_json));
-    setNtTeam(String(snapshot.nt4.team_number));
-    setNtHost(snapshot.nt4.server_host);
-    setNtPort(String(snapshot.nt4.server_port));
-    setNtPrefix(snapshot.nt4.table_prefix);
-    if (snapshot.nt4.gyro_rotation2d_topic !== undefined) {
-      setNtGyroTopic(snapshot.nt4.gyro_rotation2d_topic);
+    if (!nt4) return;
+    setNtEnabled(nt4.enabled);
+    setNtUseImuPrior(Boolean(nt4.use_imu_prior));
+    setNtPublishDetJson(Boolean(nt4.publish_detections_json));
+    setNtTeam(String(nt4.team_number));
+    setNtHost(nt4.server_host);
+    setNtPort(String(nt4.server_port));
+    setNtPrefix(nt4.table_prefix);
+    if (nt4.gyro_rotation2d_topic !== undefined) {
+      setNtGyroTopic(nt4.gyro_rotation2d_topic);
       setNtGyroDirty(false);
     }
-    if (snapshot.nt4.sim_robot_pose_topic !== undefined) {
-      setNtSimPoseTopic(snapshot.nt4.sim_robot_pose_topic);
+    if (nt4.sim_robot_pose_topic !== undefined) {
+      setNtSimPoseTopic(nt4.sim_robot_pose_topic);
       setNtSimPoseDirty(false);
     }
   }, [
-    snapshot.nt4.enabled,
-    snapshot.nt4.use_imu_prior,
-    snapshot.nt4.publish_detections_json,
-    snapshot.nt4.team_number,
-    snapshot.nt4.server_host,
-    snapshot.nt4.server_port,
-    snapshot.nt4.table_prefix,
-    snapshot.nt4.gyro_rotation2d_topic,
-    snapshot.nt4.sim_robot_pose_topic,
+    nt4?.enabled,
+    nt4?.use_imu_prior,
+    nt4?.publish_detections_json,
+    nt4?.team_number,
+    nt4?.server_host,
+    nt4?.server_port,
+    nt4?.table_prefix,
+    nt4?.gyro_rotation2d_topic,
+    nt4?.sim_robot_pose_topic,
   ]);
 
   useEffect(() => {
@@ -199,10 +216,10 @@ export const SetupTestingView = memo(function SetupTestingView({
         server_port: Number(ntPort) || DEFAULT_NT4_PORT,
         table_prefix: ntPrefix.trim() || '/vision',
       };
-      if (ntGyroDirty || snapshot.nt4.gyro_rotation2d_topic !== undefined) {
+      if (ntGyroDirty || nt4?.gyro_rotation2d_topic !== undefined) {
         patch.gyro_rotation2d_topic = ntGyroTopic.trim();
       }
-      if (ntSimPoseDirty || snapshot.nt4.sim_robot_pose_topic !== undefined) {
+      if (ntSimPoseDirty || nt4?.sim_robot_pose_topic !== undefined) {
         patch.sim_robot_pose_topic = ntSimPoseTopic.trim();
       }
       const ok = await onUpdateNt4(patch);
@@ -212,6 +229,16 @@ export const SetupTestingView = memo(function SetupTestingView({
       }
     } finally {
       setNtBusy(false);
+    }
+  }
+
+  async function handleTalosImuToggle(nextChecked: boolean) {
+    if (disabled || talosBusy || !onUpdateTalos) return;
+    setTalosBusy(true);
+    try {
+      await onUpdateTalos({use_imu_prior: nextChecked});
+    } finally {
+      setTalosBusy(false);
     }
   }
 
@@ -246,9 +273,11 @@ export const SetupTestingView = memo(function SetupTestingView({
     }
   }
 
-  const nt4 = snapshot.nt4;
   const health = snapshot.system_health;
   const clock = snapshot.clock_sync;
+  const talosBadge = talosStatus(talos);
+  const talosTopics = collectTalosPublishedTopics(talos);
+  const talosImuTopic = talos?.imu_yaw_topic?.trim() ?? '';
   const fieldVersion = snapshot.field.layout_version;
   const fieldShortHash =
     snapshot.field.layout_hash ||
@@ -289,7 +318,7 @@ export const SetupTestingView = memo(function SetupTestingView({
     FAULT_SCENARIOS.find((sc) => sc.id === activeFault) ?? null;
 
   const thermalSev = formatThermalSeverity(health.thermal_state);
-  const nt4ClockSyncLabel = !nt4.enabled
+  const nt4ClockSyncLabel = !nt4 || !nt4.enabled
     ? 'Disabled'
     : !nt4.connected
       ? 'Disconnected'
@@ -305,7 +334,9 @@ export const SetupTestingView = memo(function SetupTestingView({
             Setup &amp; Testing
           </h2>
           <p className="field-hint">
-            Robot configuration, field layout, NetworkTables 4.1, system diagnostics, and simulation tools.
+            {isTalos
+              ? 'Robot configuration, field layout, talOS IPC, system diagnostics, and simulation tools.'
+              : 'Robot configuration, field layout, NetworkTables 4.1, system diagnostics, and simulation tools.'}
           </p>
         </div>
       </div>
@@ -315,7 +346,11 @@ export const SetupTestingView = memo(function SetupTestingView({
         disabled={disabled}
         saving={saving}
         onSave={onSaveConfig}
-        context="Save Field Layout, Disagreement Limits, and NT4 team settings to Mac mini disk."
+        context={
+          isTalos
+            ? 'Save Field Layout, Disagreement Limits, and vision runtime settings to disk.'
+            : 'Save Field Layout, Disagreement Limits, and NT4 team settings to Mac mini disk.'
+        }
       />
 
       {/* Section 1: Robot & Field Setup */}
@@ -469,7 +504,137 @@ export const SetupTestingView = memo(function SetupTestingView({
             )}
           </div>
 
-          {/* NetworkTables 4.1 Card */}
+          {/* Robot Transport Card: talOS IPC vs NetworkTables 4.1 */}
+          {isTalos ? (
+            <div className="panel panel-tight" aria-label="talOS IPC status and settings">
+              <div className="panel-header">
+                <h3 className="panel-heading row-wrap">
+                  {talos?.connected ? <IconWifi size={16} /> : <IconWifiOff size={16} />}
+                  <span>talOS IPC</span>
+                </h3>
+                <StatusBadge
+                  severity={talosBadge.severity}
+                  label={talosBadge.label}
+                />
+              </div>
+
+              {!talos && (
+                <div className="alert-banner alert-banner-warn" role="alert">
+                  <span className="alert-icon">
+                    <IconAlertTriangle size={16} />
+                  </span>
+                  <p className="alert-detail">
+                    Waiting for talOS IPC transport status from the vision node.
+                  </p>
+                </div>
+              )}
+
+              {talos && !talos.connected && (
+                <div className="alert-banner alert-banner-fault" role="alert">
+                  <span className="alert-icon">
+                    <IconAlertTriangle size={16} />
+                  </span>
+                  <p className="alert-detail">
+                    talOS IPC is offline — vision observations are not reaching{' '}
+                    <code>pose_estimator</code>.
+                  </p>
+                </div>
+              )}
+
+              <dl className="diag-compact-list">
+                <div className="diag-compact-row">
+                  <dt>Node</dt>
+                  <dd className="mono">{talos?.node_name || '—'}</dd>
+                </div>
+                <div className="diag-compact-row">
+                  <dt>Mode</dt>
+                  <dd>
+                    {!talos
+                      ? 'Waiting'
+                      : !talos.connected
+                        ? 'Offline'
+                        : talos.sim_mode
+                          ? 'Connected · Simulation IPC'
+                          : 'Connected · Live IPC'}
+                  </dd>
+                </div>
+                <div className="diag-compact-row">
+                  <dt>Clock</dt>
+                  <dd className="mono">Host Monotonic (shared IPC)</dd>
+                </div>
+                <div className="diag-compact-row">
+                  <dt>Frames</dt>
+                  <dd className="mono">
+                    {talos
+                      ? `${talos.frames_published} published · age ${formatTalosPublishAge(talos.last_publish_age_ms)}`
+                      : '—'}
+                  </dd>
+                </div>
+              </dl>
+
+              {talos?.sim_mode && (
+                <div className="field-group">
+                  <span className="field-label">Simulation Inputs</span>
+                  <div className="talos-sim-status">
+                    <div className="row-between">
+                      <span className="field-hint">Chassis Pose</span>
+                      <StatusBadge
+                        severity={talos.sim_pose_active ? 'ok' : 'warn'}
+                        label={talos.sim_pose_active ? 'Active' : 'Waiting'}
+                      />
+                    </div>
+                    <div className="row-between">
+                      <span className="field-hint">MuJoCo Occlusion</span>
+                      <StatusBadge
+                        severity={talos.sim_occlusion_active ? 'ok' : 'neutral'}
+                        label={talos.sim_occlusion_active ? 'Active' : 'Off'}
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div className="field-group">
+                <span className="field-label">Published Topics</span>
+                {talosTopics.length > 0 ? (
+                  <ul className="talos-topic-list">
+                    {talosTopics.map((topic) => (
+                      <li key={topic} className="talos-topic-item mono">
+                        {topic}
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <span className="field-hint">No published topics reported.</span>
+                )}
+              </div>
+
+              <div className="field-group">
+                <label className="check-label" htmlFor={talosImuId}>
+                  <input
+                    id={talosImuId}
+                    name="talos_use_imu_prior"
+                    type="checkbox"
+                    checked={Boolean(talos?.use_imu_prior)}
+                    aria-describedby={talosImuHintId}
+                    disabled={disabled || talosBusy || !onUpdateTalos}
+                    onChange={(e) => void handleTalosImuToggle(e.target.checked)}
+                  />
+                  <span>Use IMU Heading Prior</span>
+                </label>
+                <span id={talosImuHintId} className="field-hint">
+                  IMU yaw topic:{' '}
+                  {talosImuTopic ? (
+                    <code>{talosImuTopic}</code>
+                  ) : (
+                    'None configured'
+                  )}
+                  . Off by default (pure visual AprilTag pose).
+                  {disabled ? ' Locked while Match Lock is active.' : ''}
+                </span>
+              </div>
+            </div>
+          ) : nt4 ? (
           <div className="panel panel-tight">
             <div className="panel-header">
               <h3 className="panel-heading row-wrap">
@@ -809,6 +974,7 @@ export const SetupTestingView = memo(function SetupTestingView({
               </button>
             </form>
           </div>
+          ) : null}
         </div>
       </section>
 
@@ -1015,16 +1181,33 @@ export const SetupTestingView = memo(function SetupTestingView({
                 />
               </dd>
             </div>
-            <div className="diag-item">
-              <dt>NT4 Resolved Address</dt>
-              <dd className="mono diag-wrap-value">
-                {nt4.resolved_address || '—'}
-              </dd>
-            </div>
-            <div className="diag-item">
-              <dt>NT4 Clock Sync</dt>
-              <dd className="mono">{nt4ClockSyncLabel}</dd>
-            </div>
+            {isTalos ? (
+              <>
+                <div className="diag-item">
+                  <dt>Robot Transport</dt>
+                  <dd className="mono diag-wrap-value">
+                    talOS IPC{talos?.node_name ? ` (${talos.node_name})` : ''}
+                  </dd>
+                </div>
+                <div className="diag-item">
+                  <dt>Transport Clock</dt>
+                  <dd className="mono">Host Monotonic</dd>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="diag-item">
+                  <dt>NT4 Resolved Address</dt>
+                  <dd className="mono diag-wrap-value">
+                    {nt4?.resolved_address || '—'}
+                  </dd>
+                </div>
+                <div className="diag-item">
+                  <dt>NT4 Clock Sync</dt>
+                  <dd className="mono">{nt4ClockSyncLabel}</dd>
+                </div>
+              </>
+            )}
             <div className="diag-item">
               <dt>Camera Clock Domain</dt>
               <dd className="mono">

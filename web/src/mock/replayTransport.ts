@@ -79,9 +79,12 @@ import {
   type Pose3d,
   type PoseTrust,
   type RecordedEntry,
+  type RobotTransportKind,
   type SnapshotCaptureResponse,
   type StreamViewMode,
   type TagDetection,
+  type TalosConfigPatch,
+  type TalosTransportStatus,
   type Vis2Packet,
 } from '../types';
 
@@ -839,6 +842,9 @@ export class ReplayVisionTransport implements VisionTransport {
   private procUptimeOffsetS = STEADY_PROCESS_UPTIME_OFFSET_S;
   private thermalState: AppSnapshot['system_health']['thermal_state'] = 'Nominal';
 
+  private robotTransport: RobotTransportKind = 'nt4';
+  private talos: TalosTransportStatus | null = null;
+
   private nt4 = {
     enabled: true,
     connected: true,
@@ -881,8 +887,29 @@ export class ReplayVisionTransport implements VisionTransport {
   private latestFusion: FusionState;
   private lastSnapshotPushMs = 0;
 
-  constructor() {
+  constructor(options?: {
+    robotTransport?: RobotTransportKind;
+    talos?: Partial<TalosTransportStatus>;
+  }) {
     this.cams = this.createInitialCameras();
+    if (options?.robotTransport === 'talos') {
+      this.robotTransport = 'talos';
+      this.talos = {
+        node_name: 'vision',
+        connected: true,
+        published_topics: this.cams.map((c) => `/vision/state/${c.state.name}`),
+        status_topic: '/vision/status',
+        detections_topic: '/vision/event/detections',
+        frames_published: 12480,
+        last_publish_age_ms: DEFAULT_PUBLISH_AGE_MS,
+        sim_mode: true,
+        sim_pose_active: true,
+        sim_occlusion_active: true,
+        use_imu_prior: false,
+        imu_yaw_topic: '',
+        ...options.talos,
+      };
+    }
     this.latestFusion = this.createEmptyFusion();
   }
 
@@ -1851,6 +1878,19 @@ export class ReplayVisionTransport implements VisionTransport {
 
     this.latestFusion = this.computeFusion(truth);
 
+    if (this.robotTransport === 'talos' && this.talos) {
+      if (this.talos.connected) {
+        if (this.latestFusion.valid) {
+          this.talos.frames_published += 1;
+          this.talos.last_publish_age_ms = DEFAULT_PUBLISH_AGE_MS;
+        } else if (this.talos.last_publish_age_ms !== null) {
+          this.talos.last_publish_age_ms += dtMs;
+        }
+      } else if (this.talos.last_publish_age_ms !== null) {
+        this.talos.last_publish_age_ms += dtMs;
+      }
+    }
+
     if (this.nt4.enabled && this.nt4.connected) {
       if (this.latestFusion.valid) {
         this.nt4.frames_published += 1;
@@ -1909,7 +1949,14 @@ export class ReplayVisionTransport implements VisionTransport {
         memory_mb: 164.2,
       },
       field: this.field,
+      robot_transport: this.robotTransport,
       nt4: {...this.nt4},
+      talos: this.talos
+        ? {
+            ...this.talos,
+            published_topics: [...this.talos.published_topics],
+          }
+        : null,
       clock_sync: {
         shared_clock: true,
         clock_domain: 'macOS mach_continuous_time (shared monotonic)',
@@ -2780,6 +2827,15 @@ export class ReplayVisionTransport implements VisionTransport {
       this.nt4.clock_synced = true;
       this.nt4.publishing_active = this.latestFusion.valid;
       this.nt4.warning = null;
+    }
+    this.unsavedChanges = true;
+    return this.emitSnapshot();
+  }
+
+  async updateTalos(patch: TalosConfigPatch): Promise<AppSnapshot> {
+    this.assertUnlocked();
+    if (this.talos) {
+      this.talos.use_imu_prior = Boolean(patch.use_imu_prior);
     }
     this.unsavedChanges = true;
     return this.emitSnapshot();

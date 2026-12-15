@@ -37,5 +37,5 @@ local_path_override(
 bazel_dep(name = "talos", version = "0.1.0")
 local_path_override(
     module_name = "talos",
-    path = "../../../talOS",
+    path = "../../../talos",
 )

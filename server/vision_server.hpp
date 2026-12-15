@@ -88,9 +88,55 @@ using EnumerateDevicesFn = std::function<std::vector<CaptureDevice>()>;
 using CameraSourceFactoryFn =
     std::function<std::unique_ptr<CameraSource>(const CameraSourceConfig&)>;
 
+// Transport-agnostic simulation ground truth provided by an external host
+// framework (e.g. talOS MuJoCo gateway over IPC) without NT4 dependency.
+struct SimTruthSample {
+  bool active{false};
+  Pose3d robot_pose{};
+  uint64_t visible_tag_mask{0};
+  bool occlusion_active{false};
+  int64_t truth_time_ns{0};
+};
+
+using SimTruthProviderFn = std::function<SimTruthSample(
+    const std::string& camera_name, int64_t capture_time_ns)>;
+
+// Optional host-seeded camera defaults (e.g. from vision.toml) overlaid by
+// runtime persisted calibrations and UI tuning.
+struct SeededCameraConfig {
+  std::string stable_key;
+  std::string name{"camera"};
+  std::string device;
+  uint32_t width{vision::kDefaultCameraWidthPx};
+  uint32_t height{vision::kDefaultCameraHeightPx};
+  double fps{kDefaultServerCameraFps};
+  gpu_apriltags::CameraModel camera_model{};
+  bool has_camera_model{false};
+  std::optional<CameraExtrinsics> extrinsics;
+  std::optional<CameraExtrinsics> sim_mount_error;
+  double latency_offset_ms{0.0};
+  int64_t sim_timestamp_lag_ns{0};
+  DetectorSettings detector{};
+  double max_tag_range_m{vision::kDefaultMaxTagRangeM};
+  double max_reproj_error_px{vision::kDefaultMaxReprojErrorPx};
+  double default_corner_sigma_px{vision::kDefaultCornerSigmaPx};
+  double floor_z_std_m{vision::kDefaultFloorZStdM};
+  double floor_tilt_std_rad{vision::kDefaultFloorTiltStdRad};
+  double mount_angle_std_rad{vision::kDefaultMountAngleStdRad};
+  double mount_translation_std_m{vision::kDefaultMountTranslationStdM};
+  double min_xy_std_m{vision::kDefaultMinXyStdM};
+  double min_yaw_std_rad{vision::kDefaultMinYawStdRad};
+  double sim_facing_min{0.20};
+  double sim_min_tag_px{12.0};
+  double sim_pixel_noise_std{0.0};
+  double sim_sensor_noise_std{0.0};
+  uint64_t sim_rng_seed{42};
+};
+
 struct ServerConfig {
   std::string bind_address{"0.0.0.0"};
   uint16_t port{vision::kDefaultHttpPort};
+  bool enable_http_server{true};
   std::filesystem::path web_dir{"web/dist"};
   std::filesystem::path record_dir;  // Empty -> DefaultRecordDir()
   std::filesystem::path config_path;  // Empty -> DefaultConfigPath()
@@ -98,6 +144,12 @@ struct ServerConfig {
   bool demo_mode{true};
   // --sim requests robot-driven synthetic cameras even before a pose arrives.
   bool sim_mode{false};
+  // When false in --sim, skips full Gray8 rasterization and runs lightweight
+  // direct-projection pose solving (for headless / CI simulation).
+  bool sim_rasterize{true};
+  // When true in --sim, waits for external sim_truth_provider rather than
+  // falling back to the built-in demo orbit.
+  bool sim_require_external_truth{false};
   int demo_camera_count{kDefaultDemoCameraCount};
   std::string camera_device;  // Empty in demo mode (or enumerate all live cams)
   std::string camera_name{"front-left"};
@@ -109,7 +161,16 @@ struct ServerConfig {
   uint32_t height{vision::kDefaultCameraHeightPx};
   double fps{kDefaultServerCameraFps};
   std::string field_layout_path;
+  double default_tag_size_m{vision::kFrcAprilTagSizeM};
   double bandwidth_cap_kbps{kDefaultBandwidthCapKbps};
+  // Robot transport mode: "nt4" (WPILib default) or "talos" (external IPC).
+  std::string robot_transport{"nt4"};
+  std::shared_ptr<VisionTransportAdapter> external_transport;
+  std::function<nlohmann::json()> talos_status_fn;
+  std::function<bool(bool /*use_imu_prior*/, std::string* /*error*/)>
+      on_talos_imu_toggle;
+  SimTruthProviderFn sim_truth_provider;
+  std::vector<SeededCameraConfig> seeded_cameras;
   nt4::NetworkTablesConfig nt4_config{};
   bool nt4_team_override{false};
   bool nt4_host_override{false};
@@ -240,6 +301,7 @@ class VisionServer {
     mutable std::mutex mu;
     bool alive{true};
     std::shared_ptr<nt4::NetworkTablesAdapter> nt4;
+    std::shared_ptr<VisionTransportAdapter> external_transport;
     std::shared_ptr<FrameRecorder> recorder;
     std::atomic<bool> auto_record{false};
     ClockFn clock_fn;
@@ -274,7 +336,8 @@ class VisionServer {
       const std::shared_ptr<CameraSlot>& slot,
       PipelineConfig pcfg,
       std::unique_ptr<CameraSource> initial_source,
-      bool enabled);
+      bool enabled,
+      std::shared_ptr<DetectorBackend> custom_backend = nullptr);
   void FusionAndNtLoop();
   void WakeFusionLoop() noexcept;
   void HotplugLoop();

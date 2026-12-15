@@ -33,6 +33,7 @@ import {
   type RecordedEntry,
   type SnapshotCaptureResponse,
   type StreamViewMode,
+  type TalosConfigPatch,
   type TransportMode,
   type Vis2Packet,
 } from '../types';
@@ -1103,6 +1104,10 @@ export class VisionStore {
 
   updateNt4(patch: Nt4ConfigPatch): Promise<AppSnapshot | null> {
     return this.runAction((t) => t.updateNt4(patch));
+  }
+
+  updateTalos(patch: TalosConfigPatch): Promise<AppSnapshot | null> {
+    return this.runAction((t) => t.updateTalos(patch));
   }
 
   updateFusion(patch: FusionConfigPatch): Promise<AppSnapshot | null> {

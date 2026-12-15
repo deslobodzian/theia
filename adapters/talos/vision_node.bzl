@@ -63,3 +63,31 @@ def talos_vision_cameras(
             deps = [Label("//:camera_node")],
             visibility = visibility,
         )
+
+def talos_vision_server(
+        name = "vision",
+        node_name = None,
+        data = [],
+        visibility = ["//visibility:public"]):
+    """Instantiates the unified multi-camera Theia VisionServer talOS node.
+
+    Publishes `/<node_name>/state/<cam>` (geometry::PoseObservation),
+    `/<node_name>/status` (vision::VisionStatus), and
+    `/<node_name>/event/detections` (world::ObjectDetectionFrame) over native
+    talOS IPC while serving the standalone Theia Web UI (:5806 by default).
+
+    Example in a robot repo's main_processor/vision/BUILD:
+        load("@talos_vision//:vision_node.bzl", "talos_vision_server")
+        talos_vision_server(
+            name = "vision",
+            data = ["//main_processor/vision/data:all"],
+        )
+    """
+    talos_cc_node(
+        name = name,
+        srcs = [Label("//:vision_server_node_main.cc")],
+        node_name = node_name if node_name != None else name,
+        data = data,
+        deps = [Label("//:vision_server_node")],
+        visibility = visibility,
+    )

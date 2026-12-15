@@ -10228,8 +10228,183 @@ TEST(VisionServerTest,
     const auto st =
         nlohmann::json::parse(DoHttp(srv_cli_off.bound_port(), "GET", "/api/state").body);
     EXPECT_FALSE(st["nt4"]["use_imu_prior"].get<bool>());
+    EXPECT_EQ(st["robot_transport"].get<std::string>(), "nt4");
+    EXPECT_TRUE(st["talos"].is_null());
     srv_cli_off.Stop();
   }
+}
+
+TEST(VisionServerTest,
+     TalosTransportHooksDirectSimOcclusionImuToggleAndLocalInterfaceHost) {
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / "vision_server_talos_hooks_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  class RecordingTransport final : public VisionTransportAdapter {
+   public:
+    std::string name() const override { return "talos"; }
+    bool is_connected() const override { return true; }
+    void PublishFrame(const FrameResult& result,
+                      const CameraTelemetry& status) override {
+      std::lock_guard lk(mu_);
+      ++frames_published_;
+      last_result_ = result;
+      last_status_ = status;
+    }
+    uint64_t frames_published() const {
+      std::lock_guard lk(mu_);
+      return frames_published_;
+    }
+    FrameResult last_result() const {
+      std::lock_guard lk(mu_);
+      return last_result_;
+    }
+
+   private:
+    mutable std::mutex mu_;
+    uint64_t frames_published_{0};
+    FrameResult last_result_;
+    CameraTelemetry last_status_;
+  };
+
+  auto ext_transport = std::make_shared<RecordingTransport>();
+  std::atomic<bool> use_imu_prior{false};
+  std::atomic<uint64_t> visible_mask{~0ULL};
+  std::atomic<double> sim_x_m{2.5};
+
+  SeededCameraConfig cam;
+  cam.stable_key = "talos:front_left";
+  cam.name = "front_left";
+  cam.width = 640;
+  cam.height = 360;
+  cam.fps = 40.0;
+  cam.has_camera_model = true;
+  cam.camera_model = gpu_apriltags::CameraModel::make_pinhole(
+      520.0, 520.0, 320.0, 180.0, 640, 360);
+  cam.extrinsics =
+      CameraExtrinsics::FromXyzYprDeg(0.25, 0.0, 0.45, 0.0, -5.0, 0.0);
+
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = true;
+  cfg.sim_mode = true;
+  cfg.sim_rasterize = false;  // Direct-projection path without pixel rasterization
+  cfg.sim_require_external_truth = true;
+  cfg.field_layout_path = "demo-arena";
+  cfg.config_path = tmp_dir / "talos_runtime.json";
+  cfg.record_dir = tmp_dir / "rec";
+  cfg.load_persisted_config = false;
+  cfg.robot_transport = "talos";
+  cfg.external_transport = ext_transport;
+  cfg.seeded_cameras = {cam};
+  cfg.talos_status_fn = [&]() -> nlohmann::json {
+    return {
+        {"node_name", "vision"},
+        {"connected", true},
+        {"published_topics", nlohmann::json::array({"/vision/state/front_left"})},
+        {"status_topic", "/vision/status"},
+        {"detections_topic", "/vision/event/detections"},
+        {"frames_published", ext_transport->frames_published()},
+        {"last_publish_age_ms", 5},
+        {"sim_mode", true},
+        {"sim_pose_active", true},
+        {"sim_occlusion_active", true},
+        {"use_imu_prior", use_imu_prior.load(std::memory_order_acquire)},
+        {"imu_yaw_topic", "/drivetrain/state/odometry"},
+    };
+  };
+  cfg.on_talos_imu_toggle = [&](bool enabled, std::string* /*err*/) -> bool {
+    use_imu_prior.store(enabled, std::memory_order_release);
+    return true;
+  };
+  cfg.sim_truth_provider = [&](const std::string& /*cam_name*/,
+                               int64_t capture_ns) -> SimTruthSample {
+    SimTruthSample s;
+    s.active = true;
+    s.robot_pose = Pose3d::FromSE3(
+        MakeFieldRobotPose(sim_x_m.load(std::memory_order_acquire), 4.0, 0.0, 0.0));
+    s.visible_tag_mask = visible_mask.load(std::memory_order_acquire);
+    s.occlusion_active = true;
+    s.truth_time_ns = capture_ns;
+    return s;
+  };
+
+  VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+
+  // Wait for direct-projection frames to reach external_transport and fusion.
+  nlohmann::json st;
+  for (int i = 0; i < 100; ++i) {
+    if (ext_transport->frames_published() >= 2) {
+      st = nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+      if (st["fusion"]["valid"].get<bool>()) break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  ASSERT_GE(ext_transport->frames_published(), 2u);
+  EXPECT_EQ(st["robot_transport"].get<std::string>(), "talos");
+  EXPECT_TRUE(st["nt4"].is_null());
+  ASSERT_TRUE(st["talos"].is_object());
+  EXPECT_EQ(st["talos"]["node_name"].get<std::string>(), "vision");
+  EXPECT_TRUE(st["talos"]["connected"].get<bool>());
+  EXPECT_TRUE(st["talos"]["sim_pose_active"].get<bool>());
+  EXPECT_TRUE(st["talos"]["sim_occlusion_active"].get<bool>());
+  EXPECT_FALSE(st["talos"]["use_imu_prior"].get<bool>());
+  EXPECT_TRUE(st["fusion"]["valid"].get<bool>());
+  EXPECT_NEAR(st["fusion"]["pose_2d"]["x_m"].get<double>(), 2.5, 0.05);
+  EXPECT_EQ(st["cameras"][0]["name"].get<std::string>(), "front_left");
+  EXPECT_EQ(st["cameras"][0]["active_backend"].get<std::string>(), "sim-direct");
+
+  // Occlusion mask == 0 suppresses all tags on direct-projection path.
+  visible_mask.store(0ULL, std::memory_order_release);
+  const uint64_t before_occ = ext_transport->frames_published();
+  bool saw_occluded = false;
+  for (int i = 0; i < 60; ++i) {
+    if (ext_transport->frames_published() >= before_occ + 2 &&
+        ext_transport->last_result().tags.empty() &&
+        !ext_transport->last_result().pose.valid) {
+      saw_occluded = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  EXPECT_TRUE(saw_occluded);
+
+  // POST /api/talos toggles IMU prior, rejects malformed input, and respects Match Lock.
+  const auto r_on =
+      DoHttp(port, "POST", "/api/talos", R"({"use_imu_prior":true})");
+  ASSERT_EQ(r_on.status, 200) << r_on.body;
+  EXPECT_TRUE(nlohmann::json::parse(r_on.body)["talos"]["use_imu_prior"].get<bool>());
+  EXPECT_TRUE(use_imu_prior.load(std::memory_order_acquire));
+
+  EXPECT_EQ(DoHttp(port, "POST", "/api/talos", R"({"use_imu_prior":"yes"})").status,
+            400);
+  EXPECT_EQ(DoHttp(port, "POST", "/api/nt4", R"({"enabled":true})").status, 400);
+
+  // Match Lock blocks POST /api/talos with 423 Locked.
+  ASSERT_EQ(
+      DoHttp(port, "POST", "/api/config/match-lock", R"({"locked":true})").status,
+      200);
+  EXPECT_EQ(DoHttp(port, "POST", "/api/talos", R"({"use_imu_prior":false})").status,
+            423);
+  ASSERT_EQ(
+      DoHttp(port, "POST", "/api/config/match-lock", R"({"locked":false})").status,
+      200);
+  ASSERT_EQ(DoHttp(port, "POST", "/api/talos", R"({"use_imu_prior":false})").status,
+            200);
+  EXPECT_FALSE(use_imu_prior.load(std::memory_order_acquire));
+
+  // Verify local non-loopback host interface IPs (e.g. Tailscale 100.x.y.z) pass
+  // IsAllowedHostHeader and IsSameOrigin while arbitrary remote IPs are blocked.
+  EXPECT_FALSE(IsAllowedHostHeader("203.0.113.99:5806"));
+  EXPECT_TRUE(IsSameOrigin("http://100.105.58.37:5806", "100.105.58.37:5806"));
+  EXPECT_FALSE(IsSameOrigin("http://evil.example:5806", "100.105.58.37:5806"));
+
+  srv.Stop();
+  std::filesystem::remove_all(tmp_dir);
 }
 
 }  // namespace

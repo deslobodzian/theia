@@ -688,6 +688,23 @@ export interface ClockSyncState {
   warning: string | null;
 }
 
+export type RobotTransportKind = 'nt4' | 'talos';
+
+export interface TalosTransportStatus {
+  node_name: string;
+  connected: boolean;
+  published_topics: string[];
+  status_topic: string;
+  detections_topic: string;
+  frames_published: number;
+  last_publish_age_ms: number | null;
+  sim_mode: boolean;
+  sim_pose_active: boolean;
+  sim_occlusion_active: boolean;
+  use_imu_prior: boolean;
+  imu_yaw_topic: string;
+}
+
 export interface Nt4State {
   enabled: boolean;
   connected: boolean;
@@ -878,7 +895,9 @@ export interface AppSnapshot {
   active_fault_camera: string | null;
   system_health: SystemHealth;
   field: FieldSpec;
+  robot_transport?: RobotTransportKind;
   nt4: Nt4State;
+  talos?: TalosTransportStatus | null;
   clock_sync: ClockSyncState;
   fusion: FusionState;
   devices: DeviceDescriptor[];
@@ -931,6 +950,10 @@ export interface Nt4ConfigPatch {
   use_imu_prior?: boolean;
   gyro_rotation2d_topic?: string;
   sim_robot_pose_topic?: string;
+}
+
+export interface TalosConfigPatch {
+  use_imu_prior: boolean;
 }
 
 export interface FusionConfigPatch {

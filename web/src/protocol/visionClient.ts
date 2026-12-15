@@ -21,6 +21,7 @@ import {
   type RecordedEntry,
   type SnapshotCaptureResponse,
   type StreamViewMode,
+  type TalosConfigPatch,
   type Vis2Packet,
 } from '../types';
 
@@ -119,6 +120,7 @@ export interface VisionTransport {
   ): Promise<AppSnapshot>;
 
   updateNt4(patch: Nt4ConfigPatch): Promise<AppSnapshot>;
+  updateTalos(patch: TalosConfigPatch): Promise<AppSnapshot>;
   updateFusion(patch: FusionConfigPatch): Promise<AppSnapshot>;
   setFieldLayout(request: FieldLayoutRequest): Promise<AppSnapshot>;
   triggerFaultScenario(
@@ -744,6 +746,12 @@ export class LiveVisionTransport implements VisionTransport {
 
   async updateNt4(patch: Nt4ConfigPatch): Promise<AppSnapshot> {
     const snap = await this.requestJson<AppSnapshot>('POST', '/api/nt4', patch);
+    this.callbacks?.onSnapshot(snap);
+    return snap;
+  }
+
+  async updateTalos(patch: TalosConfigPatch): Promise<AppSnapshot> {
+    const snap = await this.requestJson<AppSnapshot>('POST', '/api/talos', patch);
     this.callbacks?.onSnapshot(snap);
     return snap;
   }

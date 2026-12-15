@@ -49,6 +49,18 @@ struct SyntheticFaultInjection {
   int64_t timestamp_offset_ns{0};
 };
 
+// Optional external simulation truth sample (6-DoF chassis pose + MuJoCo
+// 64-bit AprilTag visibility bitmask) provided by host frameworks like talOS.
+struct SyntheticSimTruth {
+  bool active{false};
+  Pose3d robot_pose{};
+  uint64_t visible_tag_mask{0};
+  bool occlusion_active{false};
+  // Optional host-monotonic sample timestamp (ns); when > 0, stamped directly
+  // onto the synthetic frame so observations align with the exact truth tick.
+  int64_t truth_time_ns{0};
+};
+
 // Synthetic animated 3D AprilTag camera source for testing and live demo mode.
 class SyntheticCameraSource final : public CameraSource {
  public:
@@ -61,6 +73,17 @@ class SyntheticCameraSource final : public CameraSource {
         CameraExtrinsics::FromXyzYprDeg(0.25, 0.0, 0.45, 0.0, -5.0, 0.0);
     FieldLayout layout = MakeDefaultDemoFieldLayout();
     SyntheticRenderOptions render{};
+    // When false, skips full pixel rasterization and populates lightweight
+    // projected tag ground truth (for headless/CI direct-projection solving).
+    bool rasterize{true};
+    // Optional Gaussian pixel jitter (px) applied to corners when rasterize=false.
+    double direct_pixel_noise_std{0.0};
+    // Optional physical mount error applied only to simulated rendering/projection
+    // (while the solver uses believed `extrinsics`).
+    std::optional<CameraExtrinsics> sim_mount_error;
+    // When true, pauses frame emission instead of falling back to the built-in
+    // demo orbit whenever sim_truth_provider / external_pose_provider is inactive.
+    bool require_external_truth{false};
     // Center of smooth demo motion on the field (meters).
     double center_x_m{2.8};
     double center_y_m{4.0};
@@ -81,6 +104,12 @@ class SyntheticCameraSource final : public CameraSource {
     using ExternalPoseProvider =
         std::function<std::optional<Pose3d>(int64_t capture_time_ns)>;
     ExternalPoseProvider external_pose_provider;
+    // Richer external sim truth provider carrying 6-DoF Pose3d + optional
+    // 64-bit tag occlusion mask + truth timestamp (supersedes
+    // external_pose_provider when set).
+    using SimTruthProvider =
+        std::function<SyntheticSimTruth(int64_t capture_time_ns)>;
+    SimTruthProvider sim_truth_provider;
   };
 
   explicit SyntheticCameraSource(Options options);
@@ -124,10 +153,13 @@ class SyntheticCameraSource final : public CameraSource {
 
   // Returns the synthetic ground-truth robot pose at the latest emitted frame.
   Pose2d LatestGroundTruthPose() const;
+  // Returns the projected AprilTags computed on the latest non-rasterized frame.
+  std::vector<RenderedTagGroundTruth> LatestProjectedTags() const;
   bool UsingExternalPose() const noexcept {
     return using_external_pose_.load(std::memory_order_acquire);
   }
   void SetExternalPoseProvider(Options::ExternalPoseProvider provider);
+  void SetSimTruthProvider(Options::SimTruthProvider provider);
   void UpdateCameraModel(const gpu_apriltags::CameraModel& model);
   void UpdateFieldLayout(const FieldLayout& layout);
   void UpdateExtrinsics(const CameraExtrinsics& extrinsics);
@@ -154,6 +186,7 @@ class SyntheticCameraSource final : public CameraSource {
   FrameCallback frame_cb_;
   ConnectionCallback conn_cb_;
   Pose2d latest_truth_{};
+  std::vector<RenderedTagGroundTruth> latest_projected_tags_;
   std::atomic<bool> using_external_pose_{false};
   std::atomic<bool> running_{false};
   std::atomic<bool> connected_{false};

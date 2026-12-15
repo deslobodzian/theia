@@ -1,6 +1,14 @@
 import {describe, expect, it} from 'vitest';
-import type {AppSnapshot, CameraState, TagDetection} from '../types';
+import type {AppSnapshot, CameraState, TagDetection, TalosTransportStatus} from '../types';
 import {buildContributingCameraSlots} from './FieldFusionView';
+import {
+  clockNeedsAttention,
+  collectTalosPublishedTopics,
+  formatTalosPublishAge,
+  isTalosTransport,
+  sourceMode,
+  talosStatus,
+} from './telemetryStatus';
 import {
   ALERT_HOLD_MS,
   mergeAndSortLiveTags,
@@ -168,5 +176,78 @@ describe('uiStability anti-flicker primitives', () => {
       {key: 'cam-a', name: 'front-left', active: false},
       {key: 'cam-b', name: 'front-right', active: false},
     ]);
+  });
+
+  it('keeps talOS IPC status labels bounded within the fixed 9ch transport pill and deduplicates topics deterministically', () => {
+    const baseTalos: TalosTransportStatus = {
+      node_name: 'vision',
+      connected: true,
+      published_topics: ['/vision/state/front_left', '/vision/state/front_right'],
+      status_topic: '/vision/status',
+      detections_topic: '/vision/event/detections',
+      frames_published: 100,
+      last_publish_age_ms: 12,
+      sim_mode: false,
+      sim_pose_active: false,
+      sim_occlusion_active: false,
+      use_imu_prior: false,
+      imu_yaw_topic: '',
+    };
+
+    const states = [
+      talosStatus(null),
+      talosStatus({...baseTalos, connected: false}),
+      talosStatus({...baseTalos, connected: true, sim_mode: false}),
+      talosStatus({...baseTalos, connected: true, sim_mode: true, sim_pose_active: true}),
+      talosStatus({...baseTalos, connected: true, sim_mode: true, sim_pose_active: false}),
+    ];
+    expect(states).toEqual([
+      {severity: 'neutral', label: 'Waiting'},
+      {severity: 'fault', label: 'Offline'},
+      {severity: 'ok', label: 'Live'},
+      {severity: 'ok', label: 'Sim'},
+      {severity: 'warn', label: 'Sim Wait'},
+    ]);
+    for (const s of states) {
+      expect(s.label.length).toBeLessThanOrEqual(9);
+    }
+
+    expect(formatTalosPublishAge(null)).toBe('—');
+    expect(formatTalosPublishAge(14.4)).toBe('14 ms');
+    expect(formatTalosPublishAge(1250)).toBe('1.25 s');
+
+    expect(
+      collectTalosPublishedTopics({
+        ...baseTalos,
+        published_topics: ['/vision/state/front_left', '/vision/status', ''],
+      }),
+    ).toEqual([
+      '/vision/state/front_left',
+      '/vision/status',
+      '/vision/event/detections',
+    ]);
+
+    expect(isTalosTransport({robot_transport: 'talos'})).toBe(true);
+    expect(isTalosTransport({robot_transport: 'nt4'})).toBe(false);
+    expect(isTalosTransport({})).toBe(false);
+
+    // Suppress NT4 clock offset warning in talOS mode while keeping inter-camera spread check
+    const clock = {shared_clock: false, clock_domain: 'Monotonic', spread_ms: 2.0, warning: 'NT4 RTT'};
+    expect(clockNeedsAttention(clock, false)).toBe(true);
+    expect(clockNeedsAttention(clock, true)).toBe(false);
+    expect(clockNeedsAttention({...clock, spread_ms: 65}, true)).toBe(true);
+
+    expect(
+      sourceMode(
+        {
+          robot_transport: 'talos',
+          demo_mode: false,
+          sim_mode: false,
+          replay_mode: false,
+          talos: {...baseTalos, sim_mode: true},
+        } as unknown as AppSnapshot,
+        'live',
+      ),
+    ).toBe('Simulation');
   });
 });

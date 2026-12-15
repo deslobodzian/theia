@@ -8,6 +8,7 @@ exports_files([
     "camera_node.cc",
     "vision.fbs",
     "vision_node.bzl",
+    "vision_server_node_main.cc",
 ])
 
 talos_messages(
@@ -58,6 +59,66 @@ talos_cc_node(
     srcs = ["camera_node.cc"],
     node_name = "front_left_camera",
     deps = [":camera_node"],
+)
+
+cc_library(
+    name = "vision_server_node",
+    srcs = ["vision_server_node.cc"],
+    hdrs = ["vision_server_node.hpp"],
+    implementation_deps = [
+        "@gpu_apriltags//:pose",
+        "@nlohmann_json//:json",
+        "@talos//talOS/hardware:sim_messages",
+        "@talos//talOS/hardware:sim_vision_id",
+        "@vision//adapters:transport",
+        "@vision//core:detector_hdr",
+        "@vision//core:field_layout",
+        "@vision//core:gyro_history",
+        "@vision//core:persistence",
+        "@vision//core:time",
+        "@vision//server:vision_server_lib",
+    ],
+    include_prefix = "talos_vision",
+    strip_include_prefix = ".",
+    deps = [
+        ":messages",
+        "@talos//talOS/msgs:geometry",
+        "@talos//talOS/msgs:world",
+        "@talos//talOS/node",
+    ],
+)
+
+talos_cc_node(
+    name = "vision_server",
+    srcs = ["vision_server_node_main.cc"],
+    node_name = "vision",
+    deps = [":vision_server_node"],
+)
+
+cc_test(
+    name = "vision_server_node_test",
+    size = "small",
+    srcs = ["vision_server_node_test.cc"],
+    data = [
+        "testdata/test_field_layout.json",
+        ":vision_server",
+    ],
+    env = {
+        "TALOS_TEST_LAYOUT": "$(rlocationpath testdata/test_field_layout.json)",
+        "TALOS_VISION_SERVER_NODE": "$(rlocationpath :vision_server)",
+    },
+    deps = [
+        ":messages",
+        ":vision_server_node",
+        "@googletest//:gtest_main",
+        "@nlohmann_json//:json",
+        "@rules_cc//cc/runfiles",
+        "@talos//talOS/hardware:sim_messages",
+        "@talos//talOS/hardware:sim_vision_id",
+        "@talos//talOS/msgs:geometry",
+        "@talos//talOS/msgs:world",
+        "@talos//talOS/node:testing",
+    ],
 )
 
 cc_test(

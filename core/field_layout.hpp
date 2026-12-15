@@ -209,6 +209,12 @@ struct SyntheticRenderOptions {
   std::optional<uint64_t> visible_tag_mask{std::nullopt};
 };
 
+std::vector<RenderedTagGroundTruth> ProjectFieldTags(
+    const FieldLayout& layout, const gpu_apriltags::CameraModel& camera,
+    const CameraExtrinsics& extrinsics,
+    const gpu_apriltags::SE3& T_field_robot,
+    const SyntheticRenderOptions& opts = {});
+
 std::vector<RenderedTagGroundTruth> RenderFieldTagsGray8(
     const FieldLayout& layout, const gpu_apriltags::CameraModel& camera,
     const CameraExtrinsics& extrinsics,

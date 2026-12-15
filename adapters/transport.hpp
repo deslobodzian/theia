@@ -34,6 +34,10 @@ class VisionTransportAdapter {
   virtual std::optional<gpu_apriltags::ImuPrior> LatestImuPrior() const {
     return std::nullopt;
   }
+  virtual std::optional<gpu_apriltags::ImuPrior> LatestImuPriorAt(
+      int64_t /*effective_capture_ns*/) const {
+    return LatestImuPrior();
+  }
 };
 
 }  // namespace vision
