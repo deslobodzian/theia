@@ -3,7 +3,6 @@ import {
   MS_PER_S,
   STALE_FRAME_THRESHOLD_MS,
   type CameraState,
-  type FaultScenarioId,
   type PoseTrust,
   type ThermalState,
 } from '../types';
@@ -440,18 +439,4 @@ export function UnsavedChangesBanner({
       </button>
     </div>
   );
-}
-
-export function describeScenarioTarget(scenario: FaultScenarioId): string {
-  switch (scenario) {
-    case 'robot_offline':
-    case 'wrong_team':
-    case 'pose_disagree':
-    case 'wrong_layout':
-      return 'Best inspected in Field & Header';
-    case 'reboot_mid_match':
-      return 'Inspect Trust & Safety Header';
-    default:
-      return 'Inspect Overview & Camera View';
-  }
 }

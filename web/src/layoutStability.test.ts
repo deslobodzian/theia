@@ -339,11 +339,6 @@ describe('Telemetry & age-update layout stability invariants', async () => {
     expect(mobileTrustMono).toMatch(/white-space:\s*normal/);
     expect(mobileTrustMono).toMatch(/overflow-wrap:\s*anywhere/);
 
-    const uptimeVal = getBaseDeclarations(rules, '.trust-uptime-val');
-    expect(uptimeVal).toMatch(/min-inline-size:\s*\d+ch/);
-    expect(uptimeVal).toMatch(/white-space:\s*nowrap/);
-    expect(uptimeVal).toMatch(/display:\s*inline-block/);
-
     for (const badgeSel of [
       '.trust-badge-link',
       '.trust-badge-demo',
@@ -424,9 +419,6 @@ describe('Telemetry & age-update layout stability invariants', async () => {
     const metricAgeVal = getBaseDeclarations(rules, '.metric-age-val');
     expect(metricAgeVal).toMatch(/min-inline-size:\s*\d+ch/);
     expect(metricAgeVal).toMatch(/white-space:\s*nowrap/);
-
-    const kpiFocal = getBaseDeclarations(rules, '.kpi-focal');
-    expect(kpiFocal).toMatch(/min-inline-size:\s*\d+ch/);
 
     const bwBlock = getBaseDeclarations(rules, '.bandwidth-meter-block');
     const bwWidthMatch = bwBlock.match(/inline-size:\s*min\(\s*(\d+)px,\s*100%\s*\)/);

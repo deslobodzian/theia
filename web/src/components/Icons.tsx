@@ -67,24 +67,6 @@ export function IconUnlock({size = 16, ...rest}: IconProps) {
   );
 }
 
-export function IconThermometer({size = 16, ...rest}: IconProps) {
-  return (
-    <svg {...baseProps(size, rest)}>
-      <path d="M14 14.76V5a2 2 0 0 0-4 0v9.76a4 4 0 1 0 4 0Z" />
-      <circle cx="12" cy="17.5" r="1.4" fill="currentColor" stroke="none" />
-    </svg>
-  );
-}
-
-export function IconClock({size = 16, ...rest}: IconProps) {
-  return (
-    <svg {...baseProps(size, rest)}>
-      <circle cx="12" cy="12" r="9.5" />
-      <path d="M12 7v5l3.5 2" />
-    </svg>
-  );
-}
-
 export function IconWifi({size = 16, ...rest}: IconProps) {
   return (
     <svg {...baseProps(size, rest)}>
