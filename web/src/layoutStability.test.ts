@@ -359,6 +359,23 @@ describe('Telemetry & age-update layout stability invariants', async () => {
     }
   });
 
+  it('keeps all header readings on the same two baselines across severity changes', () => {
+    const cell = getBaseDeclarations(rules, '.trust-cell');
+    expect(cell).toMatch(/flex-direction:\s*column/);
+    expect(cell).toMatch(/align-items:\s*flex-start/);
+
+    const status = getBaseDeclarations(rules, '.trust-strip .badge');
+    const value = getBaseDeclarations(rules, '.trust-cell-mono');
+    expect(status).toMatch(/border-radius:\s*0/);
+    expect(status).toMatch(/padding:\s*0/);
+    expect(status).toMatch(/justify-content:\s*flex-start/);
+    for (const reading of [status, value]) {
+      expect(reading).toMatch(/line-height:\s*var\(--trust-value-height\)/);
+      expect(reading).toMatch(/font-variant-numeric:\s*tabular-nums/);
+    }
+    expect(rules.some((rule) => rule.selector.includes('.trust-strip:has(.trust-cell[data-severity'))).toBe(false);
+  });
+
   it('prevents .telemetry-bar KPIs from reflowing grid columns or wrapping live values onto 2 lines', () => {
     const telemetryBar = getBaseDeclarations(rules, '.telemetry-bar');
     const minColMatch = telemetryBar.match(/minmax\(\s*(?:min\(\s*)?(\d+)px/);
@@ -557,6 +574,7 @@ describe('Telemetry & age-update layout stability invariants', async () => {
           lastUpdateLocalMs: 950,
           activePage: 'overview',
           selectedCameraName: camFresh.name,
+          serverHost: '10.56.87.11:5805',
           lastError: null,
           saving: false,
           onSelectPage: () => {},
@@ -568,6 +586,8 @@ describe('Telemetry & age-update layout stability invariants', async () => {
         }),
       );
       expect(headerHtml).toContain('trust-link-age');
+      expect(headerHtml).toContain('>Server address</span><span class="trust-cell-mono trust-link-host">10.56.87.11:5805<');
+      expect(headerHtml).toContain('>Robot address</span><span class="trust-cell-mono trust-nt4-addr">10.56.87.2:5810<');
       expect(headerHtml).toContain('trust-badge-thermal');
       expect(headerHtml).toContain('OS uptime');
       expect(headerHtml).toContain('trust-badge-clock');
@@ -1178,5 +1198,169 @@ describe('Telemetry & age-update layout stability invariants', async () => {
     const topicItem = getBaseDeclarations(rules, '.talos-topic-item');
     expect(topicItem).toMatch(/overflow-wrap:\s*anywhere/);
     expect(topicItem).toMatch(/font-size:\s*var\(--text-sm\)/);
+  });
+
+  it('prevents calibration buttons, global error toasts, and live feedback blocks from shifting during active calibration', () => {
+    // 1. Out-of-flow global error toast keeps header height (--header-height) and camera workspace constant.
+    const trustHeader = getBaseDeclarations(rules, '.trust-header');
+    expect(trustHeader).toMatch(/position:\s*relative/);
+
+    const errorToast = getBaseDeclarations(rules, '.global-error-toast');
+    expect(errorToast).toMatch(/position:\s*absolute/);
+
+    const modalDialog = getBaseDeclarations(rules, 'dialog:modal');
+    expect(modalDialog).toMatch(/overscroll-behavior:\s*contain/);
+    const modalBackdrop = getBaseDeclarations(rules, 'dialog::backdrop');
+    expect(modalBackdrop).toMatch(/overscroll-behavior:\s*contain/);
+
+    // 2. Active tabpanel stretches to full drawer height so sticky footer stays flush at the bottom edge.
+    const activeTabPanel = getBaseDeclarations(
+      rules,
+      ".tuning-drawer-body > [role='tabpanel']:not([hidden])",
+    );
+    expect(activeTabPanel).toMatch(/display:\s*flex/);
+    expect(activeTabPanel).toMatch(/flex-direction:\s*column/);
+    expect(activeTabPanel).toMatch(/flex:\s*1\s+0\s+auto/);
+
+    const drawerTabpanelInner = getBaseDeclarations(rules, '.tuning-drawer-body .tabpanel-inner');
+    expect(drawerTabpanelInner).toMatch(/flex:\s*1\s+0\s+auto/);
+
+    // 3. Active-session footer keeps Auto-Capture switch, reserved status slot, full-width Capture, and 2-col Solve/Cancel pinned with zero vertical/horizontal shift.
+    const footerStatus = getBaseDeclarations(rules, '.cal-footer-status');
+    expect(footerStatus).toMatch(/(?:^|\s)block-size:\s*calc\(/);
+    expect(footerStatus).toMatch(/contain:\s*layout\s+style/);
+
+    const captureBtn = getBaseDeclarations(rules, '.cal-btn-capture');
+    expect(captureBtn).toMatch(/inline-size:\s*100%/);
+    expect(captureBtn).toMatch(/font-weight:\s*600/);
+
+    const secondaryActions = getBaseDeclarations(rules, '.cal-secondary-actions');
+    expect(secondaryActions).toMatch(/display:\s*grid/);
+    expect(secondaryActions).toMatch(/grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
+
+    const secondaryBtn = getBaseDeclarations(rules, '.cal-secondary-actions > .btn');
+    expect(secondaryBtn).toMatch(/inline-size:\s*100%/);
+    expect(secondaryBtn).toMatch(/font-weight:\s*600/);
+
+    const btnSlot = getBaseDeclarations(rules, '.cal-btn-slot');
+    expect(btnSlot).toMatch(/inline-size:\s*14px/);
+    expect(btnSlot).toMatch(/block-size:\s*14px/);
+
+    const footerBtnActive = getBaseDeclarations(
+      rules,
+      '.cal-session-footer .btn:active:not(:disabled)',
+    );
+    expect(footerBtnActive).toMatch(/transform:\s*none/);
+
+    const switchState = getBaseDeclarations(rules, '.cal-switch-state');
+    expect(switchState).toMatch(/min-inline-size:\s*3ch/);
+
+    const narrowSessionFooter = rules
+      .filter(
+        (r) =>
+          r.selector === '.drawer-sticky-footer.cal-session-footer' &&
+          r.atContext.some((c) => c.includes('max-width: 1099px')),
+      )
+      .map((r) => r.body)
+      .join('\n');
+    expect(narrowSessionFooter).toMatch(/position:\s*sticky/);
+    expect(narrowSessionFooter).toMatch(/inset-block-end:\s*0/);
+
+    // 4. Compact detection row, single instruction block, progress meta, and side-by-side coverage/checklist have fixed non-reflowing geometry.
+    const calSessionHeader = getBaseDeclarations(rules, '.cal-session-header');
+    expect(calSessionHeader).toMatch(/flex-wrap:\s*nowrap/);
+
+    const calDetectRow = getBaseDeclarations(rules, '.cal-detect-row');
+    expect(calDetectRow).toMatch(/flex-wrap:\s*nowrap/);
+    expect(calDetectRow).toMatch(/contain:\s*layout\s+style/);
+
+    const calDetectMetric = getBaseDeclarations(rules, '.cal-detect-metric');
+    expect(calDetectMetric).toMatch(/font-variant-numeric:\s*tabular-nums/);
+    expect(calDetectMetric).toMatch(/min-inline-size:\s*\d+ch/);
+
+    const calInstruction = getBaseDeclarations(rules, '.cal-instruction');
+    expect(calInstruction).toMatch(/(?:^|\s)block-size:\s*calc\(/);
+    expect(calInstruction).toMatch(/contain:\s*layout\s+style/);
+
+    const calSampleCount = getBaseDeclarations(rules, '.cal-sample-count');
+    expect(calSampleCount).toMatch(/white-space:\s*nowrap/);
+    expect(calSampleCount).toMatch(/font-variant-numeric:\s*tabular-nums/);
+
+    const calProgressMeta = getBaseDeclarations(rules, '.cal-progress-meta');
+    expect(calProgressMeta).toMatch(/(?:^|\s)block-size:\s*calc\(/);
+    expect(calProgressMeta).toMatch(/contain:\s*layout\s+style/);
+
+    const calCoverageRow = getBaseDeclarations(rules, '.cal-coverage-row');
+    expect(calCoverageRow).toMatch(/display:\s*grid/);
+    expect(calCoverageRow).toMatch(/grid-template-columns:\s*132px\s+minmax\(0,\s*1fr\)/);
+
+    // 5. Snapshot Delete button and board preset buttons keep fixed inline widths across state/label changes.
+    const calDeleteBtn = getBaseDeclarations(rules, '.cal-delete-btn');
+    expect(calDeleteBtn).toMatch(/min-inline-size:\s*calc\([^)]*ch/);
+
+    const calPresetList = getBaseDeclarations(rules, '.cal-preset-list');
+    expect(calPresetList).toMatch(/display:\s*grid/);
+    expect(calPresetList).toMatch(/grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+
+    const calPresetBtn = getBaseDeclarations(rules, '.cal-preset-list > .btn');
+    expect(calPresetBtn).toMatch(/inline-size:\s*100%/);
+
+    // 6. CameraTuningView suppresses non-critical pose warnings during active calibration while preserving critical camera faults.
+    const calCam = makeCamera({
+      calibrated_for_resolution: false,
+      extrinsics_valid: false,
+      calibration_session: {
+        active: true,
+        resolution_key: '1280x720',
+        samples_captured: 2,
+        min_samples: 12,
+        coverage_grid: [1, 1, 0, 0, 0, 0, 0, 0, 0],
+        scale_buckets: {near: 1, mid: 1, far: 0},
+        skew_diversity_ok: false,
+        ready_to_solve: false,
+        guidance: '',
+        last_reproj_error_px: null,
+        last_quality_label: null,
+        error: null,
+      },
+    });
+    calCam.latest_result!.unknown_tag_ids = [99];
+    calCam.latest_result!.high_ambiguity_warning = true;
+    const calSnap = makeSnapshot([calCam]);
+    const calStore = createVisionStore({initialMode: 'live'});
+    calStore.applySnapshot(calSnap, 1000);
+
+    const activeCalHtml = renderTuning(calSnap, calCam, calStore);
+    expect(activeCalHtml).not.toContain('viewport-alert-overlay');
+
+    // Critical stale/disconnected fault MUST immediately show in viewport overlay even while calibrating
+    calCam.status = 'stale';
+    calCam.frame_age_ms = 1400;
+    calStore.applySnapshot(calSnap, 1100);
+    const activeCalStaleHtml = renderTuning(calSnap, calCam, calStore);
+    expect(activeCalStaleHtml).toContain('viewport-alert-overlay');
+    expect(activeCalStaleHtml).toContain('Stream Stale / Frozen');
+
+    // 7. TrustSafetyHeader renders global lastError as out-of-flow .global-error-toast
+    const toastHeaderHtml = renderToStaticMarkup(
+      createElement(TrustSafetyHeader, {
+        snapshot: calSnap,
+        connectionState: 'connected',
+        transportMode: 'live',
+        lastUpdateLocalMs: 1000,
+        activePage: 'camera',
+        selectedCameraName: calCam.name,
+        lastError: 'Match Lock active',
+        saving: false,
+        onSelectPage: () => {},
+        onSwitchTransport: () => {},
+        onToggleMatchLock: async () => {},
+        onSaveConfig: async () => {},
+        onTriggerFault: async () => {},
+        onDismissError: () => {},
+      }),
+    );
+    expect(toastHeaderHtml).toContain('class="global-error-toast"');
+    expect(toastHeaderHtml).toContain('Match Lock active');
   });
 });

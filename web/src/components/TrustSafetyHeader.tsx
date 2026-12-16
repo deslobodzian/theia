@@ -23,7 +23,6 @@ import {
 import {
   IconAlertTriangle,
   IconArchive,
-  IconClock,
   IconCrosshair,
   IconGrid,
   IconLock,
@@ -35,10 +34,7 @@ import {
   IconSliders,
   IconSun,
   IconTheiaMark,
-  IconThermometer,
   IconUnlock,
-  IconWifi,
-  IconWifiOff,
   IconXOctagon,
 } from './Icons';
 
@@ -364,6 +360,7 @@ export function TrustSafetyHeader({
       : 'ok';
   const ntStatus = nt4Status(nt4);
   const talosBadge = talosStatus(talos);
+  const robotAddress = isTalos ? talos?.node_name : nt4?.enabled && nt4.resolved_address;
   const source = snapshot && sourceMode(snapshot, transportMode);
   const simPoseActive =
     source === 'Simulation' &&
@@ -393,7 +390,6 @@ export function TrustSafetyHeader({
 
   return (
     <header ref={headerRef} className="trust-header">
-      {/* Row 1 (48px): Brand, Primary Navigation, Compact Utility Cluster */}
       <div className="header-top-row">
         <div className="brand-block">
           <span className="brand-mark" aria-hidden="true">
@@ -519,35 +515,13 @@ export function TrustSafetyHeader({
         </div>
       </div>
 
-      {/* Row 2 (32px): Single-Line Quiet Status Telemetry Strip */}
-      <div className="trust-strip" aria-label="System trust and safety telemetry" data-expanded={expanded}>
-        {(source === 'Demo' || source === 'Simulation') && (
-          <div className="source-indicator" role="status">
-            <StatusBadge
-              className="trust-badge-demo"
-              severity={source === 'Simulation' && !simPoseActive ? 'warn' : 'primary'}
-              title={
-                source === 'Simulation'
-                  ? isTalos
-                    ? 'SIMULATED (--sim) · Synthetic cameras via talOS IPC'
-                    : 'SIMULATED (--sim) · Synthetic cameras'
-                  : 'SIMULATED (--demo) · Synthetic cameras'
-              }
-              label={
-                source === 'Demo'
-                  ? 'Demo · Synthetic cameras'
-                  : simPoseActive
-                    ? isTalos
-                      ? 'Simulation · Sim Pose (talOS IPC)'
-                      : 'Simulation · Sim Pose (Robot NT4)'
-                    : isTalos
-                      ? 'Simulation · Waiting for chassis pose'
-                      : 'Simulation · Waiting for robot pose'
-              }
-            />
-          </div>
-        )}
-        {/* Link Liveness */}
+      {/* Keep each heading and reading together when Diagnostics reveals more columns. */}
+      <div
+        className="trust-strip"
+        role="group"
+        aria-label="System trust and safety telemetry"
+        data-expanded={expanded}
+      >
         <div
           className="trust-cell trust-cell-link"
           title={
@@ -556,6 +530,7 @@ export function TrustSafetyHeader({
               : undefined
           }
         >
+          <span className="trust-cell-label">Server</span>
           <StatusBadge
             className="trust-badge-link"
             severity={linkSev}
@@ -563,7 +538,7 @@ export function TrustSafetyHeader({
               transportMode === 'replay'
                 ? 'SIM REPLAY'
                 : connectionState === 'connected'
-                  ? linkSev === 'warn' ? 'Server delayed' : 'Server online'
+                  ? linkSev === 'warn' ? 'Delayed' : 'Connected'
                   : connectionState === 'reconnecting'
                     ? 'Reconnecting'
                     : connectionState === 'connecting'
@@ -571,89 +546,66 @@ export function TrustSafetyHeader({
                       : 'Disconnected'
             }
           />
-          {transportMode === 'live' && resolvedServerHost && (
-            <span className="trust-cell-mono trust-link-host">
-              {resolvedServerHost}
-            </span>
-          )}
-          {transportMode === 'live' && (
+        </div>
+        {transportMode === 'live' && resolvedServerHost && (
+          <div className="trust-cell trust-cell-host" title={resolvedServerHost}>
+            <span className="trust-cell-label">Server address</span>
+            <span className="trust-cell-mono trust-link-host">{resolvedServerHost}</span>
+          </div>
+        )}
+        {transportMode === 'live' && (
+          <div className="trust-cell trust-cell-age">
+            <span className="trust-cell-label">Heartbeat</span>
             <span className="trust-cell-mono trust-link-age">
               {formatLinkUpdateAge(lastUpdateAgeMs)}
             </span>
-          )}
-        </div>
+          </div>
+        )}
 
         {/* Thermal Health (OS/Process uptime in tooltip & Setup Diagnostics) */}
         <div
           className="trust-cell trust-cell-thermal"
-          data-severity={thermalSev}
           title={
             health
               ? `OS uptime ${formatDuration(health.os_uptime_s)} · Process uptime ${formatDuration(health.process_uptime_s)}`
               : undefined
           }
         >
-          <IconThermometer size={12} />
-          <span className="trust-cell-label">Temp</span>
+          <span className="trust-cell-label">Thermal</span>
           <StatusBadge
             className="trust-badge-thermal"
             severity={thermalSev}
             label={health ? health.thermal_state : '—'}
           />
-          {health?.rebooted_recently && (
-            <StatusBadge severity="fault" label="RECENT REBOOT" />
-          )}
         </div>
 
-        {/* Robot Transport: talOS IPC or NetworkTables 4.1 (shared fixed-width slot) */}
-        {isTalos ? (
-          <div
-            className="trust-cell trust-cell-nt4"
-            title={
-              talos
+        <div
+          className="trust-cell trust-cell-nt4"
+          title={
+            isTalos
+              ? talos
                 ? `talOS IPC (${talos.node_name || 'vision'}) · ${
-                    talos.connected
-                      ? talos.sim_mode
-                        ? 'Simulation'
-                        : 'Live'
-                      : 'Offline'
+                    talos.connected ? (talos.sim_mode ? 'Simulation' : 'Live') : 'Offline'
                   } · ${talos.frames_published} frames · last publish ${formatTalosPublishAge(talos.last_publish_age_ms)}`
                 : 'talOS IPC · waiting for status'
-            }
-          >
-            {talos?.connected ? <IconWifi size={12} /> : <IconWifiOff size={12} />}
-            <span className="trust-cell-label">talOS IPC</span>
-            <StatusBadge className="trust-badge-nt4" {...talosBadge} />
-            {talos?.node_name && (
-              <span className="trust-cell-mono trust-nt4-addr">
-                {talos.node_name}
-              </span>
-            )}
-          </div>
-        ) : (
-          <div
-            className="trust-cell trust-cell-nt4"
-            title={
-              nt4
+              : nt4
                 ? `NT4 ${nt4.resolved_address || '—'}${nt4.team_number > 0 ? ` · Team ${nt4.team_number}` : ''}`
                 : undefined
-            }
-          >
-            {nt4?.connected ? <IconWifi size={12} /> : <IconWifiOff size={12} />}
-            <span className="trust-cell-label">NT4</span>
-            <StatusBadge className="trust-badge-nt4" {...ntStatus} />
-            {nt4?.enabled && nt4.resolved_address && (
-              <span className="trust-cell-mono trust-nt4-addr">
-                {nt4.resolved_address}
-              </span>
-            )}
+          }
+        >
+          <span className="trust-cell-label">{isTalos ? 'talOS IPC' : 'NT4'}</span>
+          <StatusBadge className="trust-badge-nt4" {...(isTalos ? talosBadge : ntStatus)} />
+        </div>
+        {robotAddress && (
+          <div className="trust-cell trust-cell-address" title={robotAddress}>
+            <span className="trust-cell-label">{isTalos ? 'Node' : 'Robot address'}</span>
+            <span className="trust-cell-mono trust-nt4-addr">{robotAddress}</span>
           </div>
         )}
 
         {/* Clock Sync */}
         <div
           className="trust-cell trust-cell-clock"
-          data-severity={clockSev}
           title={
             isTalos
               ? `Host monotonic clock (shared talOS IPC)${
@@ -666,7 +618,6 @@ export function TrustSafetyHeader({
                 : undefined
           }
         >
-          <IconClock size={12} />
           <span className="trust-cell-label">Clock</span>
           <StatusBadge
             className="trust-badge-clock"
@@ -693,7 +644,6 @@ export function TrustSafetyHeader({
                 : field.name
             }
           >
-            <IconMap size={12} />
             <span className="trust-cell-label">Field</span>
             <span className="trust-cell-mono trust-field-name">
               {field.name}
@@ -710,9 +660,34 @@ export function TrustSafetyHeader({
         >
           {issueCount > 0 && <IconAlertTriangle size={14} />}
           Diagnostics{issueCount > 0 ? ` (${issueCount})` : ''}
-          <span aria-hidden="true">{expanded ? '▴' : '▾'}</span>
         </button>
       </div>
+      {(source === 'Demo' || source === 'Simulation') && (
+        <div className="source-indicator" role="status">
+          <StatusBadge
+            className="trust-badge-demo"
+            severity={source === 'Simulation' && !simPoseActive ? 'warn' : 'primary'}
+            title={
+              source === 'Simulation'
+                ? isTalos
+                  ? 'SIMULATED (--sim) · Synthetic cameras via talOS IPC'
+                  : 'SIMULATED (--sim) · Synthetic cameras'
+                : 'SIMULATED (--demo) · Synthetic cameras'
+            }
+            label={
+              source === 'Demo'
+                ? 'Demo · Synthetic cameras'
+                : simPoseActive
+                  ? isTalos
+                    ? 'Simulation · Sim Pose (talOS IPC)'
+                    : 'Simulation · Sim Pose (Robot NT4)'
+                  : isTalos
+                    ? 'Simulation · Waiting for chassis pose'
+                    : 'Simulation · Waiting for robot pose'
+            }
+          />
+        </div>
+      )}
       <div id={diagnosticsId} hidden={!expanded}>
         {/* talOS IPC Offline / Sim Waiting Warning Banner */}
         {isTalos && talosIssue && (
@@ -914,9 +889,10 @@ export function TrustSafetyHeader({
         </div>
       )}
 
-      {/* Error Toast/Banner (e.g. HTTP 423 Locked, 403 Unlock Rejected, or validation error) */}
+      {/* Non-flow error toast (e.g. HTTP 423 Locked, 403 Unlock Rejected, or API validation error)
+          Positioned out of header document flow so transient errors never resize the camera workspace. */}
       {lastError && !unlockDialogOpen && (
-        <div className="global-banner global-banner-fault" role="alert">
+        <div className="global-error-toast" role="alert">
           <div className="banner-lead">
             <IconXOctagon size={14} />
             <span>{lastError}</span>

@@ -228,7 +228,7 @@ function makeTestCamera(rollDeg: number): CameraState {
     active_calibration_key: '1280x720',
     calibrations: {},
     calibration_session: {
-      active: true,
+      active: false,
       resolution_key: '1280x720',
       samples_captured: 3,
       min_samples: 10,
@@ -373,18 +373,100 @@ describe('cameraCanvas 180° extrinsics orientation (R2)', () => {
     expect(objPill!.x).toBeCloseTo(1150, 0);
     expect(objPill!.y).toBeCloseTo(568.5, 0);
 
-    // 3x3 calibration grid cell (r=0, c=0, count=4 -> "OK (4)") rotated to bottom-right (c=2, r=2)
-    // Center of bottom-right cell in 1280x720 = (1280 * 5/6, 720 * 5/6) = (1066.7, 600)
-    const calOk = mock.texts.find((t) => t.text === 'OK (4)');
-    expect(calOk).toBeDefined();
-    expect(calOk!.x).toBeCloseTo((1280 * 5) / 6, 1);
-    // Note: drawPill may nudge vertically if overlapping tagPill at y=590, so check bottom-right quadrant
-    expect(calOk!.x).toBeGreaterThan(850);
-    expect(calOk!.y).toBeGreaterThan(480);
-
-    // Screen-space CALIBRATING bottom bar and IDENTIFYING pill remain unrotated
-    expect(mock.texts.some((t) => t.text.startsWith('CALIBRATING'))).toBe(true);
+    // Screen-space IDENTIFYING pill remains unrotated
     expect(mock.texts.some((t) => t.text.startsWith('IDENTIFYING:'))).toBe(true);
+  });
+
+  it('renders clean active calibration coverage grid across 0°/90°/180°/270°, suppresses unrelated clutter, and preserves critical camera faults', () => {
+    for (const [rollDeg, expectedRot, expQuad] of [
+      // Sensor cell (0,0) has 4 samples -> maps to display cell (0,0)=TL at 0°, (0,2)=TR at 90°, (2,2)=BR at 180°, (2,0)=BL at 270°
+      [0, 0, {minX: 0, maxX: 0.4, minY: 0, maxY: 0.4}],
+      [90, 90, {minX: 0.6, maxX: 1.0, minY: 0, maxY: 0.4}],
+      [180, 180, {minX: 0.6, maxX: 1.0, minY: 0.6, maxY: 1.0}],
+      [-90, 270, {minX: 0, maxX: 0.4, minY: 0.6, maxY: 1.0}],
+    ] as const) {
+      const cam = makeTestCamera(rollDeg);
+      cam.identify_active = false;
+      cam.calibrated_for_resolution = false;
+      cam.latest_result!.unknown_tag_ids = [99];
+      cam.calibration_session = {
+        ...cam.calibration_session,
+        active: true,
+        coverage_grid: [4, 1, 0, 0, 0, 0, 0, 0, 0],
+        board_spec: {
+          board_type: 'checkerboard',
+          cols: 9,
+          rows: 6,
+          tag_size_m: 0.024,
+          tag_spacing_ratio: 0,
+          first_tag_id: 0,
+          square_size_m: 0.024,
+        },
+      };
+
+      const mock = createMockCanvasContext(1280, 720);
+      renderCameraCanvas(
+        mock.ctx,
+        undefined,
+        cam,
+        {...DEFAULT_OVERLAYS, frameAgeMs: 12},
+        1012,
+      );
+
+      // All canvas text remains upright
+      for (const t of mock.texts) {
+        expect(t.rotationRad).toBe(0);
+      }
+
+      // Corner checkmarks (✓ 4 for extra, ✓ for 1-sample required coverage) are drawn in the rotated cell quadrant
+      const vr = computeFitRect(1280, 720, 1280, 720, expectedRot);
+      const extraMark = mock.texts.find((t) => t.text === '✓ 4');
+      expect(extraMark).toBeDefined();
+      const normX = (extraMark!.x - vr.x) / vr.w;
+      const normY = (extraMark!.y - vr.y) / vr.h;
+      expect(normX).toBeGreaterThanOrEqual(expQuad.minX);
+      expect(normX).toBeLessThanOrEqual(expQuad.maxX);
+      expect(normY).toBeGreaterThanOrEqual(expQuad.minY);
+      expect(normY).toBeLessThanOrEqual(expQuad.maxY);
+      expect(mock.texts.some((t) => t.text === '✓')).toBe(true);
+
+      // Opaque bottom CALIBRATING bar and unrelated object/tag/pose clutter are suppressed during calibration
+      expect(mock.texts.some((t) => t.text.startsWith('CALIBRATING'))).toBe(false);
+      expect(mock.texts.some((t) => t.text.includes('Fuel'))).toBe(false);
+      expect(mock.texts.some((t) => t.text.includes('#7'))).toBe(false);
+      expect(mock.texts.some((t) => t.text.includes('UNCALIBRATED'))).toBe(false);
+      expect(mock.texts.some((t) => t.text.includes('WRONG FIELD LAYOUT'))).toBe(false);
+    }
+
+    // Critical camera health warnings MUST still render immediately during active calibration
+    const staleCam = makeTestCamera(0);
+    staleCam.identify_active = false;
+    staleCam.status = 'stale';
+    staleCam.calibration_session.active = true;
+    const staleMock = createMockCanvasContext(1280, 720);
+    renderCameraCanvas(
+      staleMock.ctx,
+      undefined,
+      staleCam,
+      {...DEFAULT_OVERLAYS, frameAgeMs: 1200},
+      2000,
+    );
+    expect(staleMock.texts.some((t) => t.text.includes('STALE / FROZEN'))).toBe(true);
+
+    const unpluggedCam = makeTestCamera(0);
+    unpluggedCam.identify_active = false;
+    unpluggedCam.os_fault = 'bus_dropped';
+    unpluggedCam.status = 'disconnected';
+    unpluggedCam.calibration_session.active = true;
+    const unpluggedMock = createMockCanvasContext(1280, 720);
+    renderCameraCanvas(
+      unpluggedMock.ctx,
+      undefined,
+      unpluggedCam,
+      {...DEFAULT_OVERLAYS, frameAgeMs: 12},
+      1012,
+    );
+    expect(unpluggedMock.texts.some((t) => t.text.includes('UNPLUGGED / BUS DROP'))).toBe(true);
   });
 
   it('keeps tag labels compact until selected and reveals selected corner indices', () => {

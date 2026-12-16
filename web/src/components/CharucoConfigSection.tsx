@@ -174,10 +174,10 @@ export function CharucoConfigSection({
 
   return (
     <div className="stack-sm">
-      <div className="grid-2">
+      <div className="cal-preset-paper-row">
         <div className="field-group">
           <span className="field-label">Normal Paper Presets</span>
-          <div className="row-wrap">
+          <div className="cal-preset-list">
             {CHARUCO_UI_PRESETS.map((preset) => {
               const presetSqMm = Number((preset.square_size_m * MM_PER_M).toFixed(2));
               const presetMkMm = Number((preset.marker_size_m * MM_PER_M).toFixed(2));
@@ -225,10 +225,11 @@ export function CharucoConfigSection({
             <option value="letter">{CHARUCO_PAPERS.letter.label}</option>
             <option value="a4">{CHARUCO_PAPERS.a4.label}</option>
           </select>
+          <span className="field-hint">Print at 100% scale</span>
         </div>
       </div>
 
-      <div className="grid-3">
+      <div className="grid-2">
         <div className="field-group">
           <label htmlFor={colsId} className="field-label">
             Squares X
@@ -264,31 +265,33 @@ export function CharucoConfigSection({
             onChange={(e) => onChangeRows(e.target.value)}
           />
         </div>
+      </div>
 
-        <div className="field-group">
+      <div className="field-group">
+        <div className="field-label-group">
           <label htmlFor={dictId} className="field-label">
             Dictionary
           </label>
           <span className="field-hint mono">
             {markerCount} / {dictSpec.markerCount} markers
           </span>
-          <select
-            id={dictId}
-            className="field-select"
-            value={dictionary}
-            disabled={inputsDisabled}
-            onChange={(e) => onChangeDictionary(e.target.value as ArucoDictionaryId)}
-          >
-            {ARUCO_DICTIONARY_IDS.map((id) => {
-              const d = ARUCO_DICTIONARIES[id];
-              return (
-                <option key={id} value={id}>
-                  {d.opencvName} ({d.label})
-                </option>
-              );
-            })}
-          </select>
         </div>
+        <select
+          id={dictId}
+          className="field-select"
+          value={dictionary}
+          disabled={inputsDisabled}
+          onChange={(e) => onChangeDictionary(e.target.value as ArucoDictionaryId)}
+        >
+          {ARUCO_DICTIONARY_IDS.map((id) => {
+            const d = ARUCO_DICTIONARIES[id];
+            return (
+              <option key={id} value={id}>
+                {d.opencvName} · {d.label}
+              </option>
+            );
+          })}
+        </select>
       </div>
 
       <div className="grid-2">
@@ -297,8 +300,8 @@ export function CharucoConfigSection({
             Square Size (mm)
           </label>
           <span className="field-hint mono">
-            {parsedSquareM.toFixed(4)} m · {(parsedCols * parsedSquareMm).toFixed(1)}×
-            {(parsedRows * parsedSquareMm).toFixed(1)} mm
+            {parsedSquareM.toFixed(4)} m · {Math.round(parsedCols * parsedSquareMm)}×
+            {Math.round(parsedRows * parsedSquareMm)} mm
           </span>
           <input
             id={squareSizeId}
@@ -318,7 +321,7 @@ export function CharucoConfigSection({
             Marker Size (mm)
           </label>
           <span className="field-hint mono">
-            {parsedMarkerM.toFixed(5)} m ({markerRatio.toFixed(2)}× square)
+            {parsedMarkerM.toFixed(4)} m ({markerRatio.toFixed(2)}×)
           </span>
           <input
             id={markerSizeId}

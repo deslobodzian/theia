@@ -263,6 +263,7 @@ export const ImportConfigDialog = memo(function ImportConfigDialog({
   const textAreaId = useId();
 
   const [jsonText, setJsonText] = useState('');
+  const [selectedFileName, setSelectedFileName] = useState('');
   const [parseError, setParseError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -271,6 +272,7 @@ export const ImportConfigDialog = memo(function ImportConfigDialog({
     if (!dlg) return;
     if (open && !dlg.open) {
       setParseError(null);
+      setSelectedFileName('');
       dlg.showModal();
     } else if (!open && dlg.open) {
       dlg.close();
@@ -290,6 +292,7 @@ export const ImportConfigDialog = memo(function ImportConfigDialog({
 
   async function handleFileChange(file: File | null) {
     if (!file) return;
+    setSelectedFileName(file.name);
     try {
       const text = await file.text();
       setJsonText(text);
@@ -340,17 +343,23 @@ export const ImportConfigDialog = memo(function ImportConfigDialog({
         </p>
 
         <div className="field-group">
-          <label htmlFor={fileInputId} className="field-label">
-            Choose config .json file
-          </label>
-          <input
-            id={fileInputId}
-            type="file"
-            accept=".json,application/json"
-            className="field-input"
-            disabled={disabled || busy}
-            onChange={(e) => void handleFileChange(e.target.files?.[0] ?? null)}
-          />
+          <span className="field-label">Choose config .json file</span>
+          <div className="file-picker-row">
+            <label className="file-picker-btn" htmlFor={fileInputId}>
+              <IconUpload size={14} />
+              <span>Choose JSON…</span>
+              <input
+                id={fileInputId}
+                type="file"
+                accept=".json,application/json"
+                disabled={disabled || busy}
+                onChange={(e) => void handleFileChange(e.target.files?.[0] ?? null)}
+              />
+            </label>
+            <span className="file-picker-name">
+              {selectedFileName || 'No file selected'}
+            </span>
+          </div>
         </div>
 
         <div className="field-group">

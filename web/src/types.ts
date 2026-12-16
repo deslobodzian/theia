@@ -56,7 +56,10 @@ export const HIGH_AMBIGUITY_RATIO_THRESHOLD = 0.2; // Single-tag IPPE ambiguity 
 export const MAX_EXTRINSIC_TRANSLATION_M = 20; // Sanity bound on robot-to-camera mount offsets (±20 m)
 export const CALIBRATION_GRID_DIM = 3; // 3x3 spatial coverage grid per axis
 export const CALIBRATION_GRID_CELLS = CALIBRATION_GRID_DIM * CALIBRATION_GRID_DIM; // 9 zones
-export const CALIBRATION_CELL_COVERED_SAMPLES = 2; // Samples per zone for full coverage
+export const CALIBRATION_CELL_REQUIRED_SAMPLES = 1; // Matches CalibrationSession::CellsCoveredLocked (c > 0)
+export const CALIBRATION_CELL_COVERED_SAMPLES = 2; // Optional extra depth per zone beyond required coverage
+export const CALIBRATION_MIN_CELLS_COVERED = 7; // Matches kDefaultMinCellsCovered in core/calibration_session.hpp
+export const CALIBRATION_MIN_SCALE_BUCKETS = 2; // Matches kMinScaleBucketsRequired in core/calibration_session.hpp
 
 // Traditional checkerboard calibration defaults & bounds (matches core/calibration_session.hpp).
 export const DEFAULT_CHECKERBOARD_COLS = 9; // Inner corners (10x7 squares, asymmetric)
@@ -434,6 +437,8 @@ export interface CalibrationSessionState {
   min_samples: number;
   /** Row-major 3x3 grid counts (length 9: [r0c0, r0c1, r0c2, r1c0, ...]). */
   coverage_grid: number[];
+  /** Number of 3x3 cells with >= 1 accepted sample (matches CalibrationSession::CellsCoveredLocked). */
+  cells_covered?: number;
   scale_buckets: CalibrationScaleBuckets;
   skew_diversity_ok: boolean;
   ready_to_solve: boolean;

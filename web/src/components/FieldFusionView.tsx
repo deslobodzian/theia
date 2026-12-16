@@ -408,32 +408,29 @@ export function FieldFusionView({
       <div className={matchView ? 'match-layout' : 'field-cockpit'}>
         {/* Left Primary Column: Proportional 2D Field Map */}
         <div className="panel panel-tight field-cockpit-map">
-          <div className="panel-header">
-            <div>
-              <h2 id={headingId} className="panel-heading">
-                {matchView ? 'Match View' : 'Field & Fusion'}
-              </h2>
-              <p className="field-hint">
+          <div className="field-cockpit-map-header">
+            <h2 id={headingId} className="panel-heading">
+              {matchView ? 'Match View' : 'Field & Fusion'}
+            </h2>
+            <p className="field-hint field-cockpit-map-meta">
+              <span>
                 <strong>{snapshot.field.name}</strong> ({snapshot.field.length_m.toFixed(2)} m &times;{' '}
                 {snapshot.field.width_m.toFixed(2)} m, {snapshot.field.tags.length} tags)
-                {!matchView && (fieldVersion || fieldShortHash) && (
-                  <>
-                    {' · '}
-                    <span
-                      className="badge badge-neutral mono"
-                      title={
-                        fieldFullSha
-                          ? `Field Layout SHA-256: ${fieldFullSha}`
-                          : undefined
-                      }
-                    >
-                      {fieldVersion ? `v${fieldVersion}` : 'layout'}
-                      {fieldShortHash ? ` · ${fieldShortHash}` : ''}
-                    </span>
-                  </>
-                )}
-              </p>
-            </div>
+              </span>
+              {!matchView && (fieldVersion || fieldShortHash) && (
+                <span
+                  className="badge badge-neutral mono"
+                  title={
+                    fieldFullSha
+                      ? `Field Layout SHA-256: ${fieldFullSha}`
+                      : undefined
+                  }
+                >
+                  {fieldVersion ? `v${fieldVersion}` : 'layout'}
+                  {fieldShortHash ? ` · ${fieldShortHash}` : ''}
+                </span>
+              )}
+            </p>
           </div>
 
           <div className="field-canvas-stage">

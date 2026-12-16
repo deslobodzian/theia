@@ -68,10 +68,10 @@ export function CheckerboardConfigSection({
 
   return (
     <div className="stack-sm">
-      <div className="grid-2">
+      <div className="cal-preset-paper-row">
         <div className="field-group">
           <span className="field-label">Normal Paper Presets</span>
-          <div className="row-wrap">
+          <div className="cal-preset-list">
             {CHECKERBOARD_PAPER_PRESETS.map((preset) => {
               const presetMm = Number((preset.squareSizeM * MM_PER_M).toFixed(1));
               const isCurrent =
@@ -114,10 +114,11 @@ export function CheckerboardConfigSection({
             <option value="letter">{CHECKERBOARD_PAPERS.letter.label}</option>
             <option value="a4">{CHECKERBOARD_PAPERS.a4.label}</option>
           </select>
+          <span className="field-hint">Print at 100% scale</span>
         </div>
       </div>
 
-      <div className="grid-3">
+      <div className="grid-2">
         <div className="field-group">
           <label htmlFor={cbColsId} className="field-label">
             Inner Corners (Cols)
@@ -153,27 +154,29 @@ export function CheckerboardConfigSection({
             onChange={(e) => onChangeRows(e.target.value)}
           />
         </div>
+      </div>
 
-        <div className="field-group">
+      <div className="field-group">
+        <div className="field-label-group">
           <label htmlFor={cbSquareSizeId} className="field-label">
             Square Size (mm)
           </label>
           <span className="field-hint mono">
-            {parsedSquareM.toFixed(4)} m · {paperFit.boardWidthMm.toFixed(1)}×
-            {paperFit.boardHeightMm.toFixed(1)} mm
+            {parsedSquareM.toFixed(4)} m · {Math.round(paperFit.boardWidthMm)}×
+            {Math.round(paperFit.boardHeightMm)} mm
           </span>
-          <input
-            id={cbSquareSizeId}
-            type="number"
-            min={MIN_CHECKERBOARD_SQUARE_SIZE_MM}
-            max={MAX_CHECKERBOARD_SQUARE_SIZE_MM}
-            step={CHECKERBOARD_SQUARE_SIZE_STEP_MM}
-            className="field-input field-input-mono"
-            value={squareSizeMm}
-            disabled={inputsDisabled}
-            onChange={(e) => onChangeSquareSizeMm(e.target.value)}
-          />
         </div>
+        <input
+          id={cbSquareSizeId}
+          type="number"
+          min={MIN_CHECKERBOARD_SQUARE_SIZE_MM}
+          max={MAX_CHECKERBOARD_SQUARE_SIZE_MM}
+          step={CHECKERBOARD_SQUARE_SIZE_STEP_MM}
+          className="field-input field-input-mono"
+          value={squareSizeMm}
+          disabled={inputsDisabled}
+          onChange={(e) => onChangeSquareSizeMm(e.target.value)}
+        />
       </div>
 
       <div className="row-wrap">

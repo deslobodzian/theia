@@ -395,9 +395,7 @@ export function App() {
     [store],
   );
   const handleCalibrateCapture = useCallback(
-    async (k: string) => {
-      await store.calibrateCapture(k);
-    },
+    async (k: string) => store.calibrateCapture(k),
     [store],
   );
   const handleCalibrateSolve = useCallback(

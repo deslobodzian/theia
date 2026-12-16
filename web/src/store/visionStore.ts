@@ -1,5 +1,9 @@
 import {useSyncExternalStore} from 'react';
 import {
+  classifyCalibrationCaptureError,
+  type CalibrationRejectionKind,
+} from '../components/calibrationGuidance';
+import {
   LiveVisionTransport,
   TransportError,
   type LiveTransportOptions,
@@ -114,6 +118,17 @@ export interface VisionUiState {
   isMatchLocked: boolean;
   /** Monotonic counter bumped on throttled telemetry refresh or immediate state change */
   revision: number;
+}
+
+export interface CalibrationCaptureOutcome {
+  accepted: boolean;
+  snapshot: AppSnapshot | null;
+  /** Concise local feedback for routine rejections (never pushed to global header). */
+  rejectionMessage: string | null;
+  /** Stable rejection kind so identical retries keep one calm local notice without re-announcing. */
+  rejectionKind: CalibrationRejectionKind | null;
+  /** True when the failure is a blocking fault (Match Lock, disconnect, resolution mismatch). */
+  blocking: boolean;
 }
 
 export interface VisionStoreOptions {
@@ -1047,8 +1062,41 @@ export class VisionStore {
     return this.runAction((t) => t.calibrateStart(stableKey, opts));
   }
 
-  calibrateCapture(stableKey: string): Promise<AppSnapshot | null> {
-    return this.runAction((t) => t.calibrateCapture(stableKey));
+  async calibrateCapture(stableKey: string): Promise<CalibrationCaptureOutcome> {
+    if (!this.transport) {
+      const err = new Error('Vision transport is not started.');
+      this.recordError(err);
+      return {
+        accepted: false,
+        snapshot: null,
+        rejectionMessage: err.message,
+        rejectionKind: null,
+        blocking: true,
+      };
+    }
+    try {
+      const snap = await this.transport.calibrateCapture(stableKey);
+      this.clearError();
+      return {
+        accepted: true,
+        snapshot: snap,
+        rejectionMessage: null,
+        rejectionKind: null,
+        blocking: false,
+      };
+    } catch (err) {
+      const classified = classifyCalibrationCaptureError(err);
+      if (classified.blocking) {
+        this.recordError(err);
+      }
+      return {
+        accepted: false,
+        snapshot: null,
+        rejectionMessage: classified.message,
+        rejectionKind: classified.kind,
+        blocking: classified.blocking,
+      };
+    }
   }
 
   calibrateSolve(stableKey: string): Promise<AppSnapshot | null> {

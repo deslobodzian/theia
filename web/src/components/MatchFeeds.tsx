@@ -34,7 +34,8 @@ function MatchFeedCard({
           <StatusBadge severity={status.severity} label={status.label} />
         ) : (
           <span className="mono match-feed-fps">
-            {cam.actual_fps.toFixed(1)} fps · {cam.visible_tag_count} tags
+            {cam.actual_fps.toFixed(1)} fps · {cam.visible_tag_count}{' '}
+            {cam.visible_tag_count === 1 ? 'tag' : 'tags'}
           </span>
         )}
       </div>

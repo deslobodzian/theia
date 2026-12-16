@@ -148,7 +148,9 @@ export const RecordingsView = memo(function RecordingsView({
             <h2 id={headingId} className="panel-heading">
               Recorded Frame Snapshots
             </h2>
-            <span className="badge badge-neutral">{entries.length} snapshots</span>
+            <span className="badge badge-neutral">
+              {entries.length} {entries.length === 1 ? 'snapshot' : 'snapshots'}
+            </span>
           </div>
           <span className="field-hint mono">Directory: {dirPath}</span>
         </div>
@@ -179,7 +181,9 @@ export const RecordingsView = memo(function RecordingsView({
                       ? 'meter-fill-warn'
                       : ''
                 }`}
-                style={{inlineSize: `${diskPct.toFixed(1)}%`}}
+                style={{
+                  inlineSize: `${bytesUsed > 0 ? Math.max(2, diskPct).toFixed(1) : '0.0'}%`,
+                }}
               />
             </div>
           </div>
@@ -301,7 +305,7 @@ export const RecordingsView = memo(function RecordingsView({
                   </div>
                 )}
 
-                <div className="grid-2">
+                <div className="grid-2 recordings-meta-grid">
                   <div className="stack-sm">
                     <h3 className="section-subheading">Detector Metadata</h3>
                     <pre className="code-snippet">

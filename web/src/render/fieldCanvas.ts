@@ -90,10 +90,12 @@ const ORIGIN_ARROW_SCALE_M = 0.75;
 const MIN_ORIGIN_ARROW_PX = 20;
 const MAX_ORIGIN_ARROW_PX = 34;
 const FOOTER_BASELINE_OFFSET_PX = 13;
-const FOOTER_LEGEND_MIN_CANVAS_WIDTH_PX = 420;
+const FOOTER_LEGEND_MIN_CANVAS_WIDTH_PX = 360;
+const FOOTER_COMPACT_CAPTION_WIDTH_PX = 680;
 // Reserve space between the caption and the leftmost camera marker.
 const LEGEND_MARKER_OFFSET_PX = 10;
 const LEGEND_ITEM_GAP_PX = 16;
+const LEGEND_ITEM_COMPACT_GAP_PX = 10;
 const TAG_HALO_LINE_WIDTH_PRIORITY_PX = 3.2;
 const TAG_HALO_LINE_WIDTH_UNSEEN_PX = 2.6;
 const TAG_HALO_LINE_WIDTH_GRAPHIC_PRIORITY_PX = 3.6;
@@ -1367,40 +1369,78 @@ export function renderFieldCanvas(
   ctx.lineWidth = 1.25;
   ctx.stroke();
 
-  // Explicit origin convention caption in bottom bar
+  // Explicit origin convention caption + active camera legend in bottom bar
   const footerY = ch - FOOTER_BASELINE_OFFSET_PX;
-  ctx.font = `600 11px ${SANS_FONT}`;
-  ctx.fillStyle = pal.inkSecondary;
-  ctx.textAlign = 'left';
-  ctx.textBaseline = 'middle';
-  const originCaption = isCenterOrigin
-    ? '2027 Center origin: +X toward Blue, +Y left, +Z up'
-    : 'Blue Wall origin (legacy): +X toward Red, +Y left, +Z up';
-  ctx.fillText(originCaption, marginLeft, footerY);
-  const captionEnd = marginLeft + ctx.measureText(originCaption).width;
-
-  // Right-aligned compact camera shape+color legend in bottom bar
+  const compactFooter = cw < FOOTER_COMPACT_CAPTION_WIDTH_PX;
+  const activeLegendCams: Array<{index: number; cam: CameraState}> = [];
   if (cameras.length > 0 && cw >= FOOTER_LEGEND_MIN_CANVAS_WIDTH_PX) {
-    ctx.font = `600 10px ${MONO_FONT}`;
-    let cursorX = cw - marginRight;
-    for (let i = cameras.length - 1; i >= 0; i--) {
+    for (let i = 0; i < cameras.length; i++) {
       const cam = cameras[i];
       // Keep original indices so shapes and colors still match the pose table.
       if (!cam.enabled || cam.persisted_offline || cam.status === 'disconnected') continue;
-      const style = getCameraVisualIdentity(i);
+      activeLegendCams.push({index: i, cam});
+    }
+  }
+
+  const legendGap = compactFooter ? LEGEND_ITEM_COMPACT_GAP_PX : LEGEND_ITEM_GAP_PX;
+  ctx.font = `600 10px ${MONO_FONT}`;
+  let legendTotalW = 0;
+  for (let idx = 0; idx < activeLegendCams.length; idx++) {
+    const tw = ctx.measureText(activeLegendCams[idx].cam.name).width;
+    legendTotalW += tw + LEGEND_MARKER_OFFSET_PX + 6 + (idx > 0 ? legendGap : 0);
+  }
+
+  const fullCaption = isCenterOrigin
+    ? '2027 Center origin: +X toward Blue, +Y left, +Z up'
+    : 'Blue Wall origin (legacy): +X toward Red, +Y left, +Z up';
+  const shortCaption = isCenterOrigin
+    ? '2027 Origin: +X Blue, +Y Left'
+    : 'Blue Origin: +X Red, +Y Left';
+
+  ctx.font = `600 ${compactFooter ? 10 : 11}px ${SANS_FONT}`;
+  const fullCaptionW = ctx.measureText(fullCaption).width;
+  const shortCaptionW = ctx.measureText(shortCaption).width;
+  const availCaptionW = cw - marginLeft - marginRight - (legendTotalW > 0 ? legendTotalW + 12 : 0);
+
+  let chosenCaption = '';
+  if (!compactFooter && fullCaptionW <= availCaptionW) {
+    chosenCaption = fullCaption;
+  } else if (shortCaptionW <= availCaptionW) {
+    chosenCaption = shortCaption;
+  } else if (legendTotalW === 0) {
+    chosenCaption = compactFooter ? shortCaption : fullCaption;
+  }
+
+  let captionEnd = marginLeft;
+  if (chosenCaption) {
+    ctx.fillStyle = pal.inkSecondary;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(chosenCaption, marginLeft, footerY);
+    captionEnd = marginLeft + ctx.measureText(chosenCaption).width + 8;
+  }
+
+  // Right-aligned compact camera shape+color legend in bottom bar (all enabled cameras prioritized)
+  if (activeLegendCams.length > 0) {
+    ctx.font = `600 10px ${MONO_FONT}`;
+    let cursorX = cw - marginRight;
+    for (let idx = activeLegendCams.length - 1; idx >= 0; idx--) {
+      const {index: camIdx, cam} = activeLegendCams[idx];
+      const style = getCameraVisualIdentity(camIdx);
       const color = isDark ? style.colorDark : style.colorLight;
       const label = cam.name;
       const tw = ctx.measureText(label).width;
-      if (cursorX - tw - LEGEND_MARKER_OFFSET_PX - LEGEND_ITEM_GAP_PX < captionEnd) break;
+      if (cursorX - tw - LEGEND_MARKER_OFFSET_PX - 6 < captionEnd) break;
       cursorX -= tw;
       ctx.fillStyle = pal.inkPrimary;
       ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
       ctx.fillText(label, cursorX, footerY);
       cursorX -= LEGEND_MARKER_OFFSET_PX;
       drawMarkerShape(ctx, style.shape, cursorX, footerY, 4.5);
       ctx.fillStyle = color;
       ctx.fill();
-      cursorX -= LEGEND_ITEM_GAP_PX;
+      cursorX -= legendGap;
     }
   }
   ctx.restore();

@@ -11,8 +11,12 @@ import {
 } from './telemetryStatus';
 import {
   ALERT_HOLD_MS,
+  BOARD_DETECTION_ACQUIRE_DEBOUNCE_MS,
+  BOARD_DETECTION_LOSS_HOLD_MS,
+  createBoardDetectionHysteresisState,
   mergeAndSortLiveTags,
   stabilizeAlerts,
+  stabilizeBoardDetection,
   TAG_ROW_HOLD_MS,
   type HeldAlertEntry,
   type HeldTagEntry,
@@ -249,5 +253,58 @@ describe('uiStability anti-flicker primitives', () => {
         'live',
       ),
     ).toBe('Simulation');
+  });
+
+  it('stabilizes calibration board detection across brief dropouts, sustained loss, noise spikes, and resets', () => {
+    const state = createBoardDetectionHysteresisState();
+
+    // 1. Initializes immediately on mount/session start without debounce delay
+    const init = stabilizeBoardDetection(true, state, 1000);
+    expect(init).toEqual({displayedDetected: true, nextUpdateMs: null});
+
+    // 2. Brief board dropout (< BOARD_DETECTION_LOSS_HOLD_MS) holds detected state cleanly
+    const drop1 = stabilizeBoardDetection(false, state, 1100);
+    expect(drop1.displayedDetected).toBe(true);
+    expect(drop1.nextUpdateMs).toBe(BOARD_DETECTION_LOSS_HOLD_MS);
+
+    const drop2 = stabilizeBoardDetection(false, state, 1400);
+    expect(drop2.displayedDetected).toBe(true);
+    expect(drop2.nextUpdateMs).toBe(BOARD_DETECTION_LOSS_HOLD_MS - 300);
+
+    // 3. Recovery before threshold cancels pending loss without ever flashing searching
+    const recovered = stabilizeBoardDetection(true, state, 1450);
+    expect(recovered).toEqual({displayedDetected: true, nextUpdateMs: null});
+
+    // 4. Sustained loss >= BOARD_DETECTION_LOSS_HOLD_MS switches to searching
+    stabilizeBoardDetection(false, state, 2000);
+    const sustained = stabilizeBoardDetection(
+      false,
+      state,
+      2000 + BOARD_DETECTION_LOSS_HOLD_MS,
+    );
+    expect(sustained).toEqual({displayedDetected: false, nextUpdateMs: null});
+
+    // 5. Brief 1-frame acquire spike (< BOARD_DETECTION_ACQUIRE_DEBOUNCE_MS) is filtered out
+    const spike = stabilizeBoardDetection(true, state, 2600);
+    expect(spike.displayedDetected).toBe(false);
+    expect(spike.nextUpdateMs).toBe(BOARD_DETECTION_ACQUIRE_DEBOUNCE_MS);
+    const backToMissing = stabilizeBoardDetection(false, state, 2650);
+    expect(backToMissing).toEqual({displayedDetected: false, nextUpdateMs: null});
+
+    // 6. Sustained detection >= BOARD_DETECTION_ACQUIRE_DEBOUNCE_MS acquires cleanly
+    stabilizeBoardDetection(true, state, 3000);
+    const acquired = stabilizeBoardDetection(
+      true,
+      state,
+      3000 + BOARD_DETECTION_ACQUIRE_DEBOUNCE_MS,
+    );
+    expect(acquired).toEqual({displayedDetected: true, nextUpdateMs: null});
+
+    // 7. Reset state (simulating camera/session switch) reflects raw state immediately
+    const resetState = createBoardDetectionHysteresisState();
+    expect(stabilizeBoardDetection(false, resetState, 4000)).toEqual({
+      displayedDetected: false,
+      nextUpdateMs: null,
+    });
   });
 });

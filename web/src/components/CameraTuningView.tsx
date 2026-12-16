@@ -6,7 +6,7 @@ import {
   syncCanvasBackingStore,
   type CanvasLogicalSize,
 } from '../render/canvasMetrics';
-import type {VisionStore} from '../store/visionStore';
+import type {CalibrationCaptureOutcome, VisionStore} from '../store/visionStore';
 import {
   DEFAULT_BANDWIDTH_CAP_KBPS,
   STALE_FRAME_THRESHOLD_MS,
@@ -82,7 +82,7 @@ interface CameraTuningViewProps {
   onCaptureSnapshot: (stableKey: string) => Promise<void>;
   onOpenCopyDialog: () => void;
   onCalibrateStart: (stableKey: string, opts?: CalibrationStartRequest) => Promise<void>;
-  onCalibrateCapture: (stableKey: string) => Promise<void>;
+  onCalibrateCapture: (stableKey: string) => Promise<CalibrationCaptureOutcome | void>;
   onCalibrateSolve: (stableKey: string) => Promise<void>;
   onCalibrateCancel: (stableKey: string) => Promise<void>;
   onCalibrateDeleteSample: (stableKey: string, sampleId: number) => Promise<void>;
@@ -130,11 +130,19 @@ export function CameraTuningView({
   const [fullscreen, setFullscreen] = useState(false);
   const [alertsCollapsed, setAlertsCollapsed] = useState(false);
   const stageRef = useRef<HTMLDivElement>(null);
+  const drawerBodyRef = useRef<HTMLDivElement | null>(null);
 
   // Reset manual alert-overlay collapse when switching cameras.
   useEffect(() => {
     setAlertsCollapsed(false);
   }, [camera?.stable_key]);
+
+  // Reset drawer scroll position when switching tabs or cameras so top headers are never sliced.
+  useEffect(() => {
+    if (drawerBodyRef.current) {
+      drawerBodyRef.current.scrollTop = 0;
+    }
+  }, [activeTab, camera?.stable_key]);
 
   useEffect(() => {
     const sync = () => setFullscreen(Boolean(document.fullscreenElement));
@@ -410,8 +418,23 @@ export function CameraTuningView({
   const feedback = camera
     ? getCameraFeedback(camera, liveAgeMs, snapshot.field.name, activeStaleThresholdMs)
     : null;
+  const isCalibratingCamera = Boolean(camera?.calibration_session.active);
+  // During active calibration, suppress non-critical pose/calibration reminders on the video
+  // overlay so the board and corners stay clear while keeping all camera health faults immediate.
+  const rawViewportAlerts = feedback
+    ? isCalibratingCamera
+      ? feedback.alerts.filter(
+          (a) =>
+            a.id !== 'uncalibrated' &&
+            a.id !== 'unknown_tags' &&
+            a.id !== 'high_ambiguity' &&
+            a.id !== 'high_ambiguity_warning' &&
+            a.id !== 'extrinsics_invalid',
+        )
+      : feedback.alerts
+    : [];
   const visibleAlerts = useStabilizedAlerts(
-    feedback?.alerts ?? [],
+    rawViewportAlerts,
     camera?.stable_key ?? '',
   );
 
@@ -631,7 +654,7 @@ export function CameraTuningView({
                   <StatusBadge {...poseTrust} />
                 </div>
                 <span className="metric-sub">
-                  {camera.visible_tag_count} valid tag(s)
+                  {camera.visible_tag_count} valid {camera.visible_tag_count === 1 ? 'tag' : 'tags'}
                 </span>
               </div>
             </div>
@@ -703,7 +726,7 @@ export function CameraTuningView({
             })}
           </div>
 
-          <div className="tuning-drawer-body">
+          <div ref={drawerBodyRef} className="tuning-drawer-body">
             <div
               id="tabpanel-capture"
               role="tabpanel"
@@ -781,14 +804,14 @@ export function CameraTuningView({
             </div>
           </div>
         </aside>
-      </div>
 
-      {/* Live Detected Tags Table below the viewport-locked tuning workspace */}
-      <TagsTable
-        camera={camera}
-        selectedTagId={selectedTagId}
-        onSelectTag={onSelectTag}
-      />
+        {/* Live Detected Tags Table docked under the camera stage on desktop (zero outer scroll) */}
+        <TagsTable
+          camera={camera}
+          selectedTagId={selectedTagId}
+          onSelectTag={onSelectTag}
+        />
+      </div>
     </section>
   );
 }

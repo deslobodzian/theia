@@ -1,5 +1,9 @@
 import {describe, expect, it, vi} from 'vitest';
-import type {VisionTransport, VisionTransportCallbacks} from '../protocol/visionClient';
+import {
+  TransportError,
+  type VisionTransport,
+  type VisionTransportCallbacks,
+} from '../protocol/visionClient';
 import {createVisionStore} from './visionStore';
 import {
   STALE_FRAME_THRESHOLD_MS,
@@ -689,6 +693,89 @@ describe('VisionStore non-ratcheting frame age & replay isolation', () => {
       expect(store.staleThresholdMsForCamera('cam-b')).toBe(THUMB_STALE_THRESHOLD_MS);
       dummy.callbacks()!.onConnectionChange('reconnecting');
       expect(store.staleThresholdMsForCamera('cam-b')).toBe(STALE_FRAME_THRESHOLD_MS);
+    } finally {
+      store.stop();
+    }
+  });
+
+  it('keeps routine calibration duplicate-pose rejections local without touching global lastError while surfacing blocking faults immediately', async () => {
+    const snap = makeSnapshot([makeCamera('cam-a')]);
+    let behavior: 'duplicate' | 'locked' | 'server_error' | 'ok' = 'duplicate';
+    const transport = {
+      mode: 'live',
+      start(c: VisionTransportCallbacks) {
+        c.onConnectionChange('connected');
+      },
+      stop() {},
+      setStreamSelection() {},
+      async calibrateCapture() {
+        if (behavior === 'duplicate') {
+          throw new TransportError(
+            400,
+            'board pose is too similar to an existing sample; move or tilt the board before capturing',
+          );
+        }
+        if (behavior === 'locked') {
+          throw new TransportError(423, 'Match Lock is active', true);
+        }
+        if (behavior === 'server_error') {
+          throw new TransportError(500, 'Internal solver error');
+        }
+        return snap;
+      },
+    } as unknown as VisionTransport;
+
+    const store = createVisionStore({
+      initialMode: 'live',
+      uiThrottleMs: 0,
+      createLiveTransport: () => transport,
+    });
+    store.start();
+    try {
+      let notifications = 0;
+      const unsub = store.subscribe(() => {
+        notifications += 1;
+      });
+
+      // Repeated duplicate-pose rejections MUST NOT touch global lastError or churn header notifications
+      for (let i = 0; i < 3; i++) {
+        const res = await store.calibrateCapture('cam-a');
+        expect(res.accepted).toBe(false);
+        expect(res.blocking).toBe(false);
+        expect(res.rejectionKind).toBe('duplicate_pose');
+        expect(res.rejectionMessage).toContain('Move or tilt');
+        expect(store.getUiState().lastError).toBeNull();
+      }
+      expect(notifications).toBe(0);
+
+      // Blocking Match Lock fault surfaces immediately to global lastError
+      behavior = 'locked';
+      const lockedRes = await store.calibrateCapture('cam-a');
+      expect(lockedRes.accepted).toBe(false);
+      expect(lockedRes.blocking).toBe(true);
+      expect(store.getUiState().lastError).toBe('Match Lock is active');
+      expect(store.getUiState().lastErrorLocked).toBe(true);
+
+      // Subsequent routine duplicate rejection does not clear/reflash an existing blocking fault
+      behavior = 'duplicate';
+      const dupDuringFault = await store.calibrateCapture('cam-a');
+      expect(dupDuringFault.blocking).toBe(false);
+      expect(store.getUiState().lastError).toBe('Match Lock is active');
+
+      // Accepted capture clears global error cleanly
+      behavior = 'ok';
+      const okRes = await store.calibrateCapture('cam-a');
+      expect(okRes.accepted).toBe(true);
+      expect(okRes.blocking).toBe(false);
+      expect(store.getUiState().lastError).toBeNull();
+
+      // Server 500 surfaces immediately as blocking fault
+      behavior = 'server_error';
+      const errRes = await store.calibrateCapture('cam-a');
+      expect(errRes.blocking).toBe(true);
+      expect(store.getUiState().lastError).toBe('Internal solver error');
+
+      unsub();
     } finally {
       store.stop();
     }

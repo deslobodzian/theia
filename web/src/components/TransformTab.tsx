@@ -283,7 +283,7 @@ export const TransformTab = memo(function TransformTab({
 
       {/* Interactive 3D Robot-to-Camera Mount Preview (updates live as inputs change) */}
       <RobotMountPreview3D mount={validation.values} />
-      <form onSubmit={(e) => void handleSubmit(e)} className="stack-md">
+      <form onSubmit={(e) => void handleSubmit(e)} className="stack-sm">
         <fieldset className="fieldset-box">
           <legend>Camera Position on Robot (m)</legend>
           <div className="field-label-group">

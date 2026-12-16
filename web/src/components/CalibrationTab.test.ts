@@ -127,14 +127,14 @@ function makeCamera(overrides: Partial<CameraState> = {}): CameraState {
 
 function renderCalibrationTab(
   camera: CameraState,
-  overrides: {disabled?: boolean} = {},
+  overrides: {disabled?: boolean; unsavedChanges?: boolean; saving?: boolean} = {},
 ): string {
   return renderToStaticMarkup(
     createElement(CalibrationTab, {
       camera,
       disabled: overrides.disabled ?? false,
-      unsavedChanges: false,
-      saving: false,
+      unsavedChanges: overrides.unsavedChanges ?? false,
+      saving: overrides.saving ?? false,
       onSaveConfig: async () => {},
       onStart: async () => {},
       onCapture: async () => {},
@@ -278,8 +278,8 @@ describe('CalibrationTab unknown RMS (< 0) and Poor vs Good verdict rendering', 
     expect(unknownSolveHtml).toContain('Last Solve Result: unknown');
     expect(unknownSolveHtml).toContain('UNKNOWN');
     expect(unknownSolveHtml).not.toContain('-1.000 px');
-    expect(unknownSolveHtml).toContain('alert-banner-warn');
-    expect(unknownSolveHtml).not.toContain('alert-banner-ok');
+    expect(unknownSolveHtml).toContain('cal-verdict-warn');
+    expect(unknownSolveHtml).not.toContain('cal-verdict-ok');
     expect(unknownSolveHtml).not.toContain('Reprojection error &gt;= 0.80 px');
 
     const poorSolveHtml = renderCalibrationTab(
@@ -304,9 +304,11 @@ describe('CalibrationTab unknown RMS (< 0) and Poor vs Good verdict rendering', 
       }),
     );
     expect(poorSolveHtml).toContain('1.120 px');
-    expect(poorSolveHtml).toContain('POOR');
-    expect(poorSolveHtml).toContain('NOT APPLIED TO ACTIVE CONFIG');
-    expect(poorSolveHtml).toContain('alert-banner-fault');
+    expect(poorSolveHtml).toContain('REJECTED');
+    expect(poorSolveHtml).toContain('NOT applied to active config');
+    expect(poorSolveHtml).toContain('RMS exceeds 0.80 px gate');
+    expect(poorSolveHtml).toContain('Previous active calibration for 1280x720');
+    expect(poorSolveHtml).toContain('cal-verdict-fault');
     expect(poorSolveHtml).toContain('role="alert"');
   });
 
@@ -452,7 +454,7 @@ describe('CalibrationTab Checkerboard (Printable Paper) UX', () => {
     expect(html).not.toContain('Fits US Letter &amp; A4');
   });
 
-  it('renders checkerboard-specific live detection banners during active sessions without mentioning AprilTags', () => {
+  it('renders compact checkerboard live detection indicators during active sessions without amber flash or AprilTag copy', () => {
     const baseSession = {
       active: true,
       resolution_key: '1280x720',
@@ -487,7 +489,11 @@ describe('CalibrationTab Checkerboard (Printable Paper) UX', () => {
         },
       }),
     );
-    expect(detectedHtml).toContain('Checkerboard detected (54/54 corners)');
+    expect(detectedHtml).toContain('cal-detect-row');
+    expect(detectedHtml).toContain('data-detected="true"');
+    expect(detectedHtml).toContain('Board detected');
+    expect(detectedHtml).toContain('54/54 corners');
+    expect(detectedHtml).toContain('Checkerboard 9×6');
     expect(detectedHtml).not.toContain('tag36h11 IDs');
 
     const missingHtml = renderCalibrationTab(
@@ -500,9 +506,11 @@ describe('CalibrationTab Checkerboard (Printable Paper) UX', () => {
         },
       }),
     );
-    expect(missingHtml).toContain(
-      'No checkerboard detected — hold printed pattern flat in view',
-    );
+    expect(missingHtml).toContain('data-detected="false"');
+    expect(missingHtml).toContain('Searching for board');
+    // Searching is normal: never flashes an amber warning banner
+    expect(missingHtml).not.toContain('alert-banner-warn');
+    expect(missingHtml).toContain('data-tone="neutral"');
     expect(missingHtml).not.toContain('tag36h11 IDs');
   });
 
@@ -757,7 +765,7 @@ describe('CalibrationTab ChArUco, Asymmetric Circles Grid & Auto-Capture UX', ()
     expect(badDiaRatioHtml).toContain('Dot diameter out of spacing bounds');
   });
 
-  it('renders tailored live detection banners and Auto-Capture toggle during active ChArUco and Asymmetric Circles sessions', () => {
+  it('renders compact live detection metrics and accessible Auto-Capture switch during active ChArUco and Asymmetric Circles sessions', () => {
     const activeCharucoHtml = renderCalibrationTab(
       makeCamera({
         calibration_session: {
@@ -791,9 +799,11 @@ describe('CalibrationTab ChArUco, Asymmetric Circles Grid & Auto-Capture UX', ()
         },
       }),
     );
-    expect(activeCharucoHtml).toContain('ChArUco detected (22 markers, 36 corners)');
+    expect(activeCharucoHtml).toContain('Board detected');
+    expect(activeCharucoHtml).toContain('22 markers · 36 corners');
     expect(activeCharucoHtml).toContain('Auto-Capture');
-    expect(activeCharucoHtml).toContain('aria-pressed="false"');
+    expect(activeCharucoHtml).toContain('role="switch"');
+    expect(activeCharucoHtml).toContain('aria-checked="false"');
 
     const activeCirclesHtml = renderCalibrationTab(
       makeCamera({
@@ -826,11 +836,12 @@ describe('CalibrationTab ChArUco, Asymmetric Circles Grid & Auto-Capture UX', ()
         },
       }),
     );
-    expect(activeCirclesHtml).toContain('Circles grid detected (44/44 centers)');
-    // Auto-Capture button is disabled once ready_to_solve is true
-    expect(activeCirclesHtml).toMatch(/<button[^>]*disabled=""[^>]*>Auto-Capture<\/button>/);
+    expect(activeCirclesHtml).toContain('44/44 centers');
+    // Auto-Capture switch is disabled once ready_to_solve is true, and Solve gains prominent styling
+    expect(activeCirclesHtml).toMatch(/<button[^>]*role="switch"[^>]*disabled=""/);
+    expect(activeCirclesHtml).toContain('cal-btn-solve-ready');
 
-    // Auto-Capture button is disabled under Match Lock
+    // Auto-Capture switch is disabled under Match Lock
     const lockedActiveHtml = renderCalibrationTab(
       makeCamera({
         calibration_session: {
@@ -851,7 +862,7 @@ describe('CalibrationTab ChArUco, Asymmetric Circles Grid & Auto-Capture UX', ()
       }),
       {disabled: true},
     );
-    expect(lockedActiveHtml).toMatch(/<button[^>]*disabled=""[^>]*>Auto-Capture<\/button>/);
+    expect(lockedActiveHtml).toMatch(/<button[^>]*role="switch"[^>]*disabled=""/);
   });
 
   it('builds /calibrate/start payloads cleanly for ChArUco and Asymmetric Circles', () => {
@@ -1010,6 +1021,178 @@ describe('CalibrationTab ChArUco, Asymmetric Circles Grid & Auto-Capture UX', ()
       expect(html, `board=${board_spec.board_type}`).toContain(
         'class="file-picker-btn"',
       );
+      if (board_spec.board_type !== 'aprilgrid') {
+        expect(html, `board=${board_spec.board_type}`).toContain(
+          'class="cal-preset-list"',
+        );
+      }
     }
+  });
+
+  it('renders a compact zero-shift active session layout with pinned controls, 1-sample required vs extra coverage, collapsed disclosures, and cancel discard protection', () => {
+    const activeBase = {
+      active: true,
+      resolution_key: '1280x720',
+      samples_captured: 3,
+      min_samples: 12,
+      // Cell (0,0)=2 (extra), (0,1)=1 (required covered), (1,1)=1 (required covered), (0,2)=0 (next target corner!)
+      coverage_grid: [2, 1, 0, 0, 1, 0, 0, 0, 0],
+      scale_buckets: {near: 1, mid: 1, far: 1},
+      skew_diversity_ok: false,
+      ready_to_solve: false,
+      guidance: 'Move checkerboard to Top-R',
+      last_reproj_error_px: null,
+      last_quality_label: null,
+      error: null,
+      board_spec: {
+        board_type: 'checkerboard' as const,
+        cols: 9,
+        rows: 6,
+        tag_size_m: 0.024,
+        tag_spacing_ratio: 0,
+        first_tag_id: 0,
+        square_size_m: 0.024,
+      },
+      samples: [
+        {id: 1, cell_row: 0, cell_col: 0, scale_bucket: 'near' as const, skewed: false, reproj_error_px: -1},
+      ],
+    };
+
+    for (const liveDetected of [false, true]) {
+      const html = renderCalibrationTab(
+        makeCamera({
+          calibration_session: {
+            ...activeBase,
+            live_board_detected: liveDetected,
+            live_matched_corners: liveDetected ? 54 : 0,
+            skew_diversity_ok: liveDetected,
+            ready_to_solve: liveDetected,
+          },
+        }),
+      );
+
+      // Compact active layout classes (no redundant nested Active Calibration Session fieldset)
+      expect(html).toContain('class="cal-active-panel"');
+      expect(html).not.toContain('Active Calibration Session');
+      expect(html).toContain('class="cal-session-header"');
+      expect(html).toContain('class="cal-detect-row"');
+      expect(html).toContain('class="cal-instruction"');
+      expect(html).toContain('class="cal-progress-bar"');
+      expect(html).toContain('class="cal-coverage-row"');
+      expect(html).toContain('class="cal-checklist"');
+      expect(html).toContain('cal-delete-btn');
+
+      // Backend 1-sample coverage (.cal-cell-covered) vs optional extra depth (.cal-cell-extra)
+      expect(html).toContain('cal-cell-covered');
+      expect(html).toContain('cal-cell-extra');
+      if (!liveDetected) {
+        // Next uncovered corner (0,2) highlighted as target when not ready_to_solve
+        expect(html).toContain('cal-cell-target');
+      }
+
+      // Secondary disclosures collapsed by default during capture
+      expect(html).toContain('Captured samples (1)');
+      expect(html).toContain('Board settings');
+      expect(html).toContain('Saved calibrations (1)');
+      expect(html).not.toMatch(/<details[^>]*\bopen\b/);
+
+      // Pinned footer contains Auto-Capture switch, reserved status slot, full-width Capture Sample, and 2-col Solve/Cancel
+      expect(html).toMatch(
+        /<div class="drawer-sticky-footer cal-session-footer">[\s\S]*?Auto-Capture[\s\S]*?role="switch"[\s\S]*?cal-footer-status[\s\S]*?cal-btn-capture[\s\S]*?cal-spinner[\s\S]*?Capture Sample[\s\S]*?cal-secondary-actions[\s\S]*?Solve Calibration[\s\S]*?cal-btn-cancel[\s\S]*?Cancel[\s\S]*?<\/div>/,
+      );
+
+      // Discard confirmation dialog guards against accidentally discarding captured samples
+      expect(html).toContain('Discard Captured Samples?');
+      expect(html).toContain('Keep Capturing');
+      expect(html).toContain('Discard &amp; Cancel');
+    }
+
+    // When min_samples is reached but ready_to_solve is false, remaining requirement is clearly explained
+    const needTiltHtml = renderCalibrationTab(
+      makeCamera({
+        calibration_session: {
+          ...activeBase,
+          samples_captured: 12,
+          min_samples: 12,
+          coverage_grid: [2, 1, 2, 1, 2, 1, 2, 0, 1],
+          scale_buckets: {near: 4, mid: 8, far: 0},
+          skew_diversity_ok: false,
+          ready_to_solve: false,
+          live_board_detected: true,
+          live_matched_corners: 54,
+        },
+      }),
+    );
+    expect(needTiltHtml).toContain('Tilt the board 25–35°');
+  });
+
+  it('orders the Review stage verdict immediately at the top above board settings and sample history, distinguishes RAM vs saved vs rejected, and collapses residuals', () => {
+    const solvedSession = {
+      active: false,
+      resolution_key: '1280x720',
+      samples_captured: 12,
+      min_samples: 12,
+      coverage_grid: [2, 1, 2, 1, 2, 1, 2, 1, 1],
+      scale_buckets: {near: 4, mid: 4, far: 4},
+      skew_diversity_ok: true,
+      ready_to_solve: false,
+      guidance: '',
+      last_reproj_error_px: 0.21,
+      held_out_reproj_error_px: 0.25,
+      max_corner_uncertainty_px: 0.34,
+      fx_uncertainty_px: 1.1,
+      fy_uncertainty_px: 1.08,
+      cx_uncertainty_px: 0.55,
+      cy_uncertainty_px: 0.52,
+      per_view_errors_px: [0.19, 0.24, 0.2],
+      last_quality_label: 'Good' as const,
+      applied_to_config: true,
+      error: null,
+      samples: [
+        {id: 1, cell_row: 0, cell_col: 0, scale_bucket: 'near' as const, skewed: true, reproj_error_px: 0.19},
+      ],
+    };
+
+    // 1. Applied in RAM (unsaved) -> verdict first, Save to Mac mini inline CTA, residuals inside collapsed <details>
+    const ramHtml = renderCalibrationTab(
+      makeCamera({calibration_session: solvedSession}),
+      {unsavedChanges: true},
+    );
+    const verdictIdx = ramHtml.indexOf('class="cal-verdict-card');
+    const samplesIdx = ramHtml.indexOf('Captured samples (1)');
+    const boardIdx = ramHtml.indexOf('Board settings');
+    expect(verdictIdx).toBeGreaterThan(-1);
+    expect(verdictIdx).toBeLessThan(samplesIdx);
+    expect(verdictIdx).toBeLessThan(boardIdx);
+    expect(ramHtml).toContain('Applied in memory (unsaved)');
+    expect(ramHtml).toContain('Save to Mac mini');
+    expect(ramHtml).toContain('Residuals &amp; uncertainty');
+    expect(ramHtml).not.toMatch(/<details[^>]*\bopen\b/);
+
+    // 2. Saved to disk -> clear persisted state with no unsaved CTA
+    const savedHtml = renderCalibrationTab(
+      makeCamera({calibration_session: solvedSession}),
+      {unsavedChanges: false},
+    );
+    expect(savedHtml).toContain('Applied and saved to disk on Mac mini.');
+    expect(savedHtml).not.toContain('Applied in memory (unsaved)');
+
+    // 3. Rejected when no prior calibration exists -> explains pose remains disabled
+    const rejectedNoPriorHtml = renderCalibrationTab(
+      makeCamera({
+        calibrated_for_resolution: false,
+        calibrations: {},
+        calibration_session: {
+          ...solvedSession,
+          last_reproj_error_px: 1.05,
+          last_quality_label: 'Poor',
+          applied_to_config: false,
+          apply_rejected_reason: 'Poor reprojection error',
+        },
+      }),
+    );
+    expect(rejectedNoPriorHtml).toContain('Rejected — NOT applied to active config.');
+    expect(rejectedNoPriorHtml).toContain('Poor reprojection error');
+    expect(rejectedNoPriorHtml).toContain('No previous calibration exists for 1280x720');
   });
 });

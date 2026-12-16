@@ -5,6 +5,17 @@ import type {TagDetection} from '../types';
 export const TAG_ROW_HOLD_MS = 600;
 // Instant-on, brief hold-off for transient alerts so boundary oscillation does not strobe overlays.
 export const ALERT_HOLD_MS = 600;
+// Hold calibration board-detected indicator across brief motion-blur losses (< 500 ms) so UI never flashes.
+export const BOARD_DETECTION_LOSS_HOLD_MS = 500;
+// Brief confirm debounce (150 ms) when acquiring a board from sustained searching to filter 1-frame noise spikes.
+export const BOARD_DETECTION_ACQUIRE_DEBOUNCE_MS = 150;
+
+export interface BoardDetectionHysteresisState {
+  initialized: boolean;
+  displayedDetected: boolean;
+  pendingState: boolean | null;
+  pendingSinceMs: number;
+}
 
 export interface HeldTagEntry {
   tag: TagDetection;
@@ -202,6 +213,110 @@ export function useStabilizedTags(
   }, [nextExpiryMs, rows.length, resetKey]);
 
   return rows;
+}
+
+export function createBoardDetectionHysteresisState(): BoardDetectionHysteresisState {
+  return {
+    initialized: false,
+    displayedDetected: false,
+    pendingState: null,
+    pendingSinceMs: 0,
+  };
+}
+
+/**
+ * Asymmetric hysteresis for visual calibration board detection feedback:
+ * - Initializes immediately to raw detection state on mount or after camera/session reset.
+ * - Holds "detected" across brief losses (< lossHoldMs) so 1–3 frame blur never flashes warnings.
+ * - Debounces brief 1-frame spikes (< acquireDebounceMs) when transitioning from searching -> detected.
+ * Capture eligibility MUST still read raw live_board_detected directly (never this visual state).
+ */
+export function stabilizeBoardDetection(
+  liveDetected: boolean,
+  state: BoardDetectionHysteresisState,
+  nowMs: number,
+  lossHoldMs = BOARD_DETECTION_LOSS_HOLD_MS,
+  acquireDebounceMs = BOARD_DETECTION_ACQUIRE_DEBOUNCE_MS,
+): {displayedDetected: boolean; nextUpdateMs: number | null} {
+  if (!state.initialized) {
+    state.initialized = true;
+    state.displayedDetected = liveDetected;
+    state.pendingState = null;
+    state.pendingSinceMs = 0;
+    return {displayedDetected: liveDetected, nextUpdateMs: null};
+  }
+
+  if (liveDetected === state.displayedDetected) {
+    state.pendingState = null;
+    state.pendingSinceMs = 0;
+    return {displayedDetected: state.displayedDetected, nextUpdateMs: null};
+  }
+
+  const requiredDelayMs = liveDetected ? acquireDebounceMs : lossHoldMs;
+  if (requiredDelayMs <= 0) {
+    state.displayedDetected = liveDetected;
+    state.pendingState = null;
+    state.pendingSinceMs = 0;
+    return {displayedDetected: state.displayedDetected, nextUpdateMs: null};
+  }
+
+  if (state.pendingState !== liveDetected) {
+    state.pendingState = liveDetected;
+    state.pendingSinceMs = nowMs;
+    return {
+      displayedDetected: state.displayedDetected,
+      nextUpdateMs: requiredDelayMs,
+    };
+  }
+
+  const elapsedMs = nowMs - state.pendingSinceMs;
+  if (elapsedMs >= requiredDelayMs) {
+    state.displayedDetected = liveDetected;
+    state.pendingState = null;
+    state.pendingSinceMs = 0;
+    return {displayedDetected: state.displayedDetected, nextUpdateMs: null};
+  }
+
+  return {
+    displayedDetected: state.displayedDetected,
+    nextUpdateMs: Math.max(1, Math.ceil(requiredDelayMs - elapsedMs)),
+  };
+}
+
+export function useStabilizedBoardDetection(
+  liveDetected: boolean,
+  resetKey: string,
+  lossHoldMs = BOARD_DETECTION_LOSS_HOLD_MS,
+  acquireDebounceMs = BOARD_DETECTION_ACQUIRE_DEBOUNCE_MS,
+): boolean {
+  const stateRef = useRef<BoardDetectionHysteresisState>(
+    createBoardDetectionHysteresisState(),
+  );
+  const prevResetKeyRef = useRef(resetKey);
+  const [, setTick] = useState(0);
+
+  if (prevResetKeyRef.current !== resetKey) {
+    prevResetKeyRef.current = resetKey;
+    stateRef.current = createBoardDetectionHysteresisState();
+  }
+
+  const {displayedDetected, nextUpdateMs} = stabilizeBoardDetection(
+    liveDetected,
+    stateRef.current,
+    nowMonotonicMs(),
+    lossHoldMs,
+    acquireDebounceMs,
+  );
+
+  useEffect(() => {
+    if (nextUpdateMs === null) return;
+    const timerId = window.setTimeout(() => {
+      setTick((n) => n + 1);
+    }, nextUpdateMs);
+    return () => window.clearTimeout(timerId);
+  }, [nextUpdateMs, liveDetected, resetKey]);
+
+  return displayedDetected;
 }
 
 export function useStabilizedAlerts<T extends KeyedAlertItem>(

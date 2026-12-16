@@ -16,6 +16,9 @@ import {formatFrameAge} from './CameraFaultBanners';
 
 // Overview thumbnail redraw throttle (~15 Hz) to keep multi-camera grid CPU/GPU load light.
 const OVERVIEW_REDRAW_INTERVAL_MS = 66;
+// Minimum thumbnail canvas dimensions so compact Match View feed boxes render at native aspect without letterboxing.
+const MIN_THUMB_WIDTH_PX = 160;
+const MIN_THUMB_HEIGHT_PX = 90;
 const THUMB_OVERLAYS = {
   showQuads: true,
   showCornerIndices: false,
@@ -71,8 +74,8 @@ export function CameraThumbnail({
 
     const disconnectResize = observeCanvasCssSize(
       canvas,
-      DEFAULT_THUMB_WIDTH_PX,
-      DEFAULT_THUMB_HEIGHT_PX,
+      MIN_THUMB_WIDTH_PX,
+      MIN_THUMB_HEIGHT_PX,
       DEFAULT_THUMB_WIDTH_PX,
       DEFAULT_THUMB_HEIGHT_PX,
       (nextSize) => {

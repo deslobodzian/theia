@@ -1054,7 +1054,7 @@ export const SetupTestingView = memo(function SetupTestingView({
             <p className="field-hint">
               Persist live settings to the Mac mini disk, archive or restore full JSON backups between events, or trigger an immediate USB camera bus rescan.
             </p>
-            <div className="row-wrap">
+            <div className="setup-action-grid">
               <button
                 type="button"
                 className="btn btn-primary"
@@ -1133,12 +1133,12 @@ export const SetupTestingView = memo(function SetupTestingView({
               </dd>
             </div>
             <div className="diag-item">
-              <dt>Config Path</dt>
-              <dd
-                className="mono diag-wrap-value"
-                title={snapshot.config_path || undefined}
-              >
-                {snapshot.config_path || '—'}
+              <dt>Thermal State</dt>
+              <dd>
+                <StatusBadge
+                  severity={thermalSev}
+                  label={health.thermal_state}
+                />
               </dd>
             </div>
             <div className="diag-item">
@@ -1172,15 +1172,6 @@ export const SetupTestingView = memo(function SetupTestingView({
                 )}
               </dd>
             </div>
-            <div className="diag-item">
-              <dt>Thermal State</dt>
-              <dd>
-                <StatusBadge
-                  severity={thermalSev}
-                  label={health.thermal_state}
-                />
-              </dd>
-            </div>
             {isTalos ? (
               <>
                 <div className="diag-item">
@@ -1212,6 +1203,15 @@ export const SetupTestingView = memo(function SetupTestingView({
               <dt>Camera Clock Domain</dt>
               <dd className="mono">
                 {clock.clock_domain} &middot; spread {clock.spread_ms.toFixed(1)} ms
+              </dd>
+            </div>
+            <div className="diag-item diag-item-span-2">
+              <dt>Config Path</dt>
+              <dd
+                className="mono diag-wrap-value"
+                title={snapshot.config_path || undefined}
+              >
+                {snapshot.config_path || '—'}
               </dd>
             </div>
             <div className="diag-item diag-item-wide">

@@ -21,10 +21,11 @@ export const TagsTable = memo(function TagsTable({
   const rows = useStabilizedTags(tags, camera.stable_key);
 
   return (
-    <section className="panel panel-tight" aria-labelledby={captionId}>
+    <section className="panel panel-tight tags-table-panel" aria-labelledby={captionId}>
       <div className="row-between tags-table-header">
-        <h3 id={captionId} className="panel-heading">
-          Live Detected AprilTags (<span className="tags-count-slot">{tags.length}</span>)
+        <h3 id={captionId} className="panel-heading tags-table-heading">
+          <span>Live Detected AprilTags</span>
+          <span className="badge badge-neutral tags-count-slot">{tags.length}</span>
         </h3>
         <span className="field-hint">
           Click a row to highlight that tag on the camera canvas.

@@ -1,7 +1,12 @@
+import {
+  findHighlightedTargetCell,
+  flattenCoverageGrid,
+  sensorToDisplayCell,
+} from '../components/calibrationGuidance';
 import type {CameraFrameBuffer} from '../store/visionStore';
 import {
   CALIBRATION_CELL_COVERED_SAMPLES,
-  CALIBRATION_GRID_CELLS,
+  CALIBRATION_CELL_REQUIRED_SAMPLES,
   CALIBRATION_GRID_DIM,
   DEFAULT_STREAM_HEIGHT_PX,
   DEFAULT_STREAM_WIDTH_PX,
@@ -362,24 +367,6 @@ function drawPill(
   ctx.textBaseline = 'middle';
   ctx.fillText(text, rx + bw * 0.5, ry + bh * 0.5 + 0.5);
   return placed;
-}
-
-function normalizeCoverageGrid(raw: unknown): number[] {
-  if (!Array.isArray(raw)) return new Array<number>(CALIBRATION_GRID_CELLS).fill(0);
-  if (raw.length === CALIBRATION_GRID_CELLS && typeof raw[0] === 'number') {
-    return raw as number[];
-  }
-  if (raw.length === CALIBRATION_GRID_DIM && Array.isArray(raw[0])) {
-    const flat: number[] = [];
-    for (const row of raw as number[][]) {
-      for (const v of row) flat.push(Number(v ?? 0));
-    }
-    while (flat.length < CALIBRATION_GRID_CELLS) flat.push(0);
-    return flat.slice(0, CALIBRATION_GRID_CELLS);
-  }
-  const out = raw.map((v) => Number(v ?? 0));
-  while (out.length < CALIBRATION_GRID_CELLS) out.push(0);
-  return out.slice(0, CALIBRATION_GRID_CELLS);
 }
 
 function drawCalibrationOriginReticle(
@@ -802,6 +789,13 @@ function drawCalibrationTargetPreviewOverlay(
   ctx.restore();
 }
 
+// Subtle calibration grid corner bracket sizing and non-occluding cell mark padding.
+const CAL_TARGET_BRACKET_MIN_PX = 10;
+const CAL_TARGET_BRACKET_MAX_PX = 20;
+const CAL_TARGET_BRACKET_RATIO = 0.18;
+const CAL_CELL_INSET_PX = 2;
+const CAL_CELL_MARK_PAD_PX = 8;
+
 function drawCalibrationOverlay(
   ctx: CanvasRenderingContext2D,
   videoRect: Rect,
@@ -814,74 +808,110 @@ function drawCalibrationOverlay(
   const sess = cameraState.calibration_session;
   if (!sess?.active) return;
 
-  const grid = normalizeCoverageGrid(sess.coverage_grid);
+  const grid = flattenCoverageGrid(sess.coverage_grid);
   const cellW = videoRect.w / CALIBRATION_GRID_DIM;
   const cellH = videoRect.h / CALIBRATION_GRID_DIM;
-  const maxIdx = CALIBRATION_GRID_DIM - 1;
+  const targetCell = findHighlightedTargetCell(sess, rotDeg);
 
   ctx.save();
-  for (let r = 0; r < CALIBRATION_GRID_DIM; r++) {
-    for (let c = 0; c < CALIBRATION_GRID_DIM; c++) {
-      const idx = r * CALIBRATION_GRID_DIM + c;
+  // 1. Subtle cell tints (required >= 1 vs optional extra >= 2) and crisp target zone highlight.
+  for (let sr = 0; sr < CALIBRATION_GRID_DIM; sr++) {
+    for (let sc = 0; sc < CALIBRATION_GRID_DIM; sc++) {
+      const idx = sr * CALIBRATION_GRID_DIM + sc;
       const count = grid[idx] ?? 0;
-      let displayC = c;
-      let displayR = r;
-      if (rotDeg === 90) {
-        displayC = maxIdx - r;
-        displayR = c;
-      } else if (rotDeg === 180) {
-        displayC = maxIdx - c;
-        displayR = maxIdx - r;
-      } else if (rotDeg === 270) {
-        displayC = r;
-        displayR = maxIdx - c;
-      }
-      const x = videoRect.x + displayC * cellW;
-      const y = videoRect.y + displayR * cellH;
+      const disp = sensorToDisplayCell(sr, sc, rotDeg);
+      const x = videoRect.x + disp.col * cellW;
+      const y = videoRect.y + disp.row * cellH;
+      const isTarget =
+        targetCell !== null &&
+        targetCell.displayRow === disp.row &&
+        targetCell.displayCol === disp.col;
 
       if (count >= CALIBRATION_CELL_COVERED_SAMPLES) {
-        ctx.fillStyle = 'rgba(45, 212, 168, 0.16)';
-        ctx.strokeStyle = '#2DD4A8';
-        ctx.setLineDash([]);
-      } else if (count === 1) {
-        ctx.fillStyle = 'rgba(245, 158, 11, 0.16)';
-        ctx.strokeStyle = '#F59E0B';
-        ctx.setLineDash([]);
-      } else {
-        ctx.fillStyle = 'rgba(14, 19, 25, 0.18)';
-        ctx.strokeStyle = 'rgba(233, 238, 244, 0.55)';
-        ctx.setLineDash([6, 4]);
+        ctx.fillStyle = 'rgba(45, 212, 168, 0.10)';
+        ctx.fillRect(x, y, cellW, cellH);
+      } else if (count >= CALIBRATION_CELL_REQUIRED_SAMPLES) {
+        ctx.fillStyle = 'rgba(45, 212, 168, 0.05)';
+        ctx.fillRect(x, y, cellW, cellH);
+      } else if (isTarget) {
+        ctx.fillStyle = 'rgba(96, 165, 250, 0.09)';
+        ctx.fillRect(x, y, cellW, cellH);
       }
 
-      ctx.fillRect(x + 2, y + 2, cellW - 4, cellH - 4);
-      ctx.lineWidth = compact ? 1 : 1.5;
-      ctx.strokeRect(x + 2, y + 2, cellW - 4, cellH - 4);
-
-      if (!compact) {
-        const label = count >= CALIBRATION_CELL_COVERED_SAMPLES ? `OK (${count})` : `${count}`;
-        const bg =
+      if (!compact && count >= CALIBRATION_CELL_REQUIRED_SAMPLES) {
+        // Tuck small coverage indicator softly into the top-left corner of the cell
+        // so the center of every cell stays clear for the physical board.
+        const markText = count >= CALIBRATION_CELL_COVERED_SAMPLES ? `✓ ${count}` : '✓';
+        ctx.font = `600 11px ${MONO_FONT}`;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
+        ctx.lineWidth = 2.5;
+        ctx.strokeStyle = 'rgba(14, 19, 25, 0.72)';
+        ctx.strokeText(markText, x + CAL_CELL_MARK_PAD_PX, y + CAL_CELL_MARK_PAD_PX);
+        ctx.fillStyle =
           count >= CALIBRATION_CELL_COVERED_SAMPLES
-            ? 'rgba(10, 122, 89, 0.92)'
-            : count === 1
-              ? 'rgba(180, 83, 9, 0.92)'
-              : 'rgba(17, 22, 29, 0.84)';
-        drawPill(
-          ctx,
-          label,
-          x + cellW * 0.5,
-          y + cellH * 0.5,
-          bg,
-          '#FFFFFF',
-          null,
-          12,
-          MONO_FONT,
-          videoRect,
-        );
+            ? 'rgba(45, 212, 168, 0.92)'
+            : 'rgba(45, 212, 168, 0.72)';
+        ctx.fillText(markText, x + CAL_CELL_MARK_PAD_PX, y + CAL_CELL_MARK_PAD_PX);
       }
     }
   }
 
-  // Live calibration target overlay (checkerboard, partial-occlusion ChArUco, asymmetric circles)
+  // 2. Low-opacity interior 3x3 guide hairlines (keeps edges & corners unobstructed).
+  ctx.setLineDash([]);
+  ctx.strokeStyle = 'rgba(233, 238, 244, 0.22)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let i = 1; i < CALIBRATION_GRID_DIM; i++) {
+    const gx = videoRect.x + i * cellW;
+    ctx.moveTo(gx, videoRect.y);
+    ctx.lineTo(gx, videoRect.y + videoRect.h);
+    const gy = videoRect.y + i * cellH;
+    ctx.moveTo(videoRect.x, gy);
+    ctx.lineTo(videoRect.x + videoRect.w, gy);
+  }
+  ctx.stroke();
+
+  // 3. Highlight the next requested zone cleanly with thin corner brackets & subtle outline.
+  if (targetCell) {
+    const tx = videoRect.x + targetCell.displayCol * cellW + CAL_CELL_INSET_PX;
+    const ty = videoRect.y + targetCell.displayRow * cellH + CAL_CELL_INSET_PX;
+    const tw = Math.max(0, cellW - CAL_CELL_INSET_PX * 2);
+    const th = Math.max(0, cellH - CAL_CELL_INSET_PX * 2);
+    const arm = Math.max(
+      CAL_TARGET_BRACKET_MIN_PX,
+      Math.min(CAL_TARGET_BRACKET_MAX_PX, Math.min(tw, th) * CAL_TARGET_BRACKET_RATIO),
+    );
+
+    ctx.strokeStyle = 'rgba(96, 165, 250, 0.45)';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([5, 4]);
+    ctx.strokeRect(tx, ty, tw, th);
+
+    ctx.setLineDash([]);
+    ctx.strokeStyle = '#60A5FA';
+    ctx.lineWidth = compact ? 1.5 : 2.2;
+    ctx.beginPath();
+    // Top-left bracket
+    ctx.moveTo(tx, ty + arm);
+    ctx.lineTo(tx, ty);
+    ctx.lineTo(tx + arm, ty);
+    // Top-right bracket
+    ctx.moveTo(tx + tw - arm, ty);
+    ctx.lineTo(tx + tw, ty);
+    ctx.lineTo(tx + tw, ty + arm);
+    // Bottom-right bracket
+    ctx.moveTo(tx + tw, ty + th - arm);
+    ctx.lineTo(tx + tw, ty + th);
+    ctx.lineTo(tx + tw - arm, ty + th);
+    // Bottom-left bracket
+    ctx.moveTo(tx + arm, ty + th);
+    ctx.lineTo(tx, ty + th);
+    ctx.lineTo(tx, ty + th - arm);
+    ctx.stroke();
+  }
+
+  // 4. Live calibration target overlay (checkerboard, partial-occlusion ChArUco, asymmetric circles)
   drawCalibrationTargetPreviewOverlay(
     ctx,
     videoRect,
@@ -891,23 +921,6 @@ function drawCalibrationOverlay(
     compact,
     rotDeg,
   );
-
-  // Bottom guidance banner
-  ctx.setLineDash([]);
-  const barH = compact ? 24 : 36;
-  const barY = videoRect.y + videoRect.h - barH;
-  ctx.fillStyle = 'rgba(14, 19, 25, 0.92)';
-  ctx.fillRect(videoRect.x, barY, videoRect.w, barH);
-  ctx.fillStyle = sess.ready_to_solve ? '#2DD4A8' : '#60A5FA';
-  ctx.fillRect(videoRect.x, barY, videoRect.w, 2);
-
-  ctx.fillStyle = '#FFFFFF';
-  ctx.font = `600 ${compact ? 11 : 13}px ${SANS_FONT}`;
-  ctx.textAlign = 'left';
-  ctx.textBaseline = 'middle';
-  const prefix = `CALIBRATING ${sess.resolution_key || ''} (${sess.samples_captured}/${sess.min_samples}): `;
-  const msg = compact ? `CALIBRATING ${sess.samples_captured}/${sess.min_samples}` : `${prefix}${sess.guidance}`;
-  ctx.fillText(msg, videoRect.x + 10, barY + barH * 0.5 + 1, videoRect.w - 20);
   ctx.restore();
 }
 
@@ -921,7 +934,7 @@ function drawCriticalBanner(
 ): void {
   ctx.save();
   // Darkened frame veil so stale/disconnected video never looks live
-  ctx.fillStyle = 'rgba(14, 19, 25, 0.62)';
+  ctx.fillStyle = 'rgba(11, 15, 22, 0.86)';
   ctx.fillRect(bounds.x, bounds.y, bounds.w, bounds.h);
 
   // High-contrast top & bottom hazard bars
@@ -930,22 +943,21 @@ function drawCriticalBanner(
   ctx.fillRect(bounds.x, bounds.y, bounds.w, stripeH);
   ctx.fillRect(bounds.x, bounds.y + bounds.h - stripeH, bounds.w, stripeH);
 
-  // Centered high-contrast status placard
-  const cardW = Math.min(bounds.w - (compact ? 16 : 48), compact ? 280 : 520);
-  const cardH = compact ? (subtitle ? 52 : 34) : subtitle ? 74 : 46;
+  // Centered high-contrast status placard (nudged slightly down in compact thumbnails to balance top card alert bar)
+  const cardW = Math.min(bounds.w - (compact ? 24 : 48), compact ? 268 : 520);
+  const cardH = compact ? (subtitle ? 50 : 34) : subtitle ? 74 : 46;
   const cx = bounds.x + (bounds.w - cardW) * 0.5;
-  const cy = bounds.y + (bounds.h - cardH) * 0.5;
+  const minCy = bounds.y + stripeH + 6;
+  const maxCy = Math.max(minCy, bounds.y + bounds.h - stripeH - cardH - 6);
+  const rawCy = bounds.y + (bounds.h - cardH) * 0.5 + (compact ? 12 : 0);
+  const cy = Math.max(minCy, Math.min(maxCy, rawCy));
 
   drawRoundedRect(ctx, cx, cy, cardW, cardH, 6);
-  ctx.fillStyle = 'rgba(17, 22, 29, 0.95)';
+  ctx.fillStyle = 'rgba(17, 22, 29, 0.96)';
   ctx.fill();
   ctx.strokeStyle = accentColor;
-  ctx.lineWidth = 2;
+  ctx.lineWidth = 1.75;
   ctx.stroke();
-
-  // Left accent bar
-  ctx.fillStyle = accentColor;
-  ctx.fillRect(cx, cy + 2, 5, cardH - 4);
 
   ctx.fillStyle = '#FFFFFF';
   ctx.font = `700 ${compact ? 12 : 16}px ${MONO_FONT}`;
@@ -953,8 +965,8 @@ function drawCriticalBanner(
   ctx.textBaseline = 'middle';
   ctx.fillText(
     title,
-    cx + cardW * 0.5 + 2,
-    subtitle ? cy + (compact ? 18 : 26) : cy + cardH * 0.5,
+    cx + cardW * 0.5,
+    subtitle ? cy + (compact ? 17 : 26) : cy + cardH * 0.5,
     cardW - 20,
   );
 
@@ -963,8 +975,8 @@ function drawCriticalBanner(
     ctx.font = `500 ${compact ? 10 : 12}px ${SANS_FONT}`;
     ctx.fillText(
       subtitle,
-      cx + cardW * 0.5 + 2,
-      cy + (compact ? 37 : 52),
+      cx + cardW * 0.5,
+      cy + (compact ? 35 : 52),
       cardW - 22,
     );
   }
@@ -982,28 +994,32 @@ function drawTagOverlay(
   rotDeg: CameraDisplayRotation,
   options: CameraRenderOptions,
   placedLabelRects: Rect[],
+  calibrationMinimal = false,
 ): void {
   const isUnknown =
-    tag.in_layout === false ||
-    tag.reject_reason === 'not_in_layout' ||
-    unknownSet.has(tag.tag_id);
+    !calibrationMinimal &&
+    (tag.in_layout === false ||
+      tag.reject_reason === 'not_in_layout' ||
+      unknownSet.has(tag.tag_id));
   const isHighAmbiguity =
+    !calibrationMinimal &&
     !isUnknown &&
     (tag.reject_reason === 'ambiguity' ||
       tag.ambiguity > HIGH_AMBIGUITY_RATIO_THRESHOLD ||
       (tag.valid && result.pose_trust === 'high_ambiguity'));
-  const isRejected = !isUnknown && !isHighAmbiguity && !tag.valid;
+  const isRejected = !calibrationMinimal && !isUnknown && !isHighAmbiguity && !tag.valid;
   if (isRejected && !options.showRejected) return;
 
   const c = tag.corners_px;
   if (!c || c.length < QUAD_CORNER_COORDS) return;
 
   const isSingleTag =
+    !calibrationMinimal &&
     !isUnknown &&
     tag.valid &&
     !isHighAmbiguity &&
     (result.is_single_tag || result.pose_trust === 'single_tag_low_trust');
-  const isSelected = options.selectedTagId === tag.tag_id;
+  const isSelected = !calibrationMinimal && options.selectedTagId === tag.tag_id;
   const compact = Boolean(options.compact);
 
   const p0 = sourcePointToCanvasPoint(c[0], c[1], srcW, srcH, videoRect, rotDeg);
@@ -1097,8 +1113,8 @@ function drawTagOverlay(
     }
   }
 
-  // Tag ID + distance (m) + pose ambiguity + trust warning badges
-  if (options.showTagIds) {
+  // Tag ID + distance (m) + pose ambiguity + trust warning badges (suppressed during calibration)
+  if (options.showTagIds && !calibrationMinimal) {
     const center = sourcePointToCanvasPoint(
       tag.center_px[0],
       tag.center_px[1],
@@ -1301,8 +1317,42 @@ export function renderCameraCanvas(
     ctx.stroke();
   }
 
-  // 2. Optical center crosshair reticle (detail view)
-  if (options.showCrosshair && !compact) {
+  const isCalibrating = Boolean(cameraState?.calibration_session?.active);
+  const activeCalBoard = cameraState?.calibration_session?.board_spec?.board_type;
+  const isImageBasedCalBoard =
+    isCalibrating &&
+    (activeCalBoard === 'checkerboard' ||
+      activeCalBoard === 'charuco' ||
+      activeCalBoard === 'asymmetric_circles');
+
+  // Compute live frame age & blocking hardware/disabled fault states upfront so offline streams
+  // never render stale AprilTag/object pills underneath the centered critical status placard.
+  const ageMs =
+    options.frameAgeMs !== undefined
+      ? options.frameAgeMs
+      : cameraBuffer && cameraBuffer.lastPacketLocalMs > 0
+        ? Math.max(cameraBuffer.serverFrameAgeMs, nowMs - cameraBuffer.lastPacketLocalMs)
+        : cameraState?.frame_age_ms ?? 0;
+
+  const isDisabled = cameraState ? !cameraState.enabled : false;
+  const osFault = cameraState?.os_fault ?? cameraBuffer?.osFault ?? 'none';
+  const isPermissionDenied = osFault === 'permission_denied';
+  const isDeviceInUse = osFault === 'device_in_use';
+  const isDisconnected =
+    osFault === 'bus_dropped' || cameraState?.status === 'disconnected';
+  const isOpenFailed = osFault === 'open_failed';
+  const isStale =
+    !isDisabled &&
+    !isPermissionDenied &&
+    !isDeviceInUse &&
+    !isDisconnected &&
+    !isOpenFailed &&
+    (cameraState?.status === 'stale' || ageMs > staleThreshold);
+  const hasBlockingOfflineFault =
+    isDisabled || isPermissionDenied || isDeviceInUse || isDisconnected || isOpenFailed;
+
+  // 2. Optical center crosshair reticle (detail view, hidden during active calibration or offline faults)
+  if (options.showCrosshair && !compact && !isCalibrating && !hasBlockingOfflineFault) {
     const cx = videoRect.x + videoRect.w * 0.5;
     const cy = videoRect.y + videoRect.h * 0.5;
     ctx.save();
@@ -1325,8 +1375,14 @@ export function renderCameraCanvas(
     ctx.restore();
   }
 
-  // 3. Generic 2D object overlays
-  if (options.showObjects && result && result.objects.length > 0) {
+  // 3. Generic 2D object overlays (suppressed during active calibration or offline faults)
+  if (
+    options.showObjects &&
+    !isCalibrating &&
+    !hasBlockingOfflineFault &&
+    result &&
+    result.objects.length > 0
+  ) {
     ctx.save();
     for (const obj of result.objects) {
       const [bx, by, bw, bh] = obj.bbox_px;
@@ -1365,10 +1421,11 @@ export function renderCameraCanvas(
     ctx.restore();
   }
 
-  // 4. AprilTag detection overlays (sorted deterministically by tag_id for flicker-free pill placement)
+  // 4. AprilTag detection overlays (suppressed for image-based calibration boards and offline faults;
+  //    kept minimal without noisy pose/layout diagnostics during tag-based calibration)
   const unknownIds = result?.unknown_tag_ids ?? [];
   const unknownSet = new Set<number>(unknownIds);
-  if (result && result.tags.length > 0) {
+  if (result && result.tags.length > 0 && !isImageBasedCalBoard && !hasBlockingOfflineFault) {
     const placedLabelRects: Rect[] = [];
     const sortedTags =
       result.tags.length > 1
@@ -1386,6 +1443,7 @@ export function renderCameraCanvas(
         rotDeg,
         options,
         placedLabelRects,
+        isCalibrating,
       );
     }
   }
@@ -1395,28 +1453,7 @@ export function renderCameraCanvas(
     drawCalibrationOverlay(ctx, videoRect, srcW, srcH, cameraState, compact, rotDeg);
   }
 
-  // 6. Compute live frame age & detect blocking faults
-  const ageMs =
-    options.frameAgeMs !== undefined
-      ? options.frameAgeMs
-      : cameraBuffer && cameraBuffer.lastPacketLocalMs > 0
-        ? Math.max(cameraBuffer.serverFrameAgeMs, nowMs - cameraBuffer.lastPacketLocalMs)
-        : cameraState?.frame_age_ms ?? 0;
-
-  const isDisabled = cameraState ? !cameraState.enabled : false;
-  const osFault = cameraState?.os_fault ?? cameraBuffer?.osFault ?? 'none';
-  const isPermissionDenied = osFault === 'permission_denied';
-  const isDeviceInUse = osFault === 'device_in_use';
-  const isDisconnected =
-    osFault === 'bus_dropped' || cameraState?.status === 'disconnected';
-  const isOpenFailed = osFault === 'open_failed';
-  const isStale =
-    !isDisabled &&
-    !isPermissionDenied &&
-    !isDeviceInUse &&
-    !isDisconnected &&
-    !isOpenFailed &&
-    (cameraState?.status === 'stale' || ageMs > staleThreshold);
+  // 6. Blocking fault & status banners
 
   if (isDisabled) {
     drawCriticalBanner(
@@ -1518,7 +1555,14 @@ export function renderCameraCanvas(
     false;
   let topRibbonY = videoRect.y + (compact ? 14 : 20);
 
-  if (!isDisabled && !isDisconnected && !isPermissionDenied && !isDeviceInUse && !calibrated) {
+  if (
+    !isCalibrating &&
+    !isDisabled &&
+    !isDisconnected &&
+    !isPermissionDenied &&
+    !isDeviceInUse &&
+    !calibrated
+  ) {
     const resStr = `${srcW}×${srcH}`;
     drawPill(
       ctx,
@@ -1535,7 +1579,7 @@ export function renderCameraCanvas(
     topRibbonY += compact ? 22 : 28;
   }
 
-  if (unknownIds.length > 0 && !isDisabled && !isDisconnected) {
+  if (!isCalibrating && unknownIds.length > 0 && !isDisabled && !isDisconnected) {
     drawPill(
       ctx,
       compact

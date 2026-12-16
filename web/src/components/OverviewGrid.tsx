@@ -87,18 +87,20 @@ function CameraOverviewCard({
   return (
     <article className={cardTone} aria-label={`Camera ${camera.name}`}>
       <div className="cam-card-header">
-        <div className="cam-card-identity">
-          <h3 className="cam-card-name">{camera.name}</h3>
-          <div className="cam-card-port" title={camera.stable_key}>
-            <span className="camera-port-name">{camera.usb_port || camera.stable_key} · </span>
-            {camera.negotiated_mode.width}×{camera.negotiated_mode.height}
-            {' · '}{camera.stream.enabled ? `${Math.round(camera.estimated_bitrate_kbps)} kbps` : 'Stream paused'}
+        <div className="cam-card-title-row">
+          <div className="cam-card-identity">
+            <h3 className="cam-card-name">{camera.name}</h3>
           </div>
+          <StatusBadge
+            severity={statusDisp.severity === 'ok' && source !== 'Live' ? 'primary' : statusDisp.severity}
+            label={statusDisp.severity === 'ok' ? source.toUpperCase() : statusDisp.label}
+          />
         </div>
-        <StatusBadge
-          severity={statusDisp.severity === 'ok' && source !== 'Live' ? 'primary' : statusDisp.severity}
-          label={statusDisp.severity === 'ok' ? source.toUpperCase() : statusDisp.label}
-        />
+        <div className="cam-card-port" title={camera.stable_key}>
+          <span className="camera-port-name">{camera.usb_port || camera.stable_key} · </span>
+          {camera.negotiated_mode.width}×{camera.negotiated_mode.height}
+          {' · '}{camera.stream.enabled ? `${Math.round(camera.estimated_bitrate_kbps)} kbps` : 'Stream paused'}
+        </div>
       </div>
 
       <div className="cam-thumb-stage">
@@ -177,7 +179,7 @@ function CameraOverviewCard({
       <div className="cam-card-footer">
         <button
           type="button"
-          className="btn btn-compact btn-ghost"
+          className="btn btn-compact cam-card-action-btn"
           disabled={disabled}
           aria-pressed={camera.enabled}
           aria-label={camera.enabled ? `Disable ${camera.name}` : `Enable ${camera.name}`}
@@ -189,7 +191,7 @@ function CameraOverviewCard({
 
         <button
           type="button"
-          className="btn btn-compact btn-ghost"
+          className="btn btn-compact cam-card-action-btn"
           aria-label={`Identify ${camera.name}`}
           onClick={onIdentify}
         >

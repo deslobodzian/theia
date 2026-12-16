@@ -146,10 +146,10 @@ export function AsymmetricCirclesConfigSection({
 
   return (
     <div className="stack-sm">
-      <div className="grid-2">
+      <div className="cal-preset-paper-row">
         <div className="field-group">
           <span className="field-label">Normal Paper Presets</span>
-          <div className="row-wrap">
+          <div className="cal-preset-list">
             {ASYMMETRIC_CIRCLES_UI_PRESETS.map((preset) => {
               const presetSpMm = Number((preset.spacing_m * MM_PER_M).toFixed(1));
               const presetDiaMm = Number((preset.diameter_m * MM_PER_M).toFixed(1));
@@ -193,6 +193,7 @@ export function AsymmetricCirclesConfigSection({
             <option value="letter">{CIRCLES_GRID_PAPERS.letter.label}</option>
             <option value="a4">{CIRCLES_GRID_PAPERS.a4.label}</option>
           </select>
+          <span className="field-hint">Print at 100% scale</span>
         </div>
       </div>
 
@@ -219,7 +220,7 @@ export function AsymmetricCirclesConfigSection({
           <label htmlFor={rowsId} className="field-label">
             Rows
           </label>
-          <span className="field-hint mono">staggered rows ({circleCount} circles)</span>
+          <span className="field-hint mono">staggered ({circleCount} circles)</span>
           <input
             id={rowsId}
             type="number"
@@ -260,7 +261,7 @@ export function AsymmetricCirclesConfigSection({
             Dot Diameter (mm)
           </label>
           <span className="field-hint mono">
-            {parsedDiameterM.toFixed(4)} m ({diameterRatio.toFixed(2)}× spacing)
+            {parsedDiameterM.toFixed(4)} m ({diameterRatio.toFixed(2)}×)
           </span>
           <input
             id={diameterId}

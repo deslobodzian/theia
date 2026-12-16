@@ -1,8 +1,12 @@
 import {memo, useEffect, useId, useRef, useState} from 'react';
+import type {CalibrationCaptureOutcome} from '../store/visionStore';
 import {
   CALIBRATION_CELL_COVERED_SAMPLES,
+  CALIBRATION_CELL_REQUIRED_SAMPLES,
   CALIBRATION_GRID_CELLS,
   CALIBRATION_GRID_DIM,
+  CALIBRATION_MIN_CELLS_COVERED,
+  CALIBRATION_MIN_SCALE_BUCKETS,
   DEFAULT_CHARUCO_COLS,
   DEFAULT_CHARUCO_MARKER_SIZE_M,
   DEFAULT_CHARUCO_ROWS,
@@ -31,7 +35,6 @@ import {
   MIN_CIRCLES_COLS,
   MIN_CIRCLES_ROWS,
   MIN_CIRCLES_SPACING_M,
-  MS_PER_S,
   POOR_CALIBRATION_RMS_PX,
   type ArucoDictionaryId,
   type CalibrationBoardSpec,
@@ -56,6 +59,19 @@ import {
   MIN_CIRCLES_DIAMETER_RATIO,
   type CirclesGridPaperSize,
 } from './asymmetricCirclesSvg';
+import {
+  countCoveredCells,
+  describeRemainingSolveRequirement,
+  DISPLAY_CELL_SHORT_LABELS,
+  displayToSensorCell,
+  findHighlightedTargetCell,
+  flattenCoverageGrid,
+  formatActiveBoardSummary,
+  formatLiveDetectionMetric,
+  resolveCalibrationInstruction,
+  type CalibrationRejectionKind,
+} from './calibrationGuidance';
+import {StatusBadge, UnsavedChangesBanner} from './CameraFaultBanners';
 import {CharucoConfigSection} from './CharucoConfigSection';
 import type {CharucoPaperSize} from './charucoSvg';
 import {
@@ -65,16 +81,17 @@ import {
   type CheckerboardSvgSpec,
 } from './checkerboardSvg';
 import {CheckerboardConfigSection} from './CheckerboardConfigSection';
-import {StatusBadge, UnsavedChangesBanner} from './CameraFaultBanners';
 import {
   IconAlertTriangle,
   IconCheckCircle,
   IconCrosshair,
   IconDownload,
   IconPrinter,
+  IconSave,
   IconTrash,
   IconUpload,
 } from './Icons';
+import {useStabilizedBoardDetection} from './uiStability';
 
 interface CalibrationTabProps {
   camera: CameraState;
@@ -83,7 +100,7 @@ interface CalibrationTabProps {
   saving: boolean;
   onSaveConfig: () => Promise<void>;
   onStart: (opts: CalibrationStartRequest) => Promise<void>;
-  onCapture: () => Promise<void>;
+  onCapture: () => Promise<CalibrationCaptureOutcome | void>;
   onSolve: () => Promise<void>;
   onCancel: () => Promise<void>;
   onDeleteSample: (sampleId: number) => Promise<void>;
@@ -98,6 +115,17 @@ interface CalibrationTabProps {
   ) => Promise<ImportCalibrationResponse | null>;
   getLastError?: () => string | null;
 }
+
+type BusyAction = 'start' | 'capture' | 'solve' | 'cancel' | 'io' | null;
+
+interface LocalCaptureFeedback {
+  kind: CalibrationRejectionKind | null;
+  message: string;
+}
+
+type PendingDeleteFocus =
+  | {deletedId: number; kind: 'sample'; targetId: number}
+  | {deletedId: number; kind: 'summary'};
 
 // Calibration board defaults & input bounds (matches core/calibration_session.hpp & vision_server.cc).
 const MIN_BOARD_COLS = 2;
@@ -138,32 +166,6 @@ export const AUTO_CAPTURE_INTERVAL_MS = 1500;
 // Per-view RMS badge thresholds for visual inspection of individual calibration frames.
 const VIEW_RMS_OK_THRESHOLD_PX = 0.5;
 const VIEW_RMS_WARN_THRESHOLD_PX = 1.0;
-
-const CELL_LABELS = [
-  'Top-L',
-  'Top-C',
-  'Top-R',
-  'Mid-L',
-  'Center',
-  'Mid-R',
-  'Bot-L',
-  'Bot-C',
-  'Bot-R',
-];
-
-function flattenCoverageGrid(grid: number[] | number[][] | undefined): number[] {
-  if (!grid || !Array.isArray(grid)) {
-    return new Array<number>(CALIBRATION_GRID_CELLS).fill(0);
-  }
-  const flat = Array.isArray(grid[0])
-    ? (grid as number[][]).flat()
-    : (grid as number[]);
-  const out = new Array<number>(CALIBRATION_GRID_CELLS).fill(0);
-  for (let i = 0; i < CALIBRATION_GRID_CELLS; i++) {
-    out[i] = Number(flat[i] ?? 0);
-  }
-  return out;
-}
 
 export function hasKnownRms(rmsPx: number | null | undefined): rmsPx is number {
   return typeof rmsPx === 'number' && Number.isFinite(rmsPx) && rmsPx >= 0;
@@ -239,6 +241,26 @@ export function formatImportCalibrationNotice(
     message: `Imported ${res.resolution} calibration (${rec.distortion_model}, ${rmsLabel}).${warningSuffix ? ` ${warningSuffix}` : ''}`,
     severity: warningSuffix || effectiveQuality === 'Unknown' ? 'warn' : 'ok',
   };
+}
+
+function formatDistortionModelShort(model: DistortionModel | undefined): string {
+  switch (model) {
+    case 'kannala_brandt':
+      return 'Kannala-Brandt';
+    case 'pinhole':
+      return 'Pinhole';
+    case 'brown_conrady':
+    default:
+      return 'Brown-Conrady';
+  }
+}
+
+function formatResolutionDisplay(resKey: string): string {
+  const parts = resKey.split('x');
+  if (parts.length === 2 && parts[0] && parts[1]) {
+    return `${parts[0]} × ${parts[1]}`;
+  }
+  return resKey;
 }
 
 function hasSchurUncertainty(src: {
@@ -439,9 +461,19 @@ export const CalibrationTab = memo(function CalibrationTab({
   const spacingId = useId();
   const firstIdInput = useId();
   const distModelId = useId();
+  const autoCaptureLabelId = useId();
+  const overwriteTitleId = useId();
+  const cancelTitleId = useId();
 
-  const [busy, setBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState<BusyAction>(null);
+  const busy = busyAction !== null;
   const [autoCapture, setAutoCapture] = useState(false);
+  const [captureFeedback, setCaptureFeedback] =
+    useState<LocalCaptureFeedback | null>(null);
+  const [autoCaptureStoppedReason, setAutoCaptureStoppedReason] = useState<
+    string | null
+  >(null);
+  const [srAnnouncement, setSrAnnouncement] = useState('');
   const [deletingSampleId, setDeletingSampleId] = useState<number | null>(null);
   const [importFormat, setImportFormat] = useState<CalibrationImportFormat>('auto');
   const [importFileName, setImportFileName] = useState<string>('');
@@ -449,13 +481,19 @@ export const CalibrationTab = memo(function CalibrationTab({
   const [ioNotice, setIoNotice] = useState<string | null>(null);
   const [ioNoticeSeverity, setIoNoticeSeverity] = useState<'ok' | 'warn'>('ok');
   const [confirmOverwriteOpen, setConfirmOverwriteOpen] = useState(false);
+  const [confirmCancelOpen, setConfirmCancelOpen] = useState(false);
+
   const overwriteDialogRef = useRef<HTMLDialogElement | null>(null);
+  const cancelDialogRef = useRef<HTMLDialogElement | null>(null);
+  const captureBtnRef = useRef<HTMLButtonElement | null>(null);
+  const samplesSummaryRef = useRef<HTMLElement | null>(null);
+  const deleteBtnRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
+  const pendingDeleteFocusRef = useRef<PendingDeleteFocus | null>(null);
   const autoCaptureInFlightRef = useRef(false);
   const onCaptureRef = useRef(onCapture);
   onCaptureRef.current = onCapture;
   const busyRef = useRef(busy);
   busyRef.current = busy;
-  const overwriteTitleId = useId();
 
   const specInit = camera.calibration_session.board_spec;
   const isInitApril =
@@ -574,6 +612,10 @@ export const CalibrationTab = memo(function CalibrationTab({
       setDistortionModel(camera.calibration_session.distortion_model);
     }
     setAutoCapture(false);
+    setCaptureFeedback(null);
+    setAutoCaptureStoppedReason(null);
+    setConfirmOverwriteOpen(false);
+    setConfirmCancelOpen(false);
     setImportFileName('');
     setIoError(null);
     setIoNotice(null);
@@ -586,7 +628,13 @@ export const CalibrationTab = memo(function CalibrationTab({
   const calEntries = Object.entries(camera.calibrations ?? {});
   const session = camera.calibration_session;
   const grid = flattenCoverageGrid(session.coverage_grid);
+  const cellsCovered = session.cells_covered ?? countCoveredCells(grid);
+  const scaleBucketsHit =
+    (session.scale_buckets.near > 0 ? 1 : 0) +
+    (session.scale_buckets.mid > 0 ? 1 : 0) +
+    (session.scale_buckets.far > 0 ? 1 : 0);
   const rotDeg = getCameraDisplayRotationDeg(camera.extrinsics);
+  const sessionResetKey = `${camera.stable_key}:${session.active ? '1' : '0'}`;
 
   const parsedAprilCols = Math.max(
     MIN_BOARD_COLS,
@@ -721,13 +769,14 @@ export const CalibrationTab = memo(function CalibrationTab({
     (boardType === 'asymmetric_circles' && !ciStartValid);
   const existingCalibration = camera.calibrations?.[activeResKey];
 
+  // Native modal dialog synchronization (Overwrite & Discard confirmation)
   useEffect(() => {
     const dlg = overwriteDialogRef.current;
     if (!dlg) return;
     if (confirmOverwriteOpen && !dlg.open) {
-      dlg.showModal();
+      dlg.showModal?.();
     } else if (!confirmOverwriteOpen && dlg.open) {
-      dlg.close();
+      dlg.close?.();
     }
   }, [confirmOverwriteOpen]);
 
@@ -742,17 +791,86 @@ export const CalibrationTab = memo(function CalibrationTab({
     return () => dlg.removeEventListener('close', handleClose);
   }, []);
 
-  async function runAction(fn: () => Promise<void>) {
-    setBusy(true);
+  useEffect(() => {
+    const dlg = cancelDialogRef.current;
+    if (!dlg) return;
+    if (confirmCancelOpen && !dlg.open) {
+      dlg.showModal?.();
+    } else if (!confirmCancelOpen && dlg.open) {
+      dlg.close?.();
+    }
+  }, [confirmCancelOpen]);
+
+  useEffect(() => {
+    const dlg = cancelDialogRef.current;
+    if (!dlg) return;
+    const handleClose = () => {
+      dlg.returnValue = '';
+      setConfirmCancelOpen(false);
+    };
+    dlg.addEventListener('close', handleClose);
+    return () => dlg.removeEventListener('close', handleClose);
+  }, []);
+
+  async function runAction<T>(
+    action: Exclude<BusyAction, null>,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    setBusyAction(action);
     try {
-      await fn();
+      return await fn();
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   }
 
+  async function executeCapture(): Promise<void> {
+    const outcome = await runAction('capture', () => onCaptureRef.current());
+    if (!outcome) {
+      setCaptureFeedback(null);
+      return;
+    }
+    if (outcome.accepted) {
+      setCaptureFeedback(null);
+      return;
+    }
+    if (outcome.blocking) {
+      // Blocking faults (Match Lock, disconnect, stale, 5xx) surface globally via VisionStore.lastError.
+      return;
+    }
+    const nextMsg =
+      outcome.rejectionMessage || 'Move or tilt the board to a new angle.';
+    const nextKind = outcome.rejectionKind;
+    setCaptureFeedback((prev) =>
+      prev && prev.kind === nextKind && prev.message === nextMsg
+        ? prev
+        : {kind: nextKind, message: nextMsg},
+    );
+  }
+
+  const samples = session.samples ?? [];
+
   async function handleDeleteSample(sampleId: number) {
     if (disabled || busy || deletingSampleId !== null) return;
+    const idx = samples.findIndex((s) => s.id === sampleId);
+    const nextSample = idx >= 0 ? samples[idx + 1] : undefined;
+    const prevSample = idx > 0 ? samples[idx - 1] : undefined;
+    if (nextSample) {
+      pendingDeleteFocusRef.current = {
+        deletedId: sampleId,
+        kind: 'sample',
+        targetId: nextSample.id,
+      };
+    } else if (prevSample) {
+      pendingDeleteFocusRef.current = {
+        deletedId: sampleId,
+        kind: 'sample',
+        targetId: prevSample.id,
+      };
+    } else {
+      pendingDeleteFocusRef.current = {deletedId: sampleId, kind: 'summary'};
+    }
+
     setDeletingSampleId(sampleId);
     try {
       await onDeleteSample(sampleId);
@@ -760,6 +878,32 @@ export const CalibrationTab = memo(function CalibrationTab({
       setDeletingSampleId(null);
     }
   }
+
+  // Restore focus predictably to the neighboring sample Delete button, summary, or Capture Sample after deletion.
+  useEffect(() => {
+    if (deletingSampleId !== null) return;
+    const pending = pendingDeleteFocusRef.current;
+    if (!pending) return;
+    if (samples.some((s) => s.id === pending.deletedId)) {
+      // Deletion did not remove the row (e.g. rejected); leave focus on the existing button.
+      deleteBtnRefs.current.get(pending.deletedId)?.focus();
+      pendingDeleteFocusRef.current = null;
+      return;
+    }
+    pendingDeleteFocusRef.current = null;
+    if (pending.kind === 'sample') {
+      const targetBtn = deleteBtnRefs.current.get(pending.targetId);
+      if (targetBtn) {
+        targetBtn.focus();
+        return;
+      }
+    }
+    if (samplesSummaryRef.current) {
+      samplesSummaryRef.current.focus();
+      return;
+    }
+    captureBtnRef.current?.focus();
+  }, [samples, deletingSampleId]);
 
   async function handleExportCalibration(format: CalibrationIoFormat) {
     if (busy) return;
@@ -769,8 +913,7 @@ export const CalibrationTab = memo(function CalibrationTab({
     const targetResKey = existingCalibration
       ? activeResKey
       : (calEntries[0]?.[0] ?? activeResKey);
-    setBusy(true);
-    try {
+    await runAction('io', async () => {
       const doc = await onExportJson(
         format,
         targetEntry?.width,
@@ -792,51 +935,62 @@ export const CalibrationTab = memo(function CalibrationTab({
       URL.revokeObjectURL(url);
       setIoNoticeSeverity('ok');
       setIoNotice(`Exported ${format} calibration JSON (${targetResKey}).`);
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   async function handleImportCalibrationFile(file: File | null) {
     if (!file || disabled || busy) return;
     setIoError(null);
     setIoNotice(null);
-    setBusy(true);
-    try {
-      const text = await file.text();
-      let parsed: unknown;
+    await runAction('io', async () => {
       try {
-        parsed = JSON.parse(text) as unknown;
-      } catch (parseErr) {
-        setIoError(
-          `Could not parse calibration JSON: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`,
-        );
-        return;
+        const text = await file.text();
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(text) as unknown;
+        } catch (parseErr) {
+          setIoError(
+            `Could not parse calibration JSON: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`,
+          );
+          return;
+        }
+        const res = await onImportJson(importFormat, parsed);
+        if (res?.ok) {
+          const notice = formatImportCalibrationNotice(res);
+          setIoNoticeSeverity(notice.severity);
+          setIoNotice(notice.message);
+        } else {
+          setIoError(getLastError?.() || 'Calibration import failed.');
+        }
+      } catch (err) {
+        setIoError(err instanceof Error ? err.message : String(err));
       }
-      const res = await onImportJson(importFormat, parsed);
-      if (res?.ok) {
-        const notice = formatImportCalibrationNotice(res);
-        setIoNoticeSeverity(notice.severity);
-        setIoNotice(notice.message);
-      } else {
-        setIoError(getLastError?.() || 'Calibration import failed.');
-      }
-    } catch (err) {
-      setIoError(
-        err instanceof Error ? err.message : String(err),
-      );
-    } finally {
-      setBusy(false);
-    }
+    });
   }
-
-  const samples = session.samples ?? [];
 
   const liveDetected = Boolean(session.live_board_detected);
   const liveDetectedRef = useRef(liveDetected);
   liveDetectedRef.current = liveDetected;
+  const displayedDetected = useStabilizedBoardDetection(liveDetected, sessionResetKey);
+
   const liveTags = session.live_matched_tags ?? 0;
   const liveCorners = session.live_matched_corners ?? 0;
+  const heldMetricsRef = useRef({
+    resetKey: sessionResetKey,
+    tags: liveTags,
+    corners: liveCorners,
+  });
+  if (heldMetricsRef.current.resetKey !== sessionResetKey) {
+    heldMetricsRef.current = {
+      resetKey: sessionResetKey,
+      tags: liveTags,
+      corners: liveCorners,
+    };
+  } else if (liveDetected) {
+    heldMetricsRef.current.tags = liveTags;
+    heldMetricsRef.current.corners = liveCorners;
+  }
+
   const activeBoardType: CalibrationBoardType = session.active
     ? (session.board_spec?.board_type ?? boardType)
     : boardType;
@@ -859,22 +1013,111 @@ export const CalibrationTab = memo(function CalibrationTab({
       : parsedCiRows;
   const expectedCircleCenters = activeCiCols * activeCiRows;
 
-  // Auto-disable hands-free Auto-Capture if session stops, Match Lock activates, or coverage completes.
+  // Clear local rejection feedback when session ends or accepted sample count increases.
+  const prevSessionActiveRef = useRef(session.active);
+  const prevSamplesCapturedRef = useRef(session.samples_captured);
+  const prevDisplayedDetectedRef = useRef(displayedDetected);
+  const prevReadyToSolveRef = useRef(session.ready_to_solve);
+
   useEffect(() => {
-    if (
-      autoCapture &&
-      !shouldAutoCaptureRemainEnabled({
-        autoCaptureEnabled: autoCapture,
-        sessionActive: session.active,
-        disabled,
-        readyToSolve: session.ready_to_solve,
-      })
-    ) {
+    if (!session.active) {
+      setCaptureFeedback(null);
+      setAutoCaptureStoppedReason(null);
+      setConfirmCancelOpen(false);
+    }
+  }, [session.active]);
+
+  useEffect(() => {
+    if (session.samples_captured > prevSamplesCapturedRef.current) {
+      setCaptureFeedback(null);
+    }
+  }, [session.samples_captured]);
+
+  // Announce meaningful calibration transitions once for assistive tech (never frame-by-frame spam).
+  useEffect(() => {
+    const wasActive = prevSessionActiveRef.current;
+    const prevCount = prevSamplesCapturedRef.current;
+    const prevDet = prevDisplayedDetectedRef.current;
+    const prevReady = prevReadyToSolveRef.current;
+
+    prevSessionActiveRef.current = session.active;
+    prevSamplesCapturedRef.current = session.samples_captured;
+    prevDisplayedDetectedRef.current = displayedDetected;
+    prevReadyToSolveRef.current = session.ready_to_solve;
+
+    if (!session.active) return;
+
+    if (!wasActive) {
+      setSrAnnouncement(
+        `Calibration started for ${session.resolution_key || activeResKey}.`,
+      );
+      return;
+    }
+    if (session.ready_to_solve && !prevReady) {
+      setSrAnnouncement(
+        `Coverage complete with ${session.samples_captured} samples. Ready to solve calibration.`,
+      );
+      return;
+    }
+    if (session.samples_captured > prevCount) {
+      setSrAnnouncement(
+        `Sample ${session.samples_captured} of ${session.min_samples} captured.`,
+      );
+      return;
+    }
+    if (session.samples_captured < prevCount) {
+      setSrAnnouncement(
+        `Sample deleted. ${session.samples_captured} samples remaining.`,
+      );
+      return;
+    }
+    if (displayedDetected !== prevDet) {
+      setSrAnnouncement(
+        displayedDetected ? 'Board detected.' : 'Searching for board.',
+      );
+    }
+  }, [
+    session.active,
+    session.samples_captured,
+    session.min_samples,
+    session.ready_to_solve,
+    session.resolution_key,
+    activeResKey,
+    displayedDetected,
+  ]);
+
+  useEffect(() => {
+    if (captureFeedback?.message) {
+      setSrAnnouncement(captureFeedback.message);
+    }
+  }, [captureFeedback]);
+
+  useEffect(() => {
+    if (autoCaptureStoppedReason) {
+      setSrAnnouncement(autoCaptureStoppedReason);
+    }
+  }, [autoCaptureStoppedReason]);
+
+  // Auto-disable hands-free Auto-Capture with a clear reason if session stops, Match Lock activates, or coverage completes.
+  useEffect(() => {
+    if (!autoCapture) return;
+    if (!session.active) {
       setAutoCapture(false);
+      setAutoCaptureStoppedReason(null);
+      return;
+    }
+    if (disabled) {
+      setAutoCapture(false);
+      setAutoCaptureStoppedReason('Auto-Capture stopped — Match Lock active.');
+      return;
+    }
+    if (session.ready_to_solve) {
+      setAutoCapture(false);
+      setAutoCaptureStoppedReason('Auto-Capture stopped — ready to solve.');
     }
   }, [autoCapture, session.active, disabled, session.ready_to_solve]);
 
-  // Hands-free Auto-Capture timer (non-overlapping single-in-flight capture attempts on steady cooldown).
+  // Hands-free Auto-Capture timer (strictly bound to raw live_board_detected, non-overlapping single-in-flight).
   useEffect(() => {
     if (
       !shouldAutoCaptureRemainEnabled({
@@ -901,7 +1144,7 @@ export const CalibrationTab = memo(function CalibrationTab({
         return;
       }
       autoCaptureInFlightRef.current = true;
-      void runAction(() => onCaptureRef.current()).finally(() => {
+      void executeCapture().finally(() => {
         autoCaptureInFlightRef.current = false;
       });
     }, AUTO_CAPTURE_INTERVAL_MS);
@@ -928,66 +1171,69 @@ export const CalibrationTab = memo(function CalibrationTab({
           ? 'OpenCV Asymmetric Circles Grid for sub-pixel blob centroid calibration that tolerates slight lens defocus.'
           : 'Use a flat, rigid AprilGrid (tag36h11) board for accurate lens distortion modeling. Measure the black border width after printing.';
 
-  const liveStatusTitle = (() => {
-    if (activeBoardType === 'checkerboard') {
-      return liveDetected
-        ? `Checkerboard detected (${liveCorners}/${expectedCbCorners} corners)`
-        : 'No checkerboard detected — hold printed pattern flat in view';
-    }
-    if (activeBoardType === 'charuco') {
-      return liveDetected
-        ? `ChArUco detected (${liveTags} ${liveTags === 1 ? 'marker' : 'markers'}, ${liveCorners} ${liveCorners === 1 ? 'corner' : 'corners'})`
-        : 'No ChArUco board detected — hold printed pattern in view';
-    }
-    if (activeBoardType === 'asymmetric_circles') {
-      return liveDetected
-        ? `Circles grid detected (${liveCorners}/${expectedCircleCenters} centers)`
-        : 'No circles grid detected — hold printed pattern flat in view';
-    }
-    return liveDetected
-      ? `Board detected: ${liveTags} ${liveTags === 1 ? 'tag' : 'tags'} / ${liveCorners} corners`
-      : 'No calibration board in view';
-  })();
+  const activeBoardShort = formatActiveBoardSummary(
+    session.board_spec,
+    activeBoardType,
+  );
+  const activeDistortionShort = formatDistortionModelShort(
+    session.distortion_model ?? distortionModel,
+  );
+  const activeBoardSummary = `${activeBoardShort} · ${activeDistortionShort}`;
 
-  const liveStatusDetail = (() => {
-    if (activeBoardType === 'checkerboard') {
-      return liveDetected
-        ? 'Hold the printed checkerboard steady and click Capture Sample.'
-        : `Keep all ${activeCbCols}×${activeCbRows} inner corners (${activeCbCols + 1}×${activeCbRows + 1} squares) clearly visible with even lighting and a clean white border.`;
-    }
-    if (activeBoardType === 'charuco') {
-      return liveDetected
-        ? 'Partial board views near image edges are supported — hold steady and click Capture Sample.'
-        : 'Show at least 6 interior ChArUco corners adjacent to decoded ArUco markers clearly inside the frame.';
-    }
-    if (activeBoardType === 'asymmetric_circles') {
-      return liveDetected
-        ? 'Hold the circles grid steady and click Capture Sample.'
-        : `Keep all ${activeCiCols}×${activeCiRows} (${expectedCircleCenters}) dark circles visible against a clean white surround.`;
-    }
-    return liveDetected
-      ? 'Hold the target steady and click Capture Sample.'
-      : `Show AprilGrid tag36h11 IDs ${currentAprilGridSpec.first_tag_id}–${
-          currentAprilGridSpec.first_tag_id +
-          currentAprilGridSpec.cols * currentAprilGridSpec.rows -
-          1
-        } clearly inside the frame.`;
-  })();
-
-  const fallbackGuidanceText =
+  const expectedMetricCorners =
     activeBoardType === 'checkerboard'
-      ? 'Move checkerboard pattern to an uncovered zone and click Capture Sample.'
-      : activeBoardType === 'charuco'
-        ? 'Move ChArUco board to an uncovered zone (edges and corners welcome) and click Capture Sample.'
-        : activeBoardType === 'asymmetric_circles'
-          ? 'Move asymmetric circles grid to an uncovered zone and click Capture Sample.'
-          : 'Move AprilGrid board to an uncovered zone and click Capture Sample.';
+      ? expectedCbCorners
+      : activeBoardType === 'asymmetric_circles'
+        ? expectedCircleCenters
+        : undefined;
+  const liveMetricText = formatLiveDetectionMetric({
+    detected: displayedDetected,
+    boardType: activeBoardType,
+    matchedTags: liveDetected ? liveTags : heldMetricsRef.current.tags,
+    matchedCorners: liveDetected ? liveCorners : heldMetricsRef.current.corners,
+    expectedCorners: expectedMetricCorners,
+  });
+
+  const highlightedTarget = findHighlightedTargetCell(session, rotDeg);
+  const remainingRequirement = describeRemainingSolveRequirement(session, rotDeg);
+  const instruction = resolveCalibrationInstruction({
+    session,
+    boardType: activeBoardType,
+    rotDeg,
+    displayedDetected,
+    autoCapture,
+    rejectionKind: captureFeedback?.kind ?? null,
+  });
+
+  const progressMax = Math.max(1, session.min_samples);
+  const progressValue = Math.min(session.samples_captured, progressMax);
+  const progressMetaText = session.ready_to_solve
+    ? 'All coverage requirements met — ready to solve.'
+    : session.samples_captured >= session.min_samples
+      ? (remainingRequirement ?? 'Additional coverage needed to solve.')
+      : `${cellsCovered} / ${CALIBRATION_MIN_CELLS_COVERED} required zones · ${scaleBucketsHit} / ${CALIBRATION_MIN_SCALE_BUCKETS} distances`;
+
+  const footerStatus = captureFeedback
+    ? {tone: 'warn' as const, text: captureFeedback.message}
+    : autoCaptureStoppedReason
+      ? {
+          tone: autoCaptureStoppedReason.includes('Match Lock')
+            ? ('warn' as const)
+            : ('info' as const),
+          text: autoCaptureStoppedReason,
+        }
+      : null;
+
+  const hasSolveVerdict =
+    !session.active &&
+    ((session.last_reproj_error_px !== null && Boolean(session.last_quality_label)) ||
+      session.applied_to_config === false);
 
   const boardConfigFieldset = (
     <fieldset className="fieldset-box">
       <legend>{boardLegendText}</legend>
 
-      <div className="grid-2">
+      <div className="stack-sm">
         <div className="field-group">
           <div className="field-label-group">
             <span className="field-label-group-lead">
@@ -1259,633 +1505,881 @@ export const CalibrationTab = memo(function CalibrationTab({
     </fieldset>
   );
 
-  const activeSessionFieldset = (
-    <fieldset className="fieldset-box">
-      <legend>Active Calibration Session</legend>
+  const activeCapturePanel = (
+    <div className="cal-active-panel">
+      <div className="cal-session-head">
+        <div className="cal-session-header">
+          <h3 className="cal-session-title">Calibration</h3>
+          <span className="cal-res-label">
+            {formatResolutionDisplay(session.resolution_key || activeResKey)}
+          </span>
+        </div>
+        <span className="cal-target-summary" title={activeBoardSummary}>
+          {activeBoardSummary}
+        </span>
+      </div>
 
-      <div className="stack-sm">
-          <div className="row-between">
-            <StatusBadge
-              severity={session.ready_to_solve ? 'ok' : 'primary'}
-              label={`Calibrating ${session.resolution_key || activeResKey}`}
-            />
-            <span className="mono">
-              <strong>{session.samples_captured}</strong> / {session.min_samples} samples
-            </span>
-          </div>
+      {/* Compact, persistent detection indicator with asymmetric hysteresis and tabular counts */}
+      <div className="cal-detect-row" data-detected={displayedDetected}>
+        <span className="cal-detect-lead">
+          <span className="cal-detect-icon" aria-hidden="true">
+            {displayedDetected ? (
+              <IconCheckCircle size={14} />
+            ) : (
+              <span className="status-dot status-dot-neutral" />
+            )}
+          </span>
+          <span>
+            {displayedDetected ? 'Board detected' : 'Searching for board'}
+          </span>
+        </span>
+        <span className="cal-detect-metric">{liveMetricText}</span>
+      </div>
 
-          {/* Real-time live board detection feedback right above Capture */}
-          <div
-            className={`alert-banner ${
-              liveDetected ? 'alert-banner-ok' : 'alert-banner-warn'
-            }`}
-            role="status"
-            aria-live="polite"
+      {/* Single unified, rotation-aware instruction */}
+      <p className="cal-instruction" data-tone={instruction.tone}>
+        {instruction.text}
+      </p>
+
+      {/* Prominent accepted sample count, native progress bar, and remaining solve requirement */}
+      <div className="cal-progress">
+        <div className="cal-progress-header">
+          <span className="cal-progress-label">Samples</span>
+          <span className="cal-sample-count">
+            <strong>{session.samples_captured}</strong> / {session.min_samples}
+          </span>
+        </div>
+        <progress
+          className="cal-progress-bar"
+          value={progressValue}
+          max={progressMax}
+          data-ready={session.ready_to_solve}
+          aria-label={`Calibration samples: ${session.samples_captured} of ${session.min_samples}`}
+        />
+        <p
+          className="cal-progress-meta"
+          data-ready={session.ready_to_solve}
+          data-warn={
+            !session.ready_to_solve &&
+            session.samples_captured >= session.min_samples
+          }
+          title={progressMetaText}
+        >
+          {progressMetaText}
+        </p>
+      </div>
+
+      {/* Compact side-by-side 3x3 coverage grid (display-oriented) + Near/Mid/Far/Tilt checklist */}
+      <div className="cal-coverage-row">
+        <div
+          className="cal-grid-3x3"
+          role="group"
+          aria-label="3 by 3 calibration board coverage grid"
+        >
+          {grid.map((_, idx) => {
+            const dr = Math.floor(idx / CALIBRATION_GRID_DIM);
+            const dc = idx % CALIBRATION_GRID_DIM;
+            const sensor = displayToSensorCell(dr, dc, rotDeg);
+            const count = grid[sensor.row * CALIBRATION_GRID_DIM + sensor.col] ?? 0;
+            const isExtra = count >= CALIBRATION_CELL_COVERED_SAMPLES;
+            const isCovered = count >= CALIBRATION_CELL_REQUIRED_SAMPLES;
+            const isTarget =
+              !isCovered &&
+              highlightedTarget !== null &&
+              highlightedTarget.displayRow === dr &&
+              highlightedTarget.displayCol === dc;
+            const cls = isExtra
+              ? 'cal-cell cal-cell-covered cal-cell-extra'
+              : isCovered
+                ? 'cal-cell cal-cell-covered'
+                : isTarget
+                  ? 'cal-cell cal-cell-target'
+                  : 'cal-cell';
+            const zoneLabel = DISPLAY_CELL_SHORT_LABELS[idx] ?? `Zone ${idx + 1}`;
+            const statusDesc = isExtra
+              ? `${count} samples (covered + extra)`
+              : isCovered
+                ? '1 sample (covered)'
+                : isTarget
+                  ? '0 samples (next target)'
+                  : '0 samples (uncovered)';
+            return (
+              <div
+                key={idx}
+                className={cls}
+                title={`${zoneLabel}: ${statusDesc}`}
+                aria-label={`${zoneLabel}: ${statusDesc}`}
+              >
+                {isExtra ? (
+                  <>
+                    <span aria-hidden="true">✓</span>
+                    <span className="cal-cell-extra-count">{count}</span>
+                  </>
+                ) : isCovered ? (
+                  <span aria-hidden="true">✓</span>
+                ) : isTarget ? (
+                  <span aria-hidden="true">◎</span>
+                ) : (
+                  <span aria-hidden="true">·</span>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        <ul className="cal-checklist" aria-label="Distance and tilt requirements">
+          <li
+            className="cal-checklist-item"
+            data-done={session.scale_buckets.near > 0}
           >
-            <span className="alert-icon">
-              {liveDetected ? (
+            <span className="cal-checklist-lead">
+              <span className="cal-check-mark" aria-hidden="true">
+                {session.scale_buckets.near > 0 ? '✓' : '○'}
+              </span>
+              <span>Near</span>
+            </span>
+            <span className="cal-checklist-count">
+              {session.scale_buckets.near}
+            </span>
+          </li>
+          <li
+            className="cal-checklist-item"
+            data-done={session.scale_buckets.mid > 0}
+          >
+            <span className="cal-checklist-lead">
+              <span className="cal-check-mark" aria-hidden="true">
+                {session.scale_buckets.mid > 0 ? '✓' : '○'}
+              </span>
+              <span>Mid</span>
+            </span>
+            <span className="cal-checklist-count">
+              {session.scale_buckets.mid}
+            </span>
+          </li>
+          <li
+            className="cal-checklist-item"
+            data-done={session.scale_buckets.far > 0}
+          >
+            <span className="cal-checklist-lead">
+              <span className="cal-check-mark" aria-hidden="true">
+                {session.scale_buckets.far > 0 ? '✓' : '○'}
+              </span>
+              <span>Far</span>
+            </span>
+            <span className="cal-checklist-count">
+              {session.scale_buckets.far}
+            </span>
+          </li>
+          <li
+            className="cal-checklist-item"
+            data-done={session.skew_diversity_ok}
+          >
+            <span className="cal-checklist-lead">
+              <span className="cal-check-mark" aria-hidden="true">
+                {session.skew_diversity_ok ? '✓' : '○'}
+              </span>
+              <span>Tilt</span>
+            </span>
+            <span className="cal-checklist-count">
+              {session.skew_diversity_ok ? 'OK' : 'Need'}
+            </span>
+          </li>
+        </ul>
+      </div>
+    </div>
+  );
+
+  const capturedSamplesDisclosure = (session.active || samples.length > 0) && (
+    <details className="panel-disclosure">
+      <summary ref={samplesSummaryRef}>
+        <span id={samplesTableId}>Captured samples ({samples.length})</span>
+      </summary>
+      <div className="panel-disclosure-body">
+        <div
+          tabIndex={0}
+          role="region"
+          aria-labelledby={samplesTableId}
+          className="table-wrapper"
+        >
+          <table className="data-table data-table-responsive">
+            <caption className="visually-hidden">
+              Captured calibration board snapshots for {camera.name}
+            </caption>
+            <thead>
+              <tr>
+                <th scope="col">ID</th>
+                <th scope="col">Cell (r, c)</th>
+                <th scope="col">Scale</th>
+                <th scope="col">Tilt</th>
+                <th scope="col">Reproj (px)</th>
+                <th scope="col">Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {samples.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="text-muted">
+                    No samples captured yet.
+                  </td>
+                </tr>
+              ) : (
+                samples.map((s) => (
+                  <tr key={s.id}>
+                    <th scope="row">#{s.id}</th>
+                    <td data-label="Cell (r, c)" className="mono">
+                      ({s.cell_row}, {s.cell_col})
+                    </td>
+                    <td data-label="Scale" className="mono">
+                      {s.scale_bucket}
+                    </td>
+                    <td data-label="Tilt">
+                      <StatusBadge
+                        severity={s.skewed ? 'ok' : 'neutral'}
+                        label={s.skewed ? 'Skewed' : 'Flat'}
+                      />
+                    </td>
+                    <td data-label="Reproj (px)" className="mono">
+                      {formatCalibrationRms(s.reproj_error_px, {
+                        unknownLabel: 'Pending',
+                      })}
+                    </td>
+                    <td data-label="Action">
+                      <button
+                        ref={(el) => {
+                          if (el) {
+                            deleteBtnRefs.current.set(s.id, el);
+                          } else {
+                            deleteBtnRefs.current.delete(s.id);
+                          }
+                        }}
+                        type="button"
+                        className="btn btn-compact btn-danger cal-delete-btn"
+                        aria-label={`Delete sample #${s.id}`}
+                        disabled={disabled || busy || deletingSampleId !== null}
+                        onClick={() => void handleDeleteSample(s.id)}
+                      >
+                        <IconTrash size={14} />
+                        <span>
+                          {deletingSampleId === s.id ? 'Deleting…' : 'Delete'}
+                        </span>
+                      </button>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </details>
+  );
+
+  const solveVerdictCard = hasSolveVerdict && (() => {
+    const hasMetrics =
+      session.last_reproj_error_px !== null && Boolean(session.last_quality_label);
+    const applyRejected = session.applied_to_config === false;
+    const effectiveQuality: CalibrationQuality = hasMetrics
+      ? resolveCalibrationQuality({
+          quality_label: session.last_quality_label,
+          reproj_error_px: session.last_reproj_error_px,
+          held_out_reproj_error_px: session.held_out_reproj_error_px,
+        })
+      : 'Poor';
+    const formattedTrainRms = hasMetrics
+      ? formatCalibrationRms(session.last_reproj_error_px)
+      : 'unavailable';
+    const isFault = applyRejected || effectiveQuality === 'Poor';
+    const cardToneClass = isFault
+      ? 'cal-verdict-fault'
+      : effectiveQuality === 'Good'
+        ? 'cal-verdict-ok'
+        : 'cal-verdict-warn';
+
+    const applicationStatusLine = applyRejected
+      ? 'Rejected — NOT applied to active config.'
+      : unsavedChanges
+        ? 'Applied in memory (unsaved) — save to Mac mini to persist across reboots.'
+        : 'Applied and saved to disk on Mac mini.';
+
+    const rejectionFallbackNote = existingCalibration
+      ? `Previous active calibration for ${activeResKey} (${formatCalibrationRms(existingCalibration.reproj_error_px)} RMS) remains active.`
+      : `No previous calibration exists for ${activeResKey}; 3D pose remains disabled until a valid calibration is solved.`;
+
+    return (
+      <section
+        className={`cal-verdict-card ${cardToneClass}`}
+        role={isFault ? 'alert' : 'status'}
+        aria-label="Calibration solve result"
+      >
+        <div className="cal-verdict-header">
+          <div className="cal-verdict-lead">
+            <span className="alert-icon" aria-hidden="true">
+              {!applyRejected && effectiveQuality === 'Good' ? (
                 <IconCheckCircle size={18} />
               ) : (
                 <IconAlertTriangle size={18} />
               )}
             </span>
-            <div className="alert-body">
-              <span className="alert-title">{liveStatusTitle}</span>
-              <p className="alert-detail">{liveStatusDetail}</p>
-            </div>
+            <span className="cal-verdict-title">
+              {hasMetrics
+                ? `Last Solve Result: ${formattedTrainRms}`
+                : 'Calibration NOT Applied'}
+            </span>
           </div>
-
-          <div className="cal-instruction-box" role="status" aria-live="polite">
-            <div className="row-wrap">
-              <IconCrosshair size={18} />
-              <span>
-                Next step: {session.guidance || fallbackGuidanceText}
-              </span>
-            </div>
-          </div>
-
-            {/* Live 3x3 spatial coverage grid */}
-            <div className="stack-sm">
-              <span className="section-subheading">3x3 Frame Coverage Grid</span>
-              <div
-                className="cal-grid-3x3"
-                role="group"
-                aria-label="3 by 3 calibration board coverage grid"
-              >
-                {grid.map((_, idx) => {
-                  const maxIdx = CALIBRATION_GRID_DIM - 1;
-                  const dr = Math.floor(idx / CALIBRATION_GRID_DIM);
-                  const dc = idx % CALIBRATION_GRID_DIM;
-                  let sr = dr;
-                  let sc = dc;
-                  if (rotDeg === 90) {
-                    sr = maxIdx - dc;
-                    sc = dr;
-                  } else if (rotDeg === 180) {
-                    sr = maxIdx - dr;
-                    sc = maxIdx - dc;
-                  } else if (rotDeg === 270) {
-                    sr = dc;
-                    sc = maxIdx - dr;
-                  }
-                  const count = grid[sr * CALIBRATION_GRID_DIM + sc] ?? 0;
-                  const cls =
-                    count >= CALIBRATION_CELL_COVERED_SAMPLES
-                      ? 'cal-cell cal-cell-covered'
-                      : count === 1
-                        ? 'cal-cell cal-cell-partial'
-                        : 'cal-cell';
-                  return (
-                    <div key={idx} className={cls}>
-                      <span className="cal-cell-count">{count}</span>
-                      <span className="cal-cell-tag">{CELL_LABELS[idx]}</span>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Scale & Tilt Diversity Badges */}
-            <div className="row-wrap">
-              <StatusBadge
-                severity={session.scale_buckets.near > 0 ? 'ok' : 'neutral'}
-                label={`Near: ${session.scale_buckets.near}`}
-              />
-              <StatusBadge
-                severity={session.scale_buckets.mid > 0 ? 'ok' : 'neutral'}
-                label={`Mid: ${session.scale_buckets.mid}`}
-              />
-              <StatusBadge
-                severity={session.scale_buckets.far > 0 ? 'ok' : 'neutral'}
-                label={`Far: ${session.scale_buckets.far}`}
-              />
-              <StatusBadge
-                severity={session.skew_diversity_ok ? 'ok' : 'warn'}
-                label={
-                  session.skew_diversity_ok
-                    ? 'Tilt Diversity: OK'
-                    : 'Tilt Diversity: Need Tilts'
-                }
-              />
-            </div>
-
-            <div className="row-wrap">
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={disabled || busy}
-                onClick={() => void runAction(onCapture)}
-              >
-                Capture Sample
-              </button>
-              <button
-                type="button"
-                className={`btn${autoCapture ? ' btn-primary' : ''}`}
-                aria-pressed={autoCapture}
-                disabled={disabled || busy || session.ready_to_solve}
-                onClick={() => setAutoCapture((prev) => !prev)}
-              >
-                {autoCapture ? 'Auto-Capture: ON' : 'Auto-Capture'}
-              </button>
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={disabled || busy || !session.ready_to_solve}
-                onClick={() => {
-                  setAutoCapture(false);
-                  if (existingCalibration) {
-                    setConfirmOverwriteOpen(true);
-                  } else {
-                    void runAction(onSolve);
-                  }
-                }}
-              >
-                Solve Calibration
-              </button>
-              <button
-                type="button"
-                className="btn"
-                disabled={disabled || busy}
-                onClick={() => {
-                  setAutoCapture(false);
-                  void runAction(onCancel);
-                }}
-              >
-                Cancel
-              </button>
-            </div>
-            {autoCapture && (
-              <p className="field-hint" role="status" aria-live="polite">
-                Auto-capture active — hold steady in each zone (
-                {(AUTO_CAPTURE_INTERVAL_MS / MS_PER_S).toFixed(1)} s interval; duplicate
-                poses are skipped automatically).
-              </p>
-            )}
-          </div>
-    </fieldset>
-  );
-
-  const sessionResultsSection = (
-    <>
-      {session.error && (
-        <div className="alert-banner alert-banner-fault" role="alert">
-          <span className="alert-icon">
-            <IconAlertTriangle size={18} />
-          </span>
-          <div className="alert-body">
-            <span className="alert-title">Calibration Error</span>
-            <p className="alert-detail">{session.error}</p>
-          </div>
+          <StatusBadge
+            severity={isFault ? 'fault' : verdictSeverity(effectiveQuality)}
+            label={applyRejected ? 'REJECTED' : effectiveQuality.toUpperCase()}
+          />
         </div>
-      )}
 
-      {/* Per-Snapshot Calibration Samples Table */}
-        {(session.active || samples.length > 0) && (
-          <div className="stack-sm">
-            <h3 id={samplesTableId} className="section-subheading">
-              Captured Snapshots ({samples.length})
-            </h3>
-            <div
-              tabIndex={0}
-              role="region"
-              aria-labelledby={samplesTableId}
-              className="table-wrapper"
+        <p className="cal-verdict-status">{applicationStatusLine}</p>
+
+        {applyRejected ? (
+          <>
+            <p className="alert-detail">
+              <strong>Why it was not applied:</strong>{' '}
+              {session.apply_rejected_reason ||
+                'Solve quality or single-tag constraints failed the safety gate.'}{' '}
+              {rejectionFallbackNote}
+            </p>
+            <p className="alert-detail">
+              Re-run calibration with a multi-point board (AprilGrid or Checkerboard) covering all {CALIBRATION_GRID_CELLS} zones and varied tilt before using this camera for pose.
+            </p>
+          </>
+        ) : (
+          <p className="alert-detail">
+            {effectiveQuality === 'Good'
+              ? `Reprojection error < ${GOOD_CALIBRATION_RMS_PX.toFixed(2)} px (${effectiveQuality.toUpperCase()}).`
+              : effectiveQuality === 'Fair'
+                ? `Reprojection error ${GOOD_CALIBRATION_RMS_PX.toFixed(2)}–${POOR_CALIBRATION_RMS_PX.toFixed(2)} px (${effectiveQuality.toUpperCase()}). Usable, or re-run with steadier captures near image corners.`
+                : effectiveQuality === 'Unknown'
+                  ? 'Reprojection RMS is unknown — verify pose accuracy before competition.'
+                  : `Reprojection error >= ${POOR_CALIBRATION_RMS_PX.toFixed(2)} px (${effectiveQuality.toUpperCase()}). Check printed board scale (100% size), lighting, and cover all ${CALIBRATION_GRID_CELLS} zones before a match.`}
+          </p>
+        )}
+
+        {!applyRejected && unsavedChanges && (
+          <div className="cal-verdict-actions">
+            <button
+              type="button"
+              className="btn btn-primary btn-compact"
+              disabled={disabled || saving}
+              onClick={() => void onSaveConfig()}
             >
-              <table className="data-table data-table-responsive">
-                <caption className="visually-hidden">
-                  Captured calibration board snapshots for {camera.name}
-                </caption>
-                <thead>
-                  <tr>
-                    <th scope="col">ID</th>
-                    <th scope="col">Cell (r, c)</th>
-                    <th scope="col">Scale</th>
-                    <th scope="col">Tilt</th>
-                    <th scope="col">Reproj (px)</th>
-                    <th scope="col">Action</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {samples.length === 0 ? (
-                    <tr>
-                      <td colSpan={6} className="text-muted">
-                        No snapshots captured yet.
-                      </td>
-                    </tr>
-                  ) : (
-                    samples.map((s) => (
-                      <tr key={s.id}>
-                        <th scope="row">#{s.id}</th>
-                        <td data-label="Cell (r, c)" className="mono">
-                          ({s.cell_row}, {s.cell_col})
-                        </td>
-                        <td data-label="Scale" className="mono">
-                          {s.scale_bucket}
-                        </td>
-                        <td data-label="Tilt">
-                          <StatusBadge
-                            severity={s.skewed ? 'ok' : 'neutral'}
-                            label={s.skewed ? 'Skewed' : 'Flat'}
-                          />
-                        </td>
-                        <td data-label="Reproj (px)" className="mono">
-                          {formatCalibrationRms(s.reproj_error_px, {
-                            unknownLabel: 'Pending',
-                          })}
-                        </td>
-                        <td data-label="Action">
-                          <button
-                            type="button"
-                            className="btn btn-compact btn-danger"
-                            aria-label={`Delete sample #${s.id}`}
-                            disabled={disabled || busy || deletingSampleId !== null}
-                            onClick={() => void handleDeleteSample(s.id)}
-                          >
-                            <IconTrash size={14} />
-                            <span>
-                              {deletingSampleId === s.id ? 'Deleting…' : 'Delete'}
-                            </span>
-                          </button>
-                        </td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
+              <IconSave size={14} />
+              <span>{saving ? 'Saving…' : 'Save to Mac mini'}</span>
+            </button>
           </div>
         )}
 
-        {/* Post-solve Verdict Card */}
-        {session.last_reproj_error_px !== null && session.last_quality_label && (() => {
-          const applyRejected = session.applied_to_config === false;
-          const effectiveQuality = resolveCalibrationQuality({
-            quality_label: session.last_quality_label,
-            reproj_error_px: session.last_reproj_error_px,
-            held_out_reproj_error_px: session.held_out_reproj_error_px,
-          });
-          const formattedTrainRms = formatCalibrationRms(
-            session.last_reproj_error_px,
-          );
-          const isFault = applyRejected || effectiveQuality === 'Poor';
-          const bannerClass = isFault
-            ? 'alert-banner-fault'
-            : effectiveQuality === 'Good'
-              ? 'alert-banner-ok'
-              : 'alert-banner-warn';
-          return (
-            <div className={`alert-banner ${bannerClass}`} role={isFault ? 'alert' : 'status'}>
-              <span className="alert-icon">
-                {!applyRejected && effectiveQuality === 'Good' ? (
-                  <IconCheckCircle size={18} />
+        {hasMetrics && (
+          <details className="panel-disclosure cal-verdict-details">
+            <summary>
+              <span>Residuals &amp; uncertainty</span>
+              <span className="field-hint mono" style={{marginInlineStart: 'auto'}}>
+                CV {formatHeldOutRms(session.held_out_reproj_error_px)}
+              </span>
+            </summary>
+            <div className="panel-disclosure-body stack-sm">
+              <table className="readback-table">
+                <tbody>
+                  <tr>
+                    <th scope="row">Training RMS</th>
+                    <td className="mono">{formattedTrainRms}</td>
+                    <th scope="row">Held-Out CV RMS</th>
+                    <td className="mono">
+                      {formatHeldOutRms(session.held_out_reproj_error_px)}
+                    </td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Max Corner Unc.</th>
+                    <td className="mono">
+                      {hasSchurUncertainty(session) &&
+                      typeof session.max_corner_uncertainty_px === 'number'
+                        ? `±${session.max_corner_uncertainty_px.toFixed(3)} px`
+                        : '—'}
+                    </td>
+                    <th scope="row">Schur Intrinsics (±px)</th>
+                    <td className="mono">
+                      {hasSchurUncertainty(session)
+                        ? `fx ±${(session.fx_uncertainty_px ?? 0).toFixed(2)} · fy ±${(session.fy_uncertainty_px ?? 0).toFixed(2)} · cx ±${(session.cx_uncertainty_px ?? 0).toFixed(2)} · cy ±${(session.cy_uncertainty_px ?? 0).toFixed(2)}`
+                        : '—'}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+
+              {session.per_view_errors_px && session.per_view_errors_px.length > 0 && (
+                <div className="stack-sm">
+                  <span className="section-subheading">
+                    Per-View RMS Residuals ({session.per_view_errors_px.length} views)
+                  </span>
+                  <div className="row-wrap" style={{gap: '4px'}}>
+                    {session.per_view_errors_px.map((errPx, idx) => (
+                      <span
+                        key={idx}
+                        className={`badge ${
+                          errPx < VIEW_RMS_OK_THRESHOLD_PX
+                            ? 'badge-ok'
+                            : errPx < VIEW_RMS_WARN_THRESHOLD_PX
+                              ? 'badge-warn'
+                              : 'badge-fault'
+                        } mono`}
+                      >
+                        #{idx + 1}: {errPx.toFixed(2)} px
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          </details>
+        )}
+      </section>
+    );
+  })();
+
+  const boardSettingsDisclosure = (
+    <details className="panel-disclosure">
+      <summary>
+        <span>Board settings</span>
+        <span className="field-hint mono" style={{marginInlineStart: 'auto'}}>
+          {activeBoardShort}
+        </span>
+      </summary>
+      <div className="panel-disclosure-body">{boardConfigFieldset}</div>
+    </details>
+  );
+
+  const activeCalSummaryLabel = existingCalibration
+    ? `${formatCalibrationRms(existingCalibration.reproj_error_px)} · ${resolveCalibrationQuality(existingCalibration).toUpperCase()}`
+    : 'None active';
+
+  const savedAndIoDisclosures = (
+    <>
+      {ioError && (
+        <div className="alert-banner alert-banner-fault" role="alert">
+          <span className="alert-icon">
+            <IconAlertTriangle size={16} />
+          </span>
+          <p className="alert-detail">{ioError}</p>
+        </div>
+      )}
+      {ioNotice && (
+        <div
+          className={`alert-banner ${
+            ioNoticeSeverity === 'warn' ? 'alert-banner-warn' : 'alert-banner-ok'
+          }`}
+          role="status"
+        >
+          <span className="alert-icon">
+            {ioNoticeSeverity === 'warn' ? (
+              <IconAlertTriangle size={16} />
+            ) : (
+              <IconCheckCircle size={16} />
+            )}
+          </span>
+          <p className="alert-detail">{ioNotice}</p>
+        </div>
+      )}
+
+      <details className="panel-disclosure">
+        <summary>
+          <span id={calTableId}>Saved calibrations ({calEntries.length})</span>
+          <span className="field-hint mono" style={{marginInlineStart: 'auto'}}>
+            {activeCalSummaryLabel}
+          </span>
+        </summary>
+        <div className="panel-disclosure-body">
+          <div
+            tabIndex={0}
+            role="region"
+            aria-labelledby={calTableId}
+            className="table-wrapper"
+          >
+            <table className="data-table data-table-responsive">
+              <caption className="visually-hidden">
+                Per-resolution lens calibrations stored for camera {camera.name}
+              </caption>
+              <thead>
+                <tr>
+                  <th scope="col">Resolution</th>
+                  <th scope="col">Train / CV RMS</th>
+                  <th scope="col">Schur Unc.</th>
+                  <th scope="col">Verdict</th>
+                  <th scope="col">fx / fy (px)</th>
+                </tr>
+              </thead>
+              <tbody>
+                {calEntries.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="text-muted">
+                      No lens calibrations saved for this camera yet.
+                    </td>
+                  </tr>
                 ) : (
-                  <IconAlertTriangle size={18} />
+                  calEntries.map(([resKey, entry]) => {
+                    const isActive = resKey === activeResKey;
+                    const effectiveQuality = resolveCalibrationQuality(entry);
+                    const heldOutStr = formatCalibrationRms(
+                      entry.held_out_reproj_error_px,
+                      {unknownLabel: '—'},
+                    );
+                    const hasUnc = hasSchurUncertainty(entry);
+                    return (
+                      <tr key={resKey} className={isActive ? 'row-active' : undefined}>
+                        <th scope="row">
+                          {resKey}
+                          {isActive && ' (Active)'}
+                        </th>
+                        <td data-label="Train / CV RMS" className="mono">
+                          {formatCalibrationRms(entry.reproj_error_px)} / {heldOutStr}
+                        </td>
+                        <td
+                          data-label="Schur Unc."
+                          className="mono"
+                          title={
+                            hasUnc
+                              ? `Max corner ±${(entry.max_corner_uncertainty_px ?? 0).toFixed(3)} px · fx ±${(entry.fx_uncertainty_px ?? 0).toFixed(2)} px, fy ±${(entry.fy_uncertainty_px ?? 0).toFixed(2)} px, cx ±${(entry.cx_uncertainty_px ?? 0).toFixed(2)} px, cy ±${(entry.cy_uncertainty_px ?? 0).toFixed(2)} px`
+                              : 'Schur uncertainty unavailable'
+                          }
+                        >
+                          {hasUnc && typeof entry.max_corner_uncertainty_px === 'number' ? (
+                            <div>
+                              <div>±{entry.max_corner_uncertainty_px.toFixed(3)} px</div>
+                              <div className="metric-sub">
+                                f±{(entry.fx_uncertainty_px ?? 0).toFixed(2)}/{(entry.fy_uncertainty_px ?? 0).toFixed(2)} · c±{(entry.cx_uncertainty_px ?? 0).toFixed(2)}/{(entry.cy_uncertainty_px ?? 0).toFixed(2)}
+                              </div>
+                            </div>
+                          ) : (
+                            '—'
+                          )}
+                        </td>
+                        <td data-label="Verdict">
+                          <StatusBadge
+                            severity={verdictSeverity(effectiveQuality)}
+                            label={effectiveQuality.toUpperCase()}
+                          />
+                        </td>
+                        <td data-label="fx / fy" className="mono">
+                          {entry.fx.toFixed(1)} / {entry.fy.toFixed(1)}
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </details>
+
+      <details className="panel-disclosure">
+        <summary>
+          <span>Import / Export Calibration JSON</span>
+        </summary>
+        <div className="panel-disclosure-body stack-sm">
+          <div className="field-group">
+            <span className="field-label">Export Calibration JSON</span>
+            <div className="btn-row-split">
+              <button
+                type="button"
+                className="btn btn-compact"
+                aria-label="Export OpenCV JSON"
+                disabled={busy || calEntries.length === 0}
+                onClick={() => void handleExportCalibration('opencv')}
+              >
+                <IconDownload size={14} />
+                <span>OpenCV</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-compact"
+                aria-label="Export PhotonVision JSON"
+                disabled={busy || calEntries.length === 0}
+                onClick={() => void handleExportCalibration('photonvision')}
+              >
+                <IconDownload size={14} />
+                <span>PhotonVision</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="field-group">
+            <label htmlFor={importFormatId} className="field-label">
+              Import Format
+            </label>
+            <select
+              id={importFormatId}
+              className="field-select"
+              value={importFormat}
+              disabled={disabled || busy}
+              onChange={(e) => setImportFormat(e.target.value as CalibrationImportFormat)}
+            >
+              <option value="auto">Auto-detect (OpenCV / PhotonVision)</option>
+              <option value="opencv">OpenCV JSON</option>
+              <option value="photonvision">PhotonVision JSON</option>
+            </select>
+          </div>
+
+          <div className="file-picker-row">
+            <label className="file-picker-btn" htmlFor={importFileId}>
+              <IconUpload size={14} />
+              <span>Import JSON…</span>
+              <input
+                id={importFileId}
+                type="file"
+                accept=".json,application/json"
+                disabled={disabled || busy}
+                onChange={(e) => {
+                  const file = e.target.files?.[0] ?? null;
+                  setImportFileName(file?.name ?? '');
+                  e.target.value = '';
+                  void handleImportCalibrationFile(file);
+                }}
+              />
+            </label>
+            <span className="file-picker-name">
+              {importFileName || 'No file selected'}
+            </span>
+          </div>
+        </div>
+      </details>
+    </>
+  );
+
+  return (
+    <div className="tabpanel-inner">
+      {/* Single polite screen-reader announcement region for meaningful transitions only */}
+      <div
+        className="visually-hidden"
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+      >
+        {srAnnouncement}
+      </div>
+
+      {/* Stage-ordered workflow: Capture | Review | Setup */}
+      {session.active ? (
+        <>
+          {activeCapturePanel}
+          {session.error && (
+            <div className="alert-banner alert-banner-fault" role="alert">
+              <span className="alert-icon">
+                <IconAlertTriangle size={18} />
               </span>
               <div className="alert-body">
-                <span className="alert-title">
-                  Last Solve Result: {formattedTrainRms} —{' '}
-                  {effectiveQuality.toUpperCase()}
-                  {applyRejected ? ' (NOT APPLIED TO ACTIVE CONFIG)' : ''}
-                </span>
-                <table className="readback-table" style={{marginBlock: '6px'}}>
-                  <tbody>
-                    <tr>
-                      <th scope="row">Training RMS</th>
-                      <td className="mono">{formattedTrainRms}</td>
-                      <th scope="row">Held-Out CV RMS</th>
-                      <td className="mono">{formatHeldOutRms(session.held_out_reproj_error_px)}</td>
-                    </tr>
-                    <tr>
-                      <th scope="row">Max Corner Unc.</th>
-                      <td className="mono">
-                        {hasSchurUncertainty(session) &&
-                        typeof session.max_corner_uncertainty_px === 'number'
-                          ? `±${session.max_corner_uncertainty_px.toFixed(3)} px`
-                          : '—'}
-                      </td>
-                      <th scope="row">Schur Intrinsics (±px)</th>
-                      <td className="mono">
-                        {hasSchurUncertainty(session)
-                          ? `fx ±${(session.fx_uncertainty_px ?? 0).toFixed(2)} · fy ±${(session.fy_uncertainty_px ?? 0).toFixed(2)} · cx ±${(session.cx_uncertainty_px ?? 0).toFixed(2)} · cy ±${(session.cy_uncertainty_px ?? 0).toFixed(2)}`
-                          : '—'}
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
-                {applyRejected && (
-                  <p className="alert-detail">
-                    <strong>Calibration NOT applied:</strong>{' '}
-                    {session.apply_rejected_reason ||
-                      'Solve quality or board diversity failed the safety gate; previous active calibration remains unchanged.'}
-                  </p>
-                )}
-                <p className="alert-detail">
-                  {applyRejected
-                    ? `Re-run calibration with a multi-point board (AprilGrid or Checkerboard) covering all ${CALIBRATION_GRID_CELLS} zones and varied tilt before using this camera for pose.`
-                    : effectiveQuality === 'Good'
-                      ? `Reprojection error < ${GOOD_CALIBRATION_RMS_PX.toFixed(2)} px. Click Save to Mac mini above so this calibration persists across power cycles.`
-                      : effectiveQuality === 'Fair'
-                        ? `Reprojection error ${GOOD_CALIBRATION_RMS_PX.toFixed(2)}–${POOR_CALIBRATION_RMS_PX.toFixed(2)} px. Usable, or re-run with steadier captures near image corners.`
-                        : effectiveQuality === 'Unknown'
-                          ? 'Reprojection RMS is unknown — verify pose accuracy before competition.'
-                          : `Reprojection error >= ${POOR_CALIBRATION_RMS_PX.toFixed(2)} px. Check printed board scale (100% size), lighting, and cover all ${CALIBRATION_GRID_CELLS} zones before a match.`}
-                </p>
-                {session.per_view_errors_px && session.per_view_errors_px.length > 0 && (
-                  <div className="stack-sm" style={{marginBlockStart: '6px'}}>
-                    <span className="section-subheading">
-                      Per-View RMS Residuals ({session.per_view_errors_px.length} views)
-                    </span>
-                    <div className="row-wrap" style={{gap: '4px'}}>
-                      {session.per_view_errors_px.map((errPx, idx) => (
-                        <span
-                          key={idx}
-                          className={`badge ${
-                            errPx < VIEW_RMS_OK_THRESHOLD_PX
-                              ? 'badge-ok'
-                              : errPx < VIEW_RMS_WARN_THRESHOLD_PX
-                                ? 'badge-warn'
-                                : 'badge-fault'
-                          } mono`}
-                        >
-                          #{idx + 1}: {errPx.toFixed(2)} px
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                )}
+                <span className="alert-title">Calibration Error</span>
+                <p className="alert-detail">{session.error}</p>
               </div>
             </div>
-          );
-        })()}
-
-        {session.applied_to_config === false &&
-          (session.last_reproj_error_px === null || !session.last_quality_label) && (
+          )}
+          {capturedSamplesDisclosure}
+          {boardSettingsDisclosure}
+          {savedAndIoDisclosures}
+        </>
+      ) : hasSolveVerdict ? (
+        <>
+          {/* Review Stage: Verdict Card appears immediately at top, above board settings and sample history */}
+          {solveVerdictCard}
+          {session.error && (
+            <div className="alert-banner alert-banner-fault" role="alert">
+              <span className="alert-icon">
+                <IconAlertTriangle size={18} />
+              </span>
+              <div className="alert-body">
+                <span className="alert-title">Calibration Error</span>
+                <p className="alert-detail">{session.error}</p>
+              </div>
+            </div>
+          )}
+          {!camera.calibrated_for_resolution && (
             <div className="alert-banner alert-banner-fault" role="alert">
               <span className="alert-icon">
                 <IconAlertTriangle size={18} />
               </span>
               <div className="alert-body">
                 <span className="alert-title">
-                  Calibration NOT Applied to Active Config
+                  Active resolution {activeResKey} has NO lens calibration
                 </span>
                 <p className="alert-detail">
-                  {session.apply_rejected_reason ||
-                    'Solve quality or single-tag constraints prevented applying this calibration. Active camera configuration was left unchanged.'}
+                  Pose estimates are disabled until you calibrate {camera.name} at {activeResKey} or switch back to an already-calibrated resolution.
                 </p>
               </div>
             </div>
           )}
-    </>
-  );
-
-  return (
-    <div className="tabpanel-inner">
-      {/* Inline Save CTA when solved calibration or config changes sit in RAM */}
-      <UnsavedChangesBanner
-        unsaved={unsavedChanges}
-        disabled={disabled}
-        saving={saving}
-        onSave={onSaveConfig}
-        context="New calibrations and camera settings are active in RAM — click Save to Mac mini so they survive a robot reboot."
-      />
-
-      {/* Missing calibration warning for active resolution */}
-      {!camera.calibrated_for_resolution && (
-        <div className="alert-banner alert-banner-fault" role="alert">
-          <span className="alert-icon">
-            <IconAlertTriangle size={18} />
-          </span>
-          <div className="alert-body">
-            <span className="alert-title">
-              Active resolution {activeResKey} has NO lens calibration
-            </span>
-            <p className="alert-detail">
-              Pose estimates are disabled until you calibrate {camera.name} at {activeResKey} below or switch back to an already-calibrated resolution.
-            </p>
-          </div>
-        </div>
-      )}
-
-      {/* Prioritize active calibration capture & live board feedback at the top while calibrating */}
-      {session.active ? (
-        <>
-          {activeSessionFieldset}
-          {sessionResultsSection}
-          <details className="panel-disclosure">
-            <summary>
-              <span>Active Target Board Settings</span>
-              <span className="field-hint mono" style={{marginInlineStart: 'auto'}}>
-                {activeBoardType}
-              </span>
-            </summary>
-            <div className="panel-disclosure-body">{boardConfigFieldset}</div>
-          </details>
+          {capturedSamplesDisclosure}
+          {boardSettingsDisclosure}
+          {savedAndIoDisclosures}
         </>
       ) : (
         <>
+          {/* Setup Stage */}
+          <UnsavedChangesBanner
+            unsaved={unsavedChanges}
+            disabled={disabled}
+            saving={saving}
+            onSave={onSaveConfig}
+            context="New calibrations and camera settings are active in RAM — click Save to Mac mini so they survive a robot reboot."
+          />
+          {!camera.calibrated_for_resolution && (
+            <div className="alert-banner alert-banner-fault" role="alert">
+              <span className="alert-icon">
+                <IconAlertTriangle size={18} />
+              </span>
+              <div className="alert-body">
+                <span className="alert-title">
+                  Active resolution {activeResKey} has NO lens calibration
+                </span>
+                <p className="alert-detail">
+                  Pose estimates are disabled until you calibrate {camera.name} at {activeResKey} below or switch back to an already-calibrated resolution.
+                </p>
+              </div>
+            </div>
+          )}
+          {session.error && (
+            <div className="alert-banner alert-banner-fault" role="alert">
+              <span className="alert-icon">
+                <IconAlertTriangle size={18} />
+              </span>
+              <div className="alert-body">
+                <span className="alert-title">Calibration Error</span>
+                <p className="alert-detail">{session.error}</p>
+              </div>
+            </div>
+          )}
           {boardConfigFieldset}
-          {sessionResultsSection}
+          {capturedSamplesDisclosure}
+          {savedAndIoDisclosures}
         </>
       )}
 
-      {/* Saved Calibrations Table + Collapsible OpenCV / PhotonVision JSON Import/Export */}
-      <div className="stack-sm">
-        <h3 id={calTableId} className="section-subheading">
-          Saved Calibrations for {camera.name}
-        </h3>
-
-        {ioError && (
-          <div className="alert-banner alert-banner-fault" role="alert">
-            <span className="alert-icon">
-              <IconAlertTriangle size={16} />
+      {/* Pinned Drawer Footer: Controls remain fixed in position and dimension across all states */}
+      {session.active ? (
+        <div className="drawer-sticky-footer cal-session-footer">
+          <div className="cal-switch-row">
+            <span id={autoCaptureLabelId} className="cal-switch-label">
+              Auto-Capture
             </span>
-            <p className="alert-detail">{ioError}</p>
-          </div>
-        )}
-        {ioNotice && (
-          <div
-            className={`alert-banner ${
-              ioNoticeSeverity === 'warn' ? 'alert-banner-warn' : 'alert-banner-ok'
-            }`}
-            role="status"
-          >
-            <span className="alert-icon">
-              {ioNoticeSeverity === 'warn' ? (
-                <IconAlertTriangle size={16} />
-              ) : (
-                <IconCheckCircle size={16} />
-              )}
-            </span>
-            <p className="alert-detail">{ioNotice}</p>
-          </div>
-        )}
-
-        <div
-          tabIndex={0}
-          role="region"
-          aria-labelledby={calTableId}
-          className="table-wrapper"
-        >
-          <table className="data-table data-table-responsive">
-            <caption className="visually-hidden">
-              Per-resolution lens calibrations stored for camera {camera.name}
-            </caption>
-            <thead>
-              <tr>
-                <th scope="col">Resolution</th>
-                <th scope="col">Train / CV RMS</th>
-                <th scope="col">Schur Unc.</th>
-                <th scope="col">Verdict</th>
-                <th scope="col">fx / fy (px)</th>
-              </tr>
-            </thead>
-            <tbody>
-              {calEntries.length === 0 ? (
-                <tr>
-                  <td colSpan={5} className="text-muted">
-                    No lens calibrations saved for this camera yet.
-                  </td>
-                </tr>
-              ) : (
-                calEntries.map(([resKey, entry]) => {
-                  const isActive = resKey === activeResKey;
-                  const effectiveQuality = resolveCalibrationQuality(entry);
-                  const heldOutStr = formatCalibrationRms(
-                    entry.held_out_reproj_error_px,
-                    {unknownLabel: '—'},
-                  );
-                  const hasUnc = hasSchurUncertainty(entry);
-                  return (
-                    <tr key={resKey} className={isActive ? 'row-active' : undefined}>
-                      <th scope="row">
-                        {resKey}
-                        {isActive && ' (Active)'}
-                      </th>
-                      <td data-label="Train / CV RMS" className="mono">
-                        {formatCalibrationRms(entry.reproj_error_px)} / {heldOutStr}
-                      </td>
-                      <td
-                        data-label="Schur Unc."
-                        className="mono"
-                        title={
-                          hasUnc
-                            ? `Max corner ±${(entry.max_corner_uncertainty_px ?? 0).toFixed(3)} px · fx ±${(entry.fx_uncertainty_px ?? 0).toFixed(2)} px, fy ±${(entry.fy_uncertainty_px ?? 0).toFixed(2)} px, cx ±${(entry.cx_uncertainty_px ?? 0).toFixed(2)} px, cy ±${(entry.cy_uncertainty_px ?? 0).toFixed(2)} px`
-                            : 'Schur uncertainty unavailable'
-                        }
-                      >
-                        {hasUnc && typeof entry.max_corner_uncertainty_px === 'number' ? (
-                          <div>
-                            <div>±{entry.max_corner_uncertainty_px.toFixed(3)} px</div>
-                            <div className="metric-sub">
-                              f±{(entry.fx_uncertainty_px ?? 0).toFixed(2)}/{(entry.fy_uncertainty_px ?? 0).toFixed(2)} · c±{(entry.cx_uncertainty_px ?? 0).toFixed(2)}/{(entry.cy_uncertainty_px ?? 0).toFixed(2)}
-                            </div>
-                          </div>
-                        ) : (
-                          '—'
-                        )}
-                      </td>
-                      <td data-label="Verdict">
-                        <StatusBadge
-                          severity={verdictSeverity(effectiveQuality)}
-                          label={effectiveQuality.toUpperCase()}
-                        />
-                      </td>
-                      <td data-label="fx / fy" className="mono">
-                        {entry.fx.toFixed(1)} / {entry.fy.toFixed(1)}
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
-
-        {/* Collapsible OpenCV / PhotonVision JSON Import & Export */}
-        <details className="panel-disclosure">
-          <summary>
-            <span>Import / Export Calibration JSON</span>
-          </summary>
-          <div className="panel-disclosure-body stack-sm">
-            <div className="field-group">
-              <span className="field-label">Export Calibration JSON</span>
-              <div className="btn-row-split">
-                <button
-                  type="button"
-                  className="btn btn-compact"
-                  aria-label="Export OpenCV JSON"
-                  disabled={busy || calEntries.length === 0}
-                  onClick={() => void handleExportCalibration('opencv')}
-                >
-                  <IconDownload size={14} />
-                  <span>OpenCV</span>
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-compact"
-                  aria-label="Export PhotonVision JSON"
-                  disabled={busy || calEntries.length === 0}
-                  onClick={() => void handleExportCalibration('photonvision')}
-                >
-                  <IconDownload size={14} />
-                  <span>PhotonVision</span>
-                </button>
-              </div>
-            </div>
-
-            <div className="field-group">
-              <label htmlFor={importFormatId} className="field-label">
-                Import Format
-              </label>
-              <select
-                id={importFormatId}
-                className="field-select"
-                value={importFormat}
-                disabled={disabled || busy}
-                onChange={(e) => setImportFormat(e.target.value as CalibrationImportFormat)}
-              >
-                <option value="auto">Auto-detect (OpenCV / PhotonVision)</option>
-                <option value="opencv">OpenCV JSON</option>
-                <option value="photonvision">PhotonVision JSON</option>
-              </select>
-            </div>
-
-            <div className="file-picker-row">
-              <label className="file-picker-btn" htmlFor={importFileId}>
-                <IconUpload size={14} />
-                <span>Import JSON…</span>
-                <input
-                  id={importFileId}
-                  type="file"
-                  accept=".json,application/json"
-                  disabled={disabled || busy}
-                  onChange={(e) => {
-                    const file = e.target.files?.[0] ?? null;
-                    setImportFileName(file?.name ?? '');
-                    e.target.value = '';
-                    void handleImportCalibrationFile(file);
-                  }}
-                />
-              </label>
-              <span className="file-picker-name">
-                {importFileName || 'No file selected'}
+            <button
+              type="button"
+              role="switch"
+              aria-checked={autoCapture}
+              aria-labelledby={autoCaptureLabelId}
+              className="cal-switch"
+              disabled={disabled || session.ready_to_solve}
+              onClick={() => {
+                setAutoCaptureStoppedReason(null);
+                setAutoCapture((prev) => !prev);
+              }}
+            >
+              <span className="cal-switch-track" aria-hidden="true">
+                <span className="cal-switch-thumb" />
               </span>
-            </div>
+              <span className="cal-switch-state" aria-hidden="true">
+                {autoCapture ? 'ON' : 'OFF'}
+              </span>
+            </button>
           </div>
-        </details>
-      </div>
 
-      {/* Pinned Drawer Footer: Start Calibration always stays visible above the fold */}
-      {!session.active && (
+          <p
+            className="cal-footer-status"
+            data-empty={footerStatus === null}
+            data-tone={footerStatus?.tone ?? 'neutral'}
+            title={footerStatus?.text}
+          >
+            {footerStatus?.tone === 'warn' && <IconAlertTriangle size={14} />}
+            {footerStatus?.tone === 'info' && <IconCheckCircle size={14} />}
+            <span className="cal-footer-status-text">
+              {footerStatus?.text ?? '\u00a0'}
+            </span>
+          </p>
+
+          <button
+            ref={captureBtnRef}
+            type="button"
+            className="btn btn-primary cal-btn-capture"
+            disabled={disabled}
+            aria-disabled={busy || undefined}
+            aria-busy={busyAction === 'capture' || undefined}
+            onClick={() => {
+              if (disabled || busy) return;
+              void executeCapture();
+            }}
+          >
+            <span className="cal-btn-slot" aria-hidden="true">
+              <span
+                className="cal-spinner"
+                data-visible={busyAction === 'capture'}
+              />
+            </span>
+            <span>Capture Sample</span>
+            <span className="cal-btn-slot" aria-hidden="true" />
+          </button>
+
+          <div className="cal-secondary-actions">
+            <button
+              type="button"
+              className={`btn${session.ready_to_solve ? ' cal-btn-solve-ready' : ''}`}
+              disabled={disabled || busy || !session.ready_to_solve}
+              aria-busy={busyAction === 'solve' || undefined}
+              title={
+                !session.ready_to_solve
+                  ? (remainingRequirement ?? 'Additional coverage required before solving.')
+                  : 'Solve camera intrinsics and distortion model'
+              }
+              onClick={() => {
+                setAutoCapture(false);
+                setCaptureFeedback(null);
+                setAutoCaptureStoppedReason(null);
+                if (existingCalibration) {
+                  setConfirmOverwriteOpen(true);
+                } else {
+                  void runAction('solve', onSolve);
+                }
+              }}
+            >
+              <span className="cal-btn-slot" aria-hidden="true">
+                <span
+                  className="cal-spinner"
+                  data-visible={busyAction === 'solve'}
+                />
+              </span>
+              <span>Solve Calibration</span>
+              <span className="cal-btn-slot" aria-hidden="true" />
+            </button>
+
+            <button
+              type="button"
+              className="btn cal-btn-cancel"
+              disabled={disabled || busy}
+              onClick={() => {
+                if (session.samples_captured > 0) {
+                  setConfirmCancelOpen(true);
+                } else {
+                  setAutoCapture(false);
+                  setCaptureFeedback(null);
+                  setAutoCaptureStoppedReason(null);
+                  void runAction('cancel', onCancel);
+                }
+              }}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      ) : (
         <div className="drawer-sticky-footer">
           <button
             type="button"
             className="btn btn-primary"
             style={{inlineSize: '100%'}}
             disabled={disabled || busy || startBlockedByBoard}
-            onClick={() =>
-              void runAction(() =>
+            onClick={() => {
+              setCaptureFeedback(null);
+              setAutoCaptureStoppedReason(null);
+              void runAction('start', () =>
                 onStart(
                   buildCalibrationStartPayload({
                     boardType,
@@ -1910,8 +2404,8 @@ export const CalibrationTab = memo(function CalibrationTab({
                     distortionModel,
                   }),
                 ),
-              )
-            }
+              );
+            }}
           >
             <IconCrosshair size={16} />
             <span>Start Calibration ({activeResKey})</span>
@@ -1919,6 +2413,7 @@ export const CalibrationTab = memo(function CalibrationTab({
         </div>
       )}
 
+      {/* Overwrite existing calibration confirmation modal */}
       <dialog
         ref={overwriteDialogRef}
         className="modal-dialog"
@@ -1963,10 +2458,59 @@ export const CalibrationTab = memo(function CalibrationTab({
             disabled={disabled || busy}
             onClick={() => {
               setConfirmOverwriteOpen(false);
-              void runAction(onSolve);
+              void runAction('solve', onSolve);
             }}
           >
             Overwrite &amp; Solve
+          </button>
+        </div>
+      </dialog>
+
+      {/* Discard captured samples confirmation modal */}
+      <dialog
+        ref={cancelDialogRef}
+        className="modal-dialog"
+        aria-labelledby={cancelTitleId}
+      >
+        <div className="modal-header">
+          <h2 id={cancelTitleId} className="row-wrap">
+            <IconAlertTriangle size={18} />
+            <span>Discard Captured Samples?</span>
+          </h2>
+        </div>
+        <div className="modal-body">
+          <p className="alert-detail">
+            Canceling will discard{' '}
+            <strong>
+              {session.samples_captured}{' '}
+              {session.samples_captured === 1 ? 'sample' : 'samples'}
+            </strong>{' '}
+            captured for <strong>{camera.name}</strong> (
+            <code>{session.resolution_key || activeResKey}</code>).
+          </p>
+        </div>
+        <div className="modal-footer">
+          <button
+            type="button"
+            className="btn"
+            autoFocus
+            onClick={() => setConfirmCancelOpen(false)}
+          >
+            Keep Capturing
+          </button>
+          <button
+            type="button"
+            className="btn btn-danger"
+            disabled={disabled || busy}
+            onClick={() => {
+              setConfirmCancelOpen(false);
+              setAutoCapture(false);
+              setCaptureFeedback(null);
+              setAutoCaptureStoppedReason(null);
+              void runAction('cancel', onCancel);
+            }}
+          >
+            Discard &amp; Cancel
           </button>
         </div>
       </dialog>
