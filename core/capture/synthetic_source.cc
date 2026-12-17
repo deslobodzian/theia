@@ -30,6 +30,9 @@ constexpr double kDefaultSyntheticFps = 30.0;
 constexpr double kMinSyntheticFps = 1.0;
 constexpr double kMaxSyntheticFps = 120.0;
 constexpr int kSuppressedPollWaitMs = 20;
+// Maximum lag (in frame periods) before resetting the monotonic pacing
+// deadline after a pause, cold .glb upload, or stall (prevents catch-up bursts).
+constexpr int64_t kMaxPacingCatchupPeriods = 2;
 
 // Pixel packing & fixed-point BT.601 luma weights (Q8: 77*R + 150*G + 29*B).
 constexpr size_t kBgraBytesPerPixel = 4u;
@@ -560,9 +563,15 @@ void SyntheticCameraSource::RunLoop() {
   std::unique_ptr<MetalFieldRenderer> metal_renderer;
   uint64_t synced_glb_epoch = std::numeric_limits<uint64_t>::max();
   std::mt19937_64 direct_rng(options_.render.rng_seed);
+  // Monotonic deadline accumulator so OS timer-coalescing wake slack (e.g.
+  // ~1-3 ms on macOS) stays a constant phase offset instead of drifting FPS.
+  bool has_pacing_deadline = false;
+  std::chrono::steady_clock::time_point next_frame_tp{};
+  int64_t pacing_period_ns = 0;
 
   while (running_.load(std::memory_order_acquire)) {
     const int64_t frame_start = steady_now_ns();
+    double base_fps = kDefaultSyntheticFps;
     double fps = kDefaultSyntheticFps;
     PixelFormat emit_format = PixelFormat::kGray8;
     gpu_apriltags::CameraModel cam;
@@ -587,10 +596,9 @@ void SyntheticCameraSource::RunLoop() {
       std::lock_guard lock(mutex_);
       fault = fault_;
       expected_epoch = fault_epoch_;
-      const double base_fps =
-          fault.forced_negotiated_mode.has_value()
-              ? fault.forced_negotiated_mode->fps
-              : requested_mode_.fps;
+      base_fps = fault.forced_negotiated_mode.has_value()
+                     ? fault.forced_negotiated_mode->fps
+                     : requested_mode_.fps;
       emit_format = fault.forced_negotiated_mode.has_value()
                         ? fault.forced_negotiated_mode->format
                         : requested_mode_.format;
@@ -651,6 +659,7 @@ void SyntheticCameraSource::RunLoop() {
     const bool suppress_output =
         fault.freeze_frames || fault.os_fault != CameraFault::kNone;
     if (suppress_output) {
+      has_pacing_deadline = false;
       std::unique_lock lock(mutex_);
       stop_cv_.wait_for(
           lock, std::chrono::milliseconds(kSuppressedPollWaitMs), [&]() {
@@ -688,6 +697,7 @@ void SyntheticCameraSource::RunLoop() {
       }
     }
     if (!used_external_pose && require_external_truth) {
+      has_pacing_deadline = false;
       using_external_pose_.store(false, std::memory_order_release);
       std::unique_lock lock(mutex_);
       stop_cv_.wait_for(
@@ -696,6 +706,14 @@ void SyntheticCameraSource::RunLoop() {
                    fault_epoch_ != expected_epoch;
           });
       continue;
+    }
+
+    const int64_t period_ns =
+        std::llround(static_cast<double>(kNsPerS) / fps);
+    if (!has_pacing_deadline || period_ns != pacing_period_ns) {
+      next_frame_tp = std::chrono::steady_clock::now();
+      pacing_period_ns = period_ns;
+      has_pacing_deadline = true;
     }
     if (!used_external_pose) {
       const double elapsed_s =
@@ -875,16 +893,22 @@ void SyntheticCameraSource::RunLoop() {
       cb(Frame::Borrowed(meta, pixels.data(), pixels.size()));
     }
 
-    const int64_t period_ns =
-        static_cast<int64_t>(static_cast<double>(kNsPerS) / fps);
-    const int64_t elapsed_ns = steady_now_ns() - frame_start;
-    if (elapsed_ns < period_ns) {
+    next_frame_tp += std::chrono::nanoseconds(period_ns);
+    const auto now_tp = std::chrono::steady_clock::now();
+    const auto max_lag =
+        std::chrono::nanoseconds(kMaxPacingCatchupPeriods * period_ns);
+    if (now_tp > next_frame_tp + max_lag) {
+      // Large overrun (e.g. cold .glb load or OS pause): resync instead of
+      // emitting a burst of back-to-back catch-up frames.
+      next_frame_tp = now_tp;
+    } else if (now_tp < next_frame_tp) {
       std::unique_lock lock(mutex_);
-      stop_cv_.wait_for(
-          lock, std::chrono::nanoseconds(period_ns - elapsed_ns), [&]() {
-            return !running_.load(std::memory_order_acquire) ||
-                   fault_epoch_ != expected_epoch;
-          });
+      stop_cv_.wait_until(lock, next_frame_tp, [&]() {
+        return !running_.load(std::memory_order_acquire) ||
+               fault_epoch_ != expected_epoch ||
+               (!fault_.forced_negotiated_mode.has_value() &&
+                requested_mode_.fps != base_fps);
+      });
     }
   }
 }

@@ -806,6 +806,170 @@ TEST(MetalFieldRendererTest, SyntheticCameraSourceEmitsBgra8AndHotSwapsGlb) {
 }
 
 TEST(MetalFieldRendererTest,
+     SyntheticCameraSourceSustainsRequested60FpsWithoutTimerDriftAndResetsAfterPause) {
+  SyntheticCameraSource::Options opts;
+  opts.source.camera_id = 11;
+  opts.source.name = "sim_pacing_cam";
+  opts.source.width = 320;
+  opts.source.height = 240;
+  opts.source.fps = 60.0;
+  opts.source.format = PixelFormat::kGray8;
+  opts.camera_model = gpu_apriltags::CameraModel::make_pinhole(
+      260.0, 260.0, 160.0, 120.0, 320, 240);
+  opts.layout = MakeDefaultDemoFieldLayout();
+  opts.rasterize = false;  // Isolate pacing accuracy from rasterization cost.
+
+  SyntheticCameraSource src(opts);
+  std::mutex mu;
+  std::condition_variable cv;
+  std::vector<int64_t> stamp_ns;
+  constexpr size_t kWarmupFrames = 6u;
+  constexpr size_t kTargetFrames = 42u;
+  size_t notify_at = kTargetFrames;
+  src.SetFrameCallback([&](const Frame& f) {
+    std::lock_guard lock(mu);
+    stamp_ns.push_back(f.capture_time_ns());
+    if (stamp_ns.size() >= notify_at) cv.notify_all();
+  });
+
+  ASSERT_TRUE(src.Start());
+  {
+    std::unique_lock lock(mu);
+    ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(3),
+                            [&]() { return stamp_ns.size() >= kTargetFrames; }));
+  }
+
+  double measured_fps = 0.0;
+  {
+    std::lock_guard lock(mu);
+    ASSERT_GE(stamp_ns.size(), kTargetFrames);
+    const int64_t dt_ns = stamp_ns[kTargetFrames - 1u] - stamp_ns[kWarmupFrames];
+    ASSERT_GT(dt_ns, 0);
+    measured_fps = static_cast<double>((kTargetFrames - 1u) - kWarmupFrames) /
+                   (static_cast<double>(dt_ns) * 1e-9);
+  }
+  // Drift-free monotonic deadline pacing must sustain ~60.0 fps (without
+  // macOS wait_for timer-coalescing drift down to ~54-55 fps).
+  EXPECT_GE(measured_fps, 58.2)
+      << "SyntheticCameraSource drifted below 60 fps target: " << measured_fps;
+  EXPECT_LE(measured_fps, 62.0)
+      << "SyntheticCameraSource exceeded 60 fps target: " << measured_fps;
+
+  // Freeze frames for 120 ms, then resume and verify no catch-up burst occurs.
+  SyntheticFaultInjection freeze;
+  freeze.freeze_frames = true;
+  src.SetFaultInjection(freeze);
+  std::this_thread::sleep_for(std::chrono::milliseconds(120));
+  constexpr size_t kResumeFrames = 12u;
+  {
+    std::lock_guard lock(mu);
+    stamp_ns.clear();
+    notify_at = kResumeFrames;
+  }
+  src.ClearFaultInjection();
+  double resume_span_ms = 0.0;
+  {
+    std::unique_lock lock(mu);
+    ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(2),
+                            [&]() { return stamp_ns.size() >= kResumeFrames; }));
+    resume_span_ms =
+        static_cast<double>(stamp_ns[kResumeFrames - 1u] - stamp_ns[0]) * 1e-6;
+  }
+
+  // After resume, 11 frame intervals at 60 fps must take at least ~140 ms
+  // (would be < 20 ms if stale deadlines triggered a catch-up burst).
+  EXPECT_GT(resume_span_ms, 140.0)
+      << "Unexpected catch-up burst after freeze resume: span=" << resume_span_ms
+      << " ms";
+
+  // Verify forced_negotiated_mode with a distinct FPS (30 fps vs requested
+  // 60 fps) paces cleanly at ~30 fps instead of busy-spinning.
+  constexpr size_t kForcedWarmupFrames = 3u;
+  constexpr size_t kForcedTargetFrames = 15u;
+  {
+    std::lock_guard lock(mu);
+    stamp_ns.clear();
+    notify_at = kForcedTargetFrames;
+  }
+  SyntheticFaultInjection forced_30;
+  forced_30.forced_negotiated_mode =
+      CameraMode{320, 240, 30.0, PixelFormat::kGray8};
+  src.SetFaultInjection(forced_30);
+  double forced_fps = 0.0;
+  {
+    std::unique_lock lock(mu);
+    ASSERT_TRUE(cv.wait_for(
+        lock, std::chrono::seconds(2),
+        [&]() { return stamp_ns.size() >= kForcedTargetFrames; }));
+    const int64_t dt_ns =
+        stamp_ns[kForcedTargetFrames - 1u] - stamp_ns[kForcedWarmupFrames];
+    ASSERT_GT(dt_ns, 0);
+    forced_fps =
+        static_cast<double>((kForcedTargetFrames - 1u) - kForcedWarmupFrames) /
+        (static_cast<double>(dt_ns) * 1e-9);
+  }
+  src.Stop();
+
+  EXPECT_GE(forced_fps, 28.0)
+      << "forced_negotiated_mode 30 fps drifted too low: " << forced_fps;
+  EXPECT_LE(forced_fps, 32.5)
+      << "forced_negotiated_mode 30 fps spun above target: " << forced_fps;
+}
+
+TEST(MetalFieldRendererTest,
+     Distorted1280x720CachedRayAprilTagCompositingPreservesSubpixelAccuracy) {
+  if (!IsMetalFieldRendererAvailable()) {
+    GTEST_SKIP() << "Metal GPU unavailable on this host";
+  }
+
+  FieldLayout layout;
+  std::string err;
+  ASSERT_TRUE(LoadFieldLayoutFromFile("core/data/2026-rebuilt-welded.json",
+                                      kFrcAprilTagSizeM, &layout, &err))
+      << err;
+
+  constexpr int kW = 1280;
+  constexpr int kH = 720;
+  const auto cam = gpu_apriltags::CameraModel::make_brown_conrady(
+      680.0, 680.0, 640.0, 360.0, kW, kH, -0.06, 0.015, 0.0002, -0.0001);
+  const auto ext =
+      CameraExtrinsics::FromXyzYprDeg(0.26, -0.22, 0.48, -8.0, -12.0, 0.0);
+  const auto T_field_robot = MakeFieldRobotPose(-6.22, -0.06, 0.0, 0.0);
+
+  MetalFieldRenderer renderer;
+  renderer.SetFieldLayout(layout);
+  SyntheticRenderOptions ropts;
+  ropts.render_3d_field = true;
+  std::vector<uint8_t> bgra;
+  const auto rendered_tags =
+      renderer.RenderFrame(layout, cam, ext, T_field_robot, ropts, bgra);
+  ASSERT_GE(rendered_tags.size(), 2u);
+
+  PipelineConfig pcfg;
+  pcfg.camera_model = cam;
+  pcfg.extrinsics = ext;
+  pcfg.layout = layout;
+  pcfg.detector.backend = "cpu";
+  VisionPipeline pipeline(pcfg);
+
+  FrameMetadata meta;
+  meta.width = kW;
+  meta.height = kH;
+  meta.stride = kW * kBgraBytesPerPixel;
+  meta.format = PixelFormat::kBgra8;
+  meta.capture_time_ns = kTestBaseNs;
+  meta.sequence_number = 1;
+  const FrameResult res = pipeline.ProcessFrame(Frame::Owned(meta, bgra));
+
+  EXPECT_GE(res.tags.size(), 2u);
+  ASSERT_TRUE(res.pose.valid);
+  EXPECT_LT(res.pose.reproj_rms_px, 0.40);
+  EXPECT_NEAR(res.pose.pose_2d.x_m, -6.22, 0.03);
+  EXPECT_NEAR(res.pose.pose_2d.y_m, -0.06, 0.03);
+  EXPECT_NEAR(res.pose.pose_2d.yaw_rad, 0.0, 0.02);
+}
+
+TEST(MetalFieldRendererTest,
      FrustumCullingSkipsOffScreenInstancesAndPreservesVisibleRender) {
   if (!IsMetalFieldRendererAvailable()) {
     GTEST_SKIP() << "Metal GPU unavailable on this host";
