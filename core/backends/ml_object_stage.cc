@@ -3,10 +3,19 @@
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 namespace vision {
+namespace {
+
+bool IsSupportedObjectOutputFormat(std::string_view fmt) noexcept {
+  return fmt == "auto" || fmt == "coreml_nms" || fmt == "yolov8" ||
+         fmt == "yolov5" || fmt == "rtdetr";
+}
+
+}  // namespace
 
 MlObjectStage::MlObjectStage(std::string id,
                              std::shared_ptr<MlInferenceBackend> backend)
@@ -24,58 +33,16 @@ void MlObjectStage::Configure(const nlohmann::json& config) {
     std::lock_guard lock(mu_);
     next = spec_;
   }
-  if (config.contains("runtime")) {
-    if (!config["runtime"].is_string() ||
-        config["runtime"].get<std::string>().empty()) {
-      throw std::invalid_argument("ml_object.runtime must be a non-empty string");
-    }
-    next.runtime = config["runtime"].get<std::string>();
+
+  std::string parse_err;
+  if (!ParseMlModelSpecFromJson(config, &next, &parse_err)) {
+    throw std::invalid_argument(parse_err.empty() ? "invalid ml_object config"
+                                                  : parse_err);
   }
-  if (config.contains("model_path")) {
-    if (!config["model_path"].is_string()) {
-      throw std::invalid_argument("ml_object.model_path must be a string");
-    }
-    next.model_path = config["model_path"].get<std::string>();
-  }
-  if (config.contains("input_width")) {
-    if (!config["input_width"].is_number_integer() ||
-        config["input_width"].get<int>() <= 0) {
-      throw std::invalid_argument("ml_object.input_width must be > 0");
-    }
-    next.input_width = config["input_width"].get<int>();
-  }
-  if (config.contains("input_height")) {
-    if (!config["input_height"].is_number_integer() ||
-        config["input_height"].get<int>() <= 0) {
-      throw std::invalid_argument("ml_object.input_height must be > 0");
-    }
-    next.input_height = config["input_height"].get<int>();
-  }
-  if (config.contains("confidence_threshold")) {
-    if (!config["confidence_threshold"].is_number() ||
-        !std::isfinite(config["confidence_threshold"].get<double>())) {
-      throw std::invalid_argument(
-          "ml_object.confidence_threshold must be a finite number");
-    }
-    next.confidence_threshold = config["confidence_threshold"].get<double>();
-  }
-  if (config.contains("labels")) {
-    if (!config["labels"].is_array()) {
-      throw std::invalid_argument("ml_object.labels must be an array");
-    }
-    next.labels.clear();
-    for (const auto& l : config["labels"]) {
-      if (!l.is_string()) {
-        throw std::invalid_argument("ml_object.labels elements must be strings");
-      }
-      next.labels.push_back(l.get<std::string>());
-    }
-  }
-  if (config.contains("options")) {
-    if (!config["options"].is_object()) {
-      throw std::invalid_argument("ml_object.options must be an object");
-    }
-    next.options = config["options"];
+  if (!IsSupportedObjectOutputFormat(next.output_format)) {
+    throw std::invalid_argument(
+        "ml_object.output_format must be one of auto, coreml_nms, yolov8, "
+        "yolov5, rtdetr");
   }
 
   std::shared_ptr<MlInferenceBackend> target_backend;
@@ -92,6 +59,7 @@ void MlObjectStage::Configure(const nlohmann::json& config) {
       {
         std::lock_guard lock(mu_);
         last_error_ = load_err;
+        has_error_.store(!last_error_.empty(), std::memory_order_release);
       }
       throw std::runtime_error(load_err.empty() ? "failed to load ML model"
                                                 : load_err);
@@ -100,6 +68,7 @@ void MlObjectStage::Configure(const nlohmann::json& config) {
     spec_ = std::move(next);
     loaded_ = true;
     last_error_.clear();
+    has_error_.store(false, std::memory_order_release);
     return;
   }
 
@@ -113,6 +82,7 @@ void MlObjectStage::Configure(const nlohmann::json& config) {
     {
       std::lock_guard lock(mu_);
       last_error_ = err;
+      has_error_.store(true, std::memory_order_release);
     }
     throw std::invalid_argument(err);
   }
@@ -122,6 +92,7 @@ void MlObjectStage::Configure(const nlohmann::json& config) {
     {
       std::lock_guard lock(mu_);
       last_error_ = load_err;
+      has_error_.store(!last_error_.empty(), std::memory_order_release);
     }
     throw std::runtime_error(load_err.empty() ? "failed to load ML model"
                                               : load_err);
@@ -132,6 +103,7 @@ void MlObjectStage::Configure(const nlohmann::json& config) {
   spec_ = std::move(next);
   loaded_ = true;
   last_error_.clear();
+  has_error_.store(false, std::memory_order_release);
 }
 
 void MlObjectStage::Process(const StageContext& ctx, FrameResult& in_out) {
@@ -157,16 +129,28 @@ void MlObjectStage::Process(const StageContext& ctx, FrameResult& in_out) {
   }
   if (!ok) {
     std::lock_guard lock(mu_);
-    last_error_ = infer_err;
+    last_error_ =
+        infer_err.empty() ? "ML object inference failed" : std::move(infer_err);
+    has_error_.store(true, std::memory_order_release);
     return;
+  }
+  if (has_error_.load(std::memory_order_acquire)) {
+    std::lock_guard lock(mu_);
+    last_error_.clear();
+    has_error_.store(false, std::memory_order_release);
   }
 
   const double w = static_cast<double>(ctx.frame.width());
   const double h = static_cast<double>(ctx.frame.height());
   for (const auto& r : raw) {
+    if (!std::isfinite(r.confidence)) continue;
+    bool box_finite = true;
+    for (double v : r.bbox_norm) {
+      if (!std::isfinite(v)) box_finite = false;
+    }
+    if (!box_finite) continue;
+
     GenericDetection d;
-    d.kind = r.keypoints_norm.empty() ? DetectionKind::kObject2D
-                                      : DetectionKind::kKeypoints;
     d.id = r.class_id;
     d.label = r.label;
     if (d.label.empty() && r.class_id >= 0 &&
@@ -183,9 +167,14 @@ void MlObjectStage::Process(const StageContext& ctx, FrameResult& in_out) {
     };
     d.points_px.reserve(r.keypoints_norm.size());
     for (const auto& kp : r.keypoints_norm) {
-      d.points_px.push_back({kp[0] * w, kp[1] * h});
+      if (std::isfinite(kp[0]) && std::isfinite(kp[1])) {
+        d.points_px.push_back({kp[0] * w, kp[1] * h});
+      }
     }
-    d.metrics["area_px"] = std::max(0.0, d.bbox_px[2]) * std::max(0.0, d.bbox_px[3]);
+    d.kind = d.points_px.empty() ? DetectionKind::kObject2D
+                                 : DetectionKind::kKeypoints;
+    d.metrics["area_px"] =
+        std::max(0.0, d.bbox_px[2]) * std::max(0.0, d.bbox_px[3]);
     d.metrics["class_id"] = static_cast<double>(r.class_id);
     in_out.objects.push_back(std::move(d));
   }

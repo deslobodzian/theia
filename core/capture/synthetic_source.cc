@@ -7,6 +7,8 @@
 #include <random>
 #include <thread>
 
+#include "core/capture/gltf_loader.hpp"
+#include "core/capture/metal_field_renderer.hpp"
 #include "core/pose_history.hpp"
 #include "core/time.hpp"
 
@@ -28,6 +30,20 @@ constexpr double kDefaultSyntheticFps = 30.0;
 constexpr double kMinSyntheticFps = 1.0;
 constexpr double kMaxSyntheticFps = 120.0;
 constexpr int kSuppressedPollWaitMs = 20;
+
+// Pixel packing & fixed-point BT.601 luma weights (Q8: 77*R + 150*G + 29*B).
+constexpr size_t kBgraBytesPerPixel = 4u;
+constexpr size_t kRgbBytesPerPixel = 3u;
+constexpr uint8_t kOpaqueAlphaByte = 255u;
+constexpr uint32_t kBt601WeightR = 77u;
+constexpr uint32_t kBt601WeightG = 150u;
+constexpr uint32_t kBt601WeightB = 29u;
+constexpr unsigned kBt601ShiftBits = 8u;
+
+bool IsSupportedSyntheticFormat(PixelFormat fmt) noexcept {
+  return fmt == PixelFormat::kGray8 || fmt == PixelFormat::kBgra8 ||
+         fmt == PixelFormat::kRgb8;
+}
 
 // Demo multi-camera rig defaults (wide-FOV OV9281-like Brown-Conrady model).
 constexpr int kMaxDemoRigCameras = 4;
@@ -181,7 +197,10 @@ FieldLayout ShiftTagIds(const FieldLayout& base, int32_t offset) {
 SyntheticCameraSource::SyntheticCameraSource(Options options)
     : options_(std::move(options)),
       requested_mode_{options_.source.width, options_.source.height,
-                      options_.source.fps, PixelFormat::kGray8},
+                      options_.source.fps,
+                      IsSupportedSyntheticFormat(options_.source.format)
+                          ? options_.source.format
+                          : PixelFormat::kGray8},
       negotiated_mode_{requested_mode_},
       controls_(options_.source.controls) {
   options_.camera_model.width = static_cast<int>(requested_mode_.width);
@@ -197,6 +216,11 @@ std::vector<CameraMode> SyntheticCameraSource::SupportedModes() const {
       {1280, 720, 30.0, PixelFormat::kGray8},
       {1280, 800, 60.0, PixelFormat::kGray8},
       {1920, 1080, 30.0, PixelFormat::kGray8},
+      {640, 480, 60.0, PixelFormat::kBgra8},
+      {1280, 720, 60.0, PixelFormat::kBgra8},
+      {1280, 720, 30.0, PixelFormat::kBgra8},
+      {1280, 800, 60.0, PixelFormat::kBgra8},
+      {1920, 1080, 30.0, PixelFormat::kBgra8},
   };
 }
 
@@ -223,23 +247,30 @@ CameraMode SyntheticCameraSource::NegotiatedMode() const {
 }
 
 bool SyntheticCameraSource::SetMode(const CameraMode& mode) {
-  std::lock_guard lock(mutex_);
-  const double sx = (requested_mode_.width > 0)
-                        ? (static_cast<double>(mode.width) /
-                           static_cast<double>(requested_mode_.width))
-                        : 1.0;
-  const double sy = (requested_mode_.height > 0)
-                        ? (static_cast<double>(mode.height) /
-                           static_cast<double>(requested_mode_.height))
-                        : 1.0;
-  requested_mode_ = mode;
-  negotiated_mode_ = mode;
-  options_.camera_model.width = static_cast<int>(mode.width);
-  options_.camera_model.height = static_cast<int>(mode.height);
-  options_.camera_model.fx *= sx;
-  options_.camera_model.fy *= sy;
-  options_.camera_model.cx *= sx;
-  options_.camera_model.cy *= sy;
+  if (mode.width == 0 || mode.height == 0 ||
+      !IsSupportedSyntheticFormat(mode.format)) {
+    return false;
+  }
+  {
+    std::lock_guard lock(mutex_);
+    const double sx = (requested_mode_.width > 0)
+                          ? (static_cast<double>(mode.width) /
+                             static_cast<double>(requested_mode_.width))
+                          : 1.0;
+    const double sy = (requested_mode_.height > 0)
+                          ? (static_cast<double>(mode.height) /
+                             static_cast<double>(requested_mode_.height))
+                          : 1.0;
+    requested_mode_ = mode;
+    negotiated_mode_ = mode;
+    options_.camera_model.width = static_cast<int>(mode.width);
+    options_.camera_model.height = static_cast<int>(mode.height);
+    options_.camera_model.fx *= sx;
+    options_.camera_model.fy *= sy;
+    options_.camera_model.cx *= sx;
+    options_.camera_model.cy *= sy;
+  }
+  stop_cv_.notify_all();
   return true;
 }
 
@@ -435,6 +466,36 @@ void SyntheticCameraSource::SetTrajectoryEpochNs(int64_t epoch_ns) {
   options_.trajectory_epoch_ns = epoch_ns;
 }
 
+bool SyntheticCameraSource::UpdateFieldGlbPath(const std::string& path,
+                                               std::string* error,
+                                               bool validate_file) {
+  if (validate_file && !path.empty()) {
+    FieldLayout layout_snap;
+    {
+      std::lock_guard lock(mutex_);
+      layout_snap = options_.layout;
+    }
+    GlbLoadOptions load_opts;
+    load_opts.align_layout = &layout_snap;
+    FieldSceneMesh probe;
+    if (!LoadGlbFromFile(path, load_opts, &probe, error)) {
+      return false;
+    }
+  }
+  {
+    std::lock_guard lock(mutex_);
+    options_.field_glb_path = path;
+    ++field_glb_epoch_;
+  }
+  stop_cv_.notify_all();
+  return true;
+}
+
+std::string SyntheticCameraSource::ActiveFieldGlbPath() const {
+  std::lock_guard lock(mutex_);
+  return options_.field_glb_path;
+}
+
 void SyntheticCameraSource::SetFaultInjection(
     const SyntheticFaultInjection& fault) {
   bool notify = false;
@@ -494,11 +555,16 @@ void SyntheticCameraSource::RunLoop() {
   uint64_t seq = 0;
   const int64_t fallback_t0_ns = steady_now_ns();
   std::vector<uint8_t> pixels;
+  std::vector<uint8_t> metal_bgra_scratch;
+  std::vector<uint8_t> gray_scratch;
+  std::unique_ptr<MetalFieldRenderer> metal_renderer;
+  uint64_t synced_glb_epoch = std::numeric_limits<uint64_t>::max();
   std::mt19937_64 direct_rng(options_.render.rng_seed);
 
   while (running_.load(std::memory_order_acquire)) {
     const int64_t frame_start = steady_now_ns();
     double fps = kDefaultSyntheticFps;
+    PixelFormat emit_format = PixelFormat::kGray8;
     gpu_apriltags::CameraModel cam;
     CameraExtrinsics ext;
     FieldLayout layout;
@@ -510,6 +576,9 @@ void SyntheticCameraSource::RunLoop() {
     bool rasterize = true;
     double direct_pixel_noise_std = 0.0;
     bool require_external_truth = false;
+    bool use_metal_3d = true;
+    std::string field_glb_path;
+    uint64_t glb_epoch = 0;
     DemoOrbitParams orbit{};
     double cycle_period_s = kDemoRigCyclePeriodS;
     uint64_t expected_epoch = 0;
@@ -522,6 +591,12 @@ void SyntheticCameraSource::RunLoop() {
           fault.forced_negotiated_mode.has_value()
               ? fault.forced_negotiated_mode->fps
               : requested_mode_.fps;
+      emit_format = fault.forced_negotiated_mode.has_value()
+                        ? fault.forced_negotiated_mode->format
+                        : requested_mode_.format;
+      if (!IsSupportedSyntheticFormat(emit_format)) {
+        emit_format = PixelFormat::kGray8;
+      }
       const double mult = (fault.fps_multiplier > 0.0) ? fault.fps_multiplier : 1.0;
       fps = std::clamp(base_fps * mult, kMinSyntheticFps, kMaxSyntheticFps);
       cam = options_.camera_model;
@@ -557,6 +632,9 @@ void SyntheticCameraSource::RunLoop() {
       rasterize = options_.rasterize;
       direct_pixel_noise_std = options_.direct_pixel_noise_std;
       require_external_truth = options_.require_external_truth;
+      use_metal_3d = options_.use_metal_3d_renderer;
+      field_glb_path = options_.field_glb_path;
+      glb_epoch = field_glb_epoch_;
       orbit.center_x_m = options_.center_x_m;
       orbit.center_y_m = options_.center_y_m;
       orbit.orbit_radius_x_m = options_.orbit_radius_x_m;
@@ -656,13 +734,95 @@ void SyntheticCameraSource::RunLoop() {
           (render_layout.length_m > 0.0 && render_layout.width_m > 0.0);
     }
 
+    const size_t bytes_per_px =
+        (emit_format == PixelFormat::kBgra8)
+            ? kBgraBytesPerPixel
+            : ((emit_format == PixelFormat::kRgb8) ? kRgbBytesPerPixel : 1u);
+    const size_t pixel_count = static_cast<size_t>(std::max(1, cam.width)) *
+                               static_cast<size_t>(std::max(1, cam.height));
+
+    const bool want_metal_for_color =
+        (emit_format == PixelFormat::kBgra8 || emit_format == PixelFormat::kRgb8) &&
+        render_opts.render_3d_field && use_metal_3d &&
+        IsMetalFieldRendererAvailable();
+    const bool want_metal_for_glb_gray =
+        (emit_format == PixelFormat::kGray8) && !field_glb_path.empty() &&
+        render_opts.render_3d_field && use_metal_3d &&
+        IsMetalFieldRendererAvailable();
+    const bool use_metal_this_frame =
+        want_metal_for_color || want_metal_for_glb_gray;
+
     if (rasterize) {
-      RenderFieldTagsGray8(render_layout, cam, ext, T_field_robot, pixels,
-                           render_opts);
+      if (use_metal_this_frame) {
+        if (!metal_renderer) {
+          metal_renderer = std::make_unique<MetalFieldRenderer>();
+          synced_glb_epoch = std::numeric_limits<uint64_t>::max();
+        }
+        metal_renderer->SetFieldLayout(render_layout);
+        if (synced_glb_epoch != glb_epoch) {
+          if (field_glb_path.empty()) {
+            metal_renderer->ClearGlbFile();
+          } else {
+            (void)metal_renderer->LoadGlbFile(field_glb_path);
+          }
+          synced_glb_epoch = glb_epoch;
+        }
+        if (emit_format == PixelFormat::kBgra8) {
+          metal_renderer->RenderFrame(render_layout, cam, ext, T_field_robot,
+                                      render_opts, pixels);
+        } else {
+          metal_renderer->RenderFrame(render_layout, cam, ext, T_field_robot,
+                                      render_opts, metal_bgra_scratch);
+          pixels.resize(pixel_count * bytes_per_px);
+          if (emit_format == PixelFormat::kRgb8) {
+            for (size_t i = 0; i < pixel_count; ++i) {
+              const uint8_t* src =
+                  metal_bgra_scratch.data() + i * kBgraBytesPerPixel;
+              uint8_t* dst = pixels.data() + i * kRgbBytesPerPixel;
+              dst[0] = src[2];
+              dst[1] = src[1];
+              dst[2] = src[0];
+            }
+          } else {
+            for (size_t i = 0; i < pixel_count; ++i) {
+              const uint8_t* src =
+                  metal_bgra_scratch.data() + i * kBgraBytesPerPixel;
+              pixels[i] = static_cast<uint8_t>(
+                  (kBt601WeightR * static_cast<uint32_t>(src[2]) +
+                   kBt601WeightG * static_cast<uint32_t>(src[1]) +
+                   kBt601WeightB * static_cast<uint32_t>(src[0])) >>
+                  kBt601ShiftBits);
+            }
+          }
+        }
+      } else if (emit_format == PixelFormat::kGray8) {
+        RenderFieldTagsGray8(render_layout, cam, ext, T_field_robot, pixels,
+                             render_opts);
+      } else {
+        RenderFieldTagsGray8(render_layout, cam, ext, T_field_robot,
+                             gray_scratch, render_opts);
+        pixels.resize(pixel_count * bytes_per_px);
+        if (emit_format == PixelFormat::kBgra8) {
+          for (size_t i = 0; i < pixel_count; ++i) {
+            const uint8_t v = gray_scratch[i];
+            uint8_t* dst = pixels.data() + i * kBgraBytesPerPixel;
+            dst[0] = v;
+            dst[1] = v;
+            dst[2] = v;
+            dst[3] = kOpaqueAlphaByte;
+          }
+        } else {
+          for (size_t i = 0; i < pixel_count; ++i) {
+            const uint8_t v = gray_scratch[i];
+            uint8_t* dst = pixels.data() + i * kRgbBytesPerPixel;
+            dst[0] = v;
+            dst[1] = v;
+            dst[2] = v;
+          }
+        }
+      }
     } else {
-      const size_t expected_bytes =
-          static_cast<size_t>(std::max(1, cam.width)) *
-          static_cast<size_t>(std::max(1, cam.height));
+      const size_t expected_bytes = pixel_count * bytes_per_px;
       if (pixels.size() != expected_bytes) {
         pixels.assign(expected_bytes, render_opts.background_gray);
       }
@@ -709,8 +869,9 @@ void SyntheticCameraSource::RunLoop() {
                                  : TimestampMappingQuality::kUnsynchronized;
       meta.width = static_cast<uint32_t>(cam.width);
       meta.height = static_cast<uint32_t>(cam.height);
-      meta.stride = static_cast<uint32_t>(cam.width);
-      meta.format = PixelFormat::kGray8;
+      meta.stride =
+          static_cast<uint32_t>(static_cast<size_t>(cam.width) * bytes_per_px);
+      meta.format = emit_format;
       cb(Frame::Borrowed(meta, pixels.data(), pixels.size()));
     }
 

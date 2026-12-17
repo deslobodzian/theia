@@ -36,7 +36,7 @@ class PipelineStage {
   virtual ~PipelineStage() = default;
 
   virtual std::string id() const = 0;
-  // Canonical kinds: "apriltag", "ml_object", "color", "custom"
+  // Canonical kinds: "apriltag", "ml_object", "ml_depth", "color", "custom"
   virtual std::string kind() const = 0;
   virtual void Configure(const nlohmann::json& config) = 0;
   virtual void Process(const StageContext& ctx, FrameResult& in_out) = 0;

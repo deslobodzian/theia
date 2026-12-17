@@ -30,12 +30,16 @@
 #include "core/field_layout.hpp"
 #include "core/frame.hpp"
 #include "core/persistence.hpp"
+#include "core/pose_history.hpp"
 #include "core/recording.hpp"
 #include "core/recording_source.hpp"
+#include "core/slam_mapper.hpp"
 #include "core/system_health.hpp"
 #include "core/time.hpp"
+#include "server/field_mesh_store.hpp"
 #include "server/fusion_engine.hpp"
 #include "server/jpeg_encoder.hpp"
+#include "server/model_store.hpp"
 #include "server/stream_utils.hpp"
 
 namespace vision::server {
@@ -139,6 +143,9 @@ struct ServerConfig {
   bool enable_http_server{true};
   std::filesystem::path web_dir{"web/dist"};
   std::filesystem::path record_dir;  // Empty -> DefaultRecordDir()
+  std::filesystem::path models_dir;  // Empty -> DefaultModelsDir()
+  std::filesystem::path fields_dir;  // Empty -> DefaultFieldsDir()
+  std::string field_3d_path;         // Optional initial .glb path or basename
   std::filesystem::path config_path;  // Empty -> DefaultConfigPath()
   bool load_persisted_config{true};
   bool demo_mode{true};
@@ -216,6 +223,8 @@ class VisionServer {
   std::filesystem::path config_path() const { return config_path_; }
   std::filesystem::path web_dir() const { return config_.web_dir; }
   std::filesystem::path record_dir() const { return config_.record_dir; }
+  std::filesystem::path models_dir() const { return config_.models_dir; }
+  std::filesystem::path fields_dir() const { return config_.fields_dir; }
 
  private:
   struct CameraSlot {
@@ -234,6 +243,7 @@ class VisionServer {
     std::deque<FrameResult> recent_results;
     CameraTelemetry latest_telemetry;
     std::shared_ptr<const Frame> latest_frame;
+    std::deque<std::shared_ptr<const Frame>> recent_frames;
     uint32_t last_cal_check_w{0};
     uint32_t last_cal_check_h{0};
     std::optional<Pose2d> latest_truth;
@@ -246,6 +256,8 @@ class VisionServer {
     bool unhealthy_nt_published{false};
     uint64_t unhealthy_nt_pub_gen{0};
     std::atomic<uint64_t> healthy_nt_pub_gen{0};
+    bool has_slam_depth_seq{false};
+    uint64_t last_slam_depth_seq{0};
     RollingBitrateTracker bitrate_tracker;
   };
 
@@ -303,6 +315,8 @@ class VisionServer {
     std::shared_ptr<nt4::NetworkTablesAdapter> nt4;
     std::shared_ptr<VisionTransportAdapter> external_transport;
     std::shared_ptr<FrameRecorder> recorder;
+    std::shared_ptr<vision::PoseHistoryBuffer> fused_pose_history;
+    std::shared_ptr<vision::SlamMapper> slam_mapper;
     std::atomic<bool> auto_record{false};
     ClockFn clock_fn;
 
@@ -397,6 +411,9 @@ class VisionServer {
                                        double& stream_scale_out,
                                        int& stream_quality_out,
                                        int quality_cap) const;
+  nlohmann::json BuildMlCapabilitiesJson() const;
+  nlohmann::json BuildField3dJson() const;
+  nlohmann::json BuildSlamSummaryJson(int64_t now_ns) const;
   nlohmann::json BuildAppSnapshotJson() const;
   std::string BuildLegacyStatusJson() const;
   std::string BuildLegacyCamerasJson() const;
@@ -438,6 +455,9 @@ class VisionServer {
       std::string_view reason);
   void ClearExtrinsicsWarningsLocked(std::string_view stable_key);
   void ClearPipelineStagesWarningsLocked(std::string_view stable_key);
+  bool ApplyFieldMeshToSyntheticCameras(const std::filesystem::path& glb_path,
+                                        std::string* error = nullptr);
+  void SyncSlamActiveState();
   void ClearFaultScenario();
   bool ApplyFaultScenario(const std::string& scenario,
                           const std::string& camera_key,
@@ -461,6 +481,8 @@ class VisionServer {
   mutable SystemHealthMonitor health_monitor_;
   std::shared_ptr<FrameRecorder> recorder_;
   std::shared_ptr<nt4::NetworkTablesAdapter> nt4_adapter_;
+  std::shared_ptr<vision::PoseHistoryBuffer> fused_pose_history_;
+  std::shared_ptr<vision::SlamMapper> slam_mapper_;
   std::shared_ptr<WorkerDeps> worker_deps_;
 
   // Match-lock gate, topology, persistence, fault-sim, NT4-reconfigure, and
@@ -484,6 +506,8 @@ class VisionServer {
   std::map<std::string, CameraConfigEntry> preserved_unselected_cameras_;
   FieldLayout layout_;
   std::string layout_path_;
+  std::string active_field_mesh_name_;
+  std::filesystem::path active_field_mesh_path_;
   bool match_lock_{false};
   double disagreement_threshold_m_{vision::kDefaultDisagreementThresholdM};
   double disagreement_threshold_deg_{vision::kDefaultDisagreementThresholdDeg};

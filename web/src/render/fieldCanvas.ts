@@ -1,6 +1,10 @@
 import {
   getCameraVisualIdentity,
   getFieldBounds,
+  SLAM_CELL_FREE_MAX,
+  SLAM_CELL_MAX_ENCODED,
+  SLAM_CELL_OCCUPIED_MIN,
+  SLAM_CELL_UNKNOWN,
   STALE_FRAME_THRESHOLD_MS,
   type CameraMarkerShape,
   type CameraState,
@@ -8,6 +12,7 @@ import {
   type FusionState,
   type PerCameraPose,
   type Pose2d,
+  type SlamGridData,
 } from '../types';
 import {
   getLoadedFieldGraphic,
@@ -29,6 +34,10 @@ export interface FieldRenderOptions {
   fusedAgeMs?: number;
   /** Threshold in ms before a valid fused pose is veiled as stale (default 500). */
   staleThresholdMs?: number;
+  /** Show 2D SLAM occupancy costmap & robot trail under tags/markers when slamGrid is available. */
+  showSlamCostmap?: boolean;
+  /** Latest decoded 2D occupancy grid from VisionStore.getSlamGrid(). */
+  slamGrid?: SlamGridData | null;
   /** Logical CSS width in px when ctx is DPR-scaled via ctx.setTransform(dpr, ...). */
   logicalWidth?: number;
   /** Logical CSS height in px when ctx is DPR-scaled via ctx.setTransform(dpr, ...). */
@@ -103,6 +112,151 @@ const TAG_HALO_LINE_WIDTH_GRAPHIC_UNSEEN_PX = 3.2;
 const FIELD_CENTER_HORIZONTAL_LINE_ALPHA = 0.72;
 const FIELD_GRAPHIC_VEIL_DARK = 'rgba(10, 13, 18, 0.34)';
 const FIELD_GRAPHIC_VEIL_LIGHT = 'rgba(255, 255, 255, 0.14)';
+
+// 2D SLAM occupancy costmap rendering constants (RGBA channels & local-camera inset).
+const RGBA_CHANNELS = 4;
+const SLAM_LOCAL_VIEW_FILL_RATIO = 0.88;
+const SLAM_LOCAL_CAMERA_MARKER_RADIUS_PX = 6;
+const SLAM_LOCAL_CAMERA_HEADING_LEN_PX = 16;
+const SLAM_TRAIL_LINE_WIDTH_PX = 2.2;
+const SLAM_TRAIL_DARK_STROKE = 'rgba(56, 189, 248, 0.72)';
+const SLAM_TRAIL_LIGHT_STROKE = 'rgba(2, 132, 199, 0.68)';
+
+// Reusable module-level scratch canvas for zero-allocation occupancy grid blitting.
+let slamScratchCanvas: HTMLCanvasElement | null = null;
+let slamScratchCtx: CanvasRenderingContext2D | null = null;
+let slamScratchImageData: ImageData | null = null;
+let slamScratchW = 0;
+let slamScratchH = 0;
+let slamScratchCellsRef: Uint8Array | null = null;
+let slamScratchTheme: 'light' | 'dark' | null = null;
+
+export function classifySlamCellRgba(
+  val: number,
+  isDark: boolean,
+): [number, number, number, number] | null {
+  if (val === SLAM_CELL_UNKNOWN) return null;
+  if (val <= SLAM_CELL_FREE_MAX) {
+    const t = (SLAM_CELL_FREE_MAX - val) / Math.max(1, SLAM_CELL_FREE_MAX - 1);
+    const alpha = isDark ? Math.round(22 + 42 * t) : Math.round(18 + 38 * t);
+    return isDark ? [45, 212, 168, alpha] : [10, 122, 89, alpha];
+  }
+  if (val >= SLAM_CELL_OCCUPIED_MIN) {
+    const t =
+      (val - SLAM_CELL_OCCUPIED_MIN) /
+      Math.max(1, SLAM_CELL_MAX_ENCODED - SLAM_CELL_OCCUPIED_MIN);
+    const r = isDark ? Math.round(245 + (239 - 245) * t) : Math.round(217 + (200 - 217) * t);
+    const g = isDark ? Math.round(158 + (68 - 158) * t) : Math.round(119 + (30 - 119) * t);
+    const b = isDark ? Math.round(11 + (68 - 11) * t) : Math.round(6 + (58 - 6) * t);
+    const alpha = Math.round(132 + 92 * t);
+    return [r, g, b, alpha];
+  }
+  return null;
+}
+
+function syncSlamScratchCanvas(
+  grid: SlamGridData,
+  theme: 'light' | 'dark',
+): HTMLCanvasElement | null {
+  if (
+    typeof document === 'undefined' ||
+    grid.width <= 0 ||
+    grid.height <= 0 ||
+    grid.cells.length < grid.width * grid.height
+  ) {
+    return null;
+  }
+  if (!slamScratchCanvas) {
+    slamScratchCanvas = document.createElement('canvas');
+    slamScratchCtx = slamScratchCanvas.getContext('2d');
+  }
+  const sc = slamScratchCanvas;
+  const sctx = slamScratchCtx;
+  if (!sc || !sctx) return null;
+
+  if (
+    sc.width !== grid.width ||
+    sc.height !== grid.height ||
+    slamScratchW !== grid.width ||
+    slamScratchH !== grid.height
+  ) {
+    sc.width = grid.width;
+    sc.height = grid.height;
+    slamScratchW = grid.width;
+    slamScratchH = grid.height;
+    slamScratchImageData = sctx.createImageData(grid.width, grid.height);
+    slamScratchCellsRef = null;
+  }
+  if (!slamScratchImageData) {
+    slamScratchImageData = sctx.createImageData(grid.width, grid.height);
+  }
+  if (slamScratchCellsRef !== grid.cells || slamScratchTheme !== theme) {
+    const dst = slamScratchImageData.data;
+    const isDark = theme === 'dark';
+    const w = grid.width;
+    const h = grid.height;
+    // Flip Y so WPILib +Y (higher grid row) draws at the top of the 2D canvas.
+    for (let row = 0; row < h; row += 1) {
+      const srcRowOffset = row * w;
+      const dstRowOffset = (h - 1 - row) * w * RGBA_CHANNELS;
+      for (let col = 0; col < w; col += 1) {
+        const val = grid.cells[srcRowOffset + col];
+        const rgba = classifySlamCellRgba(val, isDark);
+        const dstIdx = dstRowOffset + col * RGBA_CHANNELS;
+        if (rgba) {
+          dst[dstIdx] = rgba[0];
+          dst[dstIdx + 1] = rgba[1];
+          dst[dstIdx + 2] = rgba[2];
+          dst[dstIdx + 3] = rgba[3];
+        } else {
+          dst[dstIdx] = 0;
+          dst[dstIdx + 1] = 0;
+          dst[dstIdx + 2] = 0;
+          dst[dstIdx + 3] = 0;
+        }
+      }
+    }
+    sctx.putImageData(slamScratchImageData, 0, 0);
+    slamScratchCellsRef = grid.cells;
+    slamScratchTheme = theme;
+  }
+  return sc;
+}
+
+function drawSlamCostmapCells(
+  ctx: CanvasRenderingContext2D,
+  grid: SlamGridData,
+  dstX: number,
+  dstY: number,
+  dstW: number,
+  dstH: number,
+  theme: 'light' | 'dark',
+): void {
+  if (grid.width <= 0 || grid.height <= 0 || dstW <= 0 || dstH <= 0) return;
+  const scratch = syncSlamScratchCanvas(grid, theme);
+  if (scratch && typeof ctx.drawImage === 'function') {
+    const prevSmoothing = ctx.imageSmoothingEnabled;
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(scratch, 0, 0, grid.width, grid.height, dstX, dstY, dstW, dstH);
+    ctx.imageSmoothingEnabled = prevSmoothing;
+    return;
+  }
+
+  // Headless / mock-context software fallback when DOM document is absent.
+  const isDark = theme === 'dark';
+  const cellW = dstW / grid.width;
+  const cellH = dstH / grid.height;
+  for (let row = 0; row < grid.height; row += 1) {
+    const rowOff = row * grid.width;
+    const py = dstY + (grid.height - 1 - row) * cellH;
+    for (let col = 0; col < grid.width; col += 1) {
+      const rgba = classifySlamCellRgba(grid.cells[rowOff + col], isDark);
+      if (!rgba) continue;
+      ctx.fillStyle = `rgba(${rgba[0]}, ${rgba[1]}, ${rgba[2]}, ${(rgba[3] / SLAM_CELL_MAX_ENCODED).toFixed(3)})`;
+      ctx.fillRect(dstX + col * cellW, py, Math.ceil(cellW), Math.ceil(cellH));
+    }
+  }
+}
 
 function formatMeterTick(meters: number, signed: boolean): string {
   if (Math.abs(meters) < FIELD_GRID_EPSILON_M) return '0m';
@@ -571,6 +725,8 @@ export function renderFieldCanvas(
   const showCovariance = options.showCovariance ?? true;
   const showCameraPoses = options.showCameraPoses ?? true;
   const showFieldGraphic = options.showFieldGraphic ?? true;
+  const showSlamCostmap = options.showSlamCostmap ?? false;
+  const slamGrid = showSlamCostmap ? (options.slamGrid ?? null) : null;
 
   // Flat matte background
   ctx.fillStyle = pal.bg;
@@ -656,6 +812,81 @@ export function renderFieldCanvas(
 
     ctx.fillStyle = isDark ? FIELD_GRAPHIC_VEIL_DARK : FIELD_GRAPHIC_VEIL_LIGHT;
     ctx.fillRect(fieldLeft, fieldTop, drawW, drawH);
+  }
+
+  // 1b. Optional 2D SLAM occupancy costmap underlay (clipped to field floor, under grid/tags/robot)
+  const hasSlamCells = Boolean(
+    slamGrid &&
+      slamGrid.frame_mode !== 'inactive' &&
+      slamGrid.width > 0 &&
+      slamGrid.height > 0 &&
+      slamGrid.resolution_m > 0 &&
+      slamGrid.cells.length >= slamGrid.width * slamGrid.height,
+  );
+  if (hasSlamCells && slamGrid) {
+    ctx.save();
+    if (typeof ctx.clip === 'function') {
+      ctx.beginPath();
+      ctx.rect(fieldLeft, fieldTop, drawW, drawH);
+      ctx.clip();
+    }
+    const gridSpanXM = slamGrid.width * slamGrid.resolution_m;
+    const gridSpanYM = slamGrid.height * slamGrid.resolution_m;
+    const themeKey: 'light' | 'dark' = isDark ? 'dark' : 'light';
+    if (slamGrid.frame_mode === 'local_camera') {
+      const localPxPerM = Math.min(
+        (drawW * SLAM_LOCAL_VIEW_FILL_RATIO) / gridSpanXM,
+        (drawH * SLAM_LOCAL_VIEW_FILL_RATIO) / gridSpanYM,
+      );
+      const gw = gridSpanXM * localPxPerM;
+      const gh = gridSpanYM * localPxPerM;
+      const gx0 = fieldLeft + (drawW - gw) * 0.5;
+      const gy0 = fieldTop + (drawH - gh) * 0.5;
+
+      ctx.fillStyle = isDark ? 'rgba(7, 10, 14, 0.56)' : 'rgba(248, 250, 252, 0.72)';
+      ctx.fillRect(gx0, gy0, gw, gh);
+      drawSlamCostmapCells(ctx, slamGrid, gx0, gy0, gw, gh, themeKey);
+
+      ctx.strokeStyle = pal.cautionColor;
+      ctx.lineWidth = 1.4;
+      ctx.setLineDash([5, 4]);
+      ctx.strokeRect(gx0, gy0, gw, gh);
+      ctx.setLineDash([]);
+
+      // Camera origin marker at local (0, 0), facing +X right
+      const camX = gx0 + (0 - slamGrid.origin_x_m) * localPxPerM;
+      const camY = gy0 + (slamGrid.origin_y_m + gridSpanYM - 0) * localPxPerM;
+      ctx.strokeStyle = pal.blueAccent;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(camX, camY);
+      ctx.lineTo(camX + SLAM_LOCAL_CAMERA_HEADING_LEN_PX, camY);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(camX, camY, SLAM_LOCAL_CAMERA_MARKER_RADIUS_PX, 0, Math.PI * 2);
+      ctx.fillStyle = pal.blueAccent;
+      ctx.fill();
+      ctx.strokeStyle = pal.floor;
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      ctx.font = `700 10px ${MONO_FONT}`;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      ctx.fillStyle = pal.cautionColor;
+      ctx.fillText(
+        `LOCAL CAMERA MAP (${gridSpanXM.toFixed(0)}m × ${gridSpanYM.toFixed(0)}m)`,
+        gx0 + 6,
+        gy0 + 5,
+      );
+    } else {
+      const gx0 = fx(slamGrid.origin_x_m);
+      const gyTop = fy(slamGrid.origin_y_m + gridSpanYM);
+      const gw = gridSpanXM * pxPerMeter;
+      const gh = gridSpanYM * pxPerMeter;
+      drawSlamCostmapCells(ctx, slamGrid, gx0, gyTop, gw, gh, themeKey);
+    }
+    ctx.restore();
   }
 
   // Metric 2m grid + ticks
@@ -799,6 +1030,26 @@ export function renderFieldCanvas(
   ctx.fillStyle = rightWallColor;
   ctx.fillText(rightHeader, fieldLeft + drawW - 4, fieldTop - 4);
   ctx.restore();
+
+  // 1c. SLAM robot trajectory trail (field mode, drawn under AprilTags and robot markers)
+  if (
+    slamGrid &&
+    slamGrid.frame_mode === 'field' &&
+    slamGrid.trail.length >= 2
+  ) {
+    ctx.save();
+    ctx.strokeStyle = isDark ? SLAM_TRAIL_DARK_STROKE : SLAM_TRAIL_LIGHT_STROKE;
+    ctx.lineWidth = SLAM_TRAIL_LINE_WIDTH_PX;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(fx(slamGrid.trail[0][0]), fy(slamGrid.trail[0][1]));
+    for (let i = 1; i < slamGrid.trail.length; i += 1) {
+      ctx.lineTo(fx(slamGrid.trail[i][0]), fy(slamGrid.trail[i][1]));
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
 
   // Map camera stable_key -> index/color/shape
   const camIndexByKey = new Map<string, number>();

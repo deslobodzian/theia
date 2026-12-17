@@ -2,10 +2,13 @@ import {describe, expect, it} from 'vitest';
 import {
   canvasPointToSourcePoint,
   computeFitRect,
+  formatDepthStatsLabel,
   getCameraDisplayRotationDeg,
   hitTestCameraTag,
   isCameraUpsideDown,
   renderCameraCanvas,
+  resolveDepthValidRoi,
+  sampleTurboRgb,
   sourcePointToCanvasPoint,
 } from './cameraCanvas';
 import {MAX_CANVAS_DPR, syncCanvasBackingStore} from './canvasMetrics';
@@ -279,6 +282,7 @@ const DEFAULT_OVERLAYS: OverlayOptions = {
   showTagIds: true,
   showRejected: true,
   showObjects: true,
+  showDepth: true,
   showCrosshair: true,
 };
 
@@ -660,6 +664,7 @@ describe('cameraCanvas live checkerboard lattice overlay', () => {
       showTagIds: false,
       showRejected: false,
       showObjects: false,
+      showDepth: false,
       showCrosshair: false,
     };
 
@@ -783,6 +788,7 @@ describe('cameraCanvas live checkerboard lattice overlay', () => {
         showTagIds: false,
         showRejected: false,
         showObjects: false,
+        showDepth: false,
         showCrosshair: false,
         frameAgeMs: 12,
       },
@@ -799,6 +805,7 @@ describe('cameraCanvas live ChArUco (partial occlusion) & Asymmetric Circles Gri
     showTagIds: false,
     showRejected: false,
     showObjects: false,
+    showDepth: false,
     showCrosshair: false,
   };
 
@@ -1053,5 +1060,244 @@ describe('cameraCanvas live ChArUco (partial occlusion) & Asymmetric Circles Gri
       1000,
     );
     expect(mock.rects[0]).toMatchObject({op: 'fillRect', x: 0, y: 0, w: 960, h: 540});
+  });
+});
+
+describe('cameraCanvas Turbo depth heatmap overlay, object keypoints, and non-pose cameras', () => {
+  it('maps Turbo colormap smoothly from cool far (0) to warm near (255) and formats depth stats with async lag', () => {
+    const far = sampleTurboRgb(0);
+    const coolBlue = sampleTurboRgb(48);
+    const mid = sampleTurboRgb(128);
+    const warmOrange = sampleTurboRgb(190);
+    const nearCrimson = sampleTurboRgb(255);
+    // Turbo: deep indigo (0) -> bright blue (48) -> vibrant green (128) -> orange-red peak (190) -> deep crimson (255)
+    expect(far[0]).toBeLessThan(60);
+    expect(coolBlue[2]).toBeGreaterThan(200);
+    expect(mid[1]).toBeGreaterThan(200);
+    expect(warmOrange[0]).toBeGreaterThan(235);
+    expect(nearCrimson[0]).toBeGreaterThan(100);
+    expect(nearCrimson[1]).toBeLessThan(20);
+    expect(nearCrimson[2]).toBeLessThan(20);
+
+    expect(
+      formatDepthStatsLabel(
+        {
+          valid: true,
+          stage_id: 'ml_depth',
+          runtime: 'coreml',
+          source_sequence: 40,
+          source_capture_ns: 1000,
+          infer_time_us: 4500,
+          width: 518,
+          height: 518,
+          unit: 'm',
+          min_value: 0.65,
+          max_value: 6.4,
+          center_value: 2.14,
+          p10_value: 1.0,
+          p50_value: 2.2,
+          p90_value: 5.0,
+          preview_width: 2,
+          preview_height: 2,
+          preview_grid: [0, 64, 192, 255],
+        },
+        42,
+      ),
+    ).toBe('DEPTH 2.14 m (0.65–6.40 m) · Δ2f');
+  });
+
+  it('renders rotated Turbo depth heatmap + upright stats pill when showDepth is true, and skips when showDepth is false', () => {
+    for (const rollDeg of [0, 90, 180, -90] as const) {
+      const cam = makeTestCamera(rollDeg);
+      cam.latest_result = {
+        ...cam.latest_result!,
+        sequence: 55,
+        tags: [],
+        objects: [],
+        depth: {
+          valid: true,
+          stage_id: 'ml_depth',
+          runtime: 'coreml',
+          source_sequence: 53,
+          source_capture_ns: 1000,
+          infer_time_us: 5200,
+          width: 640,
+          height: 360,
+          unit: 'm',
+          min_value: 0.8,
+          max_value: 5.5,
+          center_value: 2.35,
+          p10_value: 1.1,
+          p50_value: 2.4,
+          p90_value: 4.8,
+          preview_width: 4,
+          preview_height: 3,
+          preview_grid: [20, 40, 60, 80, 100, 130, 160, 190, 210, 225, 240, 255],
+        },
+      };
+      cam.identify_active = false;
+
+      const withDepth = createMockCanvasContext(1280, 720);
+      renderCameraCanvas(
+        withDepth.ctx,
+        undefined,
+        cam,
+        {
+          showQuads: false,
+          showCornerIndices: false,
+          showTagIds: false,
+          showRejected: false,
+          showObjects: false,
+          showDepth: true,
+          showCrosshair: false,
+          frameAgeMs: 12,
+        },
+        1012,
+      );
+      // 1 background rect + 4*3=12 Turbo cells
+      expect(withDepth.rects.filter((r) => r.op === 'fillRect').length).toBeGreaterThanOrEqual(13);
+      const statsText = withDepth.texts.find((t) =>
+        t.text.includes('DEPTH 2.35 m (0.80–5.50 m) · Δ2f'),
+      );
+      expect(statsText).toBeDefined();
+      expect(statsText!.rotationRad).toBe(0);
+
+      const withoutDepth = createMockCanvasContext(1280, 720);
+      renderCameraCanvas(
+        withoutDepth.ctx,
+        undefined,
+        cam,
+        {
+          showQuads: false,
+          showCornerIndices: false,
+          showTagIds: false,
+          showRejected: false,
+          showObjects: false,
+          showDepth: false,
+          showCrosshair: false,
+          frameAgeMs: 12,
+        },
+        1012,
+      );
+      expect(withoutDepth.rects.filter((r) => r.op === 'fillRect')).toHaveLength(1);
+      expect(withoutDepth.texts.some((t) => t.text.includes('DEPTH '))).toBe(false);
+    }
+  });
+
+  it('renders object keypoints (points_px) and suppresses UNCALIBRATED canvas ribbon when pose_capable is false', () => {
+    const cam = makeTestCamera(0);
+    cam.pose_capable = false;
+    cam.calibrated_for_resolution = false;
+    cam.identify_active = false;
+    cam.latest_result = {
+      ...cam.latest_result!,
+      calibrated_for_resolution: false,
+      pose_trust: 'no_apriltag',
+      tags: [],
+      objects: [
+        {
+          kind: 2,
+          id: 1,
+          label: 'gamepiece',
+          confidence: 0.92,
+          bbox_px: [200, 150, 120, 100],
+          points_px: [
+            [260, 200],
+            [230, 175],
+          ],
+          metrics: {},
+        },
+      ],
+    };
+
+    const mock = createMockCanvasContext(1280, 720);
+    renderCameraCanvas(
+      mock.ctx,
+      undefined,
+      cam,
+      {
+        ...DEFAULT_OVERLAYS,
+        showCrosshair: false,
+        frameAgeMs: 12,
+      },
+      1012,
+    );
+
+    // 2 keypoints * 2 concentric arcs (halo + dot) = 4 arcs
+    expect(mock.arcs).toHaveLength(4);
+    expect(mock.texts.some((t) => t.text.includes('gamepiece 92%'))).toBe(true);
+    expect(mock.texts.some((t) => t.text.includes('UNCALIBRATED'))).toBe(false);
+  });
+
+  it('un-letterboxes depth heatmap strictly within depth.valid_roi so padding bars never skew 2D overlay alignment', () => {
+    expect(resolveDepthValidRoi(undefined)).toEqual([0, 0, 1, 1]);
+    expect(resolveDepthValidRoi({valid_roi: [0, 0.25, 1, 0.5]})).toEqual([0, 0.25, 1, 0.5]);
+    expect(resolveDepthValidRoi({valid_roi: [0, 0, 0, 0.5]})).toEqual([0, 0, 1, 1]);
+
+    // 4x4 preview grid where top row (y=0) and bottom row (y=3) are letterbox padding (valid_roi = [0, 0.25, 1, 0.5]).
+    // Only the 2 middle rows (8 cells) should be drawn, stretched cleanly across the full 1280x720 video rect!
+    const cam = makeTestCamera(0);
+    cam.identify_active = false;
+    cam.latest_result = {
+      ...cam.latest_result!,
+      sequence: 60,
+      tags: [],
+      objects: [],
+      depth: {
+        valid: true,
+        stage_id: 'ml_depth',
+        runtime: 'coreml',
+        source_sequence: 60,
+        source_capture_ns: 1000,
+        infer_time_us: 4000,
+        width: 518,
+        height: 518,
+        unit: 'm',
+        min_value: 0.5,
+        max_value: 5.0,
+        center_value: 2.0,
+        p10_value: 1.0,
+        p50_value: 2.0,
+        p90_value: 4.5,
+        valid_roi: [0, 0.25, 1, 0.5],
+        preview_width: 4,
+        preview_height: 4,
+        preview_grid: [
+          0, 0, 0, 0,
+          120, 140, 160, 180,
+          200, 220, 240, 255,
+          0, 0, 0, 0,
+        ],
+      },
+    };
+
+    const mock = createMockCanvasContext(1280, 720);
+    renderCameraCanvas(
+      mock.ctx,
+      undefined,
+      cam,
+      {
+        showQuads: false,
+        showCornerIndices: false,
+        showTagIds: false,
+        showRejected: false,
+        showObjects: false,
+        showDepth: true,
+        showCrosshair: false,
+        frameAgeMs: 12,
+      },
+      1012,
+    );
+
+    const fillRects = mock.rects.filter((r) => r.op === 'fillRect');
+    // 1 background rect + exactly 8 valid ROI cells (top/bottom padding rows completely skipped!)
+    expect(fillRects).toHaveLength(9);
+    const cellRects = fillRects.slice(1);
+    const minY = Math.min(...cellRects.map((r) => r.y));
+    const maxBottom = Math.max(...cellRects.map((r) => r.y + r.h));
+    expect(minY).toBeCloseTo(0, 2);
+    expect(maxBottom).toBeCloseTo(720.5, 1);
+    // Each of the 2 valid rows covers half of 720 px = 360 px (+0.5 overlap)
+    expect(cellRects[0].h).toBeCloseTo(360.5, 2);
   });
 });

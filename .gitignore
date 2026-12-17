@@ -9,3 +9,5 @@ web/dist/
 compile_commands.json
 __pycache__/
 *.py[cod]
+models/
+fields/

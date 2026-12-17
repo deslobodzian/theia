@@ -44,6 +44,9 @@ TEST(CliArgsTest, DefaultsWithNoFlags) {
   EXPECT_EQ(cfg.demo_camera_count, kDefaultDemoCameraCount);
   EXPECT_TRUE(cfg.camera_device.empty());
   EXPECT_TRUE(cfg.replay_dir.empty());
+  EXPECT_TRUE(cfg.models_dir.empty());
+  EXPECT_TRUE(cfg.fields_dir.empty());
+  EXPECT_TRUE(cfg.field_3d_path.empty());
   EXPECT_EQ(cfg.width, vision::kDefaultCameraWidthPx);
   EXPECT_EQ(cfg.height, vision::kDefaultCameraHeightPx);
   EXPECT_DOUBLE_EQ(cfg.fps, kDefaultServerCameraFps);
@@ -121,6 +124,9 @@ TEST(CliArgsTest, HelpReturnsKHelpWithoutMutatingConfig) {
   EXPECT_NE(usage.find("--sim-pose-topic"), std::string::npos);
   EXPECT_NE(usage.find("--width"), std::string::npos);
   EXPECT_NE(usage.find("--height"), std::string::npos);
+  EXPECT_NE(usage.find("--models-dir"), std::string::npos);
+  EXPECT_NE(usage.find("--fields-dir"), std::string::npos);
+  EXPECT_NE(usage.find("--field-3d"), std::string::npos);
   EXPECT_NE(usage.find("--help"), std::string::npos);
 }
 
@@ -269,6 +275,15 @@ TEST(CliArgsTest, RejectsMissingValuesAndConsumingNextFlag) {
       {"vision_server", "--layout", "--port", "5805"},
       {"vision_server", "--web-dir", "--port", "5805"},
       {"vision_server", "--record-dir", "--port", "5805"},
+      {"vision_server", "--models-dir", "--port", "5805"},
+      {"vision_server", "--models-dir"},
+      {"vision_server", "--models-dir", ""},
+      {"vision_server", "--fields-dir", "--port", "5805"},
+      {"vision_server", "--fields-dir"},
+      {"vision_server", "--fields-dir", ""},
+      {"vision_server", "--field-3d", "--port", "5805"},
+      {"vision_server", "--field-3d"},
+      {"vision_server", "--field-3d", ""},
       {"vision_server", "--bundle-id", "--binary-sha256", "abc"},
       {"vision_server", "--binary-sha256", "--live"},
       {"vision_server", "--unlock-token-file", "--live"},
@@ -561,6 +576,12 @@ TEST(CliArgsTest, FullValidFlagCombinationsAndBundleIdFallback) {
         "/tmp/web_dist",
         "--record-dir",
         "/tmp/recordings",
+        "--models-dir",
+        "/tmp/models",
+        "--fields-dir",
+        "/tmp/fields",
+        "--field-3d",
+        "/tmp/fields/2026_rebuilt.glb",
         "--nt-team",
         "5687",
         "--nt-port",
@@ -591,6 +612,9 @@ TEST(CliArgsTest, FullValidFlagCombinationsAndBundleIdFallback) {
     EXPECT_EQ(cfg.field_layout_path, "2026-rebuilt-welded");
     EXPECT_EQ(cfg.web_dir, "/tmp/web_dist");
     EXPECT_EQ(cfg.record_dir, "/tmp/recordings");
+    EXPECT_EQ(cfg.models_dir, "/tmp/models");
+    EXPECT_EQ(cfg.fields_dir, "/tmp/fields");
+    EXPECT_EQ(cfg.field_3d_path, "/tmp/fields/2026_rebuilt.glb");
     EXPECT_EQ(cfg.nt4_config.team_number, kTestFrcTeamNumber);
     EXPECT_TRUE(cfg.nt4_config.server_host.empty());
     EXPECT_EQ(cfg.nt4_config.server_port, kTestNt4Port);

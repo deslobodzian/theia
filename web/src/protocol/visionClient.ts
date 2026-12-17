@@ -3,6 +3,11 @@ import {
   isFusionState,
   DEFAULT_HTTP_PORT,
   DEG_TO_RAD,
+  MAX_FIELD_MESH_UPLOAD_BYTES,
+  MAX_MODEL_UPLOAD_BYTES,
+  normalizeField3dState,
+  normalizeMlCapabilities,
+  normalizeSlamSummary,
   RAD_TO_DEG,
   type AppSnapshot,
   type CalibrationImportFormat,
@@ -13,21 +18,33 @@ import {
   type CopyFromCameraRequest,
   type DeleteCalibrationSampleResponse,
   type FaultScenarioId,
+  type Field3dState,
   type FieldLayoutRequest,
+  type FieldMeshUploadResponse,
   type FusionConfigPatch,
   type FusionState,
   type ImportCalibrationResponse,
+  type MlCapabilities,
+  type MlModelUploadResponse,
   type Nt4ConfigPatch,
   type RecordedEntry,
+  type SlamCloudData,
+  type SlamGridData,
+  type SlamMapConfigPatch,
+  type SlamSummary,
   type SnapshotCaptureResponse,
   type StreamViewMode,
   type TalosConfigPatch,
   type Vis2Packet,
 } from '../types';
+import {normalizeSlamGridPayload, parseSlamCloudBinary} from './slamBinary';
 
 // HTTP status codes handled specifically by vision_server REST API.
 const HTTP_STATUS_NO_CONTENT = 204;
+const HTTP_STATUS_BAD_REQUEST = 400;
 const HTTP_STATUS_FORBIDDEN = 403;
+const HTTP_STATUS_NOT_FOUND = 404;
+const HTTP_STATUS_PAYLOAD_TOO_LARGE = 413;
 const HTTP_STATUS_LOCKED = 423;
 
 // Default WebSocket reconnect, polling, and silence watchdog timers.
@@ -36,6 +53,8 @@ const DEFAULT_MAX_BACKOFF_MS = 5000; // Cap on exponential reconnect backoff
 const DEFAULT_STATE_POLL_MS = 2500; // Background /api/state refresh cadence
 const DEFAULT_REQUEST_TIMEOUT_MS = 5000; // AbortController timeout per HTTP call
 const LONG_REQUEST_TIMEOUT_MS = 30_000; // Extended timeout for calibration solve, config import, and USB rescan
+const MODEL_UPLOAD_TIMEOUT_MS = 120_000; // Extended timeout for binary ML model uploads (up to 256 MiB)
+const BYTES_PER_MIB = 1024 * 1024;
 const DEFAULT_WS_SILENCE_TIMEOUT_MS = 2000; // Open-socket silence threshold before reconnect
 const WS_SILENCE_CHECK_INTERVAL_MS = 500; // Watchdog interval checking last WS activity
 const WS_POLL_PAUSE_MULTIPLIER = 2; // Pause fallback GET /api/state while WS activity <= 2 * statePollMs
@@ -130,6 +149,16 @@ export interface VisionTransport {
   listRecordings(): Promise<RecordedEntry[]>;
   deleteRecording(filename: string): Promise<void>;
   recordingDownloadUrl(imageUrlOrFilename: string): string;
+  listModels(): Promise<MlCapabilities>;
+  uploadModel(file: File): Promise<MlModelUploadResponse>;
+  listFieldMeshes(): Promise<Field3dState>;
+  fetchActiveFieldMeshGlb(): Promise<ArrayBuffer | null>;
+  uploadFieldMesh(file: File, activate?: boolean): Promise<FieldMeshUploadResponse>;
+  selectFieldMesh(mesh: string): Promise<Field3dState>;
+  fetchSlamGrid(): Promise<SlamGridData>;
+  fetchSlamCloud(): Promise<SlamCloudData>;
+  resetSlamMap(): Promise<SlamSummary>;
+  updateSlamConfig(patch: SlamMapConfigPatch): Promise<SlamSummary>;
   getServerHost?(): string;
 }
 
@@ -440,6 +469,39 @@ export class LiveVisionTransport implements VisionTransport {
     }
   }
 
+  private async parseHttpError(res: Response): Promise<TransportError> {
+    let detail = `${res.status} ${res.statusText}`;
+    let rawCode: string | undefined;
+    let locked = res.status === HTTP_STATUS_LOCKED;
+    try {
+      const errJson = (await res.json()) as {
+        error?: string;
+        match_lock?: boolean;
+      };
+      if (errJson.error) {
+        rawCode = errJson.error;
+        detail = errJson.error;
+      }
+      if (errJson.match_lock) locked = true;
+    } catch {
+      // Non-JSON error body
+    }
+    if (res.status === HTTP_STATUS_FORBIDDEN) {
+      if (detail === 'unlock_token_required') {
+        detail =
+          'Match Lock change rejected (403): remote Match Lock changes require a provisioned unlock token (or use localhost/SSH).';
+      } else if (detail === 'invalid_unlock_token') {
+        detail = 'Match Lock change rejected (403): invalid unlock token.';
+      } else if (detail === 'confirm_unlock_required') {
+        detail = 'Unlock rejected (403): explicit unlock confirmation is required.';
+      }
+    }
+    if (locked && !detail.toLowerCase().includes('lock')) {
+      detail = `Match Lock is active — unlock before changing settings (${detail}).`;
+    }
+    return new TransportError(res.status, detail, locked, rawCode);
+  }
+
   private async requestJson<T>(
     method: 'GET' | 'POST' | 'DELETE',
     path: string,
@@ -483,36 +545,7 @@ export class LiveVisionTransport implements VisionTransport {
     }
 
     if (!res.ok) {
-      let detail = `${res.status} ${res.statusText}`;
-      let rawCode: string | undefined;
-      let locked = res.status === HTTP_STATUS_LOCKED;
-      try {
-        const errJson = (await res.json()) as {
-          error?: string;
-          match_lock?: boolean;
-        };
-        if (errJson.error) {
-          rawCode = errJson.error;
-          detail = errJson.error;
-        }
-        if (errJson.match_lock) locked = true;
-      } catch {
-        // Non-JSON error body
-      }
-      if (res.status === HTTP_STATUS_FORBIDDEN) {
-        if (detail === 'unlock_token_required') {
-          detail =
-            'Match Lock change rejected (403): remote Match Lock changes require a provisioned unlock token (or use localhost/SSH).';
-        } else if (detail === 'invalid_unlock_token') {
-          detail = 'Match Lock change rejected (403): invalid unlock token.';
-        } else if (detail === 'confirm_unlock_required') {
-          detail = 'Unlock rejected (403): explicit unlock confirmation is required.';
-        }
-      }
-      if (locked && !detail.toLowerCase().includes('lock')) {
-        detail = `Match Lock is active — unlock before changing settings (${detail}).`;
-      }
-      throw new TransportError(res.status, detail, locked, rawCode);
+      throw await this.parseHttpError(res);
     }
 
     if (res.status === HTTP_STATUS_NO_CONTENT) {
@@ -801,5 +834,315 @@ export class LiveVisionTransport implements VisionTransport {
       return `${this.httpBaseUrl}${trimmed}`;
     }
     return `${this.httpBaseUrl}/api/recordings/${encodeURIComponent(trimmed)}`;
+  }
+
+  async listModels(): Promise<MlCapabilities> {
+    const raw = await this.requestJson<MlCapabilities>('GET', '/api/models');
+    return (
+      normalizeMlCapabilities(raw) ?? {
+        models_dir: '',
+        runtimes: [],
+        compute_units: ['all', 'cpu_and_ne', 'cpu_and_gpu', 'cpu_only'],
+        models: [],
+      }
+    );
+  }
+
+  async uploadModel(file: File): Promise<MlModelUploadResponse> {
+    const filename = file.name?.trim() ?? '';
+    if (!filename) {
+      throw new TransportError(
+        HTTP_STATUS_BAD_REQUEST,
+        'Model upload requires a non-empty filename.',
+        false,
+      );
+    }
+    if (file.size <= 0) {
+      throw new TransportError(
+        HTTP_STATUS_BAD_REQUEST,
+        'Model file is empty.',
+        false,
+      );
+    }
+    if (file.size > MAX_MODEL_UPLOAD_BYTES) {
+      throw new TransportError(
+        HTTP_STATUS_PAYLOAD_TOO_LARGE,
+        `Model file exceeds maximum allowed upload size (${Math.round(MAX_MODEL_UPLOAD_BYTES / BYTES_PER_MIB)} MB).`,
+        false,
+      );
+    }
+
+    const url = `${this.httpBaseUrl}/api/models/upload?filename=${encodeURIComponent(filename)}`;
+    const timeoutMs = MODEL_UPLOAD_TIMEOUT_MS;
+    const controller =
+      typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId =
+      controller && timeoutMs > 0
+        ? globalThis.setTimeout(() => controller.abort(), timeoutMs)
+        : null;
+
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method: 'POST',
+        cache: 'no-store',
+        headers: {'Content-Type': 'application/octet-stream'},
+        body: file,
+        ...(controller ? {signal: controller.signal} : {}),
+      });
+    } catch (err) {
+      const isTimeout = err instanceof Error && err.name === 'AbortError';
+      const msg = isTimeout
+        ? `Model upload timed out after ${timeoutMs} ms`
+        : err instanceof Error
+          ? `Vision server unreachable: ${err.message}`
+          : 'Vision server unreachable';
+      throw new TransportError(0, msg, false);
+    } finally {
+      if (timeoutId !== null) {
+        globalThis.clearTimeout(timeoutId);
+      }
+    }
+
+    if (!res.ok) {
+      throw await this.parseHttpError(res);
+    }
+
+    const text = await res.text();
+    return JSON.parse(text) as MlModelUploadResponse;
+  }
+
+  async listFieldMeshes(): Promise<Field3dState> {
+    const raw = await this.requestJson<unknown>('GET', '/api/field/meshes');
+    return (
+      normalizeField3dState(raw) ?? {
+        fields_dir: '',
+        active_mesh: '',
+        metal_renderer_available: false,
+        meshes: [],
+      }
+    );
+  }
+
+  async fetchActiveFieldMeshGlb(): Promise<ArrayBuffer | null> {
+    const url = `${this.httpBaseUrl}/api/field/mesh.glb`;
+    const timeoutMs = LONG_REQUEST_TIMEOUT_MS;
+    const controller =
+      typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId =
+      controller && timeoutMs > 0
+        ? globalThis.setTimeout(() => controller.abort(), timeoutMs)
+        : null;
+
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method: 'GET',
+        cache: 'no-store',
+        headers: {Accept: 'model/gltf-binary, application/octet-stream'},
+        ...(controller ? {signal: controller.signal} : {}),
+      });
+    } catch (err) {
+      const isTimeout = err instanceof Error && err.name === 'AbortError';
+      const msg = isTimeout
+        ? `Field mesh download timed out after ${timeoutMs} ms`
+        : err instanceof Error
+          ? `Vision server unreachable: ${err.message}`
+          : 'Vision server unreachable';
+      throw new TransportError(0, msg, false);
+    } finally {
+      if (timeoutId !== null) {
+        globalThis.clearTimeout(timeoutId);
+      }
+    }
+
+    if (res.status === HTTP_STATUS_NOT_FOUND) {
+      return null;
+    }
+    if (!res.ok) {
+      throw await this.parseHttpError(res);
+    }
+    return res.arrayBuffer();
+  }
+
+  async uploadFieldMesh(
+    file: File,
+    activate = true,
+  ): Promise<FieldMeshUploadResponse> {
+    const filename = file.name?.trim() ?? '';
+    if (!filename || !filename.toLowerCase().endsWith('.glb')) {
+      throw new TransportError(
+        HTTP_STATUS_BAD_REQUEST,
+        '3D field upload requires a .glb (glTF 2.0 binary) file.',
+        false,
+      );
+    }
+    if (file.size <= 0) {
+      throw new TransportError(
+        HTTP_STATUS_BAD_REQUEST,
+        '3D field mesh file is empty.',
+        false,
+      );
+    }
+    if (file.size > MAX_FIELD_MESH_UPLOAD_BYTES) {
+      throw new TransportError(
+        HTTP_STATUS_PAYLOAD_TOO_LARGE,
+        `3D field mesh exceeds maximum allowed upload size (${Math.round(MAX_FIELD_MESH_UPLOAD_BYTES / BYTES_PER_MIB)} MiB).`,
+        false,
+      );
+    }
+
+    const activateQuery = activate ? '&activate=1' : '';
+    const url = `${this.httpBaseUrl}/api/field/mesh/upload?filename=${encodeURIComponent(filename)}${activateQuery}`;
+    const timeoutMs = MODEL_UPLOAD_TIMEOUT_MS;
+    const controller =
+      typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId =
+      controller && timeoutMs > 0
+        ? globalThis.setTimeout(() => controller.abort(), timeoutMs)
+        : null;
+
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method: 'POST',
+        cache: 'no-store',
+        headers: {'Content-Type': 'application/octet-stream'},
+        body: file,
+        ...(controller ? {signal: controller.signal} : {}),
+      });
+    } catch (err) {
+      const isTimeout = err instanceof Error && err.name === 'AbortError';
+      const msg = isTimeout
+        ? `3D field upload timed out after ${timeoutMs} ms`
+        : err instanceof Error
+          ? `Vision server unreachable: ${err.message}`
+          : 'Vision server unreachable';
+      throw new TransportError(0, msg, false);
+    } finally {
+      if (timeoutId !== null) {
+        globalThis.clearTimeout(timeoutId);
+      }
+    }
+
+    if (!res.ok) {
+      throw await this.parseHttpError(res);
+    }
+
+    const text = await res.text();
+    const parsed = JSON.parse(text) as FieldMeshUploadResponse;
+    const normalizedField3d = normalizeField3dState(parsed.field_3d);
+    if (!normalizedField3d) {
+      throw new TransportError(
+        HTTP_STATUS_BAD_REQUEST,
+        'Server returned malformed field_3d metadata after upload.',
+        false,
+      );
+    }
+    return {
+      mesh: parsed.mesh,
+      field_3d: normalizedField3d,
+    };
+  }
+
+  async selectFieldMesh(mesh: string): Promise<Field3dState> {
+    const raw = await this.requestJson<unknown>('POST', '/api/field/mesh/select', {
+      mesh,
+    });
+    const normalized = normalizeField3dState(raw);
+    if (!normalized) {
+      throw new TransportError(
+        HTTP_STATUS_BAD_REQUEST,
+        'Server returned malformed field_3d metadata after mesh selection.',
+        false,
+      );
+    }
+    return normalized;
+  }
+
+  async fetchSlamGrid(): Promise<SlamGridData> {
+    const raw = await this.requestJson<unknown>('GET', '/api/slam/grid');
+    const normalized = normalizeSlamGridPayload(raw);
+    if (!normalized) {
+      throw new TransportError(
+        HTTP_STATUS_BAD_REQUEST,
+        'Server returned malformed SLAM occupancy grid payload.',
+        false,
+      );
+    }
+    return normalized;
+  }
+
+  async fetchSlamCloud(): Promise<SlamCloudData> {
+    const url = `${this.httpBaseUrl}/api/slam/cloud`;
+    const timeoutMs = this.requestTimeoutMs;
+    const controller =
+      typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId =
+      controller && timeoutMs > 0
+        ? globalThis.setTimeout(() => controller.abort(), timeoutMs)
+        : null;
+
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method: 'GET',
+        cache: 'no-store',
+        headers: {Accept: 'application/octet-stream'},
+        ...(controller ? {signal: controller.signal} : {}),
+      });
+    } catch (err) {
+      const isTimeout = err instanceof Error && err.name === 'AbortError';
+      const msg = isTimeout
+        ? `SLAM cloud fetch timed out after ${timeoutMs} ms`
+        : err instanceof Error
+          ? `Vision server unreachable: ${err.message}`
+          : 'Vision server unreachable';
+      throw new TransportError(0, msg, false);
+    } finally {
+      if (timeoutId !== null) {
+        globalThis.clearTimeout(timeoutId);
+      }
+    }
+
+    if (!res.ok) {
+      throw await this.parseHttpError(res);
+    }
+    const buf = await res.arrayBuffer();
+    try {
+      return parseSlamCloudBinary(buf);
+    } catch (err) {
+      throw new TransportError(
+        HTTP_STATUS_BAD_REQUEST,
+        err instanceof Error ? err.message : 'Invalid SLM1 point cloud payload.',
+        false,
+      );
+    }
+  }
+
+  async resetSlamMap(): Promise<SlamSummary> {
+    const raw = await this.requestJson<unknown>('POST', '/api/slam/reset');
+    const summary = normalizeSlamSummary(raw);
+    if (!summary) {
+      throw new TransportError(
+        HTTP_STATUS_BAD_REQUEST,
+        'Server returned malformed SLAM summary after reset.',
+        false,
+      );
+    }
+    return summary;
+  }
+
+  async updateSlamConfig(patch: SlamMapConfigPatch): Promise<SlamSummary> {
+    const raw = await this.requestJson<unknown>('POST', '/api/slam/config', patch);
+    const summary = normalizeSlamSummary(raw);
+    if (!summary) {
+      throw new TransportError(
+        HTTP_STATUS_BAD_REQUEST,
+        'Server returned malformed SLAM summary after config update.',
+        false,
+      );
+    }
+    return summary;
   }
 }

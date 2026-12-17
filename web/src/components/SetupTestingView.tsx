@@ -1,4 +1,4 @@
-import {memo, useEffect, useId, useState, type FormEvent} from 'react';
+import {memo, useEffect, useId, useState, type ChangeEvent, type FormEvent} from 'react';
 import {
   DEFAULT_NT4_PORT,
   DEFAULT_SIM_ROBOT_POSE_TOPIC,
@@ -14,12 +14,15 @@ import {
   MIN_TCP_PORT,
   type AppSnapshot,
   type FaultScenarioId,
+  type Field3dState,
   type FieldLayoutRequest,
+  type FieldMeshUploadResponse,
   type FusionConfigPatch,
   type Nt4ConfigPatch,
   type TalosConfigPatch,
   type TransportMode,
 } from '../types';
+import {formatModelSize} from './pipelineHelpers';
 import {
   collectTalosPublishedTopics,
   formatTalosPublishAge,
@@ -55,6 +58,10 @@ interface SetupTestingViewProps {
   onUpdateTalos?: (patch: TalosConfigPatch) => Promise<boolean | void>;
   onUpdateFusion: (patch: FusionConfigPatch) => Promise<void>;
   onSetFieldLayout: (req: FieldLayoutRequest) => Promise<void>;
+  onSelectFieldMesh?: (mesh: string) => Promise<Field3dState | null>;
+  onUploadFieldMesh?: (file: File) => Promise<FieldMeshUploadResponse | null>;
+  onRefreshFieldMeshes?: () => Promise<Field3dState | null>;
+  getLastError?: () => string | null;
   onSwitchTransport: (mode: TransportMode) => void;
   onTriggerFault: (scenario: FaultScenarioId) => Promise<void>;
 }
@@ -100,6 +107,10 @@ export const SetupTestingView = memo(function SetupTestingView({
   onUpdateTalos,
   onUpdateFusion,
   onSetFieldLayout,
+  onSelectFieldMesh,
+  onUploadFieldMesh,
+  onRefreshFieldMeshes,
+  getLastError,
   onSwitchTransport,
   onTriggerFault,
 }: SetupTestingViewProps) {
@@ -110,6 +121,8 @@ export const SetupTestingView = memo(function SetupTestingView({
   const testingHeadingId = useId();
   const layoutSelectId = useId();
   const layoutUploadId = useId();
+  const field3dSelectId = useId();
+  const field3dUploadId = useId();
   const ntEnabledId = useId();
   const ntUseImuId = useId();
   const ntUseImuHintId = useId();
@@ -164,6 +177,11 @@ export const SetupTestingView = memo(function SetupTestingView({
   const [rescanBusy, setRescanBusy] = useState(false);
   const [layoutFileName, setLayoutFileName] = useState('');
   const [layoutError, setLayoutError] = useState<string | null>(null);
+  const [field3dBusy, setField3dBusy] = useState(false);
+  const [field3dStatus, setField3dStatus] = useState<{
+    tone: 'neutral' | 'ok' | 'fault';
+    text: string;
+  }>({tone: 'neutral', text: ''});
 
   useEffect(() => {
     if (!nt4) return;
@@ -270,6 +288,79 @@ export const SetupTestingView = memo(function SetupTestingView({
       setLayoutError(
         `Could not load field JSON: ${err instanceof Error ? err.message : String(err)}`,
       );
+    }
+  }
+
+  async function handleSelectField3d(meshName: string) {
+    if (disabled || field3dBusy || !onSelectFieldMesh) return;
+    setField3dBusy(true);
+    setField3dStatus({
+      tone: 'neutral',
+      text: meshName ? `Selecting ${meshName}…` : 'Switching to built-in procedural 3D field…',
+    });
+    try {
+      const res = await onSelectFieldMesh(meshName);
+      if (res) {
+        setField3dStatus({
+          tone: 'ok',
+          text: res.active_mesh
+            ? `Active 3D field: ${res.active_mesh}`
+            : 'Active 3D field: Built-in Procedural 3D Field',
+        });
+      } else {
+        setField3dStatus({
+          tone: 'fault',
+          text: getLastError?.() || 'Failed selecting 3D field mesh.',
+        });
+      }
+    } finally {
+      setField3dBusy(false);
+    }
+  }
+
+  async function handleUploadField3d(ev: ChangeEvent<HTMLInputElement>) {
+    const file = ev.target.files?.[0] ?? null;
+    ev.target.value = '';
+    if (!file || disabled || field3dBusy || !onUploadFieldMesh) return;
+    setField3dBusy(true);
+    setField3dStatus({tone: 'neutral', text: `Uploading ${file.name}…`});
+    try {
+      const res = await onUploadFieldMesh(file);
+      if (res?.mesh) {
+        setField3dStatus({
+          tone: 'ok',
+          text: `Uploaded & activated ${res.mesh.name} (${formatModelSize(res.mesh.size_bytes)}).`,
+        });
+      } else {
+        setField3dStatus({
+          tone: 'fault',
+          text: getLastError?.() || `Upload failed for ${file.name}.`,
+        });
+      }
+    } finally {
+      setField3dBusy(false);
+    }
+  }
+
+  async function handleRefreshField3d() {
+    if (field3dBusy || !onRefreshFieldMeshes) return;
+    setField3dBusy(true);
+    setField3dStatus({tone: 'neutral', text: 'Refreshing 3D field meshes…'});
+    try {
+      const res = await onRefreshFieldMeshes();
+      if (res) {
+        setField3dStatus({
+          tone: 'ok',
+          text: `Found ${res.meshes.length} ${res.meshes.length === 1 ? '.glb mesh' : '.glb meshes'}.`,
+        });
+      } else {
+        setField3dStatus({
+          tone: 'fault',
+          text: getLastError?.() || 'Failed refreshing 3D field meshes.',
+        });
+      }
+    } finally {
+      setField3dBusy(false);
     }
   }
 
@@ -502,6 +593,103 @@ export const SetupTestingView = memo(function SetupTestingView({
                 <p className="alert-detail">{layoutError}</p>
               </div>
             )}
+
+            {/* 3D Field CAD Model (.glb) for 3D SLAM overlay & Metal 3D PBR sim */}
+            {(() => {
+              const field3d = snapshot.field_3d;
+              const activeMesh = field3d?.active_mesh ?? '';
+              const discoveredMeshes = field3d?.meshes ?? [];
+              const hasActiveInList =
+                !activeMesh || discoveredMeshes.some((m) => m.name === activeMesh);
+              const metalReady = Boolean(field3d?.metal_renderer_available);
+              const statusLine =
+                field3dStatus.text ||
+                (field3d?.fields_dir
+                  ? `3D SLAM overlay & sim renderer · ${field3d.fields_dir}`
+                  : 'Used by 3D SLAM overlay & Metal 3D PBR sim (glTF 2.0 .glb, max 128 MiB)');
+              return (
+                <div className="field-3d-cad-section stack-sm">
+                  <div className="field-label-group">
+                    <label htmlFor={field3dSelectId} className="field-label">
+                      3D Field CAD Model (.glb)
+                    </label>
+                    <StatusBadge
+                      className="field-3d-renderer-badge"
+                      severity={metalReady ? 'ok' : 'neutral'}
+                      label={metalReady ? 'Metal 3D PBR' : 'CPU Sim Fallback'}
+                      title={
+                        metalReady
+                          ? 'Apple Silicon Metal 3D PBR renderer active for --demo / --sim color frames'
+                          : 'Metal 3D PBR unavailable on this host; 3D SLAM browser WebGL2 still active'
+                      }
+                    />
+                  </div>
+
+                  <select
+                    id={field3dSelectId}
+                    className="field-select mono"
+                    value={activeMesh}
+                    disabled={disabled || field3dBusy || !onSelectFieldMesh}
+                    onChange={(e) => void handleSelectField3d(e.target.value)}
+                  >
+                    <option value="">Built-in Procedural 3D Field</option>
+                    {discoveredMeshes.map((m) => (
+                      <option key={m.name} value={m.name}>
+                        {m.name} ({formatModelSize(m.size_bytes)})
+                      </option>
+                    ))}
+                    {!hasActiveInList && (
+                      <option value={activeMesh}>{activeMesh}</option>
+                    )}
+                  </select>
+
+                  <div className="field-3d-cad-actions">
+                    <label
+                      className="file-picker-btn"
+                      htmlFor={field3dUploadId}
+                      title="Upload a standard glTF 2.0 binary (.glb) field CAD export"
+                    >
+                      <IconUpload size={14} />
+                      <span>Upload .glb</span>
+                      <input
+                        id={field3dUploadId}
+                        type="file"
+                        accept=".glb,model/gltf-binary"
+                        disabled={disabled || field3dBusy || !onUploadFieldMesh}
+                        onChange={(e) => void handleUploadField3d(e)}
+                      />
+                    </label>
+                    {onRefreshFieldMeshes && (
+                      <button
+                        type="button"
+                        className="btn btn-compact"
+                        disabled={field3dBusy}
+                        aria-label="Refresh 3D field meshes"
+                        onClick={() => void handleRefreshField3d()}
+                      >
+                        <IconRefresh size={14} />
+                        <span>Refresh</span>
+                      </button>
+                    )}
+                  </div>
+
+                  <div
+                    className={`field-3d-status ${
+                      field3dStatus.tone === 'fault'
+                        ? 'text-fault'
+                        : field3dStatus.tone === 'ok'
+                          ? 'pipe-status-ok'
+                          : 'text-muted'
+                    }`}
+                    role="status"
+                    aria-live="polite"
+                    title={statusLine}
+                  >
+                    {statusLine}
+                  </div>
+                </div>
+              );
+            })()}
           </div>
 
           {/* Robot Transport Card: talOS IPC vs NetworkTables 4.1 */}

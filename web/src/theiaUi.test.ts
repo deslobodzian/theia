@@ -791,6 +791,7 @@ describe('Camera tuning Match Lock & latency_offset_ms parity', () => {
     showTagIds: true,
     showRejected: false,
     showObjects: true,
+    showDepth: true,
     showCrosshair: false,
   };
 
@@ -976,6 +977,7 @@ describe('UI Visual Audit Fixes: Workspace, Pit-First Forms, Field Cockpit, Tag 
     showTagIds: true,
     showRejected: false,
     showObjects: true,
+    showDepth: true,
     showCrosshair: false,
   };
 

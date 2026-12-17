@@ -109,6 +109,85 @@ export const MAX_DECISION_MARGIN = 200;
 export const MIN_TAG_SIZE_PX = 6;
 export const MAX_TAG_SIZE_PX = 200;
 
+// ML object detection, monocular depth, async lane, and upload bounds
+// (matches core/ml_backend.hpp, core/pipeline_stage.hpp, and server/model_store.hpp).
+export const DEFAULT_ML_INPUT_WIDTH_PX = 640;
+export const DEFAULT_ML_INPUT_HEIGHT_PX = 640;
+export const MIN_ML_INPUT_DIMENSION_PX = 16;
+export const MAX_ML_INPUT_DIMENSION_PX = 4096;
+export const DEFAULT_ML_CONFIDENCE_THRESHOLD = 0.5;
+export const DEFAULT_ML_NMS_IOU_THRESHOLD = 0.45;
+export const DEFAULT_ML_MAX_DETECTIONS = 32;
+export const MAX_ML_DETECTIONS = 512;
+export const DEFAULT_DEPTH_PREVIEW_WIDTH_PX = 48;
+export const DEFAULT_DEPTH_PREVIEW_HEIGHT_PX = 27;
+export const MIN_DEPTH_PREVIEW_DIMENSION_PX = 4;
+export const MAX_DEPTH_PREVIEW_DIMENSION_PX = 128;
+export const DEFAULT_ASYNC_MAX_RESULT_AGE_MS = 1000;
+export const MIN_ASYNC_MAX_RESULT_AGE_MS = 10;
+export const MAX_ASYNC_MAX_RESULT_AGE_MS = 60000;
+export const MIN_STAGE_TARGET_FPS = 0; // 0 = unlimited / full camera FPS (matches core/detector.hpp)
+export const MAX_STAGE_TARGET_FPS = 240; // Upper cap matching core/detector.hpp kMaxStageTargetFps
+export const DEFAULT_ASYNC_ML_TARGET_FPS = 15; // Balanced ANE/GPU budget for async ML & depth stages
+export const MAX_MODEL_UPLOAD_BYTES = 256 * 1024 * 1024; // 256 MiB ML model upload cap
+export const MAX_FIELD_MESH_UPLOAD_BYTES = 128 * 1024 * 1024; // 128 MiB .glb CAD upload cap (matches server/field_mesh_store.hpp)
+
+// Color blob detector defaults & channel bounds (matches core/backends/color_blob_stage.hpp).
+export const MIN_HSV_HUE_DEG = 0;
+export const MAX_HSV_HUE_DEG = 360;
+export const MIN_BYTE_CHANNEL = 0;
+export const MAX_BYTE_CHANNEL = 255;
+export const MIN_COLOR_BLOB_DECIMATE = 1;
+export const MAX_COLOR_BLOB_DECIMATE = 8;
+export const DEFAULT_COLOR_BLOB_MIN_AREA_PX = 64;
+export const DEFAULT_COLOR_BLOB_MAX_DETECTIONS = 16;
+export const MAX_COLOR_BLOB_DETECTIONS = 256;
+
+// Hybrid 2D/3D monocular SLAM map bounds, defaults, and occupancy cell encoding
+// (matches core/slam_mapper.hpp SlamMapConfig and GetGridJson encoding).
+export const SLAM_GRID_RESOLUTION_MIN_M = 0.05;
+export const SLAM_GRID_RESOLUTION_MAX_M = 0.5;
+export const DEFAULT_SLAM_GRID_RESOLUTION_M = 0.1;
+export const SLAM_VOXEL_SIZE_MIN_M = 0.04;
+export const SLAM_VOXEL_SIZE_MAX_M = 0.5;
+export const DEFAULT_SLAM_VOXEL_SIZE_M = 0.05; // Crisp 5 cm 3D voxel size (matches core/slam_mapper.hpp)
+export const SLAM_MAX_VOXELS_MIN = 500;
+export const SLAM_MAX_VOXELS_MAX = 100000;
+export const DEFAULT_SLAM_MAX_VOXELS = 24000;
+export const SLAM_MIN_OBSTACLE_Z_MIN_M = -0.5;
+export const SLAM_MIN_OBSTACLE_Z_MAX_M = 2.0;
+export const DEFAULT_SLAM_MIN_OBSTACLE_Z_M = 0.1;
+export const SLAM_MAX_OBSTACLE_Z_MIN_M = 0.2;
+export const SLAM_MAX_OBSTACLE_Z_MAX_M = 5.0;
+export const DEFAULT_SLAM_MAX_OBSTACLE_Z_M = 1.85;
+export const SLAM_MIN_RANGE_MIN_M = 0.05;
+export const SLAM_MIN_RANGE_MAX_M = 5.0;
+export const DEFAULT_SLAM_MIN_RANGE_M = 0.35;
+export const SLAM_MAX_RANGE_MIN_M = 0.5;
+export const SLAM_MAX_RANGE_MAX_M = 20.0;
+export const DEFAULT_SLAM_MAX_RANGE_M = 6.5;
+export const SLAM_DECAY_HALF_LIFE_MIN_S = 0.0;
+export const SLAM_DECAY_HALF_LIFE_MAX_S = 300.0;
+export const DEFAULT_SLAM_DECAY_HALF_LIFE_S = 8.0;
+export const SLAM_SAMPLE_STRIDE_MIN_PX = 1;
+export const SLAM_SAMPLE_STRIDE_MAX_PX = 32;
+export const DEFAULT_SLAM_SAMPLE_STRIDE_PX = 4; // Dense 4 px depth stride (matches core/slam_mapper.hpp)
+export const SLAM_FALLBACK_DEPTH_SCALE_MIN_M = 0.2;
+export const SLAM_FALLBACK_DEPTH_SCALE_MAX_M = 20.0;
+export const DEFAULT_SLAM_FALLBACK_DEPTH_SCALE_M = 2.5;
+export const MIN_SLAM_EDGE_GRAD = 0; // 0 disables flying-pixel depth-edge discontinuity filter
+export const MAX_SLAM_EDGE_GRAD = 1; // 1.0 = 100% max relative neighbor depth jump
+export const DEFAULT_SLAM_EDGE_GRAD = 0.1; // 10% neighbor jump rejects silhouette flying pixels
+export const MIN_SLAM_VOXEL_HITS = 1; // Minimum observations required before emitting a voxel
+export const MAX_SLAM_VOXEL_HITS = 20;
+export const DEFAULT_SLAM_VOXEL_HITS = 2; // Suppress single-frame transient noise (matches core/slam_mapper.hpp)
+export const SLAM_CELL_UNKNOWN = 0; // Unobserved cell
+export const SLAM_CELL_FREE_MAX = 90; // 1..90 rendered as free space
+export const SLAM_CELL_OCCUPIED_MIN = 165; // 165..255 rendered as occupied obstacle
+export const SLAM_CELL_MAX_ENCODED = 255;
+export const SLAM_LOCAL_GRID_SPAN_M = 8.0; // Local camera-frame grid extent (8 m x 8 m)
+export const SLAM_POLL_INTERVAL_MS = 250; // ~4 Hz grid/cloud polling while Field & Fusion is active
+
 // Default thumbnail & fallback stream dimensions.
 export const DEFAULT_THUMB_WIDTH_PX = 320;
 export const DEFAULT_THUMB_HEIGHT_PX = 180;
@@ -160,7 +239,212 @@ export type PoseTrust =
   | 'single_tag_low_trust'
   | 'high_ambiguity'
   | 'uncalibrated'
+  | 'no_apriltag'
   | 'invalid';
+
+export type StageExecutionMode = 'sync' | 'async';
+export type PipelineStageKind = 'apriltag' | 'ml_object' | 'ml_depth' | 'color' | string;
+export type MlRuntimeId = 'coreml' | 'onnx' | 'stub' | string;
+export type MlComputeUnits = 'all' | 'cpu_and_ne' | 'cpu_and_gpu' | 'cpu_only';
+export type MlResizeMode = 'letterbox' | 'stretch';
+export type MlObjectOutputFormat = 'auto' | 'coreml_nms' | 'yolov8' | 'yolov5' | 'rtdetr';
+export type MlDepthOutputFormat = 'auto' | 'inverse_depth' | 'metric_m' | 'relative';
+export type ColorBlobSpace = 'hsv' | 'rgb' | 'luma';
+
+export interface PipelineStageSpec {
+  id: string;
+  kind: PipelineStageKind;
+  enabled: boolean;
+  execution_mode?: StageExecutionMode;
+  max_result_age_ms?: number;
+  /** Per-stage dispatch rate cap in Hz (`0` = unlimited / full camera FPS, range `[0, 240]`). */
+  target_fps?: number;
+  config: Record<string, unknown>;
+}
+
+export interface DepthMapResult {
+  valid: boolean;
+  stage_id: string;
+  runtime: string;
+  source_sequence: number;
+  source_capture_ns: number;
+  infer_time_us: number;
+  width: number;
+  height: number;
+  unit: string;
+  min_value: number;
+  max_value: number;
+  center_value: number;
+  p10_value: number;
+  p50_value: number;
+  p90_value: number;
+  /** Normalized `[x, y, w, h]` valid camera ROI inside letterboxed depth output (`[0, 1]`). */
+  valid_roi?: [number, number, number, number];
+  preview_width: number;
+  preview_height: number;
+  /** Row-major uint8 values in [0, 255] where 255 = nearest, 0 = farthest. */
+  preview_grid?: number[];
+}
+
+export interface StageExecutionTelemetry {
+  stage_id: string;
+  kind: string;
+  execution_mode: StageExecutionMode;
+  success: boolean;
+  error: string;
+  process_us: number;
+  /** Measured stage completion rate in Hz (EMA over inter-completion intervals). */
+  actual_fps?: number;
+  source_sequence: number;
+  source_capture_ns: number;
+  output_count: number;
+}
+
+export interface MlRuntimeInfo {
+  runtime: string;
+  display_name: string;
+  available: boolean;
+  supported_extensions: string[];
+  status_note: string;
+}
+
+export interface MlModelEntry {
+  name: string;
+  path: string;
+  runtime: string;
+  format: string;
+  size_bytes: number;
+  modified_iso: string;
+}
+
+export interface MlCapabilities {
+  models_dir: string;
+  runtimes: MlRuntimeInfo[];
+  compute_units: string[];
+  models: MlModelEntry[];
+}
+
+export interface MlModelUploadResponse {
+  model: MlModelEntry;
+  models: MlModelEntry[];
+}
+
+export interface FieldMeshEntry {
+  name: string;
+  path: string;
+  size_bytes: number;
+  modified_iso: string;
+}
+
+export interface Field3dState {
+  fields_dir: string;
+  /** Active `.glb` filename inside `fields_dir`, or `""` for built-in procedural 3D FRC field. */
+  active_mesh: string;
+  metal_renderer_available: boolean;
+  meshes: FieldMeshEntry[];
+}
+
+export interface FieldMeshUploadResponse {
+  mesh: FieldMeshEntry;
+  field_3d: Field3dState;
+}
+
+export type SlamFrameMode = 'field' | 'local_camera' | 'inactive';
+export type SlamScaleMethod =
+  | 'metric'
+  | 'apriltag'
+  | 'apriltag_floor'
+  | 'floor_plane'
+  | 'uncalibrated_relative';
+
+export interface SlamMapConfig {
+  grid_resolution_m: number;
+  voxel_size_m: number;
+  max_voxels: number;
+  min_obstacle_z_m: number;
+  max_obstacle_z_m: number;
+  min_range_m: number;
+  max_range_m: number;
+  decay_half_life_s: number;
+  sample_stride_px: number;
+  fallback_depth_scale_m: number;
+  max_depth_edge_grad: number;
+  min_voxel_hits: number;
+}
+
+export type SlamMapConfigPatch = Partial<SlamMapConfig>;
+
+export const DEFAULT_SLAM_MAP_CONFIG: Readonly<SlamMapConfig> = {
+  grid_resolution_m: DEFAULT_SLAM_GRID_RESOLUTION_M,
+  voxel_size_m: DEFAULT_SLAM_VOXEL_SIZE_M,
+  max_voxels: DEFAULT_SLAM_MAX_VOXELS,
+  min_obstacle_z_m: DEFAULT_SLAM_MIN_OBSTACLE_Z_M,
+  max_obstacle_z_m: DEFAULT_SLAM_MAX_OBSTACLE_Z_M,
+  min_range_m: DEFAULT_SLAM_MIN_RANGE_M,
+  max_range_m: DEFAULT_SLAM_MAX_RANGE_M,
+  decay_half_life_s: DEFAULT_SLAM_DECAY_HALF_LIFE_S,
+  sample_stride_px: DEFAULT_SLAM_SAMPLE_STRIDE_PX,
+  fallback_depth_scale_m: DEFAULT_SLAM_FALLBACK_DEPTH_SCALE_M,
+  max_depth_edge_grad: DEFAULT_SLAM_EDGE_GRAD,
+  min_voxel_hits: DEFAULT_SLAM_VOXEL_HITS,
+};
+
+export interface SlamSummary {
+  active: boolean;
+  has_depth_pipeline: boolean;
+  enabled_depth_cameras: string[];
+  frame_mode: SlamFrameMode;
+  scale_method: SlamScaleMethod;
+  scale_confidence: number;
+  scale_factor: number;
+  scale_shift: number;
+  integrated_frames: number;
+  voxel_count: number;
+  occupied_cells: number;
+  version: number;
+  last_update_ns: number;
+  config: SlamMapConfig;
+}
+
+export type SlamTrailPoint = [number, number, number]; // [x_m, y_m, yaw_rad]
+
+export interface SlamGridPayload {
+  version: number;
+  active: boolean;
+  frame_mode: SlamFrameMode;
+  scale_method: SlamScaleMethod;
+  scale_confidence: number;
+  scale_factor: number;
+  scale_shift: number;
+  origin_x_m: number;
+  origin_y_m: number;
+  resolution_m: number;
+  width: number;
+  height: number;
+  occupied_cells: number;
+  voxel_count: number;
+  integrated_frames: number;
+  trail: SlamTrailPoint[];
+  cells_b64: string;
+}
+
+export interface SlamGridData extends Omit<SlamGridPayload, 'cells_b64'> {
+  /** Row-major occupancy grid (row * width + col): 0=unknown, 1..90=free, 165..255=occupied. */
+  cells: Uint8Array;
+}
+
+export interface SlamCloudData {
+  frame_mode: SlamFrameMode;
+  version: number;
+  point_count: number;
+  voxel_size_m: number;
+  min_z_m: number;
+  max_z_m: number;
+  /** Zero-copy view of packed 16-byte interleaved SLM1 point records for direct WebGL2 upload. */
+  pointBytes: Uint8Array;
+  /** Zero-copy DataView over point records (float32 x,y,z + uint8 r,g,b,confidence). */
+  pointView: DataView;
+}
 
 export type CalibrationQuality = 'Good' | 'Fair' | 'Poor' | 'Unknown';
 export type DistortionModel = 'pinhole' | 'brown_conrady' | 'kannala_brandt';
@@ -553,6 +837,8 @@ export interface FrameResult {
   tags: TagDetection[];
   objects: GenericDetection[];
   pose: PoseEstimate;
+  depth?: DepthMapResult | null;
+  stage_results?: StageExecutionTelemetry[];
 }
 
 export interface DetectorSettings {
@@ -615,6 +901,8 @@ export interface CameraState {
   latency_offset_ms?: number;
   detector: DetectorSettings;
   stream: StreamSettings;
+  pipeline_stages?: PipelineStageSpec[];
+  pose_capable?: boolean;
   latest_result: FrameResult | null;
 }
 
@@ -908,6 +1196,9 @@ export interface AppSnapshot {
   fusion: FusionState;
   devices: DeviceDescriptor[];
   recording: RecordingSummary;
+  ml_capabilities?: MlCapabilities;
+  field_3d?: Field3dState;
+  slam?: SlamSummary;
   cameras: CameraState[];
 }
 
@@ -923,6 +1214,7 @@ export interface OverlayOptions {
   showTagIds: boolean;
   showRejected: boolean;
   showObjects: boolean;
+  showDepth: boolean;
   showCrosshair: boolean;
 }
 
@@ -935,6 +1227,7 @@ export interface CameraConfigPatch {
   stream?: Partial<StreamSettings>;
   extrinsics?: Partial<CameraExtrinsics>;
   latency_offset_ms?: number;
+  pipeline_stages?: PipelineStageSpec[];
 }
 
 export interface CopyFromCameraRequest {
@@ -1275,11 +1568,346 @@ const VALID_POSE_TRUST = new Set<PoseTrust>([
   'single_tag_low_trust',
   'high_ambiguity',
   'uncalibrated',
+  'no_apriltag',
   'invalid',
 ]);
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+function finiteNumberOr(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+export function normalizePipelineStages(raw: unknown): PipelineStageSpec[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const stages: PipelineStageSpec[] = [];
+  for (const entry of raw) {
+    if (!isPlainObject(entry)) continue;
+    const id = typeof entry.id === 'string' ? entry.id.trim() : '';
+    const kind = typeof entry.kind === 'string' ? entry.kind.trim() : '';
+    if (!id || !kind) continue;
+    const executionMode: StageExecutionMode =
+      entry.execution_mode === 'async' ? 'async' : 'sync';
+    const rawAge = entry.max_result_age_ms;
+    const maxResultAgeMs =
+      typeof rawAge === 'number' && Number.isFinite(rawAge) && rawAge > 0
+        ? clampToBounds(rawAge, MIN_ASYNC_MAX_RESULT_AGE_MS, MAX_ASYNC_MAX_RESULT_AGE_MS)
+        : DEFAULT_ASYNC_MAX_RESULT_AGE_MS;
+    const rawTargetFps = entry.target_fps;
+    const targetFps =
+      typeof rawTargetFps === 'number' && Number.isFinite(rawTargetFps)
+        ? clampToBounds(rawTargetFps, MIN_STAGE_TARGET_FPS, MAX_STAGE_TARGET_FPS)
+        : MIN_STAGE_TARGET_FPS;
+    const config = isPlainObject(entry.config) ? {...entry.config} : {};
+    stages.push({
+      id,
+      kind,
+      enabled: Boolean(entry.enabled),
+      execution_mode: executionMode,
+      max_result_age_ms: maxResultAgeMs,
+      target_fps: targetFps,
+      config,
+    });
+  }
+  return stages;
+}
+
+export function isCameraPoseCapable(
+  cam: Pick<CameraState, 'pose_capable' | 'pipeline_stages'> | null | undefined,
+): boolean {
+  if (!cam) return true;
+  if (typeof cam.pose_capable === 'boolean') return cam.pose_capable;
+  if (Array.isArray(cam.pipeline_stages) && cam.pipeline_stages.length > 0) {
+    return cam.pipeline_stages.some((s) => s.enabled && s.kind === 'apriltag');
+  }
+  return true;
+}
+
+export function pipelineNeedsColorFrames(
+  stages: readonly PipelineStageSpec[] | undefined,
+): boolean {
+  if (!Array.isArray(stages)) return false;
+  return stages.some(
+    (s) =>
+      s.enabled &&
+      (s.kind === 'ml_object' || s.kind === 'ml_depth' || s.kind === 'color'),
+  );
+}
+
+export function normalizeDepthMapResult(raw: unknown): DepthMapResult | null {
+  if (!isPlainObject(raw)) return null;
+  const width = Math.max(0, Math.trunc(finiteNumberOr(raw.width, 0)));
+  const height = Math.max(0, Math.trunc(finiteNumberOr(raw.height, 0)));
+  const previewWidth = Math.max(0, Math.trunc(finiteNumberOr(raw.preview_width, 0)));
+  const previewHeight = Math.max(0, Math.trunc(finiteNumberOr(raw.preview_height, 0)));
+  const expectedPreviewLen = previewWidth * previewHeight;
+  let previewGrid: number[] | undefined;
+  if (
+    expectedPreviewLen > 0 &&
+    Array.isArray(raw.preview_grid) &&
+    raw.preview_grid.length === expectedPreviewLen
+  ) {
+    const normalizedGrid = new Array<number>(expectedPreviewLen);
+    let allFinite = true;
+    for (let i = 0; i < expectedPreviewLen; i++) {
+      const v = raw.preview_grid[i];
+      if (typeof v !== 'number' || !Number.isFinite(v)) {
+        allFinite = false;
+        break;
+      }
+      normalizedGrid[i] = Math.round(clampToBounds(v, MIN_BYTE_CHANNEL, MAX_BYTE_CHANNEL));
+    }
+    if (allFinite) {
+      previewGrid = normalizedGrid;
+    }
+  }
+  const minVal = finiteNumberOr(raw.min_value, Number.NaN);
+  const maxVal = finiteNumberOr(raw.max_value, Number.NaN);
+  const centerVal = finiteNumberOr(raw.center_value, Number.NaN);
+  const p10Val = finiteNumberOr(raw.p10_value, Number.NaN);
+  const p50Val = finiteNumberOr(raw.p50_value, Number.NaN);
+  const p90Val = finiteNumberOr(raw.p90_value, Number.NaN);
+  let validRoi: [number, number, number, number] | undefined;
+  if (
+    Array.isArray(raw.valid_roi) &&
+    raw.valid_roi.length === 4 &&
+    raw.valid_roi.every((v) => typeof v === 'number' && Number.isFinite(v))
+  ) {
+    const rx = clampToBounds(raw.valid_roi[0] as number, 0, 1);
+    const ry = clampToBounds(raw.valid_roi[1] as number, 0, 1);
+    const rw = clampToBounds(raw.valid_roi[2] as number, 0, 1 - rx);
+    const rh = clampToBounds(raw.valid_roi[3] as number, 0, 1 - ry);
+    if (rw > 0 && rh > 0) {
+      validRoi = [rx, ry, rw, rh];
+    }
+  }
+  const statsFinite =
+    Number.isFinite(minVal) &&
+    Number.isFinite(maxVal) &&
+    Number.isFinite(centerVal);
+  return {
+    valid: Boolean(raw.valid) && width > 0 && height > 0 && statsFinite,
+    stage_id: typeof raw.stage_id === 'string' ? raw.stage_id : '',
+    runtime: typeof raw.runtime === 'string' ? raw.runtime : '',
+    source_sequence: Math.max(0, Math.trunc(finiteNumberOr(raw.source_sequence, 0))),
+    source_capture_ns: Math.max(0, finiteNumberOr(raw.source_capture_ns, 0)),
+    infer_time_us: Math.max(0, finiteNumberOr(raw.infer_time_us, 0)),
+    width,
+    height,
+    unit: typeof raw.unit === 'string' && raw.unit.trim() ? raw.unit : 'relative',
+    min_value: Number.isFinite(minVal) ? minVal : 0,
+    max_value: Number.isFinite(maxVal) ? maxVal : 0,
+    center_value: Number.isFinite(centerVal) ? centerVal : 0,
+    p10_value: Number.isFinite(p10Val) ? p10Val : 0,
+    p50_value: Number.isFinite(p50Val) ? p50Val : 0,
+    p90_value: Number.isFinite(p90Val) ? p90Val : 0,
+    ...(validRoi ? {valid_roi: validRoi} : {}),
+    preview_width: previewGrid ? previewWidth : 0,
+    preview_height: previewGrid ? previewHeight : 0,
+    ...(previewGrid ? {preview_grid: previewGrid} : {}),
+  };
+}
+
+export function normalizeStageResults(raw: unknown): StageExecutionTelemetry[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const results: StageExecutionTelemetry[] = [];
+  for (const item of raw) {
+    if (!isPlainObject(item)) continue;
+    const stageId = typeof item.stage_id === 'string' ? item.stage_id : '';
+    const kind = typeof item.kind === 'string' ? item.kind : '';
+    if (!stageId && !kind) continue;
+    const rawActualFps = item.actual_fps;
+    const actualFps =
+      typeof rawActualFps === 'number' && Number.isFinite(rawActualFps) && rawActualFps >= 0
+        ? rawActualFps
+        : undefined;
+    results.push({
+      stage_id: stageId,
+      kind,
+      execution_mode: item.execution_mode === 'async' ? 'async' : 'sync',
+      success: Boolean(item.success),
+      error: typeof item.error === 'string' ? item.error : '',
+      process_us: Math.max(0, finiteNumberOr(item.process_us, 0)),
+      ...(actualFps !== undefined ? {actual_fps: actualFps} : {}),
+      source_sequence: Math.max(0, Math.trunc(finiteNumberOr(item.source_sequence, 0))),
+      source_capture_ns: Math.max(0, finiteNumberOr(item.source_capture_ns, 0)),
+      output_count: Math.max(0, Math.trunc(finiteNumberOr(item.output_count, 0))),
+    });
+  }
+  return results;
+}
+
+export function normalizeMlCapabilities(raw: unknown): MlCapabilities | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const runtimes: MlRuntimeInfo[] = Array.isArray(raw.runtimes)
+    ? raw.runtimes.filter(isPlainObject).map((rt) => ({
+        runtime: typeof rt.runtime === 'string' ? rt.runtime : '',
+        display_name:
+          typeof rt.display_name === 'string'
+            ? rt.display_name
+            : typeof rt.runtime === 'string'
+              ? rt.runtime
+              : 'Unknown',
+        available: Boolean(rt.available),
+        supported_extensions: Array.isArray(rt.supported_extensions)
+          ? rt.supported_extensions.filter((ext): ext is string => typeof ext === 'string')
+          : [],
+        status_note: typeof rt.status_note === 'string' ? rt.status_note : '',
+      })).filter((rt) => rt.runtime.length > 0)
+    : [];
+  const computeUnits: string[] = Array.isArray(raw.compute_units)
+    ? raw.compute_units.filter((u): u is string => typeof u === 'string' && u.length > 0)
+    : ['all', 'cpu_and_ne', 'cpu_and_gpu', 'cpu_only'];
+  const models: MlModelEntry[] = Array.isArray(raw.models)
+    ? raw.models.filter(isPlainObject).map((m) => ({
+        name: typeof m.name === 'string' ? m.name : '',
+        path: typeof m.path === 'string' ? m.path : '',
+        runtime: typeof m.runtime === 'string' ? m.runtime : '',
+        format: typeof m.format === 'string' ? m.format : '',
+        size_bytes: Math.max(0, Math.trunc(finiteNumberOr(m.size_bytes, 0))),
+        modified_iso: typeof m.modified_iso === 'string' ? m.modified_iso : '',
+      })).filter((m) => m.name.length > 0 && m.path.length > 0)
+    : [];
+  return {
+    models_dir: typeof raw.models_dir === 'string' ? raw.models_dir : '',
+    runtimes,
+    compute_units: computeUnits,
+    models,
+  };
+}
+
+export function normalizeField3dState(raw: unknown): Field3dState | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const meshes: FieldMeshEntry[] = Array.isArray(raw.meshes)
+    ? raw.meshes
+        .filter(isPlainObject)
+        .map((m) => ({
+          name: typeof m.name === 'string' ? m.name : '',
+          path: typeof m.path === 'string' ? m.path : '',
+          size_bytes: Math.max(0, Math.trunc(finiteNumberOr(m.size_bytes, 0))),
+          modified_iso: typeof m.modified_iso === 'string' ? m.modified_iso : '',
+        }))
+        .filter((m) => m.name.length > 0)
+    : [];
+  return {
+    fields_dir: typeof raw.fields_dir === 'string' ? raw.fields_dir : '',
+    active_mesh: typeof raw.active_mesh === 'string' ? raw.active_mesh : '',
+    metal_renderer_available: Boolean(raw.metal_renderer_available),
+    meshes,
+  };
+}
+
+const VALID_SLAM_FRAME_MODES = new Set<SlamFrameMode>(['field', 'local_camera', 'inactive']);
+const VALID_SLAM_SCALE_METHODS = new Set<SlamScaleMethod>([
+  'metric',
+  'apriltag',
+  'apriltag_floor',
+  'floor_plane',
+  'uncalibrated_relative',
+]);
+
+export function normalizeSlamFrameMode(raw: unknown): SlamFrameMode {
+  return typeof raw === 'string' && VALID_SLAM_FRAME_MODES.has(raw as SlamFrameMode)
+    ? (raw as SlamFrameMode)
+    : 'inactive';
+}
+
+export function normalizeSlamScaleMethod(raw: unknown): SlamScaleMethod {
+  return typeof raw === 'string' && VALID_SLAM_SCALE_METHODS.has(raw as SlamScaleMethod)
+    ? (raw as SlamScaleMethod)
+    : 'uncalibrated_relative';
+}
+
+export function normalizeSlamMapConfig(raw: unknown): SlamMapConfig {
+  const c = isPlainObject(raw) ? raw : {};
+  const minObsZ = finiteNumberOr(c.min_obstacle_z_m, DEFAULT_SLAM_MIN_OBSTACLE_Z_M);
+  const rawMaxObsZ = finiteNumberOr(c.max_obstacle_z_m, DEFAULT_SLAM_MAX_OBSTACLE_Z_M);
+  const minRange = finiteNumberOr(c.min_range_m, DEFAULT_SLAM_MIN_RANGE_M);
+  const rawMaxRange = finiteNumberOr(c.max_range_m, DEFAULT_SLAM_MAX_RANGE_M);
+  return {
+    grid_resolution_m: finiteNumberOr(c.grid_resolution_m, DEFAULT_SLAM_GRID_RESOLUTION_M),
+    voxel_size_m: finiteNumberOr(c.voxel_size_m, DEFAULT_SLAM_VOXEL_SIZE_M),
+    max_voxels: Math.max(
+      SLAM_MAX_VOXELS_MIN,
+      Math.trunc(finiteNumberOr(c.max_voxels, DEFAULT_SLAM_MAX_VOXELS)),
+    ),
+    min_obstacle_z_m: minObsZ,
+    max_obstacle_z_m: rawMaxObsZ > minObsZ ? rawMaxObsZ : Math.max(minObsZ + 0.1, DEFAULT_SLAM_MAX_OBSTACLE_Z_M),
+    min_range_m: minRange,
+    max_range_m: rawMaxRange > minRange ? rawMaxRange : Math.max(minRange + 0.5, DEFAULT_SLAM_MAX_RANGE_M),
+    decay_half_life_s: Math.max(0, finiteNumberOr(c.decay_half_life_s, DEFAULT_SLAM_DECAY_HALF_LIFE_S)),
+    sample_stride_px: Math.max(
+      SLAM_SAMPLE_STRIDE_MIN_PX,
+      Math.trunc(finiteNumberOr(c.sample_stride_px, DEFAULT_SLAM_SAMPLE_STRIDE_PX)),
+    ),
+    fallback_depth_scale_m: finiteNumberOr(
+      c.fallback_depth_scale_m,
+      DEFAULT_SLAM_FALLBACK_DEPTH_SCALE_M,
+    ),
+    max_depth_edge_grad: clampToBounds(
+      finiteNumberOr(c.max_depth_edge_grad, DEFAULT_SLAM_EDGE_GRAD),
+      MIN_SLAM_EDGE_GRAD,
+      MAX_SLAM_EDGE_GRAD,
+    ),
+    min_voxel_hits: Math.trunc(
+      clampToBounds(
+        finiteNumberOr(c.min_voxel_hits, DEFAULT_SLAM_VOXEL_HITS),
+        MIN_SLAM_VOXEL_HITS,
+        MAX_SLAM_VOXEL_HITS,
+      ),
+    ),
+  };
+}
+
+export function normalizeSlamSummary(raw: unknown): SlamSummary | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const enabledDepthCameras = Array.isArray(raw.enabled_depth_cameras)
+    ? raw.enabled_depth_cameras.filter((k): k is string => typeof k === 'string' && k.length > 0)
+    : [];
+  const hasDepthPipeline =
+    typeof raw.has_depth_pipeline === 'boolean'
+      ? raw.has_depth_pipeline
+      : enabledDepthCameras.length > 0;
+  return {
+    active: Boolean(raw.active),
+    has_depth_pipeline: hasDepthPipeline,
+    enabled_depth_cameras: enabledDepthCameras,
+    frame_mode: normalizeSlamFrameMode(raw.frame_mode),
+    scale_method: normalizeSlamScaleMethod(raw.scale_method),
+    scale_confidence: Math.max(0, Math.min(1, finiteNumberOr(raw.scale_confidence, 0))),
+    scale_factor: finiteNumberOr(raw.scale_factor, 1),
+    scale_shift: finiteNumberOr(raw.scale_shift, 0),
+    integrated_frames: Math.max(0, Math.trunc(finiteNumberOr(raw.integrated_frames, 0))),
+    voxel_count: Math.max(0, Math.trunc(finiteNumberOr(raw.voxel_count, 0))),
+    occupied_cells: Math.max(0, Math.trunc(finiteNumberOr(raw.occupied_cells, 0))),
+    version: Math.max(0, Math.trunc(finiteNumberOr(raw.version, 0))),
+    last_update_ns: Math.max(0, finiteNumberOr(raw.last_update_ns, 0)),
+    config: normalizeSlamMapConfig(raw.config),
+  };
+}
+
+/**
+ * Returns true strictly when at least one enabled, non-offline camera runs an
+ * enabled `ml_depth` pipeline stage (respecting authoritative `snapshot.slam.has_depth_pipeline`
+ * when present, falling back to inspecting `cameras[].pipeline_stages` otherwise).
+ */
+export function hasActiveSlamPipeline(
+  snapshot: Pick<AppSnapshot, 'slam' | 'cameras'> | null | undefined,
+): boolean {
+  if (!snapshot) return false;
+  if (typeof snapshot.slam?.has_depth_pipeline === 'boolean') {
+    return snapshot.slam.has_depth_pipeline;
+  }
+  const cameras = Array.isArray(snapshot.cameras) ? snapshot.cameras : [];
+  return cameras.some(
+    (cam) =>
+      Boolean(cam.enabled) &&
+      !cam.persisted_offline &&
+      Array.isArray(cam.pipeline_stages) &&
+      cam.pipeline_stages.some((stage) => Boolean(stage.enabled) && stage.kind === 'ml_depth'),
+  );
 }
 
 function normalizeFrameResult(raw: unknown): {result: FrameResult; hasAge: boolean} {
@@ -1332,7 +1960,17 @@ function normalizeFrameResult(raw: unknown): {result: FrameResult; hasAge: boole
               Number(bbox[3] ?? 0),
             ],
             points_px: Array.isArray(o.points_px)
-              ? (o.points_px as [number, number][])
+              ? o.points_px
+                  .filter(
+                    (pt): pt is [number, number] =>
+                      Array.isArray(pt) &&
+                      pt.length >= 2 &&
+                      typeof pt[0] === 'number' &&
+                      typeof pt[1] === 'number' &&
+                      Number.isFinite(pt[0]) &&
+                      Number.isFinite(pt[1]),
+                  )
+                  .map((pt) => [pt[0], pt[1]] as [number, number])
               : [],
             metrics: isPlainObject(o.metrics)
               ? (o.metrics as Record<string, number>)
@@ -1392,6 +2030,10 @@ function normalizeFrameResult(raw: unknown): {result: FrameResult; hasAge: boole
   }
   const hasAge =
     typeof r.frame_age_ms === 'number' && Number.isFinite(r.frame_age_ms);
+  const depth =
+    'depth' in r ? normalizeDepthMapResult(r.depth) : undefined;
+  const stageResults =
+    'stage_results' in r ? normalizeStageResults(r.stage_results) : undefined;
   const result: FrameResult = {
     camera_id: Number(r.camera_id ?? 0),
     camera_name: String(r.camera_name ?? 'camera'),
@@ -1416,6 +2058,8 @@ function normalizeFrameResult(raw: unknown): {result: FrameResult; hasAge: boole
     tags,
     objects,
     pose,
+    ...(depth !== undefined ? {depth} : {}),
+    ...(stageResults !== undefined ? {stage_results: stageResults} : {}),
   };
   return {
     hasAge,
@@ -1482,6 +2126,13 @@ export function normalizeCameraState(cam: CameraState): CameraState {
     cam.latest_result !== null && cam.latest_result !== undefined
       ? normalizeFrameResult(cam.latest_result).result
       : null;
+  const pipelineStages = normalizePipelineStages(cam.pipeline_stages);
+  const poseCapable =
+    typeof cam.pose_capable === 'boolean'
+      ? cam.pose_capable
+      : pipelineStages && pipelineStages.length > 0
+        ? pipelineStages.some((s) => s.enabled && s.kind === 'apriltag')
+        : undefined;
 
   return {
     ...cam,
@@ -1491,6 +2142,8 @@ export function normalizeCameraState(cam: CameraState): CameraState {
     status,
     calibrated_for_resolution: calibrated,
     extrinsics: cam.extrinsics ?? null,
+    ...(pipelineStages !== undefined ? {pipeline_stages: pipelineStages} : {}),
+    ...(poseCapable !== undefined ? {pose_capable: poseCapable} : {}),
     latest_result: latestResult,
   };
 }

@@ -478,6 +478,7 @@ describe('Telemetry & age-update layout stability invariants', async () => {
       showTagIds: true,
       showRejected: false,
       showObjects: true,
+      showDepth: true,
       showCrosshair: false,
     };
     return renderToStaticMarkup(
@@ -1354,5 +1355,88 @@ describe('Telemetry & age-update layout stability invariants', async () => {
     );
     expect(toastHeaderHtml).toContain('class="global-error-toast"');
     expect(toastHeaderHtml).toContain('Match Lock active');
+  });
+
+  it('prevents PipelinesTab footer buttons, upload status, and live stage telemetry strips from shifting', () => {
+    const pipeFooterStatus = getBaseDeclarations(rules, '.pipe-footer-status');
+    expect(pipeFooterStatus).toMatch(/(?:^|\s)block-size:\s*calc\(/);
+    expect(pipeFooterStatus).toMatch(/contain:\s*layout\s+style/);
+    expect(pipeFooterStatus).toMatch(/overflow:\s*hidden/);
+
+    const pipeUploadStatus = getBaseDeclarations(rules, '.pipe-upload-status');
+    expect(pipeUploadStatus).toMatch(/(?:^|\s)block-size:\s*calc\(/);
+    expect(pipeUploadStatus).toMatch(/contain:\s*layout\s+style/);
+    expect(pipeUploadStatus).toMatch(/white-space:\s*nowrap/);
+
+    const pipeTelemetry = getBaseDeclarations(rules, '.pipe-stage-telemetry');
+    expect(pipeTelemetry).toMatch(/flex-wrap:\s*nowrap/);
+    expect(pipeTelemetry).toMatch(/contain:\s*layout\s+style/);
+    expect(pipeTelemetry).toMatch(/font-variant-numeric:\s*tabular-nums/);
+
+    for (const telSlot of [
+      '.pipe-tel-mode',
+      '.pipe-tel-fps',
+      '.pipe-tel-latency',
+      '.pipe-tel-lag',
+      '.pipe-tel-out',
+    ]) {
+      const decls = getBaseDeclarations(rules, telSlot);
+      expect(decls, `${telSlot} must reserve fixed ch width`).toMatch(/min-inline-size:\s*\d+ch/);
+      expect(decls, `${telSlot} must stay single-line`).toMatch(/white-space:\s*nowrap/);
+    }
+
+    const pipeFooterActive = getBaseDeclarations(
+      rules,
+      '.pipe-sticky-footer .btn:active:not(:disabled)',
+    );
+    expect(pipeFooterActive).toMatch(/transform:\s*none/);
+
+    const pipeFooterBtn = getBaseDeclarations(rules, '.pipe-footer-actions > .btn');
+    expect(pipeFooterBtn).toMatch(/inline-size:\s*100%/);
+    expect(pipeFooterBtn).toMatch(/font-weight:\s*600/);
+  });
+
+  it('prevents conditional Field & Fusion SLAM toolbar, 3D overlays, and settings status from causing layout shift', () => {
+    const scaleBadge = getBaseDeclarations(rules, '.slam-scale-badge');
+    expect(scaleBadge).toMatch(/min-inline-size:\s*min\(\s*calc\([^)]*ch/);
+
+    const viewport3d = getBaseDeclarations(rules, '.slam-viewport-3d');
+    expect(viewport3d).toMatch(/position:\s*relative/);
+    expect(viewport3d).toMatch(/inline-size:\s*100%/);
+    expect(viewport3d).toMatch(/block-size:\s*100%/);
+
+    const overlayTop = getBaseDeclarations(rules, '.slam-3d-overlay-top');
+    expect(overlayTop).toMatch(/position:\s*absolute/);
+
+    const overlayBottom = getBaseDeclarations(rules, '.slam-3d-overlay-bottom');
+    expect(overlayBottom).toMatch(/position:\s*absolute/);
+    expect(overlayBottom).toMatch(/font-variant-numeric:\s*tabular-nums/);
+
+    const settingsStatus = getBaseDeclarations(rules, '.slam-settings-status');
+    expect(settingsStatus).toMatch(/(?:^|\s)block-size:\s*calc\(/);
+    expect(settingsStatus).toMatch(/contain:\s*layout\s+style/);
+    expect(settingsStatus).toMatch(/white-space:\s*nowrap/);
+
+    const statCell = getBaseDeclarations(rules, '.slam-stat-cell');
+    expect(statCell).toMatch(/contain:\s*layout\s+style/);
+
+    const statVal = getBaseDeclarations(rules, '.slam-stat-val');
+    expect(statVal).toMatch(/font-variant-numeric:\s*tabular-nums/);
+    expect(statVal).toMatch(/white-space:\s*nowrap/);
+
+    const slamSelect = getBaseDeclarations(rules, '.slam-3d-select');
+    expect(slamSelect).toMatch(/padding:\s*0\s+24px\s+0\s+8px/);
+
+    const slamToggle = getBaseDeclarations(rules, '.slam-3d-toggle');
+    expect(slamToggle).toMatch(/white-space:\s*nowrap/);
+
+    const slamStatSub = getBaseDeclarations(rules, '.slam-stat-sub');
+    expect(slamStatSub).toMatch(/font-variant-numeric:\s*tabular-nums/);
+    expect(slamStatSub).toMatch(/white-space:\s*nowrap/);
+
+    const field3dStatus = getBaseDeclarations(rules, '.field-3d-status');
+    expect(field3dStatus).toMatch(/(?:^|\s)block-size:\s*calc\(/);
+    expect(field3dStatus).toMatch(/contain:\s*layout\s+style/);
+    expect(field3dStatus).toMatch(/white-space:\s*nowrap/);
   });
 });

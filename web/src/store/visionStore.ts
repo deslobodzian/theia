@@ -15,6 +15,9 @@ import {
   MS_PER_S,
   normalizeCameraState,
   normalizeCameraStatus,
+  normalizeField3dState,
+  normalizeMlCapabilities,
+  normalizeSlamSummary,
   STALE_FRAME_THRESHOLD_MS,
   THUMB_STALE_THRESHOLD_MS,
   type AppSnapshot,
@@ -29,20 +32,40 @@ import {
   type CopyFromCameraRequest,
   type DeleteCalibrationSampleResponse,
   type FaultScenarioId,
+  type Field3dState,
   type FieldLayoutRequest,
+  type FieldMeshUploadResponse,
   type FrameResult,
   type FusionConfigPatch,
   type FusionState,
   type ImportCalibrationResponse,
+  type MlCapabilities,
+  type MlModelUploadResponse,
   type Nt4ConfigPatch,
+  type OverlayOptions,
   type Pose2d,
   type RecordedEntry,
+  type SlamCloudData,
+  type SlamGridData,
+  type SlamMapConfigPatch,
+  type SlamSummary,
   type SnapshotCaptureResponse,
   type StreamViewMode,
   type TalosConfigPatch,
   type TransportMode,
   type Vis2Packet,
 } from '../types';
+
+/** Default detail-view overlay toggles (depth heatmap enabled by default when a depth stage is active). */
+export const DEFAULT_OVERLAY_OPTIONS: OverlayOptions = {
+  showQuads: true,
+  showCornerIndices: false,
+  showTagIds: true,
+  showRejected: true,
+  showObjects: true,
+  showDepth: true,
+  showCrosshair: true,
+};
 
 /**
  * Mutable, pre-allocated per-camera frame buffer stored strictly OUTSIDE React state.
@@ -191,6 +214,19 @@ export class VisionStore {
   private fusionAgeAtReceiptMs: number | null = null;
   private latestTruth: Pose2d | undefined = undefined;
   private latestTotalBandwidthKbps: number | null = null;
+  /** High-rate binary SLAM grid & SLM1 point cloud buffers — strictly outside React state! */
+  private latestSlamGrid: SlamGridData | null = null;
+  private latestSlamCloud: SlamCloudData | null = null;
+  private slamBufferSeq = 0;
+  private slamGridInFlight = false;
+  private slamCloudInFlight = false;
+  private readonly slamListeners = new Set<() => void>();
+  /** Binary glTF 2.0 (.glb) 3D field mesh cache — strictly outside React state! */
+  private cachedFieldGlbName: string | null = null;
+  private cachedFieldGlbBuffer: ArrayBuffer | null = null;
+  private fieldGlbInFlightName: string | null = null;
+  private fieldMeshSeq = 0;
+  private readonly fieldMeshListeners = new Set<() => void>();
 
   private readonly listeners = new Set<() => void>();
   private throttleTimer: number | null = null;
@@ -457,6 +493,43 @@ export class VisionStore {
     this.transport?.stop();
     this.transport = null;
     this.disposeAllBuffers();
+    this.clearSlamBuffers();
+    this.clearFieldMeshCache();
+  }
+
+  private clearFieldMeshCache(): void {
+    this.cachedFieldGlbName = null;
+    this.cachedFieldGlbBuffer = null;
+    this.fieldGlbInFlightName = null;
+    this.fieldMeshSeq += 1;
+    for (const listener of this.fieldMeshListeners) {
+      listener();
+    }
+  }
+
+  private notifyFieldMeshListeners(): void {
+    this.fieldMeshSeq += 1;
+    for (const listener of this.fieldMeshListeners) {
+      listener();
+    }
+  }
+
+  private clearSlamBuffers(): void {
+    this.latestSlamGrid = null;
+    this.latestSlamCloud = null;
+    this.slamGridInFlight = false;
+    this.slamCloudInFlight = false;
+    this.slamBufferSeq += 1;
+    for (const listener of this.slamListeners) {
+      listener();
+    }
+  }
+
+  private notifySlamListeners(): void {
+    this.slamBufferSeq += 1;
+    for (const listener of this.slamListeners) {
+      listener();
+    }
   }
 
   setTransportMode(mode: TransportMode): void {
@@ -471,6 +544,8 @@ export class VisionStore {
     this.lastFusionLocalMs = 0;
     this.fusionAgeAtReceiptMs = null;
     this.disposeAllBuffers();
+    this.clearSlamBuffers();
+    this.clearFieldMeshCache();
     this.latestFusion = null;
     this.latestTruth = undefined;
     this.latestTotalBandwidthKbps = null;
@@ -600,8 +675,23 @@ export class VisionStore {
     const normalizedCameras = Array.isArray(snap.cameras)
       ? snap.cameras.map(normalizeCameraState)
       : [];
+    const mlCapabilities =
+      snap.ml_capabilities !== undefined
+        ? normalizeMlCapabilities(snap.ml_capabilities)
+        : this.snapshot?.ml_capabilities;
+    const field3d =
+      snap.field_3d !== undefined
+        ? normalizeField3dState(snap.field_3d)
+        : this.snapshot?.field_3d;
+    const slam =
+      snap.slam !== undefined
+        ? normalizeSlamSummary(snap.slam)
+        : undefined;
     const normalizedSnap: AppSnapshot = {
       ...snap,
+      ...(mlCapabilities !== undefined ? {ml_capabilities: mlCapabilities} : {}),
+      ...(field3d !== undefined ? {field_3d: field3d} : {}),
+      ...(slam !== undefined ? {slam} : {}),
       cameras: normalizedCameras,
     };
     this.snapshot = normalizedSnap;
@@ -1225,6 +1315,264 @@ export class VisionStore {
 
   listRecordings(): Promise<RecordedEntry[] | null> {
     return this.runAction((t) => t.listRecordings());
+  }
+
+  async refreshModels(): Promise<MlCapabilities | null> {
+    const caps = await this.runAction((t) => t.listModels());
+    if (caps && this.snapshot) {
+      const normalized = normalizeMlCapabilities(caps) ?? caps;
+      this.snapshot = {
+        ...this.snapshot,
+        ml_capabilities: normalized,
+      };
+      this.notifyListenersImmediate();
+      return normalized;
+    }
+    return caps;
+  }
+
+  async uploadModel(file: File): Promise<MlModelUploadResponse | null> {
+    const res = await this.runAction((t) => t.uploadModel(file));
+    if (res && this.snapshot) {
+      const prev = this.snapshot.ml_capabilities;
+      const updatedCaps = normalizeMlCapabilities({
+        models_dir: prev?.models_dir ?? '',
+        runtimes: prev?.runtimes ?? [],
+        compute_units: prev?.compute_units ?? [
+          'all',
+          'cpu_and_ne',
+          'cpu_and_gpu',
+          'cpu_only',
+        ],
+        models: Array.isArray(res.models) ? res.models : prev?.models ?? [],
+      });
+      if (updatedCaps) {
+        this.snapshot = {
+          ...this.snapshot,
+          ml_capabilities: updatedCaps,
+        };
+        this.notifyListenersImmediate();
+      }
+    }
+    return res;
+  }
+
+  getCachedFieldMeshGlb(activeMeshName: string): ArrayBuffer | null {
+    if (!activeMeshName || this.cachedFieldGlbName !== activeMeshName) {
+      return null;
+    }
+    return this.cachedFieldGlbBuffer;
+  }
+
+  getFieldMeshSeq(): number {
+    return this.fieldMeshSeq;
+  }
+
+  subscribeFieldMesh(listener: () => void): () => void {
+    this.fieldMeshListeners.add(listener);
+    return () => {
+      this.fieldMeshListeners.delete(listener);
+    };
+  }
+
+  async fetchActiveFieldMeshGlb(activeMeshName: string): Promise<ArrayBuffer | null> {
+    if (!activeMeshName) {
+      if (this.cachedFieldGlbName !== null) {
+        this.clearFieldMeshCache();
+      }
+      return null;
+    }
+    if (this.cachedFieldGlbName === activeMeshName && this.cachedFieldGlbBuffer) {
+      return this.cachedFieldGlbBuffer;
+    }
+    const transport = this.transport;
+    if (!transport || typeof transport.fetchActiveFieldMeshGlb !== 'function') {
+      return null;
+    }
+    if (this.fieldGlbInFlightName === activeMeshName) {
+      return this.cachedFieldGlbName === activeMeshName ? this.cachedFieldGlbBuffer : null;
+    }
+    this.fieldGlbInFlightName = activeMeshName;
+    const attachSeq = this.transportAttachSeq;
+    try {
+      const buf = await transport.fetchActiveFieldMeshGlb();
+      if (this.transport !== transport || this.transportAttachSeq !== attachSeq) {
+        return null;
+      }
+      this.cachedFieldGlbName = activeMeshName;
+      this.cachedFieldGlbBuffer = buf;
+      this.notifyFieldMeshListeners();
+      return buf;
+    } catch {
+      return null;
+    } finally {
+      if (this.fieldGlbInFlightName === activeMeshName) {
+        this.fieldGlbInFlightName = null;
+      }
+    }
+  }
+
+  async refreshFieldMeshes(): Promise<Field3dState | null> {
+    const state = await this.runAction((t) => t.listFieldMeshes());
+    if (state && this.snapshot) {
+      const normalized = normalizeField3dState(state) ?? state;
+      this.snapshot = {
+        ...this.snapshot,
+        field_3d: normalized,
+      };
+      this.notifyListenersImmediate();
+      return normalized;
+    }
+    return state;
+  }
+
+  async uploadFieldMesh(
+    file: File,
+    activate = true,
+  ): Promise<FieldMeshUploadResponse | null> {
+    const res = await this.runAction((t) => t.uploadFieldMesh(file, activate));
+    if (res) {
+      this.clearFieldMeshCache();
+      if (this.snapshot) {
+        this.snapshot = {
+          ...this.snapshot,
+          field_3d: res.field_3d,
+        };
+        this.notifyListenersImmediate();
+      }
+    }
+    return res;
+  }
+
+  async selectFieldMesh(mesh: string): Promise<Field3dState | null> {
+    const state = await this.runAction((t) => t.selectFieldMesh(mesh));
+    if (state) {
+      if (this.cachedFieldGlbName !== state.active_mesh) {
+        this.clearFieldMeshCache();
+      }
+      if (this.snapshot) {
+        this.snapshot = {
+          ...this.snapshot,
+          field_3d: state,
+        };
+        this.notifyListenersImmediate();
+      }
+    }
+    return state;
+  }
+
+  getSlamGrid(): SlamGridData | null {
+    return this.latestSlamGrid;
+  }
+
+  getSlamCloud(): SlamCloudData | null {
+    return this.latestSlamCloud;
+  }
+
+  getSlamBufferSeq(): number {
+    return this.slamBufferSeq;
+  }
+
+  subscribeSlam(listener: () => void): () => void {
+    this.slamListeners.add(listener);
+    return () => {
+      this.slamListeners.delete(listener);
+    };
+  }
+
+  async fetchSlamGrid(): Promise<SlamGridData | null> {
+    const transport = this.transport;
+    if (!transport || typeof transport.fetchSlamGrid !== 'function') return null;
+    if (this.slamGridInFlight) return this.latestSlamGrid;
+    this.slamGridInFlight = true;
+    const attachSeq = this.transportAttachSeq;
+    try {
+      const grid = await transport.fetchSlamGrid();
+      if (this.transport !== transport || this.transportAttachSeq !== attachSeq) {
+        return null;
+      }
+      this.latestSlamGrid = grid;
+      this.notifySlamListeners();
+      return grid;
+    } catch {
+      // Background polling failures are silent so transient network glitches never spam the error banner.
+      return null;
+    } finally {
+      this.slamGridInFlight = false;
+    }
+  }
+
+  async fetchSlamCloud(): Promise<SlamCloudData | null> {
+    const transport = this.transport;
+    if (!transport || typeof transport.fetchSlamCloud !== 'function') return null;
+    if (this.slamCloudInFlight) return this.latestSlamCloud;
+    this.slamCloudInFlight = true;
+    const attachSeq = this.transportAttachSeq;
+    try {
+      const cloud = await transport.fetchSlamCloud();
+      if (this.transport !== transport || this.transportAttachSeq !== attachSeq) {
+        return null;
+      }
+      this.latestSlamCloud = cloud;
+      this.notifySlamListeners();
+      return cloud;
+    } catch {
+      // Background polling failures are silent so transient network glitches never spam the error banner.
+      return null;
+    } finally {
+      this.slamCloudInFlight = false;
+    }
+  }
+
+  async resetSlamMap(): Promise<SlamSummary | null> {
+    const summary = await this.runAction((t) => t.resetSlamMap());
+    if (summary) {
+      this.clearSlamBuffers();
+      if (this.snapshot) {
+        const prev = this.snapshot.slam;
+        const merged = normalizeSlamSummary({
+          ...summary,
+          has_depth_pipeline:
+            summary.enabled_depth_cameras.length > 0
+              ? summary.has_depth_pipeline
+              : prev?.has_depth_pipeline ?? summary.has_depth_pipeline,
+          enabled_depth_cameras:
+            summary.enabled_depth_cameras.length > 0
+              ? summary.enabled_depth_cameras
+              : prev?.enabled_depth_cameras ?? [],
+        });
+        this.snapshot = {
+          ...this.snapshot,
+          ...(merged ? {slam: merged} : {}),
+        };
+        this.notifyListenersImmediate();
+      }
+    }
+    return summary;
+  }
+
+  async updateSlamConfig(patch: SlamMapConfigPatch): Promise<SlamSummary | null> {
+    const summary = await this.runAction((t) => t.updateSlamConfig(patch));
+    if (summary && this.snapshot) {
+      const prev = this.snapshot.slam;
+      const merged = normalizeSlamSummary({
+        ...summary,
+        has_depth_pipeline:
+          summary.enabled_depth_cameras.length > 0
+            ? summary.has_depth_pipeline
+            : prev?.has_depth_pipeline ?? summary.has_depth_pipeline,
+        enabled_depth_cameras:
+          summary.enabled_depth_cameras.length > 0
+            ? summary.enabled_depth_cameras
+            : prev?.enabled_depth_cameras ?? [],
+      });
+      this.snapshot = {
+        ...this.snapshot,
+        ...(merged ? {slam: merged} : {}),
+      };
+      this.notifyListenersImmediate();
+    }
+    return summary;
   }
 
   async deleteRecording(filename: string): Promise<boolean> {

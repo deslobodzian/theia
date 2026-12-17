@@ -50,6 +50,24 @@ cc_library(
 )
 
 cc_library(
+    name = "field_mesh_store",
+    srcs = ["field_mesh_store.cc"],
+    hdrs = ["field_mesh_store.hpp"],
+    deps = [
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_library(
+    name = "model_store",
+    srcs = ["model_store.cc"],
+    hdrs = ["model_store.hpp"],
+    deps = [
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_library(
     name = "stream_utils",
     srcs = ["stream_utils.cc"],
     hdrs = ["stream_utils.hpp"],
@@ -61,8 +79,10 @@ cc_library(
     srcs = ["vision_server.cc"],
     hdrs = ["vision_server.hpp"],
     deps = [
+        ":field_mesh_store",
         ":fusion_engine",
         ":jpeg_encoder",
+        ":model_store",
         ":stream_utils",
         "//adapters:transport",
         "//adapters/networktables:nt4_adapter",
@@ -72,14 +92,19 @@ cc_library(
         "//core:field_layout",
         "//core:frame",
         "//core:gyro_history",
+        "//core:ml_backend",
         "//core:persistence",
         "//core:pipeline",
+        "//core:pose_history",
         "//core:recording",
         "//core:recording_source",
         "//core:sha256",
+        "//core:slam_mapper",
         "//core:system_health",
         "//core:time",
         "//core/capture",
+        "//core/capture:gltf_loader",
+        "//core/capture:metal_field_renderer",
         "@nlohmann_json//:json",
     ],
 )
@@ -147,12 +172,16 @@ cc_test(
     ],
     shard_count = 4,
     deps = [
+        ":field_mesh_store",
         ":fusion_engine",
         ":jpeg_encoder",
+        ":model_store",
         ":stream_utils",
         ":vision_server_lib",
         "//adapters/networktables:nt4_wire",
+        "//core:ml_backend",
         "//core:pipeline_stage",
+        "//core:slam_mapper",
         "@googletest//:gtest_main",
         "@nlohmann_json//:json",
     ],

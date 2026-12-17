@@ -1,5 +1,6 @@
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import {ReplayVisionTransport, sha256HexSync} from '../mock/replayTransport';
+import {encodeSlamCloudBinary, encodeSlamGridCells} from './slamBinary';
 import {LiveVisionTransport, TransportError} from './visionClient';
 
 describe('LiveVisionTransport resilience', () => {
@@ -617,6 +618,344 @@ describe('LiveVisionTransport resilience', () => {
     } finally {
       globalThis.fetch = originalFetch;
       vi.useRealTimers();
+    }
+  });
+
+  it('fetches GET /api/models and uploads raw binary to POST /api/models/upload?filename= with Match Lock handling', async () => {
+    const originalFetch = globalThis.fetch;
+    const calls: Array<{url: string; method: string; contentType: string | null}> = [];
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      calls.push({
+        url: String(input),
+        method: init?.method ?? 'GET',
+        contentType: headers.get('Content-Type'),
+      });
+      if (calls.length === 1) {
+        return new Response(
+          JSON.stringify({
+            models_dir: '/Users/frc/.config/frc-vision/models',
+            runtimes: [
+              {
+                runtime: 'coreml',
+                display_name: 'Apple CoreML',
+                available: true,
+                supported_extensions: ['.mlpackage'],
+                status_note: 'Ready',
+              },
+            ],
+            compute_units: ['all', 'cpu_and_ne', 'cpu_and_gpu', 'cpu_only'],
+            models: [],
+          }),
+          {status: 200, headers: {'Content-Type': 'application/json'}},
+        );
+      }
+      if (calls.length === 2) {
+        return new Response(
+          JSON.stringify({
+            model: {
+              name: 'my_model.mlmodel',
+              path: 'my_model.mlmodel',
+              runtime: 'coreml',
+              format: '.mlmodel',
+              size_bytes: 5,
+              modified_iso: '2026-04-01T00:00:00Z',
+            },
+            models: [
+              {
+                name: 'my_model.mlmodel',
+                path: 'my_model.mlmodel',
+                runtime: 'coreml',
+                format: '.mlmodel',
+                size_bytes: 5,
+                modified_iso: '2026-04-01T00:00:00Z',
+              },
+            ],
+          }),
+          {status: 200, headers: {'Content-Type': 'application/json'}},
+        );
+      }
+      return new Response(
+        JSON.stringify({error: 'match_lock_active', match_lock: true}),
+        {status: 423, headers: {'Content-Type': 'application/json'}},
+      );
+    }) as typeof fetch;
+
+    try {
+      const transport = new LiveVisionTransport({
+        httpBaseUrl: 'http://127.0.0.1:5805',
+        statePollMs: 0,
+        wsSilenceTimeoutMs: 0,
+      });
+
+      const caps = await transport.listModels();
+      expect(caps.models_dir).toBe('/Users/frc/.config/frc-vision/models');
+      expect(caps.runtimes[0].runtime).toBe('coreml');
+
+      const file = new File([new Uint8Array([1, 2, 3, 4, 5])], 'my_model.mlmodel', {
+        type: 'application/octet-stream',
+      });
+      const uploaded = await transport.uploadModel(file);
+      expect(uploaded.model.name).toBe('my_model.mlmodel');
+      expect(uploaded.models).toHaveLength(1);
+
+      // Empty file fails closed before fetch
+      const emptyFile = new File([], 'empty.mlmodel');
+      await expect(transport.uploadModel(emptyFile)).rejects.toMatchObject({
+        status: 400,
+      });
+
+      // Match Lock 423 propagates cleanly
+      await expect(transport.uploadModel(file)).rejects.toMatchObject({
+        status: 423,
+        locked: true,
+      });
+
+      expect(calls).toEqual([
+        {
+          url: 'http://127.0.0.1:5805/api/models',
+          method: 'GET',
+          contentType: null,
+        },
+        {
+          url: 'http://127.0.0.1:5805/api/models/upload?filename=my_model.mlmodel',
+          method: 'POST',
+          contentType: 'application/octet-stream',
+        },
+        {
+          url: 'http://127.0.0.1:5805/api/models/upload?filename=my_model.mlmodel',
+          method: 'POST',
+          contentType: 'application/octet-stream',
+        },
+      ]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('fetches /api/slam/grid, /api/slam/cloud (SLM1 binary), /api/slam/reset, and /api/slam/config fail-closed', async () => {
+    const originalFetch = globalThis.fetch;
+    const cells = new Uint8Array([0, 30, 220, 255]);
+    const cloudBuf = encodeSlamCloudBinary({
+      frame_mode: 'field',
+      version: 9,
+      voxel_size_m: 0.08,
+      min_z_m: 0.1,
+      max_z_m: 1.8,
+      points: [{x_m: 2.0, y_m: -1.0, z_m: 0.9, r: 200, g: 100, b: 50, confidence: 240}],
+    });
+    const calls: string[] = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method ?? 'GET';
+      calls.push(`${method} ${url}`);
+      if (url.endsWith('/api/slam/grid')) {
+        return new Response(
+          JSON.stringify({
+            version: 9,
+            active: true,
+            frame_mode: 'field',
+            scale_method: 'apriltag',
+            scale_confidence: 0.94,
+            scale_factor: 1.0,
+            scale_shift: 0.0,
+            origin_x_m: -8.27,
+            origin_y_m: -4.03,
+            resolution_m: 0.1,
+            width: 2,
+            height: 2,
+            occupied_cells: 2,
+            voxel_count: 1,
+            integrated_frames: 12,
+            trail: [[0, 0, 0]],
+            cells_b64: encodeSlamGridCells(cells),
+          }),
+          {status: 200, headers: {'Content-Type': 'application/json'}},
+        );
+      }
+      if (url.endsWith('/api/slam/cloud')) {
+        return new Response(cloudBuf, {
+          status: 200,
+          headers: {'Content-Type': 'application/octet-stream'},
+        });
+      }
+      if (url.endsWith('/api/slam/reset') || url.endsWith('/api/slam/config')) {
+        return new Response(
+          JSON.stringify({
+            active: true,
+            has_depth_pipeline: true,
+            enabled_depth_cameras: ['cam-front'],
+            frame_mode: 'field',
+            scale_method: 'apriltag',
+            scale_confidence: 0.9,
+            scale_factor: 1.0,
+            scale_shift: 0.0,
+            integrated_frames: 0,
+            voxel_count: 0,
+            occupied_cells: 0,
+            version: 10,
+            last_update_ns: 0,
+            config: {voxel_size_m: 0.12},
+          }),
+          {status: 200, headers: {'Content-Type': 'application/json'}},
+        );
+      }
+      return new Response('not found', {status: 404});
+    }) as typeof fetch;
+
+    try {
+      const transport = new LiveVisionTransport({
+        httpBaseUrl: 'http://127.0.0.1:5805',
+        statePollMs: 0,
+        wsSilenceTimeoutMs: 0,
+      });
+
+      const grid = await transport.fetchSlamGrid();
+      expect(grid.version).toBe(9);
+      expect(Array.from(grid.cells)).toEqual([0, 30, 220, 255]);
+
+      const cloud = await transport.fetchSlamCloud();
+      expect(cloud.version).toBe(9);
+      expect(cloud.point_count).toBe(1);
+
+      const resetRes = await transport.resetSlamMap();
+      expect(resetRes.voxel_count).toBe(0);
+
+      const cfgRes = await transport.updateSlamConfig({voxel_size_m: 0.12});
+      expect(cfgRes.config.voxel_size_m).toBeCloseTo(0.12, 5);
+
+      expect(calls).toEqual([
+        'GET http://127.0.0.1:5805/api/slam/grid',
+        'GET http://127.0.0.1:5805/api/slam/cloud',
+        'POST http://127.0.0.1:5805/api/slam/reset',
+        'POST http://127.0.0.1:5805/api/slam/config',
+      ]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('fetches /api/field/meshes, /api/field/mesh.glb (200 & 404 procedural), /api/field/mesh/upload, and /api/field/mesh/select', async () => {
+    const originalFetch = globalThis.fetch;
+    const fakeGlb = new Uint8Array([0x67, 0x6c, 0x54, 0x46, 2, 0, 0, 0, 12, 0, 0, 0]);
+    let meshGetCount = 0;
+    const calls: string[] = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method ?? 'GET';
+      calls.push(`${method} ${url}`);
+
+      if (url.endsWith('/api/field/meshes')) {
+        return new Response(
+          JSON.stringify({
+            fields_dir: '/Users/frc/.config/frc-vision/fields',
+            active_mesh: 'rebuilt.glb',
+            metal_renderer_available: true,
+            meshes: [
+              {
+                name: 'rebuilt.glb',
+                path: 'rebuilt.glb',
+                size_bytes: 12,
+                modified_iso: '2026-04-15T00:00:00Z',
+              },
+            ],
+          }),
+          {status: 200, headers: {'Content-Type': 'application/json'}},
+        );
+      }
+      if (url.endsWith('/api/field/mesh.glb')) {
+        meshGetCount += 1;
+        if (meshGetCount === 1) {
+          return new Response(fakeGlb, {
+            status: 200,
+            headers: {'Content-Type': 'model/gltf-binary'},
+          });
+        }
+        return new Response(JSON.stringify({error: 'procedural'}), {status: 404});
+      }
+      if (url.includes('/api/field/mesh/upload')) {
+        return new Response(
+          JSON.stringify({
+            mesh: {
+              name: 'arena.glb',
+              path: 'arena.glb',
+              size_bytes: 12,
+              modified_iso: '2026-04-15T00:00:00Z',
+            },
+            field_3d: {
+              fields_dir: '/Users/frc/.config/frc-vision/fields',
+              active_mesh: 'arena.glb',
+              metal_renderer_available: true,
+              meshes: [
+                {
+                  name: 'arena.glb',
+                  path: 'arena.glb',
+                  size_bytes: 12,
+                  modified_iso: '2026-04-15T00:00:00Z',
+                },
+              ],
+            },
+          }),
+          {status: 200, headers: {'Content-Type': 'application/json'}},
+        );
+      }
+      if (url.endsWith('/api/field/mesh/select')) {
+        return new Response(
+          JSON.stringify({
+            fields_dir: '/Users/frc/.config/frc-vision/fields',
+            active_mesh: '',
+            metal_renderer_available: true,
+            meshes: [],
+          }),
+          {status: 200, headers: {'Content-Type': 'application/json'}},
+        );
+      }
+      return new Response('not found', {status: 404});
+    }) as typeof fetch;
+
+    try {
+      const transport = new LiveVisionTransport({
+        httpBaseUrl: 'http://127.0.0.1:5805',
+        statePollMs: 0,
+        wsSilenceTimeoutMs: 0,
+      });
+
+      const list = await transport.listFieldMeshes();
+      expect(list.active_mesh).toBe('rebuilt.glb');
+      expect(list.metal_renderer_available).toBe(true);
+
+      const glb200 = await transport.fetchActiveFieldMeshGlb();
+      expect(glb200?.byteLength).toBe(12);
+      const glb404 = await transport.fetchActiveFieldMeshGlb();
+      expect(glb404).toBeNull();
+
+      // Rejects non-.glb fail-closed before fetch
+      await expect(
+        transport.uploadFieldMesh(new File([fakeGlb], 'bad.obj')),
+      ).rejects.toMatchObject({status: 400});
+
+      const uploaded = await transport.uploadFieldMesh(
+        new File([fakeGlb], 'arena.glb'),
+        true,
+      );
+      expect(uploaded.mesh.name).toBe('arena.glb');
+      expect(uploaded.field_3d.active_mesh).toBe('arena.glb');
+
+      const selected = await transport.selectFieldMesh('');
+      expect(selected.active_mesh).toBe('');
+
+      expect(calls).toEqual([
+        'GET http://127.0.0.1:5805/api/field/meshes',
+        'GET http://127.0.0.1:5805/api/field/mesh.glb',
+        'GET http://127.0.0.1:5805/api/field/mesh.glb',
+        'POST http://127.0.0.1:5805/api/field/mesh/upload?filename=arena.glb&activate=1',
+        'POST http://127.0.0.1:5805/api/field/mesh/select',
+      ]);
+    } finally {
+      globalThis.fetch = originalFetch;
     }
   });
 });

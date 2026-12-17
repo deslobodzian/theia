@@ -26,9 +26,13 @@
 #include <vector>
 
 #include "adapters/networktables/nt4_wire.hpp"
+#include "core/ml_backend.hpp"
 #include "core/pipeline_stage.hpp"
+#include "core/slam_mapper.hpp"
+#include "server/field_mesh_store.hpp"
 #include "server/fusion_engine.hpp"
 #include "server/jpeg_encoder.hpp"
+#include "server/model_store.hpp"
 #include "server/stream_utils.hpp"
 #include "server/vision_server.hpp"
 
@@ -3953,17 +3957,45 @@ TEST(VisionServerTest,
   auto fixed_st = nlohmann::json::parse(fix_resp.body);
   EXPECT_NE(fixed_st["cameras"][0]["status"], "fault");
 
-  // Empty stage list, disabled apriltag, or color-only stage list must be
-  // rejected with HTTP 400 (cannot leave a pose camera reporting ok with 0 tags).
+  // Empty stage list or all-disabled stage list must be rejected with HTTP 400.
   for (const std::string& bad_stages : {
            std::string(R"({"pipeline_stages":[]})"),
            std::string(R"({"pipeline_stages":[{"id":"at","kind":"apriltag","enabled":false}]})"),
-           std::string(R"({"pipeline_stages":[{"id":"c","kind":"color","enabled":true}]})"),
+           std::string(R"({"pipeline_stages":[{"id":"at","kind":"apriltag","enabled":false},{"id":"c","kind":"color","enabled":false}]})"),
        }) {
     auto resp = DoHttp(port, "POST", "/api/cameras/usb-macmini-port1/config",
                        bad_stages);
     EXPECT_EQ(resp.status, 400) << bad_stages;
   }
+
+  // Non-AprilTag color-only camera must be accepted, run cleanly with
+  // pose_capable=false and pose.valid=false (pose_trust="no_apriltag").
+  auto color_resp = DoHttp(
+      port, "POST", "/api/cameras/usb-macmini-port1/config",
+      R"({"pipeline_stages":[{"id":"c","kind":"color","enabled":true}]})");
+  ASSERT_EQ(color_resp.status, 200) << color_resp.body;
+  auto color_st = nlohmann::json::parse(color_resp.body);
+  ASSERT_FALSE(color_st["cameras"].empty());
+  EXPECT_EQ(color_st["cameras"][0]["pose_capable"], false);
+  EXPECT_NE(color_st["cameras"][0]["status"], "fault");
+  const auto color_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  nlohmann::json color_cam;
+  while (std::chrono::steady_clock::now() < color_deadline) {
+    auto st = nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+    color_cam = st["cameras"][0];
+    if (color_cam.contains("latest_result") &&
+        color_cam["latest_result"].is_object() &&
+        color_cam["latest_result"].value("pose_trust", "") == "no_apriltag") {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  EXPECT_EQ(color_cam["pose_capable"], false);
+  EXPECT_EQ(color_cam["status"], "ok");
+  ASSERT_TRUE(color_cam["latest_result"].is_object());
+  EXPECT_EQ(color_cam["latest_result"]["pose"]["valid"], false);
+  EXPECT_EQ(color_cam["latest_result"]["pose_trust"], "no_apriltag");
 
   srv.Stop();
   std::filesystem::remove_all(tmp_dir);
@@ -10520,6 +10552,1889 @@ TEST(VisionServerTest,
         << "camera " << key << " had excessive gap "
         << (cam_max_gap_ns[key] / vision::kNsPerMs) << " ms";
   }
+}
+
+struct TestZipEntry {
+  std::string name;
+  std::string data;
+  // Unix mode shifted into upper 16 bits of external_attr (e.g. 0100644,
+  // 0040755, 0120777 for symlink).
+  uint32_t unix_mode{0100644u};
+};
+
+uint32_t ComputeTestCrc32(std::span<const uint8_t> data) noexcept {
+  constexpr uint32_t kCrc32Poly = 0xEDB88320u;
+  uint32_t crc = 0xFFFFFFFFu;
+  for (uint8_t b : data) {
+    crc ^= b;
+    for (int i = 0; i < 8; ++i) {
+      crc = (crc & 1u) ? ((crc >> 1) ^ kCrc32Poly) : (crc >> 1);
+    }
+  }
+  return ~crc;
+}
+
+void AppendLe16(std::vector<uint8_t>& out, uint16_t v) {
+  out.push_back(static_cast<uint8_t>(v & 0xFFu));
+  out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+}
+
+void AppendLe32(std::vector<uint8_t>& out, uint32_t v) {
+  out.push_back(static_cast<uint8_t>(v & 0xFFu));
+  out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+  out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+  out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+}
+
+std::vector<uint8_t> BuildTestZipBytes(const std::vector<TestZipEntry>& entries) {
+  std::vector<uint8_t> out;
+  struct CentralEntry {
+    std::string name;
+    uint32_t crc32{0};
+    uint32_t size{0};
+    uint32_t local_offset{0};
+    uint32_t external_attr{0};
+  };
+  std::vector<CentralEntry> central;
+  central.reserve(entries.size());
+
+  for (const auto& e : entries) {
+    const auto* bytes = reinterpret_cast<const uint8_t*>(e.data.data());
+    const uint32_t sz = static_cast<uint32_t>(e.data.size());
+    const uint32_t crc = ComputeTestCrc32(std::span<const uint8_t>(bytes, sz));
+    const uint32_t local_off = static_cast<uint32_t>(out.size());
+    AppendLe32(out, 0x04034b50u);  // Local file header signature
+    AppendLe16(out, 20u);          // Version needed (2.0)
+    AppendLe16(out, 0u);           // General purpose bit flag
+    AppendLe16(out, 0u);           // Compression method (0 = store)
+    AppendLe16(out, 0u);           // Mod time
+    AppendLe16(out, 0x5421u);      // Mod date
+    AppendLe32(out, crc);
+    AppendLe32(out, sz);
+    AppendLe32(out, sz);
+    AppendLe16(out, static_cast<uint16_t>(e.name.size()));
+    AppendLe16(out, 0u);  // Extra field length
+    out.insert(out.end(), e.name.begin(), e.name.end());
+    out.insert(out.end(), bytes, bytes + sz);
+
+    central.push_back(CentralEntry{
+        .name = e.name,
+        .crc32 = crc,
+        .size = sz,
+        .local_offset = local_off,
+        .external_attr = (e.unix_mode << 16),
+    });
+  }
+
+  const uint32_t cd_offset = static_cast<uint32_t>(out.size());
+  for (const auto& c : central) {
+    AppendLe32(out, 0x02014b50u);       // Central directory signature
+    AppendLe16(out, (3u << 8) | 20u);   // Version made by: Unix (3), 2.0
+    AppendLe16(out, 20u);               // Version needed
+    AppendLe16(out, 0u);                // Flags
+    AppendLe16(out, 0u);                // Compression method (store)
+    AppendLe16(out, 0u);                // Mod time
+    AppendLe16(out, 0x5421u);           // Mod date
+    AppendLe32(out, c.crc32);
+    AppendLe32(out, c.size);
+    AppendLe32(out, c.size);
+    AppendLe16(out, static_cast<uint16_t>(c.name.size()));
+    AppendLe16(out, 0u);  // Extra length
+    AppendLe16(out, 0u);  // Comment length
+    AppendLe16(out, 0u);  // Disk number start
+    AppendLe16(out, 0u);  // Internal attrs
+    AppendLe32(out, c.external_attr);
+    AppendLe32(out, c.local_offset);
+    out.insert(out.end(), c.name.begin(), c.name.end());
+  }
+  const uint32_t cd_size = static_cast<uint32_t>(out.size()) - cd_offset;
+
+  AppendLe32(out, 0x06054b50u);  // EOCD signature
+  AppendLe16(out, 0u);           // Disk number
+  AppendLe16(out, 0u);           // Start disk
+  AppendLe16(out, static_cast<uint16_t>(central.size()));
+  AppendLe16(out, static_cast<uint16_t>(central.size()));
+  AppendLe32(out, cd_size);
+  AppendLe32(out, cd_offset);
+  AppendLe16(out, 0u);  // Comment length
+  return out;
+}
+
+TEST(ModelStoreTest, ListsSingleFilesAndBundlesAndSkipsHiddenAndSymlinks) {
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / "theia_model_store_list_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  // Missing directory returns empty without throwing.
+  EXPECT_TRUE(ListModelsInDirectory(tmp_dir / "nonexistent").empty());
+
+  // Valid single files (.mlmodel, .onnx).
+  { std::ofstream(tmp_dir / "detector.onnx") << "12345"; }
+  { std::ofstream(tmp_dir / "classifier.mlmodel") << "abcdef"; }
+  // Valid bundle directories (.mlpackage, .mlmodelc).
+  std::filesystem::create_directories(tmp_dir / "yolo.mlpackage" / "Data");
+  { std::ofstream(tmp_dir / "yolo.mlpackage" / "Manifest.json") << "{}"; }
+  { std::ofstream(tmp_dir / "yolo.mlpackage" / "Data" / "weights.bin") << "0123456789"; }
+  std::filesystem::create_directories(tmp_dir / "depth.mlmodelc");
+  { std::ofstream(tmp_dir / "depth.mlmodelc" / "coremldata.bin") << "abcd"; }
+  // Ignored entries: hidden dotfile, unsupported extension, top-level symlink.
+  { std::ofstream(tmp_dir / ".hidden.onnx") << "secret"; }
+  { std::ofstream(tmp_dir / "notes.txt") << "ignored"; }
+  std::error_code ec;
+  std::filesystem::create_symlink(tmp_dir / "detector.onnx",
+                                  tmp_dir / "symlinked.onnx", ec);
+
+  const auto models = ListModelsInDirectory(tmp_dir);
+  ASSERT_EQ(models.size(), 4u);
+
+  EXPECT_EQ(models[0].name, "classifier.mlmodel");
+  EXPECT_EQ(models[0].path, "classifier.mlmodel");
+  EXPECT_EQ(models[0].runtime, "coreml");
+  EXPECT_EQ(models[0].format, "mlmodel");
+  EXPECT_EQ(models[0].size_bytes, 6u);
+  EXPECT_FALSE(models[0].modified_iso.empty());
+
+  EXPECT_EQ(models[1].name, "depth.mlmodelc");
+  EXPECT_EQ(models[1].runtime, "coreml");
+  EXPECT_EQ(models[1].format, "mlmodelc");
+  EXPECT_EQ(models[1].size_bytes, 4u);
+
+  EXPECT_EQ(models[2].name, "detector.onnx");
+  EXPECT_EQ(models[2].runtime, "onnx");
+  EXPECT_EQ(models[2].format, "onnx");
+  EXPECT_EQ(models[2].size_bytes, 5u);
+
+  EXPECT_EQ(models[3].name, "yolo.mlpackage");
+  EXPECT_EQ(models[3].runtime, "coreml");
+  EXPECT_EQ(models[3].format, "mlpackage");
+  EXPECT_EQ(models[3].size_bytes, 12u);
+
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(ModelStoreTest, SaveUploadedModelHandlesSingleFilesBundlesAndRejectsUnsafeInputs) {
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / "theia_model_store_save_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  const std::vector<uint8_t> dummy_bytes = {'O', 'N', 'N', 'X', 1, 2, 3, 4};
+
+  // Valid single-file upload and atomic overwrite.
+  auto r1 = SaveUploadedModel(tmp_dir, "gamepiece.onnx", dummy_bytes);
+  ASSERT_EQ(r1.status, ModelUploadStatus::kOk) << r1.error;
+  EXPECT_EQ(r1.model.name, "gamepiece.onnx");
+  EXPECT_EQ(r1.model.runtime, "onnx");
+  EXPECT_EQ(r1.model.format, "onnx");
+  EXPECT_EQ(r1.model.size_bytes, dummy_bytes.size());
+
+  const std::vector<uint8_t> updated_bytes = {'O', 'N', 'N', 'X', 9, 9};
+  auto r1_overwrite =
+      SaveUploadedModel(tmp_dir, "gamepiece.onnx", updated_bytes);
+  ASSERT_EQ(r1_overwrite.status, ModelUploadStatus::kOk) << r1_overwrite.error;
+  EXPECT_EQ(r1_overwrite.model.size_bytes, updated_bytes.size());
+
+  // Valid .mlpackage.zip (Finder-style with __MACOSX metadata) + overwrite.
+  const auto pkg_zip = BuildTestZipBytes({
+      {.name = "yolov8n.mlpackage/", .data = "", .unix_mode = 0040755u},
+      {.name = "yolov8n.mlpackage/Manifest.json", .data = R"({"v":1})"},
+      {.name = "yolov8n.mlpackage/Data/", .data = "", .unix_mode = 0040755u},
+      {.name = "yolov8n.mlpackage/Data/weights.bin", .data = "12345678"},
+      {.name = "__MACOSX/", .data = "", .unix_mode = 0040755u},
+      {.name = "__MACOSX/._Manifest.json", .data = "junk"},
+  });
+  auto r_pkg = SaveUploadedModel(tmp_dir, "yolov8n.mlpackage.zip", pkg_zip);
+  ASSERT_EQ(r_pkg.status, ModelUploadStatus::kOk) << r_pkg.error;
+  EXPECT_EQ(r_pkg.model.name, "yolov8n.mlpackage");
+  EXPECT_EQ(r_pkg.model.runtime, "coreml");
+  EXPECT_EQ(r_pkg.model.format, "mlpackage");
+  EXPECT_EQ(r_pkg.model.size_bytes, 15u);  // 7 + 8, excluding __MACOSX
+  EXPECT_TRUE(std::filesystem::is_regular_file(
+      tmp_dir / "yolov8n.mlpackage" / "Manifest.json"));
+  EXPECT_FALSE(std::filesystem::exists(tmp_dir / "yolov8n.mlpackage" / "__MACOSX"));
+
+  // Valid flat .mlmodelc.zip (entries directly at root) + atomic bundle replace.
+  const auto flat_zip = BuildTestZipBytes({
+      {.name = "coremldata.bin", .data = "abcd"},
+      {.name = "model.espresso.net", .data = "{}"},
+  });
+  auto r_flat = SaveUploadedModel(tmp_dir, "depth.mlmodelc.zip", flat_zip);
+  ASSERT_EQ(r_flat.status, ModelUploadStatus::kOk) << r_flat.error;
+  EXPECT_EQ(r_flat.model.name, "depth.mlmodelc");
+  EXPECT_EQ(r_flat.model.format, "mlmodelc");
+  EXPECT_EQ(r_flat.model.size_bytes, 6u);
+  EXPECT_TRUE(std::filesystem::is_regular_file(
+      tmp_dir / "depth.mlmodelc" / "coremldata.bin"));
+
+  // Re-uploading same .mlmodelc.zip replaces directory cleanly.
+  const auto flat_zip_v2 = BuildTestZipBytes({
+      {.name = "coremldata.bin", .data = "abcdefghij"},
+  });
+  auto r_flat_v2 =
+      SaveUploadedModel(tmp_dir, "depth.mlmodelc.zip", flat_zip_v2);
+  ASSERT_EQ(r_flat_v2.status, ModelUploadStatus::kOk) << r_flat_v2.error;
+  EXPECT_EQ(r_flat_v2.model.size_bytes, 10u);
+  EXPECT_FALSE(std::filesystem::exists(
+      tmp_dir / "depth.mlmodelc" / "model.espresso.net"));
+
+  // Reject empty payload and unsafe filenames / bad extensions.
+  EXPECT_EQ(SaveUploadedModel(tmp_dir, "empty.onnx", {}).status,
+            ModelUploadStatus::kInvalidRequest);
+  for (std::string_view bad_name : {
+           std::string_view(""),
+           std::string_view("../escape.onnx"),
+           std::string_view("sub/model.onnx"),
+           std::string_view("sub\\model.onnx"),
+           std::string_view("a..b.onnx"),
+           std::string_view(".hidden.onnx"),
+           std::string_view("bad\nname.onnx"),
+           std::string_view("notes.txt"),
+           std::string_view("archive.zip"),
+           std::string_view("raw.mlpackage"),
+       }) {
+    auto res = SaveUploadedModel(tmp_dir, bad_name, dummy_bytes);
+    EXPECT_EQ(res.status, ModelUploadStatus::kInvalidRequest)
+        << "Expected rejection for filename: " << bad_name;
+  }
+
+  // Reject malicious zip archives: zip-slip '..', absolute path, symlink,
+  // backslash separator, corrupt bytes.
+  const auto zip_slip = BuildTestZipBytes({
+      {.name = "../escaped.txt", .data = "evil"},
+  });
+  EXPECT_EQ(SaveUploadedModel(tmp_dir, "evil1.mlpackage.zip", zip_slip).status,
+            ModelUploadStatus::kInvalidRequest);
+  EXPECT_FALSE(std::filesystem::exists(tmp_dir.parent_path() / "escaped.txt"));
+
+  const auto zip_abs = BuildTestZipBytes({
+      {.name = "/tmp/escaped_abs.txt", .data = "evil"},
+  });
+  EXPECT_EQ(SaveUploadedModel(tmp_dir, "evil2.mlpackage.zip", zip_abs).status,
+            ModelUploadStatus::kInvalidRequest);
+
+  const auto zip_symlink = BuildTestZipBytes({
+      {.name = "evil.mlpackage/Manifest.json", .data = "{}"},
+      {.name = "evil.mlpackage/link",
+       .data = "/etc/passwd",
+       .unix_mode = 0120777u},
+  });
+  EXPECT_EQ(
+      SaveUploadedModel(tmp_dir, "evil3.mlpackage.zip", zip_symlink).status,
+      ModelUploadStatus::kInvalidRequest);
+  EXPECT_FALSE(std::filesystem::exists(tmp_dir / "evil3.mlpackage"));
+
+  const auto zip_backslash = BuildTestZipBytes({
+      {.name = "evil\\..\\escape.txt", .data = "evil"},
+  });
+  EXPECT_EQ(
+      SaveUploadedModel(tmp_dir, "evil4.mlpackage.zip", zip_backslash).status,
+      ModelUploadStatus::kInvalidRequest);
+
+  EXPECT_EQ(SaveUploadedModel(tmp_dir, "corrupt.mlpackage.zip", dummy_bytes)
+                .status,
+            ModelUploadStatus::kInvalidRequest);
+
+  // Aborting inside commit_gate (simulating Match Lock toggled mid-upload)
+  // leaves existing files untouched and cleans up all staged temp artifacts.
+  auto abort_single = SaveUploadedModel(
+      tmp_dir, "aborted.onnx", dummy_bytes,
+      [](std::function<bool()> /*commit_fn*/) { return false; });
+  EXPECT_EQ(abort_single.status, ModelUploadStatus::kAborted);
+  EXPECT_FALSE(std::filesystem::exists(tmp_dir / "aborted.onnx"));
+
+  auto abort_bundle = SaveUploadedModel(
+      tmp_dir, "aborted.mlpackage.zip", pkg_zip,
+      [](std::function<bool()> /*commit_fn*/) { return false; });
+  EXPECT_EQ(abort_bundle.status, ModelUploadStatus::kAborted);
+  EXPECT_FALSE(std::filesystem::exists(tmp_dir / "aborted.mlpackage"));
+
+  for (const auto& entry : std::filesystem::directory_iterator(tmp_dir)) {
+    EXPECT_FALSE(entry.path().filename().string().starts_with('.'))
+        << "Leaked staged artifact: " << entry.path();
+  }
+
+  std::filesystem::remove_all(tmp_dir);
+}
+
+HttpResponse DoBinaryPost(uint16_t port,
+                          const std::string& path,
+                          std::span<const uint8_t> body,
+                          const std::string& extra_headers = "",
+                          std::optional<size_t> declared_content_length =
+                              std::nullopt) {
+  HttpResponse res;
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) return res;
+  timeval tv{.tv_sec = 5, .tv_usec = 0};
+  ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(port);
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    ::close(fd);
+    return res;
+  }
+
+  const size_t content_len = declared_content_length.value_or(body.size());
+  std::string hdr = "POST " + path +
+                    " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+                    "Content-Type: application/octet-stream\r\n"
+                    "Content-Length: " +
+                    std::to_string(content_len) + "\r\n" + extra_headers +
+                    "\r\n";
+  auto send_all = [&](const uint8_t* ptr, size_t len) -> bool {
+    size_t sent = 0;
+    while (sent < len) {
+      const ssize_t n = ::send(fd, ptr + sent, len - sent, 0);
+      if (n > 0) {
+        sent += static_cast<size_t>(n);
+        continue;
+      }
+      if (n < 0 && errno == EINTR) continue;
+      return false;
+    }
+    return true;
+  };
+  if (!send_all(reinterpret_cast<const uint8_t*>(hdr.data()), hdr.size())) {
+    ::close(fd);
+    return res;
+  }
+  if (!body.empty()) {
+    (void)send_all(body.data(), body.size());
+  }
+
+  std::string raw;
+  char buf[8192];
+  for (;;) {
+    const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+    if (n > 0) {
+      raw.append(buf, static_cast<size_t>(n));
+      continue;
+    }
+    if (n < 0 && errno == EINTR) continue;
+    break;
+  }
+  ::close(fd);
+
+  const auto sep = raw.find("\r\n\r\n");
+  if (sep == std::string::npos) return res;
+  res.headers = raw.substr(0, sep);
+  res.body = raw.substr(sep + 4);
+  const auto sp1 = res.headers.find(' ');
+  if (sp1 != std::string::npos) {
+    try {
+      res.status = std::stoi(res.headers.substr(sp1 + 1, 3));
+    } catch (...) {
+    }
+  }
+  return res;
+}
+
+TEST(VisionServerTest, ModelsApiUploadSecurityAndStateCapabilities) {
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / "theia_models_api_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+  const auto models_dir = tmp_dir / "custom_models";
+
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = true;
+  cfg.demo_camera_count = 1;
+  cfg.width = 640;
+  cfg.height = 360;
+  cfg.fps = 15.0;
+  cfg.config_path = tmp_dir / "vision_config.json";
+  cfg.record_dir = tmp_dir / "rec";
+  cfg.models_dir = models_dir;
+  cfg.load_persisted_config = false;
+  cfg.nt4_config.enabled = false;
+
+  VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+
+  EXPECT_EQ(srv.models_dir(), models_dir);
+  EXPECT_EQ(vision::GetDefaultModelsDirectory(), models_dir);
+
+  // GET /api/models returns capabilities schema and empty model list.
+  auto models_resp = DoHttp(port, "GET", "/api/models");
+  ASSERT_EQ(models_resp.status, 200) << models_resp.body;
+  auto models_json = nlohmann::json::parse(models_resp.body);
+  EXPECT_EQ(models_json["models_dir"], models_dir.string());
+  ASSERT_TRUE(models_json["runtimes"].is_array());
+  EXPECT_GE(models_json["runtimes"].size(), 2u);
+  EXPECT_EQ(models_json["compute_units"],
+            nlohmann::json::array(
+                {"all", "cpu_and_ne", "cpu_and_gpu", "cpu_only"}));
+  ASSERT_TRUE(models_json["models"].is_array());
+  EXPECT_TRUE(models_json["models"].empty());
+
+  // GET /api/state includes identical ml_capabilities block.
+  auto state_resp = DoHttp(port, "GET", "/api/state");
+  ASSERT_EQ(state_resp.status, 200);
+  auto state_json = nlohmann::json::parse(state_resp.body);
+  ASSERT_TRUE(state_json.contains("ml_capabilities"));
+  EXPECT_EQ(state_json["ml_capabilities"]["models_dir"], models_dir.string());
+  EXPECT_EQ(state_json["ml_capabilities"]["compute_units"],
+            models_json["compute_units"]);
+
+  // Valid single-file upload (.onnx).
+  const std::vector<uint8_t> onnx_bytes = {'O', 'N', 'N', 'X', 0x10, 0x20};
+  auto up_ok = DoBinaryPost(port, "/api/models/upload?filename=coral.onnx",
+                            onnx_bytes);
+  ASSERT_EQ(up_ok.status, 200) << up_ok.body;
+  auto up_json = nlohmann::json::parse(up_ok.body);
+  EXPECT_EQ(up_json["model"]["name"], "coral.onnx");
+  EXPECT_EQ(up_json["model"]["runtime"], "onnx");
+  EXPECT_EQ(up_json["model"]["format"], "onnx");
+  EXPECT_EQ(up_json["model"]["size_bytes"], onnx_bytes.size());
+  ASSERT_EQ(up_json["models"].size(), 1u);
+
+  // Valid zipped CoreML bundle upload (.mlpackage.zip).
+  const auto pkg_zip = BuildTestZipBytes({
+      {.name = "algae.mlpackage/", .data = "", .unix_mode = 0040755u},
+      {.name = "algae.mlpackage/Manifest.json", .data = R"({"v":1})"},
+  });
+  auto up_zip = DoBinaryPost(
+      port, "/api/models/upload?filename=algae.mlpackage.zip", pkg_zip);
+  ASSERT_EQ(up_zip.status, 200) << up_zip.body;
+  auto up_zip_json = nlohmann::json::parse(up_zip.body);
+  EXPECT_EQ(up_zip_json["model"]["name"], "algae.mlpackage");
+  EXPECT_EQ(up_zip_json["model"]["runtime"], "coreml");
+  EXPECT_EQ(up_zip_json["model"]["format"], "mlpackage");
+  EXPECT_EQ(up_zip_json["models"].size(), 2u);
+
+  // Upload > 2 MiB (normal JSON body limit) succeeds on /api/models/upload,
+  // while > 256 MiB fails with 413 and normal routes still cap at 2 MiB.
+  constexpr size_t kLargeUploadBytes = 2u * 1024u * 1024u + 65536u;
+  const std::vector<uint8_t> large_onnx(kLargeUploadBytes, 0x42u);
+  auto up_large = DoBinaryPost(port, "/api/models/upload?filename=large.onnx",
+                               large_onnx);
+  ASSERT_EQ(up_large.status, 200) << up_large.body;
+  EXPECT_EQ(nlohmann::json::parse(up_large.body)["model"]["size_bytes"],
+            kLargeUploadBytes);
+
+  auto up_too_large = DoBinaryPost(
+      port, "/api/models/upload?filename=huge.onnx", {}, "",
+      kMaxModelUploadBytes + 1u);
+  EXPECT_EQ(up_too_large.status, 413);
+
+  auto normal_too_large =
+      DoBinaryPost(port, "/api/fusion", {}, "", 3u * 1024u * 1024u);
+  EXPECT_EQ(normal_too_large.status, 413);
+
+  // Traversal, unsupported extensions, missing filename, zip-slip, symlink -> 400.
+  EXPECT_EQ(DoBinaryPost(port, "/api/models/upload", onnx_bytes).status, 400);
+  EXPECT_EQ(
+      DoBinaryPost(port, "/api/models/upload?filename=..%2Fevil.onnx",
+                   onnx_bytes)
+          .status,
+      400);
+  EXPECT_EQ(
+      DoBinaryPost(port, "/api/models/upload?filename=.hidden.onnx", onnx_bytes)
+          .status,
+      400);
+  EXPECT_EQ(
+      DoBinaryPost(port, "/api/models/upload?filename=readme.txt", onnx_bytes)
+          .status,
+      400);
+  const auto evil_zip = BuildTestZipBytes({
+      {.name = "../escape.txt", .data = "nope"},
+  });
+  EXPECT_EQ(DoBinaryPost(port, "/api/models/upload?filename=bad.mlpackage.zip",
+                         evil_zip)
+                .status,
+            400);
+
+  // Cross-origin upload rejected with 403.
+  EXPECT_EQ(DoBinaryPost(port, "/api/models/upload?filename=xorigin.onnx",
+                         onnx_bytes, "Origin: https://evil.example\r\n")
+                .status,
+            403);
+  EXPECT_FALSE(std::filesystem::exists(models_dir / "xorigin.onnx"));
+
+  // Match Lock blocks uploads with 423.
+  auto lock_resp =
+      DoHttp(port, "POST", "/api/config/match-lock", R"({"locked":true})");
+  ASSERT_EQ(lock_resp.status, 200);
+  auto up_locked = DoBinaryPost(
+      port, "/api/models/upload?filename=blocked.onnx", onnx_bytes);
+  EXPECT_EQ(up_locked.status, 423);
+  EXPECT_FALSE(std::filesystem::exists(models_dir / "blocked.onnx"));
+
+  srv.Stop();
+  std::filesystem::remove_all(tmp_dir);
+}
+
+class FormatTrackingFakeCameraSource final : public CameraSource {
+ public:
+  explicit FormatTrackingFakeCameraSource(
+      const CameraSourceConfig& cfg,
+      std::shared_ptr<std::mutex> log_mu,
+      std::shared_ptr<std::vector<PixelFormat>> format_log)
+      : cfg_(cfg),
+        mode_(CameraMode{cfg.width, cfg.height, cfg.fps, cfg.format}),
+        controls_(cfg.controls),
+        log_mu_(std::move(log_mu)),
+        format_log_(std::move(format_log)) {
+    std::lock_guard lk(*log_mu_);
+    format_log_->push_back(cfg.format);
+  }
+
+  ~FormatTrackingFakeCameraSource() override { Stop(); }
+
+  bool Start() override {
+    if (running_.exchange(true)) return true;
+    connected_.store(true);
+    worker_ = std::thread([this]() { Run(); });
+    return true;
+  }
+
+  void Stop() override {
+    if (!running_.exchange(false)) return;
+    if (worker_.joinable()) worker_.join();
+    connected_.store(false);
+  }
+
+  bool IsRunning() const override { return running_.load(); }
+  bool IsConnected() const override { return connected_.load(); }
+  uint32_t camera_id() const override { return cfg_.camera_id; }
+  std::string name() const override { return cfg_.name; }
+  std::string device_id() const override { return cfg_.device_path; }
+  std::string stable_key() const override { return cfg_.stable_key; }
+  std::string usb_port() const override { return cfg_.usb_port; }
+
+  CameraMode CurrentMode() const override {
+    std::lock_guard lk(mu_);
+    return mode_;
+  }
+  CameraMode RequestedMode() const override {
+    std::lock_guard lk(mu_);
+    return mode_;
+  }
+  CameraMode NegotiatedMode() const override {
+    std::lock_guard lk(mu_);
+    return mode_;
+  }
+  bool SetMode(const CameraMode& mode) override {
+    {
+      std::lock_guard lk(mu_);
+      mode_ = mode;
+    }
+    {
+      std::lock_guard lk(*log_mu_);
+      format_log_->push_back(mode.format);
+    }
+    return true;
+  }
+  std::vector<CameraMode> SupportedModes() const override {
+    std::lock_guard lk(mu_);
+    return {
+        CameraMode{mode_.width, mode_.height, mode_.fps, PixelFormat::kGray8},
+        CameraMode{mode_.width, mode_.height, mode_.fps, PixelFormat::kBgra8},
+    };
+  }
+  ControlCapabilities GetControlCapabilities() const override {
+    return ControlCapabilities{
+        .manual_exposure_supported = true,
+        .manual_gain_supported = true,
+        .min_exposure_ms = 0.5,
+        .max_exposure_ms = 50.0,
+        .min_gain = 0.0,
+        .max_gain = 20.0,
+    };
+  }
+  ControlReadback GetActualControls() const override {
+    std::lock_guard lk(mu_);
+    return ControlReadback{
+        .requested = controls_,
+        .actual = controls_,
+        .exposure_mismatch = false,
+        .gain_mismatch = false,
+    };
+  }
+  CameraControls GetControls() const override {
+    std::lock_guard lk(mu_);
+    return controls_;
+  }
+  bool SetControls(const CameraControls& controls) override {
+    std::lock_guard lk(mu_);
+    controls_ = controls;
+    return true;
+  }
+  void SetFrameCallback(FrameCallback cb) override {
+    std::lock_guard lk(cb_mu_);
+    cb_ = std::move(cb);
+  }
+  void SetConnectionCallback(ConnectionCallback cb) override {
+    std::lock_guard lk(cb_mu_);
+    conn_cb_ = std::move(cb);
+  }
+
+ private:
+  void Run() {
+    uint64_t seq = 1;
+    while (running_.load()) {
+      CameraMode cur;
+      {
+        std::lock_guard lk(mu_);
+        cur = mode_;
+      }
+      const uint32_t bpp = (cur.format == PixelFormat::kBgra8) ? 4u : 1u;
+      const uint32_t stride = cur.width * bpp;
+      auto pixels = std::make_shared<std::vector<uint8_t>>(
+          static_cast<size_t>(stride) * cur.height, 128u);
+      const int64_t now = steady_now_ns();
+      Frame frame(cfg_.camera_id, /*session_id=*/1u, seq++, now, cur.width,
+                  cur.height, stride, cur.format, std::move(pixels));
+      FrameCallback cb;
+      {
+        std::lock_guard lk(cb_mu_);
+        cb = cb_;
+      }
+      if (cb) cb(std::move(frame));
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+  }
+
+  CameraSourceConfig cfg_;
+  mutable std::mutex mu_;
+  CameraMode mode_;
+  CameraControls controls_;
+  mutable std::mutex cb_mu_;
+  FrameCallback cb_;
+  ConnectionCallback conn_cb_;
+  std::atomic<bool> running_{false};
+  std::atomic<bool> connected_{false};
+  std::thread worker_;
+  std::shared_ptr<std::mutex> log_mu_;
+  std::shared_ptr<std::vector<PixelFormat>> format_log_;
+};
+
+TEST(VisionServerTest,
+     NonAprilTagLiveCameraIsHealthyWithoutExtrinsicsAndUpgradesColorCapture) {
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / "theia_live_ml_color_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  auto log_mu = std::make_shared<std::mutex>();
+  auto format_log = std::make_shared<std::vector<PixelFormat>>();
+
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = false;
+  cfg.width = 640;
+  cfg.height = 360;
+  cfg.fps = 20.0;
+  cfg.config_path = tmp_dir / "vision_config.json";
+  cfg.record_dir = tmp_dir / "rec";
+  cfg.models_dir = tmp_dir / "models";
+  cfg.load_persisted_config = false;
+  cfg.nt4_config.enabled = false;
+  cfg.enumerate_devices_fn = []() -> std::vector<CaptureDevice> {
+    return {CaptureDevice{
+        .id = "live-cam-1",
+        .name = "ml-intake",
+        .usb_port = "usb-port-ml",
+        .stable_key = "usb-port-ml",
+    }};
+  };
+  cfg.camera_source_factory =
+      [log_mu, format_log](
+          const CameraSourceConfig& scfg) -> std::unique_ptr<CameraSource> {
+    return std::make_unique<FormatTrackingFakeCameraSource>(scfg, log_mu,
+                                                            format_log);
+  };
+
+  VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+
+  // Live camera starts with default AprilTag-only stage -> Gray8 capture,
+  // pose_capable=true, degraded due to missing extrinsics/calibration.
+  {
+    std::lock_guard lk(*log_mu);
+    ASSERT_FALSE(format_log->empty());
+    EXPECT_EQ(format_log->back(), PixelFormat::kGray8);
+  }
+
+  // Reconfigure to ML-only stub stage (no AprilTag, no extrinsics, no calibration).
+  const nlohmann::json ml_only_patch = {
+      {"pipeline_stages",
+       nlohmann::json::array({
+           {{"id", "gamepiece"},
+            {"kind", "ml_object"},
+            {"enabled", true},
+            {"execution_mode", "sync"},
+            {"config",
+             {{"runtime", "stub"},
+              {"confidence_threshold", 0.4},
+              {"options",
+               {{"detections",
+                 nlohmann::json::array({{{"class_id", 0},
+                                         {"label", "coral"},
+                                         {"confidence", 0.92},
+                                         {"bbox_norm", {0.2, 0.2, 0.3, 0.3}}}})}}}}}},
+       })},
+  };
+  auto ml_resp = DoHttp(port, "POST", "/api/cameras/usb-port-ml/config",
+                        ml_only_patch.dump());
+  ASSERT_EQ(ml_resp.status, 200) << ml_resp.body;
+
+  // Live source must have been upgraded to BGRA8 for ML color frames.
+  {
+    std::lock_guard lk(*log_mu);
+    ASSERT_GE(format_log->size(), 2u);
+    EXPECT_EQ(format_log->back(), PixelFormat::kBgra8);
+  }
+
+  // Wait for ML frames to run and verify healthy status without extrinsics/cal
+  // and fail-closed pose publication.
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  nlohmann::json snap;
+  while (std::chrono::steady_clock::now() < deadline) {
+    snap = nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+    const auto& cam = snap["cameras"][0];
+    if (cam["latest_result"].is_object() &&
+        cam["latest_result"].value("pose_trust", "") == "no_apriltag" &&
+        cam["latest_result"].contains("objects") &&
+        !cam["latest_result"]["objects"].empty()) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  const auto& cam = snap["cameras"][0];
+  EXPECT_EQ(cam["pose_capable"], false);
+  EXPECT_EQ(cam["extrinsics_valid"], false);
+  EXPECT_EQ(cam["calibrated_for_resolution"], false);
+  EXPECT_EQ(cam["status"], "ok");
+  EXPECT_EQ(cam["latest_result"]["pose"]["valid"], false);
+  EXPECT_EQ(cam["latest_result"]["pose_trust"], "no_apriltag");
+  EXPECT_NE(cam["latest_result"].value("error", ""), "invalid_extrinsics");
+  ASSERT_EQ(cam["latest_result"]["objects"].size(), 1u);
+  EXPECT_EQ(cam["latest_result"]["objects"][0]["label"], "coral");
+  EXPECT_EQ(snap["fusion"]["valid"], false);
+  EXPECT_TRUE(snap["fusion"]["contributing_cameras"].empty());
+
+  // Switching back to AprilTag-only reverts live capture format to Gray8.
+  auto back_resp = DoHttp(
+      port, "POST", "/api/cameras/usb-port-ml/config",
+      R"({"pipeline_stages":[{"id":"apriltag","kind":"apriltag","enabled":true}]})");
+  ASSERT_EQ(back_resp.status, 200) << back_resp.body;
+  {
+    std::lock_guard lk(*log_mu);
+    EXPECT_EQ(format_log->back(), PixelFormat::kGray8);
+  }
+
+  srv.Stop();
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(VisionServerTest, ParallelAprilTagMlObjectAndMlDepthStagesOverHttpConfig) {
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / "theia_parallel_ml_stages_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = true;
+  cfg.demo_camera_count = 1;
+  cfg.width = 640;
+  cfg.height = 360;
+  cfg.fps = 20.0;
+  cfg.config_path = tmp_dir / "vision_config.json";
+  cfg.record_dir = tmp_dir / "rec";
+  cfg.models_dir = tmp_dir / "models";
+  cfg.load_persisted_config = false;
+  cfg.nt4_config.enabled = false;
+
+  VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+
+  const nlohmann::json full_stack_patch = {
+      {"pipeline_stages",
+       nlohmann::json::array({
+           {{"id", "apriltag"},
+            {"kind", "apriltag"},
+            {"enabled", true},
+            {"execution_mode", "sync"}},
+           {{"id", "obj_det"},
+            {"kind", "ml_object"},
+            {"enabled", true},
+            {"execution_mode", "sync"},
+            {"config",
+             {{"runtime", "stub"},
+              {"confidence_threshold", 0.3},
+              {"options",
+               {{"detections",
+                 nlohmann::json::array({{{"class_id", 1},
+                                         {"label", "algae"},
+                                         {"confidence", 0.88},
+                                         {"bbox_norm", {0.4, 0.3, 0.2, 0.2}}}})}}}}}},
+           {{"id", "depth_est"},
+            {"kind", "ml_depth"},
+            {"enabled", true},
+            {"execution_mode", "async"},
+            {"max_result_age_ms", 1500.0},
+            {"config",
+             {{"runtime", "stub"},
+              {"output_format", "metric_m"},
+              {"generate_preview", true},
+              {"preview_width", 16},
+              {"preview_height", 12},
+              {"options",
+               {{"depth_gradient", true},
+                {"depth_width", 32},
+                {"depth_height", 24}}}}}},
+       })},
+  };
+  auto resp = DoHttp(port, "POST", "/api/cameras/usb-macmini-port1/config",
+                     full_stack_patch.dump());
+  ASSERT_EQ(resp.status, 200) << resp.body;
+
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(8);
+  nlohmann::json cam;
+  while (std::chrono::steady_clock::now() < deadline) {
+    auto st = nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+    cam = st["cameras"][0];
+    if (cam["latest_result"].is_object() &&
+        cam["latest_result"].contains("objects") &&
+        !cam["latest_result"]["objects"].empty() &&
+        cam["latest_result"].contains("depth") &&
+        cam["latest_result"]["depth"].is_object() &&
+        cam["latest_result"]["depth"].value("valid", false) &&
+        cam["latest_result"].contains("stage_results") &&
+        cam["latest_result"]["stage_results"].size() == 3u) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  }
+
+  EXPECT_EQ(cam["pose_capable"], true);
+  ASSERT_TRUE(cam["latest_result"].is_object());
+  ASSERT_EQ(cam["latest_result"]["objects"].size(), 1u);
+  EXPECT_EQ(cam["latest_result"]["objects"][0]["label"], "algae");
+  ASSERT_TRUE(cam["latest_result"]["depth"].is_object());
+  EXPECT_EQ(cam["latest_result"]["depth"]["valid"], true);
+  EXPECT_EQ(cam["latest_result"]["depth"]["stage_id"], "depth_est");
+  EXPECT_EQ(cam["latest_result"]["depth"]["preview_width"], 16);
+  EXPECT_EQ(cam["latest_result"]["depth"]["preview_height"], 12);
+  ASSERT_TRUE(cam["latest_result"]["depth"]["preview_grid"].is_array());
+  EXPECT_EQ(cam["latest_result"]["depth"]["preview_grid"].size(), 16u * 12u);
+  ASSERT_EQ(cam["latest_result"]["stage_results"].size(), 3u);
+
+  srv.Stop();
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(VisionServerTest, SlamEndpointsIntegrateDepthAndRespectConfigResetAndMatchLock) {
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / "theia_slam_endpoints_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = true;
+  cfg.demo_camera_count = 1;
+  cfg.width = 640;
+  cfg.height = 360;
+  cfg.fps = 20.0;
+  cfg.config_path = tmp_dir / "vision_config.json";
+  cfg.record_dir = tmp_dir / "rec";
+  cfg.models_dir = tmp_dir / "models";
+  cfg.load_persisted_config = false;
+  cfg.nt4_config.enabled = false;
+
+  VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+
+  // With only AprilTag enabled, SLAM must report no depth pipeline and inactive.
+  {
+    const auto st_resp = DoHttp(port, "GET", "/api/state");
+    ASSERT_EQ(st_resp.status, 200) << st_resp.body;
+    const auto st = nlohmann::json::parse(st_resp.body);
+    ASSERT_TRUE(st.contains("slam"));
+    EXPECT_EQ(st["slam"]["has_depth_pipeline"], false);
+    EXPECT_EQ(st["slam"]["active"], false);
+    EXPECT_EQ(st["slam"]["frame_mode"], "inactive");
+    ASSERT_TRUE(st["slam"]["enabled_depth_cameras"].is_array());
+    EXPECT_TRUE(st["slam"]["enabled_depth_cameras"].empty());
+  }
+
+  // Enable ml_depth alongside apriltag via HTTP camera config.
+  const nlohmann::json depth_patch = {
+      {"pipeline_stages",
+       nlohmann::json::array({
+           {{"id", "apriltag"},
+            {"kind", "apriltag"},
+            {"enabled", true},
+            {"execution_mode", "sync"}},
+           {{"id", "depth_slam"},
+            {"kind", "ml_depth"},
+            {"enabled", true},
+            {"execution_mode", "sync"},
+            {"config",
+             {{"runtime", "stub"},
+              {"output_format", "metric_m"},
+              {"generate_preview", true},
+              {"preview_width", 16},
+              {"preview_height", 12},
+              {"options",
+               {{"depth_plane_m", 2.0},
+                {"depth_width", 32},
+                {"depth_height", 24}}}}}},
+       })},
+  };
+  const auto patch_resp = DoHttp(
+      port, "POST", "/api/cameras/usb-macmini-port1/config", depth_patch.dump());
+  ASSERT_EQ(patch_resp.status, 200) << patch_resp.body;
+
+  // Wait until at least one depth frame has been integrated into SLAM.
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(8);
+  nlohmann::json slam_state;
+  while (std::chrono::steady_clock::now() < deadline) {
+    const auto st = nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+    slam_state = st["slam"];
+    if (slam_state.value("has_depth_pipeline", false) &&
+        slam_state.value("active", false) &&
+        slam_state.value("integrated_frames", uint64_t{0}) >= 1u &&
+        slam_state.value("voxel_count", uint32_t{0}) > 0u) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  }
+  EXPECT_EQ(slam_state["has_depth_pipeline"], true);
+  EXPECT_EQ(slam_state["active"], true);
+  ASSERT_EQ(slam_state["enabled_depth_cameras"],
+            nlohmann::json::array({"usb-macmini-port1"}));
+  EXPECT_GE(slam_state["integrated_frames"].get<uint64_t>(), 1u);
+  EXPECT_GT(slam_state["voxel_count"].get<uint32_t>(), 0u);
+  EXPECT_EQ(slam_state["scale_method"], "metric");
+
+  // GET /api/slam/grid returns valid occupancy grid + base64 cells.
+  {
+    const auto grid_resp = DoHttp(port, "GET", "/api/slam/grid");
+    ASSERT_EQ(grid_resp.status, 200) << grid_resp.body;
+    const auto grid = nlohmann::json::parse(grid_resp.body);
+    EXPECT_EQ(grid["active"], true);
+    EXPECT_GT(grid["width"].get<uint32_t>(), 0u);
+    EXPECT_GT(grid["height"].get<uint32_t>(), 0u);
+    EXPECT_GT(grid["resolution_m"].get<double>(), 0.0);
+    EXPECT_GT(grid["voxel_count"].get<uint32_t>(), 0u);
+    ASSERT_TRUE(grid["cells_b64"].is_string());
+    EXPECT_FALSE(grid["cells_b64"].get<std::string>().empty());
+  }
+
+  // GET /api/slam/cloud returns valid SLM1 binary header + finite points.
+  {
+    const auto cloud_resp = DoHttp(port, "GET", "/api/slam/cloud");
+    ASSERT_EQ(cloud_resp.status, 200);
+    EXPECT_NE(cloud_resp.headers.find("application/octet-stream"),
+              std::string::npos);
+    EXPECT_NE(cloud_resp.headers.find("Cache-Control: no-store"),
+              std::string::npos);
+    ASSERT_GE(cloud_resp.body.size(), vision::kSlamCloudHeaderBytes);
+    const auto* raw = reinterpret_cast<const uint8_t*>(cloud_resp.body.data());
+    EXPECT_EQ(std::memcmp(raw + vision::kSlamCloudOffsetMagic,
+                          vision::kSlamCloudMagic.data(),
+                          vision::kSlamCloudMagic.size()),
+              0);
+    uint32_t frame_mode_id = 0;
+    uint32_t point_count = 0;
+    std::memcpy(&frame_mode_id, raw + vision::kSlamCloudOffsetFrameModeId,
+                sizeof(frame_mode_id));
+    std::memcpy(&point_count, raw + vision::kSlamCloudOffsetPointCount,
+                sizeof(point_count));
+    EXPECT_NE(frame_mode_id, vision::kSlamFrameModeIdInactive);
+    EXPECT_GT(point_count, 0u);
+    ASSERT_EQ(cloud_resp.body.size(),
+              vision::kSlamCloudHeaderBytes +
+                  static_cast<size_t>(point_count) * vision::kSlamCloudPointBytes);
+    for (uint32_t i = 0; i < point_count; ++i) {
+      const uint8_t* pt = raw + vision::kSlamCloudHeaderBytes +
+                          static_cast<size_t>(i) * vision::kSlamCloudPointBytes;
+      float x = 0.0f;
+      float y = 0.0f;
+      float z = 0.0f;
+      std::memcpy(&x, pt + vision::kSlamPointOffsetXM, sizeof(x));
+      std::memcpy(&y, pt + vision::kSlamPointOffsetYM, sizeof(y));
+      std::memcpy(&z, pt + vision::kSlamPointOffsetZM, sizeof(z));
+      ASSERT_TRUE(std::isfinite(x) && std::isfinite(y) && std::isfinite(z));
+    }
+  }
+
+  // POST /api/slam/config rejects invalid values with 400 and applies valid patch.
+  EXPECT_EQ(DoHttp(port, "POST", "/api/slam/config", "[]").status, 400);
+  EXPECT_EQ(
+      DoHttp(port, "POST", "/api/slam/config", R"({"grid_resolution_m":99.0})")
+          .status,
+      400);
+  EXPECT_EQ(DoHttp(port, "POST", "/api/slam/config",
+                   R"({"min_obstacle_z_m":2.0,"max_obstacle_z_m":1.0})")
+                .status,
+            400);
+  const auto cfg_ok = DoHttp(
+      port, "POST", "/api/slam/config",
+      R"({"voxel_size_m":0.12,"max_range_m":5.0,"decay_half_life_s":12.0})");
+  ASSERT_EQ(cfg_ok.status, 200) << cfg_ok.body;
+  const auto cfg_summary = nlohmann::json::parse(cfg_ok.body);
+  EXPECT_DOUBLE_EQ(cfg_summary["config"]["voxel_size_m"].get<double>(), 0.12);
+  EXPECT_DOUBLE_EQ(cfg_summary["config"]["max_range_m"].get<double>(), 5.0);
+  EXPECT_DOUBLE_EQ(cfg_summary["config"]["decay_half_life_s"].get<double>(),
+                   12.0);
+
+  // Cross-origin POSTs to SLAM endpoints are forbidden (403).
+  EXPECT_EQ(DoHttp(port, "POST", "/api/slam/reset", "{}",
+                   "Origin: https://evil.example\r\n")
+                .status,
+            403);
+  EXPECT_EQ(DoHttp(port, "POST", "/api/slam/config", R"({"voxel_size_m":0.10})",
+                   "Origin: https://evil.example\r\n")
+                .status,
+            403);
+
+  // Switch depth stage to slow async delay before reset so we deterministically
+  // observe the cleared zero-voxel state immediately after POST /api/slam/reset.
+  const nlohmann::json slow_depth_patch = {
+      {"pipeline_stages",
+       nlohmann::json::array({
+           {{"id", "apriltag"},
+            {"kind", "apriltag"},
+            {"enabled", true},
+            {"execution_mode", "sync"}},
+           {{"id", "depth_slam"},
+            {"kind", "ml_depth"},
+            {"enabled", true},
+            {"execution_mode", "async"},
+            {"max_result_age_ms", 2000.0},
+            {"config",
+             {{"runtime", "stub"},
+              {"output_format", "metric_m"},
+              {"options",
+               {{"depth_plane_m", 2.0},
+                {"depth_width", 16},
+                {"depth_height", 12},
+                {"delay_ms", 600}}}}}},
+       })},
+  };
+  ASSERT_EQ(DoHttp(port, "POST", "/api/cameras/usb-macmini-port1/config",
+                   slow_depth_patch.dump())
+                .status,
+            200);
+
+  const auto reset_resp = DoHttp(port, "POST", "/api/slam/reset", "{}");
+  ASSERT_EQ(reset_resp.status, 200) << reset_resp.body;
+  const auto reset_json = nlohmann::json::parse(reset_resp.body);
+  EXPECT_EQ(reset_json["has_depth_pipeline"], true);
+  EXPECT_EQ(reset_json["voxel_count"].get<uint32_t>(), 0u);
+  EXPECT_EQ(reset_json["integrated_frames"].get<uint64_t>(), 0u);
+
+  // Match Lock blocks POST /api/slam/reset and POST /api/slam/config with 423.
+  ASSERT_EQ(DoHttp(port, "POST", "/api/config/match-lock", R"({"locked":true})")
+                .status,
+            200);
+  EXPECT_EQ(DoHttp(port, "POST", "/api/slam/reset", "{}").status, 423);
+  EXPECT_EQ(
+      DoHttp(port, "POST", "/api/slam/config", R"({"voxel_size_m":0.10})")
+          .status,
+      423);
+
+  // Unlock and disable ml_depth -> has_depth_pipeline drops back to false.
+  ASSERT_EQ(
+      DoHttp(port, "POST", "/api/config/match-lock", R"({"locked":false})")
+          .status,
+      200);
+  ASSERT_EQ(
+      DoHttp(port, "POST", "/api/cameras/usb-macmini-port1/config",
+             R"({"pipeline_stages":[{"id":"apriltag","kind":"apriltag","enabled":true}]})")
+          .status,
+      200);
+  const auto after_disable =
+      nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+  EXPECT_EQ(after_disable["slam"]["has_depth_pipeline"], false);
+  EXPECT_EQ(after_disable["slam"]["active"], false);
+  EXPECT_TRUE(after_disable["slam"]["enabled_depth_cameras"].empty());
+
+  srv.Stop();
+  std::filesystem::remove_all(tmp_dir);
+}
+
+std::vector<uint8_t> BuildMinimalValidGlbBytes(size_t extra_bin_padding = 0) {
+  // Valid glTF 2.0 binary container with 1 triangle mesh (3 VEC3 float vertices
+  // + 3 uint16 indices) so both header validation and full gltf_loader /
+  // MetalFieldRenderer parsing succeed.
+  const std::array<float, 9> verts = {
+      0.0f, 0.0f, 0.0f,
+      1.0f, 0.0f, 0.0f,
+      0.0f, 1.0f, 0.0f,
+  };
+  const std::array<uint16_t, 3> indices = {0u, 1u, 2u};
+  std::vector<uint8_t> bin;
+  const auto* vbytes = reinterpret_cast<const uint8_t*>(verts.data());
+  bin.insert(bin.end(), vbytes, vbytes + verts.size() * sizeof(float));  // 36 B
+  const auto* ibytes = reinterpret_cast<const uint8_t*>(indices.data());
+  bin.insert(bin.end(), ibytes,
+             ibytes + indices.size() * sizeof(uint16_t));  // 6 B
+  bin.resize(bin.size() + extra_bin_padding, 0u);
+  while ((bin.size() % 4u) != 0u) {
+    bin.push_back(0u);
+  }
+
+  std::string json =
+      R"({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],)"
+      R"("nodes":[{"mesh":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}],)"
+      R"("buffers":[{"byteLength":)" +
+      std::to_string(bin.size()) +
+      R"(}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":6}],)"
+      R"("accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},)"
+      R"({"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}]})";
+  while ((json.size() % 4u) != 0u) {
+    json.push_back(' ');
+  }
+
+  const uint32_t json_len = static_cast<uint32_t>(json.size());
+  const uint32_t bin_len = static_cast<uint32_t>(bin.size());
+  const uint32_t total_len = static_cast<uint32_t>(kGlbHeaderBytes) + 8u +
+                             json_len + 8u + bin_len;
+  std::vector<uint8_t> out;
+  out.reserve(total_len);
+  AppendLe32(out, kGlbMagic);
+  AppendLe32(out, kGlbVersion2);
+  AppendLe32(out, total_len);
+  AppendLe32(out, json_len);
+  AppendLe32(out, 0x4E4F534Au);  // "JSON"
+  out.insert(out.end(), json.begin(), json.end());
+  AppendLe32(out, bin_len);
+  AppendLe32(out, 0x004E4942u);  // "BIN\0"
+  out.insert(out.end(), bin.begin(), bin.end());
+  return out;
+}
+
+TEST(FieldMeshStoreTest, ListsSavesResolvesAndRejectsInvalidGlbAndTraversal) {
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / "theia_field_mesh_store_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  EXPECT_TRUE(ListFieldMeshesInDirectory(tmp_dir / "missing").empty());
+
+  const std::vector<uint8_t> valid_glb = BuildMinimalValidGlbBytes();
+  auto r1 = SaveUploadedFieldMesh(tmp_dir, "2026_rebuilt.glb", valid_glb);
+  ASSERT_EQ(r1.status, FieldMeshUploadStatus::kOk) << r1.error;
+  EXPECT_EQ(r1.mesh.name, "2026_rebuilt.glb");
+  EXPECT_EQ(r1.mesh.path, "2026_rebuilt.glb");
+  EXPECT_EQ(r1.mesh.size_bytes, valid_glb.size());
+  EXPECT_FALSE(r1.mesh.modified_iso.empty());
+
+  // Atomic overwrite succeeds.
+  auto r1_again = SaveUploadedFieldMesh(tmp_dir, "2026_rebuilt.glb", valid_glb);
+  ASSERT_EQ(r1_again.status, FieldMeshUploadStatus::kOk) << r1_again.error;
+
+  // Ignored dotfiles, non-.glb files, and symlinks are excluded from listing
+  // and rejected by ResolveFieldMeshPath.
+  { std::ofstream(tmp_dir / ".hidden.glb") << "glTF"; }
+  { std::ofstream(tmp_dir / "notes.txt") << "ignored"; }
+  std::error_code ec;
+  std::filesystem::create_symlink(tmp_dir / "2026_rebuilt.glb",
+                                  tmp_dir / "linked.glb", ec);
+
+  const auto listed = ListFieldMeshesInDirectory(tmp_dir);
+  ASSERT_EQ(listed.size(), 1u);
+  EXPECT_EQ(listed[0].name, "2026_rebuilt.glb");
+
+  std::filesystem::path resolved;
+  std::string err;
+  ASSERT_TRUE(
+      ResolveFieldMeshPath(tmp_dir, "2026_rebuilt.glb", &resolved, &err))
+      << err;
+  EXPECT_EQ(resolved.filename(), "2026_rebuilt.glb");
+  EXPECT_FALSE(ResolveFieldMeshPath(tmp_dir, "linked.glb", &resolved, &err));
+  EXPECT_FALSE(ResolveFieldMeshPath(tmp_dir, "../escape.glb", &resolved, &err));
+  EXPECT_FALSE(ResolveFieldMeshPath(tmp_dir, "missing.glb", &resolved, &err));
+
+  // Reject bad magic, bad version, truncated length, empty payload, bad names.
+  std::vector<uint8_t> bad_magic = valid_glb;
+  bad_magic[0] = 'X';
+  EXPECT_EQ(SaveUploadedFieldMesh(tmp_dir, "bad_magic.glb", bad_magic).status,
+            FieldMeshUploadStatus::kInvalidRequest);
+
+  std::vector<uint8_t> bad_version = valid_glb;
+  bad_version[4] = 1u;
+  EXPECT_EQ(SaveUploadedFieldMesh(tmp_dir, "bad_ver.glb", bad_version).status,
+            FieldMeshUploadStatus::kInvalidRequest);
+
+  std::vector<uint8_t> truncated = valid_glb;
+  truncated.pop_back();
+  EXPECT_EQ(SaveUploadedFieldMesh(tmp_dir, "trunc.glb", truncated).status,
+            FieldMeshUploadStatus::kInvalidRequest);
+
+  EXPECT_EQ(SaveUploadedFieldMesh(tmp_dir, "empty.glb", {}).status,
+            FieldMeshUploadStatus::kInvalidRequest);
+
+  for (std::string_view bad_name : {
+           std::string_view(""),
+           std::string_view("../evil.glb"),
+           std::string_view("dir/field.glb"),
+           std::string_view("dir\\field.glb"),
+           std::string_view("a..b.glb"),
+           std::string_view(".dot.glb"),
+           std::string_view("bad\n.glb"),
+           std::string_view("field.obj"),
+           std::string_view("field.gltf"),
+       }) {
+    EXPECT_EQ(SaveUploadedFieldMesh(tmp_dir, bad_name, valid_glb).status,
+              FieldMeshUploadStatus::kInvalidRequest)
+        << "Expected rejection for: " << bad_name;
+  }
+
+  // commit_gate abort leaves directory untouched and leaks zero temp files.
+  auto aborted = SaveUploadedFieldMesh(
+      tmp_dir, "aborted.glb", valid_glb,
+      [](std::function<bool()> /*commit_fn*/) { return false; });
+  EXPECT_EQ(aborted.status, FieldMeshUploadStatus::kAborted);
+  EXPECT_FALSE(std::filesystem::exists(tmp_dir / "aborted.glb"));
+  for (const auto& entry : std::filesystem::directory_iterator(tmp_dir)) {
+    EXPECT_FALSE(entry.path().filename().string().starts_with(".upload."))
+        << "Leaked temp file: " << entry.path();
+  }
+
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(VisionServerTest, Field3dMeshEndpointsUploadSelectServeAndDemoColorUpgrade) {
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / "theia_field3d_api_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+  const auto fields_dir = tmp_dir / "fields";
+
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = true;
+  cfg.demo_camera_count = 1;
+  cfg.width = 640;
+  cfg.height = 360;
+  cfg.fps = 15.0;
+  cfg.config_path = tmp_dir / "vision_config.json";
+  cfg.record_dir = tmp_dir / "rec";
+  cfg.models_dir = tmp_dir / "models";
+  cfg.fields_dir = fields_dir;
+  cfg.load_persisted_config = false;
+  cfg.nt4_config.enabled = false;
+
+  VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+  EXPECT_EQ(srv.fields_dir(), fields_dir);
+
+  // Initial state: procedural 3D field active, empty mesh list, GET mesh.glb -> 404.
+  {
+    const auto st =
+        nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+    ASSERT_TRUE(st.contains("field_3d"));
+    EXPECT_EQ(st["field_3d"]["fields_dir"], fields_dir.string());
+    EXPECT_EQ(st["field_3d"]["active_mesh"], "");
+    EXPECT_TRUE(st["field_3d"]["metal_renderer_available"].is_boolean());
+    ASSERT_TRUE(st["field_3d"]["meshes"].is_array());
+    EXPECT_TRUE(st["field_3d"]["meshes"].empty());
+
+    const auto meshes_resp = DoHttp(port, "GET", "/api/field/meshes");
+    ASSERT_EQ(meshes_resp.status, 200);
+    EXPECT_EQ(nlohmann::json::parse(meshes_resp.body), st["field_3d"]);
+
+    EXPECT_EQ(DoHttp(port, "GET", "/api/field/mesh.glb").status, 404);
+  }
+
+  // Upload a valid 1-triangle .glb with activate=1 and verify GET /api/field/mesh.glb.
+  const std::vector<uint8_t> glb = BuildMinimalValidGlbBytes();
+  {
+    const auto up = DoBinaryPost(
+        port, "/api/field/mesh/upload?filename=arena2026.glb&activate=1", glb);
+    ASSERT_EQ(up.status, 200) << up.body;
+    const auto j = nlohmann::json::parse(up.body);
+    EXPECT_EQ(j["mesh"]["name"], "arena2026.glb");
+    EXPECT_EQ(j["mesh"]["size_bytes"], glb.size());
+    EXPECT_EQ(j["field_3d"]["active_mesh"], "arena2026.glb");
+    ASSERT_EQ(j["field_3d"]["meshes"].size(), 1u);
+
+    const auto dl = DoHttp(port, "GET", "/api/field/mesh.glb");
+    ASSERT_EQ(dl.status, 200);
+    EXPECT_NE(dl.headers.find("model/gltf-binary"), std::string::npos);
+    EXPECT_NE(dl.headers.find("Cache-Control: no-store"), std::string::npos);
+    ASSERT_EQ(dl.body.size(), glb.size());
+    EXPECT_EQ(std::memcmp(dl.body.data(), glb.data(), glb.size()), 0);
+  }
+
+  // Upload > 2 MiB valid .glb succeeds on /api/field/mesh/upload while > 128 MiB -> 413.
+  constexpr size_t kLargeGlbExtraPaddingBytes = 2u * 1024u * 1024u + 16384u;
+  const std::vector<uint8_t> large_glb =
+      BuildMinimalValidGlbBytes(kLargeGlbExtraPaddingBytes);
+  {
+    const auto up_large = DoBinaryPost(
+        port, "/api/field/mesh/upload?filename=large_arena.glb", large_glb);
+    ASSERT_EQ(up_large.status, 200) << up_large.body;
+    EXPECT_EQ(nlohmann::json::parse(up_large.body)["mesh"]["size_bytes"],
+              large_glb.size());
+    // activate was not set, so active_mesh stays arena2026.glb.
+    EXPECT_EQ(
+        nlohmann::json::parse(up_large.body)["field_3d"]["active_mesh"],
+        "arena2026.glb");
+  }
+  EXPECT_EQ(DoBinaryPost(port, "/api/field/mesh/upload?filename=huge.glb", {},
+                         "", kMaxFieldMeshUploadBytes + 1u)
+                .status,
+            413);
+
+  // Select "" reverts to built-in procedural 3D field; mesh.glb returns 404.
+  {
+    const auto sel_clear =
+        DoHttp(port, "POST", "/api/field/mesh/select", R"({"mesh":""})");
+    ASSERT_EQ(sel_clear.status, 200) << sel_clear.body;
+    EXPECT_EQ(nlohmann::json::parse(sel_clear.body)["active_mesh"], "");
+    EXPECT_EQ(DoHttp(port, "GET", "/api/field/mesh.glb").status, 404);
+  }
+
+  // Re-select arena2026.glb and verify active again.
+  {
+    const auto sel_ok = DoHttp(port, "POST", "/api/field/mesh/select",
+                               R"({"mesh":"arena2026.glb"})");
+    ASSERT_EQ(sel_ok.status, 200) << sel_ok.body;
+    EXPECT_EQ(nlohmann::json::parse(sel_ok.body)["active_mesh"],
+              "arena2026.glb");
+    EXPECT_EQ(DoHttp(port, "GET", "/api/field/mesh.glb").status, 200);
+  }
+
+  // A .glb with a valid 12-byte GLB header but corrupt JSON chunk must fail
+  // closed with HTTP 400 on both activate=1 upload and explicit select without
+  // disturbing the active mesh.
+  {
+    std::string bad_json = "{corrupt_json";
+    while ((bad_json.size() % 4u) != 0u) bad_json.push_back(' ');
+    const uint32_t jlen = static_cast<uint32_t>(bad_json.size());
+    const uint32_t tlen = static_cast<uint32_t>(kGlbHeaderBytes) + 8u + jlen;
+    std::vector<uint8_t> corrupt_glb;
+    AppendLe32(corrupt_glb, kGlbMagic);
+    AppendLe32(corrupt_glb, kGlbVersion2);
+    AppendLe32(corrupt_glb, tlen);
+    AppendLe32(corrupt_glb, jlen);
+    AppendLe32(corrupt_glb, 0x4E4F534Au);  // "JSON"
+    corrupt_glb.insert(corrupt_glb.end(), bad_json.begin(), bad_json.end());
+
+    EXPECT_EQ(DoBinaryPost(port,
+                           "/api/field/mesh/upload?filename=corrupt_json.glb&activate=1",
+                           corrupt_glb)
+                  .status,
+              400);
+    EXPECT_EQ(DoHttp(port, "POST", "/api/field/mesh/select",
+                     R"({"mesh":"corrupt_json.glb"})")
+                  .status,
+              400);
+    const auto st_after =
+        nlohmann::json::parse(DoHttp(port, "GET", "/api/field/meshes").body);
+    EXPECT_EQ(st_after["active_mesh"], "arena2026.glb");
+  }
+
+  // Reject invalid uploads, traversal, missing mesh select, and cross-origin.
+  const std::vector<uint8_t> bad_glb = {'N', 'O', 'P', 'E', 1, 2, 3, 4,
+                                        5,   6,   7,   8};
+  EXPECT_EQ(
+      DoBinaryPost(port, "/api/field/mesh/upload?filename=bad.glb", bad_glb)
+          .status,
+      400);
+  EXPECT_EQ(DoBinaryPost(port, "/api/field/mesh/upload?filename=..%2Fevil.glb",
+                         glb)
+                .status,
+            400);
+  EXPECT_EQ(
+      DoBinaryPost(port, "/api/field/mesh/upload?filename=bad.obj", glb).status,
+      400);
+  EXPECT_EQ(
+      DoHttp(port, "POST", "/api/field/mesh/select", R"({"mesh":"missing.glb"})")
+          .status,
+      404);
+  EXPECT_EQ(DoHttp(port, "POST", "/api/field/mesh/select",
+                   R"({"mesh":"../escape.glb"})")
+                .status,
+            400);
+  EXPECT_EQ(DoBinaryPost(port, "/api/field/mesh/upload?filename=xorigin.glb",
+                         glb, "Origin: https://evil.example\r\n")
+                .status,
+            403);
+  EXPECT_EQ(DoHttp(port, "POST", "/api/field/mesh/select", R"({"mesh":""})",
+                   "Origin: https://evil.example\r\n")
+                .status,
+            403);
+
+  // Demo SyntheticCameraSource starts in Gray8 for AprilTag-only, upgrades to
+  // Bgra8 when ml_depth is enabled, and reverts to Gray8 when disabled.
+  {
+    const auto st_gray =
+        nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+    EXPECT_EQ(st_gray["cameras"][0]["negotiated_mode"]["format"], "Gray8");
+
+    const nlohmann::json depth_patch = {
+        {"pipeline_stages",
+         nlohmann::json::array({
+             {{"id", "apriltag"}, {"kind", "apriltag"}, {"enabled", true}},
+             {{"id", "depth"},
+              {"kind", "ml_depth"},
+              {"enabled", true},
+              {"config",
+               {{"runtime", "stub"},
+                {"output_format", "metric_m"},
+                {"options",
+                 {{"depth_plane_m", 2.0},
+                  {"depth_width", 16},
+                  {"depth_height", 12}}}}}},
+         })},
+    };
+    const auto up_depth =
+        DoHttp(port, "POST", "/api/cameras/usb-macmini-port1/config",
+               depth_patch.dump());
+    ASSERT_EQ(up_depth.status, 200) << up_depth.body;
+    const auto st_bgra = nlohmann::json::parse(up_depth.body);
+    EXPECT_EQ(st_bgra["cameras"][0]["negotiated_mode"]["format"], "Bgra8");
+
+    const auto back_gray = DoHttp(
+        port, "POST", "/api/cameras/usb-macmini-port1/config",
+        R"({"pipeline_stages":[{"id":"apriltag","kind":"apriltag","enabled":true}]})");
+    ASSERT_EQ(back_gray.status, 200) << back_gray.body;
+    EXPECT_EQ(
+        nlohmann::json::parse(back_gray.body)["cameras"][0]["negotiated_mode"]
+                                             ["format"],
+        "Gray8");
+  }
+
+  // Match Lock blocks upload and select with HTTP 423.
+  ASSERT_EQ(DoHttp(port, "POST", "/api/config/match-lock", R"({"locked":true})")
+                .status,
+            200);
+  EXPECT_EQ(DoBinaryPost(port, "/api/field/mesh/upload?filename=locked.glb",
+                         glb)
+                .status,
+            423);
+  EXPECT_EQ(
+      DoHttp(port, "POST", "/api/field/mesh/select", R"({"mesh":""})").status,
+      423);
+  EXPECT_FALSE(std::filesystem::exists(fields_dir / "locked.glb"));
+
+  srv.Stop();
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(VisionServerTest, StageTargetFpsValidationAndSlamQualityConfigEndpoints) {
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / "theia_target_fps_slam_cfg_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = true;
+  cfg.demo_camera_count = 1;
+  cfg.width = 640;
+  cfg.height = 360;
+  cfg.fps = 20.0;
+  cfg.config_path = tmp_dir / "vision_config.json";
+  cfg.record_dir = tmp_dir / "rec";
+  cfg.models_dir = tmp_dir / "models";
+  cfg.fields_dir = tmp_dir / "fields";
+  cfg.load_persisted_config = false;
+  cfg.nt4_config.enabled = false;
+
+  VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+
+  // Verify crisp SLAM defaults surface in /api/state.
+  {
+    const auto st =
+        nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+    const auto& scfg = st["slam"]["config"];
+    EXPECT_DOUBLE_EQ(scfg["voxel_size_m"].get<double>(),
+                     vision::kDefaultSlamVoxelSizeM);
+    EXPECT_EQ(scfg["sample_stride_px"].get<int>(),
+              vision::kDefaultSlamSampleStridePx);
+    EXPECT_DOUBLE_EQ(scfg["max_depth_edge_grad"].get<double>(),
+                     vision::kDefaultSlamMaxDepthEdgeGrad);
+    EXPECT_EQ(scfg["min_voxel_hits"].get<uint32_t>(),
+              vision::kDefaultSlamMinVoxelHits);
+  }
+
+  // Reject out-of-range and non-numeric pipeline_stages[].target_fps with 400.
+  for (const std::string& bad_body : {
+           std::string(
+               R"({"pipeline_stages":[{"id":"at","kind":"apriltag","enabled":true,"target_fps":-1.0}]})"),
+           std::string(
+               R"({"pipeline_stages":[{"id":"at","kind":"apriltag","enabled":true,"target_fps":241.0}]})"),
+           std::string(
+               R"({"pipeline_stages":[{"id":"at","kind":"apriltag","enabled":true,"target_fps":"15"}]})"),
+           std::string(
+               R"({"pipeline_stages":[{"id":"at","kind":"apriltag","enabled":true,"target_fps":true}]})"),
+       }) {
+    EXPECT_EQ(
+        DoHttp(port, "POST", "/api/cameras/usb-macmini-port1/config", bad_body)
+            .status,
+        400)
+        << bad_body;
+  }
+
+  // Valid target_fps on async ml_depth alongside full-rate apriltag succeeds
+  // and surfaces target_fps, stage_results[].actual_fps, and depth.valid_roi.
+  const nlohmann::json valid_stages = {
+      {"pipeline_stages",
+       nlohmann::json::array({
+           {{"id", "apriltag"},
+            {"kind", "apriltag"},
+            {"enabled", true},
+            {"execution_mode", "sync"},
+            {"target_fps", 0.0}},
+           {{"id", "depth_throttled"},
+            {"kind", "ml_depth"},
+            {"enabled", true},
+            {"execution_mode", "async"},
+            {"max_result_age_ms", 2000.0},
+            {"target_fps", 10.0},
+            {"config",
+             {{"runtime", "stub"},
+              {"output_format", "metric_m"},
+              {"options",
+               {{"depth_plane_m", 2.0},
+                {"depth_width", 16},
+                {"depth_height", 12}}}}}},
+       })},
+  };
+  const auto ok_resp = DoHttp(
+      port, "POST", "/api/cameras/usb-macmini-port1/config", valid_stages.dump());
+  ASSERT_EQ(ok_resp.status, 200) << ok_resp.body;
+  const auto ok_st = nlohmann::json::parse(ok_resp.body);
+  ASSERT_EQ(ok_st["cameras"][0]["pipeline_stages"].size(), 2u);
+  EXPECT_DOUBLE_EQ(
+      ok_st["cameras"][0]["pipeline_stages"][1]["target_fps"].get<double>(),
+      10.0);
+
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(8);
+  nlohmann::json cam;
+  while (std::chrono::steady_clock::now() < deadline) {
+    const auto st =
+        nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+    cam = st["cameras"][0];
+    if (cam["latest_result"].is_object() &&
+        cam["latest_result"]["depth"].is_object() &&
+        cam["latest_result"]["depth"].value("valid", false) &&
+        cam["latest_result"]["stage_results"].is_array() &&
+        cam["latest_result"]["stage_results"].size() == 2u) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  }
+  ASSERT_TRUE(cam["latest_result"]["depth"].is_object());
+  ASSERT_TRUE(cam["latest_result"]["depth"]["valid_roi"].is_array());
+  EXPECT_EQ(cam["latest_result"]["depth"]["valid_roi"].size(), 4u);
+  ASSERT_EQ(cam["latest_result"]["stage_results"].size(), 2u);
+  for (const auto& sr : cam["latest_result"]["stage_results"]) {
+    ASSERT_TRUE(sr.contains("actual_fps"));
+    EXPECT_TRUE(sr["actual_fps"].is_number());
+    EXPECT_GE(sr["actual_fps"].get<double>(), 0.0);
+  }
+
+  // POST /api/slam/config validates max_depth_edge_grad and min_voxel_hits.
+  for (const std::string& bad_slam : {
+           std::string(R"({"max_depth_edge_grad":-0.01})"),
+           std::string(R"({"max_depth_edge_grad":1.5})"),
+           std::string(R"({"max_depth_edge_grad":"0.1"})"),
+           std::string(R"({"min_voxel_hits":0})"),
+           std::string(R"({"min_voxel_hits":21})"),
+           std::string(R"({"min_voxel_hits":2.5})"),
+           std::string(R"({"min_voxel_hits":"2"})"),
+       }) {
+    EXPECT_EQ(DoHttp(port, "POST", "/api/slam/config", bad_slam).status, 400)
+        << bad_slam;
+  }
+  const auto slam_ok = DoHttp(
+      port, "POST", "/api/slam/config",
+      R"({"max_depth_edge_grad":0.15,"min_voxel_hits":3})");
+  ASSERT_EQ(slam_ok.status, 200) << slam_ok.body;
+  const auto slam_j = nlohmann::json::parse(slam_ok.body);
+  EXPECT_DOUBLE_EQ(slam_j["config"]["max_depth_edge_grad"].get<double>(), 0.15);
+  EXPECT_EQ(slam_j["config"]["min_voxel_hits"].get<uint32_t>(), 3u);
+
+  srv.Stop();
+  std::filesystem::remove_all(tmp_dir);
+}
+
+class SequenceColorFakeCameraSource final : public CameraSource {
+ public:
+  explicit SequenceColorFakeCameraSource(const CameraSourceConfig& cfg)
+      : cfg_(cfg),
+        mode_(CameraMode{cfg.width, cfg.height, cfg.fps, cfg.format}),
+        controls_(cfg.controls) {}
+
+  ~SequenceColorFakeCameraSource() override { Stop(); }
+
+  bool Start() override {
+    if (running_.exchange(true)) return true;
+    connected_.store(true);
+    worker_ = std::thread([this]() { Run(); });
+    return true;
+  }
+
+  void Stop() override {
+    if (!running_.exchange(false)) return;
+    if (worker_.joinable()) worker_.join();
+    connected_.store(false);
+  }
+
+  bool IsRunning() const override { return running_.load(); }
+  bool IsConnected() const override { return connected_.load(); }
+  uint32_t camera_id() const override { return cfg_.camera_id; }
+  std::string name() const override { return cfg_.name; }
+  std::string device_id() const override { return cfg_.device_path; }
+  std::string stable_key() const override { return cfg_.stable_key; }
+  std::string usb_port() const override { return cfg_.usb_port; }
+
+  CameraMode CurrentMode() const override {
+    std::lock_guard lk(mu_);
+    return mode_;
+  }
+  CameraMode RequestedMode() const override {
+    std::lock_guard lk(mu_);
+    return mode_;
+  }
+  CameraMode NegotiatedMode() const override {
+    std::lock_guard lk(mu_);
+    return mode_;
+  }
+  bool SetMode(const CameraMode& mode) override {
+    std::lock_guard lk(mu_);
+    mode_ = mode;
+    return true;
+  }
+  std::vector<CameraMode> SupportedModes() const override {
+    std::lock_guard lk(mu_);
+    return {
+        CameraMode{mode_.width, mode_.height, mode_.fps, PixelFormat::kBgra8},
+    };
+  }
+  CameraControls GetControls() const override {
+    std::lock_guard lk(mu_);
+    return controls_;
+  }
+  bool SetControls(const CameraControls& controls) override {
+    std::lock_guard lk(mu_);
+    controls_ = controls;
+    return true;
+  }
+  void SetFrameCallback(FrameCallback cb) override {
+    std::lock_guard lk(cb_mu_);
+    cb_ = std::move(cb);
+  }
+  void SetConnectionCallback(ConnectionCallback cb) override {
+    std::lock_guard lk(cb_mu_);
+    conn_cb_ = std::move(cb);
+  }
+
+ private:
+  void EmitFrame(uint64_t seq, uint8_t b, uint8_t g, uint8_t r) {
+    CameraMode cur;
+    {
+      std::lock_guard lk(mu_);
+      cur = mode_;
+    }
+    const uint32_t stride = cur.width * 4u;
+    auto pixels = std::make_shared<std::vector<uint8_t>>(
+        static_cast<size_t>(stride) * cur.height, 255u);
+    for (size_t off = 0; off + 3u < pixels->size(); off += 4u) {
+      (*pixels)[off + 0u] = b;
+      (*pixels)[off + 1u] = g;
+      (*pixels)[off + 2u] = r;
+      (*pixels)[off + 3u] = 255u;
+    }
+    const int64_t now = steady_now_ns();
+    Frame frame(cfg_.camera_id, /*session_id=*/1u, seq, now, cur.width,
+                cur.height, stride, PixelFormat::kBgra8, std::move(pixels));
+    FrameCallback cb;
+    {
+      std::lock_guard lk(cb_mu_);
+      cb = cb_;
+    }
+    if (cb) cb(std::move(frame));
+  }
+
+  void SleepInterruptibleMs(int ms) {
+    constexpr int kStepMs = 10;
+    for (int elapsed = 0; elapsed < ms && running_.load(); elapsed += kStepMs) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(kStepMs));
+    }
+  }
+
+  void Run() {
+    // Emit Frame 1 (pure RED) -> dispatched to async ml_depth (delay_ms=70),
+    // then Frames 2 and 3 (pure BLUE) while async ml_depth is still running so
+    // latest_frame becomes BLUE before Frame 1's depth finishes. Then pause
+    // until Frame 1's depth completes and emit Frame 4 (pure BLUE) so the
+    // server integrates source_sequence_number=1 while latest_frame is BLUE.
+    EmitFrame(1u, /*b=*/0u, /*g=*/0u, /*r=*/255u);
+    SleepInterruptibleMs(20);
+    if (!running_.load()) return;
+    EmitFrame(2u, /*b=*/255u, /*g=*/0u, /*r=*/0u);
+    SleepInterruptibleMs(20);
+    if (!running_.load()) return;
+    EmitFrame(3u, /*b=*/255u, /*g=*/0u, /*r=*/0u);
+    SleepInterruptibleMs(180);
+    if (!running_.load()) return;
+    EmitFrame(4u, /*b=*/255u, /*g=*/0u, /*r=*/0u);
+    while (running_.load()) {
+      SleepInterruptibleMs(50);
+    }
+  }
+
+  CameraSourceConfig cfg_;
+  mutable std::mutex mu_;
+  CameraMode mode_;
+  CameraControls controls_;
+  mutable std::mutex cb_mu_;
+  FrameCallback cb_;
+  ConnectionCallback conn_cb_;
+  std::atomic<bool> running_{false};
+  std::atomic<bool> connected_{false};
+  std::thread worker_;
+};
+
+TEST(VisionServerTest, AsyncDepthSlamMatchesExactSourceSequenceColorFrame) {
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / "theia_exact_seq_rgb_slam_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  // Persist an async ml_depth stage with target_fps=0.5 (so only Frame 1 is
+  // dispatched) and delay_ms=70 (so Frames 2-4 overwrite latest_frame with
+  // pure BLUE before Frame 1's RED depth map integrates).
+  const auto cfg_path = tmp_dir / "vision_config.json";
+  const nlohmann::json persisted_cfg = {
+      {"schema_version", 1},
+      {"match_lock", false},
+      {"cameras",
+       {{"usb-seq-rgb",
+         {{"stable_key", "usb-seq-rgb"},
+          {"name", "depth-cam"},
+          {"enabled", true},
+          {"requested_mode",
+           {{"width", 320},
+            {"height", 240},
+            {"fps", 30.0},
+            {"format", "Bgra8"}}},
+          {"pipeline_stages",
+           nlohmann::json::array({
+               {{"id", "depth_async"},
+                {"kind", "ml_depth"},
+                {"enabled", true},
+                {"execution_mode", "async"},
+                {"max_result_age_ms", 2000.0},
+                {"target_fps", 0.5},
+                {"config",
+                 {{"runtime", "stub"},
+                  {"output_format", "metric_m"},
+                  {"options",
+                   {{"depth_plane_m", 2.0},
+                    {"depth_width", 16},
+                    {"depth_height", 12},
+                    {"delay_ms", 70}}}}}},
+           })}}}}},
+  };
+  { std::ofstream(cfg_path) << persisted_cfg.dump(2); }
+
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = false;
+  cfg.width = 320;
+  cfg.height = 240;
+  cfg.fps = 30.0;
+  cfg.config_path = cfg_path;
+  cfg.record_dir = tmp_dir / "rec";
+  cfg.models_dir = tmp_dir / "models";
+  cfg.fields_dir = tmp_dir / "fields";
+  cfg.load_persisted_config = true;
+  cfg.nt4_config.enabled = false;
+  cfg.enumerate_devices_fn = []() -> std::vector<CaptureDevice> {
+    return {CaptureDevice{
+        .id = "seq-rgb-cam",
+        .name = "depth-cam",
+        .usb_port = "usb-seq-rgb",
+        .stable_key = "usb-seq-rgb",
+    }};
+  };
+  cfg.camera_source_factory =
+      [](const CameraSourceConfig& scfg) -> std::unique_ptr<CameraSource> {
+    return std::make_unique<SequenceColorFakeCameraSource>(scfg);
+  };
+
+  VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+
+  // Wait until Frame 1's depth has integrated into SLAM while latest_frame is
+  // already Frame 4 (BLUE).
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(8);
+  nlohmann::json st;
+  while (std::chrono::steady_clock::now() < deadline) {
+    st = nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+    if (st["slam"].value("integrated_frames", uint64_t{0}) >= 1u &&
+        st["slam"].value("voxel_count", uint32_t{0}) > 0u &&
+        st["cameras"][0].value("frames_processed", uint64_t{0}) >= 4u) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  ASSERT_GE(st["slam"]["integrated_frames"].get<uint64_t>(), 1u);
+  ASSERT_GT(st["slam"]["voxel_count"].get<uint32_t>(), 0u);
+  EXPECT_GE(st["cameras"][0]["frames_processed"].get<uint64_t>(), 4u);
+
+  const auto cloud_resp = DoHttp(port, "GET", "/api/slam/cloud");
+  ASSERT_EQ(cloud_resp.status, 200);
+  ASSERT_GE(cloud_resp.body.size(), vision::kSlamCloudHeaderBytes);
+  const auto* raw = reinterpret_cast<const uint8_t*>(cloud_resp.body.data());
+  uint32_t point_count = 0;
+  std::memcpy(&point_count, raw + vision::kSlamCloudOffsetPointCount,
+              sizeof(point_count));
+  ASSERT_GT(point_count, 0u);
+  for (uint32_t i = 0; i < point_count; ++i) {
+    const uint8_t* pt = raw + vision::kSlamCloudHeaderBytes +
+                        static_cast<size_t>(i) * vision::kSlamCloudPointBytes;
+    const uint8_t r = pt[vision::kSlamPointOffsetR];
+    const uint8_t g = pt[vision::kSlamPointOffsetG];
+    const uint8_t b = pt[vision::kSlamPointOffsetB];
+    // Points must carry Frame 1's exact RED color, NOT Frame 4's BLUE!
+    EXPECT_GE(r, 200u) << "point " << i << " rgb=(" << int(r) << "," << int(g)
+                       << "," << int(b) << ")";
+    EXPECT_LE(b, 30u) << "point " << i << " rgb=(" << int(r) << "," << int(g)
+                      << "," << int(b) << ")";
+  }
+
+  srv.Stop();
+  std::filesystem::remove_all(tmp_dir);
 }
 
 }  // namespace

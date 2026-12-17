@@ -33,6 +33,21 @@ cc_library(
 )
 
 cc_library(
+    name = "slam_mapper",
+    srcs = ["slam_mapper.cc"],
+    hdrs = ["slam_mapper.hpp"],
+    deps = [
+        ":detector_hdr",
+        ":field_layout",
+        ":frame",
+        ":pose_history",
+        ":time",
+        "@gpu_apriltags//:pose",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_library(
     name = "frame",
     hdrs = ["frame.hpp"],
     deps = [":time"],
@@ -146,14 +161,79 @@ cc_library(
 )
 
 cc_library(
+    name = "ml_backend_hdr",
+    hdrs = ["ml_backend.hpp"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":frame",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_library(
+    name = "ml_postprocess",
+    srcs = ["backends/ml_postprocess.cc"],
+    hdrs = ["backends/ml_postprocess.hpp"],
+    deps = [
+        ":frame",
+        ":ml_backend_hdr",
+        "@nlohmann_json//:json",
+    ],
+)
+
+objc_library(
+    name = "coreml_ml_backend_macos",
+    srcs = ["backends/coreml_ml_backend.mm"],
+    hdrs = ["backends/coreml_ml_backend.hpp"],
+    copts = [
+        "-std=c++23",
+        "-fobjc-arc",
+    ],
+    sdk_frameworks = [
+        "Accelerate",
+        "CoreGraphics",
+        "CoreML",
+        "CoreVideo",
+        "Foundation",
+    ],
+    target_compatible_with = ["@platforms//os:macos"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":frame",
+        ":ml_backend_hdr",
+        ":ml_postprocess",
+        ":time",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_library(
+    name = "coreml_ml_backend_portable",
+    srcs = ["backends/coreml_ml_backend_portable.cc"],
+    hdrs = ["backends/coreml_ml_backend.hpp"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":ml_backend_hdr",
+    ],
+)
+
+cc_library(
     name = "ml_backend",
     srcs = ["backends/ml_stub_backend.cc"],
     hdrs = [
+        "backends/coreml_ml_backend.hpp",
         "backends/ml_stub_backend.hpp",
         "ml_backend.hpp",
     ],
+    implementation_deps = select({
+        "@platforms//os:macos": [":coreml_ml_backend_macos"],
+        "//conditions:default": [":coreml_ml_backend_portable"],
+    }),
     deps = [
         ":frame",
+        ":ml_backend_hdr",
+        ":ml_postprocess",
+        ":time",
         "@nlohmann_json//:json",
     ],
 )
@@ -201,6 +281,20 @@ cc_library(
 )
 
 cc_library(
+    name = "ml_depth_stage",
+    srcs = ["backends/ml_depth_stage.cc"],
+    hdrs = ["backends/ml_depth_stage.hpp"],
+    deps = [
+        ":detector_hdr",
+        ":frame",
+        ":ml_backend",
+        ":ml_postprocess",
+        ":pipeline_stage",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_library(
     name = "pipeline",
     srcs = ["pipeline.cc"],
     hdrs = [
@@ -215,6 +309,7 @@ cc_library(
         ":frame",
         ":gpu_apriltag_backend",
         ":ml_backend",
+        ":ml_depth_stage",
         ":ml_object_stage",
         ":pipeline_stage",
         ":time",
@@ -437,6 +532,66 @@ cc_test(
         ":circles_grid_detector",
         "@googletest//:gtest_main",
         "@gpu_apriltags//:pose",
+    ],
+)
+
+cc_test(
+    name = "ml_pipeline_test",
+    size = "small",
+    srcs = ["tests/ml_pipeline_test.cc"],
+    deps = [
+        ":detector_hdr",
+        ":field_layout",
+        ":frame",
+        ":ml_backend",
+        ":ml_depth_stage",
+        ":ml_object_stage",
+        ":ml_postprocess",
+        ":persistence",
+        ":pipeline",
+        ":pipeline_stage",
+        ":time",
+        "@googletest//:gtest_main",
+        "@gpu_apriltags//:pose",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_test(
+    name = "slam_mapper_test",
+    size = "small",
+    srcs = ["tests/slam_mapper_test.cc"],
+    deps = [
+        ":field_layout",
+        ":frame",
+        ":slam_mapper",
+        ":time",
+        "@googletest//:gtest_main",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_test(
+    name = "metal_field_renderer_test",
+    size = "small",
+    srcs = ["tests/metal_field_renderer_test.cc"],
+    data = [
+        "data/2026-rebuilt-andymark.json",
+        "data/2026-rebuilt-welded.json",
+    ],
+    deps = [
+        ":detector_hdr",
+        ":field_layout",
+        ":frame",
+        ":ml_backend",
+        ":pipeline",
+        ":slam_mapper",
+        ":time",
+        "//core/capture",
+        "//core/capture:gltf_loader",
+        "//core/capture:metal_field_renderer",
+        "@googletest//:gtest_main",
+        "@nlohmann_json//:json",
     ],
 )
 

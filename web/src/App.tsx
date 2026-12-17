@@ -14,7 +14,11 @@ import {
   type ActivePage,
   type MatchLockAttemptResult,
 } from './components/TrustSafetyHeader';
-import {useVisionSnapshot, useVisionStore} from './store/visionStore';
+import {
+  DEFAULT_OVERLAY_OPTIONS,
+  useVisionSnapshot,
+  useVisionStore,
+} from './store/visionStore';
 import type {
   CalibrationImportFormat,
   CalibrationIoFormat,
@@ -94,14 +98,9 @@ export function App() {
   const [saving, setSaving] = useState(false);
   const [recVersion, setRecVersion] = useState(0);
   const [announcement, setAnnouncement] = useState('');
-  const [overlays, setOverlays] = useState<OverlayOptions>({
-    showQuads: true,
-    showCornerIndices: false,
-    showTagIds: true,
-    showRejected: true,
-    showObjects: true,
-    showCrosshair: true,
-  });
+  const [overlays, setOverlays] = useState<OverlayOptions>(() => ({
+    ...DEFAULT_OVERLAY_OPTIONS,
+  }));
 
   // Start transport once on mount
   useEffect(() => {
@@ -452,6 +451,59 @@ export function App() {
     [store],
   );
 
+  const handleRefreshModels = useCallback(async () => {
+    const caps = await store.refreshModels();
+    if (caps) {
+      setAnnouncement(`Refreshed ML models (${caps.models.length} available).`);
+    }
+    return caps;
+  }, [store]);
+
+  const handleUploadModel = useCallback(
+    async (file: File) => {
+      const res = await store.uploadModel(file);
+      if (res?.model) {
+        setAnnouncement(`Uploaded ML model ${res.model.name}.`);
+      }
+      return res;
+    },
+    [store],
+  );
+
+  const handleSelectFieldMesh = useCallback(
+    async (mesh: string) => {
+      const res = await store.selectFieldMesh(mesh);
+      if (res) {
+        setAnnouncement(
+          res.active_mesh
+            ? `Selected 3D field model ${res.active_mesh}.`
+            : 'Selected built-in procedural 3D field.',
+        );
+      }
+      return res;
+    },
+    [store],
+  );
+
+  const handleUploadFieldMesh = useCallback(
+    async (file: File) => {
+      const res = await store.uploadFieldMesh(file, true);
+      if (res?.mesh) {
+        setAnnouncement(`Uploaded 3D field model ${res.mesh.name}.`);
+      }
+      return res;
+    },
+    [store],
+  );
+
+  const handleRefreshFieldMeshes = useCallback(async () => {
+    const res = await store.refreshFieldMeshes();
+    if (res) {
+      setAnnouncement(`Refreshed 3D field models (${res.meshes.length} available).`);
+    }
+    return res;
+  }, [store]);
+
   const isLocked = ui.isMatchLocked;
 
   return (
@@ -537,10 +589,13 @@ export function App() {
             onCalibrateDeleteSample={handleDeleteCalibrationSample}
             onCalibrateExportJson={handleExportCalibrationJson}
             onCalibrateImportJson={handleImportCalibrationJson}
+            onRefreshModels={handleRefreshModels}
+            onUploadModel={handleUploadModel}
           />
         ) : activePage === 'field' || activePage === 'match' ? (
           <FieldFusionView
             matchView={activePage === 'match'}
+            disabled={isLocked}
             snapshot={snapshot}
             store={store}
             selectedCameraKey={selectedCamera?.stable_key ?? null}
@@ -562,6 +617,10 @@ export function App() {
             onUpdateTalos={handleUpdateTalos}
             onUpdateFusion={handleUpdateFusion}
             onSetFieldLayout={handleSetFieldLayout}
+            onSelectFieldMesh={handleSelectFieldMesh}
+            onUploadFieldMesh={handleUploadFieldMesh}
+            onRefreshFieldMeshes={handleRefreshFieldMeshes}
+            getLastError={getLastError}
             onSwitchTransport={handleSwitchTransport}
             onTriggerFault={handleTriggerFault}
           />

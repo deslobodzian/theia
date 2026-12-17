@@ -1,5 +1,6 @@
 import type {ReactNode} from 'react';
 import {
+  isCameraPoseCapable,
   MS_PER_S,
   STALE_FRAME_THRESHOLD_MS,
   type CameraState,
@@ -71,6 +72,8 @@ export function getPoseTrustDisplay(trust: PoseTrust): {
       return {label: 'HIGH AMBIGUITY', severity: 'warn'};
     case 'uncalibrated':
       return {label: 'UNCALIBRATED', severity: 'fault'};
+    case 'no_apriltag':
+      return {label: 'ML / NON-POSE', severity: 'neutral'};
     case 'invalid':
     default:
       return {label: 'NO POSE', severity: 'neutral'};
@@ -109,10 +112,11 @@ export function getCameraStatusDisplay(
   if (cam.os_fault === 'unknown' || cam.status === 'unknown') {
     return {label: 'UNKNOWN', severity: 'warn'};
   }
-  if (cam.extrinsics_valid === false || cam.extrinsics === null) {
+  const poseCapable = isCameraPoseCapable(cam);
+  if (poseCapable && (cam.extrinsics_valid === false || cam.extrinsics === null)) {
     return {label: 'INVALID EXTRINSICS', severity: 'fault'};
   }
-  if (!cam.calibrated_for_resolution) {
+  if (poseCapable && !cam.calibrated_for_resolution) {
     return {label: 'UNCALIBRATED', severity: 'warn'};
   }
   if (
@@ -218,41 +222,45 @@ export function collectCameraAlerts(
     });
   }
 
-  if (!cam.calibrated_for_resolution) {
-    const resKey = `${cam.negotiated_mode.width || cam.requested_mode.width}x${cam.negotiated_mode.height || cam.requested_mode.height}`;
-    alerts.push({
-      id: 'uncalibrated',
-      severity: 'fault',
-      title: `No Calibration for Active Resolution (${resKey})`,
-      detail: `3D pose estimation is suppressed for "${cam.name}" at ${resKey}. Switch back to a calibrated resolution or run Guided Calibration in the Calibration tab.`,
-    });
-  } else {
-    const resKey = `${cam.negotiated_mode.width || cam.requested_mode.width}x${cam.negotiated_mode.height || cam.requested_mode.height}`;
-    const activeCal = cam.calibrations?.[resKey];
-    if (
-      activeCal &&
-      (activeCal.quality_label === 'Unknown' ||
-        !Number.isFinite(activeCal.reproj_error_px) ||
-        activeCal.reproj_error_px < 0)
-    ) {
+  const poseCapable = isCameraPoseCapable(cam);
+
+  if (poseCapable) {
+    if (!cam.calibrated_for_resolution) {
+      const resKey = `${cam.negotiated_mode.width || cam.requested_mode.width}x${cam.negotiated_mode.height || cam.requested_mode.height}`;
       alerts.push({
-        id: 'calibration_unknown_rms',
-        severity: 'warn',
-        title: `Imported Calibration RMS Unknown (${resKey})`,
-        detail: `The active calibration for "${cam.name}" at ${resKey} was imported without a reprojection RMS error. Verify pose accuracy on a known target before competition.`,
+        id: 'uncalibrated',
+        severity: 'fault',
+        title: `No Calibration for Active Resolution (${resKey})`,
+        detail: `3D pose estimation is suppressed for "${cam.name}" at ${resKey}. Switch back to a calibrated resolution or run Guided Calibration in the Calibration tab.`,
+      });
+    } else {
+      const resKey = `${cam.negotiated_mode.width || cam.requested_mode.width}x${cam.negotiated_mode.height || cam.requested_mode.height}`;
+      const activeCal = cam.calibrations?.[resKey];
+      if (
+        activeCal &&
+        (activeCal.quality_label === 'Unknown' ||
+          !Number.isFinite(activeCal.reproj_error_px) ||
+          activeCal.reproj_error_px < 0)
+      ) {
+        alerts.push({
+          id: 'calibration_unknown_rms',
+          severity: 'warn',
+          title: `Imported Calibration RMS Unknown (${resKey})`,
+          detail: `The active calibration for "${cam.name}" at ${resKey} was imported without a reprojection RMS error. Verify pose accuracy on a known target before competition.`,
+        });
+      }
+    }
+
+    if (cam.extrinsics_valid === false || cam.extrinsics === null) {
+      alerts.push({
+        id: 'extrinsics_invalid',
+        severity: 'fault',
+        title: 'Invalid Saved Camera Extrinsics',
+        detail: cam.extrinsics_error
+          ? `Invalid saved camera extrinsics (${cam.extrinsics_error}) — pose publishing blocked until fixed in Transform tab.`
+          : 'Invalid saved camera extrinsics — pose publishing blocked until fixed in Transform tab.',
       });
     }
-  }
-
-  if (cam.extrinsics_valid === false || cam.extrinsics === null) {
-    alerts.push({
-      id: 'extrinsics_invalid',
-      severity: 'fault',
-      title: 'Invalid Saved Camera Extrinsics',
-      detail: cam.extrinsics_error
-        ? `Invalid saved camera extrinsics (${cam.extrinsics_error}) — pose publishing blocked until fixed in Transform tab.`
-        : 'Invalid saved camera extrinsics — pose publishing blocked until fixed in Transform tab.',
-    });
   }
 
   if (cam.mode_mismatch || cam.fps_degraded) {

@@ -1,10 +1,14 @@
 import {describe, expect, it, vi} from 'vitest';
-import {computeCovarianceEllipse, renderFieldCanvas} from './fieldCanvas';
+import {
+  classifySlamCellRgba,
+  computeCovarianceEllipse,
+  renderFieldCanvas,
+} from './fieldCanvas';
 import {
   hasBundledFieldGraphic,
   resolveFieldGraphicCrop,
 } from './fieldImages';
-import type {CameraState, FieldSpec, FusionState} from '../types';
+import type {CameraState, FieldSpec, FusionState, SlamGridData} from '../types';
 
 function makeField(overrides: Partial<FieldSpec> = {}): FieldSpec {
   return {
@@ -472,5 +476,85 @@ describe('fieldCanvas 2027 center-origin, legacy blue-wall, and bundled field gr
 
     // Background fill uses logical 900x500, not physical 1800x1000
     expect(filledRects[0]).toEqual({w: 900, h: 500});
+  });
+
+  it('renders 2D SLAM occupancy costmap cells + robot trail in field mode and local 8m x 8m grid in local_camera mode', () => {
+    expect(classifySlamCellRgba(0, true)).toBeNull();
+    expect(classifySlamCellRgba(128, true)).toBeNull();
+    const freeDark = classifySlamCellRgba(30, true);
+    const occDark = classifySlamCellRgba(240, true);
+    expect(freeDark).not.toBeNull();
+    expect(occDark).not.toBeNull();
+    expect(freeDark![1]).toBeGreaterThan(freeDark![0]); // Emerald/cyan free tint
+    expect(occDark![0]).toBeGreaterThan(occDark![2]); // Warm amber/red obstacle tint
+
+    const gridField: SlamGridData = {
+      version: 3,
+      active: true,
+      frame_mode: 'field',
+      scale_method: 'apriltag',
+      scale_confidence: 0.92,
+      scale_factor: 1,
+      scale_shift: 0,
+      origin_x_m: -8.0,
+      origin_y_m: -4.0,
+      resolution_m: 1.0,
+      width: 16,
+      height: 8,
+      occupied_cells: 2,
+      voxel_count: 20,
+      integrated_frames: 5,
+      trail: [
+        [-2.0, 0.0, 0],
+        [-1.0, 0.5, 0.2],
+        [0.0, 1.0, 0.3],
+      ],
+      cells: new Uint8Array(16 * 8),
+    };
+    gridField.cells[2 * 16 + 4] = 25; // Free cell
+    gridField.cells[5 * 16 + 10] = 240; // Occupied obstacle cell
+    gridField.cells[5 * 16 + 11] = 200; // Occupied obstacle cell
+
+    const mockOff = makeMockCtx(900, 500);
+    const fillRectOff = vi.spyOn(mockOff.ctx, 'fillRect');
+    renderFieldCanvas(mockOff.ctx, makeField(), makeFusion(), [], 1000, {
+      showFieldGraphic: false,
+      showSlamCostmap: false,
+      slamGrid: gridField,
+    });
+    const baseFillCount = fillRectOff.mock.calls.length;
+
+    const mockOn = makeMockCtx(900, 500);
+    const fillRectOn = vi.spyOn(mockOn.ctx, 'fillRect');
+    const strokeOn = vi.spyOn(mockOn.ctx, 'stroke');
+    renderFieldCanvas(mockOn.ctx, makeField(), makeFusion(), [], 1000, {
+      showFieldGraphic: false,
+      showSlamCostmap: true,
+      slamGrid: gridField,
+    });
+    // 3 non-neutral cells rendered via fillRect fallback + trail stroke
+    expect(fillRectOn.mock.calls.length).toBe(baseFillCount + 3);
+    expect(strokeOn.mock.calls.length).toBeGreaterThan(0);
+
+    // Local camera fallback renders 8m x 8m inset label & cells cleanly
+    const gridLocal: SlamGridData = {
+      ...gridField,
+      frame_mode: 'local_camera',
+      origin_x_m: -1.0,
+      origin_y_m: -4.0,
+      width: 8,
+      height: 8,
+      trail: [],
+      cells: new Uint8Array(64).fill(230, 10, 14),
+    };
+    const mockLocal = makeMockCtx(900, 500);
+    renderFieldCanvas(mockLocal.ctx, makeField(), makeFusion({valid: false}), [], 1000, {
+      showFieldGraphic: false,
+      showSlamCostmap: true,
+      slamGrid: gridLocal,
+    });
+    expect(mockLocal.texts.some((t) => t.text.includes('LOCAL CAMERA MAP (8m × 8m)'))).toBe(
+      true,
+    );
   });
 });

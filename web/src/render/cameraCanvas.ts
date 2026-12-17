@@ -13,11 +13,13 @@ import {
   DEG_TO_RAD,
   getCameraDisplayRotationDeg,
   HIGH_AMBIGUITY_RATIO_THRESHOLD,
+  isCameraPoseCapable,
   isCameraUpsideDown,
   MS_PER_S,
   STALE_FRAME_THRESHOLD_MS,
   type CameraDisplayRotation,
   type CameraState,
+  type DepthMapResult,
   type FrameResult,
   type OverlayOptions,
   type TagDetection,
@@ -71,6 +73,269 @@ const IDENTIFY_PULSE_BASE_ALPHA = 0.55;
 const IDENTIFY_PULSE_AMP_ALPHA = 0.45;
 const IDENTIFY_PULSE_RAD_PER_MS = 0.012;
 const TAG_HIT_PADDING_PX = 14; // Generous touch radius around tag quads for canvas click hit-testing
+
+// Translucent Turbo depth heatmap overlay & object keypoint marker constants.
+const DEPTH_HEATMAP_ALPHA = 0.48;
+const DEPTH_LUT_ENTRIES = 256;
+const DEPTH_LUT_STRIDE = 3;
+const DEPTH_STATS_PILL_INSET_X_PX = 12;
+const DEPTH_STATS_PILL_INSET_Y_PX = 16;
+const OBJECT_BOX_HALO_EXTRA_PX = 2.0;
+const OBJECT_KEYPOINT_HALO_RADIUS_COMPACT_PX = 3.0;
+const OBJECT_KEYPOINT_HALO_RADIUS_DETAIL_PX = 4.4;
+const OBJECT_KEYPOINT_DOT_RADIUS_COMPACT_PX = 1.8;
+const OBJECT_KEYPOINT_DOT_RADIUS_DETAIL_PX = 2.8;
+
+/**
+ * Precomputed 256-entry Google Research Turbo colormap LUT (Anton Mikhailov, 2019).
+ * Maps preview_grid uint8 [0 = farthest .. 255 = nearest] smoothly from deep indigo
+ * through cyan/green/yellow to warm orange/red with zero per-frame allocations.
+ */
+const TURBO_RGB_LUT: Uint8Array = (() => {
+  const lut = new Uint8Array(DEPTH_LUT_ENTRIES * DEPTH_LUT_STRIDE);
+  for (let i = 0; i < DEPTH_LUT_ENTRIES; i++) {
+    const x = i / (DEPTH_LUT_ENTRIES - 1);
+    const r =
+      0.13572138 +
+      x *
+        (4.6153926 +
+          x *
+            (-42.66032258 +
+              x * (132.13108234 + x * (-152.94239396 + x * 59.28637943))));
+    const g =
+      0.09140261 +
+      x *
+        (2.19418839 +
+          x *
+            (4.84296658 +
+              x * (-14.18503333 + x * (4.27729857 + x * 2.82956604))));
+    const b =
+      0.1066733 +
+      x *
+        (12.64194608 +
+          x *
+            (-60.58204836 +
+              x * (110.36276771 + x * (-89.90310912 + x * 27.34824973))));
+    const off = i * DEPTH_LUT_STRIDE;
+    lut[off] = Math.max(0, Math.min(255, Math.round(r * 255)));
+    lut[off + 1] = Math.max(0, Math.min(255, Math.round(g * 255)));
+    lut[off + 2] = Math.max(0, Math.min(255, Math.round(b * 255)));
+  }
+  return lut;
+})();
+
+export function sampleTurboRgb(value: number): [number, number, number] {
+  const clamped = Number.isFinite(value)
+    ? Math.max(0, Math.min(DEPTH_LUT_ENTRIES - 1, Math.round(value)))
+    : 0;
+  const off = clamped * DEPTH_LUT_STRIDE;
+  return [TURBO_RGB_LUT[off], TURBO_RGB_LUT[off + 1], TURBO_RGB_LUT[off + 2]];
+}
+
+// Reusable module-level offscreen canvas for smooth bilinear Turbo depth heatmaps.
+let depthScratchCanvas: HTMLCanvasElement | null = null;
+let depthScratchCtx: CanvasRenderingContext2D | null = null;
+let depthScratchImageData: ImageData | null = null;
+let depthScratchWidth = 0;
+let depthScratchHeight = 0;
+let depthScratchLastGrid: readonly number[] | null = null;
+
+function syncDepthScratchCanvas(
+  grid: readonly number[],
+  w: number,
+  h: number,
+): HTMLCanvasElement | null {
+  if (typeof document === 'undefined' || w <= 0 || h <= 0 || grid.length < w * h) {
+    return null;
+  }
+  if (!depthScratchCanvas) {
+    depthScratchCanvas = document.createElement('canvas');
+    depthScratchCtx = depthScratchCanvas.getContext('2d');
+  }
+  const sc = depthScratchCanvas;
+  const sctx = depthScratchCtx;
+  if (!sc || !sctx) return null;
+
+  if (sc.width !== w || sc.height !== h || depthScratchWidth !== w || depthScratchHeight !== h) {
+    sc.width = w;
+    sc.height = h;
+    depthScratchWidth = w;
+    depthScratchHeight = h;
+    depthScratchImageData = sctx.createImageData(w, h);
+    depthScratchLastGrid = null;
+  }
+  if (!depthScratchImageData) {
+    depthScratchImageData = sctx.createImageData(w, h);
+  }
+  if (depthScratchLastGrid !== grid) {
+    const dst = depthScratchImageData.data;
+    const total = w * h;
+    for (let i = 0, j = 0; i < total; i++, j += RGBA_CHANNELS) {
+      const v = grid[i];
+      const idx =
+        typeof v === 'number' && Number.isFinite(v)
+          ? Math.max(0, Math.min(DEPTH_LUT_ENTRIES - 1, Math.round(v)))
+          : 0;
+      const off = idx * DEPTH_LUT_STRIDE;
+      dst[j] = TURBO_RGB_LUT[off];
+      dst[j + 1] = TURBO_RGB_LUT[off + 1];
+      dst[j + 2] = TURBO_RGB_LUT[off + 2];
+      dst[j + 3] = GRAY8_ALPHA_OPAQUE;
+    }
+    sctx.putImageData(depthScratchImageData, 0, 0);
+    depthScratchLastGrid = grid;
+  }
+  return sc;
+}
+
+function formatDepthUnitLabel(unit: string): string {
+  const norm = unit.trim().toLowerCase();
+  if (norm === 'm' || norm === 'meters' || norm === 'metric_m') return 'm';
+  if (norm === 'inverse_depth') return 'inv';
+  if (norm === 'relative') return 'rel';
+  return unit.trim() || 'rel';
+}
+
+export function formatDepthStatsLabel(
+  depth: DepthMapResult,
+  frameSequence: number,
+): string {
+  const unitLabel = formatDepthUnitLabel(depth.unit);
+  const centerStr = Number.isFinite(depth.center_value)
+    ? depth.center_value.toFixed(2)
+    : '—';
+  const minStr = Number.isFinite(depth.min_value)
+    ? depth.min_value.toFixed(2)
+    : '—';
+  const maxStr = Number.isFinite(depth.max_value)
+    ? depth.max_value.toFixed(2)
+    : '—';
+  const lagFrames =
+    depth.source_sequence > 0 && frameSequence > depth.source_sequence
+      ? frameSequence - depth.source_sequence
+      : 0;
+  const lagSuffix = lagFrames > 0 ? ` · Δ${lagFrames}f` : '';
+  return `DEPTH ${centerStr} ${unitLabel} (${minStr}–${maxStr} ${unitLabel})${lagSuffix}`;
+}
+
+/**
+ * Resolves normalized `[x, y, w, h]` valid camera ROI inside a depth map (un-letterboxing).
+ * Falls back to full frame `[0, 0, 1, 1]` when omitted or degenerate.
+ */
+export function resolveDepthValidRoi(
+  depth: Pick<DepthMapResult, 'valid_roi'> | null | undefined,
+): [number, number, number, number] {
+  const roi = depth?.valid_roi;
+  if (
+    Array.isArray(roi) &&
+    roi.length === 4 &&
+    roi.every((v) => typeof v === 'number' && Number.isFinite(v))
+  ) {
+    const rx = Math.max(0, Math.min(1, roi[0]));
+    const ry = Math.max(0, Math.min(1, roi[1]));
+    const rw = Math.max(0, Math.min(1 - rx, roi[2]));
+    const rh = Math.max(0, Math.min(1 - ry, roi[3]));
+    if (rw > 0 && rh > 0) {
+      return [rx, ry, rw, rh];
+    }
+  }
+  return [0, 0, 1, 1];
+}
+
+function drawDepthHeatmapOverlay(
+  ctx: CanvasRenderingContext2D,
+  depth: DepthMapResult,
+  videoRect: Rect,
+  rotDeg: CameraDisplayRotation,
+): void {
+  const grid = depth.preview_grid;
+  const gw = depth.preview_width;
+  const gh = depth.preview_height;
+  if (!grid || gw <= 0 || gh <= 0 || grid.length < gw * gh) return;
+
+  const [rx, ry, rw, rh] = resolveDepthValidRoi(depth);
+  const vcx = videoRect.x + videoRect.w * 0.5;
+  const vcy = videoRect.y + videoRect.h * 0.5;
+  const drawW = rotDeg === 90 || rotDeg === 270 ? videoRect.h : videoRect.w;
+  const drawH = rotDeg === 90 || rotDeg === 270 ? videoRect.w : videoRect.h;
+  const originX = vcx - drawW * 0.5;
+  const originY = vcy - drawH * 0.5;
+
+  const scratch = syncDepthScratchCanvas(grid, gw, gh);
+  ctx.save();
+  if (rotDeg !== 0) {
+    ctx.translate(vcx, vcy);
+    ctx.rotate(rotDeg * DEG_TO_RAD);
+    ctx.translate(-vcx, -vcy);
+  }
+  ctx.globalAlpha = DEPTH_HEATMAP_ALPHA;
+  if (scratch) {
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(
+      scratch,
+      rx * gw,
+      ry * gh,
+      rw * gw,
+      rh * gh,
+      originX,
+      originY,
+      drawW,
+      drawH,
+    );
+  } else {
+    // Headless / non-DOM canvas fallback (exact valid_roi crop, rotation & Turbo colors)
+    const xStart = Math.max(0, Math.floor(rx * gw));
+    const xEnd = Math.min(gw, Math.ceil((rx + rw) * gw));
+    const yStart = Math.max(0, Math.floor(ry * gh));
+    const yEnd = Math.min(gh, Math.ceil((ry + rh) * gh));
+    for (let gy = yStart; gy < yEnd; gy++) {
+      const v0 = Math.max(0, (gy / gh - ry) / rh);
+      const v1 = Math.min(1, ((gy + 1) / gh - ry) / rh);
+      if (v1 <= v0) continue;
+      const y = originY + v0 * drawH;
+      const cellH = (v1 - v0) * drawH;
+      for (let gx = xStart; gx < xEnd; gx++) {
+        const u0 = Math.max(0, (gx / gw - rx) / rw);
+        const u1 = Math.min(1, ((gx + 1) / gw - rx) / rw);
+        if (u1 <= u0) continue;
+        const x = originX + u0 * drawW;
+        const cellW = (u1 - u0) * drawW;
+        const [r, g, b] = sampleTurboRgb(grid[gy * gw + gx]);
+        ctx.fillStyle = `rgb(${r}, ${g}, ${b})`;
+        ctx.fillRect(x, y, cellW + 0.5, cellH + 0.5);
+      }
+    }
+  }
+  ctx.restore();
+}
+
+function drawDepthStatsPill(
+  ctx: CanvasRenderingContext2D,
+  depth: DepthMapResult,
+  frameSequence: number,
+  videoRect: Rect,
+): void {
+  const text = formatDepthStatsLabel(depth, frameSequence);
+  const fontSize = 11;
+  ctx.save();
+  ctx.font = `700 ${fontSize}px ${MONO_FONT}`;
+  const textW = ctx.measureText(text).width;
+  const padX = Math.max(5, Math.round(fontSize * 0.5));
+  const pillHalfW = Math.ceil(textW + padX * 2) * 0.5;
+  drawPill(
+    ctx,
+    text,
+    videoRect.x + DEPTH_STATS_PILL_INSET_X_PX + pillHalfW,
+    videoRect.y + videoRect.h - DEPTH_STATS_PILL_INSET_Y_PX,
+    'rgba(14, 19, 25, 0.88)',
+    '#FFFFFF',
+    '#38BDF8',
+    fontSize,
+    MONO_FONT,
+    videoRect,
+  );
+  ctx.restore();
+}
 
 // Live checkerboard calibration lattice overlay palette & sizing (row-by-row rainbow coding).
 const CHECKERBOARD_ROW_COLORS: readonly string[] = [
@@ -1351,6 +1616,18 @@ export function renderCameraCanvas(
   const hasBlockingOfflineFault =
     isDisabled || isPermissionDenied || isDeviceInUse || isDisconnected || isOpenFailed;
 
+  // 1.5. Smooth translucent Turbo depth heatmap overlay (beneath detections/tags)
+  if (
+    options.showDepth &&
+    !isCalibrating &&
+    !hasBlockingOfflineFault &&
+    result?.depth?.valid &&
+    result.depth.preview_grid &&
+    result.depth.preview_grid.length > 0
+  ) {
+    drawDepthHeatmapOverlay(ctx, result.depth, videoRect, rotDeg);
+  }
+
   // 2. Optical center crosshair reticle (detail view, hidden during active calibration or offline faults)
   if (options.showCrosshair && !compact && !isCalibrating && !hasBlockingOfflineFault) {
     const cx = videoRect.x + videoRect.w * 0.5;
@@ -1375,7 +1652,7 @@ export function renderCameraCanvas(
     ctx.restore();
   }
 
-  // 3. Generic 2D object overlays (suppressed during active calibration or offline faults)
+  // 3. Generic 2D object & keypoint overlays (suppressed during active calibration or offline faults)
   if (
     options.showObjects &&
     !isCalibrating &&
@@ -1383,6 +1660,13 @@ export function renderCameraCanvas(
     result &&
     result.objects.length > 0
   ) {
+    const placedObjectRects: Rect[] = [];
+    const kpHaloR = compact
+      ? OBJECT_KEYPOINT_HALO_RADIUS_COMPACT_PX
+      : OBJECT_KEYPOINT_HALO_RADIUS_DETAIL_PX;
+    const kpDotR = compact
+      ? OBJECT_KEYPOINT_DOT_RADIUS_COMPACT_PX
+      : OBJECT_KEYPOINT_DOT_RADIUS_DETAIL_PX;
     ctx.save();
     for (const obj of result.objects) {
       const [bx, by, bw, bh] = obj.bbox_px;
@@ -1399,10 +1683,38 @@ export function renderCameraCanvas(
       const y = Math.min(p1.y, p2.y);
       const w = Math.abs(p2.x - p1.x);
       const h = Math.abs(p2.y - p1.y);
+      const strokeW = compact ? 1.8 : 2.2;
+      drawRoundedRect(ctx, x, y, w, h, 4);
+      ctx.strokeStyle = 'rgba(14, 19, 25, 0.85)';
+      ctx.lineWidth = strokeW + OBJECT_BOX_HALO_EXTRA_PX;
+      ctx.stroke();
       drawRoundedRect(ctx, x, y, w, h, 4);
       ctx.strokeStyle = '#60A5FA';
-      ctx.lineWidth = 2;
+      ctx.lineWidth = strokeW;
       ctx.stroke();
+
+      if (obj.points_px.length > 0) {
+        for (const pt of obj.points_px) {
+          if (
+            !Array.isArray(pt) ||
+            pt.length < 2 ||
+            !Number.isFinite(pt[0]) ||
+            !Number.isFinite(pt[1])
+          ) {
+            continue;
+          }
+          const kp = sourcePointToCanvasPoint(pt[0], pt[1], srcW, srcH, videoRect, rotDeg);
+          ctx.beginPath();
+          ctx.arc(kp.x, kp.y, kpHaloR, 0, Math.PI * 2);
+          ctx.fillStyle = '#11161D';
+          ctx.fill();
+          ctx.beginPath();
+          ctx.arc(kp.x, kp.y, kpDotR, 0, Math.PI * 2);
+          ctx.fillStyle = '#38BDF8';
+          ctx.fill();
+        }
+      }
+
       if (!compact) {
         drawPill(
           ctx,
@@ -1411,10 +1723,11 @@ export function renderCameraCanvas(
           Math.max(videoRect.y + 14, y - 12),
           'rgba(0, 95, 204, 0.90)',
           '#FFFFFF',
-          null,
+          '#93C5FD',
           11,
           SANS_FONT,
           videoRect,
+          placedObjectRects,
         );
       }
     }
@@ -1446,6 +1759,18 @@ export function renderCameraCanvas(
         isCalibrating,
       );
     }
+  }
+
+  // 4.5. Depth stats pill (detail view, bottom-left inside videoRect)
+  if (
+    options.showDepth &&
+    !compact &&
+    !isCalibrating &&
+    !hasBlockingOfflineFault &&
+    !isStale &&
+    result?.depth?.valid
+  ) {
+    drawDepthStatsPill(ctx, result.depth, result.sequence, videoRect);
   }
 
   // 5. Guided 3x3 calibration coverage grid & live checkerboard lattice overlay
@@ -1548,6 +1873,8 @@ export function renderCameraCanvas(
   }
 
   // 7. Persistent non-blocking warning ribbons for degraded live states
+  const poseCapable =
+    isCameraPoseCapable(cameraState) && result?.pose_trust !== 'no_apriltag';
   const calibrated =
     cameraState?.calibrated_for_resolution ??
     cameraBuffer?.calibratedForResolution ??
@@ -1556,6 +1883,7 @@ export function renderCameraCanvas(
   let topRibbonY = videoRect.y + (compact ? 14 : 20);
 
   if (
+    poseCapable &&
     !isCalibrating &&
     !isDisabled &&
     !isDisconnected &&

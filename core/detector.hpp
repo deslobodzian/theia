@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -8,6 +9,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -81,6 +83,50 @@ struct PoseEstimateResult {
   bool used_imu_prior{false};
 };
 
+struct DepthMapResult {
+  bool valid{false};
+  std::string stage_id;
+  std::string runtime;
+  uint64_t source_sequence_number{0};
+  int64_t source_capture_time_ns{0};
+  double infer_time_us{0.0};
+  uint32_t width{0};
+  uint32_t height{0};
+  // "inverse_depth", "meters", or "relative"
+  std::string unit{"relative"};
+  float min_value{0.0f};
+  float max_value{0.0f};
+  float center_value{0.0f};
+  float p10_value{0.0f};
+  float p50_value{0.0f};
+  float p90_value{0.0f};
+  // Full-resolution row-major float32 depth values shared across copies.
+  std::shared_ptr<const std::vector<float>> values;
+  // Normalized [x, y, w, h] active image region inside the depth map
+  // (un-letterboxing ROI in [0, 1]; [0, 0, 1, 1] when unpadded/stretched).
+  double valid_roi_x{0.0};
+  double valid_roi_y{0.0};
+  double valid_roi_w{1.0};
+  double valid_roi_h{1.0};
+  uint32_t preview_width{0};
+  uint32_t preview_height{0};
+  // Compact row-major uint8 heatmap [0..255] (255 = nearest, 0 = farthest).
+  std::vector<uint8_t> preview_grid;
+};
+
+struct StageExecutionTelemetry {
+  std::string stage_id;
+  std::string kind;
+  std::string execution_mode{"sync"};
+  bool success{true};
+  std::string error;
+  double process_us{0.0};
+  double actual_fps{0.0};
+  uint64_t source_sequence_number{0};
+  int64_t source_capture_time_ns{0};
+  uint32_t output_count{0};
+};
+
 struct FrameResult {
   uint32_t camera_id{0};
   std::string camera_name{"camera"};
@@ -99,7 +145,7 @@ struct FrameResult {
   std::vector<int32_t> unknown_tag_ids;
   bool is_single_tag{false};
   // One of: "multi_tag", "single_tag_low_trust", "high_ambiguity",
-  // "uncalibrated", "invalid".
+  // "uncalibrated", "no_apriltag", "invalid".
   std::string pose_trust{"invalid"};
   bool high_ambiguity_warning{false};
   bool calibrated_for_resolution{true};
@@ -107,6 +153,10 @@ struct FrameResult {
   std::vector<TagDetection> tags;
   std::vector<GenericDetection> objects;
   PoseEstimateResult pose;
+  // Optional dense monocular depth map from an enabled ml_depth stage.
+  std::optional<DepthMapResult> depth;
+  // Per-stage execution latency, mode, error, and time-sync telemetry.
+  std::vector<StageExecutionTelemetry> stage_results;
 
   nlohmann::json ToJson() const;
 };
@@ -199,10 +249,39 @@ class PipelineStage;
 
 inline constexpr size_t kMaxPipelineStages = 16;
 
+// Async stage cache expiration defaults and validation bounds (milliseconds).
+inline constexpr double kDefaultStageMaxResultAgeMs = 1000.0;
+inline constexpr double kMinStageMaxResultAgeMs = 10.0;
+inline constexpr double kMaxStageMaxResultAgeMs = 60'000.0;
+// Per-stage rate limiting bounds (Hz; 0.0 = unlimited / full camera FPS).
+inline constexpr double kDefaultStageTargetFps = 0.0;
+inline constexpr double kMinStageTargetFps = 0.0;
+inline constexpr double kMaxStageTargetFps = 240.0;
+
+inline bool IsValidStageExecutionMode(std::string_view mode) noexcept {
+  return mode == "sync" || mode == "async";
+}
+
+inline bool IsValidStageMaxResultAgeMs(double age_ms) noexcept {
+  return std::isfinite(age_ms) && age_ms >= kMinStageMaxResultAgeMs &&
+         age_ms <= kMaxStageMaxResultAgeMs;
+}
+
+inline bool IsValidStageTargetFps(double target_fps) noexcept {
+  return std::isfinite(target_fps) && target_fps >= kMinStageTargetFps &&
+         target_fps <= kMaxStageTargetFps;
+}
+
 struct PipelineStageSpec {
   std::string id;
-  std::string kind;  // "apriltag" | "ml_object" | "color" | "custom"
+  std::string kind;  // "apriltag" | "ml_object" | "ml_depth" | "color" | "custom"
   bool enabled{true};
+  // "sync" (fork/join per frame) or "async" (non-blocking newest-wins lane).
+  std::string execution_mode{"sync"};
+  // Maximum age (ms) before a cached async/throttled output expires as stale.
+  double max_result_age_ms{kDefaultStageMaxResultAgeMs};
+  // Optional per-stage dispatch rate cap in Hz (0.0 = unlimited / full FPS).
+  double target_fps{kDefaultStageTargetFps};
   nlohmann::json config = nlohmann::json::object();
 
   bool operator==(const PipelineStageSpec&) const = default;
@@ -328,17 +407,33 @@ class VisionPipeline {
   static bool IsGpuBackendAvailable() noexcept;
 
  private:
+  struct AsyncStageLane;
+  struct StageRuntimeState;
+  class SyncStagePool;
+
+  struct StageSlot {
+    std::shared_ptr<PipelineStage> stage;
+    std::string stage_id;
+    std::string kind;
+    std::string execution_mode{"sync"};
+    double max_result_age_ms{kDefaultStageMaxResultAgeMs};
+    double target_fps{kDefaultStageTargetFps};
+    std::shared_ptr<AsyncStageLane> async_lane;
+    std::shared_ptr<StageRuntimeState> runtime_state;
+  };
+
   void InitializeStagesLocked(const PipelineConfig& cfg,
                               std::shared_ptr<DetectorBackend> custom_backend);
   std::shared_ptr<PipelineStage> CreateStageForSpecLocked(
       const PipelineStageSpec& spec, std::string* error) const;
+  static void StopAsyncLanes(std::vector<StageSlot>& slots);
 
-  // config_mu_ protects configuration, stage list, custom detector hooks, and
-  // cached backend metadata and is NEVER held across Detect() or pose solving
-  // so HTTP/status queries and control updates never stall on ProcessFrame().
+  // config_mu_ protects configuration, stage slots, custom detector hooks, and
+  // cached backend metadata and is NEVER held across Detect(), ML inference,
+  // model Load(), or AsyncStageLane worker thread joins.
   mutable std::mutex config_mu_;
   PipelineConfig config_;
-  std::vector<std::shared_ptr<PipelineStage>> stages_;
+  std::vector<StageSlot> stage_slots_;
   std::vector<std::pair<std::string, CustomDetectorHook>> custom_detectors_;
   std::map<std::string, StageFactory, std::less<>> stage_factories_;
   std::string active_backend_name_{"none"};
@@ -346,8 +441,10 @@ class VisionPipeline {
   std::shared_ptr<DetectorBackend> injected_backend_;
   uint64_t detector_settings_version_{0};
 
-  // process_mu_ serializes ProcessFrame() execution and scratch buffer access.
+  // process_mu_ serializes ProcessFrame() execution, sync worker pool access,
+  // and grayscale scratch buffer access.
   mutable std::mutex process_mu_;
+  std::unique_ptr<SyncStagePool> sync_pool_;
   std::vector<uint8_t> gray_scratch_;
   std::atomic<uint64_t> frame_size_rejected_count_{0};
 };

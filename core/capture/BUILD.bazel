@@ -48,6 +48,62 @@ objc_library(
 )
 
 cc_library(
+    name = "gltf_loader",
+    srcs = ["gltf_loader.cc"],
+    hdrs = ["gltf_loader.hpp"],
+    deps = [
+        "//core:field_layout",
+        "@gpu_apriltags//:pose",
+        "@nlohmann_json//:json",
+    ],
+)
+
+objc_library(
+    name = "metal_field_renderer_macos",
+    srcs = ["metal_field_renderer.mm"],
+    hdrs = ["metal_field_renderer.hpp"],
+    copts = [
+        "-std=c++23",
+        "-fobjc-arc",
+    ],
+    sdk_frameworks = [
+        "CoreGraphics",
+        "Foundation",
+        "ImageIO",
+        "Metal",
+    ],
+    target_compatible_with = ["@platforms//os:macos"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":gltf_loader",
+        "//core:field_layout",
+        "@gpu_apriltags//:pose",
+    ],
+)
+
+cc_library(
+    name = "metal_field_renderer_portable",
+    srcs = ["metal_field_renderer_portable.cc"],
+    hdrs = ["metal_field_renderer.hpp"],
+    deps = [
+        "//core:field_layout",
+        "@gpu_apriltags//:pose",
+    ],
+)
+
+cc_library(
+    name = "metal_field_renderer",
+    hdrs = ["metal_field_renderer.hpp"],
+    deps = [
+        "//core:field_layout",
+        "@gpu_apriltags//:pose",
+    ] + select({
+        "@platforms//os:macos": [":metal_field_renderer_macos"],
+        "//conditions:default": [":metal_field_renderer_portable"],
+    }),
+)
+
+cc_library(
     name = "capture",
     srcs = ["synthetic_source.cc"] + select({
         "@platforms//os:macos": [],
@@ -59,7 +115,10 @@ cc_library(
         "@platforms//os:macos": ["Info.plist"],
         "//conditions:default": [],
     }),
-    implementation_deps = select({
+    implementation_deps = [
+        ":gltf_loader",
+        ":metal_field_renderer",
+    ] + select({
         "@platforms//os:macos": [":avfoundation"],
         "@platforms//os:linux": ["@apriltag"],
         "//conditions:default": [],

@@ -18,6 +18,8 @@ import {
   type CameraConfigPatch,
   type CameraState,
   type ImportCalibrationResponse,
+  type MlCapabilities,
+  type MlModelUploadResponse,
   type OverlayOptions,
 } from '../types';
 import {CalibrationTab} from './CalibrationTab';
@@ -36,6 +38,7 @@ import {
   IconCrosshair,
   IconXOctagon,
 } from './Icons';
+import {PipelinesTab} from './PipelinesTab';
 import {sourceMode} from './telemetryStatus';
 import {TagsTable} from './TagsTable';
 import {TransformTab} from './TransformTab';
@@ -53,13 +56,15 @@ const CLEAN_OVERLAYS: OverlayOptions = {
   showCornerIndices: false,
   showRejected: false,
   showObjects: false,
+  showDepth: false,
   showCrosshair: false,
 };
 
-type ControlTabId = 'capture' | 'detection' | 'transform' | 'calibration';
+export type ControlTabId = 'capture' | 'pipelines' | 'detection' | 'transform' | 'calibration';
 
 const CONTROL_TABS: readonly {id: ControlTabId; label: string}[] = [
   {id: 'capture', label: 'Capture & Stream'},
+  {id: 'pipelines', label: 'Pipelines'},
   {id: 'detection', label: 'Detection'},
   {id: 'transform', label: 'Transform'},
   {id: 'calibration', label: 'Calibration'},
@@ -97,6 +102,9 @@ interface CameraTuningViewProps {
     format: CalibrationImportFormat,
     data: unknown,
   ) => Promise<ImportCalibrationResponse | null>;
+  onRefreshModels?: () => Promise<MlCapabilities | null>;
+  onUploadModel?: (file: File) => Promise<MlModelUploadResponse | null>;
+  initialTab?: ControlTabId;
 }
 
 export function CameraTuningView({
@@ -122,9 +130,12 @@ export function CameraTuningView({
   onCalibrateDeleteSample,
   onCalibrateExportJson,
   onCalibrateImportJson,
+  onRefreshModels,
+  onUploadModel,
+  initialTab = 'capture',
 }: CameraTuningViewProps) {
   const headingId = useId();
-  const [activeTab, setActiveTab] = useState<ControlTabId>('capture');
+  const [activeTab, setActiveTab] = useState<ControlTabId>(initialTab);
   const [snapBusy, setSnapBusy] = useState(false);
   const [clean, setClean] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
@@ -176,6 +187,7 @@ export function CameraTuningView({
   const ageReadoutRef = useRef<HTMLSpanElement | null>(null);
   const tabRefs = useRef<Record<ControlTabId, HTMLButtonElement | null>>({
     capture: null,
+    pipelines: null,
     detection: null,
     transform: null,
     calibration: null,
@@ -393,6 +405,14 @@ export function CameraTuningView({
   const getLastError = useCallback(
     () => store.getUiState().lastError,
     [store],
+  );
+  const handleRefreshModels = useCallback(
+    () => (onRefreshModels ? onRefreshModels() : store.refreshModels()),
+    [onRefreshModels, store],
+  );
+  const handleUploadModel = useCallback(
+    (file: File) => (onUploadModel ? onUploadModel(file) : store.uploadModel(file)),
+    [onUploadModel, store],
   );
 
   function handleTabKeyDown(ev: KeyboardEvent<HTMLDivElement>) {
@@ -674,6 +694,7 @@ export function CameraTuningView({
                   ['showCornerIndices', 'All corners'],
                   ['showRejected', 'Rejected'],
                   ['showObjects', 'Objects'],
+                  ['showDepth', 'Depth'],
                   ['showCrosshair', 'Crosshair'],
                 ] as [keyof OverlayOptions, string][]
               ).map(([key, label]) => (
@@ -741,6 +762,28 @@ export function CameraTuningView({
                   disabled={disabled}
                   onUpdateConfig={handleUpdateCurrentCamera}
                   onOpenCopyDialog={onOpenCopyDialog}
+                />
+              )}
+            </div>
+
+            <div
+              id="tabpanel-pipelines"
+              role="tabpanel"
+              aria-labelledby="tab-pipelines"
+              hidden={activeTab !== 'pipelines'}
+            >
+              {activeTab === 'pipelines' && (
+                <PipelinesTab
+                  camera={camera}
+                  mlCapabilities={snapshot.ml_capabilities}
+                  disabled={disabled}
+                  unsavedChanges={snapshot.unsaved_changes}
+                  saving={saving}
+                  onUpdateConfig={handleUpdateCurrentCamera}
+                  onSaveConfig={onSaveConfig}
+                  onRefreshModels={handleRefreshModels}
+                  onUploadModel={handleUploadModel}
+                  getLastError={getLastError}
                 />
               )}
             </div>

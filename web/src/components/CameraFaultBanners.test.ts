@@ -5,6 +5,7 @@ import {
   collectCameraAlerts,
   formatFrameAge,
   getCameraStatusDisplay,
+  getPoseTrustDisplay,
   StatusBadge,
 } from './CameraFaultBanners';
 import type {CameraState} from '../types';
@@ -327,5 +328,51 @@ describe('CameraFaultBanners paused-stream & unknown-status trust signals', () =
     expect(faultHtml).toContain('badge badge-fault');
     expect(faultHtml).toContain('<svg');
     expect(faultHtml).toContain('STALE / FROZEN');
+  });
+
+  it('displays ML / NON-POSE neutral badge for pose_trust=no_apriltag and suppresses extrinsics/calibration faults when pose_capable is false', () => {
+    expect(getPoseTrustDisplay('no_apriltag')).toEqual({
+      label: 'ML / NON-POSE',
+      severity: 'neutral',
+    });
+
+    const mlOnlyCam = makeCamera({
+      status: 'ok',
+      pose_capable: false,
+      calibrated_for_resolution: false,
+      extrinsics: null,
+      extrinsics_valid: false,
+      pipeline_stages: [
+        {
+          id: 'ml_object',
+          kind: 'ml_object',
+          enabled: true,
+          execution_mode: 'sync',
+          max_result_age_ms: 1000,
+          config: {runtime: 'coreml'},
+        },
+      ],
+    });
+    expect(getCameraStatusDisplay(mlOnlyCam, 15)).toEqual({
+      label: 'LIVE',
+      severity: 'ok',
+    });
+    const alerts = collectCameraAlerts(mlOnlyCam, 15, 'Field');
+    expect(alerts.some((a) => a.id === 'uncalibrated')).toBe(false);
+    expect(alerts.some((a) => a.id === 'extrinsics_invalid')).toBe(false);
+
+    // Hardware/stream faults MUST still fire on non-pose cameras!
+    const staleMlCam = makeCamera({
+      ...mlOnlyCam,
+      status: 'stale',
+      frame_age_ms: 900,
+    });
+    expect(getCameraStatusDisplay(staleMlCam, 900)).toEqual({
+      label: 'STALE / FROZEN',
+      severity: 'fault',
+    });
+    expect(collectCameraAlerts(staleMlCam, 900, 'Field').some((a) => a.id === 'stale')).toBe(
+      true,
+    );
   });
 });

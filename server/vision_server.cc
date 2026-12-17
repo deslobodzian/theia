@@ -9,6 +9,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
@@ -30,6 +31,9 @@
 #include <sstream>
 
 #include "adapters/networktables/nt4_wire.hpp"
+#include "core/capture/gltf_loader.hpp"
+#include "core/capture/metal_field_renderer.hpp"
+#include "core/ml_backend.hpp"
 #include "core/pipeline_stage.hpp"
 #include "core/sha256.hpp"
 #include "core/time.hpp"
@@ -41,6 +45,10 @@ static_assert(kDefaultFusionDisagreementThresholdM ==
               vision::kDefaultDisagreementThresholdM);
 static_assert(kDefaultFusionDisagreementThresholdDeg ==
               vision::kDefaultDisagreementThresholdDeg);
+static_assert(kGlbMagic == vision::kGlbMagic);
+static_assert(kGlbVersion2 == vision::kGlbVersion2);
+static_assert(kGlbHeaderBytes == vision::kGlbHeaderBytes);
+static_assert(kMaxFieldMeshUploadBytes == vision::kMaxGlbFileBytes);
 
 // HTTP status codes returned by VisionServer endpoints.
 constexpr int kHttpStatusOk = 200;
@@ -66,6 +74,9 @@ constexpr size_t kMaxPendingHttpConns = 96;
 constexpr size_t kMaxWsClients = 32;
 constexpr size_t kMaxHttpHeaderBytes = 65536;
 constexpr size_t kMaxHttpBodyBytes = 2u * 1024u * 1024u;
+constexpr size_t kHttpUploadRecvChunkBytes = 65536u;
+constexpr std::string_view kModelUploadRoutePath = "/api/models/upload";
+constexpr std::string_view kFieldMeshUploadRoutePath = "/api/field/mesh/upload";
 constexpr int kListenBacklog = 64;
 constexpr int kMaxAcceptBurstPerPoll = 64;
 constexpr size_t kAcceptWakeupBufBytes = 64;
@@ -129,6 +140,7 @@ constexpr int64_t kStartupStaleGraceNs = 1'500LL * vision::kNsPerMs;
 constexpr int kDefaultSocketSendTimeoutMs = 5000;
 constexpr int kSocketSendPollStepMs = 25;
 constexpr int kHttpSocketRecvTimeoutS = 2;
+constexpr int kHttpModelUploadRecvTimeoutS = 30;
 constexpr int kHttpSocketSendTimeoutS = 5;
 constexpr int kHotplugPollIntervalMs = 2000;
 constexpr int kFusionLoopIntervalMs = 30;
@@ -143,6 +155,10 @@ constexpr double kNegotiatedFpsDegradedRatio = 0.85;
 constexpr double kMeasuredFpsDegradedRatio = 0.72;
 constexpr double kMinMeasuredLiveFps = 0.1;
 constexpr size_t kMaxRecentFrameResults = 16;
+// Bounded zero-copy Frame ring retained only on depth-enabled cameras so async
+// depth maps sample RGB from the exact matching capture sequence without color
+// smearing during robot rotation.
+constexpr size_t kMaxRecentColorFrames = 4u;
 
 // Initial per-camera browser stream defaults (balanced for multi-camera bandwidth).
 constexpr double kInitialStreamMaxFps = 15.0;
@@ -529,11 +545,46 @@ struct HttpFramingResult {
   std::string error;
 };
 
+// Extracts the POST route path (without query string) from an HTTP header block
+// for route-specific upload body caps.
+std::string_view ExtractPostPathFromHeaderBlock(
+    std::string_view hdr_block) noexcept {
+  const size_t first_crlf = hdr_block.find("\r\n");
+  if (first_crlf == std::string_view::npos) return {};
+  const std::string_view line = hdr_block.substr(0, first_crlf);
+  const size_t sp1 = line.find(' ');
+  if (sp1 == std::string_view::npos) return {};
+  if (line.substr(0, sp1) != "POST") return {};
+  size_t target_start = sp1 + 1u;
+  while (target_start < line.size() && line[target_start] == ' ') {
+    ++target_start;
+  }
+  const size_t sp2 = line.find(' ', target_start);
+  const std::string_view raw_target =
+      (sp2 == std::string_view::npos)
+          ? line.substr(target_start)
+          : line.substr(target_start, sp2 - target_start);
+  const size_t qpos = raw_target.find('?');
+  return (qpos == std::string_view::npos) ? raw_target
+                                          : raw_target.substr(0, qpos);
+}
+
+// Returns the maximum permitted request body size for the given HTTP header
+// block: only `/api/models/upload` (256 MiB) and `/api/field/mesh/upload`
+// (128 MiB) may exceed `kMaxHttpBodyBytes` (2 MiB).
+size_t MaxHttpBodyBytesForHeaderBlock(std::string_view hdr_block) noexcept {
+  const std::string_view post_path = ExtractPostPathFromHeaderBlock(hdr_block);
+  if (post_path == kModelUploadRoutePath) return kMaxModelUploadBytes;
+  if (post_path == kFieldMeshUploadRoutePath) return kMaxFieldMeshUploadBytes;
+  return kMaxHttpBodyBytes;
+}
+
 // Strict single-source-of-truth HTTP/1.1 request framing validator shared by
 // AcceptLoop and HandleHttpClientImpl. Rejects Transfer-Encoding (501),
 // duplicate/negative/non-decimal/trailing-garbage Content-Length (400), and
-// Content-Length > kMaxHttpBodyBytes (413).
-HttpFramingResult ParseHttpFraming(std::string_view hdr_block) {
+// Content-Length > max_body_bytes (413).
+HttpFramingResult ParseHttpFraming(std::string_view hdr_block,
+                                   size_t max_body_bytes = kMaxHttpBodyBytes) {
   HttpFramingResult res;
   const size_t first_crlf = hdr_block.find("\r\n");
   if (first_crlf == std::string_view::npos) {
@@ -606,14 +657,14 @@ HttpFramingResult ParseHttpFraming(std::string_view hdr_block) {
         }
         if (!overflow) {
           const uint64_t digit = static_cast<uint64_t>(ch - '0');
-          if (parsed > (kMaxHttpBodyBytes - digit) / 10u) {
+          if (parsed > (max_body_bytes - digit) / 10u) {
             overflow = true;
           } else {
             parsed = parsed * 10u + digit;
           }
         }
       }
-      if (overflow || parsed > kMaxHttpBodyBytes) {
+      if (overflow || parsed > max_body_bytes) {
         res.status = HttpFramingStatus::kPayloadTooLarge;
         res.error = "Content-Length exceeds maximum request body size";
         return res;
@@ -756,6 +807,41 @@ std::span<const uint8_t> ExtractGray8Span(const Frame& frame,
   if (!gray) return {};
   if (stride_bytes_out) *stride_bytes_out = frame.width();
   return std::span<const uint8_t>(gray, scratch.size());
+}
+
+// Upgrades Gray8 capture requests to BGRA8 for live color-capable cameras and
+// SyntheticCameraSource (demo/sim) when any enabled pipeline stage requires
+// color pixels (e.g. ml_object, ml_depth, color) so AprilTag and ML stages
+// share a single synchronized exposure (and demo/sim cameras render full-res
+// lit color Metal PBR 3D fields).
+PixelFormat EffectiveCaptureFormatForSource(
+    const CameraConfigEntry& cfg,
+    const CameraSource* src = nullptr) noexcept {
+  if (src != nullptr &&
+      dynamic_cast<const RecordedCameraSource*>(src) != nullptr) {
+    return cfg.requested_mode.format;
+  }
+  if (cfg.requested_mode.format == PixelFormat::kGray8 &&
+      vision::PipelineNeedsColorFrames(cfg.pipeline_stages)) {
+    return PixelFormat::kBgra8;
+  }
+  return cfg.requested_mode.format;
+}
+
+CameraMode EffectiveCaptureModeForSource(
+    const CameraConfigEntry& cfg,
+    const CameraSource* src = nullptr) noexcept {
+  CameraMode mode = cfg.requested_mode;
+  mode.format = EffectiveCaptureFormatForSource(cfg, src);
+  return mode;
+}
+
+bool HasEnabledDepthStage(
+    const std::vector<PipelineStageSpec>& specs) noexcept {
+  for (const auto& s : specs) {
+    if (s.enabled && s.kind == "ml_depth") return true;
+  }
+  return false;
 }
 
 bool ParseStrictIntInRange(const nlohmann::json& j, std::string_view field,
@@ -2131,6 +2217,8 @@ std::filesystem::path ResolveOutputPath(const std::filesystem::path& path) {
 
 VisionServer::VisionServer(ServerConfig config)
     : config_(std::move(config)),
+      fused_pose_history_(std::make_shared<vision::PoseHistoryBuffer>()),
+      slam_mapper_(std::make_shared<vision::SlamMapper>()),
       worker_deps_(std::make_shared<WorkerDeps>()) {
   worker_deps_->clock_fn = config_.clock_fn;
   config_.web_dir = ResolveInputPath(config_.web_dir, "index.html");
@@ -2140,6 +2228,12 @@ VisionServer::VisionServer(ServerConfig config)
   config_.record_dir = config_.record_dir.empty()
                            ? DefaultRecordDir()
                            : ResolveOutputPath(config_.record_dir);
+  config_.models_dir = config_.models_dir.empty()
+                           ? DefaultModelsDir()
+                           : ResolveOutputPath(config_.models_dir);
+  config_.fields_dir = config_.fields_dir.empty()
+                           ? DefaultFieldsDir()
+                           : ResolveOutputPath(config_.fields_dir);
   config_path_ = config_.config_path.empty()
                      ? DefaultConfigPath()
                      : ResolveOutputPath(config_.config_path);
@@ -2342,6 +2436,11 @@ std::shared_ptr<vision::CameraRunner> VisionServer::CreateCameraRunnerForSlot(
         CameraTelemetry tel;
         bool ext_ok = true;
         bool should_pub_nt = false;
+        bool feed_single_cam_pose = false;
+        bool should_integrate_slam = false;
+        SlamDepthInput slam_input;
+        std::optional<Pose3d> matched_depth_pose;
+        std::shared_ptr<const Frame> slam_color_frame;
         std::shared_ptr<const Frame> img_cal_preview_frame;
         const int64_t preview_now_ns =
             (update.received_ns > 0)
@@ -2353,17 +2452,25 @@ std::shared_ptr<vision::CameraRunner> VisionServer::CreateCameraRunnerForSlot(
           // was disabled so stale detections/poses cannot repopulate state or
           // re-publish to NT4 after UnpublishCamera().
           if (!cam->config.enabled) return;
+          const bool pose_capable =
+              vision::HasEnabledAprilTagStage(cam->config.pipeline_stages);
           res.camera_name = cam->config.name;
           res.calibrated_for_resolution = cam->calibrated_for_resolution;
-          if (!cam->calibrated_for_resolution) {
-            res.pose.valid = false;
-            res.pose_trust = "uncalibrated";
-          }
           ext_ok = cam->config.HasValidExtrinsics();
-          if (!ext_ok) {
+          if (!pose_capable) {
             res.pose.valid = false;
-            res.pose_trust = "invalid";
-            res.error_message = "invalid_extrinsics";
+            res.pose.tag_count = 0;
+            res.pose_trust = "no_apriltag";
+          } else {
+            if (!cam->calibrated_for_resolution) {
+              res.pose.valid = false;
+              res.pose_trust = "uncalibrated";
+            }
+            if (!ext_ok) {
+              res.pose.valid = false;
+              res.pose_trust = "invalid";
+              res.error_message = "invalid_extrinsics";
+            }
           }
 
           if (cam->calibration_session.IsActive()) {
@@ -2391,8 +2498,9 @@ std::shared_ptr<vision::CameraRunner> VisionServer::CreateCameraRunnerForSlot(
               (update.fault == CameraFault::kNone) && update.source_connected;
           tel.camera_id = cam->camera_id;
           tel.camera_name = cam->config.name;
-          tel.healthy =
-              res.success && src_healthy && ext_ok && cam->pipeline_stages_valid;
+          tel.healthy = res.success && src_healthy &&
+                        (pose_capable ? ext_ok : true) &&
+                        cam->pipeline_stages_valid;
           tel.frames_captured = update.frames_captured;
           tel.frames_processed = update.frames_processed;
           tel.frames_dropped = update.dropped_frames;
@@ -2412,21 +2520,109 @@ std::shared_ptr<vision::CameraRunner> VisionServer::CreateCameraRunnerForSlot(
           if (tel.healthy) {
             cam->unhealthy_nt_published = false;
           }
+          const bool has_depth_stage =
+              HasEnabledDepthStage(cam->config.pipeline_stages);
           if (update.frame && update.frame->holds_image()) {
             cam->latest_frame = update.frame;
+            if (has_depth_stage) {
+              if (cam->recent_frames.size() >= kMaxRecentColorFrames) {
+                cam->recent_frames.pop_front();
+              }
+              cam->recent_frames.push_back(update.frame);
+            } else if (!cam->recent_frames.empty()) {
+              cam->recent_frames.clear();
+            }
+          } else if (!has_depth_stage && !cam->recent_frames.empty()) {
+            cam->recent_frames.clear();
           }
           should_pub_nt = cam->config.enabled && !cam->persisted_offline;
+
+          feed_single_cam_pose =
+              pose_capable && ext_ok && cam->calibrated_for_resolution &&
+              res.pose.valid && res.pose.tag_count > 0 &&
+              res.capture_time_ns > 0 &&
+              res.pose_trust != "high_ambiguity" &&
+              res.pose_trust != "uncalibrated" &&
+              res.pose_trust != "invalid" &&
+              res.pose_trust != "no_apriltag";
+
+          // Integrate each newly completed DepthMapResult at most once (keyed
+          // by source_sequence_number so faster AprilTag frames never double-
+          // integrate a cached async depth map).
+          if (!cam->persisted_offline && cam->pipeline_stages_valid &&
+              has_depth_stage && res.depth.has_value() && res.depth->valid &&
+              (!cam->has_slam_depth_seq ||
+               res.depth->source_sequence_number != cam->last_slam_depth_seq)) {
+            const uint64_t depth_seq = res.depth->source_sequence_number;
+            cam->has_slam_depth_seq = true;
+            cam->last_slam_depth_seq = depth_seq;
+            slam_input.camera_key = cam->stable_key;
+            slam_input.depth = *res.depth;
+            const uint32_t mw = (res.width > 0) ? res.width
+                                                : cam->config.requested_mode.width;
+            const uint32_t mh = (res.height > 0)
+                                    ? res.height
+                                    : cam->config.requested_mode.height;
+            if (const auto* cal = cam->config.FindUsableCalibration(mw, mh);
+                cal != nullptr && cam->calibrated_for_resolution) {
+              slam_input.camera_model = cal->camera_model;
+              slam_input.calibrated = true;
+            } else {
+              slam_input.camera_model = DefaultCameraModelForSize(mw, mh);
+              slam_input.calibrated = false;
+            }
+            slam_input.extrinsics = ext_ok ? cam->config.extrinsics : std::nullopt;
+            // Match the exact color Frame and AprilTag detections that produced
+            // this depth map so async depth lag never smears RGB or tag anchors.
+            for (auto it = cam->recent_frames.rbegin();
+                 it != cam->recent_frames.rend(); ++it) {
+              if (*it && (*it)->sequence_number() == depth_seq) {
+                slam_color_frame = *it;
+                break;
+              }
+            }
+            if (!slam_color_frame) {
+              slam_color_frame = cam->latest_frame;
+            }
+            bool matched_result = false;
+            for (auto it = cam->recent_results.rbegin();
+                 it != cam->recent_results.rend(); ++it) {
+              if (it->sequence_number == depth_seq) {
+                slam_input.tags = it->tags;
+                if (pose_capable && ext_ok && cam->calibrated_for_resolution &&
+                    it->pose.valid && it->pose.tag_count > 0 &&
+                    it->pose_trust != "high_ambiguity" &&
+                    it->pose_trust != "uncalibrated" &&
+                    it->pose_trust != "invalid" &&
+                    it->pose_trust != "no_apriltag") {
+                  matched_depth_pose = it->pose.pose_3d;
+                }
+                matched_result = true;
+                break;
+              }
+            }
+            if (!matched_result) {
+              slam_input.tags = res.tags;
+            }
+            should_integrate_slam = true;
+          }
         }
 
         std::shared_ptr<VisionTransportAdapter> pub_ext;
         std::shared_ptr<nt4::NetworkTablesAdapter> pub_nt4;
+        std::shared_ptr<vision::PoseHistoryBuffer> pose_hist;
+        std::shared_ptr<vision::SlamMapper> slam_mapper;
         bool deps_alive = true;
         if (deps) {
           std::lock_guard dlk(deps->mu);
           deps_alive = deps->alive;
-          if (should_pub_nt && deps_alive) {
-            pub_ext = deps->external_transport;
-            pub_nt4 = deps->nt4;
+          if (deps_alive) {
+            if (should_pub_nt) {
+              pub_ext = deps->external_transport;
+              pub_nt4 = deps->nt4;
+            }
+            pose_hist = deps->fused_pose_history;
+            slam_mapper = deps->slam_mapper;
           }
         }
         if (pub_ext) {
@@ -2439,6 +2635,32 @@ std::shared_ptr<vision::CameraRunner> VisionServer::CreateCameraRunnerForSlot(
           if (tel.healthy) {
             cam->healthy_nt_pub_gen.fetch_add(1, std::memory_order_release);
           }
+        }
+
+        if (feed_single_cam_pose && pose_hist) {
+          pose_hist->AddSample(res.capture_time_ns, res.pose.pose_3d);
+        }
+
+        if (should_integrate_slam && slam_mapper && deps_alive) {
+          slam_input.color_frame = slam_color_frame.get();
+          slam_input.now_ns = preview_now_ns;
+          const int64_t depth_ts =
+              (slam_input.depth.source_capture_time_ns > 0)
+                  ? slam_input.depth.source_capture_time_ns
+                  : res.capture_time_ns;
+          if (pose_hist && depth_ts > 0) {
+            slam_input.robot_pose_field = pose_hist->Interpolate(depth_ts);
+          }
+          if (!slam_input.robot_pose_field.has_value() &&
+              matched_depth_pose.has_value()) {
+            slam_input.robot_pose_field = *matched_depth_pose;
+          }
+          if (!slam_input.robot_pose_field.has_value() &&
+              feed_single_cam_pose &&
+              res.sequence_number == slam_input.depth.source_sequence_number) {
+            slam_input.robot_pose_field = res.pose.pose_3d;
+          }
+          slam_mapper->IntegrateDepth(slam_input);
         }
 
         // Run throttled image-based calibration preview detection completely
@@ -2500,7 +2722,7 @@ void VisionServer::AttachLiveSource(const std::shared_ptr<CameraSlot>& slot,
     scfg.width = slot->config.requested_mode.width;
     scfg.height = slot->config.requested_mode.height;
     scfg.fps = slot->config.requested_mode.fps;
-    scfg.format = slot->config.requested_mode.format;
+    scfg.format = EffectiveCaptureFormatForSource(slot->config);
     scfg.controls = slot->config.controls;
     should_start = slot->config.enabled;
   }
@@ -2520,6 +2742,9 @@ void VisionServer::AttachLiveSource(const std::shared_ptr<CameraSlot>& slot,
     slot->latest_result.pose_trust = "invalid";
     slot->latest_result.tags.clear();
     slot->recent_results.clear();
+    slot->recent_frames.clear();
+    slot->has_slam_depth_seq = false;
+    slot->last_slam_depth_seq = 0;
   }
   slot->runner->SetEnabled(should_start);
   slot->runner->AttachSource(std::move(new_src),
@@ -2541,12 +2766,15 @@ bool VisionServer::Start() {
   if (running_.exchange(true)) return true;
   stopping_.store(false, std::memory_order_release);
   start_time_ns_ = NowNs();
+  vision::SetDefaultModelsDirectory(config_.models_dir);
   {
     std::lock_guard lock(config_mu_);
     config_corrupt_dirty_ = false;
     config_load_error_.clear();
     config_warnings_.clear();
     layout_load_error_.clear();
+    active_field_mesh_name_.clear();
+    active_field_mesh_path_.clear();
     unlock_token_.clear();
     pinned_camera_key_.clear();
     preserved_unselected_cameras_.clear();
@@ -2693,6 +2921,64 @@ bool VisionServer::Start() {
     disagreement_threshold_deg_ = persisted->disagreement_threshold_deg;
   }
 
+  if (fused_pose_history_) {
+    fused_pose_history_->Clear();
+  }
+  if (slam_mapper_) {
+    slam_mapper_->Reset();
+    slam_mapper_->SetFieldLayout(layout_);
+  }
+
+  // Optional initial 3D field CAD mesh (--field-3d <path.glb>).
+  std::filesystem::path startup_field_3d_path;
+  if (!config_.field_3d_path.empty()) {
+    std::filesystem::path resolved_glb;
+    std::string glb_err;
+    bool glb_ok = ResolveFieldMeshPath(config_.fields_dir, config_.field_3d_path,
+                                       &resolved_glb, &glb_err);
+    if (!glb_ok) {
+      const std::filesystem::path direct =
+          ResolveInputPath(config_.field_3d_path);
+      std::error_code ec;
+      if (std::filesystem::is_regular_file(direct, ec)) {
+        std::ifstream f(direct, std::ios::binary);
+        std::array<uint8_t, kGlbHeaderBytes> hdr{};
+        const auto file_sz = std::filesystem::file_size(direct, ec);
+        if (f.read(reinterpret_cast<char*>(hdr.data()),
+                   static_cast<std::streamsize>(hdr.size())) &&
+            !ec && file_sz >= kGlbHeaderBytes &&
+            file_sz <= kMaxFieldMeshUploadBytes) {
+          // Check GLB magic & version 2 (header length validated against full file).
+          uint32_t magic = 0;
+          uint32_t version = 0;
+          uint32_t decl_len = 0;
+          std::memcpy(&magic, hdr.data(), sizeof(magic));
+          std::memcpy(&version, hdr.data() + sizeof(uint32_t), sizeof(version));
+          std::memcpy(&decl_len, hdr.data() + 2u * sizeof(uint32_t),
+                      sizeof(decl_len));
+          if (magic == kGlbMagic && version == kGlbVersion2 &&
+              decl_len >= kGlbHeaderBytes && decl_len <= file_sz) {
+            resolved_glb = std::filesystem::weakly_canonical(direct, ec);
+            glb_ok = !ec && !resolved_glb.empty();
+          }
+        }
+      }
+    }
+    if (glb_ok) {
+      startup_field_3d_path = resolved_glb;
+      std::lock_guard lock(config_mu_);
+      active_field_mesh_path_ = resolved_glb;
+      active_field_mesh_name_ = resolved_glb.filename().string();
+    } else {
+      std::fprintf(stderr,
+                   "WARNING: Failed to load --field-3d '%s': %s (using "
+                   "built-in procedural 3D field)\n",
+                   config_.field_3d_path.c_str(),
+                   glb_err.empty() ? "missing or invalid .glb file"
+                                   : glb_err.c_str());
+    }
+  }
+
   // 3. Recorder + NT4 adapter (CLI flags override persisted NT4 settings)
   recorder_ = std::make_shared<FrameRecorder>(
       FrameRecorder::Options{.output_dir = config_.record_dir});
@@ -2743,6 +3029,8 @@ bool VisionServer::Start() {
     worker_deps_->nt4 = nt4_adapter_;
     worker_deps_->external_transport = config_.external_transport;
     worker_deps_->recorder = replay_mode ? nullptr : recorder_;
+    worker_deps_->fused_pose_history = fused_pose_history_;
+    worker_deps_->slam_mapper = slam_mapper_;
     worker_deps_->auto_record.store(false, std::memory_order_relaxed);
     worker_deps_->clock_fn = config_.clock_fn;
   }
@@ -3045,6 +3333,10 @@ bool VisionServer::Start() {
       }
 
       slot->config = ccfg;
+      sopts.source.format = EffectiveCaptureFormatForSource(ccfg);
+      if (!startup_field_3d_path.empty()) {
+        sopts.field_glb_path = startup_field_3d_path.string();
+      }
       const auto* active_cal = ccfg.FindUsableCalibration(
           ccfg.requested_mode.width, ccfg.requested_mode.height);
       slot->calibrated_for_resolution = (active_cal != nullptr);
@@ -3571,6 +3863,8 @@ void VisionServer::Stop() {
     worker_deps_->nt4.reset();
     worker_deps_->external_transport.reset();
     worker_deps_->recorder.reset();
+    worker_deps_->fused_pose_history.reset();
+    worker_deps_->slam_mapper.reset();
   }
 
   if (nt4_adapter_) {
@@ -4017,6 +4311,7 @@ bool VisionServer::DeleteCameraSlot(const std::string& stable_key,
     if (nt4_adapter_ && !removed_name.empty()) {
       nt4_adapter_->UnpublishCamera(removed_name);
     }
+    SyncSlamActiveState();
     WakeFusionLoop();
     BumpStateVersion();
   }
@@ -4156,6 +4451,7 @@ void VisionServer::FusionAndNtLoop() {
       bool cam_persisted_offline = false;
       bool cam_ext_valid = false;
       bool cam_stages_valid = true;
+      bool cam_pose_capable = true;
       bool cam_stale = false;
       bool need_unhealthy_nt_pub = false;
       {
@@ -4164,6 +4460,8 @@ void VisionServer::FusionAndNtLoop() {
         in.enabled = cam->config.enabled;
         cam_persisted_offline = cam->persisted_offline;
         cam_stages_valid = cam->pipeline_stages_valid;
+        cam_pose_capable =
+            vision::HasEnabledAprilTagStage(cam->config.pipeline_stages);
         cam_ext_valid = cam->config.HasValidExtrinsics();
         in.fault_active = cam->persisted_offline || !cam->pipeline_stages_valid ||
                           !has_source || (fault != CameraFault::kNone) ||
@@ -4175,11 +4473,13 @@ void VisionServer::FusionAndNtLoop() {
         in.frame_age_ms =
             ComputeCameraFrameAgeMs(rstats, cam->last_reopen_ns, now_ns);
         cam_stale = IsCameraStale(rstats, cam->last_reopen_ns, now_ns);
-        // Require valid mount extrinsics, fault-free connection, valid stages,
-        // and fresh frames so an unmounted or faulted sibling cannot keep
-        // advancing /vision/heartbeat when the sole mounted camera unplugs.
+        // Require valid mount extrinsics on pose-capable cameras, fault-free
+        // connection, valid stages, and fresh frames so an unmounted or faulted
+        // sibling cannot keep advancing /vision/heartbeat when the sole mounted
+        // camera unplugs.
         cam_prog_eligible = cam->config.enabled && !cam->persisted_offline &&
-                            cam_stages_valid && cam_ext_valid &&
+                            cam_stages_valid &&
+                            (!cam_pose_capable || cam_ext_valid) &&
                             !in.fault_active && !cam_stale;
         const bool cam_runtime_unhealthy =
             cam->config.enabled && !cam->persisted_offline &&
@@ -4197,9 +4497,15 @@ void VisionServer::FusionAndNtLoop() {
         if (in.enabled && !cam_persisted_offline) {
           newest_live_cap_ns = std::max(newest_live_cap_ns, in.capture_time_ns);
         }
-        in.pose_trust = cam->latest_result.pose_trust;
+        in.pose_trust =
+            cam_pose_capable ? cam->latest_result.pose_trust : "no_apriltag";
         in.extrinsics = cam->config.extrinsics;
         in.result = cam->latest_result;
+        if (!cam_pose_capable) {
+          in.result.pose.valid = false;
+          in.result.pose.tag_count = 0;
+          in.result.pose_trust = "no_apriltag";
+        }
         recent_copy.assign(cam->recent_results.begin(),
                            cam->recent_results.end());
         const uint32_t mw = neg_mode.width > 0 ? neg_mode.width
@@ -4227,7 +4533,7 @@ void VisionServer::FusionAndNtLoop() {
       }
 
       if (in.enabled && !cam_persisted_offline) {
-        if (!cam_ext_valid) {
+        if (cam_pose_capable && !cam_ext_valid) {
           cur_invalid_ext_cams.push_back(in.name);
         } else if (!cam_stages_valid) {
           cur_stage_fault_cams.push_back(in.name);
@@ -4243,7 +4549,7 @@ void VisionServer::FusionAndNtLoop() {
         }
         prev_succ = rstats.frames_succeeded;
       }
-      if (in.enabled && !in.fault_active && cam_ext_valid &&
+      if (in.enabled && !in.fault_active && cam_pose_capable && cam_ext_valid &&
           in.calibrated_for_resolution) {
         max_period_ms = std::max(max_period_ms, in.frame_period_ms);
       }
@@ -4305,6 +4611,10 @@ void VisionServer::FusionAndNtLoop() {
         imu_prior ? &(*imu_prior) : nullptr, vision::kStaleFrameThresholdMs,
         kDefaultMaxSyncSpreadMs, now_ns, gyro_hist);
     fused.truth = demo_truth;
+
+    if (fused.valid && fused.timestamp_ns > 0 && fused_pose_history_) {
+      fused_pose_history_->AddSample(fused.timestamp_ns, fused.pose_3d);
+    }
 
     {
       std::lock_guard lock(config_mu_);
@@ -4501,8 +4811,10 @@ void VisionServer::AcceptLoop() {
             }
             if (c.header_end != std::string::npos && !c.content_len_parsed) {
               c.content_len_parsed = true;
+              const std::string_view hdr_view =
+                  std::string_view(c.rx).substr(0, c.header_end + 2);
               const HttpFramingResult framing = ParseHttpFraming(
-                  std::string_view(c.rx).substr(0, c.header_end + 2));
+                  hdr_view, MaxHttpBodyBytesForHeaderBlock(hdr_view));
               if (framing.status != HttpFramingStatus::kOk) {
                 // Hand off immediately so HandleHttpClientImpl emits the exact
                 // 400 / 413 / 501 response without waiting for an invalid body.
@@ -4511,6 +4823,12 @@ void VisionServer::AcceptLoop() {
                 break;
               }
               c.content_len = framing.content_length;
+              // Hand large model uploads directly to an HTTP worker thread so
+              // AcceptLoop never stalls or hits the 2 s small-request deadline.
+              if (c.content_len > kMaxHttpBodyBytes) {
+                ready = true;
+                break;
+              }
             }
             if (c.header_end != std::string::npos &&
                 c.rx.size() >=
@@ -4698,6 +5016,8 @@ nlohmann::json VisionServer::BuildCameraStateJson(CameraSlot* cam,
           : 0.0;
 
   const bool ext_valid = cam->config.HasValidExtrinsics();
+  const bool pose_capable =
+      vision::HasEnabledAprilTagStage(cam->config.pipeline_stages);
 
   std::string status = "ok";
   std::string fault_msg = src_fault_msg;
@@ -4733,7 +5053,8 @@ nlohmann::json VisionServer::BuildCameraStateJson(CameraSlot* cam,
       fault_msg = "Camera stream frozen (no new frames received).";
     }
   } else if (mode_mismatch || exposure_ignored || gain_ignored ||
-             !cam->calibrated_for_resolution || !ext_valid ||
+             (pose_capable && !cam->calibrated_for_resolution) ||
+             (pose_capable && !ext_valid) ||
              cam->port_swapped ||
              !cam->latest_result.unknown_tag_ids.empty() ||
              cam->latest_result.pose_trust == "high_ambiguity") {
@@ -4742,10 +5063,10 @@ nlohmann::json VisionServer::BuildCameraStateJson(CameraSlot* cam,
       if (cam->port_swapped) {
         fault_msg =
             "Physical USB port swap detected — verify mounts with Identify.";
-      } else if (!ext_valid) {
+      } else if (pose_capable && !ext_valid) {
         fault_msg =
             "Camera extrinsics invalid or out of range — pose publishing disabled.";
-      } else if (!cam->calibrated_for_resolution) {
+      } else if (pose_capable && !cam->calibrated_for_resolution) {
         const auto* existing_cal =
             cam->config.FindCalibration(neg_mode.width, neg_mode.height);
         const std::string res_key =
@@ -4793,19 +5114,27 @@ nlohmann::json VisionServer::BuildCameraStateJson(CameraSlot* cam,
     latest_res_json = cam->latest_result.ToJson();
     latest_res_json["frame_age_ms"] = frame_age_ms;
     latest_res_json["calibrated_for_resolution"] = cam->calibrated_for_resolution;
-    if (!cam->calibrated_for_resolution) {
-      latest_res_json["pose_trust"] = "uncalibrated";
+    if (!pose_capable) {
+      latest_res_json["pose_trust"] = "no_apriltag";
       if (latest_res_json.contains("pose") &&
           latest_res_json["pose"].is_object()) {
         latest_res_json["pose"]["valid"] = false;
       }
-    }
-    if (!ext_valid) {
-      latest_res_json["pose_trust"] = "invalid";
-      latest_res_json["error"] = "invalid_extrinsics";
-      if (latest_res_json.contains("pose") &&
-          latest_res_json["pose"].is_object()) {
-        latest_res_json["pose"]["valid"] = false;
+    } else {
+      if (!cam->calibrated_for_resolution) {
+        latest_res_json["pose_trust"] = "uncalibrated";
+        if (latest_res_json.contains("pose") &&
+            latest_res_json["pose"].is_object()) {
+          latest_res_json["pose"]["valid"] = false;
+        }
+      }
+      if (!ext_valid) {
+        latest_res_json["pose_trust"] = "invalid";
+        latest_res_json["error"] = "invalid_extrinsics";
+        if (latest_res_json.contains("pose") &&
+            latest_res_json["pose"].is_object()) {
+          latest_res_json["pose"]["valid"] = false;
+        }
       }
     }
     if (latest_res_json.contains("tags") && latest_res_json["tags"].is_array()) {
@@ -4889,6 +5218,7 @@ nlohmann::json VisionServer::BuildCameraStateJson(CameraSlot* cam,
       {"latency_offset_ms", cam->config.latency_offset_ms},
       {"detector", cam->config.detector.ToJson()},
       {"pipeline_stages", std::move(stages_arr)},
+      {"pose_capable", pose_capable},
       {"stream", cam->config.stream.ToJson()},
       {"latest_result", std::move(latest_res_json)},
   };
@@ -4900,6 +5230,145 @@ nlohmann::json VisionServer::BuildCameraStateJson(CameraSlot* cam,
     cam_json["extrinsics_error"] = cam->config.extrinsics_error;
   }
   return cam_json;
+}
+
+nlohmann::json VisionServer::BuildMlCapabilitiesJson() const {
+  nlohmann::json runtimes_arr = nlohmann::json::array();
+  for (const auto& rt : vision::ListMlRuntimes()) {
+    runtimes_arr.push_back(rt.ToJson());
+  }
+  nlohmann::json models_arr = nlohmann::json::array();
+  for (const auto& m : ListModelsInDirectory(config_.models_dir)) {
+    models_arr.push_back(m.ToJson());
+  }
+  return nlohmann::json{
+      {"models_dir", config_.models_dir.string()},
+      {"runtimes", std::move(runtimes_arr)},
+      {"compute_units",
+       nlohmann::json::array({"all", "cpu_and_ne", "cpu_and_gpu", "cpu_only"})},
+      {"models", std::move(models_arr)},
+  };
+}
+
+nlohmann::json VisionServer::BuildField3dJson() const {
+  std::string active_name;
+  {
+    std::lock_guard lock(config_mu_);
+    active_name = active_field_mesh_name_;
+  }
+  nlohmann::json meshes_arr = nlohmann::json::array();
+  for (const auto& m : ListFieldMeshesInDirectory(config_.fields_dir)) {
+    meshes_arr.push_back(m.ToJson());
+  }
+  return nlohmann::json{
+      {"fields_dir", config_.fields_dir.string()},
+      {"active_mesh", std::move(active_name)},
+      {"metal_renderer_available", vision::IsMetalFieldRendererAvailable()},
+      {"meshes", std::move(meshes_arr)},
+  };
+}
+
+bool VisionServer::ApplyFieldMeshToSyntheticCameras(
+    const std::filesystem::path& glb_path,
+    std::string* error) {
+  // Validate the full .glb container once strictly off-lock (never inside
+  // `CameraRunner::SourceHolder::mu`, and even in live mode with 0 synthetic
+  // cameras) before updating camera sources.
+  if (!glb_path.empty()) {
+    FieldLayout layout_copy;
+    {
+      std::lock_guard lock(config_mu_);
+      layout_copy = layout_;
+    }
+    vision::GlbLoadOptions load_opts;
+    load_opts.align_layout = &layout_copy;
+    vision::FieldSceneMesh probe;
+    if (!vision::LoadGlbFromFile(glb_path, load_opts, &probe, error)) {
+      return false;
+    }
+  }
+
+  const auto cams = SnapshotCameras();
+  std::vector<std::pair<std::shared_ptr<CameraSlot>, std::string>> applied_prev;
+  applied_prev.reserve(cams.size());
+  const std::string target_str = glb_path.string();
+
+  for (const auto& cam : cams) {
+    if (!cam || !cam->runner) continue;
+    bool ok = true;
+    bool was_synthetic = false;
+    std::string prev_path;
+    std::string cam_err;
+    cam->runner->WithSource([&](CameraSource* src) {
+      if (auto* syn = dynamic_cast<SyntheticCameraSource*>(src)) {
+        was_synthetic = true;
+        prev_path = syn->ActiveFieldGlbPath();
+        ok = syn->UpdateFieldGlbPath(target_str, &cam_err,
+                                     /*validate_file=*/false);
+      }
+    });
+    if (!ok) {
+      for (const auto& [prev_cam, old_glb] : applied_prev) {
+        if (!prev_cam || !prev_cam->runner) continue;
+        prev_cam->runner->WithSource([&](CameraSource* src) {
+          if (auto* syn = dynamic_cast<SyntheticCameraSource*>(src)) {
+            (void)syn->UpdateFieldGlbPath(old_glb, nullptr,
+                                          /*validate_file=*/false);
+          }
+        });
+      }
+      if (error) {
+        *error = cam_err.empty() ? "failed loading 3D field mesh" : cam_err;
+      }
+      return false;
+    }
+    if (was_synthetic) {
+      applied_prev.emplace_back(cam, std::move(prev_path));
+    }
+  }
+  return true;
+}
+
+nlohmann::json VisionServer::BuildSlamSummaryJson(int64_t now_ns) const {
+  std::vector<std::string> enabled_depth_cameras;
+  for (const auto& cam : SnapshotCameras()) {
+    if (!cam) continue;
+    std::lock_guard lk(cam->mu);
+    if (cam->config.enabled && !cam->persisted_offline &&
+        cam->pipeline_stages_valid &&
+        HasEnabledDepthStage(cam->config.pipeline_stages)) {
+      enabled_depth_cameras.push_back(cam->stable_key);
+    }
+  }
+  nlohmann::json summary =
+      slam_mapper_ ? slam_mapper_->GetSummary(now_ns).ToJson()
+                   : vision::SlamSummary{}.ToJson();
+  const bool has_depth = !enabled_depth_cameras.empty();
+  summary["enabled_depth_cameras"] = std::move(enabled_depth_cameras);
+  summary["has_depth_pipeline"] = has_depth;
+  if (!has_depth) {
+    summary["active"] = false;
+    summary["frame_mode"] = "inactive";
+  }
+  return summary;
+}
+
+void VisionServer::SyncSlamActiveState() {
+  if (!slam_mapper_) return;
+  bool any_depth = false;
+  for (const auto& cam : SnapshotCameras()) {
+    if (!cam) continue;
+    std::lock_guard lk(cam->mu);
+    if (cam->config.enabled && !cam->persisted_offline &&
+        cam->pipeline_stages_valid &&
+        HasEnabledDepthStage(cam->config.pipeline_stages)) {
+      any_depth = true;
+      break;
+    }
+  }
+  if (!any_depth) {
+    slam_mapper_->Reset();
+  }
 }
 
 nlohmann::json VisionServer::BuildAppSnapshotJson() const {
@@ -5102,6 +5571,9 @@ nlohmann::json VisionServer::BuildAppSnapshotJson() const {
            {"bytes_written", recorder_ ? recorder_->bytes_written() : 0},
            {"max_bytes", recorder_ ? recorder_->max_bytes() : 0},
        }},
+      {"ml_capabilities", BuildMlCapabilitiesJson()},
+      {"field_3d", BuildField3dJson()},
+      {"slam", BuildSlamSummaryJson(now_ns)},
       {"cameras", std::move(cameras_arr)},
   };
   if (!config_load_error_copy.empty()) {
@@ -5227,6 +5699,8 @@ nlohmann::json VisionServer::BuildVis2MetadataJson(
   const bool controls_degraded = !rstats.controls_applied;
   const bool identify_active = (now_ns < cam->identify_until_ns);
   const bool ext_valid = cam->config.HasValidExtrinsics();
+  const bool pose_capable =
+      vision::HasEnabledAprilTagStage(cam->config.pipeline_stages);
 
   std::string status = "ok";
   if (cam->persisted_offline) {
@@ -5245,7 +5719,8 @@ nlohmann::json VisionServer::BuildVis2MetadataJson(
   } else if (cam_stale) {
     status = "stale";
   } else if (mode_mismatch || controls_degraded ||
-             !cam->calibrated_for_resolution || !ext_valid ||
+             (pose_capable && !cam->calibrated_for_resolution) ||
+             (pose_capable && !ext_valid) ||
              cam->port_swapped ||
              !cam->latest_result.unknown_tag_ids.empty() ||
              cam->latest_result.pose_trust == "high_ambiguity") {
@@ -5256,17 +5731,24 @@ nlohmann::json VisionServer::BuildVis2MetadataJson(
   if (rstats.frames_processed > 0 || cam->latest_result.sequence_number > 0) {
     result_json["frame_age_ms"] = frame_age_ms;
     result_json["calibrated_for_resolution"] = cam->calibrated_for_resolution;
-    if (!cam->calibrated_for_resolution) {
-      result_json["pose_trust"] = "uncalibrated";
+    if (!pose_capable) {
+      result_json["pose_trust"] = "no_apriltag";
       if (result_json.contains("pose") && result_json["pose"].is_object()) {
         result_json["pose"]["valid"] = false;
       }
-    }
-    if (!ext_valid) {
-      result_json["pose_trust"] = "invalid";
-      result_json["error"] = "invalid_extrinsics";
-      if (result_json.contains("pose") && result_json["pose"].is_object()) {
-        result_json["pose"]["valid"] = false;
+    } else {
+      if (!cam->calibrated_for_resolution) {
+        result_json["pose_trust"] = "uncalibrated";
+        if (result_json.contains("pose") && result_json["pose"].is_object()) {
+          result_json["pose"]["valid"] = false;
+        }
+      }
+      if (!ext_valid) {
+        result_json["pose_trust"] = "invalid";
+        result_json["error"] = "invalid_extrinsics";
+        if (result_json.contains("pose") && result_json["pose"].is_object()) {
+          result_json["pose"]["valid"] = false;
+        }
       }
     }
     if (result_json.contains("tags") && result_json["tags"].is_array()) {
@@ -5320,6 +5802,7 @@ nlohmann::json VisionServer::BuildVis2MetadataJson(
       {"status", std::move(status)},
       {"os_fault", std::string(CameraFaultToString(fault))},
       {"identify_active", identify_active},
+      {"pose_capable", pose_capable},
       {"calibrated_for_resolution", cam->calibrated_for_resolution},
       {"result", std::move(result_json)},
   };
@@ -5996,14 +6479,17 @@ bool VisionServer::SaveConfig(std::string* error_out, bool check_match_lock,
   for (const auto& cam : cameras_) {
     bool ext_valid = true;
     bool stages_valid = true;
+    bool pose_capable = true;
     std::string stages_err;
     {
       std::lock_guard lk(cam->mu);
       ext_valid = cam->config.HasValidExtrinsics();
       stages_valid = cam->pipeline_stages_valid;
       stages_err = cam->pipeline_stages_error;
+      pose_capable =
+          vision::HasEnabledAprilTagStage(cam->config.pipeline_stages);
     }
-    if (!ext_valid) {
+    if (pose_capable && !ext_valid) {
       const std::string prefix = "cameras[" + cam->stable_key + "].extrinsics";
       bool found = false;
       for (const auto& w : config_warnings_) {
@@ -6062,7 +6548,9 @@ void VisionServer::SyncNt4Health() const {
         cam->runner ? cam->runner->GetStats() : CameraRunnerStats{};
     std::lock_guard lk(cam->mu);
     if (!cam->config.enabled || cam->persisted_offline) continue;
-    if (!cam->config.HasValidExtrinsics()) {
+    const bool pose_capable =
+        vision::HasEnabledAprilTagStage(cam->config.pipeline_stages);
+    if (pose_capable && !cam->config.HasValidExtrinsics()) {
       invalid_ext_cams.push_back(cam->config.name);
     } else if (!cam->pipeline_stages_valid) {
       stage_fault_cams.push_back(cam->config.name);
@@ -6106,6 +6594,8 @@ void VisionServer::PublishCameraUnhealthyToNt4(
     }
     const bool ext_ok = cam->config.HasValidExtrinsics();
     const bool stages_ok = cam->pipeline_stages_valid;
+    const bool pose_capable =
+        vision::HasEnabledAprilTagStage(cam->config.pipeline_stages);
     res.camera_id = cam->camera_id;
     res.camera_name = cam->config.name;
     res.sequence_number = cam->latest_result.sequence_number;
@@ -6119,11 +6609,18 @@ void VisionServer::PublishCameraUnhealthyToNt4(
     res.calibrated_for_resolution = cam->calibrated_for_resolution;
     res.pose.valid = false;
     res.pose.tag_count = 0;
-    res.pose_trust = ext_ok ? "invalid" : "invalid_extrinsics";
-    if (!ext_ok) {
-      res.error_message = "invalid_extrinsics";
-    } else if (!reason.empty()) {
-      res.error_message = std::string(reason);
+    if (!pose_capable) {
+      res.pose_trust = "no_apriltag";
+      if (!reason.empty()) {
+        res.error_message = std::string(reason);
+      }
+    } else {
+      res.pose_trust = ext_ok ? "invalid" : "invalid_extrinsics";
+      if (!ext_ok) {
+        res.error_message = "invalid_extrinsics";
+      } else if (!reason.empty()) {
+        res.error_message = std::string(reason);
+      }
     }
 
     tel.camera_id = cam->camera_id;
@@ -6203,6 +6700,9 @@ void VisionServer::ApplyFieldLayout(const FieldLayout& layout,
       });
     }
   }
+  if (slam_mapper_) {
+    slam_mapper_->SetFieldLayout(layout);
+  }
   if (nt4_adapter_) {
     nt4_adapter_->SetLayoutStatus(layout_err.empty(), layout_err, layout.name,
                                   layout.layout_version,
@@ -6259,6 +6759,13 @@ bool VisionServer::ApplyImportedConfig(const VisionConfig& imported,
         *error = "camera '" + cam->stable_key +
                  "' pipeline_stages exceeds maximum of " +
                  std::to_string(kMaxPipelineStages) + " stages";
+      }
+      return false;
+    }
+    if (!vision::HasAnyEnabledStage(src.pipeline_stages)) {
+      if (error) {
+        *error = "camera '" + cam->stable_key +
+                 "' pipeline_stages must include at least one enabled stage";
       }
       return false;
     }
@@ -6454,6 +6961,16 @@ bool VisionServer::ApplyImportedConfig(const VisionConfig& imported,
           pu.cam->config.raw_invalid_pipeline_stages.reset();
           pu.cam->pipeline_stages_valid = true;
           pu.cam->pipeline_stages_error.clear();
+          if (!HasEnabledDepthStage(pu.src.pipeline_stages)) {
+            pu.cam->recent_frames.clear();
+          }
+          if (!vision::HasEnabledAprilTagStage(pu.src.pipeline_stages)) {
+            pu.cam->latest_result.pose.valid = false;
+            pu.cam->latest_result.pose.tag_count = 0;
+            pu.cam->latest_result.pose_trust = "no_apriltag";
+            pu.cam->latest_result.tags.clear();
+            pu.cam->recent_results.clear();
+          }
         }
         ClearPipelineStagesWarningsLocked(pu.cam->stable_key);
         {
@@ -6474,7 +6991,9 @@ bool VisionServer::ApplyImportedConfig(const VisionConfig& imported,
             }
           }
         }
-        if (HasValidExtrinsics(pu.next_ext)) {
+        const bool next_pose_capable =
+            vision::HasEnabledAprilTagStage(pu.src.pipeline_stages);
+        if (!next_pose_capable || HasValidExtrinsics(pu.next_ext)) {
           ClearExtrinsicsWarningsLocked(pu.cam->stable_key);
         } else {
           const std::string prefix =
@@ -6517,6 +7036,9 @@ bool VisionServer::ApplyImportedConfig(const VisionConfig& imported,
 
   // Apply live pipeline, source, and NT4 updates strictly outside config_mu_.
   if (next_layout.has_value()) {
+    if (slam_mapper_) {
+      slam_mapper_->SetFieldLayout(*next_layout);
+    }
     for (const auto& cam : cams) {
       if (!cam || !cam->runner) continue;
       if (auto pipe = cam->runner->pipeline()) {
@@ -6552,13 +7074,14 @@ bool VisionServer::ApplyImportedConfig(const VisionConfig& imported,
         pu.cam->latest_result.pose_trust = "invalid";
         pu.cam->latest_result.tags.clear();
         pu.cam->recent_results.clear();
+        pu.cam->recent_frames.clear();
         pu.cam->last_reopen_ns = NowNs();
         pu.cam->unhealthy_nt_published = false;
       }
       pu.cam->runner->SetEnabled(pu.src.enabled);
       pu.cam->runner->WithSource([&](CameraSource* csrc) {
         if (csrc) {
-          csrc->SetMode(pu.src.requested_mode);
+          csrc->SetMode(EffectiveCaptureModeForSource(pu.src, csrc));
           csrc->SetControls(pu.src.controls);
           if (pu.src.enabled && !pu.was_enabled) {
             csrc->Start();
@@ -6583,6 +7106,7 @@ bool VisionServer::ApplyImportedConfig(const VisionConfig& imported,
         pu.cam->latest_result.pose_trust = "invalid";
         pu.cam->latest_result.tags.clear();
         pu.cam->recent_results.clear();
+        pu.cam->recent_frames.clear();
       }
     }
     if (nt4_adapter_) {
@@ -6610,6 +7134,7 @@ bool VisionServer::ApplyImportedConfig(const VisionConfig& imported,
   } else {
     SyncNt4Health();
   }
+  SyncSlamActiveState();
   WakeFusionLoop();
   BumpStateVersion();
   if (http_status) *http_status = kHttpStatusOk;
@@ -7054,8 +7579,32 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
     return;
   }
 
-  const HttpFramingResult framing =
-      ParseHttpFraming(std::string_view(req).substr(0, header_end + 2));
+  const std::string hdr_block = req.substr(0, header_end + 2);
+  const auto first_line_end = hdr_block.find("\r\n");
+  const std::string first_line =
+      (first_line_end == std::string::npos)
+          ? hdr_block
+          : hdr_block.substr(0, first_line_end);
+  std::istringstream fls(first_line);
+  std::string method, raw_target;
+  fls >> method >> raw_target;
+  const auto qpos = raw_target.find('?');
+  const std::string path =
+      (qpos == std::string::npos) ? raw_target : raw_target.substr(0, qpos);
+  const std::string query =
+      (qpos == std::string::npos) ? std::string() : raw_target.substr(qpos + 1);
+
+  const bool is_model_upload_route =
+      (method == "POST" && path == kModelUploadRoutePath);
+  const bool is_field_mesh_upload_route =
+      (method == "POST" && path == kFieldMeshUploadRoutePath);
+  const size_t max_body_bytes =
+      is_model_upload_route
+          ? kMaxModelUploadBytes
+          : (is_field_mesh_upload_route ? kMaxFieldMeshUploadBytes
+                                        : kMaxHttpBodyBytes);
+
+  const HttpFramingResult framing = ParseHttpFraming(hdr_block, max_body_bytes);
   if (framing.status != HttpFramingStatus::kOk) {
     const int status =
         (framing.status == HttpFramingStatus::kPayloadTooLarge)
@@ -7067,6 +7616,214 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
     return;
   }
   const size_t content_len = framing.content_length;
+
+  const std::string origin = ExtractHeader(hdr_block, "Origin");
+  const std::string host = ExtractHeader(hdr_block, "Host");
+
+  const bool is_mutating =
+      (method == "POST" || method == "DELETE" || method == "PUT" ||
+       method == "PATCH");
+  const bool is_api_or_ws =
+      (path == "/ws" || path == "/api" || path.rfind("/api/", 0) == 0);
+
+  if (is_model_upload_route || is_field_mesh_upload_route) {
+    if (!IsValidUtf8String(raw_target) || !IsValidUtf8String(path) ||
+        !IsValidUtf8String(UrlDecodePath(path))) {
+      SendJson(cfd, kHttpStatusBadRequest,
+               {{"error", "invalid UTF-8 in request URI"}});
+      return;
+    }
+    if (!IsAllowedHostHeader(host, cfd)) {
+      SendJson(cfd, kHttpStatusForbidden, {{"error", "forbidden Host header"}});
+      return;
+    }
+    if (!origin.empty() && !IsSameOrigin(origin, host)) {
+      SendJson(cfd, kHttpStatusForbidden,
+               {{"error", "cross-origin request forbidden"}});
+      return;
+    }
+    if (IsMatchLocked()) {
+      SendMatchLocked(cfd);
+      return;
+    }
+
+    const auto params = ParseQueryParams(query);
+    const auto fit = params.find("filename");
+    if (fit == params.end() || fit->second.empty()) {
+      SendJson(cfd, kHttpStatusBadRequest,
+               {{"error", "missing filename query parameter"}});
+      return;
+    }
+    const std::string filename = fit->second;
+    if (!IsValidUtf8String(filename)) {
+      SendJson(cfd, kHttpStatusBadRequest,
+               {{"error", "invalid UTF-8 in filename query parameter"}});
+      return;
+    }
+    if (content_len == 0) {
+      SendJson(cfd, kHttpStatusBadRequest,
+               {{"error", is_model_upload_route
+                              ? "uploaded model payload is empty"
+                              : "uploaded field mesh payload is empty"}});
+      return;
+    }
+
+    timeval upload_rcv_tv{.tv_sec = kHttpModelUploadRecvTimeoutS, .tv_usec = 0};
+    ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &upload_rcv_tv,
+                 sizeof(upload_rcv_tv));
+
+    std::vector<uint8_t> upload_bytes;
+    upload_bytes.reserve(content_len);
+    const size_t body_offset = header_end + kHttpHeaderTerminatorBytes;
+    if (req.size() > body_offset) {
+      const size_t pre_len = std::min(content_len, req.size() - body_offset);
+      const auto* pre_ptr =
+          reinterpret_cast<const uint8_t*>(req.data() + body_offset);
+      upload_bytes.insert(upload_bytes.end(), pre_ptr, pre_ptr + pre_len);
+    }
+    req.clear();
+    req.shrink_to_fit();
+
+    std::vector<uint8_t> chunk(kHttpUploadRecvChunkBytes);
+    while (upload_bytes.size() < content_len) {
+      if (stopping_.load(std::memory_order_acquire)) return;
+      const size_t want =
+          std::min(chunk.size(), content_len - upload_bytes.size());
+      const ssize_t n = ::recv(cfd, chunk.data(), want, 0);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) break;
+      upload_bytes.insert(upload_bytes.end(), chunk.begin(),
+                          chunk.begin() + n);
+    }
+    if (upload_bytes.size() < content_len) {
+      if (!stopping_.load(std::memory_order_acquire)) {
+        SendJson(cfd, kHttpStatusBadRequest,
+                 {{"error", "incomplete HTTP request body"}});
+      }
+      return;
+    }
+
+    if (is_model_upload_route) {
+      // Stage, validate, unzip, and audit completely outside
+      // `match_lock_gate_mu_` so Match Lock toggles are never stalled by large
+      // disk writes or unzip; only acquire `match_lock_gate_mu_` around the
+      // final atomic rename commit.
+      bool locked = false;
+      const ModelUploadResult upload_res = SaveUploadedModel(
+          config_.models_dir, filename, upload_bytes,
+          [&](std::function<bool()> commit_fn) -> bool {
+            std::shared_lock<std::shared_mutex> gate_lk(match_lock_gate_mu_);
+            if (IsMatchLocked()) {
+              locked = true;
+              return false;
+            }
+            return commit_fn();
+          });
+      if (locked) {
+        SendMatchLocked(cfd);
+        return;
+      }
+      if (upload_res.status != ModelUploadStatus::kOk) {
+        const int status =
+            (upload_res.status == ModelUploadStatus::kPayloadTooLarge)
+                ? kHttpStatusPayloadTooLarge
+                : ((upload_res.status == ModelUploadStatus::kIoError)
+                       ? kHttpStatusInternalError
+                       : kHttpStatusBadRequest);
+        SendJson(cfd, status,
+                 {{"error", upload_res.error.empty() ? "failed saving model"
+                                                     : upload_res.error}});
+        return;
+      }
+
+      nlohmann::json models_arr = nlohmann::json::array();
+      for (const auto& m : ListModelsInDirectory(config_.models_dir)) {
+        models_arr.push_back(m.ToJson());
+      }
+      BumpStateVersion();
+      SendJson(cfd, kHttpStatusOk,
+               {{"model", upload_res.model.ToJson()},
+                {"models", std::move(models_arr)}});
+      return;
+    }
+
+    // POST /api/field/mesh/upload?filename=<name>.glb[&activate=1]
+    bool activate = false;
+    if (auto ait = params.find("activate"); ait != params.end()) {
+      const std::string lower_act = ToLowerAscii(ait->second);
+      activate = (lower_act == "1" || lower_act == "true");
+    }
+
+    bool locked = false;
+    const FieldMeshUploadResult upload_res = SaveUploadedFieldMesh(
+        config_.fields_dir, filename, upload_bytes,
+        [&](std::function<bool()> commit_fn) -> bool {
+          std::shared_lock<std::shared_mutex> gate_lk(match_lock_gate_mu_);
+          if (IsMatchLocked()) {
+            locked = true;
+            return false;
+          }
+          return commit_fn();
+        });
+    if (locked) {
+      SendMatchLocked(cfd);
+      return;
+    }
+    if (upload_res.status != FieldMeshUploadStatus::kOk) {
+      const int status =
+          (upload_res.status == FieldMeshUploadStatus::kPayloadTooLarge)
+              ? kHttpStatusPayloadTooLarge
+              : ((upload_res.status == FieldMeshUploadStatus::kIoError)
+                     ? kHttpStatusInternalError
+                     : kHttpStatusBadRequest);
+      SendJson(cfd, status,
+               {{"error", upload_res.error.empty() ? "failed saving field mesh"
+                                                   : upload_res.error}});
+      return;
+    }
+
+    if (activate) {
+      std::filesystem::path resolved_path;
+      std::string err;
+      if (!ResolveFieldMeshPath(config_.fields_dir, upload_res.mesh.name,
+                                &resolved_path, &err)) {
+        SendJson(cfd, kHttpStatusBadRequest, {{"error", err}});
+        return;
+      }
+      std::filesystem::path prev_path;
+      {
+        std::lock_guard lock(config_mu_);
+        prev_path = active_field_mesh_path_;
+      }
+      if (!ApplyFieldMeshToSyntheticCameras(resolved_path, &err)) {
+        SendJson(cfd, kHttpStatusBadRequest, {{"error", err}});
+        return;
+      }
+      bool lock_race = false;
+      {
+        std::shared_lock<std::shared_mutex> gate_lk(match_lock_gate_mu_);
+        if (IsMatchLocked()) {
+          lock_race = true;
+        } else {
+          std::lock_guard lock(config_mu_);
+          active_field_mesh_name_ = upload_res.mesh.name;
+          active_field_mesh_path_ = resolved_path;
+        }
+      }
+      if (lock_race) {
+        (void)ApplyFieldMeshToSyntheticCameras(prev_path, nullptr);
+        SendMatchLocked(cfd);
+        return;
+      }
+    }
+
+    BumpStateVersion();
+    SendJson(cfd, kHttpStatusOk,
+             {{"mesh", upload_res.mesh.ToJson()},
+              {"field_3d", BuildField3dJson()}});
+    return;
+  }
+
   while (req.size() < header_end + kHttpHeaderTerminatorBytes + content_len) {
     if (stopping_.load(std::memory_order_acquire)) return;
     const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
@@ -7084,16 +7841,6 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
 
   const std::string body =
       req.substr(header_end + kHttpHeaderTerminatorBytes, content_len);
-  const auto first_line_end = req.find("\r\n");
-  const std::string first_line = req.substr(0, first_line_end);
-  std::istringstream fls(first_line);
-  std::string method, raw_target;
-  fls >> method >> raw_target;
-  const auto qpos = raw_target.find('?');
-  const std::string path =
-      (qpos == std::string::npos) ? raw_target : raw_target.substr(0, qpos);
-  const std::string query =
-      (qpos == std::string::npos) ? std::string() : raw_target.substr(qpos + 1);
 
   if (!IsValidUtf8String(raw_target) || !IsValidUtf8String(path) ||
       !IsValidUtf8String(UrlDecodePath(path))) {
@@ -7101,16 +7848,6 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
              {{"error", "invalid UTF-8 in request URI"}});
     return;
   }
-
-  const std::string hdr_block = req.substr(0, header_end + 2);
-  const std::string origin = ExtractHeader(hdr_block, "Origin");
-  const std::string host = ExtractHeader(hdr_block, "Host");
-
-  const bool is_mutating =
-      (method == "POST" || method == "DELETE" || method == "PUT" ||
-       method == "PATCH");
-  const bool is_api_or_ws =
-      (path == "/ws" || path == "/api" || path.rfind("/api/", 0) == 0);
 
   if ((method == "OPTIONS" || is_mutating || is_api_or_ws) &&
       !IsAllowedHostHeader(host, cfd)) {
@@ -7218,6 +7955,195 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
   // ---- Primary State & Legacy Read Endpoints ----
   if (method == "GET" && path == "/api/state") {
     SendJson(cfd, kHttpStatusOk, BuildAppSnapshotJson());
+    return;
+  }
+
+  if (method == "GET" && path == "/api/models") {
+    SendJson(cfd, kHttpStatusOk, BuildMlCapabilitiesJson());
+    return;
+  }
+
+  // ---- 3D Field CAD (.glb) Endpoints ----
+  if (method == "GET" && path == "/api/field/meshes") {
+    SendJson(cfd, kHttpStatusOk, BuildField3dJson());
+    return;
+  }
+
+  if (method == "GET" && path == "/api/field/mesh.glb") {
+    std::filesystem::path mesh_path;
+    {
+      std::lock_guard lock(config_mu_);
+      mesh_path = active_field_mesh_path_;
+    }
+    if (mesh_path.empty()) {
+      SendJson(cfd, kHttpStatusNotFound,
+               {{"error",
+                 "no active .glb field mesh (using built-in procedural 3D "
+                 "field)"}});
+      return;
+    }
+    struct stat st {};
+    if (::lstat(mesh_path.c_str(), &st) != 0 || S_ISLNK(st.st_mode) ||
+        !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        static_cast<uint64_t>(st.st_size) > kMaxFieldMeshUploadBytes) {
+      SendJson(cfd, kHttpStatusNotFound,
+               {{"error", "active .glb field mesh is unavailable"}});
+      return;
+    }
+    std::ifstream in(mesh_path, std::ios::binary);
+    if (!in.is_open()) {
+      SendJson(cfd, kHttpStatusNotFound,
+               {{"error", "failed opening active .glb field mesh"}});
+      return;
+    }
+    std::vector<uint8_t> glb_bytes(static_cast<size_t>(st.st_size));
+    if (!in.read(reinterpret_cast<char*>(glb_bytes.data()),
+                 static_cast<std::streamsize>(glb_bytes.size()))) {
+      SendJson(cfd, kHttpStatusInternalError,
+               {{"error", "failed reading active .glb field mesh"}});
+      return;
+    }
+    SendHttpResponse(cfd, kHttpStatusOk, "model/gltf-binary", glb_bytes.data(),
+                     glb_bytes.size());
+    return;
+  }
+
+  if (method == "POST" && path == "/api/field/mesh/select") {
+    try {
+      const auto j = nlohmann::json::parse(body);
+      if (!j.is_object() || !j.contains("mesh") || !j["mesh"].is_string()) {
+        SendJson(cfd, kHttpStatusBadRequest,
+                 {{"error", "expected JSON object with string field 'mesh'"}});
+        return;
+      }
+      const std::string mesh_name = j["mesh"].get<std::string>();
+      if (IsMatchLocked()) {
+        SendMatchLocked(cfd);
+        return;
+      }
+
+      std::filesystem::path next_path;
+      if (!mesh_name.empty()) {
+        std::string err;
+        if (!ResolveFieldMeshPath(config_.fields_dir, mesh_name, &next_path,
+                                  &err)) {
+          const bool not_found =
+              (err.rfind("field mesh not found:", 0) == 0);
+          SendJson(cfd,
+                   not_found ? kHttpStatusNotFound : kHttpStatusBadRequest,
+                   {{"error", err}});
+          return;
+        }
+      }
+
+      std::filesystem::path prev_path;
+      {
+        std::lock_guard lock(config_mu_);
+        prev_path = active_field_mesh_path_;
+      }
+
+      std::string load_err;
+      if (!ApplyFieldMeshToSyntheticCameras(next_path, &load_err)) {
+        SendJson(cfd, kHttpStatusBadRequest,
+                 {{"error", load_err.empty() ? "failed loading 3D field mesh"
+                                             : load_err}});
+        return;
+      }
+
+      bool locked = false;
+      {
+        std::shared_lock<std::shared_mutex> gate_lk(match_lock_gate_mu_);
+        if (IsMatchLocked()) {
+          locked = true;
+        } else {
+          std::lock_guard lock(config_mu_);
+          active_field_mesh_name_ = mesh_name;
+          active_field_mesh_path_ = next_path;
+        }
+      }
+      if (locked) {
+        (void)ApplyFieldMeshToSyntheticCameras(prev_path, nullptr);
+        SendMatchLocked(cfd);
+        return;
+      }
+      BumpStateVersion();
+      SendJson(cfd, kHttpStatusOk, BuildField3dJson());
+    } catch (const std::exception& e) {
+      SendJson(cfd, kHttpStatusBadRequest, {{"error", e.what()}});
+    }
+    return;
+  }
+
+  // ---- Hybrid 2D/3D SLAM Mapping Endpoints ----
+  if (method == "GET" && path == "/api/slam/grid") {
+    const nlohmann::json grid =
+        slam_mapper_ ? slam_mapper_->GetGridJson(NowNs())
+                     : nlohmann::json::object();
+    SendJson(cfd, kHttpStatusOk, grid);
+    return;
+  }
+
+  if (method == "GET" && path == "/api/slam/cloud") {
+    const std::vector<uint8_t> cloud =
+        slam_mapper_ ? slam_mapper_->EncodeCloudBinary(NowNs())
+                     : std::vector<uint8_t>{};
+    SendHttpResponse(cfd, kHttpStatusOk, "application/octet-stream",
+                     cloud.data(), cloud.size());
+    return;
+  }
+
+  if (method == "POST" && path == "/api/slam/reset") {
+    bool locked = false;
+    {
+      std::shared_lock<std::shared_mutex> gate_lk(match_lock_gate_mu_);
+      if (IsMatchLocked()) {
+        locked = true;
+      } else if (slam_mapper_) {
+        slam_mapper_->Reset();
+      }
+    }
+    if (locked) {
+      SendMatchLocked(cfd);
+      return;
+    }
+    BumpStateVersion();
+    SendJson(cfd, kHttpStatusOk, BuildSlamSummaryJson(NowNs()));
+    return;
+  }
+
+  if (method == "POST" && path == "/api/slam/config") {
+    try {
+      const auto j = nlohmann::json::parse(body);
+      if (!j.is_object()) {
+        SendJson(cfd, kHttpStatusBadRequest,
+                 {{"error", "SLAM config payload must be a JSON object"}});
+        return;
+      }
+      bool locked = false;
+      bool ok = false;
+      std::string err;
+      {
+        std::shared_lock<std::shared_mutex> gate_lk(match_lock_gate_mu_);
+        if (IsMatchLocked()) {
+          locked = true;
+        } else if (slam_mapper_) {
+          ok = slam_mapper_->UpdateConfig(j, &err);
+        }
+      }
+      if (locked) {
+        SendMatchLocked(cfd);
+        return;
+      }
+      if (!ok) {
+        SendJson(cfd, kHttpStatusBadRequest,
+                 {{"error", err.empty() ? "invalid SLAM config" : err}});
+        return;
+      }
+      BumpStateVersion();
+      SendJson(cfd, kHttpStatusOk, BuildSlamSummaryJson(NowNs()));
+    } catch (const std::exception& e) {
+      SendJson(cfd, kHttpStatusBadRequest, {{"error", e.what()}});
+    }
     return;
   }
 
@@ -7966,6 +8892,8 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
             bool stages_changed = false;
             bool extrinsics_changed = false;
             bool latency_changed = false;
+            const bool prev_needs_color =
+                vision::PipelineNeedsColorFrames(candidate.pipeline_stages);
             std::string val_err;
 
             if (j.contains("name")) {
@@ -8054,11 +8982,11 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
                   }
                   next_stages.push_back(std::move(spec));
                 }
-                if (err_status == 0 && !HasEnabledAprilTagStage(next_stages)) {
+                if (err_status == 0 && !vision::HasAnyEnabledStage(next_stages)) {
                   err_status = kHttpStatusBadRequest;
                   err_msg =
                       "camera.pipeline_stages must include at least one "
-                      "enabled 'apriltag' stage";
+                      "enabled stage";
                 } else if (err_status == 0) {
                   candidate.pipeline_stages = std::move(next_stages);
                   stages_changed = true;
@@ -8131,6 +9059,19 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
                 cam->config = candidate;
                 cam->pipeline_stages_valid = candidate.pipeline_stages_valid;
                 cam->pipeline_stages_error = candidate.pipeline_stages_error;
+                if (stages_changed &&
+                    !vision::HasEnabledAprilTagStage(
+                        candidate.pipeline_stages)) {
+                  cam->latest_result.pose.valid = false;
+                  cam->latest_result.pose.tag_count = 0;
+                  cam->latest_result.pose_trust = "no_apriltag";
+                  cam->latest_result.tags.clear();
+                  cam->recent_results.clear();
+                }
+                if (stages_changed &&
+                    !HasEnabledDepthStage(candidate.pipeline_stages)) {
+                  cam->recent_frames.clear();
+                }
                 if (!candidate.stream.enabled) {
                   cam->bitrate_tracker.Clear();
                 }
@@ -8172,13 +9113,23 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
               if (latency_changed && pipe) {
                 pipe->UpdateLatencyOffsetMs(candidate.latency_offset_ms);
               }
-              if (mode_changed) {
+              const bool next_needs_color =
+                  vision::PipelineNeedsColorFrames(candidate.pipeline_stages);
+              if (mode_changed ||
+                  (stages_changed && prev_needs_color != next_needs_color)) {
                 if (cam->runner) {
                   cam->runner->WithSource([&](CameraSource* src) {
-                    if (src) src->SetMode(candidate.requested_mode);
+                    if (!src) return;
+                    const CameraMode effective_mode =
+                        EffectiveCaptureModeForSource(candidate, src);
+                    if (mode_changed || effective_mode != src->RequestedMode()) {
+                      src->SetMode(effective_mode);
+                    }
                   });
                 }
-                SyncCameraCalibrationState(cam.get());
+                if (mode_changed) {
+                  SyncCameraCalibrationState(cam.get());
+                }
               }
               if (controls_changed && cam->runner) {
                 cam->runner->WithSource([&](CameraSource* src) {
@@ -8193,6 +9144,7 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
                   cam->latest_result.pose_trust = "invalid";
                   cam->latest_result.tags.clear();
                   cam->recent_results.clear();
+                  cam->recent_frames.clear();
                   cam->last_reopen_ns = NowNs();
                   cam->unhealthy_nt_published = false;
                 }
@@ -8213,6 +9165,7 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
                     cam->latest_result.pose_trust = "invalid";
                     cam->latest_result.tags.clear();
                     cam->recent_results.clear();
+                    cam->recent_frames.clear();
                   }
                   if (nt4_adapter_) {
                     nt4_adapter_->UnpublishCamera(candidate.name);
@@ -8230,6 +9183,9 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
                   if (stages_changed) {
                     ClearPipelineStagesWarningsLocked(cam->stable_key);
                   }
+                }
+                if (stages_changed || enabled_changed) {
+                  SyncSlamActiveState();
                 }
                 SyncNt4Health();
                 WakeFusionLoop();

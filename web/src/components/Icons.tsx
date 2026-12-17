@@ -143,6 +143,14 @@ export function IconUpload({size = 16, ...rest}: IconProps) {
   );
 }
 
+export function IconFolder({size = 16, ...rest}: IconProps) {
+  return (
+    <svg {...baseProps(size, rest)}>
+      <path d="M3 6.5a2 2 0 0 1 2-2h4.2l1.8 2H19a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6.5Z" />
+    </svg>
+  );
+}
+
 export function IconSun({size = 16, ...rest}: IconProps) {
   return (
     <svg {...baseProps(size, rest)}>

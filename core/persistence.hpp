@@ -205,6 +205,10 @@ bool PipelineStageSpecFromJson(const nlohmann::json& j, PipelineStageSpec* out,
                                std::string* error = nullptr);
 bool HasEnabledAprilTagStage(
     const std::vector<PipelineStageSpec>& specs) noexcept;
+bool HasAnyEnabledStage(
+    const std::vector<PipelineStageSpec>& specs) noexcept;
+bool PipelineNeedsColorFrames(
+    const std::vector<PipelineStageSpec>& specs) noexcept;
 
 // Validates that a CameraModel has physically plausible focal lengths and
 // principal point, does not fold inside the image/FOV, and passes unproject +

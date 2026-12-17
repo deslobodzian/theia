@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -43,6 +44,7 @@ class MlObjectStage final : public PipelineStage {
   MlModelSpec spec_{};
   bool loaded_{false};
   std::string last_error_;
+  std::atomic<bool> has_error_{false};
 };
 
 }  // namespace vision

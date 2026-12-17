@@ -8,6 +8,8 @@ import {
   clampQuadSigmaPx,
   clampToBounds,
   decodeVis2Packet,
+  DEFAULT_ASYNC_MAX_RESULT_AGE_MS,
+  DEFAULT_ASYNC_ML_TARGET_FPS,
   DEFAULT_BANDWIDTH_CAP_KBPS,
   DEFAULT_CHARUCO_COLS,
   DEFAULT_CHARUCO_MARKER_SIZE_M,
@@ -20,13 +22,26 @@ import {
   DEFAULT_CIRCLES_DIAMETER_M,
   DEFAULT_CIRCLES_ROWS,
   DEFAULT_CIRCLES_SPACING_M,
+  DEFAULT_DEPTH_PREVIEW_HEIGHT_PX,
+  DEFAULT_DEPTH_PREVIEW_WIDTH_PX,
   DEFAULT_HTTP_PORT,
+  DEFAULT_ML_CONFIDENCE_THRESHOLD,
+  DEFAULT_ML_INPUT_HEIGHT_PX,
+  DEFAULT_ML_INPUT_WIDTH_PX,
+  DEFAULT_ML_MAX_DETECTIONS,
+  DEFAULT_ML_NMS_IOU_THRESHOLD,
   DEFAULT_NT4_PORT,
+  DEFAULT_SLAM_EDGE_GRAD,
+  DEFAULT_SLAM_MAP_CONFIG,
+  DEFAULT_SLAM_SAMPLE_STRIDE_PX,
+  DEFAULT_SLAM_VOXEL_HITS,
+  DEFAULT_SLAM_VOXEL_SIZE_M,
   FRC_APRILTAG_SIZE_M,
   getCameraDisplayRotationDeg,
   getFieldBounds,
   GOOD_CALIBRATION_RMS_PX,
   inferFieldOriginConvention,
+  isCameraPoseCapable,
   isCameraUpsideDown,
   MAX_CHARUCO_DIM,
   MAX_CHARUCO_MARKER_RATIO,
@@ -40,8 +55,12 @@ import {
   MAX_DECISION_MARGIN,
   MAX_HAMMING_BITS,
   MAX_IMAGE_DIMENSION_PX,
+  MAX_MODEL_UPLOAD_BYTES,
   MAX_QUAD_DECIMATE,
   MAX_QUAD_SIGMA_PX,
+  MAX_SLAM_EDGE_GRAD,
+  MAX_SLAM_VOXEL_HITS,
+  MAX_STAGE_TARGET_FPS,
   MAX_TAG_SIZE_PX,
   MIN_CHARUCO_DIM,
   MIN_CHARUCO_SQUARE_SIZE_M,
@@ -55,8 +74,19 @@ import {
   MIN_HAMMING_BITS,
   MIN_QUAD_DECIMATE,
   MIN_QUAD_SIGMA_PX,
+  MIN_SLAM_EDGE_GRAD,
+  MIN_SLAM_VOXEL_HITS,
+  MIN_STAGE_TARGET_FPS,
   MIN_TAG_SIZE_PX,
   normalizeCameraState,
+  normalizeDepthMapResult,
+  normalizeField3dState,
+  normalizeMlCapabilities,
+  normalizePipelineStages,
+  normalizeSlamMapConfig,
+  normalizeSlamScaleMethod,
+  normalizeStageResults,
+  pipelineNeedsColorFrames,
   POOR_CALIBRATION_RMS_PX,
   resolveCapabilityBounds,
   STALE_FRAME_THRESHOLD_MS,
@@ -754,5 +784,314 @@ describe('decodeVis2Packet', () => {
     expect(clampMinTagPx(2)).toBe(6);
     expect(clampMinTagPx(500)).toBe(200);
     expect(clampMinTagPx(Number.NaN)).toBe(6);
+    expect(DEFAULT_ML_INPUT_WIDTH_PX).toBe(640);
+    expect(DEFAULT_ML_INPUT_HEIGHT_PX).toBe(640);
+    expect(DEFAULT_ML_CONFIDENCE_THRESHOLD).toBe(0.5);
+    expect(DEFAULT_ML_NMS_IOU_THRESHOLD).toBe(0.45);
+    expect(DEFAULT_ML_MAX_DETECTIONS).toBe(32);
+    expect(DEFAULT_DEPTH_PREVIEW_WIDTH_PX).toBe(48);
+    expect(DEFAULT_DEPTH_PREVIEW_HEIGHT_PX).toBe(27);
+    expect(DEFAULT_ASYNC_MAX_RESULT_AGE_MS).toBe(1000);
+    expect(MIN_STAGE_TARGET_FPS).toBe(0);
+    expect(MAX_STAGE_TARGET_FPS).toBe(240);
+    expect(DEFAULT_ASYNC_ML_TARGET_FPS).toBe(15);
+    expect(DEFAULT_SLAM_VOXEL_SIZE_M).toBe(0.05);
+    expect(DEFAULT_SLAM_SAMPLE_STRIDE_PX).toBe(4);
+    expect(MIN_SLAM_EDGE_GRAD).toBe(0);
+    expect(MAX_SLAM_EDGE_GRAD).toBe(1);
+    expect(DEFAULT_SLAM_EDGE_GRAD).toBe(0.1);
+    expect(MIN_SLAM_VOXEL_HITS).toBe(1);
+    expect(MAX_SLAM_VOXEL_HITS).toBe(20);
+    expect(DEFAULT_SLAM_VOXEL_HITS).toBe(2);
+    expect(MAX_MODEL_UPLOAD_BYTES).toBe(256 * 1024 * 1024);
+  });
+
+  it('normalizes pipeline_stages, pose_capable, no_apriltag, depth, stage_results, points_px, and ml_capabilities defensively', () => {
+    const stages = normalizePipelineStages([
+      null,
+      {id: '', kind: 'apriltag', enabled: true, config: {}},
+      {
+        id: 'ml_depth',
+        kind: 'ml_depth',
+        enabled: true,
+        execution_mode: 'async',
+        max_result_age_ms: 800,
+        target_fps: 15,
+        config: {runtime: 'coreml', compute_units: 'cpu_and_ne'},
+      },
+      {
+        id: 'color_1',
+        kind: 'color',
+        enabled: false,
+        execution_mode: 'bogus',
+        max_result_age_ms: -10,
+        target_fps: 999,
+        config: null,
+      },
+    ]);
+    expect(stages).toEqual([
+      {
+        id: 'ml_depth',
+        kind: 'ml_depth',
+        enabled: true,
+        execution_mode: 'async',
+        max_result_age_ms: 800,
+        target_fps: 15,
+        config: {runtime: 'coreml', compute_units: 'cpu_and_ne'},
+      },
+      {
+        id: 'color_1',
+        kind: 'color',
+        enabled: false,
+        execution_mode: 'sync',
+        max_result_age_ms: DEFAULT_ASYNC_MAX_RESULT_AGE_MS,
+        target_fps: MAX_STAGE_TARGET_FPS,
+        config: {},
+      },
+    ]);
+    expect(pipelineNeedsColorFrames(stages)).toBe(true);
+    expect(isCameraPoseCapable({pipeline_stages: stages})).toBe(false);
+
+    // Depth normalization: clamps valid bytes & valid_roi, rejects mismatched length or NaN preview grids
+    const goodDepth = normalizeDepthMapResult({
+      valid: true,
+      stage_id: 'ml_depth',
+      runtime: 'coreml',
+      source_sequence: 41,
+      source_capture_ns: 99000,
+      infer_time_us: 4500,
+      width: 518,
+      height: 518,
+      unit: 'm',
+      min_value: 0.5,
+      max_value: 6.2,
+      center_value: 2.1,
+      p10_value: 0.9,
+      p50_value: 2.0,
+      p90_value: 4.8,
+      valid_roi: [0, 0.125, 1, 0.75],
+      preview_width: 2,
+      preview_height: 2,
+      preview_grid: [0, 128, 255, 300],
+    });
+    expect(goodDepth?.valid).toBe(true);
+    expect(goodDepth?.valid_roi).toEqual([0, 0.125, 1, 0.75]);
+    expect(goodDepth?.preview_grid).toEqual([0, 128, 255, 255]);
+
+    const badRoiDepth = normalizeDepthMapResult({
+      valid: true,
+      width: 320,
+      height: 180,
+      min_value: 0.5,
+      max_value: 5.0,
+      center_value: 2.0,
+      valid_roi: [0, Number.NaN, 1, 1],
+    });
+    expect(badRoiDepth?.valid_roi).toBeUndefined();
+
+    // stage_results actual_fps normalization
+    const normStages = normalizeStageResults([
+      {
+        stage_id: 'ml_depth',
+        kind: 'ml_depth',
+        execution_mode: 'async',
+        success: true,
+        error: '',
+        process_us: 4500,
+        actual_fps: 14.8,
+        source_sequence: 49,
+        source_capture_ns: 99000,
+        output_count: 1,
+      },
+      {
+        stage_id: 'bad_fps',
+        kind: 'apriltag',
+        execution_mode: 'sync',
+        success: true,
+        error: '',
+        process_us: 1000,
+        actual_fps: -5,
+        source_sequence: 50,
+        source_capture_ns: 100000,
+        output_count: 2,
+      },
+    ]);
+    expect(normStages?.[0].actual_fps).toBeCloseTo(14.8, 5);
+    expect(normStages?.[1].actual_fps).toBeUndefined();
+
+    // SLAM scale_method ('apriltag_floor') and SlamMapConfig crisp defaults + bounds
+    expect(normalizeSlamScaleMethod('apriltag_floor')).toBe('apriltag_floor');
+    expect(normalizeSlamMapConfig(undefined)).toEqual(DEFAULT_SLAM_MAP_CONFIG);
+    const clampedSlamCfg = normalizeSlamMapConfig({
+      max_depth_edge_grad: 2.5,
+      min_voxel_hits: 99,
+    });
+    expect(clampedSlamCfg.max_depth_edge_grad).toBe(MAX_SLAM_EDGE_GRAD);
+    expect(clampedSlamCfg.min_voxel_hits).toBe(MAX_SLAM_VOXEL_HITS);
+
+    const badGridDepth = normalizeDepthMapResult({
+      valid: true,
+      width: 320,
+      height: 180,
+      min_value: 0.5,
+      max_value: 5.0,
+      center_value: 2.0,
+      preview_width: 2,
+      preview_height: 2,
+      preview_grid: [10, Number.NaN, 20, 30],
+    });
+    expect(badGridDepth?.valid).toBe(true);
+    expect(badGridDepth?.preview_grid).toBeUndefined();
+    expect(badGridDepth?.preview_width).toBe(0);
+
+    const nanStatsDepth = normalizeDepthMapResult({
+      valid: true,
+      width: 320,
+      height: 180,
+      min_value: Number.NaN,
+      max_value: 5.0,
+      center_value: 2.0,
+    });
+    expect(nanStatsDepth?.valid).toBe(false);
+
+    // VIS2 packet with no_apriltag + depth + stage_results + filtered keypoints
+    const pkt = decodeVis2Packet(
+      encodeVis2Packet(
+        {
+          stable_key: 'cam-ml',
+          status: 'ok',
+          os_fault: 'none',
+          calibrated_for_resolution: false,
+          frame_age_ms: 12,
+          result: {
+            sequence: 50,
+            calibrated_for_resolution: false,
+            frame_age_ms: 12,
+            pose_trust: 'no_apriltag',
+            tags: [],
+            objects: [
+              {
+                kind: 2,
+                id: 1,
+                label: 'note',
+                confidence: 0.94,
+                bbox_px: [10, 20, 30, 40],
+                points_px: [[15, 25], ['bad', 10], [Number.NaN, 5], [22, 33]],
+              },
+            ],
+            depth: goodDepth,
+            stage_results: [
+              null,
+              {
+                stage_id: 'ml_depth',
+                kind: 'ml_depth',
+                execution_mode: 'async',
+                success: true,
+                error: '',
+                process_us: 4500,
+                source_sequence: 49,
+                source_capture_ns: 99000,
+                output_count: 1,
+              },
+            ],
+          },
+        },
+        new Uint8Array(0),
+      ),
+    );
+    expect(pkt).not.toBeNull();
+    expect(pkt!.meta.result.pose_trust).toBe('no_apriltag');
+    expect(pkt!.meta.result.objects[0].points_px).toEqual([
+      [15, 25],
+      [22, 33],
+    ]);
+    expect(pkt!.meta.result.depth?.valid).toBe(true);
+    expect(pkt!.meta.result.depth?.preview_grid).toEqual([0, 128, 255, 255]);
+    expect(pkt!.meta.result.stage_results).toHaveLength(1);
+    expect(pkt!.meta.result.stage_results?.[0]).toMatchObject({
+      stage_id: 'ml_depth',
+      execution_mode: 'async',
+      source_sequence: 49,
+    });
+
+    const caps = normalizeMlCapabilities({
+      models_dir: '/Users/frc/.config/frc-vision/models',
+      runtimes: [
+        {
+          runtime: 'coreml',
+          display_name: 'Apple CoreML',
+          available: true,
+          supported_extensions: ['.mlpackage', 123],
+          status_note: 'Ready',
+        },
+      ],
+      compute_units: ['cpu_and_ne', 'all'],
+      models: [
+        {
+          name: 'yolo.mlpackage',
+          path: 'yolo.mlpackage',
+          runtime: 'coreml',
+          format: '.mlpackage',
+          size_bytes: 123456,
+          modified_iso: '2026-04-01T00:00:00Z',
+        },
+      ],
+    });
+    expect(caps).toEqual({
+      models_dir: '/Users/frc/.config/frc-vision/models',
+      runtimes: [
+        {
+          runtime: 'coreml',
+          display_name: 'Apple CoreML',
+          available: true,
+          supported_extensions: ['.mlpackage'],
+          status_note: 'Ready',
+        },
+      ],
+      compute_units: ['cpu_and_ne', 'all'],
+      models: [
+        {
+          name: 'yolo.mlpackage',
+          path: 'yolo.mlpackage',
+          runtime: 'coreml',
+          format: '.mlpackage',
+          size_bytes: 123456,
+          modified_iso: '2026-04-01T00:00:00Z',
+        },
+      ],
+    });
+  });
+
+  it('normalizes Field3dState defensively and rejects non-objects', () => {
+    expect(normalizeField3dState(null)).toBeUndefined();
+    expect(normalizeField3dState('bad')).toBeUndefined();
+
+    const parsed = normalizeField3dState({
+      fields_dir: '/Users/frc/.config/frc-vision/fields',
+      active_mesh: '2026_rebuilt.glb',
+      metal_renderer_available: true,
+      meshes: [
+        {
+          name: '2026_rebuilt.glb',
+          path: '2026_rebuilt.glb',
+          size_bytes: 4_200_000,
+          modified_iso: '2026-04-15T00:00:00Z',
+        },
+        {name: '', path: 'invalid.glb', size_bytes: -5},
+      ],
+    });
+    expect(parsed).toEqual({
+      fields_dir: '/Users/frc/.config/frc-vision/fields',
+      active_mesh: '2026_rebuilt.glb',
+      metal_renderer_available: true,
+      meshes: [
+        {
+          name: '2026_rebuilt.glb',
+          path: '2026_rebuilt.glb',
+          size_bytes: 4_200_000,
+          modified_iso: '2026-04-15T00:00:00Z',
+        },
+      ],
+    });
   });
 });

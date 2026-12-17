@@ -3295,7 +3295,18 @@ TEST(PersistenceTest, PipelineStagesRoundTripAndBackwardCompatibility) {
           .id = "ml_obj",
           .kind = "ml_object",
           .enabled = false,
+          .execution_mode = "async",
+          .max_result_age_ms = 250.0,
           .config = {{"runtime", "stub"}, {"confidence_threshold", 0.65}},
+      });
+  legacy_loaded.cameras.at("usb-port-1").pipeline_stages.push_back(
+      PipelineStageSpec{
+          .id = "depth_main",
+          .kind = "ml_depth",
+          .enabled = true,
+          .execution_mode = "async",
+          .max_result_age_ms = 500.0,
+          .config = {{"runtime", "stub"}, {"output_format", "metric_m"}},
       });
   EXPECT_TRUE(IsConfigDirty(legacy_loaded, hash_before));
   ASSERT_TRUE(SaveToFile(cfg_path, legacy_loaded, &err)) << err;
@@ -3303,16 +3314,28 @@ TEST(PersistenceTest, PipelineStagesRoundTripAndBackwardCompatibility) {
   VisionConfig rt_loaded;
   ASSERT_TRUE(LoadFromFile(cfg_path, &rt_loaded, &err)) << err;
   const auto& rt_stages = rt_loaded.cameras.at("usb-port-1").pipeline_stages;
-  ASSERT_EQ(rt_stages.size(), 3u);
+  ASSERT_EQ(rt_stages.size(), 4u);
   EXPECT_EQ(rt_stages[1].id, "note_color");
   EXPECT_EQ(rt_stages[1].kind, "color");
+  EXPECT_EQ(rt_stages[1].execution_mode, "sync");
   EXPECT_DOUBLE_EQ(rt_stages[1].config["h_min"].get<double>(), 15.0);
   EXPECT_EQ(rt_stages[2].id, "ml_obj");
   EXPECT_FALSE(rt_stages[2].enabled);
+  EXPECT_EQ(rt_stages[2].execution_mode, "async");
+  EXPECT_DOUBLE_EQ(rt_stages[2].max_result_age_ms, 250.0);
+  EXPECT_EQ(rt_stages[3].id, "depth_main");
+  EXPECT_EQ(rt_stages[3].kind, "ml_depth");
+  EXPECT_TRUE(rt_stages[3].enabled);
+  EXPECT_EQ(rt_stages[3].execution_mode, "async");
+  EXPECT_DOUBLE_EQ(rt_stages[3].max_result_age_ms, 500.0);
+  EXPECT_TRUE(HasEnabledAprilTagStage(rt_stages));
+  EXPECT_TRUE(HasAnyEnabledStage(rt_stages));
+  EXPECT_TRUE(PipelineNeedsColorFrames(rt_stages));
 
-  // 3. Strict ImportJson rejects malformed/unknown/over-cap pipeline_stages;
-  //    lenient load faults that camera with pipeline_stages_valid=false and a
-  //    diagnostic instead of crashing boot or silently dropping the bad entry.
+  // 3. Strict ImportJson rejects malformed/unknown/over-cap/empty/all-disabled
+  //    pipeline_stages and invalid execution_mode/max_result_age_ms;
+  //    non-AprilTag cameras (color/ml_object/ml_depth) load cleanly;
+  //    lenient load faults invalid cameras with pipeline_stages_valid=false.
   VisionConfig bad_cfg;
   EXPECT_FALSE(ImportJsonString(
       R"({"cameras":{"k":{"name":"c","pipeline_stages":[{"id":"bad","kind":""}]}}})",
@@ -3324,8 +3347,43 @@ TEST(PersistenceTest, PipelineStagesRoundTripAndBackwardCompatibility) {
       R"({"cameras":{"k":{"name":"c","pipeline_stages":[]}}})",
       &bad_cfg, &err));
   EXPECT_FALSE(ImportJsonString(
-      R"({"cameras":{"k":{"name":"c","pipeline_stages":[{"id":"c","kind":"color","enabled":true}]}}})",
+      R"({"cameras":{"k":{"name":"c","pipeline_stages":[{"id":"a","kind":"apriltag","enabled":false},{"id":"m","kind":"ml_object","enabled":false}]}}})",
       &bad_cfg, &err));
+  EXPECT_FALSE(ImportJsonString(
+      R"({"cameras":{"k":{"name":"c","pipeline_stages":[{"id":"a","kind":"apriltag","enabled":true,"execution_mode":"bogus"}]}}})",
+      &bad_cfg, &err));
+  EXPECT_FALSE(ImportJsonString(
+      R"({"cameras":{"k":{"name":"c","pipeline_stages":[{"id":"a","kind":"apriltag","enabled":true,"max_result_age_ms":1.0}]}}})",
+      &bad_cfg, &err));
+
+  VisionConfig non_tag_cfg;
+  ASSERT_TRUE(ImportJsonString(
+      R"({"cameras":{"k":{"name":"ml-only","pipeline_stages":[{"id":"c","kind":"color","enabled":true}]}}})",
+      &non_tag_cfg, &err))
+      << err;
+  const auto& color_only_stages = non_tag_cfg.cameras.at("k").pipeline_stages;
+  EXPECT_FALSE(HasEnabledAprilTagStage(color_only_stages));
+  EXPECT_TRUE(HasAnyEnabledStage(color_only_stages));
+  EXPECT_TRUE(PipelineNeedsColorFrames(color_only_stages));
+
+  VisionConfig depth_only_cfg;
+  ASSERT_TRUE(ImportJsonString(
+      R"({"cameras":{"k":{"name":"depth-only","pipeline_stages":[{"id":"d","kind":"ml_depth","enabled":true,"execution_mode":"async","config":{"runtime":"stub"}}]}}})",
+      &depth_only_cfg, &err))
+      << err;
+  const auto& depth_only_stages =
+      depth_only_cfg.cameras.at("k").pipeline_stages;
+  EXPECT_FALSE(HasEnabledAprilTagStage(depth_only_stages));
+  EXPECT_TRUE(HasAnyEnabledStage(depth_only_stages));
+  EXPECT_TRUE(PipelineNeedsColorFrames(depth_only_stages));
+
+  EXPECT_FALSE(PipelineNeedsColorFrames(DefaultPipelineStageSpecs()));
+  EXPECT_FALSE(PipelineNeedsColorFrames({PipelineStageSpec{
+      .id = "luma_blob",
+      .kind = "color",
+      .enabled = true,
+      .config = {{"color_space", "luma"}},
+  }}));
   {
     nlohmann::json too_many = nlohmann::json::array();
     for (size_t i = 0; i <= kMaxPipelineStages; ++i) {

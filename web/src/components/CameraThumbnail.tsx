@@ -25,6 +25,7 @@ const THUMB_OVERLAYS = {
   showTagIds: true,
   showRejected: false,
   showObjects: true,
+  showDepth: true,
   showCrosshair: false,
 };
 

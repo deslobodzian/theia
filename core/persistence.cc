@@ -946,6 +946,32 @@ bool HasEnabledAprilTagStage(
   return false;
 }
 
+bool HasAnyEnabledStage(
+    const std::vector<PipelineStageSpec>& specs) noexcept {
+  for (const auto& s : specs) {
+    if (s.enabled) return true;
+  }
+  return false;
+}
+
+bool PipelineNeedsColorFrames(
+    const std::vector<PipelineStageSpec>& specs) noexcept {
+  for (const auto& s : specs) {
+    if (!s.enabled) continue;
+    if (s.kind == "ml_object" || s.kind == "ml_depth") return true;
+    if (s.kind == "color") {
+      // ColorBlobStage defaults to "hsv" unless explicitly set to "luma".
+      if (s.config.is_object() && s.config.contains("color_space") &&
+          s.config["color_space"].is_string() &&
+          s.config["color_space"].get<std::string>() == "luma") {
+        continue;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
 bool PipelineStageSpecFromJson(const nlohmann::json& j, PipelineStageSpec* out,
                                std::string* error) {
   if (!out) return false;
@@ -979,6 +1005,48 @@ bool PipelineStageSpecFromJson(const nlohmann::json& j, PipelineStageSpec* out,
       return false;
     }
     spec.enabled = j["enabled"].get<bool>();
+  }
+  if (j.contains("execution_mode")) {
+    if (!j["execution_mode"].is_string()) {
+      if (error) *error = "pipeline stage execution_mode must be a string";
+      return false;
+    }
+    const std::string mode = j["execution_mode"].get<std::string>();
+    if (!IsValidStageExecutionMode(mode)) {
+      if (error) {
+        *error = "pipeline stage execution_mode must be 'sync' or 'async'";
+      }
+      return false;
+    }
+    spec.execution_mode = mode;
+  }
+  if (j.contains("max_result_age_ms")) {
+    double age_ms = 0.0;
+    if (!IsFiniteNumber(j["max_result_age_ms"], &age_ms) ||
+        !IsValidStageMaxResultAgeMs(age_ms)) {
+      if (error) {
+        *error = "pipeline stage max_result_age_ms must be in [" +
+                 std::to_string(static_cast<int>(kMinStageMaxResultAgeMs)) +
+                 ", " +
+                 std::to_string(static_cast<int>(kMaxStageMaxResultAgeMs)) +
+                 "]";
+      }
+      return false;
+    }
+    spec.max_result_age_ms = age_ms;
+  }
+  if (j.contains("target_fps")) {
+    double target_fps = 0.0;
+    if (!IsFiniteNumber(j["target_fps"], &target_fps) ||
+        !IsValidStageTargetFps(target_fps)) {
+      if (error) {
+        *error = "pipeline stage target_fps must be in [" +
+                 std::to_string(static_cast<int>(kMinStageTargetFps)) + ", " +
+                 std::to_string(static_cast<int>(kMaxStageTargetFps)) + "]";
+      }
+      return false;
+    }
+    spec.target_fps = target_fps;
   }
   if (j.contains("config")) {
     if (!j["config"].is_object()) {
@@ -1533,11 +1601,10 @@ bool CameraConfigEntryFromJson(const nlohmann::json& j, CameraConfigEntry* out,
       }
       e.pipeline_stages.push_back(std::move(spec));
     }
-    if (!HasEnabledAprilTagStage(e.pipeline_stages)) {
+    if (!HasAnyEnabledStage(e.pipeline_stages)) {
       if (error) {
         *error =
-            "camera.pipeline_stages must include at least one enabled "
-            "'apriltag' stage";
+            "camera.pipeline_stages must include at least one enabled stage";
       }
       return false;
     }
@@ -2342,12 +2409,11 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
               entry.pipeline_stages_valid = false;
               entry.pipeline_stages_error = first_err;
               entry.raw_invalid_pipeline_stages = jps;
-            } else if (!HasEnabledAprilTagStage(parsed_stages)) {
+            } else if (!HasAnyEnabledStage(parsed_stages)) {
               entry.pipeline_stages.clear();
               entry.pipeline_stages_valid = false;
               entry.pipeline_stages_error =
-                  "pipeline_stages must include at least one enabled "
-                  "'apriltag' stage";
+                  "pipeline_stages must include at least one enabled stage";
               entry.raw_invalid_pipeline_stages = jps;
               warn("cameras[" + key + "].pipeline_stages invalid (" +
                    entry.pipeline_stages_error + "); camera faulted");

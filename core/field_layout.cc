@@ -814,6 +814,11 @@ FieldLayout MakeDefaultDemoFieldLayout(double tag_size_m) {
   return layout;
 }
 
+std::vector<uint8_t> BuildAprilTagGrid(const gpu_apriltags::TagFamilySpec& spec,
+                                       int32_t tag_id) {
+  return BuildTagGrid(spec, tag_id);
+}
+
 std::vector<RenderedTagGroundTruth> ProjectFieldTags(
     const FieldLayout& layout, const gpu_apriltags::CameraModel& camera,
     const CameraExtrinsics& extrinsics,

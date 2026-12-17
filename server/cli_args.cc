@@ -146,6 +146,9 @@ std::string FormatServerUsage() {
       << "  --layout <file>           WPILib AprilTag field JSON or preset\n"
       << "  --web-dir <dir>           Built frontend directory (default web/dist)\n"
       << "  --record-dir <dir>        Snapshot/recording output directory\n"
+      << "  --models-dir <dir>        ML models directory (default ~/.config/frc-vision/models)\n"
+      << "  --fields-dir <dir>        3D field CAD (.glb) directory (default ~/.config/frc-vision/fields)\n"
+      << "  --field-3d <path.glb>     Initial 3D field CAD (.glb) mesh for sim/demo rendering\n"
       << "  --nt-host <ip>            NetworkTables 4 server IP (default 127.0.0.1)\n"
       << "  --nt-team <N>             FRC team number (resolves 10.TE.AM.2)\n"
       << "  --nt-port <N>             NetworkTables 4 port (default "
@@ -327,6 +330,24 @@ CliParseStatus ParseServerArgs(std::span<const char* const> args,
         return CliParseStatus::kError;
       }
       parsed.record_dir = std::move(v);
+    } else if (arg == "--models-dir") {
+      std::string v;
+      if (!next("--models-dir", v)) {
+        return CliParseStatus::kError;
+      }
+      parsed.models_dir = std::move(v);
+    } else if (arg == "--fields-dir") {
+      std::string v;
+      if (!next("--fields-dir", v)) {
+        return CliParseStatus::kError;
+      }
+      parsed.fields_dir = std::move(v);
+    } else if (arg == "--field-3d") {
+      std::string v;
+      if (!next("--field-3d", v)) {
+        return CliParseStatus::kError;
+      }
+      parsed.field_3d_path = std::move(v);
     } else if (arg == "--nt-host") {
       if (!next("--nt-host", parsed.nt4_config.server_host)) {
         return CliParseStatus::kError;

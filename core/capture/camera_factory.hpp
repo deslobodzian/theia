@@ -73,6 +73,12 @@ class SyntheticCameraSource final : public CameraSource {
         CameraExtrinsics::FromXyzYprDeg(0.25, 0.0, 0.45, 0.0, -5.0, 0.0);
     FieldLayout layout = MakeDefaultDemoFieldLayout();
     SyntheticRenderOptions render{};
+    // Optional glTF 2.0 .glb 3D field model path rendered by MetalFieldRenderer
+    // (empty uses the built-in procedural 3D PBR FRC field mesh).
+    std::string field_glb_path;
+    // Use Apple Silicon Metal PBR 3D renderer when emitting color frames
+    // (BGRA8/RGB8) or when an explicit .glb field mesh is active.
+    bool use_metal_3d_renderer{true};
     // When false, skips full pixel rasterization and populates lightweight
     // projected tag ground truth (for headless/CI direct-projection solving).
     bool rasterize{true};
@@ -165,6 +171,16 @@ class SyntheticCameraSource final : public CameraSource {
   void UpdateExtrinsics(const CameraExtrinsics& extrinsics);
   CameraExtrinsics GetExtrinsics() const;
   void SetTrajectoryEpochNs(int64_t epoch_ns);
+  // Loads/switches the active 3D .glb field model path (empty string reverts
+  // to the built-in procedural 3D PBR field). When `validate_file` is true,
+  // validates the .glb off-lock and fails closed without mutating state if the
+  // file is missing or malformed. Callers that already validated the file
+  // off-lock (e.g. before entering a source-holder lock) may pass
+  // `validate_file = false` to avoid blocking disk I/O under an outer mutex.
+  bool UpdateFieldGlbPath(const std::string& path,
+                          std::string* error = nullptr,
+                          bool validate_file = true);
+  std::string ActiveFieldGlbPath() const;
 
   // Clean fault injection controls for tests and live demo scenarios.
   void SetFaultInjection(const SyntheticFaultInjection& fault);
@@ -179,6 +195,7 @@ class SyntheticCameraSource final : public CameraSource {
   mutable std::mutex mutex_;
   std::condition_variable stop_cv_;
   uint64_t fault_epoch_{0};
+  uint64_t field_glb_epoch_{0};
   CameraMode requested_mode_;
   CameraMode negotiated_mode_;
   CameraControls controls_;

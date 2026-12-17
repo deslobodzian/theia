@@ -13,9 +13,12 @@ import {
 import type {VisionStore} from '../store/visionStore';
 import {
   getCameraVisualIdentity,
+  hasActiveSlamPipeline,
   LAYOUT_SHORT_HASH_CHARS,
   RAD_TO_DEG,
+  SLAM_POLL_INTERVAL_MS,
   type AppSnapshot,
+  type SlamMapConfigPatch,
 } from '../types';
 import {MatchFeeds} from './MatchFeeds';
 import {
@@ -33,12 +36,19 @@ import {
   CameraMarkerSwatch,
   IconAlertTriangle,
   IconSettings,
+  IconTrash,
   IconXOctagon,
 } from './Icons';
+import {
+  formatSlamScaleBadge,
+  SlamMapSettingsCard,
+} from './SlamMapSettingsCard';
+import {SlamViewport3D} from './SlamViewport3D';
 import {useStabilizedAlerts} from './uiStability';
 
 interface FieldFusionViewProps {
   matchView?: boolean;
+  disabled?: boolean;
   snapshot: AppSnapshot;
   store: VisionStore;
   selectedCameraKey: string | null;
@@ -159,6 +169,7 @@ interface FieldOverlayAlert {
 
 export function FieldFusionView({
   matchView = false,
+  disabled,
   snapshot,
   store,
   selectedCameraKey,
@@ -168,6 +179,7 @@ export function FieldFusionView({
 }: FieldFusionViewProps) {
   const headingId = useId();
   const perCamTableId = useId();
+  const slamCostmapId = useId();
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const logicalSizeRef = useRef<CanvasLogicalSize>({
@@ -180,10 +192,23 @@ export function FieldFusionView({
   const [showSightlines, setShowSightlines] = useState(true);
   const [showCovariance, setShowCovariance] = useState(true);
   const [showCameraPoses, setShowCameraPoses] = useState(true);
+  const [showSlamCostmap, setShowSlamCostmap] = useState(true);
+  const [viewMode, setViewMode] = useState<'2d' | '3d'>('2d');
+  const [slamResetBusy, setSlamResetBusy] = useState(false);
   const [graphicLoadTick, setGraphicLoadTick] = useState(0);
   const [alertsCollapsed, setAlertsCollapsed] = useState(false);
 
+  const effectiveDisabled = disabled ?? Boolean(snapshot.match_lock);
+  const slamEnabled = !matchView && hasActiveSlamPipeline(snapshot);
+  const activeViewMode: '2d' | '3d' = slamEnabled ? viewMode : '2d';
   const graphicAvailable = hasBundledFieldGraphic(snapshot.field);
+
+  // Auto-reset back to 2D Field view if depth pipeline is turned off.
+  useEffect(() => {
+    if (!slamEnabled && viewMode !== '2d') {
+      setViewMode('2d');
+    }
+  }, [slamEnabled, viewMode]);
 
   // Refs for rAF Field Canvas loop
   const snapRef = useRef(snapshot);
@@ -197,6 +222,7 @@ export function FieldFusionView({
     showSightlines,
     showCovariance,
     showCameraPoses,
+    showSlamCostmap: slamEnabled && showSlamCostmap,
   });
   optsRef.current = {
     selectedCameraKey,
@@ -205,7 +231,72 @@ export function FieldFusionView({
     showSightlines,
     showCovariance,
     showCameraPoses,
+    showSlamCostmap: slamEnabled && showSlamCostmap,
   };
+
+  // Single-in-flight version-checked SLAM grid/cloud polling (~4 Hz) strictly while
+  // Field & Fusion is mounted and at least one camera runs an enabled ml_depth stage.
+  const lastFetchedGridVersionRef = useRef<number>(-1);
+  const lastFetchedCloudVersionRef = useRef<number>(-1);
+  useEffect(() => {
+    if (!slamEnabled) {
+      lastFetchedGridVersionRef.current = -1;
+      lastFetchedCloudVersionRef.current = -1;
+      return;
+    }
+
+    let cancelled = false;
+    const poll = () => {
+      if (cancelled) return;
+      const summaryVersion = snapRef.current.slam?.version;
+      if (activeViewMode === '3d') {
+        const curCloud = store.getSlamCloud();
+        const cloudVersionStale =
+          !curCloud ||
+          summaryVersion === undefined ||
+          summaryVersion !== lastFetchedCloudVersionRef.current;
+        if (cloudVersionStale) {
+          void store.fetchSlamCloud().then((cloud) => {
+            if (!cancelled && cloud) {
+              lastFetchedCloudVersionRef.current = cloud.version;
+            }
+          });
+        }
+        const curGrid = store.getSlamGrid();
+        const trailVersionStale =
+          !curGrid ||
+          (summaryVersion !== undefined &&
+            summaryVersion !== lastFetchedGridVersionRef.current);
+        if (trailVersionStale) {
+          void store.fetchSlamGrid().then((grid) => {
+            if (!cancelled && grid) {
+              lastFetchedGridVersionRef.current = grid.version;
+            }
+          });
+        }
+      } else if (showSlamCostmap) {
+        const curGrid = store.getSlamGrid();
+        const gridVersionStale =
+          !curGrid ||
+          summaryVersion === undefined ||
+          summaryVersion !== lastFetchedGridVersionRef.current;
+        if (gridVersionStale) {
+          void store.fetchSlamGrid().then((grid) => {
+            if (!cancelled && grid) {
+              lastFetchedGridVersionRef.current = grid.version;
+            }
+          });
+        }
+      }
+    };
+
+    poll();
+    const timer = globalThis.setInterval(poll, SLAM_POLL_INTERVAL_MS);
+    return () => {
+      cancelled = true;
+      globalThis.clearInterval(timer);
+    };
+  }, [slamEnabled, activeViewMode, showSlamCostmap, store]);
 
   useEffect(() => {
     if (!showFieldGraphic || !hasBundledFieldGraphic(snapshot.field)) return;
@@ -221,6 +312,7 @@ export function FieldFusionView({
   }, [snapshot.field, showFieldGraphic]);
 
   useEffect(() => {
+    if (activeViewMode !== '2d') return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d', {alpha: false});
@@ -243,6 +335,8 @@ export function FieldFusionView({
     let lastShowSightlines = true;
     let lastShowCovariance = true;
     let lastShowCameraPoses = true;
+    let lastShowSlamCostmap = false;
+    let lastSlamBufferSeq = -1;
     let lastStaleAgeBucket = -1;
 
     const disconnectResize = observeCanvasCssSize(
@@ -276,6 +370,8 @@ export function FieldFusionView({
       const theme: 'light' | 'dark' = detectDocumentDarkTheme() ? 'dark' : 'light';
       const opts = optsRef.current;
       const loadTick = graphicLoadTickRef.current;
+      const slamSeq = opts.showSlamCostmap ? store.getSlamBufferSeq() : -1;
+      const slamGrid = opts.showSlamCostmap ? store.getSlamGrid() : null;
       const isFusedStale = Boolean(
         fusion.valid && staleFusionAge(fusedAgeMs),
       );
@@ -299,6 +395,8 @@ export function FieldFusionView({
         opts.showSightlines !== lastShowSightlines ||
         opts.showCovariance !== lastShowCovariance ||
         opts.showCameraPoses !== lastShowCameraPoses ||
+        opts.showSlamCostmap !== lastShowSlamCostmap ||
+        slamSeq !== lastSlamBufferSeq ||
         staleAgeBucket !== lastStaleAgeBucket;
 
       if (!dirty) return;
@@ -308,6 +406,7 @@ export function FieldFusionView({
       }
       renderFieldCanvas(ctx, snap.field, fusion, snap.cameras, nowMs, {
         ...opts,
+        slamGrid,
         theme,
         truth,
         fusedAgeMs,
@@ -331,6 +430,8 @@ export function FieldFusionView({
       lastShowSightlines = opts.showSightlines;
       lastShowCovariance = opts.showCovariance;
       lastShowCameraPoses = opts.showCameraPoses;
+      lastShowSlamCostmap = opts.showSlamCostmap;
+      lastSlamBufferSeq = slamSeq;
       lastStaleAgeBucket = staleAgeBucket;
     };
 
@@ -339,7 +440,7 @@ export function FieldFusionView({
       window.cancelAnimationFrame(rafId);
       disconnectResize();
     };
-  }, [store]);
+  }, [store, activeViewMode]);
 
   const fusion = snapshot.fusion;
   const clock = snapshot.clock_sync;
@@ -402,6 +503,31 @@ export function FieldFusionView({
     return a.name.localeCompare(b.name);
   });
 
+  const slamScaleBadge = slamEnabled ? formatSlamScaleBadge(snapshot.slam) : null;
+
+  async function handleResetSlamMap() {
+    if (effectiveDisabled || slamResetBusy) return;
+    setSlamResetBusy(true);
+    try {
+      await store.resetSlamMap();
+      lastFetchedGridVersionRef.current = -1;
+      lastFetchedCloudVersionRef.current = -1;
+    } finally {
+      setSlamResetBusy(false);
+    }
+  }
+
+  async function handleUpdateSlamConfig(patch: SlamMapConfigPatch): Promise<boolean> {
+    if (effectiveDisabled) return false;
+    const updated = await store.updateSlamConfig(patch);
+    if (updated) {
+      lastFetchedGridVersionRef.current = -1;
+      lastFetchedCloudVersionRef.current = -1;
+      return true;
+    }
+    return false;
+  }
+
   return (
     <section className="stack-md" aria-labelledby={headingId}>
       {/* Asymmetric 2-Column Field & Fusion Cockpit */}
@@ -433,13 +559,74 @@ export function FieldFusionView({
             </p>
           </div>
 
+          {slamEnabled && slamScaleBadge && (
+            <div className="slam-field-toolbar" aria-label="SLAM visualization controls">
+              <div className="seg-group" role="group" aria-label="Field view mode">
+                <button
+                  type="button"
+                  className="seg-btn"
+                  aria-pressed={activeViewMode === '2d'}
+                  onClick={() => setViewMode('2d')}
+                >
+                  2D Field
+                </button>
+                <button
+                  type="button"
+                  className="seg-btn"
+                  aria-pressed={activeViewMode === '3d'}
+                  onClick={() => setViewMode('3d')}
+                >
+                  3D SLAM
+                </button>
+              </div>
+
+              <label
+                className="check-label slam-costmap-toggle"
+                htmlFor={slamCostmapId}
+              >
+                <input
+                  id={slamCostmapId}
+                  type="checkbox"
+                  checked={showSlamCostmap}
+                  disabled={activeViewMode !== '2d'}
+                  onChange={(e) => setShowSlamCostmap(e.target.checked)}
+                />
+                <span>SLAM Costmap</span>
+              </label>
+
+              <button
+                type="button"
+                className="btn btn-compact"
+                disabled={effectiveDisabled || slamResetBusy}
+                onClick={() => void handleResetSlamMap()}
+              >
+                <IconTrash size={13} />
+                <span>Clear Map</span>
+              </button>
+
+              <StatusBadge
+                className="slam-scale-badge"
+                severity={slamScaleBadge.severity}
+                label={slamScaleBadge.label}
+              />
+            </div>
+          )}
+
           <div className="field-canvas-stage">
-            <canvas
-              ref={canvasRef}
-              className="field-canvas"
-              role="img"
-              aria-label={`Top-down FRC field map showing fused robot pose and per-camera poses on ${snapshot.field.name}`}
-            />
+            {activeViewMode === '3d' ? (
+              <SlamViewport3D
+                snapshot={snapshot}
+                store={store}
+                theme={isDark ? 'dark' : 'light'}
+              />
+            ) : (
+              <canvas
+                ref={canvasRef}
+                className="field-canvas"
+                role="img"
+                aria-label={`Top-down FRC field map showing fused robot pose and per-camera poses on ${snapshot.field.name}`}
+              />
+            )}
             {/* Non-flow alert overlay keeps field map, KPIs, overlays, and pose table vertically pinned */}
             {visibleFieldAlerts.length > 0 && (
               <div
@@ -697,6 +884,15 @@ export function FieldFusionView({
                 <span>{isTalos ? 'Configure Field / talOS' : 'Configure Field / NT4'}</span>
               </button>
             </div>
+          )}
+          {slamEnabled && (
+            <SlamMapSettingsCard
+              slam={snapshot.slam}
+              disabled={effectiveDisabled}
+              onResetMap={handleResetSlamMap}
+              onUpdateConfig={handleUpdateSlamConfig}
+              getLastError={() => store.getUiState().lastError}
+            />
           )}
         </div>
 

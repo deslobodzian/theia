@@ -183,6 +183,11 @@ bool LoadFieldLayoutFromFile(const std::string& path,
 // Built-in minimal 4-tag test/demo field wall if no JSON file is supplied.
 FieldLayout MakeDefaultDemoFieldLayout(double tag_size_m = kFrcAprilTagSizeM);
 
+// Builds the (total_width x total_width) binary pattern grid for a tag id
+// (0 = black, 1 = white) in standard AprilTag coordinates (u=col right, v=row down).
+std::vector<uint8_t> BuildAprilTagGrid(const gpu_apriltags::TagFamilySpec& spec,
+                                       int32_t tag_id);
+
 // Renders realistic 3D-projected AprilTags from `layout` as seen by `camera` at
 // `T_field_robot` * `extrinsics` into a tightly-packed Gray8 image buffer.
 // Supports Pinhole, Brown-Conrady, and Kannala-Brandt fisheye distortion models!

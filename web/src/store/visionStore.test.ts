@@ -4,7 +4,7 @@ import {
   type VisionTransport,
   type VisionTransportCallbacks,
 } from '../protocol/visionClient';
-import {createVisionStore} from './visionStore';
+import {createVisionStore, DEFAULT_OVERLAY_OPTIONS} from './visionStore';
 import {
   STALE_FRAME_THRESHOLD_MS,
   THUMB_STALE_THRESHOLD_MS,
@@ -776,6 +776,89 @@ describe('VisionStore non-ratcheting frame age & replay isolation', () => {
       expect(store.getUiState().lastError).toBe('Internal solver error');
 
       unsub();
+    } finally {
+      store.stop();
+    }
+  });
+
+  it('defaults showDepth to true and exposes refreshModels() and uploadModel(file) updating snapshot.ml_capabilities', async () => {
+    expect(DEFAULT_OVERLAY_OPTIONS.showDepth).toBe(true);
+
+    const snap = makeSnapshot([makeCamera('cam-a')]);
+    const transport = {
+      mode: 'live',
+      start(c: VisionTransportCallbacks) {
+        c.onConnectionChange('connected');
+      },
+      stop() {},
+      setStreamSelection() {},
+      async listModels() {
+        return {
+          models_dir: '/models',
+          runtimes: [
+            {
+              runtime: 'coreml',
+              display_name: 'Apple CoreML',
+              available: true,
+              supported_extensions: ['.mlpackage'],
+              status_note: 'Ready',
+            },
+          ],
+          compute_units: ['all', 'cpu_and_ne', 'cpu_and_gpu', 'cpu_only'],
+          models: [
+            {
+              name: 'yolo.mlpackage',
+              path: 'yolo.mlpackage',
+              runtime: 'coreml',
+              format: '.mlpackage',
+              size_bytes: 4096,
+              modified_iso: '2026-04-01T00:00:00Z',
+            },
+          ],
+        };
+      },
+      async uploadModel(file: File) {
+        const entry = {
+          name: file.name,
+          path: file.name,
+          runtime: 'coreml',
+          format: '.mlmodel',
+          size_bytes: file.size,
+          modified_iso: '2026-04-01T00:01:00Z',
+        };
+        return {
+          model: entry,
+          models: [
+            {
+              name: 'yolo.mlpackage',
+              path: 'yolo.mlpackage',
+              runtime: 'coreml',
+              format: '.mlpackage',
+              size_bytes: 4096,
+              modified_iso: '2026-04-01T00:00:00Z',
+            },
+            entry,
+          ],
+        };
+      },
+    } as unknown as VisionTransport;
+
+    const store = createVisionStore({
+      initialMode: 'live',
+      uiThrottleMs: 0,
+      createLiveTransport: () => transport,
+    });
+    store.start();
+    try {
+      store.applySnapshot(snap, 1000);
+      const caps = await store.refreshModels();
+      expect(caps?.models).toHaveLength(1);
+      expect(store.getUiState().snapshot?.ml_capabilities?.models_dir).toBe('/models');
+
+      const file = new File([new Uint8Array([1, 2, 3])], 'depth.mlmodel');
+      const uploaded = await store.uploadModel(file);
+      expect(uploaded?.model.name).toBe('depth.mlmodel');
+      expect(store.getUiState().snapshot?.ml_capabilities?.models).toHaveLength(2);
     } finally {
       store.stop();
     }

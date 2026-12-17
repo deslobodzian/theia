@@ -17,13 +17,27 @@ import {
 } from './replayParity';
 export {formatCanonicalDouble} from './replayParity';
 import {
+  GLB_HEADER_BYTES,
+  GLB_MAGIC,
+  GLB_VERSION_2,
+} from '../render/gltfMesh3d';
+import {
+  generateSyntheticSlamBundle,
+  validateAndApplySlamConfigPatch,
+  type SyntheticSlamBundle,
+} from './replaySlam';
+import {
   CALIBRATION_GRID_CELLS,
   CALIBRATION_GRID_DIM,
   clampToBounds,
+  DEFAULT_ASYNC_MAX_RESULT_AGE_MS,
   DEFAULT_BANDWIDTH_CAP_KBPS,
+  DEFAULT_DEPTH_PREVIEW_HEIGHT_PX,
+  DEFAULT_DEPTH_PREVIEW_WIDTH_PX,
   DEFAULT_FIELD_LENGTH_M,
   DEFAULT_FIELD_WIDTH_M,
   DEFAULT_NT4_PORT,
+  DEFAULT_SLAM_MAP_CONFIG,
   DEFAULT_STREAM_HEIGHT_PX,
   DEFAULT_STREAM_WIDTH_PX,
   DEFAULT_THUMB_HEIGHT_PX,
@@ -37,11 +51,16 @@ import {
   MAX_DISAGREEMENT_THRESHOLD_DEG,
   MAX_DISAGREEMENT_THRESHOLD_M,
   MAX_EXTRINSIC_TRANSLATION_M,
+  MAX_FIELD_MESH_UPLOAD_BYTES,
   MAX_LATENCY_OFFSET_MS,
+  MAX_MODEL_UPLOAD_BYTES,
+  MAX_STAGE_TARGET_FPS,
   MIN_DISAGREEMENT_THRESHOLD_DEG,
   MIN_DISAGREEMENT_THRESHOLD_M,
   MIN_LATENCY_OFFSET_MS,
+  MIN_STAGE_TARGET_FPS,
   MS_PER_S,
+  normalizePipelineStages,
   POOR_CALIBRATION_RMS_PX,
   RAD_TO_DEG,
   STALE_FRAME_THRESHOLD_MS,
@@ -62,25 +81,40 @@ import {
   type CameraState,
   type CopyFromCameraRequest,
   type DeleteCalibrationSampleResponse,
+  type DepthMapResult,
   type DetectorSettings,
   type FaultScenarioId,
+  type Field3dState,
   type FieldImageSpec,
   type FieldLayoutRequest,
+  type FieldMeshEntry,
+  type FieldMeshUploadResponse,
   type FieldOriginConvention,
   type FieldSpec,
   type FieldTagSpec,
   type FrameResult,
   type FusionConfigPatch,
   type FusionState,
+  type GenericDetection,
   type ImportCalibrationResponse,
+  type MlCapabilities,
+  type MlModelEntry,
+  type MlModelUploadResponse,
   type Nt4ConfigPatch,
   type PerCameraPose,
   type Pose2d,
   type Pose3d,
   type PoseTrust,
+  type SlamCloudData,
+  type SlamGridData,
+  type SlamMapConfig,
+  type SlamMapConfigPatch,
+  type SlamSummary,
+  type SlamTrailPoint,
   type RecordedEntry,
   type RobotTransportKind,
   type SnapshotCaptureResponse,
+  type StageExecutionTelemetry,
   type StreamViewMode,
   type TagDetection,
   type TalosConfigPatch,
@@ -886,6 +920,65 @@ export class ReplayVisionTransport implements VisionTransport {
   private cams: InternalCam[] = [];
   private latestFusion: FusionState;
   private lastSnapshotPushMs = 0;
+  private slamConfig: SlamMapConfig = {...DEFAULT_SLAM_MAP_CONFIG};
+  private slamVersion = 0;
+  private slamIntegratedFrames = 0;
+  private slamCleared = false;
+  private slamClearedPauseTicks = 0;
+  private slamTrail: SlamTrailPoint[] = [];
+  private cachedSlamBundle: {version: number; bundle: SyntheticSlamBundle} | null = null;
+  private field3dState: Field3dState = {
+    fields_dir: '~/.config/frc-vision/fields',
+    active_mesh: '',
+    metal_renderer_available: true,
+    meshes: [],
+  };
+  private readonly fieldMeshBuffers = new Map<string, ArrayBuffer>();
+  private mlCapabilities: MlCapabilities = {
+    models_dir: '~/.config/frc-vision/models',
+    runtimes: [
+      {
+        runtime: 'coreml',
+        display_name: 'Apple CoreML',
+        available: true,
+        supported_extensions: ['.mlpackage', '.mlmodelc', '.mlmodel'],
+        status_note: 'Apple Silicon Neural Engine / GPU / CPU inference (Simulated Replay).',
+      },
+      {
+        runtime: 'onnx',
+        display_name: 'ONNX Runtime',
+        available: false,
+        supported_extensions: ['.onnx'],
+        status_note: 'Planned — convert ONNX models to CoreML (.mlpackage) for ANE acceleration.',
+      },
+      {
+        runtime: 'stub',
+        display_name: 'Synthetic Test Stub',
+        available: true,
+        supported_extensions: [],
+        status_note: 'Built-in deterministic stub backend for pipeline verification.',
+      },
+    ],
+    compute_units: ['all', 'cpu_and_ne', 'cpu_and_gpu', 'cpu_only'],
+    models: [
+      {
+        name: 'yolov8n_frc_gamepiece.mlpackage',
+        path: 'yolov8n_frc_gamepiece.mlpackage',
+        runtime: 'coreml',
+        format: '.mlpackage',
+        size_bytes: 6_480_000,
+        modified_iso: '2026-03-14T14:22:00Z',
+      },
+      {
+        name: 'depth_anything_v2_small.mlpackage',
+        path: 'depth_anything_v2_small.mlpackage',
+        runtime: 'coreml',
+        format: '.mlpackage',
+        size_bytes: 49_200_000,
+        modified_iso: '2026-03-14T14:25:00Z',
+      },
+    ],
+  };
 
   constructor(options?: {
     robotTransport?: RobotTransportKind;
@@ -1032,6 +1125,18 @@ export class ReplayVisionTransport implements VisionTransport {
         latency_offset_ms: 0,
         detector: defaultDetector(),
         stream: {enabled: true, max_fps: 20, scale: 0.5, quality: 75},
+        pipeline_stages: [
+          {
+            id: 'apriltag',
+            kind: 'apriltag',
+            enabled: true,
+            execution_mode: 'sync',
+            max_result_age_ms: DEFAULT_ASYNC_MAX_RESULT_AGE_MS,
+            target_fps: MIN_STAGE_TARGET_FPS,
+            config: {},
+          },
+        ],
+        pose_capable: true,
         latest_result: null,
       };
       const scratchBytes = PIXEL_SCRATCH_INIT_WIDTH_PX * PIXEL_SCRATCH_INIT_HEIGHT_PX;
@@ -1377,14 +1482,30 @@ export class ReplayVisionTransport implements VisionTransport {
       }
     }
 
-    const validTags = tags.filter((t) => t.valid);
+    const stages = s.pipeline_stages ?? [
+      {
+        id: 'apriltag',
+        kind: 'apriltag',
+        enabled: true,
+        execution_mode: 'sync',
+        max_result_age_ms: DEFAULT_ASYNC_MAX_RESULT_AGE_MS,
+        config: {},
+      },
+    ];
+    const hasAprilTagStage = stages.some((st) => st.enabled && st.kind === 'apriltag');
+    const validTags = hasAprilTagStage ? tags.filter((t) => t.valid) : [];
+    const activeTags = hasAprilTagStage ? tags : [];
+    const activeUnknownIds = hasAprilTagStage ? unknownTagIds : [];
     const isSingleTag = validTags.length === 1;
     const maxAmb = validTags.reduce((m, t) => Math.max(m, t.ambiguity), 0);
 
     const extrinsicsOk = s.extrinsics !== null && s.extrinsics_valid !== false;
     let poseTrust: PoseTrust = 'invalid';
     let poseValid = false;
-    if (!isCalibrated) {
+    if (!hasAprilTagStage) {
+      poseTrust = 'no_apriltag';
+      poseValid = false;
+    } else if (!isCalibrated) {
       poseTrust = 'uncalibrated';
       poseValid = false;
     } else if (!extrinsicsOk) {
@@ -1428,18 +1549,181 @@ export class ReplayVisionTransport implements VisionTransport {
 
     // Render synthetic grayscale image into reusable pre-allocated buffer
     const pixels = this.ensureScratch(cam, outW * outH);
-    this.renderSyntheticGray8(pixels, outW, outH, srcW, srcH, tags, s, isThumb);
+    this.renderSyntheticGray8(pixels, outW, outH, srcW, srcH, activeTags, s, isThumb);
 
     cam.sequence += 1;
     s.frames_captured += 1;
     s.frames_processed += 1;
     s.visible_tag_count = validTags.length;
 
+    const captureNs = Math.round(nowMs * NS_PER_MS);
+    const objects: GenericDetection[] = [];
+    let depth: DepthMapResult | null = null;
+    const stageResults: StageExecutionTelemetry[] = [];
+
+    for (const st of stages) {
+      if (!st.enabled) continue;
+      const mode = st.execution_mode === 'async' ? 'async' : 'sync';
+      const asyncLag = mode === 'async' && cam.sequence > 1 ? 1 : 0;
+      const srcSeq = Math.max(1, cam.sequence - asyncLag);
+      const srcCaptureNs = Math.max(0, captureNs - asyncLag * 16 * NS_PER_MS);
+      const stageTargetFps =
+        typeof st.target_fps === 'number' && Number.isFinite(st.target_fps) && st.target_fps > 0
+          ? st.target_fps
+          : 0;
+      const stageActualFps =
+        stageTargetFps > 0 ? Math.min(s.actual_fps, stageTargetFps) : s.actual_fps;
+
+      if (st.kind === 'apriltag') {
+        stageResults.push({
+          stage_id: st.id,
+          kind: st.kind,
+          execution_mode: mode,
+          success: true,
+          error: '',
+          process_us: Math.round(s.latency_ms * US_PER_MS),
+          actual_fps: stageActualFps,
+          source_sequence: cam.sequence,
+          source_capture_ns: captureNs,
+          output_count: validTags.length,
+        });
+      } else if (st.kind === 'ml_object') {
+        const labels =
+          Array.isArray(st.config.labels) && st.config.labels.length > 0
+            ? (st.config.labels as string[])
+            : ['gamepiece'];
+        const cx = srcW * (0.48 + 0.16 * Math.sin(this.simTimeS * 0.9 + s.camera_id));
+        const cy = srcH * (0.68 + 0.05 * Math.cos(this.simTimeS * 0.7));
+        const bw = srcW * 0.11;
+        const bh = srcH * 0.14;
+        objects.push({
+          kind: 2,
+          id: 0,
+          label: String(labels[0] ?? 'gamepiece'),
+          confidence: 0.91,
+          bbox_px: [cx - bw * 0.5, cy - bh * 0.5, bw, bh],
+          points_px: [
+            [cx, cy],
+            [cx - bw * 0.25, cy - bh * 0.2],
+            [cx + bw * 0.25, cy - bh * 0.2],
+          ],
+          metrics: {source_sequence: srcSeq},
+        });
+        stageResults.push({
+          stage_id: st.id,
+          kind: st.kind,
+          execution_mode: mode,
+          success: true,
+          error: '',
+          process_us: 3800,
+          actual_fps: stageActualFps,
+          source_sequence: srcSeq,
+          source_capture_ns: srcCaptureNs,
+          output_count: 1,
+        });
+      } else if (st.kind === 'color') {
+        const label = typeof st.config.label === 'string' && st.config.label ? st.config.label : 'blob';
+        const cx = srcW * (0.3 + 0.12 * Math.cos(this.simTimeS * 0.8));
+        const cy = srcH * 0.62;
+        objects.push({
+          kind: 1,
+          id: Number(st.config.class_id ?? 0),
+          label,
+          confidence: 0.86,
+          bbox_px: [cx - 36, cy - 28, 72, 56],
+          points_px: [[cx, cy]],
+          metrics: {area_px: 2680},
+        });
+        stageResults.push({
+          stage_id: st.id,
+          kind: st.kind,
+          execution_mode: mode,
+          success: true,
+          error: '',
+          process_us: 1100,
+          actual_fps: stageActualFps,
+          source_sequence: srcSeq,
+          source_capture_ns: srcCaptureNs,
+          output_count: 1,
+        });
+      } else if (st.kind === 'ml_depth') {
+        const genPrev = st.config.generate_preview !== false;
+        const pw =
+          typeof st.config.preview_width === 'number' && Number.isFinite(st.config.preview_width)
+            ? Math.max(4, Math.min(128, Math.trunc(st.config.preview_width)))
+            : DEFAULT_DEPTH_PREVIEW_WIDTH_PX;
+        const ph =
+          typeof st.config.preview_height === 'number' && Number.isFinite(st.config.preview_height)
+            ? Math.max(4, Math.min(128, Math.trunc(st.config.preview_height)))
+            : DEFAULT_DEPTH_PREVIEW_HEIGHT_PX;
+        const grid = genPrev ? new Array<number>(pw * ph) : undefined;
+        const blobU = 0.5 + 0.18 * Math.sin(this.simTimeS * 0.85 + s.camera_id);
+        const blobV = 0.62;
+        if (grid) {
+          for (let y = 0; y < ph; y++) {
+            const v = y / Math.max(1, ph - 1);
+            // Perspective gradient: bottom floor nearest (~225), top ceiling farthest (~35)
+            const baseNearness = 35 + v * 175;
+            for (let x = 0; x < pw; x++) {
+              const u = x / Math.max(1, pw - 1);
+              const d2 = (u - blobU) * (u - blobU) + (v - blobV) * (v - blobV);
+              const bump = Math.exp(-d2 / 0.018) * 95;
+              grid[y * pw + x] = Math.max(0, Math.min(255, Math.round(baseNearness + bump)));
+            }
+          }
+        }
+        const isMetric =
+          st.config.output_format === 'metric_m' || Boolean(st.config.inverse_depth_to_meters);
+        const inW = typeof st.config.input_width === 'number' && st.config.input_width > 0 ? st.config.input_width : 640;
+        const inH = typeof st.config.input_height === 'number' && st.config.input_height > 0 ? st.config.input_height : 640;
+        let validRoi: [number, number, number, number] = [0, 0, 1, 1];
+        if (st.config.resize_mode === 'letterbox' && srcW > 0 && srcH > 0) {
+          const scale = Math.min(inW / srcW, inH / srcH);
+          const rw = Math.max(0, Math.min(1, (srcW * scale) / inW));
+          const rh = Math.max(0, Math.min(1, (srcH * scale) / inH));
+          validRoi = [(1 - rw) * 0.5, (1 - rh) * 0.5, rw, rh];
+        }
+        depth = {
+          valid: true,
+          stage_id: st.id,
+          runtime: typeof st.config.runtime === 'string' ? st.config.runtime : 'coreml',
+          source_sequence: srcSeq,
+          source_capture_ns: srcCaptureNs,
+          infer_time_us: 6400,
+          width: inW,
+          height: inH,
+          unit: isMetric ? 'm' : 'relative',
+          min_value: isMetric ? 0.68 : 0.12,
+          max_value: isMetric ? 6.45 : 0.96,
+          center_value: isMetric ? 2.15 + 0.22 * Math.sin(this.simTimeS * 0.7) : 0.56,
+          p10_value: isMetric ? 1.05 : 0.24,
+          p50_value: isMetric ? 2.4 : 0.54,
+          p90_value: isMetric ? 4.9 : 0.84,
+          valid_roi: validRoi,
+          preview_width: genPrev ? pw : 0,
+          preview_height: genPrev ? ph : 0,
+          ...(grid ? {preview_grid: grid} : {}),
+        };
+        stageResults.push({
+          stage_id: st.id,
+          kind: st.kind,
+          execution_mode: mode,
+          success: true,
+          error: '',
+          process_us: 6400,
+          actual_fps: stageActualFps,
+          source_sequence: srcSeq,
+          source_capture_ns: srcCaptureNs,
+          output_count: 1,
+        });
+      }
+    }
+
     const result: FrameResult = {
       camera_id: s.camera_id,
       camera_name: s.name,
       sequence: cam.sequence,
-      capture_ns: Math.round(nowMs * NS_PER_MS),
+      capture_ns: captureNs,
       frame_age_ms: 14 + s.camera_id * 2,
       process_us: Math.round(s.latency_ms * US_PER_MS),
       gpu_us: s.detector.backend === 'cpu' ? 0 : Math.round(s.latency_ms * 620),
@@ -1450,14 +1734,14 @@ export class ReplayVisionTransport implements VisionTransport {
       success: true,
       error: '',
       calibrated_for_resolution: isCalibrated,
-      unknown_tag_ids: unknownTagIds,
+      unknown_tag_ids: activeUnknownIds,
       is_single_tag: isSingleTag,
       pose_trust: poseTrust,
-      tags,
-      objects: [],
+      tags: activeTags,
+      objects,
       pose: {
         valid: poseValid,
-        timestamp_ns: Math.round(nowMs * NS_PER_MS),
+        timestamp_ns: captureNs,
         x_m: estX,
         y_m: estY,
         z_m: 0,
@@ -1472,9 +1756,11 @@ export class ReplayVisionTransport implements VisionTransport {
         reproj_rms_px: reprojRms,
         ambiguity_ratio: maxAmb,
         tag_count: validTags.length,
-        rejected_tag_count: tags.length - validTags.length,
+        rejected_tag_count: activeTags.length - validTags.length,
         used_imu_prior: false,
       },
+      depth,
+      stage_results: stageResults,
     };
     return {result, pixels};
   }
@@ -1878,6 +2164,36 @@ export class ReplayVisionTransport implements VisionTransport {
 
     this.latestFusion = this.computeFusion(truth);
 
+    const depthKeys = this.enabledDepthCameraKeys();
+    if (depthKeys.length > 0) {
+      if (this.slamCleared) {
+        if (this.slamClearedPauseTicks > 0) {
+          this.slamClearedPauseTicks -= 1;
+        } else {
+          this.slamCleared = false;
+        }
+      }
+      if (!this.slamCleared) {
+        this.slamIntegratedFrames += 1;
+        if (this.latestFusion.valid) {
+          const px = this.latestFusion.pose_2d.x_m;
+          const py = this.latestFusion.pose_2d.y_m;
+          const pyaw = this.latestFusion.pose_2d.yaw_rad;
+          const lastPt = this.slamTrail[this.slamTrail.length - 1];
+          const minTrailSpacingM = 0.1;
+          const maxTrailPoints = 200;
+          if (!lastPt || Math.hypot(px - lastPt[0], py - lastPt[1]) >= minTrailSpacingM) {
+            this.slamTrail.push([px, py, pyaw]);
+            if (this.slamTrail.length > maxTrailPoints) {
+              this.slamTrail.shift();
+            }
+          }
+        }
+        this.slamVersion += 1;
+        this.cachedSlamBundle = null;
+      }
+    }
+
     if (this.robotTransport === 'talos' && this.talos) {
       if (this.talos.connected) {
         if (this.latestFusion.valid) {
@@ -1975,8 +2291,24 @@ export class ReplayVisionTransport implements VisionTransport {
         bytes_written: this.recordingBytes,
         max_bytes: this.recordingMaxBytes,
       },
+      ml_capabilities: {
+        models_dir: this.mlCapabilities.models_dir,
+        runtimes: this.mlCapabilities.runtimes.map((r) => ({
+          ...r,
+          supported_extensions: [...r.supported_extensions],
+        })),
+        compute_units: [...this.mlCapabilities.compute_units],
+        models: this.mlCapabilities.models.map((m) => ({...m})),
+      },
+      field_3d: this.cloneField3dState(),
+      slam: this.getSlamBundle().summary,
       cameras: this.cams.map((c) => ({
         ...c.state,
+        pipeline_stages: c.state.pipeline_stages?.map((st) => ({
+          ...st,
+          config: {...st.config},
+        })),
+        pose_capable: c.state.pose_capable,
         requested_mode: {...c.state.requested_mode},
         negotiated_mode: {...c.state.negotiated_mode},
         supported_modes: c.state.supported_modes?.map((m) => ({...m})),
@@ -2189,6 +2521,44 @@ export class ReplayVisionTransport implements VisionTransport {
       s.extrinsics_valid = true;
       s.raw_invalid_extrinsics = null;
       s.extrinsics_error = undefined;
+    }
+    if (patch.pipeline_stages !== undefined) {
+      if (Array.isArray(patch.pipeline_stages)) {
+        for (const rawSt of patch.pipeline_stages) {
+          if (
+            rawSt &&
+            typeof rawSt === 'object' &&
+            rawSt.target_fps !== undefined &&
+            (typeof rawSt.target_fps !== 'number' ||
+              !Number.isFinite(rawSt.target_fps) ||
+              rawSt.target_fps < MIN_STAGE_TARGET_FPS ||
+              rawSt.target_fps > MAX_STAGE_TARGET_FPS)
+          ) {
+            throw new TransportError(
+              HTTP_STATUS_BAD_REQUEST,
+              `pipeline_stages target_fps must be within [${MIN_STAGE_TARGET_FPS}, ${MAX_STAGE_TARGET_FPS}].`,
+              false,
+            );
+          }
+        }
+      }
+      const normalized = normalizePipelineStages(patch.pipeline_stages);
+      if (!normalized || normalized.length === 0 || !normalized.some((st) => st.enabled)) {
+        throw new TransportError(
+          HTTP_STATUS_BAD_REQUEST,
+          'pipeline_stages must include at least one enabled stage.',
+          false,
+        );
+      }
+      s.pipeline_stages = normalized;
+      s.pose_capable = normalized.some((st) => st.enabled && st.kind === 'apriltag');
+      if (!s.pose_capable && s.enabled && s.os_fault === 'none' && s.status === 'degraded' && !s.calibrated_for_resolution) {
+        s.status = 'ok';
+        s.fault_message = '';
+      }
+      this.slamCleared = false;
+      this.slamVersion += 1;
+      this.cachedSlamBundle = null;
     }
 
     this.unsavedChanges = true;
@@ -2648,6 +3018,7 @@ export class ReplayVisionTransport implements VisionTransport {
             stream: c.state.stream,
             extrinsics: c.state.extrinsics ? {...c.state.extrinsics} : null,
             latency_offset_ms: c.state.latency_offset_ms ?? 0,
+            pipeline_stages: c.state.pipeline_stages,
             calibrations: c.state.calibrations,
           },
         ]),
@@ -2759,6 +3130,15 @@ export class ReplayVisionTransport implements VisionTransport {
           cam.state.extrinsics_valid = true;
           cam.state.raw_invalid_extrinsics = null;
           cam.state.extrinsics_error = undefined;
+        }
+        if (imported.pipeline_stages !== undefined) {
+          const normalized = normalizePipelineStages(imported.pipeline_stages);
+          if (normalized && normalized.some((st) => st.enabled)) {
+            cam.state.pipeline_stages = normalized;
+            cam.state.pose_capable = normalized.some(
+              (st) => st.enabled && st.kind === 'apriltag',
+            );
+          }
         }
         if (imported.calibrations && typeof imported.calibrations === 'object') {
           cam.state.calibrations = {
@@ -3184,5 +3564,260 @@ export class ReplayVisionTransport implements VisionTransport {
       return trimmed;
     }
     return `/api/recordings/${encodeURIComponent(trimmed)}`;
+  }
+
+  async listModels(): Promise<MlCapabilities> {
+    return {
+      models_dir: this.mlCapabilities.models_dir,
+      runtimes: this.mlCapabilities.runtimes.map((r) => ({
+        ...r,
+        supported_extensions: [...r.supported_extensions],
+      })),
+      compute_units: [...this.mlCapabilities.compute_units],
+      models: this.mlCapabilities.models.map((m) => ({...m})),
+    };
+  }
+
+  async uploadModel(file: File): Promise<MlModelUploadResponse> {
+    this.assertUnlocked();
+    const rawName = file.name?.trim() ?? '';
+    if (
+      !rawName ||
+      rawName.includes('/') ||
+      rawName.includes('\\') ||
+      rawName.includes('..') ||
+      rawName.startsWith('.')
+    ) {
+      throw new TransportError(
+        HTTP_STATUS_BAD_REQUEST,
+        'Invalid model filename.',
+        false,
+      );
+    }
+    if (file.size <= 0 || file.size > MAX_MODEL_UPLOAD_BYTES) {
+      throw new TransportError(
+        HTTP_STATUS_BAD_REQUEST,
+        'Model file must be non-empty and within the 256 MB size limit.',
+        false,
+      );
+    }
+    const lower = rawName.toLowerCase();
+    let finalName = rawName;
+    let runtime = 'coreml';
+    let format = '.mlmodel';
+    if (lower.endsWith('.mlpackage.zip')) {
+      finalName = rawName.slice(0, -4);
+      format = '.mlpackage';
+    } else if (lower.endsWith('.mlmodelc.zip')) {
+      finalName = rawName.slice(0, -4);
+      format = '.mlmodelc';
+    } else if (lower.endsWith('.mlmodel')) {
+      format = '.mlmodel';
+    } else if (lower.endsWith('.onnx')) {
+      runtime = 'onnx';
+      format = '.onnx';
+    } else {
+      throw new TransportError(
+        HTTP_STATUS_BAD_REQUEST,
+        'Unsupported model format. Expected .mlmodel, .onnx, .mlpackage.zip, or .mlmodelc.zip.',
+        false,
+      );
+    }
+    const entry: MlModelEntry = {
+      name: finalName,
+      path: finalName,
+      runtime,
+      format,
+      size_bytes: file.size,
+      modified_iso: new Date().toISOString(),
+    };
+    this.mlCapabilities.models = [
+      ...this.mlCapabilities.models.filter((m) => m.name !== finalName),
+      entry,
+    ];
+    this.emitSnapshot();
+    return {
+      model: {...entry},
+      models: this.mlCapabilities.models.map((m) => ({...m})),
+    };
+  }
+
+  private cloneField3dState(): Field3dState {
+    return {
+      fields_dir: this.field3dState.fields_dir,
+      active_mesh: this.field3dState.active_mesh,
+      metal_renderer_available: this.field3dState.metal_renderer_available,
+      meshes: this.field3dState.meshes.map((m) => ({...m})),
+    };
+  }
+
+  async listFieldMeshes(): Promise<Field3dState> {
+    return this.cloneField3dState();
+  }
+
+  async fetchActiveFieldMeshGlb(): Promise<ArrayBuffer | null> {
+    const active = this.field3dState.active_mesh;
+    if (!active) return null;
+    const buf = this.fieldMeshBuffers.get(active);
+    return buf ? buf.slice(0) : null;
+  }
+
+  async uploadFieldMesh(
+    file: File,
+    activate = true,
+  ): Promise<FieldMeshUploadResponse> {
+    this.assertUnlocked();
+    const rawName = file.name?.trim() ?? '';
+    if (
+      !rawName ||
+      rawName.includes('/') ||
+      rawName.includes('\\') ||
+      rawName.includes('..') ||
+      rawName.startsWith('.') ||
+      !rawName.toLowerCase().endsWith('.glb')
+    ) {
+      throw new TransportError(
+        HTTP_STATUS_BAD_REQUEST,
+        'Invalid 3D field filename. Expected a plain .glb basename.',
+        false,
+      );
+    }
+    if (file.size <= 0 || file.size > MAX_FIELD_MESH_UPLOAD_BYTES) {
+      throw new TransportError(
+        HTTP_STATUS_BAD_REQUEST,
+        '3D field mesh must be non-empty and within the 128 MiB upload limit.',
+        false,
+      );
+    }
+    const buf = await file.arrayBuffer();
+    if (buf.byteLength < GLB_HEADER_BYTES) {
+      throw new TransportError(
+        HTTP_STATUS_BAD_REQUEST,
+        'Invalid glTF 2.0 .glb binary header.',
+        false,
+      );
+    }
+    const view = new DataView(buf);
+    if (
+      view.getUint32(0, true) !== GLB_MAGIC ||
+      view.getUint32(4, true) !== GLB_VERSION_2
+    ) {
+      throw new TransportError(
+        HTTP_STATUS_BAD_REQUEST,
+        'Uploaded file is not a valid glTF 2.0 .glb binary.',
+        false,
+      );
+    }
+    this.fieldMeshBuffers.set(rawName, buf);
+    const entry: FieldMeshEntry = {
+      name: rawName,
+      path: rawName,
+      size_bytes: buf.byteLength,
+      modified_iso: new Date().toISOString(),
+    };
+    this.field3dState.meshes = [
+      ...this.field3dState.meshes.filter((m) => m.name !== rawName),
+      entry,
+    ];
+    if (activate) {
+      this.field3dState.active_mesh = rawName;
+    }
+    this.emitSnapshot();
+    return {
+      mesh: {...entry},
+      field_3d: this.cloneField3dState(),
+    };
+  }
+
+  async selectFieldMesh(mesh: string): Promise<Field3dState> {
+    this.assertUnlocked();
+    const trimmed = mesh.trim();
+    if (
+      trimmed !== '' &&
+      !this.field3dState.meshes.some((m) => m.name === trimmed)
+    ) {
+      throw new TransportError(
+        HTTP_STATUS_BAD_REQUEST,
+        `Unknown 3D field mesh "${trimmed}".`,
+        false,
+      );
+    }
+    this.field3dState.active_mesh = trimmed;
+    this.emitSnapshot();
+    return this.cloneField3dState();
+  }
+
+  private enabledDepthCameraKeys(): string[] {
+    return this.cams
+      .filter(
+        (c) =>
+          c.state.enabled &&
+          !c.state.persisted_offline &&
+          Boolean(
+            c.state.pipeline_stages?.some(
+              (st) => st.enabled && st.kind === 'ml_depth',
+            ),
+          ),
+      )
+      .map((c) => c.state.stable_key);
+  }
+
+  private getSlamBundle(): SyntheticSlamBundle {
+    if (this.cachedSlamBundle && this.cachedSlamBundle.version === this.slamVersion) {
+      return this.cachedSlamBundle.bundle;
+    }
+    const bundle = generateSyntheticSlamBundle({
+      field: this.field,
+      fusion: this.latestFusion,
+      enabledDepthCameras: this.enabledDepthCameraKeys(),
+      config: this.slamConfig,
+      version: this.slamVersion,
+      integratedFrames: this.slamIntegratedFrames,
+      cleared: this.slamCleared,
+      trail: this.slamTrail,
+      nowNs: Math.round(performance.now() * NS_PER_MS),
+    });
+    this.cachedSlamBundle = {version: this.slamVersion, bundle};
+    return bundle;
+  }
+
+  async fetchSlamGrid(): Promise<SlamGridData> {
+    const g = this.getSlamBundle().grid;
+    return {
+      ...g,
+      trail: g.trail.map((pt) => [pt[0], pt[1], pt[2]]),
+      cells: new Uint8Array(g.cells),
+    };
+  }
+
+  async fetchSlamCloud(): Promise<SlamCloudData> {
+    return this.getSlamBundle().cloud;
+  }
+
+  async resetSlamMap(): Promise<SlamSummary> {
+    this.assertUnlocked();
+    this.slamCleared = true;
+    this.slamClearedPauseTicks = 6;
+    this.slamIntegratedFrames = 0;
+    this.slamTrail = [];
+    this.slamVersion += 1;
+    this.cachedSlamBundle = null;
+    const summary = this.getSlamBundle().summary;
+    this.emitSnapshot();
+    return summary;
+  }
+
+  async updateSlamConfig(patch: SlamMapConfigPatch): Promise<SlamSummary> {
+    this.assertUnlocked();
+    const res = validateAndApplySlamConfigPatch(this.slamConfig, patch);
+    if (!res.ok) {
+      throw new TransportError(HTTP_STATUS_BAD_REQUEST, res.error, false);
+    }
+    this.slamConfig = res.config;
+    this.slamVersion += 1;
+    this.cachedSlamBundle = null;
+    const summary = this.getSlamBundle().summary;
+    this.emitSnapshot();
+    return summary;
   }
 }
