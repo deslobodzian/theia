@@ -40,7 +40,8 @@ struct FieldVertex3D {
 };
 static_assert(sizeof(FieldVertex3D) == 48u);
 
-// Column-major per-instance model & normal transforms (WPILib NWU meters).
+// Column-major per-instance model & normal transforms plus world-space
+// enclosing bounding sphere (WPILib NWU meters) for camera frustum culling.
 struct FieldInstance3D {
   std::array<float, 16> model_matrix{
       1.0f, 0.0f, 0.0f, 0.0f,  //
@@ -54,8 +55,18 @@ struct FieldInstance3D {
       0.0f, 0.0f, 1.0f, 0.0f,  //
       0.0f, 0.0f, 0.0f, 1.0f,
   };
+  // World-space bounding sphere center (x, y, z) and radius (meters).
+  // A non-positive radius indicates an uninitialized sphere (never culled).
+  float bound_cx{0.0f};
+  float bound_cy{0.0f};
+  float bound_cz{0.0f};
+  float bound_radius_m{0.0f};
 };
-static_assert(sizeof(FieldInstance3D) == 128u);
+static_assert(sizeof(FieldInstance3D) == 144u);
+static_assert(offsetof(FieldInstance3D, model_matrix) == 0u);
+static_assert(offsetof(FieldInstance3D, normal_matrix) == 64u);
+static_assert(offsetof(FieldInstance3D, bound_cx) == 128u);
+static_assert(offsetof(FieldInstance3D, bound_radius_m) == 140u);
 
 struct FieldTextureImage {
   std::string mime_type;
@@ -96,6 +107,11 @@ struct FieldSceneMesh {
   bool is_procedural{false};
 };
 
+// Target instanced triangle budget for massive CAD assemblies (e.g. Onshape
+// FRC fields with > 500k instanced triangles). Scenes at or below this count
+// bypass vertex-clustering LOD completely.
+inline constexpr uint64_t kMassiveCadTargetTris = 500'000u;
+
 struct GlbLoadOptions {
   // Optional FieldLayout used to center XY bounds and ground floor Z=0.
   const FieldLayout* align_layout{nullptr};
@@ -105,7 +121,29 @@ struct GlbLoadOptions {
   // When true and align_layout != nullptr, aligns mesh XY center and min Z = 0
   // to the layout's origin convention (field_center vs blue_wall).
   bool align_to_field_bounds{true};
+  // When true, applies watertight per-unique-mesh vertex-clustering LOD when
+  // an instanced CAD scene exceeds `kMassiveCadTargetTris`.
+  bool enable_massive_cad_lod{true};
 };
+
+// Options for watertight QEM-positioned Rossignac-Borrel spatial vertex
+// clustering decimation.
+struct VertexClusteringOptions {
+  // Target output triangle count (0 = derive solely from `cell_size_m`).
+  size_t target_triangles{0};
+  // Explicit cubic grid cell size in meters (0 = auto-compute from mesh
+  // surface area and `target_triangles`).
+  double cell_size_m{0.0};
+};
+
+// Decimates an indexed triangle mesh in-place using watertight spatial vertex
+// clustering with area-weighted QEM cell representatives. Preserves planar
+// faces, sharp corners, and outward shading normals while collapsing
+// degenerate and duplicate triangles. Fails closed on invalid inputs.
+bool DecimateMeshVertexClustering(std::vector<FieldVertex3D>& vertices,
+                                  std::vector<uint32_t>& indices,
+                                  const VertexClusteringOptions& options,
+                                  std::string* error = nullptr);
 
 // Parses a glTF 2.0 binary (.glb) buffer in memory. Fails closed on corrupt,
 // truncated, out-of-bounds, non-finite, or unsupported data.

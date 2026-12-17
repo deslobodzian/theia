@@ -8,12 +8,16 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -56,6 +60,13 @@ constexpr double kArenaClearR = 0.055;
 constexpr double kArenaClearG = 0.068;
 constexpr double kArenaClearB = 0.095;
 
+// Camera frustum culling constants (Gribb-Hartmann planes in field NWU meters).
+constexpr size_t kNumFrustumPlanes = 6u;
+constexpr float kFrustumCullSafetyMarginM = 0.02f;
+constexpr float kFrustumPlaneMinNorm = 1e-6f;
+constexpr size_t kMinVisibleInstanceBufCap = 64u;
+constexpr uint64_t kHashCombineMagic = 0x9E3779B97F4A7C15ULL;
+
 // Embedded Metal Shading Language (MSL) PBR 3D arena + distortion warp shaders.
 static NSString* const kFieldPbrShaderSource = @R"(
 #include <metal_stdlib>
@@ -85,6 +96,7 @@ struct MaterialUniforms {
 struct InstanceData {
   float4x4 model_matrix;
   float4x4 normal_matrix;
+  float4 bound_sphere;
 };
 
 struct VertexOut {
@@ -447,52 +459,213 @@ id<MTLTexture> DecodeTextureWithImageIO(id<MTLDevice> device,
   }
 }
 
+// Extracts 6 inward-facing normalized frustum planes in field NWU coordinates
+// from Metal view-projection matrix (NDC x,y in [-1, 1], z in [0, 1]).
+std::array<simd_float4, kNumFrustumPlanes> ExtractFrustumPlanes(
+    const simd_float4x4& view_proj) noexcept {
+  const simd_float4 row0 = simd_make_float4(
+      view_proj.columns[0].x, view_proj.columns[1].x,
+      view_proj.columns[2].x, view_proj.columns[3].x);
+  const simd_float4 row1 = simd_make_float4(
+      view_proj.columns[0].y, view_proj.columns[1].y,
+      view_proj.columns[2].y, view_proj.columns[3].y);
+  const simd_float4 row2 = simd_make_float4(
+      view_proj.columns[0].z, view_proj.columns[1].z,
+      view_proj.columns[2].z, view_proj.columns[3].z);
+  const simd_float4 row3 = simd_make_float4(
+      view_proj.columns[0].w, view_proj.columns[1].w,
+      view_proj.columns[2].w, view_proj.columns[3].w);
+
+  std::array<simd_float4, kNumFrustumPlanes> planes = {{
+      row3 + row0,  // Left   (clip.w + clip.x >= 0)
+      row3 - row0,  // Right  (clip.w - clip.x >= 0)
+      row3 + row1,  // Bottom (clip.w + clip.y >= 0)
+      row3 - row1,  // Top    (clip.w - clip.y >= 0)
+      row2,         // Near   (clip.z >= 0)
+      row3 - row2,  // Far    (clip.w - clip.z >= 0)
+  }};
+  for (auto& p : planes) {
+    const float len = std::sqrt(p.x * p.x + p.y * p.y + p.z * p.z);
+    if (std::isfinite(len) && len > kFrustumPlaneMinNorm) {
+      p /= len;
+    } else {
+      // Degenerate plane: fail open so we never falsely cull valid geometry.
+      p = simd_make_float4(0.0f, 0.0f, 0.0f, 1.0f);
+    }
+  }
+  return planes;
+}
+
+bool SphereIntersectsFrustum(
+    const std::array<simd_float4, kNumFrustumPlanes>& planes,
+    const FieldInstance3D& inst) noexcept {
+  if (!(inst.bound_radius_m > 0.0f) || !std::isfinite(inst.bound_radius_m) ||
+      !std::isfinite(inst.bound_cx) || !std::isfinite(inst.bound_cy) ||
+      !std::isfinite(inst.bound_cz)) {
+    return true;
+  }
+  const float neg_r = -(inst.bound_radius_m + kFrustumCullSafetyMarginM);
+  for (const auto& p : planes) {
+    const float dist =
+        p.x * inst.bound_cx + p.y * inst.bound_cy + p.z * inst.bound_cz + p.w;
+    if (dist < neg_r) return false;
+  }
+  return true;
+}
+
+uint64_t DoubleToStableBits(double v) noexcept {
+  const double norm = (v == 0.0) ? 0.0 : v;
+  return std::bit_cast<uint64_t>(norm);
+}
+
+void HashCombineU64(size_t& seed, uint64_t v) noexcept {
+  seed ^= static_cast<size_t>(v) + static_cast<size_t>(kHashCombineMagic) +
+          (seed << 6u) + (seed >> 2u);
+}
+
 struct GpuScene {
   id<MTLBuffer> vertex_buffer = nil;
   id<MTLBuffer> index_buffer = nil;
-  id<MTLBuffer> instance_buffer = nil;
+  std::vector<FieldInstance3D> cpu_instances;
   std::vector<FieldMaterial3D> materials;
   std::vector<FieldSubmesh3D> submeshes;
   std::vector<id<MTLTexture>> textures;
+  uint64_t total_instanced_triangles{0};
   bool valid{false};
 };
 
-GpuScene UploadSceneToMetal(id<MTLDevice> device, const FieldSceneMesh& mesh) {
-  GpuScene gpu;
+std::shared_ptr<const GpuScene> UploadSceneToMetal(id<MTLDevice> device,
+                                                   const FieldSceneMesh& mesh) {
+  auto gpu = std::make_shared<GpuScene>();
   if (!device || mesh.vertices.empty() || mesh.indices.empty()) return gpu;
   @autoreleasepool {
-    gpu.vertex_buffer = [device
+    gpu->vertex_buffer = [device
         newBufferWithBytes:mesh.vertices.data()
                     length:mesh.vertices.size() * sizeof(FieldVertex3D)
                    options:MTLResourceStorageModeShared];
-    gpu.index_buffer = [device
+    gpu->index_buffer = [device
         newBufferWithBytes:mesh.indices.data()
                     length:mesh.indices.size() * sizeof(uint32_t)
                    options:MTLResourceStorageModeShared];
-    const FieldInstance3D identity_inst{};
-    const FieldInstance3D* inst_ptr =
-        mesh.instances.empty() ? &identity_inst : mesh.instances.data();
-    const size_t inst_count =
-        mesh.instances.empty() ? 1u : mesh.instances.size();
-    gpu.instance_buffer = [device
-        newBufferWithBytes:inst_ptr
-                    length:inst_count * sizeof(FieldInstance3D)
-                   options:MTLResourceStorageModeShared];
-    if (!gpu.vertex_buffer || !gpu.index_buffer || !gpu.instance_buffer) {
-      gpu.vertex_buffer = nil;
-      gpu.index_buffer = nil;
-      gpu.instance_buffer = nil;
+    if (!gpu->vertex_buffer || !gpu->index_buffer) {
+      gpu->vertex_buffer = nil;
+      gpu->index_buffer = nil;
       return gpu;
     }
-    gpu.materials = mesh.materials;
-    gpu.submeshes = mesh.submeshes;
-    gpu.textures.reserve(mesh.textures.size());
-    for (const auto& img : mesh.textures) {
-      gpu.textures.push_back(DecodeTextureWithImageIO(device, img));
+    if (mesh.instances.empty()) {
+      gpu->cpu_instances = {FieldInstance3D{}};
+    } else {
+      gpu->cpu_instances = mesh.instances;
     }
-    gpu.valid = true;
+    gpu->materials = mesh.materials;
+    gpu->submeshes = mesh.submeshes;
+    gpu->total_instanced_triangles = mesh.total_instanced_triangles;
+    gpu->textures.reserve(mesh.textures.size());
+    for (const auto& img : mesh.textures) {
+      gpu->textures.push_back(DecodeTextureWithImageIO(device, img));
+    }
+    gpu->valid = true;
   }
   return gpu;
+}
+
+// Process-wide immutable GPU scene cache keyed by device, canonical file
+// identity (path + size + mtime), and FieldLayout alignment bounds. Weak
+// references ensure Metal buffers/textures release immediately once no
+// MetalFieldRenderer retains the scene; singleflight coalesces concurrent
+// multi-camera loads of the same .glb file.
+struct GpuSceneCacheKey {
+  uintptr_t device_addr{0};
+  std::string canonical_path;
+  uint64_t file_size_bytes{0};
+  int64_t file_mtime_ticks{0};
+  int origin_convention{0};
+  uint64_t length_bits{0};
+  uint64_t width_bits{0};
+  uint64_t min_x_bits{0};
+  uint64_t min_y_bits{0};
+  uint64_t max_x_bits{0};
+  uint64_t max_y_bits{0};
+
+  bool operator==(const GpuSceneCacheKey& o) const noexcept = default;
+};
+
+struct GpuSceneCacheKeyHash {
+  size_t operator()(const GpuSceneCacheKey& k) const noexcept {
+    size_t seed = std::hash<std::string>{}(k.canonical_path);
+    HashCombineU64(seed, static_cast<uint64_t>(k.device_addr));
+    HashCombineU64(seed, k.file_size_bytes);
+    HashCombineU64(seed, static_cast<uint64_t>(k.file_mtime_ticks));
+    HashCombineU64(seed, static_cast<uint64_t>(k.origin_convention));
+    HashCombineU64(seed, k.length_bits);
+    HashCombineU64(seed, k.width_bits);
+    HashCombineU64(seed, k.min_x_bits);
+    HashCombineU64(seed, k.min_y_bits);
+    HashCombineU64(seed, k.max_x_bits);
+    HashCombineU64(seed, k.max_y_bits);
+    return seed;
+  }
+};
+
+struct SharedGpuSceneCache {
+  struct InFlight {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done{false};
+    std::shared_ptr<const GpuScene> scene;
+    std::string error;
+  };
+
+  std::mutex mu;
+  std::unordered_map<GpuSceneCacheKey, std::weak_ptr<const GpuScene>,
+                     GpuSceneCacheKeyHash>
+      entries;
+  std::unordered_map<GpuSceneCacheKey, std::shared_ptr<InFlight>,
+                     GpuSceneCacheKeyHash>
+      in_flight;
+};
+
+SharedGpuSceneCache& GetSharedGpuSceneCache() {
+  static auto* cache = new SharedGpuSceneCache();
+  return *cache;
+}
+
+bool BuildGpuSceneCacheKey(id<MTLDevice> device,
+                           const std::filesystem::path& path,
+                           const FieldLayout& layout, GpuSceneCacheKey* out,
+                           std::string* error) {
+  std::error_code ec;
+  const auto status = std::filesystem::symlink_status(path, ec);
+  if (ec || !std::filesystem::exists(status) ||
+      !std::filesystem::is_regular_file(status)) {
+    if (error) *error = "glb: file does not exist or is not a regular file";
+    return false;
+  }
+  const uintmax_t size = std::filesystem::file_size(path, ec);
+  if (ec || size < kGlbHeaderBytes || size > kMaxGlbFileBytes) {
+    if (error) *error = "glb: file size invalid or exceeds 128 MiB cap";
+    return false;
+  }
+  const auto mtime = std::filesystem::last_write_time(path, ec);
+  const int64_t mtime_ticks =
+      ec ? int64_t{0} : static_cast<int64_t>(mtime.time_since_epoch().count());
+  std::filesystem::path canon = std::filesystem::weakly_canonical(path, ec);
+  if (ec || canon.empty()) {
+    canon = std::filesystem::absolute(path, ec).lexically_normal();
+  }
+
+  out->device_addr = reinterpret_cast<uintptr_t>((__bridge const void*)device);
+  out->canonical_path = canon.string();
+  out->file_size_bytes = static_cast<uint64_t>(size);
+  out->file_mtime_ticks = mtime_ticks;
+  out->origin_convention = static_cast<int>(layout.origin_convention);
+  out->length_bits = DoubleToStableBits(layout.length_m);
+  out->width_bits = DoubleToStableBits(layout.width_m);
+  out->min_x_bits = DoubleToStableBits(layout.min_x_m());
+  out->min_y_bits = DoubleToStableBits(layout.min_y_m());
+  out->max_x_bits = DoubleToStableBits(layout.max_x_m());
+  out->max_y_bits = DoubleToStableBits(layout.max_y_m());
+  return true;
 }
 
 }  // namespace
@@ -528,12 +701,24 @@ struct MetalFieldRenderer::Impl {
   double overscan_cy = 0.0;
   id<MTLTexture> remap_uv_tex = nil;
 
-  // Scene state.
+  // Scene state & persistent per-renderer frustum-culling scratch buffers.
+  struct VisibleDrawBatch {
+    size_t submesh_idx{0};
+    uint32_t first_instance{0};
+    uint32_t instance_count{0};
+  };
+
   FieldLayout layout = MakeDefaultDemoFieldLayout();
   std::string cached_procedural_hash;
   std::string active_glb_path;
-  GpuScene scene;
+  std::shared_ptr<const GpuScene> scene;
   std::vector<float> scratch_depth;
+  std::vector<uint8_t> scratch_inst_visible;
+  std::vector<FieldInstance3D> scratch_visible_instances;
+  std::vector<VisibleDrawBatch> scratch_draw_batches;
+  id<MTLBuffer> visible_instance_buf = nil;
+  size_t visible_instance_cap = 0;
+  MetalRenderStats last_stats{};
 
   bool available = false;
 
@@ -789,10 +974,26 @@ struct MetalFieldRenderer::Impl {
     return true;
   }
 
+  bool EnsureVisibleInstanceBufferLocked(size_t needed_count) {
+    if (needed_count == 0u) return true;
+    if (visible_instance_buf != nil && needed_count <= visible_instance_cap) {
+      return true;
+    }
+    const size_t next_cap = std::max(
+        needed_count, std::max(kMinVisibleInstanceBufCap, visible_instance_cap * 2u));
+    id<MTLBuffer> next_buf = [device
+        newBufferWithLength:next_cap * sizeof(FieldInstance3D)
+                    options:MTLResourceStorageModeShared];
+    if (!next_buf) return false;
+    visible_instance_buf = next_buf;
+    visible_instance_cap = next_cap;
+    return true;
+  }
+
   void EnsureProceduralSceneLocked(const FieldLayout& req_layout) {
-    if (!active_glb_path.empty() && scene.valid) return;
+    if (!active_glb_path.empty() && scene && scene->valid) return;
     const std::string hash = req_layout.layout_sha256();
-    if (scene.valid && cached_procedural_hash == hash) return;
+    if (scene && scene->valid && cached_procedural_hash == hash) return;
     const FieldSceneMesh mesh = BuildProceduralFieldSceneMesh(req_layout);
     scene = UploadSceneToMetal(device, mesh);
     cached_procedural_hash = hash;
@@ -831,7 +1032,8 @@ bool MetalFieldRenderer::LoadGlbFile(const std::filesystem::path& path,
     if (error) *error = "Metal 3D field renderer is unavailable";
     return false;
   }
-  // Snapshot layout & device under brief lock; parse .glb & decode textures off-lock.
+  // Snapshot layout & device under brief lock; never hold `impl_->mu_` across
+  // disk stat/read, GLB parsing, texture decode, or shared-cache coordination.
   FieldLayout layout_snap;
   id<MTLDevice> dev = nil;
   {
@@ -840,36 +1042,117 @@ bool MetalFieldRenderer::LoadGlbFile(const std::filesystem::path& path,
     dev = impl_->device;
   }
 
-  GlbLoadOptions opts;
-  opts.align_layout = &layout_snap;
-  opts.align_to_field_bounds = true;
-  FieldSceneMesh parsed;
-  if (!LoadGlbFromFile(path, opts, &parsed, error)) {
-    return false;
-  }
-  GpuScene uploaded = UploadSceneToMetal(dev, parsed);
-  if (!uploaded.valid) {
-    if (error) *error = "Metal failed to upload parsed .glb geometry buffers";
+  GpuSceneCacheKey cache_key;
+  if (!BuildGpuSceneCacheKey(dev, path, layout_snap, &cache_key, error)) {
     return false;
   }
 
+  SharedGpuSceneCache& cache = GetSharedGpuSceneCache();
+  std::shared_ptr<const GpuScene> loaded_scene;
+  bool cache_hit = false;
+
+  std::shared_ptr<SharedGpuSceneCache::InFlight> leader_flight;
+  std::shared_ptr<SharedGpuSceneCache::InFlight> wait_flight;
+  {
+    std::lock_guard cache_lock(cache.mu);
+    if (const auto it = cache.entries.find(cache_key);
+        it != cache.entries.end()) {
+      if (auto existing = it->second.lock(); existing && existing->valid) {
+        loaded_scene = std::move(existing);
+        cache_hit = true;
+      }
+    }
+    if (!loaded_scene) {
+      if (const auto fit = cache.in_flight.find(cache_key);
+          fit != cache.in_flight.end()) {
+        wait_flight = fit->second;
+      } else {
+        leader_flight = std::make_shared<SharedGpuSceneCache::InFlight>();
+        cache.in_flight.emplace(cache_key, leader_flight);
+      }
+    }
+  }
+
+  if (wait_flight) {
+    std::unique_lock fl_lock(wait_flight->mu);
+    wait_flight->cv.wait(fl_lock, [&]() { return wait_flight->done; });
+    if (!wait_flight->scene || !wait_flight->scene->valid) {
+      if (error) {
+        *error = wait_flight->error.empty()
+                     ? "Metal failed to load shared .glb scene"
+                     : wait_flight->error;
+      }
+      return false;
+    }
+    loaded_scene = wait_flight->scene;
+    cache_hit = true;
+  } else if (leader_flight) {
+    std::string local_err;
+    GlbLoadOptions opts;
+    opts.align_layout = &layout_snap;
+    opts.align_to_field_bounds = true;
+    FieldSceneMesh parsed;
+    if (LoadGlbFromFile(path, opts, &parsed, &local_err)) {
+      auto uploaded = UploadSceneToMetal(dev, parsed);
+      if (uploaded && uploaded->valid) {
+        loaded_scene = std::move(uploaded);
+      } else {
+        local_err = "Metal failed to upload parsed .glb geometry buffers";
+      }
+    }
+
+    {
+      std::lock_guard cache_lock(cache.mu);
+      for (auto it = cache.entries.begin(); it != cache.entries.end();) {
+        if (it->second.expired()) {
+          it = cache.entries.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      if (loaded_scene && loaded_scene->valid) {
+        cache.entries[cache_key] = loaded_scene;
+      }
+      cache.in_flight.erase(cache_key);
+    }
+    {
+      std::lock_guard fl_lock(leader_flight->mu);
+      leader_flight->scene = loaded_scene;
+      leader_flight->error = local_err;
+      leader_flight->done = true;
+    }
+    leader_flight->cv.notify_all();
+
+    if (!loaded_scene || !loaded_scene->valid) {
+      if (error) *error = local_err;
+      return false;
+    }
+  }
+
   std::lock_guard lock(impl_->mu_);
-  impl_->scene = std::move(uploaded);
+  impl_->scene = std::move(loaded_scene);
   impl_->active_glb_path = path.string();
   impl_->cached_procedural_hash.clear();
+  impl_->last_stats.last_load_cache_hit = cache_hit;
   return true;
 }
 
 void MetalFieldRenderer::ClearGlbFile() {
   std::lock_guard lock(impl_->mu_);
   impl_->active_glb_path.clear();
-  impl_->scene = GpuScene{};
+  impl_->scene.reset();
   impl_->cached_procedural_hash.clear();
+  impl_->last_stats.last_load_cache_hit = false;
 }
 
 std::string MetalFieldRenderer::ActiveGlbPath() const {
   std::lock_guard lock(impl_->mu_);
   return impl_->active_glb_path;
+}
+
+MetalRenderStats MetalFieldRenderer::LastRenderStats() const {
+  std::lock_guard lock(impl_->mu_);
+  return impl_->last_stats;
 }
 
 std::vector<RenderedTagGroundTruth> MetalFieldRenderer::RenderFrame(
@@ -896,12 +1179,13 @@ std::vector<RenderedTagGroundTruth> MetalFieldRenderer::RenderFrame(
     std::lock_guard lock(impl_->mu_);
     @autoreleasepool {
       impl_->EnsureProceduralSceneLocked(layout);
+      const std::shared_ptr<const GpuScene> scene = impl_->scene;
       const bool distorted =
           (camera.distortion_model != gpu_apriltags::DistortionModel::None);
       const bool use_warp =
           distorted && impl_->EnsureDistortionRemapLocked(camera);
-      if (!impl_->EnsureRenderTargetsLocked(W, H, use_warp) ||
-          !impl_->scene.valid) {
+      if (!impl_->EnsureRenderTargetsLocked(W, H, use_warp) || !scene ||
+          !scene->valid) {
         return visible;
       }
 
@@ -936,6 +1220,75 @@ std::vector<RenderedTagGroundTruth> MetalFieldRenderer::RenderFrame(
               std::min(kMaxZoneLineM, kZoneLineLengthFraction * field_l)),
           0.0f, 0.0f);
 
+      // Per-instance camera frustum culling against world bounding spheres
+      // (automatically covers overscan FOV when lens distortion warp is active).
+      const simd_float4x4 view_proj = simd_mul(fu.proj_matrix, fu.view_matrix);
+      const auto frustum_planes = ExtractFrustumPlanes(view_proj);
+
+      const size_t total_inst_count = scene->cpu_instances.size();
+      impl_->scratch_inst_visible.resize(total_inst_count);
+      uint64_t visible_unique_instances = 0;
+      for (size_t i = 0; i < total_inst_count; ++i) {
+        const bool vis =
+            SphereIntersectsFrustum(frustum_planes, scene->cpu_instances[i]);
+        impl_->scratch_inst_visible[i] = vis ? 1u : 0u;
+        if (vis) ++visible_unique_instances;
+      }
+
+      impl_->scratch_visible_instances.clear();
+      impl_->scratch_draw_batches.clear();
+      uint64_t visible_instanced_tris = 0;
+      for (size_t si = 0; si < scene->submeshes.size(); ++si) {
+        const auto& sm = scene->submeshes[si];
+        if (sm.index_count == 0u || sm.material_index >= scene->materials.size()) {
+          continue;
+        }
+        const size_t inst_start = sm.first_instance;
+        const size_t inst_end =
+            std::min(total_inst_count,
+                     inst_start + static_cast<size_t>(
+                                      std::max<uint32_t>(1u, sm.instance_count)));
+        if (inst_start >= inst_end) continue;
+        const uint32_t out_first =
+            static_cast<uint32_t>(impl_->scratch_visible_instances.size());
+        for (size_t ii = inst_start; ii < inst_end; ++ii) {
+          if (impl_->scratch_inst_visible[ii] != 0u) {
+            impl_->scratch_visible_instances.push_back(scene->cpu_instances[ii]);
+          }
+        }
+        const uint32_t out_cnt =
+            static_cast<uint32_t>(impl_->scratch_visible_instances.size()) -
+            out_first;
+        if (out_cnt > 0u) {
+          impl_->scratch_draw_batches.push_back(Impl::VisibleDrawBatch{
+              .submesh_idx = si,
+              .first_instance = out_first,
+              .instance_count = out_cnt,
+          });
+          visible_instanced_tris +=
+              static_cast<uint64_t>(sm.index_count / 3u) * out_cnt;
+        }
+      }
+
+      if (!impl_->EnsureVisibleInstanceBufferLocked(
+              impl_->scratch_visible_instances.size())) {
+        return visible;
+      }
+      if (!impl_->scratch_visible_instances.empty()) {
+        std::memcpy([impl_->visible_instance_buf contents],
+                    impl_->scratch_visible_instances.data(),
+                    impl_->scratch_visible_instances.size() *
+                        sizeof(FieldInstance3D));
+      }
+
+      impl_->last_stats.total_instances = total_inst_count;
+      impl_->last_stats.visible_instances = visible_unique_instances;
+      impl_->last_stats.total_submeshes = scene->submeshes.size();
+      impl_->last_stats.visible_submeshes = impl_->scratch_draw_batches.size();
+      impl_->last_stats.total_instanced_triangles =
+          scene->total_instanced_triangles;
+      impl_->last_stats.visible_instanced_triangles = visible_instanced_tris;
+
       id<MTLCommandBuffer> cmd = [impl_->queue commandBuffer];
       if (!cmd) return visible;
 
@@ -962,63 +1315,61 @@ std::vector<RenderedTagGroundTruth> MetalFieldRenderer::RenderFrame(
 
       id<MTLRenderCommandEncoder> enc =
           [cmd renderCommandEncoderWithDescriptor:rpd];
-      [enc setCullMode:MTLCullModeNone];
-      [enc setVertexBuffer:impl_->scene.vertex_buffer offset:0 atIndex:0];
-      [enc setVertexBytes:&fu length:sizeof(fu) atIndex:1];
-      [enc setVertexBuffer:impl_->scene.instance_buffer offset:0 atIndex:3];
-      [enc setFragmentBytes:&fu length:sizeof(fu) atIndex:1];
-      [enc setFragmentSamplerState:impl_->linear_sampler atIndex:0];
+      if (!impl_->scratch_draw_batches.empty()) {
+        [enc setCullMode:MTLCullModeNone];
+        [enc setVertexBuffer:scene->vertex_buffer offset:0 atIndex:0];
+        [enc setVertexBytes:&fu length:sizeof(fu) atIndex:1];
+        [enc setVertexBuffer:impl_->visible_instance_buf offset:0 atIndex:3];
+        [enc setFragmentBytes:&fu length:sizeof(fu) atIndex:1];
+        [enc setFragmentSamplerState:impl_->linear_sampler atIndex:0];
 
-      bool current_blend = false;
-      [enc setRenderPipelineState:impl_->opaque_pso];
-      [enc setDepthStencilState:impl_->opaque_dss];
+        bool current_blend = false;
+        [enc setRenderPipelineState:impl_->opaque_pso];
+        [enc setDepthStencilState:impl_->opaque_dss];
 
-      for (const auto& sm : impl_->scene.submeshes) {
-        if (sm.index_count == 0u ||
-            sm.material_index >= impl_->scene.materials.size()) {
-          continue;
+        for (const auto& batch : impl_->scratch_draw_batches) {
+          const auto& sm = scene->submeshes[batch.submesh_idx];
+          const auto& mat = scene->materials[sm.material_index];
+          if (mat.alpha_blend != current_blend) {
+            current_blend = mat.alpha_blend;
+            [enc setRenderPipelineState:current_blend ? impl_->blend_pso
+                                                      : impl_->opaque_pso];
+            [enc setDepthStencilState:current_blend ? impl_->blend_dss
+                                                    : impl_->opaque_dss];
+          }
+          id<MTLTexture> tex = impl_->fallback_white_tex;
+          bool has_tex = false;
+          if (mat.base_color_texture_index >= 0 &&
+              static_cast<size_t>(mat.base_color_texture_index) <
+                  scene->textures.size() &&
+              scene->textures[static_cast<size_t>(
+                  mat.base_color_texture_index)] != nil) {
+            tex = scene->textures[static_cast<size_t>(
+                mat.base_color_texture_index)];
+            has_tex = true;
+          }
+          MaterialUniforms mu_data{};
+          mu_data.base_color =
+              simd_make_float4(mat.base_color[0], mat.base_color[1],
+                               mat.base_color[2], mat.base_color[3]);
+          mu_data.emissive_pad = simd_make_float4(
+              mat.emissive[0], mat.emissive[1], mat.emissive[2], 0.0f);
+          mu_data.pbr_params = simd_make_float4(
+              mat.metallic, mat.roughness, has_tex ? 1.0f : 0.0f,
+              static_cast<float>(mat.procedural_kind));
+          [enc setFragmentBytes:&mu_data length:sizeof(mu_data) atIndex:2];
+          [enc setFragmentTexture:tex atIndex:0];
+          [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                          indexCount:sm.index_count
+                           indexType:MTLIndexTypeUInt32
+                         indexBuffer:scene->index_buffer
+                   indexBufferOffset:static_cast<NSUInteger>(sm.first_index) *
+                                     sizeof(uint32_t)
+                       instanceCount:static_cast<NSUInteger>(batch.instance_count)
+                          baseVertex:0
+                        baseInstance:static_cast<NSUInteger>(
+                                         batch.first_instance)];
         }
-        const auto& mat = impl_->scene.materials[sm.material_index];
-        if (mat.alpha_blend != current_blend) {
-          current_blend = mat.alpha_blend;
-          [enc setRenderPipelineState:current_blend ? impl_->blend_pso
-                                                    : impl_->opaque_pso];
-          [enc setDepthStencilState:current_blend ? impl_->blend_dss
-                                                  : impl_->opaque_dss];
-        }
-        id<MTLTexture> tex = impl_->fallback_white_tex;
-        bool has_tex = false;
-        if (mat.base_color_texture_index >= 0 &&
-            static_cast<size_t>(mat.base_color_texture_index) <
-                impl_->scene.textures.size() &&
-            impl_->scene.textures[static_cast<size_t>(
-                mat.base_color_texture_index)] != nil) {
-          tex = impl_->scene
-                    .textures[static_cast<size_t>(mat.base_color_texture_index)];
-          has_tex = true;
-        }
-        MaterialUniforms mu_data{};
-        mu_data.base_color =
-            simd_make_float4(mat.base_color[0], mat.base_color[1],
-                             mat.base_color[2], mat.base_color[3]);
-        mu_data.emissive_pad = simd_make_float4(
-            mat.emissive[0], mat.emissive[1], mat.emissive[2], 0.0f);
-        mu_data.pbr_params = simd_make_float4(
-            mat.metallic, mat.roughness, has_tex ? 1.0f : 0.0f,
-            static_cast<float>(mat.procedural_kind));
-        [enc setFragmentBytes:&mu_data length:sizeof(mu_data) atIndex:2];
-        [enc setFragmentTexture:tex atIndex:0];
-        const NSUInteger inst_cnt =
-            std::max<NSUInteger>(1u, static_cast<NSUInteger>(sm.instance_count));
-        [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
-                        indexCount:sm.index_count
-                         indexType:MTLIndexTypeUInt32
-                       indexBuffer:impl_->scene.index_buffer
-                 indexBufferOffset:static_cast<NSUInteger>(sm.first_index) *
-                                   sizeof(uint32_t)
-                     instanceCount:inst_cnt
-                        baseVertex:0
-                      baseInstance:static_cast<NSUInteger>(sm.first_instance)];
       }
       [enc endEncoding];
 

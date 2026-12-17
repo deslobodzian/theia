@@ -32,6 +32,8 @@ std::string MetalFieldRenderer::ActiveGlbPath() const {
   return impl_->active_glb_path;
 }
 
+MetalRenderStats MetalFieldRenderer::LastRenderStats() const { return {}; }
+
 std::vector<RenderedTagGroundTruth> MetalFieldRenderer::RenderFrame(
     const FieldLayout& layout, const gpu_apriltags::CameraModel& camera,
     const CameraExtrinsics& extrinsics,

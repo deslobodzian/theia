@@ -37,6 +37,54 @@ constexpr size_t kBakeFlattenMaxIndices = 750'000u;
 // fasteners (< 3.5 cm diagonal) that are sub-pixel noise in a full FRC arena.
 constexpr uint64_t kMassiveCadLodThresholdTris = 2'000'000u;
 constexpr double kMassiveCadMinPartDiagM = 0.035;
+// Watertight Rossignac-Borrel spatial vertex-clustering LOD parameters.
+// Meshes with few unique or instanced triangles are left completely untouched.
+constexpr size_t kLodMinUniqueTris = 256u;
+constexpr uint64_t kLodMinInstancedTris = 6'000u;
+constexpr size_t kLodMinTargetTrisPerMesh = 64u;
+constexpr size_t kLodMinSurvivingTris = 4u;
+constexpr double kLodMinImportanceDiagM = 0.04;
+// Surface area scales with diag^2: allocates near-full fidelity to large
+// foreground structures (ramps, Hubs, walls, polycarbonate) while collapsing
+// over-tessellated small CAD parts and high-instance game pieces cleanly.
+constexpr double kLodImportanceDiagExponent = 2.0;
+constexpr int kLodBudgetWaterfillPasses = 5;
+// Area-to-cell calibration: on a 2D manifold surface, a grid cell of side c
+// covers ~c^2 area and emits ~1.8 triangles on average.
+constexpr double kClusterCellAreaFactor = 1.8;
+constexpr double kClusterMinDiagM = 1e-6;
+constexpr double kClusterMinAreaDiagFrac = 0.05;
+constexpr double kClusterMinCellSizeM = 0.0005;
+constexpr double kClusterMaxCellSizeM = 0.028;
+constexpr double kClusterMaxCellDiagFrac = 0.18;
+constexpr double kClusterMinVertexWeightFrac = 1e-6;
+constexpr double kClusterAreaEps = 1e-12;
+constexpr double kClusterOutputTriAreaEps = 1e-10;
+// Sharp-crease detection thresholds: smooth curved surfaces (e.g. Fuel spheres)
+// keep smooth vertex normals, while sharp CAD bends/flanges split normals at
+// the exact same watertight 3D vertex position to eliminate pillow shading.
+constexpr double kCreaseCellMinNormalDot = 0.78;
+constexpr double kCreaseFaceNormalAlignCos = 0.90;
+constexpr double kCreaseNormalQuantScale = 16.0;
+constexpr double kQemRegFactor = 1e-4;
+constexpr double kQemMinTrace = 1e-12;
+constexpr double kCholeskyMinDiag = 1e-18;
+constexpr double kQemClampTolCellFrac = 0.05;
+constexpr double kClusterRefineOvershootRatio = 1.85;
+constexpr double kClusterRefineUndershootRatio = 0.35;
+constexpr size_t kClusterRefineUndershootMaxTris = 128u;
+constexpr size_t kClusterRefineUndershootMinInputTris = 256u;
+constexpr double kClusterRefineScaleMin = 0.35;
+constexpr double kClusterRefineScaleMax = 2.8;
+constexpr double kClusterRefineMinChangeFrac = 0.05;
+constexpr double kClusterFallbackCellScale = 0.45;
+constexpr int kClusterMaxAdaptivePasses = 3;
+constexpr uint64_t kClusterCoordMax = (uint64_t{1} << 20u) - 1u;
+constexpr unsigned kClusterKeyShiftX = 42u;
+constexpr unsigned kClusterKeyShiftY = 21u;
+constexpr uint64_t kSplitMixMul = 0x9E3779B97F4A7C15ULL;
+// Padding added to per-instance bounding sphere radius (meters) for float32 safety.
+constexpr double kBoundSphereFloatPadM = 0.001;
 constexpr float kMinVisibleAlpha = 0.01f;
 constexpr int kMaxGlbNodeDepth = 64;
 constexpr double kNormalEps = 1e-12;
@@ -605,7 +653,49 @@ Mat4 Mat4Translate(double dx, double dy, double dz) noexcept {
   };
 }
 
-FieldInstance3D MakeFieldInstance(const Mat4& model_m) noexcept {
+void ComputeInstanceBoundingSphere(const Mat4& model_m, const Vec3d& local_min,
+                                   const Vec3d& local_max,
+                                   FieldInstance3D* inst) noexcept {
+  const Vec3d local_center{0.5 * (local_min[0] + local_max[0]),
+                           0.5 * (local_min[1] + local_max[1]),
+                           0.5 * (local_min[2] + local_max[2])};
+  const Vec3d world_center = Mat4TransformPoint(model_m, local_center);
+  if (!std::isfinite(world_center[0]) || !std::isfinite(world_center[1]) ||
+      !std::isfinite(world_center[2])) {
+    inst->bound_cx = 0.0f;
+    inst->bound_cy = 0.0f;
+    inst->bound_cz = 0.0f;
+    inst->bound_radius_m = 0.0f;
+    return;
+  }
+  double max_r_sq = 0.0;
+  for (int ix = 0; ix < 2; ++ix) {
+    for (int iy = 0; iy < 2; ++iy) {
+      for (int iz = 0; iz < 2; ++iz) {
+        const Vec3d corner{ix ? local_max[0] : local_min[0],
+                           iy ? local_max[1] : local_min[1],
+                           iz ? local_max[2] : local_min[2]};
+        const Vec3d wc = Mat4TransformPoint(model_m, corner);
+        const double dx = wc[0] - world_center[0];
+        const double dy = wc[1] - world_center[1];
+        const double dz = wc[2] - world_center[2];
+        const double r_sq = dx * dx + dy * dy + dz * dz;
+        if (std::isfinite(r_sq)) {
+          max_r_sq = std::max(max_r_sq, r_sq);
+        }
+      }
+    }
+  }
+  inst->bound_cx = static_cast<float>(world_center[0]);
+  inst->bound_cy = static_cast<float>(world_center[1]);
+  inst->bound_cz = static_cast<float>(world_center[2]);
+  inst->bound_radius_m =
+      static_cast<float>(std::sqrt(max_r_sq) + kBoundSphereFloatPadM);
+}
+
+FieldInstance3D MakeFieldInstance(const Mat4& model_m,
+                                  const Vec3d* local_min = nullptr,
+                                  const Vec3d* local_max = nullptr) noexcept {
   FieldInstance3D inst;
   for (size_t i = 0; i < 16u; ++i) {
     inst.model_matrix[i] = static_cast<float>(model_m[i]);
@@ -636,6 +726,9 @@ FieldInstance3D MakeFieldInstance(const Mat4& model_m) noexcept {
       0.0f,
       1.0f,
   };
+  if (local_min != nullptr && local_max != nullptr) {
+    ComputeInstanceBoundingSphere(model_m, *local_min, *local_max, &inst);
+  }
   return inst;
 }
 
@@ -681,6 +774,627 @@ void RecomputeMeshBounds(FieldSceneMesh& mesh) noexcept {
       mesh.bounds_max_m[i] = std::max(mesh.bounds_max_m[i], v.position_m[i]);
     }
   }
+  // Populate the single identity instance's world bounding sphere for
+  // procedural and flat-baked scenes so frustum culling works uniformly.
+  if (mesh.instances.size() == 1u && mesh.instances[0].bound_radius_m <= 0.0f) {
+    const double cx = 0.5 * (mesh.bounds_min_m[0] + mesh.bounds_max_m[0]);
+    const double cy = 0.5 * (mesh.bounds_min_m[1] + mesh.bounds_max_m[1]);
+    const double cz = 0.5 * (mesh.bounds_min_m[2] + mesh.bounds_max_m[2]);
+    const double hx = 0.5 * (mesh.bounds_max_m[0] - mesh.bounds_min_m[0]);
+    const double hy = 0.5 * (mesh.bounds_max_m[1] - mesh.bounds_min_m[1]);
+    const double hz = 0.5 * (mesh.bounds_max_m[2] - mesh.bounds_min_m[2]);
+    mesh.instances[0].bound_cx = static_cast<float>(cx);
+    mesh.instances[0].bound_cy = static_cast<float>(cy);
+    mesh.instances[0].bound_cz = static_cast<float>(cz);
+    mesh.instances[0].bound_radius_m = static_cast<float>(
+        std::sqrt(hx * hx + hy * hy + hz * hz) + kBoundSphereFloatPadM);
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Watertight QEM-Positioned Rossignac-Borrel Spatial Vertex Clustering LOD
+// ----------------------------------------------------------------------------
+
+struct FastU64Hash {
+  size_t operator()(uint64_t x) const noexcept {
+    x += kSplitMixMul;
+    x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27u)) * 0x94D049BB133111EBULL;
+    return static_cast<size_t>(x ^ (x >> 31u));
+  }
+};
+
+struct TriKey {
+  uint32_t a{0};
+  uint32_t b{0};
+  uint32_t c{0};
+  bool operator==(const TriKey& o) const noexcept {
+    return a == o.a && b == o.b && c == o.c;
+  }
+};
+
+struct TriKeyHash {
+  size_t operator()(const TriKey& t) const noexcept {
+    uint64_t h = static_cast<uint64_t>(t.a) * 0x9E3779B97F4A7C15ULL ^
+                 (static_cast<uint64_t>(t.b) * 0xBF58476D1CE4E5B9ULL) ^
+                 (static_cast<uint64_t>(t.c) * 0x94D049BB133111EBULL);
+    h ^= (h >> 33u);
+    return static_cast<size_t>(h);
+  }
+};
+
+bool SolveSpd3x3(double a00, double a01, double a02, double a11, double a12,
+                 double a22, double r0, double r1, double r2,
+                 Vec3d* out) noexcept {
+  if (!(a00 > kCholeskyMinDiag)) return false;
+  const double l00 = std::sqrt(a00);
+  const double l10 = a01 / l00;
+  const double l20 = a02 / l00;
+  const double d11 = a11 - l10 * l10;
+  if (!(d11 > kCholeskyMinDiag)) return false;
+  const double l11 = std::sqrt(d11);
+  const double l21 = (a12 - l20 * l10) / l11;
+  const double d22 = a22 - l20 * l20 - l21 * l21;
+  if (!(d22 > kCholeskyMinDiag)) return false;
+  const double l22 = std::sqrt(d22);
+
+  const double y0 = r0 / l00;
+  const double y1 = (r1 - l10 * y0) / l11;
+  const double y2 = (r2 - l20 * y0 - l21 * y1) / l22;
+
+  const double u2 = y2 / l22;
+  const double u1 = (y1 - l21 * u2) / l11;
+  const double u0 = (y0 - l10 * u1 - l20 * u2) / l00;
+  if (!std::isfinite(u0) || !std::isfinite(u1) || !std::isfinite(u2)) {
+    return false;
+  }
+  *out = {u0, u1, u2};
+  return true;
+}
+
+struct ClusterCellAccum {
+  double weight_sum{0.0};
+  Vec3d pos_rel_sum{0.0, 0.0, 0.0};
+  Vec3d vmin_rel{0.0, 0.0, 0.0};
+  Vec3d vmax_rel{0.0, 0.0, 0.0};
+  bool has_vert{false};
+
+  // Symmetric 3x3 QEM matrix A and linear term b (shifted by grid origin).
+  double a00{0.0};
+  double a01{0.0};
+  double a02{0.0};
+  double a11{0.0};
+  double a12{0.0};
+  double a22{0.0};
+  Vec3d qem_b{0.0, 0.0, 0.0};
+
+  // Hemisphere-aligned normal accumulator (prevents opposite normals on thin
+  // sheets from canceling to zero) and min dot for sharp-crease detection.
+  Vec3d ref_normal{0.0, 0.0, 0.0};
+  double ref_weight{-1.0};
+  double min_normal_dot{1.0};
+  Vec3d normal_sum{0.0, 0.0, 0.0};
+
+  std::array<double, 2> uv_sum{0.0, 0.0};
+  std::array<double, 4> color_sum{0.0, 0.0, 0.0, 0.0};
+
+  void AddPlane(const Vec3d& n, double nd, double w) noexcept {
+    a00 += w * n[0] * n[0];
+    a01 += w * n[0] * n[1];
+    a02 += w * n[0] * n[2];
+    a11 += w * n[1] * n[1];
+    a12 += w * n[1] * n[2];
+    a22 += w * n[2] * n[2];
+    qem_b[0] += w * nd * n[0];
+    qem_b[1] += w * nd * n[1];
+    qem_b[2] += w * nd * n[2];
+  }
+};
+
+uint64_t QuantizeClusterCellKey(const Vec3d& p_rel, double inv_cell) noexcept {
+  auto quant = [&](double v) -> uint64_t {
+    const double scaled = std::floor(v * inv_cell);
+    if (!std::isfinite(scaled) || scaled <= 0.0) return 0u;
+    if (scaled >= static_cast<double>(kClusterCoordMax)) {
+      return kClusterCoordMax;
+    }
+    return static_cast<uint64_t>(scaled);
+  };
+  return (quant(p_rel[0]) << kClusterKeyShiftX) |
+         (quant(p_rel[1]) << kClusterKeyShiftY) | quant(p_rel[2]);
+}
+
+void RunVertexClusteringPass(const std::vector<FieldVertex3D>& vertices,
+                             const std::vector<uint32_t>& indices,
+                             const std::vector<double>& vert_weights,
+                             const Vec3d& grid_origin, double cell_size_m,
+                             std::vector<FieldVertex3D>& out_vertices,
+                             std::vector<uint32_t>& out_indices) {
+  out_vertices.clear();
+  out_indices.clear();
+  const double inv_cell = 1.0 / cell_size_m;
+
+  std::unordered_map<uint64_t, uint32_t, FastU64Hash> cell_to_id;
+  cell_to_id.reserve(std::min<size_t>(vertices.size(), 65536u));
+  std::vector<ClusterCellAccum> cells;
+  cells.reserve(std::min<size_t>(vertices.size(), 65536u));
+
+  // Map each referenced vertex into its spatial grid cell.
+  constexpr uint32_t kUnmapped = std::numeric_limits<uint32_t>::max();
+  std::vector<uint32_t> vert_to_cell(vertices.size(), kUnmapped);
+
+  auto map_vertex = [&](uint32_t vi) -> uint32_t {
+    uint32_t& mapped = vert_to_cell[vi];
+    if (mapped != kUnmapped) return mapped;
+    const FieldVertex3D& v = vertices[vi];
+    const Vec3d p_rel{static_cast<double>(v.position_m[0]) - grid_origin[0],
+                      static_cast<double>(v.position_m[1]) - grid_origin[1],
+                      static_cast<double>(v.position_m[2]) - grid_origin[2]};
+    const uint64_t key = QuantizeClusterCellKey(p_rel, inv_cell);
+    auto [it, inserted] =
+        cell_to_id.emplace(key, static_cast<uint32_t>(cells.size()));
+    if (inserted) {
+      cells.emplace_back();
+    }
+    const uint32_t cid = it->second;
+    mapped = cid;
+
+    ClusterCellAccum& c = cells[cid];
+    const double w = vert_weights[vi];
+    c.weight_sum += w;
+    c.pos_rel_sum[0] += w * p_rel[0];
+    c.pos_rel_sum[1] += w * p_rel[1];
+    c.pos_rel_sum[2] += w * p_rel[2];
+    if (!c.has_vert) {
+      c.vmin_rel = p_rel;
+      c.vmax_rel = p_rel;
+      c.has_vert = true;
+    } else {
+      for (size_t k = 0; k < 3u; ++k) {
+        c.vmin_rel[k] = std::min(c.vmin_rel[k], p_rel[k]);
+        c.vmax_rel[k] = std::max(c.vmax_rel[k], p_rel[k]);
+      }
+    }
+
+    const Vec3d vn{static_cast<double>(v.normal[0]),
+                   static_cast<double>(v.normal[1]),
+                   static_cast<double>(v.normal[2])};
+    const double nlen =
+        std::sqrt(vn[0] * vn[0] + vn[1] * vn[1] + vn[2] * vn[2]);
+    if (std::isfinite(nlen) && nlen > kNormalEps) {
+      const Vec3d un{vn[0] / nlen, vn[1] / nlen, vn[2] / nlen};
+      if (c.ref_weight < 0.0) {
+        c.ref_weight = w;
+        c.ref_normal = un;
+      } else {
+        const double abs_dot = std::abs(Vec3Dot(un, c.ref_normal));
+        c.min_normal_dot = std::min(c.min_normal_dot, abs_dot);
+        if (w > c.ref_weight) {
+          c.ref_weight = w;
+          c.ref_normal = un;
+        }
+      }
+      const double sign = (Vec3Dot(un, c.ref_normal) < 0.0) ? -1.0 : 1.0;
+      c.normal_sum[0] += sign * w * un[0];
+      c.normal_sum[1] += sign * w * un[1];
+      c.normal_sum[2] += sign * w * un[2];
+    }
+
+    c.uv_sum[0] += w * static_cast<double>(v.uv[0]);
+    c.uv_sum[1] += w * static_cast<double>(v.uv[1]);
+    for (size_t k = 0; k < 4u; ++k) {
+      c.color_sum[k] += w * static_cast<double>(v.color[k]);
+    }
+    return cid;
+  };
+
+  // Accumulate area-weighted triangle plane quadrics and emit surviving tris.
+  struct SurvivingTri {
+    uint32_t c0{0};
+    uint32_t c1{0};
+    uint32_t c2{0};
+    Vec3d orig_normal{0.0, 0.0, 1.0};
+  };
+  std::unordered_map<TriKey, bool, TriKeyHash> seen_tris;
+  seen_tris.reserve(std::min<size_t>(indices.size() / 3u, 65536u));
+  std::vector<SurvivingTri> raw_tris;
+  raw_tris.reserve(indices.size() / 6u);
+
+  for (size_t t = 0; t + 2u < indices.size(); t += 3u) {
+    const uint32_t i0 = indices[t];
+    const uint32_t i1 = indices[t + 1u];
+    const uint32_t i2 = indices[t + 2u];
+    const uint32_t c0 = map_vertex(i0);
+    const uint32_t c1 = map_vertex(i1);
+    const uint32_t c2 = map_vertex(i2);
+
+    const FieldVertex3D& v0 = vertices[i0];
+    const FieldVertex3D& v1 = vertices[i1];
+    const FieldVertex3D& v2 = vertices[i2];
+    const Vec3d q0{static_cast<double>(v0.position_m[0]) - grid_origin[0],
+                   static_cast<double>(v0.position_m[1]) - grid_origin[1],
+                   static_cast<double>(v0.position_m[2]) - grid_origin[2]};
+    const Vec3d e1{static_cast<double>(v1.position_m[0]) - v0.position_m[0],
+                   static_cast<double>(v1.position_m[1]) - v0.position_m[1],
+                   static_cast<double>(v1.position_m[2]) - v0.position_m[2]};
+    const Vec3d e2{static_cast<double>(v2.position_m[0]) - v0.position_m[0],
+                   static_cast<double>(v2.position_m[1]) - v0.position_m[1],
+                   static_cast<double>(v2.position_m[2]) - v0.position_m[2]};
+    const Vec3d cr = Vec3Cross(e1, e2);
+    const double area2 =
+        std::sqrt(cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]);
+    Vec3d orig_n{0.0, 0.0, 1.0};
+    if (std::isfinite(area2) && area2 > kClusterAreaEps) {
+      orig_n = {cr[0] / area2, cr[1] / area2, cr[2] / area2};
+      const double nd = Vec3Dot(orig_n, q0);
+      cells[c0].AddPlane(orig_n, nd, area2);
+      if (c1 != c0) cells[c1].AddPlane(orig_n, nd, area2);
+      if (c2 != c0 && c2 != c1) cells[c2].AddPlane(orig_n, nd, area2);
+    }
+
+    if (c0 == c1 || c1 == c2 || c2 == c0) continue;
+    uint32_t sa = c0;
+    uint32_t sb = c1;
+    uint32_t sc = c2;
+    if (sa > sb) std::swap(sa, sb);
+    if (sb > sc) std::swap(sb, sc);
+    if (sa > sb) std::swap(sa, sb);
+    if (seen_tris.emplace(TriKey{sa, sb, sc}, true).second) {
+      raw_tris.push_back(SurvivingTri{c0, c1, c2, orig_n});
+    }
+  }
+
+  if (raw_tris.empty()) return;
+
+  // Solve each surviving spatial cell's exact QEM position and smooth attributes
+  // once so every triangle sharing a cell shares the exact same 3D vertex
+  // position (watertight) while sharp creases split normals cleanly.
+  std::vector<uint8_t> cell_used(cells.size(), 0u);
+  for (const auto& tri : raw_tris) {
+    cell_used[tri.c0] = 1u;
+    cell_used[tri.c1] = 1u;
+    cell_used[tri.c2] = 1u;
+  }
+
+  std::vector<FieldVertex3D> cell_base_vert(cells.size());
+  std::vector<uint8_t> cell_is_crease(cells.size(), 0u);
+  const double clamp_tol = kQemClampTolCellFrac * cell_size_m;
+
+  for (size_t cid = 0; cid < cells.size(); ++cid) {
+    if (cell_used[cid] == 0u) continue;
+    const ClusterCellAccum& c = cells[cid];
+    const double inv_w = (c.weight_sum > 0.0) ? (1.0 / c.weight_sum) : 0.0;
+    const Vec3d x_bar{c.pos_rel_sum[0] * inv_w, c.pos_rel_sum[1] * inv_w,
+                      c.pos_rel_sum[2] * inv_w};
+    Vec3d x_rel = x_bar;
+
+    const double trace = c.a00 + c.a11 + c.a22;
+    if (trace > kQemMinTrace) {
+      const double lambda = kQemRegFactor * trace;
+      const double ax0 = c.a00 * x_bar[0] + c.a01 * x_bar[1] + c.a02 * x_bar[2];
+      const double ax1 = c.a01 * x_bar[0] + c.a11 * x_bar[1] + c.a12 * x_bar[2];
+      const double ax2 = c.a02 * x_bar[0] + c.a12 * x_bar[1] + c.a22 * x_bar[2];
+      Vec3d u{};
+      if (SolveSpd3x3(c.a00 + lambda, c.a01, c.a02, c.a11 + lambda, c.a12,
+                      c.a22 + lambda, c.qem_b[0] - ax0, c.qem_b[1] - ax1,
+                      c.qem_b[2] - ax2, &u)) {
+        const Vec3d cand{x_bar[0] + u[0], x_bar[1] + u[1], x_bar[2] + u[2]};
+        if (cand[0] >= c.vmin_rel[0] - clamp_tol &&
+            cand[0] <= c.vmax_rel[0] + clamp_tol &&
+            cand[1] >= c.vmin_rel[1] - clamp_tol &&
+            cand[1] <= c.vmax_rel[1] + clamp_tol &&
+            cand[2] >= c.vmin_rel[2] - clamp_tol &&
+            cand[2] <= c.vmax_rel[2] + clamp_tol) {
+          for (size_t k = 0; k < 3u; ++k) {
+            x_rel[k] = std::clamp(cand[k], c.vmin_rel[k], c.vmax_rel[k]);
+          }
+        }
+      }
+    }
+
+    FieldVertex3D& out_v = cell_base_vert[cid];
+    out_v.position_m = {static_cast<float>(grid_origin[0] + x_rel[0]),
+                        static_cast<float>(grid_origin[1] + x_rel[1]),
+                        static_cast<float>(grid_origin[2] + x_rel[2])};
+
+    const double nsum_len = std::sqrt(c.normal_sum[0] * c.normal_sum[0] +
+                                      c.normal_sum[1] * c.normal_sum[1] +
+                                      c.normal_sum[2] * c.normal_sum[2]);
+    if (std::isfinite(nsum_len) && nsum_len > kNormalEps) {
+      out_v.normal = {static_cast<float>(c.normal_sum[0] / nsum_len),
+                      static_cast<float>(c.normal_sum[1] / nsum_len),
+                      static_cast<float>(c.normal_sum[2] / nsum_len)};
+    } else if (c.ref_weight >= 0.0) {
+      out_v.normal = {static_cast<float>(c.ref_normal[0]),
+                      static_cast<float>(c.ref_normal[1]),
+                      static_cast<float>(c.ref_normal[2])};
+    } else {
+      out_v.normal = {0.0f, 0.0f, 1.0f};
+    }
+
+    out_v.uv = {static_cast<float>(c.uv_sum[0] * inv_w),
+                static_cast<float>(c.uv_sum[1] * inv_w)};
+    for (size_t k = 0; k < 4u; ++k) {
+      const float col = static_cast<float>(c.color_sum[k] * inv_w);
+      out_v.color[k] = std::isfinite(col) ? std::clamp(col, 0.0f, 1.0f) : 1.0f;
+    }
+    cell_is_crease[cid] = (c.min_normal_dot < kCreaseCellMinNormalDot) ? 1u : 0u;
+  }
+
+  // Emit triangles, sharing smooth vertices where cell normals agree with the
+  // original CAD face normal and emitting split-normal vertices (exact same
+  // watertight 3D position + exact unperturbed CAD face normal) on creases.
+  std::vector<uint32_t> cell_smooth_out(cells.size(), kUnmapped);
+  std::unordered_map<uint64_t, uint32_t, FastU64Hash> crease_vert_out;
+  out_indices.reserve(raw_tris.size() * 3u);
+  out_vertices.reserve(std::min<size_t>(cells.size() * 2u, raw_tris.size() * 3u));
+
+  auto quant_normal_bits = [](const Vec3d& n) -> uint32_t {
+    // Canonicalize hemisphere sign since the renderer shades two-sided.
+    double nx = n[0];
+    double ny = n[1];
+    double nz = n[2];
+    if (nx < -1e-4 || (std::abs(nx) <= 1e-4 && ny < -1e-4) ||
+        (std::abs(nx) <= 1e-4 && std::abs(ny) <= 1e-4 && nz < 0.0)) {
+      nx = -nx;
+      ny = -ny;
+      nz = -nz;
+    }
+    auto q = [](double v) -> uint32_t {
+      const int iv = std::clamp(
+          static_cast<int>(std::lround((v + 1.0) * kCreaseNormalQuantScale)), 0,
+          63);
+      return static_cast<uint32_t>(iv);
+    };
+    return (q(nx) << 12u) | (q(ny) << 6u) | q(nz);
+  };
+
+  for (const auto& tri : raw_tris) {
+    const auto& p0 = cell_base_vert[tri.c0].position_m;
+    const auto& p1 = cell_base_vert[tri.c1].position_m;
+    const auto& p2 = cell_base_vert[tri.c2].position_m;
+    const Vec3d e1{static_cast<double>(p1[0]) - p0[0],
+                   static_cast<double>(p1[1]) - p0[1],
+                   static_cast<double>(p1[2]) - p0[2]};
+    const Vec3d e2{static_cast<double>(p2[0]) - p0[0],
+                   static_cast<double>(p2[1]) - p0[1],
+                   static_cast<double>(p2[2]) - p0[2]};
+    const Vec3d cr = Vec3Cross(e1, e2);
+    const double area2 =
+        std::sqrt(cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]);
+    if (!std::isfinite(area2) || area2 <= kClusterOutputTriAreaEps) {
+      continue;
+    }
+    const Vec3d& fn = tri.orig_normal;
+    const uint32_t n_bits = quant_normal_bits(fn);
+
+    const std::array<uint32_t, 3> tri_c = {tri.c0, tri.c1, tri.c2};
+    for (uint32_t cid : tri_c) {
+      const FieldVertex3D& bv = cell_base_vert[cid];
+      const double align = std::abs(bv.normal[0] * fn[0] +
+                                    bv.normal[1] * fn[1] +
+                                    bv.normal[2] * fn[2]);
+      if (cell_is_crease[cid] == 0u && align >= kCreaseFaceNormalAlignCos) {
+        uint32_t& oid = cell_smooth_out[cid];
+        if (oid == kUnmapped) {
+          oid = static_cast<uint32_t>(out_vertices.size());
+          out_vertices.push_back(bv);
+        }
+        out_indices.push_back(oid);
+      } else {
+        const uint64_t ckey =
+            (static_cast<uint64_t>(cid) << 18u) | static_cast<uint64_t>(n_bits);
+        auto [it, inserted] =
+            crease_vert_out.emplace(ckey, static_cast<uint32_t>(out_vertices.size()));
+        if (inserted) {
+          FieldVertex3D sv = bv;
+          sv.normal = {static_cast<float>(fn[0]), static_cast<float>(fn[1]),
+                       static_cast<float>(fn[2])};
+          out_vertices.push_back(sv);
+        }
+        out_indices.push_back(it->second);
+      }
+    }
+  }
+}
+
+bool DecimateMeshVertexClusteringInternal(
+    std::vector<FieldVertex3D>& vertices, std::vector<uint32_t>& indices,
+    const VertexClusteringOptions& options, const Vec3d* grid_origin_override,
+    std::string* error) {
+  if (vertices.empty() || indices.size() < 3u || (indices.size() % 3u) != 0u) {
+    if (error) *error = "lod: mesh has empty or non-triangle index buffer";
+    return false;
+  }
+  const bool has_explicit_cell =
+      (options.cell_size_m > 0.0 && std::isfinite(options.cell_size_m));
+  if (options.target_triangles == 0u && !has_explicit_cell) {
+    if (error) {
+      *error = "lod: specify positive target_triangles or cell_size_m";
+    }
+    return false;
+  }
+  if (options.cell_size_m < 0.0 ||
+      (options.cell_size_m != 0.0 && !std::isfinite(options.cell_size_m))) {
+    if (error) *error = "lod: cell_size_m must be finite and non-negative";
+    return false;
+  }
+
+  const size_t input_tris = indices.size() / 3u;
+  if (!has_explicit_cell && input_tris <= options.target_triangles) {
+    return true;
+  }
+
+  // Validate indices, measure exact bounding box, surface area & vertex weights.
+  std::vector<double> vert_weights(vertices.size(), 0.0);
+  Vec3d bmin{0.0, 0.0, 0.0};
+  Vec3d bmax{0.0, 0.0, 0.0};
+  bool has_b = false;
+  double total_area_m2 = 0.0;
+
+  for (size_t t = 0; t < indices.size(); t += 3u) {
+    const uint32_t i0 = indices[t];
+    const uint32_t i1 = indices[t + 1u];
+    const uint32_t i2 = indices[t + 2u];
+    if (i0 >= vertices.size() || i1 >= vertices.size() ||
+        i2 >= vertices.size()) {
+      if (error) *error = "lod: triangle index out of vertex bounds";
+      return false;
+    }
+    const std::array<uint32_t, 3> tri = {i0, i1, i2};
+    for (uint32_t vi : tri) {
+      const auto& p = vertices[vi].position_m;
+      if (!std::isfinite(p[0]) || !std::isfinite(p[1]) ||
+          !std::isfinite(p[2])) {
+        if (error) *error = "lod: non-finite vertex position";
+        return false;
+      }
+      if (!has_b) {
+        bmin = {p[0], p[1], p[2]};
+        bmax = bmin;
+        has_b = true;
+      } else {
+        for (size_t k = 0; k < 3u; ++k) {
+          bmin[k] = std::min(bmin[k], static_cast<double>(p[k]));
+          bmax[k] = std::max(bmax[k], static_cast<double>(p[k]));
+        }
+      }
+    }
+    const Vec3d e1{
+        static_cast<double>(vertices[i1].position_m[0]) -
+            vertices[i0].position_m[0],
+        static_cast<double>(vertices[i1].position_m[1]) -
+            vertices[i0].position_m[1],
+        static_cast<double>(vertices[i1].position_m[2]) -
+            vertices[i0].position_m[2],
+    };
+    const Vec3d e2{
+        static_cast<double>(vertices[i2].position_m[0]) -
+            vertices[i0].position_m[0],
+        static_cast<double>(vertices[i2].position_m[1]) -
+            vertices[i0].position_m[1],
+        static_cast<double>(vertices[i2].position_m[2]) -
+            vertices[i0].position_m[2],
+    };
+    const Vec3d cr = Vec3Cross(e1, e2);
+    const double area2 =
+        std::sqrt(cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]);
+    if (std::isfinite(area2) && area2 > 0.0) {
+      total_area_m2 += 0.5 * area2;
+      vert_weights[i0] += area2;
+      vert_weights[i1] += area2;
+      vert_weights[i2] += area2;
+    }
+  }
+
+  const double dx = bmax[0] - bmin[0];
+  const double dy = bmax[1] - bmin[1];
+  const double dz = bmax[2] - bmin[2];
+  const double diag_m = std::sqrt(dx * dx + dy * dy + dz * dz);
+  if (!(diag_m > kClusterMinDiagM)) {
+    return true;
+  }
+
+  double weight_sum = 0.0;
+  size_t weight_cnt = 0;
+  for (double w : vert_weights) {
+    if (w > 0.0) {
+      weight_sum += w;
+      ++weight_cnt;
+    }
+  }
+  const double floor_w =
+      (weight_cnt > 0)
+          ? (kClusterMinVertexWeightFrac *
+             (weight_sum / static_cast<double>(weight_cnt)))
+          : 1.0;
+  for (double& w : vert_weights) {
+    if (!(w > floor_w)) w = floor_w;
+  }
+
+  const Vec3d grid_origin = (grid_origin_override != nullptr)
+                                ? *grid_origin_override
+                                : bmin;
+
+  std::vector<FieldVertex3D> best_verts;
+  std::vector<uint32_t> best_indices;
+
+  if (has_explicit_cell) {
+    RunVertexClusteringPass(vertices, indices, vert_weights, grid_origin,
+                            options.cell_size_m, best_verts, best_indices);
+    if (best_indices.size() >= 3u) {
+      vertices = std::move(best_verts);
+      indices = std::move(best_indices);
+    }
+    return true;
+  }
+
+  const double max_cell = std::max(
+      kClusterMinCellSizeM,
+      std::min(kClusterMaxCellSizeM, kClusterMaxCellDiagFrac * diag_m));
+  const double eff_area =
+      std::max(total_area_m2, kClusterMinAreaDiagFrac * diag_m * diag_m);
+  double cell_m = std::clamp(
+      std::sqrt(kClusterCellAreaFactor * eff_area /
+                static_cast<double>(options.target_triangles)),
+      kClusterMinCellSizeM, max_cell);
+
+  std::vector<FieldVertex3D> cand_verts;
+  std::vector<uint32_t> cand_indices;
+  for (int pass = 0; pass < kClusterMaxAdaptivePasses; ++pass) {
+    RunVertexClusteringPass(vertices, indices, vert_weights, grid_origin,
+                            cell_m, cand_verts, cand_indices);
+    const size_t out_tris = cand_indices.size() / 3u;
+    if (out_tris >= kLodMinSurvivingTris && out_tris < input_tris) {
+      best_verts = cand_verts;
+      best_indices = cand_indices;
+    }
+    const bool overshoot =
+        (out_tris > static_cast<size_t>(
+                        static_cast<double>(options.target_triangles) *
+                        kClusterRefineOvershootRatio));
+    const bool undershoot =
+        (out_tris < static_cast<size_t>(
+                        static_cast<double>(options.target_triangles) *
+                        kClusterRefineUndershootRatio) &&
+         out_tris < kClusterRefineUndershootMaxTris &&
+         input_tris >= kClusterRefineUndershootMinInputTris);
+    if (!overshoot && !undershoot) {
+      break;
+    }
+    const double scale =
+        (out_tris > 0u)
+            ? std::clamp(std::sqrt(static_cast<double>(out_tris) /
+                                   static_cast<double>(options.target_triangles)),
+                         kClusterRefineScaleMin, kClusterRefineScaleMax)
+            : kClusterFallbackCellScale;
+    const double next_cell =
+        std::clamp(cell_m * scale, kClusterMinCellSizeM, max_cell);
+    if (std::abs(next_cell - cell_m) <= kClusterRefineMinChangeFrac * cell_m) {
+      break;
+    }
+    cell_m = next_cell;
+  }
+
+  // Never collapse a valid non-trivial mesh down to nothing.
+  if (best_indices.size() / 3u < kLodMinSurvivingTris &&
+      input_tris >= kLodMinSurvivingTris) {
+    const double safe_cell =
+        std::max(kClusterMinCellSizeM, cell_m * kClusterFallbackCellScale);
+    RunVertexClusteringPass(vertices, indices, vert_weights, grid_origin,
+                            safe_cell, cand_verts, cand_indices);
+    if (cand_indices.size() / 3u >= kLodMinSurvivingTris &&
+        cand_indices.size() / 3u < input_tris) {
+      best_verts = std::move(cand_verts);
+      best_indices = std::move(cand_indices);
+    }
+  }
+
+  if (best_indices.size() >= 3u && best_indices.size() < indices.size()) {
+    vertices = std::move(best_verts);
+    indices = std::move(best_indices);
+  }
+  return true;
 }
 
 // ----------------------------------------------------------------------------
@@ -840,6 +1554,15 @@ struct ProceduralMeshBuilder {
 };
 
 }  // namespace
+
+bool DecimateMeshVertexClustering(std::vector<FieldVertex3D>& vertices,
+                                  std::vector<uint32_t>& indices,
+                                  const VertexClusteringOptions& options,
+                                  std::string* error) {
+  return DecimateMeshVertexClusteringInternal(vertices, indices, options,
+                                              /*grid_origin_override=*/nullptr,
+                                              error);
+}
 
 bool LoadGlbFromBytes(std::span<const uint8_t> bytes,
                       const GlbLoadOptions& options, FieldSceneMesh* out,
@@ -1436,11 +2159,12 @@ bool LoadGlbFromBytes(std::span<const uint8_t> bytes,
     post_m = Mat4Mul(Mat4Translate(dx, dy, dz), post_m);
   }
 
-  // 5. Shared primitive parser: writes geometry into `result.vertices` and
+  // 5. Shared primitive parser: writes geometry into `verts_out` and
   //    appends triangle indices into `indices_by_mat_out`.
   size_t total_unique_indices = 0;
   auto append_mesh_geometry =
       [&](int mesh_idx, const Mat4& xform_m,
+          std::vector<FieldVertex3D>& verts_out,
           std::unordered_map<uint32_t, std::vector<uint32_t>>& indices_by_mat_out)
       -> bool {
     const auto& mj = doc["meshes"][static_cast<size_t>(mesh_idx)];
@@ -1627,15 +2351,15 @@ bool LoadGlbFromBytes(std::span<const uint8_t> bytes,
 
       auto& mat_indices = indices_by_mat_out[mat_idx];
       if (has_norm) {
-        if (result.vertices.size() + pos_acc.count > kMaxGlbVertices) {
+        if (verts_out.size() + pos_acc.count > kMaxGlbVertices) {
           if (error) *error = "glb: mesh exceeds maximum vertex count";
           return false;
         }
-        const uint32_t base_v = static_cast<uint32_t>(result.vertices.size());
-        result.vertices.resize(base_v + pos_acc.count);
+        const uint32_t base_v = static_cast<uint32_t>(verts_out.size());
+        verts_out.resize(base_v + pos_acc.count);
         for (size_t vi = 0; vi < pos_acc.count; ++vi) {
           if (!read_vertex(static_cast<uint32_t>(vi),
-                           &result.vertices[base_v + vi])) {
+                           &verts_out[base_v + vi])) {
             return false;
           }
         }
@@ -1651,7 +2375,7 @@ bool LoadGlbFromBytes(std::span<const uint8_t> bytes,
           }
         }
       } else {
-        if (result.vertices.size() + tri_indices > kMaxGlbVertices) {
+        if (verts_out.size() + tri_indices > kMaxGlbVertices) {
           if (error) *error = "glb: mesh exceeds maximum vertex count";
           return false;
         }
@@ -1684,10 +2408,10 @@ bool LoadGlbFromBytes(std::span<const uint8_t> bytes,
           v0.normal = fnf;
           v1.normal = fnf;
           v2.normal = fnf;
-          const uint32_t base_v = static_cast<uint32_t>(result.vertices.size());
-          result.vertices.push_back(v0);
-          result.vertices.push_back(v1);
-          result.vertices.push_back(v2);
+          const uint32_t base_v = static_cast<uint32_t>(verts_out.size());
+          verts_out.push_back(v0);
+          verts_out.push_back(v1);
+          verts_out.push_back(v2);
           mat_indices.push_back(base_v + 0u);
           mat_indices.push_back(base_v + 1u);
           mat_indices.push_back(base_v + 2u);
@@ -1698,15 +2422,17 @@ bool LoadGlbFromBytes(std::span<const uint8_t> bytes,
     return true;
   };
 
-  // 6. Emit either baked world-space geometry (small scenes) or GPU-instanced
-  //    batches (large multi-million-triangle CAD assemblies like Onshape FRC fields).
-  const bool bake_flat = (total_instanced_verts <= kBakeFlattenMaxVertices &&
+  // 6. Emit either baked world-space geometry (single-node small scenes) or
+  //    GPU-instanced batches with exact per-instance bounding spheres (all
+  //    multi-instance scenes and massive Onshape FRC CAD assemblies).
+  const bool bake_flat = (node_refs.size() <= 1u &&
+                          total_instanced_verts <= kBakeFlattenMaxVertices &&
                           total_instanced_indices <= kBakeFlattenMaxIndices);
   if (bake_flat) {
     std::unordered_map<uint32_t, std::vector<uint32_t>> indices_by_mat;
     for (const auto& ref : node_refs) {
       if (!append_mesh_geometry(ref.mesh_idx, Mat4Mul(post_m, ref.world_m),
-                                indices_by_mat)) {
+                                result.vertices, indices_by_mat)) {
         return false;
       }
     }
@@ -1740,24 +2466,120 @@ bool LoadGlbFromBytes(std::span<const uint8_t> bytes,
     const bool massive_cad =
         (total_instanced_indices / 3u > kMassiveCadLodThresholdTris);
     std::unordered_map<int, std::vector<Mat4>> instances_by_mesh;
+    std::vector<double> max_world_diag_m(doc["meshes"].size(), 0.0);
     for (const auto& ref : node_refs) {
       const MeshSummary& ms = mesh_summaries[static_cast<size_t>(ref.mesh_idx)];
       if (ms.index_count == 0u) continue;
       const Mat4 world_m = Mat4Mul(post_m, ref.world_m);
-      if (massive_cad) {
-        const double sx = std::sqrt(world_m[0] * world_m[0] +
-                                    world_m[1] * world_m[1] +
-                                    world_m[2] * world_m[2]);
-        const double sy = std::sqrt(world_m[4] * world_m[4] +
-                                    world_m[5] * world_m[5] +
-                                    world_m[6] * world_m[6]);
-        const double sz = std::sqrt(world_m[8] * world_m[8] +
-                                    world_m[9] * world_m[9] +
-                                    world_m[10] * world_m[10]);
-        const double world_diag_m = ms.local_diag_m * std::max({sx, sy, sz});
-        if (world_diag_m < kMassiveCadMinPartDiagM) continue;
-      }
+      const double sx = std::sqrt(world_m[0] * world_m[0] +
+                                  world_m[1] * world_m[1] +
+                                  world_m[2] * world_m[2]);
+      const double sy = std::sqrt(world_m[4] * world_m[4] +
+                                  world_m[5] * world_m[5] +
+                                  world_m[6] * world_m[6]);
+      const double sz = std::sqrt(world_m[8] * world_m[8] +
+                                  world_m[9] * world_m[9] +
+                                  world_m[10] * world_m[10]);
+      const double world_diag_m = ms.local_diag_m * std::max({sx, sy, sz});
+      if (massive_cad && world_diag_m < kMassiveCadMinPartDiagM) continue;
       instances_by_mesh[ref.mesh_idx].push_back(world_m);
+      max_world_diag_m[static_cast<size_t>(ref.mesh_idx)] =
+          std::max(max_world_diag_m[static_cast<size_t>(ref.mesh_idx)],
+                   world_diag_m);
+    }
+
+    // Allocate physical size-aware per-unique-mesh triangle targets when the
+    // kept instanced CAD scene exceeds `kMassiveCadTargetTris`.
+    uint64_t kept_pre_lod_tris = 0;
+    for (const auto& [mi, mats] : instances_by_mesh) {
+      const size_t unique_tris =
+          mesh_summaries[static_cast<size_t>(mi)].index_count / 3u;
+      kept_pre_lod_tris += static_cast<uint64_t>(unique_tris) * mats.size();
+    }
+
+    std::vector<size_t> lod_target_tris(doc["meshes"].size(), 0u);
+    if (options.enable_massive_cad_lod &&
+        kept_pre_lod_tris > kMassiveCadTargetTris) {
+      struct LodCandidate {
+        size_t mesh_idx{0};
+        size_t unique_tris{0};
+        size_t inst_count{0};
+        double inst_weight{0.0};
+        double raw_target_unique{0.0};
+        bool fixed{false};
+      };
+      std::vector<LodCandidate> candidates;
+      uint64_t protected_tris = 0;
+
+      for (const auto& [mi_int, mats] : instances_by_mesh) {
+        const size_t mi = static_cast<size_t>(mi_int);
+        const size_t unique_tris = mesh_summaries[mi].index_count / 3u;
+        const size_t inst_cnt = mats.size();
+        const uint64_t inst_tris = static_cast<uint64_t>(unique_tris) * inst_cnt;
+        if (unique_tris <= kLodMinUniqueTris ||
+            inst_tris <= kLodMinInstancedTris) {
+          protected_tris += inst_tris;
+          continue;
+        }
+        const double diag =
+            std::max(max_world_diag_m[mi], kLodMinImportanceDiagM);
+        const double importance = std::pow(diag, kLodImportanceDiagExponent);
+        // Lagrange-optimal allocation: unique tris ~ importance / sqrt(I), so
+        // instanced tris ~ importance * sqrt(I).
+        const double inst_weight =
+            importance * std::sqrt(static_cast<double>(inst_cnt));
+        candidates.push_back(LodCandidate{
+            .mesh_idx = mi,
+            .unique_tris = unique_tris,
+            .inst_count = inst_cnt,
+            .inst_weight = inst_weight,
+        });
+      }
+
+      double remaining_budget =
+          (kMassiveCadTargetTris > protected_tris)
+              ? static_cast<double>(kMassiveCadTargetTris - protected_tris)
+              : (0.5 * static_cast<double>(kMassiveCadTargetTris));
+
+      // Water-fill budget across candidates so meshes whose target exceeds
+      // their actual triangle count return unused budget to heavy meshes.
+      for (int pass = 0; pass < kLodBudgetWaterfillPasses; ++pass) {
+        double weight_sum = 0.0;
+        for (const auto& c : candidates) {
+          if (!c.fixed) weight_sum += c.inst_weight;
+        }
+        if (!(weight_sum > 0.0) || !(remaining_budget > 0.0)) break;
+
+        bool newly_fixed = false;
+        for (auto& c : candidates) {
+          if (c.fixed) continue;
+          const double alloc_inst =
+              remaining_budget * (c.inst_weight / weight_sum);
+          const double alloc_unique =
+              alloc_inst / static_cast<double>(c.inst_count);
+          if (alloc_unique >= static_cast<double>(c.unique_tris)) {
+            c.raw_target_unique = static_cast<double>(c.unique_tris);
+            c.fixed = true;
+            remaining_budget =
+                std::max(0.0, remaining_budget -
+                                  static_cast<double>(c.unique_tris) *
+                                      static_cast<double>(c.inst_count));
+            newly_fixed = true;
+          } else {
+            c.raw_target_unique = alloc_unique;
+          }
+        }
+        if (!newly_fixed) break;
+      }
+
+      for (const auto& c : candidates) {
+        const size_t clamped_target = std::clamp<size_t>(
+            static_cast<size_t>(std::lround(c.raw_target_unique)),
+            kLodMinTargetTrisPerMesh, c.unique_tris);
+        if (clamped_target < c.unique_tris) {
+          lod_target_tris[c.mesh_idx] = clamped_target;
+        }
+      }
     }
 
     struct PendingInstancedBatch {
@@ -1778,19 +2600,73 @@ bool LoadGlbFromBytes(std::span<const uint8_t> bytes,
       if (it_inst == instances_by_mesh.end() || it_inst->second.empty()) {
         continue;
       }
+      const MeshSummary& ms = mesh_summaries[mi];
       std::unordered_map<uint32_t, std::vector<uint32_t>> local_by_mat;
-      if (!append_mesh_geometry(static_cast<int>(mi), Mat4Identity(),
-                                local_by_mat)) {
-        return false;
+      const size_t mesh_lod_target = lod_target_tris[mi];
+
+      if (mesh_lod_target > 0u) {
+        // Decode this unique mesh locally, run watertight vertex-clustering LOD,
+        // and append only the compacted decimated vertices to `result.vertices`.
+        std::vector<FieldVertex3D> local_verts;
+        if (!append_mesh_geometry(static_cast<int>(mi), Mat4Identity(),
+                                  local_verts, local_by_mat)) {
+          return false;
+        }
+        if (local_by_mat.empty() || local_verts.empty()) continue;
+
+        size_t total_mesh_tris = 0;
+        for (const auto& [mat_idx, idx_vec] : local_by_mat) {
+          total_mesh_tris += idx_vec.size() / 3u;
+        }
+        const Vec3d* origin_ptr = ms.has_bounds ? &ms.local_min : nullptr;
+        const bool single_material = (local_by_mat.size() == 1u);
+
+        for (auto& [mat_idx, idx_vec] : local_by_mat) {
+          if (idx_vec.size() < 3u) continue;
+          const size_t mat_tris = idx_vec.size() / 3u;
+          const size_t mat_target =
+              single_material
+                  ? mesh_lod_target
+                  : std::max<size_t>(
+                        kLodMinSurvivingTris,
+                        static_cast<size_t>(std::lround(
+                            static_cast<double>(mesh_lod_target) *
+                            static_cast<double>(mat_tris) /
+                            static_cast<double>(
+                                std::max<size_t>(1u, total_mesh_tris)))));
+          std::vector<FieldVertex3D> mat_verts =
+              single_material ? std::move(local_verts) : local_verts;
+          if (mat_tris > mat_target) {
+            VertexClusteringOptions vc_opts;
+            vc_opts.target_triangles = mat_target;
+            std::string lod_err;
+            (void)DecimateMeshVertexClusteringInternal(
+                mat_verts, idx_vec, vc_opts, origin_ptr, &lod_err);
+          }
+          if (result.vertices.size() + mat_verts.size() > kMaxGlbVertices) {
+            if (error) *error = "glb: mesh exceeds maximum vertex count";
+            return false;
+          }
+          const uint32_t base_v = static_cast<uint32_t>(result.vertices.size());
+          result.vertices.insert(result.vertices.end(), mat_verts.begin(),
+                                 mat_verts.end());
+          for (uint32_t& idx : idx_vec) idx += base_v;
+        }
+      } else {
+        if (!append_mesh_geometry(static_cast<int>(mi), Mat4Identity(),
+                                  result.vertices, local_by_mat)) {
+          return false;
+        }
+        if (local_by_mat.empty()) continue;
       }
-      if (local_by_mat.empty()) continue;
 
       const uint32_t first_inst = static_cast<uint32_t>(result.instances.size());
       const uint32_t inst_cnt = static_cast<uint32_t>(it_inst->second.size());
       result.instances.reserve(result.instances.size() + inst_cnt);
-      const MeshSummary& ms = mesh_summaries[mi];
+      const Vec3d* bmin_ptr = ms.has_bounds ? &ms.local_min : nullptr;
+      const Vec3d* bmax_ptr = ms.has_bounds ? &ms.local_max : nullptr;
       for (const Mat4& wm : it_inst->second) {
-        result.instances.push_back(MakeFieldInstance(wm));
+        result.instances.push_back(MakeFieldInstance(wm, bmin_ptr, bmax_ptr));
         if (ms.has_bounds) {
           ExpandBoundsWithBox(wm, ms.local_min, ms.local_max, inst_bmin,
                               inst_bmax, has_inst_bounds);
