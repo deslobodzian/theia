@@ -1485,5 +1485,172 @@ describe('Telemetry & age-update layout stability invariants', async () => {
 
     const hudKpi = getBaseDeclarations(rules, '.match-hud-kpi');
     expect(hudKpi).toMatch(/contain:\s*layout\s+style/);
+
+    const navRecDot = getBaseDeclarations(rules, '.nav-rec-dot');
+    expect(navRecDot).toMatch(/position:\s*absolute/);
+
+    const navRecLabel = getBaseDeclarations(rules, '.nav-recordings-label');
+    expect(navRecLabel).toMatch(/font-variant-numeric:\s*tabular-nums/);
+    expect(navRecLabel).toMatch(/white-space:\s*nowrap/);
+
+    const videoOverlay = getBaseDeclarations(rules, '.match-video-overlay');
+    expect(videoOverlay).toMatch(/position:\s*absolute/);
+    expect(videoOverlay).toMatch(/pointer-events:\s*none/);
+
+    const overlayBar = getBaseDeclarations(rules, '.match-overlay-bar');
+    expect(overlayBar).toMatch(/contain:\s*layout\s+style/);
+
+    const overlayStatus = getBaseDeclarations(rules, '.match-overlay-status');
+    expect(overlayStatus).toMatch(/font-variant-numeric:\s*tabular-nums/);
+    expect(overlayStatus).toMatch(/white-space:\s*nowrap/);
+    expect(overlayStatus).toMatch(/min-inline-size:\s*\d+ch/);
+
+    const recTabBtn = getBaseDeclarations(rules, '.recordings-mode-tabs .tab-btn');
+    expect(recTabBtn).toMatch(/display:\s*inline-flex/);
+    expect(recTabBtn).toMatch(/align-items:\s*center/);
+    expect(recTabBtn).toMatch(/white-space:\s*nowrap/);
+  });
+
+  it('keeps top bar positions static across Match View, all other pages, Save states, and Match Lock toggles', () => {
+    // 1. Permanent scrollbar gutter keeps viewport width identical between tall views and viewport-height Match View.
+    const htmlRule = getBaseDeclarations(rules, 'html');
+    expect(htmlRule).toMatch(/scrollbar-gutter:\s*stable/);
+
+    // 2. Row 1 decouples .primary-nav from .header-controls via a 3-track grid (never space-between centering).
+    const topRow = getBaseDeclarations(rules, '.header-top-row');
+    expect(topRow).toMatch(/display:\s*grid/);
+    expect(topRow).toMatch(/grid-template-columns:\s*auto\s+minmax\(0,\s*1fr\)\s+auto/);
+    expect(topRow).not.toMatch(/justify-content:\s*space-between/);
+
+    const primaryNav = getBaseDeclarations(rules, '.primary-nav');
+    expect(primaryNav).toMatch(/justify-content:\s*flex-start/);
+
+    const narrowTopRow = rules
+      .filter(
+        (r) =>
+          r.selector === '.header-top-row' &&
+          r.atContext.some((c) => c.includes('max-width: 960px')),
+      )
+      .map((r) => r.body)
+      .join('\n');
+    expect(narrowTopRow).toMatch(/grid-template-columns:\s*auto\s+minmax\(0,\s*1fr\)/);
+
+    const narrowPrimaryNav = rules
+      .filter(
+        (r) =>
+          r.selector === '.primary-nav' &&
+          r.atContext.some((c) => c.includes('max-width: 960px')),
+      )
+      .map((r) => r.body)
+      .join('\n');
+    expect(narrowPrimaryNav).toMatch(/grid-column:\s*1\s*\/\s*-1/);
+
+    // 3. Nav tabs keep constant font-weight across active/inactive states so clicking a tab causes 0px width shift.
+    const navBtn = getBaseDeclarations(rules, '.nav-btn');
+    expect(navBtn).toMatch(/font-weight:\s*500/);
+    const navBtnActive = getBaseDeclarations(rules, '.nav-btn-active');
+    expect(navBtnActive).not.toMatch(/font-weight:/);
+
+    const narrowRecLabel = rules
+      .filter(
+        (r) =>
+          r.selector === '.nav-recordings-label' &&
+          r.atContext.some((c) => c.includes('max-width: 1199px')),
+      )
+      .map((r) => r.body)
+      .join('\n');
+    expect(narrowRecLabel).toMatch(/display:\s*none/);
+
+    // 4. Fixed-geometry Save slot and Match Lock button keep Row 1 utility controls locked in place.
+    const saveSlot = getBaseDeclarations(rules, '.header-save-slot');
+    const saveSlotWidthMatch = saveSlot.match(/(?:^|\s)inline-size:\s*(\d+)px/);
+    expect(saveSlotWidthMatch).not.toBeNull();
+    expect(Number(saveSlotWidthMatch?.[1] ?? 0)).toBeGreaterThanOrEqual(96);
+    expect(saveSlot).toMatch(/(?:^|\s)block-size:\s*30px/);
+    expect(saveSlot).toMatch(/contain:\s*layout\s+style/);
+
+    for (const saveInnerSel of ['.btn-save', '.header-save-status']) {
+      const decls = getBaseDeclarations(rules, saveInnerSel);
+      expect(decls, `${saveInnerSel} must fill .header-save-slot width`).toMatch(/inline-size:\s*100%/);
+      expect(decls, `${saveInnerSel} must fill .header-save-slot height`).toMatch(/block-size:\s*100%/);
+    }
+
+    const matchLockBtn = getBaseDeclarations(rules, '.match-lock-btn');
+    const lockWidthMatch = matchLockBtn.match(/(?:^|\s)inline-size:\s*(\d+)px/);
+    expect(lockWidthMatch).not.toBeNull();
+    expect(Number(lockWidthMatch?.[1] ?? 0)).toBeGreaterThanOrEqual(150);
+    expect(matchLockBtn).toMatch(/(?:^|\s)block-size:\s*30px/);
+    expect(matchLockBtn).toMatch(/contain:\s*layout\s+style/);
+
+    // 5. Global banner height stays constant whether Clear Fault button is shown or omitted on Match View.
+    const globalBanner = getBaseDeclarations(rules, '.global-banner');
+    const bannerMinHeightMatch = globalBanner.match(/min-block-size:\s*(\d+)px/);
+    expect(bannerMinHeightMatch).not.toBeNull();
+    expect(Number(bannerMinHeightMatch?.[1] ?? 0)).toBeGreaterThanOrEqual(31);
+
+    // 6. Rendered TrustSafetyHeader reserves .header-save-slot on Match View (non-interactive) and keeps Row 2 identical across pages.
+    vi.spyOn(performance, 'now').mockReturnValue(1000);
+    try {
+      const cam = makeCamera();
+      const renderHeaderFor = (
+        activePage: 'overview' | 'match' | 'camera' | 'field' | 'recordings' | 'setup',
+        unsavedChanges: boolean,
+        matchLock: boolean,
+      ) => {
+        const snap = makeSnapshot([cam]);
+        snap.unsaved_changes = unsavedChanges;
+        snap.match_lock = matchLock;
+        return renderToStaticMarkup(
+          createElement(TrustSafetyHeader, {
+            snapshot: snap,
+            connectionState: 'connected',
+            transportMode: 'live',
+            lastUpdateLocalMs: 950,
+            serverHost: '10.56.87.11:5805',
+            activePage,
+            selectedCameraName: cam.name,
+            lastError: null,
+            saving: false,
+            onSelectPage: () => {},
+            onSwitchTransport: () => {},
+            onToggleMatchLock: async () => {},
+            onSaveConfig: async () => {},
+            onTriggerFault: async () => {},
+            onDismissError: () => {},
+          }),
+        );
+      };
+
+      const overviewClean = renderHeaderFor('overview', false, false);
+      const matchClean = renderHeaderFor('match', false, false);
+      const matchDirty = renderHeaderFor('match', true, false);
+      const matchLocked = renderHeaderFor('match', false, true);
+
+      for (const page of ['overview', 'match', 'camera', 'field', 'recordings', 'setup'] as const) {
+        const html = renderHeaderFor(page, false, false);
+        expect(html, `${page} must always reserve .header-save-slot`).toContain('class="header-save-slot"');
+        expect(html, `${page} must always render .trust-badge-persistence`).toContain('trust-badge-persistence');
+      }
+
+      // Match View keeps Save slot non-interactive (no <button class="btn-save">) while preserving exact box geometry.
+      expect(overviewClean).toContain('class="btn-save btn-save-clean"');
+      expect(matchClean).not.toContain('btn-save');
+      expect(matchClean).toContain('class="header-save-status header-save-status-clean"');
+      expect(matchClean).toContain('>Saved<');
+      expect(matchDirty).not.toContain('btn-save');
+      expect(matchDirty).toContain('class="header-save-status header-save-status-dirty"');
+      expect(matchDirty).toContain('>Unsaved<');
+      expect(matchLocked).toContain('MATCH LOCK: ON');
+
+      // Row 2 (.trust-strip) HTML is strictly identical between Overview and Match View.
+      const extractTrustStrip = (html: string) => {
+        const match = html.match(/<div class="trust-strip"[\s\S]*?<\/button><\/div>/);
+        return match?.[0] ?? '';
+      };
+      expect(extractTrustStrip(matchClean)).not.toBe('');
+      expect(extractTrustStrip(matchClean)).toBe(extractTrustStrip(overviewClean));
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 });

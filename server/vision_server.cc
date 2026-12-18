@@ -2693,9 +2693,10 @@ std::shared_ptr<vision::CameraRunner> VisionServer::CreateCameraRunnerForSlot(
             match_rec = deps->match_recorder;
           }
         }
-        if (match_rec && match_frame && deps_alive) {
+        if (match_rec && match_frame && deps_alive && match_rec->IsActive()) {
           match_rec->SubmitFrame(match_cam_key, match_cam_name,
-                                 std::move(match_frame));
+                                 std::move(match_frame),
+                                 vision::ExtractMatchFrameOverlay(res));
         }
         if (pub_ext) {
           pub_ext->PublishFrame(res, tel);

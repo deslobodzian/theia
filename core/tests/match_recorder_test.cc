@@ -15,6 +15,7 @@
 
 #include <gtest/gtest.h>
 
+#include "core/detector.hpp"
 #include "core/fms_state.hpp"
 #include "core/frame.hpp"
 #include "core/persistence.hpp"
@@ -120,14 +121,24 @@ class StubFastVideoWriter final : public VideoTrackWriter {
     return true;
   }
 
-  bool WriteFrame(const Frame&, double, std::string*) override {
+  bool WriteFrame(const Frame&, double pts_s, std::string*) override {
     if (!file_) return false;
     const char rec[] = "FRM!";
     std::fwrite(rec, 1, 4, file_);
+    if (recorded_pts_by_file_ && recorded_pts_mu_) {
+      std::lock_guard lock(*recorded_pts_mu_);
+      (*recorded_pts_by_file_)[path_.filename().string()].push_back(pts_s);
+    }
     frames_ += 1;
     bytes_ += 4;
     return true;
   }
+
+  explicit StubFastVideoWriter(
+      std::mutex* recorded_pts_mu = nullptr,
+      std::map<std::string, std::vector<double>>* recorded_pts_by_file = nullptr)
+      : recorded_pts_mu_(recorded_pts_mu),
+        recorded_pts_by_file_(recorded_pts_by_file) {}
 
   bool Finalize(std::string*) override {
     if (file_) {
@@ -154,6 +165,8 @@ class StubFastVideoWriter final : public VideoTrackWriter {
   uint32_t height_{0};
   uint64_t frames_{0};
   uint64_t bytes_{0};
+  std::mutex* recorded_pts_mu_{nullptr};
+  std::map<std::string, std::vector<double>>* recorded_pts_by_file_{nullptr};
 };
 
 TEST(FmsStateTest, ControlWordBitsLabelsSanitizationAndJson) {
@@ -877,6 +890,209 @@ TEST(MatchVideoRecorderTest,
     EXPECT_EQ(early_rec.StopActive(t0 + kNsPerS, nullptr, &err),
               MatchControlResult::kError);
     std::filesystem::remove_all(early_tmp);
+  }
+
+  rec.Stop();
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(MatchVideoRecorderTest,
+     OverlaysExtractionExactPtsEmptyFrameClearingAndPowerCutTolerance) {
+  // 1. ExtractMatchFrameOverlay filters non-finite tags/objects and computes
+  //    center fallback + [x_min, y_min, x_max, y_max] object bboxes cleanly.
+  FrameResult fr;
+  fr.width = 1280;
+  fr.height = 720;
+  fr.pose_trust = "multi_tag";
+  fr.high_ambiguity_warning = true;
+
+  TagDetection valid_tag;
+  valid_tag.tag_id = 7;
+  valid_tag.corners_px = {{{100.0, 200.0}, {160.0, 200.0}, {160.0, 260.0}, {100.0, 260.0}}};
+  valid_tag.center_px = {std::numeric_limits<double>::quiet_NaN(), 0.0};
+  valid_tag.valid = true;
+  valid_tag.decision_margin = 72.5;
+  valid_tag.range_m = 2.4;
+  valid_tag.reprojection_error_px = 0.35;
+  fr.tags.push_back(valid_tag);
+
+  TagDetection rej_tag;
+  rej_tag.tag_id = 99;
+  rej_tag.corners_px = {{{300.0, 100.0}, {320.0, 100.0}, {320.0, 120.0}, {300.0, 120.0}}};
+  rej_tag.center_px = {310.0, 110.0};
+  rej_tag.valid = false;
+  rej_tag.reject_reason = "not_in_layout";
+  fr.tags.push_back(rej_tag);
+
+  TagDetection nan_tag = valid_tag;
+  nan_tag.tag_id = 13;
+  nan_tag.corners_px[2][0] = std::numeric_limits<double>::quiet_NaN();
+  fr.tags.push_back(nan_tag);
+
+  GenericDetection valid_obj;
+  valid_obj.id = 2;
+  valid_obj.label = "coral";
+  valid_obj.confidence = 0.91;
+  valid_obj.bbox_px = {400.0, 250.0, 80.0, 45.0};
+  fr.objects.push_back(valid_obj);
+
+  GenericDetection bad_obj = valid_obj;
+  bad_obj.bbox_px = {10.0, 10.0, -5.0, 20.0};
+  fr.objects.push_back(bad_obj);
+
+  const MatchFrameOverlay extracted = ExtractMatchFrameOverlay(fr);
+  EXPECT_EQ(extracted.width, 1280u);
+  EXPECT_EQ(extracted.height, 720u);
+  EXPECT_EQ(extracted.pose_trust, "multi_tag");
+  EXPECT_TRUE(extracted.high_ambiguity_warning);
+  ASSERT_EQ(extracted.tags.size(), 2u);
+  EXPECT_EQ(extracted.tags[0].id, 7);
+  EXPECT_DOUBLE_EQ(extracted.tags[0].center[0], 130.0);
+  EXPECT_DOUBLE_EQ(extracted.tags[0].center[1], 230.0);
+  EXPECT_TRUE(extracted.tags[0].valid);
+  EXPECT_DOUBLE_EQ(extracted.tags[0].distance_m, 2.4);
+  EXPECT_EQ(extracted.tags[1].id, 99);
+  EXPECT_FALSE(extracted.tags[1].valid);
+  EXPECT_EQ(extracted.tags[1].rejected_reason, "not_in_layout");
+  ASSERT_EQ(extracted.objects.size(), 1u);
+  EXPECT_EQ(extracted.objects[0].label, "coral");
+  EXPECT_EQ(extracted.objects[0].class_id, 2);
+  EXPECT_DOUBLE_EQ(extracted.objects[0].x_min, 400.0);
+  EXPECT_DOUBLE_EQ(extracted.objects[0].y_min, 250.0);
+  EXPECT_DOUBLE_EQ(extracted.objects[0].x_max, 480.0);
+  EXPECT_DOUBLE_EQ(extracted.objects[0].y_max, 295.0);
+
+  // 2. Exact-PTS alignment of overlays.jsonl with WriteFrame() + empty-frame
+  //    clearing record + multi-camera grouping.
+  const auto tmp = UniqueTempDir("match_rec_overlays");
+  std::mutex pts_mu;
+  std::map<std::string, std::vector<double>> pts_by_file;
+  MatchVideoRecorder::Options opts;
+  opts.matches_dir = tmp / "matches";
+  opts.config.target_fps = 30.0;
+  opts.writer_factory = [&]() {
+    return std::make_unique<StubFastVideoWriter>(&pts_mu, &pts_by_file);
+  };
+
+  MatchVideoRecorder rec(opts);
+  const int64_t t0 = 2000LL * kNsPerS;
+  MatchManifest started;
+  std::string err;
+  ASSERT_EQ(rec.StartManual("Overlay Test", t0, &started, &err),
+            MatchControlResult::kOk)
+      << err;
+
+  MatchFrameOverlay empty_ov;
+  empty_ov.width = 640;
+  empty_ov.height = 360;
+  empty_ov.pose_trust = "invalid";
+
+  rec.SubmitFrame("cam0", "Front",
+                  MakeSyntheticFrame(640, 360, PixelFormat::kGray8, t0, 1, 1),
+                  extracted);
+  rec.SubmitFrame(
+      "cam0", "Front",
+      MakeSyntheticFrame(640, 360, PixelFormat::kGray8, t0 + 100LL * kNsPerMs,
+                         2, 2),
+      empty_ov);
+  rec.SubmitFrame(
+      "cam0", "Front",
+      MakeSyntheticFrame(640, 360, PixelFormat::kGray8, t0 + 250LL * kNsPerMs,
+                         3, 3),
+      extracted);
+  rec.SubmitFrame(
+      "cam1", "Rear",
+      MakeSyntheticFrame(640, 360, PixelFormat::kGray8, t0 + 50LL * kNsPerMs,
+                         1, 4),
+      extracted);
+
+  MatchManifest finished;
+  ASSERT_EQ(rec.StopActive(t0 + 400LL * kNsPerMs, &finished, &err),
+            MatchControlResult::kOk)
+      << err;
+  EXPECT_TRUE(finished.has_overlays);
+  EXPECT_EQ(finished.overlay_frames, 4u);
+  const nlohmann::json mj = finished.ToJson();
+  EXPECT_EQ(mj.at("has_overlays"), true);
+  EXPECT_EQ(mj.at("overlay_frames"), 4u);
+
+  nlohmann::json overlays_obj;
+  ASSERT_TRUE(rec.ReadOverlays(finished.match_id, &overlays_obj, &err)) << err;
+  ASSERT_TRUE(overlays_obj.is_object());
+  ASSERT_TRUE(overlays_obj.contains("cam0"));
+  ASSERT_TRUE(overlays_obj.contains("cam1"));
+  ASSERT_EQ(overlays_obj["cam0"].size(), 3u);
+  ASSERT_EQ(overlays_obj["cam1"].size(), 1u);
+
+  // Exact PTS alignment with WriteFrame() for both cam0 and cam1.
+  ASSERT_EQ(pts_by_file["front.mp4"].size(), 3u);
+  ASSERT_EQ(pts_by_file["rear.mp4"].size(), 1u);
+  for (size_t i = 0; i < 3; ++i) {
+    EXPECT_DOUBLE_EQ(overlays_obj["cam0"][i].at("t_s").get<double>(),
+                     pts_by_file["front.mp4"][i]);
+  }
+  EXPECT_DOUBLE_EQ(overlays_obj["cam1"][0].at("t_s").get<double>(),
+                   pts_by_file["rear.mp4"][0]);
+  EXPECT_DOUBLE_EQ(overlays_obj["cam0"][0].at("t_s").get<double>(), 0.0);
+  EXPECT_DOUBLE_EQ(overlays_obj["cam0"][1].at("t_s").get<double>(), 0.1);
+  EXPECT_DOUBLE_EQ(overlays_obj["cam0"][2].at("t_s").get<double>(), 0.25);
+  EXPECT_DOUBLE_EQ(overlays_obj["cam1"][0].at("t_s").get<double>(), 0.05);
+
+  // Frame 1 emitted explicit empty clearing record (tags=[] & objects=[]).
+  EXPECT_TRUE(overlays_obj["cam0"][1].at("tags").empty());
+  EXPECT_TRUE(overlays_obj["cam0"][1].at("objects").empty());
+  EXPECT_EQ(overlays_obj["cam0"][0].at("tags").size(), 2u);
+  EXPECT_EQ(overlays_obj["cam0"][0].at("objects").size(), 1u);
+
+  // 3. Truncated final line tolerance after simulated power cut.
+  const auto ov_path = opts.matches_dir / finished.match_id / "overlays.jsonl";
+  {
+    std::ofstream append_out(ov_path, std::ios::app);
+    append_out << R"({"camera_key":"cam0","t_s":9.9,"tags":[{"id":)";
+  }
+  nlohmann::json recovered_ov;
+  ASSERT_TRUE(rec.ReadOverlays(finished.match_id, &recovered_ov, &err)) << err;
+  EXPECT_EQ(recovered_ov["cam0"].size(), 3u);
+  EXPECT_EQ(recovered_ov["cam1"].size(), 1u);
+
+  // 4. Legacy manifest without has_overlays/overlay_frames + missing
+  //    overlays.jsonl backward compatibility + traversal/symlink rejection.
+  const auto legacy_dir = opts.matches_dir / "20250101T000001Z_legacy";
+  std::filesystem::create_directories(legacy_dir);
+  {
+    nlohmann::json legacy_m = {
+        {"match_id", "20250101T000001Z_legacy"},
+        {"label", "Legacy"},
+        {"status", "complete"},
+        {"started_utc", "2025-01-01T00:00:01Z"},
+    };
+    const auto parsed_legacy = MatchManifest::FromJson(legacy_m);
+    ASSERT_TRUE(parsed_legacy.has_value());
+    EXPECT_FALSE(parsed_legacy->has_overlays);
+    EXPECT_EQ(parsed_legacy->overlay_frames, 0u);
+    std::ofstream mf(legacy_dir / "manifest.json");
+    mf << legacy_m.dump(2);
+  }
+  nlohmann::json legacy_ov;
+  ASSERT_TRUE(rec.ReadOverlays("20250101T000001Z_legacy", &legacy_ov, &err))
+      << err;
+  EXPECT_TRUE(legacy_ov.is_object());
+  EXPECT_TRUE(legacy_ov.empty());
+
+  // Path traversal, unknown ID, and symlinked overlays.jsonl fail closed.
+  EXPECT_FALSE(rec.ReadOverlays("../escape", &legacy_ov, &err));
+  EXPECT_FALSE(rec.ReadOverlays("does_not_exist_123", &legacy_ov, &err));
+  const auto outside = tmp / "outside.jsonl";
+  {
+    std::ofstream out(outside);
+    out << R"({"camera_key":"cam0","t_s":0.0})" << "\n";
+  }
+  std::error_code sym_ec;
+  std::filesystem::create_symlink(outside, legacy_dir / "overlays.jsonl",
+                                  sym_ec);
+  if (!sym_ec) {
+    EXPECT_FALSE(
+        rec.ReadOverlays("20250101T000001Z_legacy", &legacy_ov, &err));
   }
 
   rec.Stop();

@@ -13,6 +13,7 @@ import {
 } from '../types';
 import {MatchPlaybackView} from './MatchPlaybackView';
 import {RecordingsView} from './RecordingsView';
+import {computeRecordingsTabSummary, TrustSafetyHeader} from './TrustSafetyHeader';
 
 function makePlayableMatch(overrides: Partial<MatchManifest> = {}): MatchManifest {
   return {
@@ -235,6 +236,13 @@ describe('MatchPlaybackView, RecordingsView mode switcher, and Live/Replay trans
     expect(html).toContain('match-phase-seg-auto');
     expect(html).toContain('match-phase-seg-teleop');
     expect(html).toContain('match-event-marker');
+    expect(html).toContain('class="match-video-overlay"');
+    expect(html).toContain('name="match_overlay_enabled"');
+    expect(html).toContain('name="match_overlay_quads"');
+    expect(html).toContain('name="match_overlay_ids"');
+    expect(html).toContain('name="match_overlay_rejected"');
+    expect(html).toContain('name="match_overlay_corners"');
+    expect(html).toContain('name="match_overlay_objects"');
     expect(html).toContain('(-4.25, 1.15) m');
     expect(html).toContain('12.5°');
     expect(html).toContain('#7, #8');
@@ -340,6 +348,13 @@ describe('MatchPlaybackView, RecordingsView mode switcher, and Live/Replay trans
       const sampleTele = await store.getMatchTelemetry(list!.matches[0].match_id);
       expect(sampleTele?.samples.length).toBeGreaterThan(50);
 
+      const sampleOverlays = await store.getMatchOverlays(list!.matches[0].match_id);
+      expect(Object.keys(sampleOverlays?.cameras ?? {}).length).toBeGreaterThanOrEqual(2);
+      const frontOver = sampleOverlays?.cameras['usb-port-1-front'] ?? [];
+      expect(frontOver.length).toBeGreaterThan(100);
+      expect(frontOver.some((f) => f.tags.some((t) => !t.valid))).toBe(true);
+      expect(frontOver.some((f) => f.objects.length > 0)).toBe(true);
+
       // Start manual recording -> duplicate start throws 409 -> delete while active throws 409 -> stop finalizes
       const started = await store.startMatchRecording('Practice Run 7');
       expect(started?.ok).toBe(true);
@@ -407,6 +422,27 @@ describe('MatchPlaybackView, RecordingsView mode switcher, and Live/Replay trans
             {status: 200},
           );
         }
+        if (url.endsWith('/overlays')) {
+          return new Response(
+            JSON.stringify({
+              match_id: sampleMatch.match_id,
+              cameras: {
+                'cam-front': [
+                  {
+                    t_s: 0.5,
+                    width: 1280,
+                    height: 720,
+                    pose_trust: 'multi_tag',
+                    high_ambiguity_warning: false,
+                    tags: [],
+                    objects: [],
+                  },
+                ],
+              },
+            }),
+            {status: 200},
+          );
+        }
         if (url.endsWith('/api/matches/start')) {
           return new Response(
             JSON.stringify({
@@ -445,6 +481,8 @@ describe('MatchPlaybackView, RecordingsView mode switcher, and Live/Replay trans
     expect(list.matches).toHaveLength(1);
     const tele = await live.getMatchTelemetry(sampleMatch.match_id);
     expect(tele.samples).toHaveLength(2);
+    const overlays = await live.getMatchOverlays(sampleMatch.match_id);
+    expect(overlays.cameras['cam-front']).toHaveLength(1);
     const started = await live.startMatchRecording('Qual 42');
     expect(started.ok).toBe(true);
     const stopped = await live.stopMatchRecording();
@@ -464,10 +502,130 @@ describe('MatchPlaybackView, RecordingsView mode switcher, and Live/Replay trans
     expect(calls.map((c) => `${c.method} ${c.url.replace('http://10.56.87.10:5805', '')}`)).toEqual([
       'GET /api/matches',
       `GET /api/matches/${sampleMatch.match_id}/telemetry`,
+      `GET /api/matches/${sampleMatch.match_id}/overlays`,
       'POST /api/matches/start',
       'POST /api/matches/stop',
       'POST /api/matches/config',
       `DELETE /api/matches/${sampleMatch.match_id}`,
     ]);
+  });
+
+  it('computes combined Recordings nav count with tooltip & zero-shift pulsing dot in TrustSafetyHeader and sub-tab counts in RecordingsView', () => {
+    const idleSummary = computeRecordingsTabSummary({
+      recording: {output_dir: '/tmp', frames_written: 3, bytes_written: 100},
+      match_recording: {...DEFAULT_MATCH_RECORDING_STATUS, match_count: 2, active: false},
+    });
+    expect(idleSummary).toEqual({
+      matchCount: 2,
+      snapshotCount: 3,
+      totalCount: 5,
+      recordingActive: false,
+      tooltip: '2 match videos · 3 frame snapshots',
+    });
+
+    const activeSummary = computeRecordingsTabSummary({
+      recording: {output_dir: '/tmp', frames_written: 1, bytes_written: 100},
+      match_recording: {...DEFAULT_MATCH_RECORDING_STATUS, match_count: 1, active: true},
+    });
+    expect(activeSummary.totalCount).toBe(2);
+    expect(activeSummary.recordingActive).toBe(true);
+    expect(activeSummary.tooltip).toBe(
+      'Recording match video · 1 match video · 1 frame snapshot',
+    );
+
+    const headerHtml = renderToStaticMarkup(
+      createElement(TrustSafetyHeader, {
+        snapshot: {
+          version: '1.0',
+          gpu_available: true,
+          match_lock: false,
+          unsaved_changes: false,
+          config_path: '/tmp/c.json',
+          bandwidth_kbps: 0,
+          bandwidth_cap_kbps: 4000,
+          active_fault_scenario: 'none',
+          active_fault_camera: null,
+          system_health: {
+            os_uptime_s: 1000,
+            process_uptime_s: 500,
+            rebooted_recently: false,
+            thermal_state: 'Nominal',
+            cpu_pct: 10,
+            memory_mb: 120,
+          },
+          field: {name: '2026', length_m: 16.54, width_m: 8.07, tags: []},
+          nt4: {
+            enabled: true,
+            connected: true,
+            resolved_address: '10.56.87.2:5810',
+            server_host: '',
+            server_port: 5810,
+            team_number: 5687,
+            table_prefix: '/vision',
+            publishing_active: true,
+            last_publish_age_ms: 10,
+            server_offset_us: 0,
+            frames_published: 10,
+            warning: null,
+          },
+          clock_sync: {
+            shared_clock: true,
+            clock_domain: 'Monotonic',
+            spread_ms: 1,
+            warning: null,
+          },
+          fusion: {
+            valid: false,
+            pose_2d: {x_m: 0, y_m: 0, yaw_rad: 0},
+            pose_3d: {x_m: 0, y_m: 0, z_m: 0, qw: 1, qx: 0, qy: 0, qz: 0},
+            x_std_m: 0,
+            y_std_m: 0,
+            yaw_std_rad: 0,
+            contributing_cameras: [],
+            contributing_camera_keys: [],
+            per_camera_poses: [],
+            max_disagreement_m: 0,
+            max_disagreement_deg: 0,
+            disagreement_threshold_m: 0.25,
+            disagreement_threshold_deg: 8,
+            disagreement_alert: false,
+          },
+          devices: [],
+          recording: {output_dir: '/tmp', frames_written: 3, bytes_written: 100},
+          match_recording: {...DEFAULT_MATCH_RECORDING_STATUS, match_count: 2, active: true},
+          cameras: [],
+        },
+        connectionState: 'connected',
+        transportMode: 'live',
+        lastUpdateLocalMs: 1000,
+        activePage: 'recordings',
+        selectedCameraName: null,
+        lastError: null,
+        saving: false,
+        onSelectPage: () => {},
+        onSwitchTransport: () => {},
+        onToggleMatchLock: async () => true,
+        onSaveConfig: async () => {},
+        onTriggerFault: async () => {},
+        onDismissError: () => {},
+      }),
+    );
+    expect(headerHtml).toContain('Recordings (5)');
+    expect(headerHtml).toContain('2 match videos · 3 frame snapshots');
+    expect(headerHtml).toContain('class="nav-rec-dot"');
+
+    const recHtml = renderToStaticMarkup(
+      createElement(RecordingsView, {
+        refreshTrigger: 0,
+        recordingSummary: {output_dir: '/tmp', frames_written: 3, bytes_written: 100},
+        matchRecording: {...DEFAULT_MATCH_RECORDING_STATUS, match_count: 2},
+        disabled: false,
+        listRecordings: async () => [],
+        onDeleteRecording: async () => true,
+        getDownloadUrl: (u) => u,
+      }),
+    );
+    expect(recHtml).toContain('Match Videos (2)');
+    expect(recHtml).toContain('Frame Snapshots (3)');
   });
 });

@@ -45,6 +45,7 @@ import {
   type FusionState,
   type ImportCalibrationResponse,
   type MatchListResponse,
+  type MatchOverlaysResponse,
   type MatchRecordingConfigPatch,
   type MatchStartStopResponse,
   type MatchTelemetryResponse,
@@ -1733,6 +1734,15 @@ export class VisionStore {
         return {match_id: matchId, samples: []};
       }
       return t.getMatchTelemetry(matchId);
+    });
+  }
+
+  getMatchOverlays(matchId: string): Promise<MatchOverlaysResponse | null> {
+    return this.runAction(async (t) => {
+      if (typeof t.getMatchOverlays !== 'function') {
+        return {match_id: matchId, cameras: {}};
+      }
+      return t.getMatchOverlays(matchId);
     });
   }
 

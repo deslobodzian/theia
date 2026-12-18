@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -18,6 +19,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "core/detector.hpp"
 #include "core/fms_state.hpp"
 #include "core/frame.hpp"
 #include "core/persistence.hpp"
@@ -35,8 +37,10 @@ inline constexpr double kFmsDisconnectDebounceS = 2.0;
 inline constexpr size_t kMatchRecorderMaxQueuePerCamera = 4u;
 // Target periodic telemetry sample rate (~10 Hz) during active matches.
 inline constexpr double kMatchTelemetryIntervalS = 0.1;
-// Flush interval for telemetry.jsonl (seconds) for power-cut durability.
+// Flush interval for telemetry.jsonl & overlays.jsonl (seconds) and line
+// stride for overlays.jsonl power-cut durability.
 inline constexpr double kMatchTelemetryFlushIntervalS = 1.0;
+inline constexpr uint64_t kMatchOverlayFlushLineStride = 30u;
 // Periodic atomic manifest.json refresh interval (seconds) during recording.
 inline constexpr double kMatchManifestFlushIntervalS = 2.0;
 
@@ -89,12 +93,49 @@ struct MatchManifest {
   FmsState fms{};
   bool has_telemetry{false};
   uint64_t telemetry_samples{0};
+  bool has_overlays{false};
+  uint64_t overlay_frames{0};
   MatchEventCounts event_counts{};
   std::vector<MatchTrackManifest> tracks;
 
   [[nodiscard]] nlohmann::json ToJson() const;
   static std::optional<MatchManifest> FromJson(const nlohmann::json& j);
 };
+
+// Compact per-frame detection overlays recorded at each video frame's exact PTS
+// into `<match_dir>/overlays.jsonl` for frame-synced playback visualization.
+struct MatchOverlayTag {
+  int32_t id{-1};
+  std::array<std::array<double, 2>, 4> corners{};
+  std::array<double, 2> center{};
+  bool valid{true};
+  std::string rejected_reason;
+  double decision_margin{0.0};
+  double distance_m{0.0};
+  double reproj_error_px{0.0};
+};
+
+struct MatchOverlayObject {
+  std::string label;
+  int32_t class_id{-1};
+  double confidence{0.0};
+  double x_min{0.0};
+  double y_min{0.0};
+  double x_max{0.0};
+  double y_max{0.0};
+};
+
+struct MatchFrameOverlay {
+  uint32_t width{0};
+  uint32_t height{0};
+  std::string pose_trust{"invalid"};
+  bool high_ambiguity_warning{false};
+  std::vector<MatchOverlayTag> tags;
+  std::vector<MatchOverlayObject> objects;
+};
+
+// Extracts finite tag quads and object boxes from a FrameResult for recording.
+MatchFrameOverlay ExtractMatchFrameOverlay(const FrameResult& result);
 
 struct MatchCameraTelemetry {
   std::string key;
@@ -209,10 +250,12 @@ class MatchVideoRecorder {
   MatchVideoRecorder(const MatchVideoRecorder&) = delete;
   MatchVideoRecorder& operator=(const MatchVideoRecorder&) = delete;
 
-  // Lock-free atomic fast path when idle. Enqueues bounded frames for the
-  // background writer thread and never blocks on disk or video encoding.
+  // Lock-free atomic fast path when idle. Enqueues bounded frames (and optional
+  // detection overlay synced to the frame's exact video PTS) for the background
+  // writer thread and never blocks on disk or video encoding.
   void SubmitFrame(std::string_view camera_key, std::string_view camera_name,
-                   std::shared_ptr<const Frame> frame);
+                   std::shared_ptr<const Frame> frame,
+                   std::optional<MatchFrameOverlay> overlay = std::nullopt);
 
   // Evaluates FMS trigger rules, updates FMS metadata on active recordings, and
   // logs ~10 Hz (plus rising-edge event) telemetry samples. Returns true when
@@ -251,6 +294,11 @@ class MatchVideoRecorder {
   // loss. Populates `*out_samples` with a JSON array of telemetry samples.
   bool ReadTelemetry(std::string_view match_id, nlohmann::json* out_samples,
                      std::string* error = nullptr) const;
+  // Reads overlays.jsonl lines, tolerating a truncated final line after power
+  // loss. Populates `*out_cameras_obj` with `{ "<camera_key>": [ ... ] }`
+  // sorted ascending by `t_s`, or `{}` when an older match has no overlays file.
+  bool ReadOverlays(std::string_view match_id, nlohmann::json* out_cameras_obj,
+                    std::string* error = nullptr) const;
   // Strictly validates match_id & filename (rejecting traversal/symlinks) and
   // returns the regular video file path if present on disk.
   std::optional<std::filesystem::path> ResolveVideoFilePath(
@@ -272,6 +320,7 @@ class MatchVideoRecorder {
     std::string camera_key;
     std::string camera_name;
     std::shared_ptr<const Frame> frame;
+    std::optional<MatchFrameOverlay> overlay;
     int64_t timestamp_ns{0};
   };
 
@@ -314,8 +363,11 @@ class MatchVideoRecorder {
     int64_t wall_start_ns{0};
     int64_t last_telemetry_write_ns{0};
     int64_t last_telemetry_flush_ns{0};
+    int64_t last_overlays_flush_ns{0};
+    uint64_t overlays_since_flush{0};
     int64_t last_manifest_flush_ns{0};
     FILE* telemetry_file{nullptr};
+    FILE* overlays_file{nullptr};
     bool prev_fusion_valid{false};
     bool prev_high_ambiguity{false};
     bool prev_single_tag_rejected{false};

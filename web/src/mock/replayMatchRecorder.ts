@@ -18,6 +18,9 @@ import {
   MATCH_REC_MIN_TARGET_FPS,
   type FmsState,
   type MatchManifest,
+  type MatchOverlayFrame,
+  type MatchOverlayObject,
+  type MatchOverlayTag,
   type MatchRecordingConfig,
   type MatchRecordingConfigPatch,
   type MatchRecordingTriggerMode,
@@ -29,6 +32,9 @@ const SAMPLE_MATCH_DURATION_S = 150;
 const SAMPLE_AUTO_END_S = 15;
 const SAMPLE_GAP_END_S = 18;
 const SAMPLE_STEP_S = 1.0;
+const SAMPLE_OVERLAY_STEP_S = 0.2; // 5 Hz smooth synthetic overlay timeline for Replay scrubbing
+const SAMPLE_OVERLAY_WIDTH_PX = 1280;
+const SAMPLE_OVERLAY_HEIGHT_PX = 720;
 const SAMPLE_RECOVERED_DURATION_S = 84;
 const SAMPLE_TRACK_BYTES_PER_S = 312_500; // ~2500 kbps
 
@@ -261,12 +267,172 @@ function buildSyntheticMatchTelemetry(durationS: number): {
   return {samples, counts};
 }
 
+function makeMovingQuad(
+  cx: number,
+  cy: number,
+  halfW: number,
+  halfH: number,
+  skew: number,
+): [number, number][] {
+  return [
+    [Number((cx - halfW).toFixed(1)), Number((cy + halfH + skew).toFixed(1))],
+    [Number((cx + halfW).toFixed(1)), Number((cy + halfH - skew).toFixed(1))],
+    [Number((cx + halfW).toFixed(1)), Number((cy - halfH - skew).toFixed(1))],
+    [Number((cx - halfW).toFixed(1)), Number((cy - halfH + skew).toFixed(1))],
+  ];
+}
+
+function buildSyntheticMatchOverlays(durationS: number): {
+  cameras: Record<string, MatchOverlayFrame[]>;
+  totalFrames: number;
+} {
+  const frontFrames: MatchOverlayFrame[] = [];
+  const rearFrames: MatchOverlayFrame[] = [];
+  const steps = Math.floor(durationS / SAMPLE_OVERLAY_STEP_S);
+
+  for (let i = 0; i <= steps; i++) {
+    const t = Number((i * SAMPLE_OVERLAY_STEP_S).toFixed(2));
+    const isHighAmb = Math.abs(t - 26) < 0.6 || Math.abs(t - 74) < 0.6;
+    const isSingleRej = Math.abs(t - 48) < 0.6;
+    const isPoseLost = Math.abs(t - 118) < 0.6;
+    const hasRejectedTag = Math.abs(t - 60) < 1.5;
+
+    const driftX = Math.sin(t * 0.45) * 140;
+    const driftY = Math.cos(t * 0.35) * 55;
+    const frontTags: MatchOverlayTag[] = [];
+    const frontObjects: MatchOverlayObject[] = [];
+
+    if (!isPoseLost) {
+      const c1x = 420 + driftX;
+      const c1y = 330 + driftY;
+      frontTags.push({
+        id: 7,
+        corners: makeMovingQuad(c1x, c1y, isHighAmb ? 24 : 52, 54, isHighAmb ? 14 : 3),
+        center: [Number(c1x.toFixed(1)), Number(c1y.toFixed(1))],
+        valid: true,
+        rejected_reason: '',
+        decision_margin: isHighAmb ? 34 : 78,
+        distance_m: Number((2.3 + Math.sin(t * 0.2) * 0.4).toFixed(2)),
+        reproj_error_px: 0.28,
+      });
+
+      if (!isHighAmb && !isSingleRej) {
+        const c2x = 840 + driftX * 0.7;
+        const c2y = 350 - driftY * 0.6;
+        frontTags.push({
+          id: 8,
+          corners: makeMovingQuad(c2x, c2y, 46, 48, -2),
+          center: [Number(c2x.toFixed(1)), Number(c2y.toFixed(1))],
+          valid: true,
+          rejected_reason: '',
+          decision_margin: 71,
+          distance_m: Number((2.9 + Math.cos(t * 0.22) * 0.5).toFixed(2)),
+          reproj_error_px: 0.31,
+        });
+      }
+
+      if (hasRejectedTag) {
+        const rx = 1040 + Math.sin(t) * 20;
+        const ry = 210;
+        frontTags.push({
+          id: 42,
+          corners: makeMovingQuad(rx, ry, 28, 30, 5),
+          center: [Number(rx.toFixed(1)), ry],
+          valid: false,
+          rejected_reason: 'not_in_layout',
+          decision_margin: 18,
+          distance_m: 4.9,
+          reproj_error_px: 2.1,
+        });
+      }
+
+      const ox = 610 + Math.cos(t * 0.5) * 160;
+      const oy = 520 + Math.sin(t * 0.4) * 35;
+      frontObjects.push({
+        label: 'coral',
+        class_id: 0,
+        confidence: 0.91,
+        x_min: Number((ox - 55).toFixed(1)),
+        y_min: Number((oy - 38).toFixed(1)),
+        x_max: Number((ox + 55).toFixed(1)),
+        y_max: Number((oy + 38).toFixed(1)),
+      });
+    }
+
+    frontFrames.push({
+      t_s: t,
+      width: SAMPLE_OVERLAY_WIDTH_PX,
+      height: SAMPLE_OVERLAY_HEIGHT_PX,
+      pose_trust: isPoseLost
+        ? 'invalid'
+        : isSingleRej
+          ? 'single_tag_rejected'
+          : isHighAmb
+            ? 'high_ambiguity'
+            : 'multi_tag',
+      high_ambiguity_warning: isHighAmb,
+      tags: frontTags,
+      objects: frontObjects,
+    });
+
+    const rearTags: MatchOverlayTag[] = [];
+    if (!isPoseLost) {
+      const r1x = 460 - driftX * 0.8;
+      const r1y = 340 + driftY * 0.5;
+      const r2x = 810 - driftX * 0.6;
+      const r2y = 360 - driftY * 0.4;
+      rearTags.push(
+        {
+          id: 10,
+          corners: makeMovingQuad(r1x, r1y, 48, 50, 2),
+          center: [Number(r1x.toFixed(1)), Number(r1y.toFixed(1))],
+          valid: true,
+          rejected_reason: '',
+          decision_margin: 82,
+          distance_m: 2.6,
+          reproj_error_px: 0.27,
+        },
+        {
+          id: 11,
+          corners: makeMovingQuad(r2x, r2y, 44, 46, -2),
+          center: [Number(r2x.toFixed(1)), Number(r2y.toFixed(1))],
+          valid: true,
+          rejected_reason: '',
+          decision_margin: 74,
+          distance_m: 3.1,
+          reproj_error_px: 0.33,
+        },
+      );
+    }
+
+    rearFrames.push({
+      t_s: t,
+      width: SAMPLE_OVERLAY_WIDTH_PX,
+      height: SAMPLE_OVERLAY_HEIGHT_PX,
+      pose_trust: isPoseLost ? 'invalid' : 'multi_tag',
+      high_ambiguity_warning: false,
+      tags: rearTags,
+      objects: [],
+    });
+  }
+
+  return {
+    cameras: {
+      'usb-port-1-front': frontFrames,
+      'usb-port-2-rear': rearFrames,
+    },
+    totalFrames: frontFrames.length + rearFrames.length,
+  };
+}
+
 export function buildSampleReplayMatchArchive(): {
   matches: MatchManifest[];
   telemetryById: Map<string, MatchTelemetrySample[]>;
+  overlaysById: Map<string, Record<string, MatchOverlayFrame[]>>;
 } {
   const q42Id = '2026-03-14_142205_2026onwin_q42';
   const q42Tele = buildSyntheticMatchTelemetry(SAMPLE_MATCH_DURATION_S);
+  const q42Over = buildSyntheticMatchOverlays(SAMPLE_MATCH_DURATION_S);
   const q42TrackBytes = SAMPLE_MATCH_DURATION_S * SAMPLE_TRACK_BYTES_PER_S;
   const q42Fms: FmsState = {
     ...DEFAULT_FMS_STATE,
@@ -299,6 +465,8 @@ export function buildSampleReplayMatchArchive(): {
     fms: q42Fms,
     has_telemetry: true,
     telemetry_samples: q42Tele.samples.length,
+    has_overlays: true,
+    overlay_frames: q42Over.totalFrames,
     event_counts: q42Tele.counts,
     tracks: [
       {
@@ -336,6 +504,7 @@ export function buildSampleReplayMatchArchive(): {
 
   const q38Id = '2026-03-14_135012_2026onwin_q38';
   const q38Tele = buildSyntheticMatchTelemetry(SAMPLE_RECOVERED_DURATION_S);
+  const q38Over = buildSyntheticMatchOverlays(SAMPLE_RECOVERED_DURATION_S);
   const q38TrackBytes = SAMPLE_RECOVERED_DURATION_S * SAMPLE_TRACK_BYTES_PER_S;
   const q38: MatchManifest = {
     match_id: q38Id,
@@ -356,6 +525,8 @@ export function buildSampleReplayMatchArchive(): {
     },
     has_telemetry: true,
     telemetry_samples: q38Tele.samples.length,
+    has_overlays: true,
+    overlay_frames: q38Over.totalFrames,
     event_counts: q38Tele.counts,
     tracks: [
       {
@@ -395,8 +566,13 @@ export function buildSampleReplayMatchArchive(): {
   telemetryById.set(q42Id, q42Tele.samples);
   telemetryById.set(q38Id, q38Tele.samples);
 
+  const overlaysById = new Map<string, Record<string, MatchOverlayFrame[]>>();
+  overlaysById.set(q42Id, q42Over.cameras);
+  overlaysById.set(q38Id, q38Over.cameras);
+
   return {
     matches: [q42, q38],
     telemetryById,
+    overlaysById,
   };
 }

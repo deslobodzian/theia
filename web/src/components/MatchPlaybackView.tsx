@@ -33,6 +33,8 @@ import {
   type FmsState,
   type MatchListResponse,
   type MatchManifest,
+  type MatchOverlayFrame,
+  type MatchOverlaysResponse,
   type MatchRecordingConfig,
   type MatchRecordingConfigPatch,
   type MatchRecordingStatus,
@@ -53,11 +55,17 @@ import {
   IconTrash,
 } from './Icons';
 import {
+  DEFAULT_MATCH_OVERLAY_OPTIONS,
+  renderMatchOverlayCanvas,
+  type MatchOverlayOptions,
+} from '../render/matchOverlayCanvas';
+import {
   buildMatchVideoElementKey,
   computeFrameStepSeconds,
   extractEventMarkers,
   extractPhaseSegments,
   findNextEventTime,
+  findOverlayFrameAtTime,
   findTelemetrySampleAtTime,
   formatFmsBadge,
   formatMatchBytes,
@@ -70,10 +78,12 @@ import {
   MATCH_EVENT_DESCRIPTORS,
   MATCH_TRIGGER_MODE_OPTIONS,
   PLAYBACK_SPEEDS,
+  shouldFetchMatchOverlays,
   shouldFetchMatchTelemetry,
   TIMELINE_SKIP_SECONDS,
   validateMatchRecordingConfigDraft,
   VIDEO_SYNC_DRIFT_THRESHOLD_S,
+  type MatchOverlayCacheEntry,
   type MatchTelemetryCacheEntry,
   type PlaybackSpeed,
 } from './matchPlaybackHelpers';
@@ -87,8 +97,11 @@ export interface MatchPlaybackViewProps {
   initialMatches?: MatchManifest[];
   /** Optional initial telemetry map keyed by match_id (helpful for deterministic SSR/tests). */
   initialTelemetryByMatchId?: Record<string, MatchTelemetrySample[]>;
+  /** Optional initial overlays map keyed by match_id -> camera_key (helpful for SSR/tests). */
+  initialOverlaysByMatchId?: Record<string, Record<string, MatchOverlayFrame[]>>;
   listMatches: () => Promise<MatchListResponse | null>;
   getMatchTelemetry: (matchId: string) => Promise<MatchTelemetryResponse | null>;
+  getMatchOverlays?: (matchId: string) => Promise<MatchOverlaysResponse | null>;
   startMatchRecording: (label?: string) => Promise<MatchStartStopResponse | null>;
   stopMatchRecording: () => Promise<MatchStartStopResponse | null>;
   updateMatchRecordingConfig: (
@@ -101,6 +114,22 @@ export interface MatchPlaybackViewProps {
 
 const PERCENT_SCALE = 100;
 const MS_PER_S = 1000;
+const MAX_OVERLAY_DPR = 2;
+
+type VideoWithFrameCallback = HTMLVideoElement & {
+  requestVideoFrameCallback?: (
+    cb: (now: number, metadata: {mediaTime: number}) => void,
+  ) => number;
+  cancelVideoFrameCallback?: (handle: number) => void;
+};
+
+function countOverlayFrames(cameras: Record<string, MatchOverlayFrame[]>): number {
+  let total = 0;
+  for (const frames of Object.values(cameras)) {
+    total += frames.length;
+  }
+  return total;
+}
 
 function parseFiniteOr(raw: string, fallback: number): number {
   const n = Number(raw);
@@ -128,8 +157,10 @@ export const MatchPlaybackView = memo(function MatchPlaybackView({
   disabled,
   initialMatches,
   initialTelemetryByMatchId,
+  initialOverlaysByMatchId,
   listMatches,
   getMatchTelemetry,
+  getMatchOverlays,
   startMatchRecording,
   stopMatchRecording,
   updateMatchRecordingConfig,
@@ -197,6 +228,28 @@ export const MatchPlaybackView = memo(function MatchPlaybackView({
     return init;
   });
   const [loadingTelemetry, setLoadingTelemetry] = useState(false);
+  const [overlayCache, setOverlayCache] = useState<
+    Record<string, MatchOverlayCacheEntry>
+  >(() => {
+    const init: Record<string, MatchOverlayCacheEntry> = {};
+    if (initialOverlaysByMatchId) {
+      for (const [id, cameras] of Object.entries(initialOverlaysByMatchId)) {
+        const m = initialMatches?.find((x) => x.match_id === id);
+        const frameCount = countOverlayFrames(cameras);
+        init[id] = {
+          cameras,
+          status: m?.status ?? 'complete',
+          fetchedForManifestCount: Math.max(frameCount, m?.overlay_frames ?? 0),
+          cachedFrameCount: frameCount,
+        };
+      }
+    }
+    return init;
+  });
+  const [loadingOverlays, setLoadingOverlays] = useState(false);
+  const [overlayOpts, setOverlayOpts] = useState<MatchOverlayOptions>(() => ({
+    ...DEFAULT_MATCH_OVERLAY_OPTIONS,
+  }));
   const [deletingMatchId, setDeletingMatchId] = useState<string | null>(null);
 
   // Synchronized multi-camera playback state
@@ -207,6 +260,9 @@ export const MatchPlaybackView = memo(function MatchPlaybackView({
   const [videoDurationS, setVideoDurationS] = useState(0);
 
   const videoRefs = useRef<Map<string, HTMLVideoElement>>(new Map());
+  const overlayCanvasRefs = useRef<Map<string, HTMLCanvasElement>>(new Map());
+  const overlayOptsRef = useRef<MatchOverlayOptions>(overlayOpts);
+  overlayOptsRef.current = overlayOpts;
   const playingRef = useRef(false);
   playingRef.current = playing;
   const speedRef = useRef<PlaybackSpeed>(1);
@@ -276,6 +332,19 @@ export const MatchPlaybackView = memo(function MatchPlaybackView({
     () => selectedCacheEntry?.samples ?? [],
     [selectedCacheEntry],
   );
+  const selectedOverlayEntry = selectedMatch
+    ? overlayCache[selectedMatch.match_id]
+    : undefined;
+  const selectedOverlays = useMemo(
+    () => selectedOverlayEntry?.cameras ?? {},
+    [selectedOverlayEntry],
+  );
+  const selectedOverlaysRef = useRef<Record<string, MatchOverlayFrame[]>>(selectedOverlays);
+  selectedOverlaysRef.current = selectedOverlays;
+  const hasAnyLoadedOverlays = useMemo(
+    () => Object.values(selectedOverlays).some((frames) => frames.length > 0),
+    [selectedOverlays],
+  );
 
   // Fetch (or re-fetch) telemetry whenever selecting a match, finalizing from
   // 'recording' -> 'complete'/'recovered', or receiving newer manifest sample counts.
@@ -313,6 +382,49 @@ export const MatchPlaybackView = memo(function MatchPlaybackView({
     selectedMatch?.telemetry_samples,
     selectedCacheEntry,
     getMatchTelemetry,
+  ]);
+
+  // Fetch (or re-fetch) frame-synced detection overlays with status-aware cache invalidation.
+  useEffect(() => {
+    if (
+      !getMatchOverlays ||
+      !selectedMatch ||
+      !shouldFetchMatchOverlays(selectedMatch, selectedOverlayEntry)
+    ) {
+      return;
+    }
+    const targetMatchId = selectedMatch.match_id;
+    const targetStatus = selectedMatch.status;
+    const targetManifestCount = Math.max(0, Math.trunc(selectedMatch.overlay_frames ?? 0));
+    let cancelled = false;
+    setLoadingOverlays(true);
+    void getMatchOverlays(targetMatchId)
+      .then((res) => {
+        if (cancelled || !res) return;
+        const frameCount = countOverlayFrames(res.cameras);
+        setOverlayCache((prev) => ({
+          ...prev,
+          [targetMatchId]: {
+            cameras: res.cameras,
+            status: targetStatus,
+            fetchedForManifestCount: Math.max(targetManifestCount, frameCount),
+            cachedFrameCount: frameCount,
+          },
+        }));
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingOverlays(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    selectedMatch?.match_id,
+    selectedMatch?.status,
+    selectedMatch?.has_overlays,
+    selectedMatch?.overlay_frames,
+    selectedOverlayEntry,
+    getMatchOverlays,
   ]);
 
   // Reset playback state cleanly whenever switching matches or transitioning status
@@ -380,6 +492,125 @@ export const MatchPlaybackView = memo(function MatchPlaybackView({
     }
     return list;
   }, [playableTracks]);
+
+  const drawTrackOverlay = useCallback((cameraKey: string, timeS: number) => {
+    const canvas = overlayCanvasRefs.current.get(cameraKey);
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    const rect = canvas.getBoundingClientRect();
+    const cssW = Math.round(rect.width);
+    const cssH = Math.round(rect.height);
+    if (cssW <= 0 || cssH <= 0) return;
+
+    const dpr = Math.min(
+      MAX_OVERLAY_DPR,
+      typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio)
+        ? window.devicePixelRatio || 1
+        : 1,
+    );
+    const targetW = Math.round(cssW * dpr);
+    const targetH = Math.round(cssH * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const frames = selectedOverlaysRef.current[cameraKey] ?? [];
+    const matchedFrame = findOverlayFrameAtTime(frames, timeS);
+    const vid = videoRefs.current.get(cameraKey);
+    const naturalW = vid?.videoWidth ?? 0;
+    const naturalH = vid?.videoHeight ?? 0;
+    renderMatchOverlayCanvas(
+      ctx,
+      cssW,
+      cssH,
+      matchedFrame,
+      overlayOptsRef.current,
+      naturalW,
+      naturalH,
+    );
+  }, []);
+
+  const drawAllVisibleOverlays = useCallback(
+    (fallbackTimeS: number) => {
+      if (!selectedMatch) return;
+      for (const track of selectedMatch.tracks) {
+        const vid = videoRefs.current.get(track.camera_key);
+        const tS =
+          vid && Number.isFinite(vid.currentTime) && vid.readyState >= 1
+            ? vid.currentTime
+            : fallbackTimeS;
+        drawTrackOverlay(track.camera_key, tS);
+      }
+    },
+    [selectedMatch, drawTrackOverlay],
+  );
+
+  // Synced video frame callback per mounted <video> using exact decoded mediaTime,
+  // with ResizeObserver + playhead/options redraw fallback.
+  useEffect(() => {
+    if (!selectedMatch) return;
+    const cleanups: Array<() => void> = [];
+
+    for (const track of playableTracks) {
+      const vid = videoRefs.current.get(track.camera_key) as
+        | VideoWithFrameCallback
+        | undefined;
+      if (!vid || typeof vid.requestVideoFrameCallback !== 'function') continue;
+      let active = true;
+      let handle = 0;
+      const onFrame = (_now: number, meta: {mediaTime: number}) => {
+        if (!active) return;
+        drawTrackOverlay(
+          track.camera_key,
+          Number.isFinite(meta.mediaTime) ? meta.mediaTime : vid.currentTime,
+        );
+        if (typeof vid.requestVideoFrameCallback === 'function') {
+          handle = vid.requestVideoFrameCallback(onFrame);
+        }
+      };
+      handle = vid.requestVideoFrameCallback(onFrame);
+      cleanups.push(() => {
+        active = false;
+        if (typeof vid.cancelVideoFrameCallback === 'function' && handle) {
+          vid.cancelVideoFrameCallback(handle);
+        }
+      });
+    }
+
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => {
+        drawAllVisibleOverlays(playheadRef.current);
+      });
+      for (const canvas of overlayCanvasRefs.current.values()) {
+        ro.observe(canvas);
+      }
+    }
+
+    drawAllVisibleOverlays(playheadRef.current);
+
+    return () => {
+      for (const fn of cleanups) fn();
+      ro?.disconnect();
+    };
+  }, [
+    selectedMatch?.match_id,
+    selectedMatch?.status,
+    playableTracks,
+    focusedCameraKey,
+    selectedOverlays,
+    overlayOpts,
+    drawTrackOverlay,
+    drawAllVisibleOverlays,
+  ]);
+
+  // Redraw overlays on scrub / virtual playback / toggle changes.
+  useEffect(() => {
+    drawAllVisibleOverlays(playheadS);
+  }, [playheadS, overlayOpts, selectedOverlays, drawAllVisibleOverlays]);
 
   const seekAllVideos = useCallback(
     (nextTimeS: number) => {
@@ -534,6 +765,12 @@ export const MatchPlaybackView = memo(function MatchPlaybackView({
               delete next[finalizedId];
               return next;
             });
+            setOverlayCache((prev) => {
+              if (!(finalizedId in prev)) return prev;
+              const next = {...prev};
+              delete next[finalizedId];
+              return next;
+            });
           }
           setRecFeedback({
             tone: 'ok',
@@ -612,6 +849,11 @@ export const MatchPlaybackView = memo(function MatchPlaybackView({
       const ok = await deleteMatch(selectedMatch.match_id);
       if (ok) {
         setTelemetryCache((prev) => {
+          const next = {...prev};
+          delete next[selectedMatch.match_id];
+          return next;
+        });
+        setOverlayCache((prev) => {
           const next = {...prev};
           delete next[selectedMatch.match_id];
           return next;
@@ -1398,32 +1640,63 @@ export const MatchPlaybackView = memo(function MatchPlaybackView({
                                 setVideoDurationS(dur);
                               }
                               e.currentTarget.playbackRate = speedRef.current;
+                              drawTrackOverlay(track.camera_key, e.currentTarget.currentTime);
+                            }}
+                            onTimeUpdate={(e) => {
+                              drawTrackOverlay(track.camera_key, e.currentTarget.currentTime);
+                            }}
+                            onSeeked={(e) => {
+                              drawTrackOverlay(track.camera_key, e.currentTarget.currentTime);
                             }}
                             onEnded={() => {
                               if (isMaster) setPlaying(false);
                             }}
                           />
+                          <canvas
+                            ref={(el) => {
+                              if (el) {
+                                overlayCanvasRefs.current.set(track.camera_key, el);
+                              } else {
+                                overlayCanvasRefs.current.delete(track.camera_key);
+                              }
+                            }}
+                            className="match-video-overlay"
+                            aria-hidden="true"
+                          />
                         </div>
                       ) : (
                         <div className="match-video-fallback">
-                          <span className="badge badge-neutral mono">
-                            {track.codec || 'non-browser track'}
-                          </span>
-                          <p className="field-hint">
-                            Browser video preview unavailable for this track codec (
-                            {track.frames_written} frames captured). Synchronized telemetry
-                            timeline &amp; scrubbing remain active below.
-                          </p>
-                          {resolvedUrl && (
-                            <a
-                              className="btn btn-compact"
-                              href={resolvedUrl}
-                              download={track.filename || `${track.camera_key}.bin`}
-                            >
-                              <IconDownload size={13} />
-                              <span>Download Raw Track</span>
-                            </a>
-                          )}
+                          <canvas
+                            ref={(el) => {
+                              if (el) {
+                                overlayCanvasRefs.current.set(track.camera_key, el);
+                              } else {
+                                overlayCanvasRefs.current.delete(track.camera_key);
+                              }
+                            }}
+                            className="match-video-overlay"
+                            aria-hidden="true"
+                          />
+                          <div className="match-video-fallback-body">
+                            <span className="badge badge-neutral mono">
+                              {track.codec || 'non-browser track'}
+                            </span>
+                            <p className="field-hint">
+                              Browser video preview unavailable for this track codec (
+                              {track.frames_written} frames captured). Synchronized
+                              detection overlays &amp; telemetry timeline remain active.
+                            </p>
+                            {resolvedUrl && (
+                              <a
+                                className="btn btn-compact"
+                                href={resolvedUrl}
+                                download={track.filename || `${track.camera_key}.bin`}
+                              >
+                                <IconDownload size={13} />
+                                <span>Download Raw Track</span>
+                              </a>
+                            )}
+                          </div>
                         </div>
                       )}
                     </div>
@@ -1500,6 +1773,114 @@ export const MatchPlaybackView = memo(function MatchPlaybackView({
                     </button>
                   ))}
                 </div>
+              </div>
+
+              {/* Zero-Shift Frame-Synced Detection Overlay Toggles */}
+              <div
+                className="match-overlay-bar"
+                role="group"
+                aria-label="Playback detection overlay toggles"
+              >
+                <div className="match-overlay-chips">
+                  <label className="check-label overlay-toggle-chip match-overlay-chip">
+                    <input
+                      name="match_overlay_enabled"
+                      type="checkbox"
+                      checked={overlayOpts.enabled}
+                      onChange={(e) =>
+                        setOverlayOpts((prev) => ({
+                          ...prev,
+                          enabled: e.target.checked,
+                        }))
+                      }
+                    />
+                    <span>Overlays</span>
+                  </label>
+                  <label className="check-label overlay-toggle-chip match-overlay-chip">
+                    <input
+                      name="match_overlay_quads"
+                      type="checkbox"
+                      checked={overlayOpts.showQuads}
+                      disabled={!overlayOpts.enabled}
+                      onChange={(e) =>
+                        setOverlayOpts((prev) => ({
+                          ...prev,
+                          showQuads: e.target.checked,
+                        }))
+                      }
+                    />
+                    <span>Quads</span>
+                  </label>
+                  <label className="check-label overlay-toggle-chip match-overlay-chip">
+                    <input
+                      name="match_overlay_ids"
+                      type="checkbox"
+                      checked={overlayOpts.showIds}
+                      disabled={!overlayOpts.enabled}
+                      onChange={(e) =>
+                        setOverlayOpts((prev) => ({
+                          ...prev,
+                          showIds: e.target.checked,
+                        }))
+                      }
+                    />
+                    <span>IDs</span>
+                  </label>
+                  <label className="check-label overlay-toggle-chip match-overlay-chip">
+                    <input
+                      name="match_overlay_rejected"
+                      type="checkbox"
+                      checked={overlayOpts.showRejected}
+                      disabled={!overlayOpts.enabled}
+                      onChange={(e) =>
+                        setOverlayOpts((prev) => ({
+                          ...prev,
+                          showRejected: e.target.checked,
+                        }))
+                      }
+                    />
+                    <span>Rejected</span>
+                  </label>
+                  <label className="check-label overlay-toggle-chip match-overlay-chip">
+                    <input
+                      name="match_overlay_corners"
+                      type="checkbox"
+                      checked={overlayOpts.showCorners}
+                      disabled={!overlayOpts.enabled}
+                      onChange={(e) =>
+                        setOverlayOpts((prev) => ({
+                          ...prev,
+                          showCorners: e.target.checked,
+                        }))
+                      }
+                    />
+                    <span>Corners</span>
+                  </label>
+                  <label className="check-label overlay-toggle-chip match-overlay-chip">
+                    <input
+                      name="match_overlay_objects"
+                      type="checkbox"
+                      checked={overlayOpts.showObjects}
+                      disabled={!overlayOpts.enabled}
+                      onChange={(e) =>
+                        setOverlayOpts((prev) => ({
+                          ...prev,
+                          showObjects: e.target.checked,
+                        }))
+                      }
+                    />
+                    <span>Objects</span>
+                  </label>
+                </div>
+                <span className="field-hint mono match-overlay-status">
+                  {loadingOverlays
+                    ? 'Loading overlays…'
+                    : hasAnyLoadedOverlays
+                      ? overlayOpts.enabled
+                        ? 'Overlays synced'
+                        : 'Overlays hidden'
+                      : 'No overlays recorded'}
+                </span>
               </div>
 
               {/* Master Scrubber with Phase Segments & Clickable Event Markers */}

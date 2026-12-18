@@ -217,6 +217,8 @@ nlohmann::json MatchManifest::ToJson() const {
       {"fms", fms.ToJson()},
       {"has_telemetry", has_telemetry},
       {"telemetry_samples", telemetry_samples},
+      {"has_overlays", has_overlays},
+      {"overlay_frames", overlay_frames},
       {"event_counts", event_counts.ToJson()},
       {"tracks", std::move(tracks_arr)},
   };
@@ -279,6 +281,13 @@ std::optional<MatchManifest> MatchManifest::FromJson(const nlohmann::json& j) {
     const int64_t v = j["telemetry_samples"].get<int64_t>();
     if (v >= 0) m.telemetry_samples = static_cast<uint64_t>(v);
   }
+  if (j.contains("has_overlays") && j["has_overlays"].is_boolean()) {
+    m.has_overlays = j["has_overlays"].get<bool>();
+  }
+  if (j.contains("overlay_frames") && j["overlay_frames"].is_number_integer()) {
+    const int64_t v = j["overlay_frames"].get<int64_t>();
+    if (v >= 0) m.overlay_frames = static_cast<uint64_t>(v);
+  }
   if (j.contains("event_counts") && j["event_counts"].is_object()) {
     m.event_counts = MatchEventCounts::FromJson(j["event_counts"]);
   }
@@ -291,6 +300,68 @@ std::optional<MatchManifest> MatchManifest::FromJson(const nlohmann::json& j) {
     }
   }
   return m;
+}
+
+MatchFrameOverlay ExtractMatchFrameOverlay(const FrameResult& result) {
+  MatchFrameOverlay out;
+  out.width = result.width;
+  out.height = result.height;
+  out.pose_trust = result.pose_trust;
+  out.high_ambiguity_warning = result.high_ambiguity_warning;
+
+  out.tags.reserve(result.tags.size());
+  for (const auto& td : result.tags) {
+    bool corners_finite = true;
+    for (const auto& c : td.corners_px) {
+      if (!std::isfinite(c[0]) || !std::isfinite(c[1])) {
+        corners_finite = false;
+        break;
+      }
+    }
+    if (!corners_finite) continue;
+
+    MatchOverlayTag tag;
+    tag.id = td.tag_id;
+    tag.corners = td.corners_px;
+    if (std::isfinite(td.center_px[0]) && std::isfinite(td.center_px[1])) {
+      tag.center = td.center_px;
+    } else {
+      tag.center = {
+          0.25 * (td.corners_px[0][0] + td.corners_px[1][0] +
+                  td.corners_px[2][0] + td.corners_px[3][0]),
+          0.25 * (td.corners_px[0][1] + td.corners_px[1][1] +
+                  td.corners_px[2][1] + td.corners_px[3][1]),
+      };
+    }
+    tag.valid = td.valid;
+    tag.rejected_reason = td.reject_reason;
+    tag.decision_margin = SafeFiniteDouble(td.decision_margin);
+    tag.distance_m = SafeFiniteDouble(td.range_m);
+    tag.reproj_error_px = SafeFiniteDouble(td.reprojection_error_px);
+    out.tags.push_back(std::move(tag));
+  }
+
+  out.objects.reserve(result.objects.size());
+  for (const auto& obj : result.objects) {
+    const double x = obj.bbox_px[0];
+    const double y = obj.bbox_px[1];
+    const double w = obj.bbox_px[2];
+    const double h = obj.bbox_px[3];
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) ||
+        !std::isfinite(h) || w < 0.0 || h < 0.0) {
+      continue;
+    }
+    MatchOverlayObject mo;
+    mo.label = obj.label;
+    mo.class_id = obj.id;
+    mo.confidence = SafeFiniteDouble(obj.confidence);
+    mo.x_min = x;
+    mo.y_min = y;
+    mo.x_max = x + w;
+    mo.y_max = y + h;
+    out.objects.push_back(std::move(mo));
+  }
+  return out;
 }
 
 nlohmann::json MatchRecordingStatus::ToJson() const {
@@ -570,7 +641,8 @@ void MatchVideoRecorder::Stop() {
 
 void MatchVideoRecorder::SubmitFrame(std::string_view camera_key,
                                      std::string_view camera_name,
-                                     std::shared_ptr<const Frame> frame) {
+                                     std::shared_ptr<const Frame> frame,
+                                     std::optional<MatchFrameOverlay> overlay) {
   // Lock-free fast path when no match is actively recording.
   if (!active_.load(std::memory_order_acquire)) return;
   if (!frame || !frame->holds_image() || camera_key.empty()) return;
@@ -613,6 +685,7 @@ void MatchVideoRecorder::SubmitFrame(std::string_view camera_key,
   item.camera_key = key_str;
   item.camera_name = std::string(camera_name.empty() ? camera_key : camera_name);
   item.frame = std::move(frame);
+  item.overlay = std::move(overlay);
   item.timestamp_ns = frame_ts_ns;
   q.push_back(std::move(item));
   queue_cv_.notify_one();
@@ -1198,6 +1271,95 @@ bool MatchVideoRecorder::ReadTelemetry(std::string_view match_id,
   return true;
 }
 
+bool MatchVideoRecorder::ReadOverlays(std::string_view match_id,
+                                      nlohmann::json* out_cameras_obj,
+                                      std::string* error) const {
+  if (!out_cameras_obj) return false;
+  if (!IsValidMatchId(match_id)) {
+    if (error) *error = "invalid match_id";
+    return false;
+  }
+
+  std::filesystem::path overlays_path;
+  {
+    std::lock_guard dlock(disk_mu_);
+    const auto match_dir = matches_dir_ / std::string(match_id);
+    std::error_code ec;
+    const auto st = std::filesystem::symlink_status(match_dir, ec);
+    if (ec || !std::filesystem::is_directory(st)) {
+      if (error) *error = "match not found";
+      return false;
+    }
+    overlays_path = match_dir / "overlays.jsonl";
+    const auto ost = std::filesystem::symlink_status(overlays_path, ec);
+    if (ec || !std::filesystem::exists(ost)) {
+      *out_cameras_obj = nlohmann::json::object();
+      return true;
+    }
+    if (std::filesystem::is_symlink(ost) ||
+        !std::filesystem::is_regular_file(ost)) {
+      if (error) *error = "invalid overlays.jsonl";
+      return false;
+    }
+  }
+
+  std::ifstream in(overlays_path);
+  if (!in.is_open()) {
+    if (error) *error = "failed to open overlays.jsonl";
+    return false;
+  }
+
+  std::map<std::string, std::vector<std::pair<double, nlohmann::json>>> by_cam;
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.empty()) continue;
+    // Tolerate a truncated/corrupt final line written mid-power-cut.
+    auto parsed =
+        nlohmann::json::parse(line, /*cb=*/nullptr, /*allow_exceptions=*/false);
+    if (parsed.is_discarded() || !parsed.is_object()) continue;
+    if (!parsed.contains("camera_key") || !parsed["camera_key"].is_string()) {
+      continue;
+    }
+    if (!parsed.contains("t_s") || !parsed["t_s"].is_number()) {
+      continue;
+    }
+    const double t_s = parsed["t_s"].get<double>();
+    if (!std::isfinite(t_s)) continue;
+    const std::string cam_key = parsed["camera_key"].get<std::string>();
+    if (cam_key.empty()) continue;
+
+    nlohmann::json frame_entry = {
+        {"t_s", t_s},
+        {"width", parsed.value("width", 0u)},
+        {"height", parsed.value("height", 0u)},
+        {"pose_trust", parsed.value("pose_trust", std::string("invalid"))},
+        {"high_ambiguity_warning",
+         parsed.value("high_ambiguity_warning", false)},
+        {"tags", (parsed.contains("tags") && parsed["tags"].is_array())
+                     ? std::move(parsed["tags"])
+                     : nlohmann::json::array()},
+        {"objects", (parsed.contains("objects") && parsed["objects"].is_array())
+                        ? std::move(parsed["objects"])
+                        : nlohmann::json::array()},
+    };
+    by_cam[cam_key].emplace_back(t_s, std::move(frame_entry));
+  }
+
+  nlohmann::json cameras_obj = nlohmann::json::object();
+  for (auto& [cam_key, frames] : by_cam) {
+    std::stable_sort(
+        frames.begin(), frames.end(),
+        [](const auto& a, const auto& b) { return a.first < b.first; });
+    nlohmann::json arr = nlohmann::json::array();
+    for (auto& [_, entry] : frames) {
+      arr.push_back(std::move(entry));
+    }
+    cameras_obj[cam_key] = std::move(arr);
+  }
+  *out_cameras_obj = std::move(cameras_obj);
+  return true;
+}
+
 std::optional<std::filesystem::path> MatchVideoRecorder::ResolveVideoFilePath(
     std::string_view match_id, std::string_view filename) const {
   if (!IsValidMatchId(match_id) || !IsValidMatchTrackFilename(filename)) {
@@ -1401,6 +1563,9 @@ void MatchVideoRecorder::WorkerLoop() {
           if (worker_session_->telemetry_file) {
             std::fflush(worker_session_->telemetry_file);
           }
+          if (worker_session_->overlays_file) {
+            std::fflush(worker_session_->overlays_file);
+          }
           FlushActiveManifestOnWorker(/*force_sync=*/true);
         }
         if (cmd.done_promise) {
@@ -1477,6 +1642,7 @@ bool MatchVideoRecorder::HandleStartOnWorker(const ControlCommand& cmd,
   sess.start_ns = cmd.timestamp_ns;
   sess.wall_start_ns = steady_now_ns();
   sess.last_telemetry_flush_ns = cmd.timestamp_ns;
+  sess.last_overlays_flush_ns = cmd.timestamp_ns;
   sess.last_manifest_flush_ns = cmd.timestamp_ns;
   if (sess.config.record_telemetry) {
     const auto tel_path = match_dir / "telemetry.jsonl";
@@ -1580,6 +1746,80 @@ void MatchVideoRecorder::HandleFrameOnWorker(const PendingFrame& item) {
   } else {
     track.meta.frames_written = track.writer->frames_written();
     track.meta.bytes_written = track.writer->bytes_written();
+
+    if (sess.config.record_telemetry && item.overlay.has_value()) {
+      if (sess.overlays_file == nullptr) {
+        const auto ov_path = sess.match_dir / "overlays.jsonl";
+        sess.overlays_file = std::fopen(ov_path.string().c_str(), "wb");
+      }
+      if (sess.overlays_file != nullptr) {
+        const auto& ov = *item.overlay;
+        nlohmann::json tags_arr = nlohmann::json::array();
+        for (const auto& t : ov.tags) {
+          tags_arr.push_back({
+              {"id", t.id},
+              {"corners",
+               {
+                   {SafeFiniteDouble(t.corners[0][0]),
+                    SafeFiniteDouble(t.corners[0][1])},
+                   {SafeFiniteDouble(t.corners[1][0]),
+                    SafeFiniteDouble(t.corners[1][1])},
+                   {SafeFiniteDouble(t.corners[2][0]),
+                    SafeFiniteDouble(t.corners[2][1])},
+                   {SafeFiniteDouble(t.corners[3][0]),
+                    SafeFiniteDouble(t.corners[3][1])},
+               }},
+              {"center",
+               {SafeFiniteDouble(t.center[0]), SafeFiniteDouble(t.center[1])}},
+              {"valid", t.valid},
+              {"rejected_reason", t.rejected_reason},
+              {"decision_margin", SafeFiniteDouble(t.decision_margin)},
+              {"distance_m", SafeFiniteDouble(t.distance_m)},
+              {"reproj_error_px", SafeFiniteDouble(t.reproj_error_px)},
+          });
+        }
+        nlohmann::json objs_arr = nlohmann::json::array();
+        for (const auto& o : ov.objects) {
+          objs_arr.push_back({
+              {"label", o.label},
+              {"class_id", o.class_id},
+              {"confidence", SafeFiniteDouble(o.confidence)},
+              {"x_min", SafeFiniteDouble(o.x_min)},
+              {"y_min", SafeFiniteDouble(o.y_min)},
+              {"x_max", SafeFiniteDouble(o.x_max)},
+              {"y_max", SafeFiniteDouble(o.y_max)},
+          });
+        }
+        const uint32_t ov_w = ov.width > 0 ? ov.width : item.frame->width();
+        const uint32_t ov_h = ov.height > 0 ? ov.height : item.frame->height();
+        const nlohmann::json ov_line = {
+            {"camera_key", item.camera_key},
+            {"t_s", SafeFiniteDouble(pts_s)},
+            {"width", ov_w},
+            {"height", ov_h},
+            {"pose_trust", ov.pose_trust},
+            {"high_ambiguity_warning", ov.high_ambiguity_warning},
+            {"tags", std::move(tags_arr)},
+            {"objects", std::move(objs_arr)},
+        };
+        const std::string line = ov_line.dump() + "\n";
+        if (std::fwrite(line.data(), 1, line.size(), sess.overlays_file) ==
+            line.size()) {
+          sess.manifest.has_overlays = true;
+          sess.manifest.overlay_frames += 1;
+          sess.overlays_since_flush += 1;
+          const int64_t flush_ov_ns = static_cast<int64_t>(std::llround(
+              kMatchTelemetryFlushIntervalS * static_cast<double>(kNsPerS)));
+          if (sess.overlays_since_flush >= kMatchOverlayFlushLineStride ||
+              (item.timestamp_ns - sess.last_overlays_flush_ns >=
+               flush_ov_ns)) {
+            std::fflush(sess.overlays_file);
+            sess.last_overlays_flush_ns = item.timestamp_ns;
+            sess.overlays_since_flush = 0;
+          }
+        }
+      }
+    }
   }
 
   if (item.timestamp_ns > sess.start_ns) {
@@ -1786,6 +2026,11 @@ bool MatchVideoRecorder::HandleStopOnWorker(const ControlCommand& cmd,
     std::fflush(sess.telemetry_file);
     std::fclose(sess.telemetry_file);
     sess.telemetry_file = nullptr;
+  }
+  if (sess.overlays_file != nullptr) {
+    std::fflush(sess.overlays_file);
+    std::fclose(sess.overlays_file);
+    sess.overlays_file = nullptr;
   }
 
   sess.manifest.status = "complete";
@@ -2071,6 +2316,9 @@ std::optional<MatchManifest> MatchVideoRecorder::LoadManifestFromDisk(
     const auto tel_path = match_dir / "telemetry.jsonl";
     const auto tel_st = std::filesystem::symlink_status(tel_path, ec);
     manifest->has_telemetry = (!ec && std::filesystem::is_regular_file(tel_st));
+    const auto ov_path = match_dir / "overlays.jsonl";
+    const auto ov_st = std::filesystem::symlink_status(ov_path, ec);
+    manifest->has_overlays = (!ec && std::filesystem::is_regular_file(ov_st));
     manifest->total_bytes = DirectorySizeBytes(match_dir);
   }
   return manifest;

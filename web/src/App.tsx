@@ -521,6 +521,10 @@ export function App() {
     (matchId: string) => store.getMatchTelemetry(matchId),
     [store],
   );
+  const getMatchOverlays = useCallback(
+    (matchId: string) => store.getMatchOverlays(matchId),
+    [store],
+  );
   const handleStartMatchRecording = useCallback(
     async (label?: string) => {
       const res = await store.startMatchRecording(label);
@@ -700,6 +704,7 @@ export function App() {
             matchRecording={snapshot.match_recording}
             listMatches={listMatches}
             getMatchTelemetry={getMatchTelemetry}
+            getMatchOverlays={getMatchOverlays}
             startMatchRecording={handleStartMatchRecording}
             stopMatchRecording={handleStopMatchRecording}
             updateMatchRecordingConfig={handleUpdateMatchRecordingConfig}

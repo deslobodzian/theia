@@ -95,6 +95,7 @@ import {
   normalizeField3dState,
   normalizeFmsState,
   normalizeMatchListResponse,
+  normalizeMatchOverlaysResponse,
   normalizeMatchRecordingConfig,
   normalizeMatchRecordingStatus,
   normalizeMatchTelemetryResponse,
@@ -1321,5 +1322,46 @@ describe('decodeVis2Packet', () => {
     expect(tele.samples.map((s) => s.t_s)).toEqual([1.0, 5.0]);
     expect(tele.samples[0].cameras[0].pose_trust).toBe('invalid');
     expect(tele.samples[1].cameras[0].pose_trust).toBe('single_tag_rejected');
+
+    // Overlay normalizer filters non-finite entries, computes fallback centers, and sorts ascending
+    const overlays = normalizeMatchOverlaysResponse(
+      {
+        match_id: 'match_01',
+        cameras: {
+          cam0: [
+            null,
+            {t_s: -2},
+            {
+              t_s: 2.0,
+              width: 1280,
+              height: 720,
+              pose_trust: 'multi_tag',
+              tags: [
+                {
+                  id: 7,
+                  corners: [
+                    [100, 100],
+                    [200, 100],
+                    [200, 200],
+                    [100, 200],
+                  ],
+                  valid: true,
+                },
+              ],
+              objects: [
+                {label: 'coral', confidence: 1.5, x_min: 10, y_min: 20, x_max: 50, y_max: 60},
+                {label: 'bad', x_min: Number.NaN, y_min: 0, x_max: 10, y_max: 10},
+              ],
+            },
+            {t_s: 0.5, width: 1280, height: 720, tags: [], objects: []},
+          ],
+        },
+      },
+      'fallback',
+    );
+    expect(overlays.cameras.cam0.map((f) => f.t_s)).toEqual([0.5, 2.0]);
+    expect(overlays.cameras.cam0[1].tags[0].center).toEqual([150, 150]);
+    expect(overlays.cameras.cam0[1].objects).toHaveLength(1);
+    expect(overlays.cameras.cam0[1].objects[0].confidence).toBe(1);
   });
 });

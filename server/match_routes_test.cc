@@ -429,6 +429,78 @@ TEST(MatchRoutesIntegrationTest,
     EXPECT_TRUE(
         tel_json["samples"][0]["fusion"]["contributing_cameras"].is_array());
 
+    // 5b. GET /api/matches/<id>/overlays returns frame-synced AprilTag quads
+    //     aligned to [0, duration_s], plus 404/400/legacy empty-cameras checks.
+    EXPECT_EQ(stop_json["match"].value("has_overlays", false), true);
+    EXPECT_GT(stop_json["match"].value("overlay_frames", uint64_t{0}), 0u);
+    const double recorded_duration_s =
+        stop_json["match"].value("duration_s", 0.0);
+
+    const auto ov_resp =
+        DoHttp(port, "GET", "/api/matches/" + recorded_match_id + "/overlays");
+    ASSERT_EQ(ov_resp.status, 200) << ov_resp.body;
+    const auto ov_json = nlohmann::json::parse(ov_resp.body);
+    EXPECT_EQ(ov_json["match_id"], recorded_match_id);
+    ASSERT_TRUE(ov_json.contains("cameras"));
+    ASSERT_TRUE(ov_json["cameras"].is_object());
+    ASSERT_FALSE(ov_json["cameras"].empty());
+
+    bool saw_real_tag = false;
+    for (const auto& [cam_key, frames] : ov_json["cameras"].items()) {
+      (void)cam_key;
+      ASSERT_TRUE(frames.is_array());
+      ASSERT_FALSE(frames.empty());
+      double prev_t = -1.0;
+      for (const auto& f : frames) {
+        const double t_s = f.at("t_s").get<double>();
+        EXPECT_GE(t_s, 0.0);
+        EXPECT_LE(t_s, recorded_duration_s + 0.5);
+        EXPECT_GE(t_s, prev_t);
+        prev_t = t_s;
+        EXPECT_GT(f.at("width").get<uint32_t>(), 0u);
+        EXPECT_GT(f.at("height").get<uint32_t>(), 0u);
+        ASSERT_TRUE(f.at("tags").is_array());
+        ASSERT_TRUE(f.at("objects").is_array());
+        for (const auto& tag : f["tags"]) {
+          EXPECT_GE(tag.at("id").get<int32_t>(), 0);
+          ASSERT_TRUE(tag.at("corners").is_array());
+          ASSERT_EQ(tag["corners"].size(), 4u);
+          for (const auto& c : tag["corners"]) {
+            ASSERT_TRUE(c.is_array());
+            ASSERT_EQ(c.size(), 2u);
+            EXPECT_TRUE(std::isfinite(c[0].get<double>()));
+            EXPECT_TRUE(std::isfinite(c[1].get<double>()));
+          }
+          saw_real_tag = true;
+        }
+      }
+    }
+    EXPECT_TRUE(saw_real_tag)
+        << "Expected at least one AprilTag quad in live demo overlays";
+
+    EXPECT_EQ(
+        DoHttp(port, "GET", "/api/matches/nonexistent_match/overlays").status,
+        404);
+    EXPECT_EQ(
+        DoHttp(port, "GET", "/api/matches/..%2Fsecret/overlays").status, 400);
+
+    // Legacy match directory without overlays.jsonl returns 200 with cameras={}.
+    {
+      const auto legacy_dir = rec_dir / "matches" / "legacy_no_overlays";
+      std::filesystem::create_directories(legacy_dir);
+      std::ofstream mf(legacy_dir / "manifest.json", std::ios::trunc);
+      mf << R"({"match_id":"legacy_no_overlays","label":"Legacy","status":"complete","tracks":[]})";
+      mf.close();
+      const auto legacy_ov =
+          DoHttp(port, "GET", "/api/matches/legacy_no_overlays/overlays");
+      ASSERT_EQ(legacy_ov.status, 200) << legacy_ov.body;
+      const auto legacy_json = nlohmann::json::parse(legacy_ov.body);
+      EXPECT_EQ(legacy_json["match_id"], "legacy_no_overlays");
+      ASSERT_TRUE(legacy_json["cameras"].is_object());
+      EXPECT_TRUE(legacy_json["cameras"].empty());
+      std::filesystem::remove_all(legacy_dir);
+    }
+
     // 6. Chunked HTTP 200, HEAD, 206 (start-end, open-ended, suffix), and 416.
     recorded_video_path = rec_dir / "matches" / recorded_match_id /
                           recorded_filename;

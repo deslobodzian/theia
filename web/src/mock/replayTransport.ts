@@ -104,6 +104,8 @@ import {
   type MatchDeleteResponse,
   type MatchListResponse,
   type MatchManifest,
+  type MatchOverlayFrame,
+  type MatchOverlaysResponse,
   type MatchRecordingConfig,
   type MatchRecordingConfigPatch,
   type MatchRecordingStatus,
@@ -990,6 +992,7 @@ export class ReplayVisionTransport implements VisionTransport {
   private activeMatchStartMs = 0;
   private matchArchive: MatchManifest[] = [];
   private matchTelemetryById = new Map<string, MatchTelemetrySample[]>();
+  private matchOverlaysById = new Map<string, Record<string, MatchOverlayFrame[]>>();
   private matchSeqCounter = 1;
   private assetCatalog: CatalogAssetStatus[] = [
     {
@@ -1148,6 +1151,7 @@ export class ReplayVisionTransport implements VisionTransport {
     const sampleArchive = buildSampleReplayMatchArchive();
     this.matchArchive = sampleArchive.matches;
     this.matchTelemetryById = sampleArchive.telemetryById;
+    this.matchOverlaysById = sampleArchive.overlaysById;
   }
 
   private createInitialCameras(): InternalCam[] {
@@ -4216,6 +4220,31 @@ export class ReplayVisionTransport implements VisionTransport {
     };
   }
 
+  async getMatchOverlays(matchId: string): Promise<MatchOverlaysResponse> {
+    const found = this.matchArchive.find((m) => m.match_id === matchId);
+    if (!found) {
+      throw new TransportError(
+        HTTP_STATUS_NOT_FOUND,
+        `Unknown match recording "${matchId}".`,
+        false,
+      );
+    }
+    const rawCameras = this.matchOverlaysById.get(matchId) ?? {};
+    const cameras: Record<string, MatchOverlayFrame[]> = {};
+    for (const [camKey, frames] of Object.entries(rawCameras)) {
+      cameras[camKey] = frames.map((f) => ({
+        ...f,
+        tags: f.tags.map((t) => ({
+          ...t,
+          corners: t.corners.map((pt) => [pt[0], pt[1]] as [number, number]),
+          center: [t.center[0], t.center[1]] as [number, number],
+        })),
+        objects: f.objects.map((o) => ({...o})),
+      }));
+    }
+    return {match_id: matchId, cameras};
+  }
+
   async startMatchRecording(label?: string): Promise<MatchStartStopResponse> {
     if (this.matchActive) {
       throw new TransportError(
@@ -4250,6 +4279,10 @@ export class ReplayVisionTransport implements VisionTransport {
       fms: {...this.fmsState},
       has_telemetry: this.matchRecConfig.record_telemetry,
       telemetry_samples: 1,
+      has_overlays: this.matchRecConfig.record_telemetry,
+      overlay_frames: this.matchRecConfig.record_telemetry
+        ? this.cams.filter((c) => c.state.enabled).length
+        : 0,
       event_counts: {
         high_ambiguity: 0,
         single_tag_rejected: 0,
@@ -4310,6 +4343,52 @@ export class ReplayVisionTransport implements VisionTransport {
         events: [],
       },
     ]);
+    if (this.matchRecConfig.record_telemetry) {
+      const overlayCams: Record<string, MatchOverlayFrame[]> = {};
+      for (const c of this.cams) {
+        if (!c.state.enabled) continue;
+        const res = c.state.latest_result;
+        overlayCams[c.state.stable_key] = [
+          {
+            t_s: 0,
+            width: res?.width || c.state.negotiated_mode.width,
+            height: res?.height || c.state.negotiated_mode.height,
+            pose_trust: res?.pose_trust ?? 'invalid',
+            high_ambiguity_warning: Boolean(res?.high_ambiguity_warning),
+            tags: (res?.tags ?? []).map((t) => ({
+              id: t.tag_id,
+              corners:
+                t.corners_px.length >= 8
+                  ? [
+                      [t.corners_px[0], t.corners_px[1]],
+                      [t.corners_px[2], t.corners_px[3]],
+                      [t.corners_px[4], t.corners_px[5]],
+                      [t.corners_px[6], t.corners_px[7]],
+                    ]
+                  : [],
+              center: [t.center_px[0], t.center_px[1]],
+              valid: t.valid,
+              rejected_reason: t.reject_reason ?? '',
+              decision_margin: t.decision_margin,
+              distance_m: Number.isFinite(t.range_m) ? t.range_m : 0,
+              reproj_error_px: Number.isFinite(t.reprojection_error_px)
+                ? t.reprojection_error_px
+                : 0,
+            })),
+            objects: (res?.objects ?? []).map((o) => ({
+              label: o.label,
+              class_id: o.id,
+              confidence: o.confidence,
+              x_min: o.bbox_px[0],
+              y_min: o.bbox_px[1],
+              x_max: o.bbox_px[0] + o.bbox_px[2],
+              y_max: o.bbox_px[1] + o.bbox_px[3],
+            })),
+          },
+        ];
+      }
+      this.matchOverlaysById.set(matchId, overlayCams);
+    }
     const status = this.buildMatchRecordingStatus();
     this.emitSnapshot();
     return {
@@ -4393,6 +4472,7 @@ export class ReplayVisionTransport implements VisionTransport {
     }
     this.matchArchive.splice(idx, 1);
     this.matchTelemetryById.delete(matchId);
+    this.matchOverlaysById.delete(matchId);
     this.emitSnapshot();
     return {ok: true, deleted: matchId};
   }

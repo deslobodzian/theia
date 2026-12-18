@@ -518,7 +518,7 @@ bool HandleMatchHttpRoute(const MatchRouteContext& ctx) {
     return true;
   }
 
-  // Parse `/api/matches/<match_id>[/telemetry | /video/<filename>]`
+  // Parse `/api/matches/<match_id>[/telemetry | /overlays | /video/<filename>]`
   const std::string_view rest = ctx.path.substr(kMatchesPrefix.size());
   const size_t slash1 = rest.find('/');
   const std::string_view raw_id =
@@ -603,7 +603,25 @@ bool HandleMatchHttpRoute(const MatchRouteContext& ctx) {
     return true;
   }
 
-  // 8. GET / HEAD /api/matches/<match_id>/video/<filename>
+  // 8. GET /api/matches/<match_id>/overlays
+  if (tail == "overlays" && ctx.method == "GET") {
+    nlohmann::json cameras = nlohmann::json::object();
+    std::string err;
+    if (!ctx.recorder->ReadOverlays(match_id, &cameras, &err)) {
+      const bool not_found = (err == "match not found");
+      send_json(not_found ? kHttpNotFound : kHttpBadRequest,
+                {{"error", err.empty() ? "failed reading match overlays"
+                                       : err}});
+      return true;
+    }
+    send_json(kHttpOk, {
+                           {"match_id", match_id},
+                           {"cameras", std::move(cameras)},
+                       });
+    return true;
+  }
+
+  // 9. GET / HEAD /api/matches/<match_id>/video/<filename>
   constexpr std::string_view kVideoPrefix = "video/";
   if (tail.rfind(kVideoPrefix, 0) == 0 &&
       (ctx.method == "GET" || ctx.method == "HEAD")) {

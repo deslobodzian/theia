@@ -10,6 +10,7 @@ import {
   normalizeField3dState,
   normalizeMatchListResponse,
   normalizeMatchManifest,
+  normalizeMatchOverlaysResponse,
   normalizeMatchRecordingStatus,
   normalizeMatchTelemetryResponse,
   normalizeMlCapabilities,
@@ -35,6 +36,7 @@ import {
   type MatchDeleteResponse,
   type MatchListResponse,
   type MatchManifest,
+  type MatchOverlaysResponse,
   type MatchRecordingConfigPatch,
   type MatchStartStopResponse,
   type MatchTelemetryResponse,
@@ -166,6 +168,7 @@ export interface VisionTransport {
   listMatches?(): Promise<MatchListResponse>;
   getMatch?(matchId: string): Promise<MatchManifest>;
   getMatchTelemetry?(matchId: string): Promise<MatchTelemetryResponse>;
+  getMatchOverlays?(matchId: string): Promise<MatchOverlaysResponse>;
   startMatchRecording?(label?: string): Promise<MatchStartStopResponse>;
   stopMatchRecording?(): Promise<MatchStartStopResponse>;
   updateMatchRecordingConfig?(patch: MatchRecordingConfigPatch): Promise<AppSnapshot>;
@@ -896,6 +899,20 @@ export class LiveVisionTransport implements VisionTransport {
       `/api/matches/${encodeURIComponent(trimmed)}/telemetry`,
     );
     return normalizeMatchTelemetryResponse(raw, trimmed);
+  }
+
+  async getMatchOverlays(matchId: string): Promise<MatchOverlaysResponse> {
+    const trimmed = matchId.trim();
+    if (!trimmed) {
+      throw new TransportError(HTTP_STATUS_BAD_REQUEST, 'Match ID cannot be empty.', false);
+    }
+    const raw = await this.requestJson<unknown>(
+      'GET',
+      `/api/matches/${encodeURIComponent(trimmed)}/overlays`,
+      undefined,
+      {timeoutMs: LONG_REQUEST_TIMEOUT_MS},
+    );
+    return normalizeMatchOverlaysResponse(raw, trimmed);
   }
 
   private normalizeStartStopResponse(raw: unknown): MatchStartStopResponse {

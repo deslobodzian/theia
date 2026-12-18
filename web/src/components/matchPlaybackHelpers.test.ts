@@ -9,10 +9,12 @@ import {
 } from '../types';
 import {
   buildMatchVideoElementKey,
+  computeContainedVideoRect,
   computeFrameStepSeconds,
   extractEventMarkers,
   extractPhaseSegments,
   findNextEventTime,
+  findOverlayFrameAtTime,
   findTelemetrySampleAtTime,
   formatFmsBadge,
   formatMatchBytes,
@@ -20,6 +22,7 @@ import {
   formatMatchStartedUtc,
   formatMatchStatusBadge,
   formatMatchTriggerStatus,
+  shouldFetchMatchOverlays,
   shouldFetchMatchTelemetry,
   validateMatchRecordingConfigDraft,
 } from './matchPlaybackHelpers';
@@ -310,5 +313,77 @@ describe('matchPlaybackHelpers', () => {
     expect(recKey).toBe('m1:recording:cam-front');
     expect(doneKey).toBe('m1:complete:cam-front');
     expect(recKey).not.toBe(doneKey);
+  });
+
+  it('finds nearest overlay frame within tolerance, computes contained video rects, and guards overlay re-fetch transitions', () => {
+    const mkFrame = (tS: number) => ({
+      t_s: tS,
+      width: 1280,
+      height: 720,
+      pose_trust: 'multi_tag',
+      high_ambiguity_warning: false,
+      tags: [],
+      objects: [],
+    });
+    const frames = [mkFrame(1.0), mkFrame(1.1), mkFrame(5.0)];
+    expect(findOverlayFrameAtTime([], 1.0)).toBeNull();
+    expect(findOverlayFrameAtTime(frames, Number.NaN)).toBeNull();
+    expect(findOverlayFrameAtTime(frames, 0.5)).toBeNull(); // > 0.25s before first
+    expect(findOverlayFrameAtTime(frames, 0.85)?.t_s).toBe(1.0); // within 0.25s
+    expect(findOverlayFrameAtTime(frames, 1.08)?.t_s).toBe(1.1); // closer to 1.1 than 1.0
+    expect(findOverlayFrameAtTime(frames, 3.0)).toBeNull(); // gap > 0.25s clears stale quads
+    expect(findOverlayFrameAtTime(frames, 5.2)?.t_s).toBe(5.0);
+    expect(findOverlayFrameAtTime(frames, 5.4)).toBeNull();
+
+    // Exact 16:9 fit, 4:3 pillarbox inside 16:9, and 21:9 letterbox inside 16:9
+    expect(computeContainedVideoRect(640, 360, 1280, 720)).toEqual({
+      x: 0,
+      y: 0,
+      w: 640,
+      h: 360,
+    });
+    expect(computeContainedVideoRect(800, 450, 640, 480)).toEqual({
+      x: 100,
+      y: 0,
+      w: 600,
+      h: 450,
+    });
+    const letterbox = computeContainedVideoRect(800, 450, 1600, 450);
+    expect(letterbox.x).toBe(0);
+    expect(letterbox.w).toBe(800);
+    expect(letterbox.h).toBe(225);
+    expect(letterbox.y).toBe(112.5);
+    expect(computeContainedVideoRect(0, 0, 1280, 720)).toEqual({x: 0, y: 0, w: 0, h: 0});
+
+    // Status-aware overlay re-fetch semantics (recording -> complete, no loop on recovered truncation)
+    const recEmptyCache = {
+      cameras: {},
+      status: 'recording' as const,
+      fetchedForManifestCount: 0,
+      cachedFrameCount: 0,
+    };
+    expect(
+      shouldFetchMatchOverlays(
+        {match_id: 'm1', status: 'complete', has_overlays: true, overlay_frames: 90},
+        recEmptyCache,
+      ),
+    ).toBe(true);
+    expect(
+      shouldFetchMatchOverlays(
+        {match_id: 'm1', status: 'complete', has_overlays: false, overlay_frames: 0},
+        undefined,
+      ),
+    ).toBe(false);
+    expect(
+      shouldFetchMatchOverlays(
+        {match_id: 'm1', status: 'recovered', has_overlays: true, overlay_frames: 10},
+        {
+          cameras: {c0: [mkFrame(0), mkFrame(1)]},
+          status: 'recovered',
+          fetchedForManifestCount: 10,
+          cachedFrameCount: 2,
+        },
+      ),
+    ).toBe(false);
   });
 });

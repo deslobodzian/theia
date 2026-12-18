@@ -4,6 +4,8 @@ import type {
   FmsState,
   MatchListResponse,
   MatchManifest,
+  MatchOverlayFrame,
+  MatchOverlaysResponse,
   MatchRecordingConfigPatch,
   MatchRecordingStatus,
   MatchStartStopResponse,
@@ -31,8 +33,10 @@ interface RecordingsViewProps {
   matchRecording?: MatchRecordingStatus;
   initialMatches?: MatchManifest[];
   initialTelemetryByMatchId?: Record<string, MatchTelemetrySample[]>;
+  initialOverlaysByMatchId?: Record<string, Record<string, MatchOverlayFrame[]>>;
   listMatches?: () => Promise<MatchListResponse | null>;
   getMatchTelemetry?: (matchId: string) => Promise<MatchTelemetryResponse | null>;
+  getMatchOverlays?: (matchId: string) => Promise<MatchOverlaysResponse | null>;
   startMatchRecording?: (label?: string) => Promise<MatchStartStopResponse | null>;
   stopMatchRecording?: () => Promise<MatchStartStopResponse | null>;
   updateMatchRecordingConfig?: (
@@ -91,6 +95,9 @@ const NOOP_LIST_MATCHES = async (): Promise<MatchListResponse | null> => ({
 const NOOP_GET_TELEMETRY = async (
   matchId: string,
 ): Promise<MatchTelemetryResponse | null> => ({match_id: matchId, samples: []});
+const NOOP_GET_OVERLAYS = async (
+  matchId: string,
+): Promise<MatchOverlaysResponse | null> => ({match_id: matchId, cameras: {}});
 const NOOP_START_STOP = async (): Promise<MatchStartStopResponse | null> => null;
 const NOOP_UPDATE_CONFIG = async (): Promise<AppSnapshot | null> => null;
 const NOOP_DELETE_MATCH = async (): Promise<boolean> => false;
@@ -109,8 +116,10 @@ export const RecordingsView = memo(function RecordingsView({
   matchRecording,
   initialMatches,
   initialTelemetryByMatchId,
+  initialOverlaysByMatchId,
   listMatches,
   getMatchTelemetry,
+  getMatchOverlays,
   startMatchRecording,
   stopMatchRecording,
   updateMatchRecordingConfig,
@@ -214,7 +223,9 @@ export const RecordingsView = memo(function RecordingsView({
             onClick={() => setMode('matches')}
           >
             <IconPlay size={14} />
-            <span>Match Videos</span>
+            <span className="recordings-tab-label">
+              Match Videos ({matchRecording?.match_count ?? initialMatches?.length ?? 0})
+            </span>
             {matchRecording?.active && (
               <span className="match-rec-pulse-dot" aria-label="Recording active" />
             )}
@@ -229,7 +240,9 @@ export const RecordingsView = memo(function RecordingsView({
             onClick={() => setMode('snapshots')}
           >
             <IconArchive size={14} />
-            <span>Frame Snapshots</span>
+            <span className="recordings-tab-label">
+              Frame Snapshots ({recordingSummary.frames_written ?? entries.length})
+            </span>
           </button>
         </div>
       </div>
@@ -242,8 +255,10 @@ export const RecordingsView = memo(function RecordingsView({
             disabled={disabled}
             initialMatches={initialMatches}
             initialTelemetryByMatchId={initialTelemetryByMatchId}
+            initialOverlaysByMatchId={initialOverlaysByMatchId}
             listMatches={listMatches ?? NOOP_LIST_MATCHES}
             getMatchTelemetry={getMatchTelemetry ?? NOOP_GET_TELEMETRY}
+            getMatchOverlays={getMatchOverlays ?? NOOP_GET_OVERLAYS}
             startMatchRecording={startMatchRecording ?? NOOP_START_STOP}
             stopMatchRecording={stopMatchRecording ?? NOOP_START_STOP}
             updateMatchRecordingConfig={

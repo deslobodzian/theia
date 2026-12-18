@@ -54,6 +54,37 @@ export function formatLinkUpdateAge(ageMs: number | null): string {
   return `last update ${roundedMs} ms ago`;
 }
 
+export interface RecordingsTabSummary {
+  matchCount: number;
+  snapshotCount: number;
+  totalCount: number;
+  recordingActive: boolean;
+  tooltip: string;
+}
+
+/**
+ * Computes the combined Recordings nav count (`match_count + frames_written`),
+ * breakdown tooltip, and active recording dot state from an AppSnapshot.
+ */
+export function computeRecordingsTabSummary(
+  snapshot: Pick<AppSnapshot, 'recording' | 'match_recording'> | null | undefined,
+): RecordingsTabSummary {
+  const rawMatches = snapshot?.match_recording?.match_count ?? 0;
+  const matchCount =
+    Number.isFinite(rawMatches) && rawMatches > 0 ? Math.trunc(rawMatches) : 0;
+  const rawSnaps = snapshot?.recording?.frames_written ?? 0;
+  const snapshotCount =
+    Number.isFinite(rawSnaps) && rawSnaps > 0 ? Math.trunc(rawSnaps) : 0;
+  const totalCount = matchCount + snapshotCount;
+  const recordingActive = Boolean(snapshot?.match_recording?.active);
+  const matchLabel = `${matchCount} match ${matchCount === 1 ? 'video' : 'videos'}`;
+  const snapLabel = `${snapshotCount} frame ${snapshotCount === 1 ? 'snapshot' : 'snapshots'}`;
+  const tooltip = recordingActive
+    ? `Recording match video · ${matchLabel} · ${snapLabel}`
+    : `${matchLabel} · ${snapLabel}`;
+  return {matchCount, snapshotCount, totalCount, recordingActive, tooltip};
+}
+
 export type ActivePage = 'overview' | 'camera' | 'field' | 'match' | 'recordings' | 'setup';
 
 export interface MatchLockAttemptResult {
@@ -373,6 +404,7 @@ export function TrustSafetyHeader({
   const issueCount =
     (snapshot?.config_warnings?.length ?? 0) + (ntIssue || talosIssue ? 1 : 0);
   const monitoring = activePage === 'match';
+  const recSummary = computeRecordingsTabSummary(snapshot);
   const lastUpdateAgeMs =
     transportMode === 'live' && lastUpdateLocalMs !== null
       ? Math.max(0, Math.round(performance.now() - lastUpdateLocalMs))
@@ -441,15 +473,22 @@ export function TrustSafetyHeader({
           </button>
           <button
             type="button"
-            className={`nav-btn ${activePage === 'recordings' ? 'nav-btn-active' : ''}`}
+            className={`nav-btn nav-btn-recordings ${activePage === 'recordings' ? 'nav-btn-active' : ''}`}
             aria-current={activePage === 'recordings' ? 'page' : undefined}
+            title={recSummary.tooltip}
             onClick={() => onSelectPage('recordings')}
           >
-            <IconArchive size={14} />
-            <span className="short-nav">Shots</span>
-            <span>
-              Recordings ({snapshot?.recording.frames_written ?? 0})
+            <span className="nav-rec-icon-wrap" aria-hidden="true">
+              <IconArchive size={14} />
+              {recSummary.recordingActive && <span className="nav-rec-dot" />}
             </span>
+            <span className="short-nav">Rec ({recSummary.totalCount})</span>
+            <span className="nav-recordings-label">
+              Recordings ({recSummary.totalCount})
+            </span>
+            {recSummary.recordingActive && (
+              <span className="visually-hidden">Match recording active</span>
+            )}
           </button>
           <button
             type="button"
@@ -464,33 +503,55 @@ export function TrustSafetyHeader({
         </nav>
 
         <div className="header-controls">
-          {monitoring ? (
-            unsaved && <StatusBadge severity="warn" label="Unsaved" />
-          ) : (
-            <button
-              type="button"
-              className={`btn-save ${unsaved ? 'btn-save-dirty' : 'btn-save-clean'}`}
-              aria-label="Save to Mac mini"
-              title={
-                unsaved
-                  ? 'Unsaved changes in RAM — click to Save to Mac mini'
-                  : 'All changes saved to Mac mini'
-              }
-              disabled={!snapshot || isLocked || saving || !unsaved}
-              onClick={() => void onSaveConfig()}
-            >
+          <div className="header-save-slot">
+            {monitoring ? (
               <span
-                className={`status-dot ${
-                  unsaved ? 'status-dot-warn status-dot-pulse' : 'status-dot-ok'
+                className={`header-save-status ${
+                  unsaved ? 'header-save-status-dirty' : 'header-save-status-clean'
                 }`}
-                aria-hidden="true"
-              />
-              {unsaved && <IconSave size={13} />}
-              <span className="trust-badge-persistence">
-                {saving ? 'Saving…' : unsaved ? 'Save' : 'Saved'}
+                role="status"
+                title={
+                  unsaved
+                    ? 'Unsaved changes in RAM — switch out of Match View to Save to Mac mini'
+                    : 'All changes saved to Mac mini'
+                }
+              >
+                <span
+                  className={`status-dot ${
+                    unsaved ? 'status-dot-warn status-dot-pulse' : 'status-dot-ok'
+                  }`}
+                  aria-hidden="true"
+                />
+                <span className="trust-badge-persistence">
+                  {unsaved ? 'Unsaved' : 'Saved'}
+                </span>
               </span>
-            </button>
-          )}
+            ) : (
+              <button
+                type="button"
+                className={`btn-save ${unsaved ? 'btn-save-dirty' : 'btn-save-clean'}`}
+                aria-label="Save to Mac mini"
+                title={
+                  unsaved
+                    ? 'Unsaved changes in RAM — click to Save to Mac mini'
+                    : 'All changes saved to Mac mini'
+                }
+                disabled={!snapshot || isLocked || saving || !unsaved}
+                onClick={() => void onSaveConfig()}
+              >
+                <span
+                  className={`status-dot ${
+                    unsaved ? 'status-dot-warn status-dot-pulse' : 'status-dot-ok'
+                  }`}
+                  aria-hidden="true"
+                />
+                {unsaved && <IconSave size={13} />}
+                <span className="trust-badge-persistence">
+                  {saving ? 'Saving…' : unsaved ? 'Save' : 'Saved'}
+                </span>
+              </button>
+            )}
+          </div>
 
           <button
             type="button"

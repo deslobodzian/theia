@@ -1364,8 +1364,46 @@ export interface MatchManifest {
   fms: FmsState;
   has_telemetry: boolean;
   telemetry_samples: number;
+  has_overlays?: boolean;
+  overlay_frames?: number;
   event_counts: MatchEventCounts;
   tracks: MatchTrackManifest[];
+}
+
+export interface MatchOverlayTag {
+  id: number;
+  corners: [number, number][];
+  center: [number, number];
+  valid: boolean;
+  rejected_reason: string;
+  decision_margin: number;
+  distance_m: number;
+  reproj_error_px: number;
+}
+
+export interface MatchOverlayObject {
+  label: string;
+  class_id: number;
+  confidence: number;
+  x_min: number;
+  y_min: number;
+  x_max: number;
+  y_max: number;
+}
+
+export interface MatchOverlayFrame {
+  t_s: number;
+  width: number;
+  height: number;
+  pose_trust: string;
+  high_ambiguity_warning: boolean;
+  tags: MatchOverlayTag[];
+  objects: MatchOverlayObject[];
+}
+
+export interface MatchOverlaysResponse {
+  match_id: string;
+  cameras: Record<string, MatchOverlayFrame[]>;
 }
 
 export interface MatchListResponse {
@@ -2452,6 +2490,8 @@ export function normalizeMatchManifest(raw: unknown): MatchManifest | null {
     fms: normalizeFmsState(raw.fms),
     has_telemetry: Boolean(raw.has_telemetry),
     telemetry_samples: Math.max(0, Math.trunc(finiteNumberOr(raw.telemetry_samples, 0))),
+    has_overlays: Boolean(raw.has_overlays),
+    overlay_frames: Math.max(0, Math.trunc(finiteNumberOr(raw.overlay_frames, 0))),
     event_counts: {
       high_ambiguity: Math.max(
         0,
@@ -2570,6 +2610,129 @@ export function normalizeMatchTelemetryResponse(
   }
   samples.sort((a, b) => a.t_s - b.t_s);
   return {match_id: matchId, samples};
+}
+
+export function normalizeMatchOverlaysResponse(
+  raw: unknown,
+  fallbackMatchId = '',
+): MatchOverlaysResponse {
+  if (!isPlainObject(raw)) {
+    return {match_id: fallbackMatchId, cameras: {}};
+  }
+  const matchId =
+    typeof raw.match_id === 'string' && raw.match_id.trim()
+      ? raw.match_id.trim()
+      : fallbackMatchId;
+  const cameras: Record<string, MatchOverlayFrame[]> = {};
+  if (!isPlainObject(raw.cameras)) {
+    return {match_id: matchId, cameras};
+  }
+  for (const [camKey, rawFrames] of Object.entries(raw.cameras)) {
+    if (!camKey || !Array.isArray(rawFrames)) continue;
+    const frames: MatchOverlayFrame[] = [];
+    for (const item of rawFrames) {
+      if (!isPlainObject(item)) continue;
+      const tS = finiteNumberOr(item.t_s, Number.NaN);
+      if (!Number.isFinite(tS) || tS < 0) continue;
+      const width = Math.max(0, Math.trunc(finiteNumberOr(item.width, 0)));
+      const height = Math.max(0, Math.trunc(finiteNumberOr(item.height, 0)));
+      const tags: MatchOverlayTag[] = [];
+      if (Array.isArray(item.tags)) {
+        for (const t of item.tags) {
+          if (!isPlainObject(t)) continue;
+          const id = Math.trunc(finiteNumberOr(t.id, Number.NaN));
+          if (!Number.isFinite(id)) continue;
+          const corners: [number, number][] = [];
+          if (Array.isArray(t.corners)) {
+            for (const pt of t.corners) {
+              if (
+                Array.isArray(pt) &&
+                pt.length >= 2 &&
+                typeof pt[0] === 'number' &&
+                typeof pt[1] === 'number' &&
+                Number.isFinite(pt[0]) &&
+                Number.isFinite(pt[1])
+              ) {
+                corners.push([pt[0], pt[1]]);
+              }
+            }
+          }
+          let center: [number, number] = [0, 0];
+          if (
+            Array.isArray(t.center) &&
+            t.center.length >= 2 &&
+            typeof t.center[0] === 'number' &&
+            typeof t.center[1] === 'number' &&
+            Number.isFinite(t.center[0]) &&
+            Number.isFinite(t.center[1])
+          ) {
+            center = [t.center[0], t.center[1]];
+          } else if (corners.length > 0) {
+            let sx = 0;
+            let sy = 0;
+            for (const [cx, cy] of corners) {
+              sx += cx;
+              sy += cy;
+            }
+            center = [sx / corners.length, sy / corners.length];
+          }
+          tags.push({
+            id,
+            corners,
+            center,
+            valid: Boolean(t.valid),
+            rejected_reason:
+              typeof t.rejected_reason === 'string' ? t.rejected_reason : '',
+            decision_margin: finiteNumberOr(t.decision_margin, 0),
+            distance_m: finiteNumberOr(t.distance_m, 0),
+            reproj_error_px: finiteNumberOr(t.reproj_error_px, 0),
+          });
+        }
+      }
+      const objects: MatchOverlayObject[] = [];
+      if (Array.isArray(item.objects)) {
+        for (const o of item.objects) {
+          if (!isPlainObject(o)) continue;
+          const xMin = finiteNumberOr(o.x_min, Number.NaN);
+          const yMin = finiteNumberOr(o.y_min, Number.NaN);
+          const xMax = finiteNumberOr(o.x_max, Number.NaN);
+          const yMax = finiteNumberOr(o.y_max, Number.NaN);
+          if (
+            !Number.isFinite(xMin) ||
+            !Number.isFinite(yMin) ||
+            !Number.isFinite(xMax) ||
+            !Number.isFinite(yMax)
+          ) {
+            continue;
+          }
+          objects.push({
+            label: typeof o.label === 'string' ? o.label : 'object',
+            class_id: Math.trunc(finiteNumberOr(o.class_id, 0)),
+            confidence: Math.max(0, Math.min(1, finiteNumberOr(o.confidence, 0))),
+            x_min: xMin,
+            y_min: yMin,
+            x_max: xMax,
+            y_max: yMax,
+          });
+        }
+      }
+      frames.push({
+        t_s: tS,
+        width,
+        height,
+        pose_trust:
+          typeof item.pose_trust === 'string' && item.pose_trust
+            ? item.pose_trust
+            : 'invalid',
+        high_ambiguity_warning: Boolean(item.high_ambiguity_warning),
+        tags,
+        objects,
+      });
+    }
+    frames.sort((a, b) => a.t_s - b.t_s);
+    cameras[camKey] = frames;
+  }
+  return {match_id: matchId, cameras};
 }
 
 export function normalizeSlamSummary(raw: unknown): SlamSummary | undefined {

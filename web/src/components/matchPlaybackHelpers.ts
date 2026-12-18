@@ -20,6 +20,7 @@ import {
   MATCH_REC_MIN_STOP_GRACE_S,
   MATCH_REC_MIN_TARGET_FPS,
   type FmsState,
+  type MatchOverlayFrame,
   type MatchRecordingConfig,
   type MatchRecordingStatus,
   type MatchRecordingTriggerMode,
@@ -32,6 +33,8 @@ export type PlaybackSpeed = (typeof PLAYBACK_SPEEDS)[number];
 
 /** Maximum allowed secondary camera drift before re-syncing to master playhead (80 ms). */
 export const VIDEO_SYNC_DRIFT_THRESHOLD_S = 0.08;
+/** Maximum allowed PTS gap between video playhead and nearest overlay frame before clearing (250 ms). */
+export const DEFAULT_OVERLAY_SYNC_TOLERANCE_S = 0.25;
 /** Coarse skip interval for -5s / +5s transport buttons (5 s). */
 export const TIMELINE_SKIP_SECONDS = 5;
 /** Minimum gap between rendered scrubber markers of the same event type (0.5 s). */
@@ -115,6 +118,125 @@ export interface MatchTelemetryCacheEntry {
   samples: MatchTelemetrySample[];
   status: MatchStatus;
   fetchedForManifestCount: number;
+}
+
+export interface MatchOverlayCacheEntry {
+  cameras: Record<string, MatchOverlayFrame[]>;
+  status: MatchStatus;
+  fetchedForManifestCount: number;
+  cachedFrameCount: number;
+}
+
+export interface ContainedVideoRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/**
+ * Computes the exact `object-fit: contain` letterbox/pillarbox rectangle mapping
+ * intrinsic video dimensions (`videoW × videoH`) inside a CSS stage (`stageW × stageH`).
+ */
+export function computeContainedVideoRect(
+  stageW: number,
+  stageH: number,
+  videoW: number,
+  videoH: number,
+): ContainedVideoRect {
+  if (!Number.isFinite(stageW) || !Number.isFinite(stageH) || stageW <= 0 || stageH <= 0) {
+    return {x: 0, y: 0, w: 0, h: 0};
+  }
+  if (!Number.isFinite(videoW) || !Number.isFinite(videoH) || videoW <= 0 || videoH <= 0) {
+    return {x: 0, y: 0, w: stageW, h: stageH};
+  }
+  const scale = Math.min(stageW / videoW, stageH / videoH);
+  const w = videoW * scale;
+  const h = videoH * scale;
+  return {
+    x: (stageW - w) * 0.5,
+    y: (stageH - h) * 0.5,
+    w,
+    h,
+  };
+}
+
+/**
+ * O(log N) binary search returning the nearest overlay frame to `timeS` within
+ * `maxLeadLagS` (default 250 ms), or `null` when no frame exists within tolerance
+ * so stale quads never stick across missing-frame gaps.
+ */
+export function findOverlayFrameAtTime(
+  frames: readonly MatchOverlayFrame[],
+  timeS: number,
+  maxLeadLagS = DEFAULT_OVERLAY_SYNC_TOLERANCE_S,
+): MatchOverlayFrame | null {
+  if (frames.length === 0 || !Number.isFinite(timeS)) return null;
+  const tol = Number.isFinite(maxLeadLagS) && maxLeadLagS >= 0 ? maxLeadLagS : 0;
+
+  if (timeS <= frames[0].t_s) {
+    return Math.abs(frames[0].t_s - timeS) <= tol ? frames[0] : null;
+  }
+  const lastIdx = frames.length - 1;
+  if (timeS >= frames[lastIdx].t_s) {
+    return Math.abs(frames[lastIdx].t_s - timeS) <= tol ? frames[lastIdx] : null;
+  }
+
+  let lo = 0;
+  let hi = lastIdx;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >>> 1;
+    if (frames[mid].t_s <= timeS) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  const before = frames[lo];
+  const after = frames[lo + 1];
+  const dBefore = Math.abs(timeS - before.t_s);
+  const dAfter = after ? Math.abs(after.t_s - timeS) : Number.POSITIVE_INFINITY;
+  const best = dAfter < dBefore ? after : before;
+  const bestDist = Math.min(dBefore, dAfter);
+  return bestDist <= tol ? best : null;
+}
+
+/**
+ * Returns true when the selected match needs an overlays fetch — mirroring
+ * `shouldFetchMatchTelemetry` so `'recording'` -> `'complete'`/`'recovered'`
+ * transitions and growing overlay counts cleanly refresh without looping.
+ */
+export function shouldFetchMatchOverlays(
+  match:
+    | {
+        match_id: string;
+        status: MatchStatus;
+        has_overlays?: boolean;
+        overlay_frames?: number;
+      }
+    | null
+    | undefined,
+  cacheEntry: MatchOverlayCacheEntry | undefined,
+): boolean {
+  if (!match) return false;
+  const hasOverlays = match.has_overlays;
+  const manifestCount = Math.max(0, Math.trunc(match.overlay_frames ?? 0));
+  if (hasOverlays === false && match.status !== 'recording') {
+    return false;
+  }
+  if (!cacheEntry) {
+    return hasOverlays !== false;
+  }
+  if (cacheEntry.status === 'recording' && match.status !== 'recording') {
+    return hasOverlays !== false;
+  }
+  if (
+    manifestCount > cacheEntry.cachedFrameCount &&
+    manifestCount > cacheEntry.fetchedForManifestCount
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /**

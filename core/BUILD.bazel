@@ -458,6 +458,7 @@ cc_library(
     srcs = ["match_recorder.cc"],
     hdrs = ["match_recorder.hpp"],
     deps = [
+        ":detector_hdr",
         ":fms_state",
         ":frame",
         ":persistence",
@@ -668,6 +669,7 @@ cc_test(
     size = "small",
     srcs = ["tests/match_recorder_test.cc"],
     deps = [
+        ":detector_hdr",
         ":fms_state",
         ":frame",
         ":match_recorder",

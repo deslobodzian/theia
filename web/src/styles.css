@@ -240,6 +240,10 @@
     box-sizing: border-box;
   }
 
+  html {
+    scrollbar-gutter: stable;
+  }
+
   html,
   body {
     margin: 0;
@@ -764,13 +768,12 @@
     min-inline-size: 0;
   }
 
-  /* Row 1 (42px): Brand + Primary Nav + Utility Cluster */
+  /* Row 1 (42px): Brand + Left-Anchored Primary Nav + Fixed-Geometry Utility Cluster */
   .header-top-row {
-    display: flex;
-    flex-wrap: nowrap;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
     align-items: center;
-    justify-content: space-between;
-    gap: var(--sp-3);
+    column-gap: var(--sp-3);
     min-block-size: 42px;
     padding: 0 var(--sp-4);
     border-block-end: 1px solid var(--border);
@@ -814,6 +817,7 @@
   .primary-nav {
     display: flex;
     align-items: stretch;
+    justify-content: flex-start;
     gap: 2px;
     overflow-x: auto;
     max-inline-size: 100%;
@@ -844,9 +848,9 @@
     color: var(--ink);
   }
 
+  /* Keep constant font-weight across inactive/active tabs so switching pages causes 0px width shift. */
   .nav-btn-active {
     color: var(--ink);
-    font-weight: 600;
   }
 
   .nav-btn-active::after {
@@ -862,37 +866,60 @@
     display: flex;
     flex-wrap: nowrap;
     align-items: center;
+    justify-self: end;
     gap: var(--sp-2);
     flex-shrink: 0;
     min-inline-size: 0;
   }
 
-  /* Compact Save Button in Row 1 */
-  .btn-save {
+  /* Fixed-geometry Save slot in Row 1 so Match View / Saved / Save / Saving… never shift controls */
+  .header-save-slot {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    inline-size: 104px;
+    block-size: 30px;
+    flex-shrink: 0;
+    contain: layout style;
+  }
+
+  /* Compact Save Button & Match View Read-Only Status in Row 1 */
+  .btn-save,
+  .header-save-status {
     display: inline-flex;
     align-items: center;
     justify-content: center;
     gap: 5px;
     flex-shrink: 0;
-    min-block-size: 30px;
-    padding: 0 10px;
+    inline-size: 100%;
+    block-size: 100%;
+    padding: 0 8px;
     border-radius: var(--control-radius);
     border: 1px solid transparent;
     font-size: var(--text-sm);
     font-weight: 500;
-    cursor: pointer;
     white-space: nowrap;
     font-variant-numeric: tabular-nums;
   }
 
-  .btn-save-clean {
+  .btn-save {
+    cursor: pointer;
+  }
+
+  .header-save-status {
+    cursor: default;
+  }
+
+  .btn-save-clean,
+  .header-save-status-clean {
     background-color: transparent;
     border-color: var(--border-strong);
     color: var(--ink-muted);
     cursor: default;
   }
 
-  .btn-save-dirty {
+  .btn-save-dirty,
+  .header-save-status-dirty {
     background-color: var(--warn-bg);
     border-color: color-mix(in srgb, var(--warn) 48%, transparent);
     color: var(--warn-ink);
@@ -964,14 +991,16 @@
     font-weight: 600;
   }
 
-  /* Match Lock Button */
+  /* Match Lock Button — fixed width covers both "Match Lock" and "MATCH LOCK: ON" without shifting neighbors */
   .match-lock-btn {
     display: inline-flex;
     align-items: center;
+    justify-content: center;
     gap: 6px;
     flex-shrink: 0;
-    min-block-size: 30px;
-    padding: 0 11px;
+    inline-size: 156px;
+    block-size: 30px;
+    padding: 0 9px;
     border-radius: var(--control-radius);
     border: 1px solid var(--border-strong);
     background-color: var(--surface-alt);
@@ -980,6 +1009,7 @@
     font-size: var(--text-sm);
     cursor: pointer;
     white-space: nowrap;
+    contain: layout style;
   }
 
   .match-lock-btn:hover:not(:disabled) {
@@ -1234,7 +1264,8 @@
       order: 1;
     }
 
-    .nav-btn > span:last-child {
+    .nav-btn > span:last-child,
+    .nav-recordings-label {
       display: none;
     }
 
@@ -1261,15 +1292,16 @@
 
   @media (max-width: 960px) {
     .header-top-row {
-      flex-wrap: wrap;
+      grid-template-columns: auto minmax(0, 1fr);
       padding-block-start: var(--sp-2);
       gap: var(--sp-1);
     }
 
     .primary-nav {
+      grid-column: 1 / -1;
+      grid-row: 2;
       display: grid;
       grid-template-columns: repeat(6, minmax(0, 1fr));
-      order: 1;
       inline-size: 100%;
     }
 
@@ -1355,9 +1387,21 @@
       gap: var(--sp-1);
     }
 
-    .header-controls > button {
-      min-block-size: 34px;
-      padding-inline: 8px;
+    .header-save-slot {
+      inline-size: 92px;
+      block-size: 34px;
+    }
+
+    .header-controls .btn-save,
+    .header-controls .header-save-status {
+      padding-inline: 6px;
+    }
+
+    .header-controls > .match-lock-btn {
+      inline-size: 146px;
+      block-size: 34px;
+      padding-inline: 6px;
+      font-size: var(--text-micro);
     }
 
     .header-controls > .btn-icon-only {
@@ -1404,14 +1448,14 @@
     }
   }
 
-  /* Slim Compact Global Alert Bars (26px single line when active) */
+  /* Slim Compact Global Alert Bars (31px constant height with or without compact action button) */
   .global-banner {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: var(--sp-2) var(--sp-3);
-    min-block-size: 26px;
+    min-block-size: 31px;
     padding: 3px var(--sp-4);
     border-block-end: 1px solid var(--border);
     font-weight: 500;
@@ -5565,6 +5609,33 @@
     color: var(--ink-muted);
   }
 
+  /* Recordings nav tab: zero-shift pulsing dot overlaid on icon + tabular count */
+  .nav-rec-icon-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .nav-rec-dot {
+    position: absolute;
+    inset-block-start: -2px;
+    inset-inline-end: -3px;
+    inline-size: 7px;
+    block-size: 7px;
+    border-radius: 999px;
+    background-color: var(--fault);
+    border: 1px solid var(--surface);
+    pointer-events: none;
+  }
+
+  .nav-recordings-label,
+  .recordings-tab-label {
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
   /* Recordings top mode switcher (Match Videos | Frame Snapshots) */
   .recordings-mode-bar {
     display: flex;
@@ -5576,6 +5647,13 @@
 
   .recordings-mode-tabs {
     border-block-end: none;
+  }
+
+  .recordings-mode-tabs .tab-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
   }
 
   /* FMS Match Video Recorder Bar (zero layout shift across recording/idle/grace transitions) */
@@ -5677,7 +5755,8 @@
   }
 
   @media (prefers-reduced-motion: no-preference) {
-    .match-rec-pulse-dot {
+    .match-rec-pulse-dot,
+    .nav-rec-dot {
       animation: match-rec-pulse 1.2s ease-in-out infinite;
     }
   }
@@ -5915,6 +5994,11 @@
     text-overflow: ellipsis;
   }
 
+  .match-video-tile-bar > .row-wrap {
+    flex-shrink: 0;
+    flex-wrap: nowrap;
+  }
+
   .match-video-stage {
     position: relative;
     inline-size: 100%;
@@ -5931,7 +6015,17 @@
     cursor: pointer;
   }
 
+  .match-video-overlay {
+    position: absolute;
+    inset: 0;
+    inline-size: 100%;
+    block-size: 100%;
+    pointer-events: none;
+    z-index: 2;
+  }
+
   .match-video-fallback {
+    position: relative;
     aspect-ratio: 16 / 9;
     padding: var(--sp-3);
     display: flex;
@@ -5941,6 +6035,52 @@
     text-align: center;
     gap: var(--sp-2);
     background-color: var(--canvas);
+    overflow: hidden;
+  }
+
+  .match-video-fallback-body {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: var(--sp-2);
+    max-inline-size: 38ch;
+    padding: var(--sp-2) var(--sp-3);
+    border-radius: var(--radius-sm);
+    background-color: color-mix(in srgb, var(--surface) 84%, transparent);
+    border: 1px solid var(--border);
+  }
+
+  .match-overlay-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-2);
+    padding: 6px var(--sp-3);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background-color: var(--surface-alt);
+    contain: layout style;
+  }
+
+  .match-overlay-chips {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .match-overlay-chip {
+    white-space: nowrap;
+  }
+
+  .match-overlay-status {
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    min-inline-size: 19ch;
+    text-align: end;
   }
 
   /* Unified Master Transport Bar */
@@ -6139,6 +6279,7 @@
   @media (prefers-reduced-motion: no-preference) {
     .btn,
     .btn-save,
+    .header-save-status,
     .btn-icon-only,
     .nav-btn,
     .tab-btn,
@@ -6161,6 +6302,7 @@
     .viewport-alert-pill,
     .btn,
     .btn-save,
+    .header-save-status,
     .btn-icon-only,
     .tuning-drawer,
     .panel-disclosure,
@@ -6187,6 +6329,7 @@
     .match-card,
     .match-video-tile,
     .match-transport-bar,
+    .match-overlay-bar,
     .match-timeline-box,
     .match-telemetry-hud,
     .match-hud-kpi {
