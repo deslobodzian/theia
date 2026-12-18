@@ -414,6 +414,14 @@ export function CameraTuningView({
     (file: File) => (onUploadModel ? onUploadModel(file) : store.uploadModel(file)),
     [onUploadModel, store],
   );
+  const handleDownloadCatalogAsset = useCallback(
+    (id: string) => store.downloadCatalogAsset(id),
+    [store],
+  );
+  const handleSyncDefaultCatalogAssets = useCallback(
+    () => store.syncDefaultCatalogAssets(),
+    [store],
+  );
 
   function handleTabKeyDown(ev: KeyboardEvent<HTMLDivElement>) {
     const idx = CONTROL_TABS.findIndex((t) => t.id === activeTab);
@@ -449,6 +457,7 @@ export function CameraTuningView({
             a.id !== 'unknown_tags' &&
             a.id !== 'high_ambiguity' &&
             a.id !== 'high_ambiguity_warning' &&
+            a.id !== 'single_tag_rejected' &&
             a.id !== 'extrinsics_invalid',
         )
       : feedback.alerts
@@ -776,6 +785,7 @@ export function CameraTuningView({
                 <PipelinesTab
                   camera={camera}
                   mlCapabilities={snapshot.ml_capabilities}
+                  assetCatalog={snapshot.asset_catalog}
                   disabled={disabled}
                   unsavedChanges={snapshot.unsaved_changes}
                   saving={saving}
@@ -783,6 +793,8 @@ export function CameraTuningView({
                   onSaveConfig={onSaveConfig}
                   onRefreshModels={handleRefreshModels}
                   onUploadModel={handleUploadModel}
+                  onDownloadCatalogAsset={handleDownloadCatalogAsset}
+                  onSyncDefaultCatalogAssets={handleSyncDefaultCatalogAssets}
                   getLastError={getLastError}
                 />
               )}

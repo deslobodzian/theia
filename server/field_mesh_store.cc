@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -207,6 +208,45 @@ struct ScopedPathCleanup {
     }
   }
 };
+
+std::unordered_set<std::string> TokenizeFieldNameLower(std::string_view text) {
+  std::unordered_set<std::string> tokens;
+  std::string cur;
+  enum class CharClass : uint8_t { kOther, kAlpha, kDigit };
+  CharClass prev_class = CharClass::kOther;
+  auto flush = [&]() {
+    if (cur.size() >= kMinFieldMeshTokenLen) {
+      tokens.insert(cur);
+    }
+    cur.clear();
+  };
+  for (unsigned char ch : text) {
+    CharClass cls = CharClass::kOther;
+    char lowered = static_cast<char>(ch);
+    if (ch >= 'A' && ch <= 'Z') {
+      cls = CharClass::kAlpha;
+      lowered = static_cast<char>(ch - 'A' + 'a');
+    } else if (ch >= 'a' && ch <= 'z') {
+      cls = CharClass::kAlpha;
+    } else if (ch >= '0' && ch <= '9') {
+      cls = CharClass::kDigit;
+    }
+    if (cls == CharClass::kOther) {
+      flush();
+      prev_class = CharClass::kOther;
+      continue;
+    }
+    // Split on alpha<->digit transitions so both "2026_rebuilt" and
+    // "2026Rebuilt" produce {"2026", "rebuilt"}.
+    if (prev_class != CharClass::kOther && cls != prev_class) {
+      flush();
+    }
+    cur.push_back(lowered);
+    prev_class = cls;
+  }
+  flush();
+  return tokens;
+}
 
 }  // namespace
 
@@ -453,6 +493,70 @@ bool ResolveFieldMeshPath(const std::filesystem::path& fields_dir,
   }
   if (resolved_out) *resolved_out = candidate;
   return true;
+}
+
+std::vector<FieldMeshEntry> RankFieldMeshesForLayout(
+    std::vector<FieldMeshEntry> entries,
+    std::string_view layout_name,
+    std::string_view layout_path) {
+  if (entries.size() <= 1u) return entries;
+
+  std::unordered_set<std::string> layout_tokens =
+      TokenizeFieldNameLower(layout_name);
+  if (!layout_path.empty()) {
+    const std::string path_stem =
+        std::filesystem::path(layout_path).stem().string();
+    for (const auto& tok : TokenizeFieldNameLower(path_stem)) {
+      layout_tokens.insert(tok);
+    }
+  }
+
+  struct ScoredEntry {
+    FieldMeshEntry entry;
+    size_t matched_tokens{0};
+    size_t unmatched_tokens{0};
+  };
+  std::vector<ScoredEntry> scored;
+  scored.reserve(entries.size());
+  for (auto& entry : entries) {
+    const std::string stem = std::filesystem::path(entry.name).stem().string();
+    const auto mesh_tokens = TokenizeFieldNameLower(stem);
+    size_t matched = 0;
+    for (const auto& tok : mesh_tokens) {
+      if (layout_tokens.find(tok) != layout_tokens.end()) {
+        ++matched;
+      }
+    }
+    const size_t unmatched =
+        (mesh_tokens.size() >= matched) ? (mesh_tokens.size() - matched) : 0u;
+    scored.push_back(ScoredEntry{
+        .entry = std::move(entry),
+        .matched_tokens = matched,
+        .unmatched_tokens = unmatched,
+    });
+  }
+
+  std::stable_sort(scored.begin(), scored.end(),
+                   [](const ScoredEntry& a, const ScoredEntry& b) {
+                     if (a.matched_tokens != b.matched_tokens) {
+                       return a.matched_tokens > b.matched_tokens;
+                     }
+                     // For positive token matches, prefer tighter stem matches;
+                     // when no tokens match, fall back to deterministic
+                     // alphabetical order.
+                     if (a.matched_tokens > 0u &&
+                         a.unmatched_tokens != b.unmatched_tokens) {
+                       return a.unmatched_tokens < b.unmatched_tokens;
+                     }
+                     return a.entry.name < b.entry.name;
+                   });
+
+  std::vector<FieldMeshEntry> ranked;
+  ranked.reserve(scored.size());
+  for (auto& item : scored) {
+    ranked.push_back(std::move(item.entry));
+  }
+  return ranked;
 }
 
 }  // namespace vision::server

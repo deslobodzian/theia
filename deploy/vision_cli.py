@@ -13,6 +13,7 @@ Reads static host facts from ./deploy.toml in the vision repository root
 Verbs:
   dev        Run vision_server + Vite hot-reload UI (--demo/--sim/--live/--replay) locally
   run        Run production-like -c opt vision_server + built web/dist (--demo/--sim/--live/--replay) locally
+  models     List or sync SHA-256 verified ML models and 3D field CAD (.glb) assets
   provision  Harden coprocessor, SSH key, signing cert, build tools, and --network
   deploy     Build (auto push vs remote-build), gate, install, restart, verify
   status     Inspect service, bundle manifest, GPU, cameras, NT4, and Match Lock
@@ -48,6 +49,7 @@ _DEPLOY_DIR = os.path.dirname(os.path.realpath(__file__))
 if _DEPLOY_DIR not in sys.path:
     sys.path.insert(0, _DEPLOY_DIR)
 import local_dev  # noqa: E402
+import model_assets  # noqa: E402
 
 
 HOST_RE = re.compile(r"^(?:[a-z_][a-z0-9_-]{0,31}@)?[A-Za-z0-9][A-Za-z0-9._-]{0,252}\Z")
@@ -1679,6 +1681,117 @@ def cmd_provision(args: argparse.Namespace, repo_dir: str) -> int:
         return 0
 
 
+def _sync_assets_to_host(
+    ssh: SshSession,
+    *,
+    models_dir: str | None = None,
+    fields_dir: str | None = None,
+) -> tuple[int, int]:
+    """Sync installed laptop models/fields to the target host for offline competition use."""
+    local_models = models_dir if models_dir is not None else model_assets.default_models_dir()
+    local_fields = fields_dir if fields_dir is not None else model_assets.default_fields_dir()
+    dirs_to_sync: list[tuple[str, str, int]] = []
+    for sub, local_dir in (("models", local_models), ("fields", local_fields)):
+        if os.path.isdir(local_dir):
+            items = [e for e in os.listdir(local_dir) if not e.startswith(".")]
+            if items:
+                dirs_to_sync.append((sub, local_dir, len(items)))
+    if not dirs_to_sync:
+        say("no local ~/.config/frc-vision/{models,fields} assets to sync (run `./vision models sync` first)")
+        return 0, 0
+
+    remote_subdirs = [f".config/frc-vision/{sub}" for sub, _, _ in dirs_to_sync]
+    ssh.run_const(["mkdir", "-p"] + remote_subdirs, check=True)
+    synced_models = 0
+    synced_fields = 0
+    for sub, local_dir, count in dirs_to_sync:
+        say(f"syncing {count} {sub} asset(s) -> {ssh.target}:~/.config/frc-vision/{sub}/")
+        ssh.rsync_cmd([
+            "-a",
+            "--exclude", ".DS_Store",
+            "--exclude", ".*.tmp.*",
+            "--exclude", ".*.staging.*",
+            "--exclude", ".*.old.*",
+            "--",
+            local_dir.rstrip("/") + "/",
+            f"{ssh.target}:.config/frc-vision/{sub}/",
+        ])
+        if sub == "models":
+            synced_models = count
+        else:
+            synced_fields = count
+    return synced_models, synced_fields
+
+
+def cmd_models(args: argparse.Namespace, repo_dir: str) -> int:
+    catalog = model_assets.load_catalog(repo_dir)
+    models_dir = args.models_dir or model_assets.default_models_dir()
+    fields_dir = args.fields_dir or model_assets.default_fields_dir()
+
+    if args.models_cmd == "list":
+        rows: list[dict[str, Any]] = []
+        for entry in catalog["assets"]:
+            installed = model_assets.is_entry_installed(entry, models_dir, fields_dir)
+            rows.append({
+                "id": entry["id"],
+                "name": entry["name"],
+                "kind": entry["kind"],
+                "runtime": entry["runtime"],
+                "target_dir": entry["target_dir"],
+                "default_sync": entry["default_sync"],
+                "size_bytes": entry["size_bytes"],
+                "installed": installed,
+                "path": model_assets.resolve_entry_path(entry, models_dir, fields_dir),
+            })
+        if args.json:
+            print(json.dumps({"models_dir": models_dir, "fields_dir": fields_dir, "assets": rows}, indent=2))
+            return 0
+        say(f"Asset directories: models={models_dir}, fields={fields_dir}")
+        header = f"  {'ID':32s} {'KIND':9s} {'DEF':4s} {'SIZE':10s} {'STATUS':10s} NAME"
+        print(_bold(header))
+        for r in rows:
+            raw_status = f"{'installed' if r['installed'] else 'missing':10s}"
+            status_str = _green(raw_status) if r["installed"] else _yellow(raw_status)
+            def_str = "yes" if r["default_sync"] else "no"
+            size_str = model_assets.format_size_mib(int(r["size_bytes"]))
+            print(
+                f"  {r['id']:32s} {r['kind']:9s} {def_str:4s} {size_str:10s} "
+                f"{status_str} {r['name']}"
+            )
+        return 0
+
+    if args.models_cmd == "sync":
+        if args.all and args.id:
+            fail("--all cannot be combined with --id")
+            return EXIT_CODE_USAGE_ERROR
+        res = model_assets.sync_catalog(
+            catalog,
+            models_dir,
+            fields_dir,
+            all_assets=bool(args.all),
+            ids=args.id or None,
+            offline_check=bool(args.offline_check),
+            log_fn=say,
+            warn_fn=warn,
+        )
+        if args.offline_check:
+            if res["ok"]:
+                say(_green(f"offline-check OK: {len(res['installed'])} asset(s) verified"))
+                return 0
+            fail(f"offline-check FAILED: {len(res['missing'])} asset(s) missing or invalid")
+            return 1
+        say(
+            _green(
+                f"models sync complete: {len(res['downloaded'])} downloaded, "
+                f"{len(res['installed'])} already installed"
+            )
+        )
+        return 0
+
+    fail(f"unknown models subcommand: {args.models_cmd}")
+    return EXIT_CODE_USAGE_ERROR
+
+
 def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
     if args.enable_boot and args.no_restart:
         fail("--enable-boot activates the boot service and cannot be combined with --no-restart")
@@ -1716,6 +1829,7 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
         f"Web UI:             {'reuse existing web/dist (--skip-web)' if args.skip_web else ('build locally offline via pnpm (--nofetch)' if args.nofetch else 'build locally via pnpm build')}",
         f"Build mode:         {args.mode}" + (" --nofetch" if args.nofetch else "") + " (auto: push on matching OS/arch, remote-build across OS/arch)",
         f"Layout & signing:   {cfg['layout']}, sign={sign_desc}",
+        f"Offline assets:     {'skip (--skip-assets)' if getattr(args, 'skip_assets', False) else 'rsync ~/.config/frc-vision/{models,fields} -> target host'}",
         "Safety gate:        refuse if Match Lock ON or unsaved Web UI changes (override with --force)",
         "Activation:         " + ("install only (--no-restart)" if args.no_restart else ("install + enable boot + kickstart + live /api/state verify" if args.enable_boot else "install + kickstart + live /api/state verify")),
     ]
@@ -1807,6 +1921,9 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
         bundle_id = str(inst.get("bundle_id") or "")
         expected_sha = str((inst.get("manifest") or {}).get("binary_sha256") or "")
         say(f"installed bundle {bundle_id} (config/logs/recordings preserved)")
+
+        if not getattr(args, "skip_assets", False):
+            _sync_assets_to_host(ssh)
 
         if args.no_restart:
             say("bundle staged as current (--no-restart); service was not restarted")
@@ -2384,6 +2501,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     local_dev.register_subparsers(sub)
 
+    p_models = sub.add_parser("models", help="List or sync SHA-256 verified ML models and 3D field CAD (.glb) assets")
+    models_sub = p_models.add_subparsers(dest="models_cmd", required=True)
+    p_m_list = models_sub.add_parser("list", help="List catalog assets and local installation status")
+    p_m_list.add_argument("--models-dir", default=None, help="Override local ML models directory")
+    p_m_list.add_argument("--fields-dir", default=None, help="Override local 3D fields directory")
+    p_m_list.add_argument("--json", action="store_true", help="Output JSON")
+
+    p_m_sync = models_sub.add_parser("sync", help="Download and SHA-256 verify catalog assets locally")
+    p_m_sync.add_argument("--all", action="store_true", help="Download all catalog assets (not just defaults)")
+    p_m_sync.add_argument("--id", action="append", default=[], metavar="ID", help="Specific asset ID or filename to sync (repeatable)")
+    p_m_sync.add_argument("--offline-check", action="store_true", help="Verify installed assets offline without network access")
+    p_m_sync.add_argument("--models-dir", default=None, help="Override local ML models directory")
+    p_m_sync.add_argument("--fields-dir", default=None, help="Override local 3D fields directory")
+
     def _add_profile_arg(sp: argparse.ArgumentParser) -> None:
         sp.add_argument(
             "--profile",
@@ -2416,6 +2547,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dep.add_argument("--enable-boot", action="store_true", help="Write/update LaunchAgent or systemd unit and start")
     p_dep.add_argument("--no-restart", action="store_true", help="Install bundle as current without restarting service")
     p_dep.add_argument("--skip-web", action="store_true", help="Reuse existing web/dist instead of running pnpm build")
+    p_dep.add_argument("--skip-assets", action="store_true", help="Skip syncing local ~/.config/frc-vision/{models,fields} assets to target host")
     p_dep.add_argument("--nofetch", action="store_true", help="Build offline without fetching Bazel or web UI (pnpm --offline) dependencies")
     p_dep.add_argument("--allow-no-camera", action="store_true", help="Allow post-deploy verification even if cameras report fault/absent (marks installed_unverified)")
     p_dep.add_argument("--allow-no-nt", action="store_true", help="Allow post-deploy verification even if NT4 server is not connected (marks installed_unverified)")
@@ -2512,12 +2644,13 @@ def main(argv: list[str] | None = None) -> int:
     if extra_args and args.verb not in ("dev", "run"):
         fail(f"extra `--` pass-through arguments are only supported for `dev` and `run`, not `{args.verb}`")
         return EXIT_CODE_USAGE_ERROR
-    if getattr(args, "global_profile", None) and args.verb in ("dev", "run"):
+    if getattr(args, "global_profile", None) and args.verb in ("dev", "run", "models"):
         fail(f"--profile is only supported for remote host verbs, not `{args.verb}`")
         return EXIT_CODE_USAGE_ERROR
     handlers = {
         "dev": lambda a, r: local_dev.cmd_dev(a, r, extra_args=extra_args),
         "run": lambda a, r: local_dev.cmd_run(a, r, extra_args=extra_args),
+        "models": cmd_models,
         "provision": cmd_provision,
         "deploy": cmd_deploy,
         "status": cmd_status,

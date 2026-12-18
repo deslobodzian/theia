@@ -6149,5 +6149,435 @@ TEST(PersistenceAuditTest,
       Nt4SettingsFromJson(nlohmann::json{{"team_number", 25600}}, &nt4, &err));
 }
 
+TEST(PoseTrustConfigTest, DetectorSettingsPersistenceAndFailClosedValidation) {
+  // 1. Default values and JSON serialization match contract.
+  DetectorSettings defaults;
+  EXPECT_DOUBLE_EQ(defaults.max_single_tag_ambiguity,
+                   kDefaultMaxSingleTagAmbiguity);
+  EXPECT_DOUBLE_EQ(defaults.high_ambiguity_warning_threshold,
+                   kDefaultHighAmbiguityWarningThreshold);
+  EXPECT_FALSE(defaults.reject_single_tag_poses);
+  EXPECT_DOUBLE_EQ(defaults.single_tag_trust_scale, kDefaultSingleTagTrustScale);
+  EXPECT_DOUBLE_EQ(defaults.max_tag_range_m, kDefaultMaxTagRangeM);
+  EXPECT_DOUBLE_EQ(defaults.max_reproj_error_px, kDefaultMaxReprojErrorPx);
+
+  const nlohmann::json def_j = defaults.ToJson();
+  EXPECT_DOUBLE_EQ(def_j.at("max_single_tag_ambiguity").get<double>(), 0.25);
+  EXPECT_DOUBLE_EQ(def_j.at("high_ambiguity_warning_threshold").get<double>(),
+                   0.15);
+  EXPECT_EQ(def_j.at("reject_single_tag_poses").get<bool>(), false);
+  EXPECT_DOUBLE_EQ(def_j.at("single_tag_trust_scale").get<double>(), 0.35);
+  EXPECT_DOUBLE_EQ(def_j.at("max_tag_range_m").get<double>(), 8.0);
+  EXPECT_DOUBLE_EQ(def_j.at("max_reproj_error_px").get<double>(), 3.5);
+
+  // 2. Fail-closed bounds, type, and finiteness rejections preserve state.
+  const std::vector<nlohmann::json> bad_patches = {
+      {{"max_single_tag_ambiguity", 0.0}},
+      {{"max_single_tag_ambiguity", 0.009}},
+      {{"max_single_tag_ambiguity", 1.01}},
+      {{"max_single_tag_ambiguity", "0.25"}},
+      {{"max_single_tag_ambiguity", true}},
+      {{"max_single_tag_ambiguity", std::numeric_limits<double>::quiet_NaN()}},
+      {{"high_ambiguity_warning_threshold", -0.01}},
+      {{"high_ambiguity_warning_threshold", 1.01}},
+      {{"high_ambiguity_warning_threshold", "0.15"}},
+      {{"high_ambiguity_warning_threshold",
+        std::numeric_limits<double>::infinity()}},
+      {{"reject_single_tag_poses", 1}},
+      {{"reject_single_tag_poses", "true"}},
+      {{"reject_single_tag_poses", nullptr}},
+      {{"single_tag_trust_scale", 0.049}},
+      {{"single_tag_trust_scale", 1.01}},
+      {{"single_tag_trust_scale", false}},
+      {{"max_tag_range_m", 0.49}},
+      {{"max_tag_range_m", 20.01}},
+      {{"max_tag_range_m", "8.0"}},
+      {{"max_reproj_error_px", 0.49}},
+      {{"max_reproj_error_px", 25.01}},
+      {{"max_reproj_error_px", "3.5"}},
+  };
+  DetectorSettings guarded;
+  guarded.max_single_tag_ambiguity = 0.22;
+  for (const auto& bad : bad_patches) {
+    EXPECT_THROW(guarded.ApplyJsonPatch(bad), std::invalid_argument)
+        << "expected rejection for " << bad.dump();
+    EXPECT_DOUBLE_EQ(guarded.max_single_tag_ambiguity, 0.22);
+  }
+
+  // 3. Independently lowering max_single_tag_ambiguity below warning threshold
+  //    is accepted by ApplyJsonPatch (clamped at runtime in AprilTagStage).
+  DetectorSettings indep;
+  EXPECT_NO_THROW(indep.ApplyJsonPatch({{"max_single_tag_ambiguity", 0.10}}));
+  EXPECT_DOUBLE_EQ(indep.max_single_tag_ambiguity, 0.10);
+  EXPECT_DOUBLE_EQ(indep.high_ambiguity_warning_threshold, 0.15);
+
+  // 4. Full VisionConfig SaveToFile / LoadFromFile round-trip + legacy load.
+  const auto tmp_dir = UniqueTestTempDir("pose_trust_persist_test");
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+  const auto cfg_path = tmp_dir / "vision_config.json";
+
+  VisionConfig saved;
+  CameraConfigEntry cam;
+  cam.stable_key = "cam-pose-trust";
+  cam.name = "front-left";
+  cam.extrinsics =
+      CameraExtrinsics::FromXyzYprDeg(0.25, 0.0, 0.50, 0.0, -5.0, 0.0);
+  cam.detector.max_single_tag_ambiguity = 0.18;
+  cam.detector.high_ambiguity_warning_threshold = 0.09;
+  cam.detector.reject_single_tag_poses = true;
+  cam.detector.single_tag_trust_scale = 0.60;
+  cam.detector.max_tag_range_m = 5.5;
+  cam.detector.max_reproj_error_px = 2.25;
+  cam.pipeline_stages = {PipelineStageSpec{
+      .id = "apriltag",
+      .kind = "apriltag",
+      .enabled = true,
+      .config = nlohmann::json{{"single_tag_trust_scale", 0.80},
+                               {"max_tag_range_m", 6.5}},
+  }};
+  saved.cameras[cam.stable_key] = cam;
+
+  std::string err;
+  ASSERT_TRUE(SaveToFile(cfg_path, saved, &err)) << err;
+
+  VisionConfig loaded;
+  ASSERT_TRUE(LoadFromFile(cfg_path, &loaded, &err)) << err;
+  ASSERT_EQ(loaded.cameras.count("cam-pose-trust"), 1u);
+  const auto& lcam = loaded.cameras.at("cam-pose-trust");
+  EXPECT_EQ(lcam.detector, cam.detector);
+  EXPECT_EQ(lcam.pipeline_stages, cam.pipeline_stages);
+
+  // EffectiveAprilTagDetectorSettings honors enabled apriltag stage overrides.
+  const DetectorSettings eff = EffectiveAprilTagDetectorSettings(lcam);
+  EXPECT_DOUBLE_EQ(eff.single_tag_trust_scale, 0.80);
+  EXPECT_DOUBLE_EQ(eff.max_tag_range_m, 6.5);
+  EXPECT_DOUBLE_EQ(eff.max_single_tag_ambiguity, 0.18);
+  EXPECT_TRUE(eff.reject_single_tag_poses);
+
+  // Disabled apriltag stage overrides are ignored; nested {"detector": ...}
+  // patches on an enabled apriltag stage are also honored.
+  std::vector<PipelineStageSpec> nested_stages = {
+      PipelineStageSpec{
+          .id = "at_enabled",
+          .kind = "apriltag",
+          .enabled = true,
+          .config = nlohmann::json{{"detector", {{"single_tag_trust_scale", 0.55}}}},
+      },
+      PipelineStageSpec{
+          .id = "at_disabled",
+          .kind = "apriltag",
+          .enabled = false,
+          .config = nlohmann::json{{"single_tag_trust_scale", 0.95}},
+      },
+  };
+  const DetectorSettings eff_nested =
+      EffectiveAprilTagDetectorSettings(lcam.detector, nested_stages);
+  EXPECT_DOUBLE_EQ(eff_nested.single_tag_trust_scale, 0.55);
+
+  // Legacy config JSON lacking the 6 new detector fields loads with defaults.
+  nlohmann::json legacy_j = ExportJson(saved);
+  auto& legacy_det = legacy_j["cameras"]["cam-pose-trust"]["detector"];
+  legacy_det.erase("max_single_tag_ambiguity");
+  legacy_det.erase("high_ambiguity_warning_threshold");
+  legacy_det.erase("reject_single_tag_poses");
+  legacy_det.erase("single_tag_trust_scale");
+  legacy_det.erase("max_tag_range_m");
+  legacy_det.erase("max_reproj_error_px");
+  VisionConfig legacy_loaded;
+  ASSERT_TRUE(ImportJson(legacy_j, &legacy_loaded, &err)) << err;
+  const auto& ldet = legacy_loaded.cameras.at("cam-pose-trust").detector;
+  EXPECT_DOUBLE_EQ(ldet.max_single_tag_ambiguity, kDefaultMaxSingleTagAmbiguity);
+  EXPECT_DOUBLE_EQ(ldet.high_ambiguity_warning_threshold,
+                   kDefaultHighAmbiguityWarningThreshold);
+  EXPECT_FALSE(ldet.reject_single_tag_poses);
+  EXPECT_DOUBLE_EQ(ldet.single_tag_trust_scale, kDefaultSingleTagTrustScale);
+  EXPECT_DOUBLE_EQ(ldet.max_tag_range_m, kDefaultMaxTagRangeM);
+  EXPECT_DOUBLE_EQ(ldet.max_reproj_error_px, kDefaultMaxReprojErrorPx);
+
+  // Out-of-range detector pose gate in JSON fails closed on ImportJson.
+  nlohmann::json invalid_j = ExportJson(saved);
+  invalid_j["cameras"]["cam-pose-trust"]["detector"]["max_tag_range_m"] = 99.0;
+  VisionConfig rejected_cfg;
+  EXPECT_FALSE(ImportJson(invalid_j, &rejected_cfg, &err));
+
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(PoseTrustConfigTest,
+     ConfigurablePoseGatesSingleTagRejectionAndZeroBackendRebuilds) {
+  const auto demo = MakeDefaultDemoFieldLayout(0.1651);
+  const FieldTag* tag2 = demo.FindTag(2);
+  const FieldTag* tag3 = demo.FindTag(3);
+  ASSERT_NE(tag2, nullptr);
+  ASSERT_NE(tag3, nullptr);
+
+  const auto cam = gpu_apriltags::CameraModel::make_pinhole(
+      820.0, 820.0, 640.0, 360.0, 1280, 720);
+  const auto ext =
+      CameraExtrinsics::FromXyzYprDeg(0.25, 0.0, 0.50, 0.0, -5.0, 0.0);
+  const auto T_true = MakeFieldRobotPose(4.5, 4.1, 0.05, 0.0);
+
+  auto project_tag = [&](const FieldTag& tag) {
+    const auto T_cam_tag =
+        (T_true.compose(ext.ToRobotFromCamera())).inverse().compose(
+            tag.T_field_tag_at);
+    const double h = 0.5 * tag.tag_size_m;
+    const std::array<gpu_apriltags::Vec3, 4> obj_corners = {{
+        {-h, h, 0.0},
+        {h, h, 0.0},
+        {h, -h, 0.0},
+        {-h, -h, 0.0},
+    }};
+    std::array<std::array<double, 2>, 4> px{};
+    for (size_t i = 0; i < 4; ++i) {
+      const auto pr = cam.project(T_cam_tag.transform_point(obj_corners[i]));
+      EXPECT_TRUE(pr.valid);
+      px[i] = {pr.u, pr.v};
+    }
+    return px;
+  };
+
+  const auto tag2_clean = project_tag(*tag2);
+  const auto tag3_clean = project_tag(*tag3);
+
+  auto solve_delta = [&](double delta_px,
+                         std::array<std::array<double, 2>, 4>* out_c) {
+    *out_c = tag2_clean;
+    (*out_c)[0][0] += delta_px;
+    (*out_c)[2][1] -= delta_px;
+    gpu_apriltags::TagObservation obs;
+    obs.tag_id = 2;
+    obs.tag_size_m = tag2->tag_size_m;
+    obs.corners = *out_c;
+    obs.set_isotropic_sigma(0.5);
+    return gpu_apriltags::solve_single_tag(obs, cam);
+  };
+
+  std::array<std::array<double, 2>, 4> warn_corners{};
+  double warn_amb = -1.0;
+  std::array<std::array<double, 2>, 4> high_amb_corners{};
+  double high_amb = -1.0;
+  std::array<std::array<double, 2>, 4> reproj_corners{};
+  double reproj_rms = -1.0;
+  for (double d = 0.0; d <= 12.0; d += 0.05) {
+    std::array<std::array<double, 2>, 4> c{};
+    const auto s = solve_delta(d, &c);
+    if (!s.valid) continue;
+    if (warn_amb < 0.0 && s.ambiguity_ratio >= 0.17 &&
+        s.ambiguity_ratio <= 0.23) {
+      warn_amb = s.ambiguity_ratio;
+      warn_corners = c;
+    }
+    if (high_amb < 0.0 && s.ambiguity_ratio >= 0.28 &&
+        s.ambiguity_ratio <= 0.45) {
+      high_amb = s.ambiguity_ratio;
+      high_amb_corners = c;
+    }
+    if (reproj_rms < 0.0 && s.reproj_rms_px >= 1.2 && s.reproj_rms_px <= 3.0) {
+      reproj_rms = s.reproj_rms_px;
+      reproj_corners = c;
+    }
+  }
+  ASSERT_GT(warn_amb, 0.15);
+  ASSERT_GT(high_amb, 0.25);
+  ASSERT_GT(reproj_rms, 1.0);
+
+  struct CountingMockBackend final : public DetectorBackend {
+    std::vector<std::pair<int32_t, std::array<std::array<double, 2>, 4>>> tags;
+    std::atomic<int> update_settings_calls{0};
+    std::string name() const override { return "counting-pose-gate-mock"; }
+    bool is_gpu() const override { return false; }
+    BackendDetectionOutput Detect(
+        const uint8_t*, uint32_t, uint32_t, uint32_t,
+        const gpu_apriltags::CameraModel&) override {
+      BackendDetectionOutput out;
+      for (const auto& [tid, corners] : tags) {
+        TagDetection td;
+        td.tag_id = tid;
+        td.decision_margin = 60.0;
+        td.corners_px = corners;
+        td.center_px = {0.25 * (corners[0][0] + corners[1][0] + corners[2][0] +
+                                corners[3][0]),
+                        0.25 * (corners[0][1] + corners[1][1] + corners[2][1] +
+                                corners[3][1])};
+        out.tags.push_back(std::move(td));
+      }
+      return out;
+    }
+    void UpdateSettings(const DetectorSettings&) override {
+      update_settings_calls.fetch_add(1, std::memory_order_relaxed);
+    }
+  };
+
+  auto mock_backend = std::make_shared<CountingMockBackend>();
+  PipelineConfig cfg;
+  cfg.camera_model = cam;
+  cfg.extrinsics = ext;
+  cfg.layout = demo;
+  cfg.detector.max_reproj_error_px = 10.0;
+  VisionPipeline pipe(cfg, mock_backend);
+
+  FrameMetadata meta;
+  meta.width = 1280;
+  meta.height = 720;
+  meta.stride = 1280;
+  const Frame frame = Frame::Owned(meta, std::vector<uint8_t>(1280 * 720, 128));
+
+  // Baseline single-tag clean frame.
+  mock_backend->tags = {{2, tag2_clean}};
+  const auto res_base = pipe.ProcessFrame(frame);
+  ASSERT_TRUE(res_base.success);
+  ASSERT_TRUE(res_base.pose.valid);
+  EXPECT_EQ(res_base.pose_trust, "single_tag_low_trust");
+  const double tag2_range_m = res_base.tags[0].range_m;
+  ASSERT_GT(tag2_range_m, 1.0);
+  EXPECT_EQ(mock_backend->update_settings_calls.load(), 0);
+
+  // 1. reject_single_tag_poses = true rejects clean & warn single-tag frames
+  //    as "single_tag_rejected" with pose.valid == false, while passing 2+ tags.
+  DetectorSettings det = cfg.detector;
+  det.reject_single_tag_poses = true;
+  pipe.UpdateDetectorSettings(det);
+
+  const auto res_rej_clean = pipe.ProcessFrame(frame);
+  ASSERT_TRUE(res_rej_clean.success);
+  EXPECT_FALSE(res_rej_clean.pose.valid);
+  EXPECT_TRUE(res_rej_clean.is_single_tag);
+  EXPECT_EQ(res_rej_clean.pose_trust, "single_tag_rejected");
+  EXPECT_FALSE(res_rej_clean.high_ambiguity_warning);
+  EXPECT_EQ(res_rej_clean.ToJson().at("pose_trust"), "single_tag_rejected");
+
+  mock_backend->tags = {{2, warn_corners}};
+  const auto res_rej_warn = pipe.ProcessFrame(frame);
+  ASSERT_TRUE(res_rej_warn.success);
+  EXPECT_FALSE(res_rej_warn.pose.valid);
+  EXPECT_TRUE(res_rej_warn.is_single_tag);
+  EXPECT_EQ(res_rej_warn.pose_trust, "single_tag_rejected");
+  EXPECT_TRUE(res_rej_warn.high_ambiguity_warning);
+
+  mock_backend->tags = {{2, tag2_clean}, {3, tag3_clean}};
+  const auto res_multi = pipe.ProcessFrame(frame);
+  ASSERT_TRUE(res_multi.success);
+  EXPECT_TRUE(res_multi.pose.valid);
+  EXPECT_FALSE(res_multi.is_single_tag);
+  EXPECT_EQ(res_multi.pose_trust, "multi_tag");
+
+  // 2. Raising max_single_tag_ambiguity accepts a tag above default 0.25.
+  det.reject_single_tag_poses = false;
+  det.max_single_tag_ambiguity = 0.60;
+  det.high_ambiguity_warning_threshold = 0.50;
+  pipe.UpdateDetectorSettings(det);
+  mock_backend->tags = {{2, high_amb_corners}};
+  const auto res_raised_amb = pipe.ProcessFrame(frame);
+  ASSERT_TRUE(res_raised_amb.success);
+  EXPECT_TRUE(res_raised_amb.pose.valid);
+  EXPECT_EQ(res_raised_amb.pose_trust, "single_tag_low_trust");
+  EXPECT_FALSE(res_raised_amb.high_ambiguity_warning);
+
+  // Lowering max_single_tag_ambiguity below warning threshold clamps warning
+  // threshold at runtime without error and rejects warn_corners as ambiguous.
+  det.max_single_tag_ambiguity = 0.12;
+  det.high_ambiguity_warning_threshold = 0.40;
+  pipe.UpdateDetectorSettings(det);
+  mock_backend->tags = {{2, warn_corners}};
+  const auto res_lowered_amb = pipe.ProcessFrame(frame);
+  EXPECT_FALSE(res_lowered_amb.pose.valid);
+  EXPECT_EQ(res_lowered_amb.pose_trust, "high_ambiguity");
+
+  // 3. Custom max_tag_range_m rejects tags beyond the configured limit.
+  det.max_single_tag_ambiguity = kDefaultMaxSingleTagAmbiguity;
+  det.high_ambiguity_warning_threshold = kDefaultHighAmbiguityWarningThreshold;
+  det.max_tag_range_m = std::max(kMinMaxTagRangeM, tag2_range_m - 0.5);
+  pipe.UpdateDetectorSettings(det);
+  mock_backend->tags = {{2, tag2_clean}};
+  const auto res_range_rej = pipe.ProcessFrame(frame);
+  ASSERT_TRUE(res_range_rej.success);
+  EXPECT_FALSE(res_range_rej.pose.valid);
+  ASSERT_EQ(res_range_rej.tags.size(), 1u);
+  EXPECT_EQ(res_range_rej.tags[0].reject_reason, "range");
+
+  // 4. Custom max_reproj_error_px rejects noisy corners above limit.
+  det.max_tag_range_m = kDefaultMaxTagRangeM;
+  det.max_reproj_error_px = 0.6;
+  pipe.UpdateDetectorSettings(det);
+  mock_backend->tags = {{2, reproj_corners}};
+  const auto res_reproj_rej = pipe.ProcessFrame(frame);
+  ASSERT_TRUE(res_reproj_rej.success);
+  EXPECT_FALSE(res_reproj_rej.pose.valid);
+  ASSERT_EQ(res_reproj_rej.tags.size(), 1u);
+  EXPECT_EQ(res_reproj_rej.tags[0].reject_reason, "reprojection");
+
+  // 5. All 6 pose-gate changes above triggered ZERO backend UpdateSettings()!
+  det.single_tag_trust_scale = 0.75;
+  pipe.UpdateDetectorSettings(det);
+  (void)pipe.ProcessFrame(frame);
+  EXPECT_EQ(mock_backend->update_settings_calls.load(), 0);
+
+  // Changing an actual engine setting DOES invoke UpdateSettings() once.
+  det.min_decision_margin = 35.0;
+  pipe.UpdateDetectorSettings(det);
+  (void)pipe.ProcessFrame(frame);
+  EXPECT_EQ(mock_backend->update_settings_calls.load(), 1);
+
+  // 6. Per-stage apriltag config overrides base detector settings.
+  det.reject_single_tag_poses = false;
+  det.max_tag_range_m = kDefaultMaxTagRangeM;
+  det.max_reproj_error_px = 10.0;
+  pipe.UpdateDetectorSettings(det);
+  std::string stage_err;
+  ASSERT_TRUE(pipe.ConfigureStagesFromSpecs(
+      {PipelineStageSpec{
+          .id = "apriltag",
+          .kind = "apriltag",
+          .enabled = true,
+          .config = nlohmann::json{{"reject_single_tag_poses", true},
+                                   {"max_reproj_error_px", 10.0}},
+      }},
+      &stage_err))
+      << stage_err;
+  mock_backend->tags = {{2, tag2_clean}};
+  const auto res_stage_override = pipe.ProcessFrame(frame);
+  EXPECT_FALSE(res_stage_override.pose.valid);
+  EXPECT_EQ(res_stage_override.pose_trust, "single_tag_rejected");
+
+  // Explicit stage override back to default max_tag_range_m (8.0) overrides a
+  // legacy non-default PipelineConfig::max_tag_range_m.
+  PipelineConfig legacy_cfg = cfg;
+  legacy_cfg.max_tag_range_m = 0.8;
+  legacy_cfg.pipeline_stages = {PipelineStageSpec{
+      .id = "apriltag",
+      .kind = "apriltag",
+      .enabled = true,
+      .config = nlohmann::json{{"max_tag_range_m", kDefaultMaxTagRangeM}},
+  }};
+  VisionPipeline legacy_stage_pipe(legacy_cfg, mock_backend);
+  const auto res_stage_default_wins = legacy_stage_pipe.ProcessFrame(frame);
+  ASSERT_TRUE(res_stage_default_wins.success);
+  EXPECT_TRUE(res_stage_default_wins.pose.valid);
+  EXPECT_EQ(res_stage_default_wins.pose_trust, "single_tag_low_trust");
+
+  // 7. Real CPU pipeline: changing all 6 pose-gating fields triggers ZERO
+  //    AprilTag backend rebuilds (AprilTagBackendBuildCountForTesting delta 0).
+  PipelineConfig real_cfg;
+  real_cfg.detector.backend = "cpu";
+  real_cfg.camera_model = cam;
+  real_cfg.extrinsics = ext;
+  real_cfg.layout = demo;
+  VisionPipeline real_pipe(real_cfg);
+  const uint64_t builds_before = AprilTagBackendBuildCountForTesting();
+  DetectorSettings real_det = real_cfg.detector;
+  real_det.max_single_tag_ambiguity = 0.12;
+  real_det.high_ambiguity_warning_threshold = 0.08;
+  real_det.reject_single_tag_poses = true;
+  real_det.single_tag_trust_scale = 0.85;
+  real_det.max_tag_range_m = 4.5;
+  real_det.max_reproj_error_px = 2.0;
+  real_pipe.UpdateDetectorSettings(real_det);
+  const auto real_res = real_pipe.ProcessFrame(frame);
+  EXPECT_TRUE(real_res.success);
+  EXPECT_EQ(AprilTagBackendBuildCountForTesting() - builds_before, 0u);
+}
+
 }  // namespace
 }  // namespace vision

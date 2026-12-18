@@ -59,6 +59,9 @@ struct PerCameraFusionInput {
   double max_robot_tilt_rad{vision::kDefaultMaxRobotTiltRad};
   double max_reproj_error_px{vision::kDefaultMaxReprojErrorPx};
   double floor_z_m{vision::kDefaultFloorZM};
+  // Relative fusion weight [0.05, 1.0] applied when this camera solves from a
+  // single AprilTag (non-finite / out-of-range values fall back to default).
+  double single_tag_trust_scale{vision::kDefaultSingleTagTrustScale};
   // Optional pre-fusion exclusion reason (e.g., "timestamp_spread" set by
   // SelectSynchronizedCameraFrames() for unmatched cameras in a partial match)
   // so unmatched cameras do not override newest-timestamp alignment.

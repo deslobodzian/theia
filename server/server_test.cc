@@ -27,8 +27,11 @@
 
 #include "adapters/networktables/nt4_wire.hpp"
 #include "core/ml_backend.hpp"
+#include "core/model_catalog.hpp"
 #include "core/pipeline_stage.hpp"
+#include "core/sha256.hpp"
 #include "core/slam_mapper.hpp"
+#include "server/catalog_downloader.hpp"
 #include "server/field_mesh_store.hpp"
 #include "server/fusion_engine.hpp"
 #include "server/jpeg_encoder.hpp"
@@ -12434,6 +12437,1121 @@ TEST(VisionServerTest, AsyncDepthSlamMatchesExactSourceSequenceColorFrame) {
   }
 
   srv.Stop();
+  std::filesystem::remove_all(tmp_dir);
+}
+
+std::vector<uint8_t> BuildCorruptJsonGlbBytes() {
+  constexpr uint32_t kGlbChunkHeaderBytes = 8u;
+  constexpr uint32_t kGlbJsonChunkType = 0x4E4F534Au;  // "JSON"
+  std::string bad_json = "{corrupt_json";
+  while ((bad_json.size() % 4u) != 0u) bad_json.push_back(' ');
+  const uint32_t jlen = static_cast<uint32_t>(bad_json.size());
+  const uint32_t tlen =
+      static_cast<uint32_t>(kGlbHeaderBytes) + kGlbChunkHeaderBytes + jlen;
+  std::vector<uint8_t> corrupt_glb;
+  AppendLe32(corrupt_glb, kGlbMagic);
+  AppendLe32(corrupt_glb, kGlbVersion2);
+  AppendLe32(corrupt_glb, tlen);
+  AppendLe32(corrupt_glb, jlen);
+  AppendLe32(corrupt_glb, kGlbJsonChunkType);
+  corrupt_glb.insert(corrupt_glb.end(), bad_json.begin(), bad_json.end());
+  return corrupt_glb;
+}
+
+TEST(FieldMeshStoreTest,
+     RankFieldMeshesForLayoutPrefersMatchingTokensAndFallsBackAlphabetically) {
+  auto make_entry = [](std::string name) {
+    return FieldMeshEntry{.name = std::move(name)};
+  };
+
+  const std::vector<FieldMeshEntry> entries = {
+      make_entry("2025_reefscape.glb"),
+      make_entry("2026_arena.glb"),
+      make_entry("2026_rebuilt_practice.glb"),
+      make_entry("2026_rebuilt.glb"),
+  };
+  const auto ranked = RankFieldMeshesForLayout(
+      entries, "2026 FRC Rebuilt Welded", "2026-rebuilt-welded.json");
+  ASSERT_EQ(ranked.size(), 4u);
+  EXPECT_EQ(ranked[0].name, "2026_rebuilt.glb");
+  EXPECT_EQ(ranked[1].name, "2026_rebuilt_practice.glb");
+  EXPECT_EQ(ranked[2].name, "2026_arena.glb");
+  EXPECT_EQ(ranked[3].name, "2025_reefscape.glb");
+
+  // Alpha<->digit splitting matches "2026Rebuilt.glb" against layout_path stem
+  // even when layout_name is empty.
+  const std::vector<FieldMeshEntry> camel = {
+      make_entry("aaa_other.glb"),
+      make_entry("2026Rebuilt.glb"),
+  };
+  const auto ranked_camel =
+      RankFieldMeshesForLayout(camel, "", "/fields/2026-rebuilt-andymark.json");
+  ASSERT_EQ(ranked_camel.size(), 2u);
+  EXPECT_EQ(ranked_camel[0].name, "2026Rebuilt.glb");
+
+  // When no mesh matches any layout token, preserve deterministic alphabetical
+  // order.
+  const std::vector<FieldMeshEntry> non_matching = {
+      make_entry("zzz_practice.glb"),
+      make_entry("2025_reefscape.glb"),
+      make_entry("alpha_arena.glb"),
+  };
+  const auto ranked_fallback = RankFieldMeshesForLayout(
+      non_matching, "2026 FRC Rebuilt Welded", "2026-rebuilt-welded.json");
+  ASSERT_EQ(ranked_fallback.size(), 3u);
+  EXPECT_EQ(ranked_fallback[0].name, "2025_reefscape.glb");
+  EXPECT_EQ(ranked_fallback[1].name, "alpha_arena.glb");
+  EXPECT_EQ(ranked_fallback[2].name, "zzz_practice.glb");
+}
+
+TEST(VisionServerTest,
+     AutoSelectsBestValidFieldGlbOnStartupSkipsCorruptAndHonorsExplicitDisable) {
+  const auto tmp_dir = std::filesystem::temp_directory_path() /
+                       "theia_auto_default_field_glb_test";
+  std::filesystem::remove_all(tmp_dir);
+  const auto fields_dir = tmp_dir / "fields";
+  std::filesystem::create_directories(fields_dir);
+
+  constexpr size_t kReefscapeExtraPadBytes = 16u;
+  constexpr size_t kRebuiltExtraPadBytes = 48u;
+  const std::vector<uint8_t> reefscape_glb =
+      BuildMinimalValidGlbBytes(kReefscapeExtraPadBytes);
+  const std::vector<uint8_t> rebuilt_glb =
+      BuildMinimalValidGlbBytes(kRebuiltExtraPadBytes);
+  const std::vector<uint8_t> corrupt_json_glb = BuildCorruptJsonGlbBytes();
+  const std::vector<uint8_t> bad_magic_glb = {'N', 'O', 'P', 'E', 1, 2,
+                                              3,   4,   5,   6,   7, 8};
+
+  auto write_bytes = [](const std::filesystem::path& p,
+                        const std::vector<uint8_t>& data) {
+    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out.is_open()) << p;
+    out.write(reinterpret_cast<const char*>(data.data()),
+              static_cast<std::streamsize>(data.size()));
+    ASSERT_TRUE(out.good()) << p;
+  };
+  // `2026_rebuilt_welded.glb` scores highest (3 tokens: 2026+rebuilt+welded)
+  // so startup MUST try it first, reject it cleanly as corrupt, and fall
+  // through to `2026_rebuilt.glb` (2 tokens) ahead of `2025_reefscape.glb`.
+  write_bytes(fields_dir / "2026_rebuilt_welded.glb", corrupt_json_glb);
+  write_bytes(fields_dir / "2026_rebuilt_bad_magic.glb", bad_magic_glb);
+  write_bytes(fields_dir / "2025_reefscape.glb", reefscape_glb);
+  write_bytes(fields_dir / "2026_rebuilt.glb", rebuilt_glb);
+
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = true;
+  cfg.demo_camera_count = 2;
+  cfg.width = 640;
+  cfg.height = 360;
+  cfg.fps = 15.0;
+  cfg.config_path = tmp_dir / "vision_config.json";
+  cfg.record_dir = tmp_dir / "rec";
+  cfg.models_dir = tmp_dir / "models";
+  cfg.fields_dir = fields_dir;
+  // Intentionally leave `cfg.field_3d_path` empty to test zero-flag auto default.
+  cfg.load_persisted_config = false;
+  cfg.nt4_config.enabled = false;
+
+  VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+
+  // Startup automatically selected `2026_rebuilt.glb`, serves it at 200, and
+  // wired it onto every demo SyntheticCameraSource before starting capture.
+  const auto st =
+      nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+  ASSERT_TRUE(st.contains("field_3d"));
+  EXPECT_EQ(st["field_3d"]["active_mesh"], "2026_rebuilt.glb");
+
+  const auto dl = DoHttp(port, "GET", "/api/field/mesh.glb");
+  ASSERT_EQ(dl.status, 200);
+  EXPECT_NE(dl.headers.find("model/gltf-binary"), std::string::npos);
+  ASSERT_EQ(dl.body.size(), rebuilt_glb.size());
+  EXPECT_EQ(std::memcmp(dl.body.data(), rebuilt_glb.data(), rebuilt_glb.size()),
+            0);
+
+  std::error_code ec;
+  const std::string expected_canon_path =
+      std::filesystem::weakly_canonical(fields_dir / "2026_rebuilt.glb", ec)
+          .string();
+  ASSERT_FALSE(ec);
+  const auto syn_paths = srv.ActiveSyntheticFieldGlbPathsForTesting();
+  ASSERT_EQ(syn_paths.size(), 2u);
+  for (const auto& p : syn_paths) {
+    EXPECT_EQ(p, expected_canon_path);
+  }
+
+  // Explicit `POST /api/field/mesh/select` with `{"mesh":""}` turns the 3D CAD
+  // model off cleanly across HTTP and every SyntheticCameraSource.
+  const auto clear_resp =
+      DoHttp(port, "POST", "/api/field/mesh/select", R"({"mesh":""})");
+  ASSERT_EQ(clear_resp.status, 200) << clear_resp.body;
+  EXPECT_EQ(nlohmann::json::parse(clear_resp.body)["active_mesh"], "");
+  EXPECT_EQ(DoHttp(port, "GET", "/api/field/mesh.glb").status, 404);
+  for (const auto& p : srv.ActiveSyntheticFieldGlbPathsForTesting()) {
+    EXPECT_TRUE(p.empty()) << "Expected empty GLB path after disable, got " << p;
+  }
+
+  // Subsequent `POST /api/layout` (ApplyFieldLayout) must respect the user's
+  // explicit off selection and must NOT re-enable a `.glb` mesh.
+  const auto layout_resp = DoHttp(port, "POST", "/api/layout",
+                                  R"({"preset":"2026-rebuilt-andymark"})");
+  ASSERT_EQ(layout_resp.status, 200) << layout_resp.body;
+  EXPECT_EQ(
+      nlohmann::json::parse(layout_resp.body)["field_3d"]["active_mesh"], "");
+  EXPECT_EQ(DoHttp(port, "GET", "/api/field/mesh.glb").status, 404);
+  for (const auto& p : srv.ActiveSyntheticFieldGlbPathsForTesting()) {
+    EXPECT_TRUE(p.empty());
+  }
+
+  srv.Stop();
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(VisionServerTest, AutoSelectFieldGlbFallbackAndAllCorruptFailClosed) {
+  const auto tmp_dir = std::filesystem::temp_directory_path() /
+                       "theia_auto_default_field_glb_corrupt_test";
+  std::filesystem::remove_all(tmp_dir);
+  const auto fields_dir = tmp_dir / "fields";
+  std::filesystem::create_directories(fields_dir);
+
+  const std::vector<uint8_t> corrupt_json_glb = BuildCorruptJsonGlbBytes();
+  const std::vector<uint8_t> bad_magic_glb = {'B', 'A', 'D', '!', 0, 1,
+                                              2,   3,   4,   5,   6, 7};
+  {
+    std::ofstream out1(fields_dir / "corrupt_json.glb",
+                       std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out1.is_open());
+    out1.write(reinterpret_cast<const char*>(corrupt_json_glb.data()),
+               static_cast<std::streamsize>(corrupt_json_glb.size()));
+    std::ofstream out2(fields_dir / "bad_magic.glb",
+                       std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out2.is_open());
+    out2.write(reinterpret_cast<const char*>(bad_magic_glb.data()),
+               static_cast<std::streamsize>(bad_magic_glb.size()));
+  }
+
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = true;
+  cfg.demo_camera_count = 1;
+  cfg.width = 640;
+  cfg.height = 360;
+  cfg.fps = 15.0;
+  cfg.config_path = tmp_dir / "vision_config.json";
+  cfg.record_dir = tmp_dir / "rec";
+  cfg.models_dir = tmp_dir / "models";
+  cfg.fields_dir = fields_dir;
+  cfg.load_persisted_config = false;
+  cfg.nt4_config.enabled = false;
+
+  VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+
+  // With only corrupt .glb files, startup succeeds cleanly and fails closed to
+  // active_mesh == "" (404 on GET /api/field/mesh.glb).
+  const auto st0 =
+      nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+  EXPECT_EQ(st0["field_3d"]["active_mesh"], "");
+  EXPECT_EQ(DoHttp(port, "GET", "/api/field/mesh.glb").status, 404);
+  ASSERT_EQ(srv.ActiveSyntheticFieldGlbPathsForTesting().size(), 1u);
+  EXPECT_TRUE(srv.ActiveSyntheticFieldGlbPathsForTesting()[0].empty());
+
+  // Upload a valid non-matching .glb (without activate=1); because the user has
+  // NOT explicitly turned 3D CAD off, ApplyFieldLayout() auto-selects the first
+  // valid .glb as a clean fallback.
+  const std::vector<uint8_t> valid_glb = BuildMinimalValidGlbBytes();
+  ASSERT_EQ(
+      DoBinaryPost(port, "/api/field/mesh/upload?filename=2025_reefscape.glb",
+                   valid_glb)
+          .status,
+      200);
+  const auto layout_resp = DoHttp(port, "POST", "/api/layout",
+                                  R"({"preset":"2026-rebuilt-andymark"})");
+  ASSERT_EQ(layout_resp.status, 200) << layout_resp.body;
+  EXPECT_EQ(
+      nlohmann::json::parse(layout_resp.body)["field_3d"]["active_mesh"],
+      "2025_reefscape.glb");
+  EXPECT_EQ(DoHttp(port, "GET", "/api/field/mesh.glb").status, 200);
+  std::error_code ec;
+  const std::string expected_canon_path =
+      std::filesystem::weakly_canonical(fields_dir / "2025_reefscape.glb", ec)
+          .string();
+  ASSERT_FALSE(ec);
+  ASSERT_EQ(srv.ActiveSyntheticFieldGlbPathsForTesting().size(), 1u);
+  EXPECT_EQ(srv.ActiveSyntheticFieldGlbPathsForTesting()[0],
+            expected_canon_path);
+
+  srv.Stop();
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(VisionServerTest, BundledCatalogLoadsIntoGetApiCatalogAndState) {
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / "theia_bundled_catalog_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = true;
+  cfg.demo_camera_count = 1;
+  cfg.width = 640;
+  cfg.height = 360;
+  cfg.fps = 15.0;
+  cfg.config_path = tmp_dir / "vision_config.json";
+  cfg.record_dir = tmp_dir / "rec";
+  cfg.models_dir = tmp_dir / "models";
+  cfg.fields_dir = tmp_dir / "fields";
+  cfg.load_persisted_config = false;
+  cfg.nt4_config.enabled = false;
+
+  VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+
+  const auto cat_resp = DoHttp(port, "GET", "/api/catalog");
+  ASSERT_EQ(cat_resp.status, 200) << cat_resp.body;
+  const auto cat_json = nlohmann::json::parse(cat_resp.body);
+  ASSERT_TRUE(cat_json.contains("assets"));
+  ASSERT_TRUE(cat_json["assets"].is_array());
+  EXPECT_GE(cat_json["assets"].size(), 7u);
+
+  bool saw_depth = false;
+  bool saw_field = false;
+  for (const auto& item : cat_json["assets"]) {
+    ASSERT_TRUE(item.is_object());
+    EXPECT_TRUE(item["id"].is_string());
+    EXPECT_TRUE(item["name"].is_string());
+    EXPECT_TRUE(item["display_name"].is_string());
+    EXPECT_TRUE(item["description"].is_string());
+    EXPECT_TRUE(item["kind"].is_string());
+    EXPECT_TRUE(item["runtime"].is_string());
+    EXPECT_TRUE(item["target_dir"].is_string());
+    EXPECT_TRUE(item["default_sync"].is_boolean());
+    EXPECT_TRUE(item["size_bytes"].is_number_unsigned());
+    EXPECT_EQ(item["installed"], false);
+    EXPECT_EQ(item["state"], "not_installed");
+    EXPECT_EQ(item["progress_pct"], 0);
+    EXPECT_EQ(item["error"], "");
+    EXPECT_TRUE(item["recommended_config"].is_object());
+    if (item["id"] == "depth-anything-v2-small-f16p6") saw_depth = true;
+    if (item["id"] == "2026-rebuilt-field-glb") saw_field = true;
+  }
+  EXPECT_TRUE(saw_depth);
+  EXPECT_TRUE(saw_field);
+
+  const auto state_json =
+      nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+  ASSERT_TRUE(state_json.contains("asset_catalog"));
+  EXPECT_EQ(state_json["asset_catalog"], cat_json["assets"]);
+
+  srv.Stop();
+
+  // Missing catalog file fails soft cleanly with empty catalog array.
+  ServerConfig missing_cfg = cfg;
+  missing_cfg.catalog_path = tmp_dir / "nonexistent_catalog.json";
+  VisionServer srv2(missing_cfg);
+  ASSERT_TRUE(srv2.Start());
+  const auto empty_cat = nlohmann::json::parse(
+      DoHttp(srv2.bound_port(), "GET", "/api/catalog").body);
+  ASSERT_TRUE(empty_cat["assets"].is_array());
+  EXPECT_TRUE(empty_cat["assets"].empty());
+  srv2.Stop();
+
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(VisionServerTest,
+     CatalogDownloadDirectZipMultiFileAutoActivateAndDeduplicate) {
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / "theia_catalog_download_ok_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+  const auto models_dir = tmp_dir / "models";
+  const auto fields_dir = tmp_dir / "fields";
+
+  const std::vector<uint8_t> field_glb = BuildMinimalValidGlbBytes(32u);
+  const std::vector<uint8_t> zip_model = BuildTestZipBytes({
+      TestZipEntry{"zip_depth.mlpackage/Manifest.json", R"({"root":"m"})"},
+      TestZipEntry{"zip_depth.mlpackage/Data/com.apple.CoreML/model.mlmodel",
+                   "FAKE_COREML_BYTES_ZIP"},
+  });
+  const std::string mf_manifest = R"({"fileFormatVersion":"1.0.0"})";
+  const std::string mf_model = "FAKE_COREML_MULTIFILE_WEIGHTS_DATA";
+
+  const std::string url_field = "https://example.invalid/assets/2026_rebuilt.glb";
+  const std::string url_zip =
+      "https://example.invalid/assets/zip_depth.mlpackage.zip";
+  const std::string url_mf_manifest =
+      "https://example.invalid/assets/multi_depth.mlpackage/Manifest.json";
+  const std::string url_mf_model =
+      "https://example.invalid/assets/multi_depth.mlpackage/Data/com.apple.CoreML/model.mlmodel";
+
+  const nlohmann::json catalog_doc = {
+      {"schema_version", 1},
+      {"assets",
+       nlohmann::json::array({
+           {
+               {"id", "test-field-glb"},
+               {"name", "2026_rebuilt.glb"},
+               {"display_name", "Test 2026 Field"},
+               {"description", "Hermetic test field GLB"},
+               {"kind", "field_3d"},
+               {"runtime", "metal"},
+               {"target_dir", "fields"},
+               {"default_sync", true},
+               {"size_bytes", field_glb.size()},
+               {"url", url_field},
+               {"sha256", vision::Sha256Hex(field_glb.data(), field_glb.size())},
+               {"recommended_config", {{"field_layout", "2026-rebuilt-welded"}}},
+           },
+           {
+               {"id", "test-zip-model"},
+               {"name", "zip_depth.mlpackage"},
+               {"display_name", "Test Zip Depth"},
+               {"description", "Hermetic zipped mlpackage"},
+               {"kind", "ml_depth"},
+               {"runtime", "coreml"},
+               {"target_dir", "models"},
+               {"default_sync", true},
+               {"size_bytes", zip_model.size()},
+               {"archive_url", url_zip},
+               {"archive_sha256",
+                vision::Sha256Hex(zip_model.data(), zip_model.size())},
+               {"archive_size_bytes", zip_model.size()},
+               {"recommended_config", {{"runtime", "coreml"}}},
+           },
+           {
+               {"id", "test-multifile-model"},
+               {"name", "multi_depth.mlpackage"},
+               {"display_name", "Test MultiFile Depth"},
+               {"description", "Hermetic multi-file mlpackage"},
+               {"kind", "ml_depth"},
+               {"runtime", "coreml"},
+               {"target_dir", "models"},
+               {"default_sync", false},
+               {"size_bytes", mf_manifest.size() + mf_model.size()},
+               {"recommended_config", {{"runtime", "coreml"}}},
+               {"files",
+                nlohmann::json::array({
+                    {
+                        {"rel_path", "Manifest.json"},
+                        {"url", url_mf_manifest},
+                        {"sha256", vision::Sha256Hex(mf_manifest)},
+                        {"size_bytes", mf_manifest.size()},
+                    },
+                    {
+                        {"rel_path", "Data/com.apple.CoreML/model.mlmodel"},
+                        {"url", url_mf_model},
+                        {"sha256", vision::Sha256Hex(mf_model)},
+                        {"size_bytes", mf_model.size()},
+                    },
+                })},
+           },
+       })},
+  };
+  const auto catalog_path = tmp_dir / "catalog.json";
+  {
+    std::ofstream out(catalog_path, std::ios::trunc);
+    ASSERT_TRUE(out.is_open());
+    out << catalog_doc.dump(2);
+  }
+
+  std::unordered_map<std::string, std::vector<uint8_t>> mock_blobs = {
+      {url_field, field_glb},
+      {url_zip, zip_model},
+      {url_mf_manifest,
+       std::vector<uint8_t>(mf_manifest.begin(), mf_manifest.end())},
+      {url_mf_model, std::vector<uint8_t>(mf_model.begin(), mf_model.end())},
+  };
+
+  // Synchronization barrier to pause the first field download so we can verify
+  // concurrent deduplication (HTTP 200) while downloading.
+  std::mutex gate_mu;
+  std::condition_variable gate_cv;
+  bool field_fetch_started = false;
+  bool release_field_fetch = false;
+  std::atomic<int> field_fetch_count{0};
+
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = true;
+  cfg.demo_camera_count = 1;
+  cfg.width = 640;
+  cfg.height = 360;
+  cfg.fps = 15.0;
+  cfg.config_path = tmp_dir / "vision_config.json";
+  cfg.record_dir = tmp_dir / "rec";
+  cfg.models_dir = models_dir;
+  cfg.fields_dir = fields_dir;
+  cfg.catalog_path = catalog_path;
+  cfg.load_persisted_config = false;
+  cfg.nt4_config.enabled = false;
+  cfg.catalog_fetch_fn =
+      [&](std::string_view url, const std::filesystem::path& dest,
+          uint64_t /*expected_size*/, const std::atomic<bool>& cancel_flag,
+          const std::function<void(uint64_t)>& on_progress,
+          std::string* error) -> bool {
+    if (url == url_field) {
+      field_fetch_count.fetch_add(1, std::memory_order_relaxed);
+      std::unique_lock lk(gate_mu);
+      field_fetch_started = true;
+      gate_cv.notify_all();
+      gate_cv.wait(lk, [&]() {
+        return release_field_fetch || cancel_flag.load(std::memory_order_acquire);
+      });
+      if (cancel_flag.load(std::memory_order_acquire)) {
+        if (error) *error = "cancelled";
+        return false;
+      }
+    }
+    const auto it = mock_blobs.find(std::string(url));
+    if (it == mock_blobs.end()) {
+      if (error) *error = "404 mock url not found";
+      return false;
+    }
+    std::ofstream out(dest, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) {
+      if (error) *error = "failed opening dest";
+      return false;
+    }
+    out.write(reinterpret_cast<const char*>(it->second.data()),
+              static_cast<std::streamsize>(it->second.size()));
+    if (!out.good()) {
+      if (error) *error = "failed writing dest";
+      return false;
+    }
+    if (on_progress) on_progress(it->second.size());
+    return true;
+  };
+
+  VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+
+  auto find_asset = [](const nlohmann::json& assets,
+                       std::string_view id) -> nlohmann::json {
+    for (const auto& item : assets) {
+      if (item.value("id", "") == id) return item;
+    }
+    return nlohmann::json();
+  };
+  auto wait_for_asset_state = [&](std::string_view id,
+                                  std::string_view expected_state) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    nlohmann::json item;
+    while (std::chrono::steady_clock::now() < deadline) {
+      const auto j =
+          nlohmann::json::parse(DoHttp(port, "GET", "/api/catalog").body);
+      item = find_asset(j["assets"], id);
+      if (item.is_object() && item.value("state", "") == expected_state) {
+        return item;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    return item;
+  };
+
+  // 1. Direct field .glb download: starts with 202, deduplicates with 200 while
+  // in-flight, completes to installed, and auto-activates when no mesh active.
+  const auto dl1 = DoHttp(port, "POST", "/api/catalog/download",
+                          R"({"id":"test-field-glb"})");
+  ASSERT_EQ(dl1.status, 202) << dl1.body;
+  {
+    const auto j1 = nlohmann::json::parse(dl1.body);
+    EXPECT_EQ(j1["accepted"], true);
+    EXPECT_EQ(j1["asset"]["id"], "test-field-glb");
+    EXPECT_EQ(j1["asset"]["state"], "downloading");
+  }
+  {
+    std::unique_lock lk(gate_mu);
+    ASSERT_TRUE(gate_cv.wait_for(lk, std::chrono::seconds(5),
+                                 [&]() { return field_fetch_started; }));
+  }
+
+  // Concurrent duplicate request for same ID returns 200 and does NOT re-fetch.
+  const auto dup = DoHttp(port, "POST", "/api/catalog/download",
+                          R"({"id":"test-field-glb"})");
+  ASSERT_EQ(dup.status, 200) << dup.body;
+  EXPECT_EQ(nlohmann::json::parse(dup.body)["asset"]["state"], "downloading");
+
+  {
+    std::lock_guard lk(gate_mu);
+    release_field_fetch = true;
+  }
+  gate_cv.notify_all();
+
+  const auto field_done = wait_for_asset_state("test-field-glb", "installed");
+  ASSERT_EQ(field_done.value("state", ""), "installed") << field_done.dump();
+  EXPECT_EQ(field_done["installed"], true);
+  EXPECT_EQ(field_done["progress_pct"], 100);
+  EXPECT_EQ(field_done["error"], "");
+  EXPECT_EQ(field_fetch_count.load(), 1);
+
+  // Auto-activation runs right after install; wait briefly for active_mesh.
+  {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    std::string active_mesh;
+    while (std::chrono::steady_clock::now() < deadline) {
+      const auto st =
+          nlohmann::json::parse(DoHttp(port, "GET", "/api/field/meshes").body);
+      active_mesh = st.value("active_mesh", "");
+      if (active_mesh == "2026_rebuilt.glb") break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    EXPECT_EQ(active_mesh, "2026_rebuilt.glb");
+    EXPECT_EQ(DoHttp(port, "GET", "/api/field/mesh.glb").status, 200);
+    std::error_code ec;
+    const std::string canon_field =
+        std::filesystem::weakly_canonical(fields_dir / "2026_rebuilt.glb", ec)
+            .string();
+    ASSERT_FALSE(ec);
+    const auto syn_paths = srv.ActiveSyntheticFieldGlbPathsForTesting();
+    ASSERT_EQ(syn_paths.size(), 1u);
+    EXPECT_EQ(syn_paths[0], canon_field);
+  }
+
+  // Already-installed single download returns 200 without re-fetching.
+  const auto already = DoHttp(port, "POST", "/api/catalog/download",
+                              R"({"id":"test-field-glb"})");
+  ASSERT_EQ(already.status, 200) << already.body;
+  EXPECT_EQ(nlohmann::json::parse(already.body)["asset"]["state"], "installed");
+  EXPECT_EQ(field_fetch_count.load(), 1);
+
+  // 2. sync_defaults queues ONLY missing default_sync asset (`test-zip-model`),
+  // returns 202, and installs the zipped .mlpackage cleanly.
+  const auto sync_resp = DoHttp(port, "POST", "/api/catalog/download",
+                                R"({"sync_defaults":true})");
+  ASSERT_EQ(sync_resp.status, 202) << sync_resp.body;
+  const auto zip_done = wait_for_asset_state("test-zip-model", "installed");
+  ASSERT_EQ(zip_done.value("state", ""), "installed") << zip_done.dump();
+  EXPECT_EQ(zip_done["installed"], true);
+  EXPECT_EQ(zip_done["progress_pct"], 100);
+  EXPECT_TRUE(std::filesystem::is_regular_file(
+      models_dir / "zip_depth.mlpackage" / "Manifest.json"));
+  // Non-default asset remains not_installed after sync_defaults.
+  const auto cat_after_sync =
+      nlohmann::json::parse(DoHttp(port, "GET", "/api/catalog").body);
+  EXPECT_EQ(find_asset(cat_after_sync["assets"], "test-multifile-model")
+                .value("state", ""),
+            "not_installed");
+  // Second sync_defaults when all defaults are installed returns 200.
+  EXPECT_EQ(DoHttp(port, "POST", "/api/catalog/download",
+                   R"({"sync_defaults":true})")
+                .status,
+            200);
+
+  // 3. Multi-file bundle download (`kMultiFile`): downloads all files, verifies
+  // SHA-256 of each, atomically installs bundle, and exposes it in /api/models.
+  const auto mf_resp = DoHttp(port, "POST", "/api/catalog/download",
+                              R"({"id":"test-multifile-model"})");
+  ASSERT_EQ(mf_resp.status, 202) << mf_resp.body;
+  const auto mf_done =
+      wait_for_asset_state("test-multifile-model", "installed");
+  ASSERT_EQ(mf_done.value("state", ""), "installed") << mf_done.dump();
+  EXPECT_EQ(mf_done["installed"], true);
+  EXPECT_EQ(mf_done["progress_pct"], 100);
+  EXPECT_TRUE(std::filesystem::is_regular_file(
+      models_dir / "multi_depth.mlpackage" / "Manifest.json"));
+  EXPECT_TRUE(std::filesystem::is_regular_file(
+      models_dir / "multi_depth.mlpackage" / "Data" / "com.apple.CoreML" /
+      "model.mlmodel"));
+
+  const auto models_json =
+      nlohmann::json::parse(DoHttp(port, "GET", "/api/models").body);
+  bool saw_zip_model = false;
+  bool saw_multi_model = false;
+  for (const auto& m : models_json["models"]) {
+    if (m["name"] == "zip_depth.mlpackage") saw_zip_model = true;
+    if (m["name"] == "multi_depth.mlpackage") saw_multi_model = true;
+  }
+  EXPECT_TRUE(saw_zip_model);
+  EXPECT_TRUE(saw_multi_model);
+
+  srv.Stop();
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(VisionServerTest,
+     CatalogDownloadFailClosedSha256OfflineMatchLockAndInvalidRequests) {
+  const auto tmp_dir = std::filesystem::temp_directory_path() /
+                       "theia_catalog_download_fail_closed_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+  const auto models_dir = tmp_dir / "models";
+  const auto fields_dir = tmp_dir / "fields";
+
+  const std::string good_onnx = "ONNX_MODEL_PAYLOAD_VALID";
+  const std::string tampered_onnx = "ONNX_MODEL_PAYLOAD_TAMPERED";
+  const std::string url_sha = "https://example.invalid/assets/sha_check.onnx";
+  const std::string url_offline =
+      "https://example.invalid/assets/offline_retry.onnx";
+  const std::string url_lock =
+      "https://example.invalid/assets/mid_lock.onnx";
+
+  const nlohmann::json catalog_doc = {
+      {"schema_version", 1},
+      {"assets",
+       nlohmann::json::array({
+           {
+               {"id", "sha-mismatch-asset"},
+               {"name", "sha_check.onnx"},
+               {"display_name", "SHA Check"},
+               {"description", "Tests fail-closed SHA-256 verification"},
+               {"kind", "ml_object"},
+               {"runtime", "onnx"},
+               {"target_dir", "models"},
+               {"default_sync", false},
+               {"size_bytes", good_onnx.size()},
+               {"url", url_sha},
+               {"sha256", vision::Sha256Hex(good_onnx)},
+               {"recommended_config", nlohmann::json::object()},
+           },
+           {
+               {"id", "offline-asset"},
+               {"name", "offline_retry.onnx"},
+               {"display_name", "Offline Retry"},
+               {"description", "Tests offline error and retry recovery"},
+               {"kind", "ml_object"},
+               {"runtime", "onnx"},
+               {"target_dir", "models"},
+               {"default_sync", true},
+               {"size_bytes", good_onnx.size()},
+               {"url", url_offline},
+               {"sha256", vision::Sha256Hex(good_onnx)},
+               {"recommended_config", nlohmann::json::object()},
+           },
+           {
+               {"id", "mid-lock-asset"},
+               {"name", "mid_lock.onnx"},
+               {"display_name", "Mid Lock"},
+               {"description", "Tests commit_gate Match Lock abort"},
+               {"kind", "ml_object"},
+               {"runtime", "onnx"},
+               {"target_dir", "models"},
+               {"default_sync", false},
+               {"size_bytes", good_onnx.size()},
+               {"url", url_lock},
+               {"sha256", vision::Sha256Hex(good_onnx)},
+               {"recommended_config", nlohmann::json::object()},
+           },
+       })},
+  };
+  const auto catalog_path = tmp_dir / "catalog.json";
+  {
+    std::ofstream out(catalog_path, std::ios::trunc);
+    ASSERT_TRUE(out.is_open());
+    out << catalog_doc.dump(2);
+  }
+
+  std::atomic<bool> offline_mode{true};
+  std::mutex lock_gate_mu;
+  std::condition_variable lock_gate_cv;
+  bool mid_lock_started = false;
+  bool mid_lock_release = false;
+
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = true;
+  cfg.demo_camera_count = 1;
+  cfg.width = 640;
+  cfg.height = 360;
+  cfg.fps = 15.0;
+  cfg.config_path = tmp_dir / "vision_config.json";
+  cfg.record_dir = tmp_dir / "rec";
+  cfg.models_dir = models_dir;
+  cfg.fields_dir = fields_dir;
+  cfg.catalog_path = catalog_path;
+  cfg.load_persisted_config = false;
+  cfg.nt4_config.enabled = false;
+  cfg.catalog_fetch_fn =
+      [&](std::string_view url, const std::filesystem::path& dest,
+          uint64_t /*expected_size*/, const std::atomic<bool>& cancel_flag,
+          const std::function<void(uint64_t)>& /*on_progress*/,
+          std::string* error) -> bool {
+    if (url == url_offline && offline_mode.load(std::memory_order_acquire)) {
+      if (error) *error = "curl: (6) Could not resolve host: example.invalid";
+      return false;
+    }
+    if (url == url_lock) {
+      std::unique_lock lk(lock_gate_mu);
+      mid_lock_started = true;
+      lock_gate_cv.notify_all();
+      lock_gate_cv.wait(lk, [&]() {
+        return mid_lock_release || cancel_flag.load(std::memory_order_acquire);
+      });
+      if (cancel_flag.load(std::memory_order_acquire)) {
+        if (error) *error = "cancelled";
+        return false;
+      }
+    }
+    const std::string& payload =
+        (url == url_sha) ? tampered_onnx : good_onnx;
+    std::ofstream out(dest, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) return false;
+    out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    return out.good();
+  };
+
+  VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+
+  auto wait_for_asset_state = [&](std::string_view id,
+                                  std::string_view expected_state) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    nlohmann::json item;
+    while (std::chrono::steady_clock::now() < deadline) {
+      const auto j =
+          nlohmann::json::parse(DoHttp(port, "GET", "/api/catalog").body);
+      for (const auto& a : j["assets"]) {
+        if (a.value("id", "") == id) {
+          item = a;
+          break;
+        }
+      }
+      if (item.is_object() && item.value("state", "") == expected_state) {
+        return item;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    return item;
+  };
+
+  // 1. Invalid requests -> 400, unknown ID -> 404, cross-origin -> 403.
+  EXPECT_EQ(DoHttp(port, "POST", "/api/catalog/download", "not-json").status,
+            400);
+  EXPECT_EQ(DoHttp(port, "POST", "/api/catalog/download", "[]").status, 400);
+  EXPECT_EQ(DoHttp(port, "POST", "/api/catalog/download", "{}").status, 400);
+  EXPECT_EQ(DoHttp(port, "POST", "/api/catalog/download", R"({"id":""})").status,
+            400);
+  EXPECT_EQ(DoHttp(port, "POST", "/api/catalog/download",
+                   R"({"sync_defaults":false})")
+                .status,
+            400);
+  EXPECT_EQ(DoHttp(port, "POST", "/api/catalog/download",
+                   R"({"id":"offline-asset","sync_defaults":true})")
+                .status,
+            400);
+  EXPECT_EQ(DoHttp(port, "POST", "/api/catalog/download",
+                   R"({"id":"does-not-exist"})")
+                .status,
+            404);
+  EXPECT_EQ(DoHttp(port, "POST", "/api/catalog/download",
+                   R"({"id":"offline-asset"})",
+                   "Origin: https://evil.example\r\n")
+                .status,
+            403);
+
+  // 2. SHA-256 mismatch fails closed: state == "error", nothing installed,
+  // zero leaked staging files.
+  ASSERT_EQ(DoHttp(port, "POST", "/api/catalog/download",
+                   R"({"id":"sha-mismatch-asset"})")
+                .status,
+            202);
+  const auto sha_err = wait_for_asset_state("sha-mismatch-asset", "error");
+  ASSERT_EQ(sha_err.value("state", ""), "error") << sha_err.dump();
+  EXPECT_EQ(sha_err["installed"], false);
+  EXPECT_EQ(sha_err["progress_pct"], 0);
+  EXPECT_FALSE(sha_err.value("error", "").empty());
+  EXPECT_FALSE(std::filesystem::exists(models_dir / "sha_check.onnx"));
+  if (std::filesystem::exists(models_dir)) {
+    for (const auto& entry : std::filesystem::directory_iterator(models_dir)) {
+      EXPECT_FALSE(entry.path().filename().string().starts_with(".catalog-"))
+          << "Leaked staging artifact: " << entry.path();
+    }
+  }
+
+  // 3. Offline error surfaces clearly and recovers cleanly on retry.
+  ASSERT_EQ(DoHttp(port, "POST", "/api/catalog/download",
+                   R"({"id":"offline-asset"})")
+                .status,
+            202);
+  const auto off_err = wait_for_asset_state("offline-asset", "error");
+  ASSERT_EQ(off_err.value("state", ""), "error") << off_err.dump();
+  EXPECT_NE(off_err.value("error", "").find("Could not resolve host"),
+            std::string::npos);
+  EXPECT_FALSE(std::filesystem::exists(models_dir / "offline_retry.onnx"));
+
+  offline_mode.store(false, std::memory_order_release);
+  ASSERT_EQ(DoHttp(port, "POST", "/api/catalog/download",
+                   R"({"id":"offline-asset"})")
+                .status,
+            202);
+  const auto off_ok = wait_for_asset_state("offline-asset", "installed");
+  ASSERT_EQ(off_ok.value("state", ""), "installed") << off_ok.dump();
+  EXPECT_EQ(off_ok["installed"], true);
+  EXPECT_EQ(off_ok["error"], "");
+  EXPECT_TRUE(std::filesystem::is_regular_file(models_dir / "offline_retry.onnx"));
+
+  // 4. Match Lock enabled mid-download aborts commit atomically, and Match Lock
+  // rejects new download requests with HTTP 423.
+  ASSERT_EQ(DoHttp(port, "POST", "/api/catalog/download",
+                   R"({"id":"mid-lock-asset"})")
+                .status,
+            202);
+  {
+    std::unique_lock lk(lock_gate_mu);
+    ASSERT_TRUE(lock_gate_cv.wait_for(lk, std::chrono::seconds(5),
+                                      [&]() { return mid_lock_started; }));
+  }
+  ASSERT_EQ(DoHttp(port, "POST", "/api/config/match-lock", R"({"locked":true})")
+                .status,
+            200);
+  EXPECT_EQ(DoHttp(port, "POST", "/api/catalog/download",
+                   R"({"id":"sha-mismatch-asset"})")
+                .status,
+            423);
+  EXPECT_EQ(DoHttp(port, "POST", "/api/catalog/download",
+                   R"({"sync_defaults":true})")
+                .status,
+            423);
+  {
+    std::lock_guard lk(lock_gate_mu);
+    mid_lock_release = true;
+  }
+  lock_gate_cv.notify_all();
+
+  const auto lock_aborted = wait_for_asset_state("mid-lock-asset", "error");
+  ASSERT_EQ(lock_aborted.value("state", ""), "error") << lock_aborted.dump();
+  EXPECT_EQ(lock_aborted["installed"], false);
+  EXPECT_NE(lock_aborted.value("error", "").find("Match Lock"),
+            std::string::npos);
+  EXPECT_FALSE(std::filesystem::exists(models_dir / "mid_lock.onnx"));
+
+  srv.Stop();
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(VisionServerTest,
+     ConfigurablePoseValidationAndSingleTagTrustHttpPersistenceAndRejection) {
+  const auto tmp_dir = std::filesystem::temp_directory_path() /
+                       "theia_pose_validation_trust_http_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+  const auto cfg_path = tmp_dir / "vision_config.json";
+
+  SeededCameraConfig cam;
+  cam.stable_key = "sim:front";
+  cam.name = "front";
+  cam.width = 640;
+  cam.height = 360;
+  cam.fps = 40.0;
+  cam.has_camera_model = true;
+  cam.camera_model = gpu_apriltags::CameraModel::make_pinhole(
+      520.0, 520.0, 320.0, 180.0, 640, 360);
+  cam.extrinsics =
+      CameraExtrinsics::FromXyzYprDeg(0.25, 0.0, 0.45, 0.0, -5.0, 0.0);
+
+  auto make_server_cfg = [&](bool load_persisted) {
+    ServerConfig cfg;
+    cfg.bind_address = "127.0.0.1";
+    cfg.port = 0;
+    cfg.demo_mode = true;
+    cfg.sim_mode = true;
+    cfg.sim_rasterize = false;
+    cfg.sim_require_external_truth = true;
+    cfg.field_layout_path = "demo-arena";
+    cfg.config_path = cfg_path;
+    cfg.record_dir = tmp_dir / "rec";
+    cfg.models_dir = tmp_dir / "models";
+    cfg.fields_dir = tmp_dir / "fields";
+    cfg.load_persisted_config = load_persisted;
+    cfg.nt4_config.enabled = false;
+    cfg.seeded_cameras = {cam};
+    // Expose only Tag #2 (directly ahead at x=6.0, y=4.0, z=1.05) so every
+    // frame is deterministically a clean single-tag detection.
+    cfg.sim_truth_provider = [](const std::string& /*cam_name*/,
+                                int64_t capture_ns) -> SimTruthSample {
+      SimTruthSample s;
+      s.active = true;
+      s.robot_pose = Pose3d::FromSE3(MakeFieldRobotPose(2.5, 4.0, 0.0, 0.0));
+      s.visible_tag_mask = (1ULL << 2);
+      s.occlusion_active = true;
+      s.truth_time_ns = capture_ns;
+      return s;
+    };
+    return cfg;
+  };
+
+  {
+    VisionServer srv(make_server_cfg(/*load_persisted=*/false));
+    ASSERT_TRUE(srv.Start());
+    const uint16_t port = srv.bound_port();
+    const std::string cam_cfg_url = "/api/cameras/sim%3Afront/config";
+
+    auto wait_for_camera_trust = [&](std::string_view expected_trust,
+                                     bool expected_valid,
+                                     uint64_t min_seq = 0) {
+      const auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(8);
+      nlohmann::json st;
+      while (std::chrono::steady_clock::now() < deadline) {
+        st = nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+        const auto& res = st["cameras"][0]["latest_result"];
+        if (res.is_object() && res.contains("pose") && res["pose"].is_object()) {
+          const uint64_t seq = res.value("sequence", uint64_t{0});
+          if (seq > min_seq && res.value("pose_trust", "") == expected_trust &&
+              res["pose"].value("valid", !expected_valid) == expected_valid) {
+            return st;
+          }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      }
+      return st;
+    };
+
+    // 1. Initial single-tag pose succeeds with default pose-gate values.
+    const auto st0 = wait_for_camera_trust("single_tag_low_trust", true);
+    ASSERT_EQ(st0["cameras"][0]["latest_result"]["pose_trust"],
+              "single_tag_low_trust");
+    ASSERT_EQ(st0["cameras"][0]["latest_result"]["pose"]["valid"], true);
+    ASSERT_EQ(st0["cameras"][0]["latest_result"]["pose"]["tag_count"], 1);
+    const auto& det0 = st0["cameras"][0]["detector"];
+    EXPECT_DOUBLE_EQ(det0["max_single_tag_ambiguity"].get<double>(),
+                     vision::kDefaultMaxSingleTagAmbiguity);
+    EXPECT_DOUBLE_EQ(det0["high_ambiguity_warning_threshold"].get<double>(),
+                     vision::kDefaultHighAmbiguityWarningThreshold);
+    EXPECT_EQ(det0["reject_single_tag_poses"].get<bool>(), false);
+    EXPECT_DOUBLE_EQ(det0["single_tag_trust_scale"].get<double>(),
+                     vision::kDefaultSingleTagTrustScale);
+    EXPECT_DOUBLE_EQ(det0["max_tag_range_m"].get<double>(),
+                     vision::kDefaultMaxTagRangeM);
+    EXPECT_DOUBLE_EQ(det0["max_reproj_error_px"].get<double>(),
+                     vision::kDefaultMaxReprojErrorPx);
+
+    // 2. Fail closed with HTTP 400 on out-of-range or wrong-typed patches
+    // (both in `detector` and in `pipeline_stages` apriltag config).
+    for (const char* bad_body : {
+             R"({"detector":{"max_single_tag_ambiguity":0.005}})",
+             R"({"detector":{"max_single_tag_ambiguity":1.5}})",
+             R"({"detector":{"max_single_tag_ambiguity":"bad"}})",
+             R"({"detector":{"high_ambiguity_warning_threshold":-0.1}})",
+             R"({"detector":{"high_ambiguity_warning_threshold":1.2}})",
+             R"({"detector":{"reject_single_tag_poses":"yes"}})",
+             R"({"detector":{"single_tag_trust_scale":0.01}})",
+             R"({"detector":{"single_tag_trust_scale":1.5}})",
+             R"({"detector":{"max_tag_range_m":0.2}})",
+             R"({"detector":{"max_tag_range_m":25.0}})",
+             R"({"detector":{"max_reproj_error_px":0.1}})",
+             R"({"detector":{"max_reproj_error_px":30.0}})",
+             R"({"pipeline_stages":[{"id":"apriltag","kind":"apriltag","enabled":true,"config":{"single_tag_trust_scale":2.0}}]})",
+             R"({"pipeline_stages":[{"id":"apriltag","kind":"apriltag","enabled":true,"config":{"max_tag_range_m":0.1}}]})",
+         }) {
+      EXPECT_EQ(DoHttp(port, "POST", cam_cfg_url, bad_body).status, 400)
+          << "Expected 400 for body: " << bad_body;
+    }
+
+    // 3. Patch all 6 pose-validation & single-tag trust fields cleanly and
+    // verify `reject_single_tag_poses: true` produces `pose.valid == false`
+    // and `pose_trust == "single_tag_rejected"` on the single-tag scene.
+    const uint64_t seq_before_reject =
+        st0["cameras"][0]["latest_result"].value("sequence", uint64_t{0});
+    const nlohmann::json valid_patch = {
+        {"detector",
+         {
+             {"max_single_tag_ambiguity", 0.42},
+             {"high_ambiguity_warning_threshold", 0.22},
+             {"reject_single_tag_poses", true},
+             {"single_tag_trust_scale", 0.75},
+             {"max_tag_range_m", 12.0},
+             {"max_reproj_error_px", 6.5},
+         }},
+    };
+    const auto patch_resp =
+        DoHttp(port, "POST", cam_cfg_url, valid_patch.dump());
+    ASSERT_EQ(patch_resp.status, 200) << patch_resp.body;
+
+    const auto st_rej =
+        wait_for_camera_trust("single_tag_rejected", false, seq_before_reject);
+    const auto& det1 = st_rej["cameras"][0]["detector"];
+    EXPECT_DOUBLE_EQ(det1["max_single_tag_ambiguity"].get<double>(), 0.42);
+    EXPECT_DOUBLE_EQ(det1["high_ambiguity_warning_threshold"].get<double>(),
+                     0.22);
+    EXPECT_EQ(det1["reject_single_tag_poses"].get<bool>(), true);
+    EXPECT_DOUBLE_EQ(det1["single_tag_trust_scale"].get<double>(), 0.75);
+    EXPECT_DOUBLE_EQ(det1["max_tag_range_m"].get<double>(), 12.0);
+    EXPECT_DOUBLE_EQ(det1["max_reproj_error_px"].get<double>(), 6.5);
+
+    EXPECT_EQ(st_rej["cameras"][0]["latest_result"]["pose_trust"],
+              "single_tag_rejected");
+    EXPECT_EQ(st_rej["cameras"][0]["latest_result"]["pose"]["valid"], false);
+    EXPECT_EQ(st_rej["cameras"][0]["latest_result"]["is_single_tag"], true);
+    // Fusion must also fail closed when the sole camera is single_tag_rejected.
+    const auto deadline_f =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool fusion_invalid = false;
+    while (std::chrono::steady_clock::now() < deadline_f) {
+      const auto sf =
+          nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+      if (!sf["fusion"].value("valid", true)) {
+        fusion_invalid = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    EXPECT_TRUE(fusion_invalid);
+
+    // 4. Per-stage `apriltag` config override can re-enable single-tag poses
+    // and override `single_tag_trust_scale` independently of camera detector.
+    const uint64_t seq_before_stage =
+        st_rej["cameras"][0]["latest_result"].value("sequence", uint64_t{0});
+    const nlohmann::json stage_override = {
+        {"pipeline_stages",
+         nlohmann::json::array({
+             {{"id", "apriltag"},
+              {"kind", "apriltag"},
+              {"enabled", true},
+              {"config",
+               {{"reject_single_tag_poses", false},
+                {"single_tag_trust_scale", 0.85}}}},
+         })},
+    };
+    ASSERT_EQ(DoHttp(port, "POST", cam_cfg_url, stage_override.dump()).status,
+              200);
+    const auto st_stage =
+        wait_for_camera_trust("single_tag_low_trust", true, seq_before_stage);
+    EXPECT_EQ(st_stage["cameras"][0]["latest_result"]["pose_trust"],
+              "single_tag_low_trust");
+    EXPECT_EQ(st_stage["cameras"][0]["latest_result"]["pose"]["valid"], true);
+
+    // 5. Save config to disk and verify round-trip persistence across restart.
+    ASSERT_EQ(DoHttp(port, "POST", "/api/config/save", "{}").status, 200);
+    srv.Stop();
+  }
+
+  {
+    VisionServer srv_restarted(make_server_cfg(/*load_persisted=*/true));
+    ASSERT_TRUE(srv_restarted.Start());
+    const auto st_reloaded = nlohmann::json::parse(
+        DoHttp(srv_restarted.bound_port(), "GET", "/api/state").body);
+    const auto& det = st_reloaded["cameras"][0]["detector"];
+    EXPECT_DOUBLE_EQ(det["max_single_tag_ambiguity"].get<double>(), 0.42);
+    EXPECT_DOUBLE_EQ(det["high_ambiguity_warning_threshold"].get<double>(),
+                     0.22);
+    EXPECT_EQ(det["reject_single_tag_poses"].get<bool>(), true);
+    EXPECT_DOUBLE_EQ(det["single_tag_trust_scale"].get<double>(), 0.75);
+    EXPECT_DOUBLE_EQ(det["max_tag_range_m"].get<double>(), 12.0);
+    EXPECT_DOUBLE_EQ(det["max_reproj_error_px"].get<double>(), 6.5);
+    ASSERT_EQ(st_reloaded["cameras"][0]["pipeline_stages"].size(), 1u);
+    const auto& stage_cfg =
+        st_reloaded["cameras"][0]["pipeline_stages"][0]["config"];
+    EXPECT_EQ(stage_cfg["reject_single_tag_poses"].get<bool>(), false);
+    EXPECT_DOUBLE_EQ(stage_cfg["single_tag_trust_scale"].get<double>(), 0.85);
+    srv_restarted.Stop();
+  }
+
   std::filesystem::remove_all(tmp_dir);
 }
 

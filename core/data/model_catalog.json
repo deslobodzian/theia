@@ -1,0 +1,204 @@
+{
+  "schema_version": 1,
+  "assets": [
+    {
+      "id": "depth-anything-v2-small-f16p6",
+      "name": "DepthAnythingV2SmallF16P6.mlpackage",
+      "display_name": "Depth Anything v2 Small (FP16 6-bit Palettized)",
+      "description": "Apple CoreML 6-bit palettized Depth Anything v2 Small (518x392). Best quality-to-size ratio for Apple Silicon ANE.",
+      "kind": "ml_depth",
+      "runtime": "coreml",
+      "target_dir": "models",
+      "default_sync": true,
+      "size_bytes": 19038993,
+      "recommended_config": {
+        "runtime": "coreml",
+        "model_path": "DepthAnythingV2SmallF16P6.mlpackage",
+        "compute_units": "all",
+        "output_format": "inverse_depth",
+        "execution_mode": "async",
+        "target_fps": 30
+      },
+      "files": [
+        {
+          "rel_path": "Manifest.json",
+          "url": "https://huggingface.co/apple/coreml-depth-anything-v2-small/resolve/main/DepthAnythingV2SmallF16P6.mlpackage/Manifest.json",
+          "sha256": "70e469c0359c89851bde4cdc1d89bf13fa06d4fccd8907b9b5f744e548ecaadf",
+          "size_bytes": 617
+        },
+        {
+          "rel_path": "Data/com.apple.CoreML/model.mlmodel",
+          "url": "https://huggingface.co/apple/coreml-depth-anything-v2-small/resolve/main/DepthAnythingV2SmallF16P6.mlpackage/Data/com.apple.CoreML/model.mlmodel",
+          "sha256": "ee53b8f7e1682a66857b5a3d54cf04a97d89a98cf7b5979b5d726aaf9c24ad70",
+          "size_bytes": 416488
+        },
+        {
+          "rel_path": "Data/com.apple.CoreML/weights/weight.bin",
+          "url": "https://huggingface.co/apple/coreml-depth-anything-v2-small/resolve/main/DepthAnythingV2SmallF16P6.mlpackage/Data/com.apple.CoreML/weights/weight.bin",
+          "sha256": "3e9bcccc9e35ae6f9759551f481a3b77226510bd74536e059ee9780dda618381",
+          "size_bytes": 18621888
+        }
+      ]
+    },
+    {
+      "id": "depth-anything-v2-small-f16",
+      "name": "DepthAnythingV2SmallF16.mlpackage",
+      "display_name": "Depth Anything v2 Small (FP16)",
+      "description": "Apple CoreML full FP16 Depth Anything v2 Small (518x392) inverse-depth model for Apple Silicon ANE.",
+      "kind": "ml_depth",
+      "runtime": "coreml",
+      "target_dir": "models",
+      "default_sync": false,
+      "size_bytes": 49819122,
+      "recommended_config": {
+        "runtime": "coreml",
+        "model_path": "DepthAnythingV2SmallF16.mlpackage",
+        "compute_units": "all",
+        "output_format": "inverse_depth",
+        "execution_mode": "async",
+        "target_fps": 30
+      },
+      "files": [
+        {
+          "rel_path": "Manifest.json",
+          "url": "https://huggingface.co/apple/coreml-depth-anything-v2-small/resolve/main/DepthAnythingV2SmallF16.mlpackage/Manifest.json",
+          "sha256": "2883ae290c48fe916dc5ececac03a7d847fa277165a49ef5652fa1d2b9cb55f7",
+          "size_bytes": 617
+        },
+        {
+          "rel_path": "Data/com.apple.CoreML/model.mlmodel",
+          "url": "https://huggingface.co/apple/coreml-depth-anything-v2-small/resolve/main/DepthAnythingV2SmallF16.mlpackage/Data/com.apple.CoreML/model.mlmodel",
+          "sha256": "44ac97a3efcfd52113183fb2862ff59cd0368e9ec2e30a90a54980dd11407042",
+          "size_bytes": 399433
+        },
+        {
+          "rel_path": "Data/com.apple.CoreML/weights/weight.bin",
+          "url": "https://huggingface.co/apple/coreml-depth-anything-v2-small/resolve/main/DepthAnythingV2SmallF16.mlpackage/Data/com.apple.CoreML/weights/weight.bin",
+          "sha256": "fa60d9b6a155734f59029ebb882fd54e549bfaee3539c1a9cbd2cbbab64a0fed",
+          "size_bytes": 49419072
+        }
+      ]
+    },
+    {
+      "id": "depth-anything-v2-small-f16p8",
+      "name": "DepthAnythingV2SmallF16P8.mlpackage",
+      "display_name": "Depth Anything v2 Small (FP16 8-bit Palettized)",
+      "description": "Apple CoreML 8-bit palettized Depth Anything v2 Small (518x392) inverse-depth model for Apple Silicon ANE.",
+      "kind": "ml_depth",
+      "runtime": "coreml",
+      "target_dir": "models",
+      "default_sync": false,
+      "size_bytes": 25247952,
+      "recommended_config": {
+        "runtime": "coreml",
+        "model_path": "DepthAnythingV2SmallF16P8.mlpackage",
+        "compute_units": "all",
+        "output_format": "inverse_depth",
+        "execution_mode": "async",
+        "target_fps": 30
+      },
+      "files": [
+        {
+          "rel_path": "Manifest.json",
+          "url": "https://huggingface.co/apple/coreml-depth-anything-v2-small/resolve/main/DepthAnythingV2SmallF16P8.mlpackage/Manifest.json",
+          "sha256": "5530317f2a7c4318b34efd9855694480a78122d8be89e703278b0f7b9337dbdc",
+          "size_bytes": 617
+        },
+        {
+          "rel_path": "Data/com.apple.CoreML/model.mlmodel",
+          "url": "https://huggingface.co/apple/coreml-depth-anything-v2-small/resolve/main/DepthAnythingV2SmallF16P8.mlpackage/Data/com.apple.CoreML/model.mlmodel",
+          "sha256": "da3f4c6a8be93a439b1bc56ba57074c09f270b3d28052d798bc106d1259e5a1d",
+          "size_bytes": 416615
+        },
+        {
+          "rel_path": "Data/com.apple.CoreML/weights/weight.bin",
+          "url": "https://huggingface.co/apple/coreml-depth-anything-v2-small/resolve/main/DepthAnythingV2SmallF16P8.mlpackage/Data/com.apple.CoreML/weights/weight.bin",
+          "sha256": "660a57cf7becfeac080a9bb02a263be59fd57b5c4d17ff8912833bc8b6edae04",
+          "size_bytes": 24830720
+        }
+      ]
+    },
+    {
+      "id": "yolo26n-depth-768x576-f16",
+      "name": "yolo26n-depth-768x576-f16.mlpackage",
+      "display_name": "YOLO26n Depth (768x576 FP16)",
+      "description": "Ultra-fast CoreML FP16 metric depth model (768x576, ~8 ms on M4 Pro ANE) for real-time obstacle mapping.",
+      "kind": "ml_depth",
+      "runtime": "coreml",
+      "target_dir": "models",
+      "default_sync": true,
+      "size_bytes": 10507176,
+      "archive_url": "https://github.com/deslobodzian/theia/releases/download/assets-v1/yolo26n-depth-768x576-f16.mlpackage.zip",
+      "archive_sha256": "954671820420e28616246017a4ae079fba5feb694a23a8819b889f7950cabadf",
+      "archive_size_bytes": 9735273,
+      "recommended_config": {
+        "runtime": "coreml",
+        "model_path": "yolo26n-depth-768x576-f16.mlpackage",
+        "compute_units": "all",
+        "output_format": "metric_m",
+        "execution_mode": "async",
+        "target_fps": 30
+      }
+    },
+    {
+      "id": "yolo26s-depth-768x576-f16",
+      "name": "yolo26s-depth-768x576-f16.mlpackage",
+      "display_name": "YOLO26s Depth (768x576 FP16)",
+      "description": "Higher-capacity CoreML FP16 metric depth model (768x576) balancing accuracy and ANE speed.",
+      "kind": "ml_depth",
+      "runtime": "coreml",
+      "target_dir": "models",
+      "default_sync": false,
+      "size_bytes": 24228796,
+      "archive_url": "https://github.com/deslobodzian/theia/releases/download/assets-v1/yolo26s-depth-768x576-f16.mlpackage.zip",
+      "archive_sha256": "46593e0c8ee47d21cf5f71c57c539a4f227adecd356257e83104b94e9d9218b0",
+      "archive_size_bytes": 22443005,
+      "recommended_config": {
+        "runtime": "coreml",
+        "model_path": "yolo26s-depth-768x576-f16.mlpackage",
+        "compute_units": "all",
+        "output_format": "metric_m",
+        "execution_mode": "async",
+        "target_fps": 20
+      }
+    },
+    {
+      "id": "yolo26n-depth-512x384-f16",
+      "name": "yolo26n-depth-512x384-f16.mlpackage",
+      "display_name": "YOLO26n Depth (512x384 FP16)",
+      "description": "Lowest-latency CoreML FP16 metric depth model (512x384) for high-FPS multi-camera rigs.",
+      "kind": "ml_depth",
+      "runtime": "coreml",
+      "target_dir": "models",
+      "default_sync": false,
+      "size_bytes": 10507154,
+      "archive_url": "https://github.com/deslobodzian/theia/releases/download/assets-v1/yolo26n-depth-512x384-f16.mlpackage.zip",
+      "archive_sha256": "79cd794e516eddf38bf15f64139fae81c3f19c20c8a76c7c3a81f44e26633eba",
+      "archive_size_bytes": 9735241,
+      "recommended_config": {
+        "runtime": "coreml",
+        "model_path": "yolo26n-depth-512x384-f16.mlpackage",
+        "compute_units": "all",
+        "output_format": "metric_m",
+        "execution_mode": "async",
+        "target_fps": 60
+      }
+    },
+    {
+      "id": "2026-rebuilt-field-glb",
+      "name": "2026_rebuilt.glb",
+      "display_name": "2026 FRC REBUILT 3D Field CAD",
+      "description": "Official 2026 FRC REBUILT full-arena 3D CAD mesh (.glb) for Metal PBR simulation and 3D SLAM viewport overlay.",
+      "kind": "field_3d",
+      "runtime": "metal",
+      "target_dir": "fields",
+      "default_sync": true,
+      "size_bytes": 70281464,
+      "url": "https://github.com/deslobodzian/theia/releases/download/assets-v1/2026_rebuilt.glb",
+      "sha256": "8126620abbf822a7753cff5a8e199bdf437878e8ee57d31db1fac9f200fd41ec",
+      "recommended_config": {
+        "field_layout": "2026-rebuilt-welded"
+      }
+    }
+  ]
+}

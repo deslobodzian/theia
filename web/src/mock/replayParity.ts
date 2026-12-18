@@ -25,6 +25,11 @@ import {
   DEFAULT_CIRCLES_DIAMETER_M,
   DEFAULT_CIRCLES_ROWS,
   DEFAULT_CIRCLES_SPACING_M,
+  DEFAULT_HIGH_AMBIGUITY_WARN,
+  DEFAULT_MAX_REPROJ_ERROR_PX,
+  DEFAULT_MAX_SINGLE_TAG_AMBIGUITY,
+  DEFAULT_MAX_TAG_RANGE_M,
+  DEFAULT_SINGLE_TAG_TRUST_SCALE,
   GOOD_CALIBRATION_RMS_PX,
   MAX_CHARUCO_DIM,
   MAX_CHARUCO_MARKER_RATIO,
@@ -34,7 +39,12 @@ import {
   MAX_CIRCLES_COLS,
   MAX_CIRCLES_ROWS,
   MAX_CIRCLES_SPACING_M,
+  MAX_HIGH_AMBIGUITY_WARN,
   MAX_IMAGE_DIMENSION_PX,
+  MAX_MAX_REPROJ_ERROR_PX,
+  MAX_MAX_TAG_RANGE_M,
+  MAX_SINGLE_TAG_AMBIGUITY,
+  MAX_SINGLE_TAG_TRUST_SCALE,
   MIN_CHARUCO_DIM,
   MIN_CHARUCO_SQUARE_SIZE_M,
   MIN_CHECKERBOARD_DIM,
@@ -42,6 +52,11 @@ import {
   MIN_CIRCLES_COLS,
   MIN_CIRCLES_ROWS,
   MIN_CIRCLES_SPACING_M,
+  MIN_HIGH_AMBIGUITY_WARN,
+  MIN_MAX_REPROJ_ERROR_PX,
+  MIN_MAX_TAG_RANGE_M,
+  MIN_SINGLE_TAG_AMBIGUITY,
+  MIN_SINGLE_TAG_TRUST_SCALE,
   POOR_CALIBRATION_RMS_PX,
   UNKNOWN_REPROJ_ERROR_PX,
   type ArucoDictionaryId,
@@ -54,6 +69,7 @@ import {
   type CameraCalibrationEntry,
   type DetectorSettings,
   type DistortionModel,
+  type PipelineStageSpec,
 } from '../types';
 
 const HTTP_STATUS_BAD_REQUEST = 400;
@@ -614,9 +630,22 @@ function requireFiniteDetectorNumber(value: unknown, field: string): number {
   return value;
 }
 
+function requireBoundedDetectorNumber(
+  value: unknown,
+  field: string,
+  min: number,
+  max: number,
+): number {
+  const num = requireFiniteDetectorNumber(value, field);
+  if (num < min || num > max) {
+    badRequest(`detector.${field} must be within [${min}, ${max}].`);
+  }
+  return num;
+}
+
 /**
- * Applies a partial DetectorSettings patch with the exact clamping and enum
- * normalization rules of vision::DetectorSettings::ApplyJsonPatch (core/pipeline.cc).
+ * Applies a partial DetectorSettings patch with the exact clamping, fail-closed
+ * range validation, and enum normalization rules of vision::DetectorSettings::ApplyJsonPatch.
  */
 export function applyDetectorSettingsPatch(
   current: DetectorSettings,
@@ -682,7 +711,89 @@ export function applyDetectorSettingsPatch(
       next.gpu_roi_mode = 'auto_tile';
     }
   }
+  if (patch.max_single_tag_ambiguity !== undefined) {
+    next.max_single_tag_ambiguity = requireBoundedDetectorNumber(
+      patch.max_single_tag_ambiguity,
+      'max_single_tag_ambiguity',
+      MIN_SINGLE_TAG_AMBIGUITY,
+      MAX_SINGLE_TAG_AMBIGUITY,
+    );
+  }
+  if (patch.high_ambiguity_warning_threshold !== undefined) {
+    next.high_ambiguity_warning_threshold = requireBoundedDetectorNumber(
+      patch.high_ambiguity_warning_threshold,
+      'high_ambiguity_warning_threshold',
+      MIN_HIGH_AMBIGUITY_WARN,
+      MAX_HIGH_AMBIGUITY_WARN,
+    );
+  }
+  if (patch.reject_single_tag_poses !== undefined) {
+    if (typeof patch.reject_single_tag_poses !== 'boolean') {
+      badRequest('detector.reject_single_tag_poses must be a boolean.');
+    }
+    next.reject_single_tag_poses = patch.reject_single_tag_poses;
+  }
+  if (patch.single_tag_trust_scale !== undefined) {
+    next.single_tag_trust_scale = requireBoundedDetectorNumber(
+      patch.single_tag_trust_scale,
+      'single_tag_trust_scale',
+      MIN_SINGLE_TAG_TRUST_SCALE,
+      MAX_SINGLE_TAG_TRUST_SCALE,
+    );
+  }
+  if (patch.max_tag_range_m !== undefined) {
+    next.max_tag_range_m = requireBoundedDetectorNumber(
+      patch.max_tag_range_m,
+      'max_tag_range_m',
+      MIN_MAX_TAG_RANGE_M,
+      MAX_MAX_TAG_RANGE_M,
+    );
+  }
+  if (patch.max_reproj_error_px !== undefined) {
+    next.max_reproj_error_px = requireBoundedDetectorNumber(
+      patch.max_reproj_error_px,
+      'max_reproj_error_px',
+      MIN_MAX_REPROJ_ERROR_PX,
+      MAX_MAX_REPROJ_ERROR_PX,
+    );
+  }
   return next;
+}
+
+/**
+ * Resolves effective AprilTag pose-validation & single-tag trust settings
+ * by layering the first enabled `apriltag` stage's config on top of `base`
+ * (matches vision::EffectiveAprilTagDetectorSettings in core/persistence.cc).
+ */
+export function resolveReplayEffectiveAprilTagDetector(
+  base: DetectorSettings,
+  stages?: readonly PipelineStageSpec[],
+): DetectorSettings {
+  const defaulted: DetectorSettings = {
+    ...base,
+    max_single_tag_ambiguity:
+      base.max_single_tag_ambiguity ?? DEFAULT_MAX_SINGLE_TAG_AMBIGUITY,
+    high_ambiguity_warning_threshold:
+      base.high_ambiguity_warning_threshold ?? DEFAULT_HIGH_AMBIGUITY_WARN,
+    reject_single_tag_poses: Boolean(base.reject_single_tag_poses),
+    single_tag_trust_scale:
+      base.single_tag_trust_scale ?? DEFAULT_SINGLE_TAG_TRUST_SCALE,
+    max_tag_range_m: base.max_tag_range_m ?? DEFAULT_MAX_TAG_RANGE_M,
+    max_reproj_error_px:
+      base.max_reproj_error_px ?? DEFAULT_MAX_REPROJ_ERROR_PX,
+  };
+  const activeStage = stages?.find((st) => st.enabled && st.kind === 'apriltag');
+  if (!activeStage?.config || Object.keys(activeStage.config).length === 0) {
+    return defaulted;
+  }
+  try {
+    return applyDetectorSettingsPatch(
+      defaulted,
+      activeStage.config as Partial<DetectorSettings>,
+    );
+  } catch {
+    return defaulted;
+  }
 }
 
 export function describeReplayBackend(det: DetectorSettings): string {

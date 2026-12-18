@@ -3,15 +3,25 @@ import {renderToStaticMarkup} from 'react-dom/server';
 import {describe, expect, it} from 'vitest';
 import {ReplayVisionTransport} from '../mock/replayTransport';
 import {createVisionStore, DEFAULT_OVERLAY_OPTIONS} from '../store/visionStore';
-import type {AppSnapshot, CameraState, MlCapabilities, PipelineStageSpec} from '../types';
+import type {
+  AppSnapshot,
+  CameraState,
+  CatalogAssetStatus,
+  MlCapabilities,
+  PipelineStageSpec,
+} from '../types';
 import {CameraTuningView} from './CameraTuningView';
+import {SetupTestingView} from './SetupTestingView';
 import {
+  applyCatalogModelToStages,
   buildPresetStages,
+  clearAprilTagPoseOverrides,
   createStageByKind,
   editLabelsDraftText,
   parseLabelsCsv,
   PIPELINE_PRESETS,
   PipelinesTab,
+  resolveEffectiveAprilTagPoseConfig,
   resolveSelectedModelOption,
   runModelFolderUpload,
   syncLabelsDraftText,
@@ -943,5 +953,518 @@ describe('PipelinesTab presets, validation, rendering, and CameraTuningView inte
     expect(selectCalled).toBe(false);
     expect(statusesErr[statusesErr.length - 1].tone).toBe('fault');
     expect(statusesErr[statusesErr.length - 1].text).toMatch(/\.mlpackage or \.mlmodelc/i);
+  });
+
+  it('renders Downloadable Models & 3D Field catalog states and executes Replay download -> installed + Match Lock 423', async () => {
+    const catalog: CatalogAssetStatus[] = [
+      {
+        id: 'depth_p6',
+        name: 'DepthAnythingV2SmallF16P6.mlpackage',
+        display_name: 'DepthAnything v2 Small (FP16-P6)',
+        description: 'Apple CoreML 6-bit depth',
+        kind: 'ml_depth',
+        runtime: 'coreml',
+        target_dir: 'models',
+        default_sync: true,
+        size_bytes: 19_084_083,
+        installed: true,
+        state: 'installed',
+        progress_pct: 100,
+        error: '',
+        recommended_config: {input_width: 518, input_height: 392},
+      },
+      {
+        id: 'yolo_depth',
+        name: 'yolo26n-depth-768x576-f16.mlpackage',
+        display_name: 'YOLO26n Depth 768×576',
+        description: 'Fast depth',
+        kind: 'ml_depth',
+        runtime: 'coreml',
+        target_dir: 'models',
+        default_sync: true,
+        size_bytes: 10_485_760,
+        installed: false,
+        state: 'downloading',
+        progress_pct: 45,
+        error: '',
+      },
+      {
+        id: 'yolo_s_depth',
+        name: 'yolo26s-depth-768x576-f16.mlpackage',
+        display_name: 'YOLO26s Depth 768×576',
+        description: 'Higher accuracy depth',
+        kind: 'ml_depth',
+        runtime: 'coreml',
+        target_dir: 'models',
+        default_sync: false,
+        size_bytes: 24_000_000,
+        installed: false,
+        state: 'error',
+        progress_pct: 0,
+        error: 'Offline — unable to reach GitHub Releases',
+      },
+      {
+        id: 'field_2026_rebuilt',
+        name: '2026_rebuilt.glb',
+        display_name: '2026 FRC Rebuilt Field CAD (.glb)',
+        description: 'Official 2026 field CAD',
+        kind: 'field_3d',
+        runtime: '',
+        target_dir: 'fields',
+        default_sync: true,
+        size_bytes: 70_281_464,
+        installed: false,
+        state: 'not_installed',
+        progress_pct: 0,
+        error: '',
+      },
+    ];
+
+    const cam = makeCamera();
+    const caps = makeMlCapabilities();
+    const pipeHtml = renderToStaticMarkup(
+      createElement(PipelinesTab, {
+        camera: cam,
+        mlCapabilities: caps,
+        assetCatalog: catalog,
+        disabled: false,
+        unsavedChanges: false,
+        saving: false,
+        onUpdateConfig: async () => true,
+        onSaveConfig: async () => {},
+        onRefreshModels: async () => caps,
+        onUploadModel: async () => null,
+        onDownloadCatalogAsset: async () => null,
+        onSyncDefaultCatalogAssets: async () => null,
+      }),
+    );
+    expect(pipeHtml).toContain('Downloadable Models (1/3 installed)');
+    expect(pipeHtml).toContain('DepthAnything v2 Small (FP16-P6)');
+    expect(pipeHtml).toContain('>Installed<');
+    expect(pipeHtml).toContain('>Use<');
+    expect(pipeHtml).toContain('Downloading 45%');
+    expect(pipeHtml).toContain('>Retry<');
+    expect(pipeHtml).toContain('Offline — unable to reach GitHub Releases');
+    expect(pipeHtml).toContain('Syncing…');
+    // Field assets stay out of the ML Models catalog section
+    expect(pipeHtml).not.toContain('2026 FRC Rebuilt Field CAD (.glb)');
+
+    const snap = makeSnapshot(cam);
+    snap.asset_catalog = catalog;
+    snap.field_3d = {
+      fields_dir: '~/.config/frc-vision/fields',
+      active_mesh: '',
+      metal_renderer_available: true,
+      meshes: [],
+    };
+    const setupHtml = renderToStaticMarkup(
+      createElement(SetupTestingView, {
+        snapshot: snap,
+        transportMode: 'live',
+        disabled: false,
+        saving: false,
+        onSaveConfig: async () => {},
+        onExportConfig: async () => {},
+        onOpenImport: () => {},
+        onRescanCameras: async () => {},
+        onUpdateNt4: async () => true,
+        onUpdateFusion: async () => {},
+        onSetFieldLayout: async () => {},
+        onSelectFieldMesh: async () => snap.field_3d!,
+        onUploadFieldMesh: async () => null,
+        onRefreshFieldMeshes: async () => snap.field_3d!,
+        onDownloadCatalogAsset: async () => null,
+        onSwitchTransport: () => {},
+        onTriggerFault: async () => {},
+      }),
+    );
+    expect(setupHtml).toContain('Downloadable 3D field models');
+    expect(setupHtml).toContain('2026 FRC Rebuilt Field CAD (.glb)');
+    expect(setupHtml).toContain('>Download<');
+    // ML models stay out of the 3D field catalog section
+    expect(setupHtml).not.toContain('DepthAnything v2 Small (FP16-P6)');
+
+    // Replay + VisionStore end-to-end download transition (downloading -> installed + ml_capabilities update + Match Lock 423)
+    const replay = new ReplayVisionTransport();
+    const store = createVisionStore({
+      initialMode: 'replay',
+      uiThrottleMs: 0,
+      createReplayTransport: () => replay,
+    });
+    store.start();
+    try {
+      const initial = await replay.refreshState();
+      store.applySnapshot(initial, 1000);
+      expect(initial.asset_catalog?.length).toBeGreaterThanOrEqual(3);
+
+      const dlRes = await store.downloadCatalogAsset('yolo26n_depth_768x576_f16');
+      expect(dlRes?.accepted).toBe(true);
+      expect(dlRes?.asset?.state).toBe('downloading');
+
+      await new Promise((r) => globalThis.setTimeout(r, 60));
+      const postSnap = store.getUiState().snapshot;
+      const doneAsset = postSnap?.asset_catalog?.find((a) => a.id === 'yolo26n_depth_768x576_f16');
+      expect(doneAsset?.installed).toBe(true);
+      expect(doneAsset?.state).toBe('installed');
+      expect(doneAsset?.progress_pct).toBe(100);
+      expect(
+        postSnap?.ml_capabilities?.models.some(
+          (m) => m.name === 'yolo26n-depth-768x576-f16.mlpackage',
+        ),
+      ).toBe(true);
+
+      const syncRes = await store.syncDefaultCatalogAssets();
+      expect(syncRes?.accepted).toBe(true);
+
+      await replay.setMatchLock(true);
+      await expect(
+        replay.downloadCatalogAsset('depth_anything_v2_small_f16p6'),
+      ).rejects.toThrow(/Match Lock/i);
+      await expect(replay.syncDefaultCatalogAssets()).rejects.toThrow(/Match Lock/i);
+    } finally {
+      store.stop();
+    }
+  });
+
+  it('applies catalog recommended_config top-level stage fields without leaking them into stage.config', () => {
+    const caps = makeMlCapabilities();
+    const depthAsset: CatalogAssetStatus = {
+      id: 'depth-anything-v2-small-f16p6',
+      name: 'DepthAnythingV2SmallF16P6.mlpackage',
+      display_name: 'Depth Anything v2 Small (FP16 6-bit Palettized)',
+      description: 'CoreML depth',
+      kind: 'ml_depth',
+      runtime: 'coreml',
+      target_dir: 'models',
+      default_sync: true,
+      size_bytes: 19_038_993,
+      installed: true,
+      state: 'installed',
+      progress_pct: 100,
+      error: '',
+      recommended_config: {
+        runtime: 'coreml',
+        model_path: 'DepthAnythingV2SmallF16P6.mlpackage',
+        compute_units: 'all',
+        output_format: 'inverse_depth',
+        execution_mode: 'async',
+        target_fps: 30,
+        max_result_age_ms: 180,
+      },
+    };
+
+    // 1. Updating an existing ml_depth stage lifts execution_mode / target_fps / max_result_age_ms
+    const existingStages: PipelineStageSpec[] = [
+      ...buildPresetStages('apriltag_only', caps),
+      {
+        id: 'ml_depth',
+        kind: 'ml_depth',
+        enabled: false,
+        execution_mode: 'sync',
+        max_result_age_ms: 400,
+        target_fps: 10,
+        config: {
+          runtime: 'coreml',
+          model_path: 'old.mlpackage',
+          compute_units: 'cpu_and_ne',
+          output_format: 'auto',
+          resize_mode: 'stretch',
+          input_width: 518,
+          input_height: 392,
+        },
+      },
+    ];
+    const updatedRes = applyCatalogModelToStages(existingStages, depthAsset, caps);
+    expect(updatedRes.targetKind).toBe('ml_depth');
+    expect(updatedRes.stages).toHaveLength(2);
+    const updatedDepth = updatedRes.stages[1];
+    expect(updatedDepth.enabled).toBe(true);
+    expect(updatedDepth.execution_mode).toBe('async');
+    expect(updatedDepth.target_fps).toBe(30);
+    expect(updatedDepth.max_result_age_ms).toBe(180);
+    expect(updatedDepth.config.model_path).toBe('DepthAnythingV2SmallF16P6.mlpackage');
+    expect(updatedDepth.config.runtime).toBe('coreml');
+    expect(updatedDepth.config.compute_units).toBe('all');
+    expect(updatedDepth.config.output_format).toBe('inverse_depth');
+    expect('execution_mode' in updatedDepth.config).toBe(false);
+    expect('target_fps' in updatedDepth.config).toBe(false);
+    expect('max_result_age_ms' in updatedDepth.config).toBe(false);
+    expect(validatePipelineStages(updatedRes.stages).valid).toBe(true);
+
+    // 2. Appending a new ml_depth stage when absent applies recommended top-level fields cleanly
+    const fastDepthAsset: CatalogAssetStatus = {
+      ...depthAsset,
+      id: 'yolo26n-depth-512x384-f16',
+      name: 'yolo26n-depth-512x384-f16.mlpackage',
+      recommended_config: {
+        runtime: 'coreml',
+        model_path: 'yolo26n-depth-512x384-f16.mlpackage',
+        compute_units: 'all',
+        output_format: 'metric_m',
+        execution_mode: 'async',
+        target_fps: 60,
+      },
+    };
+    const appendedRes = applyCatalogModelToStages(
+      buildPresetStages('apriltag_only', caps),
+      fastDepthAsset,
+      caps,
+    );
+    expect(appendedRes.stages).toHaveLength(2);
+    const appendedDepth = appendedRes.stages[1];
+    expect(appendedDepth.kind).toBe('ml_depth');
+    expect(appendedDepth.execution_mode).toBe('async');
+    expect(appendedDepth.target_fps).toBe(60);
+    expect(appendedDepth.config.model_path).toBe('yolo26n-depth-512x384-f16.mlpackage');
+    expect(appendedDepth.config.output_format).toBe('metric_m');
+    expect('execution_mode' in appendedDepth.config).toBe(false);
+    expect('target_fps' in appendedDepth.config).toBe(false);
+    expect('max_result_age_ms' in appendedDepth.config).toBe(false);
+    expect(validatePipelineStages(appendedRes.stages).valid).toBe(true);
+
+    // 3. Invalid top-level values in recommended_config are ignored without leaking into stage.config
+    const malformedAsset: CatalogAssetStatus = {
+      ...depthAsset,
+      recommended_config: {
+        execution_mode: 'invalid_mode',
+        target_fps: Number.NaN,
+        max_result_age_ms: -10,
+        output_format: 'relative',
+      },
+    };
+    const guardedRes = applyCatalogModelToStages(existingStages, malformedAsset, caps);
+    const guardedDepth = guardedRes.stages[1];
+    expect(guardedDepth.execution_mode).toBe('sync');
+    expect(guardedDepth.target_fps).toBe(10);
+    expect(guardedDepth.max_result_age_ms).toBe(400);
+    expect(guardedDepth.config.output_format).toBe('relative');
+    expect('execution_mode' in guardedDepth.config).toBe(false);
+    expect('target_fps' in guardedDepth.config).toBe(false);
+    expect('max_result_age_ms' in guardedDepth.config).toBe(false);
+  });
+
+  it('renders collapsible Pose & Single-Tag Trust Settings on apriltag stages, validates overrides, and simulates single_tag_rejected in Replay', async () => {
+    const caps = makeMlCapabilities();
+    const baseCam = makeCamera({
+      detector: {
+        backend: 'auto',
+        family: 'tag36h11',
+        quad_decimate: 1,
+        quad_sigma: 0,
+        cpu_threads: 4,
+        refine_edges: true,
+        refine_photometric_interior: false,
+        allow_contiguous_3bit: false,
+        max_hamming: 1,
+        min_decision_margin: 25,
+        min_tag_px: 12,
+        gpu_pipeline_mode: 'dense',
+        gpu_roi_mode: 'auto_tile',
+        max_single_tag_ambiguity: 0.22,
+        high_ambiguity_warning_threshold: 0.12,
+        reject_single_tag_poses: false,
+        single_tag_trust_scale: 0.4,
+        max_tag_range_m: 9.5,
+        max_reproj_error_px: 4.0,
+      },
+      pipeline_stages: [
+        {
+          id: 'apriltag',
+          kind: 'apriltag',
+          enabled: true,
+          execution_mode: 'sync',
+          max_result_age_ms: 1000,
+          target_fps: 0,
+          config: {},
+        },
+      ],
+    });
+
+    // 1. Inherited camera defaults render inside apriltag card with step="any" and disabled Reset button
+    const inheritedHtml = renderToStaticMarkup(
+      createElement(PipelinesTab, {
+        camera: baseCam,
+        mlCapabilities: caps,
+        disabled: false,
+        unsavedChanges: false,
+        saving: false,
+        onUpdateConfig: async () => true,
+        onSaveConfig: async () => {},
+        onRefreshModels: async () => caps,
+        onUploadModel: async () => null,
+      }),
+    );
+    expect(inheritedHtml).toContain('Pose &amp; Single-Tag Trust Settings');
+    expect(inheritedHtml).toContain('(Inheriting camera defaults)');
+    expect(inheritedHtml).toMatch(/<button[^>]*disabled=""[^>]*>Reset to camera defaults<\/button>/);
+    for (const name of [
+      'apriltag_max_single_tag_ambiguity',
+      'apriltag_high_ambiguity_warning_threshold',
+      'apriltag_single_tag_trust_scale',
+      'apriltag_max_tag_range_m',
+      'apriltag_max_reproj_error_px',
+    ]) {
+      const m = inheritedHtml.match(new RegExp(`<input[^>]*name="${name}"[^>]*>`));
+      expect(m, `missing apriltag pose input ${name}`).not.toBeNull();
+      expect(m![0]).toContain('step="any"');
+    }
+    expect(inheritedHtml.match(/<input[^>]*name="apriltag_max_single_tag_ambiguity"[^>]*>/)?.[0]).toContain('value="0.22"');
+    expect(inheritedHtml.match(/<input[^>]*name="apriltag_max_tag_range_m"[^>]*>/)?.[0]).toContain('value="9.5"');
+
+    // 2. Stage-level overrides take precedence, enable Reset button, and disable weight when rejecting single tags
+    const overrideCam = makeCamera({
+      ...baseCam,
+      pipeline_stages: [
+        {
+          id: 'apriltag',
+          kind: 'apriltag',
+          enabled: true,
+          execution_mode: 'sync',
+          max_result_age_ms: 1000,
+          target_fps: 0,
+          config: {
+            reject_single_tag_poses: true,
+            max_single_tag_ambiguity: 0.18,
+          },
+        },
+      ],
+    });
+    const overrideHtml = renderToStaticMarkup(
+      createElement(PipelinesTab, {
+        camera: overrideCam,
+        mlCapabilities: caps,
+        disabled: false,
+        unsavedChanges: false,
+        saving: false,
+        onUpdateConfig: async () => true,
+        onSaveConfig: async () => {},
+        onRefreshModels: async () => caps,
+        onUploadModel: async () => null,
+      }),
+    );
+    expect(overrideHtml).toContain('(2 stage overrides)');
+    expect(overrideHtml).toMatch(/<button(?![^>]*disabled)[^>]*>Reset to camera defaults<\/button>/);
+    expect(overrideHtml.match(/<input[^>]*name="apriltag_max_single_tag_ambiguity"[^>]*>/)?.[0]).toContain('value="0.18"');
+    expect(overrideHtml.match(/<input[^>]*name="apriltag_single_tag_trust_scale"[^>]*>/)?.[0]).toContain('disabled=""');
+
+    // 3. Helper resolution, reset, and fail-closed validation on apriltag pose fields
+    const eff = resolveEffectiveAprilTagPoseConfig(
+      overrideCam.pipeline_stages![0].config,
+      baseCam.detector,
+    );
+    expect(eff).toEqual({
+      reject_single_tag_poses: true,
+      max_single_tag_ambiguity: 0.18,
+      high_ambiguity_warning_threshold: 0.12,
+      single_tag_trust_scale: 0.4,
+      max_tag_range_m: 9.5,
+      max_reproj_error_px: 4.0,
+      overrideCount: 2,
+    });
+    const cleared = clearAprilTagPoseOverrides({
+      ...overrideCam.pipeline_stages![0].config,
+      backend: 'metal',
+    });
+    expect(cleared).toEqual({backend: 'metal'});
+
+    expect(
+      validatePipelineStages([
+        {
+          id: 'apriltag',
+          kind: 'apriltag',
+          enabled: true,
+          execution_mode: 'sync',
+          max_result_age_ms: 1000,
+          config: {max_single_tag_ambiguity: 1.5},
+        },
+      ]).valid,
+    ).toBe(false);
+    expect(
+      validatePipelineStages([
+        {
+          id: 'apriltag',
+          kind: 'apriltag',
+          enabled: true,
+          execution_mode: 'sync',
+          max_result_age_ms: 1000,
+          config: {single_tag_trust_scale: 0.01},
+        },
+      ]).valid,
+    ).toBe(false);
+    expect(
+      validatePipelineStages([
+        {
+          id: 'apriltag',
+          kind: 'apriltag',
+          enabled: true,
+          execution_mode: 'sync',
+          max_result_age_ms: 1000,
+          config: {max_tag_range_m: 25.0},
+        },
+      ]).valid,
+    ).toBe(false);
+    expect(
+      validatePipelineStages([
+        {
+          id: 'apriltag',
+          kind: 'apriltag',
+          enabled: true,
+          execution_mode: 'sync',
+          max_result_age_ms: 1000,
+          config: {max_reproj_error_px: 0.1},
+        },
+      ]).valid,
+    ).toBe(false);
+
+    // 4. ReplayVisionTransport validates detector/stage pose-trust bounds and emits single_tag_rejected
+    const replay = new ReplayVisionTransport();
+    const initial = await replay.refreshState();
+    const camKey = initial.cameras[0].stable_key;
+    expect(initial.cameras[0].detector.max_single_tag_ambiguity).toBe(0.25);
+    expect(initial.cameras[0].detector.high_ambiguity_warning_threshold).toBe(0.15);
+    expect(initial.cameras[0].detector.reject_single_tag_poses).toBe(false);
+    expect(initial.cameras[0].detector.single_tag_trust_scale).toBe(0.35);
+    expect(initial.cameras[0].detector.max_tag_range_m).toBe(8.0);
+    expect(initial.cameras[0].detector.max_reproj_error_px).toBe(3.5);
+
+    await expect(
+      replay.updateCameraConfig(camKey, {detector: {max_single_tag_ambiguity: 2.0}}),
+    ).rejects.toThrow(/max_single_tag_ambiguity/i);
+    await expect(
+      replay.updateCameraConfig(camKey, {detector: {single_tag_trust_scale: 0.01}}),
+    ).rejects.toThrow(/single_tag_trust_scale/i);
+
+    // Trigger single-tag scene ('steep_angle', ambiguity 0.44):
+    // When ambiguity exceeds max_single_tag_ambiguity (0.30), high_ambiguity takes precedence;
+    // when ambiguity <= max_single_tag_ambiguity (0.60) and reject_single_tag_poses is true,
+    // pose_trust becomes 'single_tag_rejected' and pose.valid becomes false (1:1 with apriltag_stage.cc).
+    await replay.triggerFaultScenario('steep_angle', camKey);
+    const highAmbSnap = await replay.updateCameraConfig(camKey, {
+      detector: {
+        reject_single_tag_poses: true,
+        max_single_tag_ambiguity: 0.3,
+        high_ambiguity_warning_threshold: 0.1,
+      },
+    });
+    expect(
+      highAmbSnap.cameras.find((c) => c.stable_key === camKey)?.latest_result?.pose_trust,
+    ).toBe('high_ambiguity');
+
+    const rejectedSnap = await replay.updateCameraConfig(camKey, {
+      detector: {
+        reject_single_tag_poses: true,
+        max_single_tag_ambiguity: 0.6,
+        high_ambiguity_warning_threshold: 0.1,
+        single_tag_trust_scale: 0.5,
+        max_tag_range_m: 10.0,
+        max_reproj_error_px: 4.5,
+      },
+    });
+    const rejCam = rejectedSnap.cameras.find((c) => c.stable_key === camKey)!;
+    expect(rejCam.detector.reject_single_tag_poses).toBe(true);
+    expect(rejCam.detector.single_tag_trust_scale).toBe(0.5);
+    expect(rejCam.latest_result?.pose_trust).toBe('single_tag_rejected');
+    expect(rejCam.latest_result?.pose.valid).toBe(false);
+    expect(rejCam.latest_result?.high_ambiguity_warning).toBe(true);
   });
 });

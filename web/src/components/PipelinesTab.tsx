@@ -22,19 +22,31 @@ import {
   MAX_BYTE_CHANNEL,
   MAX_COLOR_BLOB_DECIMATE,
   MAX_COLOR_BLOB_DETECTIONS,
+  MAX_HIGH_AMBIGUITY_WARN,
   MAX_HSV_HUE_DEG,
+  MAX_MAX_REPROJ_ERROR_PX,
+  MAX_MAX_TAG_RANGE_M,
   MAX_ML_DETECTIONS,
   MAX_ML_INPUT_DIMENSION_PX,
+  MAX_SINGLE_TAG_AMBIGUITY,
+  MAX_SINGLE_TAG_TRUST_SCALE,
   MAX_STAGE_TARGET_FPS,
   MIN_ASYNC_MAX_RESULT_AGE_MS,
   MIN_BYTE_CHANNEL,
   MIN_COLOR_BLOB_DECIMATE,
+  MIN_HIGH_AMBIGUITY_WARN,
   MIN_HSV_HUE_DEG,
+  MIN_MAX_REPROJ_ERROR_PX,
+  MIN_MAX_TAG_RANGE_M,
   MIN_ML_INPUT_DIMENSION_PX,
+  MIN_SINGLE_TAG_AMBIGUITY,
+  MIN_SINGLE_TAG_TRUST_SCALE,
   MIN_STAGE_TARGET_FPS,
   pipelineNeedsColorFrames,
   type CameraConfigPatch,
   type CameraState,
+  type CatalogAssetStatus,
+  type CatalogDownloadResponse,
   type ColorBlobSpace,
   type MlCapabilities,
   type MlModelUploadResponse,
@@ -46,7 +58,9 @@ import {
 import {UnsavedChangesBanner} from './CameraFaultBanners';
 import {IconFolder, IconRefresh, IconTrash, IconUpload} from './Icons';
 import {
+  applyCatalogModelToStages,
   buildPresetStages,
+  clearAprilTagPoseOverrides,
   clonePipelineStages,
   COLOR_SPACE_OPTIONS,
   COMPUTE_UNIT_OPTIONS,
@@ -73,6 +87,7 @@ import {
   readStringConfig,
   readTripletConfig,
   resolveAvailableRuntimes,
+  resolveEffectiveAprilTagPoseConfig,
   resolveSelectedModelOption,
   runModelFileUpload,
   runModelFolderUpload,
@@ -85,12 +100,15 @@ import {
 } from './pipelineHelpers';
 
 export {
+  applyCatalogModelToStages,
   buildPresetStages,
+  clearAprilTagPoseOverrides,
   clonePipelineStages,
   createStageByKind,
   editLabelsDraftText,
   parseLabelsCsv,
   PIPELINE_PRESETS,
+  resolveEffectiveAprilTagPoseConfig,
   resolveSelectedModelOption,
   runModelFileUpload,
   runModelFolderUpload,
@@ -102,6 +120,7 @@ export {
 interface PipelinesTabProps {
   camera: CameraState;
   mlCapabilities?: MlCapabilities;
+  assetCatalog?: readonly CatalogAssetStatus[];
   disabled: boolean;
   unsavedChanges: boolean;
   saving: boolean;
@@ -109,6 +128,8 @@ interface PipelinesTabProps {
   onSaveConfig: () => Promise<void>;
   onRefreshModels: () => Promise<MlCapabilities | null>;
   onUploadModel: (file: File) => Promise<MlModelUploadResponse | null>;
+  onDownloadCatalogAsset?: (id: string) => Promise<CatalogDownloadResponse | null>;
+  onSyncDefaultCatalogAssets?: () => Promise<CatalogDownloadResponse | null>;
   getLastError?: () => string | null;
 }
 
@@ -328,6 +349,7 @@ function StageNormalizationFields({
 export const PipelinesTab = memo(function PipelinesTab({
   camera,
   mlCapabilities,
+  assetCatalog,
   disabled,
   unsavedChanges,
   saving,
@@ -335,6 +357,8 @@ export const PipelinesTab = memo(function PipelinesTab({
   onSaveConfig,
   onRefreshModels,
   onUploadModel,
+  onDownloadCatalogAsset,
+  onSyncDefaultCatalogAssets,
   getLastError,
 }: PipelinesTabProps) {
   const baseId = useId();
@@ -388,6 +412,11 @@ export const PipelinesTab = memo(function PipelinesTab({
   const validation = validatePipelineStages(draftStages);
   const runtimes = resolveAvailableRuntimes(mlCapabilities);
   const discoveredModels = mlCapabilities?.models ?? [];
+  const catalogModels = (assetCatalog ?? []).filter((a) => a.target_dir === 'models');
+  const installedCatalogModelCount = catalogModels.filter((a) => a.installed).length;
+  const missingDefaultModels = catalogModels.filter((a) => a.default_sync && !a.installed);
+  const anyCatalogDownloading = catalogModels.some((a) => a.state === 'downloading');
+  const catalogModelError = catalogModels.find((a) => a.state === 'error' && a.error);
   const needsColor = pipelineNeedsColorFrames(draftStages);
   const enabledCount = draftStages.filter((s) => s.enabled).length;
   const latestResult = camera.latest_result;
@@ -510,6 +539,77 @@ export const PipelinesTab = memo(function PipelinesTab({
     } finally {
       setModelsBusy(false);
     }
+  }
+
+  async function handleCatalogDownload(asset: CatalogAssetStatus) {
+    if (disabled || modelsBusy || !onDownloadCatalogAsset) return;
+    setModelsBusy(true);
+    setUploadStatus({tone: 'neutral', text: `Starting download: ${asset.display_name}…`});
+    try {
+      const res = await onDownloadCatalogAsset(asset.id);
+      if (res) {
+        const updated = res.asset ?? res.assets.find((a) => a.id === asset.id);
+        if (updated?.state === 'error') {
+          setUploadStatus({
+            tone: 'fault',
+            text: updated.error || `Download failed for ${asset.display_name}.`,
+          });
+        } else if (updated?.installed) {
+          setUploadStatus({
+            tone: 'ok',
+            text: `Installed ${asset.display_name} (${formatModelSize(asset.size_bytes)}).`,
+          });
+        } else {
+          setUploadStatus({
+            tone: 'ok',
+            text: `Downloading ${asset.display_name} (SHA-256 verified)…`,
+          });
+        }
+      } else {
+        setUploadStatus({
+          tone: 'fault',
+          text: getLastError?.() || `Download failed for ${asset.display_name} (check connectivity).`,
+        });
+      }
+    } finally {
+      setModelsBusy(false);
+    }
+  }
+
+  async function handleSyncRecommendedModels() {
+    if (disabled || modelsBusy || !onSyncDefaultCatalogAssets) return;
+    setModelsBusy(true);
+    setUploadStatus({tone: 'neutral', text: 'Syncing recommended models…'});
+    try {
+      const res = await onSyncDefaultCatalogAssets();
+      if (res) {
+        setUploadStatus({
+          tone: 'ok',
+          text: res.accepted
+            ? 'Syncing recommended catalog assets (SHA-256 verified)…'
+            : 'Recommended catalog assets are already installed.',
+        });
+      } else {
+        setUploadStatus({
+          tone: 'fault',
+          text: getLastError?.() || 'Failed syncing recommended models (offline or Match Locked).',
+        });
+      }
+    } finally {
+      setModelsBusy(false);
+    }
+  }
+
+  function handleUseCatalogModel(asset: CatalogAssetStatus) {
+    if (disabled || busy) return;
+    const targetKind: PipelineStageKind =
+      asset.kind === 'ml_depth' || asset.kind === 'ml_object' ? asset.kind : 'ml_depth';
+    setApplyFeedback(null);
+    setDraftStages((prev) => applyCatalogModelToStages(prev, asset, mlCapabilities).stages);
+    setUploadStatus({
+      tone: 'ok',
+      text: `Loaded ${asset.display_name} into ${targetKind} draft — click Apply Pipeline.`,
+    });
   }
 
   async function handleSubmitPipeline(ev: FormEvent) {
@@ -677,6 +777,19 @@ export const PipelinesTab = memo(function PipelinesTab({
             <IconRefresh size={14} />
             <span>Refresh Models</span>
           </button>
+          {missingDefaultModels.length > 0 && onSyncDefaultCatalogAssets && (
+            <button
+              type="button"
+              className="btn btn-compact"
+              disabled={disabled || modelsBusy || anyCatalogDownloading}
+              title="Download all recommended SHA-256 verified models"
+              onClick={() => void handleSyncRecommendedModels()}
+            >
+              <span>
+                {anyCatalogDownloading ? 'Syncing…' : 'Sync Recommended'}
+              </span>
+            </button>
+          )}
           <span
             className="field-hint mono pipe-models-count"
             title={mlCapabilities?.models_dir || 'Server models directory'}
@@ -685,19 +798,27 @@ export const PipelinesTab = memo(function PipelinesTab({
           </span>
         </div>
 
-        {/* Fixed-height status line for upload/refresh messages (zero layout shift) */}
+        {/* Fixed-height status line for upload/refresh/catalog download feedback (zero layout shift) */}
         {(() => {
+          const effectiveTone =
+            uploadStatus.text
+              ? uploadStatus.tone
+              : catalogModelError
+                ? 'fault'
+                : 'neutral';
           const statusLineText =
             uploadStatus.text ||
-            (mlCapabilities?.models_dir
-              ? `Accepts .mlpackage/.mlmodelc folders or .mlmodel/.onnx/.zip · ${mlCapabilities.models_dir}`
-              : 'Accepts .mlpackage/.mlmodelc folders or .mlmodel, .onnx, .mlpackage.zip, .mlmodelc.zip');
+            (catalogModelError
+              ? `${catalogModelError.display_name}: ${catalogModelError.error}`
+              : mlCapabilities?.models_dir
+                ? `Accepts .mlpackage/.mlmodelc folders or .mlmodel/.onnx/.zip · ${mlCapabilities.models_dir}`
+                : 'Accepts .mlpackage/.mlmodelc folders or .mlmodel, .onnx, .mlpackage.zip, .mlmodelc.zip');
           return (
             <div
               className={`pipe-upload-status ${
-                uploadStatus.tone === 'fault'
+                effectiveTone === 'fault'
                   ? 'text-fault'
-                  : uploadStatus.tone === 'ok'
+                  : effectiveTone === 'ok'
                     ? 'pipe-status-ok'
                     : 'text-muted'
               }`}
@@ -709,6 +830,78 @@ export const PipelinesTab = memo(function PipelinesTab({
             </div>
           );
         })()}
+
+        {catalogModels.length > 0 && (
+          <details className="panel-disclosure pipe-catalog-disclosure">
+            <summary>
+              <span>
+                Downloadable Models ({installedCatalogModelCount}/{catalogModels.length} installed)
+              </span>
+            </summary>
+            <div className="panel-disclosure-body pipe-catalog-list" role="list">
+              {catalogModels.map((asset) => {
+                const isDownloading = asset.state === 'downloading';
+                const isInstalled = asset.installed && asset.state === 'installed';
+                const isError = asset.state === 'error';
+                const pct = Math.round(asset.progress_pct);
+                return (
+                  <div
+                    key={asset.id}
+                    className="pipe-catalog-row"
+                    role="listitem"
+                    title={asset.description || asset.name}
+                  >
+                    <div className="pipe-catalog-info">
+                      <span className="pipe-catalog-title">{asset.display_name}</span>
+                      <span className="pipe-catalog-meta mono">
+                        {formatModelSize(asset.size_bytes)}
+                        {asset.default_sync ? ' · Recommended' : ''}
+                      </span>
+                    </div>
+                    <div className="pipe-catalog-actions">
+                      {isInstalled ? (
+                        <>
+                          <span className="badge badge-ok pipe-catalog-badge">Installed</span>
+                          <button
+                            type="button"
+                            className="btn btn-compact pipe-mini-btn"
+                            disabled={disabled || busy}
+                            title={`Load ${asset.display_name} with recommended settings into draft`}
+                            onClick={() => handleUseCatalogModel(asset)}
+                          >
+                            Use
+                          </button>
+                        </>
+                      ) : isDownloading ? (
+                        <button
+                          type="button"
+                          className="btn btn-compact pipe-mini-btn pipe-catalog-progress-btn mono"
+                          disabled
+                        >
+                          Downloading {pct}%
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-compact pipe-mini-btn"
+                          disabled={disabled || modelsBusy || !onDownloadCatalogAsset}
+                          title={
+                            isError && asset.error
+                              ? `Retry download (${asset.error})`
+                              : `Download ${asset.display_name} (${formatModelSize(asset.size_bytes)})`
+                          }
+                          onClick={() => void handleCatalogDownload(asset)}
+                        >
+                          {isError ? 'Retry' : 'Download'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </details>
+        )}
       </fieldset>
 
       {/* Stage List & Add Stage Toolbar */}
@@ -936,12 +1129,195 @@ export const PipelinesTab = memo(function PipelinesTab({
                 </div>
 
                 {/* Stage-specific configuration */}
-                {stage.kind === 'apriltag' && (
-                  <p className="field-hint">
-                    Backend <code className="mono">{camera.detector.backend}</code> · Family{' '}
-                    <code className="mono">{camera.detector.family}</code>. Fine-tune quad decimation, margin, and edge refinement in the <strong>Detection</strong> tab.
-                  </p>
-                )}
+                {stage.kind === 'apriltag' && (() => {
+                  const effPose = resolveEffectiveAprilTagPoseConfig(cfg, camera.detector);
+                  const hasOverrides = effPose.overrideCount > 0;
+                  return (
+                    <div className="stack-sm">
+                      <p className="field-hint">
+                        Backend <code className="mono">{camera.detector.backend}</code> · Family{' '}
+                        <code className="mono">{camera.detector.family}</code>. Fine-tune quad decimation, margin, and edge refinement in the <strong>Detection</strong> tab.
+                      </p>
+                      <details className="panel-disclosure pipe-advanced-disclosure">
+                        <summary>
+                          <span>
+                            Pose &amp; Single-Tag Trust Settings
+                            {hasOverrides
+                              ? ` (${effPose.overrideCount} stage ${effPose.overrideCount === 1 ? 'override' : 'overrides'})`
+                              : ' (Inheriting camera defaults)'}
+                          </span>
+                        </summary>
+                        <div className="panel-disclosure-body stack-sm">
+                          <div className="pipe-apriltag-pose-bar">
+                            <label className="check-label" htmlFor={`${stagePrefix}-reject-single`}>
+                              <input
+                                id={`${stagePrefix}-reject-single`}
+                                name="apriltag_reject_single_tag_poses"
+                                type="checkbox"
+                                checked={effPose.reject_single_tag_poses}
+                                disabled={disabled || busy}
+                                onChange={(e) =>
+                                  patchStageConfig(idx, {
+                                    reject_single_tag_poses: e.target.checked,
+                                  })
+                                }
+                              />
+                              <span>Reject Single-Tag Poses</span>
+                              <span
+                                className="label-help-tip"
+                                title="Require 2+ visible AprilTags for pose output; single-tag frames are marked SINGLE-TAG REJECTED."
+                                aria-label="Require 2+ visible AprilTags for pose output; single-tag frames are marked SINGLE-TAG REJECTED."
+                              >
+                                ?
+                              </span>
+                            </label>
+                            <button
+                              type="button"
+                              className="btn btn-compact pipe-mini-btn"
+                              disabled={disabled || busy || !hasOverrides}
+                              onClick={() =>
+                                updateStage(idx, (s) => ({
+                                  ...s,
+                                  config: clearAprilTagPoseOverrides(s.config),
+                                }))
+                              }
+                            >
+                              Reset to camera defaults
+                            </button>
+                          </div>
+
+                          <div className="grid-3">
+                            <div className="field-group">
+                              <label htmlFor={`${stagePrefix}-max-amb`} className="field-label">
+                                Max Ambiguity
+                              </label>
+                              <input
+                                id={`${stagePrefix}-max-amb`}
+                                name="apriltag_max_single_tag_ambiguity"
+                                type="number"
+                                min={MIN_SINGLE_TAG_AMBIGUITY}
+                                max={MAX_SINGLE_TAG_AMBIGUITY}
+                                step="any"
+                                className="field-input field-input-mono"
+                                value={effPose.max_single_tag_ambiguity}
+                                disabled={disabled || busy}
+                                onChange={(e) =>
+                                  patchStageConfig(idx, {
+                                    max_single_tag_ambiguity: parseFiniteInput(
+                                      e.target.value,
+                                      effPose.max_single_tag_ambiguity,
+                                    ),
+                                  })
+                                }
+                              />
+                            </div>
+                            <div className="field-group">
+                              <label htmlFor={`${stagePrefix}-warn-amb`} className="field-label">
+                                Ambiguity Warn
+                              </label>
+                              <input
+                                id={`${stagePrefix}-warn-amb`}
+                                name="apriltag_high_ambiguity_warning_threshold"
+                                type="number"
+                                min={MIN_HIGH_AMBIGUITY_WARN}
+                                max={MAX_HIGH_AMBIGUITY_WARN}
+                                step="any"
+                                className="field-input field-input-mono"
+                                value={effPose.high_ambiguity_warning_threshold}
+                                disabled={disabled || busy}
+                                onChange={(e) =>
+                                  patchStageConfig(idx, {
+                                    high_ambiguity_warning_threshold: parseFiniteInput(
+                                      e.target.value,
+                                      effPose.high_ambiguity_warning_threshold,
+                                    ),
+                                  })
+                                }
+                              />
+                            </div>
+                            <div className="field-group">
+                              <label htmlFor={`${stagePrefix}-trust-scale`} className="field-label">
+                                Single-Tag Weight
+                              </label>
+                              <input
+                                id={`${stagePrefix}-trust-scale`}
+                                name="apriltag_single_tag_trust_scale"
+                                type="number"
+                                min={MIN_SINGLE_TAG_TRUST_SCALE}
+                                max={MAX_SINGLE_TAG_TRUST_SCALE}
+                                step="any"
+                                className="field-input field-input-mono"
+                                value={effPose.single_tag_trust_scale}
+                                disabled={
+                                  disabled || busy || effPose.reject_single_tag_poses
+                                }
+                                onChange={(e) =>
+                                  patchStageConfig(idx, {
+                                    single_tag_trust_scale: parseFiniteInput(
+                                      e.target.value,
+                                      effPose.single_tag_trust_scale,
+                                    ),
+                                  })
+                                }
+                              />
+                            </div>
+                          </div>
+
+                          <div className="grid-2">
+                            <div className="field-group">
+                              <label htmlFor={`${stagePrefix}-max-range`} className="field-label">
+                                Max Tag Range (m)
+                              </label>
+                              <input
+                                id={`${stagePrefix}-max-range`}
+                                name="apriltag_max_tag_range_m"
+                                type="number"
+                                min={MIN_MAX_TAG_RANGE_M}
+                                max={MAX_MAX_TAG_RANGE_M}
+                                step="any"
+                                className="field-input field-input-mono"
+                                value={effPose.max_tag_range_m}
+                                disabled={disabled || busy}
+                                onChange={(e) =>
+                                  patchStageConfig(idx, {
+                                    max_tag_range_m: parseFiniteInput(
+                                      e.target.value,
+                                      effPose.max_tag_range_m,
+                                    ),
+                                  })
+                                }
+                              />
+                            </div>
+                            <div className="field-group">
+                              <label htmlFor={`${stagePrefix}-max-reproj`} className="field-label">
+                                Max Reproj Error (px)
+                              </label>
+                              <input
+                                id={`${stagePrefix}-max-reproj`}
+                                name="apriltag_max_reproj_error_px"
+                                type="number"
+                                min={MIN_MAX_REPROJ_ERROR_PX}
+                                max={MAX_MAX_REPROJ_ERROR_PX}
+                                step="any"
+                                className="field-input field-input-mono"
+                                value={effPose.max_reproj_error_px}
+                                disabled={disabled || busy}
+                                onChange={(e) =>
+                                  patchStageConfig(idx, {
+                                    max_reproj_error_px: parseFiniteInput(
+                                      e.target.value,
+                                      effPose.max_reproj_error_px,
+                                    ),
+                                  })
+                                }
+                              />
+                            </div>
+                          </div>
+                        </div>
+                      </details>
+                    </div>
+                  );
+                })()}
 
                 {(stage.kind === 'ml_object' || stage.kind === 'ml_depth') && (
                   <div className="stack-sm">

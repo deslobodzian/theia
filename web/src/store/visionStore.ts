@@ -13,9 +13,12 @@ import {
   DEFAULT_THUMB_HEIGHT_PX,
   DEFAULT_THUMB_WIDTH_PX,
   MS_PER_S,
+  normalizeAssetCatalog,
   normalizeCameraState,
   normalizeCameraStatus,
   normalizeField3dState,
+  normalizeFmsState,
+  normalizeMatchRecordingStatus,
   normalizeMlCapabilities,
   normalizeSlamSummary,
   STALE_FRAME_THRESHOLD_MS,
@@ -28,6 +31,8 @@ import {
   type CameraOsFault,
   type CameraState,
   type CameraStatus,
+  type CatalogAssetStatus,
+  type CatalogDownloadResponse,
   type ConnectionState,
   type CopyFromCameraRequest,
   type DeleteCalibrationSampleResponse,
@@ -39,6 +44,10 @@ import {
   type FusionConfigPatch,
   type FusionState,
   type ImportCalibrationResponse,
+  type MatchListResponse,
+  type MatchRecordingConfigPatch,
+  type MatchStartStopResponse,
+  type MatchTelemetryResponse,
   type MlCapabilities,
   type MlModelUploadResponse,
   type Nt4ConfigPatch,
@@ -683,18 +692,58 @@ export class VisionStore {
       snap.field_3d !== undefined
         ? normalizeField3dState(snap.field_3d)
         : this.snapshot?.field_3d;
+    const prevCatalog = this.snapshot?.asset_catalog;
+    const assetCatalog =
+      snap.asset_catalog !== undefined
+        ? normalizeAssetCatalog(snap.asset_catalog)
+        : prevCatalog;
     const slam =
       snap.slam !== undefined
         ? normalizeSlamSummary(snap.slam)
         : undefined;
+    const fms =
+      snap.fms !== undefined
+        ? normalizeFmsState(snap.fms)
+        : this.snapshot?.fms;
+    const matchRecording =
+      snap.match_recording !== undefined
+        ? normalizeMatchRecordingStatus(snap.match_recording)
+        : this.snapshot?.match_recording;
     const normalizedSnap: AppSnapshot = {
       ...snap,
       ...(mlCapabilities !== undefined ? {ml_capabilities: mlCapabilities} : {}),
       ...(field3d !== undefined ? {field_3d: field3d} : {}),
+      ...(assetCatalog !== undefined ? {asset_catalog: assetCatalog} : {}),
       ...(slam !== undefined ? {slam} : {}),
+      ...(fms !== undefined ? {fms} : {}),
+      ...(matchRecording !== undefined ? {match_recording: matchRecording} : {}),
       cameras: normalizedCameras,
     };
     this.snapshot = normalizedSnap;
+    // When a catalog download transitions from downloading -> installed, refresh discovered
+    // models/fields if the snapshot hasn't already updated them.
+    if (prevCatalog && assetCatalog) {
+      let modelCompleted = false;
+      let fieldCompleted = false;
+      for (const nextAsset of assetCatalog) {
+        if (!nextAsset.installed || nextAsset.state !== 'installed') continue;
+        const prevAsset = prevCatalog.find((a) => a.id === nextAsset.id);
+        if (prevAsset && (!prevAsset.installed || prevAsset.state === 'downloading')) {
+          if (nextAsset.target_dir === 'fields') {
+            fieldCompleted = true;
+          } else {
+            modelCompleted = true;
+          }
+        }
+      }
+      if (modelCompleted && this.transport) {
+        void this.refreshModels();
+      }
+      if (fieldCompleted && this.transport) {
+        this.clearFieldMeshCache();
+        void this.refreshFieldMeshes();
+      }
+    }
     this.lastSnapshotLocalMs = nowMs;
     this.lastUpdateLocalMs = nowMs;
     // HTTP state and thumbnail responses can lag behind the live pose.
@@ -1461,6 +1510,75 @@ export class VisionStore {
     return state;
   }
 
+  private applyCatalogUpdate(assets: CatalogAssetStatus[]): void {
+    const prevCatalog = this.snapshot?.asset_catalog;
+    if (this.snapshot) {
+      this.snapshot = {
+        ...this.snapshot,
+        asset_catalog: assets,
+      };
+      this.notifyListenersImmediate();
+    }
+    if (!prevCatalog) return;
+    let modelCompleted = false;
+    let fieldCompleted = false;
+    for (const nextAsset of assets) {
+      if (!nextAsset.installed || nextAsset.state !== 'installed') continue;
+      const prevAsset = prevCatalog.find((a) => a.id === nextAsset.id);
+      if (!prevAsset || !prevAsset.installed || prevAsset.state === 'downloading') {
+        if (nextAsset.target_dir === 'fields') {
+          fieldCompleted = true;
+        } else {
+          modelCompleted = true;
+        }
+      }
+    }
+    if (modelCompleted && this.transport) {
+      void this.refreshModels();
+    }
+    if (fieldCompleted && this.transport) {
+      this.clearFieldMeshCache();
+      void this.refreshFieldMeshes();
+    }
+  }
+
+  async refreshAssetCatalog(): Promise<CatalogAssetStatus[] | null> {
+    const assets = await this.runAction(async (t) => {
+      if (typeof t.listAssetCatalog !== 'function') return [];
+      return t.listAssetCatalog();
+    });
+    if (assets) {
+      this.applyCatalogUpdate(assets);
+    }
+    return assets;
+  }
+
+  async downloadCatalogAsset(id: string): Promise<CatalogDownloadResponse | null> {
+    const res = await this.runAction(async (t) => {
+      if (typeof t.downloadCatalogAsset !== 'function') {
+        throw new TransportError(0, 'Catalog downloads are not supported by this transport.', false);
+      }
+      return t.downloadCatalogAsset(id);
+    });
+    if (res) {
+      this.applyCatalogUpdate(res.assets);
+    }
+    return res;
+  }
+
+  async syncDefaultCatalogAssets(): Promise<CatalogDownloadResponse | null> {
+    const res = await this.runAction(async (t) => {
+      if (typeof t.syncDefaultCatalogAssets !== 'function') {
+        throw new TransportError(0, 'Catalog sync is not supported by this transport.', false);
+      }
+      return t.syncDefaultCatalogAssets();
+    });
+    if (res) {
+      this.applyCatalogUpdate(res.assets);
+    }
+    return res;
+  }
+
   getSlamGrid(): SlamGridData | null {
     return this.latestSlamGrid;
   }
@@ -1593,6 +1711,116 @@ export class VisionStore {
       return trimmed;
     }
     return `/api/recordings/${encodeURIComponent(trimmed)}`;
+  }
+
+  listMatches(): Promise<MatchListResponse | null> {
+    return this.runAction(async (t) => {
+      if (typeof t.listMatches !== 'function') {
+        return {
+          matches: [],
+          disk_used_bytes: 0,
+          max_disk_bytes: 0,
+          active_match_id: '',
+        };
+      }
+      return t.listMatches();
+    });
+  }
+
+  getMatchTelemetry(matchId: string): Promise<MatchTelemetryResponse | null> {
+    return this.runAction(async (t) => {
+      if (typeof t.getMatchTelemetry !== 'function') {
+        return {match_id: matchId, samples: []};
+      }
+      return t.getMatchTelemetry(matchId);
+    });
+  }
+
+  async startMatchRecording(label?: string): Promise<MatchStartStopResponse | null> {
+    const res = await this.runAction(async (t) => {
+      if (typeof t.startMatchRecording !== 'function') {
+        throw new TransportError(
+          0,
+          'Match video recording is not supported by this transport.',
+          false,
+        );
+      }
+      return t.startMatchRecording(label);
+    });
+    if (res?.match_recording && this.snapshot) {
+      this.snapshot = {
+        ...this.snapshot,
+        match_recording: res.match_recording,
+      };
+      this.notifyListenersImmediate();
+    }
+    return res;
+  }
+
+  async stopMatchRecording(): Promise<MatchStartStopResponse | null> {
+    const res = await this.runAction(async (t) => {
+      if (typeof t.stopMatchRecording !== 'function') {
+        throw new TransportError(
+          0,
+          'Match video recording is not supported by this transport.',
+          false,
+        );
+      }
+      return t.stopMatchRecording();
+    });
+    if (res?.match_recording && this.snapshot) {
+      this.snapshot = {
+        ...this.snapshot,
+        match_recording: res.match_recording,
+      };
+      this.notifyListenersImmediate();
+    }
+    return res;
+  }
+
+  updateMatchRecordingConfig(
+    patch: MatchRecordingConfigPatch,
+  ): Promise<AppSnapshot | null> {
+    return this.runAction(async (t) => {
+      if (typeof t.updateMatchRecordingConfig !== 'function') {
+        throw new TransportError(
+          0,
+          'Match recording configuration is not supported by this transport.',
+          false,
+        );
+      }
+      return t.updateMatchRecordingConfig(patch);
+    });
+  }
+
+  async deleteMatch(matchId: string): Promise<boolean> {
+    const res = await this.runAction(async (t) => {
+      if (typeof t.deleteMatch !== 'function') {
+        throw new TransportError(
+          0,
+          'Deleting match recordings is not supported by this transport.',
+          false,
+        );
+      }
+      await t.deleteMatch(matchId);
+      return true;
+    });
+    return res === true;
+  }
+
+  getMatchVideoUrl(matchIdOrUrl: string, filename?: string): string {
+    if (this.transport && typeof this.transport.getMatchVideoUrl === 'function') {
+      return this.transport.getMatchVideoUrl(matchIdOrUrl, filename);
+    }
+    const trimmed = matchIdOrUrl.trim();
+    if (!trimmed) return '';
+    if (/^(?:https?:|data:|blob:)/i.test(trimmed) || trimmed.startsWith('/')) {
+      return trimmed;
+    }
+    if (filename && filename.trim()) {
+      return `/api/matches/${encodeURIComponent(trimmed)}/video/${encodeURIComponent(filename.trim())}`;
+    }
+    return `/api/matches/${encodeURIComponent(trimmed)}`;
   }
 
   getServerHost(): string {

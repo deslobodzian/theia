@@ -52,6 +52,7 @@ static_assert(kMaxFieldMeshUploadBytes == vision::kMaxGlbFileBytes);
 
 // HTTP status codes returned by VisionServer endpoints.
 constexpr int kHttpStatusOk = 200;
+constexpr int kHttpStatusAccepted = 202;
 constexpr int kHttpStatusNoContent = 204;
 constexpr int kHttpStatusBadRequest = 400;
 constexpr int kHttpStatusForbidden = 403;
@@ -446,6 +447,8 @@ const char* StatusTextForCode(int status) noexcept {
   switch (status) {
     case kHttpStatusOk:
       return "OK";
+    case kHttpStatusAccepted:
+      return "Accepted";
     case kHttpStatusNoContent:
       return "No Content";
     case kHttpStatusBadRequest:
@@ -791,6 +794,50 @@ std::optional<CaptureDevice> SelectPinnedCaptureDevice(
     }
   }
   return std::nullopt;
+}
+
+// Scans `fields_dir`, ranks `.glb` candidates against `layout.name` and
+// `layout_path`, and returns the first candidate that passes full
+// `vision::LoadGlbFromFile` validation. Must be called strictly off-lock.
+bool SelectBestDefaultFieldMesh(const std::filesystem::path& fields_dir,
+                                const FieldLayout& layout,
+                                std::string_view layout_path,
+                                std::string* mesh_name_out,
+                                std::filesystem::path* resolved_path_out) {
+  if (mesh_name_out) mesh_name_out->clear();
+  if (resolved_path_out) resolved_path_out->clear();
+
+  const std::vector<FieldMeshEntry> ranked = RankFieldMeshesForLayout(
+      ListFieldMeshesInDirectory(fields_dir), layout.name, layout_path);
+  if (ranked.empty()) return false;
+
+  vision::GlbLoadOptions load_opts;
+  load_opts.align_layout =
+      (layout.length_m > 0.0 && layout.width_m > 0.0) ? &layout : nullptr;
+
+  for (const auto& entry : ranked) {
+    std::filesystem::path resolved;
+    std::string err;
+    if (!ResolveFieldMeshPath(fields_dir, entry.name, &resolved, &err)) {
+      std::fprintf(stderr,
+                   "WARNING: Skipping default 3D field mesh '%s': %s\n",
+                   entry.name.c_str(),
+                   err.empty() ? "failed resolving path" : err.c_str());
+      continue;
+    }
+    vision::FieldSceneMesh probe;
+    if (!vision::LoadGlbFromFile(resolved, load_opts, &probe, &err)) {
+      std::fprintf(stderr,
+                   "WARNING: Skipping invalid 3D field mesh '%s': %s\n",
+                   entry.name.c_str(),
+                   err.empty() ? "failed parsing .glb" : err.c_str());
+      continue;
+    }
+    if (mesh_name_out) *mesh_name_out = entry.name;
+    if (resolved_path_out) *resolved_path_out = std::move(resolved);
+    return true;
+  }
+  return false;
 }
 
 // Returns a contiguous Gray8 pixel view for `frame`, converting YUYV/RGB/BGR/BGRA
@@ -2219,6 +2266,7 @@ VisionServer::VisionServer(ServerConfig config)
     : config_(std::move(config)),
       fused_pose_history_(std::make_shared<vision::PoseHistoryBuffer>()),
       slam_mapper_(std::make_shared<vision::SlamMapper>()),
+      catalog_downloader_(std::make_unique<CatalogDownloader>()),
       worker_deps_(std::make_shared<WorkerDeps>()) {
   worker_deps_->clock_fn = config_.clock_fn;
   config_.web_dir = ResolveInputPath(config_.web_dir, "index.html");
@@ -2234,6 +2282,16 @@ VisionServer::VisionServer(ServerConfig config)
   config_.fields_dir = config_.fields_dir.empty()
                            ? DefaultFieldsDir()
                            : ResolveOutputPath(config_.fields_dir);
+  if (!config_.catalog_path.empty()) {
+    config_.catalog_path = ResolveInputPath(config_.catalog_path);
+  } else {
+    const std::string bundled_catalog =
+        FindBundledLayoutPath("model_catalog.json");
+    config_.catalog_path =
+        bundled_catalog.empty()
+            ? ResolveInputPath("core/data/model_catalog.json")
+            : std::filesystem::path(bundled_catalog);
+  }
   config_path_ = config_.config_path.empty()
                      ? DefaultConfigPath()
                      : ResolveOutputPath(config_.config_path);
@@ -2442,6 +2500,9 @@ std::shared_ptr<vision::CameraRunner> VisionServer::CreateCameraRunnerForSlot(
         std::optional<Pose3d> matched_depth_pose;
         std::shared_ptr<const Frame> slam_color_frame;
         std::shared_ptr<const Frame> img_cal_preview_frame;
+        std::string match_cam_key;
+        std::string match_cam_name;
+        std::shared_ptr<const Frame> match_frame;
         const int64_t preview_now_ns =
             (update.received_ns > 0)
                 ? update.received_ns
@@ -2524,6 +2585,11 @@ std::shared_ptr<vision::CameraRunner> VisionServer::CreateCameraRunnerForSlot(
               HasEnabledDepthStage(cam->config.pipeline_stages);
           if (update.frame && update.frame->holds_image()) {
             cam->latest_frame = update.frame;
+            if (!cam->persisted_offline) {
+              match_cam_key = cam->stable_key;
+              match_cam_name = cam->config.name;
+              match_frame = update.frame;
+            }
             if (has_depth_stage) {
               if (cam->recent_frames.size() >= kMaxRecentColorFrames) {
                 cam->recent_frames.pop_front();
@@ -2612,6 +2678,7 @@ std::shared_ptr<vision::CameraRunner> VisionServer::CreateCameraRunnerForSlot(
         std::shared_ptr<nt4::NetworkTablesAdapter> pub_nt4;
         std::shared_ptr<vision::PoseHistoryBuffer> pose_hist;
         std::shared_ptr<vision::SlamMapper> slam_mapper;
+        std::shared_ptr<vision::MatchVideoRecorder> match_rec;
         bool deps_alive = true;
         if (deps) {
           std::lock_guard dlk(deps->mu);
@@ -2623,7 +2690,12 @@ std::shared_ptr<vision::CameraRunner> VisionServer::CreateCameraRunnerForSlot(
             }
             pose_hist = deps->fused_pose_history;
             slam_mapper = deps->slam_mapper;
+            match_rec = deps->match_recorder;
           }
+        }
+        if (match_rec && match_frame && deps_alive) {
+          match_rec->SubmitFrame(match_cam_key, match_cam_name,
+                                 std::move(match_frame));
         }
         if (pub_ext) {
           pub_ext->PublishFrame(res, tel);
@@ -2775,6 +2847,7 @@ bool VisionServer::Start() {
     layout_load_error_.clear();
     active_field_mesh_name_.clear();
     active_field_mesh_path_.clear();
+    field_mesh_explicitly_disabled_ = false;
     unlock_token_.clear();
     pinned_camera_key_.clear();
     preserved_unselected_cameras_.clear();
@@ -2915,10 +2988,17 @@ bool VisionServer::Start() {
     layout_load_error_ = std::string("Field layout error: ") + e.what();
   }
 
-  if (persisted) {
-    match_lock_ = persisted->match_lock;
-    disagreement_threshold_m_ = persisted->disagreement_threshold_m;
-    disagreement_threshold_deg_ = persisted->disagreement_threshold_deg;
+  {
+    std::lock_guard lock(config_mu_);
+    latest_fms_ = vision::FmsState{};
+    if (persisted) {
+      match_lock_ = persisted->match_lock;
+      disagreement_threshold_m_ = persisted->disagreement_threshold_m;
+      disagreement_threshold_deg_ = persisted->disagreement_threshold_deg;
+      match_recording_settings_ = persisted->match_recording;
+    } else {
+      match_recording_settings_ = vision::MatchRecordingSettings{};
+    }
   }
 
   if (fused_pose_history_) {
@@ -2929,7 +3009,46 @@ bool VisionServer::Start() {
     slam_mapper_->SetFieldLayout(layout_);
   }
 
-  // Optional initial 3D field CAD mesh (--field-3d <path.glb>).
+  // Load SHA-256 asset catalog (fail-soft with empty catalog if file missing so
+  // custom hermetic configs never crash).
+  {
+    vision::ModelCatalog catalog;
+    if (!config_.catalog_path.empty()) {
+      std::error_code cat_ec;
+      if (std::filesystem::is_regular_file(config_.catalog_path, cat_ec)) {
+        std::string cat_err;
+        if (!vision::LoadModelCatalogFromFile(config_.catalog_path, &catalog,
+                                              &cat_err)) {
+          std::fprintf(stderr,
+                       "WARNING: Failed to load asset catalog '%s': %s\n",
+                       config_.catalog_path.string().c_str(), cat_err.c_str());
+          catalog = vision::ModelCatalog{};
+        }
+      }
+    }
+    if (catalog_downloader_) {
+      CatalogDownloader::Options cat_opts;
+      cat_opts.models_dir = config_.models_dir;
+      cat_opts.fields_dir = config_.fields_dir;
+      cat_opts.fetch_fn = config_.catalog_fetch_fn;
+      cat_opts.commit_gate = [this](std::function<bool()> commit_fn) -> bool {
+        std::shared_lock<std::shared_mutex> gate_lk(match_lock_gate_mu_);
+        if (IsMatchLocked()) return false;
+        return commit_fn();
+      };
+      cat_opts.on_state_changed = [this]() { BumpStateVersion(); };
+      cat_opts.on_field_installed =
+          [this](std::string_view mesh_name,
+                 const std::filesystem::path& resolved_path) {
+            OnCatalogFieldMeshInstalled(mesh_name, resolved_path);
+          };
+      catalog_downloader_->Configure(std::move(catalog), std::move(cat_opts));
+    }
+  }
+
+  // Initial 3D field CAD mesh: honor explicit `--field-3d <path.glb>` if
+  // provided; otherwise auto-select the best valid `.glb` in `fields_dir`
+  // matching the active FieldLayout (strictly off-lock, skipping corrupt files).
   std::filesystem::path startup_field_3d_path;
   if (!config_.field_3d_path.empty()) {
     std::filesystem::path resolved_glb;
@@ -2965,23 +3084,54 @@ bool VisionServer::Start() {
       }
     }
     if (glb_ok) {
+      vision::GlbLoadOptions load_opts;
+      load_opts.align_layout =
+          (layout_.length_m > 0.0 && layout_.width_m > 0.0) ? &layout_
+                                                            : nullptr;
+      vision::FieldSceneMesh probe;
+      if (!vision::LoadGlbFromFile(resolved_glb, load_opts, &probe, &glb_err)) {
+        glb_ok = false;
+      }
+    }
+    if (glb_ok) {
       startup_field_3d_path = resolved_glb;
       std::lock_guard lock(config_mu_);
       active_field_mesh_path_ = resolved_glb;
       active_field_mesh_name_ = resolved_glb.filename().string();
+      field_mesh_explicitly_disabled_ = false;
     } else {
       std::fprintf(stderr,
-                   "WARNING: Failed to load --field-3d '%s': %s (using "
-                   "built-in procedural 3D field)\n",
+                   "WARNING: Failed to load --field-3d '%s': %s\n",
                    config_.field_3d_path.c_str(),
                    glb_err.empty() ? "missing or invalid .glb file"
                                    : glb_err.c_str());
     }
+  } else {
+    std::string auto_name;
+    std::filesystem::path auto_path;
+    if (SelectBestDefaultFieldMesh(config_.fields_dir, layout_, layout_path_,
+                                   &auto_name, &auto_path)) {
+      startup_field_3d_path = auto_path;
+      std::lock_guard lock(config_mu_);
+      active_field_mesh_name_ = std::move(auto_name);
+      active_field_mesh_path_ = std::move(auto_path);
+      field_mesh_explicitly_disabled_ = false;
+    }
   }
 
-  // 3. Recorder + NT4 adapter (CLI flags override persisted NT4 settings)
+  // 3. Recorder + Match video recorder + NT4 adapter
   recorder_ = std::make_shared<FrameRecorder>(
       FrameRecorder::Options{.output_dir = config_.record_dir});
+  {
+    vision::MatchVideoRecorder::Options mopts;
+    mopts.matches_dir = config_.record_dir / "matches";
+    {
+      std::lock_guard lock(config_mu_);
+      mopts.config = match_recording_settings_;
+    }
+    match_recorder_ =
+        std::make_shared<vision::MatchVideoRecorder>(std::move(mopts));
+  }
 
   nt4::NetworkTablesConfig nt_cfg = config_.nt4_config;
   if (persisted) {
@@ -3029,6 +3179,7 @@ bool VisionServer::Start() {
     worker_deps_->nt4 = nt4_adapter_;
     worker_deps_->external_transport = config_.external_transport;
     worker_deps_->recorder = replay_mode ? nullptr : recorder_;
+    worker_deps_->match_recorder = match_recorder_;
     worker_deps_->fused_pose_history = fused_pose_history_;
     worker_deps_->slam_mapper = slam_mapper_;
     worker_deps_->auto_record.store(false, std::memory_order_relaxed);
@@ -3810,6 +3961,7 @@ void VisionServer::Stop() {
     stopping_.store(true, std::memory_order_release);
   }
   stop_cv_.notify_all();
+  if (catalog_downloader_) catalog_downloader_->Cancel();
   WakeFusionLoop();
   WakeAcceptLoop();
   if (listen_fd_ >= 0) {
@@ -3842,6 +3994,7 @@ void VisionServer::Stop() {
   for (auto& w : workers_to_join) {
     if (w && w->thread.joinable()) w->thread.join();
   }
+  if (catalog_downloader_) catalog_downloader_->Stop();
 
   if (hotplug_thread_.joinable()) hotplug_thread_.join();
   if (fusion_thread_.joinable()) fusion_thread_.join();
@@ -3863,8 +4016,13 @@ void VisionServer::Stop() {
     worker_deps_->nt4.reset();
     worker_deps_->external_transport.reset();
     worker_deps_->recorder.reset();
+    worker_deps_->match_recorder.reset();
     worker_deps_->fused_pose_history.reset();
     worker_deps_->slam_mapper.reset();
+  }
+
+  if (match_recorder_) {
+    match_recorder_->Stop();
   }
 
   if (nt4_adapter_) {
@@ -4395,6 +4553,8 @@ void VisionServer::FusionAndNtLoop() {
 
     std::vector<PerCameraFusionInput> latest_inputs;
     latest_inputs.reserve(cams.size());
+    std::vector<double> cam_live_fps;
+    cam_live_fps.reserve(cams.size());
     std::vector<std::vector<FrameResult>> per_cam_recent;
     per_cam_recent.reserve(cams.size());
     std::vector<std::string> cur_invalid_ext_cams;
@@ -4458,6 +4618,15 @@ void VisionServer::FusionAndNtLoop() {
         std::lock_guard lk(cam->mu);
         in.name = cam->config.name;
         in.enabled = cam->config.enabled;
+        const DetectorSettings eff_det =
+            vision::EffectiveAprilTagDetectorSettings(
+                cam->config.detector, cam->config.pipeline_stages);
+        in.single_tag_trust_scale = eff_det.single_tag_trust_scale;
+        if (std::isfinite(eff_det.max_reproj_error_px) &&
+            eff_det.max_reproj_error_px > 0.0 &&
+            eff_det.max_reproj_error_px != vision::kDefaultMaxReprojErrorPx) {
+          in.max_reproj_error_px = eff_det.max_reproj_error_px;
+        }
         cam_persisted_offline = cam->persisted_offline;
         cam_stages_valid = cam->pipeline_stages_valid;
         cam_pose_capable =
@@ -4554,6 +4723,8 @@ void VisionServer::FusionAndNtLoop() {
         max_period_ms = std::max(max_period_ms, in.frame_period_ms);
       }
       latest_inputs.push_back(std::move(in));
+      cam_live_fps.push_back(
+          rstats.actual_fps > 0.0 ? rstats.actual_fps : neg_mode.fps);
       per_cam_recent.push_back(std::move(recent_copy));
     }
 
@@ -4668,6 +4839,64 @@ void VisionServer::FusionAndNtLoop() {
       up.disagreement_alert = fused.disagreement_alert;
       up.contributing_cameras = fused.contributing_cameras;
       nt4_adapter_->PublishFusedPose(up);
+    }
+
+    // Update inbound WPILib /FMSInfo/* state & crash-safe MatchVideoRecorder
+    // telemetry (~10 Hz + immediate phase/event edges) strictly off-lock.
+    {
+      const vision::FmsState fms_state =
+          nt4_adapter_ ? nt4_adapter_->LatestFmsState() : vision::FmsState{};
+      bool fms_changed = false;
+      {
+        std::lock_guard lock(config_mu_);
+        fms_changed = !vision::FmsLogicalStateEqual(latest_fms_, fms_state);
+        latest_fms_ = fms_state;
+      }
+
+      bool rec_changed = false;
+      if (match_recorder_) {
+        vision::MatchTelemetrySnapshot msnap;
+        msnap.fusion.valid = fused.valid;
+        msnap.fusion.x_m = fused.pose_2d.x_m;
+        msnap.fusion.y_m = fused.pose_2d.y_m;
+        msnap.fusion.yaw_deg = fused.pose_2d.yaw_rad * vision::kRadToDeg;
+        msnap.fusion.max_disagreement_m = fused.max_disagreement_m;
+        msnap.fusion.disagreement_alert = fused.disagreement_alert;
+        msnap.fusion.contributing_cameras = fused.contributing_cameras;
+
+        std::set<int32_t> unique_tags;
+        msnap.cameras.reserve(synced.inputs.size());
+        for (size_t ci = 0; ci < synced.inputs.size(); ++ci) {
+          const auto& in = synced.inputs[ci];
+          vision::MatchCameraTelemetry ct;
+          ct.key = in.stable_key;
+          ct.name = in.name;
+          ct.valid = in.result.pose.valid;
+          ct.pose_trust = in.pose_trust;
+          ct.tag_count = in.result.pose.tag_count;
+          ct.ambiguity = in.result.pose.ambiguity_ratio;
+          ct.reproj_error_px = in.result.pose.reproj_rms_px;
+          ct.fps = (ci < cam_live_fps.size()) ? cam_live_fps[ci] : 0.0;
+          ct.high_ambiguity_warning = in.result.high_ambiguity_warning;
+          for (const auto& t : in.result.tags) {
+            if (t.valid && t.tag_id >= 0) {
+              ct.tag_ids.push_back(t.tag_id);
+              if (ci < fused.per_camera_poses.size() &&
+                  fused.per_camera_poses[ci].included_in_fusion &&
+                  layout_copy.FindTag(t.tag_id) != nullptr) {
+                unique_tags.insert(t.tag_id);
+              }
+            }
+          }
+          msnap.cameras.push_back(std::move(ct));
+        }
+        msnap.fusion.tag_count = static_cast<uint32_t>(unique_tags.size());
+        rec_changed =
+            match_recorder_->UpdateFmsAndTelemetry(fms_state, msnap, now_ns);
+      }
+      if (fms_changed || rec_changed) {
+        BumpStateVersion();
+      }
     }
   }
 }
@@ -4912,6 +5141,7 @@ VisionConfig VisionServer::BuildVisionConfigLocked() const {
   vc.disagreement_threshold_m = disagreement_threshold_m_;
   vc.disagreement_threshold_deg = disagreement_threshold_deg_;
   vc.field_layout_path = layout_path_;
+  vc.match_recording = match_recording_settings_;
   if (nt4_adapter_) {
     vc.nt4 = Nt4SettingsFromConfig(nt4_adapter_->GetConfig());
   }
@@ -5250,6 +5480,22 @@ nlohmann::json VisionServer::BuildMlCapabilitiesJson() const {
   };
 }
 
+std::vector<std::string> VisionServer::ActiveSyntheticFieldGlbPathsForTesting()
+    const {
+  const auto cams = SnapshotCameras();
+  std::vector<std::string> paths;
+  paths.reserve(cams.size());
+  for (const auto& cam : cams) {
+    if (!cam || !cam->runner) continue;
+    cam->runner->WithSource([&](CameraSource* src) {
+      if (auto* syn = dynamic_cast<SyntheticCameraSource*>(src)) {
+        paths.push_back(syn->ActiveFieldGlbPath());
+      }
+    });
+  }
+  return paths;
+}
+
 nlohmann::json VisionServer::BuildField3dJson() const {
   std::string active_name;
   {
@@ -5329,6 +5575,49 @@ bool VisionServer::ApplyFieldMeshToSyntheticCameras(
   return true;
 }
 
+void VisionServer::OnCatalogFieldMeshInstalled(
+    std::string_view mesh_name,
+    const std::filesystem::path& resolved_path) {
+  if (stopping_.load(std::memory_order_acquire) || mesh_name.empty() ||
+      resolved_path.empty()) {
+    return;
+  }
+  {
+    std::lock_guard lock(config_mu_);
+    if (!active_field_mesh_path_.empty()) {
+      return;
+    }
+  }
+  std::string load_err;
+  if (!ApplyFieldMeshToSyntheticCameras(resolved_path, &load_err)) {
+    std::fprintf(
+        stderr,
+        "WARNING: Failed auto-activating downloaded 3D field mesh '%s': %s\n",
+        std::string(mesh_name).c_str(),
+        load_err.empty() ? "invalid .glb" : load_err.c_str());
+    return;
+  }
+  bool rollback = false;
+  std::filesystem::path rollback_path;
+  {
+    std::shared_lock<std::shared_mutex> gate_lk(match_lock_gate_mu_);
+    std::lock_guard lock(config_mu_);
+    if (match_lock_ || !active_field_mesh_path_.empty()) {
+      rollback = true;
+      rollback_path = active_field_mesh_path_;
+    } else {
+      active_field_mesh_name_ = std::string(mesh_name);
+      active_field_mesh_path_ = resolved_path;
+      field_mesh_explicitly_disabled_ = false;
+    }
+  }
+  if (rollback) {
+    (void)ApplyFieldMeshToSyntheticCameras(rollback_path, nullptr);
+    return;
+  }
+  BumpStateVersion();
+}
+
 nlohmann::json VisionServer::BuildSlamSummaryJson(int64_t now_ns) const {
   std::vector<std::string> enabled_depth_cameras;
   for (const auto& cam : SnapshotCameras()) {
@@ -5394,6 +5683,7 @@ nlohmann::json VisionServer::BuildAppSnapshotJson() const {
   double total_kbps = 0.0;
   ClockSyncSnapshot clock_sync_copy;
   FusionSnapshot fusion_copy;
+  vision::FmsState fms_copy;
   bool config_corrupt_dirty_copy = false;
   uint64_t saved_hash_copy = 0;
   VisionConfig vc_copy;
@@ -5411,6 +5701,7 @@ nlohmann::json VisionServer::BuildAppSnapshotJson() const {
     total_kbps = fusion_bitrate_.EstimateKbps(now_ns);
     clock_sync_copy = latest_clock_sync_;
     fusion_copy = latest_fusion_;
+    fms_copy = latest_fms_;
     config_corrupt_dirty_copy = config_corrupt_dirty_;
     saved_hash_copy = saved_config_hash_;
     vc_copy = BuildVisionConfigLocked();
@@ -5560,6 +5851,10 @@ nlohmann::json VisionServer::BuildAppSnapshotJson() const {
        }},
       {"nt4", std::move(nt4_json)},
       {"talos", std::move(talos_json)},
+      {"fms", fms_copy.ToJson()},
+      {"match_recording", match_recorder_
+                              ? match_recorder_->GetStatusJson(now_ns)
+                              : vision::MatchRecordingStatus{}.ToJson()},
       {"clock_sync", ToJson(clock_sync_copy)},
       {"fusion", ToJson(fusion_copy)},
       {"devices", std::move(devices_arr)},
@@ -5573,6 +5868,9 @@ nlohmann::json VisionServer::BuildAppSnapshotJson() const {
        }},
       {"ml_capabilities", BuildMlCapabilitiesJson()},
       {"field_3d", BuildField3dJson()},
+      {"asset_catalog", catalog_downloader_
+                            ? catalog_downloader_->BuildStatusJson()
+                            : nlohmann::json::array()},
       {"slam", BuildSlamSummaryJson(now_ns)},
       {"cameras", std::move(cameras_arr)},
   };
@@ -6671,12 +6969,16 @@ void VisionServer::ClearPipelineStagesWarningsLocked(
       config_warnings_.end());
 }
 
-void VisionServer::ApplyFieldLayout(const FieldLayout& layout,
-                                    const std::string& path,
-                                    bool update_synthetic_sources,
-                                    bool clear_layout_error) {
+void VisionServer::ApplyFieldLayout(
+    const FieldLayout& layout,
+    const std::string& path,
+    bool update_synthetic_sources,
+    bool clear_layout_error,
+    const std::pair<std::string, std::filesystem::path>*
+        prevalidated_auto_mesh) {
   std::vector<std::shared_ptr<CameraSlot>> cams;
   std::string layout_err;
+  std::string committed_mesh_path;
   {
     std::lock_guard lock(config_mu_);
     if (clear_layout_error) {
@@ -6686,6 +6988,14 @@ void VisionServer::ApplyFieldLayout(const FieldLayout& layout,
     layout_path_ = path;
     cams = cameras_;
     layout_err = layout_load_error_;
+    if (prevalidated_auto_mesh != nullptr &&
+        !prevalidated_auto_mesh->second.empty() &&
+        config_.field_3d_path.empty() && active_field_mesh_path_.empty() &&
+        !field_mesh_explicitly_disabled_) {
+      active_field_mesh_name_ = prevalidated_auto_mesh->first;
+      active_field_mesh_path_ = prevalidated_auto_mesh->second;
+      committed_mesh_path = active_field_mesh_path_.string();
+    }
   }
   for (const auto& cam : cams) {
     if (!cam || !cam->runner) continue;
@@ -6696,8 +7006,33 @@ void VisionServer::ApplyFieldLayout(const FieldLayout& layout,
       cam->runner->WithSource([&](CameraSource* src) {
         if (auto* syn = dynamic_cast<SyntheticCameraSource*>(src)) {
           syn->UpdateFieldLayout(layout);
+          if (!committed_mesh_path.empty()) {
+            (void)syn->UpdateFieldGlbPath(committed_mesh_path, nullptr,
+                                          /*validate_file=*/false);
+          }
         }
       });
+    }
+  }
+  // If a concurrent `/api/field/mesh/select` changed the active mesh while we
+  // were updating synthetic sources outside `config_mu_`, resync to the
+  // authoritative active mesh path.
+  if (!committed_mesh_path.empty() && update_synthetic_sources) {
+    std::string authoritative_mesh_path;
+    {
+      std::lock_guard lock(config_mu_);
+      authoritative_mesh_path = active_field_mesh_path_.string();
+    }
+    if (authoritative_mesh_path != committed_mesh_path) {
+      for (const auto& cam : cams) {
+        if (!cam || !cam->runner) continue;
+        cam->runner->WithSource([&](CameraSource* src) {
+          if (auto* syn = dynamic_cast<SyntheticCameraSource*>(src)) {
+            (void)syn->UpdateFieldGlbPath(authoritative_mesh_path, nullptr,
+                                          /*validate_file=*/false);
+          }
+        });
+      }
     }
   }
   if (slam_mapper_) {
@@ -6940,6 +7275,7 @@ bool VisionServer::ApplyImportedConfig(const VisionConfig& imported,
       }
       disagreement_threshold_m_ = imported.disagreement_threshold_m;
       disagreement_threshold_deg_ = imported.disagreement_threshold_deg;
+      match_recording_settings_ = imported.match_recording;
       if (next_layout.has_value()) {
         layout_ = *next_layout;
         layout_path_ = next_layout_path;
@@ -7035,6 +7371,9 @@ bool VisionServer::ApplyImportedConfig(const VisionConfig& imported,
   }
 
   // Apply live pipeline, source, and NT4 updates strictly outside config_mu_.
+  if (match_recorder_) {
+    (void)match_recorder_->UpdateConfig(imported.match_recording);
+  }
   if (next_layout.has_value()) {
     if (slam_mapper_) {
       slam_mapper_->SetFieldLayout(*next_layout);
@@ -7808,6 +8147,7 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
           std::lock_guard lock(config_mu_);
           active_field_mesh_name_ = upload_res.mesh.name;
           active_field_mesh_path_ = resolved_path;
+          field_mesh_explicitly_disabled_ = false;
         }
       }
       if (lock_race) {
@@ -7963,6 +8303,112 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
     return;
   }
 
+  // ---- SHA-256 Asset Catalog Endpoints ----
+  if (method == "GET" && path == "/api/catalog") {
+    SendJson(cfd, kHttpStatusOk,
+             {{"assets", catalog_downloader_
+                             ? catalog_downloader_->BuildStatusJson()
+                             : nlohmann::json::array()}});
+    return;
+  }
+
+  if (method == "POST" && path == "/api/catalog/download") {
+    if (IsMatchLocked()) {
+      SendMatchLocked(cfd);
+      return;
+    }
+    try {
+      const auto j = nlohmann::json::parse(body);
+      if (!j.is_object()) {
+        SendJson(cfd, kHttpStatusBadRequest,
+                 {{"error", "catalog download payload must be a JSON object"}});
+        return;
+      }
+      const bool has_id = j.contains("id");
+      const bool has_sync = j.contains("sync_defaults");
+      if (!has_id && !has_sync) {
+        SendJson(cfd, kHttpStatusBadRequest,
+                 {{"error", "expected 'id' or 'sync_defaults' field"}});
+        return;
+      }
+      std::string asset_id;
+      bool sync_defaults = false;
+      if (has_id) {
+        if (!j["id"].is_string() || j["id"].get<std::string>().empty()) {
+          SendJson(cfd, kHttpStatusBadRequest,
+                   {{"error", "'id' must be a non-empty string"}});
+          return;
+        }
+        asset_id = j["id"].get<std::string>();
+      }
+      if (has_sync) {
+        if (!j["sync_defaults"].is_boolean()) {
+          SendJson(cfd, kHttpStatusBadRequest,
+                   {{"error", "'sync_defaults' must be a boolean"}});
+          return;
+        }
+        sync_defaults = j["sync_defaults"].get<bool>();
+      }
+      if (!asset_id.empty() && sync_defaults) {
+        SendJson(cfd, kHttpStatusBadRequest,
+                 {{"error", "specify either 'id' or 'sync_defaults', not both"}});
+        return;
+      }
+      if (asset_id.empty() && !sync_defaults) {
+        SendJson(
+            cfd, kHttpStatusBadRequest,
+            {{"error", "expected non-empty 'id' or 'sync_defaults': true"}});
+        return;
+      }
+      if (!catalog_downloader_) {
+        SendJson(cfd, kHttpStatusServiceUnavailable,
+                 {{"error", "asset catalog downloader unavailable"}});
+        return;
+      }
+
+      bool locked = false;
+      CatalogDownloadStartResult start_res;
+      {
+        std::shared_lock<std::shared_mutex> gate_lk(match_lock_gate_mu_);
+        if (IsMatchLocked()) {
+          locked = true;
+        } else {
+          start_res = sync_defaults
+                          ? catalog_downloader_->StartSyncDefaults()
+                          : catalog_downloader_->StartDownload(asset_id);
+        }
+      }
+      if (locked) {
+        SendMatchLocked(cfd);
+        return;
+      }
+      if (start_res.status == CatalogDownloadStartStatus::kNotFound) {
+        SendJson(cfd, kHttpStatusNotFound, {{"error", start_res.error}});
+        return;
+      }
+      if (start_res.status == CatalogDownloadStartStatus::kStopped) {
+        SendJson(cfd, kHttpStatusServiceUnavailable,
+                 {{"error", start_res.error}});
+        return;
+      }
+      const int http_status =
+          (start_res.status == CatalogDownloadStartStatus::kStarted)
+              ? kHttpStatusAccepted
+              : kHttpStatusOk;
+      nlohmann::json resp = {
+          {"accepted", true},
+          {"assets", std::move(start_res.assets)},
+      };
+      if (!start_res.asset.is_null()) {
+        resp["asset"] = std::move(start_res.asset);
+      }
+      SendJson(cfd, http_status, std::move(resp));
+    } catch (const std::exception& e) {
+      SendJson(cfd, kHttpStatusBadRequest, {{"error", e.what()}});
+    }
+    return;
+  }
+
   // ---- 3D Field CAD (.glb) Endpoints ----
   if (method == "GET" && path == "/api/field/meshes") {
     SendJson(cfd, kHttpStatusOk, BuildField3dJson());
@@ -7977,9 +8423,7 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
     }
     if (mesh_path.empty()) {
       SendJson(cfd, kHttpStatusNotFound,
-               {{"error",
-                 "no active .glb field mesh (using built-in procedural 3D "
-                 "field)"}});
+               {{"error", "no active .glb field mesh"}});
       return;
     }
     struct stat st {};
@@ -8059,6 +8503,7 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
           std::lock_guard lock(config_mu_);
           active_field_mesh_name_ = mesh_name;
           active_field_mesh_path_ = next_path;
+          field_mesh_explicitly_disabled_ = mesh_name.empty();
         }
       }
       if (locked) {
@@ -8598,6 +9043,27 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
         SendJson(cfd, kHttpStatusBadRequest, {{"error", err}});
         return;
       }
+      // Probe & validate a default `.glb` candidate strictly off-lock (never
+      // while holding `match_lock_gate_mu_` or `config_mu_`) when no `.glb` is
+      // active and the user has not explicitly turned 3D CAD off.
+      std::optional<std::pair<std::string, std::filesystem::path>> auto_mesh;
+      {
+        bool should_try_auto_mesh = false;
+        {
+          std::lock_guard lock(config_mu_);
+          should_try_auto_mesh = config_.field_3d_path.empty() &&
+                                 active_field_mesh_path_.empty() &&
+                                 !field_mesh_explicitly_disabled_;
+        }
+        if (should_try_auto_mesh) {
+          std::string auto_name;
+          std::filesystem::path auto_path;
+          if (SelectBestDefaultFieldMesh(config_.fields_dir, new_layout,
+                                         new_path, &auto_name, &auto_path)) {
+            auto_mesh.emplace(std::move(auto_name), std::move(auto_path));
+          }
+        }
+      }
       bool locked = false;
       {
         std::shared_lock<std::shared_mutex> gate_lk(match_lock_gate_mu_);
@@ -8615,7 +9081,8 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
           }
           ApplyFieldLayout(new_layout, new_path,
                            /*update_synthetic_sources=*/true,
-                           /*clear_layout_error=*/true);
+                           /*clear_layout_error=*/true,
+                           auto_mesh ? &*auto_mesh : nullptr);
         }
       }
       if (locked) {
@@ -8954,7 +9421,13 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
                 }
               } else if (j.contains("min_decision_margin") ||
                          j.contains("quad_decimate") ||
-                         j.contains("backend") || j.contains("family")) {
+                         j.contains("backend") || j.contains("family") ||
+                         j.contains("max_single_tag_ambiguity") ||
+                         j.contains("high_ambiguity_warning_threshold") ||
+                         j.contains("reject_single_tag_poses") ||
+                         j.contains("single_tag_trust_scale") ||
+                         j.contains("max_tag_range_m") ||
+                         j.contains("max_reproj_error_px")) {
                 candidate.detector.ApplyJsonPatch(j);
                 detector_changed = true;
               }
@@ -9871,6 +10344,62 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
   }
 
   // ---- Recordings ----
+  // ---- Crash-Safe FMS Match Video Recorder Endpoints ----
+  if (path == "/api/matches" || path.rfind("/api/matches/", 0) == 0) {
+    MatchRouteContext mctx;
+    mctx.client_fd = cfd;
+    mctx.method = method;
+    mctx.path = path;
+    mctx.body = body;
+    const std::string range_hdr = ExtractHeader(hdr_block, "Range");
+    mctx.range_header = range_hdr;
+    mctx.stopping = &stopping_;
+    mctx.recorder = match_recorder_;
+    mctx.now_ns = [this]() { return NowNs(); };
+    mctx.is_match_locked = [this]() { return IsMatchLocked(); };
+    mctx.apply_config_patch =
+        [this](const nlohmann::json& patch, int* http_status_out,
+               std::string* error_out, nlohmann::json* snapshot_out) -> bool {
+      vision::MatchRecordingSettings next_cfg;
+      {
+        std::lock_guard lock(config_mu_);
+        next_cfg = match_recording_settings_;
+      }
+      if (!vision::MatchRecordingSettingsFromJson(patch, &next_cfg, error_out)) {
+        if (http_status_out) *http_status_out = kHttpStatusBadRequest;
+        return false;
+      }
+      bool locked = false;
+      {
+        std::shared_lock<std::shared_mutex> gate_lk(match_lock_gate_mu_);
+        std::lock_guard lock(config_mu_);
+        if (match_lock_) {
+          locked = true;
+        } else {
+          match_recording_settings_ = next_cfg;
+        }
+      }
+      if (locked) {
+        if (http_status_out) *http_status_out = kHttpStatusLocked;
+        return false;
+      }
+      if (match_recorder_) {
+        (void)match_recorder_->UpdateConfig(next_cfg);
+      }
+      BumpStateVersion();
+      if (snapshot_out) *snapshot_out = BuildAppSnapshotJson();
+      return true;
+    };
+    mctx.bump_state_version = [this]() { BumpStateVersion(); };
+    mctx.send_json = [this, cfd](int status, const nlohmann::json& j) {
+      SendJson(cfd, status, j);
+    };
+    mctx.send_match_locked = [this, cfd]() { SendMatchLocked(cfd); };
+    if (HandleMatchHttpRoute(mctx)) {
+      return;
+    }
+  }
+
   if (method == "GET" && path == "/api/recordings") {
     auto entries = LoadRecordedFrames(config_.record_dir);
     nlohmann::json arr = nlohmann::json::array();

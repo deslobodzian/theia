@@ -21,6 +21,11 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Sequence
 
+_DEPLOY_DIR = os.path.dirname(os.path.realpath(__file__))
+if _DEPLOY_DIR not in sys.path:
+    sys.path.insert(0, _DEPLOY_DIR)
+import model_assets  # noqa: E402
+
 
 DEFAULT_LAYOUT_REL = os.path.join("core", "data", "2026-rebuilt-welded.json")
 VISION_SERVER_TARGET = "//server:vision_server"
@@ -341,6 +346,11 @@ def _add_common_local_args(p: argparse.ArgumentParser, is_dev: bool) -> None:
         "--no-build",
         action="store_true",
         help="Skip bazel build and reuse existing bazel-bin binaries",
+    )
+    p.add_argument(
+        "--no-asset-sync",
+        action="store_true",
+        help="Skip best-effort auto-sync of missing default ML models & 3D field assets",
     )
     p.add_argument(
         "--dry-run",
@@ -1088,6 +1098,14 @@ def _run_local(
         build_res = subprocess.run(bazel_cmd, cwd=repo_dir)
         if build_res.returncode != 0:
             raise RuntimeError(f"bazel build failed (exit {build_res.returncode})")
+
+    if not getattr(args, "no_asset_sync", False):
+        model_assets.auto_sync_default_assets(
+            repo_dir,
+            timeout_s=model_assets.AUTO_SYNC_CONNECT_TIMEOUT_S,
+            log_fn=_say,
+            warn_fn=_warn,
+        )
 
     bin_root = resolve_bazel_bin_dir(repo_dir, bazel_bin, opt=opt)
     server_bin = os.path.join(bin_root, VISION_SERVER_BIN_REL)

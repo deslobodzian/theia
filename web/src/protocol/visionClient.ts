@@ -5,7 +5,13 @@ import {
   DEG_TO_RAD,
   MAX_FIELD_MESH_UPLOAD_BYTES,
   MAX_MODEL_UPLOAD_BYTES,
+  normalizeAssetCatalog,
+  normalizeCatalogAssetStatus,
   normalizeField3dState,
+  normalizeMatchListResponse,
+  normalizeMatchManifest,
+  normalizeMatchRecordingStatus,
+  normalizeMatchTelemetryResponse,
   normalizeMlCapabilities,
   normalizeSlamSummary,
   RAD_TO_DEG,
@@ -14,6 +20,8 @@ import {
   type CalibrationIoFormat,
   type CalibrationStartRequest,
   type CameraConfigPatch,
+  type CatalogAssetStatus,
+  type CatalogDownloadResponse,
   type ConnectionState,
   type CopyFromCameraRequest,
   type DeleteCalibrationSampleResponse,
@@ -24,6 +32,12 @@ import {
   type FusionConfigPatch,
   type FusionState,
   type ImportCalibrationResponse,
+  type MatchDeleteResponse,
+  type MatchListResponse,
+  type MatchManifest,
+  type MatchRecordingConfigPatch,
+  type MatchStartStopResponse,
+  type MatchTelemetryResponse,
   type MlCapabilities,
   type MlModelUploadResponse,
   type Nt4ConfigPatch,
@@ -149,12 +163,23 @@ export interface VisionTransport {
   listRecordings(): Promise<RecordedEntry[]>;
   deleteRecording(filename: string): Promise<void>;
   recordingDownloadUrl(imageUrlOrFilename: string): string;
+  listMatches?(): Promise<MatchListResponse>;
+  getMatch?(matchId: string): Promise<MatchManifest>;
+  getMatchTelemetry?(matchId: string): Promise<MatchTelemetryResponse>;
+  startMatchRecording?(label?: string): Promise<MatchStartStopResponse>;
+  stopMatchRecording?(): Promise<MatchStartStopResponse>;
+  updateMatchRecordingConfig?(patch: MatchRecordingConfigPatch): Promise<AppSnapshot>;
+  deleteMatch?(matchId: string): Promise<MatchDeleteResponse>;
+  getMatchVideoUrl?(matchIdOrUrl: string, filename?: string): string;
   listModels(): Promise<MlCapabilities>;
   uploadModel(file: File): Promise<MlModelUploadResponse>;
   listFieldMeshes(): Promise<Field3dState>;
   fetchActiveFieldMeshGlb(): Promise<ArrayBuffer | null>;
   uploadFieldMesh(file: File, activate?: boolean): Promise<FieldMeshUploadResponse>;
   selectFieldMesh(mesh: string): Promise<Field3dState>;
+  listAssetCatalog?(): Promise<CatalogAssetStatus[]>;
+  downloadCatalogAsset?(id: string): Promise<CatalogDownloadResponse>;
+  syncDefaultCatalogAssets?(): Promise<CatalogDownloadResponse>;
   fetchSlamGrid(): Promise<SlamGridData>;
   fetchSlamCloud(): Promise<SlamCloudData>;
   resetSlamMap(): Promise<SlamSummary>;
@@ -836,6 +861,122 @@ export class LiveVisionTransport implements VisionTransport {
     return `${this.httpBaseUrl}/api/recordings/${encodeURIComponent(trimmed)}`;
   }
 
+  async listMatches(): Promise<MatchListResponse> {
+    const raw = await this.requestJson<unknown>('GET', '/api/matches');
+    return normalizeMatchListResponse(raw);
+  }
+
+  async getMatch(matchId: string): Promise<MatchManifest> {
+    const trimmed = matchId.trim();
+    if (!trimmed) {
+      throw new TransportError(HTTP_STATUS_BAD_REQUEST, 'Match ID cannot be empty.', false);
+    }
+    const raw = await this.requestJson<unknown>(
+      'GET',
+      `/api/matches/${encodeURIComponent(trimmed)}`,
+    );
+    const manifest = normalizeMatchManifest(raw);
+    if (!manifest) {
+      throw new TransportError(
+        HTTP_STATUS_BAD_REQUEST,
+        'Server returned malformed match manifest.',
+        false,
+      );
+    }
+    return manifest;
+  }
+
+  async getMatchTelemetry(matchId: string): Promise<MatchTelemetryResponse> {
+    const trimmed = matchId.trim();
+    if (!trimmed) {
+      throw new TransportError(HTTP_STATUS_BAD_REQUEST, 'Match ID cannot be empty.', false);
+    }
+    const raw = await this.requestJson<unknown>(
+      'GET',
+      `/api/matches/${encodeURIComponent(trimmed)}/telemetry`,
+    );
+    return normalizeMatchTelemetryResponse(raw, trimmed);
+  }
+
+  private normalizeStartStopResponse(raw: unknown): MatchStartStopResponse {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new TransportError(
+        HTTP_STATUS_BAD_REQUEST,
+        'Server returned malformed match recorder response.',
+        false,
+      );
+    }
+    const obj = raw as Record<string, unknown>;
+    const match = obj.match !== undefined ? normalizeMatchManifest(obj.match) ?? undefined : undefined;
+    const matchRecording =
+      obj.match_recording !== undefined
+        ? normalizeMatchRecordingStatus(obj.match_recording)
+        : undefined;
+    return {
+      ok: Boolean(obj.ok),
+      ...(match ? {match} : {}),
+      ...(matchRecording ? {match_recording: matchRecording} : {}),
+    };
+  }
+
+  async startMatchRecording(label?: string): Promise<MatchStartStopResponse> {
+    const payload = label !== undefined && label.trim() ? {label: label.trim()} : {};
+    const raw = await this.requestJson<unknown>('POST', '/api/matches/start', payload);
+    return this.normalizeStartStopResponse(raw);
+  }
+
+  async stopMatchRecording(): Promise<MatchStartStopResponse> {
+    const raw = await this.requestJson<unknown>(
+      'POST',
+      '/api/matches/stop',
+      {},
+      {timeoutMs: LONG_REQUEST_TIMEOUT_MS},
+    );
+    return this.normalizeStartStopResponse(raw);
+  }
+
+  async updateMatchRecordingConfig(
+    patch: MatchRecordingConfigPatch,
+  ): Promise<AppSnapshot> {
+    const snap = await this.requestJson<AppSnapshot>('POST', '/api/matches/config', patch);
+    this.callbacks?.onSnapshot(snap);
+    return snap;
+  }
+
+  async deleteMatch(matchId: string): Promise<MatchDeleteResponse> {
+    const trimmed = matchId.trim();
+    if (!trimmed) {
+      throw new TransportError(HTTP_STATUS_BAD_REQUEST, 'Match ID cannot be empty.', false);
+    }
+    const raw = await this.requestJson<unknown>(
+      'DELETE',
+      `/api/matches/${encodeURIComponent(trimmed)}`,
+    );
+    const obj =
+      raw && typeof raw === 'object' && !Array.isArray(raw)
+        ? (raw as Record<string, unknown>)
+        : {};
+    return {
+      ok: obj.ok === undefined ? true : Boolean(obj.ok),
+      deleted: typeof obj.deleted === 'string' ? obj.deleted : trimmed,
+    };
+  }
+
+  getMatchVideoUrl(matchIdOrUrl: string, filename?: string): string {
+    const trimmed = matchIdOrUrl.trim();
+    if (!trimmed) return '';
+    if (/^(?:https?:|data:|blob:)/i.test(trimmed)) {
+      return trimmed;
+    }
+    if (trimmed.startsWith('/')) {
+      return `${this.httpBaseUrl}${trimmed}`;
+    }
+    if (filename && filename.trim()) {
+      return `${this.httpBaseUrl}/api/matches/${encodeURIComponent(trimmed)}/video/${encodeURIComponent(filename.trim())}`;
+    }
+    return `${this.httpBaseUrl}/api/matches/${encodeURIComponent(trimmed)}`;
+  }
+
   async listModels(): Promise<MlCapabilities> {
     const raw = await this.requestJson<MlCapabilities>('GET', '/api/models');
     return (
@@ -1058,6 +1199,58 @@ export class LiveVisionTransport implements VisionTransport {
       );
     }
     return normalized;
+  }
+
+  async listAssetCatalog(): Promise<CatalogAssetStatus[]> {
+    const raw = await this.requestJson<unknown>('GET', '/api/catalog');
+    return normalizeAssetCatalog(raw) ?? [];
+  }
+
+  private normalizeCatalogDownloadResponse(raw: unknown): CatalogDownloadResponse {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new TransportError(
+        HTTP_STATUS_BAD_REQUEST,
+        'Server returned malformed asset catalog download response.',
+        false,
+      );
+    }
+    const obj = raw as Record<string, unknown>;
+    const assets = normalizeAssetCatalog(obj.assets);
+    if (!assets) {
+      throw new TransportError(
+        HTTP_STATUS_BAD_REQUEST,
+        'Server returned malformed asset catalog list after download request.',
+        false,
+      );
+    }
+    const asset = normalizeCatalogAssetStatus(obj.asset) ?? undefined;
+    return {
+      accepted: Boolean(obj.accepted),
+      ...(asset ? {asset} : {}),
+      assets,
+    };
+  }
+
+  async downloadCatalogAsset(id: string): Promise<CatalogDownloadResponse> {
+    const trimmed = id.trim();
+    if (!trimmed) {
+      throw new TransportError(
+        HTTP_STATUS_BAD_REQUEST,
+        'Catalog asset id cannot be empty.',
+        false,
+      );
+    }
+    const raw = await this.requestJson<unknown>('POST', '/api/catalog/download', {
+      id: trimmed,
+    });
+    return this.normalizeCatalogDownloadResponse(raw);
+  }
+
+  async syncDefaultCatalogAssets(): Promise<CatalogDownloadResponse> {
+    const raw = await this.requestJson<unknown>('POST', '/api/catalog/download', {
+      sync_defaults: true,
+    });
+    return this.normalizeCatalogDownloadResponse(raw);
   }
 
   async fetchSlamGrid(): Promise<SlamGridData> {

@@ -1185,5 +1185,86 @@ TEST(FusionEngineUnitTest,
   EXPECT_DOUBLE_EQ(f_cov.cov_xy_m2, 0.0012);
 }
 
+TEST(FusionEngineUnitTest,
+     SingleTagTrustScaleShiftsFusedPoseAndSanitizesInvalidValues) {
+  FieldLayout empty_layout;
+  const int64_t t_multi_ns = kBaseTimeNs - 20LL * vision::kNsPerMs;
+  const int64_t t_single_ns = kBaseTimeNs - 10LL * vision::kNsPerMs;
+
+  auto run_with_scale = [&](double single_tag_scale) -> FusionSnapshot {
+    const FrameResult r_multi = MakePoseFrameResult(
+        t_multi_ns, /*x_m=*/2.00, /*y_m=*/4.00, /*yaw_rad=*/0.0,
+        /*tag_count=*/2, /*xy_std_m=*/0.05, /*yaw_std_rad=*/0.04, "multi_tag");
+    const FrameResult r_single = MakePoseFrameResult(
+        t_single_ns, /*x_m=*/2.20, /*y_m=*/4.00, /*yaw_rad=*/0.0,
+        /*tag_count=*/1, /*xy_std_m=*/0.05, /*yaw_std_rad=*/0.04,
+        "single_tag_low_trust");
+    PerCameraFusionInput in_multi =
+        MakeSimpleCameraInput(0, "k-multi", "cam-multi", r_multi);
+    PerCameraFusionInput in_single =
+        MakeSimpleCameraInput(1, "k-single", "cam-single", r_single);
+    in_single.single_tag_trust_scale = single_tag_scale;
+    return ComputeMultiCameraFusion(
+        {in_multi, in_single}, empty_layout, kTestThresholdM, kTestThresholdDeg,
+        nullptr, vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs,
+        kBaseTimeNs);
+  };
+
+  constexpr double kLowScale = vision::kMinSingleTagTrustScale;        // 0.05
+  constexpr double kDefaultScale = vision::kDefaultSingleTagTrustScale;  // 0.35
+  constexpr double kHighScale = vision::kMaxSingleTagTrustScale;       // 1.00
+
+  const FusionSnapshot f_low = run_with_scale(kLowScale);
+  const FusionSnapshot f_default = run_with_scale(kDefaultScale);
+  const FusionSnapshot f_high = run_with_scale(kHighScale);
+
+  ASSERT_TRUE(f_low.valid);
+  ASSERT_TRUE(f_default.valid);
+  ASSERT_TRUE(f_high.valid);
+
+  // Equal per-camera xy_std means fused X = (1.0 * 2.00 + scale * 2.20) / (1.0 + scale).
+  EXPECT_NEAR(f_low.pose_2d.x_m, (2.00 + kLowScale * 2.20) / (1.0 + kLowScale),
+              1e-6);
+  EXPECT_NEAR(f_default.pose_2d.x_m,
+              (2.00 + kDefaultScale * 2.20) / (1.0 + kDefaultScale), 1e-6);
+  EXPECT_NEAR(f_high.pose_2d.x_m,
+              (2.00 + kHighScale * 2.20) / (1.0 + kHighScale), 1e-6);
+  EXPECT_LT(f_low.pose_2d.x_m, f_default.pose_2d.x_m);
+  EXPECT_LT(f_default.pose_2d.x_m, f_high.pose_2d.x_m);
+
+  // Weighted fusion timestamp also reflects per-camera single_tag_trust_scale.
+  EXPECT_LT(f_low.timestamp_ns, f_default.timestamp_ns);
+  EXPECT_LT(f_default.timestamp_ns, f_high.timestamp_ns);
+
+  // Non-finite and out-of-range scales fall back cleanly to kDefaultSingleTagTrustScale.
+  for (double bad_scale : {
+           std::numeric_limits<double>::quiet_NaN(),
+           std::numeric_limits<double>::infinity(),
+           -0.25,
+           0.0,
+           0.01,
+           1.5,
+       }) {
+    const FusionSnapshot f_bad = run_with_scale(bad_scale);
+    ASSERT_TRUE(f_bad.valid);
+    EXPECT_NEAR(f_bad.pose_2d.x_m, f_default.pose_2d.x_m, 1e-9);
+    EXPECT_EQ(f_bad.timestamp_ns, f_default.timestamp_ns);
+  }
+
+  // `single_tag_rejected` must always fail closed out of fusion with an
+  // explicit exclude_reason even if `pose.valid` were set.
+  FrameResult r_rej = MakePoseFrameResult(
+      t_single_ns, 2.20, 4.00, 0.0, 1, 0.05, 0.04, "single_tag_rejected");
+  PerCameraFusionInput in_rej =
+      MakeSimpleCameraInput(1, "k-rej", "cam-rej", r_rej);
+  const FusionSnapshot f_rej = ComputeMultiCameraFusion(
+      {in_rej}, empty_layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+      vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+  EXPECT_FALSE(f_rej.valid);
+  ASSERT_EQ(f_rej.per_camera_poses.size(), 1u);
+  EXPECT_FALSE(f_rej.per_camera_poses[0].included_in_fusion);
+  EXPECT_EQ(f_rej.per_camera_poses[0].exclude_reason, "single_tag_rejected");
+}
+
 }  // namespace
 }  // namespace vision::server

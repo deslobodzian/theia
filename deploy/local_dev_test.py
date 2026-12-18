@@ -24,6 +24,7 @@ STDLIB_MODULES = {
     "argparse", "collections", "os", "shlex", "shutil", "signal", "socket",
     "subprocess", "sys", "threading", "time", "urllib",
 }
+LOCAL_SIBLING_MODULES = {"model_assets"}
 
 
 class LocalDevStdlibAstGateTest(unittest.TestCase):
@@ -43,9 +44,9 @@ class LocalDevStdlibAstGateTest(unittest.TestCase):
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    self.assertIn(alias.name.split(".", 1)[0], STDLIB_MODULES)
+                    self.assertIn(alias.name.split(".", 1)[0], STDLIB_MODULES | LOCAL_SIBLING_MODULES)
             elif isinstance(node, ast.ImportFrom) and node.module:
-                self.assertIn(node.module.split(".", 1)[0], STDLIB_MODULES)
+                self.assertIn(node.module.split(".", 1)[0], STDLIB_MODULES | LOCAL_SIBLING_MODULES)
 
 
 class ArgumentSplittingAndValidationTest(unittest.TestCase):
@@ -556,6 +557,119 @@ class DryRunAndOrchestrationTest(unittest.TestCase):
                 ])
             self.assertEqual(rc3, 0)
             self.assertIn("10.56.87.2:5810", out_team.getvalue())
+
+    def test_auto_sync_default_assets_and_no_asset_sync_flag(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as td:
+            bin_dir = os.path.join(td, "bazel-bin")
+            srv_bin = os.path.join(bin_dir, ld.VISION_SERVER_BIN_REL)
+            os.makedirs(os.path.dirname(srv_bin), exist_ok=True)
+            os.makedirs(os.path.join(td, "web", "dist"), exist_ok=True)
+            with open(srv_bin, "w", encoding="utf-8") as f:
+                f.write("")
+            with open(os.path.join(td, "web", "dist", "index.html"), "w", encoding="utf-8") as f:
+                f.write("<html></html>")
+
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as free_sock:
+                free_sock.bind(("127.0.0.1", 0))
+                http_port = free_sock.getsockname()[1]
+
+            def fake_run(_cmd, **_kw):
+                return mock.Mock(returncode=0, stdout=bin_dir + "\n")
+
+            events: list[str] = []
+
+            class FakeSupervisor:
+                def __init__(self, stop_event=None):
+                    self.stop_event = stop_event
+
+                def spawn(self, name, _tag_fn, _argv, cwd, env=None):
+                    del cwd, env
+                    events.append(f"spawn:{name}")
+                    return mock.Mock()
+
+                def wait_until_exit(self):
+                    return 0
+
+                def shutdown_all(self, grace_s=3.0):
+                    del grace_s
+
+            def fake_auto_sync(_repo_dir, **_kw):
+                events.append("auto_sync")
+                return {"ok": True, "installed": [], "downloaded": [], "missing": [], "errors": {}}
+
+            # 1. Default `run` invokes auto_sync BEFORE spawning vision_server.
+            with mock.patch.object(ld, "find_bazel", return_value="/usr/bin/bazel"), \
+                 mock.patch.object(ld, "check_submodule_status"), \
+                 mock.patch.object(ld.subprocess, "run", side_effect=fake_run), \
+                 mock.patch.object(ld, "ProcessSupervisor", FakeSupervisor), \
+                 mock.patch.object(ld, "wait_for_http_ok", return_value=True), \
+                 mock.patch.object(ld.model_assets, "auto_sync_default_assets", side_effect=fake_auto_sync), \
+                 redirect_stdout(io.StringIO()):
+                rc = cli.main(["--repo", td, "run", "--port", str(http_port), "--skip-web"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(events, ["auto_sync", "spawn:server"])
+
+            # 2. `--no-asset-sync` skips auto_sync cleanly.
+            events.clear()
+            with mock.patch.object(ld, "find_bazel", return_value="/usr/bin/bazel"), \
+                 mock.patch.object(ld, "check_submodule_status"), \
+                 mock.patch.object(ld.subprocess, "run", side_effect=fake_run), \
+                 mock.patch.object(ld, "ProcessSupervisor", FakeSupervisor), \
+                 mock.patch.object(ld, "wait_for_http_ok", return_value=True), \
+                 mock.patch.object(
+                     ld.model_assets,
+                     "auto_sync_default_assets",
+                     side_effect=AssertionError("auto_sync must be skipped with --no-asset-sync"),
+                 ), \
+                 redirect_stdout(io.StringIO()):
+                rc2 = cli.main([
+                    "--repo", td, "run", "--port", str(http_port), "--skip-web", "--no-asset-sync",
+                ])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(events, ["spawn:server"])
+
+            # 3. Offline / unreachable download in auto_sync_default_assets warns and does not block startup.
+            cat_path = os.path.join(td, "core", "data", "model_catalog.json")
+            os.makedirs(os.path.dirname(cat_path), exist_ok=True)
+            with open(cat_path, "w", encoding="utf-8") as f:
+                json.dump({
+                    "schema_version": 1,
+                    "assets": [{
+                        "id": "offline-test",
+                        "name": "offline_field.glb",
+                        "kind": "field_3d",
+                        "runtime": "metal_glb",
+                        "target_dir": "fields",
+                        "default_sync": True,
+                        "size_bytes": 1234,
+                        "url": "https://example.invalid/offline_field.glb",
+                        "sha256": "0" * 64,
+                    }],
+                }, f)
+
+            err_buf = io.StringIO()
+            models_dir = os.path.join(td, "empty_models")
+            fields_dir = os.path.join(td, "empty_fields")
+            with mock.patch.object(ld.model_assets, "default_models_dir", return_value=models_dir), \
+                 mock.patch.object(ld.model_assets, "default_fields_dir", return_value=fields_dir), \
+                 mock.patch.object(
+                     ld.model_assets,
+                     "sync_catalog_entry",
+                     side_effect=OSError("network unreachable"),
+                 ), \
+                 mock.patch.object(ld, "find_bazel", return_value="/usr/bin/bazel"), \
+                 mock.patch.object(ld, "check_submodule_status"), \
+                 mock.patch.object(ld.subprocess, "run", side_effect=fake_run), \
+                 mock.patch.object(ld, "ProcessSupervisor", FakeSupervisor), \
+                 mock.patch.object(ld, "wait_for_http_ok", return_value=True), \
+                 redirect_stdout(io.StringIO()), \
+                 redirect_stderr(err_buf):
+                rc3 = cli.main(["--repo", td, "run", "--port", str(http_port), "--skip-web"])
+            self.assertEqual(rc3, 0)
+            self.assertIn("asset auto-sync skipped", err_buf.getvalue())
+            self.assertIn("./vision models sync", err_buf.getvalue())
 
 
 class ProcessSupervisorLiveTest(unittest.TestCase):

@@ -232,12 +232,46 @@ void AprilTagStage::Process(const StageContext& ctx, FrameResult& result) {
     effective_det.ApplyJsonPatch(patch);
   }
 
+  auto resolve_pose_gate = [](double det_val, double cfg_val,
+                              double default_val, bool stage_has_key) -> double {
+    const double chosen =
+        (stage_has_key || det_val != default_val) ? det_val : cfg_val;
+    return std::isfinite(chosen) ? chosen : default_val;
+  };
+  const bool stage_has_max_range =
+      patch.is_object() && patch.contains("max_tag_range_m");
+  const bool stage_has_max_reproj =
+      patch.is_object() && patch.contains("max_reproj_error_px");
+  const bool stage_has_max_amb =
+      patch.is_object() && patch.contains("max_single_tag_ambiguity");
+  const bool stage_has_warn_amb =
+      patch.is_object() && patch.contains("high_ambiguity_warning_threshold");
+
+  const double eff_max_tag_range_m =
+      resolve_pose_gate(effective_det.max_tag_range_m, cfg.max_tag_range_m,
+                        kDefaultMaxTagRangeM, stage_has_max_range);
+  const double eff_max_reproj_error_px = resolve_pose_gate(
+      effective_det.max_reproj_error_px, cfg.max_reproj_error_px,
+      kDefaultMaxReprojErrorPx, stage_has_max_reproj);
+  const double eff_max_single_tag_ambiguity = resolve_pose_gate(
+      effective_det.max_single_tag_ambiguity, cfg.max_single_tag_ambiguity,
+      kDefaultMaxSingleTagAmbiguity, stage_has_max_amb);
+  const double eff_raw_warn_threshold = resolve_pose_gate(
+      effective_det.high_ambiguity_warning_threshold,
+      cfg.high_ambiguity_warning_threshold,
+      kDefaultHighAmbiguityWarningThreshold, stage_has_warn_amb);
+  // Clamp runtime warning threshold to <= max ambiguity so lowering max
+  // ambiguity independently never creates an inverted warning band.
+  const double eff_high_ambiguity_warn =
+      std::min(eff_raw_warn_threshold, eff_max_single_tag_ambiguity);
+  const bool eff_reject_single_tag = effective_det.reject_single_tag_poses;
+
   std::lock_guard proc_lock(process_mu_);
   const ThreadInitHook& thread_hook =
       cfg.on_thread_start ? cfg.on_thread_start : on_thread_start_;
 
   if (!backend_ || !has_applied_settings_ ||
-      effective_det != applied_settings_) {
+      !DetectorEngineSettingsEqual(effective_det, applied_settings_)) {
     const bool backend_switched =
         !backend_ || !has_applied_settings_ ||
         (effective_det.backend != applied_settings_.backend);
@@ -565,13 +599,13 @@ void AprilTagStage::Process(const StageContext& ctx, FrameResult& result) {
       continue;
     }
 
-    if (td.range_m > cfg.max_tag_range_m) {
+    if (td.range_m > eff_max_tag_range_m) {
       td.valid = false;
       td.reject_reason = "range";
       ++rejected;
       continue;
     }
-    if (td.reprojection_error_px > cfg.max_reproj_error_px) {
+    if (td.reprojection_error_px > eff_max_reproj_error_px) {
       td.valid = false;
       td.reject_reason = "reprojection";
       ++rejected;
@@ -608,7 +642,7 @@ void AprilTagStage::Process(const StageContext& ctx, FrameResult& result) {
     } else {
       const auto& td = result.tags[valid_indices[0]];
       const auto* layout_tag = ctx.layout.FindTag(td.tag_id);
-      if (td.ambiguity > cfg.max_single_tag_ambiguity) {
+      if (td.ambiguity > eff_max_single_tag_ambiguity) {
         result.tags[valid_indices[0]].valid = false;
         result.tags[valid_indices[0]].reject_reason = "ambiguity";
         result.pose.rejected_tag_count += 1;
@@ -743,22 +777,26 @@ void AprilTagStage::Process(const StageContext& ctx, FrameResult& result) {
   if (result.pose.valid) {
     result.is_single_tag = (result.pose.tag_count == 1);
     if (result.pose.tag_count >= 2) {
-      if (result.pose.ambiguity_ratio > cfg.max_single_tag_ambiguity) {
+      if (result.pose.ambiguity_ratio > eff_max_single_tag_ambiguity) {
         result.pose_trust = "high_ambiguity";
         result.high_ambiguity_warning = true;
       } else {
         result.pose_trust = "multi_tag";
         result.high_ambiguity_warning =
-            (result.pose.ambiguity_ratio > cfg.high_ambiguity_warning_threshold);
+            (result.pose.ambiguity_ratio > eff_high_ambiguity_warn);
       }
     } else {
-      if (result.pose.ambiguity_ratio > cfg.max_single_tag_ambiguity) {
+      if (result.pose.ambiguity_ratio > eff_max_single_tag_ambiguity) {
         result.pose_trust = "high_ambiguity";
         result.high_ambiguity_warning = true;
+      } else if (eff_reject_single_tag) {
+        result.pose_trust = "single_tag_rejected";
+        result.high_ambiguity_warning =
+            (result.pose.ambiguity_ratio > eff_high_ambiguity_warn);
       } else {
         result.pose_trust = "single_tag_low_trust";
         result.high_ambiguity_warning =
-            (result.pose.ambiguity_ratio > cfg.high_ambiguity_warning_threshold);
+            (result.pose.ambiguity_ratio > eff_high_ambiguity_warn);
       }
     }
   } else {
@@ -767,7 +805,8 @@ void AprilTagStage::Process(const StageContext& ctx, FrameResult& result) {
     result.high_ambiguity_warning = rejected_for_ambiguity;
   }
 
-  if (result.pose_trust == "high_ambiguity") {
+  if (result.pose_trust == "high_ambiguity" ||
+      result.pose_trust == "single_tag_rejected") {
     result.pose.valid = false;
   }
 

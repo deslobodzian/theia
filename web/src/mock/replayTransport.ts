@@ -14,6 +14,7 @@ import {
   isPoorCalibrationRecord,
   parseAndValidateCalibrationImport,
   parseAndValidateCalibrationStart,
+  resolveReplayEffectiveAprilTagDetector,
 } from './replayParity';
 export {formatCanonicalDouble} from './replayParity';
 import {
@@ -22,10 +23,15 @@ import {
   GLB_VERSION_2,
 } from '../render/gltfMesh3d';
 import {
+  buildSyntheticFieldGlb,
   generateSyntheticSlamBundle,
   validateAndApplySlamConfigPatch,
   type SyntheticSlamBundle,
 } from './replaySlam';
+import {
+  buildSampleReplayMatchArchive,
+  validateAndApplyReplayMatchConfig,
+} from './replayMatchRecorder';
 import {
   CALIBRATION_GRID_CELLS,
   CALIBRATION_GRID_DIM,
@@ -36,7 +42,14 @@ import {
   DEFAULT_DEPTH_PREVIEW_WIDTH_PX,
   DEFAULT_FIELD_LENGTH_M,
   DEFAULT_FIELD_WIDTH_M,
+  DEFAULT_FMS_STATE,
+  DEFAULT_HIGH_AMBIGUITY_WARN,
+  DEFAULT_MATCH_RECORDING_CONFIG,
+  DEFAULT_MAX_REPROJ_ERROR_PX,
+  DEFAULT_MAX_SINGLE_TAG_AMBIGUITY,
+  DEFAULT_MAX_TAG_RANGE_M,
   DEFAULT_NT4_PORT,
+  DEFAULT_SINGLE_TAG_TRUST_SCALE,
   DEFAULT_SLAM_MAP_CONFIG,
   DEFAULT_STREAM_HEIGHT_PX,
   DEFAULT_STREAM_WIDTH_PX,
@@ -79,12 +92,24 @@ import {
   type CameraExtrinsics,
   type CameraMode,
   type CameraState,
+  type CatalogAssetStatus,
+  type CatalogDownloadResponse,
   type CopyFromCameraRequest,
   type DeleteCalibrationSampleResponse,
   type DepthMapResult,
   type DetectorSettings,
   type FaultScenarioId,
   type Field3dState,
+  type FmsState,
+  type MatchDeleteResponse,
+  type MatchListResponse,
+  type MatchManifest,
+  type MatchRecordingConfig,
+  type MatchRecordingConfigPatch,
+  type MatchRecordingStatus,
+  type MatchStartStopResponse,
+  type MatchTelemetryResponse,
+  type MatchTelemetrySample,
   type FieldImageSpec,
   type FieldLayoutRequest,
   type FieldMeshEntry,
@@ -148,6 +173,11 @@ const RECENT_PROCESS_RESTART_THRESHOLD_S = 30; // Matches core/system_health.hpp
 const STEADY_OS_UPTIME_OFFSET_S = 14_820; // ~4h 07m steady uptime
 const STEADY_PROCESS_UPTIME_OFFSET_S = 3420; // ~57m steady uptime
 const DEFAULT_DISAGREEMENT_THRESHOLD_M = 0.25;
+const DEFAULT_REPLAY_FIELD_MESH_NAME = '2026_rebuilt.glb';
+const DEFAULT_REPLAY_FIELD_MESH_ISO = '2026-04-15T00:00:00Z';
+const REPLAY_CATALOG_DOWNLOAD_COMPLETE_MS = 20; // Fast deterministic completion in Replay mode
+const REPLAY_CATALOG_PROGRESS_MID_PCT = 48;
+const REPLAY_CATALOG_PROGRESS_DONE_PCT = 100;
 const DEFAULT_DISAGREEMENT_THRESHOLD_DEG = 8.0;
 const BYTES_PER_MB = 1024 * 1024;
 const RECORDING_MAX_BYTES = 512 * BYTES_PER_MB;
@@ -560,6 +590,12 @@ function defaultDetector(): DetectorSettings {
     min_tag_px: 14,
     gpu_pipeline_mode: 'sparse',
     gpu_roi_mode: 'direct_esm',
+    max_single_tag_ambiguity: DEFAULT_MAX_SINGLE_TAG_AMBIGUITY,
+    high_ambiguity_warning_threshold: DEFAULT_HIGH_AMBIGUITY_WARN,
+    reject_single_tag_poses: false,
+    single_tag_trust_scale: DEFAULT_SINGLE_TAG_TRUST_SCALE,
+    max_tag_range_m: DEFAULT_MAX_TAG_RANGE_M,
+    max_reproj_error_px: DEFAULT_MAX_REPROJ_ERROR_PX,
   };
 }
 
@@ -934,6 +970,96 @@ export class ReplayVisionTransport implements VisionTransport {
     meshes: [],
   };
   private readonly fieldMeshBuffers = new Map<string, ArrayBuffer>();
+  private readonly catalogDownloadTimers = new Set<ReturnType<typeof globalThis.setTimeout>>();
+  private fmsState: FmsState = {
+    ...DEFAULT_FMS_STATE,
+    connected: true,
+    control_word: 0x30,
+    fms_attached: true,
+    ds_attached: true,
+    event_name: '2026onwin',
+    match_type: 2,
+    match_type_label: 'Qualification',
+    match_number: 43,
+    match_label: '2026onwin Q43',
+  };
+  private matchRecConfig: MatchRecordingConfig = {...DEFAULT_MATCH_RECORDING_CONFIG};
+  private matchActive = false;
+  private activeMatchId = '';
+  private activeMatchLabel = '';
+  private activeMatchStartMs = 0;
+  private matchArchive: MatchManifest[] = [];
+  private matchTelemetryById = new Map<string, MatchTelemetrySample[]>();
+  private matchSeqCounter = 1;
+  private assetCatalog: CatalogAssetStatus[] = [
+    {
+      id: 'depth_anything_v2_small_f16p6',
+      name: 'DepthAnythingV2SmallF16P6.mlpackage',
+      display_name: 'DepthAnything v2 Small (FP16-P6)',
+      description: 'Apple CoreML 6-bit palettized monocular depth model (39 FPS ANE, 18.2 MB).',
+      kind: 'ml_depth',
+      runtime: 'coreml',
+      target_dir: 'models',
+      default_sync: true,
+      size_bytes: 19_084_083,
+      installed: false,
+      state: 'not_installed',
+      progress_pct: 0,
+      error: '',
+      recommended_config: {
+        runtime: 'coreml',
+        model_path: 'DepthAnythingV2SmallF16P6.mlpackage',
+        compute_units: 'all',
+        resize_mode: 'stretch',
+        output_format: 'inverse_depth',
+        input_width: 518,
+        input_height: 392,
+        execution_mode: 'async',
+        target_fps: 30,
+      },
+    },
+    {
+      id: 'yolo26n_depth_768x576_f16',
+      name: 'yolo26n-depth-768x576-f16.mlpackage',
+      display_name: 'YOLO26n Depth 768×576 (FP16)',
+      description: 'Fast CoreML FP16 monocular depth model tuned for Apple Neural Engine.',
+      kind: 'ml_depth',
+      runtime: 'coreml',
+      target_dir: 'models',
+      default_sync: true,
+      size_bytes: 10_485_760,
+      installed: false,
+      state: 'not_installed',
+      progress_pct: 0,
+      error: '',
+      recommended_config: {
+        runtime: 'coreml',
+        model_path: 'yolo26n-depth-768x576-f16.mlpackage',
+        compute_units: 'all',
+        resize_mode: 'stretch',
+        output_format: 'metric_m',
+        input_width: 768,
+        input_height: 576,
+        execution_mode: 'async',
+        target_fps: 30,
+      },
+    },
+    {
+      id: 'field_2026_rebuilt_glb',
+      name: DEFAULT_REPLAY_FIELD_MESH_NAME,
+      display_name: '2026 FRC Rebuilt Field CAD (.glb)',
+      description: 'Official 2026 FRC Rebuilt 3D field model for WebGL2 SLAM overlay and Metal 3D PBR.',
+      kind: 'field_3d',
+      runtime: '',
+      target_dir: 'fields',
+      default_sync: true,
+      size_bytes: 70_281_464,
+      installed: true,
+      state: 'installed',
+      progress_pct: REPLAY_CATALOG_PROGRESS_DONE_PCT,
+      error: '',
+    },
+  ];
   private mlCapabilities: MlCapabilities = {
     models_dir: '~/.config/frc-vision/models',
     runtimes: [
@@ -1004,6 +1130,24 @@ export class ReplayVisionTransport implements VisionTransport {
       };
     }
     this.latestFusion = this.createEmptyFusion();
+    const defaultGlb = buildSyntheticFieldGlb(this.field);
+    this.fieldMeshBuffers.set(DEFAULT_REPLAY_FIELD_MESH_NAME, defaultGlb);
+    this.field3dState = {
+      fields_dir: '~/.config/frc-vision/fields',
+      active_mesh: DEFAULT_REPLAY_FIELD_MESH_NAME,
+      metal_renderer_available: true,
+      meshes: [
+        {
+          name: DEFAULT_REPLAY_FIELD_MESH_NAME,
+          path: DEFAULT_REPLAY_FIELD_MESH_NAME,
+          size_bytes: defaultGlb.byteLength,
+          modified_iso: DEFAULT_REPLAY_FIELD_MESH_ISO,
+        },
+      ],
+    };
+    const sampleArchive = buildSampleReplayMatchArchive();
+    this.matchArchive = sampleArchive.matches;
+    this.matchTelemetryById = sampleArchive.telemetryById;
   }
 
   private createInitialCameras(): InternalCam[] {
@@ -1231,6 +1375,10 @@ export class ReplayVisionTransport implements VisionTransport {
       window.clearInterval(this.tickTimer);
       this.tickTimer = null;
     }
+    for (const timer of this.catalogDownloadTimers) {
+      globalThis.clearTimeout(timer);
+    }
+    this.catalogDownloadTimers.clear();
     this.callbacks = null;
   }
 
@@ -1493,11 +1641,35 @@ export class ReplayVisionTransport implements VisionTransport {
       },
     ];
     const hasAprilTagStage = stages.some((st) => st.enabled && st.kind === 'apriltag');
+    const effDet = resolveReplayEffectiveAprilTagDetector(s.detector, stages);
+    const effMaxRangeM = effDet.max_tag_range_m ?? DEFAULT_MAX_TAG_RANGE_M;
+    const effMaxReprojPx = effDet.max_reproj_error_px ?? DEFAULT_MAX_REPROJ_ERROR_PX;
+    const effMaxAmb = effDet.max_single_tag_ambiguity ?? DEFAULT_MAX_SINGLE_TAG_AMBIGUITY;
+    const effWarnAmb = Math.min(
+      effDet.high_ambiguity_warning_threshold ?? DEFAULT_HIGH_AMBIGUITY_WARN,
+      effMaxAmb,
+    );
+    const effRejectSingle = Boolean(effDet.reject_single_tag_poses);
+
+    if (hasAprilTagStage) {
+      for (const t of tags) {
+        if (!t.valid) continue;
+        if (t.range_m > effMaxRangeM) {
+          t.valid = false;
+          t.reject_reason = 'max_range';
+        } else if (t.reprojection_error_px > effMaxReprojPx) {
+          t.valid = false;
+          t.reject_reason = 'reproj_error';
+        }
+      }
+    }
+
     const validTags = hasAprilTagStage ? tags.filter((t) => t.valid) : [];
     const activeTags = hasAprilTagStage ? tags : [];
     const activeUnknownIds = hasAprilTagStage ? unknownTagIds : [];
     const isSingleTag = validTags.length === 1;
     const maxAmb = validTags.reduce((m, t) => Math.max(m, t.ambiguity), 0);
+    const highAmbiguityWarning = hasAprilTagStage && isSingleTag && maxAmb > effWarnAmb;
 
     const extrinsicsOk = s.extrinsics !== null && s.extrinsics_valid !== false;
     let poseTrust: PoseTrust = 'invalid';
@@ -1514,9 +1686,12 @@ export class ReplayVisionTransport implements VisionTransport {
     } else if (validTags.length === 0) {
       poseTrust = 'invalid';
       poseValid = false;
-    } else if (maxAmb > HIGH_AMBIGUITY_RATIO_THRESHOLD) {
+    } else if (isSingleTag && maxAmb > effMaxAmb) {
       poseTrust = 'high_ambiguity';
       poseValid = true;
+    } else if (isSingleTag && effRejectSingle) {
+      poseTrust = 'single_tag_rejected';
+      poseValid = false;
     } else if (isSingleTag) {
       poseTrust = 'single_tag_low_trust';
       poseValid = true;
@@ -1737,6 +1912,7 @@ export class ReplayVisionTransport implements VisionTransport {
       unknown_tag_ids: activeUnknownIds,
       is_single_tag: isSingleTag,
       pose_trust: poseTrust,
+      high_ambiguity_warning: highAmbiguityWarning,
       tags: activeTags,
       objects,
       pose: {
@@ -1873,9 +2049,11 @@ export class ReplayVisionTransport implements VisionTransport {
         excludeReason = 'invalid_extrinsics';
       } else if (!res || !res.pose.valid) {
         excludeReason =
-          res && res.unknown_tag_ids.length > 0
-            ? 'Detected tags not in field layout'
-            : 'No valid AprilTags visible';
+          res?.pose_trust === 'single_tag_rejected'
+            ? 'Single-tag pose rejected'
+            : res && res.unknown_tag_ids.length > 0
+              ? 'Detected tags not in field layout'
+              : 'No valid AprilTags visible';
       } else if (res.pose_trust === 'high_ambiguity') {
         valid = true;
         excludeReason = `High pose ambiguity (${res.pose.ambiguity_ratio.toFixed(2)})`;
@@ -1951,7 +2129,16 @@ export class ReplayVisionTransport implements VisionTransport {
     let sinSum = 0;
     let cosSum = 0;
     for (const p of included) {
-      const w = p.pose_trust === 'multi_tag' ? 4.0 : 1.0;
+      const camObj = this.cams.find((c) => c.state.stable_key === p.stable_key);
+      const effDet = camObj
+        ? resolveReplayEffectiveAprilTagDetector(
+            camObj.state.detector,
+            camObj.state.pipeline_stages,
+          )
+        : null;
+      const singleWeight =
+        effDet?.single_tag_trust_scale ?? DEFAULT_SINGLE_TAG_TRUST_SCALE;
+      const w = p.pose_trust === 'multi_tag' ? 4.0 : 4.0 * singleWeight;
       wSum += w;
       fx += p.pose_2d.x_m * w;
       fy += p.pose_2d.y_m * w;
@@ -2291,6 +2478,8 @@ export class ReplayVisionTransport implements VisionTransport {
         bytes_written: this.recordingBytes,
         max_bytes: this.recordingMaxBytes,
       },
+      fms: {...this.fmsState},
+      match_recording: this.buildMatchRecordingStatus(),
       ml_capabilities: {
         models_dir: this.mlCapabilities.models_dir,
         runtimes: this.mlCapabilities.runtimes.map((r) => ({
@@ -2301,6 +2490,7 @@ export class ReplayVisionTransport implements VisionTransport {
         models: this.mlCapabilities.models.map((m) => ({...m})),
       },
       field_3d: this.cloneField3dState(),
+      asset_catalog: this.cloneAssetCatalog(),
       slam: this.getSlamBundle().summary,
       cameras: this.cams.map((c) => ({
         ...c.state,
@@ -2538,6 +2728,18 @@ export class ReplayVisionTransport implements VisionTransport {
               HTTP_STATUS_BAD_REQUEST,
               `pipeline_stages target_fps must be within [${MIN_STAGE_TARGET_FPS}, ${MAX_STAGE_TARGET_FPS}].`,
               false,
+            );
+          }
+          if (
+            rawSt &&
+            typeof rawSt === 'object' &&
+            rawSt.kind === 'apriltag' &&
+            rawSt.config &&
+            typeof rawSt.config === 'object'
+          ) {
+            applyDetectorSettingsPatch(
+              s.detector,
+              rawSt.config as Partial<DetectorSettings>,
             );
           }
         }
@@ -3747,6 +3949,110 @@ export class ReplayVisionTransport implements VisionTransport {
     return this.cloneField3dState();
   }
 
+  private cloneAssetCatalog(): CatalogAssetStatus[] {
+    return this.assetCatalog.map((a) => ({
+      ...a,
+      ...(a.recommended_config ? {recommended_config: {...a.recommended_config}} : {}),
+    }));
+  }
+
+  private completeCatalogDownload(assetId: string): void {
+    const asset = this.assetCatalog.find((a) => a.id === assetId);
+    if (!asset) return;
+    asset.installed = true;
+    asset.state = 'installed';
+    asset.progress_pct = REPLAY_CATALOG_PROGRESS_DONE_PCT;
+    asset.error = '';
+
+    if (asset.target_dir === 'fields') {
+      if (!this.fieldMeshBuffers.has(asset.name)) {
+        const glb = buildSyntheticFieldGlb(this.field);
+        this.fieldMeshBuffers.set(asset.name, glb);
+        this.field3dState.meshes = [
+          ...this.field3dState.meshes.filter((m) => m.name !== asset.name),
+          {
+            name: asset.name,
+            path: asset.name,
+            size_bytes: glb.byteLength,
+            modified_iso: new Date().toISOString(),
+          },
+        ];
+      }
+      if (!this.field3dState.active_mesh) {
+        this.field3dState.active_mesh = asset.name;
+      }
+    } else if (!this.mlCapabilities.models.some((m) => m.name === asset.name)) {
+      const extMatch = asset.name.match(/(\.[a-z0-9]+)$/i);
+      this.mlCapabilities.models.push({
+        name: asset.name,
+        path: asset.name,
+        runtime: asset.runtime || 'coreml',
+        format: extMatch ? extMatch[1].toLowerCase() : '.mlpackage',
+        size_bytes: asset.size_bytes,
+        modified_iso: new Date().toISOString(),
+      });
+    }
+    this.emitSnapshot();
+  }
+
+  private startCatalogDownloadForAsset(asset: CatalogAssetStatus): boolean {
+    if (asset.installed && asset.state === 'installed') return false;
+    if (asset.state === 'downloading') return true;
+    asset.state = 'downloading';
+    asset.progress_pct = REPLAY_CATALOG_PROGRESS_MID_PCT;
+    asset.error = '';
+    const timer = globalThis.setTimeout(() => {
+      this.catalogDownloadTimers.delete(timer);
+      if (!this.stopped) {
+        this.completeCatalogDownload(asset.id);
+      }
+    }, REPLAY_CATALOG_DOWNLOAD_COMPLETE_MS);
+    this.catalogDownloadTimers.add(timer);
+    return true;
+  }
+
+  async listAssetCatalog(): Promise<CatalogAssetStatus[]> {
+    return this.cloneAssetCatalog();
+  }
+
+  async downloadCatalogAsset(id: string): Promise<CatalogDownloadResponse> {
+    this.assertUnlocked();
+    const trimmed = id.trim();
+    const asset = this.assetCatalog.find((a) => a.id === trimmed);
+    if (!asset) {
+      throw new TransportError(
+        HTTP_STATUS_NOT_FOUND,
+        `Unknown catalog asset "${trimmed}".`,
+        false,
+      );
+    }
+    const accepted = this.startCatalogDownloadForAsset(asset);
+    this.emitSnapshot();
+    const cloned = this.cloneAssetCatalog();
+    return {
+      accepted,
+      asset: cloned.find((a) => a.id === asset.id),
+      assets: cloned,
+    };
+  }
+
+  async syncDefaultCatalogAssets(): Promise<CatalogDownloadResponse> {
+    this.assertUnlocked();
+    let anyAccepted = false;
+    for (const asset of this.assetCatalog) {
+      if (asset.default_sync && !asset.installed) {
+        if (this.startCatalogDownloadForAsset(asset)) {
+          anyAccepted = true;
+        }
+      }
+    }
+    this.emitSnapshot();
+    return {
+      accepted: anyAccepted,
+      assets: this.cloneAssetCatalog(),
+    };
+  }
+
   private enabledDepthCameraKeys(): string[] {
     return this.cams
       .filter(
@@ -3819,5 +4125,286 @@ export class ReplayVisionTransport implements VisionTransport {
     const summary = this.getSlamBundle().summary;
     this.emitSnapshot();
     return summary;
+  }
+
+  private cloneMatchManifest(m: MatchManifest): MatchManifest {
+    return {
+      ...m,
+      fms: {...m.fms},
+      event_counts: {...m.event_counts},
+      tracks: m.tracks.map((t) => ({...t})),
+    };
+  }
+
+  private totalMatchDiskBytes(): number {
+    return this.matchArchive.reduce((acc, m) => acc + Math.max(0, m.total_bytes), 0);
+  }
+
+  private buildMatchRecordingStatus(): MatchRecordingStatus {
+    const elapsedS = this.matchActive
+      ? Math.max(0, (performance.now() - this.activeMatchStartMs) / MS_PER_S)
+      : 0;
+    const estFrames = this.matchActive
+      ? Math.round(elapsedS * this.matchRecConfig.target_fps * Math.max(1, this.cams.length))
+      : 0;
+    const estBytes = this.matchActive
+      ? Math.round((elapsedS * this.matchRecConfig.bitrate_kbps * 1000) / 8) *
+        Math.max(1, this.cams.length)
+      : 0;
+    return {
+      config: {...this.matchRecConfig},
+      active: this.matchActive,
+      active_match_id: this.matchActive ? this.activeMatchId : '',
+      active_match_label: this.matchActive ? this.activeMatchLabel : '',
+      trigger_reason: this.matchActive ? 'manual' : '',
+      elapsed_s: elapsedS,
+      grace_remaining_s: 0,
+      frames_written: estFrames,
+      frames_dropped: 0,
+      bytes_written: estBytes,
+      disk_used_bytes: this.totalMatchDiskBytes() + estBytes,
+      match_count: this.matchArchive.length,
+      encoder_backend: 'h264_fmp4',
+      supported: true,
+      last_error: '',
+    };
+  }
+
+  async listMatches(): Promise<MatchListResponse> {
+    return {
+      matches: this.matchArchive.map((m) => this.cloneMatchManifest(m)),
+      disk_used_bytes: this.totalMatchDiskBytes(),
+      max_disk_bytes: this.matchRecConfig.max_disk_bytes,
+      active_match_id: this.matchActive ? this.activeMatchId : '',
+    };
+  }
+
+  async getMatch(matchId: string): Promise<MatchManifest> {
+    const found = this.matchArchive.find((m) => m.match_id === matchId);
+    if (!found) {
+      throw new TransportError(
+        HTTP_STATUS_NOT_FOUND,
+        `Unknown match recording "${matchId}".`,
+        false,
+      );
+    }
+    return this.cloneMatchManifest(found);
+  }
+
+  async getMatchTelemetry(matchId: string): Promise<MatchTelemetryResponse> {
+    const found = this.matchArchive.find((m) => m.match_id === matchId);
+    if (!found) {
+      throw new TransportError(
+        HTTP_STATUS_NOT_FOUND,
+        `Unknown match recording "${matchId}".`,
+        false,
+      );
+    }
+    const samples = this.matchTelemetryById.get(matchId) ?? [];
+    return {
+      match_id: matchId,
+      samples: samples.map((s) => ({
+        ...s,
+        fms: {...s.fms},
+        fusion: {
+          ...s.fusion,
+          contributing_cameras: [...s.fusion.contributing_cameras],
+        },
+        cameras: s.cameras.map((c) => ({...c, tag_ids: [...c.tag_ids]})),
+        events: [...s.events],
+      })),
+    };
+  }
+
+  async startMatchRecording(label?: string): Promise<MatchStartStopResponse> {
+    if (this.matchActive) {
+      throw new TransportError(
+        HTTP_STATUS_CONFLICT,
+        'A match recording is already active.',
+        false,
+      );
+    }
+    const seq = this.matchSeqCounter++;
+    const cleanLabel = label?.trim() || `Manual ${seq}`;
+    const slug =
+      cleanLabel.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') ||
+      'manual';
+    const matchId = `2026-03-14_1500${String(seq).padStart(2, '0')}_${slug}`;
+    this.matchActive = true;
+    this.activeMatchId = matchId;
+    this.activeMatchLabel = cleanLabel;
+    this.activeMatchStartMs = performance.now();
+
+    const manifest: MatchManifest = {
+      match_id: matchId,
+      label: cleanLabel,
+      status: 'recording',
+      trigger_reason: 'manual',
+      started_utc: new Date().toISOString(),
+      ended_utc: '',
+      duration_s: 0,
+      total_bytes: 0,
+      target_fps: this.matchRecConfig.target_fps,
+      bitrate_kbps: this.matchRecConfig.bitrate_kbps,
+      fragment_interval_s: this.matchRecConfig.fragment_interval_s,
+      fms: {...this.fmsState},
+      has_telemetry: this.matchRecConfig.record_telemetry,
+      telemetry_samples: 1,
+      event_counts: {
+        high_ambiguity: 0,
+        single_tag_rejected: 0,
+        disagreement: 0,
+        pose_lost: 0,
+      },
+      tracks: this.cams
+        .filter((c) => c.state.enabled)
+        .map((c) => ({
+          camera_key: c.state.stable_key,
+          camera_name: c.state.name,
+          filename: `${c.state.name}.mp4`,
+          video_url: '',
+          width: c.state.negotiated_mode.width,
+          height: c.state.negotiated_mode.height,
+          fps: this.matchRecConfig.target_fps,
+          frames_written: 0,
+          frames_dropped: 0,
+          bytes_written: 0,
+          codec: 'replay_synthetic',
+          mime_type: 'video/mp4',
+          playable_in_browser: false,
+        })),
+    };
+    this.matchArchive = [manifest, ...this.matchArchive];
+    this.matchTelemetryById.set(matchId, [
+      {
+        t_s: 0,
+        fms: {
+          enabled: this.fmsState.enabled,
+          autonomous: this.fmsState.autonomous,
+          fms_attached: this.fmsState.fms_attached,
+          e_stopped: this.fmsState.e_stopped,
+        },
+        fusion: {
+          valid: this.latestFusion.valid,
+          x_m: this.latestFusion.pose_2d.x_m,
+          y_m: this.latestFusion.pose_2d.y_m,
+          yaw_deg: this.latestFusion.pose_2d.yaw_rad * RAD_TO_DEG,
+          tag_count: this.cams.reduce((a, c) => a + c.state.visible_tag_count, 0),
+          max_disagreement_m: this.latestFusion.max_disagreement_m,
+          disagreement_alert: this.latestFusion.disagreement_alert,
+          contributing_cameras: [...this.latestFusion.contributing_cameras],
+        },
+        cameras: this.cams.map((c) => ({
+          key: c.state.stable_key,
+          name: c.state.name,
+          valid: Boolean(c.state.latest_result?.pose.valid),
+          pose_trust: c.state.latest_result?.pose_trust ?? 'invalid',
+          tag_count: c.state.visible_tag_count,
+          tag_ids:
+            c.state.latest_result?.tags.filter((t) => t.valid).map((t) => t.tag_id) ?? [],
+          ambiguity: c.state.latest_result?.pose.ambiguity_ratio ?? 0,
+          reproj_error_px: c.state.latest_result?.pose.reproj_rms_px ?? 0,
+          fps: c.state.actual_fps,
+          high_ambiguity_warning: Boolean(c.state.latest_result?.high_ambiguity_warning),
+        })),
+        events: [],
+      },
+    ]);
+    const status = this.buildMatchRecordingStatus();
+    this.emitSnapshot();
+    return {
+      ok: true,
+      match: this.cloneMatchManifest(manifest),
+      match_recording: status,
+    };
+  }
+
+  async stopMatchRecording(): Promise<MatchStartStopResponse> {
+    if (!this.matchActive) {
+      throw new TransportError(
+        HTTP_STATUS_CONFLICT,
+        'No match recording is currently active.',
+        false,
+      );
+    }
+    const elapsedS = Math.max(
+      1,
+      Number(((performance.now() - this.activeMatchStartMs) / MS_PER_S).toFixed(1)),
+    );
+    const matchId = this.activeMatchId;
+    this.matchActive = false;
+    this.activeMatchId = '';
+    this.activeMatchLabel = '';
+
+    const idx = this.matchArchive.findIndex((m) => m.match_id === matchId);
+    let finalized: MatchManifest | undefined;
+    if (idx >= 0) {
+      const m = this.matchArchive[idx];
+      const bytesPerTrack = Math.round((elapsedS * m.bitrate_kbps * 1000) / 8);
+      const updatedTracks = m.tracks.map((t) => ({
+        ...t,
+        frames_written: Math.max(1, Math.round(elapsedS * m.target_fps)),
+        bytes_written: bytesPerTrack,
+      }));
+      finalized = {
+        ...m,
+        status: 'complete',
+        ended_utc: new Date().toISOString(),
+        duration_s: elapsedS,
+        total_bytes: bytesPerTrack * updatedTracks.length,
+        tracks: updatedTracks,
+      };
+      this.matchArchive[idx] = finalized;
+    }
+    const status = this.buildMatchRecordingStatus();
+    this.emitSnapshot();
+    return {
+      ok: true,
+      ...(finalized ? {match: this.cloneMatchManifest(finalized)} : {}),
+      match_recording: status,
+    };
+  }
+
+  async updateMatchRecordingConfig(
+    patch: MatchRecordingConfigPatch,
+  ): Promise<AppSnapshot> {
+    this.assertUnlocked();
+    this.matchRecConfig = validateAndApplyReplayMatchConfig(this.matchRecConfig, patch);
+    this.unsavedChanges = true;
+    return this.emitSnapshot();
+  }
+
+  async deleteMatch(matchId: string): Promise<MatchDeleteResponse> {
+    this.assertUnlocked();
+    if (this.matchActive && this.activeMatchId === matchId) {
+      throw new TransportError(
+        HTTP_STATUS_CONFLICT,
+        'Cannot delete an active match recording.',
+        false,
+      );
+    }
+    const idx = this.matchArchive.findIndex((m) => m.match_id === matchId);
+    if (idx < 0) {
+      throw new TransportError(
+        HTTP_STATUS_NOT_FOUND,
+        `Unknown match recording "${matchId}".`,
+        false,
+      );
+    }
+    this.matchArchive.splice(idx, 1);
+    this.matchTelemetryById.delete(matchId);
+    this.emitSnapshot();
+    return {ok: true, deleted: matchId};
+  }
+
+  getMatchVideoUrl(matchIdOrUrl: string, filename?: string): string {
+    if (!matchIdOrUrl) return '';
+    if (matchIdOrUrl.startsWith('/') || /^(?:https?:|data:|blob:)/i.test(matchIdOrUrl)) {
+      return matchIdOrUrl;
+    }
+    if (filename) {
+      return `/api/matches/${encodeURIComponent(matchIdOrUrl)}/video/${encodeURIComponent(filename)}`;
+    }
+    return '';
   }
 }

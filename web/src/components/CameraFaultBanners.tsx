@@ -68,6 +68,8 @@ export function getPoseTrustDisplay(trust: PoseTrust): {
       return {label: 'MULTI-TAG', severity: 'ok'};
     case 'single_tag_low_trust':
       return {label: 'SINGLE-TAG LOW TRUST', severity: 'warn'};
+    case 'single_tag_rejected':
+      return {label: 'SINGLE-TAG REJECTED', severity: 'warn'};
     case 'high_ambiguity':
       return {label: 'HIGH AMBIGUITY', severity: 'warn'};
     case 'uncalibrated':
@@ -302,6 +304,21 @@ export function collectCameraAlerts(
       title: `High Pose Ambiguity (ratio ${cam.latest_result.pose.ambiguity_ratio.toFixed(2)})`,
       detail: 'Single tag observed at a steep oblique angle; pose can flip between two mirrored solutions. Robot pose estimator should down-weight or wait for a second tag.',
     });
+  } else if (cam.latest_result?.pose_trust === 'single_tag_rejected') {
+    alerts.push({
+      id: 'single_tag_rejected',
+      severity: 'warn',
+      title: 'Single-Tag Pose Rejected',
+      detail: 'Single-tag pose rejection is enabled in Detection settings; waiting for 2+ visible tags.',
+    });
+    if (cam.latest_result.high_ambiguity_warning) {
+      alerts.push({
+        id: 'high_ambiguity_warning',
+        severity: 'warn',
+        title: `High Ambiguity Warning (ratio ${cam.latest_result.pose.ambiguity_ratio.toFixed(2)})`,
+        detail: 'Tag observation has elevated IPPE ambiguity near the rejection threshold. Verify camera angle or add a second visible tag for stronger pose stability.',
+      });
+    }
   } else {
     if (cam.latest_result?.high_ambiguity_warning) {
       alerts.push({

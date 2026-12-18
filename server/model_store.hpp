@@ -83,4 +83,15 @@ ModelUploadResult SaveUploadedModel(
     std::span<const uint8_t> bytes,
     ModelCommitGateFn commit_gate = {});
 
+// Audits a staged bundle directory (`.mlpackage` or `.mlmodelc`) on the same
+// filesystem as `models_dir` (e.g. a hidden temp dir inside `models_dir`) and
+// atomically swaps it into `models_dir / bundle_name` under `commit_gate`.
+// Shares the same swap mutex, symlink/size audit, and off-lock backup cleanup
+// as `SaveUploadedModel`.
+ModelUploadResult InstallStagedModelBundleDirectory(
+    const std::filesystem::path& models_dir,
+    std::string_view bundle_name,
+    const std::filesystem::path& staged_bundle_dir,
+    ModelCommitGateFn commit_gate = {});
+
 }  // namespace vision::server

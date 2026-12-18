@@ -7,6 +7,14 @@ import {
   type SlamCloudPointInput,
 } from '../protocol/slamBinary';
 import {
+  GLB_CHUNK_HEADER_BYTES,
+  GLB_CHUNK_TYPE_BIN,
+  GLB_CHUNK_TYPE_JSON,
+  GLB_HEADER_BYTES,
+  GLB_MAGIC,
+  GLB_VERSION_2,
+} from '../render/gltfMesh3d';
+import {
   getFieldBounds,
   MAX_SLAM_EDGE_GRAD,
   MAX_SLAM_VOXEL_HITS,
@@ -613,4 +621,235 @@ export function generateSyntheticSlamBundle(
   };
 
   return {summary, grid, cloud};
+}
+
+// Minimal valid glTF 2.0 (.glb) FRC field CAD generator for offline Replay / Demo mode.
+const REPLAY_GLB_COMPONENT_FLOAT = 5126;
+const REPLAY_GLB_MODE_TRIANGLES = 4;
+const REPLAY_GLB_CARPET_THICKNESS_M = 0.02;
+const REPLAY_GLB_WALL_THICKNESS_M = 0.08;
+const REPLAY_GLB_WALL_LOWER_H_M = 0.92;
+const REPLAY_GLB_GLASS_TOP_H_M = 1.98;
+const REPLAY_GLB_GLASS_THICKNESS_M = 0.03;
+const REPLAY_GLB_GUARDRAIL_THICKNESS_M = 0.07;
+const REPLAY_GLB_GUARDRAIL_H_M = 0.52;
+const REPLAY_GLB_HUB_OFFSET_X_M = 3.65;
+const REPLAY_GLB_HUB_HALF_X_M = 0.58;
+const REPLAY_GLB_HUB_HALF_Y_M = 0.64;
+const REPLAY_GLB_HUB_HEIGHT_M = 1.72;
+const REPLAY_GLB_JSON_PAD_BYTE = 0x20;
+const REPLAY_GLB_UTF8_ENCODER = new TextEncoder();
+
+interface GlbBoxPart {
+  min: [number, number, number];
+  max: [number, number, number];
+  rgba: [number, number, number, number];
+  blend?: boolean;
+}
+
+function appendGlbBoxGeometry(
+  pos: number[],
+  norm: number[],
+  min: readonly [number, number, number],
+  max: readonly [number, number, number],
+): void {
+  const [x0, y0, z0] = min;
+  const [x1, y1, z1] = max;
+  const pushFace = (
+    a: [number, number, number],
+    b: [number, number, number],
+    c: [number, number, number],
+    d: [number, number, number],
+    n: [number, number, number],
+  ) => {
+    pos.push(...a, ...b, ...c, ...a, ...c, ...d);
+    for (let i = 0; i < 6; i += 1) norm.push(...n);
+  };
+  pushFace([x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], [0, 0, 1]);
+  pushFace([x0, y1, z0], [x1, y1, z0], [x1, y0, z0], [x0, y0, z0], [0, 0, -1]);
+  pushFace([x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1], [1, 0, 0]);
+  pushFace([x0, y1, z0], [x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [-1, 0, 0]);
+  pushFace([x1, y1, z0], [x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [0, 1, 0]);
+  pushFace([x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1], [0, -1, 0]);
+}
+
+function pad4Bytes(bytes: Uint8Array, padByte: number): Uint8Array {
+  const rem = bytes.byteLength % 4;
+  if (rem === 0) return bytes;
+  const out = new Uint8Array(bytes.byteLength + (4 - rem));
+  out.set(bytes, 0);
+  out.fill(padByte, bytes.byteLength);
+  return out;
+}
+
+/**
+ * Generates a lightweight, spec-compliant glTF 2.0 `.glb` binary representing
+ * the FRC field carpet, alliance walls, translucent polycarbonate glass, guardrails,
+ * and midfield hubs in native WPILib Z-up meters for Replay mode.
+ */
+export function buildSyntheticFieldGlb(field: FieldSpec | null | undefined): ArrayBuffer {
+  const bounds = getFieldBounds(field);
+  const halfL = bounds.lengthM * 0.5;
+  const halfW = bounds.widthM * 0.5;
+  const hubX = Math.min(REPLAY_GLB_HUB_OFFSET_X_M, bounds.lengthM * 0.25);
+
+  const parts: GlbBoxPart[] = [
+    // Carpet floor centered at (0, 0, 0)
+    {
+      min: [-halfL, -halfW, -REPLAY_GLB_CARPET_THICKNESS_M],
+      max: [halfL, halfW, 0],
+      rgba: [0.22, 0.25, 0.3, 1.0],
+    },
+    // Red (-X) & Blue (+X) alliance lower walls
+    {
+      min: [-halfL - REPLAY_GLB_WALL_THICKNESS_M, -halfW, 0],
+      max: [-halfL, halfW, REPLAY_GLB_WALL_LOWER_H_M],
+      rgba: [0.76, 0.16, 0.22, 1.0],
+    },
+    {
+      min: [halfL, -halfW, 0],
+      max: [halfL + REPLAY_GLB_WALL_THICKNESS_M, halfW, REPLAY_GLB_WALL_LOWER_H_M],
+      rgba: [0.12, 0.42, 0.82, 1.0],
+    },
+    // Sideline guardrails
+    {
+      min: [-halfL, -halfW - REPLAY_GLB_GUARDRAIL_THICKNESS_M, 0],
+      max: [halfL, -halfW, REPLAY_GLB_GUARDRAIL_H_M],
+      rgba: [0.46, 0.52, 0.6, 1.0],
+    },
+    {
+      min: [-halfL, halfW, 0],
+      max: [halfL, halfW + REPLAY_GLB_GUARDRAIL_THICKNESS_M, REPLAY_GLB_GUARDRAIL_H_M],
+      rgba: [0.46, 0.52, 0.6, 1.0],
+    },
+    // Red & Blue midfield scoring hubs
+    {
+      min: [-hubX - REPLAY_GLB_HUB_HALF_X_M, -REPLAY_GLB_HUB_HALF_Y_M, 0],
+      max: [-hubX + REPLAY_GLB_HUB_HALF_X_M, REPLAY_GLB_HUB_HALF_Y_M, REPLAY_GLB_HUB_HEIGHT_M],
+      rgba: [0.76, 0.16, 0.22, 1.0],
+    },
+    {
+      min: [hubX - REPLAY_GLB_HUB_HALF_X_M, -REPLAY_GLB_HUB_HALF_Y_M, 0],
+      max: [hubX + REPLAY_GLB_HUB_HALF_X_M, REPLAY_GLB_HUB_HALF_Y_M, REPLAY_GLB_HUB_HEIGHT_M],
+      rgba: [0.12, 0.42, 0.82, 1.0],
+    },
+    // Translucent polycarbonate alliance wall glass
+    {
+      min: [-halfL - REPLAY_GLB_GLASS_THICKNESS_M, -halfW, REPLAY_GLB_WALL_LOWER_H_M],
+      max: [-halfL, halfW, REPLAY_GLB_GLASS_TOP_H_M],
+      rgba: [0.68, 0.82, 0.94, 0.24],
+      blend: true,
+    },
+    {
+      min: [halfL, -halfW, REPLAY_GLB_WALL_LOWER_H_M],
+      max: [halfL + REPLAY_GLB_GLASS_THICKNESS_M, halfW, REPLAY_GLB_GLASS_TOP_H_M],
+      rgba: [0.68, 0.82, 0.94, 0.24],
+      blend: true,
+    },
+  ];
+
+  const materials: Array<Record<string, unknown>> = [];
+  const primitives: Array<Record<string, unknown>> = [];
+  const bufferViews: Array<Record<string, unknown>> = [];
+  const accessors: Array<Record<string, unknown>> = [];
+  const binChunks: Uint8Array[] = [];
+  let binOffset = 0;
+
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
+    const pos: number[] = [];
+    const norm: number[] = [];
+    appendGlbBoxGeometry(pos, norm, part.min, part.max);
+    const posArr = new Float32Array(pos);
+    const normArr = new Float32Array(norm);
+    const posBytes = new Uint8Array(posArr.buffer, posArr.byteOffset, posArr.byteLength);
+    const normBytes = new Uint8Array(normArr.buffer, normArr.byteOffset, normArr.byteLength);
+
+    const posBvIdx = bufferViews.length;
+    bufferViews.push({buffer: 0, byteOffset: binOffset, byteLength: posBytes.byteLength});
+    binChunks.push(posBytes);
+    binOffset += posBytes.byteLength;
+
+    const normBvIdx = bufferViews.length;
+    bufferViews.push({buffer: 0, byteOffset: binOffset, byteLength: normBytes.byteLength});
+    binChunks.push(normBytes);
+    binOffset += normBytes.byteLength;
+
+    const posAccIdx = accessors.length;
+    accessors.push({
+      bufferView: posBvIdx,
+      componentType: REPLAY_GLB_COMPONENT_FLOAT,
+      count: pos.length / 3,
+      type: 'VEC3',
+      min: part.min,
+      max: part.max,
+    });
+    const normAccIdx = accessors.length;
+    accessors.push({
+      bufferView: normBvIdx,
+      componentType: REPLAY_GLB_COMPONENT_FLOAT,
+      count: norm.length / 3,
+      type: 'VEC3',
+    });
+
+    const matIdx = materials.length;
+    materials.push({
+      ...(part.blend ? {alphaMode: 'BLEND'} : {}),
+      doubleSided: true,
+      pbrMetallicRoughness: {baseColorFactor: part.rgba},
+    });
+    primitives.push({
+      attributes: {POSITION: posAccIdx, NORMAL: normAccIdx},
+      material: matIdx,
+      mode: REPLAY_GLB_MODE_TRIANGLES,
+    });
+  }
+
+  const rawBin = new Uint8Array(binOffset);
+  let writeOff = 0;
+  for (const chunk of binChunks) {
+    rawBin.set(chunk, writeOff);
+    writeOff += chunk.byteLength;
+  }
+  const binPadded = pad4Bytes(rawBin, 0);
+
+  const gltfDoc = {
+    asset: {version: '2.0', extras: {upAxis: 'Z'}},
+    scene: 0,
+    scenes: [{nodes: [0]}],
+    nodes: [{mesh: 0}],
+    materials,
+    meshes: [{primitives}],
+    buffers: [{byteLength: rawBin.byteLength}],
+    bufferViews,
+    accessors,
+  };
+  const jsonPadded = pad4Bytes(
+    REPLAY_GLB_UTF8_ENCODER.encode(JSON.stringify(gltfDoc)),
+    REPLAY_GLB_JSON_PAD_BYTE,
+  );
+
+  const totalBytes =
+    GLB_HEADER_BYTES +
+    GLB_CHUNK_HEADER_BYTES +
+    jsonPadded.byteLength +
+    GLB_CHUNK_HEADER_BYTES +
+    binPadded.byteLength;
+  const out = new ArrayBuffer(totalBytes);
+  const outBytes = new Uint8Array(out);
+  const view = new DataView(out);
+  view.setUint32(0, GLB_MAGIC, true);
+  view.setUint32(4, GLB_VERSION_2, true);
+  view.setUint32(8, totalBytes, true);
+
+  let off = GLB_HEADER_BYTES;
+  view.setUint32(off, jsonPadded.byteLength, true);
+  view.setUint32(off + 4, GLB_CHUNK_TYPE_JSON, true);
+  outBytes.set(jsonPadded, off + GLB_CHUNK_HEADER_BYTES);
+  off += GLB_CHUNK_HEADER_BYTES + jsonPadded.byteLength;
+
+  view.setUint32(off, binPadded.byteLength, true);
+  view.setUint32(off + 4, GLB_CHUNK_TYPE_BIN, true);
+  outBytes.set(binPadded, off + GLB_CHUNK_HEADER_BYTES);
+  return out;
 }

@@ -29,6 +29,7 @@ import type {
   FaultScenarioId,
   FieldLayoutRequest,
   FusionConfigPatch,
+  MatchRecordingConfigPatch,
   Nt4ConfigPatch,
   OverlayOptions,
   StreamViewMode,
@@ -477,7 +478,7 @@ export function App() {
         setAnnouncement(
           res.active_mesh
             ? `Selected 3D field model ${res.active_mesh}.`
-            : 'Selected built-in procedural 3D field.',
+            : 'Cleared active 3D field model (Off).',
         );
       }
       return res;
@@ -503,6 +504,67 @@ export function App() {
     }
     return res;
   }, [store]);
+
+  const handleDownloadCatalogAsset = useCallback(
+    async (id: string) => {
+      const res = await store.downloadCatalogAsset(id);
+      if (res?.asset) {
+        setAnnouncement(`Requested download for ${res.asset.display_name}.`);
+      }
+      return res;
+    },
+    [store],
+  );
+
+  const listMatches = useCallback(() => store.listMatches(), [store]);
+  const getMatchTelemetry = useCallback(
+    (matchId: string) => store.getMatchTelemetry(matchId),
+    [store],
+  );
+  const handleStartMatchRecording = useCallback(
+    async (label?: string) => {
+      const res = await store.startMatchRecording(label);
+      if (res?.ok) {
+        setAnnouncement(
+          `Started match recording ${res.match?.label || res.match_recording?.active_match_label || ''}.`,
+        );
+      }
+      return res;
+    },
+    [store],
+  );
+  const handleStopMatchRecording = useCallback(async () => {
+    const res = await store.stopMatchRecording();
+    if (res?.ok) {
+      setAnnouncement(`Stopped match recording ${res.match?.label || ''}.`);
+    }
+    return res;
+  }, [store]);
+  const handleUpdateMatchRecordingConfig = useCallback(
+    async (patch: MatchRecordingConfigPatch) => {
+      const snap = await store.updateMatchRecordingConfig(patch);
+      if (snap) {
+        setAnnouncement('Updated match video recorder settings.');
+      }
+      return snap;
+    },
+    [store],
+  );
+  const handleDeleteMatch = useCallback(
+    async (matchId: string) => {
+      const ok = await store.deleteMatch(matchId);
+      if (ok) {
+        setAnnouncement(`Deleted match recording ${matchId}.`);
+      }
+      return ok;
+    },
+    [store],
+  );
+  const getMatchVideoUrl = useCallback(
+    (matchIdOrUrl: string, filename?: string) =>
+      store.getMatchVideoUrl(matchIdOrUrl, filename),
+    [store],
+  );
 
   const isLocked = ui.isMatchLocked;
 
@@ -620,6 +682,7 @@ export function App() {
             onSelectFieldMesh={handleSelectFieldMesh}
             onUploadFieldMesh={handleUploadFieldMesh}
             onRefreshFieldMeshes={handleRefreshFieldMeshes}
+            onDownloadCatalogAsset={handleDownloadCatalogAsset}
             getLastError={getLastError}
             onSwitchTransport={handleSwitchTransport}
             onTriggerFault={handleTriggerFault}
@@ -633,6 +696,15 @@ export function App() {
             onDeleteRecording={handleDeleteRecording}
             getDownloadUrl={getRecordingDownloadUrl}
             getLastError={getLastError}
+            fms={snapshot.fms}
+            matchRecording={snapshot.match_recording}
+            listMatches={listMatches}
+            getMatchTelemetry={getMatchTelemetry}
+            startMatchRecording={handleStartMatchRecording}
+            stopMatchRecording={handleStopMatchRecording}
+            updateMatchRecordingConfig={handleUpdateMatchRecordingConfig}
+            deleteMatch={handleDeleteMatch}
+            getMatchVideoUrl={getMatchVideoUrl}
           />
         )}
       </main>

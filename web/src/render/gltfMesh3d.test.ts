@@ -1,7 +1,7 @@
 import {describe, expect, it} from 'vitest';
+import {buildSyntheticFieldGlb} from '../mock/replaySlam';
 import type {FieldSpec} from '../types';
 import {
-  buildProceduralFieldMesh3d,
   FIELD_MESH_VERTEX_FLOATS,
   GLB_CHUNK_HEADER_BYTES,
   GLB_CHUNK_TYPE_BIN,
@@ -68,7 +68,7 @@ function makeField(origin: 'field_center' | 'blue_wall' = 'field_center'): Field
   };
 }
 
-describe('gltfMesh3d zero-dependency glTF 2.0 .glb parser & procedural 3D FRC field', () => {
+describe('gltfMesh3d zero-dependency glTF 2.0 .glb parser', () => {
   it('parses an indexed .glb mesh, applies node transforms, converts glTF Y-up to WPILib NWU Z-up, computes normals, and aligns to field origin', () => {
     // Triangle in glTF Y-up:
     //   v0 = (0, 0, 0), v1 = (2, 0, 0), v2 = (0, 1, 4)
@@ -322,30 +322,32 @@ describe('gltfMesh3d zero-dependency glTF 2.0 .glb parser & procedural 3D FRC fi
     expect(parseGlbFieldMesh(nanGlb, field)).toBeNull();
   });
 
-  it('builds a valid procedural 3D FRC field mesh aligned to both field_center and blue_wall origins', () => {
+  it('round-trips synthetic Replay FRC field .glb through parseGlbFieldMesh for both field_center and blue_wall origins', () => {
     for (const origin of ['field_center', 'blue_wall'] as const) {
       const field = makeField(origin);
-      const mesh = buildProceduralFieldMesh3d(field);
-      expect(mesh.source).toBe('procedural');
-      expect(mesh.triangleCount).toBeGreaterThan(100);
-      expect(mesh.vertexCount).toBe(mesh.triangleCount * 3);
-      expect(mesh.triangles.length).toBe(mesh.vertexCount * FIELD_MESH_VERTEX_FLOATS);
+      const glb = buildSyntheticFieldGlb(field);
+      const mesh = parseGlbFieldMesh(glb, field);
+      expect(mesh).not.toBeNull();
+      expect(mesh!.source).toBe('glb');
+      expect(mesh!.triangleCount).toBeGreaterThan(50);
+      expect(mesh!.vertexCount).toBe(mesh!.triangleCount * 3);
+      expect(mesh!.triangles.length).toBe(mesh!.vertexCount * FIELD_MESH_VERTEX_FLOATS);
 
-      for (let i = 0; i < mesh.vertexCount; i += 1) {
+      for (let i = 0; i < mesh!.vertexCount; i += 1) {
         const off = i * FIELD_MESH_VERTEX_FLOATS;
-        expect(Number.isFinite(mesh.triangles[off])).toBe(true);
-        expect(Number.isFinite(mesh.triangles[off + 1])).toBe(true);
-        expect(Number.isFinite(mesh.triangles[off + 2])).toBe(true);
+        expect(Number.isFinite(mesh!.triangles[off])).toBe(true);
+        expect(Number.isFinite(mesh!.triangles[off + 1])).toBe(true);
+        expect(Number.isFinite(mesh!.triangles[off + 2])).toBe(true);
         const nLen = Math.hypot(
-          mesh.triangles[off + 3],
-          mesh.triangles[off + 4],
-          mesh.triangles[off + 5],
+          mesh!.triangles[off + 3],
+          mesh!.triangles[off + 4],
+          mesh!.triangles[off + 5],
         );
         expect(nLen).toBeCloseTo(1.0, 4);
       }
 
-      const cx = (mesh.boundsMin[0] + mesh.boundsMax[0]) * 0.5;
-      const cy = (mesh.boundsMin[1] + mesh.boundsMax[1]) * 0.5;
+      const cx = (mesh!.boundsMin[0] + mesh!.boundsMax[0]) * 0.5;
+      const cy = (mesh!.boundsMin[1] + mesh!.boundsMax[1]) * 0.5;
       if (origin === 'field_center') {
         expect(cx).toBeCloseTo(0, 3);
         expect(cy).toBeCloseTo(0, 3);
@@ -353,9 +355,9 @@ describe('gltfMesh3d zero-dependency glTF 2.0 .glb parser & procedural 3D FRC fi
         expect(cx).toBeCloseTo(field.length_m * 0.5, 3);
         expect(cy).toBeCloseTo(field.width_m * 0.5, 3);
       }
-      expect(mesh.boundsMax[2]).toBeGreaterThan(1.9);
-      expect(mesh.opaqueVertexCount).toBeGreaterThan(0);
-      expect(mesh.opaqueVertexCount!).toBeLessThan(mesh.vertexCount);
+      expect(mesh!.boundsMax[2]).toBeGreaterThan(1.9);
+      expect(mesh!.opaqueVertexCount).toBeGreaterThan(0);
+      expect(mesh!.opaqueVertexCount!).toBeLessThan(mesh!.vertexCount);
     }
   });
 

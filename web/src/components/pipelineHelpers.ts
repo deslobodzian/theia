@@ -9,29 +9,46 @@ import {
   DEFAULT_COLOR_BLOB_MIN_AREA_PX,
   DEFAULT_DEPTH_PREVIEW_HEIGHT_PX,
   DEFAULT_DEPTH_PREVIEW_WIDTH_PX,
+  DEFAULT_HIGH_AMBIGUITY_WARN,
+  DEFAULT_MAX_REPROJ_ERROR_PX,
+  DEFAULT_MAX_SINGLE_TAG_AMBIGUITY,
+  DEFAULT_MAX_TAG_RANGE_M,
   DEFAULT_ML_CONFIDENCE_THRESHOLD,
   DEFAULT_ML_INPUT_HEIGHT_PX,
   DEFAULT_ML_INPUT_WIDTH_PX,
   DEFAULT_ML_MAX_DETECTIONS,
   DEFAULT_ML_NMS_IOU_THRESHOLD,
+  DEFAULT_SINGLE_TAG_TRUST_SCALE,
   MAX_ASYNC_MAX_RESULT_AGE_MS,
   MAX_BYTE_CHANNEL,
   MAX_COLOR_BLOB_DECIMATE,
   MAX_COLOR_BLOB_DETECTIONS,
   MAX_DEPTH_PREVIEW_DIMENSION_PX,
+  MAX_HIGH_AMBIGUITY_WARN,
   MAX_HSV_HUE_DEG,
+  MAX_MAX_REPROJ_ERROR_PX,
+  MAX_MAX_TAG_RANGE_M,
   MAX_ML_DETECTIONS,
   MAX_ML_INPUT_DIMENSION_PX,
+  MAX_SINGLE_TAG_AMBIGUITY,
+  MAX_SINGLE_TAG_TRUST_SCALE,
   MAX_STAGE_TARGET_FPS,
   MIN_ASYNC_MAX_RESULT_AGE_MS,
   MIN_BYTE_CHANNEL,
   MIN_COLOR_BLOB_DECIMATE,
   MIN_DEPTH_PREVIEW_DIMENSION_PX,
+  MIN_HIGH_AMBIGUITY_WARN,
   MIN_HSV_HUE_DEG,
+  MIN_MAX_REPROJ_ERROR_PX,
+  MIN_MAX_TAG_RANGE_M,
   MIN_ML_INPUT_DIMENSION_PX,
+  MIN_SINGLE_TAG_AMBIGUITY,
+  MIN_SINGLE_TAG_TRUST_SCALE,
   MIN_STAGE_TARGET_FPS,
   US_PER_MS,
+  type CatalogAssetStatus,
   type ColorBlobSpace,
+  type DetectorSettings,
   type MlCapabilities,
   type MlComputeUnits,
   type MlDepthOutputFormat,
@@ -651,6 +668,101 @@ export function readStringArrayConfig(
   return v.filter((item): item is string => typeof item === 'string');
 }
 
+export const APRILTAG_POSE_OVERRIDE_KEYS = [
+  'reject_single_tag_poses',
+  'max_single_tag_ambiguity',
+  'high_ambiguity_warning_threshold',
+  'single_tag_trust_scale',
+  'max_tag_range_m',
+  'max_reproj_error_px',
+] as const;
+
+export interface EffectiveAprilTagPoseConfig {
+  reject_single_tag_poses: boolean;
+  max_single_tag_ambiguity: number;
+  high_ambiguity_warning_threshold: number;
+  single_tag_trust_scale: number;
+  max_tag_range_m: number;
+  max_reproj_error_px: number;
+  overrideCount: number;
+}
+
+export function resolveEffectiveAprilTagPoseConfig(
+  stageConfig: Record<string, unknown>,
+  detector: Partial<DetectorSettings> | undefined,
+): EffectiveAprilTagPoseConfig {
+  let overrideCount = 0;
+  for (const key of APRILTAG_POSE_OVERRIDE_KEYS) {
+    if (stageConfig[key] !== undefined) overrideCount += 1;
+  }
+  const baseReject = Boolean(detector?.reject_single_tag_poses);
+  const baseMaxAmb =
+    typeof detector?.max_single_tag_ambiguity === 'number' &&
+    Number.isFinite(detector.max_single_tag_ambiguity)
+      ? detector.max_single_tag_ambiguity
+      : DEFAULT_MAX_SINGLE_TAG_AMBIGUITY;
+  const baseWarnAmb =
+    typeof detector?.high_ambiguity_warning_threshold === 'number' &&
+    Number.isFinite(detector.high_ambiguity_warning_threshold)
+      ? detector.high_ambiguity_warning_threshold
+      : DEFAULT_HIGH_AMBIGUITY_WARN;
+  const baseTrustScale =
+    typeof detector?.single_tag_trust_scale === 'number' &&
+    Number.isFinite(detector.single_tag_trust_scale)
+      ? detector.single_tag_trust_scale
+      : DEFAULT_SINGLE_TAG_TRUST_SCALE;
+  const baseMaxRangeM =
+    typeof detector?.max_tag_range_m === 'number' &&
+    Number.isFinite(detector.max_tag_range_m)
+      ? detector.max_tag_range_m
+      : DEFAULT_MAX_TAG_RANGE_M;
+  const baseMaxReprojPx =
+    typeof detector?.max_reproj_error_px === 'number' &&
+    Number.isFinite(detector.max_reproj_error_px)
+      ? detector.max_reproj_error_px
+      : DEFAULT_MAX_REPROJ_ERROR_PX;
+
+  return {
+    reject_single_tag_poses: readBooleanConfig(
+      stageConfig,
+      'reject_single_tag_poses',
+      baseReject,
+    ),
+    max_single_tag_ambiguity: readNumberConfig(
+      stageConfig,
+      'max_single_tag_ambiguity',
+      baseMaxAmb,
+    ),
+    high_ambiguity_warning_threshold: readNumberConfig(
+      stageConfig,
+      'high_ambiguity_warning_threshold',
+      baseWarnAmb,
+    ),
+    single_tag_trust_scale: readNumberConfig(
+      stageConfig,
+      'single_tag_trust_scale',
+      baseTrustScale,
+    ),
+    max_tag_range_m: readNumberConfig(stageConfig, 'max_tag_range_m', baseMaxRangeM),
+    max_reproj_error_px: readNumberConfig(
+      stageConfig,
+      'max_reproj_error_px',
+      baseMaxReprojPx,
+    ),
+    overrideCount,
+  };
+}
+
+export function clearAprilTagPoseOverrides(
+  stageConfig: Record<string, unknown>,
+): Record<string, unknown> {
+  const next: Record<string, unknown> = {...stageConfig};
+  for (const key of APRILTAG_POSE_OVERRIDE_KEYS) {
+    delete next[key];
+  }
+  return next;
+}
+
 export interface PipelineValidationResult {
   valid: boolean;
   error: string | null;
@@ -724,7 +836,84 @@ export function validatePipelineStages(
     }
 
     const cfg = s.config ?? {};
-    if (s.kind === 'ml_object' || s.kind === 'ml_depth') {
+    if (s.kind === 'apriltag') {
+      if (
+        cfg.reject_single_tag_poses !== undefined &&
+        typeof cfg.reject_single_tag_poses !== 'boolean'
+      ) {
+        recordErr(i, `${trimmedId}: Reject Single-Tag Poses must be a boolean.`);
+      }
+      if (cfg.max_single_tag_ambiguity !== undefined) {
+        const v = cfg.max_single_tag_ambiguity;
+        if (
+          typeof v !== 'number' ||
+          !Number.isFinite(v) ||
+          v < MIN_SINGLE_TAG_AMBIGUITY ||
+          v > MAX_SINGLE_TAG_AMBIGUITY
+        ) {
+          recordErr(
+            i,
+            `${trimmedId}: Max Single-Tag Ambiguity must be in ${MIN_SINGLE_TAG_AMBIGUITY.toFixed(2)}–${MAX_SINGLE_TAG_AMBIGUITY.toFixed(2)}.`,
+          );
+        }
+      }
+      if (cfg.high_ambiguity_warning_threshold !== undefined) {
+        const v = cfg.high_ambiguity_warning_threshold;
+        if (
+          typeof v !== 'number' ||
+          !Number.isFinite(v) ||
+          v < MIN_HIGH_AMBIGUITY_WARN ||
+          v > MAX_HIGH_AMBIGUITY_WARN
+        ) {
+          recordErr(
+            i,
+            `${trimmedId}: Ambiguity Warning Threshold must be in ${MIN_HIGH_AMBIGUITY_WARN.toFixed(2)}–${MAX_HIGH_AMBIGUITY_WARN.toFixed(2)}.`,
+          );
+        }
+      }
+      if (cfg.single_tag_trust_scale !== undefined) {
+        const v = cfg.single_tag_trust_scale;
+        if (
+          typeof v !== 'number' ||
+          !Number.isFinite(v) ||
+          v < MIN_SINGLE_TAG_TRUST_SCALE ||
+          v > MAX_SINGLE_TAG_TRUST_SCALE
+        ) {
+          recordErr(
+            i,
+            `${trimmedId}: Single-Tag Fusion Weight must be in ${MIN_SINGLE_TAG_TRUST_SCALE.toFixed(2)}–${MAX_SINGLE_TAG_TRUST_SCALE.toFixed(2)}.`,
+          );
+        }
+      }
+      if (cfg.max_tag_range_m !== undefined) {
+        const v = cfg.max_tag_range_m;
+        if (
+          typeof v !== 'number' ||
+          !Number.isFinite(v) ||
+          v < MIN_MAX_TAG_RANGE_M ||
+          v > MAX_MAX_TAG_RANGE_M
+        ) {
+          recordErr(
+            i,
+            `${trimmedId}: Max Tag Range must be in ${MIN_MAX_TAG_RANGE_M.toFixed(1)}–${MAX_MAX_TAG_RANGE_M.toFixed(1)} m.`,
+          );
+        }
+      }
+      if (cfg.max_reproj_error_px !== undefined) {
+        const v = cfg.max_reproj_error_px;
+        if (
+          typeof v !== 'number' ||
+          !Number.isFinite(v) ||
+          v < MIN_MAX_REPROJ_ERROR_PX ||
+          v > MAX_MAX_REPROJ_ERROR_PX
+        ) {
+          recordErr(
+            i,
+            `${trimmedId}: Max Reprojection Error must be in ${MIN_MAX_REPROJ_ERROR_PX.toFixed(1)}–${MAX_MAX_REPROJ_ERROR_PX.toFixed(1)} px.`,
+          );
+        }
+      }
+    } else if (s.kind === 'ml_object' || s.kind === 'ml_depth') {
       const inW = readNumberConfig(cfg, 'input_width', DEFAULT_ML_INPUT_WIDTH_PX);
       const inH = readNumberConfig(cfg, 'input_height', DEFAULT_ML_INPUT_HEIGHT_PX);
       if (
@@ -977,6 +1166,121 @@ export function formatStageTelemetry(
         : `${telemetry.output_count} ${outputUnit}`,
     errorText: telemetry.error,
     severity: telemetry.success ? 'ok' : 'fault',
+  };
+}
+
+const CATALOG_STAGE_TOP_LEVEL_KEYS = new Set<string>([
+  'execution_mode',
+  'target_fps',
+  'max_result_age_ms',
+  'id',
+  'kind',
+  'enabled',
+  'config',
+]);
+
+/**
+ * Applies an installed catalog model asset and its `recommended_config` onto
+ * the pipeline draft, lifting top-level `PipelineStageSpec` scheduling keys
+ * (`execution_mode`, `target_fps`, `max_result_age_ms`) onto the stage itself
+ * so they apply cleanly without leaking into `stage.config`.
+ */
+export function applyCatalogModelToStages(
+  stages: readonly PipelineStageSpec[],
+  asset: CatalogAssetStatus,
+  mlCapabilities?: MlCapabilities,
+): {stages: PipelineStageSpec[]; targetKind: PipelineStageKind} {
+  const targetKind: PipelineStageKind =
+    asset.kind === 'ml_depth' || asset.kind === 'ml_object'
+      ? asset.kind
+      : 'ml_depth';
+
+  const topLevelPatch: Partial<
+    Pick<PipelineStageSpec, 'execution_mode' | 'target_fps' | 'max_result_age_ms'>
+  > = {};
+  const configPatch: Record<string, unknown> = {};
+
+  const recommended = asset.recommended_config;
+  if (recommended) {
+    if (
+      recommended.execution_mode === 'sync' ||
+      recommended.execution_mode === 'async'
+    ) {
+      topLevelPatch.execution_mode = recommended.execution_mode;
+    }
+    if (
+      typeof recommended.target_fps === 'number' &&
+      Number.isFinite(recommended.target_fps) &&
+      recommended.target_fps >= MIN_STAGE_TARGET_FPS &&
+      recommended.target_fps <= MAX_STAGE_TARGET_FPS
+    ) {
+      topLevelPatch.target_fps = recommended.target_fps;
+    }
+    if (
+      typeof recommended.max_result_age_ms === 'number' &&
+      Number.isFinite(recommended.max_result_age_ms) &&
+      recommended.max_result_age_ms >= MIN_ASYNC_MAX_RESULT_AGE_MS &&
+      recommended.max_result_age_ms <= MAX_ASYNC_MAX_RESULT_AGE_MS
+    ) {
+      topLevelPatch.max_result_age_ms = recommended.max_result_age_ms;
+    }
+
+    for (const [k, v] of Object.entries(recommended)) {
+      if (CATALOG_STAGE_TOP_LEVEL_KEYS.has(k)) continue;
+      if (Array.isArray(v)) {
+        configPatch[k] = [...v];
+      } else if (v !== null && typeof v === 'object') {
+        configPatch[k] = {...(v as Record<string, unknown>)};
+      } else {
+        configPatch[k] = v;
+      }
+    }
+  }
+
+  configPatch.model_path = asset.name;
+  if (asset.runtime) {
+    configPatch.runtime = asset.runtime;
+  }
+
+  const mergeCleanConfig = (
+    baseConfig: Record<string, unknown>,
+  ): Record<string, unknown> => {
+    const merged: Record<string, unknown> = {...baseConfig, ...configPatch};
+    delete merged.execution_mode;
+    delete merged.target_fps;
+    delete merged.max_result_age_ms;
+    return merged;
+  };
+
+  const matchIdx = stages.findIndex((s) => s.kind === targetKind);
+  if (matchIdx >= 0) {
+    return {
+      targetKind,
+      stages: stages.map((stage, i) =>
+        i === matchIdx
+          ? {
+              ...stage,
+              enabled: true,
+              ...topLevelPatch,
+              config: mergeCleanConfig(stage.config),
+            }
+          : stage,
+      ),
+    };
+  }
+
+  const nextStage = createStageByKind(targetKind, stages, mlCapabilities);
+  return {
+    targetKind,
+    stages: [
+      ...stages,
+      {
+        ...nextStage,
+        enabled: true,
+        ...topLevelPatch,
+        config: mergeCleanConfig(nextStage.config),
+      },
+    ],
   };
 }
 

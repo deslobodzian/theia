@@ -4,6 +4,7 @@ import {describe, expect, it} from 'vitest';
 import {
   collectCameraAlerts,
   formatFrameAge,
+  getCameraFeedback,
   getCameraStatusDisplay,
   getPoseTrustDisplay,
   StatusBadge,
@@ -374,5 +375,67 @@ describe('CameraFaultBanners paused-stream & unknown-status trust signals', () =
     expect(collectCameraAlerts(staleMlCam, 900, 'Field').some((a) => a.id === 'stale')).toBe(
       true,
     );
+  });
+
+  it('displays SINGLE-TAG REJECTED warning badge and alert in getPoseTrustDisplay and getCameraFeedback', () => {
+    expect(getPoseTrustDisplay('single_tag_rejected')).toEqual({
+      label: 'SINGLE-TAG REJECTED',
+      severity: 'warn',
+    });
+
+    const rejectedCam = makeCamera({
+      status: 'ok',
+      latest_result: {
+        camera_id: 0,
+        camera_name: 'front',
+        sequence: 20,
+        capture_ns: 2000,
+        frame_age_ms: 14,
+        process_us: 1200,
+        gpu_us: 600,
+        width: 1280,
+        height: 720,
+        backend: 'gpu-metal-dense',
+        tracked_with_esm: false,
+        success: true,
+        error: '',
+        calibrated_for_resolution: true,
+        unknown_tag_ids: [],
+        is_single_tag: true,
+        pose_trust: 'single_tag_rejected',
+        high_ambiguity_warning: false,
+        tags: [],
+        objects: [],
+        pose: {
+          valid: false,
+          timestamp_ns: 2000,
+          x_m: 0,
+          y_m: 0,
+          z_m: 0,
+          yaw_rad: 0,
+          qw: 1,
+          qx: 0,
+          qy: 0,
+          qz: 0,
+          x_std_m: 0,
+          y_std_m: 0,
+          yaw_std_rad: 0,
+          reproj_rms_px: 0.25,
+          ambiguity_ratio: 0.05,
+          tag_count: 1,
+          rejected_tag_count: 0,
+          used_imu_prior: false,
+        },
+      },
+    });
+
+    const feedback = getCameraFeedback(rejectedCam, 14, '2026 FRC Rebuilt Welded');
+    expect(feedback.poseTrust.label).toBe('SINGLE-TAG REJECTED');
+    expect(feedback.poseTrust.severity).toBe('warn');
+    const rejAlert = feedback.alerts.find((a) => a.id === 'single_tag_rejected');
+    expect(rejAlert).toBeDefined();
+    expect(rejAlert?.severity).toBe('warn');
+    expect(rejAlert?.title).toBe('Single-Tag Pose Rejected');
+    expect(rejAlert?.detail).toContain('Single-tag pose rejection is enabled in Detection settings');
   });
 });

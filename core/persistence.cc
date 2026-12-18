@@ -972,6 +972,38 @@ bool PipelineNeedsColorFrames(
   return false;
 }
 
+DetectorSettings EffectiveAprilTagDetectorSettings(
+    const DetectorSettings& base,
+    const std::vector<PipelineStageSpec>& stages) {
+  DetectorSettings effective = base;
+  const PipelineStageSpec* active_apriltag = nullptr;
+  for (const auto& s : stages) {
+    if (s.enabled && s.kind == "apriltag") {
+      active_apriltag = &s;
+    }
+  }
+  if (active_apriltag && active_apriltag->config.is_object() &&
+      !active_apriltag->config.empty()) {
+    const nlohmann::json& patch =
+        (active_apriltag->config.contains("detector") &&
+         active_apriltag->config["detector"].is_object())
+            ? active_apriltag->config["detector"]
+            : active_apriltag->config;
+    try {
+      effective.ApplyJsonPatch(patch);
+    } catch (...) {
+      return base;
+    }
+  }
+  return effective;
+}
+
+DetectorSettings EffectiveAprilTagDetectorSettings(
+    const CameraConfigEntry& entry) {
+  return EffectiveAprilTagDetectorSettings(entry.detector,
+                                           entry.pipeline_stages);
+}
+
 bool PipelineStageSpecFromJson(const nlohmann::json& j, PipelineStageSpec* out,
                                std::string* error) {
   if (!out) return false;
@@ -1848,6 +1880,144 @@ bool Nt4SettingsFromJson(const nlohmann::json& j, Nt4Settings* out,
   return true;
 }
 
+nlohmann::json MatchRecordingSettings::ToJson() const {
+  return {
+      {"trigger_mode", trigger_mode},
+      {"target_fps", target_fps},
+      {"bitrate_kbps", bitrate_kbps},
+      {"max_dimension_px", max_dimension_px},
+      {"stop_grace_s", stop_grace_s},
+      {"max_duration_s", max_duration_s},
+      {"fragment_interval_s", fragment_interval_s},
+      {"max_disk_bytes", max_disk_bytes},
+      {"record_telemetry", record_telemetry},
+  };
+}
+
+bool MatchRecordingSettingsFromJson(const nlohmann::json& j,
+                                    MatchRecordingSettings* out,
+                                    std::string* error) {
+  if (!out) return false;
+  if (!j.is_object()) {
+    if (error) *error = "match_recording must be a JSON object";
+    return false;
+  }
+  MatchRecordingSettings s = *out;
+  if (j.contains("trigger_mode")) {
+    if (!j["trigger_mode"].is_string()) {
+      if (error) *error = "match_recording.trigger_mode must be a string";
+      return false;
+    }
+    const std::string mode = j["trigger_mode"].get<std::string>();
+    if (!IsValidMatchRecTriggerMode(mode)) {
+      if (error) {
+        *error =
+            "match_recording.trigger_mode must be one of off, fms_match, "
+            "fms_attached, any_enabled";
+      }
+      return false;
+    }
+    s.trigger_mode = mode;
+  }
+  if (j.contains("target_fps")) {
+    if (!IsFiniteNumber(j["target_fps"], &s.target_fps) ||
+        s.target_fps < kMinMatchRecTargetFps ||
+        s.target_fps > kMaxMatchRecTargetFps) {
+      if (error) *error = "match_recording.target_fps must be in [5, 60]";
+      return false;
+    }
+  }
+  if (j.contains("bitrate_kbps")) {
+    if (!j["bitrate_kbps"].is_number_integer()) {
+      if (error) *error = "match_recording.bitrate_kbps must be an integer";
+      return false;
+    }
+    const int64_t v = j["bitrate_kbps"].get<int64_t>();
+    if (v < kMinMatchRecBitrateKbps || v > kMaxMatchRecBitrateKbps) {
+      if (error) *error = "match_recording.bitrate_kbps must be in [500, 12000]";
+      return false;
+    }
+    s.bitrate_kbps = static_cast<int>(v);
+  }
+  if (j.contains("max_dimension_px")) {
+    if (!j["max_dimension_px"].is_number_integer()) {
+      if (error) *error = "match_recording.max_dimension_px must be an integer";
+      return false;
+    }
+    const int64_t v = j["max_dimension_px"].get<int64_t>();
+    if (v < kMinMatchRecMaxDimensionPx || v > kMaxMatchRecMaxDimensionPx) {
+      if (error) {
+        *error = "match_recording.max_dimension_px must be in [320, 1920]";
+      }
+      return false;
+    }
+    s.max_dimension_px = static_cast<int>(v);
+  }
+  if (j.contains("stop_grace_s")) {
+    if (!IsFiniteNumber(j["stop_grace_s"], &s.stop_grace_s) ||
+        s.stop_grace_s < kMinMatchRecStopGraceS ||
+        s.stop_grace_s > kMaxMatchRecStopGraceS) {
+      if (error) *error = "match_recording.stop_grace_s must be in [0, 60]";
+      return false;
+    }
+  }
+  if (j.contains("max_duration_s")) {
+    if (!IsFiniteNumber(j["max_duration_s"], &s.max_duration_s) ||
+        s.max_duration_s < kMinMatchRecMaxDurationS ||
+        s.max_duration_s > kMaxMatchRecMaxDurationS) {
+      if (error) {
+        *error = "match_recording.max_duration_s must be in [30, 1800]";
+      }
+      return false;
+    }
+  }
+  if (j.contains("fragment_interval_s")) {
+    if (!IsFiniteNumber(j["fragment_interval_s"], &s.fragment_interval_s) ||
+        s.fragment_interval_s < kMinMatchRecFragmentIntervalS ||
+        s.fragment_interval_s > kMaxMatchRecFragmentIntervalS) {
+      if (error) {
+        *error = "match_recording.fragment_interval_s must be in [0.5, 5.0]";
+      }
+      return false;
+    }
+  }
+  if (j.contains("max_disk_bytes")) {
+    if (!j["max_disk_bytes"].is_number_integer()) {
+      if (error) *error = "match_recording.max_disk_bytes must be an integer";
+      return false;
+    }
+    uint64_t v = 0;
+    if (j["max_disk_bytes"].is_number_unsigned()) {
+      v = j["max_disk_bytes"].get<uint64_t>();
+    } else {
+      const int64_t sv = j["max_disk_bytes"].get<int64_t>();
+      if (sv < 0) {
+        if (error) {
+          *error = "match_recording.max_disk_bytes must be in [64 MiB, 512 GiB]";
+        }
+        return false;
+      }
+      v = static_cast<uint64_t>(sv);
+    }
+    if (v < kMinMatchRecMaxDiskBytes || v > kMaxMatchRecMaxDiskBytes) {
+      if (error) {
+        *error = "match_recording.max_disk_bytes must be in [64 MiB, 512 GiB]";
+      }
+      return false;
+    }
+    s.max_disk_bytes = v;
+  }
+  if (j.contains("record_telemetry")) {
+    if (!j["record_telemetry"].is_boolean()) {
+      if (error) *error = "match_recording.record_telemetry must be boolean";
+      return false;
+    }
+    s.record_telemetry = j["record_telemetry"].get<bool>();
+  }
+  *out = std::move(s);
+  return true;
+}
+
 nlohmann::json ExportJson(const VisionConfig& config) {
   nlohmann::json cams = nlohmann::json::object();
   for (const auto& [key, entry] : config.cameras) {
@@ -1864,6 +2034,7 @@ nlohmann::json ExportJson(const VisionConfig& config) {
       {"disagreement_threshold_deg", config.disagreement_threshold_deg},
       {"field_layout_path", config.field_layout_path},
       {"nt4", config.nt4.ToJson()},
+      {"match_recording", config.match_recording.ToJson()},
       {"cameras", std::move(cams)},
   };
 }
@@ -1925,6 +2096,12 @@ bool ImportJson(const nlohmann::json& j, VisionConfig* out,
   }
   if (j.contains("nt4")) {
     if (!Nt4SettingsFromJson(j["nt4"], &cfg.nt4, error)) {
+      return false;
+    }
+  }
+  if (j.contains("match_recording")) {
+    if (!MatchRecordingSettingsFromJson(j["match_recording"],
+                                        &cfg.match_recording, error)) {
       return false;
     }
   }
@@ -2215,6 +2392,33 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
           warn("nt4.gyro_rotation2d_topic invalid; reset to default");
         }
       }
+    }
+  }
+
+  if (j.contains("match_recording")) {
+    if (!j["match_recording"].is_object()) {
+      warn("match_recording must be a JSON object; using defaults");
+    } else {
+      const auto& jmr = j["match_recording"];
+      auto& mr = cfg.match_recording;
+      auto apply_field = [&](const char* key) {
+        if (!jmr.contains(key)) return;
+        nlohmann::json single = nlohmann::json::object();
+        single[key] = jmr[key];
+        std::string ferr;
+        if (!MatchRecordingSettingsFromJson(single, &mr, &ferr)) {
+          warn(ferr + "; reset to default");
+        }
+      };
+      apply_field("trigger_mode");
+      apply_field("target_fps");
+      apply_field("bitrate_kbps");
+      apply_field("max_dimension_px");
+      apply_field("stop_grace_s");
+      apply_field("max_duration_s");
+      apply_field("fragment_interval_s");
+      apply_field("max_disk_bytes");
+      apply_field("record_telemetry");
     }
   }
 

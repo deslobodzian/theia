@@ -34,8 +34,17 @@ constexpr size_t kMaxEnumeratedCliques = 256;
 constexpr double kMinInputXyStdM = vision::kDefaultMinXyStdM;
 constexpr double kMinInputYawStdRad = vision::kDefaultMinYawStdRad;
 constexpr double kMultiTagTrustScale = 1.0;
-constexpr double kSingleTagTrustScale = 0.35;
+constexpr double kSingleTagTrustScale = vision::kDefaultSingleTagTrustScale;
 constexpr uint32_t kMinMultiTagCount = 2;
+
+double SanitizeSingleTagTrustScale(double raw_scale) noexcept {
+  if (!std::isfinite(raw_scale) ||
+      raw_scale < vision::kMinSingleTagTrustScale ||
+      raw_scale > vision::kMaxSingleTagTrustScale) {
+    return kSingleTagTrustScale;
+  }
+  return raw_scale;
+}
 
 // Worst-case FRC robot sprint speed and angular velocity used to inflate fused
 // uncertainty across inter-camera timestamp spread when gyro motion propagation
@@ -175,7 +184,9 @@ bool IsFrameResultPairable(const PerCameraFusionInput& in,
   if (!IsCameraConfigPairable(in)) return false;
   if (!r.pose.valid || r.pose.tag_count == 0 ||
       !IsFinitePose2d(r.pose.pose_2d) || !IsFinitePose3d(r.pose.pose_3d) ||
-      r.pose_trust == "high_ambiguity" || r.pose_trust == "uncalibrated" ||
+      r.pose_trust == "high_ambiguity" ||
+      r.pose_trust == "single_tag_rejected" ||
+      r.pose_trust == "uncalibrated" ||
       r.error_message == "invalid_extrinsics" || r.capture_time_ns <= 0) {
     return false;
   }
@@ -196,7 +207,8 @@ bool IsLatestInputEligible(const PerCameraFusionInput& in,
       in.capture_time_ns <= 0) {
     return false;
   }
-  if (in.pose_trust == "uncalibrated" || in.pose_trust == "high_ambiguity") {
+  if (in.pose_trust == "uncalibrated" || in.pose_trust == "high_ambiguity" ||
+      in.pose_trust == "single_tag_rejected") {
     return false;
   }
   return in.result.pose.valid && in.result.pose.tag_count > 0 &&
@@ -224,16 +236,19 @@ struct TimingAndGyroState {
   bool all_gyro_propagated{false};
 };
 
-double CameraPositionWeight(const PoseEstimateResult& p) noexcept {
+double CameraPositionWeight(
+    const PoseEstimateResult& p,
+    double single_tag_trust_scale = kSingleTagTrustScale) noexcept {
   const double sx = std::isfinite(p.x_std_m)
                         ? std::max(p.x_std_m, kMinInputXyStdM)
                         : kMinInputXyStdM;
   const double sy = std::isfinite(p.y_std_m)
                         ? std::max(p.y_std_m, kMinInputXyStdM)
                         : kMinInputXyStdM;
-  const double trust_scale = (p.tag_count >= kMinMultiTagCount)
-                                 ? kMultiTagTrustScale
-                                 : kSingleTagTrustScale;
+  const double trust_scale =
+      (p.tag_count >= kMinMultiTagCount)
+          ? kMultiTagTrustScale
+          : SanitizeSingleTagTrustScale(single_tag_trust_scale);
   return trust_scale / (0.5 * (sx * sx + sy * sy));
 }
 
@@ -255,7 +270,8 @@ TimingAndGyroState ComputeTimingAndGyroPropagation(
   double sum_w_ts = 0.0;
   double sum_w_dt = 0.0;
   for (const auto& e : eligible) {
-    const double w = CameraPositionWeight(e.input->result.pose);
+    const double w = CameraPositionWeight(e.input->result.pose,
+                                          e.input->single_tag_trust_scale);
     sum_w_ts += w;
     sum_w_dt += w * static_cast<double>(e.input->capture_time_ns -
                                         state.min_contrib_ts_ns);
@@ -443,7 +459,8 @@ std::optional<uint64_t> SelectConsensusClique(
       members.push_back(idx);
       const auto& p = eligible[idx].input->result.pose;
       s.total_tags += p.tag_count;
-      s.total_precision += CameraPositionWeight(p);
+      s.total_precision +=
+          CameraPositionWeight(p, eligible[idx].input->single_tag_trust_scale);
     }
     for (size_t a = 0; a < members.size(); ++a) {
       for (size_t b = a + 1; b < members.size(); ++b) {
@@ -866,6 +883,9 @@ FusionSnapshot ComputeMultiCameraFusion(
     } else if (in.pose_trust == "high_ambiguity") {
       snap.included_in_fusion = false;
       snap.exclude_reason = "high_ambiguity";
+    } else if (in.pose_trust == "single_tag_rejected") {
+      snap.included_in_fusion = false;
+      snap.exclude_reason = "single_tag_rejected";
     } else if (!in.result.pose.valid || !pose_finite ||
                in.result.pose.tag_count == 0) {
       snap.included_in_fusion = false;
@@ -1208,7 +1228,8 @@ FusionSnapshot ComputeMultiCameraFusion(
           MountVarTerm term;
           term.xy_var = mt * mt + (mean_range_m * ma) * (mean_range_m * ma);
           term.yaw_var = ma * ma;
-          const double w = CameraPositionWeight(in.result.pose);
+          const double w =
+              CameraPositionWeight(in.result.pose, in.single_tag_trust_scale);
           term.raw_weight = (std::isfinite(w) && w > 0.0) ? w : 0.0;
           sum_pos_weight += term.raw_weight;
           mount_terms.push_back(term);
@@ -1309,10 +1330,11 @@ FusionSnapshot ComputeMultiCameraFusion(
       syaw = std::max(kMinInputYawStdRad,
                       std::sqrt(visual_yaw_var + mount_yaw_var));
     }
-    // Slightly downweight single-tag relative to multi-tag.
-    const double trust_scale = (p.tag_count >= kMinMultiTagCount)
-                                   ? kMultiTagTrustScale
-                                   : kSingleTagTrustScale;
+    // Scale single-tag camera influence by its configured trust weight.
+    const double trust_scale =
+        (p.tag_count >= kMinMultiTagCount)
+            ? kMultiTagTrustScale
+            : SanitizeSingleTagTrustScale(e.input->single_tag_trust_scale);
     const double wx = trust_scale / (sx * sx);
     const double wy = trust_scale / (sy * sy);
     const double wz = wx;

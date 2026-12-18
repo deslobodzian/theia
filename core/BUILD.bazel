@@ -7,6 +7,7 @@ package(default_visibility = ["//visibility:public"])
 exports_files([
     "data/2026-rebuilt-andymark.json",
     "data/2026-rebuilt-welded.json",
+    "data/model_catalog.json",
 ])
 
 cc_library(
@@ -51,6 +52,58 @@ cc_library(
     name = "frame",
     hdrs = ["frame.hpp"],
     deps = [":time"],
+)
+
+cc_library(
+    name = "fms_state",
+    hdrs = ["fms_state.hpp"],
+    deps = [
+        "@nlohmann_json//:json",
+    ],
+)
+
+objc_library(
+    name = "video_track_writer_macos",
+    srcs = ["video_track_writer_macos.mm"],
+    hdrs = ["video_track_writer.hpp"],
+    copts = [
+        "-std=c++23",
+        "-fobjc-arc",
+    ],
+    sdk_frameworks = [
+        "AVFoundation",
+        "Accelerate",
+        "CoreMedia",
+        "CoreVideo",
+        "Foundation",
+        "UniformTypeIdentifiers",
+        "VideoToolbox",
+    ],
+    target_compatible_with = ["@platforms//os:macos"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":frame",
+    ],
+)
+
+cc_library(
+    name = "video_track_writer_portable",
+    srcs = ["video_track_writer_portable.cc"],
+    hdrs = ["video_track_writer.hpp"],
+    deps = [
+        ":frame",
+    ],
+)
+
+cc_library(
+    name = "video_track_writer",
+    hdrs = ["video_track_writer.hpp"],
+    deps = [
+        ":frame",
+    ] + select({
+        "@platforms//os:macos": [":video_track_writer_macos"],
+        "//conditions:default": [":video_track_writer_portable"],
+    }),
 )
 
 cc_library(
@@ -99,6 +152,16 @@ cc_library(
     name = "sha256",
     srcs = ["sha256.cc"],
     hdrs = ["sha256.hpp"],
+)
+
+cc_library(
+    name = "model_catalog",
+    srcs = ["model_catalog.cc"],
+    hdrs = ["model_catalog.hpp"],
+    deps = [
+        ":sha256",
+        "@nlohmann_json//:json",
+    ],
 )
 
 cc_library(
@@ -391,6 +454,20 @@ cc_library(
 )
 
 cc_library(
+    name = "match_recorder",
+    srcs = ["match_recorder.cc"],
+    hdrs = ["match_recorder.hpp"],
+    deps = [
+        ":fms_state",
+        ":frame",
+        ":persistence",
+        ":time",
+        ":video_track_writer",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_library(
     name = "recording_source",
     srcs = ["recording_source.cc"],
     hdrs = ["recording_source.hpp"],
@@ -566,6 +643,37 @@ cc_test(
         ":frame",
         ":slam_mapper",
         ":time",
+        "@googletest//:gtest_main",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_test(
+    name = "model_catalog_test",
+    size = "small",
+    srcs = ["tests/model_catalog_test.cc"],
+    data = [
+        "data/model_catalog.json",
+    ],
+    deps = [
+        ":model_catalog",
+        ":sha256",
+        "@googletest//:gtest_main",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_test(
+    name = "match_recorder_test",
+    size = "small",
+    srcs = ["tests/match_recorder_test.cc"],
+    deps = [
+        ":fms_state",
+        ":frame",
+        ":match_recorder",
+        ":persistence",
+        ":time",
+        ":video_track_writer",
         "@googletest//:gtest_main",
         "@nlohmann_json//:json",
     ],

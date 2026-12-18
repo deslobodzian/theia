@@ -68,6 +68,29 @@ cc_library(
 )
 
 cc_library(
+    name = "catalog_downloader",
+    srcs = ["catalog_downloader.cc"],
+    hdrs = ["catalog_downloader.hpp"],
+    deps = [
+        ":field_mesh_store",
+        ":model_store",
+        "//core:model_catalog",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_library(
+    name = "match_routes",
+    srcs = ["match_routes.cc"],
+    hdrs = ["match_routes.hpp"],
+    deps = [
+        "//core:match_recorder",
+        "//core:time",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_library(
     name = "stream_utils",
     srcs = ["stream_utils.cc"],
     hdrs = ["stream_utils.hpp"],
@@ -79,9 +102,11 @@ cc_library(
     srcs = ["vision_server.cc"],
     hdrs = ["vision_server.hpp"],
     deps = [
+        ":catalog_downloader",
         ":field_mesh_store",
         ":fusion_engine",
         ":jpeg_encoder",
+        ":match_routes",
         ":model_store",
         ":stream_utils",
         "//adapters:transport",
@@ -90,9 +115,12 @@ cc_library(
         "//core:calibration_session",
         "//core:camera_runner",
         "//core:field_layout",
+        "//core:fms_state",
         "//core:frame",
         "//core:gyro_history",
+        "//core:match_recorder",
         "//core:ml_backend",
+        "//core:model_catalog",
         "//core:persistence",
         "//core:pipeline",
         "//core:pose_history",
@@ -126,6 +154,7 @@ cc_binary(
     data = [
         "//core:data/2026-rebuilt-andymark.json",
         "//core:data/2026-rebuilt-welded.json",
+        "//core:data/model_catalog.json",
     ],
     deps = [
         ":cli_args",
@@ -163,15 +192,40 @@ cc_test(
 )
 
 cc_test(
+    name = "match_routes_test",
+    size = "small",
+    srcs = ["match_routes_test.cc"],
+    data = [
+        "//core:data/2026-rebuilt-andymark.json",
+        "//core:data/2026-rebuilt-welded.json",
+        "//core:data/model_catalog.json",
+    ],
+    deps = [
+        ":match_routes",
+        ":vision_server_lib",
+        "//adapters/networktables:nt4_adapter",
+        "//adapters/networktables:nt4_wire",
+        "//core:fms_state",
+        "//core:match_recorder",
+        "//core:persistence",
+        "//core:time",
+        "@googletest//:gtest_main",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_test(
     name = "server_test",
     size = "small",
     srcs = ["server_test.cc"],
     data = [
         "//core:data/2026-rebuilt-andymark.json",
         "//core:data/2026-rebuilt-welded.json",
+        "//core:data/model_catalog.json",
     ],
     shard_count = 4,
     deps = [
+        ":catalog_downloader",
         ":field_mesh_store",
         ":fusion_engine",
         ":jpeg_encoder",
@@ -180,7 +234,9 @@ cc_test(
         ":vision_server_lib",
         "//adapters/networktables:nt4_wire",
         "//core:ml_backend",
+        "//core:model_catalog",
         "//core:pipeline_stage",
+        "//core:sha256",
         "//core:slam_mapper",
         "@googletest//:gtest_main",
         "@nlohmann_json//:json",

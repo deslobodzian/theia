@@ -13,6 +13,8 @@ import {
   MIN_DISAGREEMENT_THRESHOLD_M,
   MIN_TCP_PORT,
   type AppSnapshot,
+  type CatalogAssetStatus,
+  type CatalogDownloadResponse,
   type FaultScenarioId,
   type Field3dState,
   type FieldLayoutRequest,
@@ -61,6 +63,7 @@ interface SetupTestingViewProps {
   onSelectFieldMesh?: (mesh: string) => Promise<Field3dState | null>;
   onUploadFieldMesh?: (file: File) => Promise<FieldMeshUploadResponse | null>;
   onRefreshFieldMeshes?: () => Promise<Field3dState | null>;
+  onDownloadCatalogAsset?: (id: string) => Promise<CatalogDownloadResponse | null>;
   getLastError?: () => string | null;
   onSwitchTransport: (mode: TransportMode) => void;
   onTriggerFault: (scenario: FaultScenarioId) => Promise<void>;
@@ -110,6 +113,7 @@ export const SetupTestingView = memo(function SetupTestingView({
   onSelectFieldMesh,
   onUploadFieldMesh,
   onRefreshFieldMeshes,
+  onDownloadCatalogAsset,
   getLastError,
   onSwitchTransport,
   onTriggerFault,
@@ -296,7 +300,7 @@ export const SetupTestingView = memo(function SetupTestingView({
     setField3dBusy(true);
     setField3dStatus({
       tone: 'neutral',
-      text: meshName ? `Selecting ${meshName}…` : 'Switching to built-in procedural 3D field…',
+      text: meshName ? `Selecting ${meshName}…` : 'Disabling 3D field CAD model…',
     });
     try {
       const res = await onSelectFieldMesh(meshName);
@@ -305,7 +309,7 @@ export const SetupTestingView = memo(function SetupTestingView({
           tone: 'ok',
           text: res.active_mesh
             ? `Active 3D field: ${res.active_mesh}`
-            : 'Active 3D field: Built-in Procedural 3D Field',
+            : '3D field CAD model: None (Off)',
         });
       } else {
         setField3dStatus({
@@ -357,6 +361,41 @@ export const SetupTestingView = memo(function SetupTestingView({
         setField3dStatus({
           tone: 'fault',
           text: getLastError?.() || 'Failed refreshing 3D field meshes.',
+        });
+      }
+    } finally {
+      setField3dBusy(false);
+    }
+  }
+
+  async function handleDownloadCatalogField(asset: CatalogAssetStatus) {
+    if (disabled || field3dBusy || !onDownloadCatalogAsset) return;
+    setField3dBusy(true);
+    setField3dStatus({tone: 'neutral', text: `Starting download: ${asset.display_name}…`});
+    try {
+      const res = await onDownloadCatalogAsset(asset.id);
+      if (res) {
+        const updated = res.asset ?? res.assets.find((a) => a.id === asset.id);
+        if (updated?.state === 'error') {
+          setField3dStatus({
+            tone: 'fault',
+            text: updated.error || `Download failed for ${asset.display_name}.`,
+          });
+        } else if (updated?.installed) {
+          setField3dStatus({
+            tone: 'ok',
+            text: `Installed ${asset.display_name} (${formatModelSize(asset.size_bytes)}).`,
+          });
+        } else {
+          setField3dStatus({
+            tone: 'ok',
+            text: `Downloading ${asset.display_name} (SHA-256 verified)…`,
+          });
+        }
+      } else {
+        setField3dStatus({
+          tone: 'fault',
+          text: getLastError?.() || `Download failed for ${asset.display_name} (check connectivity).`,
         });
       }
     } finally {
@@ -599,14 +638,26 @@ export const SetupTestingView = memo(function SetupTestingView({
               const field3d = snapshot.field_3d;
               const activeMesh = field3d?.active_mesh ?? '';
               const discoveredMeshes = field3d?.meshes ?? [];
+              const catalogFields = (snapshot.asset_catalog ?? []).filter(
+                (a) => a.target_dir === 'fields',
+              );
+              const catalogFieldError = catalogFields.find((a) => a.state === 'error' && a.error);
               const hasActiveInList =
                 !activeMesh || discoveredMeshes.some((m) => m.name === activeMesh);
               const metalReady = Boolean(field3d?.metal_renderer_available);
+              const effectiveStatusTone =
+                field3dStatus.text
+                  ? field3dStatus.tone
+                  : catalogFieldError
+                    ? 'fault'
+                    : 'neutral';
               const statusLine =
                 field3dStatus.text ||
-                (field3d?.fields_dir
-                  ? `3D SLAM overlay & sim renderer · ${field3d.fields_dir}`
-                  : 'Used by 3D SLAM overlay & Metal 3D PBR sim (glTF 2.0 .glb, max 128 MiB)');
+                (catalogFieldError
+                  ? `${catalogFieldError.display_name}: ${catalogFieldError.error}`
+                  : field3d?.fields_dir
+                    ? `3D SLAM overlay & sim renderer · ${field3d.fields_dir}`
+                    : 'Used by 3D SLAM overlay & Metal 3D PBR sim (glTF 2.0 .glb, max 128 MiB)');
               return (
                 <div className="field-3d-cad-section stack-sm">
                   <div className="field-label-group">
@@ -632,7 +683,11 @@ export const SetupTestingView = memo(function SetupTestingView({
                     disabled={disabled || field3dBusy || !onSelectFieldMesh}
                     onChange={(e) => void handleSelectField3d(e.target.value)}
                   >
-                    <option value="">Built-in Procedural 3D Field</option>
+                    <option value="">
+                      {discoveredMeshes.length > 0
+                        ? 'None (Off)'
+                        : 'No .glb models installed — upload one'}
+                    </option>
                     {discoveredMeshes.map((m) => (
                       <option key={m.name} value={m.name}>
                         {m.name} ({formatModelSize(m.size_bytes)})
@@ -673,11 +728,83 @@ export const SetupTestingView = memo(function SetupTestingView({
                     )}
                   </div>
 
+                  {catalogFields.length > 0 && (
+                    <div
+                      className="field-3d-catalog-list"
+                      role="list"
+                      aria-label="Downloadable 3D field models"
+                    >
+                      {catalogFields.map((asset) => {
+                        const isDownloading = asset.state === 'downloading';
+                        const isInstalled = asset.installed && asset.state === 'installed';
+                        const isError = asset.state === 'error';
+                        const pct = Math.round(asset.progress_pct);
+                        return (
+                          <div
+                            key={asset.id}
+                            className="pipe-catalog-row"
+                            role="listitem"
+                            title={asset.description || asset.name}
+                          >
+                            <div className="pipe-catalog-info">
+                              <span className="pipe-catalog-title">{asset.display_name}</span>
+                              <span className="pipe-catalog-meta mono">
+                                {formatModelSize(asset.size_bytes)}
+                                {asset.default_sync ? ' · Recommended' : ''}
+                              </span>
+                            </div>
+                            <div className="pipe-catalog-actions">
+                              {isInstalled ? (
+                                <>
+                                  <span className="badge badge-ok pipe-catalog-badge">
+                                    Installed
+                                  </span>
+                                  {activeMesh !== asset.name && onSelectFieldMesh && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-compact pipe-mini-btn"
+                                      disabled={disabled || field3dBusy}
+                                      onClick={() => void handleSelectField3d(asset.name)}
+                                    >
+                                      Use
+                                    </button>
+                                  )}
+                                </>
+                              ) : isDownloading ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-compact pipe-mini-btn pipe-catalog-progress-btn mono"
+                                  disabled
+                                >
+                                  Downloading {pct}%
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="btn btn-compact pipe-mini-btn"
+                                  disabled={disabled || field3dBusy || !onDownloadCatalogAsset}
+                                  title={
+                                    isError && asset.error
+                                      ? `Retry download (${asset.error})`
+                                      : `Download ${asset.display_name} (${formatModelSize(asset.size_bytes)})`
+                                  }
+                                  onClick={() => void handleDownloadCatalogField(asset)}
+                                >
+                                  {isError ? 'Retry' : 'Download'}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
                   <div
                     className={`field-3d-status ${
-                      field3dStatus.tone === 'fault'
+                      effectiveStatusTone === 'fault'
                         ? 'text-fault'
-                        : field3dStatus.tone === 'ok'
+                        : effectiveStatusTone === 'ok'
                           ? 'pipe-status-ok'
                           : 'text-muted'
                     }`}

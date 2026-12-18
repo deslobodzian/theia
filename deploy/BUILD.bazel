@@ -66,10 +66,12 @@ sh_test(
     data = [
         "find_python314.sh",
         "local_dev.py",
+        "model_assets.py",
         "vision_agent.py",
         "vision_cli.py",
         "vision_cli_test.py",
         "//:vision",
+        "//core:data/model_catalog.json",
     ],
     env_inherit = ["VISION_PYTHON"],
 )
@@ -83,8 +85,10 @@ sh_test(
         "find_python314.sh",
         "local_dev.py",
         "local_dev_test.py",
+        "model_assets.py",
         "vision_agent.py",
         "vision_cli.py",
+        "//core:data/model_catalog.json",
     ],
     env_inherit = ["VISION_PYTHON"],
 )

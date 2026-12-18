@@ -1,16 +1,17 @@
 import {createElement} from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
 import {describe, expect, it} from 'vitest';
+import {buildSyntheticFieldGlb} from '../mock/replaySlam';
 import {ReplayVisionTransport} from '../mock/replayTransport';
 import {encodeSlamCloudBinary, parseSlamCloudBinary} from '../protocol/slamBinary';
 import {
-  buildProceduralFieldMesh3d,
   GLB_CHUNK_HEADER_BYTES,
   GLB_CHUNK_TYPE_BIN,
   GLB_CHUNK_TYPE_JSON,
   GLB_HEADER_BYTES,
   GLB_MAGIC,
   GLB_VERSION_2,
+  parseGlbFieldMesh,
 } from '../render/gltfMesh3d';
 import {
   buildSlamSceneLineVertices,
@@ -367,16 +368,16 @@ describe('SlamViewport3D, 3D camera/projection math, and conditional Field & Fus
     expect(html).toContain('<option value="rgb" selected="">Camera RGB</option>');
     expect(html).toContain('Hide Floor');
     expect(html).toContain('Frustums');
-    expect(html).toContain('3D Field: Off');
-    expect(html).toContain('3D Field: 35% Ghost');
-    expect(html).toContain('3D Field: 85% Solid');
-    expect(html).toContain('Procedural 3D');
+    // When no .glb is active, 3D Field selector is disabled in-place with "3D Field: No .glb" (no procedural fallback)
+    expect(html).toContain('3D Field: No .glb');
+    expect(html).toContain('Select or upload a .glb CAD model in Setup &amp; Testing');
+    expect(html).not.toContain('Procedural 3D');
     expect(html).toContain('1,280 pts');
     expect(html).toContain('aria-label="3D point size"');
     expect(DEFAULT_SLAM_POINT_SIZE_PX).toBe(3.0);
     expect(html).toContain(`value="${DEFAULT_SLAM_POINT_SIZE_PX}"`);
 
-    // Renders custom active .glb filename in readout when selected
+    // When an active .glb is selected, 3D Field overlay options enable and HUD displays filename
     const snapCustom = makeSnapshot(true, {
       field_3d: {
         fields_dir: '~/.config/frc-vision/fields',
@@ -395,13 +396,18 @@ describe('SlamViewport3D, 3D camera/projection math, and conditional Field & Fus
     const htmlCustom = renderToStaticMarkup(
       createElement(SlamViewport3D, {snapshot: snapCustom, store, theme: 'dark'}),
     );
+    expect(htmlCustom).toContain('3D Field: Off');
+    expect(htmlCustom).toContain('3D Field: 35% Ghost');
+    expect(htmlCustom).toContain('3D Field: 85% Solid');
     expect(htmlCustom).toContain('2026_rebuilt.glb');
+    expect(htmlCustom).not.toContain('3D Field: No .glb');
   });
 
-  it('draws lit 3D field mesh triangles in Canvas 2D fallback when fieldOpacity > 0 in field mode', () => {
+  it('draws lit 3D .glb field mesh triangles in Canvas 2D fallback when fieldOpacity > 0 in field mode', () => {
     const field = makeField();
     const fusion = makeFusion(true);
-    const mesh = buildProceduralFieldMesh3d(field);
+    const mesh = parseGlbFieldMesh(buildSyntheticFieldGlb(field), field)!;
+    expect(mesh).not.toBeNull();
     const cam = createSlamCameraPreset('orbit', 'field', field, fusion);
 
     expect(fieldMeshOpacityForMode('off')).toBe(0);
@@ -488,12 +494,45 @@ describe('SlamViewport3D, 3D camera/projection math, and conditional Field & Fus
       }),
     );
     expect(html).toContain('3D Field CAD Model (.glb)');
-    expect(html).toContain('Built-in Procedural 3D Field');
+    expect(html).toContain('None (Off)');
+    expect(html).not.toContain('Built-in Procedural 3D Field');
     expect(html).toContain('custom_field.glb');
     expect(html).toContain('Upload .glb');
     expect(html).toContain('Metal 3D PBR');
 
-    // Replay + VisionStore end-to-end .glb upload, cache fetch, select procedural, Match Lock 423
+    // Empty meshes list shows "No .glb models installed — upload one" instead of procedural option
+    const snapEmpty = makeSnapshot(true, {
+      field_3d: {
+        fields_dir: '~/.config/frc-vision/fields',
+        active_mesh: '',
+        metal_renderer_available: true,
+        meshes: [],
+      },
+    });
+    const htmlEmpty = renderToStaticMarkup(
+      createElement(SetupTestingView, {
+        snapshot: snapEmpty,
+        transportMode: 'live',
+        disabled: false,
+        saving: false,
+        onSaveConfig: async () => {},
+        onExportConfig: async () => {},
+        onOpenImport: () => {},
+        onRescanCameras: async () => {},
+        onUpdateNt4: async () => true,
+        onUpdateFusion: async () => {},
+        onSetFieldLayout: async () => {},
+        onSelectFieldMesh: async () => snapEmpty.field_3d!,
+        onUploadFieldMesh: async () => null,
+        onRefreshFieldMeshes: async () => snapEmpty.field_3d!,
+        onSwitchTransport: () => {},
+        onTriggerFault: async () => {},
+      }),
+    );
+    expect(htmlEmpty).toContain('No .glb models installed — upload one');
+    expect(htmlEmpty).not.toContain('Built-in Procedural 3D Field');
+
+    // Replay + VisionStore end-to-end default synthetic .glb, upload, cache fetch, turn off, Match Lock 423
     const replay = new ReplayVisionTransport();
     const store = createVisionStore({
       initialMode: 'replay',
@@ -504,8 +543,15 @@ describe('SlamViewport3D, 3D camera/projection math, and conditional Field & Fus
     try {
       const initial = await replay.refreshState();
       store.applySnapshot(initial, 1000);
-      expect(initial.field_3d?.active_mesh).toBe('');
+      expect(initial.field_3d?.active_mesh).toBe('2026_rebuilt.glb');
+      expect(initial.field_3d?.meshes.some((m) => m.name === '2026_rebuilt.glb')).toBe(true);
       expect(initial.field_3d?.metal_renderer_available).toBe(true);
+      const defaultGlbBuf = await store.fetchActiveFieldMeshGlb('2026_rebuilt.glb');
+      expect(defaultGlbBuf).not.toBeNull();
+      const parsedDefault = parseGlbFieldMesh(defaultGlbBuf!, initial.field);
+      expect(parsedDefault).not.toBeNull();
+      expect(parsedDefault!.source).toBe('glb');
+      expect(parsedDefault!.triangleCount).toBeGreaterThan(50);
 
       const pos = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
       const jsonRaw = new TextEncoder().encode(
@@ -543,9 +589,9 @@ describe('SlamViewport3D, 3D camera/projection math, and conditional Field & Fus
       expect(fetchedBuf?.byteLength).toBe(glbBuf.byteLength);
       expect(store.getCachedFieldMeshGlb('arena_2026.glb')).toBe(fetchedBuf);
 
-      // Revert to procedural field
-      const reverted = await store.selectFieldMesh('');
-      expect(reverted?.active_mesh).toBe('');
+      // Clear active 3D field mesh ("None (Off)")
+      const cleared = await store.selectFieldMesh('');
+      expect(cleared?.active_mesh).toBe('');
       expect(store.getCachedFieldMeshGlb('arena_2026.glb')).toBeNull();
 
       // Invalid .glb magic rejected fail-closed

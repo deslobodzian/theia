@@ -13,9 +13,9 @@
 namespace vision {
 
 // Encapsulates AprilTag detection (GPU Metal or CPU AprilTag3), tag
-// validation, single-tag / multi-tag / IMU-prior pose solving, ambiguity
-// rejection (0.25) vs warning (0.15), extrinsics validity check, and pose
-// sanity gates as a swappable PipelineStage.
+// validation, single-tag / multi-tag / IMU-prior pose solving, configurable
+// ambiguity rejection / warning / single-tag rejection, extrinsics validity
+// check, and pose sanity gates as a swappable PipelineStage.
 class AprilTagStage final : public PipelineStage {
  public:
   explicit AprilTagStage(

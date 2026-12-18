@@ -660,6 +660,12 @@ nlohmann::json DetectorSettings::ToJson() const {
       {"min_tag_px", min_tag_px},
       {"gpu_pipeline_mode", PipelineModeToString(gpu_pipeline_mode)},
       {"gpu_roi_mode", RoiModeToString(gpu_roi_mode)},
+      {"max_single_tag_ambiguity", max_single_tag_ambiguity},
+      {"high_ambiguity_warning_threshold", high_ambiguity_warning_threshold},
+      {"reject_single_tag_poses", reject_single_tag_poses},
+      {"single_tag_trust_scale", single_tag_trust_scale},
+      {"max_tag_range_m", max_tag_range_m},
+      {"max_reproj_error_px", max_reproj_error_px},
   };
 }
 
@@ -804,6 +810,44 @@ void DetectorSettings::ApplyJsonPatch(const nlohmann::json& j) {
           "external, direct_esm");
     }
   }
+  auto parse_bounded_double = [&](const char* key, double min_val,
+                                  double max_val, double* dst) {
+    if (!j.contains(key)) return;
+    if (!j[key].is_number()) {
+      throw std::invalid_argument(std::string("detector.") + key +
+                                  " must be a number");
+    }
+    const double v = j[key].get<double>();
+    if (!std::isfinite(v)) {
+      throw std::invalid_argument(std::string("detector.") + key +
+                                  " must be finite");
+    }
+    if (v < min_val || v > max_val) {
+      throw std::invalid_argument(std::string("detector.") + key +
+                                  " must be in [" + std::to_string(min_val) +
+                                  ", " + std::to_string(max_val) + "]");
+    }
+    *dst = v;
+  };
+  parse_bounded_double("max_single_tag_ambiguity", kMinSingleTagAmbiguity,
+                       kMaxSingleTagAmbiguity, &next.max_single_tag_ambiguity);
+  parse_bounded_double("high_ambiguity_warning_threshold",
+                       kMinHighAmbiguityWarningThreshold,
+                       kMaxHighAmbiguityWarningThreshold,
+                       &next.high_ambiguity_warning_threshold);
+  if (j.contains("reject_single_tag_poses")) {
+    if (!j["reject_single_tag_poses"].is_boolean()) {
+      throw std::invalid_argument(
+          "detector.reject_single_tag_poses must be boolean");
+    }
+    next.reject_single_tag_poses = j["reject_single_tag_poses"].get<bool>();
+  }
+  parse_bounded_double("single_tag_trust_scale", kMinSingleTagTrustScale,
+                       kMaxSingleTagTrustScale, &next.single_tag_trust_scale);
+  parse_bounded_double("max_tag_range_m", kMinMaxTagRangeM, kMaxMaxTagRangeM,
+                       &next.max_tag_range_m);
+  parse_bounded_double("max_reproj_error_px", kMinMaxReprojErrorPx,
+                       kMaxMaxReprojErrorPx, &next.max_reproj_error_px);
   *this = std::move(next);
 }
 

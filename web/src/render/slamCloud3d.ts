@@ -712,7 +712,11 @@ export function buildSlamSceneLineVertices(
             col = frustumCyan;
           } else if (
             trust === 'multi_tag' ||
-            (pcp?.included_in_fusion && cam.status === 'ok' && trust !== 'single_tag_low_trust' && trust !== 'high_ambiguity')
+            (pcp?.included_in_fusion &&
+              cam.status === 'ok' &&
+              trust !== 'single_tag_low_trust' &&
+              trust !== 'single_tag_rejected' &&
+              trust !== 'high_ambiguity')
           ) {
             col = frustumOk;
           } else {

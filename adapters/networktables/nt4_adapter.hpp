@@ -15,6 +15,7 @@
 
 #include "adapters/networktables/nt4_wire.hpp"
 #include "adapters/transport.hpp"
+#include "core/fms_state.hpp"
 #include "core/gyro_history.hpp"
 #include "core/pose_history.hpp"
 
@@ -173,6 +174,10 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
     return sim_pose_history_;
   }
 
+  // Returns the latest parsed WPILib `/FMSInfo/*` state (returns disconnected
+  // default state whenever the NT4 connection is down).
+  vision::FmsState LatestFmsState() const;
+
  private:
   struct PublishedTopic {
     int32_t pubuid{0};
@@ -258,6 +263,8 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
   GyroHistory gyro_history_{kDefaultGyroHistoryCapacity};
   std::atomic<bool> imu_prior_enabled_{false};
   bool has_prev_gyro_{false};
+  // Inbound WPILib /FMSInfo/* state (protected by mutex_, cleared on disconnect).
+  vision::FmsState fms_state_{};
   double prev_gyro_yaw_rad_{0.0};
   int64_t prev_gyro_ts_ns_{0};
   double prev_gyro_yaw_rate_rad_s_{0.0};

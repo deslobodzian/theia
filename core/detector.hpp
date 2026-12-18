@@ -144,8 +144,8 @@ struct FrameResult {
   double frame_age_ms{0.0};
   std::vector<int32_t> unknown_tag_ids;
   bool is_single_tag{false};
-  // One of: "multi_tag", "single_tag_low_trust", "high_ambiguity",
-  // "uncalibrated", "no_apriltag", "invalid".
+  // One of: "multi_tag", "single_tag_low_trust", "single_tag_rejected",
+  // "high_ambiguity", "uncalibrated", "no_apriltag", "invalid".
   std::string pose_trust{"invalid"};
   bool high_ambiguity_warning{false};
   bool calibrated_for_resolution{true};
@@ -187,10 +187,22 @@ inline constexpr uint32_t kMinTagPx = 6u;
 inline constexpr uint32_t kMaxTagPx = 200u;
 inline constexpr uint32_t kDefaultMinTagPx = 14u;
 
-// Default pose-validation gates, covariance floors, and planar floor priors.
+// Default pose-validation gates, validation bounds, covariance floors, and
+// planar floor priors.
+inline constexpr double kMinMaxTagRangeM = 0.5;
+inline constexpr double kMaxMaxTagRangeM = 20.0;
 inline constexpr double kDefaultMaxTagRangeM = 8.0;
+inline constexpr double kMinSingleTagAmbiguity = 0.01;
+inline constexpr double kMaxSingleTagAmbiguity = 1.0;
 inline constexpr double kDefaultMaxSingleTagAmbiguity = 0.25;
+inline constexpr double kMinHighAmbiguityWarningThreshold = 0.0;
+inline constexpr double kMaxHighAmbiguityWarningThreshold = 1.0;
 inline constexpr double kDefaultHighAmbiguityWarningThreshold = 0.15;
+inline constexpr double kMinSingleTagTrustScale = 0.05;
+inline constexpr double kMaxSingleTagTrustScale = 1.0;
+inline constexpr double kDefaultSingleTagTrustScale = 0.35;
+inline constexpr double kMinMaxReprojErrorPx = 0.5;
+inline constexpr double kMaxMaxReprojErrorPx = 25.0;
 inline constexpr double kDefaultMaxReprojErrorPx = 3.5;
 inline constexpr double kDefaultCornerSigmaPx = 0.5;
 // ~1.0 deg camera mount angular uncertainty and 1 cm translational uncertainty.
@@ -227,11 +239,36 @@ struct DetectorSettings {
       gpu_apriltags::PipelineMode::DenseAprilTag3};
   gpu_apriltags::RoiMode gpu_roi_mode{
       gpu_apriltags::RoiMode::AutoTileFilter};
+  // Pose-validation and single-tag trust gates (applied in AprilTagStage and
+  // FusionEngine; changing these never triggers a detector backend rebuild).
+  double max_single_tag_ambiguity{kDefaultMaxSingleTagAmbiguity};
+  double high_ambiguity_warning_threshold{
+      kDefaultHighAmbiguityWarningThreshold};
+  bool reject_single_tag_poses{false};
+  double single_tag_trust_scale{kDefaultSingleTagTrustScale};
+  double max_tag_range_m{kDefaultMaxTagRangeM};
+  double max_reproj_error_px{kDefaultMaxReprojErrorPx};
 
   nlohmann::json ToJson() const;
   void ApplyJsonPatch(const nlohmann::json& j);
   bool operator==(const DetectorSettings&) const = default;
 };
+
+// Compares only AprilTag detector engine parameters (ignoring pose-validation
+// and single-tag trust gates) so pose-gate edits skip GPU/CPU backend rebuilds.
+inline bool DetectorEngineSettingsEqual(const DetectorSettings& a,
+                                        const DetectorSettings& b) noexcept {
+  return a.backend == b.backend && a.family == b.family &&
+         a.quad_decimate == b.quad_decimate && a.quad_sigma == b.quad_sigma &&
+         a.cpu_threads == b.cpu_threads && a.refine_edges == b.refine_edges &&
+         a.refine_photometric_interior == b.refine_photometric_interior &&
+         a.allow_contiguous_3bit == b.allow_contiguous_3bit &&
+         a.max_hamming == b.max_hamming &&
+         a.min_decision_margin == b.min_decision_margin &&
+         a.min_tag_px == b.min_tag_px &&
+         a.gpu_pipeline_mode == b.gpu_pipeline_mode &&
+         a.gpu_roi_mode == b.gpu_roi_mode;
+}
 
 // Abstract tag detector backend (Metal GPU via gpu-apriltags, or CPU AprilTag).
 class DetectorBackend {

@@ -28,7 +28,10 @@
 #include "core/capture/camera_factory.hpp"
 #include "core/detector.hpp"
 #include "core/field_layout.hpp"
+#include "core/fms_state.hpp"
 #include "core/frame.hpp"
+#include "core/match_recorder.hpp"
+#include "core/model_catalog.hpp"
 #include "core/persistence.hpp"
 #include "core/pose_history.hpp"
 #include "core/recording.hpp"
@@ -36,9 +39,11 @@
 #include "core/slam_mapper.hpp"
 #include "core/system_health.hpp"
 #include "core/time.hpp"
+#include "server/catalog_downloader.hpp"
 #include "server/field_mesh_store.hpp"
 #include "server/fusion_engine.hpp"
 #include "server/jpeg_encoder.hpp"
+#include "server/match_routes.hpp"
 #include "server/model_store.hpp"
 #include "server/stream_utils.hpp"
 
@@ -145,6 +150,8 @@ struct ServerConfig {
   std::filesystem::path record_dir;  // Empty -> DefaultRecordDir()
   std::filesystem::path models_dir;  // Empty -> DefaultModelsDir()
   std::filesystem::path fields_dir;  // Empty -> DefaultFieldsDir()
+  std::filesystem::path catalog_path;  // Empty -> bundled core/data/model_catalog.json
+  CatalogFetchFileFn catalog_fetch_fn;  // Optional test hook (default: /usr/bin/curl)
   std::string field_3d_path;         // Optional initial .glb path or basename
   std::filesystem::path config_path;  // Empty -> DefaultConfigPath()
   bool load_persisted_config{true};
@@ -225,6 +232,8 @@ class VisionServer {
   std::filesystem::path record_dir() const { return config_.record_dir; }
   std::filesystem::path models_dir() const { return config_.models_dir; }
   std::filesystem::path fields_dir() const { return config_.fields_dir; }
+  // Returns `ActiveFieldGlbPath()` for each active SyntheticCameraSource.
+  std::vector<std::string> ActiveSyntheticFieldGlbPathsForTesting() const;
 
  private:
   struct CameraSlot {
@@ -315,6 +324,7 @@ class VisionServer {
     std::shared_ptr<nt4::NetworkTablesAdapter> nt4;
     std::shared_ptr<VisionTransportAdapter> external_transport;
     std::shared_ptr<FrameRecorder> recorder;
+    std::shared_ptr<vision::MatchVideoRecorder> match_recorder;
     std::shared_ptr<vision::PoseHistoryBuffer> fused_pose_history;
     std::shared_ptr<vision::SlamMapper> slam_mapper;
     std::atomic<bool> auto_record{false};
@@ -433,9 +443,11 @@ class VisionServer {
   bool LoadPresetFieldLayout(const std::string& preset, FieldLayout* out,
                              std::string* resolved_path,
                              std::string* error) const;
-  void ApplyFieldLayout(const FieldLayout& layout, const std::string& path,
-                        bool update_synthetic_sources,
-                        bool clear_layout_error = false);
+  void ApplyFieldLayout(
+      const FieldLayout& layout, const std::string& path,
+      bool update_synthetic_sources, bool clear_layout_error = false,
+      const std::pair<std::string, std::filesystem::path>*
+          prevalidated_auto_mesh = nullptr);
   bool ApplyImportedConfig(const VisionConfig& imported,
                            std::string* error = nullptr,
                            const nlohmann::json* raw_json = nullptr,
@@ -457,6 +469,8 @@ class VisionServer {
   void ClearPipelineStagesWarningsLocked(std::string_view stable_key);
   bool ApplyFieldMeshToSyntheticCameras(const std::filesystem::path& glb_path,
                                         std::string* error = nullptr);
+  void OnCatalogFieldMeshInstalled(std::string_view mesh_name,
+                                   const std::filesystem::path& resolved_path);
   void SyncSlamActiveState();
   void ClearFaultScenario();
   bool ApplyFaultScenario(const std::string& scenario,
@@ -480,9 +494,11 @@ class VisionServer {
 
   mutable SystemHealthMonitor health_monitor_;
   std::shared_ptr<FrameRecorder> recorder_;
+  std::shared_ptr<vision::MatchVideoRecorder> match_recorder_;
   std::shared_ptr<nt4::NetworkTablesAdapter> nt4_adapter_;
   std::shared_ptr<vision::PoseHistoryBuffer> fused_pose_history_;
   std::shared_ptr<vision::SlamMapper> slam_mapper_;
+  std::unique_ptr<CatalogDownloader> catalog_downloader_;
   std::shared_ptr<WorkerDeps> worker_deps_;
 
   // Match-lock gate, topology, persistence, fault-sim, NT4-reconfigure, and
@@ -508,9 +524,12 @@ class VisionServer {
   std::string layout_path_;
   std::string active_field_mesh_name_;
   std::filesystem::path active_field_mesh_path_;
+  bool field_mesh_explicitly_disabled_{false};
   bool match_lock_{false};
   double disagreement_threshold_m_{vision::kDefaultDisagreementThresholdM};
   double disagreement_threshold_deg_{vision::kDefaultDisagreementThresholdDeg};
+  vision::MatchRecordingSettings match_recording_settings_{};
+  vision::FmsState latest_fms_{};
   uint64_t saved_config_hash_{0};
   bool config_corrupt_dirty_{false};
   std::string config_load_error_;

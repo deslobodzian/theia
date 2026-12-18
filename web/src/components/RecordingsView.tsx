@@ -1,7 +1,22 @@
 import {memo, useEffect, useId, useState} from 'react';
-import type {RecordedEntry, RecordingSummary} from '../types';
+import type {
+  AppSnapshot,
+  FmsState,
+  MatchListResponse,
+  MatchManifest,
+  MatchRecordingConfigPatch,
+  MatchRecordingStatus,
+  MatchStartStopResponse,
+  MatchTelemetryResponse,
+  MatchTelemetrySample,
+  RecordedEntry,
+  RecordingSummary,
+} from '../types';
 import {StatusBadge} from './CameraFaultBanners';
-import {IconArchive, IconDownload, IconRefresh, IconTrash} from './Icons';
+import {IconArchive, IconDownload, IconPlay, IconRefresh, IconTrash} from './Icons';
+import {MatchPlaybackView} from './MatchPlaybackView';
+
+export type RecordingsMode = 'matches' | 'snapshots';
 
 interface RecordingsViewProps {
   refreshTrigger: number;
@@ -11,6 +26,20 @@ interface RecordingsViewProps {
   onDeleteRecording: (filename: string) => Promise<boolean>;
   getDownloadUrl: (imageUrlOrFilename: string) => string;
   getLastError?: () => string | null;
+  initialMode?: RecordingsMode;
+  fms?: FmsState;
+  matchRecording?: MatchRecordingStatus;
+  initialMatches?: MatchManifest[];
+  initialTelemetryByMatchId?: Record<string, MatchTelemetrySample[]>;
+  listMatches?: () => Promise<MatchListResponse | null>;
+  getMatchTelemetry?: (matchId: string) => Promise<MatchTelemetryResponse | null>;
+  startMatchRecording?: (label?: string) => Promise<MatchStartStopResponse | null>;
+  stopMatchRecording?: () => Promise<MatchStartStopResponse | null>;
+  updateMatchRecordingConfig?: (
+    patch: MatchRecordingConfigPatch,
+  ) => Promise<AppSnapshot | null>;
+  deleteMatch?: (matchId: string) => Promise<boolean>;
+  getMatchVideoUrl?: (matchIdOrUrl: string, filename?: string) => string;
 }
 
 /**
@@ -53,6 +82,20 @@ function formatBytes(bytes: number): string {
   return `${Math.max(1, Math.round(bytes / BYTES_PER_KB))} KB`;
 }
 
+const NOOP_LIST_MATCHES = async (): Promise<MatchListResponse | null> => ({
+  matches: [],
+  disk_used_bytes: 0,
+  max_disk_bytes: 0,
+  active_match_id: '',
+});
+const NOOP_GET_TELEMETRY = async (
+  matchId: string,
+): Promise<MatchTelemetryResponse | null> => ({match_id: matchId, samples: []});
+const NOOP_START_STOP = async (): Promise<MatchStartStopResponse | null> => null;
+const NOOP_UPDATE_CONFIG = async (): Promise<AppSnapshot | null> => null;
+const NOOP_DELETE_MATCH = async (): Promise<boolean> => false;
+const NOOP_VIDEO_URL = (idOrUrl: string): string => idOrUrl;
+
 export const RecordingsView = memo(function RecordingsView({
   refreshTrigger,
   recordingSummary,
@@ -61,8 +104,21 @@ export const RecordingsView = memo(function RecordingsView({
   onDeleteRecording,
   getDownloadUrl,
   getLastError,
+  initialMode = 'matches',
+  fms,
+  matchRecording,
+  initialMatches,
+  initialTelemetryByMatchId,
+  listMatches,
+  getMatchTelemetry,
+  startMatchRecording,
+  stopMatchRecording,
+  updateMatchRecordingConfig,
+  deleteMatch,
+  getMatchVideoUrl,
 }: RecordingsViewProps) {
   const headingId = useId();
+  const [mode, setMode] = useState<RecordingsMode>(initialMode);
   const [entries, setEntries] = useState<RecordedEntry[]>([]);
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [loading, setLoading] = useState(false);
@@ -140,7 +196,71 @@ export const RecordingsView = memo(function RecordingsView({
   }
 
   return (
-    <section className="panel" aria-labelledby={headingId}>
+    <div className="stack-md">
+      {/* Zero-shift top mode switcher between Match Videos and Frame Snapshots */}
+      <div className="recordings-mode-bar">
+        <div
+          className="tablist recordings-mode-tabs"
+          role="tablist"
+          aria-label="Recordings view mode"
+        >
+          <button
+            type="button"
+            role="tab"
+            id="rec-tab-matches"
+            className="tab-btn"
+            aria-selected={mode === 'matches'}
+            aria-controls="rec-panel-matches"
+            onClick={() => setMode('matches')}
+          >
+            <IconPlay size={14} />
+            <span>Match Videos</span>
+            {matchRecording?.active && (
+              <span className="match-rec-pulse-dot" aria-label="Recording active" />
+            )}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            id="rec-tab-snapshots"
+            className="tab-btn"
+            aria-selected={mode === 'snapshots'}
+            aria-controls="rec-panel-snapshots"
+            onClick={() => setMode('snapshots')}
+          >
+            <IconArchive size={14} />
+            <span>Frame Snapshots</span>
+          </button>
+        </div>
+      </div>
+
+      {mode === 'matches' ? (
+        <div id="rec-panel-matches" role="tabpanel" aria-labelledby="rec-tab-matches">
+          <MatchPlaybackView
+            fms={fms}
+            matchRecording={matchRecording}
+            disabled={disabled}
+            initialMatches={initialMatches}
+            initialTelemetryByMatchId={initialTelemetryByMatchId}
+            listMatches={listMatches ?? NOOP_LIST_MATCHES}
+            getMatchTelemetry={getMatchTelemetry ?? NOOP_GET_TELEMETRY}
+            startMatchRecording={startMatchRecording ?? NOOP_START_STOP}
+            stopMatchRecording={stopMatchRecording ?? NOOP_START_STOP}
+            updateMatchRecordingConfig={
+              updateMatchRecordingConfig ?? NOOP_UPDATE_CONFIG
+            }
+            deleteMatch={deleteMatch ?? NOOP_DELETE_MATCH}
+            getMatchVideoUrl={getMatchVideoUrl ?? NOOP_VIDEO_URL}
+            getLastError={getLastError}
+          />
+        </div>
+      ) : (
+        <section
+          id="rec-panel-snapshots"
+          role="tabpanel"
+          aria-labelledby="rec-tab-snapshots"
+          className="panel"
+        >
       <div className="panel-header">
         <div className="stack-sm">
           <div className="row-wrap">
@@ -324,6 +444,8 @@ export const RecordingsView = memo(function RecordingsView({
           })()}
         </div>
       ) : null}
-    </section>
+        </section>
+      )}
+    </div>
   );
 });

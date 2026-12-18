@@ -4383,5 +4383,172 @@ TEST(Nt4AdapterTest, ImuPriorDisabledByDefaultIgnoresGyroAndTogglesViaReconfigur
       << "Disabled use_imu_prior must stop subscribing to gyro topics";
 }
 
+TEST(Nt4AdapterTest, SubscribesFmsInfoTopicsParsesControlWordAndResetsOnDisconnect) {
+  int listen_fd = -1;
+  uint16_t port = 0;
+  ASSERT_TRUE(CreateLoopbackListener(listen_fd, port));
+
+  std::atomic<bool> stop_server{false};
+  std::atomic<bool> force_close_client{false};
+  std::mutex mu;
+  std::set<std::string> subscribed_fms_topics;
+  int fms_subuid = -1;
+
+  std::thread server_thread([&]() {
+    while (!stop_server.load(std::memory_order_acquire)) {
+      const int cfd = AcceptAndUpgradeWs(listen_fd, stop_server);
+      if (cfd < 0) break;
+
+      // Announce all 6 standard WPILib /FMSInfo/* topics and push values.
+      const nlohmann::json ann = nlohmann::json::array({
+          {{"method", "announce"},
+           {"params", {{"name", "/FMSInfo/FMSControlData"}, {"id", 201}, {"type", "int"}}}},
+          {{"method", "announce"},
+           {"params", {{"name", "/FMSInfo/EventName"}, {"id", 202}, {"type", "string"}}}},
+          {{"method", "announce"},
+           {"params", {{"name", "/FMSInfo/MatchType"}, {"id", 203}, {"type", "int"}}}},
+          {{"method", "announce"},
+           {"params", {{"name", "/FMSInfo/MatchNumber"}, {"id", 204}, {"type", "int"}}}},
+          {{"method", "announce"},
+           {"params", {{"name", "/FMSInfo/ReplayNumber"}, {"id", 205}, {"type", "int"}}}},
+          {{"method", "announce"},
+           {"params", {{"name", "/FMSInfo/IsRedAlliance"}, {"id", 206}, {"type", "boolean"}}}},
+      });
+      const std::string ann_str = ann.dump();
+      const auto ann_ws = EncodeWsFrame(
+          WsOpcode::kText, reinterpret_cast<const uint8_t*>(ann_str.data()),
+          ann_str.size(), false);
+      (void)SendAllTestSocket(cfd, ann_ws.data(), ann_ws.size());
+
+      const int64_t cw = static_cast<int64_t>(
+          vision::kFmsControlEnabledBit | vision::kFmsControlAutonomousBit |
+          vision::kFmsControlFmsAttachedBit | vision::kFmsControlDsAttachedBit);
+      std::vector<uint8_t> batch;
+      auto append = [&](const Nt4BinaryFrame& df) {
+        const auto enc = EncodeNt4DataFrame(df);
+        batch.insert(batch.end(), enc.begin(), enc.end());
+      };
+      append(Nt4BinaryFrame{201, 1000, static_cast<int32_t>(Nt4TypeId::kInt), cw});
+      append(Nt4BinaryFrame{202, 1000, static_cast<int32_t>(Nt4TypeId::kString),
+                            std::string("2026onwin")});
+      append(Nt4BinaryFrame{203, 1000, static_cast<int32_t>(Nt4TypeId::kInt),
+                            int64_t{vision::kFmsMatchTypeQualification}});
+      append(Nt4BinaryFrame{204, 1000, static_cast<int32_t>(Nt4TypeId::kInt),
+                            int64_t{42}});
+      append(Nt4BinaryFrame{205, 1000, static_cast<int32_t>(Nt4TypeId::kInt),
+                            int64_t{1}});
+      append(Nt4BinaryFrame{206, 1000, static_cast<int32_t>(Nt4TypeId::kBoolean),
+                            true});
+      const auto bin_ws =
+          EncodeWsFrame(WsOpcode::kBinary, batch.data(), batch.size(), false);
+      (void)SendAllTestSocket(cfd, bin_ws.data(), bin_ws.size());
+
+      std::vector<uint8_t> rx;
+      uint8_t buf[4096];
+      while (!stop_server.load(std::memory_order_acquire) &&
+             !force_close_client.load(std::memory_order_acquire)) {
+        const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+        if (n == 0) break;
+        if (n < 0) {
+          if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+            continue;
+          }
+          break;
+        }
+        rx.insert(rx.end(), buf, buf + n);
+        WsFrame f;
+        while (TryDecodeWsFrame(rx, f)) {
+          if (f.opcode == WsOpcode::kText) {
+            try {
+              const auto arr = nlohmann::json::parse(f.payload.begin(),
+                                                     f.payload.end());
+              if (arr.is_array()) {
+                std::lock_guard lk(mu);
+                for (const auto& msg : arr) {
+                  if (msg.value("method", "") == "subscribe" &&
+                      msg.contains("params") &&
+                      msg["params"].contains("topics")) {
+                    const int suid = msg["params"].value("subuid", -1);
+                    for (const auto& t : msg["params"]["topics"]) {
+                      const std::string name = t.get<std::string>();
+                      if (name.rfind("/FMSInfo/", 0) == 0) {
+                        subscribed_fms_topics.insert(name);
+                        fms_subuid = suid;
+                      }
+                    }
+                  }
+                }
+              }
+            } catch (...) {
+            }
+          }
+        }
+      }
+      ::close(cfd);
+      if (force_close_client.load(std::memory_order_acquire)) {
+        break;
+      }
+    }
+  });
+
+  NetworkTablesConfig cfg;
+  cfg.server_host = "127.0.0.1";
+  cfg.server_port = port;
+  cfg.use_imu_prior = false;  // FMSInfo must work even with IMU prior disabled.
+  cfg.reconnect_interval_ms = 2000;
+  NetworkTablesAdapter adapter(cfg);
+  MockServerGuard guard{stop_server, listen_fd, server_thread, &adapter};
+  adapter.Start();
+
+  vision::FmsState st;
+  for (int i = 0; i < 120; ++i) {
+    st = adapter.LatestFmsState();
+    if (st.connected && st.match_number == 42 && !st.event_name.empty()) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+
+  ASSERT_TRUE(st.connected);
+  EXPECT_TRUE(st.enabled());
+  EXPECT_TRUE(st.autonomous());
+  EXPECT_FALSE(st.test_mode());
+  EXPECT_FALSE(st.e_stopped());
+  EXPECT_TRUE(st.fms_attached());
+  EXPECT_TRUE(st.ds_attached());
+  EXPECT_EQ(st.event_name, "2026onwin");
+  EXPECT_EQ(st.match_type, vision::kFmsMatchTypeQualification);
+  EXPECT_EQ(st.match_number, 42);
+  EXPECT_EQ(st.replay_number, 1);
+  EXPECT_TRUE(st.is_red_alliance);
+  EXPECT_EQ(st.MatchLabel(), "2026onwin Q42 r1");
+
+  {
+    std::lock_guard lk(mu);
+    EXPECT_EQ(fms_subuid, 3);
+    EXPECT_EQ(subscribed_fms_topics.size(), 6u);
+    EXPECT_TRUE(subscribed_fms_topics.count("/FMSInfo/FMSControlData"));
+    EXPECT_TRUE(subscribed_fms_topics.count("/FMSInfo/EventName"));
+    EXPECT_TRUE(subscribed_fms_topics.count("/FMSInfo/MatchType"));
+    EXPECT_TRUE(subscribed_fms_topics.count("/FMSInfo/MatchNumber"));
+    EXPECT_TRUE(subscribed_fms_topics.count("/FMSInfo/ReplayNumber"));
+    EXPECT_TRUE(subscribed_fms_topics.count("/FMSInfo/IsRedAlliance"));
+  }
+
+  // Force socket disconnect and verify LatestFmsState() resets cleanly.
+  force_close_client.store(true, std::memory_order_release);
+  ::shutdown(listen_fd, SHUT_RDWR);
+  vision::FmsState disconnected_st = st;
+  for (int i = 0; i < 120; ++i) {
+    disconnected_st = adapter.LatestFmsState();
+    if (!disconnected_st.connected) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  EXPECT_FALSE(disconnected_st.connected);
+  EXPECT_EQ(disconnected_st.control_word, 0);
+  EXPECT_FALSE(disconnected_st.enabled());
+  EXPECT_FALSE(disconnected_st.fms_attached());
+}
+
 }  // namespace
 }  // namespace vision::nt4

@@ -1394,6 +1394,18 @@ describe('Telemetry & age-update layout stability invariants', async () => {
     const pipeFooterBtn = getBaseDeclarations(rules, '.pipe-footer-actions > .btn');
     expect(pipeFooterBtn).toMatch(/inline-size:\s*100%/);
     expect(pipeFooterBtn).toMatch(/font-weight:\s*600/);
+
+    const catalogRow = getBaseDeclarations(rules, '.pipe-catalog-row');
+    expect(catalogRow).toMatch(/flex-wrap:\s*nowrap/);
+    expect(catalogRow).toMatch(/contain:\s*layout\s+style/);
+
+    const catalogProgressBtn = getBaseDeclarations(rules, '.pipe-catalog-progress-btn');
+    expect(catalogProgressBtn).toMatch(/min-inline-size:\s*\d+ch/);
+    expect(catalogProgressBtn).toMatch(/font-variant-numeric:\s*tabular-nums/);
+    expect(catalogProgressBtn).toMatch(/white-space:\s*nowrap/);
+
+    const apriltagPoseBar = getBaseDeclarations(rules, '.pipe-apriltag-pose-bar');
+    expect(apriltagPoseBar).toMatch(/contain:\s*layout\s+style/);
   });
 
   it('prevents conditional Field & Fusion SLAM toolbar, 3D overlays, and settings status from causing layout shift', () => {
@@ -1438,5 +1450,40 @@ describe('Telemetry & age-update layout stability invariants', async () => {
     expect(field3dStatus).toMatch(/(?:^|\s)block-size:\s*calc\(/);
     expect(field3dStatus).toMatch(/contain:\s*layout\s+style/);
     expect(field3dStatus).toMatch(/white-space:\s*nowrap/);
+  });
+
+  it('prevents Match Video Recorder controls, timers, transport bar, and telemetry HUD from shifting layout', () => {
+    const statusCell = getBaseDeclarations(rules, '.match-status-cell');
+    expect(statusCell).toMatch(/contain:\s*layout\s+style/);
+
+    const toggleBtn = getBaseDeclarations(rules, '.match-rec-toggle-btn');
+    expect(toggleBtn).toMatch(/min-inline-size:\s*\d+ch/);
+    expect(toggleBtn).toMatch(/white-space:\s*nowrap/);
+    expect(toggleBtn).toMatch(/font-variant-numeric:\s*tabular-nums/);
+
+    const elapsed = getBaseDeclarations(rules, '.match-rec-elapsed');
+    expect(elapsed).toMatch(/font-variant-numeric:\s*tabular-nums/);
+    expect(elapsed).toMatch(/white-space:\s*nowrap/);
+
+    const feedback = getBaseDeclarations(rules, '.match-rec-feedback');
+    expect(feedback).toMatch(/(?:^|\s)block-size:\s*calc\(/);
+    expect(feedback).toMatch(/contain:\s*layout\s+style/);
+    expect(feedback).toMatch(/white-space:\s*nowrap/);
+
+    const settingsStatus = getBaseDeclarations(rules, '.match-settings-status');
+    expect(settingsStatus).toMatch(/(?:^|\s)block-size:\s*calc\(/);
+    expect(settingsStatus).toMatch(/contain:\s*layout\s+style/);
+    expect(settingsStatus).toMatch(/white-space:\s*nowrap/);
+
+    const transportBar = getBaseDeclarations(rules, '.match-transport-bar');
+    expect(transportBar).toMatch(/contain:\s*layout\s+style/);
+
+    const clockReadout = getBaseDeclarations(rules, '.match-clock-readout');
+    expect(clockReadout).toMatch(/font-variant-numeric:\s*tabular-nums/);
+    expect(clockReadout).toMatch(/min-inline-size:\s*\d+ch/);
+    expect(clockReadout).toMatch(/white-space:\s*nowrap/);
+
+    const hudKpi = getBaseDeclarations(rules, '.match-hud-kpi');
+    expect(hudKpi).toMatch(/contain:\s*layout\s+style/);
   });
 });

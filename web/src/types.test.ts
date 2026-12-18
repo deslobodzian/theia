@@ -2,10 +2,15 @@ import {describe, expect, it} from 'vitest';
 import {
   clampCpuThreads,
   clampDecisionMargin,
+  clampHighAmbiguityWarn,
   clampMaxHamming,
+  clampMaxReprojErrorPx,
+  clampMaxSingleTagAmbiguity,
+  clampMaxTagRangeM,
   clampMinTagPx,
   clampQuadDecimate,
   clampQuadSigmaPx,
+  clampSingleTagTrustScale,
   clampToBounds,
   decodeVis2Packet,
   DEFAULT_ASYNC_MAX_RESULT_AGE_MS,
@@ -24,13 +29,18 @@ import {
   DEFAULT_CIRCLES_SPACING_M,
   DEFAULT_DEPTH_PREVIEW_HEIGHT_PX,
   DEFAULT_DEPTH_PREVIEW_WIDTH_PX,
+  DEFAULT_HIGH_AMBIGUITY_WARN,
   DEFAULT_HTTP_PORT,
+  DEFAULT_MAX_REPROJ_ERROR_PX,
+  DEFAULT_MAX_SINGLE_TAG_AMBIGUITY,
+  DEFAULT_MAX_TAG_RANGE_M,
   DEFAULT_ML_CONFIDENCE_THRESHOLD,
   DEFAULT_ML_INPUT_HEIGHT_PX,
   DEFAULT_ML_INPUT_WIDTH_PX,
   DEFAULT_ML_MAX_DETECTIONS,
   DEFAULT_ML_NMS_IOU_THRESHOLD,
   DEFAULT_NT4_PORT,
+  DEFAULT_SINGLE_TAG_TRUST_SCALE,
   DEFAULT_SLAM_EDGE_GRAD,
   DEFAULT_SLAM_MAP_CONFIG,
   DEFAULT_SLAM_SAMPLE_STRIDE_PX,
@@ -78,9 +88,16 @@ import {
   MIN_SLAM_VOXEL_HITS,
   MIN_STAGE_TARGET_FPS,
   MIN_TAG_SIZE_PX,
+  normalizeAssetCatalog,
   normalizeCameraState,
   normalizeDepthMapResult,
+  normalizeDetectorSettings,
   normalizeField3dState,
+  normalizeFmsState,
+  normalizeMatchListResponse,
+  normalizeMatchRecordingConfig,
+  normalizeMatchRecordingStatus,
+  normalizeMatchTelemetryResponse,
   normalizeMlCapabilities,
   normalizePipelineStages,
   normalizeSlamMapConfig,
@@ -1093,5 +1110,216 @@ describe('decodeVis2Packet', () => {
         },
       ],
     });
+  });
+
+  it('normalizes asset_catalog entries defensively, clamps progress_pct, and filters malformed entries', () => {
+    expect(normalizeAssetCatalog(null)).toBeUndefined();
+    expect(normalizeAssetCatalog('bad')).toBeUndefined();
+
+    const parsed = normalizeAssetCatalog({
+      assets: [
+        null,
+        {id: '', name: 'missing_id.mlpackage'},
+        {
+          id: 'depth_p6',
+          name: 'DepthAnythingV2SmallF16P6.mlpackage',
+          display_name: 'DepthAnything v2 P6',
+          description: '6-bit palettized depth',
+          kind: 'ml_depth',
+          runtime: 'coreml',
+          target_dir: 'models',
+          default_sync: true,
+          size_bytes: 19_000_000,
+          installed: false,
+          state: 'downloading',
+          progress_pct: 145,
+          error: '',
+          recommended_config: {input_width: 518, input_height: 392},
+        },
+        {
+          id: 'field_2026',
+          name: '2026_rebuilt.glb',
+          kind: 'field_3d',
+          target_dir: 'fields',
+          installed: true,
+          state: 'bogus_state',
+          size_bytes: -10,
+        },
+      ],
+    });
+
+    expect(parsed).toEqual([
+      {
+        id: 'depth_p6',
+        name: 'DepthAnythingV2SmallF16P6.mlpackage',
+        display_name: 'DepthAnything v2 P6',
+        description: '6-bit palettized depth',
+        kind: 'ml_depth',
+        runtime: 'coreml',
+        target_dir: 'models',
+        default_sync: true,
+        size_bytes: 19_000_000,
+        installed: false,
+        state: 'downloading',
+        progress_pct: 100,
+        error: '',
+        recommended_config: {input_width: 518, input_height: 392},
+      },
+      {
+        id: 'field_2026',
+        name: '2026_rebuilt.glb',
+        display_name: '2026_rebuilt.glb',
+        description: '',
+        kind: 'field_3d',
+        runtime: '',
+        target_dir: 'fields',
+        default_sync: false,
+        size_bytes: 0,
+        installed: true,
+        state: 'installed',
+        progress_pct: 100,
+        error: '',
+      },
+    ]);
+  });
+
+  it('clamps and normalizes pose-validation & single-tag trust detector settings and preserves single_tag_rejected pose_trust', () => {
+    expect(clampMaxSingleTagAmbiguity(0)).toBe(0.01);
+    expect(clampMaxSingleTagAmbiguity(2.5)).toBe(1.0);
+    expect(clampMaxSingleTagAmbiguity(Number.NaN)).toBe(DEFAULT_MAX_SINGLE_TAG_AMBIGUITY);
+    expect(clampHighAmbiguityWarn(-0.2)).toBe(0.0);
+    expect(clampHighAmbiguityWarn(1.4)).toBe(1.0);
+    expect(clampHighAmbiguityWarn(Number.NaN)).toBe(DEFAULT_HIGH_AMBIGUITY_WARN);
+    expect(clampSingleTagTrustScale(0.01)).toBe(0.05);
+    expect(clampSingleTagTrustScale(3.0)).toBe(1.0);
+    expect(clampSingleTagTrustScale(Number.NaN)).toBe(DEFAULT_SINGLE_TAG_TRUST_SCALE);
+    expect(clampMaxTagRangeM(0.1)).toBe(0.5);
+    expect(clampMaxTagRangeM(99)).toBe(20.0);
+    expect(clampMaxTagRangeM(Number.NaN)).toBe(DEFAULT_MAX_TAG_RANGE_M);
+    expect(clampMaxReprojErrorPx(0.1)).toBe(0.5);
+    expect(clampMaxReprojErrorPx(100)).toBe(25.0);
+    expect(clampMaxReprojErrorPx(Number.NaN)).toBe(DEFAULT_MAX_REPROJ_ERROR_PX);
+
+    // Defaults fill cleanly when omitted
+    const defaulted = normalizeDetectorSettings({});
+    expect(defaulted.max_single_tag_ambiguity).toBe(DEFAULT_MAX_SINGLE_TAG_AMBIGUITY);
+    expect(defaulted.high_ambiguity_warning_threshold).toBe(DEFAULT_HIGH_AMBIGUITY_WARN);
+    expect(defaulted.reject_single_tag_poses).toBe(false);
+    expect(defaulted.single_tag_trust_scale).toBe(DEFAULT_SINGLE_TAG_TRUST_SCALE);
+    expect(defaulted.max_tag_range_m).toBe(DEFAULT_MAX_TAG_RANGE_M);
+    expect(defaulted.max_reproj_error_px).toBe(DEFAULT_MAX_REPROJ_ERROR_PX);
+
+    // Out-of-range values clamp defensively
+    const clamped = normalizeDetectorSettings({
+      max_single_tag_ambiguity: 5,
+      high_ambiguity_warning_threshold: -1,
+      reject_single_tag_poses: true,
+      single_tag_trust_scale: 0.001,
+      max_tag_range_m: 120,
+      max_reproj_error_px: 0.01,
+    });
+    expect(clamped.max_single_tag_ambiguity).toBe(1.0);
+    expect(clamped.high_ambiguity_warning_threshold).toBe(0.0);
+    expect(clamped.reject_single_tag_poses).toBe(true);
+    expect(clamped.single_tag_trust_scale).toBe(0.05);
+    expect(clamped.max_tag_range_m).toBe(20.0);
+    expect(clamped.max_reproj_error_px).toBe(0.5);
+
+    // VIS2 packet preserves pose_trust === 'single_tag_rejected'
+    const pkt = decodeVis2Packet(
+      encodeVis2Packet(
+        {
+          stable_key: 'cam-0',
+          status: 'ok',
+          os_fault: 'none',
+          calibrated_for_resolution: true,
+          frame_age_ms: 14,
+          result: {
+            sequence: 11,
+            calibrated_for_resolution: true,
+            frame_age_ms: 14,
+            is_single_tag: true,
+            pose_trust: 'single_tag_rejected',
+            high_ambiguity_warning: false,
+            pose: {valid: false, tag_count: 1, ambiguity_ratio: 0.06},
+            tags: [],
+            objects: [],
+          },
+        },
+        new Uint8Array(0),
+      ),
+    );
+    expect(pkt).not.toBeNull();
+    expect(pkt!.meta.result.pose_trust).toBe('single_tag_rejected');
+    expect(pkt!.meta.result.pose.valid).toBe(false);
+  });
+
+  it('normalizes FMS state, match recording config/status, match archive lists, and telemetry samples defensively', () => {
+    const fmsDef = normalizeFmsState(null);
+    expect(fmsDef.connected).toBe(false);
+    expect(fmsDef.match_type_label).toBe('None');
+
+    const cfgClamped = normalizeMatchRecordingConfig({
+      trigger_mode: 'bogus_mode',
+      target_fps: 200,
+      bitrate_kbps: 100,
+      max_dimension_px: 5000,
+      stop_grace_s: -10,
+      max_duration_s: 9999,
+      fragment_interval_s: 0.1,
+      max_disk_bytes: 1024,
+      record_telemetry: false,
+    });
+    expect(cfgClamped.trigger_mode).toBe('fms_match');
+    expect(cfgClamped.target_fps).toBe(60);
+    expect(cfgClamped.bitrate_kbps).toBe(500);
+    expect(cfgClamped.max_dimension_px).toBe(1920);
+    expect(cfgClamped.stop_grace_s).toBe(0);
+    expect(cfgClamped.max_duration_s).toBe(1800);
+    expect(cfgClamped.fragment_interval_s).toBe(0.5);
+    expect(cfgClamped.max_disk_bytes).toBe(64 * 1024 * 1024);
+    expect(cfgClamped.record_telemetry).toBe(false);
+
+    const status = normalizeMatchRecordingStatus({active: true, elapsed_s: -5, frames_written: 120.8});
+    expect(status.active).toBe(true);
+    expect(status.elapsed_s).toBe(0);
+    expect(status.frames_written).toBe(120);
+
+    const list = normalizeMatchListResponse({
+      matches: [
+        null,
+        {match_id: ''},
+        {
+          match_id: 'match_01',
+          label: '2026onwin Q1',
+          status: 'recovered',
+          duration_s: 42,
+          tracks: [{camera_key: 'cam0', filename: 'cam0.mp4', playable_in_browser: true}],
+        },
+      ],
+      disk_used_bytes: 5_000_000,
+      max_disk_bytes: 10 * 1024 * 1024 * 1024,
+      active_match_id: '',
+    });
+    expect(list.matches).toHaveLength(1);
+    expect(list.matches[0].status).toBe('recovered');
+    expect(list.matches[0].tracks[0].video_url).toBe('/api/matches/match_01/video/cam0.mp4');
+
+    // Unsorted and malformed telemetry samples are filtered and sorted ascending by t_s
+    const tele = normalizeMatchTelemetryResponse(
+      {
+        match_id: 'match_01',
+        samples: [
+          null,
+          {t_s: -1},
+          {t_s: 5.0, events: ['pose_lost'], cameras: [{key: 'c0', pose_trust: 'single_tag_rejected'}]},
+          {t_s: 1.0, events: ['high_ambiguity'], cameras: [{key: 'c0', pose_trust: 'bogus'}]},
+        ],
+      },
+      'fallback',
+    );
+    expect(tele.samples.map((s) => s.t_s)).toEqual([1.0, 5.0]);
+    expect(tele.samples[0].cameras[0].pose_trust).toBe('invalid');
+    expect(tele.samples[1].cameras[0].pose_trust).toBe('single_tag_rejected');
   });
 });

@@ -57,6 +57,53 @@ inline constexpr double kDefaultDisagreementThresholdDeg = 8.0;
 inline constexpr double kMaxDisagreementThresholdM = 20.0;
 inline constexpr double kMaxDisagreementThresholdDeg = 180.0;
 
+// FMS match video recording defaults and fail-closed validation bounds.
+inline constexpr double kMinMatchRecTargetFps = 5.0;
+inline constexpr double kMaxMatchRecTargetFps = 60.0;
+inline constexpr double kDefaultMatchRecTargetFps = 30.0;
+inline constexpr int kMinMatchRecBitrateKbps = 500;
+inline constexpr int kMaxMatchRecBitrateKbps = 12000;
+inline constexpr int kDefaultMatchRecBitrateKbps = 2500;
+inline constexpr int kMinMatchRecMaxDimensionPx = 320;
+inline constexpr int kMaxMatchRecMaxDimensionPx = 1920;
+inline constexpr int kDefaultMatchRecMaxDimensionPx = 1280;
+inline constexpr double kMinMatchRecStopGraceS = 0.0;
+inline constexpr double kMaxMatchRecStopGraceS = 60.0;
+inline constexpr double kDefaultMatchRecStopGraceS = 12.0;
+inline constexpr double kMinMatchRecMaxDurationS = 30.0;
+inline constexpr double kMaxMatchRecMaxDurationS = 1800.0;
+inline constexpr double kDefaultMatchRecMaxDurationS = 300.0;
+inline constexpr double kMinMatchRecFragmentIntervalS = 0.5;
+inline constexpr double kMaxMatchRecFragmentIntervalS = 5.0;
+inline constexpr double kDefaultMatchRecFragmentIntervalS = 2.0;
+inline constexpr uint64_t kMinMatchRecMaxDiskBytes =
+    64ULL * 1024ULL * 1024ULL;  // 64 MiB
+inline constexpr uint64_t kMaxMatchRecMaxDiskBytes =
+    512ULL * 1024ULL * 1024ULL * 1024ULL;  // 512 GiB
+inline constexpr uint64_t kDefaultMatchRecMaxDiskBytes =
+    10ULL * 1024ULL * 1024ULL * 1024ULL;  // 10 GiB = 10737418240 B
+
+inline bool IsValidMatchRecTriggerMode(std::string_view mode) noexcept {
+  return mode == "off" || mode == "fms_match" || mode == "fms_attached" ||
+         mode == "any_enabled";
+}
+
+struct MatchRecordingSettings {
+  // "off" | "fms_match" | "fms_attached" | "any_enabled"
+  std::string trigger_mode{"fms_match"};
+  double target_fps{kDefaultMatchRecTargetFps};
+  int bitrate_kbps{kDefaultMatchRecBitrateKbps};
+  int max_dimension_px{kDefaultMatchRecMaxDimensionPx};
+  double stop_grace_s{kDefaultMatchRecStopGraceS};
+  double max_duration_s{kDefaultMatchRecMaxDurationS};
+  double fragment_interval_s{kDefaultMatchRecFragmentIntervalS};
+  uint64_t max_disk_bytes{kDefaultMatchRecMaxDiskBytes};
+  bool record_telemetry{true};
+
+  bool operator==(const MatchRecordingSettings&) const = default;
+  nlohmann::json ToJson() const;
+};
+
 // Sentinel value indicating a calibration record has no recorded reprojection RMS.
 inline constexpr double kUnknownReprojErrorPx = -1.0;
 
@@ -154,6 +201,7 @@ struct VisionConfig {
   double disagreement_threshold_deg{kDefaultDisagreementThresholdDeg};
   std::string field_layout_path;
   Nt4Settings nt4{};
+  MatchRecordingSettings match_recording{};
   // Keyed strictly by CameraConfigEntry::stable_key.
   std::map<std::string, CameraConfigEntry> cameras;
 };
@@ -210,6 +258,14 @@ bool HasAnyEnabledStage(
 bool PipelineNeedsColorFrames(
     const std::vector<PipelineStageSpec>& specs) noexcept;
 
+// Resolves the effective AprilTag DetectorSettings by layering the active
+// enabled `apriltag` stage's config patch (if any) on top of `base`.
+DetectorSettings EffectiveAprilTagDetectorSettings(
+    const DetectorSettings& base,
+    const std::vector<PipelineStageSpec>& stages);
+DetectorSettings EffectiveAprilTagDetectorSettings(
+    const CameraConfigEntry& entry);
+
 // Validates that a CameraModel has physically plausible focal lengths and
 // principal point, does not fold inside the image/FOV, and passes unproject +
 // reproject round-trip checks. Used by both CalibrationSession and calibration
@@ -258,6 +314,10 @@ bool IsValidNt4TopicPath(std::string_view topic) noexcept;
 
 bool Nt4SettingsFromJson(const nlohmann::json& j, Nt4Settings* out,
                          std::string* error = nullptr);
+
+bool MatchRecordingSettingsFromJson(const nlohmann::json& j,
+                                    MatchRecordingSettings* out,
+                                    std::string* error = nullptr);
 
 // Full configuration serialization, validated import, and atomic persistence.
 nlohmann::json ExportJson(const VisionConfig& config);

@@ -1139,4 +1139,106 @@ ModelUploadResult SaveUploadedModel(
   return result;
 }
 
+ModelUploadResult InstallStagedModelBundleDirectory(
+    const std::filesystem::path& models_dir,
+    std::string_view bundle_name,
+    const std::filesystem::path& staged_bundle_dir,
+    ModelCommitGateFn commit_gate) {
+  ModelUploadResult result;
+
+  if (models_dir.empty()) {
+    result.status = ModelUploadStatus::kIoError;
+    result.error = "models directory is not configured";
+    return result;
+  }
+  // Validate bundle_name with the same strict basename rules as uploads, and
+  // require a supported bundle directory extension (.mlpackage / .mlmodelc).
+  ValidatedUploadSpec spec;
+  if (!ValidateUploadFilename(std::string(bundle_name) + ".zip", &spec,
+                              &result.error) ||
+      spec.kind != UploadKind::kZippedBundle) {
+    result.status = ModelUploadStatus::kInvalidRequest;
+    if (result.error.empty()) {
+      result.error = "bundle name must have a .mlpackage or .mlmodelc extension";
+    }
+    return result;
+  }
+
+  struct stat stage_st {};
+  if (::lstat(staged_bundle_dir.c_str(), &stage_st) != 0 ||
+      S_ISLNK(stage_st.st_mode) || !S_ISDIR(stage_st.st_mode)) {
+    result.status = ModelUploadStatus::kInvalidRequest;
+    result.error = "staged model bundle path is not a regular directory";
+    return result;
+  }
+
+  if (!AuditExtractedTree(staged_bundle_dir, &result.status, &result.error)) {
+    return result;
+  }
+
+  std::error_code ec;
+  std::filesystem::create_directories(models_dir, ec);
+  if (ec) {
+    result.status = ModelUploadStatus::kIoError;
+    result.error = "failed creating models directory: " + ec.message();
+    return result;
+  }
+  const std::filesystem::path canon_models_dir =
+      std::filesystem::weakly_canonical(models_dir, ec);
+  if (ec || canon_models_dir.empty()) {
+    result.status = ModelUploadStatus::kIoError;
+    result.error = "failed resolving models directory: " + ec.message();
+    return result;
+  }
+
+  const std::filesystem::path final_path = canon_models_dir / spec.target_name;
+  if (!IsPathStrictlyInsideDir(final_path, canon_models_dir)) {
+    result.status = ModelUploadStatus::kInvalidRequest;
+    result.error = "target model path escapes models directory";
+    return result;
+  }
+
+  std::filesystem::path backup_to_remove;
+  auto do_commit = [&]() -> bool {
+    return AtomicReplaceBundleDirectory(canon_models_dir, staged_bundle_dir,
+                                        final_path, &backup_to_remove,
+                                        &result.status, &result.error);
+  };
+
+  bool committed = false;
+  if (commit_gate) {
+    bool ran_commit = false;
+    bool commit_ok = false;
+    const bool gate_ok = commit_gate([&]() -> bool {
+      ran_commit = true;
+      commit_ok = do_commit();
+      return commit_ok;
+    });
+    if (!ran_commit) {
+      result.status = ModelUploadStatus::kAborted;
+      result.error = "model install aborted before commit";
+      return result;
+    }
+    committed = gate_ok && commit_ok;
+  } else {
+    committed = do_commit();
+  }
+  if (!committed) {
+    return result;
+  }
+
+  if (!backup_to_remove.empty()) {
+    std::filesystem::remove_all(backup_to_remove, ec);
+  }
+  FsyncDirectoryBestEffort(canon_models_dir);
+
+  if (!InspectModelEntry(canon_models_dir, spec.target_name, &result.model)) {
+    result.status = ModelUploadStatus::kIoError;
+    result.error = "failed inspecting installed model bundle";
+    return result;
+  }
+  result.status = ModelUploadStatus::kOk;
+  return result;
+}
+
 }  // namespace vision::server

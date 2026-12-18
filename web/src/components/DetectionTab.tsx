@@ -2,26 +2,52 @@ import {memo, useId, useState} from 'react';
 import {
   clampCpuThreads,
   clampDecisionMargin,
+  clampHighAmbiguityWarn,
   clampMaxHamming,
+  clampMaxReprojErrorPx,
+  clampMaxSingleTagAmbiguity,
+  clampMaxTagRangeM,
   clampMinTagPx,
   clampQuadDecimate,
   clampQuadSigmaPx,
+  clampSingleTagTrustScale,
+  DEFAULT_HIGH_AMBIGUITY_WARN,
+  DEFAULT_MAX_REPROJ_ERROR_PX,
+  DEFAULT_MAX_SINGLE_TAG_AMBIGUITY,
+  DEFAULT_MAX_TAG_RANGE_M,
+  DEFAULT_SINGLE_TAG_TRUST_SCALE,
+  HIGH_AMBIGUITY_WARN_STEP,
   MAX_CPU_THREADS,
   MAX_DECISION_MARGIN,
   MAX_HAMMING_BITS,
+  MAX_HIGH_AMBIGUITY_WARN,
+  MAX_MAX_REPROJ_ERROR_PX,
+  MAX_MAX_TAG_RANGE_M,
   MAX_QUAD_DECIMATE,
   MAX_QUAD_SIGMA_PX,
+  MAX_REPROJ_ERROR_STEP_PX,
+  MAX_SINGLE_TAG_AMBIGUITY,
+  MAX_SINGLE_TAG_TRUST_SCALE,
+  MAX_TAG_RANGE_STEP_M,
   MAX_TAG_SIZE_PX,
   MIN_CPU_THREADS,
   MIN_DECISION_MARGIN,
   MIN_HAMMING_BITS,
+  MIN_HIGH_AMBIGUITY_WARN,
+  MIN_MAX_REPROJ_ERROR_PX,
+  MIN_MAX_TAG_RANGE_M,
   MIN_QUAD_DECIMATE,
   MIN_QUAD_SIGMA_PX,
+  MIN_SINGLE_TAG_AMBIGUITY,
+  MIN_SINGLE_TAG_TRUST_SCALE,
   MIN_TAG_SIZE_PX,
   QUAD_DECIMATE_STEP,
   QUAD_SIGMA_STEP_PX,
+  SINGLE_TAG_AMBIGUITY_STEP,
+  SINGLE_TAG_TRUST_SCALE_STEP,
   type CameraConfigPatch,
   type CameraState,
+  type DetectorSettings,
 } from '../types';
 import {CommittedRangeSlider} from './CommittedRangeSlider';
 import {IconAlertTriangle} from './Icons';
@@ -79,6 +105,27 @@ const TAG_FAMILIES = [
   {value: 'tagStandard41h12', label: 'tagStandard41h12'},
 ];
 
+const PERCENT_SCALE = 100;
+
+/**
+ * Builds the detector patch when committing a new Max Single-Tag Ambiguity limit,
+ * keeping the warning threshold <= the rejection threshold in the same atomic patch.
+ */
+export function buildMaxSingleTagAmbiguityPatch(
+  nextMaxAmbiguity: number,
+  currentWarnThreshold: number,
+): Partial<DetectorSettings> {
+  const clampedMax = clampMaxSingleTagAmbiguity(nextMaxAmbiguity);
+  const clampedWarn = clampHighAmbiguityWarn(currentWarnThreshold);
+  if (clampedMax < clampedWarn) {
+    return {
+      max_single_tag_ambiguity: clampedMax,
+      high_ambiguity_warning_threshold: clampHighAmbiguityWarn(clampedMax),
+    };
+  }
+  return {max_single_tag_ambiguity: clampedMax};
+}
+
 export const DetectionTab = memo(function DetectionTab({
   camera,
   disabled,
@@ -91,6 +138,12 @@ export const DetectionTab = memo(function DetectionTab({
   const hammingId = useId();
   const edgeId = useId();
   const photoId = useId();
+  const rejectSingleTagId = useId();
+  const maxSingleTagAmbId = useId();
+  const highAmbWarnId = useId();
+  const singleTagTrustScaleId = useId();
+  const maxTagRangeId = useId();
+  const maxReprojErrorId = useId();
   const gpuPipelineId = useId();
   const gpuRoiId = useId();
   const minTagPxId = useId();
@@ -100,6 +153,16 @@ export const DetectionTab = memo(function DetectionTab({
 
   const [busy, setBusy] = useState(false);
   const det = camera.detector;
+  const maxSingleTagAmb =
+    det.max_single_tag_ambiguity ?? DEFAULT_MAX_SINGLE_TAG_AMBIGUITY;
+  const highAmbWarn =
+    det.high_ambiguity_warning_threshold ?? DEFAULT_HIGH_AMBIGUITY_WARN;
+  const rejectSingleTag = Boolean(det.reject_single_tag_poses);
+  const singleTagTrustScale =
+    det.single_tag_trust_scale ?? DEFAULT_SINGLE_TAG_TRUST_SCALE;
+  const maxTagRangeM = det.max_tag_range_m ?? DEFAULT_MAX_TAG_RANGE_M;
+  const maxReprojErrorPx =
+    det.max_reproj_error_px ?? DEFAULT_MAX_REPROJ_ERROR_PX;
 
   async function patchDet(partial: Partial<CameraState['detector']>): Promise<boolean> {
     setBusy(true);
@@ -273,6 +336,122 @@ export const DetectionTab = memo(function DetectionTab({
               ?
             </span>
           </label>
+        </div>
+      </fieldset>
+
+      <fieldset className="fieldset-box">
+        <legend>Pose Validation &amp; Single-Tag Trust</legend>
+
+        <div className="stack-sm">
+          <label className="check-label" htmlFor={rejectSingleTagId}>
+            <input
+              id={rejectSingleTagId}
+              name="reject_single_tag_poses"
+              type="checkbox"
+              checked={rejectSingleTag}
+              disabled={disabled || busy}
+              onChange={(e) =>
+                void patchDet({reject_single_tag_poses: e.target.checked})
+              }
+            />
+            <span>Reject Single-Tag Poses</span>
+            <span
+              className="label-help-tip"
+              title="Require 2+ visible AprilTags for pose output; single-tag frames are marked SINGLE-TAG REJECTED."
+              aria-label="Require 2+ visible AprilTags for pose output; single-tag frames are marked SINGLE-TAG REJECTED."
+            >
+              ?
+            </span>
+          </label>
+
+          <CommittedRangeSlider
+            id={maxSingleTagAmbId}
+            name="max_single_tag_ambiguity"
+            label="Max Single-Tag Ambiguity"
+            helpTip={`Maximum single-tag IPPE pose ambiguity ratio accepted before rejecting the pose (${MIN_SINGLE_TAG_AMBIGUITY.toFixed(2)}–${MAX_SINGLE_TAG_AMBIGUITY.toFixed(2)}; default ${DEFAULT_MAX_SINGLE_TAG_AMBIGUITY.toFixed(2)}).`}
+            hint={`${MIN_SINGLE_TAG_AMBIGUITY.toFixed(2)}–${MAX_SINGLE_TAG_AMBIGUITY.toFixed(2)} · default ${DEFAULT_MAX_SINGLE_TAG_AMBIGUITY.toFixed(2)}`}
+            min={MIN_SINGLE_TAG_AMBIGUITY}
+            max={MAX_SINGLE_TAG_AMBIGUITY}
+            step={SINGLE_TAG_AMBIGUITY_STEP}
+            value={maxSingleTagAmb}
+            resetKey={camera.stable_key}
+            normalize={clampMaxSingleTagAmbiguity}
+            formatValue={(v) => v.toFixed(2)}
+            disabled={disabled}
+            onCommit={(val) =>
+              patchDet(buildMaxSingleTagAmbiguityPatch(val, highAmbWarn))
+            }
+          />
+
+          <CommittedRangeSlider
+            id={highAmbWarnId}
+            name="high_ambiguity_warning_threshold"
+            label="Ambiguity Warning Threshold"
+            helpTip={`IPPE ambiguity ratio above which a high-ambiguity warning is raised before rejection (${MIN_HIGH_AMBIGUITY_WARN.toFixed(2)}–${MAX_HIGH_AMBIGUITY_WARN.toFixed(2)}; default ${DEFAULT_HIGH_AMBIGUITY_WARN.toFixed(2)}).`}
+            hint={`${MIN_HIGH_AMBIGUITY_WARN.toFixed(2)}–${MAX_HIGH_AMBIGUITY_WARN.toFixed(2)} · default ${DEFAULT_HIGH_AMBIGUITY_WARN.toFixed(2)}`}
+            min={MIN_HIGH_AMBIGUITY_WARN}
+            max={MAX_HIGH_AMBIGUITY_WARN}
+            step={HIGH_AMBIGUITY_WARN_STEP}
+            value={highAmbWarn}
+            resetKey={camera.stable_key}
+            normalize={clampHighAmbiguityWarn}
+            formatValue={(v) => v.toFixed(2)}
+            disabled={disabled}
+            onCommit={(val) =>
+              patchDet({high_ambiguity_warning_threshold: val})
+            }
+          />
+
+          <CommittedRangeSlider
+            id={singleTagTrustScaleId}
+            name="single_tag_trust_scale"
+            label="Single-Tag Fusion Weight"
+            helpTip={`Relative multi-camera fusion weight applied to single-tag poses versus multi-tag cameras (${Math.round(MIN_SINGLE_TAG_TRUST_SCALE * PERCENT_SCALE)}%–${Math.round(MAX_SINGLE_TAG_TRUST_SCALE * PERCENT_SCALE)}%; default ${Math.round(DEFAULT_SINGLE_TAG_TRUST_SCALE * PERCENT_SCALE)}%).`}
+            hint={`${Math.round(MIN_SINGLE_TAG_TRUST_SCALE * PERCENT_SCALE)}%–${Math.round(MAX_SINGLE_TAG_TRUST_SCALE * PERCENT_SCALE)}% · default ${Math.round(DEFAULT_SINGLE_TAG_TRUST_SCALE * PERCENT_SCALE)}%`}
+            min={MIN_SINGLE_TAG_TRUST_SCALE}
+            max={MAX_SINGLE_TAG_TRUST_SCALE}
+            step={SINGLE_TAG_TRUST_SCALE_STEP}
+            value={singleTagTrustScale}
+            resetKey={camera.stable_key}
+            normalize={clampSingleTagTrustScale}
+            formatValue={(v) => `${Math.round(v * PERCENT_SCALE)}%`}
+            disabled={disabled || rejectSingleTag}
+            onCommit={(val) => patchDet({single_tag_trust_scale: val})}
+          />
+
+          <CommittedRangeSlider
+            id={maxTagRangeId}
+            name="max_tag_range_m"
+            label="Max Tag Range"
+            helpTip={`Rejects AprilTags detected farther than this distance from the camera (${MIN_MAX_TAG_RANGE_M.toFixed(1)}–${MAX_MAX_TAG_RANGE_M.toFixed(1)} m; default ${DEFAULT_MAX_TAG_RANGE_M.toFixed(1)} m).`}
+            hint={`${MIN_MAX_TAG_RANGE_M.toFixed(1)}–${MAX_MAX_TAG_RANGE_M.toFixed(1)} m · default ${DEFAULT_MAX_TAG_RANGE_M.toFixed(1)} m`}
+            min={MIN_MAX_TAG_RANGE_M}
+            max={MAX_MAX_TAG_RANGE_M}
+            step={MAX_TAG_RANGE_STEP_M}
+            value={maxTagRangeM}
+            resetKey={camera.stable_key}
+            normalize={clampMaxTagRangeM}
+            formatValue={(v) => `${v.toFixed(1)} m`}
+            disabled={disabled}
+            onCommit={(val) => patchDet({max_tag_range_m: val})}
+          />
+
+          <CommittedRangeSlider
+            id={maxReprojErrorId}
+            name="max_reproj_error_px"
+            label="Max Reprojection Error"
+            helpTip={`Rejects tag poses whose PnP corner reprojection error exceeds this pixel threshold (${MIN_MAX_REPROJ_ERROR_PX.toFixed(1)}–${MAX_MAX_REPROJ_ERROR_PX.toFixed(1)} px; default ${DEFAULT_MAX_REPROJ_ERROR_PX.toFixed(1)} px).`}
+            hint={`${MIN_MAX_REPROJ_ERROR_PX.toFixed(1)}–${MAX_MAX_REPROJ_ERROR_PX.toFixed(1)} px · default ${DEFAULT_MAX_REPROJ_ERROR_PX.toFixed(1)} px`}
+            min={MIN_MAX_REPROJ_ERROR_PX}
+            max={MAX_MAX_REPROJ_ERROR_PX}
+            step={MAX_REPROJ_ERROR_STEP_PX}
+            value={maxReprojErrorPx}
+            resetKey={camera.stable_key}
+            normalize={clampMaxReprojErrorPx}
+            formatValue={(v) => `${v.toFixed(1)} px`}
+            disabled={disabled}
+            onCommit={(val) => patchDet({max_reproj_error_px: val})}
+          />
         </div>
       </fieldset>
 

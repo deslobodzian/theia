@@ -102,12 +102,38 @@ export const MAX_QUAD_SIGMA_PX = 5;
 export const QUAD_SIGMA_STEP_PX = 0.1;
 export const MIN_CPU_THREADS = 1;
 export const MAX_CPU_THREADS = 16;
+export const DEFAULT_CPU_THREADS = 4;
 export const MIN_HAMMING_BITS = 0;
 export const MAX_HAMMING_BITS = 3;
+export const DEFAULT_MAX_HAMMING = 1;
 export const MIN_DECISION_MARGIN = 0;
 export const MAX_DECISION_MARGIN = 200;
+export const DEFAULT_MIN_DECISION_MARGIN = 20;
 export const MIN_TAG_SIZE_PX = 6;
 export const MAX_TAG_SIZE_PX = 200;
+export const DEFAULT_MIN_TAG_PX = 10;
+
+// AprilTag pose-validation & single-tag trust bounds (matches core/detector.hpp).
+export const MIN_SINGLE_TAG_AMBIGUITY = 0.01; // Lowest configurable IPPE ambiguity ceiling
+export const MAX_SINGLE_TAG_AMBIGUITY = 1.0; // Upper ambiguity ratio bound
+export const DEFAULT_MAX_SINGLE_TAG_AMBIGUITY = 0.25; // Rejects ambiguous single-tag solutions above 0.25
+export const SINGLE_TAG_AMBIGUITY_STEP = 0.01;
+export const MIN_HIGH_AMBIGUITY_WARN = 0.0; // Warn threshold lower bound
+export const MAX_HIGH_AMBIGUITY_WARN = 1.0; // Warn threshold upper bound
+export const DEFAULT_HIGH_AMBIGUITY_WARN = 0.15; // Warns before hitting 0.25 rejection threshold
+export const HIGH_AMBIGUITY_WARN_STEP = 0.01;
+export const MIN_SINGLE_TAG_TRUST_SCALE = 0.05; // Minimum multi-camera fusion weight for single-tag poses (5%)
+export const MAX_SINGLE_TAG_TRUST_SCALE = 1.0; // Full multi-camera fusion weight (100%)
+export const DEFAULT_SINGLE_TAG_TRUST_SCALE = 0.35; // Default single-tag fusion weight (35%)
+export const SINGLE_TAG_TRUST_SCALE_STEP = 0.05;
+export const MIN_MAX_TAG_RANGE_M = 0.5; // Closest tag range cutoff (0.5 m)
+export const MAX_MAX_TAG_RANGE_M = 20.0; // Farthest tag range cutoff (20.0 m; full FRC field diagonal)
+export const DEFAULT_MAX_TAG_RANGE_M = 8.0; // Default tag range cutoff (8.0 m)
+export const MAX_TAG_RANGE_STEP_M = 0.5;
+export const MIN_MAX_REPROJ_ERROR_PX = 0.5; // Tightest tag reprojection error gate (0.5 px)
+export const MAX_MAX_REPROJ_ERROR_PX = 25.0; // Loosest tag reprojection error gate (25.0 px)
+export const DEFAULT_MAX_REPROJ_ERROR_PX = 3.5; // Default tag reprojection error gate (3.5 px)
+export const MAX_REPROJ_ERROR_STEP_PX = 0.5;
 
 // ML object detection, monocular depth, async lane, and upload bounds
 // (matches core/ml_backend.hpp, core/pipeline_stage.hpp, and server/model_store.hpp).
@@ -131,6 +157,8 @@ export const MAX_STAGE_TARGET_FPS = 240; // Upper cap matching core/detector.hpp
 export const DEFAULT_ASYNC_ML_TARGET_FPS = 15; // Balanced ANE/GPU budget for async ML & depth stages
 export const MAX_MODEL_UPLOAD_BYTES = 256 * 1024 * 1024; // 256 MiB ML model upload cap
 export const MAX_FIELD_MESH_UPLOAD_BYTES = 128 * 1024 * 1024; // 128 MiB .glb CAD upload cap (matches server/field_mesh_store.hpp)
+export const MIN_CATALOG_PROGRESS_PCT = 0; // Download progress lower bound (%)
+export const MAX_CATALOG_PROGRESS_PCT = 100; // Download progress upper bound (%)
 
 // Color blob detector defaults & channel bounds (matches core/backends/color_blob_stage.hpp).
 export const MIN_HSV_HUE_DEG = 0;
@@ -188,6 +216,35 @@ export const SLAM_CELL_MAX_ENCODED = 255;
 export const SLAM_LOCAL_GRID_SPAN_M = 8.0; // Local camera-frame grid extent (8 m x 8 m)
 export const SLAM_POLL_INTERVAL_MS = 250; // ~4 Hz grid/cloud polling while Field & Fusion is active
 
+// FMS Match Video Recorder settings bounds & defaults (matches core/persistence.hpp MatchRecordingSettings).
+export const BYTES_PER_KIB = 1024;
+export const BYTES_PER_MIB = 1024 * BYTES_PER_KIB;
+export const BYTES_PER_GIB = 1024 * BYTES_PER_MIB;
+export const MATCH_REC_MIN_TARGET_FPS = 5.0; // Lower recording framerate cap (fps)
+export const MATCH_REC_MAX_TARGET_FPS = 60.0; // Upper recording framerate cap (fps)
+export const MATCH_REC_DEFAULT_TARGET_FPS = 30.0; // Balanced 30 fps match recording
+export const MATCH_REC_MIN_BITRATE_KBPS = 500; // Minimum H.264 target bitrate (kbps)
+export const MATCH_REC_MAX_BITRATE_KBPS = 12000; // Maximum H.264 target bitrate (kbps)
+export const MATCH_REC_DEFAULT_BITRATE_KBPS = 2500; // Default 2.5 Mbps per camera track
+export const MATCH_REC_MIN_DIMENSION_PX = 320; // Minimum scaled video edge (px)
+export const MATCH_REC_MAX_DIMENSION_PX = 1920; // Maximum scaled video edge (px)
+export const MATCH_REC_DEFAULT_DIMENSION_PX = 1280; // Default 720p/1280px cap
+export const MATCH_REC_MIN_STOP_GRACE_S = 0.0; // Immediate stop on disable
+export const MATCH_REC_MAX_STOP_GRACE_S = 60.0; // Maximum Auto->Teleop/post-match grace window (s)
+export const MATCH_REC_DEFAULT_STOP_GRACE_S = 12.0; // Bridges Auto->Teleop disable gap + post-buzzer
+export const MATCH_REC_MIN_MAX_DURATION_S = 30.0; // Minimum safety duration cap (s)
+export const MATCH_REC_MAX_MAX_DURATION_S = 1800.0; // Maximum 30-minute single-session cap (s)
+export const MATCH_REC_DEFAULT_MAX_DURATION_S = 300.0; // Default 5-minute safety cap
+export const MATCH_REC_MIN_FRAGMENT_INTERVAL_S = 0.5; // Minimum fMP4 moof flush interval (s)
+export const MATCH_REC_MAX_FRAGMENT_INTERVAL_S = 5.0; // Maximum fMP4 moof flush interval (s)
+export const MATCH_REC_DEFAULT_FRAGMENT_INTERVAL_S = 2.0; // Default 2 s power-cut-safe fragment flush
+export const MATCH_REC_MIN_DISK_BYTES = 64 * BYTES_PER_MIB; // 64 MiB minimum FIFO disk quota
+export const MATCH_REC_MAX_DISK_BYTES = 512 * BYTES_PER_GIB; // 512 GiB maximum FIFO disk quota
+export const MATCH_REC_DEFAULT_DISK_BYTES = 10 * BYTES_PER_GIB; // 10 GiB default FIFO disk quota
+export const MATCH_REC_MIN_DISK_GIB = MATCH_REC_MIN_DISK_BYTES / BYTES_PER_GIB;
+export const MATCH_REC_MAX_DISK_GIB = MATCH_REC_MAX_DISK_BYTES / BYTES_PER_GIB;
+export const MATCH_REC_DEFAULT_DISK_GIB = MATCH_REC_DEFAULT_DISK_BYTES / BYTES_PER_GIB;
+
 // Default thumbnail & fallback stream dimensions.
 export const DEFAULT_THUMB_WIDTH_PX = 320;
 export const DEFAULT_THUMB_HEIGHT_PX = 180;
@@ -237,6 +294,7 @@ export type CameraOsFault =
 export type PoseTrust =
   | 'multi_tag'
   | 'single_tag_low_trust'
+  | 'single_tag_rejected'
   | 'high_ambiguity'
   | 'uncalibrated'
   | 'no_apriltag'
@@ -338,7 +396,7 @@ export interface FieldMeshEntry {
 
 export interface Field3dState {
   fields_dir: string;
-  /** Active `.glb` filename inside `fields_dir`, or `""` for built-in procedural 3D FRC field. */
+  /** Active `.glb` filename inside `fields_dir`, or `""` when no 3D field model is active. */
   active_mesh: string;
   metal_renderer_available: boolean;
   meshes: FieldMeshEntry[];
@@ -347,6 +405,42 @@ export interface Field3dState {
 export interface FieldMeshUploadResponse {
   mesh: FieldMeshEntry;
   field_3d: Field3dState;
+}
+
+export type CatalogAssetKind = 'ml_depth' | 'ml_object' | 'field_3d' | string;
+export type CatalogAssetTargetDir = 'models' | 'fields' | string;
+export type CatalogAssetState = 'installed' | 'not_installed' | 'downloading' | 'error';
+
+export interface CatalogAssetStatus {
+  id: string;
+  name: string;
+  display_name: string;
+  description: string;
+  kind: CatalogAssetKind;
+  runtime: string;
+  target_dir: CatalogAssetTargetDir;
+  default_sync: boolean;
+  size_bytes: number;
+  installed: boolean;
+  state: CatalogAssetState;
+  progress_pct: number;
+  error: string;
+  recommended_config?: Record<string, unknown>;
+}
+
+export interface CatalogListResponse {
+  assets: CatalogAssetStatus[];
+}
+
+export interface CatalogDownloadRequest {
+  id?: string;
+  sync_defaults?: boolean;
+}
+
+export interface CatalogDownloadResponse {
+  accepted: boolean;
+  asset?: CatalogAssetStatus;
+  assets: CatalogAssetStatus[];
 }
 
 export type SlamFrameMode = 'field' | 'local_camera' | 'inactive';
@@ -855,6 +949,18 @@ export interface DetectorSettings {
   min_tag_px: number;
   gpu_pipeline_mode: string;
   gpu_roi_mode: string;
+  /** Maximum single-tag IPPE ambiguity ratio accepted before rejection (0.01–1.0, default 0.25). */
+  max_single_tag_ambiguity?: number;
+  /** Ambiguity ratio above which a high-ambiguity warning is raised (0.0–1.0, default 0.15). */
+  high_ambiguity_warning_threshold?: number;
+  /** Require 2+ visible AprilTags for pose output; single-tag frames become 'single_tag_rejected'. */
+  reject_single_tag_poses?: boolean;
+  /** Relative multi-camera fusion weight applied to single-tag poses (0.05–1.0, default 0.35). */
+  single_tag_trust_scale?: number;
+  /** Maximum tag observation distance in meters (0.5–20.0 m, default 8.0 m). */
+  max_tag_range_m?: number;
+  /** Maximum PnP corner reprojection error in pixels (0.5–25.0 px, default 3.5 px). */
+  max_reproj_error_px?: number;
 }
 
 export interface CameraState {
@@ -1162,6 +1268,212 @@ export interface RecordingSummary {
 
 export type RecordingState = RecordingSummary;
 
+export type MatchRecordingTriggerMode =
+  | 'off'
+  | 'fms_match'
+  | 'fms_attached'
+  | 'any_enabled';
+
+export type MatchStatus = 'recording' | 'complete' | 'recovered';
+
+export interface FmsState {
+  connected: boolean;
+  control_word: number;
+  enabled: boolean;
+  autonomous: boolean;
+  test_mode: boolean;
+  e_stopped: boolean;
+  fms_attached: boolean;
+  ds_attached: boolean;
+  event_name: string;
+  match_type: number;
+  match_type_label: string;
+  match_number: number;
+  replay_number: number;
+  is_red_alliance: boolean;
+  match_label: string;
+}
+
+export interface MatchRecordingConfig {
+  trigger_mode: MatchRecordingTriggerMode;
+  target_fps: number;
+  bitrate_kbps: number;
+  max_dimension_px: number;
+  stop_grace_s: number;
+  max_duration_s: number;
+  fragment_interval_s: number;
+  max_disk_bytes: number;
+  record_telemetry: boolean;
+}
+
+export type MatchRecordingConfigPatch = Partial<MatchRecordingConfig>;
+
+export interface MatchRecordingStatus {
+  config: MatchRecordingConfig;
+  active: boolean;
+  active_match_id: string;
+  active_match_label: string;
+  trigger_reason: string;
+  elapsed_s: number;
+  grace_remaining_s: number;
+  frames_written: number;
+  frames_dropped: number;
+  bytes_written: number;
+  disk_used_bytes: number;
+  match_count: number;
+  encoder_backend: string;
+  supported: boolean;
+  last_error: string;
+}
+
+export interface MatchEventCounts {
+  high_ambiguity: number;
+  single_tag_rejected: number;
+  disagreement: number;
+  pose_lost: number;
+}
+
+export interface MatchTrackManifest {
+  camera_key: string;
+  camera_name: string;
+  filename: string;
+  video_url: string;
+  width: number;
+  height: number;
+  fps: number;
+  frames_written: number;
+  frames_dropped: number;
+  bytes_written: number;
+  codec: string;
+  mime_type: string;
+  playable_in_browser: boolean;
+}
+
+export interface MatchManifest {
+  match_id: string;
+  label: string;
+  status: MatchStatus;
+  trigger_reason: string;
+  started_utc: string;
+  ended_utc: string;
+  duration_s: number;
+  total_bytes: number;
+  target_fps: number;
+  bitrate_kbps: number;
+  fragment_interval_s: number;
+  fms: FmsState;
+  has_telemetry: boolean;
+  telemetry_samples: number;
+  event_counts: MatchEventCounts;
+  tracks: MatchTrackManifest[];
+}
+
+export interface MatchListResponse {
+  matches: MatchManifest[];
+  disk_used_bytes: number;
+  max_disk_bytes: number;
+  active_match_id: string;
+}
+
+export interface MatchStartStopResponse {
+  ok: boolean;
+  match?: MatchManifest;
+  match_recording?: MatchRecordingStatus;
+}
+
+export interface MatchDeleteResponse {
+  ok: boolean;
+  deleted: string;
+}
+
+export interface MatchTelemetryCameraSample {
+  key: string;
+  name: string;
+  valid: boolean;
+  pose_trust: PoseTrust;
+  tag_count: number;
+  tag_ids: number[];
+  ambiguity: number;
+  reproj_error_px: number;
+  fps: number;
+  high_ambiguity_warning: boolean;
+}
+
+export interface MatchTelemetrySample {
+  t_s: number;
+  fms: {
+    enabled: boolean;
+    autonomous: boolean;
+    fms_attached: boolean;
+    e_stopped: boolean;
+  };
+  fusion: {
+    valid: boolean;
+    x_m: number;
+    y_m: number;
+    yaw_deg: number;
+    tag_count: number;
+    max_disagreement_m: number;
+    disagreement_alert: boolean;
+    contributing_cameras: string[];
+  };
+  cameras: MatchTelemetryCameraSample[];
+  events: string[];
+}
+
+export interface MatchTelemetryResponse {
+  match_id: string;
+  samples: MatchTelemetrySample[];
+}
+
+export const DEFAULT_FMS_STATE: FmsState = {
+  connected: false,
+  control_word: 0,
+  enabled: false,
+  autonomous: false,
+  test_mode: false,
+  e_stopped: false,
+  fms_attached: false,
+  ds_attached: false,
+  event_name: '',
+  match_type: 0,
+  match_type_label: 'None',
+  match_number: 0,
+  replay_number: 0,
+  is_red_alliance: false,
+  match_label: '',
+};
+
+export const DEFAULT_MATCH_RECORDING_CONFIG: MatchRecordingConfig = {
+  trigger_mode: 'fms_match',
+  target_fps: MATCH_REC_DEFAULT_TARGET_FPS,
+  bitrate_kbps: MATCH_REC_DEFAULT_BITRATE_KBPS,
+  max_dimension_px: MATCH_REC_DEFAULT_DIMENSION_PX,
+  stop_grace_s: MATCH_REC_DEFAULT_STOP_GRACE_S,
+  max_duration_s: MATCH_REC_DEFAULT_MAX_DURATION_S,
+  fragment_interval_s: MATCH_REC_DEFAULT_FRAGMENT_INTERVAL_S,
+  max_disk_bytes: MATCH_REC_DEFAULT_DISK_BYTES,
+  record_telemetry: true,
+};
+
+export const DEFAULT_MATCH_RECORDING_STATUS: MatchRecordingStatus = {
+  config: {...DEFAULT_MATCH_RECORDING_CONFIG},
+  active: false,
+  active_match_id: '',
+  active_match_label: '',
+  trigger_reason: '',
+  elapsed_s: 0,
+  grace_remaining_s: 0,
+  frames_written: 0,
+  frames_dropped: 0,
+  bytes_written: 0,
+  disk_used_bytes: 0,
+  match_count: 0,
+  encoder_backend: 'h264_fmp4',
+  supported: true,
+  last_error: '',
+};
+
 export interface DeviceDescriptor {
   id: string;
   name: string;
@@ -1196,8 +1508,11 @@ export interface AppSnapshot {
   fusion: FusionState;
   devices: DeviceDescriptor[];
   recording: RecordingSummary;
+  fms?: FmsState;
+  match_recording?: MatchRecordingStatus;
   ml_capabilities?: MlCapabilities;
   field_3d?: Field3dState;
+  asset_catalog?: CatalogAssetStatus[];
   slam?: SlamSummary;
   cameras: CameraState[];
 }
@@ -1440,6 +1755,31 @@ export function clampMinTagPx(value: number): number {
   return clampToBounds(Math.round(value), MIN_TAG_SIZE_PX, MAX_TAG_SIZE_PX);
 }
 
+export function clampMaxSingleTagAmbiguity(value: number): number {
+  if (Number.isNaN(value)) return DEFAULT_MAX_SINGLE_TAG_AMBIGUITY;
+  return clampToBounds(value, MIN_SINGLE_TAG_AMBIGUITY, MAX_SINGLE_TAG_AMBIGUITY);
+}
+
+export function clampHighAmbiguityWarn(value: number): number {
+  if (Number.isNaN(value)) return DEFAULT_HIGH_AMBIGUITY_WARN;
+  return clampToBounds(value, MIN_HIGH_AMBIGUITY_WARN, MAX_HIGH_AMBIGUITY_WARN);
+}
+
+export function clampSingleTagTrustScale(value: number): number {
+  if (Number.isNaN(value)) return DEFAULT_SINGLE_TAG_TRUST_SCALE;
+  return clampToBounds(value, MIN_SINGLE_TAG_TRUST_SCALE, MAX_SINGLE_TAG_TRUST_SCALE);
+}
+
+export function clampMaxTagRangeM(value: number): number {
+  if (Number.isNaN(value)) return DEFAULT_MAX_TAG_RANGE_M;
+  return clampToBounds(value, MIN_MAX_TAG_RANGE_M, MAX_MAX_TAG_RANGE_M);
+}
+
+export function clampMaxReprojErrorPx(value: number): number {
+  if (Number.isNaN(value)) return DEFAULT_MAX_REPROJ_ERROR_PX;
+  return clampToBounds(value, MIN_MAX_REPROJ_ERROR_PX, MAX_MAX_REPROJ_ERROR_PX);
+}
+
 // Fallback exposure/gain slider bounds & stepping when hardware capabilities omit limits.
 const MIN_SUPPORTED_EXPOSURE_MS = 0.05;
 const DEFAULT_MIN_EXPOSURE_MS = 0.1;
@@ -1566,6 +1906,7 @@ const VALID_CAMERA_OS_FAULTS = new Set<CameraOsFault>([
 const VALID_POSE_TRUST = new Set<PoseTrust>([
   'multi_tag',
   'single_tag_low_trust',
+  'single_tag_rejected',
   'high_ambiguity',
   'uncalibrated',
   'no_apriltag',
@@ -1778,6 +2119,69 @@ export function normalizeMlCapabilities(raw: unknown): MlCapabilities | undefine
   };
 }
 
+const VALID_CATALOG_ASSET_STATES = new Set<CatalogAssetState>([
+  'installed',
+  'not_installed',
+  'downloading',
+  'error',
+]);
+
+export function normalizeCatalogAssetStatus(raw: unknown): CatalogAssetStatus | null {
+  if (!isPlainObject(raw)) return null;
+  const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+  const name = typeof raw.name === 'string' ? raw.name.trim() : '';
+  if (!id || !name) return null;
+  const installed = Boolean(raw.installed);
+  const rawState = typeof raw.state === 'string' ? raw.state : '';
+  const state: CatalogAssetState = VALID_CATALOG_ASSET_STATES.has(rawState as CatalogAssetState)
+    ? (rawState as CatalogAssetState)
+    : installed
+      ? 'installed'
+      : 'not_installed';
+  const rawPct = finiteNumberOr(
+    raw.progress_pct,
+    installed && state === 'installed' ? MAX_CATALOG_PROGRESS_PCT : MIN_CATALOG_PROGRESS_PCT,
+  );
+  const progressPct = clampToBounds(rawPct, MIN_CATALOG_PROGRESS_PCT, MAX_CATALOG_PROGRESS_PCT);
+  const recommendedConfig = isPlainObject(raw.recommended_config)
+    ? {...raw.recommended_config}
+    : undefined;
+  return {
+    id,
+    name,
+    display_name:
+      typeof raw.display_name === 'string' && raw.display_name.trim()
+        ? raw.display_name.trim()
+        : name,
+    description: typeof raw.description === 'string' ? raw.description : '',
+    kind: typeof raw.kind === 'string' ? raw.kind : '',
+    runtime: typeof raw.runtime === 'string' ? raw.runtime : '',
+    target_dir: typeof raw.target_dir === 'string' ? raw.target_dir : 'models',
+    default_sync: Boolean(raw.default_sync),
+    size_bytes: Math.max(0, Math.trunc(finiteNumberOr(raw.size_bytes, 0))),
+    installed,
+    state,
+    progress_pct: progressPct,
+    error: typeof raw.error === 'string' ? raw.error : '',
+    ...(recommendedConfig ? {recommended_config: recommendedConfig} : {}),
+  };
+}
+
+export function normalizeAssetCatalog(raw: unknown): CatalogAssetStatus[] | undefined {
+  const arr = Array.isArray(raw)
+    ? raw
+    : isPlainObject(raw) && Array.isArray(raw.assets)
+      ? raw.assets
+      : null;
+  if (!arr) return undefined;
+  const assets: CatalogAssetStatus[] = [];
+  for (const item of arr) {
+    const normalized = normalizeCatalogAssetStatus(item);
+    if (normalized) assets.push(normalized);
+  }
+  return assets;
+}
+
 export function normalizeField3dState(raw: unknown): Field3dState | undefined {
   if (!isPlainObject(raw)) return undefined;
   const meshes: FieldMeshEntry[] = Array.isArray(raw.meshes)
@@ -1859,6 +2263,313 @@ export function normalizeSlamMapConfig(raw: unknown): SlamMapConfig {
       ),
     ),
   };
+}
+
+const VALID_MATCH_TRIGGER_MODES = new Set<MatchRecordingTriggerMode>([
+  'off',
+  'fms_match',
+  'fms_attached',
+  'any_enabled',
+]);
+
+const VALID_MATCH_STATUSES = new Set<MatchStatus>(['recording', 'complete', 'recovered']);
+
+export function normalizeFmsState(raw: unknown): FmsState {
+  if (!isPlainObject(raw)) return {...DEFAULT_FMS_STATE};
+  return {
+    connected: Boolean(raw.connected),
+    control_word: Math.trunc(finiteNumberOr(raw.control_word, 0)),
+    enabled: Boolean(raw.enabled),
+    autonomous: Boolean(raw.autonomous),
+    test_mode: Boolean(raw.test_mode),
+    e_stopped: Boolean(raw.e_stopped),
+    fms_attached: Boolean(raw.fms_attached),
+    ds_attached: Boolean(raw.ds_attached),
+    event_name: typeof raw.event_name === 'string' ? raw.event_name : '',
+    match_type: Math.max(0, Math.trunc(finiteNumberOr(raw.match_type, 0))),
+    match_type_label:
+      typeof raw.match_type_label === 'string' ? raw.match_type_label : 'None',
+    match_number: Math.max(0, Math.trunc(finiteNumberOr(raw.match_number, 0))),
+    replay_number: Math.max(0, Math.trunc(finiteNumberOr(raw.replay_number, 0))),
+    is_red_alliance: Boolean(raw.is_red_alliance),
+    match_label: typeof raw.match_label === 'string' ? raw.match_label : '',
+  };
+}
+
+export function normalizeMatchRecordingConfig(raw: unknown): MatchRecordingConfig {
+  if (!isPlainObject(raw)) return {...DEFAULT_MATCH_RECORDING_CONFIG};
+  const rawMode = typeof raw.trigger_mode === 'string' ? raw.trigger_mode : '';
+  const triggerMode: MatchRecordingTriggerMode = VALID_MATCH_TRIGGER_MODES.has(
+    rawMode as MatchRecordingTriggerMode,
+  )
+    ? (rawMode as MatchRecordingTriggerMode)
+    : DEFAULT_MATCH_RECORDING_CONFIG.trigger_mode;
+  return {
+    trigger_mode: triggerMode,
+    target_fps: clampToBounds(
+      finiteNumberOr(raw.target_fps, MATCH_REC_DEFAULT_TARGET_FPS),
+      MATCH_REC_MIN_TARGET_FPS,
+      MATCH_REC_MAX_TARGET_FPS,
+    ),
+    bitrate_kbps: Math.round(
+      clampToBounds(
+        finiteNumberOr(raw.bitrate_kbps, MATCH_REC_DEFAULT_BITRATE_KBPS),
+        MATCH_REC_MIN_BITRATE_KBPS,
+        MATCH_REC_MAX_BITRATE_KBPS,
+      ),
+    ),
+    max_dimension_px: Math.round(
+      clampToBounds(
+        finiteNumberOr(raw.max_dimension_px, MATCH_REC_DEFAULT_DIMENSION_PX),
+        MATCH_REC_MIN_DIMENSION_PX,
+        MATCH_REC_MAX_DIMENSION_PX,
+      ),
+    ),
+    stop_grace_s: clampToBounds(
+      finiteNumberOr(raw.stop_grace_s, MATCH_REC_DEFAULT_STOP_GRACE_S),
+      MATCH_REC_MIN_STOP_GRACE_S,
+      MATCH_REC_MAX_STOP_GRACE_S,
+    ),
+    max_duration_s: clampToBounds(
+      finiteNumberOr(raw.max_duration_s, MATCH_REC_DEFAULT_MAX_DURATION_S),
+      MATCH_REC_MIN_MAX_DURATION_S,
+      MATCH_REC_MAX_MAX_DURATION_S,
+    ),
+    fragment_interval_s: clampToBounds(
+      finiteNumberOr(raw.fragment_interval_s, MATCH_REC_DEFAULT_FRAGMENT_INTERVAL_S),
+      MATCH_REC_MIN_FRAGMENT_INTERVAL_S,
+      MATCH_REC_MAX_FRAGMENT_INTERVAL_S,
+    ),
+    max_disk_bytes: Math.round(
+      clampToBounds(
+        finiteNumberOr(raw.max_disk_bytes, MATCH_REC_DEFAULT_DISK_BYTES),
+        MATCH_REC_MIN_DISK_BYTES,
+        MATCH_REC_MAX_DISK_BYTES,
+      ),
+    ),
+    record_telemetry:
+      typeof raw.record_telemetry === 'boolean'
+        ? raw.record_telemetry
+        : DEFAULT_MATCH_RECORDING_CONFIG.record_telemetry,
+  };
+}
+
+export function normalizeMatchRecordingStatus(raw: unknown): MatchRecordingStatus {
+  if (!isPlainObject(raw)) {
+    return {
+      ...DEFAULT_MATCH_RECORDING_STATUS,
+      config: {...DEFAULT_MATCH_RECORDING_CONFIG},
+    };
+  }
+  return {
+    config: normalizeMatchRecordingConfig(raw.config),
+    active: Boolean(raw.active),
+    active_match_id: typeof raw.active_match_id === 'string' ? raw.active_match_id : '',
+    active_match_label:
+      typeof raw.active_match_label === 'string' ? raw.active_match_label : '',
+    trigger_reason: typeof raw.trigger_reason === 'string' ? raw.trigger_reason : '',
+    elapsed_s: Math.max(0, finiteNumberOr(raw.elapsed_s, 0)),
+    grace_remaining_s: Math.max(0, finiteNumberOr(raw.grace_remaining_s, 0)),
+    frames_written: Math.max(0, Math.trunc(finiteNumberOr(raw.frames_written, 0))),
+    frames_dropped: Math.max(0, Math.trunc(finiteNumberOr(raw.frames_dropped, 0))),
+    bytes_written: Math.max(0, Math.trunc(finiteNumberOr(raw.bytes_written, 0))),
+    disk_used_bytes: Math.max(0, Math.trunc(finiteNumberOr(raw.disk_used_bytes, 0))),
+    match_count: Math.max(0, Math.trunc(finiteNumberOr(raw.match_count, 0))),
+    encoder_backend:
+      typeof raw.encoder_backend === 'string' ? raw.encoder_backend : 'h264_fmp4',
+    supported: typeof raw.supported === 'boolean' ? raw.supported : true,
+    last_error: typeof raw.last_error === 'string' ? raw.last_error : '',
+  };
+}
+
+export function normalizeMatchTrackManifest(
+  raw: unknown,
+  matchId = '',
+): MatchTrackManifest | null {
+  if (!isPlainObject(raw)) return null;
+  const filename = typeof raw.filename === 'string' ? raw.filename.trim() : '';
+  const cameraKey = typeof raw.camera_key === 'string' ? raw.camera_key.trim() : '';
+  if (!filename && !cameraKey) return null;
+  const videoUrl =
+    typeof raw.video_url === 'string' && raw.video_url.trim()
+      ? raw.video_url.trim()
+      : matchId && filename
+        ? `/api/matches/${encodeURIComponent(matchId)}/video/${encodeURIComponent(filename)}`
+        : '';
+  return {
+    camera_key: cameraKey || filename,
+    camera_name:
+      typeof raw.camera_name === 'string' && raw.camera_name.trim()
+        ? raw.camera_name.trim()
+        : cameraKey || filename,
+    filename,
+    video_url: videoUrl,
+    width: Math.max(0, Math.trunc(finiteNumberOr(raw.width, 0))),
+    height: Math.max(0, Math.trunc(finiteNumberOr(raw.height, 0))),
+    fps: Math.max(0, finiteNumberOr(raw.fps, MATCH_REC_DEFAULT_TARGET_FPS)),
+    frames_written: Math.max(0, Math.trunc(finiteNumberOr(raw.frames_written, 0))),
+    frames_dropped: Math.max(0, Math.trunc(finiteNumberOr(raw.frames_dropped, 0))),
+    bytes_written: Math.max(0, Math.trunc(finiteNumberOr(raw.bytes_written, 0))),
+    codec: typeof raw.codec === 'string' ? raw.codec : '',
+    mime_type: typeof raw.mime_type === 'string' ? raw.mime_type : 'video/mp4',
+    playable_in_browser: Boolean(raw.playable_in_browser),
+  };
+}
+
+export function normalizeMatchManifest(raw: unknown): MatchManifest | null {
+  if (!isPlainObject(raw)) return null;
+  const matchId = typeof raw.match_id === 'string' ? raw.match_id.trim() : '';
+  if (!matchId) return null;
+  const rawStatus = typeof raw.status === 'string' ? raw.status : '';
+  const status: MatchStatus = VALID_MATCH_STATUSES.has(rawStatus as MatchStatus)
+    ? (rawStatus as MatchStatus)
+    : 'complete';
+  const rawEvents = isPlainObject(raw.event_counts) ? raw.event_counts : {};
+  const tracks: MatchTrackManifest[] = Array.isArray(raw.tracks)
+    ? raw.tracks
+        .map((t) => normalizeMatchTrackManifest(t, matchId))
+        .filter((t): t is MatchTrackManifest => t !== null)
+    : [];
+  return {
+    match_id: matchId,
+    label:
+      typeof raw.label === 'string' && raw.label.trim() ? raw.label.trim() : matchId,
+    status,
+    trigger_reason: typeof raw.trigger_reason === 'string' ? raw.trigger_reason : '',
+    started_utc: typeof raw.started_utc === 'string' ? raw.started_utc : '',
+    ended_utc: typeof raw.ended_utc === 'string' ? raw.ended_utc : '',
+    duration_s: Math.max(0, finiteNumberOr(raw.duration_s, 0)),
+    total_bytes: Math.max(0, Math.trunc(finiteNumberOr(raw.total_bytes, 0))),
+    target_fps: Math.max(0, finiteNumberOr(raw.target_fps, MATCH_REC_DEFAULT_TARGET_FPS)),
+    bitrate_kbps: Math.max(
+      0,
+      Math.trunc(finiteNumberOr(raw.bitrate_kbps, MATCH_REC_DEFAULT_BITRATE_KBPS)),
+    ),
+    fragment_interval_s: Math.max(
+      0,
+      finiteNumberOr(raw.fragment_interval_s, MATCH_REC_DEFAULT_FRAGMENT_INTERVAL_S),
+    ),
+    fms: normalizeFmsState(raw.fms),
+    has_telemetry: Boolean(raw.has_telemetry),
+    telemetry_samples: Math.max(0, Math.trunc(finiteNumberOr(raw.telemetry_samples, 0))),
+    event_counts: {
+      high_ambiguity: Math.max(
+        0,
+        Math.trunc(finiteNumberOr(rawEvents.high_ambiguity, 0)),
+      ),
+      single_tag_rejected: Math.max(
+        0,
+        Math.trunc(finiteNumberOr(rawEvents.single_tag_rejected, 0)),
+      ),
+      disagreement: Math.max(0, Math.trunc(finiteNumberOr(rawEvents.disagreement, 0))),
+      pose_lost: Math.max(0, Math.trunc(finiteNumberOr(rawEvents.pose_lost, 0))),
+    },
+    tracks,
+  };
+}
+
+export function normalizeMatchListResponse(raw: unknown): MatchListResponse {
+  if (!isPlainObject(raw)) {
+    return {
+      matches: [],
+      disk_used_bytes: 0,
+      max_disk_bytes: MATCH_REC_DEFAULT_DISK_BYTES,
+      active_match_id: '',
+    };
+  }
+  const matches = Array.isArray(raw.matches)
+    ? raw.matches
+        .map(normalizeMatchManifest)
+        .filter((m): m is MatchManifest => m !== null)
+    : [];
+  return {
+    matches,
+    disk_used_bytes: Math.max(0, Math.trunc(finiteNumberOr(raw.disk_used_bytes, 0))),
+    max_disk_bytes: Math.max(
+      MATCH_REC_MIN_DISK_BYTES,
+      Math.trunc(finiteNumberOr(raw.max_disk_bytes, MATCH_REC_DEFAULT_DISK_BYTES)),
+    ),
+    active_match_id: typeof raw.active_match_id === 'string' ? raw.active_match_id : '',
+  };
+}
+
+export function normalizeMatchTelemetryResponse(
+  raw: unknown,
+  fallbackMatchId = '',
+): MatchTelemetryResponse {
+  if (!isPlainObject(raw)) {
+    return {match_id: fallbackMatchId, samples: []};
+  }
+  const matchId =
+    typeof raw.match_id === 'string' && raw.match_id.trim()
+      ? raw.match_id.trim()
+      : fallbackMatchId;
+  const rawSamples = Array.isArray(raw.samples) ? raw.samples : [];
+  const samples: MatchTelemetrySample[] = [];
+  for (const item of rawSamples) {
+    if (!isPlainObject(item)) continue;
+    const tS = finiteNumberOr(item.t_s, Number.NaN);
+    if (!Number.isFinite(tS) || tS < 0) continue;
+    const rawFms = isPlainObject(item.fms) ? item.fms : {};
+    const rawFusion = isPlainObject(item.fusion) ? item.fusion : {};
+    const rawCams = Array.isArray(item.cameras) ? item.cameras : [];
+    const cameras: MatchTelemetryCameraSample[] = [];
+    for (const c of rawCams) {
+      if (!isPlainObject(c)) continue;
+      const key = typeof c.key === 'string' ? c.key : '';
+      const name = typeof c.name === 'string' ? c.name : key;
+      const rawTrust = typeof c.pose_trust === 'string' ? c.pose_trust : '';
+      const poseTrust: PoseTrust = VALID_POSE_TRUST.has(rawTrust as PoseTrust)
+        ? (rawTrust as PoseTrust)
+        : 'invalid';
+      cameras.push({
+        key: key || name,
+        name: name || key || 'camera',
+        valid: Boolean(c.valid),
+        pose_trust: poseTrust,
+        tag_count: Math.max(0, Math.trunc(finiteNumberOr(c.tag_count, 0))),
+        tag_ids: Array.isArray(c.tag_ids)
+          ? c.tag_ids
+              .filter((id): id is number => typeof id === 'number' && Number.isFinite(id))
+              .map((id) => Math.trunc(id))
+          : [],
+        ambiguity: Math.max(0, finiteNumberOr(c.ambiguity, 0)),
+        reproj_error_px: Math.max(0, finiteNumberOr(c.reproj_error_px, 0)),
+        fps: Math.max(0, finiteNumberOr(c.fps, 0)),
+        high_ambiguity_warning: Boolean(c.high_ambiguity_warning),
+      });
+    }
+    const events = Array.isArray(item.events)
+      ? item.events.filter((ev): ev is string => typeof ev === 'string' && ev.length > 0)
+      : [];
+    samples.push({
+      t_s: tS,
+      fms: {
+        enabled: Boolean(rawFms.enabled),
+        autonomous: Boolean(rawFms.autonomous),
+        fms_attached: Boolean(rawFms.fms_attached),
+        e_stopped: Boolean(rawFms.e_stopped),
+      },
+      fusion: {
+        valid: Boolean(rawFusion.valid),
+        x_m: finiteNumberOr(rawFusion.x_m, 0),
+        y_m: finiteNumberOr(rawFusion.y_m, 0),
+        yaw_deg: finiteNumberOr(rawFusion.yaw_deg, 0),
+        tag_count: Math.max(0, Math.trunc(finiteNumberOr(rawFusion.tag_count, 0))),
+        max_disagreement_m: Math.max(0, finiteNumberOr(rawFusion.max_disagreement_m, 0)),
+        disagreement_alert: Boolean(rawFusion.disagreement_alert),
+        contributing_cameras: Array.isArray(rawFusion.contributing_cameras)
+          ? rawFusion.contributing_cameras.filter(
+              (c): c is string => typeof c === 'string' && c.length > 0,
+            )
+          : [],
+      },
+      cameras,
+      events,
+    });
+  }
+  samples.sort((a, b) => a.t_s - b.t_s);
+  return {match_id: matchId, samples};
 }
 
 export function normalizeSlamSummary(raw: unknown): SlamSummary | undefined {
@@ -2106,6 +2817,47 @@ export function normalizeCameraOsFault(rawOsFault: unknown): CameraOsFault {
     : 'unknown';
 }
 
+export function normalizeDetectorSettings(raw: unknown): DetectorSettings {
+  const d = (isPlainObject(raw) ? raw : {}) as Partial<DetectorSettings>;
+  return {
+    backend: typeof d.backend === 'string' && d.backend ? d.backend : 'auto',
+    family: typeof d.family === 'string' && d.family ? d.family : 'tag36h11',
+    quad_decimate: clampQuadDecimate(finiteNumberOr(d.quad_decimate, MIN_QUAD_DECIMATE)),
+    quad_sigma: clampQuadSigmaPx(finiteNumberOr(d.quad_sigma, MIN_QUAD_SIGMA_PX)),
+    cpu_threads: clampCpuThreads(finiteNumberOr(d.cpu_threads, DEFAULT_CPU_THREADS)),
+    refine_edges: typeof d.refine_edges === 'boolean' ? d.refine_edges : true,
+    refine_photometric_interior: Boolean(d.refine_photometric_interior),
+    allow_contiguous_3bit: Boolean(d.allow_contiguous_3bit),
+    max_hamming: clampMaxHamming(finiteNumberOr(d.max_hamming, DEFAULT_MAX_HAMMING)),
+    min_decision_margin: clampDecisionMargin(
+      finiteNumberOr(d.min_decision_margin, DEFAULT_MIN_DECISION_MARGIN),
+    ),
+    min_tag_px: clampMinTagPx(finiteNumberOr(d.min_tag_px, DEFAULT_MIN_TAG_PX)),
+    gpu_pipeline_mode:
+      typeof d.gpu_pipeline_mode === 'string' && d.gpu_pipeline_mode
+        ? d.gpu_pipeline_mode
+        : 'dense',
+    gpu_roi_mode:
+      typeof d.gpu_roi_mode === 'string' && d.gpu_roi_mode ? d.gpu_roi_mode : 'auto_tile',
+    max_single_tag_ambiguity: clampMaxSingleTagAmbiguity(
+      finiteNumberOr(d.max_single_tag_ambiguity, DEFAULT_MAX_SINGLE_TAG_AMBIGUITY),
+    ),
+    high_ambiguity_warning_threshold: clampHighAmbiguityWarn(
+      finiteNumberOr(d.high_ambiguity_warning_threshold, DEFAULT_HIGH_AMBIGUITY_WARN),
+    ),
+    reject_single_tag_poses: Boolean(d.reject_single_tag_poses),
+    single_tag_trust_scale: clampSingleTagTrustScale(
+      finiteNumberOr(d.single_tag_trust_scale, DEFAULT_SINGLE_TAG_TRUST_SCALE),
+    ),
+    max_tag_range_m: clampMaxTagRangeM(
+      finiteNumberOr(d.max_tag_range_m, DEFAULT_MAX_TAG_RANGE_M),
+    ),
+    max_reproj_error_px: clampMaxReprojErrorPx(
+      finiteNumberOr(d.max_reproj_error_px, DEFAULT_MAX_REPROJ_ERROR_PX),
+    ),
+  };
+}
+
 /**
  * Normalizes a CameraState from /api/state or WS state snapshots using the
  * exact same fail-closed trust rules as decodeVis2Packet / ingestPacket.
@@ -2142,6 +2894,7 @@ export function normalizeCameraState(cam: CameraState): CameraState {
     status,
     calibrated_for_resolution: calibrated,
     extrinsics: cam.extrinsics ?? null,
+    detector: normalizeDetectorSettings(cam.detector),
     ...(pipelineStages !== undefined ? {pipeline_stages: pipelineStages} : {}),
     ...(poseCapable !== undefined ? {pose_capable: poseCapable} : {}),
     latest_result: latestResult,

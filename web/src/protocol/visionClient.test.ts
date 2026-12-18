@@ -958,4 +958,104 @@ describe('LiveVisionTransport resilience', () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  it('fetches GET /api/catalog and posts POST /api/catalog/download for single asset and sync_defaults (and propagates 423 Match Lock)', async () => {
+    const originalFetch = globalThis.fetch;
+    const calls: Array<{method: string; url: string; body: string}> = [];
+    let locked = false;
+
+    const sampleAsset = {
+      id: 'depth_p6',
+      name: 'DepthAnythingV2SmallF16P6.mlpackage',
+      display_name: 'DepthAnything v2 Small (FP16-P6)',
+      description: 'CoreML depth',
+      kind: 'ml_depth',
+      runtime: 'coreml',
+      target_dir: 'models',
+      default_sync: true,
+      size_bytes: 19_000_000,
+      installed: false,
+      state: 'not_installed',
+      progress_pct: 0,
+      error: '',
+    };
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method ?? 'GET';
+      const body = typeof init?.body === 'string' ? init.body : '';
+      calls.push({method, url, body});
+
+      if (url.endsWith('/api/catalog') && method === 'GET') {
+        return new Response(JSON.stringify({assets: [sampleAsset]}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json'},
+        });
+      }
+      if (url.endsWith('/api/catalog/download') && method === 'POST') {
+        if (locked) {
+          return new Response(JSON.stringify({error: 'Match Lock active', locked: true}), {
+            status: 423,
+            headers: {'Content-Type': 'application/json'},
+          });
+        }
+        const downloading = {...sampleAsset, state: 'downloading', progress_pct: 25};
+        return new Response(
+          JSON.stringify({accepted: true, asset: downloading, assets: [downloading]}),
+          {status: 200, headers: {'Content-Type': 'application/json'}},
+        );
+      }
+      return new Response('not found', {status: 404});
+    }) as typeof fetch;
+
+    try {
+      const transport = new LiveVisionTransport({
+        httpBaseUrl: 'http://127.0.0.1:5805',
+        statePollMs: 0,
+        wsSilenceTimeoutMs: 0,
+      });
+
+      const list = await transport.listAssetCatalog();
+      expect(list).toHaveLength(1);
+      expect(list[0].id).toBe('depth_p6');
+
+      await expect(transport.downloadCatalogAsset('  ')).rejects.toMatchObject({status: 400});
+
+      const dl = await transport.downloadCatalogAsset('depth_p6');
+      expect(dl.accepted).toBe(true);
+      expect(dl.asset?.state).toBe('downloading');
+      expect(dl.asset?.progress_pct).toBe(25);
+
+      const sync = await transport.syncDefaultCatalogAssets();
+      expect(sync.accepted).toBe(true);
+      expect(sync.assets).toHaveLength(1);
+
+      locked = true;
+      await expect(transport.downloadCatalogAsset('depth_p6')).rejects.toMatchObject({
+        status: 423,
+        locked: true,
+      });
+
+      expect(calls).toEqual([
+        {method: 'GET', url: 'http://127.0.0.1:5805/api/catalog', body: ''},
+        {
+          method: 'POST',
+          url: 'http://127.0.0.1:5805/api/catalog/download',
+          body: JSON.stringify({id: 'depth_p6'}),
+        },
+        {
+          method: 'POST',
+          url: 'http://127.0.0.1:5805/api/catalog/download',
+          body: JSON.stringify({sync_defaults: true}),
+        },
+        {
+          method: 'POST',
+          url: 'http://127.0.0.1:5805/api/catalog/download',
+          body: JSON.stringify({id: 'depth_p6'}),
+        },
+      ]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });

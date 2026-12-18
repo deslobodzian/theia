@@ -21,7 +21,11 @@ STDLIB_MODULES = {
     "platform", "re", "secrets", "shlex", "shutil", "socket", "struct",
     "subprocess", "sys", "tempfile", "time", "tomllib", "typing",
 }
-LOCAL_SIBLING_MODULES = {"local_dev"}
+LOCAL_SIBLING_MODULES = {"local_dev", "model_assets"}
+MODEL_ASSETS_STDLIB_MODULES = {
+    "collections", "hashlib", "json", "os", "shutil", "stat",
+    "tempfile", "typing", "urllib", "zipfile",
+}
 
 
 class CliStdlibAstGateTest(unittest.TestCase):
@@ -35,6 +39,10 @@ class CliStdlibAstGateTest(unittest.TestCase):
             STDLIB_MODULES.issubset(sys.stdlib_module_names),
             f"non-stdlib entries in allowlist: {STDLIB_MODULES - sys.stdlib_module_names}",
         )
+        self.assertTrue(
+            MODEL_ASSETS_STDLIB_MODULES.issubset(sys.stdlib_module_names),
+            f"non-stdlib entries in model_assets allowlist: {MODEL_ASSETS_STDLIB_MODULES - sys.stdlib_module_names}",
+        )
         src_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vision_cli.py")
         with open(src_path, encoding="utf-8") as f:
             tree = ast.parse(f.read(), filename=src_path)
@@ -44,6 +52,16 @@ class CliStdlibAstGateTest(unittest.TestCase):
                     self.assertIn(alias.name.split(".", 1)[0], STDLIB_MODULES | LOCAL_SIBLING_MODULES)
             elif isinstance(node, ast.ImportFrom) and node.module:
                 self.assertIn(node.module.split(".", 1)[0], STDLIB_MODULES | LOCAL_SIBLING_MODULES)
+
+        ma_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "model_assets.py")
+        with open(ma_path, encoding="utf-8") as f:
+            ma_tree = ast.parse(f.read(), filename=ma_path)
+        for node in ast.walk(ma_tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertIn(alias.name.split(".", 1)[0], MODEL_ASSETS_STDLIB_MODULES)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                self.assertIn(node.module.split(".", 1)[0], MODEL_ASSETS_STDLIB_MODULES)
 
 
 class TomlAndConfigTest(unittest.TestCase):
@@ -1700,6 +1718,477 @@ class CliFlowTest(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(seen_build_cmds[0], ["/usr/local/bin/bazelisk", "build", "-c", "opt", "//server:vision_server"])
             mock_bin_dir.assert_called_once_with(td, "/usr/local/bin/bazelisk", opt=True)
+
+
+class ModelAssetsAndCliTest(unittest.TestCase):
+    @staticmethod
+    def _sha256_bytes(data: bytes) -> str:
+        import hashlib
+        return hashlib.sha256(data).hexdigest()
+
+    @staticmethod
+    def _make_zip_bytes(entries: list[tuple[str, bytes, int | None]]) -> bytes:
+        import io
+        import zipfile
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for name, payload, mode in entries:
+                zi = zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0))
+                if mode is not None:
+                    zi.external_attr = (mode & 0xFFFF) << 16
+                zf.writestr(zi, payload)
+        return buf.getvalue()
+
+    def test_load_shipped_catalog(self):
+        repo_root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+        catalog = cli.model_assets.load_catalog(repo_root)
+        self.assertEqual(catalog["schema_version"], 1)
+        assets = catalog["assets"]
+        self.assertEqual(len(assets), 7)
+        default_ids = {e["id"] for e in assets if e["default_sync"]}
+        self.assertEqual(
+            default_ids,
+            {
+                "yolo26n-depth-768x576-f16",
+                "depth-anything-v2-small-f16p6",
+                "2026-rebuilt-field-glb",
+            },
+        )
+
+    def test_models_list_sync_offline_check_all_three_source_types(self):
+        import contextlib
+        import http.server
+        import io
+        import threading
+
+        glb_bytes = b"glTF\x02\x00\x00\x00fake-glb-payload"
+        hf_manifest = b'{"fileFormatVersion":"1.0.0","itemInfoEntries":{}}'
+        hf_model = b"fake-coreml-model-bytes"
+        zip_manifest = b'{"fileFormatVersion":"1.0.0","rootModelIdentifier":"zip"}'
+        zip_weights = b"fake-weights-12345678"
+        zip_bytes = self._make_zip_bytes([
+            ("OptZip.mlpackage/Manifest.json", zip_manifest, 0o100644),
+            ("OptZip.mlpackage/Data/com.apple.CoreML/weights/weight.bin", zip_weights, 0o100644),
+        ])
+
+        routes = {
+            "/field.glb": glb_bytes,
+            "/hf/Manifest.json": hf_manifest,
+            "/hf/Data/com.apple.CoreML/model.mlmodel": hf_model,
+            "/opt.mlpackage.zip": zip_bytes,
+        }
+        hits: list[str] = []
+
+        class _AssetHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                hits.append(self.path)
+                payload = routes.get(self.path)
+                if payload is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, _fmt, *_args):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), _AssetHandler)
+        port = srv.server_address[1]
+        base_url = f"http://127.0.0.1:{port}"
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                catalog_doc = {
+                    "schema_version": 1,
+                    "assets": [
+                        {
+                            "id": "direct-field",
+                            "name": "test_field.glb",
+                            "kind": "field_3d",
+                            "runtime": "metal_glb",
+                            "target_dir": "fields",
+                            "default_sync": True,
+                            "size_bytes": len(glb_bytes),
+                            "url": f"{base_url}/field.glb",
+                            "sha256": self._sha256_bytes(glb_bytes),
+                        },
+                        {
+                            "id": "multi-hf-model",
+                            "name": "MultiBundle.mlpackage",
+                            "kind": "ml_depth",
+                            "runtime": "coreml",
+                            "target_dir": "models",
+                            "default_sync": True,
+                            "size_bytes": len(hf_manifest) + len(hf_model),
+                            "files": [
+                                {
+                                    "rel_path": "Manifest.json",
+                                    "url": f"{base_url}/hf/Manifest.json",
+                                    "sha256": self._sha256_bytes(hf_manifest),
+                                    "size_bytes": len(hf_manifest),
+                                },
+                                {
+                                    "rel_path": "Data/com.apple.CoreML/model.mlmodel",
+                                    "url": f"{base_url}/hf/Data/com.apple.CoreML/model.mlmodel",
+                                    "sha256": self._sha256_bytes(hf_model),
+                                    "size_bytes": len(hf_model),
+                                },
+                            ],
+                        },
+                        {
+                            "id": "opt-zip-model",
+                            "name": "OptZip.mlpackage",
+                            "kind": "ml_depth",
+                            "runtime": "coreml",
+                            "target_dir": "models",
+                            "default_sync": False,
+                            "size_bytes": len(zip_manifest) + len(zip_weights),
+                            "archive_url": f"{base_url}/opt.mlpackage.zip",
+                            "archive_sha256": self._sha256_bytes(zip_bytes),
+                            "archive_size_bytes": len(zip_bytes),
+                        },
+                    ],
+                }
+                cat_path = os.path.join(td, "core", "data", "model_catalog.json")
+                os.makedirs(os.path.dirname(cat_path), exist_ok=True)
+                with open(cat_path, "w", encoding="utf-8") as f:
+                    json.dump(catalog_doc, f)
+
+                models_dir = os.path.join(td, "models")
+                fields_dir = os.path.join(td, "fields")
+
+                # Allow localhost HTTP only within this hermetic test.
+                orig_load = cli.model_assets.load_catalog
+                orig_sync = cli.model_assets.sync_catalog
+
+                def _test_load(rdir, **_kw):
+                    return orig_load(rdir, allow_http_localhost=True)
+
+                def _test_sync(*a, **kw):
+                    kw["allow_http_localhost"] = True
+                    return orig_sync(*a, **kw)
+
+                with mock.patch.object(cli.model_assets, "load_catalog", side_effect=_test_load), \
+                     mock.patch.object(cli.model_assets, "sync_catalog", side_effect=_test_sync):
+                    # 1. Initially all 3 missing.
+                    out_list = io.StringIO()
+                    with contextlib.redirect_stdout(out_list):
+                        rc = cli.main([
+                            "--repo", td, "models", "list", "--json",
+                            "--models-dir", models_dir, "--fields-dir", fields_dir,
+                        ])
+                    self.assertEqual(rc, 0)
+                    listed = json.loads(out_list.getvalue())
+                    self.assertEqual([a["installed"] for a in listed["assets"]], [False, False, False])
+
+                    # 2. Default sync fetches only the 2 default_sync assets.
+                    out_sync = io.StringIO()
+                    with contextlib.redirect_stdout(out_sync):
+                        rc = cli.main([
+                            "--repo", td, "models", "sync",
+                            "--models-dir", models_dir, "--fields-dir", fields_dir,
+                        ])
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(len(hits), 3)  # 1 direct + 2 multi-file
+                    self.assertTrue(os.path.isfile(os.path.join(fields_dir, "test_field.glb")))
+                    self.assertTrue(os.path.isfile(os.path.join(models_dir, "MultiBundle.mlpackage", "Manifest.json")))
+                    self.assertFalse(os.path.exists(os.path.join(models_dir, "OptZip.mlpackage")))
+
+                    # 3. Re-running default sync is idempotent (zero new HTTP hits).
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        rc = cli.main([
+                            "--repo", td, "models", "sync",
+                            "--models-dir", models_dir, "--fields-dir", fields_dir,
+                        ])
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(len(hits), 3)
+
+                    # 4. Offline check passes for defaults, fails for --all.
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        rc_ok = cli.main([
+                            "--repo", td, "models", "sync", "--offline-check",
+                            "--models-dir", models_dir, "--fields-dir", fields_dir,
+                        ])
+                    self.assertEqual(rc_ok, 0)
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        rc_all = cli.main([
+                            "--repo", td, "models", "sync", "--all", "--offline-check",
+                            "--models-dir", models_dir, "--fields-dir", fields_dir,
+                        ])
+                    self.assertEqual(rc_all, 1)
+
+                    # 5. Sync optional zip archive by --id.
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        rc_opt = cli.main([
+                            "--repo", td, "models", "sync", "--id", "opt-zip-model",
+                            "--models-dir", models_dir, "--fields-dir", fields_dir,
+                        ])
+                    self.assertEqual(rc_opt, 0)
+                    self.assertEqual(len(hits), 4)
+                    extracted_weights = os.path.join(
+                        models_dir, "OptZip.mlpackage", "Data", "com.apple.CoreML", "weights", "weight.bin"
+                    )
+                    with open(extracted_weights, "rb") as wf:
+                        self.assertEqual(wf.read(), zip_weights)
+
+                    # 6. Human-readable list and JSON list both reflect all 3 installed.
+                    out_tbl = io.StringIO()
+                    with contextlib.redirect_stdout(out_tbl):
+                        rc_tbl = cli.main([
+                            "--repo", td, "models", "list",
+                            "--models-dir", models_dir, "--fields-dir", fields_dir,
+                        ])
+                    self.assertEqual(rc_tbl, 0)
+                    self.assertIn("installed", out_tbl.getvalue())
+
+                    # 7. Tampering installed direct file causes offline-check to fail closed.
+                    with open(os.path.join(fields_dir, "test_field.glb"), "wb") as tf:
+                        tf.write(b"corrupted-bytes")
+                    err_tamper = io.StringIO()
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_tamper):
+                        rc_bad = cli.main([
+                            "--repo", td, "models", "sync", "--offline-check",
+                            "--models-dir", models_dir, "--fields-dir", fields_dir,
+                        ])
+                    self.assertEqual(rc_bad, 1)
+                    self.assertIn("sha256 mismatch", err_tamper.getvalue())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_sync_fail_closed_security_rejections(self):
+        import contextlib
+        import http.server
+        import io
+        import stat
+        import threading
+
+        bad_sha_payload = b"wrong-payload"
+        zip_slip_bytes = self._make_zip_bytes([("../escape.txt", b"pwned", 0o100644)])
+        zip_symlink_bytes = self._make_zip_bytes([
+            ("Sym.mlpackage/Manifest.json", b"/etc/passwd", stat.S_IFLNK | 0o777),
+        ])
+
+        routes = {
+            "/bad.glb": bad_sha_payload,
+            "/slip.zip": zip_slip_bytes,
+            "/sym.zip": zip_symlink_bytes,
+        }
+
+        class _SecHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                payload = routes.get(self.path, b"")
+                self.send_response(200 if self.path in routes else 404)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, _fmt, *_args):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), _SecHandler)
+        port = srv.server_address[1]
+        base_url = f"http://127.0.0.1:{port}"
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                models_dir = os.path.join(td, "models")
+                fields_dir = os.path.join(td, "fields")
+
+                # 1. Non-HTTPS URL rejected by default validator.
+                with self.assertRaises(ValueError):
+                    cli.model_assets.validate_catalog({
+                        "schema_version": 1,
+                        "assets": [{
+                            "id": "insecure",
+                            "name": "a.glb",
+                            "kind": "field_3d",
+                            "runtime": "metal_glb",
+                            "target_dir": "fields",
+                            "default_sync": True,
+                            "size_bytes": 10,
+                            "url": f"{base_url}/bad.glb",
+                            "sha256": "0" * 64,
+                        }],
+                    })
+
+                # 2. SHA-256 mismatch fails closed and leaves no temp/target file.
+                with self.assertRaises(ValueError) as ctx_sha:
+                    cli.model_assets.sync_catalog_entry(
+                        {
+                            "id": "bad-sha",
+                            "name": "bad.glb",
+                            "kind": "field_3d",
+                            "runtime": "metal_glb",
+                            "target_dir": "fields",
+                            "default_sync": True,
+                            "size_bytes": len(bad_sha_payload),
+                            "url": f"{base_url}/bad.glb",
+                            "sha256": "0" * 64,
+                        },
+                        models_dir,
+                        fields_dir,
+                        allow_http_localhost=True,
+                    )
+                self.assertIn("SHA-256 mismatch", str(ctx_sha.exception))
+                self.assertEqual(os.listdir(fields_dir), [])
+
+                # 3. Zip-slip archive rejected.
+                with self.assertRaises(ValueError) as ctx_slip:
+                    cli.model_assets.sync_catalog_entry(
+                        {
+                            "id": "slip",
+                            "name": "Slip.mlpackage",
+                            "kind": "ml_depth",
+                            "runtime": "coreml",
+                            "target_dir": "models",
+                            "default_sync": True,
+                            "size_bytes": 10,
+                            "archive_url": f"{base_url}/slip.zip",
+                            "archive_sha256": self._sha256_bytes(zip_slip_bytes),
+                            "archive_size_bytes": len(zip_slip_bytes),
+                        },
+                        models_dir,
+                        fields_dir,
+                        allow_http_localhost=True,
+                    )
+                self.assertIn("unsafe member path", str(ctx_slip.exception))
+                self.assertFalse(os.path.exists(os.path.join(td, "escape.txt")))
+
+                # 4. Symlink member in zip rejected.
+                with self.assertRaises(ValueError) as ctx_sym:
+                    cli.model_assets.sync_catalog_entry(
+                        {
+                            "id": "sym",
+                            "name": "Sym.mlpackage",
+                            "kind": "ml_depth",
+                            "runtime": "coreml",
+                            "target_dir": "models",
+                            "default_sync": True,
+                            "size_bytes": 10,
+                            "archive_url": f"{base_url}/sym.zip",
+                            "archive_sha256": self._sha256_bytes(zip_symlink_bytes),
+                            "archive_size_bytes": len(zip_symlink_bytes),
+                        },
+                        models_dir,
+                        fields_dir,
+                        allow_http_localhost=True,
+                    )
+                self.assertIn("symlink", str(ctx_sym.exception))
+
+                # 5. CLI usage rejections (--all + --id, unknown --id, --profile on models).
+                repo_root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+                with contextlib.redirect_stderr(io.StringIO()):
+                    rc_conflict = cli.main(["--repo", repo_root, "models", "sync", "--all", "--id", "x"])
+                self.assertEqual(rc_conflict, 2)
+                with contextlib.redirect_stderr(io.StringIO()):
+                    rc_unknown = cli.main(["--repo", repo_root, "models", "sync", "--id", "does-not-exist"])
+                self.assertEqual(rc_unknown, 1)
+                with contextlib.redirect_stderr(io.StringIO()):
+                    rc_prof = cli.main(["--profile", "lab", "--repo", repo_root, "models", "list"])
+                self.assertEqual(rc_prof, 2)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_deploy_offline_asset_sync_and_skip_assets(self):
+        import contextlib
+        import io
+        import struct
+
+        with tempfile.TemporaryDirectory() as td:
+            models_dir = os.path.join(td, "local_models")
+            fields_dir = os.path.join(td, "local_fields")
+            os.makedirs(models_dir)
+            os.makedirs(fields_dir)
+
+            mkdir_calls: list[list[str]] = []
+            rsync_calls: list[list[str]] = []
+
+            class FakeAssetSsh:
+                target = "outlies@10.56.87.11"
+
+                def run_const(self, argv, **_kw):
+                    mkdir_calls.append(list(argv))
+                    return mock.MagicMock(returncode=0, stdout="", stderr="")
+
+                def rsync_cmd(self, extra_args, **_kw):
+                    rsync_calls.append(list(extra_args))
+
+            # 1. Empty dirs -> no-op.
+            with contextlib.redirect_stdout(io.StringIO()):
+                counts_empty = cli._sync_assets_to_host(FakeAssetSsh(), models_dir=models_dir, fields_dir=fields_dir)
+            self.assertEqual(counts_empty, (0, 0))
+            self.assertEqual(mkdir_calls, [])
+            self.assertEqual(rsync_calls, [])
+
+            # 2. Populated dirs -> mkdir + rsync with safe excludes and no --delete.
+            os.makedirs(os.path.join(models_dir, "Demo.mlpackage"))
+            with open(os.path.join(fields_dir, "2026_rebuilt.glb"), "wb") as f:
+                f.write(b"glTF")
+            with contextlib.redirect_stdout(io.StringIO()):
+                counts = cli._sync_assets_to_host(FakeAssetSsh(), models_dir=models_dir, fields_dir=fields_dir)
+            self.assertEqual(counts, (1, 1))
+            self.assertEqual(mkdir_calls, [["mkdir", "-p", ".config/frc-vision/models", ".config/frc-vision/fields"]])
+            self.assertEqual(len(rsync_calls), 2)
+            for call_args in rsync_calls:
+                self.assertIn("-a", call_args)
+                self.assertIn(".DS_Store", call_args)
+                self.assertNotIn("--delete", call_args)
+            self.assertIn("outlies@10.56.87.11:.config/frc-vision/models/", rsync_calls[0])
+            self.assertIn("outlies@10.56.87.11:.config/frc-vision/fields/", rsync_calls[1])
+
+            # 3. cmd_deploy invokes _sync_assets_to_host by default, and skips it with --skip-assets.
+            custom_bin = os.path.join(td, "custom-bazel-bin")
+            bin_path = os.path.join(custom_bin, "server", "vision_server")
+            os.makedirs(os.path.dirname(bin_path))
+            with open(bin_path, "wb") as f:
+                f.write(b"\x7fELF" + b"\x02\x01\x01" + b"\x00" * 9 + struct.pack("<HH", 2, 62) + b"\x00" * 16)
+            os.makedirs(os.path.join(td, "web", "dist"))
+            with open(os.path.join(td, "web", "dist", "index.html"), "w", encoding="utf-8") as f:
+                f.write("<html>ok</html>")
+            os.makedirs(os.path.join(td, "core", "data"))
+            with open(os.path.join(td, "deploy.toml"), "w", encoding="utf-8") as f:
+                f.write('[vision_host]\nssh_user = "outlies"\n')
+
+            class FakeDeploySession:
+                def __init__(self, target, **_kw):
+                    self.target = target
+                def __enter__(self): return self
+                def __exit__(self, *a): return None
+                def run_const(self, _argv, **_kw):
+                    return mock.MagicMock(returncode=0, stdout="", stderr="")
+                def rsync_cmd(self, _extra_args, **_kw):
+                    pass
+                def stage0_probe(self):
+                    return {"os": "Linux", "arch": "x86_64", "clt_ok": True, "filevault": "", "ssh_connection": ""}
+                def call_agent(self, verb, _payload, **_kw):
+                    if verb == "probe":
+                        return {"ok": True, "gate": {"classification": "CONFIRMED_SAFE", "code": "OK", "detail": "ok"}}
+                    if verb == "install":
+                        return {"ok": True, "bundle_id": "b1", "manifest": {"bundle_id": "b1", "binary_sha256": "abc"}}
+                    return {"ok": True}
+
+            for extra_flag, expected_calls in (([], 1), (["--skip-assets"], 0)):
+                with mock.patch.object(cli, "SshSession", FakeDeploySession), \
+                     mock.patch.object(cli, "check_git_clean", return_value=("abcdef123456", False, "")), \
+                     mock.patch.object(cli.local_dev, "find_bazel", return_value="/usr/local/bin/bazelisk"), \
+                     mock.patch.object(cli.local_dev, "resolve_bazel_bin_dir", return_value=custom_bin), \
+                     mock.patch.object(cli.subprocess, "run", return_value=mock.MagicMock(returncode=0)), \
+                     mock.patch.object(cli.platform, "system", return_value="Linux"), \
+                     mock.patch.object(cli.platform, "machine", return_value="x86_64"), \
+                     mock.patch.object(cli, "_sync_assets_to_host", return_value=(1, 1)) as mock_sync, \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    rc = cli.main(
+                        ["--repo", td, "deploy", "outlies@10.0.0.253", "--skip-web", "--no-restart"] + extra_flag
+                    )
+                self.assertEqual(rc, 0)
+                self.assertEqual(mock_sync.call_count, expected_calls)
 
 
 if __name__ == "__main__":

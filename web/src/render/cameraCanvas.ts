@@ -1278,11 +1278,18 @@ function drawTagOverlay(
   const c = tag.corners_px;
   if (!c || c.length < QUAD_CORNER_COORDS) return;
 
+  const isSingleTagRejected =
+    !calibrationMinimal &&
+    !isUnknown &&
+    tag.valid &&
+    !isHighAmbiguity &&
+    result.pose_trust === 'single_tag_rejected';
   const isSingleTag =
     !calibrationMinimal &&
     !isUnknown &&
     tag.valid &&
     !isHighAmbiguity &&
+    !isSingleTagRejected &&
     (result.is_single_tag || result.pose_trust === 'single_tag_low_trust');
   const isSelected = !calibrationMinimal && options.selectedTagId === tag.tag_id;
   const compact = Boolean(options.compact);
@@ -1439,6 +1446,9 @@ function drawTagOverlay(
         result.is_single_tag || result.tags.length === 1
           ? 'HIGH AMBIGUITY · SINGLE-TAG'
           : 'HIGH AMBIGUITY';
+      warnBg = 'rgba(180, 83, 9, 0.96)';
+    } else if (isSingleTagRejected) {
+      warnText = 'SINGLE-TAG REJECTED';
       warnBg = 'rgba(180, 83, 9, 0.96)';
     } else if (isSingleTag) {
       warnText = 'SINGLE-TAG';

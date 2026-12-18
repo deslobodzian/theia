@@ -170,14 +170,58 @@ ServerWsHeaderStatus InspectServerWsFrameHeader(
   return ServerWsHeaderStatus::kOk;
 }
 
-// Inbound gyro and closed-loop sim pose subscriptions and yaw-rate bounds.
+// Inbound gyro, closed-loop sim pose, and WPILib /FMSInfo/* subscriptions.
 constexpr int kGyroSubUid = 1;
 constexpr int kSimPoseSubUid = 2;
+constexpr int kFmsInfoSubUid = 3;
 constexpr double kGyroSubscribePeriodicS = 0.01;     // 100 Hz NT4 subscription
 constexpr double kSimPoseSubscribePeriodicS = 0.01;  // 100 Hz NT4 subscription
+constexpr double kFmsInfoSubscribePeriodicS = 0.1;   // 10 Hz NT4 FMS subscription
+constexpr size_t kMaxFmsEventNameBytes = 128u;
+constexpr std::string_view kFmsControlDataTopic = "/FMSInfo/FMSControlData";
+constexpr std::string_view kFmsEventNameTopic = "/FMSInfo/EventName";
+constexpr std::string_view kFmsMatchTypeTopic = "/FMSInfo/MatchType";
+constexpr std::string_view kFmsMatchNumberTopic = "/FMSInfo/MatchNumber";
+constexpr std::string_view kFmsReplayNumberTopic = "/FMSInfo/ReplayNumber";
+constexpr std::string_view kFmsIsRedAllianceTopic = "/FMSInfo/IsRedAlliance";
 constexpr double kMinGyroRateDtS = 1e-4;
 constexpr double kMaxGyroRateDtS = 0.25;
 constexpr double kMaxGyroYawRateRadS = 20.0;
+
+bool ExtractNt4Int32(const Nt4Value& v, int32_t* out) noexcept {
+  if (!out) return false;
+  if (std::holds_alternative<int64_t>(v)) {
+    const int64_t raw = std::get<int64_t>(v);
+    if (raw < static_cast<int64_t>(std::numeric_limits<int32_t>::min()) ||
+        raw > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+      return false;
+    }
+    *out = static_cast<int32_t>(raw);
+    return true;
+  }
+  if (std::holds_alternative<double>(v)) {
+    const double raw = std::get<double>(v);
+    if (!std::isfinite(raw) ||
+        raw < static_cast<double>(std::numeric_limits<int32_t>::min()) ||
+        raw > static_cast<double>(std::numeric_limits<int32_t>::max())) {
+      return false;
+    }
+    *out = static_cast<int32_t>(std::llround(raw));
+    return true;
+  }
+  if (std::holds_alternative<float>(v)) {
+    const float raw = std::get<float>(v);
+    if (!std::isfinite(raw)) return false;
+    const double d = static_cast<double>(raw);
+    if (d < static_cast<double>(std::numeric_limits<int32_t>::min()) ||
+        d > static_cast<double>(std::numeric_limits<int32_t>::max())) {
+      return false;
+    }
+    *out = static_cast<int32_t>(std::llround(d));
+    return true;
+  }
+  return false;
+}
 
 // Planar-floor IMU prior standard deviations for NT4-sourced robot gyro.
 constexpr double kNt4ImuSigmaYawRad = kDefaultGyroSigmaYawRad;  // 0.02 rad
@@ -1183,6 +1227,17 @@ bool NetworkTablesAdapter::HasActiveSimRobotPose(int64_t max_age_ns) const {
   return SimRobotPoseAt(NowNs(), max_age_ns).has_value();
 }
 
+vision::FmsState NetworkTablesAdapter::LatestFmsState() const {
+  if (!connected_.load(std::memory_order_acquire)) {
+    return vision::FmsState{};
+  }
+  std::lock_guard lock(mutex_);
+  if (!connected_.load(std::memory_order_acquire)) {
+    return vision::FmsState{};
+  }
+  return fms_state_;
+}
+
 bool NetworkTablesAdapter::SendAll(int sock, const uint8_t* data, size_t len) {
   size_t sent = 0;
   while (sent < len) {
@@ -1537,6 +1592,7 @@ void NetworkTablesAdapter::DisconnectSocket(int& sock,
   last_source_wire_ts_us_ = 0;
   last_source_pub_ns_ = 0;
   has_published_source_since_sync_ = false;
+  fms_state_ = vision::FmsState{};
   ResetGyroStateLocked();
 }
 
@@ -1637,6 +1693,63 @@ void NetworkTablesAdapter::HandleIncomingBinary(
 
     auto it = sub_topic_id_to_name_.find(f.topic_id);
     if (it == sub_topic_id_to_name_.end()) continue;
+
+    if (it->second == kFmsControlDataTopic) {
+      int32_t cw = 0;
+      if (ExtractNt4Int32(f.value, &cw)) {
+        fms_state_.connected = true;
+        fms_state_.control_word = cw;
+        fms_state_.last_update_ns = rx_ns;
+      }
+      continue;
+    }
+    if (it->second == kFmsEventNameTopic) {
+      if (std::holds_alternative<std::string>(f.value)) {
+        std::string ev = std::get<std::string>(f.value);
+        if (ev.size() > kMaxFmsEventNameBytes) {
+          ev.resize(kMaxFmsEventNameBytes);
+        }
+        fms_state_.connected = true;
+        fms_state_.event_name = std::move(ev);
+        fms_state_.last_update_ns = rx_ns;
+      }
+      continue;
+    }
+    if (it->second == kFmsMatchTypeTopic) {
+      int32_t mt = 0;
+      if (ExtractNt4Int32(f.value, &mt)) {
+        fms_state_.connected = true;
+        fms_state_.match_type = mt;
+        fms_state_.last_update_ns = rx_ns;
+      }
+      continue;
+    }
+    if (it->second == kFmsMatchNumberTopic) {
+      int32_t mn = 0;
+      if (ExtractNt4Int32(f.value, &mn)) {
+        fms_state_.connected = true;
+        fms_state_.match_number = std::max<int32_t>(0, mn);
+        fms_state_.last_update_ns = rx_ns;
+      }
+      continue;
+    }
+    if (it->second == kFmsReplayNumberTopic) {
+      int32_t rn = 0;
+      if (ExtractNt4Int32(f.value, &rn)) {
+        fms_state_.connected = true;
+        fms_state_.replay_number = std::max<int32_t>(0, rn);
+        fms_state_.last_update_ns = rx_ns;
+      }
+      continue;
+    }
+    if (it->second == kFmsIsRedAllianceTopic) {
+      if (std::holds_alternative<bool>(f.value)) {
+        fms_state_.connected = true;
+        fms_state_.is_red_alliance = std::get<bool>(f.value);
+        fms_state_.last_update_ns = rx_ns;
+      }
+      continue;
+    }
 
     if (sim_pose_allowed && it->second == sim_pose_topic) {
       if (std::holds_alternative<std::vector<uint8_t>>(f.value)) {
@@ -1761,6 +1874,7 @@ void NetworkTablesAdapter::IoLoop() {
         last_source_wire_ts_us_ = 0;
         last_source_pub_ns_ = 0;
         has_published_source_since_sync_ = false;
+        fms_state_ = vision::FmsState{};
       }
 
       // 1. Publish retained WPILib struct schemas for AdvantageScope / DataLog
@@ -1862,6 +1976,20 @@ void NetworkTablesAdapter::IoLoop() {
                    {{"periodic", kSimPoseSubscribePeriodicS}, {"all", true}}}}},
             });
           }
+          ctrl.push_back({
+              {"method", "subscribe"},
+              {"params",
+               {{"topics",
+                 {std::string(kFmsControlDataTopic),
+                  std::string(kFmsEventNameTopic),
+                  std::string(kFmsMatchTypeTopic),
+                  std::string(kFmsMatchNumberTopic),
+                  std::string(kFmsReplayNumberTopic),
+                  std::string(kFmsIsRedAllianceTopic)}},
+                {"subuid", kFmsInfoSubUid},
+                {"options",
+                 {{"periodic", kFmsInfoSubscribePeriodicS}, {"all", true}}}}},
+          });
           for (auto& [k, topic] : pub_by_name_) {
             if (topic.announced) continue;
             nlohmann::json props = nlohmann::json::object();

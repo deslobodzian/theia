@@ -12,7 +12,6 @@ import {
   type CanvasLogicalSize,
 } from '../render/canvasMetrics';
 import {
-  buildProceduralFieldMesh3d,
   parseGlbFieldMesh,
   type FieldMesh3d,
 } from '../render/gltfMesh3d';
@@ -101,7 +100,7 @@ export function SlamViewport3D({snapshot, store, theme}: SlamViewport3DProps) {
   const prevFrameModeRef = useRef<SlamFrameMode>(frameMode);
   const resolvedMeshCacheRef = useRef<{
     cacheKey: string;
-    mesh: FieldMesh3d;
+    mesh: FieldMesh3d | null;
   } | null>(null);
 
   const snapRef = useRef(snapshot);
@@ -270,22 +269,24 @@ export function SlamViewport3D({snapshot, store, theme}: SlamViewport3DProps) {
       }
 
       const meshMode = fieldMeshModeRef.current;
+      const meshName = snap.field_3d?.active_mesh ?? '';
+      const hasGlb = meshName.length > 0;
       const fieldOpacity =
-        resolvedMode === 'field' ? fieldMeshOpacityForMode(meshMode) : 0;
+        resolvedMode === 'field' && hasGlb ? fieldMeshOpacityForMode(meshMode) : 0;
       let fieldMesh: FieldMesh3d | null = null;
-      if (fieldOpacity > 0) {
-        const meshName = snap.field_3d?.active_mesh ?? '';
-        const glbBuf = meshName ? store.getCachedFieldMeshGlb(meshName) : null;
-        const fieldKey = `${snap.field.name}:${snap.field.length_m}:${snap.field.width_m}:${snap.field.origin_convention ?? ''}`;
-        const cacheKey = `${fieldKey}|${meshName}|${glbBuf ? fieldMeshSeq : 'proc'}`;
-        if (resolvedMeshCacheRef.current?.cacheKey !== cacheKey) {
-          const parsed = glbBuf ? parseGlbFieldMesh(glbBuf, snap.field) : null;
-          resolvedMeshCacheRef.current = {
-            cacheKey,
-            mesh: parsed ?? buildProceduralFieldMesh3d(snap.field),
-          };
+      if (fieldOpacity > 0 && hasGlb) {
+        const glbBuf = store.getCachedFieldMeshGlb(meshName);
+        if (glbBuf) {
+          const fieldKey = `${snap.field.name}:${snap.field.length_m}:${snap.field.width_m}:${snap.field.origin_convention ?? ''}`;
+          const cacheKey = `${fieldKey}|${meshName}|${fieldMeshSeq}`;
+          if (resolvedMeshCacheRef.current?.cacheKey !== cacheKey) {
+            resolvedMeshCacheRef.current = {
+              cacheKey,
+              mesh: parseGlbFieldMesh(glbBuf, snap.field),
+            };
+          }
+          fieldMesh = resolvedMeshCacheRef.current.mesh;
         }
-        fieldMesh = resolvedMeshCacheRef.current.mesh;
       }
 
       const renderOpts = {
@@ -407,6 +408,8 @@ export function SlamViewport3D({snapshot, store, theme}: SlamViewport3DProps) {
   }
 
   const voxelCount = snapshot.slam?.voxel_count ?? store.getSlamCloud()?.point_count ?? 0;
+  const hasActiveGlb = activeFieldMeshName.length > 0;
+  const fieldMeshSelectDisabled = frameMode === 'local_camera' || !hasActiveGlb;
 
   return (
     <div className="slam-viewport-3d">
@@ -445,20 +448,26 @@ export function SlamViewport3D({snapshot, store, theme}: SlamViewport3DProps) {
           <select
             id={fieldMeshSelectId}
             className="field-select slam-3d-select"
-            value={fieldMeshMode}
-            disabled={frameMode === 'local_camera'}
+            value={hasActiveGlb ? fieldMeshMode : 'off'}
+            disabled={fieldMeshSelectDisabled}
             title={
-              frameMode === 'local_camera'
-                ? '3D Field overlay requires Field NWU localization'
-                : 'Overlay 3D FRC field mesh to compare against SLAM voxels'
+              !hasActiveGlb
+                ? 'Select or upload a .glb CAD model in Setup & Testing'
+                : frameMode === 'local_camera'
+                  ? '3D Field overlay requires Field NWU localization'
+                  : 'Overlay 3D FRC field .glb model to compare against SLAM voxels'
             }
             onChange={(e) => setFieldMeshMode(e.target.value as SlamFieldMeshMode)}
           >
-            {FIELD_MESH_MODE_OPTIONS.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
+            {hasActiveGlb ? (
+              FIELD_MESH_MODE_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))
+            ) : (
+              <option value="off">3D Field: No .glb</option>
+            )}
           </select>
 
           <label className="visually-hidden" htmlFor={colorSelectId}>
@@ -520,10 +529,10 @@ export function SlamViewport3D({snapshot, store, theme}: SlamViewport3DProps) {
         <span>{backend === 'webgl2' ? 'WebGL2' : '2D Fallback'}</span>
         <span>·</span>
         <span>{voxelCount.toLocaleString()} pts</span>
-        {frameMode === 'field' && fieldMeshMode !== 'off' && (
+        {frameMode === 'field' && hasActiveGlb && fieldMeshMode !== 'off' && (
           <>
             <span>·</span>
-            <span>{activeFieldMeshName || 'Procedural 3D'}</span>
+            <span>{activeFieldMeshName}</span>
           </>
         )}
         <span>·</span>

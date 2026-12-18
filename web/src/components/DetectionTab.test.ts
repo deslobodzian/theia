@@ -2,7 +2,7 @@ import {createElement} from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
 import {describe, expect, it} from 'vitest';
 import type {CameraState, DetectorSettings} from '../types';
-import {DetectionTab} from './DetectionTab';
+import {buildMaxSingleTagAmbiguityPatch, DetectionTab} from './DetectionTab';
 
 function makeCamera(detOverrides: Partial<DetectorSettings> = {}): CameraState {
   return {
@@ -247,5 +247,102 @@ describe('DetectionTab Advanced Detector Settings disclosure', () => {
     expect(engineIdx).toBeGreaterThan(-1);
     expect(detailsEndIdx).toBeGreaterThan(engineIdx);
     expect(warnIdx).toBeGreaterThan(detailsEndIdx);
+  });
+
+  it('renders Pose Validation & Single-Tag Trust fieldset above Advanced Detector Settings with exact bounds, percentage weight, and zero-shift disabled states', () => {
+    const html = renderDetectionTab(makeCamera(), false);
+    const poseFieldsetIdx = html.indexOf('Pose Validation &amp; Single-Tag Trust');
+    const advDetailsIdx = html.indexOf('Advanced Detector Settings');
+    expect(poseFieldsetIdx).toBeGreaterThan(-1);
+    expect(advDetailsIdx).toBeGreaterThan(poseFieldsetIdx);
+
+    // 1. reject_single_tag_poses checkbox
+    const rejectInput = html.match(/<input[^>]*name="reject_single_tag_poses"[^>]*>/);
+    expect(rejectInput).not.toBeNull();
+    expect(rejectInput![0]).toContain('type="checkbox"');
+    expect(rejectInput![0]).not.toContain('checked=""');
+
+    // 2. max_single_tag_ambiguity [0.01, 1] default 0.25
+    const maxAmbInput = html.match(/<input[^>]*name="max_single_tag_ambiguity"[^>]*>/);
+    expect(maxAmbInput).not.toBeNull();
+    expect(maxAmbInput![0]).toContain('min="0.01"');
+    expect(maxAmbInput![0]).toContain('max="1"');
+    expect(maxAmbInput![0]).toContain('step="0.01"');
+    expect(maxAmbInput![0]).toContain('value="0.25"');
+
+    // 3. high_ambiguity_warning_threshold [0, 1] default 0.15
+    const warnAmbInput = html.match(
+      /<input[^>]*name="high_ambiguity_warning_threshold"[^>]*>/,
+    );
+    expect(warnAmbInput).not.toBeNull();
+    expect(warnAmbInput![0]).toContain('min="0"');
+    expect(warnAmbInput![0]).toContain('max="1"');
+    expect(warnAmbInput![0]).toContain('step="0.01"');
+    expect(warnAmbInput![0]).toContain('value="0.15"');
+
+    // 4. single_tag_trust_scale [0.05, 1] default 0.35 -> 35%
+    const trustInput = html.match(/<input[^>]*name="single_tag_trust_scale"[^>]*>/);
+    expect(trustInput).not.toBeNull();
+    expect(trustInput![0]).toContain('min="0.05"');
+    expect(trustInput![0]).toContain('max="1"');
+    expect(trustInput![0]).toContain('step="0.05"');
+    expect(trustInput![0]).toContain('value="0.35"');
+    expect(trustInput![0]).not.toContain('disabled=""');
+    expect(html).toContain('>35%<');
+
+    // 5. max_tag_range_m [0.5, 20] default 8.0 m
+    const rangeInput = html.match(/<input[^>]*name="max_tag_range_m"[^>]*>/);
+    expect(rangeInput).not.toBeNull();
+    expect(rangeInput![0]).toContain('min="0.5"');
+    expect(rangeInput![0]).toContain('max="20"');
+    expect(rangeInput![0]).toContain('step="0.5"');
+    expect(rangeInput![0]).toContain('value="8"');
+    expect(html).toContain('>8.0 m<');
+
+    // 6. max_reproj_error_px [0.5, 25] default 3.5 px
+    const reprojInput = html.match(/<input[^>]*name="max_reproj_error_px"[^>]*>/);
+    expect(reprojInput).not.toBeNull();
+    expect(reprojInput![0]).toContain('min="0.5"');
+    expect(reprojInput![0]).toContain('max="25"');
+    expect(reprojInput![0]).toContain('step="0.5"');
+    expect(reprojInput![0]).toContain('value="3.5"');
+    expect(html).toContain('>3.5 px<');
+
+    // Disabling single_tag_trust_scale in-place when reject_single_tag_poses is true
+    const rejectEnabledHtml = renderDetectionTab(
+      makeCamera({reject_single_tag_poses: true}),
+      false,
+    );
+    const disabledTrustInput = rejectEnabledHtml.match(
+      /<input[^>]*name="single_tag_trust_scale"[^>]*>/,
+    );
+    expect(disabledTrustInput).not.toBeNull();
+    expect(disabledTrustInput![0]).toContain('disabled=""');
+
+    // Match Lock disables all 6 pose-validation controls
+    const lockedHtml = renderDetectionTab(makeCamera(), true);
+    for (const controlName of [
+      'reject_single_tag_poses',
+      'max_single_tag_ambiguity',
+      'high_ambiguity_warning_threshold',
+      'single_tag_trust_scale',
+      'max_tag_range_m',
+      'max_reproj_error_px',
+    ]) {
+      const lockedTag = lockedHtml.match(
+        new RegExp(`<input[^>]*name="${controlName}"[^>]*>`),
+      );
+      expect(lockedTag, `missing locked pose control ${controlName}`).not.toBeNull();
+      expect(lockedTag![0]).toContain('disabled=""');
+    }
+
+    // Atomic lowering of high_ambiguity_warning_threshold when max_single_tag_ambiguity drops below it
+    expect(buildMaxSingleTagAmbiguityPatch(0.1, 0.15)).toEqual({
+      max_single_tag_ambiguity: 0.1,
+      high_ambiguity_warning_threshold: 0.1,
+    });
+    expect(buildMaxSingleTagAmbiguityPatch(0.3, 0.15)).toEqual({
+      max_single_tag_ambiguity: 0.3,
+    });
   });
 });

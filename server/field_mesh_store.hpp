@@ -19,6 +19,9 @@ inline constexpr size_t kMaxFieldMeshUploadBytes = 128u * 1024u * 1024u;
 inline constexpr size_t kMaxListedFieldMeshes = 256u;
 // Maximum field mesh filename length in bytes (POSIX NAME_MAX).
 inline constexpr size_t kMaxFieldMeshFilenameBytes = 255u;
+// Minimum alphanumeric token length when matching .glb stems to FieldLayout
+// names/paths (avoids spurious single-character token matches).
+inline constexpr size_t kMinFieldMeshTokenLen = 2u;
 
 // glTF 2.0 binary container (.glb) 12-byte little-endian header contract:
 //   [0..3]  uint32 magic   == 0x46546C67 ("glTF")
@@ -87,5 +90,15 @@ bool ResolveFieldMeshPath(const std::filesystem::path& fields_dir,
                           std::string_view mesh_name,
                           std::filesystem::path* resolved_out,
                           std::string* error = nullptr);
+
+// Ranks candidate `.glb` meshes for automatic selection against an active
+// FieldLayout's `layout_name` and `layout_path` stem. Prefers meshes whose
+// lowercase stem shares the most tokens (e.g. "2026" + "rebuilt") with the
+// layout, breaks positive ties by fewer unmatched stem tokens, and falls back
+// to deterministic lexicographical filename order.
+std::vector<FieldMeshEntry> RankFieldMeshesForLayout(
+    std::vector<FieldMeshEntry> entries,
+    std::string_view layout_name,
+    std::string_view layout_path);
 
 }  // namespace vision::server
