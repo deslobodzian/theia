@@ -51,6 +51,7 @@ import {
   getFieldBounds,
   GOOD_CALIBRATION_RMS_PX,
   inferFieldOriginConvention,
+  isCameraConfigured,
   isCameraPoseCapable,
   isCameraUpsideDown,
   MAX_CHARUCO_DIM,
@@ -1363,5 +1364,110 @@ describe('decodeVis2Packet', () => {
     expect(overlays.cameras.cam0[1].tags[0].center).toEqual([150, 150]);
     expect(overlays.cameras.cam0[1].objects).toHaveLength(1);
     expect(overlays.cameras.cam0[1].objects[0].confidence).toBe(1);
+  });
+
+  it('normalizes optional CameraState.hardware_id and classifies configured vs unconfigured cameras', () => {
+    const normalized = normalizeCameraState({
+      stable_key: '0x21240000af12076',
+      camera_id: 0,
+      name: 'Front_Right',
+      usb_port: 'usb-1',
+      device_id: '0x21240000af12076',
+      hardware_id: 'usb:0af1:2076',
+      enabled: true,
+      status: 'ok',
+      os_fault: 'none',
+      fault_message: '',
+      port_swapped: false,
+      identify_active: false,
+      identify_remaining_ms: 0,
+      active_backend: 'gpu-metal-dense',
+      requested_mode: {width: 1280, height: 720, fps: 60, format: 'Gray8'},
+      negotiated_mode: {width: 1280, height: 720, fps: 60, format: 'Gray8'},
+      mode_mismatch: false,
+      fps_degraded: false,
+      actual_fps: 60,
+      latency_ms: 2,
+      frame_age_ms: 10,
+      estimated_bitrate_kbps: 400,
+      frames_captured: 10,
+      frames_processed: 10,
+      frames_dropped: 0,
+      visible_tag_count: 1,
+      requested_controls: {auto_exposure: false, exposure_ms: 4, auto_gain: false, gain: 10},
+      actual_controls: {auto_exposure: false, exposure_ms: 4, auto_gain: false, gain: 10},
+      capabilities: {manual_exposure_supported: true, manual_gain_supported: true, notice: ''},
+      exposure_ignored: false,
+      gain_ignored: false,
+      calibrated_for_resolution: false,
+      active_calibration_key: '',
+      calibrations: {},
+      calibration_session: {
+        active: false,
+        resolution_key: '1280x720',
+        samples_captured: 0,
+        min_samples: 10,
+        coverage_grid: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        scale_buckets: {near: 0, mid: 0, far: 0},
+        skew_diversity_ok: false,
+        ready_to_solve: false,
+        guidance: '',
+        last_reproj_error_px: null,
+        last_quality_label: null,
+        error: null,
+      },
+      extrinsics: null,
+      extrinsics_valid: false,
+      detector: {} as never,
+      stream: {enabled: true, max_fps: 15, scale: 0.5, quality: 72},
+      latest_result: null,
+    });
+    expect(normalized.hardware_id).toBe('usb:0af1:2076');
+    expect(isCameraConfigured(normalized)).toBe(false);
+    expect(
+      isCameraConfigured({
+        extrinsics: {
+          x_m: 0.2,
+          y_m: 0,
+          z_m: 0.5,
+          roll_rad: 0,
+          pitch_rad: 0,
+          yaw_rad: 0,
+          roll_deg: 0,
+          pitch_deg: 0,
+          yaw_deg: 0,
+        },
+        extrinsics_valid: true,
+        calibrations: {},
+      }),
+    ).toBe(true);
+    expect(
+      isCameraConfigured({
+        extrinsics: null,
+        extrinsics_valid: false,
+        calibrations: {
+          '1280x720': {
+            width: 1280,
+            height: 720,
+            distortion_model: 'radtan',
+            fx: 800,
+            fy: 800,
+            cx: 640,
+            cy: 360,
+            reproj_error_px: 0.25,
+            quality_label: 'Good',
+            timestamp_iso: '2026-04-01T00:00:00Z',
+          },
+        },
+      }),
+    ).toBe(true);
+    expect(
+      isCameraConfigured({
+        extrinsics: null,
+        extrinsics_valid: false,
+        calibrations: {},
+        raw_invalid_extrinsics: {x_m: 'nan'},
+      }),
+    ).toBe(true);
   });
 });

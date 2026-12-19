@@ -57,6 +57,7 @@ import {normalizeSlamGridPayload, parseSlamCloudBinary} from './slamBinary';
 
 // HTTP status codes handled specifically by vision_server REST API.
 const HTTP_STATUS_NO_CONTENT = 204;
+const HTTP_STATUS_CLIENT_ERROR_MIN = 400;
 const HTTP_STATUS_BAD_REQUEST = 400;
 const HTTP_STATUS_FORBIDDEN = 403;
 const HTTP_STATUS_NOT_FOUND = 404;
@@ -112,6 +113,7 @@ export interface VisionTransport {
   refreshState(): Promise<AppSnapshot>;
   rescanCameras(): Promise<AppSnapshot>;
   deleteCamera(stableKey: string): Promise<AppSnapshot>;
+  clearOfflineCameras(): Promise<AppSnapshot>;
   updateCameraConfig(
     stableKey: string,
     patch: CameraConfigPatch,
@@ -233,6 +235,7 @@ export class LiveVisionTransport implements VisionTransport {
   private lastWsActivityMs = 0;
   private pollInFlight = false;
   private hasConnectedOnce = false;
+  private hasReceivedSnapshot = false;
 
   private selectedCameraKey: string | null = null;
   private viewMode: StreamViewMode = 'overview';
@@ -254,6 +257,7 @@ export class LiveVisionTransport implements VisionTransport {
     this.stopped = false;
     this.backoffMs = this.minBackoffMs;
     this.hasConnectedOnce = false;
+    this.hasReceivedSnapshot = false;
     this.lastWsActivityMs = performance.now();
 
     this.callbacks.onConnectionChange('connecting');
@@ -302,6 +306,7 @@ export class LiveVisionTransport implements VisionTransport {
     }
     this.callbacks?.onConnectionChange('disconnected');
     this.callbacks = null;
+    this.hasReceivedSnapshot = false;
   }
 
   setStreamSelection(stableKey: string | null, view: StreamViewMode): void {
@@ -399,6 +404,7 @@ export class LiveVisionTransport implements VisionTransport {
           ) {
             this.callbacks?.onFusion?.(msg.fusion, msg.age_ms, now);
           } else if (msg.type === 'state' && msg.snapshot && typeof msg.snapshot === 'object') {
+            this.hasReceivedSnapshot = true;
             this.callbacks?.onLinkActivity?.(now);
             this.callbacks?.onSnapshot(msg.snapshot);
           }
@@ -488,10 +494,21 @@ export class LiveVisionTransport implements VisionTransport {
     try {
       const snap = await this.requestJson<AppSnapshot>('GET', '/api/state');
       if (!this.stopped) {
+        this.hasReceivedSnapshot = true;
         this.callbacks?.onSnapshot(snap);
       }
-    } catch {
-      // Server may be rebooting or offline; reconnect loop handles recovery.
+    } catch (err) {
+      if (this.stopped) return;
+      // Surface explicit HTTP rejections (e.g. 403 forbidden Host header) immediately, and
+      // surface initial connection failures before the first snapshot arrives so the startup
+      // screen is diagnosable. Once connected, suppress transient network errors during
+      // reboot/reconnect because the WebSocket reconnecting banner already handles them.
+      if (
+        err instanceof TransportError &&
+        (err.status >= HTTP_STATUS_CLIENT_ERROR_MIN || !this.hasReceivedSnapshot)
+      ) {
+        this.callbacks?.onError?.(err);
+      }
     } finally {
       this.pollInFlight = false;
     }
@@ -522,6 +539,8 @@ export class LiveVisionTransport implements VisionTransport {
         detail = 'Match Lock change rejected (403): invalid unlock token.';
       } else if (detail === 'confirm_unlock_required') {
         detail = 'Unlock rejected (403): explicit unlock confirmation is required.';
+      } else if (detail.toLowerCase().includes('forbidden host')) {
+        detail = `Host header rejected (403): ${detail}. Connect using the Mac mini IP address, localhost, or its configured .local hostname.`;
       }
     }
     if (locked && !detail.toLowerCase().includes('lock')) {
@@ -592,6 +611,7 @@ export class LiveVisionTransport implements VisionTransport {
 
   async refreshState(): Promise<AppSnapshot> {
     const snap = await this.requestJson<AppSnapshot>('GET', '/api/state');
+    this.hasReceivedSnapshot = true;
     this.callbacks?.onSnapshot(snap);
     return snap;
   }
@@ -611,6 +631,15 @@ export class LiveVisionTransport implements VisionTransport {
     const snap = await this.requestJson<AppSnapshot>(
       'DELETE',
       this.camPath(stableKey, ''),
+    );
+    this.callbacks?.onSnapshot(snap);
+    return snap;
+  }
+
+  async clearOfflineCameras(): Promise<AppSnapshot> {
+    const snap = await this.requestJson<AppSnapshot>(
+      'DELETE',
+      '/api/cameras/offline',
     );
     this.callbacks?.onSnapshot(snap);
     return snap;

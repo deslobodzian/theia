@@ -1058,4 +1058,128 @@ describe('LiveVisionTransport resilience', () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  it('surfaces initial GET /api/state HTTP 403 forbidden Host header via onError while keeping post-connect reboot polls quiet', async () => {
+    const origFetch = globalThis.fetch;
+    const origWs = globalThis.WebSocket;
+    let mode: 'forbidden' | 'ok' | 'network_down' = 'forbidden';
+
+    class StubWebSocket {
+      static readonly OPEN = 1;
+      static readonly CLOSED = 3;
+      readyState = StubWebSocket.CLOSED;
+      binaryType = 'blob';
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      send() {}
+      close() {}
+    }
+
+    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+    globalThis.fetch = vi.fn(async () => {
+      if (mode === 'forbidden') {
+        return new Response(JSON.stringify({error: 'forbidden Host header'}), {
+          status: 403,
+          headers: {'Content-Type': 'application/json'},
+        });
+      }
+      if (mode === 'ok') {
+        return new Response(JSON.stringify({cameras: []}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json'},
+        });
+      }
+      throw new TypeError('Failed to fetch');
+    }) as typeof fetch;
+
+    try {
+      const reportedErrors: Error[] = [];
+      let snapshots = 0;
+      const transport = new LiveVisionTransport({
+        httpBaseUrl: 'http://outlierss-mac-mini.local:5805',
+        statePollMs: 0,
+        wsSilenceTimeoutMs: 0,
+      });
+      transport.start({
+        onSnapshot() {
+          snapshots += 1;
+        },
+        onPacket() {},
+        onConnectionChange() {},
+        onError(err) {
+          reportedErrors.push(err);
+        },
+      });
+
+      // Flush initial pollStateQuietly() microtasks -> 403 surfaces immediately via onError
+      await new Promise((r) => setTimeout(r, 0));
+      expect(snapshots).toBe(0);
+      expect(reportedErrors).toHaveLength(1);
+      const firstErr = reportedErrors[0] as TransportError;
+      expect(firstErr).toBeInstanceOf(TransportError);
+      expect(firstErr.status).toBe(403);
+      expect(firstErr.code).toBe('forbidden Host header');
+      expect(firstErr.message).toMatch(/403.*forbidden Host header/i);
+
+      // Once a snapshot arrives via refreshState, transient network-down background polls stay quiet
+      mode = 'ok';
+      await transport.refreshState();
+      expect(snapshots).toBe(1);
+
+      mode = 'network_down';
+      await (transport as unknown as {pollStateQuietly(): Promise<void>}).pollStateQuietly();
+      expect(reportedErrors).toHaveLength(1);
+
+      transport.stop();
+    } finally {
+      globalThis.fetch = origFetch;
+      globalThis.WebSocket = origWs;
+    }
+  });
+
+  it('calls DELETE /api/cameras/offline on clearOfflineCameras and propagates 423 Match Lock', async () => {
+    const origFetch = globalThis.fetch;
+    const calls: Array<{method: string; url: string}> = [];
+    let locked = false;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({method: init?.method ?? 'GET', url: String(input)});
+      if (locked) {
+        return new Response(
+          JSON.stringify({error: 'Match Lock active', match_lock: true}),
+          {status: 423, headers: {'Content-Type': 'application/json'}},
+        );
+      }
+      return new Response(JSON.stringify({cameras: [], match_lock: false}), {
+        status: 200,
+        headers: {'Content-Type': 'application/json'},
+      });
+    }) as typeof fetch;
+
+    try {
+      const transport = new LiveVisionTransport({
+        httpBaseUrl: 'http://127.0.0.1:5805',
+        statePollMs: 0,
+        wsSilenceTimeoutMs: 0,
+      });
+      const res = await transport.clearOfflineCameras();
+      expect(res.cameras).toEqual([]);
+
+      locked = true;
+      await expect(transport.clearOfflineCameras()).rejects.toMatchObject({
+        name: 'TransportError',
+        status: 423,
+        locked: true,
+      });
+
+      expect(calls).toEqual([
+        {method: 'DELETE', url: 'http://127.0.0.1:5805/api/cameras/offline'},
+        {method: 'DELETE', url: 'http://127.0.0.1:5805/api/cameras/offline'},
+      ]);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

@@ -6579,5 +6579,219 @@ TEST(PoseTrustConfigTest,
   EXPECT_EQ(AprilTagBackendBuildCountForTesting() - builds_before, 0u);
 }
 
+TEST(CameraHardwareFingerprintTest, ExtractsMacOsUsbVidPidAndFailsClosed) {
+  // Real macOS AVFoundation UVC uniqueIDs ("0x" + 1..8 location hex + 8 VID/PID hex).
+  EXPECT_EQ(ExtractMacOsUsbVidPidFromUniqueId("0x21240000af12076"),
+            "usb:0af1:2076");
+  EXPECT_EQ(ExtractMacOsUsbVidPidFromUniqueId("0x1100000edc2076"),
+            "usb:0edc:2076");
+  EXPECT_EQ(ExtractMacOsUsbVidPidFromUniqueId("0x21210000edc2076"),
+            "usb:0edc:2076");
+  EXPECT_EQ(ExtractMacOsUsbVidPidFromUniqueId("0X142000000C456366"),
+            "usb:0c45:6366");
+  // Minimum valid length: 1 location hex digit + 8 VID/PID hex digits = 9.
+  EXPECT_EQ(ExtractMacOsUsbVidPidFromUniqueId("0x10c456366"), "usb:0c45:6366");
+
+  // Fail closed on FaceTime UUIDs, malformed hex, bad lengths, and zero VID/PID.
+  EXPECT_EQ(ExtractMacOsUsbVidPidFromUniqueId(
+                "1F06D5FF-1234-5678-9ABC-DEF012345678"),
+            "");
+  EXPECT_EQ(ExtractMacOsUsbVidPidFromUniqueId(""), "");
+  EXPECT_EQ(ExtractMacOsUsbVidPidFromUniqueId("0x"), "");
+  EXPECT_EQ(ExtractMacOsUsbVidPidFromUniqueId("0x0c456366"), "");
+  EXPECT_EQ(ExtractMacOsUsbVidPidFromUniqueId("0x1234567890c456366"), "");
+  EXPECT_EQ(ExtractMacOsUsbVidPidFromUniqueId("21240000af12076"), "");
+  EXPECT_EQ(ExtractMacOsUsbVidPidFromUniqueId("0x21240000af1207g"), "");
+  EXPECT_EQ(ExtractMacOsUsbVidPidFromUniqueId("0x212400000002076"), "");
+  EXPECT_EQ(ExtractMacOsUsbVidPidFromUniqueId("0x21240000af10000"), "");
+}
+
+TEST(CameraRebindAndClassificationTest,
+     EffectiveHardwareIdAndConfiguredClassification) {
+  // Legacy entry without saved hardware_id derives VID:PID from stable_key.
+  CameraConfigEntry legacy_right;
+  legacy_right.stable_key = "0x21240000af12076";
+  EXPECT_EQ(EffectiveCameraHardwareId(legacy_right), "usb:0af1:2076");
+  EXPECT_FALSE(IsCameraEntryConfigured(legacy_right));
+
+  // Explicit hardware_id takes precedence over stable_key derivation.
+  CameraConfigEntry explicit_hw = legacy_right;
+  explicit_hw.hardware_id = "usb:1234:5678";
+  EXPECT_EQ(EffectiveCameraHardwareId(explicit_hw), "usb:1234:5678");
+
+  // Non-USB key without explicit hardware_id returns empty.
+  CameraConfigEntry facetime;
+  facetime.stable_key = "1F06D5FF-1234-5678-9ABC-DEF012345678";
+  EXPECT_EQ(EffectiveCameraHardwareId(facetime), "");
+
+  // Configured iff valid extrinsics, >= 1 calibration, or raw_invalid_extrinsics.
+  CameraConfigEntry with_ext;
+  with_ext.stable_key = "cam-ext";
+  with_ext.extrinsics = CameraExtrinsics{0.2, 0.1, 0.4, 0.0, 0.0, 0.0};
+  EXPECT_TRUE(IsCameraEntryConfigured(with_ext));
+
+  CameraConfigEntry with_cal;
+  with_cal.stable_key = "cam-cal";
+  CalibrationRecord rec;
+  rec.camera_model =
+      gpu_apriltags::CameraModel::make_pinhole(800.0, 800.0, 640.0, 360.0, 1280, 720);
+  rec.reproj_error_px = 0.22;
+  rec.quality_label = "Good";
+  with_cal.calibrations["1280x720"] = rec;
+  EXPECT_TRUE(IsCameraEntryConfigured(with_cal));
+
+  CameraConfigEntry with_raw_invalid_ext;
+  with_raw_invalid_ext.stable_key = "cam-bad-ext";
+  with_raw_invalid_ext.raw_invalid_extrinsics = nlohmann::json{{"x_m", "bad"}};
+  EXPECT_TRUE(IsCameraEntryConfigured(with_raw_invalid_ext));
+}
+
+TEST(CameraRebindAndClassificationTest,
+     FindUniqueRebindCandidateEnforcesStrictOneToOne) {
+  const std::vector<RebindCandidateDevice> live_unique = {
+      {"0x21240000af12076", "usb:0af1:2076"},
+      {"0x21210000edc2076", "usb:0edc:2076"},
+  };
+  const std::vector<RebindCandidateDevice> matched_other = {
+      {"0x21210000edc2076", "usb:0edc:2076"},
+  };
+  const std::vector<RebindCandidateDevice> offline_unique = {
+      {"0x21140000af12076", "usb:0af1:2076"},
+  };
+
+  // Unique 1-to-1 USB port move succeeds.
+  const auto match = FindUniqueRebindCandidate(
+      "usb:0af1:2076", live_unique, matched_other, offline_unique);
+  ASSERT_TRUE(match.has_value());
+  EXPECT_EQ(*match, "0x21140000af12076");
+
+  // Empty hardware_id fails closed.
+  EXPECT_FALSE(
+      FindUniqueRebindCandidate("", live_unique, matched_other, offline_unique)
+          .has_value());
+
+  // 2 identical live cameras (same VID:PID) fail closed.
+  const std::vector<RebindCandidateDevice> live_dup = {
+      {"0x21240000c456366", "usb:0c45:6366"},
+      {"0x21250000c456366", "usb:0c45:6366"},
+  };
+  const std::vector<RebindCandidateDevice> offline_ov = {
+      {"0x21140000c456366", "usb:0c45:6366"},
+  };
+  EXPECT_FALSE(
+      FindUniqueRebindCandidate("usb:0c45:6366", live_dup, {}, offline_ov)
+          .has_value());
+
+  // 0 live cameras with incoming_hardware_id fails closed.
+  EXPECT_FALSE(
+      FindUniqueRebindCandidate("usb:9999:8888", live_unique, {}, offline_ov)
+          .has_value());
+
+  // Already-matched live slot with same hardware_id fails closed.
+  const std::vector<RebindCandidateDevice> live_single_ov = {
+      {"0x21240000c456366", "usb:0c45:6366"},
+  };
+  const std::vector<RebindCandidateDevice> matched_same_ov = {
+      {"0x21200000c456366", "usb:0c45:6366"},
+  };
+  EXPECT_FALSE(FindUniqueRebindCandidate("usb:0c45:6366", live_single_ov,
+                                         matched_same_ov, offline_ov)
+                   .has_value());
+
+  // 2 offline saved entries sharing same VID:PID (Left & Right identical cameras)
+  // fail closed so Left/Right can NEVER swap.
+  const std::vector<RebindCandidateDevice> offline_dup_ov = {
+      {"0x21110000c456366", "usb:0c45:6366"},
+      {"0x21120000c456366", "usb:0c45:6366"},
+  };
+  EXPECT_FALSE(FindUniqueRebindCandidate("usb:0c45:6366", live_single_ov, {},
+                                         offline_dup_ov)
+                   .has_value());
+
+  // 0 offline entries matching fails closed.
+  EXPECT_FALSE(
+      FindUniqueRebindCandidate("usb:0af1:2076", live_unique, matched_other, {})
+          .has_value());
+
+  // Corrupt offline entry with empty stable_key fails closed.
+  const std::vector<RebindCandidateDevice> offline_empty_key = {
+      {"", "usb:0af1:2076"},
+  };
+  EXPECT_FALSE(FindUniqueRebindCandidate("usb:0af1:2076", live_unique,
+                                         matched_other, offline_empty_key)
+                   .has_value());
+}
+
+TEST(CameraRebindAndClassificationTest,
+     HardwareIdJsonRoundTripAndLegacyCompatibility) {
+  VisionConfig cfg;
+  CameraConfigEntry cam;
+  cam.stable_key = "0x21240000af12076";
+  cam.name = "Front_Right";
+  cam.usb_port = "macOS-USB-0x21240000";
+  cam.hardware_id = "usb:0af1:2076";
+  cam.extrinsics = CameraExtrinsics{0.25, -0.18, 0.35, 0.0, 0.0, 0.0};
+  cfg.cameras[cam.stable_key] = cam;
+
+  const nlohmann::json j = ExportJson(cfg);
+  ASSERT_TRUE(j["cameras"][cam.stable_key].contains("hardware_id"));
+  EXPECT_EQ(j["cameras"][cam.stable_key]["hardware_id"], "usb:0af1:2076");
+
+  VisionConfig imported;
+  std::string err;
+  ASSERT_TRUE(ImportJson(j, &imported, &err)) << err;
+  ASSERT_EQ(imported.cameras.count(cam.stable_key), 1u);
+  EXPECT_EQ(imported.cameras[cam.stable_key].hardware_id, "usb:0af1:2076");
+
+  // Legacy JSON without hardware_id parses cleanly and derives VID:PID.
+  nlohmann::json legacy_cam_json = cam.ToJson();
+  legacy_cam_json.erase("hardware_id");
+  CameraConfigEntry legacy_parsed;
+  ASSERT_TRUE(CameraConfigEntryFromJson(legacy_cam_json, &legacy_parsed, &err))
+      << err;
+  EXPECT_EQ(legacy_parsed.hardware_id, "");
+  EXPECT_EQ(EffectiveCameraHardwareId(legacy_parsed), "usb:0af1:2076");
+
+  // Non-string hardware_id fails strict parse.
+  nlohmann::json bad_hw_json = cam.ToJson();
+  bad_hw_json["hardware_id"] = 12345;
+  CameraConfigEntry bad_parsed;
+  EXPECT_FALSE(CameraConfigEntryFromJson(bad_hw_json, &bad_parsed, &err));
+
+  // Disk round-trip and lenient warning load for bad hardware_id type.
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / "theia_hw_id_test";
+  std::error_code ec;
+  std::filesystem::create_directories(tmp_dir, ec);
+  const auto cfg_path = tmp_dir / "vision_config.json";
+  ASSERT_TRUE(SaveToFile(cfg_path, cfg, &err)) << err;
+
+  VisionConfig loaded;
+  std::vector<std::string> warnings;
+  ASSERT_TRUE(LoadFromFileWithWarnings(cfg_path, &loaded, &warnings, &err))
+      << err;
+  EXPECT_TRUE(warnings.empty());
+  ASSERT_EQ(loaded.cameras.count(cam.stable_key), 1u);
+  EXPECT_EQ(loaded.cameras[cam.stable_key].hardware_id, "usb:0af1:2076");
+
+  // Write JSON with non-string hardware_id -> lenient loader warns and resets.
+  nlohmann::json bad_doc = j;
+  bad_doc["cameras"][cam.stable_key]["hardware_id"] = 42;
+  {
+    std::ofstream ofs(cfg_path, std::ios::binary | std::ios::trunc);
+    ofs << bad_doc.dump(2);
+  }
+  VisionConfig lenient_loaded;
+  warnings.clear();
+  ASSERT_TRUE(
+      LoadFromFileWithWarnings(cfg_path, &lenient_loaded, &warnings, &err))
+      << err;
+  EXPECT_FALSE(warnings.empty());
+  EXPECT_EQ(lenient_loaded.cameras[cam.stable_key].hardware_id, "");
+  EXPECT_EQ(EffectiveCameraHardwareId(lenient_loaded.cameras[cam.stable_key]),
+            "usb:0af1:2076");
+  std::filesystem::remove_all(tmp_dir, ec);
+}
+
 }  // namespace
 }  // namespace vision

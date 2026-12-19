@@ -3,6 +3,7 @@ import {renderToStaticMarkup} from 'react-dom/server';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import {
   buildConfigExportFilename,
+  ConnectingState,
   formatDocumentTitle,
   parsePageFromSearch,
 } from './App';
@@ -10,15 +11,30 @@ import {CalibrationTab} from './components/CalibrationTab';
 import {CameraTuningView} from './components/CameraTuningView';
 import {CaptureStreamTab} from './components/CaptureStreamTab';
 import {CommittedRangeSlider} from './components/CommittedRangeSlider';
-import {FieldFusionView} from './components/FieldFusionView';
+import {
+  buildContributingCameraSlots,
+  FieldFusionView,
+  filterOrderedPerCameraPoses,
+  formatConfiguredOfflineNotice,
+  getConfiguredOfflineCameras,
+} from './components/FieldFusionView';
 import {
   CopySettingsDialog,
   DeleteCameraDialog,
   ImportConfigDialog,
 } from './components/Modals';
-import {OverviewGrid} from './components/OverviewGrid';
+import {
+  describeSavedCameraConfig,
+  OverviewGrid,
+} from './components/OverviewGrid';
 import {extractRecordingDownloadFilename} from './components/RecordingsView';
-import {previewTeamIp, SetupTestingView} from './components/SetupTestingView';
+import {
+  formatFrcTeamIp,
+  formatNt4ServerHostHint,
+  previewTeamIp,
+  resolveNextNtHostOnTeamChange,
+  SetupTestingView,
+} from './components/SetupTestingView';
 import {
   isLoopbackHostname,
   shouldConfirmMatchLockAction,
@@ -41,6 +57,7 @@ import {createVisionStore} from './store/visionStore';
 import {
   DEFAULT_SIM_ROBOT_POSE_TOPIC,
   getFieldBounds,
+  isDefaultLoopbackHost,
   MAX_FRC_TEAM_NUMBER,
   MAX_LATENCY_OFFSET_MS,
   MAX_TCP_PORT,
@@ -2023,5 +2040,450 @@ describe('Transport-aware talOS IPC vs NT4 rendering & POST /api/talos', () => {
     } finally {
       store.stop();
     }
+  });
+});
+
+describe('NT4 team loopback auto-clear & initial 403 connection diagnostics', () => {
+  it('formats FRC team IPs cleanly and auto-clears default loopback hosts on team changes while preserving explicit overrides', () => {
+    expect(formatFrcTeamIp(1)).toBe('10.0.1.2');
+    expect(formatFrcTeamIp(42)).toBe('10.0.42.2');
+    expect(formatFrcTeamIp(5687)).toBe('10.56.87.2');
+    expect(formatFrcTeamIp(MAX_FRC_TEAM_NUMBER)).toBe('10.255.99.2');
+    expect(formatFrcTeamIp(0)).toBeNull();
+    expect(formatFrcTeamIp(-5)).toBeNull();
+    expect(formatFrcTeamIp(MAX_FRC_TEAM_NUMBER + 1)).toBeNull();
+    expect(formatFrcTeamIp(56.87)).toBeNull();
+    expect(formatFrcTeamIp(Number.NaN)).toBeNull();
+
+    expect(isDefaultLoopbackHost('127.0.0.1')).toBe(true);
+    expect(isDefaultLoopbackHost('localhost')).toBe(true);
+    expect(isDefaultLoopbackHost(' LOCALHOST ')).toBe(true);
+    expect(isDefaultLoopbackHost('')).toBe(false);
+    expect(isDefaultLoopbackHost('10.56.87.2')).toBe(false);
+    expect(isDefaultLoopbackHost('roborio-5687-frc.local')).toBe(false);
+
+    // Changing Team 0 -> 5687 auto-clears default loopback placeholder when host wasn't manually edited in this session.
+    expect(resolveNextNtHostOnTeamChange('5687', '127.0.0.1', false)).toBe('');
+    expect(resolveNextNtHostOnTeamChange('5687', 'localhost', false)).toBe('');
+    expect(resolveNextNtHostOnTeamChange('5687', ' 127.0.0.1 ', false)).toBe('');
+
+    // Explicit host edit in the current session is ALWAYS preserved (including explicit loopback override).
+    expect(resolveNextNtHostOnTeamChange('5687', '127.0.0.1', true)).toBe('127.0.0.1');
+    expect(resolveNextNtHostOnTeamChange('5687', 'localhost', true)).toBe('localhost');
+
+    // Non-loopback custom host is never auto-cleared when changing team number.
+    expect(resolveNextNtHostOnTeamChange('5687', '10.56.87.9', false)).toBe('10.56.87.9');
+    expect(resolveNextNtHostOnTeamChange('5687', 'roborio-5687-frc.local', false)).toBe(
+      'roborio-5687-frc.local',
+    );
+
+    // Zero, empty, or out-of-range team numbers do not clear the host.
+    expect(resolveNextNtHostOnTeamChange('0', '127.0.0.1', false)).toBe('127.0.0.1');
+    expect(resolveNextNtHostOnTeamChange('', '127.0.0.1', false)).toBe('127.0.0.1');
+    expect(
+      resolveNextNtHostOnTeamChange(String(MAX_FRC_TEAM_NUMBER + 1), '127.0.0.1', false),
+    ).toBe('127.0.0.1');
+  });
+
+  it('renders clear fixed-height Server Host resolution hints in SetupTestingView for both auto-resolved and overridden states', () => {
+    expect(formatNt4ServerHostHint('5687', '')).toEqual({
+      text: 'Resolves to 10.56.87.2 (Team 5687)',
+      tone: 'neutral',
+    });
+    expect(formatNt4ServerHostHint('5687', '127.0.0.1')).toEqual({
+      text: 'Explicit host "127.0.0.1" overrides Team 5687 (clear host to use 10.56.87.2)',
+      tone: 'warn',
+    });
+    expect(formatNt4ServerHostHint(String(MAX_FRC_TEAM_NUMBER + 1), '')).toMatchObject({
+      tone: 'fault',
+    });
+
+    const baseNt4 = makeSnapshot().nt4;
+    const renderSetup = (teamNumber: number, serverHost: string) =>
+      renderToStaticMarkup(
+        createElement(SetupTestingView, {
+          snapshot: makeSnapshot({
+            nt4: {
+              ...baseNt4,
+              team_number: teamNumber,
+              server_host: serverHost,
+              resolved_address: serverHost
+                ? `${serverHost}:5810`
+                : `${formatFrcTeamIp(teamNumber) ?? '127.0.0.1'}:5810`,
+            },
+          }),
+          transportMode: 'live',
+          disabled: false,
+          saving: false,
+          onSaveConfig: async () => {},
+          onExportConfig: async () => {},
+          onOpenImport: () => {},
+          onRescanCameras: async () => {},
+          onUpdateNt4: async () => true,
+          onUpdateFusion: async () => {},
+          onSetFieldLayout: async () => {},
+          onSwitchTransport: () => {},
+          onTriggerFault: async () => {},
+        }),
+      );
+
+    const autoHtml = renderSetup(5687, '');
+    expect(autoHtml).toContain('nt4-host-hint');
+    expect(autoHtml).toContain('Resolves to 10.56.87.2 (Team 5687)');
+
+    const overrideHtml = renderSetup(5687, '127.0.0.1');
+    expect(overrideHtml).toContain('nt4-host-hint text-warn');
+    expect(overrideHtml).toContain(
+      'Explicit host &quot;127.0.0.1&quot; overrides Team 5687 (clear host to use 10.56.87.2)',
+    );
+  });
+
+  it('surfaces HTTP 403 and network errors cleanly below action buttons in ConnectingState', () => {
+    const idleHtml = renderToStaticMarkup(
+      createElement(ConnectingState, {
+        serverHost: 'outlierss-mac-mini.local:5805',
+        lastError: null,
+        lastErrorStatus: null,
+        onLaunchReplay: () => {},
+        onRetryLive: () => {},
+      }),
+    );
+    expect(idleHtml).toContain('Connecting to Theia Vision Engine…');
+    expect(idleHtml).toContain('outlierss-mac-mini.local:5805');
+    expect(idleHtml).toContain('class="connecting-error-slot"');
+    expect(idleHtml).not.toContain('role="alert"');
+
+    const forbiddenHtml = renderToStaticMarkup(
+      createElement(ConnectingState, {
+        serverHost: 'outlierss-mac-mini.local:5805',
+        lastError:
+          'Host header rejected (403): forbidden Host header. Connect using the Mac mini IP address, localhost, or its configured .local hostname.',
+        lastErrorStatus: 403,
+        onLaunchReplay: () => {},
+        onRetryLive: () => {},
+      }),
+    );
+    expect(forbiddenHtml).toContain('role="alert"');
+    expect(forbiddenHtml).toContain('HTTP 403 — Request Rejected');
+    expect(forbiddenHtml).toContain('forbidden Host header');
+    // Error diagnostic slot stays strictly below action buttons so buttons never shift when an initial error arrives.
+    expect(forbiddenHtml.indexOf('Retry Live Server')).toBeLessThan(
+      forbiddenHtml.indexOf('connecting-error-slot'),
+    );
+
+    const unreachableHtml = renderToStaticMarkup(
+      createElement(ConnectingState, {
+        serverHost: '10.56.87.11:5805',
+        lastError: 'Vision server unreachable: Failed to fetch',
+        lastErrorStatus: 0,
+        onLaunchReplay: () => {},
+        onRetryLive: () => {},
+      }),
+    );
+    expect(unreachableHtml).toContain('Connection Error');
+    expect(unreachableHtml).toContain('Vision server unreachable: Failed to fetch');
+  });
+});
+
+describe('Boot-offline camera decluttering in Field/Match views & Clear All Offline in Overview', () => {
+  it('excludes persisted_offline cameras from Contributing Cameras and Per-Camera Poses while preserving mid-session drops and showing a single configured-offline notice', () => {
+    const liveFrontRight = makeCamera({
+      stable_key: '0x21240000af12076',
+      name: 'Front_Right',
+      hardware_id: 'usb:0af1:2076',
+      persisted_offline: false,
+      enabled: true,
+      status: 'ok',
+    });
+    const midSessionDrop = makeCamera({
+      stable_key: '0x2111000012345678',
+      name: 'Rear_Left',
+      persisted_offline: false,
+      enabled: true,
+      status: 'disconnected',
+      os_fault: 'bus_dropped',
+    });
+    const configuredOffline = makeCamera({
+      stable_key: '0x21210000edc2076',
+      name: 'Front_Left',
+      hardware_id: 'usb:0edc:2076',
+      persisted_offline: true,
+      enabled: true,
+      extrinsics_valid: true,
+      latest_result: null,
+    });
+    const unconfiguredBenchOffline = makeCamera({
+      stable_key: '0x999900000c456366',
+      name: 'Bench_Cam',
+      persisted_offline: true,
+      enabled: true,
+      extrinsics: null,
+      extrinsics_valid: false,
+      calibrations: {},
+      latest_result: null,
+    });
+
+    const baseSnap = makeSnapshot({
+      cameras: [
+        liveFrontRight,
+        midSessionDrop,
+        configuredOffline,
+        unconfiguredBenchOffline,
+      ],
+    });
+    baseSnap.fusion = {
+      ...baseSnap.fusion,
+      contributing_cameras: ['Front_Right'],
+      contributing_camera_keys: [liveFrontRight.stable_key],
+      per_camera_poses: [
+        {
+          stable_key: liveFrontRight.stable_key,
+          name: 'Front_Right',
+          valid: true,
+          included_in_fusion: true,
+          exclude_reason: null,
+          pose_2d: {x_m: 2.1, y_m: 3.2, yaw_rad: 0},
+          pose_3d: {x_m: 2.1, y_m: 3.2, z_m: 0, qw: 1, qx: 0, qy: 0, qz: 0},
+          tag_count: 2,
+          pose_trust: 'multi_tag',
+          ambiguity_ratio: 0.04,
+          reproj_rms_px: 0.25,
+          frame_age_ms: 14,
+        },
+        {
+          stable_key: midSessionDrop.stable_key,
+          name: 'Rear_Left',
+          valid: false,
+          included_in_fusion: false,
+          exclude_reason: 'Disconnected',
+          pose_2d: {x_m: 0, y_m: 0, yaw_rad: 0},
+          pose_3d: {x_m: 0, y_m: 0, z_m: 0, qw: 1, qx: 0, qy: 0, qz: 0},
+          tag_count: 0,
+          pose_trust: 'invalid',
+          ambiguity_ratio: 0,
+          reproj_rms_px: 0,
+          frame_age_ms: 1800,
+        },
+        {
+          stable_key: configuredOffline.stable_key,
+          name: 'Front_Left',
+          valid: false,
+          included_in_fusion: false,
+          exclude_reason: 'Offline',
+          pose_2d: {x_m: 0, y_m: 0, yaw_rad: 0},
+          pose_3d: {x_m: 0, y_m: 0, z_m: 0, qw: 1, qx: 0, qy: 0, qz: 0},
+          tag_count: 0,
+          pose_trust: 'invalid',
+          ambiguity_ratio: 0,
+          reproj_rms_px: 0,
+          frame_age_ms: 99999,
+        },
+        {
+          stable_key: unconfiguredBenchOffline.stable_key,
+          name: 'Bench_Cam',
+          valid: false,
+          included_in_fusion: false,
+          exclude_reason: 'Offline',
+          pose_2d: {x_m: 0, y_m: 0, yaw_rad: 0},
+          pose_3d: {x_m: 0, y_m: 0, z_m: 0, qw: 1, qx: 0, qy: 0, qz: 0},
+          tag_count: 0,
+          pose_trust: 'invalid',
+          ambiguity_ratio: 0,
+          reproj_rms_px: 0,
+          frame_age_ms: 99999,
+        },
+      ],
+    };
+
+    // Pure helpers exclude boot-offline cameras while keeping live + mid-session dropped cameras
+    const slots = buildContributingCameraSlots(baseSnap.cameras, baseSnap.fusion);
+    expect(slots).toEqual([
+      {key: liveFrontRight.stable_key, name: 'Front_Right', active: true},
+      {key: midSessionDrop.stable_key, name: 'Rear_Left', active: false},
+    ]);
+    const orderedPoses = filterOrderedPerCameraPoses(
+      baseSnap.cameras,
+      baseSnap.fusion.per_camera_poses,
+    );
+    expect(orderedPoses.map((p) => p.name)).toEqual(['Front_Right', 'Rear_Left']);
+
+    const configuredOfflineList = getConfiguredOfflineCameras(baseSnap.cameras);
+    expect(configuredOfflineList.map((c) => c.name)).toEqual(['Front_Left']);
+    expect(formatConfiguredOfflineNotice(configuredOfflineList)).toBe(
+      'Configured camera offline at boot: Front_Left',
+    );
+    expect(
+      formatConfiguredOfflineNotice([
+        configuredOffline,
+        makeCamera({stable_key: 'cam-3', name: 'Side_Right', persisted_offline: true}),
+      ]),
+    ).toBe('2 configured cameras offline at boot: Front_Left, Side_Right');
+
+    const store = createVisionStore({initialMode: 'live'});
+    store.applySnapshot(baseSnap, 1000);
+
+    for (const matchView of [false, true]) {
+      const html = renderToStaticMarkup(
+        createElement(FieldFusionView, {
+          matchView,
+          snapshot: baseSnap,
+          store,
+          selectedCameraKey: liveFrontRight.stable_key,
+          selectedTagId: null,
+          onSelectCamera: () => {},
+          onOpenSetup: () => {},
+        }),
+      );
+      expect(html).toContain('1 / 2 active');
+      expect(html).toContain('Front_Right');
+      expect(html).toContain('Rear_Left');
+      expect(html).toContain('class="field-offline-notice"');
+      expect(html).toContain('Configured camera offline at boot: Front_Left');
+      expect(html).not.toContain('Bench_Cam');
+      if (!matchView) {
+        // Per-Camera Pose Estimates table contains ONLY live + mid-session drop rows, zero boot-offline rows
+        const tableSection = html.slice(html.indexOf('Per-Camera Pose Estimates'));
+        expect(tableSection).toContain('Front_Right');
+        expect(tableSection).toContain('Rear_Left');
+        expect(tableSection).not.toContain('Front_Left');
+        expect(tableSection).not.toContain('Bench_Cam');
+      }
+    }
+
+    // Unconfigured-only boot-offline camera produces ZERO notice in Field & Match views
+    const benchOnlySnap = makeSnapshot({
+      cameras: [liveFrontRight, unconfiguredBenchOffline],
+    });
+    store.applySnapshot(benchOnlySnap, 1000);
+    for (const matchView of [false, true]) {
+      const html = renderToStaticMarkup(
+        createElement(FieldFusionView, {
+          matchView,
+          snapshot: benchOnlySnap,
+          store,
+          selectedCameraKey: liveFrontRight.stable_key,
+          selectedTagId: null,
+          onSelectCamera: () => {},
+          onOpenSetup: () => {},
+        }),
+      );
+      expect(html).not.toContain('field-offline-notice');
+      expect(html).not.toContain('Bench_Cam');
+    }
+  });
+
+  it('renders Clear All Offline and Configured vs Unconfigured chips in OverviewGrid saved drawer and enforces Match Lock', () => {
+    const liveCam = makeCamera({stable_key: 'live-1', name: 'Front_Right'});
+    const calMountedOffline = makeCamera({
+      stable_key: 'off-1',
+      name: 'Front_Left',
+      hardware_id: 'usb:0edc:2076',
+      persisted_offline: true,
+      extrinsics_valid: true,
+      calibrations: {
+        '1280x720': {
+          width: 1280,
+          height: 720,
+          distortion_model: 'radtan',
+          fx: 800,
+          fy: 800,
+          cx: 640,
+          cy: 360,
+          reproj_error_px: 0.22,
+          quality_label: 'Good',
+          timestamp_iso: '2026-04-01T00:00:00Z',
+        },
+      },
+    });
+    const unconfiguredOffline = makeCamera({
+      stable_key: 'off-2',
+      name: 'Bench_Cam',
+      persisted_offline: true,
+      extrinsics: null,
+      extrinsics_valid: false,
+      calibrations: {},
+    });
+
+    expect(describeSavedCameraConfig(calMountedOffline)).toEqual({
+      label: 'Calibrated · Mounted',
+      severity: 'ok',
+      configured: true,
+    });
+    expect(
+      describeSavedCameraConfig({...calMountedOffline, extrinsics: null, extrinsics_valid: false}),
+    ).toEqual({
+      label: 'Calibrated',
+      severity: 'ok',
+      configured: true,
+    });
+    expect(describeSavedCameraConfig({...calMountedOffline, calibrations: {}})).toEqual({
+      label: 'Mounted',
+      severity: 'ok',
+      configured: true,
+    });
+    expect(
+      describeSavedCameraConfig({
+        ...unconfiguredOffline,
+        raw_invalid_extrinsics: {x_m: 'bad'},
+      }),
+    ).toEqual({
+      label: 'Invalid Mount',
+      severity: 'warn',
+      configured: true,
+    });
+    expect(describeSavedCameraConfig(unconfiguredOffline)).toEqual({
+      label: 'Unconfigured',
+      severity: 'neutral',
+      configured: false,
+    });
+
+    const snapshot = makeSnapshot({
+      cameras: [liveCam, calMountedOffline, unconfiguredOffline],
+    });
+    const store = createVisionStore({initialMode: 'live'});
+    store.applySnapshot(snapshot, 1000);
+
+    const onClear = vi.fn(async () => {});
+    const unlockedHtml = renderToStaticMarkup(
+      createElement(OverviewGrid, {
+        snapshot,
+        store,
+        disabled: false,
+        onSelectCamera: () => {},
+        onUpdateCameraConfig: async () => {},
+        onIdentifyCamera: async () => {},
+        onRescanCameras: async () => {},
+        onRequestDeleteCamera: () => {},
+        onClearOfflineCameras: onClear,
+      }),
+    );
+    expect(unlockedHtml).toContain('Saved cameras · 2 offline');
+    expect(unlockedHtml).toContain('Clear All Offline');
+    expect(unlockedHtml).toContain('Calibrated · Mounted');
+    expect(unlockedHtml).toContain('Unconfigured');
+    expect(unlockedHtml).toContain('usb:0edc:2076');
+    const unlockedClearBtn = unlockedHtml.match(
+      /<button[^>]*saved-cameras-clear-btn[^>]*>/,
+    );
+    expect(unlockedClearBtn?.[0]).toBeTruthy();
+    expect(unlockedClearBtn?.[0]).not.toContain('disabled=""');
+
+    const lockedHtml = renderToStaticMarkup(
+      createElement(OverviewGrid, {
+        snapshot: {...snapshot, match_lock: true},
+        store,
+        disabled: true,
+        onSelectCamera: () => {},
+        onUpdateCameraConfig: async () => {},
+        onIdentifyCamera: async () => {},
+        onRescanCameras: async () => {},
+        onRequestDeleteCamera: () => {},
+        onClearOfflineCameras: onClear,
+      }),
+    );
+    const lockedClearBtn = lockedHtml.match(
+      /<button[^>]*saved-cameras-clear-btn[^>]*>/,
+    );
+    expect(lockedClearBtn?.[0]).toContain('disabled=""');
   });
 });

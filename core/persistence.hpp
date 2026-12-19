@@ -141,6 +141,7 @@ struct CameraConfigEntry {
   std::string stable_key;
   std::string name{"camera"};
   std::string usb_port;
+  std::string hardware_id;
   bool enabled{true};
   CameraMode requested_mode{};
   CameraControls controls{};
@@ -306,6 +307,32 @@ bool ImportPhotonVisionCalibrationJson(const nlohmann::json& j,
 
 bool CameraConfigEntryFromJson(const nlohmann::json& j, CameraConfigEntry* out,
                                std::string* error = nullptr);
+
+// Returns `entry.hardware_id` when non-empty, otherwise falls back to
+// ExtractMacOsUsbVidPidFromUniqueId(entry.stable_key) so legacy saved entries
+// gain USB VID:PID fingerprinting automatically without re-saving.
+std::string EffectiveCameraHardwareId(const CameraConfigEntry& entry);
+
+// Returns true iff `entry` holds persistent calibration or extrinsics state
+// (valid extrinsics, >= 1 calibration record, or preserved invalid extrinsics).
+// Unconfigured bench-test camera entries return false.
+[[nodiscard]] bool IsCameraEntryConfigured(
+    const CameraConfigEntry& entry) noexcept;
+
+struct RebindCandidateDevice {
+  std::string stable_key;
+  std::string hardware_id;
+};
+
+// Fail-closed 1-to-1 USB port-move rebind matcher. Returns the unique offline
+// saved slot's `stable_key` iff `incoming_hardware_id` is non-empty, appears
+// exactly once in `live_devices`, zero times in `matched_live_slots`, and
+// exactly once in `offline_saved_slots`; otherwise returns std::nullopt.
+[[nodiscard]] std::optional<std::string> FindUniqueRebindCandidate(
+    std::string_view incoming_hardware_id,
+    const std::vector<RebindCandidateDevice>& live_devices,
+    const std::vector<RebindCandidateDevice>& matched_live_slots,
+    const std::vector<RebindCandidateDevice>& offline_saved_slots);
 
 // Validates an optional NT4 topic path: empty clears override (uses default);
 // non-empty must begin with '/', not end with '/', contain no "//", and

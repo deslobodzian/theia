@@ -3,24 +3,29 @@
   "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
   Reference macOS LaunchAgent for Standalone FRC Vision Server
-  (managed automatically by `./vision deploy --enable-boot` at
+  (managed automatically by `./vision deploy` with boot enabled at
   ~/Library/LaunchAgents/com.frc.vision.plist).
 
   IMPORTANT: Must run as a LaunchAgent inside an auto-logged-in Aqua GUI user
   session (NOT a root LaunchDaemon in /Library/LaunchDaemons/), because macOS
   TCC camera permissions (AVFoundation) are only granted to Aqua user sessions.
 
-  /opt/frc-vision/current/run.sh exports VISION_BUNDLE_ID, passes
-  --unlock-token-file ~/.config/frc-vision/unlock.token, and execs
+  /opt/frc-vision/current/run.sh exports VISION_BUNDLE_ID, passes the unlock
+  token file ~/.config/frc-vision/unlock.token, and execs
   /opt/frc-vision/current/FRCVisionServer.app/Contents/MacOS/vision_server
   (also symlinked at /opt/frc-vision/FRCVisionServer.app) so macOS TCC ties the
-  camera grant to bundle identifier com.frc.vision.server and the local signing
-  identity across deploys.
+  camera and Local Network grants to bundle identifier com.frc.vision.server
+  and the local signing identity across deploys (Apple TN3179).
 -->
 <plist version="1.0">
 <dict>
   <key>Label</key>
   <string>com.frc.vision</string>
+
+  <key>AssociatedBundleIdentifiers</key>
+  <array>
+    <string>com.frc.vision.server</string>
+  </array>
 
   <key>LimitLoadToSessionType</key>
   <string>Aqua</string>

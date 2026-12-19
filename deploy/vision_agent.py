@@ -3255,10 +3255,15 @@ def _rmtree_readonly(path: str) -> None:
 def _build_bundle_info_plist(bundle_id: str) -> Dict[str, Any]:
     """Generate Info.plist dict for FRCVisionServer.app (matching core/capture/Info.plist)."""
     return {
+        "CFBundleDevelopmentRegion": "en",
         "CFBundleIdentifier": BUNDLE_IDENTIFIER,
         "CFBundleName": "FRCVisionServer",
         "CFBundlePackageType": "APPL",
         "NSCameraUsageDescription": "Vision captures camera frames for AprilTag detection and pose estimation.",
+        "NSLocalNetworkUsageDescription": (
+            "Theia connects to the FRC roboRIO over NetworkTables 4 "
+            "and serves the local vision dashboard."
+        ),
         "CFBundleExecutable": "vision_server",
         "CFBundleInfoDictionaryVersion": "6.0",
         "CFBundleShortVersionString": "1.1.0",
@@ -3810,6 +3815,7 @@ def _write_macos_launch_agent_local(user: str, prefix: str) -> str:
     )
     plist_data = {
         "Label": LABEL_MACOS,
+        "AssociatedBundleIdentifiers": [BUNDLE_IDENTIFIER],
         "LimitLoadToSessionType": "Aqua",
         "ProcessType": "Interactive",
         "ProgramArguments": [f"{prefix}/current/run.sh"],

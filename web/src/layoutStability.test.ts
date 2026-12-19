@@ -1653,4 +1653,25 @@ describe('Telemetry & age-update layout stability invariants', async () => {
       vi.restoreAllMocks();
     }
   });
+
+  it('reserves fixed layout slots for NT4 Server Host hint and ConnectingState error diagnostics', () => {
+    const nt4HostHint = getBaseDeclarations(rules, '.nt4-host-hint');
+    expect(nt4HostHint).toMatch(/(?:^|\s)block-size:\s*calc\(/);
+    expect(nt4HostHint).toMatch(/overflow:\s*hidden/);
+    expect(nt4HostHint).toMatch(/contain:\s*layout\s+style/);
+
+    const connectingSlot = getBaseDeclarations(rules, '.connecting-error-slot');
+    expect(connectingSlot).toMatch(/min-block-size:\s*\d+px/);
+    expect(connectingSlot).toMatch(/contain:\s*layout\s+style/);
+
+    const savedToolbar = getBaseDeclarations(rules, '.saved-cameras-toolbar');
+    expect(savedToolbar).toMatch(/contain:\s*layout\s+style/);
+
+    const clearOfflineBtn = getBaseDeclarations(rules, '.saved-cameras-clear-btn');
+    expect(clearOfflineBtn).toMatch(/min-inline-size:\s*\d+ch/);
+    expect(clearOfflineBtn).toMatch(/white-space:\s*nowrap/);
+
+    const fieldOfflineNotice = getBaseDeclarations(rules, '.field-offline-notice');
+    expect(fieldOfflineNotice).toMatch(/contain:\s*layout\s+style/);
+  });
 });

@@ -1531,6 +1531,7 @@ nlohmann::json CameraConfigEntry::ToJson() const {
       {"stable_key", stable_key},
       {"name", name},
       {"usb_port", usb_port},
+      {"hardware_id", hardware_id},
       {"enabled", enabled},
       {"requested_mode", CameraModeToJson(requested_mode)},
       {"controls", CameraControlsToJson(controls)},
@@ -1577,6 +1578,13 @@ bool CameraConfigEntryFromJson(const nlohmann::json& j, CameraConfigEntry* out,
       return false;
     }
     e.usb_port = j["usb_port"].get<std::string>();
+  }
+  if (j.contains("hardware_id")) {
+    if (!j["hardware_id"].is_string()) {
+      if (error) *error = "camera.hardware_id must be a string";
+      return false;
+    }
+    e.hardware_id = j["hardware_id"].get<std::string>();
   }
   if (j.contains("enabled")) {
     if (!j["enabled"].is_boolean()) {
@@ -2463,6 +2471,13 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
             warn("cameras[" + key + "].usb_port must be a string; reset");
           }
         }
+        if (jc.contains("hardware_id")) {
+          if (jc["hardware_id"].is_string()) {
+            entry.hardware_id = jc["hardware_id"].get<std::string>();
+          } else {
+            warn("cameras[" + key + "].hardware_id must be a string; reset");
+          }
+        }
         if (jc.contains("enabled")) {
           if (jc["enabled"].is_boolean()) {
             entry.enabled = jc["enabled"].get<bool>();
@@ -2831,6 +2846,57 @@ bool LoadFromFileWithWarnings(const std::filesystem::path& path,
     return false;
   }
   return ImportJsonWithWarnings(parsed, out, warnings, error);
+}
+
+std::string EffectiveCameraHardwareId(const CameraConfigEntry& entry) {
+  if (!entry.hardware_id.empty()) {
+    return entry.hardware_id;
+  }
+  return ExtractMacOsUsbVidPidFromUniqueId(entry.stable_key);
+}
+
+bool IsCameraEntryConfigured(const CameraConfigEntry& entry) noexcept {
+  return entry.HasValidExtrinsics() || !entry.calibrations.empty() ||
+         entry.raw_invalid_extrinsics.has_value();
+}
+
+std::optional<std::string> FindUniqueRebindCandidate(
+    std::string_view incoming_hardware_id,
+    const std::vector<RebindCandidateDevice>& live_devices,
+    const std::vector<RebindCandidateDevice>& matched_live_slots,
+    const std::vector<RebindCandidateDevice>& offline_saved_slots) {
+  if (incoming_hardware_id.empty()) {
+    return std::nullopt;
+  }
+
+  size_t live_matches = 0;
+  for (const auto& dev : live_devices) {
+    if (dev.hardware_id == incoming_hardware_id) {
+      ++live_matches;
+    }
+  }
+  if (live_matches != 1) {
+    return std::nullopt;
+  }
+
+  for (const auto& slot : matched_live_slots) {
+    if (slot.hardware_id == incoming_hardware_id) {
+      return std::nullopt;
+    }
+  }
+
+  size_t offline_matches = 0;
+  std::string matched_key;
+  for (const auto& slot : offline_saved_slots) {
+    if (slot.hardware_id == incoming_hardware_id) {
+      ++offline_matches;
+      matched_key = slot.stable_key;
+    }
+  }
+  if (offline_matches != 1 || matched_key.empty()) {
+    return std::nullopt;
+  }
+  return matched_key;
 }
 
 uint64_t ConfigContentHash(const VisionConfig& config) {

@@ -143,12 +143,70 @@ constexpr std::string_view ConnectionStateToString(ConnectionState s) noexcept {
   return "Unknown";
 }
 
+// macOS AVFoundation UVC AVCaptureDevice.uniqueID layout:
+// "0x" + 1..8 hex USB locationID digits + 8 trailing hex VID/PID digits (VVVVPPPP).
+inline constexpr size_t kMacOsUsbHexPrefixChars = 2;
+inline constexpr size_t kUsbVidHexDigits = 4;
+inline constexpr size_t kUsbPidHexDigits = 4;
+inline constexpr size_t kUsbVidPidHexDigits =
+    kUsbVidHexDigits + kUsbPidHexDigits;
+inline constexpr size_t kMinMacOsUsbLocationHexDigits = 1;
+inline constexpr size_t kMaxMacOsUsbLocationHexDigits = 8;
+inline constexpr size_t kMinMacOsUsbUniqueIdHexDigits =
+    kMinMacOsUsbLocationHexDigits + kUsbVidPidHexDigits;
+inline constexpr size_t kMaxMacOsUsbUniqueIdHexDigits =
+    kMaxMacOsUsbLocationHexDigits + kUsbVidPidHexDigits;
+
+// Extracts a portable lowercase USB hardware fingerprint ("usb:<vid4>:<pid4>")
+// from a macOS AVFoundation UVC `uniqueID` (e.g. "0x21240000af12076" ->
+// "usb:0af1:2076"). Fails closed (returns "") for non-UVC IDs (UUIDs),
+// malformed hex, missing location digits, or zero VID/PID.
+inline std::string ExtractMacOsUsbVidPidFromUniqueId(
+    std::string_view unique_id) {
+  if (unique_id.size() <
+          kMacOsUsbHexPrefixChars + kMinMacOsUsbUniqueIdHexDigits ||
+      unique_id.size() >
+          kMacOsUsbHexPrefixChars + kMaxMacOsUsbUniqueIdHexDigits) {
+    return "";
+  }
+  if (unique_id[0] != '0' || (unique_id[1] != 'x' && unique_id[1] != 'X')) {
+    return "";
+  }
+  const std::string_view hex = unique_id.substr(kMacOsUsbHexPrefixChars);
+  for (char ch : hex) {
+    const bool is_digit = (ch >= '0' && ch <= '9');
+    const bool is_lower = (ch >= 'a' && ch <= 'f');
+    const bool is_upper = (ch >= 'A' && ch <= 'F');
+    if (!is_digit && !is_lower && !is_upper) {
+      return "";
+    }
+  }
+  auto to_lower_hex = [](std::string_view sv) {
+    std::string out(sv);
+    for (char& ch : out) {
+      if (ch >= 'A' && ch <= 'F') {
+        ch = static_cast<char>(ch - 'A' + 'a');
+      }
+    }
+    return out;
+  };
+  const std::string_view tail = hex.substr(hex.size() - kUsbVidPidHexDigits);
+  const std::string vid = to_lower_hex(tail.substr(0, kUsbVidHexDigits));
+  const std::string pid =
+      to_lower_hex(tail.substr(kUsbVidHexDigits, kUsbPidHexDigits));
+  if (vid == "0000" || pid == "0000") {
+    return "";
+  }
+  return "usb:" + vid + ":" + pid;
+}
+
 struct CaptureDevice {
   std::string id;
   std::string name;
   std::vector<CameraMode> modes;
   std::string stable_key;
   std::string usb_port;
+  std::string hardware_id;
   ControlCapabilities capabilities{};
 };
 

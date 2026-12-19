@@ -2226,10 +2226,61 @@
     margin: 0;
   }
 
+  .saved-cameras-toolbar {
+    padding: var(--sp-2) var(--sp-3);
+    border-block-start: 1px solid var(--border);
+    background-color: var(--surface-alt);
+    gap: var(--sp-2);
+    contain: layout style;
+  }
+
+  .saved-cameras-clear-btn {
+    min-inline-size: 16ch;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+
   .saved-camera {
     padding: var(--sp-3);
     border-block-start: 1px solid var(--border);
     overflow-wrap: anywhere;
+  }
+
+  .saved-camera-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-inline-size: 0;
+  }
+
+  .saved-camera-title-row {
+    align-items: center;
+    gap: var(--sp-2);
+  }
+
+  .saved-camera-config-chip {
+    font-size: var(--text-micro);
+  }
+
+  /* Compact single-line/wrapped notice in Field & Match views when configured cameras are offline at boot */
+  .field-offline-notice {
+    margin-block-start: var(--sp-2);
+    padding: 5px var(--sp-2);
+    border-radius: var(--radius-sm);
+    border: 1px solid color-mix(in srgb, var(--warn) 38%, transparent);
+    background-color: var(--warn-bg);
+    color: var(--warn-ink);
+    font-size: var(--text-sm);
+    line-height: 1.35;
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    contain: layout style;
+  }
+
+  .field-offline-notice > svg {
+    flex-shrink: 0;
+    margin-block-start: 1px;
   }
 
   .metric-cell:nth-child(odd) {
@@ -5609,6 +5660,22 @@
     color: var(--ink-muted);
   }
 
+  /* Below-controls diagnostic slot on initial connecting screen so HTTP 403 / unreachable notices never shift buttons */
+  .connecting-error-slot {
+    min-block-size: 60px;
+    inline-size: min(620px, 100%);
+    text-align: start;
+    contain: layout style;
+  }
+
+  /* Fixed-height helper hint under NT4 Server Host Override so team/host edits never shift form controls below */
+  .nt4-host-hint {
+    display: block;
+    block-size: calc(2 * 1.45em);
+    overflow: hidden;
+    contain: layout style;
+  }
+
   /* Recordings nav tab: zero-shift pulsing dot overlaid on icon + tabular count */
   .nav-rec-icon-wrap {
     position: relative;
@@ -6332,7 +6399,8 @@
     .match-overlay-bar,
     .match-timeline-box,
     .match-telemetry-hud,
-    .match-hud-kpi {
+    .match-hud-kpi,
+    .field-offline-notice {
       border: 1px solid CanvasText;
     }
 

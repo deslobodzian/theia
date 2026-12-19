@@ -580,8 +580,15 @@ class MacosLaunchAgentAndWifiGuardTest(unittest.TestCase):
                 with open(plist_path, "rb") as f:
                     pl = plistlib.load(f)
                 self.assertEqual(pl["LimitLoadToSessionType"], "Aqua")
+                self.assertEqual(pl["AssociatedBundleIdentifiers"], ["com.frc.vision.server"])
                 self.assertEqual(pl["ProgramArguments"], [f"{prefix}/current/run.sh"])
                 self.assertTrue(pl["KeepAlive"])
+
+                # Reference LaunchAgent template must stay synchronized per Apple TN3179.
+                ref_plist_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "com.frc.vision.plist")
+                with open(ref_plist_path, "rb") as rf:
+                    ref_pl = plistlib.load(rf)
+                self.assertEqual(ref_pl["AssociatedBundleIdentifiers"], ["com.frc.vision.server"])
 
     def test_wifi_ssh_guard_refuses_disabling_active_wifi(self):
         with mock.patch.object(agent, "run_cmd") as m_run:
@@ -914,6 +921,7 @@ class MacosAppBundleSigningAndVerifyTest(unittest.TestCase):
                 self.assertTrue(os.path.isfile(os.path.join(app1, "Contents", "Resources", "layouts", "2026-rebuilt-welded.json")))
                 with open(os.path.join(app1, "Contents", "Info.plist"), "rb") as pf:
                     pl = plistlib.load(pf)
+                self.assertEqual(pl["CFBundleDevelopmentRegion"], "en")
                 self.assertEqual(pl["CFBundleIdentifier"], "com.frc.vision.server")
                 self.assertEqual(pl["CFBundleName"], "FRCVisionServer")
                 self.assertEqual(pl["CFBundlePackageType"], "APPL")
@@ -922,6 +930,10 @@ class MacosAppBundleSigningAndVerifyTest(unittest.TestCase):
                 self.assertEqual(pl["CFBundleShortVersionString"], "1.1.0")
                 self.assertEqual(pl["CFBundleVersion"], b1)
                 self.assertIn("AprilTag", pl["NSCameraUsageDescription"])
+                self.assertEqual(
+                    pl["NSLocalNetworkUsageDescription"],
+                    "Theia connects to the FRC roboRIO over NetworkTables 4 and serves the local vision dashboard.",
+                )
 
                 # Verify codesign ran on .app with --deep, --options runtime, --strict verify, no --timestamp.
                 sign_argv = codesign_calls[0]

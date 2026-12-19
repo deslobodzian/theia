@@ -661,27 +661,38 @@ export class VisionStore {
   }
 
   private recordError(err: unknown): void {
+    let nextError: string;
+    let nextLocked = false;
+    let nextStatus: number | null = null;
+    let nextCode: string | null = null;
     if (err instanceof TransportError) {
-      this.lastError = err.message;
-      this.lastErrorLocked = err.locked;
-      this.lastErrorStatus = err.status;
-      this.lastErrorCode = err.code ?? null;
+      nextError = err.message;
+      nextLocked = err.locked;
+      nextStatus = err.status;
+      nextCode = err.code ?? null;
     } else if (err instanceof Error) {
-      this.lastError = err.message;
-      this.lastErrorLocked = false;
-      this.lastErrorStatus = null;
-      this.lastErrorCode = null;
+      nextError = err.message;
     } else {
-      this.lastError = String(err);
-      this.lastErrorLocked = false;
-      this.lastErrorStatus = null;
-      this.lastErrorCode = null;
+      nextError = String(err);
     }
+    if (
+      this.lastError === nextError &&
+      this.lastErrorLocked === nextLocked &&
+      this.lastErrorStatus === nextStatus &&
+      this.lastErrorCode === nextCode
+    ) {
+      return;
+    }
+    this.lastError = nextError;
+    this.lastErrorLocked = nextLocked;
+    this.lastErrorStatus = nextStatus;
+    this.lastErrorCode = nextCode;
     this.notifyListenersImmediate();
   }
 
   /** Applies an authoritative AppSnapshot immediately (config, match lock, faults, health). */
   applySnapshot(snap: AppSnapshot, nowMs = performance.now()): void {
+    const hadNoSnapshot = this.snapshot === null;
     const normalizedCameras = Array.isArray(snap.cameras)
       ? snap.cameras.map(normalizeCameraState)
       : [];
@@ -721,6 +732,13 @@ export class VisionStore {
       cameras: normalizedCameras,
     };
     this.snapshot = normalizedSnap;
+    // Clear initial startup connection errors once the first live snapshot arrives (while
+    // preserving Match Lock or post-connect action errors until dismissed or resolved).
+    if (hadNoSnapshot && this.lastError !== null && !this.lastErrorLocked) {
+      this.lastError = null;
+      this.lastErrorStatus = null;
+      this.lastErrorCode = null;
+    }
     // When a catalog download transitions from downloading -> installed, refresh discovered
     // models/fields if the snapshot hasn't already updated them.
     if (prevCatalog && assetCatalog) {
@@ -1171,6 +1189,10 @@ export class VisionStore {
       }
     }
     return snap;
+  }
+
+  clearOfflineCameras(): Promise<AppSnapshot | null> {
+    return this.runAction((t) => t.clearOfflineCameras());
   }
 
   updateCameraConfig(

@@ -863,4 +863,59 @@ describe('VisionStore non-ratcheting frame age & replay isolation', () => {
       store.stop();
     }
   });
+
+  it('deduplicates repeated initial 403 poll errors and clears startup error automatically once the first snapshot arrives', () => {
+    const dummy = makeDummyTransport();
+    const store = createVisionStore({
+      initialMode: 'live',
+      uiThrottleMs: 0,
+      createLiveTransport: () => dummy.transport,
+    });
+    store.start();
+    try {
+      let notifications = 0;
+      const unsub = store.subscribe(() => {
+        notifications += 1;
+      });
+
+      const forbiddenErr = new TransportError(
+        403,
+        'Host header rejected (403): forbidden Host header.',
+        false,
+        'forbidden Host header',
+      );
+      dummy.callbacks()!.onError!(forbiddenErr);
+      expect(store.getUiState().lastErrorStatus).toBe(403);
+      expect(store.getUiState().lastErrorCode).toBe('forbidden Host header');
+      expect(notifications).toBe(1);
+
+      // Identical consecutive poll error does not churn React subscribers
+      dummy.callbacks()!.onError!(
+        new TransportError(
+          403,
+          'Host header rejected (403): forbidden Host header.',
+          false,
+          'forbidden Host header',
+        ),
+      );
+      expect(notifications).toBe(1);
+
+      // First snapshot clears the startup connection error automatically
+      const snap = makeSnapshot([makeCamera('cam-a')]);
+      store.applySnapshot(snap, 1000);
+      expect(store.getUiState().snapshot).not.toBeNull();
+      expect(store.getUiState().lastError).toBeNull();
+      expect(store.getUiState().lastErrorStatus).toBeNull();
+
+      // Post-connect errors are preserved across background snapshot updates until explicitly cleared
+      dummy.callbacks()!.onError!(new TransportError(500, 'Disk full', false));
+      expect(store.getUiState().lastError).toBe('Disk full');
+      store.applySnapshot(snap, 2000);
+      expect(store.getUiState().lastError).toBe('Disk full');
+
+      unsub();
+    } finally {
+      store.stop();
+    }
+  });
 });

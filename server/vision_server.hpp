@@ -380,6 +380,7 @@ class VisionServer {
   void RescanLiveCameras(bool force_reopen = false);
   bool DeleteCameraSlot(const std::string& stable_key, int* http_status,
                         std::string* error);
+  bool DeleteOfflineCameraSlots(int* http_status, std::string* error);
   void AttachLiveSource(const std::shared_ptr<CameraSlot>& slot,
                         const CaptureDevice& dev);
 

@@ -133,6 +133,11 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
   uint64_t frames_published() const noexcept {
     return frames_published_.load(std::memory_order_relaxed);
   }
+  // Last errno observed on a failed TCP connect() / SO_ERROR check (0 when
+  // connected, idle, or cleared by Reconfigure/Stop).
+  int last_connect_errno() const noexcept {
+    return last_connect_errno_.load(std::memory_order_acquire);
+  }
 
   void PublishFrame(const FrameResult& result,
                     const CameraTelemetry& status) override;
@@ -297,6 +302,7 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
   std::atomic<int64_t> server_offset_us_{0};
   std::atomic<uint64_t> frames_published_{0};
   std::atomic<int64_t> last_publish_ns_{0};
+  std::atomic<int> last_connect_errno_{0};
   std::thread io_thread_;
 };
 

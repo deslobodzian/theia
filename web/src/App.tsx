@@ -1,6 +1,7 @@
 import {useCallback, useEffect, useState} from 'react';
 import {CameraTuningView} from './components/CameraTuningView';
 import {FieldFusionView} from './components/FieldFusionView';
+import {IconXOctagon} from './components/Icons';
 import {
   CopySettingsDialog,
   DeleteCameraDialog,
@@ -85,6 +86,69 @@ export function formatDocumentTitle(
 
 export function buildConfigExportFilename(date = new Date()): string {
   return `theia-vision-config-${date.toISOString().slice(0, 10)}.json`;
+}
+
+export interface ConnectingStateProps {
+  serverHost: string;
+  lastError: string | null;
+  lastErrorStatus: number | null;
+  onLaunchReplay: () => void;
+  onRetryLive: () => void;
+}
+
+export function ConnectingState({
+  serverHost,
+  lastError,
+  lastErrorStatus,
+  onLaunchReplay,
+  onRetryLive,
+}: ConnectingStateProps) {
+  const errorHeading =
+    lastErrorStatus === HTTP_STATUS_FORBIDDEN
+      ? 'HTTP 403 — Request Rejected'
+      : lastErrorStatus !== null && lastErrorStatus > 0
+        ? `HTTP ${lastErrorStatus} Error`
+        : 'Connection Error';
+
+  return (
+    <section className="empty-state connecting-state" aria-live="polite">
+      <h2 className="panel-heading">Connecting to Theia Vision Engine…</h2>
+      <p>
+        Waiting for telemetry from the Mac mini vision server
+        {serverHost ? ` (${serverHost})` : ''}. You can also test the full multi-camera dashboard standalone without a robot.
+      </p>
+      <div className="row-wrap">
+        <button
+          type="button"
+          className="btn btn-primary"
+          onClick={onLaunchReplay}
+        >
+          Launch Recorded Replay Mode
+        </button>
+        <button
+          type="button"
+          className="btn"
+          onClick={onRetryLive}
+        >
+          Retry Live Server
+        </button>
+      </div>
+      {/* Keep diagnostic slot below controls with reserved height so buttons never shift when an initial HTTP error arrives. */}
+      <div className="connecting-error-slot">
+        {lastError && (
+          <div className="alert-banner alert-banner-fault" role="alert">
+            <span className="alert-icon">
+              <IconXOctagon size={16} />
+            </span>
+            <div className="alert-body">
+              <span className="alert-title">{errorHeading}</span>
+              <p className="alert-detail">{lastError}</p>
+            </div>
+          </div>
+        )}
+      </div>
+    </section>
+  );
 }
 
 export function App() {
@@ -284,6 +348,13 @@ export function App() {
     },
     [store],
   );
+
+  const handleClearOfflineCameras = useCallback(async () => {
+    const res = await store.clearOfflineCameras();
+    if (res) {
+      setAnnouncement('Cleared all offline saved cameras.');
+    }
+  }, [store]);
 
   const handleCopyCameraSettings = useCallback(
     async (req: CopyFromCameraRequest) => {
@@ -586,7 +657,7 @@ export function App() {
         serverHost={store.getServerHost()}
         activePage={activePage}
         selectedCameraName={selectedCamera?.name ?? null}
-        lastError={ui.lastError}
+        lastError={snapshot ? ui.lastError : null}
         saving={saving}
         onSelectPage={handleSelectPage}
         onSwitchTransport={handleSwitchTransport}
@@ -598,28 +669,13 @@ export function App() {
 
       <main id="main-content" tabIndex={-1} className="app-main">
         {!snapshot ? (
-          <section className="empty-state" aria-live="polite">
-            <h2 className="panel-heading">Connecting to Theia Vision Engine…</h2>
-            <p>
-              Waiting for telemetry from the Mac mini vision server. You can also test the full multi-camera dashboard standalone without a robot.
-            </p>
-            <div className="row-wrap">
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => handleSwitchTransport('replay')}
-              >
-                Launch Recorded Replay Mode
-              </button>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => void store.refreshState()}
-              >
-                Retry Live Server
-              </button>
-            </div>
-          </section>
+          <ConnectingState
+            serverHost={store.getServerHost()}
+            lastError={ui.lastError}
+            lastErrorStatus={ui.lastErrorStatus}
+            onLaunchReplay={() => handleSwitchTransport('replay')}
+            onRetryLive={() => void store.refreshState()}
+          />
         ) : activePage === 'overview' ? (
           <OverviewGrid
             snapshot={snapshot}
@@ -630,6 +686,7 @@ export function App() {
             onIdentifyCamera={handleIdentifyCamera}
             onRescanCameras={handleRescanCameras}
             onRequestDeleteCamera={(cam) => setDeleteTargetCamera(cam)}
+            onClearOfflineCameras={handleClearOfflineCameras}
           />
         ) : activePage === 'camera' ? (
           <CameraTuningView

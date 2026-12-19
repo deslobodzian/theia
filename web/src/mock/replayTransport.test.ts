@@ -577,6 +577,7 @@ describe('ReplayVisionTransport Match Lock enforcement parity (HTTP 423)', () =>
     await expect(replay.saveConfig()).rejects.toMatchObject(lockedExpectation);
     await expect(replay.rescanCameras()).rejects.toMatchObject(lockedExpectation);
     await expect(replay.deleteCamera(camKey)).rejects.toMatchObject(lockedExpectation);
+    await expect(replay.clearOfflineCameras()).rejects.toMatchObject(lockedExpectation);
     await expect(replay.updateCameraConfig(camKey, {name: 'blocked'})).rejects.toMatchObject(lockedExpectation);
     await expect(
       replay.copyCameraSettings(camKey, {
@@ -1018,5 +1019,72 @@ describe('ReplayVisionTransport sim_robot_pose_topic & sim_pose_active parity', 
     });
     const afterCalImport = await replay.refreshState();
     expect(afterCalImport.unsaved_changes).toBe(false);
+  });
+
+  it('auto-clears default loopback server_host on team-only updateNt4 patches while honoring explicit overrides', async () => {
+    const replay = new ReplayVisionTransport();
+
+    // Start from default loopback host + team 0
+    const loopbackSnap = await replay.updateNt4({team_number: 0, server_host: '127.0.0.1'});
+    expect(loopbackSnap.nt4.server_host).toBe('127.0.0.1');
+    expect(loopbackSnap.nt4.resolved_address).toBe('127.0.0.1:5810');
+
+    // Team-only patch with nonzero team auto-clears default 127.0.0.1 -> resolves 10.56.87.2:5810
+    const teamOnly = await replay.updateNt4({team_number: 5687});
+    expect(teamOnly.nt4.server_host).toBe('');
+    expect(teamOnly.nt4.resolved_address).toBe('10.56.87.2:5810');
+
+    // Also auto-clears localhost on team-only patch
+    await replay.updateNt4({team_number: 0, server_host: 'localhost'});
+    const fromLocalhost = await replay.updateNt4({team_number: 254});
+    expect(fromLocalhost.nt4.server_host).toBe('');
+    expect(fromLocalhost.nt4.resolved_address).toBe('10.2.54.2:5810');
+
+    // Explicit server_host in the same patch IS honored (even 127.0.0.1)
+    const explicitLoopback = await replay.updateNt4({
+      team_number: 5687,
+      server_host: '127.0.0.1',
+    });
+    expect(explicitLoopback.nt4.server_host).toBe('127.0.0.1');
+    expect(explicitLoopback.nt4.resolved_address).toBe('127.0.0.1:5810');
+
+    // Non-loopback custom host is preserved across team-only patches
+    await replay.updateNt4({team_number: 0, server_host: '10.56.87.9'});
+    const customPreserved = await replay.updateNt4({team_number: 1234});
+    expect(customPreserved.nt4.server_host).toBe('10.56.87.9');
+    expect(customPreserved.nt4.resolved_address).toBe('10.56.87.9:5810');
+  });
+
+  it('removes only persisted_offline cameras on clearOfflineCameras while preserving live cameras and Match Lock parity', async () => {
+    const replay = new ReplayVisionTransport();
+    const initial = await replay.refreshState();
+    const initialCount = initial.cameras.length;
+    expect(initialCount).toBeGreaterThanOrEqual(2);
+
+    // No offline cameras initially -> clean no-op keeping all live cameras
+    const noopSnap = await replay.clearOfflineCameras();
+    expect(noopSnap.cameras).toHaveLength(initialCount);
+
+    // Mark the second camera as persisted_offline (simulating a saved offline port entry)
+    const internalCams = (replay as unknown as {cams: Array<{state: {persisted_offline?: boolean; stable_key: string}}>}).cams;
+    const liveKey = internalCams[0].state.stable_key;
+    const offlineKey = internalCams[1].state.stable_key;
+    internalCams[1].state.persisted_offline = true;
+
+    // Blocked under Match Lock (423)
+    await replay.setMatchLock(true);
+    await expect(replay.clearOfflineCameras()).rejects.toMatchObject({
+      name: 'TransportError',
+      status: 423,
+      locked: true,
+    });
+    await replay.setMatchLock(false);
+
+    // Removes ONLY the persisted_offline camera and preserves all live cameras
+    const cleared = await replay.clearOfflineCameras();
+    expect(cleared.cameras.map((c) => c.stable_key)).toContain(liveKey);
+    expect(cleared.cameras.map((c) => c.stable_key)).not.toContain(offlineKey);
+    expect(cleared.cameras).toHaveLength(initialCount - 1);
+    expect(cleared.unsaved_changes).toBe(true);
   });
 });

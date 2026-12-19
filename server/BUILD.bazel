@@ -35,6 +35,47 @@ cc_library(
     }),
 )
 
+objc_library(
+    name = "macos_hostname_macos",
+    srcs = ["macos_hostname_macos.mm"],
+    hdrs = ["macos_hostname.hpp"],
+    copts = [
+        "-std=c++23",
+        "-fobjc-arc",
+    ],
+    sdk_frameworks = [
+        "CoreFoundation",
+        "SystemConfiguration",
+    ],
+    target_compatible_with = ["@platforms//os:macos"],
+    visibility = ["//visibility:private"],
+)
+
+cc_library(
+    name = "macos_hostname_portable",
+    srcs = [
+        "macos_hostname_common.cc",
+        "macos_hostname_portable.cc",
+    ],
+    hdrs = ["macos_hostname.hpp"],
+)
+
+cc_library(
+    name = "macos_hostname",
+    srcs = select({
+        "@platforms//os:macos": ["macos_hostname_common.cc"],
+        "//conditions:default": [
+            "macos_hostname_common.cc",
+            "macos_hostname_portable.cc",
+        ],
+    }),
+    hdrs = ["macos_hostname.hpp"],
+    implementation_deps = select({
+        "@platforms//os:macos": [":macos_hostname_macos"],
+        "//conditions:default": [],
+    }),
+)
+
 cc_library(
     name = "fusion_engine",
     srcs = ["fusion_engine.cc"],
@@ -106,6 +147,7 @@ cc_library(
         ":field_mesh_store",
         ":fusion_engine",
         ":jpeg_encoder",
+        ":macos_hostname",
         ":match_routes",
         ":model_store",
         ":stream_utils",
@@ -229,6 +271,7 @@ cc_test(
         ":field_mesh_store",
         ":fusion_engine",
         ":jpeg_encoder",
+        ":macos_hostname",
         ":model_store",
         ":stream_utils",
         ":vision_server_lib",

@@ -14,6 +14,7 @@ Verbs:
   dev        Run vision_server + Vite hot-reload UI (--demo/--sim/--live/--replay) locally
   run        Run production-like -c opt vision_server + built web/dist (--demo/--sim/--live/--replay) locally
   models     List or sync SHA-256 verified ML models and 3D field CAD (.glb) assets
+  network    Manage macOS FRC Ethernet IP, DHCP, hostnames, radios, and subnet scan
   provision  Harden coprocessor, SSH key, signing cert, build tools, and --network
   deploy     Build (auto push vs remote-build), gate, install, restart, verify
   status     Inspect service, bundle manifest, GPU, cameras, NT4, and Match Lock
@@ -48,6 +49,7 @@ from typing import Any, Self
 _DEPLOY_DIR = os.path.dirname(os.path.realpath(__file__))
 if _DEPLOY_DIR not in sys.path:
     sys.path.insert(0, _DEPLOY_DIR)
+import frc_net  # noqa: E402
 import local_dev  # noqa: E402
 import model_assets  # noqa: E402
 
@@ -1382,11 +1384,30 @@ def _select_deploy_mode(requested_mode: str, target_os: str, target_arch: str) -
 
 
 def _resolve_profile_arg(args: argparse.Namespace) -> str | None:
-    global_prof = getattr(args, "global_profile", None)
-    sub_prof = getattr(args, "profile", None)
-    if global_prof and sub_prof and global_prof != sub_prof:
-        raise ValueError(f"conflicting --profile values: {global_prof!r} vs {sub_prof!r}")
-    return sub_prof or global_prof
+    vals = [
+        v
+        for v in (
+            getattr(args, "global_profile", None),
+            getattr(args, "profile", None),
+            getattr(args, "net_sub_profile", None),
+        )
+        if v
+    ]
+    unique = list(dict.fromkeys(vals))
+    if len(unique) > 1:
+        raise ValueError(f"conflicting --profile values: {unique[0]!r} vs {unique[1]!r}")
+    return unique[0] if unique else None
+
+
+def _has_explicit_toml_key(cfg: dict[str, Any], section: str, key: str) -> bool:
+    raw = cfg.get("raw") or {}
+    prof = cfg.get("profile") or ""
+    if prof:
+        prof_sec = (raw.get("profiles") or {}).get(prof) or {}
+        if key in prof_sec:
+            return True
+    sec = raw.get(section) or {}
+    return key in sec
 
 
 def _host_section_for_cfg(cfg: dict[str, Any]) -> str:
@@ -2444,6 +2465,55 @@ def cmd_clean(args: argparse.Namespace, repo_dir: str) -> int:
         return 0
 
 
+def cmd_network(args: argparse.Namespace, repo_dir: str) -> int:
+    """Delegate `./vision network ...` to standalone deploy/frc_net.py with deploy.toml defaults."""
+    profile = _resolve_profile_arg(args)
+    net_cmd = getattr(args, "net_cmd", "")
+    is_local = bool(getattr(args, "local", False))
+
+    if is_local and profile:
+        raise ValueError("--profile cannot be combined with --local")
+
+    if net_cmd == "scan":
+        cfg = resolve_config(repo_dir, profile=profile)
+        if args.team is None and not args.subnet and cfg["team"] is not None:
+            args.team = cfg["team"]
+        return frc_net.dispatch(args)
+
+    if is_local:
+        if net_cmd == "static" and args.team is None and not args.ip:
+            cfg = resolve_config(repo_dir)
+            if cfg["team"] is not None:
+                args.team = cfg["team"]
+        return frc_net.dispatch(args)
+
+    if net_cmd == "hostname":
+        if args.name:
+            cfg = resolve_config(repo_dir, host_override=args.host_or_name, profile=profile)
+            args.host_or_name = _ssh_target(cfg)
+        else:
+            cfg = resolve_config(repo_dir, profile=profile)
+            if cfg["address"] and "@" not in args.host_or_name:
+                args.name = args.host_or_name
+                args.host_or_name = _ssh_target(cfg)
+        return frc_net.dispatch(args)
+
+    # Remote status / static / dhcp / radios: inherit host, explicit interface, and team from deploy.toml.
+    cli_host = getattr(args, "host", None)
+    cfg = resolve_config(repo_dir, host_override=cli_host, profile=profile)
+    if cfg["address"]:
+        args.host = _ssh_target(cfg)
+    if (
+        hasattr(args, "interface")
+        and not args.interface
+        and _has_explicit_toml_key(cfg, "vision_host", "interface")
+    ):
+        args.interface = cfg["interface"]
+    if net_cmd == "static" and args.team is None and not args.ip and cfg["team"] is not None:
+        args.team = cfg["team"]
+    return frc_net.dispatch(args)
+
+
 def cmd_setup_signing(args: argparse.Namespace, repo_dir: str) -> int:
     cfg = resolve_config(
         repo_dir,
@@ -2518,6 +2588,21 @@ def build_parser() -> argparse.ArgumentParser:
     def _add_profile_arg(sp: argparse.ArgumentParser) -> None:
         sp.add_argument(
             "--profile",
+            default=None,
+            help="Named host profile from [profiles.<name>] in deploy.toml",
+        )
+
+    p_net = sub.add_parser(
+        "network",
+        help="Manage macOS FRC Ethernet IP, DHCP, hostnames, radios, and subnet scan (delegates to deploy/frc_net.py)",
+    )
+    _add_profile_arg(p_net)
+    net_sub = p_net.add_subparsers(dest="net_cmd", required=True)
+    frc_net.add_network_subcommands(net_sub)
+    for sp in net_sub.choices.values():
+        sp.add_argument(
+            "--profile",
+            dest="net_sub_profile",
             default=None,
             help="Named host profile from [profiles.<name>] in deploy.toml",
         )
@@ -2651,6 +2736,7 @@ def main(argv: list[str] | None = None) -> int:
         "dev": lambda a, r: local_dev.cmd_dev(a, r, extra_args=extra_args),
         "run": lambda a, r: local_dev.cmd_run(a, r, extra_args=extra_args),
         "models": cmd_models,
+        "network": cmd_network,
         "provision": cmd_provision,
         "deploy": cmd_deploy,
         "status": cmd_status,

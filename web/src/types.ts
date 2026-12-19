@@ -20,6 +20,31 @@ export const DEFAULT_NT4_PORT = 5810;
 export const MIN_TCP_PORT = 1;
 export const MAX_TCP_PORT = 65535;
 export const MAX_FRC_TEAM_NUMBER = 25599; // 10.TE.AM.2 IPv4 octet limit (TE <= 255, AM <= 99)
+export const FRC_TEAM_IP_OCTET_DIVISOR = 100; // Splits team number into TE (hi) and AM (lo) IPv4 octets
+export const DEFAULT_NT4_LOOPBACK_HOSTS: ReadonlySet<string> = new Set([
+  '127.0.0.1',
+  'localhost',
+]);
+
+/**
+ * Formats a valid FRC team number (1..MAX_FRC_TEAM_NUMBER) into its standard roboRIO
+ * static IPv4 address (`10.TE.AM.2`). Returns null for 0, non-integers, or out-of-range values.
+ */
+export function formatFrcTeamIp(team: number): string | null {
+  if (!Number.isInteger(team) || team <= 0 || team > MAX_FRC_TEAM_NUMBER) {
+    return null;
+  }
+  const hi = Math.floor(team / FRC_TEAM_IP_OCTET_DIVISOR);
+  const lo = team % FRC_TEAM_IP_OCTET_DIVISOR;
+  return `10.${hi}.${lo}.2`;
+}
+
+/** Returns true when `host` is a default loopback NT4 placeholder (`127.0.0.1` or `localhost`). */
+export function isDefaultLoopbackHost(host: string | null | undefined): boolean {
+  if (!host) return false;
+  return DEFAULT_NT4_LOOPBACK_HOSTS.has(host.trim().toLowerCase());
+}
+
 export const DEFAULT_SIM_ROBOT_POSE_TOPIC = '/vision/sim/robot_pose';
 export const DEFAULT_BANDWIDTH_CAP_KBPS = 4000;
 export const BANDWIDTH_WARN_RATIO = 0.65; // Warn above 65% of radio bandwidth budget
@@ -969,6 +994,7 @@ export interface CameraState {
   name: string;
   usb_port: string;
   device_id: string;
+  hardware_id?: string;
   enabled: boolean;
   persisted_offline?: boolean;
   status: CameraStatus;
@@ -3048,9 +3074,12 @@ export function normalizeCameraState(cam: CameraState): CameraState {
       : pipelineStages && pipelineStages.length > 0
         ? pipelineStages.some((s) => s.enabled && s.kind === 'apriltag')
         : undefined;
+  const hardwareId =
+    typeof cam.hardware_id === 'string' ? cam.hardware_id : undefined;
 
   return {
     ...cam,
+    ...(hardwareId !== undefined ? {hardware_id: hardwareId} : {}),
     enabled,
     os_fault: osFault,
     frame_age_ms: frameAgeMs,
@@ -3062,6 +3091,24 @@ export function normalizeCameraState(cam: CameraState): CameraState {
     ...(poseCapable !== undefined ? {pose_capable: poseCapable} : {}),
     latest_result: latestResult,
   };
+}
+
+/**
+ * Returns true when a saved camera entry has real robot configuration (valid extrinsics,
+ * at least one lens calibration, or a saved raw_invalid_extrinsics record) as opposed to
+ * an unconfigured bench camera. Matches core/persistence.cc IsCameraEntryConfigured().
+ */
+export function isCameraConfigured(
+  cam: Pick<
+    CameraState,
+    'extrinsics' | 'extrinsics_valid' | 'calibrations' | 'raw_invalid_extrinsics'
+  >,
+): boolean {
+  const hasValidExtrinsics =
+    cam.extrinsics_valid === true ||
+    (cam.extrinsics_valid !== false && cam.extrinsics !== null);
+  const hasCalibrations = Object.keys(cam.calibrations ?? {}).length > 0;
+  return hasValidExtrinsics || hasCalibrations || Boolean(cam.raw_invalid_extrinsics);
 }
 
 /**

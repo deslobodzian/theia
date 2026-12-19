@@ -1494,6 +1494,7 @@ std::vector<CaptureDevice> EnumerateCaptureDevices() {
       cd.name = d.localizedName ? d.localizedName.UTF8String : cd.id;
       cd.stable_key = cd.id;
       cd.usb_port = DeriveUsbPortLabel(d);
+      cd.hardware_id = ExtractMacOsUsbVidPidFromUniqueId(cd.id);
       cd.capabilities.manual_exposure_supported = false;
       cd.capabilities.manual_gain_supported = false;
       cd.capabilities.notes =

@@ -14,10 +14,13 @@ import type {VisionStore} from '../store/visionStore';
 import {
   getCameraVisualIdentity,
   hasActiveSlamPipeline,
+  isCameraConfigured,
   LAYOUT_SHORT_HASH_CHARS,
   RAD_TO_DEG,
   SLAM_POLL_INTERVAL_MS,
   type AppSnapshot,
+  type CameraState,
+  type PerCameraPose,
   type SlamMapConfigPatch,
 } from '../types';
 import {MatchFeeds} from './MatchFeeds';
@@ -111,8 +114,9 @@ export interface ContributingCameraSlot {
 }
 
 /**
- * Keeps every enabled camera in a permanent, stable-order slot so cameras
- * joining or leaving fusion never add/remove badges or shift the side panel.
+ * Keeps every enabled live camera (including cameras that dropped mid-session) in a
+ * permanent, stable-order slot while excluding boot-offline (`persisted_offline`) entries
+ * so stale saved ports never inflate or clutter Contributing Cameras.
  */
 export function buildContributingCameraSlots(
   cameras: readonly AppSnapshot['cameras'][number][],
@@ -122,12 +126,19 @@ export function buildContributingCameraSlots(
   const activeNameSet = new Set(fusion.contributing_cameras ?? []);
   const hasKeyParity =
     activeKeySet.size > 0 && activeKeySet.size === activeNameSet.size;
+  const persistedOfflineKeys = new Set<string>();
+  const persistedOfflineNames = new Set<string>();
   const seenKeys = new Set<string>();
   const seenNames = new Set<string>();
   const slots: ContributingCameraSlot[] = [];
 
   for (const cam of cameras) {
-    if (cam.persisted_offline || !cam.enabled) continue;
+    if (cam.persisted_offline) {
+      persistedOfflineKeys.add(cam.stable_key);
+      persistedOfflineNames.add(cam.name);
+      continue;
+    }
+    if (!cam.enabled) continue;
     seenKeys.add(cam.stable_key);
     seenNames.add(cam.name);
     const active =
@@ -139,7 +150,9 @@ export function buildContributingCameraSlots(
   }
 
   for (const pcp of fusion.per_camera_poses) {
-    if (seenKeys.has(pcp.stable_key)) continue;
+    if (seenKeys.has(pcp.stable_key) || persistedOfflineKeys.has(pcp.stable_key)) {
+      continue;
+    }
     seenKeys.add(pcp.stable_key);
     seenNames.add(pcp.name);
     const active =
@@ -152,12 +165,61 @@ export function buildContributingCameraSlots(
   }
 
   for (const name of fusion.contributing_cameras) {
-    if (seenNames.has(name)) continue;
+    if (seenNames.has(name) || persistedOfflineNames.has(name)) continue;
     seenNames.add(name);
     slots.push({key: `name:${name}`, name, active: true});
   }
 
   return slots;
+}
+
+/**
+ * Excludes boot-offline (`persisted_offline`) cameras from Per-Camera Pose rows while
+ * preserving all live cameras (including cameras that drop mid-session) in stable order.
+ */
+export function filterOrderedPerCameraPoses(
+  cameras: readonly CameraState[],
+  perCameraPoses: readonly PerCameraPose[],
+): PerCameraPose[] {
+  const camIndexByKey = new Map<string, number>();
+  const persistedOfflineKeys = new Set<string>();
+  cameras.forEach((c, i) => {
+    camIndexByKey.set(c.stable_key, i);
+    if (c.persisted_offline) {
+      persistedOfflineKeys.add(c.stable_key);
+    }
+  });
+  return perCameraPoses
+    .filter((pcp) => !persistedOfflineKeys.has(pcp.stable_key))
+    .sort((a, b) => {
+      const aIdx = camIndexByKey.get(a.stable_key) ?? Number.MAX_SAFE_INTEGER;
+      const bIdx = camIndexByKey.get(b.stable_key) ?? Number.MAX_SAFE_INTEGER;
+      if (aIdx !== bIdx) return aIdx - bIdx;
+      return a.name.localeCompare(b.name);
+    });
+}
+
+/**
+ * Returns enabled boot-offline cameras that have real saved configuration (valid extrinsics
+ * or saved calibrations). Unconfigured bench leftovers are silently ignored in Field/Match views.
+ */
+export function getConfiguredOfflineCameras(
+  cameras: readonly CameraState[],
+): CameraState[] {
+  return cameras.filter(
+    (c) => Boolean(c.persisted_offline) && c.enabled && isCameraConfigured(c),
+  );
+}
+
+export function formatConfiguredOfflineNotice(
+  offlineCameras: readonly CameraState[],
+): string | null {
+  if (offlineCameras.length === 0) return null;
+  const names = offlineCameras.map((c) => c.name).join(', ');
+  if (offlineCameras.length === 1) {
+    return `Configured camera offline at boot: ${names}`;
+  }
+  return `${offlineCameras.length} configured cameras offline at boot: ${names}`;
 }
 
 interface FieldOverlayAlert {
@@ -494,14 +556,16 @@ export function FieldFusionView({
     snapshot.cameras,
     fusion,
   );
+  const configuredOfflineCameras = getConfiguredOfflineCameras(snapshot.cameras);
+  const configuredOfflineNotice = formatConfiguredOfflineNotice(
+    configuredOfflineCameras,
+  );
   const contributingCount = fusion.contributing_cameras.length;
   const totalCameraSlots = Math.max(contributingSlots.length, contributingCount);
-  const orderedPerCameraPoses = [...fusion.per_camera_poses].sort((a, b) => {
-    const aIdx = camIndexByKey.get(a.stable_key) ?? Number.MAX_SAFE_INTEGER;
-    const bIdx = camIndexByKey.get(b.stable_key) ?? Number.MAX_SAFE_INTEGER;
-    if (aIdx !== bIdx) return aIdx - bIdx;
-    return a.name.localeCompare(b.name);
-  });
+  const orderedPerCameraPoses = filterOrderedPerCameraPoses(
+    snapshot.cameras,
+    fusion.per_camera_poses,
+  );
 
   const slamScaleBadge = slamEnabled ? formatSlamScaleBadge(snapshot.slam) : null;
 
@@ -817,6 +881,12 @@ export function FieldFusionView({
                       }
                     />
                   ))}
+                </div>
+              )}
+              {configuredOfflineNotice && (
+                <div className="field-offline-notice" role="status">
+                  <IconAlertTriangle size={14} />
+                  <span>{configuredOfflineNotice}</span>
                 </div>
               )}
             </div>

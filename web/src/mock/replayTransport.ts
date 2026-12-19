@@ -56,10 +56,12 @@ import {
   DEFAULT_THUMB_HEIGHT_PX,
   DEFAULT_THUMB_WIDTH_PX,
   DEG_TO_RAD,
+  formatFrcTeamIp,
   FRC_APRILTAG_SIZE_M,
   GOOD_CALIBRATION_RMS_PX,
   HIGH_AMBIGUITY_RATIO_THRESHOLD,
   inferFieldOriginConvention,
+  isDefaultLoopbackHost,
   LAYOUT_SHORT_HASH_CHARS,
   MAX_DISAGREEMENT_THRESHOLD_DEG,
   MAX_DISAGREEMENT_THRESHOLD_M,
@@ -163,7 +165,6 @@ const REBUILT_2026_FIELD_IMAGE: FieldImageSpec = {
   bottom_px: 1917,
   right_px: 3951,
 };
-const FRC_TEAM_IP_OCTET_DIVISOR = 100;
 const DEFAULT_REPLAY_TEAM_NUMBER = 5687;
 const WRONG_TEAM_FAULT_NUMBER = 9999;
 const SIM_TICK_INTERVAL_MS = 50; // 20 Hz simulation loop
@@ -671,9 +672,11 @@ function resolveNt4Address(team: number, host: string, port: number): string {
   if (host.trim().length > 0) {
     return `${host.trim()}:${port}`;
   }
-  const hi = Math.floor(team / FRC_TEAM_IP_OCTET_DIVISOR);
-  const lo = team % FRC_TEAM_IP_OCTET_DIVISOR;
-  return `10.${hi}.${lo}.2:${port}`;
+  const teamIp = formatFrcTeamIp(team);
+  if (teamIp !== null) {
+    return `${teamIp}:${port}`;
+  }
+  return `127.0.0.1:${port}`;
 }
 
 interface InternalCam {
@@ -2582,6 +2585,17 @@ export class ReplayVisionTransport implements VisionTransport {
     return this.emitSnapshot();
   }
 
+  async clearOfflineCameras(): Promise<AppSnapshot> {
+    this.assertUnlocked();
+    const remaining = this.cams.filter((c) => !c.state.persisted_offline);
+    if (remaining.length !== this.cams.length) {
+      this.cams.splice(0, this.cams.length, ...remaining);
+      this.unsavedChanges = true;
+      this.stepSimulation(performance.now(), true);
+    }
+    return this.emitSnapshot();
+  }
+
   async updateCameraConfig(
     stableKey: string,
     patch: CameraConfigPatch,
@@ -3369,7 +3383,17 @@ export class ReplayVisionTransport implements VisionTransport {
   async updateNt4(patch: Nt4ConfigPatch): Promise<AppSnapshot> {
     this.assertUnlocked();
     if (patch.enabled !== undefined) this.nt4.enabled = patch.enabled;
-    if (patch.server_host !== undefined) this.nt4.server_host = patch.server_host;
+    if (patch.server_host !== undefined) {
+      this.nt4.server_host = patch.server_host;
+    } else if (
+      patch.team_number !== undefined &&
+      patch.team_number > 0 &&
+      isDefaultLoopbackHost(this.nt4.server_host)
+    ) {
+      // Clear default loopback host on team-only patches so team_number resolves to 10.TE.AM.2
+      // (mirrors server/vision_server.cc POST /api/nt4 behavior).
+      this.nt4.server_host = '';
+    }
     if (patch.server_port !== undefined) this.nt4.server_port = patch.server_port;
     if (patch.team_number !== undefined) this.nt4.team_number = patch.team_number;
     if (patch.table_prefix !== undefined) this.nt4.table_prefix = patch.table_prefix;

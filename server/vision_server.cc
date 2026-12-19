@@ -37,6 +37,7 @@
 #include "core/pipeline_stage.hpp"
 #include "core/sha256.hpp"
 #include "core/time.hpp"
+#include "server/macos_hostname.hpp"
 
 namespace vision::server {
 namespace {
@@ -854,6 +855,19 @@ std::span<const uint8_t> ExtractGray8Span(const Frame& frame,
   if (!gray) return {};
   if (stride_bytes_out) *stride_bytes_out = frame.width();
   return std::span<const uint8_t>(gray, scratch.size());
+}
+
+std::string EffectiveCaptureDeviceHardwareId(const CaptureDevice& dev,
+                                             std::string_view stable_key) {
+  if (!dev.hardware_id.empty()) return dev.hardware_id;
+  if (!dev.id.empty()) {
+    if (std::string from_id =
+            vision::ExtractMacOsUsbVidPidFromUniqueId(dev.id);
+        !from_id.empty()) {
+      return from_id;
+    }
+  }
+  return vision::ExtractMacOsUsbVidPidFromUniqueId(stable_key);
 }
 
 // Upgrades Gray8 capture requests to BGRA8 for live color-capable cameras and
@@ -2092,28 +2106,13 @@ bool IsAllowedHostHeader(std::string_view host_header, int socket_fd) {
   }
 
   char hn_buf[kHostnameBufBytes]{};
+  std::string kernel_hn;
   if (::gethostname(hn_buf, sizeof(hn_buf) - 1) == 0) {
-    std::string hn = ToLowerAscii(hn_buf);
-    while (!hn.empty() && hn.back() == '.') hn.pop_back();
-    if (!hn.empty()) {
-      constexpr std::string_view kLocalDomainSuffix = ".local";
-      if (host == hn) return true;
-      if (hn.size() < kLocalDomainSuffix.size() ||
-          hn.compare(hn.size() - kLocalDomainSuffix.size(),
-                     kLocalDomainSuffix.size(), kLocalDomainSuffix) != 0) {
-        if (host == hn + std::string(kLocalDomainSuffix)) return true;
-      }
-      const size_t dot = hn.find('.');
-      if (dot != std::string::npos && dot > 0) {
-        const std::string short_hn = hn.substr(0, dot);
-        if (host == short_hn ||
-            host == short_hn + std::string(kLocalDomainSuffix)) {
-          return true;
-        }
-      }
-    }
+    kernel_hn = hn_buf;
   }
-  return false;
+  const std::string bonjour_hn = GetMacOsLocalHostName();
+  const std::array<std::string_view, 2> candidates = {kernel_hn, bonjour_hn};
+  return IsAllowedHostnameForCandidates(host, candidates);
 }
 
 bool IsSameOrigin(std::string_view origin, std::string_view host_header) {
@@ -3201,6 +3200,7 @@ bool VisionServer::Start() {
     camera_by_key_[slot->stable_key] = slot;
     cameras_.push_back(std::move(slot));
   };
+  std::unordered_set<std::string> consumed_persisted_keys;
 
   if (replay_mode) {
     std::string discover_err;
@@ -3617,6 +3617,17 @@ bool VisionServer::Start() {
       live_devs = all_devs;
     }
 
+    struct ResolvedLiveDevice {
+      CaptureDevice dev;
+      uint32_t camera_id{0};
+      std::string stable_key;
+      std::string hardware_id;
+    };
+    std::vector<ResolvedLiveDevice> resolved_live;
+    resolved_live.reserve(live_devs.size());
+    std::vector<RebindCandidateDevice> live_rebind_candidates;
+    live_rebind_candidates.reserve(live_devs.size());
+
     std::unordered_set<std::string> used_live_keys;
     std::unordered_set<std::string> seen_live_dev_ids;
     for (const auto& dev : live_devs) {
@@ -3627,10 +3638,10 @@ bool VisionServer::Start() {
         continue;
       }
 
-      auto slot = std::make_shared<CameraSlot>();
-      slot->camera_id = next_camera_id_.fetch_add(1, std::memory_order_relaxed);
+      const uint32_t camera_id =
+          next_camera_id_.fetch_add(1, std::memory_order_relaxed);
       if (base_key.empty()) {
-        base_key = "camera-" + std::to_string(slot->camera_id);
+        base_key = "camera-" + std::to_string(camera_id);
       }
       std::string unique_key = base_key;
       if (!used_live_keys.insert(unique_key).second) {
@@ -3642,33 +3653,107 @@ bool VisionServer::Start() {
           unique_key = base_key + "-" + std::to_string(suffix++);
         } while (!used_live_keys.insert(unique_key).second);
       }
-      slot->stable_key = std::move(unique_key);
+      const std::string hw_id =
+          EffectiveCaptureDeviceHardwareId(dev, unique_key);
+      live_rebind_candidates.push_back(
+          RebindCandidateDevice{unique_key, hw_id});
+      resolved_live.push_back(
+          ResolvedLiveDevice{dev, camera_id, std::move(unique_key), hw_id});
+    }
+
+    // Pass 1: exact stable_key matches against persisted config always win.
+    struct MatchedPersistedEntry {
+      std::string persisted_key;
+      bool port_rebound{false};
+    };
+    std::unordered_map<size_t, MatchedPersistedEntry> matched_persisted;
+    std::vector<RebindCandidateDevice> matched_live_candidates;
+    if (persisted) {
+      for (size_t i = 0; i < resolved_live.size(); ++i) {
+        const auto& rdev = resolved_live[i];
+        if (persisted->cameras.find(rdev.stable_key) !=
+            persisted->cameras.end()) {
+          consumed_persisted_keys.insert(rdev.stable_key);
+          matched_persisted.emplace(
+              i, MatchedPersistedEntry{rdev.stable_key, false});
+          matched_live_candidates.push_back(
+              RebindCandidateDevice{rdev.stable_key, rdev.hardware_id});
+        }
+      }
+
+      // Pass 2: fail-closed 1-to-1 USB port-move rebind for unmatched devices.
+      if (!IsPinnedSingleCameraMode(config_)) {
+        std::vector<RebindCandidateDevice> offline_saved_candidates;
+        for (const auto& [pkey, pentry] : persisted->cameras) {
+          if (consumed_persisted_keys.count(pkey) > 0) continue;
+          offline_saved_candidates.push_back(RebindCandidateDevice{
+              pkey, vision::EffectiveCameraHardwareId(pentry)});
+        }
+        for (size_t i = 0; i < resolved_live.size(); ++i) {
+          if (matched_persisted.find(i) != matched_persisted.end()) continue;
+          const auto& rdev = resolved_live[i];
+          const auto rebound_key = vision::FindUniqueRebindCandidate(
+              rdev.hardware_id, live_rebind_candidates,
+              matched_live_candidates, offline_saved_candidates);
+          if (!rebound_key.has_value()) continue;
+          consumed_persisted_keys.insert(*rebound_key);
+          matched_persisted.emplace(
+              i, MatchedPersistedEntry{*rebound_key, true});
+          matched_live_candidates.push_back(
+              RebindCandidateDevice{rdev.stable_key, rdev.hardware_id});
+          offline_saved_candidates.erase(
+              std::remove_if(offline_saved_candidates.begin(),
+                             offline_saved_candidates.end(),
+                             [&](const RebindCandidateDevice& c) {
+                               return c.stable_key == *rebound_key;
+                             }),
+              offline_saved_candidates.end());
+        }
+      }
+    }
+
+    for (size_t i = 0; i < resolved_live.size(); ++i) {
+      const auto& rdev = resolved_live[i];
+      const auto& dev = rdev.dev;
+      auto slot = std::make_shared<CameraSlot>();
+      slot->camera_id = rdev.camera_id;
+      slot->stable_key = rdev.stable_key;
       slot->last_reopen_ns = start_time_ns_;
 
       CameraConfigEntry ccfg;
-      ccfg.stable_key = slot->stable_key;
-      ccfg.name = dev.name.empty()
-                      ? ("camera-" + std::to_string(slot->camera_id + 1))
-                      : dev.name;
-      ccfg.usb_port = dev.usb_port.empty() ? slot->stable_key : dev.usb_port;
-      ccfg.enabled = true;
-      ccfg.requested_mode = CameraMode{config_.width, config_.height,
-                                       config_.fps, PixelFormat::kGray8};
-      ccfg.detector.backend = "auto";
-      ccfg.stream = StreamSettings{.max_fps = kInitialStreamMaxFps,
-                                   .scale = kInitialStreamScale,
-                                   .quality = kInitialStreamQuality,
-                                   .enabled = true};
-      ccfg.extrinsics = std::nullopt;
-      ccfg.extrinsics_error = "camera mount extrinsics not configured";
-
-      if (persisted) {
-        auto pit = persisted->cameras.find(slot->stable_key);
-        if (pit != persisted->cameras.end()) {
-          ccfg = pit->second;
-          ccfg.stable_key = slot->stable_key;
-          if (ccfg.usb_port.empty()) ccfg.usb_port = dev.usb_port;
+      if (auto mit = matched_persisted.find(i);
+          persisted && mit != matched_persisted.end()) {
+        const auto& m = mit->second;
+        ccfg = persisted->cameras.at(m.persisted_key);
+        ccfg.stable_key = slot->stable_key;
+        if (m.port_rebound) {
+          ccfg.usb_port =
+              dev.usb_port.empty() ? slot->stable_key : dev.usb_port;
+          slot->port_swapped = true;
+        } else if (ccfg.usb_port.empty()) {
+          ccfg.usb_port =
+              dev.usb_port.empty() ? slot->stable_key : dev.usb_port;
         }
+        if (!rdev.hardware_id.empty()) {
+          ccfg.hardware_id = rdev.hardware_id;
+        }
+      } else {
+        ccfg.stable_key = slot->stable_key;
+        ccfg.name = dev.name.empty()
+                        ? ("camera-" + std::to_string(slot->camera_id + 1))
+                        : dev.name;
+        ccfg.usb_port = dev.usb_port.empty() ? slot->stable_key : dev.usb_port;
+        ccfg.hardware_id = rdev.hardware_id;
+        ccfg.enabled = true;
+        ccfg.requested_mode = CameraMode{config_.width, config_.height,
+                                         config_.fps, PixelFormat::kGray8};
+        ccfg.detector.backend = "auto";
+        ccfg.stream = StreamSettings{.max_fps = kInitialStreamMaxFps,
+                                     .scale = kInitialStreamScale,
+                                     .quality = kInitialStreamQuality,
+                                     .enabled = true};
+        ccfg.extrinsics = std::nullopt;
+        ccfg.extrinsics_error = "camera mount extrinsics not configured";
       }
       slot->config = ccfg;
       const auto* active_cal = ccfg.FindUsableCalibration(
@@ -3696,14 +3781,16 @@ bool VisionServer::Start() {
     }
   }
 
-  // Preserve ALL persisted cameras that are currently absent at boot so their
-  // saved calibrations/extrinsics are surfaced in UI and never lost on Save!
-  // In explicit single-camera `--camera <device>` mode, keep unselected
-  // persisted cameras out-of-band so Save preserves them without surfacing or
-  // opening sibling cameras.
+  // Preserve configured persisted cameras that are currently absent at boot so
+  // their saved calibrations/extrinsics are surfaced in UI and never lost on
+  // Save. Unconfigured bench-test leftovers (no extrinsics, no calibrations)
+  // are auto-pruned when offline at boot. In explicit single-camera
+  // `--camera <device>` mode, keep unselected persisted cameras out-of-band so
+  // Save preserves them without surfacing or opening sibling cameras.
   if (persisted && !replay_mode) {
     const bool pinned_single = IsPinnedSingleCameraMode(config_);
     for (const auto& [pkey, pentry] : persisted->cameras) {
+      if (consumed_persisted_keys.count(pkey) > 0) continue;
       bool exists = false;
       {
         std::lock_guard lock(config_mu_);
@@ -3713,6 +3800,12 @@ bool VisionServer::Start() {
         }
       }
       if (exists || pinned_single) continue;
+      if (!vision::IsCameraEntryConfigured(pentry)) {
+        std::lock_guard lock(config_mu_);
+        ClearExtrinsicsWarningsLocked(pkey);
+        ClearPipelineStagesWarningsLocked(pkey);
+        continue;
+      }
 
       auto slot = std::make_shared<CameraSlot>();
       slot->camera_id = next_camera_id_.fetch_add(1, std::memory_order_relaxed);
@@ -4128,17 +4221,71 @@ void VisionServer::RescanLiveCameras(bool force_reopen) {
                  vision::kMaxCameraStopTimeoutMs);
 
   std::unordered_set<std::string> present_keys;
-  present_keys.reserve(devs.size() * 2 + 1);
+  present_keys.reserve(devs.size() * 2 + 2);
+  std::vector<RebindCandidateDevice> live_rebind_candidates;
+  live_rebind_candidates.reserve(devs.size());
   for (const auto& dev : devs) {
     const std::string key = dev.stable_key.empty() ? dev.id : dev.stable_key;
-    if (!key.empty()) present_keys.insert(key);
+    if (!key.empty()) {
+      present_keys.insert(key);
+      live_rebind_candidates.push_back(RebindCandidateDevice{
+          key, EffectiveCaptureDeviceHardwareId(dev, key)});
+    }
     if (!dev.id.empty()) present_keys.insert(dev.id);
+  }
+  if (pinned_single && !devs.empty()) {
+    std::lock_guard lock(config_mu_);
+    if (camera_by_key_.find(config_.camera_device) != camera_by_key_.end()) {
+      present_keys.insert(config_.camera_device);
+    }
   }
 
   // Give the camera backend's own capture-stall watchdog & backoff reconnect
   // thread room to recover before background hotplug forces a Stop/Start.
   bool changed = false;
   bool health_changed = false;
+
+  // Handle vanished physical devices FIRST so disappeared USB handles are
+  // cleanly released before opening newly-appeared ports and so a single-tick
+  // port move makes the vanished slot immediately eligible for 1-to-1 rebind.
+  const auto existing_cams = SnapshotCameras();
+  for (const auto& cam : existing_cams) {
+    if (stopping_.load(std::memory_order_acquire)) return;
+    if (!cam || !cam->runner) continue;
+    bool persisted_offline = false;
+    {
+      std::lock_guard lk(cam->mu);
+      persisted_offline = cam->persisted_offline;
+    }
+    if (persisted_offline) continue;
+
+    std::string src_device_id;
+    bool has_source = false;
+    cam->runner->WithSource([&](CameraSource* src) {
+      if (src) {
+        has_source = true;
+        src_device_id = src->device_id();
+      }
+    });
+    const bool still_present =
+        present_keys.count(cam->stable_key) > 0 ||
+        (!src_device_id.empty() && present_keys.count(src_device_id) > 0);
+    if (still_present) continue;
+
+    if (has_source) {
+      cam->runner->DetachSource(stop_timeout_ms);
+      PublishCameraUnhealthyToNt4(
+          cam, worker_deps_, "Camera disconnected or dropped off the USB bus.");
+      health_changed = true;
+      changed = true;
+    }
+  }
+
+  // Pass 1: exact stable_key (or pinned-single placeholder) matches always win
+  // before evaluating fail-closed 1-to-1 port-move rebinds.
+  std::vector<CaptureDevice> unmatched_devs;
+  std::unordered_set<std::string> matched_live_keys;
+  std::vector<RebindCandidateDevice> matched_live_candidates;
 
   for (const auto& dev : devs) {
     if (stopping_.load(std::memory_order_acquire)) return;
@@ -4166,98 +4313,159 @@ void VisionServer::RescanLiveCameras(bool force_reopen) {
       }
     }
 
-    if (existing) {
-      present_keys.insert(existing->stable_key);
-      bool need_attach = false;
-      bool need_reopen = false;
-      const bool has_source = existing->runner && existing->runner->HasSource();
-      std::string current_src_id;
-      if (existing->runner) {
-        existing->runner->WithSource([&](CameraSource* src) {
-          if (src) current_src_id = src->device_id();
-        });
-      }
-      const auto rstats =
-          existing->runner ? existing->runner->GetStats() : CameraRunnerStats{};
-      {
-        std::lock_guard lk(existing->mu);
-        if (existing->persisted_offline || !has_source) {
-          need_attach = true;
-        } else if (existing->config.enabled) {
-          const CameraFault fault = rstats.fault;
-          const bool connected = rstats.connected;
-          const int64_t ref_ns = (rstats.frames_captured > 0 &&
-                                  rstats.last_frame_rx_ns > 0)
-                                     ? rstats.last_frame_rx_ns
-                                     : std::max(rstats.started_ns,
-                                                existing->last_reopen_ns);
-          const double age_ms =
-              (ref_ns > 0 && now_ns > ref_ns)
-                  ? static_cast<double>(now_ns - ref_ns) * vision::kMsPerNs
-                  : 0.0;
-          const double stale_threshold_ms =
-              std::max(kLiveStallMinThresholdMs,
-                       kLiveStallExposureMultiplier *
-                           existing->config.controls.exposure_ms);
-          const bool stream_stalled =
-              fault != CameraFault::kPermissionDenied &&
-              fault != CameraFault::kDeviceInUse &&
-              age_ms > stale_threshold_ms;
-          const int64_t cooldown_ref_ns =
-              std::max(rstats.started_ns, existing->last_reopen_ns);
-          const bool cooldown_elapsed =
-              (now_ns - cooldown_ref_ns) >= kReopenCooldownNs;
-          const bool placeholder_resolved =
-              pinned_single && !connected && !dev.id.empty() &&
-              current_src_id != dev.id;
-          if (placeholder_resolved ||
-              ((fault == CameraFault::kBusDropped || !connected ||
-                stream_stalled) &&
-               (force_reopen || cooldown_elapsed))) {
-            need_reopen = true;
-          }
-        }
-      }
-      if ((need_attach || need_reopen) &&
-          !stopping_.load(std::memory_order_acquire)) {
-        // Re-verify slot membership under config_mu_ before attaching so a
-        // deleted slot can never leak a restarted runner.
-        bool still_registered = false;
-        {
-          std::lock_guard lock(config_mu_);
-          if (!stopping_.load(std::memory_order_acquire)) {
-            auto it = camera_by_key_.find(existing->stable_key);
-            still_registered =
-                (it != camera_by_key_.end() && it->second == existing);
-          }
-        }
-        if (still_registered) {
-          if (!dev.usb_port.empty()) {
-            std::lock_guard lk(existing->mu);
-            if (existing->config.usb_port.empty() ||
-                existing->config.usb_port == config_.camera_device) {
-              existing->config.usb_port = dev.usb_port;
-            }
-          }
-          AttachLiveSource(existing, dev);
-          health_changed = true;
-          changed = true;
-        }
-      }
+    if (!existing) {
+      unmatched_devs.push_back(dev);
       continue;
     }
 
-    // Brand-new camera plugged in after startup: adopt keyed by stable_key!
+    present_keys.insert(existing->stable_key);
+    matched_live_keys.insert(existing->stable_key);
+    const std::string eff_hw_id = EffectiveCaptureDeviceHardwareId(dev, key);
+    {
+      std::lock_guard lk(existing->mu);
+      const std::string slot_hw_id =
+          !eff_hw_id.empty() ? eff_hw_id
+                             : vision::EffectiveCameraHardwareId(existing->config);
+      matched_live_candidates.push_back(
+          RebindCandidateDevice{existing->stable_key, slot_hw_id});
+    }
+
+    bool need_attach = false;
+    bool need_reopen = false;
+    const bool has_source = existing->runner && existing->runner->HasSource();
+    std::string current_src_id;
+    if (existing->runner) {
+      existing->runner->WithSource([&](CameraSource* src) {
+        if (src) current_src_id = src->device_id();
+      });
+    }
+    const auto rstats =
+        existing->runner ? existing->runner->GetStats() : CameraRunnerStats{};
+    {
+      std::lock_guard lk(existing->mu);
+      if (existing->persisted_offline || !has_source) {
+        need_attach = true;
+      } else if (existing->config.enabled) {
+        const CameraFault fault = rstats.fault;
+        const bool connected = rstats.connected;
+        const int64_t ref_ns = (rstats.frames_captured > 0 &&
+                                rstats.last_frame_rx_ns > 0)
+                                   ? rstats.last_frame_rx_ns
+                                   : std::max(rstats.started_ns,
+                                              existing->last_reopen_ns);
+        const double age_ms =
+            (ref_ns > 0 && now_ns > ref_ns)
+                ? static_cast<double>(now_ns - ref_ns) * vision::kMsPerNs
+                : 0.0;
+        const double stale_threshold_ms =
+            std::max(kLiveStallMinThresholdMs,
+                     kLiveStallExposureMultiplier *
+                         existing->config.controls.exposure_ms);
+        const bool stream_stalled =
+            fault != CameraFault::kPermissionDenied &&
+            fault != CameraFault::kDeviceInUse &&
+            age_ms > stale_threshold_ms;
+        const int64_t cooldown_ref_ns =
+            std::max(rstats.started_ns, existing->last_reopen_ns);
+        const bool cooldown_elapsed =
+            (now_ns - cooldown_ref_ns) >= kReopenCooldownNs;
+        const bool placeholder_resolved =
+            pinned_single && !connected && !dev.id.empty() &&
+            current_src_id != dev.id;
+        if (placeholder_resolved ||
+            ((fault == CameraFault::kBusDropped || !connected ||
+              stream_stalled) &&
+             (force_reopen || cooldown_elapsed))) {
+          need_reopen = true;
+        }
+      }
+    }
+    if ((need_attach || need_reopen) &&
+        !stopping_.load(std::memory_order_acquire)) {
+      // Re-verify slot membership under config_mu_ before attaching so a
+      // deleted slot can never leak a restarted runner.
+      bool still_registered = false;
+      {
+        std::lock_guard lock(config_mu_);
+        if (!stopping_.load(std::memory_order_acquire)) {
+          auto it = camera_by_key_.find(existing->stable_key);
+          still_registered =
+              (it != camera_by_key_.end() && it->second == existing);
+        }
+      }
+      if (still_registered) {
+        {
+          std::lock_guard lk(existing->mu);
+          if (!dev.usb_port.empty() &&
+              (existing->config.usb_port.empty() ||
+               existing->config.usb_port == config_.camera_device)) {
+            existing->config.usb_port = dev.usb_port;
+          }
+          if (need_attach && existing->config.hardware_id.empty() &&
+              !eff_hw_id.empty()) {
+            existing->config.hardware_id = eff_hw_id;
+          }
+        }
+        AttachLiveSource(existing, dev);
+        health_changed = true;
+        changed = true;
+      }
+    }
+  }
+
+  // Pass 2: unmatched live devices attempt fail-closed 1-to-1 port-move rebind
+  // against offline saved slots before falling back to fresh adoption.
+  std::vector<RebindCandidateDevice> offline_saved_candidates;
+  if (!unmatched_devs.empty() && !pinned_single) {
+    std::lock_guard lock(config_mu_);
+    if (stopping_.load(std::memory_order_acquire)) return;
+    for (const auto& cam : cameras_) {
+      if (!cam) continue;
+      if (matched_live_keys.count(cam->stable_key) > 0 ||
+          present_keys.count(cam->stable_key) > 0) {
+        continue;
+      }
+      std::lock_guard lk(cam->mu);
+      offline_saved_candidates.push_back(RebindCandidateDevice{
+          cam->stable_key, vision::EffectiveCameraHardwareId(cam->config)});
+    }
+  }
+
+  for (const auto& dev : unmatched_devs) {
+    if (stopping_.load(std::memory_order_acquire)) return;
+    const std::string key = dev.stable_key.empty() ? dev.id : dev.stable_key;
+    if (key.empty()) continue;
+    const std::string eff_hw_id = EffectiveCaptureDeviceHardwareId(dev, key);
+
+    std::optional<std::string> rebind_from_key;
+    if (!pinned_single) {
+      rebind_from_key = vision::FindUniqueRebindCandidate(
+          eff_hw_id, live_rebind_candidates, matched_live_candidates,
+          offline_saved_candidates);
+    }
+
     FieldLayout layout_copy;
+    std::shared_ptr<CameraSlot> old_slot;
+    std::optional<CameraConfigEntry> rebound_entry;
     std::optional<CameraConfigEntry> preserved_entry;
     {
       std::lock_guard lock(config_mu_);
       if (stopping_.load(std::memory_order_acquire)) return;
       if (camera_by_key_.find(key) != camera_by_key_.end()) continue;
       layout_copy = layout_;
-      auto pres_it = preserved_unselected_cameras_.find(key);
-      if (pres_it != preserved_unselected_cameras_.end()) {
-        preserved_entry = pres_it->second;
+      if (rebind_from_key.has_value()) {
+        if (auto oit = camera_by_key_.find(*rebind_from_key);
+            oit != camera_by_key_.end()) {
+          old_slot = oit->second;
+          std::lock_guard olk(old_slot->mu);
+          rebound_entry = old_slot->config;
+        }
+      }
+      if (!rebound_entry.has_value()) {
+        auto pres_it = preserved_unselected_cameras_.find(key);
+        if (pres_it != preserved_unselected_cameras_.end()) {
+          preserved_entry = pres_it->second;
+        }
       }
     }
 
@@ -4267,18 +4475,27 @@ void VisionServer::RescanLiveCameras(bool force_reopen) {
     slot->last_reopen_ns = NowNs();
 
     CameraConfigEntry ccfg;
-    if (preserved_entry.has_value()) {
+    if (rebound_entry.has_value()) {
+      ccfg = std::move(*rebound_entry);
+      ccfg.stable_key = key;
+      ccfg.usb_port = dev.usb_port.empty() ? key : dev.usb_port;
+      if (!eff_hw_id.empty()) ccfg.hardware_id = eff_hw_id;
+      slot->persisted_offline = false;
+      slot->port_swapped = true;
+    } else if (preserved_entry.has_value()) {
       ccfg = std::move(*preserved_entry);
       ccfg.stable_key = key;
       if (ccfg.usb_port.empty()) {
         ccfg.usb_port = dev.usb_port.empty() ? key : dev.usb_port;
       }
+      if (!eff_hw_id.empty()) ccfg.hardware_id = eff_hw_id;
     } else {
       ccfg.stable_key = key;
       ccfg.name = dev.name.empty()
                       ? ("camera-" + std::to_string(slot->camera_id + 1))
                       : dev.name;
       ccfg.usb_port = dev.usb_port.empty() ? key : dev.usb_port;
+      ccfg.hardware_id = eff_hw_id;
       ccfg.enabled = true;
       ccfg.requested_mode = CameraMode{config_.width, config_.height,
                                        config_.fps, PixelFormat::kGray8};
@@ -4313,13 +4530,36 @@ void VisionServer::RescanLiveCameras(bool force_reopen) {
 
     AttachLiveSource(slot, dev);
     bool inserted = false;
+    std::shared_ptr<CameraSlot> replaced_old_slot;
     {
       std::lock_guard lock(config_mu_);
       if (!stopping_.load(std::memory_order_acquire) &&
           camera_by_key_.find(slot->stable_key) == camera_by_key_.end()) {
-        camera_by_key_.emplace(slot->stable_key, slot);
-        cameras_.push_back(slot);
-        preserved_unselected_cameras_.erase(slot->stable_key);
+        if (old_slot && rebind_from_key.has_value()) {
+          if (auto oit = camera_by_key_.find(*rebind_from_key);
+              oit != camera_by_key_.end() && oit->second == old_slot) {
+            replaced_old_slot = std::move(oit->second);
+            camera_by_key_.erase(oit);
+            ClearExtrinsicsWarningsLocked(*rebind_from_key);
+            ClearPipelineStagesWarningsLocked(*rebind_from_key);
+          }
+          camera_by_key_.emplace(slot->stable_key, slot);
+          if (replaced_old_slot) {
+            auto vec_it = std::find(cameras_.begin(), cameras_.end(),
+                                    replaced_old_slot);
+            if (vec_it != cameras_.end()) {
+              *vec_it = slot;
+            } else {
+              cameras_.push_back(slot);
+            }
+          } else {
+            cameras_.push_back(slot);
+          }
+        } else {
+          camera_by_key_.emplace(slot->stable_key, slot);
+          cameras_.push_back(slot);
+          preserved_unselected_cameras_.erase(slot->stable_key);
+        }
         inserted = true;
       }
     }
@@ -4330,44 +4570,23 @@ void VisionServer::RescanLiveCameras(bool force_reopen) {
       if (stopping_.load(std::memory_order_acquire)) return;
       continue;
     }
+    if (replaced_old_slot && replaced_old_slot->runner) {
+      replaced_old_slot->runner->Stop(stop_timeout_ms);
+    }
+    matched_live_keys.insert(slot->stable_key);
+    matched_live_candidates.push_back(
+        RebindCandidateDevice{slot->stable_key, eff_hw_id});
+    if (rebind_from_key.has_value()) {
+      offline_saved_candidates.erase(
+          std::remove_if(offline_saved_candidates.begin(),
+                         offline_saved_candidates.end(),
+                         [&](const RebindCandidateDevice& c) {
+                           return c.stable_key == *rebind_from_key;
+                         }),
+          offline_saved_candidates.end());
+    }
     health_changed = true;
     changed = true;
-  }
-
-  // Handle vanished physical devices: detach disappeared sources so UI and NT4
-  // immediately mark the camera disconnected and drop /vision/healthy rather
-  // than silently retaining stale healthy/target state.
-  const auto existing_cams = SnapshotCameras();
-  for (const auto& cam : existing_cams) {
-    if (stopping_.load(std::memory_order_acquire)) return;
-    if (!cam || !cam->runner) continue;
-    bool persisted_offline = false;
-    {
-      std::lock_guard lk(cam->mu);
-      persisted_offline = cam->persisted_offline;
-    }
-    if (persisted_offline) continue;
-
-    std::string src_device_id;
-    bool has_source = false;
-    cam->runner->WithSource([&](CameraSource* src) {
-      if (src) {
-        has_source = true;
-        src_device_id = src->device_id();
-      }
-    });
-    const bool still_present =
-        present_keys.count(cam->stable_key) > 0 ||
-        (!src_device_id.empty() && present_keys.count(src_device_id) > 0);
-    if (still_present) continue;
-
-    if (has_source) {
-      cam->runner->DetachSource(stop_timeout_ms);
-      PublishCameraUnhealthyToNt4(
-          cam, worker_deps_, "Camera disconnected or dropped off the USB bus.");
-      health_changed = true;
-      changed = true;
-    }
   }
 
   if (health_changed) {
@@ -4469,6 +4688,68 @@ bool VisionServer::DeleteCameraSlot(const std::string& stable_key,
     }
     if (nt4_adapter_ && !removed_name.empty()) {
       nt4_adapter_->UnpublishCamera(removed_name);
+    }
+    SyncSlamActiveState();
+    WakeFusionLoop();
+    BumpStateVersion();
+  }
+  if (http_status) *http_status = kHttpStatusOk;
+  return true;
+}
+
+bool VisionServer::DeleteOfflineCameraSlots(int* http_status,
+                                            std::string* error) {
+  std::lock_guard topo_lock(rescan_mu_);
+  std::vector<std::pair<std::shared_ptr<CameraSlot>, std::string>> removed;
+  std::unordered_set<std::string> remaining_names;
+  {
+    std::lock_guard lock(config_mu_);
+    if (match_lock_) {
+      if (http_status) *http_status = kHttpStatusLocked;
+      if (error) *error = "Match Lock is active.";
+      return false;
+    }
+    std::vector<std::shared_ptr<CameraSlot>> kept;
+    kept.reserve(cameras_.size());
+    for (auto& cam : cameras_) {
+      if (!cam) continue;
+      bool is_offline = false;
+      std::string cam_name;
+      {
+        std::lock_guard lk(cam->mu);
+        is_offline = cam->persisted_offline;
+        cam_name = cam->config.name;
+      }
+      if (is_offline) {
+        camera_by_key_.erase(cam->stable_key);
+        if (pinned_camera_key_ == cam->stable_key) {
+          pinned_camera_key_.clear();
+        }
+        ClearExtrinsicsWarningsLocked(cam->stable_key);
+        ClearPipelineStagesWarningsLocked(cam->stable_key);
+        removed.emplace_back(std::move(cam), std::move(cam_name));
+      } else {
+        if (!cam_name.empty()) remaining_names.insert(cam_name);
+        kept.push_back(std::move(cam));
+      }
+    }
+    cameras_ = std::move(kept);
+  }
+
+  if (!removed.empty()) {
+    SyncNt4Health();
+    const int stop_timeout_ms =
+        std::clamp(config_.camera_stop_timeout_ms,
+                   vision::kMinCameraStopTimeoutMs,
+                   vision::kMaxCameraStopTimeoutMs);
+    for (auto& [slot, removed_name] : removed) {
+      if (slot && slot->runner) {
+        slot->runner->Stop(stop_timeout_ms);
+      }
+      if (nt4_adapter_ && !removed_name.empty() &&
+          remaining_names.count(removed_name) == 0) {
+        nt4_adapter_->UnpublishCamera(removed_name);
+      }
     }
     SyncSlamActiveState();
     WakeFusionLoop();
@@ -5151,6 +5432,10 @@ VisionConfig VisionServer::BuildVisionConfigLocked() const {
   }
   for (const auto& cam : cameras_) {
     std::lock_guard lk(cam->mu);
+    if (cam->persisted_offline &&
+        !vision::IsCameraEntryConfigured(cam->config)) {
+      continue;
+    }
     vc.cameras[cam->stable_key] = cam->config;
   }
   return vc;
@@ -5394,6 +5679,7 @@ nlohmann::json VisionServer::BuildCameraStateJson(CameraSlot* cam,
       {"camera_id", cam->camera_id},
       {"name", cam->config.name},
       {"usb_port", cam->config.usb_port},
+      {"hardware_id", vision::EffectiveCameraHardwareId(cam->config)},
       {"device_id", device_id},
       {"enabled", cam->config.enabled},
       {"persisted_offline", cam->persisted_offline},
@@ -5669,6 +5955,7 @@ nlohmann::json VisionServer::BuildAppSnapshotJson() const {
   const bool nt_clock_synced = nt4_adapter_->clock_synced();
   const bool nt_publishing = nt4_adapter_->publishing_active();
   const std::string nt_addr = nt4_adapter_->resolved_address();
+  const int nt_last_connect_errno = nt4_adapter_->last_connect_errno();
 
   // Snapshot config metadata and camera handles under config_mu_, then release
   // config_mu_ BEFORE invoking runner->WithSource()/GetStats() or JSON hashing.
@@ -5741,8 +6028,13 @@ nlohmann::json VisionServer::BuildAppSnapshotJson() const {
                    std::to_string(nt_cfg.team_number) + ") — cannot reach " +
                    nt_addr;
     } else {
-      nt_warning = "Robot NT4 server unreachable at " + nt_addr +
-                   " (robot code offline or network disconnected)";
+#if defined(__APPLE__)
+      constexpr bool kIsMacOsHost = true;
+#else
+      constexpr bool kIsMacOsHost = false;
+#endif
+      nt_warning = BuildNt4DisconnectedWarning(nt_addr, nt_last_connect_errno,
+                                               kIsMacOsHost);
     }
   } else if (nt_cfg.enabled && nt_connected && !nt_clock_synced) {
     nt_warning =
@@ -8892,6 +9184,14 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
           }
           if (patch.server_host.has_value()) {
             cfg.server_host = *patch.server_host;
+          } else if (patch.team_number.has_value() && *patch.team_number > 0) {
+            // Setting an FRC team number without an explicit server_host clears
+            // a default loopback host so NT4 immediately targets 10.TE.AM.2.
+            const std::string cur_host =
+                ToLowerAscii(TrimAscii(cfg.server_host));
+            if (cur_host == "127.0.0.1" || cur_host == "localhost") {
+              cfg.server_host.clear();
+            }
           }
           if (patch.server_port.has_value()) {
             cfg.server_port = *patch.server_port;
@@ -9122,6 +9422,26 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
     } catch (const std::exception& e) {
       SendJson(cfd, kHttpStatusBadRequest, {{"error", e.what()}});
     }
+    return;
+  }
+
+  if (method == "DELETE" && path == "/api/cameras/offline") {
+    int status = kHttpStatusOk;
+    std::string err;
+    bool ok = false;
+    {
+      std::shared_lock<std::shared_mutex> gate_lk(match_lock_gate_mu_);
+      ok = DeleteOfflineCameraSlots(&status, &err);
+    }
+    if (!ok) {
+      if (status == kHttpStatusLocked) {
+        SendMatchLocked(cfd);
+      } else {
+        SendJson(cfd, status, {{"error", err}});
+      }
+      return;
+    }
+    SendJson(cfd, kHttpStatusOk, BuildAppSnapshotJson());
     return;
   }
 

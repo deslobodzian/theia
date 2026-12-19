@@ -2,6 +2,8 @@
 """Unit tests for deploy/vision_cli.py."""
 
 import ast
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -21,7 +23,7 @@ STDLIB_MODULES = {
     "platform", "re", "secrets", "shlex", "shutil", "socket", "struct",
     "subprocess", "sys", "tempfile", "time", "tomllib", "typing",
 }
-LOCAL_SIBLING_MODULES = {"local_dev", "model_assets"}
+LOCAL_SIBLING_MODULES = {"frc_net", "local_dev", "model_assets"}
 MODEL_ASSETS_STDLIB_MODULES = {
     "collections", "hashlib", "json", "os", "shutil", "stat",
     "tempfile", "typing", "urllib", "zipfile",
@@ -2189,6 +2191,142 @@ class ModelAssetsAndCliTest(unittest.TestCase):
                     )
                 self.assertEqual(rc, 0)
                 self.assertEqual(mock_sync.call_count, expected_calls)
+
+
+class NetworkSubcommandDelegationTest(unittest.TestCase):
+    SAMPLE_TOML = """\
+[robot]
+team = 5687
+
+[vision_host]
+address = "10.0.0.253"
+ssh_user = "outliers"
+interface = "Ethernet"
+
+[profiles.comp]
+team = 254
+address = "10.2.54.11"
+ssh_user = "frc"
+interface = "USB 10/100/1000 LAN"
+"""
+
+    def test_network_status_static_dhcp_hostname_radios_scan_inherit_deploy_toml(self):
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "deploy.toml"), "w", encoding="utf-8") as f:
+                f.write(self.SAMPLE_TOML)
+
+            captured: list[object] = []
+
+            def fake_dispatch(ns):
+                captured.append(ns)
+                return 0
+
+            with mock.patch.object(cli.frc_net, "dispatch", side_effect=fake_dispatch):
+                # 1. status inherits ssh_user@address + explicit interface.
+                self.assertEqual(cli.main(["--repo", td, "network", "status"]), 0)
+                self.assertEqual(captured[-1].host, "outliers@10.0.0.253")
+                self.assertEqual(captured[-1].interface, "Ethernet")
+
+                # 2. status --local ignores remote host & interface from deploy.toml.
+                self.assertEqual(cli.main(["--repo", td, "network", "status", "--local"]), 0)
+                self.assertTrue(captured[-1].local)
+                self.assertIsNone(captured[-1].host)
+                self.assertEqual(captured[-1].interface, "")
+
+                # 3. static inherits host, team, and explicit interface.
+                self.assertEqual(cli.main(["--repo", td, "network", "static", "--dry-run"]), 0)
+                self.assertEqual(captured[-1].host, "outliers@10.0.0.253")
+                self.assertEqual(captured[-1].team, 5687)
+                self.assertEqual(captured[-1].interface, "Ethernet")
+
+                # 4. static --ip does NOT inject deploy.toml team (avoids mutual exclusion error).
+                self.assertEqual(
+                    cli.main(["--repo", td, "network", "static", "--ip", "10.56.87.20", "--dry-run"]),
+                    0,
+                )
+                self.assertIsNone(captured[-1].team)
+                self.assertEqual(captured[-1].ip, "10.56.87.20")
+
+                # 5. dhcp and radios inherit host & explicit interface.
+                self.assertEqual(cli.main(["--repo", td, "network", "dhcp", "--dry-run"]), 0)
+                self.assertEqual(captured[-1].host, "outliers@10.0.0.253")
+                self.assertEqual(captured[-1].interface, "Ethernet")
+
+                self.assertEqual(cli.main(["--repo", td, "network", "radios", "--off", "--dry-run"]), 0)
+                self.assertEqual(captured[-1].host, "outliers@10.0.0.253")
+
+                # 6. hostname single-arg form inherits host from deploy.toml; two-arg form preserves explicit host.
+                self.assertEqual(cli.main(["--repo", td, "network", "hostname", "vision-mini", "--dry-run"]), 0)
+                self.assertEqual(captured[-1].host_or_name, "outliers@10.0.0.253")
+                self.assertEqual(captured[-1].name, "vision-mini")
+
+                self.assertEqual(
+                    cli.main(["--repo", td, "network", "hostname", "other@10.0.0.99", "vision-mini", "--dry-run"]),
+                    0,
+                )
+                self.assertEqual(captured[-1].host_or_name, "other@10.0.0.99")
+                self.assertEqual(captured[-1].name, "vision-mini")
+
+                # 7. scan inherits team unless --subnet is passed.
+                self.assertEqual(cli.main(["--repo", td, "network", "scan"]), 0)
+                self.assertEqual(captured[-1].team, 5687)
+                self.assertEqual(captured[-1].subnet, "")
+
+                self.assertEqual(cli.main(["--repo", td, "network", "scan", "--subnet", "10.0.0"]), 0)
+                self.assertIsNone(captured[-1].team)
+                self.assertEqual(captured[-1].subnet, "10.0.0")
+
+    def test_network_profile_positions_and_fail_closed_conflicts(self):
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "deploy.toml"), "w", encoding="utf-8") as f:
+                f.write(self.SAMPLE_TOML)
+
+            captured: list[object] = []
+
+            def fake_dispatch(ns):
+                captured.append(ns)
+                return 0
+
+            with mock.patch.object(cli.frc_net, "dispatch", side_effect=fake_dispatch):
+                for argv in (
+                    ["--repo", td, "--profile", "comp", "network", "static", "--dry-run"],
+                    ["--repo", td, "network", "--profile", "comp", "static", "--dry-run"],
+                    ["--repo", td, "network", "static", "--profile", "comp", "--dry-run"],
+                ):
+                    self.assertEqual(cli.main(argv), 0, f"failed for {argv}")
+                    self.assertEqual(captured[-1].host, "frc@10.2.54.11")
+                    self.assertEqual(captured[-1].team, 254)
+                    self.assertEqual(captured[-1].interface, "USB 10/100/1000 LAN")
+
+                # scan with --profile inherits profile team.
+                self.assertEqual(cli.main(["--repo", td, "network", "scan", "--profile", "comp"]), 0)
+                self.assertEqual(captured[-1].team, 254)
+
+            # Fail closed on --profile combined with --local.
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = cli.main(["--repo", td, "network", "status", "--local", "--profile", "comp"])
+            self.assertEqual(rc, 1)
+            self.assertIn("--profile cannot be combined with --local", err.getvalue())
+
+            # Fail closed on conflicting --profile values.
+            err2 = io.StringIO()
+            with contextlib.redirect_stderr(err2):
+                rc2 = cli.main(["--repo", td, "--profile", "comp", "network", "--profile", "other", "status"])
+            self.assertEqual(rc2, 1)
+            self.assertIn("conflicting --profile", err2.getvalue())
+
+    def test_network_omitted_toml_interface_preserves_frc_net_autodetect(self):
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "deploy.toml"), "w", encoding="utf-8") as f:
+                f.write('[vision_host]\naddress = "10.0.0.253"\nssh_user = "outliers"\n')
+
+            captured: list[object] = []
+            with mock.patch.object(cli.frc_net, "dispatch", side_effect=lambda ns: (captured.append(ns), 0)[1]):
+                self.assertEqual(cli.main(["--repo", td, "network", "status"]), 0)
+            self.assertEqual(captured[-1].host, "outliers@10.0.0.253")
+            # Must stay empty so frc_net.py auto-detects the actual wired Ethernet service.
+            self.assertEqual(captured[-1].interface, "")
 
 
 if __name__ == "__main__":

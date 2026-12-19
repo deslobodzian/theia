@@ -36,6 +36,38 @@ interface OverviewGridProps {
   onIdentifyCamera: (stableKey: string) => Promise<void>;
   onRescanCameras: () => Promise<void>;
   onRequestDeleteCamera: (camera: CameraState) => void;
+  onClearOfflineCameras?: () => Promise<void>;
+}
+
+export interface SavedCameraConfigBadge {
+  label: string;
+  severity: 'ok' | 'warn' | 'neutral';
+  configured: boolean;
+}
+
+export function describeSavedCameraConfig(
+  cam: Pick<
+    CameraState,
+    'extrinsics' | 'extrinsics_valid' | 'calibrations' | 'raw_invalid_extrinsics'
+  >,
+): SavedCameraConfigBadge {
+  const hasCal = Object.keys(cam.calibrations ?? {}).length > 0;
+  const hasMount =
+    cam.extrinsics_valid === true ||
+    (cam.extrinsics_valid !== false && cam.extrinsics !== null);
+  if (hasCal && hasMount) {
+    return {label: 'Calibrated · Mounted', severity: 'ok', configured: true};
+  }
+  if (hasCal) {
+    return {label: 'Calibrated', severity: 'ok', configured: true};
+  }
+  if (hasMount) {
+    return {label: 'Mounted', severity: 'ok', configured: true};
+  }
+  if (cam.raw_invalid_extrinsics) {
+    return {label: 'Invalid Mount', severity: 'warn', configured: true};
+  }
+  return {label: 'Unconfigured', severity: 'neutral', configured: false};
 }
 
 // Maximum inline alerts displayed per overview card before showing "+N more".
@@ -221,9 +253,11 @@ export function OverviewGrid({
   onIdentifyCamera,
   onRescanCameras,
   onRequestDeleteCamera,
+  onClearOfflineCameras,
 }: OverviewGridProps) {
   const headingId = useId();
   const [rescanBusy, setRescanBusy] = useState(false);
+  const [clearOfflineBusy, setClearOfflineBusy] = useState(false);
   const [disagreementCollapsed, setDisagreementCollapsed] = useState(false);
   const source = sourceMode(snapshot, store.getUiState().transportMode);
   const liveDisagreementAlerts = snapshot.fusion.disagreement_alert
@@ -413,23 +447,67 @@ export function OverviewGrid({
       {saved.length > 0 && (
         <details className="saved-cameras panel-disclosure">
           <summary>Saved cameras · {saved.length} offline</summary>
-          {saved.map((cam) => (
-            <div key={cam.stable_key} className="row-between saved-camera">
-              <div>
-                <strong>{cam.name}</strong>
-                <div className="field-hint mono">{cam.stable_key}</div>
+          <div className="row-between saved-cameras-toolbar">
+            <span className="field-hint">
+              Offline saved entries preserved on disk. Reconnect USB or clear unused ports.
+            </span>
+            <button
+              type="button"
+              className="btn btn-compact btn-danger saved-cameras-clear-btn"
+              disabled={disabled || clearOfflineBusy || !onClearOfflineCameras}
+              onClick={async () => {
+                if (!onClearOfflineCameras || disabled || clearOfflineBusy) return;
+                setClearOfflineBusy(true);
+                try {
+                  await onClearOfflineCameras();
+                } finally {
+                  setClearOfflineBusy(false);
+                }
+              }}
+            >
+              <IconTrash size={14} />
+              <span>{clearOfflineBusy ? 'Clearing…' : 'Clear All Offline'}</span>
+            </button>
+          </div>
+          {saved.map((cam) => {
+            const cfgBadge = describeSavedCameraConfig(cam);
+            return (
+              <div key={cam.stable_key} className="row-between saved-camera">
+                <div className="saved-camera-meta">
+                  <div className="row-wrap saved-camera-title-row">
+                    <strong>{cam.name}</strong>
+                    <StatusBadge
+                      className="saved-camera-config-chip"
+                      severity={cfgBadge.severity}
+                      label={cfgBadge.label}
+                    />
+                  </div>
+                  <div className="field-hint mono">
+                    {cam.stable_key}
+                    {cam.hardware_id ? ` · ${cam.hardware_id}` : ''}
+                  </div>
+                </div>
+                <div className="row-wrap">
+                  <button
+                    type="button"
+                    className="btn btn-compact"
+                    onClick={() => onSelectCamera(cam.stable_key)}
+                  >
+                    Inspect
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-compact btn-danger"
+                    aria-label={`Remove saved camera ${cam.name}`}
+                    disabled={disabled || clearOfflineBusy}
+                    onClick={() => onRequestDeleteCamera(cam)}
+                  >
+                    <IconTrash size={15} /> Remove Saved Camera
+                  </button>
+                </div>
               </div>
-              <div className="row-wrap">
-                <button type="button" className="btn btn-compact"
-                  onClick={() => onSelectCamera(cam.stable_key)}>Inspect</button>
-                <button type="button" className="btn btn-compact btn-danger"
-                  aria-label={`Remove saved camera ${cam.name}`}
-                  disabled={disabled} onClick={() => onRequestDeleteCamera(cam)}>
-                  <IconTrash size={15} /> Remove Saved Camera
-                </button>
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </details>
       )}
     </section>

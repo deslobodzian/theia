@@ -4550,5 +4550,133 @@ TEST(Nt4AdapterTest, SubscribesFmsInfoTopicsParsesControlWordAndResetsOnDisconne
   EXPECT_FALSE(disconnected_st.fms_attached());
 }
 
+TEST(Nt4AdapterTest, LastConnectErrnoTracksFailureAndClearsOnConnectReconfigureStop) {
+  // Reserve and immediately close an ephemeral loopback port so TCP connect()
+  // deterministically fails with ECONNREFUSED without touching external nets.
+  const int probe_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(probe_fd, 0);
+  sockaddr_in probe_addr{};
+  probe_addr.sin_family = AF_INET;
+  probe_addr.sin_port = htons(0);
+  probe_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  ASSERT_EQ(::bind(probe_fd, reinterpret_cast<sockaddr*>(&probe_addr),
+                   sizeof(probe_addr)),
+            0);
+  socklen_t probe_len = sizeof(probe_addr);
+  ASSERT_EQ(::getsockname(probe_fd, reinterpret_cast<sockaddr*>(&probe_addr),
+                          &probe_len),
+            0);
+  const uint16_t closed_port = ntohs(probe_addr.sin_port);
+  ::close(probe_fd);
+
+  // Spin up a minimal in-process loopback mock NT4 server on an ephemeral port.
+  int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(listen_fd, 0);
+  int one = 1;
+  ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  sockaddr_in srv_addr{};
+  srv_addr.sin_family = AF_INET;
+  srv_addr.sin_port = htons(0);
+  srv_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  ASSERT_EQ(::bind(listen_fd, reinterpret_cast<sockaddr*>(&srv_addr),
+                   sizeof(srv_addr)),
+            0);
+  socklen_t srv_len = sizeof(srv_addr);
+  ASSERT_EQ(::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&srv_addr),
+                          &srv_len),
+            0);
+  const uint16_t live_port = ntohs(srv_addr.sin_port);
+  ASSERT_EQ(::listen(listen_fd, 4), 0);
+  MakeNonBlocking(listen_fd);
+
+  std::atomic<bool> stop_server{false};
+  std::thread server_thread([&]() {
+    while (!stop_server.load(std::memory_order_acquire)) {
+      const int cfd = AcceptWithStop(listen_fd, stop_server);
+      if (cfd < 0) break;
+      std::string req;
+      if (!RecvHttpHeaders(cfd, stop_server, req)) {
+        ::close(cfd);
+        continue;
+      }
+      const auto kpos = req.find("Sec-WebSocket-Key: ");
+      if (kpos == std::string::npos) {
+        ::close(cfd);
+        continue;
+      }
+      const auto kend = req.find("\r\n", kpos);
+      const std::string key = req.substr(kpos + 19, kend - (kpos + 19));
+      const std::string resp =
+          "HTTP/1.1 101 Switching Protocols\r\n"
+          "Upgrade: websocket\r\n"
+          "Connection: Upgrade\r\n"
+          "Sec-WebSocket-Accept: " +
+          ComputeWebSocketAcceptKey(key) +
+          "\r\nSec-WebSocket-Protocol: v4.1.networktables.first.wpi.edu\r\n\r\n";
+      ::send(cfd, resp.data(), resp.size(), 0);
+      while (!stop_server.load(std::memory_order_acquire)) {
+        char buf[256];
+        const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+        if (n == 0) break;
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
+            errno != EINTR) {
+          break;
+        }
+      }
+      ::close(cfd);
+    }
+  });
+
+  NetworkTablesConfig cfg;
+  cfg.enabled = true;
+  cfg.server_host = "127.0.0.1";
+  cfg.server_port = closed_port;
+  cfg.reconnect_interval_ms = 30;
+  NetworkTablesAdapter adapter(cfg);
+  MockServerGuard guard{stop_server, listen_fd, server_thread, &adapter};
+  EXPECT_EQ(adapter.last_connect_errno(), 0);
+
+  // 1. Connecting to a closed port records ECONNREFUSED.
+  adapter.Start();
+  for (int i = 0; i < 150 && adapter.last_connect_errno() == 0; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  EXPECT_EQ(adapter.last_connect_errno(), ECONNREFUSED);
+
+  // 2. Reconfigure() clears last_connect_errno() and keeps it 0 while disabled.
+  NetworkTablesConfig disabled_cfg = cfg;
+  disabled_cfg.enabled = false;
+  adapter.Reconfigure(disabled_cfg);
+  EXPECT_EQ(adapter.last_connect_errno(), 0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  EXPECT_EQ(adapter.last_connect_errno(), 0);
+
+  // 3. Re-enable against the closed port, observe ECONNREFUSED, then connect
+  //    to the live mock server and verify last_connect_errno() resets to 0.
+  adapter.Reconfigure(cfg);
+  for (int i = 0; i < 150 && adapter.last_connect_errno() == 0; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  EXPECT_EQ(adapter.last_connect_errno(), ECONNREFUSED);
+
+  NetworkTablesConfig live_cfg = cfg;
+  live_cfg.server_port = live_port;
+  adapter.Reconfigure(live_cfg);
+  for (int i = 0; i < 150 && !adapter.is_connected(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  ASSERT_TRUE(adapter.is_connected());
+  EXPECT_EQ(adapter.last_connect_errno(), 0);
+
+  // 4. Reconnect to closed port and verify Stop() clears last_connect_errno().
+  adapter.Reconfigure(cfg);
+  for (int i = 0; i < 150 && adapter.last_connect_errno() == 0; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  EXPECT_EQ(adapter.last_connect_errno(), ECONNREFUSED);
+  adapter.Stop();
+  EXPECT_EQ(adapter.last_connect_errno(), 0);
+}
+
 }  // namespace
 }  // namespace vision::nt4

@@ -431,6 +431,7 @@ void NetworkTablesAdapter::Stop() {
   if (io_thread_.joinable()) io_thread_.join();
   connected_.store(false, std::memory_order_release);
   has_rtt_sync_.store(false, std::memory_order_release);
+  last_connect_errno_.store(0, std::memory_order_release);
 }
 
 void NetworkTablesAdapter::ResetGyroStateLocked() {
@@ -480,6 +481,7 @@ void NetworkTablesAdapter::Reconfigure(NetworkTablesConfig config) {
     connected_.store(false, std::memory_order_release);
     has_rtt_sync_.store(false, std::memory_order_release);
     reconnect_requested_.store(true, std::memory_order_release);
+    last_connect_errno_.store(0, std::memory_order_release);
   }
   WakeIoLoop();
 }
@@ -1318,7 +1320,10 @@ bool NetworkTablesAdapter::ConnectOnce(int& sock_out,
     std::lock_guard lock(mutex_);
     cfg = config_;
   }
-  if (!cfg.enabled) return false;
+  if (!cfg.enabled) {
+    last_connect_errno_.store(0, std::memory_order_release);
+    return false;
+  }
 
   const std::string host = ResolveHost(cfg);
   const std::string port_str = std::to_string(cfg.server_port);
@@ -1329,13 +1334,18 @@ bool NetworkTablesAdapter::ConnectOnce(int& sock_out,
   addrinfo* res = nullptr;
   if (::getaddrinfo(host.c_str(), port_str.c_str(), &hints, &res) != 0 ||
       !res) {
+    last_connect_errno_.store(0, std::memory_order_release);
     return false;
   }
 
   int sock = -1;
+  int last_err = 0;
   for (addrinfo* p = res; p != nullptr; p = p->ai_next) {
     sock = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
-    if (sock < 0) continue;
+    if (sock < 0) {
+      if (last_err == 0) last_err = errno;
+      continue;
+    }
     int one = 1;
     ::setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 #ifdef SO_NOSIGPIPE
@@ -1345,28 +1355,49 @@ bool NetworkTablesAdapter::ConnectOnce(int& sock_out,
     if (flags >= 0) ::fcntl(sock, F_SETFL, flags | O_NONBLOCK);
     int rc = ::connect(sock, p->ai_addr, p->ai_addrlen);
     bool connected_ok = (rc == 0);
-    if (rc < 0 && errno == EINPROGRESS) {
-      int waited_ms = 0;
-      while (waited_ms < kConnectTimeoutMs &&
-             running_.load(std::memory_order_acquire) &&
-             !reconnect_requested_.load(std::memory_order_acquire)) {
-        pollfd pfd{.fd = sock, .events = POLLOUT, .revents = 0};
-        const int pr = ::poll(&pfd, 1, kConnectPollSliceMs);
-        if (pr > 0) {
-          int so_err = 0;
-          socklen_t len = sizeof(so_err);
-          if (::getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_err, &len) == 0 &&
-              so_err == 0) {
-            connected_ok = true;
+    if (rc < 0) {
+      const int connect_err = errno;
+      if (connect_err == EINPROGRESS) {
+        int waited_ms = 0;
+        bool timed_out = true;
+        while (waited_ms < kConnectTimeoutMs &&
+               running_.load(std::memory_order_acquire) &&
+               !reconnect_requested_.load(std::memory_order_acquire)) {
+          pollfd pfd{.fd = sock, .events = POLLOUT, .revents = 0};
+          const int pr = ::poll(&pfd, 1, kConnectPollSliceMs);
+          if (pr > 0) {
+            timed_out = false;
+            int so_err = 0;
+            socklen_t len = sizeof(so_err);
+            if (::getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_err, &len) == 0) {
+              if (so_err == 0) {
+                connected_ok = true;
+              } else {
+                last_err = so_err;
+              }
+            } else {
+              last_err = errno;
+            }
+            break;
+          } else if (pr < 0) {
+            if (errno == EINTR) continue;
+            timed_out = false;
+            last_err = errno;
+            break;
           }
-          break;
-        } else if (pr < 0) {
-          break;
+          waited_ms += kConnectPollSliceMs;
         }
-        waited_ms += kConnectPollSliceMs;
+        if (!connected_ok && timed_out &&
+            running_.load(std::memory_order_acquire) &&
+            !reconnect_requested_.load(std::memory_order_acquire)) {
+          last_err = ETIMEDOUT;
+        }
+      } else {
+        last_err = connect_err;
       }
     }
     if (connected_ok) {
+      last_connect_errno_.store(0, std::memory_order_release);
       if (flags >= 0) ::fcntl(sock, F_SETFL, flags);
       timeval tv{.tv_sec = kSocketIoTimeoutS, .tv_usec = 0};
       ::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -1377,7 +1408,13 @@ bool NetworkTablesAdapter::ConnectOnce(int& sock_out,
     sock = -1;
   }
   ::freeaddrinfo(res);
-  if (sock < 0) return false;
+  if (sock < 0) {
+    if (last_err != 0 && running_.load(std::memory_order_acquire) &&
+        !reconnect_requested_.load(std::memory_order_acquire)) {
+      last_connect_errno_.store(last_err, std::memory_order_release);
+    }
+    return false;
+  }
 
   // RFC 6455 HTTP Upgrade for WPILib NT4.1 with unique client suffix so
   // rapid reconnects never collide with stale half-open server sessions.
@@ -1827,6 +1864,7 @@ void NetworkTablesAdapter::IoLoop() {
     if (reconnect_requested_.exchange(false, std::memory_order_acq_rel)) {
       DisconnectSocket(sock, /*send_graceful_unpublish=*/true,
                        /*clear_topics=*/true);
+      last_connect_errno_.store(0, std::memory_order_release);
       rx_buf.clear();
     }
 

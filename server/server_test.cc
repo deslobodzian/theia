@@ -35,6 +35,7 @@
 #include "server/field_mesh_store.hpp"
 #include "server/fusion_engine.hpp"
 #include "server/jpeg_encoder.hpp"
+#include "server/macos_hostname.hpp"
 #include "server/model_store.hpp"
 #include "server/stream_utils.hpp"
 #include "server/vision_server.hpp"
@@ -2054,7 +2055,7 @@ TEST(VisionServerTest, StopJoinsHttpRescanWorkersBeforeSnapshottingCameras) {
     explicit StubCameraSource(CameraSourceConfig cfg) : cfg_(std::move(cfg)) {}
     ~StubCameraSource() override { Stop(); }
     uint32_t camera_id() const override { return cfg_.camera_id; }
-    std::string device_id() const override { return cfg_.device_path; }
+  std::string device_id() const override { return cfg_.device_path; }
     std::string name() const override { return cfg_.name; }
     std::string stable_key() const override { return cfg_.stable_key; }
     std::vector<CameraMode> SupportedModes() const override {
@@ -2326,7 +2327,7 @@ TEST(VisionServerTest, GyroPriorMidpointLookupWithExposureAndLatencyOffset) {
         : cfg_(std::move(cfg)) {}
     ~MidpointTestCameraSource() override { Stop(); }
     uint32_t camera_id() const override { return cfg_.camera_id; }
-    std::string device_id() const override { return cfg_.device_path; }
+  std::string device_id() const override { return cfg_.device_path; }
     std::string name() const override { return cfg_.name; }
     std::string stable_key() const override { return cfg_.stable_key; }
     std::vector<CameraMode> SupportedModes() const override {
@@ -2836,7 +2837,7 @@ TEST(VisionServerTest, StopTimeoutDetachesHungCameraDriverWithoutDeadlockOrUaf) 
         : cfg_(std::move(cfg)), gate_(std::move(g)) {}
     ~HungStopCameraSource() override = default;
     uint32_t camera_id() const override { return cfg_.camera_id; }
-    std::string device_id() const override { return cfg_.device_path; }
+  std::string device_id() const override { return cfg_.device_path; }
     std::string name() const override { return cfg_.name; }
     std::string stable_key() const override { return cfg_.stable_key; }
     std::vector<CameraMode> SupportedModes() const override {
@@ -4801,7 +4802,7 @@ TEST(VisionServerTest,
     explicit ManualFrameSource(CameraSourceConfig cfg) : cfg_(std::move(cfg)) {}
     ~ManualFrameSource() override { Stop(); }
     uint32_t camera_id() const override { return cfg_.camera_id; }
-    std::string device_id() const override { return cfg_.device_path; }
+  std::string device_id() const override { return cfg_.device_path; }
     std::string name() const override { return cfg_.name; }
     std::string stable_key() const override { return cfg_.stable_key; }
     std::vector<CameraMode> SupportedModes() const override {
@@ -5896,7 +5897,7 @@ TEST(VisionServerTest,
     ~CountingCameraSource() override { Stop(); }
 
     uint32_t camera_id() const override { return cfg_.camera_id; }
-    std::string device_id() const override { return cfg_.device_path; }
+  std::string device_id() const override { return cfg_.device_path; }
     std::string name() const override { return cfg_.name; }
     std::vector<CameraMode> SupportedModes() const override { return {mode_}; }
     CameraMode CurrentMode() const override { return mode_; }
@@ -6263,7 +6264,7 @@ TEST(VisionServerTest,
       }
       ~NoisyFrameSource() override { Stop(); }
       uint32_t camera_id() const override { return cfg_.camera_id; }
-      std::string device_id() const override { return cfg_.device_path; }
+  std::string device_id() const override { return cfg_.device_path; }
       std::string name() const override { return cfg_.name; }
       std::vector<CameraMode> SupportedModes() const override { return {mode_}; }
       CameraMode CurrentMode() const override { return mode_; }
@@ -6497,7 +6498,7 @@ TEST(VisionServerTest,
     ~ScriptedTimestampSource() override { Stop(); }
 
     uint32_t camera_id() const override { return cfg_.camera_id; }
-    std::string device_id() const override { return cfg_.device_path; }
+  std::string device_id() const override { return cfg_.device_path; }
     std::string name() const override { return cfg_.name; }
     std::vector<CameraMode> SupportedModes() const override { return {mode_}; }
     CameraMode CurrentMode() const override { return mode_; }
@@ -6902,7 +6903,7 @@ TEST(VisionServerTest,
       }
       ~DummyLiveSource() override { Stop(); }
       uint32_t camera_id() const override { return cfg_.camera_id; }
-      std::string device_id() const override { return cfg_.device_path; }
+  std::string device_id() const override { return cfg_.device_path; }
       std::string name() const override { return cfg_.name; }
       std::vector<CameraMode> SupportedModes() const override { return {mode_}; }
       CameraMode CurrentMode() const override { return mode_; }
@@ -10030,7 +10031,7 @@ TEST(VisionServerTest,
     explicit ManualFrameSource(CameraSourceConfig c) : cfg_(std::move(c)) {}
     ~ManualFrameSource() override { Stop(); }
     uint32_t camera_id() const override { return cfg_.camera_id; }
-    std::string device_id() const override { return cfg_.device_path; }
+  std::string device_id() const override { return cfg_.device_path; }
     std::string name() const override { return cfg_.name; }
     std::string stable_key() const override { return cfg_.stable_key; }
     std::vector<CameraMode> SupportedModes() const override {
@@ -13552,6 +13553,731 @@ TEST(VisionServerTest,
     srv_restarted.Stop();
   }
 
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(MacOsHostnameAndNt4DiagnosticsTest,
+     HostnameCandidatesAndBonjourHostHeader) {
+  const std::array<std::string_view, 2> dhcp_and_bonjour = {
+      "outlierss-Mini.lan",
+      "outlierss-Mac-mini",
+  };
+  // Bonjour LocalHostName forms are accepted case-insensitively even when
+  // DHCP overrides kernel gethostname() to `.lan`.
+  EXPECT_TRUE(IsAllowedHostnameForCandidates("outlierss-mac-mini.local",
+                                             dhcp_and_bonjour));
+  EXPECT_TRUE(IsAllowedHostnameForCandidates("outlierss-mac-mini",
+                                             dhcp_and_bonjour));
+  EXPECT_TRUE(IsAllowedHostnameForCandidates("OUTLIERSS-MAC-MINI.LOCAL.",
+                                             dhcp_and_bonjour));
+  // Kernel DHCP hostname forms (FQDN, short label, short.local) remain valid.
+  EXPECT_TRUE(IsAllowedHostnameForCandidates("outlierss-mini.lan",
+                                             dhcp_and_bonjour));
+  EXPECT_TRUE(
+      IsAllowedHostnameForCandidates("outlierss-mini", dhcp_and_bonjour));
+  EXPECT_TRUE(IsAllowedHostnameForCandidates("outlierss-mini.local",
+                                             dhcp_and_bonjour));
+  // Unrelated / adversarial / malformed hosts still fail closed.
+  EXPECT_FALSE(IsAllowedHostnameForCandidates("evil.com", dhcp_and_bonjour));
+  EXPECT_FALSE(
+      IsAllowedHostnameForCandidates("other-mini.local", dhcp_and_bonjour));
+  EXPECT_FALSE(IsAllowedHostnameForCandidates(
+      "outlierss-mac-mini.local.evil.com", dhcp_and_bonjour));
+  EXPECT_FALSE(IsAllowedHostnameForCandidates("", dhcp_and_bonjour));
+  EXPECT_FALSE(IsAllowedHostnameForCandidates(".", dhcp_and_bonjour));
+  EXPECT_FALSE(IsAllowedHostnameForCandidates("localhost.local", {}));
+
+  // Verify live VisionServer Host header enforcement with Bonjour hostname.
+  ServerConfig scfg;
+  scfg.bind_address = "127.0.0.1";
+  scfg.port = 0;
+  scfg.demo_mode = false;
+  scfg.load_persisted_config = false;
+  scfg.nt4_config.enabled = false;
+  scfg.enumerate_devices_fn = []() { return std::vector<CaptureDevice>{}; };
+  VisionServer srv(scfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+  ASSERT_GT(port, 0);
+
+  auto get_with_host = [&](const std::string& host_hdr) {
+    HttpResponse res;
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return res;
+    timeval tv{.tv_sec = 2, .tv_usec = 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+      ::close(fd);
+      return res;
+    }
+    const std::string req = "GET /api/state HTTP/1.1\r\nHost: " + host_hdr +
+                            "\r\nConnection: close\r\n\r\n";
+    ::send(fd, req.data(), req.size(), 0);
+    std::string raw;
+    char buf[4096];
+    for (;;) {
+      const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+      if (n <= 0) break;
+      raw.append(buf, static_cast<size_t>(n));
+    }
+    ::close(fd);
+    const auto sep = raw.find("\r\n\r\n");
+    if (sep == std::string::npos) return res;
+    res.headers = raw.substr(0, sep);
+    res.body = raw.substr(sep + 4);
+    const auto sp1 = res.headers.find(' ');
+    if (sp1 != std::string::npos) {
+      res.status = std::stoi(res.headers.substr(sp1 + 1, 3));
+    }
+    return res;
+  };
+
+  EXPECT_EQ(get_with_host("evil.com:" + std::to_string(port)).status, 403);
+  EXPECT_EQ(get_with_host("other-mini.local:" + std::to_string(port)).status,
+            403);
+
+  const std::string bonjour_name = GetMacOsLocalHostName();
+  if (!bonjour_name.empty()) {
+    EXPECT_EQ(get_with_host(bonjour_name + ".local:" + std::to_string(port))
+                  .status,
+              200);
+    EXPECT_EQ(get_with_host(bonjour_name + ":" + std::to_string(port)).status,
+              200);
+  }
+  srv.Stop();
+}
+
+TEST(MacOsHostnameAndNt4DiagnosticsTest,
+     Nt4DisconnectedWarningLocalNetworkPrivacyHint) {
+  constexpr std::string_view kPrivacyHint =
+      "System Settings → Privacy & Security → Local Network → FRCVisionServer";
+  for (int err : {EHOSTUNREACH, EPERM, EACCES}) {
+    const std::string w =
+        BuildNt4DisconnectedWarning("10.56.87.2:5810", err, /*is_macos=*/true);
+    EXPECT_NE(w.find("10.56.87.2:5810"), std::string::npos);
+    EXPECT_NE(w.find("check robot power/network"), std::string::npos);
+    EXPECT_NE(w.find(kPrivacyHint), std::string::npos)
+        << "Expected macOS Local Network privacy hint for errno=" << err;
+  }
+
+  // Non-privacy errors, loopback targets, and non-macOS hosts emit standard
+  // offline warning without the macOS Local Network privacy hint.
+  for (int err : {0, ECONNREFUSED, ETIMEDOUT}) {
+    const std::string w =
+        BuildNt4DisconnectedWarning("10.56.87.2:5810", err, /*is_macos=*/true);
+    EXPECT_EQ(w.find(kPrivacyHint), std::string::npos);
+    EXPECT_NE(w.find("robot code offline or network disconnected"),
+              std::string::npos);
+  }
+  for (std::string_view loopback_addr :
+       {"127.0.0.1:5810", "localhost:5810", "[::1]:5810"}) {
+    const std::string w = BuildNt4DisconnectedWarning(
+        loopback_addr, EHOSTUNREACH, /*is_macos=*/true);
+    EXPECT_EQ(w.find(kPrivacyHint), std::string::npos) << loopback_addr;
+  }
+  const std::string linux_w = BuildNt4DisconnectedWarning(
+      "10.56.87.2:5810", EHOSTUNREACH, /*is_macos=*/false);
+  EXPECT_EQ(linux_w.find(kPrivacyHint), std::string::npos);
+}
+
+TEST(MacOsHostnameAndNt4DiagnosticsTest,
+     PostApiNt4AutoClearsDefaultLoopbackHostOnTeamPatch) {
+  ServerConfig scfg;
+  scfg.bind_address = "127.0.0.1";
+  scfg.port = 0;
+  scfg.demo_mode = false;
+  scfg.load_persisted_config = false;
+  scfg.nt4_config.enabled = false;
+  scfg.nt4_config.server_host = "127.0.0.1";
+  scfg.nt4_config.server_port = 5810;
+  scfg.nt4_config.team_number = 0;
+  scfg.enumerate_devices_fn = []() { return std::vector<CaptureDevice>{}; };
+
+  VisionServer srv(scfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+  ASSERT_GT(port, 0);
+
+  // Initial state starts pinned to default loopback.
+  const auto st0 = nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+  EXPECT_EQ(st0["nt4"]["server_host"], "127.0.0.1");
+  EXPECT_EQ(st0["nt4"]["resolved_address"], "127.0.0.1:5810");
+
+  // Team-only patch with default 127.0.0.1 clears server_host so team resolves
+  // immediately to 10.TE.AM.2.
+  const auto r1 = DoHttp(port, "POST", "/api/nt4", R"({"team_number":5687})");
+  ASSERT_EQ(r1.status, 200) << r1.body;
+  const auto st1 = nlohmann::json::parse(r1.body);
+  EXPECT_EQ(st1["nt4"]["server_host"], "");
+  EXPECT_EQ(st1["nt4"]["team_number"], 5687);
+  EXPECT_EQ(st1["nt4"]["resolved_address"], "10.56.87.2:5810");
+
+  // Team-only patch with "LOCALHOST" also clears server_host case-insensitively.
+  ASSERT_EQ(
+      DoHttp(port, "POST", "/api/nt4", R"({"server_host":"LOCALHOST"})").status,
+      200);
+  const auto r2 = DoHttp(port, "POST", "/api/nt4", R"({"team_number":254})");
+  ASSERT_EQ(r2.status, 200) << r2.body;
+  const auto st2 = nlohmann::json::parse(r2.body);
+  EXPECT_EQ(st2["nt4"]["server_host"], "");
+  EXPECT_EQ(st2["nt4"]["team_number"], 254);
+  EXPECT_EQ(st2["nt4"]["resolved_address"], "10.2.54.2:5810");
+
+  // Explicit loopback override sent alongside team_number is preserved.
+  const auto r3 = DoHttp(
+      port, "POST", "/api/nt4",
+      R"({"team_number":5687,"server_host":"127.0.0.1"})");
+  ASSERT_EQ(r3.status, 200) << r3.body;
+  const auto st3 = nlohmann::json::parse(r3.body);
+  EXPECT_EQ(st3["nt4"]["server_host"], "127.0.0.1");
+  EXPECT_EQ(st3["nt4"]["team_number"], 5687);
+  EXPECT_EQ(st3["nt4"]["resolved_address"], "127.0.0.1:5810");
+
+  // Setting team_number to 0 does not clear loopback server_host.
+  const auto r4 = DoHttp(port, "POST", "/api/nt4", R"({"team_number":0})");
+  ASSERT_EQ(r4.status, 200) << r4.body;
+  const auto st4 = nlohmann::json::parse(r4.body);
+  EXPECT_EQ(st4["nt4"]["server_host"], "127.0.0.1");
+
+  // Non-loopback explicit server_host is preserved on team-only patches.
+  ASSERT_EQ(DoHttp(port, "POST", "/api/nt4",
+                   R"({"server_host":"192.168.1.50"})")
+                .status,
+            200);
+  const auto r5 = DoHttp(port, "POST", "/api/nt4", R"({"team_number":1114})");
+  ASSERT_EQ(r5.status, 200) << r5.body;
+  const auto st5 = nlohmann::json::parse(r5.body);
+  EXPECT_EQ(st5["nt4"]["server_host"], "192.168.1.50");
+  EXPECT_EQ(st5["nt4"]["team_number"], 1114);
+  EXPECT_EQ(st5["nt4"]["resolved_address"], "192.168.1.50:5810");
+
+  srv.Stop();
+}
+
+namespace {
+
+class StubLiveCameraSource final : public CameraSource {
+ public:
+  StubLiveCameraSource(CameraSourceConfig cfg,
+                       std::shared_ptr<std::atomic<int>> active_counter)
+      : cfg_(std::move(cfg)),
+        active_(std::move(active_counter)),
+        mode_{cfg_.width, cfg_.height, cfg_.fps, cfg_.format} {}
+  ~StubLiveCameraSource() override { Stop(); }
+
+  uint32_t camera_id() const override { return cfg_.camera_id; }
+  std::string device_id() const override { return cfg_.device_path; }
+  std::string name() const override { return cfg_.name; }
+  std::string stable_key() const override { return cfg_.stable_key; }
+  std::string usb_port() const override { return cfg_.usb_port; }
+  std::vector<CameraMode> SupportedModes() const override { return {mode_}; }
+  CameraMode CurrentMode() const override { return mode_; }
+  bool SetMode(const CameraMode& m) override {
+    mode_ = m;
+    return true;
+  }
+  CameraControls GetControls() const override { return cfg_.controls; }
+  bool SetControls(const CameraControls& c) override {
+    cfg_.controls = c;
+    return true;
+  }
+  void SetFrameCallback(FrameCallback) override {}
+  void SetConnectionCallback(ConnectionCallback) override {}
+  bool Start() override {
+    if (!running_.exchange(true, std::memory_order_acq_rel) && active_) {
+      active_->fetch_add(1, std::memory_order_acq_rel);
+    }
+    return true;
+  }
+  void Stop() override {
+    if (running_.exchange(false, std::memory_order_acq_rel) && active_) {
+      active_->fetch_sub(1, std::memory_order_acq_rel);
+    }
+  }
+  bool IsRunning() const override {
+    return running_.load(std::memory_order_acquire);
+  }
+  bool IsConnected() const override {
+    return running_.load(std::memory_order_acquire);
+  }
+  CameraFault fault() const override { return CameraFault::kNone; }
+
+ private:
+  CameraSourceConfig cfg_;
+  std::shared_ptr<std::atomic<int>> active_;
+  CameraMode mode_;
+  std::atomic<bool> running_{false};
+};
+
+CalibrationRecord MakeTestCalibrationRecord(uint32_t w, uint32_t h) {
+  CalibrationRecord rec;
+  rec.camera_model = gpu_apriltags::CameraModel::make_pinhole(
+      700.0, 700.0, static_cast<double>(w) * 0.5, static_cast<double>(h) * 0.5,
+      w, h);
+  rec.reproj_error_px = 0.21;
+  rec.quality_label = "Good";
+  rec.timestamp_iso = CurrentUtcIso8601();
+  rec.sample_count = 24;
+  return rec;
+}
+
+}  // namespace
+
+TEST(CameraRebindAndOfflinePruningTest,
+     StartupAndHotplugOneToOnePortMoveRebind) {
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() /
+      ("theia_rebind_1to1_" + std::to_string(steady_now_ns()));
+  std::filesystem::create_directories(tmp_dir);
+
+  VisionConfig initial_cfg;
+  initial_cfg.nt4.enabled = false;
+
+  // Legacy saved Front_Right without explicit hardware_id (derived from key).
+  CameraConfigEntry front_right;
+  front_right.stable_key = "0x21140000af12076";
+  front_right.name = "Front_Right";
+  front_right.usb_port = "USB-A";
+  front_right.enabled = true;
+  front_right.requested_mode = CameraMode{1280, 720, 60.0, PixelFormat::kGray8};
+  front_right.extrinsics =
+      CameraExtrinsics::FromXyzYprDeg(0.31, -0.22, 0.55, 0.0, -10.0, -25.0);
+  front_right.calibrations["1280x720"] = MakeTestCalibrationRecord(1280, 720);
+  front_right.controls.exposure_ms = 3.5;
+  front_right.latency_offset_ms = 12.5;
+  front_right.detector.quad_decimate = 2.0f;
+  front_right.stream.max_fps = 12.0;
+  initial_cfg.cameras[front_right.stable_key] = front_right;
+
+  // Configured Front_Left (absent at boot, hotplugged later to a new port).
+  CameraConfigEntry front_left;
+  front_left.stable_key = "0x21210000edc2076";
+  front_left.name = "Front_Left";
+  front_left.usb_port = "USB-L1";
+  front_left.enabled = true;
+  front_left.requested_mode = CameraMode{1280, 720, 60.0, PixelFormat::kGray8};
+  front_left.extrinsics =
+      CameraExtrinsics::FromXyzYprDeg(0.28, 0.24, 0.52, 0.0, -8.0, 22.0);
+  front_left.calibrations["1280x720"] = MakeTestCalibrationRecord(1280, 720);
+  initial_cfg.cameras[front_left.stable_key] = front_left;
+
+  // Unconfigured bench camera (no extrinsics, no calibrations) -> auto-pruned.
+  CameraConfigEntry bench_cam;
+  bench_cam.stable_key = "0x1111000012345678";
+  bench_cam.name = "BenchTestCam";
+  bench_cam.usb_port = "USB-Bench";
+  bench_cam.enabled = true;
+  bench_cam.extrinsics = std::nullopt;
+  initial_cfg.cameras[bench_cam.stable_key] = bench_cam;
+
+  const auto cfg_path = tmp_dir / "vision_config.json";
+  std::string save_err;
+  ASSERT_TRUE(SaveToFile(cfg_path, initial_cfg, &save_err)) << save_err;
+
+  std::mutex devs_mu;
+  std::vector<CaptureDevice> current_devs;
+  {
+    CaptureDevice fr_moved;
+    fr_moved.id = "0x21240000af12076";
+    fr_moved.stable_key = "0x21240000af12076";
+    fr_moved.name = "OV9281";
+    fr_moved.usb_port = "USB-B";
+    fr_moved.hardware_id = "usb:0af1:2076";
+    current_devs.push_back(std::move(fr_moved));
+  }
+  auto active_sources = std::make_shared<std::atomic<int>>(0);
+
+  ServerConfig scfg;
+  scfg.bind_address = "127.0.0.1";
+  scfg.port = 0;
+  scfg.demo_mode = false;
+  scfg.load_persisted_config = true;
+  scfg.config_path = cfg_path;
+  scfg.record_dir = tmp_dir / "rec";
+  scfg.nt4_config.enabled = false;
+  scfg.enumerate_devices_fn = [&]() {
+    std::lock_guard lk(devs_mu);
+    return current_devs;
+  };
+  scfg.camera_source_factory = [active_sources](const CameraSourceConfig& c) {
+    return std::make_unique<StubLiveCameraSource>(c, active_sources);
+  };
+
+  VisionServer srv(scfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+  ASSERT_GT(port, 0);
+
+  // 1. Boot-time 1-to-1 rebind + unconfigured bench pruning.
+  const auto st0 = nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+  ASSERT_EQ(st0["cameras"].size(), 2u) << st0["cameras"].dump();
+  EXPECT_EQ(FindCameraJson(st0, "0x21140000af12076"), nullptr);
+  EXPECT_EQ(FindCameraJson(st0, "0x1111000012345678"), nullptr);
+  for (const auto& w : st0["config_warnings"]) {
+    EXPECT_EQ(w.get<std::string>().find("0x1111000012345678"),
+              std::string::npos)
+        << "Auto-pruned bench camera should not leave stale config_warnings";
+  }
+
+  const auto* fr0 = FindCameraJson(st0, "0x21240000af12076");
+  ASSERT_NE(fr0, nullptr);
+  EXPECT_EQ((*fr0)["name"], "Front_Right");
+  EXPECT_EQ((*fr0)["usb_port"], "USB-B");
+  EXPECT_EQ((*fr0)["hardware_id"], "usb:0af1:2076");
+  EXPECT_FALSE((*fr0)["persisted_offline"].get<bool>());
+  EXPECT_TRUE((*fr0)["port_swapped"].get<bool>());
+  EXPECT_TRUE((*fr0)["extrinsics_valid"].get<bool>());
+  EXPECT_NEAR((*fr0)["extrinsics"]["x_m"].get<double>(), 0.31, 1e-6);
+  EXPECT_TRUE((*fr0)["calibrations"].contains("1280x720"));
+  EXPECT_DOUBLE_EQ((*fr0)["latency_offset_ms"].get<double>(), 12.5);
+  EXPECT_DOUBLE_EQ((*fr0)["detector"]["quad_decimate"].get<double>(), 2.0);
+  EXPECT_DOUBLE_EQ((*fr0)["stream"]["max_fps"].get<double>(), 12.0);
+
+  const auto* fl0 = FindCameraJson(st0, "0x21210000edc2076");
+  ASSERT_NE(fl0, nullptr);
+  EXPECT_EQ((*fl0)["name"], "Front_Left");
+  EXPECT_EQ((*fl0)["hardware_id"], "usb:0edc:2076");
+  EXPECT_TRUE((*fl0)["persisted_offline"].get<bool>());
+  EXPECT_TRUE((*fl0)["extrinsics_valid"].get<bool>());
+  EXPECT_TRUE((*fl0)["calibrations"].contains("1280x720"));
+
+  // 2. Hotplug offline Front_Left into a different USB port -> 1-to-1 rebind.
+  {
+    std::lock_guard lk(devs_mu);
+    CaptureDevice fl_moved;
+    fl_moved.id = "0x21990000edc2076";
+    fl_moved.stable_key = "0x21990000edc2076";
+    fl_moved.name = "OV9281";
+    fl_moved.usb_port = "USB-C";
+    fl_moved.hardware_id = "usb:0edc:2076";
+    current_devs.push_back(std::move(fl_moved));
+  }
+  const auto rescan1 = DoHttp(port, "POST", "/api/cameras/rescan", "{}");
+  ASSERT_EQ(rescan1.status, 200) << rescan1.body;
+  const auto st1 = nlohmann::json::parse(rescan1.body);
+  ASSERT_EQ(st1["cameras"].size(), 2u) << st1["cameras"].dump();
+  EXPECT_EQ(FindCameraJson(st1, "0x21210000edc2076"), nullptr);
+
+  const auto* fl1 = FindCameraJson(st1, "0x21990000edc2076");
+  ASSERT_NE(fl1, nullptr);
+  EXPECT_EQ((*fl1)["name"], "Front_Left");
+  EXPECT_EQ((*fl1)["usb_port"], "USB-C");
+  EXPECT_EQ((*fl1)["hardware_id"], "usb:0edc:2076");
+  EXPECT_FALSE((*fl1)["persisted_offline"].get<bool>());
+  EXPECT_TRUE((*fl1)["port_swapped"].get<bool>());
+  EXPECT_TRUE((*fl1)["extrinsics_valid"].get<bool>());
+  EXPECT_TRUE((*fl1)["calibrations"].contains("1280x720"));
+  EXPECT_EQ(active_sources->load(std::memory_order_acquire), 2);
+
+  // 3. Single-tick live port move (Front_Right moves USB-B -> USB-D while live).
+  {
+    std::lock_guard lk(devs_mu);
+    current_devs[0].id = "0x21880000af12076";
+    current_devs[0].stable_key = "0x21880000af12076";
+    current_devs[0].usb_port = "USB-D";
+  }
+  const auto rescan2 = DoHttp(port, "POST", "/api/cameras/rescan", "{}");
+  ASSERT_EQ(rescan2.status, 200) << rescan2.body;
+  const auto st2 = nlohmann::json::parse(rescan2.body);
+  ASSERT_EQ(st2["cameras"].size(), 2u) << st2["cameras"].dump();
+  EXPECT_EQ(FindCameraJson(st2, "0x21240000af12076"), nullptr);
+  const auto* fr2 = FindCameraJson(st2, "0x21880000af12076");
+  ASSERT_NE(fr2, nullptr);
+  EXPECT_EQ((*fr2)["name"], "Front_Right");
+  EXPECT_EQ((*fr2)["usb_port"], "USB-D");
+  EXPECT_TRUE((*fr2)["port_swapped"].get<bool>());
+  EXPECT_EQ(active_sources->load(std::memory_order_acquire), 2);
+
+  // 4. Save persists only the two rebound keys with hardware_id and no ghosts.
+  ASSERT_EQ(DoHttp(port, "POST", "/api/config/save", "{}").status, 200);
+  VisionConfig saved;
+  std::string load_err;
+  ASSERT_TRUE(LoadFromFile(cfg_path, &saved, &load_err)) << load_err;
+  EXPECT_EQ(saved.cameras.size(), 2u);
+  ASSERT_EQ(saved.cameras.count("0x21880000af12076"), 1u);
+  ASSERT_EQ(saved.cameras.count("0x21990000edc2076"), 1u);
+  EXPECT_EQ(saved.cameras["0x21880000af12076"].hardware_id, "usb:0af1:2076");
+  EXPECT_EQ(saved.cameras["0x21990000edc2076"].hardware_id, "usb:0edc:2076");
+
+  srv.Stop();
+  EXPECT_EQ(active_sources->load(std::memory_order_acquire), 0);
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(CameraRebindAndOfflinePruningTest,
+     IdenticalCamerasFailClosedWithoutStealingConfig) {
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() /
+      ("theia_rebind_ambig_" + std::to_string(steady_now_ns()));
+  std::filesystem::create_directories(tmp_dir);
+
+  VisionConfig initial_cfg;
+  initial_cfg.nt4.enabled = false;
+
+  CameraConfigEntry left_cam;
+  left_cam.stable_key = "0x21110000c456366";
+  left_cam.name = "Left_OV9281";
+  left_cam.usb_port = "USB-L";
+  left_cam.extrinsics =
+      CameraExtrinsics::FromXyzYprDeg(0.20, 0.25, 0.50, 0.0, 0.0, 15.0);
+  initial_cfg.cameras[left_cam.stable_key] = left_cam;
+
+  CameraConfigEntry right_cam;
+  right_cam.stable_key = "0x21120000c456366";
+  right_cam.name = "Right_OV9281";
+  right_cam.usb_port = "USB-R";
+  right_cam.extrinsics =
+      CameraExtrinsics::FromXyzYprDeg(0.20, -0.25, 0.50, 0.0, 0.0, -15.0);
+  initial_cfg.cameras[right_cam.stable_key] = right_cam;
+
+  const auto cfg_path = tmp_dir / "vision_config.json";
+  std::string save_err;
+  ASSERT_TRUE(SaveToFile(cfg_path, initial_cfg, &save_err)) << save_err;
+
+  // Subcase A: 2 identical offline entries + 1 live camera on an unknown port
+  // MUST fail closed (never guess between Left_OV9281 and Right_OV9281).
+  {
+    auto active_sources = std::make_shared<std::atomic<int>>(0);
+    ServerConfig scfg;
+    scfg.bind_address = "127.0.0.1";
+    scfg.port = 0;
+    scfg.demo_mode = false;
+    scfg.load_persisted_config = true;
+    scfg.config_path = cfg_path;
+    scfg.record_dir = tmp_dir / "rec_a";
+    scfg.nt4_config.enabled = false;
+    scfg.enumerate_devices_fn = []() {
+      CaptureDevice d;
+      d.id = "0x21220000c456366";
+      d.stable_key = "0x21220000c456366";
+      d.name = "OV9281";
+      d.usb_port = "USB-New";
+      d.hardware_id = "usb:0c45:6366";
+      return std::vector<CaptureDevice>{d};
+    };
+    scfg.camera_source_factory = [active_sources](const CameraSourceConfig& c) {
+      return std::make_unique<StubLiveCameraSource>(c, active_sources);
+    };
+
+    VisionServer srv(scfg);
+    ASSERT_TRUE(srv.Start());
+    const auto st =
+        nlohmann::json::parse(DoHttp(srv.bound_port(), "GET", "/api/state").body);
+    ASSERT_EQ(st["cameras"].size(), 3u) << st["cameras"].dump();
+
+    const auto* fresh = FindCameraJson(st, "0x21220000c456366");
+    ASSERT_NE(fresh, nullptr);
+    EXPECT_EQ((*fresh)["name"], "OV9281");
+    EXPECT_EQ((*fresh)["hardware_id"], "usb:0c45:6366");
+    EXPECT_FALSE((*fresh)["port_swapped"].get<bool>());
+    EXPECT_FALSE((*fresh)["extrinsics_valid"].get<bool>());
+
+    const auto* left_j = FindCameraJson(st, "0x21110000c456366");
+    const auto* right_j = FindCameraJson(st, "0x21120000c456366");
+    ASSERT_NE(left_j, nullptr);
+    ASSERT_NE(right_j, nullptr);
+    EXPECT_TRUE((*left_j)["persisted_offline"].get<bool>());
+    EXPECT_TRUE((*right_j)["persisted_offline"].get<bool>());
+    srv.Stop();
+    EXPECT_EQ(active_sources->load(std::memory_order_acquire), 0);
+  }
+
+  // Subcase B: 1 identical camera exact-matched live + 1 offline, then a 2nd
+  // identical camera hotplugged on a new port MUST still fail closed (2 live
+  // cameras share 0c45:6366 and 1 live slot already owns 0c45:6366).
+  {
+    std::mutex devs_mu;
+    std::vector<CaptureDevice> current_devs;
+    {
+      CaptureDevice d;
+      d.id = "0x21110000c456366";
+      d.stable_key = "0x21110000c456366";
+      d.name = "OV9281";
+      d.usb_port = "USB-L";
+      d.hardware_id = "usb:0c45:6366";
+      current_devs.push_back(std::move(d));
+    }
+    auto active_sources = std::make_shared<std::atomic<int>>(0);
+
+    ServerConfig scfg;
+    scfg.bind_address = "127.0.0.1";
+    scfg.port = 0;
+    scfg.demo_mode = false;
+    scfg.load_persisted_config = true;
+    scfg.config_path = cfg_path;
+    scfg.record_dir = tmp_dir / "rec_b";
+    scfg.nt4_config.enabled = false;
+    scfg.enumerate_devices_fn = [&]() {
+      std::lock_guard lk(devs_mu);
+      return current_devs;
+    };
+    scfg.camera_source_factory = [active_sources](const CameraSourceConfig& c) {
+      return std::make_unique<StubLiveCameraSource>(c, active_sources);
+    };
+
+    VisionServer srv(scfg);
+    ASSERT_TRUE(srv.Start());
+    const uint16_t port = srv.bound_port();
+    {
+      std::lock_guard lk(devs_mu);
+      CaptureDevice d2;
+      d2.id = "0x21290000c456366";
+      d2.stable_key = "0x21290000c456366";
+      d2.name = "OV9281";
+      d2.usb_port = "USB-Extra";
+      d2.hardware_id = "usb:0c45:6366";
+      current_devs.push_back(std::move(d2));
+    }
+    const auto rescan = DoHttp(port, "POST", "/api/cameras/rescan", "{}");
+    ASSERT_EQ(rescan.status, 200) << rescan.body;
+    const auto st = nlohmann::json::parse(rescan.body);
+    ASSERT_EQ(st["cameras"].size(), 3u) << st["cameras"].dump();
+
+    const auto* left_j = FindCameraJson(st, "0x21110000c456366");
+    const auto* right_j = FindCameraJson(st, "0x21120000c456366");
+    const auto* extra_j = FindCameraJson(st, "0x21290000c456366");
+    ASSERT_NE(left_j, nullptr);
+    ASSERT_NE(right_j, nullptr);
+    ASSERT_NE(extra_j, nullptr);
+    EXPECT_FALSE((*left_j)["persisted_offline"].get<bool>());
+    EXPECT_TRUE((*right_j)["persisted_offline"].get<bool>());
+    EXPECT_FALSE((*extra_j)["port_swapped"].get<bool>());
+    EXPECT_FALSE((*extra_j)["extrinsics_valid"].get<bool>());
+    srv.Stop();
+    EXPECT_EQ(active_sources->load(std::memory_order_acquire), 0);
+  }
+
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(CameraRebindAndOfflinePruningTest,
+     DeleteAllOfflineCamerasRouteAndMatchLock) {
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() /
+      ("theia_clear_offline_" + std::to_string(steady_now_ns()));
+  std::filesystem::create_directories(tmp_dir);
+
+  VisionConfig initial_cfg;
+  initial_cfg.nt4.enabled = false;
+
+  CameraConfigEntry live_cam;
+  live_cam.stable_key = "0x21110000af12076";
+  live_cam.name = "LiveCam";
+  live_cam.usb_port = "USB-1";
+  live_cam.extrinsics =
+      CameraExtrinsics::FromXyzYprDeg(0.25, 0.0, 0.45, 0.0, 0.0, 0.0);
+  initial_cfg.cameras[live_cam.stable_key] = live_cam;
+
+  CameraConfigEntry off1;
+  off1.stable_key = "0x21210000edc2076";
+  off1.name = "OfflineCam1";
+  off1.usb_port = "USB-2";
+  off1.extrinsics =
+      CameraExtrinsics::FromXyzYprDeg(0.30, 0.20, 0.50, 0.0, -5.0, 10.0);
+  initial_cfg.cameras[off1.stable_key] = off1;
+
+  CameraConfigEntry off2;
+  off2.stable_key = "0x21220000bbbb1111";
+  off2.name = "OfflineCam2";
+  off2.usb_port = "USB-3";
+  off2.calibrations["1280x720"] = MakeTestCalibrationRecord(1280, 720);
+  initial_cfg.cameras[off2.stable_key] = off2;
+
+  CameraConfigEntry bench_off;
+  bench_off.stable_key = "0x21230000cccc2222";
+  bench_off.name = "UnconfiguredBench";
+  bench_off.usb_port = "USB-4";
+  initial_cfg.cameras[bench_off.stable_key] = bench_off;
+
+  const auto cfg_path = tmp_dir / "vision_config.json";
+  std::string save_err;
+  ASSERT_TRUE(SaveToFile(cfg_path, initial_cfg, &save_err)) << save_err;
+
+  auto active_sources = std::make_shared<std::atomic<int>>(0);
+  ServerConfig scfg;
+  scfg.bind_address = "127.0.0.1";
+  scfg.port = 0;
+  scfg.demo_mode = false;
+  scfg.load_persisted_config = true;
+  scfg.config_path = cfg_path;
+  scfg.record_dir = tmp_dir / "rec";
+  scfg.nt4_config.enabled = false;
+  scfg.enumerate_devices_fn = []() {
+    CaptureDevice d;
+    d.id = "0x21110000af12076";
+    d.stable_key = "0x21110000af12076";
+    d.name = "LiveCam";
+    d.usb_port = "USB-1";
+    d.hardware_id = "usb:0af1:2076";
+    return std::vector<CaptureDevice>{d};
+  };
+  scfg.camera_source_factory = [active_sources](const CameraSourceConfig& c) {
+    return std::make_unique<StubLiveCameraSource>(c, active_sources);
+  };
+
+  VisionServer srv(scfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+
+  // Boot state: live + 2 configured offline cameras; unconfigured bench pruned.
+  const auto st0 = nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+  ASSERT_EQ(st0["cameras"].size(), 3u) << st0["cameras"].dump();
+  EXPECT_EQ(FindCameraJson(st0, "0x21230000cccc2222"), nullptr);
+  for (const auto& w : st0["config_warnings"]) {
+    EXPECT_EQ(w.get<std::string>().find("0x21230000cccc2222"),
+              std::string::npos);
+  }
+  ASSERT_NE(FindCameraJson(st0, "0x21110000af12076"), nullptr);
+  ASSERT_NE(FindCameraJson(st0, "0x21210000edc2076"), nullptr);
+  ASSERT_NE(FindCameraJson(st0, "0x21220000bbbb1111"), nullptr);
+
+  // Match Lock MUST block DELETE /api/cameras/offline with HTTP 423.
+  ASSERT_EQ(
+      DoHttp(port, "POST", "/api/config/match-lock", R"({"locked":true})")
+          .status,
+      200);
+  EXPECT_EQ(DoHttp(port, "DELETE", "/api/cameras/offline").status, 423);
+  const auto st_locked =
+      nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+  EXPECT_EQ(st_locked["cameras"].size(), 3u);
+
+  // Unlock -> DELETE /api/cameras/offline removes ONLY persisted_offline slots.
+  ASSERT_EQ(
+      DoHttp(port, "POST", "/api/config/match-lock", R"({"locked":false})")
+          .status,
+      200);
+  const auto del_resp = DoHttp(port, "DELETE", "/api/cameras/offline");
+  ASSERT_EQ(del_resp.status, 200) << del_resp.body;
+  const auto st1 = nlohmann::json::parse(del_resp.body);
+  ASSERT_EQ(st1["cameras"].size(), 1u) << st1["cameras"].dump();
+  const auto* live_j = FindCameraJson(st1, "0x21110000af12076");
+  ASSERT_NE(live_j, nullptr);
+  EXPECT_FALSE((*live_j)["persisted_offline"].get<bool>());
+  EXPECT_EQ(active_sources->load(std::memory_order_acquire), 1);
+  for (const auto& w : st1["config_warnings"]) {
+    EXPECT_EQ(w.get<std::string>().find("0x21220000bbbb1111"),
+              std::string::npos);
+  }
+
+  // Idempotent when zero offline slots remain.
+  const auto del_again = DoHttp(port, "DELETE", "/api/cameras/offline");
+  ASSERT_EQ(del_again.status, 200) << del_again.body;
+  EXPECT_EQ(nlohmann::json::parse(del_again.body)["cameras"].size(), 1u);
+
+  // Save writes only the live camera to disk.
+  ASSERT_EQ(DoHttp(port, "POST", "/api/config/save", "{}").status, 200);
+  VisionConfig saved;
+  std::string load_err;
+  ASSERT_TRUE(LoadFromFile(cfg_path, &saved, &load_err)) << load_err;
+  EXPECT_EQ(saved.cameras.size(), 1u);
+  EXPECT_EQ(saved.cameras.count("0x21110000af12076"), 1u);
+
+  srv.Stop();
+  EXPECT_EQ(active_sources->load(std::memory_order_acquire), 0);
   std::filesystem::remove_all(tmp_dir);
 }
 

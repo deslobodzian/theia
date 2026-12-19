@@ -3,7 +3,9 @@ import {
   DEFAULT_NT4_PORT,
   DEFAULT_SIM_ROBOT_POSE_TOPIC,
   FAULT_SCENARIOS,
+  formatFrcTeamIp,
   inferFieldOriginConvention,
+  isDefaultLoopbackHost,
   LAYOUT_SHORT_HASH_CHARS,
   MAX_DISAGREEMENT_THRESHOLD_DEG,
   MAX_DISAGREEMENT_THRESHOLD_M,
@@ -69,9 +71,7 @@ interface SetupTestingViewProps {
   onTriggerFault: (scenario: FaultScenarioId) => Promise<void>;
 }
 
-// FRC team IPv4 octet split (10.TE.AM.2). Teams above MAX_FRC_TEAM_NUMBER (25599) cannot
-// encode TE into a valid IPv4 octet (<= 255) and require an explicit Server Host Override.
-const FRC_TEAM_IP_OCTET_DIVISOR = 100;
+export {formatFrcTeamIp};
 
 // Multi-camera pose disagreement input step sizes (bounds imported from types.ts).
 // Step 0.01 m ensures default 0.25 m and every centimeter increment passes HTML5 stepMismatch validation.
@@ -89,12 +89,84 @@ export function previewTeamIp(teamStr: string, hostStr: string, portStr: string)
   if (Number.isFinite(team) && team > MAX_FRC_TEAM_NUMBER) {
     return `Invalid team # (max ${MAX_FRC_TEAM_NUMBER} for 10.TE.AM.2 — set Host Override)`;
   }
-  if (Number.isFinite(team) && team > 0) {
-    const hi = Math.floor(team / FRC_TEAM_IP_OCTET_DIVISOR);
-    const lo = team % FRC_TEAM_IP_OCTET_DIVISOR;
-    return `10.${hi}.${lo}.2:${port}`;
+  const teamIp = formatFrcTeamIp(team);
+  if (teamIp !== null) {
+    return `${teamIp}:${port}`;
   }
   return `127.0.0.1:${port}`;
+}
+
+/**
+ * Computes the next NT4 Server Host draft value when the user edits FRC Team #.
+ * Automatically clears a default loopback host (`127.0.0.1` / `localhost`) when entering
+ * a valid nonzero team number unless the operator explicitly typed a host override during
+ * the current editing session.
+ */
+export function resolveNextNtHostOnTeamChange(
+  nextTeamStr: string,
+  currentHost: string,
+  hostManuallyEdited: boolean,
+): string {
+  if (hostManuallyEdited) return currentHost;
+  const trimmedTeam = nextTeamStr.trim();
+  if (!trimmedTeam) return currentHost;
+  const team = Number(trimmedTeam);
+  if (formatFrcTeamIp(team) !== null && isDefaultLoopbackHost(currentHost)) {
+    return '';
+  }
+  return currentHost;
+}
+
+export interface Nt4HostHint {
+  text: string;
+  tone: 'neutral' | 'warn' | 'fault';
+}
+
+export function formatNt4ServerHostHint(
+  teamStr: string,
+  hostStr: string,
+): Nt4HostHint {
+  const host = hostStr.trim();
+  const team = Number(teamStr.trim());
+  const validPositiveInt = Number.isInteger(team) && team > 0;
+  const teamIp = validPositiveInt ? formatFrcTeamIp(team) : null;
+
+  if (validPositiveInt && teamIp === null) {
+    if (host) {
+      return {
+        text: `Using explicit host "${host}" (Team ${team} exceeds 10.TE.AM.2 max ${MAX_FRC_TEAM_NUMBER})`,
+        tone: 'neutral',
+      };
+    }
+    return {
+      text: `Team ${team} exceeds 10.TE.AM.2 max (${MAX_FRC_TEAM_NUMBER}) — enter an explicit host override`,
+      tone: 'fault',
+    };
+  }
+
+  if (teamIp !== null) {
+    if (!host) {
+      return {
+        text: `Resolves to ${teamIp} (Team ${team})`,
+        tone: 'neutral',
+      };
+    }
+    return {
+      text: `Explicit host "${host}" overrides Team ${team} (clear host to use ${teamIp})`,
+      tone: 'warn',
+    };
+  }
+
+  if (host) {
+    return {
+      text: `Using explicit host "${host}" (set Team # > 0 and clear host for 10.TE.AM.2)`,
+      tone: 'neutral',
+    };
+  }
+  return {
+    text: 'Blank resolves to 127.0.0.1 when Team # is 0 (enter FRC Team # for 10.TE.AM.2)',
+    tone: 'neutral',
+  };
 }
 
 export const SetupTestingView = memo(function SetupTestingView({
@@ -133,6 +205,7 @@ export const SetupTestingView = memo(function SetupTestingView({
   const ntDetJsonId = useId();
   const ntTeamId = useId();
   const ntHostId = useId();
+  const ntHostHintId = useId();
   const ntPortId = useId();
   const ntPrefixId = useId();
   const ntGyroTopicId = useId();
@@ -158,6 +231,7 @@ export const SetupTestingView = memo(function SetupTestingView({
   );
   const [ntTeam, setNtTeam] = useState(String(nt4?.team_number ?? 0));
   const [ntHost, setNtHost] = useState(nt4?.server_host ?? '');
+  const [ntHostDirty, setNtHostDirty] = useState(false);
   const [ntPort, setNtPort] = useState(String(nt4?.server_port ?? DEFAULT_NT4_PORT));
   const [ntPrefix, setNtPrefix] = useState(nt4?.table_prefix ?? '/vision');
   const [ntGyroTopic, setNtGyroTopic] = useState(
@@ -194,6 +268,7 @@ export const SetupTestingView = memo(function SetupTestingView({
     setNtPublishDetJson(Boolean(nt4.publish_detections_json));
     setNtTeam(String(nt4.team_number));
     setNtHost(nt4.server_host);
+    setNtHostDirty(false);
     setNtPort(String(nt4.server_port));
     setNtPrefix(nt4.table_prefix);
     if (nt4.gyro_rotation2d_topic !== undefined) {
@@ -246,6 +321,7 @@ export const SetupTestingView = memo(function SetupTestingView({
       }
       const ok = await onUpdateNt4(patch);
       if (ok !== false) {
+        setNtHostDirty(false);
         setNtGyroDirty(false);
         setNtSimPoseDirty(false);
       }
@@ -1047,7 +1123,13 @@ export const SetupTestingView = memo(function SetupTestingView({
                     className="field-input field-input-mono"
                     value={ntTeam}
                     disabled={disabled || ntBusy}
-                    onChange={(e) => setNtTeam(e.target.value)}
+                    onChange={(e) => {
+                      const nextTeam = e.target.value;
+                      setNtTeam(nextTeam);
+                      setNtHost((prev) =>
+                        resolveNextNtHostOnTeamChange(nextTeam, prev, ntHostDirty),
+                      );
+                    }}
                   />
                 </div>
 
@@ -1162,12 +1244,33 @@ export const SetupTestingView = memo(function SetupTestingView({
                       className="field-input field-input-mono"
                       value={ntHost}
                       placeholder={previewTeamIp(ntTeam, '', ntPort)}
+                      aria-describedby={ntHostHintId}
                       disabled={disabled || ntBusy}
                       spellCheck={false}
                       autoCapitalize="none"
                       autoCorrect="off"
-                      onChange={(e) => setNtHost(e.target.value)}
+                      onChange={(e) => {
+                        setNtHost(e.target.value);
+                        setNtHostDirty(true);
+                      }}
                     />
+                    {(() => {
+                      const hostHint = formatNt4ServerHostHint(ntTeam, ntHost);
+                      return (
+                        <span
+                          id={ntHostHintId}
+                          className={`field-hint nt4-host-hint${
+                            hostHint.tone === 'warn'
+                              ? ' text-warn'
+                              : hostHint.tone === 'fault'
+                                ? ' text-fault'
+                                : ''
+                          }`}
+                        >
+                          {hostHint.text}
+                        </span>
+                      );
+                    })()}
                   </div>
 
                   <div className="field-group">
