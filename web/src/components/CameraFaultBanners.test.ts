@@ -2,6 +2,7 @@ import {createElement} from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
 import {describe, expect, it} from 'vitest';
 import {
+  CameraFaultBanners,
   collectCameraAlerts,
   formatFrameAge,
   getCameraFeedback,
@@ -437,5 +438,54 @@ describe('CameraFaultBanners paused-stream & unknown-status trust signals', () =
     expect(rejAlert?.severity).toBe('warn');
     expect(rejAlert?.title).toBe('Single-Tag Pose Rejected');
     expect(rejAlert?.detail).toContain('Single-tag pose rejection is enabled in Detection settings');
+  });
+
+  it('displays QUARANTINED status, BUMPED MOUNT — QUARANTINED banner with residuals, and Match-Lock-aware Clear Quarantine button', () => {
+    const quarantinedCam = makeCamera({
+      status: 'ok',
+      quarantined: true,
+      quarantine_reason: 'sustained_pose_bias',
+      quarantine_residual_m: 0.245,
+      quarantine_residual_deg: 7.4,
+    });
+
+    expect(getCameraStatusDisplay(quarantinedCam, 15)).toEqual({
+      label: 'QUARANTINED',
+      severity: 'fault',
+    });
+
+    const alerts = collectCameraAlerts(quarantinedCam, 15, '2026 FRC Rebuilt Welded');
+    const qAlert = alerts.find((a) => a.id === 'quarantined');
+    expect(qAlert).toBeDefined();
+    expect(qAlert?.severity).toBe('fault');
+    expect(qAlert?.title).toBe('BUMPED MOUNT — QUARANTINED');
+    expect(qAlert?.detail).toContain('24.5 cm');
+    expect(qAlert?.detail).toContain('7.4 deg');
+    expect(qAlert?.detail).toContain('sustained_pose_bias');
+
+    const unlockedHtml = renderToStaticMarkup(
+      createElement(CameraFaultBanners, {
+        alerts,
+        onClearQuarantine: async () => {},
+        clearQuarantineDisabled: false,
+      }),
+    );
+    expect(unlockedHtml).toContain('BUMPED MOUNT — QUARANTINED');
+    expect(unlockedHtml).toContain('Clear Quarantine');
+    const unlockedBtn = unlockedHtml.match(/<button[^>]*quarantine-clear-btn[^>]*>/);
+    expect(unlockedBtn?.[0]).toBeTruthy();
+    expect(unlockedBtn?.[0]).not.toContain('disabled=""');
+
+    const lockedHtml = renderToStaticMarkup(
+      createElement(CameraFaultBanners, {
+        alerts,
+        onClearQuarantine: async () => {},
+        clearQuarantineDisabled: true,
+        clearQuarantineDisabledTitle: 'Unlock Match Lock first',
+      }),
+    );
+    const lockedBtn = lockedHtml.match(/<button[^>]*quarantine-clear-btn[^>]*>/);
+    expect(lockedBtn?.[0]).toContain('disabled=""');
+    expect(lockedBtn?.[0]).toContain('Unlock Match Lock first');
   });
 });

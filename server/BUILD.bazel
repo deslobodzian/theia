@@ -77,6 +77,16 @@ cc_library(
 )
 
 cc_library(
+    name = "camera_quarantine",
+    srcs = ["camera_quarantine.cc"],
+    hdrs = ["camera_quarantine.hpp"],
+    deps = [
+        "//core:field_layout",
+        "//core:time",
+    ],
+)
+
+cc_library(
     name = "fusion_engine",
     srcs = ["fusion_engine.cc"],
     hdrs = ["fusion_engine.hpp"],
@@ -143,6 +153,7 @@ cc_library(
     srcs = ["vision_server.cc"],
     hdrs = ["vision_server.hpp"],
     deps = [
+        ":camera_quarantine",
         ":catalog_downloader",
         ":field_mesh_store",
         ":fusion_engine",
@@ -160,6 +171,7 @@ cc_library(
         "//core:fms_state",
         "//core:frame",
         "//core:gyro_history",
+        "//core:latency_calibrator",
         "//core:match_recorder",
         "//core:ml_backend",
         "//core:model_catalog",
@@ -223,6 +235,7 @@ cc_test(
     size = "small",
     srcs = ["fusion_engine_test.cc"],
     deps = [
+        ":camera_quarantine",
         ":fusion_engine",
         "//core:detector_hdr",
         "//core:field_layout",
@@ -267,6 +280,7 @@ cc_test(
     ],
     shard_count = 4,
     deps = [
+        ":camera_quarantine",
         ":catalog_downloader",
         ":field_mesh_store",
         ":fusion_engine",
@@ -277,6 +291,7 @@ cc_test(
         ":vision_server_lib",
         "//adapters/networktables:nt4_wire",
         "//core:ml_backend",
+        "//core:latency_calibrator",
         "//core:model_catalog",
         "//core:pipeline_stage",
         "//core:sha256",

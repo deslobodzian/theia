@@ -4678,5 +4678,231 @@ TEST(Nt4AdapterTest, LastConnectErrnoTracksFailureAndClearsOnConnectReconfigureS
   EXPECT_EQ(adapter.last_connect_errno(), 0);
 }
 
+TEST(Nt4AdapterTest, QuarantinedCamerasTopicAndPerCameraPoseSuppression) {
+  int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(listen_fd, 0);
+  int one = 1;
+  ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  sockaddr_in srv_addr{};
+  srv_addr.sin_family = AF_INET;
+  srv_addr.sin_port = htons(0);
+  srv_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  ASSERT_EQ(::bind(listen_fd, reinterpret_cast<sockaddr*>(&srv_addr),
+                   sizeof(srv_addr)),
+            0);
+  socklen_t srv_len = sizeof(srv_addr);
+  ASSERT_EQ(::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&srv_addr),
+                          &srv_len),
+            0);
+  const uint16_t port = ntohs(srv_addr.sin_port);
+  ASSERT_EQ(::listen(listen_fd, 4), 0);
+  MakeNonBlocking(listen_fd);
+
+  std::atomic<bool> stop_server{false};
+  std::mutex srv_mu;
+  std::map<int32_t, std::string> pubuid_to_name;
+  std::map<std::string, bool> topic_retained;
+  std::vector<std::vector<std::string>> quarantined_updates;
+  std::vector<bool> healthy_updates;
+  int cam_a_obs_count = 0;
+  int cam_b_obs_count = 0;
+
+  std::thread server_thread([&]() {
+    const int cfd = AcceptWithStop(listen_fd, stop_server);
+    if (cfd < 0) return;
+    std::string req;
+    if (!RecvHttpHeaders(cfd, stop_server, req)) {
+      ::close(cfd);
+      return;
+    }
+    const auto kpos = req.find("Sec-WebSocket-Key: ");
+    if (kpos == std::string::npos) {
+      ::close(cfd);
+      return;
+    }
+    const auto kend = req.find("\r\n", kpos);
+    const std::string key = req.substr(kpos + 19, kend - (kpos + 19));
+    const std::string resp =
+        "HTTP/1.1 101 Switching Protocols\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Accept: " +
+        ComputeWebSocketAcceptKey(key) +
+        "\r\nSec-WebSocket-Protocol: v4.1.networktables.first.wpi.edu\r\n\r\n";
+    ::send(cfd, resp.data(), resp.size(), 0);
+
+    std::vector<uint8_t> rx;
+    uint8_t tmp[4096];
+    while (!stop_server.load(std::memory_order_acquire)) {
+      const ssize_t n = ::recv(cfd, tmp, sizeof(tmp), 0);
+      if (n == 0) break;
+      if (n < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+        break;
+      }
+      rx.insert(rx.end(), tmp, tmp + n);
+      WsFrame ws;
+      while (TryDecodeWsFrame(rx, ws)) {
+        if (ws.opcode == WsOpcode::kText) {
+          try {
+            const auto arr =
+                nlohmann::json::parse(ws.payload.begin(), ws.payload.end());
+            if (arr.is_array()) {
+              std::lock_guard lk(srv_mu);
+              for (const auto& msg : arr) {
+                if (msg.value("method", "") == "publish" &&
+                    msg.contains("params")) {
+                  const auto& p = msg["params"];
+                  const int32_t uid = p.value("pubuid", 0);
+                  const std::string tname = p.value("name", "");
+                  pubuid_to_name[uid] = tname;
+                  topic_retained[tname] =
+                      p.contains("properties") &&
+                      p["properties"].value("retained", false);
+                }
+              }
+            }
+          } catch (...) {
+          }
+        } else if (ws.opcode == WsOpcode::kBinary) {
+          std::vector<Nt4BinaryFrame> frames;
+          DecodeNt4DataFrames(ws.payload.data(), ws.payload.size(), frames);
+          for (const auto& df : frames) {
+            if (df.topic_id == -1) {
+              const int64_t tx_us = std::holds_alternative<int64_t>(df.value)
+                                        ? std::get<int64_t>(df.value)
+                                        : 0;
+              auto rmp = EncodeNt4DataFrame(Nt4BinaryFrame{
+                  -1, tx_us + 1000, static_cast<int32_t>(Nt4TypeId::kInt),
+                  tx_us});
+              auto rws =
+                  EncodeWsFrame(WsOpcode::kBinary, rmp.data(), rmp.size(), false);
+              ::send(cfd, rws.data(), rws.size(), 0);
+              continue;
+            }
+            std::lock_guard lk(srv_mu);
+            auto it = pubuid_to_name.find(static_cast<int32_t>(df.topic_id));
+            if (it == pubuid_to_name.end()) continue;
+            if (it->second == "/vision/quarantined_cameras" &&
+                std::holds_alternative<std::vector<std::string>>(df.value)) {
+              quarantined_updates.push_back(
+                  std::get<std::vector<std::string>>(df.value));
+            } else if (it->second == "/vision/healthy" &&
+                       std::holds_alternative<bool>(df.value)) {
+              healthy_updates.push_back(std::get<bool>(df.value));
+            } else if (it->second == "/vision/cam-a/observation") {
+              ++cam_a_obs_count;
+            } else if (it->second == "/vision/cam-b/observation") {
+              ++cam_b_obs_count;
+            }
+          }
+        }
+      }
+    }
+    ::close(cfd);
+  });
+
+  NetworkTablesConfig cfg;
+  cfg.enabled = true;
+  cfg.server_host = "127.0.0.1";
+  cfg.server_port = port;
+  cfg.reconnect_interval_ms = 50;
+  NetworkTablesAdapter adapter(cfg);
+  MockServerGuard guard{stop_server, listen_fd, server_thread, &adapter};
+  adapter.Start();
+
+  for (int i = 0; i < 120 && !adapter.clock_synced(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  ASSERT_TRUE(adapter.clock_synced());
+
+  // 1. Quarantine cam-b while cam-a remains healthy.
+  adapter.SetCameraHealthSets({}, {}, {"cam-a", "cam-b"}, {"cam-b"});
+
+  auto make_valid_frame = [](const std::string& cam_name, int64_t ts_ns) {
+    FrameResult res;
+    res.camera_name = cam_name;
+    res.success = true;
+    res.capture_time_ns = ts_ns;
+    res.pose.valid = true;
+    res.pose.tag_count = 2;
+    res.pose.pose_2d = Pose2d{2.0, 3.0, 0.0};
+    res.pose.pose_3d = Pose3d{2.0, 3.0, 0.0, 1.0, 0.0, 0.0, 0.0};
+    res.pose.x_std_m = 0.03;
+    res.pose.y_std_m = 0.03;
+    res.pose.yaw_std_rad = 0.02;
+    res.pose_trust = "multi_tag";
+    CameraTelemetry tel;
+    tel.camera_name = cam_name;
+    tel.healthy = true;
+    return std::make_pair(res, tel);
+  };
+
+  const int64_t t1 = steady_now_ns();
+  auto [ra1, ta1] = make_valid_frame("cam-a", t1);
+  auto [rb1, tb1] = make_valid_frame("cam-b", t1);
+  adapter.PublishFrame(ra1, ta1);
+  adapter.PublishFrame(rb1, tb1);
+
+  for (int i = 0; i < 100; ++i) {
+    {
+      std::lock_guard lk(srv_mu);
+      if (cam_a_obs_count >= 1 && !quarantined_updates.empty() &&
+          quarantined_updates.back() == std::vector<std::string>{"cam-b"}) {
+        break;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+
+  {
+    std::lock_guard lk(srv_mu);
+    EXPECT_TRUE(topic_retained["/vision/quarantined_cameras"]);
+    ASSERT_FALSE(quarantined_updates.empty());
+    EXPECT_EQ(quarantined_updates.back(), std::vector<std::string>{"cam-b"});
+    ASSERT_FALSE(healthy_updates.empty());
+    EXPECT_TRUE(healthy_updates.back());
+    EXPECT_GE(cam_a_obs_count, 1);
+    EXPECT_EQ(cam_b_obs_count, 0)
+        << "Quarantined camera per-camera pose must be suppressed";
+  }
+
+  // 2. Clearing quarantine publishes [] and resumes cam-b pose publication.
+  adapter.SetCameraHealthSets({}, {}, {"cam-a", "cam-b"}, {});
+  auto [rb2, tb2] = make_valid_frame("cam-b", t1 + 50'000'000LL);
+  adapter.PublishFrame(rb2, tb2);
+  for (int i = 0; i < 100; ++i) {
+    {
+      std::lock_guard lk(srv_mu);
+      if (cam_b_obs_count >= 1 && !quarantined_updates.empty() &&
+          quarantined_updates.back().empty()) {
+        break;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  {
+    std::lock_guard lk(srv_mu);
+    EXPECT_TRUE(quarantined_updates.back().empty());
+    EXPECT_GE(cam_b_obs_count, 1);
+  }
+
+  // 3. If ALL cameras are quarantined, /vision/healthy fails closed to false.
+  adapter.SetCameraHealthSets({}, {}, {}, {"cam-a", "cam-b"});
+  for (int i = 0; i < 100; ++i) {
+    {
+      std::lock_guard lk(srv_mu);
+      if (!healthy_updates.empty() && !healthy_updates.back()) break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  {
+    std::lock_guard lk(srv_mu);
+    EXPECT_FALSE(healthy_updates.back());
+    EXPECT_EQ(quarantined_updates.back(),
+              (std::vector<std::string>{"cam-a", "cam-b"}));
+  }
+}
+
 }  // namespace
 }  // namespace vision::nt4

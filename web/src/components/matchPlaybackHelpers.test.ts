@@ -22,6 +22,7 @@ import {
   formatMatchStartedUtc,
   formatMatchStatusBadge,
   formatMatchTriggerStatus,
+  MATCH_EVENT_DESCRIPTORS,
   shouldFetchMatchOverlays,
   shouldFetchMatchTelemetry,
   validateMatchRecordingConfigDraft,
@@ -385,5 +386,31 @@ describe('matchPlaybackHelpers', () => {
         },
       ),
     ).toBe(false);
+  });
+
+  it('recognizes camera_quarantined in MATCH_EVENT_DESCRIPTORS and timeline event markers', () => {
+    const desc = MATCH_EVENT_DESCRIPTORS.find((d) => d.kind === 'camera_quarantined');
+    expect(desc).toEqual({
+      kind: 'camera_quarantined',
+      label: 'Camera Quarantined',
+      shortLabel: 'Quarantined',
+      severity: 'fault',
+    });
+
+    const markers = extractEventMarkers(
+      [
+        makeSample(1.0, {}),
+        {...makeSample(5.0, {}), events: ['camera_quarantined']},
+        makeSample(10.0, {}),
+      ],
+      10.0,
+    );
+    expect(markers).toHaveLength(1);
+    expect(markers[0]).toMatchObject({
+      tS: 5.0,
+      event: 'camera_quarantined',
+      label: 'Camera Quarantined',
+      severity: 'fault',
+    });
   });
 });

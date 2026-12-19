@@ -173,8 +173,8 @@ gpu_apriltags::SE3 PropagateExtrinsicsForReferenceTime(
 }
 
 bool IsCameraConfigPairable(const PerCameraFusionInput& in) noexcept {
-  return in.enabled && !in.fault_active && HasValidExtrinsics(in.extrinsics) &&
-         in.calibrated_for_resolution;
+  return in.enabled && !in.fault_active && in.pre_exclude_reason.empty() &&
+         HasValidExtrinsics(in.extrinsics) && in.calibrated_for_resolution;
 }
 
 bool IsFrameResultPairable(const PerCameraFusionInput& in,
@@ -700,7 +700,9 @@ SynchronizedSelection SelectSynchronizedCameraFrames(
   SynchronizedSelection sel;
   sel.inputs = latest_inputs;
   for (auto& in : sel.inputs) {
-    in.pre_exclude_reason.clear();
+    if (in.pre_exclude_reason == "timestamp_spread") {
+      in.pre_exclude_reason.clear();
+    }
   }
   if (sel.inputs.empty() || !std::isfinite(stale_threshold_ms) ||
       stale_threshold_ms < 0.0) {
@@ -863,12 +865,21 @@ FusionSnapshot ComputeMultiCameraFusion(
       }
     }
 
+    const bool is_quarantined = (in.pre_exclude_reason == "quarantined");
+    if (is_quarantined) {
+      out.quarantined_cameras.push_back(in.name);
+      out.quarantined_camera_keys.push_back(in.stable_key);
+    }
+
     if (!in.enabled) {
       snap.included_in_fusion = false;
       snap.exclude_reason = "disabled";
     } else if (in.fault_active) {
       snap.included_in_fusion = false;
       snap.exclude_reason = "camera_fault";
+    } else if (is_quarantined) {
+      snap.included_in_fusion = false;
+      snap.exclude_reason = "quarantined";
     } else if (!ext_valid) {
       snap.included_in_fusion = false;
       snap.exclude_reason = "invalid_extrinsics";
@@ -1466,6 +1477,8 @@ nlohmann::json ToJson(const FusionSnapshot& f) {
       {"cov_xy_m2", f.cov_xy_m2},
       {"contributing_cameras", f.contributing_cameras},
       {"contributing_camera_keys", f.contributing_camera_keys},
+      {"quarantined_cameras", f.quarantined_cameras},
+      {"quarantined_camera_keys", f.quarantined_camera_keys},
       {"per_camera_poses", std::move(per_cam)},
       {"max_disagreement_m", f.max_disagreement_m},
       {"max_disagreement_deg", f.max_disagreement_deg},

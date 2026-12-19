@@ -390,6 +390,8 @@ class AVFoundationCameraSource final : public CameraSource {
     ControlReadback rb;
     rb.requested = requested_controls_;
     rb.actual = actual_controls_;
+    rb.actual.blur_capped_ae = requested_controls_.blur_capped_ae;
+    rb.actual.max_auto_exposure_ms = requested_controls_.max_auto_exposure_ms;
 
     if (!requested_controls_.auto_exposure) {
       if (!capabilities_.manual_exposure_supported) {

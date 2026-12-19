@@ -1410,7 +1410,7 @@ export const MatchPlaybackView = memo(function MatchPlaybackView({
                 const isSelected = selectedMatch?.match_id === m.match_id;
                 const badge = formatMatchStatusBadge(m.status);
                 const eventPills = MATCH_EVENT_DESCRIPTORS.filter(
-                  (d) => m.event_counts[d.kind] > 0,
+                  (d) => (m.event_counts[d.kind] ?? 0) > 0,
                 );
                 return (
                   <li key={m.match_id}>
@@ -1441,7 +1441,7 @@ export const MatchPlaybackView = memo(function MatchPlaybackView({
                               key={ev.kind}
                               className={`match-event-count match-event-count-${ev.severity} mono`}
                             >
-                              {ev.shortLabel} {m.event_counts[ev.kind]}
+                              {ev.shortLabel} {m.event_counts[ev.kind] ?? 0}
                             </span>
                           ))}
                         </div>
@@ -1931,7 +1931,7 @@ export const MatchPlaybackView = memo(function MatchPlaybackView({
                     const count =
                       selectedSamples.length > 0
                         ? selectedSamples.filter((s) => s.events.includes(desc.kind)).length
-                        : selectedMatch.event_counts[desc.kind];
+                        : (selectedMatch.event_counts[desc.kind] ?? 0);
                     return (
                       <button
                         key={desc.kind}

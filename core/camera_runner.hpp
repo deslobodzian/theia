@@ -173,6 +173,7 @@ class CameraRunner {
   void SetOnDimensionChange(DimensionChangeCallback callback);
   void SetOnConnectionEvent(ConnectionEventCallback callback);
   void SetPipelineCameraName(std::string name);
+  void ResetBlurCappedExposure();
 
   // Grace, stall, and telemetry snapshots.
   bool IsStarting() const;

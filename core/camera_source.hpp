@@ -27,6 +27,16 @@ inline constexpr double kDefaultMaxGain = 100.0;
 // unsupported by the OS camera driver.
 inline constexpr double kDefaultFallbackExposureMs = 16.6;
 
+// Motion-blur-capped venue auto-exposure bounds (milliseconds).
+inline constexpr double kMinBlurCappedMaxExposureMs = 0.2;
+inline constexpr double kMaxBlurCappedMaxExposureMs = 20.0;
+inline constexpr double kDefaultBlurCappedMaxExposureMs = 2.5;
+
+constexpr bool IsValidBlurCappedMaxExposureMs(double ms) noexcept {
+  return std::isfinite(ms) && ms >= kMinBlurCappedMaxExposureMs &&
+         ms <= kMaxBlurCappedMaxExposureMs;
+}
+
 // Mode-negotiation and UVC/V4L2 control readback tolerances shared between
 // macOS AVFoundation and Linux V4L2 capture backends.
 inline constexpr double kModeFpsMismatchTolerance = 1.0;
@@ -57,6 +67,8 @@ struct CameraControls {
   double gain{0.0};
   bool auto_exposure{false};
   bool auto_gain{true};
+  bool blur_capped_ae{false};
+  double max_auto_exposure_ms{kDefaultBlurCappedMaxExposureMs};
 
   constexpr auto operator<=>(const CameraControls&) const = default;
   constexpr bool operator==(const CameraControls&) const = default;

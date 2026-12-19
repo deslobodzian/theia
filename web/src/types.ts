@@ -62,6 +62,11 @@ export const THUMB_STALE_THRESHOLD_MS = 2000; // Max browser WS receive gap for 
 export const UNKNOWN_FRAME_AGE_MS = 1000; // Fail-closed fallback age (> STALE_FRAME_THRESHOLD_MS) when omitted
 export const MIN_LATENCY_OFFSET_MS = -500; // Symmetric manual latency calibration lower bound (<= 0.5 s)
 export const MAX_LATENCY_OFFSET_MS = 500; // Symmetric manual latency calibration upper bound (<= 0.5 s)
+// Motion-blur-capped venue auto-exposure bounds (matches core/camera_source.hpp).
+export const MIN_BLUR_CAPPED_MAX_EXPOSURE_MS = 0.2;
+export const MAX_BLUR_CAPPED_MAX_EXPOSURE_MS = 20.0;
+export const DEFAULT_BLUR_CAPPED_MAX_EXPOSURE_MS = 2.5;
+export const BLUR_CAPPED_EXPOSURE_STEP_MS = 0.1;
 export const MS_PER_S = 1000;
 export const US_PER_MS = 1000;
 
@@ -296,6 +301,8 @@ export interface SystemHealth {
   rebooted_recently: boolean;
   thermal_state: ThermalState;
   cpu_pct: number;
+  process_cpu_pct?: number;
+  load_avg_1m?: number;
   memory_mb: number;
 }
 
@@ -752,6 +759,8 @@ export interface CameraControls {
   exposure_ms: number;
   auto_gain: boolean;
   gain: number;
+  blur_capped_ae?: boolean;
+  max_auto_exposure_ms?: number;
 }
 
 export interface ControlCapabilities {
@@ -988,6 +997,44 @@ export interface DetectorSettings {
   max_reproj_error_px?: number;
 }
 
+export interface LatencyCalibrationStatus {
+  active: boolean;
+  sample_count: number;
+  gyro_sample_count: number;
+  elapsed_s: number;
+}
+
+export interface LatencyCalibrationStartResponse {
+  ok: boolean;
+  stable_key: string;
+  active: boolean;
+  sample_count: number;
+}
+
+export interface LatencyCalibrationFinishResponse {
+  ok: boolean;
+  stable_key?: string;
+  solved_latency_offset_ms?: number;
+  delta_latency_ms?: number;
+  r_squared?: number;
+  peak_omega_deg_s?: number;
+  sample_count?: number;
+  applied?: boolean;
+  error?: string;
+}
+
+export interface LatencyCalibrationCancelResponse {
+  ok: boolean;
+  stable_key: string;
+  active: boolean;
+}
+
+export interface QuarantineClearResponse {
+  ok: boolean;
+  stable_key: string;
+  quarantined: boolean;
+}
+
 export interface CameraState {
   stable_key: string;
   camera_id: number;
@@ -997,6 +1044,11 @@ export interface CameraState {
   hardware_id?: string;
   enabled: boolean;
   persisted_offline?: boolean;
+  quarantined?: boolean;
+  quarantine_reason?: string;
+  quarantine_residual_m?: number;
+  quarantine_residual_deg?: number;
+  latency_calibration?: LatencyCalibrationStatus;
   status: CameraStatus;
   os_fault: CameraOsFault;
   fault_message: string;
@@ -1065,6 +1117,8 @@ export interface FusionState {
   cov_xy_m2?: number;
   contributing_cameras: string[];
   contributing_camera_keys: string[];
+  quarantined_cameras?: string[];
+  quarantined_camera_keys?: string[];
   per_camera_poses: PerCameraPose[];
   max_disagreement_m: number;
   max_disagreement_deg: number;
@@ -1357,6 +1411,7 @@ export interface MatchEventCounts {
   single_tag_rejected: number;
   disagreement: number;
   pose_lost: number;
+  camera_quarantined?: number;
 }
 
 export interface MatchTrackManifest {
@@ -1555,6 +1610,7 @@ export interface AppSnapshot {
   /** Robot-driven simulation requested, independent of NT4 pose availability. */
   sim_mode?: boolean;
   replay_mode?: boolean;
+  stream_shed_for_fms?: boolean;
   match_lock: boolean;
   match_lock_unlock_requires_token?: boolean;
   unsaved_changes: boolean;
@@ -2529,6 +2585,10 @@ export function normalizeMatchManifest(raw: unknown): MatchManifest | null {
       ),
       disagreement: Math.max(0, Math.trunc(finiteNumberOr(rawEvents.disagreement, 0))),
       pose_lost: Math.max(0, Math.trunc(finiteNumberOr(rawEvents.pose_lost, 0))),
+      camera_quarantined: Math.max(
+        0,
+        Math.trunc(finiteNumberOr(rawEvents.camera_quarantined, 0)),
+      ),
     },
     tracks,
   };
@@ -3015,7 +3075,10 @@ export function normalizeDetectorSettings(raw: unknown): DetectorSettings {
     quad_sigma: clampQuadSigmaPx(finiteNumberOr(d.quad_sigma, MIN_QUAD_SIGMA_PX)),
     cpu_threads: clampCpuThreads(finiteNumberOr(d.cpu_threads, DEFAULT_CPU_THREADS)),
     refine_edges: typeof d.refine_edges === 'boolean' ? d.refine_edges : true,
-    refine_photometric_interior: Boolean(d.refine_photometric_interior),
+    refine_photometric_interior:
+      typeof d.refine_photometric_interior === 'boolean'
+        ? d.refine_photometric_interior
+        : true,
     allow_contiguous_3bit: Boolean(d.allow_contiguous_3bit),
     max_hamming: clampMaxHamming(finiteNumberOr(d.max_hamming, DEFAULT_MAX_HAMMING)),
     min_decision_margin: clampDecisionMargin(
@@ -3076,10 +3139,50 @@ export function normalizeCameraState(cam: CameraState): CameraState {
         : undefined;
   const hardwareId =
     typeof cam.hardware_id === 'string' ? cam.hardware_id : undefined;
+  const quarantined =
+    typeof cam.quarantined === 'boolean' ? cam.quarantined : undefined;
+  const quarantineReason =
+    typeof cam.quarantine_reason === 'string' ? cam.quarantine_reason : undefined;
+  const quarantineResidualM =
+    typeof cam.quarantine_residual_m === 'number' &&
+    Number.isFinite(cam.quarantine_residual_m)
+      ? cam.quarantine_residual_m
+      : undefined;
+  const quarantineResidualDeg =
+    typeof cam.quarantine_residual_deg === 'number' &&
+    Number.isFinite(cam.quarantine_residual_deg)
+      ? cam.quarantine_residual_deg
+      : undefined;
+  const rawLatCal = cam.latency_calibration;
+  const latencyCalibration: LatencyCalibrationStatus | undefined = isPlainObject(rawLatCal)
+    ? {
+        active: Boolean(rawLatCal.active),
+        sample_count: Math.max(
+          0,
+          Math.trunc(finiteNumberOr(rawLatCal.sample_count, 0)),
+        ),
+        gyro_sample_count: Math.max(
+          0,
+          Math.trunc(finiteNumberOr(rawLatCal.gyro_sample_count, 0)),
+        ),
+        elapsed_s: Math.max(0, finiteNumberOr(rawLatCal.elapsed_s, 0)),
+      }
+    : undefined;
 
   return {
     ...cam,
     ...(hardwareId !== undefined ? {hardware_id: hardwareId} : {}),
+    ...(quarantined !== undefined ? {quarantined} : {}),
+    ...(quarantineReason !== undefined ? {quarantine_reason: quarantineReason} : {}),
+    ...(quarantineResidualM !== undefined
+      ? {quarantine_residual_m: quarantineResidualM}
+      : {}),
+    ...(quarantineResidualDeg !== undefined
+      ? {quarantine_residual_deg: quarantineResidualDeg}
+      : {}),
+    ...(latencyCalibration !== undefined
+      ? {latency_calibration: latencyCalibration}
+      : {}),
     enabled,
     os_fault: osFault,
     frame_age_ms: frameAgeMs,

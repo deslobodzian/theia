@@ -720,6 +720,8 @@ nlohmann::json CameraControlsToJson(const CameraControls& controls) {
       {"gain", controls.gain},
       {"auto_exposure", controls.auto_exposure},
       {"auto_gain", controls.auto_gain},
+      {"blur_capped_ae", controls.blur_capped_ae},
+      {"max_auto_exposure_ms", controls.max_auto_exposure_ms},
   };
 }
 
@@ -758,6 +760,30 @@ bool CameraControlsFromJson(const nlohmann::json& j, CameraControls* out,
       return false;
     }
     c.auto_gain = j["auto_gain"].get<bool>();
+  }
+  if (j.contains("blur_capped_ae")) {
+    if (!j["blur_capped_ae"].is_boolean()) {
+      if (error) *error = "controls.blur_capped_ae must be boolean";
+      return false;
+    }
+    c.blur_capped_ae = j["blur_capped_ae"].get<bool>();
+  }
+  if (j.contains("max_auto_exposure_ms")) {
+    if (!IsFiniteNumber(j["max_auto_exposure_ms"], &c.max_auto_exposure_ms) ||
+        !IsValidBlurCappedMaxExposureMs(c.max_auto_exposure_ms)) {
+      if (error) {
+        *error = "controls.max_auto_exposure_ms must be in [0.2, 20.0]";
+      }
+      return false;
+    }
+  }
+  if (c.blur_capped_ae) {
+    // Enforce hardware manual mode and immediately cap exposure to the
+    // motion-blur shutter ceiling so SetControls() never commands above it.
+    c.auto_exposure = false;
+    c.auto_gain = false;
+    c.exposure_ms = std::clamp(c.exposure_ms, kMinBlurCappedMaxExposureMs,
+                               c.max_auto_exposure_ms);
   }
   *out = c;
   return true;
@@ -2573,6 +2599,32 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
                 warn("cameras[" + key +
                      "].controls.auto_gain must be boolean; reset");
               }
+            }
+            if (jctl.contains("blur_capped_ae")) {
+              if (jctl["blur_capped_ae"].is_boolean()) {
+                entry.controls.blur_capped_ae =
+                    jctl["blur_capped_ae"].get<bool>();
+              } else {
+                warn("cameras[" + key +
+                     "].controls.blur_capped_ae must be boolean; reset");
+              }
+            }
+            if (jctl.contains("max_auto_exposure_ms")) {
+              double v = 0.0;
+              if (IsFiniteNumber(jctl["max_auto_exposure_ms"], &v) &&
+                  IsValidBlurCappedMaxExposureMs(v)) {
+                entry.controls.max_auto_exposure_ms = v;
+              } else {
+                warn("cameras[" + key +
+                     "].controls.max_auto_exposure_ms out of range; reset to default");
+              }
+            }
+            if (entry.controls.blur_capped_ae) {
+              entry.controls.auto_exposure = false;
+              entry.controls.auto_gain = false;
+              entry.controls.exposure_ms = std::clamp(
+                  entry.controls.exposure_ms, kMinBlurCappedMaxExposureMs,
+                  entry.controls.max_auto_exposure_ms);
             }
           }
         }

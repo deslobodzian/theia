@@ -153,7 +153,8 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
   void SetCameraHealthSets(
       std::vector<std::string> invalid_extrinsics_cameras,
       std::vector<std::string> stage_faulted_cameras,
-      std::vector<std::string> healthy_cameras);
+      std::vector<std::string> healthy_cameras,
+      std::vector<std::string> quarantined_cameras = {});
   // Sends NT4 unpublish for all topics belonging to a renamed/disabled camera.
   void UnpublishCamera(std::string_view camera_name_or_slug);
 
@@ -255,12 +256,14 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
   std::set<std::string> invalid_extrinsics_cameras_;
   std::set<std::string> stage_faulted_cameras_;
   std::set<std::string> valid_extrinsics_cameras_;
+  std::set<std::string> quarantined_cameras_;
   bool camera_health_sets_known_{false};
   bool last_overall_healthy_{true};
   std::string last_overall_error_;
   std::string last_layout_name_;
   std::string last_layout_version_;
   std::string last_layout_hash_;
+  std::vector<std::string> last_quarantined_cameras_;
   int64_t fused_heartbeat_{0};
   std::unordered_map<std::string, int64_t> camera_heartbeats_;
 

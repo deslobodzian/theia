@@ -2,7 +2,11 @@ import {memo, useEffect, useId, useMemo, useState, type FormEvent} from 'react';
 import {
   BANDWIDTH_FAULT_RATIO,
   BANDWIDTH_WARN_RATIO,
+  BLUR_CAPPED_EXPOSURE_STEP_MS,
+  DEFAULT_BLUR_CAPPED_MAX_EXPOSURE_MS,
+  MAX_BLUR_CAPPED_MAX_EXPOSURE_MS,
   MAX_LATENCY_OFFSET_MS,
+  MIN_BLUR_CAPPED_MAX_EXPOSURE_MS,
   MIN_LATENCY_OFFSET_MS,
   resolveCapabilityBounds,
   type CameraConfigPatch,
@@ -68,6 +72,8 @@ export const CaptureStreamTab = memo(function CaptureStreamTab({
 }: CaptureStreamTabProps) {
   const nameId = useId();
   const modeId = useId();
+  const blurCappedId = useId();
+  const blurCappedCeilingId = useId();
   const autoExpId = useId();
   const expId = useId();
   const autoGainId = useId();
@@ -193,6 +199,18 @@ export const CaptureStreamTab = memo(function CaptureStreamTab({
     camera.negotiated_mode.format !== camera.requested_mode.format;
 
   const modeHasIssue = resMismatch || fpsMismatch || fmtMismatch;
+  const blurCappedAe = Boolean(camera.requested_controls.blur_capped_ae);
+  const currentMaxAutoExpMs =
+    typeof camera.requested_controls.max_auto_exposure_ms === 'number' &&
+    Number.isFinite(camera.requested_controls.max_auto_exposure_ms)
+      ? Math.min(
+          MAX_BLUR_CAPPED_MAX_EXPOSURE_MS,
+          Math.max(
+            MIN_BLUR_CAPPED_MAX_EXPOSURE_MS,
+            camera.requested_controls.max_auto_exposure_ms,
+          ),
+        )
+      : DEFAULT_BLUR_CAPPED_MAX_EXPOSURE_MS;
 
   return (
     <div className="tabpanel-inner">
@@ -217,12 +235,84 @@ export const CaptureStreamTab = memo(function CaptureStreamTab({
           </div>
         ) : (
           <div className="stack-sm">
+            <label className="check-label" htmlFor={blurCappedId}>
+              <input
+                id={blurCappedId}
+                name="blur_capped_ae"
+                type="checkbox"
+                checked={blurCappedAe}
+                disabled={disabled || busy}
+                onChange={(e) => {
+                  const enabled = e.target.checked;
+                  void runPatch({
+                    controls: enabled
+                      ? {
+                          blur_capped_ae: true,
+                          auto_exposure: false,
+                          auto_gain: false,
+                          max_auto_exposure_ms: currentMaxAutoExpMs,
+                        }
+                      : {blur_capped_ae: false},
+                  });
+                }}
+              />
+              <span>Blur-Capped Auto-Exposure</span>
+              <span
+                className="label-help-tip"
+                title="Software venue auto-exposure that holds shutter time at or below your motion-blur ceiling and ramps sensor gain in darker arenas."
+                aria-label="Software venue auto-exposure that holds shutter time at or below your motion-blur ceiling and ramps sensor gain in darker arenas."
+              >
+                ?
+              </span>
+            </label>
+            {blurCappedAe && (
+              <div className="stack-sm blur-capped-box">
+                <span className="field-hint">
+                  Holds exposure &le; ceiling, ramps gain if darker. Raw hardware auto-exposure and auto-gain are disabled while active.
+                </span>
+                <CommittedRangeSlider
+                  id={blurCappedCeilingId}
+                  name="max_auto_exposure_ms"
+                  label="Max Shutter Ceiling (ms)"
+                  helpTip={`Upper exposure cap (${MIN_BLUR_CAPPED_MAX_EXPOSURE_MS.toFixed(1)}–${MAX_BLUR_CAPPED_MAX_EXPOSURE_MS.toFixed(1)} ms). Default ${DEFAULT_BLUR_CAPPED_MAX_EXPOSURE_MS.toFixed(1)} ms keeps AprilTags sharp while spinning.`}
+                  hint={`${MIN_BLUR_CAPPED_MAX_EXPOSURE_MS.toFixed(1)}–${MAX_BLUR_CAPPED_MAX_EXPOSURE_MS.toFixed(1)} ms · default ${DEFAULT_BLUR_CAPPED_MAX_EXPOSURE_MS.toFixed(1)} ms`}
+                  min={MIN_BLUR_CAPPED_MAX_EXPOSURE_MS}
+                  max={MAX_BLUR_CAPPED_MAX_EXPOSURE_MS}
+                  step={BLUR_CAPPED_EXPOSURE_STEP_MS}
+                  value={currentMaxAutoExpMs}
+                  resetKey={camera.stable_key}
+                  normalize={(v) =>
+                    Math.min(
+                      MAX_BLUR_CAPPED_MAX_EXPOSURE_MS,
+                      Math.max(
+                        MIN_BLUR_CAPPED_MAX_EXPOSURE_MS,
+                        Math.round(v / BLUR_CAPPED_EXPOSURE_STEP_MS) *
+                          BLUR_CAPPED_EXPOSURE_STEP_MS,
+                      ),
+                    )
+                  }
+                  formatValue={(v) => `${v.toFixed(1)} ms`}
+                  disabled={disabled}
+                  onCommit={(val) =>
+                    runPatch({
+                      controls: {
+                        blur_capped_ae: true,
+                        auto_exposure: false,
+                        auto_gain: false,
+                        max_auto_exposure_ms: val,
+                      },
+                    })
+                  }
+                />
+              </div>
+            )}
+
             <label className="check-label" htmlFor={autoExpId}>
               <input
                 id={autoExpId}
                 type="checkbox"
-                checked={camera.requested_controls.auto_exposure}
-                disabled={disabled || busy}
+                checked={!blurCappedAe && camera.requested_controls.auto_exposure}
+                disabled={disabled || busy || blurCappedAe}
                 onChange={(e) =>
                   void runPatch({
                     controls: {auto_exposure: e.target.checked},
@@ -239,7 +329,7 @@ export const CaptureStreamTab = memo(function CaptureStreamTab({
               </span>
             </label>
 
-            {!camera.requested_controls.auto_exposure && (
+            {!blurCappedAe && !camera.requested_controls.auto_exposure && (
               <CommittedRangeSlider
                 id={expId}
                 label="Manual Exposure"
@@ -273,8 +363,8 @@ export const CaptureStreamTab = memo(function CaptureStreamTab({
               <input
                 id={autoGainId}
                 type="checkbox"
-                checked={camera.requested_controls.auto_gain}
-                disabled={disabled || busy}
+                checked={!blurCappedAe && camera.requested_controls.auto_gain}
+                disabled={disabled || busy || blurCappedAe}
                 onChange={(e) =>
                   void runPatch({
                     controls: {auto_gain: e.target.checked},
@@ -283,7 +373,7 @@ export const CaptureStreamTab = memo(function CaptureStreamTab({
               />
               <span>Auto Sensor Gain</span>
             </label>
-            {!camera.requested_controls.auto_gain && (
+            {!blurCappedAe && !camera.requested_controls.auto_gain && (
               <CommittedRangeSlider
                 id={gainId}
                 label="Manual Gain"
@@ -320,9 +410,11 @@ export const CaptureStreamTab = memo(function CaptureStreamTab({
             <tr className={camera.exposure_ignored ? 'readback-mismatch' : undefined}>
               <td>Exposure</td>
               <td className="mono">
-                {camera.requested_controls.auto_exposure
-                  ? 'Auto'
-                  : `${camera.requested_controls.exposure_ms.toFixed(1)} ms`}
+                {blurCappedAe
+                  ? `Cap ≤ ${currentMaxAutoExpMs.toFixed(1)} ms`
+                  : camera.requested_controls.auto_exposure
+                    ? 'Auto'
+                    : `${camera.requested_controls.exposure_ms.toFixed(1)} ms`}
               </td>
               <td className="mono">
                 {camera.actual_controls.auto_exposure
@@ -334,9 +426,11 @@ export const CaptureStreamTab = memo(function CaptureStreamTab({
             <tr className={camera.gain_ignored ? 'readback-mismatch' : undefined}>
               <td>Gain</td>
               <td className="mono">
-                {camera.requested_controls.auto_gain
-                  ? 'Auto'
-                  : `${gainStep < 1 ? camera.requested_controls.gain.toFixed(1) : Math.round(camera.requested_controls.gain)}`}
+                {blurCappedAe
+                  ? 'Blur-Capped'
+                  : camera.requested_controls.auto_gain
+                    ? 'Auto'
+                    : `${gainStep < 1 ? camera.requested_controls.gain.toFixed(1) : Math.round(camera.requested_controls.gain)}`}
               </td>
               <td className="mono">
                 {camera.actual_controls.auto_gain

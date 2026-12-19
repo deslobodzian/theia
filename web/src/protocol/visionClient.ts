@@ -33,6 +33,9 @@ import {
   type FusionConfigPatch,
   type FusionState,
   type ImportCalibrationResponse,
+  type LatencyCalibrationCancelResponse,
+  type LatencyCalibrationFinishResponse,
+  type LatencyCalibrationStartResponse,
   type MatchDeleteResponse,
   type MatchListResponse,
   type MatchManifest,
@@ -43,6 +46,7 @@ import {
   type MlCapabilities,
   type MlModelUploadResponse,
   type Nt4ConfigPatch,
+  type QuarantineClearResponse,
   type RecordedEntry,
   type SlamCloudData,
   type SlamGridData,
@@ -62,6 +66,7 @@ const HTTP_STATUS_BAD_REQUEST = 400;
 const HTTP_STATUS_FORBIDDEN = 403;
 const HTTP_STATUS_NOT_FOUND = 404;
 const HTTP_STATUS_PAYLOAD_TOO_LARGE = 413;
+const HTTP_STATUS_UNPROCESSABLE = 422;
 const HTTP_STATUS_LOCKED = 423;
 
 // Default WebSocket reconnect, polling, and silence watchdog timers.
@@ -119,6 +124,13 @@ export interface VisionTransport {
     patch: CameraConfigPatch,
   ): Promise<AppSnapshot>;
   identifyCamera(stableKey: string): Promise<AppSnapshot>;
+  clearCameraQuarantine?(stableKey: string): Promise<QuarantineClearResponse>;
+  startLatencyCalibration?(stableKey: string): Promise<LatencyCalibrationStartResponse>;
+  finishLatencyCalibration?(
+    stableKey: string,
+    apply: boolean,
+  ): Promise<LatencyCalibrationFinishResponse>;
+  cancelLatencyCalibration?(stableKey: string): Promise<LatencyCalibrationCancelResponse>;
   copyCameraSettings(
     targetKey: string,
     request: CopyFromCameraRequest,
@@ -678,6 +690,128 @@ export class LiveVisionTransport implements VisionTransport {
     );
     this.callbacks?.onSnapshot(snap);
     return snap;
+  }
+
+  async clearCameraQuarantine(stableKey: string): Promise<QuarantineClearResponse> {
+    const res = await this.requestJson<QuarantineClearResponse>(
+      'POST',
+      this.camPath(stableKey, '/quarantine/clear'),
+      {},
+    );
+    try {
+      await this.refreshState();
+    } catch {
+      // Snapshot refresh is best-effort after quarantine clear succeeds.
+    }
+    return res;
+  }
+
+  async startLatencyCalibration(
+    stableKey: string,
+  ): Promise<LatencyCalibrationStartResponse> {
+    const res = await this.requestJson<LatencyCalibrationStartResponse>(
+      'POST',
+      this.camPath(stableKey, '/latency-calibration/start'),
+      {},
+    );
+    try {
+      await this.refreshState();
+    } catch {
+      // Best-effort refresh so latency_calibration.active updates immediately.
+    }
+    return res;
+  }
+
+  async finishLatencyCalibration(
+    stableKey: string,
+    apply: boolean,
+  ): Promise<LatencyCalibrationFinishResponse> {
+    const url = `${this.httpBaseUrl}${this.camPath(stableKey, '/latency-calibration/finish')}`;
+    const controller =
+      typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId =
+      controller && this.requestTimeoutMs > 0
+        ? globalThis.setTimeout(() => controller.abort(), this.requestTimeoutMs)
+        : null;
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method: 'POST',
+        cache: 'no-store',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({apply}),
+        ...(controller ? {signal: controller.signal} : {}),
+      });
+    } catch (err) {
+      const isTimeout = err instanceof Error && err.name === 'AbortError';
+      const msg = isTimeout
+        ? `Vision server request timed out after ${this.requestTimeoutMs} ms`
+        : err instanceof Error
+          ? `Vision server unreachable: ${err.message}`
+          : 'Vision server unreachable';
+      throw new TransportError(0, msg, false);
+    } finally {
+      if (timeoutId !== null) {
+        globalThis.clearTimeout(timeoutId);
+      }
+    }
+
+    if (res.status === HTTP_STATUS_UNPROCESSABLE) {
+      let body: Partial<LatencyCalibrationFinishResponse> = {};
+      try {
+        body = (await res.json()) as Partial<LatencyCalibrationFinishResponse>;
+      } catch {
+        // Non-JSON 422 body
+      }
+      try {
+        await this.refreshState();
+      } catch {
+        // Best-effort refresh
+      }
+      return {
+        ok: false,
+        stable_key: body.stable_key ?? stableKey,
+        error:
+          typeof body.error === 'string' && body.error
+            ? body.error
+            : 'Spin test did not meet calibration quality requirements.',
+        ...(typeof body.sample_count === 'number'
+          ? {sample_count: body.sample_count}
+          : {}),
+        ...(typeof body.peak_omega_deg_s === 'number'
+          ? {peak_omega_deg_s: body.peak_omega_deg_s}
+          : {}),
+        ...(typeof body.r_squared === 'number' ? {r_squared: body.r_squared} : {}),
+      };
+    }
+
+    if (!res.ok) {
+      throw await this.parseHttpError(res);
+    }
+
+    const parsed = (await res.json()) as LatencyCalibrationFinishResponse;
+    try {
+      await this.refreshState();
+    } catch {
+      // Best-effort refresh so updated latency_offset_ms and active=false appear immediately.
+    }
+    return parsed;
+  }
+
+  async cancelLatencyCalibration(
+    stableKey: string,
+  ): Promise<LatencyCalibrationCancelResponse> {
+    const res = await this.requestJson<LatencyCalibrationCancelResponse>(
+      'POST',
+      this.camPath(stableKey, '/latency-calibration/cancel'),
+      {},
+    );
+    try {
+      await this.refreshState();
+    } catch {
+      // Best-effort refresh so latency_calibration.active flips back to false.
+    }
+    return res;
   }
 
   async copyCameraSettings(

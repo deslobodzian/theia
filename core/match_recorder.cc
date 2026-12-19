@@ -108,6 +108,7 @@ nlohmann::json MatchEventCounts::ToJson() const {
       {"single_tag_rejected", single_tag_rejected},
       {"disagreement", disagreement},
       {"pose_lost", pose_lost},
+      {"camera_quarantined", camera_quarantined},
   };
 }
 
@@ -124,6 +125,7 @@ MatchEventCounts MatchEventCounts::FromJson(const nlohmann::json& j) {
   read_u64("single_tag_rejected", &c.single_tag_rejected);
   read_u64("disagreement", &c.disagreement);
   read_u64("pose_lost", &c.pose_lost);
+  read_u64("camera_quarantined", &c.camera_quarantined);
   return c;
 }
 
@@ -1869,6 +1871,8 @@ void MatchVideoRecorder::HandleTelemetryOnWorker(const PendingTelemetry& item) {
   // Detect discrete rising-edge diagnostic events.
   bool cur_high_amb = false;
   bool cur_single_rej = false;
+  std::set<std::string> cur_quarantined_keys;
+  bool newly_quarantined = false;
   for (const auto& cam : item.snapshot.cameras) {
     if (cam.pose_trust == "high_ambiguity" || cam.high_ambiguity_warning) {
       cur_high_amb = true;
@@ -1876,32 +1880,59 @@ void MatchVideoRecorder::HandleTelemetryOnWorker(const PendingTelemetry& item) {
     if (cam.pose_trust == "single_tag_rejected") {
       cur_single_rej = true;
     }
+    if (cam.quarantined) {
+      const std::string qkey = !cam.key.empty() ? cam.key : cam.name;
+      if (sess.prev_quarantined_keys.find(qkey) ==
+          sess.prev_quarantined_keys.end()) {
+        newly_quarantined = true;
+      }
+      cur_quarantined_keys.insert(qkey);
+    }
   }
   const bool cur_disagree = item.snapshot.fusion.disagreement_alert;
   const bool cur_fusion_valid = item.snapshot.fusion.valid;
 
   std::vector<std::string> events;
+  auto push_counted_event = [&](const std::string& ev) {
+    if (ev.empty()) return;
+    if (std::find(events.begin(), events.end(), ev) != events.end()) return;
+    events.push_back(ev);
+    if (ev == "high_ambiguity") {
+      sess.manifest.event_counts.high_ambiguity += 1;
+    } else if (ev == "single_tag_rejected") {
+      sess.manifest.event_counts.single_tag_rejected += 1;
+    } else if (ev == "disagreement") {
+      sess.manifest.event_counts.disagreement += 1;
+    } else if (ev == "pose_lost") {
+      sess.manifest.event_counts.pose_lost += 1;
+    } else if (ev == "camera_quarantined") {
+      sess.manifest.event_counts.camera_quarantined += 1;
+    }
+  };
   if (cur_high_amb && !sess.prev_high_ambiguity) {
-    events.emplace_back("high_ambiguity");
-    sess.manifest.event_counts.high_ambiguity += 1;
+    push_counted_event("high_ambiguity");
   }
   if (cur_single_rej && !sess.prev_single_tag_rejected) {
-    events.emplace_back("single_tag_rejected");
-    sess.manifest.event_counts.single_tag_rejected += 1;
+    push_counted_event("single_tag_rejected");
   }
   if (cur_disagree && !sess.prev_disagreement) {
-    events.emplace_back("disagreement");
-    sess.manifest.event_counts.disagreement += 1;
+    push_counted_event("disagreement");
   }
   if (sess.prev_fusion_valid && !cur_fusion_valid) {
-    events.emplace_back("pose_lost");
-    sess.manifest.event_counts.pose_lost += 1;
+    push_counted_event("pose_lost");
+  }
+  if (newly_quarantined) {
+    push_counted_event("camera_quarantined");
+  }
+  for (const auto& extra : item.snapshot.extra_events) {
+    push_counted_event(extra);
   }
 
   sess.prev_high_ambiguity = cur_high_amb;
   sess.prev_single_tag_rejected = cur_single_rej;
   sess.prev_disagreement = cur_disagree;
   sess.prev_fusion_valid = cur_fusion_valid;
+  sess.prev_quarantined_keys = std::move(cur_quarantined_keys);
 
   const int64_t tel_interval_ns = static_cast<int64_t>(
       std::llround(kMatchTelemetryIntervalS * static_cast<double>(kNsPerS)));
@@ -1928,6 +1959,7 @@ void MatchVideoRecorder::HandleTelemetryOnWorker(const PendingTelemetry& item) {
           {"reproj_error_px", SafeFiniteDouble(cam.reproj_error_px)},
           {"fps", SafeFiniteDouble(cam.fps)},
           {"high_ambiguity_warning", cam.high_ambiguity_warning},
+          {"quarantined", cam.quarantined},
       });
     }
 

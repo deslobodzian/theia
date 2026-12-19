@@ -1182,4 +1182,126 @@ describe('LiveVisionTransport resilience', () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it('calls quarantine/clear and latency-calibration/{start,finish,cancel}, parsing 422 cleanly while propagating 423 Match Lock', async () => {
+    const origFetch = globalThis.fetch;
+    const calls: Array<{method: string; url: string; body: string}> = [];
+    let finishMode: 'ok' | 'unprocessable' | 'locked' = 'ok';
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const body = typeof init?.body === 'string' ? init.body : '';
+      calls.push({method, url, body});
+
+      if (url.endsWith('/api/state')) {
+        return new Response(JSON.stringify({cameras: [], match_lock: false}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json'},
+        });
+      }
+      if (url.endsWith('/quarantine/clear')) {
+        return new Response(
+          JSON.stringify({ok: true, stable_key: 'cam/1', quarantined: false}),
+          {status: 200, headers: {'Content-Type': 'application/json'}},
+        );
+      }
+      if (url.endsWith('/latency-calibration/start')) {
+        return new Response(
+          JSON.stringify({ok: true, stable_key: 'cam/1', active: true, sample_count: 0}),
+          {status: 200, headers: {'Content-Type': 'application/json'}},
+        );
+      }
+      if (url.endsWith('/latency-calibration/finish')) {
+        if (finishMode === 'locked') {
+          return new Response(
+            JSON.stringify({error: 'Match Lock active', match_lock: true}),
+            {status: 423, headers: {'Content-Type': 'application/json'}},
+          );
+        }
+        if (finishMode === 'unprocessable') {
+          return new Response(
+            JSON.stringify({
+              ok: false,
+              error: 'Peak spin rate 12 deg/s below 30 deg/s minimum',
+              sample_count: 25,
+              peak_omega_deg_s: 12.0,
+              r_squared: 0.31,
+            }),
+            {status: 422, headers: {'Content-Type': 'application/json'}},
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            stable_key: 'cam/1',
+            solved_latency_offset_ms: 28.5,
+            delta_latency_ms: 28.5,
+            r_squared: 0.94,
+            peak_omega_deg_s: 76.2,
+            sample_count: 48,
+            applied: true,
+          }),
+          {status: 200, headers: {'Content-Type': 'application/json'}},
+        );
+      }
+      if (url.endsWith('/latency-calibration/cancel')) {
+        return new Response(
+          JSON.stringify({ok: true, stable_key: 'cam/1', active: false}),
+          {status: 200, headers: {'Content-Type': 'application/json'}},
+        );
+      }
+      return new Response('{}', {status: 404});
+    }) as typeof fetch;
+
+    try {
+      const transport = new LiveVisionTransport({
+        httpBaseUrl: 'http://127.0.0.1:5805',
+        statePollMs: 0,
+        wsSilenceTimeoutMs: 0,
+      });
+
+      const q = await transport.clearCameraQuarantine('cam/1');
+      expect(q).toEqual({ok: true, stable_key: 'cam/1', quarantined: false});
+
+      const started = await transport.startLatencyCalibration('cam/1');
+      expect(started.active).toBe(true);
+
+      const solved = await transport.finishLatencyCalibration('cam/1', true);
+      expect(solved.ok).toBe(true);
+      expect(solved.solved_latency_offset_ms).toBeCloseTo(28.5);
+      expect(solved.applied).toBe(true);
+
+      // 422 returns structured failure object cleanly without throwing
+      finishMode = 'unprocessable';
+      const rejected = await transport.finishLatencyCalibration('cam/1', false);
+      expect(rejected.ok).toBe(false);
+      expect(rejected.error).toContain('30 deg/s');
+      expect(rejected.peak_omega_deg_s).toBeCloseTo(12.0);
+      expect(rejected.r_squared).toBeCloseTo(0.31);
+
+      // 423 Match Lock still throws TransportError
+      finishMode = 'locked';
+      await expect(
+        transport.finishLatencyCalibration('cam/1', true),
+      ).rejects.toMatchObject({name: 'TransportError', status: 423, locked: true});
+
+      const cancelled = await transport.cancelLatencyCalibration('cam/1');
+      expect(cancelled.active).toBe(false);
+
+      const apiUrls = calls
+        .filter((c) => !c.url.endsWith('/api/state'))
+        .map((c) => `${c.method} ${c.url} ${c.body}`);
+      expect(apiUrls).toEqual([
+        'POST http://127.0.0.1:5805/api/cameras/cam%2F1/quarantine/clear {}',
+        'POST http://127.0.0.1:5805/api/cameras/cam%2F1/latency-calibration/start {}',
+        'POST http://127.0.0.1:5805/api/cameras/cam%2F1/latency-calibration/finish {"apply":true}',
+        'POST http://127.0.0.1:5805/api/cameras/cam%2F1/latency-calibration/finish {"apply":false}',
+        'POST http://127.0.0.1:5805/api/cameras/cam%2F1/latency-calibration/finish {"apply":true}',
+        'POST http://127.0.0.1:5805/api/cameras/cam%2F1/latency-calibration/cancel {}',
+      ]);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

@@ -30,6 +30,8 @@
 #include "core/field_layout.hpp"
 #include "core/fms_state.hpp"
 #include "core/frame.hpp"
+#include "core/gyro_history.hpp"
+#include "core/latency_calibrator.hpp"
 #include "core/match_recorder.hpp"
 #include "core/model_catalog.hpp"
 #include "core/persistence.hpp"
@@ -39,6 +41,7 @@
 #include "core/slam_mapper.hpp"
 #include "core/system_health.hpp"
 #include "core/time.hpp"
+#include "server/camera_quarantine.hpp"
 #include "server/catalog_downloader.hpp"
 #include "server/field_mesh_store.hpp"
 #include "server/fusion_engine.hpp"
@@ -70,6 +73,21 @@ std::filesystem::path ResolveOutputPath(const std::filesystem::path& path);
 
 // Default persistent recordings directory (~/.config/frc-vision/recordings).
 std::filesystem::path DefaultRecordDir();
+
+// Ensures GPU_APRILTAGS_CACHE_DIR points to a persistent directory
+// ($HOME/.cache/frc-vision/metal, or <config_dir>/cache/metal when HOME is
+// unset) if not already set in the environment. Never overwrites an explicit
+// GPU_APRILTAGS_CACHE_DIR set by the user or tests.
+std::filesystem::path EnsurePersistentMetalCacheEnv(
+    const std::filesystem::path& config_path);
+
+// Returns true iff browser VIS2 video streaming should be shed during a real
+// FMS-attached enabled match (never triggers in local pit/shop practice or
+// disabled pre-match).
+constexpr bool ShouldShedBrowserVideoForFms(
+    const vision::FmsState& fms) noexcept {
+  return fms.fms_attached() && fms.enabled();
+}
 
 // RFC 6234 SHA-256 hex digest helpers.
 std::string Sha256Hex(const uint8_t* data, size_t len);
@@ -245,6 +263,15 @@ class VisionServer {
     bool persisted_offline{false};
     CameraConfigEntry config;
     CalibrationSession calibration_session;
+    struct LatencyCalibrationSession {
+      bool active{false};
+      int64_t started_ns{0};
+      double base_latency_offset_ms{0.0};
+      std::vector<vision::LatencyCalSample> vision_samples;
+      std::vector<vision::GyroYawSample> gyro_samples;
+      int64_t last_gyro_ts_ns{0};
+    };
+    LatencyCalibrationSession latency_cal;
     uint32_t demo_cal_step{0};
     uint64_t last_cal_capture_seq{0};
     int64_t last_image_cal_preview_ns{0};
@@ -265,6 +292,7 @@ class VisionServer {
     bool unhealthy_nt_published{false};
     uint64_t unhealthy_nt_pub_gen{0};
     std::atomic<uint64_t> healthy_nt_pub_gen{0};
+    std::atomic<bool> quarantined{false};
     bool has_slam_depth_seq{false};
     uint64_t last_slam_depth_seq{0};
     RollingBitrateTracker bitrate_tracker;
@@ -388,7 +416,8 @@ class VisionServer {
   // Strict lock hierarchy:
   //   http_workers_mu_ -> ws_mu_ -> match_lock_gate_mu_ -> rescan_mu_ ->
   //   config_save_mu_ -> fault_mu_ -> nt4_reconfig_mu_ -> nt4_health_mu_ ->
-  //   config_mu_ -> cam->mu -> CalibrationSession::mu_
+  //   config_mu_ -> cam->mu -> CalibrationSession::mu_ -> quarantine_mu_
+  // `quarantine_mu_` is a strict leaf mutex (never acquires another mutex).
   // `match_lock_gate_mu_` is acquired shared by mutating REST handlers and
   // exclusively by Match Lock toggles and full-config imports so Match Lock
   // cannot race with in-flight mutations, and is never held across socket I/O
@@ -404,9 +433,13 @@ class VisionServer {
   void SendMatchLocked(int fd) const;
   bool IsMatchLocked() const;
   VisionConfig BuildVisionConfigLocked() const;
-  nlohmann::json BuildCameraStateJson(CameraSlot* cam,
-                                      const FieldLayout& layout,
-                                      int64_t now_ns) const;
+  nlohmann::json BuildCameraStateJson(
+      CameraSlot* cam, const FieldLayout& layout, int64_t now_ns,
+      const CameraQuarantineState* quarantine_state = nullptr) const;
+  void ClearCameraQuarantine(const std::string& stable_key,
+                             const std::shared_ptr<CameraSlot>& cam = nullptr);
+  void RemoveCameraQuarantine(const std::string& stable_key);
+  void ClearAllCameraQuarantines();
   nlohmann::json BuildVis2MetadataJson(CameraSlot* cam,
                                        bool is_thumb,
                                        const FieldLayout& layout,
@@ -512,6 +545,9 @@ class VisionServer {
   mutable std::mutex fault_mu_;
   mutable std::mutex nt4_reconfig_mu_;
   mutable std::mutex nt4_health_mu_;
+  mutable std::mutex quarantine_mu_;
+  CameraQuarantineMonitor quarantine_monitor_;
+  std::atomic<uint64_t> quarantine_epoch_{0};
 
   mutable std::mutex config_mu_;
   std::vector<std::shared_ptr<CameraSlot>> cameras_;
@@ -541,6 +577,8 @@ class VisionServer {
   std::string active_fault_camera_;
   FaultBackup fault_backup_;
   FusionSnapshot latest_fusion_;
+  std::unordered_map<std::string, CameraQuarantineState>
+      latest_quarantine_states_;
   uint64_t fusion_revision_{0};
   RollingBitrateTracker fusion_bitrate_;
   ClockSyncSnapshot latest_clock_sync_;

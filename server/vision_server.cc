@@ -60,6 +60,7 @@ constexpr int kHttpStatusForbidden = 403;
 constexpr int kHttpStatusNotFound = 404;
 constexpr int kHttpStatusConflict = 409;
 constexpr int kHttpStatusPayloadTooLarge = 413;
+constexpr int kHttpStatusUnprocessableEntity = 422;
 constexpr int kHttpStatusLocked = 423;
 constexpr int kHttpStatusInternalError = 500;
 constexpr int kHttpStatusNotImplemented = 501;
@@ -69,6 +70,12 @@ constexpr int kHttpStatusServiceUnavailable = 503;
 constexpr int kMaxFrcTeamNumber = 25599;
 // Upper cap on manual calibration point submissions per /calibrate/capture call.
 constexpr size_t kMaxManualCalibrationPoints = 4096;
+// Bounds for transient spin-test latency calibration sample capture.
+constexpr size_t kMaxLatencyCalVisionSamples = 2000u;
+constexpr size_t kMaxLatencyCalGyroSamples = 4000u;
+// Include gyro samples up to 500 ms before latency-calibration start so the
+// earliest camera frames have bracketed gyro interpolation points.
+constexpr int64_t kLatencyCalGyroLeadWindowNs = 500LL * vision::kNsPerMs;
 
 // HTTP / WebSocket server concurrency, framing, and socket buffer limits.
 constexpr int kMaxConcurrentHttpWorkers = 32;
@@ -462,6 +469,8 @@ const char* StatusTextForCode(int status) noexcept {
       return "Conflict";
     case kHttpStatusPayloadTooLarge:
       return "Payload Too Large";
+    case kHttpStatusUnprocessableEntity:
+      return "Unprocessable Entity";
     case kHttpStatusLocked:
       return "Locked";
     case kHttpStatusInternalError:
@@ -2217,6 +2226,30 @@ std::filesystem::path DefaultRecordDir() {
   return std::filesystem::temp_directory_path() / "frc-vision-recordings";
 }
 
+std::filesystem::path EnsurePersistentMetalCacheEnv(
+    const std::filesystem::path& config_path) {
+  constexpr const char* kMetalCacheEnvVar = "GPU_APRILTAGS_CACHE_DIR";
+  if (const char* existing = std::getenv(kMetalCacheEnvVar);
+      existing != nullptr && existing[0] != '\0') {
+    return std::filesystem::path(existing);
+  }
+  std::filesystem::path cache_dir;
+  if (const char* home = std::getenv("HOME");
+      home != nullptr && home[0] != '\0') {
+    cache_dir = std::filesystem::path(home) / ".cache" / "frc-vision" / "metal";
+  } else if (!config_path.empty()) {
+    const auto resolved_cfg = ResolveOutputPath(config_path);
+    const auto parent = resolved_cfg.has_parent_path()
+                            ? resolved_cfg.parent_path()
+                            : std::filesystem::current_path();
+    cache_dir = parent / "cache" / "metal";
+  } else {
+    cache_dir = std::filesystem::temp_directory_path() / "frc-vision-metal";
+  }
+  ::setenv(kMetalCacheEnvVar, cache_dir.string().c_str(), /*overwrite=*/0);
+  return cache_dir;
+}
+
 std::filesystem::path ResolveInputPath(
     const std::filesystem::path& path,
     const std::filesystem::path& expected_child) {
@@ -2294,6 +2327,7 @@ VisionServer::VisionServer(ServerConfig config)
   config_path_ = config_.config_path.empty()
                      ? DefaultConfigPath()
                      : ResolveOutputPath(config_.config_path);
+  EnsurePersistentMetalCacheEnv(config_path_);
   if (!config_.unlock_token_file.empty()) {
     config_.unlock_token_file = ResolveInputPath(config_.unlock_token_file);
   }
@@ -2494,6 +2528,7 @@ std::shared_ptr<vision::CameraRunner> VisionServer::CreateCameraRunnerForSlot(
         bool ext_ok = true;
         bool should_pub_nt = false;
         bool feed_single_cam_pose = false;
+        bool latency_cal_active = false;
         bool should_integrate_slam = false;
         SlamDepthInput slam_input;
         std::optional<Pose3d> matched_depth_pose;
@@ -2600,16 +2635,41 @@ std::shared_ptr<vision::CameraRunner> VisionServer::CreateCameraRunnerForSlot(
           } else if (!has_depth_stage && !cam->recent_frames.empty()) {
             cam->recent_frames.clear();
           }
-          should_pub_nt = cam->config.enabled && !cam->persisted_offline;
+          const bool cam_quarantined =
+              cam->quarantined.load(std::memory_order_acquire);
+          should_pub_nt = cam->config.enabled && !cam->persisted_offline &&
+                          !cam_quarantined;
 
           feed_single_cam_pose =
-              pose_capable && ext_ok && cam->calibrated_for_resolution &&
+              !cam_quarantined && pose_capable && ext_ok &&
+              cam->calibrated_for_resolution &&
               res.pose.valid && res.pose.tag_count > 0 &&
               res.capture_time_ns > 0 &&
               res.pose_trust != "high_ambiguity" &&
               res.pose_trust != "uncalibrated" &&
               res.pose_trust != "invalid" &&
               res.pose_trust != "no_apriltag";
+
+          if (cam->latency_cal.active) {
+            latency_cal_active = true;
+            const bool lat_pose_ok =
+                pose_capable && ext_ok && cam->calibrated_for_resolution &&
+                res.pose.valid && res.pose.tag_count > 0 &&
+                res.capture_time_ns > 0 &&
+                std::isfinite(res.pose.pose_2d.yaw_rad) &&
+                res.pose_trust != "high_ambiguity" &&
+                res.pose_trust != "single_tag_rejected" &&
+                res.pose_trust != "uncalibrated" &&
+                res.pose_trust != "invalid" &&
+                res.pose_trust != "no_apriltag";
+            if (lat_pose_ok &&
+                cam->latency_cal.vision_samples.size() <
+                    kMaxLatencyCalVisionSamples) {
+              cam->latency_cal.vision_samples.push_back(
+                  vision::LatencyCalSample{res.capture_time_ns,
+                                           res.pose.pose_2d.yaw_rad});
+            }
+          }
 
           // Integrate each newly completed DepthMapResult at most once (keyed
           // by source_sequence_number so faster AprilTag frames never double-
@@ -2675,6 +2735,7 @@ std::shared_ptr<vision::CameraRunner> VisionServer::CreateCameraRunnerForSlot(
 
         std::shared_ptr<VisionTransportAdapter> pub_ext;
         std::shared_ptr<nt4::NetworkTablesAdapter> pub_nt4;
+        std::shared_ptr<nt4::NetworkTablesAdapter> gyro_nt4;
         std::shared_ptr<vision::PoseHistoryBuffer> pose_hist;
         std::shared_ptr<vision::SlamMapper> slam_mapper;
         std::shared_ptr<vision::MatchVideoRecorder> match_rec;
@@ -2687,9 +2748,38 @@ std::shared_ptr<vision::CameraRunner> VisionServer::CreateCameraRunnerForSlot(
               pub_ext = deps->external_transport;
               pub_nt4 = deps->nt4;
             }
+            if (latency_cal_active) {
+              gyro_nt4 = deps->nt4;
+            }
             pose_hist = deps->fused_pose_history;
             slam_mapper = deps->slam_mapper;
             match_rec = deps->match_recorder;
+          }
+        }
+        if (latency_cal_active && gyro_nt4 && deps_alive) {
+          const auto recent_gyro = gyro_nt4->gyro_history().SnapshotSamples();
+          if (!recent_gyro.empty()) {
+            std::lock_guard lk(cam->mu);
+            if (cam->latency_cal.active) {
+              const int64_t min_ts_ns =
+                  cam->latency_cal.started_ns > kLatencyCalGyroLeadWindowNs
+                      ? (cam->latency_cal.started_ns -
+                         kLatencyCalGyroLeadWindowNs)
+                      : 0;
+              for (const auto& gs : recent_gyro) {
+                if (cam->latency_cal.gyro_samples.size() >=
+                    kMaxLatencyCalGyroSamples) {
+                  break;
+                }
+                if (gs.timestamp_ns < min_ts_ns ||
+                    gs.timestamp_ns <= cam->latency_cal.last_gyro_ts_ns ||
+                    !std::isfinite(gs.yaw_rad)) {
+                  continue;
+                }
+                cam->latency_cal.gyro_samples.push_back(gs);
+                cam->latency_cal.last_gyro_ts_ns = gs.timestamp_ns;
+              }
+            }
           }
         }
         if (match_rec && match_frame && deps_alive && match_rec->IsActive()) {
@@ -4573,6 +4663,9 @@ void VisionServer::RescanLiveCameras(bool force_reopen) {
     if (replaced_old_slot && replaced_old_slot->runner) {
       replaced_old_slot->runner->Stop(stop_timeout_ms);
     }
+    if (replaced_old_slot) {
+      RemoveCameraQuarantine(replaced_old_slot->stable_key);
+    }
     matched_live_keys.insert(slot->stable_key);
     matched_live_candidates.push_back(
         RebindCandidateDevice{slot->stable_key, eff_hw_id});
@@ -4680,6 +4773,7 @@ bool VisionServer::DeleteCameraSlot(const std::string& stable_key,
   }
 
   if (removed) {
+    RemoveCameraQuarantine(removed->stable_key);
     SyncNt4Health();
     if (removed->runner) {
       removed->runner->Stop(std::clamp(config_.camera_stop_timeout_ms,
@@ -4737,6 +4831,9 @@ bool VisionServer::DeleteOfflineCameraSlots(int* http_status,
   }
 
   if (!removed.empty()) {
+    for (const auto& [slot, _] : removed) {
+      if (slot) RemoveCameraQuarantine(slot->stable_key);
+    }
     SyncNt4Health();
     const int stop_timeout_ms =
         std::clamp(config_.camera_stop_timeout_ms,
@@ -4800,6 +4897,7 @@ void VisionServer::FusionAndNtLoop() {
   std::vector<std::string> last_invalid_ext_cams;
   std::vector<std::string> last_stage_fault_cams;
   std::vector<std::string> last_healthy_cams;
+  std::vector<std::string> last_quarantined_cams;
   bool has_last_health_snapshot = false;
 
   while (running_.load(std::memory_order_acquire)) {
@@ -4842,6 +4940,11 @@ void VisionServer::FusionAndNtLoop() {
     std::vector<std::string> cur_invalid_ext_cams;
     std::vector<std::string> cur_stage_fault_cams;
     std::vector<std::string> cur_healthy_cams;
+    std::vector<std::string> cur_quarantined_cams;
+    std::vector<QuarantineCameraSample> q_samples;
+    q_samples.reserve(cams.size());
+    std::unordered_map<std::string, std::shared_ptr<CameraSlot>> cam_slot_by_key;
+    cam_slot_by_key.reserve(cams.size());
     bool all_shared_clock = true;
     bool any_camera_progressed = false;
     std::string clock_domain_str = "host_monotonic";
@@ -4988,10 +5091,25 @@ void VisionServer::FusionAndNtLoop() {
           cur_invalid_ext_cams.push_back(in.name);
         } else if (!cam_stages_valid) {
           cur_stage_fault_cams.push_back(in.name);
+        } else if (cam->quarantined.load(std::memory_order_acquire)) {
+          cur_quarantined_cams.push_back(in.name);
         } else if (!in.fault_active && !cam_stale) {
           cur_healthy_cams.push_back(in.name);
         }
       }
+
+      cam_slot_by_key[cam->stable_key] = cam;
+      const bool q_sample_valid =
+          in.enabled && !in.fault_active && !cam_stale && cam_pose_capable &&
+          cam_ext_valid && in.calibrated_for_resolution &&
+          in.result.pose.valid && in.result.pose.tag_count > 0 &&
+          in.pose_trust != "high_ambiguity" &&
+          in.pose_trust != "single_tag_rejected" &&
+          in.pose_trust != "uncalibrated" && in.pose_trust != "invalid" &&
+          in.pose_trust != "no_apriltag";
+      q_samples.push_back(QuarantineCameraSample{
+          in.stable_key, in.result.pose.pose_2d, in.result.sequence_number,
+          q_sample_valid});
 
       {
         auto& prev_succ = last_frames_succeeded[cam->stable_key];
@@ -5010,19 +5128,89 @@ void VisionServer::FusionAndNtLoop() {
       per_cam_recent.push_back(std::move(recent_copy));
     }
 
+    const bool using_external =
+        (config_.external_transport != nullptr) ||
+        (config_.robot_transport == "talos");
+    const bool use_nt4_imu =
+        !using_external && nt4_adapter_ && nt4_adapter_->imu_prior_enabled();
+    const int64_t q_imu_query_ns =
+        newest_live_cap_ns > 0 ? newest_live_cap_ns : now_ns;
+    std::optional<gpu_apriltags::ImuPrior> q_imu_prior;
+    if (config_.external_transport) {
+      q_imu_prior = config_.external_transport->LatestImuPriorAt(q_imu_query_ns);
+    } else if (use_nt4_imu) {
+      q_imu_prior = nt4_adapter_->ImuPriorAt(q_imu_query_ns);
+    }
+    const std::optional<double> aligned_gyro_yaw =
+        (q_imu_prior && std::isfinite(q_imu_prior->yaw_rad))
+            ? std::optional<double>(q_imu_prior->yaw_rad)
+            : std::nullopt;
+
+    const uint64_t q_epoch_before =
+        quarantine_epoch_.load(std::memory_order_acquire);
+    std::vector<std::string> newly_quarantined;
+    std::unordered_map<std::string, CameraQuarantineState> q_states_snap;
+    {
+      std::lock_guard qlk(quarantine_mu_);
+      newly_quarantined = quarantine_monitor_.Update(
+          q_samples, aligned_gyro_yaw, thresh_m, thresh_deg);
+      for (const auto& qk : newly_quarantined) {
+        if (auto sit = cam_slot_by_key.find(qk); sit != cam_slot_by_key.end()) {
+          sit->second->quarantined.store(true, std::memory_order_release);
+        }
+      }
+      for (auto& in : latest_inputs) {
+        if (quarantine_monitor_.IsQuarantined(in.stable_key)) {
+          in.pre_exclude_reason = "quarantined";
+        }
+      }
+      q_states_snap = quarantine_monitor_.SnapshotStates();
+    }
+    if (!newly_quarantined.empty()) {
+      cur_quarantined_cams.clear();
+      cur_healthy_cams.clear();
+      for (const auto& in : latest_inputs) {
+        auto sit = cam_slot_by_key.find(in.stable_key);
+        if (sit == cam_slot_by_key.end()) continue;
+        if (!in.enabled) continue;
+        bool is_off = false;
+        bool stages_ok = true;
+        bool pose_cap = true;
+        bool ext_ok = false;
+        {
+          std::lock_guard lk(sit->second->mu);
+          is_off = sit->second->persisted_offline;
+          stages_ok = sit->second->pipeline_stages_valid;
+          pose_cap =
+              vision::HasEnabledAprilTagStage(sit->second->config.pipeline_stages);
+          ext_ok = sit->second->config.HasValidExtrinsics();
+        }
+        if (is_off || (pose_cap && !ext_ok) || !stages_ok) continue;
+        if (in.pre_exclude_reason == "quarantined") {
+          cur_quarantined_cams.push_back(in.name);
+        } else if (!in.fault_active &&
+                   in.frame_age_ms <= vision::kStaleFrameThresholdMs) {
+          cur_healthy_cams.push_back(in.name);
+        }
+      }
+    }
+
     const bool health_dirty =
         worker_deps_ &&
         worker_deps_->nt4_health_dirty.exchange(false, std::memory_order_acq_rel);
     const bool health_changed =
         !has_last_health_snapshot || health_dirty ||
+        !newly_quarantined.empty() ||
         cur_invalid_ext_cams != last_invalid_ext_cams ||
         cur_stage_fault_cams != last_stage_fault_cams ||
-        cur_healthy_cams != last_healthy_cams;
+        cur_healthy_cams != last_healthy_cams ||
+        cur_quarantined_cams != last_quarantined_cams;
     if (health_changed) {
       SyncNt4Health();
       last_invalid_ext_cams = std::move(cur_invalid_ext_cams);
       last_stage_fault_cams = std::move(cur_stage_fault_cams);
       last_healthy_cams = std::move(cur_healthy_cams);
+      last_quarantined_cams = std::move(cur_quarantined_cams);
       has_last_health_snapshot = true;
     }
 
@@ -5044,11 +5232,6 @@ void VisionServer::FusionAndNtLoop() {
     const int64_t effective_newest_cap_ns =
         synced.newest_cap_ns > 0 ? synced.newest_cap_ns : newest_live_cap_ns;
 
-    const bool using_external =
-        (config_.external_transport != nullptr) ||
-        (config_.robot_transport == "talos");
-    const bool use_nt4_imu =
-        !using_external && nt4_adapter_ && nt4_adapter_->imu_prior_enabled();
     const int64_t imu_query_ns =
         effective_newest_cap_ns > 0 ? effective_newest_cap_ns : now_ns;
     std::optional<gpu_apriltags::ImuPrior> imu_prior;
@@ -5069,11 +5252,19 @@ void VisionServer::FusionAndNtLoop() {
       fused_pose_history_->AddSample(fused.timestamp_ns, fused.pose_3d);
     }
 
+    bool committed_quarantine = false;
     {
       std::lock_guard lock(config_mu_);
-      latest_fusion_ = fused;
-      ++fusion_revision_;
-      latest_clock_sync_ = csync;
+      if (quarantine_epoch_.load(std::memory_order_acquire) == q_epoch_before) {
+        latest_fusion_ = fused;
+        latest_quarantine_states_ = std::move(q_states_snap);
+        ++fusion_revision_;
+        latest_clock_sync_ = csync;
+        committed_quarantine = !newly_quarantined.empty();
+      }
+    }
+    if (committed_quarantine) {
+      BumpStateVersion();
     }
 
     if (!using_external && nt4_adapter_) {
@@ -5160,6 +5351,7 @@ void VisionServer::FusionAndNtLoop() {
           ct.reproj_error_px = in.result.pose.reproj_rms_px;
           ct.fps = (ci < cam_live_fps.size()) ? cam_live_fps[ci] : 0.0;
           ct.high_ambiguity_warning = in.result.high_ambiguity_warning;
+          ct.quarantined = (in.pre_exclude_reason == "quarantined");
           for (const auto& t : in.result.tags) {
             if (t.valid && t.tag_id >= 0) {
               ct.tag_ids.push_back(t.tag_id);
@@ -5441,9 +5633,89 @@ VisionConfig VisionServer::BuildVisionConfigLocked() const {
   return vc;
 }
 
-nlohmann::json VisionServer::BuildCameraStateJson(CameraSlot* cam,
-                                                  const FieldLayout& layout,
-                                                  int64_t now_ns) const {
+void VisionServer::ClearCameraQuarantine(
+    const std::string& stable_key, const std::shared_ptr<CameraSlot>& cam) {
+  std::unordered_map<std::string, CameraQuarantineState> q_snap;
+  {
+    std::lock_guard qlk(quarantine_mu_);
+    quarantine_monitor_.Clear(stable_key);
+    quarantine_epoch_.fetch_add(1, std::memory_order_acq_rel);
+    q_snap = quarantine_monitor_.SnapshotStates();
+  }
+  if (cam) {
+    cam->quarantined.store(false, std::memory_order_release);
+  }
+  {
+    std::lock_guard lock(config_mu_);
+    latest_quarantine_states_ = std::move(q_snap);
+    auto& q_keys = latest_fusion_.quarantined_camera_keys;
+    auto& q_names = latest_fusion_.quarantined_cameras;
+    for (size_t i = 0; i < q_keys.size();) {
+      if (q_keys[i] == stable_key) {
+        q_keys.erase(q_keys.begin() + static_cast<std::ptrdiff_t>(i));
+        if (i < q_names.size()) {
+          q_names.erase(q_names.begin() + static_cast<std::ptrdiff_t>(i));
+        }
+      } else {
+        ++i;
+      }
+    }
+    for (auto& pp : latest_fusion_.per_camera_poses) {
+      if (pp.stable_key == stable_key && pp.exclude_reason == "quarantined") {
+        pp.exclude_reason.clear();
+      }
+    }
+  }
+}
+
+void VisionServer::RemoveCameraQuarantine(const std::string& stable_key) {
+  std::unordered_map<std::string, CameraQuarantineState> q_snap;
+  {
+    std::lock_guard qlk(quarantine_mu_);
+    quarantine_monitor_.Remove(stable_key);
+    quarantine_epoch_.fetch_add(1, std::memory_order_acq_rel);
+    q_snap = quarantine_monitor_.SnapshotStates();
+  }
+  {
+    std::lock_guard lock(config_mu_);
+    latest_quarantine_states_ = std::move(q_snap);
+    auto& q_keys = latest_fusion_.quarantined_camera_keys;
+    auto& q_names = latest_fusion_.quarantined_cameras;
+    for (size_t i = 0; i < q_keys.size();) {
+      if (q_keys[i] == stable_key) {
+        q_keys.erase(q_keys.begin() + static_cast<std::ptrdiff_t>(i));
+        if (i < q_names.size()) {
+          q_names.erase(q_names.begin() + static_cast<std::ptrdiff_t>(i));
+        }
+      } else {
+        ++i;
+      }
+    }
+  }
+}
+
+void VisionServer::ClearAllCameraQuarantines() {
+  {
+    std::lock_guard qlk(quarantine_mu_);
+    quarantine_monitor_.ClearAll();
+    quarantine_epoch_.fetch_add(1, std::memory_order_acq_rel);
+  }
+  {
+    std::lock_guard lock(config_mu_);
+    latest_quarantine_states_.clear();
+    latest_fusion_.quarantined_camera_keys.clear();
+    latest_fusion_.quarantined_cameras.clear();
+    for (auto& pp : latest_fusion_.per_camera_poses) {
+      if (pp.exclude_reason == "quarantined") {
+        pp.exclude_reason.clear();
+      }
+    }
+  }
+}
+
+nlohmann::json VisionServer::BuildCameraStateJson(
+    CameraSlot* cam, const FieldLayout& layout, int64_t now_ns,
+    const CameraQuarantineState* quarantine_state) const {
   CameraMode req_mode{};
   CameraMode neg_mode{};
   bool src_mode_mismatch = false;
@@ -5478,6 +5750,14 @@ nlohmann::json VisionServer::BuildCameraStateJson(CameraSlot* cam,
         supported_modes = src->SupportedModes();
       }
     });
+  }
+
+  CameraQuarantineState q_state;
+  if (quarantine_state != nullptr) {
+    q_state = *quarantine_state;
+  } else {
+    std::lock_guard qlk(quarantine_mu_);
+    q_state = quarantine_monitor_.GetState(cam->stable_key);
   }
 
   std::lock_guard lk(cam->mu);
@@ -5568,7 +5848,8 @@ nlohmann::json VisionServer::BuildCameraStateJson(CameraSlot* cam,
     if (fault_msg.empty()) {
       fault_msg = "Camera stream frozen (no new frames received).";
     }
-  } else if (mode_mismatch || exposure_ignored || gain_ignored ||
+  } else if (q_state.quarantined || mode_mismatch || exposure_ignored ||
+             gain_ignored ||
              (pose_capable && !cam->calibrated_for_resolution) ||
              (pose_capable && !ext_valid) ||
              cam->port_swapped ||
@@ -5576,7 +5857,11 @@ nlohmann::json VisionServer::BuildCameraStateJson(CameraSlot* cam,
              cam->latest_result.pose_trust == "high_ambiguity") {
     status = "degraded";
     if (fault_msg.empty()) {
-      if (cam->port_swapped) {
+      if (q_state.quarantined) {
+        fault_msg =
+            "Camera quarantined due to sustained pose bias — verify mount "
+            "and clear quarantine.";
+      } else if (cam->port_swapped) {
         fault_msg =
             "Physical USB port swap detected — verify mounts with Identify.";
       } else if (pose_capable && !ext_valid) {
@@ -5687,6 +5972,21 @@ nlohmann::json VisionServer::BuildCameraStateJson(CameraSlot* cam,
       {"os_fault", std::string(CameraFaultToString(fault))},
       {"fault_message", fault_msg},
       {"port_swapped", cam->port_swapped},
+      {"quarantined", q_state.quarantined},
+      {"quarantine_reason", q_state.reason},
+      {"quarantine_residual_m",
+       q_state.quarantined ? q_state.ewma_residual_m : 0.0},
+      {"quarantine_residual_deg",
+       q_state.quarantined ? q_state.ewma_residual_deg : 0.0},
+      {"latency_calibration",
+       {{"active", cam->latency_cal.active},
+        {"sample_count", cam->latency_cal.vision_samples.size()},
+        {"gyro_sample_count", cam->latency_cal.gyro_samples.size()},
+        {"elapsed_s",
+         (cam->latency_cal.active && now_ns > cam->latency_cal.started_ns)
+             ? static_cast<double>(now_ns - cam->latency_cal.started_ns) *
+                   vision::kSecondsPerNs
+             : 0.0}}},
       {"identify_active", identify_active},
       {"identify_remaining_ms", identify_remaining_ms},
       {"active_backend", backend_name},
@@ -5971,6 +6271,7 @@ nlohmann::json VisionServer::BuildAppSnapshotJson() const {
   double total_kbps = 0.0;
   ClockSyncSnapshot clock_sync_copy;
   FusionSnapshot fusion_copy;
+  std::unordered_map<std::string, CameraQuarantineState> quarantine_copy;
   vision::FmsState fms_copy;
   bool config_corrupt_dirty_copy = false;
   uint64_t saved_hash_copy = 0;
@@ -5989,6 +6290,7 @@ nlohmann::json VisionServer::BuildAppSnapshotJson() const {
     total_kbps = fusion_bitrate_.EstimateKbps(now_ns);
     clock_sync_copy = latest_clock_sync_;
     fusion_copy = latest_fusion_;
+    quarantine_copy = latest_quarantine_states_;
     fms_copy = latest_fms_;
     config_corrupt_dirty_copy = config_corrupt_dirty_;
     saved_hash_copy = saved_config_hash_;
@@ -6016,7 +6318,12 @@ nlohmann::json VisionServer::BuildAppSnapshotJson() const {
 
   nlohmann::json cameras_arr = nlohmann::json::array();
   for (const auto& cam : cams) {
-    auto cj = BuildCameraStateJson(cam.get(), layout_copy, now_ns);
+    const auto qit = quarantine_copy.find(cam->stable_key);
+    const CameraQuarantineState* q_ptr =
+        (qit != quarantine_copy.end()) ? &qit->second : nullptr;
+    const CameraQuarantineState empty_q{};
+    auto cj = BuildCameraStateJson(cam.get(), layout_copy, now_ns,
+                                   q_ptr ? q_ptr : &empty_q);
     total_kbps += cj.value("estimated_bitrate_kbps", 0.0);
     cameras_arr.push_back(std::move(cj));
   }
@@ -6118,16 +6425,7 @@ nlohmann::json VisionServer::BuildAppSnapshotJson() const {
        active_fault_camera_copy.empty()
            ? nlohmann::json(nullptr)
            : nlohmann::json(active_fault_camera_copy)},
-      {"system_health",
-       {
-           {"os_uptime_s", health.os_uptime_s},
-           {"process_uptime_s", health.process_uptime_s},
-           {"rebooted_recently", health.rebooted_recently},
-           {"thermal_state",
-            std::string(ThermalStateToString(health.thermal_state))},
-           {"cpu_pct", health.cpu_pct},
-           {"memory_mb", health.memory_mb},
-       }},
+      {"system_health", health.ToJson()},
       {"field",
        {
            {"name", layout_copy.name},
@@ -6145,6 +6443,7 @@ nlohmann::json VisionServer::BuildAppSnapshotJson() const {
       {"nt4", std::move(nt4_json)},
       {"talos", std::move(talos_json)},
       {"fms", fms_copy.ToJson()},
+      {"stream_shed_for_fms", ShouldShedBrowserVideoForFms(fms_copy)},
       {"match_recording", match_recorder_
                               ? match_recorder_->GetStatusJson(now_ns)
                               : vision::MatchRecordingStatus{}.ToJson()},
@@ -6785,6 +7084,7 @@ void VisionServer::BroadcastLoop() {
     FusionSnapshot fusion_copy;
     uint64_t fusion_revision;
     double stream_kbps;
+    bool shed_video_for_fms = false;
     {
       std::lock_guard lock(config_mu_);
       cams = cameras_;
@@ -6792,6 +7092,7 @@ void VisionServer::BroadcastLoop() {
       fusion_copy = latest_fusion_;
       fusion_revision = fusion_revision_;
       stream_kbps = fusion_bitrate_.EstimateKbps(now_ns);
+      shed_video_for_fms = ShouldShedBrowserVideoForFms(latest_fms_);
     }
 
     // Map views need the latest solve even when camera zero's video is paused.
@@ -6838,7 +7139,15 @@ void VisionServer::BroadcastLoop() {
           kMinAdaptiveJpegQuality, kInitialStreamQuality);
     }
 
-    const size_t cam_count = cams.size();
+    if (shed_video_for_fms) {
+      for (const auto& cam : cams) {
+        if (!cam) continue;
+        std::lock_guard lk(cam->mu);
+        cam->bitrate_tracker.Clear();
+      }
+    }
+
+    const size_t cam_count = shed_video_for_fms ? 0u : cams.size();
     const size_t cam_start =
         cam_count > 0 ? (bw_cam_rr_idx++ % cam_count) : 0u;
     for (size_t ci = 0; ci < cam_count; ++ci) {
@@ -7132,11 +7441,14 @@ void VisionServer::SyncNt4Health() const {
   std::vector<std::string> invalid_ext_cams;
   std::vector<std::string> stage_fault_cams;
   std::vector<std::string> healthy_cams;
+  std::vector<std::string> quarantined_cams;
   for (const auto& cam : cams) {
     if (!cam) continue;
     const bool has_source = cam->runner && cam->runner->HasSource();
     const auto rstats =
         cam->runner ? cam->runner->GetStats() : CameraRunnerStats{};
+    const bool is_quarantined =
+        cam->quarantined.load(std::memory_order_acquire);
     std::lock_guard lk(cam->mu);
     if (!cam->config.enabled || cam->persisted_offline) continue;
     const bool pose_capable =
@@ -7145,6 +7457,8 @@ void VisionServer::SyncNt4Health() const {
       invalid_ext_cams.push_back(cam->config.name);
     } else if (!cam->pipeline_stages_valid) {
       stage_fault_cams.push_back(cam->config.name);
+    } else if (is_quarantined) {
+      quarantined_cams.push_back(cam->config.name);
     } else {
       const bool src_ok = has_source && rstats.connected &&
                           (rstats.fault == CameraFault::kNone);
@@ -7154,9 +7468,9 @@ void VisionServer::SyncNt4Health() const {
       }
     }
   }
-  nt4_adapter_->SetCameraHealthSets(std::move(invalid_ext_cams),
-                                    std::move(stage_fault_cams),
-                                    std::move(healthy_cams));
+  nt4_adapter_->SetCameraHealthSets(
+      std::move(invalid_ext_cams), std::move(stage_fault_cams),
+      std::move(healthy_cams), std::move(quarantined_cams));
 }
 
 void VisionServer::PublishCameraUnhealthyToNt4(
@@ -7731,6 +8045,8 @@ bool VisionServer::ApplyImportedConfig(const VisionConfig& imported,
           }
         }
       });
+      pu.cam->runner->ResetBlurCappedExposure();
+      ClearCameraQuarantine(pu.cam->stable_key, pu.cam);
       if (!pu.src.enabled && pu.was_enabled) {
         std::lock_guard lk(pu.cam->mu);
         pu.cam->latest_result.pose.valid = false;
@@ -7788,9 +8104,11 @@ void VisionServer::ClearFaultScenario() {
     }
     std::lock_guard lk(cam->mu);
     cam->port_swapped = false;
+    cam->quarantined.store(false, std::memory_order_release);
     cam->unhealthy_nt_published = false;
     cam->last_reopen_ns = now_ns;
   }
+  ClearAllCameraQuarantines();
 
   FaultBackup backup;
   std::shared_ptr<CameraSlot> cal_cam;
@@ -9895,6 +10213,7 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
                 pipe->UpdateDetectorSettings(candidate.detector);
               }
               if (extrinsics_changed) {
+                ClearCameraQuarantine(cam->stable_key, cam);
                 if (pipe) pipe->UpdateExtrinsics(candidate.extrinsics);
                 if (cam->runner && candidate.HasValidExtrinsics()) {
                   cam->runner->WithSource([&](CameraSource* src) {
@@ -9929,6 +10248,7 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
                 cam->runner->WithSource([&](CameraSource* src) {
                   if (src) src->SetControls(candidate.controls);
                 });
+                cam->runner->ResetBlurCappedExposure();
               }
               if (enabled_changed && cam->runner) {
                 if (candidate.enabled) {
@@ -10055,6 +10375,7 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
                 std::lock_guard lock(config_mu_);
                 ClearExtrinsicsWarningsLocked(cam->stable_key);
               }
+              ClearCameraQuarantine(cam->stable_key, cam);
               if (cam->runner) {
                 if (auto pipe = cam->runner->pipeline()) {
                   pipe->UpdateExtrinsics(next_ext);
@@ -10085,6 +10406,269 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
       } catch (const std::exception& e) {
         SendJson(cfd, kHttpStatusBadRequest, {{"error", e.what()}});
       }
+      return;
+    }
+
+    if (method == "POST" && cam_suffix == "/controls") {
+      try {
+        const auto j = nlohmann::json::parse(body);
+        if (!j.is_object()) {
+          SendJson(cfd, kHttpStatusBadRequest,
+                   {{"error", "controls payload must be a JSON object"}});
+          return;
+        }
+        const auto& ctrl_json = j.contains("controls") ? j["controls"] : j;
+        bool locked = false;
+        int err_status = 0;
+        std::string err_msg;
+        {
+          std::shared_lock<std::shared_mutex> gate_lk(match_lock_gate_mu_);
+          if (IsMatchLocked()) {
+            locked = true;
+          } else {
+            CameraControls next_controls;
+            {
+              std::lock_guard lk(cam->mu);
+              next_controls = cam->config.controls;
+            }
+            std::string val_err;
+            if (!CameraControlsFromJson(ctrl_json, &next_controls, &val_err)) {
+              err_status = kHttpStatusBadRequest;
+              err_msg = val_err;
+            } else {
+              {
+                std::lock_guard lk(cam->mu);
+                cam->config.controls = next_controls;
+              }
+              if (cam->runner) {
+                cam->runner->WithSource([&](CameraSource* src) {
+                  if (src) src->SetControls(next_controls);
+                });
+                cam->runner->ResetBlurCappedExposure();
+              }
+            }
+          }
+        }
+        if (locked) {
+          SendMatchLocked(cfd);
+          return;
+        }
+        if (err_status != 0) {
+          SendJson(cfd, err_status, {{"error", err_msg}});
+          return;
+        }
+        BumpStateVersion();
+        SendJson(cfd, kHttpStatusOk, BuildAppSnapshotJson());
+      } catch (const std::exception& e) {
+        SendJson(cfd, kHttpStatusBadRequest, {{"error", e.what()}});
+      }
+      return;
+    }
+
+    if (method == "POST" && cam_suffix == "/quarantine/clear") {
+      bool locked = false;
+      {
+        std::shared_lock<std::shared_mutex> gate_lk(match_lock_gate_mu_);
+        if (IsMatchLocked()) {
+          locked = true;
+        } else {
+          ClearCameraQuarantine(cam->stable_key, cam);
+          SyncNt4Health();
+          WakeFusionLoop();
+        }
+      }
+      if (locked) {
+        SendMatchLocked(cfd);
+        return;
+      }
+      BumpStateVersion();
+      SendJson(cfd, kHttpStatusOk,
+               {{"ok", true},
+                {"stable_key", cam->stable_key},
+                {"quarantined", false}});
+      return;
+    }
+
+    if (method == "POST" && cam_suffix == "/latency-calibration/start") {
+      bool locked = false;
+      {
+        std::shared_lock<std::shared_mutex> gate_lk(match_lock_gate_mu_);
+        if (IsMatchLocked()) {
+          locked = true;
+        } else {
+          const int64_t now_ns = NowNs();
+          std::lock_guard lk(cam->mu);
+          cam->latency_cal.active = true;
+          cam->latency_cal.started_ns = now_ns;
+          cam->latency_cal.base_latency_offset_ms =
+              cam->config.latency_offset_ms;
+          cam->latency_cal.vision_samples.clear();
+          cam->latency_cal.gyro_samples.clear();
+          cam->latency_cal.last_gyro_ts_ns = 0;
+        }
+      }
+      if (locked) {
+        SendMatchLocked(cfd);
+        return;
+      }
+      BumpStateVersion();
+      SendJson(cfd, kHttpStatusOk,
+               {{"ok", true},
+                {"stable_key", cam->stable_key},
+                {"active", true},
+                {"sample_count", 0}});
+      return;
+    }
+
+    if (method == "POST" && cam_suffix == "/latency-calibration/cancel") {
+      bool locked = false;
+      {
+        std::shared_lock<std::shared_mutex> gate_lk(match_lock_gate_mu_);
+        if (IsMatchLocked()) {
+          locked = true;
+        } else {
+          std::lock_guard lk(cam->mu);
+          cam->latency_cal = CameraSlot::LatencyCalibrationSession{};
+        }
+      }
+      if (locked) {
+        SendMatchLocked(cfd);
+        return;
+      }
+      BumpStateVersion();
+      SendJson(cfd, kHttpStatusOk,
+               {{"ok", true},
+                {"stable_key", cam->stable_key},
+                {"active", false}});
+      return;
+    }
+
+    if (method == "POST" && cam_suffix == "/latency-calibration/finish") {
+      bool apply_result = false;
+      if (!TrimAscii(body).empty()) {
+        try {
+          const auto j = nlohmann::json::parse(body);
+          if (!j.is_object()) {
+            SendJson(cfd, kHttpStatusBadRequest,
+                     {{"error",
+                       "latency-calibration finish body must be a JSON object"}});
+            return;
+          }
+          if (j.contains("apply")) {
+            if (!j["apply"].is_boolean()) {
+              SendJson(cfd, kHttpStatusBadRequest,
+                       {{"error", "apply must be boolean"}});
+              return;
+            }
+            apply_result = j["apply"].get<bool>();
+          }
+        } catch (const std::exception& e) {
+          SendJson(cfd, kHttpStatusBadRequest, {{"error", e.what()}});
+          return;
+        }
+      }
+
+      bool locked = false;
+      bool was_active = false;
+      int64_t started_ns = 0;
+      double base_latency_ms = 0.0;
+      std::vector<vision::LatencyCalSample> vision_samples;
+      std::vector<vision::GyroYawSample> gyro_samples;
+      int64_t last_gyro_ts_ns = 0;
+      vision::LatencyCalResult cal_res;
+      bool applied = false;
+      bool missing_gyro = false;
+      {
+        std::shared_lock<std::shared_mutex> gate_lk(match_lock_gate_mu_);
+        if (IsMatchLocked()) {
+          locked = true;
+        } else {
+          std::vector<vision::GyroYawSample> latest_gyro;
+          if (nt4_adapter_) {
+            latest_gyro = nt4_adapter_->gyro_history().SnapshotSamples();
+          }
+          {
+            std::lock_guard lk(cam->mu);
+            was_active = cam->latency_cal.active;
+            started_ns = cam->latency_cal.started_ns;
+            base_latency_ms = cam->latency_cal.base_latency_offset_ms;
+            vision_samples = std::move(cam->latency_cal.vision_samples);
+            gyro_samples = std::move(cam->latency_cal.gyro_samples);
+            last_gyro_ts_ns = cam->latency_cal.last_gyro_ts_ns;
+            cam->latency_cal = CameraSlot::LatencyCalibrationSession{};
+          }
+          if (was_active) {
+            const int64_t min_ts_ns =
+                started_ns > kLatencyCalGyroLeadWindowNs
+                    ? (started_ns - kLatencyCalGyroLeadWindowNs)
+                    : 0;
+            for (const auto& gs : latest_gyro) {
+              if (gyro_samples.size() >= kMaxLatencyCalGyroSamples) break;
+              if (gs.timestamp_ns < min_ts_ns ||
+                  gs.timestamp_ns <= last_gyro_ts_ns ||
+                  !std::isfinite(gs.yaw_rad)) {
+                continue;
+              }
+              gyro_samples.push_back(gs);
+              last_gyro_ts_ns = gs.timestamp_ns;
+            }
+            if (gyro_samples.empty()) {
+              missing_gyro = true;
+              cal_res.ok = false;
+              cal_res.sample_count = vision_samples.size();
+              cal_res.error =
+                  "No robot gyro samples received (enable NT4 IMU gyro topic "
+                  "and spin robot >= 30 deg/s)";
+            } else {
+              cal_res = vision::LatencyCalibrator::Solve(
+                  vision_samples, gyro_samples, base_latency_ms);
+            }
+            if (cal_res.ok && apply_result) {
+              {
+                std::lock_guard lk(cam->mu);
+                cam->config.latency_offset_ms =
+                    cal_res.solved_latency_offset_ms;
+              }
+              if (cam->runner) {
+                if (auto pipe = cam->runner->pipeline()) {
+                  pipe->UpdateLatencyOffsetMs(cal_res.solved_latency_offset_ms);
+                }
+              }
+              applied = true;
+            }
+          }
+        }
+      }
+      if (locked) {
+        SendMatchLocked(cfd);
+        return;
+      }
+      if (!was_active) {
+        SendJson(cfd, kHttpStatusBadRequest,
+                 {{"ok", false},
+                  {"error", "Latency calibration session is not active"}});
+        return;
+      }
+      BumpStateVersion();
+      if (!cal_res.ok || missing_gyro) {
+        SendJson(cfd, kHttpStatusUnprocessableEntity,
+                 {{"ok", false},
+                  {"stable_key", cam->stable_key},
+                  {"error", cal_res.error},
+                  {"sample_count", cal_res.sample_count},
+                  {"peak_omega_deg_s", cal_res.peak_omega_deg_s},
+                  {"r_squared", cal_res.r_squared}});
+        return;
+      }
+      SendJson(cfd, kHttpStatusOk,
+               {{"ok", true},
+                {"stable_key", cam->stable_key},
+                {"solved_latency_offset_ms", cal_res.solved_latency_offset_ms},
+                {"delta_latency_ms", cal_res.delta_latency_ms},
+                {"r_squared", cal_res.r_squared},
+                {"peak_omega_deg_s", cal_res.peak_omega_deg_s},
+                {"sample_count", cal_res.sample_count},
+                {"applied", applied}});
       return;
     }
 
@@ -10140,6 +10724,7 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
               cam->runner->WithSource([&](CameraSource* s) {
                 if (s) s->SetControls(src_cfg.controls);
               });
+              cam->runner->ResetBlurCappedExposure();
             }
             if (copy_cal) {
               SyncCameraCalibrationState(cam.get());

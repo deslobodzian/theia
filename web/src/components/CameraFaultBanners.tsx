@@ -22,6 +22,7 @@ export interface FaultAlertItem {
 
 const SECONDS_PER_MINUTE = 60;
 const SECONDS_PER_HOUR = 3600;
+const CM_PER_M = 100;
 
 export function formatDuration(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return '—';
@@ -113,6 +114,9 @@ export function getCameraStatusDisplay(
   }
   if (cam.os_fault === 'unknown' || cam.status === 'unknown') {
     return {label: 'UNKNOWN', severity: 'warn'};
+  }
+  if (cam.quarantined) {
+    return {label: 'QUARANTINED', severity: 'fault'};
   }
   const poseCapable = isCameraPoseCapable(cam);
   if (poseCapable && (cam.extrinsics_valid === false || cam.extrinsics === null)) {
@@ -221,6 +225,26 @@ export function collectCameraAlerts(
       severity: 'warn',
       title: 'USB Port Swap Detected',
       detail: `Camera "${cam.name}" moved to USB port "${cam.usb_port}". Config stayed bound to stable key "${cam.stable_key}", but click Identify to confirm the physical camera matches this mount transform!`,
+    });
+  }
+
+  if (cam.quarantined) {
+    const hasResM =
+      typeof cam.quarantine_residual_m === 'number' &&
+      Number.isFinite(cam.quarantine_residual_m);
+    const hasResDeg =
+      typeof cam.quarantine_residual_deg === 'number' &&
+      Number.isFinite(cam.quarantine_residual_deg);
+    const residualNote =
+      hasResM || hasResDeg
+        ? ` (residual ${hasResM ? `${(cam.quarantine_residual_m! * CM_PER_M).toFixed(1)} cm` : '—'} / ${hasResDeg ? `${cam.quarantine_residual_deg!.toFixed(1)} deg` : '—'})`
+        : '';
+    const reasonNote = cam.quarantine_reason ? ` [${cam.quarantine_reason}]` : '';
+    alerts.push({
+      id: 'quarantined',
+      severity: 'fault',
+      title: 'BUMPED MOUNT — QUARANTINED',
+      detail: `Camera "${cam.name}" was auto-quarantined from pose fusion and NT4 publishing${residualNote}${reasonNote}. Inspect the physical camera mount and re-verify extrinsics before clearing quarantine.`,
     });
   }
 
@@ -395,8 +419,16 @@ export function StatusBadge({
 
 export function CameraFaultBanners({
   alerts,
+  onClearQuarantine,
+  clearQuarantineDisabled = false,
+  clearQuarantineBusy = false,
+  clearQuarantineDisabledTitle,
 }: {
   alerts: FaultAlertItem[];
+  onClearQuarantine?: () => Promise<void>;
+  clearQuarantineDisabled?: boolean;
+  clearQuarantineBusy?: boolean;
+  clearQuarantineDisabledTitle?: string;
 }) {
   if (alerts.length === 0) return null;
   return (
@@ -419,6 +451,22 @@ export function CameraFaultBanners({
             <span className="alert-title">{a.title}</span>
             <p className="alert-detail">{a.detail}</p>
           </div>
+          {a.id === 'quarantined' && onClearQuarantine && (
+            <button
+              type="button"
+              className="btn btn-compact btn-danger quarantine-clear-btn"
+              disabled={clearQuarantineDisabled || clearQuarantineBusy}
+              title={
+                clearQuarantineDisabled
+                  ? clearQuarantineDisabledTitle ||
+                    'Match Lock is active — unlock before clearing camera quarantine'
+                  : 'Clear camera quarantine latch and return this camera to pose fusion'
+              }
+              onClick={() => void onClearQuarantine()}
+            >
+              {clearQuarantineBusy ? 'Clearing…' : 'Clear Quarantine'}
+            </button>
+          )}
         </div>
       ))}
     </div>

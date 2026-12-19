@@ -164,6 +164,7 @@ function buildSyntheticMatchTelemetry(durationS: number): {
     single_tag_rejected: number;
     disagreement: number;
     pose_lost: number;
+    camera_quarantined: number;
   };
 } {
   const samples: MatchTelemetrySample[] = [];
@@ -172,6 +173,7 @@ function buildSyntheticMatchTelemetry(durationS: number): {
     single_tag_rejected: 0,
     disagreement: 0,
     pose_lost: 0,
+    camera_quarantined: 0,
   };
 
   for (let t = 0; t <= durationS; t += SAMPLE_STEP_S) {

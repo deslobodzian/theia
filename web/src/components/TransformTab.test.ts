@@ -248,4 +248,101 @@ describe('TransformTab mount input initialization & validation (#499.1)', () => 
     expect(html).not.toContain('value="0.000"');
     expect(html).toMatch(/<button[^>]*type="submit"[^>]*disabled=""/);
   });
+
+  it('renders Spin-Test Latency Calibration card in idle, active, offline, and Match Locked states', () => {
+    const baseCam = makeCameraWithExtrinsics(
+      {
+        x_m: 0.2,
+        y_m: 0,
+        z_m: 0.5,
+        roll_rad: 0,
+        pitch_rad: 0,
+        yaw_rad: 0,
+        roll_deg: 0,
+        pitch_deg: 0,
+        yaw_deg: 0,
+      },
+      {latency_offset_ms: 12.5},
+    );
+
+    // Idle unlocked online camera -> Start Spin Test enabled
+    const idleHtml = renderToStaticMarkup(
+      createElement(TransformTab, {
+        camera: baseCam,
+        disabled: false,
+        unsavedChanges: false,
+        saving: false,
+        onSaveConfig: async () => {},
+        onUpdateConfig: async () => {},
+        onStartLatencyCal: async () => ({ok: true, stable_key: baseCam.stable_key, active: true, sample_count: 0}),
+        onFinishLatencyCal: async () => ({ok: true, solved_latency_offset_ms: 18.0, r_squared: 0.95, peak_omega_deg_s: 70, sample_count: 40, applied: true}),
+        onCancelLatencyCal: async () => ({ok: true, stable_key: baseCam.stable_key, active: false}),
+      }),
+    );
+    expect(idleHtml).toContain('Spin-Test Latency Calibration');
+    expect(idleHtml).toContain('Offset 12.5 ms');
+    expect(idleHtml).toContain('Start Spin Test');
+    expect(idleHtml).toContain('30 deg/s');
+    const startBtnUnlocked = idleHtml.match(/<button[^>]*latency-cal-start-btn[^>]*>/);
+    expect(startBtnUnlocked?.[0]).not.toContain('disabled=""');
+
+    // Match Locked -> Start Spin Test disabled
+    const lockedHtml = renderToStaticMarkup(
+      createElement(TransformTab, {
+        camera: baseCam,
+        disabled: true,
+        unsavedChanges: false,
+        saving: false,
+        onSaveConfig: async () => {},
+        onUpdateConfig: async () => {},
+        onStartLatencyCal: async () => null,
+      }),
+    );
+    const startBtnLocked = lockedHtml.match(/<button[^>]*latency-cal-start-btn[^>]*>/);
+    expect(startBtnLocked?.[0]).toContain('disabled=""');
+
+    // Offline camera -> Start Spin Test disabled
+    const offlineHtml = renderToStaticMarkup(
+      createElement(TransformTab, {
+        camera: {...baseCam, persisted_offline: true},
+        disabled: false,
+        unsavedChanges: false,
+        saving: false,
+        onSaveConfig: async () => {},
+        onUpdateConfig: async () => {},
+        onStartLatencyCal: async () => null,
+      }),
+    );
+    const startBtnOffline = offlineHtml.match(/<button[^>]*latency-cal-start-btn[^>]*>/);
+    expect(startBtnOffline?.[0]).toContain('disabled=""');
+
+    // Active state -> shows live vision/gyro/elapsed counters + Solve & Apply / Solve Only / Cancel
+    const activeHtml = renderToStaticMarkup(
+      createElement(TransformTab, {
+        camera: {
+          ...baseCam,
+          latency_calibration: {
+            active: true,
+            sample_count: 42,
+            gyro_sample_count: 85,
+            elapsed_s: 2.4,
+          },
+        },
+        disabled: false,
+        unsavedChanges: false,
+        saving: false,
+        onSaveConfig: async () => {},
+        onUpdateConfig: async () => {},
+        onFinishLatencyCal: async () => null,
+        onCancelLatencyCal: async () => null,
+      }),
+    );
+    expect(activeHtml).toContain('latency-cal-live-strip');
+    expect(activeHtml).toContain('42');
+    expect(activeHtml).toContain('85');
+    expect(activeHtml).toContain('2.4 s');
+    expect(activeHtml).toContain('Solve &amp; Apply');
+    expect(activeHtml).toContain('Solve Only');
+    expect(activeHtml).toContain('Cancel');
+  });
 });

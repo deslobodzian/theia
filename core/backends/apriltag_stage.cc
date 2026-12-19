@@ -266,27 +266,33 @@ void AprilTagStage::Process(const StageContext& ctx, FrameResult& result) {
       std::min(eff_raw_warn_threshold, eff_max_single_tag_ambiguity);
   const bool eff_reject_single_tag = effective_det.reject_single_tag_poses;
 
+  // Gate Stage 6.5 photometric interior refinement on valid per-resolution
+  // calibration without altering the user's stored DetectorSettings.
+  DetectorSettings backend_det = effective_det;
+  backend_det.refine_photometric_interior =
+      effective_det.refine_photometric_interior && ctx.calibrated;
+
   std::lock_guard proc_lock(process_mu_);
   const ThreadInitHook& thread_hook =
       cfg.on_thread_start ? cfg.on_thread_start : on_thread_start_;
 
   if (!backend_ || !has_applied_settings_ ||
-      !DetectorEngineSettingsEqual(effective_det, applied_settings_)) {
+      !DetectorEngineSettingsEqual(backend_det, applied_settings_)) {
     const bool backend_switched =
         !backend_ || !has_applied_settings_ ||
-        (effective_det.backend != applied_settings_.backend);
+        (backend_det.backend != applied_settings_.backend);
     if (backend_switched &&
         !custom_backend_injected_.load(std::memory_order_acquire)) {
-      RebuildBackendLocked(effective_det, ctx.camera_model, thread_hook);
+      RebuildBackendLocked(backend_det, ctx.camera_model, thread_hook);
     } else if (backend_) {
       try {
-        backend_->UpdateSettings(effective_det);
+        backend_->UpdateSettings(backend_det);
       } catch (const std::exception& e) {
         if (backend_->is_gpu()) {
           std::fprintf(stderr,
                        "AprilTagStage: GPU UpdateSettings failed (%s); falling back to CPU\n",
                        e.what());
-          backend_ = CreateCpuAprilTagBackend(effective_det, thread_hook);
+          backend_ = CreateCpuAprilTagBackend(backend_det, thread_hook);
           custom_backend_injected_.store(false, std::memory_order_release);
           gpu_fallback_active_ = true;
         } else {
@@ -297,13 +303,13 @@ void AprilTagStage::Process(const StageContext& ctx, FrameResult& result) {
         if (backend_->is_gpu()) {
           std::fprintf(stderr,
                        "AprilTagStage: GPU UpdateSettings failed (unknown error); falling back to CPU\n");
-          backend_ = CreateCpuAprilTagBackend(effective_det, thread_hook);
+          backend_ = CreateCpuAprilTagBackend(backend_det, thread_hook);
           custom_backend_injected_.store(false, std::memory_order_release);
           gpu_fallback_active_ = true;
         }
       }
     }
-    applied_settings_ = effective_det;
+    applied_settings_ = backend_det;
     has_applied_settings_ = true;
     const std::string bname =
         gpu_fallback_active_ ? "cpu-apriltag-fallback"

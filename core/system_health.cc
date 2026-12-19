@@ -23,7 +23,11 @@ namespace {
 
 constexpr double kBytesPerMiB = 1024.0 * 1024.0;
 constexpr double kPercentScale = 100.0;
-// Minimum elapsed wall time (1 ms) before computing process CPU % ratio.
+// Minimum wall-time window (250 ms) between process CPU % baseline advances so
+// rapid back-to-back Sample() polls do not collapse getrusage() deltas to 0%.
+constexpr double kProcCpuSampleWindowS = 0.25;
+// Minimum elapsed wall time (1 ms) before accepting an early initial non-zero
+// process CPU % reading prior to the first full 250 ms window.
 constexpr double kMinProcCpuSampleDtS = 1e-3;
 #if defined(__linux__)
 constexpr double kKiBPerMiB = 1024.0;
@@ -193,15 +197,18 @@ ThermalState QueryPlatformThermalState() noexcept {
 #endif
 
 nlohmann::json SystemHealth::ToJson() const {
+  auto finite_or_zero = [](double v) noexcept -> double {
+    return std::isfinite(v) ? v : 0.0;
+  };
   return {
-      {"os_uptime_s", os_uptime_s},
-      {"process_uptime_s", process_uptime_s},
+      {"os_uptime_s", finite_or_zero(os_uptime_s)},
+      {"process_uptime_s", finite_or_zero(process_uptime_s)},
       {"rebooted_recently", rebooted_recently},
       {"thermal_state", std::string(ThermalStateToString(thermal_state))},
-      {"cpu_pct", cpu_pct},
-      {"process_cpu_pct", process_cpu_pct},
-      {"load_avg_1m", load_avg_1m},
-      {"memory_mb", memory_mb},
+      {"cpu_pct", finite_or_zero(cpu_pct)},
+      {"process_cpu_pct", finite_or_zero(process_cpu_pct)},
+      {"load_avg_1m", finite_or_zero(load_avg_1m)},
+      {"memory_mb", finite_or_zero(memory_mb)},
   };
 }
 
@@ -293,19 +300,32 @@ SystemHealth SystemHealthMonitor::Sample() {
     h.cpu_pct = FallbackCpuPctFromLoad(h.load_avg_1m);
   }
 
-  // Compute vision process CPU % (can exceed 100% on multi-core, clamp to cores*100).
+  // Compute vision process CPU % over a >= 250 ms rolling baseline window so
+  // rapid back-to-back Sample() calls retain the last valid reading instead of
+  // resetting getrusage() ticks to 0.0%.
   const double proc_cpu_s = QueryProcessCpuSeconds();
-  if (has_prev_proc_cpu_ && now_ns > prev_proc_wall_ns_) {
+  if (!has_prev_proc_cpu_) {
+    prev_proc_wall_ns_ = now_ns;
+    prev_proc_cpu_s_ = proc_cpu_s;
+    has_prev_proc_cpu_ = true;
+  } else if (now_ns > prev_proc_wall_ns_) {
     const double dt_s =
         static_cast<double>(now_ns - prev_proc_wall_ns_) * kSecondsPerNs;
     const double d_cpu = std::max(0.0, proc_cpu_s - prev_proc_cpu_s_);
-    if (dt_s > kMinProcCpuSampleDtS) {
-      h.process_cpu_pct = std::max(0.0, (d_cpu / dt_s) * kPercentScale);
+    if (dt_s >= kProcCpuSampleWindowS) {
+      last_process_cpu_pct_ = std::max(0.0, (d_cpu / dt_s) * kPercentScale);
+      has_process_cpu_pct_ = true;
+      prev_proc_wall_ns_ = now_ns;
+      prev_proc_cpu_s_ = proc_cpu_s;
+    } else if (!has_process_cpu_pct_ && dt_s >= kMinProcCpuSampleDtS &&
+               d_cpu > 0.0) {
+      // Early first non-zero reading before the initial 250 ms window completes;
+      // keep the original baseline intact so the full window stays accurate.
+      last_process_cpu_pct_ = std::max(0.0, (d_cpu / dt_s) * kPercentScale);
+      has_process_cpu_pct_ = true;
     }
   }
-  prev_proc_wall_ns_ = now_ns;
-  prev_proc_cpu_s_ = proc_cpu_s;
-  has_prev_proc_cpu_ = true;
+  h.process_cpu_pct = last_process_cpu_pct_;
 
   if (simulated_reboot_active_) {
     const double sim_elapsed_s =

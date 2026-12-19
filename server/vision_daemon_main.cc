@@ -53,6 +53,10 @@ int main(int argc, char** argv) {
           ? "replay"
           : (cfg.demo_mode ? "synthetic-demo" : "live-camera");
 
+  // Ensure GPU_APRILTAGS_CACHE_DIR points to a persistent directory before any
+  // Metal detector or backend probe runs so PSO binary archives survive reboot.
+  vision::server::EnsurePersistentMetalCacheEnv(cfg.config_path);
+
   // VisionServer resolves relative input/output paths (web_dir, replay_dir,
   // config_path, record_dir, unlock_token_file, field layout) and computes the
   // running executable SHA-256 on construction / Start().

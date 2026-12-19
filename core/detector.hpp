@@ -229,7 +229,7 @@ struct DetectorSettings {
   float quad_sigma{kDefaultQuadSigma};
   int cpu_threads{kDefaultCpuThreads};
   bool refine_edges{true};
-  bool refine_photometric_interior{false};
+  bool refine_photometric_interior{true};
   bool allow_contiguous_3bit{true};
   int max_hamming{kDefaultMaxHamming};
   double min_decision_margin{kDefaultMinDecisionMargin};

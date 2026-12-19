@@ -60,7 +60,8 @@ export type MatchEventKind =
   | 'high_ambiguity'
   | 'single_tag_rejected'
   | 'disagreement'
-  | 'pose_lost';
+  | 'pose_lost'
+  | 'camera_quarantined';
 
 export interface MatchEventDescriptor {
   kind: MatchEventKind;
@@ -92,6 +93,12 @@ export const MATCH_EVENT_DESCRIPTORS: readonly MatchEventDescriptor[] = [
     kind: 'pose_lost',
     label: 'Pose Lost',
     shortLabel: 'Pose Lost',
+    severity: 'fault',
+  },
+  {
+    kind: 'camera_quarantined',
+    label: 'Camera Quarantined',
+    shortLabel: 'Quarantined',
     severity: 'fault',
   },
 ] as const;

@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -53,6 +54,7 @@ struct MatchEventCounts {
   uint64_t single_tag_rejected{0};
   uint64_t disagreement{0};
   uint64_t pose_lost{0};
+  uint64_t camera_quarantined{0};
 
   [[nodiscard]] nlohmann::json ToJson() const;
   static MatchEventCounts FromJson(const nlohmann::json& j);
@@ -148,6 +150,7 @@ struct MatchCameraTelemetry {
   double reproj_error_px{0.0};
   double fps{0.0};
   bool high_ambiguity_warning{false};
+  bool quarantined{false};
 };
 
 struct MatchFusionTelemetry {
@@ -164,6 +167,10 @@ struct MatchFusionTelemetry {
 struct MatchTelemetrySnapshot {
   MatchFusionTelemetry fusion{};
   std::vector<MatchCameraTelemetry> cameras;
+  // Optional discrete event tags stamped directly on this telemetry sample
+  // (e.g. "camera_quarantined"). Recognized event names also increment
+  // MatchManifest::event_counts.
+  std::vector<std::string> extra_events;
 };
 
 struct MatchRecordingStatus {
@@ -372,6 +379,7 @@ class MatchVideoRecorder {
     bool prev_high_ambiguity{false};
     bool prev_single_tag_rejected{false};
     bool prev_disagreement{false};
+    std::set<std::string> prev_quarantined_keys;
     std::map<std::string, ActiveTrack> tracks_by_key;
     std::map<std::string, int> used_slugs;
   };

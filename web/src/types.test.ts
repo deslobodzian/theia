@@ -16,6 +16,7 @@ import {
   DEFAULT_ASYNC_MAX_RESULT_AGE_MS,
   DEFAULT_ASYNC_ML_TARGET_FPS,
   DEFAULT_BANDWIDTH_CAP_KBPS,
+  DEFAULT_BLUR_CAPPED_MAX_EXPOSURE_MS,
   DEFAULT_CHARUCO_COLS,
   DEFAULT_CHARUCO_MARKER_SIZE_M,
   DEFAULT_CHARUCO_ROWS,
@@ -54,6 +55,7 @@ import {
   isCameraConfigured,
   isCameraPoseCapable,
   isCameraUpsideDown,
+  MAX_BLUR_CAPPED_MAX_EXPOSURE_MS,
   MAX_CHARUCO_DIM,
   MAX_CHARUCO_MARKER_RATIO,
   MAX_CHARUCO_SQUARE_SIZE_M,
@@ -73,6 +75,7 @@ import {
   MAX_SLAM_VOXEL_HITS,
   MAX_STAGE_TARGET_FPS,
   MAX_TAG_SIZE_PX,
+  MIN_BLUR_CAPPED_MAX_EXPOSURE_MS,
   MIN_CHARUCO_DIM,
   MIN_CHARUCO_SQUARE_SIZE_M,
   MIN_CHECKERBOARD_DIM,
@@ -96,6 +99,7 @@ import {
   normalizeField3dState,
   normalizeFmsState,
   normalizeMatchListResponse,
+  normalizeMatchManifest,
   normalizeMatchOverlaysResponse,
   normalizeMatchRecordingConfig,
   normalizeMatchRecordingStatus,
@@ -1469,5 +1473,123 @@ describe('decodeVis2Packet', () => {
         raw_invalid_extrinsics: {x_m: 'nan'},
       }),
     ).toBe(true);
+  });
+
+  it('defaults refine_photometric_interior to true, exports blur-capped AE bounds, and normalizes quarantine/latency_calibration/camera_quarantined', () => {
+    expect(MIN_BLUR_CAPPED_MAX_EXPOSURE_MS).toBe(0.2);
+    expect(MAX_BLUR_CAPPED_MAX_EXPOSURE_MS).toBe(20.0);
+    expect(DEFAULT_BLUR_CAPPED_MAX_EXPOSURE_MS).toBe(2.5);
+
+    expect(normalizeDetectorSettings({}).refine_photometric_interior).toBe(true);
+    expect(
+      normalizeDetectorSettings({refine_photometric_interior: false})
+        .refine_photometric_interior,
+    ).toBe(false);
+
+    const cam = normalizeCameraState({
+      stable_key: 'cam-q',
+      camera_id: 1,
+      name: 'Front_Left',
+      usb_port: 'usb-2',
+      device_id: 'dev-2',
+      enabled: true,
+      quarantined: true,
+      quarantine_reason: 'sustained_pose_bias',
+      quarantine_residual_m: 0.24,
+      quarantine_residual_deg: 6.5,
+      latency_calibration: {
+        active: true,
+        sample_count: 35,
+        gyro_sample_count: 70,
+        elapsed_s: 2.3,
+      },
+      status: 'ok',
+      os_fault: 'none',
+      fault_message: '',
+      port_swapped: false,
+      identify_active: false,
+      identify_remaining_ms: 0,
+      active_backend: 'gpu-metal-dense',
+      requested_mode: {width: 1280, height: 720, fps: 60, format: 'Gray8'},
+      negotiated_mode: {width: 1280, height: 720, fps: 60, format: 'Gray8'},
+      mode_mismatch: false,
+      fps_degraded: false,
+      actual_fps: 60,
+      latency_ms: 2,
+      frame_age_ms: 10,
+      estimated_bitrate_kbps: 400,
+      frames_captured: 10,
+      frames_processed: 10,
+      frames_dropped: 0,
+      visible_tag_count: 1,
+      requested_controls: {
+        auto_exposure: false,
+        exposure_ms: 2.5,
+        auto_gain: false,
+        gain: 10,
+        blur_capped_ae: true,
+        max_auto_exposure_ms: 2.5,
+      },
+      actual_controls: {
+        auto_exposure: false,
+        exposure_ms: 2.5,
+        auto_gain: false,
+        gain: 10,
+      },
+      capabilities: {manual_exposure_supported: true, manual_gain_supported: true, notice: ''},
+      exposure_ignored: false,
+      gain_ignored: false,
+      calibrated_for_resolution: true,
+      active_calibration_key: '1280x720',
+      calibrations: {},
+      calibration_session: {
+        active: false,
+        resolution_key: '1280x720',
+        samples_captured: 0,
+        min_samples: 10,
+        coverage_grid: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        scale_buckets: {near: 0, mid: 0, far: 0},
+        skew_diversity_ok: false,
+        ready_to_solve: false,
+        guidance: '',
+        last_reproj_error_px: null,
+        last_quality_label: null,
+        error: null,
+      },
+      extrinsics: null,
+      detector: {} as never,
+      stream: {enabled: true, max_fps: 15, scale: 0.5, quality: 72},
+      latest_result: null,
+    });
+    expect(cam.quarantined).toBe(true);
+    expect(cam.quarantine_reason).toBe('sustained_pose_bias');
+    expect(cam.quarantine_residual_m).toBeCloseTo(0.24);
+    expect(cam.quarantine_residual_deg).toBeCloseTo(6.5);
+    expect(cam.latency_calibration).toEqual({
+      active: true,
+      sample_count: 35,
+      gyro_sample_count: 70,
+      elapsed_s: 2.3,
+    });
+
+    const manifest = normalizeMatchManifest({
+      match_id: 'q10',
+      event_counts: {
+        high_ambiguity: 1,
+        single_tag_rejected: 0,
+        disagreement: 2,
+        pose_lost: 0,
+        camera_quarantined: 3,
+      },
+      tracks: [],
+    });
+    expect(manifest?.event_counts.camera_quarantined).toBe(3);
+
+    const legacyManifest = normalizeMatchManifest({
+      match_id: 'q09',
+      event_counts: {high_ambiguity: 0, single_tag_rejected: 0, disagreement: 0, pose_lost: 0},
+      tracks: [],
+    });
+    expect(legacyManifest?.event_counts.camera_quarantined).toBe(0);
   });
 });

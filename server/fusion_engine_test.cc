@@ -1,3 +1,4 @@
+#include "server/camera_quarantine.hpp"
 #include "server/fusion_engine.hpp"
 
 #include <array>
@@ -1264,6 +1265,158 @@ TEST(FusionEngineUnitTest,
   ASSERT_EQ(f_rej.per_camera_poses.size(), 1u);
   EXPECT_FALSE(f_rej.per_camera_poses[0].included_in_fusion);
   EXPECT_EQ(f_rej.per_camera_poses[0].exclude_reason, "single_tag_rejected");
+}
+
+TEST(CameraQuarantineTest, ThreeCamerasLatchAfter15BadFramesAndResetOnAgreement) {
+  CameraQuarantineMonitor mon;
+
+  // 1. 14 consecutive bad frames on cam-c do NOT latch quarantine, and
+  //    duplicate sequence numbers on the same frame do NOT double-count.
+  for (uint64_t seq = 1; seq <= 14; ++seq) {
+    const std::vector<QuarantineCameraSample> samples = {
+        {"cam-a", Pose2d{2.00, 3.00, 0.10}, seq, true},
+        {"cam-b", Pose2d{2.02, 2.99, 0.11}, seq, true},
+        {"cam-c", Pose2d{2.25, 3.00, 0.10}, seq, true},  // +0.24 m > 0.15 m
+    };
+    EXPECT_TRUE(mon.Update(samples).empty());
+    // Re-evaluating the exact same frame sequence must be a no-op.
+    EXPECT_TRUE(mon.Update(samples).empty());
+    EXPECT_FALSE(mon.IsQuarantined("cam-c"));
+  }
+  EXPECT_EQ(mon.GetState("cam-c").consecutive_bad_frames, 14u);
+
+  // 2. One agreeing frame resets cam-c's streak back to 0.
+  EXPECT_TRUE(mon.Update({
+      {"cam-a", Pose2d{2.00, 3.00, 0.10}, 15, true},
+      {"cam-b", Pose2d{2.02, 2.99, 0.11}, 15, true},
+      {"cam-c", Pose2d{2.01, 3.01, 0.10}, 15, true},
+  }).empty());
+  EXPECT_EQ(mon.GetState("cam-c").consecutive_bad_frames, 0u);
+  EXPECT_FALSE(mon.IsQuarantined("cam-c"));
+
+  // 3. 15 consecutive bad frames latch quarantine with reason + EWMA residual.
+  std::vector<std::string> newly;
+  for (uint64_t i = 1; i <= kQuarantineMinConsecutiveFrames; ++i) {
+    const uint64_t seq = 100 + i;
+    newly = mon.Update({
+        {"cam-a", Pose2d{2.00, 3.00, 0.10}, seq, true},
+        {"cam-b", Pose2d{2.02, 2.99, 0.11}, seq, true},
+        {"cam-c", Pose2d{2.25, 3.00, 0.10 + 7.0 * vision::kDegToRad}, seq,
+         true},
+    });
+    if (i < kQuarantineMinConsecutiveFrames) {
+      EXPECT_TRUE(newly.empty());
+      EXPECT_FALSE(mon.IsQuarantined("cam-c"));
+    }
+  }
+  ASSERT_EQ(newly.size(), 1u);
+  EXPECT_EQ(newly[0], "cam-c");
+  EXPECT_TRUE(mon.IsQuarantined("cam-c"));
+  EXPECT_FALSE(mon.IsQuarantined("cam-a"));
+  EXPECT_FALSE(mon.IsQuarantined("cam-b"));
+  const auto st = mon.GetState("cam-c");
+  EXPECT_EQ(st.reason, "sustained_pose_bias");
+  EXPECT_GT(st.ewma_residual_m, kQuarantineResidualThresholdM);
+  EXPECT_GT(st.ewma_residual_deg, kQuarantineResidualThresholdDeg);
+
+  // 4. Latched quarantine persists even if cam-c agrees again until Clear().
+  EXPECT_TRUE(mon.Update({
+      {"cam-a", Pose2d{2.00, 3.00, 0.10}, 200, true},
+      {"cam-b", Pose2d{2.02, 2.99, 0.11}, 200, true},
+      {"cam-c", Pose2d{2.01, 3.00, 0.10}, 200, true},
+  }).empty());
+  EXPECT_TRUE(mon.IsQuarantined("cam-c"));
+
+  EXPECT_TRUE(mon.Clear("cam-c"));
+  EXPECT_FALSE(mon.IsQuarantined("cam-c"));
+  EXPECT_EQ(mon.GetState("cam-c").consecutive_bad_frames, 0u);
+}
+
+TEST(CameraQuarantineTest,
+     TwoCamerasFailClosedWithoutGyroAndDisambiguateWithAlignedGyro) {
+  CameraQuarantineMonitor mon;
+
+  // Without aligned gyro, 2 disagreeing cameras MUST NEVER latch quarantine.
+  for (uint64_t seq = 1; seq <= 30; ++seq) {
+    const auto newly = mon.Update(
+        {
+            {"cam-a", Pose2d{2.00, 3.00, 0.0}, seq, true},
+            {"cam-b", Pose2d{2.40, 3.00, 12.0 * vision::kDegToRad}, seq, true},
+        },
+        std::nullopt);
+    EXPECT_TRUE(newly.empty());
+  }
+  EXPECT_FALSE(mon.IsQuarantined("cam-a"));
+  EXPECT_FALSE(mon.IsQuarantined("cam-b"));
+
+  // Tied 2-vs-2 clusters MUST also fail closed (never pick a random pair).
+  for (uint64_t seq = 40; seq <= 70; ++seq) {
+    const auto newly = mon.Update({
+        {"cam-a", Pose2d{1.00, 1.00, 0.0}, seq, true},
+        {"cam-b", Pose2d{1.02, 1.01, 0.0}, seq, true},
+        {"cam-c", Pose2d{2.50, 1.00, 0.0}, seq, true},
+        {"cam-d", Pose2d{2.52, 1.01, 0.0}, seq, true},
+    });
+    EXPECT_TRUE(newly.empty());
+  }
+  EXPECT_FALSE(mon.IsQuarantined("cam-a"));
+  EXPECT_FALSE(mon.IsQuarantined("cam-c"));
+
+  // With field-aligned gyro matching cam-a (<= 2 deg) and disagreeing with
+  // cam-b (>= 6 deg), cam-b latches after 15 frames while cam-a stays clean.
+  std::vector<std::string> newly;
+  for (uint64_t i = 1; i <= kQuarantineMinConsecutiveFrames; ++i) {
+    const uint64_t seq = 100 + i;
+    newly = mon.Update(
+        {
+            {"cam-a", Pose2d{2.00, 3.00, 1.0 * vision::kDegToRad}, seq, true},
+            {"cam-b", Pose2d{2.35, 3.00, 10.0 * vision::kDegToRad}, seq, true},
+        },
+        /*aligned_gyro_yaw_rad=*/0.0);
+  }
+  ASSERT_EQ(newly.size(), 1u);
+  EXPECT_EQ(newly[0], "cam-b");
+  EXPECT_TRUE(mon.IsQuarantined("cam-b"));
+  EXPECT_FALSE(mon.IsQuarantined("cam-a"));
+}
+
+TEST(CameraQuarantineTest,
+     FusionEngineExcludesQuarantinedCameraFromPairingAndOutput) {
+  const FieldLayout empty_layout;
+  const int64_t cap_ns = kBaseTimeNs - 10'000'000LL;
+  const FrameResult r_a = MakePoseFrameResult(cap_ns, 2.00, 3.00, 0.0, 2);
+  const FrameResult r_b = MakePoseFrameResult(cap_ns, 2.02, 3.00, 0.0, 2);
+  const FrameResult r_q = MakePoseFrameResult(cap_ns, 8.00, 3.00, 0.5, 2);
+
+  PerCameraFusionInput in_a = MakeSimpleCameraInput(0, "k-a", "cam-a", r_a);
+  PerCameraFusionInput in_b = MakeSimpleCameraInput(1, "k-b", "cam-b", r_b);
+  PerCameraFusionInput in_q = MakeSimpleCameraInput(2, "k-q", "cam-q", r_q);
+  in_q.pre_exclude_reason = "quarantined";
+
+  const SynchronizedSelection synced = SelectSynchronizedCameraFrames(
+      {in_a, in_b, in_q}, {{r_a}, {r_b}, {r_q}}, kBaseTimeNs,
+      vision::kStaleFrameThresholdMs, 50'000'000LL);
+  ASSERT_EQ(synced.inputs.size(), 3u);
+  EXPECT_EQ(synced.inputs[2].pre_exclude_reason, "quarantined");
+
+  const FusionSnapshot fused = ComputeMultiCameraFusion(
+      synced.inputs, empty_layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+      vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+  ASSERT_TRUE(fused.valid);
+  EXPECT_NEAR(fused.pose_2d.x_m, 2.01, 0.02);
+  ASSERT_EQ(fused.quarantined_cameras.size(), 1u);
+  EXPECT_EQ(fused.quarantined_cameras[0], "cam-q");
+  ASSERT_EQ(fused.quarantined_camera_keys.size(), 1u);
+  EXPECT_EQ(fused.quarantined_camera_keys[0], "k-q");
+  ASSERT_EQ(fused.per_camera_poses.size(), 3u);
+  EXPECT_FALSE(fused.per_camera_poses[2].included_in_fusion);
+  EXPECT_EQ(fused.per_camera_poses[2].exclude_reason, "quarantined");
+
+  const auto fj = ToJson(fused);
+  ASSERT_TRUE(fj.contains("quarantined_cameras"));
+  ASSERT_TRUE(fj.contains("quarantined_camera_keys"));
+  EXPECT_EQ(fj["quarantined_cameras"], nlohmann::json::array({"cam-q"}));
+  EXPECT_EQ(fj["quarantined_camera_keys"], nlohmann::json::array({"k-q"}));
 }
 
 }  // namespace

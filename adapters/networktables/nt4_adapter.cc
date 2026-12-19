@@ -475,6 +475,8 @@ void NetworkTablesAdapter::Reconfigure(NetworkTablesConfig config) {
     invalid_extrinsics_cameras_.clear();
     stage_faulted_cameras_.clear();
     valid_extrinsics_cameras_.clear();
+    quarantined_cameras_.clear();
+    last_quarantined_cameras_.clear();
     ResetGyroStateLocked();
     // Keep camera_health_sets_known_ sticky across Reconfigure so a reconnect
     // before the caller's next SyncNt4HealthLocked fails closed (unhealthy).
@@ -620,7 +622,9 @@ void NetworkTablesAdapter::UnpublishCamera(std::string_view camera_name_or_slug)
   const bool had_ext_err = invalid_extrinsics_cameras_.erase(slug) > 0;
   const bool had_stage_err = stage_faulted_cameras_.erase(slug) > 0;
   const bool had_ext_ok = valid_extrinsics_cameras_.erase(slug) > 0;
-  if ((had_ext_err || had_stage_err || had_ext_ok) && config_.enabled) {
+  const bool had_quarantined = quarantined_cameras_.erase(slug) > 0;
+  if ((had_ext_err || had_stage_err || had_ext_ok || had_quarantined) &&
+      config_.enabled) {
     PublishHealthLocked(/*force_publish=*/false);
   }
   if (!unpubs.empty()) {
@@ -667,8 +671,10 @@ void NetworkTablesAdapter::ComputeEffectiveHealthLocked(
                   invalid_extrinsics_cameras_);
   append_cam_list("Invalid camera pipeline stages for ",
                   stage_faulted_cameras_);
+  append_cam_list("Quarantined cameras: ", quarantined_cameras_);
   if (camera_health_sets_known_ && valid_extrinsics_cameras_.empty() &&
-      invalid_extrinsics_cameras_.empty() && stage_faulted_cameras_.empty()) {
+      invalid_extrinsics_cameras_.empty() && stage_faulted_cameras_.empty() &&
+      quarantined_cameras_.empty()) {
     append_msg("No enabled connected cameras available");
   }
 }
@@ -679,12 +685,15 @@ void NetworkTablesAdapter::PublishHealthLocked(bool force_publish) {
   std::string err_val;
   ComputeEffectiveHealthLocked(healthy_val, err_val);
   const std::string layout_hash = LayoutHashShort(config_.layout_sha256);
+  const std::vector<std::string> quarantined_vec(quarantined_cameras_.begin(),
+                                                 quarantined_cameras_.end());
   const bool changed =
       force_publish || (healthy_val != last_overall_healthy_) ||
       (err_val != last_overall_error_) ||
       (config_.layout_name != last_layout_name_) ||
       (config_.layout_version != last_layout_version_) ||
-      (layout_hash != last_layout_hash_);
+      (layout_hash != last_layout_hash_) ||
+      (quarantined_vec != last_quarantined_cameras_);
   if (!changed) {
     return;
   }
@@ -693,6 +702,7 @@ void NetworkTablesAdapter::PublishHealthLocked(bool force_publish) {
   last_layout_name_ = config_.layout_name;
   last_layout_version_ = config_.layout_version;
   last_layout_hash_ = layout_hash;
+  last_quarantined_cameras_ = quarantined_vec;
   const int32_t uid_healthy =
       EnsureTopicLocked(config_.table_prefix + "/healthy", "boolean", true);
   const int32_t uid_layout_err =
@@ -703,6 +713,8 @@ void NetworkTablesAdapter::PublishHealthLocked(bool force_publish) {
       config_.table_prefix + "/field_layout_version", "string", true);
   const int32_t uid_layout_hash = EnsureTopicLocked(
       config_.table_prefix + "/field_layout_hash", "string", true);
+  const int32_t uid_quarantined = EnsureTopicLocked(
+      config_.table_prefix + "/quarantined_cameras", "string[]", true);
   if (connected_.load(std::memory_order_acquire)) {
     QueueBinaryBatchLocked({
         Nt4BinaryFrame{uid_healthy, 0, static_cast<int32_t>(Nt4TypeId::kBoolean),
@@ -717,6 +729,9 @@ void NetworkTablesAdapter::PublishHealthLocked(bool force_publish) {
                        config_.layout_version},
         Nt4BinaryFrame{uid_layout_hash, 0,
                        static_cast<int32_t>(Nt4TypeId::kString), layout_hash},
+        Nt4BinaryFrame{uid_quarantined, 0,
+                       static_cast<int32_t>(Nt4TypeId::kStringArray),
+                       quarantined_vec},
     });
   }
 }
@@ -813,12 +828,14 @@ void NetworkTablesAdapter::SetLayoutStatus(bool layout_valid,
 void NetworkTablesAdapter::SetCameraHealthSets(
     std::vector<std::string> invalid_extrinsics_cameras,
     std::vector<std::string> stage_faulted_cameras,
-    std::vector<std::string> healthy_cameras) {
+    std::vector<std::string> healthy_cameras,
+    std::vector<std::string> quarantined_cameras) {
   std::lock_guard lock(mutex_);
   camera_health_sets_known_ = true;
   invalid_extrinsics_cameras_.clear();
   stage_faulted_cameras_.clear();
   valid_extrinsics_cameras_.clear();
+  quarantined_cameras_.clear();
   for (const auto& name : invalid_extrinsics_cameras) {
     invalid_extrinsics_cameras_.insert(SanitizeNt4TopicSegment(name));
   }
@@ -828,10 +845,14 @@ void NetworkTablesAdapter::SetCameraHealthSets(
       stage_faulted_cameras_.insert(slug);
     }
   }
+  for (const auto& name : quarantined_cameras) {
+    quarantined_cameras_.insert(SanitizeNt4TopicSegment(name));
+  }
   for (const auto& name : healthy_cameras) {
     const std::string slug = SanitizeNt4TopicSegment(name);
     if (!invalid_extrinsics_cameras_.count(slug) &&
-        !stage_faulted_cameras_.count(slug)) {
+        !stage_faulted_cameras_.count(slug) &&
+        !quarantined_cameras_.count(slug)) {
       valid_extrinsics_cameras_.insert(slug);
     }
   }
@@ -851,6 +872,12 @@ void NetworkTablesAdapter::PublishFrame(const FrameResult& result,
   if (!config_.enabled) return;
 
   const std::string slug = SanitizeNt4TopicSegment(result.camera_name);
+  if (quarantined_cameras_.count(slug) > 0 ||
+      result.pose_trust == "quarantined") {
+    valid_extrinsics_cameras_.erase(slug);
+    PublishHealthLocked(/*force_publish=*/false);
+    return;
+  }
   const std::string base = config_.table_prefix + "/" + slug;
 
   const int32_t uid_observation =
@@ -1935,6 +1962,7 @@ void NetworkTablesAdapter::IoLoop() {
       std::string layout_name_val;
       std::string layout_ver_val;
       std::string layout_hash_val;
+      std::vector<std::string> quarantined_val;
       int32_t demo_uid = 0;
       int32_t replay_uid = 0;
       int32_t source_uid = 0;
@@ -1943,6 +1971,7 @@ void NetworkTablesAdapter::IoLoop() {
       int32_t layout_name_uid = 0;
       int32_t layout_ver_uid = 0;
       int32_t layout_hash_uid = 0;
+      int32_t quarantined_uid = 0;
       bool aborted_for_reconnect = false;
       {
         std::lock_guard lock(mutex_);
@@ -1958,11 +1987,14 @@ void NetworkTablesAdapter::IoLoop() {
           layout_name_val = config_.layout_name;
           layout_ver_val = config_.layout_version;
           layout_hash_val = LayoutHashShort(config_.layout_sha256);
+          quarantined_val.assign(quarantined_cameras_.begin(),
+                                 quarantined_cameras_.end());
           last_overall_healthy_ = healthy_val;
           last_overall_error_ = layout_err_val;
           last_layout_name_ = layout_name_val;
           last_layout_version_ = layout_ver_val;
           last_layout_hash_ = layout_hash_val;
+          last_quarantined_cameras_ = quarantined_val;
           auto ensure_topic_uid = [&](const std::string& tname,
                                       const std::string& ttype,
                                       bool retained) -> int32_t {
@@ -1992,6 +2024,8 @@ void NetworkTablesAdapter::IoLoop() {
               config_.table_prefix + "/field_layout_version", "string", true);
           layout_hash_uid = ensure_topic_uid(
               config_.table_prefix + "/field_layout_hash", "string", true);
+          quarantined_uid = ensure_topic_uid(
+              config_.table_prefix + "/quarantined_cameras", "string[]", true);
           if (config_.use_imu_prior) {
             ctrl.push_back({
                 {"method", "subscribe"},
@@ -2082,6 +2116,9 @@ void NetworkTablesAdapter::IoLoop() {
         append_frame(Nt4BinaryFrame{layout_hash_uid, 0,
                                     static_cast<int32_t>(Nt4TypeId::kString),
                                     layout_hash_val});
+        append_frame(Nt4BinaryFrame{
+            quarantined_uid, 0, static_cast<int32_t>(Nt4TypeId::kStringArray),
+            quarantined_val});
         if (!SendBinary(sock, init_bin)) {
           DisconnectSocket(sock);
           continue;

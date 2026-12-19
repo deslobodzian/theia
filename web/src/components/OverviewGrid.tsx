@@ -318,6 +318,14 @@ export function OverviewGrid({
               </>
             )}
           </span>
+          {snapshot.stream_shed_for_fms && (
+            <StatusBadge
+              className="fms-shed-badge"
+              severity="warn"
+              label="FMS Match — Video Paused"
+              title="Browser video encoding is paused during FMS-attached enabled matches; detection and NT4 remain live."
+            />
+          )}
         </div>
 
         <div className="bandwidth-bar-actions">

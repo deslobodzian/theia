@@ -7,6 +7,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/blur_capped_exposure.hpp"
 #include "core/recording_source.hpp"
 
 namespace vision {
@@ -260,6 +261,11 @@ struct CameraRunner::WorkerState : std::enable_shared_from_this<WorkerState> {
   int64_t retry_at_ns{0};
   int64_t retry_delay_ns{kDefaultFirstRetryNs};
   uint64_t open_reports{0};
+
+  // Software motion-blur-capped auto-exposure controller (leaf mutex, never
+  // held across source I/O or other locks).
+  std::mutex blur_ae_mu;
+  BlurCappedExposureController blur_ae;
 };
 
 CameraRunner::CameraRunner(Config&& config) {
@@ -581,6 +587,11 @@ void CameraRunner::SetOnConnectionEvent(ConnectionEventCallback callback) {
 void CameraRunner::SetPipelineCameraName(std::string name) {
   std::lock_guard lk(state_->stats_mu);
   state_->camera_name_override = std::move(name);
+}
+
+void CameraRunner::ResetBlurCappedExposure() {
+  std::lock_guard lk(state_->blur_ae_mu);
+  state_->blur_ae.Reset();
 }
 
 bool CameraRunner::PublishFrame(const Frame& frame) {
@@ -1037,6 +1048,9 @@ bool CameraRunner::ProcessPendingFrameImpl(WorkerState& state, int64_t now_ns,
   uint64_t src_dropped = 0;
   CameraFault fault = CameraFault::kNone;
   std::string fault_msg;
+  bool run_blur_ae = false;
+  CameraControls blur_ae_cur_ctrl{};
+  ControlCapabilities blur_ae_caps{};
   {
     std::lock_guard slk(state.source_holder->mu);
     src_dropped = CumulativeSourceDropsLocked(*state.source_holder);
@@ -1049,6 +1063,46 @@ bool CameraRunner::ProcessPendingFrameImpl(WorkerState& state, int64_t now_ns,
       neg_fps = src->NegotiatedMode().fps;
       fault = src->fault();
       fault_msg = src->fault_message();
+      if (src_connected) {
+        blur_ae_cur_ctrl = src->GetControls();
+        if (blur_ae_cur_ctrl.blur_capped_ae) {
+          blur_ae_caps = src->GetControlCapabilities();
+          run_blur_ae = blur_ae_caps.manual_exposure_supported;
+        }
+      }
+    }
+  }
+
+  // Run motion-blur-capped auto-exposure off source/config locks (<= 4 Hz).
+  if (run_blur_ae) {
+    std::optional<CameraControls> next_ctrl;
+    {
+      std::lock_guard blk(state.blur_ae_mu);
+      next_ctrl = state.blur_ae.Step(*f, blur_ae_cur_ctrl, blur_ae_caps, now_ns,
+                                     &res.tags);
+    }
+    if (next_ctrl.has_value()) {
+      bool stale_snapshot = false;
+      {
+        std::lock_guard slk(state.source_holder->mu);
+        if (auto* src = state.source_holder->source.get();
+            src && src->IsConnected()) {
+          if (src->GetControls() == blur_ae_cur_ctrl) {
+            if (!src->SetControls(*next_ctrl)) {
+              state.control_failures.fetch_add(1, std::memory_order_relaxed);
+            }
+            ctrl_applied = src->controls_applied();
+            state.controls_applied.store(ctrl_applied,
+                                         std::memory_order_relaxed);
+          } else {
+            stale_snapshot = true;
+          }
+        }
+      }
+      if (stale_snapshot) {
+        std::lock_guard blk(state.blur_ae_mu);
+        state.blur_ae.Reset();
+      }
     }
   }
 

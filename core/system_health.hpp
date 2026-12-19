@@ -97,6 +97,8 @@ class SystemHealthMonitor {
   bool has_prev_proc_cpu_{false};
   int64_t prev_proc_wall_ns_{0};
   double prev_proc_cpu_s_{0.0};
+  bool has_process_cpu_pct_{false};
+  double last_process_cpu_pct_{0.0};
 
   bool simulated_reboot_active_{false};
   int64_t simulated_reboot_started_ns_{0};

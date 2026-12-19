@@ -20,6 +20,8 @@ extern "C" {
 #include "common/pjpeg.h"
 }
 
+#include "core/backends/coreml_ml_backend.hpp"
+#include "core/blur_capped_exposure.hpp"
 #include "core/calibration_session.hpp"
 #include "core/camera_runner.hpp"
 #include "core/capture/camera_factory.hpp"
@@ -27,6 +29,7 @@ extern "C" {
 #include "core/field_layout.hpp"
 #include "core/frame.hpp"
 #include "core/gyro_history.hpp"
+#include "core/latency_calibrator.hpp"
 #include "core/persistence.hpp"
 #include "core/pipeline_stage.hpp"
 #include "core/pose_history.hpp"
@@ -6791,6 +6794,636 @@ TEST(CameraRebindAndClassificationTest,
   EXPECT_EQ(EffectiveCameraHardwareId(lenient_loaded.cameras[cam.stable_key]),
             "usb:0af1:2076");
   std::filesystem::remove_all(tmp_dir, ec);
+}
+
+TEST(CoreMlCacheDirectoryTest, ResolvesPriorityAndFallsBackWhenUnwritable) {
+  const auto tmp_dir = UniqueTestTempDir("theia_coreml_cache_dir_test");
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+  std::filesystem::create_directories(tmp_dir, ec);
+
+  const auto override_dir = tmp_dir / "custom_override" / "coreml";
+  const auto home_dir = tmp_dir / "fake_home";
+  const auto fallback_dir = tmp_dir / "fallback_tmp";
+
+  // 1. Explicit THEIA_COREML_CACHE_DIR wins over HOME and auto-creates directory.
+  const auto got_override = ResolveCoreMlCacheDirectory(
+      override_dir.string(), home_dir.string(), fallback_dir.string());
+  EXPECT_EQ(got_override, override_dir);
+  EXPECT_TRUE(std::filesystem::is_directory(override_dir, ec));
+
+  // 2. Empty override falls through to $HOME/.cache/frc-vision/coreml.
+  const auto got_home = ResolveCoreMlCacheDirectory(
+      "", home_dir.string(), fallback_dir.string());
+  EXPECT_EQ(got_home, home_dir / ".cache" / "frc-vision" / "coreml");
+  EXPECT_TRUE(std::filesystem::is_directory(got_home, ec));
+
+  // 3. Empty override and empty HOME uses fallback directory.
+  const auto got_fallback =
+      ResolveCoreMlCacheDirectory("", "", fallback_dir.string());
+  EXPECT_EQ(got_fallback, fallback_dir);
+  EXPECT_TRUE(std::filesystem::is_directory(fallback_dir, ec));
+
+  // 4. Unwritable override (regular file path) gracefully falls back.
+  const auto blocking_file = tmp_dir / "not_a_dir";
+  {
+    std::ofstream ofs(blocking_file);
+    ofs << "occupied";
+  }
+  const auto got_unwritable = ResolveCoreMlCacheDirectory(
+      blocking_file.string(), home_dir.string(), fallback_dir.string());
+  EXPECT_EQ(got_unwritable, fallback_dir);
+
+  std::filesystem::remove_all(tmp_dir, ec);
+}
+
+TEST(PhotometricInteriorDefaultAndCalibrationGateTest,
+     DefaultsTrueAndGatesOnResolutionCalibrationWithoutRedundantUpdates) {
+  // Default DetectorSettings enables Stage 6.5 photometric interior refinement.
+  DetectorSettings default_det;
+  EXPECT_TRUE(default_det.refine_photometric_interior);
+
+  class SpyBackend final : public DetectorBackend {
+   public:
+    std::string name() const override { return "spy-metal"; }
+    bool is_gpu() const override { return true; }
+    void UpdateSettings(const DetectorSettings& s) override {
+      update_calls.fetch_add(1, std::memory_order_relaxed);
+      last_photometric.store(s.refine_photometric_interior,
+                             std::memory_order_release);
+    }
+    BackendDetectionOutput Detect(const uint8_t*, uint32_t, uint32_t, uint32_t,
+                                  const gpu_apriltags::CameraModel&) override {
+      return {};
+    }
+    std::atomic<int> update_calls{0};
+    std::atomic<bool> last_photometric{true};
+  };
+
+  auto spy = std::make_shared<SpyBackend>();
+  PipelineConfig cfg;
+  cfg.calibrated = false;
+  cfg.camera_model = gpu_apriltags::CameraModel::make_pinhole(
+      500.0, 500.0, 160.0, 120.0, 320, 240);
+  cfg.extrinsics = CameraExtrinsics{0.0, 0.0, 0.3, 0.0, 0.0, 0.0};
+  cfg.layout = MakeDefaultDemoFieldLayout();
+
+  VisionPipeline pipe(cfg, spy);
+
+  FrameMetadata meta;
+  meta.width = 320;
+  meta.height = 240;
+  meta.stride = 320;
+  meta.format = PixelFormat::kGray8;
+  meta.capture_time_ns = 1'000'000'000LL;
+  Frame frame = Frame::Owned(meta, std::vector<uint8_t>(320u * 240u, 128u));
+
+  // Uncalibrated: Stage 6.5 is gated OFF at backend while stored setting stays true.
+  (void)pipe.ProcessFrame(frame);
+  EXPECT_FALSE(spy->last_photometric.load(std::memory_order_acquire));
+  EXPECT_EQ(spy->update_calls.load(std::memory_order_relaxed), 1);
+  EXPECT_TRUE(pipe.GetConfigSnapshot().detector.refine_photometric_interior);
+
+  // Subsequent uncalibrated frames must NOT trigger redundant UpdateSettings().
+  (void)pipe.ProcessFrame(frame);
+  EXPECT_EQ(spy->update_calls.load(std::memory_order_relaxed), 1);
+
+  // Calibrated: Stage 6.5 turns ON at backend once and stays stable.
+  pipe.UpdateCalibration(cfg.camera_model, /*calibrated=*/true);
+  (void)pipe.ProcessFrame(frame);
+  EXPECT_TRUE(spy->last_photometric.load(std::memory_order_acquire));
+  EXPECT_EQ(spy->update_calls.load(std::memory_order_relaxed), 2);
+  (void)pipe.ProcessFrame(frame);
+  EXPECT_EQ(spy->update_calls.load(std::memory_order_relaxed), 2);
+
+  // Explicit user opt-out stays false even when calibrated.
+  DetectorSettings opt_out = pipe.GetConfigSnapshot().detector;
+  opt_out.refine_photometric_interior = false;
+  pipe.UpdateDetectorSettings(opt_out);
+  (void)pipe.ProcessFrame(frame);
+  EXPECT_FALSE(spy->last_photometric.load(std::memory_order_acquire));
+  EXPECT_EQ(spy->update_calls.load(std::memory_order_relaxed), 3);
+}
+
+TEST(SystemHealthJsonTest, SerializesFiniteProcessCpuPctAndLoadAvg1m) {
+  SystemHealth h;
+  h.os_uptime_s = 1234.5;
+  h.process_uptime_s = 45.2;
+  h.cpu_pct = 24.5;
+  h.process_cpu_pct = 18.75;
+  h.load_avg_1m = 1.42;
+  h.memory_mb = 96.0;
+  const nlohmann::json j = h.ToJson();
+  ASSERT_TRUE(j.contains("process_cpu_pct"));
+  ASSERT_TRUE(j.contains("load_avg_1m"));
+  EXPECT_DOUBLE_EQ(j.at("process_cpu_pct").get<double>(), 18.75);
+  EXPECT_DOUBLE_EQ(j.at("load_avg_1m").get<double>(), 1.42);
+
+  // Non-finite inputs fail safe to 0.0 in serialized JSON.
+  SystemHealth bad = h;
+  bad.process_cpu_pct = std::numeric_limits<double>::quiet_NaN();
+  bad.load_avg_1m = std::numeric_limits<double>::infinity();
+  const nlohmann::json j_bad = bad.ToJson();
+  EXPECT_DOUBLE_EQ(j_bad.at("process_cpu_pct").get<double>(), 0.0);
+  EXPECT_DOUBLE_EQ(j_bad.at("load_avg_1m").get<double>(), 0.0);
+
+  // Rapid back-to-back Sample() calls must retain the last non-zero
+  // process_cpu_pct instead of resetting getrusage() ticks and flashing 0.0%.
+  SystemHealthMonitor monitor;
+  volatile double burn = 0.0;
+  const auto burn_start = std::chrono::steady_clock::now();
+  while (std::chrono::steady_clock::now() - burn_start <
+         std::chrono::milliseconds(30)) {
+    for (int i = 0; i < 10000; ++i) {
+      burn += std::sin(static_cast<double>(i));
+    }
+  }
+  (void)burn;
+  const SystemHealth s1 = monitor.Sample();
+  EXPECT_GT(s1.process_cpu_pct, 0.0);
+  for (int i = 0; i < 5; ++i) {
+    const SystemHealth rapid = monitor.Sample();
+    EXPECT_GT(rapid.process_cpu_pct, 0.0);
+    EXPECT_DOUBLE_EQ(rapid.process_cpu_pct, s1.process_cpu_pct);
+  }
+}
+
+TEST(BlurCappedExposureTest,
+     PersistenceValidationLumaFormatsControlLawAndRunnerIntegration) {
+  // 1. Persistence JSON round-trip & fail-closed validation.
+  CameraControls ctrl;
+  ctrl.exposure_ms = 2.0;
+  ctrl.gain = 5.0;
+  ctrl.auto_exposure = true;
+  ctrl.auto_gain = true;
+  ctrl.blur_capped_ae = true;
+  ctrl.max_auto_exposure_ms = 3.2;
+
+  CameraControls parsed;
+  std::string err;
+  ASSERT_TRUE(CameraControlsFromJson(CameraControlsToJson(ctrl), &parsed, &err))
+      << err;
+  EXPECT_TRUE(parsed.blur_capped_ae);
+  EXPECT_DOUBLE_EQ(parsed.max_auto_exposure_ms, 3.2);
+  // Enabling blur_capped_ae forces hardware auto_exposure/auto_gain OFF.
+  EXPECT_FALSE(parsed.auto_exposure);
+  EXPECT_FALSE(parsed.auto_gain);
+
+  // Enabling blur_capped_ae or lowering max_auto_exposure_ms immediately clamps
+  // exposure_ms into [kMinBlurCappedMaxExposureMs, max_auto_exposure_ms].
+  CameraControls over_cap;
+  over_cap.exposure_ms = 5.0;
+  ASSERT_TRUE(CameraControlsFromJson(
+      nlohmann::json{{"blur_capped_ae", true}, {"max_auto_exposure_ms", 3.2}},
+      &over_cap, &err))
+      << err;
+  EXPECT_TRUE(over_cap.blur_capped_ae);
+  EXPECT_FALSE(over_cap.auto_exposure);
+  EXPECT_FALSE(over_cap.auto_gain);
+  EXPECT_DOUBLE_EQ(over_cap.exposure_ms, 3.2);
+
+  CameraControls under_floor;
+  under_floor.exposure_ms = 0.05;
+  ASSERT_TRUE(CameraControlsFromJson(
+      nlohmann::json{{"blur_capped_ae", true}, {"max_auto_exposure_ms", 2.5}},
+      &under_floor, &err))
+      << err;
+  EXPECT_DOUBLE_EQ(under_floor.exposure_ms, kMinBlurCappedMaxExposureMs);
+
+  // Legacy JSON omitting blur_capped_ae / max_auto_exposure_ms uses defaults.
+  CameraControls legacy;
+  ASSERT_TRUE(CameraControlsFromJson(
+      nlohmann::json{{"exposure_ms", 4.0},
+                     {"gain", 0.0},
+                     {"auto_exposure", false},
+                     {"auto_gain", true}},
+      &legacy, &err))
+      << err;
+  EXPECT_FALSE(legacy.blur_capped_ae);
+  EXPECT_DOUBLE_EQ(legacy.max_auto_exposure_ms, kDefaultBlurCappedMaxExposureMs);
+
+  // Out-of-range / non-bool inputs fail closed.
+  CameraControls reject;
+  EXPECT_FALSE(CameraControlsFromJson(
+      nlohmann::json{{"max_auto_exposure_ms", 0.1}}, &reject, &err));
+  EXPECT_FALSE(CameraControlsFromJson(
+      nlohmann::json{{"max_auto_exposure_ms", 25.0}}, &reject, &err));
+  EXPECT_FALSE(CameraControlsFromJson(
+      nlohmann::json{{"blur_capped_ae", "yes"}}, &reject, &err));
+
+  // 2. MeasureFrameLuma across Gray8, Bgra8, Rgb8, Bgr8, Yuyv + tag ROI bias.
+  auto make_solid = [](PixelFormat fmt, uint8_t r, uint8_t g, uint8_t b) {
+    FrameMetadata m;
+    m.width = 64;
+    m.height = 48;
+    m.format = fmt;
+    m.stride = m.width * static_cast<uint32_t>(BytesPerPixel(fmt));
+    std::vector<uint8_t> buf(static_cast<size_t>(m.stride) * m.height, 0u);
+    for (uint32_t y = 0; y < m.height; ++y) {
+      uint8_t* row = buf.data() + static_cast<size_t>(y) * m.stride;
+      for (uint32_t x = 0; x < m.width; ++x) {
+        if (fmt == PixelFormat::kGray8) {
+          row[x] = RgbToLumaBt601(r, g, b);
+        } else if (fmt == PixelFormat::kYuyv) {
+          row[x * 2 + 0] = RgbToLumaBt601(r, g, b);
+          row[x * 2 + 1] = 128u;
+        } else if (fmt == PixelFormat::kRgb8) {
+          row[x * 3 + 0] = r;
+          row[x * 3 + 1] = g;
+          row[x * 3 + 2] = b;
+        } else if (fmt == PixelFormat::kBgr8) {
+          row[x * 3 + 0] = b;
+          row[x * 3 + 1] = g;
+          row[x * 3 + 2] = r;
+        } else if (fmt == PixelFormat::kBgra8) {
+          row[x * 4 + 0] = b;
+          row[x * 4 + 1] = g;
+          row[x * 4 + 2] = r;
+          row[x * 4 + 3] = 255u;
+        }
+      }
+    }
+    return Frame::Owned(m, std::move(buf));
+  };
+  const double expected_y = static_cast<double>(RgbToLumaBt601(200u, 100u, 50u));
+  for (PixelFormat fmt : {PixelFormat::kGray8, PixelFormat::kYuyv,
+                          PixelFormat::kRgb8, PixelFormat::kBgr8,
+                          PixelFormat::kBgra8}) {
+    const Frame f = make_solid(fmt, 200u, 100u, 50u);
+    EXPECT_NEAR(MeasureFrameLuma(f), expected_y, 1.0);
+  }
+
+  // Tag ROI priority: bright frame (220) with dark tag quad (30) -> measures ~30.
+  {
+    FrameMetadata m;
+    m.width = 160;
+    m.height = 120;
+    m.stride = 160;
+    m.format = PixelFormat::kGray8;
+    std::vector<uint8_t> pix(160u * 120u, 220u);
+    for (uint32_t y = 40; y < 80; ++y) {
+      for (uint32_t x = 60; x < 100; ++x) {
+        pix[y * 160u + x] = 30u;
+      }
+    }
+    const Frame f = Frame::Owned(m, std::move(pix));
+    TagDetection td;
+    td.corners_px = {{{60.0, 80.0}, {100.0, 80.0}, {100.0, 40.0}, {60.0, 40.0}}};
+    std::vector<TagDetection> tags = {td};
+    EXPECT_NEAR(MeasureFrameLuma(f, &tags), 30.0, 2.0);
+  }
+
+  // 3. Control law: dark -> exposure ceiling -> gain ramp -> bright -> gain drop -> exposure drop.
+  BlurCappedExposureController ae;
+  ControlCapabilities caps;
+  caps.manual_exposure_supported = true;
+  caps.manual_gain_supported = true;
+  caps.min_exposure_ms = 0.2;
+  caps.max_exposure_ms = 50.0;
+  caps.min_gain = 0.0;
+  caps.max_gain = 100.0;
+
+  const Frame dark_frame = make_solid(PixelFormat::kGray8, 25u, 25u, 25u);
+  const Frame mid_frame = make_solid(PixelFormat::kGray8, 128u, 128u, 128u);
+  const Frame bright_frame = make_solid(PixelFormat::kGray8, 240u, 240u, 240u);
+
+  CameraControls state;
+  state.blur_capped_ae = true;
+  state.max_auto_exposure_ms = 2.5;
+  state.auto_exposure = false;
+  state.auto_gain = false;
+  state.exposure_ms = 0.8;
+  state.gain = 0.0;
+
+  int64_t t_ns = 1'000'000'000LL;
+  // Unsupported manual exposure guard -> skips cleanly.
+  ControlCapabilities unsupported = caps;
+  unsupported.manual_exposure_supported = false;
+  EXPECT_FALSE(ae.Step(dark_frame, state, unsupported, t_ns).has_value());
+
+  // First dark tick raises exposure while keeping gain at 0.
+  auto step1 = ae.Step(dark_frame, state, caps, t_ns);
+  ASSERT_TRUE(step1.has_value());
+  EXPECT_GT(step1->exposure_ms, state.exposure_ms);
+  EXPECT_LE(step1->exposure_ms, 2.5);
+  EXPECT_DOUBLE_EQ(step1->gain, 0.0);
+  state = *step1;
+
+  // Rate limit: 100 ms later (< 250 ms) returns nullopt.
+  EXPECT_FALSE(
+      ae.Step(dark_frame, state, caps, t_ns + 100LL * kNsPerMs).has_value());
+
+  // Continue stepping dark frames: exposure hits 2.5 ms ceiling and NEVER exceeds it,
+  // then gain ramps up toward 100.
+  bool saw_gain_ramp = false;
+  for (int i = 1; i <= 15; ++i) {
+    t_ns += kBlurCappedUpdateIntervalNs;
+    auto nxt = ae.Step(dark_frame, state, caps, t_ns);
+    if (nxt.has_value()) {
+      EXPECT_LE(nxt->exposure_ms, 2.5 + 1e-9);
+      if (nxt->gain > state.gain) {
+        EXPECT_NEAR(nxt->exposure_ms, 2.5, 0.11);
+        saw_gain_ramp = true;
+      }
+      state = *nxt;
+    }
+  }
+  EXPECT_NEAR(state.exposure_ms, 2.5, 0.05);
+  EXPECT_TRUE(saw_gain_ramp);
+  EXPECT_GT(state.gain, 30.0);
+
+  // Mid luma inside deadband -> no update.
+  t_ns += kBlurCappedUpdateIntervalNs;
+  EXPECT_FALSE(ae.Step(mid_frame, state, caps, t_ns).has_value());
+
+  // Bright frames: lower gain FIRST while holding exposure at 2.5 ms, then reduce exposure.
+  double prev_gain = state.gain;
+  bool saw_gain_drop_before_exp = false;
+  bool saw_exp_drop_after_gain_zero = false;
+  for (int i = 1; i <= 25; ++i) {
+    t_ns += kBlurCappedUpdateIntervalNs;
+    auto nxt = ae.Step(bright_frame, state, caps, t_ns);
+    if (nxt.has_value()) {
+      if (nxt->gain < prev_gain && prev_gain > 1.0) {
+        EXPECT_NEAR(nxt->exposure_ms, 2.5, 0.05);
+        saw_gain_drop_before_exp = true;
+      }
+      if (nxt->exposure_ms < state.exposure_ms) {
+        EXPECT_NEAR(nxt->gain, 0.0, 0.51);
+        saw_exp_drop_after_gain_zero = true;
+      }
+      prev_gain = nxt->gain;
+      state = *nxt;
+    }
+  }
+  EXPECT_TRUE(saw_gain_drop_before_exp);
+  EXPECT_TRUE(saw_exp_drop_after_gain_zero);
+  EXPECT_DOUBLE_EQ(state.gain, 0.0);
+  EXPECT_LT(state.exposure_ms, 2.5);
+  EXPECT_GE(state.exposure_ms, 0.2);
+
+  // 4. CameraRunner integration: dark frames drive source SetControls() under ceiling.
+  CameraSourceConfig scfg;
+  scfg.camera_id = 1;
+  scfg.name = "blur_ae_cam";
+  scfg.width = 160;
+  scfg.height = 120;
+  scfg.fps = 30.0;
+  scfg.controls.blur_capped_ae = true;
+  scfg.controls.max_auto_exposure_ms = 2.0;
+  scfg.controls.exposure_ms = 5.0;  // Initially above 2.0 ms ceiling!
+  scfg.controls.auto_exposure = false;
+  scfg.controls.auto_gain = false;
+  SyntheticCameraSource::Options sopts;
+  sopts.source = scfg;
+  sopts.layout = MakeDefaultDemoFieldLayout();
+  auto synth = std::make_unique<SyntheticCameraSource>(std::move(sopts));
+  synth->Start();
+
+  CameraRunner::Config rcfg;
+  rcfg.pipeline_config.detector.backend = "cpu";
+  rcfg.pipeline_config.layout = MakeDefaultDemoFieldLayout();
+  rcfg.initial_source = std::move(synth);
+  CameraRunner runner(std::move(rcfg));
+
+  FrameMetadata fm;
+  fm.width = 160;
+  fm.height = 120;
+  fm.stride = 160;
+  fm.format = PixelFormat::kGray8;
+  fm.capture_time_ns = 10'000'000'000LL;
+  Frame dark_runner_frame =
+      Frame::Owned(fm, std::vector<uint8_t>(160u * 120u, 20u));
+  runner.PublishFrame(dark_runner_frame);
+  ASSERT_TRUE(runner.ProcessPendingFrame(10'000'000'000LL));
+
+  const CameraControls after_first =
+      runner.WithSource([](CameraSource* s) { return s->GetControls(); });
+  EXPECT_LE(after_first.exposure_ms, 2.0 + 1e-9);
+  EXPECT_TRUE(after_first.blur_capped_ae);
+
+  // Next frame 300 ms later ramps gain because exposure is already at 2.0 ms ceiling.
+  fm.capture_time_ns = 10'300'000'000LL;
+  runner.PublishFrame(Frame::Owned(fm, std::vector<uint8_t>(160u * 120u, 20u)));
+  ASSERT_TRUE(runner.ProcessPendingFrame(10'300'000'000LL));
+  const CameraControls after_second =
+      runner.WithSource([](CameraSource* s) { return s->GetControls(); });
+  EXPECT_LE(after_second.exposure_ms, 2.0 + 1e-9);
+  EXPECT_GT(after_second.gain, after_first.gain);
+
+  // 5. Compare-and-swap regression: if a concurrent HTTP controls update lowers
+  //    max_auto_exposure_ms (5.0 -> 1.5 ms) after snapshot and before SetControls,
+  //    CameraRunner must NOT clobber 1.5 ms back to 5.0 ms, and must reset blur_ae
+  //    so the very next frame (< 250 ms later) clamps immediately to <= 1.5 ms!
+  class ConcurrentCeilingSource final : public CameraSource {
+   public:
+    ConcurrentCeilingSource() {
+      controls_.blur_capped_ae = true;
+      controls_.max_auto_exposure_ms = 5.0;
+      controls_.exposure_ms = 4.0;
+      controls_.auto_exposure = false;
+      controls_.auto_gain = false;
+    }
+    uint32_t camera_id() const override { return 99; }
+    std::string device_id() const override { return "cas-blur-ae"; }
+    std::string name() const override { return "cas-blur-ae"; }
+    std::vector<CameraMode> SupportedModes() const override { return {mode_}; }
+    CameraMode CurrentMode() const override { return mode_; }
+    bool SetMode(const CameraMode& m) override {
+      mode_ = m;
+      return true;
+    }
+    CameraControls GetControls() const override {
+      std::lock_guard lk(mu_);
+      return controls_;
+    }
+    bool SetControls(const CameraControls& c) override {
+      std::lock_guard lk(mu_);
+      controls_ = c;
+      ++set_calls_;
+      return true;
+    }
+    ControlCapabilities GetControlCapabilities() const override {
+      std::lock_guard lk(mu_);
+      // Simulate a concurrent user POST /controls lowering max_auto_exposure_ms
+      // from 5.0 -> 1.5 ms immediately after GetControls() was snapshotted.
+      if (!injected_concurrent_update_) {
+        injected_concurrent_update_ = true;
+        controls_.max_auto_exposure_ms = 1.5;
+      }
+      ControlCapabilities caps;
+      caps.manual_exposure_supported = true;
+      caps.manual_gain_supported = true;
+      caps.min_exposure_ms = 0.2;
+      caps.max_exposure_ms = 50.0;
+      caps.min_gain = 0.0;
+      caps.max_gain = 100.0;
+      return caps;
+    }
+    void SetFrameCallback(FrameCallback) override {}
+    void SetConnectionCallback(ConnectionCallback) override {}
+    bool Start() override { return true; }
+    void Stop() override {}
+    bool IsRunning() const override { return true; }
+    bool IsConnected() const override { return true; }
+    int set_calls() const {
+      std::lock_guard lk(mu_);
+      return set_calls_;
+    }
+
+   private:
+    mutable std::mutex mu_;
+    CameraMode mode_{160, 120, 30.0, PixelFormat::kGray8};
+    mutable CameraControls controls_{};
+    mutable bool injected_concurrent_update_{false};
+    int set_calls_{0};
+  };
+
+  auto cas_src = std::make_unique<ConcurrentCeilingSource>();
+  auto* cas_ptr = cas_src.get();
+  CameraRunner::Config cas_rcfg;
+  cas_rcfg.pipeline_config.detector.backend = "cpu";
+  cas_rcfg.pipeline_config.layout = MakeDefaultDemoFieldLayout();
+  cas_rcfg.initial_source = std::move(cas_src);
+  CameraRunner cas_runner(std::move(cas_rcfg));
+
+  // Frame 1 at t=20.000 s: snapshot saw 5.0 ms ceiling, concurrent update changed
+  // live controls to 1.5 ms -> CAS detects stale snapshot, skips SetControls(),
+  // preserves 1.5 ms ceiling, and resets blur_ae timer.
+  fm.capture_time_ns = 20'000'000'000LL;
+  cas_runner.PublishFrame(
+      Frame::Owned(fm, std::vector<uint8_t>(160u * 120u, 20u)));
+  ASSERT_TRUE(cas_runner.ProcessPendingFrame(20'000'000'000LL));
+  EXPECT_EQ(cas_ptr->set_calls(), 0);
+  EXPECT_DOUBLE_EQ(cas_ptr->GetControls().max_auto_exposure_ms, 1.5);
+
+  // Frame 2 only 33 ms later (< 250 ms rate limit): because blur_ae was reset,
+  // the fresh 1.5 ms ceiling takes effect immediately without waiting 250 ms!
+  fm.capture_time_ns = 20'033'000'000LL;
+  cas_runner.PublishFrame(
+      Frame::Owned(fm, std::vector<uint8_t>(160u * 120u, 20u)));
+  ASSERT_TRUE(cas_runner.ProcessPendingFrame(20'033'000'000LL));
+  EXPECT_EQ(cas_ptr->set_calls(), 1);
+  EXPECT_DOUBLE_EQ(cas_ptr->GetControls().max_auto_exposure_ms, 1.5);
+  EXPECT_LE(cas_ptr->GetControls().exposure_ms, 1.5 + 1e-9);
+}
+
+TEST(LatencyCalibratorTest,
+     RecoversPositiveNegativeAndBaseOffsetSkewAcrossPiWrapAndRejectsBadData) {
+  auto wrap_pi = [](double a) {
+    return std::remainder(a, 2.0 * std::numbers::pi);
+  };
+
+  // Synthetic smooth robot spin waveform crossing +/-pi repeatedly (peak ~120 deg/s).
+  auto true_yaw_at_s = [](double t_s) -> double {
+    // Oscillating spin with frequency 0.6 Hz and amplitude 2.2 rad (~475 deg/s peak
+    // if linear, here ~2.2 * 2*pi*0.6 * 0.35 ≈ 2.9 rad/s ≈ 166 deg/s) plus ramp.
+    return 1.8 * t_s + 1.2 * std::sin(2.0 * std::numbers::pi * 0.45 * t_s);
+  };
+
+  auto build_synthetic = [&](double true_skew_ms, double base_offset_ms,
+                             double gyro_zero_offset_rad, double duration_s,
+                             double amplitude_scale) {
+    const int64_t t0_ns = 100LL * kNsPerS;
+    GyroHistoryBuffer gyro_buf(1024);
+    for (int i = 0; i <= static_cast<int>(duration_s * 100.0); ++i) {
+      const double t_s = static_cast<double>(i) * 0.01;
+      const int64_t ts_ns = t0_ns + static_cast<int64_t>(std::llround(t_s * 1e9));
+      const double yaw =
+          wrap_pi(amplitude_scale * true_yaw_at_s(t_s) + gyro_zero_offset_rad);
+      gyro_buf.AddSample(ts_ns, yaw);
+    }
+    std::vector<LatencyCalSample> vision;
+    const double residual_skew_s = (true_skew_ms - base_offset_ms) * 1e-3;
+    for (int i = 10; i < static_cast<int>(duration_s * 50.0) - 10; ++i) {
+      const double t_true_s = static_cast<double>(i) * 0.02;
+      // Camera effective timestamp = t_true + residual_skew_s.
+      const int64_t cap_ns =
+          t0_ns +
+          static_cast<int64_t>(std::llround((t_true_s + residual_skew_s) * 1e9));
+      const double v_yaw = wrap_pi(amplitude_scale * true_yaw_at_s(t_true_s));
+      vision.push_back(LatencyCalSample{cap_ns, v_yaw});
+    }
+    return std::pair{vision, gyro_buf.SnapshotSamples()};
+  };
+
+  // 1. Exact +32.5 ms skew with arbitrary +1.73 rad gyro zero offset & pi-wrap.
+  {
+    const auto [vis, gyro] = build_synthetic(32.5, 0.0, 1.73, 3.0, 1.0);
+    ASSERT_GE(gyro.size(), 250u);
+    const auto res = LatencyCalibrator::Solve(vis, gyro, 0.0);
+    ASSERT_TRUE(res.ok) << res.error;
+    EXPECT_NEAR(res.solved_latency_offset_ms, 32.5, 0.5);
+    EXPECT_NEAR(res.delta_latency_ms, 32.5, 0.5);
+    EXPECT_GT(res.r_squared, 0.99);
+    EXPECT_GT(res.peak_omega_deg_s, 100.0);
+  }
+
+  // 2. Exact -18.0 ms skew with different gyro zero offset (-2.41 rad).
+  {
+    const auto [vis, gyro] = build_synthetic(-18.0, 0.0, -2.41, 3.0, 1.0);
+    const auto res = LatencyCalibrator::Solve(vis, gyro, 0.0);
+    ASSERT_TRUE(res.ok) << res.error;
+    EXPECT_NEAR(res.solved_latency_offset_ms, -18.0, 0.5);
+    EXPECT_NEAR(res.delta_latency_ms, -18.0, 0.5);
+    EXPECT_GT(res.r_squared, 0.99);
+  }
+
+  // 3. Non-zero base_latency_offset_ms = +10.0 ms, true skew = +32.5 ms ->
+  //    delta = +22.5 ms, solved = +32.5 ms.
+  {
+    const auto [vis, gyro] = build_synthetic(32.5, 10.0, 0.85, 3.0, 1.0);
+    const auto res = LatencyCalibrator::Solve(vis, gyro, 10.0);
+    ASSERT_TRUE(res.ok) << res.error;
+    EXPECT_NEAR(res.delta_latency_ms, 22.5, 0.5);
+    EXPECT_NEAR(res.solved_latency_offset_ms, 32.5, 0.5);
+    EXPECT_GT(res.r_squared, 0.99);
+  }
+
+  // 4. Reject too-slow spin (< 30 deg/s).
+  {
+    const auto [vis, gyro] = build_synthetic(20.0, 0.0, 0.0, 3.0, 0.05);
+    const auto res = LatencyCalibrator::Solve(vis, gyro, 0.0);
+    EXPECT_FALSE(res.ok);
+    EXPECT_LT(res.peak_omega_deg_s, kLatencyCalMinPeakOmegaDegS);
+  }
+
+  // 5. Reject too-few vision samples (< 20).
+  {
+    auto [vis, gyro] = build_synthetic(20.0, 0.0, 0.0, 3.0, 1.0);
+    vis.resize(10);
+    const auto res = LatencyCalibrator::Solve(vis, gyro, 0.0);
+    EXPECT_FALSE(res.ok);
+  }
+
+  // 6. Reject too-short span (< 1.0 s).
+  {
+    const auto [vis, gyro] = build_synthetic(20.0, 0.0, 0.0, 0.8, 1.0);
+    const auto res = LatencyCalibrator::Solve(vis, gyro, 0.0);
+    EXPECT_FALSE(res.ok);
+  }
+
+  // 7. Reject uncorrelated noise (R^2 < 0.70).
+  {
+    auto [vis, gyro] = build_synthetic(20.0, 0.0, 0.0, 3.0, 1.0);
+    std::mt19937_64 rng(4242);
+    std::uniform_real_distribution<double> dist(-std::numbers::pi,
+                                                std::numbers::pi);
+    for (auto& s : vis) {
+      s.vision_yaw_rad = dist(rng);
+    }
+    const auto res = LatencyCalibrator::Solve(vis, gyro, 0.0);
+    EXPECT_FALSE(res.ok);
+    EXPECT_LT(res.r_squared, kLatencyCalMinRSquared);
+  }
+
+  // 8. Reject non-finite base_latency_offset_ms.
+  {
+    const auto [vis, gyro] = build_synthetic(20.0, 0.0, 0.0, 3.0, 1.0);
+    const auto res = LatencyCalibrator::Solve(
+        vis, gyro, std::numeric_limits<double>::quiet_NaN());
+    EXPECT_FALSE(res.ok);
+  }
 }
 
 }  // namespace

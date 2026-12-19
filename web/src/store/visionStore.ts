@@ -44,6 +44,9 @@ import {
   type FusionConfigPatch,
   type FusionState,
   type ImportCalibrationResponse,
+  type LatencyCalibrationCancelResponse,
+  type LatencyCalibrationFinishResponse,
+  type LatencyCalibrationStartResponse,
   type MatchListResponse,
   type MatchOverlaysResponse,
   type MatchRecordingConfigPatch,
@@ -54,6 +57,7 @@ import {
   type Nt4ConfigPatch,
   type OverlayOptions,
   type Pose2d,
+  type QuarantineClearResponse,
   type RecordedEntry,
   type SlamCloudData,
   type SlamGridData,
@@ -1204,6 +1208,51 @@ export class VisionStore {
 
   identifyCamera(stableKey: string): Promise<AppSnapshot | null> {
     return this.runAction((t) => t.identifyCamera(stableKey));
+  }
+
+  clearCameraQuarantine(
+    stableKey: string,
+  ): Promise<QuarantineClearResponse | null> {
+    return this.runAction(async (t) => {
+      if (!t.clearCameraQuarantine) {
+        throw new TransportError(400, 'Camera quarantine clearing is not supported by this transport.', false);
+      }
+      return t.clearCameraQuarantine(stableKey);
+    });
+  }
+
+  startLatencyCalibration(
+    stableKey: string,
+  ): Promise<LatencyCalibrationStartResponse | null> {
+    return this.runAction(async (t) => {
+      if (!t.startLatencyCalibration) {
+        throw new TransportError(400, 'Latency calibration is not supported by this transport.', false);
+      }
+      return t.startLatencyCalibration(stableKey);
+    });
+  }
+
+  finishLatencyCalibration(
+    stableKey: string,
+    apply: boolean,
+  ): Promise<LatencyCalibrationFinishResponse | null> {
+    return this.runAction(async (t) => {
+      if (!t.finishLatencyCalibration) {
+        throw new TransportError(400, 'Latency calibration is not supported by this transport.', false);
+      }
+      return t.finishLatencyCalibration(stableKey, apply);
+    });
+  }
+
+  cancelLatencyCalibration(
+    stableKey: string,
+  ): Promise<LatencyCalibrationCancelResponse | null> {
+    return this.runAction(async (t) => {
+      if (!t.cancelLatencyCalibration) {
+        throw new TransportError(400, 'Latency calibration is not supported by this transport.', false);
+      }
+      return t.cancelLatencyCalibration(stableKey);
+    });
   }
 
   copyCameraSettings(

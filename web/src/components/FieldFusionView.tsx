@@ -111,6 +111,7 @@ export interface ContributingCameraSlot {
   key: string;
   name: string;
   active: boolean;
+  quarantined?: boolean;
 }
 
 /**
@@ -124,6 +125,8 @@ export function buildContributingCameraSlots(
 ): ContributingCameraSlot[] {
   const activeKeySet = new Set(fusion.contributing_camera_keys ?? []);
   const activeNameSet = new Set(fusion.contributing_cameras ?? []);
+  const quarantinedKeySet = new Set(fusion.quarantined_camera_keys ?? []);
+  const quarantinedNameSet = new Set(fusion.quarantined_cameras ?? []);
   const hasKeyParity =
     activeKeySet.size > 0 && activeKeySet.size === activeNameSet.size;
   const persistedOfflineKeys = new Set<string>();
@@ -141,12 +144,23 @@ export function buildContributingCameraSlots(
     if (!cam.enabled) continue;
     seenKeys.add(cam.stable_key);
     seenNames.add(cam.name);
+    const quarantined = Boolean(
+      cam.quarantined ||
+        quarantinedKeySet.has(cam.stable_key) ||
+        quarantinedNameSet.has(cam.name),
+    );
     const active =
+      !quarantined &&
       activeNameSet.size > 0 &&
       (hasKeyParity
         ? activeKeySet.has(cam.stable_key)
         : activeNameSet.has(cam.name));
-    slots.push({key: cam.stable_key, name: cam.name, active});
+    slots.push({
+      key: cam.stable_key,
+      name: cam.name,
+      active,
+      ...(quarantined ? {quarantined: true} : {}),
+    });
   }
 
   for (const pcp of fusion.per_camera_poses) {
@@ -155,13 +169,24 @@ export function buildContributingCameraSlots(
     }
     seenKeys.add(pcp.stable_key);
     seenNames.add(pcp.name);
+    const quarantined = Boolean(
+      quarantinedKeySet.has(pcp.stable_key) ||
+        quarantinedNameSet.has(pcp.name) ||
+        pcp.exclude_reason?.toLowerCase() === 'quarantined',
+    );
     const active =
+      !quarantined &&
       activeNameSet.size > 0 &&
       (pcp.included_in_fusion ||
         (hasKeyParity
           ? activeKeySet.has(pcp.stable_key)
           : activeNameSet.has(pcp.name)));
-    slots.push({key: pcp.stable_key, name: pcp.name, active});
+    slots.push({
+      key: pcp.stable_key,
+      name: pcp.name,
+      active,
+      ...(quarantined ? {quarantined: true} : {}),
+    });
   }
 
   for (const name of fusion.contributing_cameras) {
@@ -528,7 +553,12 @@ export function FieldFusionView({
   const poseStatus = fusionStatus(fusion, fusedStale, clock, isTalos);
 
   const camIndexByKey = new Map<string, number>();
-  snapshot.cameras.forEach((c, i) => camIndexByKey.set(c.stable_key, i));
+  const camByKey = new Map<string, CameraState>();
+  snapshot.cameras.forEach((c, i) => {
+    camIndexByKey.set(c.stable_key, i);
+    camByKey.set(c.stable_key, c);
+  });
+  const quarantinedKeySet = new Set(fusion.quarantined_camera_keys ?? []);
 
   const liveFieldAlerts: FieldOverlayAlert[] = [];
   if (fusion.disagreement_alert) {
@@ -872,12 +902,18 @@ export function FieldFusionView({
                     <StatusBadge
                       key={slot.key}
                       className="field-contributing-chip"
-                      severity={slot.active ? 'ok' : 'neutral'}
-                      label={slot.name}
+                      severity={
+                        slot.quarantined ? 'fault' : slot.active ? 'ok' : 'neutral'
+                      }
+                      label={
+                        slot.quarantined ? `${slot.name} · Quarantined` : slot.name
+                      }
                       title={
-                        slot.active
-                          ? `${slot.name} is contributing to fused pose`
-                          : `${slot.name} is currently not contributing to fused pose`
+                        slot.quarantined
+                          ? `${slot.name} is auto-quarantined from pose fusion`
+                          : slot.active
+                            ? `${slot.name} is contributing to fused pose`
+                            : `${slot.name} is currently not contributing to fused pose`
                       }
                     />
                   ))}
@@ -1006,11 +1042,18 @@ export function FieldFusionView({
                       const color = isDark ? idStyle.colorDark : idStyle.colorLight;
                       const trust = getPoseTrustDisplay(pcp.pose_trust);
                       const age = store.computedCameraPoseAgeMs(pcp.stable_key, pcp.frame_age_ms);
-                      const rowClass = !pcp.included_in_fusion
-                        ? 'row-warn'
-                        : selectedCameraKey === pcp.stable_key
-                          ? 'row-active'
-                          : undefined;
+                      const isQuarantined = Boolean(
+                        camByKey.get(pcp.stable_key)?.quarantined ||
+                          quarantinedKeySet.has(pcp.stable_key) ||
+                          pcp.exclude_reason?.toLowerCase() === 'quarantined',
+                      );
+                      const rowClass = isQuarantined
+                        ? 'row-fault'
+                        : !pcp.included_in_fusion
+                          ? 'row-warn'
+                          : selectedCameraKey === pcp.stable_key
+                            ? 'row-active'
+                            : undefined;
 
                       return (
                         <tr
@@ -1053,7 +1096,9 @@ export function FieldFusionView({
                             {formatFrameAge(age, true, 1)}
                           </td>
                           <td data-label="Fusion" className="col-fusion">
-                            {pcp.included_in_fusion ? (
+                            {isQuarantined ? (
+                              <StatusBadge severity="fault" label="Quarantined" />
+                            ) : pcp.included_in_fusion ? (
                               <StatusBadge severity="ok" label="Included" />
                             ) : (
                               <StatusBadge

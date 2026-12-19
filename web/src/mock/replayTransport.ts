@@ -38,6 +38,7 @@ import {
   clampToBounds,
   DEFAULT_ASYNC_MAX_RESULT_AGE_MS,
   DEFAULT_BANDWIDTH_CAP_KBPS,
+  DEFAULT_BLUR_CAPPED_MAX_EXPOSURE_MS,
   DEFAULT_DEPTH_PREVIEW_HEIGHT_PX,
   DEFAULT_DEPTH_PREVIEW_WIDTH_PX,
   DEFAULT_FIELD_LENGTH_M,
@@ -63,6 +64,7 @@ import {
   inferFieldOriginConvention,
   isDefaultLoopbackHost,
   LAYOUT_SHORT_HASH_CHARS,
+  MAX_BLUR_CAPPED_MAX_EXPOSURE_MS,
   MAX_DISAGREEMENT_THRESHOLD_DEG,
   MAX_DISAGREEMENT_THRESHOLD_M,
   MAX_EXTRINSIC_TRANSLATION_M,
@@ -70,6 +72,7 @@ import {
   MAX_LATENCY_OFFSET_MS,
   MAX_MODEL_UPLOAD_BYTES,
   MAX_STAGE_TARGET_FPS,
+  MIN_BLUR_CAPPED_MAX_EXPOSURE_MS,
   MIN_DISAGREEMENT_THRESHOLD_DEG,
   MIN_DISAGREEMENT_THRESHOLD_M,
   MIN_LATENCY_OFFSET_MS,
@@ -126,6 +129,9 @@ import {
   type FusionState,
   type GenericDetection,
   type ImportCalibrationResponse,
+  type LatencyCalibrationCancelResponse,
+  type LatencyCalibrationFinishResponse,
+  type LatencyCalibrationStartResponse,
   type MlCapabilities,
   type MlModelEntry,
   type MlModelUploadResponse,
@@ -134,6 +140,7 @@ import {
   type Pose2d,
   type Pose3d,
   type PoseTrust,
+  type QuarantineClearResponse,
   type SlamCloudData,
   type SlamGridData,
   type SlamMapConfig,
@@ -586,7 +593,7 @@ function defaultDetector(): DetectorSettings {
     quad_sigma: 0.0,
     cpu_threads: 4,
     refine_edges: true,
-    refine_photometric_interior: false,
+    refine_photometric_interior: true,
     allow_contiguous_3bit: true,
     max_hamming: 1,
     min_decision_margin: 22.0,
@@ -690,7 +697,15 @@ interface InternalCam {
   biasX: number;
   biasY: number;
   biasYaw: number;
+  latencyCalStartedMs: number | null;
 }
+
+const REPLAY_LATENCY_CAL_MIN_SAMPLES = 20;
+const REPLAY_LATENCY_CAL_SOLVED_OFFSET_MS = 14.5;
+const REPLAY_LATENCY_CAL_R_SQUARED = 0.96;
+const REPLAY_LATENCY_CAL_PEAK_OMEGA_DEG_S = 84.0;
+const REPLAY_PROCESS_CPU_BASE_PCT = 16.2;
+const REPLAY_LOAD_AVG_1M = 1.24;
 
 const GRID_ZONE_NAMES = [
   'top-left',
@@ -1250,12 +1265,16 @@ export class ReplayVisionTransport implements VisionTransport {
           exposure_ms: 4.0,
           auto_gain: false,
           gain: 12,
+          blur_capped_ae: false,
+          max_auto_exposure_ms: DEFAULT_BLUR_CAPPED_MAX_EXPOSURE_MS,
         },
         actual_controls: {
           auto_exposure: false,
           exposure_ms: 4.0,
           auto_gain: false,
           gain: 12,
+          blur_capped_ae: false,
+          max_auto_exposure_ms: DEFAULT_BLUR_CAPPED_MAX_EXPOSURE_MS,
         },
         capabilities: {
           manual_exposure_supported: true,
@@ -1272,6 +1291,16 @@ export class ReplayVisionTransport implements VisionTransport {
         active_calibration_key: '1280x720',
         calibrations,
         calibration_session: idleCalibrationSession(),
+        quarantined: false,
+        quarantine_reason: '',
+        quarantine_residual_m: 0,
+        quarantine_residual_deg: 0,
+        latency_calibration: {
+          active: false,
+          sample_count: 0,
+          gyro_sample_count: 0,
+          elapsed_s: 0,
+        },
         extrinsics,
         latency_offset_ms: 0,
         detector: defaultDetector(),
@@ -1301,6 +1330,7 @@ export class ReplayVisionTransport implements VisionTransport {
         biasX: 0,
         biasY: 0,
         biasYaw: 0,
+        latencyCalStartedMs: null,
       };
     };
 
@@ -2042,6 +2072,9 @@ export class ReplayVisionTransport implements VisionTransport {
 
       if (!s.enabled) {
         excludeReason = 'Camera disabled';
+      } else if (s.quarantined) {
+        valid = Boolean(res?.pose.valid);
+        excludeReason = 'quarantined';
       } else if (s.os_fault !== 'none') {
         excludeReason = s.fault_message || `OS fault (${s.os_fault})`;
       } else if (
@@ -2165,6 +2198,12 @@ export class ReplayVisionTransport implements VisionTransport {
       yaw_std_rad: disagreementAlert ? 0.12 : 0.015 / Math.sqrt(included.length),
       contributing_cameras: included.map((p) => p.name),
       contributing_camera_keys: included.map((p) => p.stable_key),
+      quarantined_cameras: this.cams
+        .filter((c) => c.state.quarantined)
+        .map((c) => c.state.name),
+      quarantined_camera_keys: this.cams
+        .filter((c) => c.state.quarantined)
+        .map((c) => c.state.stable_key),
       per_camera_poses: perCam,
       max_disagreement_m: maxDist,
       max_disagreement_deg: maxYawDeg,
@@ -2191,6 +2230,12 @@ export class ReplayVisionTransport implements VisionTransport {
         if (s.identify_remaining_ms <= 0) {
           s.identify_active = false;
         }
+      }
+      if (s.latency_calibration?.active && cam.latencyCalStartedMs !== null) {
+        const elapsedS = Math.max(0, (nowMs - cam.latencyCalStartedMs) / MS_PER_S);
+        s.latency_calibration.elapsed_s = elapsedS;
+        s.latency_calibration.sample_count += 1;
+        s.latency_calibration.gyro_sample_count += 2;
       }
 
       const canProduceFrames =
@@ -2441,6 +2486,7 @@ export class ReplayVisionTransport implements VisionTransport {
       gpu_available: true,
       demo_mode: true,
       replay_mode: false,
+      stream_shed_for_fms: Boolean(this.fmsState.fms_attached && this.fmsState.enabled),
       match_lock: this.matchLock,
       unsaved_changes: this.unsavedChanges,
       config_path: '/Users/frc/vision/config.json (Replay)',
@@ -2456,6 +2502,8 @@ export class ReplayVisionTransport implements VisionTransport {
           procUptimeS < RECENT_PROCESS_RESTART_THRESHOLD_S,
         thermal_state: this.thermalState,
         cpu_pct: 21.4 + Math.sin(this.simTimeS * 0.5) * 2.1,
+        process_cpu_pct: REPLAY_PROCESS_CPU_BASE_PCT + Math.cos(this.simTimeS * 0.5) * 1.4,
+        load_avg_1m: REPLAY_LOAD_AVG_1M,
         memory_mb: 164.2,
       },
       field: this.field,
@@ -2511,6 +2559,9 @@ export class ReplayVisionTransport implements VisionTransport {
         supported_modes: c.state.supported_modes?.map((m) => ({...m})),
         requested_controls: {...c.state.requested_controls},
         actual_controls: {...c.state.actual_controls},
+        ...(c.state.latency_calibration
+          ? {latency_calibration: {...c.state.latency_calibration}}
+          : {}),
         capabilities: {...c.state.capabilities},
         extrinsics: c.state.extrinsics ? {...c.state.extrinsics} : null,
         ...(c.state.raw_invalid_extrinsics !== undefined
@@ -2636,9 +2687,37 @@ export class ReplayVisionTransport implements VisionTransport {
       }
     }
     if (patch.controls) {
-      s.requested_controls = {...s.requested_controls, ...patch.controls};
+      if (patch.controls.max_auto_exposure_ms !== undefined) {
+        const ceiling = patch.controls.max_auto_exposure_ms;
+        if (
+          typeof ceiling !== 'number' ||
+          !Number.isFinite(ceiling) ||
+          ceiling < MIN_BLUR_CAPPED_MAX_EXPOSURE_MS ||
+          ceiling > MAX_BLUR_CAPPED_MAX_EXPOSURE_MS
+        ) {
+          throw new TransportError(
+            HTTP_STATUS_BAD_REQUEST,
+            `controls.max_auto_exposure_ms must be within [${MIN_BLUR_CAPPED_MAX_EXPOSURE_MS}, ${MAX_BLUR_CAPPED_MAX_EXPOSURE_MS}] ms`,
+            false,
+          );
+        }
+      }
+      const nextControls = {...s.requested_controls, ...patch.controls};
+      if (nextControls.blur_capped_ae) {
+        nextControls.auto_exposure = false;
+        nextControls.auto_gain = false;
+        nextControls.max_auto_exposure_ms =
+          nextControls.max_auto_exposure_ms ?? DEFAULT_BLUR_CAPPED_MAX_EXPOSURE_MS;
+      }
+      s.requested_controls = nextControls;
       if (s.capabilities.manual_exposure_supported) {
-        s.actual_controls = {...s.requested_controls};
+        const effExposure = nextControls.blur_capped_ae
+          ? Math.min(
+              nextControls.exposure_ms,
+              nextControls.max_auto_exposure_ms ?? DEFAULT_BLUR_CAPPED_MAX_EXPOSURE_MS,
+            )
+          : nextControls.exposure_ms;
+        s.actual_controls = {...s.requested_controls, exposure_ms: effExposure};
         s.exposure_ignored = false;
       } else {
         s.actual_controls = {
@@ -2647,6 +2726,7 @@ export class ReplayVisionTransport implements VisionTransport {
           exposure_ms: 16.7,
           auto_gain: s.requested_controls.auto_gain,
           gain: s.requested_controls.gain,
+          blur_capped_ae: false,
         };
         s.exposure_ignored = !s.requested_controls.auto_exposure;
       }
@@ -2729,6 +2809,10 @@ export class ReplayVisionTransport implements VisionTransport {
       s.extrinsics_valid = true;
       s.raw_invalid_extrinsics = null;
       s.extrinsics_error = undefined;
+      s.quarantined = false;
+      s.quarantine_reason = '';
+      s.quarantine_residual_m = 0;
+      s.quarantine_residual_deg = 0;
     }
     if (patch.pipeline_stages !== undefined) {
       if (Array.isArray(patch.pipeline_stages)) {
@@ -2850,6 +2934,100 @@ export class ReplayVisionTransport implements VisionTransport {
     this.recordingBytes += SNAPSHOT_ESTIMATED_BYTES;
     this.emitSnapshot();
     return {saved: true, frames_written: this.recordings.length};
+  }
+
+  async clearCameraQuarantine(stableKey: string): Promise<QuarantineClearResponse> {
+    this.assertUnlocked();
+    const cam = this.findCam(stableKey);
+    cam.state.quarantined = false;
+    cam.state.quarantine_reason = '';
+    cam.state.quarantine_residual_m = 0;
+    cam.state.quarantine_residual_deg = 0;
+    this.stepSimulation(performance.now(), true);
+    this.emitSnapshot();
+    return {ok: true, stable_key: stableKey, quarantined: false};
+  }
+
+  async startLatencyCalibration(
+    stableKey: string,
+  ): Promise<LatencyCalibrationStartResponse> {
+    this.assertUnlocked();
+    const cam = this.findCam(stableKey);
+    cam.latencyCalStartedMs = performance.now();
+    cam.state.latency_calibration = {
+      active: true,
+      sample_count: 0,
+      gyro_sample_count: 0,
+      elapsed_s: 0,
+    };
+    this.emitSnapshot();
+    return {ok: true, stable_key: stableKey, active: true, sample_count: 0};
+  }
+
+  async finishLatencyCalibration(
+    stableKey: string,
+    apply: boolean,
+  ): Promise<LatencyCalibrationFinishResponse> {
+    this.assertUnlocked();
+    const cam = this.findCam(stableKey);
+    const cal = cam.state.latency_calibration;
+    const sampleCount = cal?.sample_count ?? 0;
+    cam.latencyCalStartedMs = null;
+    cam.state.latency_calibration = {
+      active: false,
+      sample_count: 0,
+      gyro_sample_count: 0,
+      elapsed_s: 0,
+    };
+    if (!cal?.active || sampleCount < REPLAY_LATENCY_CAL_MIN_SAMPLES) {
+      this.emitSnapshot();
+      return {
+        ok: false,
+        stable_key: stableKey,
+        sample_count: sampleCount,
+        peak_omega_deg_s: 0,
+        r_squared: 0,
+        error: `Insufficient spin samples (${sampleCount} < ${REPLAY_LATENCY_CAL_MIN_SAMPLES}); spin robot >= 30 deg/s while viewing AprilTags.`,
+      };
+    }
+    const baseOffset = cam.state.latency_offset_ms ?? 0;
+    const solved = clampToBounds(
+      REPLAY_LATENCY_CAL_SOLVED_OFFSET_MS,
+      MIN_LATENCY_OFFSET_MS,
+      MAX_LATENCY_OFFSET_MS,
+    );
+    const delta = solved - baseOffset;
+    if (apply) {
+      cam.state.latency_offset_ms = solved;
+      this.unsavedChanges = true;
+    }
+    this.emitSnapshot();
+    return {
+      ok: true,
+      stable_key: stableKey,
+      solved_latency_offset_ms: solved,
+      delta_latency_ms: delta,
+      r_squared: REPLAY_LATENCY_CAL_R_SQUARED,
+      peak_omega_deg_s: REPLAY_LATENCY_CAL_PEAK_OMEGA_DEG_S,
+      sample_count: sampleCount,
+      applied: apply,
+    };
+  }
+
+  async cancelLatencyCalibration(
+    stableKey: string,
+  ): Promise<LatencyCalibrationCancelResponse> {
+    this.assertUnlocked();
+    const cam = this.findCam(stableKey);
+    cam.latencyCalStartedMs = null;
+    cam.state.latency_calibration = {
+      active: false,
+      sample_count: 0,
+      gyro_sample_count: 0,
+      elapsed_s: 0,
+    };
+    this.emitSnapshot();
+    return {ok: true, stable_key: stableKey, active: false};
   }
 
   async calibrateStart(
@@ -4312,6 +4490,7 @@ export class ReplayVisionTransport implements VisionTransport {
         single_tag_rejected: 0,
         disagreement: 0,
         pose_lost: 0,
+        camera_quarantined: 0,
       },
       tracks: this.cams
         .filter((c) => c.state.enabled)

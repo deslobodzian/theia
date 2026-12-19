@@ -144,6 +144,11 @@ class GyroHistoryBuffer {
     return samples_.back().timestamp_ns;
   }
 
+  std::vector<GyroYawSample> SnapshotSamples() const {
+    std::lock_guard lock(mutex_);
+    return samples_;
+  }
+
  private:
   struct InterpolatedResult {
     double yaw_rad{0.0};

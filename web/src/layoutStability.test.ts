@@ -1,6 +1,6 @@
 import {createElement} from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
-import {describe, expect, it, vi} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {CameraTuningView} from './components/CameraTuningView';
 import {FieldFusionView} from './components/FieldFusionView';
 import {MatchFeeds} from './components/MatchFeeds';
@@ -309,6 +309,16 @@ function makeSnapshot(cameras: CameraState[]): AppSnapshot {
 describe('Telemetry & age-update layout stability invariants', async () => {
   const stylesCss = await readLocalText('./styles.css');
   const rules = parseCssRules(stylesCss);
+
+  // Pin monotonic clock so tests using fixed applySnapshot timestamps (1000..1150 ms)
+  // never flake into STALE (>500 ms) when the test suite runs longer than 1.5 s.
+  beforeEach(() => {
+    vi.spyOn(performance, 'now').mockReturnValue(1150);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
 
   it('loads the real stylesheet with component rules (never stubbed empty)', () => {
     expect(stylesCss.length).toBeGreaterThan(1000);
@@ -1673,5 +1683,21 @@ describe('Telemetry & age-update layout stability invariants', async () => {
 
     const fieldOfflineNotice = getBaseDeclarations(rules, '.field-offline-notice');
     expect(fieldOfflineNotice).toMatch(/contain:\s*layout\s+style/);
+
+    const latStrip = getBaseDeclarations(rules, '.latency-cal-live-strip');
+    expect(latStrip).toMatch(/flex-wrap:\s*nowrap/);
+    expect(latStrip).toMatch(/font-variant-numeric:\s*tabular-nums/);
+    expect(latStrip).toMatch(/contain:\s*layout\s+style/);
+
+    const latResultSlot = getBaseDeclarations(rules, '.latency-cal-result-slot');
+    expect(latResultSlot).toMatch(/min-block-size:\s*\d+px/);
+    expect(latResultSlot).toMatch(/contain:\s*layout\s+style/);
+
+    const quarantineClearBtn = getBaseDeclarations(rules, '.quarantine-clear-btn');
+    expect(quarantineClearBtn).toMatch(/white-space:\s*nowrap/);
+    expect(quarantineClearBtn).toMatch(/min-inline-size:\s*\d+ch/);
+
+    const fmsShedBadge = getBaseDeclarations(rules, '.fms-shed-badge');
+    expect(fmsShedBadge).toMatch(/white-space:\s*nowrap/);
   });
 });

@@ -1087,4 +1087,103 @@ describe('ReplayVisionTransport sim_robot_pose_topic & sim_pose_active parity', 
     expect(cleared.cameras).toHaveLength(initialCount - 1);
     expect(cleared.unsaved_changes).toBe(true);
   });
+
+  it('supports blur_capped_ae validation, quarantine clear, spin-test latency calibration, Stage 6.5 default, and CPU/load/FMS shed parity in Replay', async () => {
+    const replay = new ReplayVisionTransport();
+    const snap = await replay.refreshState();
+    const cam = snap.cameras[0];
+    const camKey = cam.stable_key;
+
+    // Default Stage 6.5 photometric interior is true + system_health exposes finite process_cpu_pct & load_avg_1m
+    expect(cam.detector.refine_photometric_interior).toBe(true);
+    expect(typeof snap.system_health.process_cpu_pct).toBe('number');
+    expect(Number.isFinite(snap.system_health.process_cpu_pct)).toBe(true);
+    expect(typeof snap.system_health.load_avg_1m).toBe('number');
+    expect(Number.isFinite(snap.system_health.load_avg_1m)).toBe(true);
+    expect(typeof snap.stream_shed_for_fms).toBe('boolean');
+
+    // Blur-capped AE enforces auto_exposure=false, auto_gain=false, clamps readback <= ceiling, rejects invalid bounds
+    const capped = await replay.updateCameraConfig(camKey, {
+      controls: {
+        blur_capped_ae: true,
+        auto_exposure: true,
+        auto_gain: true,
+        exposure_ms: 8.0,
+        max_auto_exposure_ms: 2.0,
+      },
+    });
+    const updatedCam = capped.cameras.find((c) => c.stable_key === camKey)!;
+    expect(updatedCam.requested_controls.blur_capped_ae).toBe(true);
+    expect(updatedCam.requested_controls.auto_exposure).toBe(false);
+    expect(updatedCam.requested_controls.auto_gain).toBe(false);
+    expect(updatedCam.requested_controls.max_auto_exposure_ms).toBe(2.0);
+    expect(updatedCam.actual_controls.exposure_ms).toBeLessThanOrEqual(2.0);
+
+    await expect(
+      replay.updateCameraConfig(camKey, {controls: {max_auto_exposure_ms: 0.1}}),
+    ).rejects.toMatchObject({name: 'TransportError', status: 400});
+    await expect(
+      replay.updateCameraConfig(camKey, {controls: {max_auto_exposure_ms: 25.0}}),
+    ).rejects.toMatchObject({name: 'TransportError', status: 400});
+
+    // Quarantine clear + fusion exclusion + Match Lock 423
+    const internalCams = (replay as unknown as {
+      cams: Array<{state: {quarantined?: boolean; quarantine_reason?: string; latency_calibration?: {active: boolean; sample_count: number; gyro_sample_count: number; elapsed_s: number}}}>;
+    }).cams;
+    internalCams[0].state.quarantined = true;
+    internalCams[0].state.quarantine_reason = 'sustained_pose_bias';
+    await replay.setMatchLock(true);
+    await expect(replay.clearCameraQuarantine(camKey)).rejects.toMatchObject({
+      status: 423,
+      locked: true,
+    });
+    await expect(replay.startLatencyCalibration(camKey)).rejects.toMatchObject({
+      status: 423,
+      locked: true,
+    });
+    await replay.setMatchLock(false);
+
+    const qCleared = await replay.clearCameraQuarantine(camKey);
+    expect(qCleared).toEqual({ok: true, stable_key: camKey, quarantined: false});
+    expect((await replay.refreshState()).cameras[0].quarantined).toBe(false);
+
+    // Spin-test latency calibration: immediate finish with < 20 samples returns ok: false
+    const startRes = await replay.startLatencyCalibration(camKey);
+    expect(startRes.active).toBe(true);
+    const tooEarly = await replay.finishLatencyCalibration(camKey, true);
+    expect(tooEarly.ok).toBe(false);
+    expect(tooEarly.error).toContain('Insufficient');
+
+    // Collect >= 20 samples -> solve-only previews without mutating offset, solve-and-apply updates offset
+    await replay.startLatencyCalibration(camKey);
+    internalCams[0].state.latency_calibration = {
+      active: true,
+      sample_count: 30,
+      gyro_sample_count: 60,
+      elapsed_s: 3.1,
+    };
+    const preview = await replay.finishLatencyCalibration(camKey, false);
+    expect(preview.ok).toBe(true);
+    expect(preview.applied).toBe(false);
+    expect(preview.solved_latency_offset_ms).toBeCloseTo(14.5);
+    expect((await replay.refreshState()).cameras[0].latency_offset_ms).toBe(0);
+
+    await replay.startLatencyCalibration(camKey);
+    internalCams[0].state.latency_calibration = {
+      active: true,
+      sample_count: 35,
+      gyro_sample_count: 70,
+      elapsed_s: 3.5,
+    };
+    const applied = await replay.finishLatencyCalibration(camKey, true);
+    expect(applied.ok).toBe(true);
+    expect(applied.applied).toBe(true);
+    expect((await replay.refreshState()).cameras[0].latency_offset_ms).toBeCloseTo(14.5);
+
+    // Cancel clears active flag cleanly
+    await replay.startLatencyCalibration(camKey);
+    const cancelled = await replay.cancelLatencyCalibration(camKey);
+    expect(cancelled.active).toBe(false);
+    expect((await replay.refreshState()).cameras[0].latency_calibration?.active).toBe(false);
+  });
 });

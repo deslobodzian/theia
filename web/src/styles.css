@@ -2283,6 +2283,93 @@
     margin-block-start: 1px;
   }
 
+  .blur-capped-box {
+    padding: var(--sp-2);
+    border-radius: var(--radius-sm);
+    background-color: var(--surface-alt);
+    border: 1px solid var(--border);
+  }
+
+  .quarantine-clear-btn {
+    flex-shrink: 0;
+    white-space: nowrap;
+    min-inline-size: 14ch;
+  }
+
+  .fms-shed-badge {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  .latency-cal-card {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+  }
+
+  .latency-cal-header {
+    gap: var(--sp-2);
+    align-items: flex-start;
+  }
+
+  .latency-cal-offset-pill {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  .latency-cal-live-strip {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-2);
+    padding: 6px var(--sp-2);
+    border-radius: var(--radius-sm);
+    background-color: var(--surface-alt);
+    border: 1px solid var(--border);
+    font-size: var(--text-sm);
+    font-variant-numeric: tabular-nums;
+    contain: layout style;
+  }
+
+  .latency-cal-metric {
+    white-space: nowrap;
+  }
+
+  .latency-cal-actions {
+    gap: var(--sp-2);
+  }
+
+  .latency-cal-start-btn {
+    min-inline-size: 15ch;
+    white-space: nowrap;
+  }
+
+  .latency-cal-result-slot {
+    min-block-size: 46px;
+    contain: layout style;
+  }
+
+  .latency-cal-result {
+    padding: var(--sp-2);
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background-color: var(--surface-alt);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: var(--text-sm);
+  }
+
+  .latency-cal-result-ok {
+    border-color: color-mix(in srgb, var(--ok) 40%, transparent);
+    background-color: var(--ok-bg);
+  }
+
+  .data-table tbody tr.row-fault {
+    background-color: var(--fault-bg);
+  }
+
   .metric-cell:nth-child(odd) {
     border-inline-end: 1px solid var(--border);
   }
@@ -6400,7 +6487,10 @@
     .match-timeline-box,
     .match-telemetry-hud,
     .match-hud-kpi,
-    .field-offline-notice {
+    .field-offline-notice,
+    .blur-capped-box,
+    .latency-cal-live-strip,
+    .latency-cal-result {
       border: 1px solid CanvasText;
     }
 

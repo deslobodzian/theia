@@ -1099,5 +1099,87 @@ TEST(MatchVideoRecorderTest,
   std::filesystem::remove_all(tmp);
 }
 
+TEST(MatchVideoRecorderTest, CameraQuarantinedEventCountsAndTelemetryStamping) {
+  // 1. MatchEventCounts JSON round-trip & legacy manifest default 0.
+  MatchEventCounts counts;
+  counts.high_ambiguity = 1;
+  counts.single_tag_rejected = 2;
+  counts.disagreement = 3;
+  counts.pose_lost = 4;
+  counts.camera_quarantined = 5;
+  const nlohmann::json counts_json = counts.ToJson();
+  EXPECT_EQ(counts_json.at("camera_quarantined").get<uint64_t>(), 5u);
+  EXPECT_EQ(MatchEventCounts::FromJson(counts_json), counts);
+
+  nlohmann::json legacy_counts = counts_json;
+  legacy_counts.erase("camera_quarantined");
+  const auto parsed_legacy = MatchEventCounts::FromJson(legacy_counts);
+  EXPECT_EQ(parsed_legacy.camera_quarantined, 0u);
+  EXPECT_EQ(parsed_legacy.pose_lost, 4u);
+
+  // 2. Live MatchVideoRecorder stamps rising-edge camera_quarantined events
+  //    (via MatchCameraTelemetry::quarantined and explicit extra_events).
+  const auto tmp = UniqueTempDir("match_rec_quarantine_events");
+  MatchVideoRecorder::Options opts;
+  opts.matches_dir = tmp / "matches";
+  opts.writer_factory = []() { return std::make_unique<StubFastVideoWriter>(); };
+  MatchVideoRecorder rec(opts);
+
+  const int64_t t0 = 100LL * kNsPerS;
+  std::string err;
+  MatchManifest started;
+  ASSERT_EQ(rec.StartManual("Quarantine Test", t0, &started, &err),
+            MatchControlResult::kOk)
+      << err;
+
+  FmsState fms;
+  fms.control_word = kFmsControlEnabledBit | kFmsControlFmsAttachedBit;
+
+  // Baseline healthy telemetry -> 0 quarantined events.
+  MatchTelemetrySnapshot snap;
+  snap.fusion.valid = true;
+  snap.cameras.push_back(MatchCameraTelemetry{
+      .key = "cam-left", .name = "Front_Left", .valid = true, .quarantined = false});
+  snap.cameras.push_back(MatchCameraTelemetry{
+      .key = "cam-right", .name = "Front_Right", .valid = true, .quarantined = false});
+  rec.UpdateFmsAndTelemetry(fms, snap, t0 + 100LL * kNsPerMs);
+
+  // First camera becomes quarantined -> +1 camera_quarantined event.
+  snap.cameras[0].quarantined = true;
+  rec.UpdateFmsAndTelemetry(fms, snap, t0 + 200LL * kNsPerMs);
+
+  // Sustained quarantine on same camera -> must NOT double-count.
+  rec.UpdateFmsAndTelemetry(fms, snap, t0 + 300LL * kNsPerMs);
+
+  // Second camera becomes quarantined -> +1 more camera_quarantined event.
+  snap.cameras[1].quarantined = true;
+  rec.UpdateFmsAndTelemetry(fms, snap, t0 + 400LL * kNsPerMs);
+
+  // Explicit extra_events stamping also increments event_counts.
+  snap.extra_events = {"camera_quarantined"};
+  rec.UpdateFmsAndTelemetry(fms, snap, t0 + 500LL * kNsPerMs);
+
+  MatchManifest finished;
+  ASSERT_EQ(rec.StopActive(t0 + 600LL * kNsPerMs, &finished, &err),
+            MatchControlResult::kOk)
+      << err;
+  EXPECT_EQ(finished.event_counts.camera_quarantined, 3u);
+
+  nlohmann::json samples;
+  ASSERT_TRUE(rec.ReadTelemetry(finished.match_id, &samples, &err)) << err;
+  uint64_t quarantine_event_samples = 0;
+  for (const auto& s : samples) {
+    if (s.contains("events") && s["events"].is_array()) {
+      for (const auto& ev : s["events"]) {
+        if (ev == "camera_quarantined") ++quarantine_event_samples;
+      }
+    }
+  }
+  EXPECT_EQ(quarantine_event_samples, 3u);
+
+  rec.Stop();
+  std::filesystem::remove_all(tmp);
+}
+
 }  // namespace
 }  // namespace vision

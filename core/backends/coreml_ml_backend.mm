@@ -740,9 +740,7 @@ class CoreMlTensorSession final : public MlTensorSession {
         const std::string cache_key = Hex64(HashStringFnv1a(
             resolved_path.string() + "|" + std::to_string(mtime_ticks) + "|" +
             std::to_string(inner_mtime_ticks)));
-        std::filesystem::path cache_root =
-            std::filesystem::temp_directory_path(ec) / "theia_coreml_cache";
-        std::filesystem::create_directories(cache_root, ec);
+        const std::filesystem::path cache_root = ResolveCoreMlCacheDirectory();
         std::filesystem::path cached_mlmodelc =
             cache_root / (cache_key + ".mlmodelc");
 

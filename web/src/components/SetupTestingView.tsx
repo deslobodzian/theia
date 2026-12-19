@@ -1579,6 +1579,38 @@ export const SetupTestingView = memo(function SetupTestingView({
               </dd>
             </div>
             <div className="diag-item">
+              <dt>Process CPU</dt>
+              <dd className="mono">
+                {typeof health.process_cpu_pct === 'number' &&
+                Number.isFinite(health.process_cpu_pct)
+                  ? `${health.process_cpu_pct.toFixed(1)}%`
+                  : '—'}
+              </dd>
+            </div>
+            <div className="diag-item">
+              <dt>1m Load</dt>
+              <dd className="mono">
+                {typeof health.load_avg_1m === 'number' &&
+                Number.isFinite(health.load_avg_1m)
+                  ? health.load_avg_1m.toFixed(2)
+                  : '—'}
+              </dd>
+            </div>
+            <div className="diag-item">
+              <dt>Dashboard Video</dt>
+              <dd>
+                <StatusBadge
+                  className={snapshot.stream_shed_for_fms ? 'fms-shed-badge' : undefined}
+                  severity={snapshot.stream_shed_for_fms ? 'warn' : 'ok'}
+                  label={
+                    snapshot.stream_shed_for_fms
+                      ? 'FMS Match — Video Paused'
+                      : 'Active'
+                  }
+                />
+              </dd>
+            </div>
+            <div className="diag-item">
               <dt>OS / Process Uptime</dt>
               <dd className="mono row-wrap">
                 <span>

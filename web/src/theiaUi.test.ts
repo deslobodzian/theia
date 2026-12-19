@@ -2487,3 +2487,259 @@ describe('Boot-offline camera decluttering in Field/Match views & Clear All Offl
     expect(lockedClearBtn?.[0]).toContain('disabled=""');
   });
 });
+
+describe('2027 upgrades UI: Blur-Capped AE, Quarantine, CPU/Load, & FMS Stream Shedding', () => {
+  it('renders Blur-Capped Auto-Exposure toggle, shutter ceiling slider, disables raw AE/AG when ON, and respects Match Lock', () => {
+    const camOff = makeCamera({
+      requested_controls: {
+        auto_exposure: false,
+        exposure_ms: 4.0,
+        auto_gain: false,
+        gain: 10,
+        blur_capped_ae: false,
+        max_auto_exposure_ms: 2.5,
+      },
+      actual_controls: {
+        auto_exposure: false,
+        exposure_ms: 4.0,
+        auto_gain: false,
+        gain: 10,
+      },
+    });
+    const offHtml = renderToStaticMarkup(
+      createElement(CaptureStreamTab, {
+        camera: camOff,
+        totalBandwidthKbps: 300,
+        bandwidthCapKbps: 4000,
+        disabled: false,
+        onUpdateConfig: async () => true,
+        onOpenCopyDialog: () => {},
+      }),
+    );
+    expect(offHtml).toContain('Blur-Capped Auto-Exposure');
+    expect(offHtml).not.toContain('name="max_auto_exposure_ms"');
+
+    const camOn = makeCamera({
+      requested_controls: {
+        auto_exposure: false,
+        exposure_ms: 2.5,
+        auto_gain: false,
+        gain: 14,
+        blur_capped_ae: true,
+        max_auto_exposure_ms: 2.5,
+      },
+      actual_controls: {
+        auto_exposure: false,
+        exposure_ms: 2.3,
+        auto_gain: false,
+        gain: 18,
+      },
+    });
+    const onHtml = renderToStaticMarkup(
+      createElement(CaptureStreamTab, {
+        camera: camOn,
+        totalBandwidthKbps: 300,
+        bandwidthCapKbps: 4000,
+        disabled: false,
+        onUpdateConfig: async () => true,
+        onOpenCopyDialog: () => {},
+      }),
+    );
+    expect(onHtml).toContain('Max Shutter Ceiling (ms)');
+    expect(onHtml).toContain('name="max_auto_exposure_ms"');
+    expect(onHtml).toContain('min="0.2"');
+    expect(onHtml).toContain('max="20"');
+    expect(onHtml).toContain('step="0.1"');
+    expect(onHtml).toContain('Holds exposure ≤ ceiling, ramps gain if darker');
+    expect(onHtml).toContain('Cap ≤ 2.5 ms');
+    expect(onHtml).toContain('2.3 ms');
+    expect(onHtml).toContain('>18<');
+    // Raw Auto Exposure & Auto Sensor Gain checkboxes are disabled when blur_capped_ae is ON
+    const autoExpMatch = onHtml.match(/<input[^>]*type="checkbox"[^>]*><span>Auto Exposure<\/span>/);
+    expect(autoExpMatch?.[0]).toContain('disabled=""');
+    const autoGainMatch = onHtml.match(/<input[^>]*type="checkbox"[^>]*><span>Auto Sensor Gain<\/span>/);
+    expect(autoGainMatch?.[0]).toContain('disabled=""');
+
+    // Match Lock disables Blur-Capped AE toggle and ceiling slider
+    const lockedHtml = renderToStaticMarkup(
+      createElement(CaptureStreamTab, {
+        camera: camOn,
+        totalBandwidthKbps: 300,
+        bandwidthCapKbps: 4000,
+        disabled: true,
+        onUpdateConfig: async () => true,
+        onOpenCopyDialog: () => {},
+      }),
+    );
+    const lockedToggle = lockedHtml.match(/<input[^>]*name="blur_capped_ae"[^>]*>/);
+    expect(lockedToggle?.[0]).toContain('disabled=""');
+  });
+
+  it('renders Quarantined badge in Field & Fusion and Match View and wires Clear Quarantine + FMS Video Paused in CameraTuningView, OverviewGrid, and SetupTestingView', () => {
+    const okCam = makeCamera({stable_key: 'cam-ok', name: 'Front_Right'});
+    const qCam = makeCamera({
+      stable_key: 'cam-q',
+      name: 'Front_Left',
+      quarantined: true,
+      quarantine_reason: 'sustained_pose_bias',
+      quarantine_residual_m: 0.22,
+      quarantine_residual_deg: 6.1,
+    });
+    const snap = makeSnapshot({
+      stream_shed_for_fms: true,
+      cameras: [okCam, qCam],
+      system_health: {
+        os_uptime_s: 3600,
+        process_uptime_s: 1200,
+        rebooted_recently: false,
+        thermal_state: 'Nominal',
+        cpu_pct: 24.5,
+        process_cpu_pct: 18.4,
+        load_avg_1m: 1.45,
+        memory_mb: 180,
+      },
+    });
+    snap.fusion = {
+      ...snap.fusion,
+      contributing_cameras: ['Front_Right'],
+      contributing_camera_keys: ['cam-ok'],
+      quarantined_cameras: ['Front_Left'],
+      quarantined_camera_keys: ['cam-q'],
+      per_camera_poses: [
+        {
+          stable_key: 'cam-ok',
+          name: 'Front_Right',
+          valid: true,
+          included_in_fusion: true,
+          exclude_reason: null,
+          pose_2d: {x_m: 2, y_m: 2, yaw_rad: 0},
+          pose_3d: {x_m: 2, y_m: 2, z_m: 0, qw: 1, qx: 0, qy: 0, qz: 0},
+          tag_count: 2,
+          pose_trust: 'multi_tag',
+          ambiguity_ratio: 0.04,
+          reproj_rms_px: 0.2,
+          frame_age_ms: 12,
+        },
+        {
+          stable_key: 'cam-q',
+          name: 'Front_Left',
+          valid: true,
+          included_in_fusion: false,
+          exclude_reason: 'quarantined',
+          pose_2d: {x_m: 2.3, y_m: 2.1, yaw_rad: 0.12},
+          pose_3d: {x_m: 2.3, y_m: 2.1, z_m: 0, qw: 1, qx: 0, qy: 0, qz: 0},
+          tag_count: 2,
+          pose_trust: 'multi_tag',
+          ambiguity_ratio: 0.05,
+          reproj_rms_px: 0.22,
+          frame_age_ms: 14,
+        },
+      ],
+    };
+
+    const store = createVisionStore({initialMode: 'live'});
+    store.applySnapshot(snap, 1000);
+
+    // 1. Field & Fusion and Match View both show Quarantined badge
+    for (const matchView of [false, true]) {
+      const fieldHtml = renderToStaticMarkup(
+        createElement(FieldFusionView, {
+          matchView,
+          snapshot: snap,
+          store,
+          selectedCameraKey: 'cam-ok',
+          selectedTagId: null,
+          onSelectCamera: () => {},
+          onOpenSetup: () => {},
+        }),
+      );
+      expect(fieldHtml).toContain('Front_Left · Quarantined');
+      if (!matchView) {
+        expect(fieldHtml).toContain('class="row-fault"');
+        expect(fieldHtml).toContain('>Quarantined<');
+      } else {
+        expect(fieldHtml).toContain('BUMPED MOUNT — QUARANTINED');
+      }
+    }
+
+    // 2. SetupTestingView renders Process CPU, 1m Load, and FMS Match — Video Paused
+    const setupHtml = renderToStaticMarkup(
+      createElement(SetupTestingView, {
+        snapshot: snap,
+        transportMode: 'live',
+        disabled: false,
+        saving: false,
+        onSaveConfig: async () => {},
+        onExportConfig: async () => {},
+        onOpenImport: () => {},
+        onRescanCameras: async () => {},
+        onUpdateNt4: async () => true,
+        onUpdateFusion: async () => {},
+        onSetFieldLayout: async () => {},
+        onSwitchTransport: () => {},
+        onTriggerFault: async () => {},
+      }),
+    );
+    expect(setupHtml).toContain('>Process CPU<');
+    expect(setupHtml).toContain('18.4%');
+    expect(setupHtml).toContain('>1m Load<');
+    expect(setupHtml).toContain('1.45');
+    expect(setupHtml).toContain('FMS Match — Video Paused');
+
+    // 3. OverviewGrid and CameraTuningView show FMS Match — Video Paused & Clear Quarantine
+    const overviewHtml = renderToStaticMarkup(
+      createElement(OverviewGrid, {
+        snapshot: snap,
+        store,
+        disabled: false,
+        onSelectCamera: () => {},
+        onUpdateCameraConfig: async () => {},
+        onIdentifyCamera: async () => {},
+        onRescanCameras: async () => {},
+        onRequestDeleteCamera: () => {},
+      }),
+    );
+    expect(overviewHtml).toContain('FMS Match — Video Paused');
+    expect(overviewHtml).toContain('QUARANTINED');
+
+    const tuningHtml = renderToStaticMarkup(
+      createElement(CameraTuningView, {
+        snapshot: snap,
+        camera: qCam,
+        store,
+        disabled: false,
+        saving: false,
+        overlays: {
+          showQuads: true,
+          showCornerIndices: false,
+          showTagIds: true,
+          showRejected: true,
+          showObjects: true,
+          showDepth: true,
+          showCrosshair: false,
+        },
+        selectedTagId: null,
+        onSelectCamera: () => {},
+        onSelectTag: () => {},
+        onToggleOverlay: () => {},
+        onUpdateConfig: async () => true,
+        onSaveConfig: async () => {},
+        onIdentify: async () => {},
+        onCaptureSnapshot: async () => {},
+        onOpenCopyDialog: () => {},
+        onCalibrateStart: async () => {},
+        onCalibrateCapture: async () => {},
+        onCalibrateSolve: async () => {},
+        onCalibrateCancel: async () => {},
+        onCalibrateDeleteSample: async () => {},
+        onCalibrateExportJson: async () => null,
+        onCalibrateImportJson: async () => null,
+      }),
+    );
+    expect(tuningHtml).toContain('FMS Match — Video Paused');
+    expect(tuningHtml).toContain('BUMPED MOUNT — QUARANTINED');
+    expect(tuningHtml).toContain('Clear Quarantine');
+    expect(tuningHtml).toContain('22.0 cm');
+    expect(tuningHtml).toContain('6.1 deg');
+  });
+});

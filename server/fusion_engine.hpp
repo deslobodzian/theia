@@ -102,6 +102,8 @@ struct FusionSnapshot {
   double cov_xy_m2{0.0};
   std::vector<std::string> contributing_cameras;
   std::vector<std::string> contributing_camera_keys;
+  std::vector<std::string> quarantined_cameras;
+  std::vector<std::string> quarantined_camera_keys;
   std::vector<PerCameraPoseSnapshot> per_camera_poses;
   double max_disagreement_m{0.0};
   double max_disagreement_deg{0.0};

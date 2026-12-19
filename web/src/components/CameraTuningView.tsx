@@ -18,9 +18,13 @@ import {
   type CameraConfigPatch,
   type CameraState,
   type ImportCalibrationResponse,
+  type LatencyCalibrationCancelResponse,
+  type LatencyCalibrationFinishResponse,
+  type LatencyCalibrationStartResponse,
   type MlCapabilities,
   type MlModelUploadResponse,
   type OverlayOptions,
+  type QuarantineClearResponse,
 } from '../types';
 import {CalibrationTab} from './CalibrationTab';
 import {
@@ -104,6 +108,13 @@ interface CameraTuningViewProps {
   ) => Promise<ImportCalibrationResponse | null>;
   onRefreshModels?: () => Promise<MlCapabilities | null>;
   onUploadModel?: (file: File) => Promise<MlModelUploadResponse | null>;
+  onClearQuarantine?: (stableKey: string) => Promise<QuarantineClearResponse | null>;
+  onStartLatencyCal?: (stableKey: string) => Promise<LatencyCalibrationStartResponse | null>;
+  onFinishLatencyCal?: (
+    stableKey: string,
+    apply: boolean,
+  ) => Promise<LatencyCalibrationFinishResponse | null>;
+  onCancelLatencyCal?: (stableKey: string) => Promise<LatencyCalibrationCancelResponse | null>;
   initialTab?: ControlTabId;
 }
 
@@ -132,11 +143,16 @@ export function CameraTuningView({
   onCalibrateImportJson,
   onRefreshModels,
   onUploadModel,
+  onClearQuarantine,
+  onStartLatencyCal,
+  onFinishLatencyCal,
+  onCancelLatencyCal,
   initialTab = 'capture',
 }: CameraTuningViewProps) {
   const headingId = useId();
   const [activeTab, setActiveTab] = useState<ControlTabId>(initialTab);
   const [snapBusy, setSnapBusy] = useState(false);
+  const [quarantineBusy, setQuarantineBusy] = useState(false);
   const [clean, setClean] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const [alertsCollapsed, setAlertsCollapsed] = useState(false);
@@ -422,6 +438,40 @@ export function CameraTuningView({
     () => store.syncDefaultCatalogAssets(),
     [store],
   );
+  const handleClearQuarantine = useCallback(async () => {
+    if (!activeCameraKey || disabled || quarantineBusy) return;
+    setQuarantineBusy(true);
+    try {
+      if (onClearQuarantine) {
+        await onClearQuarantine(activeCameraKey);
+      } else {
+        await store.clearCameraQuarantine(activeCameraKey);
+      }
+    } finally {
+      setQuarantineBusy(false);
+    }
+  }, [activeCameraKey, disabled, quarantineBusy, onClearQuarantine, store]);
+  const handleStartLatencyCal = useCallback(
+    () =>
+      onStartLatencyCal
+        ? onStartLatencyCal(activeCameraKey)
+        : store.startLatencyCalibration(activeCameraKey),
+    [onStartLatencyCal, store, activeCameraKey],
+  );
+  const handleFinishLatencyCal = useCallback(
+    (apply: boolean) =>
+      onFinishLatencyCal
+        ? onFinishLatencyCal(activeCameraKey, apply)
+        : store.finishLatencyCalibration(activeCameraKey, apply),
+    [onFinishLatencyCal, store, activeCameraKey],
+  );
+  const handleCancelLatencyCal = useCallback(
+    () =>
+      onCancelLatencyCal
+        ? onCancelLatencyCal(activeCameraKey)
+        : store.cancelLatencyCalibration(activeCameraKey),
+    [onCancelLatencyCal, store, activeCameraKey],
+  );
 
   function handleTabKeyDown(ev: KeyboardEvent<HTMLDivElement>) {
     const idx = CONTROL_TABS.findIndex((t) => t.id === activeTab);
@@ -531,6 +581,14 @@ export function CameraTuningView({
                 <span className="field-hint camera-stage-source" title={`${camera.negotiated_mode.width}×${camera.negotiated_mode.height} · ${camera.active_backend}`}>
                   {sourceMode(snapshot, store.getUiState().transportMode)}
                 </span>
+                {snapshot.stream_shed_for_fms && (
+                  <StatusBadge
+                    className="fms-shed-badge"
+                    severity="warn"
+                    label="FMS Match — Video Paused"
+                    title="Browser JPEG video encoding is intentionally paused during FMS-attached enabled matches to preserve Mac mini CPU and radio headroom. AprilTag detection and NT4 pose publishing remain live at full rate."
+                  />
+                )}
               </div>
 
               <div className="camera-stage-header-actions">
@@ -598,7 +656,13 @@ export function CameraTuningView({
                     </button>
                   ) : (
                     <div className="viewport-alert-sheet">
-                      <CameraFaultBanners alerts={visibleAlerts} />
+                      <CameraFaultBanners
+                        alerts={visibleAlerts}
+                        onClearQuarantine={handleClearQuarantine}
+                        clearQuarantineDisabled={disabled}
+                        clearQuarantineBusy={quarantineBusy}
+                        clearQuarantineDisabledTitle="Match Lock is active — unlock before clearing camera quarantine"
+                      />
                       <button
                         type="button"
                         className="btn btn-compact viewport-alert-collapse-btn"
@@ -658,7 +722,7 @@ export function CameraTuningView({
               <div className="telemetry-kpi">
                 <span className="kpi-focal-label">Stream Bitrate</span>
                 <span className="telemetry-kpi-val">
-                  {camera.stream.enabled === false
+                  {snapshot.stream_shed_for_fms || camera.stream.enabled === false
                     ? '0'
                     : Math.round(camera.estimated_bitrate_kbps)}
                   <span className="kpi-focal-unit">kbps</span>
@@ -666,14 +730,18 @@ export function CameraTuningView({
                 <span
                   className="metric-sub"
                   title={
-                    camera.stream.enabled === false
-                      ? 'Stream paused (Zero BW)'
-                      : `Scale ${Math.round(camera.stream.scale * 100)}% · Max ${camera.stream.max_fps} fps`
+                    snapshot.stream_shed_for_fms
+                      ? 'FMS Match — Video Paused (detection & NT4 live)'
+                      : camera.stream.enabled === false
+                        ? 'Stream paused (Zero BW)'
+                        : `Scale ${Math.round(camera.stream.scale * 100)}% · Max ${camera.stream.max_fps} fps`
                   }
                 >
-                  {camera.stream.enabled === false
-                    ? 'Paused (Zero BW)'
-                    : `${Math.round(camera.stream.scale * 100)}% · ${camera.stream.max_fps} fps`}
+                  {snapshot.stream_shed_for_fms
+                    ? 'FMS Video Paused'
+                    : camera.stream.enabled === false
+                      ? 'Paused (Zero BW)'
+                      : `${Math.round(camera.stream.scale * 100)}% · ${camera.stream.max_fps} fps`}
                 </span>
               </div>
 
@@ -829,6 +897,9 @@ export function CameraTuningView({
                   saving={saving}
                   onSaveConfig={onSaveConfig}
                   onUpdateConfig={handleUpdateCurrentCamera}
+                  onStartLatencyCal={handleStartLatencyCal}
+                  onFinishLatencyCal={handleFinishLatencyCal}
+                  onCancelLatencyCal={handleCancelLatencyCal}
                 />
               )}
             </div>

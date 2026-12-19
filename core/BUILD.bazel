@@ -25,6 +25,29 @@ cc_library(
 )
 
 cc_library(
+    name = "latency_calibrator",
+    srcs = ["latency_calibrator.cc"],
+    hdrs = ["latency_calibrator.hpp"],
+    deps = [
+        ":frame",
+        ":gyro_history",
+        ":time",
+    ],
+)
+
+cc_library(
+    name = "blur_capped_exposure",
+    srcs = ["blur_capped_exposure.cc"],
+    hdrs = ["blur_capped_exposure.hpp"],
+    deps = [
+        ":camera_source",
+        ":detector_hdr",
+        ":frame",
+        ":time",
+    ],
+)
+
+cc_library(
     name = "pose_history",
     hdrs = ["pose_history.hpp"],
     deps = [
@@ -488,6 +511,7 @@ cc_library(
     srcs = ["camera_runner.cc"],
     hdrs = ["camera_runner.hpp"],
     deps = [
+        ":blur_capped_exposure",
         ":camera_source",
         ":detector_hdr",
         ":field_layout",
@@ -540,12 +564,14 @@ cc_test(
     ],
     deps = [
         ":apriltag_stage",
+        ":blur_capped_exposure",
         ":calibration_session",
         ":camera_runner",
         ":color_blob_stage",
         ":field_layout",
         ":frame",
         ":gyro_history",
+        ":latency_calibrator",
         ":ml_backend",
         ":ml_object_stage",
         ":persistence",

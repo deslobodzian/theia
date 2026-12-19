@@ -5,8 +5,11 @@ import {
   type CameraConfigPatch,
   type CameraExtrinsics,
   type CameraState,
+  type LatencyCalibrationCancelResponse,
+  type LatencyCalibrationFinishResponse,
+  type LatencyCalibrationStartResponse,
 } from '../types';
-import {UnsavedChangesBanner} from './CameraFaultBanners';
+import {StatusBadge, UnsavedChangesBanner} from './CameraFaultBanners';
 import {IconXOctagon} from './Icons';
 import {RobotMountPreview3D} from './RobotMountPreview3D';
 export {MAX_EXTRINSIC_TRANSLATION_M};
@@ -186,6 +189,9 @@ interface TransformTabProps {
   saving: boolean;
   onSaveConfig: () => Promise<void>;
   onUpdateConfig: (patch: CameraConfigPatch) => Promise<boolean | void>;
+  onStartLatencyCal?: () => Promise<LatencyCalibrationStartResponse | null>;
+  onFinishLatencyCal?: (apply: boolean) => Promise<LatencyCalibrationFinishResponse | null>;
+  onCancelLatencyCal?: () => Promise<LatencyCalibrationCancelResponse | null>;
 }
 
 export const TransformTab = memo(function TransformTab({
@@ -195,6 +201,9 @@ export const TransformTab = memo(function TransformTab({
   saving,
   onSaveConfig,
   onUpdateConfig,
+  onStartLatencyCal,
+  onFinishLatencyCal,
+  onCancelLatencyCal,
 }: TransformTabProps) {
   const xId = useId();
   const yId = useId();
@@ -213,6 +222,13 @@ export const TransformTab = memo(function TransformTab({
   const [pitchDeg, setPitchDeg] = useState(synced.pitch_deg);
   const [yawDeg, setYawDeg] = useState(synced.yaw_deg);
   const [busy, setBusy] = useState(false);
+  const [latCalBusy, setLatCalBusy] = useState(false);
+  const [latCalResult, setLatCalResult] =
+    useState<LatencyCalibrationFinishResponse | null>(null);
+
+  useEffect(() => {
+    setLatCalResult(null);
+  }, [camera.stable_key]);
 
   useEffect(() => {
     setXM(synced.x_m);
@@ -251,6 +267,54 @@ export const TransformTab = memo(function TransformTab({
       });
     } finally {
       setBusy(false);
+    }
+  }
+
+  const currentLatencyOffsetMs =
+    typeof camera.latency_offset_ms === 'number' &&
+    Number.isFinite(camera.latency_offset_ms)
+      ? camera.latency_offset_ms
+      : 0;
+  const latCal = camera.latency_calibration;
+  const latCalActive = Boolean(latCal?.active);
+  const cameraOfflineForSpin =
+    Boolean(camera.persisted_offline) ||
+    !camera.enabled ||
+    camera.status === 'disconnected' ||
+    camera.os_fault === 'bus_dropped';
+
+  async function handleStartSpinTest() {
+    if (!onStartLatencyCal || disabled || latCalBusy || cameraOfflineForSpin) return;
+    setLatCalBusy(true);
+    setLatCalResult(null);
+    try {
+      await onStartLatencyCal();
+    } finally {
+      setLatCalBusy(false);
+    }
+  }
+
+  async function handleFinishSpinTest(apply: boolean) {
+    if (!onFinishLatencyCal || disabled || latCalBusy) return;
+    setLatCalBusy(true);
+    try {
+      const res = await onFinishLatencyCal(apply);
+      if (res) {
+        setLatCalResult(res);
+      }
+    } finally {
+      setLatCalBusy(false);
+    }
+  }
+
+  async function handleCancelSpinTest() {
+    if (!onCancelLatencyCal || disabled || latCalBusy) return;
+    setLatCalBusy(true);
+    try {
+      await onCancelLatencyCal();
+      setLatCalResult(null);
+    } finally {
+      setLatCalBusy(false);
     }
   }
 
@@ -473,6 +537,127 @@ export const TransformTab = memo(function TransformTab({
           </button>
         </div>
       </form>
+
+      {/* Compact Spin-Test Latency Calibration Card */}
+      <fieldset className="fieldset-box latency-cal-card">
+        <legend>Spin-Test Latency Calibration</legend>
+        <div className="row-between latency-cal-header">
+          <span className="field-hint">
+            Spin robot in place &ge; 30 deg/s for 3–5 s while seeing AprilTags with NT4 gyro connected.
+          </span>
+          <span className="badge badge-neutral mono latency-cal-offset-pill">
+            Offset {currentLatencyOffsetMs.toFixed(1)} ms
+          </span>
+        </div>
+
+        {latCalActive ? (
+          <div className="stack-sm">
+            <div className="latency-cal-live-strip mono" role="status">
+              <span className="latency-cal-metric">
+                Vision: <strong>{latCal?.sample_count ?? 0}</strong>
+              </span>
+              <span className="latency-cal-metric">
+                Gyro: <strong>{latCal?.gyro_sample_count ?? 0}</strong>
+              </span>
+              <span className="latency-cal-metric">
+                Elapsed: <strong>{(latCal?.elapsed_s ?? 0).toFixed(1)} s</strong>
+              </span>
+            </div>
+            <div className="row-wrap latency-cal-actions">
+              <button
+                type="button"
+                className="btn btn-primary btn-compact"
+                disabled={disabled || latCalBusy || !onFinishLatencyCal}
+                onClick={() => void handleFinishSpinTest(true)}
+              >
+                {latCalBusy ? 'Solving…' : 'Solve & Apply'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-compact"
+                disabled={disabled || latCalBusy || !onFinishLatencyCal}
+                onClick={() => void handleFinishSpinTest(false)}
+              >
+                Solve Only
+              </button>
+              <button
+                type="button"
+                className="btn btn-compact"
+                disabled={disabled || latCalBusy || !onCancelLatencyCal}
+                onClick={() => void handleCancelSpinTest()}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="row-wrap latency-cal-actions">
+            <button
+              type="button"
+              className="btn btn-compact latency-cal-start-btn"
+              disabled={disabled || latCalBusy || cameraOfflineForSpin || !onStartLatencyCal}
+              title={
+                disabled
+                  ? 'Unlock Match Lock before running latency calibration'
+                  : cameraOfflineForSpin
+                    ? 'Camera must be online and enabled to run spin test'
+                    : 'Start collecting synchronized vision yaw and NT4 gyro samples'
+              }
+              onClick={() => void handleStartSpinTest()}
+            >
+              {latCalBusy ? 'Starting…' : 'Start Spin Test'}
+            </button>
+          </div>
+        )}
+
+        <div className="latency-cal-result-slot" aria-live="polite">
+          {latCalResult?.ok ? (
+            <div className="latency-cal-result latency-cal-result-ok">
+              <div className="row-between">
+                <span className="mono">
+                  Solved: <strong>{(latCalResult.solved_latency_offset_ms ?? 0).toFixed(1)} ms</strong>
+                  {typeof latCalResult.delta_latency_ms === 'number' &&
+                  Number.isFinite(latCalResult.delta_latency_ms)
+                    ? ` (Δ ${latCalResult.delta_latency_ms >= 0 ? '+' : ''}${latCalResult.delta_latency_ms.toFixed(1)} ms)`
+                    : ''}
+                </span>
+                <StatusBadge
+                  severity={latCalResult.applied ? 'ok' : 'neutral'}
+                  label={latCalResult.applied ? 'Applied' : 'Preview Only'}
+                />
+              </div>
+              <span className="field-hint mono">
+                R&sup2; = {(latCalResult.r_squared ?? 0).toFixed(3)} · Peak &omega; ={' '}
+                {(latCalResult.peak_omega_deg_s ?? 0).toFixed(0)} deg/s ·{' '}
+                {latCalResult.sample_count ?? 0} samples
+              </span>
+            </div>
+          ) : latCalResult && !latCalResult.ok ? (
+            <div className="alert-banner alert-banner-fault" role="alert">
+              <span className="alert-icon">
+                <IconXOctagon size={16} />
+              </span>
+              <div className="alert-body">
+                <span className="alert-title">Spin Test Rejected</span>
+                <p className="alert-detail">
+                  {latCalResult.error || 'Could not solve latency offset from collected samples.'}
+                  {typeof latCalResult.sample_count === 'number'
+                    ? ` (${latCalResult.sample_count} samples${
+                        typeof latCalResult.peak_omega_deg_s === 'number'
+                          ? `, peak ${latCalResult.peak_omega_deg_s.toFixed(0)} deg/s`
+                          : ''
+                      }${
+                        typeof latCalResult.r_squared === 'number'
+                          ? `, R² ${latCalResult.r_squared.toFixed(2)}`
+                          : ''
+                      })`
+                    : ''}
+                </p>
+              </div>
+            </div>
+          ) : null}
+        </div>
+      </fieldset>
     </div>
   );
 });
