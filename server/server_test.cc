@@ -14350,6 +14350,14 @@ TEST(Perf2027UpgradesTest, PersistentMetalCacheEnvAndSystemHealthCpuLoad) {
   EXPECT_TRUE(
       std::isfinite(st["system_health"]["process_cpu_pct"].get<double>()));
   EXPECT_TRUE(std::isfinite(st["system_health"]["load_avg_1m"].get<double>()));
+  EXPECT_DOUBLE_EQ(st.value("bandwidth_cap_kbps", 0.0),
+                   vision::kDefaultVisionBandwidthCapKbps);
+  EXPECT_DOUBLE_EQ(st.value("radio_bandwidth_limit_kbps", 0.0),
+                   vision::kFrcVh109RadioLimitKbps);
+  EXPECT_EQ(st.value("fms_stream_policy", ""),
+            std::string(vision::kDefaultFmsStreamPolicy));
+  EXPECT_EQ(st.value("fms_stream_mode_active", ""),
+            std::string(kFmsStreamModeNone));
   EXPECT_FALSE(st.value("stream_shed_for_fms", true));
   ASSERT_TRUE(st["fusion"].contains("quarantined_cameras"));
   ASSERT_TRUE(st["fusion"].contains("quarantined_camera_keys"));
@@ -14358,29 +14366,196 @@ TEST(Perf2027UpgradesTest, PersistentMetalCacheEnvAndSystemHealthCpuLoad) {
   srv.Stop();
 }
 
+TEST(Perf2027UpgradesTest,
+     FmsStreamPolicyRestApiValidationMatchLockAndPersistence) {
+  const auto tmp_dir = std::filesystem::temp_directory_path() /
+                       ("theia_fms_policy_rest_" +
+                        std::to_string(vision::steady_now_ns()));
+  std::error_code dir_ec;
+  std::filesystem::create_directories(tmp_dir, dir_ec);
+  ASSERT_FALSE(dir_ec);
+  const auto cfg_path = tmp_dir / "vision_config.json";
+
+  ServerConfig scfg;
+  scfg.bind_address = "127.0.0.1";
+  scfg.port = 0;
+  scfg.demo_mode = false;
+  scfg.config_path = cfg_path;
+  scfg.load_persisted_config = true;
+  scfg.nt4_config.enabled = false;
+  scfg.enumerate_devices_fn = []() { return std::vector<CaptureDevice>{}; };
+
+  {
+    VisionServer srv(scfg);
+    ASSERT_TRUE(srv.Start());
+    const uint16_t port = srv.bound_port();
+
+    // 1. Default state reports VH-109 7000 kbps radio limit, 5000 kbps default
+    //    budget, and default "low_bw" policy (inactive outside FMS match).
+    const auto st0 =
+        nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+    EXPECT_DOUBLE_EQ(st0.value("bandwidth_cap_kbps", 0.0),
+                     vision::kDefaultVisionBandwidthCapKbps);
+    EXPECT_DOUBLE_EQ(st0.value("radio_bandwidth_limit_kbps", 0.0),
+                     vision::kFrcVh109RadioLimitKbps);
+    EXPECT_EQ(st0.value("fms_stream_policy", ""), "low_bw");
+    EXPECT_EQ(st0.value("fms_stream_mode_active", ""), "none");
+    EXPECT_FALSE(st0.value("stream_shed_for_fms", true));
+    EXPECT_FALSE(st0.value("unsaved_changes", true));
+
+    // 2. Fail-closed 400 on malformed/missing/non-string/unknown policy values.
+    const std::vector<std::string> bad_bodies = {
+        "not json",
+        "[]",
+        "{}",
+        R"({"fms_stream_policy": 123})",
+        R"({"fms_stream_policy": true})",
+        R"({"fms_stream_policy": ""})",
+        R"({"fms_stream_policy": "turbo"})",
+        R"({"fms_stream_policy": "SHED"})",
+    };
+    for (const auto& body : bad_bodies) {
+      const auto r = DoHttp(port, "POST", "/api/fms/stream-policy", body);
+      EXPECT_EQ(r.status, 400) << "Expected 400 for body: " << body;
+    }
+    const auto st_after_bad =
+        nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+    EXPECT_EQ(st_after_bad.value("fms_stream_policy", ""), "low_bw");
+    EXPECT_FALSE(st_after_bad.value("unsaved_changes", true));
+
+    // 3. Valid policy transitions update state and mark unsaved_changes.
+    const auto r_shed = DoHttp(port, "POST", "/api/fms/stream-policy",
+                               R"({"fms_stream_policy":"shed"})");
+    ASSERT_EQ(r_shed.status, 200) << r_shed.body;
+    const auto j_shed = nlohmann::json::parse(r_shed.body);
+    EXPECT_TRUE(j_shed.value("ok", false));
+    EXPECT_EQ(j_shed.value("fms_stream_policy", ""), "shed");
+    EXPECT_EQ(j_shed.value("fms_stream_mode_active", ""), "none");
+    EXPECT_FALSE(j_shed.value("stream_shed_for_fms", true));
+
+    const auto st_shed =
+        nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+    EXPECT_EQ(st_shed.value("fms_stream_policy", ""), "shed");
+    EXPECT_TRUE(st_shed.value("unsaved_changes", false));
+
+    const auto r_norm = DoHttp(port, "POST", "/api/fms/stream-policy",
+                               R"({"fms_stream_policy":"normal"})");
+    ASSERT_EQ(r_norm.status, 200) << r_norm.body;
+    EXPECT_EQ(nlohmann::json::parse(r_norm.body).value("fms_stream_policy", ""),
+              "normal");
+
+    // 4. Match Lock enforces HTTP 423 fail-closed.
+    ASSERT_EQ(DoHttp(port, "POST", "/api/config/match-lock",
+                     R"({"locked":true})")
+                  .status,
+              200);
+    const auto r_locked = DoHttp(port, "POST", "/api/fms/stream-policy",
+                                 R"({"fms_stream_policy":"shed"})");
+    EXPECT_EQ(r_locked.status, 423);
+    EXPECT_EQ(
+        nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body)
+            .value("fms_stream_policy", ""),
+        "normal");
+    ASSERT_EQ(DoHttp(port, "POST", "/api/config/match-lock",
+                     R"({"locked":false})")
+                  .status,
+              200);
+
+    // 5. /api/config/export and /api/config/import round-trip & fail-closed.
+    const auto exp_resp = DoHttp(port, "GET", "/api/config/export");
+    ASSERT_EQ(exp_resp.status, 200);
+    auto exp_json = nlohmann::json::parse(exp_resp.body);
+    EXPECT_EQ(exp_json.value("fms_stream_policy", ""), "normal");
+
+    auto bad_import = exp_json;
+    bad_import["fms_stream_policy"] = "bogus";
+    EXPECT_EQ(
+        DoHttp(port, "POST", "/api/config/import", bad_import.dump()).status,
+        400);
+
+    exp_json["fms_stream_policy"] = "shed";
+    ASSERT_EQ(
+        DoHttp(port, "POST", "/api/config/import", exp_json.dump()).status,
+        200);
+    EXPECT_EQ(
+        nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body)
+            .value("fms_stream_policy", ""),
+        "shed");
+
+    // 6. Save config clears unsaved_changes and persists across restart.
+    ASSERT_EQ(DoHttp(port, "POST", "/api/config/save", "{}").status, 200);
+    EXPECT_FALSE(
+        nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body)
+            .value("unsaved_changes", true));
+
+    srv.Stop();
+  }
+
+  // Restart server and verify "shed" policy persisted cleanly.
+  {
+    VisionServer srv2(scfg);
+    ASSERT_TRUE(srv2.Start());
+    const auto st_reloaded = nlohmann::json::parse(
+        DoHttp(srv2.bound_port(), "GET", "/api/state").body);
+    EXPECT_EQ(st_reloaded.value("fms_stream_policy", ""), "shed");
+    EXPECT_FALSE(st_reloaded.value("unsaved_changes", true));
+    srv2.Stop();
+  }
+
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+}
+
 TEST(Perf2027UpgradesTest, FmsStreamSheddingHelperAndLiveWsBinarySuppression) {
-  // Pure predicate unit checks: ONLY real FMS-attached enabled matches shed.
+  // Pure predicate unit checks across all 3 policies: ONLY real FMS-attached
+  // enabled matches trigger low_bw or shed.
   vision::FmsState fms;
+  EXPECT_EQ(ActiveFmsStreamMode(fms, vision::kFmsStreamPolicyLowBw),
+            kFmsStreamModeNone);
+  EXPECT_EQ(ActiveFmsStreamMode(fms, vision::kFmsStreamPolicyShed),
+            kFmsStreamModeNone);
+  EXPECT_EQ(ActiveFmsStreamMode(fms, vision::kFmsStreamPolicyNormal),
+            kFmsStreamModeNone);
   EXPECT_FALSE(ShouldShedBrowserVideoForFms(fms));
 
   fms.connected = true;
   fms.control_word =
       vision::kFmsControlDsAttachedBit | vision::kFmsControlEnabledBit;
+  EXPECT_EQ(ActiveFmsStreamMode(fms, vision::kFmsStreamPolicyLowBw),
+            kFmsStreamModeNone)
+      << "Shop/pit DS-only practice must NOT throttle video";
   EXPECT_FALSE(ShouldShedBrowserVideoForFms(fms))
       << "Shop/pit DS-only practice must NOT shed video";
 
   fms.control_word = vision::kFmsControlFmsAttachedBit;
+  EXPECT_EQ(ActiveFmsStreamMode(fms, vision::kFmsStreamPolicyLowBw),
+            kFmsStreamModeNone)
+      << "Disabled pre-match on FMS must NOT throttle video";
   EXPECT_FALSE(ShouldShedBrowserVideoForFms(fms))
       << "Disabled pre-match on FMS must NOT shed video";
 
   fms.control_word =
       vision::kFmsControlFmsAttachedBit | vision::kFmsControlEnabledBit;
+  EXPECT_EQ(ActiveFmsStreamMode(fms, vision::kFmsStreamPolicyLowBw),
+            vision::kFmsStreamPolicyLowBw);
+  EXPECT_FALSE(
+      ShouldShedBrowserVideoForFms(fms, vision::kFmsStreamPolicyLowBw));
+  EXPECT_EQ(ActiveFmsStreamMode(fms, vision::kFmsStreamPolicyShed),
+            vision::kFmsStreamPolicyShed);
+  EXPECT_TRUE(ShouldShedBrowserVideoForFms(fms, vision::kFmsStreamPolicyShed));
   EXPECT_TRUE(ShouldShedBrowserVideoForFms(fms));
+  EXPECT_EQ(ActiveFmsStreamMode(fms, vision::kFmsStreamPolicyNormal),
+            kFmsStreamModeNone);
+  EXPECT_FALSE(
+      ShouldShedBrowserVideoForFms(fms, vision::kFmsStreamPolicyNormal));
 
   fms.connected = false;
+  EXPECT_EQ(ActiveFmsStreamMode(fms, vision::kFmsStreamPolicyLowBw),
+            kFmsStreamModeNone);
   EXPECT_FALSE(ShouldShedBrowserVideoForFms(fms));
 
-  // Live E2E check with an in-process mock NT4 server toggling FMSControlData.
+  // Live E2E check with an in-process mock NT4 server toggling FMSControlData
+  // across all three policies: low_bw (default), shed, and normal.
   int nt_listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
   ASSERT_GE(nt_listen_fd, 0);
   int one = 1;
@@ -14473,8 +14648,8 @@ TEST(Perf2027UpgradesTest, FmsStreamSheddingHelperAndLiveWsBinarySuppression) {
   scfg.port = 0;
   scfg.demo_mode = true;
   scfg.demo_camera_count = 1;
-  scfg.width = 320;
-  scfg.height = 180;
+  scfg.width = 640;
+  scfg.height = 360;
   scfg.fps = 30.0;
   scfg.load_persisted_config = false;
   scfg.nt4_config.enabled = true;
@@ -14486,7 +14661,22 @@ TEST(Perf2027UpgradesTest, FmsStreamSheddingHelperAndLiveWsBinarySuppression) {
   ASSERT_TRUE(srv.Start());
   const uint16_t http_port = srv.bound_port();
 
-  // Open a /ws client.
+  // Discover the demo camera stable_key and configure full-scale (640x360)
+  // primary stream at 20 fps so primary vs forced low_bw thumbnail (<=320 px,
+  // <=4 fps) is unambiguously distinguishable.
+  const auto init_state =
+      nlohmann::json::parse(DoHttp(http_port, "GET", "/api/state").body);
+  ASSERT_TRUE(init_state.contains("cameras"));
+  ASSERT_GE(init_state["cameras"].size(), 1u);
+  const std::string cam_key =
+      init_state["cameras"][0]["stable_key"].get<std::string>();
+  ASSERT_EQ(
+      DoHttp(http_port, "POST", "/api/cameras/" + cam_key + "/config",
+             R"({"stream":{"enabled":true,"scale":1.0,"max_fps":20.0,"quality":85}})")
+          .status,
+      200);
+
+  // Open a /ws client in "detail" view selecting `cam_key` (full primary stream).
   const int ws_fd = ::socket(AF_INET, SOCK_STREAM, 0);
   ASSERT_GE(ws_fd, 0);
   timeval ws_tv{.tv_sec = 0, .tv_usec = 80000};
@@ -14504,12 +14694,18 @@ TEST(Perf2027UpgradesTest, FmsStreamSheddingHelperAndLiveWsBinarySuppression) {
       "Sec-WebSocket-Version: 13\r\n\r\n";
   ASSERT_GT(::send(ws_fd, ws_req.data(), ws_req.size(), 0), 0);
 
+  struct Vis2HeaderInfo {
+    uint32_t flags{0};
+    uint32_t width{0};
+    uint32_t height{0};
+  };
   std::vector<uint8_t> ws_rx;
   bool handshake_done = false;
-  auto pump_ws = [&](int duration_ms, int& out_binary, int& out_text_or_pong) {
+  auto pump_ws = [&](int duration_ms, std::vector<Vis2HeaderInfo>& out_vis2,
+                     int& out_text_or_pong) {
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(duration_ms);
-    uint8_t buf[8192];
+    uint8_t buf[16384];
     while (std::chrono::steady_clock::now() < deadline) {
       const ssize_t n = ::recv(ws_fd, buf, sizeof(buf), 0);
       if (n > 0) {
@@ -14527,8 +14723,20 @@ TEST(Perf2027UpgradesTest, FmsStreamSheddingHelperAndLiveWsBinarySuppression) {
         if (handshake_done) {
           nt4::WsFrame f;
           while (nt4::TryDecodeWsFrame(ws_rx, f)) {
-            if (f.opcode == nt4::WsOpcode::kBinary) {
-              ++out_binary;
+            if (f.opcode == nt4::WsOpcode::kBinary &&
+                f.payload.size() >= kVis2HeaderBytes) {
+              uint32_t magic = 0;
+              Vis2HeaderInfo info;
+              std::memcpy(&magic, f.payload.data() + kVis2OffsetMagic,
+                          sizeof(magic));
+              std::memcpy(&info.flags, f.payload.data() + kVis2OffsetFlags,
+                          sizeof(info.flags));
+              std::memcpy(&info.width, f.payload.data() + kVis2OffsetWidth,
+                          sizeof(info.width));
+              std::memcpy(&info.height, f.payload.data() + kVis2OffsetHeight,
+                          sizeof(info.height));
+              EXPECT_EQ(magic, kVis2Magic);
+              out_vis2.push_back(info);
             } else if (f.opcode == nt4::WsOpcode::kText ||
                        f.opcode == nt4::WsOpcode::kPong) {
               ++out_text_or_pong;
@@ -14539,33 +14747,98 @@ TEST(Perf2027UpgradesTest, FmsStreamSheddingHelperAndLiveWsBinarySuppression) {
     }
   };
 
-  // 1. Pre-match disabled on FMS: binary VIS2 video frames MUST arrive.
-  int bin_before = 0, text_before = 0;
-  pump_ws(450, bin_before, text_before);
-  EXPECT_GT(bin_before, 0) << "Expected VIS2 binary video before FMS match enable";
+  // Complete the 101 Switching Protocols handshake before sending control
+  // frames (and still verify pipelined frames in a dedicated test below).
+  {
+    const auto hs_deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+    std::vector<Vis2HeaderInfo> hs_vis2;
+    int hs_text = 0;
+    while (!handshake_done && std::chrono::steady_clock::now() < hs_deadline) {
+      pump_ws(25, hs_vis2, hs_text);
+    }
+    ASSERT_TRUE(handshake_done) << "WS 101 Switching Protocols handshake timed out";
+  }
 
-  // 2. Enable FMS match: wait for /api/state stream_shed_for_fms == true.
+  // Switch client into "detail" view on `cam_key` (requests full primary VIS2).
+  const std::string detail_ctrl =
+      nlohmann::json{{"view", "detail"}, {"select_camera", cam_key}}.dump();
+  const auto detail_ws = nt4::EncodeWsFrame(
+      nt4::WsOpcode::kText,
+      reinterpret_cast<const uint8_t*>(detail_ctrl.data()), detail_ctrl.size(),
+      /*masked=*/true);
+  ASSERT_GT(::send(ws_fd, detail_ws.data(), detail_ws.size(), 0), 0);
+
+  // 1. Pre-match disabled on FMS: full-res primary VIS2 frames (>320 px,
+  //    non-thumb) MUST arrive.
+  std::vector<Vis2HeaderInfo> vis2_before;
+  int text_before = 0;
+  pump_ws(600, vis2_before, text_before);
+  bool saw_primary_before = false;
+  for (const auto& v : vis2_before) {
+    if ((v.flags & kVis2FlagThumb) == 0u && v.width > 320u) {
+      saw_primary_before = true;
+    }
+  }
+  EXPECT_TRUE(saw_primary_before)
+      << "Expected full-res primary VIS2 frames before FMS match enable (got "
+      << vis2_before.size() << " binary frames)";
+
+  // 2. Enable FMS match under default "low_bw" policy:
+  //    /api/state reports fms_stream_mode_active == "low_bw" and
+  //    stream_shed_for_fms == false; even the "detail" primary WS client must
+  //    receive ONLY compact <= 320 px thumbnail VIS2 frames throttled to <= 4 fps.
   control_word.store(
       vision::kFmsControlFmsAttachedBit | vision::kFmsControlEnabledBit,
       std::memory_order_release);
-  bool shed_active = false;
+  bool low_bw_active = false;
   for (int i = 0; i < 120; ++i) {
     const auto st =
         nlohmann::json::parse(DoHttp(http_port, "GET", "/api/state").body);
-    if (st.value("stream_shed_for_fms", false)) {
-      shed_active = true;
+    if (st.value("fms_stream_mode_active", "") == "low_bw") {
+      EXPECT_EQ(st.value("fms_stream_policy", ""), "low_bw");
+      EXPECT_FALSE(st.value("stream_shed_for_fms", true));
+      low_bw_active = true;
       break;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(15));
   }
-  ASSERT_TRUE(shed_active);
+  ASSERT_TRUE(low_bw_active);
+
+  // Drain any in-flight primary frame enqueued before FMS low_bw engaged.
+  std::vector<Vis2HeaderInfo> drain_low_bw;
+  int drain_text = 0;
+  pump_ws(150, drain_low_bw, drain_text);
+
+  std::vector<Vis2HeaderInfo> vis2_low_bw;
+  int text_low_bw = 0;
+  pump_ws(1100, vis2_low_bw, text_low_bw);
+  EXPECT_GE(vis2_low_bw.size(), 2u)
+      << "Expected compact thumbnail VIS2 frames during FMS low_bw mode";
+  EXPECT_LE(vis2_low_bw.size(), 6u)
+      << "Expected FMS low_bw mode to throttle browser video to <= 4 fps "
+         "(got " << vis2_low_bw.size() << " frames in 1100 ms)";
+  for (const auto& v : vis2_low_bw) {
+    EXPECT_NE(v.flags & kVis2FlagThumb, 0u)
+        << "FMS low_bw mode must force thumbnail flag even for detail view";
+    EXPECT_LE(v.width, 320u)
+        << "FMS low_bw mode must cap width to <= 320 px thumbnail";
+  }
+
+  // 3. Switch policy to "shed" during the live FMS match: ZERO binary VIS2
+  //    frames while JSON state / WS pong heartbeats remain alive.
+  const auto shed_resp = DoHttp(http_port, "POST", "/api/fms/stream-policy",
+                                R"({"fms_stream_policy":"shed"})");
+  ASSERT_EQ(shed_resp.status, 200) << shed_resp.body;
+  const auto shed_json = nlohmann::json::parse(shed_resp.body);
+  EXPECT_EQ(shed_json.value("fms_stream_mode_active", ""), "shed");
+  EXPECT_TRUE(shed_json.value("stream_shed_for_fms", false));
 
   // Drain any in-flight binary frame enqueued before shedding engaged.
-  int drain_bin = 0, drain_text = 0;
-  pump_ws(100, drain_bin, drain_text);
+  std::vector<Vis2HeaderInfo> drain_shed;
+  int drain_shed_text = 0;
+  pump_ws(100, drain_shed, drain_shed_text);
 
-  // Send WS Ping and confirm text/pong heartbeats stay alive while ZERO binary
-  // VIS2 frames are transmitted during FMS match shedding.
   const std::string ping_payload = "fms-alive";
   const auto ping_ws = nt4::EncodeWsFrame(
       nt4::WsOpcode::kPing,
@@ -14573,12 +14846,36 @@ TEST(Perf2027UpgradesTest, FmsStreamSheddingHelperAndLiveWsBinarySuppression) {
       ping_payload.size(), /*masked=*/true);
   ASSERT_GT(::send(ws_fd, ping_ws.data(), ping_ws.size(), 0), 0);
 
-  int bin_during = 0, text_or_pong_during = 0;
-  pump_ws(300, bin_during, text_or_pong_during);
-  EXPECT_EQ(bin_during, 0)
-      << "Binary VIS2 frames must be shed during FMS enabled match";
-  EXPECT_GT(text_or_pong_during, 0)
+  std::vector<Vis2HeaderInfo> vis2_shed;
+  int text_or_pong_shed = 0;
+  pump_ws(350, vis2_shed, text_or_pong_shed);
+  EXPECT_EQ(vis2_shed.size(), 0u)
+      << "Binary VIS2 frames must be shed during FMS enabled match under 'shed' policy";
+  EXPECT_GT(text_or_pong_shed, 0)
       << "JSON state / pong heartbeats must remain alive during FMS shedding";
+
+  // 4. Switch policy to "normal" while FMS match is still enabled:
+  //    fms_stream_mode_active returns to "none" and full-res primary VIS2
+  //    frames (> 320 px, non-thumb) resume immediately.
+  const auto norm_resp = DoHttp(http_port, "POST", "/api/fms/stream-policy",
+                                R"({"fms_stream_policy":"normal"})");
+  ASSERT_EQ(norm_resp.status, 200) << norm_resp.body;
+  const auto norm_json = nlohmann::json::parse(norm_resp.body);
+  EXPECT_EQ(norm_json.value("fms_stream_mode_active", ""), "none");
+  EXPECT_FALSE(norm_json.value("stream_shed_for_fms", true));
+
+  std::vector<Vis2HeaderInfo> vis2_normal;
+  int text_normal = 0;
+  pump_ws(500, vis2_normal, text_normal);
+  bool saw_primary_normal = false;
+  for (const auto& v : vis2_normal) {
+    if ((v.flags & kVis2FlagThumb) == 0u && v.width > 320u) {
+      saw_primary_normal = true;
+    }
+  }
+  EXPECT_TRUE(saw_primary_normal)
+      << "Expected full-res primary VIS2 frames to resume under 'normal' FMS policy "
+         "(got " << vis2_normal.size() << " binary frames)";
 
   ::close(ws_fd);
   srv.Stop();
@@ -14586,6 +14883,84 @@ TEST(Perf2027UpgradesTest, FmsStreamSheddingHelperAndLiveWsBinarySuppression) {
   ::shutdown(nt_listen_fd, SHUT_RDWR);
   if (nt_thread.joinable()) nt_thread.join();
   ::close(nt_listen_fd);
+}
+
+TEST(Perf2027UpgradesTest, WsUpgradePreservesPipelinedControlFrame) {
+  ServerConfig scfg;
+  scfg.bind_address = "127.0.0.1";
+  scfg.port = 0;
+  scfg.demo_mode = false;
+  scfg.load_persisted_config = false;
+  scfg.nt4_config.enabled = false;
+  scfg.enumerate_devices_fn = []() { return std::vector<CaptureDevice>{}; };
+  VisionServer srv(scfg);
+  ASSERT_TRUE(srv.Start());
+
+  const int ws_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(ws_fd, 0);
+  timeval ws_tv{.tv_sec = 0, .tv_usec = 80000};
+  ::setsockopt(ws_fd, SOL_SOCKET, SO_RCVTIMEO, &ws_tv, sizeof(ws_tv));
+  sockaddr_in http_addr{};
+  http_addr.sin_family = AF_INET;
+  http_addr.sin_port = htons(srv.bound_port());
+  http_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  ASSERT_EQ(::connect(ws_fd, reinterpret_cast<sockaddr*>(&http_addr),
+                      sizeof(http_addr)),
+            0);
+
+  // Coalesce HTTP Upgrade and an immediate masked WS Ping into ONE send() call
+  // so the server reads both in its initial HTTP recv() buffer.
+  const std::string ws_req =
+      "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
+      "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+      "Sec-WebSocket-Version: 13\r\n\r\n";
+  const std::string ping_body = "pipelined-ping";
+  const auto ping_ws = nt4::EncodeWsFrame(
+      nt4::WsOpcode::kPing,
+      reinterpret_cast<const uint8_t*>(ping_body.data()), ping_body.size(),
+      /*masked=*/true);
+  std::vector<uint8_t> combined(ws_req.begin(), ws_req.end());
+  combined.insert(combined.end(), ping_ws.begin(), ping_ws.end());
+  ASSERT_EQ(::send(ws_fd, combined.data(), combined.size(), 0),
+            static_cast<ssize_t>(combined.size()));
+
+  std::vector<uint8_t> rx;
+  bool handshake_done = false;
+  bool got_pong = false;
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+  uint8_t buf[4096];
+  while (!got_pong && std::chrono::steady_clock::now() < deadline) {
+    const ssize_t n = ::recv(ws_fd, buf, sizeof(buf), 0);
+    if (n > 0) {
+      rx.insert(rx.end(), buf, buf + n);
+      if (!handshake_done) {
+        const std::string_view sv(reinterpret_cast<const char*>(rx.data()),
+                                  rx.size());
+        const size_t sep = sv.find("\r\n\r\n");
+        if (sep != std::string_view::npos) {
+          rx.erase(rx.begin(),
+                   rx.begin() + static_cast<std::ptrdiff_t>(sep + 4));
+          handshake_done = true;
+        }
+      }
+      if (handshake_done) {
+        nt4::WsFrame f;
+        while (nt4::TryDecodeWsFrame(rx, f)) {
+          if (f.opcode == nt4::WsOpcode::kPong &&
+              std::string(f.payload.begin(), f.payload.end()) == ping_body) {
+            got_pong = true;
+          }
+        }
+      }
+    }
+  }
+  EXPECT_TRUE(handshake_done);
+  EXPECT_TRUE(got_pong)
+      << "Server dropped WS control frame pipelined with HTTP Upgrade request";
+
+  ::close(ws_fd);
+  srv.Stop();
 }
 
 TEST(Perf2027UpgradesTest,

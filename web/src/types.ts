@@ -14,7 +14,8 @@ export const VIS2_OFFSET_PIXEL_LEN = 20;
 export const VIS2_FLAG_THUMB = 1 << 0; // 0x01: downsampled overview thumbnail
 export const VIS2_FLAG_JPEG = 1 << 1; // 0x02: compressed JPEG payload
 
-// Network ports, FRC team IPv4 limits & radio bandwidth defaults (FRC team-use ports 5800-5810; ~4 Mbps FMS radio cap).
+// Network ports, FRC team IPv4 limits & radio bandwidth defaults (FRC team-use ports 5800-5810;
+// 2026 FRC Game Manual Rule R704(A) Vivid-Hosting VH-109 7.0 Mbps total radio link cap).
 export const DEFAULT_HTTP_PORT = 5805;
 export const DEFAULT_NT4_PORT = 5810;
 export const MIN_TCP_PORT = 1;
@@ -46,9 +47,59 @@ export function isDefaultLoopbackHost(host: string | null | undefined): boolean 
 }
 
 export const DEFAULT_SIM_ROBOT_POSE_TOPIC = '/vision/sim/robot_pose';
-export const DEFAULT_BANDWIDTH_CAP_KBPS = 4000;
+// 2026 FRC Game Manual Rule R704(A) Vivid-Hosting VH-109 total wireless bridge cap.
+export const KBPS_PER_MBPS = 1000;
+export const FRC_VH109_RADIO_LIMIT_KBPS = 7000;
+// Default aggregate Theia browser video budget leaving ~2.0 Mbps headroom inside the 7.0 Mbps VH-109 cap
+// for Driver Station control, NT4/AdvantageKit telemetry, and an optional driver camera.
+export const DEFAULT_BANDWIDTH_CAP_KBPS = 5000;
 export const BANDWIDTH_WARN_RATIO = 0.65; // Warn above 65% of radio bandwidth budget
 export const BANDWIDTH_FAULT_RATIO = 0.9; // Fault above 90% of radio bandwidth budget
+
+// Configurable FMS match-mode browser video policy (matches core/persistence.hpp kFmsStreamPolicy*).
+export type FmsStreamPolicy = 'low_bw' | 'shed' | 'normal';
+export type FmsStreamActiveMode = 'none' | 'low_bw' | 'shed';
+export const DEFAULT_FMS_STREAM_POLICY: FmsStreamPolicy = 'low_bw';
+export const FMS_LOW_BW_MAX_FPS = 4; // Cap during FMS low_bw mode (matches server kFmsLowBwMaxFps)
+export const FMS_LOW_BW_MAX_WIDTH_PX = 320; // Thumbnail width cap during FMS low_bw mode
+
+export interface FmsStreamPolicyResponse {
+  ok: boolean;
+  fms_stream_policy: FmsStreamPolicy;
+  fms_stream_mode_active: FmsStreamActiveMode;
+  stream_shed_for_fms: boolean;
+}
+
+export function isValidFmsStreamPolicy(value: unknown): value is FmsStreamPolicy {
+  return value === 'low_bw' || value === 'shed' || value === 'normal';
+}
+
+export function normalizeFmsStreamPolicy(raw: unknown): FmsStreamPolicy {
+  return isValidFmsStreamPolicy(raw) ? raw : DEFAULT_FMS_STREAM_POLICY;
+}
+
+export function resolveFmsStreamActiveMode(
+  snap: Pick<AppSnapshot, 'fms_stream_mode_active' | 'stream_shed_for_fms'> | null | undefined,
+): FmsStreamActiveMode {
+  if (!snap) return 'none';
+  if (
+    snap.fms_stream_mode_active === 'none' ||
+    snap.fms_stream_mode_active === 'low_bw' ||
+    snap.fms_stream_mode_active === 'shed'
+  ) {
+    return snap.fms_stream_mode_active;
+  }
+  return snap.stream_shed_for_fms === true ? 'shed' : 'none';
+}
+
+export function resolveRadioBandwidthLimitKbps(
+  snap: Pick<AppSnapshot, 'radio_bandwidth_limit_kbps'> | null | undefined,
+): number {
+  const raw = snap?.radio_bandwidth_limit_kbps;
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0
+    ? raw
+    : FRC_VH109_RADIO_LIMIT_KBPS;
+}
 
 // Multi-camera pose disagreement limits (matches server/vision_server.cc kMin/kMaxRuntimeDisagreementThreshold*).
 export const MIN_DISAGREEMENT_THRESHOLD_M = 0.02;
@@ -1610,6 +1661,8 @@ export interface AppSnapshot {
   /** Robot-driven simulation requested, independent of NT4 pose availability. */
   sim_mode?: boolean;
   replay_mode?: boolean;
+  fms_stream_policy?: FmsStreamPolicy;
+  fms_stream_mode_active?: FmsStreamActiveMode;
   stream_shed_for_fms?: boolean;
   match_lock: boolean;
   match_lock_unlock_requires_token?: boolean;
@@ -1617,6 +1670,7 @@ export interface AppSnapshot {
   config_path: string;
   bandwidth_kbps: number;
   bandwidth_cap_kbps: number;
+  radio_bandwidth_limit_kbps?: number;
   active_fault_scenario: FaultScenarioId;
   active_fault_camera: string | null;
   system_health: SystemHealth;

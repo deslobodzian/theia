@@ -1699,5 +1699,9 @@ describe('Telemetry & age-update layout stability invariants', async () => {
 
     const fmsShedBadge = getBaseDeclarations(rules, '.fms-shed-badge');
     expect(fmsShedBadge).toMatch(/white-space:\s*nowrap/);
+
+    const fmsPolicySelect = getBaseDeclarations(rules, '.fms-policy-select');
+    expect(fmsPolicySelect).toMatch(/block-size:\s*\d+px/);
+    expect(fmsPolicySelect).toMatch(/contain:\s*layout\s+style/);
   });
 });

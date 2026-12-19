@@ -187,6 +187,13 @@ constexpr uint32_t kThumbnailMaxWidthPx = 320u;
 constexpr uint32_t kMinStreamWidthPx = 160u;
 constexpr uint32_t kMinStreamHeightPx = 90u;
 constexpr int kThumbnailMaxJpegQuality = 52;
+// FMS match-mode low-bandwidth browser video fallback limits (forces all views
+// onto <= 320 px thumbnails at <= 4.0 fps and JPEG quality <= 50 so operators
+// retain situational awareness well within the VH-109 radio cap).
+constexpr double kFmsLowBwMaxFps = 4.0;
+constexpr int64_t kFmsLowBwIntervalNs =
+    static_cast<int64_t>(vision::kNsPerS / kFmsLowBwMaxFps);
+constexpr int kFmsLowBwMaxJpegQuality = 50;
 constexpr double kDefaultPrimaryStreamFps = 20.0;
 constexpr double kMinRuntimeStreamFps = 1.0;
 constexpr double kMaxRuntimeStreamFps = 60.0;
@@ -3086,8 +3093,13 @@ bool VisionServer::Start() {
       disagreement_threshold_m_ = persisted->disagreement_threshold_m;
       disagreement_threshold_deg_ = persisted->disagreement_threshold_deg;
       match_recording_settings_ = persisted->match_recording;
+      fms_stream_policy_ =
+          vision::IsValidFmsStreamPolicy(persisted->fms_stream_policy)
+              ? persisted->fms_stream_policy
+              : std::string(vision::kDefaultFmsStreamPolicy);
     } else {
       match_recording_settings_ = vision::MatchRecordingSettings{};
+      fms_stream_policy_ = std::string(vision::kDefaultFmsStreamPolicy);
     }
   }
 
@@ -5616,6 +5628,7 @@ VisionConfig VisionServer::BuildVisionConfigLocked() const {
   vc.disagreement_threshold_deg = disagreement_threshold_deg_;
   vc.field_layout_path = layout_path_;
   vc.match_recording = match_recording_settings_;
+  vc.fms_stream_policy = fms_stream_policy_;
   if (nt4_adapter_) {
     vc.nt4 = Nt4SettingsFromConfig(nt4_adapter_->GetConfig());
   }
@@ -6273,6 +6286,7 @@ nlohmann::json VisionServer::BuildAppSnapshotJson() const {
   FusionSnapshot fusion_copy;
   std::unordered_map<std::string, CameraQuarantineState> quarantine_copy;
   vision::FmsState fms_copy;
+  std::string fms_stream_policy_copy;
   bool config_corrupt_dirty_copy = false;
   uint64_t saved_hash_copy = 0;
   VisionConfig vc_copy;
@@ -6292,6 +6306,7 @@ nlohmann::json VisionServer::BuildAppSnapshotJson() const {
     fusion_copy = latest_fusion_;
     quarantine_copy = latest_quarantine_states_;
     fms_copy = latest_fms_;
+    fms_stream_policy_copy = fms_stream_policy_;
     config_corrupt_dirty_copy = config_corrupt_dirty_;
     saved_hash_copy = saved_config_hash_;
     vc_copy = BuildVisionConfigLocked();
@@ -6420,6 +6435,7 @@ nlohmann::json VisionServer::BuildAppSnapshotJson() const {
       {"config_path", config_path_.string()},
       {"bandwidth_kbps", total_kbps},
       {"bandwidth_cap_kbps", config_.bandwidth_cap_kbps},
+      {"radio_bandwidth_limit_kbps", vision::kFrcVh109RadioLimitKbps},
       {"active_fault_scenario", active_fault_scenario_copy},
       {"active_fault_camera",
        active_fault_camera_copy.empty()
@@ -6443,7 +6459,11 @@ nlohmann::json VisionServer::BuildAppSnapshotJson() const {
       {"nt4", std::move(nt4_json)},
       {"talos", std::move(talos_json)},
       {"fms", fms_copy.ToJson()},
-      {"stream_shed_for_fms", ShouldShedBrowserVideoForFms(fms_copy)},
+      {"fms_stream_policy", fms_stream_policy_copy},
+      {"fms_stream_mode_active",
+       std::string(ActiveFmsStreamMode(fms_copy, fms_stream_policy_copy))},
+      {"stream_shed_for_fms",
+       ShouldShedBrowserVideoForFms(fms_copy, fms_stream_policy_copy)},
       {"match_recording", match_recorder_
                               ? match_recorder_->GetStatusJson(now_ns)
                               : vision::MatchRecordingStatus{}.ToJson()},
@@ -6942,81 +6962,83 @@ void VisionServer::BroadcastLoop() {
               break;
             }
           }
-          try {
-            while (!c->dead && !c->rx_buf.empty()) {
-              const WsControlFrameStatus hdr_status =
-                  InspectInboundWsControlHeader(c->rx_buf, kMaxWsControlRxBytes);
-              if (hdr_status == WsControlFrameStatus::kIncomplete) {
-                break;
-              }
-              if (hdr_status == WsControlFrameStatus::kTooLarge ||
-                  hdr_status == WsControlFrameStatus::kProtocolError) {
-                SendNonBlockingWsClose(
-                    c->fd, hdr_status == WsControlFrameStatus::kTooLarge
-                               ? kWsCloseCodeMessageTooBig
-                               : kWsCloseCodeProtocolError);
-                c->rx_buf.clear();
-                c->dead = true;
-                break;
-              }
-              nt4::WsFrame ws_frame;
-              if (!nt4::TryDecodeWsFrame(c->rx_buf, ws_frame)) {
-                SendNonBlockingWsClose(c->fd, kWsCloseCodeProtocolError);
-                c->rx_buf.clear();
-                c->dead = true;
-                break;
-              }
-              if (ws_frame.opcode == nt4::WsOpcode::kText) {
-                try {
-                  const auto j = nlohmann::json::parse(
-                      ws_frame.payload.begin(), ws_frame.payload.end());
-                  if (j.is_object()) {
-                    if (j.contains("select_camera") &&
-                        j["select_camera"].is_string()) {
-                      c->selected_camera_key =
-                          j["select_camera"].get<std::string>();
-                      c->last_sent_ns.erase(c->selected_camera_key);
-                      c->last_sent_seq.erase(c->selected_camera_key);
-                    }
-                    if (j.contains("view") && j["view"].is_string()) {
-                      const auto v = j["view"].get<std::string>();
-                      if (v == "detail" || v == "overview" ||
-                          v == "field" || v == "match") {
-                        c->view = v;
-                        c->last_fusion_revision = 0;
-                        c->last_sent_ns.clear();
-                        c->last_sent_seq.clear();
-                      }
+        }
+      }
+      if (!c->dead && !c->rx_buf.empty()) {
+        try {
+          while (!c->dead && !c->rx_buf.empty()) {
+            const WsControlFrameStatus hdr_status =
+                InspectInboundWsControlHeader(c->rx_buf, kMaxWsControlRxBytes);
+            if (hdr_status == WsControlFrameStatus::kIncomplete) {
+              break;
+            }
+            if (hdr_status == WsControlFrameStatus::kTooLarge ||
+                hdr_status == WsControlFrameStatus::kProtocolError) {
+              SendNonBlockingWsClose(
+                  c->fd, hdr_status == WsControlFrameStatus::kTooLarge
+                             ? kWsCloseCodeMessageTooBig
+                             : kWsCloseCodeProtocolError);
+              c->rx_buf.clear();
+              c->dead = true;
+              break;
+            }
+            nt4::WsFrame ws_frame;
+            if (!nt4::TryDecodeWsFrame(c->rx_buf, ws_frame)) {
+              SendNonBlockingWsClose(c->fd, kWsCloseCodeProtocolError);
+              c->rx_buf.clear();
+              c->dead = true;
+              break;
+            }
+            if (ws_frame.opcode == nt4::WsOpcode::kText) {
+              try {
+                const auto j = nlohmann::json::parse(
+                    ws_frame.payload.begin(), ws_frame.payload.end());
+                if (j.is_object()) {
+                  if (j.contains("select_camera") &&
+                      j["select_camera"].is_string()) {
+                    c->selected_camera_key =
+                        j["select_camera"].get<std::string>();
+                    c->last_sent_ns.erase(c->selected_camera_key);
+                    c->last_sent_seq.erase(c->selected_camera_key);
+                  }
+                  if (j.contains("view") && j["view"].is_string()) {
+                    const auto v = j["view"].get<std::string>();
+                    if (v == "detail" || v == "overview" ||
+                        v == "field" || v == "match") {
+                      c->view = v;
+                      c->last_fusion_revision = 0;
+                      c->last_sent_ns.clear();
+                      c->last_sent_seq.clear();
                     }
                   }
-                } catch (...) {
                 }
-              } else if (ws_frame.opcode == nt4::WsOpcode::kPing) {
-                auto pong = nt4::EncodeWsFrame(
-                    nt4::WsOpcode::kPong, ws_frame.payload.data(),
-                    ws_frame.payload.size(), /*masked=*/false);
-                enqueue_pong(*c, std::move(pong));
-              } else if (ws_frame.opcode == nt4::WsOpcode::kClose) {
-                const size_t code_len =
-                    ws_frame.payload.size() >= kWsCloseCodeBytes
-                        ? kWsCloseCodeBytes
-                        : 0u;
-                auto close_reply = nt4::EncodeWsFrame(
-                    nt4::WsOpcode::kClose,
-                    code_len ? ws_frame.payload.data() : nullptr, code_len,
-                    /*masked=*/false);
-                int send_flags = MSG_DONTWAIT;
-#ifdef MSG_NOSIGNAL
-                send_flags |= MSG_NOSIGNAL;
-#endif
-                (void)::send(c->fd, close_reply.data(), close_reply.size(),
-                             send_flags);
-                c->dead = true;
+              } catch (...) {
               }
+            } else if (ws_frame.opcode == nt4::WsOpcode::kPing) {
+              auto pong = nt4::EncodeWsFrame(
+                  nt4::WsOpcode::kPong, ws_frame.payload.data(),
+                  ws_frame.payload.size(), /*masked=*/false);
+              enqueue_pong(*c, std::move(pong));
+            } else if (ws_frame.opcode == nt4::WsOpcode::kClose) {
+              const size_t code_len =
+                  ws_frame.payload.size() >= kWsCloseCodeBytes
+                      ? kWsCloseCodeBytes
+                      : 0u;
+              auto close_reply = nt4::EncodeWsFrame(
+                  nt4::WsOpcode::kClose,
+                  code_len ? ws_frame.payload.data() : nullptr, code_len,
+                  /*masked=*/false);
+              int send_flags = MSG_DONTWAIT;
+#ifdef MSG_NOSIGNAL
+              send_flags |= MSG_NOSIGNAL;
+#endif
+              (void)::send(c->fd, close_reply.data(), close_reply.size(),
+                           send_flags);
+              c->dead = true;
             }
-          } catch (...) {
-            c->dead = true;
           }
+        } catch (...) {
+          c->dead = true;
         }
       }
     }
@@ -7084,7 +7106,7 @@ void VisionServer::BroadcastLoop() {
     FusionSnapshot fusion_copy;
     uint64_t fusion_revision;
     double stream_kbps;
-    bool shed_video_for_fms = false;
+    std::string_view fms_stream_mode = kFmsStreamModeNone;
     {
       std::lock_guard lock(config_mu_);
       cams = cameras_;
@@ -7092,8 +7114,12 @@ void VisionServer::BroadcastLoop() {
       fusion_copy = latest_fusion_;
       fusion_revision = fusion_revision_;
       stream_kbps = fusion_bitrate_.EstimateKbps(now_ns);
-      shed_video_for_fms = ShouldShedBrowserVideoForFms(latest_fms_);
+      fms_stream_mode = ActiveFmsStreamMode(latest_fms_, fms_stream_policy_);
     }
+    const bool shed_video_for_fms =
+        (fms_stream_mode == vision::kFmsStreamPolicyShed);
+    const bool fms_low_bw_active =
+        (fms_stream_mode == vision::kFmsStreamPolicyLowBw);
 
     // Map views need the latest solve even when camera zero's video is paused.
     // Coalesce slow readers and serialize at most once per broadcast tick.
@@ -7138,6 +7164,13 @@ void VisionServer::BroadcastLoop() {
               static_cast<double>(kInitialStreamQuality) * ratio)),
           kMinAdaptiveJpegQuality, kInitialStreamQuality);
     }
+
+    const int effective_quality_cap =
+        fms_low_bw_active
+            ? (adaptive_quality_cap > 0
+                   ? std::min(adaptive_quality_cap, kFmsLowBwMaxJpegQuality)
+                   : kFmsLowBwMaxJpegQuality)
+            : adaptive_quality_cap;
 
     if (shed_video_for_fms) {
       for (const auto& cam : cams) {
@@ -7199,10 +7232,14 @@ void VisionServer::BroadcastLoop() {
         if (bw_cap_active && bw_tokens_bytes <= 0.0) {
           break;
         }
-        const bool is_primary =
+        const bool was_detail_selected =
             (c->view == "detail" && c->selected_camera_key == cam->stable_key);
+        const bool is_primary = !fms_low_bw_active && was_detail_selected;
         // Overview thumbnails run at up to 10 Hz; Match feeds run at up to
         // 15 Hz; Field/background thumbnails stay at 2.5 Hz.
+        // During FMS `low_bw` mode, all views are forced onto compact
+        // thumbnails (<= kThumbnailMaxWidthPx, quality <= 50) at
+        // <= kFmsLowBwMaxFps (4.0 Hz), never encoding full-res primary frames.
         int64_t interval_ns = thumb_interval_ns;
         if (is_primary) {
           interval_ns = primary_interval_ns;
@@ -7211,6 +7248,13 @@ void VisionServer::BroadcastLoop() {
               std::max(primary_interval_ns, kOverviewThumbnailIntervalNs);
         } else if (c->view == "match") {
           interval_ns = std::max(primary_interval_ns, kMatchThumbnailIntervalNs);
+        }
+        if (fms_low_bw_active) {
+          const int64_t low_bw_floor_ns =
+              std::max(primary_interval_ns, kFmsLowBwIntervalNs);
+          interval_ns = was_detail_selected
+                            ? low_bw_floor_ns
+                            : std::max(interval_ns, low_bw_floor_ns);
         }
         const int64_t last_ns = c->last_sent_ns[cam->stable_key];
         if (now_ns - last_ns < interval_ns) {
@@ -7228,14 +7272,14 @@ void VisionServer::BroadcastLoop() {
         if (is_primary && !primary_built) {
           auto pkt = BuildVis2PacketForCamera(
               cam.get(), false, layout_copy, fusion_copy, stream_kbps,
-              now_ns, primary_seq, primary_fresh, adaptive_quality_cap);
+              now_ns, primary_seq, primary_fresh, effective_quality_cap);
           primary_ws = nt4::EncodeWsFrame(nt4::WsOpcode::kBinary, pkt.data(),
                                           pkt.size(), false);
           primary_built = true;
         } else if (!is_primary && !thumb_built) {
           auto pkt = BuildVis2PacketForCamera(
               cam.get(), true, layout_copy, fusion_copy, stream_kbps, now_ns,
-              thumb_seq, thumb_fresh, adaptive_quality_cap);
+              thumb_seq, thumb_fresh, effective_quality_cap);
           thumb_ws = nt4::EncodeWsFrame(nt4::WsOpcode::kBinary, pkt.data(),
                                         pkt.size(), false);
           thumb_built = true;
@@ -7660,6 +7704,14 @@ bool VisionServer::ApplyImportedConfig(const VisionConfig& imported,
                                        bool allow_match_lock_change) {
   if (http_status) *http_status = kHttpStatusBadRequest;
 
+  if (!vision::IsValidFmsStreamPolicy(imported.fms_stream_policy)) {
+    if (error) {
+      *error = "invalid fms_stream_policy '" + imported.fms_stream_policy +
+               "' (expected 'low_bw', 'shed', or 'normal')";
+    }
+    return false;
+  }
+
   std::vector<std::shared_ptr<CameraSlot>> cams;
   std::string cur_layout_path;
   {
@@ -7883,6 +7935,7 @@ bool VisionServer::ApplyImportedConfig(const VisionConfig& imported,
       disagreement_threshold_m_ = imported.disagreement_threshold_m;
       disagreement_threshold_deg_ = imported.disagreement_threshold_deg;
       match_recording_settings_ = imported.match_recording;
+      fms_stream_policy_ = imported.fms_stream_policy;
       if (next_layout.has_value()) {
         layout_ = *next_layout;
         layout_path_ = next_layout_path;
@@ -8839,6 +8892,14 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
                {{"error", "missing Sec-WebSocket-Key"}});
       return;
     }
+    const size_t ws_tail_offset = header_end + kHttpHeaderTerminatorBytes;
+    const size_t ws_tail_bytes =
+        (req.size() > ws_tail_offset) ? (req.size() - ws_tail_offset) : 0u;
+    if (ws_tail_bytes > kMaxWsControlRxBytes) {
+      SendJson(cfd, kHttpStatusPayloadTooLarge,
+               {{"error", "websocket initial frame too large"}});
+      return;
+    }
     bool ws_full = false;
     {
       std::lock_guard lock(ws_mu_);
@@ -8881,6 +8942,11 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
     client->fd = cfd;
     client->view = "overview";
     client->last_heartbeat_ns = NowNs();
+    if (ws_tail_bytes > 0u) {
+      client->rx_buf.assign(
+          reinterpret_cast<const uint8_t*>(req.data() + ws_tail_offset),
+          reinterpret_cast<const uint8_t*>(req.data() + req.size()));
+    }
     auto cams = SnapshotCameras();
     if (!cams.empty()) {
       client->selected_camera_key = cams[0]->stable_key;
@@ -9554,6 +9620,67 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
       }
       BumpStateVersion();
       SendJson(cfd, kHttpStatusOk, BuildAppSnapshotJson());
+    } catch (const std::exception& e) {
+      SendJson(cfd, kHttpStatusBadRequest, {{"error", e.what()}});
+    }
+    return;
+  }
+
+  if (method == "POST" && path == "/api/fms/stream-policy") {
+    if (IsMatchLocked()) {
+      SendMatchLocked(cfd);
+      return;
+    }
+    try {
+      const auto j = nlohmann::json::parse(body);
+      if (!j.is_object()) {
+        SendJson(cfd, kHttpStatusBadRequest,
+                 {{"error", "fms stream policy payload must be a JSON object"}});
+        return;
+      }
+      if (!j.contains("fms_stream_policy") ||
+          !j["fms_stream_policy"].is_string()) {
+        SendJson(
+            cfd, kHttpStatusBadRequest,
+            {{"error",
+              "fms_stream_policy must be a string ('low_bw', 'shed', or 'normal')"}});
+        return;
+      }
+      const std::string next_policy =
+          j["fms_stream_policy"].get<std::string>();
+      if (!vision::IsValidFmsStreamPolicy(next_policy)) {
+        SendJson(cfd, kHttpStatusBadRequest,
+                 {{"error",
+                   "invalid fms_stream_policy '" + next_policy +
+                       "' (expected 'low_bw', 'shed', or 'normal')"}});
+        return;
+      }
+      bool locked = false;
+      std::string active_mode;
+      bool stream_shed = false;
+      {
+        std::shared_lock<std::shared_mutex> gate_lk(match_lock_gate_mu_);
+        std::lock_guard lock(config_mu_);
+        if (match_lock_) {
+          locked = true;
+        } else {
+          fms_stream_policy_ = next_policy;
+          const std::string_view mode =
+              ActiveFmsStreamMode(latest_fms_, fms_stream_policy_);
+          active_mode = std::string(mode);
+          stream_shed = (mode == vision::kFmsStreamPolicyShed);
+        }
+      }
+      if (locked) {
+        SendMatchLocked(cfd);
+        return;
+      }
+      BumpStateVersion();
+      SendJson(cfd, kHttpStatusOk,
+               {{"ok", true},
+                {"fms_stream_policy", next_policy},
+                {"fms_stream_mode_active", active_mode},
+                {"stream_shed_for_fms", stream_shed}});
     } catch (const std::exception& e) {
       SendJson(cfd, kHttpStatusBadRequest, {{"error", e.what()}});
     }

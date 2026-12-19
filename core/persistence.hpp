@@ -45,6 +45,26 @@ inline constexpr double kMaxStreamScale = 1.0;
 inline constexpr int kMinStreamQuality = 1;
 inline constexpr int kMaxStreamQuality = 100;
 
+// 2026 FRC Game Manual Rule R704(A): Vivid-Hosting VH-109 total wireless
+// bridge bandwidth cap (7.0 Mbps).
+inline constexpr double kFrcVh109RadioLimitKbps = 7000.0;
+// Default aggregate Theia browser video budget (5.0 Mbps), leaving ~2.0 Mbps
+// headroom inside the VH-109 cap for DS control, NT4/AdvantageKit, and an
+// optional driver camera.
+inline constexpr double kDefaultVisionBandwidthCapKbps = 5000.0;
+
+// FMS match-mode browser video policy identifiers and fail-closed validator.
+inline constexpr std::string_view kFmsStreamPolicyLowBw = "low_bw";
+inline constexpr std::string_view kFmsStreamPolicyShed = "shed";
+inline constexpr std::string_view kFmsStreamPolicyNormal = "normal";
+inline constexpr std::string_view kDefaultFmsStreamPolicy =
+    kFmsStreamPolicyLowBw;
+
+constexpr bool IsValidFmsStreamPolicy(std::string_view policy) noexcept {
+  return policy == kFmsStreamPolicyLowBw || policy == kFmsStreamPolicyShed ||
+         policy == kFmsStreamPolicyNormal;
+}
+
 // NT4 connection defaults and minimum validation intervals.
 inline constexpr int kDefaultNt4ReconnectIntervalMs = 1000;
 inline constexpr int kDefaultNt4RttSyncIntervalMs = 2000;
@@ -198,6 +218,7 @@ struct Nt4Settings {
 struct VisionConfig {
   uint32_t schema_version{kConfigSchemaVersion};
   bool match_lock{false};
+  std::string fms_stream_policy{std::string(kDefaultFmsStreamPolicy)};
   double disagreement_threshold_m{kDefaultDisagreementThresholdM};
   double disagreement_threshold_deg{kDefaultDisagreementThresholdDeg};
   std::string field_layout_path;

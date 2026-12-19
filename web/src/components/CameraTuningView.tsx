@@ -9,6 +9,10 @@ import {
 import type {CalibrationCaptureOutcome, VisionStore} from '../store/visionStore';
 import {
   DEFAULT_BANDWIDTH_CAP_KBPS,
+  FMS_LOW_BW_MAX_FPS,
+  FMS_LOW_BW_MAX_WIDTH_PX,
+  resolveFmsStreamActiveMode,
+  resolveRadioBandwidthLimitKbps,
   STALE_FRAME_THRESHOLD_MS,
   US_PER_MS,
   type AppSnapshot,
@@ -581,14 +585,30 @@ export function CameraTuningView({
                 <span className="field-hint camera-stage-source" title={`${camera.negotiated_mode.width}×${camera.negotiated_mode.height} · ${camera.active_backend}`}>
                   {sourceMode(snapshot, store.getUiState().transportMode)}
                 </span>
-                {snapshot.stream_shed_for_fms && (
-                  <StatusBadge
-                    className="fms-shed-badge"
-                    severity="warn"
-                    label="FMS Match — Video Paused"
-                    title="Browser JPEG video encoding is intentionally paused during FMS-attached enabled matches to preserve Mac mini CPU and radio headroom. AprilTag detection and NT4 pose publishing remain live at full rate."
-                  />
-                )}
+                {(() => {
+                  const fmsActiveMode = resolveFmsStreamActiveMode(snapshot);
+                  if (fmsActiveMode === 'shed') {
+                    return (
+                      <StatusBadge
+                        className="fms-shed-badge"
+                        severity="warn"
+                        label="FMS Match — Video Paused"
+                        title="Browser JPEG video encoding is intentionally paused during FMS-attached enabled matches to preserve Mac mini CPU and VH-109 radio headroom. AprilTag detection and NT4 pose publishing remain live at full rate."
+                      />
+                    );
+                  }
+                  if (fmsActiveMode === 'low_bw') {
+                    return (
+                      <StatusBadge
+                        className="fms-shed-badge"
+                        severity="warn"
+                        label={`FMS Match — Low-BW (${FMS_LOW_BW_MAX_FPS} fps)`}
+                        title={`Browser JPEG video is throttled to compact ${FMS_LOW_BW_MAX_WIDTH_PX}px previews at ≤${FMS_LOW_BW_MAX_FPS} fps during FMS-attached enabled matches to preserve VH-109 radio headroom. AprilTag detection and NT4 pose publishing remain live at full rate.`}
+                      />
+                    );
+                  }
+                  return null;
+                })()}
               </div>
 
               <div className="camera-stage-header-actions">
@@ -720,29 +740,42 @@ export function CameraTuningView({
               </div>
 
               <div className="telemetry-kpi">
-                <span className="kpi-focal-label">Stream Bitrate</span>
-                <span className="telemetry-kpi-val">
-                  {snapshot.stream_shed_for_fms || camera.stream.enabled === false
-                    ? '0'
-                    : Math.round(camera.estimated_bitrate_kbps)}
-                  <span className="kpi-focal-unit">kbps</span>
-                </span>
-                <span
-                  className="metric-sub"
-                  title={
-                    snapshot.stream_shed_for_fms
-                      ? 'FMS Match — Video Paused (detection & NT4 live)'
-                      : camera.stream.enabled === false
-                        ? 'Stream paused (Zero BW)'
-                        : `Scale ${Math.round(camera.stream.scale * 100)}% · Max ${camera.stream.max_fps} fps`
-                  }
-                >
-                  {snapshot.stream_shed_for_fms
-                    ? 'FMS Video Paused'
-                    : camera.stream.enabled === false
-                      ? 'Paused (Zero BW)'
-                      : `${Math.round(camera.stream.scale * 100)}% · ${camera.stream.max_fps} fps`}
-                </span>
+                {(() => {
+                  const fmsActiveMode = resolveFmsStreamActiveMode(snapshot);
+                  const isShed = fmsActiveMode === 'shed';
+                  const isLowBw = fmsActiveMode === 'low_bw';
+                  return (
+                    <>
+                      <span className="kpi-focal-label">Stream Bitrate</span>
+                      <span className="telemetry-kpi-val">
+                        {isShed || camera.stream.enabled === false
+                          ? '0'
+                          : Math.round(camera.estimated_bitrate_kbps)}
+                        <span className="kpi-focal-unit">kbps</span>
+                      </span>
+                      <span
+                        className="metric-sub"
+                        title={
+                          isShed
+                            ? 'FMS Match — Video Paused (detection & NT4 live)'
+                            : isLowBw
+                              ? `FMS Match — Low-BW (${FMS_LOW_BW_MAX_FPS} fps · ${FMS_LOW_BW_MAX_WIDTH_PX}px; detection & NT4 live)`
+                              : camera.stream.enabled === false
+                                ? 'Stream paused (Zero BW)'
+                                : `Scale ${Math.round(camera.stream.scale * 100)}% · Max ${camera.stream.max_fps} fps`
+                        }
+                      >
+                        {isShed
+                          ? 'FMS Video Paused'
+                          : isLowBw
+                            ? `FMS Low-BW (${FMS_LOW_BW_MAX_FPS} fps)`
+                            : camera.stream.enabled === false
+                              ? 'Paused (Zero BW)'
+                              : `${Math.round(camera.stream.scale * 100)}% · ${camera.stream.max_fps} fps`}
+                      </span>
+                    </>
+                  );
+                })()}
               </div>
 
               <div className="telemetry-kpi">
@@ -836,6 +869,7 @@ export function CameraTuningView({
                   camera={camera}
                   totalBandwidthKbps={snapshot.bandwidth_kbps}
                   bandwidthCapKbps={snapshot.bandwidth_cap_kbps || DEFAULT_BANDWIDTH_CAP_KBPS}
+                  radioLimitKbps={resolveRadioBandwidthLimitKbps(snapshot)}
                   disabled={disabled}
                   onUpdateConfig={handleUpdateCurrentCamera}
                   onOpenCopyDialog={onOpenCopyDialog}

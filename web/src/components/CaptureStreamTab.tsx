@@ -4,6 +4,8 @@ import {
   BANDWIDTH_WARN_RATIO,
   BLUR_CAPPED_EXPOSURE_STEP_MS,
   DEFAULT_BLUR_CAPPED_MAX_EXPOSURE_MS,
+  FRC_VH109_RADIO_LIMIT_KBPS,
+  KBPS_PER_MBPS,
   MAX_BLUR_CAPPED_MAX_EXPOSURE_MS,
   MAX_LATENCY_OFFSET_MS,
   MIN_BLUR_CAPPED_MAX_EXPOSURE_MS,
@@ -28,6 +30,7 @@ interface CaptureStreamTabProps {
   camera: CameraState;
   totalBandwidthKbps: number;
   bandwidthCapKbps: number;
+  radioLimitKbps?: number;
   disabled: boolean;
   onUpdateConfig: (patch: CameraConfigPatch) => Promise<boolean | void>;
   onIdentify?: () => Promise<void>;
@@ -66,6 +69,7 @@ export const CaptureStreamTab = memo(function CaptureStreamTab({
   camera,
   totalBandwidthKbps,
   bandwidthCapKbps,
+  radioLimitKbps = FRC_VH109_RADIO_LIMIT_KBPS,
   disabled,
   onUpdateConfig,
   onOpenCopyDialog,
@@ -479,6 +483,7 @@ export const CaptureStreamTab = memo(function CaptureStreamTab({
                 ? 'PAUSED (0 kbps)'
                 : `${Math.round(camera.estimated_bitrate_kbps)} kbps (Rig ${Math.round(totalBandwidthKbps)}/${bandwidthCapKbps})`
             }
+            title={`Vision stream budget: ${(bandwidthCapKbps / KBPS_PER_MBPS).toFixed(1)} Mbps (${Math.round(bandwidthCapKbps)} kbps) inside the ${(radioLimitKbps / KBPS_PER_MBPS).toFixed(1)} Mbps VH-109 Rule R704(A) radio cap.`}
           />
         </div>
 
@@ -488,8 +493,8 @@ export const CaptureStreamTab = memo(function CaptureStreamTab({
               <label htmlFor={scaleId} className="field-label">Resolution Scale</label>
               <span
                 className="label-help-tip"
-                title="Shrinks dashboard JPEG frames for FMS radio headroom. AprilTag detection and NT4 always run at full sensor resolution."
-                aria-label="Shrinks dashboard JPEG frames for FMS radio headroom. AprilTag detection and NT4 always run at full sensor resolution."
+                title={`Shrinks dashboard JPEG frames to stay within the ${(bandwidthCapKbps / KBPS_PER_MBPS).toFixed(1)} Mbps vision budget (${(radioLimitKbps / KBPS_PER_MBPS).toFixed(1)} Mbps VH-109 radio limit). AprilTag detection and NT4 always run at full sensor resolution.`}
+                aria-label={`Shrinks dashboard JPEG frames to stay within the ${(bandwidthCapKbps / KBPS_PER_MBPS).toFixed(1)} Mbps vision budget (${(radioLimitKbps / KBPS_PER_MBPS).toFixed(1)} Mbps VH-109 radio limit). AprilTag detection and NT4 always run at full sensor resolution.`}
               >
                 ?
               </span>

@@ -7426,5 +7426,125 @@ TEST(LatencyCalibratorTest,
   }
 }
 
+TEST(PersistenceTest, Vh109BandwidthConstantsAndFmsStreamPolicyValidation) {
+  // 1. 2026 FRC Rule R704(A) VH-109 bandwidth budget & policy validator.
+  static_assert(kFrcVh109RadioLimitKbps == 7000.0);
+  static_assert(kDefaultVisionBandwidthCapKbps == 5000.0);
+  static_assert(kDefaultVisionBandwidthCapKbps < kFrcVh109RadioLimitKbps);
+  static_assert(kDefaultFmsStreamPolicy == kFmsStreamPolicyLowBw);
+  static_assert(IsValidFmsStreamPolicy(kFmsStreamPolicyLowBw));
+  static_assert(IsValidFmsStreamPolicy(kFmsStreamPolicyShed));
+  static_assert(IsValidFmsStreamPolicy(kFmsStreamPolicyNormal));
+  static_assert(!IsValidFmsStreamPolicy("turbo"));
+  static_assert(!IsValidFmsStreamPolicy(""));
+  static_assert(!IsValidFmsStreamPolicy("SHED"));
+
+  const VisionConfig default_cfg;
+  EXPECT_EQ(default_cfg.fms_stream_policy, "low_bw");
+  const nlohmann::json default_j = ExportJson(default_cfg);
+  ASSERT_TRUE(default_j.contains("fms_stream_policy"));
+  EXPECT_EQ(default_j.at("fms_stream_policy").get<std::string>(), "low_bw");
+
+  const auto tmp_dir = UniqueTestTempDir("vision_fms_stream_policy_test");
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+  const auto cfg_path = tmp_dir / "config.json";
+
+  // 2. Round-trip all three valid policies across Export/Import, Save/Load,
+  //    and LoadFromFileWithWarnings, and confirm ConfigContentHash tracks it.
+  uint64_t prev_hash = 0;
+  std::string err;
+  for (std::string_view policy :
+       {kFmsStreamPolicyLowBw, kFmsStreamPolicyShed, kFmsStreamPolicyNormal}) {
+    VisionConfig cfg;
+    cfg.nt4.team_number = 5687;
+    cfg.fms_stream_policy = std::string(policy);
+    const uint64_t h = ConfigContentHash(cfg);
+    if (prev_hash != 0) {
+      EXPECT_NE(h, prev_hash);
+    }
+    prev_hash = h;
+
+    const nlohmann::json exported = ExportJson(cfg);
+    EXPECT_EQ(exported.at("fms_stream_policy").get<std::string>(), policy);
+
+    VisionConfig imported;
+    ASSERT_TRUE(ImportJson(exported, &imported, &err)) << err;
+    EXPECT_EQ(imported.fms_stream_policy, policy);
+
+    ASSERT_TRUE(SaveToFile(cfg_path, cfg, &err)) << err;
+    VisionConfig strict_loaded;
+    ASSERT_TRUE(LoadFromFile(cfg_path, &strict_loaded, &err)) << err;
+    EXPECT_EQ(strict_loaded.fms_stream_policy, policy);
+
+    VisionConfig lenient_loaded;
+    std::vector<std::string> warnings;
+    ASSERT_TRUE(
+        LoadFromFileWithWarnings(cfg_path, &lenient_loaded, &warnings, &err))
+        << err;
+    EXPECT_TRUE(warnings.empty());
+    EXPECT_EQ(lenient_loaded.fms_stream_policy, policy);
+  }
+
+  // 3. Legacy configs omitting fms_stream_policy default cleanly to "low_bw".
+  {
+    nlohmann::json legacy = ExportJson(default_cfg);
+    legacy.erase("fms_stream_policy");
+    VisionConfig imported;
+    ASSERT_TRUE(ImportJson(legacy, &imported, &err)) << err;
+    EXPECT_EQ(imported.fms_stream_policy, "low_bw");
+
+    {
+      std::ofstream out(cfg_path);
+      out << legacy.dump(2);
+    }
+    VisionConfig lenient_loaded;
+    std::vector<std::string> warnings;
+    ASSERT_TRUE(
+        LoadFromFileWithWarnings(cfg_path, &lenient_loaded, &warnings, &err))
+        << err;
+    EXPECT_TRUE(warnings.empty());
+    EXPECT_EQ(lenient_loaded.fms_stream_policy, "low_bw");
+  }
+
+  // 4. Fail-closed rejection on unknown strings and non-string types in strict
+  //    ImportJson / LoadFromFile.
+  const std::vector<nlohmann::json> invalid_values = {
+      "turbo", "", "LOW_BW", "SHED", 42, true, nullptr, nlohmann::json::object(),
+  };
+  for (const auto& bad_val : invalid_values) {
+    nlohmann::json bad_cfg = ExportJson(default_cfg);
+    bad_cfg["fms_stream_policy"] = bad_val;
+    VisionConfig rejected;
+    err.clear();
+    EXPECT_FALSE(ImportJson(bad_cfg, &rejected, &err))
+        << "Expected rejection for fms_stream_policy=" << bad_val.dump();
+    EXPECT_NE(err.find("fms_stream_policy"), std::string::npos) << err;
+  }
+
+  // 5. Lenient LoadFromFileWithWarnings resets invalid fms_stream_policy to
+  //    safe default "low_bw" with a warning while preserving sibling settings.
+  for (const auto& bad_val : {nlohmann::json("turbo"), nlohmann::json(123)}) {
+    nlohmann::json bad_disk = ExportJson(default_cfg);
+    bad_disk["nt4"]["team_number"] = 1234;
+    bad_disk["fms_stream_policy"] = bad_val;
+    {
+      std::ofstream out(cfg_path);
+      out << bad_disk.dump(2);
+    }
+    VisionConfig lenient_loaded;
+    std::vector<std::string> warnings;
+    ASSERT_TRUE(
+        LoadFromFileWithWarnings(cfg_path, &lenient_loaded, &warnings, &err))
+        << err;
+    EXPECT_EQ(lenient_loaded.fms_stream_policy, "low_bw");
+    EXPECT_EQ(lenient_loaded.nt4.team_number, 1234);
+    ASSERT_FALSE(warnings.empty());
+    EXPECT_NE(warnings.front().find("fms_stream_policy"), std::string::npos);
+  }
+
+  std::filesystem::remove_all(tmp_dir);
+}
+
 }  // namespace
 }  // namespace vision

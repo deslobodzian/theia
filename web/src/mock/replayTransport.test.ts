@@ -1095,12 +1095,17 @@ describe('ReplayVisionTransport sim_robot_pose_topic & sim_pose_active parity', 
     const camKey = cam.stable_key;
 
     // Default Stage 6.5 photometric interior is true + system_health exposes finite process_cpu_pct & load_avg_1m
+    // + 2026 VH-109 7000 kbps radio limit / 5000 kbps vision cap + default low_bw FMS stream policy.
     expect(cam.detector.refine_photometric_interior).toBe(true);
     expect(typeof snap.system_health.process_cpu_pct).toBe('number');
     expect(Number.isFinite(snap.system_health.process_cpu_pct)).toBe(true);
     expect(typeof snap.system_health.load_avg_1m).toBe('number');
     expect(Number.isFinite(snap.system_health.load_avg_1m)).toBe(true);
-    expect(typeof snap.stream_shed_for_fms).toBe('boolean');
+    expect(snap.bandwidth_cap_kbps).toBe(5000);
+    expect(snap.radio_bandwidth_limit_kbps).toBe(7000);
+    expect(snap.fms_stream_policy).toBe('low_bw');
+    expect(snap.fms_stream_mode_active).toBe('none');
+    expect(snap.stream_shed_for_fms).toBe(false);
 
     // Blur-capped AE enforces auto_exposure=false, auto_gain=false, clamps readback <= ceiling, rejects invalid bounds
     const capped = await replay.updateCameraConfig(camKey, {
@@ -1185,5 +1190,49 @@ describe('ReplayVisionTransport sim_robot_pose_topic & sim_pose_active parity', 
     const cancelled = await replay.cancelLatencyCalibration(camKey);
     expect(cancelled.active).toBe(false);
     expect((await replay.refreshState()).cameras[0].latency_calibration?.active).toBe(false);
+
+    // FMS match video policy switching, active-mode derivation, Match Lock 423, and config import/export parity
+    const internalFms = (replay as unknown as {
+      fmsState: {fms_attached: boolean; enabled: boolean};
+    }).fmsState;
+    internalFms.fms_attached = true;
+    internalFms.enabled = true;
+    const lowBwSnap = await replay.refreshState();
+    expect(lowBwSnap.fms_stream_policy).toBe('low_bw');
+    expect(lowBwSnap.fms_stream_mode_active).toBe('low_bw');
+    expect(lowBwSnap.stream_shed_for_fms).toBe(false);
+
+    const shedRes = await replay.setFmsStreamPolicy('shed');
+    expect(shedRes).toEqual({
+      ok: true,
+      fms_stream_policy: 'shed',
+      fms_stream_mode_active: 'shed',
+      stream_shed_for_fms: true,
+    });
+    const normalRes = await replay.setFmsStreamPolicy('normal');
+    expect(normalRes).toEqual({
+      ok: true,
+      fms_stream_policy: 'normal',
+      fms_stream_mode_active: 'none',
+      stream_shed_for_fms: false,
+    });
+    await expect(
+      replay.setFmsStreamPolicy('turbo' as never),
+    ).rejects.toMatchObject({name: 'TransportError', status: 400});
+
+    await replay.setMatchLock(true);
+    await expect(replay.setFmsStreamPolicy('low_bw')).rejects.toMatchObject({
+      status: 423,
+      locked: true,
+    });
+    await replay.setMatchLock(false);
+
+    const exported = await replay.exportConfig();
+    expect(exported.fms_stream_policy).toBe('normal');
+    await replay.importConfig({...exported, fms_stream_policy: 'low_bw'});
+    expect((await replay.refreshState()).fms_stream_policy).toBe('low_bw');
+    await expect(
+      replay.importConfig({...exported, fms_stream_policy: 'invalid_mode'}),
+    ).rejects.toMatchObject({name: 'TransportError', status: 400});
   });
 });

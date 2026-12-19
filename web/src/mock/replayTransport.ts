@@ -44,6 +44,7 @@ import {
   DEFAULT_FIELD_LENGTH_M,
   DEFAULT_FIELD_WIDTH_M,
   DEFAULT_FMS_STATE,
+  DEFAULT_FMS_STREAM_POLICY,
   DEFAULT_HIGH_AMBIGUITY_WARN,
   DEFAULT_MATCH_RECORDING_CONFIG,
   DEFAULT_MAX_REPROJ_ERROR_PX,
@@ -59,10 +60,12 @@ import {
   DEG_TO_RAD,
   formatFrcTeamIp,
   FRC_APRILTAG_SIZE_M,
+  FRC_VH109_RADIO_LIMIT_KBPS,
   GOOD_CALIBRATION_RMS_PX,
   HIGH_AMBIGUITY_RATIO_THRESHOLD,
   inferFieldOriginConvention,
   isDefaultLoopbackHost,
+  isValidFmsStreamPolicy,
   LAYOUT_SHORT_HASH_CHARS,
   MAX_BLUR_CAPPED_MAX_EXPOSURE_MS,
   MAX_DISAGREEMENT_THRESHOLD_DEG,
@@ -106,6 +109,9 @@ import {
   type FaultScenarioId,
   type Field3dState,
   type FmsState,
+  type FmsStreamActiveMode,
+  type FmsStreamPolicy,
+  type FmsStreamPolicyResponse,
   type MatchDeleteResponse,
   type MatchListResponse,
   type MatchManifest,
@@ -1003,6 +1009,7 @@ export class ReplayVisionTransport implements VisionTransport {
     match_number: 43,
     match_label: '2026onwin Q43',
   };
+  private fmsStreamPolicy: FmsStreamPolicy = DEFAULT_FMS_STREAM_POLICY;
   private matchRecConfig: MatchRecordingConfig = {...DEFAULT_MATCH_RECORDING_CONFIG};
   private matchActive = false;
   private activeMatchId = '';
@@ -2475,23 +2482,40 @@ export class ReplayVisionTransport implements VisionTransport {
     }
   }
 
+  private activeFmsStreamMode(): FmsStreamActiveMode {
+    if (!(this.fmsState.fms_attached && this.fmsState.enabled)) {
+      return 'none';
+    }
+    if (this.fmsStreamPolicy === 'shed') {
+      return 'shed';
+    }
+    if (this.fmsStreamPolicy === 'low_bw') {
+      return 'low_bw';
+    }
+    return 'none';
+  }
+
   private buildSnapshot(nowMs = performance.now()): AppSnapshot {
     const elapsedS = Math.max(0, (nowMs - this.startWallMs) / MS_PER_S);
     const osUptimeS = this.osUptimeOffsetS + elapsedS;
     const procUptimeS = this.procUptimeOffsetS + elapsedS;
     const totalBw = this.cams.reduce((acc, c) => acc + c.state.estimated_bitrate_kbps, 0);
+    const fmsActiveMode = this.activeFmsStreamMode();
 
     return {
       version: '0.2.0-replay',
       gpu_available: true,
       demo_mode: true,
       replay_mode: false,
-      stream_shed_for_fms: Boolean(this.fmsState.fms_attached && this.fmsState.enabled),
+      fms_stream_policy: this.fmsStreamPolicy,
+      fms_stream_mode_active: fmsActiveMode,
+      stream_shed_for_fms: fmsActiveMode === 'shed',
       match_lock: this.matchLock,
       unsaved_changes: this.unsavedChanges,
       config_path: '/Users/frc/vision/config.json (Replay)',
       bandwidth_kbps: totalBw,
       bandwidth_cap_kbps: DEFAULT_BANDWIDTH_CAP_KBPS,
+      radio_bandwidth_limit_kbps: FRC_VH109_RADIO_LIMIT_KBPS,
       active_fault_scenario: this.activeFault,
       active_fault_camera: this.activeFaultCamera,
       system_health: {
@@ -2948,6 +2972,29 @@ export class ReplayVisionTransport implements VisionTransport {
     return {ok: true, stable_key: stableKey, quarantined: false};
   }
 
+  async setFmsStreamPolicy(
+    policy: FmsStreamPolicy,
+  ): Promise<FmsStreamPolicyResponse> {
+    this.assertUnlocked();
+    if (!isValidFmsStreamPolicy(policy)) {
+      throw new TransportError(
+        HTTP_STATUS_BAD_REQUEST,
+        `Invalid fms_stream_policy "${String(policy)}": expected "low_bw", "shed", or "normal".`,
+        false,
+      );
+    }
+    this.fmsStreamPolicy = policy;
+    this.unsavedChanges = true;
+    this.emitSnapshot();
+    const activeMode = this.activeFmsStreamMode();
+    return {
+      ok: true,
+      fms_stream_policy: this.fmsStreamPolicy,
+      fms_stream_mode_active: activeMode,
+      stream_shed_for_fms: activeMode === 'shed',
+    };
+  }
+
   async startLatencyCalibration(
     stableKey: string,
   ): Promise<LatencyCalibrationStartResponse> {
@@ -3388,6 +3435,7 @@ export class ReplayVisionTransport implements VisionTransport {
     return {
       schema_version: 1,
       match_lock: this.matchLock,
+      fms_stream_policy: this.fmsStreamPolicy,
       disagreement_threshold_m: this.disagreementThresholdM,
       disagreement_threshold_deg: this.disagreementThresholdDeg,
       field_layout_path: '',
@@ -3431,6 +3479,16 @@ export class ReplayVisionTransport implements VisionTransport {
     }
     if (typeof config.match_lock === 'boolean') {
       this.matchLock = config.match_lock;
+    }
+    if (config.fms_stream_policy !== undefined) {
+      if (!isValidFmsStreamPolicy(config.fms_stream_policy)) {
+        throw new TransportError(
+          HTTP_STATUS_BAD_REQUEST,
+          'Invalid fms_stream_policy in config JSON: expected "low_bw", "shed", or "normal".',
+          false,
+        );
+      }
+      this.fmsStreamPolicy = config.fms_stream_policy;
     }
     if (typeof config.disagreement_threshold_m === 'number') {
       this.disagreementThresholdM = config.disagreement_threshold_m;

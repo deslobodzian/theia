@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <iomanip>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -18,6 +19,7 @@ namespace vision::server {
 namespace {
 
 constexpr int kDecimalRadix = 10;
+constexpr double kKbpsPerMbps = 1000.0;
 
 void SetError(std::string* error, std::string message) {
   if (error != nullptr) {
@@ -123,13 +125,17 @@ bool ParseDoubleStrict(std::string_view val, double min_v, double max_v,
 }  // namespace
 
 std::string FormatServerUsage() {
+  std::ostringstream radio_mbps;
+  radio_mbps << std::fixed << std::setprecision(1)
+             << (vision::kFrcVh109RadioLimitKbps / kKbpsPerMbps);
   std::ostringstream out;
   out << "Usage: vision_server [options]\n"
       << "  --bind <ipv4>             IPv4 bind address (default 0.0.0.0)\n"
       << "  --port <N>                HTTP/WebSocket port (default "
       << vision::kDefaultHttpPort << ")\n"
       << "  --bandwidth-cap-kbps <N>  Aggregate browser stream cap in kbps (default "
-      << static_cast<int>(kDefaultBandwidthCapKbps) << ")\n"
+      << static_cast<int>(kDefaultBandwidthCapKbps) << ", within "
+      << radio_mbps.str() << " Mbps VH-109 radio cap)\n"
       << "  --demo                    Run synthetic multi-camera 3D AprilTag rig (default)\n"
       << "  --sim                     Run synthetic multi-camera rig driven by inbound NT4 robot pose (enables NT4)\n"
       << "  --demo-cameras <N>        Number of synthetic demo cameras "

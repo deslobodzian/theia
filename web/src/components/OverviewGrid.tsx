@@ -6,6 +6,11 @@ import {
   BANDWIDTH_FAULT_RATIO,
   BANDWIDTH_WARN_RATIO,
   DEFAULT_BANDWIDTH_CAP_KBPS,
+  FMS_LOW_BW_MAX_FPS,
+  FMS_LOW_BW_MAX_WIDTH_PX,
+  KBPS_PER_MBPS,
+  resolveFmsStreamActiveMode,
+  resolveRadioBandwidthLimitKbps,
   type AppSnapshot,
   type CameraConfigPatch,
   type CameraState,
@@ -290,6 +295,7 @@ export function OverviewGrid({
     MIN_BANDWIDTH_CAP_KBPS,
     snapshot.bandwidth_cap_kbps || DEFAULT_BANDWIDTH_CAP_KBPS,
   );
+  const radioLimitKbps = resolveRadioBandwidthLimitKbps(snapshot);
   const bwPct = Math.min(100, (bwKbps / capKbps) * 100);
   const bwSeverity =
     bwPct >= BANDWIDTH_FAULT_PCT
@@ -297,6 +303,10 @@ export function OverviewGrid({
       : bwPct >= BANDWIDTH_WARN_PCT
         ? 'warn'
         : 'ok';
+  const fmsActiveMode = resolveFmsStreamActiveMode(snapshot);
+  const visionCapMbps = (capKbps / KBPS_PER_MBPS).toFixed(1);
+  const radioLimitMbps = (radioLimitKbps / KBPS_PER_MBPS).toFixed(1);
+  const bwBudgetTooltip = `Vision stream budget: ${visionCapMbps} Mbps (${Math.round(capKbps)} kbps) inside the ${radioLimitMbps} Mbps VH-109 Rule R704(A) radio cap.`;
 
   return (
     <section className="stack-md" aria-labelledby={headingId}>
@@ -318,7 +328,7 @@ export function OverviewGrid({
               </>
             )}
           </span>
-          {snapshot.stream_shed_for_fms && (
+          {fmsActiveMode === 'shed' && (
             <StatusBadge
               className="fms-shed-badge"
               severity="warn"
@@ -326,15 +336,23 @@ export function OverviewGrid({
               title="Browser video encoding is paused during FMS-attached enabled matches; detection and NT4 remain live."
             />
           )}
+          {fmsActiveMode === 'low_bw' && (
+            <StatusBadge
+              className="fms-shed-badge"
+              severity="warn"
+              label={`FMS Match — Low-BW (${FMS_LOW_BW_MAX_FPS} fps)`}
+              title={`Browser video is throttled to compact ${FMS_LOW_BW_MAX_WIDTH_PX}px previews at ≤${FMS_LOW_BW_MAX_FPS} fps during FMS-attached enabled matches; detection and NT4 remain live.`}
+            />
+          )}
         </div>
 
         <div className="bandwidth-bar-actions">
-          <div className="bandwidth-meter-block">
+          <div className="bandwidth-meter-block" title={bwBudgetTooltip}>
             <span className="bandwidth-label">Bandwidth</span>
             <div
               className="meter-track"
               role="meter"
-              aria-label="Estimated vision stream bandwidth versus FRC field cap"
+              aria-label={`Estimated vision stream bandwidth versus ${visionCapMbps} Mbps vision budget (${radioLimitMbps} Mbps VH-109 radio limit)`}
               aria-valuemin={0}
               aria-valuemax={capKbps}
               aria-valuenow={Math.round(bwKbps)}
@@ -354,6 +372,7 @@ export function OverviewGrid({
               className="bandwidth-badge"
               severity={bwSeverity}
               label={`${Math.round(bwKbps)} / ${Math.round(capKbps)} kbps`}
+              title={bwBudgetTooltip}
             />
           </div>
 

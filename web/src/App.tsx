@@ -29,6 +29,7 @@ import type {
   CopyFromCameraRequest,
   FaultScenarioId,
   FieldLayoutRequest,
+  FmsStreamPolicy,
   FusionConfigPatch,
   MatchRecordingConfigPatch,
   Nt4ConfigPatch,
@@ -431,6 +432,23 @@ export function App() {
     [store],
   );
 
+  const handleSetFmsStreamPolicy = useCallback(
+    async (policy: FmsStreamPolicy) => {
+      const res = await store.setFmsStreamPolicy(policy);
+      if (res?.ok) {
+        const label =
+          res.fms_stream_policy === 'shed'
+            ? 'Pause Video (0 fps)'
+            : res.fms_stream_policy === 'normal'
+              ? 'Full Stream'
+              : 'Low-BW (4 fps · 320px)';
+        setAnnouncement(`Updated FMS match video policy to ${label}.`);
+      }
+      return res;
+    },
+    [store],
+  );
+
   const handleSetFieldLayout = useCallback(
     async (req: FieldLayoutRequest) => {
       const res = await store.setFieldLayout(req);
@@ -739,6 +757,7 @@ export function App() {
             onUpdateNt4={handleUpdateNt4}
             onUpdateTalos={handleUpdateTalos}
             onUpdateFusion={handleUpdateFusion}
+            onSetFmsStreamPolicy={handleSetFmsStreamPolicy}
             onSetFieldLayout={handleSetFieldLayout}
             onSelectFieldMesh={handleSelectFieldMesh}
             onUploadFieldMesh={handleUploadFieldMesh}

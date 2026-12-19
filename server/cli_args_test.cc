@@ -39,6 +39,8 @@ TEST(CliArgsTest, DefaultsWithNoFlags) {
   EXPECT_TRUE(err.empty());
   EXPECT_EQ(cfg.bind_address, "0.0.0.0");
   EXPECT_EQ(cfg.port, vision::kDefaultHttpPort);
+  EXPECT_DOUBLE_EQ(kDefaultBandwidthCapKbps,
+                   vision::kDefaultVisionBandwidthCapKbps);
   EXPECT_DOUBLE_EQ(cfg.bandwidth_cap_kbps, kDefaultBandwidthCapKbps);
   EXPECT_TRUE(cfg.demo_mode);
   EXPECT_EQ(cfg.demo_camera_count, kDefaultDemoCameraCount);
@@ -120,6 +122,9 @@ TEST(CliArgsTest, HelpReturnsKHelpWithoutMutatingConfig) {
   EXPECT_NE(usage.find("--port"), std::string::npos);
   EXPECT_NE(usage.find("--bind"), std::string::npos);
   EXPECT_NE(usage.find("--bandwidth-cap-kbps"), std::string::npos);
+  EXPECT_NE(usage.find("5000"), std::string::npos);
+  EXPECT_NE(usage.find("7.0 Mbps"), std::string::npos);
+  EXPECT_NE(usage.find("VH-109"), std::string::npos);
   EXPECT_NE(usage.find("--sim "), std::string::npos);
   EXPECT_NE(usage.find("--sim-pose-topic"), std::string::npos);
   EXPECT_NE(usage.find("--width"), std::string::npos);

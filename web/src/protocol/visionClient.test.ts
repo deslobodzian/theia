@@ -1304,4 +1304,87 @@ describe('LiveVisionTransport resilience', () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it('posts POST /api/fms/stream-policy and propagates 423 Match Lock and 400 validation errors', async () => {
+    const origFetch = globalThis.fetch;
+    const calls: Array<{method: string; url: string; body: string}> = [];
+    let mode: 'ok' | 'locked' | 'invalid' = 'ok';
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method ?? 'GET';
+      const body = typeof init?.body === 'string' ? init.body : '';
+      calls.push({method, url, body});
+      if (url.endsWith('/api/state')) {
+        return new Response(JSON.stringify({version: 'test', cameras: []}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json'},
+        });
+      }
+      if (url.endsWith('/api/fms/stream-policy')) {
+        if (mode === 'locked') {
+          return new Response(JSON.stringify({error: 'Match Lock active', locked: true}), {
+            status: 423,
+            headers: {'Content-Type': 'application/json'},
+          });
+        }
+        if (mode === 'invalid') {
+          return new Response(JSON.stringify({error: 'Invalid fms_stream_policy'}), {
+            status: 400,
+            headers: {'Content-Type': 'application/json'},
+          });
+        }
+        const parsed = JSON.parse(body) as {fms_stream_policy: string};
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            fms_stream_policy: parsed.fms_stream_policy,
+            fms_stream_mode_active: parsed.fms_stream_policy === 'shed' ? 'shed' : 'none',
+            stream_shed_for_fms: parsed.fms_stream_policy === 'shed',
+          }),
+          {status: 200, headers: {'Content-Type': 'application/json'}},
+        );
+      }
+      return new Response('{}', {status: 404});
+    }) as typeof fetch;
+
+    try {
+      const transport = new LiveVisionTransport({
+        httpBaseUrl: 'http://127.0.0.1:5805',
+        statePollMs: 0,
+        wsSilenceTimeoutMs: 0,
+      });
+
+      const res = await transport.setFmsStreamPolicy('shed');
+      expect(res).toEqual({
+        ok: true,
+        fms_stream_policy: 'shed',
+        fms_stream_mode_active: 'shed',
+        stream_shed_for_fms: true,
+      });
+
+      mode = 'locked';
+      await expect(transport.setFmsStreamPolicy('normal')).rejects.toMatchObject({
+        name: 'TransportError',
+        status: 423,
+        locked: true,
+      });
+
+      mode = 'invalid';
+      await expect(
+        transport.setFmsStreamPolicy('normal'),
+      ).rejects.toMatchObject({name: 'TransportError', status: 400});
+
+      const policyCalls = calls
+        .filter((c) => c.url.endsWith('/api/fms/stream-policy'))
+        .map((c) => `${c.method} ${c.url} ${c.body}`);
+      expect(policyCalls).toEqual([
+        'POST http://127.0.0.1:5805/api/fms/stream-policy {"fms_stream_policy":"shed"}',
+        'POST http://127.0.0.1:5805/api/fms/stream-policy {"fms_stream_policy":"normal"}',
+        'POST http://127.0.0.1:5805/api/fms/stream-policy {"fms_stream_policy":"normal"}',
+      ]);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

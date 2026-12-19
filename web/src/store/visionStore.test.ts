@@ -918,4 +918,61 @@ describe('VisionStore non-ratcheting frame age & replay isolation', () => {
       store.stop();
     }
   });
+
+  it('normalizes FMS stream policy/active mode and VH-109 radio limit on snapshots and updates policy via setFmsStreamPolicy', async () => {
+    let locked = false;
+    const dummy = makeDummyTransport();
+    (dummy.transport as unknown as {
+      setFmsStreamPolicy: (policy: 'low_bw' | 'shed' | 'normal') => Promise<{
+        ok: boolean;
+        fms_stream_policy: 'low_bw' | 'shed' | 'normal';
+        fms_stream_mode_active: 'none' | 'low_bw' | 'shed';
+        stream_shed_for_fms: boolean;
+      }>;
+    }).setFmsStreamPolicy = async (policy) => {
+      if (locked) {
+        throw new TransportError(423, 'Match Lock active', true);
+      }
+      return {
+        ok: true,
+        fms_stream_policy: policy,
+        fms_stream_mode_active: policy === 'shed' ? 'shed' : policy === 'low_bw' ? 'low_bw' : 'none',
+        stream_shed_for_fms: policy === 'shed',
+      };
+    };
+
+    const store = createVisionStore({
+      initialMode: 'live',
+      uiThrottleMs: 0,
+      createLiveTransport: () => dummy.transport,
+    });
+    store.start();
+    try {
+      // Legacy snapshot omitting fms_stream_policy/fms_stream_mode_active/radio_bandwidth_limit_kbps
+      const legacySnap = {
+        ...makeSnapshot([makeCamera('cam-a')]),
+        stream_shed_for_fms: true,
+      };
+      store.applySnapshot(legacySnap, 1000);
+      const afterLegacy = store.getUiState().snapshot!;
+      expect(afterLegacy.radio_bandwidth_limit_kbps).toBe(7000);
+      expect(afterLegacy.fms_stream_policy).toBe('low_bw');
+      expect(afterLegacy.fms_stream_mode_active).toBe('shed');
+      expect(afterLegacy.stream_shed_for_fms).toBe(true);
+
+      const res = await store.setFmsStreamPolicy('normal');
+      expect(res?.ok).toBe(true);
+      const afterNormal = store.getUiState().snapshot!;
+      expect(afterNormal.fms_stream_policy).toBe('normal');
+      expect(afterNormal.fms_stream_mode_active).toBe('none');
+      expect(afterNormal.stream_shed_for_fms).toBe(false);
+
+      locked = true;
+      const blocked = await store.setFmsStreamPolicy('shed');
+      expect(blocked).toBeNull();
+      expect(store.getUiState().lastErrorLocked).toBe(true);
+    } finally {
+      store.stop();
+    }
+  });
 });

@@ -30,6 +30,7 @@ import {
   DEFAULT_CIRCLES_SPACING_M,
   DEFAULT_DEPTH_PREVIEW_HEIGHT_PX,
   DEFAULT_DEPTH_PREVIEW_WIDTH_PX,
+  DEFAULT_FMS_STREAM_POLICY,
   DEFAULT_HIGH_AMBIGUITY_WARN,
   DEFAULT_HTTP_PORT,
   DEFAULT_MAX_REPROJ_ERROR_PX,
@@ -48,6 +49,7 @@ import {
   DEFAULT_SLAM_VOXEL_HITS,
   DEFAULT_SLAM_VOXEL_SIZE_M,
   FRC_APRILTAG_SIZE_M,
+  FRC_VH109_RADIO_LIMIT_KBPS,
   getCameraDisplayRotationDeg,
   getFieldBounds,
   GOOD_CALIBRATION_RMS_PX,
@@ -55,6 +57,7 @@ import {
   isCameraConfigured,
   isCameraPoseCapable,
   isCameraUpsideDown,
+  isValidFmsStreamPolicy,
   MAX_BLUR_CAPPED_MAX_EXPOSURE_MS,
   MAX_CHARUCO_DIM,
   MAX_CHARUCO_MARKER_RATIO,
@@ -98,6 +101,7 @@ import {
   normalizeDetectorSettings,
   normalizeField3dState,
   normalizeFmsState,
+  normalizeFmsStreamPolicy,
   normalizeMatchListResponse,
   normalizeMatchManifest,
   normalizeMatchOverlaysResponse,
@@ -112,6 +116,8 @@ import {
   pipelineNeedsColorFrames,
   POOR_CALIBRATION_RMS_PX,
   resolveCapabilityBounds,
+  resolveFmsStreamActiveMode,
+  resolveRadioBandwidthLimitKbps,
   STALE_FRAME_THRESHOLD_MS,
   UNKNOWN_REPROJ_ERROR_PX,
   VIS2_FLAG_JPEG,
@@ -750,7 +756,9 @@ describe('decodeVis2Packet', () => {
     expect(STALE_FRAME_THRESHOLD_MS).toBe(500);
     expect(DEFAULT_HTTP_PORT).toBe(5805);
     expect(DEFAULT_NT4_PORT).toBe(5810);
-    expect(DEFAULT_BANDWIDTH_CAP_KBPS).toBe(4000);
+    expect(FRC_VH109_RADIO_LIMIT_KBPS).toBe(7000);
+    expect(DEFAULT_BANDWIDTH_CAP_KBPS).toBe(5000);
+    expect(DEFAULT_FMS_STREAM_POLICY).toBe('low_bw');
     expect(FRC_APRILTAG_SIZE_M).toBe(0.1651);
     expect(GOOD_CALIBRATION_RMS_PX).toBe(0.35);
     expect(POOR_CALIBRATION_RMS_PX).toBe(0.8);
@@ -1591,5 +1599,20 @@ describe('decodeVis2Packet', () => {
       tracks: [],
     });
     expect(legacyManifest?.event_counts.camera_quarantined).toBe(0);
+
+    // 2026 VH-109 bandwidth limit + FMS stream policy helpers
+    expect(isValidFmsStreamPolicy('low_bw')).toBe(true);
+    expect(isValidFmsStreamPolicy('shed')).toBe(true);
+    expect(isValidFmsStreamPolicy('normal')).toBe(true);
+    expect(isValidFmsStreamPolicy('turbo')).toBe(false);
+    expect(normalizeFmsStreamPolicy('shed')).toBe('shed');
+    expect(normalizeFmsStreamPolicy('unknown')).toBe('low_bw');
+    expect(resolveFmsStreamActiveMode({fms_stream_mode_active: 'low_bw'})).toBe('low_bw');
+    expect(resolveFmsStreamActiveMode({fms_stream_mode_active: 'shed'})).toBe('shed');
+    expect(resolveFmsStreamActiveMode({fms_stream_mode_active: 'none', stream_shed_for_fms: true})).toBe('none');
+    expect(resolveFmsStreamActiveMode({stream_shed_for_fms: true})).toBe('shed');
+    expect(resolveFmsStreamActiveMode({})).toBe('none');
+    expect(resolveRadioBandwidthLimitKbps({radio_bandwidth_limit_kbps: 7000})).toBe(7000);
+    expect(resolveRadioBandwidthLimitKbps({})).toBe(FRC_VH109_RADIO_LIMIT_KBPS);
   });
 });

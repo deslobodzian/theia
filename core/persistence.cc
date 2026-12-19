@@ -2064,6 +2064,7 @@ nlohmann::json ExportJson(const VisionConfig& config) {
   return {
       {"schema_version", config.schema_version},
       {"match_lock", config.match_lock},
+      {"fms_stream_policy", config.fms_stream_policy},
       {"disagreement_threshold_m", config.disagreement_threshold_m},
       {"disagreement_threshold_deg", config.disagreement_threshold_deg},
       {"field_layout_path", config.field_layout_path},
@@ -2102,6 +2103,17 @@ bool ImportJson(const nlohmann::json& j, VisionConfig* out,
       return false;
     }
     cfg.match_lock = j["match_lock"].get<bool>();
+  }
+  if (j.contains("fms_stream_policy")) {
+    if (!j["fms_stream_policy"].is_string() ||
+        !IsValidFmsStreamPolicy(j["fms_stream_policy"].get<std::string>())) {
+      if (error) {
+        *error =
+            "fms_stream_policy must be one of 'low_bw', 'shed', or 'normal'";
+      }
+      return false;
+    }
+    cfg.fms_stream_policy = j["fms_stream_policy"].get<std::string>();
   }
   if (j.contains("disagreement_threshold_m")) {
     if (!IsFiniteNumber(j["disagreement_threshold_m"],
@@ -2301,6 +2313,15 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
       warn("match_lock must be boolean; reset to default false");
     } else {
       cfg.match_lock = j["match_lock"].get<bool>();
+    }
+  }
+  if (j.contains("fms_stream_policy")) {
+    if (!j["fms_stream_policy"].is_string() ||
+        !IsValidFmsStreamPolicy(j["fms_stream_policy"].get<std::string>())) {
+      warn("fms_stream_policy must be one of 'low_bw', 'shed', or 'normal'; "
+           "reset to default 'low_bw'");
+    } else {
+      cfg.fms_stream_policy = j["fms_stream_policy"].get<std::string>();
     }
   }
   if (j.contains("disagreement_threshold_m")) {

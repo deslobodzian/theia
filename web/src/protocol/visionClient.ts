@@ -30,6 +30,8 @@ import {
   type Field3dState,
   type FieldLayoutRequest,
   type FieldMeshUploadResponse,
+  type FmsStreamPolicy,
+  type FmsStreamPolicyResponse,
   type FusionConfigPatch,
   type FusionState,
   type ImportCalibrationResponse,
@@ -171,6 +173,7 @@ export interface VisionTransport {
   updateNt4(patch: Nt4ConfigPatch): Promise<AppSnapshot>;
   updateTalos(patch: TalosConfigPatch): Promise<AppSnapshot>;
   updateFusion(patch: FusionConfigPatch): Promise<AppSnapshot>;
+  setFmsStreamPolicy?(policy: FmsStreamPolicy): Promise<FmsStreamPolicyResponse>;
   setFieldLayout(request: FieldLayoutRequest): Promise<AppSnapshot>;
   triggerFaultScenario(
     scenario: FaultScenarioId,
@@ -984,6 +987,22 @@ export class LiveVisionTransport implements VisionTransport {
     const snap = await this.requestJson<AppSnapshot>('POST', '/api/fusion', patch);
     this.callbacks?.onSnapshot(snap);
     return snap;
+  }
+
+  async setFmsStreamPolicy(
+    policy: FmsStreamPolicy,
+  ): Promise<FmsStreamPolicyResponse> {
+    const res = await this.requestJson<FmsStreamPolicyResponse>(
+      'POST',
+      '/api/fms/stream-policy',
+      {fms_stream_policy: policy},
+    );
+    try {
+      await this.refreshState();
+    } catch {
+      // Best-effort refresh so fms_stream_policy & fms_stream_mode_active update immediately.
+    }
+    return res;
   }
 
   async setFieldLayout(request: FieldLayoutRequest): Promise<AppSnapshot> {

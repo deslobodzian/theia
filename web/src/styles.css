@@ -2301,6 +2301,16 @@
     white-space: nowrap;
   }
 
+  .fms-policy-select {
+    inline-size: 100%;
+    min-inline-size: 0;
+    block-size: 28px;
+    padding-block: 2px;
+    padding-inline: 8px;
+    font-size: var(--text-sm);
+    contain: layout style;
+  }
+
   .latency-cal-card {
     display: flex;
     flex-direction: column;

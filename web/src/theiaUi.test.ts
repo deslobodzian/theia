@@ -2684,9 +2684,66 @@ describe('2027 upgrades UI: Blur-Capped AE, Quarantine, CPU/Load, & FMS Stream S
     expect(setupHtml).toContain('18.4%');
     expect(setupHtml).toContain('>1m Load<');
     expect(setupHtml).toContain('1.45');
-    expect(setupHtml).toContain('FMS Match — Video Paused');
+    expect(setupHtml).toContain('FMS Match — Video Paused (0 fps)');
+    expect(setupHtml).toContain('FMS Match Video');
+    expect(setupHtml).toContain('Low-BW (4 fps · 320px)');
+    expect(setupHtml).toContain('Pause Video (0 fps)');
+    expect(setupHtml).toContain('Full Stream');
+    const unlockedSelect = setupHtml.match(/<select[^>]*name="fms_stream_policy"[^>]*>/);
+    expect(unlockedSelect).not.toBeNull();
+    expect(unlockedSelect?.[0]).not.toContain('disabled=""');
 
-    // 3. OverviewGrid and CameraTuningView show FMS Match — Video Paused & Clear Quarantine
+    // Match Lock disables the FMS Match Video selector with explanatory tooltip
+    const lockedSetupHtml = renderToStaticMarkup(
+      createElement(SetupTestingView, {
+        snapshot: {...snap, match_lock: true},
+        transportMode: 'live',
+        disabled: true,
+        saving: false,
+        onSaveConfig: async () => {},
+        onExportConfig: async () => {},
+        onOpenImport: () => {},
+        onRescanCameras: async () => {},
+        onUpdateNt4: async () => true,
+        onUpdateFusion: async () => {},
+        onSetFieldLayout: async () => {},
+        onSwitchTransport: () => {},
+        onTriggerFault: async () => {},
+      }),
+    );
+    const lockedSelect = lockedSetupHtml.match(/<select[^>]*name="fms_stream_policy"[^>]*>/);
+    expect(lockedSelect).not.toBeNull();
+    expect(lockedSelect?.[0]).toContain('disabled=""');
+
+    // Low-BW active mode shows FMS Match — Low-BW (4 fps) across Setup, Overview, and CameraTuningView
+    const lowBwSnap = {
+      ...snap,
+      bandwidth_cap_kbps: 5000,
+      radio_bandwidth_limit_kbps: 7000,
+      fms_stream_policy: 'low_bw' as const,
+      fms_stream_mode_active: 'low_bw' as const,
+      stream_shed_for_fms: false,
+    };
+    const lowBwSetupHtml = renderToStaticMarkup(
+      createElement(SetupTestingView, {
+        snapshot: lowBwSnap,
+        transportMode: 'live',
+        disabled: false,
+        saving: false,
+        onSaveConfig: async () => {},
+        onExportConfig: async () => {},
+        onOpenImport: () => {},
+        onRescanCameras: async () => {},
+        onUpdateNt4: async () => true,
+        onUpdateFusion: async () => {},
+        onSetFieldLayout: async () => {},
+        onSwitchTransport: () => {},
+        onTriggerFault: async () => {},
+      }),
+    );
+    expect(lowBwSetupHtml).toContain('FMS Match — Low-BW (4 fps)');
+
+    // 3. OverviewGrid and CameraTuningView show FMS Match — Video Paused, Low-BW, VH-109 7.0 Mbps / 5.0 Mbps tooltip, & Clear Quarantine
     const overviewHtml = renderToStaticMarkup(
       createElement(OverviewGrid, {
         snapshot: snap,
@@ -2701,6 +2758,22 @@ describe('2027 upgrades UI: Blur-Capped AE, Quarantine, CPU/Load, & FMS Stream S
     );
     expect(overviewHtml).toContain('FMS Match — Video Paused');
     expect(overviewHtml).toContain('QUARANTINED');
+
+    const lowBwOverviewHtml = renderToStaticMarkup(
+      createElement(OverviewGrid, {
+        snapshot: lowBwSnap,
+        store,
+        disabled: false,
+        onSelectCamera: () => {},
+        onUpdateCameraConfig: async () => {},
+        onIdentifyCamera: async () => {},
+        onRescanCameras: async () => {},
+        onRequestDeleteCamera: () => {},
+      }),
+    );
+    expect(lowBwOverviewHtml).toContain('FMS Match — Low-BW (4 fps)');
+    expect(lowBwOverviewHtml).toContain('5.0 Mbps');
+    expect(lowBwOverviewHtml).toContain('7.0 Mbps VH-109');
 
     const tuningHtml = renderToStaticMarkup(
       createElement(CameraTuningView, {
@@ -2741,5 +2814,44 @@ describe('2027 upgrades UI: Blur-Capped AE, Quarantine, CPU/Load, & FMS Stream S
     expect(tuningHtml).toContain('Clear Quarantine');
     expect(tuningHtml).toContain('22.0 cm');
     expect(tuningHtml).toContain('6.1 deg');
+
+    const lowBwTuningHtml = renderToStaticMarkup(
+      createElement(CameraTuningView, {
+        snapshot: lowBwSnap,
+        camera: okCam,
+        store,
+        disabled: false,
+        saving: false,
+        overlays: {
+          showQuads: true,
+          showCornerIndices: false,
+          showTagIds: true,
+          showRejected: true,
+          showObjects: true,
+          showDepth: true,
+          showCrosshair: false,
+        },
+        selectedTagId: null,
+        onSelectCamera: () => {},
+        onSelectTag: () => {},
+        onToggleOverlay: () => {},
+        onUpdateConfig: async () => true,
+        onSaveConfig: async () => {},
+        onIdentify: async () => {},
+        onCaptureSnapshot: async () => {},
+        onOpenCopyDialog: () => {},
+        onCalibrateStart: async () => {},
+        onCalibrateCapture: async () => {},
+        onCalibrateSolve: async () => {},
+        onCalibrateCancel: async () => {},
+        onCalibrateDeleteSample: async () => {},
+        onCalibrateExportJson: async () => null,
+        onCalibrateImportJson: async () => null,
+      }),
+    );
+    expect(lowBwTuningHtml).toContain('FMS Match — Low-BW (4 fps)');
+    expect(lowBwTuningHtml).toContain('FMS Low-BW (4 fps)');
+    expect(lowBwTuningHtml).toContain('5.0 Mbps');
+    expect(lowBwTuningHtml).toContain('7.0 Mbps VH-109');
   });
 });

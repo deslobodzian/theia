@@ -3,9 +3,12 @@ import {
   DEFAULT_NT4_PORT,
   DEFAULT_SIM_ROBOT_POSE_TOPIC,
   FAULT_SCENARIOS,
+  FMS_LOW_BW_MAX_FPS,
+  FMS_LOW_BW_MAX_WIDTH_PX,
   formatFrcTeamIp,
   inferFieldOriginConvention,
   isDefaultLoopbackHost,
+  isValidFmsStreamPolicy,
   LAYOUT_SHORT_HASH_CHARS,
   MAX_DISAGREEMENT_THRESHOLD_DEG,
   MAX_DISAGREEMENT_THRESHOLD_M,
@@ -14,6 +17,8 @@ import {
   MIN_DISAGREEMENT_THRESHOLD_DEG,
   MIN_DISAGREEMENT_THRESHOLD_M,
   MIN_TCP_PORT,
+  normalizeFmsStreamPolicy,
+  resolveFmsStreamActiveMode,
   type AppSnapshot,
   type CatalogAssetStatus,
   type CatalogDownloadResponse,
@@ -21,6 +26,8 @@ import {
   type Field3dState,
   type FieldLayoutRequest,
   type FieldMeshUploadResponse,
+  type FmsStreamPolicy,
+  type FmsStreamPolicyResponse,
   type FusionConfigPatch,
   type Nt4ConfigPatch,
   type TalosConfigPatch,
@@ -61,6 +68,9 @@ interface SetupTestingViewProps {
   onUpdateNt4: (patch: Nt4ConfigPatch) => Promise<boolean | void>;
   onUpdateTalos?: (patch: TalosConfigPatch) => Promise<boolean | void>;
   onUpdateFusion: (patch: FusionConfigPatch) => Promise<void>;
+  onSetFmsStreamPolicy?: (
+    policy: FmsStreamPolicy,
+  ) => Promise<FmsStreamPolicyResponse | null | void>;
   onSetFieldLayout: (req: FieldLayoutRequest) => Promise<void>;
   onSelectFieldMesh?: (mesh: string) => Promise<Field3dState | null>;
   onUploadFieldMesh?: (file: File) => Promise<FieldMeshUploadResponse | null>;
@@ -181,6 +191,7 @@ export const SetupTestingView = memo(function SetupTestingView({
   onUpdateNt4,
   onUpdateTalos,
   onUpdateFusion,
+  onSetFmsStreamPolicy,
   onSetFieldLayout,
   onSelectFieldMesh,
   onUploadFieldMesh,
@@ -216,6 +227,7 @@ export const SetupTestingView = memo(function SetupTestingView({
   const talosImuHintId = useId();
   const threshMId = useId();
   const threshDegId = useId();
+  const fmsPolicyId = useId();
   const faultSelectId = useId();
 
   const nt4 = snapshot.nt4 ?? null;
@@ -223,6 +235,7 @@ export const SetupTestingView = memo(function SetupTestingView({
   const talos = snapshot.talos ?? null;
 
   const [ntEnabled, setNtEnabled] = useState(Boolean(nt4?.enabled));
+  const [fmsPolicyBusy, setFmsPolicyBusy] = useState(false);
   const [ntUseImuPrior, setNtUseImuPrior] = useState(
     Boolean(nt4?.use_imu_prior),
   );
@@ -1599,15 +1612,64 @@ export const SetupTestingView = memo(function SetupTestingView({
             <div className="diag-item">
               <dt>Dashboard Video</dt>
               <dd>
-                <StatusBadge
-                  className={snapshot.stream_shed_for_fms ? 'fms-shed-badge' : undefined}
-                  severity={snapshot.stream_shed_for_fms ? 'warn' : 'ok'}
-                  label={
-                    snapshot.stream_shed_for_fms
-                      ? 'FMS Match — Video Paused'
-                      : 'Active'
+                {(() => {
+                  const fmsActiveMode = resolveFmsStreamActiveMode(snapshot);
+                  if (fmsActiveMode === 'shed') {
+                    return (
+                      <StatusBadge
+                        className="fms-shed-badge"
+                        severity="warn"
+                        label="FMS Match — Video Paused (0 fps)"
+                      />
+                    );
                   }
-                />
+                  if (fmsActiveMode === 'low_bw') {
+                    return (
+                      <StatusBadge
+                        className="fms-shed-badge"
+                        severity="warn"
+                        label={`FMS Match — Low-BW (${FMS_LOW_BW_MAX_FPS} fps)`}
+                      />
+                    );
+                  }
+                  return <StatusBadge severity="ok" label="Active" />;
+                })()}
+              </dd>
+            </div>
+            <div className="diag-item">
+              <dt>
+                <label htmlFor={fmsPolicyId}>FMS Match Video</label>
+              </dt>
+              <dd>
+                <select
+                  id={fmsPolicyId}
+                  name="fms_stream_policy"
+                  className="field-select fms-policy-select"
+                  aria-label="FMS Match Video policy"
+                  value={normalizeFmsStreamPolicy(snapshot.fms_stream_policy)}
+                  disabled={disabled || fmsPolicyBusy}
+                  title={
+                    disabled
+                      ? 'Match Lock is ON — unlock to change FMS match video policy.'
+                      : `Controls browser JPEG video during FMS-attached enabled matches (default Low-BW caps previews at ${FMS_LOW_BW_MAX_FPS} fps · ${FMS_LOW_BW_MAX_WIDTH_PX}px inside the 7.0 Mbps VH-109 radio limit). AprilTag detection and NT4 pose publishing always run at full rate.`
+                  }
+                  onChange={async (e) => {
+                    const next = e.target.value;
+                    if (!isValidFmsStreamPolicy(next) || !onSetFmsStreamPolicy) return;
+                    setFmsPolicyBusy(true);
+                    try {
+                      await onSetFmsStreamPolicy(next);
+                    } finally {
+                      setFmsPolicyBusy(false);
+                    }
+                  }}
+                >
+                  <option value="low_bw">
+                    {`Low-BW (${FMS_LOW_BW_MAX_FPS} fps · ${FMS_LOW_BW_MAX_WIDTH_PX}px)`}
+                  </option>
+                  <option value="shed">Pause Video (0 fps)</option>
+                  <option value="normal">Full Stream</option>
+                </select>
               </dd>
             </div>
             <div className="diag-item">

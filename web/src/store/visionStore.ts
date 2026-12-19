@@ -10,6 +10,7 @@ import {
   type VisionTransport,
 } from '../protocol/visionClient';
 import {
+  DEFAULT_FMS_STREAM_POLICY,
   DEFAULT_THUMB_HEIGHT_PX,
   DEFAULT_THUMB_WIDTH_PX,
   MS_PER_S,
@@ -18,9 +19,12 @@ import {
   normalizeCameraStatus,
   normalizeField3dState,
   normalizeFmsState,
+  normalizeFmsStreamPolicy,
   normalizeMatchRecordingStatus,
   normalizeMlCapabilities,
   normalizeSlamSummary,
+  resolveFmsStreamActiveMode,
+  resolveRadioBandwidthLimitKbps,
   STALE_FRAME_THRESHOLD_MS,
   THUMB_STALE_THRESHOLD_MS,
   type AppSnapshot,
@@ -40,6 +44,8 @@ import {
   type Field3dState,
   type FieldLayoutRequest,
   type FieldMeshUploadResponse,
+  type FmsStreamPolicy,
+  type FmsStreamPolicyResponse,
   type FrameResult,
   type FusionConfigPatch,
   type FusionState,
@@ -725,8 +731,18 @@ export class VisionStore {
       snap.match_recording !== undefined
         ? normalizeMatchRecordingStatus(snap.match_recording)
         : this.snapshot?.match_recording;
+    const fmsStreamPolicy =
+      snap.fms_stream_policy !== undefined
+        ? normalizeFmsStreamPolicy(snap.fms_stream_policy)
+        : (this.snapshot?.fms_stream_policy ?? DEFAULT_FMS_STREAM_POLICY);
+    const fmsStreamModeActive = resolveFmsStreamActiveMode(snap);
+    const radioLimitKbps = resolveRadioBandwidthLimitKbps(snap);
     const normalizedSnap: AppSnapshot = {
       ...snap,
+      radio_bandwidth_limit_kbps: radioLimitKbps,
+      fms_stream_policy: fmsStreamPolicy,
+      fms_stream_mode_active: fmsStreamModeActive,
+      stream_shed_for_fms: fmsStreamModeActive === 'shed',
       ...(mlCapabilities !== undefined ? {ml_capabilities: mlCapabilities} : {}),
       ...(field3d !== undefined ? {field_3d: field3d} : {}),
       ...(assetCatalog !== undefined ? {asset_catalog: assetCatalog} : {}),
@@ -1421,6 +1437,33 @@ export class VisionStore {
 
   updateFusion(patch: FusionConfigPatch): Promise<AppSnapshot | null> {
     return this.runAction((t) => t.updateFusion(patch));
+  }
+
+  async setFmsStreamPolicy(
+    policy: FmsStreamPolicy,
+  ): Promise<FmsStreamPolicyResponse | null> {
+    const res = await this.runAction(async (t) => {
+      if (typeof t.setFmsStreamPolicy !== 'function') {
+        throw new TransportError(
+          0,
+          'FMS match video policy is not supported by this transport.',
+          false,
+        );
+      }
+      return t.setFmsStreamPolicy(policy);
+    });
+    if (res && this.snapshot) {
+      const nextPolicy = normalizeFmsStreamPolicy(res.fms_stream_policy);
+      const nextActive = resolveFmsStreamActiveMode(res);
+      this.snapshot = {
+        ...this.snapshot,
+        fms_stream_policy: nextPolicy,
+        fms_stream_mode_active: nextActive,
+        stream_shed_for_fms: nextActive === 'shed',
+      };
+      this.notifyListenersImmediate();
+    }
+    return res;
   }
 
   setFieldLayout(request: FieldLayoutRequest): Promise<AppSnapshot | null> {

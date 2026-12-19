@@ -57,8 +57,10 @@ inline constexpr int kDefaultDemoCameraCount = 3;
 inline constexpr int kMinDemoCameraCount = 1;
 inline constexpr int kMaxDemoCameraCount = 4;
 inline constexpr double kDefaultServerCameraFps = 30.0;
-// Default aggregate browser VIS2 WebSocket stream budget (4 Mbps).
-inline constexpr double kDefaultBandwidthCapKbps = 4000.0;
+// Default aggregate browser VIS2 WebSocket stream budget (5.0 Mbps), leaving
+// ~2.0 Mbps headroom inside the 7.0 Mbps 2026 FRC VH-109 Rule R704(A) cap.
+inline constexpr double kDefaultBandwidthCapKbps =
+    vision::kDefaultVisionBandwidthCapKbps;
 
 // Resolves a relative input path (e.g. --web-dir, --layout) by checking CWD,
 // then BUILD_WORKING_DIRECTORY, then BUILD_WORKSPACE_DIRECTORY (for `bazel run`).
@@ -81,12 +83,35 @@ std::filesystem::path DefaultRecordDir();
 std::filesystem::path EnsurePersistentMetalCacheEnv(
     const std::filesystem::path& config_path);
 
+// Active FMS match-mode browser video throttling mode identifier when no FMS
+// match throttling applies (pit/shop practice, pre-match disabled, or
+// `normal` policy).
+inline constexpr std::string_view kFmsStreamModeNone = "none";
+
+// Returns the active browser VIS2 video mode for the current FMS state and
+// configured policy ("none", "low_bw", or "shed"). Never triggers in local
+// pit/shop practice or disabled pre-match.
+constexpr std::string_view ActiveFmsStreamMode(
+    const vision::FmsState& fms, std::string_view policy) noexcept {
+  if (!(fms.fms_attached() && fms.enabled())) {
+    return kFmsStreamModeNone;
+  }
+  if (policy == vision::kFmsStreamPolicyShed) {
+    return vision::kFmsStreamPolicyShed;
+  }
+  if (policy == vision::kFmsStreamPolicyLowBw) {
+    return vision::kFmsStreamPolicyLowBw;
+  }
+  return kFmsStreamModeNone;
+}
+
 // Returns true iff browser VIS2 video streaming should be shed during a real
-// FMS-attached enabled match (never triggers in local pit/shop practice or
-// disabled pre-match).
+// FMS-attached enabled match under `policy` (never triggers in local pit/shop
+// practice or disabled pre-match).
 constexpr bool ShouldShedBrowserVideoForFms(
-    const vision::FmsState& fms) noexcept {
-  return fms.fms_attached() && fms.enabled();
+    const vision::FmsState& fms,
+    std::string_view policy = vision::kFmsStreamPolicyShed) noexcept {
+  return ActiveFmsStreamMode(fms, policy) == vision::kFmsStreamPolicyShed;
 }
 
 // RFC 6234 SHA-256 hex digest helpers.
@@ -566,6 +591,7 @@ class VisionServer {
   double disagreement_threshold_m_{vision::kDefaultDisagreementThresholdM};
   double disagreement_threshold_deg_{vision::kDefaultDisagreementThresholdDeg};
   vision::MatchRecordingSettings match_recording_settings_{};
+  std::string fms_stream_policy_{std::string(vision::kDefaultFmsStreamPolicy)};
   vision::FmsState latest_fms_{};
   uint64_t saved_config_hash_{0};
   bool config_corrupt_dirty_{false};
