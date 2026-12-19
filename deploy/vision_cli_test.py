@@ -1510,7 +1510,9 @@ class CliFlowTest(unittest.TestCase):
         sess = cli.SshSession("outlies@10.0.0.253")
         try:
             # 1. Password matching JSON keys ("ok") must NOT corrupt parsed JSON stdout,
-            #    while sudo -S -v receives ONLY b"ok\n" and agent runs under sudo -n.
+            #    while sudo -S -v receives ONLY b"ok\n" and the agent exec uses
+            #    `sudo -k -S -p ""` with b"ok\n" prepended to the framed agent stdin
+            #    (so macOS per-ppid sudoers never fails with `sudo: a password is required`).
             seen_calls = []
 
             def _fake_ssh_ok(cmd, **kw):
@@ -1529,8 +1531,8 @@ class CliFlowTest(unittest.TestCase):
             self.assertEqual(res, {"ok": True, "status": "ok"})
             self.assertEqual(seen_calls[1][0], ["sudo", "-S", "-p", "", "-v"])
             self.assertEqual(seen_calls[1][1], b"ok\n")
-            self.assertEqual(seen_calls[2][0][:4], ["sudo", "-n", "/usr/bin/python3", "-c"])
-            self.assertTrue(seen_calls[2][1].startswith(b"FRC_AGENT_STDIN_V1 "))
+            self.assertEqual(seen_calls[2][0][:7], ["sudo", "-k", "-S", "-p", "", "/usr/bin/python3", "-c"])
+            self.assertTrue(seen_calls[2][1].startswith(b"ok\nFRC_AGENT_STDIN_V1 "))
 
             # 2. Failed sudo -S -v fails immediately on attempt 1 without streaming the agent.
             seen_calls.clear()

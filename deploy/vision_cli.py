@@ -936,6 +936,7 @@ class SshSession:
 
         py_cmd = ["/usr/bin/python3", "-c", _REMOTE_STDIN_LOADER, verb]
         sudo_pw = ""
+        call_stdin = stdin_bytes
         if use_sudo:
             if (
                 sys.stdin.isatty()
@@ -966,19 +967,26 @@ class SshSession:
                         "error": f"sudo authentication failed for {self.target}"
                         + (f": {auth_err}" if auth_err else f" (exit {auth_proc.returncode})"),
                     }
-            remote_argv = ["sudo", "-n"] + py_cmd
+                # macOS sudoers scopes non-TTY credentials per parent PID, so a
+                # second SSH exec cannot reuse `sudo -v` via `sudo -n`. Using
+                # `sudo -k -S -p ""` ignores any cached timestamp and consumes
+                # exactly one password line from stdin before exec'ing Python.
+                remote_argv = ["sudo", "-k", "-S", "-p", ""] + py_cmd
+                call_stdin = sudo_pw.encode("utf-8") + b"\n" + stdin_bytes
+            else:
+                remote_argv = ["sudo", "-n"] + py_cmd
         else:
             remote_argv = py_cmd
 
         cmd = ["ssh"] + self.ssh_opts() + ["--", self.target, _quote_remote_argv(remote_argv)]
         self._opened = True
         if stream_output:
-            proc = subprocess.run(cmd, input=stdin_bytes, stdout=subprocess.PIPE, stderr=None, timeout=timeout)
+            proc = subprocess.run(cmd, input=call_stdin, stdout=subprocess.PIPE, stderr=None, timeout=timeout)
             stderr_text = ""
         else:
             proc = subprocess.run(
                 cmd,
-                input=stdin_bytes,
+                input=call_stdin,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 timeout=timeout,
