@@ -241,6 +241,33 @@ TEST(Nt4WireTest, WpilibStructAndMessagePackRoundTrip) {
   EXPECT_FALSE(obs_false_dec->valid);
   EXPECT_EQ(obs_false_dec->source, ObservationSource::kDemo);
 
+  // WPILib struct:ChassisSpeeds (exact 24-byte LE [vx_mps, vy_mps, omega_rad_s])
+  const WpilibChassisSpeeds sp{3.75, -1.25, 2.5};
+  const auto sp_bytes = EncodeWpilibChassisSpeedsStruct(sp);
+  ASSERT_EQ(sp_bytes.size(), kWpilibChassisSpeedsBytes);
+  const auto sp_dec =
+      DecodeWpilibChassisSpeedsStruct(sp_bytes.data(), sp_bytes.size());
+  ASSERT_TRUE(sp_dec.has_value());
+  EXPECT_DOUBLE_EQ(sp_dec->vx_mps, sp.vx_mps);
+  EXPECT_DOUBLE_EQ(sp_dec->vy_mps, sp.vy_mps);
+  EXPECT_DOUBLE_EQ(sp_dec->omega_rad_s, sp.omega_rad_s);
+  EXPECT_FALSE(DecodeWpilibChassisSpeedsStruct(nullptr, 24u).has_value());
+  EXPECT_FALSE(
+      DecodeWpilibChassisSpeedsStruct(sp_bytes.data(), 23u).has_value());
+  std::vector<uint8_t> sp_oversized = sp_bytes;
+  sp_oversized.push_back(0u);
+  EXPECT_FALSE(
+      DecodeWpilibChassisSpeedsStruct(sp_oversized.data(), sp_oversized.size())
+          .has_value());
+  const auto sp_nan = EncodeWpilibChassisSpeedsStruct(
+      WpilibChassisSpeeds{std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0});
+  EXPECT_FALSE(
+      DecodeWpilibChassisSpeedsStruct(sp_nan.data(), sp_nan.size()).has_value());
+  const auto sp_inf = EncodeWpilibChassisSpeedsStruct(
+      WpilibChassisSpeeds{0.0, std::numeric_limits<double>::infinity(), 0.0});
+  EXPECT_FALSE(
+      DecodeWpilibChassisSpeedsStruct(sp_inf.data(), sp_inf.size()).has_value());
+
   Nt4BinaryFrame f1{7, 12345678LL, static_cast<int32_t>(Nt4TypeId::kRaw), b3};
   Nt4BinaryFrame f2{8, 12345678LL, static_cast<int32_t>(Nt4TypeId::kDoubleArray),
                     std::vector<double>{0.03, 0.04, 0.02}};
@@ -4902,6 +4929,185 @@ TEST(Nt4AdapterTest, QuarantinedCamerasTopicAndPerCameraPoseSuppression) {
     EXPECT_EQ(quarantined_updates.back(),
               (std::vector<std::string>{"cam-a", "cam-b"}));
   }
+}
+
+TEST(Nt4AdapterTest, SubscribesToChassisSpeedsAndRejectsMalformedPayloads) {
+  int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(listen_fd, 0);
+  int one = 1;
+  ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(0);
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  ASSERT_EQ(::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)),
+            0);
+  socklen_t alen = sizeof(addr);
+  ASSERT_EQ(::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &alen),
+            0);
+  const uint16_t port = ntohs(addr.sin_port);
+  ASSERT_EQ(::listen(listen_fd, 4), 0);
+
+  std::atomic<bool> stop_server{false};
+  std::atomic<bool> saw_chassis_sub{false};
+  std::atomic<bool> send_samples_now{false};
+  std::thread server_thread([&]() {
+    while (!stop_server.load(std::memory_order_acquire)) {
+      pollfd pfd{.fd = listen_fd, .events = POLLIN, .revents = 0};
+      if (::poll(&pfd, 1, 20) <= 0) continue;
+      const int cfd = ::accept(listen_fd, nullptr, nullptr);
+      if (cfd < 0) continue;
+      timeval tv{.tv_sec = 0, .tv_usec = 20000};
+      ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+      std::string req;
+      char hbuf[1024];
+      while (!stop_server.load(std::memory_order_acquire) &&
+             req.find("\r\n\r\n") == std::string::npos) {
+        const ssize_t n = ::recv(cfd, hbuf, sizeof(hbuf), 0);
+        if (n > 0) req.append(hbuf, static_cast<size_t>(n));
+        if (n == 0) break;
+      }
+      const auto kpos = req.find("Sec-WebSocket-Key: ");
+      if (kpos == std::string::npos) {
+        ::close(cfd);
+        continue;
+      }
+      const auto kend = req.find("\r\n", kpos);
+      const std::string key = req.substr(kpos + 19, kend - (kpos + 19));
+      const std::string resp =
+          "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+          "Connection: Upgrade\r\nSec-WebSocket-Accept: " +
+          ComputeWebSocketAcceptKey(key) +
+          "\r\nSec-WebSocket-Protocol: v4.1.networktables.first.wpi.edu\r\n\r\n";
+      ::send(cfd, resp.data(), resp.size(), 0);
+
+      bool announced_and_sent = false;
+      std::vector<uint8_t> rx;
+      uint8_t buf[4096];
+      while (!stop_server.load(std::memory_order_acquire)) {
+        const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+        if (n == 0) break;
+        if (n > 0) {
+          rx.insert(rx.end(), buf, buf + n);
+          WsFrame f;
+          while (TryDecodeWsFrame(rx, f)) {
+            if (f.opcode == WsOpcode::kText) {
+              const auto arr =
+                  nlohmann::json::parse(f.payload.begin(), f.payload.end());
+              for (const auto& msg : arr) {
+                if (msg.value("method", "") == "subscribe") {
+                  const auto& topics = msg["params"]["topics"];
+                  for (const auto& t : topics) {
+                    if (t.is_string() &&
+                        t.get<std::string>() == "/vision/chassis_speeds") {
+                      saw_chassis_sub.store(true, std::memory_order_release);
+                    }
+                  }
+                }
+              }
+            } else if (f.opcode == WsOpcode::kBinary) {
+              std::vector<Nt4BinaryFrame> decoded;
+              if (DecodeNt4DataFrames(f.payload.data(), f.payload.size(),
+                                      decoded)) {
+                for (const auto& df : decoded) {
+                  if (df.topic_id == kNt4RttSyncTopicId &&
+                      std::holds_alternative<int64_t>(df.value)) {
+                    const int64_t srv_us = steady_now_ns() / kNsPerUs;
+                    const auto pong_mp = EncodeNt4DataFrame(Nt4BinaryFrame{
+                        kNt4RttSyncTopicId, srv_us,
+                        static_cast<int32_t>(Nt4TypeId::kInt), df.value});
+                    const auto pong_ws = EncodeWsFrame(
+                        WsOpcode::kBinary, pong_mp.data(), pong_mp.size(), false);
+                    ::send(cfd, pong_ws.data(), pong_ws.size(), 0);
+                  }
+                }
+              }
+            }
+          }
+        }
+        if (saw_chassis_sub.load(std::memory_order_acquire) &&
+            send_samples_now.load(std::memory_order_acquire) &&
+            !announced_and_sent) {
+          announced_and_sent = true;
+          const std::string ann =
+              nlohmann::json::array(
+                  {{{"method", "announce"},
+                    {"params",
+                     {{"name", "/vision/chassis_speeds"},
+                      {"id", 88},
+                      {"type", "struct:ChassisSpeeds"}}}}})
+                  .dump();
+          const auto ann_ws = EncodeWsFrame(
+              WsOpcode::kText, reinterpret_cast<const uint8_t*>(ann.data()),
+              ann.size(), false);
+          ::send(cfd, ann_ws.data(), ann_ws.size(), 0);
+
+          const int64_t base_us = steady_now_ns() / kNsPerUs;
+          const auto good1 = EncodeWpilibChassisSpeedsStruct(
+              WpilibChassisSpeeds{4.0, -0.5, 1.25});
+          const auto good2 = EncodeWpilibChassisSpeedsStruct(
+              WpilibChassisSpeeds{4.0, -0.5, 1.25});
+          std::vector<uint8_t> truncated = good1;
+          truncated.pop_back();
+          const auto bad_nan = EncodeWpilibChassisSpeedsStruct(
+              WpilibChassisSpeeds{std::numeric_limits<double>::quiet_NaN(), 0.0,
+                                  0.0});
+
+          auto send_raw = [&](int64_t ts_us, const std::vector<uint8_t>& raw) {
+            const auto mp = EncodeNt4DataFrame(Nt4BinaryFrame{
+                88, ts_us, static_cast<int32_t>(Nt4TypeId::kRaw), raw});
+            const auto ws = EncodeWsFrame(WsOpcode::kBinary, mp.data(),
+                                          mp.size(), false);
+            ::send(cfd, ws.data(), ws.size(), 0);
+          };
+          send_raw(base_us, good1);
+          send_raw(base_us + 5000, truncated);
+          send_raw(base_us + 7000, bad_nan);
+          send_raw(base_us + 10000, good2);
+        }
+      }
+      ::close(cfd);
+    }
+  });
+
+  NetworkTablesConfig cfg;
+  cfg.enabled = true;
+  cfg.server_host = "127.0.0.1";
+  cfg.server_port = port;
+  cfg.reconnect_interval_ms = 50;
+  cfg.use_imu_prior = false;  // ChassisSpeeds must work without IMU prior!
+  NetworkTablesAdapter adapter(cfg);
+  MockServerGuard guard{stop_server, listen_fd, server_thread, &adapter};
+  adapter.Start();
+
+  // Wait for 5-sample RTT clock sync before pushing server-timestamped
+  // ChassisSpeeds packets so ServerUsToHostNs converts exact server timestamps.
+  for (int i = 0; i < 120 && !adapter.clock_synced(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  ASSERT_TRUE(adapter.clock_synced());
+  send_samples_now.store(true, std::memory_order_release);
+
+  for (int i = 0;
+       i < 120 && adapter.chassis_velocity_history().size() < 2u; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  EXPECT_TRUE(saw_chassis_sub.load(std::memory_order_acquire));
+  ASSERT_EQ(adapter.chassis_velocity_history().size(), 2u);
+  const auto t_old = adapter.chassis_velocity_history().OldestTimestampNs();
+  const auto t_new = adapter.chassis_velocity_history().LatestTimestampNs();
+  ASSERT_TRUE(t_old.has_value());
+  ASSERT_TRUE(t_new.has_value());
+  const auto interp = adapter.chassis_velocity_history().Interpolate(*t_old);
+  ASSERT_TRUE(interp.has_value());
+  EXPECT_DOUBLE_EQ(interp->vx_mps, 4.0);
+  EXPECT_DOUBLE_EQ(interp->vy_mps, -0.5);
+  EXPECT_DOUBLE_EQ(interp->omega_rad_s, 1.25);
+
+  const auto disp =
+      adapter.chassis_velocity_history().IntegrateDisplacement(*t_old, *t_new);
+  ASSERT_TRUE(disp.has_value());
+  EXPECT_NEAR(disp->dx_m, 0.04, 1e-3);
 }
 
 }  // namespace

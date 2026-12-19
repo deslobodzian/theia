@@ -975,4 +975,55 @@ describe('VisionStore non-ratcheting frame age & replay isolation', () => {
       store.stop();
     }
   });
+
+  it('updates selectedCameraKey when rebindCamera moves the selected offline camera onto a live bus', async () => {
+    let locked = false;
+    const dummy = makeDummyTransport();
+    (dummy.transport as unknown as {
+      rebindCamera: (src: string, dst: string, includeCals?: boolean) => Promise<{
+        ok: boolean;
+        action: 'moved' | 'swapped';
+        source_stable_key: string;
+        target_stable_key: string;
+        camera_name?: string;
+        calibrations_copied?: number;
+      }>;
+    }).rebindCamera = async (src, dst) => {
+      if (locked) {
+        throw new TransportError(423, 'Match Lock active', true);
+      }
+      return {
+        ok: true,
+        action: 'moved',
+        source_stable_key: src,
+        target_stable_key: dst,
+        camera_name: 'Front_Left',
+        calibrations_copied: 1,
+      };
+    };
+
+    const store = createVisionStore({
+      initialMode: 'live',
+      uiThrottleMs: 0,
+      createLiveTransport: () => dummy.transport,
+    });
+    store.start();
+    try {
+      const offlineCam = makeCamera('cam-old', {persisted_offline: true});
+      const liveCam = makeCamera('cam-live-new');
+      store.applySnapshot(makeSnapshot([offlineCam, liveCam]), 1000);
+      store.setStreamSelection('cam-old', 'detail');
+      expect(store.getUiState().selectedCameraKey).toBe('cam-old');
+
+      const res = await store.rebindCamera('cam-old', 'cam-live-new', true);
+      expect(res?.action).toBe('moved');
+      expect(store.getUiState().selectedCameraKey).toBe('cam-live-new');
+
+      locked = true;
+      expect(await store.rebindCamera('cam-old', 'cam-live-new', true)).toBeNull();
+      expect(store.getUiState().lastErrorLocked).toBe(true);
+    } finally {
+      store.stop();
+    }
+  });
 });

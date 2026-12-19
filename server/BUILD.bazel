@@ -91,6 +91,7 @@ cc_library(
     srcs = ["fusion_engine.cc"],
     hdrs = ["fusion_engine.hpp"],
     deps = [
+        "//core:chassis_velocity_history",
         "//core:detector_hdr",
         "//core:field_layout",
         "//core:gyro_history",

@@ -735,6 +735,30 @@ std::optional<Pose3d> DecodeWpilibPose3dStruct(const uint8_t* data, size_t len) 
                 ReadLeDouble(data + kWpilibPose3dQzOffset)};
 }
 
+std::vector<uint8_t> EncodeWpilibChassisSpeedsStruct(
+    const WpilibChassisSpeeds& speeds) {
+  std::vector<uint8_t> out;
+  out.reserve(kWpilibChassisSpeedsBytes);
+  AppendLeDouble(out, speeds.vx_mps);
+  AppendLeDouble(out, speeds.vy_mps);
+  AppendLeDouble(out, speeds.omega_rad_s);
+  return out;
+}
+
+std::optional<WpilibChassisSpeeds> DecodeWpilibChassisSpeedsStruct(
+    const uint8_t* data, size_t len) {
+  if (!data || len != kWpilibChassisSpeedsBytes) return std::nullopt;
+  const double vx_mps = ReadLeDouble(data + kWpilibChassisSpeedsVxOffset);
+  const double vy_mps = ReadLeDouble(data + kWpilibChassisSpeedsVyOffset);
+  const double omega_rad_s =
+      ReadLeDouble(data + kWpilibChassisSpeedsOmegaOffset);
+  if (!std::isfinite(vx_mps) || !std::isfinite(vy_mps) ||
+      !std::isfinite(omega_rad_s)) {
+    return std::nullopt;
+  }
+  return WpilibChassisSpeeds{vx_mps, vy_mps, omega_rad_s};
+}
+
 std::vector<uint8_t> EncodeWpilibVisionObservationStruct(
     const VisionObservationWire& obs) {
   std::vector<uint8_t> out;

@@ -170,13 +170,17 @@ ServerWsHeaderStatus InspectServerWsFrameHeader(
   return ServerWsHeaderStatus::kOk;
 }
 
-// Inbound gyro, closed-loop sim pose, and WPILib /FMSInfo/* subscriptions.
+// Inbound gyro, closed-loop sim pose, WPILib /FMSInfo/*, and ChassisSpeeds
+// subscriptions.
 constexpr int kGyroSubUid = 1;
 constexpr int kSimPoseSubUid = 2;
 constexpr int kFmsInfoSubUid = 3;
+constexpr int kChassisSpeedsSubUid = 4;
 constexpr double kGyroSubscribePeriodicS = 0.01;     // 100 Hz NT4 subscription
 constexpr double kSimPoseSubscribePeriodicS = 0.01;  // 100 Hz NT4 subscription
 constexpr double kFmsInfoSubscribePeriodicS = 0.1;   // 10 Hz NT4 FMS subscription
+constexpr double kChassisSpeedsSubscribePeriodicS =
+    0.01;  // 100 Hz NT4 ChassisSpeeds subscription
 constexpr size_t kMaxFmsEventNameBytes = 128u;
 constexpr std::string_view kFmsControlDataTopic = "/FMSInfo/FMSControlData";
 constexpr std::string_view kFmsEventNameTopic = "/FMSInfo/EventName";
@@ -287,6 +291,11 @@ std::string ResolveGyroRot2dTopic(const NetworkTablesConfig& cfg) {
 std::string ResolveSimRobotPoseTopic(const NetworkTablesConfig& cfg) {
   if (!cfg.sim_robot_pose_topic.empty()) return cfg.sim_robot_pose_topic;
   return cfg.table_prefix + "/sim/robot_pose";
+}
+
+std::string ResolveChassisSpeedsTopic(const NetworkTablesConfig& cfg) {
+  if (!cfg.chassis_speeds_topic.empty()) return cfg.chassis_speeds_topic;
+  return cfg.table_prefix + "/chassis_speeds";
 }
 
 // Fail-closed gate: closed-loop sim ground-truth pose subscription is strictly
@@ -441,6 +450,7 @@ void NetworkTablesAdapter::ResetGyroStateLocked() {
   prev_gyro_ts_ns_ = 0;
   prev_gyro_yaw_rate_rad_s_ = 0.0;
   sim_pose_history_.Clear();
+  chassis_velocity_history_.Clear();
 }
 
 void NetworkTablesAdapter::Reconfigure(NetworkTablesConfig config) {
@@ -1705,6 +1715,7 @@ void NetworkTablesAdapter::HandleIncomingBinary(
   const bool sim_pose_allowed = ShouldSubscribeSimRobotPose(config_);
   const std::string sim_pose_topic =
       sim_pose_allowed ? ResolveSimRobotPoseTopic(config_) : std::string();
+  const std::string chassis_speeds_topic = ResolveChassisSpeedsTopic(config_);
 
   for (const auto& f : frames) {
     if (f.topic_id == kNt4RttSyncTopicId) {
@@ -1827,6 +1838,28 @@ void NetworkTablesAdapter::HandleIncomingBinary(
             pose_opt.has_value()) {
           const int64_t sample_ns = ServerUsToHostNs(f.timestamp_us, rx_ns);
           sim_pose_history_.AddSample(sample_ns, *pose_opt);
+        }
+      }
+      continue;
+    }
+
+    if (it->second == chassis_speeds_topic) {
+      if (std::holds_alternative<std::vector<uint8_t>>(f.value)) {
+        const auto& raw = std::get<std::vector<uint8_t>>(f.value);
+        std::string_view topic_type;
+        if (const auto tit = sub_topic_id_to_type_.find(f.topic_id);
+            tit != sub_topic_id_to_type_.end()) {
+          topic_type = tit->second;
+        }
+        if (topic_type.empty() || topic_type == "raw" ||
+            topic_type == "struct:ChassisSpeeds") {
+          if (const auto sp =
+                  DecodeWpilibChassisSpeedsStruct(raw.data(), raw.size());
+              sp.has_value()) {
+            const int64_t sample_ns = ServerUsToHostNs(f.timestamp_us, rx_ns);
+            chassis_velocity_history_.AddSample(sample_ns, sp->vx_mps,
+                                                sp->vy_mps, sp->omega_rad_s);
+          }
         }
       }
       continue;
@@ -2061,6 +2094,15 @@ void NetworkTablesAdapter::IoLoop() {
                 {"subuid", kFmsInfoSubUid},
                 {"options",
                  {{"periodic", kFmsInfoSubscribePeriodicS}, {"all", true}}}}},
+          });
+          ctrl.push_back({
+              {"method", "subscribe"},
+              {"params",
+               {{"topics", {ResolveChassisSpeedsTopic(config_)}},
+                {"subuid", kChassisSpeedsSubUid},
+                {"options",
+                 {{"periodic", kChassisSpeedsSubscribePeriodicS},
+                  {"all", true}}}}},
           });
           for (auto& [k, topic] : pub_by_name_) {
             if (topic.announced) continue;

@@ -1086,6 +1086,18 @@ export interface QuarantineClearResponse {
   quarantined: boolean;
 }
 
+export interface CameraRebindResponse {
+  ok: boolean;
+  action: 'moved' | 'swapped';
+  source_stable_key: string;
+  target_stable_key: string;
+  camera_name?: string;
+  calibrations_copied?: number;
+  source_camera_name?: string;
+  target_camera_name?: string;
+  calibrations_swapped?: boolean;
+}
+
 export interface CameraState {
   stable_key: string;
   camera_id: number;
@@ -1176,7 +1188,25 @@ export interface FusionState {
   disagreement_threshold_m: number;
   disagreement_threshold_deg: number;
   disagreement_alert: boolean;
+  /** Rolling fused-pose publish rate (Hz) from event-driven fusion loop. */
+  fusion_hz?: number;
+  /** Wall compute time of ComputeMultiCameraFusion (microseconds). */
+  fusion_compute_us?: number;
+  /** Host latency from camera exposure midpoint to fused output (milliseconds). */
+  capture_to_fusion_ms?: number;
   truth?: Pose2d;
+}
+
+/** Defensively normalizes optional fusion rate & latency metrics to non-negative finite numbers (default 0). */
+export function normalizeFusionState(fusion: FusionState): FusionState {
+  const nonNegFinite = (val: unknown): number =>
+    typeof val === 'number' && Number.isFinite(val) && val > 0 ? val : 0;
+  return {
+    ...fusion,
+    fusion_hz: nonNegFinite(fusion.fusion_hz),
+    fusion_compute_us: nonNegFinite(fusion.fusion_compute_us),
+    capture_to_fusion_ms: nonNegFinite(fusion.capture_to_fusion_ms),
+  };
 }
 
 function isPose2d(p: unknown): p is Pose2d {
@@ -1197,6 +1227,9 @@ export function isFusionState(f: unknown): f is FusionState {
       f.max_disagreement_deg, f.disagreement_threshold_m,
       f.disagreement_threshold_deg].every(Number.isFinite) &&
     (f.cov_xy_m2 === undefined || Number.isFinite(f.cov_xy_m2)) &&
+    (f.fusion_hz === undefined || Number.isFinite(f.fusion_hz)) &&
+    (f.fusion_compute_us === undefined || Number.isFinite(f.fusion_compute_us)) &&
+    (f.capture_to_fusion_ms === undefined || Number.isFinite(f.capture_to_fusion_ms)) &&
     [f.contributing_cameras, f.contributing_camera_keys].every(
       (keys) => Array.isArray(keys) && keys.every((key) => typeof key === 'string'),
     ) &&

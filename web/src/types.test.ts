@@ -57,6 +57,7 @@ import {
   isCameraConfigured,
   isCameraPoseCapable,
   isCameraUpsideDown,
+  isFusionState,
   isValidFmsStreamPolicy,
   MAX_BLUR_CAPPED_MAX_EXPOSURE_MS,
   MAX_CHARUCO_DIM,
@@ -102,6 +103,7 @@ import {
   normalizeField3dState,
   normalizeFmsState,
   normalizeFmsStreamPolicy,
+  normalizeFusionState,
   normalizeMatchListResponse,
   normalizeMatchManifest,
   normalizeMatchOverlaysResponse,
@@ -1614,5 +1616,56 @@ describe('decodeVis2Packet', () => {
     expect(resolveFmsStreamActiveMode({})).toBe('none');
     expect(resolveRadioBandwidthLimitKbps({radio_bandwidth_limit_kbps: 7000})).toBe(7000);
     expect(resolveRadioBandwidthLimitKbps({})).toBe(FRC_VH109_RADIO_LIMIT_KBPS);
+
+    // Event-driven fusion rate & latency metrics normalization & validation
+    const baseFusion = {
+      valid: true,
+      timestamp_ns: 123_456_789,
+      pose_2d: {x_m: 3.1, y_m: 2.2, yaw_rad: 0.4},
+      pose_3d: {x_m: 3.1, y_m: 2.2, z_m: 0, qw: 1, qx: 0, qy: 0, qz: 0},
+      x_std_m: 0.02,
+      y_std_m: 0.02,
+      yaw_std_rad: 0.01,
+      contributing_cameras: ['front'],
+      contributing_camera_keys: ['cam-1'],
+      per_camera_poses: [],
+      max_disagreement_m: 0.01,
+      max_disagreement_deg: 0.3,
+      disagreement_threshold_m: 0.25,
+      disagreement_threshold_deg: 8.0,
+      disagreement_alert: false,
+    };
+    expect(isFusionState(baseFusion)).toBe(true);
+    expect(normalizeFusionState(baseFusion)).toMatchObject({
+      fusion_hz: 0,
+      fusion_compute_us: 0,
+      capture_to_fusion_ms: 0,
+    });
+    expect(
+      normalizeFusionState({
+        ...baseFusion,
+        fusion_hz: 118.4,
+        fusion_compute_us: 52.0,
+        capture_to_fusion_ms: 4.7,
+      }),
+    ).toMatchObject({
+      fusion_hz: 118.4,
+      fusion_compute_us: 52.0,
+      capture_to_fusion_ms: 4.7,
+    });
+    expect(
+      normalizeFusionState({
+        ...baseFusion,
+        fusion_hz: Number.NaN,
+        fusion_compute_us: -10,
+        capture_to_fusion_ms: Number.POSITIVE_INFINITY,
+      }),
+    ).toMatchObject({
+      fusion_hz: 0,
+      fusion_compute_us: 0,
+      capture_to_fusion_ms: 0,
+    });
+    expect(isFusionState({...baseFusion, fusion_hz: Number.NaN})).toBe(false);
+    expect(isFusionState({...baseFusion, capture_to_fusion_ms: Number.POSITIVE_INFINITY})).toBe(false);
   });
 });

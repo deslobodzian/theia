@@ -70,6 +70,7 @@ std::string SanitizeNt4TopicSegment(std::string_view raw);
 // Exact WPILib struct binary encoders (little-endian IEEE 754 doubles):
 //   struct:Rotation2d         ->   8 bytes: [yaw_rad]
 //   struct:Pose2d             ->  24 bytes: [x_m, y_m, yaw_rad]
+//   struct:ChassisSpeeds      ->  24 bytes: [vx_mps, vy_mps, omega_rad_s]
 //   struct:Pose3d             ->  56 bytes: [x_m, y_m, z_m, qw, qx, qy, qz]
 //   struct:VisionObservation  -> 134 bytes: packed little-endian struct
 inline constexpr size_t kWpilibRotation2dBytes = sizeof(double);
@@ -78,6 +79,11 @@ inline constexpr size_t kWpilibPose2dXOffset = 0;
 inline constexpr size_t kWpilibPose2dYOffset = sizeof(double);
 inline constexpr size_t kWpilibPose2dYawOffset = 2 * sizeof(double);
 inline constexpr size_t kWpilibPose2dBytes = 3 * sizeof(double);
+
+inline constexpr size_t kWpilibChassisSpeedsVxOffset = 0;
+inline constexpr size_t kWpilibChassisSpeedsVyOffset = sizeof(double);
+inline constexpr size_t kWpilibChassisSpeedsOmegaOffset = 2 * sizeof(double);
+inline constexpr size_t kWpilibChassisSpeedsBytes = 3 * sizeof(double);
 
 inline constexpr size_t kWpilibPose3dXOffset = 0;
 inline constexpr size_t kWpilibPose3dYOffset = sizeof(double);
@@ -90,7 +96,17 @@ inline constexpr size_t kWpilibPose3dBytes = 7 * sizeof(double);
 
 static_assert(kWpilibRotation2dBytes == 8);
 static_assert(kWpilibPose2dBytes == 24);
+static_assert(kWpilibChassisSpeedsVxOffset == 0);
+static_assert(kWpilibChassisSpeedsVyOffset == 8);
+static_assert(kWpilibChassisSpeedsOmegaOffset == 16);
+static_assert(kWpilibChassisSpeedsBytes == 24);
 static_assert(kWpilibPose3dBytes == 56);
+
+struct WpilibChassisSpeeds {
+  double vx_mps{0.0};
+  double vy_mps{0.0};
+  double omega_rad_s{0.0};
+};
 
 inline constexpr size_t kVisionObservationMaxTags = 8;
 inline constexpr size_t kVisionObservationStdDevCount = 3;
@@ -180,6 +196,10 @@ std::vector<uint8_t> EncodeWpilibPose2dStruct(const Pose2d& p);
 std::vector<uint8_t> EncodeWpilibPose3dStruct(const Pose3d& p);
 std::optional<Pose2d> DecodeWpilibPose2dStruct(const uint8_t* data, size_t len);
 std::optional<Pose3d> DecodeWpilibPose3dStruct(const uint8_t* data, size_t len);
+std::vector<uint8_t> EncodeWpilibChassisSpeedsStruct(
+    const WpilibChassisSpeeds& speeds);
+std::optional<WpilibChassisSpeeds> DecodeWpilibChassisSpeedsStruct(
+    const uint8_t* data, size_t len);
 std::vector<uint8_t> EncodeWpilibVisionObservationStruct(
     const VisionObservationWire& obs);
 std::optional<VisionObservationWire> DecodeWpilibVisionObservationStruct(

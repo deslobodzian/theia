@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -279,6 +280,21 @@ class DetectorBackend {
   virtual BackendDetectionOutput Detect(
       const uint8_t* gray, uint32_t width, uint32_t height, uint32_t stride,
       const gpu_apriltags::CameraModel& camera) = 0;
+  // Zero-copy entry point carrying the page-rounded backing allocation capacity
+  // of `gray` in bytes (0 when unknown/unaligned). Backends supporting
+  // zero-copy GPU wrapping override DetectWithBacking().
+  BackendDetectionOutput Detect(const uint8_t* gray, uint32_t width,
+                                uint32_t height, uint32_t stride,
+                                const gpu_apriltags::CameraModel& camera,
+                                size_t backing_bytes) {
+    return DetectWithBacking(gray, width, height, stride, camera,
+                             backing_bytes);
+  }
+  virtual BackendDetectionOutput DetectWithBacking(
+      const uint8_t* gray, uint32_t width, uint32_t height, uint32_t stride,
+      const gpu_apriltags::CameraModel& camera, size_t /*backing_bytes*/) {
+    return Detect(gray, width, height, stride, camera);
+  }
   virtual void UpdateSettings(const DetectorSettings& settings) = 0;
 };
 
@@ -482,7 +498,7 @@ class VisionPipeline {
   // and grayscale scratch buffer access.
   mutable std::mutex process_mu_;
   std::unique_ptr<SyncStagePool> sync_pool_;
-  std::vector<uint8_t> gray_scratch_;
+  AlignedByteBuffer gray_scratch_;
   std::atomic<uint64_t> frame_size_rejected_count_{0};
 };
 

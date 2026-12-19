@@ -21,6 +21,7 @@ import {
   type CalibrationIoFormat,
   type CalibrationStartRequest,
   type CameraConfigPatch,
+  type CameraRebindResponse,
   type CatalogAssetStatus,
   type CatalogDownloadResponse,
   type ConnectionState,
@@ -126,6 +127,11 @@ export interface VisionTransport {
     patch: CameraConfigPatch,
   ): Promise<AppSnapshot>;
   identifyCamera(stableKey: string): Promise<AppSnapshot>;
+  rebindCamera?(
+    sourceKey: string,
+    targetStableKey: string,
+    includeCalibrations?: boolean,
+  ): Promise<CameraRebindResponse>;
   clearCameraQuarantine?(stableKey: string): Promise<QuarantineClearResponse>;
   startLatencyCalibration?(stableKey: string): Promise<LatencyCalibrationStartResponse>;
   finishLatencyCalibration?(
@@ -705,6 +711,27 @@ export class LiveVisionTransport implements VisionTransport {
       await this.refreshState();
     } catch {
       // Snapshot refresh is best-effort after quarantine clear succeeds.
+    }
+    return res;
+  }
+
+  async rebindCamera(
+    sourceKey: string,
+    targetStableKey: string,
+    includeCalibrations = true,
+  ): Promise<CameraRebindResponse> {
+    const res = await this.requestJson<CameraRebindResponse>(
+      'POST',
+      this.camPath(sourceKey, '/rebind'),
+      {
+        target_stable_key: targetStableKey,
+        include_calibrations: includeCalibrations,
+      },
+    );
+    try {
+      await this.refreshState();
+    } catch {
+      // Best-effort snapshot refresh after rebind succeeds.
     }
     return res;
   }

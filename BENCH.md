@@ -145,3 +145,41 @@ bazel run -c opt //server:vision_server -- --demo --port 5815 --nt-host 127.0.0.
 ssh outliers 'codesign --verify --deep --strict --verbose=2 /opt/frc-vision/FRCVisionServer.app && codesign -d --entitlements :- /opt/frc-vision/FRCVisionServer.app'
 ./vision status outliers
 ```
+
+---
+
+## 5. End-to-End Performance Overhaul Benchmark (2026-12-19, `perf/2027-upgrades`)
+
+Measured natively on **Apple M3 Max** (`macOS 15.7.4` arm64, `-c opt` build) with **zero-copy 16 KiB page-aligned `FrameMailbox` → Metal `ImageView::backing_bytes`**, **Stage 6.5 photometric interior enabled by default (`refine_photometric_interior = true`)**, **event-driven `WakeFusionLoopForFrame()`**, **NT4-first callback ordering**, and **`nt4_mock_robot` (`--clock-offset-us 125000`)** over a 5-second steady-state window at `1280x720@120fps`:
+
+### 2-Camera `1280x720@120fps` + NT4.1 Loopback (`--demo --demo-cameras 2`)
+- **Cameras (`gpu-metal-dense`, Stage 6.5 ON, `0` drops):**
+  - `front-left`: `118.1 fps`, `1.482 ms` GPU, `2.24 ms` pipeline proc
+  - `front-right`: `82.4 fps` *(synthetic 3D PBR field renderer sharing GPU)*, `1.337 ms` GPU, `1.85 ms` pipeline proc
+- **Event-Driven Multi-Camera Fusion & NT4:**
+  - **`fusion_hz = 199.2 Hz`** (up from legacy `33 Hz` 30 ms timer cap)
+  - **`fusion_compute_us = 211 µs`**
+  - **`capture_to_fusion_ms = 12.78 ms`** (includes synthetic frame render + exposure midpoint)
+  - `nt4.clock_synced = true` (`server_offset_us = 125005` vs `125000` injected), `1526` frames published in 5 s
+- **Process Resources:** `195.6%` CPU (of 14 cores), `42.2 MB` RSS.
+
+### 4-Camera `1280x720@120fps` + NT4.1 Loopback (`--demo --demo-cameras 4`)
+- **Cameras (`gpu-metal-dense`, Stage 6.5 ON, `0` drops):**
+  - `front-left`: `118.6 fps`, `0.979 ms` GPU, `1.51 ms` pipeline proc
+  - `front-right`: `80.8 fps`, `0.885 ms` GPU, `1.40 ms` pipeline proc
+  - `rear-left`: `108.1 fps`, `1.054 ms` GPU, `1.50 ms` pipeline proc
+  - `rear-right`: `119.5 fps`, `0.842 ms` GPU, `1.50 ms` pipeline proc
+- **Event-Driven Multi-Camera Fusion & NT4:**
+  - **`fusion_hz = 418.5 Hz`** (**12.7×** higher than legacy `33 Hz` cap)
+  - **`fusion_compute_us = 401 µs`**
+  - **`capture_to_fusion_ms = 12.57 ms`**
+  - `nt4.clock_synced = true` (`server_offset_us = 125002`), `3234` frames published in 5 s
+- **Process Resources:** `392.7%` CPU (of 14 cores), `54.0 MB` RSS.
+
+### Repeat Commands
+
+```sh
+bazel build -c opt //server:vision_server //adapters/networktables:nt4_mock_robot
+bazel-bin/adapters/networktables/nt4_mock_robot --port 5819 --clock-offset-us 125000 &
+bazel-bin/server/vision_server --demo --demo-cameras 4 --width 1280 --height 720 --fps 120 --port 5815 --nt-host 127.0.0.1 --nt-port 5819
+```

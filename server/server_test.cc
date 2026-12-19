@@ -14281,6 +14281,387 @@ TEST(CameraRebindAndOfflinePruningTest,
   std::filesystem::remove_all(tmp_dir);
 }
 
+TEST(CameraRebindAndOfflinePruningTest,
+     RebindMovesOfflineCameraConfigToLiveBusIdAndPersists) {
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() /
+      ("theia_rebind_move_offline_" + std::to_string(steady_now_ns()));
+  std::filesystem::create_directories(tmp_dir);
+
+  VisionConfig initial_cfg;
+  initial_cfg.nt4.enabled = false;
+
+  // Offline saved Front_Left with full calibration, extrinsics, exposure, and
+  // latency offset.
+  CameraConfigEntry off_left;
+  off_left.stable_key = "0x31110000aaaa1111";
+  off_left.name = "Front_Left";
+  off_left.usb_port = "USB-OLD-L";
+  off_left.hardware_id = "usb:0aaa:1111";
+  off_left.enabled = true;
+  off_left.requested_mode = CameraMode{1280, 720, 60.0, PixelFormat::kGray8};
+  off_left.extrinsics =
+      CameraExtrinsics::FromXyzYprDeg(0.32, 0.21, 0.54, 10.0, -8.0, 0.0);
+  off_left.calibrations["1280x720"] = MakeTestCalibrationRecord(1280, 720);
+  off_left.controls.exposure_ms = 4.2;
+  off_left.latency_offset_ms = 14.5;
+  off_left.detector.quad_decimate = 2.0f;
+  off_left.stream.max_fps = 18.0;
+  initial_cfg.cameras[off_left.stable_key] = off_left;
+
+  // Second offline saved Rear_Cam (also used to test offline-target rejection
+  // and include_calibrations=false).
+  CameraConfigEntry off_rear;
+  off_rear.stable_key = "0x31120000bbbb2222";
+  off_rear.name = "Rear_Cam";
+  off_rear.usb_port = "USB-OLD-R";
+  off_rear.hardware_id = "usb:0bbb:2222";
+  off_rear.enabled = true;
+  off_rear.requested_mode = CameraMode{1280, 720, 60.0, PixelFormat::kGray8};
+  off_rear.extrinsics =
+      CameraExtrinsics::FromXyzYprDeg(-0.35, 0.0, 0.48, 180.0, -12.0, 0.0);
+  off_rear.calibrations["1280x720"] = MakeTestCalibrationRecord(1280, 720);
+  off_rear.controls.exposure_ms = 3.1;
+  off_rear.latency_offset_ms = 9.0;
+  initial_cfg.cameras[off_rear.stable_key] = off_rear;
+
+  // Existing live camera #2 with its own 640x480 calibration (verifies
+  // include_calibrations=false preserves target's own calibrations).
+  CameraConfigEntry live2_cfg;
+  live2_cfg.stable_key = "0x32120000dddd4444";
+  live2_cfg.name = "NewUsbCam2";
+  live2_cfg.usb_port = "USB-NEW-2";
+  live2_cfg.hardware_id = "usb:0ddd:4444";
+  live2_cfg.enabled = true;
+  live2_cfg.requested_mode = CameraMode{640, 480, 30.0, PixelFormat::kGray8};
+  live2_cfg.calibrations["640x480"] = MakeTestCalibrationRecord(640, 480);
+  initial_cfg.cameras[live2_cfg.stable_key] = live2_cfg;
+
+  const auto cfg_path = tmp_dir / "vision_config.json";
+  std::string save_err;
+  ASSERT_TRUE(SaveToFile(cfg_path, initial_cfg, &save_err)) << save_err;
+
+  auto active_sources = std::make_shared<std::atomic<int>>(0);
+  ServerConfig scfg;
+  scfg.bind_address = "127.0.0.1";
+  scfg.port = 0;
+  scfg.demo_mode = false;
+  scfg.load_persisted_config = true;
+  scfg.config_path = cfg_path;
+  scfg.record_dir = tmp_dir / "rec";
+  scfg.nt4_config.enabled = false;
+  scfg.enumerate_devices_fn = []() {
+    CaptureDevice d1;
+    d1.id = "0x32110000cccc3333";
+    d1.stable_key = "0x32110000cccc3333";
+    d1.name = "OV9281-New1";
+    d1.usb_port = "USB-NEW-1";
+    d1.hardware_id = "usb:0ccc:3333";
+    CaptureDevice d2;
+    d2.id = "0x32120000dddd4444";
+    d2.stable_key = "0x32120000dddd4444";
+    d2.name = "OV9281-New2";
+    d2.usb_port = "USB-NEW-2";
+    d2.hardware_id = "usb:0ddd:4444";
+    return std::vector<CaptureDevice>{d1, d2};
+  };
+  scfg.camera_source_factory = [active_sources](const CameraSourceConfig& c) {
+    return std::make_unique<StubLiveCameraSource>(c, active_sources);
+  };
+
+  {
+    VisionServer srv(scfg);
+    ASSERT_TRUE(srv.Start());
+    const uint16_t port = srv.bound_port();
+
+    // Fail-closed validation checks: 400 (malformed / self / offline target /
+    // non-bool include_calibrations), 404 (unknown source/target), 423 (Match
+    // Lock).
+    EXPECT_EQ(
+        DoHttp(port, "POST", "/api/cameras/0x31110000aaaa1111/rebind", "bad")
+            .status,
+        400);
+    EXPECT_EQ(
+        DoHttp(port, "POST", "/api/cameras/0x31110000aaaa1111/rebind", "{}")
+            .status,
+        400);
+    EXPECT_EQ(DoHttp(port, "POST", "/api/cameras/0x31110000aaaa1111/rebind",
+                     R"({"target_stable_key":""})")
+                  .status,
+              400);
+    EXPECT_EQ(DoHttp(port, "POST", "/api/cameras/0x31110000aaaa1111/rebind",
+                     R"({"target_stable_key":"0x31110000aaaa1111"})")
+                  .status,
+              400);
+    EXPECT_EQ(
+        DoHttp(
+            port, "POST", "/api/cameras/0x31110000aaaa1111/rebind",
+            R"({"target_stable_key":"0x32110000cccc3333","include_calibrations":"yes"})")
+            .status,
+        400);
+    EXPECT_EQ(DoHttp(port, "POST", "/api/cameras/0x31110000aaaa1111/rebind",
+                     R"({"target_stable_key":"0x31120000bbbb2222"})")
+                  .status,
+              400)
+        << "Offline target camera must be rejected with HTTP 400";
+    EXPECT_EQ(DoHttp(port, "POST", "/api/cameras/no-such-src/rebind",
+                     R"({"target_stable_key":"0x32110000cccc3333"})")
+                  .status,
+              404);
+    EXPECT_EQ(DoHttp(port, "POST", "/api/cameras/0x31110000aaaa1111/rebind",
+                     R"({"target_stable_key":"no-such-dst"})")
+                  .status,
+              404);
+
+    // Match Lock must block rebind with HTTP 423.
+    ASSERT_EQ(
+        DoHttp(port, "POST", "/api/config/match-lock", R"({"locked":true})")
+            .status,
+        200);
+    EXPECT_EQ(DoHttp(port, "POST", "/api/cameras/0x31110000aaaa1111/rebind",
+                     R"({"target_stable_key":"0x32110000cccc3333"})")
+                  .status,
+              423);
+    ASSERT_EQ(
+        DoHttp(port, "POST", "/api/config/match-lock", R"({"locked":false})")
+            .status,
+        200);
+
+    // Mode A (include_calibrations default true): move offline Front_Left onto
+    // live bus ID 0x32110000cccc3333.
+    const auto move1 =
+        DoHttp(port, "POST", "/api/cameras/0x31110000aaaa1111/rebind",
+               R"({"target_stable_key":"0x32110000cccc3333"})");
+    ASSERT_EQ(move1.status, 200) << move1.body;
+    const auto move1_j = nlohmann::json::parse(move1.body);
+    EXPECT_TRUE(move1_j.value("ok", false));
+    EXPECT_EQ(move1_j.value("action", ""), "moved");
+    EXPECT_EQ(move1_j.value("source_stable_key", ""), "0x31110000aaaa1111");
+    EXPECT_EQ(move1_j.value("target_stable_key", ""), "0x32110000cccc3333");
+    EXPECT_EQ(move1_j.value("camera_name", ""), "Front_Left");
+    EXPECT_EQ(move1_j.value("calibrations_copied", 0u), 1u);
+
+    const auto st1 =
+        nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+    EXPECT_TRUE(st1.value("unsaved_changes", false));
+    EXPECT_EQ(FindCameraJson(st1, "0x31110000aaaa1111"), nullptr);
+    const auto* dst1 = FindCameraJson(st1, "0x32110000cccc3333");
+    ASSERT_NE(dst1, nullptr);
+    EXPECT_FALSE((*dst1)["persisted_offline"].get<bool>());
+    EXPECT_EQ((*dst1)["name"].get<std::string>(), "Front_Left");
+    EXPECT_EQ((*dst1)["usb_port"].get<std::string>(), "USB-NEW-1");
+    EXPECT_NEAR((*dst1)["extrinsics"]["x_m"].get<double>(), 0.32, 1e-6);
+    EXPECT_NEAR((*dst1)["requested_controls"]["exposure_ms"].get<double>(), 4.2,
+                1e-6);
+    EXPECT_NEAR((*dst1)["latency_offset_ms"].get<double>(), 14.5, 1e-6);
+    EXPECT_TRUE((*dst1)["calibrations"].contains("1280x720"));
+
+    // Mode A (include_calibrations: false): move offline Rear_Cam onto live
+    // bus ID 0x32120000dddd4444 while preserving target's own 640x480 cal.
+    const auto move2 = DoHttp(
+        port, "POST", "/api/cameras/0x31120000bbbb2222/rebind",
+        R"({"target_stable_key":"0x32120000dddd4444","include_calibrations":false})");
+    ASSERT_EQ(move2.status, 200) << move2.body;
+    const auto move2_j = nlohmann::json::parse(move2.body);
+    EXPECT_EQ(move2_j.value("action", ""), "moved");
+    EXPECT_EQ(move2_j.value("camera_name", ""), "Rear_Cam");
+    EXPECT_EQ(move2_j.value("calibrations_copied", 99u), 0u);
+
+    const auto st2 =
+        nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+    EXPECT_EQ(FindCameraJson(st2, "0x31120000bbbb2222"), nullptr);
+    const auto* dst2 = FindCameraJson(st2, "0x32120000dddd4444");
+    ASSERT_NE(dst2, nullptr);
+    EXPECT_EQ((*dst2)["name"].get<std::string>(), "Rear_Cam");
+    EXPECT_EQ((*dst2)["usb_port"].get<std::string>(), "USB-NEW-2");
+    EXPECT_NEAR((*dst2)["extrinsics"]["x_m"].get<double>(), -0.35, 1e-6);
+    EXPECT_NEAR((*dst2)["latency_offset_ms"].get<double>(), 9.0, 1e-6);
+    EXPECT_TRUE((*dst2)["calibrations"].contains("640x480"));
+    EXPECT_FALSE((*dst2)["calibrations"].contains("1280x720"));
+
+    // Save config and verify reload persistence.
+    ASSERT_EQ(DoHttp(port, "POST", "/api/config/save", "{}").status, 200);
+    EXPECT_FALSE(
+        nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body)
+            .value("unsaved_changes", true));
+    srv.Stop();
+  }
+
+  // Reload from disk and verify moved configs persist cleanly.
+  {
+    VisionServer srv2(scfg);
+    ASSERT_TRUE(srv2.Start());
+    const auto st_reloaded = nlohmann::json::parse(
+        DoHttp(srv2.bound_port(), "GET", "/api/state").body);
+    ASSERT_EQ(st_reloaded["cameras"].size(), 2u);
+    EXPECT_EQ(FindCameraJson(st_reloaded, "0x31110000aaaa1111"), nullptr);
+    EXPECT_EQ(FindCameraJson(st_reloaded, "0x31120000bbbb2222"), nullptr);
+    const auto* fl = FindCameraJson(st_reloaded, "0x32110000cccc3333");
+    ASSERT_NE(fl, nullptr);
+    EXPECT_EQ((*fl)["name"].get<std::string>(), "Front_Left");
+    EXPECT_NEAR((*fl)["extrinsics"]["x_m"].get<double>(), 0.32, 1e-6);
+    EXPECT_NEAR((*fl)["latency_offset_ms"].get<double>(), 14.5, 1e-6);
+    EXPECT_TRUE((*fl)["calibrations"].contains("1280x720"));
+    const auto* rc = FindCameraJson(st_reloaded, "0x32120000dddd4444");
+    ASSERT_NE(rc, nullptr);
+    EXPECT_EQ((*rc)["name"].get<std::string>(), "Rear_Cam");
+    EXPECT_TRUE((*rc)["calibrations"].contains("640x480"));
+    EXPECT_FALSE((*rc)["calibrations"].contains("1280x720"));
+    srv2.Stop();
+  }
+
+  EXPECT_EQ(active_sources->load(std::memory_order_acquire), 0);
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(CameraRebindAndOfflinePruningTest,
+     RebindSwapsTwoLiveCamerasPreservingPhysicalBusIds) {
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() /
+      ("theia_rebind_swap_live_" + std::to_string(steady_now_ns()));
+  std::filesystem::create_directories(tmp_dir);
+
+  VisionConfig initial_cfg;
+  initial_cfg.nt4.enabled = false;
+
+  CameraConfigEntry cam_a;
+  cam_a.stable_key = "0x411100001111aaaa";
+  cam_a.name = "Front_Left";
+  cam_a.usb_port = "USB-PORT-1";
+  cam_a.hardware_id = "usb:1111:aaaa";
+  cam_a.enabled = true;
+  cam_a.requested_mode = CameraMode{1280, 720, 60.0, PixelFormat::kGray8};
+  cam_a.extrinsics =
+      CameraExtrinsics::FromXyzYprDeg(0.30, 0.25, 0.50, 15.0, -5.0, 0.0);
+  auto cal_a = MakeTestCalibrationRecord(1280, 720);
+  cal_a.camera_model.fx = 905.0;
+  cam_a.calibrations["1280x720"] = cal_a;
+  cam_a.controls.exposure_ms = 2.5;
+  cam_a.latency_offset_ms = 6.0;
+  initial_cfg.cameras[cam_a.stable_key] = cam_a;
+
+  CameraConfigEntry cam_b;
+  cam_b.stable_key = "0x411200002222bbbb";
+  cam_b.name = "Front_Right";
+  cam_b.usb_port = "USB-PORT-2";
+  cam_b.hardware_id = "usb:2222:bbbb";
+  cam_b.enabled = true;
+  cam_b.requested_mode = CameraMode{1280, 720, 60.0, PixelFormat::kGray8};
+  cam_b.extrinsics =
+      CameraExtrinsics::FromXyzYprDeg(0.30, -0.25, 0.50, -15.0, -5.0, 0.0);
+  auto cal_b = MakeTestCalibrationRecord(1280, 720);
+  cal_b.camera_model.fx = 925.0;
+  cam_b.calibrations["1280x720"] = cal_b;
+  cam_b.controls.exposure_ms = 5.5;
+  cam_b.latency_offset_ms = 11.0;
+  initial_cfg.cameras[cam_b.stable_key] = cam_b;
+
+  const auto cfg_path = tmp_dir / "vision_config.json";
+  std::string save_err;
+  ASSERT_TRUE(SaveToFile(cfg_path, initial_cfg, &save_err)) << save_err;
+
+  auto active_sources = std::make_shared<std::atomic<int>>(0);
+  ServerConfig scfg;
+  scfg.bind_address = "127.0.0.1";
+  scfg.port = 0;
+  scfg.demo_mode = false;
+  scfg.load_persisted_config = true;
+  scfg.config_path = cfg_path;
+  scfg.record_dir = tmp_dir / "rec";
+  scfg.nt4_config.enabled = false;
+  scfg.enumerate_devices_fn = []() {
+    CaptureDevice d1;
+    d1.id = "0x411100001111aaaa";
+    d1.stable_key = "0x411100001111aaaa";
+    d1.name = "OV9281-A";
+    d1.usb_port = "USB-PORT-1";
+    d1.hardware_id = "usb:1111:aaaa";
+    CaptureDevice d2;
+    d2.id = "0x411200002222bbbb";
+    d2.stable_key = "0x411200002222bbbb";
+    d2.name = "OV9281-B";
+    d2.usb_port = "USB-PORT-2";
+    d2.hardware_id = "usb:2222:bbbb";
+    return std::vector<CaptureDevice>{d1, d2};
+  };
+  scfg.camera_source_factory = [active_sources](const CameraSourceConfig& c) {
+    return std::make_unique<StubLiveCameraSource>(c, active_sources);
+  };
+
+  VisionServer srv(scfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+
+  // 1. Swap live cameras WITH calibrations (default true).
+  const auto swap1 =
+      DoHttp(port, "POST", "/api/cameras/0x411100001111aaaa/rebind",
+             R"({"target_stable_key":"0x411200002222bbbb"})");
+  ASSERT_EQ(swap1.status, 200) << swap1.body;
+  const auto swap1_j = nlohmann::json::parse(swap1.body);
+  EXPECT_TRUE(swap1_j.value("ok", false));
+  EXPECT_EQ(swap1_j.value("action", ""), "swapped");
+  EXPECT_EQ(swap1_j.value("source_stable_key", ""), "0x411100001111aaaa");
+  EXPECT_EQ(swap1_j.value("target_stable_key", ""), "0x411200002222bbbb");
+  EXPECT_EQ(swap1_j.value("source_camera_name", ""), "Front_Right");
+  EXPECT_EQ(swap1_j.value("target_camera_name", ""), "Front_Left");
+  EXPECT_TRUE(swap1_j.value("calibrations_swapped", false));
+
+  const auto st1 =
+      nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+  const auto* a1 = FindCameraJson(st1, "0x411100001111aaaa");
+  const auto* b1 = FindCameraJson(st1, "0x411200002222bbbb");
+  ASSERT_NE(a1, nullptr);
+  ASSERT_NE(b1, nullptr);
+  // Physical bus ports remain fixed while names, extrinsics, controls, latency,
+  // and calibrations swapped cleanly.
+  EXPECT_EQ((*a1)["usb_port"].get<std::string>(), "USB-PORT-1");
+  EXPECT_EQ((*b1)["usb_port"].get<std::string>(), "USB-PORT-2");
+  EXPECT_EQ((*a1)["name"].get<std::string>(), "Front_Right");
+  EXPECT_EQ((*b1)["name"].get<std::string>(), "Front_Left");
+  EXPECT_NEAR((*a1)["extrinsics"]["y_m"].get<double>(), -0.25, 1e-6);
+  EXPECT_NEAR((*b1)["extrinsics"]["y_m"].get<double>(), 0.25, 1e-6);
+  EXPECT_NEAR((*a1)["requested_controls"]["exposure_ms"].get<double>(), 5.5,
+              1e-6);
+  EXPECT_NEAR((*b1)["requested_controls"]["exposure_ms"].get<double>(), 2.5,
+              1e-6);
+  EXPECT_NEAR((*a1)["latency_offset_ms"].get<double>(), 11.0, 1e-6);
+  EXPECT_NEAR((*b1)["latency_offset_ms"].get<double>(), 6.0, 1e-6);
+  EXPECT_NEAR((*a1)["calibrations"]["1280x720"]["fx"].get<double>(), 925.0,
+              1e-6);
+  EXPECT_NEAR((*b1)["calibrations"]["1280x720"]["fx"].get<double>(), 905.0,
+              1e-6);
+
+  // 2. Swap live cameras WITHOUT calibrations (include_calibrations: false):
+  //    names/extrinsics/controls swap back while each physical camera keeps its
+  //    current calibration.
+  const auto swap2 = DoHttp(
+      port, "POST", "/api/cameras/0x411100001111aaaa/rebind",
+      R"({"target_stable_key":"0x411200002222bbbb","include_calibrations":false})");
+  ASSERT_EQ(swap2.status, 200) << swap2.body;
+  const auto swap2_j = nlohmann::json::parse(swap2.body);
+  EXPECT_EQ(swap2_j.value("action", ""), "swapped");
+  EXPECT_FALSE(swap2_j.value("calibrations_swapped", true));
+
+  const auto st2 =
+      nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+  const auto* a2 = FindCameraJson(st2, "0x411100001111aaaa");
+  const auto* b2 = FindCameraJson(st2, "0x411200002222bbbb");
+  ASSERT_NE(a2, nullptr);
+  ASSERT_NE(b2, nullptr);
+  EXPECT_EQ((*a2)["name"].get<std::string>(), "Front_Left");
+  EXPECT_EQ((*b2)["name"].get<std::string>(), "Front_Right");
+  EXPECT_NEAR((*a2)["extrinsics"]["y_m"].get<double>(), 0.25, 1e-6);
+  EXPECT_NEAR((*b2)["extrinsics"]["y_m"].get<double>(), -0.25, 1e-6);
+  EXPECT_NEAR((*a2)["calibrations"]["1280x720"]["fx"].get<double>(), 925.0,
+              1e-6);
+  EXPECT_NEAR((*b2)["calibrations"]["1280x720"]["fx"].get<double>(), 905.0,
+              1e-6);
+
+  srv.Stop();
+  EXPECT_EQ(active_sources->load(std::memory_order_acquire), 0);
+  std::filesystem::remove_all(tmp_dir);
+}
+
 TEST(Perf2027UpgradesTest, PersistentMetalCacheEnvAndSystemHealthCpuLoad) {
   // RAII guard to restore GPU_APRILTAGS_CACHE_DIR and HOME cleanly.
   struct EnvRestorer {
@@ -15485,6 +15866,66 @@ TEST(Perf2027UpgradesTest, SpinTestLatencyCalibrationEndToEndAndFailClosed) {
   if (nt_thread.joinable()) nt_thread.join();
   ::close(nt_listen_fd);
   std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(Perf2027UpgradesTest, EventDrivenFusionRateAndLowCaptureToFusionLatency) {
+  ServerConfig scfg;
+  scfg.bind_address = "127.0.0.1";
+  scfg.port = 0;
+  scfg.demo_mode = true;
+  scfg.sim_mode = true;
+  scfg.sim_rasterize = false;
+  scfg.demo_camera_count = 1;
+  scfg.width = 640;
+  scfg.height = 360;
+  scfg.fps = 100.0;
+  scfg.field_layout_path = "demo-arena";
+  scfg.load_persisted_config = false;
+  scfg.nt4_config.enabled = false;
+
+  VisionServer srv(scfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+
+  // Wait up to 2.5 s for the event-driven FusionAndNtLoop to settle well above
+  // the legacy 33.3 Hz (30 ms polling) cap.
+  double best_hz = 0.0;
+  double last_compute_us = -1.0;
+  double last_cap_to_fusion_ms = -1.0;
+  bool reached_high_rate = false;
+  for (int i = 0; i < 100; ++i) {
+    const auto resp = DoHttp(port, "GET", "/api/state");
+    ASSERT_EQ(resp.status, 200);
+    const auto st = nlohmann::json::parse(resp.body);
+    if (st.contains("fusion") && st["fusion"].is_object() &&
+        st["fusion"].value("valid", false)) {
+      const double hz = st["fusion"].value("fusion_hz", 0.0);
+      const double comp_us = st["fusion"].value("fusion_compute_us", -1.0);
+      const double lat_ms = st["fusion"].value("capture_to_fusion_ms", -1.0);
+      if (hz > best_hz) {
+        best_hz = hz;
+        last_compute_us = comp_us;
+        last_cap_to_fusion_ms = lat_ms;
+      }
+      if (hz > 50.0 && lat_ms >= 0.0 && lat_ms < 15.0) {
+        reached_high_rate = true;
+        break;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  }
+
+  EXPECT_TRUE(reached_high_rate)
+      << "Expected event-driven fusion_hz > 50 Hz and capture_to_fusion_ms < 15 ms "
+         "(best_hz=" << best_hz << ", compute_us=" << last_compute_us
+      << ", capture_to_fusion_ms=" << last_cap_to_fusion_ms << ")";
+  EXPECT_GT(best_hz, 50.0);
+  EXPECT_GE(last_compute_us, 0.0);
+  EXPECT_TRUE(std::isfinite(last_compute_us));
+  EXPECT_GE(last_cap_to_fusion_ms, 0.0);
+  EXPECT_LT(last_cap_to_fusion_ms, 15.0);
+
+  srv.Stop();
 }
 
 }  // namespace

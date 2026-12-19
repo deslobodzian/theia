@@ -15,6 +15,7 @@
 
 #include "adapters/networktables/nt4_wire.hpp"
 #include "adapters/transport.hpp"
+#include "core/chassis_velocity_history.hpp"
 #include "core/fms_state.hpp"
 #include "core/gyro_history.hpp"
 #include "core/pose_history.hpp"
@@ -50,6 +51,9 @@ struct NetworkTablesConfig {
   // Optional explicit struct:Rotation2d gyro topic (empty -> <prefix>/gyro_rotation2d
   // when use_imu_prior is true).
   std::string gyro_rotation2d_topic;
+  // Optional explicit struct:ChassisSpeeds robot velocity topic for SE(2)
+  // multi-camera shutter-skew compensation (empty -> <prefix>/chassis_speeds).
+  std::string chassis_speeds_topic;
   // Optional explicit struct:Pose3d or struct:Pose2d ground-truth robot pose
   // topic for closed-loop desktop simulation (empty -> <prefix>/sim/robot_pose).
   // Subscribed ONLY when demo_mode is true and replay_mode is false so real
@@ -166,6 +170,9 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
       int64_t capture_time_ns,
       int64_t max_age_ns = kDefaultGyroMaxAgeNs) const;
   const GyroHistory& gyro_history() const noexcept { return gyro_history_; }
+  const ChassisVelocityHistoryBuffer& chassis_velocity_history() const noexcept {
+    return chassis_velocity_history_;
+  }
 
   // Interpolates inbound closed-loop simulation ground-truth robot pose from
   // `<prefix>/sim/robot_pose` (or `config.sim_robot_pose_topic`) at explicit
@@ -269,6 +276,10 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
 
   // Inbound robot gyro history for timestamp-interpolated IMU priors
   GyroHistory gyro_history_{kDefaultGyroHistoryCapacity};
+  // Inbound robot chassis velocity history (struct:ChassisSpeeds) for SE(2)
+  // multi-camera shutter-skew compensation.
+  ChassisVelocityHistoryBuffer chassis_velocity_history_{
+      kDefaultChassisVelCapacity};
   std::atomic<bool> imu_prior_enabled_{false};
   bool has_prev_gyro_{false};
   // Inbound WPILib /FMSInfo/* state (protected by mutex_, cleared on disconnect).

@@ -33,6 +33,7 @@ import {
   type CalibrationStartRequest,
   type CameraConfigPatch,
   type CameraOsFault,
+  type CameraRebindResponse,
   type CameraState,
   type CameraStatus,
   type CatalogAssetStatus,
@@ -1235,6 +1236,29 @@ export class VisionStore {
       }
       return t.clearCameraQuarantine(stableKey);
     });
+  }
+
+  async rebindCamera(
+    sourceKey: string,
+    targetStableKey: string,
+    includeCalibrations = true,
+  ): Promise<CameraRebindResponse | null> {
+    const res = await this.runAction(async (t) => {
+      if (!t.rebindCamera) {
+        throw new TransportError(
+          400,
+          'Camera rebinding is not supported by this transport.',
+          false,
+        );
+      }
+      return t.rebindCamera(sourceKey, targetStableKey, includeCalibrations);
+    });
+    if (res?.ok && res.action === 'moved' && this.selectedCameraKey === sourceKey) {
+      this.selectedCameraKey = res.target_stable_key;
+      this.transport?.setStreamSelection(this.selectedCameraKey, this.activeView);
+      this.notifyListenersImmediate();
+    }
+    return res;
   }
 
   startLatencyCalibration(

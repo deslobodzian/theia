@@ -332,7 +332,8 @@ void AprilTagStage::Process(const StageContext& ctx, FrameResult& result) {
   if (backend_) {
     auto run_detect = [&]() {
       auto det_out = backend_->Detect(ctx.gray8, ctx.frame.width(),
-                                      ctx.frame.height(), stride, detect_cam);
+                                      ctx.frame.height(), stride, detect_cam,
+                                      ctx.gray_backing_bytes);
       result.tags = std::move(det_out.tags);
       result.gpu_time_us = det_out.gpu_time_us;
       result.tracked_with_esm = det_out.tracked_with_esm;

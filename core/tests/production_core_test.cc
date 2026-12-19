@@ -25,6 +25,7 @@ extern "C" {
 #include "core/calibration_session.hpp"
 #include "core/camera_runner.hpp"
 #include "core/capture/camera_factory.hpp"
+#include "core/chassis_velocity_history.hpp"
 #include "core/detector.hpp"
 #include "core/field_layout.hpp"
 #include "core/frame.hpp"
@@ -7544,6 +7545,678 @@ TEST(PersistenceTest, Vh109BandwidthConstantsAndFmsStreamPolicyValidation) {
   }
 
   std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(PerfOverhaulCoreTest,
+     PageAlignedFrameMailboxCopyOnWriteAndBackingBytesPlumbing) {
+  const size_t align = FramePageAlignmentBytes();
+  EXPECT_GE(align, kFramePageAlignmentBytes);
+  EXPECT_EQ(align & (align - 1u), 0u);
+
+  // 1. AlignedByteBuffer allocation, growth preservation, and page rounding.
+  AlignedByteBuffer buf;
+  EXPECT_EQ(buf.size(), 0u);
+  EXPECT_EQ(buf.capacity(), 0u);
+  buf.Resize(100u);
+  ASSERT_NE(buf.data(), nullptr);
+  EXPECT_EQ(reinterpret_cast<uintptr_t>(buf.data()) % align, 0u);
+  EXPECT_EQ(buf.size(), 100u);
+  EXPECT_EQ(buf.capacity(), align);
+  for (size_t i = 0; i < 100u; ++i) {
+    buf.data()[i] = static_cast<uint8_t>((i * 7u + 3u) & 0xFFu);
+  }
+  buf.Reserve(align + 123u);
+  EXPECT_EQ(buf.size(), 100u);
+  EXPECT_EQ(buf.capacity(), 2u * align);
+  EXPECT_EQ(reinterpret_cast<uintptr_t>(buf.data()) % align, 0u);
+  for (size_t i = 0; i < 100u; ++i) {
+    ASSERT_EQ(buf.data()[i], static_cast<uint8_t>((i * 7u + 3u) & 0xFFu));
+  }
+
+  // 2. Backward-compatible Frame::Owned / Frame::Borrowed backing_bytes().
+  FrameMetadata meta;
+  meta.width = 1280;
+  meta.height = 720;
+  meta.stride = 1280;
+  meta.format = PixelFormat::kGray8;
+  meta.sequence_number = 1;
+  meta.capture_time_ns = 1'000'000LL;
+  const size_t n_720p = 1280u * 720u;  // 921,600 B (non-page-multiple on 16 KiB)
+  std::vector<uint8_t> vec_img(n_720p, 42u);
+  const Frame owned_vec = Frame::Owned(meta, vec_img);
+  EXPECT_EQ(owned_vec.backing_bytes(), 0u);
+  const Frame borrowed_default = Frame::Borrowed(meta, vec_img.data(), n_720p);
+  EXPECT_EQ(borrowed_default.backing_bytes(), 0u);
+  const Frame borrowed_explicit =
+      Frame::Borrowed(meta, vec_img.data(), n_720p, RoundUpToFramePageAlignment(n_720p));
+  EXPECT_EQ(borrowed_explicit.backing_bytes(), RoundUpToFramePageAlignment(n_720p));
+
+  // 3. FrameMailbox publishes page-aligned, page-rounded frames and preserves
+  //    copy-on-write safety for retained external Frame copies.
+  FrameMailbox mailbox;
+  mailbox.Reserve(n_720p);
+  ASSERT_TRUE(mailbox.Publish(owned_vec));
+  const Frame* taken = mailbox.TakeNewest();
+  ASSERT_NE(taken, nullptr);
+  EXPECT_EQ(reinterpret_cast<uintptr_t>(taken->data()) % align, 0u);
+  EXPECT_GE(taken->backing_bytes(), n_720p);
+  EXPECT_EQ(taken->backing_bytes() % align, 0u);
+  EXPECT_EQ(taken->size(), n_720p);
+  EXPECT_EQ(taken->data()[0], 42u);
+  EXPECT_EQ(taken->data()[n_720p - 1u], 42u);
+
+  // Hold an external copy (simulating MatchVideoRecorder / AsyncStageLane) and
+  // cycle the mailbox through > 3 slots to prove COW never mutates retained.
+  const Frame retained = *taken;
+  for (uint8_t val = 100u; val < 106u; ++val) {
+    meta.sequence_number++;
+    std::vector<uint8_t> next_px(n_720p, val);
+    ASSERT_TRUE(mailbox.Publish(Frame::Owned(meta, std::move(next_px))));
+    const Frame* latest = mailbox.TakeNewest();
+    ASSERT_NE(latest, nullptr);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(latest->data()) % align, 0u);
+    EXPECT_EQ(latest->backing_bytes() % align, 0u);
+    EXPECT_EQ(latest->data()[0], val);
+    EXPECT_EQ(retained.data()[0], 42u);
+    EXPECT_EQ(retained.data()[n_720p - 1u], 42u);
+  }
+
+  // 4. Plumbing verification: VisionPipeline -> AprilTagStage ->
+  //    DetectorBackend::DetectWithBacking receives exact backing_bytes.
+  class BackingSpyBackend final : public DetectorBackend {
+   public:
+    std::string name() const override { return "backing-spy"; }
+    bool is_gpu() const override { return true; }
+    void UpdateSettings(const DetectorSettings&) override {}
+    BackendDetectionOutput Detect(const uint8_t* gray, uint32_t, uint32_t,
+                                  uint32_t,
+                                  const gpu_apriltags::CameraModel&) override {
+      last_ptr = gray;
+      last_backing_bytes = 0u;
+      return {};
+    }
+    BackendDetectionOutput DetectWithBacking(
+        const uint8_t* gray, uint32_t, uint32_t, uint32_t,
+        const gpu_apriltags::CameraModel&, size_t backing_bytes) override {
+      last_ptr = gray;
+      last_backing_bytes = backing_bytes;
+      return {};
+    }
+    const uint8_t* last_ptr{nullptr};
+    size_t last_backing_bytes{0u};
+  };
+
+  auto spy = std::make_shared<BackingSpyBackend>();
+  PipelineConfig pcfg;
+  pcfg.calibrated = false;
+  pcfg.enforce_calibrated_size = false;
+  pcfg.layout = MakeDefaultDemoFieldLayout();
+  VisionPipeline pipeline(pcfg, spy);
+
+  // Unaligned std::vector Gray8 -> backing_bytes == 0.
+  pipeline.ProcessFrame(owned_vec);
+  EXPECT_EQ(spy->last_backing_bytes, 0u);
+
+  // Mailbox-published Gray8 -> zero-copy pointer + page-rounded backing_bytes.
+  pipeline.ProcessFrame(retained);
+  EXPECT_EQ(spy->last_ptr, retained.data());
+  EXPECT_EQ(reinterpret_cast<uintptr_t>(spy->last_ptr) % align, 0u);
+  EXPECT_GE(spy->last_backing_bytes, n_720p);
+  EXPECT_EQ(spy->last_backing_bytes % align, 0u);
+
+  // YUYV frame converted via AlignedByteBuffer gray_scratch_ -> also aligned!
+  FrameMetadata yuyv_meta = meta;
+  yuyv_meta.width = 640;
+  yuyv_meta.height = 480;
+  yuyv_meta.stride = 640 * 2;
+  yuyv_meta.format = PixelFormat::kYuyv;
+  const Frame yuyv_frame =
+      Frame::Owned(yuyv_meta, std::vector<uint8_t>(640u * 480u * 2u, 0x5Au));
+  pipeline.ProcessFrame(yuyv_frame);
+  EXPECT_EQ(reinterpret_cast<uintptr_t>(spy->last_ptr) % align, 0u);
+  EXPECT_GE(spy->last_backing_bytes, 640u * 480u);
+  EXPECT_EQ(spy->last_backing_bytes % align, 0u);
+}
+
+TEST(PerfOverhaulCoreTest,
+     NeonPackedYuv422LumaExtractMatchesScalarAcrossWidthsAndStrides) {
+  const std::vector<uint32_t> widths = {1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 129, 640};
+  const std::vector<uint32_t> heights = {1, 3, 17};
+
+  for (uint32_t w : widths) {
+    for (uint32_t h : heights) {
+      for (uint32_t pad : {0u, 19u}) {
+        const uint32_t stride = w * kYuv422BytesPerPixel + pad;
+        std::vector<uint8_t> src(static_cast<size_t>(stride) * h, 0u);
+        for (uint32_t y = 0; y < h; ++y) {
+          for (uint32_t b = 0; b < stride; ++b) {
+            src[static_cast<size_t>(y) * stride + b] =
+                static_cast<uint8_t>((b * 37u + y * 13u + 5u) & 0xFFu);
+          }
+        }
+
+        for (bool y_first : {true, false}) {
+          std::vector<uint8_t> got(static_cast<size_t>(w) * h, 0xCCu);
+          ExtractPackedYuv422LumaToGray8(src.data(), w, h,
+                                         pad == 0u ? 0u : stride, y_first,
+                                         got.data());
+          const size_t y_off = y_first ? 0u : 1u;
+          for (uint32_t y = 0; y < h; ++y) {
+            for (uint32_t x = 0; x < w; ++x) {
+              const uint8_t expected =
+                  src[static_cast<size_t>(y) * stride +
+                      static_cast<size_t>(x) * 2u + y_off];
+              ASSERT_EQ(got[static_cast<size_t>(y) * w + x], expected)
+                  << "w=" << w << " h=" << h << " pad=" << pad
+                  << " y_first=" << y_first << " x=" << x << " y=" << y;
+            }
+          }
+
+          // Frame::AsGray8(vector) & AsGray8(AlignedByteBuffer) parity for YUYV.
+          if (y_first) {
+            FrameMetadata meta;
+            meta.width = w;
+            meta.height = h;
+            meta.stride = stride;
+            meta.format = PixelFormat::kYuyv;
+            const Frame f = Frame::Borrowed(meta, src.data(), src.size());
+            std::vector<uint8_t> vec_scratch;
+            const uint8_t* vec_gray = f.AsGray8(vec_scratch);
+            ASSERT_NE(vec_gray, nullptr);
+            EXPECT_EQ(vec_scratch, got);
+
+            AlignedByteBuffer aligned_scratch;
+            const uint8_t* aligned_gray = f.AsGray8(aligned_scratch);
+            ASSERT_NE(aligned_gray, nullptr);
+            ASSERT_EQ(aligned_scratch.size(), got.size());
+            EXPECT_EQ(std::memcmp(aligned_gray, got.data(), got.size()), 0);
+          }
+        }
+      }
+    }
+  }
+
+  // Undersized stride / null pointer / zero dims safely no-op.
+  std::vector<uint8_t> dummy_src(32u, 0xAAu);
+  std::vector<uint8_t> dummy_dst(16u, 0x55u);
+  ExtractPackedYuv422LumaToGray8(dummy_src.data(), 16u, 1u, 16u, true,
+                                 dummy_dst.data());
+  EXPECT_EQ(dummy_dst[0], 0x55u);
+  ExtractPackedYuv422LumaToGray8(nullptr, 16u, 1u, 32u, true, dummy_dst.data());
+  EXPECT_EQ(dummy_dst[0], 0x55u);
+}
+
+TEST(PerfOverhaulCoreTest,
+     CameraRunnerAsyncCoalescingControlWorkerNonBlockingAndCasSafe) {
+  class FastNoopBackend final : public DetectorBackend {
+   public:
+    std::string name() const override { return "fast-noop"; }
+    bool is_gpu() const override { return false; }
+    void UpdateSettings(const DetectorSettings&) override {}
+    BackendDetectionOutput Detect(
+        const uint8_t*, uint32_t, uint32_t, uint32_t,
+        const gpu_apriltags::CameraModel&) override {
+      return {};
+    }
+  };
+
+  // 1. Slow 80 ms UVC SetControls() must NOT stall CameraRunner's worker loop.
+  class SlowSetControlsSource final : public CameraSource {
+   public:
+    SlowSetControlsSource() {
+      controls_.auto_exposure = false;
+      controls_.auto_gain = false;
+      controls_.blur_capped_ae = true;
+      controls_.max_auto_exposure_ms = 5.0;
+      controls_.exposure_ms = 0.5;
+      controls_.gain = 2.0;
+    }
+    uint32_t camera_id() const override { return 1; }
+    std::string device_id() const override { return "slow-uvc"; }
+    std::string name() const override { return "slow-uvc"; }
+    std::vector<CameraMode> SupportedModes() const override { return {mode_}; }
+    CameraMode CurrentMode() const override { return mode_; }
+    CameraMode RequestedMode() const override { return mode_; }
+    CameraMode NegotiatedMode() const override { return mode_; }
+    bool SetMode(const CameraMode& m) override {
+      mode_ = m;
+      return true;
+    }
+    CameraControls GetControls() const override {
+      std::lock_guard lk(mu_);
+      return controls_;
+    }
+    bool SetControls(const CameraControls& c) override {
+      {
+        std::lock_guard lk(mu_);
+        ++in_flight_entered_;
+      }
+      entered_cv_.notify_all();
+      std::this_thread::sleep_for(std::chrono::milliseconds(80));
+      {
+        std::lock_guard lk(mu_);
+        controls_ = c;
+        ++set_calls_;
+      }
+      done_cv_.notify_all();
+      return true;
+    }
+    ControlCapabilities GetControlCapabilities() const override {
+      ControlCapabilities caps;
+      caps.manual_exposure_supported = true;
+      caps.manual_gain_supported = true;
+      caps.min_exposure_ms = 0.2;
+      caps.max_exposure_ms = 50.0;
+      caps.min_gain = 0.0;
+      caps.max_gain = 100.0;
+      return caps;
+    }
+    void SetFrameCallback(FrameCallback) override {}
+    void SetConnectionCallback(ConnectionCallback) override {}
+    bool Start() override { return true; }
+    void Stop() override {}
+    bool IsRunning() const override { return true; }
+    bool IsConnected() const override { return true; }
+
+    bool WaitUntilSetControlsEntered(int timeout_ms) {
+      std::unique_lock lk(mu_);
+      return entered_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                                  [&]() { return in_flight_entered_ > 0; });
+    }
+    bool WaitUntilSetCallsAtLeast(int target, int timeout_ms) {
+      std::unique_lock lk(mu_);
+      return done_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                               [&]() { return set_calls_ >= target; });
+    }
+    int set_calls() const {
+      std::lock_guard lk(mu_);
+      return set_calls_;
+    }
+
+   private:
+    mutable std::mutex mu_;
+    std::condition_variable entered_cv_;
+    std::condition_variable done_cv_;
+    CameraMode mode_{160, 120, 120.0, PixelFormat::kGray8};
+    CameraControls controls_{};
+    int in_flight_entered_{0};
+    int set_calls_{0};
+  };
+
+  auto slow_src = std::make_unique<SlowSetControlsSource>();
+  auto* slow_ptr = slow_src.get();
+  CameraRunner::Config rcfg;
+  rcfg.custom_backend = std::make_shared<FastNoopBackend>();
+  rcfg.pipeline_config.calibrated = false;
+  rcfg.pipeline_config.enforce_calibrated_size = false;
+  rcfg.pipeline_config.layout = MakeDefaultDemoFieldLayout();
+  rcfg.initial_source = std::move(slow_src);
+
+  std::mutex proc_mu;
+  std::condition_variable proc_cv;
+  int processed_count = 0;
+
+  CameraRunner runner(std::move(rcfg));
+  runner.SetOnFrameUpdate([&](const CameraRunnerUpdate&) {
+    {
+      std::lock_guard lk(proc_mu);
+      ++processed_count;
+    }
+    proc_cv.notify_all();
+  });
+  ASSERT_TRUE(runner.Start());
+
+  auto wait_processed = [&](int target, int timeout_ms) {
+    std::unique_lock lk(proc_mu);
+    return proc_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                            [&]() { return processed_count >= target; });
+  };
+
+  FrameMetadata fm;
+  fm.width = 160;
+  fm.height = 120;
+  fm.stride = 160;
+  fm.format = PixelFormat::kGray8;
+  fm.sequence_number = 1;
+  fm.capture_time_ns = steady_now_ns();
+  const std::vector<uint8_t> dark_px(160u * 120u, 20u);
+
+  // Frame 1 triggers blur_ae -> enters 80 ms SetControls() on async ctrl thread.
+  ASSERT_TRUE(runner.PublishFrame(Frame::Owned(fm, dark_px)));
+  ASSERT_TRUE(wait_processed(1, 2000));
+  ASSERT_TRUE(slow_ptr->WaitUntilSetControlsEntered(2000));
+
+  // While SetControls() is sleeping 80 ms on ctrl_thread_, publish 6 more
+  // frames one by one and confirm worker_thread_ processes all 6 immediately
+  // WITHOUT stalling behind the 80 ms SetControls() sleep!
+  const auto burst_t0 = std::chrono::steady_clock::now();
+  for (int i = 2; i <= 7; ++i) {
+    fm.sequence_number = static_cast<uint64_t>(i);
+    fm.capture_time_ns = steady_now_ns();
+    ASSERT_TRUE(runner.PublishFrame(Frame::Owned(fm, dark_px)));
+    ASSERT_TRUE(wait_processed(i, 2000));
+  }
+  const auto burst_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - burst_t0)
+                            .count();
+  EXPECT_LT(burst_ms, 65)
+      << "CameraRunner frame loop stalled behind 80 ms UVC SetControls()";
+
+  ASSERT_TRUE(slow_ptr->WaitUntilSetCallsAtLeast(1, 2000));
+  const auto applied_ctrl =
+      runner.WithSource([](CameraSource* s) { return s->GetControls(); });
+  EXPECT_GT(applied_ctrl.exposure_ms, 0.5);
+  EXPECT_LE(applied_ctrl.exposure_ms, 5.0 + 1e-9);
+  runner.Stop();
+
+  // 2. Async CAS guard: a concurrent ceiling update between snapshot and async
+  //    SetControls() must NOT be clobbered, and blur_ae must reset cleanly.
+  class AsyncCasRaceSource final : public CameraSource {
+   public:
+    AsyncCasRaceSource() {
+      controls_.auto_exposure = false;
+      controls_.auto_gain = false;
+      controls_.blur_capped_ae = true;
+      controls_.max_auto_exposure_ms = 5.0;
+      controls_.exposure_ms = 0.5;
+      controls_.gain = 2.0;
+    }
+    uint32_t camera_id() const override { return 1; }
+    std::string device_id() const override { return "async-cas"; }
+    std::string name() const override { return "async-cas"; }
+    std::vector<CameraMode> SupportedModes() const override { return {mode_}; }
+    CameraMode CurrentMode() const override { return mode_; }
+    CameraMode RequestedMode() const override { return mode_; }
+    CameraMode NegotiatedMode() const override { return mode_; }
+    bool SetMode(const CameraMode& m) override {
+      mode_ = m;
+      return true;
+    }
+    CameraControls GetControls() const override {
+      CameraControls out;
+      {
+        std::lock_guard lk(mu_);
+        ++get_controls_calls_;
+        out = controls_;
+      }
+      cv_.notify_all();
+      return out;
+    }
+    bool SetControls(const CameraControls& c) override {
+      {
+        std::lock_guard lk(mu_);
+        controls_ = c;
+        ++set_calls_;
+      }
+      cv_.notify_all();
+      return true;
+    }
+    ControlCapabilities GetControlCapabilities() const override {
+      std::lock_guard lk(mu_);
+      // On first frame, simulate a concurrent HTTP POST /controls lowering the
+      // ceiling from 5.0 ms -> 1.5 ms right after GetControls() snapshot.
+      if (!injected_) {
+        injected_ = true;
+        controls_.max_auto_exposure_ms = 1.5;
+      }
+      ControlCapabilities caps;
+      caps.manual_exposure_supported = true;
+      caps.manual_gain_supported = true;
+      caps.min_exposure_ms = 0.2;
+      caps.max_exposure_ms = 50.0;
+      caps.min_gain = 0.0;
+      caps.max_gain = 100.0;
+      return caps;
+    }
+    void SetFrameCallback(FrameCallback) override {}
+    void SetConnectionCallback(ConnectionCallback) override {}
+    bool Start() override { return true; }
+    void Stop() override {}
+    bool IsRunning() const override { return true; }
+    bool IsConnected() const override { return true; }
+
+    bool WaitUntilGetControlsAtLeast(int target, int timeout_ms) {
+      std::unique_lock lk(mu_);
+      return cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                          [&]() { return get_controls_calls_ >= target; });
+    }
+    bool WaitUntilSetCallsAtLeast(int target, int timeout_ms) {
+      std::unique_lock lk(mu_);
+      return cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                          [&]() { return set_calls_ >= target; });
+    }
+    int set_calls() const {
+      std::lock_guard lk(mu_);
+      return set_calls_;
+    }
+
+   private:
+    mutable std::mutex mu_;
+    mutable std::condition_variable cv_;
+    CameraMode mode_{160, 120, 60.0, PixelFormat::kGray8};
+    mutable CameraControls controls_{};
+    mutable bool injected_{false};
+    mutable int get_controls_calls_{0};
+    int set_calls_{0};
+  };
+
+  std::atomic<int64_t> cas_now_ns{20'000'000'000LL};
+  auto cas_src = std::make_unique<AsyncCasRaceSource>();
+  auto* cas_ptr = cas_src.get();
+  CameraRunner::Config cas_cfg;
+  cas_cfg.custom_backend = std::make_shared<FastNoopBackend>();
+  cas_cfg.clock_fn = [&]() { return cas_now_ns.load(std::memory_order_acquire); };
+  cas_cfg.pipeline_config.calibrated = false;
+  cas_cfg.pipeline_config.enforce_calibrated_size = false;
+  cas_cfg.pipeline_config.layout = MakeDefaultDemoFieldLayout();
+  cas_cfg.initial_source = std::move(cas_src);
+
+  std::atomic<int> cas_processed{0};
+  std::mutex cas_mu;
+  std::condition_variable cas_cv;
+  CameraRunner cas_runner(std::move(cas_cfg));
+  cas_runner.SetOnFrameUpdate([&](const CameraRunnerUpdate&) {
+    {
+      std::lock_guard lk(cas_mu);
+      cas_processed.fetch_add(1, std::memory_order_relaxed);
+    }
+    cas_cv.notify_all();
+  });
+  ASSERT_TRUE(cas_runner.Start());
+
+  // Frame 1 at t=20.000 s: stale snapshot (5.0 ms vs live 1.5 ms) -> CAS skips
+  // SetControls and preserves 1.5 ms ceiling.
+  fm.sequence_number = 1;
+  fm.capture_time_ns = 20'000'000'000LL;
+  ASSERT_TRUE(cas_runner.PublishFrame(Frame::Owned(fm, dark_px)));
+  {
+    std::unique_lock lk(cas_mu);
+    ASSERT_TRUE(cas_cv.wait_for(lk, std::chrono::milliseconds(2000),
+                                [&]() { return cas_processed.load() >= 1; }));
+  }
+  // Wait deterministically for ControlWorkerLoop's CAS GetControls() call (#2),
+  // then synchronize on source_holder->mu via WithSource() so CAS has finished
+  // before inspecting set_calls.
+  ASSERT_TRUE(cas_ptr->WaitUntilGetControlsAtLeast(2, 2000));
+  EXPECT_DOUBLE_EQ(
+      cas_runner.WithSource([](CameraSource* s) {
+        return s->GetControls().max_auto_exposure_ms;
+      }),
+      1.5);
+  EXPECT_EQ(cas_ptr->set_calls(), 0);
+
+  // Subsequent frame(s) well within the 250 ms AE cooldown (33..66 ms later):
+  // because CAS reset blur_ae, the fresh 1.5 ms ceiling takes effect
+  // immediately without waiting 250 ms!
+  for (int attempt = 2; attempt <= 5 && cas_ptr->set_calls() == 0; ++attempt) {
+    const int64_t ts = 20'000'000'000LL + static_cast<int64_t>(attempt - 1) * 15LL * kNsPerMs;
+    cas_now_ns.store(ts, std::memory_order_release);
+    fm.sequence_number = static_cast<uint64_t>(attempt);
+    fm.capture_time_ns = ts;
+    ASSERT_TRUE(cas_runner.PublishFrame(Frame::Owned(fm, dark_px)));
+    {
+      std::unique_lock lk(cas_mu);
+      ASSERT_TRUE(cas_cv.wait_for(
+          lk, std::chrono::milliseconds(2000),
+          [&]() { return cas_processed.load() >= attempt; }));
+    }
+    if (cas_ptr->WaitUntilSetCallsAtLeast(1, 50)) break;
+  }
+  ASSERT_TRUE(cas_ptr->WaitUntilSetCallsAtLeast(1, 2000));
+  const auto cas_ctrl =
+      cas_runner.WithSource([](CameraSource* s) { return s->GetControls(); });
+  EXPECT_DOUBLE_EQ(cas_ctrl.max_auto_exposure_ms, 1.5);
+  EXPECT_LE(cas_ctrl.exposure_ms, 1.5 + 1e-9);
+  EXPECT_GT(cas_ctrl.exposure_ms, 0.5);
+  cas_runner.Stop();
+}
+
+TEST(PerfOverhaulCoreTest,
+     ChassisVelocityHistoryInterpolationSe2IntegrationAndFailClosed) {
+  static_assert(kDefaultChassisVelCapacity == 512u);
+  static_assert(kDefaultChassisVelMaxAgeNs == 200LL * kNsPerMs);
+  static_assert(kMaxChassisVelExtrapolationS == 0.05);
+  static_assert(kMaxChassisVelLinearMps == 20.0);
+  static_assert(kMaxChassisVelOmegaRadS == 40.0);
+
+  ChassisVelocityHistoryBuffer buf;
+  EXPECT_TRUE(buf.empty());
+  EXPECT_EQ(buf.size(), 0u);
+  EXPECT_FALSE(buf.Interpolate(1000LL * kNsPerMs).has_value());
+  EXPECT_FALSE(
+      buf.IntegrateDisplacement(1000LL * kNsPerMs, 1010LL * kNsPerMs)
+          .has_value());
+
+  // 1. Fail-closed rejection of non-finite and physically absurd velocities.
+  const double nan_v = std::numeric_limits<double>::quiet_NaN();
+  const double inf_v = std::numeric_limits<double>::infinity();
+  EXPECT_FALSE(buf.AddSample(1000LL * kNsPerMs, nan_v, 0.0, 0.0));
+  EXPECT_FALSE(buf.AddSample(1000LL * kNsPerMs, 0.0, inf_v, 0.0));
+  EXPECT_FALSE(buf.AddSample(1000LL * kNsPerMs, 0.0, 0.0, -inf_v));
+  EXPECT_FALSE(buf.AddSample(1000LL * kNsPerMs, 20.1, 0.0, 0.0));
+  EXPECT_FALSE(buf.AddSample(1000LL * kNsPerMs, 0.0, -25.0, 0.0));
+  EXPECT_FALSE(buf.AddSample(1000LL * kNsPerMs, 0.0, 0.0, 40.5));
+  EXPECT_TRUE(buf.empty());
+
+  // 2. Linear interpolation, out-of-order insertion, bounded extrapolation
+  //    (<= 50 ms), and gap rejection (> 2 * max_age_ns).
+  const int64_t t0 = 10'000LL * kNsPerMs;
+  ASSERT_TRUE(buf.AddSample(t0 + 20LL * kNsPerMs, 4.0, -2.0, 2.0));
+  ASSERT_TRUE(buf.AddSample(t0, 2.0, 0.0, 0.0));
+  ASSERT_EQ(buf.size(), 2u);
+
+  const auto mid = buf.Interpolate(t0 + 10LL * kNsPerMs);
+  ASSERT_TRUE(mid.has_value());
+  EXPECT_NEAR(mid->vx_mps, 3.0, 1e-12);
+  EXPECT_NEAR(mid->vy_mps, -1.0, 1e-12);
+  EXPECT_NEAR(mid->omega_rad_s, 1.0, 1e-12);
+
+  // Within 50 ms edge extrapolation -> accepted (constant hold).
+  const auto edge_ok = buf.Interpolate(t0 + 60LL * kNsPerMs);
+  ASSERT_TRUE(edge_ok.has_value());
+  EXPECT_NEAR(edge_ok->vx_mps, 4.0, 1e-12);
+  // Beyond 50 ms edge extrapolation -> rejected even though max_age_ns = 200 ms.
+  EXPECT_FALSE(buf.Interpolate(t0 + 80LL * kNsPerMs).has_value());
+  EXPECT_FALSE(buf.Interpolate(t0 - 60LL * kNsPerMs).has_value());
+  // Tighter max_age_ns = 20 ms rejects 30 ms edge extrapolation.
+  EXPECT_FALSE(
+      buf.Interpolate(t0 + 50LL * kNsPerMs, 20LL * kNsPerMs).has_value());
+
+  // 3. Pure straight-line SE(2) displacement integration.
+  buf.Clear();
+  ASSERT_TRUE(buf.AddSample(t0, 4.0, -1.5, 0.0));
+  ASSERT_TRUE(buf.AddSample(t0 + 20LL * kNsPerMs, 4.0, -1.5, 0.0));
+  const auto straight = buf.IntegrateDisplacement(t0, t0 + 10LL * kNsPerMs);
+  ASSERT_TRUE(straight.has_value());
+  EXPECT_NEAR(straight->dx_m, 0.04, 1e-12);
+  EXPECT_NEAR(straight->dy_m, -0.015, 1e-12);
+  EXPECT_NEAR(straight->dyaw_rad, 0.0, 1e-12);
+
+  // Zero-duration integration returns exact identity (and fails closed if stale).
+  const auto zero_dt = buf.IntegrateDisplacement(t0, t0);
+  ASSERT_TRUE(zero_dt.has_value());
+  EXPECT_DOUBLE_EQ(zero_dt->dx_m, 0.0);
+  EXPECT_DOUBLE_EQ(zero_dt->dy_m, 0.0);
+  EXPECT_DOUBLE_EQ(zero_dt->dyaw_rad, 0.0);
+  EXPECT_FALSE(
+      buf.IntegrateDisplacement(t0 + 500LL * kNsPerMs, t0 + 500LL * kNsPerMs)
+          .has_value());
+
+  // 4. Exact circular arc SE(2) integration: R = 2.0 m, omega = 1.5 rad/s,
+  //    vx = R * omega = 3.0 m/s, vy = 0 over T = 0.4 s (theta = 0.6 rad).
+  buf.Clear();
+  constexpr double kRadiusM = 2.0;
+  constexpr double kOmegaRadS = 1.5;
+  constexpr double kArcDurationS = 0.4;
+  for (int i = 0; i <= 40; ++i) {
+    ASSERT_TRUE(buf.AddSample(t0 + static_cast<int64_t>(i) * 10LL * kNsPerMs,
+                              kRadiusM * kOmegaRadS, 0.0, kOmegaRadS));
+  }
+  const int64_t t_arc_end = t0 + 400LL * kNsPerMs;
+  const auto arc = buf.IntegrateDisplacement(t0, t_arc_end);
+  ASSERT_TRUE(arc.has_value());
+  const double expected_yaw = kOmegaRadS * kArcDurationS;
+  EXPECT_NEAR(arc->dx_m, kRadiusM * std::sin(expected_yaw), 1e-9);
+  EXPECT_NEAR(arc->dy_m, kRadiusM * (1.0 - std::cos(expected_yaw)), 1e-9);
+  EXPECT_NEAR(arc->dyaw_rad, expected_yaw, 1e-12);
+
+  // 5. Multi-knot time-varying acceleration + rotation: forward * backward == I
+  //    to machine precision.
+  buf.Clear();
+  for (int i = 0; i <= 20; ++i) {
+    const double s = static_cast<double>(i) * 0.01;
+    ASSERT_TRUE(buf.AddSample(t0 + static_cast<int64_t>(i) * 10LL * kNsPerMs,
+                              1.0 + 3.0 * s, -0.5 + 2.0 * s, 0.4 + 4.0 * s));
+  }
+  const auto fwd =
+      buf.IntegrateDisplacement(t0 + 15LL * kNsPerMs, t0 + 185LL * kNsPerMs);
+  const auto bwd =
+      buf.IntegrateDisplacement(t0 + 185LL * kNsPerMs, t0 + 15LL * kNsPerMs);
+  ASSERT_TRUE(fwd.has_value());
+  ASSERT_TRUE(bwd.has_value());
+  // Compose T_fwd * T_bwd -> must be Identity (0, 0, 0).
+  const double cf = std::cos(fwd->dyaw_rad);
+  const double sf = std::sin(fwd->dyaw_rad);
+  const double comp_x = fwd->dx_m + cf * bwd->dx_m - sf * bwd->dy_m;
+  const double comp_y = fwd->dy_m + sf * bwd->dx_m + cf * bwd->dy_m;
+  const double comp_yaw = fwd->dyaw_rad + bwd->dyaw_rad;
+  EXPECT_NEAR(comp_x, 0.0, 1e-12);
+  EXPECT_NEAR(comp_y, 0.0, 1e-12);
+  EXPECT_NEAR(comp_yaw, 0.0, 1e-12);
+
+  // 6. Stalled sample gap (> 2 * max_age_ns) rejected even when querying exact
+  //    boundary timestamps of the gap.
+  buf.Clear();
+  ASSERT_TRUE(buf.AddSample(t0, 2.0, 0.0, 0.0));
+  ASSERT_TRUE(buf.AddSample(t0 + 600LL * kNsPerMs, 2.0, 0.0, 0.0));
+  EXPECT_FALSE(
+      buf.IntegrateDisplacement(t0, t0 + 600LL * kNsPerMs).has_value());
+  EXPECT_FALSE(
+      buf.Interpolate(t0 + 300LL * kNsPerMs).has_value());
+
+  // 7. Capacity eviction + concurrent writer/reader thread safety (TSan).
+  ChassisVelocityHistoryBuffer concurrent_buf(32u);
+  std::atomic<bool> stop_threads{false};
+  std::thread writer([&]() {
+    for (int i = 0; i < 400; ++i) {
+      concurrent_buf.AddSample(t0 + static_cast<int64_t>(i) * 5LL * kNsPerMs,
+                               2.5, -0.5, 0.8);
+    }
+    stop_threads.store(true, std::memory_order_release);
+  });
+  std::thread reader([&]() {
+    while (!stop_threads.load(std::memory_order_acquire)) {
+      const auto latest = concurrent_buf.LatestTimestampNs();
+      if (latest.has_value()) {
+        (void)concurrent_buf.Interpolate(*latest);
+        (void)concurrent_buf.IntegrateDisplacement(*latest - 10LL * kNsPerMs,
+                                                   *latest);
+      }
+    }
+  });
+  writer.join();
+  reader.join();
+  EXPECT_EQ(concurrent_buf.size(), 32u);
 }
 
 }  // namespace

@@ -496,7 +496,7 @@ struct VisionPipeline::AsyncStageLane {
     if (on_thread_start_) {
       on_thread_start_("vision-async-" + stage_id_);
     }
-    std::vector<uint8_t> worker_gray_scratch;
+    AlignedByteBuffer worker_gray_scratch;
     while (true) {
       Job job;
       {
@@ -510,18 +510,25 @@ struct VisionPipeline::AsyncStageLane {
 
       const uint8_t* gray = nullptr;
       uint32_t gray_stride = 0;
+      size_t gray_backing_bytes = 0u;
       if (kind_ != "ml_object" && kind_ != "ml_depth") {
         gray = job.frame.AsGray8(worker_gray_scratch);
         gray_stride = (job.frame.format() == PixelFormat::kGray8 &&
                        job.frame.stride() == job.frame.width())
                           ? job.frame.stride()
                           : job.frame.width();
+        if (gray != nullptr) {
+          gray_backing_bytes = (gray == job.frame.data())
+                                   ? job.frame.backing_bytes()
+                                   : worker_gray_scratch.capacity();
+        }
       }
 
       StageContext ctx{
           .frame = job.frame,
           .gray8 = gray,
           .gray_stride = gray_stride,
+          .gray_backing_bytes = gray_backing_bytes,
           .camera_model = job.cfg->camera_model,
           .extrinsics = job.cfg->extrinsics,
           .layout = job.cfg->layout,
@@ -1489,11 +1496,14 @@ FrameResult VisionPipeline::ProcessFrame(
       (frame.format() == PixelFormat::kGray8 && frame.stride() == frame.width())
           ? frame.stride()
           : frame.width();
+  const size_t gray_backing_bytes =
+      (gray == frame.data()) ? frame.backing_bytes() : gray_scratch_.capacity();
 
   StageContext ctx{
       .frame = frame,
       .gray8 = gray,
       .gray_stride = gray_stride,
+      .gray_backing_bytes = gray_backing_bytes,
       .camera_model = cfg.camera_model,
       .extrinsics = cfg.extrinsics,
       .layout = cfg.layout,

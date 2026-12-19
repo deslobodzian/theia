@@ -47,10 +47,18 @@ double SanitizeSingleTagTrustScale(double raw_scale) noexcept {
 }
 
 // Worst-case FRC robot sprint speed and angular velocity used to inflate fused
-// uncertainty across inter-camera timestamp spread when gyro motion propagation
-// is unavailable.
+// uncertainty across inter-camera timestamp spread when motion propagation is
+// unavailable.
 constexpr double kAssumedSpreadVelMps = 4.0;
 constexpr double kAssumedSpreadYawRateRadS = 4.0;
+// Residual odometry/wheel-slip modeling uncertainty when XY velocity skew is
+// actively compensated via ChassisSpeeds: 5% of compensated displacement plus
+// 0.25 m/s residual velocity error over half the spread window.
+constexpr double kCompensatedXyDispResidualFraction = 0.05;
+constexpr double kCompensatedXyResidualVelMps = 0.25;
+// Residual angular-rate modeling uncertainty (rad/s) when yaw skew is
+// compensated via ChassisSpeeds omega without an explicit gyro history.
+constexpr double kCompensatedChassisYawResidualRateRadS = 0.15;
 
 // Multi-camera joint SE(3) Levenberg-Marquardt solver iteration cap and soft
 // planar-floor prior (weak yaw prior so AprilTags govern heading when no IMU
@@ -145,31 +153,40 @@ double EffectiveFrameAgeMs(const PerCameraFusionInput& in,
   return in.frame_age_ms;
 }
 
-Pose2d PropagatePose2dYaw(const Pose2d& p, double delta_yaw_rad) noexcept {
-  if (delta_yaw_rad == 0.0) return p;
-  return Pose2d{p.x_m, p.y_m, WrapAngleRad(p.yaw_rad + delta_yaw_rad)};
+Pose2d PropagatePose2dSe2(const Pose2d& p, double delta_x_m, double delta_y_m,
+                          double delta_yaw_rad) noexcept {
+  if (delta_x_m == 0.0 && delta_y_m == 0.0 && delta_yaw_rad == 0.0) return p;
+  const double cy = std::cos(p.yaw_rad);
+  const double sy = std::sin(p.yaw_rad);
+  return Pose2d{p.x_m + cy * delta_x_m - sy * delta_y_m,
+                p.y_m + sy * delta_x_m + cy * delta_y_m,
+                WrapAngleRad(p.yaw_rad + delta_yaw_rad)};
 }
 
-Pose3d PropagatePose3dYaw(const Pose3d& p, double delta_yaw_rad) noexcept {
-  if (delta_yaw_rad == 0.0) return p;
-  gpu_apriltags::SE3 T = p.ToSE3();
-  const gpu_apriltags::Mat3 Rz =
-      gpu_apriltags::exp_so3(gpu_apriltags::Vec3{0.0, 0.0, delta_yaw_rad});
-  T.R = gpu_apriltags::mat3_mul(Rz, T.R);
-  return Pose3d::FromSE3(T);
+Pose3d PropagatePose3dSe2(const Pose3d& p, double delta_x_m, double delta_y_m,
+                          double delta_yaw_rad) noexcept {
+  if (delta_x_m == 0.0 && delta_y_m == 0.0 && delta_yaw_rad == 0.0) return p;
+  const gpu_apriltags::SE3 T_i_to_ref{
+      gpu_apriltags::exp_so3(gpu_apriltags::Vec3{0.0, 0.0, delta_yaw_rad}),
+      gpu_apriltags::Vec3{delta_x_m, delta_y_m, 0.0}};
+  return Pose3d::FromSE3(p.ToSE3().compose(T_i_to_ref));
 }
 
 // Expresses camera extrinsics at capture time t_i in the robot frame at
-// reference time t_ref when the robot rotated by delta_yaw_rad = yaw(t_ref) -
-// yaw(t_i):
-//   T_field_cam(t_i) = T_field_robot(t_ref) * Rz(-delta_yaw_rad) * T_robot_cam.
+// reference time t_ref when the robot displaced by
+// T_robot_i_to_ref = {Rz(delta_yaw_rad), (delta_x_m, delta_y_m, 0)} in the t_i
+// robot frame:
+//   T_field_cam(t_i) = T_field_robot(t_ref) * T_robot_i_to_ref^-1 * T_robot_cam.
 gpu_apriltags::SE3 PropagateExtrinsicsForReferenceTime(
-    const gpu_apriltags::SE3& T_robot_cam, double delta_yaw_rad) noexcept {
-  if (delta_yaw_rad == 0.0) return T_robot_cam;
-  const gpu_apriltags::SE3 T_ref_to_i{
-      gpu_apriltags::exp_so3(gpu_apriltags::Vec3{0.0, 0.0, -delta_yaw_rad}),
-      gpu_apriltags::Vec3{0.0, 0.0, 0.0}};
-  return T_ref_to_i.compose(T_robot_cam);
+    const gpu_apriltags::SE3& T_robot_cam, double delta_x_m, double delta_y_m,
+    double delta_yaw_rad) noexcept {
+  if (delta_x_m == 0.0 && delta_y_m == 0.0 && delta_yaw_rad == 0.0) {
+    return T_robot_cam;
+  }
+  const gpu_apriltags::SE3 T_robot_i_to_ref{
+      gpu_apriltags::exp_so3(gpu_apriltags::Vec3{0.0, 0.0, delta_yaw_rad}),
+      gpu_apriltags::Vec3{delta_x_m, delta_y_m, 0.0}};
+  return T_robot_i_to_ref.inverse().compose(T_robot_cam);
 }
 
 bool IsCameraConfigPairable(const PerCameraFusionInput& in) noexcept {
@@ -219,8 +236,12 @@ bool IsLatestInputEligible(const PerCameraFusionInput& in,
 struct EligibleCamera {
   const PerCameraFusionInput* input{nullptr};
   size_t per_cam_idx{0};
+  double delta_x_m{0.0};
+  double delta_y_m{0.0};
   double delta_yaw_rad{0.0};
   bool has_gyro_prop{false};
+  bool has_xy_prop{false};
+  bool has_yaw_prop{false};
   Pose2d prop_pose_2d{};
   Pose3d prop_pose_3d{};
 };
@@ -234,6 +255,8 @@ struct TimingAndGyroState {
   double sigma_yaw_spread_rad{0.0};
   std::optional<double> yaw_ref_rad;
   bool all_gyro_propagated{false};
+  bool all_xy_propagated{false};
+  bool all_yaw_propagated{false};
 };
 
 double CameraPositionWeight(
@@ -254,7 +277,8 @@ double CameraPositionWeight(
 
 TimingAndGyroState ComputeTimingAndGyroPropagation(
     std::vector<EligibleCamera>& eligible,
-    const GyroHistoryBuffer* gyro_history) {
+    const GyroHistoryBuffer* gyro_history,
+    const ChassisVelocityHistoryBuffer* chassis_velocity) {
   TimingAndGyroState state;
   if (eligible.empty()) return state;
 
@@ -288,7 +312,6 @@ TimingAndGyroState ComputeTimingAndGyroPropagation(
                                               state.min_contrib_ts_ns) *
                               vision::kSecondsPerNs)
           : 0.0;
-  state.sigma_pos_spread_m = kAssumedSpreadVelMps * (state.spread_s * 0.5);
 
   if (gyro_history != nullptr) {
     const auto ref_yaw = gyro_history->InterpolateYaw(state.weighted_ts_ns);
@@ -297,39 +320,101 @@ TimingAndGyroState ComputeTimingAndGyroPropagation(
     }
   }
 
-  bool all_prop = state.yaw_ref_rad.has_value();
+  bool all_gyro = state.yaw_ref_rad.has_value();
+  bool all_xy = (chassis_velocity != nullptr);
+  bool all_yaw = true;
+  double max_comp_disp_m = 0.0;
   for (auto& e : eligible) {
+    e.delta_x_m = 0.0;
+    e.delta_y_m = 0.0;
     e.delta_yaw_rad = 0.0;
     e.has_gyro_prop = false;
+    e.has_xy_prop = false;
+    e.has_yaw_prop = false;
+
     if (state.yaw_ref_rad.has_value()) {
       if (e.input->capture_time_ns == state.weighted_ts_ns) {
         e.delta_yaw_rad = 0.0;
         e.has_gyro_prop = true;
+        e.has_yaw_prop = true;
       } else {
         const auto cam_yaw =
             gyro_history->InterpolateYaw(e.input->capture_time_ns);
         if (cam_yaw.has_value() && std::isfinite(*cam_yaw)) {
           e.delta_yaw_rad = WrapAngleRad(*state.yaw_ref_rad - *cam_yaw);
           e.has_gyro_prop = true;
+          e.has_yaw_prop = true;
         } else {
-          all_prop = false;
+          all_gyro = false;
         }
       }
     }
-    e.prop_pose_2d =
-        PropagatePose2dYaw(e.input->result.pose.pose_2d, e.delta_yaw_rad);
-    e.prop_pose_3d =
-        PropagatePose3dYaw(e.input->result.pose.pose_3d, e.delta_yaw_rad);
+
+    if (chassis_velocity != nullptr) {
+      if (e.input->capture_time_ns == state.weighted_ts_ns) {
+        e.has_xy_prop = true;
+        if (!e.has_yaw_prop) {
+          e.delta_yaw_rad = 0.0;
+          e.has_yaw_prop = true;
+        }
+      } else {
+        const auto disp = chassis_velocity->IntegrateDisplacement(
+            e.input->capture_time_ns, state.weighted_ts_ns);
+        if (disp.has_value() && std::isfinite(disp->dx_m) &&
+            std::isfinite(disp->dy_m) && std::isfinite(disp->dyaw_rad)) {
+          e.delta_x_m = disp->dx_m;
+          e.delta_y_m = disp->dy_m;
+          e.has_xy_prop = true;
+          max_comp_disp_m =
+              std::max(max_comp_disp_m, std::hypot(e.delta_x_m, e.delta_y_m));
+          if (!e.has_gyro_prop) {
+            e.delta_yaw_rad = WrapAngleRad(disp->dyaw_rad);
+            e.has_yaw_prop = true;
+          }
+        } else {
+          all_xy = false;
+        }
+      }
+    } else {
+      all_xy = false;
+    }
+
+    if (!e.has_yaw_prop) {
+      all_yaw = false;
+    }
+
+    e.prop_pose_2d = PropagatePose2dSe2(
+        e.input->result.pose.pose_2d, e.delta_x_m, e.delta_y_m, e.delta_yaw_rad);
+    e.prop_pose_3d = PropagatePose3dSe2(
+        e.input->result.pose.pose_3d, e.delta_x_m, e.delta_y_m, e.delta_yaw_rad);
   }
-  state.all_gyro_propagated = all_prop;
+  state.all_gyro_propagated = all_gyro;
+  state.all_xy_propagated = all_xy;
+  state.all_yaw_propagated = all_yaw;
+
+  // When ChassisSpeeds XY velocity skew is actively compensated across all
+  // contributing cameras, replace the blind worst-case 4.0 m/s inflation with
+  // a small residual odometry/wheel-slip modeling uncertainty.
+  if (eligible.size() >= 2 && state.all_xy_propagated) {
+    state.sigma_pos_spread_m =
+        std::hypot(kCompensatedXyDispResidualFraction * max_comp_disp_m,
+                   kCompensatedXyResidualVelMps * (state.spread_s * 0.5));
+  } else {
+    state.sigma_pos_spread_m = kAssumedSpreadVelMps * (state.spread_s * 0.5);
+  }
 
   // When gyro yaw propagation aligned every contributing camera to t_ref,
   // inter-camera heading spread is reduced from blind worst-case robot spin
-  // down to gyro drift over half the spread window.
-  const double eff_yaw_rate_rad_s =
-      (eligible.size() >= 2 && state.all_gyro_propagated)
-          ? vision::kDefaultGyroBaselineDriftRadS
-          : kAssumedSpreadYawRateRadS;
+  // down to gyro drift over half the spread window (or residual chassis omega
+  // error when yaw came from ChassisSpeeds without an explicit gyro history).
+  double eff_yaw_rate_rad_s = kAssumedSpreadYawRateRadS;
+  if (eligible.size() >= 2) {
+    if (state.all_gyro_propagated) {
+      eff_yaw_rate_rad_s = vision::kDefaultGyroBaselineDriftRadS;
+    } else if (state.all_yaw_propagated) {
+      eff_yaw_rate_rad_s = kCompensatedChassisYawResidualRateRadS;
+    }
+  }
   state.sigma_yaw_spread_rad = eff_yaw_rate_rad_s * (state.spread_s * 0.5);
   return state;
 }
@@ -831,7 +916,8 @@ FusionSnapshot ComputeMultiCameraFusion(
     double max_fresh_age_ms,
     double max_sync_spread_ms,
     int64_t reference_now_ns,
-    const GyroHistoryBuffer* gyro_history) {
+    const GyroHistoryBuffer* gyro_history,
+    const ChassisVelocityHistoryBuffer* chassis_velocity) {
   FusionSnapshot out;
   out.disagreement_threshold_m = threshold_m;
   out.disagreement_threshold_deg = threshold_deg;
@@ -952,9 +1038,9 @@ FusionSnapshot ComputeMultiCameraFusion(
   }
 
   // Compute reference timestamp and propagate asynchronous camera poses to
-  // t_ref using gyro yaw history when available.
-  TimingAndGyroState timing =
-      ComputeTimingAndGyroPropagation(eligible, gyro_history);
+  // t_ref using gyro yaw and/or ChassisSpeeds SE(2) displacement when available.
+  TimingAndGyroState timing = ComputeTimingAndGyroPropagation(
+      eligible, gyro_history, chassis_velocity);
 
   // Compute pairwise disagreement across all time-aligned eligible cameras
   // using gyro-propagated poses at t_ref.
@@ -1013,8 +1099,9 @@ FusionSnapshot ComputeMultiCameraFusion(
     }
     eligible = std::move(surviving);
     out.disagreement_alert = false;
-    // Recompute timing and gyro deltas over only the agreeing consensus clique.
-    timing = ComputeTimingAndGyroPropagation(eligible, gyro_history);
+    // Recompute timing and motion deltas over only the agreeing consensus clique.
+    timing = ComputeTimingAndGyroPropagation(eligible, gyro_history,
+                                             chassis_velocity);
   }
 
   for (const auto& e : eligible) {
@@ -1027,21 +1114,37 @@ FusionSnapshot ComputeMultiCameraFusion(
       imu_prior != nullptr &&
       imu_prior->mode != gpu_apriltags::ImuPriorMode::None;
 
-  // Single contributing camera: directly adopt its pose (validating finiteness,
-  // applying stddev floors, propagating cov_xy_m2, and stripping MegaTag2 IMU
-  // yaw prior double-counting when applicable).
+  // Single contributing camera: enforce post-solve pose sanity gates (Z/tilt/
+  // field bounds/reproj), fold mount translation uncertainty in quadrature,
+  // apply stddev floors, propagate cov_xy_m2, and strip MegaTag2 IMU yaw prior
+  // double-counting when applicable.
   if (eligible.size() == 1) {
     const auto& in = *eligible[0].input;
     const auto& p = in.result.pose;
+    const std::vector<const PerCameraFusionInput*> single_cam_inputs{&in};
+    const PoseSanityGateBounds gate_bounds =
+        AggregateSanityGateBounds(single_cam_inputs, layout);
+    if (!PassesPoseSanityGates(p.pose_3d.ToSE3(), p.reproj_rms_px,
+                               /*check_reproj=*/true, layout, gate_bounds)) {
+      out.valid = false;
+      return out;
+    }
+    const double mt =
+        (std::isfinite(in.mount_translation_std_m) &&
+         in.mount_translation_std_m >= 0.0)
+            ? in.mount_translation_std_m
+            : vision::kDefaultMountTranslationStdM;
+    const double base_x_std = (std::isfinite(p.x_std_m) && p.x_std_m > 0.0)
+                                  ? std::max(p.x_std_m, kMinFusedXyStdM)
+                                  : kMinInputXyStdM;
+    const double base_y_std = (std::isfinite(p.y_std_m) && p.y_std_m > 0.0)
+                                  ? std::max(p.y_std_m, kMinFusedXyStdM)
+                                  : kMinInputXyStdM;
     out.valid = true;
     out.pose_2d = p.pose_2d;
     out.pose_3d = p.pose_3d;
-    out.x_std_m = (std::isfinite(p.x_std_m) && p.x_std_m > 0.0)
-                      ? std::max(p.x_std_m, kMinFusedXyStdM)
-                      : kMinInputXyStdM;
-    out.y_std_m = (std::isfinite(p.y_std_m) && p.y_std_m > 0.0)
-                      ? std::max(p.y_std_m, kMinFusedXyStdM)
-                      : kMinInputXyStdM;
+    out.x_std_m = std::max(kMinFusedXyStdM, std::hypot(base_x_std, mt));
+    out.y_std_m = std::max(kMinFusedXyStdM, std::hypot(base_y_std, mt));
     out.yaw_std_rad = (std::isfinite(p.yaw_std_rad) && p.yaw_std_rad > 0.0)
                           ? std::max(p.yaw_std_rad, kMinFusedYawStdRad)
                           : kMinInputYawStdRad;
@@ -1096,7 +1199,8 @@ FusionSnapshot ComputeMultiCameraFusion(
       }
       const gpu_apriltags::SE3 T_robot_cam_eff =
           PropagateExtrinsicsForReferenceTime(
-              in.extrinsics->ToRobotFromCamera(), e.delta_yaw_rad);
+              in.extrinsics->ToRobotFromCamera(), e.delta_x_m, e.delta_y_m,
+              e.delta_yaw_rad);
 
       RigCameraMeta meta;
       meta.input = &in;
@@ -1485,6 +1589,11 @@ nlohmann::json ToJson(const FusionSnapshot& f) {
       {"disagreement_threshold_m", f.disagreement_threshold_m},
       {"disagreement_threshold_deg", f.disagreement_threshold_deg},
       {"disagreement_alert", f.disagreement_alert},
+      {"fusion_hz", std::isfinite(f.fusion_hz) ? f.fusion_hz : 0.0},
+      {"fusion_compute_us",
+       std::isfinite(f.fusion_compute_us) ? f.fusion_compute_us : 0.0},
+      {"capture_to_fusion_ms",
+       std::isfinite(f.capture_to_fusion_ms) ? f.capture_to_fusion_ms : 0.0},
   };
   if (f.truth.has_value()) {
     j["truth"] = Pose2dToJson(*f.truth);

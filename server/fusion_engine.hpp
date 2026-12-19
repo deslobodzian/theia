@@ -8,6 +8,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "core/chassis_velocity_history.hpp"
 #include "core/detector.hpp"
 #include "core/field_layout.hpp"
 #include "core/gyro_history.hpp"
@@ -110,6 +111,12 @@ struct FusionSnapshot {
   double disagreement_threshold_m{kDefaultFusionDisagreementThresholdM};
   double disagreement_threshold_deg{kDefaultFusionDisagreementThresholdDeg};
   bool disagreement_alert{false};
+  // Rolling fused-pose publish rate (Hz), wall compute time of
+  // ComputeMultiCameraFusion (us), and host capture-midpoint-to-fusion
+  // latency (ms) populated by VisionServer::FusionAndNtLoop().
+  double fusion_hz{0.0};
+  double fusion_compute_us{0.0};
+  double capture_to_fusion_ms{0.0};
   std::optional<Pose2d> truth;
 };
 
@@ -139,10 +146,10 @@ SynchronizedSelection SelectSynchronizedCameraFrames(
     int64_t sync_window_ns);
 
 // Computes per-camera pose summaries, pairwise disagreement metrics, consensus
-// outlier exclusion (for N >= 3), optional gyro-based yaw propagation across
-// asynchronous camera timestamps, and a fused multi-camera robot pose (via
-// gpu_apriltags::solve_multi_camera with inverse-variance SE(2)/SE(3)
-// fallback).
+// outlier exclusion (for N >= 3), optional gyro/chassis-velocity SE(2)
+// propagation across asynchronous camera timestamps, and a fused multi-camera
+// robot pose (via gpu_apriltags::solve_multi_camera with inverse-variance
+// SE(2)/SE(3) fallback).
 FusionSnapshot ComputeMultiCameraFusion(
     const std::vector<PerCameraFusionInput>& inputs,
     const FieldLayout& layout,
@@ -152,7 +159,8 @@ FusionSnapshot ComputeMultiCameraFusion(
     double max_fresh_age_ms = vision::kStaleFrameThresholdMs,
     double max_sync_spread_ms = kDefaultMaxSyncSpreadMs,
     int64_t reference_now_ns = 0,
-    const GyroHistoryBuffer* gyro_history = nullptr);
+    const GyroHistoryBuffer* gyro_history = nullptr,
+    const ChassisVelocityHistoryBuffer* chassis_velocity = nullptr);
 
 ClockSyncSnapshot ComputeClockSync(
     const std::vector<PerCameraFusionInput>& inputs,

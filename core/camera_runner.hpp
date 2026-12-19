@@ -110,6 +110,10 @@ class CameraRunner {
 
   struct SourceHolder {
     std::mutex mu;
+    // Leaf mutex (strict order: mu -> ptr_mu; never held across source I/O)
+    // enabling lock-free-of-UVC-I/O snapshots of `source` and
+    // `retired_source_drops` on the frame-processing hot path.
+    std::mutex ptr_mu;
     std::shared_ptr<CameraSource> source;
     std::shared_ptr<std::atomic<bool>> source_active;
     std::atomic<bool> stop_wedged{false};
@@ -193,6 +197,7 @@ class CameraRunner {
 
   std::shared_ptr<SourceHolder> source_holder() const noexcept;
   static void WorkerLoop(std::shared_ptr<WorkerState> state);
+  static void ControlWorkerLoop(std::shared_ptr<WorkerState> state);
   static bool RunStepOnceImpl(WorkerState& state, int64_t now_ns,
                               CameraRunnerUpdate* out,
                               bool refresh_clock_after_stop = false);
@@ -202,6 +207,7 @@ class CameraRunner {
   mutable std::mutex lifecycle_mu_;
   std::shared_ptr<WorkerState> state_;
   std::thread worker_thread_;
+  std::thread ctrl_thread_;
   std::atomic<bool> running_{false};
 };
 

@@ -1703,5 +1703,41 @@ describe('Telemetry & age-update layout stability invariants', async () => {
     const fmsPolicySelect = getBaseDeclarations(rules, '.fms-policy-select');
     expect(fmsPolicySelect).toMatch(/block-size:\s*\d+px/);
     expect(fmsPolicySelect).toMatch(/contain:\s*layout\s+style/);
+
+    const fusionPerfStrip = getBaseDeclarations(rules, '.field-fusion-perf-strip');
+    expect(fusionPerfStrip).toMatch(/grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
+    expect(fusionPerfStrip).toMatch(/contain:\s*layout\s+style/);
+
+    const fusionPerfItem = getBaseDeclarations(rules, '.field-fusion-perf-item');
+    expect(fusionPerfItem).toMatch(/flex-direction:\s*column/);
+    expect(fusionPerfItem).toMatch(/min-block-size:\s*\d+px/);
+    expect(fusionPerfItem).toMatch(/white-space:\s*nowrap/);
+    expect(fusionPerfItem).toMatch(/contain:\s*layout\s+style/);
+
+    const fusionPerfVal = getBaseDeclarations(rules, '.field-fusion-perf-val');
+    expect(fusionPerfVal).toMatch(/font-variant-numeric:\s*tabular-nums/);
+    expect(fusionPerfVal).toMatch(/min-inline-size:\s*7ch/);
+
+    const rebindRow = getBaseDeclarations(rules, '.saved-camera-rebind-row');
+    expect(rebindRow).toMatch(/contain:\s*layout\s+style/);
+
+    const rebindBtn = getBaseDeclarations(rules, '.saved-camera-rebind-btn');
+    expect(rebindBtn).toMatch(/min-inline-size:\s*\d+ch/);
+    expect(rebindBtn).toMatch(/white-space:\s*nowrap/);
+
+    const swapBody = getBaseDeclarations(rules, '.swap-cameras-body');
+    expect(swapBody).toMatch(/contain:\s*layout\s+style/);
+
+    const swapSelect = getBaseDeclarations(
+      rules,
+      '.swap-camera-select-group .saved-camera-rebind-select',
+    );
+    expect(swapSelect).toMatch(/flex:\s*0\s+0\s+auto/);
+    expect(swapSelect).toMatch(/inline-size:\s*100%/);
+    expect(swapSelect).toMatch(/block-size:\s*30px/);
+
+    const rebindFeedbackSlot = getBaseDeclarations(rules, '.rebind-feedback-slot');
+    expect(rebindFeedbackSlot).toMatch(/min-block-size:\s*\d+px/);
+    expect(rebindFeedbackSlot).toMatch(/contain:\s*layout\s+style/);
   });
 });

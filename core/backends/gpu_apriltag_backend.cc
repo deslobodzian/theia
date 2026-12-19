@@ -187,6 +187,13 @@ class GpuAprilTagBackendImpl final : public DetectorBackend {
   BackendDetectionOutput Detect(
       const uint8_t* gray, uint32_t width, uint32_t height, uint32_t stride,
       const gpu_apriltags::CameraModel& camera) override {
+    return DetectWithBacking(gray, width, height, stride, camera, 0u);
+  }
+
+  BackendDetectionOutput DetectWithBacking(
+      const uint8_t* gray, uint32_t width, uint32_t height, uint32_t stride,
+      const gpu_apriltags::CameraModel& camera,
+      size_t backing_bytes) override {
     BackendDetectionOutput out;
     if (!gray || width == 0 || height == 0) return out;
 
@@ -206,7 +213,7 @@ class GpuAprilTagBackendImpl final : public DetectorBackend {
     if (!detector_) return out;
 
     gpu_apriltags::ImageView view{gray, width, height,
-                                  stride == 0 ? width : stride};
+                                  stride == 0 ? width : stride, backing_bytes};
     const auto res = detector_->detect(view);
     out.gpu_time_us = res.stats.timings.total_gpu_ms * kUsPerMs;
     const bool esm_active =

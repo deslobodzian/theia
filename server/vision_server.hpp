@@ -388,10 +388,20 @@ class VisionServer {
     std::mutex fusion_wake_mu;
     std::condition_variable fusion_wake_cv;
     bool fusion_wake_requested{false};
+    bool fusion_control_wake{false};
     std::atomic<bool> nt4_health_dirty{false};
     std::atomic<uint64_t> state_version{1};
 
     void WakeFusionLoop() noexcept {
+      {
+        std::lock_guard lk(fusion_wake_mu);
+        fusion_wake_requested = true;
+        fusion_control_wake = true;
+      }
+      fusion_wake_cv.notify_all();
+    }
+
+    void WakeFusionLoopForFrame() noexcept {
       {
         std::lock_guard lk(fusion_wake_mu);
         fusion_wake_requested = true;
@@ -434,6 +444,16 @@ class VisionServer {
   bool DeleteCameraSlot(const std::string& stable_key, int* http_status,
                         std::string* error);
   bool DeleteOfflineCameraSlots(int* http_status, std::string* error);
+  bool RebindCameraSlot(const std::string& source_key,
+                        const std::string& target_key,
+                        bool include_calibrations,
+                        nlohmann::json* response_out,
+                        int* http_status,
+                        std::string* error);
+  void ApplyLiveCameraConfigToRunner(const std::shared_ptr<CameraSlot>& cam,
+                                     const CameraConfigEntry& next_cfg,
+                                     const std::string& old_name,
+                                     bool was_enabled);
   void AttachLiveSource(const std::shared_ptr<CameraSlot>& slot,
                         const CaptureDevice& dev);
 
@@ -612,6 +632,7 @@ class VisionServer {
   std::mutex ws_mu_;
   std::vector<std::shared_ptr<WsClient>> ws_clients_;
   size_t ws_pending_upgrades_{0};
+  std::atomic<bool> has_ws_clients_{false};
 
   // Bounded HTTP worker thread tracking for clean shutdown (no detached workers)
   mutable std::mutex stop_mu_;

@@ -1387,4 +1387,126 @@ describe('LiveVisionTransport resilience', () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it('posts POST /api/cameras/<key>/rebind for move & swap and propagates 423 Match Lock and 400/404 errors', async () => {
+    const origFetch = globalThis.fetch;
+    const calls: Array<{method: string; url: string; body: string}> = [];
+    let mode: 'moved' | 'swapped' | 'locked' | 'bad_request' | 'not_found' = 'moved';
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method ?? 'GET';
+      const body = typeof init?.body === 'string' ? init.body : '';
+      calls.push({method, url, body});
+      if (url.endsWith('/api/state')) {
+        return new Response(JSON.stringify({version: 'test', cameras: []}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json'},
+        });
+      }
+      if (url.includes('/rebind')) {
+        if (mode === 'locked') {
+          return new Response(JSON.stringify({error: 'Match Lock active', locked: true}), {
+            status: 423,
+            headers: {'Content-Type': 'application/json'},
+          });
+        }
+        if (mode === 'bad_request') {
+          return new Response(JSON.stringify({error: 'Target must be live'}), {
+            status: 400,
+            headers: {'Content-Type': 'application/json'},
+          });
+        }
+        if (mode === 'not_found') {
+          return new Response(JSON.stringify({error: 'Unknown camera'}), {
+            status: 404,
+            headers: {'Content-Type': 'application/json'},
+          });
+        }
+        if (mode === 'swapped') {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              action: 'swapped',
+              source_stable_key: 'cam/a',
+              target_stable_key: 'cam/b',
+              source_camera_name: 'Front_Right',
+              target_camera_name: 'Front_Left',
+              calibrations_swapped: false,
+            }),
+            {status: 200, headers: {'Content-Type': 'application/json'}},
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            action: 'moved',
+            source_stable_key: 'cam/old',
+            target_stable_key: 'cam/new',
+            camera_name: 'Front_Left',
+            calibrations_copied: 1,
+          }),
+          {status: 200, headers: {'Content-Type': 'application/json'}},
+        );
+      }
+      return new Response('{}', {status: 404});
+    }) as typeof fetch;
+
+    try {
+      const transport = new LiveVisionTransport({
+        httpBaseUrl: 'http://127.0.0.1:5805',
+        statePollMs: 0,
+        wsSilenceTimeoutMs: 0,
+      });
+
+      const moved = await transport.rebindCamera('cam/old', 'cam/new', true);
+      expect(moved).toEqual({
+        ok: true,
+        action: 'moved',
+        source_stable_key: 'cam/old',
+        target_stable_key: 'cam/new',
+        camera_name: 'Front_Left',
+        calibrations_copied: 1,
+      });
+
+      mode = 'swapped';
+      const swapped = await transport.rebindCamera('cam/a', 'cam/b', false);
+      expect(swapped.action).toBe('swapped');
+      expect(swapped.calibrations_swapped).toBe(false);
+
+      mode = 'locked';
+      await expect(transport.rebindCamera('cam/a', 'cam/b', true)).rejects.toMatchObject({
+        name: 'TransportError',
+        status: 423,
+        locked: true,
+      });
+
+      mode = 'bad_request';
+      await expect(transport.rebindCamera('cam/a', 'cam/offline', true)).rejects.toMatchObject({
+        name: 'TransportError',
+        status: 400,
+      });
+
+      mode = 'not_found';
+      await expect(transport.rebindCamera('cam/missing', 'cam/b', true)).rejects.toMatchObject({
+        name: 'TransportError',
+        status: 404,
+      });
+
+      const rebindCalls = calls
+        .filter((c) => c.url.includes('/rebind'))
+        .map((c) => `${c.method} ${c.url} ${c.body}`);
+      expect(rebindCalls).toEqual([
+        'POST http://127.0.0.1:5805/api/cameras/cam%2Fold/rebind {"target_stable_key":"cam/new","include_calibrations":true}',
+        'POST http://127.0.0.1:5805/api/cameras/cam%2Fa/rebind {"target_stable_key":"cam/b","include_calibrations":false}',
+        'POST http://127.0.0.1:5805/api/cameras/cam%2Fa/rebind {"target_stable_key":"cam/b","include_calibrations":true}',
+        'POST http://127.0.0.1:5805/api/cameras/cam%2Fa/rebind {"target_stable_key":"cam/offline","include_calibrations":true}',
+        'POST http://127.0.0.1:5805/api/cameras/cam%2Fmissing/rebind {"target_stable_key":"cam/b","include_calibrations":true}',
+      ]);
+      // Best-effort /api/state refresh was triggered after both successful rebinds.
+      expect(calls.filter((c) => c.url.endsWith('/api/state')).length).toBe(2);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

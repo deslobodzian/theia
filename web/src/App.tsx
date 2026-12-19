@@ -357,6 +357,29 @@ export function App() {
     }
   }, [store]);
 
+  const handleRebindCamera = useCallback(
+    async (
+      sourceKey: string,
+      targetStableKey: string,
+      includeCalibrations: boolean,
+    ) => {
+      const res = await store.rebindCamera(
+        sourceKey,
+        targetStableKey,
+        includeCalibrations,
+      );
+      if (res?.ok) {
+        setAnnouncement(
+          res.action === 'swapped'
+            ? `Swapped ${res.source_camera_name || sourceKey} and ${res.target_camera_name || targetStableKey} across USB ports.`
+            : `Moved saved camera ${res.camera_name || sourceKey} onto live USB bus ${res.target_stable_key}.`,
+        );
+      }
+      return res;
+    },
+    [store],
+  );
+
   const handleCopyCameraSettings = useCallback(
     async (req: CopyFromCameraRequest) => {
       if (!selectedCamera) return;
@@ -705,6 +728,8 @@ export function App() {
             onRescanCameras={handleRescanCameras}
             onRequestDeleteCamera={(cam) => setDeleteTargetCamera(cam)}
             onClearOfflineCameras={handleClearOfflineCameras}
+            onRebindCamera={handleRebindCamera}
+            getLastError={getLastError}
           />
         ) : activePage === 'camera' ? (
           <CameraTuningView

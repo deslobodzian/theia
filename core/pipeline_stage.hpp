@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -21,6 +22,7 @@ struct StageContext {
   const Frame& frame;
   const uint8_t* gray8{nullptr};
   uint32_t gray_stride{0};
+  size_t gray_backing_bytes{0};
   const gpu_apriltags::CameraModel& camera_model;
   std::optional<CameraExtrinsics> extrinsics{std::nullopt};
   const FieldLayout& layout;

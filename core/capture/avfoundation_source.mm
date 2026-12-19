@@ -630,31 +630,33 @@ class AVFoundationCameraSource final : public CameraSource {
             ptr = base;
             byte_len = stride * h;
             out_fmt = PixelFormat::kYuyv;
-          } else {
+          } else if (stride >= w * kYuv422BytesPerPixel) {
             // Packed YUYV (Y0 U Y1 V): extract tightly-packed Gray8 luma.
             luma_scratch_.resize(w * h);
-            for (size_t y = 0; y < h; ++y) {
-              const uint8_t* src = base + y * stride;
-              uint8_t* dst = luma_scratch_.data() + y * w;
-              for (size_t x = 0; x < w; ++x) dst[x] = src[x * 2];
-            }
+            ExtractPackedYuv422LumaToGray8(base, static_cast<uint32_t>(w),
+                                           static_cast<uint32_t>(h),
+                                           static_cast<uint32_t>(stride),
+                                           /*y_first=*/true,
+                                           luma_scratch_.data());
             ptr = luma_scratch_.data();
             stride = w;
             byte_len = w * h;
             out_fmt = PixelFormat::kGray8;
           }
         } else if (pix_type == kCVPixelFormatType_422YpCbCr8) {
-          // Packed UYVY / 2vuy (U Y0 V Y1): extract odd bytes as Gray8 luma.
-          luma_scratch_.resize(w * h);
-          for (size_t y = 0; y < h; ++y) {
-            const uint8_t* src = base + y * stride;
-            uint8_t* dst = luma_scratch_.data() + y * w;
-            for (size_t x = 0; x < w; ++x) dst[x] = src[x * 2 + 1];
+          if (stride >= w * kYuv422BytesPerPixel) {
+            // Packed UYVY / 2vuy (U Y0 V Y1): extract odd bytes as Gray8 luma.
+            luma_scratch_.resize(w * h);
+            ExtractPackedYuv422LumaToGray8(base, static_cast<uint32_t>(w),
+                                           static_cast<uint32_t>(h),
+                                           static_cast<uint32_t>(stride),
+                                           /*y_first=*/false,
+                                           luma_scratch_.data());
+            ptr = luma_scratch_.data();
+            stride = w;
+            byte_len = w * h;
+            out_fmt = PixelFormat::kGray8;
           }
-          ptr = luma_scratch_.data();
-          stride = w;
-          byte_len = w * h;
-          out_fmt = PixelFormat::kGray8;
         } else if (pix_type == kCVPixelFormatType_32BGRA) {
           ptr = base;
           byte_len = stride * h;

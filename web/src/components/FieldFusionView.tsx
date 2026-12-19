@@ -16,6 +16,7 @@ import {
   hasActiveSlamPipeline,
   isCameraConfigured,
   LAYOUT_SHORT_HASH_CHARS,
+  normalizeFusionState,
   RAD_TO_DEG,
   SLAM_POLL_INTERVAL_MS,
   type AppSnapshot,
@@ -882,6 +883,43 @@ export function FieldFusionView({
                 </span>
               </div>
             </div>
+
+            {(() => {
+              const normFusion = normalizeFusionState(fusion);
+              const fusionHz = normFusion.fusion_hz ?? 0;
+              const fusionComputeUs = normFusion.fusion_compute_us ?? 0;
+              const captureToFusionMs = normFusion.capture_to_fusion_ms ?? 0;
+              const showLatency = captureToFusionMs > 0 || (fusion.valid && fusionHz > 0);
+              return (
+                <div
+                  className="field-fusion-perf-strip"
+                  aria-label="Live fusion rate and latency"
+                >
+                  <div
+                    className="field-fusion-perf-item"
+                    title={
+                      fusionComputeUs > 0
+                        ? `Event-driven fusion publish rate · compute ${fusionComputeUs.toFixed(0)} µs`
+                        : 'Event-driven multi-camera fusion publish rate'
+                    }
+                  >
+                    <span className="field-fusion-perf-label">Fusion Rate</span>
+                    <span className="field-fusion-perf-val mono">
+                      {fusionHz > 0 ? `${fusionHz.toFixed(1)} Hz` : '—'}
+                    </span>
+                  </div>
+                  <div
+                    className="field-fusion-perf-item"
+                    title="Host latency from camera exposure midpoint to fused robot pose output"
+                  >
+                    <span className="field-fusion-perf-label">Capture → Fusion</span>
+                    <span className="field-fusion-perf-val mono">
+                      {showLatency ? `${captureToFusionMs.toFixed(1)} ms` : '—'}
+                    </span>
+                  </div>
+                </div>
+              );
+            })()}
 
             <div className="field-contributing-section">
               <div className="row-between field-contributing-header">

@@ -18,6 +18,7 @@ import {
   MIN_DISAGREEMENT_THRESHOLD_M,
   MIN_TCP_PORT,
   normalizeFmsStreamPolicy,
+  normalizeFusionState,
   resolveFmsStreamActiveMode,
   type AppSnapshot,
   type CatalogAssetStatus,
@@ -1672,6 +1673,42 @@ export const SetupTestingView = memo(function SetupTestingView({
                 </select>
               </dd>
             </div>
+            {(() => {
+              const normFusion = snapshot.fusion
+                ? normalizeFusionState(snapshot.fusion)
+                : null;
+              const fusionHz = normFusion?.fusion_hz ?? 0;
+              const fusionComputeUs = normFusion?.fusion_compute_us ?? 0;
+              const captureToFusionMs = normFusion?.capture_to_fusion_ms ?? 0;
+              const showLatency =
+                captureToFusionMs > 0 || (Boolean(normFusion?.valid) && fusionHz > 0);
+              return (
+                <>
+                  <div
+                    className="diag-item"
+                    title={
+                      fusionComputeUs > 0
+                        ? `Event-driven fusion rate · compute ${fusionComputeUs.toFixed(0)} µs`
+                        : 'Event-driven multi-camera fusion publish rate'
+                    }
+                  >
+                    <dt>Fusion Rate</dt>
+                    <dd className="mono">
+                      {fusionHz > 0 ? `${fusionHz.toFixed(1)} Hz` : '—'}
+                    </dd>
+                  </div>
+                  <div
+                    className="diag-item"
+                    title="Host latency from camera exposure midpoint to fused robot pose output"
+                  >
+                    <dt>Capture → Fusion</dt>
+                    <dd className="mono">
+                      {showLatency ? `${captureToFusionMs.toFixed(1)} ms` : '—'}
+                    </dd>
+                  </div>
+                </>
+              );
+            })()}
             <div className="diag-item">
               <dt>OS / Process Uptime</dt>
               <dd className="mono row-wrap">
@@ -1717,7 +1754,7 @@ export const SetupTestingView = memo(function SetupTestingView({
                 {clock.clock_domain} &middot; spread {clock.spread_ms.toFixed(1)} ms
               </dd>
             </div>
-            <div className="diag-item diag-item-span-2">
+            <div className="diag-item diag-item-wide">
               <dt>Config Path</dt>
               <dd
                 className="mono diag-wrap-value"

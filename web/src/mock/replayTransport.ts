@@ -99,6 +99,7 @@ import {
   type CameraConfigPatch,
   type CameraExtrinsics,
   type CameraMode,
+  type CameraRebindResponse,
   type CameraState,
   type CatalogAssetStatus,
   type CatalogDownloadResponse,
@@ -211,6 +212,11 @@ const STREAM_DIM_ALIGN_PX = 8;
 const NS_PER_MS = 1_000_000;
 const DEFAULT_FRAME_AGE_MS = 16;
 const DEFAULT_PUBLISH_AGE_MS = 18;
+// Synthetic event-driven fusion performance telemetry baselines for Replay parity.
+const REPLAY_FUSION_RATE_PER_CAM_HZ = 60.0;
+const REPLAY_FUSION_COMPUTE_BASE_US = 38.0;
+const REPLAY_FUSION_COMPUTE_PER_CAM_US = 14.0;
+const REPLAY_CAPTURE_TO_FUSION_BASE_MS = 4.2;
 // Printable ASCII bounds for NT4 topic validation (0x20 space .. 0x7E tilde).
 const ASCII_PRINTABLE_MIN_CODE = 0x20;
 const ASCII_DEL_CODE = 0x7f;
@@ -1388,6 +1394,9 @@ export class ReplayVisionTransport implements VisionTransport {
       disagreement_threshold_m: this.disagreementThresholdM,
       disagreement_threshold_deg: this.disagreementThresholdDeg,
       disagreement_alert: false,
+      fusion_hz: 0,
+      fusion_compute_us: 0,
+      capture_to_fusion_ms: 0,
     };
   }
 
@@ -2165,6 +2174,9 @@ export class ReplayVisionTransport implements VisionTransport {
         disagreement_threshold_m: this.disagreementThresholdM,
         disagreement_threshold_deg: this.disagreementThresholdDeg,
         disagreement_alert: false,
+        fusion_hz: 0,
+        fusion_compute_us: REPLAY_FUSION_COMPUTE_BASE_US,
+        capture_to_fusion_ms: 0,
         truth,
       };
     }
@@ -2195,6 +2207,14 @@ export class ReplayVisionTransport implements VisionTransport {
     const fusedX = fx / wSum;
     const fusedY = fy / wSum;
     const fusedYaw = Math.atan2(sinSum, cosSum);
+    const replayFusionHz =
+      included.length * REPLAY_FUSION_RATE_PER_CAM_HZ + Math.sin(this.simTimeS * 0.8) * 1.2;
+    const replayComputeUs =
+      REPLAY_FUSION_COMPUTE_BASE_US +
+      included.length * REPLAY_FUSION_COMPUTE_PER_CAM_US +
+      Math.abs(Math.cos(this.simTimeS * 0.6)) * 6.0;
+    const replayCaptureToFusionMs =
+      REPLAY_CAPTURE_TO_FUSION_BASE_MS + Math.abs(Math.sin(this.simTimeS * 0.9)) * 0.6;
 
     return {
       valid: true,
@@ -2217,6 +2237,9 @@ export class ReplayVisionTransport implements VisionTransport {
       disagreement_threshold_m: this.disagreementThresholdM,
       disagreement_threshold_deg: this.disagreementThresholdDeg,
       disagreement_alert: disagreementAlert,
+      fusion_hz: replayFusionHz,
+      fusion_compute_us: replayComputeUs,
+      capture_to_fusion_ms: replayCaptureToFusionMs,
       truth,
     };
   }
@@ -2970,6 +2993,150 @@ export class ReplayVisionTransport implements VisionTransport {
     this.stepSimulation(performance.now(), true);
     this.emitSnapshot();
     return {ok: true, stable_key: stableKey, quarantined: false};
+  }
+
+  async rebindCamera(
+    sourceKey: string,
+    targetStableKey: string,
+    includeCalibrations = true,
+  ): Promise<CameraRebindResponse> {
+    this.assertUnlocked();
+    if (typeof targetStableKey !== 'string' || targetStableKey.trim().length === 0) {
+      throw new TransportError(
+        HTTP_STATUS_BAD_REQUEST,
+        'target_stable_key must be a non-empty string.',
+        false,
+      );
+    }
+    if (typeof includeCalibrations !== 'boolean') {
+      throw new TransportError(
+        HTTP_STATUS_BAD_REQUEST,
+        'include_calibrations must be a boolean.',
+        false,
+      );
+    }
+    if (targetStableKey === sourceKey) {
+      throw new TransportError(
+        HTTP_STATUS_BAD_REQUEST,
+        'target_stable_key must differ from source camera key.',
+        false,
+      );
+    }
+    const srcIdx = this.cams.findIndex((c) => c.state.stable_key === sourceKey);
+    const dstIdx = this.cams.findIndex((c) => c.state.stable_key === targetStableKey);
+    if (srcIdx < 0 || dstIdx < 0) {
+      throw new TransportError(
+        HTTP_STATUS_NOT_FOUND,
+        `Camera not found for rebind (${srcIdx < 0 ? sourceKey : targetStableKey}).`,
+        false,
+      );
+    }
+    const src = this.cams[srcIdx];
+    const dst = this.cams[dstIdx];
+    if (dst.state.persisted_offline) {
+      throw new TransportError(
+        HTTP_STATUS_BAD_REQUEST,
+        'Target camera must be a live connected camera.',
+        false,
+      );
+    }
+
+    const cloneCalibrations = (
+      cals: Record<string, CameraCalibrationEntry>,
+    ): Record<string, CameraCalibrationEntry> =>
+      Object.fromEntries(
+        Object.entries(cals).map(([k, v]) => [k, {...v}]),
+      );
+
+    const snapshotLogical = (s: CameraState) => ({
+      name: s.name,
+      enabled: s.enabled,
+      requested_mode: {...s.requested_mode},
+      requested_controls: {...s.requested_controls},
+      actual_controls: {...s.actual_controls},
+      detector: {...s.detector},
+      stream: {...s.stream},
+      extrinsics: s.extrinsics ? {...s.extrinsics} : null,
+      extrinsics_valid: s.extrinsics_valid,
+      raw_invalid_extrinsics: s.raw_invalid_extrinsics,
+      extrinsics_error: s.extrinsics_error,
+      latency_offset_ms: s.latency_offset_ms ?? 0,
+      pipeline_stages: s.pipeline_stages
+        ? s.pipeline_stages.map((st) => ({...st, config: {...st.config}}))
+        : undefined,
+      pose_capable: s.pose_capable,
+      calibrations: cloneCalibrations(s.calibrations),
+    });
+
+    const applyLogical = (
+      target: CameraState,
+      logical: ReturnType<typeof snapshotLogical>,
+      copyCals: boolean,
+    ) => {
+      target.name = logical.name;
+      target.enabled = logical.enabled;
+      target.requested_mode = logical.requested_mode;
+      target.requested_controls = logical.requested_controls;
+      target.actual_controls = logical.actual_controls;
+      target.detector = logical.detector;
+      target.stream = logical.stream;
+      target.extrinsics = logical.extrinsics;
+      target.extrinsics_valid = logical.extrinsics_valid;
+      target.raw_invalid_extrinsics = logical.raw_invalid_extrinsics;
+      target.extrinsics_error = logical.extrinsics_error;
+      target.latency_offset_ms = logical.latency_offset_ms;
+      target.pipeline_stages = logical.pipeline_stages;
+      target.pose_capable = logical.pose_capable;
+      if (copyCals) {
+        target.calibrations = logical.calibrations;
+      }
+      const resKey = `${target.negotiated_mode.width}x${target.negotiated_mode.height}`;
+      const cal = target.calibrations[resKey];
+      const isCal = Boolean(cal) && !isPoorCalibrationRecord(cal);
+      target.calibrated_for_resolution = isCal;
+      target.active_calibration_key = isCal ? resKey : '';
+      target.quarantined = false;
+      target.quarantine_reason = '';
+      target.quarantine_residual_m = 0;
+      target.quarantine_residual_deg = 0;
+    };
+
+    if (src.state.persisted_offline) {
+      const srcLogical = snapshotLogical(src.state);
+      applyLogical(dst.state, srcLogical, includeCalibrations);
+      const copiedCount = includeCalibrations
+        ? Object.keys(srcLogical.calibrations).length
+        : 0;
+      this.cams.splice(srcIdx, 1);
+      this.unsavedChanges = true;
+      this.stepSimulation(performance.now(), true);
+      this.emitSnapshot();
+      return {
+        ok: true,
+        action: 'moved',
+        source_stable_key: sourceKey,
+        target_stable_key: targetStableKey,
+        camera_name: dst.state.name,
+        calibrations_copied: copiedCount,
+      };
+    }
+
+    const srcLogical = snapshotLogical(src.state);
+    const dstLogical = snapshotLogical(dst.state);
+    applyLogical(dst.state, srcLogical, includeCalibrations);
+    applyLogical(src.state, dstLogical, includeCalibrations);
+    this.unsavedChanges = true;
+    this.stepSimulation(performance.now(), true);
+    this.emitSnapshot();
+    return {
+      ok: true,
+      action: 'swapped',
+      source_stable_key: sourceKey,
+      target_stable_key: targetStableKey,
+      source_camera_name: src.state.name,
+      target_camera_name: dst.state.name,
+      calibrations_swapped: includeCalibrations,
+    };
   }
 
   async setFmsStreamPolicy(

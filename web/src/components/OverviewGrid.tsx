@@ -8,11 +8,13 @@ import {
   DEFAULT_BANDWIDTH_CAP_KBPS,
   FMS_LOW_BW_MAX_FPS,
   FMS_LOW_BW_MAX_WIDTH_PX,
+  isCameraConfigured,
   KBPS_PER_MBPS,
   resolveFmsStreamActiveMode,
   resolveRadioBandwidthLimitKbps,
   type AppSnapshot,
   type CameraConfigPatch,
+  type CameraRebindResponse,
   type CameraState,
 } from '../types';
 import {
@@ -42,6 +44,30 @@ interface OverviewGridProps {
   onRescanCameras: () => Promise<void>;
   onRequestDeleteCamera: (camera: CameraState) => void;
   onClearOfflineCameras?: () => Promise<void>;
+  onRebindCamera?: (
+    sourceKey: string,
+    targetStableKey: string,
+    includeCalibrations: boolean,
+  ) => Promise<CameraRebindResponse | null>;
+  getLastError?: () => string | null;
+}
+
+const SHORT_CAMERA_KEY_MAX_CHARS = 18;
+const SHORT_CAMERA_KEY_PREFIX_CHARS = 8;
+const SHORT_CAMERA_KEY_SUFFIX_CHARS = 8;
+
+export function formatShortCameraKey(stableKey: string): string {
+  if (stableKey.length <= SHORT_CAMERA_KEY_MAX_CHARS) {
+    return stableKey;
+  }
+  return `${stableKey.slice(0, SHORT_CAMERA_KEY_PREFIX_CHARS)}…${stableKey.slice(-SHORT_CAMERA_KEY_SUFFIX_CHARS)}`;
+}
+
+export function pickDefaultRebindTargetKey(
+  liveCameras: readonly CameraState[],
+): string {
+  const unconfigured = liveCameras.find((c) => !isCameraConfigured(c));
+  return unconfigured?.stable_key ?? liveCameras[0]?.stable_key ?? '';
 }
 
 export interface SavedCameraConfigBadge {
@@ -259,11 +285,31 @@ export function OverviewGrid({
   onRescanCameras,
   onRequestDeleteCamera,
   onClearOfflineCameras,
+  onRebindCamera,
+  getLastError,
 }: OverviewGridProps) {
   const headingId = useId();
+  const swapSourceId = useId();
+  const swapTargetId = useId();
+  const swapCalId = useId();
   const [rescanBusy, setRescanBusy] = useState(false);
   const [clearOfflineBusy, setClearOfflineBusy] = useState(false);
   const [disagreementCollapsed, setDisagreementCollapsed] = useState(false);
+  const [rebindTargets, setRebindTargets] = useState<Record<string, string>>({});
+  const [rebindKeepCal, setRebindKeepCal] = useState<Record<string, boolean>>({});
+  const [rebindBusyKey, setRebindBusyKey] = useState<string | null>(null);
+  const [rebindFeedback, setRebindFeedback] = useState<{
+    tone: 'ok' | 'fault';
+    message: string;
+  } | null>(null);
+  const [swapSourceKey, setSwapSourceKey] = useState('');
+  const [swapTargetKey, setSwapTargetKey] = useState('');
+  const [swapIncludeCals, setSwapIncludeCals] = useState(true);
+  const [swapBusy, setSwapBusy] = useState(false);
+  const [swapFeedback, setSwapFeedback] = useState<{
+    tone: 'ok' | 'fault';
+    message: string;
+  } | null>(null);
   const source = sourceMode(snapshot, store.getUiState().transportMode);
   const liveDisagreementAlerts = snapshot.fusion.disagreement_alert
     ? [
@@ -280,6 +326,16 @@ export function OverviewGrid({
   );
   const cameras = snapshot.cameras.filter((c) => !c.persisted_offline);
   const saved = snapshot.cameras.filter((c) => c.persisted_offline);
+  const defaultRebindTargetKey = pickDefaultRebindTargetKey(cameras);
+  const effectiveSwapA = cameras.some((c) => c.stable_key === swapSourceKey)
+    ? swapSourceKey
+    : (cameras[0]?.stable_key ?? '');
+  const effectiveSwapB =
+    cameras.some(
+      (c) => c.stable_key === swapTargetKey && c.stable_key !== effectiveSwapA,
+    )
+      ? swapTargetKey
+      : (cameras.find((c) => c.stable_key !== effectiveSwapA)?.stable_key ?? '');
   const enabledCount = cameras.filter((c) => c.enabled).length;
   const healthyCount = cameras.filter(
     (c) =>
@@ -472,11 +528,11 @@ export function OverviewGrid({
         )}
       </div>
       {saved.length > 0 && (
-        <details className="saved-cameras panel-disclosure">
+        <details className="saved-cameras saved-offline-drawer panel-disclosure">
           <summary>Saved cameras · {saved.length} offline</summary>
           <div className="row-between saved-cameras-toolbar">
             <span className="field-hint">
-              Offline saved entries preserved on disk. Reconnect USB or clear unused ports.
+              Offline saved entries preserved on disk. Reconnect USB, move onto a new live port, or clear unused ports.
             </span>
             <button
               type="button"
@@ -498,45 +554,310 @@ export function OverviewGrid({
           </div>
           {saved.map((cam) => {
             const cfgBadge = describeSavedCameraConfig(cam);
+            const selectedTarget = rebindTargets[cam.stable_key];
+            const effectiveTarget = cameras.some(
+              (live) => live.stable_key === selectedTarget,
+            )
+              ? selectedTarget
+              : defaultRebindTargetKey;
+            const keepCals = rebindKeepCal[cam.stable_key] ?? true;
+            const rowBusy = rebindBusyKey === cam.stable_key;
             return (
-              <div key={cam.stable_key} className="row-between saved-camera">
-                <div className="saved-camera-meta">
-                  <div className="row-wrap saved-camera-title-row">
-                    <strong>{cam.name}</strong>
-                    <StatusBadge
-                      className="saved-camera-config-chip"
-                      severity={cfgBadge.severity}
-                      label={cfgBadge.label}
-                    />
+              <div key={cam.stable_key} className="saved-camera">
+                <div className="row-between saved-camera-top">
+                  <div className="saved-camera-meta">
+                    <div className="row-wrap saved-camera-title-row">
+                      <strong>{cam.name}</strong>
+                      <StatusBadge
+                        className="saved-camera-config-chip"
+                        severity={cfgBadge.severity}
+                        label={cfgBadge.label}
+                      />
+                    </div>
+                    <div className="field-hint mono">
+                      {cam.stable_key}
+                      {cam.hardware_id ? ` · ${cam.hardware_id}` : ''}
+                    </div>
                   </div>
-                  <div className="field-hint mono">
-                    {cam.stable_key}
-                    {cam.hardware_id ? ` · ${cam.hardware_id}` : ''}
+                  <div className="row-wrap">
+                    <button
+                      type="button"
+                      className="btn btn-compact"
+                      onClick={() => onSelectCamera(cam.stable_key)}
+                    >
+                      Inspect
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-compact btn-danger"
+                      aria-label={`Remove saved camera ${cam.name}`}
+                      disabled={disabled || clearOfflineBusy || rebindBusyKey !== null}
+                      onClick={() => onRequestDeleteCamera(cam)}
+                    >
+                      <IconTrash size={15} /> Remove Saved Camera
+                    </button>
                   </div>
                 </div>
-                <div className="row-wrap">
-                  <button
-                    type="button"
-                    className="btn btn-compact"
-                    onClick={() => onSelectCamera(cam.stable_key)}
-                  >
-                    Inspect
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-compact btn-danger"
-                    aria-label={`Remove saved camera ${cam.name}`}
-                    disabled={disabled || clearOfflineBusy}
-                    onClick={() => onRequestDeleteCamera(cam)}
-                  >
-                    <IconTrash size={15} /> Remove Saved Camera
-                  </button>
-                </div>
+                {cameras.length > 0 && (
+                  <div className="saved-camera-rebind-row">
+                    <span className="field-label saved-camera-rebind-label">
+                      Move Config to Live Bus
+                    </span>
+                    <select
+                      name="rebind_target_key"
+                      aria-label={`Target live USB camera for ${cam.name}`}
+                      className="field-select saved-camera-rebind-select mono"
+                      value={effectiveTarget}
+                      disabled={disabled || rebindBusyKey !== null}
+                      onChange={(e) =>
+                        setRebindTargets((prev) => ({
+                          ...prev,
+                          [cam.stable_key]: e.target.value,
+                        }))
+                      }
+                    >
+                      {cameras.map((live) => (
+                        <option key={live.stable_key} value={live.stable_key}>
+                          {`${live.name} · ${formatShortCameraKey(live.stable_key)}`}
+                        </option>
+                      ))}
+                    </select>
+                    <label
+                      className="check-label saved-camera-rebind-check"
+                      title="Keep saved lens calibration when moving the same camera to a new USB port. Uncheck if using a different spare lens."
+                    >
+                      <input
+                        type="checkbox"
+                        name="rebind_keep_calibrations"
+                        checked={keepCals}
+                        disabled={disabled || rebindBusyKey !== null}
+                        onChange={(e) =>
+                          setRebindKeepCal((prev) => ({
+                            ...prev,
+                            [cam.stable_key]: e.target.checked,
+                          }))
+                        }
+                      />
+                      <span>Keep calibrations</span>
+                    </label>
+                    <button
+                      type="button"
+                      className="btn btn-compact btn-primary saved-camera-rebind-btn"
+                      disabled={disabled || rebindBusyKey !== null || !effectiveTarget}
+                      title={
+                        disabled
+                          ? 'Match Lock is ON — unlock to move saved camera configs.'
+                          : `Move ${cam.name} configuration onto the selected live USB bus.`
+                      }
+                      onClick={async () => {
+                        if (!onRebindCamera || !effectiveTarget || disabled) return;
+                        setRebindBusyKey(cam.stable_key);
+                        setRebindFeedback(null);
+                        try {
+                          const res = await onRebindCamera(
+                            cam.stable_key,
+                            effectiveTarget,
+                            keepCals,
+                          );
+                          if (res?.ok) {
+                            const calNote = keepCals
+                              ? ` (${res.calibrations_copied ?? 0} calibration${(res.calibrations_copied ?? 0) === 1 ? '' : 's'} kept)`
+                              : ' (calibrations unchanged)';
+                            setRebindFeedback({
+                              tone: 'ok',
+                              message: `Moved ${res.camera_name || cam.name} onto ${formatShortCameraKey(res.target_stable_key)}${calNote}.`,
+                            });
+                          } else {
+                            setRebindFeedback({
+                              tone: 'fault',
+                              message:
+                                getLastError?.() ||
+                                `Failed to move ${cam.name} onto live USB bus.`,
+                            });
+                          }
+                        } catch (err) {
+                          setRebindFeedback({
+                            tone: 'fault',
+                            message:
+                              err instanceof Error
+                                ? err.message
+                                : `Failed to move ${cam.name} onto live USB bus.`,
+                          });
+                        } finally {
+                          setRebindBusyKey(null);
+                        }
+                      }}
+                    >
+                      <span>{rowBusy ? 'Moving…' : 'Move Config'}</span>
+                    </button>
+                  </div>
+                )}
               </div>
             );
           })}
         </details>
       )}
+      {cameras.length >= 2 && (
+        <details className="saved-cameras saved-offline-drawer panel-disclosure swap-cameras-drawer">
+          <summary>Swap USB Ports · {cameras.length} live cameras</summary>
+          <div className="swap-cameras-body">
+            <span className="field-hint">
+              Swap logical camera names, transforms, controls, and calibrations between two live USB bus IDs when identical cameras were plugged into swapped ports.
+            </span>
+            <div className="swap-cameras-controls">
+              <div className="swap-camera-select-group">
+                <label htmlFor={swapSourceId} className="field-label">
+                  Camera A
+                </label>
+                <select
+                  id={swapSourceId}
+                  name="swap_source_key"
+                  className="field-select saved-camera-rebind-select mono"
+                  value={effectiveSwapA}
+                  disabled={disabled || swapBusy}
+                  onChange={(e) => {
+                    const nextA = e.target.value;
+                    setSwapSourceKey(nextA);
+                    if (nextA === effectiveSwapB) {
+                      const alt = cameras.find((c) => c.stable_key !== nextA);
+                      if (alt) setSwapTargetKey(alt.stable_key);
+                    }
+                  }}
+                >
+                  {cameras.map((live) => (
+                    <option key={live.stable_key} value={live.stable_key}>
+                      {`${live.name} · ${formatShortCameraKey(live.stable_key)}`}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="swap-camera-select-group">
+                <label htmlFor={swapTargetId} className="field-label">
+                  Camera B
+                </label>
+                <select
+                  id={swapTargetId}
+                  name="swap_target_key"
+                  className="field-select saved-camera-rebind-select mono"
+                  value={effectiveSwapB}
+                  disabled={disabled || swapBusy}
+                  onChange={(e) => setSwapTargetKey(e.target.value)}
+                >
+                  {cameras
+                    .filter((live) => live.stable_key !== effectiveSwapA)
+                    .map((live) => (
+                      <option key={live.stable_key} value={live.stable_key}>
+                        {`${live.name} · ${formatShortCameraKey(live.stable_key)}`}
+                      </option>
+                    ))}
+                </select>
+              </div>
+              <label
+                htmlFor={swapCalId}
+                className="check-label saved-camera-rebind-check"
+                title="Swap saved lens calibrations along with camera names and mounting transforms. Uncheck if each physical lens stays calibrated on its current USB port."
+              >
+                <input
+                  id={swapCalId}
+                  type="checkbox"
+                  name="swap_include_calibrations"
+                  checked={swapIncludeCals}
+                  disabled={disabled || swapBusy}
+                  onChange={(e) => setSwapIncludeCals(e.target.checked)}
+                />
+                <span>Swap calibrations</span>
+              </label>
+              <button
+                type="button"
+                className="btn btn-compact btn-primary saved-camera-rebind-btn"
+                disabled={
+                  disabled ||
+                  swapBusy ||
+                  !effectiveSwapA ||
+                  !effectiveSwapB ||
+                  effectiveSwapA === effectiveSwapB
+                }
+                title={
+                  disabled
+                    ? 'Match Lock is ON — unlock to swap live camera USB ports.'
+                    : 'Swap saved names, transforms, controls, and calibrations between Camera A and Camera B.'
+                }
+                onClick={async () => {
+                  if (
+                    !onRebindCamera ||
+                    disabled ||
+                    !effectiveSwapA ||
+                    !effectiveSwapB ||
+                    effectiveSwapA === effectiveSwapB
+                  ) {
+                    return;
+                  }
+                  setSwapBusy(true);
+                  setSwapFeedback(null);
+                  try {
+                    const res = await onRebindCamera(
+                      effectiveSwapA,
+                      effectiveSwapB,
+                      swapIncludeCals,
+                    );
+                    if (res?.ok) {
+                      setSwapFeedback({
+                        tone: 'ok',
+                        message: `Swapped ${res.source_camera_name || 'Camera A'} ↔ ${res.target_camera_name || 'Camera B'} across USB ports${swapIncludeCals ? ' (calibrations swapped)' : ' (calibrations kept on bus)'}.`,
+                      });
+                    } else {
+                      setSwapFeedback({
+                        tone: 'fault',
+                        message:
+                          getLastError?.() ||
+                          'Failed to swap live camera configurations.',
+                      });
+                    }
+                  } catch (err) {
+                    setSwapFeedback({
+                      tone: 'fault',
+                      message:
+                        err instanceof Error
+                          ? err.message
+                          : 'Failed to swap live camera configurations.',
+                    });
+                  } finally {
+                    setSwapBusy(false);
+                  }
+                }}
+              >
+                <span>{swapBusy ? 'Swapping…' : 'Swap Configs'}</span>
+              </button>
+            </div>
+            <div className="rebind-feedback-slot" role="status" aria-live="polite">
+              {swapFeedback && (
+                <span
+                  className={
+                    swapFeedback.tone === 'fault'
+                      ? 'field-hint rebind-feedback-fault'
+                      : 'field-hint rebind-feedback-ok'
+                  }
+                >
+                  {swapFeedback.message}
+                </span>
+              )}
+            </div>
+          </div>
+        </details>
+      )}
+      <div className="rebind-feedback-slot" role="status" aria-live="polite">
+        {rebindFeedback && (
+          <span
+            className={
+              rebindFeedback.tone === 'fault'
+                ? 'field-hint rebind-feedback-fault'
+                : 'field-hint rebind-feedback-ok'
+            }
+          >
+            {rebindFeedback.message}
+          </span>
+        )}
+      </div>
     </section>
   );
 }

@@ -6,14 +6,24 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
+
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #include "core/time.hpp"
 
@@ -25,6 +35,174 @@ inline constexpr double kMaxLatencyOffsetMs = 500.0;
 inline constexpr double kMaxReadoutTimeS = 10.0;
 // Triple-buffered newest-wins mailbox slot count (filling, ready, processing).
 inline constexpr size_t kFrameMailboxSlotCount = 3;
+// Minimum VM page alignment for zero-copy Metal GPU input buffers (16 KiB on
+// Apple Silicon). Runtime allocations align to max(this, OS page size).
+inline constexpr size_t kFramePageAlignmentBytes = 16384u;
+// Packed YUV 4:2:2 (YUYV / UYVY) bytes per pixel and NEON SIMD lane width.
+inline constexpr uint32_t kYuv422BytesPerPixel = 2u;
+inline constexpr uint32_t kNeonYuv422PixelsPerIter = 16u;
+
+inline size_t FramePageAlignmentBytes() noexcept {
+#if defined(_WIN32)
+  return kFramePageAlignmentBytes;
+#else
+  static const size_t kAlignment = []() noexcept -> size_t {
+    const long page = ::sysconf(_SC_PAGESIZE);
+    const size_t os_page =
+        (page > 0) ? static_cast<size_t>(page) : kFramePageAlignmentBytes;
+    return std::max(os_page, kFramePageAlignmentBytes);
+  }();
+  return kAlignment;
+#endif
+}
+
+inline size_t RoundUpToFramePageAlignment(size_t bytes) noexcept {
+  if (bytes == 0u) return 0u;
+  const size_t align = FramePageAlignmentBytes();
+  if (bytes > std::numeric_limits<size_t>::max() - (align - 1u)) {
+    return 0u;
+  }
+  return ((bytes + align - 1u) / align) * align;
+}
+
+// Extracts tightly-packed 8-bit grayscale luma from packed YUV 4:2:2 rows.
+//   - y_first == true:  YUYV (Y0 U0 Y1 V0 ...) -> extracts even bytes.
+//   - y_first == false: UYVY / 2vuy (U0 Y0 V0 Y1 ...) -> extracts odd bytes.
+// Uses ARM NEON vld2q_u8 deinterleaving (16 px/iter) with exact scalar tail.
+inline void ExtractPackedYuv422LumaToGray8(const uint8_t* src, uint32_t width,
+                                           uint32_t height, uint32_t src_stride,
+                                           bool y_first,
+                                           uint8_t* dst) noexcept {
+  if (!src || !dst || width == 0u || height == 0u) return;
+  const uint32_t min_stride = width * kYuv422BytesPerPixel;
+  const uint32_t eff_stride = (src_stride == 0u) ? min_stride : src_stride;
+  if (eff_stride < min_stride) return;
+
+  const size_t y_offset = y_first ? 0u : 1u;
+  for (uint32_t y = 0u; y < height; ++y) {
+    const uint8_t* row = src + static_cast<size_t>(y) * eff_stride;
+    uint8_t* out_row = dst + static_cast<size_t>(y) * width;
+    uint32_t x = 0u;
+#if defined(__ARM_NEON)
+    if (y_first) {
+      for (; x + kNeonYuv422PixelsPerIter <= width;
+           x += kNeonYuv422PixelsPerIter) {
+        const uint8x16x2_t pair =
+            vld2q_u8(row + static_cast<size_t>(x) * kYuv422BytesPerPixel);
+        vst1q_u8(out_row + x, pair.val[0]);
+      }
+    } else {
+      for (; x + kNeonYuv422PixelsPerIter <= width;
+           x += kNeonYuv422PixelsPerIter) {
+        const uint8x16x2_t pair =
+            vld2q_u8(row + static_cast<size_t>(x) * kYuv422BytesPerPixel);
+        vst1q_u8(out_row + x, pair.val[1]);
+      }
+    }
+#endif
+    for (; x < width; ++x) {
+      out_row[x] =
+          row[static_cast<size_t>(x) * kYuv422BytesPerPixel + y_offset];
+    }
+  }
+}
+
+// Page-aligned, page-rounded contiguous byte buffer enabling zero-copy Metal
+// GPU buffer wrapping (`newBufferWithBytesNoCopy`) on Apple Silicon unified
+// memory even for non-page-multiple frame sizes (e.g. 1280x720 = 921,600 B).
+class AlignedByteBuffer {
+ public:
+  AlignedByteBuffer() = default;
+  ~AlignedByteBuffer() { Release(); }
+
+  AlignedByteBuffer(const AlignedByteBuffer&) = delete;
+  AlignedByteBuffer& operator=(const AlignedByteBuffer&) = delete;
+
+  AlignedByteBuffer(AlignedByteBuffer&& other) noexcept
+      : data_(other.data_), size_(other.size_), capacity_(other.capacity_) {
+    other.data_ = nullptr;
+    other.size_ = 0u;
+    other.capacity_ = 0u;
+  }
+
+  AlignedByteBuffer& operator=(AlignedByteBuffer&& other) noexcept {
+    if (this != &other) {
+      Release();
+      data_ = other.data_;
+      size_ = other.size_;
+      capacity_ = other.capacity_;
+      other.data_ = nullptr;
+      other.size_ = 0u;
+      other.capacity_ = 0u;
+    }
+    return *this;
+  }
+
+  void Reserve(size_t min_bytes) {
+    if (min_bytes <= capacity_) return;
+    const size_t align = FramePageAlignmentBytes();
+    const size_t alloc_bytes = RoundUpToFramePageAlignment(min_bytes);
+    if (alloc_bytes == 0u) {
+      throw std::bad_alloc();
+    }
+    uint8_t* next = nullptr;
+#if !defined(_WIN32)
+    void* raw = nullptr;
+    if (::posix_memalign(&raw, align, alloc_bytes) != 0 || raw == nullptr) {
+      throw std::bad_alloc();
+    }
+    next = static_cast<uint8_t*>(raw);
+#else
+    next = static_cast<uint8_t*>(
+        ::operator new(alloc_bytes, std::align_val_t{align}));
+#endif
+    const size_t preserved_size = size_;
+    if (preserved_size > 0u && data_ != nullptr) {
+      std::memcpy(next, data_, preserved_size);
+    }
+    // Zero-initialize trailing bytes in the newly allocated pages so Metal
+    // zero-copy buffers never expose uninitialized memory past logical size_.
+    if (alloc_bytes > preserved_size) {
+      std::memset(next + preserved_size, 0, alloc_bytes - preserved_size);
+    }
+    Release();
+    data_ = next;
+    size_ = preserved_size;
+    capacity_ = alloc_bytes;
+  }
+
+  void Resize(size_t bytes) {
+    if (bytes > capacity_) {
+      Reserve(bytes);
+    }
+    size_ = bytes;
+  }
+
+  void clear() noexcept { size_ = 0u; }
+
+  uint8_t* data() noexcept { return data_; }
+  const uint8_t* data() const noexcept { return data_; }
+  size_t size() const noexcept { return size_; }
+  size_t capacity() const noexcept { return capacity_; }
+  bool empty() const noexcept { return size_ == 0u; }
+
+ private:
+  void Release() noexcept {
+    if (!data_) return;
+#if !defined(_WIN32)
+    std::free(data_);
+#else
+    ::operator delete(data_, std::align_val_t{FramePageAlignmentBytes()});
+#endif
+    data_ = nullptr;
+    size_ = 0u;
+    capacity_ = 0u;
+  }
+
+  uint8_t* data_{nullptr};
+  size_t size_{0u};
+  size_t capacity_{0u};
+};
 
 // Integer BT.601 luma coefficients summing to 256 (0.299 R + 0.587 G + 0.114 B).
 inline constexpr uint32_t kBt601LumaWeightR = 77u;
@@ -230,8 +408,26 @@ class Frame {
     meta_.format = format;
   }
 
+  Frame(uint32_t camera_id, uint64_t session_id, uint64_t sequence_number,
+        int64_t capture_time_ns, uint32_t width, uint32_t height,
+        uint32_t stride, PixelFormat format,
+        std::shared_ptr<AlignedByteBuffer> storage, size_t offset = 0)
+      : aligned_storage_(std::move(storage)), data_offset_(offset) {
+    meta_.camera_id = camera_id;
+    meta_.session_id = session_id;
+    meta_.sequence_number = sequence_number;
+    meta_.capture_time_ns = capture_time_ns;
+    meta_.raw_timestamp_ns = capture_time_ns;
+    meta_.width = width;
+    meta_.height = height;
+    meta_.stride =
+        (stride == 0) ? width * static_cast<uint32_t>(BytesPerPixel(format))
+                      : stride;
+    meta_.format = format;
+  }
+
   static Frame Borrowed(const FrameMetadata& meta, const uint8_t* ptr,
-                        size_t size_bytes) {
+                        size_t size_bytes, size_t backing_bytes = 0u) {
     Frame f;
     f.meta_ = meta;
     if (f.meta_.stride == 0) {
@@ -240,6 +436,7 @@ class Frame {
     }
     f.borrowed_ = ptr;
     f.borrowed_size_ = size_bytes;
+    f.borrowed_backing_bytes_ = backing_bytes;
     return f;
   }
 
@@ -254,14 +451,31 @@ class Frame {
     return f;
   }
 
+  static Frame OwnedAligned(const FrameMetadata& meta,
+                            std::shared_ptr<AlignedByteBuffer> storage,
+                            size_t offset = 0u) {
+    Frame f;
+    f.meta_ = meta;
+    if (f.meta_.stride == 0) {
+      f.meta_.stride =
+          f.meta_.width * static_cast<uint32_t>(BytesPerPixel(f.meta_.format));
+    }
+    f.aligned_storage_ = std::move(storage);
+    f.data_offset_ = offset;
+    return f;
+  }
+
   Frame Clone() const {
     if (!holds_image()) {
       Frame empty;
       empty.meta_ = meta_;
       return empty;
     }
-    std::vector<uint8_t> copy(data(), data() + size());
-    return Owned(meta_, std::move(copy));
+    auto copy = std::make_shared<AlignedByteBuffer>();
+    const size_t n = size();
+    copy->Resize(n);
+    std::memcpy(copy->data(), data(), n);
+    return OwnedAligned(meta_, std::move(copy));
   }
 
   const FrameMetadata& metadata() const noexcept { return meta_; }
@@ -284,6 +498,9 @@ class Frame {
 
   const uint8_t* data() const noexcept {
     if (borrowed_ != nullptr) return borrowed_;
+    if (aligned_storage_ && aligned_storage_->size() > data_offset_) {
+      return aligned_storage_->data() + data_offset_;
+    }
     if (shared_storage_ && shared_storage_->size() > data_offset_) {
       return shared_storage_->data() + data_offset_;
     }
@@ -292,10 +509,24 @@ class Frame {
 
   size_t size() const noexcept {
     if (borrowed_ != nullptr) return borrowed_size_;
+    if (aligned_storage_ && aligned_storage_->size() >= data_offset_) {
+      return aligned_storage_->size() - data_offset_;
+    }
     if (shared_storage_ && shared_storage_->size() >= data_offset_) {
       return shared_storage_->size() - data_offset_;
     }
     return 0;
+  }
+
+  // Returns the page-rounded backing allocation capacity in bytes when backed
+  // by page-aligned storage (or explicitly supplied on Borrowed()), or 0 for
+  // unaligned std::vector storage.
+  size_t backing_bytes() const noexcept {
+    if (borrowed_ != nullptr) return borrowed_backing_bytes_;
+    if (aligned_storage_ && aligned_storage_->capacity() >= data_offset_) {
+      return aligned_storage_->capacity() - data_offset_;
+    }
+    return 0u;
   }
 
   bool holds_image() const noexcept {
@@ -315,19 +546,41 @@ class Frame {
     if (meta_.format == PixelFormat::kGray8 && meta_.stride == meta_.width) {
       return data();
     }
+    scratch.resize(static_cast<size_t>(meta_.width) * meta_.height);
+    ConvertToGray8(scratch.data());
+    return scratch.data();
+  }
+
+  // Overload writing converted grayscale into page-aligned AlignedByteBuffer
+  // scratch so non-Gray8 frames also take the zero-copy Metal GPU path.
+  const uint8_t* AsGray8(AlignedByteBuffer& scratch) const {
+    if (!holds_image()) return nullptr;
+    if (meta_.format == PixelFormat::kGray8 && meta_.stride == meta_.width) {
+      return data();
+    }
+    scratch.Resize(static_cast<size_t>(meta_.width) * meta_.height);
+    ConvertToGray8(scratch.data());
+    return scratch.data();
+  }
+
+ private:
+  void ConvertToGray8(uint8_t* dst_buf) const noexcept {
     const uint32_t w = meta_.width;
     const uint32_t h = meta_.height;
-    scratch.resize(static_cast<size_t>(w) * h);
     const uint8_t* src = data();
+    if (meta_.format == PixelFormat::kYuyv) {
+      ExtractPackedYuv422LumaToGray8(src, w, h, meta_.stride, /*y_first=*/true,
+                                     dst_buf);
+      return;
+    }
     for (uint32_t y = 0; y < h; ++y) {
       const uint8_t* row = src + static_cast<size_t>(y) * meta_.stride;
-      uint8_t* dst = scratch.data() + static_cast<size_t>(y) * w;
+      uint8_t* dst = dst_buf + static_cast<size_t>(y) * w;
       switch (meta_.format) {
         case PixelFormat::kGray8:
           std::memcpy(dst, row, w);
           break;
         case PixelFormat::kYuyv:
-          for (uint32_t x = 0; x < w; ++x) dst[x] = row[x * 2];
           break;
         case PixelFormat::kRgb8:
           for (uint32_t x = 0; x < w; ++x) {
@@ -355,15 +608,15 @@ class Frame {
           break;
       }
     }
-    return scratch.data();
   }
 
- private:
   FrameMetadata meta_{};
   std::shared_ptr<std::vector<uint8_t>> shared_storage_;
+  std::shared_ptr<AlignedByteBuffer> aligned_storage_;
   size_t data_offset_{0};
   const uint8_t* borrowed_{nullptr};
   size_t borrowed_size_{0};
+  size_t borrowed_backing_bytes_{0};
 };
 
 // Computes the effective exposure-midpoint capture timestamp (in host monotonic
@@ -417,11 +670,13 @@ inline int64_t ComputeEffectiveCaptureNs(
 }
 
 // Triple-buffered newest-wins handoff between capture and detector threads.
+// Uses page-aligned, page-rounded AlignedByteBuffer slots so published frames
+// wrap zero-copy on Apple Silicon Metal without staging memcpy.
 class FrameMailbox {
  public:
   FrameMailbox() {
     for (auto& slot : slots_) {
-      slot.storage = std::make_shared<std::vector<uint8_t>>();
+      slot.storage = std::make_shared<AlignedByteBuffer>();
       slot.frame = Frame(0, 0, 0, 0, 0, 0, 0, PixelFormat::kGray8, slot.storage);
     }
   }
@@ -448,16 +703,16 @@ class FrameMailbox {
     const size_t target_cap =
         std::max(bytes, reserved_bytes_.load(std::memory_order_relaxed));
     if (slot.storage.use_count() > 2) {
-      slot.storage = std::make_shared<std::vector<uint8_t>>();
-      if (target_cap > 0) slot.storage->reserve(target_cap);
+      slot.storage = std::make_shared<AlignedByteBuffer>();
+      if (target_cap > 0) slot.storage->Reserve(target_cap);
       slot.frame = Frame(0, 0, 0, 0, 0, 0, 0, PixelFormat::kGray8, slot.storage);
     } else {
       std::atomic_thread_fence(std::memory_order_acquire);
       if (target_cap > slot.storage->capacity()) {
-        slot.storage->reserve(target_cap);
+        slot.storage->Reserve(target_cap);
       }
     }
-    slot.storage->resize(bytes);
+    slot.storage->Resize(bytes);
     std::memcpy(slot.storage->data(), frame.data(), bytes);
     slot.frame.set_metadata(frame.metadata());
     {
@@ -499,7 +754,7 @@ class FrameMailbox {
 
  private:
   struct Slot {
-    std::shared_ptr<std::vector<uint8_t>> storage;
+    std::shared_ptr<AlignedByteBuffer> storage;
     Frame frame;
   };
 

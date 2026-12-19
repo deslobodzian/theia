@@ -25,6 +25,14 @@ cc_library(
 )
 
 cc_library(
+    name = "chassis_velocity_history",
+    hdrs = ["chassis_velocity_history.hpp"],
+    deps = [
+        ":time",
+    ],
+)
+
+cc_library(
     name = "latency_calibrator",
     srcs = ["latency_calibrator.cc"],
     hdrs = ["latency_calibrator.hpp"],
@@ -536,6 +544,7 @@ cc_test(
         ":apriltag_stage",
         ":calibration_session",
         ":camera_runner",
+        ":chassis_velocity_history",
         ":color_blob_stage",
         ":field_layout",
         ":frame",
@@ -567,6 +576,7 @@ cc_test(
         ":blur_capped_exposure",
         ":calibration_session",
         ":camera_runner",
+        ":chassis_velocity_history",
         ":color_blob_stage",
         ":field_layout",
         ":frame",

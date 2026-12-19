@@ -2241,9 +2241,106 @@
   }
 
   .saved-camera {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
     padding: var(--sp-3);
     border-block-start: 1px solid var(--border);
     overflow-wrap: anywhere;
+  }
+
+  .saved-camera-top {
+    gap: var(--sp-2);
+  }
+
+  .saved-camera-rebind-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--sp-2);
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background-color: var(--surface-alt);
+    border: 1px solid var(--border);
+    contain: layout style;
+  }
+
+  .saved-camera-rebind-label {
+    white-space: nowrap;
+    margin-inline-end: 2px;
+  }
+
+  .saved-camera-rebind-select {
+    flex: 1 1 200px;
+    min-inline-size: 0;
+    max-inline-size: 320px;
+    block-size: 30px;
+    padding-block: 2px;
+    font-size: var(--text-sm);
+  }
+
+  .saved-camera-rebind-check {
+    white-space: nowrap;
+  }
+
+  .saved-camera-rebind-btn {
+    min-inline-size: 13ch;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .swap-cameras-body {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+    padding: var(--sp-3);
+    border-block-start: 1px solid var(--border);
+    contain: layout style;
+  }
+
+  .swap-cameras-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: var(--sp-2);
+  }
+
+  .swap-camera-select-group {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    flex: 1 1 190px;
+    min-inline-size: 0;
+    max-inline-size: 300px;
+  }
+
+  .swap-camera-select-group .saved-camera-rebind-select {
+    flex: 0 0 auto;
+    inline-size: 100%;
+    max-inline-size: none;
+    block-size: 30px;
+  }
+
+  .swap-cameras-controls > .saved-camera-rebind-check {
+    min-block-size: 30px;
+    align-items: center;
+  }
+
+  .rebind-feedback-slot {
+    min-block-size: 20px;
+    display: flex;
+    align-items: center;
+    contain: layout style;
+  }
+
+  .rebind-feedback-ok {
+    color: var(--ok);
+    font-weight: 500;
+  }
+
+  .rebind-feedback-fault {
+    color: var(--fault);
+    font-weight: 500;
   }
 
   .saved-camera-meta {
@@ -5245,6 +5342,50 @@
   .field-pose-status-badge {
     min-inline-size: min(calc(16ch + 36px), 100%);
     justify-content: flex-start;
+  }
+
+  .field-fusion-perf-strip {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--sp-2);
+    contain: layout style;
+  }
+
+  .field-fusion-perf-item {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    justify-content: center;
+    gap: 2px;
+    min-inline-size: 0;
+    min-block-size: 44px;
+    padding: 6px 10px;
+    border-radius: var(--radius-sm);
+    background-color: var(--surface-alt);
+    border: 1px solid var(--border);
+    white-space: nowrap;
+    contain: layout style;
+  }
+
+  .field-fusion-perf-label {
+    font-size: var(--text-micro);
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--ink-muted);
+    max-inline-size: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .field-fusion-perf-val {
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--ink);
+    font-variant-numeric: tabular-nums;
+    min-inline-size: 7ch;
+    text-align: start;
+    flex-shrink: 0;
   }
 
   .field-contributing-section {

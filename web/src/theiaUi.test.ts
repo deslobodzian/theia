@@ -25,7 +25,9 @@ import {
 } from './components/Modals';
 import {
   describeSavedCameraConfig,
+  formatShortCameraKey,
   OverviewGrid,
+  pickDefaultRebindTargetKey,
 } from './components/OverviewGrid';
 import {extractRecordingDownloadFilename} from './components/RecordingsView';
 import {
@@ -2601,6 +2603,9 @@ describe('2027 upgrades UI: Blur-Capped AE, Quarantine, CPU/Load, & FMS Stream S
     });
     snap.fusion = {
       ...snap.fusion,
+      fusion_hz: 120.5,
+      fusion_compute_us: 48.0,
+      capture_to_fusion_ms: 4.3,
       contributing_cameras: ['Front_Right'],
       contributing_camera_keys: ['cam-ok'],
       quarantined_cameras: ['Front_Left'],
@@ -2654,6 +2659,11 @@ describe('2027 upgrades UI: Blur-Capped AE, Quarantine, CPU/Load, & FMS Stream S
         }),
       );
       expect(fieldHtml).toContain('Front_Left · Quarantined');
+      expect(fieldHtml).toContain('Fusion Rate');
+      expect(fieldHtml).toContain('120.5 Hz');
+      expect(fieldHtml).toContain('Capture → Fusion');
+      expect(fieldHtml).toContain('4.3 ms');
+      expect(fieldHtml).toContain('48 µs');
       if (!matchView) {
         expect(fieldHtml).toContain('class="row-fault"');
         expect(fieldHtml).toContain('>Quarantined<');
@@ -2684,6 +2694,10 @@ describe('2027 upgrades UI: Blur-Capped AE, Quarantine, CPU/Load, & FMS Stream S
     expect(setupHtml).toContain('18.4%');
     expect(setupHtml).toContain('>1m Load<');
     expect(setupHtml).toContain('1.45');
+    expect(setupHtml).toContain('>Fusion Rate<');
+    expect(setupHtml).toContain('120.5 Hz');
+    expect(setupHtml).toContain('>Capture → Fusion<');
+    expect(setupHtml).toContain('4.3 ms');
     expect(setupHtml).toContain('FMS Match — Video Paused (0 fps)');
     expect(setupHtml).toContain('FMS Match Video');
     expect(setupHtml).toContain('Low-BW (4 fps · 320px)');
@@ -2853,5 +2867,116 @@ describe('2027 upgrades UI: Blur-Capped AE, Quarantine, CPU/Load, & FMS Stream S
     expect(lowBwTuningHtml).toContain('FMS Low-BW (4 fps)');
     expect(lowBwTuningHtml).toContain('5.0 Mbps');
     expect(lowBwTuningHtml).toContain('7.0 Mbps VH-109');
+  });
+
+  it('renders Move Config to Live Bus inside Saved cameras offline drawer and Swap USB Ports drawer in OverviewGrid with Match Lock gating', () => {
+    expect(formatShortCameraKey('cam-short')).toBe('cam-short');
+    expect(formatShortCameraKey('0x21240000af1207601234')).toBe('0x212400…07601234');
+
+    const configuredLive = makeCamera({
+      stable_key: '0x142000001111222233',
+      name: 'Front_Right',
+      persisted_offline: false,
+    });
+    const unconfiguredLive = makeCamera({
+      stable_key: '0x142000009999888877',
+      name: 'Arducam_OV9281_New',
+      persisted_offline: false,
+      extrinsics: null,
+      extrinsics_valid: undefined,
+      calibrations: {},
+      calibrated_for_resolution: false,
+    });
+    const offlineSaved = makeCamera({
+      stable_key: '0x21240000af12076000',
+      name: 'Front_Left',
+      persisted_offline: true,
+      status: 'disconnected',
+    });
+
+    // Defaults rebind target to the first unconfigured live camera; falls back to first live camera when all configured.
+    expect(pickDefaultRebindTargetKey([configuredLive, unconfiguredLive])).toBe(
+      unconfiguredLive.stable_key,
+    );
+    expect(pickDefaultRebindTargetKey([configuredLive])).toBe(configuredLive.stable_key);
+    expect(pickDefaultRebindTargetKey([])).toBe('');
+
+    const store = createVisionStore({initialMode: 'live'});
+    const snap = makeSnapshot({
+      cameras: [configuredLive, unconfiguredLive, offlineSaved],
+    });
+    store.applySnapshot(snap, 1000);
+
+    const unlockedHtml = renderToStaticMarkup(
+      createElement(OverviewGrid, {
+        snapshot: snap,
+        store,
+        disabled: false,
+        onSelectCamera: () => {},
+        onUpdateCameraConfig: async () => {},
+        onIdentifyCamera: async () => {},
+        onRescanCameras: async () => {},
+        onRequestDeleteCamera: () => {},
+        onRebindCamera: async () => null,
+      }),
+    );
+
+    // Offline drawer includes Move Config to Live Bus, Keep calibrations (checked), Move Config button,
+    // and selects the unconfigured live camera by default.
+    expect(unlockedHtml).toContain('Saved cameras · 1 offline');
+    expect(unlockedHtml).toContain('Move Config to Live Bus');
+    expect(unlockedHtml).toContain('Keep calibrations');
+    expect(unlockedHtml).toContain('Move Config');
+    expect(unlockedHtml).toContain(
+      `value="${unconfiguredLive.stable_key}" selected=""`,
+    );
+    const keepCalCheckbox = unlockedHtml.match(/<input[^>]*name="rebind_keep_calibrations"[^>]*>/);
+    expect(keepCalCheckbox?.[0]).toContain('checked=""');
+    expect(keepCalCheckbox?.[0]).not.toContain('disabled=""');
+
+    // Swap USB Ports collapsible drawer renders when >= 2 live cameras are connected
+    expect(unlockedHtml).toContain('Swap USB Ports · 2 live cameras');
+    expect(unlockedHtml).toContain('Camera A');
+    expect(unlockedHtml).toContain('Camera B');
+    expect(unlockedHtml).toContain('Swap calibrations');
+    expect(unlockedHtml).toContain('Swap Configs');
+
+    // Match Lock disables Move Config and Swap Configs controls
+    const lockedHtml = renderToStaticMarkup(
+      createElement(OverviewGrid, {
+        snapshot: {...snap, match_lock: true},
+        store,
+        disabled: true,
+        onSelectCamera: () => {},
+        onUpdateCameraConfig: async () => {},
+        onIdentifyCamera: async () => {},
+        onRescanCameras: async () => {},
+        onRequestDeleteCamera: () => {},
+        onRebindCamera: async () => null,
+      }),
+    );
+    const lockedMoveSelect = lockedHtml.match(/<select[^>]*name="rebind_target_key"[^>]*>/);
+    const lockedSwapSelect = lockedHtml.match(/<select[^>]*name="swap_source_key"[^>]*>/);
+    expect(lockedMoveSelect?.[0]).toContain('disabled=""');
+    expect(lockedSwapSelect?.[0]).toContain('disabled=""');
+    expect(lockedHtml).toContain('Match Lock is ON — unlock to move saved camera configs.');
+    expect(lockedHtml).toContain('Match Lock is ON — unlock to swap live camera USB ports.');
+
+    // With only 1 live camera, Swap USB Ports drawer is omitted while Move Config still renders
+    const oneLiveSnap = makeSnapshot({cameras: [configuredLive, offlineSaved]});
+    const oneLiveHtml = renderToStaticMarkup(
+      createElement(OverviewGrid, {
+        snapshot: oneLiveSnap,
+        store,
+        disabled: false,
+        onSelectCamera: () => {},
+        onUpdateCameraConfig: async () => {},
+        onIdentifyCamera: async () => {},
+        onRescanCameras: async () => {},
+        onRequestDeleteCamera: () => {},
+      }),
+    );
+    expect(oneLiveHtml).toContain('Move Config to Live Bus');
+    expect(oneLiveHtml).not.toContain('Swap USB Ports');
   });
 });

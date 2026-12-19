@@ -28,6 +28,17 @@ struct SourceStopSync {
   bool timed_out{false};
 };
 
+// Fast hot-path snapshot of the attached CameraSource and retired drop counter.
+// Uses leaf lock `holder.ptr_mu` (never held across UVC I/O or Stop()) so slow
+// async SetControls() calls under `holder.mu` never stall frame processing.
+std::shared_ptr<CameraSource> SnapshotSourceForHotPath(
+    CameraRunner::SourceHolder& holder,
+    uint64_t* retired_drops_out = nullptr) {
+  std::lock_guard plk(holder.ptr_mu);
+  if (retired_drops_out) *retired_drops_out = holder.retired_source_drops;
+  return holder.source;
+}
+
 // Must be called while holding `holder.mu`.
 uint64_t CumulativeSourceDropsLocked(const CameraRunner::SourceHolder& holder) {
   return holder.retired_source_drops +
@@ -44,10 +55,15 @@ std::shared_ptr<CameraRunner::SourceHolder> DetachSourceHolderLocked(
     holder.source_active->store(false, std::memory_order_release);
     holder.source_active.reset();
   }
-  if (!holder.source) return nullptr;
-  holder.retired_source_drops += holder.source->dropped_frames();
+  std::shared_ptr<CameraSource> prev;
+  {
+    std::lock_guard plk(holder.ptr_mu);
+    if (!holder.source) return nullptr;
+    holder.retired_source_drops += holder.source->dropped_frames();
+    prev = std::move(holder.source);
+  }
   auto detached = std::make_shared<CameraRunner::SourceHolder>();
-  detached->source = std::move(holder.source);
+  detached->source = std::move(prev);
   return detached;
 }
 
@@ -67,9 +83,16 @@ void StopSourceBounded(const std::shared_ptr<CameraRunner::SourceHolder>& holder
         holder->source_active->store(false, std::memory_order_release);
         holder->source_active.reset();
       }
-      if (holder->source) {
-        holder->source->Stop();
-        holder->retired_source_drops += holder->source->dropped_frames();
+      std::shared_ptr<CameraSource> src_to_stop;
+      {
+        std::lock_guard plk(holder->ptr_mu);
+        src_to_stop = holder->source;
+      }
+      if (src_to_stop) {
+        src_to_stop->Stop();
+        const uint64_t drops = src_to_stop->dropped_frames();
+        std::lock_guard plk(holder->ptr_mu);
+        holder->retired_source_drops += drops;
         holder->source.reset();
       }
       std::lock_guard lk(sync->mu);
@@ -266,6 +289,52 @@ struct CameraRunner::WorkerState : std::enable_shared_from_this<WorkerState> {
   // held across source I/O or other locks).
   std::mutex blur_ae_mu;
   BlurCappedExposureController blur_ae;
+
+  // Single-slot newest-wins coalescing async UVC control worker state (active
+  // while Start() background worker is running). `ctrl_mu` is a leaf mutex
+  // never nested with `source_holder->mu` or `blur_ae_mu`.
+  struct PendingControlRequest {
+    std::weak_ptr<CameraSource> target_source;
+    CameraControls expected_prev_ctrl{};
+    CameraControls next_ctrl{};
+  };
+  std::atomic<bool> async_ctrl_enabled{false};
+  std::mutex ctrl_mu;
+  std::condition_variable ctrl_cv;
+  bool ctrl_stop{false};
+  std::optional<PendingControlRequest> ctrl_pending;
+
+  std::mutex ctrl_done_mu;
+  std::condition_variable ctrl_done_cv;
+  bool ctrl_done{true};
+
+  void ApplyBlurAeControlsWithCas(
+      const std::shared_ptr<CameraSource>& expected_source,
+      const CameraControls& expected_prev_ctrl,
+      const CameraControls& next_ctrl, bool* out_ctrl_applied = nullptr) {
+    bool stale_snapshot = false;
+    {
+      std::lock_guard slk(source_holder->mu);
+      auto* src = source_holder->source.get();
+      if (src && (!expected_source || src == expected_source.get()) &&
+          src->IsConnected()) {
+        if (src->GetControls() == expected_prev_ctrl) {
+          if (!src->SetControls(next_ctrl)) {
+            control_failures.fetch_add(1, std::memory_order_relaxed);
+          }
+          const bool applied = src->controls_applied();
+          controls_applied.store(applied, std::memory_order_relaxed);
+          if (out_ctrl_applied) *out_ctrl_applied = applied;
+        } else {
+          stale_snapshot = true;
+        }
+      }
+    }
+    if (stale_snapshot) {
+      std::lock_guard blk(blur_ae_mu);
+      blur_ae.Reset();
+    }
+  }
 };
 
 CameraRunner::CameraRunner(Config&& config) {
@@ -348,7 +417,19 @@ bool CameraRunner::Start() {
     std::lock_guard dlk(state_->done_mu);
     state_->worker_done = false;
   }
+  {
+    std::lock_guard clk(state_->ctrl_mu);
+    state_->ctrl_stop = false;
+    state_->ctrl_pending.reset();
+  }
+  {
+    std::lock_guard cdlk(state_->ctrl_done_mu);
+    state_->ctrl_done = false;
+  }
+  state_->async_ctrl_enabled.store(true, std::memory_order_release);
   running_.store(true, std::memory_order_release);
+  ctrl_thread_ =
+      std::thread([st = state_]() { ControlWorkerLoop(std::move(st)); });
   worker_thread_ = std::thread([st = state_]() { WorkerLoop(std::move(st)); });
   return true;
 }
@@ -356,6 +437,7 @@ bool CameraRunner::Start() {
 void CameraRunner::Stop(int timeout_ms) {
   std::shared_ptr<WorkerState> st;
   std::thread to_join;
+  std::thread ctrl_to_join;
   int eff_timeout_ms = kDefaultCameraStopTimeoutMs;
   {
     std::lock_guard lk(lifecycle_mu_);
@@ -383,16 +465,25 @@ void CameraRunner::Stop(int timeout_ms) {
       st->stop_requested.store(true, std::memory_order_release);
     }
     st->wake_cv.notify_all();
+    st->async_ctrl_enabled.store(false, std::memory_order_release);
+    {
+      std::lock_guard clk(st->ctrl_mu);
+      st->ctrl_stop = true;
+      st->ctrl_pending.reset();
+    }
+    st->ctrl_cv.notify_all();
     running_.store(false, std::memory_order_release);
     to_join = std::move(worker_thread_);
+    ctrl_to_join = std::move(ctrl_thread_);
   }
 
-  // Join the worker first while source_holder->mu is uncontended so the worker
-  // cannot wedge behind a blocked source->Stop(), then bound-stop the source.
+  // Join the worker & async control threads first while source_holder->mu is
+  // uncontended so neither can wedge behind a blocked source->Stop(), then
+  // bound-stop the source.
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(eff_timeout_ms);
   bool worker_exited = true;
   if (to_join.joinable()) {
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(eff_timeout_ms);
     {
       std::unique_lock dlk(st->done_mu);
       worker_exited =
@@ -404,11 +495,25 @@ void CameraRunner::Stop(int timeout_ms) {
       to_join.detach();
     }
   }
+  bool ctrl_exited = true;
+  if (ctrl_to_join.joinable()) {
+    {
+      std::unique_lock cdlk(st->ctrl_done_mu);
+      ctrl_exited = st->ctrl_done_cv.wait_until(
+          cdlk, deadline, [&]() { return st->ctrl_done; });
+    }
+    if (ctrl_exited) {
+      ctrl_to_join.join();
+    } else {
+      ctrl_to_join.detach();
+    }
+  }
 
   // Stop source with bounded wait; detach only the temporary SourceHolder when
-  // the worker exited cleanly so st->source_holder->mu stays unblocked for
-  // subsequent GetStats()/WithSource()/Stop() calls and retired drops persist.
-  if (worker_exited) {
+  // both worker threads exited cleanly so st->source_holder->mu stays unblocked
+  // for subsequent GetStats()/WithSource()/Stop() calls and retired drops
+  // persist.
+  if (worker_exited && ctrl_exited) {
     std::shared_ptr<SourceHolder> detached;
     {
       std::lock_guard slk(st->source_holder->mu);
@@ -428,6 +533,10 @@ bool CameraRunner::IsRunning() const noexcept {
 
 bool CameraRunner::AttachSource(std::unique_ptr<CameraSource> source,
                                 bool start_if_enabled) {
+  {
+    std::lock_guard clk(state_->ctrl_mu);
+    state_->ctrl_pending.reset();
+  }
   std::shared_ptr<SourceHolder> old_holder;
   {
     std::lock_guard slk(state_->source_holder->mu);
@@ -470,7 +579,10 @@ bool CameraRunner::AttachSource(std::unique_ptr<CameraSource> source,
     std::lock_guard slk(state_->source_holder->mu);
     raced_old = DetachSourceHolderLocked(*state_->source_holder);
     std::shared_ptr<CameraSource> shared_src(std::move(source));
-    state_->source_holder->source = shared_src;
+    {
+      std::lock_guard plk(state_->source_holder->ptr_mu);
+      state_->source_holder->source = shared_src;
+    }
     state_->source_holder->source_active = std::move(active);
     if (start_if_enabled && state_->enabled.load(std::memory_order_acquire)) {
       state_->source_starting.store(true, std::memory_order_release);
@@ -511,6 +623,10 @@ bool CameraRunner::AttachSource(std::unique_ptr<CameraSource> source,
 }
 
 void CameraRunner::DetachSource(int stop_timeout_ms) {
+  {
+    std::lock_guard clk(state_->ctrl_mu);
+    state_->ctrl_pending.reset();
+  }
   std::shared_ptr<SourceHolder> old_holder;
   {
     std::lock_guard slk(state_->source_holder->mu);
@@ -590,6 +706,10 @@ void CameraRunner::SetPipelineCameraName(std::string name) {
 }
 
 void CameraRunner::ResetBlurCappedExposure() {
+  {
+    std::lock_guard clk(state_->ctrl_mu);
+    state_->ctrl_pending.reset();
+  }
   std::lock_guard lk(state_->blur_ae_mu);
   state_->blur_ae.Reset();
 }
@@ -617,6 +737,41 @@ bool CameraRunner::RunStepOnce(int64_t now_ns, CameraRunnerUpdate* out) {
 bool CameraRunner::ProcessPendingFrame(int64_t now_ns,
                                        CameraRunnerUpdate* out) {
   return ProcessPendingFrameImpl(*state_, now_ns, out);
+}
+
+void CameraRunner::ControlWorkerLoop(std::shared_ptr<WorkerState> state) {
+  struct DoneGuard {
+    std::shared_ptr<WorkerState> st;
+    ~DoneGuard() {
+      if (!st) return;
+      {
+        std::lock_guard lk(st->ctrl_done_mu);
+        st->ctrl_done = true;
+      }
+      st->ctrl_done_cv.notify_all();
+    }
+  } done_guard{state};
+
+  if (state->on_worker_start) {
+    state->on_worker_start("camera_ctrl");
+  }
+
+  while (true) {
+    WorkerState::PendingControlRequest req;
+    {
+      std::unique_lock lk(state->ctrl_mu);
+      state->ctrl_cv.wait(lk, [&]() {
+        return state->ctrl_stop || state->ctrl_pending.has_value();
+      });
+      if (state->ctrl_stop) break;
+      req = std::move(*state->ctrl_pending);
+      state->ctrl_pending.reset();
+    }
+    auto target_src = req.target_source.lock();
+    if (!target_src) continue;
+    state->ApplyBlurAeControlsWithCas(target_src, req.expected_prev_ctrl,
+                                      req.next_ctrl);
+  }
 }
 
 void CameraRunner::WorkerLoop(std::shared_ptr<WorkerState> state) {
@@ -673,14 +828,11 @@ bool CameraRunner::RunStepOnceImpl(WorkerState& state, int64_t now_ns,
   }
 
   // Step manual-paced RecordedCameraSource if attached and mailbox is empty.
-  // Release source_holder->mu before DeliverUntil() so synchronous frame or
-  // connection callbacks cannot deadlock by re-entering runner APIs.
+  // Release ptr_mu before DeliverUntil() so synchronous frame or connection
+  // callbacks cannot deadlock by re-entering runner APIs.
   if (!state.mailbox.HasReady()) {
-    std::shared_ptr<CameraSource> src_ref;
-    {
-      std::lock_guard slk(state.source_holder->mu);
-      src_ref = state.source_holder->source;
-    }
+    std::shared_ptr<CameraSource> src_ref =
+        SnapshotSourceForHotPath(*state.source_holder);
     if (auto* rec = dynamic_cast<RecordedCameraSource*>(src_ref.get())) {
       if (rec->IsRunning()) {
         rec->DeliverUntil(now_ns, 1);
@@ -724,14 +876,15 @@ bool CameraRunner::RunStepOnceImpl(WorkerState& state, int64_t now_ns,
     bool ctrl_ok = true;
 
     {
-      std::lock_guard slk(state.source_holder->mu);
-      if (state.source_holder->source) {
+      std::shared_ptr<CameraSource> src =
+          SnapshotSourceForHotPath(*state.source_holder);
+      if (src) {
         has_src = true;
-        src_running = state.source_holder->source->IsRunning();
-        src_connected = state.source_holder->source->IsConnected();
-        is_starting = state.source_holder->source->IsStarting();
-        is_recovering = state.source_holder->source->IsRecovering();
-        ctrl_ok = state.source_holder->source->controls_applied();
+        src_running = src->IsRunning();
+        src_connected = src->IsConnected();
+        is_starting = src->IsStarting();
+        is_recovering = src->IsRecovering();
+        ctrl_ok = src->controls_applied();
       }
     }
 
@@ -907,7 +1060,10 @@ bool CameraRunner::RunStepOnceImpl(WorkerState& state, int64_t now_ns,
           state.awaiting_first_frame.store(true, std::memory_order_release);
           state.last_frame_rx_ns.store(now_ns, std::memory_order_release);
           state.source_starting.store(true, std::memory_order_release);
-          state.source_holder->source = shared_src;
+          {
+            std::lock_guard plk(state.source_holder->ptr_mu);
+            state.source_holder->source = shared_src;
+          }
           state.source_holder->source_active = std::move(active);
         }
       }
@@ -1051,29 +1207,34 @@ bool CameraRunner::ProcessPendingFrameImpl(WorkerState& state, int64_t now_ns,
   bool run_blur_ae = false;
   CameraControls blur_ae_cur_ctrl{};
   ControlCapabilities blur_ae_caps{};
-  {
-    std::lock_guard slk(state.source_holder->mu);
-    src_dropped = CumulativeSourceDropsLocked(*state.source_holder);
-    if (const auto* src = state.source_holder->source.get()) {
-      src_connected = src->IsConnected();
-      src_starting = src->IsStarting();
-      src_recovering = src->IsRecovering();
-      ctrl_applied = src->controls_applied();
-      src_shared_clock = src->shared_clock();
-      neg_fps = src->NegotiatedMode().fps;
-      fault = src->fault();
-      fault_msg = src->fault_message();
-      if (src_connected) {
-        blur_ae_cur_ctrl = src->GetControls();
-        if (blur_ae_cur_ctrl.blur_capped_ae) {
-          blur_ae_caps = src->GetControlCapabilities();
-          run_blur_ae = blur_ae_caps.manual_exposure_supported;
-        }
+  uint64_t retired_drops = 0;
+  std::shared_ptr<CameraSource> src_snap =
+      SnapshotSourceForHotPath(*state.source_holder, &retired_drops);
+  src_dropped =
+      retired_drops + (src_snap ? src_snap->dropped_frames() : 0ULL);
+  if (src_snap) {
+    src_connected = src_snap->IsConnected();
+    src_starting = src_snap->IsStarting();
+    src_recovering = src_snap->IsRecovering();
+    ctrl_applied = src_snap->controls_applied();
+    src_shared_clock = src_snap->shared_clock();
+    neg_fps = src_snap->NegotiatedMode().fps;
+    fault = src_snap->fault();
+    fault_msg = src_snap->fault_message();
+    if (src_connected) {
+      blur_ae_cur_ctrl = src_snap->GetControls();
+      if (blur_ae_cur_ctrl.blur_capped_ae) {
+        blur_ae_caps = src_snap->GetControlCapabilities();
+        run_blur_ae = blur_ae_caps.manual_exposure_supported;
       }
     }
   }
 
   // Run motion-blur-capped auto-exposure off source/config locks (<= 4 Hz).
+  // When Start()'s background worker is active, offload the slow UVC EP0
+  // SetControls() call onto the single-slot coalescing ControlWorkerLoop so
+  // frame processing never stalls; when ProcessPendingFrame() is called
+  // directly without Start(), apply synchronously for deterministic unit tests.
   if (run_blur_ae) {
     std::optional<CameraControls> next_ctrl;
     {
@@ -1082,26 +1243,21 @@ bool CameraRunner::ProcessPendingFrameImpl(WorkerState& state, int64_t now_ns,
                                      &res.tags);
     }
     if (next_ctrl.has_value()) {
-      bool stale_snapshot = false;
-      {
-        std::lock_guard slk(state.source_holder->mu);
-        if (auto* src = state.source_holder->source.get();
-            src && src->IsConnected()) {
-          if (src->GetControls() == blur_ae_cur_ctrl) {
-            if (!src->SetControls(*next_ctrl)) {
-              state.control_failures.fetch_add(1, std::memory_order_relaxed);
-            }
-            ctrl_applied = src->controls_applied();
-            state.controls_applied.store(ctrl_applied,
-                                         std::memory_order_relaxed);
-          } else {
-            stale_snapshot = true;
+      if (state.async_ctrl_enabled.load(std::memory_order_acquire)) {
+        {
+          std::lock_guard clk(state.ctrl_mu);
+          if (!state.ctrl_stop) {
+            state.ctrl_pending = WorkerState::PendingControlRequest{
+                .target_source = src_snap,
+                .expected_prev_ctrl = blur_ae_cur_ctrl,
+                .next_ctrl = *next_ctrl,
+            };
           }
         }
-      }
-      if (stale_snapshot) {
-        std::lock_guard blk(state.blur_ae_mu);
-        state.blur_ae.Reset();
+        state.ctrl_cv.notify_one();
+      } else {
+        state.ApplyBlurAeControlsWithCas(src_snap, blur_ae_cur_ctrl, *next_ctrl,
+                                         &ctrl_applied);
       }
     }
   }

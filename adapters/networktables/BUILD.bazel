@@ -20,6 +20,7 @@ cc_library(
     deps = [
         ":nt4_wire",
         "//adapters:transport",
+        "//core:chassis_velocity_history",
         "//core:fms_state",
         "//core:gyro_history",
         "//core:pipeline",

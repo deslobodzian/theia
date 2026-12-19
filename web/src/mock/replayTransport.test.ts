@@ -1106,6 +1106,9 @@ describe('ReplayVisionTransport sim_robot_pose_topic & sim_pose_active parity', 
     expect(snap.fms_stream_policy).toBe('low_bw');
     expect(snap.fms_stream_mode_active).toBe('none');
     expect(snap.stream_shed_for_fms).toBe(false);
+    expect(snap.fusion.fusion_hz).toBe(0);
+    expect(snap.fusion.fusion_compute_us).toBe(0);
+    expect(snap.fusion.capture_to_fusion_ms).toBe(0);
 
     // Blur-capped AE enforces auto_exposure=false, auto_gain=false, clamps readback <= ceiling, rejects invalid bounds
     const capped = await replay.updateCameraConfig(camKey, {
@@ -1150,7 +1153,12 @@ describe('ReplayVisionTransport sim_robot_pose_topic & sim_pose_active parity', 
 
     const qCleared = await replay.clearCameraQuarantine(camKey);
     expect(qCleared).toEqual({ok: true, stable_key: camKey, quarantined: false});
-    expect((await replay.refreshState()).cameras[0].quarantined).toBe(false);
+    const postSimSnap = await replay.refreshState();
+    expect(postSimSnap.cameras[0].quarantined).toBe(false);
+    expect(postSimSnap.fusion.valid).toBe(true);
+    expect(postSimSnap.fusion.fusion_hz).toBeGreaterThan(0);
+    expect(postSimSnap.fusion.fusion_compute_us).toBeGreaterThan(0);
+    expect(postSimSnap.fusion.capture_to_fusion_ms).toBeGreaterThan(0);
 
     // Spin-test latency calibration: immediate finish with < 20 samples returns ok: false
     const startRes = await replay.startLatencyCalibration(camKey);
@@ -1234,5 +1242,185 @@ describe('ReplayVisionTransport sim_robot_pose_topic & sim_pose_active parity', 
     await expect(
       replay.importConfig({...exported, fms_stream_policy: 'invalid_mode'}),
     ).rejects.toMatchObject({name: 'TransportError', status: 400});
+  });
+
+  it('supports offline->live rebind (with and without calibrations), live<->live swap, and fail-closed validation in Replay', async () => {
+    const replay = new ReplayVisionTransport();
+    const initial = await replay.refreshState();
+    expect(initial.cameras.length).toBeGreaterThanOrEqual(2);
+    const liveAKey = initial.cameras[0].stable_key;
+    const liveBKey = initial.cameras[1].stable_key;
+    const liveAUsbPort = initial.cameras[0].usb_port;
+    const liveBUsbPort = initial.cameras[1].usb_port;
+
+    // Seed distinct latency offsets & extrinsics on live A and live B
+    await replay.updateCameraConfig(liveAKey, {
+      name: 'Front_Left',
+      latency_offset_ms: 12.5,
+      extrinsics: {x_m: 0.31, y_m: 0.19, z_m: 0.42, roll_deg: 0, pitch_deg: -15, yaw_deg: 10},
+    });
+    await replay.updateCameraConfig(liveBKey, {
+      name: 'Front_Right',
+      latency_offset_ms: 21.0,
+      extrinsics: {x_m: 0.31, y_m: -0.19, z_m: 0.42, roll_deg: 0, pitch_deg: -15, yaw_deg: -10},
+    });
+
+    // Inject two persisted offline saved cameras into Replay state
+    const internal = replay as unknown as {
+      cams: Array<{state: typeof initial.cameras[0]}>;
+    };
+    const cloneCam = (src: typeof initial.cameras[0], overrides: Partial<typeof initial.cameras[0]>) => ({
+      ...src,
+      requested_mode: {...src.requested_mode},
+      negotiated_mode: {...src.negotiated_mode},
+      requested_controls: {...src.requested_controls},
+      actual_controls: {...src.actual_controls},
+      detector: {...src.detector},
+      stream: {...src.stream},
+      extrinsics: src.extrinsics ? {...src.extrinsics} : null,
+      calibrations: Object.fromEntries(
+        Object.entries(src.calibrations).map(([k, v]) => [k, {...v}]),
+      ),
+      ...overrides,
+    });
+
+    const offlineKeepKey = 'offline-usb-old-1';
+    const offlineNoCalKey = 'offline-usb-old-2';
+    const baseTemplate = internal.cams[0];
+    internal.cams.push(
+      {
+        ...baseTemplate,
+        state: cloneCam(baseTemplate.state, {
+          stable_key: offlineKeepKey,
+          usb_port: 'usb-old-1',
+          name: 'Saved_Port_Moved',
+          persisted_offline: true,
+          status: 'disconnected',
+          latency_offset_ms: 33.5,
+          extrinsics: {
+            x_m: -0.25,
+            y_m: 0.15,
+            z_m: 0.55,
+            roll_deg: 1,
+            pitch_deg: -12,
+            yaw_deg: 180,
+            roll_rad: Math.PI / 180,
+            pitch_rad: (-12 * Math.PI) / 180,
+            yaw_rad: Math.PI,
+          },
+          calibrations: {
+            '1280x720': {
+              ...baseTemplate.state.calibrations['1280x720'],
+              fx: 912.3,
+              fy: 913.4,
+            },
+          },
+        }),
+      },
+      {
+        ...baseTemplate,
+        state: cloneCam(baseTemplate.state, {
+          stable_key: offlineNoCalKey,
+          usb_port: 'usb-old-2',
+          name: 'Saved_Spare_Lens',
+          persisted_offline: true,
+          status: 'disconnected',
+          latency_offset_ms: 7.0,
+          extrinsics: {
+            x_m: 0.12,
+            y_m: 0.05,
+            z_m: 0.60,
+            roll_deg: 0,
+            pitch_deg: -8,
+            yaw_deg: 0,
+            roll_rad: 0,
+            pitch_rad: (-8 * Math.PI) / 180,
+            yaw_rad: 0,
+          },
+          calibrations: {
+            '1280x720': {
+              ...baseTemplate.state.calibrations['1280x720'],
+              fx: 777.0,
+              fy: 777.0,
+            },
+          },
+        }),
+      },
+    );
+
+    // Fail-closed validation checks: Match Lock 423, self-target 400, offline target 400, unknown 404
+    await replay.setMatchLock(true);
+    await expect(replay.rebindCamera(offlineKeepKey, liveAKey, true)).rejects.toMatchObject({
+      status: 423,
+      locked: true,
+    });
+    await replay.setMatchLock(false);
+
+    await expect(replay.rebindCamera(liveAKey, liveAKey, true)).rejects.toMatchObject({status: 400});
+    await expect(replay.rebindCamera(liveAKey, offlineKeepKey, true)).rejects.toMatchObject({status: 400});
+    await expect(replay.rebindCamera(liveAKey, '', true)).rejects.toMatchObject({status: 400});
+    await expect(replay.rebindCamera('missing-key', liveAKey, true)).rejects.toMatchObject({status: 404});
+    await expect(replay.rebindCamera(liveAKey, 'missing-key', true)).rejects.toMatchObject({status: 404});
+
+    // Mode A (include_calibrations: true): offline config moves onto liveAKey, old offline key removed
+    const movedKeep = await replay.rebindCamera(offlineKeepKey, liveAKey, true);
+    expect(movedKeep).toEqual({
+      ok: true,
+      action: 'moved',
+      source_stable_key: offlineKeepKey,
+      target_stable_key: liveAKey,
+      camera_name: 'Saved_Port_Moved',
+      calibrations_copied: 1,
+    });
+    const afterKeep = await replay.refreshState();
+    expect(afterKeep.cameras.some((c) => c.stable_key === offlineKeepKey)).toBe(false);
+    const liveAAfterKeep = afterKeep.cameras.find((c) => c.stable_key === liveAKey)!;
+    expect(liveAAfterKeep.usb_port).toBe(liveAUsbPort);
+    expect(liveAAfterKeep.name).toBe('Saved_Port_Moved');
+    expect(liveAAfterKeep.latency_offset_ms).toBeCloseTo(33.5);
+    expect(liveAAfterKeep.extrinsics?.x_m).toBeCloseTo(-0.25);
+    expect(liveAAfterKeep.calibrations['1280x720']?.fx).toBeCloseTo(912.3);
+
+    // Mode A (include_calibrations: false): target keeps its existing calibration (fx 912.3)
+    const movedNoCal = await replay.rebindCamera(offlineNoCalKey, liveAKey, false);
+    expect(movedNoCal).toEqual({
+      ok: true,
+      action: 'moved',
+      source_stable_key: offlineNoCalKey,
+      target_stable_key: liveAKey,
+      camera_name: 'Saved_Spare_Lens',
+      calibrations_copied: 0,
+    });
+    const afterNoCal = await replay.refreshState();
+    expect(afterNoCal.cameras.some((c) => c.stable_key === offlineNoCalKey)).toBe(false);
+    const liveAAfterNoCal = afterNoCal.cameras.find((c) => c.stable_key === liveAKey)!;
+    expect(liveAAfterNoCal.name).toBe('Saved_Spare_Lens');
+    expect(liveAAfterNoCal.latency_offset_ms).toBeCloseTo(7.0);
+    expect(liveAAfterNoCal.calibrations['1280x720']?.fx).toBeCloseTo(912.3);
+
+    // Mode B (live <-> live swap): physical bus IDs stay fixed while names, transforms, & calibrations swap
+    const fxBeforeA = liveAAfterNoCal.calibrations['1280x720']?.fx;
+    const fxBeforeB = afterNoCal.cameras.find((c) => c.stable_key === liveBKey)!.calibrations['1280x720']?.fx;
+    const swapped = await replay.rebindCamera(liveAKey, liveBKey, true);
+    expect(swapped).toEqual({
+      ok: true,
+      action: 'swapped',
+      source_stable_key: liveAKey,
+      target_stable_key: liveBKey,
+      source_camera_name: 'Front_Right',
+      target_camera_name: 'Saved_Spare_Lens',
+      calibrations_swapped: true,
+    });
+    const afterSwap = await replay.refreshState();
+    const swappedA = afterSwap.cameras.find((c) => c.stable_key === liveAKey)!;
+    const swappedB = afterSwap.cameras.find((c) => c.stable_key === liveBKey)!;
+    expect(swappedA.usb_port).toBe(liveAUsbPort);
+    expect(swappedB.usb_port).toBe(liveBUsbPort);
+    expect(swappedA.name).toBe('Front_Right');
+    expect(swappedB.name).toBe('Saved_Spare_Lens');
+    expect(swappedA.latency_offset_ms).toBeCloseTo(21.0);
+    expect(swappedB.latency_offset_ms).toBeCloseTo(7.0);
+    expect(swappedA.calibrations['1280x720']?.fx).toBeCloseTo(fxBeforeB);
+    expect(swappedB.calibrations['1280x720']?.fx).toBeCloseTo(fxBeforeA);
   });
 });
