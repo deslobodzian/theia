@@ -8219,5 +8219,211 @@ TEST(PerfOverhaulCoreTest,
   EXPECT_EQ(concurrent_buf.size(), 32u);
 }
 
+TEST(AprilTagMultiTagOutlierTest,
+     SystematicSigmaFloorPreventsFalseSingleTagDropsAndMarksRealOutliers) {
+  static_assert(kCornerSystematicSigmaPx == 0.45);
+  static_assert(kMaxEffectiveCornerSigmaFloorPx == 0.80);
+
+  EXPECT_DOUBLE_EQ(EffectiveCornerSystematicSigmaPx(0.0), 0.45);
+  EXPECT_DOUBLE_EQ(EffectiveCornerSystematicSigmaPx(-1.0), 0.45);
+  EXPECT_DOUBLE_EQ(
+      EffectiveCornerSystematicSigmaPx(std::numeric_limits<double>::quiet_NaN()),
+      0.45);
+  EXPECT_DOUBLE_EQ(
+      EffectiveCornerSystematicSigmaPx(std::numeric_limits<double>::infinity()),
+      0.45);
+  EXPECT_DOUBLE_EQ(EffectiveCornerSystematicSigmaPx(0.25), 0.45);
+  EXPECT_DOUBLE_EQ(EffectiveCornerSystematicSigmaPx(0.58), 0.58);
+  EXPECT_DOUBLE_EQ(EffectiveCornerSystematicSigmaPx(1.25), 0.80);
+
+  // Build field layout matching real Tag 25 & 26 spacing (0.3556 m = 14 in)
+  // plus Tag 27 for a 3-tag outlier check.
+  FieldLayout layout;
+  layout.length_m = 16.54;
+  layout.width_m = 8.07;
+  auto add_wall_tag = [&](int32_t id, double x_m, double y_m, double z_m) {
+    FieldTag ft;
+    ft.id = id;
+    ft.tag_size_m = 0.1651;
+    // Tag facing -X (normal pointing back toward robot at smaller X).
+    ft.wpi_pose.x_m = x_m;
+    ft.wpi_pose.y_m = y_m;
+    ft.wpi_pose.z_m = z_m;
+    ft.wpi_pose.qw = 0.0;
+    ft.wpi_pose.qx = 0.0;
+    ft.wpi_pose.qy = 0.0;
+    ft.wpi_pose.qz = 1.0;
+    // Construct WPILib -> AprilTag optical frame T_field_tag_at matching
+    // FieldLayout convention (tag Z out of face = -X field, tag X right = +Y,
+    // tag Y down = -Z).
+    ft.T_field_tag_at.t = {x_m, y_m, z_m};
+    ft.T_field_tag_at.R = {
+        0.0, 0.0, -1.0,
+        1.0, 0.0,  0.0,
+        0.0, -1.0, 0.0,
+    };
+    layout.tags.push_back(ft);
+    layout.solver_layout.add_tag(id, ft.T_field_tag_at, ft.tag_size_m);
+  };
+  add_wall_tag(25, 4.0, 4.0000, 1.12);
+  add_wall_tag(26, 4.0, 4.3556, 1.12);
+  add_wall_tag(27, 4.0, 3.6444, 1.12);
+
+  const auto cam = gpu_apriltags::CameraModel::make_pinhole(
+      800.0, 800.0, 640.0, 360.0, 1280, 720);
+  CameraExtrinsics ext{};
+  ext.x_m = 0.25;
+  ext.y_m = -0.15;
+  ext.z_m = 0.45;
+  ext.roll_rad = 0.0;
+  ext.pitch_rad = -0.25;  // Pitched slightly up toward wall tags.
+  ext.yaw_rad = 0.0;
+
+  // True robot pose on the field floor facing +X toward the wall tags.
+  gpu_apriltags::SE3 T_field_robot = gpu_apriltags::SE3::identity();
+  T_field_robot.t = {1.8, 4.15, 0.0};
+  const gpu_apriltags::SE3 T_robot_cam = ext.ToRobotFromCamera();
+  const gpu_apriltags::SE3 T_cam_field =
+      T_field_robot.compose(T_robot_cam).inverse();
+
+  auto make_projected_tag = [&](int32_t id, double shift_u_px,
+                                double shift_v_px, double gpu_sigma_px) {
+    const FieldTag* ft = layout.FindTag(id);
+    EXPECT_NE(ft, nullptr);
+    const auto local = gpu_apriltags::tag_object_corners(ft->tag_size_m);
+    TagDetection td;
+    td.tag_id = id;
+    td.family = "tag36h11";
+    td.hamming = 0;
+    td.decision_margin = 100.0;
+    const double var = gpu_sigma_px * gpu_sigma_px;
+    double cx = 0.0, cy = 0.0;
+    for (size_t c = 0; c < 4; ++c) {
+      const auto p_field = ft->T_field_tag_at.transform_point(local[c]);
+      const auto p_cam = T_cam_field.transform_point(p_field);
+      const auto pr = cam.project(p_cam);
+      EXPECT_TRUE(pr.valid);
+      td.corners_px[c] = {pr.u + shift_u_px, pr.v + shift_v_px};
+      td.corner_cov[c] = {var, 0.0, var};
+      cx += td.corners_px[c][0];
+      cy += td.corners_px[c][1];
+    }
+    td.center_px = {cx * 0.25, cy * 0.25};
+    td.has_corner_cov = true;
+    return td;
+  };
+
+  class SyntheticTagsBackend final : public DetectorBackend {
+   public:
+    std::string name() const override { return "gpu-metal-dense"; }
+    bool is_gpu() const override { return true; }
+    void UpdateSettings(const DetectorSettings&) override {}
+    BackendDetectionOutput Detect(
+        const uint8_t*, uint32_t, uint32_t, uint32_t,
+        const gpu_apriltags::CameraModel&) override {
+      BackendDetectionOutput out;
+      out.tags = next_tags;
+      return out;
+    }
+    std::vector<TagDetection> next_tags;
+  };
+
+  auto backend = std::make_shared<SyntheticTagsBackend>();
+  PipelineConfig pcfg;
+  pcfg.camera_model = cam;
+  pcfg.extrinsics = ext;
+  pcfg.layout = layout;
+  pcfg.calibrated = true;
+  pcfg.calibration_reproj_error_px = 0.55;  // Fair calibration RMS
+  VisionPipeline pipeline(pcfg, backend);
+
+  FrameMetadata fm;
+  fm.width = 1280;
+  fm.height = 720;
+  fm.stride = 1280;
+  fm.format = PixelFormat::kGray8;
+  fm.sequence_number = 1;
+  fm.capture_time_ns = 1'000'000'000LL;
+  const Frame frame =
+      Frame::Owned(fm, std::vector<uint8_t>(1280u * 720u, 128u));
+
+  // 1. Two valid tags (25 & 26) with tight 0.04 px GPU Fisher covariance and
+  //    0.50 px realistic lens-edge / field-tolerance systematic shift -> MUST
+  //    stay "multi_tag" with 0 rejected tags (default floor 0.45 px AND Fair
+  //    calibration floor 0.55 px).
+  for (double cal_rms : {0.0, 0.55}) {
+    pipeline.UpdateCalibration(cam, true, cal_rms);
+    backend->next_tags = {
+        make_projected_tag(25, 0.0, 0.0, 0.04),
+        make_projected_tag(26, 0.50, 0.0, 0.04),
+    };
+    const FrameResult res = pipeline.ProcessFrame(frame);
+    ASSERT_TRUE(res.success) << res.error_message;
+    ASSERT_TRUE(res.pose.valid) << res.error_message;
+    EXPECT_EQ(res.pose_trust, "multi_tag") << "cal_rms=" << cal_rms;
+    EXPECT_EQ(res.pose.tag_count, 2u) << "cal_rms=" << cal_rms;
+    EXPECT_EQ(res.pose.rejected_tag_count, 0u) << "cal_rms=" << cal_rms;
+    ASSERT_EQ(res.tags.size(), 2u);
+    EXPECT_TRUE(res.tags[0].valid);
+    EXPECT_TRUE(res.tags[1].valid);
+  }
+
+  // 2. Genuinely corrupted 2nd tag (shifted 15 px) -> MUST still be rejected
+  //    and marked valid == false, reject_reason == "multi_tag_outlier".
+  pipeline.UpdateCalibration(cam, true, 0.55);
+  backend->next_tags = {
+      make_projected_tag(25, 0.0, 0.0, 0.04),
+      make_projected_tag(26, 15.0, 0.0, 0.04),
+  };
+  {
+    const FrameResult res = pipeline.ProcessFrame(frame);
+    ASSERT_TRUE(res.success) << res.error_message;
+    ASSERT_TRUE(res.pose.valid) << res.error_message;
+    EXPECT_EQ(res.pose.tag_count, 1u);
+    EXPECT_EQ(res.pose.rejected_tag_count, 1u);
+    ASSERT_EQ(res.tags.size(), 2u);
+    int valid_cnt = 0;
+    int outlier_cnt = 0;
+    for (const auto& t : res.tags) {
+      if (t.valid) {
+        ++valid_cnt;
+        EXPECT_TRUE(t.reject_reason.empty());
+      } else {
+        ++outlier_cnt;
+        EXPECT_EQ(t.reject_reason, "multi_tag_outlier");
+      }
+    }
+    EXPECT_EQ(valid_cnt, 1);
+    EXPECT_EQ(outlier_cnt, 1);
+  }
+
+  // 3. 3 tags (25 & 26 clean, 27 shifted 15 px) -> solver keeps 25 & 26
+  //    (pose_trust == "multi_tag", tag_count == 2) and marks Tag 27 specifically
+  //    as multi_tag_outlier!
+  backend->next_tags = {
+      make_projected_tag(25, 0.0, 0.0, 0.04),
+      make_projected_tag(26, 0.20, 0.0, 0.04),
+      make_projected_tag(27, 15.0, -8.0, 0.04),
+  };
+  {
+    const FrameResult res = pipeline.ProcessFrame(frame);
+    ASSERT_TRUE(res.success) << res.error_message;
+    ASSERT_TRUE(res.pose.valid) << res.error_message;
+    EXPECT_EQ(res.pose_trust, "multi_tag");
+    EXPECT_EQ(res.pose.tag_count, 2u);
+    EXPECT_EQ(res.pose.rejected_tag_count, 1u);
+    ASSERT_EQ(res.tags.size(), 3u);
+    for (const auto& t : res.tags) {
+      if (t.tag_id == 27) {
+        EXPECT_FALSE(t.valid);
+        EXPECT_EQ(t.reject_reason, "multi_tag_outlier");
+      } else {
+        EXPECT_TRUE(t.valid) << "tag_id=" << t.tag_id;
+        EXPECT_TRUE(t.reject_reason.empty());
+      }
+    }
+  }
+}
+
 }  // namespace
 }  // namespace vision

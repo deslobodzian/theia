@@ -29,6 +29,7 @@ struct StageContext {
   const gpu_apriltags::ImuPrior* imu_prior{nullptr};
   const gpu_apriltags::RollingShutterMotion* rolling_shutter{nullptr};
   bool calibrated{false};
+  double calibration_reproj_error_px{0.0};
   int64_t effective_capture_ns{0};
   const PipelineConfig* pipeline_config{nullptr};
 };

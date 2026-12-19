@@ -3450,6 +3450,8 @@ bool VisionServer::Start() {
       pcfg.extrinsics = ccfg.extrinsics;
       pcfg.layout = layout_;
       pcfg.calibrated = slot->calibrated_for_resolution;
+      pcfg.calibration_reproj_error_px =
+          active_cal ? active_cal->reproj_error_px : 0.0;
       pcfg.latency_offset_ms = ccfg.latency_offset_ms;
 
       CameraSourceConfig scfg;
@@ -3625,6 +3627,8 @@ bool VisionServer::Start() {
       pcfg.extrinsics = ccfg.extrinsics;
       pcfg.layout = layout_;
       pcfg.calibrated = slot->calibrated_for_resolution;
+      pcfg.calibration_reproj_error_px =
+          active_cal ? active_cal->reproj_error_px : 0.0;
       pcfg.latency_offset_ms = ccfg.latency_offset_ms;
       if (seeded) {
         pcfg.max_tag_range_m = seeded->max_tag_range_m;
@@ -3892,6 +3896,8 @@ bool VisionServer::Start() {
       pcfg.extrinsics = ccfg.extrinsics;
       pcfg.layout = layout_;
       pcfg.calibrated = slot->calibrated_for_resolution;
+      pcfg.calibration_reproj_error_px =
+          active_cal ? active_cal->reproj_error_px : 0.0;
       pcfg.latency_offset_ms = ccfg.latency_offset_ms;
       slot->runner = CreateCameraRunnerForSlot(
           slot, std::move(pcfg), nullptr, ccfg.enabled);
@@ -3950,6 +3956,8 @@ bool VisionServer::Start() {
       pcfg.extrinsics = pentry.extrinsics;
       pcfg.layout = layout_;
       pcfg.calibrated = slot->calibrated_for_resolution;
+      pcfg.calibration_reproj_error_px =
+          active_cal ? active_cal->reproj_error_px : 0.0;
       pcfg.latency_offset_ms = pentry.latency_offset_ms;
       slot->runner = CreateCameraRunnerForSlot(
           slot, std::move(pcfg), nullptr, false);
@@ -4046,6 +4054,8 @@ bool VisionServer::Start() {
       pcfg.extrinsics = ccfg.extrinsics;
       pcfg.layout = layout_;
       pcfg.calibrated = slot->calibrated_for_resolution;
+      pcfg.calibration_reproj_error_px =
+          active_cal ? active_cal->reproj_error_px : 0.0;
       pcfg.latency_offset_ms = ccfg.latency_offset_ms;
       pcfg.max_tag_range_m = sc.max_tag_range_m;
       pcfg.max_reproj_error_px = sc.max_reproj_error_px;
@@ -4645,6 +4655,8 @@ void VisionServer::RescanLiveCameras(bool force_reopen) {
     pcfg.extrinsics = ccfg.extrinsics;
     pcfg.layout = layout_copy;
     pcfg.calibrated = slot->calibrated_for_resolution;
+    pcfg.calibration_reproj_error_px =
+        active_cal ? active_cal->reproj_error_px : 0.0;
     pcfg.latency_offset_ms = ccfg.latency_offset_ms;
     slot->runner = CreateCameraRunnerForSlot(
         slot, std::move(pcfg), nullptr, ccfg.enabled);
@@ -5245,6 +5257,7 @@ void VisionServer::SyncCameraCalibrationState(CameraSlot* cam,
   }
   gpu_apriltags::CameraModel active_model;
   bool is_cal = false;
+  double cal_reproj_error_px = 0.0;
   uint32_t w = hint_w, h = hint_h;
   {
     std::lock_guard lk(cam->mu);
@@ -5252,6 +5265,7 @@ void VisionServer::SyncCameraCalibrationState(CameraSlot* cam,
     if (h == 0) h = mode.height > 0 ? mode.height : cam->config.requested_mode.height;
     const auto* cal = cam->config.FindUsableCalibration(w, h);
     is_cal = (cal != nullptr);
+    cal_reproj_error_px = is_cal ? cal->reproj_error_px : 0.0;
     cam->calibrated_for_resolution = is_cal;
     cam->last_cal_check_w = w;
     cam->last_cal_check_h = h;
@@ -5264,7 +5278,7 @@ void VisionServer::SyncCameraCalibrationState(CameraSlot* cam,
       }
     });
     if (auto pipe = cam->runner->pipeline()) {
-      pipe->UpdateCalibration(active_model, is_cal);
+      pipe->UpdateCalibration(active_model, is_cal, cal_reproj_error_px);
     }
   }
 }
@@ -5465,8 +5479,10 @@ void VisionServer::FusionAndNtLoop() {
                                                 : cam->config.requested_mode.height;
         if (const auto* cal = cam->config.FindUsableCalibration(mw, mh)) {
           in.camera_model = cal->camera_model;
+          in.calibration_reproj_error_px = cal->reproj_error_px;
         } else {
           in.camera_model = DefaultCameraModelForSize(mw, mh);
+          in.calibration_reproj_error_px = 0.0;
         }
         if (!demo_truth.has_value() && cam->latest_truth.has_value()) {
           demo_truth = cam->latest_truth;

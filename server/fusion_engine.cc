@@ -1206,6 +1206,10 @@ FusionSnapshot ComputeMultiCameraFusion(
       meta.input = &in;
       meta.T_robot_cam_eff = T_robot_cam_eff;
 
+      const double sys_sigma_px = vision::EffectiveCornerSystematicSigmaPx(
+          in.calibration_reproj_error_px);
+      const double sys_var_px2 = sys_sigma_px * sys_sigma_px;
+
       for (const auto& t : in.result.tags) {
         if (!t.valid) continue;
         if (!IsFiniteCorners(t.corners_px)) continue;
@@ -1217,16 +1221,17 @@ FusionSnapshot ComputeMultiCameraFusion(
         obs.tag_size_m = ftag->tag_size_m;
         obs.corners = t.corners_px;
         if (t.has_corner_cov && IsValidCornerCov(t.corner_cov)) {
-          // Add subpixel quantization + lens systematic corner variance in
-          // quadrature, matching core/backends/apriltag_stage.cc.
+          // Add calibration-RMS-informed lens + field-tag systematic corner
+          // variance in quadrature, matching core/backends/apriltag_stage.cc.
           auto cov = t.corner_cov;
           for (auto& c : cov) {
-            c[0] += kCornerSystematicVarPx2;
-            c[2] += kCornerSystematicVarPx2;
+            c[0] += sys_var_px2;
+            c[2] += sys_var_px2;
           }
           obs.set_corner_covariances(cov);
         } else {
-          obs.set_isotropic_sigma(vision::kDefaultCornerSigmaPx);
+          obs.set_isotropic_sigma(
+              std::max(vision::kDefaultCornerSigmaPx, sys_sigma_px));
         }
         obs.decision_margin = t.decision_margin;
         obs.hamming = t.hamming;

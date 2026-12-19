@@ -615,7 +615,7 @@ TEST(FusionEngineUnitTest,
                                 cap_ns),
     };
     // Ultra-tight raw detector corner covariance (0.005 px sigma -> 2.5e-5 px^2)
-    // to prove kCornerSystematicVarPx2 (0.15^2 = 0.0225 px^2) is added.
+    // to prove vision::kCornerSystematicVarPx2 (0.45^2 = 0.2025 px^2) is added.
     constexpr double kTinyRawVarPx2 = 2.5e-5;
     for (auto& in : ins) {
       in.mount_translation_std_m = mount_trans_m;
@@ -638,9 +638,10 @@ TEST(FusionEngineUnitTest,
       ins_zero_mount, layout, kTestThresholdM, kTestThresholdDeg, nullptr,
       vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
   ASSERT_TRUE(f_zero_mount.valid);
-  // Without kCornerSystematicVarPx2 (at 0.005 px raw sigma), lateral y_std_m
-  // at 6 m range collapses to the 0.015 m clamp (~0.0026 m unclamped); with
-  // 0.15 px systematic sigma added in quadrature, y_std_m is ~0.08 m.
+  // Without vision::kCornerSystematicVarPx2 (at 0.005 px raw sigma), lateral
+  // y_std_m at 6 m range collapses to the 0.015 m clamp (~0.0026 m unclamped);
+  // with 0.45 px systematic sigma added in quadrature, y_std_m is well above
+  // 0.05 m.
   EXPECT_GT(f_zero_mount.y_std_m, 0.05);
 
   // Non-zero mount uncertainty must propagate into x_std_m, y_std_m, yaw_std_rad
@@ -664,6 +665,104 @@ TEST(FusionEngineUnitTest,
             std::hypot(f_zero_mount.y_std_m, kMinExpectedMountXyStdM));
   EXPECT_GT(f_with_mount.yaw_std_rad,
             std::hypot(f_zero_mount.yaw_std_rad, kMinExpectedMountYawStdRad));
+}
+
+TEST(FusionEngineUnitTest,
+     JointSolveRetainsRealisticLensEdgeTagsAndRejectsCorruptedOutlier) {
+  // Wall at ~3.0 m range (realistic FRC scoring/reef distance) where posterior
+  // uncertainty sits above the 0.015 m floor and a 0.50 px edge distortion
+  // stays well within the 0.45 px / cal-RMS systematic floor (chi2 ~ 5 << 25),
+  // whereas under the legacy 0.15 px floor it triggered false outlier rejection
+  // (chi2 ~ 42 > 25).
+  const FieldLayout layout =
+      MakeWallLayout(5.0, {{0.0, 3.6, 0.90}, {0.0, 4.4, 1.05}});
+  const auto cam_model = MakeTestCameraModel();
+  const auto ext0 =
+      CameraExtrinsics::FromXyzYprDeg(0.20, 0.18, 0.45, 2.0, -2.0, 0.0);
+  const auto ext1 =
+      CameraExtrinsics::FromXyzYprDeg(0.20, -0.18, 0.45, -2.0, -2.0, 0.0);
+
+  const int64_t cap_ns = kBaseTimeNs - 10LL * vision::kNsPerMs;
+  const auto T_robot = MakeFieldRobotPose(2.0, 4.0, 0.0);
+
+  auto make_inputs = [&](double tag_shift_px, double cal_rms_px) {
+    std::vector<PerCameraFusionInput> ins = {
+        MakeRenderedCameraInput(0, "k0", "cam-0", layout, cam_model, ext0,
+                                T_robot, cap_ns),
+        MakeRenderedCameraInput(1, "k1", "cam-1", layout, cam_model, ext1,
+                                T_robot, cap_ns),
+    };
+    // Realistic tight GPU corner covariance (0.04 px sigma -> 0.0016 px^2).
+    constexpr double kGpuCornerVarPx2 = 0.04 * 0.04;
+    for (auto& in : ins) {
+      in.calibration_reproj_error_px = cal_rms_px;
+      in.mount_translation_std_m = 0.0;
+      in.mount_angle_std_rad = 0.0;
+      for (auto& td : in.result.tags) {
+        td.has_corner_cov = true;
+        for (auto& c : td.corner_cov) {
+          c = {kGpuCornerVarPx2, 0.0, kGpuCornerVarPx2};
+        }
+      }
+    }
+    // Perturb the 2nd tag on camera 0 to simulate either realistic 0.50 px
+    // lens-edge distortion or a 15 px corrupted outlier.
+    if (tag_shift_px != 0.0 && ins[0].result.tags.size() >= 2u) {
+      for (auto& corner : ins[0].result.tags[1].corners_px) {
+        corner[0] += tag_shift_px;
+      }
+    }
+    return ins;
+  };
+
+  auto ins_without_tag1 = make_inputs(/*tag_shift_px=*/0.0, 0.0);
+  ASSERT_GE(ins_without_tag1[0].result.tags.size(), 2u);
+  ASSERT_GE(ins_without_tag1[1].result.tags.size(), 2u);
+  ins_without_tag1[0].result.tags.erase(
+      ins_without_tag1[0].result.tags.begin() + 1);
+  const FusionSnapshot f_without_tag1 = ComputeMultiCameraFusion(
+      ins_without_tag1, layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+      vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+  ASSERT_TRUE(f_without_tag1.valid);
+
+  // 1. Realistic 0.50 px lens-edge systematic distortion with tight 0.04 px
+  //    GPU corner covariance stays well within the 0.45 px / cal-RMS floor:
+  //    all 4 tags are retained (measurable pull vs dropping tag 1, tighter
+  //    lateral y_std_m than the 3-tag solve, and accurate pose), and higher
+  //    calibration RMS (0.70 px) scales posterior uncertainty monotonically.
+  const auto ins_default_floor = make_inputs(/*tag_shift_px=*/0.50, 0.0);
+  const FusionSnapshot f_default = ComputeMultiCameraFusion(
+      ins_default_floor, layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+      vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+  ASSERT_TRUE(f_default.valid);
+  const double retained_shift_m =
+      std::hypot(f_default.pose_2d.x_m - f_without_tag1.pose_2d.x_m,
+                 f_default.pose_2d.y_m - f_without_tag1.pose_2d.y_m);
+  EXPECT_GT(retained_shift_m, 1e-3)
+      << "0.50 px edge-distorted tag was falsely rejected as an outlier";
+  EXPECT_LT(std::hypot(f_default.pose_2d.x_m - 2.0, f_default.pose_2d.y_m - 4.0),
+            0.05);
+  EXPECT_LT(f_default.y_std_m, f_without_tag1.y_std_m);
+
+  const auto ins_fair_cal = make_inputs(/*tag_shift_px=*/0.50, 0.70);
+  const FusionSnapshot f_fair_cal = ComputeMultiCameraFusion(
+      ins_fair_cal, layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+      vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+  ASSERT_TRUE(f_fair_cal.valid);
+  EXPECT_GT(f_fair_cal.y_std_m, f_default.y_std_m);
+
+  // 2. A genuinely corrupted tag shifted by 15.0 px is STILL rejected by
+  //    solve_multi_camera's outlier gate, leaving the fused pose matching the
+  //    clean 3-tag solve.
+  const auto ins_corrupt = make_inputs(/*tag_shift_px=*/15.0, 0.0);
+  const FusionSnapshot f_corrupt = ComputeMultiCameraFusion(
+      ins_corrupt, layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+      vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+  ASSERT_TRUE(f_corrupt.valid);
+  EXPECT_LT(std::hypot(f_corrupt.pose_2d.x_m - f_without_tag1.pose_2d.x_m,
+                       f_corrupt.pose_2d.y_m - f_without_tag1.pose_2d.y_m),
+            1e-3);
+  EXPECT_NEAR(f_corrupt.y_std_m, f_without_tag1.y_std_m, 1e-4);
 }
 
 TEST(FusionEngineUnitTest, JointSolvePostSolveSanityGatesFailClosed) {

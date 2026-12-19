@@ -622,10 +622,11 @@ class MacosLaunchAgentAndWifiGuardTest(unittest.TestCase):
     def test_launchagent_restart_avoids_bootout_race_when_already_loaded(self):
         with tempfile.TemporaryDirectory() as td:
             home = os.path.join(td, "home")
+            prefix = os.path.join(td, "opt", "frc-vision")
             plist_dir = os.path.join(home, "Library", "LaunchAgents")
             os.makedirs(plist_dir)
-            with open(os.path.join(plist_dir, "com.frc.vision.plist"), "w", encoding="utf-8") as f:
-                f.write("<plist/>")
+            with open(os.path.join(plist_dir, "com.frc.vision.plist"), "wb") as f:
+                plistlib.dump(agent._build_macos_launch_agent_plist(prefix), f, fmt=plistlib.FMT_XML, sort_keys=True)
             seen_cmds = []
 
             def _fake_launchctl(argv, **_kw):
@@ -639,7 +640,7 @@ class MacosLaunchAgentAndWifiGuardTest(unittest.TestCase):
             }), mock.patch.object(agent, "run_cmd", side_effect=_fake_launchctl), \
                 mock.patch.object(agent, "_gate_allowed", return_value=(True, {"runtime": {"pid": 900}})):
                 res = agent.verb_gate_and_restart({
-                    "prefix": os.path.join(td, "opt", "frc-vision"),
+                    "prefix": prefix,
                     "user": "outlies",
                     "port": 5805,
                     "enable_boot": False,
@@ -647,6 +648,62 @@ class MacosLaunchAgentAndWifiGuardTest(unittest.TestCase):
                 self.assertTrue(res["ok"], res)
                 self.assertIn(["launchctl", "kickstart", "-k", "gui/501/com.frc.vision"], seen_cmds)
                 self.assertFalse(any(c[1] == "bootout" for c in seen_cmds))
+
+    def test_launchagent_rewrites_outdated_plist_even_without_enable_boot(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = os.path.join(td, "home")
+            prefix = os.path.join(td, "opt", "frc-vision")
+            plist_dir = os.path.join(home, "Library", "LaunchAgents")
+            os.makedirs(plist_dir)
+            plist_path = os.path.join(plist_dir, "com.frc.vision.plist")
+            # Simulate a pre-TN3179 LaunchAgent plist missing AssociatedBundleIdentifiers.
+            stale_plist = agent._build_macos_launch_agent_plist(prefix)
+            stale_plist.pop("AssociatedBundleIdentifiers")
+            with open(plist_path, "wb") as f:
+                plistlib.dump(stale_plist, f, fmt=plistlib.FMT_XML, sort_keys=True)
+            self.assertTrue(agent._macos_launch_agent_needs_update(plist_path, prefix))
+
+            seen_cmds = []
+            state = {"booted_out": False}
+
+            def _fake_launchctl(argv, **_kw):
+                seen_cmds.append(argv)
+                if argv == ["launchctl", "print", "gui/501"]:
+                    return mock.MagicMock(returncode=0, stdout="gui/501 = {\n", stderr="")
+                if argv == ["launchctl", "bootout", "gui/501/com.frc.vision"]:
+                    state["booted_out"] = True
+                    return mock.MagicMock(returncode=0, stdout="", stderr="")
+                if argv == ["launchctl", "print", "gui/501/com.frc.vision"]:
+                    if state["booted_out"]:
+                        return mock.MagicMock(returncode=113, stdout="", stderr="Could not find service")
+                    return mock.MagicMock(returncode=0, stdout="state = running\npid = 900\n", stderr="")
+                if argv[:2] == ["launchctl", "bootstrap"]:
+                    state["booted_out"] = False
+                    return mock.MagicMock(returncode=0, stdout="", stderr="")
+                return mock.MagicMock(returncode=0, stdout="state = running\npid = 901\n", stderr="")
+
+            with mock.patch.dict(os.environ, {
+                "VISION_HOST_OS_OVERRIDE": "Darwin",
+                "VISION_HOME_OVERRIDE": home,
+                "VISION_UID_OVERRIDE": "501",
+                "VISION_CURRENT_USER_OVERRIDE": "outlies",
+            }), mock.patch.object(agent, "run_cmd", side_effect=_fake_launchctl), \
+                mock.patch.object(agent, "_gate_allowed", return_value=(True, {"runtime": {"pid": 900}})), \
+                mock.patch.object(agent.time, "sleep", return_value=None):
+                res = agent.verb_gate_and_restart({
+                    "prefix": prefix,
+                    "user": "outlies",
+                    "port": 5805,
+                    "enable_boot": False,
+                })
+                self.assertTrue(res["ok"], res)
+                self.assertFalse(agent._macos_launch_agent_needs_update(plist_path, prefix))
+                with open(plist_path, "rb") as f:
+                    reloaded = plistlib.load(f)
+                self.assertEqual(reloaded["AssociatedBundleIdentifiers"], ["com.frc.vision.server"])
+                self.assertIn(["launchctl", "bootout", "gui/501/com.frc.vision"], seen_cmds)
+                self.assertIn(["launchctl", "bootstrap", "gui/501", plist_path], seen_cmds)
+                self.assertNotIn(["launchctl", "kickstart", "-k", "gui/501/com.frc.vision"], seen_cmds)
 
     def test_launchagent_enable_boot_waits_for_bootout_before_bootstrap(self):
         with tempfile.TemporaryDirectory() as td:
@@ -915,11 +972,18 @@ class MacosAppBundleSigningAndVerifyTest(unittest.TestCase):
                 self.assertTrue(r1["ok"], r1)
                 b1 = r1["bundle_id"]
                 b1_dir = os.path.join(prefix, "bundles", b1)
-                app1 = os.path.join(b1_dir, "FRCVisionServer.app")
-                self.assertTrue(os.path.isfile(os.path.join(app1, "Contents", "MacOS", "vision_server")))
-                self.assertTrue(os.path.isfile(os.path.join(app1, "Contents", "Resources", "web", "dist", "index.html")))
-                self.assertTrue(os.path.isfile(os.path.join(app1, "Contents", "Resources", "layouts", "2026-rebuilt-welded.json")))
-                with open(os.path.join(app1, "Contents", "Info.plist"), "rb") as pf:
+                payload1 = os.path.join(b1_dir, "app_payload")
+                canonical_app = os.path.join(prefix, "FRCVisionServer.app")
+                # Archived payload lives under app_payload/ (NOT FRCVisionServer.app) so
+                # LaunchServices/nehelper never sees duplicate .app bundles.
+                self.assertFalse(os.path.lexists(os.path.join(b1_dir, "FRCVisionServer.app")))
+                self.assertTrue(os.path.isdir(payload1) and not os.path.islink(payload1))
+                self.assertTrue(os.path.isdir(canonical_app) and not os.path.islink(canonical_app))
+                self.assertTrue(os.path.isfile(os.path.join(canonical_app, "Contents", "MacOS", "vision_server")))
+                self.assertTrue(os.path.isfile(os.path.join(canonical_app, "Contents", "Resources", "web", "dist", "index.html")))
+                self.assertTrue(os.path.isfile(os.path.join(canonical_app, "Contents", "Resources", "layouts", "2026-rebuilt-welded.json")))
+                self.assertTrue(os.path.isfile(os.path.join(payload1, "Contents", "MacOS", "vision_server")))
+                with open(os.path.join(canonical_app, "Contents", "Info.plist"), "rb") as pf:
                     pl = plistlib.load(pf)
                 self.assertEqual(pl["CFBundleDevelopmentRegion"], "en")
                 self.assertEqual(pl["CFBundleIdentifier"], "com.frc.vision.server")
@@ -935,27 +999,33 @@ class MacosAppBundleSigningAndVerifyTest(unittest.TestCase):
                     "Theia connects to the FRC roboRIO over NetworkTables 4 and serves the local vision dashboard.",
                 )
 
-                # Verify codesign ran on .app with --deep, --options runtime, --strict verify, no --timestamp.
+                # Verify codesign ran on staging .app with --deep, --options runtime, --strict verify, no --timestamp.
                 sign_argv = codesign_calls[0]
                 verify_argv = codesign_calls[1]
                 self.assertIn("--deep", sign_argv)
                 self.assertIn("runtime", sign_argv)
                 self.assertNotIn("--timestamp", sign_argv)
-                self.assertEqual(sign_argv[-1], app1)
+                self.assertTrue(
+                    os.path.basename(sign_argv[-1]).startswith(".FRCVisionServer.app.staging."),
+                    sign_argv[-1],
+                )
+                self.assertEqual(os.path.dirname(sign_argv[-1]), prefix)
                 self.assertTrue(captured_ent.get("com.apple.security.device.camera"))
                 self.assertIn("--deep", verify_argv)
                 self.assertIn("--strict", verify_argv)
 
-                # Verify <prefix>/FRCVisionServer.app symlink and run.sh contents.
-                self.assertEqual(os.readlink(os.path.join(prefix, "FRCVisionServer.app")), os.path.join("current", "FRCVisionServer.app"))
+                # Verify run.sh launches fixed canonical <prefix>/FRCVisionServer.app paths.
                 with open(os.path.join(b1_dir, "run.sh"), encoding="utf-8") as rf:
                     run_sh = rf.read()
                 self.assertIn(f'export VISION_BUNDLE_ID="{b1}"', run_sh)
                 self.assertNotIn("VISION_BINARY_SHA256", run_sh)
-                self.assertIn('"$DIR/FRCVisionServer.app/Contents/MacOS/vision_server"', run_sh)
-                self.assertIn('"$DIR/FRCVisionServer.app/Contents/Resources/web/dist"', run_sh)
+                self.assertIn(f'"{canonical_app}/Contents/MacOS/vision_server"', run_sh)
+                self.assertIn(f'"{canonical_app}/Contents/Resources/web/dist"', run_sh)
+                self.assertIn(f'"{canonical_app}/Contents/Resources/layouts/2026-rebuilt-welded.json"', run_sh)
+                self.assertNotIn("$DIR/FRCVisionServer.app", run_sh)
 
-                # Install second bundle (ad-hoc "-") and verify rollback restores b1 & .app symlink.
+                # Install second bundle (ad-hoc "-") and verify canonical directory swaps cleanly
+                # with still only ONE .app anywhere under prefix, and rollback restores b1.
                 codesign_calls.clear()
                 r2 = agent._install_bundle_from_parts(
                     prefix=prefix, user="vision", port=5805,
@@ -973,11 +1043,140 @@ class MacosAppBundleSigningAndVerifyTest(unittest.TestCase):
                 self.assertIn("--identifier", codesign_calls[0])
                 self.assertIn("com.frc.vision.server", codesign_calls[0])
                 self.assertEqual(os.readlink(os.path.join(prefix, "current")), os.path.join("bundles", b2))
+                self.assertTrue(os.path.isdir(canonical_app) and not os.path.islink(canonical_app))
+                with open(os.path.join(canonical_app, "Contents", "Info.plist"), "rb") as pf:
+                    self.assertEqual(plistlib.load(pf)["CFBundleVersion"], b2)
+                with open(os.path.join(canonical_app, "Contents", "Resources", "web", "dist", "index.html"), encoding="utf-8") as wf:
+                    self.assertEqual(wf.read(), "<html>v2</html>")
+                found_apps = [
+                    os.path.join(dp, dn)
+                    for dp, dns, _ in os.walk(prefix)
+                    for dn in dns
+                    if dn.endswith(".app")
+                ]
+                self.assertEqual(found_apps, [canonical_app])
 
                 rb = agent.verb_rollback({"prefix": prefix, "user": "vision", "port": 5805})
                 self.assertTrue(rb["ok"], rb)
                 self.assertEqual(os.readlink(os.path.join(prefix, "current")), os.path.join("bundles", b1))
-                self.assertEqual(os.readlink(os.path.join(prefix, "FRCVisionServer.app")), os.path.join("current", "FRCVisionServer.app"))
+                self.assertTrue(os.path.isdir(canonical_app) and not os.path.islink(canonical_app))
+                with open(os.path.join(canonical_app, "Contents", "Info.plist"), "rb") as pf:
+                    self.assertEqual(plistlib.load(pf)["CFBundleVersion"], b1)
+                with open(os.path.join(canonical_app, "Contents", "Resources", "web", "dist", "index.html"), encoding="utf-8") as wf:
+                    self.assertEqual(wf.read(), "<html>v1</html>")
+
+    def test_darwin_install_migrates_legacy_symlink_and_duplicate_apps_and_rolls_back(self):
+        native_bin = _find_native_help_binary()
+        with tempfile.TemporaryDirectory() as td:
+            home = os.path.join(td, "home")
+            prefix = os.path.join(td, "opt", "frc-vision")
+            stage_new = os.path.join(td, "stage_new")
+            os.makedirs(home)
+            os.makedirs(os.path.join(stage_new, "web", "dist"))
+            os.makedirs(os.path.join(stage_new, "layouts"))
+            _copy_file(native_bin, os.path.join(stage_new, "vision_server"))
+            with open(os.path.join(stage_new, "web", "dist", "index.html"), "w", encoding="utf-8") as f:
+                f.write("<html>new</html>")
+            with open(os.path.join(stage_new, "layouts", "2026-rebuilt-welded.json"), "w", encoding="utf-8") as f:
+                f.write('{"tags":[]}')
+
+            # Build two pre-existing read-only legacy bundles containing duplicate FRCVisionServer.app dirs.
+            for legacy_id in ("legacy1", "legacy2"):
+                bdir = os.path.join(prefix, "bundles", legacy_id)
+                lapp = os.path.join(bdir, "FRCVisionServer.app")
+                os.makedirs(os.path.join(lapp, "Contents", "MacOS"))
+                os.makedirs(os.path.join(lapp, "Contents", "Resources", "web", "dist"))
+                _copy_file(native_bin, os.path.join(lapp, "Contents", "MacOS", "vision_server"))
+                with open(os.path.join(lapp, "Contents", "Resources", "web", "dist", "index.html"), "w", encoding="utf-8") as f:
+                    f.write(f"<html>{legacy_id}</html>")
+                with open(os.path.join(lapp, "Contents", "Info.plist"), "wb") as pf:
+                    plistlib.dump(agent._build_bundle_info_plist(legacy_id), pf, fmt=plistlib.FMT_XML, sort_keys=True)
+                with open(os.path.join(bdir, "run.sh"), "w", encoding="utf-8") as rf:
+                    rf.write(
+                        '#!/usr/bin/env bash\n'
+                        'exec "$DIR/FRCVisionServer.app/Contents/MacOS/vision_server" '
+                        '--web-dir "$DIR/FRCVisionServer.app/Contents/Resources/web/dist"\n'
+                    )
+                os.chmod(os.path.join(bdir, "run.sh"), 0o755)
+                with open(os.path.join(bdir, "bundle_manifest.json"), "w", encoding="utf-8") as mf:
+                    json.dump({"bundle_id": legacy_id}, mf)
+                agent._make_readonly_tree(bdir)
+
+            os.symlink(os.path.join("bundles", "legacy1"), os.path.join(prefix, "current"))
+            os.symlink(os.path.join("current", "FRCVisionServer.app"), os.path.join(prefix, "FRCVisionServer.app"))
+
+            def _fake_run(argv, **_kw):
+                if argv[0] in ("codesign", "sync"):
+                    return mock.MagicMock(returncode=0, stdout="", stderr="")
+                if argv[1:] == ["--help"]:
+                    ok = os.path.isfile(argv[0]) and os.access(argv[0], os.X_OK)
+                    return mock.MagicMock(returncode=0 if ok else 126, stdout="", stderr="")
+                return mock.MagicMock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.dict(os.environ, {
+                "VISION_HOST_OS_OVERRIDE": "Darwin",
+                "VISION_HOME_OVERRIDE": home,
+                "VISION_UID_OVERRIDE": "501",
+                "VISION_CURRENT_USER_OVERRIDE": "vision",
+            }), mock.patch.object(agent, "check_binary_arch", return_value=None), \
+                mock.patch.object(agent, "_gate_allowed", return_value=(True, {"classification": "CONFIRMED_SAFE", "code": "OK"})), \
+                mock.patch.object(agent.shutil, "which", return_value="/usr/bin/codesign"), \
+                mock.patch.object(agent, "run_cmd", side_effect=_fake_run):
+
+                res = agent._install_bundle_from_parts(
+                    prefix=prefix, user="vision", port=5805,
+                    binary_src=os.path.join(stage_new, "vision_server"),
+                    web_dist_src=os.path.join(stage_new, "web", "dist"),
+                    layouts_src_dir=os.path.join(stage_new, "layouts"),
+                    layout_name="2026-rebuilt-welded.json",
+                    nt_team=5687, nt_host="", nt_port=5810,
+                    sign_identity="-", git_revision="9999eeee8888",
+                    git_dirty=False, gpu_apriltags_revision="abcd", force=False,
+                )
+                self.assertTrue(res["ok"], res)
+                canonical_app = os.path.join(prefix, "FRCVisionServer.app")
+                self.assertTrue(os.path.isdir(canonical_app) and not os.path.islink(canonical_app))
+                # Legacy bundles must have had FRCVisionServer.app migrated to app_payload/.
+                for legacy_id in ("legacy1", "legacy2"):
+                    bdir = os.path.join(prefix, "bundles", legacy_id)
+                    self.assertFalse(os.path.lexists(os.path.join(bdir, "FRCVisionServer.app")))
+                    self.assertTrue(os.path.isdir(os.path.join(bdir, "app_payload")))
+                    self.assertEqual(stat.S_IMODE(os.lstat(bdir).st_mode), 0o555)
+                # Legacy run.sh must be rewritten to the canonical app path so rollback executes cleanly.
+                with open(os.path.join(prefix, "bundles", "legacy1", "run.sh"), encoding="utf-8") as rf:
+                    migrated_run = rf.read()
+                self.assertIn(f'"{canonical_app}/Contents/MacOS/vision_server"', migrated_run)
+                self.assertNotIn("$DIR/FRCVisionServer.app", migrated_run)
+                # Exactly one .app bundle remains under the entire prefix.
+                found_apps = [
+                    os.path.join(dp, dn)
+                    for dp, dns, _ in os.walk(prefix)
+                    for dn in dns
+                    if dn.endswith(".app")
+                ]
+                self.assertEqual(found_apps, [canonical_app])
+
+                # Rollback to migrated legacy1 restores legacy1 into real canonical FRCVisionServer.app.
+                rb = agent.verb_rollback({"prefix": prefix, "user": "vision", "port": 5805})
+                self.assertTrue(rb["ok"], rb)
+                self.assertEqual(os.readlink(os.path.join(prefix, "current")), os.path.join("bundles", "legacy1"))
+                self.assertTrue(os.path.isdir(canonical_app) and not os.path.islink(canonical_app))
+                with open(os.path.join(canonical_app, "Contents", "Info.plist"), "rb") as pf:
+                    self.assertEqual(plistlib.load(pf)["CFBundleVersion"], "legacy1")
+
+                # Also verify rollback fallback when previous bundle still has an unmigrated FRCVisionServer.app.
+                b_unmig = os.path.join(prefix, "bundles", "legacy_unmigrated")
+                uapp = os.path.join(b_unmig, "FRCVisionServer.app")
+                os.makedirs(os.path.join(uapp, "Contents", "MacOS"))
+                _copy_file(native_bin, os.path.join(uapp, "Contents", "MacOS", "vision_server"))
+                with open(os.path.join(uapp, "Contents", "Info.plist"), "wb") as pf:
+                    plistlib.dump(agent._build_bundle_info_plist("legacy_unmigrated"), pf, fmt=plistlib.FMT_XML, sort_keys=True)
+                agent._atomic_symlink(os.path.join("bundles", "legacy_unmigrated"), os.path.join(prefix, "previous"))
+                rb2 = agent.verb_rollback({"prefix": prefix, "user": "vision", "port": 5805})
+                self.assertTrue(rb2["ok"], rb2)
+                self.assertTrue(os.path.isdir(canonical_app) and not os.path.islink(canonical_app))
+                with open(os.path.join(canonical_app, "Contents", "Info.plist"), "rb") as pf:
+                    self.assertEqual(plistlib.load(pf)["CFBundleVersion"], "legacy_unmigrated")
 
     def test_verify_service_checks_bundle_sha_cameras_nt4_and_auto_rollbacks(self):
         native_bin = _find_native_help_binary()
@@ -1211,6 +1410,188 @@ class MacosAppBundleSigningAndVerifyTest(unittest.TestCase):
             self.assertEqual(ident2, "FRC Vision Local Signer")
             self.assertEqual(used_kc2, kc)
             self.assertEqual(probe_res["status"], "ok")
+
+    def test_system_codesign_trust_opt_in_idempotent_and_probe(self):
+        fake_sha1 = "AABBCCDD11223344556677889900AABBCCDD1122"
+        other_sha1 = "0000111122223333444455556666777788889999"
+        fake_pem = (
+            "-----BEGIN CERTIFICATE-----\n"
+            "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtestcert\n"
+            "-----END CERTIFICATE-----\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            kc = os.path.join(td, "Library", "Keychains", "frc-vision-signing.keychain-db")
+            pw_file = os.path.join(td, ".config", "frc-vision", "signing-keychain.pass")
+            os.makedirs(os.path.dirname(kc), exist_ok=True)
+            os.makedirs(os.path.dirname(pw_file), exist_ok=True)
+            with open(kc, "wb") as kf:
+                kf.write(b"fake-kc")
+            os.chmod(kc, 0o600)
+            with open(pw_file, "w", encoding="utf-8") as pf:
+                pf.write("0" * 48 + "\n")
+            os.chmod(pw_file, 0o600)
+
+            # 1. trust_system=True without root MUST fail closed and never invoke add-trusted-cert.
+            non_root_cmds = []
+
+            def _fake_non_root(argv, **_kw):
+                non_root_cmds.append(list(argv))
+                if argv[:3] == ["security", "find-identity", "-v"]:
+                    return mock.MagicMock(
+                        returncode=0,
+                        stdout=f'  1) {fake_sha1} "FRC Vision Local Signer"\n',
+                        stderr="",
+                    )
+                return mock.MagicMock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.dict(os.environ, {
+                "VISION_HOST_OS_OVERRIDE": "Darwin",
+                "VISION_SIGNING_KEYCHAIN": kc,
+                "VISION_SIGNING_PASS_FILE": pw_file,
+                "VISION_HOME_OVERRIDE": td,
+                "VISION_UID_OVERRIDE": "501",
+                "VISION_CURRENT_USER_OVERRIDE": "vision",
+            }), mock.patch.object(agent.shutil, "which", return_value="/usr/bin/tool"), \
+                mock.patch.object(agent, "run_cmd", side_effect=_fake_non_root):
+                err_nr, _, _ = agent.ensure_local_signing_identity("vision", trust_system=True)
+            self.assertIsNotNone(err_nr)
+            self.assertIn("root", err_nr.lower())
+            self.assertFalse(any("add-trusted-cert" in c for c in non_root_cmds))
+
+            # 2. trust_system=True as root: exports public cert PEM via dropped user-op, installs
+            #    codeSign-only trust into /Library/Keychains/System.keychain, and is idempotent.
+            state = {"trusted_in_dump": False, "sys_sha1": ""}
+            seen_cmds = []
+            written_cert_contents = []
+            written_cert_paths = []
+
+            def _fake_root_run(argv, **_kw):
+                seen_cmds.append(list(argv))
+                if argv[:3] == ["security", "dump-trust-settings", "-d"]:
+                    if not state["trusted_in_dump"]:
+                        return mock.MagicMock(
+                            returncode=1,
+                            stdout="",
+                            stderr="SecTrustSettingsCopyCertificates: No Trust Settings were found.\n",
+                        )
+                    return mock.MagicMock(
+                        returncode=0,
+                        stdout=(
+                            "Number of trusted certs = 1\n"
+                            "Cert 0: FRC Vision Local Signer\n"
+                            "   Number of trust settings : 1\n"
+                            "   Trust Setting 0:\n"
+                            "      Policy OID            : Code Signing\n"
+                            "      Result Type           : kSecTrustSettingsResultTrustRoot\n"
+                        ),
+                        stderr="",
+                    )
+                if argv[:2] == ["security", "find-certificate"] and agent.SYSTEM_KEYCHAIN_PATH in argv:
+                    if not state["sys_sha1"]:
+                        return mock.MagicMock(returncode=44, stdout="", stderr="not found")
+                    return mock.MagicMock(
+                        returncode=0,
+                        stdout=f"SHA-1 hash: {state['sys_sha1']}\n",
+                        stderr="",
+                    )
+                if argv[:2] == ["security", "add-trusted-cert"]:
+                    cert_file = argv[-1]
+                    written_cert_paths.append(cert_file)
+                    with open(cert_file, "r", encoding="utf-8") as cf:
+                        written_cert_contents.append(cf.read())
+                    state["trusted_in_dump"] = True
+                    state["sys_sha1"] = fake_sha1
+                    return mock.MagicMock(returncode=0, stdout="", stderr="")
+                return mock.MagicMock(returncode=0, stdout="", stderr="")
+
+            def _fake_user_op(user, op, payload):
+                if op == "ensure-signing-identity":
+                    return {"ok": True, "err": None, "identity_name": "FRC Vision Local Signer", "kc_path": kc}
+                if op == "export-signing-cert-pem":
+                    return {
+                        "ok": True,
+                        "err": None,
+                        "pem": fake_pem,
+                        "sha1": fake_sha1,
+                        "cert_cn": "FRC Vision Local Signer",
+                    }
+                raise AssertionError(f"unexpected user-op {op}")
+
+            root_env = {
+                "VISION_HOST_OS_OVERRIDE": "Darwin",
+                "VISION_HOME_OVERRIDE": td,
+                "VISION_UID_OVERRIDE": "501",
+                "VISION_GID_OVERRIDE": "20",
+                "VISION_CURRENT_USER_OVERRIDE": "root",
+            }
+            with mock.patch.dict(os.environ, root_env), \
+                 mock.patch.object(agent.shutil, "which", return_value="/usr/bin/tool"), \
+                 mock.patch.object(agent, "_run_as_dropped_user_op", side_effect=_fake_user_op), \
+                 mock.patch.object(agent, "run_cmd", side_effect=_fake_root_run):
+                # Probe reports warn before trust is installed.
+                p_before = agent._mac_probe_signing_trust({"sign_identity": "auto"}, {"user": "vision"})
+                self.assertEqual(p_before["status"], "warn")
+                self.assertIn("setup-signing", p_before["fix"])
+
+                # First verb_ensure_signing(trust_system=True) installs codeSign trust.
+                res1 = agent.verb_ensure_signing({
+                    "user": "vision",
+                    "sign_identity": "auto",
+                    "trust_system": True,
+                })
+                self.assertTrue(res1["ok"], res1)
+                self.assertTrue(res1["system_trusted"])
+                add_calls = [c for c in seen_cmds if c[:2] == ["security", "add-trusted-cert"]]
+                self.assertEqual(len(add_calls), 1)
+                self.assertEqual(
+                    add_calls[0][:-1],
+                    [
+                        "security", "add-trusted-cert",
+                        "-d", "-r", "trustRoot", "-p", "codeSign",
+                        "-k", "/Library/Keychains/System.keychain",
+                    ],
+                )
+                self.assertEqual(written_cert_contents, [fake_pem])
+                self.assertNotIn("PRIVATE KEY", written_cert_contents[0])
+                # Temp PEM file must be removed immediately after add-trusted-cert.
+                self.assertFalse(os.path.exists(written_cert_paths[0]))
+                # Never modifies keychain search list.
+                self.assertFalse(any("list-keychains" in c for c in seen_cmds))
+
+                # Probe now reports ok.
+                p_after = agent._mac_probe_signing_trust({"sign_identity": "auto"}, {"user": "vision"})
+                self.assertEqual(p_after["status"], "ok")
+
+                # Second call is idempotent: skips add-trusted-cert.
+                seen_cmds.clear()
+                err2, _, _ = agent.ensure_local_signing_identity("vision", trust_system=True)
+                self.assertIsNone(err2)
+                self.assertFalse(any(c[:2] == ["security", "add-trusted-cert"] for c in seen_cmds))
+
+                # If System.keychain only has a stale cert SHA-1, probe warns and apply re-installs trust.
+                state["sys_sha1"] = other_sha1
+                p_stale = agent._mac_probe_signing_trust({"sign_identity": "auto"}, {"user": "vision"})
+                self.assertEqual(p_stale["status"], "warn")
+                seen_cmds.clear()
+                err3, _, _ = agent.ensure_local_signing_identity("vision", trust_system=True)
+                self.assertIsNone(err3)
+                self.assertEqual(len([c for c in seen_cmds if c[:2] == ["security", "add-trusted-cert"]]), 1)
+
+                # Apple-issued identity and ad-hoc "-" handled cleanly by probe.
+                p_apple = agent._mac_probe_signing_trust(
+                    {"sign_identity": "Developer ID Application: Team 5687"},
+                    {"user": "vision"},
+                )
+                self.assertEqual(p_apple["status"], "ok")
+                p_adhoc = agent._mac_probe_signing_trust({"sign_identity": "-"}, {"user": "vision"})
+                self.assertEqual(p_adhoc["status"], "info")
+
+            # 3. Private-key leakage guard in _extract_cert_pem_and_sha1 fails closed.
+            leak_err, _, _ = agent._extract_cert_pem_and_sha1(
+                fake_pem + "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n"
+            )
+            self.assertIsNotNone(leak_err)
+            self.assertIn("private key", leak_err.lower())
 
     def test_firewall_probe_software_update_keys_and_nofetch_remote_build(self):
         self.assertIn("AutomaticDownload", agent.SU_REQUIRED_OFF)
@@ -2534,6 +2915,13 @@ class DeployAuditHardeningTest(unittest.TestCase):
             os.makedirs(os.path.join(prefix, "bundles", "b_older"))
             os.symlink(os.path.join("bundles", "b_old"), os.path.join(prefix, "current"))
             os.symlink(os.path.join("bundles", "b_older"), os.path.join(prefix, "previous"))
+            # Pre-existing real read-only canonical FRCVisionServer.app directory.
+            canonical_app = os.path.join(prefix, "FRCVisionServer.app")
+            os.makedirs(os.path.join(canonical_app, "Contents"))
+            with open(os.path.join(canonical_app, "Contents", "Info.plist"), "wb") as pf:
+                plistlib.dump(agent._build_bundle_info_plist("b_old"), pf, fmt=plistlib.FMT_XML, sort_keys=True)
+            agent._make_readonly_tree(canonical_app)
+
             os.makedirs(os.path.join(stage, "web", "dist"))
             os.makedirs(os.path.join(stage, "layouts"))
             _make_macho_stub(os.path.join(stage, "vision_server"), arm64=True)
@@ -2542,12 +2930,12 @@ class DeployAuditHardeningTest(unittest.TestCase):
             with open(os.path.join(stage, "layouts", "2026-rebuilt-welded.json"), "w", encoding="utf-8") as f:
                 f.write("{}")
 
-            real_atomic_symlink = agent._atomic_symlink
+            real_rename = os.rename
 
-            def _fail_on_app_symlink(target, link_path):
-                if os.path.basename(link_path) == "FRCVisionServer.app":
-                    raise OSError("simulated .app symlink failure")
-                return real_atomic_symlink(target, link_path)
+            def _fail_on_staging_rename(src, dst):
+                if os.path.basename(src).startswith(".FRCVisionServer.app.staging.") and dst == canonical_app:
+                    raise OSError("simulated canonical .app swap failure")
+                return real_rename(src, dst)
 
             env = {
                 "VISION_HOST_OS_OVERRIDE": "Darwin",
@@ -2559,7 +2947,7 @@ class DeployAuditHardeningTest(unittest.TestCase):
                  mock.patch.object(agent, "run_cmd", return_value=mock.MagicMock(returncode=0, stdout="", stderr="")), \
                  mock.patch.object(agent, "_codesign_macos_bundle", return_value=(None, "ad-hoc")), \
                  mock.patch.object(agent, "_gate_allowed", return_value=(True, {"classification": "CONFIRMED_SAFE", "code": "OK"})), \
-                 mock.patch.object(agent, "_atomic_symlink", side_effect=_fail_on_app_symlink):
+                 mock.patch.object(agent.os, "rename", side_effect=_fail_on_staging_rename):
                 res = agent._install_bundle_from_parts(
                     prefix=prefix, user="vision", port=5805,
                     binary_src=os.path.join(stage, "vision_server"),
@@ -2574,6 +2962,13 @@ class DeployAuditHardeningTest(unittest.TestCase):
             self.assertEqual(os.readlink(os.path.join(prefix, "current")), os.path.join("bundles", "b_old"))
             self.assertEqual(os.readlink(os.path.join(prefix, "previous")), os.path.join("bundles", "b_older"))
             self.assertTrue(os.path.isdir(os.path.realpath(os.path.join(prefix, "current"))))
+            # Pre-existing canonical FRCVisionServer.app must be restored intact with original version & mode.
+            self.assertTrue(os.path.isdir(canonical_app) and not os.path.islink(canonical_app))
+            self.assertEqual(stat.S_IMODE(os.lstat(canonical_app).st_mode), 0o555)
+            with open(os.path.join(canonical_app, "Contents", "Info.plist"), "rb") as pf:
+                self.assertEqual(plistlib.load(pf)["CFBundleVersion"], "b_old")
+            leftovers = [n for n in os.listdir(prefix) if n.startswith(".FRCVisionServer.app.")]
+            self.assertEqual(leftovers, [])
 
     def test_rollback_fails_closed_when_current_equals_previous(self):
         with tempfile.TemporaryDirectory() as td:

@@ -536,6 +536,7 @@ struct VisionPipeline::AsyncStageLane {
           .rolling_shutter =
               job.rolling_shutter ? &(*job.rolling_shutter) : nullptr,
           .calibrated = job.calibrated,
+          .calibration_reproj_error_px = job.cfg->calibration_reproj_error_px,
           .effective_capture_ns = job.effective_capture_ns,
           .pipeline_config = job.cfg.get(),
       };
@@ -1366,10 +1367,16 @@ void VisionPipeline::UpdateCameraModel(
 }
 
 void VisionPipeline::UpdateCalibration(
-    const gpu_apriltags::CameraModel& camera_model, bool calibrated) {
+    const gpu_apriltags::CameraModel& camera_model, bool calibrated,
+    double calibration_reproj_error_px) {
   std::lock_guard lock(config_mu_);
   config_.camera_model = camera_model;
   config_.calibrated = calibrated;
+  config_.calibration_reproj_error_px =
+      (std::isfinite(calibration_reproj_error_px) &&
+       calibration_reproj_error_px > 0.0)
+          ? calibration_reproj_error_px
+          : 0.0;
 }
 
 void VisionPipeline::SetCalibrated(bool calibrated) {
@@ -1510,6 +1517,7 @@ FrameResult VisionPipeline::ProcessFrame(
       .imu_prior = imu_prior,
       .rolling_shutter = rolling_shutter,
       .calibrated = is_calibrated_for_res,
+      .calibration_reproj_error_px = cfg.calibration_reproj_error_px,
       .effective_capture_ns = effective_capture_ns,
       .pipeline_config = &cfg,
   };

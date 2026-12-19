@@ -25,12 +25,6 @@ inline constexpr double kDefaultMaxSyncSpreadMs = 50.0;
 // vision::kDefaultDisagreementThresholdM / Deg in core/persistence.hpp).
 inline constexpr double kDefaultFusionDisagreementThresholdM = 0.25;
 inline constexpr double kDefaultFusionDisagreementThresholdDeg = 8.0;
-// Subpixel quantization + lens systematic corner sigma floor (px) added in
-// quadrature to GPU anisotropic corner covariances before joint solving
-// (matches core/backends/apriltag_stage.cc).
-inline constexpr double kCornerSystematicSigmaPx = 0.15;
-inline constexpr double kCornerSystematicVarPx2 =
-    kCornerSystematicSigmaPx * kCornerSystematicSigmaPx;
 // Conservative finite yaw standard deviation (rad) emitted when an external
 // IMU prior constrained the solve and visual-only yaw information is
 // unobservable or non-positive, preventing gyro double-counting in downstream
@@ -49,6 +43,9 @@ struct PerCameraFusionInput {
   int64_t capture_time_ns{0};
   std::string pose_trust{"invalid"};
   gpu_apriltags::CameraModel camera_model{};
+  // Measured calibration RMS reprojection error (px); <= 0 uses the default
+  // vision::kCornerSystematicSigmaPx floor.
+  double calibration_reproj_error_px{0.0};
   std::optional<CameraExtrinsics> extrinsics{std::nullopt};
   FrameResult result{};
   // Mount uncertainty and post-solve pose sanity gate bounds (defaulted from

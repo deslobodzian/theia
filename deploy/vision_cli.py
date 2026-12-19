@@ -2528,7 +2528,10 @@ def cmd_setup_signing(args: argparse.Namespace, repo_dir: str) -> int:
     target = _ssh_target(cfg)
     eff_user, _ = _split_user_host(target, cfg["ssh_user"])
     if args.dry_run:
-        say(f"dry-run: would create & unlock local macOS codesigning identity ({cfg['sign_identity']}) on {target}")
+        say(
+            f"dry-run: would create & unlock local macOS codesigning identity ({cfg['sign_identity']}) "
+            f"and install System.keychain codeSign trust on {target} (via sudo)"
+        )
         return 0
     with SshSession(target) as ssh:
         s0 = ssh.stage0_probe()
@@ -2539,16 +2542,18 @@ def cmd_setup_signing(args: argparse.Namespace, repo_dir: str) -> int:
             return 0
         res = ssh.call_agent(
             "ensure-signing",
-            {"user": eff_user, "sign_identity": cfg["sign_identity"]},
-            use_sudo=False,
+            {"user": eff_user, "sign_identity": cfg["sign_identity"], "trust_system": True},
+            use_sudo=True,
             timeout=AGENT_SERVICE_OP_TIMEOUT_S,
         )
         if not res.get("ok"):
             fail(res.get("error") or "ensure-signing failed")
             return 1
         say(_green(f"signing identity ready on {target}: {res.get('sign_identity')}"))
+        if res.get("system_trusted"):
+            say("System.keychain codeSign trust: installed (prevents Local Network privacy re-prompts across deploys)")
         if res.get("keychain"):
-            say(f"keychain: {res['keychain']} (first deploy with this identity requires one user Allow click at the screen for Camera TCC)")
+            say(f"keychain: {res['keychain']} (first deploy with this identity requires one user Allow click at the screen for Camera/Local Network)")
         return 0
 
 

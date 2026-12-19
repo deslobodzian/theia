@@ -40,6 +40,8 @@ from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 LABEL_MACOS = "com.frc.vision"
 BUNDLE_IDENTIFIER = "com.frc.vision.server"
+CANONICAL_APP_BUNDLE_NAME = "FRCVisionServer.app"
+BUNDLE_APP_PAYLOAD_DIR = "app_payload"
 SYSTEMD_UNIT = "frc-vision.service"
 
 SAFE_PATH_RE = re.compile(r"^[A-Za-z0-9._/+:-]+\Z")
@@ -64,6 +66,8 @@ NET_RECOVER_AGENT = os.environ.get(
 
 DEFAULT_SIGN_IDENTITY_NAME = "FRC Vision Local Signer"
 SIGNING_KEYCHAIN_NAME = "frc-vision-signing.keychain-db"
+SYSTEM_KEYCHAIN_PATH = "/Library/Keychains/System.keychain"
+CODESIGN_POLICY_OID = "1.2.840.113635.100.1.3"  # Apple X.509 Code Signing Policy OID.
 
 # Competition-hardened pmset targets matching talOS so a Mac mini running
 # vision-only today passes talOS boot-check cleanly if robot code moves here later.
@@ -484,6 +488,12 @@ _USER_OP_STDIN_LOADER = (
     "exec(compile(ab,'vision_agent.py','exec'),ns)\n"
     "sys.exit(ns['_handle_user_op_json'](sys.argv[1],json.loads(rb.decode('utf-8'))))\n"
 )
+
+
+def _is_running_as_root() -> bool:
+    if os.environ.get("VISION_CURRENT_USER_OVERRIDE"):
+        return current_user_name() == "root"
+    return os.geteuid() == 0
 
 
 def _need_privilege_drop(user: str) -> bool:
@@ -2067,13 +2077,258 @@ def _ensure_local_signing_identity_local(
     return None, identity_name, kc_path
 
 
+_CERT_SHA1_RE = re.compile(r"SHA-1 hash:\s*([0-9A-Fa-f]{40})")
+_PEM_CERT_RE = re.compile(
+    r"-----BEGIN CERTIFICATE-----\s+[\s\S]+?-----END CERTIFICATE-----"
+)
+_TRUST_CERT_HDR_RE = re.compile(r"^Cert\s+\d+:\s*(.+?)\s*$")
+_TRUST_COUNT_RE = re.compile(r"^\s*Number of trust settings\s*:\s*(\d+)\s*$")
+_TRUST_SETTING_HDR_RE = re.compile(r"^\s*Trust Setting\s+\d+:\s*$")
+_TRUST_KV_RE = re.compile(r"^\s*([^:]+?)\s*:\s*(.*?)\s*$")
+
+
+def _extract_cert_pem_and_sha1(stdout: str) -> Tuple[Optional[str], str, str]:
+    """Extract only public X.509 certificate PEM and optional SHA-1 hash."""
+    if "PRIVATE KEY" in stdout:
+        return "refusing unexpected private key material in certificate export", "", ""
+    m_pem = _PEM_CERT_RE.search(stdout)
+    if not m_pem:
+        return "no PEM certificate found in security find-certificate output", "", ""
+    pem_text = m_pem.group(0).strip() + "\n"
+    m_sha1 = _CERT_SHA1_RE.search(stdout)
+    cert_sha1 = m_sha1.group(1).upper() if m_sha1 else ""
+    return None, pem_text, cert_sha1
+
+
+def _resolve_identity_cn_local(identity_name: str, kc_path: str = "") -> str:
+    """Resolve a 40-char SHA-1 identity selector to its Common Name when needed."""
+    if not (len(identity_name) == SHA1_HEX_LEN and _SHA1_HEX_RE.match(identity_name)):
+        return identity_name
+    want_sha1 = identity_name.upper()
+    argv = ["security", "find-identity", "-p", "codesigning"]
+    if kc_path:
+        argv.append(kc_path)
+    p = run_cmd(argv, timeout=KEYCHAIN_CMD_TIMEOUT_S)
+    if p.returncode == 0:
+        for line in p.stdout.splitlines():
+            m = _IDENTITY_LINE_RE.match(line)
+            if m and m.group(1).upper() == want_sha1:
+                return m.group(2)
+    return identity_name
+
+
+def _export_signing_cert_pem_local(
+    user: str,
+    identity_name: str,
+    kc_path: str = "",
+) -> Tuple[Optional[str], str, str, str]:
+    """Export ONLY the public certificate PEM (+ SHA-1 and CN) for identity_name."""
+    eff_kc = kc_path
+    if not eff_kc:
+        find_err, found, found_kc = _find_signing_identity_local(user, identity_name)
+        if find_err:
+            return find_err, "", "", ""
+        if not found:
+            return None, "", "", ""
+        eff_kc = found_kc
+
+    if eff_kc:
+        anc_err = _check_no_symlink_ancestors_under(user_home_dir(user), eff_kc, "signing keychain")
+        if anc_err:
+            return anc_err, "", "", ""
+        kc_err = _check_regular_no_symlink(eff_kc, "signing keychain")
+        if kc_err:
+            return kc_err, "", "", ""
+
+    cert_cn = _resolve_identity_cn_local(identity_name, eff_kc)
+    argv = ["security", "find-certificate", "-c", cert_cn, "-Z", "-p"]
+    if eff_kc:
+        argv.append(eff_kc)
+    p = run_cmd(argv, timeout=KEYCHAIN_CMD_TIMEOUT_S)
+    if p.returncode != 0:
+        return (
+            f"security find-certificate failed for {cert_cn!r}: {(p.stderr or p.stdout).strip()}",
+            "",
+            "",
+            cert_cn,
+        )
+    parse_err, pem_text, cert_sha1 = _extract_cert_pem_and_sha1(p.stdout or "")
+    if parse_err:
+        return parse_err, "", "", cert_cn
+    return None, pem_text, cert_sha1, cert_cn
+
+
+def _export_signing_cert_pem(
+    user: str,
+    identity_name: str,
+    kc_path: str = "",
+) -> Tuple[Optional[str], str, str, str]:
+    if _need_privilege_drop(user):
+        try:
+            res = _run_as_dropped_user_op(
+                user,
+                "export-signing-cert-pem",
+                {"user": user, "identity_name": identity_name, "kc_path": kc_path},
+            )
+            return (
+                res.get("err"),
+                str(res.get("pem") or ""),
+                str(res.get("sha1") or ""),
+                str(res.get("cert_cn") or identity_name),
+            )
+        except Exception as exc:
+            return str(exc), "", "", identity_name
+    return _export_signing_cert_pem_local(user, identity_name, kc_path)
+
+
+def _parse_admin_codesign_trust_settings(dump_stdout: str, cert_cn: str) -> bool:
+    """Return True if security dump-trust-settings -d trusts cert_cn for codeSign."""
+    in_matching_cert = False
+    in_setting = False
+    setting_policy = ""
+    setting_result = ""
+
+    def _setting_grants_codesign(policy: str, result_type: str) -> bool:
+        p_lo = policy.lower()
+        r_lo = result_type.lower()
+        policy_ok = (
+            not p_lo
+            or "code sign" in p_lo
+            or "codesign" in p_lo
+            or CODESIGN_POLICY_OID in p_lo
+        )
+        if not policy_ok:
+            return False
+        if "deny" in r_lo or "unspecified" in r_lo:
+            return False
+        # Apple Security.framework omits Result Type when kSecTrustSettingsResultTrustRoot.
+        return (
+            not r_lo
+            or "trustroot" in r_lo
+            or "trustasroot" in r_lo
+            or "trust root" in r_lo
+            or "trust as root" in r_lo
+        )
+
+    for raw_line in dump_stdout.splitlines():
+        m_hdr = _TRUST_CERT_HDR_RE.match(raw_line)
+        if m_hdr:
+            if in_matching_cert and in_setting and _setting_grants_codesign(setting_policy, setting_result):
+                return True
+            in_matching_cert = (m_hdr.group(1).strip() == cert_cn)
+            in_setting = False
+            setting_policy = ""
+            setting_result = ""
+            continue
+        if not in_matching_cert:
+            continue
+        m_cnt = _TRUST_COUNT_RE.match(raw_line)
+        if m_cnt:
+            if int(m_cnt.group(1)) == 0:
+                # Empty trust settings array in Security.framework means unconditional TrustRoot.
+                return True
+            continue
+        if _TRUST_SETTING_HDR_RE.match(raw_line):
+            if in_setting and _setting_grants_codesign(setting_policy, setting_result):
+                return True
+            in_setting = True
+            setting_policy = ""
+            setting_result = ""
+            continue
+        if in_setting:
+            m_kv = _TRUST_KV_RE.match(raw_line)
+            if m_kv:
+                key_lo = m_kv.group(1).strip().lower()
+                val = m_kv.group(2).strip()
+                if key_lo == "policy oid":
+                    setting_policy = val
+                elif key_lo == "result type":
+                    setting_result = val
+
+    if in_matching_cert and in_setting and _setting_grants_codesign(setting_policy, setting_result):
+        return True
+    return False
+
+
+def _is_system_codesign_trusted(cert_cn: str, cert_sha1: str = "") -> Tuple[Optional[str], bool]:
+    """Check whether cert_cn (and cert_sha1 if given) is trusted for codeSign in System domain."""
+    p_dump = run_cmd(["security", "dump-trust-settings", "-d"], timeout=KEYCHAIN_CMD_TIMEOUT_S)
+    dump_out = p_dump.stdout or ""
+    dump_err = (p_dump.stderr or "").strip()
+    if p_dump.returncode != 0:
+        combined = f"{dump_out}\n{dump_err}".lower()
+        if "no trust settings were found" in combined:
+            return None, False
+        return f"security dump-trust-settings -d failed: {dump_err or dump_out.strip()}", False
+    if not _parse_admin_codesign_trust_settings(dump_out, cert_cn):
+        return None, False
+    if cert_sha1:
+        want = cert_sha1.upper()
+        p_sys = run_cmd(
+            ["security", "find-certificate", "-a", "-Z", "-c", cert_cn, SYSTEM_KEYCHAIN_PATH],
+            timeout=KEYCHAIN_CMD_TIMEOUT_S,
+        )
+        if p_sys.returncode != 0:
+            return None, False
+        sys_hashes = {m.group(1).upper() for m in _CERT_SHA1_RE.finditer(p_sys.stdout or "")}
+        if want not in sys_hashes:
+            return None, False
+    return None, True
+
+
+def _ensure_system_codesign_trust(
+    user: str,
+    identity_name: str,
+    kc_path: str = "",
+) -> Optional[str]:
+    """Idempotently install public-cert codeSign trust into /Library/Keychains/System.keychain."""
+    err, pem_text, cert_sha1, cert_cn = _export_signing_cert_pem(user, identity_name, kc_path)
+    if err:
+        return err
+    if not pem_text:
+        return f"signing certificate {identity_name!r} not found in user keychains"
+    chk_err, already_trusted = _is_system_codesign_trusted(cert_cn, cert_sha1)
+    if chk_err:
+        return chk_err
+    if already_trusted:
+        return None
+
+    td = tempfile.mkdtemp(prefix="vision-trust-")
+    try:
+        os.chmod(td, MODE_DIR_PRIVATE)
+        cert_path = os.path.join(td, "signer.pem")
+        fd = os.open(cert_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, MODE_FILE_PRIVATE)
+        with os.fdopen(fd, "w", encoding="utf-8") as cf:
+            cf.write(pem_text)
+        p_add = run_cmd(
+            [
+                "security", "add-trusted-cert",
+                "-d", "-r", "trustRoot", "-p", "codeSign",
+                "-k", SYSTEM_KEYCHAIN_PATH,
+                cert_path,
+            ],
+            timeout=KEYCHAIN_CMD_TIMEOUT_S,
+        )
+        if p_add.returncode != 0:
+            return (
+                f"security add-trusted-cert failed for {cert_cn!r}: "
+                f"{(p_add.stderr or p_add.stdout).strip()}"
+            )
+        return None
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
 def ensure_local_signing_identity(
     user: str,
     identity_name: str = DEFAULT_SIGN_IDENTITY_NAME,
     trust_system: bool = False,
 ) -> Tuple[Optional[str], str, str]:
-    """Non-interactively ensure a self-signed macOS code signing identity exists & is unlocked."""
-    del trust_system  # Never mutate /Library/Keychains/System.keychain.
+    """Non-interactively ensure a self-signed macOS code signing identity exists & is unlocked.
+
+    Never mutates /Library/Keychains/System.keychain unless trust_system=True
+    (opt-in for sudo setup-signing / provision).
+    """
     if host_os() != "Darwin":
         return None, "", ""
     if not shutil.which("security") or not shutil.which("openssl"):
@@ -2085,10 +2340,26 @@ def ensure_local_signing_identity(
                 "ensure-signing-identity",
                 {"user": user, "identity_name": identity_name},
             )
-            return res.get("err"), str(res.get("identity_name") or identity_name), str(res.get("kc_path") or "")
+            err = res.get("err")
+            used_id = str(res.get("identity_name") or identity_name)
+            kc_path = str(res.get("kc_path") or "")
         except Exception as exc:
             return str(exc), identity_name, ""
-    return _ensure_local_signing_identity_local(user, identity_name=identity_name)
+    else:
+        err, used_id, kc_path = _ensure_local_signing_identity_local(user, identity_name=identity_name)
+    if err:
+        return err, used_id, kc_path
+    if trust_system and not _is_apple_issued_identity(used_id):
+        if not _is_running_as_root():
+            return (
+                f"installing System.keychain codeSign trust for {used_id!r} requires root (sudo)",
+                used_id,
+                kc_path,
+            )
+        trust_err = _ensure_system_codesign_trust(user, used_id, kc_path)
+        if trust_err:
+            return trust_err, used_id, kc_path
+    return None, used_id, kc_path
 
 
 def _mac_probe_signing(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
@@ -2135,6 +2406,69 @@ def _mac_apply_signing(req: Dict[str, Any], ctx: Dict[str, Any]) -> Optional[str
     err, _, _ = ensure_local_signing_identity(
         ctx["user"],
         identity_name=target_id,
+    )
+    return err
+
+
+def _mac_probe_signing_trust(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
+    req_id = validate_sign_identity(str(req.get("sign_identity") or "auto"))
+    if req_id == "-":
+        return _item_res("macos.signing_trust", "info", "ad-hoc signing requested (-)")
+    target_id = DEFAULT_SIGN_IDENTITY_NAME if req_id in ("", "auto") else req_id
+    if _is_apple_issued_identity(target_id):
+        return _item_res("macos.signing_trust", "ok", f"{target_id} (Apple-issued trust chain)")
+    err, pem_text, cert_sha1, cert_cn = _export_signing_cert_pem(ctx["user"], target_id, "")
+    if err:
+        return _item_res(
+            "macos.signing_trust",
+            "fail",
+            err,
+            "trusted for codeSign in System.keychain",
+        )
+    if not pem_text:
+        return _item_res(
+            "macos.signing_trust",
+            "warn",
+            f"{target_id!r} not present yet (not trusted in System.keychain)",
+            "trusted for codeSign in System.keychain",
+            "System codeSign trust prevents macOS Local Network privacy re-prompts across deploys",
+            fix="run: ./vision setup-signing",
+        )
+    chk_err, trusted = _is_system_codesign_trusted(cert_cn or target_id, cert_sha1)
+    if chk_err:
+        return _item_res(
+            "macos.signing_trust",
+            "fail",
+            chk_err,
+            "trusted for codeSign in System.keychain",
+        )
+    if trusted:
+        return _item_res(
+            "macos.signing_trust",
+            "ok",
+            f"{cert_cn or target_id} trusted for codeSign in System.keychain",
+        )
+    return _item_res(
+        "macos.signing_trust",
+        "warn",
+        f"{cert_cn or target_id!r} not trusted for codeSign in System.keychain",
+        "trusted for codeSign in System.keychain",
+        "System codeSign trust prevents macOS Local Network privacy re-prompts across deploys",
+        fix="run: ./vision setup-signing",
+    )
+
+
+def _mac_apply_signing_trust(req: Dict[str, Any], ctx: Dict[str, Any]) -> Optional[str]:
+    req_id = validate_sign_identity(str(req.get("sign_identity") or "auto"))
+    if req_id == "-":
+        return None
+    target_id = DEFAULT_SIGN_IDENTITY_NAME if req_id in ("", "auto") else req_id
+    if _is_apple_issued_identity(target_id):
+        return None
+    err, _, _ = ensure_local_signing_identity(
+        ctx["user"],
+        identity_name=target_id,
+        trust_system=True,
     )
     return err
 
@@ -2364,6 +2698,7 @@ MACOS_ITEMS: List[Item] = [
     Item("macos.user_prefs", _mac_probe_user_prefs, _mac_apply_user_prefs),
     Item("macos.firewall", _mac_probe_firewall, _mac_apply_firewall),
     Item("macos.signing", _mac_probe_signing, _mac_apply_signing),
+    Item("macos.signing_trust", _mac_probe_signing_trust, _mac_apply_signing_trust),
     Item("ssh.remote_login", _mac_probe_ssh, _apply_authorized_key),
     Item("macos.radios", _mac_probe_radios, _mac_apply_radios),
     Item("network.ethernet", _mac_probe_network, None),
@@ -3283,9 +3618,10 @@ def _render_run_sh(
     unlock_token_file: str = "",
 ) -> str:
     if is_macos:
-        bin_expr = '"$DIR/FRCVisionServer.app/Contents/MacOS/vision_server"'
-        web_expr = '"$DIR/FRCVisionServer.app/Contents/Resources/web/dist"'
-        layout_expr = f'"$DIR/FRCVisionServer.app/Contents/Resources/layouts/{layout}"'
+        app_root = f"{prefix}/{CANONICAL_APP_BUNDLE_NAME}"
+        bin_expr = f'"{app_root}/Contents/MacOS/vision_server"'
+        web_expr = f'"{app_root}/Contents/Resources/web/dist"'
+        layout_expr = f'"{app_root}/Contents/Resources/layouts/{layout}"'
     else:
         bin_expr = '"$DIR/vision_server"'
         web_expr = '"$DIR/web/dist"'
@@ -3410,6 +3746,145 @@ def _codesign_macos_binary(binary_path: str, sign_identity: str) -> Tuple[Option
     return _codesign_macos_bundle(binary_path, sign_identity)
 
 
+def _bundle_macos_payload_dir(bundle_dir: str) -> str:
+    """Return the archived macOS app payload directory for a bundle (new or legacy)."""
+    new_payload = os.path.join(bundle_dir, BUNDLE_APP_PAYLOAD_DIR)
+    if os.path.isdir(new_payload) and not os.path.islink(new_payload):
+        return new_payload
+    legacy_app = os.path.join(bundle_dir, CANONICAL_APP_BUNDLE_NAME)
+    if os.path.isdir(legacy_app) and not os.path.islink(legacy_app):
+        return legacy_app
+    return ""
+
+
+def _swap_canonical_macos_app(prefix: str, staging_app: str) -> str:
+    """Atomically swap staging_app into the real directory <prefix>/FRCVisionServer.app.
+
+    Handles both an existing real directory and a legacy symlink, keeping a
+    temporary .old.<hex> backup until the swap completes and restoring it on
+    error. On macOS APFS/BSD, renaming a read-only directory requires u+w on the
+    directory itself, so write permission is granted only across the rename and
+    restored immediately afterward. Returns the backup path (or "" if no
+    previous entry existed).
+    """
+    canonical_app = os.path.join(prefix, CANONICAL_APP_BUNDLE_NAME)
+    backup_app = ""
+    moved_old = False
+    old_is_real_dir = False
+    orig_old_mode = 0
+    staging_orig_mode = stat.S_IMODE(os.lstat(staging_app).st_mode)
+    try:
+        if os.path.lexists(canonical_app):
+            st_old = os.lstat(canonical_app)
+            old_is_real_dir = (not stat.S_ISLNK(st_old.st_mode)) and stat.S_ISDIR(st_old.st_mode)
+            orig_old_mode = stat.S_IMODE(st_old.st_mode)
+            if old_is_real_dir and not (orig_old_mode & stat.S_IWUSR):
+                os.chmod(canonical_app, orig_old_mode | stat.S_IWUSR)
+            backup_app = os.path.join(
+                prefix,
+                f".{CANONICAL_APP_BUNDLE_NAME}.old.{secrets.token_hex(TMP_SUFFIX_BYTES)}",
+            )
+            os.rename(canonical_app, backup_app)
+            moved_old = True
+        if not (staging_orig_mode & stat.S_IWUSR):
+            os.chmod(staging_app, staging_orig_mode | stat.S_IWUSR)
+        os.rename(staging_app, canonical_app)
+        if not (staging_orig_mode & stat.S_IWUSR):
+            os.chmod(canonical_app, staging_orig_mode)
+        return backup_app
+    except Exception:
+        if moved_old and backup_app and os.path.lexists(backup_app):
+            try:
+                if os.path.lexists(canonical_app):
+                    _rmtree_readonly(canonical_app)
+                os.rename(backup_app, canonical_app)
+                if old_is_real_dir:
+                    os.chmod(canonical_app, orig_old_mode)
+            except OSError as restore_exc:
+                log(f"warning: failed to restore {canonical_app} after swap error: {restore_exc}")
+        elif old_is_real_dir and os.path.lexists(canonical_app):
+            try:
+                os.chmod(canonical_app, orig_old_mode)
+            except OSError:
+                pass
+        if os.path.lexists(staging_app) and not (staging_orig_mode & stat.S_IWUSR):
+            try:
+                os.chmod(staging_app, staging_orig_mode)
+            except OSError:
+                pass
+        raise
+
+
+def _migrate_legacy_bundle_apps(prefix: str) -> int:
+    """Rename legacy <prefix>/bundles/*/FRCVisionServer.app dirs to app_payload/.
+
+    Eliminates duplicate .app bundles under <prefix>/bundles/ so macOS
+    LaunchServices and nehelper see exactly one canonical FRCVisionServer.app.
+    Also rewrites any legacy run.sh references to "$DIR/FRCVisionServer.app/..."
+    so rolling back to a migrated bundle executes the canonical app cleanly.
+    """
+    bundles_dir = os.path.join(prefix, "bundles")
+    if not os.path.isdir(bundles_dir):
+        return 0
+    migrated = 0
+    legacy_ref = f'"$DIR/{CANONICAL_APP_BUNDLE_NAME}/'
+    canonical_ref = f'"{prefix}/{CANONICAL_APP_BUNDLE_NAME}/'
+    for name in sorted(os.listdir(bundles_dir)):
+        bdir = os.path.join(bundles_dir, name)
+        try:
+            st_b = os.lstat(bdir)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st_b.st_mode) or not stat.S_ISDIR(st_b.st_mode):
+            continue
+        old_app = os.path.join(bdir, CANONICAL_APP_BUNDLE_NAME)
+        if not os.path.lexists(old_app):
+            continue
+        try:
+            st_old = os.lstat(old_app)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st_old.st_mode) or not stat.S_ISDIR(st_old.st_mode):
+            continue
+        new_payload = os.path.join(bdir, BUNDLE_APP_PAYLOAD_DIR)
+        orig_bdir_mode = stat.S_IMODE(st_b.st_mode)
+        orig_old_mode = stat.S_IMODE(st_old.st_mode)
+        try:
+            os.chmod(bdir, orig_bdir_mode | MODE_DIR_PRIVATE)
+            try:
+                if not os.path.lexists(new_payload):
+                    if not (orig_old_mode & stat.S_IWUSR):
+                        os.chmod(old_app, orig_old_mode | stat.S_IWUSR)
+                    try:
+                        os.rename(old_app, new_payload)
+                    except Exception:
+                        if os.path.lexists(old_app):
+                            os.chmod(old_app, orig_old_mode)
+                        raise
+                    if not (orig_old_mode & stat.S_IWUSR):
+                        os.chmod(new_payload, orig_old_mode)
+                else:
+                    _rmtree_readonly(old_app)
+                run_sh = os.path.join(bdir, "run.sh")
+                if os.path.isfile(run_sh) and not os.path.islink(run_sh):
+                    with open(run_sh, "r", encoding="utf-8") as rf:
+                        old_run = rf.read()
+                    if legacy_ref in old_run:
+                        orig_run_mode = stat.S_IMODE(os.lstat(run_sh).st_mode)
+                        os.chmod(run_sh, orig_run_mode | stat.S_IWUSR)
+                        try:
+                            with open(run_sh, "w", encoding="utf-8") as wf:
+                                wf.write(old_run.replace(legacy_ref, canonical_ref))
+                        finally:
+                            os.chmod(run_sh, orig_run_mode)
+                migrated += 1
+            finally:
+                os.chmod(bdir, orig_bdir_mode)
+        except OSError as exc:
+            log(f"warning: failed to migrate legacy {old_app} to {BUNDLE_APP_PAYLOAD_DIR}: {exc}")
+    return migrated
+
+
 def _install_bundle_from_parts(
     prefix: str,
     user: str,
@@ -3482,14 +3957,20 @@ def _install_bundle_from_parts(
     old_prev_target = ""
     swapped_prev = False
     swapped_current = False
+    staging_app = ""
+    backup_app = ""
     try:
         if is_darwin:
-            app_dir = os.path.join(bundle_dir, "FRCVisionServer.app")
-            contents_dir = os.path.join(app_dir, "Contents")
+            staging_app = os.path.join(
+                prefix,
+                f".{CANONICAL_APP_BUNDLE_NAME}.staging.{secrets.token_hex(TMP_SUFFIX_BYTES)}",
+            )
+            contents_dir = os.path.join(staging_app, "Contents")
             macos_dir = os.path.join(contents_dir, "MacOS")
             res_dir = os.path.join(contents_dir, "Resources")
             layouts_dst = os.path.join(res_dir, "layouts")
             web_dst = os.path.join(res_dir, "web", "dist")
+            os.makedirs(bundle_dir, mode=MODE_DIR_PUBLIC)
             os.makedirs(macos_dir, mode=MODE_DIR_PUBLIC)
             os.makedirs(layouts_dst, mode=MODE_DIR_PUBLIC)
             os.makedirs(os.path.dirname(web_dst), mode=MODE_DIR_PUBLIC)
@@ -3510,7 +3991,7 @@ def _install_bundle_from_parts(
                 plistlib.dump(_build_bundle_info_plist(bundle_id), pf, fmt=plistlib.FMT_XML, sort_keys=True)
             os.chmod(info_plist_path, MODE_FILE_PUBLIC)
 
-            sign_err, sign_used = _codesign_macos_bundle(app_dir, sign_identity, user=user)
+            sign_err, sign_used = _codesign_macos_bundle(staging_app, sign_identity, user=user)
             if sign_err:
                 raise RuntimeError(sign_err)
         else:
@@ -3548,7 +4029,7 @@ def _install_bundle_from_parts(
             ))
         os.chmod(run_sh_path, MODE_DIR_PUBLIC)
 
-        # Warm-up & self-check: run --help from final path so macOS pays its
+        # Warm-up & self-check: run --help before swapping so macOS pays its
         # first-exec charge outside LaunchAgent startup and proves binary runs.
         probe = run_cmd([bin_dst, "--help"], timeout=BINARY_SELF_CHECK_TIMEOUT_S)
         if probe.returncode != 0:
@@ -3556,6 +4037,13 @@ def _install_bundle_from_parts(
                 f"installed binary self-check (--help) failed (exit {probe.returncode}): "
                 f"{(probe.stderr or probe.stdout).strip()}"
             )
+
+        if is_darwin:
+            # Archive the signed payload under a non-.app directory name so
+            # LaunchServices/nehelper never sees duplicate .app bundles while
+            # keeping immutable versioned snapshots for atomic rollback.
+            payload_dst = os.path.join(bundle_dir, BUNDLE_APP_PAYLOAD_DIR)
+            shutil.copytree(staging_app, payload_dst, symlinks=True, copy_function=_copy_file)
 
         manifest = {
             "bundle_id": bundle_id,
@@ -3575,15 +4063,18 @@ def _install_bundle_from_parts(
             "installed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
         if is_darwin:
-            manifest["app_bundle"] = "FRCVisionServer.app"
+            manifest["app_bundle"] = CANONICAL_APP_BUNDLE_NAME
+            manifest["app_payload"] = BUNDLE_APP_PAYLOAD_DIR
         with open(os.path.join(bundle_dir, "bundle_manifest.json"), "w", encoding="utf-8") as f:
             json.dump(manifest, f, indent=2, sort_keys=True)
             f.write("\n")
 
         _make_readonly_tree(bundle_dir)
+        if is_darwin:
+            _make_readonly_tree(staging_app)
         run_cmd(["sync"], timeout=SYNC_CMD_TIMEOUT_S)
 
-        # Atomic previous/current swap.
+        # Atomic previous/current swap and canonical <prefix>/FRCVisionServer.app swap.
         if os.path.lexists(prev_link):
             old_prev_target = os.readlink(prev_link) if os.path.islink(prev_link) else os.path.realpath(prev_link)
         if os.path.lexists(cur_link):
@@ -3594,10 +4085,14 @@ def _install_bundle_from_parts(
         _atomic_symlink(os.path.join("bundles", bundle_id), cur_link)
         swapped_current = True
         if is_darwin:
-            _atomic_symlink(
-                os.path.join("current", "FRCVisionServer.app"),
-                os.path.join(prefix, "FRCVisionServer.app"),
-            )
+            backup_app = _swap_canonical_macos_app(prefix, staging_app)
+            staging_app = ""
+            if backup_app:
+                try:
+                    _rmtree_readonly(backup_app)
+                except OSError as rm_exc:
+                    log(f"warning: failed to remove previous app backup {backup_app}: {rm_exc}")
+            _migrate_legacy_bundle_apps(prefix)
 
         return {
             "ok": True,
@@ -3624,6 +4119,11 @@ def _install_bundle_from_parts(
                     os.unlink(prev_link)
             except OSError as restore_exc:
                 log(f"warning: failed to restore {prev_link} after install error: {restore_exc}")
+        if staging_app:
+            try:
+                _rmtree_readonly(staging_app)
+            except OSError:
+                pass
         _rmtree_readonly(bundle_dir)
         return {"ok": False, "error": str(exc)}
 
@@ -3763,10 +4263,11 @@ def verb_rollback(req: Dict[str, Any]) -> Dict[str, Any]:
             "error": f"cannot rollback: current and previous point to the same bundle ({prev_abs})",
         }
 
-    prev_app_bin = os.path.join(prev_abs, "FRCVisionServer.app", "Contents", "MacOS", "vision_server")
+    is_darwin = (host_os() == "Darwin")
+    prev_payload_dir = _bundle_macos_payload_dir(prev_abs) if is_darwin else ""
     prev_flat_bin = os.path.join(prev_abs, "vision_server")
-    if host_os() == "Darwin" and os.path.exists(prev_app_bin):
-        prev_bin = prev_app_bin
+    if is_darwin and prev_payload_dir:
+        prev_bin = os.path.join(prev_payload_dir, "Contents", "MacOS", "vision_server")
     else:
         prev_bin = prev_flat_bin
     try:
@@ -3777,17 +4278,49 @@ def verb_rollback(req: Dict[str, Any]) -> Dict[str, Any]:
     if probe.returncode != 0:
         return {"ok": False, "error": f"previous bundle binary self-check failed (exit {probe.returncode})"}
 
-    _atomic_symlink(prev_raw, cur_link)
-    _atomic_symlink(cur_raw, prev_link)
-    if host_os() == "Darwin":
-        app_link = os.path.join(prefix, "FRCVisionServer.app")
-        if os.path.isdir(os.path.join(prefix, "current", "FRCVisionServer.app")):
-            _atomic_symlink(os.path.join("current", "FRCVisionServer.app"), app_link)
-        elif os.path.islink(app_link):
+    staging_app = ""
+    swapped_links = False
+    try:
+        if is_darwin and prev_payload_dir:
+            staging_app = os.path.join(
+                prefix,
+                f".{CANONICAL_APP_BUNDLE_NAME}.staging.{secrets.token_hex(TMP_SUFFIX_BYTES)}",
+            )
+            shutil.copytree(prev_payload_dir, staging_app, symlinks=True, copy_function=_copy_file)
+            _make_readonly_tree(staging_app)
+
+        _atomic_symlink(prev_raw, cur_link)
+        _atomic_symlink(cur_raw, prev_link)
+        swapped_links = True
+
+        if is_darwin:
+            canonical_app = os.path.join(prefix, CANONICAL_APP_BUNDLE_NAME)
+            if staging_app:
+                backup_app = _swap_canonical_macos_app(prefix, staging_app)
+                staging_app = ""
+                if backup_app:
+                    try:
+                        _rmtree_readonly(backup_app)
+                    except OSError as rm_exc:
+                        log(f"warning: failed to remove previous app backup {backup_app}: {rm_exc}")
+            elif os.path.islink(canonical_app):
+                try:
+                    os.unlink(canonical_app)
+                except OSError:
+                    pass
+    except Exception as exc:
+        if swapped_links:
             try:
-                os.unlink(app_link)
+                _atomic_symlink(cur_raw, cur_link)
+                _atomic_symlink(prev_raw, prev_link)
+            except OSError as restore_exc:
+                log(f"warning: failed to restore links after rollback error: {restore_exc}")
+        if staging_app:
+            try:
+                _rmtree_readonly(staging_app)
             except OSError:
                 pass
+        return {"ok": False, "error": f"rollback failed: {exc}"}
     _, manifest = read_current_bundle_manifest(prefix)
     return {
         "ok": True,
@@ -3803,17 +4336,8 @@ def _macos_plist_path(user: str) -> str:
     return os.path.join(user_home_dir(user), "Library", "LaunchAgents", f"{LABEL_MACOS}.plist")
 
 
-def _write_macos_launch_agent_local(user: str, prefix: str) -> str:
-    plist_path = _macos_plist_path(user)
-    plist_dir = os.path.dirname(plist_path)
-    plist_name = os.path.basename(plist_path)
-    _makedirs_owned_under_home_local(
-        plist_dir,
-        user_home_dir(user),
-        leaf_mode=MODE_DIR_PUBLIC,
-        ancestor_mode=MODE_DIR_PUBLIC,
-    )
-    plist_data = {
+def _build_macos_launch_agent_plist(prefix: str) -> Dict[str, Any]:
+    return {
         "Label": LABEL_MACOS,
         "AssociatedBundleIdentifiers": [BUNDLE_IDENTIFIER],
         "LimitLoadToSessionType": "Aqua",
@@ -3829,6 +4353,39 @@ def _write_macos_launch_agent_local(user: str, prefix: str) -> str:
             "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
         },
     }
+
+
+def _macos_launch_agent_needs_update(plist_path: str, prefix: str) -> bool:
+    """Return True if the LaunchAgent plist is missing, unreadable, or stale."""
+    if not os.path.lexists(plist_path) or os.path.islink(plist_path) or not os.path.isfile(plist_path):
+        return True
+    try:
+        fd = os.open(plist_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as f:
+            existing = plistlib.load(f)
+    except (OSError, plistlib.InvalidFileException, ValueError, TypeError):
+        return True
+    return existing != _build_macos_launch_agent_plist(prefix)
+
+
+def _macos_launch_agent_needs_update_for_user(user: str, prefix: str) -> bool:
+    if _need_privilege_drop(user):
+        res = _run_as_dropped_user_op(user, "check-launch-agent", {"user": user, "prefix": prefix})
+        return bool(res.get("needs_update", True))
+    return _macos_launch_agent_needs_update(_macos_plist_path(user), prefix)
+
+
+def _write_macos_launch_agent_local(user: str, prefix: str) -> str:
+    plist_path = _macos_plist_path(user)
+    plist_dir = os.path.dirname(plist_path)
+    plist_name = os.path.basename(plist_path)
+    _makedirs_owned_under_home_local(
+        plist_dir,
+        user_home_dir(user),
+        leaf_mode=MODE_DIR_PUBLIC,
+        ancestor_mode=MODE_DIR_PUBLIC,
+    )
+    plist_data = _build_macos_launch_agent_plist(prefix)
     dir_fd = _open_dir_nofollow(plist_dir)
     try:
         st = _stat_in_dir_nofollow(dir_fd, plist_name)
@@ -3921,7 +4478,7 @@ def verb_gate_and_restart(req: Dict[str, Any]) -> Dict[str, Any]:
     if sysname == "Darwin":
         plist_path = _macos_plist_path(user)
         plist_written = False
-        if enable_boot or not os.path.isfile(plist_path):
+        if enable_boot or _macos_launch_agent_needs_update_for_user(user, prefix):
             plist_path = _write_macos_launch_agent(user, prefix)
             plist_written = True
         uid = user_uid(user)
@@ -4600,7 +5157,7 @@ def verb_clean(req: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def verb_ensure_signing(req: Dict[str, Any]) -> Dict[str, Any]:
-    """Ensure local macOS code signing identity & unlocked keychain exist."""
+    """Ensure local macOS code signing identity, unlocked keychain, and optional System trust."""
     if host_os() != "Darwin":
         return {"ok": True, "unmanaged": True, "detail": "codesigning is not used on Linux"}
     user = resolve_vision_user(req)
@@ -4608,13 +5165,20 @@ def verb_ensure_signing(req: Dict[str, Any]) -> Dict[str, Any]:
     if req_id == "-":
         return {"ok": True, "sign_identity": "-", "detail": "ad-hoc signing selected"}
     target_id = DEFAULT_SIGN_IDENTITY_NAME if req_id in ("", "auto") else req_id
+    trust_system = bool(req.get("trust_system"))
     err, used_id, kc_path = ensure_local_signing_identity(
         user,
         identity_name=target_id,
+        trust_system=trust_system,
     )
     if err:
         return {"ok": False, "error": err}
-    return {"ok": True, "sign_identity": used_id, "keychain": kc_path}
+    return {
+        "ok": True,
+        "sign_identity": used_id,
+        "keychain": kc_path,
+        "system_trusted": bool(trust_system and not _is_apple_issued_identity(used_id)),
+    }
 
 
 def verb_recover_network(req: Dict[str, Any]) -> Dict[str, Any]:
@@ -4706,6 +5270,23 @@ def _handle_user_op_json(op: str, payload: Any) -> int:
             user = validate_user(str(payload["user"]))
             home, _ = _resolve_ack_user_home_and_uid(user)
             _write_net_ack_local(home, str(payload["ack_dir"]), str(payload["ack_path"]), str(payload["tx_id"]))
+        elif op == "export-signing-cert-pem":
+            user = validate_user(str(payload["user"]))
+            ident = str(payload.get("identity_name") or DEFAULT_SIGN_IDENTITY_NAME)
+            kc_path = str(payload.get("kc_path") or "")
+            err, pem_text, cert_sha1, cert_cn = _export_signing_cert_pem_local(
+                user, ident, kc_path=kc_path
+            )
+            out["err"] = err
+            out["pem"] = pem_text
+            out["sha1"] = cert_sha1
+            out["cert_cn"] = cert_cn
+        elif op == "check-launch-agent":
+            user = validate_user(str(payload["user"]))
+            prefix = validate_prefix(str(payload["prefix"]))
+            out["needs_update"] = _macos_launch_agent_needs_update(
+                _macos_plist_path(user), prefix
+            )
         elif op == "write-launch-agent":
             user = validate_user(str(payload["user"]))
             prefix = validate_prefix(str(payload["prefix"]))

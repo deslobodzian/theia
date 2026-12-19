@@ -557,7 +557,7 @@ class CliFlowTest(unittest.TestCase):
             self.assertFalse(rb_verify_payload["auto_rollback"])
             self.assertEqual(rb_verify_payload["expected_bundle_id"], "b1")
 
-    def test_setup_signing_dry_run_and_non_sudo_agent_call(self):
+    def test_setup_signing_dry_run_and_sudo_system_trust_agent_call(self):
         with tempfile.TemporaryDirectory() as td:
             with open(os.path.join(td, "deploy.toml"), "w", encoding="utf-8") as f:
                 f.write('[vision_host]\naddress = "10.0.0.253"\n')
@@ -581,12 +581,20 @@ class CliFlowTest(unittest.TestCase):
 
                 def call_agent(self, verb, payload, use_sudo=False, **_kw):
                     calls.append((verb, use_sudo, payload))
-                    return {"ok": True, "sign_identity": "FRC Vision Local Signer", "keychain": "/Users/outliers/Library/Keychains/frc-vision-signing.keychain-db"}
+                    return {
+                        "ok": True,
+                        "sign_identity": "FRC Vision Local Signer",
+                        "keychain": "/Users/outliers/Library/Keychains/frc-vision-signing.keychain-db",
+                        "system_trusted": True,
+                    }
 
             with mock.patch.object(cli, "SshSession", FakeSession):
                 rc2 = cli.main(["--repo", td, "setup-signing", "outliers@10.0.0.253"])
             self.assertEqual(rc2, 0)
-            self.assertEqual(calls, [("ensure-signing", False, {"user": "outliers", "sign_identity": "auto"})])
+            self.assertEqual(
+                calls,
+                [("ensure-signing", True, {"user": "outliers", "sign_identity": "auto", "trust_system": True})],
+            )
 
     def test_linux_auto_rollback_restarts_service_with_sudo(self):
         with tempfile.TemporaryDirectory() as td:

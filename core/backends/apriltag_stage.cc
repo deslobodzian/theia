@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -21,11 +22,6 @@ constexpr double kFallbackPinholeFocalScale = 0.8;
 // initial CameraModel has no dimensions yet.
 constexpr int kDefaultGpuInitWidthPx = 1280;
 constexpr int kDefaultGpuInitHeightPx = 720;
-// Subpixel quantization + lens systematic corner sigma floor (px) added in
-// quadrature to GPU anisotropic corner covariances.
-constexpr double kCornerSystematicSigmaPx = 0.15;
-constexpr double kCornerSystematicVarPx2 =
-    kCornerSystematicSigmaPx * kCornerSystematicSigmaPx;
 // Effectively unconstrained yaw prior sigma (rad) when enforcing only the
 // planar floor constraint without an external gyro heading.
 constexpr double kUnconstrainedHeadingSigmaRad = 1e3;
@@ -572,10 +568,13 @@ void AprilTagStage::Process(const StageContext& ctx, FrameResult& result) {
         static_cast<double>(ctx.effective_capture_ns) * kSecondsPerNs;
     obs.camera_id = static_cast<int32_t>(cfg.camera_id);
     if (td.has_corner_cov) {
+      const double sys_sigma_px =
+          EffectiveCornerSystematicSigmaPx(ctx.calibration_reproj_error_px);
+      const double sys_var_px2 = sys_sigma_px * sys_sigma_px;
       auto cov = td.corner_cov;
       for (auto& c : cov) {
-        c[0] += kCornerSystematicVarPx2;
-        c[2] += kCornerSystematicVarPx2;
+        c[0] += sys_var_px2;
+        c[2] += sys_var_px2;
       }
       obs.set_corner_covariances(cov);
     } else {
@@ -725,6 +724,75 @@ void AprilTagStage::Process(const StageContext& ctx, FrameResult& result) {
     }
 
     if (solved.valid) {
+      const size_t num_rejected_by_solver =
+          (solved.rejected_tags > 0)
+              ? static_cast<size_t>(solved.rejected_tags)
+              : 0u;
+      const size_t inlier_count =
+          (solved.inlier_tags > 0)
+              ? static_cast<size_t>(solved.inlier_tags)
+              : valid_obs.size();
+      if (num_rejected_by_solver > 0u && inlier_count < valid_obs.size()) {
+        // Project each valid tag under the solved camera pose and mark the
+        // worst-error rejected tag(s) as multi_tag_outlier so per-tag status
+        // and mean_range stay consistent with pose.tag_count.
+        const gpu_apriltags::SE3 T_cam_field =
+            solved.pose.compose(T_robot_cam).inverse();
+        std::vector<std::pair<double, size_t>> tag_errors;
+        tag_errors.reserve(valid_obs.size());
+        for (size_t k = 0; k < valid_obs.size(); ++k) {
+          const auto& obs = valid_obs[k];
+          const auto* entry = ctx.layout.solver_layout.find(obs.tag_id);
+          double rms_px = std::numeric_limits<double>::infinity();
+          if (entry) {
+            const auto local_corners =
+                gpu_apriltags::tag_object_corners(obs.tag_size_m);
+            double sum_sq = 0.0;
+            bool ok_proj = true;
+            for (size_t c = 0; c < 4; ++c) {
+              const auto p_field =
+                  entry->T_field_tag.transform_point(local_corners[c]);
+              const auto p_cam = T_cam_field.transform_point(p_field);
+              const auto pr = ctx.camera_model.project(p_cam);
+              if (!pr.valid || !std::isfinite(pr.u) || !std::isfinite(pr.v)) {
+                ok_proj = false;
+                break;
+              }
+              const double du = pr.u - obs.corners[c][0];
+              const double dv = pr.v - obs.corners[c][1];
+              sum_sq += du * du + dv * dv;
+            }
+            if (ok_proj && std::isfinite(sum_sq)) {
+              rms_px = std::sqrt(sum_sq * 0.25);
+            }
+          }
+          tag_errors.emplace_back(rms_px, k);
+        }
+        std::sort(tag_errors.begin(), tag_errors.end(),
+                  [](const auto& a, const auto& b) {
+                    if (a.first != b.first) return a.first > b.first;
+                    return a.second < b.second;
+                  });
+        const size_t to_reject =
+            std::min(num_rejected_by_solver, valid_obs.size() - inlier_count);
+        std::vector<bool> rejected_mask(valid_obs.size(), false);
+        for (size_t r = 0; r < to_reject; ++r) {
+          const size_t k = tag_errors[r].second;
+          rejected_mask[k] = true;
+          auto& td = result.tags[valid_indices[k]];
+          td.valid = false;
+          td.reject_reason = "multi_tag_outlier";
+        }
+        std::vector<size_t> inlier_indices;
+        inlier_indices.reserve(valid_indices.size() - to_reject);
+        for (size_t k = 0; k < valid_indices.size(); ++k) {
+          if (!rejected_mask[k]) inlier_indices.push_back(valid_indices[k]);
+        }
+        if (!inlier_indices.empty()) {
+          valid_indices = std::move(inlier_indices);
+        }
+      }
+
       double mean_range = 0.0;
       for (size_t idx : valid_indices) {
         mean_range += result.tags[idx].range_m;

@@ -206,6 +206,26 @@ inline constexpr double kMinMaxReprojErrorPx = 0.5;
 inline constexpr double kMaxMaxReprojErrorPx = 25.0;
 inline constexpr double kDefaultMaxReprojErrorPx = 3.5;
 inline constexpr double kDefaultCornerSigmaPx = 0.5;
+// Systematic corner-error floor (px) folded in quadrature into GPU Fisher
+// corner covariances to account for residual lens distortion and real FRC
+// field tag placement tolerances (~3-6 mm). Keeps multi-tag chi2 outlier gating
+// (threshold 25.0, 8 DOF) from rejecting valid ~0.5 px edge tags while still
+// rejecting genuinely corrupted >= 2.5 px tags (chi2 >= 123).
+inline constexpr double kCornerSystematicSigmaPx = 0.45;
+inline constexpr double kCornerSystematicVarPx2 =
+    kCornerSystematicSigmaPx * kCornerSystematicSigmaPx;
+// Upper cap on calibration-RMS-informed corner floor (matches Poor cal ceiling).
+inline constexpr double kMaxEffectiveCornerSigmaFloorPx = 0.80;
+
+inline double EffectiveCornerSystematicSigmaPx(
+    double calibration_reproj_error_px) noexcept {
+  if (!std::isfinite(calibration_reproj_error_px) ||
+      calibration_reproj_error_px <= 0.0) {
+    return kCornerSystematicSigmaPx;
+  }
+  return std::clamp(calibration_reproj_error_px, kCornerSystematicSigmaPx,
+                    kMaxEffectiveCornerSigmaFloorPx);
+}
 // ~1.0 deg camera mount angular uncertainty and 1 cm translational uncertainty.
 inline constexpr double kDefaultMountAngleStdRad = 0.0175;
 inline constexpr double kDefaultMountTranslationStdM = 0.01;
@@ -385,6 +405,9 @@ struct PipelineConfig {
   // 2D tag detection still runs (enabling guided calibration capture), while
   // 3D pose output is suppressed with pose_trust = "uncalibrated".
   bool calibrated{true};
+  // Active per-resolution calibration RMS (px); <= 0 uses
+  // kCornerSystematicSigmaPx as the systematic corner-error floor.
+  double calibration_reproj_error_px{0.0};
 
   // Optional planar floor prior when no external IMU prior is provided.
   bool use_floor_constraint_without_imu{true};
@@ -447,7 +470,8 @@ class VisionPipeline {
   void UpdateDetectorSettings(const DetectorSettings& settings);
   void UpdateCameraModel(const gpu_apriltags::CameraModel& camera_model);
   void UpdateCalibration(const gpu_apriltags::CameraModel& camera_model,
-                         bool calibrated);
+                         bool calibrated,
+                         double calibration_reproj_error_px = 0.0);
   void SetCalibrated(bool calibrated);
   void UpdateExtrinsics(std::optional<CameraExtrinsics> extrinsics);
   void UpdateFieldLayout(const FieldLayout& layout);
