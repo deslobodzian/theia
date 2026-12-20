@@ -596,7 +596,8 @@ TEST(MatchRoutesIntegrationTest,
         400);
     EXPECT_EQ(DoHttp(port, "DELETE", "/api/matches/..%2Fsecret").status, 400);
 
-    // 8. Match Lock blocks POST /api/matches/config and DELETE /api/matches/<id>.
+    // 8. Match Lock blocks POST /api/matches/{config,start,stop} and
+    //    DELETE /api/matches/<id>.
     ASSERT_EQ(
         DoHttp(port, "POST", "/api/config/match-lock", R"({"locked":true})")
             .status,
@@ -605,6 +606,8 @@ TEST(MatchRoutesIntegrationTest,
                      R"({"trigger_mode":"off"})")
                   .status,
               423);
+    EXPECT_EQ(DoHttp(port, "POST", "/api/matches/start", "{}").status, 423);
+    EXPECT_EQ(DoHttp(port, "POST", "/api/matches/stop", "{}").status, 423);
     EXPECT_EQ(
         DoHttp(port, "DELETE", "/api/matches/" + recorded_match_id).status,
         423);
@@ -612,6 +615,27 @@ TEST(MatchRoutesIntegrationTest,
         DoHttp(port, "POST", "/api/config/match-lock", R"({"locked":false})")
             .status,
         200);
+
+    // 8b. Symlinked video file inside a match directory fails closed (O_NOFOLLOW).
+    {
+      const auto secret_file = tmp_dir / "outside_secret.mp4";
+      {
+        std::ofstream sf(secret_file, std::ios::binary);
+        sf << "TOP_SECRET_DATA";
+      }
+      const auto symlink_mp4 =
+          rec_dir / "matches" / recorded_match_id / "evil_link.mp4";
+      std::error_code sym_ec;
+      std::filesystem::create_symlink(secret_file, symlink_mp4, sym_ec);
+      if (!sym_ec) {
+        const auto sym_resp =
+            DoHttp(port, "GET",
+                   "/api/matches/" + recorded_match_id + "/video/evil_link.mp4");
+        EXPECT_EQ(sym_resp.status, 404) << sym_resp.body;
+        std::filesystem::remove(symlink_mp4, sym_ec);
+      }
+      std::filesystem::remove(secret_file, sym_ec);
+    }
 
     // 9. DELETE succeeds once unlocked; subsequent GET returns 404.
     const auto del_resp =

@@ -86,53 +86,6 @@ void FsyncDirectoryBestEffort(const std::filesystem::path& dir) noexcept {
   }
 }
 
-bool ValidateFieldMeshFilename(std::string_view raw_filename,
-                               std::string* error) {
-  if (raw_filename.empty()) {
-    if (error) *error = "field mesh filename is required";
-    return false;
-  }
-  if (raw_filename.size() > kMaxFieldMeshFilenameBytes) {
-    if (error) *error = "field mesh filename exceeds maximum length";
-    return false;
-  }
-  if (raw_filename.front() == '.') {
-    if (error) *error = "hidden dotfiles are not allowed";
-    return false;
-  }
-  if (raw_filename.front() == ' ' || raw_filename.back() == ' ') {
-    if (error) {
-      *error = "field mesh filename cannot start or end with whitespace";
-    }
-    return false;
-  }
-  if (raw_filename.find("..") != std::string_view::npos) {
-    if (error) *error = "field mesh filename cannot contain '..'";
-    return false;
-  }
-  for (unsigned char c : raw_filename) {
-    if (c < kMinPrintableAscii || c == kAsciiDel) {
-      if (error) *error = "field mesh filename contains control characters";
-      return false;
-    }
-    if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' ||
-        c == '"' || c == '<' || c == '>' || c == '|') {
-      if (error) {
-        *error = "field mesh filename must be a plain basename without path "
-                 "separators or reserved characters";
-      }
-      return false;
-    }
-  }
-  const std::string lower = ToLowerAscii(raw_filename);
-  if (!lower.ends_with(kGlbExtension) ||
-      lower.size() <= kGlbExtension.size()) {
-    if (error) *error = "field mesh filename must have a .glb extension";
-    return false;
-  }
-  return true;
-}
-
 bool WriteTempFileAndSync(const std::filesystem::path& tmp_path,
                           std::span<const uint8_t> bytes,
                           std::string* error) {
@@ -249,6 +202,53 @@ std::unordered_set<std::string> TokenizeFieldNameLower(std::string_view text) {
 }
 
 }  // namespace
+
+bool ValidateFieldMeshFilename(std::string_view raw_filename,
+                               std::string* error) {
+  if (raw_filename.empty()) {
+    if (error) *error = "field mesh filename is required";
+    return false;
+  }
+  if (raw_filename.size() > kMaxFieldMeshFilenameBytes) {
+    if (error) *error = "field mesh filename exceeds maximum length";
+    return false;
+  }
+  if (raw_filename.front() == '.') {
+    if (error) *error = "hidden dotfiles are not allowed";
+    return false;
+  }
+  if (raw_filename.front() == ' ' || raw_filename.back() == ' ') {
+    if (error) {
+      *error = "field mesh filename cannot start or end with whitespace";
+    }
+    return false;
+  }
+  if (raw_filename.find("..") != std::string_view::npos) {
+    if (error) *error = "field mesh filename cannot contain '..'";
+    return false;
+  }
+  for (unsigned char c : raw_filename) {
+    if (c < kMinPrintableAscii || c == kAsciiDel) {
+      if (error) *error = "field mesh filename contains control characters";
+      return false;
+    }
+    if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' ||
+        c == '"' || c == '<' || c == '>' || c == '|') {
+      if (error) {
+        *error = "field mesh filename must be a plain basename without path "
+                 "separators or reserved characters";
+      }
+      return false;
+    }
+  }
+  const std::string lower = ToLowerAscii(raw_filename);
+  if (!lower.ends_with(kGlbExtension) ||
+      lower.size() <= kGlbExtension.size()) {
+    if (error) *error = "field mesh filename must have a .glb extension";
+    return false;
+  }
+  return true;
+}
 
 nlohmann::json FieldMeshEntry::ToJson() const {
   return nlohmann::json{

@@ -66,6 +66,11 @@ struct MatchRouteContext {
   std::shared_ptr<vision::MatchVideoRecorder> recorder;
   std::function<int64_t()> now_ns;
   std::function<bool()> is_match_locked;
+  // Executes `action` while holding the server's match_lock_gate_mu_ shared
+  // lock if Match Lock is inactive; returns false without running `action` if
+  // Match Lock is active (eliminating TOCTOU races with concurrent lock).
+  std::function<bool(const std::function<void()>& action)>
+      run_under_match_lock_gate;
   // Validates & commits a partial MatchRecordingSettings JSON patch under
   // server lock ordering, returning the updated AppSnapshot JSON on success.
   std::function<bool(const nlohmann::json& patch,

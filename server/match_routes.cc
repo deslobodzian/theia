@@ -270,7 +270,8 @@ void StreamMatchVideoFile(int client_fd,
     return;
   }
 
-  const int file_fd = ::open(file_path.c_str(), O_RDONLY | O_CLOEXEC);
+  const int file_fd =
+      ::open(file_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
   if (file_fd < 0) {
     SendSimpleStatusResponse(client_fd, kHttpNotFound, "Not Found",
                              R"({"error":"failed opening match video"})",
@@ -434,7 +435,18 @@ bool HandleMatchHttpRoute(const MatchRouteContext& ctx) {
     return true;
   }
 
-  // 3. POST /api/matches/start (safe operational control)
+  auto run_if_unlocked = [&](const std::function<void()>& action) -> bool {
+    if (ctx.run_under_match_lock_gate) {
+      return ctx.run_under_match_lock_gate(action);
+    }
+    if (ctx.is_match_locked && ctx.is_match_locked()) {
+      return false;
+    }
+    action();
+    return true;
+  };
+
+  // 3. POST /api/matches/start (Match Lock 423 gated)
   if (ctx.method == "POST" && ctx.path == "/api/matches/start") {
     std::string label;
     if (!ctx.body.empty()) {
@@ -466,7 +478,13 @@ bool HandleMatchHttpRoute(const MatchRouteContext& ctx) {
 
     vision::MatchManifest manifest;
     std::string err;
-    const auto rc = ctx.recorder->StartManual(label, now_ns, &manifest, &err);
+    vision::MatchControlResult rc = vision::MatchControlResult::kError;
+    if (!run_if_unlocked([&]() {
+          rc = ctx.recorder->StartManual(label, now_ns, &manifest, &err);
+        })) {
+      if (ctx.send_match_locked) ctx.send_match_locked();
+      return true;
+    }
     if (rc == vision::MatchControlResult::kAlreadyActive) {
       send_json(kHttpConflict,
                 {{"error", err.empty() ? "match recording is already active"
@@ -488,11 +506,17 @@ bool HandleMatchHttpRoute(const MatchRouteContext& ctx) {
     return true;
   }
 
-  // 4. POST /api/matches/stop (safe operational control)
+  // 4. POST /api/matches/stop (Match Lock 423 gated)
   if (ctx.method == "POST" && ctx.path == "/api/matches/stop") {
     vision::MatchManifest manifest;
     std::string err;
-    const auto rc = ctx.recorder->StopActive(now_ns, &manifest, &err);
+    vision::MatchControlResult rc = vision::MatchControlResult::kError;
+    if (!run_if_unlocked([&]() {
+          rc = ctx.recorder->StopActive(now_ns, &manifest, &err);
+        })) {
+      if (ctx.send_match_locked) ctx.send_match_locked();
+      return true;
+    }
     if (rc == vision::MatchControlResult::kNotActive) {
       send_json(kHttpConflict,
                 {{"error", err.empty() ? "no active match recording" : err}});
@@ -551,14 +575,16 @@ bool HandleMatchHttpRoute(const MatchRouteContext& ctx) {
     return true;
   }
 
-  // 6. DELETE /api/matches/<match_id> (Match Lock 423 gated)
+  // 6. DELETE /api/matches/<match_id> (Match Lock 423 gated atomically)
   if (tail.empty() && ctx.method == "DELETE") {
-    if (ctx.is_match_locked && ctx.is_match_locked()) {
+    std::string err;
+    vision::MatchDeleteResult drc = vision::MatchDeleteResult::kError;
+    if (!run_if_unlocked([&]() {
+          drc = ctx.recorder->DeleteMatch(match_id, &err);
+        })) {
       if (ctx.send_match_locked) ctx.send_match_locked();
       return true;
     }
-    std::string err;
-    const auto drc = ctx.recorder->DeleteMatch(match_id, &err);
     switch (drc) {
       case vision::MatchDeleteResult::kDeleted:
         if (ctx.bump_state_version) ctx.bump_state_version();

@@ -180,7 +180,7 @@ bool ReadRegularFileBytes(const std::filesystem::path& path,
 // live byte progress sampling from `dest_path`.
 bool FetchFileViaCurl(std::string_view url,
                       const std::filesystem::path& dest_path,
-                      uint64_t /*expected_size_bytes*/,
+                      uint64_t expected_size_bytes,
                       const std::atomic<bool>& cancel_flag,
                       const std::function<void(uint64_t)>& on_bytes_progress,
                       std::string* error) {
@@ -193,6 +193,17 @@ bool FetchFileViaCurl(std::string_view url,
     if (error) *error = "curl binary is unavailable for catalog downloads";
     return false;
   }
+
+  // Cap downloaded bytes both via curl --max-filesize and live stat() polling
+  // so a compromised or misconfigured remote host cannot fill the coprocessor
+  // SSD.
+  const uint64_t hard_max_bytes =
+      std::max<uint64_t>(kMaxModelUploadBytes, kMaxFieldMeshUploadBytes);
+  const uint64_t max_allowed_bytes =
+      (expected_size_bytes > 0 && expected_size_bytes <= hard_max_bytes)
+          ? std::min<uint64_t>(hard_max_bytes,
+                               expected_size_bytes + 16u * 1024u * 1024u)
+          : hard_max_bytes;
 
   int err_pipe[2]{-1, -1};
   if (::pipe(err_pipe) != 0) {
@@ -215,6 +226,8 @@ bool FetchFileViaCurl(std::string_view url,
       std::to_string(kCatalogCurlConnectTimeoutS),
       "--max-time",
       std::to_string(kCatalogCurlMaxTimeS),
+      "--max-filesize",
+      std::to_string(max_allowed_bytes),
       "--proto",
       "=https",
       "--proto-redir",
@@ -230,6 +243,10 @@ bool FetchFileViaCurl(std::string_view url,
     argv.push_back(arg.data());
   }
   argv.push_back(nullptr);
+
+  const long max_fd = ::sysconf(_SC_OPEN_MAX);
+  const int close_limit =
+      (max_fd > 0 && max_fd < 65536) ? static_cast<int>(max_fd) : 4096;
 
   const pid_t pid = ::fork();
   if (pid < 0) {
@@ -249,8 +266,9 @@ bool FetchFileViaCurl(std::string_view url,
       if (dev_null > STDERR_FILENO) ::close(dev_null);
     }
     (void)::dup2(err_pipe[1], STDERR_FILENO);
-    ::close(err_pipe[0]);
-    ::close(err_pipe[1]);
+    for (int fd = STDERR_FILENO + 1; fd < close_limit; ++fd) {
+      ::close(fd);
+    }
     ::execv(curl_exe.c_str(), argv.data());
     ::_exit(kCurlExitCodeExecFailed);
   }
@@ -263,6 +281,7 @@ bool FetchFileViaCurl(std::string_view url,
   int wait_status = 0;
   bool cancelled = false;
   bool timed_out = false;
+  bool size_exceeded = false;
   const auto deadline = std::chrono::steady_clock::now() +
                         std::chrono::milliseconds(kCatalogCurlTimeoutMs);
 
@@ -312,10 +331,17 @@ bool FetchFileViaCurl(std::string_view url,
           std::chrono::milliseconds(kCatalogCurlPollIntervalMs));
     }
 
-    if (on_bytes_progress) {
+    {
       struct stat st {};
       if (::stat(dest_path.c_str(), &st) == 0 && st.st_size > 0) {
-        on_bytes_progress(static_cast<uint64_t>(st.st_size));
+        const uint64_t cur_bytes = static_cast<uint64_t>(st.st_size);
+        if (cur_bytes > max_allowed_bytes) {
+          size_exceeded = true;
+          break;
+        }
+        if (on_bytes_progress) {
+          on_bytes_progress(cur_bytes);
+        }
       }
     }
 
@@ -357,6 +383,12 @@ bool FetchFileViaCurl(std::string_view url,
   }
   if (timed_out) {
     if (error) *error = "download timed out";
+    return false;
+  }
+  if (size_exceeded) {
+    std::error_code rm_ec;
+    std::filesystem::remove(dest_path, rm_ec);
+    if (error) *error = "download exceeded maximum allowed file size";
     return false;
   }
   if (!WIFEXITED(wait_status) || WEXITSTATUS(wait_status) != 0) {

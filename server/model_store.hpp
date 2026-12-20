@@ -70,6 +70,11 @@ std::filesystem::path DefaultModelsDir();
 std::vector<ModelEntry> ListModelsInDirectory(
     const std::filesystem::path& dir);
 
+// Validates an uploaded model filename (basename only, no traversal, dotfiles,
+// control chars, or unsupported extension) before reading request bodies.
+bool ValidateModelUploadFilename(std::string_view raw_filename,
+                                 std::string* error = nullptr);
+
 // Validates and saves an uploaded model into `models_dir`.
 // Accepts `.mlmodel` and `.onnx` (written atomically via temp + fsync + rename)
 // and `.mlpackage.zip` / `.mlmodelc.zip` (validated entry-by-entry with

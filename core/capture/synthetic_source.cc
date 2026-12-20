@@ -588,7 +588,9 @@ void SyntheticCameraSource::RunLoop() {
   int64_t pacing_period_ns = 0;
 
   while (running_.load(std::memory_order_acquire)) {
-    const int64_t frame_start = steady_now_ns();
+    const int64_t wall_now_ns = steady_now_ns();
+    const int64_t frame_start =
+        options_.clock_fn ? options_.clock_fn() : wall_now_ns;
     double base_fps = kDefaultSyntheticFps;
     double fps = kDefaultSyntheticFps;
     PixelFormat emit_format = PixelFormat::kGray8;
@@ -735,7 +737,7 @@ void SyntheticCameraSource::RunLoop() {
     }
     if (!used_external_pose) {
       const double elapsed_s =
-          static_cast<double>(frame_start - epoch_ns) * kSecondsPerNs;
+          static_cast<double>(wall_now_ns - epoch_ns) * kSecondsPerNs;
       const double phase =
           kTwoPi * elapsed_s / std::max(1.0, cycle_period_s);
       const double rx =

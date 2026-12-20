@@ -116,6 +116,10 @@ class SyntheticCameraSource final : public CameraSource {
     using SimTruthProvider =
         std::function<SyntheticSimTruth(int64_t capture_time_ns)>;
     SimTruthProvider sim_truth_provider;
+    // Optional injectable host monotonic clock (ns) for frame capture
+    // timestamps (defaults to steady_now_ns()). Keeps synthetic capture
+    // timestamps aligned with injectable test clocks.
+    std::function<int64_t()> clock_fn;
   };
 
   explicit SyntheticCameraSource(Options options);

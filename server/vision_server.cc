@@ -84,6 +84,18 @@ constexpr size_t kMaxWsClients = 32;
 constexpr size_t kMaxHttpHeaderBytes = 65536;
 constexpr size_t kMaxHttpBodyBytes = 2u * 1024u * 1024u;
 constexpr size_t kHttpUploadRecvChunkBytes = 65536u;
+// Limit concurrent large binary uploads (models / 3D meshes) so parallel HTTP
+// workers cannot exhaust coprocessor RAM (2 * 256 MiB max transient buffers).
+constexpr int kMaxConcurrentLargeUploads = 2;
+// Cap initial upload buffer reservation so a spoofed large Content-Length
+// header cannot force an immediate 256 MiB allocation before payload bytes arrive.
+constexpr size_t kInitialUploadReserveCapBytes = 1u * 1024u * 1024u;
+// Wall-clock deadline for completing a single large binary upload.
+constexpr int64_t kMaxUploadDurationNs = 120LL * vision::kNsPerS;
+// Maximum recording asset size served by GET /api/recordings/<fname>.
+constexpr size_t kMaxRecordingServeBytes = 32u * 1024u * 1024u;
+// Chunk size for streaming regular files (.glb meshes, recorded frames) over HTTP.
+constexpr size_t kFileStreamChunkBytes = 128u * 1024u;
 constexpr std::string_view kModelUploadRoutePath = "/api/models/upload";
 constexpr std::string_view kFieldMeshUploadRoutePath = "/api/field/mesh/upload";
 constexpr int kListenBacklog = 64;
@@ -420,8 +432,9 @@ bool WriteAtomicallyToFile(const std::filesystem::path& path,
   const std::filesystem::path tmp_path =
       path.string() + ".tmp." + std::to_string(::getpid()) + "." +
       std::to_string(seq);
-  const int fd =
-      ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, kAtomicFileMode);
+  const int fd = ::open(tmp_path.c_str(),
+                        O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
+                        kAtomicFileMode);
   if (fd < 0) {
     if (error) *error = "failed to open temp file: " + std::string(std::strerror(errno));
     return false;
@@ -561,6 +574,85 @@ void SendHttpResponseImpl(int fd, int status, const std::string& content_type,
   }
 }
 
+// Streams a regular, non-symlink file directly from a single `O_NOFOLLOW` file
+// descriptor in bounded chunks (`kFileStreamChunkBytes`) so large assets never
+// trigger full-file heap allocations or open/stat TOCTOU races. Returns false
+// BEFORE writing any bytes to `client_fd` if the file cannot be opened, is a
+// symlink/non-regular file, or violates size bounds.
+bool StreamRegularFileHttp(int client_fd,
+                           const std::filesystem::path& file_path,
+                           const std::string& content_type,
+                           size_t max_bytes,
+                           bool allow_empty,
+                           const std::atomic<bool>* stop = nullptr) {
+  const int ffd = ::open(file_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (ffd < 0) return false;
+  struct ScopedFd {
+    int fd{-1};
+    ~ScopedFd() {
+      if (fd >= 0) ::close(fd);
+    }
+  } guard{ffd};
+
+  struct stat st {};
+  if (::fstat(ffd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+    return false;
+  }
+  const uint64_t file_size = static_cast<uint64_t>(st.st_size);
+  if ((!allow_empty && file_size == 0u) || file_size > max_bytes) {
+    return false;
+  }
+
+  std::ostringstream hdr;
+  hdr << "HTTP/1.1 " << kHttpStatusOk << " " << StatusTextForCode(kHttpStatusOk)
+      << "\r\nContent-Type: " << content_type
+      << "\r\nContent-Length: " << file_size
+      << "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+  const std::string h = hdr.str();
+  if (!SendAllFd(client_fd, reinterpret_cast<const uint8_t*>(h.data()),
+                 h.size(), kDefaultSocketSendTimeoutMs, stop)) {
+    return true;  // Response headers were already committed to the socket.
+  }
+  if (file_size == 0u) return true;
+
+  std::vector<uint8_t> chunk(
+      std::min<size_t>(kFileStreamChunkBytes, static_cast<size_t>(file_size)));
+  uint64_t remaining = file_size;
+  while (remaining > 0u) {
+    if (stop && stop->load(std::memory_order_acquire)) break;
+    const size_t want =
+        static_cast<size_t>(std::min<uint64_t>(chunk.size(), remaining));
+    const ssize_t n = ::read(ffd, chunk.data(), want);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (n == 0) break;
+    if (!SendAllFd(client_fd, chunk.data(), static_cast<size_t>(n),
+                   kDefaultSocketSendTimeoutMs, stop)) {
+      break;
+    }
+    remaining -= static_cast<uint64_t>(n);
+  }
+  return true;
+}
+
+bool HeaderHasTokenCaseInsensitive(std::string_view header_value,
+                                   std::string_view expected_lower) {
+  size_t pos = 0;
+  while (pos < header_value.size()) {
+    const size_t comma = header_value.find(',', pos);
+    const std::string_view part =
+        (comma == std::string_view::npos)
+            ? header_value.substr(pos)
+            : header_value.substr(pos, comma - pos);
+    if (ToLowerAscii(TrimAscii(part)) == expected_lower) return true;
+    if (comma == std::string_view::npos) break;
+    pos = comma + 1u;
+  }
+  return false;
+}
+
 enum class HttpFramingStatus : uint8_t {
   kOk = 0,
   kBadRequest = 1,
@@ -623,6 +715,8 @@ HttpFramingResult ParseHttpFraming(std::string_view hdr_block,
   }
 
   bool saw_content_length = false;
+  bool saw_host = false;
+  bool saw_origin = false;
   size_t pos = first_crlf + 2;
   while (pos < hdr_block.size()) {
     const size_t next_crlf = hdr_block.find("\r\n", pos);
@@ -664,6 +758,22 @@ HttpFramingResult ParseHttpFraming(std::string_view hdr_block,
       res.status = HttpFramingStatus::kNotImplemented;
       res.error = "Transfer-Encoding is not supported";
       return res;
+    }
+    if (name == "host") {
+      if (saw_host) {
+        res.status = HttpFramingStatus::kBadRequest;
+        res.error = "duplicate Host header";
+        return res;
+      }
+      saw_host = true;
+    }
+    if (name == "origin") {
+      if (saw_origin) {
+        res.status = HttpFramingStatus::kBadRequest;
+        res.error = "duplicate Origin header";
+        return res;
+      }
+      saw_origin = true;
     }
     if (name == "content-length") {
       if (saw_content_length) {
@@ -2019,10 +2129,13 @@ std::string ExtractHttpHeader(std::string_view req_headers,
   }
   const auto val_end = req_headers.find("\r\n", val_start);
   if (val_end == std::string_view::npos) return "";
-  const std::string_view val = req_headers.substr(val_start, val_end - val_start);
+  std::string_view val = req_headers.substr(val_start, val_end - val_start);
   if (val.find('\r') != std::string_view::npos ||
       val.find('\n') != std::string_view::npos) {
     return "";
+  }
+  while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) {
+    val.remove_suffix(1);
   }
   return std::string(val);
 }
@@ -2441,7 +2554,8 @@ std::filesystem::path VisionServer::CustomLayoutPath() const {
 bool VisionServer::LoadPresetFieldLayout(const std::string& preset,
                                          FieldLayout* out,
                                          std::string* resolved_path,
-                                         std::string* error) const {
+                                         std::string* error,
+                                         bool allow_arbitrary_paths) const {
   if (!out) return false;
   if (preset == "demo-arena" || preset == "demo") {
     *out = MakeDefaultDemoFieldLayout(vision::kFrcAprilTagSizeM);
@@ -2473,6 +2587,31 @@ bool VisionServer::LoadPresetFieldLayout(const std::string& preset,
        config_.default_tag_size_m > 0.0)
           ? config_.default_tag_size_m
           : vision::kFrcAprilTagSizeM;
+  if (!allow_arbitrary_paths) {
+    // HTTP endpoints (`/api/layout`, `/api/config/import`) only permit known
+    // bundled presets or the server's own persisted `custom_layout.json` —
+    // never arbitrary filesystem paths (e.g., `/dev/zero`, `/etc/passwd`).
+    for (std::string_view bundled_name :
+         {std::string_view("2026-rebuilt-welded.json"),
+          std::string_view("2026-rebuilt-andymark.json")}) {
+      const std::string bundled_path = FindBundledLayoutPath(bundled_name);
+      if (!bundled_path.empty() && preset == bundled_path) {
+        return load_bundled(bundled_name);
+      }
+    }
+    const auto custom_p = CustomLayoutPath();
+    if (preset == "custom_layout.json" || preset == custom_p.string()) {
+      if (LoadFieldLayoutFromFile(custom_p.string(), tag_size_m, out, error)) {
+        if (resolved_path) *resolved_path = custom_p.string();
+        return true;
+      }
+      return false;
+    }
+    if (error) {
+      *error = "unknown field layout preset '" + preset + "'";
+    }
+    return false;
+  }
   const auto resolved = ResolveInputPath(std::filesystem::path(preset));
   if (LoadFieldLayoutFromFile(resolved.string(), tag_size_m, out, error)) {
     if (resolved_path) *resolved_path = resolved.string();
@@ -3082,8 +3221,9 @@ bool VisionServer::Start() {
           if (layout_loaded) layout_path_ = custom_p.string();
         }
       } else {
-        layout_loaded =
-            LoadPresetFieldLayout(layout_source, &layout_, &layout_path_, &err);
+        layout_loaded = LoadPresetFieldLayout(layout_source, &layout_,
+                                              &layout_path_, &err,
+                                              /*allow_arbitrary_paths=*/true);
       }
       if (!layout_loaded) {
         const std::string lmsg =
@@ -3641,6 +3781,7 @@ bool VisionServer::Start() {
       }
 
       slot->config = ccfg;
+      sopts.clock_fn = config_.clock_fn;
       sopts.source.format = EffectiveCaptureFormatForSource(ccfg);
       if (!startup_field_3d_path.empty()) {
         sopts.field_glb_path = startup_field_3d_path.string();
@@ -4149,6 +4290,10 @@ bool VisionServer::Start() {
     if (listen_fd_ < 0) {
       Stop();
       return false;
+    }
+    {
+      const int fdfl = ::fcntl(listen_fd_, F_GETFD, 0);
+      if (fdfl >= 0) ::fcntl(listen_fd_, F_SETFD, fdfl | FD_CLOEXEC);
     }
     int one = 1;
     ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
@@ -6093,13 +6238,11 @@ void VisionServer::AcceptLoop() {
         "Content-Length: 27\r\n"
         "Connection: close\r\n\r\n"
         "{\"error\":\"server is busy\"}\n";
-    (void)::send(fd, kBusy.data(), kBusy.size(),
+    int flags = MSG_DONTWAIT;
 #ifdef MSG_NOSIGNAL
-                 MSG_NOSIGNAL
-#else
-                 0
+    flags |= MSG_NOSIGNAL;
 #endif
-    );
+    (void)::send(fd, kBusy.data(), kBusy.size(), flags);
     ::close(fd);
   };
 
@@ -6157,6 +6300,10 @@ void VisionServer::AcceptLoop() {
       for (int accepted = 0; accepted < kMaxAcceptBurstPerPoll; ++accepted) {
         const int cfd = ::accept(listen_fd_, nullptr, nullptr);
         if (cfd < 0) break;
+        {
+          const int fdfl = ::fcntl(cfd, F_GETFD, 0);
+          if (fdfl >= 0) ::fcntl(cfd, F_SETFD, fdfl | FD_CLOEXEC);
+        }
         int one = 1;
         ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 #ifdef SO_NOSIGPIPE
@@ -6255,10 +6402,6 @@ void VisionServer::AcceptLoop() {
         std::string ready_req = std::move(c.rx);
         pending.erase(pending.begin() + static_cast<std::ptrdiff_t>(i));
 
-        // Restore blocking mode with bounded timeouts before handing to worker.
-        const int fl = ::fcntl(ready_fd, F_GETFL, 0);
-        if (fl >= 0) ::fcntl(ready_fd, F_SETFL, fl & ~O_NONBLOCK);
-
         reap_finished_workers();
         bool spawned = false;
         {
@@ -6266,6 +6409,10 @@ void VisionServer::AcceptLoop() {
           if (http_workers_.size() < kMaxConcurrentHttpWorkers &&
               running_.load(std::memory_order_acquire) &&
               !stopping_.load(std::memory_order_acquire)) {
+            // Restore blocking mode with bounded timeouts only when handing to
+            // a worker thread; keep O_NONBLOCK if rejecting with 503.
+            const int fl = ::fcntl(ready_fd, F_GETFL, 0);
+            if (fl >= 0) ::fcntl(ready_fd, F_SETFL, fl & ~O_NONBLOCK);
             auto worker = std::make_shared<HttpWorker>();
             worker->fd = ready_fd;
             active_http_fds_.insert(ready_fd);
@@ -7503,6 +7650,7 @@ void VisionServer::BroadcastLoop() {
   double bw_tokens_bytes = bw_max_burst_bytes;
   int64_t prev_bw_refill_ns = 0;
   size_t bw_cam_rr_idx = 0;
+  size_t bw_client_rr_idx = 0;
 
   auto queued_tx_bytes = [](const WsClient& c) noexcept -> size_t {
     size_t total = 0;
@@ -7661,6 +7809,7 @@ void VisionServer::BroadcastLoop() {
               c->dead = true;
               break;
             } else {
+              if (errno == EINTR) continue;
               if (errno != EAGAIN && errno != EWOULDBLOCK) c->dead = true;
               break;
             }
@@ -7826,8 +7975,12 @@ void VisionServer::BroadcastLoop() {
 
     // Map views need the latest solve even when camera zero's video is paused.
     // Coalesce slow readers and serialize at most once per broadcast tick.
+    const size_t client_count = clients.size();
+    const size_t client_start =
+        client_count > 0u ? (bw_client_rr_idx++ % client_count) : 0u;
     std::vector<uint8_t> fusion_ws;
-    for (auto& c : clients) {
+    for (size_t cli_i = 0; cli_i < client_count; ++cli_i) {
+      auto& c = clients[(client_start + cli_i) % client_count];
       if (!c || c->dead || (c->view != "field" && c->view != "match") ||
           c->last_fusion_revision == fusion_revision) {
         continue;
@@ -7930,7 +8083,8 @@ void VisionServer::BroadcastLoop() {
       bool primary_built = false, thumb_built = false;
       bool primary_fresh = false, thumb_fresh = false;
 
-      for (auto& c : clients) {
+      for (size_t cli_i = 0; cli_i < client_count; ++cli_i) {
+        auto& c = clients[(client_start + cli_i) % client_count];
         if (!c || c->dead) continue;
         if (bw_cap_active && bw_tokens_bytes <= 0.0) {
           break;
@@ -9374,6 +9528,20 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
                {{"error", "invalid UTF-8 in filename query parameter"}});
       return;
     }
+    // Validate filename strictly BEFORE reading large binary payloads off the
+    // wire so bad filenames fail fast without allocating memory or stalling.
+    {
+      std::string fn_err;
+      const bool fn_ok =
+          is_model_upload_route
+              ? ValidateModelUploadFilename(filename, &fn_err)
+              : ValidateFieldMeshFilename(filename, &fn_err);
+      if (!fn_ok) {
+        SendJson(cfd, kHttpStatusBadRequest,
+                 {{"error", fn_err.empty() ? "invalid filename" : fn_err}});
+        return;
+      }
+    }
     if (content_len == 0) {
       SendJson(cfd, kHttpStatusBadRequest,
                {{"error", is_model_upload_route
@@ -9382,12 +9550,34 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
       return;
     }
 
+    // Bound concurrent large binary uploads to protect coprocessor RAM.
+    int prev_uploads = active_large_uploads_.load(std::memory_order_acquire);
+    while (true) {
+      if (prev_uploads >= kMaxConcurrentLargeUploads) {
+        SendJson(cfd, kHttpStatusServiceUnavailable,
+                 {{"error", "too many concurrent large uploads; retry shortly"}});
+        return;
+      }
+      if (active_large_uploads_.compare_exchange_weak(
+              prev_uploads, prev_uploads + 1, std::memory_order_acq_rel,
+              std::memory_order_acquire)) {
+        break;
+      }
+    }
+    struct ActiveUploadGuard {
+      std::atomic<int>* counter;
+      ~ActiveUploadGuard() {
+        counter->fetch_sub(1, std::memory_order_acq_rel);
+      }
+    } upload_slot_guard{&active_large_uploads_};
+
     timeval upload_rcv_tv{.tv_sec = kHttpModelUploadRecvTimeoutS, .tv_usec = 0};
     ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &upload_rcv_tv,
                  sizeof(upload_rcv_tv));
 
     std::vector<uint8_t> upload_bytes;
-    upload_bytes.reserve(content_len);
+    upload_bytes.reserve(
+        std::min<size_t>(content_len, kInitialUploadReserveCapBytes));
     const size_t body_offset = header_end + kHttpHeaderTerminatorBytes;
     if (req.size() > body_offset) {
       const size_t pre_len = std::min(content_len, req.size() - body_offset);
@@ -9398,9 +9588,15 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
     req.clear();
     req.shrink_to_fit();
 
+    const int64_t upload_deadline_ns = NowNs() + kMaxUploadDurationNs;
+    bool upload_timed_out = false;
     std::vector<uint8_t> chunk(kHttpUploadRecvChunkBytes);
     while (upload_bytes.size() < content_len) {
       if (stopping_.load(std::memory_order_acquire)) return;
+      if (NowNs() > upload_deadline_ns) {
+        upload_timed_out = true;
+        break;
+      }
       const size_t want =
           std::min(chunk.size(), content_len - upload_bytes.size());
       const ssize_t n = ::recv(cfd, chunk.data(), want, 0);
@@ -9408,6 +9604,13 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
       if (n <= 0) break;
       upload_bytes.insert(upload_bytes.end(), chunk.begin(),
                           chunk.begin() + n);
+    }
+    if (upload_timed_out) {
+      if (!stopping_.load(std::memory_order_acquire)) {
+        SendJson(cfd, kHttpStatusBadRequest,
+                 {{"error", "upload timed out before full body received"}});
+      }
+      return;
     }
     if (upload_bytes.size() < content_len) {
       if (!stopping_.load(std::memory_order_acquire)) {
@@ -9504,20 +9707,18 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
         SendJson(cfd, kHttpStatusBadRequest, {{"error", err}});
         return;
       }
-      std::filesystem::path prev_path;
-      {
-        std::lock_guard lock(config_mu_);
-        prev_path = active_field_mesh_path_;
-      }
       if (!ApplyFieldMeshToSyntheticCameras(resolved_path, &err)) {
         SendJson(cfd, kHttpStatusBadRequest, {{"error", err}});
         return;
       }
       bool lock_race = false;
+      std::filesystem::path authoritative_path;
       {
         std::shared_lock<std::shared_mutex> gate_lk(match_lock_gate_mu_);
         if (IsMatchLocked()) {
           lock_race = true;
+          std::lock_guard lock(config_mu_);
+          authoritative_path = active_field_mesh_path_;
         } else {
           std::lock_guard lock(config_mu_);
           active_field_mesh_name_ = upload_res.mesh.name;
@@ -9526,7 +9727,7 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
         }
       }
       if (lock_race) {
-        (void)ApplyFieldMeshToSyntheticCameras(prev_path, nullptr);
+        (void)ApplyFieldMeshToSyntheticCameras(authoritative_path, nullptr);
         SendMatchLocked(cfd);
         return;
       }
@@ -9597,7 +9798,23 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
 
   // WebSocket upgrade at /ws
   if (path == "/ws") {
+    if (method != "GET") {
+      SendJson(cfd, kHttpStatusBadRequest,
+               {{"error", "WebSocket upgrade requires GET"}});
+      return;
+    }
+    const std::string upgrade_hdr = ExtractHeader(hdr_block, "Upgrade");
+    const std::string ws_ver =
+        ExtractHeader(hdr_block, "Sec-WebSocket-Version");
     const std::string ws_key = ExtractHeader(hdr_block, "Sec-WebSocket-Key");
+    if (!HeaderHasTokenCaseInsensitive(upgrade_hdr, "websocket") ||
+        ws_ver != "13") {
+      SendJson(cfd, kHttpStatusBadRequest,
+               {{"error",
+                 "WebSocket upgrade requires Upgrade: websocket and "
+                 "Sec-WebSocket-Version: 13"}});
+      return;
+    }
     if (ws_key.empty()) {
       SendJson(cfd, kHttpStatusBadRequest,
                {{"error", "missing Sec-WebSocket-Key"}});
@@ -9814,34 +10031,13 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
       std::lock_guard lock(config_mu_);
       mesh_path = active_field_mesh_path_;
     }
-    if (mesh_path.empty()) {
-      SendJson(cfd, kHttpStatusNotFound,
-               {{"error", "no active .glb field mesh"}});
-      return;
-    }
-    struct stat st {};
-    if (::lstat(mesh_path.c_str(), &st) != 0 || S_ISLNK(st.st_mode) ||
-        !S_ISREG(st.st_mode) || st.st_size <= 0 ||
-        static_cast<uint64_t>(st.st_size) > kMaxFieldMeshUploadBytes) {
+    if (mesh_path.empty() ||
+        !StreamRegularFileHttp(cfd, mesh_path, "model/gltf-binary",
+                               kMaxFieldMeshUploadBytes,
+                               /*allow_empty=*/false, &stopping_)) {
       SendJson(cfd, kHttpStatusNotFound,
                {{"error", "active .glb field mesh is unavailable"}});
-      return;
     }
-    std::ifstream in(mesh_path, std::ios::binary);
-    if (!in.is_open()) {
-      SendJson(cfd, kHttpStatusNotFound,
-               {{"error", "failed opening active .glb field mesh"}});
-      return;
-    }
-    std::vector<uint8_t> glb_bytes(static_cast<size_t>(st.st_size));
-    if (!in.read(reinterpret_cast<char*>(glb_bytes.data()),
-                 static_cast<std::streamsize>(glb_bytes.size()))) {
-      SendJson(cfd, kHttpStatusInternalError,
-               {{"error", "failed reading active .glb field mesh"}});
-      return;
-    }
-    SendHttpResponse(cfd, kHttpStatusOk, "model/gltf-binary", glb_bytes.data(),
-                     glb_bytes.size());
     return;
   }
 
@@ -9873,12 +10069,6 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
         }
       }
 
-      std::filesystem::path prev_path;
-      {
-        std::lock_guard lock(config_mu_);
-        prev_path = active_field_mesh_path_;
-      }
-
       std::string load_err;
       if (!ApplyFieldMeshToSyntheticCameras(next_path, &load_err)) {
         SendJson(cfd, kHttpStatusBadRequest,
@@ -9888,10 +10078,13 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
       }
 
       bool locked = false;
+      std::filesystem::path authoritative_path;
       {
         std::shared_lock<std::shared_mutex> gate_lk(match_lock_gate_mu_);
         if (IsMatchLocked()) {
           locked = true;
+          std::lock_guard lock(config_mu_);
+          authoritative_path = active_field_mesh_path_;
         } else {
           std::lock_guard lock(config_mu_);
           active_field_mesh_name_ = mesh_name;
@@ -9900,7 +10093,7 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
         }
       }
       if (locked) {
-        (void)ApplyFieldMeshToSyntheticCameras(prev_path, nullptr);
+        (void)ApplyFieldMeshToSyntheticCameras(authoritative_path, nullptr);
         SendMatchLocked(cfd);
         return;
       }
@@ -10884,6 +11077,10 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
           if (IsMatchLocked()) {
             locked = true;
           } else {
+            // Serialize read-modify-write config patches per camera so
+            // concurrent POST /config calls cannot clobber each other or race
+            // ConfigureStagesFromSpecs.
+            std::lock_guard<std::mutex> edit_lk(cam->config_edit_mu);
             CameraConfigEntry candidate;
             bool cal_active = false;
             std::string old_name;
@@ -11249,6 +11446,9 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
           if (IsMatchLocked()) {
             locked = true;
           } else {
+            // Serialize read-modify-write patches per camera with POST /config
+            // and POST /controls so concurrent requests cannot lose updates.
+            std::lock_guard<std::mutex> edit_lk(cam->config_edit_mu);
             CameraConfigEntry candidate;
             {
               std::lock_guard lk(cam->mu);
@@ -11335,6 +11535,7 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
           if (IsMatchLocked()) {
             locked = true;
           } else {
+            std::lock_guard<std::mutex> edit_lk(cam->config_edit_mu);
             CameraControls next_controls;
             {
               std::lock_guard lk(cam->mu);
@@ -12172,6 +12373,13 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
     mctx.recorder = match_recorder_;
     mctx.now_ns = [this]() { return NowNs(); };
     mctx.is_match_locked = [this]() { return IsMatchLocked(); };
+    mctx.run_under_match_lock_gate =
+        [this](const std::function<void()>& action) -> bool {
+      std::shared_lock<std::shared_mutex> gate_lk(match_lock_gate_mu_);
+      if (IsMatchLocked()) return false;
+      if (action) action();
+      return true;
+    };
     mctx.apply_config_patch =
         [this](const nlohmann::json& patch, int* http_status_out,
                std::string* error_out, nlohmann::json* snapshot_out) -> bool {
@@ -12267,20 +12475,21 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
   if (method == "GET" && path.rfind("/api/recordings/", 0) == 0) {
     const std::string fname =
         UrlDecodePath(path.substr(std::strlen("/api/recordings/")));
-    if (!fname.empty() && fname.find("..") == std::string::npos &&
+    const std::string lower_ext =
+        ToLowerAscii(std::filesystem::path(fname).extension().string());
+    const bool allowed_ext =
+        (lower_ext == ".bmp" || lower_ext == ".png" || lower_ext == ".json");
+    if (allowed_ext && !fname.empty() && fname.front() != '.' &&
+        fname.find("..") == std::string::npos &&
         fname.find('/') == std::string::npos &&
         fname.find('\\') == std::string::npos &&
         fname.find('\0') == std::string::npos) {
       const auto fpath = config_.record_dir / fname;
-      if (IsPathInsideDir(fpath, config_.record_dir)) {
-        std::ifstream in(fpath, std::ios::binary);
-        if (in.is_open()) {
-          std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)),
-                                     std::istreambuf_iterator<char>());
-          SendHttpResponse(cfd, kHttpStatusOk, MimeTypeForPath(fpath),
-                           bytes.data(), bytes.size());
-          return;
-        }
+      if (IsPathInsideDir(fpath, config_.record_dir) &&
+          StreamRegularFileHttp(cfd, fpath, MimeTypeForPath(fpath),
+                                kMaxRecordingServeBytes,
+                                /*allow_empty=*/true, &stopping_)) {
+        return;
       }
     }
     SendJson(cfd, kHttpStatusNotFound, {{"error", "recording not found"}});

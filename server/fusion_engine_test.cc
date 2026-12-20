@@ -1840,5 +1840,86 @@ TEST(CameraQuarantineHardeningTest,
   EXPECT_TRUE(mon_dup.IsQuarantined("cam-bad"));
 }
 
+TEST(FusionEngineUnitTest,
+     MegaTag2SingleCameraStripsImuPriorEvenAfterLiveGyroExpires) {
+  FieldLayout empty_layout;
+  const int64_t cap_ns = kBaseTimeNs - 10LL * vision::kNsPerMs;
+  FrameResult r = MakePoseFrameResult(cap_ns, 2.0, 4.0, 0.10, /*tag_count=*/2,
+                                      /*xy_std_m=*/0.03, /*yaw_std_rad=*/0.02,
+                                      "multi_tag");
+  r.pose.used_imu_prior = true;
+  r.pose.cov_6x6[5 * 6 + 5] = 0.02 * 0.02;
+
+  std::vector<PerCameraFusionInput> ins = {
+      MakeSimpleCameraInput(0, "k0", "front-left", r),
+  };
+  // Live gyro prior is nullptr (expired or toggled off AFTER frame was solved):
+  // fusion MUST fail closed to conservative fallback yaw stddev rather than
+  // re-emitting the tight 0.02 rad IMU-constrained yaw stddev as visual.
+  const FusionSnapshot fused = ComputeMultiCameraFusion(
+      ins, empty_layout, kTestThresholdM, kTestThresholdDeg,
+      /*imu_prior=*/nullptr, vision::kStaleFrameThresholdMs,
+      kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+  ASSERT_TRUE(fused.valid);
+  EXPECT_GE(fused.yaw_std_rad, 0.25);
+}
+
+TEST(FusionEngineUnitTest,
+     FutureTimestampExcludedWithoutHijackingHealthySiblingAndSpreadClamp) {
+  FieldLayout empty_layout;
+  const int64_t healthy_ts_ns = kBaseTimeNs - 10LL * vision::kNsPerMs;
+  // +2.0 s ahead of reference_now_ns (> 750 ms future lead cap): must be
+  // rejected as "future_timestamp" and MUST NOT hijack newest_ts_ns.
+  const int64_t future_ts_ns = kBaseTimeNs + 2'000LL * vision::kNsPerMs;
+  // +500 ms ahead of reference_now_ns (valid -500 ms latency_offset_ms): must
+  // still be accepted.
+  const int64_t neg_latency_ts_ns = kBaseTimeNs + 500LL * vision::kNsPerMs;
+
+  FrameResult r_ok = MakePoseFrameResult(healthy_ts_ns, 3.0, 2.0, 0.15, 2,
+                                         0.03, 0.02, "multi_tag");
+  FrameResult r_future = MakePoseFrameResult(future_ts_ns, 6.0, 5.0, 1.0, 2,
+                                             0.03, 0.02, "multi_tag");
+  std::vector<PerCameraFusionInput> ins = {
+      MakeSimpleCameraInput(0, "k0", "cam-ok", r_ok),
+      MakeSimpleCameraInput(1, "k1", "cam-future", r_future),
+  };
+  const FusionSnapshot fused = ComputeMultiCameraFusion(
+      ins, empty_layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+      vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+  ASSERT_TRUE(fused.valid);
+  ASSERT_EQ(fused.contributing_cameras.size(), 1u);
+  EXPECT_EQ(fused.contributing_cameras[0], "cam-ok");
+  ASSERT_EQ(fused.per_camera_poses.size(), 2u);
+  EXPECT_TRUE(fused.per_camera_poses[0].included_in_fusion);
+  EXPECT_FALSE(fused.per_camera_poses[1].included_in_fusion);
+  EXPECT_EQ(fused.per_camera_poses[1].exclude_reason, "future_timestamp");
+  EXPECT_NEAR(fused.pose_2d.x_m, 3.0, 1e-3);
+
+  // Legitimate -500 ms latency calibration (+500 ms lead) is NOT rejected.
+  FrameResult r_neg_lat = MakePoseFrameResult(neg_latency_ts_ns, 3.0, 2.0, 0.15,
+                                              2, 0.03, 0.02, "multi_tag");
+  std::vector<PerCameraFusionInput> neg_ins = {
+      MakeSimpleCameraInput(0, "k0", "cam-neg-lat", r_neg_lat),
+  };
+  const FusionSnapshot fused_neg_lat = ComputeMultiCameraFusion(
+      neg_ins, empty_layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+      vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+  EXPECT_TRUE(fused_neg_lat.valid);
+  EXPECT_TRUE(fused_neg_lat.per_camera_poses[0].included_in_fusion);
+
+  // Extreme timestamp spread in ComputeClockSync formats cleanly without UB.
+  std::vector<PerCameraFusionInput> huge_spread = {
+      MakeSimpleCameraInput(0, "k0", "c0", r_ok),
+      MakeSimpleCameraInput(1, "k1", "c1", r_ok),
+  };
+  huge_spread[0].capture_time_ns = 1LL;
+  huge_spread[1].capture_time_ns =
+      std::numeric_limits<int64_t>::max() / 2;
+  const ClockSyncSnapshot cs =
+      ComputeClockSync(huge_spread, true, "host_monotonic", 500.0, 0);
+  EXPECT_TRUE(std::isfinite(cs.spread_ms));
+  EXPECT_FALSE(cs.warning.empty());
+}
+
 }  // namespace
 }  // namespace vision::server

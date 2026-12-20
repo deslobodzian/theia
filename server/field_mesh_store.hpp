@@ -64,6 +64,12 @@ using FieldMeshCommitGateFn =
 // Default persistent 3D field CAD mesh directory (~/.config/frc-vision/fields).
 std::filesystem::path DefaultFieldsDir();
 
+// Validates a `.glb` field mesh filename (basename only, no traversal,
+// dotfiles, control chars, or non-.glb extension) before reading request
+// bodies.
+bool ValidateFieldMeshFilename(std::string_view raw_filename,
+                               std::string* error = nullptr);
+
 // Validates the 12-byte glTF 2.0 .glb binary header (magic, version 2, and
 // non-truncated declared length).
 bool ValidateGlbHeader(std::span<const uint8_t> bytes,

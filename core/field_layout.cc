@@ -1,5 +1,9 @@
 #include "core/field_layout.hpp"
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -767,14 +771,56 @@ bool LoadFieldLayoutFromJson(std::string_view json_text,
 bool LoadFieldLayoutFromFile(const std::string& path,
                              double default_tag_size_m, FieldLayout* out,
                              std::string* error) {
-  std::ifstream in(path);
-  if (!in.is_open()) {
+  constexpr size_t kMaxFieldLayoutFileBytes = 8u * 1024u * 1024u;
+  constexpr size_t kReadChunkBytes = 16384u;
+
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
     if (error) *error = "field layout: failed to open " + path;
     return false;
   }
-  std::ostringstream ss;
-  ss << in.rdbuf();
-  return LoadFieldLayoutFromJson(ss.str(), default_tag_size_m, out, error);
+  struct FdGuard {
+    int fd;
+    ~FdGuard() {
+      if (fd >= 0) ::close(fd);
+    }
+  } fd_guard{fd};
+
+  struct stat st {};
+  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (error) *error = "field layout: path is not a regular file: " + path;
+    return false;
+  }
+  if (st.st_size < 0 ||
+      static_cast<uint64_t>(st.st_size) > kMaxFieldLayoutFileBytes) {
+    if (error) {
+      *error = "field layout: file exceeds maximum allowed size (8 MiB): " +
+               path;
+    }
+    return false;
+  }
+
+  std::string content;
+  content.reserve(static_cast<size_t>(st.st_size));
+  char buf[kReadChunkBytes];
+  while (true) {
+    const ssize_t n = ::read(fd, buf, sizeof(buf));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      if (error) *error = "field layout: failed reading " + path;
+      return false;
+    }
+    if (n == 0) break;
+    if (content.size() + static_cast<size_t>(n) > kMaxFieldLayoutFileBytes) {
+      if (error) {
+        *error = "field layout: file exceeds maximum allowed size (8 MiB): " +
+                 path;
+      }
+      return false;
+    }
+    content.append(buf, static_cast<size_t>(n));
+  }
+  return LoadFieldLayoutFromJson(content, default_tag_size_m, out, error);
 }
 
 FieldLayout MakeDefaultDemoFieldLayout(double tag_size_m) {

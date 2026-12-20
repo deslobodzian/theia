@@ -16414,5 +16414,157 @@ TEST(UsbReliabilityHardeningTest,
   std::filesystem::remove_all(tmp_dir);
 }
 
+TEST(VisionServerTest, Wave3HttpFramingLayoutPresetsUploadsAndChunkedServing) {
+  const auto tmp_dir = MakeUniqueHardeningTempDir("wave3_http_sec_test");
+  std::filesystem::create_directories(tmp_dir / "rec" / "matches");
+  std::filesystem::create_directories(tmp_dir / "models");
+  std::filesystem::create_directories(tmp_dir / "fields");
+  {
+    std::ofstream sf(tmp_dir / "rec" / "secret.txt");
+    sf << "secret";
+    std::ofstream hf(tmp_dir / "rec" / ".hidden.bmp");
+    hf << "hidden";
+    std::ofstream okf(tmp_dir / "rec" / "valid_meta.json");
+    okf << R"({"ok":true})";
+  }
+
+  ServerConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.demo_mode = true;
+  cfg.demo_camera_count = 1;
+  cfg.width = 320;
+  cfg.height = 240;
+  cfg.fps = 15.0;
+  cfg.config_path = tmp_dir / "vision_config.json";
+  cfg.record_dir = tmp_dir / "rec";
+  cfg.models_dir = tmp_dir / "models";
+  cfg.fields_dir = tmp_dir / "fields";
+  cfg.load_persisted_config = false;
+  cfg.nt4_config.enabled = false;
+
+  VisionServer srv(cfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+
+  // 1. POST /api/layout rejects arbitrary filesystem paths (/dev/zero, /etc/passwd,
+  //    external JSON paths) while permitting known presets.
+  EXPECT_EQ(
+      DoHttp(port, "POST", "/api/layout", R"({"preset":"/dev/zero"})").status,
+      400);
+  EXPECT_EQ(
+      DoHttp(port, "POST", "/api/layout", R"({"preset":"/etc/passwd"})").status,
+      400);
+  EXPECT_EQ(
+      DoHttp(port, "POST", "/api/layout", R"({"preset":"demo-arena"})").status,
+      200);
+
+  // 2. GET /api/recordings/<fname> rejects directories, dotfiles, and
+  //    non-allowlisted extensions while serving valid .json/.bmp recordings.
+  EXPECT_EQ(DoHttp(port, "GET", "/api/recordings/matches").status, 404);
+  EXPECT_EQ(DoHttp(port, "GET", "/api/recordings/.hidden.bmp").status, 404);
+  EXPECT_EQ(DoHttp(port, "GET", "/api/recordings/secret.txt").status, 404);
+  {
+    const auto ok_rec = DoHttp(port, "GET", "/api/recordings/valid_meta.json");
+    ASSERT_EQ(ok_rec.status, 200);
+    EXPECT_EQ(ok_rec.body, R"({"ok":true})");
+  }
+
+  // 3. Duplicate Host / Origin headers fail closed with HTTP 400.
+  EXPECT_EQ(
+      DoHttp(port, "GET", "/api/state", "",
+             "Host: 127.0.0.1:" + std::to_string(port) + "\r\n")
+          .status,
+      400);
+  EXPECT_EQ(DoHttp(port, "GET", "/api/state", "",
+                   "Origin: http://127.0.0.1\r\nOrigin: http://127.0.0.1\r\n")
+                .status,
+            400);
+
+  // 4. WebSocket upgrade requires GET, Upgrade: websocket, and Version 13.
+  EXPECT_EQ(DoHttp(port, "POST", "/ws", "",
+                   "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                   "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                   "Sec-WebSocket-Version: 13\r\n")
+                .status,
+            400);
+  EXPECT_EQ(DoHttp(port, "GET", "/ws", "",
+                   "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n")
+                .status,
+            400);
+
+  // 5. Invalid upload filename is rejected BEFORE reading a declared large body.
+  {
+    auto send_raw_headers_only = [&](const std::string& req_str) -> int {
+      const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+      if (fd < 0) return -1;
+      timeval tv{.tv_sec = 2, .tv_usec = 0};
+      ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+      sockaddr_in addr{};
+      addr.sin_family = AF_INET;
+      addr.sin_port = htons(port);
+      addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::close(fd);
+        return -1;
+      }
+      (void)::send(fd, req_str.data(), req_str.size(), 0);
+      char rbuf[512]{};
+      const ssize_t n = ::recv(fd, rbuf, sizeof(rbuf) - 1, 0);
+      ::close(fd);
+      if (n <= 0) return -1;
+      int code = 0;
+      std::sscanf(rbuf, "HTTP/1.1 %d", &code);
+      return code;
+    };
+    const std::string bad_model_hdr =
+        "POST /api/models/upload?filename=..%2Fevil.onnx HTTP/1.1\r\n"
+        "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+        "Content-Length: 50000000\r\n\r\n";
+    EXPECT_EQ(send_raw_headers_only(bad_model_hdr), 400);
+    const std::string bad_mesh_hdr =
+        "POST /api/field/mesh/upload?filename=evil.txt HTTP/1.1\r\n"
+        "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+        "Content-Length: 50000000\r\n\r\n";
+    EXPECT_EQ(send_raw_headers_only(bad_mesh_hdr), 400);
+  }
+
+  // 6. Chunked GET /api/field/mesh.glb serves multi-chunk (> 256 KiB) GLB
+  //    byte-for-byte without full-file buffering.
+  {
+    std::vector<uint8_t> big_glb = BuildMinimalValidGlbBytes();
+    // Pad the trailing BIN chunk to > 300 KiB while keeping a valid GLB header.
+    const size_t pad_bytes = 300u * 1024u;
+    const uint32_t pad_u32 = static_cast<uint32_t>(pad_bytes);
+    big_glb.push_back(static_cast<uint8_t>(pad_u32 & 0xFFu));
+    big_glb.push_back(static_cast<uint8_t>((pad_u32 >> 8) & 0xFFu));
+    big_glb.push_back(static_cast<uint8_t>((pad_u32 >> 16) & 0xFFu));
+    big_glb.push_back(static_cast<uint8_t>((pad_u32 >> 24) & 0xFFu));
+    // BIN chunk type 0x004E4942 ("BIN\0")
+    big_glb.push_back(0x42u);
+    big_glb.push_back(0x49u);
+    big_glb.push_back(0x4Eu);
+    big_glb.push_back(0x00u);
+    big_glb.resize(big_glb.size() + pad_bytes, 0x5Au);
+    const uint32_t total_len = static_cast<uint32_t>(big_glb.size());
+    big_glb[8] = static_cast<uint8_t>(total_len & 0xFFu);
+    big_glb[9] = static_cast<uint8_t>((total_len >> 8) & 0xFFu);
+    big_glb[10] = static_cast<uint8_t>((total_len >> 16) & 0xFFu);
+    big_glb[11] = static_cast<uint8_t>((total_len >> 24) & 0xFFu);
+
+    const auto up = DoBinaryPost(
+        port, "/api/field/mesh/upload?filename=chunked_arena.glb&activate=1",
+        big_glb);
+    ASSERT_EQ(up.status, 200) << up.body;
+    const auto dl = DoHttp(port, "GET", "/api/field/mesh.glb");
+    ASSERT_EQ(dl.status, 200);
+    ASSERT_EQ(dl.body.size(), big_glb.size());
+    EXPECT_EQ(std::memcmp(dl.body.data(), big_glb.data(), big_glb.size()), 0);
+  }
+
+  srv.Stop();
+  std::filesystem::remove_all(tmp_dir);
+}
+
 }  // namespace
 }  // namespace vision::server

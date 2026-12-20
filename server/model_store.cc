@@ -403,6 +403,10 @@ bool RunFixedArgvCommand(const std::string& exe_path,
   }
   argv.push_back(nullptr);
 
+  const long max_fd = ::sysconf(_SC_OPEN_MAX);
+  const int close_limit =
+      (max_fd > 0 && max_fd < 65536) ? static_cast<int>(max_fd) : 4096;
+
   const pid_t pid = ::fork();
   if (pid < 0) {
     ::close(devnull_fd);
@@ -415,10 +419,14 @@ bool RunFixedArgvCommand(const std::string& exe_path,
   }
 
   if (pid == 0) {
-    // Async-signal-safe child path only.
+    // Async-signal-safe child path only: close all inherited FDs > 2 so
+    // server sockets are never held open across unzip execution.
     (void)::dup2(devnull_fd, STDIN_FILENO);
     (void)::dup2(out_pipe[1], STDOUT_FILENO);
     (void)::dup2(err_pipe[1], STDERR_FILENO);
+    for (int fd = STDERR_FILENO + 1; fd < close_limit; ++fd) {
+      ::close(fd);
+    }
     ::execv(exe_path.c_str(), argv.data());
     ::_exit(kChildExecFailedExitCode);
   }
@@ -718,6 +726,15 @@ bool ValidateZipArchiveBeforeExtract(const std::string& unzip_exe,
       }
       return false;
     }
+    if (file_type == 'd' && mode_tok.size() >= 4u &&
+        (mode_tok[1] != 'r' || mode_tok[2] != 'w' || mode_tok[3] != 'x')) {
+      if (status_out) *status_out = ModelUploadStatus::kInvalidRequest;
+      if (error_out) {
+        *error_out =
+            "zip archive contains non-owner-accessible directory entry";
+      }
+      return false;
+    }
     uint64_t entry_bytes = 0;
     const auto [ptr, ec] = std::from_chars(
         size_tok.data(), size_tok.data() + size_tok.size(), entry_bytes,
@@ -860,10 +877,33 @@ bool AtomicReplaceBundleDirectory(const std::filesystem::path& models_dir,
   return true;
 }
 
+void MakeTreeOwnerWritableBestEffort(const std::filesystem::path& root) noexcept {
+  std::error_code ec;
+  const auto st = std::filesystem::symlink_status(root, ec);
+  if (ec || std::filesystem::is_symlink(st)) return;
+  if (std::filesystem::is_directory(st)) {
+    ::chmod(root.c_str(), 0700);
+    std::filesystem::recursive_directory_iterator it(
+        root, std::filesystem::directory_options::skip_permission_denied, ec);
+    for (std::filesystem::recursive_directory_iterator end; !ec && it != end;
+         it.increment(ec)) {
+      std::error_code st_ec;
+      const auto est = it->symlink_status(st_ec);
+      if (st_ec || std::filesystem::is_symlink(est)) continue;
+      if (std::filesystem::is_directory(est)) {
+        ::chmod(it->path().c_str(), 0700);
+      } else if (std::filesystem::is_regular_file(est)) {
+        ::chmod(it->path().c_str(), 0600);
+      }
+    }
+  }
+}
+
 struct ScopedPathCleanup {
   std::filesystem::path path;
   ~ScopedPathCleanup() {
     if (!path.empty()) {
+      MakeTreeOwnerWritableBestEffort(path);
       std::error_code ec;
       std::filesystem::remove_all(path, ec);
     }
@@ -1239,6 +1279,12 @@ ModelUploadResult InstallStagedModelBundleDirectory(
   }
   result.status = ModelUploadStatus::kOk;
   return result;
+}
+
+bool ValidateModelUploadFilename(std::string_view raw_filename,
+                                 std::string* error) {
+  ValidatedUploadSpec spec;
+  return ValidateUploadFilename(raw_filename, &spec, error);
 }
 
 }  // namespace vision::server

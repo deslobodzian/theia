@@ -143,12 +143,33 @@ nlohmann::json Pose3dToJson(const Pose3d& p) {
   };
 }
 
+// Maximum allowed lead of a frame capture timestamp ahead of reference_now_ns
+// before rejecting the frame as "future_timestamp". Must exceed
+// `kMaxLatencyOffsetMs` (500 ms) so a valid negative latency calibration
+// (`effective_capture_ns = capture_ns - latency_offset_ns`) is never rejected,
+// while still blocking genuinely jumped/corrupt future camera clocks.
+constexpr int64_t kMaxFutureTimestampLeadNs =
+    static_cast<int64_t>(vision::kMaxLatencyOffsetMs) * vision::kNsPerMs +
+    250LL * vision::kNsPerMs;
+// Upper bound on formatted clock-sync spread (ms) to avoid int64 overflow.
+constexpr double kMaxFormattedSpreadMs = 1e12;
+
+bool IsFutureTimestamp(int64_t capture_time_ns,
+                       int64_t reference_now_ns) noexcept {
+  if (reference_now_ns <= 0 || capture_time_ns <= 0) return false;
+  if (capture_time_ns <= reference_now_ns) return false;
+  const uint64_t lead_ns = static_cast<uint64_t>(capture_time_ns) -
+                           static_cast<uint64_t>(reference_now_ns);
+  return lead_ns > static_cast<uint64_t>(kMaxFutureTimestampLeadNs);
+}
+
 double EffectiveFrameAgeMs(const PerCameraFusionInput& in,
                            int64_t reference_now_ns) noexcept {
   if (reference_now_ns > 0 && in.capture_time_ns > 0) {
-    return std::max(0.0, static_cast<double>(reference_now_ns -
-                                             in.capture_time_ns) *
-                             vision::kMsPerNs);
+    if (in.capture_time_ns >= reference_now_ns) return 0.0;
+    const uint64_t age_ns = static_cast<uint64_t>(reference_now_ns) -
+                            static_cast<uint64_t>(in.capture_time_ns);
+    return static_cast<double>(age_ns) * vision::kMsPerNs;
   }
   return in.frame_age_ms;
 }
@@ -207,6 +228,9 @@ bool IsFrameResultPairable(const PerCameraFusionInput& in,
       r.error_message == "invalid_extrinsics" || r.capture_time_ns <= 0) {
     return false;
   }
+  if (IsFutureTimestamp(r.capture_time_ns, now_ns)) {
+    return false;
+  }
   if (now_ns > 0 && now_ns > r.capture_time_ns &&
       (now_ns - r.capture_time_ns) > fresh_ns) {
     return false;
@@ -219,6 +243,7 @@ bool IsLatestInputEligible(const PerCameraFusionInput& in,
                            double stale_threshold_ms) noexcept {
   if (!IsCameraConfigPairable(in)) return false;
   if (in.result.error_message == "invalid_extrinsics") return false;
+  if (IsFutureTimestamp(in.capture_time_ns, now_ns)) return false;
   const double eff_age_ms = EffectiveFrameAgeMs(in, now_ns);
   if (!std::isfinite(eff_age_ms) || eff_age_ms > stale_threshold_ms ||
       in.capture_time_ns <= 0) {
@@ -296,15 +321,25 @@ TimingAndGyroState ComputeTimingAndGyroPropagation(
   for (const auto& e : eligible) {
     const double w = CameraPositionWeight(e.input->result.pose,
                                           e.input->single_tag_trust_scale);
+    const uint64_t dt_u64 =
+        static_cast<uint64_t>(e.input->capture_time_ns) -
+        static_cast<uint64_t>(state.min_contrib_ts_ns);
     sum_w_ts += w;
-    sum_w_dt += w * static_cast<double>(e.input->capture_time_ns -
-                                        state.min_contrib_ts_ns);
+    sum_w_dt += w * static_cast<double>(dt_u64);
   }
-  state.weighted_ts_ns =
-      (sum_w_ts > 0.0)
-          ? (state.min_contrib_ts_ns +
-             static_cast<int64_t>(std::llround(sum_w_dt / sum_w_ts)))
-          : state.max_contrib_ts_ns;
+  if (sum_w_ts > 0.0) {
+    const uint64_t span_u64 =
+        static_cast<uint64_t>(state.max_contrib_ts_ns) -
+        static_cast<uint64_t>(state.min_contrib_ts_ns);
+    const double avg_dt = std::clamp(sum_w_dt / sum_w_ts, 0.0,
+                                     static_cast<double>(span_u64));
+    const uint64_t off_u64 =
+        std::min(span_u64, static_cast<uint64_t>(std::llround(avg_dt)));
+    state.weighted_ts_ns =
+        state.min_contrib_ts_ns + static_cast<int64_t>(off_u64);
+  } else {
+    state.weighted_ts_ns = state.max_contrib_ts_ns;
+  }
 
   state.spread_s =
       eligible.size() >= 2
@@ -969,6 +1004,9 @@ FusionSnapshot ComputeMultiCameraFusion(
     } else if (!ext_valid) {
       snap.included_in_fusion = false;
       snap.exclude_reason = "invalid_extrinsics";
+    } else if (IsFutureTimestamp(in.capture_time_ns, reference_now_ns)) {
+      snap.included_in_fusion = false;
+      snap.exclude_reason = "future_timestamp";
     } else if (!std::isfinite(eff_age_ms) || !(eff_age_ms <= max_fresh_age_ms) ||
                in.capture_time_ns <= 0) {
       snap.included_in_fusion = false;
@@ -1155,15 +1193,21 @@ FusionSnapshot ComputeMultiCameraFusion(
     } else {
       out.cov_xy_m2 = 0.0;
     }
-    if (used_external_imu_prior && p.used_imu_prior) {
+    if (p.used_imu_prior) {
       const double ma =
           (std::isfinite(in.mount_angle_std_rad) &&
            in.mount_angle_std_rad >= 0.0)
               ? in.mount_angle_std_rad
               : vision::kDefaultMountAngleStdRad;
       const double mount_yaw_var = ma * ma;
-      const auto imu_yaw_info =
-          ComputeImuPriorYawInfo(*imu_prior, p.pose_3d.ToSE3());
+      // Strip the IMU yaw prior even if the live gyro prior expired or was
+      // toggled off after this frame was solved (failing closed to
+      // kImuConstrainedFallbackYawStdRad rather than emitting gyro variance as
+      // an independent visual yaw measurement).
+      const std::optional<double> imu_yaw_info =
+          used_external_imu_prior
+              ? ComputeImuPriorYawInfo(*imu_prior, p.pose_3d.ToSE3())
+              : std::nullopt;
       const double post_yaw_var = p.cov_6x6[kCov6IdxYawYaw];
       const bool force_unobservable =
           (p.tag_count < kMinMultiTagCount) || !(post_yaw_var > 0.0);
@@ -1398,7 +1442,11 @@ FusionSnapshot ComputeMultiCameraFusion(
             std::max(kMinFusedYawStdRad,
                      std::sqrt(visual_yaw_var + combined_mount_yaw_var)),
             timing.sigma_yaw_spread_rad);
-        out.cov_xy_m2 = cov3[kCov3IdxXy];
+        const double max_cov_xy = out.x_std_m * out.y_std_m;
+        out.cov_xy_m2 =
+            std::isfinite(cov3[kCov3IdxXy])
+                ? std::clamp(cov3[kCov3IdxXy], -max_cov_xy, max_cov_xy)
+                : 0.0;
         return out;
       }
     }
@@ -1546,9 +1594,10 @@ ClockSyncSnapshot ComputeClockSync(
     snap.warning = "Cameras do not share a monotonic clock domain";
   } else if (effective_sync_spread_ms > 0.0 &&
              snap.spread_ms > effective_sync_spread_ms) {
+    const int64_t rounded_ms = static_cast<int64_t>(std::llround(
+        std::clamp(snap.spread_ms, 0.0, kMaxFormattedSpreadMs)));
     snap.warning = "High inter-camera timestamp spread (" +
-                   std::to_string(static_cast<int>(std::round(snap.spread_ms))) +
-                   " ms)";
+                   std::to_string(rounded_ms) + " ms)";
   }
   return snap;
 }

@@ -285,6 +285,11 @@ class VisionServer {
     uint32_t camera_id{0};
     std::shared_ptr<vision::CameraRunner> runner;
 
+    // Serializes multi-step POST /api/cameras/<key>/config read-modify-write
+    // patches (snapshot -> validate -> ConfigureStagesFromSpecs -> commit).
+    // Ordered strictly after `match_lock_gate_mu_` and before `rescan_mu_` /
+    // `nt4_health_mu_` / `config_mu_` / `cam->mu`.
+    mutable std::mutex config_edit_mu;
     mutable std::mutex mu;
     bool persisted_offline{false};
     bool physically_present{true};
@@ -464,9 +469,10 @@ class VisionServer {
 
   // Snapshot / serialization helpers.
   // Strict lock hierarchy:
-  //   http_workers_mu_ -> ws_mu_ -> match_lock_gate_mu_ -> rescan_mu_ ->
-  //   config_save_mu_ -> fault_mu_ -> nt4_reconfig_mu_ -> nt4_health_mu_ ->
-  //   config_mu_ -> cam->mu -> CalibrationSession::mu_ -> quarantine_mu_
+  //   http_workers_mu_ -> ws_mu_ -> match_lock_gate_mu_ ->
+  //   cam->config_edit_mu -> rescan_mu_ -> config_save_mu_ -> fault_mu_ ->
+  //   nt4_reconfig_mu_ -> nt4_health_mu_ -> config_mu_ -> cam->mu ->
+  //   CalibrationSession::mu_ -> quarantine_mu_
   // `quarantine_mu_` is a strict leaf mutex (never acquires another mutex).
   // `match_lock_gate_mu_` is acquired shared by mutating REST handlers and
   // exclusively by Match Lock toggles and full-config imports so Match Lock
@@ -527,7 +533,8 @@ class VisionServer {
   std::filesystem::path CustomLayoutPath() const;
   bool LoadPresetFieldLayout(const std::string& preset, FieldLayout* out,
                              std::string* resolved_path,
-                             std::string* error) const;
+                             std::string* error,
+                             bool allow_arbitrary_paths = false) const;
   void ApplyFieldLayout(
       const FieldLayout& layout, const std::string& path,
       bool update_synthetic_sources, bool clear_layout_error = false,
@@ -647,6 +654,7 @@ class VisionServer {
   std::mutex http_workers_mu_;
   std::vector<std::shared_ptr<HttpWorker>> http_workers_;
   std::unordered_set<int> active_http_fds_;
+  std::atomic<int> active_large_uploads_{0};
 
   std::thread fusion_thread_;
   std::thread hotplug_thread_;

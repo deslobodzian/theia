@@ -898,6 +898,46 @@ TEST(CliArgsTest, UseImuAndNoImuFlagsAndConflict) {
   EXPECT_NE(usage.find("--no-imu"), std::string::npos);
 }
 
+TEST(CliArgsTest, RejectsInvalidNtHostNonHexSha256AndOrphanReplayLoop) {
+  std::string err;
+
+  // Invalid --nt-host (whitespace / control chars) fails closed.
+  for (const char* bad_host : {"bad host", "10.0.0.2\r\n", "\t127.0.0.1"}) {
+    ServerConfig cfg;
+    EXPECT_EQ(ParseVec({"vision_server", "--nt-host", bad_host}, &cfg, &err),
+              CliParseStatus::kError)
+        << "host=" << bad_host;
+  }
+
+  // Invalid --binary-sha256 (empty, non-hex, or > 128 chars) fails closed.
+  const std::string too_long_hex(129, 'a');
+  for (const std::string& bad_sha :
+       {std::string(""), std::string("not-hex-xyz!"),
+        std::string("dead beef"), too_long_hex}) {
+    ServerConfig cfg;
+    EXPECT_EQ(ParseVec({"vision_server", "--binary-sha256", bad_sha.c_str()},
+                       &cfg, &err),
+              CliParseStatus::kError)
+        << "sha=" << bad_sha;
+  }
+
+  // --replay-loop without active --replay fails closed.
+  {
+    ServerConfig cfg;
+    EXPECT_EQ(ParseVec({"vision_server", "--replay-loop"}, &cfg, &err),
+              CliParseStatus::kError);
+    EXPECT_NE(err.find("--replay-loop"), std::string::npos) << err;
+  }
+  {
+    ServerConfig cfg;
+    EXPECT_EQ(ParseVec({"vision_server", "--replay", "/tmp/rec",
+                        "--replay-loop", "--live"},
+                       &cfg, &err),
+              CliParseStatus::kError);
+    EXPECT_NE(err.find("--replay-loop"), std::string::npos) << err;
+  }
+}
+
 TEST(CliArgsTest, ErrorLeavesExistingConfigUnmodified) {
   ServerConfig cfg;
   cfg.port = kTestHttpPort;

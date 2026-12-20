@@ -355,9 +355,23 @@ CliParseStatus ParseServerArgs(std::span<const char* const> args,
       }
       parsed.field_3d_path = std::move(v);
     } else if (arg == "--nt-host") {
-      if (!next("--nt-host", parsed.nt4_config.server_host)) {
+      std::string v;
+      if (!next("--nt-host", v)) {
         return CliParseStatus::kError;
       }
+      if (!v.empty()) {
+        for (unsigned char ch : v) {
+          if (ch <= 0x20u || ch == 0x7Fu || ch == '/' || ch == '?' ||
+              ch == '#') {
+            SetError(error,
+                     "Invalid host '" + v +
+                         "' for --nt-host (must not contain whitespace, "
+                         "control characters, or URI delimiters)");
+            return CliParseStatus::kError;
+          }
+        }
+      }
+      parsed.nt4_config.server_host = std::move(v);
       parsed.nt4_host_override = true;
     } else if (arg == "--nt-port") {
       std::string v;
@@ -435,9 +449,27 @@ CliParseStatus ParseServerArgs(std::span<const char* const> args,
         return CliParseStatus::kError;
       }
     } else if (arg == "--binary-sha256") {
-      if (!next("--binary-sha256", parsed.binary_sha256)) {
+      std::string v;
+      if (!next("--binary-sha256", v)) {
         return CliParseStatus::kError;
       }
+      constexpr size_t kMaxSha256HexLen = 128u;
+      if (v.empty() || v.size() > kMaxSha256HexLen) {
+        SetError(error, "Invalid --binary-sha256: must be non-empty hex");
+        return CliParseStatus::kError;
+      }
+      for (char ch : v) {
+        const bool is_hex = (ch >= '0' && ch <= '9') ||
+                            (ch >= 'a' && ch <= 'f') ||
+                            (ch >= 'A' && ch <= 'F');
+        if (!is_hex) {
+          SetError(error,
+                   "Invalid --binary-sha256 '" + v +
+                       "': must contain hexadecimal characters only");
+          return CliParseStatus::kError;
+        }
+      }
+      parsed.binary_sha256 = std::move(v);
     } else if (arg == "--unlock-token-file") {
       std::string v;
       if (!next("--unlock-token-file", v)) {
@@ -485,6 +517,10 @@ CliParseStatus ParseServerArgs(std::span<const char* const> args,
       SetError(error, "--sim cannot be combined with --demo");
       return CliParseStatus::kError;
     }
+  }
+  if (parsed.replay_loop && parsed.replay_dir.empty()) {
+    SetError(error, "--replay-loop requires --replay");
+    return CliParseStatus::kError;
   }
   if (saw_sim_pose_topic && (!parsed.demo_mode || !parsed.replay_dir.empty())) {
     SetError(
