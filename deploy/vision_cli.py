@@ -169,6 +169,8 @@ GIT_DIRTY_PREVIEW_MAX_LINES = 5
 BYTES_PER_MIB = 1024.0 * 1024.0
 MODE_DIR_PRIVATE = 0o700
 MODE_FILE_PRIVATE = 0o600
+MODE_FILE_PUBLIC = 0o644
+MODE_PERM_MASK = 0o777
 EXIT_CODE_USAGE_ERROR = 2
 EXIT_CODE_SIGINT = 130  # POSIX 128 + SIGINT(2).
 
@@ -563,6 +565,12 @@ def _insert_toml_key(existing_text: str, section: str, key: str, value: Any) -> 
 def _atomic_write_text(path: str, content: str, *, mode: int | None = None) -> None:
     if os.path.islink(path):
         raise ValueError(f"refusing to overwrite symlink {path}")
+    effective_mode = mode
+    if effective_mode is None:
+        try:
+            effective_mode = os.stat(path).st_mode & MODE_PERM_MASK
+        except OSError:
+            effective_mode = MODE_FILE_PUBLIC
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(
@@ -570,8 +578,7 @@ def _atomic_write_text(path: str, content: str, *, mode: int | None = None) -> N
         dir=parent,
     )
     try:
-        if mode is not None:
-            os.fchmod(fd, mode)
+        os.fchmod(fd, effective_mode)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             fd = -1
             f.write(content)

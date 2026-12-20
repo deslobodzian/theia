@@ -6764,8 +6764,7 @@ TEST(CameraRebindAndClassificationTest,
   EXPECT_FALSE(CameraConfigEntryFromJson(bad_hw_json, &bad_parsed, &err));
 
   // Disk round-trip and lenient warning load for bad hardware_id type.
-  const auto tmp_dir =
-      std::filesystem::temp_directory_path() / "theia_hw_id_test";
+  const auto tmp_dir = UniqueTestTempDir("theia_hw_id_test");
   std::error_code ec;
   std::filesystem::create_directories(tmp_dir, ec);
   const auto cfg_path = tmp_dir / "vision_config.json";
@@ -8846,8 +8845,7 @@ TEST(ProductionCoreHardeningTest,
   // 7. RecordedCameraSource rejects path traversal in timestamps.csv and
   //    fast-forwards huge looping DeliverUntil jumps without hanging.
   {
-    const auto rec_dir = std::filesystem::temp_directory_path() /
-                         ("wave4_replay_test_" + std::to_string(::getpid()));
+    const auto rec_dir = UniqueTestTempDir("wave4_replay_test");
     std::filesystem::remove_all(rec_dir);
     std::filesystem::create_directories(rec_dir);
     {
@@ -8888,6 +8886,147 @@ TEST(ProductionCoreHardeningTest,
     EXPECT_GT(rsrc.loop_count(), 1000u);
     rsrc.Stop();
     std::filesystem::remove_all(rec_dir);
+  }
+}
+
+TEST(ProductionCoreTest,
+     Wave6DuplicateStageIdInvalidFrameStallFlickerRecoveryAndNtHost) {
+  // 1. VisionPipeline::ConfigureStagesFromSpecs rejects duplicate stage IDs.
+  {
+    PipelineConfig cfg;
+    cfg.camera_model =
+        gpu_apriltags::CameraModel::make_pinhole(600.0, 600.0, 320.0, 240.0, 640, 480);
+    cfg.extrinsics = CameraExtrinsics{0.0, 0.0, 0.5, 0.0, 0.0, 0.0};
+    VisionPipeline pipe(cfg);
+    PipelineStageSpec s1;
+    s1.id = "same_id";
+    s1.kind = "color";
+    s1.enabled = true;
+    PipelineStageSpec s2;
+    s2.id = "same_id";
+    s2.kind = "color";
+    s2.enabled = true;
+    std::string err;
+    EXPECT_FALSE(pipe.ConfigureStagesFromSpecs({s1, s2}, &err));
+    EXPECT_NE(err.find("duplicate pipeline stage id"), std::string::npos);
+  }
+
+  // 2. CameraRunner rejects truncated/invalid frames without resetting stall timer,
+  //    and caps recovery grace even when IsRecovering() flickers false between retries.
+  {
+    class FlickerRecoverSource final : public CameraSource {
+     public:
+      uint32_t camera_id() const override { return 1; }
+      std::string device_id() const override { return "flicker-dev"; }
+      std::string name() const override { return "flicker"; }
+      std::string stable_key() const override { return "flicker-key"; }
+      std::string usb_port() const override { return "usb-flicker"; }
+      std::vector<CameraMode> SupportedModes() const override {
+        return {CurrentMode()};
+      }
+      CameraMode CurrentMode() const override {
+        return {64, 64, 30.0, PixelFormat::kGray8};
+      }
+      bool SetMode(const CameraMode&) override { return true; }
+      CameraControls GetControls() const override { return {}; }
+      bool SetControls(const CameraControls&) override { return true; }
+      void SetFrameCallback(FrameCallback cb) override { cb_ = std::move(cb); }
+      void SetConnectionCallback(ConnectionCallback) override {}
+      bool Start() override {
+        running_ = true;
+        return true;
+      }
+      void Stop() override { running_ = false; }
+      bool IsRunning() const override { return running_; }
+      bool IsConnected() const override { return connected_; }
+      bool IsRecovering() const override { return recovering_; }
+
+      void PushInvalidFrame() {
+        FrameMetadata meta;
+        meta.width = 64;
+        meta.height = 64;
+        meta.stride = 64;
+        meta.format = PixelFormat::kGray8;
+        meta.capture_time_ns = 1'000'000'000LL;
+        meta.sequence_number = 1;
+        // Truncated 10-byte buffer for 64x64 Gray8 -> !holds_image().
+        uint8_t tiny[10]{};
+        if (cb_) cb_(Frame::Borrowed(meta, tiny, sizeof(tiny)));
+      }
+
+      bool running_{false};
+      bool connected_{false};
+      bool recovering_{true};
+      FrameCallback cb_;
+    };
+
+    int64_t fake_now_ns = 10'000'000'000LL;
+    int factory_calls = 0;
+    FlickerRecoverSource* raw_src = nullptr;
+
+    CameraRunner::Config rcfg;
+    rcfg.manage_source_reconnect = true;
+    rcfg.clock_fn = [&]() { return fake_now_ns; };
+    rcfg.source_factory = [&](const CameraSourceConfig&) {
+      ++factory_calls;
+      auto s = std::make_unique<FlickerRecoverSource>();
+      raw_src = s.get();
+      return s;
+    };
+    CameraRunner runner(std::move(rcfg));
+    // First step opens the source via factory (returns false because no frame is ready).
+    (void)runner.RunStepOnce(fake_now_ns);
+    ASSERT_EQ(factory_calls, 1);
+    ASSERT_NE(raw_src, nullptr);
+
+    // Invalid/truncated frames must NOT advance frames_captured or last_frame_rx_ns.
+    const int64_t rx_before = runner.last_frame_rx_ns();
+    fake_now_ns += 500'000'000LL;
+    raw_src->PushInvalidFrame();
+    EXPECT_EQ(runner.frames_captured(), 0u);
+    EXPECT_EQ(runner.last_frame_rx_ns(), rx_before);
+
+    // First step while recovering_ == true starts the recovery grace clock at t1.
+    const int64_t t1_ns = fake_now_ns + 500'000'000LL;
+    fake_now_ns = t1_ns;
+    (void)runner.RunStepOnce(fake_now_ns);
+    ASSERT_TRUE(runner.HasSource());
+
+    // Simulate brief flicker where recovering_ == false while still disconnected
+    // (< first_frame_timeout_ns so connect timeout does not fire). Without the
+    // Wave 6 fix, this resets recovery_started_ns to 0.
+    raw_src->recovering_ = false;
+    fake_now_ns = t1_ns + 1'000'000'000LL;
+    (void)runner.RunStepOnce(fake_now_ns);
+    ASSERT_TRUE(runner.HasSource());
+
+    // Flip recovering_ back to true at t1 + 2 s, then jump to t1 + 15 s
+    // (exactly kDefaultMaxRecoveryGraceNs after t1, but only 13 s after t1 + 2 s).
+    raw_src->recovering_ = true;
+    fake_now_ns = t1_ns + 2'000'000'000LL;
+    (void)runner.RunStepOnce(fake_now_ns);
+    ASSERT_TRUE(runner.HasSource());
+
+    fake_now_ns = t1_ns + kDefaultMaxRecoveryGraceNs;
+    (void)runner.RunStepOnce(fake_now_ns);
+    // Recovery timeout must have triggered stall, torn down the wedged source,
+    // and reopened a fresh source instance via the factory.
+    EXPECT_GE(runner.GetStats().stalls, 1u);
+    EXPECT_EQ(factory_calls, 2);
+    runner.Stop();
+  }
+
+  // 3. Persistence rejects URI delimiters in nt4.server_host (aligned with --nt-host).
+  {
+    Nt4Settings parsed;
+    std::string err;
+    nlohmann::json j = Nt4Settings{}.ToJson();
+    j["server_host"] = "10.56.87.2/evil";
+    EXPECT_FALSE(Nt4SettingsFromJson(j, &parsed, &err));
+    j["server_host"] = "10.56.87.2?q=1";
+    EXPECT_FALSE(Nt4SettingsFromJson(j, &parsed, &err));
+    j["server_host"] = "10.56.87.2#frag";
+    EXPECT_FALSE(Nt4SettingsFromJson(j, &parsed, &err));
   }
 }
 

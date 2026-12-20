@@ -761,19 +761,22 @@ class CoreMlTensorSession final : public MlTensorSession {
                                               cached_mlmodelc.c_str()]];
             return true;
           }
-          // Another thread/process populated `cached_mlmodelc` first.
+          // If another thread/process populated `cached_mlmodelc` first, clean
+          // up our duplicate staging dir and load the shared cache entry.
           std::error_code rm_ec;
-          std::filesystem::remove_all(staged, rm_ec);
           if (std::filesystem::exists(cached_mlmodelc, rm_ec) && !rm_ec) {
+            std::filesystem::remove_all(staged, rm_ec);
             *out_url = [NSURL
                 fileURLWithPath:[NSString stringWithUTF8String:
                                               cached_mlmodelc.c_str()]];
             return true;
           }
+          // Otherwise `compiled_tmp` was already moved to `staged_url`; load
+          // directly from `staged_url` so we never hand back a deleted path.
+          *out_url = staged_url;
+          return true;
         }
-        // Fallback: load directly from CoreML's temp output and clean it up
-        // after `MLModel` finishes loading (Wait: CoreML keeps reading weight
-        // files from the URL after load, so only clean up if not used).
+        // Fallback if move into `cache_root` failed: load from CoreML's temp output.
         *out_url = compiled_tmp;
         return true;
       };

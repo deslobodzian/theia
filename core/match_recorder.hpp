@@ -379,6 +379,8 @@ class MatchVideoRecorder {
     int64_t last_manifest_flush_ns{0};
     FILE* telemetry_file{nullptr};
     FILE* overlays_file{nullptr};
+    int64_t telemetry_flushed_bytes{0};
+    int64_t overlays_flushed_bytes{0};
     bool prev_fusion_valid{false};
     bool prev_high_ambiguity{false};
     bool prev_single_tag_rejected{false};

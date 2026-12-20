@@ -52,6 +52,23 @@ const bool kIgnoreSigpipe = []() {
   return true;
 }();
 
+// Process-unique temp root (preferring Bazel's TEST_TMPDIR) so parallel
+// --runs_per_test shards never collide on shared temp subdirectories.
+std::filesystem::path TestTempBaseDir() {
+  static const std::filesystem::path kBase = []() {
+    const char* td = std::getenv("TEST_TMPDIR");
+    std::filesystem::path root = (td && *td != '\0')
+                                     ? std::filesystem::path(td)
+                                     : std::filesystem::temp_directory_path();
+    const auto p = root / ("theia_srv_test_" + std::to_string(::getpid()) +
+                           "_" + std::to_string(vision::steady_now_ns()));
+    std::error_code ec;
+    std::filesystem::create_directories(p, ec);
+    return p;
+  }();
+  return kBase;
+}
+
 struct HttpResponse {
   int status{0};
   std::string headers;
@@ -200,7 +217,7 @@ TEST(StreamUtilsTest, JpegEncodeVis2DownsampleUrlDecodeAndTrueBitrate) {
 
 TEST(PathResolutionTest, ResolvesRelativePathsForBazelRun) {
   const auto root =
-      std::filesystem::temp_directory_path() / "vision_path_resolve_test";
+      TestTempBaseDir() / "vision_path_resolve_test";
   std::filesystem::remove_all(root);
   const auto bwd = root / "invocation_dir";
   const auto bws = root / "workspace_dir";
@@ -405,7 +422,7 @@ TEST(FusionEngineTest, MultiCamFusionDisagreementAndExclusions) {
 
 TEST(VisionServerTest, MultiCamJpegVis2PersistenceHotplugAndFaults) {
   const auto tmp_root =
-      std::filesystem::temp_directory_path() / "vision_server_prod_test";
+      TestTempBaseDir() / "vision_server_prod_test";
   std::filesystem::remove_all(tmp_root);
   std::filesystem::create_directories(tmp_root);
 
@@ -945,7 +962,7 @@ TEST(VisionServerTest, MultiCamJpegVis2PersistenceHotplugAndFaults) {
 
 TEST(VisionServerTest, HttpWsSecurityPersistenceValidationAndSlowClients) {
   const auto tmp_root =
-      std::filesystem::temp_directory_path() / "vision_server_hardening_test";
+      TestTempBaseDir() / "vision_server_hardening_test";
   std::filesystem::remove_all(tmp_root);
   std::filesystem::create_directories(tmp_root / "web");
   std::filesystem::create_directories(tmp_root / "web-old");
@@ -1253,7 +1270,7 @@ TEST(VisionServerTest, HttpWsSecurityPersistenceValidationAndSlowClients) {
 
 TEST(VisionServerTest, SlowStalledHttpReaderDuringStopUnblocksCleanly) {
   const auto tmp_root =
-      std::filesystem::temp_directory_path() / "vision_server_stop_uaf_test";
+      TestTempBaseDir() / "vision_server_stop_uaf_test";
   std::filesystem::remove_all(tmp_root);
   std::filesystem::create_directories(tmp_root);
 
@@ -1341,7 +1358,7 @@ TEST(VisionServerTest, RunningExecutableSha256AndHostAndMatchLockGuards) {
   }
 
   const auto tmp_root =
-      std::filesystem::temp_directory_path() / "vision_server_sec_guards_test";
+      TestTempBaseDir() / "vision_server_sec_guards_test";
   std::filesystem::remove_all(tmp_root);
   std::filesystem::create_directories(tmp_root);
   const auto token_file = tmp_root / "unlock.token";
@@ -1583,7 +1600,7 @@ TEST(VisionServerTest, RunningExecutableSha256AndHostAndMatchLockGuards) {
 
 TEST(VisionServerTest, PartialConfigWarningsFailedExplicitLayoutAndCliNt4Overrides) {
   const auto tmp_root =
-      std::filesystem::temp_directory_path() / "vision_server_partial_cfg_test";
+      TestTempBaseDir() / "vision_server_partial_cfg_test";
   std::filesystem::remove_all(tmp_root);
   std::filesystem::create_directories(tmp_root);
 
@@ -2046,7 +2063,7 @@ TEST(VisionServerTest, HttpHeaderHostOriginPathAndMatchLockFuzzPropertyTest) {
 
 TEST(VisionServerTest, StopJoinsHttpRescanWorkersBeforeSnapshottingCameras) {
   const auto tmp_root =
-      std::filesystem::temp_directory_path() / "vision_server_rescan_stop_test";
+      TestTempBaseDir() / "vision_server_rescan_stop_test";
   std::filesystem::remove_all(tmp_root);
   std::filesystem::create_directories(tmp_root);
 
@@ -2138,7 +2155,7 @@ TEST(VisionServerTest, StopJoinsHttpRescanWorkersBeforeSnapshottingCameras) {
 
 TEST(VisionServerTest, GyroPriorMidpointLookupWithExposureAndLatencyOffset) {
   const auto tmp_root =
-      std::filesystem::temp_directory_path() / "vision_server_midpoint_test";
+      TestTempBaseDir() / "vision_server_midpoint_test";
   std::filesystem::remove_all(tmp_root);
   std::filesystem::create_directories(tmp_root);
 
@@ -2530,7 +2547,7 @@ TEST(VisionServerTest, GyroPriorMidpointLookupWithExposureAndLatencyOffset) {
 
 TEST(VisionServerTest, InvalidExtrinsicsPersistAcrossUnrelatedSaveAndRestart) {
   const auto tmp_root =
-      std::filesystem::temp_directory_path() / "vision_server_bad_ext_save_test";
+      TestTempBaseDir() / "vision_server_bad_ext_save_test";
   std::filesystem::remove_all(tmp_root);
   std::filesystem::create_directories(tmp_root);
 
@@ -2612,7 +2629,7 @@ TEST(VisionServerTest, InvalidExtrinsicsPersistAcrossUnrelatedSaveAndRestart) {
 
 TEST(VisionServerTest, FailedExplicitLayoutRecoversViaPostLayoutAndUpdatesNt4Health) {
   const auto tmp_root =
-      std::filesystem::temp_directory_path() / "vision_server_layout_rec_test";
+      TestTempBaseDir() / "vision_server_layout_rec_test";
   std::filesystem::remove_all(tmp_root);
   std::filesystem::create_directories(tmp_root);
 
@@ -2819,7 +2836,7 @@ TEST(VisionServerTest, FailedExplicitLayoutRecoversViaPostLayoutAndUpdatesNt4Hea
 
 TEST(VisionServerTest, StopTimeoutDetachesHungCameraDriverWithoutDeadlockOrUaf) {
   const auto tmp_root =
-      std::filesystem::temp_directory_path() / "vision_server_hung_stop_test";
+      TestTempBaseDir() / "vision_server_hung_stop_test";
   std::filesystem::remove_all(tmp_root);
   std::filesystem::create_directories(tmp_root);
 
@@ -2925,7 +2942,7 @@ TEST(VisionServerTest, StopTimeoutDetachesHungCameraDriverWithoutDeadlockOrUaf) 
 
 TEST(VisionServerTest,
      CalibrationSnapshotDeleteOpenCvPhotonVisionRoutesAndFieldHash) {
-  const auto tmp_root = std::filesystem::temp_directory_path() /
+  const auto tmp_root = TestTempBaseDir() /
                         "vision_server_cal_routes_test";
   std::filesystem::remove_all(tmp_root);
   std::filesystem::create_directories(tmp_root);
@@ -3285,7 +3302,7 @@ TEST(VisionServerTest,
 
 TEST(VisionServerTest, ReplayDirectoryRunsPipelineFusionNt4AndWsStreaming) {
   const auto tmp_root =
-      std::filesystem::temp_directory_path() / "vision_server_replay_test";
+      TestTempBaseDir() / "vision_server_replay_test";
   std::filesystem::remove_all(tmp_root);
   std::filesystem::create_directories(tmp_root);
 
@@ -3711,7 +3728,7 @@ TEST(VisionServerTest, ReplayDirectoryRunsPipelineFusionNt4AndWsStreaming) {
 
 TEST(VisionServerTest, SwapPipelineStagesViaHttpConfigEmitsColorAndMlObjectsAndPersists) {
   const auto tmp_root =
-      std::filesystem::temp_directory_path() / "vision_server_stages_swap_test";
+      TestTempBaseDir() / "vision_server_stages_swap_test";
   std::filesystem::remove_all(tmp_root);
   std::filesystem::create_directories(tmp_root);
 
@@ -3886,7 +3903,7 @@ TEST(VisionServerTest, SwapPipelineStagesViaHttpConfigEmitsColorAndMlObjectsAndP
 TEST(VisionServerTest,
      UnknownStageKindFaultsCameraWithoutCrashingBootAndStageCapEnforced) {
   const auto tmp_dir =
-      std::filesystem::temp_directory_path() / "vision_bad_stage_boot_test";
+      TestTempBaseDir() / "vision_bad_stage_boot_test";
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
   const auto cfg_path = tmp_dir / "vision_config.json";
@@ -4007,7 +4024,7 @@ TEST(VisionServerTest,
 
 TEST(VisionServerTest, AbsentMountSurvivesAllRoutesUntilSixValidFieldsSupplied) {
   const auto tmp_root =
-      std::filesystem::temp_directory_path() / "vision_server_absent_mount_prop";
+      TestTempBaseDir() / "vision_server_absent_mount_prop";
   std::filesystem::remove_all(tmp_root);
   std::filesystem::create_directories(tmp_root);
 
@@ -4290,7 +4307,7 @@ TEST(VisionServerTest, AbsentMountSurvivesAllRoutesUntilSixValidFieldsSupplied) 
 
 TEST(VisionServerTest, InvalidPipelineStagesPreservedAcrossSaveAndRestart) {
   const auto tmp_root =
-      std::filesystem::temp_directory_path() / "vision_server_stage_save_test";
+      TestTempBaseDir() / "vision_server_stage_save_test";
   std::filesystem::remove_all(tmp_root);
   std::filesystem::create_directories(tmp_root);
   const auto cfg_path = tmp_root / "vision_config.json";
@@ -4391,7 +4408,7 @@ TEST(VisionServerTest, InvalidPipelineStagesPreservedAcrossSaveAndRestart) {
 TEST(VisionServerTest,
      StageFaultedCameraDoesNotAdvanceFusedHeartbeatAndUpdatesNt4Health) {
   const auto tmp_root =
-      std::filesystem::temp_directory_path() / "vision_server_stage_nt4_test";
+      TestTempBaseDir() / "vision_server_stage_nt4_test";
   std::filesystem::remove_all(tmp_root);
   std::filesystem::create_directories(tmp_root);
   const auto cfg_path = tmp_root / "vision_config.json";
@@ -4645,7 +4662,7 @@ TEST(VisionServerTest,
 TEST(VisionServerTest,
      InvalidFusedTickTimestampTracksCaptureDomainNotWallClockNow) {
   const auto tmp_root =
-      std::filesystem::temp_directory_path() / "vision_server_invalid_ts_test";
+      TestTempBaseDir() / "vision_server_invalid_ts_test";
   std::filesystem::remove_all(tmp_root);
   std::filesystem::create_directories(tmp_root);
 
@@ -5113,7 +5130,7 @@ nlohmann::json BuildOpenCvImportPayload(const gpu_apriltags::CameraModel& cm) {
 
 TEST(VisionServerTest,
      LiveNewCameraWithoutSavedEntryStartsAbsentMountAndPersistsNullAcrossRestart) {
-  const auto tmp_root = std::filesystem::temp_directory_path() /
+  const auto tmp_root = TestTempBaseDir() /
                         "vision_server_live_absent_mount_test";
   std::filesystem::remove_all(tmp_root);
   std::filesystem::create_directories(tmp_root);
@@ -5264,7 +5281,7 @@ TEST(VisionServerTest,
 
 TEST(VisionServerTest,
      HotpluggedLiveCameraStartsAbsentMountSyncsNt4HealthAndPersistsNull) {
-  const auto tmp_root = std::filesystem::temp_directory_path() /
+  const auto tmp_root = TestTempBaseDir() /
                         "vision_server_hotplug_absent_mount_test";
   std::filesystem::remove_all(tmp_root);
   std::filesystem::create_directories(tmp_root);
@@ -5595,7 +5612,7 @@ TEST(VisionServerTest,
 
 TEST(VisionServerTest,
      ReplayWithNullMountingStartsAbsentMountAndPersistsNullAcrossRestart) {
-  const auto tmp_root = std::filesystem::temp_directory_path() /
+  const auto tmp_root = TestTempBaseDir() /
                         "vision_server_replay_null_mount_test";
   std::filesystem::remove_all(tmp_root);
   const auto replay_dir = tmp_root / "rec";
@@ -5734,7 +5751,7 @@ TEST(VisionServerTest,
 
 TEST(VisionServerTest,
      ConfigImportAndPatchValidateStagesWithoutExtraDetectorBuilds) {
-  const auto tmp_dir = std::filesystem::temp_directory_path() /
+  const auto tmp_dir = TestTempBaseDir() /
                        "vision_server_stage_build_count_test";
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
@@ -5871,7 +5888,7 @@ TEST(VisionServerTest,
 
 TEST(VisionServerTest,
      ConcurrentRescanAndDeleteCameraSlotNeverDuplicatesOrLeaksRunners) {
-  const auto tmp_dir = std::filesystem::temp_directory_path() /
+  const auto tmp_dir = TestTempBaseDir() /
                        "vision_server_rescan_delete_race_test";
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
@@ -6064,7 +6081,7 @@ TEST(VisionServerTest,
 
 TEST(VisionServerTest,
      WebSocketOversizedControlFrameClosesClientAndBandwidthCapThrottlesVideo) {
-  const auto tmp_dir = std::filesystem::temp_directory_path() /
+  const auto tmp_dir = TestTempBaseDir() /
                        "vision_server_ws_cap_and_bounds_test";
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
@@ -6374,20 +6391,44 @@ TEST(VisionServerTest,
         sub.size(), /*masked=*/true);
     ::send(slow_fd, sub_ws.data(), sub_ws.size(), 0);
 
+    // Wait until the camera pipeline has actually processed at least 2 frames
+    // (under TSan + parallel shards, initial pipeline warmup can exceed 500 ms)
+    // so BroadcastLoop definitely has noisy JPEG frames to flood slow_fd.
+    bool cam_warmed_up = false;
+    for (int i = 0; i < 200; ++i) {
+      const auto st = DoHttp(port, "GET", "/api/state");
+      if (st.status == 200) {
+        const auto sj = nlohmann::json::parse(st.body, nullptr, false);
+        if (sj.is_object() && sj.contains("cameras") &&
+            sj["cameras"].is_array()) {
+          for (const auto& cam : sj["cameras"]) {
+            if (cam.value("stable_key", "") == "usb-noisy-cam0" &&
+                cam.value("frames_processed", 0ULL) >= 2ULL) {
+              cam_warmed_up = true;
+              break;
+            }
+          }
+        }
+      }
+      if (cam_warmed_up) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    ASSERT_TRUE(cam_warmed_up) << "usb-noisy-cam0 did not process frames";
+
     // Step mock clock by +600 ms per tick without reading so BroadcastLoop
     // rapidly saturates the loopback TCP send buffer with ~150 KB frames.
-    for (int i = 0; i < 25; ++i) {
+    for (int i = 0; i < 30; ++i) {
       fake_now_ns->fetch_add(600LL * kNsPerMs, std::memory_order_acq_rel);
-      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
 
-    // Trickle-read 4 KiB per +900 ms step (< 1.5 s send-stall window) across
-    // > 6 s of mock time so kWsFrameSendDeadlineNs (5 s) evicts the client.
-    uint8_t trickle_buf[4096];
-    for (int step = 0; step < 10; ++step) {
+    // Trickle-read 256 B per +900 ms step (< 1.5 s send-stall window) across
+    // > 13 s of mock time so kWsFrameSendDeadlineNs (5 s) evicts the client.
+    uint8_t trickle_buf[256];
+    for (int step = 0; step < 15; ++step) {
       fake_now_ns->fetch_add(900LL * kNsPerMs, std::memory_order_acq_rel);
       (void)::recv(slow_fd, trickle_buf, sizeof(trickle_buf), MSG_DONTWAIT);
-      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
     }
 
     // Drain any already-buffered bytes; the server must have closed slow_fd!
@@ -6416,7 +6457,7 @@ TEST(VisionServerTest,
 
 TEST(VisionServerTest,
      FusionLoopComputesLiveClockSyncBeforeHistoricalFramePairing) {
-  const auto tmp_dir = std::filesystem::temp_directory_path() /
+  const auto tmp_dir = TestTempBaseDir() /
                        "vision_server_live_clock_sync_pairing_test";
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
@@ -6649,7 +6690,7 @@ TEST(VisionServerTest,
 }
 
 TEST(VisionServerTest, OnDiskPoorCalibrationReportsPoorInSnapshotMetadata) {
-  const auto tmp_dir = std::filesystem::temp_directory_path() /
+  const auto tmp_dir = TestTempBaseDir() /
                        "vision_server_poor_cal_snapshot_meta_test";
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
@@ -6785,7 +6826,7 @@ TEST(VisionServerTest, OnDiskPoorCalibrationReportsPoorInSnapshotMetadata) {
 
 TEST(VisionServerTest,
      MatchLockImportAuthProtectionAndConcurrentMutationToctouGuard) {
-  const auto tmp_dir = std::filesystem::temp_directory_path() /
+  const auto tmp_dir = TestTempBaseDir() /
                        "vision_server_match_lock_toctou_test";
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
@@ -7035,7 +7076,7 @@ TEST(VisionServerTest,
 
 TEST(VisionServerTest,
      CameraRenameUpdatesPipelineRecorderAndReplayBlocksAutoRecord) {
-  const auto tmp_dir = std::filesystem::temp_directory_path() /
+  const auto tmp_dir = TestTempBaseDir() /
                        "vision_server_rename_and_replay_autorecord_test";
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
@@ -7185,7 +7226,7 @@ TEST(VisionServerTest,
 }
 
 TEST(VisionServerTest, WsCapacityLimitReturns503AndCalibrationSolveDoesNotDeadlock) {
-  const auto tmp_dir = std::filesystem::temp_directory_path() /
+  const auto tmp_dir = TestTempBaseDir() /
                        "vision_server_ws503_and_calsolve_test";
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
@@ -7642,7 +7683,7 @@ class CheckerboardEmittingLiveSource final : public CameraSource {
 };
 
 TEST(VisionServerTest, CheckerboardCalibrateStartValidationAndDefaults) {
-  const auto tmp_dir = std::filesystem::temp_directory_path() /
+  const auto tmp_dir = TestTempBaseDir() /
                        "vision_server_cb_start_validation_test";
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
@@ -7772,7 +7813,7 @@ TEST(VisionServerTest,
   constexpr double kTrueK1 = -0.14;
   constexpr double kTrueK2 = 0.04;
 
-  const auto tmp_dir = std::filesystem::temp_directory_path() /
+  const auto tmp_dir = TestTempBaseDir() /
                        "vision_server_cb_e2e_calibration_test";
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
@@ -8273,7 +8314,7 @@ std::vector<uint8_t> RenderDistortedAsymmetricCirclesGray8(
 }
 
 TEST(VisionServerTest, CharucoAndCirclesCalibrateStartValidationAndDefaults) {
-  const auto tmp_dir = std::filesystem::temp_directory_path() /
+  const auto tmp_dir = TestTempBaseDir() /
                        "vision_server_charuco_circles_start_val_test";
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
@@ -8450,7 +8491,7 @@ TEST(VisionServerTest,
   constexpr double kTrueK1 = -0.14;
   constexpr double kTrueK2 = 0.04;
 
-  const auto tmp_dir = std::filesystem::temp_directory_path() /
+  const auto tmp_dir = TestTempBaseDir() /
                        "vision_server_charuco_e2e_calibration_test";
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
@@ -8685,7 +8726,7 @@ TEST(VisionServerTest,
   constexpr double kTrueK2 = 0.04;
   constexpr double kLandscapeRollRad = 0.5 * std::numbers::pi;
 
-  const auto tmp_dir = std::filesystem::temp_directory_path() /
+  const auto tmp_dir = TestTempBaseDir() /
                        "vision_server_circles_e2e_calibration_test";
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
@@ -8885,7 +8926,7 @@ TEST(VisionServerTest,
 
 TEST(VisionServerTest, LayoutPresetsAndFieldOriginImageMetadata) {
   const auto tmp_dir =
-      std::filesystem::temp_directory_path() /
+      TestTempBaseDir() /
       ("vision_server_layout_2027_test_" +
        std::to_string(static_cast<long>(::getpid())));
   std::filesystem::remove_all(tmp_dir);
@@ -9001,7 +9042,7 @@ TEST(VisionServerTest, LayoutPresetsAndFieldOriginImageMetadata) {
 
 TEST(VisionServerTest,
      Nt4GyroTopicRoundtripStrictValidationAndSerializedReconfigure) {
-  const auto tmp_dir = std::filesystem::temp_directory_path() /
+  const auto tmp_dir = TestTempBaseDir() /
                        "vision_server_nt4_validation_test";
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
@@ -9135,7 +9176,7 @@ TEST(VisionServerTest,
 
 TEST(VisionServerTest,
      AtomicConfigImportLayoutFailClosedAndCalibrateImportRollback) {
-  const auto tmp_dir = std::filesystem::temp_directory_path() /
+  const auto tmp_dir = TestTempBaseDir() /
                        "vision_server_atomic_import_test";
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
@@ -9247,7 +9288,7 @@ TEST(VisionServerTest,
 }
 
 TEST(VisionServerTest, StrictHttpFramingAndTruncatedBodyRejection) {
-  const auto tmp_dir = std::filesystem::temp_directory_path() /
+  const auto tmp_dir = TestTempBaseDir() /
                        "vision_server_http_framing_test";
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
@@ -9371,7 +9412,7 @@ TEST(VisionServerTest, StrictHttpFramingAndTruncatedBodyRejection) {
 
 TEST(VisionServerTest,
      LiveStartupDedupBadBindPlusRoutesFragmentedWsAndFailClosedClamps) {
-  const auto tmp_dir = std::filesystem::temp_directory_path() /
+  const auto tmp_dir = TestTempBaseDir() /
                        "vision_server_hardening_test";
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
@@ -9588,7 +9629,7 @@ TEST(VisionServerTest,
 
 TEST(VisionServerTest, SingleCameraModeFiltersHotplugAndPreservesPersistedConfigs) {
   const auto tmp_dir =
-      std::filesystem::temp_directory_path() / "vision_server_single_camera_test";
+      TestTempBaseDir() / "vision_server_single_camera_test";
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
 
@@ -9851,7 +9892,7 @@ TEST(VisionServerTest, SingleCameraModeFiltersHotplugAndPreservesPersistedConfig
 TEST(VisionServerTest,
      ImuPriorDisabledByDefaultProtectsAgainstBiasedGyroAndTogglesAtRuntime) {
   const auto tmp_root =
-      std::filesystem::temp_directory_path() / "vision_server_imu_toggle_test";
+      TestTempBaseDir() / "vision_server_imu_toggle_test";
   std::filesystem::remove_all(tmp_root);
   std::filesystem::create_directories(tmp_root);
 
@@ -10273,7 +10314,7 @@ TEST(VisionServerTest,
 TEST(VisionServerTest,
      TalosTransportHooksDirectSimOcclusionImuToggleAndLocalInterfaceHost) {
   const auto tmp_dir =
-      std::filesystem::temp_directory_path() / "vision_server_talos_hooks_test";
+      TestTempBaseDir() / "vision_server_talos_hooks_test";
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
 
@@ -10446,7 +10487,7 @@ TEST(VisionServerTest,
 TEST(VisionServerTest,
      OverviewFourCameraVis2StreamsAllFourWithoutEvictionOrStarvation) {
   const auto tmp_dir =
-      std::filesystem::temp_directory_path() / "vision_server_overview_4cam_test";
+      TestTempBaseDir() / "vision_server_overview_4cam_test";
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
 
@@ -10666,7 +10707,7 @@ std::vector<uint8_t> BuildTestZipBytes(const std::vector<TestZipEntry>& entries)
 
 TEST(ModelStoreTest, ListsSingleFilesAndBundlesAndSkipsHiddenAndSymlinks) {
   const auto tmp_dir =
-      std::filesystem::temp_directory_path() / "theia_model_store_list_test";
+      TestTempBaseDir() / "theia_model_store_list_test";
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
 
@@ -10719,7 +10760,7 @@ TEST(ModelStoreTest, ListsSingleFilesAndBundlesAndSkipsHiddenAndSymlinks) {
 
 TEST(ModelStoreTest, SaveUploadedModelHandlesSingleFilesBundlesAndRejectsUnsafeInputs) {
   const auto tmp_dir =
-      std::filesystem::temp_directory_path() / "theia_model_store_save_test";
+      TestTempBaseDir() / "theia_model_store_save_test";
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
 
@@ -10940,7 +10981,7 @@ HttpResponse DoBinaryPost(uint16_t port,
 
 TEST(VisionServerTest, ModelsApiUploadSecurityAndStateCapabilities) {
   const auto tmp_dir =
-      std::filesystem::temp_directory_path() / "theia_models_api_test";
+      TestTempBaseDir() / "theia_models_api_test";
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
   const auto models_dir = tmp_dir / "custom_models";
@@ -11224,7 +11265,7 @@ class FormatTrackingFakeCameraSource final : public CameraSource {
 TEST(VisionServerTest,
      NonAprilTagLiveCameraIsHealthyWithoutExtrinsicsAndUpgradesColorCapture) {
   const auto tmp_dir =
-      std::filesystem::temp_directory_path() / "theia_live_ml_color_test";
+      TestTempBaseDir() / "theia_live_ml_color_test";
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
 
@@ -11345,7 +11386,7 @@ TEST(VisionServerTest,
 
 TEST(VisionServerTest, ParallelAprilTagMlObjectAndMlDepthStagesOverHttpConfig) {
   const auto tmp_dir =
-      std::filesystem::temp_directory_path() / "theia_parallel_ml_stages_test";
+      TestTempBaseDir() / "theia_parallel_ml_stages_test";
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
 
@@ -11446,7 +11487,7 @@ TEST(VisionServerTest, ParallelAprilTagMlObjectAndMlDepthStagesOverHttpConfig) {
 
 TEST(VisionServerTest, SlamEndpointsIntegrateDepthAndRespectConfigResetAndMatchLock) {
   const auto tmp_dir =
-      std::filesystem::temp_directory_path() / "theia_slam_endpoints_test";
+      TestTempBaseDir() / "theia_slam_endpoints_test";
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
 
@@ -11733,7 +11774,7 @@ std::vector<uint8_t> BuildMinimalValidGlbBytes(size_t extra_bin_padding = 0) {
 
 TEST(FieldMeshStoreTest, ListsSavesResolvesAndRejectsInvalidGlbAndTraversal) {
   const auto tmp_dir =
-      std::filesystem::temp_directory_path() / "theia_field_mesh_store_test";
+      TestTempBaseDir() / "theia_field_mesh_store_test";
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
 
@@ -11824,7 +11865,7 @@ TEST(FieldMeshStoreTest, ListsSavesResolvesAndRejectsInvalidGlbAndTraversal) {
 
 TEST(VisionServerTest, Field3dMeshEndpointsUploadSelectServeAndDemoColorUpgrade) {
   const auto tmp_dir =
-      std::filesystem::temp_directory_path() / "theia_field3d_api_test";
+      TestTempBaseDir() / "theia_field3d_api_test";
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
   const auto fields_dir = tmp_dir / "fields";
@@ -12046,7 +12087,7 @@ TEST(VisionServerTest, Field3dMeshEndpointsUploadSelectServeAndDemoColorUpgrade)
 
 TEST(VisionServerTest, StageTargetFpsValidationAndSlamQualityConfigEndpoints) {
   const auto tmp_dir =
-      std::filesystem::temp_directory_path() / "theia_target_fps_slam_cfg_test";
+      TestTempBaseDir() / "theia_target_fps_slam_cfg_test";
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
 
@@ -12327,7 +12368,7 @@ class SequenceColorFakeCameraSource final : public CameraSource {
 
 TEST(VisionServerTest, AsyncDepthSlamMatchesExactSourceSequenceColorFrame) {
   const auto tmp_dir =
-      std::filesystem::temp_directory_path() / "theia_exact_seq_rgb_slam_test";
+      TestTempBaseDir() / "theia_exact_seq_rgb_slam_test";
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
 
@@ -12507,7 +12548,7 @@ TEST(FieldMeshStoreTest,
 
 TEST(VisionServerTest,
      AutoSelectsBestValidFieldGlbOnStartupSkipsCorruptAndHonorsExplicitDisable) {
-  const auto tmp_dir = std::filesystem::temp_directory_path() /
+  const auto tmp_dir = TestTempBaseDir() /
                        "theia_auto_default_field_glb_test";
   std::filesystem::remove_all(tmp_dir);
   const auto fields_dir = tmp_dir / "fields";
@@ -12612,7 +12653,7 @@ TEST(VisionServerTest,
 }
 
 TEST(VisionServerTest, AutoSelectFieldGlbFallbackAndAllCorruptFailClosed) {
-  const auto tmp_dir = std::filesystem::temp_directory_path() /
+  const auto tmp_dir = TestTempBaseDir() /
                        "theia_auto_default_field_glb_corrupt_test";
   std::filesystem::remove_all(tmp_dir);
   const auto fields_dir = tmp_dir / "fields";
@@ -12693,7 +12734,7 @@ TEST(VisionServerTest, AutoSelectFieldGlbFallbackAndAllCorruptFailClosed) {
 
 TEST(VisionServerTest, BundledCatalogLoadsIntoGetApiCatalogAndState) {
   const auto tmp_dir =
-      std::filesystem::temp_directory_path() / "theia_bundled_catalog_test";
+      TestTempBaseDir() / "theia_bundled_catalog_test";
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
 
@@ -12771,7 +12812,7 @@ TEST(VisionServerTest, BundledCatalogLoadsIntoGetApiCatalogAndState) {
 TEST(VisionServerTest,
      CatalogDownloadDirectZipMultiFileAutoActivateAndDeduplicate) {
   const auto tmp_dir =
-      std::filesystem::temp_directory_path() / "theia_catalog_download_ok_test";
+      TestTempBaseDir() / "theia_catalog_download_ok_test";
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
   const auto models_dir = tmp_dir / "models";
@@ -13084,7 +13125,7 @@ TEST(VisionServerTest,
 
 TEST(VisionServerTest,
      CatalogDownloadFailClosedSha256OfflineMatchLockAndInvalidRequests) {
-  const auto tmp_dir = std::filesystem::temp_directory_path() /
+  const auto tmp_dir = TestTempBaseDir() /
                        "theia_catalog_download_fail_closed_test";
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
@@ -13337,7 +13378,7 @@ TEST(VisionServerTest,
 
 TEST(VisionServerTest,
      ConfigurablePoseValidationAndSingleTagTrustHttpPersistenceAndRejection) {
-  const auto tmp_dir = std::filesystem::temp_directory_path() /
+  const auto tmp_dir = TestTempBaseDir() /
                        "theia_pose_validation_trust_http_test";
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
@@ -13830,7 +13871,7 @@ CalibrationRecord MakeTestCalibrationRecord(uint32_t w, uint32_t h) {
 TEST(CameraRebindAndOfflinePruningTest,
      StartupAndHotplugOneToOnePortMoveRebind) {
   const auto tmp_dir =
-      std::filesystem::temp_directory_path() /
+      TestTempBaseDir() /
       ("theia_rebind_1to1_" + std::to_string(steady_now_ns()));
   std::filesystem::create_directories(tmp_dir);
 
@@ -14011,7 +14052,7 @@ TEST(CameraRebindAndOfflinePruningTest,
 TEST(CameraRebindAndOfflinePruningTest,
      IdenticalCamerasFailClosedWithoutStealingConfig) {
   const auto tmp_dir =
-      std::filesystem::temp_directory_path() /
+      TestTempBaseDir() /
       ("theia_rebind_ambig_" + std::to_string(steady_now_ns()));
   std::filesystem::create_directories(tmp_dir);
 
@@ -14157,7 +14198,7 @@ TEST(CameraRebindAndOfflinePruningTest,
 TEST(CameraRebindAndOfflinePruningTest,
      DeleteAllOfflineCamerasRouteAndMatchLock) {
   const auto tmp_dir =
-      std::filesystem::temp_directory_path() /
+      TestTempBaseDir() /
       ("theia_clear_offline_" + std::to_string(steady_now_ns()));
   std::filesystem::create_directories(tmp_dir);
 
@@ -14284,7 +14325,7 @@ TEST(CameraRebindAndOfflinePruningTest,
 TEST(CameraRebindAndOfflinePruningTest,
      RebindMovesOfflineCameraConfigToLiveBusIdAndPersists) {
   const auto tmp_dir =
-      std::filesystem::temp_directory_path() /
+      TestTempBaseDir() /
       ("theia_rebind_move_offline_" + std::to_string(steady_now_ns()));
   std::filesystem::create_directories(tmp_dir);
 
@@ -14517,7 +14558,7 @@ TEST(CameraRebindAndOfflinePruningTest,
 TEST(CameraRebindAndOfflinePruningTest,
      RebindSwapsTwoLiveCamerasPreservingPhysicalBusIds) {
   const auto tmp_dir =
-      std::filesystem::temp_directory_path() /
+      TestTempBaseDir() /
       ("theia_rebind_swap_live_" + std::to_string(steady_now_ns()));
   std::filesystem::create_directories(tmp_dir);
 
@@ -14761,7 +14802,7 @@ TEST(Perf2027UpgradesTest, PersistentMetalCacheEnvAndSystemHealthCpuLoad) {
 
 TEST(Perf2027UpgradesTest,
      FmsStreamPolicyRestApiValidationMatchLockAndPersistence) {
-  const auto tmp_dir = std::filesystem::temp_directory_path() /
+  const auto tmp_dir = TestTempBaseDir() /
                        ("theia_fms_policy_rest_" +
                         std::to_string(vision::steady_now_ns()));
   std::error_code dir_ec;
@@ -15359,7 +15400,7 @@ TEST(Perf2027UpgradesTest, WsUpgradePreservesPipelinedControlFrame) {
 TEST(Perf2027UpgradesTest,
      OnlineQuarantineClearAutoClearOnExtrinsicsAndMatchLock) {
   const auto tmp_dir =
-      std::filesystem::temp_directory_path() /
+      TestTempBaseDir() /
       ("theia_quarantine_e2e_" + std::to_string(steady_now_ns()));
   std::filesystem::create_directories(tmp_dir);
 
@@ -15508,7 +15549,7 @@ TEST(Perf2027UpgradesTest,
 
 TEST(Perf2027UpgradesTest, BlurCappedAutoExposureValidationAndRoundTrip) {
   const auto tmp_dir =
-      std::filesystem::temp_directory_path() /
+      TestTempBaseDir() /
       ("theia_blur_ae_http_" + std::to_string(steady_now_ns()));
   std::filesystem::create_directories(tmp_dir);
   const auto cfg_path = tmp_dir / "vision_config.json";
@@ -15592,7 +15633,7 @@ TEST(Perf2027UpgradesTest, BlurCappedAutoExposureValidationAndRoundTrip) {
 
 TEST(Perf2027UpgradesTest, SpinTestLatencyCalibrationEndToEndAndFailClosed) {
   const auto tmp_dir =
-      std::filesystem::temp_directory_path() /
+      TestTempBaseDir() /
       ("theia_latency_cal_e2e_" + std::to_string(steady_now_ns()));
   std::filesystem::create_directories(tmp_dir);
 
@@ -16563,6 +16604,323 @@ TEST(VisionServerTest, Wave3HttpFramingLayoutPresetsUploadsAndChunkedServing) {
   }
 
   srv.Stop();
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(VisionServerTest,
+     Wave6DisableUnpublishesNt4DuplicateStagesRejectedAndWedgedRecoveryReopens) {
+  // 1. Minimal loopback NT4 WebSocket server recording publish/unpublish frames.
+  const int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(lfd, 0);
+  int one = 1;
+  ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  ASSERT_EQ(::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+  socklen_t alen = sizeof(addr);
+  ASSERT_EQ(::getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &alen), 0);
+  const uint16_t nt_port = ntohs(addr.sin_port);
+  ASSERT_EQ(::listen(lfd, 4), 0);
+  const int lflags = ::fcntl(lfd, F_GETFL, 0);
+  if (lflags >= 0) ::fcntl(lfd, F_SETFL, lflags | O_NONBLOCK);
+
+  std::atomic<bool> stop_nt{false};
+  std::mutex nt_mu;
+  std::unordered_map<int32_t, std::string> pub_uid_to_name;
+  std::vector<std::string> unpublished_topics;
+  std::thread nt_thread([&]() {
+    while (!stop_nt.load(std::memory_order_acquire)) {
+      int cfd = ::accept(lfd, nullptr, nullptr);
+      if (cfd < 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        continue;
+      }
+      timeval tv{.tv_sec = 0, .tv_usec = 50000};
+      ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+      std::string req;
+      char hbuf[1024];
+      while (!stop_nt.load(std::memory_order_acquire) &&
+             req.find("\r\n\r\n") == std::string::npos) {
+        const ssize_t n = ::recv(cfd, hbuf, sizeof(hbuf), 0);
+        if (n <= 0) {
+          if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+            continue;
+          }
+          break;
+        }
+        req.append(hbuf, static_cast<size_t>(n));
+      }
+      const auto kpos = req.find("Sec-WebSocket-Key: ");
+      if (kpos == std::string::npos) {
+        ::close(cfd);
+        continue;
+      }
+      const auto kend = req.find("\r\n", kpos);
+      const std::string key = req.substr(kpos + 19, kend - (kpos + 19));
+      const std::string resp =
+          "HTTP/1.1 101 Switching Protocols\r\n"
+          "Upgrade: websocket\r\n"
+          "Connection: Upgrade\r\n"
+          "Sec-WebSocket-Accept: " +
+          vision::nt4::ComputeWebSocketAcceptKey(key) + "\r\n\r\n";
+      (void)::send(cfd, resp.data(), resp.size(), 0);
+
+      std::vector<uint8_t> rx;
+      uint8_t buf[4096];
+      while (!stop_nt.load(std::memory_order_acquire)) {
+        const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+        if (n == 0) break;
+        if (n < 0) {
+          if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+            continue;
+          }
+          break;
+        }
+        rx.insert(rx.end(), buf, buf + n);
+        vision::nt4::WsFrame wf;
+        while (vision::nt4::TryDecodeWsFrame(rx, wf)) {
+          if (wf.opcode == vision::nt4::WsOpcode::kText) {
+            auto arr = nlohmann::json::parse(
+                std::string(wf.payload.begin(), wf.payload.end()), nullptr,
+                false);
+            if (!arr.is_array()) continue;
+            std::lock_guard lk(nt_mu);
+            for (const auto& item : arr) {
+              if (!item.is_object() || !item.contains("params") ||
+                  !item["params"].is_object()) {
+                continue;
+              }
+              const std::string m = item.value("method", "");
+              const auto& p = item["params"];
+              if (m == "publish") {
+                pub_uid_to_name[p.value("pubuid", 0)] = p.value("name", "");
+              } else if (m == "unpublish") {
+                const int32_t uid = p.value("pubuid", 0);
+                if (auto it = pub_uid_to_name.find(uid);
+                    it != pub_uid_to_name.end()) {
+                  unpublished_topics.push_back(it->second);
+                }
+              }
+            }
+          } else if (wf.opcode == vision::nt4::WsOpcode::kBinary) {
+            std::vector<vision::nt4::Nt4BinaryFrame> dfs;
+            if (!vision::nt4::DecodeNt4DataFrames(wf.payload.data(),
+                                                  wf.payload.size(), dfs)) {
+              continue;
+            }
+            for (const auto& df : dfs) {
+              if (df.topic_id == vision::nt4::kNt4RttSyncTopicId &&
+                  std::holds_alternative<int64_t>(df.value)) {
+                const int64_t tx_us = std::get<int64_t>(df.value);
+                vision::nt4::Nt4BinaryFrame pong{
+                    vision::nt4::kNt4RttSyncTopicId, tx_us + 5'000LL,
+                    static_cast<int32_t>(vision::nt4::Nt4TypeId::kInt), tx_us};
+                const auto mp = vision::nt4::EncodeNt4DataFrame(pong);
+                const auto ws = vision::nt4::EncodeWsFrame(
+                    vision::nt4::WsOpcode::kBinary, mp.data(), mp.size(),
+                    false);
+                (void)::send(cfd, ws.data(), ws.size(), 0);
+              }
+            }
+          }
+        }
+      }
+      ::close(cfd);
+    }
+  });
+
+  // 2. Live server with custom wedged-recovering source to test Findings #1, #2, #5.
+  class RecoveringStuckSource final : public CameraSource {
+   public:
+    RecoveringStuckSource(const CameraSourceConfig& cfg,
+                          std::atomic<int>* open_count,
+                          std::atomic<bool>* recover_forever)
+        : cfg_(cfg),
+          open_count_(open_count),
+          recover_forever_(recover_forever) {
+      open_count_->fetch_add(1, std::memory_order_acq_rel);
+    }
+    uint32_t camera_id() const override { return cfg_.camera_id; }
+    std::string device_id() const override { return cfg_.device_path; }
+    std::string name() const override { return cfg_.name; }
+    std::string stable_key() const override { return cfg_.stable_key; }
+    std::string usb_port() const override { return cfg_.usb_port; }
+    std::vector<CameraMode> SupportedModes() const override {
+      return {CurrentMode()};
+    }
+    CameraMode CurrentMode() const override {
+      return {cfg_.width, cfg_.height, cfg_.fps, PixelFormat::kGray8};
+    }
+    bool SetMode(const CameraMode&) override { return true; }
+    CameraControls GetControls() const override { return cfg_.controls; }
+    bool SetControls(const CameraControls&) override { return true; }
+    void SetFrameCallback(FrameCallback cb) override {
+      std::lock_guard lk(mu_);
+      cb_ = std::move(cb);
+    }
+    void SetConnectionCallback(ConnectionCallback cb) override {
+      std::lock_guard lk(mu_);
+      ccb_ = std::move(cb);
+    }
+    bool Start() override {
+      running_.store(true, std::memory_order_release);
+      if (!recover_forever_->load(std::memory_order_acquire)) {
+        connected_.store(true, std::memory_order_release);
+        // Push one valid frame so NT4 publishes topics for this camera.
+        FrameMetadata meta;
+        meta.camera_id = cfg_.camera_id;
+        meta.width = 64;
+        meta.height = 64;
+        meta.stride = 64;
+        meta.format = PixelFormat::kGray8;
+        meta.capture_time_ns = vision::steady_now_ns();
+        meta.sequence_number = 1;
+        std::vector<uint8_t> px(64u * 64u, 128u);
+        FrameCallback cb;
+        {
+          std::lock_guard lk(mu_);
+          cb = cb_;
+        }
+        if (cb) cb(Frame::Borrowed(meta, px.data(), px.size()));
+      }
+      return true;
+    }
+    void Stop() override {
+      running_.store(false, std::memory_order_release);
+      connected_.store(false, std::memory_order_release);
+    }
+    bool IsRunning() const override {
+      return running_.load(std::memory_order_acquire);
+    }
+    bool IsConnected() const override {
+      return connected_.load(std::memory_order_acquire);
+    }
+    bool IsRecovering() const override {
+      return running_.load(std::memory_order_acquire) &&
+             recover_forever_->load(std::memory_order_acquire);
+    }
+
+   private:
+    CameraSourceConfig cfg_;
+    std::atomic<int>* open_count_;
+    std::atomic<bool>* recover_forever_;
+    std::atomic<bool> running_{false};
+    std::atomic<bool> connected_{false};
+    mutable std::mutex mu_;
+    FrameCallback cb_;
+    ConnectionCallback ccb_;
+  };
+
+  const auto tmp_dir = MakeUniqueHardeningTempDir("wave6_server_audit");
+  std::atomic<int> open_count{0};
+  std::atomic<bool> recover_forever{false};
+  std::atomic<int64_t> fake_now_ns{10'000'000'000LL};
+
+  ServerConfig scfg;
+  scfg.port = 0;
+  scfg.demo_mode = false;
+  scfg.config_path = tmp_dir / "vision_config.json";
+  scfg.record_dir = tmp_dir / "recordings";
+  scfg.load_persisted_config = false;
+  scfg.nt4_config.enabled = true;
+  scfg.nt4_config.server_host = "127.0.0.1";
+  scfg.nt4_config.server_port = nt_port;
+  scfg.nt4_config.reconnect_interval_ms = 50;
+  scfg.clock_fn = [&]() { return fake_now_ns.load(std::memory_order_acquire); };
+  scfg.enumerate_devices_fn = []() -> std::vector<CaptureDevice> {
+    CaptureDevice d;
+    d.id = "cam-wave6-dev";
+    d.name = "FrontCam";
+    d.stable_key = "cam-wave6-key";
+    d.usb_port = "usb-wave6-port";
+    return {d};
+  };
+  scfg.camera_source_factory = [&](const CameraSourceConfig& c) {
+    return std::make_unique<RecoveringStuckSource>(c, &open_count,
+                                                   &recover_forever);
+  };
+
+  VisionServer srv(std::move(scfg));
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+
+  // Wait for NT4 to connect, RTT-sync, and publish at least one FrontCam topic.
+  bool saw_cam_pub = false;
+  for (int i = 0; i < 120; ++i) {
+    fake_now_ns.fetch_add(25'000'000LL, std::memory_order_acq_rel);
+    {
+      std::lock_guard lk(nt_mu);
+      for (const auto& [uid, name] : pub_uid_to_name) {
+        if (name.rfind("/vision/FrontCam/", 0) == 0) {
+          saw_cam_pub = true;
+          break;
+        }
+      }
+    }
+    if (saw_cam_pub) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  ASSERT_TRUE(saw_cam_pub);
+
+  // Finding #5: POST /api/cameras/<key>/config rejects duplicate pipeline_stages[].id.
+  const std::string dup_stages_body = nlohmann::json({
+      {"pipeline_stages",
+       nlohmann::json::array({
+           {{"id", "dup_stage"}, {"kind", "apriltag"}, {"enabled", true}, {"config", nlohmann::json::object()}},
+           {{"id", "dup_stage"}, {"kind", "color"}, {"enabled", true}, {"config", nlohmann::json::object()}},
+       })},
+  }).dump();
+  const auto dup_resp = DoHttp(port, "POST", "/api/cameras/cam-wave6-key/config",
+                               dup_stages_body);
+  EXPECT_EQ(dup_resp.status, 400) << dup_resp.body;
+  EXPECT_NE(dup_resp.body.find("duplicate pipeline stage id"), std::string::npos);
+
+  // Finding #1: Disabling the camera MUST emit NT4 "unpublish" for /vision/FrontCam/*.
+  const auto dis_resp = DoHttp(port, "POST", "/api/cameras/cam-wave6-key/config",
+                               R"({"enabled":false})");
+  ASSERT_EQ(dis_resp.status, 200) << dis_resp.body;
+  bool saw_cam_unpub = false;
+  for (int i = 0; i < 80; ++i) {
+    {
+      std::lock_guard lk(nt_mu);
+      for (const auto& name : unpublished_topics) {
+        if (name.rfind("/vision/FrontCam/", 0) == 0) {
+          saw_cam_unpub = true;
+          break;
+        }
+      }
+    }
+    if (saw_cam_unpub) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  EXPECT_TRUE(saw_cam_unpub);
+
+  // Finding #2: Re-enable camera in wedged IsRecovering() state; once fake_now_ns
+  // advances past kDefaultMaxRecoveryGraceNs (15 s), RescanLiveCameras() must
+  // break through backend_busy_recovering and recreate the source.
+  recover_forever.store(true, std::memory_order_release);
+  const auto en_resp = DoHttp(port, "POST", "/api/cameras/cam-wave6-key/config",
+                              R"({"enabled":true})");
+  ASSERT_EQ(en_resp.status, 200) << en_resp.body;
+  // Trigger a rescan to attach a fresh RecoveringStuckSource that stays wedged.
+  ASSERT_EQ(DoHttp(port, "POST", "/api/cameras/rescan", "{}").status, 200);
+  const int opens_before_grace = open_count.load(std::memory_order_acquire);
+  // Advance clock by 20 s (> kDefaultMaxRecoveryGraceNs = 15 s) and wait for
+  // background HotplugLoop (which calls RescanLiveCameras(force_reopen=false)).
+  fake_now_ns.fetch_add(20LL * vision::kNsPerS, std::memory_order_acq_rel);
+  for (int i = 0; i < 120 &&
+                  open_count.load(std::memory_order_acquire) == opens_before_grace;
+       ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  }
+  EXPECT_GT(open_count.load(std::memory_order_acquire), opens_before_grace);
+
+  srv.Stop();
+  stop_nt.store(true, std::memory_order_release);
+  if (nt_thread.joinable()) nt_thread.join();
+  ::close(lfd);
   std::filesystem::remove_all(tmp_dir);
 }
 

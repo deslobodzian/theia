@@ -4491,12 +4491,18 @@ def _write_linux_systemd_unit(user: str, prefix: str) -> str:
     try:
         os.fchmod(fd, MODE_FILE_PUBLIC)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = -1
             f.write(content)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, unit_path)
         tmp_path = ""
     finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         if tmp_path and os.path.lexists(tmp_path):
             try:
                 os.unlink(tmp_path)

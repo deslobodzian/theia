@@ -1840,7 +1840,10 @@ bool CameraConfigEntryFromJson(const nlohmann::json& j, CameraConfigEntry* out,
 
 bool IsValidNt4ServerHost(std::string_view host) noexcept {
   for (unsigned char c : host) {
-    if (c <= kMinPrintableAscii || c == kAsciiDel) return false;
+    if (c <= kMinPrintableAscii || c == kAsciiDel || c == '/' || c == '?' ||
+        c == '#') {
+      return false;
+    }
   }
   return true;
 }

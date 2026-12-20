@@ -1,4 +1,5 @@
 #include "core/capture/uvc_macos.hpp"
+#include "core/time.hpp"
 
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
@@ -270,10 +271,18 @@ struct MacUvcController::Impl {
 
   bool last_manual_gain_set{false};
   mutable bool device_gone{false};
+  // Short cooldown after transient EP0 timeout/abort so remaining transfers in
+  // the same control batch fast-fail without permanently disabling UVC controls.
+  static constexpr int64_t kUvcTransientBackoffNs = 500LL * kNsPerMs;
+  mutable int64_t transient_backoff_until_ns{0};
 
   bool UvcRequest(bool is_get, uint8_t b_request, uint8_t unit_id,
                   uint8_t control_selector, void* data, uint16_t length) const {
     if (!dev || device_gone || !desc.has_vc_interface || !data || length == 0) {
+      return false;
+    }
+    const int64_t now_ns = steady_now_ns();
+    if (transient_backoff_until_ns > 0 && now_ns < transient_backoff_until_ns) {
       return false;
     }
     IOUSBDevRequestTO req{};
@@ -287,11 +296,15 @@ struct MacUvcController::Impl {
     req.noDataTimeout = kUsbTimeoutMs;
     req.completionTimeout = kUsbTimeoutMs;
     const IOReturn kr = (*dev)->DeviceRequestTO(dev, &req);
-    if (kr == kIOReturnNoDevice || kr == kIOReturnNotResponding ||
-        kr == kIOReturnAborted) {
-      // Fast-fail remaining transfers in this batch on a dropped USB pipe
-      // instead of stacking multiple 250 ms EP0 timeouts.
+    if (kr == kIOReturnNoDevice) {
+      // Permanently detached IOKit USB handle: fast-fail all further transfers.
       device_gone = true;
+    } else if (kr == kIOReturnNotResponding || kr == kIOReturnAborted) {
+      // Transient firmware/pipe stall: fast-fail remaining transfers in this
+      // batch without permanently disabling controls after recovery.
+      transient_backoff_until_ns = steady_now_ns() + kUvcTransientBackoffNs;
+    } else if (kr == kIOReturnSuccess) {
+      transient_backoff_until_ns = 0;
     }
     return kr == kIOReturnSuccess;
   }

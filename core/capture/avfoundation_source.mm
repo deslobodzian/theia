@@ -482,6 +482,11 @@ class AVFoundationCameraSource final : public CameraSource {
     {
       std::lock_guard ss_lock(start_stop_mu_);
       if (running_.exchange(true, std::memory_order_acq_rel)) return true;
+      // Reap any monitor thread that previously exited on permanent fault
+      // (e.g., kPermissionDenied) so StartMonitorThread() spawns a fresh one.
+      if (monitor_thread_.joinable()) {
+        monitor_thread_.join();
+      }
       want_running_.store(true, std::memory_order_release);
       hotplug_notified_.store(false, std::memory_order_release);
       RegisterHotplugObserver();

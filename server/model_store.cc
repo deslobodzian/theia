@@ -403,9 +403,12 @@ bool RunFixedArgvCommand(const std::string& exe_path,
   }
   argv.push_back(nullptr);
 
+  constexpr long kMaxCloseFdLimit = 65536L;
+  constexpr int kDefaultCloseFdLimit = 4096;
   const long max_fd = ::sysconf(_SC_OPEN_MAX);
-  const int close_limit =
-      (max_fd > 0 && max_fd < 65536) ? static_cast<int>(max_fd) : 4096;
+  const int close_limit = (max_fd > 0 && max_fd < kMaxCloseFdLimit)
+                              ? static_cast<int>(max_fd)
+                              : kDefaultCloseFdLimit;
 
   const pid_t pid = ::fork();
   if (pid < 0) {
@@ -878,11 +881,13 @@ bool AtomicReplaceBundleDirectory(const std::filesystem::path& models_dir,
 }
 
 void MakeTreeOwnerWritableBestEffort(const std::filesystem::path& root) noexcept {
+  constexpr mode_t kOwnerDirMode = 0700;
+  constexpr mode_t kOwnerFileMode = 0600;
   std::error_code ec;
   const auto st = std::filesystem::symlink_status(root, ec);
   if (ec || std::filesystem::is_symlink(st)) return;
   if (std::filesystem::is_directory(st)) {
-    ::chmod(root.c_str(), 0700);
+    ::chmod(root.c_str(), kOwnerDirMode);
     std::filesystem::recursive_directory_iterator it(
         root, std::filesystem::directory_options::skip_permission_denied, ec);
     for (std::filesystem::recursive_directory_iterator end; !ec && it != end;
@@ -891,9 +896,9 @@ void MakeTreeOwnerWritableBestEffort(const std::filesystem::path& root) noexcept
       const auto est = it->symlink_status(st_ec);
       if (st_ec || std::filesystem::is_symlink(est)) continue;
       if (std::filesystem::is_directory(est)) {
-        ::chmod(it->path().c_str(), 0700);
+        ::chmod(it->path().c_str(), kOwnerDirMode);
       } else if (std::filesystem::is_regular_file(est)) {
-        ::chmod(it->path().c_str(), 0600);
+        ::chmod(it->path().c_str(), kOwnerFileMode);
       }
     }
   }

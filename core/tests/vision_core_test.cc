@@ -1,12 +1,14 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <gtest/gtest.h>
 #include <limits>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 #include "core/backends/apriltag_stage.hpp"
@@ -393,8 +395,14 @@ TEST(PipelineTest, FisheyeKannalaBrandtPoseRecoveryAndRecording) {
   EXPECT_NEAR(res.pose.pose_2d.yaw_rad, true_yaw, 0.03);
 
   // Verify v2 detector-agnostic / fisheye-aware recording round trip
+  const char* test_tmpdir = std::getenv("TEST_TMPDIR");
+  const std::filesystem::path tmp_base =
+      (test_tmpdir && *test_tmpdir != '\0')
+          ? std::filesystem::path(test_tmpdir)
+          : std::filesystem::temp_directory_path();
   const auto tmp_dir =
-      std::filesystem::temp_directory_path() / "vision_core_rec_test";
+      tmp_base / ("vision_core_rec_test_" + std::to_string(::getpid()) + "_" +
+                  std::to_string(steady_now_ns()));
   std::filesystem::remove_all(tmp_dir);
   FrameRecorder recorder({.output_dir = tmp_dir});
   ASSERT_TRUE(

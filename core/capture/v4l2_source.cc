@@ -109,13 +109,19 @@ uint32_t EffectiveV4L2Caps(const v4l2_capability& cap) noexcept {
 std::string ResolveV4L2DevicePath(const CameraSourceConfig& cfg) {
   const std::string primary =
       cfg.device_path.empty() ? "/dev/video0" : cfg.device_path;
+  const std::string wanted_bus =
+      !cfg.usb_port.empty() ? cfg.usb_port : cfg.stable_key;
+  const bool require_bus_match =
+      !wanted_bus.empty() &&
+      (!cfg.usb_port.empty() || wanted_bus.rfind("/dev/", 0) != 0);
   auto matches_capture = [&](const std::string& p,
                              std::string* bus_out = nullptr) -> bool {
     const int fd = ::open(p.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return false;
     v4l2_capability cap{};
     const bool ok = (Xioctl(fd, VIDIOC_QUERYCAP, &cap) == 0) &&
-                    ((EffectiveV4L2Caps(cap) & V4L2_CAP_VIDEO_CAPTURE) != 0);
+                    ((EffectiveV4L2Caps(cap) & V4L2_CAP_VIDEO_CAPTURE) != 0) &&
+                    ((EffectiveV4L2Caps(cap) & V4L2_CAP_STREAMING) != 0);
     if (ok && bus_out) {
       *bus_out = reinterpret_cast<const char*>(cap.bus_info);
     }
@@ -125,14 +131,12 @@ std::string ResolveV4L2DevicePath(const CameraSourceConfig& cfg) {
 
   std::string primary_bus;
   if (matches_capture(primary, &primary_bus)) {
-    if (cfg.usb_port.empty() || primary_bus == cfg.usb_port) {
+    if (!require_bus_match || primary_bus == wanted_bus) {
       return primary;
     }
   }
 
   // Reopen fallback: resolve stable bus_info / stable_key across /dev/video*.
-  const std::string wanted_bus =
-      !cfg.usb_port.empty() ? cfg.usb_port : cfg.stable_key;
   if (!wanted_bus.empty()) {
     std::error_code ec;
     for (const auto& entry : std::filesystem::directory_iterator("/dev", ec)) {
@@ -147,19 +151,21 @@ std::string ResolveV4L2DevicePath(const CameraSourceConfig& cfg) {
     // Fail closed when a specific physical USB bus_info was requested and is
     // no longer present; never fall back to opening a different camera at
     // `primary` (e.g. /dev/video0 after USB re-enumeration).
-    if (!cfg.usb_port.empty() || wanted_bus.rfind("/dev/", 0) != 0) {
+    if (require_bus_match) {
       return "";
     }
   }
   return primary;
 }
 
+constexpr size_t kUsbHexIdDigits = 4u;
+
 std::string ReadSysfsUsbVidPid(std::string_view dev_node_name) {
   auto read_hex4 = [](const std::filesystem::path& p) -> std::string {
     std::ifstream in(p);
     std::string raw;
     if (!in.is_open() || !(in >> raw)) return "";
-    if (raw.size() != 4) return "";
+    if (raw.size() != kUsbHexIdDigits) return "";
     for (char& ch : raw) {
       if (ch >= 'A' && ch <= 'F') ch = static_cast<char>(ch - 'A' + 'a');
       const bool ok =
@@ -926,7 +932,12 @@ class V4L2CameraSource final : public CameraSource {
                             ? PixelFormat::kGray8
                             : PixelFormat::kYuyv;
           meta.stride = fmt.fmt.pix.bytesperline;
-          cb(Frame::Borrowed(meta, raw, buf.bytesused));
+          const Frame frame = Frame::Borrowed(meta, raw, buf.bytesused);
+          if (frame.holds_image()) {
+            cb(frame);
+          } else {
+            dropped_.fetch_add(1, std::memory_order_relaxed);
+          }
         }
       } else if (cb) {
         dropped_.fetch_add(1, std::memory_order_relaxed);

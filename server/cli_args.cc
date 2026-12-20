@@ -360,9 +360,11 @@ CliParseStatus ParseServerArgs(std::span<const char* const> args,
         return CliParseStatus::kError;
       }
       if (!v.empty()) {
+        constexpr unsigned char kMinPrintableAscii = 0x20u;
+        constexpr unsigned char kAsciiDel = 0x7Fu;
         for (unsigned char ch : v) {
-          if (ch <= 0x20u || ch == 0x7Fu || ch == '/' || ch == '?' ||
-              ch == '#') {
+          if (ch <= kMinPrintableAscii || ch == kAsciiDel || ch == '/' ||
+              ch == '?' || ch == '#') {
             SetError(error,
                      "Invalid host '" + v +
                          "' for --nt-host (must not contain whitespace, "

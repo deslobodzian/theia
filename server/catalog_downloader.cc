@@ -30,6 +30,9 @@ namespace {
 constexpr mode_t kCatalogStageDirMode = 0755;
 constexpr size_t kCurlStderrReadBufBytes = 1024u;
 constexpr int kCurlExitCodeExecFailed = 127;
+constexpr uint64_t kCatalogSizeSlackBytes = 16u * 1024u * 1024u;
+constexpr long kMaxCloseFdLimit = 65536L;
+constexpr int kDefaultCloseFdLimit = 4096;
 constexpr unsigned char kMinPrintableAscii = 0x20u;
 constexpr unsigned char kAsciiDel = 0x7Fu;
 
@@ -202,7 +205,7 @@ bool FetchFileViaCurl(std::string_view url,
   const uint64_t max_allowed_bytes =
       (expected_size_bytes > 0 && expected_size_bytes <= hard_max_bytes)
           ? std::min<uint64_t>(hard_max_bytes,
-                               expected_size_bytes + 16u * 1024u * 1024u)
+                               expected_size_bytes + kCatalogSizeSlackBytes)
           : hard_max_bytes;
 
   int err_pipe[2]{-1, -1};
@@ -245,8 +248,9 @@ bool FetchFileViaCurl(std::string_view url,
   argv.push_back(nullptr);
 
   const long max_fd = ::sysconf(_SC_OPEN_MAX);
-  const int close_limit =
-      (max_fd > 0 && max_fd < 65536) ? static_cast<int>(max_fd) : 4096;
+  const int close_limit = (max_fd > 0 && max_fd < kMaxCloseFdLimit)
+                              ? static_cast<int>(max_fd)
+                              : kDefaultCloseFdLimit;
 
   const pid_t pid = ::fork();
   if (pid < 0) {

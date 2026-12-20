@@ -181,11 +181,13 @@ struct CameraRunner::WorkerState : std::enable_shared_from_this<WorkerState> {
       if (!self || self->stop_requested.load(std::memory_order_acquire)) {
         return;
       }
+      if (!self->mailbox.Publish(f)) {
+        return;
+      }
       const int64_t rx_ns = self->NowNs();
       self->frames_captured.fetch_add(1, std::memory_order_relaxed);
       self->last_frame_rx_ns.store(rx_ns, std::memory_order_release);
       self->awaiting_first_frame.store(false, std::memory_order_release);
-      self->mailbox.Publish(f);
       {
         std::lock_guard wlk(self->wake_mu);
       }
@@ -958,7 +960,7 @@ bool CameraRunner::RunStepOnceImpl(WorkerState& state, int64_t now_ns,
                   "camera recovery exceeded timeout");
         src_running = false;
       }
-    } else {
+    } else if (src_connected && !is_starting) {
       state.recovery_started_ns = 0;
     }
 

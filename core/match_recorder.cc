@@ -12,8 +12,12 @@
 #include <fstream>
 #include <iomanip>
 #include <sstream>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
+#if defined(__GLIBC__)
+#include <stdio_ext.h>
+#endif
 
 namespace vision {
 namespace {
@@ -103,23 +107,42 @@ void FsyncDirectoryBestEffort(const std::filesystem::path& dir) noexcept {
 }
 
 // Appends a complete JSONL line to `file` safely: if fwrite() or fflush()
-// fails (e.g. ENOSPC), rolls the file back to its pre-write offset via
-// ftruncate() so subsequent writes never glue onto a torn partial JSON line.
+// fails (e.g. ENOSPC), purges any unflushed stdio bytes and truncates back to
+// min(on-disk size, last_flushed_bytes) so ftruncate() never zero-extends the
+// file with NUL bytes and never leaves a torn partial JSON line.
 bool WriteJsonlLineSafe(FILE* file, std::string_view line, bool flush_now,
+                        int64_t* last_flushed_bytes,
                         int* errno_out = nullptr) noexcept {
   if (!file) return false;
-  const off_t prev_pos = ::ftello(file);
-  const bool wrote = (std::fwrite(line.data(), 1, line.size(), file) == line.size());
+  const bool wrote =
+      (std::fwrite(line.data(), 1, line.size(), file) == line.size());
   const bool flushed = wrote && (!flush_now || std::fflush(file) == 0);
-  if (wrote && flushed) return true;
+  if (wrote && flushed) {
+    if (flush_now && last_flushed_bytes) {
+      const off_t pos = ::ftello(file);
+      if (pos >= 0) *last_flushed_bytes = static_cast<int64_t>(pos);
+    }
+    return true;
+  }
   const int saved_errno = errno;
   if (errno_out) *errno_out = saved_errno;
-  if (prev_pos >= 0) {
-    (void)std::fflush(file);
-    (void)::ftruncate(::fileno(file), prev_pos);
-    (void)::fseeko(file, prev_pos, SEEK_SET);
-    std::clearerr(file);
+#if defined(__APPLE__)
+  (void)::fpurge(file);
+#elif defined(__GLIBC__)
+  ::__fpurge(file);
+#endif
+  const int fd = ::fileno(file);
+  struct stat st{};
+  if (fd >= 0 && ::fstat(fd, &st) == 0) {
+    const off_t safe_pos =
+        (last_flushed_bytes && *last_flushed_bytes >= 0)
+            ? std::min<off_t>(st.st_size,
+                              static_cast<off_t>(*last_flushed_bytes))
+            : st.st_size;
+    (void)::ftruncate(fd, safe_pos);
+    (void)::fseeko(file, safe_pos, SEEK_SET);
   }
+  std::clearerr(file);
   return false;
 }
 
@@ -1580,10 +1603,22 @@ void MatchVideoRecorder::WorkerLoop() {
       } else if (cmd.kind == CommandKind::kFlush) {
         if (worker_session_.has_value()) {
           if (worker_session_->telemetry_file) {
-            std::fflush(worker_session_->telemetry_file);
+            if (std::fflush(worker_session_->telemetry_file) == 0) {
+              const off_t pos = ::ftello(worker_session_->telemetry_file);
+              if (pos >= 0) {
+                worker_session_->telemetry_flushed_bytes =
+                    static_cast<int64_t>(pos);
+              }
+            }
           }
           if (worker_session_->overlays_file) {
-            std::fflush(worker_session_->overlays_file);
+            if (std::fflush(worker_session_->overlays_file) == 0) {
+              const off_t pos = ::ftello(worker_session_->overlays_file);
+              if (pos >= 0) {
+                worker_session_->overlays_flushed_bytes =
+                    static_cast<int64_t>(pos);
+              }
+            }
           }
           FlushActiveManifestOnWorker(/*force_sync=*/true);
         }
@@ -1844,7 +1879,8 @@ void MatchVideoRecorder::HandleFrameOnWorker(const PendingFrame& item) {
             (sess.overlays_since_flush + 1 >= kMatchOverlayFlushLineStride) ||
             (item.timestamp_ns - sess.last_overlays_flush_ns >= flush_ov_ns);
         int ov_errno = 0;
-        if (WriteJsonlLineSafe(sess.overlays_file, line, flush_ov, &ov_errno)) {
+        if (WriteJsonlLineSafe(sess.overlays_file, line, flush_ov,
+                               &sess.overlays_flushed_bytes, &ov_errno)) {
           sess.manifest.has_overlays = true;
           sess.manifest.overlay_frames += 1;
           if (flush_ov) {
@@ -2030,7 +2066,8 @@ void MatchVideoRecorder::HandleTelemetryOnWorker(const PendingTelemetry& item) {
         (item.now_ns - sess.last_telemetry_flush_ns >= flush_tel_ns) ||
         !events.empty();
     int tel_errno = 0;
-    if (WriteJsonlLineSafe(sess.telemetry_file, line, flush_tel, &tel_errno)) {
+    if (WriteJsonlLineSafe(sess.telemetry_file, line, flush_tel,
+                           &sess.telemetry_flushed_bytes, &tel_errno)) {
       sess.manifest.telemetry_samples += 1;
       sess.manifest.has_telemetry = true;
       sess.last_telemetry_write_ns = item.now_ns;

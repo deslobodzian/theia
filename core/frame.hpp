@@ -43,8 +43,9 @@ inline constexpr size_t kFramePageAlignmentBytes = 16384u;
 inline constexpr uint32_t kMaxFrameDimensionPx = 16384u;
 // Maximum recycled buffers retained in a FrameMailbox pool (triple-buffered
 // slots + headroom for concurrent recorder/WS/latest_update holders).
+inline constexpr size_t kFrameMailboxPoolExtraSlots = 3u;
 inline constexpr size_t kFrameMailboxMaxPooledBuffers =
-    kFrameMailboxSlotCount + 3u;
+    kFrameMailboxSlotCount + kFrameMailboxPoolExtraSlots;
 // Packed YUV 4:2:2 (YUYV / UYVY) bytes per pixel and NEON SIMD lane width.
 inline constexpr uint32_t kYuv422BytesPerPixel = 2u;
 inline constexpr uint32_t kNeonYuv422PixelsPerIter = 16u;
@@ -228,6 +229,18 @@ constexpr uint8_t RgbToLumaBt601(uint32_t r, uint32_t g, uint32_t b) noexcept {
                               kBt601LumaShiftBits);
 }
 
+// BT.601 YUV422 (Y0 U Y1 V) fixed-point Q8 RGB conversion constants and
+// macropixel byte layout.
+inline constexpr size_t kYuyvMacropixelBytes = 4u;
+inline constexpr size_t kYuyvVByteOffset = 3u;
+inline constexpr int kBt601ChromaOffset = 128;
+inline constexpr int kBt601RFromVQ8 = 359;
+inline constexpr int kBt601GFromUQ8 = 88;
+inline constexpr int kBt601GFromVQ8 = 183;
+inline constexpr int kBt601BFromUQ8 = 454;
+inline constexpr int kBt601FixedShiftBits = 8;
+inline constexpr int kMaxUint8Channel = 255;
+
 // Bounds-safe packed YUYV (Y0 U Y1 V) single-pixel BT.601 RGB sampler.
 // Safely handles odd-width YUYV rows where the trailing column lacks a V byte
 // by borrowing chroma from the preceding macropixel (or neutral chroma if w==1).
@@ -246,20 +259,24 @@ inline void SampleYuyvPixelRgb(const uint8_t* row, size_t row_bytes,
   const size_t pair_byte = static_cast<size_t>(x & ~1u) * kYuv422BytesPerPixel;
   int u_val = 0;
   int v_val = 0;
-  if (pair_byte + 3u < row_bytes) {
-    u_val = static_cast<int>(row[pair_byte + 1u]) - 128;
-    v_val = static_cast<int>(row[pair_byte + 3u]) - 128;
-  } else if (pair_byte >= 4u && pair_byte - 1u < row_bytes) {
+  if (pair_byte + kYuyvVByteOffset < row_bytes) {
+    u_val = static_cast<int>(row[pair_byte + 1u]) - kBt601ChromaOffset;
+    v_val =
+        static_cast<int>(row[pair_byte + kYuyvVByteOffset]) - kBt601ChromaOffset;
+  } else if (pair_byte >= kYuyvMacropixelBytes && pair_byte - 1u < row_bytes) {
     // Trailing odd pixel: reuse previous full macropixel's U/V chroma.
-    u_val = static_cast<int>(row[pair_byte - 3u]) - 128;
-    v_val = static_cast<int>(row[pair_byte - 1u]) - 128;
+    u_val =
+        static_cast<int>(row[pair_byte - kYuyvVByteOffset]) - kBt601ChromaOffset;
+    v_val = static_cast<int>(row[pair_byte - 1u]) - kBt601ChromaOffset;
   }
-  const int r = y_val + ((359 * v_val) >> 8);
-  const int g = y_val - ((88 * u_val + 183 * v_val) >> 8);
-  const int b = y_val + ((454 * u_val) >> 8);
-  *r_out = static_cast<uint8_t>(std::clamp(r, 0, 255));
-  *g_out = static_cast<uint8_t>(std::clamp(g, 0, 255));
-  *b_out = static_cast<uint8_t>(std::clamp(b, 0, 255));
+  const int r = y_val + ((kBt601RFromVQ8 * v_val) >> kBt601FixedShiftBits);
+  const int g =
+      y_val -
+      ((kBt601GFromUQ8 * u_val + kBt601GFromVQ8 * v_val) >> kBt601FixedShiftBits);
+  const int b = y_val + ((kBt601BFromUQ8 * u_val) >> kBt601FixedShiftBits);
+  *r_out = static_cast<uint8_t>(std::clamp(r, 0, kMaxUint8Channel));
+  *g_out = static_cast<uint8_t>(std::clamp(g, 0, kMaxUint8Channel));
+  *b_out = static_cast<uint8_t>(std::clamp(b, 0, kMaxUint8Channel));
 }
 
 // Windows BMP (BITMAPFILEHEADER + BITMAPINFOHEADER) wire layout constants for

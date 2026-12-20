@@ -8,6 +8,7 @@
 #include <map>
 #include <stdexcept>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 
 #include "core/backends/apriltag_stage.hpp"
@@ -1245,11 +1246,17 @@ bool VisionPipeline::ConfigureStagesFromSpecs(
   std::vector<std::shared_ptr<PipelineStage>> built(specs.size());
   std::vector<size_t> apriltag_indices;
   apriltag_indices.reserve(specs.size());
+  std::unordered_set<std::string> seen_stage_ids;
 
   for (size_t i = 0; i < specs.size(); ++i) {
     const auto& spec = specs[i];
     if (spec.kind.empty()) {
       if (error) *error = "pipeline stage kind must not be empty";
+      return false;
+    }
+    const std::string eff_id = spec.id.empty() ? spec.kind : spec.id;
+    if (!seen_stage_ids.insert(eff_id).second) {
+      if (error) *error = "duplicate pipeline stage id: " + eff_id;
       return false;
     }
     if (!ValidateStageSpecPolicy(spec, error)) {

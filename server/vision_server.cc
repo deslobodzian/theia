@@ -4506,7 +4506,9 @@ bool VisionServer::IsCameraNameStillInUse(const std::string& name) const {
   for (const auto& c : cams) {
     if (!c) continue;
     std::lock_guard lk(c->mu);
-    if (c->config.name == name) return true;
+    if (c->config.enabled && !c->persisted_offline && c->config.name == name) {
+      return true;
+    }
   }
   return false;
 }
@@ -4748,10 +4750,16 @@ void VisionServer::RescanLiveCameras(bool force_reopen,
         const bool placeholder_resolved =
             pinned_single && !connected && !dev.id.empty() &&
             current_src_id != dev.id;
-        // Never fight an in-flight backend recovery/start unless forced, and
-        // never spin-reopen permanent OS permission / device-in-use faults.
+        // Never fight an in-flight backend recovery/start unless forced or
+        // recovery has exceeded the bounded grace window, and never spin-reopen
+        // permanent OS permission / device-in-use faults.
+        const double max_recovery_grace_ms =
+            static_cast<double>(kDefaultMaxRecoveryGraceNs) * vision::kMsPerNs;
+        const bool recovery_grace_exceeded =
+            (!connected || stream_stalled) && age_ms > max_recovery_grace_ms;
         const bool backend_busy_recovering =
-            !force_reopen && (rstats.recovering || rstats.starting);
+            !force_reopen && !recovery_grace_exceeded &&
+            (rstats.recovering || rstats.starting);
         if (placeholder_resolved ||
             (!backend_busy_recovering && !non_recoverable_os_fault &&
              (fault == CameraFault::kBusDropped || !connected ||
@@ -5499,10 +5507,12 @@ bool VisionServer::RebindCameraSlot(const std::string& source_key,
         !IsCameraNameStillInUse(src_cfg.name)) {
       nt4_adapter_->UnpublishCamera(src_cfg.name);
     }
-    if (!next_dst_cfg.enabled && dst_cfg.enabled) {
+    if (!next_dst_cfg.enabled && dst_cfg.enabled &&
+        !IsCameraNameStillInUse(next_dst_cfg.name)) {
       nt4_adapter_->UnpublishCamera(next_dst_cfg.name);
     }
-    if (!next_src_cfg.enabled && src_cfg.enabled) {
+    if (!next_src_cfg.enabled && src_cfg.enabled &&
+        !IsCameraNameStillInUse(next_src_cfg.name)) {
       nt4_adapter_->UnpublishCamera(next_src_cfg.name);
     }
   }
@@ -11183,6 +11193,7 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
               } else {
                 std::vector<PipelineStageSpec> next_stages;
                 next_stages.reserve(j["pipeline_stages"].size());
+                std::unordered_set<std::string> seen_stage_ids;
                 for (size_t i = 0; i < j["pipeline_stages"].size(); ++i) {
                   PipelineStageSpec spec;
                   std::string stage_err;
@@ -11191,6 +11202,14 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
                     err_status = kHttpStatusBadRequest;
                     err_msg = "camera.pipeline_stages[" + std::to_string(i) +
                               "]: " + stage_err;
+                    break;
+                  }
+                  const std::string eff_id =
+                      spec.id.empty() ? spec.kind : spec.id;
+                  if (!seen_stage_ids.insert(eff_id).second) {
+                    err_status = kHttpStatusBadRequest;
+                    err_msg = "camera.pipeline_stages[" + std::to_string(i) +
+                              "]: duplicate pipeline stage id: " + eff_id;
                     break;
                   }
                   next_stages.push_back(std::move(spec));
