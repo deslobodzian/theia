@@ -8469,5 +8469,158 @@ TEST(FrameBoundsHardeningTest,
   EXPECT_EQ(b, 75u);
 }
 
+TEST(CameraRunnerHardeningTest,
+     AttachSourceResetsStartedNsCustomFirstRetrySingleStallDisconnectAndBoundedRecovery) {
+  class ControlledFakeSource final : public CameraSource {
+   public:
+    explicit ControlledFakeSource(std::string dev_id, bool start_connected = true,
+                                  bool recovering = false)
+        : dev_id_(std::move(dev_id)),
+          connected_(start_connected),
+          recovering_(recovering) {}
+    uint32_t camera_id() const override { return 1; }
+    std::string device_id() const override { return dev_id_; }
+    std::string name() const override { return dev_id_; }
+    std::vector<CameraMode> SupportedModes() const override { return {mode_}; }
+    CameraMode CurrentMode() const override { return mode_; }
+    CameraMode RequestedMode() const override { return mode_; }
+    CameraMode NegotiatedMode() const override { return mode_; }
+    bool SetMode(const CameraMode& m) override {
+      mode_ = m;
+      return true;
+    }
+    CameraControls GetControls() const override { return controls_; }
+    bool SetControls(const CameraControls& c) override {
+      controls_ = c;
+      return true;
+    }
+    void SetFrameCallback(FrameCallback cb) override { frame_cb_ = std::move(cb); }
+    void SetConnectionCallback(ConnectionCallback cb) override {
+      conn_cb_ = std::move(cb);
+    }
+    bool Start() override {
+      running_.store(true, std::memory_order_release);
+      return true;
+    }
+    void Stop() override {
+      running_.store(false, std::memory_order_release);
+      connected_.store(false, std::memory_order_release);
+    }
+    bool IsRunning() const override {
+      return running_.load(std::memory_order_acquire);
+    }
+    bool IsConnected() const override {
+      return running_.load(std::memory_order_acquire) &&
+             connected_.load(std::memory_order_acquire);
+    }
+    bool IsRecovering() const override {
+      return recovering_.load(std::memory_order_acquire);
+    }
+
+   private:
+    std::string dev_id_;
+    CameraMode mode_{320, 240, 30.0, PixelFormat::kGray8};
+    CameraControls controls_{};
+    FrameCallback frame_cb_;
+    ConnectionCallback conn_cb_;
+    std::atomic<bool> running_{false};
+    std::atomic<bool> connected_{true};
+    std::atomic<bool> recovering_{false};
+  };
+
+  // 1. AttachSource() after long elapsed time must NOT immediately report
+  //    IsStalled(), and SetEnabled(false -> true) must reset stall grace.
+  std::atomic<int64_t> fake_clock_ns{10LL * kNsPerS};
+  CameraRunner::Config cfg;
+  cfg.clock_fn = [&]() { return fake_clock_ns.load(std::memory_order_acquire); };
+  cfg.manage_source_reconnect = true;
+  cfg.frame_timeout_ns = 500LL * kNsPerMs;
+  cfg.first_frame_timeout_ns = 2LL * kNsPerS;
+  cfg.first_retry_ns = 25LL * kNsPerMs;
+  cfg.max_retry_ns = 50LL * kNsPerMs;
+  int factory_calls = 0;
+  std::vector<std::pair<ConnectionState, std::string>> conn_events;
+  cfg.source_factory =
+      [&](const CameraSourceConfig&) -> std::unique_ptr<CameraSource> {
+    ++factory_calls;
+    if (factory_calls == 1) {
+      return nullptr;  // fail once to verify custom 25 ms retry delay
+    }
+    return std::make_unique<ControlledFakeSource>(
+        "fake-" + std::to_string(factory_calls), /*start_connected=*/true,
+        /*recovering=*/false);
+  };
+
+  CameraRunner runner(std::move(cfg));
+  runner.SetOnConnectionEvent([&](ConnectionState st, std::string_view msg) {
+    conn_events.emplace_back(st, std::string(msg));
+  });
+
+  // Advance clock 10 minutes after construction before attaching a new source.
+  fake_clock_ns.store(610LL * kNsPerS, std::memory_order_release);
+  ASSERT_TRUE(runner.AttachSource(
+      std::make_unique<ControlledFakeSource>("reattached", true, false),
+      /*start_if_enabled=*/true));
+  EXPECT_FALSE(runner.IsStalled(fake_clock_ns.load()));
+
+  // Disable -> advance 10 s -> re-enable: must NOT immediately report stalled.
+  runner.SetEnabled(false);
+  fake_clock_ns.fetch_add(10LL * kNsPerS, std::memory_order_acq_rel);
+  runner.SetEnabled(true);
+  EXPECT_FALSE(runner.IsStalled(fake_clock_ns.load()));
+
+  // 2. Connect, then stall past first_frame_timeout_ns -> MUST emit exactly ONE
+  //    kDisconnected event (no duplicate "capture stopped").
+  runner.RunStepOnce(fake_clock_ns.load());
+  conn_events.clear();
+  fake_clock_ns.fetch_add(3LL * kNsPerS, std::memory_order_acq_rel);
+  runner.RunStepOnce(fake_clock_ns.load());
+  int disconnected_count = 0;
+  for (const auto& [st, _] : conn_events) {
+    if (st == ConnectionState::kDisconnected) ++disconnected_count;
+  }
+  EXPECT_EQ(disconnected_count, 1);
+
+  // 3. Custom first_retry_ns (25 ms) must be respected instead of 100 ms:
+  //    factory_calls == 1 happened above (returning nullptr); advancing 30 ms
+  //    must trigger attempt #2!
+  EXPECT_EQ(factory_calls, 1);
+  fake_clock_ns.fetch_add(30LL * kNsPerMs, std::memory_order_acq_rel);
+  runner.RunStepOnce(fake_clock_ns.load());
+  EXPECT_EQ(factory_calls, 2);
+
+  // 4. Source permanently wedged in IsRecovering() == true must time out after
+  //    kDefaultMaxRecoveryGraceNs instead of looping forever.
+  ASSERT_TRUE(runner.AttachSource(
+      std::make_unique<ControlledFakeSource>("stuck-rec", false, true), true));
+  runner.RunStepOnce(fake_clock_ns.load());
+  EXPECT_TRUE(runner.HasSource());
+  fake_clock_ns.fetch_add(kDefaultMaxRecoveryGraceNs + kNsPerS,
+                          std::memory_order_acq_rel);
+  runner.RunStepOnce(fake_clock_ns.load());
+  EXPECT_EQ(factory_calls, 3);  // Tore down stuck-rec and recreated via factory
+
+  // 5. SyntheticCameraSource::SetMode rejects NaN/non-positive FPS and
+  //    Start()/Stop() stress never crashes.
+  SyntheticCameraSource::Options sopts;
+  sopts.source.width = 160;
+  sopts.source.height = 120;
+  sopts.source.fps = 30.0;
+  sopts.rasterize = false;
+  SyntheticCameraSource syn(sopts);
+  EXPECT_FALSE(syn.SetMode(CameraMode{160, 120,
+                                      std::numeric_limits<double>::quiet_NaN(),
+                                      PixelFormat::kGray8}));
+  EXPECT_FALSE(syn.SetMode(CameraMode{160, 120, 0.0, PixelFormat::kGray8}));
+  EXPECT_FALSE(syn.SetMode(CameraMode{160, 120, -15.0, PixelFormat::kGray8}));
+  for (int i = 0; i < 10; ++i) {
+    std::thread t1([&]() { syn.Start(); });
+    std::thread t2([&]() { syn.Stop(); });
+    t1.join();
+    t2.join();
+  }
+  syn.Stop();
+}
+
 }  // namespace
 }  // namespace vision

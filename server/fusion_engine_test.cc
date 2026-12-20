@@ -1714,5 +1714,131 @@ TEST(FusionEngineUnitTest,
   EXPECT_NEAR(comp_turn.pose_2d.yaw_rad, p_ref_true.yaw_rad, 0.005);
 }
 
+TEST(CameraQuarantineHardeningTest,
+     MotionStaggerFailClosedPerCameraGyroDeduplicationAndResetStreak) {
+  // 1. 3 cameras driving at 4 m/s with an uncompensated 45 ms phase stagger
+  //    (0.18 m > 0.15 m threshold) MUST fail closed instead of falsely
+  //    quarantining the lagging healthy camera!
+  CameraQuarantineMonitor mon_motion;
+  for (uint64_t seq = 1; seq <= 25; ++seq) {
+    const int64_t t0 = static_cast<int64_t>(seq) * 100LL * vision::kNsPerMs;
+    const std::vector<QuarantineCameraSample> samples = {
+        QuarantineCameraSample{
+            .stable_key = "cam-a",
+            .pose_2d = Pose2d{2.0 + 0.04 * static_cast<double>(seq), 1.0, 0.0},
+            .sequence_number = seq,
+            .valid = true,
+            .capture_time_ns = t0,
+            .motion_compensated = false,
+        },
+        QuarantineCameraSample{
+            .stable_key = "cam-b",
+            .pose_2d = Pose2d{2.0 + 0.04 * static_cast<double>(seq), 1.0, 0.0},
+            .sequence_number = seq,
+            .valid = true,
+            .capture_time_ns = t0,
+            .motion_compensated = false,
+        },
+        QuarantineCameraSample{
+            .stable_key = "cam-slow",
+            .pose_2d =
+                Pose2d{2.0 + 0.04 * static_cast<double>(seq) - 0.18, 1.0, 0.0},
+            .sequence_number = seq,
+            .valid = true,
+            .capture_time_ns = t0 - 45LL * vision::kNsPerMs,
+            .motion_compensated = false,
+        },
+    };
+    EXPECT_TRUE(mon_motion.Update(samples).empty());
+  }
+  EXPECT_FALSE(mon_motion.IsQuarantined("cam-slow"));
+
+  // 2. 2 cameras spinning at 200 deg/s with 20 ms stagger: comparing each
+  //    camera against its OWN timestamp-aligned gyro yaw must NOT falsely
+  //    quarantine the lagging camera even though |yaw_a - yaw_b| = 4.0+ deg.
+  CameraQuarantineMonitor mon_spin;
+  for (uint64_t seq = 1; seq <= 25; ++seq) {
+    const int64_t t_a = static_cast<int64_t>(seq) * 50LL * vision::kNsPerMs;
+    const int64_t t_b = t_a - 20LL * vision::kNsPerMs;
+    const double yaw_a = 0.50;
+    const double yaw_b = yaw_a - (4.5 * vision::kDegToRad);
+    const std::vector<QuarantineCameraSample> samples = {
+        QuarantineCameraSample{
+            .stable_key = "cam-a",
+            .pose_2d = Pose2d{3.0, 2.0, yaw_a},
+            .sequence_number = seq,
+            .valid = true,
+            .capture_time_ns = t_a,
+            .aligned_gyro_yaw_rad = yaw_a,
+            .motion_compensated = true,
+        },
+        QuarantineCameraSample{
+            .stable_key = "cam-b",
+            .pose_2d = Pose2d{3.0, 2.0, yaw_b},
+            .sequence_number = seq,
+            .valid = true,
+            .capture_time_ns = t_b,
+            .aligned_gyro_yaw_rad = yaw_b,
+            .motion_compensated = true,
+        },
+    };
+    EXPECT_TRUE(mon_spin.Update(samples, yaw_a).empty());
+  }
+  EXPECT_FALSE(mon_spin.IsQuarantined("cam-a"));
+  EXPECT_FALSE(mon_spin.IsQuarantined("cam-b"));
+
+  // 3. Duplicate stable_key in input samples is deduplicated (cannot form a
+  //    spurious 2-camera pair with itself), and ResetStreak() clears pre-drop
+  //    bad streak without clearing an already-latched quarantine.
+  CameraQuarantineMonitor mon_dup;
+  for (uint64_t seq = 1; seq <= 20; ++seq) {
+    const std::vector<QuarantineCameraSample> dup_samples = {
+        QuarantineCameraSample{"cam-x", Pose2d{1.0, 1.0, 0.0}, seq, true},
+        QuarantineCameraSample{"cam-x", Pose2d{5.0, 5.0, 1.0}, seq, true},
+    };
+    EXPECT_TRUE(mon_dup.Update(dup_samples, 0.0).empty());
+  }
+  EXPECT_FALSE(mon_dup.IsQuarantined("cam-x"));
+
+  // Build 10 consecutive bad frames (< 15), then ResetStreak() (USB drop), then
+  // 10 more bad frames -> still not quarantined (streak was reset to 0).
+  for (uint64_t seq = 1; seq <= 10; ++seq) {
+    const std::vector<QuarantineCameraSample> samples = {
+        QuarantineCameraSample{"cam-ok", Pose2d{2.0, 2.0, 0.0}, seq, true},
+        QuarantineCameraSample{
+            "cam-bad", Pose2d{2.0, 2.0, 10.0 * vision::kDegToRad}, seq, true},
+    };
+    EXPECT_TRUE(mon_dup.Update(samples, 0.0).empty());
+  }
+  EXPECT_EQ(mon_dup.GetState("cam-bad").consecutive_bad_frames, 10u);
+  mon_dup.ResetStreak("cam-bad");
+  EXPECT_EQ(mon_dup.GetState("cam-bad").consecutive_bad_frames, 0u);
+  EXPECT_EQ(mon_dup.GetState("cam-bad").last_evaluated_seq, 0u);
+  // Sequence restarts at 1 after USB reconnect -> counted from 1, not skipped.
+  for (uint64_t seq = 1; seq <= 14; ++seq) {
+    const std::vector<QuarantineCameraSample> samples = {
+        QuarantineCameraSample{"cam-ok", Pose2d{2.0, 2.0, 0.0}, seq, true},
+        QuarantineCameraSample{
+            "cam-bad", Pose2d{2.0, 2.0, 10.0 * vision::kDegToRad}, seq, true},
+    };
+    EXPECT_TRUE(mon_dup.Update(samples, 0.0).empty());
+  }
+  EXPECT_FALSE(mon_dup.IsQuarantined("cam-bad"));
+  {
+    const std::vector<QuarantineCameraSample> samples = {
+        QuarantineCameraSample{"cam-ok", Pose2d{2.0, 2.0, 0.0}, 15, true},
+        QuarantineCameraSample{
+            "cam-bad", Pose2d{2.0, 2.0, 10.0 * vision::kDegToRad}, 15, true},
+    };
+    const auto newly = mon_dup.Update(samples, 0.0);
+    ASSERT_EQ(newly.size(), 1u);
+    EXPECT_EQ(newly[0], "cam-bad");
+  }
+  EXPECT_TRUE(mon_dup.IsQuarantined("cam-bad"));
+  // ResetStreak() MUST NOT clear an already-latched quarantine.
+  mon_dup.ResetStreak("cam-bad");
+  EXPECT_TRUE(mon_dup.IsQuarantined("cam-bad"));
+}
+
 }  // namespace
 }  // namespace vision::server

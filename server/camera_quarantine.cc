@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <numbers>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "core/time.hpp"
@@ -113,17 +114,45 @@ std::vector<std::string> CameraQuarantineMonitor::Update(
 
   std::vector<const QuarantineCameraSample*> active;
   active.reserve(samples.size());
+  std::unordered_set<std::string> seen_keys;
+  seen_keys.reserve(samples.size());
   for (const auto& s : samples) {
     if (s.stable_key.empty() || !s.valid || !IsFinitePose2d(s.pose_2d)) {
       continue;
     }
     if (IsQuarantined(s.stable_key)) continue;
+    if (!seen_keys.insert(s.stable_key).second) continue;
     active.push_back(&s);
   }
 
   const size_t n = active.size();
   if (n < kTwoCameraCount) {
     return newly_quarantined;
+  }
+
+  // Fail closed when multiple cameras have uncompensated capture timestamps
+  // spread wider than kQuarantineMaxUncompensatedSpreadMs so normal robot
+  // motion across staggered camera phases never latches a false quarantine.
+  bool any_uncompensated = false;
+  int64_t min_cap_ns = 0;
+  int64_t max_cap_ns = 0;
+  for (const auto* s : active) {
+    if (!s->motion_compensated) any_uncompensated = true;
+    if (s->capture_time_ns > 0) {
+      if (min_cap_ns == 0 || s->capture_time_ns < min_cap_ns) {
+        min_cap_ns = s->capture_time_ns;
+      }
+      if (s->capture_time_ns > max_cap_ns) {
+        max_cap_ns = s->capture_time_ns;
+      }
+    }
+  }
+  if (any_uncompensated && min_cap_ns > 0 && max_cap_ns > min_cap_ns) {
+    const double spread_ms =
+        static_cast<double>(max_cap_ns - min_cap_ns) * vision::kMsPerNs;
+    if (spread_ms > kQuarantineMaxUncompensatedSpreadMs) {
+      return newly_quarantined;
+    }
   }
 
   if (n == kTwoCameraCount) {
@@ -139,16 +168,32 @@ std::vector<std::string> CameraQuarantineMonitor::Update(
     }
 
     // Without a field-aligned gyro tie-breaker, never guess which of two
-    // disagreeing cameras is bumped.
-    if (!aligned_gyro_yaw_rad.has_value() ||
-        !std::isfinite(*aligned_gyro_yaw_rad)) {
+    // disagreeing cameras is bumped. Prefer each camera's own timestamp-aligned
+    // gyro yaw to avoid rotational lag error between staggered frames.
+    const std::optional<double> gyro_a =
+        (a->aligned_gyro_yaw_rad.has_value() &&
+         std::isfinite(*a->aligned_gyro_yaw_rad))
+            ? a->aligned_gyro_yaw_rad
+            : ((aligned_gyro_yaw_rad.has_value() &&
+                std::isfinite(*aligned_gyro_yaw_rad))
+                   ? aligned_gyro_yaw_rad
+                   : std::nullopt);
+    const std::optional<double> gyro_b =
+        (b->aligned_gyro_yaw_rad.has_value() &&
+         std::isfinite(*b->aligned_gyro_yaw_rad))
+            ? b->aligned_gyro_yaw_rad
+            : ((aligned_gyro_yaw_rad.has_value() &&
+                std::isfinite(*aligned_gyro_yaw_rad))
+                   ? aligned_gyro_yaw_rad
+                   : std::nullopt);
+    if (!gyro_a.has_value() || !gyro_b.has_value()) {
       return newly_quarantined;
     }
     const double err_a_deg =
-        std::abs(WrapAngleRad(a->pose_2d.yaw_rad - *aligned_gyro_yaw_rad)) *
+        std::abs(WrapAngleRad(a->pose_2d.yaw_rad - *gyro_a)) *
         vision::kRadToDeg;
     const double err_b_deg =
-        std::abs(WrapAngleRad(b->pose_2d.yaw_rad - *aligned_gyro_yaw_rad)) *
+        std::abs(WrapAngleRad(b->pose_2d.yaw_rad - *gyro_b)) *
         vision::kRadToDeg;
     if (err_a_deg <= kQuarantineGyroGoodTolDeg &&
         err_b_deg >= kQuarantineGyroBadTolDeg) {
@@ -199,6 +244,11 @@ std::vector<std::string> CameraQuarantineMonitor::Update(
       (n == kMaxBitmaskCameras) ? ~uint64_t{0} : ((uint64_t{1} << n) - 1u);
   std::vector<uint64_t> cliques;
   EnumerateMaximalCliques(0u, all_mask, 0u, adj, cliques);
+  // Fail closed if clique enumeration hit the cap and may have missed a larger
+  // consensus clique.
+  if (cliques.size() >= kMaxEnumeratedCliques) {
+    return newly_quarantined;
+  }
 
   int best_size = 0;
   int best_count = 0;
@@ -273,6 +323,16 @@ bool CameraQuarantineMonitor::Clear(const std::string& stable_key) {
   const bool was_quarantined = it->second.quarantined;
   it->second = CameraQuarantineState{};
   return was_quarantined;
+}
+
+void CameraQuarantineMonitor::ResetStreak(const std::string& stable_key) {
+  auto it = states_.find(stable_key);
+  if (it == states_.end() || it->second.quarantined) return;
+  it->second.consecutive_bad_frames = 0;
+  it->second.last_evaluated_seq = 0;
+  it->second.has_ewma = false;
+  it->second.ewma_residual_m = 0.0;
+  it->second.ewma_residual_deg = 0.0;
 }
 
 void CameraQuarantineMonitor::Remove(const std::string& stable_key) {

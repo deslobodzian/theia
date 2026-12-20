@@ -287,6 +287,7 @@ class VisionServer {
 
     mutable std::mutex mu;
     bool persisted_offline{false};
+    bool physically_present{true};
     CameraConfigEntry config;
     CalibrationSession calibration_session;
     struct LatencyCalibrationSession {
@@ -375,6 +376,7 @@ class VisionServer {
   struct WorkerDeps {
     mutable std::mutex mu;
     bool alive{true};
+    bool demo_mode{false};
     std::shared_ptr<nt4::NetworkTablesAdapter> nt4;
     std::shared_ptr<VisionTransportAdapter> external_transport;
     std::shared_ptr<FrameRecorder> recorder;
@@ -441,7 +443,9 @@ class VisionServer {
   // Thread-safe camera lookup & snapshot helpers
   std::vector<std::shared_ptr<CameraSlot>> SnapshotCameras() const;
   std::shared_ptr<CameraSlot> FindCamera(const std::string& key_or_index) const;
-  void RescanLiveCameras(bool force_reopen = false);
+  bool IsCameraNameStillInUse(const std::string& name) const;
+  void RescanLiveCameras(bool force_reopen = false,
+                         bool allow_topology_changes = true);
   bool DeleteCameraSlot(const std::string& stable_key, int* http_status,
                         std::string* error);
   bool DeleteOfflineCameraSlots(int* http_status, std::string* error);
@@ -484,6 +488,7 @@ class VisionServer {
       const CameraQuarantineState* quarantine_state = nullptr) const;
   void ClearCameraQuarantine(const std::string& stable_key,
                              const std::shared_ptr<CameraSlot>& cam = nullptr);
+  void ResetCameraQuarantineStreak(const std::string& stable_key);
   void RemoveCameraQuarantine(const std::string& stable_key);
   void ClearAllCameraQuarantines();
   nlohmann::json BuildVis2MetadataJson(CameraSlot* cam,

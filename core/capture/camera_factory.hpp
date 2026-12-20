@@ -192,6 +192,7 @@ class SyntheticCameraSource final : public CameraSource {
   void NotifyConn(ConnectionState st, const std::string& msg);
 
   Options options_;
+  std::mutex lifecycle_mu_;
   mutable std::mutex mutex_;
   std::condition_variable stop_cv_;
   uint64_t fault_epoch_{0};

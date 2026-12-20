@@ -15940,5 +15940,479 @@ TEST(Perf2027UpgradesTest, EventDrivenFusionRateAndLowCaptureToFusionLatency) {
   srv.Stop();
 }
 
+std::filesystem::path MakeUniqueHardeningTempDir(const std::string& prefix) {
+  std::filesystem::path base = std::filesystem::temp_directory_path();
+  if (const char* td = std::getenv("TEST_TMPDIR"); td && *td) {
+    base = std::filesystem::path(td);
+  }
+  const auto dir = base / (prefix + "_" + std::to_string(::getpid()) + "_" +
+                           std::to_string(vision::steady_now_ns()));
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  std::filesystem::create_directories(dir, ec);
+  return dir;
+}
+
+TEST(UsbReliabilityHardeningTest,
+     BlockedUvcSetControlsNeverStallsSiblingFusionOrServerStop) {
+  struct BlockGate {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool entered{false};
+    bool released{false};
+  };
+  auto gate = std::make_shared<BlockGate>();
+
+  class WedgedUvcSource final : public CameraSource {
+   public:
+    WedgedUvcSource(CameraSourceConfig cfg, std::shared_ptr<BlockGate> gate)
+        : cfg_(std::move(cfg)),
+          mode_{cfg_.width, cfg_.height, cfg_.fps, cfg_.format},
+          controls_(cfg_.controls),
+          gate_(std::move(gate)) {}
+    uint32_t camera_id() const override { return cfg_.camera_id; }
+    std::string device_id() const override { return cfg_.device_path; }
+    std::string name() const override { return cfg_.name; }
+    std::string stable_key() const override { return cfg_.stable_key; }
+    std::string usb_port() const override { return cfg_.usb_port; }
+    std::vector<CameraMode> SupportedModes() const override { return {mode_}; }
+    CameraMode CurrentMode() const override { return mode_; }
+    CameraMode RequestedMode() const override { return mode_; }
+    CameraMode NegotiatedMode() const override { return mode_; }
+    bool SetMode(const CameraMode& m) override {
+      mode_ = m;
+      return true;
+    }
+    CameraControls GetControls() const override {
+      std::lock_guard lk(mu_);
+      return controls_;
+    }
+    bool SetControls(const CameraControls& c) override {
+      {
+        std::lock_guard lk(gate_->mu);
+        gate_->entered = true;
+      }
+      gate_->cv.notify_all();
+      {
+        std::unique_lock lk(gate_->mu);
+        gate_->cv.wait(lk, [&]() { return gate_->released; });
+      }
+      std::lock_guard lk(mu_);
+      controls_ = c;
+      return true;
+    }
+    void SetFrameCallback(FrameCallback cb) override {
+      std::lock_guard lk(mu_);
+      frame_cb_ = std::move(cb);
+    }
+    void SetConnectionCallback(ConnectionCallback cb) override {
+      std::lock_guard lk(mu_);
+      conn_cb_ = std::move(cb);
+    }
+    bool Start() override {
+      running_.store(true, std::memory_order_release);
+      connected_.store(true, std::memory_order_release);
+      return true;
+    }
+    void Stop() override {
+      running_.store(false, std::memory_order_release);
+      connected_.store(false, std::memory_order_release);
+    }
+    bool IsRunning() const override {
+      return running_.load(std::memory_order_acquire);
+    }
+    bool IsConnected() const override {
+      return connected_.load(std::memory_order_acquire);
+    }
+
+   private:
+    CameraSourceConfig cfg_;
+    mutable std::mutex mu_;
+    CameraMode mode_;
+    CameraControls controls_;
+    FrameCallback frame_cb_;
+    ConnectionCallback conn_cb_;
+    std::shared_ptr<BlockGate> gate_;
+    std::atomic<bool> running_{false};
+    std::atomic<bool> connected_{false};
+  };
+
+  const auto tmp_dir = MakeUniqueHardeningTempDir("usb_wedged_uvc_test");
+  std::filesystem::create_directories(tmp_dir);
+  ServerConfig scfg;
+  scfg.bind_address = "127.0.0.1";
+  scfg.port = 0;
+  scfg.demo_mode = false;
+  scfg.width = 320;
+  scfg.height = 240;
+  scfg.fps = 30.0;
+  scfg.camera_stop_timeout_ms = 250;
+  scfg.config_path = tmp_dir / "vision_config.json";
+  scfg.record_dir = tmp_dir / "rec";
+  scfg.models_dir = tmp_dir / "models";
+  scfg.fields_dir = tmp_dir / "fields";
+  scfg.load_persisted_config = false;
+  scfg.nt4_config.enabled = false;
+  scfg.enumerate_devices_fn = []() -> std::vector<CaptureDevice> {
+    return {
+        CaptureDevice{.id = "dev-wedged",
+                      .name = "WedgedCam",
+                      .stable_key = "0x11110000aaaa1111",
+                      .usb_port = "macOS-USB-0x11110000"},
+        CaptureDevice{.id = "dev-healthy",
+                      .name = "HealthyCam",
+                      .stable_key = "0x22220000bbbb2222",
+                      .usb_port = "macOS-USB-0x22220000"},
+    };
+  };
+  scfg.camera_source_factory =
+      [gate](const CameraSourceConfig& c) -> std::unique_ptr<CameraSource> {
+    if (c.stable_key == "0x11110000aaaa1111") {
+      return std::make_unique<WedgedUvcSource>(c, gate);
+    }
+    SyntheticCameraSource::Options sopts;
+    sopts.source = c;
+    sopts.source.fps = 30.0;
+    sopts.rasterize = false;
+    return std::make_unique<SyntheticCameraSource>(sopts);
+  };
+
+  VisionServer srv(scfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+
+  // Wedge WedgedCam::SetControls() in a background HTTP worker thread.
+  std::thread blocked_req([port]() {
+    (void)DoHttp(port, "POST", "/api/cameras/0x11110000aaaa1111/controls",
+                 R"({"auto_exposure":false,"exposure_ms":2.0})");
+  });
+  {
+    std::unique_lock lk(gate->mu);
+    ASSERT_TRUE(gate->cv.wait_for(lk, std::chrono::seconds(5),
+                                  [&]() { return gate->entered; }));
+  }
+
+  // While WedgedCam is blocked inside SetControls(), /api/state must still
+  // respond promptly and HealthyCam must continue processing frames!
+  const auto t_start = std::chrono::steady_clock::now();
+  const auto st_resp = DoHttp(port, "GET", "/api/state");
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - t_start)
+                              .count();
+  ASSERT_EQ(st_resp.status, 200);
+  EXPECT_LT(elapsed_ms, 1000);
+  const auto st_j = nlohmann::json::parse(st_resp.body);
+  const auto* healthy_j = FindCameraJson(st_j, "0x22220000bbbb2222");
+  ASSERT_NE(healthy_j, nullptr);
+  EXPECT_EQ((*healthy_j).value("os_fault", ""), "none");
+  EXPECT_NE((*healthy_j).value("status", ""), "fault");
+
+  // Release gate right after verifying non-blocking behavior so worker thread
+  // can finish cleanly during shutdown.
+  {
+    std::lock_guard lk(gate->mu);
+    gate->released = true;
+  }
+  gate->cv.notify_all();
+  blocked_req.join();
+  srv.Stop();
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(UsbReliabilityHardeningTest,
+     MidSessionUnplugRebindMoveRejectDeadTargetDeleteOfflineAndProtectDisabledLive) {
+  std::mutex dev_mu;
+  std::vector<CaptureDevice> active_devs = {
+      CaptureDevice{.id = "dev-a",
+                    .name = "CamA",
+                    .stable_key = "0x31110000aaaa1111",
+                    .usb_port = "macOS-USB-0x31110000",
+                    .hardware_id = "usb:aaaa:1111"},
+      CaptureDevice{.id = "dev-b",
+                    .name = "CamB",
+                    .stable_key = "0x32220000bbbb2222",
+                    .usb_port = "macOS-USB-0x32220000",
+                    .hardware_id = "usb:bbbb:2222"},
+  };
+
+  const auto tmp_dir = MakeUniqueHardeningTempDir("usb_midsession_rebind_test");
+  std::filesystem::create_directories(tmp_dir);
+  ServerConfig scfg;
+  scfg.bind_address = "127.0.0.1";
+  scfg.port = 0;
+  scfg.demo_mode = false;
+  scfg.width = 320;
+  scfg.height = 240;
+  scfg.fps = 20.0;
+  scfg.config_path = tmp_dir / "vision_config.json";
+  scfg.record_dir = tmp_dir / "rec";
+  scfg.models_dir = tmp_dir / "models";
+  scfg.fields_dir = tmp_dir / "fields";
+  scfg.load_persisted_config = false;
+  scfg.nt4_config.enabled = false;
+  scfg.enumerate_devices_fn = [&]() {
+    std::lock_guard lk(dev_mu);
+    return active_devs;
+  };
+  scfg.camera_source_factory =
+      [](const CameraSourceConfig& c) -> std::unique_ptr<CameraSource> {
+    SyntheticCameraSource::Options sopts;
+    sopts.source = c;
+    sopts.source.fps = 20.0;
+    sopts.rasterize = false;
+    return std::make_unique<SyntheticCameraSource>(sopts);
+  };
+
+  VisionServer srv(scfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+
+  // Give CamA a custom name and disable CamB while still physically plugged in.
+  ASSERT_EQ(DoHttp(port, "POST", "/api/cameras/0x31110000aaaa1111/config",
+                   R"({"name":"Front_Left"})")
+                .status,
+            200);
+  ASSERT_EQ(DoHttp(port, "POST", "/api/cameras/0x32220000bbbb2222/config",
+                   R"({"enabled":false})")
+                .status,
+            200);
+
+  // Disabled physically plugged-in camera MUST be protected from DELETE (409).
+  EXPECT_EQ(DoHttp(port, "DELETE", "/api/cameras/0x32220000bbbb2222").status,
+            409);
+
+  // Mid-session unplug CamA and rescan.
+  {
+    std::lock_guard lk(dev_mu);
+    active_devs.erase(active_devs.begin());
+  }
+  ASSERT_EQ(DoHttp(port, "POST", "/api/cameras/rescan", "{}").status, 200);
+
+  // Attempting to rebind CamB ONTO mid-session unplugged CamA MUST fail closed.
+  EXPECT_EQ(
+      DoHttp(port, "POST", "/api/cameras/0x32220000bbbb2222/rebind",
+             R"({"target_stable_key":"0x31110000aaaa1111"})")
+          .status,
+      400);
+
+  // Plug in a spare camera with a different VID:PID (adopted as fresh slot).
+  {
+    std::lock_guard lk(dev_mu);
+    active_devs.push_back(CaptureDevice{.id = "dev-spare",
+                                        .name = "SpareCam",
+                                        .stable_key = "0x33330000cccc3333",
+                                        .usb_port = "macOS-USB-0x33330000",
+                                        .hardware_id = "usb:cccc:3333"});
+  }
+  ASSERT_EQ(DoHttp(port, "POST", "/api/cameras/rescan", "{}").status, 200);
+
+  // Rebind mid-session unplugged CamA onto live SpareCam -> MUST take Mode A
+  // ("moved"), moving "Front_Left" onto SpareCam and removing dead CamA slot!
+  const auto rebind_resp =
+      DoHttp(port, "POST", "/api/cameras/0x31110000aaaa1111/rebind",
+             R"({"target_stable_key":"0x33330000cccc3333"})");
+  ASSERT_EQ(rebind_resp.status, 200) << rebind_resp.body;
+  const auto rebind_j = nlohmann::json::parse(rebind_resp.body);
+  EXPECT_EQ(rebind_j.value("action", ""), "moved");
+  EXPECT_EQ(rebind_j.value("camera_name", ""), "Front_Left");
+  {
+    const auto st =
+        nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+    EXPECT_EQ(FindCameraJson(st, "0x31110000aaaa1111"), nullptr);
+    const auto* spare = FindCameraJson(st, "0x33330000cccc3333");
+    ASSERT_NE(spare, nullptr);
+    EXPECT_EQ((*spare)["name"].get<std::string>(), "Front_Left");
+  }
+
+  // Unplug CamB mid-session -> rescan -> DELETE /api/cameras/offline MUST prune
+  // the mid-session unplugged slot!
+  {
+    std::lock_guard lk(dev_mu);
+    active_devs.erase(active_devs.begin());  // removes dev-b, keeps dev-spare
+  }
+  ASSERT_EQ(DoHttp(port, "POST", "/api/cameras/rescan", "{}").status, 200);
+  ASSERT_EQ(DoHttp(port, "DELETE", "/api/cameras/offline").status, 200);
+  {
+    const auto st =
+        nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+    EXPECT_EQ(FindCameraJson(st, "0x32220000bbbb2222"), nullptr);
+    EXPECT_NE(FindCameraJson(st, "0x33330000cccc3333"), nullptr);
+  }
+
+  srv.Stop();
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(UsbReliabilityHardeningTest,
+     DuplicateStableKeyRescanPermissionDeniedNoStormAndBootRebindUnsaved) {
+  std::mutex dev_mu;
+  std::vector<CaptureDevice> active_devs = {
+      CaptureDevice{.id = "/dev/video0",
+                    .name = "LeftDup",
+                    .stable_key = "usb-dup-bus",
+                    .usb_port = "usb-dup-bus"},
+      CaptureDevice{.id = "/dev/video2",
+                    .name = "RightDup",
+                    .stable_key = "usb-dup-bus",
+                    .usb_port = "usb-dup-bus"},
+      CaptureDevice{.id = "/dev/video4",
+                    .name = "PermDeniedCam",
+                    .stable_key = "0x44440000dddd4444",
+                    .usb_port = "macOS-USB-0x44440000"},
+  };
+  std::atomic<int> perm_open_count{0};
+  std::atomic<int64_t> fake_clock_ns{100LL * vision::kNsPerS};
+
+  const auto tmp_dir = MakeUniqueHardeningTempDir("usb_dup_perm_test");
+  std::filesystem::create_directories(tmp_dir);
+  ServerConfig scfg;
+  scfg.bind_address = "127.0.0.1";
+  scfg.port = 0;
+  scfg.demo_mode = false;
+  scfg.width = 320;
+  scfg.height = 240;
+  scfg.fps = 20.0;
+  scfg.clock_fn = [&]() { return fake_clock_ns.load(std::memory_order_acquire); };
+  scfg.config_path = tmp_dir / "vision_config.json";
+  scfg.record_dir = tmp_dir / "rec";
+  scfg.models_dir = tmp_dir / "models";
+  scfg.fields_dir = tmp_dir / "fields";
+  scfg.load_persisted_config = false;
+  scfg.nt4_config.enabled = false;
+  scfg.enumerate_devices_fn = [&]() {
+    std::lock_guard lk(dev_mu);
+    return active_devs;
+  };
+  scfg.camera_source_factory =
+      [&](const CameraSourceConfig& c) -> std::unique_ptr<CameraSource> {
+    SyntheticCameraSource::Options sopts;
+    sopts.source = c;
+    sopts.source.fps = 20.0;
+    sopts.rasterize = false;
+    auto src = std::make_unique<SyntheticCameraSource>(sopts);
+    if (c.stable_key == "0x44440000dddd4444") {
+      perm_open_count.fetch_add(1, std::memory_order_relaxed);
+      SyntheticFaultInjection fi;
+      fi.os_fault = CameraFault::kPermissionDenied;
+      src->SetFaultInjection(fi);
+    }
+    return src;
+  };
+
+  VisionServer srv(scfg);
+  ASSERT_TRUE(srv.Start());
+  const uint16_t port = srv.bound_port();
+
+  // 1. Both disambiguated duplicate-key cameras must exist ("usb-dup-bus" and
+  //    "usb-dup-bus-2") and survive unplug + replug of the second camera!
+  {
+    const auto st =
+        nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+    ASSERT_NE(FindCameraJson(st, "usb-dup-bus"), nullptr);
+    ASSERT_NE(FindCameraJson(st, "usb-dup-bus-2"), nullptr);
+  }
+  // Unplug video2, rescan, then replug video2 and rescan.
+  {
+    std::lock_guard lk(dev_mu);
+    active_devs.erase(active_devs.begin() + 1);
+  }
+  ASSERT_EQ(DoHttp(port, "POST", "/api/cameras/rescan", "{}").status, 200);
+  {
+    std::lock_guard lk(dev_mu);
+    active_devs.insert(active_devs.begin() + 1,
+                       CaptureDevice{.id = "/dev/video2",
+                                     .name = "RightDup",
+                                     .stable_key = "usb-dup-bus",
+                                     .usb_port = "usb-dup-bus"});
+  }
+  ASSERT_EQ(DoHttp(port, "POST", "/api/cameras/rescan", "{}").status, 200);
+  {
+    const auto st =
+        nlohmann::json::parse(DoHttp(port, "GET", "/api/state").body);
+    const auto* dup2 = FindCameraJson(st, "usb-dup-bus-2");
+    ASSERT_NE(dup2, nullptr);
+    EXPECT_EQ((*dup2).value("os_fault", ""), "none");
+    EXPECT_FALSE((*dup2).value("persisted_offline", true));
+  }
+
+  // 2. Permanent kPermissionDenied fault MUST NOT spin-reopen across rescans
+  //    even after advancing past reopen cooldown (10 s).
+  const int opens_before = perm_open_count.load(std::memory_order_relaxed);
+  fake_clock_ns.fetch_add(15LL * vision::kNsPerS, std::memory_order_acq_rel);
+  ASSERT_EQ(DoHttp(port, "POST", "/api/cameras/rescan", "{}").status, 200);
+  fake_clock_ns.fetch_add(15LL * vision::kNsPerS, std::memory_order_acq_rel);
+  ASSERT_EQ(DoHttp(port, "POST", "/api/cameras/rescan", "{}").status, 200);
+  EXPECT_EQ(perm_open_count.load(std::memory_order_relaxed), opens_before);
+
+  srv.Stop();
+
+  // 3. Boot-time USB port auto-rebind MUST report unsaved_changes: true and
+  //    POST /api/config/save MUST clear both port_swapped and unsaved_changes!
+  const auto rebind_cfg_path = tmp_dir / "boot_rebind_config.json";
+  {
+    VisionConfig vc;
+    CameraConfigEntry ce;
+    ce.stable_key = "0x51110000eeee5555";
+    ce.name = "PortMovedCam";
+    ce.usb_port = "macOS-USB-0x51110000";
+    ce.hardware_id = "usb:eeee:5555";
+    ce.enabled = true;
+    vc.cameras[ce.stable_key] = ce;
+    std::string serr;
+    ASSERT_TRUE(SaveToFile(rebind_cfg_path, vc, &serr)) << serr;
+  }
+  ServerConfig bcfg;
+  bcfg.bind_address = "127.0.0.1";
+  bcfg.port = 0;
+  bcfg.demo_mode = false;
+  bcfg.width = 320;
+  bcfg.height = 240;
+  bcfg.fps = 20.0;
+  bcfg.config_path = rebind_cfg_path;
+  bcfg.record_dir = tmp_dir / "rec2";
+  bcfg.models_dir = tmp_dir / "models2";
+  bcfg.fields_dir = tmp_dir / "fields2";
+  bcfg.load_persisted_config = true;
+  bcfg.nt4_config.enabled = false;
+  bcfg.enumerate_devices_fn = []() -> std::vector<CaptureDevice> {
+    return {CaptureDevice{.id = "dev-moved",
+                          .name = "USB Camera",
+                          .stable_key = "0x52220000eeee5555",
+                          .usb_port = "macOS-USB-0x52220000",
+                          .hardware_id = "usb:eeee:5555"}};
+  };
+  bcfg.camera_source_factory =
+      [](const CameraSourceConfig& c) -> std::unique_ptr<CameraSource> {
+    SyntheticCameraSource::Options sopts;
+    sopts.source = c;
+    sopts.source.fps = 20.0;
+    sopts.rasterize = false;
+    return std::make_unique<SyntheticCameraSource>(sopts);
+  };
+  VisionServer bsrv(bcfg);
+  ASSERT_TRUE(bsrv.Start());
+  const uint16_t bport = bsrv.bound_port();
+  {
+    const auto st =
+        nlohmann::json::parse(DoHttp(bport, "GET", "/api/state").body);
+    EXPECT_TRUE(st.value("unsaved_changes", false));
+    const auto* moved = FindCameraJson(st, "0x52220000eeee5555");
+    ASSERT_NE(moved, nullptr);
+    EXPECT_EQ((*moved)["name"].get<std::string>(), "PortMovedCam");
+    EXPECT_TRUE((*moved)["port_swapped"].get<bool>());
+  }
+  ASSERT_EQ(DoHttp(bport, "POST", "/api/config/save", "{}").status, 200);
+  {
+    const auto st =
+        nlohmann::json::parse(DoHttp(bport, "GET", "/api/state").body);
+    EXPECT_FALSE(st.value("unsaved_changes", true));
+    const auto* moved = FindCameraJson(st, "0x52220000eeee5555");
+    ASSERT_NE(moved, nullptr);
+    EXPECT_FALSE((*moved)["port_swapped"].get<bool>());
+  }
+  bsrv.Stop();
+  std::filesystem::remove_all(tmp_dir);
+}
+
 }  // namespace
 }  // namespace vision::server

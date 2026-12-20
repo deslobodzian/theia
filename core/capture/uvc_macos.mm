@@ -269,10 +269,13 @@ struct MacUvcController::Impl {
   uint16_t gain_max{kDefaultUvcGainMax};
 
   bool last_manual_gain_set{false};
+  mutable bool device_gone{false};
 
   bool UvcRequest(bool is_get, uint8_t b_request, uint8_t unit_id,
                   uint8_t control_selector, void* data, uint16_t length) const {
-    if (!dev || !desc.has_vc_interface || !data || length == 0) return false;
+    if (!dev || device_gone || !desc.has_vc_interface || !data || length == 0) {
+      return false;
+    }
     IOUSBDevRequestTO req{};
     req.bmRequestType =
         is_get ? kReqTypeClassInterfaceIn : kReqTypeClassInterfaceOut;
@@ -284,6 +287,12 @@ struct MacUvcController::Impl {
     req.noDataTimeout = kUsbTimeoutMs;
     req.completionTimeout = kUsbTimeoutMs;
     const IOReturn kr = (*dev)->DeviceRequestTO(dev, &req);
+    if (kr == kIOReturnNoDevice || kr == kIOReturnNotResponding ||
+        kr == kIOReturnAborted) {
+      // Fast-fail remaining transfers in this batch on a dropped USB pipe
+      // instead of stacking multiple 250 ms EP0 timeouts.
+      device_gone = true;
+    }
     return kr == kIOReturnSuccess;
   }
 
@@ -542,9 +551,12 @@ bool MacUvcController::SetExposureMs(double exposure_ms) {
   if (!open_ || !impl_ || !impl_->exposure_supported) return false;
   if (!std::isfinite(exposure_ms) || exposure_ms <= 0.0) return false;
   SetAutoExposure(false);
-  const long rounded = std::lround(exposure_ms * kUvcExposureUnitsPerMs);
+  const double clamped_ticks = std::clamp(
+      exposure_ms * kUvcExposureUnitsPerMs,
+      static_cast<double>(impl_->exp_min_100us),
+      static_cast<double>(impl_->exp_max_100us));
   const uint32_t clamped = static_cast<uint32_t>(std::clamp<long>(
-      rounded, static_cast<long>(impl_->exp_min_100us),
+      std::lround(clamped_ticks), static_cast<long>(impl_->exp_min_100us),
       static_cast<long>(impl_->exp_max_100us)));
   uint32_t val_le = NSSwapHostIntToLittle(clamped);
   return impl_->UvcRequest(false, kUvcSetCur, impl_->desc.ct_unit_id,
@@ -561,9 +573,11 @@ bool MacUvcController::SetGain(double gain, bool auto_gain) {
   }
   if (!std::isfinite(gain)) return false;
   impl_->last_manual_gain_set = true;
-  const long rounded = std::lround(gain);
+  const double clamped_gain = std::clamp(
+      gain, static_cast<double>(impl_->gain_min),
+      static_cast<double>(impl_->gain_max));
   const uint16_t clamped = static_cast<uint16_t>(std::clamp<long>(
-      rounded, static_cast<long>(impl_->gain_min),
+      std::lround(clamped_gain), static_cast<long>(impl_->gain_min),
       static_cast<long>(impl_->gain_max)));
   uint16_t val_le = NSSwapHostShortToLittle(clamped);
   return impl_->UvcRequest(false, kUvcSetCur, impl_->desc.pu_unit_id,

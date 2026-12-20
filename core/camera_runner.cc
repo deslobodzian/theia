@@ -39,12 +39,6 @@ std::shared_ptr<CameraSource> SnapshotSourceForHotPath(
   return holder.source;
 }
 
-// Must be called while holding `holder.mu`.
-uint64_t CumulativeSourceDropsLocked(const CameraRunner::SourceHolder& holder) {
-  return holder.retired_source_drops +
-         (holder.source ? holder.source->dropped_frames() : 0ULL);
-}
-
 // Detaches the active CameraSource under `holder.mu`, disabling its callbacks
 // and folding its final dropped_frames() count into
 // `holder.retired_source_drops` so cumulative drop accounting neither
@@ -150,7 +144,10 @@ struct CameraRunner::WorkerState : std::enable_shared_from_this<WorkerState> {
         callbacks(std::make_shared<CallbackState>()),
         pipeline(std::make_shared<VisionPipeline>(
             std::move(cfg.pipeline_config), std::move(cfg.custom_backend))),
-        enabled(cfg.enabled) {
+        enabled(cfg.enabled),
+        retry_delay_ns(std::clamp(
+            cfg.first_retry_ns, int64_t{1},
+            std::max<int64_t>(int64_t{1}, cfg.max_retry_ns))) {
     callbacks->imu_lookup = std::move(cfg.imu_lookup);
     cfg.imu_lookup = nullptr;
     callbacks->recorder = std::move(cfg.recorder);
@@ -281,6 +278,7 @@ struct CameraRunner::WorkerState : std::enable_shared_from_this<WorkerState> {
   bool source_connected_seen{false};
   bool opened_once{false};
   int64_t connect_started_ns{0};
+  int64_t recovery_started_ns{0};
   int64_t retry_at_ns{0};
   int64_t retry_delay_ns{kDefaultFirstRetryNs};
   uint64_t open_reports{0};
@@ -312,22 +310,24 @@ struct CameraRunner::WorkerState : std::enable_shared_from_this<WorkerState> {
       const std::shared_ptr<CameraSource>& expected_source,
       const CameraControls& expected_prev_ctrl,
       const CameraControls& next_ctrl, bool* out_ctrl_applied = nullptr) {
+    // Snapshot the active source via leaf lock ptr_mu ONLY — NEVER hold
+    // source_holder->mu across blocking UVC/AVFoundation/V4L2 SetControls()
+    // I/O so a wedged USB pipe cannot stall GetStats(), AttachSource(),
+    // DetachSource(), or server shutdown.
+    std::shared_ptr<CameraSource> src =
+        SnapshotSourceForHotPath(*source_holder);
     bool stale_snapshot = false;
-    {
-      std::lock_guard slk(source_holder->mu);
-      auto* src = source_holder->source.get();
-      if (src && (!expected_source || src == expected_source.get()) &&
-          src->IsConnected()) {
-        if (src->GetControls() == expected_prev_ctrl) {
-          if (!src->SetControls(next_ctrl)) {
-            control_failures.fetch_add(1, std::memory_order_relaxed);
-          }
-          const bool applied = src->controls_applied();
-          controls_applied.store(applied, std::memory_order_relaxed);
-          if (out_ctrl_applied) *out_ctrl_applied = applied;
-        } else {
-          stale_snapshot = true;
+    if (src && (!expected_source || src == expected_source) &&
+        src->IsConnected()) {
+      if (src->GetControls() == expected_prev_ctrl) {
+        if (!src->SetControls(next_ctrl)) {
+          control_failures.fetch_add(1, std::memory_order_relaxed);
         }
+        const bool applied = src->controls_applied();
+        controls_applied.store(applied, std::memory_order_relaxed);
+        if (out_ctrl_applied) *out_ctrl_applied = applied;
+      } else {
+        stale_snapshot = true;
       }
     }
     if (stale_snapshot) {
@@ -395,7 +395,7 @@ bool CameraRunner::Start() {
           state_->source_starting.store(
               started && src_to_start->IsStarting(),
               std::memory_order_release);
-        } else if (started) {
+        } else if (started || src_to_start->IsRunning()) {
           detached_started = std::make_shared<SourceHolder>();
           detached_started->source = std::move(src_to_start);
           started = false;
@@ -432,6 +432,23 @@ bool CameraRunner::Start() {
       std::thread([st = state_]() { ControlWorkerLoop(std::move(st)); });
   worker_thread_ = std::thread([st = state_]() { WorkerLoop(std::move(st)); });
   return true;
+}
+
+void CameraRunner::RequestStop() noexcept {
+  auto st = state_;
+  if (!st) return;
+  {
+    std::lock_guard wlk(st->wake_mu);
+    st->stop_requested.store(true, std::memory_order_release);
+  }
+  st->wake_cv.notify_all();
+  st->async_ctrl_enabled.store(false, std::memory_order_release);
+  {
+    std::lock_guard clk(st->ctrl_mu);
+    st->ctrl_stop = true;
+    st->ctrl_pending.reset();
+  }
+  st->ctrl_cv.notify_all();
 }
 
 void CameraRunner::Stop(int timeout_ms) {
@@ -563,12 +580,14 @@ bool CameraRunner::AttachSource(std::unique_ptr<CameraSource> source,
   auto active = state_->BindSourceCallbacks(*source);
 
   const int64_t now_ns = state_->NowNs();
+  state_->started_ns.store(now_ns, std::memory_order_release);
   state_->awaiting_first_frame.store(true, std::memory_order_release);
   state_->last_frame_rx_ns.store(0, std::memory_order_release);
   {
     std::lock_guard rlk(state_->reconnect_mu);
     state_->source_connected_seen = false;
     state_->connect_started_ns = now_ns;
+    state_->recovery_started_ns = 0;
     state_->stalled_state.store(false, std::memory_order_release);
   }
 
@@ -609,7 +628,7 @@ bool CameraRunner::AttachSource(std::unique_ptr<CameraSource> source,
         state_->controls_applied.store(
             src_to_start->controls_applied(),
             std::memory_order_relaxed);
-      } else if (started) {
+      } else if (started || src_to_start->IsRunning()) {
         detached_started = std::make_shared<SourceHolder>();
         detached_started->source = std::move(src_to_start);
         started = false;
@@ -643,8 +662,7 @@ void CameraRunner::DetachSource(int stop_timeout_ms) {
 }
 
 bool CameraRunner::HasSource() const {
-  std::lock_guard slk(state_->source_holder->mu);
-  return state_->source_holder->source != nullptr;
+  return SnapshotSourceForHotPath(*state_->source_holder) != nullptr;
 }
 
 std::shared_ptr<VisionPipeline> CameraRunner::pipeline() const noexcept {
@@ -652,6 +670,14 @@ std::shared_ptr<VisionPipeline> CameraRunner::pipeline() const noexcept {
 }
 
 void CameraRunner::SetEnabled(bool enabled) {
+  const bool prev = state_->enabled.load(std::memory_order_acquire);
+  if (enabled && !prev) {
+    const int64_t now_ns = state_->NowNs();
+    state_->started_ns.store(now_ns, std::memory_order_release);
+    state_->last_frame_rx_ns.store(now_ns, std::memory_order_release);
+    state_->awaiting_first_frame.store(true, std::memory_order_release);
+    state_->stalled_state.store(false, std::memory_order_release);
+  }
   {
     std::lock_guard wlk(state_->wake_mu);
     state_->enabled.store(enabled, std::memory_order_release);
@@ -914,6 +940,28 @@ bool CameraRunner::RunStepOnceImpl(WorkerState& state, int64_t now_ns,
     };
 
     bool connect_timed_out = false;
+    const int64_t max_recovery_grace_ns =
+        std::max(kDefaultMaxRecoveryGraceNs, state.startup_grace_ns);
+    if (is_recovering) {
+      if (state.recovery_started_ns <= 0) {
+        state.recovery_started_ns = now_ns;
+      } else if (now_ns > state.recovery_started_ns &&
+                 (now_ns - state.recovery_started_ns) >=
+                     max_recovery_grace_ns) {
+        // Source wedged in IsRecovering(): cap grace and force clean recreate.
+        is_recovering = false;
+        state.source_recovering.store(false, std::memory_order_release);
+        connect_timed_out = true;
+        state.stalled_state.store(true, std::memory_order_release);
+        state.stalls.fetch_add(1, std::memory_order_relaxed);
+        emit_conn(ConnectionState::kError,
+                  "camera recovery exceeded timeout");
+        src_running = false;
+      }
+    } else {
+      state.recovery_started_ns = 0;
+    }
+
     if (has_src && !state.source_connected_seen && src_running) {
       if (src_connected) {
         on_connected();
@@ -979,9 +1027,9 @@ bool CameraRunner::RunStepOnceImpl(WorkerState& state, int64_t now_ns,
           state.source_connected.exchange(false, std::memory_order_acq_rel);
       std::shared_ptr<SourceHolder> detached_old;
       if (has_src) {
-        if (was_connected) {
+        if (was_connected && !stalled) {
           emit_conn(ConnectionState::kDisconnected, "capture stopped");
-        } else if (!connect_timed_out &&
+        } else if (!was_connected && !connect_timed_out &&
                    state.source_reports.load(std::memory_order_relaxed) ==
                        state.open_reports) {
           emit_conn(ConnectionState::kError, "capture stopped before connecting");
@@ -991,6 +1039,7 @@ bool CameraRunner::RunStepOnceImpl(WorkerState& state, int64_t now_ns,
           detached_old = DetachSourceHolderLocked(*state.source_holder);
         }
         state.source_connected_seen = false;
+        state.recovery_started_ns = 0;
         state.source_starting.store(false, std::memory_order_release);
         state.source_recovering.store(false, std::memory_order_release);
       }
@@ -1077,6 +1126,9 @@ bool CameraRunner::RunStepOnceImpl(WorkerState& state, int64_t now_ns,
       rlk.unlock();
       flush_conn_events();
       const bool started = shared_src->Start() && shared_src->IsRunning();
+      if (refresh_clock_after_stop) {
+        now_ns = std::max(now_ns, state.NowNs());
+      }
       rlk.lock();
 
       bool still_attached = false;
@@ -1100,7 +1152,7 @@ bool CameraRunner::RunStepOnceImpl(WorkerState& state, int64_t now_ns,
               new_src_connected = true;
             }
           }
-        } else if (started) {
+        } else if (started || shared_src->IsRunning()) {
           failed_start_holder = std::make_shared<SourceHolder>();
           failed_start_holder->source = shared_src;
         }
@@ -1108,6 +1160,8 @@ bool CameraRunner::RunStepOnceImpl(WorkerState& state, int64_t now_ns,
       if (!still_attached || !started || failed_start_holder) {
         if (!started && still_attached) {
           state.controls_applied.store(false, std::memory_order_relaxed);
+          state.retry_at_ns = std::max(state.retry_at_ns,
+                                       now_ns + state.retry_delay_ns);
         }
         if (failed_start_holder) {
           rlk.unlock();
@@ -1117,7 +1171,11 @@ bool CameraRunner::RunStepOnceImpl(WorkerState& state, int64_t now_ns,
         return false;
       }
       state.stalled_state.store(false, std::memory_order_release);
+      state.started_ns.store(now_ns, std::memory_order_release);
       state.connect_started_ns = now_ns;
+      if (state.awaiting_first_frame.load(std::memory_order_acquire)) {
+        state.last_frame_rx_ns.store(now_ns, std::memory_order_release);
+      }
       if (new_src_connected) {
         on_connected();
       }
@@ -1352,30 +1410,24 @@ bool CameraRunner::ProcessPendingFrameImpl(WorkerState& state, int64_t now_ns,
 
 bool CameraRunner::IsStarting() const {
   if (state_->source_starting.load(std::memory_order_acquire)) return true;
-  std::lock_guard slk(state_->source_holder->mu);
-  return state_->source_holder->source &&
-         state_->source_holder->source->IsStarting();
+  auto src = SnapshotSourceForHotPath(*state_->source_holder);
+  return src && src->IsStarting();
 }
 
 bool CameraRunner::IsRecovering() const {
   if (state_->source_recovering.load(std::memory_order_acquire)) return true;
-  std::lock_guard slk(state_->source_holder->mu);
-  return state_->source_holder->source &&
-         state_->source_holder->source->IsRecovering();
+  auto src = SnapshotSourceForHotPath(*state_->source_holder);
+  return src && src->IsRecovering();
 }
 
 bool CameraRunner::IsStalled(int64_t now_ns) const {
   if (IsRecovering()) return false;
   if (state_->stalled_state.load(std::memory_order_acquire)) return true;
   if (!state_->enabled.load(std::memory_order_acquire)) return false;
-  bool connected = false;
-  bool is_starting = false;
-  {
-    std::lock_guard slk(state_->source_holder->mu);
-    if (!state_->source_holder->source) return false;
-    connected = state_->source_holder->source->IsConnected();
-    is_starting = state_->source_holder->source->IsStarting();
-  }
+  auto src = SnapshotSourceForHotPath(*state_->source_holder);
+  if (!src) return false;
+  const bool connected = src->IsConnected();
+  const bool is_starting = src->IsStarting();
   if (!connected) return false;
   const int64_t last_rx = state_->last_frame_rx_ns.load(std::memory_order_acquire);
   const int64_t ref_ns =
@@ -1402,19 +1454,23 @@ CameraRunnerStats CameraRunner::GetStats() const {
   s.started_ns = state_->started_ns.load(std::memory_order_acquire);
   s.last_frame_rx_ns = state_->last_frame_rx_ns.load(std::memory_order_acquire);
 
-  uint64_t src_dropped = 0;
-  {
-    std::lock_guard slk(state_->source_holder->mu);
-    src_dropped = CumulativeSourceDropsLocked(*state_->source_holder);
-    if (const auto* src = state_->source_holder->source.get()) {
-      s.running = src->IsRunning();
-      s.connected = src->IsConnected();
-      s.starting = src->IsStarting();
-      s.recovering = src->IsRecovering();
-      s.controls_applied = src->controls_applied();
-      s.fault = src->fault();
-      s.fault_message = src->fault_message();
-    }
+  uint64_t retired_drops = 0;
+  auto src = SnapshotSourceForHotPath(*state_->source_holder, &retired_drops);
+  const uint64_t src_dropped =
+      retired_drops + (src ? src->dropped_frames() : 0ULL);
+  if (src) {
+    s.has_source = true;
+    s.running = src->IsRunning();
+    s.connected = src->IsConnected();
+    s.starting = src->IsStarting();
+    s.recovering = src->IsRecovering();
+    s.controls_applied = src->controls_applied();
+    s.shared_clock = src->shared_clock();
+    s.clock_domain = src->clock_domain();
+    s.negotiated_mode = src->NegotiatedMode();
+    s.device_id = src->device_id();
+    s.fault = src->fault();
+    s.fault_message = src->fault_message();
   }
   s.dropped_frames = state_->mailbox.dropped() + src_dropped;
   {
@@ -1439,11 +1495,10 @@ uint64_t CameraRunner::frames_processed() const noexcept {
 }
 
 uint64_t CameraRunner::dropped_frames() const noexcept {
-  uint64_t src_dropped = 0;
-  {
-    std::lock_guard slk(state_->source_holder->mu);
-    src_dropped = CumulativeSourceDropsLocked(*state_->source_holder);
-  }
+  uint64_t retired_drops = 0;
+  auto src = SnapshotSourceForHotPath(*state_->source_holder, &retired_drops);
+  const uint64_t src_dropped =
+      retired_drops + (src ? src->dropped_frames() : 0ULL);
   return state_->mailbox.dropped() + src_dropped;
 }
 

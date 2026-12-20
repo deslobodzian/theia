@@ -26,6 +26,9 @@ inline constexpr int64_t kDefaultFirstFrameTimeoutNs = 3LL * kNsPerS;
 inline constexpr int64_t kDefaultStartupGraceNs = 5LL * kNsPerS;
 inline constexpr int64_t kDefaultFirstRetryNs = 100LL * kNsPerMs;
 inline constexpr int64_t kDefaultMaxRetryNs = 1LL * kNsPerS;
+// Upper bound on continuous IsRecovering() grace before forcing a teardown so
+// a source wedged in recovering state cannot mask stalls indefinitely.
+inline constexpr int64_t kDefaultMaxRecoveryGraceNs = 15LL * kNsPerS;
 inline constexpr int kDefaultCameraStopTimeoutMs = 4000;
 
 struct CameraRunnerUpdate {
@@ -61,6 +64,11 @@ struct CameraRunnerStats {
   bool recovering{false};
   bool connected{false};
   bool running{false};
+  bool has_source{false};
+  bool shared_clock{true};
+  ClockDomain clock_domain{ClockDomain::kHostMonotonic};
+  CameraMode negotiated_mode{};
+  std::string device_id;
   CameraFault fault{CameraFault::kNone};
   std::string fault_message;
   int64_t started_ns{0};
@@ -130,6 +138,9 @@ class CameraRunner {
 
   // Managed background worker lifecycle.
   bool Start();
+  // Non-blocking signal requesting background worker and RunStepOnce() callers
+  // to stop promptly without waiting on hardware teardown.
+  void RequestStop() noexcept;
   // Stops source & joins worker within `timeout_ms` (< 0 uses
   // config.stop_timeout_ms). Clears all caller callbacks under lock before
   // returning; if a hardware driver wedges inside Stop(), detaches only the
@@ -162,6 +173,33 @@ class CameraRunner {
     auto holder = source_holder();
     std::lock_guard lock(holder->mu);
     return fn(holder->source.get());
+  }
+
+  // Invokes `fn` on a reference-counted snapshot of the attached CameraSource
+  // WITHOUT holding `SourceHolder::mu`, so blocking driver calls (SetMode,
+  // SetControls, Start, Stop) never stall hot-path readers or other threads.
+  template <typename Fn>
+  auto WithSourceSnapshot(Fn&& fn)
+      -> decltype(fn(static_cast<CameraSource*>(nullptr))) {
+    auto holder = source_holder();
+    std::shared_ptr<CameraSource> snap;
+    {
+      std::lock_guard plk(holder->ptr_mu);
+      snap = holder->source;
+    }
+    return fn(snap.get());
+  }
+
+  template <typename Fn>
+  auto WithSourceSnapshot(Fn&& fn) const
+      -> decltype(fn(static_cast<const CameraSource*>(nullptr))) {
+    auto holder = source_holder();
+    std::shared_ptr<CameraSource> snap;
+    {
+      std::lock_guard plk(holder->ptr_mu);
+      snap = holder->source;
+    }
+    return fn(snap.get());
   }
 
   // Runtime configuration & callbacks.

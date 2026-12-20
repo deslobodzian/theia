@@ -1226,14 +1226,30 @@ void RasterizeTriangleHalfRes(const ScreenVert& a, const ScreenVert& b,
                               const ScreenVert& c, int hb_w, int hb_h,
                               const FieldQuad3D& q, uint8_t* hb_gray,
                               float* hb_zbuf) noexcept {
+  if (hb_w <= 0 || hb_h <= 0) return;
+  if (!std::isfinite(a.sx) || !std::isfinite(a.sy) || !std::isfinite(b.sx) ||
+      !std::isfinite(b.sy) || !std::isfinite(c.sx) || !std::isfinite(c.sy)) {
+    return;
+  }
   const float min_xf = std::min({a.sx, b.sx, c.sx});
   const float max_xf = std::max({a.sx, b.sx, c.sx});
   const float min_yf = std::min({a.sy, b.sy, c.sy});
   const float max_yf = std::max({a.sy, b.sy, c.sy});
-  const int x0 = std::max(0, static_cast<int>(std::floor(min_xf)));
-  const int x1 = std::min(hb_w - 1, static_cast<int>(std::ceil(max_xf)));
-  const int y0 = std::max(0, static_cast<int>(std::floor(min_yf)));
-  const int y1 = std::min(hb_h - 1, static_cast<int>(std::ceil(max_yf)));
+  const float max_w_f = static_cast<float>(hb_w - 1);
+  const float max_h_f = static_cast<float>(hb_h - 1);
+  if (max_xf < 0.0f || min_xf > max_w_f || max_yf < 0.0f || min_yf > max_h_f) {
+    return;
+  }
+  // Clamp in float BEFORE static_cast<int> so near-plane projections outside
+  // INT_MAX never invoke float-to-int UB.
+  const int x0 =
+      static_cast<int>(std::clamp(std::floor(min_xf), 0.0f, max_w_f));
+  const int x1 =
+      static_cast<int>(std::clamp(std::ceil(max_xf), 0.0f, max_w_f));
+  const int y0 =
+      static_cast<int>(std::clamp(std::floor(min_yf), 0.0f, max_h_f));
+  const int y1 =
+      static_cast<int>(std::clamp(std::ceil(max_yf), 0.0f, max_h_f));
   if (x0 > x1 || y0 > y1) return;
 
   auto edge = [](float ax, float ay, float bx, float by, float px,

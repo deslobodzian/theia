@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -143,8 +144,42 @@ std::string ResolveV4L2DevicePath(const CameraSourceConfig& cfg) {
         return entry.path().string();
       }
     }
+    // Fail closed when a specific physical USB bus_info was requested and is
+    // no longer present; never fall back to opening a different camera at
+    // `primary` (e.g. /dev/video0 after USB re-enumeration).
+    if (!cfg.usb_port.empty() || wanted_bus.rfind("/dev/", 0) != 0) {
+      return "";
+    }
   }
   return primary;
+}
+
+std::string ReadSysfsUsbVidPid(std::string_view dev_node_name) {
+  auto read_hex4 = [](const std::filesystem::path& p) -> std::string {
+    std::ifstream in(p);
+    std::string raw;
+    if (!in.is_open() || !(in >> raw)) return "";
+    if (raw.size() != 4) return "";
+    for (char& ch : raw) {
+      if (ch >= 'A' && ch <= 'F') ch = static_cast<char>(ch - 'A' + 'a');
+      const bool ok =
+          (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+      if (!ok) return "";
+    }
+    if (raw == "0000") return "";
+    return raw;
+  };
+  const auto base =
+      std::filesystem::path("/sys/class/video4linux") / std::string(dev_node_name) /
+      "device";
+  for (const auto& candidate : {base / "..", base / "../.." }) {
+    const std::string vid = read_hex4(candidate / "idVendor");
+    const std::string pid = read_hex4(candidate / "idProduct");
+    if (!vid.empty() && !pid.empty()) {
+      return "usb:" + vid + ":" + pid;
+    }
+  }
+  return "";
 }
 
 std::vector<uint32_t> RankV4L2Fourccs(int fd, const CameraMode& req_mode) {
@@ -249,7 +284,7 @@ class V4L2CameraSource final : public CameraSource {
   explicit V4L2CameraSource(CameraSourceConfig config)
       : config_(std::move(config)),
         requested_mode_{config_.width, config_.height, config_.fps,
-                        PixelFormat::kGray8},
+                        config_.format},
         negotiated_mode_{requested_mode_},
         requested_controls_(config_.controls),
         actual_controls_(config_.controls) {}
@@ -265,7 +300,14 @@ class V4L2CameraSource final : public CameraSource {
   std::string usb_port() const override { return config_.usb_port; }
 
   std::vector<CameraMode> SupportedModes() const override {
+    {
+      std::lock_guard lock(mutex_);
+      if (!cached_supported_modes_.empty()) {
+        return cached_supported_modes_;
+      }
+    }
     const std::string path = ResolveV4L2DevicePath(config_);
+    if (path.empty()) return {NegotiatedMode()};
     const int fd = ::open(path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return {NegotiatedMode()};
     auto modes = QueryV4L2Modes(fd);
@@ -330,7 +372,7 @@ class V4L2CameraSource final : public CameraSource {
     rb.actual.blur_capped_ae = requested_controls_.blur_capped_ae;
     rb.actual.max_auto_exposure_ms = requested_controls_.max_auto_exposure_ms;
     if (!requested_controls_.auto_exposure) {
-      if (!capabilities_.manual_exposure_supported) {
+      if (!capabilities_.manual_exposure_supported || exp_apply_failed_) {
         rb.exposure_mismatch = true;
       } else {
         const double tol =
@@ -340,9 +382,11 @@ class V4L2CameraSource final : public CameraSource {
             std::abs(actual_controls_.exposure_ms -
                      requested_controls_.exposure_ms) > tol;
       }
+    } else if (exp_apply_failed_) {
+      rb.exposure_mismatch = true;
     }
     if (!requested_controls_.auto_gain) {
-      if (!capabilities_.manual_gain_supported) {
+      if (!capabilities_.manual_gain_supported || gain_apply_failed_) {
         rb.gain_mismatch = true;
       } else {
         rb.gain_mismatch =
@@ -350,6 +394,8 @@ class V4L2CameraSource final : public CameraSource {
             std::abs(actual_controls_.gain - requested_controls_.gain) >
                 kGainReadbackAbsTol;
       }
+    } else if (gain_apply_failed_) {
+      rb.gain_mismatch = true;
     }
     if (rb.exposure_mismatch) {
       rb.warning = "V4L2 exposure readback differs from requested value.";
@@ -523,34 +569,47 @@ class V4L2CameraSource final : public CameraSource {
       gain_ok = false;
     }
 
-    // Readback actual driver values.
+    // Readback actual driver values; fail closed on G_CTRL errors rather than
+    // masking failed transfers with requested values.
     CameraControls actual = req;
+    bool exp_rb_ok = true;
+    bool gain_rb_ok = true;
     v4l2_control rb{};
     rb.id = V4L2_CID_EXPOSURE_AUTO;
     if (Xioctl(fd, VIDIOC_G_CTRL, &rb) == 0) {
       actual.auto_exposure = (rb.value != V4L2_EXPOSURE_MANUAL &&
                               rb.value != V4L2_EXPOSURE_SHUTTER_PRIORITY);
+    } else if (caps.manual_exposure_supported) {
+      exp_rb_ok = false;
     }
     rb = {};
     rb.id = V4L2_CID_EXPOSURE_ABSOLUTE;
     if (Xioctl(fd, VIDIOC_G_CTRL, &rb) == 0) {
       actual.exposure_ms =
           static_cast<double>(rb.value) / kUvcExposureUnitsPerMs;
+    } else if (!req.auto_exposure && caps.manual_exposure_supported) {
+      exp_rb_ok = false;
     }
     rb = {};
     rb.id = V4L2_CID_AUTOGAIN;
     if (Xioctl(fd, VIDIOC_G_CTRL, &rb) == 0) {
       actual.auto_gain = (rb.value != 0);
+    } else if (caps.manual_gain_supported) {
+      gain_rb_ok = false;
     }
     rb = {};
     rb.id = V4L2_CID_GAIN;
     if (Xioctl(fd, VIDIOC_G_CTRL, &rb) == 0) {
       actual.gain = static_cast<double>(rb.value);
+    } else if (!req.auto_gain && caps.manual_gain_supported) {
+      gain_rb_ok = false;
     }
 
     std::lock_guard lock(mutex_);
+    exp_apply_failed_ = (!exp_ok || !exp_rb_ok);
+    gain_apply_failed_ = (!gain_ok || !gain_rb_ok);
     actual_controls_ = actual;
-    return exp_ok && gain_ok;
+    return exp_ok && gain_ok && exp_rb_ok && gain_rb_ok;
   }
 
   void RunLoop() {
@@ -558,6 +617,14 @@ class V4L2CameraSource final : public CameraSource {
       config_.on_thread_start("vision_v4l2_capture");
     }
     const std::string path = ResolveV4L2DevicePath(config_);
+    if (path.empty()) {
+      running_.store(false);
+      SetFault(CameraFault::kBusDropped,
+               "V4L2 device missing for configured USB bus: " +
+                   config_.usb_port);
+      NotifyConn(ConnectionState::kDisconnected, fault_message());
+      return;
+    }
     const int fd = ::open(path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
       const int err = errno;
@@ -635,6 +702,7 @@ class V4L2CameraSource final : public CameraSource {
     }
 
     {
+      auto cached_modes = QueryV4L2Modes(fd);
       std::lock_guard lock(mutex_);
       negotiated_mode_.width = fmt.fmt.pix.width;
       negotiated_mode_.height = fmt.fmt.pix.height;
@@ -642,6 +710,9 @@ class V4L2CameraSource final : public CameraSource {
       negotiated_mode_.format =
           (chosen_fourcc == V4L2_PIX_FMT_YUYV) ? PixelFormat::kYuyv
                                                : PixelFormat::kGray8;
+      if (!cached_modes.empty()) {
+        cached_supported_modes_ = std::move(cached_modes);
+      }
     }
 
     ProbeCapabilities(fd);
@@ -729,7 +800,12 @@ class V4L2CameraSource final : public CameraSource {
     while (running_.load(std::memory_order_acquire)) {
       pollfd pfd{.fd = fd, .events = POLLIN, .revents = 0};
       const int pr = ::poll(&pfd, 1, kV4l2PollTimeoutMs);
-      if (pr <= 0) continue;
+      if (pr < 0) {
+        if (errno == EINTR) continue;
+        SetFault(CameraFault::kBusDropped, "V4L2 poll failed");
+        break;
+      }
+      if (pr == 0) continue;
       if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
         SetFault(CameraFault::kBusDropped, "V4L2 camera disconnected");
         break;
@@ -739,11 +815,9 @@ class V4L2CameraSource final : public CameraSource {
       buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
       buf.memory = V4L2_MEMORY_MMAP;
       if (Xioctl(fd, VIDIOC_DQBUF, &buf) < 0) {
-        if (errno == ENODEV) {
-          SetFault(CameraFault::kBusDropped, "V4L2 camera disconnected");
-          break;
-        }
-        continue;
+        if (errno == EAGAIN || errno == EINTR) continue;
+        SetFault(CameraFault::kBusDropped, "V4L2 camera disconnected or I/O error");
+        break;
       }
 
       if (prev_driver_seq.has_value() && buf.sequence > *prev_driver_seq + 1) {
@@ -754,7 +828,10 @@ class V4L2CameraSource final : public CameraSource {
 
       if (buf.flags & V4L2_BUF_FLAG_ERROR) {
         dropped_.fetch_add(1, std::memory_order_relaxed);
-        Xioctl(fd, VIDIOC_QBUF, &buf);
+        if (Xioctl(fd, VIDIOC_QBUF, &buf) < 0) {
+          SetFault(CameraFault::kBusDropped, "V4L2 QBUF failed after frame error");
+          break;
+        }
         continue;
       }
 
@@ -799,7 +876,8 @@ class V4L2CameraSource final : public CameraSource {
       }
 
       if (cb && buf.index < bufs.size() && bufs[buf.index].start &&
-          bufs[buf.index].start != MAP_FAILED) {
+          bufs[buf.index].start != MAP_FAILED && buf.bytesused > 0 &&
+          buf.bytesused <= bufs[buf.index].length) {
         const auto* raw = static_cast<const uint8_t*>(bufs[buf.index].start);
         FrameMetadata meta;
         meta.camera_id = config_.camera_id;
@@ -819,9 +897,12 @@ class V4L2CameraSource final : public CameraSource {
           // Trim trailing zero padding added by uvcvideo after JPEG EOI.
           while (jpeg_len > 0 && raw[jpeg_len - 1] == 0) --jpeg_len;
           int err = 0;
-          pjpeg_t* pj = pjpeg_create_from_buffer(
-              const_cast<uint8_t*>(raw), static_cast<int>(jpeg_len),
-              PJPEG_MJPEG, &err);
+          pjpeg_t* pj =
+              (jpeg_len > 0)
+                  ? pjpeg_create_from_buffer(const_cast<uint8_t*>(raw),
+                                             static_cast<int>(jpeg_len),
+                                             PJPEG_MJPEG, &err)
+                  : nullptr;
           if (pj && err == 0) {
             image_u8_t* img = pjpeg_to_u8_baseline(pj);
             if (img && img->width == static_cast<int>(meta.width) &&
@@ -847,9 +928,14 @@ class V4L2CameraSource final : public CameraSource {
           meta.stride = fmt.fmt.pix.bytesperline;
           cb(Frame::Borrowed(meta, raw, buf.bytesused));
         }
+      } else if (cb) {
+        dropped_.fetch_add(1, std::memory_order_relaxed);
       }
 
-      Xioctl(fd, VIDIOC_QBUF, &buf);
+      if (Xioctl(fd, VIDIOC_QBUF, &buf) < 0) {
+        SetFault(CameraFault::kBusDropped, "V4L2 QBUF failed");
+        break;
+      }
     }
 
     running_.store(false, std::memory_order_release);
@@ -876,8 +962,11 @@ class V4L2CameraSource final : public CameraSource {
   mutable std::mutex mutex_;
   CameraMode requested_mode_;
   CameraMode negotiated_mode_;
+  std::vector<CameraMode> cached_supported_modes_;
   CameraControls requested_controls_;
   CameraControls actual_controls_;
+  bool exp_apply_failed_{false};
+  bool gain_apply_failed_{false};
   ControlCapabilities capabilities_;
   CameraFault fault_{CameraFault::kNone};
   std::string fault_message_;
@@ -901,15 +990,19 @@ std::vector<CaptureDevice> EnumerateCaptureDevices() {
     const int fd = ::open(entry.path().c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) continue;
     v4l2_capability cap{};
-    if (Xioctl(fd, VIDIOC_QUERYCAP, &cap) == 0 &&
-        (EffectiveV4L2Caps(cap) & V4L2_CAP_VIDEO_CAPTURE) != 0) {
-      CaptureDevice cd;
-      cd.id = entry.path().string();
-      cd.name = reinterpret_cast<const char*>(cap.card);
-      cd.usb_port = reinterpret_cast<const char*>(cap.bus_info);
-      cd.stable_key = cd.usb_port.empty() ? cd.id : cd.usb_port;
-      cd.modes = QueryV4L2Modes(fd);
-      out.push_back(std::move(cd));
+    if (Xioctl(fd, VIDIOC_QUERYCAP, &cap) == 0) {
+      const uint32_t caps = EffectiveV4L2Caps(cap);
+      if ((caps & V4L2_CAP_VIDEO_CAPTURE) != 0 &&
+          (caps & V4L2_CAP_STREAMING) != 0) {
+        CaptureDevice cd;
+        cd.id = entry.path().string();
+        cd.name = reinterpret_cast<const char*>(cap.card);
+        cd.usb_port = reinterpret_cast<const char*>(cap.bus_info);
+        cd.stable_key = cd.usb_port.empty() ? cd.id : cd.usb_port;
+        cd.hardware_id = ReadSysfsUsbVidPid(name);
+        cd.modes = QueryV4L2Modes(fd);
+        out.push_back(std::move(cd));
+      }
     }
     ::close(fd);
   }

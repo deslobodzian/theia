@@ -311,8 +311,14 @@ class AVFoundationCameraSource final : public CameraSource {
   }
 
   std::vector<CameraMode> SupportedModes() const override {
+    {
+      std::lock_guard lock(mutex_);
+      if (!cached_supported_modes_.empty()) {
+        return cached_supported_modes_;
+      }
+    }
     @autoreleasepool {
-      AVCaptureDevice* dev = FindDevice(config_.device_path);
+      AVCaptureDevice* dev = FindDevice(ResolveSearchId());
       return EnumerateDeviceModes(dev);
     }
   }
@@ -394,7 +400,8 @@ class AVFoundationCameraSource final : public CameraSource {
     rb.actual.max_auto_exposure_ms = requested_controls_.max_auto_exposure_ms;
 
     if (!requested_controls_.auto_exposure) {
-      if (!capabilities_.manual_exposure_supported) {
+      if (!capabilities_.manual_exposure_supported ||
+          uvc_exposure_apply_failed_) {
         rb.exposure_mismatch = true;
       } else {
         const double tol =
@@ -404,9 +411,11 @@ class AVFoundationCameraSource final : public CameraSource {
             (std::abs(actual_controls_.exposure_ms -
                       requested_controls_.exposure_ms) > tol);
       }
+    } else if (uvc_exposure_apply_failed_) {
+      rb.exposure_mismatch = true;
     }
     if (!requested_controls_.auto_gain) {
-      if (!capabilities_.manual_gain_supported) {
+      if (!capabilities_.manual_gain_supported || uvc_gain_apply_failed_) {
         rb.gain_mismatch = true;
       } else {
         rb.gain_mismatch =
@@ -417,6 +426,8 @@ class AVFoundationCameraSource final : public CameraSource {
     } else if (capabilities_.manual_gain_supported &&
                !actual_controls_.auto_gain) {
       // UVC PU Gain has no independent auto-gain; manual gain remains active.
+      rb.gain_mismatch = true;
+    } else if (uvc_gain_apply_failed_) {
       rb.gain_mismatch = true;
     }
 
@@ -466,28 +477,32 @@ class AVFoundationCameraSource final : public CameraSource {
   }
 
   bool Start() override {
-    if (running_.exchange(true)) return true;
-    want_running_.store(true, std::memory_order_release);
-    RegisterHotplugObserver();
-    bool ok = false;
     std::optional<PendingConnEvent> conn_event;
+    bool ok = false;
     {
-      starting_.store(true, std::memory_order_release);
-      struct StartingResetGuard {
-        std::atomic<bool>& flag;
-        ~StartingResetGuard() { flag.store(false, std::memory_order_release); }
-      } guard{starting_};
-      std::lock_guard life_lock(lifecycle_mu_);
-      ok = StartSessionOnceLocked(&conn_event);
-    }
-    if (ok || fault() == CameraFault::kBusDropped) {
-      // Keep supervisor thread running for both stall watchdog (silent USB
-      // freeze/bounce recovery) and bus-drop auto-reconnect.
-      StartMonitorThread();
-    } else {
-      want_running_.store(false, std::memory_order_release);
-      running_.store(false, std::memory_order_release);
-      UnregisterHotplugObserver();
+      std::lock_guard ss_lock(start_stop_mu_);
+      if (running_.exchange(true, std::memory_order_acq_rel)) return true;
+      want_running_.store(true, std::memory_order_release);
+      hotplug_notified_.store(false, std::memory_order_release);
+      RegisterHotplugObserver();
+      {
+        starting_.store(true, std::memory_order_release);
+        struct StartingResetGuard {
+          std::atomic<bool>& flag;
+          ~StartingResetGuard() { flag.store(false, std::memory_order_release); }
+        } guard{starting_};
+        std::lock_guard life_lock(lifecycle_mu_);
+        ok = StartSessionOnceLocked(&conn_event);
+      }
+      if (ok || fault() == CameraFault::kBusDropped) {
+        // Keep supervisor thread running for both stall watchdog (silent USB
+        // freeze/bounce recovery) and bus-drop auto-reconnect.
+        StartMonitorThread();
+      } else {
+        want_running_.store(false, std::memory_order_release);
+        running_.store(false, std::memory_order_release);
+        UnregisterHotplugObserver();
+      }
     }
     if (conn_event.has_value()) {
       NotifyConn(conn_event->state, conn_event->message);
@@ -496,21 +511,27 @@ class AVFoundationCameraSource final : public CameraSource {
   }
 
   void Stop() override {
-    want_running_.store(false, std::memory_order_release);
+    bool did_stop = false;
     {
-      std::lock_guard lk(monitor_mu_);
-      monitor_cv_.notify_all();
+      std::lock_guard ss_lock(start_stop_mu_);
+      want_running_.store(false, std::memory_order_release);
+      {
+        std::lock_guard lk(monitor_mu_);
+        monitor_cv_.notify_all();
+      }
+      if (monitor_thread_.joinable()) {
+        monitor_thread_.join();
+      }
+      UnregisterHotplugObserver();
+      did_stop = running_.exchange(false, std::memory_order_acq_rel);
+      {
+        std::lock_guard life_lock(lifecycle_mu_);
+        TeardownSessionLocked();
+      }
     }
-    if (monitor_thread_.joinable()) {
-      monitor_thread_.join();
+    if (did_stop) {
+      NotifyConn(ConnectionState::kDisconnected, "AVFoundation camera stopped");
     }
-    UnregisterHotplugObserver();
-    if (!running_.exchange(false)) return;
-    {
-      std::lock_guard life_lock(lifecycle_mu_);
-      TeardownSessionLocked();
-    }
-    NotifyConn(ConnectionState::kDisconnected, "AVFoundation camera stopped");
   }
 
   bool IsRunning() const override {
@@ -595,6 +616,12 @@ class AVFoundationCameraSource final : public CameraSource {
       dropped_.fetch_add(1, std::memory_order_relaxed);
       return;
     }
+    struct PixelBufferUnlockGuard {
+      CVImageBufferRef buf;
+      ~PixelBufferUnlockGuard() {
+        CVPixelBufferUnlockBaseAddress(buf, kCVPixelBufferLock_ReadOnly);
+      }
+    } unlock_guard{img_buf};
 
     size_t w = 0;
     size_t h = 0;
@@ -694,16 +721,24 @@ class AVFoundationCameraSource final : public CameraSource {
     } else {
       dropped_.fetch_add(1, std::memory_order_relaxed);
     }
-    CVPixelBufferUnlockBaseAddress(img_buf, kCVPixelBufferLock_ReadOnly);
   }
 
   void OnDropped() { dropped_.fetch_add(1, std::memory_order_relaxed); }
 
-  void OnDeviceDisconnected() {
+  // Updates internal state under session_guard_->mu and snapshots the user
+  // callback + event message so the caller invokes the callback AFTER
+  // releasing session_guard_->mu (avoiding AB-BA deadlock with Stop/SetMode).
+  void PrepareDeviceDisconnected(ConnectionCallback* cb_out,
+                                 std::string* msg_out) {
     connected_.store(false, std::memory_order_release);
-    SetFault(CameraFault::kBusDropped,
-             std::string(CameraFaultDescription(CameraFault::kBusDropped)));
-    NotifyConn(ConnectionState::kDisconnected, fault_message());
+    const std::string desc(CameraFaultDescription(CameraFault::kBusDropped));
+    {
+      std::lock_guard lock(mutex_);
+      fault_ = CameraFault::kBusDropped;
+      fault_message_ = desc;
+      if (cb_out) *cb_out = conn_cb_;
+    }
+    if (msg_out) *msg_out = desc;
     if (want_running_.load(std::memory_order_acquire)) {
       std::lock_guard lk(monitor_mu_);
       monitor_cv_.notify_all();
@@ -713,19 +748,29 @@ class AVFoundationCameraSource final : public CameraSource {
   void OnDeviceConnectedNotification() {
     if (want_running_.load(std::memory_order_acquire) &&
         !connected_.load(std::memory_order_acquire)) {
+      hotplug_notified_.store(true, std::memory_order_release);
       std::lock_guard lk(monitor_mu_);
       monitor_cv_.notify_all();
     }
   }
 
-  void OnSessionRuntimeError(NSError* err) {
+  void PrepareSessionRuntimeError(NSError* err, ConnectionCallback* cb_out,
+                                  std::string* msg_out) {
     connected_.store(false, std::memory_order_release);
     const CameraFault f = ClassifyAVFError(err);
+    const char* err_utf8 =
+        (err && err.localizedDescription) ? err.localizedDescription.UTF8String
+                                          : nullptr;
     const std::string msg =
-        err ? std::string(err.localizedDescription.UTF8String)
-            : std::string(CameraFaultDescription(f));
-    SetFault(f, msg);
-    NotifyConn(ConnectionState::kError, msg);
+        err_utf8 ? std::string(err_utf8)
+                 : std::string(CameraFaultDescription(f));
+    {
+      std::lock_guard lock(mutex_);
+      fault_ = f;
+      fault_message_ = msg;
+      if (cb_out) *cb_out = conn_cb_;
+    }
+    if (msg_out) *msg_out = msg;
     if (want_running_.load(std::memory_order_acquire)) {
       std::lock_guard lk(monitor_mu_);
       monitor_cv_.notify_all();
@@ -776,12 +821,12 @@ class AVFoundationCameraSource final : public CameraSource {
         }
       }
 
-      // 2. Locate device by stable uniqueID or fallback.
-      AVCaptureDevice* dev = FindDevice(config_.device_path);
+      // 2. Locate device by pinned resolved uniqueID (once seen) or configured ID.
+      const std::string search_id = ResolveSearchId();
+      AVCaptureDevice* dev = FindDevice(search_id);
       if (!dev || !dev.connected) {
         SetFault(CameraFault::kBusDropped,
-                 "Camera not found (unplugged or bus dropped): " +
-                     config_.device_path);
+                 "Camera not found (unplugged or bus dropped): " + search_id);
         record_conn(ConnectionState::kDisconnected, fault_message());
         return false;
       }
@@ -795,12 +840,33 @@ class AVFoundationCameraSource final : public CameraSource {
       }
 
       const std::string uid = dev.uniqueID ? dev.uniqueID.UTF8String : "";
+      auto modes_snap = EnumerateDeviceModes(dev);
       {
         std::lock_guard lock(mutex_);
         device_ = dev;
         if (!uid.empty()) resolved_stable_key_ = uid;
         resolved_usb_port_ = DeriveUsbPortLabel(dev);
+        if (!modes_snap.empty()) cached_supported_modes_ = std::move(modes_snap);
       }
+
+      // Ensure UVC handle and device reference are never leaked on any partial
+      // open failure below.
+      bool session_committed = false;
+      struct PartialOpenCleanupGuard {
+        AVFoundationCameraSource* self;
+        bool& committed;
+        ~PartialOpenCleanupGuard() {
+          if (committed) return;
+          {
+            std::lock_guard lock(self->mutex_);
+            self->device_ = nil;
+          }
+          {
+            std::lock_guard uvc_lock(self->uvc_mu_);
+            self->uvc_.Close();
+          }
+        }
+      } cleanup_guard{this, session_committed};
 
       // Probe direct IOKit UVC CT/PU controls ONCE when opening the camera
       // (strictly guarded by UVC descriptor bmControls so zero unsupported EP0
@@ -818,9 +884,12 @@ class AVFoundationCameraSource final : public CameraSource {
           [AVCaptureDeviceInput deviceInputWithDevice:dev error:&err];
       if (!input || err) {
         const CameraFault classified = ClassifyAVFError(err);
+        const char* err_utf8 =
+            (err && err.localizedDescription) ? err.localizedDescription.UTF8String
+                                              : nullptr;
         const std::string detail =
-            err ? std::string(err.localizedDescription.UTF8String)
-                : std::string(CameraFaultDescription(classified));
+            err_utf8 ? std::string(err_utf8)
+                     : std::string(CameraFaultDescription(classified));
         SetFault(classified, detail);
         record_conn(ConnectionState::kError, detail);
         return false;
@@ -855,7 +924,9 @@ class AVFoundationCameraSource final : public CameraSource {
       };
 
       dispatch_queue_attr_t qattr = dispatch_queue_attr_make_with_qos_class(
-          DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+          dispatch_queue_attr_make_with_autorelease_frequency(
+              DISPATCH_QUEUE_SERIAL, DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM),
+          QOS_CLASS_USER_INTERACTIVE, 0);
       queue_ = dispatch_queue_create("vision.avfoundation.capture", qattr);
       dispatch_queue_set_specific(queue_, &kCaptureQueueSpecificKey,
                                   (__bridge void*)queue_, nullptr);
@@ -900,6 +971,19 @@ class AVFoundationCameraSource final : public CameraSource {
       connected_.store(true, std::memory_order_release);
       [session_ startRunning];
 
+      // Verify startRunning actually succeeded and no synchronous runtime error
+      // or USB disconnect cleared connected_ during startRunning.
+      if (!session_.running || !connected_.load(std::memory_order_acquire)) {
+        const bool had_fault = (fault() != CameraFault::kNone);
+        TeardownSessionLocked();
+        if (!had_fault) {
+          SetFault(CameraFault::kBusDropped,
+                   "AVFoundation capture session failed to start running");
+        }
+        record_conn(ConnectionState::kError, fault_message());
+        return false;
+      }
+
       // On macOS, commitConfiguration / startRunning under default
       // sessionPreset=High (and UVCAssistant STREAMON) can snap activeFormat
       // or activeVideoMinFrameDuration back to the format default (e.g.
@@ -923,6 +1007,7 @@ class AVFoundationCameraSource final : public CameraSource {
       // cameras reset exposure registers on STREAMON / VS_COMMIT).
       ApplyControls(dev, req_ctrls);
 
+      session_committed = true;
       SetFault(CameraFault::kNone, "");
       record_conn(ConnectionState::kConnected,
                   "AVFoundation camera streaming");
@@ -1020,16 +1105,20 @@ class AVFoundationCameraSource final : public CameraSource {
         }
 
         // Disconnected or stalled: tear down stale AVCaptureSession, wait
-        // bounded backoff, and reopen cleanly.
+        // bounded backoff (interruptible immediately by USB hotplug connect),
+        // and reopen cleanly while marking reconfiguring_ so outer hotplug
+        // loops do not fight in-flight recovery.
         bool skip_reconnect = false;
         std::optional<PendingConnEvent> stall_event;
         {
           std::lock_guard life_lock(lifecycle_mu_);
-          if (reconfiguring_.load(std::memory_order_acquire) ||
+          if (!want_running_.load(std::memory_order_acquire) ||
+              reconfiguring_.load(std::memory_order_acquire) ||
               (connected_.load(std::memory_order_acquire) &&
                !CheckStreamStalled(&stall_event))) {
             skip_reconnect = true;
           } else {
+            reconfiguring_.store(true, std::memory_order_release);
             TeardownSessionLocked();
           }
         }
@@ -1037,26 +1126,45 @@ class AVFoundationCameraSource final : public CameraSource {
           NotifyConn(stall_event->state, stall_event->message);
         }
         if (skip_reconnect) continue;
+
+        struct ReconfigResetGuard {
+          std::atomic<bool>& flag;
+          ~ReconfigResetGuard() { flag.store(false, std::memory_order_release); }
+        } reconfig_guard{reconfiguring_};
+
         {
           std::unique_lock ul(monitor_mu_);
           monitor_cv_.wait_for(
               ul, std::chrono::milliseconds(backoff_ms), [this]() {
-                return !want_running_.load(std::memory_order_acquire);
+                return !want_running_.load(std::memory_order_acquire) ||
+                       hotplug_notified_.load(std::memory_order_acquire);
               });
+          hotplug_notified_.store(false, std::memory_order_release);
         }
         if (!want_running_.load(std::memory_order_acquire)) break;
 
         bool reopened = false;
+        bool aborted_stop = false;
         std::optional<PendingConnEvent> reopen_event;
         {
           std::lock_guard life_lock(lifecycle_mu_);
-          reopened = StartSessionOnceLocked(&reopen_event);
+          if (!want_running_.load(std::memory_order_acquire)) {
+            aborted_stop = true;
+          } else {
+            reopened = StartSessionOnceLocked(&reopen_event);
+          }
         }
+        if (aborted_stop) break;
         if (reopen_event.has_value()) {
           NotifyConn(reopen_event->state, reopen_event->message);
         }
         if (reopened) {
           backoff_ms = kReconnectInitialBackoffMs;
+        } else if (fault() == CameraFault::kPermissionDenied) {
+          // Permanent macOS TCC denial: stop retrying until user grants access.
+          want_running_.store(false, std::memory_order_release);
+          running_.store(false, std::memory_order_release);
+          break;
         } else {
           backoff_ms = std::min(backoff_ms * 2, kReconnectMaxBackoffMs);
         }
@@ -1067,6 +1175,7 @@ class AVFoundationCameraSource final : public CameraSource {
   // Detects silent USB freezes or quick USB bounces where AVFoundation does not
   // fire AVCaptureDeviceWasDisconnectedNotification.
   bool CheckStreamStalled(std::optional<PendingConnEvent>* conn_event_out) {
+    @autoreleasepool {
     const int64_t now_ns = steady_now_ns();
     const int64_t last_f = last_frame_ns_.load(std::memory_order_acquire);
     const int64_t start_t = session_start_ns_.load(std::memory_order_acquire);
@@ -1116,6 +1225,7 @@ class AVFoundationCameraSource final : public CameraSource {
           PendingConnEvent{ConnectionState::kDisconnected, std::move(reason)};
     }
     return true;
+    }
   }
 
   static CameraMode ReadNegotiatedModeFromDevice(AVCaptureDevice* dev,
@@ -1224,6 +1334,7 @@ class AVFoundationCameraSource final : public CameraSource {
     bool uvc_used = false;
     bool exp_ok = true;
     bool gain_ok = true;
+    bool readback_ok = true;
     CameraControls readback = controls;
 
     bool manual_gain_supported = false;
@@ -1246,7 +1357,7 @@ class AVFoundationCameraSource final : public CameraSource {
         }
         if (manual_gain_supported) {
           gain_ok = uvc_.SetGain(controls.gain, controls.auto_gain);
-          uvc_.ReadActualControls(&readback);
+          readback_ok = uvc_.ReadActualControls(&readback);
           if (controls.auto_gain && !gain_ok) {
             readback.auto_gain = false;
           }
@@ -1254,7 +1365,7 @@ class AVFoundationCameraSource final : public CameraSource {
           // Exposure-only UVC camera: auto_gain=true is the native state;
           // manual gain requests fail closed.
           gain_ok = controls.auto_gain;
-          uvc_.ReadActualControls(&readback);
+          readback_ok = uvc_.ReadActualControls(&readback);
           readback.auto_gain = true;
           readback.gain = 0.0;
         }
@@ -1279,7 +1390,13 @@ class AVFoundationCameraSource final : public CameraSource {
 
     std::lock_guard lock(mutex_);
     if (uvc_used) {
-      actual_controls_ = readback;
+      uvc_exposure_apply_failed_ =
+          (!exp_ok || (!readback_ok && capabilities_.manual_exposure_supported));
+      uvc_gain_apply_failed_ =
+          (!gain_ok || (!readback_ok && capabilities_.manual_gain_supported));
+      if (readback_ok) {
+        actual_controls_ = readback;
+      }
       if (!capabilities_.manual_gain_supported) {
         actual_controls_.auto_gain = true;
         actual_controls_.gain = 0.0;
@@ -1287,8 +1404,10 @@ class AVFoundationCameraSource final : public CameraSource {
       if (!capabilities_.manual_exposure_supported) {
         actual_controls_.auto_exposure = true;
       }
-      return exp_ok && gain_ok;
+      return exp_ok && gain_ok && readback_ok;
     } else {
+      uvc_exposure_apply_failed_ = false;
+      uvc_gain_apply_failed_ = false;
       actual_controls_ = requested_controls_;
       if (!capabilities_.manual_exposure_supported) {
         actual_controls_.auto_exposure = true;
@@ -1361,9 +1480,17 @@ class AVFoundationCameraSource final : public CameraSource {
                                       object:dev
                                        queue:nil
                                   usingBlock:^(NSNotification*) {
-                                    std::lock_guard lk(guard->mu);
-                                    if (guard->owner) {
-                                      guard->owner->OnDeviceDisconnected();
+                                    ConnectionCallback cb;
+                                    std::string msg;
+                                    {
+                                      std::lock_guard lk(guard->mu);
+                                      if (guard->owner) {
+                                        guard->owner->PrepareDeviceDisconnected(
+                                            &cb, &msg);
+                                      }
+                                    }
+                                    if (cb) {
+                                      cb(ConnectionState::kDisconnected, msg);
                                     }
                                   }];
     runtime_err_obs_ = [nc addObserverForName:AVCaptureSessionRuntimeErrorNotification
@@ -1371,9 +1498,17 @@ class AVFoundationCameraSource final : public CameraSource {
                                         queue:nil
                                    usingBlock:^(NSNotification* note) {
                                      NSError* e = note.userInfo[AVCaptureSessionErrorKey];
-                                     std::lock_guard lk(guard->mu);
-                                     if (guard->owner) {
-                                       guard->owner->OnSessionRuntimeError(e);
+                                     ConnectionCallback cb;
+                                     std::string msg;
+                                     {
+                                       std::lock_guard lk(guard->mu);
+                                       if (guard->owner) {
+                                         guard->owner->PrepareSessionRuntimeError(
+                                             e, &cb, &msg);
+                                       }
+                                     }
+                                     if (cb) {
+                                       cb(ConnectionState::kError, msg);
                                      }
                                    }];
   }
@@ -1399,6 +1534,12 @@ class AVFoundationCameraSource final : public CameraSource {
     std::lock_guard lock(mutex_);
     fault_ = f;
     fault_message_ = std::move(msg);
+  }
+
+  std::string ResolveSearchId() const {
+    std::lock_guard lock(mutex_);
+    if (!resolved_stable_key_.empty()) return resolved_stable_key_;
+    return config_.device_path;
   }
 
   static AVCaptureDevice* FindDevice(const std::string& id) {
@@ -1432,12 +1573,16 @@ class AVFoundationCameraSource final : public CameraSource {
   }
 
   CameraSourceConfig config_;
+  std::mutex start_stop_mu_;
   mutable std::mutex mutex_;
   std::mutex lifecycle_mu_;
   CameraMode requested_mode_;
   CameraMode negotiated_mode_;
+  std::vector<CameraMode> cached_supported_modes_;
   CameraControls requested_controls_;
   CameraControls actual_controls_;
+  bool uvc_exposure_apply_failed_{false};
+  bool uvc_gain_apply_failed_{false};
   ControlCapabilities capabilities_;
   CameraFault fault_{CameraFault::kNone};
   std::string fault_message_;
@@ -1466,6 +1611,7 @@ class AVFoundationCameraSource final : public CameraSource {
   std::atomic<bool> connected_{false};
   std::atomic<bool> reconfiguring_{false};
   std::atomic<bool> starting_{false};
+  std::atomic<bool> hotplug_notified_{false};
   std::atomic<bool> capture_thread_init_done_{false};
   std::atomic<uint64_t> dropped_{0};
   std::atomic<int64_t> session_start_ns_{0};
@@ -1523,9 +1669,11 @@ std::unique_ptr<CameraSource> CreatePlatformCameraSource(
            fromConnection:(AVCaptureConnection*)connection {
   (void)output;
   (void)connection;
-  if (self.owner) {
-    static_cast<vision::AVFoundationCameraSource*>(self.owner)
-        ->OnSampleBuffer(sampleBuffer);
+  @autoreleasepool {
+    if (self.owner) {
+      static_cast<vision::AVFoundationCameraSource*>(self.owner)
+          ->OnSampleBuffer(sampleBuffer);
+    }
   }
 }
 
@@ -1535,8 +1683,10 @@ std::unique_ptr<CameraSource> CreatePlatformCameraSource(
   (void)output;
   (void)sampleBuffer;
   (void)connection;
-  if (self.owner) {
-    static_cast<vision::AVFoundationCameraSource*>(self.owner)->OnDropped();
+  @autoreleasepool {
+    if (self.owner) {
+      static_cast<vision::AVFoundationCameraSource*>(self.owner)->OnDropped();
+    }
   }
 }
 @end

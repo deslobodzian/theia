@@ -25,11 +25,23 @@ inline constexpr double kQuarantineEwmaAlpha = 0.25;
 inline constexpr double kQuarantineGyroGoodTolDeg = 2.0;
 inline constexpr double kQuarantineGyroBadTolDeg = 6.0;
 
+// Maximum uncompensated inter-camera capture spread (ms) allowed before
+// failing closed on quarantine evaluation during potential robot motion
+// (at 4 m/s, 25 ms produces <= 0.10 m < 0.15 m residual threshold).
+inline constexpr double kQuarantineMaxUncompensatedSpreadMs = 25.0;
+
 struct QuarantineCameraSample {
   std::string stable_key;
   Pose2d pose_2d{};
   uint64_t sequence_number{0};
   bool valid{false};
+  int64_t capture_time_ns{0};
+  // Optional field-aligned robot gyro yaw interpolated at THIS camera's own
+  // capture_time_ns (eliminates rotational lag error in 2-camera tie-breaking).
+  std::optional<double> aligned_gyro_yaw_rad{std::nullopt};
+  // True when pose_2d has already been SE(2) motion-compensated to a common
+  // reference timestamp using chassis velocity + gyro history.
+  bool motion_compensated{false};
 };
 
 struct CameraQuarantineState {
@@ -70,6 +82,11 @@ class CameraQuarantineMonitor {
   // Clears a latched quarantine and resets streak counters for `stable_key`.
   // Returns true if `stable_key` was previously quarantined.
   bool Clear(const std::string& stable_key);
+
+  // Resets non-quarantined bad-frame streak and sequence watermark for
+  // `stable_key` (e.g. across USB drop/reconnect where sequence numbers restart
+  // at 1) WITHOUT clearing an already-latched quarantine.
+  void ResetStreak(const std::string& stable_key);
 
   // Erases all tracking state for a removed or replaced camera slot.
   void Remove(const std::string& stable_key);

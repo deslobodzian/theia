@@ -251,6 +251,8 @@ CameraMode SyntheticCameraSource::NegotiatedMode() const {
 
 bool SyntheticCameraSource::SetMode(const CameraMode& mode) {
   if (mode.width == 0 || mode.height == 0 ||
+      mode.width > kMaxFrameDimensionPx || mode.height > kMaxFrameDimensionPx ||
+      !std::isfinite(mode.fps) || mode.fps <= 0.0 ||
       !IsSupportedSyntheticFormat(mode.format)) {
     return false;
   }
@@ -344,38 +346,54 @@ void SyntheticCameraSource::SetConnectionCallback(ConnectionCallback callback) {
 }
 
 bool SyntheticCameraSource::Start() {
-  if (running_.exchange(true)) return true;
-  CameraFault current_fault = CameraFault::kNone;
-  std::string msg;
+  bool notify_connected = false;
+  ConnectionState notify_state = ConnectionState::kConnected;
+  std::string notify_msg;
   {
-    std::lock_guard lock(mutex_);
-    current_fault = fault_.os_fault;
-    msg = fault_.fault_message.empty()
-              ? std::string(CameraFaultDescription(current_fault))
-              : fault_.fault_message;
+    std::lock_guard life_lock(lifecycle_mu_);
+    if (running_.exchange(true, std::memory_order_acq_rel)) return true;
+    if (thread_.joinable()) thread_.join();
+    CameraFault current_fault = CameraFault::kNone;
+    {
+      std::lock_guard lock(mutex_);
+      current_fault = fault_.os_fault;
+      notify_msg = fault_.fault_message.empty()
+                       ? std::string(CameraFaultDescription(current_fault))
+                       : fault_.fault_message;
+    }
+    if (current_fault == CameraFault::kNone) {
+      connected_.store(true, std::memory_order_release);
+      notify_connected = true;
+      notify_state = ConnectionState::kConnected;
+      notify_msg = "synthetic source started";
+    } else {
+      connected_.store(false, std::memory_order_release);
+      notify_connected = true;
+      notify_state = (current_fault == CameraFault::kBusDropped)
+                         ? ConnectionState::kDisconnected
+                         : ConnectionState::kError;
+    }
+    thread_ = std::thread([this]() { RunLoop(); });
   }
-  if (current_fault == CameraFault::kNone) {
-    connected_.store(true, std::memory_order_release);
-    NotifyConn(ConnectionState::kConnected, "synthetic source started");
-  } else {
-    connected_.store(false, std::memory_order_release);
-    NotifyConn(current_fault == CameraFault::kBusDropped
-                   ? ConnectionState::kDisconnected
-                   : ConnectionState::kError,
-               msg);
+  if (notify_connected) {
+    NotifyConn(notify_state, notify_msg);
   }
-  thread_ = std::thread([this]() { RunLoop(); });
   return true;
 }
 
 void SyntheticCameraSource::Stop() {
+  bool was_running = false;
   {
-    std::lock_guard lock(mutex_);
-    if (!running_.exchange(false)) return;
+    std::lock_guard life_lock(lifecycle_mu_);
+    {
+      std::lock_guard lock(mutex_);
+      was_running = running_.exchange(false, std::memory_order_acq_rel);
+    }
+    if (!was_running) return;
+    stop_cv_.notify_all();
+    if (thread_.joinable()) thread_.join();
+    connected_.store(false, std::memory_order_release);
   }
-  stop_cv_.notify_all();
-  if (thread_.joinable()) thread_.join();
-  connected_.store(false, std::memory_order_release);
   NotifyConn(ConnectionState::kDisconnected, "synthetic source stopped");
 }
 
