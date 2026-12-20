@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -43,7 +44,9 @@ struct SegmentFileSink {
     std::lock_guard lock(mu);
     if (!file) return true;
     const bool flush_ok = (std::fflush(file) == 0);
-    const bool sync_ok = (::fsync(::fileno(file)) == 0);
+    const int fd = ::fileno(file);
+    const bool sync_ok =
+        flush_ok && ((::fcntl(fd, F_FULLFSYNC) == 0) || (::fsync(fd) == 0));
     const bool close_ok = (std::fclose(file) == 0);
     file = nullptr;
     return flush_ok && sync_ok && close_ok;
@@ -84,10 +87,16 @@ struct SegmentFileSink {
       sink->write_failed.store(true, std::memory_order_release);
       return;
     }
-    // Sync initialization segment (ftyp+moov) immediately so the track header
-    // is durable on disk from the very first fragment.
+    // Sync initialization segment (ftyp+moov) with F_FULLFSYNC and each
+    // completed media fragment with fsync so every finished fragment survives
+    // sudden robot power loss.
+    const int fd = ::fileno(sink->file);
     if (segmentType == AVAssetSegmentTypeInitialization) {
-      (void)::fsync(::fileno(sink->file));
+      if (::fcntl(fd, F_FULLFSYNC) != 0) {
+        (void)::fsync(fd);
+      }
+    } else {
+      (void)::fsync(fd);
     }
     sink->bytes_written.fetch_add(wrote, std::memory_order_relaxed);
     sink->segments_written.fetch_add(1, std::memory_order_relaxed);
@@ -278,6 +287,10 @@ class MacOsVideoTrackWriter final : public VideoTrackWriter {
         if (error) *error = "failed to open output MP4: " + path.string();
         return false;
       }
+      auto unlink_partial = [&path]() noexcept {
+        std::error_code rm_ec;
+        std::filesystem::remove(path, rm_ec);
+      };
 
       // Use CMAF-compliant segmented fMP4 output via AVAssetWriterDelegate so
       // an initialization segment (ftyp+moov) and independent moof+mdat
@@ -288,6 +301,7 @@ class MacOsVideoTrackWriter final : public VideoTrackWriter {
           [[AVAssetWriter alloc] initWithContentType:UTTypeMPEG4Movie];
       if (!writer) {
         std::fclose(out_file);
+        unlink_partial();
         if (error) *error = "AVAssetWriter initWithContentType failed";
         return false;
       }
@@ -324,6 +338,7 @@ class MacOsVideoTrackWriter final : public VideoTrackWriter {
                              forMediaType:AVMediaTypeVideo]) {
         writer.delegate = nil;
         (void)sink->Close();
+        unlink_partial();
         if (error) {
           *error = "AVAssetWriter rejected H.264 output settings";
         }
@@ -337,6 +352,7 @@ class MacOsVideoTrackWriter final : public VideoTrackWriter {
       if (![writer canAddInput:input]) {
         writer.delegate = nil;
         (void)sink->Close();
+        unlink_partial();
         if (error) *error = "AVAssetWriter cannot add video input";
         return false;
       }
@@ -355,6 +371,7 @@ class MacOsVideoTrackWriter final : public VideoTrackWriter {
 
       if (![writer startWriting]) {
         (void)sink->Close();
+        unlink_partial();
         if (error) {
           *error = "AVAssetWriter startWriting failed: " +
                    NsErrorMessage(writer.error, "unknown error");

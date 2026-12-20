@@ -87,6 +87,42 @@ bool WriteAllFd(int fd, const char* data, size_t len) noexcept {
   return true;
 }
 
+bool FsyncFdDurable(int fd) noexcept {
+  if (fd < 0) return false;
+#if defined(__APPLE__)
+  if (::fcntl(fd, F_FULLFSYNC) == 0) return true;
+#endif
+  return ::fsync(fd) == 0;
+}
+
+void FsyncDirectoryBestEffort(const std::filesystem::path& dir) noexcept {
+  const int dir_fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dir_fd < 0) return;
+  (void)FsyncFdDurable(dir_fd);
+  (void)::close(dir_fd);
+}
+
+// Appends a complete JSONL line to `file` safely: if fwrite() or fflush()
+// fails (e.g. ENOSPC), rolls the file back to its pre-write offset via
+// ftruncate() so subsequent writes never glue onto a torn partial JSON line.
+bool WriteJsonlLineSafe(FILE* file, std::string_view line, bool flush_now,
+                        int* errno_out = nullptr) noexcept {
+  if (!file) return false;
+  const off_t prev_pos = ::ftello(file);
+  const bool wrote = (std::fwrite(line.data(), 1, line.size(), file) == line.size());
+  const bool flushed = wrote && (!flush_now || std::fflush(file) == 0);
+  if (wrote && flushed) return true;
+  const int saved_errno = errno;
+  if (errno_out) *errno_out = saved_errno;
+  if (prev_pos >= 0) {
+    (void)std::fflush(file);
+    (void)::ftruncate(::fileno(file), prev_pos);
+    (void)::fseeko(file, prev_pos, SEEK_SET);
+    std::clearerr(file);
+  }
+  return false;
+}
+
 bool ValidateSettings(const MatchRecordingSettings& s, std::string* error) {
   MatchRecordingSettings parsed;
   return MatchRecordingSettingsFromJson(s.ToJson(), &parsed, error);
@@ -586,6 +622,7 @@ MatchVideoRecorder::MatchVideoRecorder(Options options)
                           ? std::move(options.writer_factory)
                           : VideoTrackWriterFactory(
                                 []() { return CreateDefaultVideoTrackWriter(); })),
+      on_status_change_(std::move(options.on_status_change)),
       config_(std::move(options.config)) {
   if (auto probe = writer_factory_ ? writer_factory_() : nullptr) {
     encoder_backend_ = probe->codec_name();
@@ -611,25 +648,27 @@ void MatchVideoRecorder::Stop() {
     return;
   }
 
-  // Request graceful stop of any active match before ending the worker loop.
-  uint64_t stop_sid = 0;
+  // Atomically stop any active session and mark worker stopping under strict
+  // state_mu_ -> queue_mu_ lock ordering so no concurrent Start/Stop command
+  // can invert or enqueue after worker_stopping_ becomes true.
   {
     std::lock_guard lock(state_mu_);
+    std::lock_guard qlock(queue_mu_);
     if (session_active_) {
-      stop_sid = active_session_id_;
+      const uint64_t stop_sid = active_session_id_;
       session_active_ = false;
       active_.store(false, std::memory_order_release);
-      finalizing_match_id_ = active_match_id_;
+      finalizing_match_ids_.insert(active_match_id_);
+      last_finalizing_match_id_ = active_match_id_;
+      last_finalizing_label_ = active_label_;
+      last_finalizing_trigger_reason_ = active_trigger_reason_;
       grace_remaining_s_ = 0.0;
-    }
-  }
-  {
-    std::lock_guard qlock(queue_mu_);
-    if (stop_sid != 0) {
+
       ControlCommand cmd;
       cmd.kind = CommandKind::kStop;
       cmd.session_id = stop_sid;
       cmd.timestamp_ns = steady_now_ns();
+      cmd.match_id = active_match_id_;
       control_queue_.push_back(std::move(cmd));
       queue_active_session_id_ = 0;
     }
@@ -693,7 +732,7 @@ void MatchVideoRecorder::SubmitFrame(std::string_view camera_key,
   queue_cv_.notify_one();
 }
 
-std::string MatchVideoRecorder::MakeUniqueMatchId(
+std::string MatchVideoRecorder::MakeUniqueMatchIdLocked(
     std::string_view sanitized_label) {
   const std::string utc = CurrentUtcCompactTimestamp();
   std::string base = utc;
@@ -703,22 +742,24 @@ std::string MatchVideoRecorder::MakeUniqueMatchId(
   if (!IsValidMatchId(base)) {
     base = utc;
   }
-  // Must stay unique even if multiple matches start within the same UTC second.
+  // Pure in-memory collision check against known_match_ids_, active_match_id_,
+  // and finalizing_match_ids_ so state_mu_ is NEVER held across disk stat I/O.
   std::string candidate = base;
-  std::error_code ec;
   for (uint64_t suffix = 2; suffix < 10000; ++suffix) {
-    const bool exists_on_disk =
-        !matches_dir_.empty() &&
-        std::filesystem::exists(matches_dir_ / candidate, ec);
-    const bool conflicts_active =
-        (candidate == active_match_id_ || candidate == finalizing_match_id_);
-    if (!exists_on_disk && !conflicts_active) {
+    const bool conflicts =
+        known_match_ids_.count(candidate) > 0 ||
+        candidate == active_match_id_ ||
+        finalizing_match_ids_.count(candidate) > 0;
+    if (!conflicts) {
+      known_match_ids_.insert(candidate);
       return candidate;
     }
     candidate = base + "_" + std::to_string(suffix);
   }
   ++match_id_counter_;
-  return base + "_" + std::to_string(match_id_counter_);
+  candidate = base + "_" + std::to_string(match_id_counter_);
+  known_match_ids_.insert(candidate);
+  return candidate;
 }
 
 bool MatchVideoRecorder::UpdateFmsAndTelemetry(
@@ -726,13 +767,7 @@ bool MatchVideoRecorder::UpdateFmsAndTelemetry(
   if (stopped_.load(std::memory_order_acquire)) return false;
 
   bool state_changed = false;
-  std::optional<ControlCommand> start_cmd;
-  std::optional<ControlCommand> stop_cmd;
-  uint64_t telemetry_sid = 0;
-  bool record_telemetry = false;
-  int64_t queue_start_ns = 0;
-  int64_t queue_wall_ns = 0;
-  double queue_fps = kDefaultMatchRecTargetFps;
+  bool notify_worker = false;
 
   {
     std::lock_guard lock(state_mu_);
@@ -751,108 +786,102 @@ bool MatchVideoRecorder::UpdateFmsAndTelemetry(
       state_changed = true;
     }
 
+    // Acquire queue_mu_ inside state_mu_ (strict order: state_mu_ -> queue_mu_)
+    // so Start/Stop state transitions and control_queue_ ordering are atomic.
+    std::lock_guard qlock(queue_mu_);
+    uint64_t telemetry_sid = 0;
+    bool record_telemetry = false;
+
     if (dec.action == MatchTriggerAction::kStart && !session_active_) {
-      const std::string fms_label = fms.MatchLabel();
-      const std::string label =
-          !fms_label.empty()
-              ? fms_label
-              : (dec.reason == "any_enabled" ? "Enabled Session" : "FMS Match");
-      const std::string slug = FmsState::SanitizeLabelForFilename(label);
-      const std::string match_id =
-          MakeUniqueMatchId(slug.empty() ? dec.reason : slug);
-      const uint64_t sid = ++active_session_id_;
-      const int64_t wall_now = steady_now_ns();
+      if (!worker_stopping_) {
+        const std::string fms_label = fms.MatchLabel();
+        const std::string label =
+            !fms_label.empty()
+                ? fms_label
+                : (dec.reason == "any_enabled" ? "Enabled Session" : "FMS Match");
+        const std::string slug = FmsState::SanitizeLabelForFilename(label);
+        const std::string match_id =
+            MakeUniqueMatchIdLocked(slug.empty() ? dec.reason : slug);
+        const uint64_t sid = ++active_session_id_;
+        const int64_t wall_now = steady_now_ns();
 
-      session_active_ = true;
-      active_start_ns_ = now_ns;
-      active_wall_start_ns_ = wall_now;
-      active_match_id_ = match_id;
-      active_label_ = label;
-      active_trigger_reason_ = dec.reason;
-      grace_remaining_s_ = 0.0;
-      live_frames_written_ = 0;
-      live_frames_dropped_ = 0;
-      live_bytes_written_ = 0;
-      last_error_.clear();
+        session_active_ = true;
+        active_start_ns_ = now_ns;
+        active_wall_start_ns_ = wall_now;
+        active_match_id_ = match_id;
+        active_label_ = label;
+        active_trigger_reason_ = dec.reason;
+        grace_remaining_s_ = 0.0;
+        live_frames_written_ = 0;
+        live_frames_dropped_ = 0;
+        live_bytes_written_ = 0;
+        last_error_.clear();
 
-      MatchManifest init_m;
-      init_m.match_id = match_id;
-      init_m.label = label;
-      init_m.status = "recording";
-      init_m.trigger_reason = dec.reason;
-      init_m.started_utc = CurrentUtcIso8601();
-      init_m.target_fps = config_.target_fps;
-      init_m.bitrate_kbps = config_.bitrate_kbps;
-      init_m.fragment_interval_s = config_.fragment_interval_s;
-      init_m.fms = fms;
-      init_m.has_telemetry = config_.record_telemetry;
-      live_manifest_ = init_m;
+        MatchManifest init_m;
+        init_m.match_id = match_id;
+        init_m.label = label;
+        init_m.status = "recording";
+        init_m.trigger_reason = dec.reason;
+        init_m.started_utc = CurrentUtcIso8601();
+        init_m.target_fps = config_.target_fps;
+        init_m.bitrate_kbps = config_.bitrate_kbps;
+        init_m.fragment_interval_s = config_.fragment_interval_s;
+        init_m.fms = fms;
+        init_m.has_telemetry = config_.record_telemetry;
+        live_manifest_ = init_m;
 
-      ControlCommand cmd;
-      cmd.kind = CommandKind::kStart;
-      cmd.session_id = sid;
-      cmd.timestamp_ns = now_ns;
-      cmd.initial_manifest = std::move(init_m);
-      cmd.session_config = config_;
-      start_cmd = std::move(cmd);
+        ControlCommand cmd;
+        cmd.kind = CommandKind::kStart;
+        cmd.session_id = sid;
+        cmd.timestamp_ns = now_ns;
+        cmd.match_id = match_id;
+        cmd.initial_manifest = std::move(init_m);
+        cmd.session_config = config_;
 
-      queue_start_ns = now_ns;
-      queue_wall_ns = wall_now;
-      queue_fps = config_.target_fps;
-      telemetry_sid = sid;
-      record_telemetry = config_.record_telemetry;
-      state_changed = true;
+        queue_active_session_id_ = sid;
+        queue_target_fps_ = config_.target_fps;
+        queue_session_start_ns_ = now_ns;
+        queue_wall_start_ns_ = wall_now;
+        last_accepted_ns_by_cam_.clear();
+        dropped_by_cam_.clear();
+        control_queue_.push_back(std::move(cmd));
+        active_.store(true, std::memory_order_release);
+
+        telemetry_sid = sid;
+        record_telemetry = config_.record_telemetry;
+        state_changed = true;
+        notify_worker = true;
+      }
     } else if (dec.action == MatchTriggerAction::kStop && session_active_) {
       const uint64_t sid = active_session_id_;
+      const std::string stopping_id = active_match_id_;
       session_active_ = false;
       active_.store(false, std::memory_order_release);
-      finalizing_match_id_ = active_match_id_;
+      finalizing_match_ids_.insert(stopping_id);
+      last_finalizing_match_id_ = stopping_id;
+      last_finalizing_label_ = active_label_;
+      last_finalizing_trigger_reason_ = active_trigger_reason_;
       grace_remaining_s_ = 0.0;
 
-      ControlCommand cmd;
-      cmd.kind = CommandKind::kStop;
-      cmd.session_id = sid;
-      cmd.timestamp_ns = now_ns;
-      stop_cmd = std::move(cmd);
+      if (!worker_stopping_) {
+        ControlCommand cmd;
+        cmd.kind = CommandKind::kStop;
+        cmd.session_id = sid;
+        cmd.timestamp_ns = now_ns;
+        cmd.match_id = stopping_id;
+        queue_active_session_id_ = 0;
+        control_queue_.push_back(std::move(cmd));
+        notify_worker = true;
+      } else {
+        finalizing_match_ids_.erase(stopping_id);
+      }
       state_changed = true;
     } else if (session_active_) {
       telemetry_sid = active_session_id_;
       record_telemetry = config_.record_telemetry;
     }
-  }
 
-  if (start_cmd.has_value()) {
-    bool enqueued = false;
-    const uint64_t start_sid = start_cmd->session_id;
-    {
-      std::lock_guard qlock(queue_mu_);
-      if (!worker_stopping_) {
-        queue_active_session_id_ = start_sid;
-        queue_target_fps_ = queue_fps;
-        queue_session_start_ns_ = queue_start_ns;
-        queue_wall_start_ns_ = queue_wall_ns;
-        last_accepted_ns_by_cam_.clear();
-        dropped_by_cam_.clear();
-        control_queue_.push_back(std::move(*start_cmd));
-        enqueued = true;
-      }
-    }
-    if (enqueued) {
-      active_.store(true, std::memory_order_release);
-      queue_cv_.notify_one();
-    } else {
-      std::lock_guard lock(state_mu_);
-      if (active_session_id_ == start_sid) {
-        session_active_ = false;
-        active_.store(false, std::memory_order_release);
-      }
-      telemetry_sid = 0;
-    }
-  }
-
-  if (telemetry_sid != 0) {
-    std::lock_guard qlock(queue_mu_);
-    if (!worker_stopping_) {
+    if (telemetry_sid != 0 && !worker_stopping_) {
       if (telemetry_queue_.size() >= kMaxPendingTelemetryItems) {
         telemetry_queue_.pop_front();
       }
@@ -864,19 +893,13 @@ bool MatchVideoRecorder::UpdateFmsAndTelemetry(
         pt.snapshot = snap;
       }
       telemetry_queue_.push_back(std::move(pt));
+      notify_worker = true;
     }
-    queue_cv_.notify_one();
   }
 
-  if (stop_cmd.has_value()) {
-    {
-      std::lock_guard qlock(queue_mu_);
-      queue_active_session_id_ = 0;
-      control_queue_.push_back(std::move(*stop_cmd));
-    }
+  if (notify_worker) {
     queue_cv_.notify_one();
   }
-
   return state_changed;
 }
 
@@ -893,16 +916,19 @@ MatchControlResult MatchVideoRecorder::StartManual(std::string_view label,
       std::make_shared<std::promise<std::pair<bool, std::string>>>();
   auto future = promise->get_future();
   auto res_manifest = std::make_shared<MatchManifest>();
-
-  ControlCommand cmd;
-  double queue_fps = kDefaultMatchRecTargetFps;
-  int64_t wall_now = steady_now_ns();
+  const int64_t wall_now = steady_now_ns();
 
   {
     std::lock_guard lock(state_mu_);
     if (session_active_) {
       if (error) *error = "a match recording is already active";
       return MatchControlResult::kAlreadyActive;
+    }
+
+    std::lock_guard qlock(queue_mu_);
+    if (worker_stopping_) {
+      if (error) *error = "match recorder is stopped";
+      return MatchControlResult::kError;
     }
 
     std::string trimmed_label(label);
@@ -920,7 +946,7 @@ MatchControlResult MatchVideoRecorder::StartManual(std::string_view label,
     }
     const std::string slug = FmsState::SanitizeLabelForFilename(trimmed_label);
     const std::string match_id =
-        MakeUniqueMatchId(slug.empty() ? "manual" : slug);
+        MakeUniqueMatchIdLocked(slug.empty() ? "manual" : slug);
     const uint64_t sid = ++active_session_id_;
 
     session_active_ = true;
@@ -948,43 +974,25 @@ MatchControlResult MatchVideoRecorder::StartManual(std::string_view label,
     init_m.has_telemetry = config_.record_telemetry;
     live_manifest_ = init_m;
 
+    ControlCommand cmd;
     cmd.kind = CommandKind::kStart;
     cmd.session_id = sid;
     cmd.timestamp_ns = now_ns;
+    cmd.match_id = match_id;
     cmd.initial_manifest = std::move(init_m);
     cmd.session_config = config_;
     cmd.done_promise = promise;
     cmd.result_manifest = res_manifest;
-    queue_fps = config_.target_fps;
-  }
 
-  const uint64_t start_sid = cmd.session_id;
-  bool enqueued = false;
-  {
-    std::lock_guard qlock(queue_mu_);
-    if (!worker_stopping_) {
-      queue_active_session_id_ = start_sid;
-      queue_target_fps_ = queue_fps;
-      queue_session_start_ns_ = now_ns;
-      queue_wall_start_ns_ = wall_now;
-      last_accepted_ns_by_cam_.clear();
-      dropped_by_cam_.clear();
-      control_queue_.push_back(std::move(cmd));
-      enqueued = true;
-    }
+    queue_active_session_id_ = sid;
+    queue_target_fps_ = config_.target_fps;
+    queue_session_start_ns_ = now_ns;
+    queue_wall_start_ns_ = wall_now;
+    last_accepted_ns_by_cam_.clear();
+    dropped_by_cam_.clear();
+    control_queue_.push_back(std::move(cmd));
+    active_.store(true, std::memory_order_release);
   }
-  if (!enqueued) {
-    {
-      std::lock_guard lock(state_mu_);
-      if (active_session_id_ == start_sid) {
-        session_active_ = false;
-        active_.store(false, std::memory_order_release);
-      }
-    }
-    if (error) *error = "match recorder is stopped";
-    return MatchControlResult::kError;
-  }
-  active_.store(true, std::memory_order_release);
   queue_cv_.notify_one();
 
   const auto [ok, err_msg] = future.get();
@@ -1004,43 +1012,43 @@ MatchControlResult MatchVideoRecorder::StopActive(int64_t now_ns,
     return MatchControlResult::kError;
   }
 
-  uint64_t stop_sid = 0;
+  auto promise =
+      std::make_shared<std::promise<std::pair<bool, std::string>>>();
+  auto future = promise->get_future();
+  auto res_manifest = std::make_shared<MatchManifest>();
+
   {
     std::lock_guard lock(state_mu_);
     if (!session_active_) {
       if (error) *error = "no match recording is currently active";
       return MatchControlResult::kNotActive;
     }
-    stop_sid = active_session_id_;
+
+    std::lock_guard qlock(queue_mu_);
+    if (worker_stopping_) {
+      if (error) *error = "match recorder is stopped";
+      return MatchControlResult::kError;
+    }
+
+    const uint64_t stop_sid = active_session_id_;
+    const std::string stopping_id = active_match_id_;
     session_active_ = false;
     active_.store(false, std::memory_order_release);
-    finalizing_match_id_ = active_match_id_;
+    finalizing_match_ids_.insert(stopping_id);
+    last_finalizing_match_id_ = stopping_id;
+    last_finalizing_label_ = active_label_;
+    last_finalizing_trigger_reason_ = active_trigger_reason_;
     grace_remaining_s_ = 0.0;
-  }
 
-  auto promise =
-      std::make_shared<std::promise<std::pair<bool, std::string>>>();
-  auto future = promise->get_future();
-  auto res_manifest = std::make_shared<MatchManifest>();
-
-  bool enqueued = false;
-  {
-    std::lock_guard qlock(queue_mu_);
-    if (!worker_stopping_) {
-      queue_active_session_id_ = 0;
-      ControlCommand cmd;
-      cmd.kind = CommandKind::kStop;
-      cmd.session_id = stop_sid;
-      cmd.timestamp_ns = now_ns;
-      cmd.done_promise = promise;
-      cmd.result_manifest = res_manifest;
-      control_queue_.push_back(std::move(cmd));
-      enqueued = true;
-    }
-  }
-  if (!enqueued) {
-    if (error) *error = "match recorder is stopped";
-    return MatchControlResult::kError;
+    queue_active_session_id_ = 0;
+    ControlCommand cmd;
+    cmd.kind = CommandKind::kStop;
+    cmd.session_id = stop_sid;
+    cmd.timestamp_ns = now_ns;
+    cmd.match_id = stopping_id;
+    cmd.done_promise = promise;
+    cmd.result_manifest = res_manifest;
+    control_queue_.push_back(std::move(cmd));
   }
   queue_cv_.notify_one();
 
@@ -1089,7 +1097,11 @@ MatchRecordingStatus MatchVideoRecorder::GetStatus(int64_t now_ns) const {
   MatchRecordingStatus st;
   std::lock_guard lock(state_mu_);
   st.config = config_;
-  st.active = session_active_;
+  const bool finalizing = !finalizing_match_ids_.empty();
+  // Report active=true until background finalization finishes writing the
+  // atomic "complete" manifest so API/UI clients observing active==false never
+  // read a still-"recording" or half-flushed match from /api/matches.
+  st.active = session_active_ || finalizing;
   if (session_active_) {
     st.active_match_id = active_match_id_;
     st.active_match_label = active_label_;
@@ -1102,6 +1114,10 @@ MatchRecordingStatus MatchVideoRecorder::GetStatus(int64_t now_ns) const {
     st.frames_written = live_frames_written_;
     st.frames_dropped = live_frames_dropped_;
     st.bytes_written = live_bytes_written_;
+  } else if (finalizing) {
+    st.active_match_id = last_finalizing_match_id_;
+    st.active_match_label = last_finalizing_label_;
+    st.trigger_reason = last_finalizing_trigger_reason_;
   }
   st.disk_used_bytes = disk_used_bytes_;
   st.match_count = match_count_;
@@ -1135,7 +1151,7 @@ void MatchVideoRecorder::FlushForTesting() {
 std::vector<MatchManifest> MatchVideoRecorder::ListMatches(
     uint64_t* total_disk_bytes) const {
   std::string active_id;
-  std::string finalizing_id;
+  std::set<std::string> finalizing_ids;
   std::optional<MatchManifest> active_copy;
   {
     std::lock_guard lock(state_mu_);
@@ -1143,7 +1159,7 @@ std::vector<MatchManifest> MatchVideoRecorder::ListMatches(
       active_id = active_match_id_;
       active_copy = live_manifest_;
     }
-    finalizing_id = finalizing_match_id_;
+    finalizing_ids = finalizing_match_ids_;
   }
 
   std::vector<MatchManifest> result;
@@ -1172,7 +1188,7 @@ std::vector<MatchManifest> MatchVideoRecorder::ListMatches(
 
       const bool is_busy =
           (!active_id.empty() && dir_name == active_id) ||
-          (!finalizing_id.empty() && dir_name == finalizing_id);
+          (finalizing_ids.count(dir_name) > 0);
       if (auto loaded = LoadManifestFromDisk(entry.path(), is_busy)) {
         if (loaded->total_bytes == 0 && dir_bytes > 0) {
           loaded->total_bytes = dir_bytes;
@@ -1199,7 +1215,7 @@ std::optional<MatchManifest> MatchVideoRecorder::GetMatch(
   if (!IsValidMatchId(match_id)) return std::nullopt;
 
   std::string active_id;
-  std::string finalizing_id;
+  std::set<std::string> finalizing_ids;
   std::optional<MatchManifest> active_copy;
   {
     std::lock_guard lock(state_mu_);
@@ -1207,7 +1223,7 @@ std::optional<MatchManifest> MatchVideoRecorder::GetMatch(
       active_id = active_match_id_;
       active_copy = live_manifest_;
     }
-    finalizing_id = finalizing_match_id_;
+    finalizing_ids = finalizing_match_ids_;
   }
 
   if (active_copy.has_value() && match_id == active_id) {
@@ -1223,7 +1239,7 @@ std::optional<MatchManifest> MatchVideoRecorder::GetMatch(
   }
   const bool is_busy =
       (!active_id.empty() && match_id == active_id) ||
-      (!finalizing_id.empty() && match_id == finalizing_id);
+      (finalizing_ids.count(std::string(match_id)) > 0);
   return LoadManifestFromDisk(match_dir, is_busy);
 }
 
@@ -1401,7 +1417,7 @@ MatchDeleteResult MatchVideoRecorder::DeleteMatch(std::string_view match_id,
   {
     std::lock_guard lock(state_mu_);
     if ((session_active_ && active_match_id_ == match_id) ||
-        (!finalizing_match_id_.empty() && finalizing_match_id_ == match_id)) {
+        finalizing_match_ids_.count(std::string(match_id)) > 0) {
       if (error) *error = "cannot delete an active match recording";
       return MatchDeleteResult::kActiveMatch;
     }
@@ -1439,6 +1455,7 @@ MatchDeleteResult MatchVideoRecorder::DeleteMatch(std::string_view match_id,
 
   {
     std::lock_guard lock(state_mu_);
+    known_match_ids_.erase(std::string(match_id));
     disk_used_bytes_ = new_disk_total;
     match_count_ = new_count;
   }
@@ -1601,12 +1618,20 @@ bool MatchVideoRecorder::HandleStartOnWorker(const ControlCommand& cmd,
   if (matches_dir_.empty()) {
     const std::string err = "matches_dir is empty";
     if (error) *error = err;
-    std::lock_guard lock(state_mu_);
-    last_error_ = err;
-    if (active_session_id_ == cmd.session_id) {
-      session_active_ = false;
-      active_.store(false, std::memory_order_release);
+    {
+      std::lock_guard lock(state_mu_);
+      std::lock_guard qlock(queue_mu_);
+      last_error_ = err;
+      known_match_ids_.erase(cmd.initial_manifest.match_id);
+      if (active_session_id_ == cmd.session_id) {
+        session_active_ = false;
+        active_.store(false, std::memory_order_release);
+        if (queue_active_session_id_ == cmd.session_id) {
+          queue_active_session_id_ = 0;
+        }
+      }
     }
+    if (on_status_change_) on_status_change_();
     return false;
   }
 
@@ -1627,12 +1652,20 @@ bool MatchVideoRecorder::HandleStartOnWorker(const ControlCommand& cmd,
   }
   if (!disk_err.empty()) {
     if (error) *error = disk_err;
-    std::lock_guard slock(state_mu_);
-    last_error_ = disk_err;
-    if (active_session_id_ == cmd.session_id) {
-      session_active_ = false;
-      active_.store(false, std::memory_order_release);
+    {
+      std::lock_guard slock(state_mu_);
+      std::lock_guard qlock(queue_mu_);
+      last_error_ = disk_err;
+      known_match_ids_.erase(cmd.initial_manifest.match_id);
+      if (active_session_id_ == cmd.session_id) {
+        session_active_ = false;
+        active_.store(false, std::memory_order_release);
+        if (queue_active_session_id_ == cmd.session_id) {
+          queue_active_session_id_ = 0;
+        }
+      }
     }
+    if (on_status_change_) on_status_change_();
     return false;
   }
 
@@ -1805,20 +1838,23 @@ void MatchVideoRecorder::HandleFrameOnWorker(const PendingFrame& item) {
             {"objects", std::move(objs_arr)},
         };
         const std::string line = ov_line.dump() + "\n";
-        if (std::fwrite(line.data(), 1, line.size(), sess.overlays_file) ==
-            line.size()) {
+        const int64_t flush_ov_ns = static_cast<int64_t>(std::llround(
+            kMatchTelemetryFlushIntervalS * static_cast<double>(kNsPerS)));
+        const bool flush_ov =
+            (sess.overlays_since_flush + 1 >= kMatchOverlayFlushLineStride) ||
+            (item.timestamp_ns - sess.last_overlays_flush_ns >= flush_ov_ns);
+        int ov_errno = 0;
+        if (WriteJsonlLineSafe(sess.overlays_file, line, flush_ov, &ov_errno)) {
           sess.manifest.has_overlays = true;
           sess.manifest.overlay_frames += 1;
-          sess.overlays_since_flush += 1;
-          const int64_t flush_ov_ns = static_cast<int64_t>(std::llround(
-              kMatchTelemetryFlushIntervalS * static_cast<double>(kNsPerS)));
-          if (sess.overlays_since_flush >= kMatchOverlayFlushLineStride ||
-              (item.timestamp_ns - sess.last_overlays_flush_ns >=
-               flush_ov_ns)) {
-            std::fflush(sess.overlays_file);
+          if (flush_ov) {
             sess.last_overlays_flush_ns = item.timestamp_ns;
             sess.overlays_since_flush = 0;
+          } else {
+            sess.overlays_since_flush += 1;
           }
+        } else if (ov_errno == ENOSPC) {
+          RefreshDiskSummaryOnWorker(0, /*prune=*/true);
         }
       }
     }
@@ -1988,19 +2024,21 @@ void MatchVideoRecorder::HandleTelemetryOnWorker(const PendingTelemetry& item) {
         {"events", events},
     };
     const std::string line = sample.dump() + "\n";
-    if (std::fwrite(line.data(), 1, line.size(), sess.telemetry_file) ==
-        line.size()) {
+    const int64_t flush_tel_ns = static_cast<int64_t>(std::llround(
+        kMatchTelemetryFlushIntervalS * static_cast<double>(kNsPerS)));
+    const bool flush_tel =
+        (item.now_ns - sess.last_telemetry_flush_ns >= flush_tel_ns) ||
+        !events.empty();
+    int tel_errno = 0;
+    if (WriteJsonlLineSafe(sess.telemetry_file, line, flush_tel, &tel_errno)) {
       sess.manifest.telemetry_samples += 1;
       sess.manifest.has_telemetry = true;
       sess.last_telemetry_write_ns = item.now_ns;
-    }
-
-    const int64_t flush_tel_ns = static_cast<int64_t>(std::llround(
-        kMatchTelemetryFlushIntervalS * static_cast<double>(kNsPerS)));
-    if (item.now_ns - sess.last_telemetry_flush_ns >= flush_tel_ns ||
-        !events.empty()) {
-      std::fflush(sess.telemetry_file);
-      sess.last_telemetry_flush_ns = item.now_ns;
+      if (flush_tel) {
+        sess.last_telemetry_flush_ns = item.now_ns;
+      }
+    } else if (tel_errno == ENOSPC) {
+      RefreshDiskSummaryOnWorker(0, /*prune=*/true);
     }
   }
 
@@ -2018,10 +2056,19 @@ bool MatchVideoRecorder::HandleStopOnWorker(const ControlCommand& cmd,
                                             std::string* error) {
   if (!worker_session_.has_value() ||
       worker_session_->session_id != cmd.session_id) {
+    bool cleared_finalizing = false;
     {
       std::lock_guard lock(state_mu_);
-      finalizing_match_id_.clear();
+      if (!cmd.match_id.empty()) {
+        cleared_finalizing = (finalizing_match_ids_.erase(cmd.match_id) > 0);
+      }
+      if (finalizing_match_ids_.empty()) {
+        last_finalizing_match_id_.clear();
+        last_finalizing_label_.clear();
+        last_finalizing_trigger_reason_.clear();
+      }
     }
+    if (cleared_finalizing && on_status_change_) on_status_change_();
     if (error) *error = "no active worker session matched stop request";
     return false;
   }
@@ -2055,14 +2102,22 @@ bool MatchVideoRecorder::HandleStopOnWorker(const ControlCommand& cmd,
   }
 
   if (sess.telemetry_file != nullptr) {
-    std::fflush(sess.telemetry_file);
-    std::fclose(sess.telemetry_file);
+    const bool flush_ok = (std::fflush(sess.telemetry_file) == 0);
+    const bool sync_ok = flush_ok && FsyncFdDurable(::fileno(sess.telemetry_file));
+    const bool close_ok = (std::fclose(sess.telemetry_file) == 0);
     sess.telemetry_file = nullptr;
+    if ((!flush_ok || !sync_ok || !close_ok) && first_err.empty()) {
+      first_err = "failed to flush/close telemetry.jsonl";
+    }
   }
   if (sess.overlays_file != nullptr) {
-    std::fflush(sess.overlays_file);
-    std::fclose(sess.overlays_file);
+    const bool flush_ok = (std::fflush(sess.overlays_file) == 0);
+    const bool sync_ok = flush_ok && FsyncFdDurable(::fileno(sess.overlays_file));
+    const bool close_ok = (std::fclose(sess.overlays_file) == 0);
     sess.overlays_file = nullptr;
+    if ((!flush_ok || !sync_ok || !close_ok) && first_err.empty()) {
+      first_err = "failed to flush/close overlays.jsonl";
+    }
   }
 
   sess.manifest.status = "complete";
@@ -2096,13 +2151,26 @@ bool MatchVideoRecorder::HandleStopOnWorker(const ControlCommand& cmd,
   {
     std::lock_guard lock(state_mu_);
     max_disk_bytes = config_.max_disk_bytes;
-    finalizing_match_id_.clear();
+  }
+  // Refresh disk usage & FIFO prune while sess.manifest.match_id is still in
+  // finalizing_match_ids_ so the newly completed match is protected and
+  // match_count_/disk_used_bytes_ are up to date before active flips false.
+  RefreshDiskSummaryOnWorker(max_disk_bytes, /*prune=*/true);
+
+  {
+    std::lock_guard lock(state_mu_);
+    finalizing_match_ids_.erase(sess.manifest.match_id);
+    if (finalizing_match_ids_.empty()) {
+      last_finalizing_match_id_.clear();
+      last_finalizing_label_.clear();
+      last_finalizing_trigger_reason_.clear();
+    }
     if (!first_err.empty()) {
       last_error_ = first_err;
     }
   }
 
-  RefreshDiskSummaryOnWorker(max_disk_bytes, /*prune=*/true);
+  if (on_status_change_) on_status_change_();
   if (out) *out = std::move(sess.manifest);
   if (error && !first_err.empty()) *error = first_err;
   return write_ok;
@@ -2181,11 +2249,11 @@ void MatchVideoRecorder::FlushActiveManifestOnWorker(bool force_sync) {
 void MatchVideoRecorder::RefreshDiskSummaryOnWorker(uint64_t max_disk_bytes,
                                                     bool prune) {
   std::string active_id;
-  std::string finalizing_id;
+  std::set<std::string> finalizing_ids;
   {
     std::lock_guard lock(state_mu_);
     if (session_active_) active_id = active_match_id_;
-    finalizing_id = finalizing_match_id_;
+    finalizing_ids = finalizing_match_ids_;
   }
 
   struct DirInfo {
@@ -2198,6 +2266,7 @@ void MatchVideoRecorder::RefreshDiskSummaryOnWorker(uint64_t max_disk_bytes,
 
   uint64_t total_bytes = 0;
   uint32_t count = 0;
+  std::set<std::string> disk_ids;
 
   {
     std::lock_guard dlock(disk_mu_);
@@ -2218,7 +2287,7 @@ void MatchVideoRecorder::RefreshDiskSummaryOnWorker(uint64_t max_disk_bytes,
         di.path = entry.path();
         di.bytes = DirectorySizeBytes(di.path);
         di.is_protected = (!active_id.empty() && id == active_id) ||
-                          (!finalizing_id.empty() && id == finalizing_id);
+                          (finalizing_ids.count(id) > 0);
         if (auto m = LoadManifestFromDisk(di.path, di.is_protected);
             m.has_value() && !m->started_utc.empty()) {
           di.sort_key = m->started_utc + "_" + id;
@@ -2230,7 +2299,7 @@ void MatchVideoRecorder::RefreshDiskSummaryOnWorker(uint64_t max_disk_bytes,
       }
 
       if (prune && max_disk_bytes > 0 && total_bytes > max_disk_bytes) {
-        // Oldest first FIFO eviction, never deleting the active match.
+        // Oldest first FIFO eviction, never deleting active/finalizing matches.
         std::sort(dirs.begin(), dirs.end(),
                   [](const DirInfo& a, const DirInfo& b) {
                     return a.sort_key < b.sort_key;
@@ -2250,12 +2319,24 @@ void MatchVideoRecorder::RefreshDiskSummaryOnWorker(uint64_t max_disk_bytes,
       }
 
       for (const auto& di : dirs) {
-        if (!di.path.empty()) ++count;
+        if (!di.path.empty()) {
+          ++count;
+          disk_ids.insert(di.id);
+        }
       }
     }
   }
 
   std::lock_guard lock(state_mu_);
+  // Keep in-flight active/finalizing IDs in known_match_ids_ so their dirs
+  // cannot collide before being created on disk.
+  if (session_active_ && !active_match_id_.empty()) {
+    disk_ids.insert(active_match_id_);
+  }
+  for (const auto& fid : finalizing_match_ids_) {
+    disk_ids.insert(fid);
+  }
+  known_match_ids_ = std::move(disk_ids);
   disk_used_bytes_ = total_bytes;
   match_count_ = count;
 }
@@ -2274,7 +2355,7 @@ bool MatchVideoRecorder::WriteManifestAtomic(
         g_atomic_manifest_seq.fetch_add(1, std::memory_order_relaxed);
     tmp_path = match_dir / (".manifest.json.tmp." + std::to_string(::getpid()) +
                             "." + std::to_string(seq));
-    fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL,
+    fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
                 kMatchFilePermissions);
     if (fd >= 0) break;
     if (errno != EEXIST) {
@@ -2290,11 +2371,14 @@ bool MatchVideoRecorder::WriteManifestAtomic(
     return false;
   }
 
+  int saved_errno = 0;
   const bool wrote = WriteAllFd(fd, serialized.data(), serialized.size());
-  const bool synced = wrote && (::fsync(fd) == 0);
+  if (!wrote) saved_errno = errno;
+  const bool synced = wrote && FsyncFdDurable(fd);
+  if (wrote && !synced) saved_errno = errno;
   const bool closed = (::close(fd) == 0);
+  if (wrote && synced && !closed) saved_errno = errno;
   if (!wrote || !synced || !closed) {
-    const int saved_errno = errno;
     ::unlink(tmp_path.c_str());
     if (error) {
       *error = "failed to write/fsync manifest.json: " +
@@ -2303,14 +2387,15 @@ bool MatchVideoRecorder::WriteManifestAtomic(
     return false;
   }
   if (::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
-    const int saved_errno = errno;
+    const int rename_errno = errno;
     ::unlink(tmp_path.c_str());
     if (error) {
       *error = "failed to atomically rename manifest.json: " +
-               std::string(std::strerror(saved_errno));
+               std::string(std::strerror(rename_errno));
     }
     return false;
   }
+  FsyncDirectoryBestEffort(match_dir);
   return true;
 }
 

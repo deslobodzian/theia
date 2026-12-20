@@ -249,6 +249,9 @@ class MatchVideoRecorder {
     MatchRecordingSettings config{};
     // Optional custom track writer factory (defaults to platform encoder).
     VideoTrackWriterFactory writer_factory{};
+    // Optional callback invoked off-lock when asynchronous worker finalization
+    // or failure changes observable recorder status (e.g. bumping server state).
+    std::function<void()> on_status_change{};
   };
 
   explicit MatchVideoRecorder(Options options);
@@ -349,6 +352,7 @@ class MatchVideoRecorder {
     CommandKind kind{CommandKind::kFlush};
     uint64_t session_id{0};
     int64_t timestamp_ns{0};
+    std::string match_id;
     MatchManifest initial_manifest{};
     MatchRecordingSettings session_config{};
     std::shared_ptr<std::promise<std::pair<bool, std::string>>> done_promise;
@@ -393,7 +397,7 @@ class MatchVideoRecorder {
   void FlushActiveManifestOnWorker(bool force_sync);
   void SyncLiveManifestToState(const ActiveSessionWorkerState& sess);
   void RefreshDiskSummaryOnWorker(uint64_t max_disk_bytes, bool prune);
-  std::string MakeUniqueMatchId(std::string_view sanitized_label);
+  std::string MakeUniqueMatchIdLocked(std::string_view sanitized_label);
   static bool WriteManifestAtomic(const std::filesystem::path& match_dir,
                                   const MatchManifest& manifest,
                                   std::string* error = nullptr);
@@ -403,6 +407,7 @@ class MatchVideoRecorder {
 
   std::filesystem::path matches_dir_;
   VideoTrackWriterFactory writer_factory_;
+  std::function<void()> on_status_change_;
   std::string encoder_backend_;
   bool encoder_supported_{false};
 
@@ -410,9 +415,12 @@ class MatchVideoRecorder {
   std::atomic<bool> active_{false};
   std::atomic<bool> stopped_{false};
 
-  // Lock independence rule (strictly zero lock nesting):
+  // Strict lock hierarchy:
+  //   state_mu_ -> queue_mu_   (NEVER acquire state_mu_ while holding queue_mu_)
+  //   disk_mu_                 (independent; NEVER nested with state_mu_/queue_mu_)
   // - state_mu_: config, trigger state machine, active/finalizing metadata,
-  //   live counters, cached disk summary, last_fms_. Never held across I/O.
+  //   known_match_ids_, live counters, cached disk summary, last_fms_. Never
+  //   held across disk or encoder I/O.
   // - queue_mu_: bounded per-camera frame queues, telemetry queue, control
   //   commands, pacing timestamps, and queue_cv_.
   // - disk_mu_: filesystem scans, atomic manifest writes, deletes, FIFO prune.
@@ -426,7 +434,11 @@ class MatchVideoRecorder {
   int64_t active_start_ns_{0};
   int64_t active_wall_start_ns_{0};
   std::string active_match_id_;
-  std::string finalizing_match_id_;
+  std::set<std::string> finalizing_match_ids_;
+  std::set<std::string> known_match_ids_;
+  std::string last_finalizing_match_id_;
+  std::string last_finalizing_label_;
+  std::string last_finalizing_trigger_reason_;
   std::string active_label_;
   std::string active_trigger_reason_;
   double grace_remaining_s_{0.0};

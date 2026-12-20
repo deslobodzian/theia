@@ -271,8 +271,15 @@ TEST(MatchRoutesUnitTest, ParseHttpByteRangeHandlesValidAndUnsatisfiableSpecs) {
 
 TEST(MatchRoutesIntegrationTest,
      ConfigValidationPersistenceManualLifecycleRangeStreamingAndSecurity) {
-  const auto tmp_dir = std::filesystem::temp_directory_path() /
-                       "theia_match_routes_integration_test";
+  std::filesystem::path base = std::filesystem::temp_directory_path();
+  if (const char* test_tmpdir = std::getenv("TEST_TMPDIR");
+      test_tmpdir && *test_tmpdir) {
+    base = std::filesystem::path(test_tmpdir);
+  }
+  const auto tmp_dir =
+      base / ("theia_match_routes_integration_test_" +
+              std::to_string(::getpid()) + "_" +
+              std::to_string(vision::steady_now_ns()));
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
   const auto cfg_path = tmp_dir / "vision_config.json";
@@ -639,8 +646,14 @@ TEST(MatchRoutesIntegrationTest,
 
 TEST(MatchRoutesIntegrationTest,
      Nt4FmsInfoAutoStartsBridgesAutoTeleopGapAndAutoStopsMatch) {
-  const auto tmp_dir = std::filesystem::temp_directory_path() /
-                       "theia_nt4_fms_match_auto_test";
+  std::filesystem::path base = std::filesystem::temp_directory_path();
+  if (const char* test_tmpdir = std::getenv("TEST_TMPDIR");
+      test_tmpdir && *test_tmpdir) {
+    base = std::filesystem::path(test_tmpdir);
+  }
+  const auto tmp_dir =
+      base / ("theia_nt4_fms_match_auto_test_" + std::to_string(::getpid()) +
+              "_" + std::to_string(vision::steady_now_ns()));
   std::filesystem::remove_all(tmp_dir);
   std::filesystem::create_directories(tmp_dir);
 

@@ -9,6 +9,10 @@ build:macos --macos_minimum_os=15.0 --host_macos_minimum_os=15.0
 build:opt --compilation_mode=opt
 build:asan --copt=-fsanitize=address,undefined --linkopt=-fsanitize=address,undefined
 build:asan --copt=-fno-omit-frame-pointer --copt=-O1 --cxxopt=-O1
+# Apple Clang predefines _FORTIFY_SOURCE=0 under ASan while apple_support passes
+# -D_FORTIFY_SOURCE=1; suppress the crosstool redefinition warning so -Werror
+# targets compile cleanly under --config=asan.
+build:asan --copt=-Wno-macro-redefined
 test:asan --test_tag_filters=-no_asan,-perf
 build:tsan --copt=-fsanitize=thread --linkopt=-fsanitize=thread
 build:tsan --copt=-fno-omit-frame-pointer --copt=-O1 --cxxopt=-O1

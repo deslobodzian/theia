@@ -1181,5 +1181,136 @@ TEST(MatchVideoRecorderTest, CameraQuarantinedEventCountsAndTelemetryStamping) {
   std::filesystem::remove_all(tmp);
 }
 
+TEST(MatchVideoRecorderHardeningTest,
+     AsyncFmsStopKeepsStatusActiveUntilManifestCompleteAndConcurrentStartStopIsSafe) {
+  // Slow-finalizing stub writer to deterministically expose the window between
+  // FMS auto-stop enqueue and background manifest finalization.
+  class SlowFinalizeWriter final : public VideoTrackWriter {
+   public:
+    bool Open(const std::filesystem::path& path, uint32_t w, uint32_t h,
+              double, int, double, std::string*) override {
+      width_ = w;
+      height_ = h;
+      file_ = std::fopen(path.string().c_str(), "wb");
+      if (!file_) return false;
+      std::fwrite("STUB", 1, 4, file_);
+      bytes_ = 4;
+      return true;
+    }
+    bool WriteFrame(const Frame&, double, std::string*) override {
+      if (!file_) return false;
+      std::fwrite("F", 1, 1, file_);
+      frames_ += 1;
+      bytes_ += 1;
+      return true;
+    }
+    bool Finalize(std::string*) override {
+      std::this_thread::sleep_for(std::chrono::milliseconds(60));
+      if (file_) {
+        std::fclose(file_);
+        file_ = nullptr;
+      }
+      return true;
+    }
+    uint32_t output_width() const noexcept override { return width_; }
+    uint32_t output_height() const noexcept override { return height_; }
+    uint64_t bytes_written() const noexcept override { return bytes_; }
+    uint64_t frames_written() const noexcept override { return frames_; }
+    std::string codec_name() const override { return "slow_stub"; }
+    std::string mime_type() const override { return "video/mp4"; }
+    std::string file_extension() const override { return ".mp4"; }
+    bool playable_in_browser() const noexcept override { return true; }
+
+   private:
+    FILE* file_{nullptr};
+    uint32_t width_{0};
+    uint32_t height_{0};
+    uint64_t frames_{0};
+    uint64_t bytes_{0};
+  };
+
+  const auto tmp = UniqueTempDir("match_rec_hardening");
+  std::atomic<int> status_changes{0};
+  MatchVideoRecorder::Options opts;
+  opts.matches_dir = tmp / "matches";
+  opts.config.trigger_mode = "fms_match";
+  opts.config.stop_grace_s = 1.0;
+  opts.writer_factory = []() { return std::make_unique<SlowFinalizeWriter>(); };
+  opts.on_status_change = [&]() {
+    status_changes.fetch_add(1, std::memory_order_relaxed);
+  };
+  MatchVideoRecorder rec(opts);
+
+  const int64_t t0 = 500LL * kNsPerS;
+  const FmsState fms_en = MakeFms(
+      true, kFmsControlFmsAttachedBit | kFmsControlEnabledBit, "2026test",
+      kFmsMatchTypeQualification, 7);
+  const FmsState fms_dis = MakeFms(true, kFmsControlFmsAttachedBit, "2026test",
+                                   kFmsMatchTypeQualification, 7);
+  MatchTelemetrySnapshot empty_snap;
+
+  ASSERT_TRUE(rec.UpdateFmsAndTelemetry(fms_en, empty_snap, t0));
+  const std::string mid = rec.ActiveMatchId();
+  ASSERT_FALSE(mid.empty());
+  rec.SubmitFrame("cam0", "Front",
+                  MakeSyntheticFrame(160, 120, PixelFormat::kGray8,
+                                     t0 + 50LL * kNsPerMs, 1, 1));
+  rec.FlushForTesting();
+
+  // Trigger FMS auto-stop: IsActive() stops frame submission immediately,
+  // while GetStatus().active stays true until finalization completes on disk.
+  rec.UpdateFmsAndTelemetry(fms_dis, empty_snap, t0 + 1LL * kNsPerS);
+  rec.UpdateFmsAndTelemetry(fms_dis, empty_snap, t0 + 3LL * kNsPerS);
+  EXPECT_FALSE(rec.IsActive());
+  // Deleting while finalizing must fail closed as kActiveMatch.
+  EXPECT_EQ(rec.DeleteMatch(mid), MatchDeleteResult::kActiveMatch);
+
+  // Once GetStatus().active flips false, ListMatches() MUST immediately see
+  // status == "complete" (never "recording").
+  const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (rec.GetStatus(t0 + 4LL * kNsPerS).active &&
+         std::chrono::steady_clock::now() < dl) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ASSERT_FALSE(rec.GetStatus(t0 + 4LL * kNsPerS).active);
+  EXPECT_GT(status_changes.load(std::memory_order_relaxed), 0);
+  const auto matches = rec.ListMatches();
+  ASSERT_EQ(matches.size(), 1u);
+  EXPECT_EQ(matches[0].match_id, mid);
+  EXPECT_EQ(matches[0].status, "complete");
+
+  // Rapid concurrent StartManual / StopActive / UpdateFmsAndTelemetry storm
+  // must never invert commands or leave a zombie worker session.
+  std::atomic<bool> stop_storm{false};
+  std::thread fms_thr([&]() {
+    int64_t ts = t0 + 10LL * kNsPerS;
+    for (int i = 0; i < 20 && !stop_storm.load(std::memory_order_acquire); ++i) {
+      rec.UpdateFmsAndTelemetry((i % 2 == 0) ? fms_en : fms_dis, empty_snap, ts);
+      ts += 2LL * kNsPerS;
+    }
+  });
+  std::thread manual_thr([&]() {
+    int64_t ts = t0 + 10LL * kNsPerS;
+    for (int i = 0; i < 10; ++i) {
+      MatchManifest m;
+      std::string err;
+      const auto sr = rec.StartManual("Storm", ts, &m, &err);
+      if (sr == MatchControlResult::kOk) {
+        rec.StopActive(ts + 100LL * kNsPerMs, nullptr, &err);
+      }
+      ts += 500LL * kNsPerMs;
+    }
+  });
+  manual_thr.join();
+  stop_storm.store(true, std::memory_order_release);
+  fms_thr.join();
+  if (rec.IsActive()) {
+    rec.StopActive(t0 + 100LL * kNsPerS);
+  }
+  rec.FlushForTesting();
+  rec.Stop();
+  std::filesystem::remove_all(tmp);
+}
+
 }  // namespace
 }  // namespace vision

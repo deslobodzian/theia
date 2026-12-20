@@ -8425,5 +8425,49 @@ TEST(AprilTagMultiTagOutlierTest,
   }
 }
 
+TEST(FrameBoundsHardeningTest,
+     RejectsBmpAndStrideOverflowAndSafelySamplesOddWidthYuyv) {
+  std::vector<uint8_t> small_gray(16, 128);
+  // Overflowing uint32_t pixel_bytes (65536 * 65536 == 0 mod 2^32) must fail
+  // closed instead of under-allocating and writing out of bounds.
+  EXPECT_TRUE(EncodeGray8Bmp(small_gray.data(), 65536u, 65536u).empty());
+  EXPECT_TRUE(
+      EncodeGray8Bmp(small_gray.data(), kMaxFrameDimensionPx + 1u, 4u).empty());
+  EXPECT_TRUE(
+      EncodeGray8Bmp(small_gray.data(), 4u, kMaxFrameDimensionPx + 1u).empty());
+  // Stride smaller than width must fail closed instead of reading OOB.
+  EXPECT_TRUE(EncodeGray8Bmp(small_gray.data(), 4u, 4u, /*stride=*/2u).empty());
+  // Valid small BMP still succeeds.
+  const auto valid_bmp = EncodeGray8Bmp(small_gray.data(), 4u, 4u);
+  EXPECT_GT(valid_bmp.size(), kBmpMinHeaderBytes + kBmpGrayPaletteBytes);
+
+  // Stride multiplication overflow in Frame::Borrowed/Owned must fail closed.
+  FrameMetadata huge_meta;
+  huge_meta.width = 0x40000001u;
+  huge_meta.height = 1u;
+  huge_meta.stride = 0u;
+  huge_meta.format = PixelFormat::kBgra8;
+  const Frame huge_frame =
+      Frame::Borrowed(huge_meta, small_gray.data(), small_gray.size());
+  EXPECT_EQ(huge_frame.stride(), 0u);
+  EXPECT_FALSE(huge_frame.holds_image());
+
+  // Odd-width YUYV (width = 3 -> 6 bytes/row) trailing pixel must never
+  // over-read past row_bytes under ASan.
+  const std::vector<uint8_t> odd3 = {100u, 128u, 150u, 128u, 200u, 128u};
+  uint8_t r = 0, g = 0, b = 0;
+  SampleYuyvPixelRgb(odd3.data(), odd3.size(), 2u, &r, &g, &b);
+  EXPECT_EQ(r, 200u);
+  EXPECT_EQ(g, 200u);
+  EXPECT_EQ(b, 200u);
+
+  // Width = 1 YUYV (2 bytes/row) uses neutral chroma safely without OOB read.
+  const std::vector<uint8_t> odd1 = {75u, 200u};
+  SampleYuyvPixelRgb(odd1.data(), odd1.size(), 0u, &r, &g, &b);
+  EXPECT_EQ(r, 75u);
+  EXPECT_EQ(g, 75u);
+  EXPECT_EQ(b, 75u);
+}
+
 }  // namespace
 }  // namespace vision

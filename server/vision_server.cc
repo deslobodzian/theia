@@ -3256,6 +3256,11 @@ bool VisionServer::Start() {
       std::lock_guard lock(config_mu_);
       mopts.config = match_recording_settings_;
     }
+    mopts.on_status_change = [this]() {
+      if (!stopping_.load(std::memory_order_acquire)) {
+        BumpStateVersion();
+      }
+    };
     match_recorder_ =
         std::make_shared<vision::MatchVideoRecorder>(std::move(mopts));
   }

@@ -38,6 +38,13 @@ inline constexpr size_t kFrameMailboxSlotCount = 3;
 // Minimum VM page alignment for zero-copy Metal GPU input buffers (16 KiB on
 // Apple Silicon). Runtime allocations align to max(this, OS page size).
 inline constexpr size_t kFramePageAlignmentBytes = 16384u;
+// Maximum image width/height accepted by BMP export and frame stride helpers
+// (matches camera resolution sanity limit of 16384 px per axis).
+inline constexpr uint32_t kMaxFrameDimensionPx = 16384u;
+// Maximum recycled buffers retained in a FrameMailbox pool (triple-buffered
+// slots + headroom for concurrent recorder/WS/latest_update holders).
+inline constexpr size_t kFrameMailboxMaxPooledBuffers =
+    kFrameMailboxSlotCount + 3u;
 // Packed YUV 4:2:2 (YUYV / UYVY) bytes per pixel and NEON SIMD lane width.
 inline constexpr uint32_t kYuv422BytesPerPixel = 2u;
 inline constexpr uint32_t kNeonYuv422PixelsPerIter = 16u;
@@ -74,7 +81,10 @@ inline void ExtractPackedYuv422LumaToGray8(const uint8_t* src, uint32_t width,
                                            bool y_first,
                                            uint8_t* dst) noexcept {
   if (!src || !dst || width == 0u || height == 0u) return;
-  const uint32_t min_stride = width * kYuv422BytesPerPixel;
+  const uint64_t min_stride_u64 =
+      static_cast<uint64_t>(width) * kYuv422BytesPerPixel;
+  if (min_stride_u64 > std::numeric_limits<uint32_t>::max()) return;
+  const uint32_t min_stride = static_cast<uint32_t>(min_stride_u64);
   const uint32_t eff_stride = (src_stride == 0u) ? min_stride : src_stride;
   if (eff_stride < min_stride) return;
 
@@ -216,6 +226,40 @@ constexpr uint8_t RgbToLumaBt601(uint32_t r, uint32_t g, uint32_t b) noexcept {
   return static_cast<uint8_t>((kBt601LumaWeightR * r + kBt601LumaWeightG * g +
                                kBt601LumaWeightB * b) >>
                               kBt601LumaShiftBits);
+}
+
+// Bounds-safe packed YUYV (Y0 U Y1 V) single-pixel BT.601 RGB sampler.
+// Safely handles odd-width YUYV rows where the trailing column lacks a V byte
+// by borrowing chroma from the preceding macropixel (or neutral chroma if w==1).
+inline void SampleYuyvPixelRgb(const uint8_t* row, size_t row_bytes,
+                               uint32_t x, uint8_t* r_out, uint8_t* g_out,
+                               uint8_t* b_out) noexcept {
+  if (!row || !r_out || !g_out || !b_out) return;
+  const size_t y_idx = static_cast<size_t>(x) * kYuv422BytesPerPixel;
+  if (y_idx >= row_bytes) {
+    *r_out = 0u;
+    *g_out = 0u;
+    *b_out = 0u;
+    return;
+  }
+  const int y_val = static_cast<int>(row[y_idx]);
+  const size_t pair_byte = static_cast<size_t>(x & ~1u) * kYuv422BytesPerPixel;
+  int u_val = 0;
+  int v_val = 0;
+  if (pair_byte + 3u < row_bytes) {
+    u_val = static_cast<int>(row[pair_byte + 1u]) - 128;
+    v_val = static_cast<int>(row[pair_byte + 3u]) - 128;
+  } else if (pair_byte >= 4u && pair_byte - 1u < row_bytes) {
+    // Trailing odd pixel: reuse previous full macropixel's U/V chroma.
+    u_val = static_cast<int>(row[pair_byte - 3u]) - 128;
+    v_val = static_cast<int>(row[pair_byte - 1u]) - 128;
+  }
+  const int r = y_val + ((359 * v_val) >> 8);
+  const int g = y_val - ((88 * u_val + 183 * v_val) >> 8);
+  const int b = y_val + ((454 * u_val) >> 8);
+  *r_out = static_cast<uint8_t>(std::clamp(r, 0, 255));
+  *g_out = static_cast<uint8_t>(std::clamp(g, 0, 255));
+  *b_out = static_cast<uint8_t>(std::clamp(b, 0, 255));
 }
 
 // Windows BMP (BITMAPFILEHEADER + BITMAPINFOHEADER) wire layout constants for
@@ -390,6 +434,16 @@ class Frame {
   Frame() = default;
   ~Frame() = default;
 
+  // Computes `width * BytesPerPixel(format)` in uint32_t, returning 0 on
+  // overflow so `holds_image()` fails closed instead of wrapping stride.
+  static constexpr uint32_t CheckedDefaultStride(uint32_t width,
+                                                 PixelFormat format) noexcept {
+    const uint64_t row =
+        static_cast<uint64_t>(width) * static_cast<uint64_t>(BytesPerPixel(format));
+    if (row > std::numeric_limits<uint32_t>::max()) return 0u;
+    return static_cast<uint32_t>(row);
+  }
+
   Frame(uint32_t camera_id, uint64_t session_id, uint64_t sequence_number,
         int64_t capture_time_ns, uint32_t width, uint32_t height,
         uint32_t stride, PixelFormat format,
@@ -402,9 +456,7 @@ class Frame {
     meta_.raw_timestamp_ns = capture_time_ns;
     meta_.width = width;
     meta_.height = height;
-    meta_.stride =
-        (stride == 0) ? width * static_cast<uint32_t>(BytesPerPixel(format))
-                      : stride;
+    meta_.stride = (stride == 0) ? CheckedDefaultStride(width, format) : stride;
     meta_.format = format;
   }
 
@@ -420,9 +472,7 @@ class Frame {
     meta_.raw_timestamp_ns = capture_time_ns;
     meta_.width = width;
     meta_.height = height;
-    meta_.stride =
-        (stride == 0) ? width * static_cast<uint32_t>(BytesPerPixel(format))
-                      : stride;
+    meta_.stride = (stride == 0) ? CheckedDefaultStride(width, format) : stride;
     meta_.format = format;
   }
 
@@ -431,8 +481,7 @@ class Frame {
     Frame f;
     f.meta_ = meta;
     if (f.meta_.stride == 0) {
-      f.meta_.stride =
-          f.meta_.width * static_cast<uint32_t>(BytesPerPixel(f.meta_.format));
+      f.meta_.stride = CheckedDefaultStride(f.meta_.width, f.meta_.format);
     }
     f.borrowed_ = ptr;
     f.borrowed_size_ = size_bytes;
@@ -444,8 +493,7 @@ class Frame {
     Frame f;
     f.meta_ = meta;
     if (f.meta_.stride == 0) {
-      f.meta_.stride =
-          f.meta_.width * static_cast<uint32_t>(BytesPerPixel(f.meta_.format));
+      f.meta_.stride = CheckedDefaultStride(f.meta_.width, f.meta_.format);
     }
     f.shared_storage_ = std::make_shared<std::vector<uint8_t>>(std::move(pixels));
     return f;
@@ -457,8 +505,7 @@ class Frame {
     Frame f;
     f.meta_ = meta;
     if (f.meta_.stride == 0) {
-      f.meta_.stride =
-          f.meta_.width * static_cast<uint32_t>(BytesPerPixel(f.meta_.format));
+      f.meta_.stride = CheckedDefaultStride(f.meta_.width, f.meta_.format);
     }
     f.aligned_storage_ = std::move(storage);
     f.data_offset_ = offset;
@@ -531,11 +578,20 @@ class Frame {
 
   bool holds_image() const noexcept {
     if (meta_.width == 0 || meta_.height == 0) return false;
-    const size_t min_row =
-        static_cast<size_t>(meta_.width) * BytesPerPixel(meta_.format);
+    const size_t bpp = BytesPerPixel(meta_.format);
+    if (static_cast<size_t>(meta_.width) >
+        std::numeric_limits<size_t>::max() / bpp) {
+      return false;
+    }
+    const size_t min_row = static_cast<size_t>(meta_.width) * bpp;
     if (meta_.stride < min_row) return false;
-    const size_t required =
-        static_cast<size_t>(meta_.stride) * (meta_.height - 1) + min_row;
+    const size_t stride_sz = static_cast<size_t>(meta_.stride);
+    const size_t prior_rows = static_cast<size_t>(meta_.height - 1u);
+    if (prior_rows > 0u &&
+        stride_sz > (std::numeric_limits<size_t>::max() - min_row) / prior_rows) {
+      return false;
+    }
+    const size_t required = stride_sz * prior_rows + min_row;
     return data() != nullptr && size() >= required;
   }
 
@@ -670,16 +726,13 @@ inline int64_t ComputeEffectiveCaptureNs(
 }
 
 // Triple-buffered newest-wins handoff between capture and detector threads.
-// Uses page-aligned, page-rounded AlignedByteBuffer slots so published frames
-// wrap zero-copy on Apple Silicon Metal without staging memcpy.
+// Uses a thread-safe page-aligned AlignedByteBuffer recycle pool with
+// std::shared_ptr custom deleters so published frames wrap zero-copy on Apple
+// Silicon Metal without staging memcpy AND recycle with strict C++23
+// happens-before synchronization (never relying on shared_ptr::use_count()).
 class FrameMailbox {
  public:
-  FrameMailbox() {
-    for (auto& slot : slots_) {
-      slot.storage = std::make_shared<AlignedByteBuffer>();
-      slot.frame = Frame(0, 0, 0, 0, 0, 0, 0, PixelFormat::kGray8, slot.storage);
-    }
-  }
+  FrameMailbox() : pool_(std::make_shared<BufferPool>()) {}
   FrameMailbox(const FrameMailbox&) = delete;
   FrameMailbox& operator=(const FrameMailbox&) = delete;
 
@@ -699,22 +752,26 @@ class FrameMailbox {
     // PublishFrame()) so filling_ and slots_[filling_] have a single writer.
     std::lock_guard pub_lock(publish_mu_);
     Slot& slot = slots_[filling_];
+    // Release filling_'s previous Frame first: if no external consumer still
+    // holds a copy of its shared_ptr, the custom deleter immediately recycles
+    // the exact page-aligned buffer into pool_ with full shared_ptr acq_rel
+    // synchronization (zero allocations in steady state, zero TSan races).
+    slot.frame = Frame();
+
     const size_t bytes = frame.size();
     const size_t target_cap =
         std::max(bytes, reserved_bytes_.load(std::memory_order_relaxed));
-    if (slot.storage.use_count() > 2) {
-      slot.storage = std::make_shared<AlignedByteBuffer>();
-      if (target_cap > 0) slot.storage->Reserve(target_cap);
-      slot.frame = Frame(0, 0, 0, 0, 0, 0, 0, PixelFormat::kGray8, slot.storage);
-    } else {
-      std::atomic_thread_fence(std::memory_order_acquire);
-      if (target_cap > slot.storage->capacity()) {
-        slot.storage->Reserve(target_cap);
-      }
-    }
-    slot.storage->Resize(bytes);
-    std::memcpy(slot.storage->data(), frame.data(), bytes);
-    slot.frame.set_metadata(frame.metadata());
+    auto raw_buf = pool_->Acquire(target_cap);
+    raw_buf->Resize(bytes);
+    std::memcpy(raw_buf->data(), frame.data(), bytes);
+
+    std::shared_ptr<BufferPool> pool_ref = pool_;
+    std::shared_ptr<AlignedByteBuffer> shared_buf(
+        raw_buf.release(),
+        [pool_ref = std::move(pool_ref)](AlignedByteBuffer* ptr) noexcept {
+          pool_ref->Release(ptr);
+        });
+    slot.frame = Frame::OwnedAligned(frame.metadata(), std::move(shared_buf));
     {
       std::lock_guard lock(mutex_);
       std::swap(filling_, ready_);
@@ -753,11 +810,44 @@ class FrameMailbox {
   }
 
  private:
+  struct BufferPool {
+    std::mutex mu;
+    std::vector<std::unique_ptr<AlignedByteBuffer>> free_list;
+
+    std::unique_ptr<AlignedByteBuffer> Acquire(size_t target_cap) {
+      std::unique_ptr<AlignedByteBuffer> buf;
+      {
+        std::lock_guard lk(mu);
+        if (!free_list.empty()) {
+          buf = std::move(free_list.back());
+          free_list.pop_back();
+        }
+      }
+      if (!buf) {
+        buf = std::make_unique<AlignedByteBuffer>();
+      }
+      if (target_cap > buf->capacity()) {
+        buf->Reserve(target_cap);
+      }
+      return buf;
+    }
+
+    void Release(AlignedByteBuffer* ptr) noexcept {
+      if (!ptr) return;
+      std::unique_ptr<AlignedByteBuffer> owned(ptr);
+      owned->clear();
+      std::lock_guard lk(mu);
+      if (free_list.size() < kFrameMailboxMaxPooledBuffers) {
+        free_list.push_back(std::move(owned));
+      }
+    }
+  };
+
   struct Slot {
-    std::shared_ptr<AlignedByteBuffer> storage;
     Frame frame;
   };
 
+  std::shared_ptr<BufferPool> pool_;
   std::array<Slot, kFrameMailboxSlotCount> slots_;
   std::mutex publish_mu_;
   mutable std::mutex mutex_;
@@ -774,12 +864,28 @@ inline std::vector<uint8_t> EncodeGray8Bmp(const uint8_t* gray, uint32_t width,
                                            uint32_t height,
                                            uint32_t stride = 0) {
   if (!gray || width == 0 || height == 0) return {};
-  if (stride == 0) stride = width;
-  const uint32_t row_padded =
-      (width + (kBmpRowAlignBytes - 1u)) & ~(kBmpRowAlignBytes - 1u);
-  const uint32_t pixel_offset = kBmpMinHeaderBytes + kBmpGrayPaletteBytes;
-  const uint32_t pixel_bytes = row_padded * height;
-  const uint32_t file_size = pixel_offset + pixel_bytes;
+  if (width > kMaxFrameDimensionPx || height > kMaxFrameDimensionPx) return {};
+  if (stride == 0) {
+    stride = width;
+  } else if (stride < width) {
+    return {};
+  }
+  const uint64_t row_padded_u64 =
+      (static_cast<uint64_t>(width) + (kBmpRowAlignBytes - 1u)) &
+      ~static_cast<uint64_t>(kBmpRowAlignBytes - 1u);
+  const uint64_t pixel_offset_u64 =
+      static_cast<uint64_t>(kBmpMinHeaderBytes) + kBmpGrayPaletteBytes;
+  const uint64_t pixel_bytes_u64 =
+      row_padded_u64 * static_cast<uint64_t>(height);
+  const uint64_t file_size_u64 = pixel_offset_u64 + pixel_bytes_u64;
+  if (file_size_u64 > std::numeric_limits<uint32_t>::max() ||
+      height > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+    return {};
+  }
+  const uint32_t row_padded = static_cast<uint32_t>(row_padded_u64);
+  const uint32_t pixel_offset = static_cast<uint32_t>(pixel_offset_u64);
+  const uint32_t pixel_bytes = static_cast<uint32_t>(pixel_bytes_u64);
+  const uint32_t file_size = static_cast<uint32_t>(file_size_u64);
 
   std::vector<uint8_t> out(file_size, 0);
   auto put16 = [&](size_t off, uint16_t v) {

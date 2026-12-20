@@ -11247,8 +11247,8 @@ TEST(VisionServerTest,
     return {CaptureDevice{
         .id = "live-cam-1",
         .name = "ml-intake",
-        .usb_port = "usb-port-ml",
         .stable_key = "usb-port-ml",
+        .usb_port = "usb-port-ml",
     }};
   };
   cfg.camera_source_factory =
@@ -12385,8 +12385,8 @@ TEST(VisionServerTest, AsyncDepthSlamMatchesExactSourceSequenceColorFrame) {
     return {CaptureDevice{
         .id = "seq-rgb-cam",
         .name = "depth-cam",
-        .usb_port = "usb-seq-rgb",
         .stable_key = "usb-seq-rgb",
+        .usb_port = "usb-seq-rgb",
     }};
   };
   cfg.camera_source_factory =
