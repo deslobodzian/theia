@@ -34,6 +34,7 @@ ALLOWED_KINDS = frozenset({"ml_depth", "ml_object", "field_3d"})
 ALLOWED_MODEL_EXTENSIONS = (".mlpackage", ".mlmodelc", ".mlmodel", ".onnx")
 ALLOWED_FIELD_EXTENSIONS = (".glb",)
 HTTP_USER_AGENT = "theia-vision-cli/1.0"
+MODE_FILE_PUBLIC = 0o644
 ZIP_SYMLINK_MODE = stat.S_IFLNK
 ZIP_MODE_MASK = 0o170000
 ZIP_EXTERNAL_ATTR_MODE_SHIFT = 16
@@ -289,6 +290,22 @@ def verify_entry_integrity(entry: dict[str, Any], models_dir: str, fields_dir: s
     return True, "ok (bundle present)"
 
 
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail-closed redirect handler validating destination URL before connecting."""
+
+    def __init__(self, *, allow_http_localhost: bool) -> None:
+        super().__init__()
+        self._allow_http_localhost = allow_http_localhost
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        target = urllib.parse.urljoin(req.full_url, newurl)
+        if not is_allowed_download_url(
+            target, allow_http_localhost=self._allow_http_localhost
+        ):
+            raise ValueError(f"disallowed redirect URL: {target}")
+        return super().redirect_request(req, fp, code, msg, headers, target)
+
+
 def _download_verified_file(
     url: str,
     expected_sha256: str,
@@ -310,13 +327,16 @@ def _download_verified_file(
         hasher = hashlib.sha256()
         req = urllib.request.Request(url, headers={"User-Agent": HTTP_USER_AGENT})
         parsed = urllib.parse.urlsplit(url)
+        handlers: list[urllib.request.BaseHandler] = [
+            _SafeRedirectHandler(allow_http_localhost=allow_http_localhost)
+        ]
         if allow_http_localhost and parsed.hostname in ("127.0.0.1", "localhost"):
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            open_cm = opener.open(req, timeout=timeout_s)
-        else:
-            open_cm = urllib.request.urlopen(req, timeout=timeout_s)
+            handlers.append(urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(*handlers)
+        os.fchmod(fd, MODE_FILE_PUBLIC)
         with os.fdopen(fd, "wb") as out_f:
-            with open_cm as resp:
+            fd = -1
+            with opener.open(req, timeout=timeout_s) as resp:
                 final_url = resp.geturl()
                 if final_url and not is_allowed_download_url(
                     final_url, allow_http_localhost=allow_http_localhost
@@ -329,6 +349,8 @@ def _download_verified_file(
                     hasher.update(chunk)
                     out_f.write(chunk)
                     total_bytes += len(chunk)
+            out_f.flush()
+            os.fsync(out_f.fileno())
         actual = hasher.hexdigest()
         if actual != expected_sha256:
             raise ValueError(
@@ -338,6 +360,11 @@ def _download_verified_file(
         tmp_path = ""
         return total_bytes
     finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         if tmp_path and os.path.exists(tmp_path):
             try:
                 os.unlink(tmp_path)

@@ -88,6 +88,10 @@ TX_TOKEN_BYTES = 16
 TX_FILE_MODE = 0o600
 COMMIT_FILE_MODE = 0o644
 MAX_COMMIT_FILE_BYTES = 256
+S_IFMT_MASK = 0o170000
+S_IFREG_MODE = 0o100000
+SSH_TRANSPORT_ERROR_EXIT_CODE = 255
+IPV4_LIMITED_BROADCAST = ipaddress.IPv4Address("255.255.255.255")
 EXIT_CODE_USAGE_ERROR = 2
 EXIT_CODE_SIGINT = 130
 
@@ -217,13 +221,18 @@ def validate_ipv4(value: str, label: str = "IPv4 address") -> str:
         addr = ipaddress.IPv4Address(raw)
     except ValueError as exc:
         raise ValueError(f"invalid {label} {value!r}: {exc}") from exc
+    if addr.is_unspecified or addr.is_multicast or addr == IPV4_LIMITED_BROADCAST:
+        raise ValueError(f"invalid {label} {value!r}: unusable host address")
     return str(addr)
 
 
 def validate_netmask(value: str) -> str:
-    raw = validate_ipv4(value, "subnet mask")
+    raw = (value or "").strip()
+    if not raw:
+        raise ValueError("subnet mask must not be empty")
     try:
-        net = ipaddress.IPv4Network(f"0.0.0.0/{raw}", strict=False)
+        addr = ipaddress.IPv4Address(raw)
+        net = ipaddress.IPv4Network(f"0.0.0.0/{addr}", strict=False)
     except ValueError as exc:
         raise ValueError(f"invalid contiguous subnet mask {value!r}: {exc}") from exc
     if net.prefixlen < MIN_IPV4_PREFIX_LEN or net.prefixlen > MAX_IPV4_PREFIX_LEN:
@@ -780,11 +789,19 @@ def _restore_snapshot(snap: Dict[str, Any]) -> List[str]:
 
     hostnames = snap.get("hostnames") or {}
     for key in ("LocalHostName", "HostName", "ComputerName"):
+        if key not in hostnames:
+            continue
         val = str(hostnames.get(key) or "")
         if val:
             p = run_cmd(["scutil", "--set", key, val])
             if p.returncode != 0:
                 errors.append(f"scutil --set {key} {val}: {_decode(p.stderr).strip()}")
+        elif key == "HostName":
+            # HostName is unset by default on macOS; clear it on rollback so a
+            # newly set HostName does not stick around after reverting.
+            p = run_cmd(["scutil", "--set", "HostName", ""])
+            if p.returncode != 0:
+                errors.append(f"scutil --set HostName '': {_decode(p.stderr).strip()}")
     return errors
 
 
@@ -831,20 +848,29 @@ def _write_private_json(path: str, data: Dict[str, Any]) -> None:
 
 
 def _check_commit_file(commit_path: str, expected_token: str) -> bool:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        st = os.lstat(commit_path)
+        fd = os.open(commit_path, flags)
     except OSError:
         return False
-    if not os.path.isfile(commit_path) or os.path.islink(commit_path):
-        return False
-    if st.st_size > MAX_COMMIT_FILE_BYTES:
-        return False
     try:
-        with open(commit_path, encoding="utf-8") as f:
-            content = f.read().strip()
+        st = os.fstat(fd)
+        if (st.st_mode & S_IFMT_MASK) != S_IFREG_MODE:
+            return False
+        if st.st_size > MAX_COMMIT_FILE_BYTES:
+            return False
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
+            fd = -1
+            content = f.read(MAX_COMMIT_FILE_BYTES + 1).strip()
         return secrets.compare_digest(content, expected_token)
     except OSError:
         return False
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _cleanup_tx_files(paths: Dict[str, str], *, keep_script: bool = False) -> None:
@@ -990,6 +1016,8 @@ def _ssh_base_opts(
     host_key_alias: str = "",
     batch_mode: bool = False,
     port: Optional[int] = None,
+    identity_files: Optional[Sequence[str]] = None,
+    identities_only: bool = False,
 ) -> List[str]:
     opts = [
         "-o", f"ConnectTimeout={connect_timeout_s}",
@@ -1002,22 +1030,31 @@ def _ssh_base_opts(
         opts.extend(["-o", f"HostKeyAlias={host_key_alias}"])
     if port is not None and port != PORT_SSH:
         opts.extend(["-p", str(port)])
+    if identities_only:
+        opts.extend(["-o", "IdentitiesOnly=yes"])
+    if identity_files:
+        for id_file in identity_files:
+            if id_file:
+                opts.extend(["-i", id_file])
     return opts
 
 
 def _resolve_ssh_alias_info(target: str) -> Dict[str, Any]:
-    """Resolve effective SSH user, canonical hostname, HostKeyAlias, and port via `ssh -G`."""
+    """Resolve effective SSH user, canonical hostname, HostKeyAlias, port, and identity keys via `ssh -G`."""
     user, bare = split_user_host(target)
     info: Dict[str, Any] = {
         "user": user,
         "hostname": bare,
         "host_key_alias": bare,
         "port": None,
+        "identity_files": [],
+        "identities_only": False,
     }
     p = run_cmd(["ssh", "-G", "--", target], timeout_s=SSH_CONNECT_TIMEOUT_S)
     if p.returncode != 0:
         return info
     explicit_alias = ""
+    seen_identities: Set[str] = set()
     for raw in _decode(p.stdout).splitlines():
         parts = raw.strip().split(None, 1)
         if len(parts) != 2:
@@ -1036,6 +1073,13 @@ def _resolve_ssh_alias_info(target: str) -> Dict[str, Any]:
                     info["port"] = parsed_port
             except ValueError:
                 pass
+        elif k == "identityfile" and v and v.lower() != "none":
+            expanded = os.path.expanduser(v)
+            if expanded not in seen_identities:
+                seen_identities.add(expanded)
+                info["identity_files"].append(expanded)
+        elif k == "identitiesonly":
+            info["identities_only"] = (v.lower() == "yes")
     info["host_key_alias"] = explicit_alias or info["hostname"] or bare
     return info
 
@@ -1133,6 +1177,8 @@ def run_remote_readonly_json(
     *,
     host_key_alias: str = "",
     port: Optional[int] = None,
+    identity_files: Optional[Sequence[str]] = None,
+    identities_only: bool = False,
     timeout_s: int = REMOTE_CMD_TIMEOUT_S,
 ) -> Dict[str, Any]:
     """Stream frc_net.py over SSH stdin for non-sudo execution returning JSON."""
@@ -1143,6 +1189,8 @@ def run_remote_readonly_json(
             connect_timeout_s=min(SSH_CONNECT_TIMEOUT_S, timeout_s),
             host_key_alias=host_key_alias,
             port=port,
+            identity_files=identity_files,
+            identities_only=identities_only,
         )
         + ["--", target, remote_cmd]
     )
@@ -1177,8 +1225,17 @@ def _stage_script_on_remote(
             f"failed to stage frc_net.py on {target}: {_decode(res.stderr).strip() or _decode(res.stdout).strip()}"
         )
     lines = _decode(res.stdout).splitlines()
+    if not lines:
+        raise RuntimeError(f"failed to stage frc_net.py on {target}: empty response")
+    expected_script = os.path.join(TX_BASE_DIR, f"frc_net_tx_{tx_id}.py")
+    expected_res = os.path.join(TX_BASE_DIR, f"frc_net_res_{tx_id}.json") if create_result_file else ""
     staged_path = lines[-2].strip() if len(lines) >= 2 else lines[-1].strip()
     res_path = lines[-1].strip() if len(lines) >= 2 else ""
+    if staged_path != expected_script or res_path != expected_res:
+        raise RuntimeError(
+            f"unexpected remote staging output on {target}: "
+            f"got ({staged_path!r}, {res_path!r})"
+        )
     return staged_path, res_path
 
 
@@ -1187,6 +1244,12 @@ def _remote_sudo_needs_tty(target: str, *, host_key_alias: str = "") -> bool:
         ["ssh"] + _ssh_base_opts(host_key_alias=host_key_alias) + ["--", target, "sudo -n true"],
         timeout_s=SSH_CONNECT_TIMEOUT_S,
     )
+    if probe.returncode == SSH_TRANSPORT_ERROR_EXIT_CODE:
+        detail = (_decode(probe.stderr) or _decode(probe.stdout)).strip()
+        raise RuntimeError(
+            f"SSH connection to {target} failed"
+            + (f": {detail}" if detail else f" (exit {probe.returncode})")
+        )
     return probe.returncode != 0
 
 
@@ -1273,6 +1336,8 @@ def confirm_remote_transaction(
     rollback_s: int,
     host_key_alias: str,
     port: Optional[int] = None,
+    identity_files: Optional[Sequence[str]] = None,
+    identities_only: bool = False,
     verify_ip: str = "",
     interface_name: str = "",
 ) -> Tuple[bool, str]:
@@ -1298,6 +1363,8 @@ def confirm_remote_transaction(
                 rem_args,
                 host_key_alias=host_key_alias,
                 port=port,
+                identity_files=identity_files,
+                identities_only=identities_only,
                 timeout_s=SSH_CONFIRM_TIMEOUT_S,
             )
             if res.get("ok") and res.get("confirmed"):
@@ -1724,6 +1791,8 @@ def cmd_static(args: argparse.Namespace) -> int:
         rollback_s=spec["rollback_s"],
         host_key_alias=ssh_info["host_key_alias"],
         port=ssh_info.get("port"),
+        identity_files=ssh_info.get("identity_files"),
+        identities_only=bool(ssh_info.get("identities_only")),
         verify_ip=spec["ip"],
         interface_name=service_name,
     )
@@ -1833,6 +1902,8 @@ def cmd_dhcp(args: argparse.Namespace) -> int:
         rollback_s=rollback_s,
         host_key_alias=ssh_info["host_key_alias"],
         port=ssh_info.get("port"),
+        identity_files=ssh_info.get("identity_files"),
+        identities_only=bool(ssh_info.get("identities_only")),
         interface_name=service_name,
     )
     if not ok:
@@ -2030,10 +2101,26 @@ def _emit_internal_result(args: argparse.Namespace, payload: Dict[str, Any]) -> 
     res_file = getattr(args, "internal_result_file", "")
     text = json.dumps(payload, sort_keys=True)
     if res_file:
-        if os.path.islink(res_file):
-            raise RuntimeError(f"refusing symlink result file {res_file}")
-        with open(res_file, "w", encoding="utf-8") as f:
-            f.write(text + "\n")
+        flags = os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(res_file, flags)
+        except OSError as exc:
+            raise RuntimeError(f"refusing unsafe result file {res_file}: {exc}") from exc
+        try:
+            st = os.fstat(fd)
+            if (st.st_mode & S_IFMT_MASK) != S_IFREG_MODE:
+                raise RuntimeError(f"refusing non-regular result file {res_file}")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                fd = -1
+                f.write(text + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
     else:
         print(text, flush=True)
     return 0

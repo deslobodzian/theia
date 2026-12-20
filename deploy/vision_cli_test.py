@@ -2339,5 +2339,173 @@ interface = "USB 10/100/1000 LAN"
             self.assertEqual(captured[-1].interface, "")
 
 
+class DeployHardeningRegressionTest(unittest.TestCase):
+    def test_netmask_and_broadcast_validation(self):
+        with self.assertRaises(ValueError):
+            cli.validate_ipv4_host("255.255.255.255", "address")
+        for bad_mask in ("0.0.0.0", "255.255.255.255", "255.0.255.0"):
+            with self.assertRaises(ValueError):
+                cli.validate_netmask(bad_mask)
+        self.assertEqual(cli.validate_netmask("255.255.255.0"), "255.255.255.0")
+
+    def test_sudo_probe_ssh_255_fails_fast_without_prompting(self):
+        ssh = cli.SshSession("vision@10.56.87.11")
+        fake_stdin = mock.MagicMock()
+        fake_stdin.isatty.return_value = True
+        with mock.patch.object(sys, "stdin", fake_stdin), \
+             mock.patch.object(
+                 ssh,
+                 "run_const",
+                 return_value=mock.MagicMock(returncode=255, stdout="", stderr="No route to host"),
+             ), \
+             mock.patch.object(cli.getpass, "getpass") as getpass_mock:
+            res = ssh.call_agent("gate-and-restart", {"prefix": "/opt/frc-vision"}, use_sudo=True)
+        self.assertFalse(res["ok"])
+        self.assertIn("No route to host", res["error"])
+        getpass_mock.assert_not_called()
+
+    def test_gate_and_restart_timeout_triggers_rollback_recovery(self):
+        with tempfile.TemporaryDirectory() as td:
+            os.makedirs(os.path.join(td, "web", "dist"))
+            with open(os.path.join(td, "web", "dist", "index.html"), "w", encoding="utf-8") as f:
+                f.write("<html></html>\n")
+            with open(os.path.join(td, "deploy.toml"), "w", encoding="utf-8") as f:
+                f.write(
+                    "[robot]\nteam = 5687\n\n"
+                    "[vision_host]\naddress = \"10.56.87.11\"\nssh_user = \"vision\"\n"
+                )
+            verbs: list[str] = []
+            restart_calls = {"n": 0}
+
+            class FakeSession:
+                def __init__(self, target, **_kw):
+                    self.target = target
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_a):
+                    self.close()
+                    return False
+
+                def close(self):
+                    pass
+
+                def run_const(self, *_a, **_kw):
+                    return mock.MagicMock(returncode=0, stdout="", stderr="")
+
+                def rsync_cmd(self, *_a, **_kw):
+                    return None
+
+                def stage0_probe(self):
+                    return {"os": "Darwin", "arch": "arm64", "clt_ok": True, "filevault": "FileVault is Off.", "ssh_connection": ""}
+
+                def call_agent(self, verb, _payload, **_kw):
+                    verbs.append(verb)
+                    if verb == "probe":
+                        return {
+                            "ok": True,
+                            "gate": {"classification": "CONFIRMED_SAFE", "code": "UNLOCKED_SAVED", "detail": "ok"},
+                        }
+                    if verb == "remote-build":
+                        return {
+                            "ok": True,
+                            "bundle_id": "new-b2",
+                            "previous": "bundles/old-b1",
+                            "manifest": {"bundle_id": "new-b2", "binary_sha256": "a" * 64},
+                        }
+                    if verb == "gate-and-restart":
+                        restart_calls["n"] += 1
+                        if restart_calls["n"] == 1:
+                            raise subprocess.TimeoutExpired(cmd=["ssh"], timeout=60)
+                        return {"ok": True, "pre_pid": 123}
+                    if verb == "rollback":
+                        return {
+                            "ok": True,
+                            "current": "bundles/old-b1",
+                            "manifest": {"bundle_id": "old-b1", "binary_sha256": "b" * 64},
+                        }
+                    if verb == "verify-service":
+                        return {"ok": True, "live_state": {}, "manifest": {"bundle_id": "old-b1"}}
+                    return {"ok": True}
+
+            with mock.patch.object(cli, "SshSession", FakeSession), \
+                 mock.patch.object(cli, "check_git_clean", return_value=("deadbeef", False, "")), \
+                 mock.patch.object(cli, "ensure_submodules_present"), \
+                 mock.patch.object(cli.platform, "system", return_value="Linux"), \
+                 mock.patch.object(cli.platform, "machine", return_value="x86_64"):
+                rc = cli.main(["--repo", td, "deploy", "vision@10.56.87.11", "--skip-assets", "--skip-web"])
+            self.assertEqual(rc, 1)
+            self.assertEqual(
+                verbs,
+                ["probe", "remote-build", "gate-and-restart", "rollback", "gate-and-restart", "verify-service"],
+            )
+
+    def test_model_assets_safe_redirect_handler_blocks_downgrade_and_sets_0644(self):
+        import hashlib
+        import http.server
+        import stat
+        import threading
+
+        import model_assets
+
+        handler = model_assets._SafeRedirectHandler(allow_http_localhost=False)
+        req = model_assets.urllib.request.Request("https://example.com/model.onnx")
+        with self.assertRaises(ValueError):
+            handler.redirect_request(req, None, 302, "Found", {}, "http://169.254.169.254/latest/meta-data")
+
+        payload = b"hello-verified-model"
+        digest = hashlib.sha256(payload).hexdigest()
+
+        class _RedirectAndServe(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                if self.path == "/bad-redirect":
+                    self.send_response(302)
+                    self.send_header("Location", "http://example.com/evil.onnx")
+                    self.end_headers()
+                    return
+                if self.path == "/good.onnx":
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, _fmt, *_args):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), _RedirectAndServe)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                dst = os.path.join(td, "model.onnx")
+                with self.assertRaises(ValueError):
+                    model_assets._download_verified_file(
+                        f"http://127.0.0.1:{port}/bad-redirect",
+                        digest,
+                        dst,
+                        timeout_s=2.0,
+                        allow_http_localhost=True,
+                    )
+                self.assertFalse(os.path.exists(dst))
+
+                n = model_assets._download_verified_file(
+                    f"http://127.0.0.1:{port}/good.onnx",
+                    digest,
+                    dst,
+                    timeout_s=2.0,
+                    allow_http_localhost=True,
+                )
+                self.assertEqual(n, len(payload))
+                self.assertEqual(stat.S_IMODE(os.stat(dst).st_mode), 0o644)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -855,6 +855,69 @@ class SubnetScanTest(unittest.TestCase):
         parsed_out = json.loads(out.getvalue())
         self.assertEqual(parsed_out["subnet"], "10.56.87.0/24")
 
+    def test_hardening_ipv4_hostname_restore_ssh_identity_and_transport_errors(self):
+        # 1. Non-unicast host IPv4 addresses fail closed.
+        for bad_ip in ("0.0.0.0", "224.0.0.1", "255.255.255.255"):
+            with self.assertRaises(ValueError):
+                frc_net.validate_ipv4(bad_ip)
+
+        # 2. _restore_snapshot clears HostName when snapshot recorded empty HostName.
+        seen_cmds = []
+        with mock.patch.object(frc_net, "run_cmd", side_effect=lambda argv, **_kw: (seen_cmds.append(list(argv)), _cp())[1]):
+            errs = frc_net._restore_snapshot({
+                "service": "Ethernet",
+                "info": {"mode": "dhcp"},
+                "dns": [],
+                "hostnames": {"LocalHostName": "orig-mini", "HostName": "", "ComputerName": "orig-mini"},
+            })
+        self.assertEqual(errs, [])
+        self.assertIn(["scutil", "--set", "HostName", ""], seen_cmds)
+
+        # 3. _resolve_ssh_alias_info preserves IdentityFile & IdentitiesOnly.
+        fake_ssh_g = (
+            "user outliers\n"
+            "hostname 10.56.87.11\n"
+            "port 2222\n"
+            "identityfile ~/.ssh/id_frc\n"
+            "identitiesonly yes\n"
+        )
+        with mock.patch.object(frc_net, "run_cmd", return_value=_cp(fake_ssh_g)):
+            info = frc_net._resolve_ssh_alias_info("vision-mini")
+        self.assertTrue(info["identities_only"])
+        self.assertEqual(info["identity_files"], [os.path.expanduser("~/.ssh/id_frc")])
+        opts = frc_net._ssh_base_opts(
+            port=info["port"],
+            identity_files=info["identity_files"],
+            identities_only=info["identities_only"],
+        )
+        self.assertIn("IdentitiesOnly=yes", opts)
+        self.assertIn("-i", opts)
+        self.assertIn(os.path.expanduser("~/.ssh/id_frc"), opts)
+
+        # 4. SSH exit 255 in _remote_sudo_needs_tty raises RuntimeError (not TTY prompt).
+        with mock.patch.object(frc_net, "run_cmd", return_value=_cp(stderr="Connection refused", returncode=255)):
+            with self.assertRaises(RuntimeError) as cm:
+                frc_net._remote_sudo_needs_tty("outliers@10.56.87.11")
+            self.assertIn("Connection refused", str(cm.exception))
+
+        # 5. Empty or unexpected staging stdout raises RuntimeError (no IndexError).
+        with mock.patch.object(frc_net, "run_cmd", return_value=_cp(stdout="", returncode=0)):
+            with self.assertRaises(RuntimeError):
+                frc_net._stage_script_on_remote("outliers@10.56.87.11", "0123456789abcdef")
+
+        # 6. _emit_internal_result refuses symlinks via O_NOFOLLOW.
+        with tempfile.TemporaryDirectory() as td:
+            real_target = os.path.join(td, "real.json")
+            with open(real_target, "w", encoding="utf-8") as f:
+                f.write("original")
+            sym_res = os.path.join(td, "sym.json")
+            os.symlink(real_target, sym_res)
+            fake_args = mock.MagicMock(internal_result_file=sym_res)
+            with self.assertRaises(RuntimeError):
+                frc_net._emit_internal_result(fake_args, {"ok": True})
+            with open(real_target, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "original")
+
 
 if __name__ == "__main__":
     unittest.main()

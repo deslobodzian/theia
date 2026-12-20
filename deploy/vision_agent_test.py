@@ -3078,6 +3078,61 @@ class DeployAuditHardeningTest(unittest.TestCase):
                 self.assertTrue(rb["ok"], rb)
                 self.assertEqual(cmds[0][0], "/usr/local/bin/bazelisk")
 
+    def test_verb_install_constrains_stage_rel_and_never_wipes_home(self):
+        with tempfile.TemporaryDirectory() as td:
+            sentinel = os.path.join(td, "keep.txt")
+            with open(sentinel, "w", encoding="utf-8") as f:
+                f.write("important")
+            docs_dir = os.path.join(td, "Documents")
+            os.makedirs(docs_dir)
+            doc_sentinel = os.path.join(docs_dir, "notes.txt")
+            with open(doc_sentinel, "w", encoding="utf-8") as f:
+                f.write("notes")
+            with mock.patch.dict(os.environ, {"HOME": td}):
+                for bad_rel in ("", ".", "..", "Documents", ".cache/frc-vision-remote-build/stage_short", ".cache/other/stage_0123456789abcdef"):
+                    with self.assertRaises(ValueError, msg=f"stage_rel={bad_rel!r} should be rejected"):
+                        agent.verb_install({"prefix": "/opt/frc-vision", "stage_rel": bad_rel, "cleanup_stage": True})
+                # Symlink inside .cache must also be rejected before touching filesystem.
+                os.makedirs(os.path.join(td, ".cache", "frc-vision-remote-build"), exist_ok=True)
+                sym_stage = os.path.join(td, ".cache", "frc-vision-remote-build", "stage_0123456789abcdef")
+                os.symlink(docs_dir, sym_stage)
+                with self.assertRaises(ValueError):
+                    agent.verb_install({
+                        "prefix": "/opt/frc-vision",
+                        "stage_rel": ".cache/frc-vision-remote-build/stage_0123456789abcdef",
+                        "cleanup_stage": True,
+                    })
+            self.assertTrue(os.path.isfile(sentinel))
+            self.assertTrue(os.path.isfile(doc_sentinel))
+
+    def test_netmask_ipv4_logs_clean_and_systemd_unit_hardening(self):
+        with self.assertRaises(ValueError):
+            agent.validate_ipv4_host("255.255.255.255", "ip")
+        for bad_mask in ("0.0.0.0", "255.255.255.255", "255.0.255.0"):
+            with self.assertRaises(ValueError):
+                agent.validate_netmask(bad_mask)
+        self.assertEqual(agent.validate_netmask("255.255.255.0"), "255.255.255.0")
+
+        with tempfile.TemporaryDirectory() as td:
+            for bad_lines in (0, -5, True, agent.MAX_LOG_TAIL_LINES + 1, "abc"):
+                with self.assertRaises(ValueError):
+                    agent.verb_logs({"prefix": td, "lines": bad_lines})
+            for bad_keep in (0, -1, True, "abc"):
+                with self.assertRaises(ValueError):
+                    agent.verb_clean({"prefix": td, "keep": bad_keep})
+
+            unit_path = os.path.join(td, "frc-vision.service")
+            with mock.patch.dict(os.environ, {"VISION_SYSTEMD_UNIT_PATH": unit_path}):
+                written = agent._write_linux_systemd_unit("vision", "/opt/frc-vision")
+                self.assertEqual(written, unit_path)
+                self.assertEqual(stat.S_IMODE(os.stat(unit_path).st_mode), 0o644)
+
+                sym_unit = os.path.join(td, "sym.service")
+                os.symlink(unit_path, sym_unit)
+            with mock.patch.dict(os.environ, {"VISION_SYSTEMD_UNIT_PATH": sym_unit}):
+                with self.assertRaises(ValueError):
+                    agent._write_linux_systemd_unit("vision", "/opt/frc-vision")
+
 
 if __name__ == "__main__":
     unittest.main()

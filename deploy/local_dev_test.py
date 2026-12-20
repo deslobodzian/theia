@@ -21,7 +21,7 @@ import vision_cli as cli  # noqa: E402
 MIN_PYTHON_VERSION = (3, 14)
 
 STDLIB_MODULES = {
-    "argparse", "collections", "os", "shlex", "shutil", "signal", "socket",
+    "argparse", "collections", "math", "os", "shlex", "shutil", "signal", "socket",
     "subprocess", "sys", "threading", "time", "urllib",
 }
 LOCAL_SIBLING_MODULES = {"model_assets"}
@@ -754,6 +754,23 @@ class ProcessSupervisorLiveTest(unittest.TestCase):
         }
         self.assertNotIn("_say", called_names)
         self.assertNotIn("print", called_names)
+
+    def test_rejects_non_finite_gyro_yaw_and_invalid_nt_host(self):
+        for bad_yaw in ("nan", "inf", "-inf"):
+            cli_argv, _ = ld.split_passthrough_argv(
+                ["dev", "--demo", "--mock-nt", f"--mock-nt-gyro-yaw-deg={bad_yaw}"]
+            )
+            args = cli.build_parser().parse_args(cli_argv)
+            with self.assertRaises(ValueError):
+                ld.validate_local_args(args, is_dev=True)
+
+        for bad_host in ("-oBad", "10.0.0.1 extra", "10.0.0.1\n"):
+            cli_argv, _ = ld.split_passthrough_argv(
+                ["dev", "--demo", f"--nt-host={bad_host}"]
+            )
+            args = cli.build_parser().parse_args(cli_argv)
+            with self.assertRaises(ValueError):
+                ld.validate_local_args(args, is_dev=True)
 
 
 if __name__ == "__main__":

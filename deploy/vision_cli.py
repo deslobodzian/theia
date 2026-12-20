@@ -135,7 +135,11 @@ NETWORK_CONFIRM_DEADLINE_S = 35.0  # Must confirm before the 45s auto-rollback t
 NETWORK_CONFIRM_RPC_TIMEOUT_S = 15.0
 NETWORK_CONFIRM_POLL_INTERVAL_S = 1.0
 NETWORK_TX_ID_BYTES = 12  # 96-bit hex transaction identifier.
-STAGE_DIR_TOKEN_BYTES = 6
+STAGE_DIR_TOKEN_BYTES = 8
+MIN_IPV4_PREFIX_LEN = 1
+MAX_IPV4_PREFIX_LEN = 31
+IPV4_LIMITED_BROADCAST = ipaddress.IPv4Address("255.255.255.255")
+SSH_TRANSPORT_ERROR_EXIT_CODE = 255
 
 # Mach-O (<mach-o/loader.h>, <mach-o/fat.h>, <mach/machine.h>) & ELF (<elf.h>) binary inspection.
 BINARY_HEADER_READ_BYTES = 28  # Covers Mach-O header and ELF e_machine field (bytes 18..20).
@@ -235,18 +239,23 @@ def validate_ipv4_host(value: str, label: str) -> str:
         addr = ipaddress.IPv4Address(value)
     except ValueError as exc:
         raise ValueError(f"invalid {label} {value!r}: expected IPv4 address") from exc
-    if addr.is_unspecified or addr.is_multicast:
+    if addr.is_unspecified or addr.is_multicast or addr == IPV4_LIMITED_BROADCAST:
         raise ValueError(f"invalid {label} {value!r}: unusable host address")
     return str(addr)
 
 
 def validate_netmask(value: str) -> str:
     try:
-        ipaddress.IPv4Network(f"0.0.0.0/{value}", strict=False)
         ipaddress.IPv4Address(value)
+        net = ipaddress.IPv4Network(f"0.0.0.0/{value}", strict=False)
     except ValueError as exc:
         raise ValueError(f"invalid netmask {value!r}") from exc
-    return value
+    if net.prefixlen < MIN_IPV4_PREFIX_LEN or net.prefixlen > MAX_IPV4_PREFIX_LEN:
+        raise ValueError(
+            f"invalid netmask {value!r}: prefix length must be in "
+            f"/{MIN_IPV4_PREFIX_LEN}../{MAX_IPV4_PREFIX_LEN}"
+        )
+    return str(net.netmask)
 
 
 def validate_prefix(p: str) -> str:
@@ -551,6 +560,38 @@ def _insert_toml_key(existing_text: str, section: str, key: str, value: Any) -> 
     return "".join(lines)
 
 
+def _atomic_write_text(path: str, content: str, *, mode: int | None = None) -> None:
+    if os.path.islink(path):
+        raise ValueError(f"refusing to overwrite symlink {path}")
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=f".{os.path.basename(path)}.tmp.",
+        dir=parent,
+    )
+    try:
+        if mode is not None:
+            os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = -1
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = ""
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path and os.path.lexists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def require_fact(
     cfg: dict[str, Any],
     section: str,
@@ -578,8 +619,7 @@ def require_fact(
                 with open(cfg["toml_path"], encoding="utf-8") as f:
                     old_txt = f.read()
             new_txt = _insert_toml_key(old_txt, section, key, val)
-            with open(cfg["toml_path"], "w", encoding="utf-8") as f:
-                f.write(new_txt)
+            _atomic_write_text(cfg["toml_path"], new_txt)
             say(f"saved [{section}].{key} to {cfg['toml_path']} (not auto-committed)")
         return val
 
@@ -938,13 +978,20 @@ class SshSession:
         sudo_pw = ""
         call_stdin = stdin_bytes
         if use_sudo:
-            if (
-                sys.stdin.isatty()
-                and self.run_const(
+            sudo_probe = None
+            if sys.stdin.isatty():
+                sudo_probe = self.run_const(
                     ["sudo", "-n", "true"],
                     timeout=SUDO_NONINTERACTIVE_CHECK_TIMEOUT_S,
-                ).returncode != 0
-            ):
+                )
+                if sudo_probe.returncode == SSH_TRANSPORT_ERROR_EXIT_CODE:
+                    err_txt = (sudo_probe.stderr or sudo_probe.stdout or "").strip()
+                    return {
+                        "ok": False,
+                        "error": f"SSH connection to {self.target} failed"
+                        + (f": {err_txt}" if err_txt else f" (exit {sudo_probe.returncode})"),
+                    }
+            if sudo_probe is not None and sudo_probe.returncode != 0:
                 sudo_pw = getpass.getpass(f"[sudo] password for {self.target}: ")
                 # Pre-validate credentials with `sudo -S -v` passing ONLY the password
                 # line so a mistyped password fails immediately on attempt 1 instead of
@@ -1146,9 +1193,11 @@ def _write_or_print_ssh_stanza(alias: str, ip: str, user: str, write_flag: bool)
     conf_d = os.path.join(ssh_dir, "config.d")
     os.makedirs(conf_d, mode=MODE_DIR_PRIVATE, exist_ok=True)
     own_file = os.path.join(conf_d, f"vision-{alias}.conf")
-    with open(own_file, "w", encoding="utf-8") as f:
-        f.write("# Managed by FRC vision provision\n" + stanza)
-    os.chmod(own_file, MODE_FILE_PRIVATE)
+    _atomic_write_text(
+        own_file,
+        "# Managed by FRC vision provision\n" + stanza,
+        mode=MODE_FILE_PRIVATE,
+    )
     main_cfg = os.path.join(ssh_dir, "config")
     inc_line = "Include config.d/vision-*.conf"
     existing = ""
@@ -1156,9 +1205,11 @@ def _write_or_print_ssh_stanza(alias: str, ip: str, user: str, write_flag: bool)
         with open(main_cfg, encoding="utf-8") as f:
             existing = f.read()
     if inc_line not in existing.splitlines():
-        with open(main_cfg, "w", encoding="utf-8") as f:
-            f.write(inc_line + "\n\n" + existing)
-        os.chmod(main_cfg, MODE_FILE_PRIVATE)
+        _atomic_write_text(
+            main_cfg,
+            inc_line + "\n\n" + existing,
+            mode=MODE_FILE_PRIVATE,
+        )
     say(f"wrote SSH config snippet {own_file}")
 
 
@@ -1961,18 +2012,24 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
         # macOS Aqua LaunchAgent runs as the robot user (no sudo!). Linux systemd needs sudo.
         need_sudo_restart = (s0["os"] != "Darwin")
         auto_rb = not bool(args.no_rollback)
-        rres = ssh.call_agent(
-            "gate-and-restart",
-            {
-                "prefix": cfg["prefix"],
-                "user": eff_user,
-                "port": cfg["port"],
-                "enable_boot": bool(args.enable_boot),
-                "force": bool(args.force),
-            },
-            use_sudo=need_sudo_restart,
-            timeout=AGENT_SERVICE_OP_TIMEOUT_S,
-        )
+        try:
+            rres = ssh.call_agent(
+                "gate-and-restart",
+                {
+                    "prefix": cfg["prefix"],
+                    "user": eff_user,
+                    "port": cfg["port"],
+                    "enable_boot": bool(args.enable_boot),
+                    "force": bool(args.force),
+                },
+                use_sudo=need_sudo_restart,
+                timeout=AGENT_SERVICE_OP_TIMEOUT_S,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            rres = {
+                "ok": False,
+                "error": f"gate-and-restart transport/timeout error: {exc}",
+            }
         if not rres.get("ok"):
             restart_err = str(rres.get("error") or "service restart failed")
             if not auto_rb:

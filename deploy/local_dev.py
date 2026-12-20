@@ -8,6 +8,7 @@ building while orchestrating multi-process local workflows:
 """
 
 import argparse
+import math
 import os
 import shlex
 import shutil
@@ -54,6 +55,8 @@ MIN_DEMO_CAMERAS = 1
 MAX_DEMO_CAMERAS = 4  # Synthetic multi-camera rig ceiling in vision_server.
 DEFAULT_DEMO_CAMERAS = 3
 MAX_REPLAY_FPS = 1000.0  # Upper sanity bound for offline recording playback speed.
+ASCII_PRINTABLE_MIN = 0x20
+ASCII_DEL = 0x7F
 
 # Subprocess, probe, readiness, and shutdown timings.
 GIT_SUBMODULE_STATUS_TIMEOUT_S = 5.0
@@ -531,8 +534,22 @@ def validate_local_args(args: argparse.Namespace, is_dev: bool) -> None:
             f"--nt-team must be in {MIN_CLI_FRC_TEAM_NUMBER}..{MAX_FRC_TEAM_NUMBER}, "
             f"got {args.nt_team}"
         )
-    if args.nt_host is not None and not args.nt_host.strip():
-        raise ValueError("--nt-host requires a non-empty hostname or IP")
+    if not math.isfinite(args.mock_nt_gyro_yaw_deg):
+        raise ValueError(
+            f"--mock-nt-gyro-yaw-deg must be finite, got {args.mock_nt_gyro_yaw_deg!r}"
+        )
+    if args.nt_host is not None:
+        raw_nt_host = args.nt_host
+        nt_host_stripped = raw_nt_host.strip()
+        if (
+            not nt_host_stripped
+            or nt_host_stripped.startswith("-")
+            or any(
+                ch.isspace() or ord(ch) < ASCII_PRINTABLE_MIN or ord(ch) == ASCII_DEL
+                for ch in raw_nt_host
+            )
+        ):
+            raise ValueError("--nt-host requires a valid single-token hostname or IP")
 
     if mode == "sim":
         _, probe_host = _resolve_sim_nt_target(args)

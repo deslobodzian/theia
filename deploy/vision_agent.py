@@ -52,6 +52,10 @@ TX_ID_RE = re.compile(r"^[a-f0-9]{8,64}\Z")
 LAYOUT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.json\Z")
 SIGN_ID_RE = re.compile(r"^[A-Za-z0-9 .,:_()/@+-]{1,128}\Z")
 BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,96}\Z")
+STAGE_REL_RE = re.compile(r"^\.cache/frc-vision-remote-build/stage_[0-9a-f]{12,}\Z")
+MIN_IPV4_PREFIX_LEN = 1
+MAX_IPV4_PREFIX_LEN = 31
+IPV4_LIMITED_BROADCAST = ipaddress.IPv4Address("255.255.255.255")
 
 NET_TX_DIR = os.environ.get("VISION_NET_TX_DIR", "/var/db/frc-vision")
 NET_RECOVER_LABEL = "com.frc.vision.net-recover"
@@ -354,18 +358,23 @@ def validate_ipv4_host(value: str, label: str) -> str:
         addr = ipaddress.IPv4Address(value)
     except ValueError as exc:
         raise ValueError(f"invalid {label} {value!r}: expected IPv4 address") from exc
-    if addr.is_unspecified or addr.is_multicast:
+    if addr.is_unspecified or addr.is_multicast or addr == IPV4_LIMITED_BROADCAST:
         raise ValueError(f"invalid {label} {value!r}: unusable host address")
     return str(addr)
 
 
 def validate_netmask(value: str) -> str:
     try:
-        ipaddress.IPv4Network(f"0.0.0.0/{value}", strict=False)
         ipaddress.IPv4Address(value)
+        net = ipaddress.IPv4Network(f"0.0.0.0/{value}", strict=False)
     except ValueError as exc:
         raise ValueError(f"invalid netmask {value!r}") from exc
-    return value
+    if net.prefixlen < MIN_IPV4_PREFIX_LEN or net.prefixlen > MAX_IPV4_PREFIX_LEN:
+        raise ValueError(
+            f"invalid netmask {value!r}: prefix length must be in "
+            f"/{MIN_IPV4_PREFIX_LEN}../{MAX_IPV4_PREFIX_LEN}"
+        )
+    return str(net.netmask)
 
 
 def validate_hostname(value: str) -> str:
@@ -4087,12 +4096,14 @@ def _install_bundle_from_parts(
         if is_darwin:
             backup_app = _swap_canonical_macos_app(prefix, staging_app)
             staging_app = ""
-            if backup_app:
-                try:
-                    _rmtree_readonly(backup_app)
-                except OSError as rm_exc:
-                    log(f"warning: failed to remove previous app backup {backup_app}: {rm_exc}")
             _migrate_legacy_bundle_apps(prefix)
+            if backup_app:
+                old_backup = backup_app
+                backup_app = ""
+                try:
+                    _rmtree_readonly(old_backup)
+                except OSError as rm_exc:
+                    log(f"warning: failed to remove previous app backup {old_backup}: {rm_exc}")
 
         return {
             "ok": True,
@@ -4103,6 +4114,14 @@ def _install_bundle_from_parts(
             "sign_used": sign_used,
         }
     except Exception as exc:
+        if is_darwin and backup_app and os.path.lexists(backup_app):
+            canonical_app = os.path.join(prefix, CANONICAL_APP_BUNDLE_NAME)
+            try:
+                if os.path.lexists(canonical_app):
+                    _rmtree_readonly(canonical_app)
+                os.rename(backup_app, canonical_app)
+            except OSError as restore_exc:
+                log(f"warning: failed to restore {canonical_app} from {backup_app} after install error: {restore_exc}")
         if swapped_current:
             try:
                 if old_target:
@@ -4128,11 +4147,30 @@ def _install_bundle_from_parts(
         return {"ok": False, "error": str(exc)}
 
 
+def _resolve_stage_dir(raw_stage_rel: str) -> str:
+    """Validate and resolve a push-mode ephemeral stage directory strictly under ~/.cache/frc-vision-remote-build/."""
+    if not isinstance(raw_stage_rel, str) or not STAGE_REL_RE.match(raw_stage_rel):
+        raise ValueError(
+            f"invalid stage_rel {raw_stage_rel!r}: must match "
+            ".cache/frc-vision-remote-build/stage_<hex>"
+        )
+    home = os.path.realpath(os.path.expanduser("~"))
+    cur = home
+    for part in raw_stage_rel.split("/"):
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            raise ValueError(f"refusing symlink component in stage_rel: {cur}")
+    stage_abs = os.path.abspath(cur)
+    if os.path.commonpath([home, stage_abs]) != home or stage_abs == home:
+        raise ValueError(f"stage_rel escapes home directory: {raw_stage_rel!r}")
+    return stage_abs
+
+
 def verb_install(req: Dict[str, Any]) -> Dict[str, Any]:
     """Install a staged push-mode bundle (binary + web/dist + layouts) into <prefix>."""
     prefix = validate_prefix(req.get("prefix") or "/opt/frc-vision")
     user = resolve_vision_user(req)
-    stage_abs = _resolve_home_rel(str(req.get("stage_rel") or ""), "stage_rel")
+    stage_abs = _resolve_stage_dir(str(req.get("stage_rel") or ""))
     cleanup = True if req.get("cleanup_stage") is None else bool(req.get("cleanup_stage"))
     try:
         return _install_bundle_from_parts(
@@ -4153,7 +4191,7 @@ def verb_install(req: Dict[str, Any]) -> Dict[str, Any]:
             force=bool(req.get("force")),
         )
     finally:
-        if cleanup and os.path.isdir(stage_abs):
+        if cleanup and not os.path.islink(stage_abs) and os.path.isdir(stage_abs):
             shutil.rmtree(stage_abs, ignore_errors=True)
 
 
@@ -4442,10 +4480,28 @@ def _write_linux_systemd_unit(user: str, prefix: str) -> str:
         "[Install]\n"
         "WantedBy=multi-user.target\n"
     )
-    os.makedirs(os.path.dirname(unit_path), mode=MODE_DIR_PUBLIC, exist_ok=True)
-    with open(unit_path, "w", encoding="utf-8") as f:
-        f.write(content)
-    os.chmod(unit_path, MODE_FILE_PUBLIC)
+    unit_dir = os.path.dirname(unit_path)
+    os.makedirs(unit_dir, mode=MODE_DIR_PUBLIC, exist_ok=True)
+    if os.path.islink(unit_path):
+        raise ValueError(f"refusing symlink systemd unit path {unit_path}")
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=f".{os.path.basename(unit_path)}.tmp.",
+        dir=unit_dir,
+    )
+    try:
+        os.fchmod(fd, MODE_FILE_PUBLIC)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, unit_path)
+        tmp_path = ""
+    finally:
+        if tmp_path and os.path.lexists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
     return unit_path
 
 
@@ -5009,11 +5065,38 @@ def _rotate_oversized_logs(
     return rotated
 
 
+def _parse_bounded_int_req(
+    raw: Any,
+    label: str,
+    *,
+    default: int,
+    min_val: int,
+    max_val: Optional[int] = None,
+) -> int:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise ValueError(f"invalid {label} {raw!r}: expected integer")
+    try:
+        val = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid {label} {raw!r}: expected integer") from exc
+    if isinstance(raw, float) and float(val) != raw:
+        raise ValueError(f"invalid {label} {raw!r}: expected integer")
+    if val < min_val or (max_val is not None and val > max_val):
+        hi = f"..{max_val}" if max_val is not None else "+"
+        raise ValueError(f"invalid {label} {val}: must be in {min_val}{hi}")
+    return val
+
+
 def verb_logs(req: Dict[str, Any]) -> Dict[str, Any]:
     prefix = validate_prefix(req.get("prefix") or "/opt/frc-vision")
-    lines = max(
-        MIN_LOG_TAIL_LINES,
-        min(MAX_LOG_TAIL_LINES, int(req.get("lines") or DEFAULT_LOG_TAIL_LINES)),
+    lines = _parse_bounded_int_req(
+        req.get("lines"),
+        "lines",
+        default=DEFAULT_LOG_TAIL_LINES,
+        min_val=MIN_LOG_TAIL_LINES,
+        max_val=MAX_LOG_TAIL_LINES,
     )
     do_rotate = bool(req.get("rotate", False))
     logs_dir = os.path.join(prefix, "logs")
@@ -5066,9 +5149,11 @@ def verb_clean(req: Dict[str, Any]) -> Dict[str, Any]:
     NEVER deletes <prefix>/config, <prefix>/logs, or <prefix>/recordings.
     """
     prefix = validate_prefix(req.get("prefix") or "/opt/frc-vision")
-    keep = max(
-        MIN_CLEAN_KEEP_BUNDLES,
-        int(req.get("keep") or DEFAULT_CLEAN_KEEP_BUNDLES),
+    keep = _parse_bounded_int_req(
+        req.get("keep"),
+        "keep",
+        default=DEFAULT_CLEAN_KEEP_BUNDLES,
+        min_val=MIN_CLEAN_KEEP_BUNDLES,
     )
     apply_del = bool(req.get("apply"))
     include_cache = bool(req.get("include_cache", False))
