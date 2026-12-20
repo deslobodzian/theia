@@ -52,8 +52,9 @@ struct NetworkTablesConfig {
   // Optional explicit struct:Rotation2d gyro topic (empty -> <prefix>/gyro_rotation2d
   // when use_imu_prior is true).
   std::string gyro_rotation2d_topic;
-  // Optional explicit struct:ChassisSpeeds robot velocity topic for SE(2)
-  // multi-camera shutter-skew compensation (empty -> <prefix>/chassis_speeds).
+  // Optional explicit struct:ChassisVelocities / struct:ChassisSpeeds robot
+  // velocity topic for SE(2) multi-camera shutter-skew compensation
+  // (empty -> <prefix>/chassis_speeds).
   std::string chassis_speeds_topic;
   // Optional explicit struct:Pose3d or struct:Pose2d ground-truth robot pose
   // topic for closed-loop desktop simulation (empty -> <prefix>/sim/robot_pose).

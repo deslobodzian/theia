@@ -10,6 +10,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <span>
@@ -103,6 +104,20 @@ struct radian_t {
   double val{0.0};
   constexpr radian_t() = default;
   constexpr explicit radian_t(double v) : val(v) {}
+  constexpr double value() const noexcept { return val; }
+};
+
+struct meters_per_second_t {
+  double val{0.0};
+  constexpr meters_per_second_t() = default;
+  constexpr explicit meters_per_second_t(double v) : val(v) {}
+  constexpr double value() const noexcept { return val; }
+};
+
+struct radians_per_second_t {
+  double val{0.0};
+  constexpr radians_per_second_t() = default;
+  constexpr explicit radians_per_second_t(double v) : val(v) {}
   constexpr double value() const noexcept { return val; }
 };
 
@@ -241,6 +256,12 @@ class Pose3d {
   Rotation3d rotation_{};
 };
 
+struct ChassisVelocities {
+  units::meters_per_second_t vx{0.0};
+  units::meters_per_second_t vy{0.0};
+  units::radians_per_second_t omega{0.0};
+};
+
 template <size_t NumModules>
 class SwerveDrivePoseEstimator {
  public:
@@ -339,6 +360,8 @@ struct MockNtState {
   std::map<std::string, std::vector<std::string>> string_arrays;
   std::vector<std::pair<std::string, double>> published_rotations;
   std::vector<std::pair<std::string, wpi::math::Pose3d>> published_poses3d;
+  std::vector<std::pair<std::string, wpi::math::ChassisVelocities>>
+      published_chassis_velocities;
   std::map<std::string, PubSubOptions> pub_options;
   std::map<std::string, PubSubOptions> sub_options;
   int flush_count{0};
@@ -408,6 +431,11 @@ class StructPublisher {
       state_->published_rotations.emplace_back(name_, value.Radians().value());
     } else if constexpr (std::is_same_v<T, wpi::math::Pose3d>) {
       state_->published_poses3d.emplace_back(name_, value);
+    } else if constexpr (std::is_same_v<T, wpi::math::ChassisVelocities>) {
+      state_->published_chassis_velocities.emplace_back(name_, value);
+      std::vector<uint8_t> packed(wpi::util::Struct<T>::GetSize(), 0);
+      wpi::util::Struct<T>::Pack(packed, value);
+      state_->raw_latest[name_] = std::move(packed);
     }
   }
 
@@ -750,3 +778,52 @@ class NetworkTableInstance {
 
 }  // namespace nt
 }  // namespace wpi
+
+template <>
+struct wpi::util::Struct<wpi::math::ChassisVelocities> {
+  static constexpr size_t kWireBytes = sizeof(double) * 3;
+  static constexpr unsigned kBitsPerByte = 8u;
+  static constexpr uint8_t kByteMask = 0xFFu;
+
+  static constexpr std::string_view GetTypeName() {
+    return "ChassisVelocities";
+  }
+  static constexpr size_t GetSize() { return kWireBytes; }
+  static constexpr std::string_view GetSchema() {
+    return "double vx;double vy;double omega";
+  }
+
+  static wpi::math::ChassisVelocities Unpack(std::span<const uint8_t> data) {
+    if (data.size() < kWireBytes) return {};
+    auto read_f64 = [](const uint8_t* p) noexcept {
+      uint64_t bits = 0;
+      for (size_t i = 0; i < sizeof(bits); ++i) {
+        bits |= static_cast<uint64_t>(p[i]) << (i * kBitsPerByte);
+      }
+      double v = 0.0;
+      std::memcpy(&v, &bits, sizeof(v));
+      return v;
+    };
+    return wpi::math::ChassisVelocities{
+        wpi::units::meters_per_second_t{read_f64(data.data())},
+        wpi::units::meters_per_second_t{read_f64(data.data() + sizeof(double))},
+        wpi::units::radians_per_second_t{
+            read_f64(data.data() + 2 * sizeof(double))},
+    };
+  }
+
+  static void Pack(std::span<uint8_t> data,
+                   const wpi::math::ChassisVelocities& value) {
+    if (data.size() < kWireBytes) return;
+    auto write_f64 = [](uint8_t* p, double v) noexcept {
+      uint64_t bits = 0;
+      std::memcpy(&bits, &v, sizeof(bits));
+      for (size_t i = 0; i < sizeof(bits); ++i) {
+        p[i] = static_cast<uint8_t>((bits >> (i * kBitsPerByte)) & kByteMask);
+      }
+    };
+    write_f64(data.data(), value.vx.value());
+    write_f64(data.data() + sizeof(double), value.vy.value());
+    write_f64(data.data() + 2 * sizeof(double), value.omega.value());
+  }
+};

@@ -2011,8 +2011,12 @@ void NetworkTablesAdapter::HandleIncomingBinary(
             tit != sub_topic_id_to_type_.end()) {
           topic_type = tit->second;
         }
+        // WPILib 2027 renamed ChassisSpeeds -> ChassisVelocities with the exact
+        // same 24-byte LE layout (double vx; double vy; double omega); accept
+        // both struct type names.
         if (topic_type.empty() || topic_type == "raw" ||
-            topic_type == "struct:ChassisSpeeds") {
+            topic_type == "struct:ChassisSpeeds" ||
+            topic_type == "struct:ChassisVelocities") {
           if (const auto sp =
                   DecodeWpilibChassisSpeedsStruct(raw.data(), raw.size());
               sp.has_value()) {

@@ -27,8 +27,11 @@ class DriveSubsystem {
 
   void Periodic() {
     // 1. Update odometry as usual ...
-    // 2. Send gyro heading (keepDuplicates=true + Flush) and fuse all safe vision poses:
-    vision_.UpdatePoseEstimator(pose_estimator_, gyro_.GetRotation2d());
+    // 2. Send gyro heading + robot-relative chassis velocities (for SE(2)
+    //    multi-camera shutter-skew compensation) and fuse all safe vision poses.
+    //    (You can also omit the third argument if only sending gyro heading.)
+    vision_.UpdatePoseEstimator(pose_estimator_, gyro_.GetRotation2d(),
+                                GetRobotRelativeChassisVelocities());
 
     // Optional pit diagnostics:
     const theia::SystemStatus status = vision_.GetStatus();
@@ -93,19 +96,22 @@ All fields have fail-closed competition defaults and support C++23 designated in
 
 - `TheiaVision(Config config = {})` / `TheiaVision(wpi::nt::NetworkTableInstance inst, Config config = {})`
 - `void SendGyroHeading(const wpi::math::Rotation2d& field_heading)` — publishes `<prefix>/gyro_rotation2d` (`keepDuplicates = true`) and flushes immediately.
+- `void SendChassisVelocities(const theia::ChassisVelocities& robot_relative_velocities)` (plus `wpi::units` and `(double vx_mps, double vy_mps, double omega_rad_s)` overloads, and `SendChassisSpeeds(...)` aliases) — lazily publishes robot-relative velocities (`+X` forward m/s, `+Y` left m/s, `+omega` CCW rad/s) on `<prefix>/chassis_speeds` (`keepDuplicates = true`) for SE(2) multi-camera shutter-skew compensation and motion-safe quarantine. Non-finite inputs are ignored.
 - `void PublishSimRobotPose(const wpi::math::Pose2d& pose)` & `void PublishSimRobotPose(const wpi::math::Pose3d& pose)` — lazily publishes `<prefix>/sim/robot_pose` (`struct:Pose3d`) for closed-loop simulation.
 - `void RefreshHeartbeat([wpi::units::nanosecond_t now_ns])` — updates the heartbeat liveness watchdog without sending gyro headings or draining observations (useful for disabled-mode pit checks).
-- `std::vector<PoseEstimate> PollEstimates(const wpi::math::Rotation2d& field_heading [, wpi::units::nanosecond_t now_ns])` — sends gyro heading, updates heartbeat watchdog (automatically recovering from mid-match server restarts when the counter resets), drains the observation queue unconditionally, applies all fail-closed safety gates, and returns accepted estimates.
-- `size_t UpdatePoseEstimator(Estimator& estimator, const wpi::math::Rotation2d& field_heading [, wpi::units::nanosecond_t now_ns])` — calls `PollEstimates(...)` and feeds each accepted estimate into `estimator.AddVisionMeasurement(...)` (supporting 2D with 3 stddevs, 3D with 4 stddevs, or 2-argument 2D/3D estimators).
+- `std::vector<PoseEstimate> PollEstimates(const wpi::math::Rotation2d& field_heading [, const theia::ChassisVelocities& robot_relative_velocities] [, wpi::units::nanosecond_t now_ns])` — sends gyro heading (and optional robot-relative chassis velocities in a single NT4 flush), updates heartbeat watchdog (automatically recovering from mid-match server restarts when the counter resets), drains the observation queue unconditionally, applies all fail-closed safety gates, and returns accepted estimates.
+- `size_t UpdatePoseEstimator(Estimator& estimator, const wpi::math::Rotation2d& field_heading [, const theia::ChassisVelocities& robot_relative_velocities] [, wpi::units::nanosecond_t now_ns])` — calls `PollEstimates(...)` and feeds each accepted estimate into `estimator.AddVisionMeasurement(...)` (supporting 2D with 3 stddevs, 3D with 4 stddevs, or 2-argument 2D/3D estimators).
 - `TheiaCamera GetCamera(std::string_view camera_name) const` — returns a per-camera reader for `<prefix>/<sanitized_camera_name>` inheriting this client's `Config` safety gates. Store it as a member variable rather than calling `GetCamera(...)` inside `Periodic()`.
 - Health & diagnostics: `RefreshHeartbeat([now_ns])`, `GetStatus([now_ns])`, `IsConnected([now_ns])`, `IsHealthy([now_ns])`, `IsServerHealthy()`, `HasDisagreementAlert()`, `LayoutMatchesExpected()`, `LastRejectionReason()`, `AcceptedCount()`, `RejectedCount()`, `LatestHeartbeat()`, `ResetDiagnostics()`.
 
 ### Per-Camera Reader (`theia::TheiaCamera`)
 
 Subscribes to `<prefix>/<sanitized_slug>/*`:
-`observation` (`struct:VisionObservation`), `heartbeat` (`int`), `healthy` (`boolean`), `has_target` (`boolean`), `pose_trust` (`string`), `tag_count` (`int`), `fps` (`double`), `latency_ms` (`double`), `reproj_rms_px` (`double`), `ambiguity` (`double`).
+`observation` (`struct:VisionObservation`), `heartbeat` (`int`), `healthy` (`boolean`), `has_target` (`boolean`), `pose_trust` (`string`), `tag_count` (`int`), `fps` (`double`), `latency_ms` (`double`), `reproj_rms_px` (`double`), `ambiguity` (`double`), plus global source/layout safety topics (`<prefix>/{demo,replay,source,field_layout_hash}`).
 
-Methods: `GetStatus()`, `IsHealthy()`, `HasTarget()`, `PoseTrust()`, `TagCount()`, `Fps()`, `LatencyMs()`, `ReprojRmsPx()`, `Ambiguity()`, `Heartbeat()`, `LatestObservation()`, `LatestValidObservation([now_ns])`, `ReadObservationQueue()`.
+Methods: `GetStatus()`, `IsHealthy()`, `IsConnected([now_ns])`, `IsHeartbeatAlive(now_ns)`, `RefreshHeartbeat([now_ns])`, `LayoutMatchesExpected()`, `HasTarget()`, `PoseTrust()`, `TagCount()`, `Fps()`, `LatencyMs()`, `ReprojRmsPx()`, `Ambiguity()`, `Heartbeat()`, `LatestObservation()`, `LatestValidObservation([now_ns])`, `ReadObservationQueue()`, `PollEstimates([now_ns])`, `UpdatePoseEstimator(estimator [, now_ns])`, `LastRejectionReason()`, `AcceptedCount()`, `RejectedCount()`, `ResetDiagnostics()`.
+
+> **Fused vs. per-camera fusion:** Feed **either** `TheiaVision::UpdatePoseEstimator(...)` (multi-camera joint SE(3) fusion + disagreement/outlier rejection) **or** per-camera `TheiaCamera::UpdatePoseEstimator(...)` into a pose estimator — never both, to avoid double-counting vision observations.
 
 ---
 
@@ -114,6 +120,7 @@ Methods: `GetStatus()`, `IsHealthy()`, `HasTarget()`, `PoseTrust()`, `TagCount()
 | Topic | NT4 Type | Direction |
 | --- | --- | --- |
 | `<prefix>/gyro_rotation2d` | `struct:Rotation2d` | Robot -> Theia |
+| `<prefix>/chassis_speeds` | `struct:ChassisVelocities` (or `struct:ChassisSpeeds`) | Robot -> Theia (lazy) |
 | `<prefix>/sim/robot_pose` | `struct:Pose3d` | Robot -> Theia (sim only, lazy) |
 | `<prefix>/heartbeat` | `int` | Theia -> Robot |
 | `<prefix>/healthy` | `boolean` (retained) | Theia -> Robot |

@@ -173,9 +173,9 @@ wpi::units::nanosecond_t UsToNs(int64_t us) {
 
 TEST(TheiaLibTest, VersionAndWireCodecParity) {
   EXPECT_EQ(theia::kVersionMajor, 2027);
-  EXPECT_EQ(theia::kVersionMinor, 0);
-  EXPECT_EQ(theia::kVersionPatch, 1);
-  EXPECT_EQ(theia::kVersionString, "2027.0.1");
+  EXPECT_EQ(theia::kVersionMinor, 1);
+  EXPECT_EQ(theia::kVersionPatch, 0);
+  EXPECT_EQ(theia::kVersionString, "2027.1.0");
   EXPECT_EQ(theia::kWireProtocolVersion, 1u);
 
   // Prefix normalization edge cases.
@@ -984,6 +984,208 @@ TEST(TheiaLibTest, RefreshHeartbeatLayoutHashNormalizationAnd3dZStdDevs) {
       std::numeric_limits<double>::quiet_NaN(), -1.0);
   EXPECT_TRUE(std::isfinite(safe3d[2]));
   EXPECT_DOUBLE_EQ(safe3d[2], 0.08);
+}
+
+TEST(TheiaLibTest,
+     SendChassisVelocitiesWireParityLazyKeepDuplicatesAndCombinedPoll) {
+  auto inst = wpi::nt::NetworkTableInstance::GetDefault();
+  auto st = inst.state();
+
+  TheiaVision vision{inst, Config{.table_prefix = "/team/vision"}};
+  // Lazy publisher: constructing TheiaVision must NOT publish /chassis_speeds.
+  EXPECT_EQ(st->pub_options.count("/team/vision/chassis_speeds"), 0u);
+  EXPECT_TRUE(st->published_chassis_velocities.empty());
+
+  // Non-finite velocities fail closed without initializing the publisher.
+  vision.SendChassisVelocities(std::numeric_limits<double>::quiet_NaN(), 0.0,
+                               0.0);
+  vision.SendChassisSpeeds(0.0, std::numeric_limits<double>::infinity(), 0.0);
+  vision.SendChassisVelocities(theia::ChassisVelocities{
+      wpi::units::meters_per_second_t{1.0},
+      wpi::units::meters_per_second_t{0.0},
+      wpi::units::radians_per_second_t{
+          -std::numeric_limits<double>::infinity()}});
+  EXPECT_EQ(st->pub_options.count("/team/vision/chassis_speeds"), 0u);
+  EXPECT_TRUE(st->published_chassis_velocities.empty());
+  EXPECT_EQ(st->flush_count, 0);
+
+  // Valid struct publish initializes lazily with keepDuplicates=true and
+  // byte-exact wire parity against adapters/networktables/nt4_wire.
+  vision.SendChassisVelocities(theia::ChassisVelocities{
+      wpi::units::meters_per_second_t{3.5},
+      wpi::units::meters_per_second_t{-1.25},
+      wpi::units::radians_per_second_t{2.0}});
+  ASSERT_EQ(st->pub_options.count("/team/vision/chassis_speeds"), 1u);
+  EXPECT_TRUE(st->pub_options["/team/vision/chassis_speeds"].keepDuplicates);
+  ASSERT_EQ(st->published_chassis_velocities.size(), 1u);
+  EXPECT_EQ(st->flush_count, 1);
+
+  const auto& raw = st->raw_latest.at("/team/vision/chassis_speeds");
+  ASSERT_EQ(raw.size(), vision::nt4::kWpilibChassisSpeedsBytes);
+  const auto decoded =
+      vision::nt4::DecodeWpilibChassisSpeedsStruct(raw.data(), raw.size());
+  ASSERT_TRUE(decoded.has_value());
+  EXPECT_DOUBLE_EQ(decoded->vx_mps, 3.5);
+  EXPECT_DOUBLE_EQ(decoded->vy_mps, -1.25);
+  EXPECT_DOUBLE_EQ(decoded->omega_rad_s, 2.0);
+
+  // Units and scalar overloads + SendChassisSpeeds aliases.
+  vision.SendChassisSpeeds(wpi::units::meters_per_second_t{-0.5},
+                           wpi::units::meters_per_second_t{0.75},
+                           wpi::units::radians_per_second_t{-1.5});
+  vision.SendChassisSpeeds(1.2, 0.3, -0.4);
+  ASSERT_EQ(st->published_chassis_velocities.size(), 3u);
+  EXPECT_DOUBLE_EQ(st->published_chassis_velocities[1].second.vx.value(), -0.5);
+  EXPECT_DOUBLE_EQ(st->published_chassis_velocities[2].second.omega.value(),
+                   -0.4);
+  EXPECT_EQ(st->flush_count, 3);
+
+  // Combined UpdatePoseEstimator(estimator, heading, velocities, now_ns) sends
+  // BOTH gyro and chassis velocities with a single NT4 Flush() call.
+  const int64_t t_us = 30'000'000LL;
+  SeedHealthyServer(st, "/team/vision", /*heartbeat=*/1);
+  PushFusedObs(st, MakeValidObs(t_us - 10'000LL, 4.0, 2.5, 0.05),
+               "/team/vision");
+
+  wpi::math::SwerveDrivePoseEstimator<4> estimator;
+  const int flushes_before = st->flush_count;
+  const size_t applied = vision.UpdatePoseEstimator(
+      estimator, wpi::math::Rotation2d{0.75},
+      theia::ChassisVelocities{wpi::units::meters_per_second_t{2.0},
+                               wpi::units::meters_per_second_t{0.5},
+                               wpi::units::radians_per_second_t{-0.25}},
+      UsToNs(t_us));
+  EXPECT_EQ(applied, 1u);
+  EXPECT_EQ(estimator.measurements.size(), 1u);
+  EXPECT_EQ(st->flush_count, flushes_before + 1);
+  ASSERT_FALSE(st->published_rotations.empty());
+  EXPECT_DOUBLE_EQ(st->published_rotations.back().second, 0.75);
+  EXPECT_DOUBLE_EQ(st->published_chassis_velocities.back().second.vx.value(),
+                   2.0);
+
+  // Negative now_ns still fails closed and drains queued observations.
+  PushFusedObs(st, MakeValidObs(t_us + 20'000LL, 4.1, 2.5, 0.05),
+               "/team/vision");
+  const auto bad = vision.PollEstimates(
+      wpi::math::Rotation2d{0.8},
+      theia::ChassisVelocities{wpi::units::meters_per_second_t{1.0},
+                               wpi::units::meters_per_second_t{0.0},
+                               wpi::units::radians_per_second_t{0.0}},
+      wpi::units::nanosecond_t{-1.0});
+  EXPECT_TRUE(bad.empty());
+  EXPECT_EQ(vision.LastRejectionReason(), RejectionReason::kNotConnected);
+  EXPECT_TRUE(st->raw_queues["/team/vision/fused/observation"].empty());
+}
+
+TEST(TheiaLibTest, TheiaCameraPollEstimatesAndUpdatePoseEstimatorSafetyGates) {
+  auto inst = wpi::nt::NetworkTableInstance::GetDefault();
+  auto st = inst.state();
+
+  TheiaVision vision{
+      inst,
+      Config{
+          .expected_layout_hash = "0123456789ABCDEF",
+          .min_xy_std_m = 0.03,
+          .min_yaw_std_rad = 0.01,
+          .z_std_scale = 2.0,
+          .min_z_std_m = 0.15,
+          .max_single_tag_ambiguity = 0.20,
+          .max_pose_z_m = 0.50,
+          .allow_demo_source = false,
+          .allow_replay_source = false,
+      }};
+  TheiaCamera cam = vision.GetCamera("Front Left");
+
+  auto push_cam_obs = [&](const VisionObservation& obs) {
+    auto bytes = PackWireViaServerCodec(obs);
+    const int64_t ts_ns = obs.CaptureTimeNsInt64();
+    st->raw_latest["/vision/Front_Left/observation"] = bytes;
+    st->raw_queues["/vision/Front_Left/observation"].push_back(
+        wpi::nt::Timestamped<std::vector<uint8_t>>{ts_ns, ts_ns,
+                                                   std::move(bytes)});
+  };
+
+  const int64_t t0_us = 40'000'000LL;
+  st->bools["/vision/Front_Left/healthy"] = true;
+  st->strings["/vision/source"] = "live";
+  st->strings["/vision/field_layout_hash"] = "0123456789abcdef";
+
+  // 1. No camera heartbeat -> fail closed (kNotConnected) and drain queue.
+  push_cam_obs(MakeValidObs(t0_us - 10'000LL, 2.0, 3.0, 0.05));
+  EXPECT_TRUE(cam.PollEstimates(UsToNs(t0_us)).empty());
+  EXPECT_EQ(cam.LastRejectionReason(), RejectionReason::kNotConnected);
+  EXPECT_EQ(cam.RejectedCount(), 1u);
+  EXPECT_FALSE(cam.IsConnected(UsToNs(t0_us)));
+  EXPECT_TRUE(st->raw_queues["/vision/Front_Left/observation"].empty());
+
+  // 2. Advance camera heartbeat -> accepted into 2D & 3D pose estimators.
+  st->ints["/vision/Front_Left/heartbeat"] = 10;
+  cam.RefreshHeartbeat(UsToNs(t0_us));
+  EXPECT_TRUE(cam.IsConnected(UsToNs(t0_us + 50'000LL)));
+
+  wpi::math::SwerveDrivePoseEstimator<4> est2d;
+  wpi::math::SwerveDrivePoseEstimator3d<4> est3d;
+  VisionObservation ok1 = MakeValidObs(t0_us + 40'000LL, 2.1, 3.2, 0.06);
+  ok1.std_x_m = 0.05;
+  ok1.std_y_m = 0.06;
+  ok1.std_yaw_rad = 0.02;
+  push_cam_obs(ok1);
+  EXPECT_EQ(cam.UpdatePoseEstimator(est2d, UsToNs(t0_us + 50'000LL)), 1u);
+  ASSERT_EQ(est2d.measurements.size(), 1u);
+  EXPECT_DOUBLE_EQ(est2d.measurements[0].pose.X().value(), 2.1);
+  EXPECT_EQ(cam.AcceptedCount(), 1u);
+
+  // Duplicate timestamp rejected.
+  push_cam_obs(ok1);
+  EXPECT_EQ(cam.UpdatePoseEstimator(est2d, UsToNs(t0_us + 60'000LL)), 0u);
+  EXPECT_EQ(cam.LastRejectionReason(), RejectionReason::kDuplicateTimestamp);
+
+  // 3D estimator receives z_std_scale/min_z_std_m from Config.
+  VisionObservation ok2 = MakeValidObs(t0_us + 70'000LL, 2.2, 3.3, 0.07);
+  ok2.std_x_m = 0.10;
+  ok2.std_y_m = 0.08;
+  ok2.std_yaw_rad = 0.02;
+  push_cam_obs(ok2);
+  EXPECT_EQ(cam.UpdatePoseEstimator(est3d, UsToNs(t0_us + 80'000LL)), 1u);
+  ASSERT_EQ(est3d.measurements.size(), 1u);
+  // max(min_z_std_m=0.15, 2.0 * max(0.10, 0.08)=0.20) == 0.20.
+  EXPECT_DOUBLE_EQ(est3d.measurements[0].stddevs[2], 0.20);
+
+  // 3. Unhealthy / quarantined camera -> kUnhealthy.
+  st->bools["/vision/Front_Left/healthy"] = false;
+  push_cam_obs(MakeValidObs(t0_us + 90'000LL, 2.3, 3.4, 0.05));
+  EXPECT_TRUE(cam.PollEstimates(UsToNs(t0_us + 100'000LL)).empty());
+  EXPECT_EQ(cam.LastRejectionReason(), RejectionReason::kUnhealthy);
+  st->bools["/vision/Front_Left/healthy"] = true;
+
+  // 4. Layout hash mismatch -> kLayoutHashMismatch (also gates LatestValidObservation).
+  st->strings["/vision/field_layout_hash"] = "deadbeefdeadbeef";
+  EXPECT_FALSE(cam.LayoutMatchesExpected());
+  EXPECT_FALSE(cam.LatestValidObservation().has_value());
+  push_cam_obs(MakeValidObs(t0_us + 110'000LL, 2.3, 3.4, 0.05));
+  EXPECT_TRUE(cam.PollEstimates(UsToNs(t0_us + 120'000LL)).empty());
+  EXPECT_EQ(cam.LastRejectionReason(), RejectionReason::kLayoutHashMismatch);
+  st->strings["/vision/field_layout_hash"] = "0123456789abcdef";
+
+  // 5. Global demo topic lockout -> kDisallowedSource.
+  st->bools["/vision/demo"] = true;
+  EXPECT_FALSE(cam.LatestValidObservation().has_value());
+  push_cam_obs(MakeValidObs(t0_us + 130'000LL, 2.3, 3.4, 0.05));
+  EXPECT_TRUE(cam.PollEstimates(UsToNs(t0_us + 140'000LL)).empty());
+  EXPECT_EQ(cam.LastRejectionReason(), RejectionReason::kDisallowedSource);
+  st->bools["/vision/demo"] = false;
+
+  // 6. Camera heartbeat reset (10 -> 1) clears duplicate-timestamp watermark.
+  st->ints["/vision/Front_Left/heartbeat"] = 1;
+  push_cam_obs(MakeValidObs(t0_us + 50'000LL, 2.4, 3.5, 0.05));
+  const auto post_restart = cam.PollEstimates(UsToNs(t0_us + 150'000LL));
+  ASSERT_EQ(post_restart.size(), 1u);
+  EXPECT_DOUBLE_EQ(post_restart[0].pose2d.X().value(), 2.4);
+
+  cam.ResetDiagnostics();
+  EXPECT_EQ(cam.AcceptedCount(), 0u);
+  EXPECT_EQ(cam.RejectedCount(), 0u);
+  EXPECT_EQ(cam.LastRejectionReason(), RejectionReason::kNone);
 }
 
 }  // namespace

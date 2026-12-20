@@ -5064,6 +5064,28 @@ TEST(Nt4AdapterTest, SubscribesToChassisSpeedsAndRejectsMalformedPayloads) {
           send_raw(base_us + 5000, truncated);
           send_raw(base_us + 7000, bad_nan);
           send_raw(base_us + 10000, good2);
+
+          // Also verify WPILib 2027 renamed `struct:ChassisVelocities` type.
+          const std::string ann2 =
+              nlohmann::json::array(
+                  {{{"method", "announce"},
+                    {"params",
+                     {{"name", "/vision/chassis_speeds"},
+                      {"id", 89},
+                      {"type", "struct:ChassisVelocities"}}}}})
+                  .dump();
+          const auto ann2_ws = EncodeWsFrame(
+              WsOpcode::kText, reinterpret_cast<const uint8_t*>(ann2.data()),
+              ann2.size(), false);
+          ::send(cfd, ann2_ws.data(), ann2_ws.size(), 0);
+          const auto good3 = EncodeWpilibChassisSpeedsStruct(
+              WpilibChassisSpeeds{2.5, 1.0, -0.75});
+          const auto mp3 = EncodeNt4DataFrame(Nt4BinaryFrame{
+              89, base_us + 20000, static_cast<int32_t>(Nt4TypeId::kRaw),
+              good3});
+          const auto ws3 = EncodeWsFrame(WsOpcode::kBinary, mp3.data(),
+                                         mp3.size(), false);
+          ::send(cfd, ws3.data(), ws3.size(), 0);
         }
       }
       ::close(cfd);
@@ -5089,11 +5111,11 @@ TEST(Nt4AdapterTest, SubscribesToChassisSpeedsAndRejectsMalformedPayloads) {
   send_samples_now.store(true, std::memory_order_release);
 
   for (int i = 0;
-       i < 120 && adapter.chassis_velocity_history().size() < 2u; ++i) {
+       i < 120 && adapter.chassis_velocity_history().size() < 3u; ++i) {
     std::this_thread::sleep_for(std::chrono::milliseconds(15));
   }
   EXPECT_TRUE(saw_chassis_sub.load(std::memory_order_acquire));
-  ASSERT_EQ(adapter.chassis_velocity_history().size(), 2u);
+  ASSERT_EQ(adapter.chassis_velocity_history().size(), 3u);
   const auto t_old = adapter.chassis_velocity_history().OldestTimestampNs();
   const auto t_new = adapter.chassis_velocity_history().LatestTimestampNs();
   ASSERT_TRUE(t_old.has_value());
@@ -5104,8 +5126,15 @@ TEST(Nt4AdapterTest, SubscribesToChassisSpeedsAndRejectsMalformedPayloads) {
   EXPECT_DOUBLE_EQ(interp->vy_mps, -0.5);
   EXPECT_DOUBLE_EQ(interp->omega_rad_s, 1.25);
 
-  const auto disp =
-      adapter.chassis_velocity_history().IntegrateDisplacement(*t_old, *t_new);
+  const auto interp_new = adapter.chassis_velocity_history().Interpolate(*t_new);
+  ASSERT_TRUE(interp_new.has_value());
+  EXPECT_DOUBLE_EQ(interp_new->vx_mps, 2.5);
+  EXPECT_DOUBLE_EQ(interp_new->vy_mps, 1.0);
+  EXPECT_DOUBLE_EQ(interp_new->omega_rad_s, -0.75);
+
+  // Over [t_old, t_old + 10 ms] velocity is constant (4.0 m/s) -> dx = 0.04 m.
+  const auto disp = adapter.chassis_velocity_history().IntegrateDisplacement(
+      *t_old, *t_old + 10LL * kNsPerMs);
   ASSERT_TRUE(disp.has_value());
   EXPECT_NEAR(disp->dx_m, 0.04, 1e-3);
 }

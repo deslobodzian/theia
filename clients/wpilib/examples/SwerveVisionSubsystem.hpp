@@ -12,6 +12,7 @@
 #include <wpi/math/geometry/Pose2d.hpp>
 #include <wpi/math/geometry/Pose3d.hpp>
 #include <wpi/math/geometry/Rotation2d.hpp>
+#include <wpi/math/kinematics/ChassisVelocities.hpp>
 #include <wpi/nt/BooleanTopic.hpp>
 #include <wpi/nt/DoubleTopic.hpp>
 #include <wpi/nt/IntegerTopic.hpp>
@@ -111,6 +112,20 @@ class SwerveVisionSubsystem {
       const wpi::math::Rotation2d& field_heading) {
     const size_t applied =
         vision_.UpdatePoseEstimator(pose_estimator, field_heading);
+    PublishTelemetry(applied);
+    return applied;
+  }
+
+  // Sends current gyro heading AND robot-relative chassis velocities (for
+  // SE(2) multi-camera shutter-skew compensation on the coprocessor), drains
+  // & safety-gates fused Theia poses, applies accepted measurements, and
+  // updates NT4 diagnostic telemetry.
+  size_t Periodic(
+      wpi::math::SwerveDrivePoseEstimator<kSwerveModuleCount>& pose_estimator,
+      const wpi::math::Rotation2d& field_heading,
+      const theia::ChassisVelocities& robot_relative_velocities) {
+    const size_t applied = vision_.UpdatePoseEstimator(
+        pose_estimator, field_heading, robot_relative_velocities);
     PublishTelemetry(applied);
     return applied;
   }

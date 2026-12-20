@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -275,6 +276,220 @@ inline bool IsObservationSourceAllowedByConfig(
     default:
       return false;
   }
+}
+
+// Concepts matching WPILib 2027 2D/3D pose estimators (SwerveDrivePoseEstimator,
+// SwerveDrivePoseEstimator3d, DifferentialDrivePoseEstimator,
+// MecanumDrivePoseEstimator) and custom estimators exposing AddVisionMeasurement.
+template <typename Estimator>
+concept AcceptsPose2dWithStdDevs = requires(
+    Estimator& est, const wpi::math::Pose2d& pose,
+    wpi::units::second_t timestamp,
+    const wpi::util::array<double, kPose2dStdDevCount>& std_devs) {
+  est.AddVisionMeasurement(pose, timestamp, std_devs);
+};
+
+template <typename Estimator>
+concept AcceptsPose3dWithStdDevs = requires(
+    Estimator& est, const wpi::math::Pose3d& pose,
+    wpi::units::second_t timestamp,
+    const wpi::util::array<double, kPose3dStdDevCount>& std_devs) {
+  est.AddVisionMeasurement(pose, timestamp, std_devs);
+};
+
+template <typename Estimator>
+concept AcceptsPose2d = requires(Estimator& est, const wpi::math::Pose2d& pose,
+                                 wpi::units::second_t timestamp) {
+  est.AddVisionMeasurement(pose, timestamp);
+};
+
+template <typename Estimator>
+concept AcceptsPose3d = requires(Estimator& est, const wpi::math::Pose3d& pose,
+                                 wpi::units::second_t timestamp) {
+  est.AddVisionMeasurement(pose, timestamp);
+};
+
+template <typename Estimator>
+concept VisionPoseEstimator =
+    AcceptsPose2dWithStdDevs<Estimator> || AcceptsPose3dWithStdDevs<Estimator> ||
+    AcceptsPose2d<Estimator> || AcceptsPose3d<Estimator>;
+
+template <typename Estimator>
+  requires VisionPoseEstimator<Estimator>
+inline size_t ApplyEstimatesToEstimator(
+    Estimator& estimator, const std::vector<PoseEstimate>& estimates) {
+  for (const auto& est : estimates) {
+    if constexpr (AcceptsPose2dWithStdDevs<Estimator>) {
+      estimator.AddVisionMeasurement(est.pose2d, est.timestamp_sec,
+                                     est.std_devs);
+    } else if constexpr (AcceptsPose3dWithStdDevs<Estimator>) {
+      estimator.AddVisionMeasurement(est.pose3d, est.timestamp_sec,
+                                     est.StdDevs3d());
+    } else if constexpr (AcceptsPose2d<Estimator>) {
+      estimator.AddVisionMeasurement(est.pose2d, est.timestamp_sec);
+    } else {
+      estimator.AddVisionMeasurement(est.pose3d, est.timestamp_sec);
+    }
+  }
+  return estimates.size();
+}
+
+inline bool IsHeartbeatAlive(int64_t now_ns, int64_t heartbeat_timeout_ms,
+                             int64_t last_heartbeat_value,
+                             int64_t last_heartbeat_advance_ns) noexcept {
+  if (now_ns < 0 || heartbeat_timeout_ms <= 0 || last_heartbeat_value <= 0 ||
+      last_heartbeat_advance_ns < 0 || now_ns < last_heartbeat_advance_ns) {
+    return false;
+  }
+  const int64_t elapsed_ns = now_ns - last_heartbeat_advance_ns;
+  return elapsed_ns <= SaturatingMsToNs(heartbeat_timeout_ms);
+}
+
+inline int64_t HeartbeatAgeMs(int64_t now_ns, int64_t last_heartbeat_value,
+                              int64_t last_heartbeat_advance_ns) noexcept {
+  if (last_heartbeat_value <= 0 || last_heartbeat_advance_ns < 0 ||
+      now_ns < last_heartbeat_advance_ns) {
+    return -1;
+  }
+  return (now_ns - last_heartbeat_advance_ns) / kNsPerMs;
+}
+
+inline bool IsTopicSourceAllowed(bool demo_flag, bool replay_flag,
+                                 std::string_view source_str,
+                                 const Config& config) noexcept {
+  if (demo_flag && !config.allow_demo_source) {
+    return false;
+  }
+  if (replay_flag && !config.allow_replay_source) {
+    return false;
+  }
+  if (source_str.empty() || source_str == "live") {
+    return true;
+  }
+  if (source_str == "demo") {
+    return config.allow_demo_source;
+  }
+  if (source_str == "replay") {
+    return config.allow_replay_source;
+  }
+  return false;
+}
+
+inline RejectionReason ValidateObservation(
+    const VisionObservation& obs, const Config& config, bool check_time,
+    int64_t now_us, bool check_monotonic, int64_t last_capture_time_us,
+    wpi::util::array<double, kPose2dStdDevCount>* out_std_devs) noexcept {
+  if (!obs.valid || obs.capture_time_us <= 0 || obs.tag_count <= 0) {
+    return RejectionReason::kInvalidObservation;
+  }
+  if (!IsObservationSourceAllowedByConfig(obs.source, config)) {
+    return RejectionReason::kDisallowedSource;
+  }
+  if (check_monotonic && obs.capture_time_us <= last_capture_time_us) {
+    return RejectionReason::kDuplicateTimestamp;
+  }
+
+  if (check_time) {
+    if (now_us < 0 || config.max_observation_age_ms < 0) {
+      return RejectionReason::kStaleTimestamp;
+    }
+    if (config.max_future_skew_ms < 0) {
+      return RejectionReason::kFutureTimestamp;
+    }
+    const int64_t max_age_us = SaturatingMsToUs(config.max_observation_age_ms);
+    const int64_t max_future_us = SaturatingMsToUs(config.max_future_skew_ms);
+    // Overflow-safe comparisons: now_us - obs.capture_time_us > max_age_us
+    // and obs.capture_time_us - now_us > max_future_us.
+    if (now_us > obs.capture_time_us &&
+        (now_us - obs.capture_time_us) > max_age_us) {
+      return RejectionReason::kStaleTimestamp;
+    }
+    if (obs.capture_time_us > now_us &&
+        (obs.capture_time_us - now_us) > max_future_us) {
+      return RejectionReason::kFutureTimestamp;
+    }
+  }
+
+  if (!std::isfinite(obs.pose_x_m) || !std::isfinite(obs.pose_y_m) ||
+      !std::isfinite(obs.pose_z_m) || !std::isfinite(obs.pose_qw) ||
+      !std::isfinite(obs.pose_qx) || !std::isfinite(obs.pose_qy) ||
+      !std::isfinite(obs.pose_qz) || !std::isfinite(obs.std_x_m) ||
+      !std::isfinite(obs.std_y_m) || !std::isfinite(obs.std_yaw_rad) ||
+      !std::isfinite(obs.ambiguity)) {
+    return RejectionReason::kNonFiniteValues;
+  }
+
+  const double qnorm_sq = obs.pose_qw * obs.pose_qw +
+                          obs.pose_qx * obs.pose_qx +
+                          obs.pose_qy * obs.pose_qy + obs.pose_qz * obs.pose_qz;
+  if (!std::isfinite(qnorm_sq) || qnorm_sq < kMinQuaternionNormSq) {
+    return RejectionReason::kInvalidQuaternion;
+  }
+
+  if (!std::isfinite(config.max_pose_z_m) ||
+      (config.max_pose_z_m > 0.0 &&
+       std::abs(obs.pose_z_m) > config.max_pose_z_m)) {
+    return RejectionReason::kPoseOutOfZBounds;
+  }
+
+  if (!std::isfinite(config.max_single_tag_ambiguity) ||
+      config.max_single_tag_ambiguity < 0.0 || obs.ambiguity < 0.0 ||
+      (obs.tag_count == 1 &&
+       !(obs.ambiguity <= config.max_single_tag_ambiguity))) {
+    return RejectionReason::kHighAmbiguity;
+  }
+
+  if (!std::isfinite(config.min_xy_std_m) ||
+      !std::isfinite(config.min_yaw_std_rad) || config.min_xy_std_m <= 0.0 ||
+      config.min_yaw_std_rad <= 0.0 || obs.std_x_m <= 0.0 ||
+      obs.std_y_m <= 0.0 || obs.std_yaw_rad <= 0.0) {
+    return RejectionReason::kInvalidStdDevs;
+  }
+
+  double eff_std_x = obs.std_x_m;
+  double eff_std_y = obs.std_y_m;
+  double eff_std_yaw = obs.std_yaw_rad;
+  if (config.clamp_std_devs) {
+    eff_std_x = std::max(eff_std_x, config.min_xy_std_m);
+    eff_std_y = std::max(eff_std_y, config.min_xy_std_m);
+    eff_std_yaw = std::max(eff_std_yaw, config.min_yaw_std_rad);
+  } else if (!(eff_std_x >= config.min_xy_std_m) ||
+             !(eff_std_y >= config.min_xy_std_m) ||
+             !(eff_std_yaw >= config.min_yaw_std_rad)) {
+    return RejectionReason::kStdDevBelowFloor;
+  }
+
+  if (out_std_devs != nullptr) {
+    *out_std_devs = wpi::util::array<double, kPose2dStdDevCount>{
+        eff_std_x, eff_std_y, eff_std_yaw};
+  }
+  return RejectionReason::kNone;
+}
+
+inline PoseEstimate BuildPoseEstimate(
+    const VisionObservation& obs, const Config& config,
+    const wpi::util::array<double, kPose2dStdDevCount>& eff_std_devs) {
+  PoseEstimate est;
+  est.pose3d = obs.ToPose3d();
+  est.pose2d = est.pose3d.ToPose2d();
+  est.timestamp_sec = obs.CaptureTimeSec();
+  est.std_devs = eff_std_devs;
+  const double z_scale =
+      (std::isfinite(config.z_std_scale) && config.z_std_scale > 0.0)
+          ? config.z_std_scale
+          : kDefaultZStdScale;
+  const double min_z_std =
+      (std::isfinite(config.min_z_std_m) && config.min_z_std_m > 0.0)
+          ? config.min_z_std_m
+          : config.min_xy_std_m;
+  est.z_std_m =
+      std::max(min_z_std, z_scale * std::max(eff_std_devs[0], eff_std_devs[1]));
+  est.ambiguity = obs.ambiguity;
+  est.tag_count = obs.tag_count;
+  est.tag_ids = obs.ActiveTagIds();
+  est.source = obs.source;
+  est.raw = obs;
+  return est;
 }
 
 }  // namespace detail

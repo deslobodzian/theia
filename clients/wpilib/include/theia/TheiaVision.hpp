@@ -21,6 +21,19 @@
 #include <wpi/math/geometry/Pose2d.hpp>
 #include <wpi/math/geometry/Pose3d.hpp>
 #include <wpi/math/geometry/Rotation2d.hpp>
+#if __has_include(<wpi/math/kinematics/ChassisVelocities.hpp>)
+#include <wpi/math/kinematics/ChassisVelocities.hpp>
+#if __has_include(<wpi/math/kinematics/struct/ChassisVelocitiesStruct.hpp>)
+#include <wpi/math/kinematics/struct/ChassisVelocitiesStruct.hpp>
+#endif
+#define THEIA_HAS_WPI_CHASSIS_VELOCITIES 1
+#elif __has_include(<wpi/math/kinematics/ChassisSpeeds.hpp>)
+#include <wpi/math/kinematics/ChassisSpeeds.hpp>
+#if __has_include(<wpi/math/kinematics/struct/ChassisSpeedsStruct.hpp>)
+#include <wpi/math/kinematics/struct/ChassisSpeedsStruct.hpp>
+#endif
+#define THEIA_HAS_WPI_CHASSIS_SPEEDS 1
+#endif
 #include <wpi/nt/BooleanTopic.hpp>
 #include <wpi/nt/DoubleTopic.hpp>
 #include <wpi/nt/IntegerTopic.hpp>
@@ -29,49 +42,25 @@
 #include <wpi/nt/StringTopic.hpp>
 #include <wpi/nt/StructTopic.hpp>
 #include <wpi/nt/ntcore_cpp.hpp>
+#include <wpi/units/angular_velocity.hpp>
 #include <wpi/units/time.hpp>
+#include <wpi/units/velocity.hpp>
 #include <wpi/util/array.hpp>
 #endif
 
 namespace theia {
 
+#if defined(THEIA_WPILIB_SHIM) || defined(THEIA_HAS_WPI_CHASSIS_VELOCITIES)
+// WPILib 2027 robot-relative chassis velocity struct (vx, vy, omega).
+using ChassisVelocities = wpi::math::ChassisVelocities;
+#define THEIA_HAS_CHASSIS_VELOCITIES_API 1
+#elif defined(THEIA_HAS_WPI_CHASSIS_SPEEDS)
+// Fallback for pre-rename WPILib 2027 alpha toolchains.
+using ChassisVelocities = wpi::math::ChassisSpeeds;
+#define THEIA_HAS_CHASSIS_VELOCITIES_API 1
+#endif
+
 namespace detail {
-
-// Concepts matching WPILib 2027 2D/3D pose estimators (SwerveDrivePoseEstimator,
-// SwerveDrivePoseEstimator3d, DifferentialDrivePoseEstimator,
-// MecanumDrivePoseEstimator) and custom estimators exposing AddVisionMeasurement.
-template <typename Estimator>
-concept AcceptsPose2dWithStdDevs = requires(
-    Estimator& est, const wpi::math::Pose2d& pose,
-    wpi::units::second_t timestamp,
-    const wpi::util::array<double, kPose2dStdDevCount>& std_devs) {
-  est.AddVisionMeasurement(pose, timestamp, std_devs);
-};
-
-template <typename Estimator>
-concept AcceptsPose3dWithStdDevs = requires(
-    Estimator& est, const wpi::math::Pose3d& pose,
-    wpi::units::second_t timestamp,
-    const wpi::util::array<double, kPose3dStdDevCount>& std_devs) {
-  est.AddVisionMeasurement(pose, timestamp, std_devs);
-};
-
-template <typename Estimator>
-concept AcceptsPose2d = requires(Estimator& est, const wpi::math::Pose2d& pose,
-                                 wpi::units::second_t timestamp) {
-  est.AddVisionMeasurement(pose, timestamp);
-};
-
-template <typename Estimator>
-concept AcceptsPose3d = requires(Estimator& est, const wpi::math::Pose3d& pose,
-                                 wpi::units::second_t timestamp) {
-  est.AddVisionMeasurement(pose, timestamp);
-};
-
-template <typename Estimator>
-concept VisionPoseEstimator =
-    AcceptsPose2dWithStdDevs<Estimator> || AcceptsPose3dWithStdDevs<Estimator> ||
-    AcceptsPose2d<Estimator> || AcceptsPose3d<Estimator>;
 
 inline bool IsFinitePose3d(const wpi::math::Pose3d& pose) noexcept {
   const auto& q = pose.Rotation().GetQuaternion();
@@ -84,6 +73,13 @@ inline bool IsFinitePose3d(const wpi::math::Pose3d& pose) noexcept {
       q.W() * q.W() + q.X() * q.X() + q.Y() * q.Y() + q.Z() * q.Z();
   return std::isfinite(qnorm_sq) && qnorm_sq >= kMinQuaternionNormSq;
 }
+
+#if defined(THEIA_HAS_CHASSIS_VELOCITIES_API)
+inline bool IsFiniteChassisVelocities(const ChassisVelocities& v) noexcept {
+  return std::isfinite(v.vx.value()) && std::isfinite(v.vy.value()) &&
+         std::isfinite(v.omega.value());
+}
+#endif
 
 }  // namespace detail
 
@@ -170,12 +166,53 @@ class TheiaVision {
   // Publishes field-relative robot heading on `<prefix>/gyro_rotation2d` with
   // keepDuplicates = true and flushes immediately. Ignores non-finite angles.
   void SendGyroHeading(const wpi::math::Rotation2d& field_heading) {
-    if (!std::isfinite(field_heading.Radians().value())) {
-      return;
+    if (SetGyroHeadingNoFlush(field_heading)) {
+      inst_.Flush();
     }
-    gyro_pub_.Set(field_heading);
-    inst_.Flush();
   }
+
+#if defined(THEIA_HAS_CHASSIS_VELOCITIES_API)
+  // Publishes robot-relative chassis velocities (`+X` forward m/s, `+Y` left
+  // m/s, `+omega` CCW rad/s) on `<prefix>/chassis_speeds` with
+  // keepDuplicates = true and flushes immediately. Enables SE(2) multi-camera
+  // shutter-skew compensation and motion-safe quarantine on the coprocessor.
+  // Lazily creates the publisher on first valid call; ignores non-finite inputs.
+  void SendChassisVelocities(
+      const ChassisVelocities& robot_relative_velocities) {
+    if (SetChassisVelocitiesNoFlush(robot_relative_velocities)) {
+      inst_.Flush();
+    }
+  }
+
+  // Strongly-typed WPILib units convenience overload of SendChassisVelocities.
+  void SendChassisVelocities(wpi::units::meters_per_second_t vx,
+                             wpi::units::meters_per_second_t vy,
+                             wpi::units::radians_per_second_t omega) {
+    SendChassisVelocities(ChassisVelocities{vx, vy, omega});
+  }
+
+  // Plain SI scalar convenience overload (m/s, m/s, rad/s) of
+  // SendChassisVelocities.
+  void SendChassisVelocities(double vx_mps, double vy_mps, double omega_rad_s) {
+    SendChassisVelocities(
+        ChassisVelocities{wpi::units::meters_per_second_t{vx_mps},
+                          wpi::units::meters_per_second_t{vy_mps},
+                          wpi::units::radians_per_second_t{omega_rad_s}});
+  }
+
+  // Forwarding aliases using legacy WPILib `ChassisSpeeds` naming.
+  void SendChassisSpeeds(const ChassisVelocities& robot_relative_velocities) {
+    SendChassisVelocities(robot_relative_velocities);
+  }
+  void SendChassisSpeeds(wpi::units::meters_per_second_t vx,
+                         wpi::units::meters_per_second_t vy,
+                         wpi::units::radians_per_second_t omega) {
+    SendChassisVelocities(vx, vy, omega);
+  }
+  void SendChassisSpeeds(double vx_mps, double vy_mps, double omega_rad_s) {
+    SendChassisVelocities(vx_mps, vy_mps, omega_rad_s);
+  }
+#endif
 
   // Publishes a 3D ground-truth robot pose on `<prefix>/sim/robot_pose`
   // (`struct:Pose3d`) for closed-loop simulation. Ignores non-finite poses.
@@ -221,14 +258,49 @@ class TheiaVision {
     return PollEstimatesImpl(field_heading, now_ns_i64);
   }
 
+#if defined(THEIA_HAS_CHASSIS_VELOCITIES_API)
+  // Sends both field-relative gyro heading and robot-relative chassis
+  // velocities (single NT4 flush) for full SE(2) multi-camera shutter-skew
+  // compensation, then polls and validates fused vision PoseEstimates.
+  std::vector<PoseEstimate> PollEstimates(
+      const wpi::math::Rotation2d& field_heading,
+      const ChassisVelocities& robot_relative_velocities) {
+    return PollEstimatesWithVelocitiesImpl(
+        field_heading, robot_relative_velocities, wpi::nt::Now());
+  }
+
+  // Deterministic injectable-clock overload of PollEstimates with chassis
+  // velocities.
+  std::vector<PoseEstimate> PollEstimates(
+      const wpi::math::Rotation2d& field_heading,
+      const ChassisVelocities& robot_relative_velocities,
+      wpi::units::nanosecond_t now_ns) {
+    int64_t now_ns_i64 = 0;
+    if (!detail::TryNanosecondsToInt64(now_ns, &now_ns_i64)) {
+      SendHeadingAndVelocities(field_heading, robot_relative_velocities);
+      const auto dropped = fused_obs_sub_.ReadQueue();
+      rejected_count_ += dropped.size();
+      last_rejection_reason_ = RejectionReason::kNotConnected;
+      return {};
+    }
+    return PollEstimatesWithVelocitiesImpl(
+        field_heading, robot_relative_velocities, now_ns_i64);
+  }
+#endif
+
   // Polls validated vision estimates and feeds them into any WPILib 2027 2D/3D
   // or custom pose estimator exposing AddVisionMeasurement(...).
   // Returns the number of accepted vision measurements applied.
+  //
+  // NOTE: Feed EITHER TheiaVision::UpdatePoseEstimator() (fused multi-camera)
+  // OR per-camera TheiaCamera::UpdatePoseEstimator() into a pose estimator —
+  // never both, to avoid double-counting vision measurements.
   template <typename Estimator>
     requires detail::VisionPoseEstimator<Estimator>
   size_t UpdatePoseEstimator(Estimator& estimator,
                              const wpi::math::Rotation2d& field_heading) {
-    return ApplyEstimatesToEstimator(estimator, PollEstimates(field_heading));
+    return detail::ApplyEstimatesToEstimator(estimator,
+                                             PollEstimates(field_heading));
   }
 
   // Injectable-clock overload of UpdatePoseEstimator for deterministic tests.
@@ -237,9 +309,34 @@ class TheiaVision {
   size_t UpdatePoseEstimator(Estimator& estimator,
                              const wpi::math::Rotation2d& field_heading,
                              wpi::units::nanosecond_t now_ns) {
-    return ApplyEstimatesToEstimator(estimator,
-                                     PollEstimates(field_heading, now_ns));
+    return detail::ApplyEstimatesToEstimator(
+        estimator, PollEstimates(field_heading, now_ns));
   }
+
+#if defined(THEIA_HAS_CHASSIS_VELOCITIES_API)
+  // Sends field heading and robot-relative chassis velocities (single NT4
+  // flush), then feeds all accepted fused estimates into `estimator`.
+  template <typename Estimator>
+    requires detail::VisionPoseEstimator<Estimator>
+  size_t UpdatePoseEstimator(
+      Estimator& estimator, const wpi::math::Rotation2d& field_heading,
+      const ChassisVelocities& robot_relative_velocities) {
+    return detail::ApplyEstimatesToEstimator(
+        estimator, PollEstimates(field_heading, robot_relative_velocities));
+  }
+
+  // Injectable-clock overload of UpdatePoseEstimator with chassis velocities.
+  template <typename Estimator>
+    requires detail::VisionPoseEstimator<Estimator>
+  size_t UpdatePoseEstimator(Estimator& estimator,
+                             const wpi::math::Rotation2d& field_heading,
+                             const ChassisVelocities& robot_relative_velocities,
+                             wpi::units::nanosecond_t now_ns) {
+    return detail::ApplyEstimatesToEstimator(
+        estimator,
+        PollEstimates(field_heading, robot_relative_velocities, now_ns));
+  }
+#endif
 
   // Samples `<prefix>/heartbeat` and updates the liveness watchdog without
   // publishing gyro headings or draining vision observations. Call in
@@ -330,25 +427,51 @@ class TheiaVision {
   }
 
  private:
-  template <typename Estimator>
-    requires detail::VisionPoseEstimator<Estimator>
-  static size_t ApplyEstimatesToEstimator(
-      Estimator& estimator, const std::vector<PoseEstimate>& estimates) {
-    for (const auto& est : estimates) {
-      if constexpr (detail::AcceptsPose2dWithStdDevs<Estimator>) {
-        estimator.AddVisionMeasurement(est.pose2d, est.timestamp_sec,
-                                       est.std_devs);
-      } else if constexpr (detail::AcceptsPose3dWithStdDevs<Estimator>) {
-        estimator.AddVisionMeasurement(est.pose3d, est.timestamp_sec,
-                                       est.StdDevs3d());
-      } else if constexpr (detail::AcceptsPose2d<Estimator>) {
-        estimator.AddVisionMeasurement(est.pose2d, est.timestamp_sec);
-      } else {
-        estimator.AddVisionMeasurement(est.pose3d, est.timestamp_sec);
-      }
+  bool SetGyroHeadingNoFlush(const wpi::math::Rotation2d& field_heading) {
+    if (!std::isfinite(field_heading.Radians().value())) {
+      return false;
     }
-    return estimates.size();
+    gyro_pub_.Set(field_heading);
+    return true;
   }
+
+#if defined(THEIA_HAS_CHASSIS_VELOCITIES_API)
+  void EnsureChassisVelocitiesPublisher() {
+    if (!chassis_vel_pub_initialized_) {
+      // keepDuplicates = true refreshes Theia's ChassisVelocityHistoryBuffer
+      // timestamps even while cruising at constant velocity or stationary.
+      wpi::nt::PubSubOptions vel_opts;
+      vel_opts.keepDuplicates = true;
+      chassis_vel_pub_ =
+          inst_
+              .GetStructTopic<ChassisVelocities>(table_prefix_ +
+                                                 "/chassis_speeds")
+              .Publish(vel_opts);
+      chassis_vel_pub_initialized_ = true;
+    }
+  }
+
+  bool SetChassisVelocitiesNoFlush(
+      const ChassisVelocities& robot_relative_velocities) {
+    if (!detail::IsFiniteChassisVelocities(robot_relative_velocities)) {
+      return false;
+    }
+    EnsureChassisVelocitiesPublisher();
+    chassis_vel_pub_.Set(robot_relative_velocities);
+    return true;
+  }
+
+  void SendHeadingAndVelocities(
+      const wpi::math::Rotation2d& field_heading,
+      const ChassisVelocities& robot_relative_velocities) {
+    const bool sent_gyro = SetGyroHeadingNoFlush(field_heading);
+    const bool sent_vel =
+        SetChassisVelocitiesNoFlush(robot_relative_velocities);
+    if (sent_gyro || sent_vel) {
+      inst_.Flush();
+    }
+  }
+#endif
 
   void EnsureSimPosePublisher() {
     if (!sim_pose_pub_initialized_) {
@@ -364,25 +487,14 @@ class TheiaVision {
   }
 
   bool IsHeartbeatAliveImpl(int64_t now_ns) const noexcept {
-    if (now_ns < 0 || config_.heartbeat_timeout_ms <= 0 ||
-        last_heartbeat_value_ <= 0 || last_heartbeat_advance_ns_ < 0 ||
-        now_ns < last_heartbeat_advance_ns_) {
-      return false;
-    }
-    const int64_t elapsed_ns = now_ns - last_heartbeat_advance_ns_;
-    return elapsed_ns <= detail::SaturatingMsToNs(config_.heartbeat_timeout_ms);
+    return detail::IsHeartbeatAlive(now_ns, config_.heartbeat_timeout_ms,
+                                    last_heartbeat_value_,
+                                    last_heartbeat_advance_ns_);
   }
 
   int64_t HeartbeatAgeMsImpl(int64_t now_ns) const noexcept {
-    if (last_heartbeat_value_ <= 0 || last_heartbeat_advance_ns_ < 0 ||
-        now_ns < last_heartbeat_advance_ns_) {
-      return -1;
-    }
-    return (now_ns - last_heartbeat_advance_ns_) / kNsPerMs;
-  }
-
-  bool IsObservationSourceAllowed(ObservationSource source) const noexcept {
-    return detail::IsObservationSourceAllowedByConfig(source, config_);
+    return detail::HeartbeatAgeMs(now_ns, last_heartbeat_value_,
+                                  last_heartbeat_advance_ns_);
   }
 
   void UpdateHeartbeatImpl(int64_t now_ns) {
@@ -400,118 +512,26 @@ class TheiaVision {
   }
 
   bool IsTopicSourceAllowed() const {
-    if (demo_sub_.Get() && !config_.allow_demo_source) {
-      return false;
-    }
-    if (replay_sub_.Get() && !config_.allow_replay_source) {
-      return false;
-    }
-    const std::string src = source_sub_.Get();
-    if (src.empty() || src == "live") {
-      return true;
-    }
-    if (src == "demo") {
-      return config_.allow_demo_source;
-    }
-    if (src == "replay") {
-      return config_.allow_replay_source;
-    }
-    return false;
-  }
-
-  RejectionReason ValidateObservation(
-      const VisionObservation& obs, int64_t now_us,
-      wpi::util::array<double, kPose2dStdDevCount>* out_std_devs)
-      const noexcept {
-    if (!obs.valid || obs.capture_time_us <= 0 || obs.tag_count <= 0) {
-      return RejectionReason::kInvalidObservation;
-    }
-    if (!IsObservationSourceAllowed(obs.source)) {
-      return RejectionReason::kDisallowedSource;
-    }
-    if (obs.capture_time_us <= last_capture_time_us_) {
-      return RejectionReason::kDuplicateTimestamp;
-    }
-
-    if (now_us < 0 || config_.max_observation_age_ms < 0) {
-      return RejectionReason::kStaleTimestamp;
-    }
-    if (config_.max_future_skew_ms < 0) {
-      return RejectionReason::kFutureTimestamp;
-    }
-    const int64_t max_age_us =
-        detail::SaturatingMsToUs(config_.max_observation_age_ms);
-    const int64_t max_future_us =
-        detail::SaturatingMsToUs(config_.max_future_skew_ms);
-    // Overflow-safe comparisons: now_us - obs.capture_time_us > max_age_us
-    // and obs.capture_time_us - now_us > max_future_us.
-    if (now_us > obs.capture_time_us &&
-        (now_us - obs.capture_time_us) > max_age_us) {
-      return RejectionReason::kStaleTimestamp;
-    }
-    if (obs.capture_time_us > now_us &&
-        (obs.capture_time_us - now_us) > max_future_us) {
-      return RejectionReason::kFutureTimestamp;
-    }
-
-    if (!std::isfinite(obs.pose_x_m) || !std::isfinite(obs.pose_y_m) ||
-        !std::isfinite(obs.pose_z_m) || !std::isfinite(obs.pose_qw) ||
-        !std::isfinite(obs.pose_qx) || !std::isfinite(obs.pose_qy) ||
-        !std::isfinite(obs.pose_qz) || !std::isfinite(obs.std_x_m) ||
-        !std::isfinite(obs.std_y_m) || !std::isfinite(obs.std_yaw_rad) ||
-        !std::isfinite(obs.ambiguity)) {
-      return RejectionReason::kNonFiniteValues;
-    }
-
-    const double qnorm_sq =
-        obs.pose_qw * obs.pose_qw + obs.pose_qx * obs.pose_qx +
-        obs.pose_qy * obs.pose_qy + obs.pose_qz * obs.pose_qz;
-    if (!std::isfinite(qnorm_sq) || qnorm_sq < kMinQuaternionNormSq) {
-      return RejectionReason::kInvalidQuaternion;
-    }
-
-    if (!std::isfinite(config_.max_pose_z_m) ||
-        (config_.max_pose_z_m > 0.0 &&
-         std::abs(obs.pose_z_m) > config_.max_pose_z_m)) {
-      return RejectionReason::kPoseOutOfZBounds;
-    }
-
-    if (!std::isfinite(config_.max_single_tag_ambiguity) ||
-        config_.max_single_tag_ambiguity < 0.0 || obs.ambiguity < 0.0 ||
-        (obs.tag_count == 1 &&
-         !(obs.ambiguity <= config_.max_single_tag_ambiguity))) {
-      return RejectionReason::kHighAmbiguity;
-    }
-
-    if (!std::isfinite(config_.min_xy_std_m) ||
-        !std::isfinite(config_.min_yaw_std_rad) ||
-        config_.min_xy_std_m <= 0.0 || config_.min_yaw_std_rad <= 0.0 ||
-        obs.std_x_m <= 0.0 || obs.std_y_m <= 0.0 || obs.std_yaw_rad <= 0.0) {
-      return RejectionReason::kInvalidStdDevs;
-    }
-
-    double eff_std_x = obs.std_x_m;
-    double eff_std_y = obs.std_y_m;
-    double eff_std_yaw = obs.std_yaw_rad;
-    if (config_.clamp_std_devs) {
-      eff_std_x = std::max(eff_std_x, config_.min_xy_std_m);
-      eff_std_y = std::max(eff_std_y, config_.min_xy_std_m);
-      eff_std_yaw = std::max(eff_std_yaw, config_.min_yaw_std_rad);
-    } else if (!(eff_std_x >= config_.min_xy_std_m) ||
-               !(eff_std_y >= config_.min_xy_std_m) ||
-               !(eff_std_yaw >= config_.min_yaw_std_rad)) {
-      return RejectionReason::kStdDevBelowFloor;
-    }
-
-    *out_std_devs = wpi::util::array<double, kPose2dStdDevCount>{
-        eff_std_x, eff_std_y, eff_std_yaw};
-    return RejectionReason::kNone;
+    return detail::IsTopicSourceAllowed(demo_sub_.Get(), replay_sub_.Get(),
+                                        source_sub_.Get(), config_);
   }
 
   std::vector<PoseEstimate> PollEstimatesImpl(
       const wpi::math::Rotation2d& field_heading, int64_t now_ns) {
     SendGyroHeading(field_heading);
+    return DrainAndValidateFusedQueue(now_ns);
+  }
 
+#if defined(THEIA_HAS_CHASSIS_VELOCITIES_API)
+  std::vector<PoseEstimate> PollEstimatesWithVelocitiesImpl(
+      const wpi::math::Rotation2d& field_heading,
+      const ChassisVelocities& robot_relative_velocities, int64_t now_ns) {
+    SendHeadingAndVelocities(field_heading, robot_relative_velocities);
+    return DrainAndValidateFusedQueue(now_ns);
+  }
+#endif
+
+  std::vector<PoseEstimate> DrainAndValidateFusedQueue(int64_t now_ns) {
     // Always drain the NT4 queue so stale poses never linger across gate flips.
     const auto samples = fused_obs_sub_.ReadQueue();
 
@@ -543,8 +563,9 @@ class TheiaVision {
     for (const auto& sample : samples) {
       const VisionObservation& obs = sample.value;
       wpi::util::array<double, kPose2dStdDevCount> eff_std_devs{0.0, 0.0, 0.0};
-      const RejectionReason reason =
-          ValidateObservation(obs, now_us, &eff_std_devs);
+      const RejectionReason reason = detail::ValidateObservation(
+          obs, config_, /*check_time=*/true, now_us, /*check_monotonic=*/true,
+          last_capture_time_us_, &eff_std_devs);
       if (reason != RejectionReason::kNone) {
         ++rejected_count_;
         last_rejection_reason_ = reason;
@@ -553,28 +574,7 @@ class TheiaVision {
 
       last_capture_time_us_ = obs.capture_time_us;
       ++accepted_count_;
-
-      PoseEstimate est;
-      est.pose3d = obs.ToPose3d();
-      est.pose2d = est.pose3d.ToPose2d();
-      est.timestamp_sec = obs.CaptureTimeSec();
-      est.std_devs = eff_std_devs;
-      const double z_scale =
-          (std::isfinite(config_.z_std_scale) && config_.z_std_scale > 0.0)
-              ? config_.z_std_scale
-              : kDefaultZStdScale;
-      const double min_z_std =
-          (std::isfinite(config_.min_z_std_m) && config_.min_z_std_m > 0.0)
-              ? config_.min_z_std_m
-              : config_.min_xy_std_m;
-      est.z_std_m = std::max(
-          min_z_std, z_scale * std::max(eff_std_devs[0], eff_std_devs[1]));
-      est.ambiguity = obs.ambiguity;
-      est.tag_count = obs.tag_count;
-      est.tag_ids = obs.ActiveTagIds();
-      est.source = obs.source;
-      est.raw = obs;
-      accepted.push_back(std::move(est));
+      accepted.push_back(detail::BuildPoseEstimate(obs, config_, eff_std_devs));
     }
 
     return accepted;
@@ -630,6 +630,10 @@ class TheiaVision {
   wpi::nt::StringSubscriber layout_error_sub_;
 
   wpi::nt::StructPublisher<wpi::math::Rotation2d> gyro_pub_;
+#if defined(THEIA_HAS_CHASSIS_VELOCITIES_API)
+  wpi::nt::StructPublisher<ChassisVelocities> chassis_vel_pub_;
+  bool chassis_vel_pub_initialized_{false};
+#endif
   wpi::nt::StructPublisher<wpi::math::Pose3d> sim_pose_pub_;
   bool sim_pose_pub_initialized_{false};
 

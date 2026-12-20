@@ -38,9 +38,11 @@ class TheiaCamera {
               Config config)
       : camera_name_(camera_name),
         topic_slug_(SanitizeTopicSegment(camera_name)),
-        topic_prefix_(NormalizeTablePrefix(config.table_prefix) + "/" +
-                      topic_slug_),
+        table_prefix_(NormalizeTablePrefix(config.table_prefix)),
+        topic_prefix_(table_prefix_ + "/" + topic_slug_),
         config_(std::move(config)) {
+    config_.table_prefix = table_prefix_;
+    config_.expected_layout_hash = ToLowerAscii(config_.expected_layout_hash);
     wpi::nt::PubSubOptions obs_opts;
     obs_opts.pollStorage =
         config_.poll_storage > 0u ? config_.poll_storage : kDefaultPollStorage;
@@ -65,6 +67,15 @@ class TheiaCamera {
         inst.GetDoubleTopic(topic_prefix_ + "/reproj_rms_px").Subscribe(0.0);
     ambiguity_sub_ =
         inst.GetDoubleTopic(topic_prefix_ + "/ambiguity").Subscribe(0.0);
+
+    // Global source-lockout & layout-hash topics shared with TheiaVision so
+    // per-camera fusion enforces the same competition safety gates.
+    demo_sub_ = inst.GetBooleanTopic(table_prefix_ + "/demo").Subscribe(false);
+    replay_sub_ =
+        inst.GetBooleanTopic(table_prefix_ + "/replay").Subscribe(false);
+    source_sub_ = inst.GetStringTopic(table_prefix_ + "/source").Subscribe("");
+    layout_hash_sub_ =
+        inst.GetStringTopic(table_prefix_ + "/field_layout_hash").Subscribe("");
   }
 
   TheiaCamera(wpi::nt::NetworkTableInstance inst, std::string_view camera_name,
@@ -118,7 +129,8 @@ class TheiaCamera {
     return LatestValidObservationImpl(/*check_time=*/true, now_ns_i64);
   }
 
-  // Drains queued per-camera VisionObservation updates since the previous call.
+  // Drains queued per-camera VisionObservation updates since the previous call
+  // without applying safety gates (raw diagnostic access).
   std::vector<VisionObservation> ReadObservationQueue() {
     const auto samples = obs_sub_.ReadQueue();
     std::vector<VisionObservation> out;
@@ -127,6 +139,106 @@ class TheiaCamera {
       out.push_back(sample.value);
     }
     return out;
+  }
+
+  // Samples `<prefix>/<slug>/heartbeat` and updates the per-camera liveness
+  // watchdog without draining observations.
+  void RefreshHeartbeat() { UpdateHeartbeatImpl(wpi::nt::Now()); }
+
+  // Deterministic injectable-clock overload of RefreshHeartbeat().
+  void RefreshHeartbeat(wpi::units::nanosecond_t now_ns) {
+    int64_t now_ns_i64 = 0;
+    if (!detail::TryNanosecondsToInt64(now_ns, &now_ns_i64)) {
+      return;
+    }
+    UpdateHeartbeatImpl(now_ns_i64);
+  }
+
+  // Per-camera heartbeat liveness checks (true iff `<prefix>/<slug>/heartbeat`
+  // advanced within config.heartbeat_timeout_ms).
+  bool IsHeartbeatAlive(wpi::units::nanosecond_t now_ns) const noexcept {
+    int64_t now_ns_i64 = 0;
+    if (!detail::TryNanosecondsToInt64(now_ns, &now_ns_i64)) {
+      return false;
+    }
+    return detail::IsHeartbeatAlive(now_ns_i64, config_.heartbeat_timeout_ms,
+                                    last_heartbeat_value_,
+                                    last_heartbeat_advance_ns_);
+  }
+
+  bool IsConnected(wpi::units::nanosecond_t now_ns) const noexcept {
+    return IsHeartbeatAlive(now_ns);
+  }
+
+  bool IsConnected() const noexcept {
+    return detail::IsHeartbeatAlive(wpi::nt::Now(),
+                                    config_.heartbeat_timeout_ms,
+                                    last_heartbeat_value_,
+                                    last_heartbeat_advance_ns_);
+  }
+
+  bool LayoutMatchesExpected() const {
+    return config_.expected_layout_hash.empty() ||
+           ToLowerAscii(layout_hash_sub_.Get()) == config_.expected_layout_hash;
+  }
+
+  // Drains this camera's observation queue, enforces per-camera heartbeat &
+  // health gates (including coprocessor quarantine), global source lockout &
+  // layout-hash gates, strict monotonic capture timestamps, age/skew bounds,
+  // finiteness, quaternion norm, airborne Z, single-tag ambiguity, and stddev
+  // floors, and returns accepted PoseEstimates.
+  //
+  // NOTE: Feed EITHER TheiaVision::UpdatePoseEstimator() (fused multi-camera)
+  // OR per-camera TheiaCamera::UpdatePoseEstimator() into a pose estimator —
+  // never both, to avoid double-counting vision measurements.
+  std::vector<PoseEstimate> PollEstimates() {
+    return PollEstimatesImpl(wpi::nt::Now());
+  }
+
+  // Deterministic injectable-clock overload of PollEstimates().
+  std::vector<PoseEstimate> PollEstimates(wpi::units::nanosecond_t now_ns) {
+    int64_t now_ns_i64 = 0;
+    if (!detail::TryNanosecondsToInt64(now_ns, &now_ns_i64)) {
+      const auto dropped = obs_sub_.ReadQueue();
+      rejected_count_ += dropped.size();
+      last_rejection_reason_ = RejectionReason::kNotConnected;
+      return {};
+    }
+    return PollEstimatesImpl(now_ns_i64);
+  }
+
+  // Polls safety-gated per-camera pose estimates and feeds them into any
+  // WPILib 2027 2D/3D or custom pose estimator exposing AddVisionMeasurement.
+  // Returns the number of accepted vision measurements applied.
+  //
+  // NOTE: Feed EITHER TheiaVision::UpdatePoseEstimator() (fused) OR per-camera
+  // TheiaCamera::UpdatePoseEstimator() into a pose estimator — never both.
+  template <typename Estimator>
+    requires detail::VisionPoseEstimator<Estimator>
+  size_t UpdatePoseEstimator(Estimator& estimator) {
+    return detail::ApplyEstimatesToEstimator(estimator, PollEstimates());
+  }
+
+  // Injectable-clock overload of UpdatePoseEstimator().
+  template <typename Estimator>
+    requires detail::VisionPoseEstimator<Estimator>
+  size_t UpdatePoseEstimator(Estimator& estimator,
+                             wpi::units::nanosecond_t now_ns) {
+    return detail::ApplyEstimatesToEstimator(estimator, PollEstimates(now_ns));
+  }
+
+  const Config& GetConfig() const noexcept { return config_; }
+  RejectionReason LastRejectionReason() const noexcept {
+    return last_rejection_reason_;
+  }
+  uint64_t AcceptedCount() const noexcept { return accepted_count_; }
+  uint64_t RejectedCount() const noexcept { return rejected_count_; }
+  int64_t LatestHeartbeat() const noexcept { return last_heartbeat_value_; }
+
+  void ResetDiagnostics() noexcept {
+    accepted_count_ = 0;
+    rejected_count_ = 0;
+    last_rejection_reason_ = RejectionReason::kNone;
   }
 
   // Returns a complete per-camera health and telemetry snapshot.
@@ -147,80 +259,96 @@ class TheiaCamera {
   }
 
  private:
+  void UpdateHeartbeatImpl(int64_t now_ns) {
+    const int64_t hb = heartbeat_sub_.Get();
+    if (hb > 0 && hb != last_heartbeat_value_) {
+      if (hb < last_heartbeat_value_) {
+        // Camera or server restarted (monotonic counter reset to 1): clear
+        // duplicate-timestamp watermark so fresh frames are accepted cleanly.
+        last_capture_time_us_ = 0;
+      }
+      last_heartbeat_value_ = hb;
+      last_heartbeat_advance_ns_ = now_ns;
+    }
+  }
+
+  bool IsTopicSourceAllowed() const {
+    return detail::IsTopicSourceAllowed(demo_sub_.Get(), replay_sub_.Get(),
+                                        source_sub_.Get(), config_);
+  }
+
   std::optional<VisionObservation> LatestValidObservationImpl(
       bool check_time, int64_t now_ns) const {
-    if (!IsHealthy()) {
+    if (!IsHealthy() || !IsTopicSourceAllowed() || !LayoutMatchesExpected()) {
       return std::nullopt;
     }
     VisionObservation obs = obs_sub_.Get();
-    if (!obs.valid || obs.capture_time_us <= 0 || obs.tag_count <= 0 ||
-        !detail::IsObservationSourceAllowedByConfig(obs.source, config_)) {
+    const int64_t now_us = check_time ? (now_ns / kNsPerUs) : 0;
+    if (check_time && now_ns < 0) {
       return std::nullopt;
     }
-    if (check_time) {
-      if (now_ns < 0 || config_.max_observation_age_ms < 0 ||
-          config_.max_future_skew_ms < 0) {
-        return std::nullopt;
-      }
-      const int64_t now_us = now_ns / kNsPerUs;
-      const int64_t max_age_us =
-          detail::SaturatingMsToUs(config_.max_observation_age_ms);
-      const int64_t max_future_us =
-          detail::SaturatingMsToUs(config_.max_future_skew_ms);
-      if (now_us > obs.capture_time_us &&
-          (now_us - obs.capture_time_us) > max_age_us) {
-        return std::nullopt;
-      }
-      if (obs.capture_time_us > now_us &&
-          (obs.capture_time_us - now_us) > max_future_us) {
-        return std::nullopt;
-      }
-    }
-    if (!std::isfinite(obs.pose_x_m) || !std::isfinite(obs.pose_y_m) ||
-        !std::isfinite(obs.pose_z_m) || !std::isfinite(obs.pose_qw) ||
-        !std::isfinite(obs.pose_qx) || !std::isfinite(obs.pose_qy) ||
-        !std::isfinite(obs.pose_qz) || !std::isfinite(obs.std_x_m) ||
-        !std::isfinite(obs.std_y_m) || !std::isfinite(obs.std_yaw_rad) ||
-        !std::isfinite(obs.ambiguity)) {
+    wpi::util::array<double, kPose2dStdDevCount> eff_std_devs{0.0, 0.0, 0.0};
+    if (detail::ValidateObservation(obs, config_, check_time, now_us,
+                                    /*check_monotonic=*/false, 0,
+                                    &eff_std_devs) != RejectionReason::kNone) {
       return std::nullopt;
     }
-    const double qnorm_sq =
-        obs.pose_qw * obs.pose_qw + obs.pose_qx * obs.pose_qx +
-        obs.pose_qy * obs.pose_qy + obs.pose_qz * obs.pose_qz;
-    if (!std::isfinite(qnorm_sq) || qnorm_sq < kMinQuaternionNormSq) {
-      return std::nullopt;
-    }
-    if (!std::isfinite(config_.max_pose_z_m) ||
-        (config_.max_pose_z_m > 0.0 &&
-         std::abs(obs.pose_z_m) > config_.max_pose_z_m)) {
-      return std::nullopt;
-    }
-    if (!std::isfinite(config_.max_single_tag_ambiguity) ||
-        config_.max_single_tag_ambiguity < 0.0 || obs.ambiguity < 0.0 ||
-        (obs.tag_count == 1 &&
-         !(obs.ambiguity <= config_.max_single_tag_ambiguity))) {
-      return std::nullopt;
-    }
-    if (!std::isfinite(config_.min_xy_std_m) ||
-        !std::isfinite(config_.min_yaw_std_rad) ||
-        config_.min_xy_std_m <= 0.0 || config_.min_yaw_std_rad <= 0.0 ||
-        obs.std_x_m <= 0.0 || obs.std_y_m <= 0.0 || obs.std_yaw_rad <= 0.0) {
-      return std::nullopt;
-    }
-    if (config_.clamp_std_devs) {
-      obs.std_x_m = std::max(obs.std_x_m, config_.min_xy_std_m);
-      obs.std_y_m = std::max(obs.std_y_m, config_.min_xy_std_m);
-      obs.std_yaw_rad = std::max(obs.std_yaw_rad, config_.min_yaw_std_rad);
-    } else if (!(obs.std_x_m >= config_.min_xy_std_m) ||
-               !(obs.std_y_m >= config_.min_xy_std_m) ||
-               !(obs.std_yaw_rad >= config_.min_yaw_std_rad)) {
-      return std::nullopt;
-    }
+    obs.std_x_m = eff_std_devs[0];
+    obs.std_y_m = eff_std_devs[1];
+    obs.std_yaw_rad = eff_std_devs[2];
     return obs;
+  }
+
+  std::vector<PoseEstimate> PollEstimatesImpl(int64_t now_ns) {
+    // Always drain the NT4 queue so stale poses never linger across gate flips.
+    const auto samples = obs_sub_.ReadQueue();
+
+    UpdateHeartbeatImpl(now_ns);
+
+    RejectionReason gate = RejectionReason::kNone;
+    if (!detail::IsHeartbeatAlive(now_ns, config_.heartbeat_timeout_ms,
+                                  last_heartbeat_value_,
+                                  last_heartbeat_advance_ns_)) {
+      gate = RejectionReason::kNotConnected;
+    } else if (!IsHealthy()) {
+      gate = RejectionReason::kUnhealthy;
+    } else if (!IsTopicSourceAllowed()) {
+      gate = RejectionReason::kDisallowedSource;
+    } else if (!LayoutMatchesExpected()) {
+      gate = RejectionReason::kLayoutHashMismatch;
+    }
+
+    if (gate != RejectionReason::kNone) {
+      last_rejection_reason_ = gate;
+      rejected_count_ += samples.size();
+      return {};
+    }
+
+    const int64_t now_us = now_ns / kNsPerUs;
+    std::vector<PoseEstimate> accepted;
+    accepted.reserve(samples.size());
+
+    for (const auto& sample : samples) {
+      const VisionObservation& obs = sample.value;
+      wpi::util::array<double, kPose2dStdDevCount> eff_std_devs{0.0, 0.0, 0.0};
+      const RejectionReason reason = detail::ValidateObservation(
+          obs, config_, /*check_time=*/true, now_us, /*check_monotonic=*/true,
+          last_capture_time_us_, &eff_std_devs);
+      if (reason != RejectionReason::kNone) {
+        ++rejected_count_;
+        last_rejection_reason_ = reason;
+        continue;
+      }
+      last_capture_time_us_ = obs.capture_time_us;
+      ++accepted_count_;
+      accepted.push_back(detail::BuildPoseEstimate(obs, config_, eff_std_devs));
+    }
+    return accepted;
   }
 
   std::string camera_name_;
   std::string topic_slug_;
+  std::string table_prefix_;
   std::string topic_prefix_;
   Config config_{};
 
@@ -234,6 +362,17 @@ class TheiaCamera {
   wpi::nt::DoubleSubscriber latency_ms_sub_;
   wpi::nt::DoubleSubscriber reproj_rms_px_sub_;
   wpi::nt::DoubleSubscriber ambiguity_sub_;
+  wpi::nt::BooleanSubscriber demo_sub_;
+  wpi::nt::BooleanSubscriber replay_sub_;
+  wpi::nt::StringSubscriber source_sub_;
+  wpi::nt::StringSubscriber layout_hash_sub_;
+
+  int64_t last_heartbeat_value_{0};
+  int64_t last_heartbeat_advance_ns_{-1};
+  int64_t last_capture_time_us_{0};
+  uint64_t accepted_count_{0};
+  uint64_t rejected_count_{0};
+  RejectionReason last_rejection_reason_{RejectionReason::kNone};
 };
 
 }  // namespace theia

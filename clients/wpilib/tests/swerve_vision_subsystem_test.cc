@@ -61,6 +61,30 @@ TEST(SwerveVisionSubsystemCompileTest, CompilesAndPublishesTelemetry) {
   EXPECT_FALSE(subsystem.GetFrontRightStatus().healthy);
   EXPECT_TRUE(st->bools["/Robot/Vision/healthy"]);
   EXPECT_EQ(st->ints["/Robot/Vision/accepted_count"], 1);
+  EXPECT_TRUE(st->published_chassis_velocities.empty());
+
+  // 3-argument Periodic overload publishes robot-relative ChassisVelocities.
+  const int64_t next_us = now_us + 20'000LL;
+  wpi::nt::g_shim_now_ns = next_us * theia::kNsPerUs;
+  st->ints["/vision/heartbeat"] = 2;
+  obs.capture_time_us = next_us - 10'000LL;
+  wpi::util::Struct<theia::VisionObservation>::Pack(raw, obs);
+  st->raw_queues["/vision/fused/observation"].push_back(
+      wpi::nt::Timestamped<std::vector<uint8_t>>{next_us * theia::kNsPerUs,
+                                                 next_us * theia::kNsPerUs,
+                                                 raw});
+  EXPECT_EQ(
+      subsystem.Periodic(
+          estimator, wpi::math::Rotation2d{0.15},
+          wpi::math::ChassisVelocities{
+              wpi::units::meters_per_second_t{3.0},
+              wpi::units::meters_per_second_t{-0.5},
+              wpi::units::radians_per_second_t{1.2}}),
+      1u);
+  ASSERT_EQ(st->published_chassis_velocities.size(), 1u);
+  EXPECT_EQ(st->published_chassis_velocities[0].first,
+            "/vision/chassis_speeds");
+  EXPECT_DOUBLE_EQ(st->published_chassis_velocities[0].second.vx.value(), 3.0);
 
   subsystem.PublishSimPose(wpi::math::Pose2d{
       wpi::units::meter_t{1.0}, wpi::units::meter_t{2.0},

@@ -611,7 +611,9 @@ def render_site_readme(version: str, wpilib_year: str, base_url: str, headers: S
         "    .table_prefix = \"/vision\",\n"
         "}};\n\n"
         "// Inside Periodic():\n"
-        "vision_.UpdatePoseEstimator(pose_estimator_, gyro_.GetRotation2d());\n"
+        "// Pass robot-relative ChassisVelocities for SE(2) multi-camera skew compensation\n"
+        "// (or omit the third argument if only sending gyro heading):\n"
+        "vision_.UpdatePoseEstimator(pose_estimator_, gyro_.GetRotation2d(), chassis_velocities);\n"
         "```\n\n"
         "## Packaged Public Headers\n\n"
         f"{header_bullets}\n\n"
@@ -650,8 +652,10 @@ def render_index_html(
         '\n'
         'class SwerveVisionSubsystem {\n'
         ' public:\n'
-        '  void Periodic(auto& pose_estimator, const wpi::math::Rotation2d& heading) {\n'
-        '    vision_.UpdatePoseEstimator(pose_estimator, heading);\n'
+        '  void Periodic(auto& pose_estimator, const wpi::math::Rotation2d& heading,\n'
+        '                const theia::ChassisVelocities& robot_relative_velocities) {\n'
+        '    vision_.UpdatePoseEstimator(pose_estimator, heading,\n'
+        '                                robot_relative_velocities);\n'
         '  }\n'
         '\n'
         ' private:\n'
