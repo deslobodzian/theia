@@ -122,7 +122,9 @@ struct MlTensor {
     size_t count = 1;
     for (int64_t dim : shape) {
       if (dim <= 0) return 0;
-      count *= static_cast<size_t>(dim);
+      const size_t udim = static_cast<size_t>(dim);
+      if (udim > std::numeric_limits<size_t>::max() / count) return 0;
+      count *= udim;
     }
     return count;
   }

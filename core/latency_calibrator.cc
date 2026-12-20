@@ -95,16 +95,18 @@ double ComputePeakOmegaRadS(const std::vector<UnwrappedSample>& gyro) noexcept {
   for (size_t i = 0; i < gyro.size(); ++i) {
     if (j <= i) j = i + 1;
     while (j + 1 < gyro.size()) {
-      const double dt_s =
-          static_cast<double>(gyro[j].timestamp_ns - gyro[i].timestamp_ns) *
-          kSecondsPerNs;
+      const uint64_t diff_ns =
+          static_cast<uint64_t>(gyro[j].timestamp_ns) -
+          static_cast<uint64_t>(gyro[i].timestamp_ns);
+      const double dt_s = static_cast<double>(diff_ns) * kSecondsPerNs;
       if (dt_s >= kOmegaMinWindowS) break;
       ++j;
     }
     if (j >= gyro.size()) break;
-    const double dt_s =
-        static_cast<double>(gyro[j].timestamp_ns - gyro[i].timestamp_ns) *
-        kSecondsPerNs;
+    const uint64_t diff_ns =
+        static_cast<uint64_t>(gyro[j].timestamp_ns) -
+        static_cast<uint64_t>(gyro[i].timestamp_ns);
+    const double dt_s = static_cast<double>(diff_ns) * kSecondsPerNs;
     if (dt_s > 0.0 && dt_s <= kOmegaMaxGapS) {
       const double omega = std::abs(gyro[j].yaw_rad - gyro[i].yaw_rad) / dt_s;
       if (std::isfinite(omega)) {
@@ -132,10 +134,16 @@ bool InterpolateUnwrappedGyro(const std::vector<UnwrappedSample>& gyro,
   }
   if (upper == gyro.begin()) return false;
   const auto lower = upper - 1;
-  const int64_t span_ns = upper->timestamp_ns - lower->timestamp_ns;
-  if (span_ns <= 0 || span_ns > kMaxGyroInterpGapNs) return false;
+  if (upper->timestamp_ns <= lower->timestamp_ns) return false;
+  const uint64_t span_ns =
+      static_cast<uint64_t>(upper->timestamp_ns) -
+      static_cast<uint64_t>(lower->timestamp_ns);
+  if (span_ns == 0 || span_ns > static_cast<uint64_t>(kMaxGyroInterpGapNs)) {
+    return false;
+  }
   const double alpha =
-      static_cast<double>(query_ns - lower->timestamp_ns) /
+      static_cast<double>(static_cast<uint64_t>(query_ns) -
+                          static_cast<uint64_t>(lower->timestamp_ns)) /
       static_cast<double>(span_ns);
   *yaw_out = lower->yaw_rad + alpha * (upper->yaw_rad - lower->yaw_rad);
   return std::isfinite(*yaw_out);
@@ -164,7 +172,13 @@ DeltaEval EvaluateDeltaMs(const std::vector<UnwrappedSample>& vision,
   for (const auto& vs : vision) {
     // Positive delta_ms means frame timestamp was still late; true exposure
     // happened earlier at (capture_time_ns - delta_ns).
-    const int64_t query_ns = vs.timestamp_ns - delta_ns;
+    const __int128 query_128 =
+        static_cast<__int128>(vs.timestamp_ns) - static_cast<__int128>(delta_ns);
+    if (query_128 < std::numeric_limits<int64_t>::min() ||
+        query_128 > std::numeric_limits<int64_t>::max()) {
+      continue;
+    }
+    const int64_t query_ns = static_cast<int64_t>(query_128);
     double g_yaw = 0.0;
     if (!InterpolateUnwrappedGyro(gyro, query_ns, &g_yaw)) continue;
     v_buf->push_back(vs.yaw_rad);
@@ -234,8 +248,8 @@ LatencyCalResult LatencyCalibrator::Solve(
   }
 
   const double span_s =
-      static_cast<double>(vision.back().timestamp_ns -
-                          vision.front().timestamp_ns) *
+      static_cast<double>(static_cast<uint64_t>(vision.back().timestamp_ns) -
+                          static_cast<uint64_t>(vision.front().timestamp_ns)) *
       kSecondsPerNs;
   if (!(span_s >= kLatencyCalMinSpanS)) {
     out.error = "spin-test capture span too short (need >= 1.0 s)";
@@ -255,10 +269,31 @@ LatencyCalResult LatencyCalibrator::Solve(
   const double min_delta_ms = -kMaxLatencyOffsetMs - base_clamped;
   const double max_delta_ms = kMaxLatencyOffsetMs - base_clamped;
 
+  // Prefer the common interior vision-sample subset whose shifted timestamps
+  // stay inside [gyro.front, gyro.back] across ALL candidate deltas, so edge
+  // sample drop-off at extreme deltas cannot artificially lower MSE.
+  const __int128 min_delta_ns = static_cast<__int128>(
+      std::llround(min_delta_ms * static_cast<double>(kNsPerMs)));
+  const __int128 max_delta_ns = static_cast<__int128>(
+      std::llround(max_delta_ms * static_cast<double>(kNsPerMs)));
+  const __int128 gyro_lo_128 = static_cast<__int128>(gyro.front().timestamp_ns);
+  const __int128 gyro_hi_128 = static_cast<__int128>(gyro.back().timestamp_ns);
+  std::vector<UnwrappedSample> common_vision;
+  common_vision.reserve(vision.size());
+  for (const auto& vs : vision) {
+    const __int128 t_lo = static_cast<__int128>(vs.timestamp_ns) - max_delta_ns;
+    const __int128 t_hi = static_cast<__int128>(vs.timestamp_ns) - min_delta_ns;
+    if (t_lo >= gyro_lo_128 && t_hi <= gyro_hi_128) {
+      common_vision.push_back(vs);
+    }
+  }
+  const std::vector<UnwrappedSample>& eval_vision =
+      (common_vision.size() >= kLatencyCalMinSamples) ? common_vision : vision;
+
   std::vector<double> v_buf;
   std::vector<double> g_buf;
-  v_buf.reserve(vision.size());
-  g_buf.reserve(vision.size());
+  v_buf.reserve(eval_vision.size());
+  g_buf.reserve(eval_vision.size());
 
   // 1. Coarse 1 ms sweep across all valid latency offsets.
   bool found_any = false;
@@ -269,7 +304,7 @@ LatencyCalResult LatencyCalibrator::Solve(
   for (int i = 0; i <= steps; ++i) {
     const double d = std::min(
         max_delta_ms, min_delta_ms + static_cast<double>(i) * kLatencyCalCoarseStepMs);
-    const DeltaEval ev = EvaluateDeltaMs(vision, gyro, d, &v_buf, &g_buf);
+    const DeltaEval ev = EvaluateDeltaMs(eval_vision, gyro, d, &v_buf, &g_buf);
     if (ev.valid && (!found_any || ev.mse < best_eval.mse)) {
       found_any = true;
       best_delta_ms = d;
@@ -287,8 +322,8 @@ LatencyCalResult LatencyCalibrator::Solve(
   double hi = std::min(max_delta_ms, best_delta_ms + kLatencyCalCoarseStepMs);
   double x1 = hi - kGoldenRatioInv * (hi - lo);
   double x2 = lo + kGoldenRatioInv * (hi - lo);
-  DeltaEval f1 = EvaluateDeltaMs(vision, gyro, x1, &v_buf, &g_buf);
-  DeltaEval f2 = EvaluateDeltaMs(vision, gyro, x2, &v_buf, &g_buf);
+  DeltaEval f1 = EvaluateDeltaMs(eval_vision, gyro, x1, &v_buf, &g_buf);
+  DeltaEval f2 = EvaluateDeltaMs(eval_vision, gyro, x2, &v_buf, &g_buf);
 
   for (int iter = 0; iter < kMaxRefineIters && (hi - lo) > kLatencyCalFineTolMs;
        ++iter) {
@@ -299,18 +334,18 @@ LatencyCalResult LatencyCalibrator::Solve(
       x2 = x1;
       f2 = f1;
       x1 = hi - kGoldenRatioInv * (hi - lo);
-      f1 = EvaluateDeltaMs(vision, gyro, x1, &v_buf, &g_buf);
+      f1 = EvaluateDeltaMs(eval_vision, gyro, x1, &v_buf, &g_buf);
     } else {
       lo = x1;
       x1 = x2;
       f1 = f2;
       x2 = lo + kGoldenRatioInv * (hi - lo);
-      f2 = EvaluateDeltaMs(vision, gyro, x2, &v_buf, &g_buf);
+      f2 = EvaluateDeltaMs(eval_vision, gyro, x2, &v_buf, &g_buf);
     }
   }
 
   const double mid = 0.5 * (lo + hi);
-  const DeltaEval f_mid = EvaluateDeltaMs(vision, gyro, mid, &v_buf, &g_buf);
+  const DeltaEval f_mid = EvaluateDeltaMs(eval_vision, gyro, mid, &v_buf, &g_buf);
   for (const auto& cand : {std::pair{x1, f1}, std::pair{x2, f2},
                            std::pair{mid, f_mid}}) {
     if (cand.second.valid && cand.second.mse < best_eval.mse) {

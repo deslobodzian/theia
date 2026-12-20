@@ -6,8 +6,12 @@
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 
+#include <unistd.h>
+
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -277,14 +281,17 @@ std::vector<std::string> ExtractEmbeddedLabels(MLModelDescription* desc) {
                std::isdigit(static_cast<unsigned char>(raw[id_end]))) {
           ++id_end;
         }
-        const int cid = std::stoi(raw.substr(pos, id_end - pos));
+        int cid = -1;
+        const auto parsed =
+            std::from_chars(raw.data() + pos, raw.data() + id_end, cid);
         pos = id_end;
         while (pos < raw.size() && raw[pos] != '\'' && raw[pos] != '"') ++pos;
         if (pos >= raw.size()) break;
         const char quote = raw[pos++];
         const size_t val_start = pos;
         while (pos < raw.size() && raw[pos] != quote) ++pos;
-        if (pos > val_start) {
+        if (parsed.ec == std::errc{} && parsed.ptr == raw.data() + id_end &&
+            cid >= 0 && cid < kMaxEmbeddedLabels && pos > val_start) {
           by_id[cid] = raw.substr(val_start, pos - val_start);
         }
         if (pos < raw.size()) ++pos;
@@ -715,6 +722,62 @@ class CoreMlTensorSession final : public MlTensorSession {
       }
 
       NSURL* load_url = nil;
+      bool loaded_from_cache = false;
+      std::filesystem::path cached_mlmodelc;
+      std::filesystem::path cache_root;
+      std::string cache_key;
+
+      auto compile_into_cache = [&](NSURL** out_url, std::string* err_out) -> bool {
+        NSURL* src_url = [NSURL
+            fileURLWithPath:[NSString
+                                stringWithUTF8String:resolved_path.c_str()]];
+        NSError* compile_err = nil;
+        NSURL* compiled_tmp =
+            [MLModel compileModelAtURL:src_url error:&compile_err];
+        if (!compiled_tmp) {
+          if (err_out) {
+            *err_out = "CoreML: failed to compile model '" +
+                       resolved_path.string() +
+                       "': " + NsErrorToString(compile_err);
+          }
+          return false;
+        }
+        // Stage inside `cache_root` on the same filesystem, then atomically
+        // `::rename()` into `cached_mlmodelc` so concurrent readers never see
+        // a partially copied `.mlmodelc` directory.
+        static std::atomic<uint64_t> compile_seq{0};
+        const uint64_t seq = compile_seq.fetch_add(1, std::memory_order_relaxed);
+        const std::filesystem::path staged =
+            cache_root / (".tmp_" + cache_key + "_" + std::to_string(::getpid()) +
+                          "_" + std::to_string(seq) + ".mlmodelc");
+        NSFileManager* fm = [NSFileManager defaultManager];
+        NSURL* staged_url = [NSURL
+            fileURLWithPath:[NSString stringWithUTF8String:staged.c_str()]];
+        NSError* move_err = nil;
+        if ([fm moveItemAtURL:compiled_tmp toURL:staged_url error:&move_err]) {
+          if (::rename(staged.c_str(), cached_mlmodelc.c_str()) == 0) {
+            *out_url = [NSURL
+                fileURLWithPath:[NSString stringWithUTF8String:
+                                              cached_mlmodelc.c_str()]];
+            return true;
+          }
+          // Another thread/process populated `cached_mlmodelc` first.
+          std::error_code rm_ec;
+          std::filesystem::remove_all(staged, rm_ec);
+          if (std::filesystem::exists(cached_mlmodelc, rm_ec) && !rm_ec) {
+            *out_url = [NSURL
+                fileURLWithPath:[NSString stringWithUTF8String:
+                                              cached_mlmodelc.c_str()]];
+            return true;
+          }
+        }
+        // Fallback: load directly from CoreML's temp output and clean it up
+        // after `MLModel` finishes loading (Wait: CoreML keeps reading weight
+        // files from the URL after load, so only clean up if not used).
+        *out_url = compiled_tmp;
+        return true;
+      };
+
       if (ext == ".mlmodelc") {
         load_url = [NSURL
             fileURLWithPath:[NSString
@@ -737,45 +800,20 @@ class CoreMlTensorSession final : public MlTensorSession {
                 static_cast<int64_t>(inner_mtime.time_since_epoch().count());
           }
         }
-        const std::string cache_key = Hex64(HashStringFnv1a(
+        cache_key = Hex64(HashStringFnv1a(
             resolved_path.string() + "|" + std::to_string(mtime_ticks) + "|" +
             std::to_string(inner_mtime_ticks)));
-        const std::filesystem::path cache_root = ResolveCoreMlCacheDirectory();
-        std::filesystem::path cached_mlmodelc =
-            cache_root / (cache_key + ".mlmodelc");
+        cache_root = ResolveCoreMlCacheDirectory();
+        cached_mlmodelc = cache_root / (cache_key + ".mlmodelc");
 
         if (std::filesystem::exists(cached_mlmodelc, ec) && !ec) {
+          loaded_from_cache = true;
           load_url = [NSURL
               fileURLWithPath:[NSString
                                   stringWithUTF8String:cached_mlmodelc.c_str()]];
         } else {
-          NSURL* src_url = [NSURL
-              fileURLWithPath:[NSString
-                                  stringWithUTF8String:resolved_path.c_str()]];
-          NSError* compile_err = nil;
-          NSURL* compiled_tmp =
-              [MLModel compileModelAtURL:src_url error:&compile_err];
-          if (!compiled_tmp) {
-            if (error) {
-              *error = "CoreML: failed to compile model '" +
-                       resolved_path.string() +
-                       "': " + NsErrorToString(compile_err);
-            }
+          if (!compile_into_cache(&load_url, error)) {
             return false;
-          }
-          // Best-effort atomic move into cache dir; fall back to compiled_tmp.
-          NSURL* dst_url = [NSURL
-              fileURLWithPath:[NSString
-                                  stringWithUTF8String:cached_mlmodelc.c_str()]];
-          NSFileManager* fm = [NSFileManager defaultManager];
-          NSError* move_err = nil;
-          if ([fm moveItemAtURL:compiled_tmp toURL:dst_url error:&move_err]) {
-            load_url = dst_url;
-          } else if (std::filesystem::exists(cached_mlmodelc, ec) && !ec) {
-            [fm removeItemAtURL:compiled_tmp error:nil];
-            load_url = dst_url;
-          } else {
-            load_url = compiled_tmp;
           }
         }
       }
@@ -787,6 +825,19 @@ class CoreMlTensorSession final : public MlTensorSession {
       MLModel* loaded_model = [MLModel modelWithContentsOfURL:load_url
                                                 configuration:cfg
                                                         error:&load_err];
+      if (!loaded_model && loaded_from_cache && !cached_mlmodelc.empty()) {
+        // Recover automatically once from a corrupt cached `.mlmodelc`.
+        std::error_code rm_ec;
+        std::filesystem::remove_all(cached_mlmodelc, rm_ec);
+        NSURL* retry_url = nil;
+        std::string recompile_err;
+        if (compile_into_cache(&retry_url, &recompile_err) && retry_url) {
+          load_err = nil;
+          loaded_model = [MLModel modelWithContentsOfURL:retry_url
+                                           configuration:cfg
+                                                   error:&load_err];
+        }
+      }
       if (!loaded_model) {
         if (error) {
           *error = "CoreML: failed to load model '" + resolved_path.string() +
@@ -1052,6 +1103,17 @@ class CoreMlTensorSession final : public MlTensorSession {
         uint8_t* dst_base =
             static_cast<uint8_t*>(CVPixelBufferGetBaseAddress(pixel_buf));
         const size_t dst_bpr = CVPixelBufferGetBytesPerRow(pixel_buf);
+        const size_t min_row_bytes =
+            static_cast<size_t>(binding_copy.width) *
+            (want_gray ? 1u : kBgraBytesPerPixel);
+        if (!dst_base || dst_bpr < min_row_bytes) {
+          CVPixelBufferUnlockBaseAddress(pixel_buf, 0);
+          cleanup();
+          if (error) {
+            *error = "CoreML: locked CVPixelBuffer has null base or undersized stride";
+          }
+          return false;
+        }
 
         bool filled_fast = false;
         if (!want_gray && frame.format() == PixelFormat::kBgra8) {

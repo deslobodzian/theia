@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -172,7 +173,12 @@ void ColorBlobStage::Configure(const nlohmann::json& j) {
     if (!j["class_id"].is_number_integer()) {
       throw std::invalid_argument("color.class_id must be an integer");
     }
-    next.class_id = j["class_id"].get<int32_t>();
+    const int64_t raw = j["class_id"].get<int64_t>();
+    if (raw < std::numeric_limits<int32_t>::min() ||
+        raw > std::numeric_limits<int32_t>::max()) {
+      throw std::invalid_argument("color.class_id out of int32 range");
+    }
+    next.class_id = static_cast<int32_t>(raw);
   }
   if (j.contains("color_space")) {
     if (!j["color_space"].is_string()) {
@@ -199,7 +205,9 @@ void ColorBlobStage::Configure(const nlohmann::json& j) {
       throw std::invalid_argument(std::string("color.") + key +
                                   " must be an integer");
     }
-    dst = ClampU8(j[key].get<int>());
+    const int64_t raw = j[key].get<int64_t>();
+    dst = static_cast<uint8_t>(std::clamp<int64_t>(
+        raw, 0, static_cast<int64_t>(kByteChannelMax)));
   };
 
   read_double("h_min", next.h_min, kHsvMinHueDeg, kHsvMaxHueDeg);
@@ -220,27 +228,33 @@ void ColorBlobStage::Configure(const nlohmann::json& j) {
   read_u8("luma_max", next.luma_max);
 
   if (j.contains("min_area_px")) {
-    if (!j["min_area_px"].is_number_integer() ||
-        j["min_area_px"].get<int64_t>() < 1) {
-      throw std::invalid_argument("color.min_area_px must be >= 1");
+    if (!j["min_area_px"].is_number_integer()) {
+      throw std::invalid_argument("color.min_area_px must be an integer");
     }
-    next.min_area_px = static_cast<uint32_t>(j["min_area_px"].get<int64_t>());
+    const int64_t raw = j["min_area_px"].get<int64_t>();
+    if (raw < 1 || raw > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+      throw std::invalid_argument("color.min_area_px must be in [1, UINT32_MAX]");
+    }
+    next.min_area_px = static_cast<uint32_t>(raw);
   }
   if (j.contains("max_area_px")) {
-    if (!j["max_area_px"].is_number_integer() ||
-        j["max_area_px"].get<int64_t>() < 0) {
-      throw std::invalid_argument("color.max_area_px must be >= 0");
+    if (!j["max_area_px"].is_number_integer()) {
+      throw std::invalid_argument("color.max_area_px must be an integer");
     }
-    next.max_area_px = static_cast<uint32_t>(j["max_area_px"].get<int64_t>());
+    const int64_t raw = j["max_area_px"].get<int64_t>();
+    if (raw < 0 || raw > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+      throw std::invalid_argument("color.max_area_px must be in [0, UINT32_MAX]");
+    }
+    next.max_area_px = static_cast<uint32_t>(raw);
   }
   if (j.contains("decimate")) {
     if (!j["decimate"].is_number_integer()) {
       throw std::invalid_argument("color.decimate must be an integer");
     }
-    next.decimate = static_cast<uint32_t>(
-        std::clamp(j["decimate"].get<int>(),
-                   static_cast<int>(kMinColorBlobDecimate),
-                   static_cast<int>(kMaxColorBlobDecimate)));
+    const int64_t raw = j["decimate"].get<int64_t>();
+    next.decimate = static_cast<uint32_t>(std::clamp<int64_t>(
+        raw, static_cast<int64_t>(kMinColorBlobDecimate),
+        static_cast<int64_t>(kMaxColorBlobDecimate)));
   }
   if (j.contains("max_detections")) {
     if (!j["max_detections"].is_number_integer() ||

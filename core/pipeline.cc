@@ -160,8 +160,14 @@ StageRunOutcome ExecuteStageIsolated(const std::shared_ptr<PipelineStage>& stage
   outcome.telemetry.source_capture_time_ns = ctx.effective_capture_ns;
 
   const int64_t t0 = steady_now_ns();
+  std::string stage_err;
   try {
     stage->Process(ctx, outcome.result);
+    if (auto at = std::dynamic_pointer_cast<AprilTagStage>(stage)) {
+      outcome.is_apriltag = true;
+      outcome.apriltag_backend_name = at->ActiveBackendName();
+    }
+    stage_err = stage->last_error();
   } catch (const std::exception& e) {
     outcome.threw = true;
     outcome.fatal_error = true;
@@ -184,10 +190,6 @@ StageRunOutcome ExecuteStageIsolated(const std::shared_ptr<PipelineStage>& stage
       static_cast<double>(std::max<int64_t>(0, t1 - t0)) /
       static_cast<double>(kNsPerUs);
 
-  if (auto at = std::dynamic_pointer_cast<AprilTagStage>(stage)) {
-    outcome.is_apriltag = true;
-    outcome.apriltag_backend_name = at->ActiveBackendName();
-  }
   if (!outcome.result.success && !outcome.result.error_message.empty()) {
     outcome.fatal_error = true;
   }
@@ -206,7 +208,6 @@ StageRunOutcome ExecuteStageIsolated(const std::shared_ptr<PipelineStage>& stage
                                                                            : 0u));
   }
 
-  const std::string stage_err = stage->last_error();
   if (outcome.threw || !outcome.result.success) {
     outcome.telemetry.success = false;
     outcome.telemetry.error = !outcome.result.error_message.empty()
@@ -272,10 +273,12 @@ bool IsCachedOutputStale(int64_t effective_capture_ns, int64_t now_ns,
 // output state shared across ProcessFrame() snapshots of a StageSlot.
 struct VisionPipeline::StageRuntimeState {
   bool ShouldDispatch(int64_t stamp_ns, double target_fps) noexcept {
-    if (target_fps <= 0.0) return true;
+    if (!std::isfinite(target_fps) || target_fps <= 0.0) return true;
+    const double clamped_fps = std::clamp(
+        target_fps, kMinPositiveStageTargetFps, kMaxStageTargetFps);
     const int64_t min_interval_ns = std::max<int64_t>(
         1, static_cast<int64_t>(
-               std::llround(static_cast<double>(kNsPerS) / target_fps)));
+               std::llround(static_cast<double>(kNsPerS) / clamped_fps)));
     std::lock_guard lock(mu_);
     if (!has_dispatched_ || stamp_ns < last_dispatch_ns_ ||
         (stamp_ns - last_dispatch_ns_) >= min_interval_ns) {
@@ -372,14 +375,21 @@ class VisionPipeline::SyncStagePool {
     }
     work_cv_.notify_all();
 
+    // Always wait until every dispatched worker finishes reading `current_fn_`
+    // before `fn` leaves scope (even if task 0 throws or Stop() is called).
+    struct BatchJoinGuard {
+      SyncStagePool* pool;
+      ~BatchJoinGuard() {
+        std::unique_lock lock(pool->mu_);
+        pool->done_cv_.wait(lock, [this]() { return pool->remaining_ == 0; });
+        pool->current_fn_ = nullptr;
+        pool->next_task_ = 0;
+        pool->task_end_ = 0;
+      }
+    } join_guard{this};
+
     // Run task 0 on caller thread while workers execute tasks 1..count-1.
     fn(0);
-
-    std::unique_lock lock(mu_);
-    done_cv_.wait(lock, [this]() { return remaining_ == 0 || stopped_; });
-    current_fn_ = nullptr;
-    next_task_ = 0;
-    task_end_ = 0;
   }
 
  private:
@@ -395,13 +405,21 @@ class VisionPipeline::SyncStagePool {
         work_cv_.wait(lock, [this]() {
           return stopped_ || next_task_ < task_end_;
         });
-        if (stopped_) break;
-        task_idx = next_task_++;
-        fn_ptr = current_fn_;
+        if (next_task_ < task_end_) {
+          task_idx = next_task_++;
+          fn_ptr = current_fn_;
+        } else if (stopped_) {
+          break;
+        }
       }
 
       if (fn_ptr) {
-        (*fn_ptr)(task_idx);
+        try {
+          (*fn_ptr)(task_idx);
+        } catch (...) {
+          // Swallow so `remaining_` is always decremented and RunBatch never
+          // deadlocks even if a caller functor throws unexpectedly.
+        }
       }
 
       bool batch_done = false;
@@ -730,8 +748,10 @@ void DetectorSettings::ApplyJsonPatch(const nlohmann::json& j) {
     if (!j["cpu_threads"].is_number_integer()) {
       throw std::invalid_argument("detector.cpu_threads must be an integer");
     }
-    next.cpu_threads = std::clamp(j["cpu_threads"].get<int>(), kMinCpuThreads,
-                                  kMaxCpuThreads);
+    const int64_t raw = j["cpu_threads"].get<int64_t>();
+    next.cpu_threads = static_cast<int>(std::clamp<int64_t>(
+        raw, static_cast<int64_t>(kMinCpuThreads),
+        static_cast<int64_t>(kMaxCpuThreads)));
   }
   if (j.contains("refine_edges")) {
     if (!j["refine_edges"].is_boolean()) {
@@ -758,8 +778,10 @@ void DetectorSettings::ApplyJsonPatch(const nlohmann::json& j) {
     if (!j["max_hamming"].is_number_integer()) {
       throw std::invalid_argument("detector.max_hamming must be an integer");
     }
-    next.max_hamming =
-        std::clamp(j["max_hamming"].get<int>(), kMinHamming, kMaxHamming);
+    const int64_t raw = j["max_hamming"].get<int64_t>();
+    next.max_hamming = static_cast<int>(std::clamp<int64_t>(
+        raw, static_cast<int64_t>(kMinHamming),
+        static_cast<int64_t>(kMaxHamming)));
   }
   if (j.contains("min_decision_margin")) {
     if (!j["min_decision_margin"].is_number()) {
@@ -1206,6 +1228,7 @@ bool VisionPipeline::ConfigureStagesFromSpecs(
   gpu_apriltags::CameraModel cam_model;
   ThreadInitHook thread_hook;
   std::shared_ptr<DetectorBackend> custom_backend;
+  uint64_t snapshot_det_ver = 0;
   {
     std::lock_guard lock(config_mu_);
     local_factories = stage_factories_;
@@ -1213,6 +1236,7 @@ bool VisionPipeline::ConfigureStagesFromSpecs(
     cam_model = config_.camera_model;
     thread_hook = config_.on_thread_start;
     custom_backend = injected_backend_;
+    snapshot_det_ver = detector_settings_version_;
   }
 
   // Pass 1: validate every spec and build lightweight/custom stages before
@@ -1317,6 +1341,20 @@ bool VisionPipeline::ConfigureStagesFromSpecs(
     old_slots = std::move(stage_slots_);
     stage_slots_ = std::move(next_slots);
     config_.pipeline_stages = specs;
+    if (detector_settings_version_ != snapshot_det_ver) {
+      bool has_apriltag = false;
+      bool custom = custom_backend_injected_;
+      for (const auto& slot : stage_slots_) {
+        if (auto at = std::dynamic_pointer_cast<AprilTagStage>(slot.stage)) {
+          has_apriltag = true;
+          custom = at->custom_backend_injected();
+          break;
+        }
+      }
+      if (has_apriltag && !custom) {
+        next_backend_name = AprilTagStage::PredictBackendName(config_.detector);
+      }
+    }
     active_backend_name_ = std::move(next_backend_name);
   }
   StopAsyncLanes(old_slots);

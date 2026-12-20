@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <mutex>
 
 extern "C" {
@@ -77,6 +78,13 @@ class CpuAprilTagBackendImpl final : public DetectorBackend {
       const gpu_apriltags::CameraModel& /*camera*/) override {
     BackendDetectionOutput out;
     if (!gray || width == 0 || height == 0) return out;
+    const uint32_t effective_stride = (stride == 0) ? width : stride;
+    constexpr uint32_t kMaxInt32U32 =
+        static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
+    if (width > kMaxFrameDimensionPx || height > kMaxFrameDimensionPx ||
+        effective_stride < width || effective_stride > kMaxInt32U32) {
+      return out;
+    }
 
     std::lock_guard lock(mutex_);
     if (!td_) RebuildLocked();
@@ -89,7 +97,7 @@ class CpuAprilTagBackendImpl final : public DetectorBackend {
     image_u8_t img{
         .width = static_cast<int32_t>(width),
         .height = static_cast<int32_t>(height),
-        .stride = static_cast<int32_t>(stride == 0 ? width : stride),
+        .stride = static_cast<int32_t>(effective_stride),
         .buf = const_cast<uint8_t*>(gray),
     };
 

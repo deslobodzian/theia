@@ -14,8 +14,10 @@
 #include <fcntl.h>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <numbers>
 #include <sstream>
+#include <unordered_set>
 #include <unistd.h>
 
 namespace vision {
@@ -120,7 +122,7 @@ bool ParseCameraMatrix3x3(const nlohmann::json& mat, double& fx, double& fy,
   }
   if (!mat.contains("rows") || !mat["rows"].is_number_integer() ||
       !mat.contains("cols") || !mat["cols"].is_number_integer() ||
-      mat["rows"].get<int>() != 3 || mat["cols"].get<int>() != 3) {
+      mat["rows"].get<int64_t>() != 3 || mat["cols"].get<int64_t>() != 3) {
     if (error) *error = std::string(field_name) + " must have rows=3 and cols=3";
     return false;
   }
@@ -183,7 +185,9 @@ bool ParseDistCoeffsVector(const nlohmann::json& vec,
     const int64_t r = vec["rows"].get<int64_t>();
     const int64_t c = vec["cols"].get<int64_t>();
     if (r <= 0 || c <= 0 || (r != 1 && c != 1) ||
-        static_cast<size_t>(r * c) != arr.size()) {
+        static_cast<uint64_t>(r) > arr.size() ||
+        static_cast<uint64_t>(c) > arr.size() ||
+        static_cast<uint64_t>(r) * static_cast<uint64_t>(c) != arr.size()) {
       if (error) {
         *error = std::string(field_name) +
                  " rows/cols dimensions do not match data length";
@@ -307,14 +311,16 @@ std::string QualityLabelFromReprojError(double reproj_error_px) {
 }
 
 bool IsPoorCalibrationQuality(const CalibrationRecord& rec) noexcept {
-  if (rec.quality_label == "Poor" || rec.quality_label == "Uncalibrated") {
+  // Fail closed on unknown/corrupt quality labels and non-finite RMS values.
+  if (rec.quality_label != "Good" && rec.quality_label != "Fair" &&
+      rec.quality_label != "Unknown") {
     return true;
   }
-  if (std::isfinite(rec.reproj_error_px) &&
+  if (!std::isfinite(rec.reproj_error_px) ||
       rec.reproj_error_px >= kPoorCalibrationRmsThresholdPx) {
     return true;
   }
-  if (std::isfinite(rec.held_out_reproj_error_px) &&
+  if (!std::isfinite(rec.held_out_reproj_error_px) ||
       rec.held_out_reproj_error_px >= kPoorCalibrationRmsThresholdPx) {
     return true;
   }
@@ -564,13 +570,15 @@ bool CameraModelFromJson(const nlohmann::json& j,
     if (error) *error = "camera_model requires integer width and height";
     return false;
   }
-  cam.width = j["width"].get<int>();
-  cam.height = j["height"].get<int>();
-  if (cam.width <= 0 || cam.height <= 0 || cam.width > kMaxImageDimensionPx ||
-      cam.height > kMaxImageDimensionPx) {
+  const int64_t raw_w = j["width"].get<int64_t>();
+  const int64_t raw_h = j["height"].get<int64_t>();
+  if (raw_w <= 0 || raw_h <= 0 || raw_w > kMaxImageDimensionPx ||
+      raw_h > kMaxImageDimensionPx) {
     if (error) *error = "camera_model width/height out of valid range";
     return false;
   }
+  cam.width = static_cast<int>(raw_w);
+  cam.height = static_cast<int>(raw_h);
 
   if (!j.contains("fx") || !IsFiniteNumber(j["fx"], &cam.fx) ||
       !j.contains("fy") || !IsFiniteNumber(j["fy"], &cam.fy) ||
@@ -585,9 +593,17 @@ bool CameraModelFromJson(const nlohmann::json& j,
   }
 
   std::string model_str = "pinhole";
-  if (j.contains("distortion_model") && j["distortion_model"].is_string()) {
+  if (j.contains("distortion_model")) {
+    if (!j["distortion_model"].is_string()) {
+      if (error) *error = "camera_model.distortion_model must be a string";
+      return false;
+    }
     model_str = j["distortion_model"].get<std::string>();
-  } else if (j.contains("model") && j["model"].is_string()) {
+  } else if (j.contains("model")) {
+    if (!j["model"].is_string()) {
+      if (error) *error = "camera_model.model must be a string";
+      return false;
+    }
     model_str = j["model"].get<std::string>();
   }
   if (!DistortionModelFromString(model_str, &cam.distortion_model)) {
@@ -633,6 +649,37 @@ bool CameraModelFromJson(const nlohmann::json& j,
         !read_opt_double("k3", cam.k3) || !read_opt_double("k4", cam.k4) ||
         !read_opt_double("k5", cam.k5) || !read_opt_double("k6", cam.k6)) {
       return false;
+    }
+  } else {
+    // Pinhole model: reject non-finite or non-zero distortion coefficients.
+    for (const char* k : {"k1", "k2", "p1", "p2", "k3", "k4", "k5", "k6"}) {
+      double v = 0.0;
+      if (!read_opt_double(k, v)) return false;
+      if (std::abs(v) > kZeroDistCoeffTol) {
+        if (error) {
+          *error =
+              "pinhole camera_model cannot have non-zero distortion coefficient " +
+              std::string(k);
+        }
+        return false;
+      }
+    }
+    if (j.contains("fisheye_k")) {
+      if (!j["fisheye_k"].is_array()) {
+        if (error) *error = "camera_model.fisheye_k must be an array";
+        return false;
+      }
+      for (size_t i = 0; i < j["fisheye_k"].size(); ++i) {
+        double v = 0.0;
+        if (!IsFiniteNumber(j["fisheye_k"][i], &v) ||
+            std::abs(v) > kZeroDistCoeffTol) {
+          if (error) {
+            *error =
+                "pinhole camera_model cannot have non-zero fisheye_k coefficients";
+          }
+          return false;
+        }
+      }
     }
   }
 
@@ -953,12 +1000,12 @@ bool StreamSettingsFromJson(const nlohmann::json& j, StreamSettings* out,
       if (error) *error = "stream.quality must be an integer";
       return false;
     }
-    const int q = j["quality"].get<int>();
+    const int64_t q = j["quality"].get<int64_t>();
     if (q < kMinStreamQuality || q > kMaxStreamQuality) {
       if (error) *error = "stream.quality must be in [1, 100]";
       return false;
     }
-    s.quality = q;
+    s.quality = static_cast<int>(q);
   }
   *out = s;
   return true;
@@ -1265,9 +1312,19 @@ bool ParseCalibrationRecordJson(const nlohmann::json& j, CalibrationRecord* out,
       if (error) *error = "calibration.sample_count must be an integer";
       return false;
     }
-    const int64_t sc = j["sample_count"].get<int64_t>();
-    if (sc < 0) {
-      if (error) *error = "calibration.sample_count must be non-negative";
+    uint64_t sc = 0;
+    if (j["sample_count"].is_number_unsigned()) {
+      sc = j["sample_count"].get<uint64_t>();
+    } else {
+      const int64_t signed_sc = j["sample_count"].get<int64_t>();
+      if (signed_sc < 0) {
+        if (error) *error = "calibration.sample_count must be non-negative";
+        return false;
+      }
+      sc = static_cast<uint64_t>(signed_sc);
+    }
+    if (sc > std::numeric_limits<uint32_t>::max()) {
+      if (error) *error = "calibration.sample_count exceeds uint32 maximum";
       return false;
     }
     rec.sample_count = static_cast<uint32_t>(sc);
@@ -1654,6 +1711,7 @@ bool CameraConfigEntryFromJson(const nlohmann::json& j, CameraConfigEntry* out,
       return false;
     }
     e.pipeline_stages.clear();
+    std::unordered_set<std::string> seen_stage_ids;
     for (size_t i = 0; i < j["pipeline_stages"].size(); ++i) {
       PipelineStageSpec spec;
       std::string stage_err;
@@ -1662,6 +1720,13 @@ bool CameraConfigEntryFromJson(const nlohmann::json& j, CameraConfigEntry* out,
         if (error) {
           *error = "camera.pipeline_stages[" + std::to_string(i) +
                    "]: " + stage_err;
+        }
+        return false;
+      }
+      if (!seen_stage_ids.insert(spec.id).second) {
+        if (error) {
+          *error = "camera.pipeline_stages[" + std::to_string(i) +
+                   "]: duplicate pipeline stage id '" + spec.id + "'";
         }
         return false;
       }
@@ -1773,6 +1838,25 @@ bool CameraConfigEntryFromJson(const nlohmann::json& j, CameraConfigEntry* out,
   return true;
 }
 
+bool IsValidNt4ServerHost(std::string_view host) noexcept {
+  for (unsigned char c : host) {
+    if (c <= kMinPrintableAscii || c == kAsciiDel) return false;
+  }
+  return true;
+}
+
+bool IsValidNt4TablePrefix(std::string_view prefix) noexcept {
+  if (prefix.size() < kMinNonEmptyNt4TopicLen || prefix.front() != '/' ||
+      prefix.back() == '/') {
+    return false;
+  }
+  if (prefix.find("//") != std::string_view::npos) return false;
+  for (unsigned char c : prefix) {
+    if (c <= kMinPrintableAscii || c == kAsciiDel) return false;
+  }
+  return true;
+}
+
 bool IsValidNt4TopicPath(std::string_view topic) noexcept {
   if (topic.empty()) return true;  // Empty clears override and uses default topic
   if (topic.size() < kMinNonEmptyNt4TopicLen || topic.front() != '/' ||
@@ -1822,7 +1906,15 @@ bool Nt4SettingsFromJson(const nlohmann::json& j, Nt4Settings* out,
       if (error) *error = "nt4.server_host must be a string";
       return false;
     }
-    n.server_host = j["server_host"].get<std::string>();
+    const std::string host = j["server_host"].get<std::string>();
+    if (!IsValidNt4ServerHost(host)) {
+      if (error) {
+        *error =
+            "nt4.server_host must not contain whitespace or control characters";
+      }
+      return false;
+    }
+    n.server_host = host;
   }
   if (j.contains("server_port")) {
     if (!j["server_port"].is_number_integer()) {
@@ -1863,23 +1955,44 @@ bool Nt4SettingsFromJson(const nlohmann::json& j, Nt4Settings* out,
       if (error) *error = "nt4.table_prefix must be a string";
       return false;
     }
-    n.table_prefix = j["table_prefix"].get<std::string>();
+    const std::string prefix = j["table_prefix"].get<std::string>();
+    if (!IsValidNt4TablePrefix(prefix)) {
+      if (error) {
+        *error =
+            "nt4.table_prefix must start with '/', have no trailing '/' or '//' "
+            "and contain no whitespace or control characters";
+      }
+      return false;
+    }
+    n.table_prefix = prefix;
   }
   if (j.contains("reconnect_interval_ms")) {
-    if (!j["reconnect_interval_ms"].is_number_integer() ||
-        j["reconnect_interval_ms"].get<int>() < kMinNt4ReconnectIntervalMs) {
-      if (error) *error = "nt4.reconnect_interval_ms must be >= 50";
+    if (!j["reconnect_interval_ms"].is_number_integer()) {
+      if (error) *error = "nt4.reconnect_interval_ms must be an integer";
       return false;
     }
-    n.reconnect_interval_ms = j["reconnect_interval_ms"].get<int>();
+    const int64_t v = j["reconnect_interval_ms"].get<int64_t>();
+    if (v < kMinNt4ReconnectIntervalMs || v > kMaxNt4ReconnectIntervalMs) {
+      if (error) {
+        *error = "nt4.reconnect_interval_ms must be in [50, 600000]";
+      }
+      return false;
+    }
+    n.reconnect_interval_ms = static_cast<int>(v);
   }
   if (j.contains("rtt_sync_interval_ms")) {
-    if (!j["rtt_sync_interval_ms"].is_number_integer() ||
-        j["rtt_sync_interval_ms"].get<int>() < kMinNt4RttSyncIntervalMs) {
-      if (error) *error = "nt4.rtt_sync_interval_ms must be >= 100";
+    if (!j["rtt_sync_interval_ms"].is_number_integer()) {
+      if (error) *error = "nt4.rtt_sync_interval_ms must be an integer";
       return false;
     }
-    n.rtt_sync_interval_ms = j["rtt_sync_interval_ms"].get<int>();
+    const int64_t v = j["rtt_sync_interval_ms"].get<int64_t>();
+    if (v < kMinNt4RttSyncIntervalMs || v > kMaxNt4RttSyncIntervalMs) {
+      if (error) {
+        *error = "nt4.rtt_sync_interval_ms must be in [100, 600000]";
+      }
+      return false;
+    }
+    n.rtt_sync_interval_ms = static_cast<int>(v);
   }
   if (j.contains("publish_detections_json")) {
     if (!j["publish_detections_json"].is_boolean()) {
@@ -2277,7 +2390,13 @@ bool SaveToFile(const std::filesystem::path& path, const VisionConfig& config,
       path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
   const int dir_fd = ::open(dir_path.c_str(), O_RDONLY | O_CLOEXEC);
   if (dir_fd >= 0) {
-    ::fsync(dir_fd);
+#if defined(__APPLE__)
+    if (::fcntl(dir_fd, F_FULLFSYNC) != 0) {
+      (void)::fsync(dir_fd);
+    }
+#else
+    (void)::fsync(dir_fd);
+#endif
     ::close(dir_fd);
   }
   return true;
@@ -2364,10 +2483,11 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
         }
       }
       if (jn.contains("server_host")) {
-        if (jn["server_host"].is_string()) {
+        if (jn["server_host"].is_string() &&
+            IsValidNt4ServerHost(jn["server_host"].get<std::string>())) {
           n.server_host = jn["server_host"].get<std::string>();
         } else {
-          warn("nt4.server_host must be a string; reset to default");
+          warn("nt4.server_host invalid; reset to default");
         }
       }
       if (jn.contains("server_port")) {
@@ -2398,30 +2518,35 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
         }
       }
       if (jn.contains("table_prefix")) {
-        if (jn["table_prefix"].is_string()) {
+        if (jn["table_prefix"].is_string() &&
+            IsValidNt4TablePrefix(jn["table_prefix"].get<std::string>())) {
           n.table_prefix = jn["table_prefix"].get<std::string>();
         } else {
-          warn("nt4.table_prefix must be a string; reset to default");
+          warn("nt4.table_prefix invalid; reset to default");
         }
       }
       if (jn.contains("reconnect_interval_ms")) {
         if (jn["reconnect_interval_ms"].is_number_integer() &&
             jn["reconnect_interval_ms"].get<int64_t>() >=
-                kMinNt4ReconnectIntervalMs) {
+                kMinNt4ReconnectIntervalMs &&
+            jn["reconnect_interval_ms"].get<int64_t>() <=
+                kMaxNt4ReconnectIntervalMs) {
           n.reconnect_interval_ms =
               static_cast<int>(jn["reconnect_interval_ms"].get<int64_t>());
         } else {
-          warn("nt4.reconnect_interval_ms must be >= 50; reset to default");
+          warn("nt4.reconnect_interval_ms out of range [50, 600000]; reset to default");
         }
       }
       if (jn.contains("rtt_sync_interval_ms")) {
         if (jn["rtt_sync_interval_ms"].is_number_integer() &&
             jn["rtt_sync_interval_ms"].get<int64_t>() >=
-                kMinNt4RttSyncIntervalMs) {
+                kMinNt4RttSyncIntervalMs &&
+            jn["rtt_sync_interval_ms"].get<int64_t>() <=
+                kMaxNt4RttSyncIntervalMs) {
           n.rtt_sync_interval_ms =
               static_cast<int>(jn["rtt_sync_interval_ms"].get<int64_t>());
         } else {
-          warn("nt4.rtt_sync_interval_ms must be >= 100; reset to default");
+          warn("nt4.rtt_sync_interval_ms out of range [100, 600000]; reset to default");
         }
       }
       if (jn.contains("publish_detections_json")) {
@@ -2683,6 +2808,7 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
                  entry.pipeline_stages_error + "); camera faulted");
           } else {
             std::vector<PipelineStageSpec> parsed_stages;
+            std::unordered_set<std::string> seen_stage_ids;
             std::string first_err;
             for (size_t i = 0; i < jps.size(); ++i) {
               PipelineStageSpec spec;
@@ -2690,6 +2816,15 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
               if (!PipelineStageSpecFromJson(jps[i], &spec, &stage_err)) {
                 const std::string detail = "pipeline_stages[" +
                                            std::to_string(i) + "]: " + stage_err;
+                warn("cameras[" + key + "]." + detail + "; camera faulted");
+                if (first_err.empty()) first_err = detail;
+                continue;
+              }
+              if (!seen_stage_ids.insert(spec.id).second) {
+                const std::string detail = "pipeline_stages[" +
+                                           std::to_string(i) +
+                                           "]: duplicate pipeline stage id '" +
+                                           spec.id + "'";
                 warn("cameras[" + key + "]." + detail + "; camera faulted");
                 if (first_err.empty()) first_err = detail;
                 continue;
@@ -2749,9 +2884,10 @@ bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
             }
             if (js.contains("quality")) {
               if (js["quality"].is_number_integer() &&
-                  js["quality"].get<int>() >= kMinStreamQuality &&
-                  js["quality"].get<int>() <= kMaxStreamQuality) {
-                entry.stream.quality = js["quality"].get<int>();
+                  js["quality"].get<int64_t>() >= kMinStreamQuality &&
+                  js["quality"].get<int64_t>() <= kMaxStreamQuality) {
+                entry.stream.quality =
+                    static_cast<int>(js["quality"].get<int64_t>());
               } else {
                 warn("cameras[" + key + "].stream.quality out of range; reset");
               }

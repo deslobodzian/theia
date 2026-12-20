@@ -65,11 +65,13 @@ constexpr bool IsValidFmsStreamPolicy(std::string_view policy) noexcept {
          policy == kFmsStreamPolicyNormal;
 }
 
-// NT4 connection defaults and minimum validation intervals.
+// NT4 connection defaults and validation interval bounds (ms).
 inline constexpr int kDefaultNt4ReconnectIntervalMs = 1000;
 inline constexpr int kDefaultNt4RttSyncIntervalMs = 2000;
 inline constexpr int kMinNt4ReconnectIntervalMs = 50;
+inline constexpr int kMaxNt4ReconnectIntervalMs = 600'000;
 inline constexpr int kMinNt4RttSyncIntervalMs = 100;
+inline constexpr int kMaxNt4RttSyncIntervalMs = 600'000;
 
 // Multi-camera fusion disagreement defaults and config validation upper bounds.
 inline constexpr double kDefaultDisagreementThresholdM = 0.25;

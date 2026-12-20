@@ -174,10 +174,10 @@ class ChassisVelocityHistoryBuffer {
 
     const int64_t lo_ns = std::min(from_ns, to_ns);
     const int64_t hi_ns = std::max(from_ns, to_ns);
-    const int64_t max_gap_ns = MaxGapNs(max_age_ns);
+    const uint64_t max_gap_u64 = MaxGapU64(max_age_ns);
 
     // Collect strictly interior buffered sample knots in (lo_ns, hi_ns) and
-    // verify no internal gap exceeds max_gap_ns.
+    // verify no internal gap exceeds max_gap_u64.
     auto first_it = std::upper_bound(
         samples_.begin(), samples_.end(), lo_ns,
         [](int64_t ts, const ChassisVelocitySample& s) {
@@ -192,24 +192,28 @@ class ChassisVelocityHistoryBuffer {
     if (first_it != end_it) {
       if (first_it != samples_.begin()) {
         const auto prev_it = first_it - 1;
-        if (first_it->timestamp_ns - prev_it->timestamp_ns > max_gap_ns) {
+        if (SafeDiffU64(first_it->timestamp_ns, prev_it->timestamp_ns) >
+            max_gap_u64) {
           return std::nullopt;
         }
       }
       for (auto it = first_it; std::next(it) != end_it; ++it) {
-        if (std::next(it)->timestamp_ns - it->timestamp_ns > max_gap_ns) {
+        if (SafeDiffU64(std::next(it)->timestamp_ns, it->timestamp_ns) >
+            max_gap_u64) {
           return std::nullopt;
         }
       }
       if (end_it != samples_.end()) {
         const auto last_interior = end_it - 1;
-        if (end_it->timestamp_ns - last_interior->timestamp_ns > max_gap_ns) {
+        if (SafeDiffU64(end_it->timestamp_ns, last_interior->timestamp_ns) >
+            max_gap_u64) {
           return std::nullopt;
         }
       }
     } else if (first_it != samples_.begin() && first_it != samples_.end()) {
       const auto prev_it = first_it - 1;
-      if (first_it->timestamp_ns - prev_it->timestamp_ns > max_gap_ns) {
+      if (SafeDiffU64(first_it->timestamp_ns, prev_it->timestamp_ns) >
+          max_gap_u64) {
         return std::nullopt;
       }
     }
@@ -221,7 +225,9 @@ class ChassisVelocityHistoryBuffer {
     auto step_se2 = [&](const ChassisVelocitySample& a,
                         const ChassisVelocitySample& b) {
       const double dt_s =
-          static_cast<double>(b.timestamp_ns - a.timestamp_ns) * kSecondsPerNs;
+          static_cast<double>(static_cast<__int128>(b.timestamp_ns) -
+                              static_cast<__int128>(a.timestamp_ns)) *
+          kSecondsPerNs;
       if (dt_s == 0.0) return;
       const double vx_mid = 0.5 * (a.vx_mps + b.vx_mps);
       const double vy_mid = 0.5 * (a.vy_mps + b.vy_mps);
@@ -271,17 +277,24 @@ class ChassisVelocityHistoryBuffer {
   }
 
  private:
-  static int64_t MaxEdgeExtrapNs(int64_t max_age_ns) noexcept {
-    const int64_t kMaxExtrapNs = static_cast<int64_t>(
-        std::llround(kMaxChassisVelExtrapolationS * static_cast<double>(kNsPerS)));
-    return std::min(max_age_ns, kMaxExtrapNs);
+  static uint64_t SafeDiffU64(int64_t hi, int64_t lo) noexcept {
+    return static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo);
   }
 
-  static int64_t MaxGapNs(int64_t max_age_ns) noexcept {
-    constexpr int64_t kLimit =
-        std::numeric_limits<int64_t>::max() / kMaxChassisVelGapMultiplier;
-    if (max_age_ns >= kLimit) return std::numeric_limits<int64_t>::max();
-    return max_age_ns * kMaxChassisVelGapMultiplier;
+  static uint64_t MaxEdgeExtrapU64(int64_t max_age_ns) noexcept {
+    const uint64_t kMaxExtrapNs = static_cast<uint64_t>(
+        std::llround(kMaxChassisVelExtrapolationS * static_cast<double>(kNsPerS)));
+    return std::min(static_cast<uint64_t>(max_age_ns), kMaxExtrapNs);
+  }
+
+  static uint64_t MaxGapU64(int64_t max_age_ns) noexcept {
+    const uint64_t base = static_cast<uint64_t>(max_age_ns);
+    constexpr uint64_t kMult =
+        static_cast<uint64_t>(kMaxChassisVelGapMultiplier);
+    if (base > std::numeric_limits<uint64_t>::max() / kMult) {
+      return std::numeric_limits<uint64_t>::max();
+    }
+    return base * kMult;
   }
 
   std::optional<ChassisVelocitySample> InterpolateLocked(
@@ -290,18 +303,20 @@ class ChassisVelocityHistoryBuffer {
 
     const auto& oldest = samples_.front();
     const auto& newest = samples_.back();
-    const int64_t max_edge_ns = MaxEdgeExtrapNs(max_age_ns);
+    const uint64_t max_edge_ns = MaxEdgeExtrapU64(max_age_ns);
 
     if (timestamp_ns <= oldest.timestamp_ns) {
-      const int64_t diff_ns = oldest.timestamp_ns - timestamp_ns;
-      if (diff_ns > max_edge_ns) return std::nullopt;
+      if (SafeDiffU64(oldest.timestamp_ns, timestamp_ns) > max_edge_ns) {
+        return std::nullopt;
+      }
       return ChassisVelocitySample{timestamp_ns, oldest.vx_mps, oldest.vy_mps,
                                    oldest.omega_rad_s};
     }
 
     if (timestamp_ns >= newest.timestamp_ns) {
-      const int64_t diff_ns = timestamp_ns - newest.timestamp_ns;
-      if (diff_ns > max_edge_ns) return std::nullopt;
+      if (SafeDiffU64(timestamp_ns, newest.timestamp_ns) > max_edge_ns) {
+        return std::nullopt;
+      }
       return ChassisVelocitySample{timestamp_ns, newest.vx_mps, newest.vy_mps,
                                    newest.omega_rad_s};
     }
@@ -321,17 +336,18 @@ class ChassisVelocityHistoryBuffer {
     }
 
     const auto lower = upper - 1;
-    const int64_t span_ns = upper->timestamp_ns - lower->timestamp_ns;
-    if (span_ns <= 0) {
+    if (upper->timestamp_ns <= lower->timestamp_ns) {
       return ChassisVelocitySample{timestamp_ns, lower->vx_mps, lower->vy_mps,
                                    lower->omega_rad_s};
     }
-    if (span_ns > MaxGapNs(max_age_ns)) {
+    const uint64_t span_ns =
+        SafeDiffU64(upper->timestamp_ns, lower->timestamp_ns);
+    if (span_ns > MaxGapU64(max_age_ns)) {
       return std::nullopt;
     }
 
     const double alpha =
-        static_cast<double>(timestamp_ns - lower->timestamp_ns) /
+        static_cast<double>(SafeDiffU64(timestamp_ns, lower->timestamp_ns)) /
         static_cast<double>(span_ns);
     const double vx =
         (1.0 - alpha) * lower->vx_mps + alpha * upper->vx_mps;

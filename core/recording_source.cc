@@ -45,6 +45,9 @@ constexpr int64_t kMaxContinuousStepNs = 60LL * kNsPerS;
 constexpr int64_t kDefaultMeanPeriod60FpsNs = 16'666'667LL;  // ~1/60 s
 constexpr int64_t kCustomClockWaitSliceNs = 2LL * kNsPerMs;
 constexpr int64_t kSteadyClockWaitSliceNs = 50LL * kNsPerMs;
+// Hard cap on frames emitted per manual DeliverUntil() call to prevent huge
+// clock jumps from stalling callers in unbounded catch-up loops.
+constexpr size_t kMaxDeliverFramesPerCall = 1024u;
 
 std::string_view TrimAscii(std::string_view sv) noexcept {
   while (!sv.empty() &&
@@ -225,8 +228,12 @@ bool ParseCsvTimestamps(const std::filesystem::path& dir,
     const std::string_view pts_str =
         TrimAscii(std::string_view(line).substr(comma + 1));
     if (file == "file") continue;
-    if (file.empty()) {
-      if (error) *error = "empty filename in timestamps.csv: " + line;
+    if (file.empty() || file.front() == '.' ||
+        file.find('/') != std::string_view::npos ||
+        file.find('\\') != std::string_view::npos ||
+        file.find('\0') != std::string_view::npos ||
+        file.find("..") != std::string_view::npos) {
+      if (error) *error = "invalid filename in timestamps.csv: " + line;
       return false;
     }
     int64_t pts = 0;
@@ -519,9 +526,10 @@ struct RecordedCameraSource::Impl {
         int64_t pos_sum = 0;
         size_t pos_count = 0;
         for (size_t i = 1; i < entries.size(); ++i) {
-          const int64_t dt = entries[i].pts_ns - entries[i - 1].pts_ns;
-          if (dt > 0 && dt <= kMaxContinuousStepNs) {
-            pos_sum += dt;
+          const __int128 dt128 = static_cast<__int128>(entries[i].pts_ns) -
+                                 static_cast<__int128>(entries[i - 1].pts_ns);
+          if (dt128 > 0 && dt128 <= kMaxContinuousStepNs) {
+            pos_sum += static_cast<int64_t>(dt128);
             ++pos_count;
           }
         }
@@ -532,9 +540,12 @@ struct RecordedCameraSource::Impl {
       mean_period_ns = std::max(kMinReplayStepNs, mean_period_ns);
       entries[0].rel_ns = 0;
       for (size_t i = 1; i < entries.size(); ++i) {
-        const int64_t dt = entries[i].pts_ns - entries[i - 1].pts_ns;
+        const __int128 dt128 = static_cast<__int128>(entries[i].pts_ns) -
+                               static_cast<__int128>(entries[i - 1].pts_ns);
         const int64_t step =
-            (dt >= 0 && dt <= kMaxContinuousStepNs) ? dt : mean_period_ns;
+            (dt128 >= 0 && dt128 <= kMaxContinuousStepNs)
+                ? static_cast<int64_t>(dt128)
+                : mean_period_ns;
         entries[i].rel_ns = entries[i - 1].rel_ns + step;
       }
     }
@@ -600,9 +611,11 @@ struct RecordedCameraSource::Impl {
 
   size_t DeliverUntil(int64_t now_ns, size_t max_frames) {
     if (options_.pacing != Pacing::kManual || !IsRunning()) return 0;
+    const size_t capped_max_frames =
+        std::min(max_frames, kMaxDeliverFramesPerCall);
     size_t delivered = 0;
     bool finished = false;
-    while (delivered < max_frames) {
+    while (delivered < capped_max_frames) {
       std::vector<std::pair<size_t, uint64_t>> due;
       uint32_t w = 0;
       uint32_t h = 0;
@@ -614,10 +627,14 @@ struct RecordedCameraSource::Impl {
         h = height_;
         session = session_;
         const size_t limit =
-            first_emit_node_ns_.has_value() ? (max_frames - delivered) : 1u;
+            first_emit_node_ns_.has_value()
+                ? (capped_max_frames - delivered)
+                : 1u;
         while (due.size() < limit) {
           if (next_ < entries_.size()) {
-            if (*manual_start_ns_ + entries_[next_].rel_ns <= now_ns) {
+            const __int128 due_128 = static_cast<__int128>(*manual_start_ns_) +
+                                     static_cast<__int128>(entries_[next_].rel_ns);
+            if (due_128 <= static_cast<__int128>(now_ns)) {
               due.emplace_back(next_,
                                loop_count_.load(std::memory_order_relaxed));
               ++next_;
@@ -625,11 +642,28 @@ struct RecordedCameraSource::Impl {
               break;
             }
           } else {
-            if (now_ns >= *manual_start_ns_ + end_rel_ns_) {
-              if (options_.loop) {
-                *manual_start_ns_ += end_rel_ns_;
+            const __int128 end_128 = static_cast<__int128>(*manual_start_ns_) +
+                                     static_cast<__int128>(end_rel_ns_);
+            if (static_cast<__int128>(now_ns) >= end_128) {
+              if (options_.loop && end_rel_ns_ > 0) {
+                // Fast-forward in O(1) if `now_ns` jumped ahead by multiple
+                // complete loop periods (instead of spinning loop-by-loop).
+                const __int128 elapsed =
+                    static_cast<__int128>(now_ns) -
+                    static_cast<__int128>(*manual_start_ns_);
+                const __int128 full_loops = elapsed / end_rel_ns_;
+                const __int128 advance_loops =
+                    std::max<__int128>(1, full_loops);
+                const __int128 next_start =
+                    static_cast<__int128>(*manual_start_ns_) +
+                    advance_loops * static_cast<__int128>(end_rel_ns_);
+                if (next_start > std::numeric_limits<int64_t>::max()) {
+                  break;
+                }
+                *manual_start_ns_ = static_cast<int64_t>(next_start);
                 next_ = 0;
-                loop_count_.fetch_add(1, std::memory_order_relaxed);
+                loop_count_.fetch_add(static_cast<uint64_t>(advance_loops),
+                                      std::memory_order_relaxed);
                 continue;
               }
               finished = true;

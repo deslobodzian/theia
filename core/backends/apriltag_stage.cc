@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <limits>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -37,10 +38,22 @@ bool WantsGpuBackend(const std::string& requested) {
 
 gpu_apriltags::CameraModel SafeDetectionCameraModel(
     const gpu_apriltags::CameraModel& cam, uint32_t width, uint32_t height) {
+  auto dist_finite = [&]() noexcept -> bool {
+    if (!std::isfinite(cam.k1) || !std::isfinite(cam.k2) ||
+        !std::isfinite(cam.p1) || !std::isfinite(cam.p2) ||
+        !std::isfinite(cam.k3) || !std::isfinite(cam.k4) ||
+        !std::isfinite(cam.k5) || !std::isfinite(cam.k6)) {
+      return false;
+    }
+    for (double fk : cam.fisheye_k) {
+      if (!std::isfinite(fk)) return false;
+    }
+    return true;
+  };
   if (cam.width == static_cast<int>(width) &&
       cam.height == static_cast<int>(height) && std::isfinite(cam.fx) &&
       std::isfinite(cam.fy) && std::isfinite(cam.cx) && std::isfinite(cam.cy) &&
-      cam.fx > 0.0 && cam.fy > 0.0) {
+      cam.fx > 0.0 && cam.fy > 0.0 && dist_finite()) {
     return cam;
   }
   const double f = static_cast<double>(std::max(width, height)) *
@@ -620,6 +633,56 @@ void AprilTagStage::Process(const StageContext& ctx, FrameResult& result) {
 
     valid_obs.push_back(obs);
     valid_indices.push_back(i);
+  }
+
+  // Deduplicate surviving observations by tag_id so a duplicate detection of
+  // the same physical tag can never bypass single-tag rejection or double
+  // Fisher information in multi-tag pose solving. Keep the best observation
+  // (lowest hamming -> highest decision_margin -> lowest reprojection error).
+  if (valid_obs.size() > 1u) {
+    auto is_better_obs = [&](size_t lhs_tag_idx, size_t rhs_tag_idx) -> bool {
+      const auto& a = result.tags[lhs_tag_idx];
+      const auto& b = result.tags[rhs_tag_idx];
+      if (a.hamming != b.hamming) return a.hamming < b.hamming;
+      if (a.decision_margin != b.decision_margin) {
+        return a.decision_margin > b.decision_margin;
+      }
+      return a.reprojection_error_px < b.reprojection_error_px;
+    };
+    std::unordered_map<int32_t, size_t> best_slot_by_tag;
+    best_slot_by_tag.reserve(valid_obs.size());
+    std::vector<bool> keep(valid_obs.size(), true);
+    for (size_t k = 0; k < valid_obs.size(); ++k) {
+      const int32_t tid = valid_obs[k].tag_id;
+      auto [it, inserted] = best_slot_by_tag.emplace(tid, k);
+      if (!inserted) {
+        const size_t prev_k = it->second;
+        if (is_better_obs(valid_indices[k], valid_indices[prev_k])) {
+          keep[prev_k] = false;
+          result.tags[valid_indices[prev_k]].valid = false;
+          result.tags[valid_indices[prev_k]].reject_reason = "duplicate_tag_id";
+          ++rejected;
+          it->second = k;
+        } else {
+          keep[k] = false;
+          result.tags[valid_indices[k]].valid = false;
+          result.tags[valid_indices[k]].reject_reason = "duplicate_tag_id";
+          ++rejected;
+        }
+      }
+    }
+    std::vector<gpu_apriltags::TagObservation> dedup_obs;
+    std::vector<size_t> dedup_indices;
+    dedup_obs.reserve(best_slot_by_tag.size());
+    dedup_indices.reserve(best_slot_by_tag.size());
+    for (size_t k = 0; k < valid_obs.size(); ++k) {
+      if (keep[k]) {
+        dedup_obs.push_back(std::move(valid_obs[k]));
+        dedup_indices.push_back(valid_indices[k]);
+      }
+    }
+    valid_obs = std::move(dedup_obs);
+    valid_indices = std::move(dedup_indices);
   }
 
   std::sort(result.unknown_tag_ids.begin(), result.unknown_tag_ids.end());

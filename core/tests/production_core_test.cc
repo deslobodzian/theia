@@ -21,6 +21,7 @@ extern "C" {
 }
 
 #include "core/backends/coreml_ml_backend.hpp"
+#include "core/backends/cpu_apriltag_backend.hpp"
 #include "core/blur_capped_exposure.hpp"
 #include "core/calibration_session.hpp"
 #include "core/camera_runner.hpp"
@@ -8620,6 +8621,274 @@ TEST(CameraRunnerHardeningTest,
     t2.join();
   }
   syn.Stop();
+}
+
+TEST(ProductionCoreHardeningTest,
+     Wave4DedupPersistenceCalibrationHistoriesBlurAeAndReplay) {
+  // 1. AprilTagStage deduplicates duplicate tag_id detections so a single tag
+  //    detected twice cannot bypass reject_single_tag_poses!
+  {
+    const FieldLayout layout = MakeDefaultDemoFieldLayout(kFrcAprilTagSizeM);
+    const auto cam = gpu_apriltags::CameraModel::make_pinhole(
+        600.0, 600.0, 320.0, 240.0, 640, 480);
+    const auto ext =
+        CameraExtrinsics::FromXyzYprDeg(0.20, 0.0, 0.40, 0.0, 0.0, 0.0);
+    const auto T_robot = MakeFieldRobotPose(2.5, 4.0, 0.0);
+    const auto T_cam_field =
+        T_robot.compose(ext.ToRobotFromCamera()).inverse();
+    const FieldTag* t1 = layout.FindTag(1);
+    ASSERT_NE(t1, nullptr);
+    const auto T_cam_tag = T_cam_field.compose(t1->T_field_tag_at);
+    const double h = 0.5 * t1->tag_size_m;
+    const std::array<gpu_apriltags::Vec3, 4> tag_pts = {{
+        {-h, h, 0.0},
+        {h, h, 0.0},
+        {h, -h, 0.0},
+        {-h, -h, 0.0},
+    }};
+    TagDetection det;
+    det.tag_id = 1;
+    det.family = "tag36h11";
+    det.hamming = 0;
+    det.decision_margin = 60.0;
+    for (size_t i = 0; i < 4; ++i) {
+      const auto pr = cam.project(T_cam_tag.transform_point(tag_pts[i]));
+      ASSERT_TRUE(pr.valid);
+      det.corners_px[i] = {pr.u, pr.v};
+    }
+
+    class DupTagBackend final : public DetectorBackend {
+     public:
+      explicit DupTagBackend(TagDetection d) : det_(std::move(d)) {}
+      std::string name() const override { return "dup-stub"; }
+      bool is_gpu() const override { return false; }
+      void UpdateSettings(const DetectorSettings&) override {}
+      BackendDetectionOutput Detect(
+          const uint8_t*, uint32_t, uint32_t, uint32_t,
+          const gpu_apriltags::CameraModel&) override {
+        TagDetection weaker = det_;
+        weaker.decision_margin = 30.0;
+        return BackendDetectionOutput{.tags = {weaker, det_}};
+      }
+
+     private:
+      TagDetection det_;
+    };
+
+    PipelineConfig pcfg;
+    pcfg.camera_model = cam;
+    pcfg.extrinsics = ext;
+    pcfg.layout = layout;
+    pcfg.calibrated = true;
+    pcfg.detector.reject_single_tag_poses = true;
+    VisionPipeline pipe(pcfg, std::make_shared<DupTagBackend>(det));
+    FrameMetadata fm;
+    fm.width = 640;
+    fm.height = 480;
+    fm.stride = 640;
+    fm.format = PixelFormat::kGray8;
+    fm.capture_time_ns = 10LL * kNsPerS;
+    const Frame frame =
+        Frame::Owned(fm, std::vector<uint8_t>(640u * 480u, 128u));
+    const FrameResult r = pipe.ProcessFrame(frame);
+    EXPECT_FALSE(r.pose.valid);
+    EXPECT_EQ(r.pose_trust, "single_tag_rejected");
+    ASSERT_EQ(r.tags.size(), 2u);
+    EXPECT_EQ(r.tags[0].reject_reason, "duplicate_tag_id");
+  }
+
+  // 2. CpuAprilTagBackend rejects undersized stride < width safely.
+  {
+    auto cpu = CreateCpuAprilTagBackend(DetectorSettings{});
+    std::vector<uint8_t> small(64, 0);
+    const auto cam = gpu_apriltags::CameraModel::make_pinhole(
+        400.0, 400.0, 32.0, 32.0, 64, 64);
+    const auto out = cpu->Detect(small.data(), 64, 64, /*stride=*/32, cam);
+    EXPECT_TRUE(out.tags.empty());
+  }
+
+  // 3. Persistence fail-closed checks: NaN/unknown cal quality, non-string
+  //    distortion_model, non-zero pinhole distortion, duplicate stage id,
+  //    invalid nt4 host/prefix, and >UINT32_MAX sample_count.
+  {
+    CalibrationRecord bad_cal;
+    bad_cal.quality_label = "Good";
+    bad_cal.reproj_error_px = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_TRUE(IsPoorCalibrationQuality(bad_cal));
+    bad_cal.reproj_error_px = 0.20;
+    bad_cal.quality_label = "BogusLabel";
+    EXPECT_TRUE(IsPoorCalibrationQuality(bad_cal));
+
+    gpu_apriltags::CameraModel cm;
+    std::string err;
+    EXPECT_FALSE(CameraModelFromJson(
+        nlohmann::json{{"width", 640},
+                       {"height", 480},
+                       {"fx", 500},
+                       {"fy", 500},
+                       {"cx", 320},
+                       {"cy", 240},
+                       {"distortion_model", 123}},
+        &cm, &err));
+    EXPECT_FALSE(CameraModelFromJson(
+        nlohmann::json{{"width", 640},
+                       {"height", 480},
+                       {"fx", 500},
+                       {"fy", 500},
+                       {"cx", 320},
+                       {"cy", 240},
+                       {"distortion_model", "pinhole"},
+                       {"k1", 0.25}},
+        &cm, &err));
+
+    VisionConfig vc;
+    EXPECT_FALSE(ImportJsonString(
+        R"({"cameras":{"cam0":{"pipeline_stages":[{"id":"dup","kind":"apriltag","enabled":true},{"id":"dup","kind":"color","enabled":true}]}}})",
+        &vc, &err));
+    EXPECT_FALSE(ImportJsonString(
+        R"({"nt4":{"server_host":"bad host"}})", &vc, &err));
+    EXPECT_FALSE(ImportJsonString(
+        R"({"nt4":{"table_prefix":"no-leading-slash"}})", &vc, &err));
+    EXPECT_FALSE(ImportJsonString(
+        R"({"nt4":{"table_prefix":"/vision/"}})", &vc, &err));
+  }
+
+  // 4. CalibrationSession::Start rejects invalid dims, unknown board_type,
+  //    unknown aruco_dictionary, and min_cells_covered > 9; AddTagDetectionsSample
+  //    rejects image-based boards.
+  {
+    CalibrationSession sess;
+    CalibrationSessionOptions bad_dim;
+    bad_dim.width = 0;
+    bad_dim.height = 480;
+    EXPECT_THROW(sess.Start(bad_dim), std::invalid_argument);
+
+    CalibrationSessionOptions bad_board;
+    bad_board.width = 640;
+    bad_board.height = 480;
+    bad_board.board_type = "hexagonal_magic";
+    EXPECT_THROW(sess.Start(bad_board), std::invalid_argument);
+
+    CalibrationSessionOptions bad_cells;
+    bad_cells.width = 640;
+    bad_cells.height = 480;
+    bad_cells.min_cells_covered = 10;
+    EXPECT_THROW(sess.Start(bad_cells), std::invalid_argument);
+
+    CalibrationSessionOptions bad_dict;
+    bad_dict.width = 640;
+    bad_dict.height = 480;
+    bad_dict.board_type = "charuco";
+    bad_dict.aruco_dictionary = "NOT_A_DICT";
+    EXPECT_THROW(sess.Start(bad_dict), std::invalid_argument);
+
+    CalibrationSessionOptions cb_opts;
+    cb_opts.width = 640;
+    cb_opts.height = 480;
+    cb_opts.board_type = "checkerboard";
+    sess.Start(cb_opts);
+    const auto tag_res = sess.AddTagDetectionsSample({}, 1000LL);
+    EXPECT_FALSE(tag_res.accepted);
+  }
+
+  // 5. History buffers handle extreme int64 timestamp deltas without UB;
+  //    GyroHistoryBuffer wraps yaw, rejects absurd yaw_rate, and validates sigmas.
+  {
+    GyroHistoryBuffer gh;
+    gh.AddSample(1000LL, 3.0 * kPi, 100.0);  // absurd yaw_rate -> rejected
+    EXPECT_TRUE(gh.empty());
+    gh.AddSample(std::numeric_limits<int64_t>::max() - 10, 0.5, 0.1);
+    EXPECT_FALSE(
+        gh.InterpolateYaw(std::numeric_limits<int64_t>::min() + 10).has_value());
+    EXPECT_FALSE(gh.Interpolate(std::numeric_limits<int64_t>::max() - 10,
+                                kDefaultGyroMaxAgeNs, 0.0)
+                     .has_value());
+    EXPECT_FALSE(gh.Interpolate(std::numeric_limits<int64_t>::max() - 10,
+                                kDefaultGyroMaxAgeNs,
+                                std::numeric_limits<double>::quiet_NaN())
+                     .has_value());
+
+    PoseHistoryBuffer ph;
+    ASSERT_TRUE(ph.AddSample(std::numeric_limits<int64_t>::max() - 10,
+                             Pose3d{}));
+    EXPECT_FALSE(
+        ph.Interpolate(std::numeric_limits<int64_t>::min() + 10).has_value());
+
+    ChassisVelocityHistoryBuffer cvh;
+    ASSERT_TRUE(cvh.AddSample(std::numeric_limits<int64_t>::max() - 10, 1.0,
+                              0.0, 0.0));
+    EXPECT_FALSE(
+        cvh.Interpolate(std::numeric_limits<int64_t>::min() + 10).has_value());
+  }
+
+  // 6. BlurCappedExposureController handles huge current.exposure_ms without UB.
+  {
+    BlurCappedExposureController ae;
+    FrameMetadata fm;
+    fm.width = 64;
+    fm.height = 48;
+    fm.stride = 64;
+    fm.format = PixelFormat::kGray8;
+    const Frame f = Frame::Owned(fm, std::vector<uint8_t>(64u * 48u, 40u));
+    CameraControls cur;
+    cur.blur_capped_ae = true;
+    cur.exposure_ms = 1e30;
+    cur.max_auto_exposure_ms = 4.0;
+    ControlCapabilities caps;
+    caps.manual_exposure_supported = true;
+    caps.min_exposure_ms = 0.2;
+    caps.max_exposure_ms = 20.0;
+    const auto next = ae.Step(f, cur, caps, 10LL * kNsPerS);
+    ASSERT_TRUE(next.has_value());
+    EXPECT_LE(next->exposure_ms, 4.0);
+  }
+
+  // 7. RecordedCameraSource rejects path traversal in timestamps.csv and
+  //    fast-forwards huge looping DeliverUntil jumps without hanging.
+  {
+    const auto rec_dir = std::filesystem::temp_directory_path() /
+                         ("wave4_replay_test_" + std::to_string(::getpid()));
+    std::filesystem::remove_all(rec_dir);
+    std::filesystem::create_directories(rec_dir);
+    {
+      std::ofstream csv(rec_dir / "timestamps.csv");
+      csv << "file,pts_ns\n../evil.bmp,1000000\n";
+    }
+    std::string err;
+    EXPECT_TRUE(DiscoverRecordedCameras(rec_dir, &err).empty());
+    EXPECT_FALSE(err.empty());
+
+    // Valid 1-frame looping replay with a 10-year manual clock jump must finish
+    // instantaneously via O(1) fast-forward.
+    const std::vector<uint8_t> gray(16u * 16u, 90u);
+    const std::vector<uint8_t> bmp = EncodeGray8Bmp(gray.data(), 16, 16, 16);
+    {
+      std::ofstream bf(rec_dir / "f0.bmp", std::ios::binary);
+      bf.write(reinterpret_cast<const char*>(bmp.data()),
+               static_cast<std::streamsize>(bmp.size()));
+      std::ofstream csv(rec_dir / "timestamps.csv");
+      csv << "file,pts_ns\nf0.bmp,1000000000\n";
+    }
+    CameraSourceConfig sc;
+    sc.device_path = rec_dir.string();
+    sc.width = 16;
+    sc.height = 16;
+    sc.fps = 30.0;
+    RecordedCameraSource::Options ropts;
+    ropts.pacing = RecordedCameraSource::Pacing::kManual;
+    ropts.loop = true;
+    RecordedCameraSource rsrc(sc, ropts);
+    int delivered_cb = 0;
+    rsrc.SetFrameCallback([&](Frame) { ++delivered_cb; });
+    ASSERT_TRUE(rsrc.Start());
+    EXPECT_EQ(rsrc.DeliverUntil(10LL * kNsPerS, 1), 1u);
+    // Jump ahead 1 year -> must fast-forward loop_count in O(1) without hanging.
+    const int64_t one_year_ns = 365LL * 24LL * 3600LL * kNsPerS;
+    EXPECT_LE(rsrc.DeliverUntil(10LL * kNsPerS + one_year_ns, 4), 4u);
+    EXPECT_GT(rsrc.loop_count(), 1000u);
+    rsrc.Stop();
+    std::filesystem::remove_all(rec_dir);
+  }
 }
 
 }  // namespace

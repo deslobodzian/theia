@@ -327,8 +327,11 @@ inline constexpr double kDefaultStageMaxResultAgeMs = 1000.0;
 inline constexpr double kMinStageMaxResultAgeMs = 10.0;
 inline constexpr double kMaxStageMaxResultAgeMs = 60'000.0;
 // Per-stage rate limiting bounds (Hz; 0.0 = unlimited / full camera FPS).
+// Non-zero rate limits must be >= 0.01 Hz so 1e9 / target_fps never overflows
+// int64_t nanoseconds.
 inline constexpr double kDefaultStageTargetFps = 0.0;
 inline constexpr double kMinStageTargetFps = 0.0;
+inline constexpr double kMinPositiveStageTargetFps = 0.01;
 inline constexpr double kMaxStageTargetFps = 240.0;
 
 inline bool IsValidStageExecutionMode(std::string_view mode) noexcept {
@@ -341,7 +344,9 @@ inline bool IsValidStageMaxResultAgeMs(double age_ms) noexcept {
 }
 
 inline bool IsValidStageTargetFps(double target_fps) noexcept {
-  return std::isfinite(target_fps) && target_fps >= kMinStageTargetFps &&
+  if (!std::isfinite(target_fps)) return false;
+  if (target_fps == kMinStageTargetFps) return true;
+  return target_fps >= kMinPositiveStageTargetFps &&
          target_fps <= kMaxStageTargetFps;
 }
 

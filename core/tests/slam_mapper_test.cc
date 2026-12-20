@@ -1050,5 +1050,56 @@ TEST(SlamMapperTest, SkyVoidZClippingFieldBoundsAndMultiHitSuppression) {
   EXPECT_NEAR(cloud2.points[0].z_m, 0.50f, 0.05f);
 }
 
+TEST(SlamMapperTest, Wave4OddWidthYuyvExtremeRayCoordsAndOutOfOrderTimestamps) {
+  SlamMapConfig cfg;
+  cfg.sample_stride_px = 1;
+  cfg.voxel_size_m = 0.05;
+  cfg.min_voxel_hits = 1u;
+  cfg.decay_half_life_s = 0.0;
+  SlamMapper mapper(cfg);
+  mapper.SetFieldBounds(16.0, 8.0, 0.0, 0.0);
+
+  const auto cam = gpu_apriltags::CameraModel::make_pinhole(
+      100.0, 100.0, 16.0, 12.0, 32, 24);
+  const auto ext =
+      CameraExtrinsics::FromXyzYprDeg(0.0, 0.0, 0.50, 0.0, 0.0, 0.0);
+
+  // 1. Odd-width YUYV color frame samples cleanly under ASan with no OOB read.
+  FrameMetadata cmeta;
+  cmeta.width = 5;
+  cmeta.height = 4;
+  cmeta.stride = 10;
+  cmeta.format = PixelFormat::kYuyv;
+  auto color_frame = std::make_shared<Frame>(
+      Frame::Owned(cmeta, std::vector<uint8_t>(40, 128u)));
+
+  std::vector<float> vals(32u * 24u, 2.0f);
+  SlamDepthInput in;
+  in.camera_key = "odd_yuyv_cam";
+  in.depth = MakeDepthMap(32u, 24u, "meters", vals, 1u);
+  in.color_frame = color_frame.get();
+  in.camera_model = cam;
+  in.calibrated = true;
+  in.extrinsics = ext;
+  // Extreme off-field camera pose (-1e6 m) exercises Liang-Barsky ray clipping
+  // and voxel coordinate clamping without int overflow or hang.
+  in.robot_pose_field =
+      Pose3d::FromSE3(MakeFieldRobotPose(-1.0e6, -1.0e6, 0.0));
+  in.now_ns = kTestBaseNs + 5LL * kNsPerS;
+  mapper.IntegrateDepth(in);
+
+  // 2. Normal in-field frame followed by out-of-order earlier timestamp must
+  //    NOT regress `last_update_ns`.
+  in.robot_pose_field = Pose3d::FromSE3(MakeFieldRobotPose(2.0, 4.0, 0.0));
+  in.now_ns = kTestBaseNs + 10LL * kNsPerS;
+  mapper.IntegrateDepth(in);
+  const int64_t ts_after_newer = mapper.GetSummary(0).last_update_ns;
+  EXPECT_EQ(ts_after_newer, kTestBaseNs + 10LL * kNsPerS);
+
+  in.now_ns = kTestBaseNs + 1LL * kNsPerS;  // earlier out-of-order frame
+  mapper.IntegrateDepth(in);
+  EXPECT_EQ(mapper.GetSummary(0).last_update_ns, ts_after_newer);
+}
+
 }  // namespace
 }  // namespace vision

@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <vector>
@@ -119,6 +120,7 @@ class PoseHistoryBuffer {
       int64_t timestamp_ns,
       int64_t max_age_ns = kDefaultSimPoseMaxAgeNs) const {
     if (max_age_ns < 0) return std::nullopt;
+    const uint64_t max_age_u64 = static_cast<uint64_t>(max_age_ns);
     std::lock_guard lock(mutex_);
     if (samples_.empty()) return std::nullopt;
 
@@ -126,13 +128,15 @@ class PoseHistoryBuffer {
     const auto& newest = samples_.back();
 
     if (timestamp_ns <= oldest.timestamp_ns) {
-      if (oldest.timestamp_ns - timestamp_ns > max_age_ns) return std::nullopt;
+      if (SafeDiffU64(oldest.timestamp_ns, timestamp_ns) > max_age_u64) {
+        return std::nullopt;
+      }
       return oldest.pose;
     }
 
     if (timestamp_ns >= newest.timestamp_ns) {
-      const int64_t dt_ns = timestamp_ns - newest.timestamp_ns;
-      if (dt_ns > max_age_ns) return std::nullopt;
+      const uint64_t dt_ns = SafeDiffU64(timestamp_ns, newest.timestamp_ns);
+      if (dt_ns > max_age_u64) return std::nullopt;
       if (dt_ns == 0 || samples_.size() < kMinSimPoseHistoryCapacity) {
         return newest.pose;
       }
@@ -149,12 +153,13 @@ class PoseHistoryBuffer {
     }
 
     const auto lower = upper - 1;
-    const int64_t span_ns = upper->timestamp_ns - lower->timestamp_ns;
-    if (span_ns <= 0) return lower->pose;
-    if (span_ns > max_age_ns * kMaxSimPoseGapMultiplier) return std::nullopt;
+    if (upper->timestamp_ns <= lower->timestamp_ns) return lower->pose;
+    const uint64_t span_ns =
+        SafeDiffU64(upper->timestamp_ns, lower->timestamp_ns);
+    if (span_ns > MaxGapU64(max_age_ns)) return std::nullopt;
 
     const double alpha =
-        static_cast<double>(timestamp_ns - lower->timestamp_ns) /
+        static_cast<double>(SafeDiffU64(timestamp_ns, lower->timestamp_ns)) /
         static_cast<double>(span_ns);
     return InterpolatePose3d(lower->pose, upper->pose, alpha);
   }
@@ -242,12 +247,26 @@ class PoseHistoryBuffer {
     return NormalizeQuaternion(out);
   }
 
+  static uint64_t SafeDiffU64(int64_t hi, int64_t lo) noexcept {
+    return static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo);
+  }
+
+  static uint64_t MaxGapU64(int64_t max_age_ns) noexcept {
+    const uint64_t base = static_cast<uint64_t>(max_age_ns);
+    constexpr uint64_t kMult = static_cast<uint64_t>(kMaxSimPoseGapMultiplier);
+    if (base > std::numeric_limits<uint64_t>::max() / kMult) {
+      return std::numeric_limits<uint64_t>::max();
+    }
+    return base * kMult;
+  }
+
   static Pose3d ExtrapolateBounded(const SimPoseSample& prev,
                                    const SimPoseSample& curr,
-                                   int64_t dt_ns) noexcept {
-    const int64_t span_ns = curr.timestamp_ns - prev.timestamp_ns;
-    if (span_ns < kMinSimPoseExtrapSpanNs ||
-        span_ns > kMaxSimPoseExtrapSpanNs) {
+                                   uint64_t dt_ns) noexcept {
+    if (curr.timestamp_ns <= prev.timestamp_ns) return curr.pose;
+    const uint64_t span_ns = SafeDiffU64(curr.timestamp_ns, prev.timestamp_ns);
+    if (span_ns < static_cast<uint64_t>(kMinSimPoseExtrapSpanNs) ||
+        span_ns > static_cast<uint64_t>(kMaxSimPoseExtrapSpanNs)) {
       return curr.pose;
     }
 

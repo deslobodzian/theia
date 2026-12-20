@@ -1,7 +1,12 @@
 #include "core/recording.hpp"
 
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <ctime>
@@ -19,6 +24,46 @@ constexpr size_t kMaxSanitizedTokenLen = 24;
 constexpr size_t kUtcPrefixBufBytes = 32;
 constexpr int kSidecarJsonIndentSpaces = 2;
 constexpr int kTimestampFilenamePadWidth = 20;
+constexpr mode_t kRecordingFileMode = 0644;
+
+bool WriteFileAtomic(const std::filesystem::path& path, const void* data,
+                     size_t len) {
+  static std::atomic<uint64_t> tmp_seq{0};
+  const uint64_t seq = tmp_seq.fetch_add(1, std::memory_order_relaxed);
+  const std::filesystem::path tmp_path =
+      path.string() + ".tmp." + std::to_string(::getpid()) + "." +
+      std::to_string(seq);
+  const int fd = ::open(tmp_path.c_str(),
+                        O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
+                        kRecordingFileMode);
+  if (fd < 0) return false;
+  size_t off = 0;
+  bool ok = true;
+  const auto* bytes = static_cast<const uint8_t*>(data);
+  while (off < len) {
+    const ssize_t n = ::write(fd, bytes + off, len - off);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      ok = false;
+      break;
+    }
+    off += static_cast<size_t>(n);
+  }
+  if (ok) {
+    ok = (::fsync(fd) == 0);
+  }
+  ::close(fd);
+  std::error_code ec;
+  if (!ok) {
+    std::filesystem::remove(tmp_path, ec);
+    return false;
+  }
+  if (::rename(tmp_path.c_str(), path.c_str()) != 0) {
+    std::filesystem::remove(tmp_path, ec);
+    return false;
+  }
+  return true;
+}
 
 std::string DistortionModelName(gpu_apriltags::DistortionModel m) {
   switch (m) {
@@ -292,14 +337,19 @@ void FrameRecorder::PruneOldestDiskLocked(uint64_t incoming_bytes) {
 
   for (const auto& [stem, g] : groups) {
     if (cur + incoming_bytes <= options_.max_bytes) break;
-    bool had_json = false;
+    bool removed_json = false;
+    uint64_t removed_bytes = 0;
     for (const auto& f : g.files) {
-      if (f.extension() == ".json") had_json = true;
+      std::error_code sz_ec;
+      const uint64_t fsz = std::filesystem::file_size(f, sz_ec);
       std::error_code rm_ec;
-      std::filesystem::remove(f, rm_ec);
+      if (std::filesystem::remove(f, rm_ec) && !rm_ec) {
+        if (!sz_ec) removed_bytes += fsz;
+        if (f.extension() == ".json") removed_json = true;
+      }
     }
-    cur = (cur > g.bytes) ? (cur - g.bytes) : 0;
-    if (had_json) {
+    cur = (cur > removed_bytes) ? (cur - removed_bytes) : 0;
+    if (removed_json) {
       const uint64_t fw = frames_written_.load(std::memory_order_relaxed);
       if (fw > 0) {
         frames_written_.store(fw - 1, std::memory_order_relaxed);
@@ -350,8 +400,18 @@ bool FrameRecorder::MaybeRecord(const Frame& frame, const FrameResult& result,
     if (write_queue_.size() >= max_q) {
       return false;
     }
+  }
+  // Clone frame pixel buffer outside `queue_mu_` so Flush()/WriterLoop() are
+  // never blocked by multi-megabyte buffer copies.
+  Frame cloned = frame.Clone();
+  {
+    std::lock_guard lock(queue_mu_);
+    const size_t max_q = std::max<size_t>(1, options_.max_queue_size);
+    if (stopping_ || write_queue_.size() >= max_q) {
+      return false;
+    }
     write_queue_.push_back(PendingWrite{
-        frame.Clone(), result, config, std::move(chosen_reason), truth});
+        std::move(cloned), result, config, std::move(chosen_reason), truth});
   }
   queue_cv_.notify_one();
   return true;
@@ -403,18 +463,13 @@ bool FrameRecorder::WriteEncodedDiskLocked(const Frame& frame,
     json_path = options_.output_dir / (stem + ".json");
   }
 
-  {
-    std::ofstream img_out(img_path, std::ios::binary);
-    if (!img_out.is_open()) return false;
-    img_out.write(reinterpret_cast<const char*>(bmp.data()),
-                  static_cast<std::streamsize>(bmp.size()));
-    if (!img_out.good()) return false;
+  if (!WriteFileAtomic(img_path, bmp.data(), bmp.size())) {
+    return false;
   }
-  {
-    std::ofstream j_out(json_path);
-    if (!j_out.is_open()) return false;
-    j_out << json_str;
-    if (!j_out.good()) return false;
+  if (!WriteFileAtomic(json_path, json_str.data(), json_str.size())) {
+    std::error_code rm_ec;
+    std::filesystem::remove(img_path, rm_ec);
+    return false;
   }
 
   frames_written_.fetch_add(1, std::memory_order_relaxed);

@@ -108,16 +108,9 @@ constexpr unsigned kBase64SextetBits = 6u;
 constexpr uint32_t kBase64SextetMask = 0x3Fu;
 constexpr size_t kRgbBytesPerPixel = 3u;
 constexpr size_t kBgraBytesPerPixel = 4u;
-constexpr size_t kYuyvBytesPerPixel = 2u;
-
-// Fixed-point BT.601 YUYV -> RGB constants (Q8 coefficients).
-constexpr int kYuvChromaCenter = 128;
-constexpr int kYuvCoeffRV = 359;
-constexpr int kYuvCoeffGU = 88;
-constexpr int kYuvCoeffGV = 183;
-constexpr int kYuvCoeffBU = 454;
-constexpr int kYuvFixedShiftBits = 8;
 constexpr int kMaxRgbByte = 255;
+// Upper magnitude bound on quantized voxel indices (well within int32_t).
+constexpr double kMaxVoxelIndexMagnitude = 1e8;
 
 constexpr double kMinDepthNormalizationSpan = 1e-5;
 constexpr double kMinFallbackRangeGapM = 0.10;
@@ -465,19 +458,7 @@ void SampleColorFrameRgb(const Frame& frame, uint32_t x, uint32_t y,
       return;
     }
     case PixelFormat::kYuyv: {
-      const uint32_t pair_x = cx & ~1u;
-      const uint8_t* p = row + static_cast<size_t>(pair_x) * kYuyvBytesPerPixel;
-      const int y_val = static_cast<int>((cx & 1u) ? p[2] : p[0]);
-      const int u_val = static_cast<int>(p[1]) - kYuvChromaCenter;
-      const int v_val = static_cast<int>(p[3]) - kYuvChromaCenter;
-      const int r = y_val + ((kYuvCoeffRV * v_val) >> kYuvFixedShiftBits);
-      const int g =
-          y_val -
-          ((kYuvCoeffGU * u_val + kYuvCoeffGV * v_val) >> kYuvFixedShiftBits);
-      const int b = y_val + ((kYuvCoeffBU * u_val) >> kYuvFixedShiftBits);
-      *r_out = static_cast<uint8_t>(std::clamp(r, 0, kMaxRgbByte));
-      *g_out = static_cast<uint8_t>(std::clamp(g, 0, kMaxRgbByte));
-      *b_out = static_cast<uint8_t>(std::clamp(b, 0, kMaxRgbByte));
+      SampleYuyvPixelRgb(row, frame.stride(), cx, r_out, g_out, b_out);
       return;
     }
   }
@@ -548,10 +529,54 @@ bool HasUsableCameraModel(const gpu_apriltags::CameraModel& cam) noexcept {
          std::isfinite(cam.cy) && cam.fx > 0.0 && cam.fy > 0.0;
 }
 
-// Marks free-space cells along the 2D Bresenham ray from (x0, y0) to (x1, y1).
-// If `include_end` is false, stops strictly before (x1, y1).
-void MarkFreeRay2D(int x0, int y0, int x1, int y1, int width, int height,
-                   bool include_end, std::vector<uint8_t>& marks) {
+// Clips a 2D segment in double cell coordinates to [0, width-1] x [0, height-1]
+// via Liang-Barsky before converting to int and running Bresenham, preventing
+// float-to-int UB and unbounded loops when a camera/point lies far outside the
+// grid. If `include_end` is false, stops strictly before the unclipped end cell.
+void MarkFreeRay2D(double fx0, double fy0, double fx1, double fy1, int width,
+                   int height, bool include_end, std::vector<uint8_t>& marks) {
+  if (width <= 0 || height <= 0 || !std::isfinite(fx0) ||
+      !std::isfinite(fy0) || !std::isfinite(fx1) || !std::isfinite(fy1)) {
+    return;
+  }
+  const double xmin = 0.0;
+  const double ymin = 0.0;
+  const double xmax = static_cast<double>(width - 1);
+  const double ymax = static_cast<double>(height - 1);
+
+  const double dxf = fx1 - fx0;
+  const double dyf = fy1 - fy0;
+  double t0 = 0.0;
+  double t1 = 1.0;
+  auto clip_edge = [&](double p, double q) -> bool {
+    if (p == 0.0) return q >= 0.0;
+    const double r = q / p;
+    if (p < 0.0) {
+      if (r > t1) return false;
+      if (r > t0) t0 = r;
+    } else {
+      if (r < t0) return false;
+      if (r < t1) t1 = r;
+    }
+    return true;
+  };
+  if (!clip_edge(-dxf, fx0 - xmin) || !clip_edge(dxf, xmax - fx0) ||
+      !clip_edge(-dyf, fy0 - ymin) || !clip_edge(dyf, ymax - fy0)) {
+    return;
+  }
+
+  const bool end_clipped = (t1 < 1.0);
+  const double cx0 = std::clamp(fx0 + t0 * dxf, xmin, xmax);
+  const double cy0 = std::clamp(fy0 + t0 * dyf, ymin, ymax);
+  const double cx1 = std::clamp(fx0 + t1 * dxf, xmin, xmax);
+  const double cy1 = std::clamp(fy0 + t1 * dyf, ymin, ymax);
+
+  const int x0 = static_cast<int>(std::floor(cx0));
+  const int y0 = static_cast<int>(std::floor(cy0));
+  const int x1 = static_cast<int>(std::floor(cx1));
+  const int y1 = static_cast<int>(std::floor(cy1));
+  const bool eff_include_end = include_end || end_clipped;
+
   int dx = std::abs(x1 - x0);
   int dy = -std::abs(y1 - y0);
   const int sx = (x0 < x1) ? 1 : -1;
@@ -562,7 +587,7 @@ void MarkFreeRay2D(int x0, int y0, int x1, int y1, int width, int height,
   const int max_steps = dx - dy + 2;
   for (int step = 0; step < max_steps; ++step) {
     const bool at_end = (x == x1 && y == y1);
-    if (at_end && !include_end) break;
+    if (at_end && !eff_include_end) break;
     if (x >= 0 && x < width && y >= 0 && y < height) {
       const size_t idx =
           static_cast<size_t>(y) * static_cast<size_t>(width) +
@@ -1223,7 +1248,8 @@ void SlamMapper::IntegrateDepth(const SlamDepthInput& input) {
                                 kScaleEmaAlpha * obs_b;
           }
           scale_state.has_apriltag_scale = true;
-          scale_state.last_apriltag_ns = now_ns;
+          scale_state.last_apriltag_ns =
+              std::max(scale_state.last_apriltag_ns, now_ns);
           scale_state.method = next_method;
           const double base_conf =
               kAprilTagSingleTagConfidence +
@@ -1238,6 +1264,7 @@ void SlamMapper::IntegrateDepth(const SlamDepthInput& input) {
 
       const bool locked_tag_fresh =
           scale_state.has_apriltag_scale && scale_state.last_apriltag_ns > 0 &&
+          now_ns >= scale_state.last_apriltag_ns &&
           (now_ns - scale_state.last_apriltag_ns) <= kAprilTagAnchorHoldNs;
 
       if (!updated_by_tag && !locked_tag_fresh &&
@@ -1527,10 +1554,8 @@ void SlamMapper::IntegrateDepth(const SlamDepthInput& input) {
   const double grid_z_offset_m =
       has_floor_reference ? 0.0 : kLocalCameraNominalHeightM;
 
-  const int cam_cell_x = static_cast<int>(
-      std::floor((T_world_cam.t[0] - grid_origin_x_m_) * inv_res));
-  const int cam_cell_y = static_cast<int>(
-      std::floor((T_world_cam.t[1] - grid_origin_y_m_) * inv_res));
+  const double cam_cell_xf = (T_world_cam.t[0] - grid_origin_x_m_) * inv_res;
+  const double cam_cell_yf = (T_world_cam.t[1] - grid_origin_y_m_) * inv_res;
   const double max_voxel_z_m = config_.max_obstacle_z_m + kMaxVoxelZMarginM;
   const double field_min_x = field_origin_x_m_ - kFieldVoxelBoundsMarginM;
   const double field_max_x =
@@ -1544,19 +1569,22 @@ void SlamMapper::IntegrateDepth(const SlamDepthInput& input) {
     const double py = static_cast<double>(pt.y_m);
     const double pz = static_cast<double>(pt.z_m);
 
-    // 2D occupancy grid update (with Z-slice obstacle gating + free raycast).
-    const int hit_x =
-        static_cast<int>(std::floor((px - grid_origin_x_m_) * inv_res));
-    const int hit_y =
-        static_cast<int>(std::floor((py - grid_origin_y_m_) * inv_res));
-    const bool in_grid = (hit_x >= 0 && hit_x < gw && hit_y >= 0 && hit_y < gh);
+    // 2D occupancy grid update (with Z-slice obstacle gating + clipped raycast).
+    const double hit_xf = (px - grid_origin_x_m_) * inv_res;
+    const double hit_yf = (py - grid_origin_y_m_) * inv_res;
+    const bool in_grid =
+        std::isfinite(hit_xf) && std::isfinite(hit_yf) && hit_xf >= 0.0 &&
+        hit_xf < static_cast<double>(gw) && hit_yf >= 0.0 &&
+        hit_yf < static_cast<double>(gh);
     const double z_for_grid_m = pz + grid_z_offset_m;
 
     if (z_for_grid_m >= config_.min_obstacle_z_m &&
         z_for_grid_m <= config_.max_obstacle_z_m) {
-      MarkFreeRay2D(cam_cell_x, cam_cell_y, hit_x, hit_y, gw, gh,
+      MarkFreeRay2D(cam_cell_xf, cam_cell_yf, hit_xf, hit_yf, gw, gh,
                     /*include_end=*/false, frame_cell_marks_);
       if (in_grid) {
+        const int hit_x = static_cast<int>(std::floor(hit_xf));
+        const int hit_y = static_cast<int>(std::floor(hit_yf));
         const size_t idx =
             static_cast<size_t>(hit_y) * static_cast<size_t>(gw) +
             static_cast<size_t>(hit_x);
@@ -1564,7 +1592,7 @@ void SlamMapper::IntegrateDepth(const SlamDepthInput& input) {
       }
     } else if (z_for_grid_m < config_.min_obstacle_z_m) {
       // Floor observation confirms free space along ray up to floor cell.
-      MarkFreeRay2D(cam_cell_x, cam_cell_y, hit_x, hit_y, gw, gh,
+      MarkFreeRay2D(cam_cell_xf, cam_cell_yf, hit_xf, hit_yf, gw, gh,
                     /*include_end=*/true, frame_cell_marks_);
     }
 
@@ -1579,10 +1607,19 @@ void SlamMapper::IntegrateDepth(const SlamDepthInput& input) {
     }
 
     // 3D voxel map update (running weighted mean position & RGB).
+    const double vx = std::floor(px * inv_voxel);
+    const double vy = std::floor(py * inv_voxel);
+    const double vz = std::floor(pz * inv_voxel);
+    if (!std::isfinite(vx) || !std::isfinite(vy) || !std::isfinite(vz) ||
+        std::abs(vx) > kMaxVoxelIndexMagnitude ||
+        std::abs(vy) > kMaxVoxelIndexMagnitude ||
+        std::abs(vz) > kMaxVoxelIndexMagnitude) {
+      continue;
+    }
     const VoxelKey key{
-        static_cast<int32_t>(std::floor(px * inv_voxel)),
-        static_cast<int32_t>(std::floor(py * inv_voxel)),
-        static_cast<int32_t>(std::floor(pz * inv_voxel)),
+        static_cast<int32_t>(vx),
+        static_cast<int32_t>(vy),
+        static_cast<int32_t>(vz),
     };
     auto [it, inserted] = voxels_.try_emplace(key);
     auto& vox = it->second;
@@ -1607,7 +1644,7 @@ void SlamMapper::IntegrateDepth(const SlamDepthInput& input) {
       vox.g += alpha * (static_cast<float>(pt.g) - vox.g);
       vox.b += alpha * (static_cast<float>(pt.b) - vox.b);
       vox.weight = new_w;
-      vox.last_seen_ns = now_ns;
+      vox.last_seen_ns = std::max(vox.last_seen_ns, now_ns);
     }
   }
 
@@ -1650,7 +1687,7 @@ void SlamMapper::IntegrateDepth(const SlamDepthInput& input) {
   ++integrated_frames_;
   ++mode_integrated_frames_;
   ++version_;
-  last_update_ns_ = now_ns;
+  last_update_ns_ = std::max(last_update_ns_, now_ns);
 }
 
 SlamSummary SlamMapper::GetSummary(int64_t now_ns) const {
@@ -1887,6 +1924,7 @@ void SlamMapper::SetFieldBounds(double length_m, double width_m,
   if (changed && frame_mode_ != "local_camera") {
     ClearMapDataLocked();
     AllocateGridForModeLocked("field");
+    ++reset_epoch_;
     ++version_;
   }
 }
@@ -1921,10 +1959,19 @@ bool SlamMapper::UpdateConfig(const nlohmann::json& patch, std::string* error) {
     requantized.reserve(voxels_.size());
     const double inv_voxel = 1.0 / config_.voxel_size_m;
     for (const auto& [_, v] : voxels_) {
+      const double vx = std::floor(static_cast<double>(v.x_m) * inv_voxel);
+      const double vy = std::floor(static_cast<double>(v.y_m) * inv_voxel);
+      const double vz = std::floor(static_cast<double>(v.z_m) * inv_voxel);
+      if (!std::isfinite(vx) || !std::isfinite(vy) || !std::isfinite(vz) ||
+          std::abs(vx) > kMaxVoxelIndexMagnitude ||
+          std::abs(vy) > kMaxVoxelIndexMagnitude ||
+          std::abs(vz) > kMaxVoxelIndexMagnitude) {
+        continue;
+      }
       const VoxelKey k{
-          static_cast<int32_t>(std::floor(static_cast<double>(v.x_m) * inv_voxel)),
-          static_cast<int32_t>(std::floor(static_cast<double>(v.y_m) * inv_voxel)),
-          static_cast<int32_t>(std::floor(static_cast<double>(v.z_m) * inv_voxel)),
+          static_cast<int32_t>(vx),
+          static_cast<int32_t>(vy),
+          static_cast<int32_t>(vz),
       };
       auto [it, inserted] = requantized.try_emplace(k, v);
       if (!inserted && v.last_seen_ns > it->second.last_seen_ns) {

@@ -32,14 +32,6 @@ constexpr int kBilinearFixedBits = 8;
 constexpr int kBilinearFixedScale = 1 << kBilinearFixedBits;
 constexpr int kBilinearRoundHalf = 1 << (2 * kBilinearFixedBits - 1);
 constexpr int kBilinearShiftFinal = 2 * kBilinearFixedBits;
-
-// Fixed-point BT.601 YUV->RGB conversion constants (Q8 coefficients).
-constexpr int kYuvChromaCenter = 128;
-constexpr int kYuvCoeffRV = 359;
-constexpr int kYuvCoeffGU = 88;
-constexpr int kYuvCoeffGV = 183;
-constexpr int kYuvCoeffBU = 454;
-constexpr int kYuvFixedShiftBits = 8;
 constexpr int kMaxRgbByte = 255;
 
 // Reads a single pixel (x, y) from any supported Frame format into RGB [0..255].
@@ -81,20 +73,7 @@ inline void SampleFrameRgb(const Frame& frame, uint32_t x, uint32_t y,
       return;
     }
     case PixelFormat::kYuyv: {
-      // Y0 U0 Y1 V0 macropixel (BT.601 studio/full-range approximation).
-      const uint32_t pair_x = cx & ~1u;
-      const uint8_t* p = row + static_cast<size_t>(pair_x) * 2;
-      const int y_val = static_cast<int>((cx & 1u) ? p[2] : p[0]);
-      const int u_val = static_cast<int>(p[1]) - kYuvChromaCenter;
-      const int v_val = static_cast<int>(p[3]) - kYuvChromaCenter;
-      const int r = y_val + ((kYuvCoeffRV * v_val) >> kYuvFixedShiftBits);
-      const int g =
-          y_val -
-          ((kYuvCoeffGU * u_val + kYuvCoeffGV * v_val) >> kYuvFixedShiftBits);
-      const int b = y_val + ((kYuvCoeffBU * u_val) >> kYuvFixedShiftBits);
-      *r_out = static_cast<uint8_t>(std::clamp(r, 0, kMaxRgbByte));
-      *g_out = static_cast<uint8_t>(std::clamp(g, 0, kMaxRgbByte));
-      *b_out = static_cast<uint8_t>(std::clamp(b, 0, kMaxRgbByte));
+      SampleYuyvPixelRgb(row, frame.stride(), cx, r_out, g_out, b_out);
       return;
     }
   }
@@ -223,18 +202,27 @@ const MlTensor* FindTensorByName(const std::vector<MlTensor>& tensors,
 
 // Squeeze leading/trailing unit batch dims to get [rows, cols] for 2D matrix
 // tensor outputs such as [1, C+4, N], [1, N, C+4], or [N, 4].
+// When `allow_zero_dim` is true, permits valid 0-detection dynamic shapes such
+// as [0, 4], [1, 0, C], or [1, C+4, 0] while still rejecting negative dims.
 bool Extract2DMatrixDims(const MlTensor& t, int64_t* rows_out,
-                         int64_t* cols_out) {
+                         int64_t* cols_out, bool allow_zero_dim = false) {
   std::vector<int64_t> squeezed;
   for (size_t i = 0; i < t.shape.size(); ++i) {
+    if (t.shape[i] < 0) return false;
     if (i == 0 && t.shape[i] == 1 && t.shape.size() > 2) continue;
     squeezed.push_back(t.shape[i]);
   }
-  if (squeezed.size() != 2 || squeezed[0] <= 0 || squeezed[1] <= 0) {
+  if (squeezed.size() != 2) return false;
+  if (!allow_zero_dim && (squeezed[0] <= 0 || squeezed[1] <= 0)) {
     return false;
   }
-  const size_t expected =
-      static_cast<size_t>(squeezed[0]) * static_cast<size_t>(squeezed[1]);
+  if (squeezed[0] < 0 || squeezed[1] < 0) return false;
+  const size_t r = static_cast<size_t>(squeezed[0]);
+  const size_t c = static_cast<size_t>(squeezed[1]);
+  if (r > 0 && c > std::numeric_limits<size_t>::max() / r) {
+    return false;
+  }
+  const size_t expected = r * c;
   if (t.float_data.size() < expected) return false;
   *rows_out = squeezed[0];
   *cols_out = squeezed[1];
@@ -253,13 +241,19 @@ bool DecodePairedBoxScoreTensors(
   int64_t box_dim = 0;
   int64_t n_cls = 0;
   int64_t num_classes = 0;
-  if (!Extract2DMatrixDims(coords, &n_box, &box_dim) || box_dim != 4 ||
-      !Extract2DMatrixDims(scores, &n_cls, &num_classes) || n_box != n_cls ||
-      num_classes <= 0) {
+  if (!Extract2DMatrixDims(coords, &n_box, &box_dim, /*allow_zero_dim=*/true) ||
+      box_dim != 4 ||
+      !Extract2DMatrixDims(scores, &n_cls, &num_classes,
+                           /*allow_zero_dim=*/true) ||
+      n_box != n_cls || num_classes <= 0) {
     if (error) {
       *error = "paired box/score tensors have incompatible shapes";
     }
     return false;
+  }
+  if (n_box == 0) {
+    out->clear();
+    return true;
   }
 
   // Detect whether coordinates are already normalized [0, 1] or in model input px.
@@ -357,7 +351,7 @@ bool DecodeYoloSingleTensor(const MlTensor& tensor,
                             std::string* error) {
   int64_t rows = 0;
   int64_t cols = 0;
-  if (!Extract2DMatrixDims(tensor, &rows, &cols)) {
+  if (!Extract2DMatrixDims(tensor, &rows, &cols, /*allow_zero_dim=*/true)) {
     if (error) {
       *error = "YOLO output tensor '" + tensor.name + "' is not 2D/3D matrix";
     }
@@ -365,6 +359,17 @@ bool DecodeYoloSingleTensor(const MlTensor& tensor,
   }
 
   const int64_t box_fields = has_objectness ? 5 : 4;
+  // Valid dynamic 0-detection YOLO output (e.g. [1, 0, 84] or [1, 84, 0]).
+  if ((rows == 0 && cols > box_fields) || (cols == 0 && rows > box_fields)) {
+    out->clear();
+    return true;
+  }
+  if (rows <= 0 || cols <= 0) {
+    if (error) {
+      *error = "YOLO output tensor has insufficient channels for box+classes";
+    }
+    return false;
+  }
   // Heuristic: proposals N is normally much larger than channels (4+C), e.g.
   // [84, 8400] -> channel_first = true; [8400, 84] -> channel_first = false.
   bool channel_first = false;
@@ -943,10 +948,12 @@ bool DecodeMlObjectDetections(const MlTensorOutput& output,
     const MlTensor* scores = FindTensorByName(output.tensors, "scores");
     if (!scores) scores = FindTensorByName(output.tensors, "logits");
     if (!boxes || !scores) {
-      // Fallback: match by [N, 4] shape vs [N, C] shape.
+      // Fallback: match by [N, 4] shape vs [N, C] shape without aliasing an
+      // already-matched tensor to both `boxes` and `scores`.
       for (const auto& t : output.tensors) {
+        if (&t == boxes || &t == scores) continue;
         int64_t r = 0, c = 0;
-        if (Extract2DMatrixDims(t, &r, &c)) {
+        if (Extract2DMatrixDims(t, &r, &c, /*allow_zero_dim=*/true)) {
           if (c == 4 && !boxes) {
             boxes = &t;
           } else if (!scores) {
@@ -955,7 +962,7 @@ bool DecodeMlObjectDetections(const MlTensorOutput& output,
         }
       }
     }
-    if (!boxes || !scores) {
+    if (!boxes || !scores || boxes == scores) {
       if (error) *error = "rtdetr decoder could not locate boxes/scores tensors";
       return false;
     }

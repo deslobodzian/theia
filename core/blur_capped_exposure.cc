@@ -255,8 +255,11 @@ std::optional<CameraControls> BlurCappedExposureController::Step(
   next.exposure_ms = QuantizeExposureMs(next.exposure_ms, min_exp_ms, max_exp_ms);
   next.gain = std::clamp(next.gain, min_gain, max_gain);
 
+  const bool cur_exp_in_range =
+      std::isfinite(current.exposure_ms) && current.exposure_ms >= 0.0 &&
+      current.exposure_ms <= caps_max_exp;
   const int64_t cur_exp_ticks =
-      std::isfinite(current.exposure_ms)
+      cur_exp_in_range
           ? static_cast<int64_t>(
                 std::llround(current.exposure_ms / kBlurCappedExposureQuantMs))
           : -1;

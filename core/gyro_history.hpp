@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <vector>
@@ -30,6 +31,8 @@ inline constexpr double kDefaultGyroSigmaRollPitchRad = 0.02;
 inline constexpr double kDefaultGyroFloorZM = 0.0;
 inline constexpr double kDefaultGyroSigmaZM = 0.03;
 inline constexpr double kDefaultGyroBaselineDriftRadS = 0.05;
+// Physical upper bound on valid gyro angular rate (rad/s; ~2290 deg/s).
+inline constexpr double kMaxGyroYawRateRadS = 40.0;
 
 struct GyroYawSample {
   int64_t timestamp_ns{0};
@@ -54,18 +57,24 @@ class GyroHistoryBuffer {
 
   void AddSample(int64_t timestamp_ns, double yaw_rad,
                  double yaw_rate_rad_s = 0.0) {
-    if (!std::isfinite(yaw_rad) || !std::isfinite(yaw_rate_rad_s)) return;
+    if (!std::isfinite(yaw_rad) || !std::isfinite(yaw_rate_rad_s) ||
+        std::abs(yaw_rate_rad_s) > kMaxGyroYawRateRadS) {
+      return;
+    }
+    const double wrapped_yaw = WrapAngle(yaw_rad);
     std::lock_guard lock(mutex_);
     if (!samples_.empty()) {
       if (timestamp_ns == samples_.back().timestamp_ns) {
-        samples_.back() = GyroYawSample{timestamp_ns, yaw_rad, yaw_rate_rad_s};
+        samples_.back() =
+            GyroYawSample{timestamp_ns, wrapped_yaw, yaw_rate_rad_s};
         return;
       }
       if (timestamp_ns > samples_.back().timestamp_ns) {
         if (samples_.size() >= capacity_) {
           samples_.erase(samples_.begin());
         }
-        samples_.push_back(GyroYawSample{timestamp_ns, yaw_rad, yaw_rate_rad_s});
+        samples_.push_back(
+            GyroYawSample{timestamp_ns, wrapped_yaw, yaw_rate_rad_s});
         return;
       }
       // Out-of-order insertion: keep sorted by timestamp_ns.
@@ -73,16 +82,17 @@ class GyroHistoryBuffer {
           samples_.begin(), samples_.end(), timestamp_ns,
           [](const GyroYawSample& s, int64_t ts) { return s.timestamp_ns < ts; });
       if (it != samples_.end() && it->timestamp_ns == timestamp_ns) {
-        *it = GyroYawSample{timestamp_ns, yaw_rad, yaw_rate_rad_s};
+        *it = GyroYawSample{timestamp_ns, wrapped_yaw, yaw_rate_rad_s};
         return;
       }
-      samples_.insert(it, GyroYawSample{timestamp_ns, yaw_rad, yaw_rate_rad_s});
+      samples_.insert(
+          it, GyroYawSample{timestamp_ns, wrapped_yaw, yaw_rate_rad_s});
       if (samples_.size() > capacity_) {
         samples_.erase(samples_.begin());
       }
       return;
     }
-    samples_.push_back(GyroYawSample{timestamp_ns, yaw_rad, yaw_rate_rad_s});
+    samples_.push_back(GyroYawSample{timestamp_ns, wrapped_yaw, yaw_rate_rad_s});
   }
 
   // Interpolates robot yaw at `timestamp_ns` using shortest-arc angle wrap.
@@ -107,6 +117,13 @@ class GyroHistoryBuffer {
       double floor_z_m = kDefaultGyroFloorZM,
       double sigma_z_m = kDefaultGyroSigmaZM,
       double baseline_drift_rad_s = kDefaultGyroBaselineDriftRadS) const {
+    if (!std::isfinite(sigma_yaw_rad) || !(sigma_yaw_rad > 0.0) ||
+        !std::isfinite(sigma_roll_pitch_rad) || !(sigma_roll_pitch_rad > 0.0) ||
+        !std::isfinite(floor_z_m) || !std::isfinite(sigma_z_m) ||
+        !(sigma_z_m > 0.0) || !std::isfinite(baseline_drift_rad_s) ||
+        baseline_drift_rad_s < 0.0) {
+      return std::nullopt;
+    }
     const auto res = InterpolateWithMeta(timestamp_ns, max_age_ns);
     if (!res.has_value()) return std::nullopt;
     const double age_penalty =
@@ -156,9 +173,23 @@ class GyroHistoryBuffer {
     double yaw_rate_rad_s{0.0};
   };
 
+  static uint64_t SafeDiffU64(int64_t hi, int64_t lo) noexcept {
+    return static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo);
+  }
+
+  static uint64_t MaxGapU64(int64_t max_age_ns) noexcept {
+    const uint64_t base = static_cast<uint64_t>(max_age_ns);
+    constexpr uint64_t kMult = static_cast<uint64_t>(kMaxGyroGapMultiplier);
+    if (base > std::numeric_limits<uint64_t>::max() / kMult) {
+      return std::numeric_limits<uint64_t>::max();
+    }
+    return base * kMult;
+  }
+
   std::optional<InterpolatedResult> InterpolateWithMeta(
       int64_t timestamp_ns, int64_t max_age_ns) const {
     if (max_age_ns < 0) return std::nullopt;
+    const uint64_t max_age_u64 = static_cast<uint64_t>(max_age_ns);
     std::lock_guard lock(mutex_);
     if (samples_.empty()) return std::nullopt;
 
@@ -166,8 +197,8 @@ class GyroHistoryBuffer {
     const auto& newest = samples_.back();
 
     if (timestamp_ns <= oldest.timestamp_ns) {
-      const int64_t diff = oldest.timestamp_ns - timestamp_ns;
-      if (diff > max_age_ns) return std::nullopt;
+      const uint64_t diff = SafeDiffU64(oldest.timestamp_ns, timestamp_ns);
+      if (diff > max_age_u64) return std::nullopt;
       return InterpolatedResult{
           WrapAngle(oldest.yaw_rad),
           static_cast<double>(diff) * kSecondsPerNs,
@@ -176,8 +207,8 @@ class GyroHistoryBuffer {
     }
 
     if (timestamp_ns >= newest.timestamp_ns) {
-      const int64_t dt_ns = timestamp_ns - newest.timestamp_ns;
-      if (dt_ns > max_age_ns) return std::nullopt;
+      const uint64_t dt_ns = SafeDiffU64(timestamp_ns, newest.timestamp_ns);
+      if (dt_ns > max_age_u64) return std::nullopt;
       const double age_s = static_cast<double>(dt_ns) * kSecondsPerNs;
       // Bounded forward extrapolation (at most kMaxGyroExtrapolationS) when
       // yaw_rate is supplied.
@@ -201,20 +232,22 @@ class GyroHistoryBuffer {
                                 upper->yaw_rate_rad_s};
     }
     const auto lower = upper - 1;
-    const int64_t span_ns = upper->timestamp_ns - lower->timestamp_ns;
-    if (span_ns <= 0) {
+    if (upper->timestamp_ns <= lower->timestamp_ns) {
       return InterpolatedResult{WrapAngle(lower->yaw_rad), 0.0,
                                 lower->yaw_rate_rad_s};
     }
+    const uint64_t span_ns =
+        SafeDiffU64(upper->timestamp_ns, lower->timestamp_ns);
     // Reject interpolation across huge gaps (> kMaxGyroGapMultiplier * max_age_ns)
     // where gyro stalled.
-    if (span_ns > max_age_ns * kMaxGyroGapMultiplier) return std::nullopt;
+    if (span_ns > MaxGapU64(max_age_ns)) return std::nullopt;
 
-    const double alpha = static_cast<double>(timestamp_ns - lower->timestamp_ns) /
-                         static_cast<double>(span_ns);
+    const uint64_t dt_lo = SafeDiffU64(timestamp_ns, lower->timestamp_ns);
+    const uint64_t dt_hi = SafeDiffU64(upper->timestamp_ns, timestamp_ns);
+    const double alpha =
+        static_cast<double>(dt_lo) / static_cast<double>(span_ns);
     const double delta = WrapAngle(upper->yaw_rad - lower->yaw_rad);
-    const int64_t nearest_ns = std::min(timestamp_ns - lower->timestamp_ns,
-                                        upper->timestamp_ns - timestamp_ns);
+    const uint64_t nearest_ns = std::min(dt_lo, dt_hi);
     const double interp_rate =
         (1.0 - alpha) * lower->yaw_rate_rad_s + alpha * upper->yaw_rate_rad_s;
     const double span_rate =

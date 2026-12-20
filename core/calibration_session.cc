@@ -1395,7 +1395,7 @@ uint32_t ExtractBoardPoints(const std::vector<TagDetection>& tags,
         break;
       }
     }
-  } else {
+  } else if (board.board_type == "single_tag") {
     const TagDetection* best = nullptr;
     double best_area = 0.0;
     for (const auto& det : tags) {
@@ -1832,12 +1832,33 @@ CalibrationBoardSpec CalibrationSessionOptions::BuildBoardSpec() const {
 }
 
 void CalibrationSession::Start(const CalibrationSessionOptions& options) {
+  if (options.width == 0 || options.height == 0 ||
+      static_cast<int64_t>(options.width) > kMaxImageDimensionPx ||
+      static_cast<int64_t>(options.height) > kMaxImageDimensionPx) {
+    throw std::invalid_argument(
+        "calibration session width/height must be in [1, 16384]");
+  }
+  constexpr uint32_t kTotalCoverageCells = 9u;
+  if (options.min_cells_covered > kTotalCoverageCells) {
+    throw std::invalid_argument(
+        "calibration session min_cells_covered cannot exceed 9");
+  }
+  const std::string req_board =
+      options.board_type.empty() ? std::string("aprilgrid") : options.board_type;
+  if (req_board != "aprilgrid" && req_board != "single_tag" &&
+      !IsImageBasedBoardType(req_board)) {
+    throw std::invalid_argument("unknown calibration board_type '" +
+                                options.board_type + "'");
+  }
+  if (req_board == "charuco" && !options.aruco_dictionary.empty() &&
+      !ParseArucoDictionaryId(options.aruco_dictionary).has_value()) {
+    throw std::invalid_argument("unknown ChArUco aruco_dictionary '" +
+                                options.aruco_dictionary + "'");
+  }
+
   std::lock_guard lock(mu_);
   options_ = options;
-  if (options_.board_type != "single_tag" &&
-      !IsImageBasedBoardType(options_.board_type)) {
-    options_.board_type = "aprilgrid";
-  }
+  options_.board_type = req_board;
   if (options_.board_type == "checkerboard") {
     options_.cols =
         std::clamp(options_.cols, kMinCheckerboardDim, kMaxCheckerboardDim);
@@ -2577,6 +2598,15 @@ CalibrationSampleResult CalibrationSession::AddTagDetectionsSample(
 CalibrationSampleResult CalibrationSession::AddTagDetectionsSample(
     const std::vector<TagDetection>& tags, const CalibrationBoardSpec& board,
     int64_t timestamp_ns) {
+  if (IsImageBasedBoardType(board.board_type)) {
+    CalibrationSampleResult out;
+    out.accepted = false;
+    out.reason =
+        "active calibration session uses an image-based board; use "
+        "AddImageSample instead of tag detections";
+    out.guidance = guidance();
+    return out;
+  }
   CalibrationFrameSample sample;
   sample.timestamp_ns = timestamp_ns;
   const uint32_t matched = ExtractBoardPoints(tags, board, &sample.points);
@@ -2949,6 +2979,12 @@ CalibrationSolveResult CalibrationSession::Solve(
   // K-fold (K = min(5, num_active_views)) held-out cross-validation.
   const double held_out_rms = ComputeHeldOutCrossValidationRms(
       valid_samples, Hs, cam.width, cam.height, target_model);
+
+  if (!std::isfinite(reproj_rms_px) ||
+      (!std::isfinite(held_out_rms) && held_out_rms != kUnknownReprojErrorPx)) {
+    return commit_failure(
+        "calibration produced non-finite reprojection error");
+  }
 
   CalibrationRecord rec;
   rec.camera_model = cam;

@@ -2277,5 +2277,90 @@ TEST(MlDepthStageTest, PopulatesValidRoiAndAutoResolvesDepthAnythingPolarity) {
   EXPECT_EQ(explicit_res.depth->unit, "meters");
 }
 
+TEST(MlPostprocessTest, Wave4OddWidthYuyvOverflowRtDetrAliasingAndZeroDetections) {
+  // 1. Odd-width YUYV frame preprocesses safely without OOB chroma read.
+  {
+    FrameMetadata meta;
+    meta.width = 5;
+    meta.height = 4;
+    meta.stride = 10;
+    meta.format = PixelFormat::kYuyv;
+    std::vector<uint8_t> buf(40, 128u);
+    const Frame f = Frame::Owned(meta, std::move(buf));
+    std::vector<uint8_t> bgra;
+    std::vector<float> tensor;
+    MlLetterboxTransform tf;
+    std::string err;
+    ASSERT_TRUE(PreprocessFrameToBgra8(f, 16, 16, MlResizeMode::kStretch, &bgra,
+                                       &tf, &err))
+        << err;
+    ASSERT_TRUE(PreprocessFrameToFloatTensor(
+        f, 16, 16, MlResizeMode::kStretch, {0.0, 0.0, 0.0}, {1.0, 1.0, 1.0},
+        /*bgr_input=*/false, /*nchw=*/true, &tensor, &tf, &err))
+        << err;
+    EXPECT_EQ(bgra[0], 128u);
+    EXPECT_EQ(bgra[1], 128u);
+    EXPECT_EQ(bgra[2], 128u);
+  }
+
+  // 2. MlTensor::ElementCount() returns 0 on multiplication overflow.
+  {
+    MlTensor huge;
+    huge.shape = {int64_t{1} << 40, int64_t{1} << 40};
+    EXPECT_EQ(huge.ElementCount(), 0u);
+  }
+
+  // 3. RT-DETR with only a "boxes" tensor MUST NOT alias scores = boxes.
+  {
+    MlModelSpec spec;
+    spec.output_format = "rtdetr";
+    MlTensorOutput out;
+    MlTensor boxes;
+    boxes.name = "boxes";
+    boxes.shape = {1, 2, 4};
+    boxes.float_data = {0.5f, 0.5f, 0.2f, 0.2f, 0.2f, 0.2f, 0.1f, 0.1f};
+    out.tensors.push_back(boxes);
+    std::vector<MlRawDetection> dets;
+    std::string err;
+    EXPECT_FALSE(DecodeMlObjectDetections(out, spec, {}, &dets, &err));
+  }
+
+  // 4. Valid 0-detection dynamic tensors succeed with empty detections.
+  {
+    MlModelSpec rt_spec;
+    rt_spec.output_format = "rtdetr";
+    MlTensorOutput rt_out;
+    rt_out.tensors.push_back(MlTensor{.name = "boxes", .shape = {1, 0, 4}});
+    rt_out.tensors.push_back(MlTensor{.name = "scores", .shape = {1, 0, 80}});
+    std::vector<MlRawDetection> dets;
+    std::string err;
+    ASSERT_TRUE(DecodeMlObjectDetections(rt_out, rt_spec, {}, &dets, &err))
+        << err;
+    EXPECT_TRUE(dets.empty());
+
+    MlModelSpec y8_spec;
+    y8_spec.output_format = "yolov8";
+    MlTensorOutput y8_out;
+    y8_out.tensors.push_back(MlTensor{.name = "out", .shape = {1, 84, 0}});
+    ASSERT_TRUE(DecodeMlObjectDetections(y8_out, y8_spec, {}, &dets, &err))
+        << err;
+    EXPECT_TRUE(dets.empty());
+
+    MlModelSpec y5_spec;
+    y5_spec.output_format = "yolov5";
+    MlTensorOutput y5_out;
+    y5_out.tensors.push_back(MlTensor{.name = "out", .shape = {1, 0, 85}});
+    ASSERT_TRUE(DecodeMlObjectDetections(y5_out, y5_spec, {}, &dets, &err))
+        << err;
+    EXPECT_TRUE(dets.empty());
+  }
+
+  // 5. Subnormal positive target_fps (< 0.01 Hz) is rejected fail-closed.
+  EXPECT_TRUE(IsValidStageTargetFps(0.0));
+  EXPECT_TRUE(IsValidStageTargetFps(0.01));
+  EXPECT_FALSE(IsValidStageTargetFps(1e-9));
+  EXPECT_FALSE(IsValidStageTargetFps(-1.0));
+}
+
 }  // namespace
 }  // namespace vision
