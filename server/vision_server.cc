@@ -2253,6 +2253,13 @@ std::filesystem::path EnsurePersistentMetalCacheEnv(
   if (const char* home = std::getenv("HOME");
       home != nullptr && home[0] != '\0') {
     cache_dir = std::filesystem::path(home) / ".cache" / "frc-vision" / "metal";
+  } else if (const char* test_tmpdir = std::getenv("TEST_TMPDIR");
+             test_tmpdir != nullptr && test_tmpdir[0] != '\0') {
+    // Under Bazel test sandboxes (HOME unset), keep the Metal binary archive
+    // in the process-lived TEST_TMPDIR instead of a per-test config temp dir
+    // that may be deleted before background MTLBinaryArchive serialization
+    // finishes during teardown.
+    cache_dir = std::filesystem::path(test_tmpdir) / "frc-vision-metal";
   } else if (!config_path.empty()) {
     const auto resolved_cfg = ResolveOutputPath(config_path);
     const auto parent = resolved_cfg.has_parent_path()

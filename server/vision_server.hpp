@@ -77,9 +77,10 @@ std::filesystem::path ResolveOutputPath(const std::filesystem::path& path);
 std::filesystem::path DefaultRecordDir();
 
 // Ensures GPU_APRILTAGS_CACHE_DIR points to a persistent directory
-// ($HOME/.cache/frc-vision/metal, or <config_dir>/cache/metal when HOME is
-// unset) if not already set in the environment. Never overwrites an explicit
-// GPU_APRILTAGS_CACHE_DIR set by the user or tests.
+// ($HOME/.cache/frc-vision/metal, $TEST_TMPDIR/frc-vision-metal under test
+// runners when HOME is unset, or <config_dir>/cache/metal) if not already set
+// in the environment. Never overwrites an explicit GPU_APRILTAGS_CACHE_DIR set
+// by the user or tests.
 std::filesystem::path EnsurePersistentMetalCacheEnv(
     const std::filesystem::path& config_path);
 

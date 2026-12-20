@@ -14684,6 +14684,7 @@ TEST(Perf2027UpgradesTest, PersistentMetalCacheEnvAndSystemHealthCpuLoad) {
   {
     EnvRestorer restore_cache("GPU_APRILTAGS_CACHE_DIR");
     EnvRestorer restore_home("HOME");
+    EnvRestorer restore_test_tmpdir("TEST_TMPDIR");
 
     // 1. Explicit GPU_APRILTAGS_CACHE_DIR is NEVER overwritten.
     ::setenv("GPU_APRILTAGS_CACHE_DIR", "/custom/explicit/metal_cache", 1);
@@ -14701,11 +14702,22 @@ TEST(Perf2027UpgradesTest, PersistentMetalCacheEnvAndSystemHealthCpuLoad) {
     EXPECT_STREQ(std::getenv("GPU_APRILTAGS_CACHE_DIR"),
                  "/tmp/theia_fake_home/.cache/frc-vision/metal");
 
-    // 3. When both unset -> <config_dir>/cache/metal.
+    // 3. When HOME unset and TEST_TMPDIR set -> $TEST_TMPDIR/frc-vision-metal.
     ::unsetenv("GPU_APRILTAGS_CACHE_DIR");
     ::unsetenv("HOME");
-    const auto p3 = EnsurePersistentMetalCacheEnv("/tmp/cfg/vision.json");
-    EXPECT_EQ(p3, std::filesystem::path("/tmp/cfg/cache/metal"));
+    ::setenv("TEST_TMPDIR", "/tmp/theia_fake_test_tmpdir", 1);
+    const auto p3_test = EnsurePersistentMetalCacheEnv("/tmp/cfg/vision.json");
+    EXPECT_EQ(p3_test,
+              std::filesystem::path("/tmp/theia_fake_test_tmpdir/frc-vision-metal"));
+    EXPECT_STREQ(std::getenv("GPU_APRILTAGS_CACHE_DIR"),
+                 "/tmp/theia_fake_test_tmpdir/frc-vision-metal");
+
+    // 4. When all unset -> <config_dir>/cache/metal.
+    ::unsetenv("GPU_APRILTAGS_CACHE_DIR");
+    ::unsetenv("HOME");
+    ::unsetenv("TEST_TMPDIR");
+    const auto p4 = EnsurePersistentMetalCacheEnv("/tmp/cfg/vision.json");
+    EXPECT_EQ(p4, std::filesystem::path("/tmp/cfg/cache/metal"));
     EXPECT_STREQ(std::getenv("GPU_APRILTAGS_CACHE_DIR"),
                  "/tmp/cfg/cache/metal");
   }
