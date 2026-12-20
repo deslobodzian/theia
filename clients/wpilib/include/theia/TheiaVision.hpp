@@ -364,8 +364,9 @@ class TheiaVision {
   }
 
   bool IsHeartbeatAliveImpl(int64_t now_ns) const noexcept {
-    if (config_.heartbeat_timeout_ms <= 0 || last_heartbeat_value_ <= 0 ||
-        last_heartbeat_advance_ns_ < 0 || now_ns < last_heartbeat_advance_ns_) {
+    if (now_ns < 0 || config_.heartbeat_timeout_ms <= 0 ||
+        last_heartbeat_value_ <= 0 || last_heartbeat_advance_ns_ < 0 ||
+        now_ns < last_heartbeat_advance_ns_) {
       return false;
     }
     const int64_t elapsed_ns = now_ns - last_heartbeat_advance_ns_;
@@ -432,7 +433,7 @@ class TheiaVision {
       return RejectionReason::kDuplicateTimestamp;
     }
 
-    if (config_.max_observation_age_ms < 0) {
+    if (now_us < 0 || config_.max_observation_age_ms < 0) {
       return RejectionReason::kStaleTimestamp;
     }
     if (config_.max_future_skew_ms < 0) {

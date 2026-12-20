@@ -5110,5 +5110,333 @@ TEST(Nt4AdapterTest, SubscribesToChassisSpeedsAndRejectsMalformedPayloads) {
   EXPECT_NEAR(disp->dx_m, 0.04, 1e-3);
 }
 
+TEST(Nt4WireTest, DecodersRejectTrailingBytesNonFiniteInvalidSourceAndBounds) {
+  auto r2 = EncodeWpilibRotation2dStruct(1.25);
+  r2.push_back(0x00u);
+  EXPECT_FALSE(DecodeWpilibRotation2dStruct(r2.data(), r2.size()).has_value());
+  auto r2_nan =
+      EncodeWpilibRotation2dStruct(std::numeric_limits<double>::quiet_NaN());
+  EXPECT_FALSE(
+      DecodeWpilibRotation2dStruct(r2_nan.data(), r2_nan.size()).has_value());
+
+  auto p2 = EncodeWpilibPose2dStruct(Pose2d{1.0, 2.0, 0.5});
+  p2.push_back(0x00u);
+  EXPECT_FALSE(DecodeWpilibPose2dStruct(p2.data(), p2.size()).has_value());
+  auto p2_inf = EncodeWpilibPose2dStruct(
+      Pose2d{1.0, std::numeric_limits<double>::infinity(), 0.5});
+  EXPECT_FALSE(
+      DecodeWpilibPose2dStruct(p2_inf.data(), p2_inf.size()).has_value());
+
+  auto p3 = EncodeWpilibPose3dStruct(Pose3d{1.0, 2.0, 0.3, 1.0, 0.0, 0.0, 0.0});
+  p3.push_back(0x00u);
+  EXPECT_FALSE(DecodeWpilibPose3dStruct(p3.data(), p3.size()).has_value());
+  auto p3_nan = EncodeWpilibPose3dStruct(
+      Pose3d{1.0, 2.0, std::numeric_limits<double>::quiet_NaN(), 1.0, 0.0, 0.0,
+             0.0});
+  EXPECT_FALSE(
+      DecodeWpilibPose3dStruct(p3_nan.data(), p3_nan.size()).has_value());
+
+  VisionObservationWire obs{};
+  obs.capture_time_us = 1000;
+  obs.valid = true;
+  obs.source = ObservationSource::kLive;
+  auto ob = EncodeWpilibVisionObservationStruct(obs);
+  auto ob_trailing = ob;
+  ob_trailing.push_back(0x00u);
+  EXPECT_FALSE(DecodeWpilibVisionObservationStruct(ob_trailing.data(),
+                                                   ob_trailing.size())
+                   .has_value());
+  auto ob_bad_src = ob;
+  ob_bad_src[kVisionObservationSourceOffset] = 99u;
+  EXPECT_FALSE(
+      DecodeWpilibVisionObservationStruct(ob_bad_src.data(), ob_bad_src.size())
+          .has_value());
+  VisionObservationWire obs_nan = obs;
+  obs_nan.ambiguity = std::numeric_limits<double>::quiet_NaN();
+  auto ob_nan = EncodeWpilibVisionObservationStruct(obs_nan);
+  EXPECT_FALSE(
+      DecodeWpilibVisionObservationStruct(ob_nan.data(), ob_nan.size())
+          .has_value());
+
+  // MessagePack uint64 > INT64_MAX must fail instead of wrapping negative.
+  const std::vector<uint8_t> uint64_overflow = {
+      0xCFu, 0x80u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
+  MpReader mr{uint64_overflow.data(), uint64_overflow.size(), 0};
+  int64_t decoded_int = 0;
+  EXPECT_FALSE(mr.ReadInt(decoded_int));
+
+  // type_id outside int32_t range must fail closed.
+  std::vector<uint8_t> bad_type_frame = {
+      0x94u,  // 4-element array
+      0x01u,  // topic_id = 1
+      0x01u,  // timestamp_us = 1
+      0xCEu, 0xFFu, 0xFFu, 0xFFu, 0xFFu,  // uint32 0xFFFFFFFF > INT32_MAX
+      0xC3u,  // true
+  };
+  std::vector<Nt4BinaryFrame> decoded_frames;
+  EXPECT_FALSE(DecodeNt4DataFrames(bad_type_frame.data(),
+                                   bad_type_frame.size(), decoded_frames));
+
+  // Excessively large array header > kMaxNt4ArrayElements must be rejected.
+  const size_t over_elems = kMaxNt4ArrayElements + 1u;
+  std::vector<uint8_t> huge_arr;
+  huge_arr.reserve(over_elems + 16u);
+  huge_arr.push_back(0x94u);
+  huge_arr.push_back(0x01u);
+  huge_arr.push_back(0x01u);
+  huge_arr.push_back(static_cast<uint8_t>(Nt4TypeId::kBooleanArray));
+  huge_arr.push_back(0xDCu);
+  huge_arr.push_back(static_cast<uint8_t>((over_elems >> 8u) & 0xFFu));
+  huge_arr.push_back(static_cast<uint8_t>(over_elems & 0xFFu));
+  huge_arr.insert(huge_arr.end(), over_elems, 0xC3u);
+  decoded_frames.clear();
+  EXPECT_FALSE(
+      DecodeNt4DataFrames(huge_arr.data(), huge_arr.size(), decoded_frames));
+
+  // Excessively many concatenated frames > kMaxNt4FramesPerMessage rejected.
+  std::vector<uint8_t> many_frames;
+  const auto single = EncodeNt4DataFrame(Nt4BinaryFrame{
+      1, 1, static_cast<int32_t>(Nt4TypeId::kBoolean), true});
+  many_frames.reserve(single.size() * (kMaxNt4FramesPerMessage + 1u));
+  for (size_t i = 0; i <= kMaxNt4FramesPerMessage; ++i) {
+    many_frames.insert(many_frames.end(), single.begin(), single.end());
+  }
+  decoded_frames.clear();
+  EXPECT_FALSE(DecodeNt4DataFrames(many_frames.data(), many_frames.size(),
+                                   decoded_frames));
+}
+
+TEST(Nt4AdapterTest,
+     UnsolicitedRttPongIsolatedAnnounceFmsUnannounceAndSanitizedTelemetry) {
+  int listen_fd = -1;
+  uint16_t port = 0;
+  ASSERT_TRUE(CreateLoopbackListener(listen_fd, port));
+
+  std::atomic<bool> stop_server{false};
+  std::atomic<int64_t> fake_now_ns{50'000'000'000LL};
+  std::atomic<bool> echo_real_rtt{false};
+  std::atomic<bool> send_fms_phase{false};
+  std::atomic<bool> send_unannounce_fms{false};
+  std::mutex mu;
+  std::map<int32_t, std::string> pub_names;
+  std::vector<double> rx_fps;
+  std::vector<double> rx_disagree_m;
+  std::vector<VisionObservationWire> rx_cam_obs;
+
+  std::thread server_thread([&]() {
+    const int cfd = AcceptAndUpgradeWs(listen_fd, stop_server);
+    if (cfd < 0) return;
+
+    // Immediately spam 8 unsolicited RTT pongs with fabricated client_tx_us
+    // values that the client never sent -> must NOT synchronize the clock!
+    for (int i = 0; i < 8; ++i) {
+      const int64_t bogus_tx_us = 123'456LL + i;
+      const auto mp = EncodeNt4DataFrame(Nt4BinaryFrame{
+          kNt4RttSyncTopicId, bogus_tx_us + 50'000LL,
+          static_cast<int32_t>(Nt4TypeId::kInt), bogus_tx_us});
+      const auto ws =
+          EncodeWsFrame(WsOpcode::kBinary, mp.data(), mp.size(), false);
+      (void)SendAllTestSocket(cfd, ws.data(), ws.size());
+    }
+
+    bool sent_fms = false;
+    bool sent_unann = false;
+    std::vector<uint8_t> rx;
+    uint8_t buf[4096];
+    while (!stop_server.load(std::memory_order_acquire)) {
+      if (send_fms_phase.load(std::memory_order_acquire) && !sent_fms) {
+        sent_fms = true;
+        // Mix malformed announce items with a valid /FMSInfo/FMSControlData
+        // announce in the SAME JSON array to prove per-item isolation.
+        const std::string mixed_ann = nlohmann::json::array({
+            {{"method", 123}, {"params", "bad"}},
+            {{"method", "announce"},
+             {"params", {{"id", "not_int"}, {"name", "/bad"}}}},
+            {{"method", "announce"},
+             {"params",
+              {{"id", 77},
+               {"name", "/FMSInfo/FMSControlData"},
+               {"type", "int"}}}},
+        }).dump();
+        const auto ann_ws = EncodeWsFrame(
+            WsOpcode::kText,
+            reinterpret_cast<const uint8_t*>(mixed_ann.data()),
+            mixed_ann.size(), false);
+        (void)SendAllTestSocket(cfd, ann_ws.data(), ann_ws.size());
+        const auto fms_mp = EncodeNt4DataFrame(Nt4BinaryFrame{
+            77, 50'000'000LL, static_cast<int32_t>(Nt4TypeId::kInt),
+            static_cast<int64_t>(0x31)});
+        const auto fms_ws = EncodeWsFrame(WsOpcode::kBinary, fms_mp.data(),
+                                          fms_mp.size(), false);
+        (void)SendAllTestSocket(cfd, fms_ws.data(), fms_ws.size());
+      }
+      if (send_unannounce_fms.load(std::memory_order_acquire) && !sent_unann) {
+        sent_unann = true;
+        const std::string unann = nlohmann::json::array({
+            {{"method", "unannounce"}, {"params", {{"id", 77}}}},
+        }).dump();
+        const auto unann_ws = EncodeWsFrame(
+            WsOpcode::kText, reinterpret_cast<const uint8_t*>(unann.data()),
+            unann.size(), false);
+        (void)SendAllTestSocket(cfd, unann_ws.data(), unann_ws.size());
+      }
+
+      const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+      if (n == 0) break;
+      if (n < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+        break;
+      }
+      rx.insert(rx.end(), buf, buf + n);
+      WsFrame f;
+      while (TryDecodeWsFrame(rx, f)) {
+        if (f.opcode == WsOpcode::kText) {
+          auto arr = nlohmann::json::parse(
+              std::string(f.payload.begin(), f.payload.end()), nullptr, false);
+          if (arr.is_array()) {
+            std::lock_guard lk(mu);
+            for (const auto& item : arr) {
+              if (item.is_object() && item.value("method", "") == "publish" &&
+                  item.contains("params") && item["params"].is_object()) {
+                pub_names[item["params"].value("pubuid", 0)] =
+                    item["params"].value("name", "");
+              }
+            }
+          }
+        } else if (f.opcode == WsOpcode::kBinary) {
+          std::vector<Nt4BinaryFrame> dfs;
+          if (!DecodeNt4DataFrames(f.payload.data(), f.payload.size(), dfs)) {
+            continue;
+          }
+          for (const auto& df : dfs) {
+            if (df.topic_id == kNt4RttSyncTopicId &&
+                std::holds_alternative<int64_t>(df.value)) {
+              if (echo_real_rtt.load(std::memory_order_acquire)) {
+                const int64_t tx_us = std::get<int64_t>(df.value);
+                const auto pong_mp = EncodeNt4DataFrame(Nt4BinaryFrame{
+                    kNt4RttSyncTopicId, tx_us + 25'000LL,
+                    static_cast<int32_t>(Nt4TypeId::kInt), tx_us});
+                const auto pong_ws = EncodeWsFrame(
+                    WsOpcode::kBinary, pong_mp.data(), pong_mp.size(), false);
+                (void)SendAllTestSocket(cfd, pong_ws.data(), pong_ws.size());
+              }
+            } else {
+              std::lock_guard lk(mu);
+              const auto it = pub_names.find(static_cast<int32_t>(df.topic_id));
+              if (it == pub_names.end()) continue;
+              if (it->second == "/vision/cam0/fps" &&
+                  std::holds_alternative<double>(df.value)) {
+                rx_fps.push_back(std::get<double>(df.value));
+              } else if (it->second == "/vision/fused/disagreement_m" &&
+                         std::holds_alternative<double>(df.value)) {
+                rx_disagree_m.push_back(std::get<double>(df.value));
+              } else if (it->second == "/vision/cam0/observation" &&
+                         std::holds_alternative<std::vector<uint8_t>>(
+                             df.value)) {
+                const auto& raw = std::get<std::vector<uint8_t>>(df.value);
+                if (auto o = DecodeWpilibVisionObservationStruct(raw.data(),
+                                                                 raw.size())) {
+                  rx_cam_obs.push_back(*o);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    ::close(cfd);
+  });
+
+  NetworkTablesConfig cfg;
+  cfg.server_host = "127.0.0.1";
+  cfg.server_port = port;
+  cfg.reconnect_interval_ms = 50;
+  cfg.clock_fn = [&]() { return fake_now_ns.load(std::memory_order_acquire); };
+  NetworkTablesAdapter adapter(cfg);
+  MockServerGuard guard{stop_server, listen_fd, server_thread, &adapter};
+  adapter.Start();
+
+  for (int i = 0; i < 60 && !adapter.is_connected(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_TRUE(adapter.is_connected());
+  // Unsolicited RTT pongs alone MUST NOT establish clock sync.
+  for (int i = 0; i < 8; ++i) {
+    fake_now_ns.fetch_add(20'000'000LL, std::memory_order_acq_rel);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  EXPECT_FALSE(adapter.clock_synced());
+
+  // Now allow real echoed RTT pongs -> clock sync succeeds.
+  echo_real_rtt.store(true, std::memory_order_release);
+  for (int i = 0; i < 100 && !adapter.clock_synced(); ++i) {
+    fake_now_ns.fetch_add(20'000'000LL, std::memory_order_acq_rel);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  ASSERT_TRUE(adapter.clock_synced());
+
+  // Mixed malformed + valid FMS announce succeeds, then unannounce clears FMS.
+  send_fms_phase.store(true, std::memory_order_release);
+  for (int i = 0; i < 80 && !adapter.LatestFmsState().connected; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_TRUE(adapter.LatestFmsState().connected);
+  EXPECT_EQ(adapter.LatestFmsState().control_word, 0x31);
+
+  send_unannounce_fms.store(true, std::memory_order_release);
+  for (int i = 0; i < 80 && adapter.LatestFmsState().connected; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  EXPECT_FALSE(adapter.LatestFmsState().connected);
+  EXPECT_EQ(adapter.LatestFmsState().control_word, 0);
+
+  // PublishFrame with NaN pose_2d and NaN fps must publish obs.valid=false and
+  // finite sanitized fps=0.0; PublishFusedPose with NaN disagreement_m -> 0.0.
+  FrameResult fr;
+  fr.camera_name = "cam0";
+  fr.success = true;
+  fr.capture_time_ns = fake_now_ns.load(std::memory_order_acquire);
+  fr.pose_trust = "multi_tag";
+  fr.pose.valid = true;
+  fr.pose.tag_count = 2;
+  fr.pose.pose_3d = Pose3d{1.0, 2.0, 0.0, 1.0, 0.0, 0.0, 0.0};
+  fr.pose.pose_2d = Pose2d{std::numeric_limits<double>::quiet_NaN(), 2.0, 0.0};
+  fr.pose.x_std_m = 0.05;
+  fr.pose.y_std_m = 0.05;
+  fr.pose.yaw_std_rad = 0.02;
+  fr.pose.ambiguity_ratio = 0.0;
+  CameraTelemetry tel;
+  tel.healthy = true;
+  tel.fps = std::numeric_limits<double>::quiet_NaN();
+  tel.latency_ms = std::numeric_limits<double>::infinity();
+  adapter.PublishFrame(fr, tel);
+
+  FusedPoseUpdate fused;
+  fused.valid = false;
+  fused.timestamp_ns = fake_now_ns.load(std::memory_order_acquire);
+  fused.max_disagreement_m = std::numeric_limits<double>::quiet_NaN();
+  fused.max_disagreement_deg = std::numeric_limits<double>::infinity();
+  adapter.PublishFusedPose(fused);
+
+  for (int i = 0; i < 80; ++i) {
+    {
+      std::lock_guard lk(mu);
+      if (!rx_fps.empty() && !rx_disagree_m.empty() && !rx_cam_obs.empty()) {
+        break;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  {
+    std::lock_guard lk(mu);
+    ASSERT_FALSE(rx_fps.empty());
+    ASSERT_FALSE(rx_disagree_m.empty());
+    ASSERT_FALSE(rx_cam_obs.empty());
+    EXPECT_DOUBLE_EQ(rx_fps.back(), 0.0);
+    EXPECT_DOUBLE_EQ(rx_disagree_m.back(), 0.0);
+    EXPECT_FALSE(rx_cam_obs.back().valid);
+  }
+}
+
 }  // namespace
 }  // namespace vision::nt4

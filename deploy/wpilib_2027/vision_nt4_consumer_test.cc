@@ -726,6 +726,24 @@ TEST(VisionNt4ConsumerTest, SafetyParityHeartbeatHealthGyroFinitenessOverflowZAn
   const auto t_stale_ns = wpi::units::nanosecond_t{
       static_cast<double>((t0_us + 300'000LL) * 1'000LL)};
   EXPECT_FALSE(consumer.IsHealthy(t_stale_ns));
+
+  // Negative timestamps fail closed without signed subtraction overflow.
+  const auto t_neg_ns = wpi::units::nanosecond_t{-1'000'000'000.0};
+  EXPECT_FALSE(consumer.IsHeartbeatAlive(t_neg_ns));
+  push(make_obs(std::numeric_limits<int64_t>::max(), 0.05));
+  EXPECT_EQ(consumer.Periodic(estimator, wpi::math::Rotation2d{0.1}, t_neg_ns),
+            0u);
+
+  // Case-insensitive expected_layout_hash matches lowercase NT4 topic value.
+  VisionNt4ConsumerConfig upper_cfg;
+  upper_cfg.expected_layout_hash = "0123456789ABCDEF";
+  VisionNt4Consumer upper_consumer(inst, upper_cfg);
+  st->strings["/vision/field_layout_hash"] = "0123456789abcdef";
+  st->ints["/vision/heartbeat"] = 2;
+  push(make_obs(t0_us - 4'000LL, 0.15));
+  EXPECT_EQ(
+      upper_consumer.Periodic(estimator, wpi::math::Rotation2d{0.1}, t0_ns),
+      1u);
 }
 
 }  // namespace

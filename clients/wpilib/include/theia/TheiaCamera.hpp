@@ -158,7 +158,7 @@ class TheiaCamera {
       return std::nullopt;
     }
     if (check_time) {
-      if (config_.max_observation_age_ms < 0 ||
+      if (now_ns < 0 || config_.max_observation_age_ms < 0 ||
           config_.max_future_skew_ms < 0) {
         return std::nullopt;
       }

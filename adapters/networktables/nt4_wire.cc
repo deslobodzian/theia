@@ -1,6 +1,7 @@
 #include "adapters/networktables/nt4_wire.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <random>
@@ -395,10 +396,15 @@ bool MpReader::ReadInt(int64_t& out) {
       if (!Has(sizeof(uint32_t))) return false;
       out = U32();
       return true;
-    case kMpUint64:
+    case kMpUint64: {
       if (!Has(sizeof(uint64_t))) return false;
-      out = static_cast<int64_t>(U64());
+      const uint64_t uv = U64();
+      if (uv > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        return false;
+      }
+      out = static_cast<int64_t>(uv);
       return true;
+    }
     case kMpInt8:
       if (!Has(sizeof(int8_t))) return false;
       out = static_cast<int8_t>(U8());
@@ -514,7 +520,7 @@ bool MpReader::ReadValue(Nt4Value& out, int32_t hint_type_id) {
     } else {
       return false;
     }
-    if (!Has(n)) return false;
+    if (n > kMaxNt4ArrayElements || !Has(n)) return false;
     std::vector<uint8_t> bin(data + pos, data + pos + n);
     pos += n;
     out = std::move(bin);
@@ -574,7 +580,7 @@ bool MpReader::ReadValue(Nt4Value& out, int32_t hint_type_id) {
       return true;
     };
 
-    if (!Has(n)) return false;
+    if (n > kMaxNt4ArrayElements || !Has(n)) return false;
     if (hint_type_id == static_cast<int32_t>(Nt4TypeId::kBooleanArray)) {
       return read_bool_array();
     }
@@ -691,8 +697,10 @@ std::vector<uint8_t> EncodeWpilibRotation2dStruct(double yaw_rad) {
 
 std::optional<double> DecodeWpilibRotation2dStruct(const uint8_t* data,
                                                    size_t len) {
-  if (!data || len < kWpilibRotation2dBytes) return std::nullopt;
-  return ReadLeDouble(data);
+  if (!data || len != kWpilibRotation2dBytes) return std::nullopt;
+  const double yaw_rad = ReadLeDouble(data);
+  if (!std::isfinite(yaw_rad)) return std::nullopt;
+  return yaw_rad;
 }
 
 std::vector<uint8_t> EncodeWpilibPose2dStruct(const Pose2d& p) {
@@ -718,21 +726,32 @@ std::vector<uint8_t> EncodeWpilibPose3dStruct(const Pose3d& p) {
 }
 
 std::optional<Pose2d> DecodeWpilibPose2dStruct(const uint8_t* data, size_t len) {
-  if (!data || len < kWpilibPose2dBytes) return std::nullopt;
-  return Pose2d{ReadLeDouble(data + kWpilibPose2dXOffset),
-                ReadLeDouble(data + kWpilibPose2dYOffset),
-                ReadLeDouble(data + kWpilibPose2dYawOffset)};
+  if (!data || len != kWpilibPose2dBytes) return std::nullopt;
+  const Pose2d p{ReadLeDouble(data + kWpilibPose2dXOffset),
+                 ReadLeDouble(data + kWpilibPose2dYOffset),
+                 ReadLeDouble(data + kWpilibPose2dYawOffset)};
+  if (!std::isfinite(p.x_m) || !std::isfinite(p.y_m) ||
+      !std::isfinite(p.yaw_rad)) {
+    return std::nullopt;
+  }
+  return p;
 }
 
 std::optional<Pose3d> DecodeWpilibPose3dStruct(const uint8_t* data, size_t len) {
-  if (!data || len < kWpilibPose3dBytes) return std::nullopt;
-  return Pose3d{ReadLeDouble(data + kWpilibPose3dXOffset),
-                ReadLeDouble(data + kWpilibPose3dYOffset),
-                ReadLeDouble(data + kWpilibPose3dZOffset),
-                ReadLeDouble(data + kWpilibPose3dQwOffset),
-                ReadLeDouble(data + kWpilibPose3dQxOffset),
-                ReadLeDouble(data + kWpilibPose3dQyOffset),
-                ReadLeDouble(data + kWpilibPose3dQzOffset)};
+  if (!data || len != kWpilibPose3dBytes) return std::nullopt;
+  const Pose3d p{ReadLeDouble(data + kWpilibPose3dXOffset),
+                 ReadLeDouble(data + kWpilibPose3dYOffset),
+                 ReadLeDouble(data + kWpilibPose3dZOffset),
+                 ReadLeDouble(data + kWpilibPose3dQwOffset),
+                 ReadLeDouble(data + kWpilibPose3dQxOffset),
+                 ReadLeDouble(data + kWpilibPose3dQyOffset),
+                 ReadLeDouble(data + kWpilibPose3dQzOffset)};
+  if (!std::isfinite(p.x_m) || !std::isfinite(p.y_m) || !std::isfinite(p.z_m) ||
+      !std::isfinite(p.qw) || !std::isfinite(p.qx) || !std::isfinite(p.qy) ||
+      !std::isfinite(p.qz)) {
+    return std::nullopt;
+  }
+  return p;
 }
 
 std::vector<uint8_t> EncodeWpilibChassisSpeedsStruct(
@@ -786,7 +805,11 @@ std::vector<uint8_t> EncodeWpilibVisionObservationStruct(
 
 std::optional<VisionObservationWire> DecodeWpilibVisionObservationStruct(
     const uint8_t* data, size_t len) {
-  if (!data || len < kVisionObservationWireBytes) return std::nullopt;
+  if (!data || len != kVisionObservationWireBytes) return std::nullopt;
+  const uint8_t raw_source = data[kVisionObservationSourceOffset];
+  if (raw_source > static_cast<uint8_t>(ObservationSource::kReplay)) {
+    return std::nullopt;
+  }
   VisionObservationWire obs;
   obs.capture_time_us = ReadLeI64(data + kVisionObservationCaptureTimeOffset);
   obs.pose_x_m =
@@ -807,14 +830,21 @@ std::optional<VisionObservationWire> DecodeWpilibVisionObservationStruct(
   obs.std_y_m = ReadLeDouble(data + kVisionObservationStdYOffset);
   obs.std_yaw_rad = ReadLeDouble(data + kVisionObservationStdYawOffset);
   obs.ambiguity = ReadLeDouble(data + kVisionObservationAmbiguityOffset);
+  if (!std::isfinite(obs.pose_x_m) || !std::isfinite(obs.pose_y_m) ||
+      !std::isfinite(obs.pose_z_m) || !std::isfinite(obs.pose_qw) ||
+      !std::isfinite(obs.pose_qx) || !std::isfinite(obs.pose_qy) ||
+      !std::isfinite(obs.pose_qz) || !std::isfinite(obs.std_x_m) ||
+      !std::isfinite(obs.std_y_m) || !std::isfinite(obs.std_yaw_rad) ||
+      !std::isfinite(obs.ambiguity)) {
+    return std::nullopt;
+  }
   obs.tag_count = ReadLeI32(data + kVisionObservationTagCountOffset);
   for (size_t i = 0; i < kVisionObservationMaxTags; ++i) {
     obs.tag_ids[i] = ReadLeI32(
         data + kVisionObservationTagIdsOffset + i * sizeof(int32_t));
   }
   obs.valid = (data[kVisionObservationValidOffset] != 0);
-  obs.source = static_cast<ObservationSource>(
-      data[kVisionObservationSourceOffset]);
+  obs.source = static_cast<ObservationSource>(raw_source);
   return obs;
 }
 
@@ -862,7 +892,11 @@ bool DecodeNt4DataFrames(const uint8_t* data, size_t len,
                          std::vector<Nt4BinaryFrame>& out) {
   if (!data && len > 0) return false;
   MpReader r{data, len, 0};
+  size_t decoded_frames = 0;
   while (r.pos < r.len) {
+    if (++decoded_frames > kMaxNt4FramesPerMessage) {
+      return false;
+    }
     size_t arr_len = 0;
     if (!r.ReadArrayLen(arr_len) || arr_len != kNt4DataFrameElements) {
       return false;
@@ -871,6 +905,8 @@ bool DecodeNt4DataFrames(const uint8_t* data, size_t len,
     int64_t type_id = 0;
     if (!r.ReadInt(f.topic_id) || !r.ReadInt(f.timestamp_us) ||
         !r.ReadInt(type_id) ||
+        type_id < static_cast<int64_t>(std::numeric_limits<int32_t>::min()) ||
+        type_id > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) ||
         !r.ReadValue(f.value, static_cast<int32_t>(type_id))) {
       return false;
     }

@@ -165,10 +165,17 @@ struct PoseEstimate {
   }
 
   // Computes 3D standard deviations with an explicit scale and floor override.
+  // Non-finite or non-positive overrides fail safe to defaults.
   wpi::util::array<double, kPose3dStdDevCount> StdDevs3d(
       double z_std_scale, double min_z_std_m) const noexcept {
+    const double eff_scale =
+        (std::isfinite(z_std_scale) && z_std_scale > 0.0) ? z_std_scale
+                                                          : kDefaultZStdScale;
+    const double eff_min =
+        (std::isfinite(min_z_std_m) && min_z_std_m > 0.0) ? min_z_std_m
+                                                          : kDefaultMinZStdM;
     const double eff_z =
-        std::max(min_z_std_m, z_std_scale * std::max(std_devs[0], std_devs[1]));
+        std::max(eff_min, eff_scale * std::max(std_devs[0], std_devs[1]));
     return wpi::util::array<double, kPose3dStdDevCount>{std_devs[0], std_devs[1],
                                                         eff_z, std_devs[2]};
   }
@@ -240,17 +247,16 @@ constexpr int64_t SaturatingMsToUs(int64_t ms) noexcept {
   return ms * kUsPerMs;
 }
 
-// Safely converts a double-valued nanosecond_t to int64_t without UB on
-// non-finite or out-of-range values.
+// Safely converts a non-negative double-valued nanosecond_t to int64_t without
+// UB on non-finite, negative, or out-of-range values.
 inline bool TryNanosecondsToInt64(wpi::units::nanosecond_t t,
                                   int64_t* out_ns) noexcept {
   const double raw = t.value();
   // 2^63 is exactly representable in IEEE-754 double; strictly less than 2^63
-  // and >= -2^63 ensures exact conversion to int64_t without UB.
-  constexpr double kMinI64AsDouble = -9223372036854775808.0;
+  // and >= 0 ensures exact non-negative conversion to int64_t without UB or
+  // signed timestamp-subtraction overflow.
   constexpr double kMaxI64ExclusiveAsDouble = 9223372036854775808.0;
-  if (!std::isfinite(raw) || raw < kMinI64AsDouble ||
-      raw >= kMaxI64ExclusiveAsDouble) {
+  if (!std::isfinite(raw) || raw < 0.0 || raw >= kMaxI64ExclusiveAsDouble) {
     return false;
   }
   *out_ns = static_cast<int64_t>(raw);

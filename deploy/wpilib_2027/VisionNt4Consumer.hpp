@@ -264,15 +264,24 @@ inline std::string NormalizePrefix(std::string_view prefix) {
   return out;
 }
 
-// Safely converts a double-valued nanosecond_t to int64_t without UB on
-// non-finite or out-of-range values.
+inline std::string ToLowerAscii(std::string_view input) {
+  std::string out(input.size(), '\0');
+  for (size_t i = 0; i < input.size(); ++i) {
+    const unsigned char ch = static_cast<unsigned char>(input[i]);
+    out[i] = (ch >= 'A' && ch <= 'Z')
+                 ? static_cast<char>(ch - 'A' + 'a')
+                 : static_cast<char>(ch);
+  }
+  return out;
+}
+
+// Safely converts a non-negative double-valued nanosecond_t to int64_t without
+// UB on non-finite, negative, or out-of-range values.
 inline bool TryNanosecondsToInt64(wpi::units::nanosecond_t t,
                                   int64_t* out_ns) noexcept {
   const double raw = t.value();
-  constexpr double kMinI64AsDouble = -9223372036854775808.0;
   constexpr double kMaxI64ExclusiveAsDouble = 9223372036854775808.0;
-  if (!std::isfinite(raw) || raw < kMinI64AsDouble ||
-      raw >= kMaxI64ExclusiveAsDouble) {
+  if (!std::isfinite(raw) || raw < 0.0 || raw >= kMaxI64ExclusiveAsDouble) {
     return false;
   }
   *out_ns = static_cast<int64_t>(raw);
@@ -433,6 +442,8 @@ class VisionNt4Consumer {
       VisionNt4ConsumerConfig config = {})
       : inst_(std::move(inst)), config_(std::move(config)) {
     const std::string prefix = detail::NormalizePrefix(config_.table_prefix);
+    config_.expected_layout_hash =
+        detail::ToLowerAscii(config_.expected_layout_hash);
 
     wpi::nt::PubSubOptions obs_opts;
     obs_opts.pollStorage = kDefaultPollStorage;
@@ -496,7 +507,7 @@ class VisionNt4Consumer {
       return 0;
     }
     if (!config_.expected_layout_hash.empty() &&
-        LayoutHash() != config_.expected_layout_hash) {
+        detail::ToLowerAscii(LayoutHash()) != config_.expected_layout_hash) {
       return 0;
     }
 

@@ -58,9 +58,30 @@ constexpr std::size_t kMaxWorldDetections = 32;
 constexpr int kMaxAncestorSearchDepth = 5;
 constexpr std::int64_t kDefaultTalosHttpPort = 5806;
 constexpr std::int64_t kSimTruthFreshnessWallNs = 1'500'000'000LL;  // 1.5 s
+constexpr std::uint64_t kStatusPublishIntervalNs =
+    static_cast<std::uint64_t>(50LL * vision::kNsPerMs);
+constexpr std::int64_t kMinCameraWidthPx = 160;
+constexpr std::int64_t kMaxCameraWidthPx = 4096;
+constexpr std::int64_t kMinCameraHeightPx = 120;
+constexpr std::int64_t kMaxCameraHeightPx = 2160;
+constexpr double kDefaultImuMaxAgeMs = 200.0;
+constexpr double kDefaultPixelStdPx = 0.33;
+constexpr double kDefaultHuberDeltaPx = 2.0;
+constexpr double kDefaultMinYawStdRad = 0.035;
+constexpr double kDefaultCameraFps = 30.0;
+constexpr double kDefaultMinTagPx = 12.0;
+constexpr double kDefaultFacingMinCos = 0.2;
+constexpr double kDefaultMinDecisionMargin = 30.0;
+constexpr std::int64_t kDefaultRngSeedBase = 1000;
+// Clamp telemetry latency_ms before std::llround to avoid signed overflow.
+constexpr double kMaxTelemetryLatencyMs = 60'000.0;
 constexpr double kMaxLatencyOffsetUs =
     vision::kMaxLatencyOffsetMs * vision::kUsPerMs;
 constexpr double kMaxSimLagUs = vision::kUsPerS;
+
+bool IsAllowedPoseTrust(std::string_view trust) noexcept {
+  return trust == "multi_tag" || trust == "single_tag_low_trust";
+}
 
 std::atomic<std::uint64_t> g_sim_temp_counter{0};
 
@@ -382,12 +403,15 @@ class TalosVisionTransport final : public vision::VisionTransportAdapter {
 
     const bool pose_valid =
         result.success && result.pose.valid &&
+        result.pose.tag_count > 0 &&
+        IsAllowedPoseTrust(result.pose_trust) &&
         std::isfinite(result.pose.pose_2d.x_m) &&
         std::isfinite(result.pose.pose_2d.y_m) &&
         std::isfinite(result.pose.pose_2d.yaw_rad) &&
-        std::isfinite(result.pose.x_std_m) &&
-        std::isfinite(result.pose.y_std_m) &&
-        std::isfinite(result.pose.yaw_std_rad);
+        std::isfinite(result.pose.x_std_m) && result.pose.x_std_m > 0.0 &&
+        std::isfinite(result.pose.y_std_m) && result.pose.y_std_m > 0.0 &&
+        std::isfinite(result.pose.yaw_std_rad) &&
+        result.pose.yaw_std_rad > 0.0;
 
     geometry::Pose2d p2{
         pose_valid ? result.pose.pose_2d.x_m : 0.0,
@@ -420,8 +444,12 @@ class TalosVisionTransport final : public vision::VisionTransportAdapter {
     tel.frames_captured = status.frames_captured;
     tel.frames_processed = status.frames_processed;
     tel.frames_dropped = status.frames_dropped;
-    tel.last_latency_us = static_cast<std::uint64_t>(
-        std::max<long long>(0LL, std::llround(status.latency_ms * vision::kUsPerMs)));
+    tel.last_latency_us =
+        std::isfinite(status.latency_ms)
+            ? static_cast<std::uint64_t>(std::llround(
+                  std::clamp(status.latency_ms, 0.0, kMaxTelemetryLatencyMs) *
+                  vision::kUsPerMs))
+            : 0ULL;
     tel.visible_tag_count = status.visible_tag_count;
     tel.controls_applied = status.controls_applied;
     if (base_cap_ns > 0) {
@@ -594,7 +622,7 @@ struct VisionServerNode::Impl {
           "with '/'");
     }
     const double imu_max_age_ms =
-        RequirePositive(node.param<double>("imu_max_age_ms", 200.0),
+        RequirePositive(node.param<double>("imu_max_age_ms", kDefaultImuMaxAgeMs),
                         "imu_max_age_ms");
 
     shared->use_imu_prior.store(use_imu_prior, std::memory_order_release);
@@ -606,7 +634,7 @@ struct VisionServerNode::Impl {
         node.param<double>("tag_size_m", vision::kFrcAprilTagSizeM),
         "tag_size_m");
     const double pixel_std_px = RequirePositive(
-        node.param<double>("pixel_std_px", 0.33), "pixel_std_px");
+        node.param<double>("pixel_std_px", kDefaultPixelStdPx), "pixel_std_px");
     const double floor_z_std_m = RequirePositive(
         node.param<double>("floor_z_std_m", vision::kDefaultFloorZStdM),
         "floor_z_std_m");
@@ -615,13 +643,14 @@ struct VisionServerNode::Impl {
                            vision::kDefaultFloorTiltStdRad),
         "floor_tilt_std_rad");
     // Declared for accuracy/vision.toml schema compatibility.
-    (void)RequirePositive(node.param<double>("huber_delta_px", 2.0),
+    (void)RequirePositive(node.param<double>("huber_delta_px", kDefaultHuberDeltaPx),
                           "huber_delta_px");
     const double min_xy_std_m = RequireNonNegative(
         node.param<double>("min_xy_std_m", vision::kDefaultMinXyStdM),
         "min_xy_std_m");
     const double min_yaw_std_rad = RequireNonNegative(
-        node.param<double>("min_yaw_std_rad", 0.035), "min_yaw_std_rad");
+        node.param<double>("min_yaw_std_rad", kDefaultMinYawStdRad),
+        "min_yaw_std_rad");
     const double max_reproj_error_px = RequirePositive(
         node.param<double>("max_reproj_error_px",
                            vision::kDefaultMaxReprojErrorPx),
@@ -630,7 +659,7 @@ struct VisionServerNode::Impl {
         node.param<double>("max_range_m", vision::kDefaultMaxTagRangeM),
         "max_range_m");
     const double default_fps =
-        RequirePositive(node.param<double>("fps", 30.0), "fps");
+        RequirePositive(node.param<double>("fps", kDefaultCameraFps), "fps");
     const double default_mount_angle_std_rad = RequireNonNegative(
         node.param<double>("mount_angle_std_rad",
                            vision::kDefaultMountAngleStdRad),
@@ -644,9 +673,9 @@ struct VisionServerNode::Impl {
     const double default_sim_lag_us = RequireNonNegative(
         node.param<double>("sim_timestamp_lag_us", 0.0), "sim_timestamp_lag_us");
     const double default_min_tag_px = RequirePositive(
-        node.param<double>("min_tag_px", 12.0), "min_tag_px");
+        node.param<double>("min_tag_px", kDefaultMinTagPx), "min_tag_px");
     const double default_facing_min = RequireNonNegative(
-        node.param<double>("facing_min", 0.2), "facing_min");
+        node.param<double>("facing_min", kDefaultFacingMinCos), "facing_min");
     const double default_pixel_noise_std = RequireNonNegative(
         node.param<double>("pixel_noise_std", 0.0), "pixel_noise_std");
     const double default_sensor_noise_std = RequireNonNegative(
@@ -655,28 +684,52 @@ struct VisionServerNode::Impl {
 
     vision::DetectorSettings base_det;
     base_det.backend = node.param<std::string>("detector.backend", "auto");
-    base_det.quad_decimate = static_cast<float>(std::clamp(
-        RequirePositive(node.param<double>("detector.decimate", 2.0),
-                        "detector.decimate"),
-        static_cast<double>(vision::kMinQuadDecimate),
-        static_cast<double>(vision::kMaxQuadDecimate)));
-    base_det.cpu_threads = static_cast<int>(std::clamp<std::int64_t>(
-        node.param<std::int64_t>("detector.threads", 1),
-        vision::kMinCpuThreads, vision::kMaxCpuThreads));
-    base_det.quad_sigma = static_cast<float>(std::clamp(
-        RequireNonNegative(node.param<double>("detector.sigma", 0.0),
-                           "detector.sigma"),
-        static_cast<double>(vision::kMinQuadSigma),
-        static_cast<double>(vision::kMaxQuadSigma)));
+    if (base_det.backend != "auto" && base_det.backend != "cpu" &&
+        base_det.backend != "metal") {
+      throw std::invalid_argument(
+          "vision: detector.backend must be one of auto, cpu, metal");
+    }
+    const double raw_decimate = RequirePositive(
+        node.param<double>("detector.decimate", 2.0), "detector.decimate");
+    if (raw_decimate < static_cast<double>(vision::kMinQuadDecimate) ||
+        raw_decimate > static_cast<double>(vision::kMaxQuadDecimate)) {
+      throw std::invalid_argument(
+          "vision: detector.decimate out of valid range");
+    }
+    base_det.quad_decimate = static_cast<float>(raw_decimate);
+    const std::int64_t raw_threads =
+        node.param<std::int64_t>("detector.threads", 1);
+    if (raw_threads < vision::kMinCpuThreads ||
+        raw_threads > vision::kMaxCpuThreads) {
+      throw std::invalid_argument(
+          "vision: detector.threads out of valid range");
+    }
+    base_det.cpu_threads = static_cast<int>(raw_threads);
+    const double raw_sigma = RequireNonNegative(
+        node.param<double>("detector.sigma", 0.0), "detector.sigma");
+    if (raw_sigma > static_cast<double>(vision::kMaxQuadSigma)) {
+      throw std::invalid_argument(
+          "vision: detector.sigma out of valid range");
+    }
+    base_det.quad_sigma = static_cast<float>(raw_sigma);
     base_det.refine_edges = node.param<bool>("detector.refine_edges", true);
-    base_det.max_hamming = static_cast<int>(std::clamp<std::int64_t>(
-        node.param<std::int64_t>("detector.hamming_threshold", 1),
-        vision::kMinHamming, vision::kMaxHamming));
-    base_det.min_decision_margin = std::clamp(
-        RequireNonNegative(
-            node.param<double>("detector.min_decision_margin", 30.0),
-            "detector.min_decision_margin"),
-        vision::kMinDecisionMargin, vision::kMaxDecisionMargin);
+    const std::int64_t raw_hamming =
+        node.param<std::int64_t>("detector.hamming_threshold", 1);
+    if (raw_hamming < vision::kMinHamming ||
+        raw_hamming > vision::kMaxHamming) {
+      throw std::invalid_argument(
+          "vision: detector.hamming_threshold out of valid range");
+    }
+    base_det.max_hamming = static_cast<int>(raw_hamming);
+    const double raw_margin = RequireNonNegative(
+        node.param<double>("detector.min_decision_margin",
+                           kDefaultMinDecisionMargin),
+        "detector.min_decision_margin");
+    if (raw_margin > vision::kMaxDecisionMargin) {
+      throw std::invalid_argument(
+          "vision: detector.min_decision_margin out of valid range");
+    }
+    base_det.min_decision_margin = raw_margin;
 
     // 2. Parse per-camera [cameras.<name>] tables.
     std::vector<vision::server::SeededCameraConfig> seeded;
@@ -708,7 +761,8 @@ struct VisionServerNode::Impl {
           node.param<std::int64_t>(p + "width", vision::kDefaultCameraWidthPx);
       const std::int64_t height =
           node.param<std::int64_t>(p + "height", vision::kDefaultCameraHeightPx);
-      if (width < 160 || width > 4096 || height < 120 || height > 2160) {
+      if (width < kMinCameraWidthPx || width > kMaxCameraWidthPx ||
+          height < kMinCameraHeightPx || height > kMaxCameraHeightPx) {
         throw std::invalid_argument("vision: " + p +
                                     "width/height out of valid range");
       }
@@ -759,9 +813,18 @@ struct VisionServerNode::Impl {
       const double cam_min_tag_px = RequirePositive(
           node.param<double>(p + "min_tag_px", default_min_tag_px),
           p + "min_tag_px");
+      if (cam_min_tag_px < static_cast<double>(vision::kMinTagPx) ||
+          cam_min_tag_px > static_cast<double>(vision::kMaxTagPx)) {
+        throw std::invalid_argument("vision: " + p +
+                                    "min_tag_px out of valid range");
+      }
       const double cam_facing_min = RequireNonNegative(
           node.param<double>(p + "facing_min", default_facing_min),
           p + "facing_min");
+      if (cam_facing_min > 1.0) {
+        throw std::invalid_argument("vision: " + p +
+                                    "facing_min must be in [0, 1]");
+      }
       const double cam_pixel_noise_std = RequireNonNegative(
           node.param<double>(p + "pixel_noise_std", default_pixel_noise_std),
           p + "pixel_noise_std");
@@ -770,7 +833,7 @@ struct VisionServerNode::Impl {
                              default_sensor_noise_std),
           p + "sensor_noise_std_gray");
       const std::int64_t rng_seed = node.param<std::int64_t>(
-          p + "rng_seed", 1000 + static_cast<std::int64_t>(i));
+          p + "rng_seed", kDefaultRngSeedBase + static_cast<std::int64_t>(i));
 
       // Always read sim_mount_error_* so `--describe` accepts accuracy overrides.
       const double err_x = RequireFinite(
@@ -999,12 +1062,19 @@ struct VisionServerNode::Impl {
         vision::server::SimTruthSample sample;
         const std::uint32_t cam_id =
             talos::hardware::sim::VisionCameraId(cam_name);
+        const std::int64_t wall_now = vision::steady_now_ns();
         std::lock_guard lk(st->sim_mu);
-        if (!st->has_sim_pose) return sample;
+        if (!st->has_sim_pose || wall_now < st->latest_sim_pose_wall_ns ||
+            (wall_now - st->latest_sim_pose_wall_ns) >
+                kSimTruthFreshnessWallNs) {
+          return sample;
+        }
         sample.active = true;
         sample.robot_pose = st->latest_sim_pose;
         sample.truth_time_ns = st->latest_sim_pose_sample_ns;
-        if (st->has_sim_visibility) {
+        if (st->has_sim_visibility && wall_now >= st->latest_sim_vis_wall_ns &&
+            (wall_now - st->latest_sim_vis_wall_ns) <=
+                kSimTruthFreshnessWallNs) {
           if (auto vit = st->visible_mask_by_cam_id.find(cam_id);
               vit != st->visible_mask_by_cam_id.end()) {
             sample.occlusion_active = true;
@@ -1057,8 +1127,13 @@ struct VisionServerNode::Impl {
           odom.sample_time_ns() > 0
               ? static_cast<std::int64_t>(odom.sample_time_ns())
               : static_cast<std::int64_t>(now_ns);
+      const double omega_rad_s =
+          std::isfinite(odom.velocity().omega_radps())
+              ? odom.velocity().omega_radps()
+              : 0.0;
       std::lock_guard lk(shared->imu_mu);
-      shared->gyro_history.AddSample(sample_ns, odom.pose().yaw_rad());
+      shared->gyro_history.AddSample(sample_ns, odom.pose().yaw_rad(),
+                                     omega_rad_s);
     }
 
     // 2. Drain --sim ground truth (/sim/state/chassis preferred, /sim/state
@@ -1150,8 +1225,7 @@ struct VisionServerNode::Impl {
       const bool periodic_due =
           (last_status_publish_ns == 0) ||
           (now_ns >= last_status_publish_ns &&
-           (now_ns - last_status_publish_ns) >=
-               static_cast<std::uint64_t>(50LL * vision::kNsPerMs));
+           (now_ns - last_status_publish_ns) >= kStatusPublishIntervalNs);
       if (shared->telemetry_dirty || periodic_due) {
         shared->telemetry_dirty = false;
         emit_status = true;

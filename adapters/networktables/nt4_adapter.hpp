@@ -22,9 +22,10 @@
 
 namespace vision::nt4 {
 
-// Default NetworkTables adapter reconnect and RTT clock-sync intervals.
+// Default NetworkTables adapter reconnect, RTT clock-sync, and socket send timeouts.
 inline constexpr int kDefaultReconnectIntervalMs = 1000;
 inline constexpr int kDefaultRttSyncIntervalMs = 1500;
+inline constexpr int kDefaultSocketSendTimeoutMs = 1000;
 // Maximum reassembled inbound WebSocket message payload (1 MiB). Real NT4
 // server announce/gyro frames are < 1 KiB; this cap bounds memory against
 // runaway or malicious fragmented streams while leaving > 100x headroom.
@@ -205,9 +206,15 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
   bool ProcessRxFrames(int& sock, std::vector<uint8_t>& rx_buf);
   void DisconnectSocket(int& sock, bool send_graceful_unpublish = false,
                         bool clear_topics = false);
-  bool SendAll(int sock, const uint8_t* data, size_t len);
-  bool SendText(int sock, const std::string& json_text);
-  bool SendBinary(int sock, const std::vector<uint8_t>& mp_bytes);
+  bool SendAll(int sock, const uint8_t* data, size_t len,
+               int timeout_ms = kDefaultSocketSendTimeoutMs,
+               bool allow_when_stopping = false);
+  bool SendText(int sock, const std::string& json_text,
+                int timeout_ms = kDefaultSocketSendTimeoutMs,
+                bool allow_when_stopping = false);
+  bool SendBinary(int sock, const std::vector<uint8_t>& mp_bytes,
+                  int timeout_ms = kDefaultSocketSendTimeoutMs,
+                  bool allow_when_stopping = false);
   void HandleIncomingText(const std::string& text);
   void HandleIncomingBinary(const std::vector<uint8_t>& payload);
   int32_t EnsureTopicLocked(const std::string& name, const std::string& type,
@@ -243,6 +250,7 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
     int64_t rtt_us{0};
   };
   std::deque<RttSample> rtt_offsets_;
+  std::deque<int64_t> pending_rtt_pings_;
   int64_t last_rtt_rx_ns_{0};
 
   // Deduplication and monotonic wire-timestamp tracking for PublishFusedPose

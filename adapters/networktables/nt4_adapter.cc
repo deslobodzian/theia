@@ -26,6 +26,8 @@ namespace {
 
 constexpr int kMaxPendingFrames = 512;
 constexpr size_t kRttMedianWindow = 5;
+constexpr size_t kMaxPendingRttPings = 16;
+constexpr size_t kMaxTrackedSubTopics = 4096;
 // Dead-peer watchdog: disconnect if no RTT reply arrives within 4 s.
 constexpr int64_t kDeadPeerRttTimeoutNs = 4LL * kNsPerS;
 // Raw JSON debug topic throttle (<= 1 Hz per camera).
@@ -44,7 +46,8 @@ constexpr int64_t kSourceStatusReassertIntervalNs = 250LL * kNsPerMs;
 // TCP connect, socket I/O, reconnect backoff, and RTT sync timing bounds.
 constexpr int kConnectTimeoutMs = 400;
 constexpr int kConnectPollSliceMs = 50;
-constexpr int kSocketIoTimeoutS = 1;
+constexpr int kHttpHandshakeTimeoutMs = 1000;
+constexpr int kDisconnectSendTimeoutMs = 100;
 constexpr int kDefaultReconnectSleepFallbackMs = 500;
 constexpr int kMinReconnectIntervalMs = 50;
 constexpr int kMaxReconnectIntervalMs = 5000;
@@ -359,6 +362,15 @@ bool IsAllowedPoseTrust(std::string_view trust) noexcept {
   return trust == "multi_tag" || trust == "single_tag_low_trust";
 }
 
+bool IsFinitePose2d(const Pose2d& p) noexcept {
+  return std::isfinite(p.x_m) && std::isfinite(p.y_m) &&
+         std::isfinite(p.yaw_rad);
+}
+
+double SanitizeFiniteDouble(double v, double fallback = 0.0) noexcept {
+  return std::isfinite(v) ? v : fallback;
+}
+
 bool IsFiniteValidObservation(const Pose3d& pose, double std_x_m,
                               double std_y_m, double std_yaw_rad,
                               double ambiguity, int32_t tag_count) noexcept {
@@ -475,6 +487,7 @@ void NetworkTablesAdapter::Reconfigure(NetworkTablesConfig config) {
     pending_tx_.clear();
     pending_text_tx_.clear();
     rtt_offsets_.clear();
+    pending_rtt_pings_.clear();
     last_fused_ts_ns_ = 0;
     last_fused_wire_ts_us_ = 0;
     last_hb_wire_ts_us_ = 0;
@@ -528,7 +541,16 @@ int64_t NetworkTablesAdapter::last_publish_age_ms() const noexcept {
 }
 
 int64_t NetworkTablesAdapter::HostNsToServerUs(int64_t host_ns) const noexcept {
-  return (host_ns / kNsPerUs) + server_offset_us_.load(std::memory_order_relaxed);
+  const __int128 sum =
+      static_cast<__int128>(host_ns / kNsPerUs) +
+      static_cast<__int128>(server_offset_us_.load(std::memory_order_relaxed));
+  if (sum > std::numeric_limits<int64_t>::max()) {
+    return std::numeric_limits<int64_t>::max();
+  }
+  if (sum < std::numeric_limits<int64_t>::min()) {
+    return std::numeric_limits<int64_t>::min();
+  }
+  return static_cast<int64_t>(sum);
 }
 
 int64_t NetworkTablesAdapter::ServerUsToHostNs(
@@ -536,14 +558,22 @@ int64_t NetworkTablesAdapter::ServerUsToHostNs(
   if (!has_rtt_sync_.load(std::memory_order_acquire) || server_us <= 0) {
     return fallback_rx_ns;
   }
-  const int64_t est_ns =
-      (server_us - server_offset_us_.load(std::memory_order_relaxed)) * kNsPerUs;
+  const __int128 est_ns_128 =
+      (static_cast<__int128>(server_us) -
+       static_cast<__int128>(
+           server_offset_us_.load(std::memory_order_relaxed))) *
+      static_cast<__int128>(kNsPerUs);
+  const __int128 diff_ns_128 =
+      est_ns_128 - static_cast<__int128>(fallback_rx_ns);
   // Sanity-clamp within +/- 1 second of actual receive timestamp so a bogus
-  // remote clock value can never poison GyroHistory interpolation.
-  if (std::abs(est_ns - fallback_rx_ns) > kMaxRemoteClockSkewNs) {
+  // remote clock value can never poison GyroHistory interpolation or overflow.
+  if (diff_ns_128 > static_cast<__int128>(kMaxRemoteClockSkewNs) ||
+      diff_ns_128 < -static_cast<__int128>(kMaxRemoteClockSkewNs) ||
+      est_ns_128 > std::numeric_limits<int64_t>::max() ||
+      est_ns_128 < std::numeric_limits<int64_t>::min()) {
     return fallback_rx_ns;
   }
-  return est_ns;
+  return static_cast<int64_t>(est_ns_128);
 }
 
 int32_t NetworkTablesAdapter::EnsureTopicLocked(const std::string& name,
@@ -964,6 +994,7 @@ void NetworkTablesAdapter::PublishFrame(const FrameResult& result,
   const bool pose_usable =
       config_.layout_valid && !extrinsics_invalid && result.success &&
       result.pose.valid && IsAllowedPoseTrust(result.pose_trust) &&
+      IsFinitePose2d(result.pose.pose_2d) &&
       IsFiniteValidObservation(result.pose.pose_3d, result.pose.x_std_m,
                                result.pose.y_std_m, result.pose.yaw_std_rad,
                                result.pose.ambiguity_ratio,
@@ -1015,10 +1046,10 @@ void NetworkTablesAdapter::PublishFrame(const FrameResult& result,
       cam_healthy});
   batch.push_back(Nt4BinaryFrame{
       uid_fps, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kDouble),
-      status.fps});
+      SanitizeFiniteDouble(status.fps)});
   batch.push_back(Nt4BinaryFrame{
       uid_lat, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kDouble),
-      status.latency_ms});
+      SanitizeFiniteDouble(status.latency_ms)});
   batch.push_back(Nt4BinaryFrame{
       uid_tags, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kIntArray),
       std::move(valid_ids)});
@@ -1045,7 +1076,7 @@ void NetworkTablesAdapter::PublishFrame(const FrameResult& result,
                             result.pose.yaw_std_rad}});
     batch.push_back(Nt4BinaryFrame{
         uid_rms, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kDouble),
-        result.pose.reproj_rms_px});
+        SanitizeFiniteDouble(result.pose.reproj_rms_px)});
     batch.push_back(Nt4BinaryFrame{
         uid_amb, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kDouble),
         result.pose.ambiguity_ratio});
@@ -1103,6 +1134,7 @@ void NetworkTablesAdapter::PublishFusedPose(const FusedPoseUpdate& fused) {
   const int64_t now_srv_us = HostNsToServerUs(now_ns);
   const bool fused_valid =
       config_.layout_valid && fused.valid &&
+      IsFinitePose2d(fused.pose_2d) &&
       IsFiniteValidObservation(fused.pose_3d, fused.x_std_m, fused.y_std_m,
                                fused.yaw_std_rad, fused.ambiguity,
                                fused.tag_count);
@@ -1206,10 +1238,10 @@ void NetworkTablesAdapter::PublishFusedPose(const FusedPoseUpdate& fused) {
       fused.contributing_cameras});
   batch.push_back(Nt4BinaryFrame{
       uid_disagree_m, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kDouble),
-      fused.max_disagreement_m});
+      SanitizeFiniteDouble(fused.max_disagreement_m)});
   batch.push_back(Nt4BinaryFrame{
       uid_disagree_deg, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kDouble),
-      fused.max_disagreement_deg});
+      SanitizeFiniteDouble(fused.max_disagreement_deg)});
   batch.push_back(Nt4BinaryFrame{
       uid_disagree_alert, wire_ts_us, static_cast<int32_t>(Nt4TypeId::kBoolean),
       fused.disagreement_alert});
@@ -1277,9 +1309,18 @@ vision::FmsState NetworkTablesAdapter::LatestFmsState() const {
   return fms_state_;
 }
 
-bool NetworkTablesAdapter::SendAll(int sock, const uint8_t* data, size_t len) {
+bool NetworkTablesAdapter::SendAll(int sock, const uint8_t* data, size_t len,
+                                   int timeout_ms, bool allow_when_stopping) {
+  const auto deadline =
+      std::chrono::steady_clock::now() +
+      std::chrono::milliseconds(std::max(1, timeout_ms));
   size_t sent = 0;
   while (sent < len) {
+    if (!allow_when_stopping &&
+        (!running_.load(std::memory_order_acquire) ||
+         reconnect_requested_.load(std::memory_order_acquire))) {
+      return false;
+    }
     const ssize_t n = ::send(sock, data + sent, len - sent,
 #ifdef MSG_NOSIGNAL
                              MSG_NOSIGNAL
@@ -1292,23 +1333,43 @@ bool NetworkTablesAdapter::SendAll(int sock, const uint8_t* data, size_t len) {
       continue;
     }
     if (n < 0 && errno == EINTR) continue;
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) return false;
+      const int rem_ms = static_cast<int>(
+          std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+              .count());
+      const int wait_ms = std::clamp(rem_ms, 1, kConnectPollSliceMs);
+      pollfd pfd{.fd = sock, .events = POLLOUT, .revents = 0};
+      const int pr = ::poll(&pfd, 1, wait_ms);
+      if (pr < 0 && errno != EINTR) return false;
+      if (pr > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+        return false;
+      }
+      continue;
+    }
     return false;
   }
   return true;
 }
 
-bool NetworkTablesAdapter::SendText(int sock, const std::string& json_text) {
+bool NetworkTablesAdapter::SendText(int sock, const std::string& json_text,
+                                    int timeout_ms, bool allow_when_stopping) {
   auto frame = EncodeWsFrame(
       WsOpcode::kText, reinterpret_cast<const uint8_t*>(json_text.data()),
       json_text.size(), /*masked=*/true);
-  return SendAll(sock, frame.data(), frame.size());
+  return SendAll(sock, frame.data(), frame.size(), timeout_ms,
+                 allow_when_stopping);
 }
 
 bool NetworkTablesAdapter::SendBinary(int sock,
-                                      const std::vector<uint8_t>& mp_bytes) {
+                                      const std::vector<uint8_t>& mp_bytes,
+                                      int timeout_ms,
+                                      bool allow_when_stopping) {
   auto frame = EncodeWsFrame(WsOpcode::kBinary, mp_bytes.data(),
                              mp_bytes.size(), /*masked=*/true);
-  return SendAll(sock, frame.data(), frame.size());
+  return SendAll(sock, frame.data(), frame.size(), timeout_ms,
+                 allow_when_stopping);
 }
 
 bool NetworkTablesAdapter::PublishWpilibSchemas(int sock) {
@@ -1368,9 +1429,18 @@ bool NetworkTablesAdapter::ConnectOnce(int& sock_out,
   addrinfo hints{};
   hints.ai_family = AF_UNSPEC;
   hints.ai_socktype = SOCK_STREAM;
+  hints.ai_flags = AI_NUMERICHOST;
   addrinfo* res = nullptr;
-  if (::getaddrinfo(host.c_str(), port_str.c_str(), &hints, &res) != 0 ||
-      !res) {
+  int gai_rc = ::getaddrinfo(host.c_str(), port_str.c_str(), &hints, &res);
+  if (gai_rc != 0 || !res) {
+    if (res) {
+      ::freeaddrinfo(res);
+      res = nullptr;
+    }
+    hints.ai_flags = 0;
+    gai_rc = ::getaddrinfo(host.c_str(), port_str.c_str(), &hints, &res);
+  }
+  if (gai_rc != 0 || !res) {
     last_connect_errno_.store(0, std::memory_order_release);
     return false;
   }
@@ -1383,6 +1453,8 @@ bool NetworkTablesAdapter::ConnectOnce(int& sock_out,
       if (last_err == 0) last_err = errno;
       continue;
     }
+    const int fd_flags = ::fcntl(sock, F_GETFD, 0);
+    if (fd_flags >= 0) ::fcntl(sock, F_SETFD, fd_flags | FD_CLOEXEC);
     int one = 1;
     ::setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 #ifdef SO_NOSIGPIPE
@@ -1395,13 +1467,21 @@ bool NetworkTablesAdapter::ConnectOnce(int& sock_out,
     if (rc < 0) {
       const int connect_err = errno;
       if (connect_err == EINPROGRESS) {
-        int waited_ms = 0;
+        const auto connect_deadline =
+            std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(kConnectTimeoutMs);
         bool timed_out = true;
-        while (waited_ms < kConnectTimeoutMs &&
-               running_.load(std::memory_order_acquire) &&
+        while (running_.load(std::memory_order_acquire) &&
                !reconnect_requested_.load(std::memory_order_acquire)) {
+          const auto now = std::chrono::steady_clock::now();
+          if (now >= connect_deadline) break;
+          const int rem_ms = static_cast<int>(
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  connect_deadline - now)
+                  .count());
+          const int wait_ms = std::clamp(rem_ms, 1, kConnectPollSliceMs);
           pollfd pfd{.fd = sock, .events = POLLOUT, .revents = 0};
-          const int pr = ::poll(&pfd, 1, kConnectPollSliceMs);
+          const int pr = ::poll(&pfd, 1, wait_ms);
           if (pr > 0) {
             timed_out = false;
             int so_err = 0;
@@ -1422,7 +1502,6 @@ bool NetworkTablesAdapter::ConnectOnce(int& sock_out,
             last_err = errno;
             break;
           }
-          waited_ms += kConnectPollSliceMs;
         }
         if (!connected_ok && timed_out &&
             running_.load(std::memory_order_acquire) &&
@@ -1435,10 +1514,8 @@ bool NetworkTablesAdapter::ConnectOnce(int& sock_out,
     }
     if (connected_ok) {
       last_connect_errno_.store(0, std::memory_order_release);
-      if (flags >= 0) ::fcntl(sock, F_SETFL, flags);
-      timeval tv{.tv_sec = kSocketIoTimeoutS, .tv_usec = 0};
-      ::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-      ::setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+      // Keep socket O_NONBLOCK so SendAll, HTTP handshake, and IoLoop never
+      // stall shutdown/reconnect on a wedged peer.
       break;
     }
     ::close(sock);
@@ -1476,10 +1553,36 @@ bool NetworkTablesAdapter::ConnectOnce(int& sock_out,
   std::string resp;
   char buf[kHttpHandshakeReadChunkBytes];
   size_t hdr_end = std::string::npos;
+  const auto hs_deadline =
+      std::chrono::steady_clock::now() +
+      std::chrono::milliseconds(kHttpHandshakeTimeoutMs);
   while (hdr_end == std::string::npos &&
          resp.size() < kMaxHttpHandshakeHeaderBytes) {
+    if (!running_.load(std::memory_order_acquire) ||
+        reconnect_requested_.load(std::memory_order_acquire)) {
+      ::close(sock);
+      return false;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= hs_deadline) {
+      ::close(sock);
+      return false;
+    }
+    const int rem_ms = static_cast<int>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(hs_deadline - now)
+            .count());
+    pollfd pfd{.fd = sock, .events = POLLIN, .revents = 0};
+    const int pr = ::poll(&pfd, 1, std::clamp(rem_ms, 1, kConnectPollSliceMs));
+    if (pr == 0) continue;
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      ::close(sock);
+      return false;
+    }
     const ssize_t n = ::recv(sock, buf, sizeof(buf), 0);
-    if (n < 0 && errno == EINTR) continue;
+    if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+      continue;
+    }
     if (n <= 0) {
       ::close(sock);
       return false;
@@ -1634,10 +1737,12 @@ void NetworkTablesAdapter::DisconnectSocket(int& sock,
         }
       }
       if (!unpubs.empty()) {
-        SendText(sock, unpubs.dump());
+        SendText(sock, unpubs.dump(), kDisconnectSendTimeoutMs,
+                 /*allow_when_stopping=*/true);
       }
       auto close_f = EncodeWsFrame(WsOpcode::kClose, nullptr, 0, /*masked=*/true);
-      SendAll(sock, close_f.data(), close_f.size());
+      SendAll(sock, close_f.data(), close_f.size(), kDisconnectSendTimeoutMs,
+              /*allow_when_stopping=*/true);
     }
     ::close(sock);
     sock = -1;
@@ -1656,6 +1761,7 @@ void NetworkTablesAdapter::DisconnectSocket(int& sock,
     }
   }
   rtt_offsets_.clear();
+  pending_rtt_pings_.clear();
   sub_topic_id_to_name_.clear();
   sub_topic_id_to_type_.clear();
   last_camera_wire_ts_us_.clear();
@@ -1671,29 +1777,67 @@ void NetworkTablesAdapter::DisconnectSocket(int& sock,
 }
 
 void NetworkTablesAdapter::HandleIncomingText(const std::string& text) {
+  nlohmann::json arr;
   try {
-    auto arr = nlohmann::json::parse(text);
-    if (!arr.is_array()) return;
-    std::lock_guard lock(mutex_);
-    for (const auto& item : arr) {
-      if (!item.is_object()) continue;
-      const auto method = item.value("method", std::string());
-      if (method == "announce" && item.contains("params")) {
-        const auto& p = item["params"];
-        const int64_t id = p.value("id", -1LL);
-        const std::string name = p.value("name", std::string());
-        const std::string type = p.value("type", std::string());
-        if (id >= 0 && !name.empty()) {
-          sub_topic_id_to_name_[id] = name;
-          sub_topic_id_to_type_[id] = type;
-        }
-      } else if (method == "unannounce" && item.contains("params")) {
-        const int64_t id = item["params"].value("id", -1LL);
-        sub_topic_id_to_name_.erase(id);
-        sub_topic_id_to_type_.erase(id);
-      }
-    }
+    arr = nlohmann::json::parse(text);
   } catch (...) {
+    return;
+  }
+  if (!arr.is_array()) return;
+  std::lock_guard lock(mutex_);
+  for (const auto& item : arr) {
+    if (!item.is_object()) continue;
+    const auto m_it = item.find("method");
+    if (m_it == item.end() || !m_it->is_string()) continue;
+    const std::string& method = m_it->get_ref<const std::string&>();
+    const auto p_it = item.find("params");
+    if (p_it == item.end() || !p_it->is_object()) continue;
+    const auto& p = *p_it;
+    if (method == "announce") {
+      const auto id_it = p.find("id");
+      const auto name_it = p.find("name");
+      if (id_it == p.end() || !id_it->is_number_integer() ||
+          name_it == p.end() || !name_it->is_string()) {
+        continue;
+      }
+      const int64_t id = id_it->get<int64_t>();
+      const std::string& name = name_it->get_ref<const std::string&>();
+      if (id < 0 || name.empty()) continue;
+      if (sub_topic_id_to_name_.find(id) == sub_topic_id_to_name_.end() &&
+          sub_topic_id_to_name_.size() >= kMaxTrackedSubTopics) {
+        continue;
+      }
+      std::string type;
+      if (const auto t_it = p.find("type");
+          t_it != p.end() && t_it->is_string()) {
+        type = t_it->get_ref<const std::string&>();
+      }
+      sub_topic_id_to_name_[id] = name;
+      sub_topic_id_to_type_[id] = std::move(type);
+    } else if (method == "unannounce") {
+      const auto id_it = p.find("id");
+      if (id_it == p.end() || !id_it->is_number_integer()) continue;
+      const int64_t id = id_it->get<int64_t>();
+      if (const auto nit = sub_topic_id_to_name_.find(id);
+          nit != sub_topic_id_to_name_.end()) {
+        if (nit->second == kFmsControlDataTopic) {
+          fms_state_.control_word = 0;
+          fms_state_.connected = false;
+        } else if (nit->second == kFmsEventNameTopic) {
+          fms_state_.event_name.clear();
+        } else if (nit->second == kFmsMatchTypeTopic) {
+          fms_state_.match_type = 0;
+        } else if (nit->second == kFmsMatchNumberTopic) {
+          fms_state_.match_number = 0;
+        } else if (nit->second == kFmsReplayNumberTopic) {
+          fms_state_.replay_number = 0;
+        } else if (nit->second == kFmsIsRedAllianceTopic) {
+          fms_state_.is_red_alliance = false;
+        }
+        sub_topic_id_to_name_.erase(nit);
+      }
+      sub_topic_id_to_type_.erase(id);
+    }
   }
 }
 
@@ -1730,9 +1874,25 @@ void NetworkTablesAdapter::HandleIncomingBinary(
       if (f.timestamp_us <= 0 || client_tx_us <= 0 || rx_us < client_tx_us) {
         continue;
       }
+      const auto ping_it = std::find(pending_rtt_pings_.begin(),
+                                     pending_rtt_pings_.end(), client_tx_us);
+      if (ping_it == pending_rtt_pings_.end()) {
+        continue;
+      }
+      pending_rtt_pings_.erase(ping_it);
       const int64_t rtt_us = rx_us - client_tx_us;
-      const int64_t sample_offset =
-          f.timestamp_us - (client_tx_us + rtt_us / 2);
+      if (rtt_us > kDeadPeerRttTimeoutNs / kNsPerUs) {
+        continue;
+      }
+      const __int128 offset_128 =
+          static_cast<__int128>(f.timestamp_us) -
+          (static_cast<__int128>(client_tx_us) +
+           static_cast<__int128>(rtt_us / 2));
+      if (offset_128 < std::numeric_limits<int64_t>::min() ||
+          offset_128 > std::numeric_limits<int64_t>::max()) {
+        continue;
+      }
+      const int64_t sample_offset = static_cast<int64_t>(offset_128);
 
       rtt_offsets_.push_back(RttSample{sample_offset, rtt_us});
       while (rtt_offsets_.size() > kRttMedianWindow) {
@@ -1868,14 +2028,24 @@ void NetworkTablesAdapter::HandleIncomingBinary(
     if (!imu_prior_allowed) continue;
 
     std::optional<double> yaw_opt;
+    std::string_view gyro_topic_type;
+    if (const auto tit = sub_topic_id_to_type_.find(f.topic_id);
+        tit != sub_topic_id_to_type_.end()) {
+      gyro_topic_type = tit->second;
+    }
     if (it->second == gyro_double_topic) {
-      if (std::holds_alternative<double>(f.value)) {
-        yaw_opt = std::get<double>(f.value);
-      } else if (std::holds_alternative<float>(f.value)) {
-        yaw_opt = static_cast<double>(std::get<float>(f.value));
+      if (gyro_topic_type.empty() || gyro_topic_type == "double" ||
+          gyro_topic_type == "float") {
+        if (std::holds_alternative<double>(f.value)) {
+          yaw_opt = std::get<double>(f.value);
+        } else if (std::holds_alternative<float>(f.value)) {
+          yaw_opt = static_cast<double>(std::get<float>(f.value));
+        }
       }
     } else if (it->second == gyro_rot2d_topic) {
-      if (std::holds_alternative<std::vector<uint8_t>>(f.value)) {
+      if ((gyro_topic_type.empty() || gyro_topic_type == "raw" ||
+           gyro_topic_type == "struct:Rotation2d") &&
+          std::holds_alternative<std::vector<uint8_t>>(f.value)) {
         const auto& raw = std::get<std::vector<uint8_t>>(f.value);
         yaw_opt = DecodeWpilibRotation2dStruct(raw.data(), raw.size());
       }
@@ -1963,6 +2133,7 @@ void NetworkTablesAdapter::IoLoop() {
       {
         std::lock_guard lock(mutex_);
         rtt_offsets_.clear();
+        pending_rtt_pings_.clear();
         last_rtt_rx_ns_ = connect_ns;
         last_camera_wire_ts_us_.clear();
         has_published_fused_since_connect_ = false;
@@ -2175,6 +2346,13 @@ void NetworkTablesAdapter::IoLoop() {
         DisconnectSocket(sock);
         continue;
       }
+      {
+        std::lock_guard lock(mutex_);
+        pending_rtt_pings_.push_back(now_us);
+        while (pending_rtt_pings_.size() > kMaxPendingRttPings) {
+          pending_rtt_pings_.pop_front();
+        }
+      }
       last_rtt_ping_ns = connect_ns;
 
       // Process any WebSocket frames that arrived coalesced with HTTP 101
@@ -2260,12 +2438,19 @@ void NetworkTablesAdapter::IoLoop() {
     }
     if (now_ns - last_rtt_ping_ns >=
         static_cast<int64_t>(rtt_interval_ms) * kNsPerMs) {
+      const int64_t ping_tx_us = now_ns / kNsPerUs;
       Nt4BinaryFrame ping{kNt4RttSyncTopicId, 0,
-                          static_cast<int32_t>(Nt4TypeId::kInt),
-                          now_ns / kNsPerUs};
+                          static_cast<int32_t>(Nt4TypeId::kInt), ping_tx_us};
       if (!SendBinary(sock, EncodeNt4DataFrame(ping))) {
         DisconnectSocket(sock);
         continue;
+      }
+      {
+        std::lock_guard lock(mutex_);
+        pending_rtt_pings_.push_back(ping_tx_us);
+        while (pending_rtt_pings_.size() > kMaxPendingRttPings) {
+          pending_rtt_pings_.pop_front();
+        }
       }
       last_rtt_ping_ns = now_ns;
     }

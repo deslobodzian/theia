@@ -1030,6 +1030,12 @@ struct CameraNode::Impl {
 
   void Shutdown() {
     stopping_.store(true, std::memory_order_seq_cst);
+    {
+      std::lock_guard lock(runner_mu_);
+      if (runner_) {
+        runner_->RequestStop();
+      }
+    }
     live_wake_seq_.fetch_add(1, std::memory_order_seq_cst);
     live_wake_seq_.notify_one();
     sim_wake_seq_.fetch_add(1, std::memory_order_seq_cst);

@@ -19,6 +19,10 @@ inline constexpr uint16_t kDefaultNt4Port = 5810;
 inline constexpr int64_t kNt4RttSyncTopicId = -1;
 // NT4.1 MessagePack binary data frame arity: [topic_id, timestamp_us, type_id, value].
 inline constexpr size_t kNt4DataFrameElements = 4;
+// Upper bounds on decoded MessagePack arrays and frames per WebSocket message
+// so malformed or hostile streams cannot trigger unbounded memory growth.
+inline constexpr size_t kMaxNt4ArrayElements = 4096;
+inline constexpr size_t kMaxNt4FramesPerMessage = 4096;
 
 // WPILib NetworkTables 4.1 binary data type IDs.
 enum class Nt4TypeId : int32_t {

@@ -964,6 +964,26 @@ TEST(TheiaLibTest, RefreshHeartbeatLayoutHashNormalizationAnd3dZStdDevs) {
   ASSERT_EQ(est3d.measurements.size(), 2u);
   // max(0.20, 2.5 * 0.12=0.30) == 0.30.
   EXPECT_DOUBLE_EQ(est3d.measurements[1].stddevs[2], 0.30);
+
+  // Negative now_ns fails closed without signed subtraction overflow.
+  const auto neg_ns = wpi::units::nanosecond_t{-5'000'000'000.0};
+  EXPECT_FALSE(vision.IsHeartbeatAlive(neg_ns));
+  VisionObservation obs3 = MakeValidObs(std::numeric_limits<int64_t>::max(),
+                                        3.2, 4.1, 0.05);
+  PushFusedObs(st, obs3);
+  EXPECT_TRUE(vision.PollEstimates(wpi::math::Rotation2d{0.0}, neg_ns).empty());
+  auto cam = vision.GetCamera("cam0");
+  st->bools["/vision/cam0/healthy"] = true;
+  st->raw_latest["/vision/cam0/observation"] = PackWireViaServerCodec(obs2);
+  EXPECT_FALSE(cam.LatestValidObservation(neg_ns).has_value());
+
+  // PoseEstimate::StdDevs3d(scale, min) rejects non-finite / non-positive overrides.
+  PoseEstimate est_probe;
+  est_probe.std_devs = {0.05, 0.08, 0.02};
+  const auto safe3d = est_probe.StdDevs3d(
+      std::numeric_limits<double>::quiet_NaN(), -1.0);
+  EXPECT_TRUE(std::isfinite(safe3d[2]));
+  EXPECT_DOUBLE_EQ(safe3d[2], 0.08);
 }
 
 }  // namespace
