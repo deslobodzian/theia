@@ -1209,7 +1209,7 @@ export function normalizeFusionState(fusion: FusionState): FusionState {
   };
 }
 
-function isPose2d(p: unknown): p is Pose2d {
+export function isPose2d(p: unknown): p is Pose2d {
   return isPlainObject(p) && [p.x_m, p.y_m, p.yaw_rad].every(Number.isFinite);
 }
 
@@ -3323,6 +3323,9 @@ export function decodeVis2Packet(buf: ArrayBuffer): Vis2Packet | null {
   const jsonLen = view.getUint32(VIS2_OFFSET_JSON_LEN, true);
   const pixelLen = view.getUint32(VIS2_OFFSET_PIXEL_LEN, true);
 
+  if (width > MAX_IMAGE_DIMENSION_PX || height > MAX_IMAGE_DIMENSION_PX) {
+    return null;
+  }
   if (VIS2_HEADER_BYTES + jsonLen + pixelLen > buf.byteLength) {
     return null;
   }
@@ -3343,8 +3346,12 @@ export function decodeVis2Packet(buf: ArrayBuffer): Vis2Packet | null {
   const isThumb = ((flags & VIS2_FLAG_THUMB) !== 0) || Boolean(parsed.is_thumb);
   const isJpeg = ((flags & VIS2_FLAG_JPEG) !== 0) || Boolean(parsed.is_jpeg);
   const {result, hasAge: hasResultAge} = normalizeFrameResult(parsed.result);
-  const sourceWidth = Number(parsed.source_width || result.width || width);
-  const sourceHeight = Number(parsed.source_height || result.height || height);
+  const finiteOr = (val: unknown, fallback: number): number => {
+    const n = Number(val);
+    return Number.isFinite(n) ? n : fallback;
+  };
+  const sourceWidth = finiteOr(parsed.source_width || result.width || width, width);
+  const sourceHeight = finiteOr(parsed.source_height || result.height || height, height);
   const pixels =
     pixelLen > 0
       ? new Uint8Array(buf, VIS2_HEADER_BYTES + jsonLen, pixelLen)
@@ -3366,6 +3373,11 @@ export function decodeVis2Packet(buf: ArrayBuffer): Vis2Packet | null {
       ? parsed.calibrated_for_resolution
       : result.calibrated_for_resolution;
 
+  const rawTotalBw =
+    parsed.total_bandwidth_kbps !== undefined
+      ? Number(parsed.total_bandwidth_kbps)
+      : undefined;
+
   const meta: Vis2PacketMeta = {
     stable_key: String(parsed.stable_key ?? result.camera_name ?? 'camera-0'),
     camera_name: String(parsed.camera_name ?? result.camera_name ?? 'camera'),
@@ -3373,29 +3385,23 @@ export function decodeVis2Packet(buf: ArrayBuffer): Vis2Packet | null {
     is_jpeg: isJpeg,
     source_width: sourceWidth,
     source_height: sourceHeight,
-    stream_width: Number(parsed.stream_width ?? width),
-    stream_height: Number(parsed.stream_height ?? height),
+    stream_width: finiteOr(parsed.stream_width ?? width, width),
+    stream_height: finiteOr(parsed.stream_height ?? height, height),
     frame_age_ms: frameAgeMs,
-    actual_fps: Number(parsed.actual_fps ?? 0),
-    latency_ms: Number(parsed.latency_ms ?? result.process_us / US_PER_MS),
-    estimated_bitrate_kbps: Number(parsed.estimated_bitrate_kbps ?? 0),
+    actual_fps: finiteOr(parsed.actual_fps ?? 0, 0),
+    latency_ms: finiteOr(parsed.latency_ms ?? result.process_us / US_PER_MS, 0),
+    estimated_bitrate_kbps: finiteOr(parsed.estimated_bitrate_kbps ?? 0, 0),
     total_bandwidth_kbps:
-      parsed.total_bandwidth_kbps !== undefined
-        ? Number(parsed.total_bandwidth_kbps)
+      rawTotalBw !== undefined && Number.isFinite(rawTotalBw)
+        ? rawTotalBw
         : undefined,
     status,
     os_fault: osFault,
     identify_active: Boolean(parsed.identify_active),
     calibrated_for_resolution: calibratedForRes,
     result,
-    fusion:
-      isPlainObject(parsed.fusion) && isPlainObject(parsed.fusion.pose_2d)
-        ? (parsed.fusion as FusionState)
-        : undefined,
-    truth:
-      isPlainObject(parsed.truth) && typeof parsed.truth.x_m === 'number'
-        ? (parsed.truth as Pose2d)
-        : undefined,
+    fusion: isFusionState(parsed.fusion) ? parsed.fusion : undefined,
+    truth: isPose2d(parsed.truth) ? parsed.truth : undefined,
   };
 
   return {

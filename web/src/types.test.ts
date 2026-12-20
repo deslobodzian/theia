@@ -1668,4 +1668,31 @@ describe('decodeVis2Packet', () => {
     expect(isFusionState({...baseFusion, fusion_hz: Number.NaN})).toBe(false);
     expect(isFusionState({...baseFusion, capture_to_fusion_ms: Number.POSITIVE_INFINITY})).toBe(false);
   });
+
+  it('decodeVis2Packet rejects oversized image dimensions and malformed fusion/truth payloads', () => {
+    const oversized = encodeVis2Packet(
+      {stable_key: 'cam-big'},
+      new Uint8Array(0),
+      {width: MAX_IMAGE_DIMENSION_PX + 1, height: 720},
+    );
+    expect(decodeVis2Packet(oversized)).toBeNull();
+
+    const badPayloads = encodeVis2Packet(
+      {
+        stable_key: 'cam-0',
+        status: 'ok',
+        os_fault: 'none',
+        calibrated_for_resolution: true,
+        frame_age_ms: 10,
+        fusion: {pose_2d: {x_m: 1, y_m: 2, yaw_rad: 0}}, // missing required FusionState fields
+        truth: {x_m: 1, y_m: 'bad', yaw_rad: 0}, // invalid Pose2d
+      },
+      new Uint8Array(0),
+      {width: 320, height: 180},
+    );
+    const pkt = decodeVis2Packet(badPayloads);
+    expect(pkt).not.toBeNull();
+    expect(pkt!.meta.fusion).toBeUndefined();
+    expect(pkt!.meta.truth).toBeUndefined();
+  });
 });

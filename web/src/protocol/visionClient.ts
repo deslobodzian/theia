@@ -81,8 +81,12 @@ const LONG_REQUEST_TIMEOUT_MS = 30_000; // Extended timeout for calibration solv
 const MODEL_UPLOAD_TIMEOUT_MS = 120_000; // Extended timeout for binary ML model uploads (up to 256 MiB)
 const BYTES_PER_MIB = 1024 * 1024;
 const DEFAULT_WS_SILENCE_TIMEOUT_MS = 2000; // Open-socket silence threshold before reconnect
+const DEFAULT_WS_CONNECT_TIMEOUT_MS = 5000; // Handshake timeout for hung CONNECTING sockets
 const WS_SILENCE_CHECK_INTERVAL_MS = 500; // Watchdog interval checking last WS activity
 const WS_POLL_PAUSE_MULTIPLIER = 2; // Pause fallback GET /api/state while WS activity <= 2 * statePollMs
+// WHATWG WebSocket.readyState values (safe with minimal test doubles lacking static constants).
+const WS_READY_STATE_CONNECTING = 0;
+const WS_READY_STATE_OPEN = 1;
 
 export class TransportError extends Error {
   readonly status: number;
@@ -249,11 +253,13 @@ export class LiveVisionTransport implements VisionTransport {
   private callbacks: VisionTransportCallbacks | null = null;
   private ws: WebSocket | null = null;
   private stopped = true;
+  private sessionGen = 0;
   private backoffMs: number;
   private reconnectTimer: number | null = null;
   private pollTimer: number | null = null;
   private wsWatchTimer: number | null = null;
   private lastWsActivityMs = 0;
+  private wsConnectStartMs = 0;
   private pollInFlight = false;
   private hasConnectedOnce = false;
   private hasReceivedSnapshot = false;
@@ -274,12 +280,14 @@ export class LiveVisionTransport implements VisionTransport {
 
   start(callbacks: VisionTransportCallbacks): void {
     this.stop();
+    this.sessionGen += 1;
     this.callbacks = callbacks;
     this.stopped = false;
     this.backoffMs = this.minBackoffMs;
     this.hasConnectedOnce = false;
     this.hasReceivedSnapshot = false;
     this.lastWsActivityMs = performance.now();
+    this.wsConnectStartMs = this.lastWsActivityMs;
 
     this.callbacks.onConnectionChange('connecting');
     void this.pollStateQuietly();
@@ -300,6 +308,8 @@ export class LiveVisionTransport implements VisionTransport {
 
   stop(): void {
     this.stopped = true;
+    this.sessionGen += 1;
+    this.pollInFlight = false;
     if (this.reconnectTimer !== null) {
       globalThis.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -379,9 +389,11 @@ export class LiveVisionTransport implements VisionTransport {
     }
     sock.binaryType = 'arraybuffer';
     this.ws = sock;
+    this.wsConnectStartMs = performance.now();
+    const gen = this.sessionGen;
 
     sock.onopen = () => {
-      if (this.stopped || this.ws !== sock) return;
+      if (this.stopped || this.ws !== sock || this.sessionGen !== gen) return;
       this.backoffMs = this.minBackoffMs;
       this.hasConnectedOnce = true;
       const now = performance.now();
@@ -393,7 +405,7 @@ export class LiveVisionTransport implements VisionTransport {
     };
 
     sock.onmessage = (ev: MessageEvent) => {
-      if (this.stopped || this.ws !== sock) return;
+      if (this.stopped || this.ws !== sock || this.sessionGen !== gen) return;
       const now = performance.now();
       this.lastWsActivityMs = now;
       if (ev.data instanceof ArrayBuffer) {
@@ -424,7 +436,12 @@ export class LiveVisionTransport implements VisionTransport {
             Number.isFinite(msg.age_ms) && msg.age_ms >= 0 && isFusionState(msg.fusion)
           ) {
             this.callbacks?.onFusion?.(msg.fusion, msg.age_ms, now);
-          } else if (msg.type === 'state' && msg.snapshot && typeof msg.snapshot === 'object') {
+          } else if (
+            msg.type === 'state' &&
+            msg.snapshot !== null &&
+            typeof msg.snapshot === 'object' &&
+            !Array.isArray(msg.snapshot)
+          ) {
             this.hasReceivedSnapshot = true;
             this.callbacks?.onLinkActivity?.(now);
             this.callbacks?.onSnapshot(msg.snapshot);
@@ -443,7 +460,7 @@ export class LiveVisionTransport implements VisionTransport {
       if (this.ws === sock) {
         this.ws = null;
       }
-      if (this.stopped) return;
+      if (this.stopped || this.sessionGen !== gen) return;
       this.callbacks?.onConnectionChange(
         this.hasConnectedOnce ? 'reconnecting' : 'connecting',
       );
@@ -452,10 +469,21 @@ export class LiveVisionTransport implements VisionTransport {
   }
 
   checkWsSilence(nowMs = performance.now()): boolean {
-    if (this.stopped || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+    if (this.stopped || !this.ws) {
       return false;
     }
-    if (nowMs - this.lastWsActivityMs <= this.wsSilenceTimeoutMs) {
+    const rs = this.ws.readyState;
+    let timedOut = false;
+    if (rs === WS_READY_STATE_OPEN) {
+      timedOut = nowMs - this.lastWsActivityMs > this.wsSilenceTimeoutMs;
+    } else if (rs === WS_READY_STATE_CONNECTING) {
+      const connectTimeoutMs = Math.max(
+        this.wsSilenceTimeoutMs,
+        DEFAULT_WS_CONNECT_TIMEOUT_MS,
+      );
+      timedOut = nowMs - this.wsConnectStartMs > connectTimeoutMs;
+    }
+    if (!timedOut) {
       return false;
     }
     const sock = this.ws;
@@ -469,7 +497,9 @@ export class LiveVisionTransport implements VisionTransport {
     } catch {
       // Ignore close errors on dead socket
     }
-    this.callbacks?.onConnectionChange('reconnecting');
+    this.callbacks?.onConnectionChange(
+      this.hasConnectedOnce ? 'reconnecting' : 'connecting',
+    );
     this.scheduleReconnect();
     return true;
   }
@@ -511,15 +541,16 @@ export class LiveVisionTransport implements VisionTransport {
 
   private async pollStateQuietly(): Promise<void> {
     if (this.stopped || this.pollInFlight) return;
+    const gen = this.sessionGen;
     this.pollInFlight = true;
     try {
       const snap = await this.requestJson<AppSnapshot>('GET', '/api/state');
-      if (!this.stopped) {
+      if (!this.stopped && this.sessionGen === gen) {
         this.hasReceivedSnapshot = true;
         this.callbacks?.onSnapshot(snap);
       }
     } catch (err) {
-      if (this.stopped) return;
+      if (this.stopped || this.sessionGen !== gen) return;
       // Surface explicit HTTP rejections (e.g. 403 forbidden Host header) immediately, and
       // surface initial connection failures before the first snapshot arrives so the startup
       // screen is diagnosable. Once connected, suppress transient network errors during
@@ -531,7 +562,9 @@ export class LiveVisionTransport implements VisionTransport {
         this.callbacks?.onError?.(err);
       }
     } finally {
-      this.pollInFlight = false;
+      if (this.sessionGen === gen) {
+        this.pollInFlight = false;
+      }
     }
   }
 
@@ -570,38 +603,26 @@ export class LiveVisionTransport implements VisionTransport {
     return new TransportError(res.status, detail, locked, rawCode);
   }
 
-  private async requestJson<T>(
-    method: 'GET' | 'POST' | 'DELETE',
-    path: string,
-    body?: unknown,
-    options?: {timeoutMs?: number},
+  private async runWithTimeout<T>(
+    timeoutMs: number,
+    timeoutLabel: string,
+    fn: (signal: AbortSignal | undefined) => Promise<T>,
   ): Promise<T> {
-    const url = `${this.httpBaseUrl}${path}`;
-    const timeoutMs = options?.timeoutMs ?? this.requestTimeoutMs;
     const controller =
       typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timeoutId =
       controller && timeoutMs > 0
         ? globalThis.setTimeout(() => controller.abort(), timeoutMs)
         : null;
-
-    const init: RequestInit = {
-      method,
-      cache: 'no-store',
-      ...(controller ? {signal: controller.signal} : {}),
-    };
-    if (body !== undefined) {
-      init.headers = {'Content-Type': 'application/json'};
-      init.body = JSON.stringify(body);
-    }
-
-    let res: Response;
     try {
-      res = await fetch(url, init);
+      return await fn(controller?.signal);
     } catch (err) {
+      if (err instanceof TransportError) {
+        throw err;
+      }
       const isTimeout = err instanceof Error && err.name === 'AbortError';
       const msg = isTimeout
-        ? `Vision server request timed out after ${timeoutMs} ms`
+        ? `${timeoutLabel} timed out after ${timeoutMs} ms`
         : err instanceof Error
           ? `Vision server unreachable: ${err.message}`
           : 'Vision server unreachable';
@@ -611,19 +632,51 @@ export class LiveVisionTransport implements VisionTransport {
         globalThis.clearTimeout(timeoutId);
       }
     }
+  }
 
-    if (!res.ok) {
-      throw await this.parseHttpError(res);
+  private parseJsonPayload<T>(text: string): T {
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      throw new TransportError(
+        HTTP_STATUS_BAD_REQUEST,
+        'Vision server returned malformed JSON response.',
+        false,
+      );
     }
+  }
 
-    if (res.status === HTTP_STATUS_NO_CONTENT) {
-      return undefined as T;
-    }
-    const text = await res.text();
-    if (!text.trim()) {
-      return undefined as T;
-    }
-    return JSON.parse(text) as T;
+  private async requestJson<T>(
+    method: 'GET' | 'POST' | 'DELETE',
+    path: string,
+    body?: unknown,
+    options?: {timeoutMs?: number},
+  ): Promise<T> {
+    const url = `${this.httpBaseUrl}${path}`;
+    const timeoutMs = options?.timeoutMs ?? this.requestTimeoutMs;
+    return this.runWithTimeout(timeoutMs, 'Vision server request', async (signal) => {
+      const init: RequestInit = {
+        method,
+        cache: 'no-store',
+        ...(signal ? {signal} : {}),
+      };
+      if (body !== undefined) {
+        init.headers = {'Content-Type': 'application/json'};
+        init.body = JSON.stringify(body);
+      }
+      const res = await fetch(url, init);
+      if (!res.ok) {
+        throw await this.parseHttpError(res);
+      }
+      if (res.status === HTTP_STATUS_NO_CONTENT) {
+        return undefined as T;
+      }
+      const text = await res.text();
+      if (!text.trim()) {
+        return undefined as T;
+      }
+      return this.parseJsonPayload<T>(text);
+    });
   }
 
   private camPath(stableKey: string, suffix: string): string {
@@ -757,69 +810,47 @@ export class LiveVisionTransport implements VisionTransport {
     apply: boolean,
   ): Promise<LatencyCalibrationFinishResponse> {
     const url = `${this.httpBaseUrl}${this.camPath(stableKey, '/latency-calibration/finish')}`;
-    const controller =
-      typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timeoutId =
-      controller && this.requestTimeoutMs > 0
-        ? globalThis.setTimeout(() => controller.abort(), this.requestTimeoutMs)
-        : null;
-    let res: Response;
-    try {
-      res = await fetch(url, {
-        method: 'POST',
-        cache: 'no-store',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({apply}),
-        ...(controller ? {signal: controller.signal} : {}),
-      });
-    } catch (err) {
-      const isTimeout = err instanceof Error && err.name === 'AbortError';
-      const msg = isTimeout
-        ? `Vision server request timed out after ${this.requestTimeoutMs} ms`
-        : err instanceof Error
-          ? `Vision server unreachable: ${err.message}`
-          : 'Vision server unreachable';
-      throw new TransportError(0, msg, false);
-    } finally {
-      if (timeoutId !== null) {
-        globalThis.clearTimeout(timeoutId);
-      }
-    }
-
-    if (res.status === HTTP_STATUS_UNPROCESSABLE) {
-      let body: Partial<LatencyCalibrationFinishResponse> = {};
-      try {
-        body = (await res.json()) as Partial<LatencyCalibrationFinishResponse>;
-      } catch {
-        // Non-JSON 422 body
-      }
-      try {
-        await this.refreshState();
-      } catch {
-        // Best-effort refresh
-      }
-      return {
-        ok: false,
-        stable_key: body.stable_key ?? stableKey,
-        error:
-          typeof body.error === 'string' && body.error
-            ? body.error
-            : 'Spin test did not meet calibration quality requirements.',
-        ...(typeof body.sample_count === 'number'
-          ? {sample_count: body.sample_count}
-          : {}),
-        ...(typeof body.peak_omega_deg_s === 'number'
-          ? {peak_omega_deg_s: body.peak_omega_deg_s}
-          : {}),
-        ...(typeof body.r_squared === 'number' ? {r_squared: body.r_squared} : {}),
-      };
-    }
-
-    if (!res.ok) {
-      throw await this.parseHttpError(res);
-    }
-
-    const parsed = (await res.json()) as LatencyCalibrationFinishResponse;
+    const parsed = await this.runWithTimeout<LatencyCalibrationFinishResponse>(
+      this.requestTimeoutMs,
+      'Vision server request',
+      async (signal) => {
+        const res = await fetch(url, {
+          method: 'POST',
+          cache: 'no-store',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({apply}),
+          ...(signal ? {signal} : {}),
+        });
+        if (res.status === HTTP_STATUS_UNPROCESSABLE) {
+          let body: Partial<LatencyCalibrationFinishResponse> = {};
+          try {
+            body = (await res.json()) as Partial<LatencyCalibrationFinishResponse>;
+          } catch {
+            // Non-JSON 422 body
+          }
+          return {
+            ok: false,
+            stable_key: body.stable_key ?? stableKey,
+            error:
+              typeof body.error === 'string' && body.error
+                ? body.error
+                : 'Spin test did not meet calibration quality requirements.',
+            ...(typeof body.sample_count === 'number'
+              ? {sample_count: body.sample_count}
+              : {}),
+            ...(typeof body.peak_omega_deg_s === 'number'
+              ? {peak_omega_deg_s: body.peak_omega_deg_s}
+              : {}),
+            ...(typeof body.r_squared === 'number' ? {r_squared: body.r_squared} : {}),
+          };
+        }
+        if (!res.ok) {
+          throw await this.parseHttpError(res);
+        }
+        const text = await res.text();
+        return this.parseJsonPayload<LatencyCalibrationFinishResponse>(text);
+      },
+    );
     try {
       await this.refreshState();
     } catch {
@@ -1240,43 +1271,20 @@ export class LiveVisionTransport implements VisionTransport {
     }
 
     const url = `${this.httpBaseUrl}/api/models/upload?filename=${encodeURIComponent(filename)}`;
-    const timeoutMs = MODEL_UPLOAD_TIMEOUT_MS;
-    const controller =
-      typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timeoutId =
-      controller && timeoutMs > 0
-        ? globalThis.setTimeout(() => controller.abort(), timeoutMs)
-        : null;
-
-    let res: Response;
-    try {
-      res = await fetch(url, {
+    return this.runWithTimeout(MODEL_UPLOAD_TIMEOUT_MS, 'Model upload', async (signal) => {
+      const res = await fetch(url, {
         method: 'POST',
         cache: 'no-store',
         headers: {'Content-Type': 'application/octet-stream'},
         body: file,
-        ...(controller ? {signal: controller.signal} : {}),
+        ...(signal ? {signal} : {}),
       });
-    } catch (err) {
-      const isTimeout = err instanceof Error && err.name === 'AbortError';
-      const msg = isTimeout
-        ? `Model upload timed out after ${timeoutMs} ms`
-        : err instanceof Error
-          ? `Vision server unreachable: ${err.message}`
-          : 'Vision server unreachable';
-      throw new TransportError(0, msg, false);
-    } finally {
-      if (timeoutId !== null) {
-        globalThis.clearTimeout(timeoutId);
+      if (!res.ok) {
+        throw await this.parseHttpError(res);
       }
-    }
-
-    if (!res.ok) {
-      throw await this.parseHttpError(res);
-    }
-
-    const text = await res.text();
-    return JSON.parse(text) as MlModelUploadResponse;
+      const text = await res.text();
+      return this.parseJsonPayload<MlModelUploadResponse>(text);
+    });
   }
 
   async listFieldMeshes(): Promise<Field3dState> {
@@ -1293,43 +1301,25 @@ export class LiveVisionTransport implements VisionTransport {
 
   async fetchActiveFieldMeshGlb(): Promise<ArrayBuffer | null> {
     const url = `${this.httpBaseUrl}/api/field/mesh.glb`;
-    const timeoutMs = LONG_REQUEST_TIMEOUT_MS;
-    const controller =
-      typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timeoutId =
-      controller && timeoutMs > 0
-        ? globalThis.setTimeout(() => controller.abort(), timeoutMs)
-        : null;
-
-    let res: Response;
-    try {
-      res = await fetch(url, {
-        method: 'GET',
-        cache: 'no-store',
-        headers: {Accept: 'model/gltf-binary, application/octet-stream'},
-        ...(controller ? {signal: controller.signal} : {}),
-      });
-    } catch (err) {
-      const isTimeout = err instanceof Error && err.name === 'AbortError';
-      const msg = isTimeout
-        ? `Field mesh download timed out after ${timeoutMs} ms`
-        : err instanceof Error
-          ? `Vision server unreachable: ${err.message}`
-          : 'Vision server unreachable';
-      throw new TransportError(0, msg, false);
-    } finally {
-      if (timeoutId !== null) {
-        globalThis.clearTimeout(timeoutId);
-      }
-    }
-
-    if (res.status === HTTP_STATUS_NOT_FOUND) {
-      return null;
-    }
-    if (!res.ok) {
-      throw await this.parseHttpError(res);
-    }
-    return res.arrayBuffer();
+    return this.runWithTimeout(
+      LONG_REQUEST_TIMEOUT_MS,
+      'Field mesh download',
+      async (signal) => {
+        const res = await fetch(url, {
+          method: 'GET',
+          cache: 'no-store',
+          headers: {Accept: 'model/gltf-binary, application/octet-stream'},
+          ...(signal ? {signal} : {}),
+        });
+        if (res.status === HTTP_STATUS_NOT_FOUND) {
+          return null;
+        }
+        if (!res.ok) {
+          throw await this.parseHttpError(res);
+        }
+        return res.arrayBuffer();
+      },
+    );
   }
 
   async uploadFieldMesh(
@@ -1361,55 +1351,32 @@ export class LiveVisionTransport implements VisionTransport {
 
     const activateQuery = activate ? '&activate=1' : '';
     const url = `${this.httpBaseUrl}/api/field/mesh/upload?filename=${encodeURIComponent(filename)}${activateQuery}`;
-    const timeoutMs = MODEL_UPLOAD_TIMEOUT_MS;
-    const controller =
-      typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timeoutId =
-      controller && timeoutMs > 0
-        ? globalThis.setTimeout(() => controller.abort(), timeoutMs)
-        : null;
-
-    let res: Response;
-    try {
-      res = await fetch(url, {
+    return this.runWithTimeout(MODEL_UPLOAD_TIMEOUT_MS, '3D field upload', async (signal) => {
+      const res = await fetch(url, {
         method: 'POST',
         cache: 'no-store',
         headers: {'Content-Type': 'application/octet-stream'},
         body: file,
-        ...(controller ? {signal: controller.signal} : {}),
+        ...(signal ? {signal} : {}),
       });
-    } catch (err) {
-      const isTimeout = err instanceof Error && err.name === 'AbortError';
-      const msg = isTimeout
-        ? `3D field upload timed out after ${timeoutMs} ms`
-        : err instanceof Error
-          ? `Vision server unreachable: ${err.message}`
-          : 'Vision server unreachable';
-      throw new TransportError(0, msg, false);
-    } finally {
-      if (timeoutId !== null) {
-        globalThis.clearTimeout(timeoutId);
+      if (!res.ok) {
+        throw await this.parseHttpError(res);
       }
-    }
-
-    if (!res.ok) {
-      throw await this.parseHttpError(res);
-    }
-
-    const text = await res.text();
-    const parsed = JSON.parse(text) as FieldMeshUploadResponse;
-    const normalizedField3d = normalizeField3dState(parsed.field_3d);
-    if (!normalizedField3d) {
-      throw new TransportError(
-        HTTP_STATUS_BAD_REQUEST,
-        'Server returned malformed field_3d metadata after upload.',
-        false,
-      );
-    }
-    return {
-      mesh: parsed.mesh,
-      field_3d: normalizedField3d,
-    };
+      const text = await res.text();
+      const parsed = this.parseJsonPayload<FieldMeshUploadResponse>(text);
+      const normalizedField3d = normalizeField3dState(parsed.field_3d);
+      if (!normalizedField3d) {
+        throw new TransportError(
+          HTTP_STATUS_BAD_REQUEST,
+          'Server returned malformed field_3d metadata after upload.',
+          false,
+        );
+      }
+      return {
+        mesh: parsed.mesh,
+        field_3d: normalizedField3d,
+      };
+    });
   }
 
   async selectFieldMesh(mesh: string): Promise<Field3dState> {
@@ -1494,40 +1461,22 @@ export class LiveVisionTransport implements VisionTransport {
 
   async fetchSlamCloud(): Promise<SlamCloudData> {
     const url = `${this.httpBaseUrl}/api/slam/cloud`;
-    const timeoutMs = this.requestTimeoutMs;
-    const controller =
-      typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timeoutId =
-      controller && timeoutMs > 0
-        ? globalThis.setTimeout(() => controller.abort(), timeoutMs)
-        : null;
-
-    let res: Response;
-    try {
-      res = await fetch(url, {
-        method: 'GET',
-        cache: 'no-store',
-        headers: {Accept: 'application/octet-stream'},
-        ...(controller ? {signal: controller.signal} : {}),
-      });
-    } catch (err) {
-      const isTimeout = err instanceof Error && err.name === 'AbortError';
-      const msg = isTimeout
-        ? `SLAM cloud fetch timed out after ${timeoutMs} ms`
-        : err instanceof Error
-          ? `Vision server unreachable: ${err.message}`
-          : 'Vision server unreachable';
-      throw new TransportError(0, msg, false);
-    } finally {
-      if (timeoutId !== null) {
-        globalThis.clearTimeout(timeoutId);
-      }
-    }
-
-    if (!res.ok) {
-      throw await this.parseHttpError(res);
-    }
-    const buf = await res.arrayBuffer();
+    const buf = await this.runWithTimeout(
+      this.requestTimeoutMs,
+      'SLAM cloud fetch',
+      async (signal) => {
+        const res = await fetch(url, {
+          method: 'GET',
+          cache: 'no-store',
+          headers: {Accept: 'application/octet-stream'},
+          ...(signal ? {signal} : {}),
+        });
+        if (!res.ok) {
+          throw await this.parseHttpError(res);
+        }
+        return res.arrayBuffer();
+      },
+    );
     try {
       return parseSlamCloudBinary(buf);
     } catch (err) {

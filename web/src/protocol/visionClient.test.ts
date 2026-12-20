@@ -1509,4 +1509,138 @@ describe('LiveVisionTransport resilience', () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it('keeps AbortController armed through body reads, wraps malformed JSON, times out hung CONNECTING WS, and ignores stale sessionGen callbacks', async () => {
+    const origFetch = globalThis.fetch;
+    const origWs = globalThis.WebSocket;
+    try {
+      // 1. Body-read timeout keeps AbortController armed past initial fetch() resolve.
+      globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          text: () =>
+            new Promise<string>((_resolve, reject) => {
+              init?.signal?.addEventListener('abort', () => {
+                const err = new Error('aborted');
+                err.name = 'AbortError';
+                reject(err);
+              });
+            }),
+        } as unknown as Response;
+      }) as typeof fetch;
+
+      const tTimeout = new LiveVisionTransport({
+        httpBaseUrl: 'http://127.0.0.1:5805',
+        requestTimeoutMs: 40,
+      });
+      await expect(tTimeout.refreshState()).rejects.toMatchObject({
+        name: 'TransportError',
+        status: 0,
+      });
+
+      // 2. Malformed JSON response body wraps cleanly into TransportError (not raw SyntaxError).
+      globalThis.fetch = (async () =>
+        ({
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          text: async () => '{truncated-json',
+        }) as unknown as Response) as typeof fetch;
+      await expect(tTimeout.refreshState()).rejects.toMatchObject({
+        name: 'TransportError',
+        status: 400,
+      });
+
+      // 3. Hung WebSocket.CONNECTING times out via checkWsSilence() and ignores array snapshots.
+      class ConnectingWs {
+        static readonly CONNECTING = 0;
+        static readonly OPEN = 1;
+        readyState = 0;
+        binaryType = 'blob';
+        onopen: (() => void) | null = null;
+        onmessage: ((ev: MessageEvent) => void) | null = null;
+        onerror: (() => void) | null = null;
+        onclose: (() => void) | null = null;
+        closed = false;
+        send() {}
+        close() {
+          this.closed = true;
+        }
+      }
+      const createdSocks: ConnectingWs[] = [];
+      globalThis.WebSocket = class extends ConnectingWs {
+        constructor(_url: string) {
+          super();
+          createdSocks.push(this);
+        }
+      } as unknown as typeof WebSocket;
+
+      let resolveStalePoll: ((v: Response) => void) | null = null;
+      let fetchCalls = 0;
+      globalThis.fetch = (() => {
+        fetchCalls += 1;
+        if (fetchCalls === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveStalePoll = resolve;
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          text: async () => JSON.stringify({cameras: [], match_lock: false}),
+        } as unknown as Response);
+      }) as typeof fetch;
+
+      const tWs = new LiveVisionTransport({
+        httpBaseUrl: 'http://127.0.0.1:5805',
+        wsSilenceTimeoutMs: 2000,
+        statePollMs: 0,
+      });
+      const session1Snapshots: unknown[] = [];
+      const session2Snapshots: unknown[] = [];
+      tWs.start({
+        onSnapshot: (s) => session1Snapshots.push(s),
+        onPacket: () => {},
+        onConnectionChange: () => {},
+      });
+      // Immediately stop and restart with session 2 before session 1's fetch resolves.
+      tWs.stop();
+      tWs.start({
+        onSnapshot: (s) => session2Snapshots.push(s),
+        onPacket: () => {},
+        onConnectionChange: () => {},
+      });
+      // Resolve stale session 1 poll -> must NOT deliver into session 2!
+      resolveStalePoll!({
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        text: async () => JSON.stringify({cameras: [], match_lock: true}),
+      } as unknown as Response);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(session1Snapshots).toHaveLength(0);
+      expect(session2Snapshots.every((s) => !(s as {match_lock?: boolean}).match_lock)).toBe(true);
+
+      const sock = createdSocks[createdSocks.length - 1]!;
+      expect(tWs.checkWsSilence(performance.now() + 1000)).toBe(false);
+      expect(tWs.checkWsSilence(performance.now() + 6000)).toBe(true);
+      expect(sock.closed).toBe(true);
+
+      // Array snapshot in WS 'state' message must be ignored.
+      const beforeCount = session2Snapshots.length;
+      const openSock = createdSocks[createdSocks.length - 1]!;
+      openSock.onmessage?.({
+        data: JSON.stringify({type: 'state', snapshot: []}),
+      } as MessageEvent);
+      expect(session2Snapshots.length).toBe(beforeCount);
+
+      tWs.stop();
+    } finally {
+      globalThis.fetch = origFetch;
+      globalThis.WebSocket = origWs;
+    }
+  });
 });

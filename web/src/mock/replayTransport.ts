@@ -72,14 +72,17 @@ import {
   MAX_DISAGREEMENT_THRESHOLD_M,
   MAX_EXTRINSIC_TRANSLATION_M,
   MAX_FIELD_MESH_UPLOAD_BYTES,
+  MAX_FRC_TEAM_NUMBER,
   MAX_LATENCY_OFFSET_MS,
   MAX_MODEL_UPLOAD_BYTES,
   MAX_STAGE_TARGET_FPS,
+  MAX_TCP_PORT,
   MIN_BLUR_CAPPED_MAX_EXPOSURE_MS,
   MIN_DISAGREEMENT_THRESHOLD_DEG,
   MIN_DISAGREEMENT_THRESHOLD_M,
   MIN_LATENCY_OFFSET_MS,
   MIN_STAGE_TARGET_FPS,
+  MIN_TCP_PORT,
   MS_PER_S,
   normalizePipelineStages,
   POOR_CALIBRATION_RMS_PX,
@@ -3641,7 +3644,7 @@ export class ReplayVisionTransport implements VisionTransport {
 
   async importConfig(config: Record<string, unknown>): Promise<AppSnapshot> {
     this.assertUnlocked();
-    if (!config || typeof config !== 'object') {
+    if (!config || typeof config !== 'object' || Array.isArray(config)) {
       throw new TransportError(HTTP_STATUS_BAD_REQUEST, 'Invalid configuration JSON object.', false);
     }
     if (typeof config.match_lock === 'boolean') {
@@ -3657,18 +3660,66 @@ export class ReplayVisionTransport implements VisionTransport {
       }
       this.fmsStreamPolicy = config.fms_stream_policy;
     }
-    if (typeof config.disagreement_threshold_m === 'number') {
-      this.disagreementThresholdM = config.disagreement_threshold_m;
+    if (config.disagreement_threshold_m !== undefined) {
+      if (
+        typeof config.disagreement_threshold_m !== 'number' ||
+        !Number.isFinite(config.disagreement_threshold_m)
+      ) {
+        throw new TransportError(
+          HTTP_STATUS_BAD_REQUEST,
+          'disagreement_threshold_m must be a finite number.',
+          false,
+        );
+      }
+      this.disagreementThresholdM = clampToBounds(
+        config.disagreement_threshold_m,
+        MIN_DISAGREEMENT_THRESHOLD_M,
+        MAX_DISAGREEMENT_THRESHOLD_M,
+      );
     }
-    if (typeof config.disagreement_threshold_deg === 'number') {
-      this.disagreementThresholdDeg = config.disagreement_threshold_deg;
+    if (config.disagreement_threshold_deg !== undefined) {
+      if (
+        typeof config.disagreement_threshold_deg !== 'number' ||
+        !Number.isFinite(config.disagreement_threshold_deg)
+      ) {
+        throw new TransportError(
+          HTTP_STATUS_BAD_REQUEST,
+          'disagreement_threshold_deg must be a finite number.',
+          false,
+        );
+      }
+      this.disagreementThresholdDeg = clampToBounds(
+        config.disagreement_threshold_deg,
+        MIN_DISAGREEMENT_THRESHOLD_DEG,
+        MAX_DISAGREEMENT_THRESHOLD_DEG,
+      );
     }
-    if (config.nt4 && typeof config.nt4 === 'object') {
+    if (config.nt4 && typeof config.nt4 === 'object' && !Array.isArray(config.nt4)) {
       const n = config.nt4 as Partial<Nt4ConfigPatch>;
+      if (n.team_number !== undefined) {
+        const teamNum = Number(n.team_number);
+        if (!Number.isInteger(teamNum) || teamNum < 0 || teamNum > MAX_FRC_TEAM_NUMBER) {
+          throw new TransportError(
+            HTTP_STATUS_BAD_REQUEST,
+            `nt4.team_number must be an integer in 0..${MAX_FRC_TEAM_NUMBER}.`,
+            false,
+          );
+        }
+        this.nt4.team_number = teamNum;
+      }
+      if (n.server_port !== undefined) {
+        const portNum = Number(n.server_port);
+        if (!Number.isInteger(portNum) || portNum < MIN_TCP_PORT || portNum > MAX_TCP_PORT) {
+          throw new TransportError(
+            HTTP_STATUS_BAD_REQUEST,
+            `nt4.server_port must be an integer in ${MIN_TCP_PORT}..${MAX_TCP_PORT}.`,
+            false,
+          );
+        }
+        this.nt4.server_port = portNum;
+      }
       if (n.enabled !== undefined) this.nt4.enabled = Boolean(n.enabled);
-      if (n.team_number !== undefined) this.nt4.team_number = Number(n.team_number);
       if (n.server_host !== undefined) this.nt4.server_host = String(n.server_host);
-      if (n.server_port !== undefined) this.nt4.server_port = Number(n.server_port);
       if (n.table_prefix !== undefined) this.nt4.table_prefix = String(n.table_prefix);
       if (n.publish_detections_json !== undefined) {
         this.nt4.publish_detections_json = Boolean(n.publish_detections_json);
@@ -3749,6 +3800,25 @@ export class ReplayVisionTransport implements VisionTransport {
           else if (imp.pitch_rad !== undefined && imp.pitch_deg === undefined) e.pitch_deg = imp.pitch_rad * RAD_TO_DEG;
           if (imp.yaw_deg !== undefined && imp.yaw_rad === undefined) e.yaw_rad = imp.yaw_deg * DEG_TO_RAD;
           else if (imp.yaw_rad !== undefined && imp.yaw_deg === undefined) e.yaw_deg = imp.yaw_rad * RAD_TO_DEG;
+          if (
+            ![
+              e.x_m,
+              e.y_m,
+              e.z_m,
+              e.roll_rad,
+              e.pitch_rad,
+              e.yaw_rad,
+              e.roll_deg,
+              e.pitch_deg,
+              e.yaw_deg,
+            ].every((v) => typeof v === 'number' && Number.isFinite(v))
+          ) {
+            throw new TransportError(
+              HTTP_STATUS_BAD_REQUEST,
+              `Camera ${cam.state.stable_key} extrinsics must contain finite numbers.`,
+              false,
+            );
+          }
           cam.state.extrinsics = e;
           cam.state.extrinsics_valid = true;
           cam.state.raw_invalid_extrinsics = null;
@@ -3785,6 +3855,34 @@ export class ReplayVisionTransport implements VisionTransport {
 
   async updateNt4(patch: Nt4ConfigPatch): Promise<AppSnapshot> {
     this.assertUnlocked();
+    if (patch.team_number !== undefined) {
+      if (
+        typeof patch.team_number !== 'number' ||
+        !Number.isInteger(patch.team_number) ||
+        patch.team_number < 0 ||
+        patch.team_number > MAX_FRC_TEAM_NUMBER
+      ) {
+        throw new TransportError(
+          HTTP_STATUS_BAD_REQUEST,
+          `team_number must be an integer in 0..${MAX_FRC_TEAM_NUMBER}.`,
+          false,
+        );
+      }
+    }
+    if (patch.server_port !== undefined) {
+      if (
+        typeof patch.server_port !== 'number' ||
+        !Number.isInteger(patch.server_port) ||
+        patch.server_port < MIN_TCP_PORT ||
+        patch.server_port > MAX_TCP_PORT
+      ) {
+        throw new TransportError(
+          HTTP_STATUS_BAD_REQUEST,
+          `server_port must be an integer in ${MIN_TCP_PORT}..${MAX_TCP_PORT}.`,
+          false,
+        );
+      }
+    }
     if (patch.enabled !== undefined) this.nt4.enabled = patch.enabled;
     if (patch.server_host !== undefined) {
       this.nt4.server_host = patch.server_host;

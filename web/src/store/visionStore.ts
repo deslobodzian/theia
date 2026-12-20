@@ -723,7 +723,7 @@ export class VisionStore {
     const slam =
       snap.slam !== undefined
         ? normalizeSlamSummary(snap.slam)
-        : undefined;
+        : this.snapshot?.slam;
     const fms =
       snap.fms !== undefined
         ? normalizeFmsState(snap.fms)
@@ -922,7 +922,11 @@ export class VisionStore {
           // and pass pkt.pixels directly into Blob without overwriting any prior Gray8 pixels.
           this.kickJpegDecode(buf, pkt.pixels, reqLen, pkt.width, pkt.height);
         }
-      } else {
+      } else if (
+        pkt.width > 0 &&
+        pkt.height > 0 &&
+        reqLen === pkt.width * pkt.height
+      ) {
         // Bump generation and clear decodeInFlight so any in-flight JPEG createImageBitmap
         // is discarded and closed on resolution instead of clobbering this newer Gray8 frame.
         buf.generation += 1;

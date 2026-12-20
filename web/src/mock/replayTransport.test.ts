@@ -1423,4 +1423,23 @@ describe('ReplayVisionTransport sim_robot_pose_topic & sim_pose_active parity', 
     expect(swappedA.calibrations['1280x720']?.fx).toBeCloseTo(fxBeforeB);
     expect(swappedB.calibrations['1280x720']?.fx).toBeCloseTo(fxBeforeA);
   });
+
+  it('importConfig and updateNt4 fail closed on non-finite and out-of-range inputs', async () => {
+    const replay = new ReplayVisionTransport();
+    await expect(
+      replay.importConfig({disagreement_threshold_m: Number.NaN}),
+    ).rejects.toMatchObject({status: 400});
+    await expect(
+      replay.importConfig({nt4: {team_number: 99999}}),
+    ).rejects.toMatchObject({status: 400});
+    await expect(
+      replay.importConfig({nt4: {server_port: 70000}}),
+    ).rejects.toMatchObject({status: 400});
+    await expect(
+      replay.updateNt4({team_number: -1}),
+    ).rejects.toMatchObject({status: 400});
+    await expect(
+      replay.updateNt4({server_port: 0}),
+    ).rejects.toMatchObject({status: 400});
+  });
 });

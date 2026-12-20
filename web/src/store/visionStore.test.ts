@@ -1026,4 +1026,70 @@ describe('VisionStore non-ratcheting frame age & replay isolation', () => {
       store.stop();
     }
   });
+
+  it('preserves slam summary across partial snapshots omitting slam and ignores mismatched Gray8 lengths', () => {
+    const dummy = makeDummyTransport();
+    const store = createVisionStore({
+      initialMode: 'live',
+      uiThrottleMs: 0,
+      createLiveTransport: () => dummy.transport,
+    });
+    store.start();
+    try {
+      const fullSnap = makeSnapshot([makeCamera('cam-a')]);
+      fullSnap.slam = {
+        active: true,
+        has_depth_pipeline: true,
+        enabled_depth_cameras: ['cam-a'],
+        frame_mode: 'field',
+        scale_method: 'apriltag',
+        scale_confidence: 0.9,
+        scale_factor: 1.0,
+        scale_shift: 0.0,
+        integrated_frames: 42,
+        voxel_count: 100,
+        occupied_cells: 25,
+        version: 7,
+        last_update_ns: 1000,
+        config: {
+          grid_resolution_m: 0.1,
+          voxel_size_m: 0.05,
+          max_voxels: 24000,
+          min_obstacle_z_m: 0.1,
+          max_obstacle_z_m: 1.85,
+          min_range_m: 0.35,
+          max_range_m: 6.5,
+          decay_half_life_s: 8.0,
+          sample_stride_px: 4,
+          fallback_depth_scale_m: 2.5,
+          max_depth_edge_grad: 0.1,
+          min_voxel_hits: 2,
+        },
+      };
+      store.applySnapshot(fullSnap, 1000);
+      expect(store.getUiState().snapshot?.slam?.integrated_frames).toBe(42);
+
+      // Partial snapshot omitting slam preserves the last known slam summary.
+      const partialSnap = makeSnapshot([makeCamera('cam-a')]);
+      delete partialSnap.slam;
+      store.applySnapshot(partialSnap, 2000);
+      expect(store.getUiState().snapshot?.slam?.integrated_frames).toBe(42);
+
+      // Mismatched Gray8 byte length does not overwrite valid buffer dimensions/pixels.
+      const basePkt = makePacket('cam-a', 1, 10);
+      store.ingestPacket(
+        {...basePkt, isJpeg: false, width: 4, height: 4, pixels: new Uint8Array(16).fill(200)},
+        2100,
+      );
+      expect(store.getCameraBuffer('cam-a')?.pixelLength).toBe(16);
+      store.ingestPacket(
+        {...basePkt, isJpeg: false, width: 10, height: 10, pixels: new Uint8Array(7)},
+        2200,
+      );
+      expect(store.getCameraBuffer('cam-a')?.pixelLength).toBe(16);
+      expect(store.getCameraBuffer('cam-a')?.width).toBe(4);
+    } finally {
+      store.stop();
+    }
+  });
 });
