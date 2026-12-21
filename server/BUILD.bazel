@@ -248,6 +248,21 @@ cc_test(
 )
 
 cc_test(
+    name = "fusion_engine_fuzz_test",
+    size = "small",
+    srcs = ["fusion_engine_fuzz_test.cc"],
+    deps = [
+        ":fusion_engine",
+        "//core:detector_hdr",
+        "//core:field_layout",
+        "//core:gyro_history",
+        "//core:time",
+        "@googletest//:gtest_main",
+        "@gpu_apriltags//:pose",
+    ],
+)
+
+cc_test(
     name = "match_routes_test",
     size = "small",
     srcs = ["match_routes_test.cc"],
