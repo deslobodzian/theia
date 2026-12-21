@@ -207,6 +207,8 @@ CliParseStatus ParseServerArgs(std::span<const char* const> args,
   bool saw_replay = false;
   bool saw_demo = false;
   bool saw_sim_pose_topic = false;
+  bool saw_config = false;
+  bool saw_no_load_config = false;
 
   for (size_t i = 1; i < args.size(); ++i) {
     const std::string_view arg(args[i]);
@@ -318,8 +320,10 @@ CliParseStatus ParseServerArgs(std::span<const char* const> args,
         return CliParseStatus::kError;
       }
       parsed.config_path = std::move(v);
+      saw_config = true;
     } else if (arg == "--no-load-config") {
       parsed.load_persisted_config = false;
+      saw_no_load_config = true;
     } else if (arg == "--layout") {
       if (!next("--layout", parsed.field_layout_path)) {
         return CliParseStatus::kError;
@@ -533,6 +537,17 @@ CliParseStatus ParseServerArgs(std::span<const char* const> args,
 
   if (saw_sim || saw_demo || saw_live || saw_camera || saw_replay) {
     parsed.sim_mode = saw_sim;
+  }
+  if (saw_sim) {
+    // In --sim mode, wait for external NT4 robot pose rather than silently
+    // falling back to the figure-8 demo orbit, and ignore stale user-home
+    // persisted configs unless --config was explicitly provided.
+    parsed.sim_require_external_truth = true;
+    if (!saw_config) {
+      parsed.load_persisted_config = false;
+    } else if (!saw_no_load_config) {
+      parsed.load_persisted_config = true;
+    }
   }
   *out_cfg = std::move(parsed);
   return CliParseStatus::kOk;

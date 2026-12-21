@@ -695,13 +695,45 @@ void AprilTagStage::Process(const StageContext& ctx, FrameResult& result) {
 
     gpu_apriltags::PoseWithCovariance solved;
     bool used_imu = false;
+    std::optional<double> applied_imu_yaw_info;
 
     if (ctx.imu_prior &&
         ctx.imu_prior->mode != gpu_apriltags::ImuPriorMode::None) {
-      solved = gpu_apriltags::solve_with_imu_prior(
-          valid_obs, ctx.layout.solver_layout, ctx.camera_model, T_robot_cam,
-          *ctx.imu_prior, multi_opts);
-      used_imu = true;
+      bool allow_imu = true;
+      gpu_apriltags::PoseWithCovariance visual_multi_solved;
+      if (valid_obs.size() >= 2) {
+        const auto T_cam_field_cov = gpu_apriltags::solve_multi_tag(
+            valid_obs, ctx.layout.solver_layout, ctx.camera_model, multi_opts);
+        if (T_cam_field_cov.valid) {
+          visual_multi_solved = T_cam_field_cov.inverse().compose(T_cam_robot);
+          if (visual_multi_solved.valid &&
+              visual_multi_solved.inlier_tags >= 2) {
+            const auto vis_py_cov =
+                visual_multi_solved.position_yaw_covariance();
+            const double vis_yaw_var =
+                std::max(0.0, vis_py_cov[2 * 3 + 2]) +
+                cfg.mount_angle_std_rad * cfg.mount_angle_std_rad;
+            if (!IsImuPriorYawConsistent(*ctx.imu_prior,
+                                         visual_multi_solved.pose,
+                                         vis_yaw_var)) {
+              allow_imu = false;
+            }
+          }
+        }
+      }
+      if (allow_imu) {
+        solved = gpu_apriltags::solve_with_imu_prior(
+            valid_obs, ctx.layout.solver_layout, ctx.camera_model, T_robot_cam,
+            *ctx.imu_prior, multi_opts);
+        used_imu = true;
+        if (solved.valid) {
+          applied_imu_yaw_info =
+              ComputeImuPriorYawInfo(*ctx.imu_prior, solved.pose);
+        }
+      } else {
+        solved = std::move(visual_multi_solved);
+        used_imu = false;
+      }
     } else if (valid_obs.size() >= 2) {
       const auto T_cam_field_cov = gpu_apriltags::solve_multi_tag(
           valid_obs, ctx.layout.solver_layout, ctx.camera_model, multi_opts);
@@ -906,6 +938,7 @@ void AprilTagStage::Process(const StageContext& ctx, FrameResult& result) {
         result.pose.rejected_tag_count +=
             static_cast<uint32_t>(std::max(0, solved.rejected_tags));
         result.pose.used_imu_prior = used_imu;
+        result.pose.imu_yaw_info_rad_inv2 = applied_imu_yaw_info;
       }
     } else if (rejected_for_ambiguity) {
       result.pose.ambiguity_ratio = rejected_ambiguity_ratio;

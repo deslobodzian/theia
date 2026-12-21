@@ -1921,5 +1921,210 @@ TEST(FusionEngineUnitTest,
   EXPECT_FALSE(cs.warning.empty());
 }
 
+TEST(FusionEngineUnitTest,
+     SelectSynchronizedFramesSpinDrop4To3To2To1NeverLocksStaleAnchor) {
+  // Reproduce 4 -> 3 -> 2 -> 1 camera tag drop during a spin at 30 Hz.
+  // Before redesign, SelectSynchronizedCameraFrames maximized matched count
+  // across the entire 500 ms stale window, locking onto the 4-camera frame at
+  // tick 0 for ~450-500 ms and freezing NT4 publication.
+  constexpr int64_t kPeriodNs = 33LL * vision::kNsPerMs;
+  const FieldLayout empty_layout;
+
+  std::vector<std::vector<FrameResult>> recent(4);
+  auto make_tagless = [](int64_t ts_ns) {
+    FrameResult r;
+    r.capture_time_ns = ts_ns;
+    r.success = true;
+    r.pose.valid = false;
+    r.pose.tag_count = 0;
+    r.pose_trust = "invalid";
+    return r;
+  };
+
+  for (int tick = 0; tick < 15; ++tick) {
+    const int64_t cap_ns = kBaseTimeNs + tick * kPeriodNs;
+    const int64_t now_ns = cap_ns + 5LL * vision::kNsPerMs;
+    const double yaw = 0.12 * static_cast<double>(tick);
+
+    // Active cameras seeing tags: tick 0 -> 4 cams; 1..5 -> 3 cams;
+    // 6..10 -> 2 cams; 11..14 -> 1 cam.
+    const size_t active_cams =
+        (tick == 0) ? 4u : ((tick <= 5) ? 3u : ((tick <= 10) ? 2u : 1u));
+
+    std::vector<PerCameraFusionInput> latest;
+    latest.reserve(4);
+    for (size_t ci = 0; ci < 4; ++ci) {
+      FrameResult r =
+          (ci < active_cams)
+              ? MakePoseFrameResult(cap_ns, 2.0 + 0.05 * tick, 4.0, yaw,
+                                    /*tag_count=*/2, 0.03, 0.02, "multi_tag")
+              : make_tagless(cap_ns);
+      recent[ci].push_back(r);
+      auto in = MakeSimpleCameraInput(static_cast<uint32_t>(ci),
+                                      "cam-" + std::to_string(ci),
+                                      "cam-" + std::to_string(ci), r);
+      in.frame_period_ms = 33.33;
+      latest.push_back(std::move(in));
+    }
+
+    const SynchronizedSelection sel = SelectSynchronizedCameraFrames(
+        latest, recent, now_ns, vision::kStaleFrameThresholdMs,
+        kSyncWindow50MsNs);
+
+    const size_t expected_matched = (active_cams >= 2u) ? active_cams : 0u;
+    EXPECT_EQ(sel.matched_count, expected_matched) << "tick=" << tick;
+    // Must NEVER freeze on an older anchor: newest_cap_ns tracks current tick!
+    EXPECT_EQ(sel.newest_cap_ns, cap_ns) << "tick=" << tick;
+
+    const FusionSnapshot fused = ComputeMultiCameraFusion(
+        sel.inputs, empty_layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+        vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, now_ns);
+    ASSERT_TRUE(fused.valid) << "tick=" << tick;
+    EXPECT_EQ(fused.contributing_cameras.size(), active_cams) << "tick=" << tick;
+    EXPECT_EQ(fused.timestamp_ns, cap_ns) << "tick=" << tick;
+    const double capture_to_fusion_ms =
+        static_cast<double>(now_ns - fused.timestamp_ns) * vision::kMsPerNs;
+    EXPECT_LT(capture_to_fusion_ms, 20.0) << "tick=" << tick;
+  }
+
+  // Also verify a stalled/frozen camera (no newer tagless frames at all) cannot
+  // lock fusion onto an old 4-camera frame once it ages past the 80 ms recency
+  // window.
+  std::vector<std::vector<FrameResult>> stall_recent(4);
+  const int64_t t0 = kBaseTimeNs;
+  for (size_t ci = 0; ci < 4; ++ci) {
+    stall_recent[ci].push_back(MakePoseFrameResult(t0, 2.0, 4.0, 0.0));
+  }
+  const int64_t t_fresh = t0 + 150LL * vision::kNsPerMs;
+  const int64_t now_ns = t_fresh + 5LL * vision::kNsPerMs;
+  std::vector<PerCameraFusionInput> stall_latest;
+  for (size_t ci = 0; ci < 3; ++ci) {
+    const FrameResult rf = MakePoseFrameResult(t_fresh, 3.0, 4.0, 0.2);
+    stall_recent[ci].push_back(rf);
+    auto in = MakeSimpleCameraInput(static_cast<uint32_t>(ci),
+                                    "cam-" + std::to_string(ci),
+                                    "cam-" + std::to_string(ci), rf);
+    in.frame_period_ms = 33.33;
+    stall_latest.push_back(std::move(in));
+  }
+  // cam-3 froze at t0 (still < 500 ms stale threshold, no newer frames).
+  {
+    auto in = MakeSimpleCameraInput(3, "cam-3", "cam-3", stall_recent[3][0]);
+    in.frame_period_ms = 33.33;
+    stall_latest.push_back(std::move(in));
+  }
+  const SynchronizedSelection stall_sel = SelectSynchronizedCameraFrames(
+      stall_latest, stall_recent, now_ns, vision::kStaleFrameThresholdMs,
+      kSyncWindow50MsNs);
+  EXPECT_EQ(stall_sel.matched_count, 3u);
+  EXPECT_EQ(stall_sel.newest_cap_ns, t_fresh);
+}
+
+TEST(FusionEngineUnitTest,
+     StoredImuYawInfoPreventsNegativeFisherStrippingWhenLiveGyroTightens) {
+  FieldLayout empty_layout;
+  const int64_t cap_ns = kBaseTimeNs - 10LL * vision::kNsPerMs;
+  // Simulate AprilTagStage solving with an extrapolated (looser) gyro prior
+  // sigma = 0.08 rad (info = 156.25) and visual yaw sigma = 0.06 rad
+  // (info = 277.78). Posterior yaw variance = 1 / (156.25 + 277.78).
+  constexpr double kAppliedImuSigmaRad = 0.08;
+  constexpr double kTrueVisualYawSigmaRad = 0.06;
+  const double applied_imu_info = 1.0 / (kAppliedImuSigmaRad * kAppliedImuSigmaRad);
+  const double true_vis_info = 1.0 / (kTrueVisualYawSigmaRad * kTrueVisualYawSigmaRad);
+  const double post_yaw_var = 1.0 / (applied_imu_info + true_vis_info);
+
+  FrameResult r = MakePoseFrameResult(
+      cap_ns, 2.0, 4.0, 0.10, /*tag_count=*/3, /*xy_std_m=*/0.03,
+      /*yaw_std_rad=*/std::sqrt(post_yaw_var), "multi_tag");
+  r.pose.used_imu_prior = true;
+  r.pose.imu_yaw_info_rad_inv2 = applied_imu_info;
+  r.pose.cov_6x6[5 * 6 + 5] = post_yaw_var;
+
+  PerCameraFusionInput in = MakeSimpleCameraInput(0, "k0", "front-left", r);
+  in.mount_angle_std_rad = 0.0;
+
+  // Later in FusionLoop, a newer gyro sample bracketed the timestamp so live
+  // ImuPriorAt() reports a much tighter sigma = 0.02 rad (info = 2500 >>
+  // total_yaw_info = 434). Using stored imu_yaw_info_rad_inv2 must recover the
+  // exact visual yaw stddev (~0.06 rad) instead of collapsing to 100.0 rad!
+  const auto tighter_live_imu =
+      gpu_apriltags::ImuPrior::make_planar_floor_heading(
+          0.10, /*sigma_yaw_rad=*/0.02);
+
+  const FusionSnapshot fused = ComputeMultiCameraFusion(
+      {in}, empty_layout, kTestThresholdM, kTestThresholdDeg, &tighter_live_imu,
+      vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+  ASSERT_TRUE(fused.valid);
+  EXPECT_LT(fused.yaw_std_rad, 0.10);
+  EXPECT_NEAR(fused.yaw_std_rad, kTrueVisualYawSigmaRad, 1e-4);
+}
+
+TEST(FusionEngineUnitTest,
+     MultiCameraConsistencyGateRejectsBiasedGyroAtLongRange) {
+  const auto cam_model = MakeTestCameraModel();
+  // Tags on a wall 7 m ahead of the robot so an ungated 10 deg gyro bias would
+  // lever-arm lateral Y by tens of millimeters.
+  const FieldLayout wall_layout = MakeWallLayout(
+      9.0, {{0.0, 3.2, 0.90}, {0.0, 4.0, 1.05}, {0.0, 4.8, 0.90}});
+  const auto ext0 =
+      CameraExtrinsics::FromXyzYprDeg(0.25, 0.20, 0.45, 5.0, -4.0, 0.0);
+  const auto ext1 =
+      CameraExtrinsics::FromXyzYprDeg(0.25, -0.20, 0.45, -5.0, -4.0, 0.0);
+  const int64_t cap_ns = kBaseTimeNs - 10LL * vision::kNsPerMs;
+  const auto T_true = MakeFieldRobotPose(2.0, 4.0, 0.0);
+
+  std::vector<PerCameraFusionInput> ins = {
+      MakeRenderedCameraInput(0, "k0", "front-left", wall_layout, cam_model,
+                              ext0, T_true, cap_ns),
+      MakeRenderedCameraInput(1, "k1", "front-right", wall_layout, cam_model,
+                              ext1, T_true, cap_ns),
+  };
+  ASSERT_GE(ins[0].result.tags.size(), 2u);
+  ASSERT_GE(ins[1].result.tags.size(), 2u);
+
+  // Inject a 12-degree biased tight gyro prior (0.21 rad error >> 3 sigma).
+  const auto biased_imu = gpu_apriltags::ImuPrior::make_planar_floor_heading(
+      /*yaw_rad=*/12.0 * vision::kDegToRad,
+      /*sigma_yaw_rad=*/0.015,
+      /*sigma_roll_pitch_rad=*/0.02,
+      /*floor_z_m=*/0.0,
+      /*sigma_z_m=*/0.03);
+
+  const FusionSnapshot fused = ComputeMultiCameraFusion(
+      ins, wall_layout, kTestThresholdM, kTestThresholdDeg, &biased_imu,
+      vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+  ASSERT_TRUE(fused.valid);
+  // Biased gyro must be gated out: XY and yaw remain faithful to true pose and
+  // yaw_std_rad stays honest visual-only (not collapsed to 100 rad).
+  EXPECT_NEAR(fused.pose_2d.x_m, 2.0, 0.02);
+  EXPECT_NEAR(fused.pose_2d.y_m, 4.0, 0.02);
+  EXPECT_NEAR(fused.pose_2d.yaw_rad, 0.0, 0.02);
+  EXPECT_LT(fused.yaw_std_rad, 0.15);
+}
+
+TEST(FusionEngineUnitTest,
+     InterCameraDisagreementInflatesFusedXyAndYawUncertainty) {
+  FieldLayout empty_layout;
+  const int64_t cap_ns = kBaseTimeNs - 10LL * vision::kNsPerMs;
+  // Two cameras disagree by 0.16 m and 4.0 deg (below 0.25 m / 8.0 deg alert
+  // threshold), while each reports optimistic 0.02 m / 0.01 rad uncertainty.
+  const FrameResult r0 = MakePoseFrameResult(cap_ns, 2.00, 4.00, 0.00, 2, 0.02,
+                                             0.01, "multi_tag");
+  const FrameResult r1 = MakePoseFrameResult(
+      cap_ns, 2.16, 4.00, 4.0 * vision::kDegToRad, 2, 0.02, 0.01, "multi_tag");
+
+  const FusionSnapshot fused = ComputeMultiCameraFusion(
+      {MakeSimpleCameraInput(0, "k0", "cam-0", r0),
+       MakeSimpleCameraInput(1, "k1", "cam-1", r1)},
+      empty_layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+      vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, kBaseTimeNs);
+  ASSERT_TRUE(fused.valid);
+  EXPECT_FALSE(fused.disagreement_alert);
+  EXPECT_NEAR(fused.max_disagreement_m, 0.16, 1e-6);
+  EXPECT_GE(fused.x_std_m, 0.079);
+  EXPECT_GE(fused.y_std_m, 0.079);
+  EXPECT_GE(fused.yaw_std_rad, 2.0 * vision::kDegToRad - 1e-4);
+}
+
 }  // namespace
 }  // namespace vision::server

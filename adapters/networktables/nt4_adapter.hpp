@@ -264,6 +264,7 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
   std::unordered_map<std::string, int64_t> last_camera_wire_ts_us_;
   bool has_published_source_since_sync_{false};
   bool last_fused_valid_{false};
+  bool last_disagreement_alert_{false};
   bool has_published_fused_since_connect_{false};
 
   // Per-camera extrinsics and pipeline-stage health tracking for

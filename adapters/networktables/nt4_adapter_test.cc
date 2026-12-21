@@ -1687,6 +1687,7 @@ TEST(Nt4AdapterTest,
   std::vector<std::pair<int64_t, VisionObservationWire>> obs_frames;
   std::vector<std::pair<int64_t, int64_t>> ts_frames;
   std::vector<int64_t> pose3d_wire_ts;
+  std::vector<bool> disagree_alert_frames;
 
   std::thread server_thread([&]() {
     const int cfd = AcceptAndUpgradeWs(listen_fd, stop_server);
@@ -1748,6 +1749,9 @@ TEST(Nt4AdapterTest,
                                      std::get<int64_t>(df.value));
             } else if (it->second == "/vision/fused/pose3d") {
               pose3d_wire_ts.push_back(df.timestamp_us);
+            } else if (it->second == "/vision/fused/disagreement_alert" &&
+                       std::holds_alternative<bool>(df.value)) {
+              disagree_alert_frames.push_back(std::get<bool>(df.value));
             }
           }
         }
@@ -1790,20 +1794,30 @@ TEST(Nt4AdapterTest,
   const int64_t cap2_srv_us = (t2_ns / 1000LL) + kServerOffsetUs;
   adapter.PublishFusedPose(make_valid_fused(t2_ns, 3.1));
 
-  // 2. Subsequent valid fused frame whose weighted-average capture timestamp steps
-  //    backward to t1 < t2: wire_ts_us MUST stay >= wire_ts(t2) while
-  //    VisionObservation.capture_time_us and /vision/fused/timestamp_us carry t1.
+  // 2. Subsequent valid fused frame whose timestamp steps backward to t1 < t2:
+  //    MUST be rejected so an older pose never publishes over a newer pose.
   const int64_t t1_ns = t2_ns - 15'000'000LL;
-  const int64_t cap1_srv_us = (t1_ns / 1000LL) + kServerOffsetUs;
   adapter.PublishFusedPose(make_valid_fused(t1_ns, 3.2));
 
   // 3. Invalid tick after a valid tick (last_fused_wire_ts_us_ > 0, ts == 0).
   FusedPoseUpdate inv_zero;
   inv_zero.valid = false;
   inv_zero.timestamp_ns = 0;
+  inv_zero.disagreement_alert = false;
   adapter.PublishFusedPose(inv_zero);
 
-  // 4. Valid frame at t3 > t2, then invalid tick with backward timestamp < t3.
+  // 4. Disagreement alert rising & falling transitions while staying invalid
+  //    (!fused_valid && !last_fused_valid_): MUST NOT be dropped!
+  FusedPoseUpdate inv_alert_on = inv_zero;
+  inv_alert_on.disagreement_alert = true;
+  inv_alert_on.max_disagreement_m = 0.65;
+  adapter.PublishFusedPose(inv_alert_on);
+
+  FusedPoseUpdate inv_alert_off = inv_zero;
+  inv_alert_off.disagreement_alert = false;
+  adapter.PublishFusedPose(inv_alert_off);
+
+  // 5. Valid frame at t3 > t2, then invalid tick with backward timestamp < t3.
   const int64_t t3_ns = t2_ns + 20'000'000LL;
   const int64_t cap3_srv_us = (t3_ns / 1000LL) + kServerOffsetUs;
   adapter.PublishFusedPose(make_valid_fused(t3_ns, 3.3));
@@ -1815,8 +1829,8 @@ TEST(Nt4AdapterTest,
   for (int i = 0; i < 60; ++i) {
     {
       std::lock_guard lk(srv_mu);
-      if (obs_frames.size() >= 5u && ts_frames.size() >= 5u &&
-          pose3d_wire_ts.size() >= 3u) {
+      if (obs_frames.size() >= 6u && ts_frames.size() >= 6u &&
+          pose3d_wire_ts.size() >= 2u && disagree_alert_frames.size() >= 6u) {
         break;
       }
     }
@@ -1824,35 +1838,37 @@ TEST(Nt4AdapterTest,
   }
 
   std::lock_guard lk(srv_mu);
-  ASSERT_EQ(obs_frames.size(), 5u);
-  ASSERT_EQ(ts_frames.size(), 5u);
-  ASSERT_EQ(pose3d_wire_ts.size(), 3u);
+  ASSERT_EQ(obs_frames.size(), 6u);
+  ASSERT_EQ(ts_frames.size(), 6u);
+  ASSERT_EQ(pose3d_wire_ts.size(), 2u);
+  ASSERT_EQ(disagree_alert_frames.size(), 6u);
 
+  // Frame 0: valid at t2 (backward valid frame t1 was rejected).
   EXPECT_EQ(obs_frames[0].first, cap2_srv_us);
   EXPECT_EQ(obs_frames[0].second.capture_time_us, cap2_srv_us);
   EXPECT_EQ(ts_frames[0].second, cap2_srv_us);
+  EXPECT_FALSE(disagree_alert_frames[0]);
 
-  // Backward-stepping valid frame at t1 < t2:
+  // Frame 1: invalid tick after valid tick (timestamp_ns == 0).
   EXPECT_GE(obs_frames[1].first, obs_frames[0].first);
-  EXPECT_GE(ts_frames[1].first, ts_frames[0].first);
-  EXPECT_GE(pose3d_wire_ts[1], pose3d_wire_ts[0]);
-  EXPECT_TRUE(obs_frames[1].second.valid);
-  EXPECT_EQ(obs_frames[1].second.capture_time_us, cap1_srv_us);
-  EXPECT_LT(obs_frames[1].second.capture_time_us, cap2_srv_us);
-  EXPECT_EQ(ts_frames[1].second, cap1_srv_us);
+  EXPECT_FALSE(obs_frames[1].second.valid);
+  EXPECT_EQ(obs_frames[1].second.capture_time_us, 0);
+  EXPECT_EQ(ts_frames[1].second, obs_frames[1].first);
+  EXPECT_FALSE(disagree_alert_frames[1]);
 
-  // Invalid tick after valid tick (timestamp_ns == 0):
-  EXPECT_GE(obs_frames[2].first, obs_frames[1].first);
+  // Frames 2-3: disagreement_alert rising (true) and falling (false) while
+  // invalid.
   EXPECT_FALSE(obs_frames[2].second.valid);
-  EXPECT_EQ(obs_frames[2].second.capture_time_us, 0);
-  EXPECT_GE(ts_frames[2].first, ts_frames[1].first);
-  EXPECT_EQ(ts_frames[2].second, obs_frames[2].first);
+  EXPECT_TRUE(disagree_alert_frames[2]);
+  EXPECT_FALSE(obs_frames[3].second.valid);
+  EXPECT_FALSE(disagree_alert_frames[3]);
 
-  // Valid frame at t3 followed by invalid tick with backward timestamp:
-  EXPECT_EQ(obs_frames[3].first, cap3_srv_us);
-  EXPECT_GE(obs_frames[4].first, obs_frames[3].first);
-  EXPECT_FALSE(obs_frames[4].second.valid);
-  EXPECT_EQ(obs_frames[4].second.capture_time_us, 0);
+  // Frame 4: valid frame at t3 > t2; Frame 5: invalid tick with backward ts.
+  EXPECT_EQ(obs_frames[4].first, cap3_srv_us);
+  EXPECT_EQ(obs_frames[4].second.capture_time_us, cap3_srv_us);
+  EXPECT_GE(obs_frames[5].first, obs_frames[4].first);
+  EXPECT_FALSE(obs_frames[5].second.valid);
+  EXPECT_EQ(obs_frames[5].second.capture_time_us, 0);
 }
 
 TEST(Nt4AdapterTest, StageFaultedCameraPropagatesToGlobalHealthyAndLayoutError) {

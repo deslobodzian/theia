@@ -43,6 +43,7 @@ objc_library(
         "//core:camera_source",
         "//core:field_layout",
         "//core:frame",
+        "//core:pose_history",
         "//core:time",
     ],
 )

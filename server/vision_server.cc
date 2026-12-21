@@ -2678,9 +2678,16 @@ std::shared_ptr<vision::CameraRunner> VisionServer::CreateCameraRunnerForSlot(
 
         std::optional<Pose2d> truth;
         if (deps && deps->demo_mode && cam->runner) {
+          const int64_t truth_ts_ns =
+              (update.result.capture_time_ns > 0)
+                  ? update.result.capture_time_ns
+                  : (update.frame ? update.frame->capture_time_ns() : 0);
           cam->runner->WithSourceSnapshot([&](CameraSource* src) {
             if (auto* syn = dynamic_cast<SyntheticCameraSource*>(src)) {
-              truth = syn->LatestGroundTruthPose();
+              truth = syn->GroundTruthPoseAt(truth_ts_ns);
+              if (!truth.has_value()) {
+                truth = syn->LatestGroundTruthPose();
+              }
             }
           });
         }
@@ -6074,7 +6081,40 @@ void VisionServer::FusionAndNtLoop() {
       fused.capture_to_fusion_ms =
           std::isfinite(last_capture_to_fusion_ms) ? last_capture_to_fusion_ms
                                                    : 0.0;
-      fused.truth = demo_truth;
+      // Evaluate synthetic ground truth at the exact fused timestamp (preferring
+      // a contributing camera's timestamped truth history, then any active
+      // synthetic camera, then falling back to `demo_truth`).
+      std::optional<Pose2d> aligned_fused_truth;
+      const int64_t truth_query_ns =
+          (fused.timestamp_ns > 0) ? fused.timestamp_ns : effective_newest_cap_ns;
+      if (config_.demo_mode && config_.replay_dir.empty() &&
+          truth_query_ns > 0) {
+        for (const auto& ckey : fused.contributing_camera_keys) {
+          auto it = cam_slot_by_key.find(ckey);
+          if (it != cam_slot_by_key.end() && it->second && it->second->runner) {
+            it->second->runner->WithSourceSnapshot([&](CameraSource* src) {
+              if (auto* syn = dynamic_cast<SyntheticCameraSource*>(src)) {
+                aligned_fused_truth = syn->GroundTruthPoseAt(truth_query_ns);
+              }
+            });
+            if (aligned_fused_truth.has_value()) break;
+          }
+        }
+        if (!aligned_fused_truth.has_value()) {
+          for (const auto& cam : cams) {
+            if (cam && cam->runner) {
+              cam->runner->WithSourceSnapshot([&](CameraSource* src) {
+                if (auto* syn = dynamic_cast<SyntheticCameraSource*>(src)) {
+                  aligned_fused_truth = syn->GroundTruthPoseAt(truth_query_ns);
+                }
+              });
+              if (aligned_fused_truth.has_value()) break;
+            }
+          }
+        }
+      }
+      fused.truth = aligned_fused_truth.has_value() ? aligned_fused_truth
+                                                    : demo_truth;
 
       if (fused.valid && fused.timestamp_ns > 0 && fused_pose_history_) {
         fused_pose_history_->AddSample(fused.timestamp_ns, fused.pose_3d);

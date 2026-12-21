@@ -434,6 +434,14 @@ Pose2d SyntheticCameraSource::LatestGroundTruthPose() const {
   return latest_truth_;
 }
 
+std::optional<Pose2d> SyntheticCameraSource::GroundTruthPoseAt(
+    int64_t capture_time_ns, int64_t max_age_ns) const {
+  if (capture_time_ns <= 0) return std::nullopt;
+  const auto pose_3d = truth_history_.Interpolate(capture_time_ns, max_age_ns);
+  if (!pose_3d.has_value()) return std::nullopt;
+  return pose_3d->ToPose2d();
+}
+
 std::vector<RenderedTagGroundTruth> SyntheticCameraSource::LatestProjectedTags()
     const {
   std::lock_guard lock(mutex_);
@@ -582,10 +590,32 @@ void SyntheticCameraSource::RunLoop() {
   uint64_t synced_glb_epoch = std::numeric_limits<uint64_t>::max();
   std::mt19937_64 direct_rng(options_.render.rng_seed);
   // Monotonic deadline accumulator so OS timer-coalescing wake slack (e.g.
-  // ~1-3 ms on macOS) stays a constant phase offset instead of drifting FPS.
+  // ~1-3 ms on macOS) stays a constant phase offset instead of drifting FPS,
+  // phase-locked to `options_.trajectory_epoch_ns` when configured so all
+  // cameras in a multi-camera synthetic rig capture synchronously.
+  auto next_aligned_tick = [](std::chrono::steady_clock::time_point now_tp,
+                              int64_t shared_epoch_ns,
+                              int64_t period_ns) noexcept
+      -> std::chrono::steady_clock::time_point {
+    const int64_t safe_period_ns = std::max<int64_t>(1, period_ns);
+    if (shared_epoch_ns <= 0) {
+      return now_tp + std::chrono::nanoseconds(safe_period_ns);
+    }
+    const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               now_tp.time_since_epoch())
+                               .count();
+    int64_t target_ns = shared_epoch_ns;
+    if (now_ns >= shared_epoch_ns) {
+      const int64_t k = ((now_ns - shared_epoch_ns) / safe_period_ns) + 1;
+      target_ns = shared_epoch_ns + k * safe_period_ns;
+    }
+    return std::chrono::steady_clock::time_point(
+        std::chrono::nanoseconds(target_ns));
+  };
   bool has_pacing_deadline = false;
   std::chrono::steady_clock::time_point next_frame_tp{};
   int64_t pacing_period_ns = 0;
+  int64_t pacing_epoch_ns = 0;
 
   while (running_.load(std::memory_order_acquire)) {
     const int64_t wall_now_ns = steady_now_ns();
@@ -612,6 +642,7 @@ void SyntheticCameraSource::RunLoop() {
     double cycle_period_s = kDemoRigCyclePeriodS;
     uint64_t expected_epoch = 0;
     int64_t epoch_ns = fallback_t0_ns;
+    int64_t shared_epoch_ns = 0;
     {
       std::lock_guard lock(mutex_);
       fault = fault_;
@@ -673,6 +704,7 @@ void SyntheticCameraSource::RunLoop() {
       render_opts.rng_seed = options_.render.rng_seed + seq;
       if (options_.trajectory_epoch_ns > 0) {
         epoch_ns = options_.trajectory_epoch_ns;
+        shared_epoch_ns = options_.trajectory_epoch_ns;
       }
     }
 
@@ -730,10 +762,15 @@ void SyntheticCameraSource::RunLoop() {
 
     const int64_t period_ns =
         std::llround(static_cast<double>(kNsPerS) / fps);
-    if (!has_pacing_deadline || period_ns != pacing_period_ns) {
-      next_frame_tp = std::chrono::steady_clock::now();
+    if (!has_pacing_deadline || period_ns != pacing_period_ns ||
+        shared_epoch_ns != pacing_epoch_ns) {
+      next_frame_tp = next_aligned_tick(std::chrono::steady_clock::now(),
+                                        shared_epoch_ns, period_ns);
       pacing_period_ns = period_ns;
+      pacing_epoch_ns = shared_epoch_ns;
       has_pacing_deadline = true;
+    } else {
+      next_frame_tp += std::chrono::nanoseconds(period_ns);
     }
     if (!used_external_pose) {
       const double elapsed_s =
@@ -750,6 +787,10 @@ void SyntheticCameraSource::RunLoop() {
     }
 
     using_external_pose_.store(used_external_pose, std::memory_order_release);
+    const int64_t emitted_capture_ns =
+        capture_stamp_ns + fault.timestamp_offset_ns;
+    truth_history_.AddSample(emitted_capture_ns,
+                             Pose3d::FromSE3(T_field_robot));
     {
       std::lock_guard lock(mutex_);
       latest_truth_ = truth_2d;
@@ -913,14 +954,13 @@ void SyntheticCameraSource::RunLoop() {
       cb(Frame::Borrowed(meta, pixels.data(), pixels.size()));
     }
 
-    next_frame_tp += std::chrono::nanoseconds(period_ns);
     const auto now_tp = std::chrono::steady_clock::now();
     const auto max_lag =
         std::chrono::nanoseconds(kMaxPacingCatchupPeriods * period_ns);
     if (now_tp > next_frame_tp + max_lag) {
-      // Large overrun (e.g. cold .glb load or OS pause): resync instead of
-      // emitting a burst of back-to-back catch-up frames.
-      next_frame_tp = now_tp;
+      // Large overrun (e.g. cold .glb load or OS pause): resync onto the shared
+      // tick grid instead of emitting a burst of back-to-back catch-up frames.
+      next_frame_tp = next_aligned_tick(now_tp, shared_epoch_ns, period_ns);
     } else if (now_tp < next_frame_tp) {
       std::unique_lock lock(mutex_);
       stop_cv_.wait_until(lock, next_frame_tp, [&]() {

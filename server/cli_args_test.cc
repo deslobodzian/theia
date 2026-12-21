@@ -687,6 +687,8 @@ TEST(CliArgsTest, SimFlagConfiguresSyntheticModeWithForcedNt4AndDefaults) {
     EXPECT_TRUE(err.empty());
     EXPECT_TRUE(cfg.demo_mode);
     EXPECT_TRUE(cfg.sim_mode);
+    EXPECT_TRUE(cfg.sim_require_external_truth);
+    EXPECT_FALSE(cfg.load_persisted_config);
     EXPECT_TRUE(cfg.replay_dir.empty());
     EXPECT_TRUE(cfg.camera_device.empty());
     EXPECT_TRUE(cfg.nt4_config.enabled);
@@ -697,6 +699,42 @@ TEST(CliArgsTest, SimFlagConfiguresSyntheticModeWithForcedNt4AndDefaults) {
     EXPECT_FALSE(cfg.nt4_host_override);
     EXPECT_FALSE(cfg.nt4_team_override);
     EXPECT_FALSE(cfg.nt4_port_override);
+  }
+
+  // --sim with explicit --config loads that config (unless --no-load-config is
+  // also supplied), while --demo keeps default persisted config loading and
+  // optional external truth.
+  {
+    ServerConfig cfg;
+    EXPECT_EQ(ParseVec({"vision_server", "--sim", "--config", "/tmp/sim.json"},
+                       &cfg, &err),
+              CliParseStatus::kOk)
+        << err;
+    EXPECT_TRUE(cfg.sim_mode);
+    EXPECT_TRUE(cfg.sim_require_external_truth);
+    EXPECT_TRUE(cfg.load_persisted_config);
+    EXPECT_EQ(cfg.config_path, "/tmp/sim.json");
+  }
+  {
+    ServerConfig cfg;
+    EXPECT_EQ(ParseVec({"vision_server", "--sim", "--config", "/tmp/sim.json",
+                        "--no-load-config"},
+                       &cfg, &err),
+              CliParseStatus::kOk)
+        << err;
+    EXPECT_TRUE(cfg.sim_mode);
+    EXPECT_TRUE(cfg.sim_require_external_truth);
+    EXPECT_FALSE(cfg.load_persisted_config);
+  }
+  {
+    ServerConfig cfg;
+    EXPECT_EQ(ParseVec({"vision_server", "--demo"}, &cfg, &err),
+              CliParseStatus::kOk)
+        << err;
+    EXPECT_TRUE(cfg.demo_mode);
+    EXPECT_FALSE(cfg.sim_mode);
+    EXPECT_FALSE(cfg.sim_require_external_truth);
+    EXPECT_TRUE(cfg.load_persisted_config);
   }
 
   // --sim combined with --sim-pose-topic, --demo-cameras, and NT4 overrides.

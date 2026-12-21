@@ -82,7 +82,120 @@ struct PoseEstimateResult {
   uint32_t tag_count{0};
   uint32_t rejected_tag_count{0};
   bool used_imu_prior{false};
+  // Exact yaw Fisher information H_rot[2,2] (rad^-2) contributed by the
+  // external IMU prior at the solved pose when `used_imu_prior` is true.
+  // Stored per-frame so downstream fusion strips the exact information that
+  // was applied rather than re-querying a later gyro interpolation bracket.
+  std::optional<double> imu_yaw_info_rad_inv2;
 };
+
+// Computes the exact yaw Fisher information H_rot[2, 2] (rad^-2) contributed by
+// `prior` at solved pose `T_field_robot`, matching
+// gpu_apriltags::refine_robot_pose_lm. Returns std::nullopt if prior parameters
+// are invalid or non-finite.
+inline std::optional<double> ComputeImuPriorYawInfo(
+    const gpu_apriltags::ImuPrior& prior,
+    const gpu_apriltags::SE3& T_field_robot) noexcept {
+  constexpr double kMinPriorVarianceRad2 = 1e-12;
+  constexpr size_t kMat3IdxR22 = 8;
+  if (prior.mode == gpu_apriltags::ImuPriorMode::None) return 0.0;
+
+  gpu_apriltags::Mat3 R_prior = gpu_apriltags::mat3_identity();
+  gpu_apriltags::Mat3 rot_info = gpu_apriltags::mat3_zero();
+
+  if (prior.mode == gpu_apriltags::ImuPriorMode::OrientationPrior) {
+    for (double v : prior.R_field_robot_prior) {
+      if (!std::isfinite(v)) return std::nullopt;
+    }
+    for (double v : prior.rot_cov) {
+      if (!std::isfinite(v)) return std::nullopt;
+    }
+    R_prior = prior.R_field_robot_prior;
+    if (!gpu_apriltags::invert_spd_3x3(prior.rot_cov, rot_info)) {
+      return std::nullopt;
+    }
+  } else {
+    // ImuPriorMode::PlanarFloorHeadingPrior
+    if (!std::isfinite(prior.yaw_rad) ||
+        !std::isfinite(prior.sigma_roll_pitch_rad) ||
+        !std::isfinite(prior.sigma_yaw_rad) || prior.sigma_yaw_rad <= 0.0 ||
+        prior.sigma_roll_pitch_rad <= 0.0) {
+      return std::nullopt;
+    }
+    const gpu_apriltags::Mat3 Rz =
+        gpu_apriltags::exp_so3(gpu_apriltags::Vec3{0.0, 0.0, prior.yaw_rad});
+    R_prior = gpu_apriltags::mat3_mul(Rz, prior.R_level_reference);
+    const double srp2 = std::max(
+        prior.sigma_roll_pitch_rad * prior.sigma_roll_pitch_rad,
+        kMinPriorVarianceRad2);
+    const double syaw2 =
+        std::max(prior.sigma_yaw_rad * prior.sigma_yaw_rad,
+                 kMinPriorVarianceRad2);
+    rot_info[0] = 1.0 / srp2;
+    rot_info[4] = 1.0 / srp2;
+    rot_info[8] = 1.0 / syaw2;
+  }
+
+  const gpu_apriltags::Mat3 dR = gpu_apriltags::mat3_mul(
+      gpu_apriltags::mat3_transpose(R_prior), T_field_robot.R);
+  const gpu_apriltags::Vec3 e_rot = gpu_apriltags::log_so3(dR);
+  const gpu_apriltags::Vec3 neg_e{-e_rot[0], -e_rot[1], -e_rot[2]};
+  const gpu_apriltags::Mat3 Jr_inv = gpu_apriltags::left_jacobian_inv_so3(neg_e);
+  const gpu_apriltags::Mat3 Jrot = gpu_apriltags::mat3_mul(
+      Jr_inv, gpu_apriltags::mat3_transpose(T_field_robot.R));
+  const gpu_apriltags::Mat3 IJ = gpu_apriltags::mat3_mul(rot_info, Jrot);
+  const gpu_apriltags::Mat3 H_rot =
+      gpu_apriltags::mat3_mul(gpu_apriltags::mat3_transpose(Jrot), IJ);
+  const double yaw_info = H_rot[kMat3IdxR22];
+  if (!std::isfinite(yaw_info) || yaw_info < 0.0) return std::nullopt;
+  return yaw_info;
+}
+
+// Chi-squared / sigma consistency check between a multi-tag visual yaw estimate
+// and an external IMU prior. Returns false when |wrap(visual_yaw - imu_yaw)|
+// exceeds `max_sigma * sqrt(visual_yaw_var + imu_yaw_var)`, gating out biased
+// gyro priors so they cannot lever-arm robot XY at long range.
+inline bool IsImuPriorYawConsistent(
+    const gpu_apriltags::ImuPrior& prior,
+    const gpu_apriltags::SE3& T_visual,
+    double visual_yaw_var_rad2,
+    double max_sigma = 3.0) noexcept {
+  if (prior.mode == gpu_apriltags::ImuPriorMode::None) return true;
+  if (!std::isfinite(visual_yaw_var_rad2) || !(visual_yaw_var_rad2 > 0.0) ||
+      !std::isfinite(max_sigma) || !(max_sigma > 0.0)) {
+    return true;
+  }
+
+  double imu_yaw_rad = 0.0;
+  double imu_yaw_var_rad2 = 0.0;
+  if (prior.mode == gpu_apriltags::ImuPriorMode::PlanarFloorHeadingPrior) {
+    if (!std::isfinite(prior.yaw_rad) || !std::isfinite(prior.sigma_yaw_rad) ||
+        !(prior.sigma_yaw_rad > 0.0)) {
+      return false;
+    }
+    imu_yaw_rad = prior.yaw_rad;
+    imu_yaw_var_rad2 = prior.sigma_yaw_rad * prior.sigma_yaw_rad;
+  } else {
+    // OrientationPrior: extract field-frame yaw from R_field_robot_prior and
+    // effective yaw variance from ComputeImuPriorYawInfo.
+    const double r00 = prior.R_field_robot_prior[0];
+    const double r10 = prior.R_field_robot_prior[3];
+    if (!std::isfinite(r00) || !std::isfinite(r10)) return false;
+    imu_yaw_rad = std::atan2(r10, r00);
+    const auto info = ComputeImuPriorYawInfo(prior, T_visual);
+    if (!info.has_value() || !(*info > 0.0)) return true;
+    imu_yaw_var_rad2 = 1.0 / *info;
+  }
+
+  const double vis_yaw_rad = Pose3d::FromSE3(T_visual).ToPose2d().yaw_rad;
+  if (!std::isfinite(vis_yaw_rad) || !std::isfinite(imu_yaw_rad)) return true;
+
+  const double d_yaw = std::atan2(std::sin(vis_yaw_rad - imu_yaw_rad),
+                                  std::cos(vis_yaw_rad - imu_yaw_rad));
+  const double combined_var = visual_yaw_var_rad2 + imu_yaw_var_rad2;
+  if (!std::isfinite(combined_var) || !(combined_var > 0.0)) return true;
+  return std::abs(d_yaw) <= max_sigma * std::sqrt(combined_var);
+}
 
 struct DepthMapResult {
   bool valid{false};

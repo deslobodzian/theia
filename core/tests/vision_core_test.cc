@@ -1594,6 +1594,24 @@ TEST(FieldLayout3DRenderTest,
   EXPECT_NEAR(res.pose.pose_2d.x_m, robot_x, 0.03);
   EXPECT_NEAR(res.pose.pose_2d.y_m, robot_y, 0.03);
   EXPECT_NEAR(res.pose.pose_2d.yaw_rad, 0.0, 0.02);
+
+  // Depth-buffer occlusion check: far-side Blue Hub tags (19/20 at x=+3.041) sit
+  // directly behind the opaque Red Hub (x=-4.249..-3.041) along the +X line of
+  // sight and MUST be occluded rather than X-rayed through the Red Hub.
+  bool saw_near_hub_tag = false;
+  bool saw_occluded_far_hub_tag = false;
+  for (const auto& gt : gt_tags) {
+    if (gt.tag_id == 9 || gt.tag_id == 10) saw_near_hub_tag = true;
+    if (gt.tag_id == 19 || gt.tag_id == 20) saw_occluded_far_hub_tag = true;
+  }
+  EXPECT_TRUE(saw_near_hub_tag);
+  EXPECT_FALSE(saw_occluded_far_hub_tag);
+  for (const auto& det : res.tags) {
+    if (det.valid) {
+      EXPECT_NE(det.tag_id, 19);
+      EXPECT_NE(det.tag_id, 20);
+    }
+  }
 }
 
 }  // namespace

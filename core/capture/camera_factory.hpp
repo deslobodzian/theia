@@ -12,6 +12,7 @@
 
 #include "core/camera_source.hpp"
 #include "core/field_layout.hpp"
+#include "core/pose_history.hpp"
 
 namespace vision {
 
@@ -163,6 +164,11 @@ class SyntheticCameraSource final : public CameraSource {
 
   // Returns the synthetic ground-truth robot pose at the latest emitted frame.
   Pose2d LatestGroundTruthPose() const;
+  // Returns the synthetic ground-truth robot pose matched/interpolated at
+  // `capture_time_ns` from the bounded timestamped truth ring buffer.
+  std::optional<Pose2d> GroundTruthPoseAt(
+      int64_t capture_time_ns,
+      int64_t max_age_ns = kDefaultSimPoseMaxAgeNs) const;
   // Returns the projected AprilTags computed on the latest non-rasterized frame.
   std::vector<RenderedTagGroundTruth> LatestProjectedTags() const;
   bool UsingExternalPose() const noexcept {
@@ -208,6 +214,7 @@ class SyntheticCameraSource final : public CameraSource {
   FrameCallback frame_cb_;
   ConnectionCallback conn_cb_;
   Pose2d latest_truth_{};
+  PoseHistoryBuffer truth_history_{kDefaultSimPoseHistoryCapacity};
   std::vector<RenderedTagGroundTruth> latest_projected_tags_;
   std::atomic<bool> using_external_pose_{false};
   std::atomic<bool> running_{false};

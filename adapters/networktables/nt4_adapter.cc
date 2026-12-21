@@ -494,6 +494,8 @@ void NetworkTablesAdapter::Reconfigure(NetworkTablesConfig config) {
     last_source_wire_ts_us_ = 0;
     last_source_pub_ns_ = 0;
     has_published_source_since_sync_ = false;
+    last_fused_valid_ = false;
+    last_disagreement_alert_ = false;
     has_published_fused_since_connect_ = false;
     invalid_extrinsics_cameras_.clear();
     stage_faulted_cameras_.clear();
@@ -1147,12 +1149,18 @@ void NetworkTablesAdapter::PublishFusedPose(const FusedPoseUpdate& fused) {
   const int64_t src_ts_us = std::max<int64_t>(
       1, std::max(now_srv_us, last_source_wire_ts_us_));
 
-  // Skip duplicate fused pose publishes when timestamp has not advanced,
-  // advancing <prefix>/heartbeat only when camera frame progress occurred.
+  // Skip duplicate/backward valid fused pose publishes and unchanged invalid
+  // ticks (never dropping disagreement_alert transitions), advancing
+  // <prefix>/heartbeat only when camera frame progress occurred.
+  const bool disagreement_changed =
+      (fused.disagreement_alert != last_disagreement_alert_);
+  const bool stale_or_dup_valid_ts =
+      fused_valid && fused.timestamp_ns > 0 && last_fused_ts_ns_ > 0 &&
+      fused.timestamp_ns <= last_fused_ts_ns_;
+  const bool dup_invalid_state =
+      !fused_valid && !last_fused_valid_ && !disagreement_changed;
   if (has_published_fused_since_connect_ &&
-      fused_valid == last_fused_valid_ &&
-      ((fused.timestamp_ns > 0 && fused.timestamp_ns == last_fused_ts_ns_) ||
-       (!fused_valid && !last_fused_valid_))) {
+      (stale_or_dup_valid_ts || dup_invalid_state)) {
     if (fused.advance_heartbeat) {
       const int64_t hb = ++fused_heartbeat_;
       last_hb_wire_ts_us_ = hb_ts_us;
@@ -1264,9 +1272,12 @@ void NetworkTablesAdapter::PublishFusedPose(const FusedPoseUpdate& fused) {
 
   QueueBinaryBatchLocked(batch);
 
-  last_fused_ts_ns_ = fused.timestamp_ns;
+  if (fused.timestamp_ns > last_fused_ts_ns_) {
+    last_fused_ts_ns_ = fused.timestamp_ns;
+  }
   last_fused_wire_ts_us_ = wire_ts_us;
   last_fused_valid_ = fused_valid;
+  last_disagreement_alert_ = fused.disagreement_alert;
   has_published_fused_since_connect_ = true;
   last_publish_ns_.store(now_ns, std::memory_order_release);
 }
@@ -1767,6 +1778,8 @@ void NetworkTablesAdapter::DisconnectSocket(int& sock,
   last_camera_wire_ts_us_.clear();
   has_published_fused_since_connect_ = false;
   last_fused_ts_ns_ = 0;
+  last_fused_valid_ = false;
+  last_disagreement_alert_ = false;
   last_fused_wire_ts_us_ = 0;
   last_hb_wire_ts_us_ = 0;
   last_source_wire_ts_us_ = 0;
@@ -2142,6 +2155,8 @@ void NetworkTablesAdapter::IoLoop() {
         last_camera_wire_ts_us_.clear();
         has_published_fused_since_connect_ = false;
         last_fused_ts_ns_ = 0;
+        last_fused_valid_ = false;
+        last_disagreement_alert_ = false;
         last_fused_wire_ts_us_ = 0;
         last_hb_wire_ts_us_ = 0;
         last_source_wire_ts_us_ = 0;

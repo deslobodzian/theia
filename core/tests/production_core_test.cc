@@ -9030,5 +9030,131 @@ TEST(ProductionCoreTest,
   }
 }
 
+TEST(SyntheticCameraSourceTest,
+     GroundTruthPoseAtMatchesExactCaptureTimestampAndPhaseLocksSharedEpoch) {
+  const int64_t shared_epoch = steady_now_ns();
+  auto make_opts = [&](uint32_t id, const char* name) {
+    SyntheticCameraSource::Options opts;
+    opts.source.camera_id = id;
+    opts.source.name = name;
+    opts.source.width = 320;
+    opts.source.height = 180;
+    opts.source.fps = 50.0;  // 20 ms period
+    opts.rasterize = false;
+    opts.trajectory_epoch_ns = shared_epoch;
+    // Linear motion in X so every timestamp has a distinct ground-truth pose.
+    opts.external_pose_provider = [shared_epoch](int64_t ts_ns) -> std::optional<Pose3d> {
+      const double dt_s = static_cast<double>(ts_ns - shared_epoch) * kSecondsPerNs;
+      return Pose3d::FromSE3(MakeFieldRobotPose(2.0 + 1.5 * dt_s, 4.0, 0.2 * dt_s, 0.0));
+    };
+    return opts;
+  };
+
+  SyntheticCameraSource src0(make_opts(0, "cam0"));
+  SyntheticCameraSource src1(make_opts(1, "cam1"));
+
+  std::mutex mu;
+  std::vector<int64_t> ts0;
+  std::vector<int64_t> ts1;
+  src0.SetFrameCallback([&](const Frame& f) {
+    std::lock_guard lk(mu);
+    ts0.push_back(f.capture_time_ns());
+  });
+  src1.SetFrameCallback([&](const Frame& f) {
+    std::lock_guard lk(mu);
+    ts1.push_back(f.capture_time_ns());
+  });
+
+  ASSERT_TRUE(src0.Start());
+  // Intentionally stagger src1 startup by ~9 ms (nearly half a 20 ms period).
+  std::this_thread::sleep_for(std::chrono::milliseconds(9));
+  ASSERT_TRUE(src1.Start());
+
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (std::chrono::steady_clock::now() < deadline) {
+    {
+      std::lock_guard lk(mu);
+      if (ts0.size() >= 6u && ts1.size() >= 6u) break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  src0.Stop();
+  src1.Stop();
+
+  std::lock_guard lk(mu);
+  ASSERT_GE(ts0.size(), 6u);
+  ASSERT_GE(ts1.size(), 6u);
+
+  // 1. Verify GroundTruthPoseAt matches the exact historical frame timestamp
+  //    even after later frames overwrote LatestGroundTruthPose().
+  const int64_t older_ts = ts0[1];
+  const double expected_x =
+      2.0 + 1.5 * static_cast<double>(older_ts - shared_epoch) * kSecondsPerNs;
+  const auto gt_at_older = src0.GroundTruthPoseAt(older_ts);
+  ASSERT_TRUE(gt_at_older.has_value());
+  EXPECT_NEAR(gt_at_older->x_m, expected_x, 1e-4);
+  EXPECT_GT(std::abs(src0.LatestGroundTruthPose().x_m - gt_at_older->x_m), 0.05);
+
+  // 2. Verify phase-locked ticks after initial convergence: the last frame of
+  //    src1 must be closely aligned to one of src0's frames (not 9 ms out of phase).
+  const int64_t last_t1 = ts1.back();
+  int64_t min_delta_ns = std::numeric_limits<int64_t>::max();
+  for (int64_t t0 : ts0) {
+    min_delta_ns = std::min(min_delta_ns, std::abs(last_t1 - t0));
+  }
+  EXPECT_LT(min_delta_ns, 6LL * kNsPerMs);
+}
+
+TEST(AprilTagStageTest,
+     StoresExactImuYawInfoAndGatesBiasedGyroOnMultiTagSolve) {
+  const FieldLayout layout = MakeDefaultDemoFieldLayout();
+  const auto cam = gpu_apriltags::CameraModel::make_pinhole(
+      760.0, 760.0, 640.0, 360.0, 1280, 720);
+  const auto ext =
+      CameraExtrinsics::FromXyzYprDeg(0.25, 0.0, 0.45, 0.0, -5.0, 0.0);
+  const auto T_true = MakeFieldRobotPose(2.5, 4.0, 0.0, 0.0);
+
+  std::vector<uint8_t> gray;
+  ASSERT_GE(RenderFieldTagsGray8(layout, cam, ext, T_true, gray).size(), 2u);
+
+  PipelineConfig pcfg;
+  pcfg.detector.backend = "cpu";
+  pcfg.camera_model = cam;
+  pcfg.extrinsics = ext;
+  pcfg.layout = layout;
+  VisionPipeline pipe(pcfg);
+
+  FrameMetadata meta;
+  meta.width = 1280;
+  meta.height = 720;
+  meta.stride = 1280;
+  meta.format = PixelFormat::kGray8;
+  meta.capture_time_ns = steady_now_ns();
+  const Frame frame = Frame::Borrowed(meta, gray.data(), gray.size());
+
+  // 1. Consistent IMU prior: used_imu_prior=true and exact Fisher info recorded.
+  const auto consistent_imu =
+      gpu_apriltags::ImuPrior::make_planar_floor_heading(
+          /*yaw_rad=*/0.005, /*sigma_yaw_rad=*/0.05);
+  const auto res_ok = pipe.ProcessFrame(frame, &consistent_imu);
+  ASSERT_TRUE(res_ok.pose.valid);
+  EXPECT_TRUE(res_ok.pose.used_imu_prior);
+  ASSERT_TRUE(res_ok.pose.imu_yaw_info_rad_inv2.has_value());
+  EXPECT_NEAR(*res_ok.pose.imu_yaw_info_rad_inv2, 1.0 / (0.05 * 0.05), 25.0);
+
+  // 2. Strongly biased IMU prior (15 deg off, tight 0.015 rad sigma): must be
+  //    gated out on multi-tag solve so pose stays accurate to visual truth.
+  const auto biased_imu = gpu_apriltags::ImuPrior::make_planar_floor_heading(
+      /*yaw_rad=*/15.0 * kDegToRad, /*sigma_yaw_rad=*/0.015);
+  const auto res_gated = pipe.ProcessFrame(frame, &biased_imu);
+  ASSERT_TRUE(res_gated.pose.valid);
+  EXPECT_FALSE(res_gated.pose.used_imu_prior);
+  EXPECT_FALSE(res_gated.pose.imu_yaw_info_rad_inv2.has_value());
+  EXPECT_NEAR(res_gated.pose.pose_2d.x_m, 2.5, 0.03);
+  EXPECT_NEAR(res_gated.pose.pose_2d.y_m, 4.0, 0.03);
+  EXPECT_NEAR(res_gated.pose.pose_2d.yaw_rad, 0.0, 0.02);
+}
+
 }  // namespace
 }  // namespace vision

@@ -128,11 +128,14 @@ struct ClockSyncSnapshot {
 // slower cameras up to a bounded cap unless explicitly widened.
 double EffectiveSyncSpreadMs(double max_sync_spread_ms, double max_period_ms);
 
-// Selects synchronized recent frames across cameras within `sync_window_ns`.
-// Prefers maximizing matched camera count (>= 2), and for the same matched
-// count strictly selects the newest valid anchor (preventing stale-anchor
-// lock-in). On a partial match (2 <= matched_count < eligible), marks
-// unmatched otherwise-eligible cameras with
+// Selects synchronized recent frames across cameras within `sync_window_ns`,
+// restricting candidate anchors to a tight recency window behind the newest
+// live camera frame (whether tag-bearing or tagless) and never resurrecting an
+// older tag-bearing frame from a camera whose newest received frame is newer
+// and tagless/invalid (preventing stale-anchor lock-in during spins). Within
+// the recency window, maximizes matched camera count (>= 2) and breaks ties by
+// newest anchor timestamp. On a partial match (2 <= matched_count < eligible),
+// marks unmatched otherwise-eligible cameras with
 // `pre_exclude_reason = "timestamp_spread"` and computes `newest_cap_ns` across
 // matched/valid-pose cameras only.
 SynchronizedSelection SelectSynchronizedCameraFrames(

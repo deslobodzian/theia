@@ -1341,11 +1341,17 @@ void RasterizeTriangleHalfRes(const ScreenVert& a, const ScreenVert& b,
   }
 }
 
-void RenderField3DBackdrop(const FieldLayout& layout,
-                           const gpu_apriltags::CameraModel& camera,
-                           const gpu_apriltags::SE3& T_field_cam,
-                           const gpu_apriltags::SE3& T_cam_field,
-                           std::vector<uint8_t>& gray_out) {
+struct BackdropDepthView {
+  const float* data{nullptr};
+  int width{0};
+  int height{0};
+};
+
+BackdropDepthView RenderField3DBackdrop(const FieldLayout& layout,
+                                        const gpu_apriltags::CameraModel& camera,
+                                        const gpu_apriltags::SE3& T_field_cam,
+                                        const gpu_apriltags::SE3& T_cam_field,
+                                        std::vector<uint8_t>& gray_out) {
   const int W = camera.width;
   const int H = camera.height;
   const int hb_w = (W + 1) / 2;
@@ -1578,6 +1584,7 @@ void RenderField3DBackdrop(const FieldLayout& layout,
       x += 2;
     }
   }
+  return BackdropDepthView{hb_zbuf.data(), hb_w, hb_h};
 }
 
 }  // namespace
@@ -1597,8 +1604,10 @@ std::vector<RenderedTagGroundTruth> RenderFieldTagsGray8(
   const auto T_field_cam = T_field_robot.compose(extrinsics.ToRobotFromCamera());
   const auto T_cam_field = T_field_cam.inverse();
 
+  BackdropDepthView backdrop_zbuf{};
   if (opts.render_3d_field && layout.length_m > 0.0 && layout.width_m > 0.0) {
-    RenderField3DBackdrop(layout, camera, T_field_cam, T_cam_field, gray_out);
+    backdrop_zbuf =
+        RenderField3DBackdrop(layout, camera, T_field_cam, T_cam_field, gray_out);
   } else {
     // Subtle background checkerboard/gradient so unit tests & non-field layouts
     // keep their exact deterministic baseline backdrop.
@@ -1730,11 +1739,32 @@ std::vector<RenderedTagGroundTruth> RenderFieldTagsGray8(
     const double cell_m = c.tag->tag_size_m / static_cast<double>(wb);
     const double half_total_m = 0.5 * static_cast<double>(tw) * cell_m;
 
-    // 2x2 supersampling for crisp anti-aliased subpixel edges!
+    // 2x2 supersampling for crisp anti-aliased subpixel edges, depth-tested
+    // against the 3D field backdrop Z-buffer so Hubs/Trenches occlude tags
+    // behind them instead of letting cameras X-ray through structures.
+    const bool has_backdrop_zbuf =
+        (backdrop_zbuf.data != nullptr && backdrop_zbuf.width > 0 &&
+         backdrop_zbuf.height > 0);
+    // 5 cm depth bias absorbs half-res Z-buffer quantization at oblique angles
+    // on a tag's own backset wall/Hub/Trench face (1.2-1.8 cm behind the tag)
+    // while cleanly blocking X-ray through solid Hubs/Trenches (>= 25 cm).
+    constexpr double kTagDepthBiasM = 0.05;
+    int tag_visible_subsamples = 0;
     constexpr std::array<double, 2> kSub = {-0.25, 0.25};
     for (int py = y0; py <= y1; ++py) {
       uint8_t* row = gray_out.data() + static_cast<size_t>(py) * W;
+      const float* z_row =
+          has_backdrop_zbuf
+              ? (backdrop_zbuf.data +
+                 static_cast<size_t>(std::min(py >> 1, backdrop_zbuf.height - 1)) *
+                     static_cast<size_t>(backdrop_zbuf.width))
+              : nullptr;
       for (int px = x0; px <= x1; ++px) {
+        const double max_unoccluded_z =
+            z_row ? (static_cast<double>(
+                         z_row[std::min(px >> 1, backdrop_zbuf.width - 1)]) +
+                     kTagDepthBiasM)
+                  : std::numeric_limits<double>::infinity();
         double accum = 0.0;
         int hits = 0;
         for (double dy : kSub) {
@@ -1746,10 +1776,13 @@ std::vector<RenderedTagGroundTruth> RenderFieldTagsGray8(
             if (std::abs(D_tag[2]) < kRenderRayPlaneEps) continue;
             const double s = -T_at_cam.t[2] / D_tag[2];
             if (s <= 0.0) continue;
+            const double tag_z_cam = s * ray[2];
+            if (tag_z_cam > max_unoccluded_z) continue;
             const double tx = T_at_cam.t[0] + s * D_tag[0];
             const double ty = T_at_cam.t[1] + s * D_tag[1];
             if (std::abs(tx) <= half_outer && std::abs(ty) <= half_outer) {
               ++hits;
+              ++tag_visible_subsamples;
               if (std::abs(tx) < half_total_m && std::abs(ty) < half_total_m) {
                 const int gx = std::clamp(
                     static_cast<int>(std::floor((tx + half_total_m) / cell_m)),
@@ -1777,8 +1810,10 @@ std::vector<RenderedTagGroundTruth> RenderFieldTagsGray8(
       }
     }
 
-    visible.push_back(RenderedTagGroundTruth{
-        c.tag->id, c.corners_px, c.range_m});
+    if (!has_backdrop_zbuf || tag_visible_subsamples > 0) {
+      visible.push_back(RenderedTagGroundTruth{
+          c.tag->id, c.corners_px, c.range_m});
+    }
   }
 
   if (opts.noise_sigma > 0.0) {
