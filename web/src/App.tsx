@@ -70,6 +70,13 @@ export function initialPageFromUrl(): ActivePage {
   return parsePageFromSearch(window.location.search);
 }
 
+/** Current URL with `view` set, preserving other parameters and the hash. */
+export function buildPageUrl(href: string, page: ActivePage): string {
+  const url = new URL(href);
+  url.searchParams.set('view', page);
+  return `${url.pathname}${url.search}${url.hash}`;
+}
+
 export function formatDocumentTitle(
   activePage: ActivePage,
   selectedCameraName: string | null,
@@ -189,6 +196,18 @@ export function App() {
   useEffect(() => {
     document.title = formatDocumentTitle(activePage, selectedCamera?.name ?? null);
   }, [activePage, selectedCamera?.name]);
+
+  // Keep the page in the URL so refresh, bookmarks, and Back/Forward work.
+  useEffect(() => {
+    if (initialPageFromUrl() !== activePage) {
+      window.history.pushState(null, '', buildPageUrl(window.location.href, activePage));
+    }
+  }, [activePage]);
+  useEffect(() => {
+    const onPopState = () => setActivePage(initialPageFromUrl());
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
   const handleSelectPage = useCallback((page: ActivePage) => {
     setActivePage(page);

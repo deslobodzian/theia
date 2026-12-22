@@ -267,7 +267,10 @@ export function CameraTuningView({
       if (!cam) return;
 
       const ageMs = store.computedFrameAgeMs(cam.stable_key, nowMs);
-      const staleThresholdMs = store.staleThresholdMsForCamera(cam.stable_key);
+      // Late video from a healthy camera must not be painted over as a frozen camera.
+      const staleThresholdMs = store.isVideoDelayed(cam.stable_key, nowMs)
+        ? Number.POSITIVE_INFINITY
+        : store.staleThresholdMsForCamera(cam.stable_key);
       const ageText = formatFrameAge(ageMs, cam.enabled, 2);
       if (ageReadoutRef.current && ageText !== lastAgeText) {
         ageReadoutRef.current.textContent = ageText;
@@ -497,8 +500,15 @@ export function CameraTuningView({
   const activeStaleThresholdMs = camera
     ? store.staleThresholdMsForCamera(camera.stable_key)
     : STALE_FRAME_THRESHOLD_MS;
+  const videoDelayed = camera ? store.isVideoDelayed(camera.stable_key) : false;
   const feedback = camera
-    ? getCameraFeedback(camera, liveAgeMs, snapshot.field.name, activeStaleThresholdMs)
+    ? getCameraFeedback(
+        camera,
+        liveAgeMs,
+        snapshot.field.name,
+        activeStaleThresholdMs,
+        videoDelayed,
+      )
     : null;
   const isCalibratingCamera = Boolean(camera?.calibration_session.active);
   // During active calibration, suppress non-critical pose/calibration reminders on the video
@@ -536,7 +546,8 @@ export function CameraTuningView({
   const hasFaultAlert = visibleAlerts.some((alert) => alert.severity === 'fault');
   const fpsWarn = camera.mode_mismatch || camera.fps_degraded;
   const ageFault =
-    camera.enabled && (camera.status === 'stale' || liveAgeMs > activeStaleThresholdMs);
+    camera.enabled &&
+    (camera.status === 'stale' || (liveAgeMs > activeStaleThresholdMs && !videoDelayed));
 
   return (
     <section className="stack-md" aria-labelledby={headingId}>
@@ -735,7 +746,9 @@ export function CameraTuningView({
                 <span className="metric-sub">
                   {ageFault
                     ? `STALE (>${activeStaleThresholdMs} ms)`
-                    : `Fresh (<${activeStaleThresholdMs} ms)`}
+                    : videoDelayed
+                      ? 'Video delayed'
+                      : `Fresh (<${activeStaleThresholdMs} ms)`}
                 </span>
               </div>
 

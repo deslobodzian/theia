@@ -130,6 +130,11 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
     return connected_.load(std::memory_order_acquire) &&
            has_rtt_sync_.load(std::memory_order_acquire);
   }
+  // Monotonic counter incremented on every completed NT4 session handshake so
+  // callers can reset per-session deduplication state across reconnects.
+  uint64_t connect_generation() const noexcept {
+    return connect_generation_.load(std::memory_order_acquire);
+  }
   std::string resolved_address() const;
   bool publishing_active() const noexcept;
   int64_t last_publish_age_ms() const noexcept;
@@ -147,7 +152,10 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
 
   void PublishFrame(const FrameResult& result,
                     const CameraTelemetry& status) override;
-  void PublishFusedPose(const FusedPoseUpdate& fused);
+  // Returns true iff a valid fused pose observation was queued to a connected,
+  // clock-synced NT4 peer (false when disconnected, invalid, layout-invalid,
+  // or suppressed as a duplicate/non-advancing timestamp).
+  bool PublishFusedPose(const FusedPoseUpdate& fused);
   void PublishDemoMode(bool demo_mode);
   void SetLayoutStatus(bool layout_valid, std::string layout_load_error = {},
                        std::string layout_name = {},
@@ -322,6 +330,7 @@ class NetworkTablesAdapter final : public VisionTransportAdapter {
   std::atomic<bool> running_{false};
   std::atomic<bool> connected_{false};
   std::atomic<bool> has_rtt_sync_{false};
+  std::atomic<uint64_t> connect_generation_{0};
   std::atomic<bool> reconnect_requested_{false};
   std::atomic<int64_t> server_offset_us_{0};
   std::atomic<uint64_t> frames_published_{0};

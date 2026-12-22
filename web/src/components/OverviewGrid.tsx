@@ -130,8 +130,15 @@ function CameraOverviewCard({
   const ageSpanRef = useRef<HTMLSpanElement | null>(null);
   const liveAgeMs = store.computedFrameAgeMs(camera.stable_key);
   const staleThresholdMs = store.staleThresholdMsForCamera(camera.stable_key);
-  const statusDisp = getCameraStatusDisplay(camera, liveAgeMs, staleThresholdMs);
-  const {alerts, poseTrust} = getCameraFeedback(camera, liveAgeMs, fieldName, staleThresholdMs);
+  const videoDelayed = store.isVideoDelayed(camera.stable_key);
+  const statusDisp = getCameraStatusDisplay(camera, liveAgeMs, staleThresholdMs, videoDelayed);
+  const {alerts, poseTrust} = getCameraFeedback(
+    camera,
+    liveAgeMs,
+    fieldName,
+    staleThresholdMs,
+    videoDelayed,
+  );
   const visibleAlerts = useStabilizedAlerts(alerts, camera.stable_key);
   const hasFault = visibleAlerts.some((a) => a.severity === 'fault');
   const hasWarn = !hasFault && visibleAlerts.length > 0;
@@ -145,7 +152,8 @@ function CameraOverviewCard({
 
   const modeFlagged = camera.mode_mismatch || camera.fps_degraded;
   const ageFlagged =
-    camera.enabled && (camera.status === 'stale' || liveAgeMs > staleThresholdMs);
+    camera.enabled &&
+    (camera.status === 'stale' || (liveAgeMs > staleThresholdMs && !videoDelayed));
 
   return (
     <article className={cardTone} aria-label={`Camera ${camera.name}`}>
@@ -245,7 +253,8 @@ function CameraOverviewCard({
           className="btn btn-compact cam-card-action-btn"
           disabled={disabled}
           aria-pressed={camera.enabled}
-          aria-label={camera.enabled ? `Disable ${camera.name}` : `Enable ${camera.name}`}
+          aria-label={`${camera.enabled ? 'Enabled' : 'Disabled'}: ${camera.name}`}
+          title={camera.enabled ? `Disable ${camera.name}` : `Enable ${camera.name}`}
           onClick={onToggleEnabled}
         >
           {camera.enabled ? <IconCamera size={15} /> : <IconCameraOff size={15} />}
@@ -255,7 +264,7 @@ function CameraOverviewCard({
         <button
           type="button"
           className="btn btn-compact cam-card-action-btn"
-          aria-label={`Identify ${camera.name}`}
+          aria-label={`${camera.identify_active ? 'Identifying…' : 'Identify'} ${camera.name}`}
           onClick={onIdentify}
         >
           <IconCrosshair size={15} />
@@ -343,7 +352,8 @@ export function OverviewGrid({
       c.os_fault === 'none' &&
       c.status === 'ok' &&
       c.calibrated_for_resolution &&
-      store.computedFrameAgeMs(c.stable_key) <= store.staleThresholdMsForCamera(c.stable_key),
+      (store.isVideoDelayed(c.stable_key) ||
+        store.computedFrameAgeMs(c.stable_key) <= store.staleThresholdMsForCamera(c.stable_key)),
   ).length;
 
   const bwKbps = snapshot.bandwidth_kbps;

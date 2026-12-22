@@ -1,6 +1,7 @@
 #include "server/stream_utils.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace vision::server {
@@ -12,6 +13,19 @@ constexpr double kBoxDownsampleMinRatio = 1.5;
 constexpr double kPixelCenterOffset = 0.5;
 constexpr uint32_t kBoxAvgRoundBias = 2u;
 constexpr unsigned kBoxAvgShiftBits = 2u;
+
+// Closed-loop JPEG quality controller bounds: lower quality above 75% of the
+// bandwidth cap and restore it below 60% so the hysteresis deadband prevents
+// oscillation. Updates wait for the rolling bitrate window to reflect the
+// previous change, and a single update never cuts quality by more than half.
+constexpr double kQualityLowerAboveRatio = 0.75;
+constexpr double kQualityRaiseBelowRatio = 0.60;
+constexpr double kMaxQualityCutRatio = 0.5;
+constexpr double kQualityRaiseStep = 2.0;
+constexpr int64_t kQualityUpdateIntervalNs = 500LL * vision::kNsPerMs;
+// Caps this small cannot carry default-quality frames, so start at half.
+constexpr double kLowCapKbps = 250.0;
+constexpr double kLowCapStartRatio = 0.5;
 
 // Bitrate estimation smoothing floors and unit conversion factors.
 constexpr double kMinBitrateSpanS = 0.25;
@@ -184,6 +198,36 @@ double RollingBitrateTracker::EstimateKbps(int64_t now_ns) const {
 }
 
 void RollingBitrateTracker::Clear() { samples_.clear(); }
+
+AdaptiveJpegQuality::AdaptiveJpegQuality(double cap_kbps, int max_quality,
+                                         int min_quality)
+    : cap_kbps_(std::isfinite(cap_kbps) && cap_kbps > 0.0 ? cap_kbps : 0.0),
+      max_quality_(static_cast<double>(std::max(1, max_quality))),
+      min_quality_(static_cast<double>(
+          std::clamp(min_quality, 1, std::max(1, max_quality)))),
+      quality_(cap_kbps_ > 0.0 && cap_kbps_ <= kLowCapKbps
+                   ? std::max(min_quality_, max_quality_ * kLowCapStartRatio)
+                   : max_quality_) {}
+
+int AdaptiveJpegQuality::Update(double stream_kbps, int64_t now_ns) {
+  if (cap_kbps_ <= 0.0) return 0;
+  if (std::isnan(stream_kbps) || stream_kbps < 0.0) {
+    return quality_ >= max_quality_ ? 0 : static_cast<int>(quality_);
+  }
+  if (last_update_ns_ == 0 || now_ns < last_update_ns_) {
+    last_update_ns_ = now_ns;
+  } else if (now_ns - last_update_ns_ >= kQualityUpdateIntervalNs) {
+    last_update_ns_ = now_ns;
+    if (stream_kbps > cap_kbps_ * kQualityLowerAboveRatio) {
+      quality_ *= std::clamp(cap_kbps_ * kQualityLowerAboveRatio / stream_kbps,
+                             kMaxQualityCutRatio, 1.0);
+    } else if (stream_kbps < cap_kbps_ * kQualityRaiseBelowRatio) {
+      quality_ += kQualityRaiseStep;
+    }
+    quality_ = std::clamp(quality_, min_quality_, max_quality_);
+  }
+  return quality_ >= max_quality_ ? 0 : static_cast<int>(quality_);
+}
 
 void RollingBitrateTracker::Prune(int64_t now_ns) {
   const int64_t cutoff = now_ns - window_ns_;

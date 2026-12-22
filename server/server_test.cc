@@ -152,6 +152,42 @@ const nlohmann::json* FindCameraJson(const nlohmann::json& snap,
   return nullptr;
 }
 
+TEST(StreamUtilsTest, AdaptiveJpegQualitySettlesBelowCapAndRecovers) {
+  constexpr double kCapKbps = 5000.0;
+  constexpr int kMaxQuality = 72;
+  constexpr int kMinQuality = 25;
+  constexpr int64_t kStepNs = 500LL * vision::kNsPerMs;
+  AdaptiveJpegQuality q(kCapKbps, kMaxQuality, kMinQuality);
+  int64_t now_ns = kStepNs;
+  int limit = q.Update(0.0, now_ns);
+  EXPECT_EQ(limit, 0);
+
+  // Bitrate proportional to quality; uncapped demand is 20% over the cap.
+  const auto kbps = [&] {
+    return kCapKbps * 1.2 * (limit == 0 ? kMaxQuality : limit) / kMaxQuality;
+  };
+  for (int i = 0; i < 20; ++i) limit = q.Update(kbps(), now_ns += kStepNs);
+  EXPECT_LE(kbps(), kCapKbps * 0.76);
+  EXPECT_GE(kbps(), kCapKbps * 0.55);
+  const int settled = limit;
+  limit = q.Update(kbps(), now_ns += kStepNs);
+  EXPECT_EQ(limit, settled) << "quality oscillates at steady state";
+
+  // Overwhelming demand stops at the floor; idle restores configured quality.
+  for (int i = 0; i < 20; ++i) limit = q.Update(50000.0, now_ns += kStepNs);
+  EXPECT_EQ(limit, kMinQuality);
+  for (int i = 0; i < 40; ++i) limit = q.Update(100.0, now_ns += kStepNs);
+  EXPECT_EQ(limit, 0);
+
+  // Degenerate/invalid constructor bounds and non-finite inputs stay safe.
+  AdaptiveJpegQuality disabled(0.0, kMaxQuality, kMinQuality);
+  EXPECT_EQ(disabled.Update(10000.0, now_ns += kStepNs), 0);
+  AdaptiveJpegQuality inverted(200.0, 20, 40);
+  EXPECT_EQ(inverted.Update(std::numeric_limits<double>::quiet_NaN(),
+                            now_ns += kStepNs),
+            0);
+}
+
 TEST(StreamUtilsTest, JpegEncodeVis2DownsampleUrlDecodeAndTrueBitrate) {
   // Build a realistic 640x360 synthetic grayscale pattern with edges + gradients
   std::vector<uint8_t> src(640 * 360);

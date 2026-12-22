@@ -385,6 +385,22 @@
     aspect-ratio: auto;
   }
 
+  /* Short laptops: give the video the full viewport height and scroll to the tag table */
+  @media (min-width: 1100px) and (max-height: 859px) {
+    .camera-workspace > .tuning-drawer {
+      grid-row: 1;
+    }
+
+    .camera-workspace > .tags-table-panel {
+      grid-column: 1 / -1;
+    }
+
+    .camera-workspace {
+      grid-template-rows: max(520px, calc(100dvh - var(--header-height) - 20px)) auto;
+      block-size: auto;
+    }
+  }
+
   .camera-workspace > .tags-table-panel {
     grid-column: 1;
     grid-row: 2;
@@ -2752,6 +2768,7 @@
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
     overflow: hidden;
+    flex-shrink: 0;
     background-color: var(--surface);
   }
 
@@ -4936,8 +4953,13 @@
   }
 
   @media (min-width: 1100px) {
+    /* Fill the panel, whose height is set by the taller side column */
     .field-cockpit .field-canvas-stage {
-      max-block-size: clamp(240px, calc(100dvh - var(--header-height) - 328px), 440px);
+      flex: 1 1 auto;
+      aspect-ratio: auto;
+      block-size: 0;
+      min-block-size: clamp(240px, calc(100dvh - var(--header-height) - 328px), 440px);
+      max-block-size: none;
     }
 
     .field-cockpit .field-cockpit-map {
@@ -5699,7 +5721,7 @@
 
   .data-table tbody tr.row-held td,
   .data-table tbody tr.row-held th {
-    opacity: 0.62;
+    opacity: 0.85;
   }
 
   @container (inline-size < 520px) {

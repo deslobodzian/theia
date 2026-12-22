@@ -228,11 +228,6 @@ constexpr double kBitsPerKilobit = 1000.0;
 constexpr double kBytesPerSecondPerKbps = kBitsPerKilobit / kBitsPerByte;
 constexpr double kBwBucketMaxBurstS = 0.25;
 constexpr double kMaxBwRefillStepS = 1.0;
-constexpr double kBwQualityThrottleRatio = 0.75;
-constexpr double kBwLowCapQualityThresholdKbps = 250.0;
-constexpr double kMinAdaptiveQualityRatio = 0.25;
-constexpr double kMaxAdaptiveQualityRatio = 1.0;
-constexpr double kDefaultLowCapQualityRatio = 0.5;
 constexpr int kMinAdaptiveJpegQuality = 25;
 
 // Runtime /api/fusion UI clamp bounds (tighter than persisted config bounds).
@@ -5587,6 +5582,9 @@ void VisionServer::FusionAndNtLoop() {
   };
   std::unordered_map<std::string, uint64_t> last_frames_succeeded;
   std::unordered_map<std::string, LastCamFrameKey> last_fused_cam_seqs;
+  FusedFrameReuseTracker frame_reuse;
+  uint64_t last_nt4_connect_gen = 0;
+  bool nt4_was_clock_synced = false;
   std::deque<int64_t> fusion_tick_timestamps_ns;
   int64_t last_periodic_fusion_ns = 0;
   int64_t last_match_telemetry_ns = 0;
@@ -6180,7 +6178,34 @@ void VisionServer::FusionAndNtLoop() {
         up.max_disagreement_deg = fused.max_disagreement_deg;
         up.disagreement_alert = fused.disagreement_alert;
         up.contributing_cameras = fused.contributing_cameras;
-        nt4_adapter_->PublishFusedPose(up);
+        const bool nt4_synced_now = nt4_adapter_->clock_synced();
+        const uint64_t nt4_gen_now = nt4_adapter_->connect_generation();
+        if (nt4_gen_now != last_nt4_connect_gen ||
+            (!nt4_synced_now && nt4_was_clock_synced)) {
+          frame_reuse.Reset();
+          last_nt4_connect_gen = nt4_gen_now;
+        }
+        nt4_was_clock_synced = nt4_synced_now;
+        if (fused.valid) {
+          frame_reuse.ResetIfClockRewound(
+              fused.timestamp_ns,
+              static_cast<int64_t>(vision::kStaleFrameThresholdMs) *
+                  vision::kNsPerMs);
+          if (const auto scales =
+                  frame_reuse.StdDevScales(synced.inputs, fused)) {
+            up.x_std_m *= scales->position_scale;
+            up.y_std_m *= scales->position_scale;
+            up.yaw_std_rad *= scales->yaw_scale;
+          } else {
+            // No unpublished frame contributed: reuse the last timestamp so the
+            // adapter skips duplicate pose publication and only advances the
+            // heartbeat.
+            up.timestamp_ns = frame_reuse.last_published_timestamp_ns();
+          }
+        }
+        if (nt4_adapter_->PublishFusedPose(up)) {
+          frame_reuse.MarkPublished(synced.inputs, fused);
+        }
       }
 
       fused_opt = std::move(fused);
@@ -7699,8 +7724,10 @@ void VisionServer::BroadcastLoop() {
   const double bw_max_burst_bytes = bw_cap_bytes_per_sec * kBwBucketMaxBurstS;
   double bw_tokens_bytes = bw_max_burst_bytes;
   int64_t prev_bw_refill_ns = 0;
-  size_t bw_cam_rr_idx = 0;
-  size_t bw_client_rr_idx = 0;
+  size_t bw_video_rr_tick = 0;
+  size_t bw_fusion_client_rr_idx = 0;
+  AdaptiveJpegQuality adaptive_quality(
+      config_.bandwidth_cap_kbps, kInitialStreamQuality, kMinAdaptiveJpegQuality);
 
   auto queued_tx_bytes = [](const WsClient& c) noexcept -> size_t {
     size_t total = 0;
@@ -8026,11 +8053,11 @@ void VisionServer::BroadcastLoop() {
     // Map views need the latest solve even when camera zero's video is paused.
     // Coalesce slow readers and serialize at most once per broadcast tick.
     const size_t client_count = clients.size();
-    const size_t client_start =
-        client_count > 0u ? (bw_client_rr_idx++ % client_count) : 0u;
+    const size_t fusion_client_start =
+        client_count > 0u ? (bw_fusion_client_rr_idx++ % client_count) : 0u;
     std::vector<uint8_t> fusion_ws;
     for (size_t cli_i = 0; cli_i < client_count; ++cli_i) {
-      auto& c = clients[(client_start + cli_i) % client_count];
+      auto& c = clients[(fusion_client_start + cli_i) % client_count];
       if (!c || c->dead || (c->view != "field" && c->view != "match") ||
           c->last_fusion_revision == fusion_revision) {
         continue;
@@ -8056,20 +8083,8 @@ void VisionServer::BroadcastLoop() {
       }
     }
 
-    int adaptive_quality_cap = 0;
-    if (bw_cap_active &&
-        (config_.bandwidth_cap_kbps <= kBwLowCapQualityThresholdKbps ||
-         stream_kbps >= config_.bandwidth_cap_kbps * kBwQualityThrottleRatio)) {
-      const double ratio =
-          (stream_kbps > 0.0)
-              ? std::clamp(config_.bandwidth_cap_kbps / stream_kbps,
-                           kMinAdaptiveQualityRatio, kMaxAdaptiveQualityRatio)
-              : kDefaultLowCapQualityRatio;
-      adaptive_quality_cap = std::clamp(
-          static_cast<int>(std::lround(
-              static_cast<double>(kInitialStreamQuality) * ratio)),
-          kMinAdaptiveJpegQuality, kInitialStreamQuality);
-    }
+    const int adaptive_quality_cap =
+        bw_cap_active ? adaptive_quality.Update(stream_kbps, now_ns) : 0;
 
     const int effective_quality_cap =
         fms_low_bw_active
@@ -8088,7 +8103,17 @@ void VisionServer::BroadcastLoop() {
 
     const size_t cam_count = shed_video_for_fms ? 0u : cams.size();
     const size_t cam_start =
-        cam_count > 0 ? (bw_cam_rr_idx++ % cam_count) : 0u;
+        cam_count > 0u ? (bw_video_rr_tick % cam_count) : 0u;
+    // Rotate clients once per full camera rotation so every (camera, client)
+    // pair gets an equal turn even when cam_count and client_count share a
+    // factor (e.g. 2 cameras and 2 browser tabs).
+    const size_t video_client_start =
+        (cam_count > 0u && client_count > 0u)
+            ? ((bw_video_rr_tick / cam_count) % client_count)
+            : 0u;
+    if (cam_count > 0u) {
+      ++bw_video_rr_tick;
+    }
     for (size_t ci = 0; ci < cam_count; ++ci) {
       const auto& cam = cams[(cam_start + ci) % cam_count];
 
@@ -8134,7 +8159,7 @@ void VisionServer::BroadcastLoop() {
       bool primary_fresh = false, thumb_fresh = false;
 
       for (size_t cli_i = 0; cli_i < client_count; ++cli_i) {
-        auto& c = clients[(client_start + cli_i) % client_count];
+        auto& c = clients[(video_client_start + cli_i) % client_count];
         if (!c || c->dead) continue;
         if (bw_cap_active && bw_tokens_bytes <= 0.0) {
           break;

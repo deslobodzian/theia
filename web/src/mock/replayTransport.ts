@@ -166,6 +166,7 @@ import {
   type TalosConfigPatch,
   type TalosTransportStatus,
   type Vis2Packet,
+  RECENT_OS_REBOOT_THRESHOLD_S,
 } from '../types';
 
 // Replay simulation timing, network, recording, and synthetic physics constants.
@@ -188,7 +189,6 @@ const SIM_TICK_INTERVAL_MS = 50; // 20 Hz simulation loop
 const SNAPSHOT_PUSH_INTERVAL_MS = 500; // 2 Hz periodic snapshot push
 const IDENTIFY_PULSE_DURATION_MS = 5000; // Matches server/vision_server.cc kIdentifyPulseDurationNs
 const NT4_PUBLISH_TIMEOUT_MS = 2000; // Drop publishing_active if fusion invalid > 2 s
-const RECENT_OS_REBOOT_THRESHOLD_S = 180; // Matches core/system_health.hpp kRecentOsRebootThresholdS
 const RECENT_PROCESS_RESTART_THRESHOLD_S = 30; // Matches core/system_health.hpp kRecentProcessRestartThresholdS
 const STEADY_OS_UPTIME_OFFSET_S = 14_820; // ~4h 07m steady uptime
 const STEADY_PROCESS_UPTIME_OFFSET_S = 3420; // ~57m steady uptime

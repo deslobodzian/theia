@@ -293,6 +293,10 @@ struct TimingAndGyroState {
   bool all_yaw_propagated{false};
 };
 
+// Finite upper cap on reused-frame std-dev inflation so observations with valid
+// new position info and negligible new visual yaw info stay finite on the wire.
+constexpr double kMaxReuseStdDevScale = 1.0e4;
+
 double CameraPositionWeight(
     const PoseEstimateResult& p,
     double single_tag_trust_scale = kSingleTagTrustScale) noexcept {
@@ -307,6 +311,24 @@ double CameraPositionWeight(
           ? kMultiTagTrustScale
           : SanitizeSingleTagTrustScale(single_tag_trust_scale);
   return trust_scale / (0.5 * (sx * sx + sy * sy));
+}
+
+double CameraYawWeight(
+    const PoseEstimateResult& p,
+    double single_tag_trust_scale = kSingleTagTrustScale) noexcept {
+  // Single-tag IMU-constrained solves strip the shared gyro yaw prior during
+  // fusion, so they contribute negligible independent visual yaw information.
+  double syaw = std::isfinite(p.yaw_std_rad)
+                    ? std::max(p.yaw_std_rad, kMinInputYawStdRad)
+                    : kMinInputYawStdRad;
+  if (p.used_imu_prior && p.tag_count < kMinMultiTagCount) {
+    syaw = std::max(syaw, kImuConstrainedFallbackYawStdRad);
+  }
+  const double trust_scale =
+      (p.tag_count >= kMinMultiTagCount)
+          ? kMultiTagTrustScale
+          : SanitizeSingleTagTrustScale(single_tag_trust_scale);
+  return trust_scale / (syaw * syaw);
 }
 
 TimingAndGyroState ComputeTimingAndGyroPropagation(
@@ -1679,6 +1701,72 @@ FusionSnapshot ComputeMultiCameraFusion(
         std::hypot(base_yaw_std, timing.sigma_yaw_spread_rad));
   }
   return out;
+}
+
+std::optional<FusedStdDevScales> FusedFrameReuseTracker::StdDevScales(
+    const std::vector<PerCameraFusionInput>& inputs,
+    const FusionSnapshot& fused) const {
+  double total_pos_weight = 0.0;
+  double new_pos_weight = 0.0;
+  double total_yaw_weight = 0.0;
+  double new_yaw_weight = 0.0;
+  const size_t n = std::min(inputs.size(), fused.per_camera_poses.size());
+  for (size_t i = 0; i < n; ++i) {
+    if (!fused.per_camera_poses[i].included_in_fusion) continue;
+    const double w_pos = CameraPositionWeight(inputs[i].result.pose,
+                                              inputs[i].single_tag_trust_scale);
+    const double w_yaw = CameraYawWeight(inputs[i].result.pose,
+                                         inputs[i].single_tag_trust_scale);
+    total_pos_weight += w_pos;
+    total_yaw_weight += w_yaw;
+    const auto it = last_published_capture_ns_.find(inputs[i].stable_key);
+    if (it == last_published_capture_ns_.end() ||
+        inputs[i].capture_time_ns > it->second) {
+      new_pos_weight += w_pos;
+      new_yaw_weight += w_yaw;
+    }
+  }
+  if (!(new_pos_weight > 0.0) || !std::isfinite(total_pos_weight)) {
+    return std::nullopt;
+  }
+  const double pos_scale = std::clamp(
+      std::sqrt(total_pos_weight / new_pos_weight), 1.0, kMaxReuseStdDevScale);
+  double yaw_scale = pos_scale;
+  if (std::isfinite(total_yaw_weight) && total_yaw_weight > 0.0) {
+    yaw_scale = (new_yaw_weight > 0.0)
+                    ? std::clamp(std::sqrt(total_yaw_weight / new_yaw_weight),
+                                 1.0, kMaxReuseStdDevScale)
+                    : kMaxReuseStdDevScale;
+  }
+  return FusedStdDevScales{pos_scale, yaw_scale};
+}
+
+void FusedFrameReuseTracker::MarkPublished(
+    const std::vector<PerCameraFusionInput>& inputs,
+    const FusionSnapshot& fused) {
+  // Consumers drop non-advancing observations, so their frames stay unspent.
+  if (!fused.valid || fused.timestamp_ns <= last_published_timestamp_ns_) {
+    return;
+  }
+  last_published_timestamp_ns_ = fused.timestamp_ns;
+  const size_t n = std::min(inputs.size(), fused.per_camera_poses.size());
+  for (size_t i = 0; i < n; ++i) {
+    if (!fused.per_camera_poses[i].included_in_fusion) continue;
+    int64_t& last = last_published_capture_ns_[inputs[i].stable_key];
+    last = std::max(last, inputs[i].capture_time_ns);
+  }
+}
+
+void FusedFrameReuseTracker::ResetIfClockRewound(int64_t timestamp_ns,
+                                                 int64_t max_rewind_ns) {
+  if (last_published_timestamp_ns_ - timestamp_ns > max_rewind_ns) {
+    Reset();
+  }
+}
+
+void FusedFrameReuseTracker::Reset() noexcept {
+  last_published_timestamp_ns_ = 0;
+  last_published_capture_ns_.clear();
 }
 
 ClockSyncSnapshot ComputeClockSync(

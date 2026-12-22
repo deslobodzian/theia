@@ -87,6 +87,7 @@ export function getCameraStatusDisplay(
   cam: CameraState,
   liveAgeMs: number,
   staleThresholdMs = STALE_FRAME_THRESHOLD_MS,
+  videoDelayed = false,
 ): {
   label: string;
   severity: 'ok' | 'warn' | 'fault' | 'neutral';
@@ -109,7 +110,7 @@ export function getCameraStatusDisplay(
   if (cam.os_fault === 'open_failed' || cam.status === 'fault') {
     return {label: 'FAULT', severity: 'fault'};
   }
-  if (liveAgeMs > staleThresholdMs || cam.status === 'stale') {
+  if (cam.status === 'stale' || (liveAgeMs > staleThresholdMs && !videoDelayed)) {
     return {label: 'STALE / FROZEN', severity: 'fault'};
   }
   if (cam.os_fault === 'unknown' || cam.status === 'unknown') {
@@ -136,6 +137,9 @@ export function getCameraStatusDisplay(
   ) {
     return {label: 'DEGRADED', severity: 'warn'};
   }
+  if (videoDelayed) {
+    return {label: 'VIDEO DELAYED', severity: 'warn'};
+  }
   return {label: 'LIVE', severity: 'ok'};
 }
 
@@ -145,6 +149,7 @@ export function collectCameraAlerts(
   liveAgeMs: number,
   fieldName: string,
   staleThresholdMs = STALE_FRAME_THRESHOLD_MS,
+  videoDelayed = false,
 ): FaultAlertItem[] {
   const alerts: FaultAlertItem[] = [];
 
@@ -203,7 +208,7 @@ export function collectCameraAlerts(
       title: 'Camera Failed to Open',
       detail: cam.fault_message || 'Driver failed to open capture stream for this device.',
     });
-  } else if (liveAgeMs > staleThresholdMs || cam.status === 'stale') {
+  } else if (cam.status === 'stale' || (liveAgeMs > staleThresholdMs && !videoDelayed)) {
     alerts.push({
       id: 'stale',
       severity: 'fault',
@@ -216,6 +221,16 @@ export function collectCameraAlerts(
       severity: 'warn',
       title: 'Camera Telemetry Status Unknown',
       detail: 'Camera status or OS fault field is missing from server telemetry. Do not assume the stream is healthy.',
+    });
+  }
+
+  if (videoDelayed) {
+    alerts.push({
+      id: 'video_delayed',
+      severity: 'warn',
+      title: 'Video Preview Delayed',
+      detail:
+        'Preview frames are reaching this browser late, but the server reports the camera is capturing normally. Close other dashboard tabs or lower stream FPS or scale.',
     });
   }
 
@@ -372,8 +387,15 @@ export function getCameraFeedback(
   liveAgeMs: number,
   fieldName: string,
   staleThresholdMs = STALE_FRAME_THRESHOLD_MS,
+  videoDelayed = false,
 ) {
-  const alerts = collectCameraAlerts(cam, liveAgeMs, fieldName, staleThresholdMs);
+  const alerts = collectCameraAlerts(
+    cam,
+    liveAgeMs,
+    fieldName,
+    staleThresholdMs,
+    videoDelayed,
+  );
   const singleTag = alerts.find((alert) => alert.id === 'single_tag');
   const trust = getPoseTrustDisplay(cam.latest_result?.pose_trust ?? 'invalid');
   if (!singleTag) return {alerts, poseTrust: {...trust, title: trust.label}};

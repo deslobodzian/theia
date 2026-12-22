@@ -10,6 +10,7 @@ import {
 import {
   FAULT_SCENARIOS,
   MS_PER_S,
+  RECENT_OS_REBOOT_THRESHOLD_S,
   type AppSnapshot,
   type ConnectionState,
   type FaultScenarioId,
@@ -361,6 +362,7 @@ export function TrustSafetyHeader({
   }
 
   const health = snapshot?.system_health;
+  const osRebooted = (health?.os_uptime_s ?? 0) < RECENT_OS_REBOOT_THRESHOLD_S;
   const isTalos = isTalosTransport(snapshot);
   const nt4 = snapshot?.nt4;
   const talos = snapshot?.talos ?? null;
@@ -530,7 +532,7 @@ export function TrustSafetyHeader({
               <button
                 type="button"
                 className={`btn-save ${unsaved ? 'btn-save-dirty' : 'btn-save-clean'}`}
-                aria-label="Save to Mac mini"
+                aria-label={`${saving ? 'Saving…' : unsaved ? 'Save' : 'Saved'} to Mac mini`}
                 title={
                   unsaved
                     ? 'Unsaved changes in RAM — click to Save to Mac mini'
@@ -679,7 +681,7 @@ export function TrustSafetyHeader({
                 : undefined
           }
         >
-          <span className="trust-cell-label">Clock</span>
+          <span className="trust-cell-label">{isTalos ? 'Clock' : 'Camera Sync'}</span>
           <StatusBadge
             className="trust-badge-clock"
             severity={clockSev}
@@ -894,11 +896,17 @@ export function TrustSafetyHeader({
 
       {/* Prominent Mid-Match Reboot Warning Banner */}
       {health?.rebooted_recently && (
-        <div className="global-banner global-banner-fault" role="alert">
+        <div
+          className={`global-banner ${osRebooted ? 'global-banner-fault' : 'global-banner-warn'}`}
+          role="alert"
+        >
           <div className="banner-lead">
-            <IconXOctagon size={14} />
+            {osRebooted ? <IconXOctagon size={14} /> : <IconAlertTriangle size={14} />}
             <span>
-              RECENT REBOOT DETECTED — Mac mini OS uptime is {formatDuration(health.os_uptime_s)} (vision process {formatDuration(health.process_uptime_s)}). Confirm cameras, calibration, and {isTalos ? 'talOS IPC' : 'NT4'} publishing before match start.
+              {osRebooted
+                ? `RECENT REBOOT DETECTED — Mac mini OS uptime is ${formatDuration(health.os_uptime_s)} (vision process ${formatDuration(health.process_uptime_s)}).`
+                : `VISION SERVICE RESTARTED ${formatDuration(health.process_uptime_s)} ago — the Mac mini itself did not reboot.`}{' '}
+              Confirm cameras, calibration, and {isTalos ? 'talOS IPC' : 'NT4'} publishing before match start.
             </span>
           </div>
         </div>

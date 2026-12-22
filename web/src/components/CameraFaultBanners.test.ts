@@ -129,6 +129,10 @@ describe('CameraFaultBanners paused-stream & unknown-status trust signals', () =
       severity: 'fault',
     });
     expect(collectCameraAlerts(cam, 650, 'Field').some((a) => a.id === 'stale')).toBe(true);
+    // Late video from a server-verified camera is a warning, never a stale fault.
+    const delayed = collectCameraAlerts(cam, 650, 'Field', undefined, true);
+    expect(delayed.some((a) => a.id === 'stale')).toBe(false);
+    expect(delayed.find((a) => a.id === 'video_delayed')?.severity).toBe('warn');
   });
 
   it('shows LIVE when stream is paused and fresh', () => {

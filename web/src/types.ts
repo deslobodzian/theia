@@ -53,7 +53,8 @@ export const FRC_VH109_RADIO_LIMIT_KBPS = 7000;
 // Default aggregate Theia browser video budget leaving ~2.0 Mbps headroom inside the 7.0 Mbps VH-109 cap
 // for Driver Station control, NT4/AdvantageKit telemetry, and an optional driver camera.
 export const DEFAULT_BANDWIDTH_CAP_KBPS = 5000;
-export const BANDWIDTH_WARN_RATIO = 0.65; // Warn above 65% of radio bandwidth budget
+// The server lowers JPEG quality to hold video near 75% of budget, so warn only once that is not enough.
+export const BANDWIDTH_WARN_RATIO = 0.85;
 export const BANDWIDTH_FAULT_RATIO = 0.9; // Fault above 90% of radio bandwidth budget
 
 // Configurable FMS match-mode browser video policy (matches core/persistence.hpp kFmsStreamPolicy*).
@@ -108,6 +109,7 @@ export const MIN_DISAGREEMENT_THRESHOLD_DEG = 0.5;
 export const MAX_DISAGREEMENT_THRESHOLD_DEG = 90.0;
 
 // Timing & staleness thresholds (matches core/time.hpp kStaleFrameThresholdMs & core/frame.hpp kMaxLatencyOffsetMs).
+export const RECENT_OS_REBOOT_THRESHOLD_S = 180; // Matches core/system_health.hpp kRecentOsRebootThresholdS
 export const STALE_FRAME_THRESHOLD_MS = 500; // Max frame age before health, fusion, and UI flag stale
 export const THUMB_STALE_THRESHOLD_MS = 2000; // Max browser WS receive gap for throttled is_thumb previews before flagging frozen
 export const UNKNOWN_FRAME_AGE_MS = 1000; // Fail-closed fallback age (> STALE_FRAME_THRESHOLD_MS) when omitted

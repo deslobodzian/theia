@@ -191,6 +191,7 @@ const STALE_WATCHDOG_INTERVAL_MS = 500; // Watchdog cadence to tick HUD ages if 
 const LINK_SILENCE_TICK_MS = 1000; // Live link silence before watchdog forces a UI age tick
 // Exceeds background state poll interval (2500 ms) so paused streams trust server age until snapshots stall.
 const PAUSED_STREAM_SNAPSHOT_STALE_MS = 3500;
+const SERVER_STATE_PUSH_INTERVAL_MS = 2000; // Matches kWsStatePushIntervalNs in server/vision_server.cc
 const INITIAL_JPEG_BUFFER_BYTES = 32 * 1024; // 32 KiB reusable JPEG scratch allocation
 const INITIAL_GRAY8_BUFFER_BYTES = DEFAULT_THUMB_WIDTH_PX * DEFAULT_THUMB_HEIGHT_PX;
 
@@ -1125,6 +1126,37 @@ export class VisionStore {
     }
 
     return 0;
+  }
+
+  /**
+   * True when this browser's video is late but the server still vouches for the camera.
+   * Video shares a capped bandwidth budget across browsers, so late frames alone say nothing
+   * about capture or pose fusion. Without current server evidence the camera counts as stale.
+   */
+  isVideoDelayed(stableKey: string, nowMs = performance.now()): boolean {
+    if (this.connectionState !== 'connected' || this.lastSnapshotLocalMs <= 0) return false;
+    const cam = this.snapshot?.cameras.find((c) => c.stable_key === stableKey);
+    const buf = this.buffers.get(stableKey);
+    if (!cam || !cam.enabled || cam.stream?.enabled === false) return false;
+    if (!buf || buf.lastPacketLocalMs <= 0) return false;
+    const serverReportsHealthy =
+      cam.os_fault === 'none' &&
+      cam.status !== 'stale' &&
+      cam.status !== 'disconnected' &&
+      cam.status !== 'fault' &&
+      cam.status !== 'unknown' &&
+      cam.frame_age_ms <= STALE_FRAME_THRESHOLD_MS &&
+      buf.serverFrameAgeMs <= STALE_FRAME_THRESHOLD_MS;
+    if (!serverReportsHealthy) return false;
+    const sinceSnapMs = Math.max(0, nowMs - this.lastSnapshotLocalMs);
+    const evidenceIsCurrent =
+      sinceSnapMs <= SERVER_STATE_PUSH_INTERVAL_MS ||
+      (this.lastSnapshotLocalMs > buf.lastPacketLocalMs &&
+        sinceSnapMs <= PAUSED_STREAM_SNAPSHOT_STALE_MS);
+    return (
+      evidenceIsCurrent &&
+      this.computedFrameAgeMs(stableKey, nowMs) > this.staleThresholdMsForCamera(stableKey)
+    );
   }
 
   /**

@@ -35,7 +35,7 @@ export const TagsTable = memo(function TagsTable({
       <div
         tabIndex={0}
         role="region"
-        aria-labelledby={captionId}
+        aria-label={`Scrollable tag detections for ${camera.name}`}
         className="table-wrapper tags-table-wrapper"
       >
         <table className="data-table data-table-responsive tags-table">

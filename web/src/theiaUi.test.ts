@@ -5,6 +5,7 @@ import {
   buildConfigExportFilename,
   ConnectingState,
   formatDocumentTitle,
+  buildPageUrl,
   parsePageFromSearch,
 } from './App';
 import {CalibrationTab} from './components/CalibrationTab';
@@ -273,6 +274,7 @@ describe('Theia branding, routing, and export naming', () => {
     expect(parsePageFromSearch('?view=setup')).toBe('setup');
     expect(parsePageFromSearch('?view=overview')).toBe('overview');
     expect(parsePageFromSearch('?view=camera')).toBe('camera');
+    expect(buildPageUrl('http://mini:5805/?debug=1#x', 'setup')).toBe('/?debug=1&view=setup#x');
     expect(parsePageFromSearch('?view=field')).toBe('field');
     expect(parsePageFromSearch('?view=recordings')).toBe('recordings');
     expect(parsePageFromSearch('?view=unknown')).toBe('overview');
@@ -325,7 +327,7 @@ describe('Decluttered TrustSafetyHeader & safety banners', () => {
     expect(html).not.toContain('Recorded Replay');
     expect(html).not.toContain('Export JSON');
     expect(html).not.toContain('Import JSON');
-    expect(html).toContain('Save to Mac mini');
+    expect(html).toContain('aria-label="Saved to Mac mini"');
     expect(html).toContain('trust-badge-persistence');
   });
 

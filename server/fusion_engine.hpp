@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -115,6 +116,44 @@ struct FusionSnapshot {
   double fusion_compute_us{0.0};
   double capture_to_fusion_ms{0.0};
   std::optional<Pose2d> truth;
+};
+
+struct FusedStdDevScales {
+  double position_scale{1.0};
+  double yaw_scale{1.0};
+};
+
+// Tracks which camera frames already reached the robot in a fused observation.
+//
+// Staggered cameras each trigger a fusion that pairs the new frame with the
+// siblings' previous frames, so one frame can appear in several consecutive
+// observations. Robot pose estimators treat observations as independent, so
+// publishing the full joint precision each time would count that frame
+// repeatedly. Scaling position and yaw std devs separately by
+// sqrt(total_weight / new_weight) makes each observation carry only the
+// information of its unpublished frames (preventing e.g. a new single-tag frame
+// from double-counting an already-published multi-tag camera's tight yaw).
+class FusedFrameReuseTracker {
+ public:
+  // Std-dev multipliers (>= 1) for `fused`, or nullopt when every contributing
+  // frame was already published. `inputs` must be the inputs `fused` came from.
+  std::optional<FusedStdDevScales> StdDevScales(
+      const std::vector<PerCameraFusionInput>& inputs,
+      const FusionSnapshot& fused) const;
+  void MarkPublished(const std::vector<PerCameraFusionInput>& inputs,
+                     const FusionSnapshot& fused);
+  // Forgets history when capture time jumps backward (e.g. a replay loop).
+  void ResetIfClockRewound(int64_t timestamp_ns, int64_t max_rewind_ns);
+  // Clears history on transport disconnect/reconnect so the peer receives full
+  // precision immediately on the next session.
+  void Reset() noexcept;
+  int64_t last_published_timestamp_ns() const noexcept {
+    return last_published_timestamp_ns_;
+  }
+
+ private:
+  int64_t last_published_timestamp_ns_{0};
+  std::unordered_map<std::string, int64_t> last_published_capture_ns_;
 };
 
 struct ClockSyncSnapshot {

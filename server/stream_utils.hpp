@@ -84,4 +84,20 @@ class RollingBitrateTracker {
   std::deque<std::pair<int64_t, size_t>> samples_;
 };
 
+// Closed-loop JPEG quality limit that settles browser video below the bandwidth
+// cap, so quality degrades smoothly before the token bucket has to drop frames.
+class AdaptiveJpegQuality {
+ public:
+  AdaptiveJpegQuality(double cap_kbps, int max_quality, int min_quality);
+  // Returns the quality limit, or 0 when configured qualities need no limit.
+  int Update(double stream_kbps, int64_t now_ns);
+
+ private:
+  double cap_kbps_;
+  double max_quality_;
+  double min_quality_;
+  double quality_;
+  int64_t last_update_ns_{0};
+};
+
 }  // namespace vision::server

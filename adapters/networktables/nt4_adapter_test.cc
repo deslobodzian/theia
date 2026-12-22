@@ -739,8 +739,9 @@ TEST(Nt4AdapterTest, RealLoopbackSchemasRttGateRotation2dDedupAndUnpublish) {
   fused.tag_count = 2;
   fused.tag_ids = {4, 7};
   fused.contributing_cameras = {"front-left", "front-right"};
-  adapter.PublishFusedPose(fused);
-  adapter.PublishFusedPose(fused);  // Duplicate pose skipped, heartbeat still advances!
+  EXPECT_GE(adapter.connect_generation(), 1u);
+  EXPECT_TRUE(adapter.PublishFusedPose(fused));
+  EXPECT_FALSE(adapter.PublishFusedPose(fused));  // Duplicate pose skipped, heartbeat still advances!
 
   for (int i = 0;
        i < 60 && !(got_pose3d.load() && got_fused_pose3d.load() &&

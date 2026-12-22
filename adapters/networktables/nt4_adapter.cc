@@ -1103,9 +1103,9 @@ void NetworkTablesAdapter::PublishFrame(const FrameResult& result,
   last_publish_ns_.store(now_ns, std::memory_order_release);
 }
 
-void NetworkTablesAdapter::PublishFusedPose(const FusedPoseUpdate& fused) {
+bool NetworkTablesAdapter::PublishFusedPose(const FusedPoseUpdate& fused) {
   std::lock_guard lock(mutex_);
-  if (!config_.enabled) return;
+  if (!config_.enabled) return false;
 
   const std::string base = config_.table_prefix + "/fused";
 
@@ -1129,7 +1129,7 @@ void NetworkTablesAdapter::PublishFusedPose(const FusedPoseUpdate& fused) {
 
   if (!connected_.load(std::memory_order_acquire) ||
       !has_rtt_sync_.load(std::memory_order_acquire)) {
-    return;
+    return false;
   }
 
   const int64_t now_ns = NowNs();
@@ -1175,7 +1175,7 @@ void NetworkTablesAdapter::PublishFusedPose(const FusedPoseUpdate& fused) {
       QueueBinaryBatchLocked(hb_batch);
       last_publish_ns_.store(now_ns, std::memory_order_release);
     }
-    return;
+    return false;
   }
 
   // Never stamp invalid fused ticks with wall-clock `now_ns` ahead of an
@@ -1280,6 +1280,7 @@ void NetworkTablesAdapter::PublishFusedPose(const FusedPoseUpdate& fused) {
   last_disagreement_alert_ = fused.disagreement_alert;
   has_published_fused_since_connect_ = true;
   last_publish_ns_.store(now_ns, std::memory_order_release);
+  return fused_valid;
 }
 
 std::optional<gpu_apriltags::ImuPrior> NetworkTablesAdapter::LatestImuPrior()
@@ -2308,6 +2309,7 @@ void NetworkTablesAdapter::IoLoop() {
             });
             topic.announced = true;
           }
+          connect_generation_.fetch_add(1, std::memory_order_release);
           connected_.store(true, std::memory_order_release);
         }
       }

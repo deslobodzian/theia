@@ -2126,5 +2126,97 @@ TEST(FusionEngineUnitTest,
   EXPECT_GE(fused.yaw_std_rad, 2.0 * vision::kDegToRad - 1e-4);
 }
 
+// ============================================================================
+// Frame Reuse: Each Camera Frame's Information Is Published Once
+// ============================================================================
+
+TEST(FusionEngineUnitTest, StaggeredCamerasPublishEachFramesInformationOnce) {
+  const FieldLayout empty_layout;
+  constexpr int64_t kStaggerNs = 4LL * vision::kNsPerMs;
+  constexpr int kFrames = 20;
+  FusedFrameReuseTracker tracker;
+  FrameResult a = MakePoseFrameResult(kBaseTimeNs, 3.0, 4.0, 0.0);
+  FrameResult b = MakePoseFrameResult(kBaseTimeNs, 3.0, 4.0, 0.0);
+  double published_pos_info = 0.0;
+  double published_yaw_info = 0.0;
+  for (int k = 0; k < kFrames; ++k) {
+    const int64_t t = kBaseTimeNs + k * kStaggerNs;
+    (k % 2 == 0 ? a : b).capture_time_ns = t;
+    const std::vector<PerCameraFusionInput> ins = {
+        MakeSimpleCameraInput(0, "cam-a", "a", a),
+        MakeSimpleCameraInput(1, "cam-b", "b", b)};
+    const auto fused = ComputeMultiCameraFusion(
+        ins, empty_layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+        vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, t);
+    ASSERT_TRUE(fused.valid);
+    const auto scales = tracker.StdDevScales(ins, fused);
+    ASSERT_TRUE(scales.has_value());
+    // Equal-precision cameras: first output is all new, the rest are half new.
+    const double expected_scale = (k == 0) ? 1.0 : std::numbers::sqrt2;
+    EXPECT_NEAR(scales->position_scale, expected_scale, 1e-9);
+    EXPECT_NEAR(scales->yaw_scale, expected_scale, 1e-9);
+    published_pos_info += 2.0 / (scales->position_scale * scales->position_scale);
+    published_yaw_info += 2.0 / (scales->yaw_scale * scales->yaw_scale);
+    tracker.MarkPublished(ins, fused);
+    EXPECT_FALSE(tracker.StdDevScales(ins, fused).has_value());
+  }
+  // 21 distinct frames were seen (two at k = 0, then one per step).
+  EXPECT_NEAR(published_pos_info, kFrames + 1.0, 1e-6);
+  EXPECT_NEAR(published_yaw_info, kFrames + 1.0, 1e-6);
+
+  tracker.ResetIfClockRewound(kBaseTimeNs - vision::kNsPerS, vision::kNsPerMs);
+  EXPECT_EQ(tracker.last_published_timestamp_ns(), 0);
+}
+
+TEST(FusionEngineUnitTest,
+     ReusedMultiTagYawIsNotDoubleCountedWhenNewSingleTagCameraArrives) {
+  const FieldLayout empty_layout;
+  FusedFrameReuseTracker tracker;
+  const int64_t t0 = kBaseTimeNs;
+  const int64_t t1 = kBaseTimeNs + 4LL * vision::kNsPerMs;
+
+  // Multi-tag camera A has tight yaw (0.02 rad); single-tag camera B has very
+  // loose visual yaw (10.0 rad) and modest position uncertainty.
+  FrameResult a =
+      MakePoseFrameResult(t0, 3.0, 4.0, 0.0, 2, 0.04, 0.02, "multi_tag");
+  FrameResult b = MakePoseFrameResult(t0, 3.0, 4.0, 0.0, 1, 0.04, 10.0,
+                                      "single_tag_low_trust");
+  const std::vector<PerCameraFusionInput> ins0 = {
+      MakeSimpleCameraInput(0, "cam-a", "a", a),
+      MakeSimpleCameraInput(1, "cam-b", "b", b)};
+  const auto fused0 = ComputeMultiCameraFusion(
+      ins0, empty_layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+      vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, t0);
+  ASSERT_TRUE(fused0.valid);
+  tracker.MarkPublished(ins0, fused0);
+
+  // Only single-tag camera B delivers a new frame at t1; multi-tag A is reused.
+  b.capture_time_ns = t1;
+  const std::vector<PerCameraFusionInput> ins1 = {
+      MakeSimpleCameraInput(0, "cam-a", "a", a),
+      MakeSimpleCameraInput(1, "cam-b", "b", b)};
+  const auto fused1 = ComputeMultiCameraFusion(
+      ins1, empty_layout, kTestThresholdM, kTestThresholdDeg, nullptr,
+      vision::kStaleFrameThresholdMs, kDefaultMaxSyncSpreadMs, t1);
+  ASSERT_TRUE(fused1.valid);
+
+  const auto scales = tracker.StdDevScales(ins1, fused1);
+  ASSERT_TRUE(scales.has_value());
+  EXPECT_TRUE(std::isfinite(scales->position_scale));
+  EXPECT_TRUE(std::isfinite(scales->yaw_scale));
+  // Position gets a moderate scale (~2.3x), while yaw is scaled way up so the
+  // robot estimator does not double-count camera A's already-published yaw.
+  EXPECT_LT(scales->position_scale, 5.0);
+  EXPECT_GT(scales->yaw_scale, 100.0);
+  EXPECT_GE(fused1.yaw_std_rad * scales->yaw_scale, 10.0);
+
+  // Reset (e.g. on NT4 reconnect) clears history so full precision resumes.
+  tracker.Reset();
+  const auto after_reset = tracker.StdDevScales(ins1, fused1);
+  ASSERT_TRUE(after_reset.has_value());
+  EXPECT_NEAR(after_reset->position_scale, 1.0, 1e-9);
+  EXPECT_NEAR(after_reset->yaw_scale, 1.0, 1e-9);
+}
+
 }  // namespace
 }  // namespace vision::server

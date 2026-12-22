@@ -29,6 +29,7 @@ import {
   type FieldMeshUploadResponse,
   type FmsStreamPolicy,
   type FmsStreamPolicyResponse,
+  RECENT_OS_REBOOT_THRESHOLD_S,
   type FusionConfigPatch,
   type Nt4ConfigPatch,
   type TalosConfigPatch,
@@ -1717,7 +1718,11 @@ export const SetupTestingView = memo(function SetupTestingView({
                   {formatDuration(health.process_uptime_s)}
                 </span>
                 {health.rebooted_recently && (
-                  <StatusBadge severity="fault" label="RECENT REBOOT" />
+                  health.os_uptime_s < RECENT_OS_REBOOT_THRESHOLD_S ? (
+                    <StatusBadge severity="fault" label="RECENT REBOOT" />
+                  ) : (
+                    <StatusBadge severity="warn" label="SERVICE RESTARTED" />
+                  )
                 )}
               </dd>
             </div>

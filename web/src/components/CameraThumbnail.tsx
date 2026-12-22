@@ -92,7 +92,10 @@ export function CameraThumbnail({
 
       const cam = cameraRef.current;
       const ageMs = store.computedFrameAgeMs(cam.stable_key, nowMs);
-      const staleThresholdMs = store.staleThresholdMsForCamera(cam.stable_key);
+      // Late video from a healthy camera must not be painted over as a frozen camera.
+      const staleThresholdMs = store.isVideoDelayed(cam.stable_key, nowMs)
+        ? Number.POSITIVE_INFINITY
+        : store.staleThresholdMsForCamera(cam.stable_key);
       const ageText = formatFrameAge(ageMs, cam.enabled, 1);
 
       if (ageSpanRef?.current && ageText !== lastAgeText) {

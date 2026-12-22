@@ -321,6 +321,31 @@ describe('VisionStore non-ratcheting frame age & replay isolation', () => {
     store.stop();
   });
 
+  it('separates late video from a stale camera using current server evidence', () => {
+    const dummy = makeDummyTransport();
+    const store = createVisionStore({
+      initialMode: 'live',
+      uiThrottleMs: 0,
+      createLiveTransport: () => dummy.transport,
+    });
+    store.start();
+    const snapWith = (patch: Parameters<typeof makeCamera>[1]) =>
+      makeSnapshot([makeCamera('cam-a', {frame_age_ms: 15, status: 'ok', ...patch})]);
+    store.applySnapshot(snapWith({}), 1000);
+    store.ingestPacket(makePacket('cam-a', 1, 12), 1000);
+    expect(store.isVideoDelayed('cam-a', 1100)).toBe(false);
+
+    // Video silent, but a newer snapshot says the camera is healthy.
+    store.applySnapshot(snapWith({}), 4000);
+    expect(store.isVideoDelayed('cam-a', 5000)).toBe(true);
+    // Server evidence expired: fail closed to stale.
+    expect(store.isVideoDelayed('cam-a', 8000)).toBe(false);
+    // Server itself reports the stall.
+    store.applySnapshot(snapWith({status: 'stale', frame_age_ms: 900}), 8000);
+    expect(store.isVideoDelayed('cam-a', 8100)).toBe(false);
+    store.stop();
+  });
+
   it('uses server snapshot frame_age_ms when stream is paused and live-connected', () => {
     const dummy = makeDummyTransport();
     const store = createVisionStore({
