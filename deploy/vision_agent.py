@@ -39,6 +39,7 @@ from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 
 LABEL_MACOS = "com.frc.vision"
+TALOS_AGENT_LABEL_MACOS = "org.talos.robot"
 BUNDLE_IDENTIFIER = "com.frc.vision.server"
 CANONICAL_APP_BUNDLE_NAME = "FRCVisionServer.app"
 BUNDLE_APP_PAYLOAD_DIR = "app_payload"
@@ -4557,6 +4558,29 @@ def verb_gate_and_restart(req: Dict[str, Any]) -> Dict[str, Any]:
                 ),
             }
         svc_target = f"gui/{uid}/{LABEL_MACOS}"
+        talos_plist = os.path.join(os.path.dirname(plist_path), f"{TALOS_AGENT_LABEL_MACOS}.plist")
+        if os.path.exists(talos_plist):
+            talos_target = f"gui/{uid}/{TALOS_AGENT_LABEL_MACOS}"
+            run_cmd(["launchctl", "disable", talos_target], timeout=LAUNCHCTL_MUTATE_TIMEOUT_S)
+            if run_cmd(["launchctl", "print", talos_target], timeout=LAUNCHCTL_PRINT_TIMEOUT_S).returncode == 0:
+                run_cmd(["launchctl", "bootout", talos_target], timeout=LAUNCHCTL_MUTATE_TIMEOUT_S)
+                talos_deadline = time.monotonic() + LAUNCHCTL_UNLOAD_TIMEOUT_S
+                while time.monotonic() < talos_deadline:
+                    if (
+                        run_cmd(
+                            ["launchctl", "print", talos_target],
+                            timeout=LAUNCHCTL_UNLOAD_PROBE_TIMEOUT_S,
+                        ).returncode != 0
+                    ):
+                        break
+                    time.sleep(LAUNCHCTL_UNLOAD_POLL_INTERVAL_S)
+                else:
+                    return {
+                        "ok": False,
+                        "error": f"conflicting LaunchAgent {talos_target} did not finish unloading after launchctl bootout",
+                    }
+                time.sleep(LAUNCHCTL_TEARDOWN_GRACE_S)
+            run_cmd(["launchctl", "enable", svc_target], timeout=LAUNCHCTL_MUTATE_TIMEOUT_S)
         already_loaded = (
             run_cmd(["launchctl", "print", svc_target], timeout=LAUNCHCTL_PRINT_TIMEOUT_S).returncode == 0
         )

@@ -649,6 +649,53 @@ class MacosLaunchAgentAndWifiGuardTest(unittest.TestCase):
                 self.assertIn(["launchctl", "kickstart", "-k", "gui/501/com.frc.vision"], seen_cmds)
                 self.assertFalse(any(c[1] == "bootout" for c in seen_cmds))
 
+    def test_launchagent_hands_over_conflicting_talos_agent_without_sudo(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = os.path.join(td, "home")
+            prefix = os.path.join(td, "opt", "frc-vision")
+            plist_dir = os.path.join(home, "Library", "LaunchAgents")
+            os.makedirs(plist_dir)
+            with open(os.path.join(plist_dir, "org.talos.robot.plist"), "w", encoding="utf-8") as f:
+                f.write("<plist/>\n")
+            seen_cmds = []
+            state = {"talos_loaded": True}
+
+            def _fake_launchctl(argv, **_kw):
+                seen_cmds.append(list(argv))
+                if argv == ["launchctl", "print", "gui/501"]:
+                    return mock.MagicMock(returncode=0, stdout="gui/501 = {}\n", stderr="")
+                if argv == ["launchctl", "print", "gui/501/org.talos.robot"]:
+                    return mock.MagicMock(
+                        returncode=0 if state["talos_loaded"] else 113,
+                        stdout="state = running\n" if state["talos_loaded"] else "",
+                        stderr="",
+                    )
+                if argv == ["launchctl", "bootout", "gui/501/org.talos.robot"]:
+                    state["talos_loaded"] = False
+                    return mock.MagicMock(returncode=0, stdout="", stderr="")
+                if argv == ["launchctl", "print", "gui/501/com.frc.vision"]:
+                    return mock.MagicMock(returncode=113, stdout="", stderr="")
+                return mock.MagicMock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.dict(os.environ, {
+                "VISION_HOST_OS_OVERRIDE": "Darwin",
+                "VISION_HOME_OVERRIDE": home,
+                "VISION_UID_OVERRIDE": "501",
+            }), mock.patch.object(agent, "run_cmd", side_effect=_fake_launchctl), \
+                mock.patch.object(agent.time, "sleep"), \
+                mock.patch.object(agent, "_gate_allowed", return_value=(True, {"runtime": {"pid": None}})):
+                res = agent.verb_gate_and_restart({
+                    "prefix": prefix,
+                    "user": "outliers",
+                    "port": 5805,
+                    "enable_boot": True,
+                })
+                self.assertTrue(res["ok"], res)
+                self.assertIn(["launchctl", "disable", "gui/501/org.talos.robot"], seen_cmds)
+                self.assertIn(["launchctl", "bootout", "gui/501/org.talos.robot"], seen_cmds)
+                self.assertIn(["launchctl", "enable", "gui/501/com.frc.vision"], seen_cmds)
+                self.assertFalse(any(c[0] == "sudo" for c in seen_cmds), seen_cmds)
+
     def test_launchagent_rewrites_outdated_plist_even_without_enable_boot(self):
         with tempfile.TemporaryDirectory() as td:
             home = os.path.join(td, "home")
