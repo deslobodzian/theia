@@ -228,6 +228,7 @@ export function TrustSafetyHeader({
   const unlockTokenInputId = useId();
   const headerRef = useRef<HTMLElement | null>(null);
   const unlockDialogRef = useRef<HTMLDialogElement | null>(null);
+  const statusRef = useRef<HTMLDivElement | null>(null);
   const [themePref, setThemePref] = useState<ThemePreference>(() => readStoredTheme());
   const isDark = themePref === 'dark';
   const [lockBusy, setLockBusy] = useState(false);
@@ -421,6 +422,47 @@ export function TrustSafetyHeader({
         : connectionState === 'reconnecting' || connectionState === 'disconnected'
           ? 'fault'
           : 'warn';
+  const linkLabel =
+    transportMode === 'replay'
+      ? 'Replay'
+      : connectionState === 'connected'
+        ? linkSev === 'warn'
+          ? 'Delayed'
+          : 'Connected'
+        : connectionState === 'reconnecting'
+          ? 'Reconnecting'
+          : connectionState === 'connecting'
+            ? 'Connecting'
+            : 'Disconnected';
+  const transport = isTalos ? talosBadge : ntStatus;
+  // The bar shows the short form; hovering gives where the pictures and pose come from.
+  const sourceTitle =
+    source === 'Demo'
+      ? 'SIMULATED (--demo) · Synthetic cameras'
+      : `SIMULATED (--sim) · Synthetic cameras${isTalos ? ' via talOS IPC' : ''} · ${
+          simPoseActive
+            ? `Sim Pose (${isTalos ? 'talOS IPC' : 'Robot NT4'})`
+            : `Waiting for ${isTalos ? 'chassis' : 'robot'} pose`
+        }`;
+
+  // Diagnostics overlays the page, so a press outside it or Escape closes it.
+  useEffect(() => {
+    if (!expanded) return;
+    const onPointerDown = (ev: PointerEvent) => {
+      if (!statusRef.current?.contains(ev.target as Node)) setExpanded(false);
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key !== 'Escape') return;
+      setExpanded(false);
+      statusRef.current?.querySelector<HTMLElement>('.diagnostics-toggle')?.focus();
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [expanded]);
 
   return (
     <header ref={headerRef} className="trust-header">
@@ -504,6 +546,254 @@ export function TrustSafetyHeader({
           </button>
         </nav>
 
+        {/* One line: the data source, the link, the robot connection, then only
+            what is wrong. Every reading is behind Diagnostics, which overlays the
+            page so opening it never moves the view underneath. */}
+        <div ref={statusRef} className="header-status">
+          <div
+            className="trust-strip"
+            role="group"
+            aria-label="System trust and safety telemetry"
+          >
+            {(source === 'Demo' || source === 'Simulation') && (
+              <StatusBadge
+                className="trust-badge-demo"
+                severity={source === 'Simulation' && !simPoseActive ? 'warn' : 'primary'}
+                title={sourceTitle}
+                label={
+                  source === 'Demo'
+                    ? 'Demo'
+                    : simPoseActive
+                      ? 'Simulation'
+                      : 'Simulation, no pose yet'
+                }
+              />
+            )}
+            <StatusBadge severity={linkSev} label={linkLabel} />
+            {snapshot && (
+              <StatusBadge
+                severity={transport.severity}
+                label={`${isTalos ? 'talOS' : 'NT4'} ${transport.label.toLowerCase()}`}
+              />
+            )}
+            {health && (thermalSev === 'warn' || thermalSev === 'fault') && (
+              <StatusBadge severity={thermalSev} label={`Thermal ${health.thermal_state}`} />
+            )}
+            {clock && clockSev === 'warn' && (
+              <StatusBadge severity="warn" label={`Sync ${clock.spread_ms.toFixed(0)} ms`} title="Time spread between cameras" />
+            )}
+            <button
+              type="button"
+              className="diagnostics-toggle"
+              data-warning={issueCount > 0}
+              aria-expanded={expanded}
+              aria-controls={diagnosticsId}
+              onClick={() => setExpanded(!expanded)}
+            >
+              {issueCount > 0 && <IconAlertTriangle size={14} />}
+              Diagnostics{issueCount > 0 ? ` (${issueCount})` : ''}
+            </button>
+          </div>
+          <div id={diagnosticsId} className="diagnostics-panel" hidden={!expanded}>
+            <div
+              className="trust-readings"
+              role="group"
+              aria-label="All system readings"
+            >
+              <div
+                className="trust-cell trust-cell-link"
+                title={
+                  transportMode === 'live' && resolvedServerHost
+                    ? `Vision server: ${resolvedServerHost}`
+                    : undefined
+                }
+              >
+                <span className="trust-cell-label">Server</span>
+                <StatusBadge
+                  className="trust-badge-link"
+                  severity={linkSev}
+                  label={linkLabel}
+                />
+              </div>
+              {transportMode === 'live' && resolvedServerHost && (
+                <div className="trust-cell trust-cell-host" title={resolvedServerHost}>
+                  <span className="trust-cell-label">Server address</span>
+                  <span className="trust-cell-mono trust-link-host">{resolvedServerHost}</span>
+                </div>
+              )}
+              {transportMode === 'live' && (
+                <div className="trust-cell trust-cell-age">
+                  <span className="trust-cell-label">Heartbeat</span>
+                  <span className="trust-cell-mono trust-link-age">
+                    {formatLinkUpdateAge(lastUpdateAgeMs)}
+                  </span>
+                </div>
+              )}
+
+              {/* Thermal Health (OS/Process uptime in tooltip & Setup Diagnostics) */}
+              <div
+                className="trust-cell trust-cell-thermal"
+                title={
+                  health
+                    ? `OS uptime ${formatDuration(health.os_uptime_s)} · Process uptime ${formatDuration(health.process_uptime_s)}`
+                    : undefined
+                }
+              >
+                <span className="trust-cell-label">Thermal</span>
+                <StatusBadge
+                  className="trust-badge-thermal"
+                  severity={thermalSev}
+                  label={health ? health.thermal_state : '—'}
+                />
+              </div>
+
+              <div
+                className="trust-cell trust-cell-nt4"
+                title={
+                  isTalos
+                    ? talos
+                      ? `talOS IPC (${talos.node_name || 'vision'}) · ${
+                          talos.connected ? (talos.sim_mode ? 'Simulation' : 'Live') : 'Offline'
+                        } · ${talos.frames_published} frames · last publish ${formatTalosPublishAge(talos.last_publish_age_ms)}`
+                      : 'talOS IPC · waiting for status'
+                    : nt4
+                      ? `NT4 ${nt4.resolved_address || '—'}${nt4.team_number > 0 ? ` · Team ${nt4.team_number}` : ''}`
+                      : undefined
+                }
+              >
+                <span className="trust-cell-label">{isTalos ? 'talOS IPC' : 'NT4'}</span>
+                <StatusBadge className="trust-badge-nt4" {...(isTalos ? talosBadge : ntStatus)} />
+              </div>
+              {robotAddress && (
+                <div className="trust-cell trust-cell-address" title={robotAddress}>
+                  <span className="trust-cell-label">{isTalos ? 'Node' : 'Robot address'}</span>
+                  <span className="trust-cell-mono trust-nt4-addr">{robotAddress}</span>
+                </div>
+              )}
+
+              {/* Clock Sync */}
+              <div
+                className="trust-cell trust-cell-clock"
+                title={
+                  isTalos
+                    ? `Host monotonic clock (shared talOS IPC)${
+                        clock && Number.isFinite(clock.spread_ms)
+                          ? ` · inter-camera spread ${clock.spread_ms.toFixed(1)} ms`
+                          : ''
+                      }`
+                    : clock
+                      ? `${clock.clock_domain} clock · inter-camera spread ${clock.spread_ms.toFixed(1)} ms`
+                      : undefined
+                }
+              >
+                <span className="trust-cell-label">{isTalos ? 'Clock' : 'Camera Sync'}</span>
+                <StatusBadge
+                  className="trust-badge-clock"
+                  severity={clockSev}
+                  label={
+                    isTalos
+                      ? 'Host Monotonic'
+                      : !clock
+                        ? '—'
+                        : clock.shared_clock
+                          ? `${clock.spread_ms.toFixed(1)} ms`
+                          : `Unsynced · ${clock.spread_ms.toFixed(1)} ms`
+                  }
+                />
+              </div>
+
+              {/* Active Field Name (Full version & SHA-256 in tooltip & Setup Diagnostics) */}
+              {field && (
+                <div
+                  className="trust-cell trust-cell-field"
+                  title={
+                    fieldFullSha
+                      ? `${field.name}${fieldVersion ? ` (v${fieldVersion})` : ''} · SHA-256: ${fieldFullSha}`
+                      : field.name
+                  }
+                >
+                  <span className="trust-cell-label">Field</span>
+                  <span className="trust-cell-mono trust-field-name">
+                    {field.name}
+                  </span>
+                </div>
+              )}
+            </div>
+            {/* talOS IPC Offline / Sim Waiting Warning Banner */}
+            {isTalos && talosIssue && (
+              <div className="global-banner global-banner-warn" role="alert">
+                <div className="banner-lead">
+                  <IconAlertTriangle size={14} />
+                  <span>
+                    {!talos?.connected
+                      ? `talOS IPC OFFLINE (${talos?.node_name || 'vision'}): Vision node is not connected to talOS IPC. Pose observations are not reaching pose_estimator.`
+                      : `talOS IPC waiting for simulated chassis pose (${talos.node_name || 'vision'}) — synthetic cameras are waiting for /sim/state/chassis.`}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-compact"
+                  onClick={() => {
+                    setExpanded(false);
+                    onSelectPage('setup');
+                  }}
+                >
+                  Check talOS Settings
+                </button>
+              </div>
+            )}
+
+            {/* NT4 Disconnected / Waiting for RTT Clock Sync / Wrong Team Warning Banner */}
+            {!isTalos && nt4 && ntIssue && (
+              <div className="global-banner global-banner-warn" role="alert">
+                <div className="banner-lead">
+                  <IconAlertTriangle size={14} />
+                  <span>
+                    {nt4.connected && nt4.clock_synced === false
+                      ? `Waiting for NT4 RTT clock sync (${nt4.resolved_address}) — poses are gated until Mac mini <-> roboRIO timestamp offset stabilizes.`
+                      : `NT4 ${!nt4.connected ? 'DISCONNECTED' : nt4.publishing_active ? 'WARNING' : 'NOT PUBLISHING'} (${nt4.resolved_address}${
+                          nt4.team_number > 0 ? `, Team ${nt4.team_number}` : ''
+                        }): ${
+                          nt4.warning ||
+                          'Robot code is offline or wrong team number configured. Poses are NOT reaching the roboRIO.'
+                        }`}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-compact"
+                  onClick={() => {
+                    setExpanded(false);
+                    onSelectPage('setup');
+                  }}
+                >
+                  Check NT4 Settings
+                </button>
+              </div>
+            )}
+
+            {snapshot?.config_warnings && snapshot.config_warnings.length > 0 && (
+              <div className="global-banner global-banner-warn" role="alert">
+                <div className="banner-lead">
+                  <IconAlertTriangle size={14} />
+                  <span>
+                    CONFIG WARNING{snapshot.config_warnings.length > 1 ? 'S' : ''} —{' '}
+                    {snapshot.config_warnings.join(' · ')}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {!issueCount && (
+              <div className="diagnostics-empty">
+                {isTalos
+                  ? 'No talOS IPC or configuration warnings.'
+                  : 'No NT4 or configuration warnings.'}
+              </div>
+            )}
+          </div>
+        </div>
+
         <div className="header-controls">
           <div className="header-save-slot">
             {monitoring ? (
@@ -576,248 +866,6 @@ export function TrustSafetyHeader({
             {isDark ? <IconSun size={15} /> : <IconMoon size={15} />}
           </button>
         </div>
-      </div>
-
-      {/* Keep each heading and reading together when Diagnostics reveals more columns. */}
-      <div
-        className="trust-strip"
-        role="group"
-        aria-label="System trust and safety telemetry"
-        data-expanded={expanded}
-      >
-        <div
-          className="trust-cell trust-cell-link"
-          title={
-            transportMode === 'live' && resolvedServerHost
-              ? `Vision server: ${resolvedServerHost}`
-              : undefined
-          }
-        >
-          <span className="trust-cell-label">Server</span>
-          <StatusBadge
-            className="trust-badge-link"
-            severity={linkSev}
-            label={
-              transportMode === 'replay'
-                ? 'SIM REPLAY'
-                : connectionState === 'connected'
-                  ? linkSev === 'warn' ? 'Delayed' : 'Connected'
-                  : connectionState === 'reconnecting'
-                    ? 'Reconnecting'
-                    : connectionState === 'connecting'
-                      ? 'Connecting'
-                      : 'Disconnected'
-            }
-          />
-        </div>
-        {transportMode === 'live' && resolvedServerHost && (
-          <div className="trust-cell trust-cell-host" title={resolvedServerHost}>
-            <span className="trust-cell-label">Server address</span>
-            <span className="trust-cell-mono trust-link-host">{resolvedServerHost}</span>
-          </div>
-        )}
-        {transportMode === 'live' && (
-          <div className="trust-cell trust-cell-age">
-            <span className="trust-cell-label">Heartbeat</span>
-            <span className="trust-cell-mono trust-link-age">
-              {formatLinkUpdateAge(lastUpdateAgeMs)}
-            </span>
-          </div>
-        )}
-
-        {/* Thermal Health (OS/Process uptime in tooltip & Setup Diagnostics) */}
-        <div
-          className="trust-cell trust-cell-thermal"
-          title={
-            health
-              ? `OS uptime ${formatDuration(health.os_uptime_s)} · Process uptime ${formatDuration(health.process_uptime_s)}`
-              : undefined
-          }
-        >
-          <span className="trust-cell-label">Thermal</span>
-          <StatusBadge
-            className="trust-badge-thermal"
-            severity={thermalSev}
-            label={health ? health.thermal_state : '—'}
-          />
-        </div>
-
-        <div
-          className="trust-cell trust-cell-nt4"
-          title={
-            isTalos
-              ? talos
-                ? `talOS IPC (${talos.node_name || 'vision'}) · ${
-                    talos.connected ? (talos.sim_mode ? 'Simulation' : 'Live') : 'Offline'
-                  } · ${talos.frames_published} frames · last publish ${formatTalosPublishAge(talos.last_publish_age_ms)}`
-                : 'talOS IPC · waiting for status'
-              : nt4
-                ? `NT4 ${nt4.resolved_address || '—'}${nt4.team_number > 0 ? ` · Team ${nt4.team_number}` : ''}`
-                : undefined
-          }
-        >
-          <span className="trust-cell-label">{isTalos ? 'talOS IPC' : 'NT4'}</span>
-          <StatusBadge className="trust-badge-nt4" {...(isTalos ? talosBadge : ntStatus)} />
-        </div>
-        {robotAddress && (
-          <div className="trust-cell trust-cell-address" title={robotAddress}>
-            <span className="trust-cell-label">{isTalos ? 'Node' : 'Robot address'}</span>
-            <span className="trust-cell-mono trust-nt4-addr">{robotAddress}</span>
-          </div>
-        )}
-
-        {/* Clock Sync */}
-        <div
-          className="trust-cell trust-cell-clock"
-          title={
-            isTalos
-              ? `Host monotonic clock (shared talOS IPC)${
-                  clock && Number.isFinite(clock.spread_ms)
-                    ? ` · inter-camera spread ${clock.spread_ms.toFixed(1)} ms`
-                    : ''
-                }`
-              : clock
-                ? `${clock.clock_domain} clock · inter-camera spread ${clock.spread_ms.toFixed(1)} ms`
-                : undefined
-          }
-        >
-          <span className="trust-cell-label">{isTalos ? 'Clock' : 'Camera Sync'}</span>
-          <StatusBadge
-            className="trust-badge-clock"
-            severity={clockSev}
-            label={
-              isTalos
-                ? 'Host Monotonic'
-                : !clock
-                  ? '—'
-                  : clock.shared_clock
-                    ? `${clock.spread_ms.toFixed(1)} ms`
-                    : `Unsynced · ${clock.spread_ms.toFixed(1)} ms`
-            }
-          />
-        </div>
-
-        {/* Active Field Name (Full version & SHA-256 in tooltip & Setup Diagnostics) */}
-        {field && (
-          <div
-            className="trust-cell trust-cell-field"
-            title={
-              fieldFullSha
-                ? `${field.name}${fieldVersion ? ` (v${fieldVersion})` : ''} · SHA-256: ${fieldFullSha}`
-                : field.name
-            }
-          >
-            <span className="trust-cell-label">Field</span>
-            <span className="trust-cell-mono trust-field-name">
-              {field.name}
-            </span>
-          </div>
-        )}
-        <button
-          type="button"
-          className="diagnostics-toggle"
-          data-warning={issueCount > 0}
-          aria-expanded={expanded}
-          aria-controls={diagnosticsId}
-          onClick={() => setExpanded(!expanded)}
-        >
-          {issueCount > 0 && <IconAlertTriangle size={14} />}
-          Diagnostics{issueCount > 0 ? ` (${issueCount})` : ''}
-        </button>
-      </div>
-      {(source === 'Demo' || source === 'Simulation') && (
-        <div className="source-indicator" role="status">
-          <StatusBadge
-            className="trust-badge-demo"
-            severity={source === 'Simulation' && !simPoseActive ? 'warn' : 'primary'}
-            title={
-              source === 'Simulation'
-                ? isTalos
-                  ? 'SIMULATED (--sim) · Synthetic cameras via talOS IPC'
-                  : 'SIMULATED (--sim) · Synthetic cameras'
-                : 'SIMULATED (--demo) · Synthetic cameras'
-            }
-            label={
-              source === 'Demo'
-                ? 'Demo · Synthetic cameras'
-                : simPoseActive
-                  ? isTalos
-                    ? 'Simulation · Sim Pose (talOS IPC)'
-                    : 'Simulation · Sim Pose (Robot NT4)'
-                  : isTalos
-                    ? 'Simulation · Waiting for chassis pose'
-                    : 'Simulation · Waiting for robot pose'
-            }
-          />
-        </div>
-      )}
-      <div id={diagnosticsId} hidden={!expanded}>
-        {/* talOS IPC Offline / Sim Waiting Warning Banner */}
-        {isTalos && talosIssue && (
-          <div className="global-banner global-banner-warn" role="alert">
-            <div className="banner-lead">
-              <IconAlertTriangle size={14} />
-              <span>
-                {!talos?.connected
-                  ? `talOS IPC OFFLINE (${talos?.node_name || 'vision'}): Vision node is not connected to talOS IPC. Pose observations are not reaching pose_estimator.`
-                  : `talOS IPC waiting for simulated chassis pose (${talos.node_name || 'vision'}) — synthetic cameras are waiting for /sim/state/chassis.`}
-              </span>
-            </div>
-            <button
-              type="button"
-              className="btn btn-compact"
-              onClick={() => onSelectPage('setup')}
-            >
-              Check talOS Settings
-            </button>
-          </div>
-        )}
-
-        {/* NT4 Disconnected / Waiting for RTT Clock Sync / Wrong Team Warning Banner */}
-        {!isTalos && nt4 && ntIssue && (
-          <div className="global-banner global-banner-warn" role="alert">
-            <div className="banner-lead">
-              <IconAlertTriangle size={14} />
-              <span>
-                {nt4.connected && nt4.clock_synced === false
-                  ? `Waiting for NT4 RTT clock sync (${nt4.resolved_address}) — poses are gated until Mac mini <-> roboRIO timestamp offset stabilizes.`
-                  : `NT4 ${!nt4.connected ? 'DISCONNECTED' : nt4.publishing_active ? 'WARNING' : 'NOT PUBLISHING'} (${nt4.resolved_address}${
-                      nt4.team_number > 0 ? `, Team ${nt4.team_number}` : ''
-                    }): ${
-                      nt4.warning ||
-                      'Robot code is offline or wrong team number configured. Poses are NOT reaching the roboRIO.'
-                    }`}
-              </span>
-            </div>
-            <button
-              type="button"
-              className="btn btn-compact"
-              onClick={() => onSelectPage('setup')}
-            >
-              Check NT4 Settings
-            </button>
-          </div>
-        )}
-
-        {snapshot?.config_warnings && snapshot.config_warnings.length > 0 && (
-          <div className="global-banner global-banner-warn" role="alert">
-            <div className="banner-lead">
-              <IconAlertTriangle size={14} />
-              <span>
-                CONFIG WARNING{snapshot.config_warnings.length > 1 ? 'S' : ''} —{' '}
-                {snapshot.config_warnings.join(' · ')}
-              </span>
-            </div>
-          </div>
-        )}
-
-        {!issueCount && (
-          <div className="diagnostics-empty">
-            {isTalos
-              ? 'No talOS IPC or configuration warnings.'
-              : 'No NT4 or configuration warnings.'}
-          </div>
-        )}
       </div>
 
       {/* Slim Compact Alert Bars (shown ONLY when active — zero duplication) */}

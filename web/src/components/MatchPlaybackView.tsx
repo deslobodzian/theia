@@ -52,8 +52,8 @@ import {
   IconPlay,
   IconRefresh,
   IconSettings,
-  IconTrash,
 } from './Icons';
+import {ConfirmDeleteButton} from './ConfirmDeleteButton';
 import {
   DEFAULT_MATCH_OVERLAY_OPTIONS,
   renderMatchOverlayCanvas,
@@ -1509,14 +1509,11 @@ export const MatchPlaybackView = memo(function MatchPlaybackView({
                     <IconDownload size={14} />
                     <span>Download Telemetry JSON</span>
                   </button>
-                  <button
-                    type="button"
-                    className="btn btn-danger btn-compact"
-                    disabled={
-                      disabled ||
-                      selectedMatch.status === 'recording' ||
-                      deletingMatchId === selectedMatch.match_id
-                    }
+                  <ConfirmDeleteButton
+                    key={selectedMatch.match_id}
+                    noun="Match"
+                    busy={deletingMatchId === selectedMatch.match_id}
+                    disabled={disabled || selectedMatch.status === 'recording'}
                     title={
                       selectedMatch.status === 'recording'
                         ? 'Stop recording before deleting the active match.'
@@ -1524,15 +1521,8 @@ export const MatchPlaybackView = memo(function MatchPlaybackView({
                           ? 'Unlock Match Lock to delete match recordings.'
                           : 'Delete this match and all of its camera tracks.'
                     }
-                    onClick={() => void handleDeleteSelectedMatch()}
-                  >
-                    <IconTrash size={14} />
-                    <span>
-                      {deletingMatchId === selectedMatch.match_id
-                        ? 'Deleting…'
-                        : 'Delete Match'}
-                    </span>
-                  </button>
+                    onDelete={() => void handleDeleteSelectedMatch()}
+                  />
                 </div>
               </div>
 
@@ -1666,25 +1656,25 @@ export const MatchPlaybackView = memo(function MatchPlaybackView({
                         </div>
                       ) : (
                         <div className="match-video-fallback">
-                          <canvas
-                            ref={(el) => {
-                              if (el) {
-                                overlayCanvasRefs.current.set(track.camera_key, el);
-                              } else {
-                                overlayCanvasRefs.current.delete(track.camera_key);
-                              }
-                            }}
-                            className="match-video-overlay"
-                            aria-hidden="true"
-                          />
+                          <div className="match-video-fallback-stage">
+                            <canvas
+                              ref={(el) => {
+                                if (el) {
+                                  overlayCanvasRefs.current.set(track.camera_key, el);
+                                } else {
+                                  overlayCanvasRefs.current.delete(track.camera_key);
+                                }
+                              }}
+                              className="match-video-overlay"
+                              aria-hidden="true"
+                            />
+                          </div>
                           <div className="match-video-fallback-body">
-                            <span className="badge badge-neutral mono">
-                              {track.codec || 'non-browser track'}
-                            </span>
                             <p className="field-hint">
-                              Browser video preview unavailable for this track codec (
-                              {track.frames_written} frames captured). Synchronized
-                              detection overlays &amp; telemetry timeline remain active.
+                              Browser video preview unavailable for this track codec
+                              (<code>{track.codec || 'unknown'}</code>,{' '}
+                              {track.frames_written} frames). Detections and the
+                              timeline still play.
                             </p>
                             {resolvedUrl && (
                               <a

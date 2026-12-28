@@ -1129,7 +1129,7 @@ export class SlamWebGl2Renderer {
     gl.viewport(0, 0, pixelW, pixelH);
 
     if (options.theme === 'dark') {
-      gl.clearColor(0.039, 0.051, 0.071, 1.0); // Matches #0a0d12
+      gl.clearColor(0.067, 0.071, 0.075, 1.0); // Matches #111213
     } else {
       gl.clearColor(0.957, 0.961, 0.969, 1.0); // Matches #F4F5F7
     }
@@ -1285,7 +1285,7 @@ export function renderSlamCloud2dFallback(
   const ch = options.logicalHeight;
   if (cw <= 0 || ch <= 0) return;
 
-  ctx.fillStyle = options.theme === 'dark' ? '#0a0d12' : '#F4F5F7';
+  ctx.fillStyle = options.theme === 'dark' ? '#111213' : '#F4F5F7';
   ctx.fillRect(0, 0, cw, ch);
 
   const mvp = buildViewProjectionMatrix(cam, cw / Math.max(1, ch));

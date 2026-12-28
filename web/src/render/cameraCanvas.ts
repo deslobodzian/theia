@@ -747,7 +747,7 @@ function drawRegularLatticePreview(
     const color = CHECKERBOARD_ROW_COLORS[rowIdx % CHECKERBOARD_ROW_COLORS.length];
     ctx.beginPath();
     ctx.arc(pt.x, pt.y, haloR, 0, Math.PI * 2);
-    ctx.fillStyle = '#11161D';
+    ctx.fillStyle = '#0c0d0e';
     ctx.fill();
 
     ctx.beginPath();
@@ -866,7 +866,7 @@ function drawCharucoPreview(
     const color = CHECKERBOARD_ROW_COLORS[pt.ir % CHECKERBOARD_ROW_COLORS.length];
     ctx.beginPath();
     ctx.arc(pt.x, pt.y, haloR, 0, Math.PI * 2);
-    ctx.fillStyle = '#11161D';
+    ctx.fillStyle = '#0c0d0e';
     ctx.fill();
 
     ctx.beginPath();
@@ -1370,7 +1370,7 @@ function drawTagOverlay(
       const [px, py] = pts[i];
       ctx.beginPath();
       ctx.arc(px, py, 3.5, 0, Math.PI * 2);
-      ctx.fillStyle = '#11161D';
+      ctx.fillStyle = '#0c0d0e';
       ctx.fill();
       ctx.beginPath();
       ctx.arc(px, py, 2.2, 0, Math.PI * 2);
@@ -1510,7 +1510,7 @@ export function renderCameraCanvas(
     DEFAULT_STREAM_HEIGHT_PX;
 
   // Matte instrument background
-  ctx.fillStyle = '#11161D';
+  ctx.fillStyle = '#0c0d0e';
   ctx.fillRect(0, 0, cw, ch);
 
   const rotDeg = getCameraDisplayRotationDeg(cameraState?.extrinsics);
@@ -1716,7 +1716,7 @@ export function renderCameraCanvas(
           const kp = sourcePointToCanvasPoint(pt[0], pt[1], srcW, srcH, videoRect, rotDeg);
           ctx.beginPath();
           ctx.arc(kp.x, kp.y, kpHaloR, 0, Math.PI * 2);
-          ctx.fillStyle = '#11161D';
+          ctx.fillStyle = '#0c0d0e';
           ctx.fill();
           ctx.beginPath();
           ctx.arc(kp.x, kp.y, kpDotR, 0, Math.PI * 2);
@@ -1875,7 +1875,7 @@ export function renderCameraCanvas(
       videoRect.y + videoRect.h * 0.5,
       'rgba(17, 22, 29, 0.90)',
       '#CBD2DA',
-      '#2A3646',
+      '#3d4043',
       compact ? 11 : 13,
       MONO_FONT,
       videoRect,

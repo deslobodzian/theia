@@ -181,6 +181,14 @@ export function formatNt4ServerHostHint(
   };
 }
 
+const SETUP_SECTIONS = [
+  {id: 'robot', label: 'Robot & field'},
+  {id: 'fusion', label: 'Fusion & backup'},
+  {id: 'diagnostics', label: 'Diagnostics'},
+  {id: 'testing', label: 'Testing'},
+] as const;
+type SetupSection = (typeof SETUP_SECTIONS)[number]['id'];
+
 export const SetupTestingView = memo(function SetupTestingView({
   snapshot,
   transportMode,
@@ -236,6 +244,7 @@ export const SetupTestingView = memo(function SetupTestingView({
   const isTalos = isTalosTransport(snapshot);
   const talos = snapshot.talos ?? null;
 
+  const [section, setSection] = useState<SetupSection>('robot');
   const [ntEnabled, setNtEnabled] = useState(Boolean(nt4?.enabled));
   const [fmsPolicyBusy, setFmsPolicyBusy] = useState(false);
   const [ntUseImuPrior, setNtUseImuPrior] = useState(
@@ -549,17 +558,24 @@ export const SetupTestingView = memo(function SetupTestingView({
 
   return (
     <section className="stack-lg" aria-labelledby={headingId}>
-      <div className="page-intro">
-        <div>
-          <h2 id={headingId} className="page-intro-title">
-            Setup &amp; Testing
-          </h2>
-          <p className="field-hint">
-            {isTalos
-              ? 'Robot configuration, field layout, talOS IPC, system diagnostics, and simulation tools.'
-              : 'Robot configuration, field layout, NetworkTables 4.1, system diagnostics, and simulation tools.'}
-          </p>
-        </div>
+      <h2 id={headingId} className="visually-hidden">
+        Setup &amp; Testing
+      </h2>
+      {/* Every section stays mounted, so switching never drops a half-typed setting. */}
+      <div className="tablist" role="tablist" aria-label="Setup sections">
+        {SETUP_SECTIONS.map(({id, label}) => (
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            className="tab-btn"
+            aria-selected={section === id}
+            aria-controls={`${headingId}-${id}`}
+            onClick={() => setSection(id)}
+          >
+            {label}
+          </button>
+        ))}
       </div>
 
       <UnsavedChangesBanner
@@ -575,8 +591,14 @@ export const SetupTestingView = memo(function SetupTestingView({
       />
 
       {/* Section 1: Robot & Field Setup */}
-      <section className="stack-sm" aria-labelledby={robotFieldHeadingId}>
-        <h2 id={robotFieldHeadingId} className="section-subheading">
+      <section
+        id={`${headingId}-robot`}
+        className="stack-sm"
+        role="tabpanel"
+        aria-labelledby={robotFieldHeadingId}
+        hidden={section !== 'robot'}
+      >
+        <h2 id={robotFieldHeadingId} className="visually-hidden">
           1. Robot &amp; Field Setup
         </h2>
 
@@ -1412,8 +1434,14 @@ export const SetupTestingView = memo(function SetupTestingView({
       </section>
 
       {/* Section 2: Fusion Thresholds & Configuration Backup */}
-      <section className="stack-sm" aria-labelledby={fusionBackupHeadingId}>
-        <h2 id={fusionBackupHeadingId} className="section-subheading">
+      <section
+        id={`${headingId}-fusion`}
+        className="stack-sm"
+        role="tabpanel"
+        aria-labelledby={fusionBackupHeadingId}
+        hidden={section !== 'fusion'}
+      >
+        <h2 id={fusionBackupHeadingId} className="visually-hidden">
           2. Fusion Thresholds &amp; Configuration Backup
         </h2>
 
@@ -1536,8 +1564,14 @@ export const SetupTestingView = memo(function SetupTestingView({
       </section>
 
       {/* Section 3: System Diagnostics (Read-Only) */}
-      <section className="stack-sm" aria-labelledby={diagnosticsHeadingId}>
-        <h2 id={diagnosticsHeadingId} className="section-subheading">
+      <section
+        id={`${headingId}-diagnostics`}
+        className="stack-sm"
+        role="tabpanel"
+        aria-labelledby={diagnosticsHeadingId}
+        hidden={section !== 'diagnostics'}
+      >
+        <h2 id={diagnosticsHeadingId} className="visually-hidden">
           3. System Diagnostics (Read-Only)
         </h2>
 
@@ -1782,8 +1816,14 @@ export const SetupTestingView = memo(function SetupTestingView({
       </section>
 
       {/* Section 4: Testing & Simulation (Quarantined at bottom) */}
-      <section className="stack-sm" aria-labelledby={testingHeadingId}>
-        <h2 id={testingHeadingId} className="section-subheading">
+      <section
+        id={`${headingId}-testing`}
+        className="stack-sm"
+        role="tabpanel"
+        aria-labelledby={testingHeadingId}
+        hidden={section !== 'testing'}
+      >
+        <h2 id={testingHeadingId} className="visually-hidden">
           4. Testing &amp; Simulation
         </h2>
 

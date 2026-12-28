@@ -166,21 +166,21 @@ function readThemeColors(canvas: HTMLCanvasElement): ThemeColors {
     cs.getPropertyValue(name).trim() || fallback;
 
   return {
-    canvasBg: readVar('--surface-alt', isDark ? '#19212c' : '#f1f3f6'),
-    gridLine: isDark ? 'rgba(147, 163, 184, 0.14)' : 'rgba(82, 96, 113, 0.14)',
-    chassisFill: isDark ? '#233040' : '#dce3ec',
-    chassisTop: isDark ? '#2b3a4d' : '#e8edf4',
-    chassisStroke: isDark ? '#4a5d75' : '#94a3b8',
-    frontAccent: readVar('--primary', isDark ? '#60a5fa' : '#005fcc'),
+    canvasBg: readVar('--surface-alt', isDark ? '#232527' : '#f0f0ee'),
+    gridLine: isDark ? 'rgba(160, 163, 165, 0.14)' : 'rgba(90, 93, 96, 0.14)',
+    chassisFill: isDark ? '#303336' : '#dededc',
+    chassisTop: isDark ? '#3a3d40' : '#eaeae8',
+    chassisStroke: isDark ? '#5d6063' : '#a0a3a5',
+    frontAccent: readVar('--primary', isDark ? '#58b8ab' : '#0f6f64'),
     axisX: readVar('--fault', isDark ? '#f87171' : '#c81e3a'),
     axisY: readVar('--ok', isDark ? '#2dd4a8' : '#0a7a59'),
-    axisZ: readVar('--primary', isDark ? '#60a5fa' : '#005fcc'),
+    axisZ: readVar('--info', isDark ? '#8fb3dd' : '#1f5a9e'),
     ink: readVar('--ink', isDark ? '#edf2f7' : '#111827'),
     inkMuted: readVar('--ink-muted', isDark ? '#93a3b8' : '#526071'),
     camBody: isDark ? '#e2e8f0' : '#1e293b',
     camStroke: isDark ? '#0f172a' : '#0f172a',
-    frustumFill: isDark ? 'rgba(96, 165, 250, 0.18)' : 'rgba(0, 95, 204, 0.14)',
-    frustumStroke: isDark ? 'rgba(147, 197, 253, 0.62)' : 'rgba(0, 95, 204, 0.48)',
+    frustumFill: isDark ? 'rgba(88, 184, 171, 0.18)' : 'rgba(15, 111, 100, 0.14)',
+    frustumStroke: isDark ? 'rgba(127, 208, 197, 0.62)' : 'rgba(15, 111, 100, 0.48)',
     rayAccent: readVar('--warn', isDark ? '#f59e0b' : '#b45309'),
   };
 }

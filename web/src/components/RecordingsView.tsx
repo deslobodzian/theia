@@ -15,7 +15,8 @@ import type {
   RecordingSummary,
 } from '../types';
 import {StatusBadge} from './CameraFaultBanners';
-import {IconArchive, IconDownload, IconPlay, IconRefresh, IconTrash} from './Icons';
+import {IconArchive, IconDownload, IconPlay, IconRefresh,} from './Icons';
+import {ConfirmDeleteButton} from './ConfirmDeleteButton';
 import {MatchPlaybackView} from './MatchPlaybackView';
 
 export type RecordingsMode = 'matches' | 'snapshots';
@@ -413,15 +414,13 @@ export const RecordingsView = memo(function RecordingsView({
                       </button>
                     )}
 
-                    <button
-                      type="button"
-                      className="btn btn-danger btn-compact"
-                      disabled={disabled || deleting}
-                      onClick={() => void handleDeleteCurrent()}
-                    >
-                      <IconTrash size={15} />
-                      <span>{deleting ? 'Deleting…' : 'Delete Snapshot'}</span>
-                    </button>
+                    <ConfirmDeleteButton
+                      key={current.id}
+                      noun="Snapshot"
+                      busy={deleting}
+                      disabled={disabled}
+                      onDelete={() => void handleDeleteCurrent()}
+                    />
                   </div>
                 </div>
 
