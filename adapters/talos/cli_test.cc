@@ -72,17 +72,31 @@ TEST(TalosCameraCliTest,
   ASSERT_EQ(code, 0) << desc;
 
   const auto tmp = MakeTempDir("describe");
-  // Live --describe ignores sim_mount_error_* values while declaring the keys.
+  // Live --describe accepts finite sim_mount_error_* keys in shared configs
+  // while rejecting non-finite (nan/inf) parameter values fail-closed.
   const auto live_cfg = (tmp / "live.toml").string();
   {
     std::ofstream f(live_cfg);
     f << "include = " << std::quoted(base_cfg)
       << "\n[subsystems.front_left_camera.camera]\n"
-      << "sim_mount_error_x_m = nan\n"
-      << "sim_mount_error_yaw_rad = inf\n";
+      << "sim_mount_error_x_m = 0.05\n"
+      << "sim_mount_error_yaw_rad = 0.1\n";
   }
   const auto [live_code, live_out] = RunNode("--describe", live_cfg);
   EXPECT_EQ(live_code, 0) << live_out;
+
+  const auto nan_cfg = (tmp / "live_nan.toml").string();
+  {
+    std::ofstream f(nan_cfg);
+    f << "include = " << std::quoted(base_cfg)
+      << "\n[subsystems.front_left_camera.camera]\n"
+      << "sim_mount_error_x_m = nan\n"
+      << "sim_mount_error_yaw_rad = inf\n";
+  }
+  const auto [nan_code, nan_out] = RunNode("--describe", nan_cfg);
+  EXPECT_NE(nan_code, 0) << nan_out;
+  EXPECT_NE(nan_out.find("must be a finite number"), std::string::npos)
+      << nan_out;
 
   // recording.enabled = true fails closed even on --describe.
   const auto rec_cfg = (tmp / "recording_enabled.toml").string();
