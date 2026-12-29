@@ -8,16 +8,23 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
-#include <fcntl.h>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
+#include <utility>
+#if defined(_WIN32)
+#include <io.h>
+#include <sys/stat.h>
+#else
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <utility>
+#endif
 #if defined(__GLIBC__)
 #include <stdio_ext.h>
 #endif
+
+#include "core/os_compat.hpp"
 
 namespace vision {
 namespace {
@@ -25,16 +32,12 @@ namespace {
 constexpr size_t kMaxPendingTelemetryItems = 256u;
 constexpr size_t kMaxTrackSlugLen = 40u;
 constexpr int kManifestJsonIndentSpaces = 2;
-constexpr mode_t kMatchFilePermissions = 0644;
-constexpr int kMaxAtomicTempAttempts = 32;
 // Jitter tolerance so a camera running at target_fps with small USB arrival
 // jitter does not halve its frame rate, while 2x faster cameras pace cleanly.
 constexpr double kFramePacingJitterRatio = 0.85;
 // Maximum allowed offset between frame.capture_time_ns() and session_start_ns
 // before falling back to wall-clock session offset (covers max 30 min match).
 constexpr int64_t kMaxFrameClockSkewNs = 3600LL * kNsPerS;
-
-std::atomic<uint64_t> g_atomic_manifest_seq{0};
 
 double SafeFiniteDouble(double v) noexcept { return std::isfinite(v) ? v : 0.0; }
 
@@ -54,7 +57,7 @@ bool IsSafeIdentifier(std::string_view s) noexcept {
 std::string CurrentUtcCompactTimestamp() {
   const std::time_t now = std::time(nullptr);
   std::tm utc{};
-  gmtime_r(&now, &utc);
+  (void)os::UtcTimeFromEpoch(now, &utc);
   std::ostringstream oss;
   oss << std::put_time(&utc, "%Y%m%dT%H%M%SZ");
   return oss.str();
@@ -77,33 +80,32 @@ std::string SanitizeCameraSlug(std::string_view name, std::string_view key) {
   return slug;
 }
 
-bool WriteAllFd(int fd, const char* data, size_t len) noexcept {
-  size_t written = 0;
-  while (written < len) {
-    const ssize_t n = ::write(fd, data + written, len - written);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      return false;
-    }
-    if (n == 0) return false;
-    written += static_cast<size_t>(n);
-  }
-  return true;
+int64_t FileTell64(FILE* file) noexcept {
+#if defined(_WIN32)
+  return static_cast<int64_t>(::_ftelli64(file));
+#else
+  return static_cast<int64_t>(::ftello(file));
+#endif
+}
+
+int FileNo(FILE* file) noexcept {
+#if defined(_WIN32)
+  return ::_fileno(file);
+#else
+  return ::fileno(file);
+#endif
 }
 
 bool FsyncFdDurable(int fd) noexcept {
   if (fd < 0) return false;
-#if defined(__APPLE__)
+#if defined(_WIN32)
+  return ::_commit(fd) == 0;
+#elif defined(__APPLE__)
   if (::fcntl(fd, F_FULLFSYNC) == 0) return true;
-#endif
   return ::fsync(fd) == 0;
-}
-
-void FsyncDirectoryBestEffort(const std::filesystem::path& dir) noexcept {
-  const int dir_fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  if (dir_fd < 0) return;
-  (void)FsyncFdDurable(dir_fd);
-  (void)::close(dir_fd);
+#else
+  return ::fsync(fd) == 0;
+#endif
 }
 
 // Appends a complete JSONL line to `file` safely: if fwrite() or fflush()
@@ -119,8 +121,8 @@ bool WriteJsonlLineSafe(FILE* file, std::string_view line, bool flush_now,
   const bool flushed = wrote && (!flush_now || std::fflush(file) == 0);
   if (wrote && flushed) {
     if (flush_now && last_flushed_bytes) {
-      const off_t pos = ::ftello(file);
-      if (pos >= 0) *last_flushed_bytes = static_cast<int64_t>(pos);
+      const int64_t pos = FileTell64(file);
+      if (pos >= 0) *last_flushed_bytes = pos;
     }
     return true;
   }
@@ -131,8 +133,20 @@ bool WriteJsonlLineSafe(FILE* file, std::string_view line, bool flush_now,
 #elif defined(__GLIBC__)
   ::__fpurge(file);
 #endif
-  const int fd = ::fileno(file);
-  struct stat st{};
+  const int fd = FileNo(file);
+#if defined(_WIN32)
+  struct __stat64 st {};
+  if (fd >= 0 && ::_fstat64(fd, &st) == 0) {
+    const int64_t disk_sz = static_cast<int64_t>(st.st_size);
+    const int64_t safe_pos =
+        (last_flushed_bytes && *last_flushed_bytes >= 0)
+            ? std::min<int64_t>(disk_sz, *last_flushed_bytes)
+            : disk_sz;
+    (void)::_chsize_s(fd, safe_pos);
+    (void)::_fseeki64(file, safe_pos, SEEK_SET);
+  }
+#else
+  struct stat st {};
   if (fd >= 0 && ::fstat(fd, &st) == 0) {
     const off_t safe_pos =
         (last_flushed_bytes && *last_flushed_bytes >= 0)
@@ -142,6 +156,7 @@ bool WriteJsonlLineSafe(FILE* file, std::string_view line, bool flush_now,
     (void)::ftruncate(fd, safe_pos);
     (void)::fseeko(file, safe_pos, SEEK_SET);
   }
+#endif
   std::clearerr(file);
   return false;
 }
@@ -1604,19 +1619,17 @@ void MatchVideoRecorder::WorkerLoop() {
         if (worker_session_.has_value()) {
           if (worker_session_->telemetry_file) {
             if (std::fflush(worker_session_->telemetry_file) == 0) {
-              const off_t pos = ::ftello(worker_session_->telemetry_file);
+              const int64_t pos = FileTell64(worker_session_->telemetry_file);
               if (pos >= 0) {
-                worker_session_->telemetry_flushed_bytes =
-                    static_cast<int64_t>(pos);
+                worker_session_->telemetry_flushed_bytes = pos;
               }
             }
           }
           if (worker_session_->overlays_file) {
             if (std::fflush(worker_session_->overlays_file) == 0) {
-              const off_t pos = ::ftello(worker_session_->overlays_file);
+              const int64_t pos = FileTell64(worker_session_->overlays_file);
               if (pos >= 0) {
-                worker_session_->overlays_flushed_bytes =
-                    static_cast<int64_t>(pos);
+                worker_session_->overlays_flushed_bytes = pos;
               }
             }
           }
@@ -2140,7 +2153,7 @@ bool MatchVideoRecorder::HandleStopOnWorker(const ControlCommand& cmd,
 
   if (sess.telemetry_file != nullptr) {
     const bool flush_ok = (std::fflush(sess.telemetry_file) == 0);
-    const bool sync_ok = flush_ok && FsyncFdDurable(::fileno(sess.telemetry_file));
+    const bool sync_ok = flush_ok && FsyncFdDurable(FileNo(sess.telemetry_file));
     const bool close_ok = (std::fclose(sess.telemetry_file) == 0);
     sess.telemetry_file = nullptr;
     if ((!flush_ok || !sync_ok || !close_ok) && first_err.empty()) {
@@ -2149,7 +2162,7 @@ bool MatchVideoRecorder::HandleStopOnWorker(const ControlCommand& cmd,
   }
   if (sess.overlays_file != nullptr) {
     const bool flush_ok = (std::fflush(sess.overlays_file) == 0);
-    const bool sync_ok = flush_ok && FsyncFdDurable(::fileno(sess.overlays_file));
+    const bool sync_ok = flush_ok && FsyncFdDurable(FileNo(sess.overlays_file));
     const bool close_ok = (std::fclose(sess.overlays_file) == 0);
     sess.overlays_file = nullptr;
     if ((!flush_ok || !sync_ok || !close_ok) && first_err.empty()) {
@@ -2384,56 +2397,8 @@ bool MatchVideoRecorder::WriteManifestAtomic(
   const std::string serialized =
       manifest.ToJson().dump(kManifestJsonIndentSpaces) + "\n";
   const auto final_path = match_dir / "manifest.json";
-
-  int fd = -1;
-  std::filesystem::path tmp_path;
-  for (int attempt = 0; attempt < kMaxAtomicTempAttempts; ++attempt) {
-    const uint64_t seq =
-        g_atomic_manifest_seq.fetch_add(1, std::memory_order_relaxed);
-    tmp_path = match_dir / (".manifest.json.tmp." + std::to_string(::getpid()) +
-                            "." + std::to_string(seq));
-    fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
-                kMatchFilePermissions);
-    if (fd >= 0) break;
-    if (errno != EEXIST) {
-      if (error) {
-        *error = "failed to create temp manifest file: " +
-                 std::string(std::strerror(errno));
-      }
-      return false;
-    }
-  }
-  if (fd < 0) {
-    if (error) *error = "exhausted unique temp names for manifest.json";
-    return false;
-  }
-
-  int saved_errno = 0;
-  const bool wrote = WriteAllFd(fd, serialized.data(), serialized.size());
-  if (!wrote) saved_errno = errno;
-  const bool synced = wrote && FsyncFdDurable(fd);
-  if (wrote && !synced) saved_errno = errno;
-  const bool closed = (::close(fd) == 0);
-  if (wrote && synced && !closed) saved_errno = errno;
-  if (!wrote || !synced || !closed) {
-    ::unlink(tmp_path.c_str());
-    if (error) {
-      *error = "failed to write/fsync manifest.json: " +
-               std::string(std::strerror(saved_errno));
-    }
-    return false;
-  }
-  if (::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
-    const int rename_errno = errno;
-    ::unlink(tmp_path.c_str());
-    if (error) {
-      *error = "failed to atomically rename manifest.json: " +
-               std::string(std::strerror(rename_errno));
-    }
-    return false;
-  }
-  FsyncDirectoryBestEffort(match_dir);
-  return true;
+  return os::AtomicWriteFile(final_path, serialized.data(), serialized.size(),
+                             error, /*fsync_parent_dir=*/true);
 }
 
 std::optional<MatchManifest> MatchVideoRecorder::LoadManifestFromDisk(

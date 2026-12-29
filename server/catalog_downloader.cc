@@ -1,11 +1,13 @@
 #include "server/catalog_downloader.hpp"
 
+#if !defined(_WIN32)
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -21,12 +23,14 @@
 #include <utility>
 #include <vector>
 
+#include "core/os_compat.hpp"
 #include "server/field_mesh_store.hpp"
 #include "server/model_store.hpp"
 
 namespace vision::server {
 namespace {
 
+#if !defined(_WIN32)
 constexpr mode_t kCatalogStageDirMode = 0755;
 constexpr size_t kCurlStderrReadBufBytes = 1024u;
 constexpr int kCurlExitCodeExecFailed = 127;
@@ -35,6 +39,7 @@ constexpr long kMaxCloseFdLimit = 65536L;
 constexpr int kDefaultCloseFdLimit = 4096;
 constexpr unsigned char kMinPrintableAscii = 0x20u;
 constexpr unsigned char kAsciiDel = 0x7Fu;
+#endif
 
 uint64_t NextCatalogStageSeq() noexcept {
   static std::atomic<uint64_t> seq{0};
@@ -51,6 +56,7 @@ struct ScopedPathCleanup {
   }
 };
 
+#if !defined(_WIN32)
 std::string SanitizeErrorLine(std::string_view raw) {
   std::string out;
   out.reserve(std::min(raw.size(), kCatalogMaxStderrCaptureBytes));
@@ -100,29 +106,11 @@ bool SetFdNonBlocking(int fd) noexcept {
   if (flags < 0) return false;
   return ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
+#endif
 
 bool FsyncRegularFileBestEffort(const std::filesystem::path& path,
                                 std::string* error) {
-  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-  if (fd < 0) {
-    if (error) {
-      *error = "failed opening downloaded file for sync: " +
-               std::string(std::strerror(errno));
-    }
-    return false;
-  }
-  bool ok = false;
-#if defined(__APPLE__)
-  ok = (::fcntl(fd, F_FULLFSYNC) == 0) || (::fsync(fd) == 0);
-#else
-  ok = (::fsync(fd) == 0);
-#endif
-  if (!ok && error) {
-    *error = "failed syncing downloaded file to disk: " +
-             std::string(std::strerror(errno));
-  }
-  ::close(fd);
-  return ok;
+  return os::FsyncFileBestEffort(path, error);
 }
 
 bool IsPathStrictlyInsideDir(const std::filesystem::path& candidate,
@@ -145,17 +133,16 @@ bool ReadRegularFileBytes(const std::filesystem::path& path,
                           std::string* error) {
   if (!out) return false;
   out->clear();
-  struct stat st {};
-  if (::lstat(path.c_str(), &st) != 0 || S_ISLNK(st.st_mode) ||
-      !S_ISREG(st.st_mode)) {
+  os::FileStatInfo st{};
+  if (!os::InspectPathNoFollow(path, &st) || st.is_symlink || !st.is_regular) {
     if (error) *error = "downloaded artifact is not a regular file";
     return false;
   }
-  if (st.st_size <= 0) {
+  if (st.size_bytes == 0u) {
     if (error) *error = "downloaded artifact is empty";
     return false;
   }
-  const uint64_t sz = static_cast<uint64_t>(st.st_size);
+  const uint64_t sz = st.size_bytes;
   if (sz > static_cast<uint64_t>(max_bytes)) {
     if (error) {
       *error = "downloaded artifact exceeds maximum allowed size (" +
@@ -191,6 +178,14 @@ bool FetchFileViaCurl(std::string_view url,
     if (error) *error = "catalog download URL must be a valid https:// URL";
     return false;
   }
+#if defined(_WIN32)
+  (void)dest_path;
+  (void)expected_size_bytes;
+  (void)cancel_flag;
+  (void)on_bytes_progress;
+  if (error) *error = "curl binary is unavailable for catalog downloads";
+  return false;
+#else
   const std::string curl_exe = FindCurlBinary();
   if (curl_exe.empty()) {
     if (error) *error = "curl binary is unavailable for catalog downloads";
@@ -415,6 +410,7 @@ bool FetchFileViaCurl(std::string_view url,
     }
   }
   return true;
+#endif
 }
 
 uint64_t ExpectedTotalDownloadBytes(const vision::ModelCatalogEntry& entry) {
@@ -800,7 +796,7 @@ void CatalogDownloader::ProcessEntry(const vision::ModelCatalogEntry& entry,
   const CatalogFetchFileFn fetch_fn =
       opts.fetch_fn ? opts.fetch_fn : CatalogFetchFileFn(&FetchFileViaCurl);
   const uint64_t expected_total = ExpectedTotalDownloadBytes(entry);
-  const std::string uniq = std::to_string(::getpid()) + "." +
+  const std::string uniq = std::to_string(os::CurrentProcessId()) + "." +
                            std::to_string(NextCatalogStageSeq());
 
   std::string err;
@@ -951,9 +947,19 @@ void CatalogDownloader::ProcessEntry(const vision::ModelCatalogEntry& entry,
             opts.models_dir / (".catalog-stage." + uniq);
         ScopedPathCleanup stage_guard{stage_dir};
 
-        if (::mkdir(stage_dir.c_str(), kCatalogStageDirMode) != 0) {
-          fail_step("failed creating bundle staging directory: " +
-                    std::string(std::strerror(errno)));
+        bool stage_created = false;
+        std::string stage_err;
+#if defined(_WIN32)
+        std::error_code mk_ec;
+        stage_created = std::filesystem::create_directory(stage_dir, mk_ec) &&
+                        !mk_ec;
+        if (!stage_created) stage_err = mk_ec.message();
+#else
+        stage_created = (::mkdir(stage_dir.c_str(), kCatalogStageDirMode) == 0);
+        if (!stage_created) stage_err = std::strerror(errno);
+#endif
+        if (!stage_created) {
+          fail_step("failed creating bundle staging directory: " + stage_err);
         } else {
           uint64_t completed_bytes = 0;
           bool all_files_ok = true;

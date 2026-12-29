@@ -1,11 +1,5 @@
 #include "talos_vision/vision_server_node.hpp"
 
-#include <unistd.h>
-
-#if defined(__APPLE__)
-#include <mach-o/dyld.h>
-#endif
-
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -34,6 +28,7 @@
 #include "core/detector.hpp"
 #include "core/field_layout.hpp"
 #include "core/gyro_history.hpp"
+#include "core/os_compat.hpp"
 #include "core/persistence.hpp"
 #include "core/time.hpp"
 #include "geometry/geometry_generated.h"
@@ -179,22 +174,14 @@ world::ObjectClass MapObjectClass(const vision::GenericDetection& det) noexcept 
 }
 
 std::filesystem::path CurrentExecutablePath() {
+  const std::string exe = vision::os::ResolveCurrentExecutablePath();
+  if (exe.empty()) return {};
   std::error_code ec;
-#if defined(__linux__)
-  const auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
-  if (!ec && !exe.empty()) return exe;
-#elif defined(__APPLE__)
-  std::uint32_t size = 0;
-  (void)::_NSGetExecutablePath(nullptr, &size);
-  if (size > 0) {
-    std::string buf(size, '\0');
-    if (::_NSGetExecutablePath(buf.data(), &size) == 0) {
-      return std::filesystem::weakly_canonical(
-          std::filesystem::path(buf.c_str()), ec);
-    }
-  }
-#endif
-  return {};
+  const auto p = std::filesystem::path(
+      std::u8string_view(reinterpret_cast<const char8_t*>(exe.data()),
+                         exe.size()));
+  const auto canon = std::filesystem::weakly_canonical(p, ec);
+  return (!ec && !canon.empty()) ? canon : p;
 }
 
 std::filesystem::path ResolveRelativeAsset(
@@ -953,7 +940,7 @@ struct VisionServerNode::Impl {
           g_sim_temp_counter.fetch_add(1, std::memory_order_relaxed);
       effective_config_path =
           std::filesystem::temp_directory_path() /
-          ("theia_talos_sim_" + std::to_string(static_cast<long>(::getpid())) +
+          ("theia_talos_sim_" + std::to_string(vision::os::CurrentProcessId()) +
            "_" + std::to_string(seq) + ".json");
       delete_temp_config_on_exit = true;
       if (!raw_runtime_config_path.empty()) {

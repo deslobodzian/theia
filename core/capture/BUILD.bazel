@@ -109,7 +109,7 @@ cc_library(
     srcs = ["synthetic_source.cc"] + select({
         "@platforms//os:macos": [],
         "@platforms//os:linux": ["v4l2_source.cc"],
-        "//conditions:default": ["v4l2_source.cc"],
+        "//conditions:default": ["camera_factory_portable.cc"],
     }),
     hdrs = ["camera_factory.hpp"],
     additional_linker_inputs = select({

@@ -74,6 +74,7 @@ cc_library(
         "@vision//core:detector_hdr",
         "@vision//core:field_layout",
         "@vision//core:gyro_history",
+        "@vision//core:os_compat",
         "@vision//core:persistence",
         "@vision//core:time",
         "@vision//server:vision_server_lib",

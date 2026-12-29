@@ -225,8 +225,11 @@ class ChassisVelocityHistoryBuffer {
     auto step_se2 = [&](const ChassisVelocitySample& a,
                         const ChassisVelocitySample& b) {
       const double dt_s =
-          static_cast<double>(static_cast<__int128>(b.timestamp_ns) -
-                              static_cast<__int128>(a.timestamp_ns)) *
+          ((b.timestamp_ns >= a.timestamp_ns)
+               ? static_cast<double>(static_cast<uint64_t>(b.timestamp_ns) -
+                                     static_cast<uint64_t>(a.timestamp_ns))
+               : -static_cast<double>(static_cast<uint64_t>(a.timestamp_ns) -
+                                      static_cast<uint64_t>(b.timestamp_ns))) *
           kSecondsPerNs;
       if (dt_s == 0.0) return;
       const double vx_mid = 0.5 * (a.vx_mps + b.vx_mps);

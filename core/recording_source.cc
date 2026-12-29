@@ -526,11 +526,15 @@ struct RecordedCameraSource::Impl {
         int64_t pos_sum = 0;
         size_t pos_count = 0;
         for (size_t i = 1; i < entries.size(); ++i) {
-          const __int128 dt128 = static_cast<__int128>(entries[i].pts_ns) -
-                                 static_cast<__int128>(entries[i - 1].pts_ns);
-          if (dt128 > 0 && dt128 <= kMaxContinuousStepNs) {
-            pos_sum += static_cast<int64_t>(dt128);
-            ++pos_count;
+          const int64_t a = entries[i - 1].pts_ns;
+          const int64_t b = entries[i].pts_ns;
+          if (b > a) {
+            const uint64_t dt_u =
+                static_cast<uint64_t>(b) - static_cast<uint64_t>(a);
+            if (dt_u <= static_cast<uint64_t>(kMaxContinuousStepNs)) {
+              pos_sum += static_cast<int64_t>(dt_u);
+              ++pos_count;
+            }
           }
         }
         if (pos_count > 0) {
@@ -540,12 +544,16 @@ struct RecordedCameraSource::Impl {
       mean_period_ns = std::max(kMinReplayStepNs, mean_period_ns);
       entries[0].rel_ns = 0;
       for (size_t i = 1; i < entries.size(); ++i) {
-        const __int128 dt128 = static_cast<__int128>(entries[i].pts_ns) -
-                               static_cast<__int128>(entries[i - 1].pts_ns);
-        const int64_t step =
-            (dt128 >= 0 && dt128 <= kMaxContinuousStepNs)
-                ? static_cast<int64_t>(dt128)
-                : mean_period_ns;
+        const int64_t a = entries[i - 1].pts_ns;
+        const int64_t b = entries[i].pts_ns;
+        int64_t step = mean_period_ns;
+        if (b >= a) {
+          const uint64_t dt_u =
+              static_cast<uint64_t>(b) - static_cast<uint64_t>(a);
+          if (dt_u <= static_cast<uint64_t>(kMaxContinuousStepNs)) {
+            step = static_cast<int64_t>(dt_u);
+          }
+        }
         entries[i].rel_ns = entries[i - 1].rel_ns + step;
       }
     }
@@ -632,9 +640,14 @@ struct RecordedCameraSource::Impl {
                 : 1u;
         while (due.size() < limit) {
           if (next_ < entries_.size()) {
-            const __int128 due_128 = static_cast<__int128>(*manual_start_ns_) +
-                                     static_cast<__int128>(entries_[next_].rel_ns);
-            if (due_128 <= static_cast<__int128>(now_ns)) {
+            const int64_t start_ns = *manual_start_ns_;
+            const int64_t rel_ns = entries_[next_].rel_ns;
+            const bool due_now =
+                (now_ns >= start_ns) &&
+                (static_cast<uint64_t>(now_ns) -
+                     static_cast<uint64_t>(start_ns) >=
+                 static_cast<uint64_t>(std::max<int64_t>(0, rel_ns)));
+            if (due_now) {
               due.emplace_back(next_,
                                loop_count_.load(std::memory_order_relaxed));
               ++next_;
@@ -642,27 +655,34 @@ struct RecordedCameraSource::Impl {
               break;
             }
           } else {
-            const __int128 end_128 = static_cast<__int128>(*manual_start_ns_) +
-                                     static_cast<__int128>(end_rel_ns_);
-            if (static_cast<__int128>(now_ns) >= end_128) {
+            const int64_t start_ns = *manual_start_ns_;
+            const bool reached_end =
+                (now_ns >= start_ns) &&
+                (static_cast<uint64_t>(now_ns) -
+                     static_cast<uint64_t>(start_ns) >=
+                 static_cast<uint64_t>(std::max<int64_t>(0, end_rel_ns_)));
+            if (reached_end) {
               if (options_.loop && end_rel_ns_ > 0) {
                 // Fast-forward in O(1) if `now_ns` jumped ahead by multiple
                 // complete loop periods (instead of spinning loop-by-loop).
-                const __int128 elapsed =
-                    static_cast<__int128>(now_ns) -
-                    static_cast<__int128>(*manual_start_ns_);
-                const __int128 full_loops = elapsed / end_rel_ns_;
-                const __int128 advance_loops =
-                    std::max<__int128>(1, full_loops);
-                const __int128 next_start =
-                    static_cast<__int128>(*manual_start_ns_) +
-                    advance_loops * static_cast<__int128>(end_rel_ns_);
-                if (next_start > std::numeric_limits<int64_t>::max()) {
+                const uint64_t elapsed_u =
+                    static_cast<uint64_t>(now_ns) -
+                    static_cast<uint64_t>(start_ns);
+                const uint64_t period_u = static_cast<uint64_t>(end_rel_ns_);
+                const uint64_t advance_loops =
+                    std::max<uint64_t>(1u, elapsed_u / period_u);
+                const uint64_t max_headroom =
+                    static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) -
+                    static_cast<uint64_t>(start_ns);
+                if (advance_loops > max_headroom / period_u) {
                   break;
                 }
-                *manual_start_ns_ = static_cast<int64_t>(next_start);
+                const uint64_t delta_u = advance_loops * period_u;
+                *manual_start_ns_ =
+                    static_cast<int64_t>(static_cast<uint64_t>(start_ns) +
+                                         delta_u);
                 next_ = 0;
-                loop_count_.fetch_add(static_cast<uint64_t>(advance_loops),
+                loop_count_.fetch_add(advance_loops,
                                       std::memory_order_relaxed);
                 continue;
               }
@@ -923,14 +943,36 @@ struct RecordedCameraSource::Impl {
           manual_start_ns_ = emit_node_ns - rel_ns;
         }
       }
-      const __int128 loop_offset =
-          static_cast<__int128>(loop_idx) * static_cast<__int128>(end_rel_ns);
-      const __int128 delta = static_cast<__int128>(rel_ns);
-      const __int128 sum =
-          static_cast<__int128>(*first_emit_node_ns_) + loop_offset + delta;
-      mapped_ns = static_cast<int64_t>(std::clamp<__int128>(
-          sum, std::numeric_limits<int64_t>::min(),
-          std::numeric_limits<int64_t>::max()));
+      const int64_t base_ns = *first_emit_node_ns_;
+      const uint64_t max_i64 =
+          static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+      const uint64_t rel_u =
+          static_cast<uint64_t>(std::max<int64_t>(0, rel_ns));
+      const uint64_t period_u =
+          static_cast<uint64_t>(std::max<int64_t>(0, end_rel_ns));
+      uint64_t total_add = rel_u;
+      bool overflow = false;
+      if (loop_idx > 0 && period_u > 0) {
+        if (loop_idx > (std::numeric_limits<uint64_t>::max() - rel_u) /
+                           period_u) {
+          overflow = true;
+        } else {
+          total_add += loop_idx * period_u;
+        }
+      }
+      if (overflow) {
+        mapped_ns = std::numeric_limits<int64_t>::max();
+      } else {
+        const uint64_t headroom =
+            (base_ns >= 0) ? (max_i64 - static_cast<uint64_t>(base_ns))
+                           : (max_i64 + static_cast<uint64_t>(-(base_ns + 1)) + 1u);
+        if (total_add >= headroom) {
+          mapped_ns = std::numeric_limits<int64_t>::max();
+        } else {
+          mapped_ns =
+              static_cast<int64_t>(static_cast<uint64_t>(base_ns) + total_add);
+        }
+      }
     }
     const uint64_t seq =
         frames_emitted_.fetch_add(1, std::memory_order_relaxed) + 1;

@@ -1,9 +1,5 @@
 #include "server/field_mesh_store.hpp"
 
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -19,10 +15,11 @@
 #include <utility>
 #include <vector>
 
+#include "core/os_compat.hpp"
+
 namespace vision::server {
 namespace {
 
-constexpr mode_t kFieldMeshFileMode = 0644;
 constexpr unsigned char kMinPrintableAscii = 0x20u;
 constexpr unsigned char kAsciiDel = 0x7Fu;
 constexpr std::string_view kGlbExtension = ".glb";
@@ -48,7 +45,7 @@ std::string ToLowerAscii(std::string_view s) {
 
 std::string FormatUtcIso8601(std::time_t unix_s) {
   std::tm utc_tm{};
-  if (::gmtime_r(&unix_s, &utc_tm) == nullptr) {
+  if (!os::UtcTimeFromEpoch(unix_s, &utc_tm)) {
     return "";
   }
   char buf[kIsoTimestampBufBytes];
@@ -79,61 +76,14 @@ bool IsPathStrictlyInsideDir(const std::filesystem::path& candidate,
 }
 
 void FsyncDirectoryBestEffort(const std::filesystem::path& dir) noexcept {
-  const int dir_fd = ::open(dir.c_str(), O_RDONLY | O_CLOEXEC);
-  if (dir_fd >= 0) {
-    (void)::fsync(dir_fd);
-    ::close(dir_fd);
-  }
+  os::FsyncDirectoryBestEffort(dir);
 }
 
 bool WriteTempFileAndSync(const std::filesystem::path& tmp_path,
                           std::span<const uint8_t> bytes,
                           std::string* error) {
-  const int fd = ::open(tmp_path.c_str(),
-                        O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
-                        kFieldMeshFileMode);
-  if (fd < 0) {
-    if (error) {
-      *error = "failed creating temporary field mesh file: " +
-               std::string(std::strerror(errno));
-    }
-    return false;
-  }
-  size_t offset = 0;
-  bool ok = true;
-  while (offset < bytes.size()) {
-    const ssize_t n =
-        ::write(fd, bytes.data() + offset, bytes.size() - offset);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      if (error) {
-        *error = "failed writing field mesh data: " +
-                 std::string(std::strerror(errno));
-      }
-      ok = false;
-      break;
-    }
-    offset += static_cast<size_t>(n);
-  }
-  if (ok) {
-#if defined(__APPLE__)
-    if (::fcntl(fd, F_FULLFSYNC) != 0) {
-      ok = (::fsync(fd) == 0);
-    }
-#else
-    ok = (::fsync(fd) == 0);
-#endif
-    if (!ok && error) {
-      *error = "failed syncing field mesh file to disk: " +
-               std::string(std::strerror(errno));
-    }
-  }
-  ::close(fd);
-  if (!ok) {
-    std::error_code ec;
-    std::filesystem::remove(tmp_path, ec);
-  }
-  return ok;
+  return os::WriteTempFileExclusiveAndSync(tmp_path, bytes.data(), bytes.size(),
+                                           error);
 }
 
 bool InspectFieldMeshEntry(const std::filesystem::path& fields_dir,
@@ -141,14 +91,14 @@ bool InspectFieldMeshEntry(const std::filesystem::path& fields_dir,
                            FieldMeshEntry* out) {
   if (!out || !ValidateFieldMeshFilename(entry_name, nullptr)) return false;
   const std::filesystem::path entry_path = fields_dir / entry_name;
-  struct stat st {};
-  if (::lstat(entry_path.c_str(), &st) != 0) return false;
-  if (S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode)) return false;
+  os::FileStatInfo st{};
+  if (!os::InspectPathNoFollow(entry_path, &st)) return false;
+  if (st.is_symlink || !st.is_regular) return false;
 
   out->name = entry_name;
   out->path = entry_name;
-  out->size_bytes = st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0u;
-  out->modified_iso = FormatUtcIso8601(st.st_mtime);
+  out->size_bytes = st.size_bytes;
+  out->modified_iso = FormatUtcIso8601(st.mtime_unix);
   return true;
 }
 
@@ -382,8 +332,8 @@ FieldMeshUploadResult SaveUploadedFieldMesh(
     return result;
   }
 
-  const std::string uniq =
-      std::to_string(::getpid()) + "." + std::to_string(NextTempSequence());
+  const std::string uniq = std::to_string(os::CurrentProcessId()) + "." +
+                           std::to_string(NextTempSequence());
   const std::filesystem::path tmp_path =
       canon_fields_dir / (".upload." + uniq + ".glb.tmp");
   ScopedPathCleanup tmp_guard{tmp_path};
@@ -396,18 +346,19 @@ FieldMeshUploadResult SaveUploadedFieldMesh(
 
   auto do_commit = [&]() -> bool {
     std::lock_guard<std::mutex> lk(FieldMeshSwapMutex());
-    struct stat existing_st {};
-    if (::lstat(final_path.c_str(), &existing_st) == 0 &&
-        (S_ISDIR(existing_st.st_mode) || S_ISLNK(existing_st.st_mode))) {
+    os::FileStatInfo existing_st{};
+    if (os::InspectPathNoFollow(final_path, &existing_st) &&
+        (existing_st.is_directory || existing_st.is_symlink)) {
       result.status = FieldMeshUploadStatus::kInvalidRequest;
       result.error =
           "existing target path is not a regular file: " + target_name;
       return false;
     }
-    if (::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
+    std::string move_err;
+    if (!os::ReplaceFileAtomic(tmp_path, final_path, &move_err)) {
       result.status = FieldMeshUploadStatus::kIoError;
       result.error = "failed moving uploaded field mesh into place: " +
-                     std::string(std::strerror(errno));
+                     move_err;
       return false;
     }
     tmp_guard.path.clear();
@@ -474,16 +425,16 @@ bool ResolveFieldMeshPath(const std::filesystem::path& fields_dir,
 
   const std::filesystem::path candidate =
       canon_fields_dir / std::string(mesh_name);
-  struct stat st {};
-  if (::lstat(candidate.c_str(), &st) != 0) {
+  os::FileStatInfo st{};
+  if (!os::InspectPathNoFollow(candidate, &st)) {
     if (error) *error = "field mesh not found: " + std::string(mesh_name);
     return false;
   }
-  if (S_ISLNK(st.st_mode)) {
+  if (st.is_symlink) {
     if (error) *error = "symlink field meshes are not allowed";
     return false;
   }
-  if (!S_ISREG(st.st_mode)) {
+  if (!st.is_regular) {
     if (error) *error = "field mesh path is not a regular file";
     return false;
   }

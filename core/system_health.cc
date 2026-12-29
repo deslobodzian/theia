@@ -6,10 +6,22 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <thread>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
+#else
 #include <sys/resource.h>
 #include <sys/time.h>
 #include <unistd.h>
+#endif
 
 #if defined(__APPLE__)
 #include <mach/mach.h>
@@ -70,6 +82,8 @@ double QueryOsUptimeSeconds() noexcept {
     return std::max(0.0, uptime);
   }
   return 0.0;
+#elif defined(_WIN32)
+  return static_cast<double>(::GetTickCount64()) / kMsPerS;
 #else
   return 0.0;
 #endif
@@ -106,20 +120,45 @@ double QueryMemoryRssMb() noexcept {
     return static_cast<double>(ru.ru_maxrss) / kKiBPerMiB;
   }
   return 0.0;
+#elif defined(_WIN32)
+  PROCESS_MEMORY_COUNTERS pmc{};
+  if (::GetProcessMemoryInfo(::GetCurrentProcess(), &pmc, sizeof(pmc))) {
+    return static_cast<double>(pmc.WorkingSetSize) / kBytesPerMiB;
+  }
+  return 0.0;
 #else
   return 0.0;
 #endif
 }
 
 double QueryLoadAvg1m() noexcept {
+#if defined(_WIN32)
+  return 0.0;
+#else
   double loads[3] = {0.0, 0.0, 0.0};
   if (::getloadavg(loads, 1) == 1 && std::isfinite(loads[0])) {
     return std::max(0.0, loads[0]);
   }
   return 0.0;
+#endif
 }
 
 double QueryProcessCpuSeconds() noexcept {
+#if defined(_WIN32)
+  constexpr double kSecondsPer100Ns = 1e-7;
+  FILETIME create_ft{}, exit_ft{}, kernel_ft{}, user_ft{};
+  if (::GetProcessTimes(::GetCurrentProcess(), &create_ft, &exit_ft, &kernel_ft,
+                        &user_ft)) {
+    const uint64_t kernel_100ns =
+        (static_cast<uint64_t>(kernel_ft.dwHighDateTime) << 32) |
+        static_cast<uint64_t>(kernel_ft.dwLowDateTime);
+    const uint64_t user_100ns =
+        (static_cast<uint64_t>(user_ft.dwHighDateTime) << 32) |
+        static_cast<uint64_t>(user_ft.dwLowDateTime);
+    return static_cast<double>(kernel_100ns + user_100ns) * kSecondsPer100Ns;
+  }
+  return 0.0;
+#else
   struct rusage ru {};
   if (::getrusage(RUSAGE_SELF, &ru) == 0) {
     const double user_s =
@@ -131,6 +170,7 @@ double QueryProcessCpuSeconds() noexcept {
     return std::max(0.0, user_s + sys_s);
   }
   return 0.0;
+#endif
 }
 
 bool QueryHostCpuTicks(uint64_t* busy_ticks, uint64_t* total_ticks) noexcept {
@@ -165,14 +205,35 @@ bool QueryHostCpuTicks(uint64_t* busy_ticks, uint64_t* total_ticks) noexcept {
   *busy_ticks = non_idle;
   *total_ticks = idle_all + non_idle;
   return true;
+#elif defined(_WIN32)
+  FILETIME idle_ft{}, kernel_ft{}, user_ft{};
+  if (!::GetSystemTimes(&idle_ft, &kernel_ft, &user_ft)) {
+    return false;
+  }
+  auto to_u64 = [](const FILETIME& ft) noexcept -> uint64_t {
+    return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) |
+           static_cast<uint64_t>(ft.dwLowDateTime);
+  };
+  const uint64_t idle = to_u64(idle_ft);
+  const uint64_t kernel = to_u64(kernel_ft);
+  const uint64_t user = to_u64(user_ft);
+  const uint64_t total = kernel + user;
+  *busy_ticks = (total > idle) ? (total - idle) : 0u;
+  *total_ticks = total;
+  return true;
 #else
   return false;
 #endif
 }
 
 double FallbackCpuPctFromLoad(double load_1m) noexcept {
+#if defined(_WIN32)
+  const unsigned hw = std::thread::hardware_concurrency();
+  const double cores = (hw > 0u) ? static_cast<double>(hw) : 1.0;
+#else
   const long ncpu = ::sysconf(_SC_NPROCESSORS_ONLN);
   const double cores = (ncpu > 0) ? static_cast<double>(ncpu) : 1.0;
+#endif
   return std::clamp((load_1m / cores) * kPercentScale, 0.0, kPercentScale);
 }
 

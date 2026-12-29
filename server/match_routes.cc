@@ -1,11 +1,5 @@
 #include "server/match_routes.hpp"
 
-#include <fcntl.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
@@ -14,6 +8,9 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+#include "core/os_compat.hpp"
+#include "core/socket_compat.hpp"
 
 namespace vision::server {
 namespace {
@@ -115,39 +112,8 @@ bool SendAllFdChunked(int fd,
                       const uint8_t* data,
                       size_t len,
                       const std::atomic<bool>* stop) {
-  size_t off = 0;
-  int waited_ms = 0;
-  int send_flags = MSG_DONTWAIT;
-#ifdef MSG_NOSIGNAL
-  send_flags |= MSG_NOSIGNAL;
-#endif
-  while (off < len) {
-    if (stop && stop->load(std::memory_order_acquire)) return false;
-    const ssize_t n = ::send(fd, data + off, len - off, send_flags);
-    if (n > 0) {
-      off += static_cast<size_t>(n);
-      waited_ms = 0;
-      continue;
-    }
-    if (n < 0 && errno == EINTR) continue;
-    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-      if (waited_ms >= kMatchVideoSendTimeoutMs) return false;
-      pollfd pfd{.fd = fd, .events = POLLOUT, .revents = 0};
-      const int pr = ::poll(&pfd, 1, kMatchVideoSendPollStepMs);
-      if (stop && stop->load(std::memory_order_acquire)) return false;
-      if (pr < 0) {
-        if (errno == EINTR) continue;
-        return false;
-      }
-      if (pr > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
-        return false;
-      }
-      waited_ms += kMatchVideoSendPollStepMs;
-      continue;
-    }
-    return false;
-  }
-  return true;
+  return net::SendAllSocketChunked(fd, data, len, kMatchVideoSendTimeoutMs,
+                                   kMatchVideoSendPollStepMs, stop);
 }
 
 void SendSimpleStatusResponse(int fd,
@@ -261,15 +227,46 @@ void StreamMatchVideoFile(int client_fd,
                           const std::atomic<bool>* stopping) {
   const bool head_only = (method == "HEAD");
 
-  struct stat lst {};
-  if (::lstat(file_path.c_str(), &lst) != 0 || S_ISLNK(lst.st_mode) ||
-      !S_ISREG(lst.st_mode)) {
+  os::FileStatInfo lst{};
+  if (!os::InspectPathNoFollow(file_path, &lst) || lst.is_symlink ||
+      !lst.is_regular) {
     SendSimpleStatusResponse(client_fd, kHttpNotFound, "Not Found",
                              R"({"error":"match video not found"})", head_only,
                              "", stopping);
     return;
   }
 
+#if defined(_WIN32)
+  HANDLE file_handle = ::CreateFileW(
+      file_path.c_str(), GENERIC_READ,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file_handle == INVALID_HANDLE_VALUE) {
+    SendSimpleStatusResponse(client_fd, kHttpNotFound, "Not Found",
+                             R"({"error":"failed opening match video"})",
+                             head_only, "", stopping);
+    return;
+  }
+  struct HandleCloser {
+    HANDLE h{INVALID_HANDLE_VALUE};
+    ~HandleCloser() {
+      if (h != INVALID_HANDLE_VALUE) ::CloseHandle(h);
+    }
+  } closer{file_handle};
+
+  BY_HANDLE_FILE_INFORMATION bhfi{};
+  LARGE_INTEGER fsize{};
+  if (::GetFileType(file_handle) != FILE_TYPE_DISK ||
+      !::GetFileInformationByHandle(file_handle, &bhfi) ||
+      (bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+      !::GetFileSizeEx(file_handle, &fsize) || fsize.QuadPart < 0) {
+    SendSimpleStatusResponse(client_fd, kHttpNotFound, "Not Found",
+                             R"({"error":"match video is not a regular file"})",
+                             head_only, "", stopping);
+    return;
+  }
+  const uint64_t total_bytes = static_cast<uint64_t>(fsize.QuadPart);
+#else
   const int file_fd =
       ::open(file_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
   if (file_fd < 0) {
@@ -296,6 +293,7 @@ void StreamMatchVideoFile(int client_fd,
 
   const uint64_t total_bytes =
       (fst.st_size > 0) ? static_cast<uint64_t>(fst.st_size) : 0u;
+#endif
   const ParsedByteRange range = ParseHttpByteRange(range_header, total_bytes);
 
   if (range.status == HttpRangeParseStatus::kUnsatisfiable) {
@@ -346,20 +344,37 @@ void StreamMatchVideoFile(int client_fd,
   std::vector<uint8_t> chunk(kMatchVideoStreamChunkBytes);
   uint64_t pos = offset;
   uint64_t remaining = send_bytes;
+#if defined(_WIN32)
+  LARGE_INTEGER seek_pos{};
+  seek_pos.QuadPart = static_cast<LONGLONG>(pos);
+  if (!::SetFilePointerEx(file_handle, seek_pos, nullptr, FILE_BEGIN)) {
+    return;
+  }
+#endif
   while (remaining > 0u) {
     if (stopping && stopping->load(std::memory_order_acquire)) return;
     const size_t want = static_cast<size_t>(
         std::min<uint64_t>(remaining, chunk.size()));
+#if defined(_WIN32)
+    DWORD bytes_read = 0;
+    if (!::ReadFile(file_handle, chunk.data(), static_cast<DWORD>(want),
+                    &bytes_read, nullptr) ||
+        bytes_read == 0) {
+      break;
+    }
+    const size_t got = static_cast<size_t>(bytes_read);
+#else
     const ssize_t n =
         ::pread(file_fd, chunk.data(), want, static_cast<off_t>(pos));
     if (n < 0 && errno == EINTR) continue;
     if (n <= 0) break;
-    if (!SendAllFdChunked(client_fd, chunk.data(), static_cast<size_t>(n),
-                          stopping)) {
+    const size_t got = static_cast<size_t>(n);
+#endif
+    if (!SendAllFdChunked(client_fd, chunk.data(), got, stopping)) {
       return;
     }
-    pos += static_cast<uint64_t>(n);
-    remaining -= static_cast<uint64_t>(n);
+    pos += got;
+    remaining -= got;
   }
 }
 

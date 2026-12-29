@@ -58,6 +58,7 @@ cc_library(
         "macos_hostname_portable.cc",
     ],
     hdrs = ["macos_hostname.hpp"],
+    deps = ["//core:socket_compat"],
 )
 
 cc_library(
@@ -74,6 +75,7 @@ cc_library(
         "@platforms//os:macos": [":macos_hostname_macos"],
         "//conditions:default": [],
     }),
+    deps = ["//core:socket_compat"],
 )
 
 cc_library(
@@ -106,6 +108,7 @@ cc_library(
     srcs = ["field_mesh_store.cc"],
     hdrs = ["field_mesh_store.hpp"],
     deps = [
+        "//core:os_compat",
         "@nlohmann_json//:json",
     ],
 )
@@ -115,6 +118,7 @@ cc_library(
     srcs = ["model_store.cc"],
     hdrs = ["model_store.hpp"],
     deps = [
+        "//core:os_compat",
         "@nlohmann_json//:json",
     ],
 )
@@ -127,6 +131,7 @@ cc_library(
         ":field_mesh_store",
         ":model_store",
         "//core:model_catalog",
+        "//core:os_compat",
         "@nlohmann_json//:json",
     ],
 )
@@ -137,6 +142,8 @@ cc_library(
     hdrs = ["match_routes.hpp"],
     deps = [
         "//core:match_recorder",
+        "//core:os_compat",
+        "//core:socket_compat",
         "//core:time",
         "@nlohmann_json//:json",
     ],
@@ -153,6 +160,10 @@ cc_library(
     name = "vision_server_lib",
     srcs = ["vision_server.cc"],
     hdrs = ["vision_server.hpp"],
+    linkopts = select({
+        "@platforms//os:windows": ["iphlpapi.lib"],
+        "//conditions:default": [],
+    }),
     deps = [
         ":camera_quarantine",
         ":catalog_downloader",
@@ -176,6 +187,7 @@ cc_library(
         "//core:match_recorder",
         "//core:ml_backend",
         "//core:model_catalog",
+        "//core:os_compat",
         "//core:persistence",
         "//core:pipeline",
         "//core:pose_history",
@@ -183,6 +195,7 @@ cc_library(
         "//core:recording_source",
         "//core:sha256",
         "//core:slam_mapper",
+        "//core:socket_compat",
         "//core:system_health",
         "//core:time",
         "//core/capture",
@@ -200,6 +213,7 @@ cc_library(
         ":vision_server_lib",
         "//core:camera_source",
         "//core:persistence",
+        "//core:socket_compat",
     ],
 )
 

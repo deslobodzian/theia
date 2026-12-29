@@ -1,24 +1,18 @@
 #include "adapters/networktables/nt4_adapter.hpp"
 
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <random>
 #include <vector>
 
+#include "core/os_compat.hpp"
+#include "core/socket_compat.hpp"
 #include "core/time.hpp"
 
 namespace vision::nt4 {
@@ -67,7 +61,6 @@ constexpr size_t kHttpHandshakeReadChunkBytes = 1024;
 constexpr size_t kMaxHttpHandshakeHeaderBytes = 8192;
 constexpr size_t kHttpHeaderTerminatorBytes = 4;  // "\r\n\r\n"
 constexpr size_t kSocketRxChunkBytes = 4096;
-constexpr size_t kWakeupDrainBufBytes = 64;
 constexpr size_t kClientIdSuffixBufBytes = 32;
 constexpr uint32_t kKnuthHashMultiplier = 2654435761u;
 constexpr uint32_t kClientIdRandomMask = 0xFFFFu;
@@ -337,7 +330,7 @@ std::optional<Pose3d> DecodeSimRobotPosePayload(
 
 std::string MakeUniqueClientId(const std::string& base_name) {
   static std::atomic<uint32_t> counter{0};
-  const uint32_t pid = static_cast<uint32_t>(::getpid());
+  const uint32_t pid = static_cast<uint32_t>(os::CurrentProcessId());
   std::random_device rd;
   const uint32_t rnd =
       (rd() ^ (counter.fetch_add(1) * kKnuthHashMultiplier)) &
@@ -404,41 +397,20 @@ NetworkTablesAdapter::NetworkTablesAdapter(NetworkTablesConfig config)
       imu_prior_enabled_(config_.use_imu_prior),
       sim_pose_enabled_(ShouldSubscribeSimRobotPose(config_)) {
   config_.table_prefix = NormalizeNt4TablePrefix(config_.table_prefix);
-  if (::pipe(wakeup_fds_) == 0) {
-    for (int fd : wakeup_fds_) {
-      const int flags = ::fcntl(fd, F_GETFL, 0);
-      if (flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-      const int fd_flags = ::fcntl(fd, F_GETFD, 0);
-      if (fd_flags >= 0) ::fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC);
-    }
-  } else {
-    wakeup_fds_[0] = -1;
-    wakeup_fds_[1] = -1;
-  }
+  (void)net::CreateWakeupPair(wakeup_fds_);
 }
 
 NetworkTablesAdapter::~NetworkTablesAdapter() {
   Stop();
-  for (int& fd : wakeup_fds_) {
-    if (fd >= 0) {
-      ::close(fd);
-      fd = -1;
-    }
-  }
+  net::CloseWakeupPair(wakeup_fds_);
 }
 
 void NetworkTablesAdapter::WakeIoLoop() noexcept {
-  if (wakeup_fds_[1] >= 0) {
-    const uint8_t b = 1;
-    (void)::write(wakeup_fds_[1], &b, 1);
-  }
+  net::SignalWakeupPair(wakeup_fds_[1]);
 }
 
 void NetworkTablesAdapter::DrainWakeupPipe() noexcept {
-  if (wakeup_fds_[0] < 0) return;
-  uint8_t buf[kWakeupDrainBufBytes];
-  while (::read(wakeup_fds_[0], buf, sizeof(buf)) > 0) {
-  }
+  net::DrainWakeupPair(wakeup_fds_[0]);
 }
 
 void NetworkTablesAdapter::Start() {
@@ -543,16 +515,17 @@ int64_t NetworkTablesAdapter::last_publish_age_ms() const noexcept {
 }
 
 int64_t NetworkTablesAdapter::HostNsToServerUs(int64_t host_ns) const noexcept {
-  const __int128 sum =
-      static_cast<__int128>(host_ns / kNsPerUs) +
-      static_cast<__int128>(server_offset_us_.load(std::memory_order_relaxed));
-  if (sum > std::numeric_limits<int64_t>::max()) {
+  const int64_t host_us = host_ns / kNsPerUs;
+  const int64_t offset_us = server_offset_us_.load(std::memory_order_relaxed);
+  if (offset_us > 0 &&
+      host_us > std::numeric_limits<int64_t>::max() - offset_us) {
     return std::numeric_limits<int64_t>::max();
   }
-  if (sum < std::numeric_limits<int64_t>::min()) {
+  if (offset_us < 0 &&
+      host_us < std::numeric_limits<int64_t>::min() - offset_us) {
     return std::numeric_limits<int64_t>::min();
   }
-  return static_cast<int64_t>(sum);
+  return host_us + offset_us;
 }
 
 int64_t NetworkTablesAdapter::ServerUsToHostNs(
@@ -560,22 +533,30 @@ int64_t NetworkTablesAdapter::ServerUsToHostNs(
   if (!has_rtt_sync_.load(std::memory_order_acquire) || server_us <= 0) {
     return fallback_rx_ns;
   }
-  const __int128 est_ns_128 =
-      (static_cast<__int128>(server_us) -
-       static_cast<__int128>(
-           server_offset_us_.load(std::memory_order_relaxed))) *
-      static_cast<__int128>(kNsPerUs);
-  const __int128 diff_ns_128 =
-      est_ns_128 - static_cast<__int128>(fallback_rx_ns);
-  // Sanity-clamp within +/- 1 second of actual receive timestamp so a bogus
-  // remote clock value can never poison GyroHistory interpolation or overflow.
-  if (diff_ns_128 > static_cast<__int128>(kMaxRemoteClockSkewNs) ||
-      diff_ns_128 < -static_cast<__int128>(kMaxRemoteClockSkewNs) ||
-      est_ns_128 > std::numeric_limits<int64_t>::max() ||
-      est_ns_128 < std::numeric_limits<int64_t>::min()) {
+  const int64_t offset_us = server_offset_us_.load(std::memory_order_relaxed);
+  if ((offset_us < 0 &&
+       server_us > std::numeric_limits<int64_t>::max() + offset_us) ||
+      (offset_us > 0 &&
+       server_us < std::numeric_limits<int64_t>::min() + offset_us)) {
     return fallback_rx_ns;
   }
-  return static_cast<int64_t>(est_ns_128);
+  const int64_t est_us = server_us - offset_us;
+  if (est_us > std::numeric_limits<int64_t>::max() / kNsPerUs ||
+      est_us < std::numeric_limits<int64_t>::min() / kNsPerUs) {
+    return fallback_rx_ns;
+  }
+  const int64_t est_ns = est_us * kNsPerUs;
+  // Sanity-clamp within +/- 1 second of actual receive timestamp so a bogus
+  // remote clock value can never poison GyroHistory interpolation or overflow.
+  const bool within_skew =
+      (est_ns >= fallback_rx_ns)
+          ? (static_cast<uint64_t>(est_ns) -
+                 static_cast<uint64_t>(fallback_rx_ns) <=
+             static_cast<uint64_t>(kMaxRemoteClockSkewNs))
+          : (static_cast<uint64_t>(fallback_rx_ns) -
+                 static_cast<uint64_t>(est_ns) <=
+             static_cast<uint64_t>(kMaxRemoteClockSkewNs));
+  return within_skew ? est_ns : fallback_rx_ns;
 }
 
 int32_t NetworkTablesAdapter::EnsureTopicLocked(const std::string& name,
@@ -1333,28 +1314,25 @@ bool NetworkTablesAdapter::SendAll(int sock, const uint8_t* data, size_t len,
          reconnect_requested_.load(std::memory_order_acquire))) {
       return false;
     }
-    const ssize_t n = ::send(sock, data + sent, len - sent,
-#ifdef MSG_NOSIGNAL
-                             MSG_NOSIGNAL
-#else
-                             0
-#endif
-    );
+    const int64_t n = net::SocketSend(sock, data + sent, len - sent);
     if (n > 0) {
       sent += static_cast<size_t>(n);
       continue;
     }
-    if (n < 0 && errno == EINTR) continue;
-    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+    const int err = net::LastSocketError();
+    if (n < 0 && net::IsSocketInterrupted(err)) continue;
+    if (n < 0 && net::IsSocketWouldBlock(err)) {
       const auto now = std::chrono::steady_clock::now();
       if (now >= deadline) return false;
       const int rem_ms = static_cast<int>(
           std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
               .count());
       const int wait_ms = std::clamp(rem_ms, 1, kConnectPollSliceMs);
-      pollfd pfd{.fd = sock, .events = POLLOUT, .revents = 0};
-      const int pr = ::poll(&pfd, 1, wait_ms);
-      if (pr < 0 && errno != EINTR) return false;
+      net::SocketPollFd pfd = net::MakePollFd(sock, POLLOUT);
+      const int pr = net::SocketPoll(&pfd, 1, wait_ms);
+      if (pr < 0 && !net::IsSocketInterrupted(net::LastSocketError())) {
+        return false;
+      }
       if (pr > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
         return false;
       }
@@ -1435,6 +1413,7 @@ bool NetworkTablesAdapter::ConnectOnce(int& sock_out,
     return false;
   }
 
+  net::EnsureWinsockInitialized();
   const std::string host = ResolveHost(cfg);
   const std::string port_str = std::to_string(cfg.server_port);
 
@@ -1460,25 +1439,20 @@ bool NetworkTablesAdapter::ConnectOnce(int& sock_out,
   int sock = -1;
   int last_err = 0;
   for (addrinfo* p = res; p != nullptr; p = p->ai_next) {
-    sock = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+    sock = net::SocketCreate(p->ai_family, p->ai_socktype, p->ai_protocol);
     if (sock < 0) {
-      if (last_err == 0) last_err = errno;
+      if (last_err == 0) last_err = net::LastSocketError();
       continue;
     }
-    const int fd_flags = ::fcntl(sock, F_GETFD, 0);
-    if (fd_flags >= 0) ::fcntl(sock, F_SETFD, fd_flags | FD_CLOEXEC);
-    int one = 1;
-    ::setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-#ifdef SO_NOSIGPIPE
-    ::setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#endif
-    const int flags = ::fcntl(sock, F_GETFL, 0);
-    if (flags >= 0) ::fcntl(sock, F_SETFL, flags | O_NONBLOCK);
-    int rc = ::connect(sock, p->ai_addr, p->ai_addrlen);
+    net::SetSocketNoDelay(sock);
+    net::SetSocketNoSigpipe(sock);
+    (void)net::SetSocketNonBlocking(sock, true);
+    const int rc = ::connect(net::ToNativeSocket(sock), p->ai_addr,
+                             static_cast<net::SockLen>(p->ai_addrlen));
     bool connected_ok = (rc == 0);
     if (rc < 0) {
-      const int connect_err = errno;
-      if (connect_err == EINPROGRESS) {
+      const int connect_err = net::LastSocketError();
+      if (net::IsSocketInProgress(connect_err)) {
         const auto connect_deadline =
             std::chrono::steady_clock::now() +
             std::chrono::milliseconds(kConnectTimeoutMs);
@@ -1492,33 +1466,33 @@ bool NetworkTablesAdapter::ConnectOnce(int& sock_out,
                   connect_deadline - now)
                   .count());
           const int wait_ms = std::clamp(rem_ms, 1, kConnectPollSliceMs);
-          pollfd pfd{.fd = sock, .events = POLLOUT, .revents = 0};
-          const int pr = ::poll(&pfd, 1, wait_ms);
+          net::SocketPollFd pfd = net::MakePollFd(sock, POLLOUT);
+          const int pr = net::SocketPoll(&pfd, 1, wait_ms);
           if (pr > 0) {
             timed_out = false;
             int so_err = 0;
-            socklen_t len = sizeof(so_err);
-            if (::getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_err, &len) == 0) {
+            if (net::GetSocketErrorOpt(sock, &so_err)) {
               if (so_err == 0) {
                 connected_ok = true;
               } else {
                 last_err = so_err;
               }
             } else {
-              last_err = errno;
+              last_err = net::LastSocketError();
             }
             break;
           } else if (pr < 0) {
-            if (errno == EINTR) continue;
+            const int perr = net::LastSocketError();
+            if (net::IsSocketInterrupted(perr)) continue;
             timed_out = false;
-            last_err = errno;
+            last_err = perr;
             break;
           }
         }
         if (!connected_ok && timed_out &&
             running_.load(std::memory_order_acquire) &&
             !reconnect_requested_.load(std::memory_order_acquire)) {
-          last_err = ETIMEDOUT;
+          last_err = net::SocketTimeoutErrorCode();
         }
       } else {
         last_err = connect_err;
@@ -1530,7 +1504,7 @@ bool NetworkTablesAdapter::ConnectOnce(int& sock_out,
       // stall shutdown/reconnect on a wedged peer.
       break;
     }
-    ::close(sock);
+    net::SocketClose(sock);
     sock = -1;
   }
   ::freeaddrinfo(res);
@@ -1558,7 +1532,7 @@ bool NetworkTablesAdapter::ConnectOnce(int& sock_out,
       "networktables.first.wpi.edu\r\n\r\n";
 
   if (!SendAll(sock, reinterpret_cast<const uint8_t*>(req.data()), req.size())) {
-    ::close(sock);
+    net::SocketClose(sock);
     return false;
   }
 
@@ -1572,38 +1546,43 @@ bool NetworkTablesAdapter::ConnectOnce(int& sock_out,
          resp.size() < kMaxHttpHandshakeHeaderBytes) {
     if (!running_.load(std::memory_order_acquire) ||
         reconnect_requested_.load(std::memory_order_acquire)) {
-      ::close(sock);
+      net::SocketClose(sock);
       return false;
     }
     const auto now = std::chrono::steady_clock::now();
     if (now >= hs_deadline) {
-      ::close(sock);
+      net::SocketClose(sock);
       return false;
     }
     const int rem_ms = static_cast<int>(
         std::chrono::duration_cast<std::chrono::milliseconds>(hs_deadline - now)
             .count());
-    pollfd pfd{.fd = sock, .events = POLLIN, .revents = 0};
-    const int pr = ::poll(&pfd, 1, std::clamp(rem_ms, 1, kConnectPollSliceMs));
+    net::SocketPollFd pfd = net::MakePollFd(sock, POLLIN);
+    const int pr = net::SocketPoll(&pfd, 1, std::clamp(rem_ms, 1, kConnectPollSliceMs));
     if (pr == 0) continue;
     if (pr < 0) {
-      if (errno == EINTR) continue;
-      ::close(sock);
+      if (net::IsSocketInterrupted(net::LastSocketError())) continue;
+      net::SocketClose(sock);
       return false;
     }
-    const ssize_t n = ::recv(sock, buf, sizeof(buf), 0);
-    if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
-      continue;
+    const int64_t n = net::SocketRecv(sock, buf, sizeof(buf));
+    if (n < 0) {
+      const int rerr = net::LastSocketError();
+      if (net::IsSocketInterrupted(rerr) || net::IsSocketWouldBlock(rerr)) {
+        continue;
+      }
+      net::SocketClose(sock);
+      return false;
     }
-    if (n <= 0) {
-      ::close(sock);
+    if (n == 0) {
+      net::SocketClose(sock);
       return false;
     }
     resp.append(buf, static_cast<size_t>(n));
     hdr_end = resp.find("\r\n\r\n");
   }
   if (hdr_end == std::string::npos) {
-    ::close(sock);
+    net::SocketClose(sock);
     return false;
   }
   const std::string_view hdr_view(resp.data(), hdr_end);
@@ -1616,7 +1595,7 @@ bool NetworkTablesAdapter::ConnectOnce(int& sock_out,
       status_line.starts_with("HTTP/1.1 101 ");
   if (!status_ok ||
       hdr_view.find(expected_accept) == std::string_view::npos) {
-    ::close(sock);
+    net::SocketClose(sock);
     return false;
   }
 
@@ -1756,7 +1735,7 @@ void NetworkTablesAdapter::DisconnectSocket(int& sock,
       SendAll(sock, close_f.data(), close_f.size(), kDisconnectSendTimeoutMs,
               /*allow_when_stopping=*/true);
     }
-    ::close(sock);
+    net::SocketClose(sock);
     sock = -1;
   }
   connected_.store(false, std::memory_order_release);
@@ -1898,15 +1877,16 @@ void NetworkTablesAdapter::HandleIncomingBinary(
       if (rtt_us > kDeadPeerRttTimeoutNs / kNsPerUs) {
         continue;
       }
-      const __int128 offset_128 =
-          static_cast<__int128>(f.timestamp_us) -
-          (static_cast<__int128>(client_tx_us) +
-           static_cast<__int128>(rtt_us / 2));
-      if (offset_128 < std::numeric_limits<int64_t>::min() ||
-          offset_128 > std::numeric_limits<int64_t>::max()) {
+      const int64_t half_rtt_us = rtt_us / 2;
+      if (client_tx_us > std::numeric_limits<int64_t>::max() - half_rtt_us) {
         continue;
       }
-      const int64_t sample_offset = static_cast<int64_t>(offset_128);
+      const int64_t client_mid_us = client_tx_us + half_rtt_us;
+      if (f.timestamp_us <
+          std::numeric_limits<int64_t>::min() + client_mid_us) {
+        continue;
+      }
+      const int64_t sample_offset = f.timestamp_us - client_mid_us;
 
       rtt_offsets_.push_back(RttSample{sample_offset, rtt_us});
       while (rtt_offsets_.size() > kRttMedianWindow) {
@@ -2127,8 +2107,8 @@ void NetworkTablesAdapter::IoLoop() {
                                 kMaxReconnectIntervalMs);
         }
         if (wakeup_fds_[0] >= 0) {
-          pollfd wpfd{.fd = wakeup_fds_[0], .events = POLLIN, .revents = 0};
-          const int wpr = ::poll(&wpfd, 1, sleep_ms);
+          net::SocketPollFd wpfd = net::MakePollFd(wakeup_fds_[0], POLLIN);
+          const int wpr = net::SocketPoll(&wpfd, 1, sleep_ms);
           if (wpr > 0) DrainWakeupPipe();
         } else {
           const int steps = std::max(1, sleep_ms / kReconnectFallbackPollStepMs);
@@ -2477,30 +2457,35 @@ void NetworkTablesAdapter::IoLoop() {
     }
 
     // Poll for incoming WebSocket messages or self-pipe wakeup
-    pollfd pfds[2] = {
-        {.fd = sock, .events = POLLIN, .revents = 0},
-        {.fd = wakeup_fds_[0], .events = POLLIN, .revents = 0},
+    net::SocketPollFd pfds[2] = {
+        net::MakePollFd(sock, POLLIN),
+        net::MakePollFd(wakeup_fds_[0], POLLIN),
     };
-    const nfds_t nfds = (wakeup_fds_[0] >= 0) ? 2 : 1;
+    const size_t nfds = (wakeup_fds_[0] >= 0) ? 2u : 1u;
     const int poll_ms = has_rtt_sync_.load(std::memory_order_acquire)
                             ? kIoPollSyncedMs
                             : kIoPollUnsyncedMs;
-    const int pr = ::poll(pfds, nfds, poll_ms);
+    const int pr = net::SocketPoll(pfds, nfds, poll_ms);
     if (pr < 0) {
-      if (errno == EINTR) continue;
+      if (net::IsSocketInterrupted(net::LastSocketError())) continue;
       DisconnectSocket(sock);
       continue;
     }
-    if (nfds == 2 && (pfds[1].revents & POLLIN)) {
+    if (nfds == 2u && (pfds[1].revents & POLLIN)) {
       DrainWakeupPipe();
     }
     if (pr > 0 && (pfds[0].revents & (POLLIN | POLLERR | POLLHUP))) {
       uint8_t tmp[kSocketRxChunkBytes];
-      const ssize_t n = ::recv(sock, tmp, sizeof(tmp), 0);
-      if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+      const int64_t n = net::SocketRecv(sock, tmp, sizeof(tmp));
+      if (n < 0) {
+        const int rerr = net::LastSocketError();
+        if (net::IsSocketInterrupted(rerr) || net::IsSocketWouldBlock(rerr)) {
+          continue;
+        }
+        DisconnectSocket(sock);
         continue;
       }
-      if (n <= 0) {
+      if (n == 0) {
         DisconnectSocket(sock);
         continue;
       }

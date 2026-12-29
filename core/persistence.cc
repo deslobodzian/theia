@@ -1,5 +1,6 @@
 #include "core/persistence.hpp"
 #include "core/frame.hpp"
+#include "core/os_compat.hpp"
 #include "core/pipeline_stage.hpp"
 #include "core/time.hpp"
 
@@ -11,14 +12,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <fcntl.h>
 #include <fstream>
 #include <iomanip>
 #include <limits>
 #include <numbers>
 #include <sstream>
 #include <unordered_set>
-#include <unistd.h>
 
 namespace vision {
 namespace {
@@ -50,10 +49,7 @@ constexpr uint64_t kFnv1a64Prime = 1099511628211ULL;
 
 // OpenCV matrix element type code for 64-bit IEEE float (CV_64F == 6).
 constexpr int kOpenCvCv64FType = 6;
-constexpr mode_t kConfigFilePermissions = 0644;
 constexpr int kConfigJsonIndentSpaces = 2;
-// Retry bound when creating a unique O_EXCL temporary file for atomic config save.
-constexpr int kMaxSaveTempFileAttempts = 32;
 // Printable ASCII bounds for NT4 topic path validation (0x20..0x7E).
 constexpr unsigned char kMinPrintableAscii = 0x20u;
 constexpr unsigned char kAsciiDel = 0x7Fu;
@@ -286,19 +282,6 @@ uint64_t Fnv1a64(std::string_view data) noexcept {
   return hash;
 }
 
-bool WriteAllFd(int fd, const char* data, size_t len) {
-  size_t off = 0;
-  while (off < len) {
-    const ssize_t n = ::write(fd, data + off, len - off);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      return false;
-    }
-    off += static_cast<size_t>(n);
-  }
-  return true;
-}
-
 }  // namespace
 
 std::string QualityLabelFromReprojError(double reproj_error_px) {
@@ -483,7 +466,7 @@ bool ValidateNonFoldingCameraModel(
 std::string CurrentUtcIso8601() {
   const std::time_t now = std::time(nullptr);
   std::tm utc{};
-  gmtime_r(&now, &utc);
+  (void)os::UtcTimeFromEpoch(now, &utc);
   std::ostringstream oss;
   oss << std::put_time(&utc, "%Y-%m-%dT%H:%M:%SZ");
   return oss.str();
@@ -2321,88 +2304,10 @@ bool SaveToFile(const std::filesystem::path& path, const VisionConfig& config,
     if (error) *error = "config file path is empty";
     return false;
   }
-  std::error_code ec;
-  if (path.has_parent_path()) {
-    std::filesystem::create_directories(path.parent_path(), ec);
-    if (ec) {
-      if (error) {
-        *error = "failed to create parent directory: " + ec.message();
-      }
-      return false;
-    }
-  }
-
   const std::string payload =
       ExportJsonString(config, kConfigJsonIndentSpaces) + "\n";
-  static std::atomic<uint64_t> next_tmp_seq{1};
-  const auto pid = static_cast<unsigned long>(::getpid());
-  const int64_t now_ns = steady_now_ns();
-  std::filesystem::path tmp_path;
-  int fd = -1;
-  int open_errno = 0;
-  for (int attempt = 0; attempt < kMaxSaveTempFileAttempts; ++attempt) {
-    const uint64_t seq = next_tmp_seq.fetch_add(1, std::memory_order_relaxed);
-    tmp_path = path.string() + ".tmp." + std::to_string(pid) + "." +
-               std::to_string(now_ns) + "." + std::to_string(seq);
-    fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
-                kConfigFilePermissions);
-    if (fd >= 0) break;
-    open_errno = errno;
-    if (open_errno != EEXIST) break;
-  }
-  if (fd < 0) {
-    if (error) {
-      *error = "failed to open temp config file '" + tmp_path.string() +
-               "': " + std::strerror(open_errno);
-    }
-    return false;
-  }
-
-  const bool wrote = WriteAllFd(fd, payload.data(), payload.size());
-  bool synced = wrote;
-  if (synced) {
-#if defined(__APPLE__)
-    if (::fcntl(fd, F_FULLFSYNC) != 0) {
-      synced = (::fsync(fd) == 0);
-    }
-#else
-    synced = (::fsync(fd) == 0);
-#endif
-  }
-  const int saved_errno = errno;
-  ::close(fd);
-
-  if (!wrote || !synced) {
-    std::filesystem::remove(tmp_path, ec);
-    if (error) {
-      *error = "failed to write/fsync temp config file: " +
-               std::string(std::strerror(saved_errno));
-    }
-    return false;
-  }
-
-  if (::rename(tmp_path.c_str(), path.c_str()) != 0) {
-    const int ren_errno = errno;
-    std::filesystem::remove(tmp_path, ec);
-    if (error) {
-      *error = "atomic rename failed: " + std::string(std::strerror(ren_errno));
-    }
-    return false;
-  }
-  const std::filesystem::path dir_path =
-      path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
-  const int dir_fd = ::open(dir_path.c_str(), O_RDONLY | O_CLOEXEC);
-  if (dir_fd >= 0) {
-#if defined(__APPLE__)
-    if (::fcntl(dir_fd, F_FULLFSYNC) != 0) {
-      (void)::fsync(dir_fd);
-    }
-#else
-    (void)::fsync(dir_fd);
-#endif
-    ::close(dir_fd);
-  }
-  return true;
+  return os::AtomicWriteFile(path, payload.data(), payload.size(), error,
+                             /*fsync_parent_dir=*/true);
 }
 
 bool ImportJsonWithWarnings(const nlohmann::json& j, VisionConfig* out,
@@ -3126,10 +3031,10 @@ std::filesystem::path DefaultConfigPath() {
   if (env_override && env_override[0] != '\0') {
     return std::filesystem::path(env_override);
   }
-  const char* home = std::getenv("HOME");
+  const std::string home = os::GetHomeDirectory();
   std::filesystem::path base =
-      (home && home[0] != '\0') ? std::filesystem::path(home)
-                                : std::filesystem::temp_directory_path();
+      !home.empty() ? std::filesystem::path(home)
+                    : std::filesystem::temp_directory_path();
 #if defined(__APPLE__)
   return base / "Library" / "Application Support" / "frc-vision" /
          "config.json";

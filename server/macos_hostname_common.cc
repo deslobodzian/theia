@@ -1,13 +1,12 @@
 #include "server/macos_hostname.hpp"
 
-#include <arpa/inet.h>
-#include <netinet/in.h>
-
 #include <cctype>
 #include <cerrno>
 #include <cstring>
 #include <string>
 #include <string_view>
+
+#include "core/socket_compat.hpp"
 
 namespace vision::server {
 namespace {

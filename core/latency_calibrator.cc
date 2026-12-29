@@ -172,13 +172,13 @@ DeltaEval EvaluateDeltaMs(const std::vector<UnwrappedSample>& vision,
   for (const auto& vs : vision) {
     // Positive delta_ms means frame timestamp was still late; true exposure
     // happened earlier at (capture_time_ns - delta_ns).
-    const __int128 query_128 =
-        static_cast<__int128>(vs.timestamp_ns) - static_cast<__int128>(delta_ns);
-    if (query_128 < std::numeric_limits<int64_t>::min() ||
-        query_128 > std::numeric_limits<int64_t>::max()) {
+    if ((delta_ns > 0 &&
+         vs.timestamp_ns < std::numeric_limits<int64_t>::min() + delta_ns) ||
+        (delta_ns < 0 &&
+         vs.timestamp_ns > std::numeric_limits<int64_t>::max() + delta_ns)) {
       continue;
     }
-    const int64_t query_ns = static_cast<int64_t>(query_128);
+    const int64_t query_ns = vs.timestamp_ns - delta_ns;
     double g_yaw = 0.0;
     if (!InterpolateUnwrappedGyro(gyro, query_ns, &g_yaw)) continue;
     v_buf->push_back(vs.yaw_rad);
@@ -272,18 +272,28 @@ LatencyCalResult LatencyCalibrator::Solve(
   // Prefer the common interior vision-sample subset whose shifted timestamps
   // stay inside [gyro.front, gyro.back] across ALL candidate deltas, so edge
   // sample drop-off at extreme deltas cannot artificially lower MSE.
-  const __int128 min_delta_ns = static_cast<__int128>(
+  const int64_t min_delta_ns = static_cast<int64_t>(
       std::llround(min_delta_ms * static_cast<double>(kNsPerMs)));
-  const __int128 max_delta_ns = static_cast<__int128>(
+  const int64_t max_delta_ns = static_cast<int64_t>(
       std::llround(max_delta_ms * static_cast<double>(kNsPerMs)));
-  const __int128 gyro_lo_128 = static_cast<__int128>(gyro.front().timestamp_ns);
-  const __int128 gyro_hi_128 = static_cast<__int128>(gyro.back().timestamp_ns);
+  const int64_t gyro_lo = gyro.front().timestamp_ns;
+  const int64_t gyro_hi = gyro.back().timestamp_ns;
+  auto checked_sub = [](int64_t a, int64_t b, int64_t* out) noexcept -> bool {
+    if ((b > 0 && a < std::numeric_limits<int64_t>::min() + b) ||
+        (b < 0 && a > std::numeric_limits<int64_t>::max() + b)) {
+      return false;
+    }
+    *out = a - b;
+    return true;
+  };
   std::vector<UnwrappedSample> common_vision;
   common_vision.reserve(vision.size());
   for (const auto& vs : vision) {
-    const __int128 t_lo = static_cast<__int128>(vs.timestamp_ns) - max_delta_ns;
-    const __int128 t_hi = static_cast<__int128>(vs.timestamp_ns) - min_delta_ns;
-    if (t_lo >= gyro_lo_128 && t_hi <= gyro_hi_128) {
+    int64_t t_lo = 0;
+    int64_t t_hi = 0;
+    if (checked_sub(vs.timestamp_ns, max_delta_ns, &t_lo) &&
+        checked_sub(vs.timestamp_ns, min_delta_ns, &t_hi) &&
+        t_lo >= gyro_lo && t_hi <= gyro_hi) {
       common_vision.push_back(vs);
     }
   }

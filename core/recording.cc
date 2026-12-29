@@ -1,8 +1,5 @@
 #include "core/recording.hpp"
 
-#include <fcntl.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -15,6 +12,7 @@
 #include <map>
 #include <sstream>
 
+#include "core/os_compat.hpp"
 #include "core/time.hpp"
 
 namespace vision {
@@ -24,45 +22,11 @@ constexpr size_t kMaxSanitizedTokenLen = 24;
 constexpr size_t kUtcPrefixBufBytes = 32;
 constexpr int kSidecarJsonIndentSpaces = 2;
 constexpr int kTimestampFilenamePadWidth = 20;
-constexpr mode_t kRecordingFileMode = 0644;
 
 bool WriteFileAtomic(const std::filesystem::path& path, const void* data,
                      size_t len) {
-  static std::atomic<uint64_t> tmp_seq{0};
-  const uint64_t seq = tmp_seq.fetch_add(1, std::memory_order_relaxed);
-  const std::filesystem::path tmp_path =
-      path.string() + ".tmp." + std::to_string(::getpid()) + "." +
-      std::to_string(seq);
-  const int fd = ::open(tmp_path.c_str(),
-                        O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
-                        kRecordingFileMode);
-  if (fd < 0) return false;
-  size_t off = 0;
-  bool ok = true;
-  const auto* bytes = static_cast<const uint8_t*>(data);
-  while (off < len) {
-    const ssize_t n = ::write(fd, bytes + off, len - off);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      ok = false;
-      break;
-    }
-    off += static_cast<size_t>(n);
-  }
-  if (ok) {
-    ok = (::fsync(fd) == 0);
-  }
-  ::close(fd);
-  std::error_code ec;
-  if (!ok) {
-    std::filesystem::remove(tmp_path, ec);
-    return false;
-  }
-  if (::rename(tmp_path.c_str(), path.c_str()) != 0) {
-    std::filesystem::remove(tmp_path, ec);
-    return false;
-  }
-  return true;
+  return os::AtomicWriteFile(path, data, len, nullptr,
+                             /*fsync_parent_dir=*/false);
 }
 
 std::string DistortionModelName(gpu_apriltags::DistortionModel m) {
@@ -144,7 +108,7 @@ std::string SanitizeToken(std::string_view raw, std::string_view fallback) {
 std::string WallClockPrefixUtc() {
   const std::time_t now = std::time(nullptr);
   std::tm utc{};
-  gmtime_r(&now, &utc);
+  (void)os::UtcTimeFromEpoch(now, &utc);
   char buf[kUtcPrefixBufBytes];
   std::strftime(buf, sizeof(buf), "%Y%m%dT%H%M%SZ", &utc);
   return std::string(buf);

@@ -1,11 +1,13 @@
 #include "server/model_store.hpp"
 
+#if !defined(_WIN32)
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -27,18 +29,21 @@
 #include <utility>
 #include <vector>
 
+#include "core/os_compat.hpp"
+
 namespace vision::server {
 namespace {
 
-constexpr mode_t kModelFileMode = 0644;
+#if !defined(_WIN32)
 constexpr mode_t kModelDirMode = 0755;
-constexpr unsigned char kMinPrintableAscii = 0x20u;
-constexpr unsigned char kAsciiDel = 0x7Fu;
-constexpr std::string_view kZipExtensionSuffix = ".zip";
 constexpr size_t kPipeReadChunkBytes = 4096u;
 constexpr size_t kMaxUnzipCommandOutputBytes = 4u * 1024u * 1024u;
 constexpr int kUnzipPollStepMs = 50;
 constexpr int kChildExecFailedExitCode = 127;
+#endif
+constexpr unsigned char kMinPrintableAscii = 0x20u;
+constexpr unsigned char kAsciiDel = 0x7Fu;
+constexpr std::string_view kZipExtensionSuffix = ".zip";
 constexpr int kDecimalRadix = 10;
 constexpr size_t kIsoTimestampBufBytes = 32u;
 // Minimum lines emitted by `unzip -Z -s`: 2 header lines + 1 totals line.
@@ -65,7 +70,7 @@ std::string ToLowerAscii(std::string_view s) {
 
 std::string FormatUtcIso8601(std::time_t unix_s) {
   std::tm utc_tm{};
-  if (::gmtime_r(&unix_s, &utc_tm) == nullptr) {
+  if (!os::UtcTimeFromEpoch(unix_s, &utc_tm)) {
     return "";
   }
   char buf[kIsoTimestampBufBytes];
@@ -89,61 +94,14 @@ bool IsPathStrictlyInsideDir(const std::filesystem::path& candidate,
 }
 
 void FsyncDirectoryBestEffort(const std::filesystem::path& dir) noexcept {
-  const int dir_fd = ::open(dir.c_str(), O_RDONLY | O_CLOEXEC);
-  if (dir_fd >= 0) {
-    (void)::fsync(dir_fd);
-    ::close(dir_fd);
-  }
+  os::FsyncDirectoryBestEffort(dir);
 }
 
 bool WriteTempFileAndSync(const std::filesystem::path& tmp_path,
                           std::span<const uint8_t> bytes,
                           std::string* error) {
-  const int fd = ::open(tmp_path.c_str(),
-                        O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
-                        kModelFileMode);
-  if (fd < 0) {
-    if (error) {
-      *error = "failed to create temporary model file: " +
-               std::string(std::strerror(errno));
-    }
-    return false;
-  }
-  size_t offset = 0;
-  bool ok = true;
-  while (offset < bytes.size()) {
-    const ssize_t n =
-        ::write(fd, bytes.data() + offset, bytes.size() - offset);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      if (error) {
-        *error = "failed writing model data: " +
-                 std::string(std::strerror(errno));
-      }
-      ok = false;
-      break;
-    }
-    offset += static_cast<size_t>(n);
-  }
-  if (ok) {
-#if defined(__APPLE__)
-    if (::fcntl(fd, F_FULLFSYNC) != 0) {
-      ok = (::fsync(fd) == 0);
-    }
-#else
-    ok = (::fsync(fd) == 0);
-#endif
-    if (!ok && error) {
-      *error = "failed syncing model file to disk: " +
-               std::string(std::strerror(errno));
-    }
-  }
-  ::close(fd);
-  if (!ok) {
-    std::error_code ec;
-    std::filesystem::remove(tmp_path, ec);
-  }
-  return ok;
+  return os::WriteTempFileExclusiveAndSync(tmp_path, bytes.data(), bytes.size(),
+                                           error);
 }
 
 enum class UploadKind : uint8_t {
@@ -284,15 +242,15 @@ bool InspectModelEntry(const std::filesystem::path& models_dir,
   if (!ClassifyStoredModelFilename(entry_name, &fmt)) return false;
 
   const std::filesystem::path entry_path = models_dir / entry_name;
-  struct stat st {};
-  if (::lstat(entry_path.c_str(), &st) != 0) return false;
-  if (S_ISLNK(st.st_mode)) return false;
+  os::FileStatInfo st{};
+  if (!os::InspectPathNoFollow(entry_path, &st)) return false;
+  if (st.is_symlink) return false;
 
   uint64_t total_size = 0;
-  std::time_t latest_mtime = st.st_mtime;
+  std::time_t latest_mtime = st.mtime_unix;
 
   if (fmt.is_bundle_dir) {
-    if (!S_ISDIR(st.st_mode)) return false;
+    if (!st.is_directory) return false;
     std::error_code ec;
     size_t inspected = 0;
     std::filesystem::recursive_directory_iterator it(
@@ -300,24 +258,22 @@ bool InspectModelEntry(const std::filesystem::path& models_dir,
     const std::filesystem::recursive_directory_iterator end;
     while (!ec && it != end && inspected < kMaxModelBundleEntries) {
       ++inspected;
-      struct stat child_st {};
-      if (::lstat(it->path().c_str(), &child_st) == 0) {
-        if (!S_ISLNK(child_st.st_mode)) {
-          if (S_ISREG(child_st.st_mode) && child_st.st_size > 0) {
-            total_size += static_cast<uint64_t>(child_st.st_size);
+      os::FileStatInfo child_st{};
+      if (os::InspectPathNoFollow(it->path(), &child_st)) {
+        if (!child_st.is_symlink) {
+          if (child_st.is_regular) {
+            total_size += child_st.size_bytes;
           }
-          if (child_st.st_mtime > latest_mtime) {
-            latest_mtime = child_st.st_mtime;
+          if (child_st.mtime_unix > latest_mtime) {
+            latest_mtime = child_st.mtime_unix;
           }
         }
       }
       it.increment(ec);
     }
   } else {
-    if (!S_ISREG(st.st_mode)) return false;
-    if (st.st_size > 0) {
-      total_size = static_cast<uint64_t>(st.st_size);
-    }
+    if (!st.is_regular) return false;
+    total_size = st.size_bytes;
   }
 
   out->name = entry_name;
@@ -330,6 +286,10 @@ bool InspectModelEntry(const std::filesystem::path& models_dir,
 }
 
 std::string FindUnzipBinary() {
+#if defined(_WIN32)
+  // CoreML zipped bundle extraction is unsupported on Windows; fail closed.
+  return {};
+#else
   static constexpr std::array<const char*, 4> kUnzipCandidates = {
       "/usr/bin/unzip",
       "/bin/unzip",
@@ -342,8 +302,10 @@ std::string FindUnzipBinary() {
     }
   }
   return {};
+#endif
 }
 
+#if !defined(_WIN32)
 bool SetFdCloexec(int fd) noexcept {
   const int flags = ::fcntl(fd, F_GETFD);
   if (flags < 0) return false;
@@ -355,6 +317,7 @@ bool SetFdNonBlocking(int fd) noexcept {
   if (flags < 0) return false;
   return ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
+#endif
 
 // Executes a fixed-argv executable directly via fork/execv without any shell
 // interpolation. All allocations happen before fork() so the child performs
@@ -369,6 +332,15 @@ bool RunFixedArgvCommand(const std::string& exe_path,
   if (stdout_out) stdout_out->clear();
   if (stderr_out) stderr_out->clear();
   if (exit_code_out) *exit_code_out = -1;
+#if defined(_WIN32)
+  (void)exe_path;
+  (void)args;
+  (void)timeout_ms;
+  if (error_out) {
+    *error_out = "unzip command execution is unavailable on Windows";
+  }
+  return false;
+#else
 
   int out_pipe[2]{-1, -1};
   int err_pipe[2]{-1, -1};
@@ -534,6 +506,7 @@ bool RunFixedArgvCommand(const std::string& exe_path,
     *exit_code_out = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
   }
   return true;
+#endif
 }
 
 std::vector<std::string> SplitLines(std::string_view text) {
@@ -778,18 +751,18 @@ bool AuditExtractedTree(const std::filesystem::path& extract_dir,
       return false;
     }
     const std::filesystem::path p = it->path();
-    struct stat st {};
-    if (::lstat(p.c_str(), &st) != 0) {
+    os::FileStatInfo st{};
+    if (!os::InspectPathNoFollow(p, &st)) {
       if (status_out) *status_out = ModelUploadStatus::kIoError;
       if (error_out) *error_out = "failed statting extracted model entry";
       return false;
     }
-    if (S_ISLNK(st.st_mode)) {
+    if (st.is_symlink) {
       if (status_out) *status_out = ModelUploadStatus::kInvalidRequest;
       if (error_out) *error_out = "extracted archive contained a symlink";
       return false;
     }
-    if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) {
+    if (!st.is_regular && !st.is_directory) {
       if (status_out) *status_out = ModelUploadStatus::kInvalidRequest;
       if (error_out) {
         *error_out = "extracted archive contained an unsupported file type";
@@ -801,8 +774,8 @@ bool AuditExtractedTree(const std::filesystem::path& extract_dir,
       if (error_out) *error_out = "extracted entry escaped staging directory";
       return false;
     }
-    if (S_ISREG(st.st_mode) && st.st_size > 0) {
-      const uint64_t sz = static_cast<uint64_t>(st.st_size);
+    if (st.is_regular && st.size_bytes > 0) {
+      const uint64_t sz = st.size_bytes;
       if (sz > kMaxModelZipExtractedBytes - total_bytes) {
         if (status_out) *status_out = ModelUploadStatus::kPayloadTooLarge;
         if (error_out) {
@@ -836,19 +809,19 @@ bool AtomicReplaceBundleDirectory(const std::filesystem::path& models_dir,
                                   std::string* error) {
   if (backup_to_remove_out) backup_to_remove_out->clear();
   std::lock_guard<std::mutex> lk(ModelStoreSwapMutex());
-  struct stat existing_st {};
-  const bool target_exists = (::lstat(final_path.c_str(), &existing_st) == 0);
-  if (target_exists && S_ISLNK(existing_st.st_mode)) {
+  os::FileStatInfo existing_st{};
+  const bool target_exists = os::InspectPathNoFollow(final_path, &existing_st);
+  if (target_exists && existing_st.is_symlink) {
     if (status_out) *status_out = ModelUploadStatus::kInvalidRequest;
     if (error) *error = "existing target model path is a symlink";
     return false;
   }
   if (!target_exists) {
-    if (::rename(staged_bundle.c_str(), final_path.c_str()) != 0) {
+    std::string move_err;
+    if (!os::MovePathToNonExisting(staged_bundle, final_path, &move_err)) {
       if (status_out) *status_out = ModelUploadStatus::kIoError;
       if (error) {
-        *error = "failed moving model bundle into place: " +
-                 std::string(std::strerror(errno));
+        *error = "failed moving model bundle into place: " + move_err;
       }
       return false;
     }
@@ -856,23 +829,21 @@ bool AtomicReplaceBundleDirectory(const std::filesystem::path& models_dir,
   }
 
   const std::filesystem::path backup_path =
-      models_dir / (".replace.old." + std::to_string(::getpid()) + "." +
-                    std::to_string(NextTempSequence()));
-  if (::rename(final_path.c_str(), backup_path.c_str()) != 0) {
+      models_dir / (".replace.old." + std::to_string(os::CurrentProcessId()) +
+                    "." + std::to_string(NextTempSequence()));
+  std::string move_err;
+  if (!os::MovePathToNonExisting(final_path, backup_path, &move_err)) {
     if (status_out) *status_out = ModelUploadStatus::kIoError;
     if (error) {
-      *error = "failed staging backup of existing model: " +
-               std::string(std::strerror(errno));
+      *error = "failed staging backup of existing model: " + move_err;
     }
     return false;
   }
-  if (::rename(staged_bundle.c_str(), final_path.c_str()) != 0) {
-    const int saved_errno = errno;
-    (void)::rename(backup_path.c_str(), final_path.c_str());
+  if (!os::MovePathToNonExisting(staged_bundle, final_path, &move_err)) {
+    (void)os::MovePathToNonExisting(backup_path, final_path);
     if (status_out) *status_out = ModelUploadStatus::kIoError;
     if (error) {
-      *error = "failed replacing model bundle: " +
-               std::string(std::strerror(saved_errno));
+      *error = "failed replacing model bundle: " + move_err;
     }
     return false;
   }
@@ -881,6 +852,27 @@ bool AtomicReplaceBundleDirectory(const std::filesystem::path& models_dir,
 }
 
 void MakeTreeOwnerWritableBestEffort(const std::filesystem::path& root) noexcept {
+#if defined(_WIN32)
+  std::error_code ec;
+  const auto st = std::filesystem::symlink_status(root, ec);
+  if (ec || std::filesystem::is_symlink(st)) return;
+  if (std::filesystem::is_directory(st)) {
+    std::filesystem::permissions(
+        root, std::filesystem::perms::owner_write,
+        std::filesystem::perm_options::add, ec);
+    std::filesystem::recursive_directory_iterator it(
+        root, std::filesystem::directory_options::skip_permission_denied, ec);
+    for (std::filesystem::recursive_directory_iterator end; !ec && it != end;
+         it.increment(ec)) {
+      std::error_code st_ec;
+      const auto est = it->symlink_status(st_ec);
+      if (st_ec || std::filesystem::is_symlink(est)) continue;
+      std::filesystem::permissions(
+          it->path(), std::filesystem::perms::owner_write,
+          std::filesystem::perm_options::add, st_ec);
+    }
+  }
+#else
   constexpr mode_t kOwnerDirMode = 0700;
   constexpr mode_t kOwnerFileMode = 0600;
   std::error_code ec;
@@ -902,6 +894,7 @@ void MakeTreeOwnerWritableBestEffort(const std::filesystem::path& root) noexcept
       }
     }
   }
+#endif
 }
 
 struct ScopedPathCleanup {
@@ -929,7 +922,7 @@ nlohmann::json ModelEntry::ToJson() const {
 }
 
 std::filesystem::path DefaultModelsDir() {
-  if (const char* home = std::getenv("HOME"); home && *home) {
+  if (const std::string home = os::GetHomeDirectory(); !home.empty()) {
     return std::filesystem::path(home) / ".config" / "frc-vision" / "models";
   }
   return std::filesystem::temp_directory_path() / "frc-vision-models";
@@ -1019,8 +1012,8 @@ ModelUploadResult SaveUploadedModel(
     return result;
   }
 
-  const std::string uniq =
-      std::to_string(::getpid()) + "." + std::to_string(NextTempSequence());
+  const std::string uniq = std::to_string(os::CurrentProcessId()) + "." +
+                           std::to_string(NextTempSequence());
   std::filesystem::path backup_to_remove;
 
   auto run_gated_commit = [&](std::function<bool()> commit_fn) -> bool {
@@ -1052,18 +1045,18 @@ ModelUploadResult SaveUploadedModel(
     }
     const bool committed = run_gated_commit([&]() -> bool {
       std::lock_guard<std::mutex> lk(ModelStoreSwapMutex());
-      struct stat existing_st {};
-      if (::lstat(final_path.c_str(), &existing_st) == 0 &&
-          (S_ISDIR(existing_st.st_mode) || S_ISLNK(existing_st.st_mode))) {
+      os::FileStatInfo existing_st{};
+      if (os::InspectPathNoFollow(final_path, &existing_st) &&
+          (existing_st.is_directory || existing_st.is_symlink)) {
         result.status = ModelUploadStatus::kInvalidRequest;
         result.error =
             "existing target path is not a regular file: " + spec.target_name;
         return false;
       }
-      if (::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
+      std::string move_err;
+      if (!os::ReplaceFileAtomic(tmp_path, final_path, &move_err)) {
         result.status = ModelUploadStatus::kIoError;
-        result.error = "failed moving uploaded model into place: " +
-                       std::string(std::strerror(errno));
+        result.error = "failed moving uploaded model into place: " + move_err;
         return false;
       }
       tmp_guard.path.clear();
@@ -1096,12 +1089,22 @@ ModelUploadResult SaveUploadedModel(
       return result;
     }
 
+#if defined(_WIN32)
+    std::error_code mk_ec;
+    if (!std::filesystem::create_directory(extract_dir, mk_ec) || mk_ec) {
+      result.status = ModelUploadStatus::kIoError;
+      result.error = "failed creating extraction staging directory: " +
+                     mk_ec.message();
+      return result;
+    }
+#else
     if (::mkdir(extract_dir.c_str(), kModelDirMode) != 0) {
       result.status = ModelUploadStatus::kIoError;
       result.error = "failed creating extraction staging directory: " +
                      std::string(std::strerror(errno));
       return result;
     }
+#endif
 
     int exit_code = -1;
     std::string unzip_stdout;
@@ -1142,11 +1145,11 @@ ModelUploadResult SaveUploadedModel(
 
     std::filesystem::path bundle_source = extract_dir;
     if (top_entries.size() == 1u) {
-      struct stat top_st {};
+      os::FileStatInfo top_st{};
       const std::string top_lower =
           ToLowerAscii(top_entries[0].filename().string());
-      if (::lstat(top_entries[0].c_str(), &top_st) == 0 &&
-          S_ISDIR(top_st.st_mode) &&
+      if (os::InspectPathNoFollow(top_entries[0], &top_st) &&
+          !top_st.is_symlink && top_st.is_directory &&
           top_lower.ends_with(spec.expected_bundle_ext)) {
         bundle_source = top_entries[0];
       }
@@ -1209,9 +1212,9 @@ ModelUploadResult InstallStagedModelBundleDirectory(
     return result;
   }
 
-  struct stat stage_st {};
-  if (::lstat(staged_bundle_dir.c_str(), &stage_st) != 0 ||
-      S_ISLNK(stage_st.st_mode) || !S_ISDIR(stage_st.st_mode)) {
+  os::FileStatInfo stage_st{};
+  if (!os::InspectPathNoFollow(staged_bundle_dir, &stage_st) ||
+      stage_st.is_symlink || !stage_st.is_directory) {
     result.status = ModelUploadStatus::kInvalidRequest;
     result.error = "staged model bundle path is not a regular directory";
     return result;

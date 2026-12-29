@@ -1,7 +1,5 @@
 #include "server/cli_args.hpp"
 
-#include <arpa/inet.h>
-
 #include <cctype>
 #include <cerrno>
 #include <charconv>
@@ -14,6 +12,8 @@
 #include <string>
 #include <string_view>
 #include <utility>
+
+#include "core/socket_compat.hpp"
 
 namespace vision::server {
 namespace {

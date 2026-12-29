@@ -16,6 +16,20 @@ cc_library(
 )
 
 cc_library(
+    name = "os_compat",
+    hdrs = ["os_compat.hpp"],
+)
+
+cc_library(
+    name = "socket_compat",
+    hdrs = ["socket_compat.hpp"],
+    linkopts = select({
+        "@platforms//os:windows": ["ws2_32.lib"],
+        "//conditions:default": [],
+    }),
+)
+
+cc_library(
     name = "gyro_history",
     hdrs = ["gyro_history.hpp"],
     deps = [
@@ -171,6 +185,10 @@ cc_library(
     hdrs = ["system_health.hpp"],
     implementation_deps = select({
         "@platforms//os:macos": [":system_health_macos"],
+        "//conditions:default": [],
+    }),
+    linkopts = select({
+        "@platforms//os:windows": ["psapi.lib"],
         "//conditions:default": [],
     }),
     deps = [
@@ -421,6 +439,7 @@ cc_library(
         ":detector_hdr",
         ":field_layout",
         ":frame",
+        ":os_compat",
         ":pipeline",
         ":time",
         "@gpu_apriltags//:pose",
@@ -478,6 +497,7 @@ cc_library(
     deps = [
         ":field_layout",
         ":frame",
+        ":os_compat",
         ":pipeline",
         ":time",
         "@nlohmann_json//:json",
@@ -492,6 +512,7 @@ cc_library(
         ":detector_hdr",
         ":fms_state",
         ":frame",
+        ":os_compat",
         ":persistence",
         ":time",
         ":video_track_writer",

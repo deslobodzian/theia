@@ -1,20 +1,5 @@
 #include "server/vision_server.hpp"
 
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <ifaddrs.h>
-#include <limits.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <poll.h>
-#include <signal.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#if defined(__APPLE__)
-#include <mach-o/dyld.h>
-#endif
-
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -34,10 +19,19 @@
 #include "core/capture/gltf_loader.hpp"
 #include "core/capture/metal_field_renderer.hpp"
 #include "core/ml_backend.hpp"
+#include "core/os_compat.hpp"
 #include "core/pipeline_stage.hpp"
 #include "core/sha256.hpp"
+#include "core/socket_compat.hpp"
 #include "core/time.hpp"
 #include "server/macos_hostname.hpp"
+
+#if defined(_WIN32)
+#include <iphlpapi.h>
+#else
+#include <ifaddrs.h>
+#include <signal.h>
+#endif
 
 namespace vision::server {
 namespace {
@@ -100,7 +94,6 @@ constexpr std::string_view kModelUploadRoutePath = "/api/models/upload";
 constexpr std::string_view kFieldMeshUploadRoutePath = "/api/field/mesh/upload";
 constexpr int kListenBacklog = 64;
 constexpr int kMaxAcceptBurstPerPoll = 64;
-constexpr size_t kAcceptWakeupBufBytes = 64;
 constexpr size_t kHttpRecvChunkBytes = 4096;
 constexpr int kMaxNonBlockingRecvReads = 8;
 constexpr size_t kWsRecvChunkBytes = 4096;
@@ -136,7 +129,6 @@ constexpr size_t kIpv4MappedOffsetBytes = 12;
 constexpr size_t kIpv4AddrBytes = 4;
 constexpr uint32_t kIpv4LoopbackOctet = 0x7Fu;  // 127.0.0.0/8
 constexpr unsigned kIpv4FirstOctetShiftBits = 24u;
-constexpr mode_t kAtomicFileMode = 0644;
 constexpr int kExportJsonIndentSpaces = 2;
 
 // Server thread polling, timeout, heartbeat, and backoff intervals.
@@ -314,38 +306,7 @@ std::string BytesToLowerHex(const uint8_t* data, size_t len) {
 }
 
 std::string ResolveRunningExecutablePath() {
-#if defined(__linux__)
-  constexpr size_t kInitialReadlinkBufBytes = 4096;
-  constexpr int kMaxReadlinkAttempts = 4;
-  std::vector<char> buf(kInitialReadlinkBufBytes);
-  for (int attempt = 0; attempt < kMaxReadlinkAttempts; ++attempt) {
-    const ssize_t n = ::readlink("/proc/self/exe", buf.data(), buf.size() - 1);
-    if (n <= 0) break;
-    if (static_cast<size_t>(n) < buf.size() - 1) {
-      buf[static_cast<size_t>(n)] = '\0';
-      char resolved[PATH_MAX];
-      if (::realpath(buf.data(), resolved) != nullptr) {
-        return std::string(resolved);
-      }
-      return std::string(buf.data(), static_cast<size_t>(n));
-    }
-    buf.resize(buf.size() * 2);
-  }
-#elif defined(__APPLE__)
-  uint32_t size = 0;
-  (void)_NSGetExecutablePath(nullptr, &size);
-  if (size > 0) {
-    std::vector<char> buf(size + 1, '\0');
-    if (_NSGetExecutablePath(buf.data(), &size) == 0) {
-      char resolved[PATH_MAX];
-      if (::realpath(buf.data(), resolved) != nullptr) {
-        return std::string(resolved);
-      }
-      return std::string(buf.data());
-    }
-  }
-#endif
-  return "";
+  return os::ResolveCurrentExecutablePath();
 }
 
 bool IsPathInsideDir(const std::filesystem::path& candidate,
@@ -414,65 +375,8 @@ bool SockaddrMatchesHost(const sockaddr* sa,
 bool WriteAtomicallyToFile(const std::filesystem::path& path,
                            std::string_view payload,
                            std::string* error) {
-  std::error_code ec;
-  if (path.has_parent_path()) {
-    std::filesystem::create_directories(path.parent_path(), ec);
-    if (ec) {
-      if (error) *error = "failed to create parent directory: " + ec.message();
-      return false;
-    }
-  }
-  static std::atomic<uint64_t> tmp_seq{0};
-  const uint64_t seq = tmp_seq.fetch_add(1, std::memory_order_relaxed);
-  const std::filesystem::path tmp_path =
-      path.string() + ".tmp." + std::to_string(::getpid()) + "." +
-      std::to_string(seq);
-  const int fd = ::open(tmp_path.c_str(),
-                        O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
-                        kAtomicFileMode);
-  if (fd < 0) {
-    if (error) *error = "failed to open temp file: " + std::string(std::strerror(errno));
-    return false;
-  }
-  size_t off = 0;
-  bool ok = true;
-  while (off < payload.size()) {
-    const ssize_t n = ::write(fd, payload.data() + off, payload.size() - off);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      ok = false;
-      break;
-    }
-    off += static_cast<size_t>(n);
-  }
-  if (ok) {
-#if defined(__APPLE__)
-    if (::fcntl(fd, F_FULLFSYNC) != 0) {
-      ok = (::fsync(fd) == 0);
-    }
-#else
-    ok = (::fsync(fd) == 0);
-#endif
-  }
-  ::close(fd);
-  if (!ok) {
-    std::filesystem::remove(tmp_path, ec);
-    if (error) *error = "failed writing temp file";
-    return false;
-  }
-  if (::rename(tmp_path.c_str(), path.c_str()) != 0) {
-    std::filesystem::remove(tmp_path, ec);
-    if (error) *error = "failed renaming temp file";
-    return false;
-  }
-  const std::filesystem::path dir_path =
-      path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
-  const int dir_fd = ::open(dir_path.c_str(), O_RDONLY | O_CLOEXEC);
-  if (dir_fd >= 0) {
-    ::fsync(dir_fd);
-    ::close(dir_fd);
-  }
-  return true;
+  return os::AtomicWriteFile(path, payload.data(), payload.size(), error,
+                             /*fsync_parent_dir=*/true);
 }
 
 const char* StatusTextForCode(int status) noexcept {
@@ -511,39 +415,8 @@ const char* StatusTextForCode(int status) noexcept {
 bool SendAllFd(int fd, const uint8_t* data, size_t len,
                int timeout_ms = kDefaultSocketSendTimeoutMs,
                const std::atomic<bool>* stop = nullptr) {
-  size_t off = 0;
-  int waited_ms = 0;
-  int send_flags = MSG_DONTWAIT;
-#ifdef MSG_NOSIGNAL
-  send_flags |= MSG_NOSIGNAL;
-#endif
-  while (off < len) {
-    if (stop && stop->load(std::memory_order_acquire)) return false;
-    const ssize_t n = ::send(fd, data + off, len - off, send_flags);
-    if (n > 0) {
-      off += static_cast<size_t>(n);
-      waited_ms = 0;
-      continue;
-    }
-    if (n < 0 && errno == EINTR) continue;
-    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-      if (waited_ms >= timeout_ms) return false;
-      pollfd pfd{.fd = fd, .events = POLLOUT, .revents = 0};
-      const int pr = ::poll(&pfd, 1, kSocketSendPollStepMs);
-      if (stop && stop->load(std::memory_order_acquire)) return false;
-      if (pr < 0) {
-        if (errno == EINTR) continue;
-        return false;
-      }
-      if (pr > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
-        return false;
-      }
-      waited_ms += kSocketSendPollStepMs;
-      continue;
-    }
-    return false;
-  }
-  return true;
+  return net::SendAllSocketChunked(fd, data, len, timeout_ms,
+                                   kSocketSendPollStepMs, stop);
 }
 
 void SendHttpResponseImpl(int fd, int status, const std::string& content_type,
@@ -580,6 +453,34 @@ bool StreamRegularFileHttp(int client_fd,
                            size_t max_bytes,
                            bool allow_empty,
                            const std::atomic<bool>* stop = nullptr) {
+#if defined(_WIN32)
+  os::FileStatInfo lst{};
+  if (!os::InspectPathNoFollow(file_path, &lst) || lst.is_symlink ||
+      !lst.is_regular) {
+    return false;
+  }
+  HANDLE fh = ::CreateFileW(
+      file_path.c_str(), GENERIC_READ,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (fh == INVALID_HANDLE_VALUE) return false;
+  struct ScopedHandle {
+    HANDLE h{INVALID_HANDLE_VALUE};
+    ~ScopedHandle() {
+      if (h != INVALID_HANDLE_VALUE) ::CloseHandle(h);
+    }
+  } guard{fh};
+
+  BY_HANDLE_FILE_INFORMATION bhfi{};
+  LARGE_INTEGER fsize{};
+  if (::GetFileType(fh) != FILE_TYPE_DISK ||
+      !::GetFileInformationByHandle(fh, &bhfi) ||
+      (bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+      !::GetFileSizeEx(fh, &fsize) || fsize.QuadPart < 0) {
+    return false;
+  }
+  const uint64_t file_size = static_cast<uint64_t>(fsize.QuadPart);
+#else
   const int ffd = ::open(file_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
   if (ffd < 0) return false;
   struct ScopedFd {
@@ -594,6 +495,7 @@ bool StreamRegularFileHttp(int client_fd,
     return false;
   }
   const uint64_t file_size = static_cast<uint64_t>(st.st_size);
+#endif
   if ((!allow_empty && file_size == 0u) || file_size > max_bytes) {
     return false;
   }
@@ -617,17 +519,28 @@ bool StreamRegularFileHttp(int client_fd,
     if (stop && stop->load(std::memory_order_acquire)) break;
     const size_t want =
         static_cast<size_t>(std::min<uint64_t>(chunk.size(), remaining));
+#if defined(_WIN32)
+    DWORD bytes_read = 0;
+    if (!::ReadFile(fh, chunk.data(), static_cast<DWORD>(want), &bytes_read,
+                    nullptr) ||
+        bytes_read == 0) {
+      break;
+    }
+    const size_t got = static_cast<size_t>(bytes_read);
+#else
     const ssize_t n = ::read(ffd, chunk.data(), want);
     if (n < 0) {
       if (errno == EINTR) continue;
       break;
     }
     if (n == 0) break;
-    if (!SendAllFd(client_fd, chunk.data(), static_cast<size_t>(n),
-                   kDefaultSocketSendTimeoutMs, stop)) {
+    const size_t got = static_cast<size_t>(n);
+#endif
+    if (!SendAllFd(client_fd, chunk.data(), got, kDefaultSocketSendTimeoutMs,
+                   stop)) {
       break;
     }
-    remaining -= static_cast<uint64_t>(n);
+    remaining -= got;
   }
   return true;
 }
@@ -2021,11 +1934,8 @@ void SendNonBlockingWsClose(int fd, uint16_t close_code) noexcept {
   };
   const auto frame = nt4::EncodeWsFrame(
       nt4::WsOpcode::kClose, payload, kWsCloseCodeBytes, /*masked=*/false);
-  int flags = MSG_DONTWAIT;
-#ifdef MSG_NOSIGNAL
-  flags |= MSG_NOSIGNAL;
-#endif
-  (void)::send(fd, frame.data(), frame.size(), flags);
+  (void)net::SocketSend(fd, frame.data(), frame.size(),
+                        /*non_blocking_hint=*/true);
 }
 
 std::vector<uint8_t> EncodeFusionUpdate(const FusionSnapshot& fusion,
@@ -2214,15 +2124,42 @@ bool IsAllowedHostHeader(std::string_view host_header, int socket_fd) {
     const in6_addr* v6p = has_v6 ? &host_v6 : nullptr;
     if (socket_fd >= 0) {
       sockaddr_storage ss{};
-      socklen_t slen = sizeof(ss);
-      if (::getsockname(socket_fd, reinterpret_cast<sockaddr*>(&ss), &slen) ==
-          0) {
+      net::SockLen slen = static_cast<net::SockLen>(sizeof(ss));
+      if (::getsockname(net::ToNativeSocket(socket_fd),
+                        reinterpret_cast<sockaddr*>(&ss), &slen) == 0) {
         if (SockaddrMatchesHost(reinterpret_cast<const sockaddr*>(&ss), v4p,
                                 v6p)) {
           return true;
         }
       }
     }
+#if defined(_WIN32)
+    net::EnsureWinsockInitialized();
+    constexpr ULONG kAdapterFlags =
+        GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+        GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG buf_len = 16384u;
+    std::vector<uint8_t> buf(buf_len);
+    ULONG ret = ::GetAdaptersAddresses(
+        AF_UNSPEC, kAdapterFlags, nullptr,
+        reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data()), &buf_len);
+    if (ret == ERROR_BUFFER_OVERFLOW && buf_len > 0u) {
+      buf.resize(buf_len);
+      ret = ::GetAdaptersAddresses(
+          AF_UNSPEC, kAdapterFlags, nullptr,
+          reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data()), &buf_len);
+    }
+    if (ret == NO_ERROR) {
+      for (auto* a = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data());
+           a != nullptr; a = a->Next) {
+        for (auto* u = a->FirstUnicastAddress; u != nullptr; u = u->Next) {
+          if (SockaddrMatchesHost(u->Address.lpSockaddr, v4p, v6p)) {
+            return true;
+          }
+        }
+      }
+    }
+#else
     ifaddrs* ifas = nullptr;
     if (::getifaddrs(&ifas) == 0 && ifas != nullptr) {
       bool matched = false;
@@ -2235,12 +2172,14 @@ bool IsAllowedHostHeader(std::string_view host_header, int socket_fd) {
       ::freeifaddrs(ifas);
       if (matched) return true;
     }
+#endif
     return false;
   }
 
+  net::EnsureWinsockInitialized();
   char hn_buf[kHostnameBufBytes]{};
   std::string kernel_hn;
-  if (::gethostname(hn_buf, sizeof(hn_buf) - 1) == 0) {
+  if (::gethostname(hn_buf, static_cast<int>(sizeof(hn_buf) - 1)) == 0) {
     kernel_hn = hn_buf;
   }
   const std::string bonjour_hn = GetMacOsLocalHostName();
@@ -2282,8 +2221,9 @@ bool ParseCameraRoutePath(const std::string& path, std::string& decoded_key_out,
 bool IsSocketPeerLoopback(int fd) {
   if (fd < 0) return false;
   sockaddr_storage ss{};
-  socklen_t slen = sizeof(ss);
-  if (::getpeername(fd, reinterpret_cast<sockaddr*>(&ss), &slen) != 0) {
+  net::SockLen slen = static_cast<net::SockLen>(sizeof(ss));
+  if (::getpeername(net::ToNativeSocket(fd), reinterpret_cast<sockaddr*>(&ss),
+                    &slen) != 0) {
     return false;
   }
   if (ss.ss_family == AF_INET) {
@@ -2343,7 +2283,7 @@ bool EvaluateMatchLockAuth(bool is_loopback,
 }
 
 std::filesystem::path DefaultRecordDir() {
-  if (const char* home = std::getenv("HOME"); home && *home) {
+  if (const std::string home = os::GetHomeDirectory(); !home.empty()) {
     return std::filesystem::path(home) / ".config" / "frc-vision" /
            "recordings";
   }
@@ -2358,8 +2298,7 @@ std::filesystem::path EnsurePersistentMetalCacheEnv(
     return std::filesystem::path(existing);
   }
   std::filesystem::path cache_dir;
-  if (const char* home = std::getenv("HOME");
-      home != nullptr && home[0] != '\0') {
+  if (const std::string home = os::GetHomeDirectory(); !home.empty()) {
     cache_dir = std::filesystem::path(home) / ".cache" / "frc-vision" / "metal";
   } else if (const char* test_tmpdir = std::getenv("TEST_TMPDIR");
              test_tmpdir != nullptr && test_tmpdir[0] != '\0') {
@@ -2377,7 +2316,7 @@ std::filesystem::path EnsurePersistentMetalCacheEnv(
   } else {
     cache_dir = std::filesystem::temp_directory_path() / "frc-vision-metal";
   }
-  ::setenv(kMetalCacheEnvVar, cache_dir.string().c_str(), /*overwrite=*/0);
+  os::SetEnvIfUnset(kMetalCacheEnvVar, cache_dir.string().c_str());
   return cache_dir;
 }
 
@@ -4276,33 +4215,15 @@ bool VisionServer::Start() {
 
   // 5. Bind HTTP + WebSocket listening socket (when enabled)
   if (config_.enable_http_server) {
-    if (::pipe(accept_wakeup_fds_) == 0) {
-      for (int fd : accept_wakeup_fds_) {
-        const int fl = ::fcntl(fd, F_GETFL, 0);
-        if (fl >= 0) ::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-        const int fdfl = ::fcntl(fd, F_GETFD, 0);
-        if (fdfl >= 0) ::fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
-      }
-    } else {
-      accept_wakeup_fds_[0] = -1;
-      accept_wakeup_fds_[1] = -1;
-    }
+    (void)net::CreateWakeupPair(accept_wakeup_fds_);
 
-    listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+    listen_fd_ = net::SocketCreate(AF_INET, SOCK_STREAM, 0);
     if (listen_fd_ < 0) {
       Stop();
       return false;
     }
-    {
-      const int fdfl = ::fcntl(listen_fd_, F_GETFD, 0);
-      if (fdfl >= 0) ::fcntl(listen_fd_, F_SETFD, fdfl | FD_CLOEXEC);
-    }
-    int one = 1;
-    ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    {
-      const int lfl = ::fcntl(listen_fd_, F_GETFL, 0);
-      if (lfl >= 0) ::fcntl(listen_fd_, F_SETFL, lfl | O_NONBLOCK);
-    }
+    net::SetSocketReuseAddr(listen_fd_);
+    (void)net::SetSocketNonBlocking(listen_fd_, true);
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(config_.port);
@@ -4312,20 +4233,23 @@ bool VisionServer::Start() {
                            &addr.sin_addr) != 1) {
       std::fprintf(stderr, "ERROR: Invalid bind_address '%s'\n",
                    config_.bind_address.c_str());
-      ::close(listen_fd_);
+      net::SocketClose(listen_fd_);
       listen_fd_ = -1;
       Stop();
       return false;
     }
-    if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
-        ::listen(listen_fd_, kListenBacklog) != 0) {
-      ::close(listen_fd_);
+    if (::bind(net::ToNativeSocket(listen_fd_),
+               reinterpret_cast<sockaddr*>(&addr),
+               static_cast<net::SockLen>(sizeof(addr))) != 0 ||
+        ::listen(net::ToNativeSocket(listen_fd_), kListenBacklog) != 0) {
+      net::SocketClose(listen_fd_);
       listen_fd_ = -1;
       Stop();
       return false;
     }
-    socklen_t alen = sizeof(addr);
-    if (::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&addr), &alen) == 0) {
+    net::SockLen alen = static_cast<net::SockLen>(sizeof(addr));
+    if (::getsockname(net::ToNativeSocket(listen_fd_),
+                      reinterpret_cast<sockaddr*>(&addr), &alen) == 0) {
       bound_port_.store(ntohs(addr.sin_port), std::memory_order_release);
     }
   } else {
@@ -4371,10 +4295,7 @@ void VisionServer::WakeFusionLoop() noexcept {
 }
 
 void VisionServer::WakeAcceptLoop() noexcept {
-  if (accept_wakeup_fds_[1] >= 0) {
-    const uint8_t b = 1;
-    (void)::write(accept_wakeup_fds_[1], &b, 1);
-  }
+  net::SignalWakeupPair(accept_wakeup_fds_[1]);
 }
 
 void VisionServer::Stop() {
@@ -4388,29 +4309,24 @@ void VisionServer::Stop() {
   WakeFusionLoop();
   WakeAcceptLoop();
   if (listen_fd_ >= 0) {
-    ::shutdown(listen_fd_, SHUT_RDWR);
+    net::SocketShutdown(listen_fd_);
   }
   if (accept_thread_.joinable()) accept_thread_.join();
 
   if (listen_fd_ >= 0) {
-    ::close(listen_fd_);
+    net::SocketClose(listen_fd_);
     listen_fd_ = -1;
   }
-  for (int& fd : accept_wakeup_fds_) {
-    if (fd >= 0) {
-      ::close(fd);
-      fd = -1;
-    }
-  }
+  net::CloseWakeupPair(accept_wakeup_fds_);
 
-  // Unblock every active HTTP client FD with shutdown(SHUT_RDWR) and join all
+  // Unblock every active HTTP client FD with shutdown and join all
   // HTTP worker threads FIRST before snapshotting/stopping CameraRunners so no
   // /api/cameras/rescan worker can add a new unstopped slot after snapshot.
   std::vector<std::shared_ptr<HttpWorker>> workers_to_join;
   {
     std::lock_guard lk(http_workers_mu_);
     for (int cfd : active_http_fds_) {
-      if (cfd >= 0) ::shutdown(cfd, SHUT_RDWR);
+      if (cfd >= 0) net::SocketShutdown(cfd);
     }
     workers_to_join.swap(http_workers_);
   }
@@ -4465,8 +4381,8 @@ void VisionServer::Stop() {
     std::lock_guard lock(ws_mu_);
     for (auto& c : ws_clients_) {
       if (c && c->fd >= 0) {
-        ::shutdown(c->fd, SHUT_RDWR);
-        ::close(c->fd);
+        net::SocketShutdown(c->fd);
+        net::SocketClose(c->fd);
         c->fd = -1;
       }
     }
@@ -6301,7 +6217,7 @@ void VisionServer::AcceptLoop() {
 
   auto close_pending = [](PendingHttpConn& c) {
     if (c.fd >= 0) {
-      ::close(c.fd);
+      net::SocketClose(c.fd);
       c.fd = -1;
     }
   };
@@ -6313,12 +6229,9 @@ void VisionServer::AcceptLoop() {
         "Content-Length: 27\r\n"
         "Connection: close\r\n\r\n"
         "{\"error\":\"server is busy\"}\n";
-    int flags = MSG_DONTWAIT;
-#ifdef MSG_NOSIGNAL
-    flags |= MSG_NOSIGNAL;
-#endif
-    (void)::send(fd, kBusy.data(), kBusy.size(), flags);
-    ::close(fd);
+    (void)net::SocketSend(fd, kBusy.data(), kBusy.size(),
+                          /*non_blocking_hint=*/true);
+    net::SocketClose(fd);
   };
 
   auto reap_finished_workers = [&]() {
@@ -6342,29 +6255,27 @@ void VisionServer::AcceptLoop() {
   while (running_.load(std::memory_order_acquire)) {
     reap_finished_workers();
 
-    std::vector<pollfd> pfds;
+    std::vector<net::SocketPollFd> pfds;
     pfds.reserve(2 + pending.size());
-    pfds.push_back({.fd = listen_fd_, .events = POLLIN, .revents = 0});
+    pfds.push_back(net::MakePollFd(listen_fd_, POLLIN));
     const bool has_wake = (accept_wakeup_fds_[0] >= 0);
     if (has_wake) {
-      pfds.push_back({.fd = accept_wakeup_fds_[0], .events = POLLIN, .revents = 0});
+      pfds.push_back(net::MakePollFd(accept_wakeup_fds_[0], POLLIN));
     }
     const size_t conn_offset = pfds.size();
     for (const auto& c : pending) {
-      pfds.push_back({.fd = c.fd, .events = POLLIN, .revents = 0});
+      pfds.push_back(net::MakePollFd(c.fd, POLLIN));
     }
 
-    const int pr = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()),
-                          kAcceptPollTimeoutMs);
+    const int pr = net::SocketPoll(pfds.data(), pfds.size(),
+                                   kAcceptPollTimeoutMs);
     if (pr < 0) {
-      if (errno == EINTR) continue;
+      if (net::IsSocketInterrupted(net::LastSocketError())) continue;
       break;
     }
 
     if (has_wake && (pfds[1].revents & POLLIN)) {
-      uint8_t wbuf[kAcceptWakeupBufBytes];
-      while (::read(accept_wakeup_fds_[0], wbuf, sizeof(wbuf)) > 0) {
-      }
+      net::DrainWakeupPair(accept_wakeup_fds_[0]);
       if (!running_.load(std::memory_order_acquire)) break;
     }
 
@@ -6373,19 +6284,11 @@ void VisionServer::AcceptLoop() {
     // Accept all queued incoming TCP connections non-blockingly.
     if (pfds[0].revents & POLLIN) {
       for (int accepted = 0; accepted < kMaxAcceptBurstPerPoll; ++accepted) {
-        const int cfd = ::accept(listen_fd_, nullptr, nullptr);
+        const int cfd = net::SocketAccept(listen_fd_);
         if (cfd < 0) break;
-        {
-          const int fdfl = ::fcntl(cfd, F_GETFD, 0);
-          if (fdfl >= 0) ::fcntl(cfd, F_SETFD, fdfl | FD_CLOEXEC);
-        }
-        int one = 1;
-        ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-#ifdef SO_NOSIGPIPE
-        ::setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#endif
-        const int fl = ::fcntl(cfd, F_GETFL, 0);
-        if (fl >= 0) ::fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
+        net::SetSocketNoDelay(cfd);
+        net::SetSocketNoSigpipe(cfd);
+        (void)net::SetSocketNonBlocking(cfd, true);
         if (pending.size() >= kMaxPendingHttpConns) {
           send_503_and_close(cfd);
           continue;
@@ -6416,7 +6319,7 @@ void VisionServer::AcceptLoop() {
       } else if (rev & (POLLIN | POLLHUP)) {
         char buf[kHttpRecvChunkBytes];
         for (int reads = 0; reads < kMaxNonBlockingRecvReads; ++reads) {
-          const ssize_t n = ::recv(c.fd, buf, sizeof(buf), 0);
+          const int64_t n = net::SocketRecv(c.fd, buf, sizeof(buf));
           if (n > 0) {
             c.rx.append(buf, static_cast<size_t>(n));
             if (c.header_end == std::string::npos) {
@@ -6464,7 +6367,9 @@ void VisionServer::AcceptLoop() {
             }
             break;
           } else {
-            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            const int rerr = net::LastSocketError();
+            if (!net::IsSocketWouldBlock(rerr) &&
+                !net::IsSocketInterrupted(rerr)) {
               drop = true;
             }
             break;
@@ -6485,9 +6390,8 @@ void VisionServer::AcceptLoop() {
               running_.load(std::memory_order_acquire) &&
               !stopping_.load(std::memory_order_acquire)) {
             // Restore blocking mode with bounded timeouts only when handing to
-            // a worker thread; keep O_NONBLOCK if rejecting with 503.
-            const int fl = ::fcntl(ready_fd, F_GETFL, 0);
-            if (fl >= 0) ::fcntl(ready_fd, F_SETFL, fl & ~O_NONBLOCK);
+            // a worker thread; keep non-blocking if rejecting with 503.
+            (void)net::SetSocketNonBlocking(ready_fd, false);
             auto worker = std::make_shared<HttpWorker>();
             worker->fd = ready_fd;
             active_http_fds_.insert(ready_fd);
@@ -7863,8 +7767,8 @@ void VisionServer::BroadcastLoop() {
     //    RX bound + immediate disconnect on oversized or protocol-error frames).
     for (auto& c : clients) {
       if (!c || c->dead || c->fd < 0) continue;
-      pollfd pfd{.fd = c->fd, .events = POLLIN, .revents = 0};
-      if (::poll(&pfd, 1, 0) > 0) {
+      net::SocketPollFd pfd = net::MakePollFd(c->fd, POLLIN);
+      if (net::SocketPoll(&pfd, 1, 0) > 0) {
         if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
           c->dead = true;
           continue;
@@ -7872,7 +7776,7 @@ void VisionServer::BroadcastLoop() {
         if (pfd.revents & POLLIN) {
           uint8_t tmp[kWsRecvChunkBytes];
           for (int reads = 0; reads < kMaxWsRecvReadsPerTick; ++reads) {
-            const ssize_t n = ::recv(c->fd, tmp, sizeof(tmp), 0);
+            const int64_t n = net::SocketRecv(c->fd, tmp, sizeof(tmp));
             if (n > 0) {
               if (c->rx_buf.size() + static_cast<size_t>(n) >
                   kMaxWsControlRxBytes) {
@@ -7886,8 +7790,9 @@ void VisionServer::BroadcastLoop() {
               c->dead = true;
               break;
             } else {
-              if (errno == EINTR) continue;
-              if (errno != EAGAIN && errno != EWOULDBLOCK) c->dead = true;
+              const int rerr = net::LastSocketError();
+              if (net::IsSocketInterrupted(rerr)) continue;
+              if (!net::IsSocketWouldBlock(rerr)) c->dead = true;
               break;
             }
           }
@@ -7957,12 +7862,9 @@ void VisionServer::BroadcastLoop() {
                   nt4::WsOpcode::kClose,
                   code_len ? ws_frame.payload.data() : nullptr, code_len,
                   /*masked=*/false);
-              int send_flags = MSG_DONTWAIT;
-#ifdef MSG_NOSIGNAL
-              send_flags |= MSG_NOSIGNAL;
-#endif
-              (void)::send(c->fd, close_reply.data(), close_reply.size(),
-                           send_flags);
+              (void)net::SocketSend(c->fd, close_reply.data(),
+                                    close_reply.size(),
+                                    /*non_blocking_hint=*/true);
               c->dead = true;
             }
           }
@@ -8249,14 +8151,8 @@ void VisionServer::BroadcastLoop() {
           c->tx_front_started_ns = now_ns;
         }
         const size_t remaining = front.bytes.size() - c->tx_offset;
-        const ssize_t n =
-            ::send(c->fd, front.bytes.data() + c->tx_offset, remaining,
-#ifdef MSG_NOSIGNAL
-                   MSG_NOSIGNAL
-#else
-                   0
-#endif
-            );
+        const int64_t n = net::SocketSend(
+            c->fd, front.bytes.data() + c->tx_offset, remaining);
         if (n > 0) {
           c->tx_offset += static_cast<size_t>(n);
           c->tx_stalled_since_ns = 0;
@@ -8281,9 +8177,9 @@ void VisionServer::BroadcastLoop() {
             c->dead = true;
             break;
           }
-        } else if (n < 0 && errno == EINTR) {
+        } else if (n < 0 && net::IsSocketInterrupted(net::LastSocketError())) {
           continue;
-        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        } else if (n < 0 && net::IsSocketWouldBlock(net::LastSocketError())) {
           if (c->tx_stalled_since_ns == 0) {
             c->tx_stalled_since_ns = now_ns;
           } else if (now_ns - c->tx_stalled_since_ns > kWsSendStallTimeoutNs) {
@@ -8314,7 +8210,7 @@ void VisionServer::BroadcastLoop() {
       for (auto it = ws_clients_.begin(); it != ws_clients_.end();) {
         if (!(*it) || (*it)->dead) {
           if (*it && (*it)->fd >= 0) {
-            ::close((*it)->fd);
+            net::SocketClose((*it)->fd);
             (*it)->fd = -1;
           }
           it = ws_clients_.erase(it);
@@ -9472,7 +9368,7 @@ void VisionServer::HandleHttpClient(int cfd, std::string pre_read_req,
           std::lock_guard lk(self->http_workers_mu_);
           self->active_http_fds_.erase(fd);
         }
-        if (fd >= 0) ::close(fd);
+        if (fd >= 0) net::SocketClose(fd);
       }
       if (w) {
         w->done.store(true, std::memory_order_release);
@@ -9498,13 +9394,11 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
                                         bool& fd_transferred_to_ws) {
   if (stopping_.load(std::memory_order_acquire)) return;
 
-  timeval rcv_tv{.tv_sec = kHttpSocketRecvTimeoutS, .tv_usec = 0};
-  timeval snd_tv{.tv_sec = kHttpSocketSendTimeoutS, .tv_usec = 0};
-  ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
-  ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+  constexpr int kMsPerSec = 1000;
+  net::SetSocketTimeoutMs(cfd, SO_RCVTIMEO, kHttpSocketRecvTimeoutS * kMsPerSec);
+  net::SetSocketTimeoutMs(cfd, SO_SNDTIMEO, kHttpSocketSendTimeoutS * kMsPerSec);
   if (config_.http_send_buf_bytes > 0) {
-    int sndbuf = config_.http_send_buf_bytes;
-    ::setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+    net::SetSocketIntOpt(cfd, SOL_SOCKET, SO_SNDBUF, config_.http_send_buf_bytes);
   }
 
   std::string req = std::move(pre_read_req);
@@ -9512,8 +9406,8 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
   size_t header_end = req.find("\r\n\r\n");
   while (header_end == std::string::npos && req.size() < kMaxHttpHeaderBytes) {
     if (stopping_.load(std::memory_order_acquire)) return;
-    const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
-    if (n < 0 && errno == EINTR) continue;
+    const int64_t n = net::SocketRecv(cfd, buf, sizeof(buf));
+    if (n < 0 && net::IsSocketInterrupted(net::LastSocketError())) continue;
     if (n <= 0) break;
     req.append(buf, static_cast<size_t>(n));
     header_end = req.find("\r\n\r\n");
@@ -9646,9 +9540,8 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
       }
     } upload_slot_guard{&active_large_uploads_};
 
-    timeval upload_rcv_tv{.tv_sec = kHttpModelUploadRecvTimeoutS, .tv_usec = 0};
-    ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &upload_rcv_tv,
-                 sizeof(upload_rcv_tv));
+    net::SetSocketTimeoutMs(cfd, SO_RCVTIMEO,
+                            kHttpModelUploadRecvTimeoutS * kMsPerSec);
 
     std::vector<uint8_t> upload_bytes;
     upload_bytes.reserve(
@@ -9674,8 +9567,8 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
       }
       const size_t want =
           std::min(chunk.size(), content_len - upload_bytes.size());
-      const ssize_t n = ::recv(cfd, chunk.data(), want, 0);
-      if (n < 0 && errno == EINTR) continue;
+      const int64_t n = net::SocketRecv(cfd, chunk.data(), want);
+      if (n < 0 && net::IsSocketInterrupted(net::LastSocketError())) continue;
       if (n <= 0) break;
       upload_bytes.insert(upload_bytes.end(), chunk.begin(),
                           chunk.begin() + n);
@@ -9817,8 +9710,8 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
 
   while (req.size() < header_end + kHttpHeaderTerminatorBytes + content_len) {
     if (stopping_.load(std::memory_order_acquire)) return;
-    const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
-    if (n < 0 && errno == EINTR) continue;
+    const int64_t n = net::SocketRecv(cfd, buf, sizeof(buf));
+    if (n < 0 && net::IsSocketInterrupted(net::LastSocketError())) continue;
     if (n <= 0) break;
     req.append(buf, static_cast<size_t>(n));
   }
@@ -9938,8 +9831,7 @@ void VisionServer::HandleHttpClientImpl(int cfd, std::string pre_read_req,
                    resp.size(), kDefaultSocketSendTimeoutMs, &stopping_)) {
       return;
     }
-    const int flags = ::fcntl(cfd, F_GETFL, 0);
-    if (flags >= 0) ::fcntl(cfd, F_SETFL, flags | O_NONBLOCK);
+    (void)net::SetSocketNonBlocking(cfd, true);
 
     auto client = std::make_shared<WsClient>();
     client->fd = cfd;
