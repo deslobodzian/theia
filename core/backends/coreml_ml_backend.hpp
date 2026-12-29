@@ -5,7 +5,11 @@
 #include <memory>
 #include <string_view>
 
+#if defined(_WIN32)
+#include <io.h>
+#else
 #include <unistd.h>
+#endif
 
 #include "core/ml_backend.hpp"
 
@@ -37,7 +41,11 @@ inline std::filesystem::path ResolveCoreMlCacheDirectory(
         if (!fs::is_directory(dir, ec) || ec) return false;
       }
     }
+#if defined(_WIN32)
+    return ::_waccess(dir.c_str(), 2) == 0;
+#else
     return ::access(dir.c_str(), W_OK | X_OK) == 0;
+#endif
   };
 
   if (!env_override.empty()) {

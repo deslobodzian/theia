@@ -40,10 +40,29 @@ cc_library(
     copts = select({
         ":asan": [],
         ":tsan": [],
+        "@platforms//os:windows": ["/O2"],
         "//conditions:default": ["-O2"],
     }),
+    defines = select({
+        "@platforms//os:windows": [
+            "WIN32_LEAN_AND_MEAN",
+            "NOMINMAX",
+        ],
+        "//conditions:default": [],
+    }),
     includes = ["."],
-    linkopts = ["-lm", "-lpthread"],
+    linkopts = select({
+        "@platforms//os:windows": [],
+        "//conditions:default": ["-lm", "-lpthread"],
+    }),
+    local_defines = select({
+        "@platforms//os:windows": [
+            "_CRT_SECURE_NO_WARNINGS",
+            "_CRT_NONSTDC_NO_DEPRECATE",
+            "_USE_MATH_DEFINES",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 filegroup(

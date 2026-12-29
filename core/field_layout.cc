@@ -1,12 +1,23 @@
 #include "core/field_layout.hpp"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <random>
@@ -774,6 +785,68 @@ bool LoadFieldLayoutFromFile(const std::string& path,
   constexpr size_t kMaxFieldLayoutFileBytes = 8u * 1024u * 1024u;
   constexpr size_t kReadChunkBytes = 16384u;
 
+#if defined(_WIN32)
+  const std::filesystem::path fs_path(
+      std::u8string_view(reinterpret_cast<const char8_t*>(path.data()),
+                         path.size()));
+  HANDLE handle = ::CreateFileW(
+      fs_path.c_str(), GENERIC_READ,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) {
+    if (error) *error = "field layout: failed to open " + path;
+    return false;
+  }
+  struct HandleGuard {
+    HANDLE h;
+    ~HandleGuard() {
+      if (h != INVALID_HANDLE_VALUE) ::CloseHandle(h);
+    }
+  } handle_guard{handle};
+
+  if (::GetFileType(handle) != FILE_TYPE_DISK) {
+    if (error) *error = "field layout: path is not a regular file: " + path;
+    return false;
+  }
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (!::GetFileInformationByHandle(handle, &info) ||
+      (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+    if (error) *error = "field layout: path is not a regular file: " + path;
+    return false;
+  }
+  LARGE_INTEGER file_size{};
+  if (!::GetFileSizeEx(handle, &file_size) || file_size.QuadPart < 0 ||
+      static_cast<uint64_t>(file_size.QuadPart) > kMaxFieldLayoutFileBytes) {
+    if (error) {
+      *error = "field layout: file exceeds maximum allowed size (8 MiB): " +
+               path;
+    }
+    return false;
+  }
+
+  std::string content;
+  content.reserve(static_cast<size_t>(file_size.QuadPart));
+  char buf[kReadChunkBytes];
+  while (true) {
+    DWORD bytes_read = 0;
+    if (!::ReadFile(handle, buf, static_cast<DWORD>(sizeof(buf)), &bytes_read,
+                    nullptr)) {
+      if (error) *error = "field layout: failed reading " + path;
+      return false;
+    }
+    if (bytes_read == 0) break;
+    if (content.size() + static_cast<size_t>(bytes_read) >
+        kMaxFieldLayoutFileBytes) {
+      if (error) {
+        *error = "field layout: file exceeds maximum allowed size (8 MiB): " +
+                 path;
+      }
+      return false;
+    }
+    content.append(buf, static_cast<size_t>(bytes_read));
+  }
+  return LoadFieldLayoutFromJson(content, default_tag_size_m, out, error);
+#else
   const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
   if (fd < 0) {
     if (error) *error = "field layout: failed to open " + path;
@@ -821,6 +894,7 @@ bool LoadFieldLayoutFromFile(const std::string& path,
     content.append(buf, static_cast<size_t>(n));
   }
   return LoadFieldLayoutFromJson(content, default_tag_size_m, out, error);
+#endif
 }
 
 FieldLayout MakeDefaultDemoFieldLayout(double tag_size_m) {
