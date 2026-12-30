@@ -100,7 +100,7 @@ jobs:
           - plat: windows-x86_64
             runner: windows-latest
             exe_ext: ".exe"
-            build_flags: "-c opt --cxxopt=-O2"
+            build_flags: "-c opt --cxxopt=-O2 --copt=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH --host_copt=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
     steps:
       - name: Checkout theia (with public gpu-apriltags submodule)
         uses: actions/checkout@v4
