@@ -1,0 +1,182 @@
+name: Publish Theia Prebuilt Bundles
+
+# Publishes prebuilt artifacts to GitHub Releases on this public repository so
+# robot repositories (2027-robot, 2025-talos-robot, ...) do not require students
+# to install Node/pnpm or compile Theia/AprilTag/Metal from source:
+#   - Release `theia-web`:      theia-web-<THEIA_STAMP>.tar.gz (content-addressed)
+#   - Release `theia-binaries`: theia-talos-<theia_sha12>-<os>-<arch>.tar.gz
+#     (prebuilt -O3 release binaries for `theia` and `vision` talOS nodes)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      talos_ref:
+        description: "talOS git ref (branch/SHA) to link talos_vision against"
+        type: string
+        default: "main"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-theia-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish-web:
+    name: Build & publish theia-web tarball
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout theia
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Build web/dist and stamp
+        id: pack
+        run: |
+          set -euo pipefail
+          cd web
+          pnpm install --frozen-lockfile
+          pnpm build
+          stamp="$(python3 stamp.py --web-dir .)"
+          printf '%s\n' "$stamp" > dist/THEIA_STAMP.txt
+          archive="theia-web-${stamp}.tar.gz"
+          mkdir -p /tmp/theia-web-out
+          tar -C dist -czf "/tmp/theia-web-out/${archive}" .
+          (cd /tmp/theia-web-out && sha256sum "${archive}" > "${archive}.sha256")
+          ls -lh "/tmp/theia-web-out/${archive}"
+          echo "stamp=${stamp}" >> "$GITHUB_OUTPUT"
+          echo "archive=${archive}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload to rolling theia-web GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCHIVE: ${{ steps.pack.outputs.archive }}
+          STAMP: ${{ steps.pack.outputs.stamp }}
+        run: |
+          set -euo pipefail
+          if ! gh release view theia-web >/dev/null 2>&1; then
+            gh release create theia-web \
+              --title "Theia Prebuilt Web UI Bundles" \
+              --notes "Content-addressed Theia web dist bundles (keyed by THEIA_STAMP.txt SHA-256) consumed automatically by talOS robot repositories so students do not need Node/pnpm locally."
+          fi
+          gh release upload theia-web \
+            "/tmp/theia-web-out/${ARCHIVE}" \
+            "/tmp/theia-web-out/${ARCHIVE}.sha256" \
+            --clobber
+          echo "Published ${ARCHIVE} (stamp ${STAMP})"
+
+  publish-binaries:
+    name: Build & publish talos_vision (${{ matrix.plat }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - plat: darwin-arm64
+            runner: macos-latest
+            exe_ext: ""
+          - plat: linux-x86_64
+            runner: ubuntu-latest
+            exe_ext: ""
+          - plat: windows-x86_64
+            runner: windows-latest
+            exe_ext: ".exe"
+    steps:
+      - name: Checkout theia (with public gpu-apriltags submodule)
+        uses: actions/checkout@v4
+        with:
+          path: theia
+          submodules: recursive
+
+      - name: Checkout talOS beside theia
+        uses: actions/checkout@v4
+        with:
+          repository: deslobodzian/talOS
+          ref: ${{ inputs.talos_ref || 'main' }}
+          path: talos
+
+      - name: Set up Bazel
+        uses: bazel-contrib/setup-bazel@0.19.0
+        with:
+          bazelisk-cache: true
+          disk-cache: publish-theia-${{ matrix.plat }}
+          repository-cache: true
+
+      - name: Build -O3 release theia_server & vision_server
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd theia/adapters/talos
+          bazel build --config=release //:theia_server_bin //:vision_server_bin
+
+      - name: Package platform archive
+        id: pkg
+        shell: bash
+        env:
+          PLAT: ${{ matrix.plat }}
+          EXE_EXT: ${{ matrix.exe_ext }}
+        run: |
+          set -euo pipefail
+          theia_sha="$(git -C theia rev-parse --short=12 HEAD)"
+          talos_sha="$(git -C talos rev-parse --short=12 HEAD)"
+          out_dir="${RUNNER_TEMP}/theia-pkg-${PLAT}"
+          rm -rf "$out_dir"
+          mkdir -p "$out_dir/bin"
+          cp -L "theia/adapters/talos/bazel-bin/theia_server_bin${EXE_EXT}" "$out_dir/bin/theia${EXE_EXT}"
+          cp -L "theia/adapters/talos/bazel-bin/vision_server_bin${EXE_EXT}" "$out_dir/bin/vision${EXE_EXT}"
+          if [ -z "$EXE_EXT" ]; then
+            chmod 0755 "$out_dir/bin/theia" "$out_dir/bin/vision"
+          fi
+          cat > "$out_dir/THEIA_BUILD_INFO.json" <<EOF
+          {
+            "theia_commit": "${theia_sha}",
+            "talos_commit": "${talos_sha}",
+            "platform": "${PLAT}"
+          }
+          EOF
+          archive="theia-talos-${theia_sha}-${PLAT}.tar.gz"
+          latest="theia-talos-latest-${PLAT}.tar.gz"
+          tar -C "$out_dir" -czf "${RUNNER_TEMP}/${archive}" .
+          cp "${RUNNER_TEMP}/${archive}" "${RUNNER_TEMP}/${latest}"
+          (cd "${RUNNER_TEMP}" && sha256sum "${archive}" > "${archive}.sha256")
+          ls -lh "${RUNNER_TEMP}/${archive}"
+          echo "archive=${archive}" >> "$GITHUB_OUTPUT"
+          echo "latest=${latest}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload to rolling theia-binaries GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCHIVE: ${{ steps.pkg.outputs.archive }}
+          LATEST: ${{ steps.pkg.outputs.latest }}
+        run: |
+          set -euo pipefail
+          # Handle concurrent matrix jobs creating the release for the first time.
+          if ! gh release view theia-binaries --repo deslobodzian/theia >/dev/null 2>&1; then
+            gh release create theia-binaries --repo deslobodzian/theia \
+              --title "Theia Prebuilt talOS Node Binaries" \
+              --notes "Prebuilt -O3 release binaries of Theia's talOS nodes (theia & vision) for macOS ARM64, Linux x86_64, and Windows x86_64." || true
+          fi
+          gh release upload theia-binaries --repo deslobodzian/theia \
+            "${RUNNER_TEMP}/${ARCHIVE}" \
+            "${RUNNER_TEMP}/${ARCHIVE}.sha256" \
+            "${RUNNER_TEMP}/${LATEST}" \
+            --clobber
+          echo "Published ${ARCHIVE}"

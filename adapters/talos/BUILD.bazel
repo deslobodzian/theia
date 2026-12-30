@@ -96,6 +96,13 @@ talos_cc_node(
     deps = [":vision_server_node"],
 )
 
+talos_cc_node(
+    name = "theia_server",
+    srcs = ["vision_server_node_main.cc"],
+    node_name = "theia",
+    deps = [":vision_server_node"],
+)
+
 cc_test(
     name = "vision_server_node_test",
     size = "small",
