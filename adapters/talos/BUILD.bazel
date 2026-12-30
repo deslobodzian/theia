@@ -93,6 +93,7 @@ talos_cc_node(
     name = "vision_server",
     srcs = ["vision_server_node_main.cc"],
     node_name = "vision",
+    node_target = "//:vision",
     deps = [":vision_server_node"],
 )
 
@@ -100,6 +101,7 @@ talos_cc_node(
     name = "theia_server",
     srcs = ["vision_server_node_main.cc"],
     node_name = "theia",
+    node_target = "//:theia",
     deps = [":vision_server_node"],
 )
 
