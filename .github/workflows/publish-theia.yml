@@ -100,7 +100,7 @@ jobs:
           - plat: windows-x86_64
             runner: windows-latest
             exe_ext: ".exe"
-            build_flags: "-c opt --cxxopt=/O2"
+            build_flags: "-c opt --cxxopt=-O2"
     steps:
       - name: Checkout theia (with public gpu-apriltags submodule)
         uses: actions/checkout@v4
@@ -126,6 +126,7 @@ jobs:
         shell: bash
         env:
           BUILD_FLAGS: ${{ matrix.build_flags }}
+          MSYS_NO_PATHCONV: "1"
         run: |
           set -euo pipefail
           cd theia/adapters/talos
