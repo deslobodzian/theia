@@ -3,14 +3,24 @@ name: Publish Theia Prebuilt Bundles
 # Publishes prebuilt artifacts to GitHub Releases on this public repository so
 # robot repositories (2027-robot, 2025-talos-robot, ...) do not require students
 # to install Node/pnpm or compile Theia/AprilTag/Metal from source:
-#   - Release `theia-web`:      theia-web-<THEIA_STAMP>.tar.gz (content-addressed)
-#   - Release `theia-binaries`: theia-talos-<theia_sha12>-<os>-<arch>.tar.gz
-#     (prebuilt -O3 release binaries for `theia` and `vision` talOS nodes)
+#   - Release `theia-web`:
+#       theia-web-<THEIA_STAMP>.tar.gz (content-addressed, --latest=false)
+#   - Release `theia-talos-<theia_sha12>` (one release per good commit, --latest):
+#       theia-talos-<theia_sha12>-{darwin-arm64,linux-x86_64,windows-x86_64}.tar.gz
+#     Published atomically ONLY after all 3 platform builds succeed.
 
 on:
   push:
     branches:
       - main
+    paths:
+      - "web/**"
+      - "core/**"
+      - "server/**"
+      - "adapters/**"
+      - "third_party/**"
+      - "MODULE.bazel"
+      - "BUILD.bazel"
   workflow_dispatch:
     inputs:
       talos_ref:
@@ -26,8 +36,49 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  changes:
+    name: Classify changed paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      web: ${{ steps.classify.outputs.web }}
+      binaries: ${{ steps.classify.outputs.binaries }}
+    steps:
+      - name: Checkout theia
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect web vs binary changes
+        id: classify
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = "workflow_dispatch" ] || [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+            echo "web=true" >> "$GITHUB_OUTPUT"
+            echo "binaries=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed="$(git diff --name-only "$BEFORE" HEAD)"
+          echo "Changed files:"
+          echo "$changed"
+          web="false"
+          binaries="false"
+          if echo "$changed" | grep -qE '^web/'; then
+            web="true"
+          fi
+          if echo "$changed" | grep -qE '^(core/|server/|adapters/|third_party/|MODULE\.bazel$|BUILD\.bazel$)'; then
+            binaries="true"
+          fi
+          echo "web=${web}" >> "$GITHUB_OUTPUT"
+          echo "binaries=${binaries}" >> "$GITHUB_OUTPUT"
+
   publish-web:
     name: Build & publish theia-web tarball
+    needs: changes
+    if: ${{ needs.changes.outputs.web == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -63,7 +114,7 @@ jobs:
           echo "stamp=${stamp}" >> "$GITHUB_OUTPUT"
           echo "archive=${archive}" >> "$GITHUB_OUTPUT"
 
-      - name: Upload to rolling theia-web GitHub Release
+      - name: Upload to content-addressed theia-web GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           ARCHIVE: ${{ steps.pack.outputs.archive }}
@@ -73,7 +124,8 @@ jobs:
           if ! gh release view theia-web >/dev/null 2>&1; then
             gh release create theia-web \
               --title "Theia Prebuilt Web UI Bundles" \
-              --notes "Content-addressed Theia web dist bundles (keyed by THEIA_STAMP.txt SHA-256) consumed automatically by talOS robot repositories so students do not need Node/pnpm locally."
+              --notes "Content-addressed Theia web dist bundles (keyed by THEIA_STAMP.txt SHA-256) consumed automatically by talOS robot repositories so students do not need Node/pnpm locally." \
+              --latest=false
           fi
           gh release upload theia-web \
             "/tmp/theia-web-out/${ARCHIVE}" \
@@ -81,8 +133,10 @@ jobs:
             --clobber
           echo "Published ${ARCHIVE} (stamp ${STAMP})"
 
-  publish-binaries:
-    name: Build & publish talos_vision (${{ matrix.plat }})
+  build-binaries:
+    name: Build talos_vision (${{ matrix.plat }})
+    needs: changes
+    if: ${{ needs.changes.outputs.binaries == 'true' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
@@ -134,7 +188,6 @@ jobs:
           bazel build $BUILD_FLAGS //:theia_server_bin //:vision_server_bin
 
       - name: Package platform archive
-        id: pkg
         shell: bash
         env:
           PLAT: ${{ matrix.plat }}
@@ -144,8 +197,9 @@ jobs:
           theia_sha="$(git -C theia rev-parse --short=12 HEAD)"
           talos_sha="$(git -C talos rev-parse --short=12 HEAD)"
           out_dir="${RUNNER_TEMP}/theia-pkg-${PLAT}"
-          rm -rf "$out_dir"
-          mkdir -p "$out_dir/bin"
+          stage_dir="${RUNNER_TEMP}/theia-upload-${PLAT}"
+          rm -rf "$out_dir" "$stage_dir"
+          mkdir -p "$out_dir/bin" "$stage_dir"
           cp -L "theia/adapters/talos/bazel-bin/theia_server_bin${EXE_EXT}" "$out_dir/bin/theia${EXE_EXT}"
           cp -L "theia/adapters/talos/bazel-bin/vision_server_bin${EXE_EXT}" "$out_dir/bin/vision${EXE_EXT}"
           if [ -z "$EXE_EXT" ]; then
@@ -159,33 +213,90 @@ jobs:
           }
           EOF
           archive="theia-talos-${theia_sha}-${PLAT}.tar.gz"
-          latest="theia-talos-latest-${PLAT}.tar.gz"
-          # Use a relative archive path after cd into RUNNER_TEMP so GNU tar on
+          # Use a relative archive path after cd into stage_dir so GNU tar on
           # Windows does not interpret `D:\...` as a remote host.
-          (cd "${RUNNER_TEMP}" && tar -C "theia-pkg-${PLAT}" -czf "${archive}" .)
-          cp "${RUNNER_TEMP}/${archive}" "${RUNNER_TEMP}/${latest}"
-          (cd "${RUNNER_TEMP}" && sha256sum "${archive}" > "${archive}.sha256")
-          ls -lh "${RUNNER_TEMP}/${archive}"
-          echo "archive=${archive}" >> "$GITHUB_OUTPUT"
-          echo "latest=${latest}" >> "$GITHUB_OUTPUT"
+          (cd "${stage_dir}" && tar -C "${out_dir}" -czf "${archive}" .)
+          (cd "${stage_dir}" && sha256sum "${archive}" > "${archive}.sha256")
+          ls -lh "${stage_dir}/${archive}"
 
-      - name: Upload to rolling theia-binaries GitHub Release
-        shell: bash
+      - name: Upload staged platform archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: theia-talos-${{ matrix.plat }}
+          path: ${{ runner.temp }}/theia-upload-${{ matrix.plat }}/*
+          retention-days: 1
+
+  release-binaries:
+    name: Create per-commit GitHub Release (all 3 platforms)
+    needs: build-binaries
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout theia
+        uses: actions/checkout@v4
+
+      - name: Download all 3 platform archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: theia-talos-*
+          merge-multiple: true
+          path: /tmp/theia-release
+
+      - name: Publish atomic per-commit release
         env:
           GH_TOKEN: ${{ github.token }}
-          ARCHIVE: ${{ steps.pkg.outputs.archive }}
-          LATEST: ${{ steps.pkg.outputs.latest }}
         run: |
           set -euo pipefail
-          # Handle concurrent matrix jobs creating the release for the first time.
-          if ! gh release view theia-binaries --repo deslobodzian/theia >/dev/null 2>&1; then
-            gh release create theia-binaries --repo deslobodzian/theia \
-              --title "Theia Prebuilt talOS Node Binaries" \
-              --notes "Prebuilt -O3 release binaries of Theia's talOS nodes (theia & vision) for macOS ARM64, Linux x86_64, and Windows x86_64." || true
+          cd /tmp/theia-release
+          sha12="$(git -C "${GITHUB_WORKSPACE}" rev-parse --short=12 HEAD)"
+          full_sha="$(git -C "${GITHUB_WORKSPACE}" rev-parse HEAD)"
+          tag="theia-talos-${sha12}"
+
+          sha_mac="$(awk '{print $1}' "theia-talos-${sha12}-darwin-arm64.tar.gz.sha256")"
+          sha_lin="$(awk '{print $1}' "theia-talos-${sha12}-linux-x86_64.tar.gz.sha256")"
+          sha_win="$(awk '{print $1}' "theia-talos-${sha12}-windows-x86_64.tar.gz.sha256")"
+
+          notes=$(cat <<EOF
+          Prebuilt \`-O3\` / \`-O2\` release binaries of Theia's \`talOS\` nodes (\`bin/theia\` and \`bin/vision\`) for commit \`${sha12}\`.
+
+          ### \`MODULE.bazel\` pin snippet
+
+          \`\`\`starlark
+          theia_prebuilt(
+              name = "theia_prebuilt",
+              commit = "${sha12}",
+              sha256_darwin_arm64 = "${sha_mac}",
+              sha256_linux_x86_64 = "${sha_lin}",
+              sha256_windows_x86_64 = "${sha_win}",
+          )
+          \`\`\`
+          EOF
+          )
+
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            gh release upload "${tag}" \
+              "theia-talos-${sha12}-darwin-arm64.tar.gz" \
+              "theia-talos-${sha12}-darwin-arm64.tar.gz.sha256" \
+              "theia-talos-${sha12}-linux-x86_64.tar.gz" \
+              "theia-talos-${sha12}-linux-x86_64.tar.gz.sha256" \
+              "theia-talos-${sha12}-windows-x86_64.tar.gz" \
+              "theia-talos-${sha12}-windows-x86_64.tar.gz.sha256" \
+              --clobber
+            gh release edit "${tag}" \
+              --title "Theia talOS Binaries (${sha12})" \
+              --notes "${notes}" \
+              --latest
+          else
+            gh release create "${tag}" \
+              --target "${full_sha}" \
+              --title "Theia talOS Binaries (${sha12})" \
+              --notes "${notes}" \
+              --latest \
+              "theia-talos-${sha12}-darwin-arm64.tar.gz" \
+              "theia-talos-${sha12}-darwin-arm64.tar.gz.sha256" \
+              "theia-talos-${sha12}-linux-x86_64.tar.gz" \
+              "theia-talos-${sha12}-linux-x86_64.tar.gz.sha256" \
+              "theia-talos-${sha12}-windows-x86_64.tar.gz" \
+              "theia-talos-${sha12}-windows-x86_64.tar.gz.sha256"
           fi
-          gh release upload theia-binaries --repo deslobodzian/theia \
-            "${RUNNER_TEMP}/${ARCHIVE}" \
-            "${RUNNER_TEMP}/${ARCHIVE}.sha256" \
-            "${RUNNER_TEMP}/${LATEST}" \
-            --clobber
-          echo "Published ${ARCHIVE}"
+          echo "Published release ${tag}"

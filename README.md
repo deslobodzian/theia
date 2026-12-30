@@ -116,12 +116,12 @@ local_path_override(module_name = "gpu_apriltags", path = "theia/third_party/gpu
 
 GitHub Actions ([.github/workflows/publish-theia.yml](.github/workflows/publish-theia.yml)) automatically publishes prebuilt artifacts to public GitHub Releases on pushes to `main` (and via manual `workflow_dispatch`):
 
-- **`theia-web` Release (`theia-web-<sha256>.tar.gz`)**: Vite frontend stamped by `web/stamp.py`. `robot sim` and `robot deploy` compute the local `web/` SHA-256 and fetch/verify it into `~/.cache/talos-web/theia/<sha256>/` automatically (zero Node/pnpm required).
-- **`theia-binaries` Release (`theia-talos-<commit>-{darwin-arm64,linux-x86_64,windows-x86_64}.tar.gz`)**: `-O3`/`-O2` native `theia` and `vision` talOS server binaries. Robot repos pin `commit` + the 3 platform SHA-256 digests via `theia_prebuilt(...)` in `MODULE.bazel` so students skip compiling ~208 `@vision` / `@gpu_apriltags` / Metal targets locally.
+- **`theia-web` Release (`theia-web-<sha256>.tar.gz`)**: Vite frontend stamped by `web/stamp.py` (rebuilt only on `web/**` changes). `robot sim` and `robot deploy` compute the local `web/` SHA-256 and fetch/verify it into `~/.cache/talos-web/theia/<sha256>/` automatically (zero Node/pnpm required).
+- **Per-commit `theia-talos-<commit>` Releases (`theia-talos-<commit>-{darwin-arm64,linux-x86_64,windows-x86_64}.tar.gz`)**: `-O3`/`-O2` native `theia` and `vision` talOS server binaries, published atomically as one release per commit **only after all 3 platform builds succeed** (with a ready-to-paste `theia_prebuilt(...)` snippet in the release notes). Robot repos pin `commit` + the 3 platform SHA-256 digests in `MODULE.bazel` so students skip compiling ~208 `@vision` / `@gpu_apriltags` / Metal targets locally.
 
 To roll a new Theia release out to robot repos:
-1. Push your changes to `deslobodzian/theia` `main` (or trigger `Publish Theia Web & Binaries` via Actions) and wait for all 4 jobs (`theia-web`, `darwin-arm64`, `linux-x86_64`, `windows-x86_64`) to succeed.
-2. Update the `theia/` (or `vision/`) submodule commit and the `theia_prebuilt(commit = ..., sha256_darwin_arm64 = ..., sha256_linux_x86_64 = ..., sha256_windows_x86_64 = ...)` block in the robot repo's `MODULE.bazel`.
+1. Push your changes to `deslobodzian/theia` `main` (or trigger `Publish Theia Prebuilt Bundles` via Actions) and wait for `release-binaries` to publish the `theia-talos-<commit>` release.
+2. Copy the `theia_prebuilt(...)` snippet from the release notes into the robot repo's `MODULE.bazel` (and update the `theia/` or `vision/` submodule commit if `web/` or shared headers changed).
 
 #### Developing Theia Locally Against a Robot Repo
 
@@ -161,6 +161,6 @@ Test the `talOS` adapter standalone (expects a sibling `../talOS` checkout):
 
 ## CI & Local macOS Verification
 
-- **Release publishing (`.github/workflows/publish-theia.yml`):** runs automatically on pushes to `main` touching `core/`, `server/`, `adapters/`, `web/`, or `third_party/gpu-apriltags` (and via manual `workflow_dispatch`), publishing SHA-256-verified `theia-web` and cross-platform `theia-binaries` (`darwin-arm64`, `linux-x86_64`, `windows-x86_64`) GitHub Releases.
+- **Release publishing (`.github/workflows/publish-theia.yml`):** runs automatically on pushes to `main` touching `core/`, `server/`, `adapters/`, `web/`, `third_party/`, `MODULE.bazel`, or `BUILD.bazel` (and via manual `workflow_dispatch`), publishing SHA-256-verified `theia-web` and atomic per-commit `theia-talos-<commit>` (`darwin-arm64`, `linux-x86_64`, `windows-x86_64`) GitHub Releases.
 - **Full CI (`.github/workflows/ci.yaml`, manual `workflow_dispatch`):** runs `linux` (plain, `gpu-apriltags` CPU tests, ASan/UBSan, TSan, and 20x TSan `nt4_e2e_test`), `web` (`pnpm test` + `pnpm build`), `talos-adapter` (plain + ASan + TSan against pinned `TALOS_REF`, overridable via repository variables `TALOS_REPO` / `TALOS_REF`), plus `macos` and self-hosted `macos-metal`.
 - **Local macOS & Metal verification:** routine Apple Silicon Metal verification runs locally (`bazel test --nocache_test_results //... //core:metal_backend_required_test @gpu_apriltags//tests:all`), with the tested commit hash, host, command, and result recorded on each push/PR.
