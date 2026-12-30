@@ -160,7 +160,9 @@ jobs:
           EOF
           archive="theia-talos-${theia_sha}-${PLAT}.tar.gz"
           latest="theia-talos-latest-${PLAT}.tar.gz"
-          tar -C "$out_dir" -czf "${RUNNER_TEMP}/${archive}" .
+          # Use a relative archive path after cd into RUNNER_TEMP so GNU tar on
+          # Windows does not interpret `D:\...` as a remote host.
+          (cd "${RUNNER_TEMP}" && tar -C "theia-pkg-${PLAT}" -czf "${archive}" .)
           cp "${RUNNER_TEMP}/${archive}" "${RUNNER_TEMP}/${latest}"
           (cd "${RUNNER_TEMP}" && sha256sum "${archive}" > "${archive}.sha256")
           ls -lh "${RUNNER_TEMP}/${archive}"
