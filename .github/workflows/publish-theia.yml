@@ -92,12 +92,15 @@ jobs:
           - plat: darwin-arm64
             runner: macos-latest
             exe_ext: ""
+            build_flags: "--config=release"
           - plat: linux-x86_64
             runner: ubuntu-latest
             exe_ext: ""
+            build_flags: "--config=release"
           - plat: windows-x86_64
             runner: windows-latest
             exe_ext: ".exe"
+            build_flags: "-c opt --cxxopt=/O2"
     steps:
       - name: Checkout theia (with public gpu-apriltags submodule)
         uses: actions/checkout@v4
@@ -121,10 +124,13 @@ jobs:
 
       - name: Build -O3 release theia_server & vision_server
         shell: bash
+        env:
+          BUILD_FLAGS: ${{ matrix.build_flags }}
         run: |
           set -euo pipefail
           cd theia/adapters/talos
-          bazel build --config=release //:theia_server_bin //:vision_server_bin
+          # shellcheck disable=SC2086
+          bazel build $BUILD_FLAGS //:theia_server_bin //:vision_server_bin
 
       - name: Package platform archive
         id: pkg

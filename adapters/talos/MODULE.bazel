@@ -39,3 +39,12 @@ local_path_override(
     module_name = "talos",
     path = "../../../talos",
 )
+
+# Register talOS's Windows clang-cl toolchain at root depth so standalone Windows
+# builds pick clang-cl ahead of rules_cc's default MSVC cl.exe toolchain.
+systemcore_toolchains = use_extension(
+    "@talos//talOS/build/toolchains/systemcore:extension.bzl",
+    "systemcore_toolchain_ext",
+)
+use_repo(systemcore_toolchains, "talos_windows_clang_cl_toolchains")
+register_toolchains("@talos_windows_clang_cl_toolchains//:all")
